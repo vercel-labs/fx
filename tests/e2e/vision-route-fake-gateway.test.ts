@@ -5579,3 +5579,280 @@ describe("vision: agent trace headers", () => {
     }
   }, TIMEOUT * 2);
 });
+
+describe("vision: parsed unavailable outage tip", () => {
+  const OUTAGE_TIP =
+    "Tip: This model doesn’t support OCR, and Vision is unavailable right now. Try switching to a vision-capable model.";
+  const visionModels = {
+    models: [
+      { id: GEMINI_MODEL, type: "language", tags: ["vision", "file-input", "tool-use"] },
+      { id: GLM_MODEL, type: "language", tags: ["tool-use"] },
+    ],
+  };
+  const isVision = (body: string) => body.includes('"fx_vision_evidence"');
+  const parsedUnavailable = (ids: number[]) =>
+    sseText(
+      JSON.stringify({
+        images: ids.map((image_id) => ({ image_id, status: "failed", error: "vision_unavailable" })),
+      }),
+    );
+  const parsedOk = (ids: number[]) =>
+    sseText(
+      JSON.stringify({
+        images: ids.map((image_id) => ({
+          image_id,
+          status: "ok",
+          summary: `summary-${image_id}`,
+          visible_text: [],
+          details: [],
+        })),
+      }),
+    );
+  const requestedImageIds = (body: string) =>
+    [...body.matchAll(/image_id=(\d+)/g)].map((m) => Number(m[1]));
+
+  test(
+    "parsed HTTP 200 vision_unavailable suppresses outage tip while HTTP 500 keeps it",
+    async () => {
+      for (const mode of ["parsed_200", "http_500"] as const) {
+        const root = createIsolatedRoot();
+        copyFileSync(IMAGE_PATH, join(root.workspace, "a.png"));
+        const tracePath = join(root.root, "trace.log");
+        const callId = `vision_${mode}`;
+        const finalText = mode === "parsed_200" ? "PARSED_DONE" : "HTTP500_DONE";
+        const gateway = startDynamicFakeGateway((body) => {
+          if (isVision(body)) {
+            return mode === "parsed_200"
+              ? parsedUnavailable([1])
+              : new Response("vision backend error", { status: 500 });
+          }
+          if (body.includes(`"${callId}"`)) return sseText(finalText);
+          return sseToolCall("vision", { paths: ["a.png"], focus: "describe the image" }, callId);
+        }, visionModels);
+        try {
+          const result = await runFx(
+            ["ask", "--auto", "--json", "--no-save", "--no-color", "Describe the image file in this folder."],
+            {
+              cwd: root.workspace,
+              env: {
+                HOME: root.home,
+                AI_GATEWAY_API_KEY: "fake-vision-key",
+                VERCEL_OIDC_TOKEN: undefined,
+                FX_GATEWAY_BASE_URL: gateway.baseUrl,
+                FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+                FX_MODEL: GLM_MODEL,
+                FX_TRACE_LOG: tracePath,
+                FX_SOUND: "0",
+              },
+              timeoutMs: TIMEOUT,
+            },
+          );
+          const json = parseFxJson(result);
+          const trace = readFileSync(tracePath, "utf8");
+          const visionReqs = gateway.requests.filter((r) => isVision(r.body));
+          const finalBody = gateway.requests.at(-1)!.body;
+          const resultText = toolResultText(finalBody, callId);
+
+          expect(json.output).toContain(finalText);
+          expect(withoutCallDetails(json.tool_calls)).toContainEqual({ name: "vision", status: "error" });
+          expect(resultText).toContain('"code":"vision_unavailable"');
+
+          if (mode === "parsed_200") {
+            expect(visionReqs).toHaveLength(1);
+            expect(result.stderr, `trace=${tracePath}`).not.toContain(OUTAGE_TIP);
+            expect(result.stderr).not.toContain("doesn’t support OCR");
+            expect(finalBody).not.toContain(VISION_OUTAGE_NOTICE);
+            expect(trace).not.toContain("event=vision_provider_unavailable");
+          } else {
+            expect(visionReqs.length).toBeGreaterThanOrEqual(1);
+            expect(result.stderr, `trace=${tracePath}`).toContain(OUTAGE_TIP);
+            expect(finalBody).toContain(VISION_OUTAGE_NOTICE);
+            expect(trace).toContain("event=vision_provider_unavailable");
+          }
+        } finally {
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "parsed HTTP 200 vision_unavailable hides outage tip in tmux while keeping failed tool row",
+    async () => {
+      const root = createIsolatedRoot();
+      copyFileSync(IMAGE_PATH, join(root.workspace, "a.png"));
+      const tracePath = join(root.root, "trace.log");
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      const callId = "vision_tui_parsed";
+      const gateway = startDynamicFakeGateway((body) => {
+        if (isVision(body)) return parsedUnavailable([1]);
+        if (body.includes(`"${callId}"`)) return sseText("PARSED_TUI_DONE");
+        return sseToolCall("vision", { paths: ["a.png"], focus: "describe the image" }, callId);
+      }, visionModels);
+      let session: TmuxSession | null = null;
+      try {
+        session = await TmuxSession.create({
+          cmd: shellQuote(FX_BIN),
+          cwd: root.workspace,
+          env: {
+            HOME: root.home,
+            AI_GATEWAY_API_KEY: "fake-vision-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: GLM_MODEL,
+            FX_PERMISSION_MODE: "auto",
+            FX_AUTO_UPGRADE: "0",
+            FX_TRACE_LOG: tracePath,
+            FX_SOUND: "0",
+            NO_COLOR: "1",
+          },
+          stderrPath,
+          width: 120,
+          height: 30,
+        });
+        await session.waitForPane(hasEmptyComposer, TIMEOUT);
+        await session.sendText("Describe the image file in this folder.");
+        await session.waitForReplyAndTurnEnd("PARSED_TUI_DONE", TIMEOUT);
+
+        const scrollback = await session.captureFullScrollback();
+        const collapsed = scrollback.replace(/\s+/g, " ");
+        const trace = readFileSync(tracePath, "utf8");
+        const finalBody = gateway.requests.at(-1)!.body;
+
+        expect(scrollback).toContain("Couldn't inspect images");
+        expect(collapsed, `trace=${tracePath}`).not.toContain(OUTAGE_TIP);
+        expect(collapsed).not.toContain("doesn’t support OCR");
+        expect(finalBody).not.toContain(VISION_OUTAGE_NOTICE);
+        expect(toolResultText(finalBody, callId)).toContain('"code":"vision_unavailable"');
+        expect(trace).not.toContain("event=vision_provider_unavailable");
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+        session = null;
+      } finally {
+        if (session) await session.kill();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "fixed-seed fuzz: Vision outage tip appears only on transport failure",
+    async () => {
+      const SEED = 0x20261232;
+      const mulberry32 = (seed: number): (() => number) => {
+        let s = seed >>> 0;
+        return () => {
+          s = (s + 0x6d2b79f5) | 0;
+          let t = Math.imul(s ^ (s >>> 15), 1 | s);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      };
+      type Kind = "parsed_ok" | "parsed_unavailable" | "empty_200" | "http_500";
+      const KINDS: readonly Kind[] = ["parsed_ok", "parsed_unavailable", "empty_200", "http_500"];
+      const rng = mulberry32(SEED);
+      const TRIALS = 16;
+      const plans: Array<{ trial: number; batchKinds: Kind[] }> = Array.from({ length: TRIALS }, (_, trial) => {
+        const batchCount = rng() < 0.7 ? 1 : 2;
+        const batchKinds = Array.from({ length: batchCount }, () => KINDS[Math.floor(rng() * KINDS.length)]!);
+        return { trial, batchKinds };
+      });
+      const seenKinds = new Set(plans.flatMap((p) => p.batchKinds));
+      expect(seenKinds.size).toBe(KINDS.length);
+
+      const runTrial = async ({ trial, batchKinds }: { trial: number; batchKinds: Kind[] }) => {
+        const root = createIsolatedRoot();
+        const imageCount = batchKinds.length === 1 ? 1 : 9;
+        const paths: string[] = [];
+        for (let i = 0; i < imageCount; i++) {
+          const name = `img_${i}.png`;
+          copyFileSync(IMAGE_PATH, join(root.workspace, name));
+          paths.push(name);
+        }
+        const tracePath = join(root.root, "trace.log");
+        const callId = `vision_fuzz_${trial}`;
+        const finalText = `FUZZ_DONE_${trial}`;
+        const gateway = startDynamicFakeGateway((body) => {
+          if (isVision(body)) {
+            const ids = requestedImageIds(body);
+            const batchIdx = Math.floor(((ids[0] ?? 1) - 1) / 8);
+            const kind = batchKinds[batchIdx]!;
+            if (kind === "parsed_ok") return parsedOk(ids);
+            if (kind === "parsed_unavailable") return parsedUnavailable(ids);
+            if (kind === "empty_200") {
+              return new Response("", { status: 200, headers: { "content-type": "text/event-stream" } });
+            }
+            return new Response("vision backend error", { status: 500 });
+          }
+          if (body.includes(`"${callId}"`)) return sseText(finalText);
+          return sseToolCall("vision", { paths, focus: "describe the images" }, callId);
+        }, visionModels);
+        try {
+          const result = await runFx(
+            ["ask", "--auto", "--json", "--no-save", "--no-color", "Describe the image files in this folder."],
+            {
+              cwd: root.workspace,
+              env: {
+                HOME: root.home,
+                AI_GATEWAY_API_KEY: "fake-vision-key",
+                VERCEL_OIDC_TOKEN: undefined,
+                FX_GATEWAY_BASE_URL: gateway.baseUrl,
+                FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+                FX_MODEL: GLM_MODEL,
+                FX_TRACE_LOG: tracePath,
+                FX_SOUND: "0",
+              },
+              timeoutMs: TIMEOUT,
+            },
+          );
+          const ctx = `seed=0x${SEED.toString(16)} trial=${trial} kinds=${batchKinds.join(",")} trace=${tracePath}`;
+          const json = parseFxJson(result);
+          const trace = readFileSync(tracePath, "utf8");
+          const visionReqs = gateway.requests.filter((r) => isVision(r.body));
+          const finalBody = gateway.requests.at(-1)!.body;
+          const resultText = toolResultText(finalBody, callId);
+
+          const anyOk = batchKinds.includes("parsed_ok");
+          const anyHttp500 = batchKinds.includes("http_500");
+          const allUnavail = batchKinds.every((k) => k === "parsed_unavailable" || k === "http_500");
+          const expectTip = !anyOk && anyHttp500 && allUnavail;
+
+          expect(json.output, ctx).toContain(finalText);
+          expect(withoutCallDetails(json.tool_calls), ctx).toContainEqual({
+            name: "vision",
+            status: anyOk ? "success" : "error",
+          });
+          expect(result.stderr.includes(OUTAGE_TIP), ctx).toBe(expectTip);
+          expect(finalBody.includes(VISION_OUTAGE_NOTICE), ctx).toBe(expectTip);
+          expect(trace.includes("event=vision_provider_unavailable"), ctx).toBe(anyHttp500);
+          if (batchKinds.includes("empty_200")) {
+            expect(resultText, ctx).toContain('"code":"provider_response_invalid"');
+          }
+          if (batchKinds.length === 1 && batchKinds[0] === "parsed_unavailable") {
+            expect(visionReqs, ctx).toHaveLength(1);
+            expect(resultText, ctx).toContain('"code":"vision_unavailable"');
+          }
+          if (batchKinds.length === 1 && batchKinds[0] === "empty_200") {
+            expect(visionReqs, ctx).toHaveLength(2);
+          }
+        } finally {
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      };
+
+      for (let i = 0; i < plans.length; i += 4) {
+        await Promise.all(plans.slice(i, i + 4).map(runTrial));
+      }
+    },
+    TIMEOUT * 4,
+  );
+});

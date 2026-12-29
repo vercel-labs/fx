@@ -38,6 +38,7 @@ export class Fx {
   readonly model = {
     says: (say: string, seconds = 0) => void this.answers.push({ say, seconds }),
     subagentSays: (say: string) => void this.answers.push({ say, chat: "subagent" }),
+    visionSays: (say: string) => void this.answers.push({ say, chat: "vision" }),
     calls: (tool: string, input: object) => void this.answers.push({ tool, input }),
     runs: (command: string) => void this.answers.push({ tool: "shell", input: { request: { action: "run", command } } }),
     /// Answers the next request from `chat` with an HTTP error instead of a
