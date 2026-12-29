@@ -4,6 +4,8 @@
 //! the top-level CLI dispatch.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
+const mem_utils = @import("../shared/mem_utils.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
 const cli_flags = @import("cli_flags.zig");
@@ -135,6 +137,7 @@ fn applyFrame(grid: *vt_emulator.Grid, frame: record_tape.ReplayFrame) !AppliedF
 }
 
 fn runWithOutput(alloc: Allocator, args: []const [:0]const u8, output: anytype) !u8 {
+    @branchHint(.cold);
     const opts = parseArgs(args) catch |err| {
         return replyParseError(alloc, output, err, argsContainJson(args));
     };
@@ -169,7 +172,7 @@ fn runWithOutput(alloc: Allocator, args: []const [:0]const u8, output: anytype) 
     });
 
     var summary: std.Io.Writer.Allocating = .init(alloc);
-    defer summary.deinit();
+    defer mem_utils.deinit_writer_allocating(&summary);
 
     var grid = replayGrid(alloc, parser.header.cols, parser.header.rows) catch |err| switch (err) {
         error.InvalidGridSize => return replyUnreplayableSize(alloc, output, opts.json, parser.header.cols, parser.header.rows, null),
@@ -178,7 +181,8 @@ fn runWithOutput(alloc: Allocator, args: []const [:0]const u8, output: anytype) 
     defer grid.deinit();
 
     if (opts.json) {
-        try summary.writer.print(
+        try fmt_rt.print(
+            &summary.writer,
             "{{\"cols\":{d},\"rows\":{d},\"epoch_ms\":{d},\"version\":",
             .{ parser.header.cols, parser.header.rows, parser.header.epoch_ms },
         );
@@ -223,13 +227,13 @@ fn runWithOutput(alloc: Allocator, args: []const [:0]const u8, output: anytype) 
         if (opts.json) {
             if (!first_json_frame) try summary.writer.writeAll(",");
             first_json_frame = false;
-            try summary.writer.print("{{\"delta_ms\":{d},\"kind\":", .{frame.delta_ms});
+            try fmt_rt.print(&summary.writer, "{{\"delta_ms\":{d},\"kind\":", .{frame.delta_ms});
             try text_utils.writeJsonCompact(frameKindName(frame.kind), &summary.writer);
-            try summary.writer.print(",\"len\":{d}}}", .{frame.payload.len});
+            try fmt_rt.print(&summary.writer, ",\"len\":{d}}}", .{frame.payload.len});
         }
 
         if (opts.frames and frame.kind != .marker) {
-            const header_text = try alloc.print("\n--- frame {d} ({s}, +{d}ms) ---\n", .{ frame_count, frameKindName(frame.kind), frame.delta_ms });
+            const header_text = try fmt_rt.allocPrint(alloc, "\n--- frame {d} ({s}, +{d}ms) ---\n", .{ frame_count, frameKindName(frame.kind), frame.delta_ms });
             defer alloc.free(header_text);
             try output.writeStdout(header_text);
             var snapshot: std.ArrayList(u8) = .empty;
@@ -251,7 +255,8 @@ fn runWithOutput(alloc: Allocator, args: []const [:0]const u8, output: anytype) 
     });
 
     if (opts.json) {
-        try summary.writer.print(
+        try fmt_rt.print(
+            &summary.writer,
             "],\"frame_count\":{d},\"resize_count\":{d},\"stdout_bytes\":{d}}}\n",
             .{ frame_count, resize_count, stdout_bytes },
         );
@@ -270,7 +275,7 @@ fn runWithOutput(alloc: Allocator, args: []const [:0]const u8, output: anytype) 
     var snapshot: std.ArrayList(u8) = .empty;
     defer snapshot.deinit(alloc);
     var cells: std.Io.Writer.Allocating = .init(alloc);
-    defer cells.deinit();
+    defer mem_utils.deinit_writer_allocating(&cells);
     if (opts.cells) try writeCells(grid, &cells.writer) else try grid.snapshot(&snapshot);
     const final = if (opts.cells) cells.written() else snapshot.items;
 
@@ -376,7 +381,7 @@ const StyledRun = struct {
 };
 
 fn writeRun(grid: vt_emulator.Grid, col: u16, width: u16, text: []const u8, style: vt_emulator.Style, out: *std.Io.Writer) !void {
-    try out.print("{{\"col\":{d},\"width\":{d},\"text\":", .{ col, width });
+    try fmt_rt.print(out, "{{\"col\":{d},\"width\":{d},\"text\":", .{ col, width });
     try text_utils.writeJsonCompact(text, out);
     try writeColor(out, "fg", style.fg);
     try writeColor(out, "bg", style.bg);
@@ -394,8 +399,8 @@ fn writeRun(grid: vt_emulator.Grid, col: u16, width: u16, text: []const u8, styl
 fn writeColor(out: *std.Io.Writer, comptime name: []const u8, color: vt_emulator.Color) !void {
     switch (color) {
         .default => {},
-        .indexed => |index| try out.print(",\"" ++ name ++ "\":{d}", .{index}),
-        .rgb => |rgb| try out.print(",\"" ++ name ++ "\":\"#{x:0>2}{x:0>2}{x:0>2}\"", .{ rgb.r, rgb.g, rgb.b }),
+        .indexed => |index| try fmt_rt.print(out, ",\"" ++ name ++ "\":{d}", .{index}),
+        .rgb => |rgb| try fmt_rt.print(out, ",\"" ++ name ++ "\":\"#{x:0>2}{x:0>2}{x:0>2}\"", .{ rgb.r, rgb.g, rgb.b }),
     }
 }
 
@@ -428,11 +433,11 @@ fn writeFrameArtifacts(
     defer snapshot.deinit(alloc);
     try grid.snapshot(&snapshot);
 
-    const stem = try alloc.print("{d:0>4}", .{index});
+    const stem = try fmt_rt.allocPrint(alloc, "{d:0>4}", .{index});
     defer alloc.free(stem);
-    const json_name = try alloc.print("{s}.json", .{stem});
+    const json_name = try fmt_rt.allocPrint(alloc, "{s}.json", .{stem});
     defer alloc.free(json_name);
-    const grid_name = try alloc.print("{s}.grid.txt", .{stem});
+    const grid_name = try fmt_rt.allocPrint(alloc, "{s}.grid.txt", .{stem});
     defer alloc.free(grid_name);
     const json_path = try std.Io.Dir.path.join(alloc, &.{ root, "frames", json_name });
     defer alloc.free(json_path);
@@ -440,13 +445,15 @@ fn writeFrameArtifacts(
     defer alloc.free(grid_path);
 
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try out.writer.print(
+    defer mem_utils.deinit_writer_allocating(&out);
+    try fmt_rt.print(
+        &out.writer,
         "{{\"index\":{d},\"delta_ms\":{d},\"elapsed_ms\":{d},\"kind\":",
         .{ index, frame.delta_ms, elapsed_ms },
     );
     try text_utils.writeJsonCompact(frameKindName(frame.kind), &out.writer);
-    try out.writer.print(
+    try fmt_rt.print(
+        &out.writer,
         ",\"payload_len\":{d},\"size\":{{\"cols\":{d},\"rows\":{d}}},\"cursor\":{{\"row\":{d},\"col\":{d},\"visible\":{s}}},\"footer_candidates\":",
         .{
             frame.payload.len,
@@ -475,13 +482,15 @@ fn writeFramesManifest(
     stdout_bytes: usize,
 ) !void {
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try out.writer.print(
+    defer mem_utils.deinit_writer_allocating(&out);
+    try fmt_rt.print(
+        &out.writer,
         "{{\"cols\":{d},\"rows\":{d},\"epoch_ms\":{d},\"version\":",
         .{ header.cols, header.rows, header.epoch_ms },
     );
     try text_utils.writeJsonCompact(header.version, &out.writer);
-    try out.writer.print(
+    try fmt_rt.print(
+        &out.writer,
         ",\"frame_count\":{d},\"resize_count\":{d},\"stdout_bytes\":{d},\"frames_dir\":\"frames\"}}\n",
         .{ frame_count, resize_count, stdout_bytes },
     );
@@ -509,7 +518,8 @@ fn writeFooterCandidates(writer: anytype, alloc: Allocator, snapshot: []const u8
         if (!isDividerSnapshotRow(lines.items[i - 1]) or !isDividerSnapshotRow(lines.items[i + 1])) continue;
         if (!first) try writer.writeByte(',');
         first = false;
-        try writer.print(
+        try fmt_rt.print(
+            writer,
             "{{\"top_divider\":{d},\"input\":{d},\"bottom_divider\":{d}}}",
             .{ i, i + 1, i + 2 },
         );
@@ -573,7 +583,7 @@ fn replyFormattedError(
     fallback: []const u8,
 ) !u8 {
     var buf: [buffer_len]u8 = undefined;
-    const msg = std.mem.print(&buf, fmt, args) catch fallback;
+    const msg = fmt_rt.bufPrint(&buf, fmt, args) catch fallback;
     return replyError(alloc, output, json, code, msg);
 }
 

@@ -951,7 +951,7 @@ pub fn Bindings(comptime App: type) type {
                 .id = lifecycle_id,
                 .text = label,
             } }) catch |err| {
-                debug_trace.logf("mcp", "failed to publish MCP tool progress err={s}", .{@errorName(err)});
+                debug_trace.logf("mcp", "failed to publish MCP tool progress err={t}", .{err});
                 return;
             };
             debug_trace.logf("mcp", "queued MCP tool progress turn_id={d}", .{lifecycle_id.turn_id});
@@ -966,7 +966,7 @@ pub fn Bindings(comptime App: type) type {
                 .id = lifecycle_id,
                 .text = text,
             } }) catch |err| {
-                debug_trace.logf("mcp-call", "command status not queued err={s} dropped=status bytes={d}", .{ @errorName(err), text.len });
+                debug_trace.logf("mcp-call", "command status not queued err={t} dropped=status bytes={d}", .{ err, text.len });
             };
         }
 
@@ -977,7 +977,7 @@ pub fn Bindings(comptime App: type) type {
                 .id = lifecycle_id,
                 .text = text,
             } }) catch |err| {
-                debug_trace.logf("subagent", "failed to publish subagent progress err={s}", .{@errorName(err)});
+                debug_trace.logf("subagent", "failed to publish subagent progress err={t}", .{err});
             };
         }
 
@@ -1220,7 +1220,7 @@ pub fn Bindings(comptime App: type) type {
             app.ensureModelCache();
             // A host abort can settle the fetch before queued input reaches the worker.
             app.cooperativeTransportPulse(agent) catch |err| {
-                debug_trace.logf("gateway", "model catalog transport pulse failed err={s}", .{@errorName(err)});
+                debug_trace.logf("gateway", "model catalog transport pulse failed err={t}", .{err});
                 return error.Cancelled;
             };
             if (agent.worker.isCancelRequested()) return error.Cancelled;
@@ -1232,7 +1232,7 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             agent.worker.settleLaunchEffort(settled.effort);
             app_worker_runtime.Runtime(App).pushEvent(appOf(agent), agent, .{ .launch_effort_settled = &settled }) catch |err|
-                debug_trace.logf("effort", "launch effort settle event dropped effort={s} refused={} err={s}", .{ settled.effort.label(), settled.refused, @errorName(err) });
+                debug_trace.logf("effort", "launch effort settle event dropped effort={s} refused={} err={t}", .{ settled.effort.label(), settled.refused, err });
         }
 
         fn agentResolveModelCapabilities(ctx: *anyopaque, _: Allocator, model: []const u8) model_capabilities.ResolveError!model_capabilities.Capabilities {
@@ -1473,8 +1473,8 @@ pub fn Bindings(comptime App: type) type {
             ) catch |err| {
                 debug_trace.logf(
                     "tool",
-                    "committed file diff projection failed err={s}",
-                    .{@errorName(err)},
+                    "committed file diff projection failed err={t}",
+                    .{err},
                 );
                 return .failed;
             };
@@ -1482,8 +1482,8 @@ pub fn Bindings(comptime App: type) type {
                 diff_mod.freeDiffEntryPayload(std.heap.c_allocator, payload);
                 debug_trace.logf(
                     "tool",
-                    "committed file diff publication failed err={s}",
-                    .{@errorName(err)},
+                    "committed file diff publication failed err={t}",
+                    .{err},
                 );
                 return .failed;
             };
@@ -1500,8 +1500,8 @@ pub fn Bindings(comptime App: type) type {
             const path = app.alloc.dupe(u8, handoff.tracker.raw_path) catch |err| {
                 debug_trace.logf(
                     "tool",
-                    "committed file tracker path clone failed err={s}",
-                    .{@errorName(err)},
+                    "committed file tracker path clone failed err={t}",
+                    .{err},
                 );
                 return .failed;
             };
@@ -1510,8 +1510,8 @@ pub fn Bindings(comptime App: type) type {
                     app.alloc.free(path);
                     debug_trace.logf(
                         "tool",
-                        "committed file tracker preimage clone failed err={s}",
-                        .{@errorName(err)},
+                        "committed file tracker preimage clone failed err={t}",
+                        .{err},
                     );
                     return .failed;
                 }
@@ -1529,8 +1529,8 @@ pub fn Bindings(comptime App: type) type {
                 if (previous_content) |content| app.alloc.free(content);
                 debug_trace.logf(
                     "tool",
-                    "committed file tracker publication failed err={s}",
-                    .{@errorName(err)},
+                    "committed file tracker publication failed err={t}",
+                    .{err},
                 );
                 return .failed;
             };
@@ -2290,8 +2290,8 @@ pub fn Bindings(comptime App: type) type {
                     .committed => app.pacer.noteImmediateFinish(presentation),
                     .presentation_failed => |err| debug_trace.logf(
                         "worker",
-                        "immediate finish presentation failed kind=turn_summary size=1 reason={s}",
-                        .{@errorName(err)},
+                        "immediate finish presentation failed kind=turn_summary size=1 reason={t}",
+                        .{err},
                     ),
                 }
             }

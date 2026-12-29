@@ -231,7 +231,7 @@ pub const Job = struct {
     }
 
     fn fail(alloc: std.mem.Allocator, state: *completion.State, id: u64, err: anyerror) void {
-        debug_trace.logf("input", "directory completion failed request={d} err={s}", .{ id, @errorName(err) });
+        debug_trace.logf("input", "directory completion failed request={d} err={t}", .{ id, err });
         if (state.directory_request != id) return;
         state.directory_request = null;
         state.stage(alloc, .{ .scope_epoch = state.scope_epoch, .state = .ready }, .unavailable, null);

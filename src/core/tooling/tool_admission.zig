@@ -1286,7 +1286,7 @@ fn shellInputReceiver(
     const session_id = try tool_args.requiredStringArg(args, "session_id");
     const snapshot = terminal_managed_observer.inspectInput(context, session_id) catch |err| {
         if (err == error.OutOfMemory or err == error.Cancelled) return err;
-        debug_trace.logf("permission", "event=shell_input_review_receiver_unavailable call_id={s} session_id={s} reason={s}", .{ call.id, session_id, @errorName(err) });
+        debug_trace.logf("permission", "event=shell_input_review_receiver_unavailable call_id={s} session_id={s} reason={t}", .{ call.id, session_id, err });
         // Captured commands never write a terminal record; distinguish them
         // from missing or corrupt TTY records, which stay fail-closed below (RULES S1).
         if (err == error.TerminalRecordNotFound and context.managed_runtime.backendFor(session_id) == .captured) {
@@ -1740,8 +1740,8 @@ fn promptUnavailableReview(
 fn traceUnavailablePromptFailed(call: ToolCall, err: anyerror) void {
     debug_trace.logf(
         "permission",
-        "event=auto_review_unavailable_prompt_failed tool_name={s} call_id={s} err={s} kept=hold",
-        .{ call.name, call.id, @errorName(err) },
+        "event=auto_review_unavailable_prompt_failed tool_name={s} call_id={s} err={t} kept=hold",
+        .{ call.name, call.id, err },
     );
 }
 
@@ -1977,8 +1977,8 @@ fn runAutomaticReview(
     const review = runAutomaticReviewWithAuthRefresh(input, arena, call, request) catch |err| {
         debug_trace.logf(
             "permission",
-            "event=auto_review_result tool_name={s} decision=cancelled_or_error fallback_reason={s} elapsed_ms={d} execution_started=false call_id={s}",
-            .{ call.name, @errorName(err), io_mod.milliTimestamp() - started_ms, call.id },
+            "event=auto_review_result tool_name={s} decision=cancelled_or_error fallback_reason={t} elapsed_ms={d} execution_started=false call_id={s}",
+            .{ call.name, err, io_mod.milliTimestamp() - started_ms, call.id },
         );
         recordAutoReview(input.trace_chat, call, request.review_turn, request.action, .{ .outcome = .@"error", .reason = @errorName(err), .attempts = traceAttempts(arena, request), .attempts_omitted = traceAttemptsOmitted(request) }, started_ms, io_mod.milliTimestamp(), record_network_calls);
         return err;
@@ -2610,7 +2610,7 @@ fn hookPermissionOf(input: Input) permission_auto_classifier.HookPermission {
 /// error, such as running out of memory, so the caller returns it.
 fn permissionTargetRefusal(arena: Allocator, call: ToolCall, err: anyerror) !?command_admission.PermissionOutcome {
     const failure = (try permissionTargetResolutionFailureMessageTexts(arena, call, err)) orelse return null;
-    debug_trace.logf("permission", "event=permission_target_refused tool_name={s} err={s}", .{ call.name, @errorName(err) });
+    debug_trace.logf("permission", "event=permission_target_refused tool_name={s} err={t}", .{ call.name, err });
     return .{ .tool_failure = failure.model, .display_output = failure.display };
 }
 
@@ -4516,7 +4516,7 @@ pub fn commandStateKeyForContext(
         command_identity,
         command.resolved_cwd,
         mode,
-        @tagName(command.target_os),
+        command_admission.osTagName(command.target_os),
     );
 }
 

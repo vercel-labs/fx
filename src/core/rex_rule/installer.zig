@@ -44,7 +44,7 @@ pub const Installer = struct {
             return;
         }
         const maybe_job = Job.create(alloc, args) catch |err| {
-            debug_trace.logf(trace_scope, "installer did not start error={s}", .{@errorName(err)});
+            debug_trace.logf(trace_scope, "installer did not start error={t}", .{err});
             self.immediate = .none;
             return;
         };
@@ -53,7 +53,7 @@ pub const Installer = struct {
             return;
         };
         self.future = io_mod.getIo().concurrent(Job.run, .{job}) catch |err| {
-            debug_trace.logf(trace_scope, "installer task did not start error={s}", .{@errorName(err)});
+            debug_trace.logf(trace_scope, "installer task did not start error={t}", .{err});
             job.destroy();
             self.immediate = .none;
             return;

@@ -2163,7 +2163,7 @@ describe("effect-aware command permissions", () => {
       // Ship's request failed while main's turn was still taking in reports,
       // so the view shows the card for it instead of the footer's note.
       const card = await activeSession.waitForText("Open ship's screen", TIMEOUT);
-      expect(card).toContain("ship: The provider rejected this request");
+      expect(card).toContain("The provider rejected this request. What should fx do?");
       expect(card).not.toContain("ship needs you");
       // The card holds the keys, so the person opens ship's screen to go on
       // from there; ship's wait and its running turn stay as they were.

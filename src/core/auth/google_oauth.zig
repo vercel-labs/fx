@@ -13,6 +13,7 @@ const io_mod = @import("../shared/io.zig");
 const jwt_claims = @import("jwt_claims.zig");
 const leased_lock = @import("../shared/leased_lock.zig");
 const login_flow = @import("login_flow.zig");
+const mem_utils = @import("../shared/mem_utils.zig");
 const oauth = @import("oauth.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const pending_revocation = @import("pending_revocation.zig");
@@ -177,7 +178,7 @@ const BrowserLoginContext = struct {
         defer callback.deinit();
         defer callback.callback.deinit(alloc);
         callback.respond(if (saved) .ok else .failed) catch |err| {
-            debug_trace.logf("auth", "Google completion response failed err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "Google completion response failed err={t}", .{err});
         };
     }
 
@@ -730,7 +731,7 @@ const SecretFormBody = struct {
     fn init(alloc: Allocator, fields: []const [2][]const u8) !SecretFormBody {
         var wiping: secret.Wiping = .init(alloc);
         var body: std.Io.Writer.Allocating = .init(wiping.allocator());
-        errdefer body.deinit();
+        errdefer mem_utils.deinit_writer_allocating(&body);
         try appendFormFields(&body.writer, fields);
         // The result comes straight from `alloc`, so `deinit` frees it there.
         return .{ .alloc = alloc, .bytes = try body.toOwnedSlice() };
@@ -831,9 +832,9 @@ fn parseCodeExchangeResponse(
 ) !CodeExchangeResult {
     // The parse holds the tokens, so every block it gives back is wiped (RULES S3).
     var wiping: secret.Wiping = .init(alloc);
-    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{}) catch
+    const parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{}) catch
         return error.InvalidGoogleOAuthResponse;
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object) return error.InvalidGoogleOAuthResponse;
     const obj = parsed.value.object;
 
@@ -908,8 +909,8 @@ fn validateIdTokenClaims(
     now_s: i64,
 ) !IdTokenClaims {
     var wiping: secret.Wiping = .init(alloc);
-    var parsed = jwt_claims.parse(&wiping, id_token) catch return error.InvalidGoogleIdToken;
-    defer parsed.deinit();
+    const parsed = jwt_claims.parse(&wiping, id_token) catch return error.InvalidGoogleIdToken;
+    defer mem_utils.deinitParsed(parsed);
     const obj = parsed.value.object;
 
     const iss_val = obj.get("iss") orelse return error.GoogleIdTokenInvalidIssuer;
@@ -1189,9 +1190,9 @@ fn optionalPositiveInt(obj: std.json.ObjectMap, key: []const u8) !?i64 {
 fn parseRefreshResponse(alloc: Allocator, bytes: []const u8) !RefreshResponseData {
     // The parse holds the tokens, so every block it gives back is wiped (RULES S3).
     var wiping: secret.Wiping = .init(alloc);
-    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{}) catch
+    const parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{}) catch
         return error.InvalidGoogleOAuthResponse;
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object) return error.InvalidGoogleOAuthResponse;
     const obj = parsed.value.object;
 
@@ -1342,7 +1343,7 @@ pub fn disconnectAccount(
         if (local.kept != null) pending_revocation.forget(alloc, .google, token);
         break :blk true;
     } else |err| blk: {
-        debug_trace.logf("auth", "Google remote revoke failed err={s}", .{@errorName(err)});
+        debug_trace.logf("auth", "Google remote revoke failed err={t}", .{err});
         retry_kept = local.kept != null and pending_revocation.retryable(err);
         if (local.kept != null and !retry_kept) pending_revocation.forget(alloc, .google, token);
         break :blk false;
@@ -1410,8 +1411,8 @@ fn parseErrorCodeAlloc(alloc: Allocator, body: []const u8) ?[]u8 {
     // A refused reply can quote the token it refused, so every block the
     // parse gives back is wiped (RULES S3).
     var wiping: secret.Wiping = .init(alloc);
-    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), body, .{}) catch return null;
-    defer parsed.deinit();
+    const parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), body, .{}) catch return null;
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object) return null;
     const err_val = parsed.value.object.get("error") orelse return null;
     if (err_val != .string or err_val.string.len == 0) return null;
@@ -1476,7 +1477,7 @@ fn buildBrowserAuthorizationUrl(
     options: SignInOptions,
 ) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
+    errdefer mem_utils.deinit_writer_allocating(&out);
     const sep: []const u8 = if (std.mem.findScalar(u8, auth_base_url, '?') != null) "&" else "?";
     try out.writer.print("{s}{s}", .{ auth_base_url, sep });
     var form: FormBody = .{};

@@ -10,6 +10,7 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const chat_totals = @import("../shared/chat_totals.zig");
 
@@ -150,10 +151,35 @@ fn addFailure(counted: *ChatFailures, _: void) void {
 /// The failed events of each open chat, so a chat's trace counts only its own.
 var chat_failures: chat_totals.ChatTotals(ChatFailures) = .{};
 
-// Keep format specialization at the caller while sharing ring mutation without
-// adding another Event-sized stack copy.
+/// Formats an optional `u64` as base-10 digits or `"null"` (matching `{any}`).
+pub noinline fn optU64(buf: *[20]u8, value: ?u64) []const u8 {
+    const n = value orelse return "null";
+    return fmt_rt.bufPrint(buf, "{d}", .{n}) catch unreachable;
+}
+
+/// Formats an optional `usize` as base-10 digits or `"null"` (matching `{any}`).
+pub inline fn optUsize(buf: *[20]u8, value: ?usize) []const u8 {
+    return optU64(buf, if (value) |n| @as(u64, @intCast(n)) else null);
+}
+
+// Format into a bounded scratch buffer via `fmt_rt.print` (preserving the
+// exact written prefix on overflow) and delegate `Event` assembly and ring
+// mutation to a single `noinline` helper.
 inline fn record(kind: Kind, ctx: debug_trace.TraceContext, failed: bool, comptime fmt: []const u8, args: anytype) void {
     if (comptime !enabled) return;
+    var buf: [max_detail_bytes + 1]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    var truncated = false;
+    fmt_rt.print(&writer, fmt, args) catch {
+        truncated = true;
+    };
+    recordFormatted(kind, &ctx, failed, writer.buffered(), truncated);
+}
+
+noinline fn recordFormatted(kind: Kind, ctx: *const debug_trace.TraceContext, failed: bool, detail: []const u8, truncated: bool) void {
+    // The detail may hold the look-ahead byte; cut it back on a UTF-8
+    // boundary before it is stored.
+    const kept = text_utils.utf8PrefixByBytes(detail, max_detail_bytes);
     var recorded: Event = .{
         .timestamp_ms = io_mod.milliTimestamp(),
         .turn_id = ctx.turn_id,
@@ -162,30 +188,21 @@ inline fn record(kind: Kind, ctx: debug_trace.TraceContext, failed: bool, compti
         .chat = ctx.chat,
         .failed = failed,
         .kind = kind,
+        .detail_len = @intCast(kept.len),
+        .truncated = truncated or kept.len < detail.len,
+        .detail_buf = undefined,
     };
-    var writer: std.Io.Writer = .fixed(&recorded.detail_buf);
-    writer.print(fmt, args) catch {
-        recorded.truncated = true;
-    };
-    recorded.detail_len = @intCast(writer.buffered().len);
-    append_recorded_event(&recorded);
-}
-
-noinline fn append_recorded_event(event: *Event) void {
-    // The detail may hold the look-ahead byte; cut it back on a UTF-8
-    // boundary before it is stored.
-    const kept = text_utils.utf8PrefixByBytes(event.detail(), max_detail_bytes);
-    if (kept.len < event.detail_len) event.truncated = true;
-    event.detail_len = @intCast(kept.len);
+    @memcpy(recorded.detail_buf[0..kept.len], kept);
+    @memset(recorded.detail_buf[kept.len..], 0);
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
-    const newest = ring.append(event);
+    const newest = ring.append(&recorded);
     // Under the same lock, and with the window's sequence number, so a kept
     // failure and its line in the window carry the same number.
-    if (!event.failed) return;
+    if (!recorded.failed) return;
     _ = failures.keep(newest);
-    chat_failures.add(event.chat, addFailure, {});
+    chat_failures.add(recorded.chat, addFailure, {});
 }
 
 pub fn snapshot(out: []Event) usize {

@@ -419,7 +419,7 @@ pub const Credential = struct {
         };
     }
 
-    pub fn deinit(self: *Credential, alloc: std.mem.Allocator) void {
+    pub noinline fn deinit(self: *Credential, alloc: std.mem.Allocator) void {
         secret.zeroAndFree(alloc, self.token);
         if (self.account_id) |account_id| alloc.free(account_id);
         if (self.team_id) |team| alloc.free(team);
@@ -1543,7 +1543,7 @@ fn learnOldLoginAccount(
         fxSessionAccount(alloc, transport, mutation, session.*);
     const found = lookup catch |err| {
         if (err == error.Cancelled or err == error.OutOfMemory) return err;
-        debug_trace.logf("auth", "old login account not learned err={s}", .{@errorName(err)});
+        debug_trace.logf("auth", "old login account not learned err={t}", .{err});
         return;
     };
     const account = found orelse {
@@ -1554,7 +1554,7 @@ fn learnOldLoginAccount(
     defer alloc.free(account);
     mutation.saveOldAccount(alloc, session, account) catch |err| {
         if (err == error.OutOfMemory) return err;
-        debug_trace.logf("auth", "old login account not saved err={s}", .{@errorName(err)});
+        debug_trace.logf("auth", "old login account not saved err={t}", .{err});
         return;
     };
     debug_trace.logf("auth", "old login account learned", .{});
@@ -1730,7 +1730,7 @@ fn refreshFxSessionSteps(
         .fx_account = session.fx_account,
     };
     mutation.save(alloc, replacement) catch |err| {
-        debug_trace.logf("auth", "fx login refresh save failed err={s}", .{@errorName(err)});
+        debug_trace.logf("auth", "fx login refresh save failed err={t}", .{err});
         const settled = try settleFailedFxRefresh(alloc, mutation, session, progress, .save_failed, rotated_refresh_token);
         // The kept login holds the rotated token, so a later refresh can use it.
         if (settled == .keep_with_rotated_token) return error.CredentialRefreshNotSaved;
@@ -1799,7 +1799,7 @@ fn settleFailedFxRefresh(
             var kept = session.*;
             kept.refresh_token = rotated.?;
             mutation.save(alloc, kept) catch |err| {
-                debug_trace.logf("auth", "fx login rotated refresh token not saved err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "fx login rotated refresh token not saved err={t}", .{err});
                 return error.CredentialRefreshPersistenceUncertain;
             };
         },
@@ -1828,14 +1828,14 @@ fn keepRetiredTeam(
 ) void {
     if (oauth_session.hasKeepableTeam(session.team_id, session.team_slug)) {
         mutation.keepTeam(alloc, session.team_id, session.team_slug) catch |err| {
-            debug_trace.logf("auth", "retired fx login team not kept err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "retired fx login team not kept err={t}", .{err});
             return;
         };
         debug_trace.logf("auth", "retired fx login team kept", .{});
         return;
     }
     const forgotten = mutation.forgetTeam() catch |err| {
-        debug_trace.logf("auth", "kept team not forgotten reason=retired_login_has_no_team err={s}", .{@errorName(err)});
+        debug_trace.logf("auth", "kept team not forgotten reason=retired_login_has_no_team err={t}", .{err});
         return;
     };
     if (forgotten) debug_trace.logf("auth", "kept team forgotten reason=retired_login_has_no_team", .{});

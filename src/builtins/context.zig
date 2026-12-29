@@ -443,6 +443,7 @@ fn selectApplicableProjectContextWithHome(
 }
 
 fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_contract.ProviderError!ProviderContext {
+    @branchHint(.cold);
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

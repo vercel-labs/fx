@@ -277,7 +277,7 @@ fn postAndClassify(
         if (request.deadline) |deadline| if (expired(deadline)) return error.Timeout;
         request.attempt_evidence.network_failure = client_mod.networkFailureEvidence(err, request.delivery.load());
         if (err == error.Timeout or err == error.StreamStalled) {
-            debug_trace.logf("gateway", "event=configured_wait_ran_out connection={s} setting={s} err={s}", .{ definition.id, wait.setting(), @errorName(err) });
+            debug_trace.logf("gateway", "event=configured_wait_ran_out connection={s} setting={s} err={t}", .{ definition.id, wait.setting(), err });
         }
         if (err == error.Timeout and wait == .awaiting_head) {
             request.attempt_evidence.expired_wait = .{ .wait = wait, .connection = definition.id, .bound_ms = firstResponseMs(definition) };

@@ -387,7 +387,7 @@ pub fn launchCommand(
     });
     defer prepared.deinit(alloc);
     runtime.cancelDelivery(exec_id, prepared.reservation_id) catch |err|
-        debug_trace.logf("monitor", "event=cancel_failed exec_id={s} err={s}", .{ traceId(exec_id), @errorName(err) });
+        debug_trace.logf("monitor", "event=cancel_failed exec_id={s} err={t}", .{ traceId(exec_id), err });
     return exec_id;
 }
 
@@ -1099,7 +1099,7 @@ pub const Registry = struct {
         for (self.items.items, 0..) |item, index| {
             if (!std.mem.eql(u8, item.id, id)) continue;
             self.queueNoticeLocked(item.id, item.label, .{ .unexpected_stop = .unknown }, noticeFingerprint(.unexpected_stop, 0)) catch |err|
-                debug_trace.logf("monitor", "event=notice_dropped id={s} reason={s}", .{ traceId(item.id), @errorName(err) });
+                debug_trace.logf("monitor", "event=notice_dropped id={s} reason={t}", .{ traceId(item.id), err });
             const removed = self.items.orderedRemove(index);
             freeItem(self.alloc, &removed);
             self.version += 1;
@@ -1193,7 +1193,7 @@ pub const Registry = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.items.append(self.alloc, kept) catch |err| {
-            debug_trace.logf("monitor", "event=restore_failed id={s} err={s}", .{ traceId(kept.id), @errorName(err) });
+            debug_trace.logf("monitor", "event=restore_failed id={s} err={t}", .{ traceId(kept.id), err });
             freeItem(self.alloc, &kept);
             return;
         };
@@ -1388,7 +1388,7 @@ pub const Registry = struct {
 
     fn pushPauseOutcomeLocked(self: *Registry, id: []const u8, err_name: ?[]const u8) void {
         self.queuePauseOutcomeLocked(id, err_name) catch |err| {
-            debug_trace.logf("monitor", "event=pause_notice_dropped id={s} reason={s}", .{ traceId(id), @errorName(err) });
+            debug_trace.logf("monitor", "event=pause_notice_dropped id={s} reason={t}", .{ traceId(id), err });
         };
     }
 
@@ -1636,7 +1636,7 @@ pub const Registry = struct {
         if (output_delta.len > 0) {
             item.last_check_ms = now_ms;
             updateStreamPreview(self.alloc, item, output_delta, state == .running and result != .post_final) catch |err|
-                debug_trace.logf("monitor", "event=latest_output_dropped id={s} reason={s}", .{ traceId(id), @errorName(err) });
+                debug_trace.logf("monitor", "event=latest_output_dropped id={s} reason={t}", .{ traceId(id), err });
             self.menu_revision +%= 1;
         }
         if (result == .post_final) {
@@ -2178,7 +2178,7 @@ pub const Registry = struct {
                 noticeFingerprint(.unexpected_stop, event_mod.textHash(reason)),
             );
         } else |err| {
-            debug_trace.logf("monitor", "event=notice_dropped id={s} reason={s}", .{ traceId(item.id), @errorName(err) });
+            debug_trace.logf("monitor", "event=notice_dropped id={s} reason={t}", .{ traceId(item.id), err });
         }
         const removed = self.items.orderedRemove(index);
         freeItem(self.alloc, &removed);
@@ -2223,7 +2223,7 @@ pub const Registry = struct {
         if (self.queueNoticeLocked(item.id, item.label, .{ .timed_out = timeout_ms }, fp)) |_| {
             item.last_notice_fingerprint = fp;
         } else |err| {
-            debug_trace.logf("monitor", "event=notice_dropped id={s} reason={s}", .{ traceId(item.id), @errorName(err) });
+            debug_trace.logf("monitor", "event=notice_dropped id={s} reason={t}", .{ traceId(item.id), err });
         }
     }
 
@@ -2233,7 +2233,7 @@ pub const Registry = struct {
         if (self.queueNoticeLocked(item.id, item.label, .{ .failed = exit_code }, fp)) |_| {
             item.last_notice_fingerprint = fp;
         } else |err| {
-            debug_trace.logf("monitor", "event=notice_dropped id={s} reason={s}", .{ traceId(item.id), @errorName(err) });
+            debug_trace.logf("monitor", "event=notice_dropped id={s} reason={t}", .{ traceId(item.id), err });
         }
     }
 
@@ -2244,13 +2244,13 @@ pub const Registry = struct {
         if (self.queueNoticeLocked(item.id, item.label, .{ .low_events = remaining }, noticeFingerprint(.low_events, remaining))) |_| {
             item.low_events_warned = true;
         } else |err| {
-            debug_trace.logf("monitor", "event=notice_dropped id={s} reason={s}", .{ traceId(item.id), @errorName(err) });
+            debug_trace.logf("monitor", "event=notice_dropped id={s} reason={t}", .{ traceId(item.id), err });
         }
     }
 
     fn queueNoticeBestEffortLocked(self: *Registry, mon_id: []const u8, label: []const u8, kind: NoticeKind, fingerprint: u64) void {
         self.queueNoticeLocked(mon_id, label, kind, fingerprint) catch |err| {
-            debug_trace.logf("monitor", "event=notice_dropped id={s} reason={s}", .{ traceId(mon_id), @errorName(err) });
+            debug_trace.logf("monitor", "event=notice_dropped id={s} reason={t}", .{ traceId(mon_id), err });
         };
     }
 
@@ -2946,7 +2946,7 @@ fn updateStreamPreview(alloc: Allocator, item: *Item, delta: []const u8, running
 
 fn composeLatestOutputBestEffort(alloc: Allocator, mon_id: []const u8, output: []const u8) ?[]u8 {
     return composeLatestOutput(alloc, output) catch |err| {
-        debug_trace.logf("monitor", "event=latest_output_dropped id={s} reason={s}", .{ traceId(mon_id), @errorName(err) });
+        debug_trace.logf("monitor", "event=latest_output_dropped id={s} reason={t}", .{ traceId(mon_id), err });
         return null;
     };
 }

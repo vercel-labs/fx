@@ -1336,7 +1336,7 @@ pub fn Runtime(comptime App: type) type {
             if (waiting) |pending| {
                 if (prompt.reviewCopyMatches(pending.request_id, pending.review)) return false;
                 const review = agent.worker.copyPendingReview(app.alloc, pending.request_id) catch |err| {
-                    debug_trace.logf("approval", "review copy dropped request={d} reason={s}", .{ pending.request_id, @errorName(err) });
+                    debug_trace.logf("approval", "review copy dropped request={d} reason={t}", .{ pending.request_id, err });
                     return false;
                 };
                 return prompt.adoptReview(app.alloc, pending.request_id, pending.review, review);
@@ -1984,8 +1984,8 @@ pub fn Runtime(comptime App: type) type {
                 handlers.tool_lifecycle.finish_batch(app.alloc) catch |err| {
                     debug_trace.logf(
                         "ui_activity",
-                        "lifecycle cleanup after drain failure err={s}",
-                        .{@errorName(err)},
+                        "lifecycle cleanup after drain failure err={t}",
+                        .{err},
                     );
                 };
             };

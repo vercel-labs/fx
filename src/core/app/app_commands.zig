@@ -437,6 +437,7 @@ pub fn Handlers(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
         pub fn route(app: *App, cmd: []const u8) !void {
+            @branchHint(.cold);
             const handlers = commandHandlers(app);
             try command_router.route(app.slashRegistry(), &handlers, cmd);
         }
@@ -552,7 +553,7 @@ pub fn Handlers(comptime App: type) type {
                 var call = try app_host_calls.OpenUrl.init(app.urlOpener(), feedback_runtime.url);
                 app.host_calls.feedback_open.begin(app.alloc, call) catch |err| {
                     call.deinit();
-                    debug_trace.logf("core", "feedback open not started err={s}", .{@errorName(err)});
+                    debug_trace.logf("core", "feedback open not started err={t}", .{err});
                     if (err != error.JobBusy) try writeFeedbackNotice(app, false);
                 };
                 return;
@@ -603,7 +604,7 @@ pub fn Handlers(comptime App: type) type {
             const clipboard = if (comptime @hasDecl(App, "clipboard")) app.clipboard() else host.unavailable_clipboard;
             app.trace_job.start(alloc, taken, app_trace_job_runtime.traceSteps(clipboard)) catch |err| {
                 taken.deinit(alloc);
-                debug_trace.logf("core", "trace job could not start err={s}", .{@errorName(err)});
+                debug_trace.logf("core", "trace job could not start err={t}", .{err});
                 try write_trace_notice(app, .@"error", "Failed to build trace.");
                 return;
             };
@@ -1480,7 +1481,7 @@ pub fn Handlers(comptime App: type) type {
             defer app.alloc.free(install_notice);
             try app.writeDomainNotice(.{ .topic = "skills", .tone = .neutral, .body = install_notice }, true);
             app.skills_install_job.start(app.alloc, install_fn, app.skills.dir, install) catch |err| {
-                debug_trace.logf("skills", "skill install not started err={s}", .{@errorName(err)});
+                debug_trace.logf("skills", "skill install not started err={t}", .{err});
                 try app.writeDomainNotice(.{
                     .topic = "skills",
                     .tone = .@"error",
@@ -1501,7 +1502,7 @@ pub fn Handlers(comptime App: type) type {
                 .running => unreachable,
                 .done => |*result| try applySkillsCommandResult(app, result),
                 .failed => |err| {
-                    debug_trace.logf("skills", "skill install failed err={s}", .{@errorName(err)});
+                    debug_trace.logf("skills", "skill install failed err={t}", .{err});
                     try app.writeDomainNotice(.{
                         .topic = "skills",
                         .tone = .@"error",
@@ -1977,7 +1978,7 @@ pub fn Handlers(comptime App: type) type {
                 var call = try app_host_calls.CopyText.init(app.clipboard(), text);
                 app.host_calls.copy.begin(app.alloc, call) catch |err| {
                     call.deinit();
-                    debug_trace.logf("core", "copy not started err={s}", .{@errorName(err)});
+                    debug_trace.logf("core", "copy not started err={t}", .{err});
                     if (err == error.JobBusy) {
                         return status_note.showOn(app, .{ .topic = "clipboard", .tone = .warning, .body = "/copy is still running. Wait for it to finish." });
                     }
@@ -2128,7 +2129,7 @@ pub fn Handlers(comptime App: type) type {
             const args = creditsLookupArgs(app);
             const started = app.credits_lookup.start(app.creditsProvider(), args.input, args.renewal, tokenPassEpoch(app)) catch |err| {
                 if (err == error.OutOfMemory) return err;
-                debug_trace.logf("credits", "lookup start failed err={s}", .{@errorName(err)});
+                debug_trace.logf("credits", "lookup start failed err={t}", .{err});
                 return app.writeDomainNotice(.{
                     .topic = "credits",
                     .tone = .@"error",
@@ -2787,7 +2788,7 @@ pub fn applyHeldThemeChoice(app: anytype) !void {
         debug_trace.logf("theme", "event=theme_choice_refused reason=does_not_load", .{});
         app_theme_runtime.Runtime(App).noteSettingsNaming(app, parsed.text()) catch |err| {
             // The next settings check may say it again; nothing else depends on it.
-            debug_trace.logf("theme", "theme_settings_note_failed err={s}", .{@errorName(err)});
+            debug_trace.logf("theme", "theme_settings_note_failed err={t}", .{err});
         };
         return;
     }

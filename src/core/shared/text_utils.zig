@@ -789,7 +789,7 @@ pub fn terminalSafe(raw: []const u8) TerminalSafe {
 const TerminalSafe = struct {
     raw: []const u8,
 
-    pub fn format(self: TerminalSafe, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    pub noinline fn format(self: TerminalSafe, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         var index: usize = 0;
         while (index < self.raw.len) {
             var token_buf: [12]u8 = undefined;
@@ -4447,34 +4447,71 @@ const inline_key_prefixes = blk: {
 const github_token_prefixes = [_][]const u8{ "ghp_", "gho_", "ghu_", "ghs_", "ghr_" };
 const aws_key_prefixes = [_][]const u8{ "AKIA", "ASIA", "AIDA", "AGPA", "AROA", "ANPA" };
 
-/// What `matchesInlineKey` tries at a byte, by that byte: the shapes that
-/// start with it, and whether a GitHub token can.
-const InlineKeyStarts = struct {
-    shapes: []const TokenShape = &.{},
-    github: bool = false,
+/// The slice of `inline_key_shapes` that `matchesInlineKey` tries for a given
+/// first byte. GitHub's `gh*_` tokens are checked directly on `b == 'g'`.
+const InlineKeyRange = struct {
+    start: u8 = 0,
+    len: u8 = 0,
 };
+
+const InlineKeyIndex = struct {
+    shapes: [inline_token_shapes.len + 1]TokenShape,
+    first_bytes: [256]InlineKeyRange,
+};
+
+const inline_key_index: InlineKeyIndex = blk: {
+    @setEvalBranchQuota(10_000);
+    const all_shapes = inline_token_shapes ++ [_]TokenShape{.{ .prefix = bearer_prefix, .min_bytes = min_bearer_token_bytes }};
+    std.debug.assert(all_shapes.len <= std.math.maxInt(u8));
+    for (github_token_prefixes) |prefix| std.debug.assert(prefix.len > 0 and prefix[0] == 'g');
+
+    var counts: [256]u8 = @splat(0);
+    for (all_shapes) |shape| {
+        std.debug.assert(shape.prefix.len > 0);
+        counts[shape.prefix[0]] += 1;
+    }
+
+    var table: [256]InlineKeyRange = @splat(.{});
+    var cursor: usize = 0;
+    for (0..256) |byte| {
+        const count = counts[byte];
+        if (count > 0) {
+            table[byte] = .{ .start = @intCast(cursor), .len = count };
+            cursor += count;
+        }
+    }
+
+    var offsets: [256]u8 = @splat(0);
+    var grouped: [all_shapes.len]TokenShape = undefined;
+    for (all_shapes) |shape| {
+        const byte = shape.prefix[0];
+        grouped[table[byte].start + offsets[byte]] = shape;
+        offsets[byte] += 1;
+    }
+
+    break :blk .{ .shapes = grouped, .first_bytes = table };
+};
+
+/// `inline_token_shapes` plus `Bearer `, grouped by first byte in original order.
+const inline_key_shapes = inline_key_index.shapes;
 
 /// The one first-byte table of `matchesInlineKey`. Masking asks it at every
 /// byte of a text, so one lookup rules out most bytes, however many shapes
 /// there are.
-const inline_key_first_bytes: [256]InlineKeyStarts = blk: {
-    const shapes = inline_token_shapes ++ [_]TokenShape{.{ .prefix = bearer_prefix, .min_bytes = min_bearer_token_bytes }};
-    var table: [256]InlineKeyStarts = @splat(.{});
-    for (shapes) |shape| table[shape.prefix[0]].shapes = table[shape.prefix[0]].shapes ++ [_]TokenShape{shape};
-    for (github_token_prefixes) |prefix| table[prefix[0]].github = true;
-    break :blk table;
-};
+const inline_key_first_bytes: [256]InlineKeyRange = inline_key_index.first_bytes;
 
 fn matchesInlineKey(text: []const u8, start: usize) ?SecretSpan {
-    const starts = inline_key_first_bytes[text[start]];
-    if (starts.shapes.len == 0 and !starts.github) return null;
+    const b = text[start];
+    const range = inline_key_first_bytes[b];
+    const is_github = b == 'g';
+    if (range.len == 0 and !is_github) return null;
     if (!startsToken(text, start)) return null;
-    for (starts.shapes) |shape| {
+    for (inline_key_shapes[range.start..][0..range.len]) |shape| {
         if (start + shape.prefix.len < text.len and std.mem.startsWith(u8, text[start..], shape.prefix)) {
             if (tokenEnd(text, start, shape)) |end| return throughAssignment(text, .{ .prefix_end = start, .value_len = end - start, .kind = "token" });
         }
     }
-    if (starts.github) if (matchesGithubToken(text, start)) |span| return throughAssignment(text, span);
+    if (is_github) if (matchesGithubToken(text, start)) |span| return throughAssignment(text, span);
     return null;
 }
 

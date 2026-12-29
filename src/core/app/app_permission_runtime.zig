@@ -513,8 +513,8 @@ pub fn Runtime(comptime App: type) type {
                 .failure => |failure| {
                     debug_trace.logf(
                         "permission",
-                        "interactive_yolo_acknowledgment_persist_failed err={s}",
-                        .{@errorName(failure.err)},
+                        "interactive_yolo_acknowledgment_persist_failed err={t}",
+                        .{failure.err},
                     );
                     session_commands.reportUserSettingsFailure(
                         app,
@@ -525,8 +525,8 @@ pub fn Runtime(comptime App: type) type {
                     ) catch |err| {
                         debug_trace.logf(
                             "permission",
-                            "interactive_yolo_acknowledgment_failure_notice_failed err={s}",
-                            .{@errorName(err)},
+                            "interactive_yolo_acknowledgment_failure_notice_failed err={t}",
+                            .{err},
                         );
                     };
                 },
@@ -566,8 +566,8 @@ pub fn Runtime(comptime App: type) type {
                 .failure => |failure| {
                     debug_trace.logf(
                         "permission",
-                        "interactive_permission_mode_persist_failed mode={s} err={s}",
-                        .{ permissions.permissionModeLabel(mode), @errorName(failure.err) },
+                        "interactive_permission_mode_persist_failed mode={s} err={t}",
+                        .{ permissions.permissionModeLabel(mode), failure.err },
                     );
                     try session_commands.reportUserSettingsFailure(
                         app,

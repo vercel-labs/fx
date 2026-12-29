@@ -212,7 +212,7 @@ pub fn SessionCallbacks(comptime Host: type, comptime Access: type) type {
             const sink = Access.sink(host);
             const stored_id = sink.id() orelse return;
             sink.promptImages(alloc, images) catch |err| {
-                debug_trace.logf("session", "event=sessions_v2_prompt_images_inline session={s} err={s}", .{ stored_id, @errorName(err) });
+                debug_trace.logf("session", "event=sessions_v2_prompt_images_inline session={s} err={t}", .{ stored_id, err });
             };
         }
     };

@@ -1525,16 +1525,20 @@ pub const SessionRuntime = struct {
     has_stale_shell_handles: bool = false,
 
     pub fn init(max_history_turns: usize) SessionRuntime {
-        return .{ .max_history_turns = max_history_turns };
+        var self: SessionRuntime = undefined;
+        self.initInto(max_history_turns);
+        return self;
     }
 
     /// `init` in place, for a runtime too large to build on the stack.
     pub fn initInto(self: *SessionRuntime, max_history_turns: usize) void {
         const session_runtime_info = @typeInfo(SessionRuntime).@"struct";
         inline for (session_runtime_info.field_names, session_runtime_info.field_types, session_runtime_info.field_attrs) |field_name, field_type, field_attrs| {
-            if (comptime std.mem.eql(u8, field_name, "max_history_turns")) continue;
+            if (comptime std.mem.eql(u8, field_name, "agent") or
+                std.mem.eql(u8, field_name, "max_history_turns")) continue;
             @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
         }
+        self.agent.initInto();
         self.max_history_turns = max_history_turns;
     }
 
@@ -1571,7 +1575,7 @@ pub const SessionRuntime = struct {
         defer self.cache_warmer_mutex.unlock(io);
         if (self.cache_warmer == null) {
             self.cache_warmer = cache_warmer.Warmer.createWithEpoch(self.warming_epoch.load(.monotonic)) catch |err| {
-                debug_trace.logf("cache_warming", "event=unavailable err={s}", .{@errorName(err)});
+                debug_trace.logf("cache_warming", "event=unavailable err={t}", .{err});
                 return null;
             };
         }
@@ -1940,7 +1944,12 @@ test "session initInto preserves runtime defaults" {
     var actual: SessionRuntime = undefined;
     @memset(std.mem.asBytes(&actual), 0xa5);
     actual.initInto(17);
-    try std.testing.expectEqualDeep(SessionRuntime.init(17), actual);
+
+    var expected: SessionRuntime = .{ .max_history_turns = 17 };
+    // `kernel_agent.Agent.initInto` leaves `image_refusals`'s undefined scratch buffers untouched.
+    @memset(std.mem.asBytes(&expected.agent.image_refusals.route), 0xa5);
+    @memset(std.mem.asBytes(&expected.agent.image_refusals.refused), 0xa5);
+    try std.testing.expectEqualDeep(expected, actual);
 }
 
 fn appendHistoryCopies(

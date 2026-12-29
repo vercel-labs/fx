@@ -176,13 +176,13 @@ pub const ReviewWaitLine = struct {
         var line = types.RouteRecoveryStatus.fromRecovery(planned, attempt) orelse return clear(raw);
         line.safety_review = true;
         self.deps.push_route_recovery_status(self.deps.ctx, line) catch |err|
-            debug_trace.logf("permission", "event=auto_review_wait_status_dropped attempt={d} err={s}", .{ attempt, @errorName(err) });
+            debug_trace.logf("permission", "event=auto_review_wait_status_dropped attempt={d} err={t}", .{ attempt, err });
     }
 
     fn clear(raw: *anyopaque) void {
         const self: *ReviewWaitLine = @ptrCast(@alignCast(raw));
         self.deps.push_event(self.deps.ctx, .clear_route_recovery_status) catch |err|
-            debug_trace.logf("permission", "event=auto_review_wait_status_clear_dropped err={s}", .{@errorName(err)});
+            debug_trace.logf("permission", "event=auto_review_wait_status_clear_dropped err={t}", .{err});
     }
 };
 
@@ -1507,8 +1507,8 @@ pub fn requestToolPermissionTraced(
             "permission",
             "warning_notice_failed",
             ctx,
-            "call_id={s} name={s} err={s}",
-            .{ call.id, call.name, @errorName(err) },
+            "call_id={s} name={s} err={t}",
+            .{ call.id, call.name, err },
         );
     };
     tracePermissionOutcome(call, mode, local_grants.len, target_class, ctx, outcome);
@@ -1572,10 +1572,10 @@ fn permissionErrorOutcome(
     ctx: TraceContext,
 ) anyerror!command_admission.PermissionOutcome {
     if (try tooling_tool_admission.permissionTargetResolutionFailureMessageTexts(arena, call, err)) |failure| {
-        debug_trace.eventf("permission", "permission_target_resolution_error", ctx, "call_id={s} tool_name={s} permission_mode={s} err={s} outside_workspace={s} approval_source=tool_layer", .{ call.id, call.name, @tagName(mode), @errorName(err), target_class });
+        debug_trace.eventf("permission", "permission_target_resolution_error", ctx, "call_id={s} tool_name={s} permission_mode={s} err={t} outside_workspace={s} approval_source=tool_layer", .{ call.id, call.name, @tagName(mode), err, target_class });
         return .{ .tool_failure = failure.model, .display_output = failure.display };
     }
-    debug_trace.eventf("permission", "permission_error", ctx, "call_id={s} tool_name={s} permission_mode={s} err={s} outside_workspace={s}", .{ call.id, call.name, @tagName(mode), @errorName(err), target_class });
+    debug_trace.eventf("permission", "permission_error", ctx, "call_id={s} tool_name={s} permission_mode={s} err={t} outside_workspace={s}", .{ call.id, call.name, @tagName(mode), err, target_class });
     return err;
 }
 

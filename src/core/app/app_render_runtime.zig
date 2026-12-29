@@ -573,8 +573,8 @@ pub fn Runtime(comptime App: type) type {
             errdefer if (dropped_save_failure) |failure| {
                 debug_trace.logf(
                     "session",
-                    "save failure notice dropped kind=semantic_notice size=1 reason=visual_epoch_reset_failed save_err={s}",
-                    .{@errorName(failure)},
+                    "save failure notice dropped kind=semantic_notice size=1 reason=visual_epoch_reset_failed save_err={t}",
+                    .{failure},
                 );
             };
             // The reset hides every inline entry, an unpainted notice too, so
@@ -583,8 +583,8 @@ pub fn Runtime(comptime App: type) type {
             errdefer if (unpainted_save_failure) |failure| {
                 debug_trace.logf(
                     "session",
-                    "save failure notice dropped kind=semantic_notice size=1 reason=visual_epoch_reset_failed save_err={s}",
-                    .{@errorName(failure)},
+                    "save failure notice dropped kind=semantic_notice size=1 reason=visual_epoch_reset_failed save_err={t}",
+                    .{failure},
                 );
             };
             const keep_live_stream_pacer = trigger == .native_clear_probe and
@@ -711,7 +711,7 @@ pub fn Runtime(comptime App: type) type {
                     if (app.terminal.requestThemeBackground()) |_| {
                         monitor.noteDa1SentWithProbes(app.terminal_input_runtime.terminal_cursor_probe.probes_started);
                     } else |err| {
-                        debug_trace.logf("theme", "theme_query_failed kind=background err={s}", .{@errorName(err)});
+                        debug_trace.logf("theme", "theme_query_failed kind=background err={t}", .{err});
                         monitor.noteDa1WriteUncertain();
                         monitor.failQuery(now_ms);
                     }
@@ -731,10 +731,10 @@ pub fn Runtime(comptime App: type) type {
             // that came back in the hold ends.
             _ = monitor.takeHeldSchemeRequest();
             app.terminal.enableThemeNotifications() catch |err| {
-                debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("theme", "theme_notification_enable_failed err={t}", .{err});
             };
             app.terminal.requestThemeColorScheme() catch |err| {
-                debug_trace.logf("theme", "theme_color_scheme_query_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("theme", "theme_color_scheme_query_failed err={t}", .{err});
             };
             return null;
         }
@@ -861,7 +861,7 @@ pub fn Runtime(comptime App: type) type {
                     (if (switching) &picked else &app.theme_source).resolve(app.alloc, theme_alloc, name, light, options)
                 else
                     themes.resolveNamed(theme_alloc, name, light, options)) catch |err| blk: {
-                    debug_trace.logf("theme", "live_theme_resolve_failed name={s} err={s}", .{ name, @errorName(err) });
+                    debug_trace.logf("theme", "live_theme_resolve_failed name={s} err={t}", .{ name, err });
                     break :blk null;
                 };
                 if (if (resolved) |result| result.loaded() else null) |theme| {
@@ -884,7 +884,7 @@ pub fn Runtime(comptime App: type) type {
             ui_render.applyTheme(target, rgb);
             app.shell.setCommandOutputRenderPolicy(shellStyles());
             app.shell.retintEntriesForTheme(app.alloc, prior_theme, target) catch |err| {
-                debug_trace.logf("theme", "theme_transcript_retint_failed err={s} kept=old_colors", .{@errorName(err)});
+                debug_trace.logf("theme", "theme_transcript_retint_failed err={t} kept=old_colors", .{err});
                 // The source first: applying a theme reads whether one is named.
                 shared_theme.restoreSource(prior_source);
                 ui_render.applyTheme(prior_theme, prior_rgb);
@@ -902,7 +902,7 @@ pub fn Runtime(comptime App: type) type {
                 if (comptime @hasField(App, "theme_sync")) app.theme_sync.noteShownFiles(&app.theme_source);
             }
             app.pacer.retintForTheme(app.alloc, prior_theme, target) catch |err| {
-                debug_trace.logf("theme", "theme_pending_retint_failed err={s} kept=old_colors", .{@errorName(err)});
+                debug_trace.logf("theme", "theme_pending_retint_failed err={t} kept=old_colors", .{err});
             };
             // Each hidden agent keeps its own transcript and paced text.
             if (comptime @hasField(App, "child_agents") and @hasField(App, "main_screen")) {
@@ -913,7 +913,7 @@ pub fn Runtime(comptime App: type) type {
                 // `ESC[2J ESC[3J` and wipe pre-fx shell scrollback: repaint
                 // the visible viewport inline in the new styles instead.
                 app.shell.redrawEntriesInActiveStyles(app.alloc) catch |err| {
-                    debug_trace.logf("theme", "styles_redraw_failed err={s} kept=old_rows reason=launch_theme_probe", .{@errorName(err)});
+                    debug_trace.logf("theme", "styles_redraw_failed err={t} kept=old_rows reason=launch_theme_probe", .{err});
                 };
                 if (comptime @hasField(App, "child_agents") and @hasField(App, "main_screen")) {
                     @import("app_agents_runtime.zig").Runtime(App).redrawHiddenTranscripts(app);
@@ -933,7 +933,7 @@ pub fn Runtime(comptime App: type) type {
         /// and the terminal is redrawn with its scrollback.
         pub fn redrawTranscriptsInNewStyles(app: *App, reason: []const u8) !void {
             app.shell.redrawEntriesInActiveStyles(app.alloc) catch |err| {
-                debug_trace.logf("theme", "styles_redraw_failed err={s} kept=old_rows reason={s}", .{ @errorName(err), reason });
+                debug_trace.logf("theme", "styles_redraw_failed err={t} kept=old_rows reason={s}", .{ err, reason });
             };
             app.shell.markTranscriptContentDirty();
             if (comptime @hasField(App, "child_agents") and @hasField(App, "main_screen")) {
@@ -1050,7 +1050,7 @@ pub fn Runtime(comptime App: type) type {
             var copy_picker_failed = false;
             if (copy_query) |query| {
                 picker_items = input_completion_runtime.CompletionRuntime(App).copyPickerCompletions(app, agent) catch |err| blk: {
-                    debug_trace.logf("input", "copy picker failed err={s}", .{@errorName(err)});
+                    debug_trace.logf("input", "copy picker failed err={t}", .{err});
                     copy_picker_failed = true;
                     break :blk &.{};
                 };
@@ -1703,9 +1703,9 @@ pub fn Runtime(comptime App: type) type {
                 }
                 debug_trace.logf(
                     "frame_schedule",
-                    "attempt_restore outcome=error err={s} reasons={s} reason_count={d} invalidations={d} pending_reason_count={d} animation_phase={d} animation_deadline_ms={d}",
+                    "attempt_restore outcome=error err={t} reasons={s} reason_count={d} invalidations={d} pending_reason_count={d} animation_phase={d} animation_deadline_ms={d}",
                     .{
-                        @errorName(err),
+                        err,
                         reason_names,
                         snapshot.reasons.count(),
                         snapshot.invalidations.len,
@@ -1862,8 +1862,8 @@ pub fn Runtime(comptime App: type) type {
             const state = app.terminal.peekInput() catch |err| {
                 debug_trace.logf(
                     "frame_schedule",
-                    "input_poll_failed err={s}",
-                    .{@errorName(err)},
+                    "input_poll_failed err={t}",
+                    .{err},
                 );
                 return true;
             };
@@ -2966,8 +2966,8 @@ pub fn Runtime(comptime App: type) type {
         ) !FrameAttemptResult {
             debug_trace.logf(
                 "permission",
-                "approval_screen_failed request_id={d} err={s}",
-                .{ request_id, @errorName(err) },
+                "approval_screen_failed request_id={d} err={t}",
+                .{ request_id, err },
             );
             _ = app_lifecycle.leaveApprovalScreen(
                 &app.terminal,
@@ -2976,8 +2976,8 @@ pub fn Runtime(comptime App: type) type {
             ) catch |leave_err| {
                 debug_trace.logf(
                     "permission",
-                    "approval_screen_leave_failed reason=screen_failure err={s}",
-                    .{@errorName(leave_err)},
+                    "approval_screen_leave_failed reason=screen_failure err={t}",
+                    .{leave_err},
                 );
             };
             // The screen can show a request a subagent lent it, and that
@@ -3029,8 +3029,8 @@ pub fn Runtime(comptime App: type) type {
                         }, true) catch |notice_err| {
                             debug_trace.logf(
                                 "permission",
-                                "approval_screen_failure_notice_failed request_id={d} err={s}",
-                                .{ request_id, @errorName(notice_err) },
+                                "approval_screen_failure_notice_failed request_id={d} err={t}",
+                                .{ request_id, notice_err },
                             );
                         };
                     }

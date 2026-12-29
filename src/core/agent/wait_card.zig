@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
+const gesture_state = @import("../input/gesture_state.zig");
 const recovery = @import("../recovery/recovery.zig");
 const types = @import("../shared/types.zig");
 
@@ -35,6 +36,10 @@ const Kind = enum {
 /// subagent's turn, and it is not one of the numbered choices.
 pub const Choice = enum { retry, sign_in, change_model, open_screen, stop, cancel };
 
+/// The most choices any kind draws; the panel's option buffers hold this
+/// many. A kind with more choices fails to compile (`checkedChoices`).
+pub const max_choices = 5;
+
 const retry_and_sign_in = [_]Choice{ .retry, .sign_in, .change_model, .open_screen, .stop };
 const retry_and_model = [_]Choice{ .retry, .change_model, .open_screen, .stop };
 const retry_only = [_]Choice{ .retry, .open_screen, .stop };
@@ -42,11 +47,19 @@ const model_only = [_]Choice{ .change_model, .open_screen, .stop };
 
 const name_max_bytes = 64;
 const reason_max_bytes = recovery.Text.capacity;
-const detail_max_bytes = recovery.Text.capacity;
+pub const detail_max_bytes = recovery.Text.capacity;
+const model_missing_max_bytes = recovery.Text.capacity;
 
 /// The status text is `reason · what follows`. The keys live after that
 /// separator on most waits, so the card cuts there and draws them as choices.
 const reason_separator = " \u{b7} ";
+
+/// A kind's choice list, checked where it is compiled: a kind with more
+/// choices than the panel's buffers hold must not compile.
+fn checkedChoices(comptime list: []const Choice) []const Choice {
+    if (comptime list.len > max_choices) @compileError("wait card has more choices than the panel draws");
+    return list;
+}
 
 /// One subagent's wait, copied into the view that holds it. `asked` is the
 /// wait's place in its tree's order (`ChildAgent.wait_asked`): the view
@@ -65,6 +78,10 @@ pub const WaitCardPrompt = struct {
     /// which moves every second and must not freeze in the copy.
     detail: [detail_max_bytes]u8 = undefined,
     detail_len: usize = 0,
+    /// With a rejected request whose model is missing: the ID of the model
+    /// fx requested. Empty otherwise.
+    model_missing: [model_missing_max_bytes]u8 = undefined,
+    model_missing_len: usize = 0,
     selected: usize = 0,
 
     pub fn isActive(self: *const WaitCardPrompt) bool {
@@ -83,16 +100,35 @@ pub const WaitCardPrompt = struct {
         return self.detail[0..self.detail_len];
     }
 
+    fn modelMissingText(self: *const WaitCardPrompt) []const u8 {
+        return self.model_missing[0..self.model_missing_len];
+    }
+
+    /// Whether the rejected request named its model as missing, so the card
+    /// says so and offers Change model first.
+    fn isModelMissing(self: *const WaitCardPrompt) bool {
+        return self.kind == .rejected and self.model_missing_len > 0;
+    }
+
+    /// The reason the card's title starts from: the missing model named by its
+    /// ID, or the wait's own reason. `buf` holds the formatted
+    /// `Model '<id>' not found` reason.
+    pub fn titleReason(self: *const WaitCardPrompt, buf: []u8) []const u8 {
+        if (!self.isModelMissing()) return self.reasonText();
+        return fmt_rt.bufPrint(buf, "Model '{s}' not found", .{self.modelMissingText()}) catch "Model not found";
+    }
+
     pub fn clear(self: *WaitCardPrompt) void {
         self.* = .{};
     }
 
     pub fn choices(self: *const WaitCardPrompt) []const Choice {
         return switch (self.kind) {
-            .sign_in, .rejected => &retry_and_sign_in,
-            .quota, .too_long => &retry_and_model,
-            .content_filter => &retry_only,
-            .daily_limit => &model_only,
+            .rejected => if (self.model_missing_len > 0) checkedChoices(&model_only) else checkedChoices(&retry_and_sign_in),
+            .sign_in => checkedChoices(&retry_and_sign_in),
+            .quota, .too_long => checkedChoices(&retry_and_model),
+            .content_filter => checkedChoices(&retry_only),
+            .daily_limit => checkedChoices(&model_only),
         };
     }
 
@@ -121,16 +157,25 @@ pub const WaitCardPrompt = struct {
         const kind = Kind.of(status.need);
         const after_separator = @min(text.len, cut + reason_separator.len);
         const detail = if (kind == .sign_in and cut < text.len) text[after_separator..] else "";
+        const model_missing = if (kind == .rejected) status.model_missing.slice() else "";
+        const choices_changed = self.active and
+            (self.kind != kind or self.isModelMissing() != (kind == .rejected and model_missing.len > 0));
         const changed = !self.active or self.asked != asked or
             !std.mem.eql(u8, self.reasonText(), text[0..cut]) or
             !std.mem.eql(u8, self.detailText(), detail) or
-            !std.mem.eql(u8, self.nameText(), name);
+            !std.mem.eql(u8, self.modelMissingText(), model_missing) or
+            !std.mem.eql(u8, self.nameText(), name) or
+            choices_changed;
         self.active = true;
         self.asked = asked;
         self.kind = kind;
         self.name_len = copyInto(&self.name, name);
         self.reason_len = copyInto(&self.reason, text[0..cut]);
         self.detail_len = copyInto(&self.detail, detail);
+        self.model_missing_len = copyInto(&self.model_missing, model_missing);
+        // A different set of choices starts over at its first option, so a
+        // row number that named one action never names another.
+        if (choices_changed) self.selected = 0;
         if (self.selected >= self.choices().len) self.selected = 0;
         return changed;
     }
@@ -148,22 +193,56 @@ pub const WaitCardPrompt = struct {
     }
 };
 
+fn isEnter(byte: u8) bool {
+    return byte == '\r' or byte == '\n';
+}
+
 /// The Enter that follows a card's answer: the card hid the view's draft,
-/// and that Enter must not submit it. One keystroke is dropped; any other
-/// key disarms the guard, so a later Enter is the person's own.
+/// and that Enter must not submit it. When a picker the card opened holds the
+/// keys, Enter is dropped for the existing double-press window from the
+/// answer, so a double tap or a held key cannot pick an unseen row, while a
+/// deliberate Enter after the window still works. Any other key disarms the
+/// guard, so a later Enter is the person's own.
 pub const EnterGuard = struct {
     armed: bool = false,
+    armed_ms: i64 = 0,
 
-    pub fn arm(self: *EnterGuard) void {
+    pub const picker_window_ms = gesture_state.escape_clear_window_ms;
+
+    pub fn arm(self: *EnterGuard, now_ms: i64) void {
         self.armed = true;
+        self.armed_ms = now_ms;
+    }
+
+    pub fn disarm(self: *EnterGuard) void {
+        self.armed = false;
     }
 
     /// True when `byte` is the Enter to drop: a carriage return, or the line
-    /// feed some keys and pastes send for it.
+    /// feed some keys and pastes send for it. Spends the guard after any key.
     pub fn dropEnter(self: *EnterGuard, byte: u8) bool {
-        const drop = self.armed and (byte == '\r' or byte == '\n');
+        const drop = self.armed and isEnter(byte);
         self.armed = false;
         return drop;
+    }
+
+    /// True when `byte` is an Enter to drop while a picker the card opened
+    /// holds the keys. Repeated Enters inside the window keep it armed and
+    /// move the window forward, so a held key stays dropped until it is
+    /// released. Any other key, or an Enter after the window, spends the
+    /// guard.
+    pub fn dropEnterInWindow(self: *EnterGuard, byte: u8, now_ms: i64) bool {
+        if (!self.armed) return false;
+        if (!isEnter(byte)) {
+            self.armed = false;
+            return false;
+        }
+        if (now_ms - self.armed_ms > picker_window_ms) {
+            self.armed = false;
+            return false;
+        }
+        if (now_ms > self.armed_ms) self.armed_ms = now_ms;
+        return true;
     }
 };
 
@@ -223,18 +302,22 @@ test "wait card: the choices follow the kind, and the number a digit picks is th
     var card: WaitCardPrompt = .{};
     const Cases = struct {
         kind: Kind,
+        model_missing: []const u8 = "",
         choices: []const Choice,
     };
     const cases = [_]Cases{
         .{ .kind = .sign_in, .choices = &.{ .retry, .sign_in, .change_model, .open_screen, .stop } },
         .{ .kind = .rejected, .choices = &.{ .retry, .sign_in, .change_model, .open_screen, .stop } },
+        .{ .kind = .rejected, .model_missing = "openai/gpt-5", .choices = &.{ .change_model, .open_screen, .stop } },
         .{ .kind = .quota, .choices = &.{ .retry, .change_model, .open_screen, .stop } },
+        .{ .kind = .daily_limit, .choices = &.{ .change_model, .open_screen, .stop } },
         .{ .kind = .too_long, .choices = &.{ .retry, .change_model, .open_screen, .stop } },
         .{ .kind = .content_filter, .choices = &.{ .retry, .open_screen, .stop } },
     };
     var label_buf: [96]u8 = undefined;
     for (cases) |case| {
         card.kind = case.kind;
+        card.model_missing_len = copyInto(&card.model_missing, case.model_missing);
         const drawn = card.choices();
         try std.testing.expectEqual(case.choices.len, drawn.len);
         for (case.choices, drawn, 0..) |expected, actual, index| {
@@ -249,6 +332,7 @@ test "wait card: the choices follow the kind, and the number a digit picks is th
 
     // The labels say what the subagent's own screen offers.
     card.kind = .rejected;
+    card.model_missing_len = 0;
     card.name_len = copyInto(&card.name, "worker");
     try std.testing.expectEqualStrings("Retry", card.labelFor(.retry, &label_buf));
     try std.testing.expectEqualStrings("Sign in", card.labelFor(.sign_in, &label_buf));
@@ -267,25 +351,119 @@ test "wait card: the choices follow the kind, and the number a digit picks is th
     try std.testing.expectEqual(@as(usize, 0), card.selected);
 }
 
+test "wait card: a missing model keeps its ID, and the title names it" {
+    var card: WaitCardPrompt = .{};
+    var status = waitStatus(.rejected, "The provider rejected this request \u{b7} press Esc");
+    const missing = "google/gemini-4-neon-unknown";
+    @memcpy(status.model_missing.bytes[0..missing.len], missing);
+    status.model_missing.len = missing.len;
+    try std.testing.expect(card.sync(4, status, "worker"));
+    try std.testing.expectEqual(Kind.rejected, card.kind);
+    try std.testing.expectEqualStrings(missing, card.modelMissingText());
+    try std.testing.expect(card.isModelMissing());
+    var buf: [96]u8 = undefined;
+    try std.testing.expectEqualStrings("Model 'google/gemini-4-neon-unknown' not found", card.titleReason(&buf));
+    // The status row keeps its own wording.
+    try std.testing.expectEqualStrings("The provider rejected this request", card.reasonText());
+
+    // A rejected request with no missing model, and every other kind, keep
+    // their own reason.
+    const plain = waitStatus(.rejected, "The provider rejected this request \u{b7} press Esc");
+    try std.testing.expect(card.sync(5, plain, "worker"));
+    try std.testing.expect(!card.isModelMissing());
+    try std.testing.expectEqualStrings("The provider rejected this request", card.titleReason(&buf));
+    const quota = waitStatus(.quota, "Out of credits");
+    try std.testing.expect(card.sync(6, quota, "worker"));
+    try std.testing.expect(!card.isModelMissing());
+    try std.testing.expectEqualStrings("Out of credits", card.titleReason(&buf));
+}
+
+test "wait card: choices that change start over at the first option, and an unchanged update keeps the selection" {
+    var card: WaitCardPrompt = .{};
+    const sign_in = waitStatus(.sign_in, "Sign-in expired \u{b7} waiting 0s \u{b7} next try in 3m 00s");
+    try std.testing.expect(card.sync(9, sign_in, "worker"));
+    card.selected = 2; // Change model on the five-option card.
+    // The same wait one second later changes nothing, so the selection stays.
+    const later = waitStatus(.sign_in, "Sign-in expired \u{b7} waiting 1s \u{b7} next try in 2m 59s");
+    try std.testing.expect(card.sync(9, later, "worker"));
+    try std.testing.expectEqual(@as(usize, 2), card.selected);
+    try std.testing.expectEqual(Choice.change_model, card.highlighted().?);
+    // An identical status update keeps the selection too.
+    try std.testing.expect(!card.sync(9, later, "worker"));
+    try std.testing.expectEqual(@as(usize, 2), card.selected);
+
+    // The sign-in wait's own resend gets a 404: the card's options change to
+    // the three-option missing-model list, and the selection goes back to 0.
+    var missing_status = waitStatus(.rejected, "The provider rejected this request \u{b7} press Esc");
+    const id = "google/gemini-4-neon-unknown";
+    @memcpy(missing_status.model_missing.bytes[0..id.len], id);
+    missing_status.model_missing.len = id.len;
+    try std.testing.expect(card.sync(9, missing_status, "worker"));
+    try std.testing.expectEqual(@as(usize, 0), card.selected);
+    try std.testing.expectEqual(Choice.change_model, card.highlighted().?);
+    card.selected = 2;
+    // A rejected request that is not a missing model has another option
+    // list, so its selection starts over too.
+    const rejected = waitStatus(.rejected, "The provider rejected this request \u{b7} press Esc");
+    try std.testing.expect(card.sync(10, rejected, "worker"));
+    try std.testing.expectEqual(@as(usize, 0), card.selected);
+    try std.testing.expectEqual(Choice.retry, card.highlighted().?);
+}
+
 test "wait card: the Enter after an answer is dropped once, and any other key disarms it" {
     var guard: EnterGuard = .{};
     try std.testing.expect(!guard.dropEnter('\r'));
 
-    guard.arm();
+    guard.arm(100);
     try std.testing.expect(guard.dropEnter('\r'));
     // Only that one Enter: the next one is the person's own.
     try std.testing.expect(!guard.dropEnter('\r'));
 
     // Any other key is that keystroke's own, and disarms the guard.
-    guard.arm();
+    guard.arm(200);
     try std.testing.expect(!guard.dropEnter('a'));
     try std.testing.expect(!guard.dropEnter('\r'));
 
     // A line feed is the Enter some keys and pastes send, so it is dropped
     // too: the draft it would submit is the same one.
-    guard.arm();
+    guard.arm(300);
     try std.testing.expect(guard.dropEnter('\n'));
     try std.testing.expect(!guard.dropEnter('\n'));
+}
+
+test "wait card: a picker the card opened drops Enter through the double-press window, repeats included" {
+    var guard: EnterGuard = .{};
+    const window = EnterGuard.picker_window_ms;
+    try std.testing.expect(!guard.dropEnterInWindow('\r', 100));
+
+    guard.arm(100);
+    // A held key repeats inside the window: every repeat is dropped, and
+    // each one moves the window forward.
+    try std.testing.expect(guard.dropEnterInWindow('\r', 120));
+    try std.testing.expect(guard.dropEnterInWindow('\r', 120 + window));
+    try std.testing.expect(guard.dropEnterInWindow('\n', 120 + window + 30));
+    // Once the repeats stop, the first Enter after the window is the
+    // person's own and works the first time.
+    try std.testing.expect(!guard.dropEnterInWindow('\r', 120 + window + 30 + window + 1));
+    try std.testing.expect(!guard.armed);
+
+    // Any other key ends the guard, even inside the window.
+    guard.arm(1_000);
+    try std.testing.expect(!guard.dropEnterInWindow('a', 1_010));
+    try std.testing.expect(!guard.dropEnterInWindow('\r', 1_020));
+    try std.testing.expect(!guard.armed);
+
+    // An Enter after the window is the person's own, and spends the guard.
+    guard.arm(2_000);
+    try std.testing.expect(!guard.dropEnterInWindow('\r', 2_000 + window + 1));
+    try std.testing.expect(!guard.armed);
+}
+
+test "wait card: every kind's choices fit the panel buffer" {
+    try std.testing.expect(max_choices > 0);
+    for ([_][]const Choice{ &retry_and_sign_in, &retry_and_model, &retry_only, &model_only }) |list| {
+        try std.testing.expect(list.len <= max_choices);
+    }
 }
 
 test "wait card: a cut name and reason stay valid text" {

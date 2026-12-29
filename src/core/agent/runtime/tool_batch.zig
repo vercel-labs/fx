@@ -262,7 +262,7 @@ pub fn isLiveAuthorityNotExecuted(execution: *const ToolExecutionResult) bool {
 pub noinline fn recordToolActivity(hooks: *const AgentRuntimeDeps, call: ToolCall, phase: runtime_deps.ToolActivityPhase, step_ctx: TraceContext) void {
     const recorder = hooks.tool_activity_recorder orelse return;
     recorder.record(call.id, call.name, phase) catch |err| {
-        debug_trace.eventf("subagent", "tool_activity_projection_lag", step_ctx, "call_id={s} tool_name={s} phase={s} outcome={s}", .{ call.id, call.name, @tagName(phase), @errorName(err) });
+        debug_trace.eventf("subagent", "tool_activity_projection_lag", step_ctx, "call_id={s} tool_name={s} phase={s} outcome={t}", .{ call.id, call.name, @tagName(phase), err });
     };
 }
 
@@ -477,8 +477,8 @@ pub fn processCommittedFileResult(
     ) catch |err| blk: {
         debug_trace.logf(
             "session",
-            "committed file resume presentation unavailable call_id={s} err={s}",
-            .{ tool_call.id, @errorName(err) },
+            "committed file resume presentation unavailable call_id={s} err={t}",
+            .{ tool_call.id, err },
         );
         break :blk null;
     };
@@ -553,8 +553,8 @@ pub fn processCommittedFileResult(
             "tool",
             "committed_status_publication_failed",
             step_ctx,
-            "call_id={s} name={s} err={s}",
-            .{ tool_call.id, tool_call.name, @errorName(err) },
+            "call_id={s} name={s} err={t}",
+            .{ tool_call.id, tool_call.name, err },
         );
     };
     if (execution.deferred_tool_completion) |deferred_completion| {
@@ -588,8 +588,8 @@ pub fn processCommittedFileResult(
                 "tool",
                 "committed_reporting_warning_failed",
                 step_ctx,
-                "call_id={s} name={s} err={s}",
-                .{ tool_call.id, tool_call.name, @errorName(err) },
+                "call_id={s} name={s} err={t}",
+                .{ tool_call.id, tool_call.name, err },
             );
         };
     }

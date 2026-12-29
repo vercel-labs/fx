@@ -2682,12 +2682,16 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Ask a subagent to look at the images.");
     const card = await session.waitForPane(
-      (pane) => childCalls.length === 3 && pane.includes("sizer: The provider rejected this request") && pane.includes("Change model"),
+      (pane) =>
+        childCalls.length === 3 &&
+        pane.includes("The provider rejected this request. What should fx do?") &&
+        pane.includes("Stop sizer") &&
+        pane.includes("Change model"),
       TIMEOUT,
     );
     // Each size refusal left out one more image, down to none.
     expect(childCalls).toEqual([{ model: MODEL, pngs: 2 }, { model: MODEL, pngs: 1 }, { model: MODEL, pngs: 0 }]);
-    const option = card.split("\n").map((line) => line.match(/^\s*(?:[▸›>]\s*)?(\d)\.?\s+(.*)$/))
+    const option = card.split("\n").map((line) => line.match(/^\s*(\d)\)\s+(.*)$/))
       .find((match) => match?.[2].includes("Change model"));
     if (!option) throw new Error(`no Change model option in:\n${card}`);
     await session.sendKeys(option[1]);
@@ -2696,7 +2700,11 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     await session.sendKeys("Enter");
     // The child either answers on the picked model, or waits on the card again.
     await session.waitForPane(
-      (pane) => childCalls.length >= 5 || (childCalls.length === 4 && pane.includes("sizer: The provider rejected this request")),
+      (pane) =>
+        childCalls.length >= 5 ||
+        (childCalls.length === 4 &&
+          pane.includes("The provider rejected this request. What should fx do?") &&
+          pane.includes("Stop sizer")),
       TIMEOUT,
     );
     // The picked model starts with both images, and its own size refusal
@@ -2779,11 +2787,14 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Ask a subagent to look at the image.");
     const card = await session.waitForPane(
-      (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Change model"),
+      (pane) =>
+        pane.includes("The provider rejected this request. What should fx do?") &&
+        pane.includes("Stop refuser") &&
+        pane.includes("Change model"),
       TIMEOUT,
     );
     expect(childCalls).toEqual([{ model: MODEL, pngs: 1 }, { model: MODEL, pngs: 0 }]);
-    const option = card.split("\n").map((line) => line.match(/^\s*(?:[▸›>]\s*)?(\d)\.?\s+(.*)$/))
+    const option = card.split("\n").map((line) => line.match(/^\s*(\d)\)\s+(.*)$/))
       .find((match) => match?.[2].includes("Change model"));
     if (!option) throw new Error(`no Change model option in:\n${card}`);
     await session.sendKeys(option[1]);
@@ -2792,7 +2803,11 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     await session.sendKeys("Enter");
     // The child either answers on the picked model, or waits on the card again.
     await session.waitForPane(
-      (pane) => childCalls.length >= 4 || (childCalls.length === 3 && pane.includes("refuser: The provider rejected this request")),
+      (pane) =>
+        childCalls.length >= 4 ||
+        (childCalls.length === 3 &&
+          pane.includes("The provider rejected this request. What should fx do?") &&
+          pane.includes("Stop refuser")),
       TIMEOUT,
     );
     // The picked model refused the image too, and got its own resend without it.
@@ -2945,12 +2960,15 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Ask a subagent to say hello.");
     const card = await session.waitForPane(
-      (pane) => childModels.length === 4 && pane.includes("filtered: Blocked by the content filter") && pane.includes("Open filtered's screen"),
+      (pane) =>
+        childModels.length === 4 &&
+        pane.includes("Blocked by the content filter. What should fx do?") &&
+        pane.includes("Open filtered's screen"),
       TIMEOUT,
     );
     // The card offers no model change for a block, so the person opens the
     // subagent's screen and types the model there.
-    const option = card.split("\n").map((line) => line.match(/^\s*(?:[▸›>]\s*)?(\d)\.?\s+(.*)$/))
+    const option = card.split("\n").map((line) => line.match(/^\s*(\d)\)\s+(.*)$/))
       .find((match) => match?.[2].includes("Open filtered's screen"));
     if (!option) throw new Error(`no Open screen option in:\n${card}`);
     await session.sendKeys(option[1]);
@@ -3036,9 +3054,12 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Ask a subagent to look at the image.");
     const onCard = (calls: number) => (pane: string) =>
-      childCalls.length === calls && pane.includes("refuser: The provider rejected this request") && pane.includes("Change model");
+      childCalls.length === calls &&
+      pane.includes("The provider rejected this request. What should fx do?") &&
+      pane.includes("Stop refuser") &&
+      pane.includes("Change model");
     const pick = async (card: string, model: string) => {
-      const option = card.split("\n").map((line) => line.match(/^\s*(?:[▸›>]\s*)?(\d)\.?\s+(.*)$/))
+      const option = card.split("\n").map((line) => line.match(/^\s*(\d)\)\s+(.*)$/))
         .find((match) => match?.[2].includes("Change model"));
       if (!option) throw new Error(`no Change model option in:\n${card}`);
       await session!.sendKeys(option[1]);

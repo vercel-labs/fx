@@ -316,7 +316,7 @@ pub const Registry = struct {
         return .{ .parent_id = try alloc.dupe(u8, parent_id) };
     }
 
-    pub fn deinit(self: *Registry, alloc: Allocator) void {
+    pub noinline fn deinit(self: *Registry, alloc: Allocator) void {
         alloc.free(self.parent_id);
         for (self.children) |*child| child.deinit(alloc);
         if (self.children.len > 0) alloc.free(self.children);
@@ -2627,7 +2627,7 @@ fn leaveOut(alloc: Allocator, unread: *std.ArrayList(Unread), entry: session_ada
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
     const name = try foldedName(scratch.allocator(), entry);
-    debug_trace.logf("subagent", "child left out child={s} agent={s} work_id={s} err={s}: its saved lines are not what fx writes", .{ entry.id, name orelse "", entry.work_id, @errorName(err) });
+    debug_trace.logf("subagent", "child left out child={s} agent={s} work_id={s} err={t}: its saved lines are not what fx writes", .{ entry.id, name orelse "", entry.work_id, err });
     try unread.ensureUnusedCapacity(alloc, 1);
     const id = try alloc.dupe(u8, entry.id);
     errdefer alloc.free(id);
