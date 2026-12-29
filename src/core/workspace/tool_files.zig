@@ -871,3 +871,32 @@ test "tool_files.list with max_depth omits boundary skipped directories and keep
     try std.testing.expectEqualStrings("build", d2.skipped_by_name.names[0]);
     try std.testing.expectEqualStrings("node_modules", d2.skipped_by_name.names[1]);
 }
+
+fn scanPolicy(alloc: Allocator, policy: c_int) !void {
+    const probe = @import("../shared/dataless_policy_probe.zig");
+    if (!probe.is_macos) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    for (0..24) |i| {
+        var name_buf: [16]u8 = undefined;
+        try tmp.dir.createDirPath(io, try std.mem.print(&name_buf, "d{d:0>2}", .{i}));
+    }
+    const root = try @import("../shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const old = probe.threadPolicy();
+    defer _ = probe.setThreadPolicy(old);
+    _ = probe.setThreadPolicy(policy);
+    probe.Probe.start(policy);
+    defer probe.Probe.stop();
+    var result = try indexer.scan(alloc, root, .{ .max_workers = 8 }, null);
+    defer result.deinit();
+    probe.Probe.stop();
+    try probe.Probe.verify(true);
+}
+test "scan helper threads keep the caller's dataless read policy" {
+    try scanPolicy(std.testing.allocator, 1);
+}
+test "a scan from an unguarded caller leaves helper threads at the default" {
+    try scanPolicy(std.testing.allocator, 0);
+}

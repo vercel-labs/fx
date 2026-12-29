@@ -147,8 +147,9 @@ fn collectDirectoryMatchesWithOptions(
     const listing = try listCandidates(scratch, arena, workspace_root, absolute_root, ignored_names, include, list_options);
     var matches: std.ArrayList(Match) = .empty;
     errdefer matches.deinit(arena);
-    const truncated_reason = try scanCandidateList(scratch, arena, workspace_root, absolute_root, listing.files, pattern, case_insensitive, include, &matches);
-    return finishMatches(arena, &matches, truncated_reason, .fromListing(listing));
+    var stats = CandidateStats.fromListing(listing);
+    const truncated_reason = try scanCandidateList(scratch, arena, workspace_root, absolute_root, listing.files, pattern, case_insensitive, include, &matches, &stats.incomplete);
+    return finishMatches(arena, &matches, truncated_reason, stats);
 }
 
 fn collectDirectoryFilesWithOptions(
@@ -165,8 +166,9 @@ fn collectDirectoryFilesWithOptions(
     const listing = try listCandidates(scratch, arena, workspace_root, absolute_root, ignored_names, include, list_options);
     var files: std.ArrayList([]const u8) = .empty;
     errdefer files.deinit(arena);
-    const truncated_reason = try scanCandidateFiles(scratch, arena, workspace_root, absolute_root, listing.files, pattern, case_insensitive, include, &files);
-    return finishFiles(arena, &files, truncated_reason, .fromListing(listing));
+    var stats = CandidateStats.fromListing(listing);
+    const truncated_reason = try scanCandidateFiles(scratch, arena, workspace_root, absolute_root, listing.files, pattern, case_insensitive, include, &files, &stats.incomplete);
+    return finishFiles(arena, &files, truncated_reason, stats);
 }
 
 fn countDirectoryMatchesWithOptions(
@@ -181,9 +183,10 @@ fn countDirectoryMatchesWithOptions(
     list_options: tool_files.Options,
 ) !CountResult {
     const listing = try listCandidates(scratch, arena, workspace_root, absolute_root, ignored_names, include, list_options);
+    var stats = CandidateStats.fromListing(listing);
     var count_result: CountResult = .{ .candidate_cap = listing.candidate_cap };
-    try countCandidateList(scratch, workspace_root, absolute_root, listing.files, pattern, case_insensitive, include, &count_result);
-    return finishCount(count_result, .fromListing(listing));
+    try countCandidateList(scratch, workspace_root, absolute_root, listing.files, pattern, case_insensitive, include, &count_result, &stats.incomplete);
+    return finishCount(count_result, stats);
 }
 
 fn listCandidates(
@@ -469,6 +472,7 @@ const FileOutcome = struct {
     matches: []const Match = &.{},
     matched: bool = false,
     matching_lines: usize = 0,
+    dataless: bool = false,
 };
 
 /// Shared state of one parallel content scan. Merging in candidate order makes
@@ -496,6 +500,7 @@ const ParallelScan = struct {
     /// first file of the earliest batch that ran out of memory.
     done_matches: usize = 0,
     out_of_memory_from: ?usize = null,
+    caller_policy: ?i32 = null,
 
     /// Frees every worker's matches. Call after the merge.
     fn deinit(self: *ParallelScan) void {
@@ -503,6 +508,8 @@ const ParallelScan = struct {
     }
 
     fn run(self: *ParallelScan, worker: usize) void {
+        const policy = io_mod.dataless_policy.adopt(self.caller_policy);
+        defer policy.restore();
         const work = self.worker_arenas[worker].allocator();
         var buffers: ScanBuffers = undefined;
         buffers.init();
@@ -534,6 +541,7 @@ const ParallelScan = struct {
                 var local: std.ArrayList(Match) = .empty;
                 _ = scanFileAt(work, candidate.display_path, candidate.file, self.pattern, self.case_insensitive, buffers, &local) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
+                    if (io_mod.dataless_policy.handleIsDataless(candidate.file)) self.outcomes[index].dataless = true;
                     logScanSkipped(candidate.display_path, err);
                     return;
                 };
@@ -542,6 +550,7 @@ const ParallelScan = struct {
             .files_with_matches => {
                 const matched = fileHasMatchAt(work, candidate.display_path, candidate.file, self.pattern, self.case_insensitive, buffers) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
+                    if (io_mod.dataless_policy.handleIsDataless(candidate.file)) self.outcomes[index].dataless = true;
                     logScanSkipped(candidate.display_path, err);
                     return;
                 };
@@ -550,6 +559,7 @@ const ParallelScan = struct {
             .count => {
                 const file_count = countFileAt(work, candidate.display_path, candidate.file, self.pattern, self.case_insensitive, buffers) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
+                    if (io_mod.dataless_policy.handleIsDataless(candidate.file)) self.outcomes[index].dataless = true;
                     logScanSkipped(candidate.display_path, err);
                     return;
                 };
@@ -581,6 +591,11 @@ const ParallelScan = struct {
         self.done_matches += batch_matches;
         if (self.done_matches >= limit) self.stop.store(true, .release);
     }
+
+    fn hasDatalessSkipped(self: *const ParallelScan) bool {
+        for (self.outcomes) |outcome| if (outcome.dataless) return true;
+        return false;
+    }
 };
 
 fn workerCount(files: usize) usize {
@@ -593,6 +608,7 @@ fn workerCount(files: usize) usize {
 /// included. A helper that cannot start leaves its share to the others. Running
 /// out of memory is recorded in `out_of_memory_from` for the caller to judge.
 fn runParallelScan(scan: *ParallelScan) void {
+    scan.caller_policy = io_mod.dataless_policy.threadValue();
     const helpers = workerCount(scan.files.len) - 1;
     var threads: [max_scan_workers]std.Thread = undefined;
     var started: usize = 0;
@@ -651,6 +667,7 @@ fn scanCandidateList(
     case_insensitive: bool,
     include: ?glob_pattern.Pattern,
     matches: *std.ArrayList(Match),
+    incomplete: *bool,
 ) !?TruncatedReason {
     var work_state = std.heap.ArenaAllocator.init(scratch);
     defer work_state.deinit();
@@ -659,6 +676,7 @@ fn scanCandidateList(
     var scan = try initParallelScan(work, scratch, workspace_root, provider_root, files, pattern, case_insensitive, .matches);
     defer scan.deinit();
     runParallelScan(&scan);
+    if (scan.hasDatalessSkipped()) incomplete.* = true;
     return mergeMatches(arena, &scan, matches);
 }
 
@@ -688,6 +706,7 @@ fn scanCandidateFiles(
     case_insensitive: bool,
     include: ?glob_pattern.Pattern,
     files: *std.ArrayList([]const u8),
+    incomplete: *bool,
 ) !?TruncatedReason {
     var work_state = std.heap.ArenaAllocator.init(scratch);
     defer work_state.deinit();
@@ -696,6 +715,7 @@ fn scanCandidateFiles(
     var scan = try initParallelScan(work, scratch, workspace_root, provider_root, selected, pattern, case_insensitive, .files_with_matches);
     defer scan.deinit();
     runParallelScan(&scan);
+    if (scan.hasDatalessSkipped()) incomplete.* = true;
     return mergeFiles(arena, &scan, files);
 }
 
@@ -723,6 +743,7 @@ fn countCandidateList(
     case_insensitive: bool,
     include: ?glob_pattern.Pattern,
     count_result: *CountResult,
+    incomplete: *bool,
 ) !void {
     var work_state = std.heap.ArenaAllocator.init(scratch);
     defer work_state.deinit();
@@ -733,6 +754,7 @@ fn countCandidateList(
     runParallelScan(&scan);
     // A count needs every file.
     if (scan.out_of_memory_from != null) return error.OutOfMemory;
+    if (scan.hasDatalessSkipped()) incomplete.* = true;
     for (scan.outcomes) |outcome| {
         if (outcome.matching_lines == 0) continue;
         count_result.matching_files += 1;
@@ -2106,4 +2128,28 @@ test "files_with_matches stops at file_collection_cap and respects OOM order" {
     short.out_of_memory_from = file_collection_cap - 1;
     var partial: std.ArrayList([]const u8) = .empty;
     try std.testing.expectError(error.OutOfMemory, mergeFiles(work, &short, &partial));
+}
+test "grep helper threads keep the calling thread's dataless read policy" {
+    const probe = @import("../shared/dataless_policy_probe.zig");
+    if (!probe.is_macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    alloc.free(try writeTempFile(alloc, &tmp, "target.txt", "needle\n"));
+    for (0..80) |i| {
+        var buf: [32]u8 = undefined;
+        try tmp.dir.symLink(std.testing.io, "target.txt", try std.mem.print(&buf, "f{d:0>4}.txt", .{i}), .{});
+    }
+    const root = try workspaceRoot(alloc, tmp);
+    defer alloc.free(root);
+    const keep = probe.threadPolicy();
+    defer _ = probe.setThreadPolicy(keep);
+    _ = probe.setThreadPolicy(1);
+    probe.Probe.start(1);
+    defer probe.Probe.stop();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    _ = try collectDirectoryMatches(alloc, arena_state.allocator(), root, root, "needle", false, null);
+    probe.Probe.stop();
+    try probe.Probe.verify(true);
 }

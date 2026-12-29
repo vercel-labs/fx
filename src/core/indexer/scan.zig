@@ -233,6 +233,7 @@ const Shared = struct {
     stop_clock: OptionalStopClock = default_stop_clock,
     file_filter: ?FileFilter = null,
     max_depth: ?usize = null,
+    caller_policy: ?i32 = null,
     collect_limit: usize,
     max_visited_files: usize,
     scan_started_ns: i64,
@@ -395,6 +396,7 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*const 
         .stop_clock = options.stop_clock,
         .file_filter = options.file_filter,
         .max_depth = options.max_depth,
+        .caller_policy = io_mod.dataless_policy.threadValue(),
         .collect_limit = std.math.mul(usize, options.candidate_cap, collect_factor) catch std.math.maxInt(usize),
         .max_visited_files = options.max_visited_files,
         .scan_started_ns = scan_started_ns,
@@ -624,6 +626,8 @@ fn runMain(shared: *Shared, workers: []Worker) void {
 }
 
 fn runHelper(shared: *Shared, worker: *Worker) void {
+    const policy = io_mod.dataless_policy.adopt(shared.caller_policy);
+    defer policy.restore();
     while (shared.take()) |job| process(shared, worker, job);
 }
 
