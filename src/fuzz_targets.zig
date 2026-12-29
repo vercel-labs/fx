@@ -12,7 +12,6 @@ test {
     _ = @import("acp/mcp_servers.zig");
     _ = @import("acp/server.zig");
     _ = @import("builtins/context.zig");
-    _ = @import("builtins/gateway/typesafe_permission_reviewer.zig");
     _ = @import("builtins/skills.zig");
     _ = @import("acp/prompt.zig");
     _ = @import("core/agent/assistant_presentation.zig");
@@ -148,6 +147,7 @@ test {
     _ = @import("core/subagent/child_state.zig");
     _ = @import("core/subagent/live_metrics.zig");
     _ = @import("core/subagent/reports.zig");
+    _ = @import("core/subagent/tool_host.zig");
     _ = @import("core/terminal/engine.zig");
     _ = @import("core/terminal/native_session.zig");
     _ = @import("core/terminal/shell_snapshot.zig");

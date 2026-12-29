@@ -96,3 +96,9 @@ core.session.session_authority.requireAuthorityFenceAbsent
 core.session.session_discovery.classifySchemaV3Candidate
 core.session.session_display_metadata.readSidecarOrFallback
 core.session.session_log.openManagedFile
+
+# Linux status (when ~/.fx exists)
+core.shared.io.handlePathAlloc
+core.shared.io.dirRealpathAlloc
+core.auth.store.placeOf
+core.hosts.native_secret_store.keyPlace
