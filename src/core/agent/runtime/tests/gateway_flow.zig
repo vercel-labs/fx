@@ -21432,6 +21432,31 @@ test "processQueuedPrompt refuses preflight unavailable and authority errors wit
     try expectPreflightStop(.codex, .chatgpt_subscription, un, un, "refused_unavailable");
     try expectPreflightStop(.codex, .chatgpt_subscription, error.ChatGptAccountChanged, chg, "refused_authority");
     try expectPreflightStop(.google, .google_subscription, error.GoogleAccountChanged, chg, "refused_authority");
+    try expectPreflightStop(.gateway, .fx_login, un, un, null);
+    try expectPreflightStop(.gateway, .fx_login, error.ChatGptAccountChanged, chg, null);
+}
+
+test "processQueuedPrompt lets interactive fx_login reach recovery instead of aborting on preflight refusal" {
+    const t = std.testing;
+    for ([_]anyerror{ error.CredentialRefreshUnavailable, error.ChatGptAccountChanged }) |err| {
+        var gw = FakeGateway.init(t.allocator, &.{.{ .content = "ok" }});
+        defer gw.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(t.allocator);
+        defer hooks.deinit();
+        var cont: std.atomic.Value(bool) = .init(false);
+        hooks.credential_refresh_error = err;
+        var fix = PromptFixture{};
+        var cfg = fix.config();
+        cfg.recovery_continue_flag = &cont;
+        var job = fix.job();
+        job.provider = .gateway;
+        job.credential_source = .fx_login;
+        job.api_key = @constCast("held-tok-a");
+        job.account_id = @constCast("acct-a");
+        try runFakePrompt(&gw, &hooks, cfg, job);
+        try t.expectEqual(@as(usize, 1), gw.request_api_keys.items.len);
+        try t.expectEqualStrings("held-tok-a", gw.request_api_keys.items[0]);
+    }
 }
 
 test "processQueuedPrompt clears sign_in_detail across resend retry so subsequent HTTP error keeps its detail" {

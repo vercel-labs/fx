@@ -13472,6 +13472,12 @@ test "ACP title paths keep the captured TurnSignIn when live state switches acco
         .user = .{ .text = @constCast("fix title auth isolation") },
         .assistant = @constCast("done"),
     } });
+    const acct_a_json =
+        "{\"version\":2,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
+        "\"access_token\":\"tok-acct-a\",\"refresh_token\":\"refresh\"," ++
+        "\"expires_at_ms\":4102444800000,\"scope\":\"openid offline_access\"," ++
+        "\"token_type\":\"Bearer\",\"team_id\":\"team-shared\",\"account_id\":\"acct-a\"}";
+    try oauth_session.seedLoginForTest(alloc, null, acct_a_json);
     try Helpers.adopt(&state, alloc, "tok-acct-a", "acct-a", "team-shared", .fx_login, stored_login_testing.far_future_ms);
 
     var hook: Hook = .{ .state = &state, .alloc = alloc };

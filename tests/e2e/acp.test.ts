@@ -32727,7 +32727,7 @@ function startAcpFakeGoogle(options: { modelList?: object; refuseModelList?: boo
   const apiKey = "AIza-fake-acp-gemini-key";
   const modelRequests: Array<{ path: string; apiKey: string | null }> = [];
   const requests: Array<{
-    path: string; apiKey: string | null; authorization: string | null; model: string; thinkingLevel: string | null;
+    path: string; apiKey: string | null; authorization?: string; model: string; thinkingLevel: string | null;
   }> = [];
   let titleCount = 0;
 
@@ -32757,10 +32757,11 @@ function startAcpFakeGoogle(options: { modelList?: object; refuseModelList?: boo
           titleCount += 1;
           return geminiText(model, `int_title_${titleCount}`, "Saved ACP Google Session");
         }
+        const authorization = request.headers.get("authorization");
         requests.push({
           path: url.pathname,
           apiKey: request.headers.get("x-goog-api-key"),
-          authorization: request.headers.get("authorization"),
+          ...(authorization !== null ? { authorization } : {}),
           model,
           thinkingLevel: typeof body?.generation_config?.thinking_level === "string"
             ? body.generation_config.thinking_level

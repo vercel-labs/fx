@@ -16476,11 +16476,15 @@ fn processQueuedPromptLoop(
                 };
                 credential_reload_pending = false;
             }
+            // Interactive fx_login keeps its sign-in recovery wait rather than
+            // failing on preflight when a login was retired or another account
+            // signed in.
+            const interactive_fx_login = job.credential_source == .fx_login and request_recovery.canAskUser();
             switch (preflight_refusal) {
                 .none => {},
                 .google_no_active_account => return error.GoogleNoActiveAccount,
-                .credential_unavailable => return error.CredentialRefreshUnavailable,
-                .authority_changed => return error.CredentialAuthorityChanged,
+                .credential_unavailable => if (!interactive_fx_login) return error.CredentialRefreshUnavailable,
+                .authority_changed => if (!interactive_fx_login) return error.CredentialAuthorityChanged,
             }
             provider_prompt = try build_provider_prompt_with_response_language_control(
                 attempt_arena,
