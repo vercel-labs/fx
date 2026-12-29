@@ -21016,15 +21016,6 @@ fn permIdKeyField(canonical: []const u8, index: usize) ![]const u8 {
     unreachable;
 }
 
-fn permIdPrintTrace(trace: *debug_trace.TestTraceFile, alloc: Allocator) void {
-    const text = trace.read(alloc, 64 * 1024) catch return;
-    defer alloc.free(text);
-    var it = std.mem.splitScalar(u8, text, '\n');
-    while (it.next()) |line| {
-        if (std.mem.find(u8, line, "perm_identity.") != null) std.debug.print("trace: {s}\n", .{line});
-    }
-}
-
 test "permission identity: workspace_clean admission resists reserved prefix spoofing" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -21040,7 +21031,6 @@ test "permission identity: workspace_clean admission resists reserved prefix spo
 
     var trace = try debug_trace.TestTraceFile.start(alloc, "perm-id-ws.log", "permission");
     defer trace.deinit(alloc);
-    errdefer permIdPrintTrace(&trace, alloc);
 
     const cmds = [_][]const u8{
         "echo hi",
@@ -21107,7 +21097,6 @@ test "permission identity: remembered deny_key stays disjoint from profiled, rem
 
     var trace = try debug_trace.TestTraceFile.start(alloc, "perm-id-deny.log", "permission");
     defer trace.deinit(alloc);
-    errdefer permIdPrintTrace(&trace, alloc);
 
     const vu = try permIdCall(arena, "shell", "vu", "ls", ",\"profile\":\"user\"");
     const vc = try permIdCall(arena, "shell", "vc", "ls", ",\"profile\":\"clean\"");
