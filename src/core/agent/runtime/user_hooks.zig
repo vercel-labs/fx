@@ -148,6 +148,10 @@ pub const TurnHooks = struct {
         return runtime.wants(name, match_value, self.trust_required);
     }
 
+    pub fn hasPreCompactAuto(self: *const TurnHooks) bool {
+        return self.wants(.pre_compact, "auto");
+    }
+
     /// `wants` for a tool event: a hook listens for the tool's own name or,
     /// for an MCP tool, for its permission name or a name an older fx gave it.
     /// It asks about the event a dispatch would run (`matchingEvent`), so it

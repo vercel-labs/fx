@@ -162,6 +162,35 @@ pub inline fn optUsize(buf: *[20]u8, value: ?usize) []const u8 {
     return optU64(buf, if (value) |n| @as(u64, @intCast(n)) else null);
 }
 
+const DebugOnly = if (enabled and debug_trace.async_compaction_enabled) struct {
+    threadlocal var active: bool = false;
+} else struct {};
+
+pub fn setDebugOnly(value: bool) bool {
+    if (comptime !(enabled and debug_trace.async_compaction_enabled)) return false;
+    defer DebugOnly.active = value;
+    return DebugOnly.active;
+}
+
+pub noinline fn failureAt(ctx: *const debug_trace.TraceContext, kind: Kind, err_name: ?[]const u8) void {
+    if (comptime !debug_trace.async_compaction_enabled) return;
+    if (comptime enabled) {
+        const prefix = if (err_name != null) "origin=background err=" else "origin=background";
+        const tail = err_name orelse "";
+        var buf: [max_detail_bytes]u8 = undefined;
+        const take = @min(tail.len, buf.len - prefix.len);
+        @memcpy(buf[0..prefix.len], prefix);
+        @memcpy(buf[prefix.len..][0..take], tail[0..take]);
+        recordFormatted(kind, ctx, err_name != null, buf[0 .. prefix.len + take], take < tail.len);
+    }
+    if (err_name) |name| switch (kind) {
+        inline .credential_unauthorized, .provider_block_failed, .transaction_failed, .summary_too_long, .summary_incomplete, .summary_tool_call_rejected, .summary_truncated, .summary_transport_failed => |k| {
+            debug_trace.eventf(trace_scope, @tagName(k), ctx.*, "origin=background err={s}", .{name});
+        },
+        else => {},
+    } else if (kind == .committed) debug_trace.eventf(trace_scope, "committed", ctx.*, "origin=background", .{});
+}
+
 // Format into a bounded scratch buffer via `fmt_rt.print` (preserving the
 // exact written prefix on overflow) and delegate `Event` assembly and ring
 // mutation to a single `noinline` helper.
@@ -177,6 +206,7 @@ inline fn record(kind: Kind, ctx: debug_trace.TraceContext, failed: bool, compti
 }
 
 noinline fn recordFormatted(kind: Kind, ctx: *const debug_trace.TraceContext, failed: bool, detail: []const u8, truncated: bool) void {
+    if (comptime enabled and debug_trace.async_compaction_enabled) if (DebugOnly.active) return;
     // The detail may hold the look-ahead byte; cut it back on a UTF-8
     // boundary before it is stored.
     const kept = text_utils.utf8PrefixByBytes(detail, max_detail_bytes);

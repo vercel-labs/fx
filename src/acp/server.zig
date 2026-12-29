@@ -12,6 +12,7 @@ const io_mod = @import("../core/shared/io.zig");
 const host_target = @import("../core/hosts/target.zig");
 const hooks_host = @import("../core/hooks_host/hooks_host.zig");
 const closer = @import("../core/agent/runtime/closer.zig");
+const background_compaction = @import("../core/agent/runtime/background_compaction.zig");
 const runtime_user_hooks = @import("../core/agent/runtime/user_hooks.zig");
 const runtime_lifecycle = @import("../core/agent/runtime/lifecycle.zig");
 const sandbox_policy = if (host_target.is_wasm) struct {} else @import("../core/runner/runner.zig");
@@ -678,7 +679,8 @@ pub const ServerState = struct {
         self.pending_outbound.deinit(self.alloc);
         clearPendingLegacyUrls(self);
         self.pending_legacy_urls.deinit(self.alloc);
-        self.configured_providers.deinit(self.alloc);
+        if (comptime build_options.libfx or @import("builtin").is_test) background_compaction.drainLeft(true);
+        if ((comptime build_options.libfx or @import("builtin").is_test) or !background_compaction.hasLeftJobs()) self.configured_providers.deinit(self.alloc);
     }
 };
 
@@ -1289,6 +1291,7 @@ fn destroyActiveSession(state: *ServerState) void {
             h.destroy();
         };
     }
+    active.session_rt.agent.leaveBgCompaction(state.alloc);
     active.session_rt.deinit(state.alloc);
     // Before the session closes: a start capture still running uses it.
     active.turn_capture.deinit();

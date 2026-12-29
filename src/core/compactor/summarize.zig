@@ -33,6 +33,8 @@ const progress = @import("progress.zig");
 const lint = @import("lint.zig");
 const compacted_records = @import("records.zig");
 const trace = @import("trace.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
+const bg_enabled = debug_trace.async_compaction_enabled;
 const token_estimate = @import("../shared/token_estimate.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
@@ -153,6 +155,7 @@ pub const Request = struct {
     /// What an open of that tool opened, by its result, or null where it
     /// can't tell (`compactor.Request.toolbox_opened`).
     toolbox_opened: ?*const fn (result: []const u8) ?types.ToolboxEntryKind = null,
+    background: if (bg_enabled) bool else void = if (bg_enabled) false else {},
 };
 
 /// What the model is asked. A `Model` sends it as one system message and one
@@ -407,10 +410,14 @@ fn foldable(previous: Compacted) bool {
 /// status and open entries describe the work as it stood then, so they leave
 /// the view with it, and the request asks the model to write again those
 /// still in force. `arena` owns the result.
-fn foldPrevious(arena: Allocator, previous: Compacted, store: compacted_records.Store, toolbox_name: ?[]const u8) (SaveError || error{OutOfMemory})!struct { earlier: Compacted, fold: Fold } {
+const FoldStore = if (bg_enabled) ?compacted_records.Store else compacted_records.Store;
+
+fn foldPrevious(arena: Allocator, previous: Compacted, store: FoldStore, toolbox_name: ?[]const u8) (SaveError || error{OutOfMemory})!struct { earlier: Compacted, fold: Fold } {
     const number = previous.ledger_count + 1;
     const text = try checkpoint.render(arena, previous, toolbox_name);
-    try saveRecord(arena, store, .{ .kind = .ledger, .number = number }, try std.mem.concat(arena, u8, &.{ try ledgerTitle(arena, number, previous), text }));
+    const has_store = if (comptime bg_enabled) store != null else true;
+    const maybe_saved: ?compacted_records.Store = if (comptime bg_enabled) store else store;
+    if (maybe_saved) |saved| try saveRecord(arena, saved, .{ .kind = .ledger, .number = number }, try std.mem.concat(arena, u8, &.{ try ledgerTitle(arena, number, previous), text }));
 
     var replaced: std.ArrayList([]const u8) = .empty;
     for (previous.entries) |entry| try replaced.appendSlice(arena, try checkpoint.replacedIds(arena, entry.text));
@@ -431,9 +438,9 @@ fn foldPrevious(arena: Allocator, previous: Compacted, store: compacted_records.
         if (is_replaced) continue;
         try (if (entry.id[0] == 'R') &kept else &pending).append(arena, entry);
     }
-    if (unreadable > 0) trace.log(true, "earlier compaction entries with unreadable IDs stay only in L{d} count={d}", .{ number, unreadable });
+    if (has_store and unreadable > 0) trace.log(true, "earlier compaction entries with unreadable IDs stay only in L{d} count={d}", .{ number, unreadable });
     const images = try checkpoint.foldedImageNotes(arena, previous);
-    trace.log(false, "earlier compaction saved whole as L{d}; entries kept={d} status_and_open_to_write_again={d} of {d} turns={d} image_notes={d} older_image_notes={d}", .{ number, kept.items.len, pending.items.len, previous.entries.len, previous.turns.len, images.lines.len, images.older });
+    if (has_store) trace.log(false, "earlier compaction saved whole as L{d}; entries kept={d} status_and_open_to_write_again={d} of {d} turns={d} image_notes={d} older_image_notes={d}", .{ number, kept.items.len, pending.items.len, previous.entries.len, previous.turns.len, images.lines.len, images.older });
     return .{
         .earlier = .{
             .entries = kept.items,
@@ -636,20 +643,11 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
     const complete_end = open_index orelse request.turns.len;
     var next_tool = earlier.tool_count + 1;
     var next_turn = earlier.turn_count + 1;
-    const turns = try scratch.alloc(Prepared, request.turns.len);
-    for (request.turns, turns, 0..) |turn, *slot, index| {
-        const continued = if (index == 0) earlier.open else null;
-        const is_open = open_index == index;
-        slot.* = try prepare(scratch, turn, continued, is_open, &next_tool);
-        if (!is_open) {
-            slot.number = next_turn;
-            next_turn += 1;
-        }
-        // The turn ends here: its saved text is its parts, then this part.
-        if (continued) |part| if (!is_open and part.last_part > 0) if (store) |saved| {
-            slot.text = try std.mem.concat(scratch, u8, &.{ try readParts(scratch, saved, part.last_part), slot.text });
-        };
-    }
+    const turns = try prepareTurns(scratch, request.turns, earlier.open, open_index, &next_tool, &next_turn);
+    // The turn ends here: its saved text is its parts, then this part.
+    if (earlier.open) |part| if (open_index != @as(?usize, 0) and part.last_part > 0) if (store) |saved| {
+        turns[0].text = try std.mem.concat(scratch, u8, &.{ try readParts(scratch, saved, part.last_part), turns[0].text });
+    };
     var images: std.ArrayList(checkpoint.ImageRef) = .empty;
     for (earlier.images) |image| {
         var ref = image;
@@ -846,25 +844,69 @@ const First = struct { asked: Asked, after_conversation: bool };
 /// model can be asked that way and the request fits, so the provider can
 /// reuse what it cached; otherwise, or when that fails, with the turns
 /// written out. Scratch memory is from `scratch`; `out` owns the notes.
+fn prepareTurns(alloc: Allocator, src: []const Turn, earlier_open: @FieldType(Compacted, "open"), open_index: ?usize, next_tool: *usize, next_turn: *usize) Allocator.Error![]Prepared {
+    const turns = try alloc.alloc(Prepared, src.len);
+    for (src, turns, 0..) |turn, *slot, i| {
+        const is_open = open_index == i;
+        slot.* = try prepare(alloc, turn, if (i == 0) earlier_open else null, is_open, next_tool);
+        if (!is_open) {
+            slot.number = next_turn.*;
+            next_turn.* += 1;
+        }
+    }
+    return turns;
+}
+
+fn afterConversationPrompt(alloc: Allocator, plan: Plan, system_text: []const u8) Allocator.Error![]u8 {
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(alloc, system_text);
+    try text.appendSlice(alloc, "\n\n");
+    try writeRequest(alloc, &text, plan, true);
+    return text.items;
+}
+
+/// Builds the call-1 `after_conversation` user prompt without writing records.
+pub noinline fn planAfterConversation(alloc: Allocator, request: Request, has_store: bool) Allocator.Error!?[]u8 {
+    if (comptime !bg_enabled) return null;
+    const room = request.conversation_room orelse return null;
+    if (request.turns.len == 0) return null;
+    var earlier = request.earlier;
+    var fold: ?Fold = null;
+    if (has_store) if (request.earlier) |before| if (before.saved and foldable(before)) {
+        const folded = foldPrevious(alloc, before, null, request.toolbox_name) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else unreachable;
+        earlier = folded.earlier;
+        fold = folded.fold;
+    };
+    const system_text = try summarySystem(alloc, request.instructions);
+    if (partEnd(request, tokens(&.{system_text}), earlier, fold, 0) < request.turns.len) return null;
+    const base: Compacted = earlier orelse .{};
+    var next_tool = base.tool_count + 1;
+    var next_turn = base.turn_count + 1;
+    const turns = try prepareTurns(alloc, request.turns, base.open, null, &next_tool, &next_turn);
+    const plan: Plan = .{ .earlier = base, .turns = turns, .complete_end = turns.len, .saved = has_store and base.saved, .candidates = try ledger.candidates(alloc, try userMessagesByTurn(alloc, turns), base.entries), .fold = fold, .open_calls_stay = false };
+    if (!plan.needsModel()) return null;
+    const text = try afterConversationPrompt(alloc, plan, system_text);
+    return if (tokens(&.{text}) > room) null else text;
+}
+
 fn askFirstNotes(alloc: Allocator, out: Allocator, scratch: Allocator, plan: Plan, request: Request, model: Model, known: ledger.Known) Error!First {
     // The system text the requests below send and size, with any extra instructions.
     const system_text = try summarySystem(scratch, request.instructions);
     if (request.conversation_room) |room| conversation: {
         // The conversation keeps the agent's own instructions, so the
         // compactor's come first in the request.
-        var text: std.ArrayList(u8) = .empty;
-        try text.appendSlice(scratch, system_text);
-        try text.appendSlice(scratch, "\n\n");
-        try writeRequest(scratch, &text, plan, true);
-        const needed = tokens(&.{text.items});
+        const text = try afterConversationPrompt(scratch, plan, system_text);
+        const needed = tokens(&.{text});
         if (needed > room) {
             trace.log(false, "compaction notes after the conversation do not fit tokens={d} room={d}; writing the turns out", .{ needed, room });
             break :conversation;
         }
-        const prompt: Prompt = .{ .model = request.model, .system = "", .user = text.items, .after_conversation = true };
+        const prompt: Prompt = .{ .model = request.model, .system = "", .user = text, .after_conversation = true };
         const asked = askNotes(out, model, prompt, known, plan.earlier.entries, checkpoint.highestIds(plan.earlier)) catch |err| switch (err) {
             error.Cancelled, error.OutOfMemory => |fatal| return fatal,
             else => {
+                if ((comptime bg_enabled) and request.background and (err == error.ModelFailed or err == error.SummaryTooLong or err == error.SummaryUnreachable)) return err;
                 trace.log(true, "compaction notes after the conversation failed err={s}; writing the turns out", .{@errorName(err)});
                 break :conversation;
             },
@@ -882,7 +924,7 @@ fn askFirstNotes(alloc: Allocator, out: Allocator, scratch: Allocator, plan: Pla
         const asked = askNotes(out, model, prompt, known, plan.earlier.entries, checkpoint.highestIds(plan.earlier)) catch |err| switch (err) {
             error.SummaryTooLong => {
                 const refused = tokens(&.{ system_text, transcript });
-                if (smaller_requests == max_smaller_requests) {
+                if (smaller_requests == max_smaller_requests or ((comptime bg_enabled) and request.background)) {
                     trace.log(true, "compaction request refused as too long tokens={d} after {d} smaller requests", .{ refused, smaller_requests });
                     return error.ModelFailed;
                 }

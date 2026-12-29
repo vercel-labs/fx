@@ -1639,6 +1639,7 @@ pub const SessionRuntime = struct {
     pub fn reset(self: *SessionRuntime, alloc: Allocator) void {
         self.clearWebFetchArtifacts();
         self.clearPermissionState(alloc);
+        self.agent.resetBgCompaction();
         self.clearHistory(alloc);
         self.clearContextNotices();
         self.setConversationLanguage(ConversationLanguage.default());
@@ -1648,6 +1649,7 @@ pub const SessionRuntime = struct {
     pub fn restore(self: *SessionRuntime, alloc: Allocator, language: ConversationLanguage, history: []const HistoryTurn) !void {
         self.clearWebFetchArtifacts();
         self.clearPermissionState(alloc);
+        self.agent.resetBgCompaction();
         self.clearHistory(alloc);
         self.clearContextNotices();
         self.setConversationLanguage(language);
@@ -1814,6 +1816,7 @@ pub const SessionRuntime = struct {
         // The turn that takes its place is this process's own.
         self.unversioned_history_len = @min(self.unversioned_history_len, len);
         self.disarmCacheWarming("history_turn_taken");
+        self.agent.noteHistoryRewrite();
         return .{ .turn = turn, .unversioned = unversioned };
     }
 
@@ -1822,6 +1825,7 @@ pub const SessionRuntime = struct {
     /// appended since, so the history still has room for it.
     pub fn returnNewestTurn(self: *SessionRuntime, taken: TakenTurn) void {
         self.agent.history.appendAssumeCapacity(taken.turn);
+        self.agent.noteHistoryRewrite();
         if (taken.unversioned) self.unversioned_history_len = self.agent.history.items.len;
     }
 
@@ -1830,6 +1834,7 @@ pub const SessionRuntime = struct {
     /// history may need to grow. On failure the caller still owns the turn.
     pub fn restoreTakenTurn(self: *SessionRuntime, alloc: Allocator, taken: TakenTurn) Allocator.Error!void {
         try self.agent.history.append(alloc, taken.turn);
+        self.agent.noteHistoryRewrite();
         if (taken.unversioned) self.unversioned_history_len = self.agent.history.items.len;
     }
 

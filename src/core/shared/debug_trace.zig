@@ -15,6 +15,7 @@ const trace_compiled_in = build_options.trace_log;
 /// out here drops ~640 KiB of write-only `.bss` ring buffers from `fx-core.wasm`
 /// (`RULES.md` A4, RULES P3).
 pub const local_diagnostics_enabled = !build_options.libfx_kernel;
+pub const async_compaction_enabled = build_options.async_compaction;
 
 const State = struct {
     configured: bool = false,

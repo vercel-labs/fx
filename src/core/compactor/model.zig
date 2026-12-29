@@ -48,6 +48,7 @@ pub const ModelCaller = struct {
     /// drops the reasoning of what follows its block, so the block takes
     /// everything (`vercel_model_policy.keepsTurnsAfterBlock`).
     keeps_turns_after_block: bool = true,
+    allow_fallback: if (debug_trace.async_compaction_enabled) bool else void = if (debug_trace.async_compaction_enabled) true else {},
 
     pub const VTable = struct {
         /// What `model` accepts.
@@ -198,8 +199,8 @@ pub const Summarizer = struct {
         // Only the gateway can route to another model family with this
         // credential. Elsewhere an empty reply becomes the summary step's
         // EmptySummary error.
-        if (self.caller.provider != .gateway or keepsSummaryOnModel(prompt.model)) {
-            if (self.caller.provider == .gateway) trace.log(false, "no other model for the summary of model={s}: it is private", .{prompt.model});
+        if (((comptime debug_trace.async_compaction_enabled) and !self.caller.allow_fallback) or self.caller.provider != .gateway or keepsSummaryOnModel(prompt.model)) {
+            if (self.caller.provider == .gateway and keepsSummaryOnModel(prompt.model)) trace.log(false, "no other model for the summary of model={s}: it is private", .{prompt.model});
             if (primary_error) |err| return err;
             return alloc.dupe(u8, "");
         }

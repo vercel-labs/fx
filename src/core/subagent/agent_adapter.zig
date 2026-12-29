@@ -492,6 +492,8 @@ pub fn run(
     defer toolbox_arena_state.deinit();
     const arena_for_toolbox = toolbox_arena_state.allocator();
     const deps = runtimeDeps(&context, turn_cancel);
+    defer turn.sessionRuntime().agent.leaveBgCompaction(turn.alloc);
+    defer turn.sessionRuntime().agent.bg_compaction.clearCloseSink();
     agent_runtime.processAgentPrompt(
         &turn.sessionRuntime().agent,
         &deps,

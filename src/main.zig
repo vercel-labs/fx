@@ -76,6 +76,7 @@ const acp_runner = @import("core/cli/acp_runner.zig");
 const closer = @import("core/agent/runtime/closer.zig");
 const mcp_call_bridge = @import("core/tool_bridge/tool_bridge.zig").bridge;
 const cache_warmer = @import("core/agent/runtime/cache_warmer.zig");
+const background_compaction = @import("core/agent/runtime/background_compaction.zig");
 const acp_server = @import("acp/server.zig");
 const app_input_runtime = @import("core/app/app_input_runtime.zig");
 const input_submit_runtime = @import("core/app/input_submit_runtime.zig");
@@ -1673,6 +1674,7 @@ const App = struct {
         shutdown_trace.begin("worker_join");
         // The worker mutates session state, so it stops before persistence.
         if (!main_agent.waitWorkerEnded(io_mod.getIo(), handover_ms)) return self.cutProcessExit(&shutdown_trace);
+        main_agent.session.agent.leaveBgCompaction(self.alloc);
         const close_trace = shutdown_trace.traceSessionClose();
         defer close_trace.end();
         shutdown_trace.beginCloseStage("finished_prompts_settle", "finish_prompt");
@@ -1828,6 +1830,7 @@ const App = struct {
         // agent's close left its own warmer's task, which `left_tasks_end`
         // awaits below.
         main_agent.session.closeCacheWarmer();
+        main_agent.session.agent.leaveBgCompaction(self.alloc);
         const close_trace = shutdown_trace.traceSessionClose();
         defer close_trace.end();
         shutdown_trace.beginCloseStage("finished_prompts_settle", "finish_prompt");
@@ -1860,6 +1863,7 @@ const App = struct {
         shutdown_trace.begin("left_tasks_end");
         if (comptime mcp_call_bridge.supported) _ = mcp_call_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + mcp_call_bridge.clean_end_stop_ms);
         cache_warmer.awaitLeft();
+        background_compaction.drainLeft(true);
         shutdown_trace.beginCloseStage("session_close", "draft_flush");
         SessionAppRuntime.flushDraftForExit(self, main_agent);
         SessionAppRuntime.finalizePersistence(self, main_agent);
@@ -5395,6 +5399,17 @@ const App = struct {
         }
         // The tasks a closed agent left running, once they ended, and their stores.
         session_persistence.reapHandedOffTasks();
+        if (comptime background_compaction.enabled) {
+            background_compaction.drainLeft(false);
+            const a = self.screenAgent();
+            if (!a.worker.isProcessing()) {
+                var rec: types.ModelCallRecord = undefined;
+                while (a.session.agent.bg_compaction.pollLiveFailure(self.alloc, &rec)) {
+                    defer types.freeModelCallRecordStrings(self.alloc, rec);
+                    app_worker_runtime.writeModelCallNotice(self, App.pacerNotice, rec, false) catch {};
+                }
+            }
+        }
         const page = loop_trace.span(.page);
         const page_loaded = try self.shell.tickFullTranscriptPageLoad(
             self.fullTranscriptSidecarCapability(self.screenAgent()),

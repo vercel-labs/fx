@@ -72,6 +72,9 @@ pub const resetTraceForTest = trace.resetForTest;
 pub const openTraceChat = trace.openChat;
 pub const closeTraceChat = trace.closeChat;
 pub const traceChatFailureCount = trace.chatFailureCount;
+pub const setDebugOnlyTrace = trace.setDebugOnly;
+pub const traceFailureKind = trace.failureAt;
+pub const TraceKind = trace.Kind;
 
 // The `auto_compact_percent` setting.
 pub const default_percent = settings.default_percent;
@@ -240,6 +243,10 @@ pub const Request = struct {
     /// goes on as fx's exact text, which it keeps beside the block, and every
     /// turn after it stays without its reasoning. Asks no model.
     drop_block: bool = false,
+    background: if (debug_trace.async_compaction_enabled) bool else void =
+        if (debug_trace.async_compaction_enabled) false else {},
+    expected_cut: if (debug_trace.async_compaction_enabled) ?types.ContextHistoryCut else void =
+        if (debug_trace.async_compaction_enabled) null else {},
 };
 
 /// Owns everything it points to except the turns it shares with
@@ -279,6 +286,53 @@ pub fn findsTurns(alloc: Allocator, history: []const types.HistoryTurn, size: Si
     return chosen != null;
 }
 
+const BackgroundPlan = struct {
+    cut: types.ContextHistoryCut,
+    older_messages: ?[]const types.ChatMessage = null,
+    after_user: ?[]u8 = null,
+};
+
+fn olderMessages(out: Allocator, history: []const types.HistoryTurn, older: []const types.HistoryTurn, append_messages: AppendMessages) ![]const types.ChatMessage {
+    var sent_turns: std.ArrayList(types.HistoryTurn) = .empty;
+    if (checkpoint.contextStart(history)) |start| for (history[start..]) |t| if (t == .compacted_summary) try sent_turns.append(out, t);
+    try sent_turns.appendSlice(out, older);
+    var messages: std.ArrayList(types.ChatMessage) = .empty;
+    try append_messages(out, &messages, sent_turns.items);
+    return messages.items;
+}
+
+pub noinline fn planBackground(arena: Allocator, request: *const Request, route: model_provider.ProviderSelection, with_provider: bool) !?BackgroundPlan {
+    var chosen = (try window.choose(arena, request.history, null, request.size, route, request.trace_ctx)) orelse return null;
+    if (chosen.splitsLastTurn()) return null;
+    if (chosen.earlier) |saved| if (checkpoint.legacyStateRef(saved) != null) return null;
+    const earlier = try earlierFrom(arena, request.records, chosen.earlier);
+    if (earlier) |e| if (e.open) |o| if (o.last_part > 0) return null;
+    if (with_provider) {
+        chosen = try window.atTurnStart(arena, request.history, null, chosen);
+        if (chosen.splitsLastTurn()) return null;
+        return .{ .cut = chosen.cut, .older_messages = try olderMessages(arena, request.history, chosen.older, request.append_messages) };
+    }
+    const turns = try turnsFrom(arena, chosen.older, request.append_messages);
+    if (turns.len == 0) return null;
+    const sz = request.size;
+    const after_user = try summarize.planAfterConversation(arena, .{ .model = route.model, .earlier = earlier, .turns = turns, .kept = try turnsFrom(arena, chosen.kept, request.append_messages), .max_prompt_tokens = sz.summaryRequestTokens(), .conversation_room = sz.roomAfterConversation(), .max_text_tokens = sz.compactedTokens(), .toolbox_name = request.toolbox_name, .toolbox_opened = request.toolbox_opened }, request.records != null);
+    return .{ .cut = chosen.cut, .after_user = after_user };
+}
+
+pub fn withKeptTurns(alloc: Allocator, summary: []const u8, kept_turns: usize) ![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var payload = (try checkpoint.parse(arena_state.allocator(), summary)) orelse return error.InvalidCheckpoint;
+    if (payload.provider) |*pb| pb.kept_turns = kept_turns;
+    return try checkpoint.encode(alloc, payload);
+}
+
+pub fn hasBoundReasoning(binds: anytype, turns: []const types.HistoryTurn, suffix: []const types.ChatMessage) bool {
+    if (boundReasoningModel(binds, turns) != null) return true;
+    for (suffix) |m| if (m.provider_replay) |r| if (binds.modelBindsReasoning(r.source.model)) return true;
+    return false;
+}
+
 /// Compacts the conversation. Null when nothing needs compacting. Blocks while
 /// the model writes the summary. `alloc` owns the result, which the caller
 /// frees with `Result.deinit`, or by freeing `alloc` when it is an arena.
@@ -301,6 +355,12 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
         try window.chooseEverything(out, request.history, request.active, request.size, route)
     else
         try window.choose(out, request.history, request.active, request.size, route, trace_ctx)) orelse {
+        arena.deinit();
+        alloc.destroy(arena);
+        return null;
+    };
+    const is_bg = (comptime debug_trace.async_compaction_enabled) and request.background;
+    if (comptime debug_trace.async_compaction_enabled) if (is_bg and (chosen.splitsLastTurn() or if (request.expected_cut) |exp| !std.meta.eql(chosen.cut, exp) else false)) {
         arena.deinit();
         alloc.destroy(arena);
         return null;
@@ -360,12 +420,14 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
             const provider_turns = try turnsFrom(out, provider_window.?.older, request.append_messages);
             if (try compactWithProvider(work, request, arena, provider_window.?, earlier, provider_turns)) |result| return result;
             if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
+            if (is_bg) return error.ContextCompactionUnavailable;
         } else {
             // A compaction outside a turn has no request the provider could
             // compact, and after an overflow the turn in progress alone is
             // too long for it.
             trace.failure(trace_ctx, .provider_block_failed, "model={s} reason=no_request overflow={s}; fx writes its own summary and keeps the latest turns without their reasoning", .{ caller.model, if (request.size.overflow) "true" else "false" });
             Progress.ownSummary(request.progress, if (request.size.overflow) .overflow_recovery else .no_request);
+            if (is_bg) return error.ContextCompactionUnavailable;
         }
     }
     // fx's own summary keeps the same turns, but a kept reply whose reasoning
@@ -408,6 +470,7 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
         .toolbox_name = request.toolbox_name,
         .toolbox_opened = request.toolbox_opened,
         .instructions = request.instructions,
+        .background = if (comptime debug_trace.async_compaction_enabled) is_bg else {},
     }, summarizer.model(), request.records) catch |err| {
         if (err == error.Cancelled) trace.log(false, "compaction cancelled; dropping its summary work requests_sent={d}", .{summarizer.summaries});
         return err;
@@ -630,19 +693,8 @@ fn compactWithProvider(
         .toolbox_opened = request.toolbox_opened,
     }, summarizer.model(), request.records);
     defer exact.deinit();
-    const older: ?[]const types.ChatMessage = if (chosen.splitsLastTurn()) null else older: {
-        // What the agent's request sends before the kept turns: the summary
-        // where its context starts and any note beside it, then the older
-        // raw turns.
-        var sent_turns: std.ArrayList(types.HistoryTurn) = .empty;
-        if (checkpoint.contextStart(request.history)) |start| {
-            for (request.history[start..]) |turn| if (turn == .compacted_summary) try sent_turns.append(out, turn);
-        }
-        try sent_turns.appendSlice(out, chosen.older);
-        var messages: std.ArrayList(types.ChatMessage) = .empty;
-        try request.append_messages(out, &messages, sent_turns.items);
-        break :older messages.items;
-    };
+    const is_bg = (comptime debug_trace.async_compaction_enabled) and request.background;
+    const older: ?[]const types.ChatMessage = if (is_bg or chosen.splitsLastTurn()) null else try olderMessages(out, request.history, chosen.older, request.append_messages);
     {
         var older_buf: [20]u8 = undefined;
         trace.info(trace_ctx, .provider_start, "model={s} path=provider_block whole={s} older_messages={s}", .{

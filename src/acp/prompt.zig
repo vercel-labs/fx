@@ -3108,6 +3108,7 @@ pub fn handlePromptWithInputId(
         .current_prompt_input = &prompt_input,
     };
     scope.ctx = &ctx;
+    defer session.session_rt.agent.bg_compaction.clearCloseSink();
     // A web host opens its steering before it sends the prompt, so a cancel
     // that closes it before the turn's first pulse still reads as the user's,
     // as one in a retry wait does (`cancelOnHostSteeringClosed`).

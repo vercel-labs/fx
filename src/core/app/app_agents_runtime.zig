@@ -6221,6 +6221,7 @@ pub fn Runtime(comptime App: type) type {
             // (`cache_warmer.finishLeftForExit`). A slot thread that has not
             // let go reads the worker, never the warmer.
             agent.session.leaveCacheWarmer();
+            agent.session.agent.leaveBgCompaction(app.alloc);
             app_lifecycle.CloseTrace.begin("finish_prompt");
             app_worker_runtime.Runtime(App).settleFinishedPromptsForShutdown(app, agent) catch |err| {
                 app_session_runtime.Runtime(App).recordShutdownFailure(agent, err);
