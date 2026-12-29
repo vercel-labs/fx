@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fxChildEnv, runFx } from "../evals/eval-helpers";
+import { parseTrace } from "./deferred-shell-helpers";
 import { bunSpawnFx } from "./fx-spawn";
 import {
   fakeGatewayFinalText,
@@ -602,4 +603,14 @@ describe("review model override", () => {
     },
     TIMEOUT,
   );
+  test("[dev-experiment:ai_reporting] gateway eval attaches reporting headers and direct omits", async () => {
+    const root = createIsolatedRoot(), jev = startJevStub("clear");
+    for (const direct of [false, true]) {
+      const log = join(root.root, `rpt-${direct}.log`), gw = startFakeGateway([fakeShellRun("c1", "true"), fakeGatewayFinalText("ok")]); gateways.push(gw);
+      const r = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "go"], { cwd: root.workspace, timeoutMs: TIMEOUT, env: overrideEnv(root, gw, { FX_REVIEW_MODEL: JEV_MODEL_ID, FX_TRACE_LOG: log, FX_TRACE_SCOPES: "ai_reporting", FX_AI_REPORTING_TAGS: "team:eval", FX_AI_REPORTING_USER: "u-eval", ...(direct ? { TYPESAFE_API_KEY: "k", TYPESAFE_BASE_URL: jev.url } : { TYPESAFE_API_KEY: undefined, TYPESAFE_BASE_URL: undefined }) }) });
+      const h = (direct ? jev.requests : gw.evaluationRequests)[0]!.headers; expect(r.code, r.stderr).toBe(0); expect(direct ? gw.evaluationRequests.length : jev.requests.length).toBe(0); expect(h.get("ai-reporting-tags")).toBe(direct ? null : "team:eval"); expect(h.get("ai-reporting-user")).toBe(direct ? null : "u-eval");
+      expect(existsSync(log)).toBe(true); const raw = readFileSync(log, "utf8"), hrs = parseTrace(log).filter((e) => e.scope === "ai_reporting" && e.event === "headers_resolved" && e.fields.route === "gateway_eval"); expect(raw).not.toContain("team:eval"); expect(raw).not.toContain("u-eval"); expect(hrs).toHaveLength(direct ? 0 : 1);
+      if (!direct) expect(hrs.every((e) => e.fields.v === "1" && e.fields.attached === "2" && e.fields.tags === "1" && e.fields.user === "6")).toBe(true);
+    }
+  }, TIMEOUT);
 });

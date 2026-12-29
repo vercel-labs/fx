@@ -366,6 +366,8 @@ pub const ConfigDiagnosticCause = enum {
     reserved_provider_id,
     unsupported_proxy,
     refused_gateway_base_url,
+    invalid_ai_reporting_tags_override,
+    invalid_ai_reporting_user_override,
 };
 
 pub const ConfigDiagnostic = struct {
@@ -412,6 +414,7 @@ pub const ConfigDiagnostic = struct {
             .invalid_max_agent_steps_override,
             .invalid_auto_compact_percent_override,
             => false,
+            .invalid_ai_reporting_tags_override, .invalid_ai_reporting_user_override => if (comptime experiment_build.native) false else unreachable,
         };
     }
 
@@ -541,6 +544,7 @@ fn writeDiagnosticProblem(writer: *std.Io.Writer, diagnostic: ConfigDiagnostic) 
         .invalid_max_agent_steps_override,
         .invalid_auto_compact_percent_override,
         => try writer.writeAll(diagnostic.refusedEnvOverride().?.rule()),
+        .invalid_ai_reporting_tags_override, .invalid_ai_reporting_user_override => if (comptime experiment_build.native) try writer.writeAll(diagnostic.refusedEnvOverride().?.rule()) else unreachable,
     }
     if (diagnostic.message) |message| try writer.print("; {s}", .{message});
 }
@@ -1234,7 +1238,11 @@ pub fn loadMergedSettingsDetailedFor(
         debug_trace.logf("config", "refusing invalid FX_AUTO_COMPACT_PERCENT value", .{});
         refused.insert(.auto_compact_percent);
     }
-    if (comptime experiment_build.native) _ = gateway_reporting.validateEnv();
+    if (comptime experiment_build.native) {
+        const reporting = gateway_reporting.validateEnv();
+        if (reporting.tags != .unset and reporting.tags != .valid) refused.insert(.ai_reporting_tags);
+        if (reporting.user != .unset and reporting.user != .valid) refused.insert(.ai_reporting_user);
+    }
     var refused_overrides = refused.iterator();
     while (refused_overrides.next()) |override| {
         try diagnostics.append(alloc, .{ .layer = .user, .cause = refusedCause(override) });

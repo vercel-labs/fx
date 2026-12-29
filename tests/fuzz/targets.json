@@ -1931,6 +1931,12 @@
       "module": "fx",
       "test": "ignore_parse parses and matches without crashing or hanging on fuzzed bytes",
       "iterations": 200000
+    },
+    {
+      "name": "gateway_reporting",
+      "module": "fx",
+      "test": "fuzz gateway_reporting parses or refuses arbitrary env bytes",
+      "iterations": 200000
     }
   ]
 }

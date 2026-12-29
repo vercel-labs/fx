@@ -186,6 +186,7 @@ fn postCommitResolutionError(
             .invalid_max_agent_steps_override,
             .invalid_auto_compact_percent_override,
             => return error.InvalidSettingsFormat,
+            .invalid_ai_reporting_tags_override, .invalid_ai_reporting_user_override => if (comptime @import("../config/experiment_build.zig").native) return error.InvalidSettingsFormat else unreachable,
             .retired_skill_match_fuzzy,
             .invalid_context_limits,
             .invalid_tool_placement,
