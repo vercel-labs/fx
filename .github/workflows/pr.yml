@@ -216,6 +216,7 @@ jobs:
             scripts/sdk-model-check.sh
             scripts/sdk-package-size-base.sh
             scripts/sign-and-notarize-macos.sh
+            scripts/sign-release.sh
             scripts/smoke-binary.sh
             tests/e2e/ci-run-files.sh
             tests/e2e/session-compat/run.sh
