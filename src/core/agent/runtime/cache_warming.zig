@@ -33,7 +33,7 @@ pub const Timing = struct {
     /// A wake later than this past its planned time, as after the machine
     /// sleeps, leaves too little of the entry's life to trust: the ping
     /// could arrive after expiry and pay for a full write.
-    pub fn late(self: Timing) i64 {
+    fn late(self: Timing) i64 {
         return @divTrunc(self.ttl_ms - self.interval(), 2);
     }
 };

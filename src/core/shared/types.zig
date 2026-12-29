@@ -18,8 +18,6 @@ pub const Layout = struct {
     content_bottom: u16,
     divider_top_row: u16,
     input_row: u16,
-    divider_bottom_row: u16,
-    hint_row: u16,
 };
 
 pub const Metrics = struct {
@@ -547,7 +545,6 @@ pub const TurnPhase = enum {
     thinking,
     generating,
     running,
-    waiting_for_subagent,
 };
 
 pub const TurnPhaseUpdate = struct {
@@ -566,10 +563,6 @@ pub const HeldBlockProgress = struct {
         code,
         table,
     };
-
-    pub fn eql(self: HeldBlockProgress, other: HeldBlockProgress) bool {
-        return self.kind == other.kind and self.lines == other.lines;
-    }
 };
 
 /// Incremental update published while a code block or table is held off screen.
@@ -752,7 +745,7 @@ pub const RefusedEnvOverride = enum {
     max_agent_steps,
     auto_compact_percent,
 
-    pub const Error = error{
+    const Error = error{
         InvalidProviderOrderOverride,
         InvalidProviderStrictOverride,
         InvalidReviewModelOverride,
@@ -1011,6 +1004,9 @@ pub const RouteRecoveryStatus = struct {
     text: recovery.Text = .{},
     /// A form of `text` that fits 46 columns; empty when `text` already does.
     short: recovery.Text = .{},
+    /// With `need_user` and a rejected request whose model is missing: the ID
+    /// of the model fx requested. Empty otherwise.
+    model_missing: recovery.Text = .{},
     /// Sends of the request so far, including the first.
     attempt: usize = 0,
     /// The kind of the last failure the recovery module handled for this
@@ -1056,6 +1052,7 @@ pub const RouteRecoveryStatus = struct {
             .need = status.need,
             .text = status.text,
             .short = status.short,
+            .model_missing = status.model_missing,
             .attempt = attempt,
         };
     }
@@ -1078,7 +1075,7 @@ pub const RouteRecoveryStatus = struct {
     /// `_meta.fx.modelResponseRecovery`. Every key is one word, so both
     /// spell them the same way, and `need` keeps the module's snake_case
     /// tags.
-    pub const Report = struct {
+    const Report = struct {
         state: ReportedState,
         attempt: usize,
         /// The status's `failure`, by its tag name.
@@ -1121,7 +1118,7 @@ pub const RouteRecoveryStatus = struct {
     }
 
     /// The `state` that `fx ask --json` and ACP report, written as its tag.
-    pub const ReportedState = enum {
+    const ReportedState = enum {
         waiting,
         retrying,
         need_user,
@@ -2236,7 +2233,8 @@ pub const RequestEstimate = struct {
     /// An image identity is a hash, which is seldom UTF-8, so `std.json`
     /// writes it as an array of numbers, which the session log's text-only
     /// reader refuses. The estimate holds no text, so it reads with
-    /// `std.json` itself, in both forms.
+    /// `json_decode.innerParse` (without `text_only`, over a
+    /// `*std.json.Scanner` source), in both forms.
     pub fn jsonParse(alloc: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !RequestEstimate {
         const Wire = struct {
             serialized_bytes: u64,
@@ -2246,7 +2244,7 @@ pub const RequestEstimate = struct {
             compaction_count: ?u64 = null,
             image_order: ?ImageOrderDigest = null,
         };
-        const wire = try std.json.innerParse(Wire, alloc, source, options);
+        const wire = try json_decode.innerParse(Wire, alloc, source, options);
         var estimate: RequestEstimate = undefined;
         inline for (@typeInfo(RequestEstimate).@"struct".field_names) |name| @field(estimate, name) = @field(wire, name);
         return estimate;
@@ -2391,19 +2389,32 @@ fn validCallRecordText(text: []const u8, max_bytes: usize) bool {
     return true;
 }
 
-/// Caller owns the copy; free it with `freeModelCallRecords`.
-fn dupeModelCallRecords(alloc: std.mem.Allocator, records: []const ModelCallRecord) ![]ModelCallRecord {
-    const copies = try alloc.alloc(ModelCallRecord, records.len);
+/// Deep-copies a slice of records using `dupe_item`, rolling back initialized
+/// items with `free_item` on error. Caller owns the returned slice.
+fn dupeOwnedSlice(
+    comptime T: type,
+    alloc: std.mem.Allocator,
+    items: []const T,
+    comptime dupe_item: anytype,
+    comptime free_item: anytype,
+) ![]T {
+    if (items.len == 0) return &.{};
+    const copies = try alloc.alloc(T, items.len);
     var done: usize = 0;
     errdefer {
-        for (copies[0..done]) |copy| freeModelCallRecordStrings(alloc, copy);
+        for (copies[0..done]) |copy| free_item(alloc, copy);
         alloc.free(copies);
     }
-    for (records, copies) |record, *copy| {
-        copy.* = try dupeModelCallRecord(alloc, record);
+    for (items, copies) |item, *copy| {
+        copy.* = try dupe_item(alloc, item);
         done += 1;
     }
     return copies;
+}
+
+/// Caller owns the copy; free it with `freeModelCallRecords`.
+fn dupeModelCallRecords(alloc: std.mem.Allocator, records: []const ModelCallRecord) ![]ModelCallRecord {
+    return dupeOwnedSlice(ModelCallRecord, alloc, records, dupeModelCallRecord, freeModelCallRecordStrings);
 }
 
 /// Caller owns the copy's strings; free them with `freeModelCallRecordStrings`.
@@ -2505,17 +2516,7 @@ pub fn freeBridgeCallRecordStrings(alloc: std.mem.Allocator, record: BridgeCallR
 
 /// Caller owns the copy; free it with `freeBridgeCallRecords`.
 fn dupeBridgeCallRecords(alloc: std.mem.Allocator, records: []const BridgeCallRecord) ![]BridgeCallRecord {
-    const copies = try alloc.alloc(BridgeCallRecord, records.len);
-    var done: usize = 0;
-    errdefer {
-        for (copies[0..done]) |copy| freeBridgeCallRecordStrings(alloc, copy);
-        alloc.free(copies);
-    }
-    for (records, copies) |record, *copy| {
-        copy.* = try dupeBridgeCallRecord(alloc, record);
-        done += 1;
-    }
-    return copies;
+    return dupeOwnedSlice(BridgeCallRecord, alloc, records, dupeBridgeCallRecord, freeBridgeCallRecordStrings);
 }
 
 fn freeBridgeCallRecords(alloc: std.mem.Allocator, records: []const BridgeCallRecord) void {
@@ -3418,12 +3419,6 @@ pub const ProviderFinishReason = enum {
         return null;
     }
 
-    pub fn parse_legacy(raw: []const u8) ?ProviderFinishReason {
-        if (std.mem.eql(u8, raw, "tool_calls")) return .tool_calls;
-        if (std.mem.eql(u8, raw, "content_filter")) return .content_filter;
-        return parse_unified(raw);
-    }
-
     pub fn label(self: ProviderFinishReason) []const u8 {
         return switch (self) {
             .stop => "stop",
@@ -3955,13 +3950,11 @@ test "ProviderFinishReason accepts only the canonical provider domain" {
     }
     try std.testing.expect(ProviderFinishReason.parse_unified("") == null);
     try std.testing.expect(ProviderFinishReason.parse_unified("future-reason") == null);
-    try std.testing.expectEqual(ProviderFinishReason.tool_calls, ProviderFinishReason.parse_legacy("tool_calls").?);
-    try std.testing.expectEqual(ProviderFinishReason.content_filter, ProviderFinishReason.parse_legacy("content_filter").?);
 }
 
 pub const ConversationIdentity = struct {
     pub const max_bytes: usize = 256;
-    pub const Failure = enum { empty, too_long, invalid_utf8 };
+    const Failure = enum { empty, too_long, invalid_utf8 };
 
     pub fn invalidReason(value: []const u8) ?Failure {
         return invalidReasonWithin(value, max_bytes);
@@ -4369,16 +4362,9 @@ pub const CompactedSummaryHistoryTurn = struct {
     summary: []u8,
     removed_turn_count: usize,
     compaction_count: usize,
-    /// Legacy compacted root text retained for storage compatibility. It is
-    /// model context only and never permission authority.
-    root_user_messages: [][]u8 = &.{},
-    /// Legacy completeness marker retained for storage compatibility.
-    root_user_messages_complete: bool = true,
     /// Legacy compacted feedback retained for storage compatibility. It is not
     /// permission authority.
     permission_feedback: [][]u8 = &.{},
-    /// Legacy completeness marker retained for storage compatibility.
-    permission_feedback_complete: bool = true,
     /// The raw turns right after this summary that its compaction kept: the
     /// log held them before it. The compaction sets it in the session that
     /// ran it, and a restore from the log counts it again; it is never saved.
@@ -4421,11 +4407,6 @@ pub fn historyTurnSummary(turn: HistoryTurn) ?TurnSummary {
     };
 }
 
-pub const FinishedPromptProjection = enum {
-    history_default,
-    assistant_text,
-};
-
 /// Whether a finished prompt carries the runtime's synthetic empty-reply
 /// placeholder (`"Done."`) instead of model-written text. In-memory only.
 pub const SyntheticEmpty = enum {
@@ -4460,7 +4441,6 @@ pub const FinishedPrompt = struct {
     /// Owned display-only text; never serialized as conversation history.
     presentation_text: ?[]const u8 = null,
     summary: ?TurnSummary = null,
-    terminal_projection: FinishedPromptProjection = .history_default,
     terminal_outcome: ?TurnPresentationOutcome = null,
     snapshot_file_ownership: ?SnapshotFileOwnership = null,
     /// The workspace capture token of this turn (D98), set by the app as
@@ -4536,7 +4516,7 @@ pub const ReasoningEffort = union(enum) {
     pub const max_name_bytes = 64;
     pub const max_options = 16;
 
-    pub const Name = struct {
+    const Name = struct {
         bytes: [max_name_bytes]u8,
         len: u8,
 
@@ -4746,7 +4726,6 @@ pub fn freeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) void {
     switch (turn) {
         .compacted_summary => |entry| {
             alloc.free(entry.summary);
-            freeCompletedToolNames(alloc, entry.root_user_messages);
             freePermissionFeedback(alloc, entry.permission_feedback);
         },
         .assistant => |entry| {
@@ -4821,11 +4800,6 @@ pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn
         .compacted_summary => |entry| blk: {
             const summary = try alloc.dupe(u8, entry.summary);
             errdefer alloc.free(summary);
-            const root_user_messages = try dupeCompletedToolNames(
-                alloc,
-                entry.root_user_messages,
-            );
-            errdefer freeCompletedToolNames(alloc, root_user_messages);
             const permission_feedback = try dupePermissionFeedback(
                 alloc,
                 entry.permission_feedback,
@@ -4834,10 +4808,7 @@ pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn
                 .summary = summary,
                 .removed_turn_count = entry.removed_turn_count,
                 .compaction_count = entry.compaction_count,
-                .root_user_messages = root_user_messages,
-                .root_user_messages_complete = entry.root_user_messages_complete,
                 .permission_feedback = permission_feedback,
-                .permission_feedback_complete = entry.permission_feedback_complete,
                 .kept_turns = entry.kept_turns,
                 .kept_without_reasoning = entry.kept_without_reasoning,
             } };
@@ -4966,7 +4937,6 @@ pub fn dupeFinishedPrompt(alloc: std.mem.Allocator, finished: FinishedPrompt) !F
         .turn = turn,
         .presentation_text = presentation_text,
         .summary = finished.summary,
-        .terminal_projection = finished.terminal_projection,
         .terminal_outcome = finished.terminal_outcome,
         .snapshot_file_ownership = finished.snapshot_file_ownership,
         .capture_turn = finished.capture_turn,
@@ -5071,6 +5041,54 @@ pub fn freeRuntimeContext(alloc: std.mem.Allocator, texts: []const []u8) void {
     alloc.free(texts);
 }
 
+/// Caller owns the returned slice and every copied string; free each element
+/// and then the slice with `alloc`.
+pub fn dupeStrings(
+    alloc: std.mem.Allocator,
+    texts: []const []const u8,
+) std.mem.Allocator.Error![]const []const u8 {
+    return try dupeRuntimeContext(alloc, texts);
+}
+
+/// Deep-copies a slice of skill span records whose `name` and `path` slices
+/// are duplicated with `alloc`. Caller owns the result; free it with
+/// `freeSkillSpans`.
+pub fn dupeSkillSpans(
+    comptime Span: type,
+    alloc: std.mem.Allocator,
+    spans: []const Span,
+) std.mem.Allocator.Error![]Span {
+    const Ops = struct {
+        fn dupe(a: std.mem.Allocator, span: Span) std.mem.Allocator.Error!Span {
+            const name = try a.dupe(u8, span.name);
+            errdefer a.free(name);
+            return .{
+                .raw_start = span.raw_start,
+                .raw_end = span.raw_end,
+                .name = name,
+                .path = try a.dupe(u8, span.path),
+                .display_source = span.display_source,
+                .owns_trailing_separator = span.owns_trailing_separator,
+            };
+        }
+
+        fn free(a: std.mem.Allocator, span: Span) void {
+            a.free(span.name);
+            a.free(span.path);
+        }
+    };
+    return dupeOwnedSlice(Span, alloc, spans, Ops.dupe, Ops.free);
+}
+
+/// Frees a slice of skill span records allocated by `dupeSkillSpans`.
+pub fn freeSkillSpans(comptime Span: type, alloc: std.mem.Allocator, spans: []const Span) void {
+    for (spans) |span| {
+        alloc.free(span.name);
+        alloc.free(span.path);
+    }
+    if (spans.len > 0) alloc.free(spans);
+}
+
 /// Caller owns the result; free it with `freePersistedContextNotes`.
 fn dupePersistedContextNotes(
     alloc: std.mem.Allocator,
@@ -5163,22 +5181,7 @@ pub fn freePersistedSteering(alloc: std.mem.Allocator, steering: []PersistedStee
 }
 
 pub fn dupeToolExecutionSteps(alloc: std.mem.Allocator, steps: []const ToolExecutionStep) ![]ToolExecutionStep {
-    if (steps.len == 0) return &.{};
-
-    const copy = try alloc.alloc(ToolExecutionStep, steps.len);
-    errdefer alloc.free(copy);
-
-    var copied: usize = 0;
-    errdefer {
-        var i: usize = 0;
-        while (i < copied) : (i += 1) freeToolExecutionStep(alloc, copy[i]);
-    }
-
-    for (steps, 0..) |step, i| {
-        copy[i] = try dupeToolExecutionStep(alloc, step);
-        copied += 1;
-    }
-    return copy;
+    return dupeOwnedSlice(ToolExecutionStep, alloc, steps, dupeToolExecutionStep, freeToolExecutionStep);
 }
 
 pub fn freeToolExecutionSteps(alloc: std.mem.Allocator, steps: []ToolExecutionStep) void {
@@ -5211,22 +5214,7 @@ fn freeToolExecutionStep(alloc: std.mem.Allocator, step: ToolExecutionStep) void
 }
 
 pub fn dupeToolCallSlice(alloc: std.mem.Allocator, calls: []const ToolCall) ![]ToolCall {
-    if (calls.len == 0) return &.{};
-
-    const copy = try alloc.alloc(ToolCall, calls.len);
-    errdefer alloc.free(copy);
-
-    var copied: usize = 0;
-    errdefer {
-        var i: usize = 0;
-        while (i < copied) : (i += 1) freeToolCall(alloc, copy[i]);
-    }
-
-    for (calls, 0..) |call, i| {
-        copy[i] = try dupeToolCall(alloc, call);
-        copied += 1;
-    }
-    return copy;
+    return dupeOwnedSlice(ToolCall, alloc, calls, dupeToolCall, freeToolCall);
 }
 
 pub fn freeToolCallSlice(alloc: std.mem.Allocator, calls: []ToolCall) void {
@@ -5493,22 +5481,7 @@ pub fn freePermissionFeedback(alloc: std.mem.Allocator, feedback: [][]u8) void {
 }
 
 pub fn dupeFileEvidenceSlice(alloc: std.mem.Allocator, files: []const FileEvidence) ![]FileEvidence {
-    if (files.len == 0) return &.{};
-
-    const copy = try alloc.alloc(FileEvidence, files.len);
-    errdefer alloc.free(copy);
-
-    var copied: usize = 0;
-    errdefer {
-        var i: usize = 0;
-        while (i < copied) : (i += 1) freeFileEvidence(alloc, copy[i]);
-    }
-
-    for (files, 0..) |file, i| {
-        copy[i] = try dupeFileEvidence(alloc, file);
-        copied += 1;
-    }
-    return copy;
+    return dupeOwnedSlice(FileEvidence, alloc, files, dupeFileEvidence, freeFileEvidence);
 }
 
 pub fn freeFileEvidenceSlice(alloc: std.mem.Allocator, files: []FileEvidence) void {
@@ -5820,24 +5793,7 @@ pub fn dupeUserTurn(alloc: std.mem.Allocator, user: UserTurn) !UserTurn {
 }
 
 pub fn dupeImageAttachmentSlice(alloc: std.mem.Allocator, attachments: []const ImageAttachment) ![]ImageAttachment {
-    if (attachments.len == 0) return &.{};
-
-    const copy = try alloc.alloc(ImageAttachment, attachments.len);
-    errdefer alloc.free(copy);
-
-    var copied: usize = 0;
-    errdefer {
-        var i: usize = 0;
-        while (i < copied) : (i += 1) {
-            freeImageAttachment(alloc, copy[i]);
-        }
-    }
-
-    for (attachments, 0..) |attachment, i| {
-        copy[i] = try dupeImageAttachment(alloc, attachment);
-        copied += 1;
-    }
-    return copy;
+    return dupeOwnedSlice(ImageAttachment, alloc, attachments, dupeImageAttachment, freeImageAttachment);
 }
 
 /// A copy of `attachment` that owns every field it has; free it with
@@ -5898,7 +5854,7 @@ pub fn freeImageAttachment(alloc: std.mem.Allocator, attachment: ImageAttachment
     if (attachment.blob_path) |path| alloc.free(path);
 }
 
-pub fn freeImageAttachmentSlice(alloc: std.mem.Allocator, attachments: []ImageAttachment) void {
+pub noinline fn freeImageAttachmentSlice(alloc: std.mem.Allocator, attachments: []ImageAttachment) void {
     if (attachments.len == 0) return;
     for (attachments) |attachment| freeImageAttachment(alloc, attachment);
     alloc.free(attachments);
@@ -6090,24 +6046,17 @@ test "HistoryTurn helpers duplicate and free owned turns" {
     freeHistoryTurn(alloc, assistant_copy);
     freeHistoryTurn(alloc, assistant_original);
 
-    var summary_root_messages = try alloc.alloc([]u8, 1);
-    summary_root_messages[0] = try alloc.dupe(u8, "exact root request");
     var summary_feedback = try alloc.alloc([]u8, 1);
     summary_feedback[0] = try alloc.dupe(u8, "deny writes outside the workspace");
     const summary_original: HistoryTurn = .{ .compacted_summary = .{
         .summary = try alloc.dupe(u8, "summary"),
         .removed_turn_count = 3,
         .compaction_count = 2,
-        .root_user_messages = summary_root_messages,
-        .root_user_messages_complete = false,
         .permission_feedback = summary_feedback,
-        .permission_feedback_complete = false,
     } };
     const summary_copy = try dupeHistoryTurn(alloc, summary_original);
     try std.testing.expectEqualStrings("summary", summary_copy.compacted_summary.summary);
     try std.testing.expectEqual(@as(usize, 3), summary_copy.compacted_summary.removed_turn_count);
-    try std.testing.expect(!summary_copy.compacted_summary.root_user_messages_complete);
-    try std.testing.expect(!summary_copy.compacted_summary.permission_feedback_complete);
     try std.testing.expectEqualStrings(
         "deny writes outside the workspace",
         summary_copy.compacted_summary.permission_feedback[0],
@@ -6182,13 +6131,11 @@ test "HistoryTurn helpers duplicate and free owned turns" {
             .user = .{ .text = try alloc.dupe(u8, "cancel") },
             .assistant = try alloc.dupe(u8, "I stopped here."),
         } },
-        .terminal_projection = .assistant_text,
         .terminal_outcome = .completed,
         .synthetic_empty = .history_only,
         .presentation_text = try alloc.dupe(u8, "Earlier reply.\nI stopped here."),
     };
     const finished_copy = try dupeFinishedPrompt(alloc, finished_original);
-    try std.testing.expectEqual(FinishedPromptProjection.assistant_text, finished_copy.terminal_projection);
     try std.testing.expectEqual(@as(?TurnPresentationOutcome, .completed), finished_copy.terminal_outcome);
     try std.testing.expectEqual(SyntheticEmpty.history_only, finished_copy.synthetic_empty);
     try std.testing.expectEqualStrings(finished_original.presentation_text.?, finished_copy.presentation_text.?);
@@ -6390,8 +6337,6 @@ test "public types remain constructible" {
         .content_bottom = 20,
         .divider_top_row = 21,
         .input_row = 22,
-        .divider_bottom_row = 23,
-        .hint_row = 24,
     };
     try std.testing.expectEqual(@as(u16, 80), layout.cols);
 

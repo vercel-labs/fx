@@ -16,7 +16,7 @@ const max_source_pixels: u64 = 8000 * 8000;
 
 pub const png_signature = "\x89PNG\r\n\x1a\n";
 
-pub const Error = Allocator.Error || error{ InvalidPng, UnsupportedPng };
+const Error = Allocator.Error || error{ InvalidPng, UnsupportedPng };
 
 /// Decodes `png` scaled down, keeping its aspect ratio, so neither side
 /// exceeds `max_side`. A smaller image keeps its size. Malformed input

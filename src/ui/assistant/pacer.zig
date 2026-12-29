@@ -8,7 +8,6 @@ const theme_retint = @import("../../core/shared/theme_retint.zig");
 const types = @import("../../core/shared/types.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 const io_mod = @import("../../core/shared/io.zig");
-const HistoryTurn = types.HistoryTurn;
 const FinishedPrompt = types.FinishedPrompt;
 
 const EmitFn = *const fn (*anyopaque, []const u8) anyerror!void;
@@ -34,7 +33,7 @@ pub const DeferredPresentation = struct {
         };
     }
 
-    pub fn completesReply(self: DeferredPresentation) bool {
+    fn completesReply(self: DeferredPresentation) bool {
         return self.is_assistant and self.terminal_outcome == .completed;
     }
 };
@@ -61,7 +60,6 @@ const TailSlot = struct {
 };
 
 const max_tail_slots: usize = 4096;
-pub const reveal_frame_ns: i128 = 16 * std.time.ns_per_ms;
 
 /// An SGR parameter's value, as a terminal reads it: no digits read as 0,
 /// and a value too large for a parameter read as the largest, which no code
@@ -836,14 +834,7 @@ pub const AssistantPacer = struct {
     }
 
     pub fn dropTail(self: *AssistantPacer) void {
-        if (self.tail_slots.items.len == 0) return;
-        const last = self.tail_slots.items[self.tail_slots.items.len - 1];
-        debug_trace.logf(
-            "pacer",
-            "tail slot dropped kind=tail_slot size={d} reason=drop_tail tail_id={d}",
-            .{ self.tail_slots.items.len, last.id },
-        );
-        self.tail_slots.clearRetainingCapacity();
+        self.dropTailWithText("drop_tail");
     }
 
     fn tailAt(self: *const AssistantPacer, index: usize) TailSlot {
@@ -1127,7 +1118,7 @@ pub const AssistantPacer = struct {
                 continue;
             };
             write(cb.emit_ctx, record) catch |err| {
-                debug_trace.logf("ui_activity", "model call line dropped err={s} dropped=live_call_record", .{@errorName(err)});
+                debug_trace.logf("ui_activity", "model call line dropped err={t} dropped=live_call_record", .{err});
             };
         }
     }
@@ -1189,8 +1180,8 @@ pub const AssistantPacer = struct {
             const result = cb.finish_fn(cb.finish_ctx, callback_presentation) catch |err| {
                 debug_trace.logf(
                     "pacer",
-                    "deferred finish presentation failed kind=turn_summary size=1 reason={s}",
-                    .{@errorName(err)},
+                    "deferred finish presentation failed kind=turn_summary size=1 reason={t}",
+                    .{err},
                 );
                 return;
             };
@@ -1198,8 +1189,8 @@ pub const AssistantPacer = struct {
                 .committed => self.reply_edge_this_tick = presentation.completesReply(),
                 .presentation_failed => |err| debug_trace.logf(
                     "pacer",
-                    "deferred finish presentation failed kind=turn_summary size=1 reason={s}",
-                    .{@errorName(err)},
+                    "deferred finish presentation failed kind=turn_summary size=1 reason={t}",
+                    .{err},
                 ),
             }
         }
@@ -1255,10 +1246,6 @@ pub const AssistantPacer = struct {
             i += len;
         }
         return i;
-    }
-
-    fn firstCompleteUnitLen(bytes: []const u8) usize {
-        return emittablePrefixLenCovering(bytes, 1);
     }
 
     fn updateSgrFromEmitted(self: *AssistantPacer, bytes: []const u8) void {
@@ -1495,7 +1482,7 @@ fn drainPacerWithFrameTicks(
     while (pacer.hasPending()) : (ticks += 1) {
         try std.testing.expect(ticks < 10_000);
         try pacer.tick(alloc, now_ns, cb);
-        now_ns += reveal_frame_ns;
+        now_ns += 16 * std.time.ns_per_ms;
     }
     return now_ns;
 }
@@ -1507,7 +1494,7 @@ fn expectNoSplitEscapeInEmits(cap: *const TestCapture) !void {
     }
 }
 
-fn makeAssistantTurn(alloc: Allocator) !HistoryTurn {
+fn makeAssistantTurn(alloc: Allocator) !types.HistoryTurn {
     return .{ .assistant = .{
         .user = .{
             .text = try alloc.dupe(u8, "u"),
@@ -1517,7 +1504,7 @@ fn makeAssistantTurn(alloc: Allocator) !HistoryTurn {
     } };
 }
 
-fn makeCompactedTurn(alloc: Allocator) !HistoryTurn {
+fn makeCompactedTurn(alloc: Allocator) !types.HistoryTurn {
     return .{ .compacted_summary = .{
         .summary = try alloc.dupe(u8, "summary"),
         .removed_turn_count = 1,
@@ -1897,7 +1884,7 @@ test "deferred presentation failure clears deferred_presentation, traces, and do
         try std.testing.expect(!pacer.hasPending());
         try std.testing.expectEqual(@as(usize, 1), finish.calls);
 
-        try pacer.tick(alloc, reveal_frame_ns, callbacks);
+        try pacer.tick(alloc, 16 * std.time.ns_per_ms, callbacks);
         try std.testing.expectEqual(@as(usize, 1), finish.calls);
 
         debug_trace.shutdown();
@@ -2259,15 +2246,15 @@ test "an escape with an intermediate byte emits whole, at once or when its final
     try std.testing.expectEqualStrings("a\x1b(Bb", cap.emitted.items);
 
     try pacer.enqueue(alloc, "c\x1b(");
-    try pacer.tick(alloc, reveal_frame_ns, cap.callbacks());
+    try pacer.tick(alloc, 16 * std.time.ns_per_ms, cap.callbacks());
     try std.testing.expectEqualStrings("a\x1b(Bbc", cap.emitted.items);
     try pacer.enqueue(alloc, "Bd");
-    try pacer.tick(alloc, 2 * reveal_frame_ns, cap.callbacks());
+    try pacer.tick(alloc, 2 * (16 * std.time.ns_per_ms), cap.callbacks());
     try std.testing.expectEqualStrings("a\x1b(Bbc\x1b(Bd", cap.emitted.items);
 
     // A byte that ends no escape cuts it short, and nothing waits on it.
     try pacer.enqueue(alloc, "\x1b((\ne");
-    _ = try drainPacerWithFrameTicks(&pacer, alloc, 3 * reveal_frame_ns, cap.callbacks());
+    _ = try drainPacerWithFrameTicks(&pacer, alloc, 3 * (16 * std.time.ns_per_ms), cap.callbacks());
     try std.testing.expectEqualStrings("a\x1b(Bbc\x1b(Bd\x1b((\ne", cap.emitted.items);
     try std.testing.expect(!pacer.hasPending());
     try expectNoSplitEscapeInEmits(&cap);
@@ -2289,7 +2276,7 @@ test "theme-supplied inline code color is restored across rendered blocks" {
     try pacer.enqueue(alloc, "\x1b[38;2;130;210;206mcode");
     try pacer.tick(alloc, 0, cap.callbacks());
     try pacer.enqueue(alloc, "\x1b[39m done");
-    _ = try drainPacerWithFrameTicks(&pacer, alloc, reveal_frame_ns, cap.callbacks());
+    _ = try drainPacerWithFrameTicks(&pacer, alloc, 16 * std.time.ns_per_ms, cap.callbacks());
 
     try std.testing.expect(std.mem.find(
         u8,
@@ -2310,7 +2297,7 @@ test "code style is restored across rendered blocks" {
     try pacer.enqueue(alloc, "\x1b[38;5;255mcode");
     try pacer.tick(alloc, 0, cap.callbacks());
     try pacer.enqueue(alloc, "\x1b[39m done");
-    _ = try drainPacerWithFrameTicks(&pacer, alloc, reveal_frame_ns, cap.callbacks());
+    _ = try drainPacerWithFrameTicks(&pacer, alloc, 16 * std.time.ns_per_ms, cap.callbacks());
 
     try std.testing.expect(std.mem.find(u8, cap.emitted.items, "code\x1b[0m\x1b[38;5;255m\x1b[39m done") != null);
     try std.testing.expect(std.mem.find(u8, cap.emitted.items, "\x1b[39m") != null);
@@ -2328,7 +2315,7 @@ test "light code style is restored across rendered blocks" {
     try pacer.enqueue(alloc, "\x1b[38;5;235mcode");
     try pacer.tick(alloc, 0, cap.callbacks());
     try pacer.enqueue(alloc, "\x1b[39m done");
-    _ = try drainPacerWithFrameTicks(&pacer, alloc, reveal_frame_ns, cap.callbacks());
+    _ = try drainPacerWithFrameTicks(&pacer, alloc, 16 * std.time.ns_per_ms, cap.callbacks());
 
     try std.testing.expect(std.mem.find(
         u8,
@@ -2358,7 +2345,7 @@ test "theme change retints active code before the next block" {
     shared_theme.activate(shared_theme.fx_light);
     try pacer.retintForTheme(alloc, shared_theme.fx_dark, shared_theme.fx_light);
     try pacer.enqueue(alloc, "\x1b[39m");
-    _ = try drainPacerWithFrameTicks(&pacer, alloc, reveal_frame_ns, cap.callbacks());
+    _ = try drainPacerWithFrameTicks(&pacer, alloc, 16 * std.time.ns_per_ms, cap.callbacks());
 
     const after_theme_change = cap.emitted.items[emitted_before_theme_change..];
     try std.testing.expect(std.mem.find(u8, after_theme_change, "\x1b[0m\x1b[38;5;235m") != null);
@@ -2526,7 +2513,7 @@ fn pacedAcrossFlips(alloc: Allocator, reply: []const u8, themes: []const shared_
             const next_pos = if (is_last_flip or flips >= flip_ticks.len)
                 future.len
             else
-                display_width.nextWordPieceEndIgnoringAnsi(future, pos);
+                display_width.nextWordPieceEnd(future, pos);
             try pacer.enqueue(alloc, future[pos..next_pos]);
             pos = next_pos;
         }
@@ -2551,7 +2538,7 @@ fn pacedAcrossFlips(alloc: Allocator, reply: []const u8, themes: []const shared_
             try pacer.retintForTheme(alloc, from, to);
         }
         try pacer.tick(alloc, now, cap.callbacks());
-        now += reveal_frame_ns;
+        now += 16 * std.time.ns_per_ms;
     }
     return alloc.dupe(u8, cap.emitted.items);
 }
@@ -2593,7 +2580,7 @@ fn emittedAfterLiveFlip(alloc: Allocator, before: shared_theme.Theme, after: sha
     shared_theme.activate(after);
     try pacer.retintForTheme(alloc, before, after);
     try pacer.enqueue(alloc, "B");
-    _ = try drainPacerWithFrameTicks(&pacer, alloc, reveal_frame_ns, cap.callbacks());
+    _ = try drainPacerWithFrameTicks(&pacer, alloc, 16 * std.time.ns_per_ms, cap.callbacks());
     return alloc.dupe(u8, cap.emitted.items[shown..]);
 }
 
@@ -2641,7 +2628,7 @@ test "a paced quoted list draws the rows of the text it paces wherever a tick en
         rail ++ bullet ++ "superlongwordthatwr more words here\n" ++
         rail ++ bullet ++ "\t\u{301}abc def ghi";
     for ([_]u16{ 14, 22 }) |cols| {
-        const want = try assistant_wrap.wrapTranscriptAssistantTextInterruptible(alloc, text, cols, null);
+        const want = (try assistant_wrap.wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, text, cols, null, .closed)).bytes;
         defer alloc.free(want);
         const want_cells = try cellsWithoutEscapes(alloc, want);
         defer alloc.free(want_cells);
@@ -2654,7 +2641,7 @@ test "a paced quoted list draws the rows of the text it paces wherever a tick en
             try pacer.enqueue(alloc, text);
             try pacer.emitLen(cap.callbacks(), split);
             try pacer.emitLen(cap.callbacks(), text.len - split);
-            const got = try assistant_wrap.wrapTranscriptAssistantTextInterruptible(alloc, cap.emitted.items, cols, null);
+            const got = (try assistant_wrap.wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, cap.emitted.items, cols, null, .closed)).bytes;
             defer alloc.free(got);
             const got_cells = try cellsWithoutEscapes(alloc, got);
             defer alloc.free(got_cells);
@@ -2714,7 +2701,7 @@ test "a paced reply draws the rows of the text it paces in every marker style wh
         });
         defer alloc.free(text);
         for ([_]u16{ 14, 22 }) |cols| {
-            const want = try assistant_wrap.wrapTranscriptAssistantTextInterruptible(alloc, text, cols, null);
+            const want = (try assistant_wrap.wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, text, cols, null, .closed)).bytes;
             defer alloc.free(want);
             const want_cells = try cellsWithoutEscapes(alloc, want);
             defer alloc.free(want_cells);
@@ -2730,7 +2717,7 @@ test "a paced reply draws the rows of the text it paces in every marker style wh
             defer units.deinit(alloc);
             var at: usize = 0;
             while (at < text.len) {
-                const len = AssistantPacer.firstCompleteUnitLen(text[at..]);
+                const len = AssistantPacer.emittablePrefixLenCovering(text[at..], 1);
                 try units.append(alloc, len);
                 at += len;
             }
@@ -2769,7 +2756,7 @@ test "a paced quoted list keeps its markers wherever a tick ends once its restor
             try text.appendSlice(alloc, "item alpha beta gamma delta epsilon");
         }
         const cols: u16 = @intCast(2 * depth + 16);
-        const want = try assistant_wrap.wrapTranscriptAssistantTextInterruptible(alloc, text.items, cols, null);
+        const want = (try assistant_wrap.wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, text.items, cols, null, .closed)).bytes;
         defer alloc.free(want);
         const want_cells = try cellsWithoutEscapes(alloc, want);
         defer alloc.free(want_cells);
@@ -2827,7 +2814,7 @@ test "a paced quoted list keeps its markers when several ticks end in one close 
             }
         }
         const cols: u16 = @intCast(2 * depth + 16);
-        const want = try assistant_wrap.wrapTranscriptAssistantTextInterruptible(alloc, text.items, cols, null);
+        const want = (try assistant_wrap.wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, text.items, cols, null, .closed)).bytes;
         defer alloc.free(want);
         const want_cells = try cellsWithoutEscapes(alloc, want);
         defer alloc.free(want_cells);
@@ -2897,7 +2884,7 @@ test "a paced deep quote keeps a heading that starts as a marker as prose wherev
         }
         try text.appendSlice(alloc, heading);
         const cols: u16 = @intCast(2 * depth + 12);
-        const want = try assistant_wrap.wrapTranscriptAssistantTextInterruptible(alloc, text.items, cols, null);
+        const want = (try assistant_wrap.wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, text.items, cols, null, .closed)).bytes;
         defer alloc.free(want);
         const want_cells = try cellsWithoutEscapes(alloc, want);
         defer alloc.free(want_cells);
@@ -2934,7 +2921,7 @@ test "a paced completed task keeps its indent in every completed style wherever 
         });
         defer alloc.free(text);
         const cols: u16 = 18;
-        const want = try assistant_wrap.wrapTranscriptAssistantTextInterruptible(alloc, text, cols, null);
+        const want = (try assistant_wrap.wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, text, cols, null, .closed)).bytes;
         defer alloc.free(want);
         const want_cells = try cellsWithoutEscapes(alloc, want);
         defer alloc.free(want_cells);
@@ -2952,7 +2939,7 @@ test "a paced completed task keeps its indent in every completed style wherever 
         defer units.deinit(alloc);
         var at: usize = 0;
         while (at < text.len) {
-            const len = AssistantPacer.firstCompleteUnitLen(text[at..]);
+            const len = AssistantPacer.emittablePrefixLenCovering(text[at..], 1);
             try units.append(alloc, len);
             at += len;
         }
@@ -2970,7 +2957,7 @@ fn expectPacedCells(alloc: Allocator, text: []const u8, lens: []const usize, col
     defer cap.deinit();
     try pacer.enqueue(alloc, text);
     for (lens) |len| try pacer.emitLen(cap.callbacks(), len);
-    const got = try assistant_wrap.wrapTranscriptAssistantTextInterruptible(alloc, cap.emitted.items, cols, null);
+    const got = (try assistant_wrap.wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, cap.emitted.items, cols, null, .closed)).bytes;
     defer alloc.free(got);
     const got_cells = try cellsWithoutEscapes(alloc, got);
     defer alloc.free(got_cells);
@@ -3052,7 +3039,7 @@ test "a theme slot's color restores without an attribute the text ended" {
     try flipThemeWhilePacing(alloc, &pacer, &cap, before, after);
     const shown = cap.emitted.items.len;
     try pacer.enqueue(alloc, "B\x1b[39mC");
-    _ = try drainPacerWithFrameTicks(&pacer, alloc, reveal_frame_ns, cap.callbacks());
+    _ = try drainPacerWithFrameTicks(&pacer, alloc, 16 * std.time.ns_per_ms, cap.callbacks());
     const drawn = cap.emitted.items;
     const direct = "\x1b[1;38;5;142mA\x1b[22mB\x1b[39mC";
     for ("ABC") |char| {
@@ -3290,7 +3277,7 @@ test "a background restores until the text ends it" {
     try pacer.tick(alloc, 0, cap.callbacks());
     const shown = cap.emitted.items.len;
     try pacer.enqueue(alloc, "B");
-    _ = try drainPacerWithFrameTicks(&pacer, alloc, reveal_frame_ns, cap.callbacks());
+    _ = try drainPacerWithFrameTicks(&pacer, alloc, 16 * std.time.ns_per_ms, cap.callbacks());
     try std.testing.expectEqualStrings("\x1b[0m\x1b[38;2;255;255;255;48;2;51;68;85mB", cap.emitted.items[shown..]);
     const style = try cellStyleOf(alloc, cap.emitted.items, 'B');
     try std.testing.expect(style.fg.eql(.{ .rgb = .{ .r = 255, .g = 255, .b = 255 } }));
@@ -3590,7 +3577,7 @@ test "an attribute the text set apart from a slot's escape stays on after live f
         // found it: A to B, then B to C.
         if (tick == 1 or tick == 2) try flipThemeWhilePacing(alloc, &pacer, &cap, themes[tick - 1], themes[tick]);
         try pacer.tick(alloc, now_ns, cap.callbacks());
-        now_ns += reveal_frame_ns;
+        now_ns += 16 * std.time.ns_per_ms;
     }
     const stored = cap.emitted.items;
     errdefer std.debug.print("stored: \"{f}\"\n", .{std.zig.fmtString(stored)});
@@ -4362,7 +4349,7 @@ test "underline style is restored across rendered blocks" {
     try pacer.enqueue(alloc, "\x1b[4mHeading");
     try pacer.tick(alloc, 0, cap.callbacks());
     try pacer.enqueue(alloc, "\x1b[24m");
-    _ = try drainPacerWithFrameTicks(&pacer, alloc, reveal_frame_ns, cap.callbacks());
+    _ = try drainPacerWithFrameTicks(&pacer, alloc, 16 * std.time.ns_per_ms, cap.callbacks());
 
     try std.testing.expect(std.mem.find(
         u8,
@@ -4552,7 +4539,7 @@ test "a tail is due only once the bytes enqueued before it have left" {
     try std.testing.expectEqual(@as(usize, 2), pacer.pending.items.len);
 
     try pacer.enqueue(alloc, "\xac");
-    try pacer.tick(alloc, reveal_frame_ns, cap.callbacks());
+    try pacer.tick(alloc, 16 * std.time.ns_per_ms, cap.callbacks());
     try std.testing.expectEqual(@as(usize, 1), cap.tail_count);
     try std.testing.expectEqual(@as(u64, 1), cap.tail_ids[0]);
     try expectNoSplitEscapeInEmits(&cap);
@@ -4615,7 +4602,7 @@ test "tail FIFO reveal reaching a newer slot reports only the newest id and neve
     try std.testing.expectEqual(@as(u64, 2), cap.tail_ids[0]);
     try std.testing.expectEqual(@as(usize, 0), pacer.tail_slots.items.len);
 
-    try pacer.tick(alloc, next_ns + reveal_frame_ns, cap.callbacks());
+    try pacer.tick(alloc, next_ns + 16 * std.time.ns_per_ms, cap.callbacks());
     try std.testing.expectEqual(@as(usize, 1), cap.tail_count);
     try std.testing.expect(!pacer.hasPending());
 }
@@ -4692,7 +4679,7 @@ test "a theme retint that changes the pending length makes the tail wait for all
     try std.testing.expectEqual(@as(usize, 2), pacer.pending.items.len);
 
     try pacer.enqueue(alloc, "\xac");
-    try pacer.tick(alloc, reveal_frame_ns, cap.callbacks());
+    try pacer.tick(alloc, 16 * std.time.ns_per_ms, cap.callbacks());
     try std.testing.expectEqual(@as(usize, 1), cap.tail_count);
     try std.testing.expectEqual(@as(u64, 1), cap.tail_ids[0]);
     try expectNoSplitEscapeInEmits(&cap);
@@ -4760,7 +4747,7 @@ test "a trailing newline finishes with the last tail, not a frame later" {
     try pacer.setTail(alloc, 1);
     try pacer.enqueue(alloc, "\n");
     try std.testing.expect(pacer.deferFinish(.{ .is_assistant = true, .terminal_outcome = .completed }));
-    try pacer.tick(alloc, reveal_frame_ns, cap.callbacks());
+    try pacer.tick(alloc, 16 * std.time.ns_per_ms, cap.callbacks());
     try std.testing.expectEqualStrings("done\n\n", cap.emitted.items);
     try std.testing.expectEqual(@as(usize, 1), cap.finish_count);
     try std.testing.expect(!pacer.hasPending());
@@ -4777,7 +4764,7 @@ test "a live stream emits trailing whitespace and styles after its latest tail i
         try pacer.enqueue(alloc, "done\n");
         try pacer.setTail(alloc, 1);
         try pacer.enqueue(alloc, trailing);
-        try pacer.tick(alloc, reveal_frame_ns, cap.callbacks());
+        try pacer.tick(alloc, 16 * std.time.ns_per_ms, cap.callbacks());
         var expected: std.ArrayList(u8) = .empty;
         defer expected.deinit(alloc);
         try expected.appendSlice(alloc, "done\n");
@@ -4800,7 +4787,7 @@ test "a finishing reply ends with its last tail's trailing style reset" {
     try pacer.setTail(alloc, 1);
     try pacer.enqueue(alloc, "\x1b[0m");
     try std.testing.expect(pacer.deferFinish(.{ .is_assistant = true, .terminal_outcome = .completed }));
-    try pacer.tick(alloc, reveal_frame_ns, cap.callbacks());
+    try pacer.tick(alloc, 16 * std.time.ns_per_ms, cap.callbacks());
     try std.testing.expectEqualStrings("done\n\x1b[0m", cap.emitted.items);
     try std.testing.expectEqual(@as(usize, 1), cap.finish_count);
     try std.testing.expect(!pacer.hasPending());
@@ -4816,7 +4803,7 @@ test "a finishing reply never shows a cut escape after its last tail" {
     try pacer.setTail(alloc, 1);
     try pacer.enqueue(alloc, "\n\x1b[");
     try std.testing.expect(pacer.deferFinish(.{ .is_assistant = true, .terminal_outcome = .completed }));
-    try pacer.tick(alloc, reveal_frame_ns, cap.callbacks());
+    try pacer.tick(alloc, 16 * std.time.ns_per_ms, cap.callbacks());
     try std.testing.expectEqualStrings("done\n\n\xef\xbf\xbd\x1b[0m", cap.emitted.items);
     try std.testing.expectEqual(@as(usize, 1), cap.finish_count);
     try std.testing.expect(!pacer.hasPending());
@@ -4892,7 +4879,7 @@ test "only a completed assistant reply marks its finish as a reply edge" {
         try pacer.tick(alloc, 0, callbacks);
         try pacer.enqueue(alloc, "done");
         try std.testing.expect(pacer.deferFinish(case.presentation));
-        try pacer.tick(alloc, reveal_frame_ns, callbacks);
+        try pacer.tick(alloc, 16 * std.time.ns_per_ms, callbacks);
         try std.testing.expect(!pacer.hasPending());
         try std.testing.expectEqual(case.edge, pacer.reply_edge_this_tick);
     }
@@ -4907,7 +4894,7 @@ test "a pause ends the reply edge of the tick before it" {
     try pacer.enqueue(alloc, "first ");
     try pacer.tick(alloc, 0, cap.callbacks());
     try std.testing.expect(pacer.reply_edge_this_tick);
-    pacer.pause(reveal_frame_ns);
+    pacer.pause(16 * std.time.ns_per_ms);
     try std.testing.expect(!pacer.reply_edge_this_tick);
 }
 
@@ -4930,7 +4917,7 @@ test "a reply that finished with nothing to pace marks only the next tick as its
         if (case.pause_first) pacer.pause(0);
         try pacer.tick(alloc, 0, cap.callbacks());
         try std.testing.expectEqual(case.edge, pacer.reply_edge_this_tick);
-        try pacer.tick(alloc, reveal_frame_ns, cap.callbacks());
+        try pacer.tick(alloc, 16 * std.time.ns_per_ms, cap.callbacks());
         try std.testing.expect(!pacer.reply_edge_this_tick);
         try std.testing.expectEqual(@as(usize, 0), cap.finish_count);
     }
@@ -5453,12 +5440,12 @@ test "repeated live flips retint a slot's colors to each new theme" {
         shared_theme.activate(sgr_flip_theme_b);
         try pacer.retintForTheme(alloc, sgr_flip_theme_a, sgr_flip_theme_b);
         try pacer.enqueue(alloc, "B");
-        _ = try drainPacerWithFrameTicks(&pacer, alloc, reveal_frame_ns, cap.callbacks());
+        _ = try drainPacerWithFrameTicks(&pacer, alloc, 16 * std.time.ns_per_ms, cap.callbacks());
         const before_c = cap.emitted.items.len;
         shared_theme.activate(sgr_flip_theme_c);
         try pacer.retintForTheme(alloc, sgr_flip_theme_b, sgr_flip_theme_c);
         try pacer.enqueue(alloc, "C");
-        _ = try drainPacerWithFrameTicks(&pacer, alloc, reveal_frame_ns, cap.callbacks());
+        _ = try drainPacerWithFrameTicks(&pacer, alloc, 16 * std.time.ns_per_ms, cap.callbacks());
         const emitted_b = cap.emitted.items[before_b..before_c];
         const emitted_c = cap.emitted.items[before_c..];
         errdefer std.debug.print("after B: \"{f}\"\nafter C: \"{f}\"\n", .{ std.zig.fmtString(emitted_b), std.zig.fmtString(emitted_c) });

@@ -209,7 +209,6 @@ const Scanner = struct {
     good_end: u64,
     /// Seq of the last good line; 0 before the first.
     last_seq: u64 = 0,
-    good_lines: u64 = 0,
     /// The newest version this reader understands; a test sets an older
     /// one to read as an older fx does.
     known_version: u32 = schema.version,
@@ -242,7 +241,6 @@ const Scanner = struct {
         };
         sc.next_seq = header.seq + 1;
         sc.last_seq = header.seq;
-        sc.good_lines += 1;
         sc.good_end = offset + bytes.len;
         return true;
     }
@@ -1072,7 +1070,7 @@ fn frameSized(out: *std.ArrayList(u8), seq: u64, len: usize) !void {
 }
 
 test "on a full disk, a log refuses a batch that would reach into its reserve before the batch touches the file, and a lone cancel mark lands there, once (D117)" {
-    if (!hooks or !storage.reserve_supported) return error.SkipZigTest;
+    if (!hooks or !storage.reserve_supported_for_test) return error.SkipZigTest;
     var t = TestLog.init(1);
     defer t.deinit();
     const s = t.storageFor();
@@ -1138,7 +1136,7 @@ test "a file system that turns the reserve down for a reason other than space ge
 }
 
 test "a log gives back its reserve when the session is done with it, and keeps its lines (D117)" {
-    if (!storage.reserve_supported) return error.SkipZigTest;
+    if (!storage.reserve_supported_for_test) return error.SkipZigTest;
     var t = TestLog.init(1);
     defer t.deinit();
     const s = t.storageFor();
@@ -1155,7 +1153,7 @@ test "a log gives back its reserve when the session is done with it, and keeps i
 }
 
 test "a cut back frees the reserve with the torn bytes, and the next append holds it again (D117)" {
-    if (!hooks or !storage.reserve_supported) return error.SkipZigTest;
+    if (!hooks or !storage.reserve_supported_for_test) return error.SkipZigTest;
     var t = TestLog.init(1);
     defer t.deinit();
     const s = t.storageFor();

@@ -3,6 +3,7 @@ const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const types = @import("../../core/shared/types.zig");
 const render_engine = @import("../render_engine.zig");
+const transcript_viewport_runtime = @import("../transcript/viewport_runtime.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 
 const Allocator = std.mem.Allocator;
@@ -24,7 +25,6 @@ pub const Geometry = struct {
     /// not visible in the committed frame.
     input_first: u16 = 0,
     input_window_first: usize = 0,
-    bottom_divider: u16,
     hint: u16,
     activity_row: ?u16 = null,
 
@@ -53,7 +53,7 @@ const InputPointerPosition = struct {
     content_column: usize,
 };
 
-pub const Cursor = struct {
+const Cursor = struct {
     row: u16,
     col: u16,
 };
@@ -107,12 +107,9 @@ pub const FooterViewport = struct {
         .top = 1,
         .top_divider = 1,
         .input_base = 1,
-        .bottom_divider = 1,
         .hint = 1,
     },
-    rows: std.ArrayList(ComposedFooterRow) = .empty,
     cursor: Cursor = .{ .row = 1, .col = 1 },
-    cursor_visible: bool = true,
     /// True after `installComposedFrame` establishes valid footer geometry. Erasing
     /// earlier would start at row 1 and wipe pre-fx shell scrollback.
     has_frame: bool = false,
@@ -121,19 +118,10 @@ pub const FooterViewport = struct {
     /// geometry is unchanged, because the terminal cells may have been
     /// blanked.
     externally_invalidated: bool = false,
-    /// One-frame diagnostic flag set by the footer runtime when the
-    /// footer geometry or activity placement changed enough to be worth
-    /// logging under the low-volume `paint` scope.
-    trace_paint_frame: bool = false,
 
     pub fn deinit(self: *FooterViewport, alloc: Allocator) void {
-        self.clearRows(alloc);
-        self.rows.deinit(alloc);
-    }
-
-    fn clearRows(self: *FooterViewport, alloc: Allocator) void {
-        for (self.rows.items) |*row| row.deinit(alloc);
-        self.rows.clearRetainingCapacity();
+        _ = self;
+        _ = alloc;
     }
 
     pub fn installComposedFrame(
@@ -142,16 +130,12 @@ pub const FooterViewport = struct {
         geometry: Geometry,
         composed: *ComposedFooterFrame,
     ) void {
-        var previous_rows = self.rows;
-        self.rows = composed.rows;
+        for (composed.rows.items) |*row| row.deinit(alloc);
+        composed.rows.deinit(alloc);
         composed.rows = .empty;
         self.geometry = geometry;
         self.cursor = composed.cursor;
-        self.cursor_visible = composed.cursor_visible;
         self.has_frame = true;
-
-        for (previous_rows.items) |*row| row.deinit(alloc);
-        previous_rows.deinit(alloc);
     }
 
     pub fn invalidateAfterExternalClear(self: *FooterViewport) void {
@@ -169,26 +153,16 @@ pub const FooterViewport = struct {
         g.top_divider = @min(max_row, g.top_divider +| shift);
         g.input_base = @min(max_row, g.input_base +| shift);
         if (g.input_first > 0) g.input_first = @min(max_row, g.input_first +| shift);
-        g.bottom_divider = @min(max_row, g.bottom_divider +| shift);
         g.hint = @min(max_row, g.hint +| shift);
         if (g.activity_row) |act| g.activity_row = @min(max_row, act +| shift);
         if (self.cursor.row > 0) self.cursor.row = @min(max_row, self.cursor.row +| shift);
-        for (self.rows.items) |*row| {
-            row.row = @min(max_row, row.row +| shift);
-        }
     }
 
     pub fn clearExternalInvalidation(self: *FooterViewport) void {
         self.externally_invalidated = false;
     }
 
-    pub fn setCursor(self: *FooterViewport, row: u16, col: u16) void {
-        self.cursor = .{ .row = row, .col = col };
-        self.cursor_visible = true;
-    }
-
-    pub fn eraseCurrentFrame(self: *FooterViewport, shell: anytype, metrics: *Metrics) !void {
-        _ = metrics;
+    pub fn eraseCurrentFrame(self: *FooterViewport, shell: anytype) !void {
         if (!self.has_frame) return;
         debug_trace.logf(
             "frame_plan",
@@ -200,46 +174,24 @@ pub const FooterViewport = struct {
         // top (clearing it here made exit wipe from cursor_row and erase
         // transcript like "cancelled"). requestTerminalReset clears frame
         // state when a full reanchor follows job-control resume.
-        recordFooterBandInvalidation(shell, self.geometry.top, shell.layout.rows, .external_clear);
+        transcript_viewport_runtime.recordViewportInvalidation(
+            shell,
+            .external_clear,
+            self.geometry.top,
+            shell.layout.rows,
+            "footer_invalidation_drop",
+        );
     }
 };
-
-fn recordFooterBandInvalidation(
-    shell: anytype,
-    top: u16,
-    bottom: u16,
-    reason: paint_plan.FrameInvalidationReason,
-) void {
-    if (top == 0 or bottom == 0 or bottom < top) return;
-    const Shell = @TypeOf(shell.*);
-    if (comptime @hasDecl(Shell, "recordFrameInvalidation")) {
-        shell.recordFrameInvalidation(.{
-            .reason = reason,
-            .top = top,
-            .bottom = bottom,
-        }) catch |err| {
-            debug_trace.logf(
-                "frame_plan",
-                "footer_invalidation_drop reason={s} top={d} bottom={d} err={s}",
-                .{ @tagName(reason), top, bottom, @errorName(err) },
-            );
-        };
-    }
-}
 
 pub fn paintFooterIntoSurface(
     surface: *frame_surface.FrameSurface,
     frame: *const ComposedFooterFrame,
-) !paint_plan.FooterPaintResult {
-    var painted_rows: u16 = 0;
-    var top_row: u16 = 0;
-
+) !void {
     for (frame.rows.items) |row| {
         if (!surface.plan.footer_band.containsRow(row.row)) return error.WriteOutsideBand;
         const result = try surface.writeAnsiBandNoWrap(row.row, 1, row.text.items, .footer, .same_owner);
         if (result.rows_touched > 1) return error.AnsiBandOverflow;
-        if (top_row == 0 or row.row < top_row) top_row = row.row;
-        painted_rows += 1;
     }
 
     const plan_cursor_visible = if (surface.plan.cursor_target) |cursor| cursor.visible else true;
@@ -248,13 +200,6 @@ pub fn paintFooterIntoSurface(
         .row = frame.cursor.row,
         .col = frame.cursor.col,
         .visible = cursor_visible,
-    };
-
-    return .{
-        .painted_rows = painted_rows,
-        .top_row = top_row,
-        .cursor_row = frame.cursor.row,
-        .cursor_col = frame.cursor.col,
     };
 }
 
@@ -273,7 +218,6 @@ test "footer viewport installs composed frame without allocation" {
         .top = 4,
         .top_divider = 4,
         .input_base = 4,
-        .bottom_divider = 4,
         .hint = 4,
     }, &first);
 
@@ -283,7 +227,6 @@ test "footer viewport installs composed frame without allocation" {
     try next.appendSlice(alloc, "new");
     try composed.pushComposedRow(alloc, 5, &next);
     composed.cursor = .{ .row = 5, .col = 4 };
-    composed.cursor_visible = false;
 
     failing.fail_index = failing.alloc_index;
     viewport.installComposedFrame(
@@ -292,18 +235,14 @@ test "footer viewport installs composed frame without allocation" {
             .top = 5,
             .top_divider = 5,
             .input_base = 5,
-            .bottom_divider = 5,
             .hint = 5,
         },
         &composed,
     );
 
     try std.testing.expect(!failing.has_induced_failure);
-    try std.testing.expectEqual(@as(usize, 1), viewport.rows.items.len);
-    try std.testing.expectEqualStrings("new", viewport.rows.items[0].text.items);
     try std.testing.expectEqual(@as(u16, 5), viewport.cursor.row);
     try std.testing.expectEqual(@as(u16, 4), viewport.cursor.col);
-    try std.testing.expect(!viewport.cursor_visible);
     try std.testing.expectEqual(@as(usize, 0), composed.rows.items.len);
 }
 
@@ -351,7 +290,6 @@ test "committed footer geometry maps pointer cells into its input window" {
         .input_first = 5,
         .input_window_first = 7,
         .input_base = 7,
-        .bottom_divider = 8,
         .hint = 9,
     };
 
@@ -397,8 +335,6 @@ fn footerSurfaceTestPlan(cols: u16) paint_plan.PaintPlan {
             .content_bottom = 3,
             .divider_top_row = 4,
             .input_row = 5,
-            .divider_bottom_row = 5,
-            .hint_row = 6,
         },
         .viewport = .{
             .top_row = 2,
@@ -429,8 +365,6 @@ fn footerSurfaceTestPlan(cols: u16) paint_plan.PaintPlan {
         .footer_clean_allowed = true,
         .synchronized_update = true,
         .cursor_target = .{ .row = 5, .col = 1, .visible = true },
-        .bottom_reserved_rows = 0,
-        .preserve_scrollback = true,
     };
 }
 
@@ -452,11 +386,7 @@ test "paint footer into surface writes footer owners cursor and remaps hyperlink
     try frame.pushComposedRow(std.testing.allocator, 5, &input);
     frame.cursor = .{ .row = 5, .col = 2 };
 
-    const result = try paintFooterIntoSurface(&surface, &frame);
-    try std.testing.expectEqual(@as(u16, 2), result.painted_rows);
-    try std.testing.expectEqual(@as(u16, 4), result.top_row);
-    try std.testing.expectEqual(@as(u16, 5), result.cursor_row);
-    try std.testing.expectEqual(@as(u16, 2), result.cursor_col);
+    try paintFooterIntoSurface(&surface, &frame);
     try std.testing.expectEqual(@as(?paint_plan.FrameCursorTarget, .{ .row = 5, .col = 2, .visible = true }), surface.cursor_target);
 
     var row: u16 = 4;
@@ -490,7 +420,7 @@ test "paint footer into surface preserves planned hidden cursor visibility" {
     try frame.pushComposedRow(std.testing.allocator, 5, &input);
     frame.cursor = .{ .row = 5, .col = 2 };
 
-    _ = try paintFooterIntoSurface(&surface, &frame);
+    try paintFooterIntoSurface(&surface, &frame);
 
     try std.testing.expectEqual(@as(?paint_plan.FrameCursorTarget, .{ .row = 5, .col = 2, .visible = false }), surface.cursor_target);
 }
@@ -510,7 +440,7 @@ test "paint footer into surface preserves composed hidden cursor visibility" {
     frame.cursor = .{ .row = 4, .col = 1 };
     frame.cursor_visible = false;
 
-    _ = try paintFooterIntoSurface(&surface, &frame);
+    try paintFooterIntoSurface(&surface, &frame);
 
     try std.testing.expectEqual(@as(?paint_plan.FrameCursorTarget, .{ .row = 4, .col = 1, .visible = false }), surface.cursor_target);
 }
@@ -540,7 +470,7 @@ test "composed approval cursor stays hidden through terminal frame flush" {
     frame.cursor = .{ .row = 4, .col = 1 };
     frame.cursor_visible = false;
 
-    _ = try paintFooterIntoSurface(&surface, &frame);
+    try paintFooterIntoSurface(&surface, &frame);
 
     var sink = FrameSink{};
     defer sink.deinit(alloc);
@@ -591,7 +521,7 @@ test "paint footer into surface clamps a composed row that exceeds the footer wi
     try row_text.appendSlice(std.testing.allocator, "abcde");
     try frame.pushComposedRow(std.testing.allocator, 4, &row_text);
 
-    _ = try paintFooterIntoSurface(&surface, &frame);
+    try paintFooterIntoSurface(&surface, &frame);
     try std.testing.expectEqual(@as(u21, 'a'), surface.cellAt(4, 1).?.codepoint);
     try std.testing.expectEqual(@as(u21, 'e'), surface.cellAt(4, 4).?.codepoint);
 }

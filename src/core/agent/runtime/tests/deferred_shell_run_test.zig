@@ -438,7 +438,6 @@ const Harness = struct {
             .session = &self.session,
             .session_allocator = self.alloc,
             .managed_executions = &self.runtime,
-            .context_registry = .{ .default_provider = builtin_context.provider },
             .lifecycle_scope = .{ .kind = .interactive, .workspace_root = self.ws },
             .output_chunk_ctx = undefined,
             .on_output_chunk = discardChunk,
@@ -550,7 +549,7 @@ fn firstTerminalIdx(events: []const types.ToolLifecycleEvent, id: []const u8) ?u
 
 test "shell description includes parallel sentence and fits 1024-byte cap" {
     const process_spec = builtin_tools.shellSpecFor(.{ .process_only = true });
-    try std.testing.expectEqualStrings(builtin_tools.shell.description, (builtin_tools.lookup("shell") orelse return error.TestUnexpectedResult).description);
+    try std.testing.expectEqualStrings(builtin_tools.shell.description, (builtin_tools.registry.lookup("shell") orelse return error.TestUnexpectedResult).description);
     try std.testing.expectEqual(@as(usize, 85), (" " ++ expected_shell_parallel_sentence).len);
     for ([_][]const u8{
         builtin_tools.shell.description,
@@ -642,13 +641,13 @@ test "steer with 3, 17, and 20 shell runs caps at 16, yields all, and sets markS
         try std.testing.expectEqual(n, countNeedle(trace, "run yielded for steering"));
         if (n > 16) try std.testing.expect(hasGraceMsZero(trace));
         try h.obs.expectResultOrder(ids);
-        const detached = try h.runtime.takeSteeringDetached(alloc, 1);
+        const detached = try h.runtime.takeDetached(alloc, 1, false);
         defer {
             for (detached) |id| alloc.free(id);
             alloc.free(detached);
         }
         try std.testing.expectEqual(n, detached.len);
-        const again = try h.runtime.takeSteeringDetached(alloc, 1);
+        const again = try h.runtime.takeDetached(alloc, 1, false);
         defer alloc.free(again);
         try std.testing.expectEqual(@as(usize, 0), again.len);
     }
@@ -1345,7 +1344,7 @@ test "shell steer_yield_immediate skips grace window and logs grace_ms=0" {
     try std.testing.expectEqualStrings("running", parseJsonString(a, res.body, "state") orelse "");
     try std.testing.expect(std.mem.find(u8, res.body, "steering_notice") != null);
     const sid = parseJsonString(a, res.body, "session_id") orelse return error.TestUnexpectedResult;
-    const detached = try runtime.takeSteeringDetached(alloc, 88);
+    const detached = try runtime.takeDetached(alloc, 88, false);
     defer {
         for (detached) |id| alloc.free(id);
         alloc.free(detached);

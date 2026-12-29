@@ -549,14 +549,14 @@ test "the space after a pasted image counts as the first space typed after it, a
     defer runtime.deinit(alloc);
     try setDraftWithSeparatedImage(&runtime, alloc, "", "");
 
-    try runtime.insertionState().insertByte(alloc, 'a');
+    try runtime.insertionState().insertSlice(alloc, "a");
     try std.testing.expectEqualStrings("[Image #1] a", runtime.edit_state.input.items);
     try std.testing.expect(try runtime.undoState().undo(alloc));
     try std.testing.expectEqualStrings("[Image #1] ", runtime.edit_state.input.items);
 
-    try runtime.insertionState().insertByte(alloc, ' ');
+    try runtime.insertionState().insertSlice(alloc, " ");
     try std.testing.expectEqualStrings("[Image #1] ", runtime.edit_state.input.items);
-    try runtime.insertionState().insertByte(alloc, ' ');
+    try runtime.insertionState().insertSlice(alloc, " ");
     try std.testing.expectEqualStrings("[Image #1]  ", runtime.edit_state.input.items);
 }
 
@@ -718,7 +718,7 @@ test "deleting a pasted image takes the space fx added after it, from either sid
 
     // A space the person claimed is theirs, and Backspace takes only it.
     try setDraftWithSeparatedImage(&runtime, alloc, "", "");
-    try runtime.insertionState().insertByte(alloc, ' ');
+    try runtime.insertionState().insertSlice(alloc, " ");
     try std.testing.expect(runtime.deletionState(null).delete(alloc, .character_left));
     try std.testing.expectEqualStrings("[Image #1]", runtime.edit_state.input.items);
 }
@@ -788,10 +788,17 @@ test "runtime initInto preserves defaults without copying file picker scratch bu
     var expected: Runtime = .{};
     @memset(expected.picker.draft.file_completion.raw_query[0..], 0xa5);
     @memset(expected.picker.draft.file_completion.lookup_query[0..], 0xa5);
-    // The effort menu's options are undefined past `option_count`, so both
-    // get the same defined value instead of comparing undefined bytes.
+    // `file_completion.initInto` leaves `held` untouched; zero both after
+    // checking so `expectEqualDeep` never reads invalid `CandidateKind` bytes.
+    try std.testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&actual.picker.draft.file_completion.held), 0xa5));
+    @memset(std.mem.asBytes(&expected.picker.draft.file_completion.held), 0);
+    @memset(std.mem.asBytes(&actual.picker.draft.file_completion.held), 0);
+    // The effort menu's options and shown entries are undefined past their
+    // counts, so both get the same defined value instead of comparing undefined bytes.
     @memset(expected.effort_menu.options[expected.effort_menu.option_count..], .auto);
     @memset(actual.effort_menu.options[actual.effort_menu.option_count..], .auto);
+    @memset(expected.effort_menu.shown[expected.effort_menu.shown_count..], .auto);
+    @memset(actual.effort_menu.shown[actual.effort_menu.shown_count..], .auto);
 
     try std.testing.expectEqualDeep(expected, actual);
 }

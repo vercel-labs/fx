@@ -8,8 +8,6 @@ const update_target = @import("update_target.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const platform = helpers.platform;
-
 const progress_label = "upgrading...";
 const found_hold_ns = 150 * std.time.ns_per_ms;
 

@@ -562,7 +562,7 @@ const Entry = struct {
     published_running: bool = false,
     /// The turn whose steering returned this command running, if one did.
     /// An explicit cancel of that turn stops the command
-    /// (`Runtime.takeSteeringDetached`).
+    /// (`Runtime.takeDetached`).
     steering_detached_turn_id: ?u64 = null,
     /// The turn whose `run` call returned this command running after its
     /// nonzero `yield_time_ms` expired. Set once when first started (never by
@@ -631,8 +631,11 @@ const Entry = struct {
                 0,
                 &runtime.replay_store,
             );
-        const capture = if (input.monitor_output) |config|
-            try monitor_capture.Capture.init(owned, config, identity.session_id)
+        const capture: ?*monitor_capture.Capture = if (comptime experiment_build.included and !host_target.is_wasm)
+            if (input.monitor_output) |config|
+                try monitor_capture.Capture.init(owned, config, identity.session_id)
+            else
+                null
         else
             null;
         const output_chunk_lifecycle_id = if (input.output_chunk_lifecycle_id) |id|
@@ -658,7 +661,10 @@ const Entry = struct {
             .backend_state = .{ .captured = .{ .route = route } },
             .placement = command_ctx.placement,
             .capture = capture,
-            .monitor_result = if (capture) |c| c.result else null,
+            .monitor_result = if (comptime experiment_build.included and !host_target.is_wasm)
+                if (capture) |c| c.result else null
+            else
+                null,
             .replay_capture = replay_capture,
             .replay_capability = replay_capability,
             .output_chunk_lifecycle_id = output_chunk_lifecycle_id,
@@ -899,11 +905,15 @@ const Entry = struct {
         const self: *Entry = @ptrCast(@alignCast(raw));
         if (chunk.len == 0) return;
         // A slow log write throttles the producer, not a UI snapshot or stop.
-        if (self.capture) |c| c.accept(chunk);
+        if (comptime experiment_build.included and !host_target.is_wasm) {
+            if (self.capture) |c| c.accept(chunk);
+        }
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
         defer self.mutex.unlock(zio);
-        if (self.capture) |c| self.monitor_result = c.result;
+        if (comptime experiment_build.included and !host_target.is_wasm) {
+            if (self.capture) |c| self.monitor_result = c.result;
+        }
         self.last_output_ms = io_mod.awakeMilliTimestamp();
         if (self.replay_capture) |capture| {
             capture.appendAccepted(self.arena.allocator(), stream, chunk);
@@ -968,18 +978,22 @@ const Entry = struct {
             .on_process_started = onProcessStarted,
             .on_process_exited = onProcessExited,
         }, self.arena.allocator(), captured.route) catch |err| {
-            if (self.capture) |c| c.finish();
+            if (comptime experiment_build.included and !host_target.is_wasm) {
+                if (self.capture) |c| c.finish();
+            }
             const zio = io_mod.getIo();
             self.mutex.lockUncancelable(zio);
-            if (self.capture) |c| self.monitor_result = c.result;
+            if (comptime experiment_build.included and !host_target.is_wasm) {
+                if (self.capture) |c| self.monitor_result = c.result;
+            }
             self.finalizeReplayLocked();
             self.error_name = @errorName(err);
             if (err == error.TimeoutExpired) self.host_note = timeoutNote(self.placement, self.timeout_ms);
             self.state = state_for_worker_error(err, self.state);
             debug_trace.logf(
                 "core",
-                "managed execution worker failed boundary=worker_route execution_id={s} err={s} state={s}",
-                .{ self.execution_id, @errorName(err), @tagName(self.state) },
+                "managed execution worker failed boundary=worker_route execution_id={s} err={t} state={s}",
+                .{ self.execution_id, err, @tagName(self.state) },
             );
             self.barrier.output_drained = true;
             self.mutex.unlock(zio);
@@ -990,10 +1004,14 @@ const Entry = struct {
         };
 
         const status = statusFromResult(self.execution_id, routed.result);
-        if (self.capture) |c| c.finish();
+        if (comptime experiment_build.included and !host_target.is_wasm) {
+            if (self.capture) |c| c.finish();
+        }
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
-        if (self.capture) |c| self.monitor_result = c.result;
+        if (comptime experiment_build.included and !host_target.is_wasm) {
+            if (self.capture) |c| self.monitor_result = c.result;
+        }
         self.finalizeReplayLocked();
         self.result = routed.result;
         var next = contract.transition(
@@ -1757,7 +1775,7 @@ pub const Runtime = struct {
 
     /// The host's note for a placed command (N6, N7), taken once. The first result that reports
     /// the command's end takes it, and later results get none.
-    pub fn takeHostNote(self: *Runtime, execution_id: []const u8) ?HostNote {
+    fn takeHostNote(self: *Runtime, execution_id: []const u8) ?HostNote {
         const entry = self.acquireEntry(execution_id) orelse return null;
         defer self.releaseEntry(entry);
         const zio = io_mod.getIo();
@@ -1920,28 +1938,21 @@ pub const Runtime = struct {
         entry.mutex.lockUncancelable(zio);
         defer entry.mutex.unlock(zio);
         if (entry.isTerminal()) return;
-        if (entry.capture != null or entry.monitor_result != null) return;
+        if (comptime experiment_build.included and !host_target.is_wasm) {
+            if (entry.capture != null or entry.monitor_result != null) return;
+        }
         if (entry.timeout_yielded_turn_id == null) {
             entry.timeout_yielded_turn_id = turn_id;
         }
     }
 
     /// The ids of the commands steering detached in turn `turn_id` that
-    /// still run, for an explicit cancel of that turn to stop. Their marks
-    /// are cleared, so each id is returned once. Commands the model left in
-    /// the background itself, and those of other turns, are not returned.
+    /// still run, for an explicit cancel of that turn to stop. When
+    /// `include_timeout_yielded` is true, also takes running commands marked
+    /// by `markTimeoutYielded` for `turn_id`. Each entry is returned at most
+    /// once and each taken mark is cleared. Commands the model left in the
+    /// background itself, and those of other turns, are not returned.
     /// The caller owns the slice and each id.
-    pub fn takeSteeringDetached(
-        self: *Runtime,
-        alloc: Allocator,
-        turn_id: u64,
-    ) Allocator.Error![][]u8 {
-        return self.takeDetached(alloc, turn_id, false);
-    }
-
-    /// Like `takeSteeringDetached`, and when `include_timeout_yielded` is true
-    /// also takes running commands marked by `markTimeoutYielded` for `turn_id`.
-    /// Each entry is returned at most once and each taken mark is cleared.
     pub fn takeDetached(
         self: *Runtime,
         alloc: Allocator,
@@ -2176,8 +2187,8 @@ pub const Runtime = struct {
         // the read returns at once.
         if (background) |token| zio.vtable.groupAwait(zio.userdata, &self.background, token) catch |err| debug_trace.logf(
             "shell",
-            "background command work awaited at shutdown err={s}",
-            .{@errorName(err)},
+            "background command work awaited at shutdown err={t}",
+            .{err},
         );
         if (live_len > 0) input_loop_guard.noteBlockingWork(.thread_join);
         for (live[0..live_len]) |entry| {
@@ -3998,7 +4009,7 @@ test "a cancel takes only the running commands steering detached in its turn" {
     runtime.markSteeringDetached("ended", 7);
     runtime.markSteeringDetached("missing", 7);
 
-    const taken = try runtime.takeSteeringDetached(alloc, 7);
+    const taken = try runtime.takeDetached(alloc, 7, false);
     defer {
         for (taken) |id| alloc.free(id);
         alloc.free(taken);
@@ -4007,19 +4018,19 @@ test "a cancel takes only the running commands steering detached in its turn" {
     try std.testing.expectEqualStrings("steered-in-7", taken[0]);
 
     // Each id is taken once, and a turn with no steered command takes none.
-    const again = try runtime.takeSteeringDetached(alloc, 7);
+    const again = try runtime.takeDetached(alloc, 7, false);
     defer alloc.free(again);
     try std.testing.expectEqual(@as(usize, 0), again.len);
-    const unmarked = try runtime.takeSteeringDetached(alloc, 9);
+    const unmarked = try runtime.takeDetached(alloc, 9, false);
     defer alloc.free(unmarked);
     try std.testing.expectEqual(@as(usize, 0), unmarked.len);
 
     // A later steering mark moves the command to its own turn.
     runtime.markSteeringDetached("steered-in-8", 9);
-    const moved_from = try runtime.takeSteeringDetached(alloc, 8);
+    const moved_from = try runtime.takeDetached(alloc, 8, false);
     defer alloc.free(moved_from);
     try std.testing.expectEqual(@as(usize, 0), moved_from.len);
-    const moved_to = try runtime.takeSteeringDetached(alloc, 9);
+    const moved_to = try runtime.takeDetached(alloc, 9, false);
     defer {
         for (moved_to) |id| alloc.free(id);
         alloc.free(moved_to);
@@ -4975,14 +4986,13 @@ test "a managed rebuild keeps a placed command's placement, profile, and launch"
     const provider_args = [_][]const u8{ "--scope", "team" };
     const env = [_][]const u8{"CI_TOKEN_1"};
     const media_args = [_][]const u8{"--gpu"};
-    const profiles = [_]sandbox_launch.Profile{.{ .name = "media", .args = &media_args }};
     const launch_value: sandbox_launch.Launch = .{
         .provider = &provider,
         .provider_args = &provider_args,
         .state_dir = "/Users/example/.fx/sandbox/state",
         .workspace_root = "/Users/example/repo",
         .env = &env,
-        .profiles = &profiles,
+        .profiles = &.{.{ .name = "media", .args = &media_args }},
         .grace_ms = 2500,
     };
     const admitted: command_admission.CommandContext = .{

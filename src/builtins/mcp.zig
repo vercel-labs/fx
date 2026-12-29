@@ -18,7 +18,6 @@ const text_utils = @import("../core/shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 const McpServerConfig = mcp_contract.McpServerConfig;
-const McpTransport = mcp_contract.McpTransport;
 
 // Non-generic on purpose: a comptime-format sibling stamps out one
 // formatter instantiation per call shape; every message here is a plain
@@ -101,7 +100,7 @@ fn loadStampedParts(alloc: Allocator, workspace_root: []const u8, home: ?[]const
     var choice_load = config_runtime.loadProjectMcpChoices(alloc, workspace_root) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         keepCancel(err);
-        debug_trace.logf("mcp", "workspace MCP choices unavailable err={s}", .{@errorName(err)});
+        debug_trace.logf("mcp", "workspace MCP choices unavailable err={t}", .{err});
         if (home != null) parts.choices = config_stamp.failure(err);
         var empty_workspace: project_config.WorkspaceParseResult = .{};
         try mergeNativeConfigs(alloc, &loaded, &profile, &empty_workspace);
@@ -121,7 +120,7 @@ fn loadStampedParts(alloc: Allocator, workspace_root: []const u8, home: ?[]const
         &parts.project,
     );
     defer workspace.deinit(alloc);
-    traceWorkspaceDiagnostics(workspace.diagnostics.items);
+    traceWorkspaceDiagnostics("", workspace.diagnostics.items);
     try mergeNativeConfigs(alloc, &loaded, &profile, &workspace);
     if (stamp) |out| out.* = parts.final();
     return loaded;
@@ -275,7 +274,7 @@ pub fn loadHost(
             &inherited,
             try renderNotes(alloc, loaded.diagnostics.items),
         )) |_| return h else |err| {
-            debug_trace.logf("mcp", "MCP host not reloaded in place, starting a new one err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp", "MCP host not reloaded in place, starting a new one err={t}", .{err});
         }
     }
     // Once more right before a new host is built, on every way out of the
@@ -290,7 +289,7 @@ pub fn loadHost(
     // Servers shared with other fx sessions live under the profile's folder;
     // when it can't be named, each server stays in this process.
     const fx_home: ?[]u8 = profile_paths.rootDir(alloc, home) catch |err| blk: {
-        debug_trace.logf("mcp", "MCP servers run in this session reason=no fx home err={s}", .{@errorName(err)});
+        debug_trace.logf("mcp", "MCP servers run in this session reason=no fx home err={t}", .{err});
         if (err == error.OutOfMemory) return error.OutOfMemory;
         break :blk null;
     };
@@ -346,14 +345,14 @@ fn traceChoiceDiagnostics(diagnostics: []const project_config.WorkspaceDiagnosti
     }
 }
 
-fn traceWorkspaceDiagnostics(diagnostics: []const project_config.WorkspaceDiagnostic) void {
+pub fn traceWorkspaceDiagnostics(comptime prefix: []const u8, diagnostics: []const project_config.WorkspaceDiagnostic) void {
     if (!debug_trace.isScopeEnabled("mcp")) return;
     for (diagnostics) |diagnostic| {
         var name_buf: [256]u8 = undefined;
         var variable_buf: [160]u8 = undefined;
         debug_trace.logf(
             "mcp",
-            "workspace MCP config skipped cause={s} server={s} field={s} variable={s}",
+            prefix ++ "workspace MCP config skipped cause={s} server={s} field={s} variable={s}",
             .{
                 @tagName(diagnostic.cause),
                 if (diagnostic.server_name) |name|
@@ -519,7 +518,7 @@ fn composeForInspection(
         // The host cannot start without the environment either, so there is
         // nothing it runs to match; the servers stay as configured.
         else => {
-            debug_trace.logf("mcp", "MCP inspection not composed: environment unavailable err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp", "MCP inspection not composed: environment unavailable err={t}", .{err});
             return;
         },
     };
@@ -620,10 +619,6 @@ fn readProfileStamped(alloc: Allocator, path: []const u8, skipped: ?*std.ArrayLi
     };
 }
 
-fn loadConfigFromJson(alloc: Allocator, json_text: []const u8) !std.ArrayList(McpServerConfig) {
-    return project_config.parseProfileJson(alloc, json_text);
-}
-
 /// The profile as the runtime reads it: an entry fx can't read is skipped, and only its note goes to `skipped`.
 /// A note about a key stays with `document.diagnostic`, the warning `fx status` and `fx doctor` already show.
 fn loadProfileDocumentFromPath(
@@ -663,18 +658,11 @@ fn freeConfigs(alloc: Allocator, configs: *std.ArrayList(McpServerConfig)) void 
     configs.deinit(alloc);
 }
 
-fn findConfig(configs: []const McpServerConfig, name: []const u8) ?*const McpServerConfig {
-    for (configs) |*config| {
-        if (std.mem.eql(u8, config.name, name)) return config;
-    }
-    return null;
-}
-
 noinline fn logConfigFailure(action: []const u8, path: []const u8, err: anyerror) void {
     debug_trace.logf(
         "mcp",
-        "failed to {s} config {s}: {s}",
-        .{ action, path, @errorName(err) },
+        "failed to {s} config {s}: {t}",
+        .{ action, path, err },
     );
 }
 
@@ -705,24 +693,6 @@ const TestHome = struct {
         self.map.deinit();
         const alloc = self.alloc;
         alloc.destroy(self);
-    }
-};
-
-const ListFixture = struct {
-    text: []const u8,
-    calls: usize = 0,
-    summary_calls: usize = 0,
-
-    fn list(raw_ctx: *anyopaque, alloc: Allocator) ![]u8 {
-        const self: *ListFixture = @ptrCast(@alignCast(raw_ctx));
-        self.calls += 1;
-        return alloc.dupe(u8, self.text);
-    }
-
-    fn summary(raw_ctx: *anyopaque, alloc: Allocator) ![]u8 {
-        const self: *ListFixture = @ptrCast(@alignCast(raw_ctx));
-        self.summary_calls += 1;
-        return alloc.dupe(u8, "MCP: no servers configured. Use /mcp add <name> <command> [args...].");
     }
 };
 
@@ -997,7 +967,7 @@ test "MCP config diagnostic preserves parser allocation failure" {
     );
     try std.testing.expectError(
         error.OutOfMemory,
-        loadConfigFromJson(failing.allocator(), "{\"mcp\":{}}"),
+        project_config.parseProfileServers(failing.allocator(), "{\"mcp\":{}}", null),
     );
 }
 
@@ -1122,13 +1092,13 @@ test "loadConfigFromJson parses canonical local config with command array" {
     const json =
         \\{"mcp":{"myserver":{"type":"local","command":["node","server.js"]}}}
     ;
-    var configs = try loadConfigFromJson(alloc, json);
+    var configs = try project_config.parseProfileServers(alloc, json, null);
     defer freeConfigs(alloc, &configs);
 
     try std.testing.expectEqual(@as(usize, 1), configs.items.len);
-    try std.testing.expectEqual(McpTransport.stdio, configs.items[0].transport);
+    try std.testing.expectEqual(mcp_contract.McpTransport.stdio, configs.items[0].transport);
     try std.testing.expectEqualStrings("myserver", configs.items[0].name);
-    try std.testing.expectEqualStrings("node", try configs.items[0].stdioCommand());
+    try std.testing.expectEqualStrings("node", configs.items[0].command.?);
     try std.testing.expectEqual(@as(usize, 1), configs.items[0].args.len);
     try std.testing.expectEqualStrings("server.js", configs.items[0].args[0]);
     try std.testing.expect(configs.items[0].enabled);
@@ -1139,12 +1109,13 @@ test "loadConfigFromJson parses local config with environment enabled and args" 
     const json =
         \\{"mcp":{"everything":{"type":"local","command":["npx","-y","@modelcontextprotocol/server-everything"],"enabled":false,"environment":{"TOKEN":"abc"}}}}
     ;
-    var configs = try loadConfigFromJson(alloc, json);
+    var configs = try project_config.parseProfileServers(alloc, json, null);
     defer freeConfigs(alloc, &configs);
 
     try std.testing.expectEqual(@as(usize, 1), configs.items.len);
     try std.testing.expectEqualStrings("everything", configs.items[0].name);
-    try std.testing.expectEqualStrings("npx", try configs.items[0].stdioCommand());
+    try std.testing.expectEqual(mcp_contract.McpTransport.stdio, configs.items[0].transport);
+    try std.testing.expectEqualStrings("npx", configs.items[0].command.?);
     try std.testing.expectEqual(@as(usize, 2), configs.items[0].args.len);
     try std.testing.expectEqualStrings("-y", configs.items[0].args[0]);
     try std.testing.expectEqualStrings("@modelcontextprotocol/server-everything", configs.items[0].args[1]);
@@ -1156,7 +1127,7 @@ test "loadConfigFromJson parses local config with environment enabled and args" 
 
 test "loadConfigFromJson returns empty for empty config" {
     const alloc = std.testing.allocator;
-    var configs = try loadConfigFromJson(alloc, "{}");
+    var configs = try project_config.parseProfileServers(alloc, "{}", null);
     defer freeConfigs(alloc, &configs);
     try std.testing.expectEqual(@as(usize, 0), configs.items.len);
 }
@@ -1164,7 +1135,7 @@ test "loadConfigFromJson returns empty for empty config" {
 test "loadConfigFromJson reports invalid json" {
     try std.testing.expectError(
         error.McpConfigInvalidJson,
-        loadConfigFromJson(std.testing.allocator, "{not json"),
+        project_config.parseProfileServers(std.testing.allocator, "{not json", null),
     );
 }
 
@@ -1173,23 +1144,28 @@ test "loadConfigFromJson parses stdio type as stdio" {
     const json =
         \\{"mcp":{"stdio_server":{"type":"stdio","command":["node","server.js"]}}}
     ;
-    var configs = try loadConfigFromJson(alloc, json);
+    var configs = try project_config.parseProfileServers(alloc, json, null);
     defer freeConfigs(alloc, &configs);
 
     try std.testing.expectEqual(@as(usize, 1), configs.items.len);
-    try std.testing.expectEqual(McpTransport.stdio, configs.items[0].transport);
-    try std.testing.expectEqualStrings("node", try configs.items[0].stdioCommand());
+    try std.testing.expectEqual(mcp_contract.McpTransport.stdio, configs.items[0].transport);
+    try std.testing.expectEqualStrings("node", configs.items[0].command.?);
 }
 
 test "profile required policy defaults to optional" {
     const alloc = std.testing.allocator;
-    var configs = try loadConfigFromJson(
+    var configs = try project_config.parseProfileServers(
         alloc,
         "{\"mcp\":{\"optional\":{\"type\":\"stdio\",\"command\":[\"node\"]},\"required\":{\"type\":\"stdio\",\"command\":[\"node\"],\"required\":true}}}",
+        null,
     );
     defer freeConfigs(alloc, &configs);
-    const optional_config = findConfig(configs.items, "optional").?;
-    const required_config = findConfig(configs.items, "required").?;
+    const optional_config = for (configs.items) |*config| {
+        if (std.mem.eql(u8, config.name, "optional")) break config;
+    } else return error.TestExpectedNonNull;
+    const required_config = for (configs.items) |*config| {
+        if (std.mem.eql(u8, config.name, "required")) break config;
+    } else return error.TestExpectedNonNull;
     try std.testing.expect(!optional_config.required);
     try std.testing.expect(required_config.required);
     try std.testing.expectEqual(mcp_contract.ConfigSource.profile, optional_config.source);
@@ -1204,18 +1180,25 @@ test "an edit keeps a server's \"shared\": false, and leaves the default unwritt
     const after = try config_file.add(alloc, .profile, before, "added", .{ .stdio = .{ .command = "node" } });
     defer alloc.free(after);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, after, "\"shared\": false"));
-    var configs = try loadConfigFromJson(alloc, after);
+    var configs = try project_config.parseProfileServers(alloc, after, null);
     defer freeConfigs(alloc, &configs);
-    try std.testing.expect(!findConfig(configs.items, "own").?.shared);
-    try std.testing.expect(findConfig(configs.items, "added").?.shared);
+    const own_config = for (configs.items) |*config| {
+        if (std.mem.eql(u8, config.name, "own")) break config;
+    } else return error.TestExpectedNonNull;
+    const added_config = for (configs.items) |*config| {
+        if (std.mem.eql(u8, config.name, "added")) break config;
+    } else return error.TestExpectedNonNull;
+    try std.testing.expect(!own_config.shared);
+    try std.testing.expect(added_config.shared);
 }
 
 test "profile config reports invalid required policy" {
     try std.testing.expectError(
         error.McpConfigInvalidRequired,
-        loadConfigFromJson(
+        project_config.parseProfileServers(
             std.testing.allocator,
             "{\"mcp\":{\"server\":{\"command\":[\"node\"],\"required\":\"yes\"}}}",
+            null,
         ),
     );
 }
@@ -1225,11 +1208,12 @@ test "loadConfigFromJson parses string command with args" {
     const json =
         \\{"mcp":{"string_command":{"type":"local","command":"node","args":["server.js","--flag"]}}}
     ;
-    var configs = try loadConfigFromJson(alloc, json);
+    var configs = try project_config.parseProfileServers(alloc, json, null);
     defer freeConfigs(alloc, &configs);
 
     try std.testing.expectEqual(@as(usize, 1), configs.items.len);
-    try std.testing.expectEqualStrings("node", try configs.items[0].stdioCommand());
+    try std.testing.expectEqual(mcp_contract.McpTransport.stdio, configs.items[0].transport);
+    try std.testing.expectEqualStrings("node", configs.items[0].command.?);
     try std.testing.expectEqual(@as(usize, 2), configs.items[0].args.len);
     try std.testing.expectEqualStrings("server.js", configs.items[0].args[0]);
     try std.testing.expectEqualStrings("--flag", configs.items[0].args[1]);
@@ -1240,13 +1224,13 @@ test "loadConfigFromJson parses sse config with url" {
     const json =
         \\{"mcp":{"remote":{"type":"sse","url":"https://mcp.example.com/rpc","enabled":true,"startup_timeout_ms":2500,"operation_timeout_ms":5000}}}
     ;
-    var configs = try loadConfigFromJson(alloc, json);
+    var configs = try project_config.parseProfileServers(alloc, json, null);
     defer freeConfigs(alloc, &configs);
 
     try std.testing.expectEqual(@as(usize, 1), configs.items.len);
     try std.testing.expectEqualStrings("remote", configs.items[0].name);
-    try std.testing.expectEqual(McpTransport.sse, configs.items[0].transport);
-    try std.testing.expectEqualStrings("https://mcp.example.com/rpc", try configs.items[0].remoteUrl());
+    try std.testing.expectEqual(mcp_contract.McpTransport.sse, configs.items[0].transport);
+    try std.testing.expectEqualStrings("https://mcp.example.com/rpc", configs.items[0].url.?);
     try std.testing.expect(configs.items[0].enabled);
     try std.testing.expectEqual(
         @as(u32, 2500),
@@ -1263,13 +1247,13 @@ test "loadConfigFromJson preserves HTTP identity headers and timeouts" {
     const json =
         \\{"mcp":{"api":{"type":"http","url":"https://api.example.com/mcp","headers":{"X-Workspace":"one"},"startup_timeout_ms":2500,"operation_timeout_ms":5000}}}
     ;
-    var configs = try loadConfigFromJson(alloc, json);
+    var configs = try project_config.parseProfileServers(alloc, json, null);
     defer freeConfigs(alloc, &configs);
 
     try std.testing.expectEqual(@as(usize, 1), configs.items.len);
     try std.testing.expectEqualStrings("api", configs.items[0].name);
-    try std.testing.expectEqual(McpTransport.http, configs.items[0].transport);
-    try std.testing.expectEqualStrings("https://api.example.com/mcp", try configs.items[0].remoteUrl());
+    try std.testing.expectEqual(mcp_contract.McpTransport.http, configs.items[0].transport);
+    try std.testing.expectEqualStrings("https://api.example.com/mcp", configs.items[0].url.?);
     try std.testing.expectEqualStrings("X-Workspace", configs.items[0].headers[0].name);
     try std.testing.expectEqualStrings("one", configs.items[0].headers[0].value);
     try std.testing.expectEqual(@as(u32, 2500), configs.items[0].startup_timeout_ms);
@@ -1281,7 +1265,7 @@ test "remote config keeps credential references and OAuth policy without secrets
     const json =
         \\{"mcp":{"api":{"type":"http","url":"https://api.example.com/mcp","header_env":{"X-Workspace":"MCP_WORKSPACE"},"bearer_token_env":"MCP_TOKEN","oauth":{"resource":"https://api.example.com/mcp","issuer":"https://login.example.com","client_id":"fx-client","client_secret_env":"MCP_CLIENT_SECRET","client_metadata_url":"https://client.example/fx.json","scopes":["tools.read","tools.call"]}}}}
     ;
-    var configs = try loadConfigFromJson(alloc, json);
+    var configs = try project_config.parseProfileServers(alloc, json, null);
     defer freeConfigs(alloc, &configs);
 
     try std.testing.expectEqual(@as(usize, 1), configs.items.len);
@@ -1295,7 +1279,6 @@ test "remote config keeps credential references and OAuth policy without secrets
         "https://api.example.com/mcp",
         auth.resource.?,
     );
-    try std.testing.expectEqualStrings("https://login.example.com", auth.issuer.?);
     try std.testing.expectEqualStrings("fx-client", auth.client_id.?);
     try std.testing.expectEqualStrings("MCP_CLIENT_SECRET", auth.client_secret_env.?);
     try std.testing.expectEqual(@as(usize, 2), auth.scopes.len);
@@ -1307,7 +1290,7 @@ test "remote config keeps a pinned OAuth callback port" {
     const json =
         \\{"mcp":{"slack":{"type":"http","url":"https://mcp.slack.com/mcp","oauth":{"client_id":"fx-client","callback_port":3118}}}}
     ;
-    var configs = try loadConfigFromJson(alloc, json);
+    var configs = try project_config.parseProfileServers(alloc, json, null);
     defer freeConfigs(alloc, &configs);
 
     try std.testing.expectEqual(@as(usize, 1), configs.items.len);
@@ -1330,7 +1313,7 @@ test "profile config rejects out-of-range OAuth callback ports" {
     for (cases) |json| {
         try std.testing.expectError(
             error.McpConfigInvalidOAuth,
-            loadConfigFromJson(std.testing.allocator, json),
+            project_config.parseProfileServers(std.testing.allocator, json, null),
         );
     }
 }
@@ -1341,15 +1324,18 @@ test "profile config rejects a mixed set containing invalid client metadata URLs
     ;
     try std.testing.expectError(
         error.McpConfigInvalidOAuth,
-        loadConfigFromJson(std.testing.allocator, json),
+        project_config.parseProfileServers(std.testing.allocator, json, null),
     );
 }
 
 test "profile config reports literal authorization secrets" {
     try std.testing.expectError(
         error.McpConfigAuthorizationHeader,
-        loadConfigFromJson(std.testing.allocator,
+        project_config.parseProfileServers(
+            std.testing.allocator,
             \\{"mcp":{"unsafe":{"type":"http","url":"https://api.example.com/mcp","headers":{"Authorization":"Bearer secret-value"}}}}
+        ,
+            null,
         ),
     );
 }
@@ -1360,7 +1346,7 @@ test "loadConfigFromJson rejects a mixed set containing insecure HTTP endpoints"
     ;
     try std.testing.expectError(
         error.McpConfigInvalidUrl,
-        loadConfigFromJson(std.testing.allocator, json),
+        project_config.parseProfileServers(std.testing.allocator, json, null),
     );
 }
 
@@ -1370,7 +1356,7 @@ test "loadConfigFromJson reports sse config without url" {
     ;
     try std.testing.expectError(
         error.McpConfigMissingUrl,
-        loadConfigFromJson(std.testing.allocator, json),
+        project_config.parseProfileServers(std.testing.allocator, json, null),
     );
 }
 
@@ -1379,13 +1365,13 @@ test "loadConfigFromJson parses mixed stdio and sse configs" {
     const json =
         \\{"mcp":{"local":{"type":"local","command":["node","server.js"]},"remote":{"type":"sse","url":"https://mcp.example.com"}}}
     ;
-    var configs = try loadConfigFromJson(alloc, json);
+    var configs = try project_config.parseProfileServers(alloc, json, null);
     defer freeConfigs(alloc, &configs);
 
     try std.testing.expectEqual(@as(usize, 2), configs.items.len);
-    try std.testing.expectEqual(McpTransport.stdio, configs.items[0].transport);
+    try std.testing.expectEqual(mcp_contract.McpTransport.stdio, configs.items[0].transport);
     try std.testing.expectEqualStrings("local", configs.items[0].name);
-    try std.testing.expectEqual(McpTransport.sse, configs.items[1].transport);
+    try std.testing.expectEqual(mcp_contract.McpTransport.sse, configs.items[1].transport);
     try std.testing.expectEqualStrings("remote", configs.items[1].name);
 }
 
@@ -1407,11 +1393,11 @@ test "a profile file with stdio and sse servers loads their transports, commands
     defer freeConfigs(alloc, &reloaded);
 
     try std.testing.expectEqual(@as(usize, 2), reloaded.items.len);
-    try std.testing.expectEqual(McpTransport.stdio, reloaded.items[0].transport);
-    try std.testing.expectEqualStrings("node", try reloaded.items[0].stdioCommand());
+    try std.testing.expectEqual(mcp_contract.McpTransport.stdio, reloaded.items[0].transport);
+    try std.testing.expectEqualStrings("node", reloaded.items[0].command.?);
     try std.testing.expect(!reloaded.items[0].enabled);
-    try std.testing.expectEqual(McpTransport.sse, reloaded.items[1].transport);
-    try std.testing.expectEqualStrings("https://mcp.example.com", try reloaded.items[1].remoteUrl());
+    try std.testing.expectEqual(mcp_contract.McpTransport.sse, reloaded.items[1].transport);
+    try std.testing.expectEqualStrings("https://mcp.example.com", reloaded.items[1].url.?);
 }
 
 test "a profile file with an http server loads its identity and headers" {
@@ -1431,8 +1417,8 @@ test "a profile file with an http server loads its identity and headers" {
     var reloaded = try readProfile(alloc, path, null);
     defer freeConfigs(alloc, &reloaded);
     try std.testing.expectEqual(@as(usize, 2), reloaded.items.len);
-    try std.testing.expectEqual(McpTransport.http, reloaded.items[1].transport);
-    try std.testing.expectEqualStrings("https://api.example.com/mcp", try reloaded.items[1].remoteUrl());
+    try std.testing.expectEqual(mcp_contract.McpTransport.http, reloaded.items[1].transport);
+    try std.testing.expectEqualStrings("https://api.example.com/mcp", reloaded.items[1].url.?);
     try std.testing.expectEqualStrings("X-Workspace", reloaded.items[1].headers[0].name);
     try std.testing.expectEqualStrings("one", reloaded.items[1].headers[0].value);
 }
@@ -1442,7 +1428,7 @@ test "loadConfigFromJson parses env alias when environment is absent" {
     const json =
         \\{"mcp":{"server":{"type":"local","command":["node"],"env":{"TOKEN":"alias"}}}}
     ;
-    var configs = try loadConfigFromJson(alloc, json);
+    var configs = try project_config.parseProfileServers(alloc, json, null);
     defer freeConfigs(alloc, &configs);
 
     try std.testing.expectEqual(@as(usize, 1), configs.items.len);
@@ -1456,7 +1442,7 @@ test "loadConfigFromJson prefers environment over env alias" {
     const json =
         \\{"mcp":{"server":{"type":"local","command":["node"],"environment":{"TOKEN":"primary"},"env":{"TOKEN":"alias"}}}}
     ;
-    var configs = try loadConfigFromJson(alloc, json);
+    var configs = try project_config.parseProfileServers(alloc, json, null);
     defer freeConfigs(alloc, &configs);
 
     try std.testing.expectEqual(@as(usize, 1), configs.items.len);
@@ -1470,15 +1456,16 @@ test "loadConfigFromJson reports non-string environment values" {
     ;
     try std.testing.expectError(
         error.McpConfigInvalidEnvironment,
-        loadConfigFromJson(std.testing.allocator, json),
+        project_config.parseProfileServers(std.testing.allocator, json, null),
     );
 }
 
 test "stdio lifecycle policy parses defaults and explicit values" {
     const alloc = std.testing.allocator;
-    var defaults = try loadConfigFromJson(
+    var defaults = try project_config.parseProfileServers(
         alloc,
         "{\"mcp\":{\"default\":{\"type\":\"local\",\"command\":[\"node\"]}}}",
+        null,
     );
     defer freeConfigs(alloc, &defaults);
     try std.testing.expectEqual(
@@ -1494,9 +1481,10 @@ test "stdio lifecycle policy parses defaults and explicit values" {
         defaults.items[0].restart_limit,
     );
 
-    var explicit = try loadConfigFromJson(
+    var explicit = try project_config.parseProfileServers(
         alloc,
         "{\"mcp\":{\"bounded\":{\"type\":\"stdio\",\"command\":[\"node\"],\"startup_timeout_ms\":125,\"operation_timeout_ms\":250,\"restart_limit\":2}}}",
+        null,
     );
     defer freeConfigs(alloc, &explicit);
     try std.testing.expectEqual(@as(u32, 125), explicit.items[0].startup_timeout_ms);
@@ -1512,7 +1500,7 @@ test "invalid stdio lifecycle policy reports its field" {
     }) |case| {
         try std.testing.expectError(
             case.expected,
-            loadConfigFromJson(std.testing.allocator, case.json),
+            project_config.parseProfileServers(std.testing.allocator, case.json, null),
         );
     }
 }

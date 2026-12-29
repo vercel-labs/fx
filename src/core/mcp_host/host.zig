@@ -12,9 +12,9 @@ const model = @import("model.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const Runtime = runtime_mod.Runtime;
+const Runtime = runtime_mod.Runtime;
 pub const owner = @import("owner.zig");
-pub const Options = runtime_mod.Options;
+const Options = runtime_mod.Options;
 /// How long a server nothing used for stops (`idle_control.zig`).
 pub const idleMs = @import("idle_control.zig").idleMs;
 pub const Catalog = model.Catalog;
@@ -190,7 +190,7 @@ pub const Host = struct {
         // Without threads, as in the wasm builds, it is destroyed in place.
         if (comptime builtin.single_threaded) return h.destroy();
         const thread = std.Thread.spawn(.{}, destroy, .{h}) catch |err| {
-            debug_trace.logf("mcp", "MCP host stopped in place err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp", "MCP host stopped in place err={t}", .{err});
             return h.destroy();
         };
         thread.detach();

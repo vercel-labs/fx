@@ -1,7 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const assistant_presentation = @import("../core/agent/assistant_presentation.zig");
-const diff_mod = @import("../core/output/diff.zig");
 const types = @import("../core/shared/types.zig");
 const io_mod = @import("../core/shared/io.zig");
 const display_width = @import("../core/shared/display_width.zig");
@@ -285,7 +284,7 @@ pub fn settleOpenPasteAtExitOn(fd: std.posix.fd_t) void {
     if (giveback.stop_waiting.load(.acquire)) return dropQueuedInputTraced(fd, "cancel");
     if (terminal_hangup.terminalHungUp(fd)) return;
     const wake = std.Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true }) catch |err| {
-        debug_trace.logf("ask", "open paste at exit not read err={s}: queued input is dropped", .{@errorName(err)});
+        debug_trace.logf("ask", "open paste at exit not read err={t}: queued input is dropped", .{err});
         return dropQueuedInputTraced(fd, "no wake pipe");
     };
     defer {
@@ -391,11 +390,11 @@ fn readOpenPasteToEnd(
         // A terminal that takes no mode is read as it is: the wait still
         // ends at the end marker, a stop, or the end of the input.
         io_mod.tcsetattr(fd, .NOW, reading) catch |err| {
-            debug_trace.logf("ask", "terminal mode for the open paste read not set err={s}", .{@errorName(err)});
+            debug_trace.logf("ask", "terminal mode for the open paste read not set err={t}", .{err});
         };
     }
     defer if (own) |mode| io_mod.tcsetattr(fd, .NOW, mode) catch |err| {
-        debug_trace.logf("ask", "terminal mode not put back after an open paste at exit err={s}", .{@errorName(err)});
+        debug_trace.logf("ask", "terminal mode not put back after an open paste at exit err={t}", .{err});
     };
     // It says once what it waits for: a paste, then a line that the paste's
     // text left open.
@@ -485,7 +484,7 @@ pub fn endPasteMode() void {
 
 /// The tools and workspace a started command's row is read against
 /// (`TranscriptRuntime.nameStartedCommand`). Borrowed from `fx ask`'s run.
-pub const CommandRows = struct {
+const CommandRows = struct {
     registry: tool_dispatch.Registry,
     workspace_root: []const u8,
     /// The run's terminal sessions, for the row of a call that acts on one.
@@ -696,7 +695,7 @@ pub const Runtime = struct {
         // waits for the first push, or for `finish`.
         self.takers = 1;
         self.wake_pipe = std.Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true }) catch |err| blk: {
-            debug_trace.logf("ask", "wake pipe not made err={s}: a wait for the terminal cannot be woken", .{@errorName(err)});
+            debug_trace.logf("ask", "wake pipe not made err={t}: a wait for the terminal cannot be woken", .{err});
             break :blk .{ -1, -1 };
         };
         // A Ctrl+C that came before, during the probe, stays: the Ctrl+C
@@ -731,25 +730,43 @@ pub const Runtime = struct {
         held: HeldColors,
         owed: ?*transcript_io.OwedBytes,
     ) !Runtime {
-        var self = Runtime{
-            .alloc = alloc,
-            .shell = .{
-                .stdout_file = stdout_file,
-                .sync_updates_enabled = sync_updates_enabled,
-                .collapse_tool_calls = collapse_tool_calls,
-                .history_reset_uses_ris = shell_runtime.detectHistoryResetUsesRis(alloc),
-                .frame_presentation = if (no_color) .neutral else .styled,
-                .layout = layout,
-                .notebook = .{ .transcript_release = .{ .policy = .append_only } },
-                .tail_last_line = .open,
-                .keeps_held_screen = true,
-                // fx ask is append-only with no interactive composer or Ctrl+O
-                // during streaming; never paint the tail ahead of earlier rows.
-                .inline_burst_defer_bytes = std.math.maxInt(usize),
-            },
-            .no_color = no_color,
-            .activity_row = .hidden,
-        };
+        var self: Runtime = undefined;
+        self.shell.initInto();
+        self.shell.stdout_file = stdout_file;
+        self.shell.sync_updates_enabled = sync_updates_enabled;
+        self.shell.collapse_tool_calls = collapse_tool_calls;
+        self.shell.history_reset_uses_ris = shell_runtime.detectHistoryResetUsesRis(alloc);
+        self.shell.frame_presentation = if (no_color) .neutral else .styled;
+        self.shell.layout = layout;
+        self.shell.notebook.transcript_release.policy = .append_only;
+        self.shell.tail_last_line = .open;
+        self.shell.keeps_held_screen = true;
+        // fx ask is append-only with no interactive composer or Ctrl+O
+        // during streaming; never paint the tail ahead of earlier rows.
+        self.shell.inline_burst_defer_bytes = std.math.maxInt(usize);
+        self.alloc = alloc;
+        self.metrics = .{};
+        self.no_color = no_color;
+        self.activity_row = .hidden;
+        self.shown_phase = .working;
+        self.terminal_prepared = false;
+        self.finished = false;
+        self.freed = false;
+        self.restarted_below_prompt = false;
+        self.pending_error = null;
+        self.theme_notice = undefined;
+        self.theme_notice.len = 0;
+        self.command_rows = null;
+        self.live_place = .known;
+        self.split = .{};
+        self.end = null;
+        self.takers = 0;
+        self.room = .stopped;
+        self.room_task = null;
+        self.room_retired = null;
+        self.room_stopped = .init;
+        self.wake_pipe = .{ -1, -1 };
+        self.mutex = .init;
         errdefer self.deinit();
 
         try self.shell.initBacking(alloc);
@@ -841,7 +858,7 @@ pub const Runtime = struct {
             .working => .working,
             .thinking => .thinking,
             .generating => if (self.activity_row == .held_block) self.activity_row else .hidden,
-            .running, .waiting_for_subagent => .hidden,
+            .running => .hidden,
         };
         if (std.meta.eql(self.activity_row, row)) return;
         self.activity_row = row;
@@ -863,7 +880,7 @@ pub const Runtime = struct {
         else switch (display_phase) {
             .working => .working,
             .thinking => .thinking,
-            .generating, .running, .waiting_for_subagent => .hidden,
+            .generating, .running => .hidden,
         };
         if (std.meta.eql(self.activity_row, row)) return;
         self.activity_row = row;
@@ -877,7 +894,7 @@ pub const Runtime = struct {
         defer self.unlock();
         // On an error `update` stays the caller's, as `SemanticPresentationSink.assistant_tail` says.
         try self.checkPendingError();
-        const id = self.shell.stageAssistantTailUpdate(alloc, update.mode, update.prefix_delta, update.events);
+        const id = self.shell.stageAssistantTailUpdate(alloc, update.mode, &.{}, update.events);
         self.shell.applyStagedAssistantTail(self.alloc, id);
         self.render() catch |err| self.rememberFailure(err);
     }
@@ -899,7 +916,7 @@ pub const Runtime = struct {
             self.activity_row = .hidden;
             _ = self.shell.streamAssistantChunk(self.alloc, &self.metrics, text) catch |err| return self.failWith(err);
         }
-        const id = self.shell.stageAssistantTailUpdate(alloc, update.mode, update.prefix_delta, update.events);
+        const id = self.shell.stageAssistantTailUpdate(alloc, update.mode, &.{}, update.events);
         self.shell.applyStagedAssistantTail(self.alloc, id);
         self.render() catch |err| self.rememberFailure(err);
     }
@@ -951,20 +968,6 @@ pub const Runtime = struct {
         errdefer self.alloc.free(bytes);
         const entry_id = try self.shell.appendRawBytesEntryClassifiedAt(self.alloc, bytes, .turn_summary, io_mod.milliTimestamp());
         _ = self.shell.hideEntryInline(entry_id);
-    }
-
-    pub fn pushDiffBlock(self: *Runtime, payload: diff_mod.DiffEntryPayload) !void {
-        defer diff_mod.freeDiffEntryPayload(std.heap.c_allocator, payload);
-        self.lock();
-        defer self.unlock();
-        try self.checkPendingError();
-        self.activity_row = .hidden;
-        _ = self.shell.appendRawTranscriptEntryClassified(
-            self.alloc,
-            payload.preview,
-            .diff_block,
-        ) catch |err| return self.failWith(err);
-        self.render() catch |err| return self.failWith(err);
     }
 
     pub fn pushNotice(self: *Runtime, notice: types.SemanticNotice) !void {
@@ -1083,7 +1086,7 @@ pub const Runtime = struct {
         const layout = self.shell.layout;
         // Read before the owed bytes go: they say which rows the terminal lacks.
         const lacked = self.shell.lackedRows(self.alloc, &self.metrics) catch |err| blk: {
-            debug_trace.logf("ask", "rows the terminal lacks not found err={s}: the new area starts empty", .{@errorName(err)});
+            debug_trace.logf("ask", "rows the terminal lacks not found err={t}: the new area starts empty", .{err});
             break :blk transcript_runtime.TranscriptRuntime.LackedRows{ .bytes = &.{}, .first_row = 0 };
         };
         var seed = lacked.bytes;
@@ -1168,7 +1171,7 @@ pub const Runtime = struct {
             .stopped => {},
         }
         self.room_task = std.Io.concurrent(io_mod.getIo(), roomWait, .{self}) catch |err| {
-            debug_trace.logf("ask", "room wait not started err={s}: what waits goes out with the next push", .{@errorName(err)});
+            debug_trace.logf("ask", "room wait not started err={t}: what waits goes out with the next push", .{err});
             return;
         };
         self.room = .running;
@@ -1471,7 +1474,6 @@ pub const Runtime = struct {
             .invalidation = invalidations,
             .synchronized_update = self.shell.sync_updates_enabled,
             .cursor_target = .{ .row = resting.at.row, .col = resting.at.col, .visible = false },
-            .preserve_scrollback = !self.shell.pending_scroll_compact,
             .reset_terminal = false,
         });
         var transition = try self.shell.sealTranscriptTransition(
@@ -1983,7 +1985,7 @@ const PaintContext = struct {
     fn paint(raw: *anyopaque, surface: *render_engine.frame_surface.FrameSurface) !void {
         const self: *PaintContext = @ptrCast(@alignCast(raw));
         if (surface.plan.transcript_band.isEmpty()) return;
-        _ = try self.runtime.shell.paintPreparedTranscriptIntoSurface(
+        try self.runtime.shell.paintPreparedTranscriptIntoSurface(
             self.runtime.alloc,
             surface,
             self.prepared,
@@ -2042,7 +2044,7 @@ fn holdForLateAnswers(terminal: *shell_runtime.TerminalState, asked_background: 
     giveback.quiet_held.store(true, .release);
     late_answers.holdQuietMode(terminal.stdin_fd, quiet) catch |err| {
         giveback.quiet_held.store(false, .release);
-        debug_trace.logf("ask", "late probe answers not held err={s}: the terminal's own mode goes back", .{@errorName(err)});
+        debug_trace.logf("ask", "late probe answers not held err={t}: the terminal's own mode goes back", .{err});
         return false;
     };
     terminal.raw_enabled = false;
@@ -2097,7 +2099,7 @@ fn releaseLateAnswers() void {
     // Without dropping unread input: keys typed after the answers stay for
     // the shell or the prompt.
     io_mod.tcsetattr(std.posix.STDIN_FILENO, .NOW, own) catch |err| {
-        debug_trace.logf("ask", "terminal mode not put back after late probe answers err={s}", .{@errorName(err)});
+        debug_trace.logf("ask", "terminal mode not put back after late probe answers err={t}", .{err});
     };
 }
 
@@ -2132,7 +2134,7 @@ fn probeTerminal(
 
     const asks_background = sets_theme and !no_color and !theme_locked and ui_render.explicitThemeOverride() == null;
     if (sets_theme and !no_color and !theme_locked) {
-        const theme = ui_render.detectTheme(std.heap.c_allocator, terminal, null);
+        const theme = ui_render.detectTheme(terminal, null);
         if (shared_theme.sourceName()) |name| {
             // Custom themes resolve after detection picks the variant, same
             // rule as the interactive shell.
@@ -2170,7 +2172,7 @@ const ThemeNotice = struct {
         var writer: std.Io.Writer = .fixed(&self.buf);
         const wrote = themes.writeFallbackNotice(&writer, origin, name, resolved, null) catch |err| {
             // The notice only explains the colors; the reply still prints.
-            debug_trace.logf("theme", "ask_theme_notice_dropped err={s}", .{@errorName(err)});
+            debug_trace.logf("theme", "ask_theme_notice_dropped err={t}", .{err});
             return;
         };
         self.len = if (wrote) writer.buffered().len else 0;
@@ -2188,8 +2190,6 @@ fn zeroFooterLayout(layout: types.Layout) types.Layout {
         .content_bottom = layout.rows,
         .divider_top_row = layout.rows,
         .input_row = layout.rows,
-        .divider_bottom_row = layout.rows,
-        .hint_row = layout.rows,
     };
 }
 
@@ -2225,8 +2225,6 @@ test "ask presentation paints ask header and assistant into a footerless frame w
             .content_bottom = 12,
             .divider_top_row = 12,
             .input_row = 12,
-            .divider_bottom_row = 12,
-            .hint_row = 12,
         }),
         .{ .row = 1, .col = 1 },
         true,
@@ -2286,7 +2284,7 @@ test "ask presentation gives the terminal its own text color back after a theme 
             .{ .model = "openai/gpt-5" },
             false,
             output,
-            zeroFooterLayout(.{ .rows = 12, .cols = 48, .content_bottom = 12, .divider_top_row = 12, .input_row = 12, .divider_bottom_row = 12, .hint_row = 12 }),
+            zeroFooterLayout(.{ .rows = 12, .cols = 48, .content_bottom = 12, .divider_top_row = 12, .input_row = 12 }),
             .{ .row = 1, .col = 1 },
             true,
         );
@@ -2386,7 +2384,7 @@ test "fx ask sets a theme's background and gives the terminal its own back at th
             .{ .model = "openai/gpt-5" },
             false,
             output,
-            zeroFooterLayout(.{ .rows = 12, .cols = 48, .content_bottom = 12, .divider_top_row = 12, .input_row = 12, .divider_bottom_row = 12, .hint_row = 12 }),
+            zeroFooterLayout(.{ .rows = 12, .cols = 48, .content_bottom = 12, .divider_top_row = 12, .input_row = 12 }),
             .{ .row = 1, .col = 1 },
             true,
         );
@@ -2433,7 +2431,7 @@ test "fx ask gives the terminal its own text color back after an outside prompt"
         .{ .model = "openai/gpt-5" },
         false,
         output,
-        zeroFooterLayout(.{ .rows = 12, .cols = 48, .content_bottom = 12, .divider_top_row = 12, .input_row = 12, .divider_bottom_row = 12, .hint_row = 12 }),
+        zeroFooterLayout(.{ .rows = 12, .cols = 48, .content_bottom = 12, .divider_top_row = 12, .input_row = 12 }),
         .{ .row = 1, .col = 1 },
         true,
     );
@@ -2475,8 +2473,6 @@ test "ask presentation carries the light theme into semantic code blocks" {
             .content_bottom = 12,
             .divider_top_row = 12,
             .input_row = 12,
-            .divider_bottom_row = 12,
-            .hint_row = 12,
         }),
         .{ .row = 1, .col = 1 },
         true,
@@ -2516,8 +2512,6 @@ test "ask presentation draws a provisional tail and drops it when committed text
             .content_bottom = 12,
             .divider_top_row = 12,
             .input_row = 12,
-            .divider_bottom_row = 12,
-            .hint_row = 12,
         }),
         .{ .row = 1, .col = 1 },
         true,
@@ -2551,8 +2545,6 @@ test "ask presentation retains a streaming write failure until finish" {
         .content_bottom = 12,
         .divider_top_row = 12,
         .input_row = 12,
-        .divider_bottom_row = 12,
-        .hint_row = 12,
     });
     var runtime = try Runtime.initConfigured(
         alloc,
@@ -2617,8 +2609,6 @@ fn askReplyOnTerminal(alloc: Allocator, dir: std.Io.Dir, name: []const u8, count
         .content_bottom = 12,
         .divider_top_row = 12,
         .input_row = 12,
-        .divider_bottom_row = 12,
-        .hint_row = 12,
     });
     var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5" }, false, output, layout, .{ .row = 1, .col = 1 }, true);
     defer runtime.deinit();
@@ -2636,7 +2626,7 @@ fn askReplyOnTerminal(alloc: Allocator, dir: std.Io.Dir, name: []const u8, count
         // A terminal that takes no byte is no error: the frame waits.
         try runtime.pushText(try std.mem.print(&buf, "reply row {d:0>3}\n", .{n}));
         if (busy) {
-            try std.testing.expect(runtime.shell.hasOwedFrameBytes());
+            try std.testing.expect(transcript_io.hasOwedFrameBytes(&runtime.shell));
             tty.budget = 0;
         }
     }
@@ -2666,8 +2656,6 @@ fn askReplyAfterZeroByteFrames(alloc: Allocator, dir: std.Io.Dir, name: []const 
         .content_bottom = 12,
         .divider_top_row = 12,
         .input_row = 12,
-        .divider_bottom_row = 12,
-        .hint_row = 12,
     });
     var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5" }, false, output, layout, .{ .row = 1, .col = 1 }, true);
     defer runtime.deinit();
@@ -2791,15 +2779,13 @@ test "a frame a busy terminal took only part of starts the task that sends its t
         .content_bottom = 12,
         .divider_top_row = 12,
         .input_row = 12,
-        .divider_bottom_row = 12,
-        .hint_row = 12,
     }), .{ .row = 1, .col = 1 }, true);
     // `deinit` stops the task.
     defer runtime.deinit();
     var tty = transcript_io.TestTty{ .file = output, .budget = 20 };
     runtime.shell.test_tty = &tty;
     try runtime.pushText("reply row 001\n");
-    try std.testing.expect(runtime.shell.hasOwedFrameBytes());
+    try std.testing.expect(transcript_io.hasOwedFrameBytes(&runtime.shell));
     try std.testing.expect(runtime.room_task != null);
 }
 
@@ -2820,8 +2806,6 @@ test "ask presentation leaves a refused tail's events to the caller after a writ
             .content_bottom = 12,
             .divider_top_row = 12,
             .input_row = 12,
-            .divider_bottom_row = 12,
-            .hint_row = 12,
         }),
         .{ .row = 1, .col = 1 },
         true,
@@ -2882,8 +2866,6 @@ test "ask presentation shows the Working row on init and clears it on text" {
             .content_bottom = 12,
             .divider_top_row = 12,
             .input_row = 12,
-            .divider_bottom_row = 12,
-            .hint_row = 12,
         }),
         .{ .row = 1, .col = 1 },
         true,
@@ -2924,8 +2906,6 @@ test "ask presentation shows no Working between the steps of a tool burst, as th
             .content_bottom = 12,
             .divider_top_row = 12,
             .input_row = 12,
-            .divider_bottom_row = 12,
-            .hint_row = 12,
         }),
         .{ .row = 1, .col = 1 },
         true,
@@ -2950,11 +2930,6 @@ test "ask presentation shows no Working between the steps of a tool burst, as th
         .id = call_id,
         .outcome = .{ .kind = .completed, .summary = "Reading README.md" },
     } });
-    try runtime.showTurnPhase(.working);
-    try std.testing.expect(!try testShadowContains(alloc, &runtime, working_row));
-
-    // So does a wait for a subagent.
-    try runtime.showTurnPhase(.waiting_for_subagent);
     try runtime.showTurnPhase(.working);
     try std.testing.expect(!try testShadowContains(alloc, &runtime, working_row));
 
@@ -2989,8 +2964,6 @@ test "ask presentation says Working after a tool, Thinking when the model thinks
             .content_bottom = 12,
             .divider_top_row = 12,
             .input_row = 12,
-            .divider_bottom_row = 12,
-            .hint_row = 12,
         }),
         .{ .row = 1, .col = 1 },
         true,
@@ -3048,8 +3021,6 @@ test "ask presentation restarts below an outside prompt without repainting earli
         .content_bottom = 20,
         .divider_top_row = 20,
         .input_row = 20,
-        .divider_bottom_row = 20,
-        .hint_row = 20,
     });
     var runtime = try Runtime.initConfigured(
         alloc,
@@ -3090,8 +3061,6 @@ fn askTestLayout(rows: u16, cols: u16) types.Layout {
         .content_bottom = rows,
         .divider_top_row = rows,
         .input_row = rows,
-        .divider_bottom_row = rows,
-        .hint_row = rows,
     });
 }
 
@@ -3272,8 +3241,6 @@ test "ask presentation neutralizes thinking row styling under no_color" {
             .content_bottom = 12,
             .divider_top_row = 12,
             .input_row = 12,
-            .divider_bottom_row = 12,
-            .hint_row = 12,
         }),
         .{ .row = 1, .col = 1 },
         true,
@@ -3306,8 +3273,6 @@ test "an outside prompt holds the presentation lock until it ends" {
         .content_bottom = 20,
         .divider_top_row = 20,
         .input_row = 20,
-        .divider_bottom_row = 20,
-        .hint_row = 20,
     });
     var runtime = try Runtime.initConfigured(
         alloc,
@@ -3345,8 +3310,6 @@ test "a request prompt lets the run's pushes go on, and draws them below the pro
         .content_bottom = 20,
         .divider_top_row = 20,
         .input_row = 20,
-        .divider_bottom_row = 20,
-        .hint_row = 20,
     });
     var runtime = try Runtime.initConfigured(
         alloc,
@@ -3488,7 +3451,7 @@ test "a prompt waits until a busy terminal took the whole screen before it begin
         defer test_at_wait_woken = null;
 
         try runtime.pushText("reply row 001\n");
-        try std.testing.expect(runtime.shell.hasOwedFrameBytes());
+        try std.testing.expect(transcript_io.hasOwedFrameBytes(&runtime.shell));
         // The wake waits in the pipe, so the prompt's wait for the terminal
         // ends on it.
         runtime.wake();
@@ -3530,8 +3493,6 @@ test "two outside prompts at once take turns to stop the room task" {
         .content_bottom = 12,
         .divider_top_row = 12,
         .input_row = 12,
-        .divider_bottom_row = 12,
-        .hint_row = 12,
     }), .{ .row = 1, .col = 1 }, true);
     defer runtime.deinit();
     var tty = transcript_io.TestTty{ .file = output, .budget = 20 };
@@ -3589,8 +3550,6 @@ fn roomTestLayout() types.Layout {
         .content_bottom = 12,
         .divider_top_row = 12,
         .input_row = 12,
-        .divider_bottom_row = 12,
-        .hint_row = 12,
     });
 }
 
@@ -3837,7 +3796,7 @@ test "after a Ctrl+C, finish sends no last frame when the terminal has room agai
 
     // The busy terminal takes part of the reply's frame and owes the rest.
     try runtime.pushText("reply row 001\n");
-    try std.testing.expect(runtime.shell.hasOwedFrameBytes());
+    try std.testing.expect(transcript_io.hasOwedFrameBytes(&runtime.shell));
     var buf: [8192]u8 = undefined;
     const before = try output.readPositionalAll(io_mod.getIo(), &buf, 0);
 
@@ -3965,8 +3924,6 @@ test "ask presentation maps closed TestPty EIO to TerminalHungUp and keeps open-
                 .content_bottom = 12,
                 .divider_top_row = 12,
                 .input_row = 12,
-                .divider_bottom_row = 12,
-                .hint_row = 12,
             }),
             .notebook = .{ .transcript_release = .{ .policy = .append_only } },
             .tail_last_line = .open,
@@ -4119,8 +4076,6 @@ test "ask presentation semantic text_and_tail commits and replaces tail in one f
             .content_bottom = 12,
             .divider_top_row = 12,
             .input_row = 12,
-            .divider_bottom_row = 12,
-            .hint_row = 12,
         }),
         .{ .row = 1, .col = 1 },
         true,
@@ -4174,8 +4129,6 @@ test "ask presentation preserves collapse_tool_calls across restartBelow" {
         .content_bottom = 12,
         .divider_top_row = 12,
         .input_row = 12,
-        .divider_bottom_row = 12,
-        .hint_row = 12,
     });
     var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5" }, false, output, layout, .{ .row = 1, .col = 1 }, true);
     defer runtime.deinit();

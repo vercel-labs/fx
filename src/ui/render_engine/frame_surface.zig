@@ -58,8 +58,6 @@ pub const FrameCell = struct {
 
 const OwnerWritePolicy = enum {
     same_owner,
-    activity_over_transcript,
-    diagnostic_overwrite,
 };
 
 const FrameSurfaceError = error{
@@ -107,7 +105,7 @@ const AnsiBandWritePlan = struct {
 
         var dest_row = start_row;
         while (dest_row <= end_row) : (dest_row += 1) {
-            if (!surface.ownerPlannedForRow(dest_row, owner, policy)) return error.WriteOutsideBand;
+            if (!surface.ownerPlannedForRow(dest_row, owner)) return error.WriteOutsideBand;
         }
 
         return .{
@@ -352,7 +350,7 @@ pub const FrameSurface = struct {
             // Under `.drop` only bytes fx should never write are left, such
             // as a CSI with more parameters than the engine reads. They end
             // the frame under their own name, never as a failed allocation.
-            debug_trace.logf("frame_surface", "band feed failed err={s} bytes={d}", .{ @errorName(err), shown.len });
+            debug_trace.logf("frame_surface", "band feed failed err={t} bytes={d}", .{ err, shown.len });
             return error.AnsiBandUnreadable;
         };
         if (plan.overflowed(temp, stats)) return error.AnsiBandOverflow;
@@ -539,19 +537,11 @@ pub const FrameSurface = struct {
             self.traceOwnerViolation(row, col, current_owner, next_owner, policy, "preserved_shell_mutation");
             return error.PreservedShellMutation;
         }
-        if (!self.ownerPlannedForRow(row, next_owner, policy)) {
+        if (!self.ownerPlannedForRow(row, next_owner)) {
             self.traceOwnerViolation(row, col, current_owner, next_owner, policy, "write_outside_band");
             return error.WriteOutsideBand;
         }
         if (current_owner == next_owner) return;
-        if (policy == .activity_over_transcript and
-            next_owner == .activity and
-            current_owner == .transcript and
-            self.activityOverlayRow() == row)
-        {
-            return;
-        }
-        if (policy == .diagnostic_overwrite and next_owner == .diagnostic_clear) return;
         self.traceOwnerViolation(row, col, current_owner, next_owner, policy, "owner_conflict");
         return error.OwnerConflict;
     }
@@ -580,15 +570,14 @@ pub const FrameSurface = struct {
         );
     }
 
-    fn ownerPlannedForRow(self: FrameSurface, row: u16, owner: paint_plan.CellOwner, policy: OwnerWritePolicy) bool {
+    fn ownerPlannedForRow(self: FrameSurface, row: u16, owner: paint_plan.CellOwner) bool {
         return switch (owner) {
             .preserved_shell => self.plan.preserved_band.containsRow(row),
             .transcript => self.plan.transcript_band.containsRow(row),
             .gap => self.plan.blank_band.containsRow(row) or self.plan.footer_gap_band.containsRow(row),
-            .activity => self.plan.activity_band.containsRow(row) or
-                (policy == .activity_over_transcript and self.activityOverlayRow() == row),
+            .activity => self.plan.activity_band.containsRow(row),
             .footer => self.plan.footer_band.containsRow(row),
-            .diagnostic_clear => self.invalidationContains(row) or policy == .diagnostic_overwrite,
+            .diagnostic_clear => self.invalidationContains(row),
         };
     }
 
@@ -597,7 +586,7 @@ pub const FrameSurface = struct {
             .preserved_shell => self.plan.preserved_band.containsRow(row) or !self.anyOwnedBandContains(row),
             .transcript => self.plan.transcript_band.containsRow(row),
             .gap => self.plan.blank_band.containsRow(row) or self.plan.footer_gap_band.containsRow(row),
-            .activity => self.plan.activity_band.containsRow(row) or self.activityOverlayRow() == row,
+            .activity => self.plan.activity_band.containsRow(row),
             .footer => self.plan.footer_band.containsRow(row),
             .diagnostic_clear => self.invalidationContains(row),
         };
@@ -610,13 +599,6 @@ pub const FrameSurface = struct {
             self.plan.footer_gap_band.containsRow(row) or
             self.plan.footer_band.containsRow(row) or
             self.invalidationContains(row);
-    }
-
-    fn activityOverlayRow(self: FrameSurface) u16 {
-        return switch (self.plan.activity) {
-            .overlay_entry => |row| row,
-            .none, .transient_row => 0,
-        };
     }
 
     fn invalidationContains(self: FrameSurface, row: u16) bool {
@@ -693,8 +675,6 @@ fn testPlan(activity: paint_plan.CellOwner) paint_plan.PaintPlan {
             .content_bottom = 4,
             .divider_top_row = 5,
             .input_row = 5,
-            .divider_bottom_row = 5,
-            .hint_row = 6,
         },
         .viewport = .{
             .top_row = 2,
@@ -725,16 +705,7 @@ fn testPlan(activity: paint_plan.CellOwner) paint_plan.PaintPlan {
         .footer_clean_allowed = true,
         .synchronized_update = true,
         .cursor_target = .{ .row = 5, .col = 1, .visible = true },
-        .bottom_reserved_rows = 0,
-        .preserve_scrollback = true,
     };
-}
-
-fn overlayPlan() paint_plan.PaintPlan {
-    var plan = testPlan(.transcript);
-    plan.activity = .{ .overlay_entry = 3 };
-    plan.activity_band = paint_plan.FrameBand.empty(.activity);
-    return plan;
 }
 
 fn shadowGrid(alloc: Allocator, cols: u16, rows: u16) !vt_emulator.Grid {
@@ -861,18 +832,6 @@ test "full-terminal scroll invalidation does not allow painting preserved shell 
     try std.testing.expectEqual(paint_plan.CellOwner.preserved_shell, surface.cellAt(1, 1).?.owner);
 }
 
-test "frame surface permits activity over transcript only for overlay policy" {
-    var shadow = try shadowGrid(std.testing.allocator, 8, 6);
-    defer shadow.deinit();
-    var surface = try FrameSurface.initFromShadow(std.testing.allocator, overlayPlan(), shadow);
-    defer surface.deinit();
-
-    const activity_cell = FrameCell{ .codepoint = '*', .width = 1, .style = .{}, .owner = .activity };
-    try std.testing.expectError(error.WriteOutsideBand, surface.writeCell(3, 1, activity_cell, .same_owner));
-    try surface.writeCell(3, 1, activity_cell, .activity_over_transcript);
-    try std.testing.expectEqual(paint_plan.CellOwner.activity, surface.cellAt(3, 1).?.owner);
-}
-
 test "frame surface traces owner violations without cell payloads" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -888,13 +847,12 @@ test "frame surface traces owner violations without cell payloads" {
 
     var shadow = try shadowGrid(alloc, 8, 6);
     defer shadow.deinit();
-    var plan = overlayPlan();
+    var plan = testPlan(.transcript);
     try plan.invalidation.append(.{ .reason = .resize, .top = 2, .bottom = 4 });
     var surface = try FrameSurface.initFromShadow(alloc, plan, shadow);
     defer surface.deinit();
 
-    const activity_cell = FrameCell{ .codepoint = '*', .width = 1, .style = .{}, .owner = .activity };
-    try surface.writeCell(3, 1, activity_cell, .activity_over_transcript);
+    surface.cells[surface.index(3, 1).?].owner = .activity;
     const transcript_cell = FrameCell{ .codepoint = 's', .width = 1, .style = .{}, .owner = .transcript };
     try std.testing.expectError(error.OwnerConflict, surface.writeCell(3, 1, transcript_cell, .same_owner));
 

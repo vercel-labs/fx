@@ -59,7 +59,7 @@ pub const Unreadable = enum {
     bad_port,
 };
 
-pub const Reading = union(enum) {
+const Reading = union(enum) {
     url: Url,
     unreadable: Unreadable,
 };

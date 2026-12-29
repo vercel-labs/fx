@@ -90,7 +90,7 @@ fn scopeDigest(scope: []const u8, access: model_catalog.AccessMetadata) [Sha256.
 /// Writes `entries` as a copy. An entry with an alternate id comes from an
 /// adapter's own table, which a copy cannot point at, so such a catalog is
 /// not stored.
-pub fn encode(alloc: Allocator, writer: *std.Io.Writer, entries: []const Entry) (Allocator.Error || WriteError || std.Io.Writer.Error)!void {
+fn encode(alloc: Allocator, writer: *std.Io.Writer, entries: []const Entry) (Allocator.Error || WriteError || std.Io.Writer.Error)!void {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -250,14 +250,6 @@ pub fn encodeAlloc(alloc: Allocator, entries: []const Entry) ![]u8 {
     try encode(alloc, &out.writer, entries);
     if (out.written().len > max_file_bytes) return error.NotStorable;
     return out.toOwnedSlice();
-}
-
-/// Replaces the copy named `name` under `home`, as `read` finds it, with
-/// `entries`.
-pub fn write(alloc: Allocator, home: []const u8, name: []const u8, entries: []const Entry) !void {
-    const bytes = try encodeAlloc(alloc, entries);
-    defer alloc.free(bytes);
-    try writeBytes(alloc, home, name, bytes);
 }
 
 /// Replaces the copy named `name` under `home` with `bytes` that
@@ -493,7 +485,9 @@ const TestHome = struct {
     fn writeCopy(self: *const TestHome, alloc: Allocator) !void {
         var entries = try fullCatalog(alloc);
         defer model_catalog.freeModelCatalog(alloc, &entries);
-        try write(alloc, self.path, copy_name, entries.items);
+        const bytes = try encodeAlloc(alloc, entries.items);
+        defer alloc.free(bytes);
+        try writeBytes(alloc, self.path, copy_name, bytes);
     }
 
     fn mode(self: *const TestHome, sub_path: []const u8) !u32 {
@@ -510,7 +504,9 @@ test "a written catalog copy is private and reads back, and a copy others can re
     try testing.expect((try read(alloc, home.path, TestHome.copy_name)) == null);
     var entries = try fullCatalog(alloc);
     defer model_catalog.freeModelCatalog(alloc, &entries);
-    try write(alloc, home.path, TestHome.copy_name, entries.items);
+    const bytes = try encodeAlloc(alloc, entries.items);
+    defer alloc.free(bytes);
+    try writeBytes(alloc, home.path, TestHome.copy_name, bytes);
     var again = (try read(alloc, home.path, TestHome.copy_name)).?;
     defer model_catalog.freeModelCatalog(alloc, &again);
     try expectSameCatalog(entries.items, again.items);
@@ -528,7 +524,7 @@ test "a written catalog copy is private and reads back, and a copy others can re
 }
 
 test "a FIFO at a catalog copy's name is refused at once, never waited on" {
-    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    if (comptime @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = testing.allocator;
     var home = try TestHome.init(alloc);
     defer home.deinit(alloc);

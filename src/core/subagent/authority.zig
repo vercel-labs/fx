@@ -76,9 +76,9 @@ pub const HostAuthority = struct {
         permission_state: session_permission_state.State,
         mcp_view: ?*const mcp_access.View,
     ) !HostAuthority {
-        const owned_tools = try cloneStrings(alloc, tools);
+        const owned_tools = try child_state.cloneStrings(alloc, tools);
         errdefer freeStrings(alloc, owned_tools);
-        const owned_integrations = try cloneStrings(alloc, integrations);
+        const owned_integrations = try child_state.cloneStrings(alloc, integrations);
         errdefer freeStrings(alloc, owned_integrations);
         var owned_rules = try types.dupePermissionRuleSet(alloc, rules);
         errdefer owned_rules.deinit(alloc);
@@ -858,20 +858,6 @@ fn contains(values: []const []const u8, value: []const u8) bool {
     return false;
 }
 
-fn cloneStrings(alloc: Allocator, values: []const []const u8) ![][]u8 {
-    const out = try alloc.alloc([]u8, values.len);
-    var copied: usize = 0;
-    errdefer {
-        for (out[0..copied]) |value| alloc.free(value);
-        alloc.free(out);
-    }
-    for (values) |value| {
-        out[copied] = try alloc.dupe(u8, value);
-        copied += 1;
-    }
-    return out;
-}
-
 /// The host's tools a child may use: all of them, or with a profile only
 /// those it allows, `behind` naming the ones the run keeps behind toolbox.
 /// `subagent` is among them only when the child `nests`.
@@ -889,7 +875,7 @@ fn cloneKeptTools(
         if (profile) |value| if (!profiles.allowsTool(value, name, behind)) continue;
         try kept.append(alloc, name);
     }
-    return cloneStrings(alloc, kept.items);
+    return child_state.cloneStrings(alloc, kept.items);
 }
 
 /// The host's MCP integrations a child may use: with a profile, only the
@@ -952,15 +938,15 @@ fn cloneIntegrations(
     profile: ?*const profiles.Profile,
     view: ?*const mcp_access.View,
 ) ![][]u8 {
-    const value = profile orelse return cloneStrings(alloc, values);
-    if (!profiles.setsMcpServers(value)) return cloneStrings(alloc, values);
+    const value = profile orelse return child_state.cloneStrings(alloc, values);
+    if (!profiles.setsMcpServers(value)) return child_state.cloneStrings(alloc, values);
     var kept: std.ArrayList([]const u8) = .empty;
     defer kept.deinit(alloc);
     for (values) |name| {
         const server = if (view) |known| if (known.tool(name)) |tool| tool.server_name else name else name;
         if (profiles.allowsMcpServer(value, server)) try kept.append(alloc, name);
     }
-    return cloneStrings(alloc, kept.items);
+    return child_state.cloneStrings(alloc, kept.items);
 }
 
 /// `values`, MCP tool names, without the ones a deny rule names by the
@@ -982,7 +968,7 @@ fn cloneWithoutDeniedMcp(
         if (permissions.mcpRulesHide(used, .{ .alias = name, .permission = permission_name })) continue;
         try kept.append(alloc, name);
     }
-    return cloneStrings(alloc, kept.items);
+    return child_state.cloneStrings(alloc, kept.items);
 }
 
 fn freeStrings(alloc: Allocator, values: [][]u8) void {
