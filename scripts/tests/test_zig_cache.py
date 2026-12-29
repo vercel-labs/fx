@@ -122,6 +122,12 @@ RUN_BLOCK = re.compile(r"(?m)^        run: \|\n((?:(?:          .*)?\n)*)")
 RUN_LINE = re.compile(r"(?m)^(?:        )?run:[ \t]+(?!\|)(.+?)[ \t]*$")
 SHARDS = re.compile(r'(?m)^          - shard: (\d+)\n            label: "([^"]*)"$')
 SHARD_ENV = re.compile(r"(?m)^      (UNIT_SHARD\w*: .*)$")
+# pr.yml passes -Dupgrade-test-pubkey so macOS E2E can verify signed upgrades,
+# while maintenance.yml must stay free of test keys (test_release_guard.py).
+# In build.zig this option only enters fx's root build_options module (like
+# git_commit), so maintenance.yml still warms the same dependencies, libc, and
+# compiler_rt for macos-build.
+UPGRADE_TEST_PUBKEY_FLAG = re.compile(r" -Dupgrade-test-pubkey=[0-9a-f]{64}(?:,[0-9a-f]{64})?(?=[ \t\n]|$)")
 
 
 def build_runs(job_text: str) -> list[str]:
@@ -138,23 +144,30 @@ def build_runs(job_text: str) -> list[str]:
 def macos_cache_problems(workflows: dict[str, str]) -> list[str]:
     """Every macOS cache job in pr.yml whose Zig cache no maintenance.yml job
     saves by building the same thing, in `workflows`, which maps each workflow's
-    file name to its text: the same zig build steps, word for word, for the
-    same unit shards and shard variables."""
-    def keyed_jobs(text: str, only: frozenset[str] | None = None) -> dict[str, tuple[list[str], list[tuple[str, str]], list[str]]]:
+    file name to its text: the same zig build steps, word for word (ignoring at
+    most one well-formed -Dupgrade-test-pubkey flag on pr.yml's side only, since
+    maintenance.yml must not carry test keys), for the same unit shards and
+    shard variables."""
+    def keyed_jobs(
+        text: str, only: frozenset[str] | None = None, *, allow_test_pubkey: bool = False
+    ) -> dict[str, tuple[list[str], list[tuple[str, str]], list[str]]]:
         found = {}
         for job_name, job_text in workflow_jobs(text).items():
             if only is not None and job_name not in only:
                 continue
+            runs = build_runs(job_text)
+            if allow_test_pubkey:
+                runs = [UPGRADE_TEST_PUBKEY_FLAG.sub("", run, count=1) for run in runs]
             for step in job_steps(job_text):
                 if step_key(step, "uses") == SETUP_ZIG:
                     found[step_input(step, "cache-key")] = (
-                        build_runs(job_text), SHARDS.findall(job_text), SHARD_ENV.findall(job_text)
+                        runs, SHARDS.findall(job_text), SHARD_ENV.findall(job_text)
                     )
         return found
 
     fill = keyed_jobs(workflows[MACOS_FILL])
     found = []
-    for key, build in keyed_jobs(workflows[MACOS], MACOS_JOBS).items():
+    for key, build in keyed_jobs(workflows[MACOS], MACOS_JOBS, allow_test_pubkey=True).items():
         if not build[0]:
             found.append(f"{MACOS} builds nothing with zig build for Zig cache {key}")
         elif key not in fill:
@@ -422,6 +435,29 @@ class ZigCacheTests(unittest.TestCase):
                 pr_job = workflow_jobs(workflows[MACOS])[job_name]
                 changed = {**workflows, MACOS: workflows[MACOS].replace(pr_job, pr_job.replace(old, new, 1), 1)}
                 self.assertEqual(1, len(macos_cache_problems(changed)))
+
+    def test_macos_cache_test_pubkey_exception_stays_narrow(self) -> None:
+        workflows = {path.name: path.read_text(encoding="utf-8") for path in workflow_files()}
+        key_hex = "a" * 64
+        base_cmd = "zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev"
+        expected = [f"{MACOS_FILL} builds something other than {MACOS} for Zig cache macos-build-ReleaseSafe-baseline"]
+        # maintenance.yml must not carry -Dupgrade-test-pubkey (also guarded by test_release_guard.py).
+        fill_with_key = {**workflows, MACOS_FILL: workflows[MACOS_FILL].replace(base_cmd, f"{base_cmd} -Dupgrade-test-pubkey={key_hex}", 1)}
+        self.assertEqual(expected, macos_cache_problems(fill_with_key))
+        # Malformed, duplicated, or extra flags alongside -Dupgrade-test-pubkey in pr.yml still fail.
+        pr_job = workflow_jobs(workflows[MACOS])["macos-build"]
+        match = UPGRADE_TEST_PUBKEY_FLAG.search(pr_job)
+        self.assertIsNotNone(match)
+        flag = match.group(0)
+        for bad in (
+            " -Dupgrade-test-pubkey=deadbeef",
+            f" -Dupgrade-test-pubkey={key_hex},{key_hex},{key_hex}",
+            f"{flag}{flag}",
+            f"{flag} -Dstrip=false",
+        ):
+            with self.subTest(bad=bad):
+                changed = {**workflows, MACOS: workflows[MACOS].replace(pr_job, pr_job.replace(flag, bad, 1), 1)}
+                self.assertEqual(expected, macos_cache_problems(changed))
 
     def test_the_macos_cache_workflow_runs_only_on_main(self) -> None:
         workflow = {path.name: path.read_text(encoding="utf-8") for path in workflow_files()}[MACOS_FILL]
