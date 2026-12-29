@@ -124,7 +124,8 @@ fn forTurnV4(alloc: Allocator, opener: ?Opener, history: []const types.HistoryTu
 pub fn populateCompactedSummary(alloc: Allocator, summary: *types.CompactedSummaryHistoryTurn, history: []const types.HistoryTurn, cut_turns: usize) Allocator.Error!void {
     var col: std.ArrayList([]const u8) = .empty;
     defer col.deinit(alloc);
-    try packVerifiedUserTurns(alloc, summary, col.items, (try appendHistoryUserTurns(alloc, &col, history, cut_turns)).complete, true);
+    const st = try appendHistoryUserTurns(alloc, &col, history, cut_turns);
+    try packVerifiedUserTurns(alloc, summary, col.items, st.complete, true);
 }
 pub fn packVerifiedUserTurns(alloc: Allocator, dst: *types.CompactedSummaryHistoryTurn, raw: []const []const u8, input_complete: bool, verified: bool) Allocator.Error!void {
     var keep: [64][]const u8 = undefined;
@@ -996,4 +997,20 @@ test "tool execution context bounds structured root fields before appending feed
     try std.testing.expect(std.mem.find(u8, context, "preserve the existing amendment") != null);
     try std.testing.expect(std.mem.find(u8, context, trusted_permission_feedback_label) != null);
     try std.testing.expect(std.mem.find(u8, context, omitted_permission_feedback_label) != null);
+}
+
+test "populateCompactedSummary records verified prior user turns and skips non-user turns" {
+    const alloc = std.testing.allocator;
+    const history = [_]types.HistoryTurn{
+        .{ .assistant = .{ .user = .{ .text = @constCast("Start both helpers and tell me what they find.") }, .assistant = @constCast("ok") } },
+        .{ .assistant = .{ .user = .{ .author = .child, .text = @constCast("REPORT_A") }, .assistant = @constCast("seen") } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("Uncut turn") }, .assistant = @constCast("later") } },
+    };
+    var summary: types.CompactedSummaryHistoryTurn = .{ .summary = try alloc.dupe(u8, "sum"), .removed_turn_count = 2, .compaction_count = 1 };
+    defer types.freeHistoryTurn(alloc, .{ .compacted_summary = summary });
+    try populateCompactedSummary(alloc, &summary, &history, 2);
+    try std.testing.expect(summary.verified_root_user_messages);
+    try std.testing.expect(summary.root_user_messages_complete);
+    try std.testing.expectEqual(@as(usize, 1), summary.root_user_messages.len);
+    try std.testing.expectEqualStrings("Start both helpers and tell me what they find.", summary.root_user_messages[0]);
 }

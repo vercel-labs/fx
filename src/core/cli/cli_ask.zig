@@ -10374,6 +10374,13 @@ test "fx ask auto mode applies automatic clear and caution without a prompt" {
     defer stdout_capture.deinit(alloc);
     var stderr_capture: TestCapture = .{};
     defer stderr_capture.deinit(alloc);
+    const profile_paths = @import("../shared/profile_paths.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
+    const fx_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".fx");
+    try profile_paths.useFxHome(fx_home, null);
+    defer profile_paths.resetFxHomeForTest();
     var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
     defer ctx.deinit();
     var fake = FakeClassifier{ .decision = .clear };
@@ -10385,14 +10392,11 @@ test "fx ask auto mode applies automatic clear and caution without a prompt" {
     const direct_call: ToolCall = .{
         .id = "direct",
         .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\"}",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\",\"profile\":\"clean\"}",
     };
     var direct_review = TestReviewTurn.init("Inspect the workspace.", direct_call);
     const direct = try requestToolPermissionOutcomeWithRequest(&ctx, arena, direct_call, direct_review.context(), .auto, &.{}, null, null, &.{}, null);
-    try std.testing.expectEqual(
-        command_admission.ShellAuthorizationSource.auto_classifier,
-        direct.execution_authority.?.run_command.shell_allowed.source,
-    );
+    try std.testing.expect(direct.execution_authority.?.run_command == .direct_only);
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
 
     const accepted_call: ToolCall = .{
