@@ -170,7 +170,6 @@ const packed_schemas = model_tool_schema.packMany(.{
             .{ .name = "path", .json_type = .string, .description = path_description },
             .{ .name = "start_line", .json_type = .integer, .bounds = &.{ .minimum = 1 }, .description = "1-based first line." },
             .{ .name = "line_count", .json_type = .integer, .bounds = &.{ .minimum = 1 } },
-            .{ .name = "for_edit", .json_type = .boolean, .description = "When true with explicit positive start_line and line_count, return an edit_range handle only if all requested text lines exist and are shown in full." },
         },
         .required = &.{"path"},
         .additional_properties = false,
@@ -186,7 +185,6 @@ const packed_schemas = model_tool_schema.packMany(.{
         .properties = &.{
             .{ .name = "path", .json_type = .string, .description = path_description },
             .{ .name = "old_string", .json_type = .string, .description = "Include enough surrounding text to identify the intended location uniquely." },
-            .{ .name = "edit_range", .json_type = .string, .description = "Optional guard from read_file(for_edit=true). Copy the token verbatim. Only old_string is replaced, and it must be inside these lines." },
             .{ .name = "new_string", .json_type = .string },
         },
         .required = &.{ "path", "old_string", "new_string" },
@@ -955,9 +953,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "534a301acf77c3dc4205febcab4ab206f0a3ec09d5aaba0c8e84e14f9b18ed3e"
+            "1710f472f2ad30fe63822187d4389a2d1dfc6089067c289c3dbedf2e6c335c50"
         else
-            "307886738f4852d5fa605d670bf45505b6147d2705f209a76edd1c5cbaf0fbf7",
+            "02dba0de081342ef6e0a818d676e2557a4c98280799038799261cd1fe59f6d81",
         &actual_hex,
     );
 }
@@ -1282,7 +1280,7 @@ test "built-in read_file owns product metadata schema and callbacks" {
     try std.testing.expect(std.mem.find(u8, schema_json, "\"required\":[\"path\"]") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"start_line\"") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"line_count\"") != null);
-    try std.testing.expect(std.mem.find(u8, schema_json, "\"for_edit\":{\"type\":\"boolean\"") != null);
+    try std.testing.expect(std.mem.find(u8, schema_json, "for_edit") == null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"path\":{\"type\":\"string\",\"description\":\"Relative to the workspace, or absolute.\"}") != null);
     try std.testing.expectEqual(tool_dispatch.ExecutorKind.read_file, read_file.executor_kind);
     try std.testing.expectEqual(types.ToolActivityKind.read, read_file.activity_kind);
@@ -1335,7 +1333,7 @@ test "built-in edit_file owns product metadata schema and callbacks" {
     try std.testing.expect(std.mem.find(u8, edit_file.description, "make at most a few edits") == null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"required\":[\"path\",\"old_string\",\"new_string\"]") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"old_string\":{\"type\":\"string\"") != null);
-    try std.testing.expect(std.mem.find(u8, schema_json, "\"edit_range\":{\"type\":\"string\"") != null);
+    try std.testing.expect(std.mem.find(u8, schema_json, "edit_range") == null);
     try std.testing.expect(std.mem.find(u8, schema_json, "replace_all") == null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"path\":{\"type\":\"string\",\"description\":\"Relative to the workspace, or absolute.\"}") != null);
     try std.testing.expectEqual(tool_dispatch.ExecutorKind.edit_file, edit_file.executor_kind);

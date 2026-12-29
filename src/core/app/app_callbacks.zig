@@ -670,11 +670,7 @@ pub fn Bindings(comptime App: type) type {
         ) !?agent_runtime.RefreshedGatewayCredential {
             const agent: *AppAgent = @ptrCast(@alignCast(raw_ctx));
             const app = appOf(agent);
-            if (mode == .if_needed and auth_runtime.requestPathCredentialVerifiedRecently(source)) {
-                debug_trace.logf("auth", "credential refresh skipped source={t} reason=verified_recently", .{source});
-                return null;
-            }
-            var refreshed = (try auth_runtime.refreshCredentialForAccount(
+            var refreshed = (try auth_runtime.refreshRequestPathCredential(
                 app.auth.oauthTransport(),
                 std.heap.c_allocator,
                 source,
@@ -702,7 +698,10 @@ pub fn Bindings(comptime App: type) type {
                     return null;
                 }
             }
-            return try finishWorkerCredentialRefresh(app, agent, alloc, source, expected_account_id, &refreshed, &owns_refreshed);
+            return finishWorkerCredentialRefresh(app, agent, alloc, source, expected_account_id, &refreshed, &owns_refreshed) catch |err| {
+                if (err == error.CredentialAuthorityChanged) auth_runtime.invalidateRequestPathCredentialVerification(source);
+                return err;
+            };
         }
 
         fn finishWorkerCredentialRefresh(

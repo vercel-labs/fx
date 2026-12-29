@@ -7633,10 +7633,6 @@ fn armCacheWarming(deps: *const AgentRuntimeDeps, request: CacheWarmingRequest) 
 }
 
 /// The turn's own model request. Its PreModelRequest and PostModelRequest hooks only observe it.
-fn refusedSignedOutGoogleRequest() error{GoogleNoActiveAccount}!runtime_gateway_step.StreamResult {
-    return error.GoogleNoActiveAccount;
-}
-
 fn streamMainCompletion(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -10692,12 +10688,12 @@ fn refreshGatewayCredentialForJobPinned(
     active_api_key: *[]const u8,
     owned_api_key: *?[]u8,
     trace_ctx: TraceContext,
-    no_active_google_account: *bool,
+    refusal: *credential_renewal.PreflightRefusal,
     pin_gateway_team: bool,
 ) !bool {
-    no_active_google_account.* = false;
+    refusal.* = .none;
     var old_fx_login_changed = false;
-    const refreshed = (try credential_renewal.loadBeforeRequest(deps, alloc, jobSignIn(job), mode, trace_ctx, no_active_google_account, &old_fx_login_changed)) orelse {
+    const refreshed = (try credential_renewal.loadBeforeRequest(deps, alloc, jobSignIn(job), mode, trace_ctx, refusal, &old_fx_login_changed)) orelse {
         if (pin_gateway_team and old_fx_login_changed and job.credential_source == .fx_login and job.account_id == null) {
             if (credential_renewal.proveChangedFxLogin(deps, alloc, active_api_key.*, trace_ctx)) |proof| switch (proof) {
                 .same => |proved| {
@@ -16321,8 +16317,8 @@ fn processQueuedPromptLoop(
         // Malformed tool calls this step has answered with feedback.
         var malformed_tool_call_feedbacks: usize = 0;
         var skip_next_preflight_refresh = false;
-        // The last credential check found no Google account active.
-        var preflight_no_active_google_account = false;
+        // Outcome of the step's last pre-request credential check.
+        var preflight_refusal: credential_renewal.PreflightRefusal = .none;
         var context_overflow_recovery: ContextOverflowRecoveryState = .ready;
         // Its size becomes the model's learned context window once a request
         // after the compaction is accepted, which proves the length was the cause.
@@ -16419,6 +16415,7 @@ fn processQueuedPromptLoop(
         var attempt_arena_state = std.heap.ArenaAllocator.init(overlay_arena_state.child_allocator);
         defer mem_utils.deinit_arena_ref(&attempt_arena_state);
         attempt: while (true) {
+            preflight_refusal = .none;
             _ = attempt_arena_state.reset(.retain_capacity);
             const attempt_arena = attempt_arena_state.allocator();
             // Every attempt of the request starts here: the first, each
@@ -16543,7 +16540,7 @@ fn processQueuedPromptLoop(
                     &active_api_key,
                     &owned_refreshed_api_key,
                     step_ctx,
-                    &preflight_no_active_google_account,
+                    &preflight_refusal,
                     root_model_pick_retry,
                 ) catch |err| switch (err) {
                     error.IdentityChanged, error.FxLoginAccountUnproven => {
@@ -16557,6 +16554,16 @@ fn processQueuedPromptLoop(
                     else => return err,
                 };
                 credential_reload_pending = false;
+            }
+            // Interactive fx_login keeps its sign-in recovery wait rather than
+            // failing on preflight when a login was retired or another account
+            // signed in.
+            const interactive_fx_login = job.credential_source == .fx_login and request_recovery.canAskUser();
+            switch (preflight_refusal) {
+                .none => {},
+                .google_no_active_account => return error.GoogleNoActiveAccount,
+                .credential_unavailable => if (!interactive_fx_login or credentials.fxLoginSignedOutSinceVerified()) return error.CredentialRefreshUnavailable,
+                .authority_changed => if (!interactive_fx_login or !auth_reason_shown) return error.CredentialAuthorityChanged,
             }
             provider_prompt = try build_provider_prompt_with_response_language_control(
                 attempt_arena,
@@ -17036,7 +17043,7 @@ fn processQueuedPromptLoop(
                             anchored.provider_options = compactionRequestOptions(request_capabilities, request_data.provider_options, effort_anchor, takes_effort_updates, request_recovery.send.no_effort_updates);
                             break :compaction_request anchored;
                         },
-                        .conversation_source = recovery_source_messages,
+                        .conversation_source = try runtime_execution_memory.projectSavedImagesNotice(arena, recovery_source_messages),
                         .renewal_deps = deps,
                     };
                     defer summary_model.deinit();
@@ -17487,11 +17494,8 @@ fn processQueuedPromptLoop(
                 const recovery_steps = request_recovery.backoffSteps();
                 model_request.trace_ctx.backoff_step = recovery_steps.backoff;
                 model_request.trace_ctx.offline_step = recovery_steps.offline;
-                // The step's credential check found that the Google account this
-                // turn holds signed out and no account is active: nothing goes out
-                // with its token, and the turn ends with that error.
-                const streamed = if (preflight_no_active_google_account)
-                    refusedSignedOutGoogleRequest()
+                const streamed = if (preflight_refusal == .authority_changed)
+                    runtime_gateway_step.StreamResult{ .failed = .{ .kind = .unauthorized, .http_status = .unauthorized } }
                 else
                     streamMainCompletion(deps, arena, model_request, if (user_hooks.active()) &user_hooks else null);
                 request_recovery.endSend();
@@ -17824,7 +17828,7 @@ fn processQueuedPromptLoop(
                 const first_failure = streamFailure(stream_result);
                 const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
                 const auth_replay = auth_transition.decideAuthReplay(.{
-                    .authentication_rejected = first_failure != null and first_failure.?.kind == .unauthorized,
+                    .authentication_rejected = preflight_refusal != .authority_changed and first_failure != null and first_failure.?.kind == .unauthorized,
                     .refreshable = renews_on_replay or (if (job.credential_source) |source| credentials.sourceRenewsAfterRejection(source) else false),
                     .delivery_safe = stream_ctx.interruption_source_or("").len == 0 and
                         !stream_ctx.saw_tool_start and

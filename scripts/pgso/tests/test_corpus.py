@@ -173,6 +173,7 @@ PR_CI_ONLY_E2E_TESTS = (
     "shell-action-repair.test.ts",
     "cloud-files.test.ts",
     "tui-deferred-shell-interact-fuzz.test.ts",
+    "read-file-zero-size-and-cap-fuzz.test.ts",
 )
 
 EXCLUDED_E2E_TESTS = (
