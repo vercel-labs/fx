@@ -3098,6 +3098,9 @@ pub fn Runtime(comptime App: type) type {
 
         fn shownQuestion(app: *const App, agent: *AppAgent) ?question_prompt.Projection {
             if (agentsMenuActive(app)) return null;
+            if (comptime @hasField(App, "terminal") and @hasField(@FieldType(App, "terminal"), "alternate_screen_owner")) {
+                if (agent.question_prompt.isWait() and app.terminal.alternate_screen_owner != .none) return null;
+            }
             return agent.question_prompt.projection();
         }
 

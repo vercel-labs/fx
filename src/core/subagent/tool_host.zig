@@ -988,7 +988,7 @@ pub const Runtime = struct {
         // request names them. Loading it here refuses an unknown profile, or
         // one that would nest subagents, before any child exists.
         var profile_arena = std.heap.ArenaAllocator.init(alloc);
-        defer mem_utils.deinit_arena(profile_arena);
+        defer mem_utils.deinit_arena_ref(&profile_arena);
         var profiled = options;
         var model_override = request.override();
         // What the profile set, which a new child keeps (`child_state.Child`).
@@ -1026,7 +1026,7 @@ pub const Runtime = struct {
         var keep_call = false;
         defer if (!keep_call) self.forgetCall(operation_id);
         var admission_arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer mem_utils.deinit_arena(admission_arena);
+        defer mem_utils.deinit_arena_ref(&admission_arena);
         const admission_alloc = admission_arena.allocator();
         const agent = request.message.agent;
         // A second pass runs only when the child went idle while this
@@ -1169,7 +1169,7 @@ pub const Runtime = struct {
                     const sent = sentResult(&buf, agent, self.owner_has_parent, self.reportRuleOf(agent));
                     if (!ready.created) return self.encodeManaged(alloc, .{ .ok = true, .result = sent });
                     var scratch = std.heap.ArenaAllocator.init(alloc);
-                    defer mem_utils.deinit_arena(scratch);
+                    defer mem_utils.deinit_arena_ref(&scratch);
                     // The list is extra: without it the answer still goes.
                     const idle = self.idleOthers(scratch.allocator(), ready.child_id) catch |err| unread: {
                         debug_trace.eventf("mailbox", "idle_list_unavailable", .{}, "child={s} err={t}", .{ ready.child_id, err });
@@ -1529,7 +1529,7 @@ pub const Runtime = struct {
         defer self.admission_mutex.unlock(io_mod.getIo());
         if (self.pending.items.len > 0 or self.busy.items.len == 0) return false;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer mem_utils.deinit_arena(arena);
+        defer mem_utils.deinit_arena_ref(&arena);
         var lock = self.managed.state_store.acquireLock();
         defer lock.release();
         var registry = self.managed.state_store.load(arena.allocator()) catch |err| {
@@ -1572,7 +1572,7 @@ pub const Runtime = struct {
         check: UnansweredApprovalCheck,
     ) usize {
         var snapshot_arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer mem_utils.deinit_arena(snapshot_arena);
+        defer mem_utils.deinit_arena_ref(&snapshot_arena);
         const request_ids = self.approvals.notedRequestIds(snapshot_arena.allocator(), self.root_id) catch |err| {
             debug_trace.logf("subagent", "unanswered approval snapshot failed owner={s} err={t}", .{ self.ownerName(), err });
             return 0;
@@ -1590,7 +1590,7 @@ pub const Runtime = struct {
                 break;
             }
             var arena = std.heap.ArenaAllocator.init(self.alloc);
-            defer mem_utils.deinit_arena(arena);
+            defer mem_utils.deinit_arena_ref(&arena);
             const a = arena.allocator();
             var pending = (self.approvals.pendingNotedById(a, self.root_id, request_id) catch |err| {
                 debug_trace.logf("subagent", "unanswered approval fetch failed owner={s} request_id={s} err={t}", .{ self.ownerName(), request_id, err });
@@ -1910,7 +1910,7 @@ pub const Runtime = struct {
             return;
         }
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
-        defer mem_utils.deinit_arena(scratch);
+        defer mem_utils.deinit_arena_ref(&scratch);
         const name = self.childName(scratch.allocator(), end.child_id) catch |err| {
             var dropped: usize = 0;
             for (end.leftovers, 0..) |work, index| {
@@ -2095,7 +2095,7 @@ pub const Runtime = struct {
     pub fn continueStoppedWorks(self: *Runtime) void {
         if (comptime host_target.is_wasm) return;
         var arena_state = std.heap.ArenaAllocator.init(self.alloc);
-        defer mem_utils.deinit_arena(arena_state);
+        defer mem_utils.deinit_arena_ref(&arena_state);
         const a = arena_state.allocator();
 
         self.admission_mutex.lockUncancelable(io_mod.getIo());
@@ -2300,7 +2300,7 @@ pub const Runtime = struct {
     pub fn resumeReports(self: *Runtime, parent: *session_adapter.Session) void {
         self.tellUnread(parent);
         var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer mem_utils.deinit_arena(arena);
+        defer mem_utils.deinit_arena_ref(&arena);
         const a = arena.allocator();
         const log = (parent.pendingReportLines(a) catch |err| {
             debug_trace.eventf("mailbox", "resume_reports_failed", .{}, "session={s} err={t}", .{ parent.id(), err });
@@ -2355,7 +2355,7 @@ pub const Runtime = struct {
     /// next turn goes on with every other child.
     fn tellUnread(self: *Runtime, parent: *session_adapter.Session) void {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer mem_utils.deinit_arena(arena);
+        defer mem_utils.deinit_arena_ref(&arena);
         const a = arena.allocator();
         const unread = blk: {
             var lock = self.managed.state_store.acquireLock();
@@ -2407,7 +2407,7 @@ pub const Runtime = struct {
             return false;
         };
         var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer mem_utils.deinit_arena(arena);
+        defer mem_utils.deinit_arena_ref(&arena);
         const a = arena.allocator();
         const notice = end.work_id.len == 0 and end.startFailure() == null;
         // A report reads the child's facts once, before its text. A work whose
@@ -3044,7 +3044,7 @@ pub const Runtime = struct {
         }
         // The ones it waits for, named in its result for its row.
         var roster_arena = std.heap.ArenaAllocator.init(alloc);
-        defer mem_utils.deinit_arena(roster_arena);
+        defer mem_utils.deinit_arena_ref(&roster_arena);
         const waited_for = try self.roster(roster_arena.allocator(), true);
         debug_trace.eventf("mailbox", "wait_begin", .{}, "agent={s}", .{self.ownerName()});
         var wake = switch (self.awaitPost(worker, options.cancel_flag)) {
@@ -3097,7 +3097,7 @@ pub const Runtime = struct {
     /// call it. The caller owns the result.
     pub fn rosterNames(self: *Runtime, alloc: Allocator, working_only: bool) !?[]u8 {
         var arena = std.heap.ArenaAllocator.init(alloc);
-        defer mem_utils.deinit_arena(arena);
+        defer mem_utils.deinit_arena_ref(&arena);
         const names = try self.roster(arena.allocator(), working_only);
         if (names.len == 0) return null;
         return try std.mem.join(alloc, ", ", names);
@@ -3136,7 +3136,7 @@ pub const Runtime = struct {
     /// the caller holds neither.
     fn refuseNotOpen(self: *Runtime, alloc: Allocator, agent: []const u8) !ManagedExecutionResult {
         var scratch = std.heap.ArenaAllocator.init(alloc);
-        defer mem_utils.deinit_arena(scratch);
+        defer mem_utils.deinit_arena_ref(&scratch);
         const open = try self.roster(scratch.allocator(), false);
         return self.refuse(alloc, .{ .child_unavailable = .{ .not_open = .{ .agent = agent, .open = open } } });
     }
@@ -3281,7 +3281,7 @@ pub const Runtime = struct {
         }
         const started = io_mod.nanoTimestamp();
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
-        defer mem_utils.deinit_arena(scratch);
+        defer mem_utils.deinit_arena_ref(&scratch);
         const kind: NoteKind = if (turn_id == 0) .fresh else .kept;
         const built = self.buildTeamNote(scratch.allocator(), kind) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -3335,7 +3335,7 @@ pub const Runtime = struct {
     /// `status`: each subagent, or the one named, with what it is doing.
     fn statusOf(self: *Runtime, alloc: Allocator, agent: ?[]const u8) !ManagedExecutionResult {
         var arena = std.heap.ArenaAllocator.init(alloc);
-        defer mem_utils.deinit_arena(arena);
+        defer mem_utils.deinit_arena_ref(&arena);
         const a = arena.allocator();
         var out: std.Io.Writer.Allocating = .init(a);
         var listed: usize = 0;
@@ -3405,7 +3405,7 @@ pub const Runtime = struct {
     /// report, and drops the messages waiting for it.
     fn stopChild(self: *Runtime, alloc: Allocator, agent: []const u8) !ManagedExecutionResult {
         var arena = std.heap.ArenaAllocator.init(alloc);
-        defer mem_utils.deinit_arena(arena);
+        defer mem_utils.deinit_arena_ref(&arena);
         const a = arena.allocator();
         const child_id = blk: {
             var lock = self.managed.state_store.acquireLock();
@@ -3458,7 +3458,7 @@ pub const Runtime = struct {
         approval_check: ?ApprovalCheck,
     ) !ManagedExecutionResult {
         var arena = std.heap.ArenaAllocator.init(alloc);
-        defer mem_utils.deinit_arena(arena);
+        defer mem_utils.deinit_arena_ref(&arena);
         const a = arena.allocator();
         const child_id = blk: {
             var lock = self.managed.state_store.acquireLock();
@@ -3701,7 +3701,7 @@ pub const Runtime = struct {
     /// `close`: closes the named child for good (`closeChild`).
     fn closeNamed(self: *Runtime, alloc: Allocator, agent: []const u8) !ManagedExecutionResult {
         var arena = std.heap.ArenaAllocator.init(alloc);
-        defer mem_utils.deinit_arena(arena);
+        defer mem_utils.deinit_arena_ref(&arena);
         const a = arena.allocator();
         const child_id = blk: {
             var lock = self.managed.state_store.acquireLock();
@@ -3842,7 +3842,7 @@ pub const Runtime = struct {
         close_fn: CloseChildFn,
     ) !ManagedExecutionResult {
         var arena = std.heap.ArenaAllocator.init(alloc);
-        defer mem_utils.deinit_arena(arena);
+        defer mem_utils.deinit_arena_ref(&arena);
         const a = arena.allocator();
 
         var out: std.Io.Writer.Allocating = .init(a);
@@ -4051,7 +4051,7 @@ pub const Runtime = struct {
         if (from_root and !self.owner_has_parent) return self.refuse(alloc, .{ .no_parent = .none });
         const sink = self.report_sink orelse return self.refuse(alloc, .{ .no_parent = .unreachable_now });
         var arena = std.heap.ArenaAllocator.init(alloc);
-        defer mem_utils.deinit_arena(arena);
+        defer mem_utils.deinit_arena_ref(&arena);
         const agent = if (from_root) "" else self.childName(arena.allocator(), options.caller_id) catch |err| blk: {
             debug_trace.logf("mailbox", "child name unavailable child={s} err={t}", .{ options.caller_id, err });
             break :blk options.caller_id;
@@ -4087,7 +4087,7 @@ pub const Runtime = struct {
     pub fn noteChildWaiting(self: *Runtime, child_id: []const u8, name: []const u8, reason: []const u8, resend: bool) void {
         const sink = self.report_sink orelse return debug_trace.logf("mailbox", "waiting note dropped child={s} reason=no_parent", .{child_id});
         var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer mem_utils.deinit_arena(arena);
+        defer mem_utils.deinit_arena_ref(&arena);
         const text = waitingNoteText(arena.allocator(), reason, resend) catch |err|
             return debug_trace.logf("mailbox", "waiting note lost child={s} err={t}", .{ child_id, err });
         postNote(self, sink, child_id, name, text, "waiting");
@@ -4099,7 +4099,7 @@ pub const Runtime = struct {
     pub fn noteChildNeedsUser(self: *Runtime, child_id: []const u8, name: []const u8, reason: []const u8) void {
         const sink = self.report_sink orelse return debug_trace.logf("mailbox", "needs_user note dropped child={s} reason=no_parent", .{child_id});
         var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer mem_utils.deinit_arena(arena);
+        defer mem_utils.deinit_arena_ref(&arena);
         const text = needsUserNoteText(arena.allocator(), reason) catch |err|
             return debug_trace.logf("mailbox", "needs_user note lost child={s} err={t}", .{ child_id, err });
         postNote(self, sink, child_id, name, text, "needs_user");
@@ -4185,7 +4185,7 @@ pub const Runtime = struct {
     /// settles it.
     fn childListed(self: *Runtime, child_id: []const u8) bool {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer mem_utils.deinit_arena(arena);
+        defer mem_utils.deinit_arena_ref(&arena);
         var lock = self.managed.state_store.acquireLock();
         defer lock.release();
         const registry = self.managed.state_store.load(arena.allocator()) catch |err| {
@@ -4208,7 +4208,7 @@ pub const Runtime = struct {
         else
             null;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer mem_utils.deinit_arena(arena);
+        defer mem_utils.deinit_arena_ref(&arena);
         var lock = self.managed.state_store.acquireLock();
         defer lock.release();
         const registry = self.managed.state_store.load(arena.allocator()) catch |err| {
@@ -4445,7 +4445,7 @@ pub const Runtime = struct {
         var lock = self.managed.state_store.acquireLock();
         defer lock.release();
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
-        defer mem_utils.deinit_arena(scratch);
+        defer mem_utils.deinit_arena_ref(&scratch);
         var registry = self.managed.state_store.load(scratch.allocator()) catch return .final;
         const child = registry.findPersistent(agent) orelse return .final;
         return child.report_rule;

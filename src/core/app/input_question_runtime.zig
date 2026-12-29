@@ -128,6 +128,9 @@ pub fn QuestionRuntime(comptime App: type) type {
                 _ = try answerWaitIfActive(app, agent, agent.question_prompt.waitChoiceAt(e.confirmed_choice_index orelse e.choice_index) orelse .cancel);
                 return;
             }
+            if (comptime @hasDecl(@TypeOf(agent.question_prompt), "selectedIsOpenScreen") and @hasDecl(App, "answerLentWait")) {
+                if (agent.question_prompt.selectedIsOpenScreen() and try app.answerLentWait(.open_screen)) return;
+            }
             if (comptime @hasDecl(App, "answerLentQuestion")) {
                 if (try app.answerLentQuestion(agent, submitQuestionBatch)) return;
             }

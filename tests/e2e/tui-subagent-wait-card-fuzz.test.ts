@@ -118,10 +118,12 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: unified wait card in question_p
         let curFault: Fault = "rejected_400";
         let curAgent = "w0";
         let curCallId = "c0";
+        let checkedOpenScreen = false;
         const gw = startDynamicFakeGateway((body) => {
           const child = subagentName(body);
           if (child === curAgent) return faultResponse(curFault, curSeed);
           if (child !== null) return sseText("cd", "CHILD_OK");
+          if (body.includes("MAIN_OOC_CHECK")) return faultResponse("quota_402", 99);
           if (body.includes(`"toolCallId":"${curCallId}"`) || body.includes(`"tool_call_id":"${curCallId}"`)) {
             return sseText(`md_${curSeed}`, `MAIN_DONE_${curSeed.toString(16)}`);
           }
@@ -191,11 +193,35 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: unified wait card in question_p
             expect(plain).not.toContain("\x1b");
             expect(plain).not.toMatch(/\d\)\s+Other/);
             if (curFault === "bare_402" || curFault === "quota_402") {
-              expect(plain).toContain("1–3 choose now");
+              expect(plain).toContain(`4) Open ${curAgent}'s screen`);
+              expect(plain).toContain("1–4 choose now");
+              if (!checkedOpenScreen) {
+                checkedOpenScreen = true;
+                await session.sendKeys("4");
+                const onWorker = await session.waitForPane((p) => stripAnsi(p).includes("1–3 choose now") && !stripAnsi(p).includes(`${curAgent} asks`) && !stripAnsi(p).includes("'s screen"), 15_000);
+                expect(stripAnsi(onWorker)).toContain("I added credits, retry");
+                await session.sendKeys("Escape");
+                await session.waitForPane((p) => stripAnsi(p).includes(`${curAgent} · failed`), 15_000);
+                await session.sendKeys("C-x");
+                await session.waitForText("enter switch", 10_000);
+                for (let k = 0; k <= i; k += 1) await session.sendKeys("Up");
+                await session.sendKeys("Enter");
+                await session.waitForPane((p) => stripAnsi(p).includes("main ↓"), 10_000);
+                await session.waitForComposer(15_000);
+                continue;
+              }
             }
             if (rng() > 0.5) await session.sendKeys("Down");
             await session.sendKeys("Escape");
             await session.waitForPane((p) => !stripAnsi(p).includes(want), 15_000);
+            await session.waitForComposer(15_000);
+          }
+          if (group === 0) {
+            await session.sendText("MAIN_OOC_CHECK");
+            const own = stripAnsi(await session.waitForPane((p) => stripAnsi(p).includes("Switch provider") && stripAnsi(p).includes("I added credits, retry"), 25_000));
+            expect(own).not.toContain("'s screen");
+            expect(own).not.toMatch(/\d\)\s+Other/);
+            await session.sendKeys("Escape");
             await session.waitForComposer(15_000);
           }
           expect(readFileSync(stderrPath, "utf8")).not.toContain(SECRET);
