@@ -222,6 +222,10 @@ class RuleLoadingAndMatchingTests(unittest.TestCase):
             "multi_array_list.MultiArrayList(u8).ensureTotalCapacity",
             "core.session.session_log.readManagedFileAlloc",
             "core.session.session_authority.loadClassifiedAuthorityMarker",
+            "core.shared.io.handlePathAlloc",
+            "core.shared.io.dirRealpathAlloc",
+            "core.auth.store.placeOf",
+            "core.hosts.native_secret_store.keyPlace",
         ):
             with self.subTest(rodata_sym=sym):
                 self.assertIsNotNone(sob.match_rules(sym, rodata))
@@ -1788,7 +1792,10 @@ class OutlinerSuffixTests(unittest.TestCase):
                     ):
                         summary = sob.run_build(args, repo_root=REPO_ROOT)
 
-                    expected_events = ["opt", "llvm-dis", "llc", "rewrite_assembly", "llvm-mc"]
+                    expected_events = ["opt"]
+                    if not exp_macos:
+                        expected_events.append(pathlib.Path(sys.executable).name)
+                    expected_events.extend(["llvm-dis", "llc", "rewrite_assembly", "llvm-mc"])
                     if exp_macos:
                         expected_events.append("verify_macho_cold_symbols")
                     self.assertEqual(expected_events, events)
@@ -1819,10 +1826,18 @@ class OutlinerSuffixTests(unittest.TestCase):
                         self.assertIn(key, written["timings_s"])
                     self.assertNotIn("llc", written["timings_s"])
                     self.assertNotIn("llc", written["commands"])
+                    expected_codegen_bc = work / ("fx.opt.bc" if exp_macos else "fx.name-functions.bc")
                     self.assertEqual(
-                        [str(llvm_bin / "llvm-dis"), str(work / "fx.opt.bc"), "-o", str(work / "fx.ll")],
+                        [str(llvm_bin / "llvm-dis"), str(expected_codegen_bc), "-o", str(work / "fx.ll")],
                         written["commands"]["llvm_dis"],
                     )
+                    if exp_macos:
+                        self.assertEqual([], written["data_size_passes"])
+                    else:
+                        self.assertEqual(
+                            ["name-functions"],
+                            [rec["name"] for rec in written["data_size_passes"]],
+                        )
                     self.assertIn("-filetype=asm", written["commands"]["llc_asm"])
                     self.assertIn(f"-mtriple={exp_triple}", written["commands"]["llc_asm"])
                     self.assertIn(f"-mcpu={exp_cpu}", written["commands"]["llc_asm"])
@@ -1989,6 +2004,335 @@ class OutlinerSuffixTests(unittest.TestCase):
             ):
                 sob.run_build(args_ver, repo_root=REPO_ROOT)
             self.assertFalse((work_ver / "fx.o").exists())
+
+
+class EnforceArtifactHookTests(unittest.TestCase):
+    def test_enforce_artifact_defaults_and_overrides(self) -> None:
+        self.assertTrue(sob.parse_args(["--artifact", "fx", "--target", "aarch64-macos"]).enforce_artifact)
+        self.assertFalse(
+            sob.parse_args(
+                ["--artifact", "fx", "--target", "aarch64-macos", "--no-enforce-artifact"]
+            ).enforce_artifact
+        )
+        self.assertFalse(
+            sob.parse_args(["--artifact", "fx", "--target", "aarch64-macos", "--skip-link"]).enforce_artifact
+        )
+        self.assertFalse(
+            sob.parse_args(["--artifact", "grep", "--target", "aarch64-macos"]).enforce_artifact
+        )
+        self.assertTrue(
+            sob.parse_args(["--artifact", "fx", "--target", "x86_64-linux"]).enforce_artifact
+        )
+        self.assertTrue(
+            sob.parse_args(["--artifact", "fx", "--target", "aarch64-linux"]).enforce_artifact
+        )
+        self.assertFalse(
+            sob.parse_args(["--artifact", "fx", "--target", "x86_64-macos"]).enforce_artifact
+        )
+        self.assertTrue(
+            sob.parse_args(
+                ["--artifact", "fx", "--target", "x86_64-macos", "--enforce-artifact"]
+            ).enforce_artifact
+        )
+        stderr = io.StringIO()
+        with redirect_stderr(stderr), self.assertRaises(SystemExit) as ctx:
+            sob.parse_args(["--artifact", "fx", "--skip-link", "--enforce-artifact"])
+        self.assertEqual(2, ctx.exception.code)
+        self.assertIn("--enforce-artifact", stderr.getvalue())
+
+        self.assertFalse(sob.parse_args(["--artifact", "fx"]).keep_pre_strip)
+        self.assertTrue(sob.parse_args(["--artifact", "fx", "--keep-pre-strip"]).keep_pre_strip)
+        stderr = io.StringIO()
+        with redirect_stderr(stderr), self.assertRaises(SystemExit) as ctx:
+            sob.parse_args(["--artifact", "fx", "--skip-link", "--keep-pre-strip"])
+        self.assertEqual(2, ctx.exception.code)
+        self.assertIn("--keep-pre-strip", stderr.getvalue())
+
+    def test_run_build_enforces_artifact_and_cleans_pre_strip(self) -> None:
+        from scripts import check_split_opt_artifact as csa
+
+        with tempfile.TemporaryDirectory(prefix="fx-split-opt-enforce-") as tmp:
+            root = pathlib.Path(tmp)
+            llvm_bin = OutlinerSuffixTests._make_fake_llvm(root, ("opt", "llc"))
+            zig_bin = root / "zig"
+            zig_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            zig_bin.chmod(zig_bin.stat().st_mode | stat.S_IXUSR)
+            reuse_bc = root / "reuse.bc"
+            reuse_bc.write_bytes(sob.BITCODE_MAGIC)
+
+            for outcome in ("pass", "violation", "disabled"):
+                with self.subTest(outcome=outcome):
+                    work = root / f"work-{outcome}"
+                    out_bin = root / f"fx-{outcome}"
+                    argv = [
+                        "--artifact", "fx",
+                        "--target", "aarch64-macos",
+                        "--work-dir", str(work),
+                        "--output", str(out_bin),
+                        "--reuse-bc", str(reuse_bc),
+                        "--llvm-bin", str(llvm_bin),
+                        "--zig", str(zig_bin),
+                        "--no-outliner-suffix",
+                        "--no-cool-cold-std",
+                        "--no-data-size-passes",
+                    ]
+                    if outcome == "disabled":
+                        argv.append("--no-enforce-artifact")
+                    args = sob.parse_args(argv)
+
+                    def fake_run(cmd, **_k):
+                        pathlib.Path(cmd[-1]).write_bytes(b"obj")
+                        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+                    def fake_link_macos(
+                        _zig,
+                        *,
+                        output_path,
+                        work_dir,
+                        keep_pre_strip=None,
+                        **_k,
+                    ):
+                        lmap = work_dir / "fx.link.map"
+                        lmap.write_text("# Object files:\n", encoding="utf-8")
+                        if keep_pre_strip is not None:
+                            keep_pre_strip.write_bytes(b"unstripped")
+                        output_path.write_bytes(b"stripped")
+                        return (
+                            {"ld": 0.01, "strip": 0.01, "codesign": 0.01},
+                            {"ld": ["ld"], "strip": ["strip"], "codesign": ["codesign"]},
+                            {"pre_strip_binary": 10},
+                            lmap,
+                        )
+
+                    seen_calls: list[dict[str, object]] = []
+
+                    def fake_check(**kwargs):
+                        unstripped = kwargs.get("unstripped_binary")
+                        seen_calls.append(
+                            {
+                                **kwargs,
+                                "summary_exists": kwargs["summary_path"].is_file(),
+                                "unstripped_exists": (
+                                    unstripped.is_file() if unstripped is not None else False
+                                ),
+                            }
+                        )
+                        violations = (
+                            ()
+                            if outcome == "pass"
+                            else (csa.Violation("binary_size", "binary size 999 > max 100"),)
+                        )
+                        return csa.CheckReport(
+                            target="aarch64-macos",
+                            mode="split-opt",
+                            violations=violations,
+                            measured=None,  # type: ignore[arg-type]
+                        )
+
+                    with (
+                        mock.patch.object(
+                            sob,
+                            "annotate_bitcode",
+                            side_effect=OutlinerSuffixTests._fake_annotate(
+                                "aarch64-apple-macosx15.0.0"
+                            ),
+                        ),
+                        mock.patch.object(sob.child_process, "run", side_effect=fake_run),
+                        mock.patch.object(sob, "_link_macos", side_effect=fake_link_macos),
+                        mock.patch.object(sob.check_split_opt_artifact, "check", side_effect=fake_check),
+                        redirect_stdout(io.StringIO()),
+                    ):
+                        if outcome == "violation":
+                            with self.assertRaisesRegex(sob.SplitOptError, "binary size 999"):
+                                sob.run_build(args, repo_root=REPO_ROOT)
+                        else:
+                            sob.run_build(args, repo_root=REPO_ROOT)
+
+                    pre_strip = work / "fx.pre-strip"
+                    self.assertFalse(pre_strip.exists())
+                    if outcome == "disabled":
+                        self.assertEqual([], seen_calls)
+                    else:
+                        self.assertEqual(1, len(seen_calls))
+                        call = seen_calls[0]
+                        self.assertTrue(call["summary_exists"])
+                        self.assertTrue(call["unstripped_exists"])
+                        self.assertEqual(out_bin.resolve(), call["binary"])
+                        self.assertEqual(work.resolve() / "fx.o", call["object_path"])
+                        self.assertEqual(work.resolve() / "fx.link.map", call["link_map"])
+
+    def test_linux_link_keep_pre_strip_and_strip_fallback(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fx-split-opt-linux-link-") as tmp:
+            root = pathlib.Path(tmp)
+            obj = root / "fx.o"
+            obj.write_bytes(b"obj")
+            zig = root / "zig"
+            zig.write_bytes(b"zig")
+            llvm_bin = root / "llvm" / "bin"
+            llvm_bin.mkdir(parents=True)
+            llvm_strip = llvm_bin / "llvm-strip"
+            llvm_strip.write_text("#!/bin/sh\n", encoding="utf-8")
+            llvm_strip.chmod(llvm_strip.stat().st_mode | stat.S_IXUSR)
+
+            argv_stripped = sob.build_linux_zig_cc_argv(
+                zig,
+                target="x86_64-linux",
+                obj_path=obj,
+                output_path=root / "fx",
+                link_flags=("-Wl,--gc-sections",),
+                strip=True,
+            )
+            self.assertIn("-s", argv_stripped)
+            argv_unstripped = sob.build_linux_zig_cc_argv(
+                zig,
+                target="x86_64-linux",
+                obj_path=obj,
+                output_path=root / "fx.pre-strip",
+                link_flags=("-Wl,--gc-sections",),
+                strip=False,
+            )
+            self.assertNotIn("-s", argv_unstripped)
+            self.assertIn("-Wl,--gc-sections", argv_unstripped)
+
+            for has_strip in (True, False):
+                with self.subTest(has_strip=has_strip):
+                    work = root / f"work-{has_strip}"
+                    work.mkdir()
+                    out_bin = work / "fx"
+                    pre_strip = work / "fx.pre-strip"
+                    seen_cmds: list[list[str]] = []
+
+                    def fake_run(cmd, **_k):
+                        seen_cmds.append(list(cmd))
+                        if cmd[0] == str(zig):
+                            out_idx = cmd.index("-o") + 1
+                            pathlib.Path(cmd[out_idx]).write_bytes(b"unstripped-elf-bytes")
+                        else:
+                            pathlib.Path(cmd[-1]).write_bytes(b"stripped")
+                        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+                    def fake_which(name: str) -> str | None:
+                        if has_strip and name == "strip":
+                            return "/usr/bin/strip"
+                        return None
+
+                    with (
+                        mock.patch.object(sob.sys, "platform", "linux"),
+                        mock.patch.object(sob.shutil, "which", side_effect=fake_which),
+                        mock.patch.object(sob.child_process, "run", side_effect=fake_run),
+                        redirect_stdout(io.StringIO()),
+                    ):
+                        timings, cmds, sizes = sob._link_linux(
+                            zig,
+                            target="x86_64-linux",
+                            obj_path=obj,
+                            output_path=out_bin,
+                            work_dir=work,
+                            llvm_bin=llvm_bin,
+                            keep_pre_strip=pre_strip,
+                        )
+                    self.assertEqual(2, len(seen_cmds))
+                    self.assertNotIn("-s", seen_cmds[0])
+                    self.assertEqual(str(pre_strip), seen_cmds[0][seen_cmds[0].index("-o") + 1])
+                    expected_strip = "/usr/bin/strip" if has_strip else str(llvm_strip)
+                    self.assertEqual([expected_strip, "--strip-all", str(out_bin)], seen_cmds[1])
+                    self.assertEqual(b"unstripped-elf-bytes", pre_strip.read_bytes())
+                    self.assertEqual(b"stripped", out_bin.read_bytes())
+                    self.assertIn("link", timings)
+                    self.assertIn("strip", timings)
+                    self.assertIn("link", cmds)
+                    self.assertIn("strip", cmds)
+                    self.assertEqual(len(b"unstripped-elf-bytes"), sizes["pre_strip_binary"])
+
+    def test_run_build_linux_name_functions_enforce_and_keep_pre_strip(self) -> None:
+        from scripts import check_split_opt_artifact as csa
+
+        with tempfile.TemporaryDirectory(prefix="fx-split-opt-linux-enforce-") as tmp:
+            root = pathlib.Path(tmp)
+            llvm_bin = OutlinerSuffixTests._make_fake_llvm(root, ("opt", "llc"))
+            zig_bin = root / "zig"
+            zig_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            zig_bin.chmod(zig_bin.stat().st_mode | stat.S_IXUSR)
+            reuse_bc = root / "reuse.bc"
+            reuse_bc.write_bytes(sob.BITCODE_MAGIC)
+
+            for keep_flag in (False, True):
+                with self.subTest(keep_flag=keep_flag):
+                    work = root / f"work-{keep_flag}"
+                    out_bin = root / f"fx-{keep_flag}"
+                    argv = [
+                        "--artifact", "fx",
+                        "--target", "x86_64-linux",
+                        "--work-dir", str(work),
+                        "--output", str(out_bin),
+                        "--reuse-bc", str(reuse_bc),
+                        "--llvm-bin", str(llvm_bin),
+                        "--zig", str(zig_bin),
+                        "--no-cool-cold-std",
+                        "--no-data-size-passes",
+                        "--enforce-artifact",
+                    ]
+                    if keep_flag:
+                        argv.append("--keep-pre-strip")
+                    args = sob.parse_args(argv)
+                    seen_cmds: list[list[str]] = []
+
+                    def fake_run(cmd, **_k):
+                        seen_cmds.append(list(cmd))
+                        pathlib.Path(cmd[-1]).write_bytes(b"payload")
+                        stdout = '{"pass": "name-functions", "named_functions": 12}' if "name-functions" in cmd else ""
+                        return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+
+                    def fake_link_linux(_zig, *, output_path, keep_pre_strip=None, **_k):
+                        if keep_pre_strip is not None:
+                            keep_pre_strip.write_bytes(b"unstripped")
+                        output_path.write_bytes(b"stripped")
+                        return ({"link": 0.01, "strip": 0.01}, {}, {"pre_strip_binary": 10})
+
+                    seen_checks: list[dict[str, object]] = []
+
+                    def fake_check(**kwargs):
+                        seen_checks.append(dict(kwargs))
+                        return csa.CheckReport(
+                            target="x86_64-linux",
+                            mode="split-opt",
+                            violations=(),
+                            measured=None,  # type: ignore[arg-type]
+                        )
+
+                    with (
+                        mock.patch.object(
+                            sob,
+                            "annotate_bitcode",
+                            side_effect=OutlinerSuffixTests._fake_annotate("x86_64-unknown-linux-musl"),
+                        ),
+                        mock.patch.object(sob.child_process, "run", side_effect=fake_run),
+                        mock.patch.object(sob, "_link_linux", side_effect=fake_link_linux),
+                        mock.patch.object(sob.check_split_opt_artifact, "check", side_effect=fake_check),
+                        redirect_stdout(io.StringIO()),
+                    ):
+                        summary = sob.run_build(args, repo_root=REPO_ROOT)
+
+                    # name-functions runs after opt and before llc.
+                    self.assertEqual(3, len(seen_cmds))
+                    self.assertIn("name-functions", seen_cmds[1])
+                    self.assertEqual(str(work.resolve() / "fx.opt.bc"), seen_cmds[1][-2])
+                    self.assertEqual(str(work.resolve() / "fx.name-functions.bc"), seen_cmds[1][-1])
+                    self.assertIn(str(work.resolve() / "fx.name-functions.bc"), seen_cmds[2])
+                    self.assertEqual(12, summary["data_size_passes"][-1]["summary"]["named_functions"])
+
+                    # Linux enforcement passes unstripped_binary instead of raw ET_REL object.
+                    self.assertEqual(1, len(seen_checks))
+                    self.assertIsNone(seen_checks[0]["object_path"])
+                    self.assertEqual(work.resolve() / "fx.pre-strip", seen_checks[0]["unstripped_binary"])
+
+                    pre_strip = work / "fx.pre-strip"
+                    if keep_flag:
+                        self.assertTrue(pre_strip.is_file())
+                        self.assertEqual(str(pre_strip.resolve()), summary["outputs"]["pre_strip_binary"])
+                    else:
+                        self.assertFalse(pre_strip.exists())
+                        self.assertIsNone(summary["outputs"]["pre_strip_binary"])
 
 
 if __name__ == "__main__":

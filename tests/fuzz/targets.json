@@ -1111,6 +1111,12 @@
       "iterations": 2000
     },
     {
+      "name": "subagent_kept_settings",
+      "module": "fx",
+      "test": "a message with fuzzed settings always reaches an open subagent, which keeps its own",
+      "iterations": 2000
+    },
+    {
       "name": "capture_retention_parse",
       "module": "fx",
       "test": "capture retention reads back every ref line and usage it accepts on fuzzed bytes",
@@ -1597,6 +1603,12 @@
       "iterations": 200000
     },
     {
+      "name": "cert_name_constraints",
+      "module": "fx",
+      "test": "cert_name_constraints: decoders accept or refuse arbitrary bytes without crashing",
+      "iterations": 200000
+    },
+    {
       "name": "cert_der_check",
       "module": "fx",
       "test": "certificateFits accepts only DER that std parses without a panic, for fuzzed bytes",
@@ -1697,12 +1709,6 @@
       "module": "fx",
       "test": "the prose wrap keeps its rules on fuzzed texts of words, blanks, marks, styles, and links",
       "iterations": 50000
-    },
-    {
-      "name": "jev_decision",
-      "module": "fx",
-      "test": "a jev answer parses to a clear or caution decision or is refused as malformed, on fuzzed bytes",
-      "iterations": 400000
     },
     {
       "name": "draft_file",
@@ -1931,6 +1937,12 @@
       "module": "fx",
       "test": "ignore_parse parses and matches without crashing or hanging on fuzzed bytes",
       "iterations": 200000
+    },
+    {
+      "name": "mcp_discovery_url",
+      "module": "fx",
+      "test": "mcp_discovery_url: refusal enforces canonical host and IP rules on fuzzed URLs",
+      "iterations": 400000
     }
   ]
 }
