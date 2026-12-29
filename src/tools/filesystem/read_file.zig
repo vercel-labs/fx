@@ -1808,7 +1808,7 @@ test "read_file past 10 MiB cap avoids EOF and total lines and suggests sed -n" 
     const alloc = std.testing.allocator;
     var path_buf = "big.csv".*;
     const input: Input = .{ .path = &path_buf, .start_line = 54877, .line_count = 100 };
-    const out = try formatReadOutput(alloc, "big.csv", &input, &.{}, .{ .total_lines = 54876, .display_truncated = false, .content_truncated = false }, false, 2000);
+    const out = try formatReadOutput(alloc, "big.csv", &input, &.{}, .{ .total_lines = 54876, .display_truncated = false }, false, 2000);
     defer alloc.free(out);
     try std.testing.expect(std.mem.find(u8, out, "fx read only the first 10 MiB") != null);
     try std.testing.expect(std.mem.find(u8, out, "start_line 54877") != null);
