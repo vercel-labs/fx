@@ -1931,6 +1931,12 @@
       "module": "fx",
       "test": "ignore_parse parses and matches without crashing or hanging on fuzzed bytes",
       "iterations": 200000
+    },
+    {
+      "name": "mcp_discovery_url",
+      "module": "fx",
+      "test": "mcp_discovery_url: refusal enforces canonical host and IP rules on fuzzed URLs",
+      "iterations": 400000
     }
   ]
 }

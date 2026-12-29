@@ -1,5 +1,6 @@
 const std = @import("std");
 const fmt_rt = @import("../../core/shared/fmt_rt.zig");
+const mcp = @import("../../mcp/mcp.zig");
 
 const Allocator = std.mem.Allocator;
 const IpAddress = std.Io.net.IpAddress;
@@ -160,12 +161,7 @@ fn readError(reason: url_reader.Unreadable) Error {
     };
 }
 
-pub fn isPublicAddress(address: IpAddress) bool {
-    return switch (address) {
-        .ip4 => |ip4| isPublicIpv4(ip4.bytes),
-        .ip6 => |ip6| isPublicIpv6(ip6.bytes),
-    };
-}
+pub const isPublicAddress = mcp.auth.discovery.isPublicAddress;
 
 pub fn redirectTarget(alloc: Allocator, current: ValidatedUrl, location: []const u8) Error!RedirectDecision {
     if (location.len == 0) return error.MalformedLocation;
@@ -476,67 +472,6 @@ fn sameHostOrOptionalWww(a: []const u8, b: []const u8) bool {
 fn stripOneWww(host: []const u8) []const u8 {
     if (std.mem.startsWith(u8, host, "www.") and host.len > "www.".len) return host["www.".len..];
     return host;
-}
-
-fn isPublicIpv4(bytes: [4]u8) bool {
-    const ranges = [_]struct {
-        prefix: [4]u8,
-        bits: u6,
-    }{
-        .{ .prefix = .{ 0, 0, 0, 0 }, .bits = 8 },
-        .{ .prefix = .{ 10, 0, 0, 0 }, .bits = 8 },
-        .{ .prefix = .{ 100, 64, 0, 0 }, .bits = 10 },
-        .{ .prefix = .{ 127, 0, 0, 0 }, .bits = 8 },
-        .{ .prefix = .{ 169, 254, 0, 0 }, .bits = 16 },
-        .{ .prefix = .{ 172, 16, 0, 0 }, .bits = 12 },
-        .{ .prefix = .{ 192, 0, 0, 0 }, .bits = 24 },
-        .{ .prefix = .{ 192, 0, 2, 0 }, .bits = 24 },
-        .{ .prefix = .{ 192, 88, 99, 0 }, .bits = 24 },
-        .{ .prefix = .{ 192, 168, 0, 0 }, .bits = 16 },
-        .{ .prefix = .{ 198, 18, 0, 0 }, .bits = 15 },
-        .{ .prefix = .{ 198, 51, 100, 0 }, .bits = 24 },
-        .{ .prefix = .{ 203, 0, 113, 0 }, .bits = 24 },
-        .{ .prefix = .{ 224, 0, 0, 0 }, .bits = 4 },
-        .{ .prefix = .{ 240, 0, 0, 0 }, .bits = 4 },
-    };
-    for (ranges) |range| {
-        if (ipv4InCidr(bytes, range.prefix, range.bits)) return false;
-    }
-    return true;
-}
-
-fn ipv4InCidr(bytes: [4]u8, prefix: [4]u8, bits: u6) bool {
-    const value = std.mem.readInt(u32, &bytes, .big);
-    const prefix_value = std.mem.readInt(u32, &prefix, .big);
-    const mask: u32 = if (bits == 0) 0 else blk: {
-        const shift: u8 = @intCast(32 - bits);
-        break :blk std.math.shl(u32, std.math.maxInt(u32), shift);
-    };
-    return (value & mask) == (prefix_value & mask);
-}
-
-/// The RFC 6052 well-known NAT64 prefix, 64:ff9b::/96.
-const nat64_well_known_prefix = [12]u8{ 0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0 };
-
-fn isPublicIpv6(bytes: [16]u8) bool {
-    // DNS64 puts a host's IPv4 address in the last 32 bits of the well-known
-    // prefix, and a NAT64 gateway forwards the packet there, so the IPv4 rule
-    // decides. The local-use prefix 64:ff9b:1::/48 stays non-public: the
-    // network chooses where it translates (`tests/tla/web/FetchAdmission.tla`
-    // NoUnsafeDial, PublicHostAdmitted).
-    if (std.mem.eql(u8, bytes[0..12], &nat64_well_known_prefix)) return isPublicIpv4(bytes[12..16].*);
-
-    const in_ipv6_global_unicast = (bytes[0] & 0xe0) == 0x20;
-    if (std.Io.net.Ip4Address.fromIp6(.{ .bytes = bytes, .port = 0 })) |ip4| {
-        return isPublicIpv4(ip4.bytes) and in_ipv6_global_unicast;
-    }
-
-    if (!in_ipv6_global_unicast) return false;
-    if (bytes[0] == 0x20 and bytes[1] == 0x01 and (bytes[2] & 0xfe) == 0x00) return false;
-    if (bytes[0] == 0x20 and bytes[1] == 0x01 and bytes[2] == 0x0d and bytes[3] == 0xb8) return false;
-    if (bytes[0] == 0x20 and bytes[1] == 0x02) return false;
-    if (bytes[0] == 0x3f and (bytes[1] & 0xf0) == 0xf0) return false;
-    return true;
 }
 
 test "web_fetch rejects non http schemes credentials single label hosts and overlong urls before services" {

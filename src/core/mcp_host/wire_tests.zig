@@ -8,6 +8,7 @@ const mcp = @import("../../mcp/mcp.zig");
 const wire = mcp.wire;
 const core_mrtr = @import("../mcp/mrtr.zig");
 const url_authority = @import("../shared/url_authority.zig");
+const url_policy = @import("../../tools/web/url_policy.zig");
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
@@ -1406,5 +1407,144 @@ fn expectSameText(x: ?[]const u8, y: ?[]const u8, bound: usize) !void {
     if (x) |text| {
         try testing.expectEqualStrings(y.?, text);
         try testing.expect(text.len <= bound);
+    }
+}
+
+const discovery_url_buf_bytes = 512;
+const discovery_remote = "https://mcp.example.com/mcp";
+const discovery_blocked_names = [_][]const u8{
+    "localhost",    "metadata",                "metadata.goog",           "local",
+    "localdomain",  "internal",                "broadcasthost",           "ip6-localhost",
+    "ip6-loopback", "localhost4.localdomain4", "localhost6.localdomain6", "home.arpa",
+    "localhost4",   "localhost6",
+};
+const discovery_blocked_suffixes = [_][]const u8{ ".localhost", ".local", ".localdomain", ".internal", ".home.arpa" };
+const discovery_hosts = [_][]const u8{
+    "localhost",   "127.0.0.1",         "10.0.0.1",         "127.1",            "0x7f000001",       "0177.0.0.1",
+    "0",           "0x",                "192.0.2.1",        "93.184.216.34",    "metadata",         "metadata.goog",
+    "0x.org",      "a",                 "home.arpa",        "2026.example.com", "auth.example.com", "%6cocalhost",
+    "127.0.0.%31", "[64:ff9b::7f00:1]", "[::ffff:8.8.8.8]", "[2001:db8::1]",
+};
+const discovery_ends = [_][]const u8{ "", ".", "..", ".local", ".internal", ".localhost", ".home.arpa", ".example" };
+
+fn checkDiscoveryUrlLaws(url: []const u8) !void {
+    const discovery = mcp.auth.discovery;
+    const ref = discovery.refusal(url, discovery_remote);
+    try testing.expectEqual(ref, discovery.refusal(url, discovery_remote));
+    try testing.expectEqual(ref == null, discovery.fetchable(url, discovery_remote));
+    if (url_policy.normalize(testing.allocator, url)) |norm| {
+        var owned = norm;
+        owned.deinit(testing.allocator);
+    } else |err| switch (err) {
+        error.NonPublicAddress, error.PercentEncodedHost, error.ScopeIdRejected, error.UnicodeHost => {
+            try testing.expect(ref != null);
+        },
+        else => {},
+    }
+    if (ref != null) return;
+    const u = discovery.parseUrl(url) orelse return error.TestExpectedEqual;
+    try testing.expect(std.ascii.eqlIgnoreCase(u.scheme, "https") and u.host.len > 0);
+    for (u.host) |c| try testing.expect(c > ' ' and c < 0x7f and c != '%' and c != '@');
+    if (u.origin[u.scheme.len + 3] == '[') {
+        return testing.expect(url_policy.isPublicAddress(.{ .ip6 = try std.Io.net.Ip6Address.parse(u.host, 0) }));
+    }
+    try std.Io.net.HostName.validate(u.host);
+    const has_dot = u.host[u.host.len - 1] == '.';
+    const trimmed = if (has_dot) u.host[0 .. u.host.len - 1] else u.host;
+    if (std.Io.net.Ip4Address.parse(trimmed, 0)) |ip4| {
+        return testing.expect(!has_dot and url_policy.isPublicAddress(.{ .ip4 = ip4 }));
+    } else |_| {}
+    const tail = if (std.mem.findScalarLast(u8, trimmed, '.')) |dot| trimmed[dot + 1 ..] else trimmed;
+    const digits = tail.len > 0 and for (tail) |c| {
+        if (!std.ascii.isDigit(c)) break false;
+    } else true;
+    const hex = std.ascii.startsWithIgnoreCase(tail, "0x") and for (tail[2..]) |c| {
+        if (!std.ascii.isHex(c)) break false;
+    } else true;
+    try testing.expect(!digits and !hex);
+    for (discovery_blocked_names) |n| try testing.expect(!std.ascii.eqlIgnoreCase(trimmed, n));
+    for (discovery_blocked_suffixes) |s| try testing.expect(!std.ascii.endsWithIgnoreCase(trimmed, s));
+}
+
+fn checkDiscoveryIpParity(text: []const u8, expected: bool) !void {
+    const ok = url_policy.isPublicAddress(try std.Io.net.IpAddress.parse(text, 0));
+    try testing.expectEqual(expected, ok);
+    var buf: [96]u8 = undefined;
+    const l, const r = if (std.mem.findScalar(u8, text, ':') != null) .{ "[", "]" } else .{ "", "" };
+    const url = try std.mem.print(&buf, "https://{s}{s}{s}/x", .{ l, text, r });
+    try testing.expectEqual(ok, mcp.auth.discovery.fetchable(url, discovery_remote));
+}
+
+test "discovery IP check matches policy and RFC boundaries" {
+    const pub_ips = [_][]const u8{
+        "1.0.0.0",    "11.0.0.0",      "100.128.0.0",  "172.32.0.0",       "192.0.1.0",
+        "198.20.0.0", "93.184.216.34", "2000::1",      "2001:200::1",      "2001:db9::1",
+        "2003::1",    "2606:4700::1",  "3fef:ffff::1", "64:ff9b::8.8.8.8",
+    };
+    const priv_ips = [_][]const u8{
+        "0.255.255.255", "10.0.0.0",           "10.255.255.255", "100.64.0.0",     "100.127.255.255",
+        "127.0.0.1",     "169.254.0.1",        "172.16.0.0",     "172.31.255.255", "192.0.0.1",
+        "192.0.2.1",     "192.88.99.1",        "192.168.0.1",    "198.18.0.1",     "198.19.255.255",
+        "198.51.100.1",  "203.0.113.1",        "224.0.0.1",      "240.0.0.1",      "255.255.255.255",
+        "100::1",        "::",                 "::1",            "::ffff:8.8.8.8", "::ffff:7f00:1",
+        "64:ff9b:1::1",  "64:ff9b::127.0.0.1", "1fff:ffff::1",   "2001::1",        "2001:1ff::1",
+        "2001:db8::1",   "2002::1",            "3ff0::1",        "3fff::1",        "4000::1",
+        "fc00::1",       "fe80::1",            "ff00::1",
+    };
+    for (pub_ips) |ip| try checkDiscoveryIpParity(ip, true);
+    for (priv_ips) |ip| try checkDiscoveryIpParity(ip, false);
+}
+
+fn fuzzDiscoveryUrl(_: void, smith: *testing.Smith) !void {
+    var buf: [discovery_url_buf_bytes]u8 = undefined;
+    const given = buf[0..smith.sliceWeightedBytes(&buf, &.{
+        .rangeAtMost(u8, 0x21, 0x7e, 8), .rangeAtMost(u8, 0x00, 0xff, 1), .value(u8, '%', 4),
+        .value(u8, '.', 4),              .value(u8, ':', 4),              .value(u8, '[', 2),
+        .value(u8, ']', 2),
+    })];
+    if (given.len > 0) return checkDiscoveryUrlLaws(given);
+    const ports = [_][]const u8{ "", ":443", ":8443", ":80" };
+    var built: [128]u8 = undefined;
+    const url = try std.mem.print(&built, "{s}://{s}{s}{s}/t", .{
+        url_schemes[smith.index(url_schemes.len)],       discovery_hosts[smith.index(discovery_hosts.len)],
+        discovery_ends[smith.index(discovery_ends.len)], ports[smith.index(ports.len)],
+    });
+    return checkDiscoveryUrlLaws(url);
+}
+
+test "mcp_discovery_url: refusal enforces canonical host and IP rules on fuzzed URLs" {
+    const fuzz_seed = @import("fuzz_seed");
+    const seeds = fuzz_seed.slices(.{
+        "https://%6cocalhost/x",      "https://127.1/x",             "https://localhost./x",
+        "https://192.0.2.1/x",        "https://0x7f000001/x",        "https://0177.0.0.1/x",
+        "https://0/x",                "https://[64:ff9b::7f00:1]/x", "https://[::ffff:8.8.8.8]/x",
+        "https://[2001:db8::1]/x",    "https://a.internal/x",        "https://169.254.169.25%34/x",
+        "https://auth.example.com/x", "https://0x.org/x",
+    });
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzDiscoveryUrl, &seeds);
+    try testing.fuzz({}, fuzzDiscoveryUrl, .{ .corpus = &(seeds ++ @import("fuzz_corpus").mcp_discovery_url.*) });
+}
+
+test "saved mcp_discovery_url corpus inputs fit the slice buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_discovery_url, discovery_url_buf_bytes);
+}
+
+test "seeded randomized discovery URLs preserve host and IP rules" {
+    var prng = std.Random.DefaultPrng.init(0x2468ace1);
+    const rng = prng.random();
+    var buf: [96]u8 = undefined;
+    for (0..2000) |_| {
+        const base = discovery_hosts[rng.uintLessThan(usize, discovery_hosts.len)];
+        const tail = discovery_ends[rng.uintLessThan(usize, discovery_ends.len)];
+        var mut: [96]u8 = undefined;
+        var len: usize = 0;
+        const pct = if (rng.boolean()) rng.uintLessThan(usize, base.len) else base.len;
+        for (base, 0..) |c, i| {
+            if (i == pct) len += (try std.mem.print(mut[len..], "%{x:0>2}", .{c})).len else {
+                mut[len] = if (rng.boolean()) std.ascii.toUpper(c) else c;
+                len += 1;
+            }
+        }
+        try checkDiscoveryUrlLaws(try std.mem.print(&buf, "https://{s}{s}/t", .{ mut[0..len], tail }));
     }
 }
