@@ -974,10 +974,12 @@ test "bg_compaction: S1 exact lifecycle order from bg_snapshot to splice and nex
         .bg_splice,
     });
 
-    // Next send (Turn 2 main request) must use the spliced summary.
+    // Next send (Turn 2 main request) must use the spliced summary and retain Turn 1's post-snapshot turn.
     const last_idx = gateway.request_bodies.items.len - 1;
     try test_support.expectBodyContains(&gateway, last_idx, "compacted_conversation");
     try test_support.expectBodyNotContains(&gateway, last_idx, "OLDER_HISTORY_SENTINEL");
+    try test_support.expectBodyContains(&gateway, last_idx, "turn one");
+    try test_support.expectBodyContains(&gateway, last_idx, "Turn 1 reply");
     try std.testing.expectEqualStrings("Turn 2 reply", spy.hooks.finish_assistant_text.?);
 }
 
@@ -1126,7 +1128,10 @@ fn expectDiscardOnMutation(alloc: Allocator, mutation: ValidationMutation) !void
     defer history.deinit();
 
     // For `image_choice`, seed a tiny placeholder image attachment in history so
-    // flipping `vision_fallback` alters `image_route.Decision`.
+    // flipping `image_input_support` from `.unknown` to `.non_native` with
+    // `vision_fallback = false` changes only `image_route.Decision.earlier_images`
+    // (`.withheld_unknown` -> `.withheld_dead_end`), leaving `vision_mode` and
+    // `fixed_body_opt` unchanged.
     if (mutation == .image_choice) {
         const png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
         const png_len = try std.base64.standard.Decoder.calcSizeForSlice(png_b64);
@@ -1165,7 +1170,8 @@ fn expectDiscardOnMutation(alloc: Allocator, mutation: ValidationMutation) !void
     gate.attach(&gateway);
 
     var soft = makeSoftCaps(payload_bytes)[0].capabilities;
-    if (mutation == .image_choice) soft.image_input_support = .non_native;
+    if (mutation == .vision_mode) soft.image_input_support = .non_native;
+    if (mutation == .image_choice) soft.image_input_support = .unknown;
     var overrides = [_]ModelCapabilityOverride{
         .{ .model = default_model, .capabilities = soft },
         .{ .model = alt_model, .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 16_000 } },
@@ -1175,12 +1181,13 @@ fn expectDiscardOnMutation(alloc: Allocator, mutation: ValidationMutation) !void
     spy.hooks.available_capability_overrides = &overrides;
     spy.hooks.capability_overrides = &overrides;
     const vision_test_tools = test_support.test_tools ++ test_support.vision_agent_test_tools;
-    if (mutation == .image_choice) spy.hooks.tool_registry = .{ .tools = &vision_test_tools };
+    if (mutation == .vision_mode) spy.hooks.tool_registry = .{ .tools = &vision_test_tools };
 
     var fixture = PromptFixture{ .workspace_root = trace.root };
     var config = fixture.config();
     config.session_child_capability = &cap;
     config.gateway_retry_count = 1;
+    if (mutation == .image_choice) config.provider_capabilities.vision_fallback = false;
 
     var session_rt = session_runtime.SessionRuntime.init(64);
     defer session_rt.deinit(alloc);
@@ -1207,7 +1214,9 @@ fn expectDiscardOnMutation(alloc: Allocator, mutation: ValidationMutation) !void
     job2.prompt = @constCast("turn two");
     var huge_caps = soft;
     huge_caps.context_window = 1_000_000;
-    huge_caps.max_output_tokens = 16_000;
+    // Keep `max_output_tokens` equal to `soft` so `fixed_body_opt` stays
+    // identical across Turn 1 and Turn 2 and does not mask the mutation.
+    huge_caps.max_output_tokens = soft.max_output_tokens;
 
     switch (mutation) {
         .model_change => job2.model = @constCast(alt_model),
@@ -1236,11 +1245,11 @@ fn expectDiscardOnMutation(alloc: Allocator, mutation: ValidationMutation) !void
             overrides[0].capabilities = huge_caps;
         },
         .vision_mode => {
-            huge_caps.supports_vision = true;
+            config.provider_capabilities.vision_fallback = false;
             overrides[0].capabilities = huge_caps;
         },
         .image_choice => {
-            config.provider_capabilities.vision_fallback = false;
+            huge_caps.image_input_support = .non_native;
             overrides[0].capabilities = huge_caps;
         },
         .respond_style_short => {
