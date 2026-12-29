@@ -37,9 +37,6 @@ const writeJsonStr = jsonrpc.writeJsonStr;
 /// building it stays a small share of a load.
 const page_updates: usize = 256;
 
-/// The longest cursor fx sends: the client keeps it and sends it back.
-const max_cursor_bytes = 1024;
-
 /// The updates a part of the history replays to, in order, each kept as the
 /// params of its `session/update`. Owns its copies.
 pub const Updates = struct {
@@ -87,7 +84,7 @@ pub const Updates = struct {
 /// Where a page starts and how much of what follows the start lies above
 /// the newer page: `part` updates of the replay from `start`, read up to the
 /// load's newest line, `end`. A null start is the log's start.
-pub const Cursor = struct {
+const Cursor = struct {
     start: ?LogCursor,
     part: u64,
     end: LogCursor,
@@ -647,7 +644,7 @@ fn writeChat(store: *session_adapter.Store, a: Allocator, workspace: []const u8,
             } }, language),
             4 => {
                 // The window closed: replay holds the turn until the next one shows it isn't continued.
-                try s.appendProgress(user, .{ .tool_steps = try a.dupe(types.ToolExecutionStep, &.{try shellStep(a, shells)}) }, .{});
+                try s.appendProgressForTest(user, .{ .tool_steps = try a.dupe(types.ToolExecutionStep, &.{try shellStep(a, shells)}) }, .{});
                 shells += 1;
                 s.close();
                 s = try Session.resumeSession(testing.allocator, store, .{ .id = id }, workspace, .acp);
@@ -656,13 +653,13 @@ fn writeChat(store: *session_adapter.Store, a: Allocator, workspace: []const u8,
                 const first = try a.dupe(types.ToolExecutionStep, &.{try shellStep(a, shells)});
                 const both = try a.dupe(types.ToolExecutionStep, &.{ first[0], try shellStep(a, shells + 1) });
                 shells += 2;
-                try s.appendProgress(user, .{ .tool_steps = first }, .{});
+                try s.appendProgressForTest(user, .{ .tool_steps = first }, .{});
                 _ = try s.markYielded();
                 s.close();
                 s = try Session.resumeSession(testing.allocator, store, .{ .id = id }, workspace, .acp);
                 const base: types.ExecutionMemory = .{ .tool_steps = first };
                 s.setContinuesYielded(&base, 0);
-                try s.appendProgress(user, .{ .tool_steps = both }, .{});
+                try s.appendProgressForTest(user, .{ .tool_steps = both }, .{});
                 try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("continued"), .execution = .{ .tool_steps = both } } }, language);
             },
             else => try s.commitCompaction(.{ .summary = try a.print("summary {d}", .{index}), .removed_turn_count = 1, .compaction_count = 1 }, false, null),
@@ -779,7 +776,7 @@ fn pageToTop(state: *server.ServerState, a: Allocator, dir: std.Io.Dir, limit: u
     while (cursor) |above| : (number += 1) {
         var cursor_text: std.Io.Writer.Allocating = .init(a);
         try above.write(&cursor_text.writer);
-        try testing.expect(cursor_text.writer.buffered().len <= max_cursor_bytes);
+        try testing.expect(cursor_text.writer.buffered().len <= 1024);
         var msg = jsonrpc.Message{
             .id = .{ .integer = @intCast(10 + number) },
             .method = "_fx/session/history",
@@ -903,9 +900,7 @@ test "history pages joined from the top are a whole load's updates, at every pag
 /// moves: the loaded session keeps a pointer to its store.
 const LoadedChat = struct {
     state: *server.ServerState,
-    whole: []const []const u8,
     id: []const u8,
-    home: []const u8,
 };
 
 fn loadChat(tmp: *testing.TmpDir, a: Allocator, first: std.Io.File, seed: u64, count: usize) !LoadedChat {
@@ -935,9 +930,8 @@ fn loadChat(tmp: *testing.TmpDir, a: Allocator, first: std.Io.File, seed: u64, c
         }
     };
     var load: Load = .{ .msg = &load_msg };
-    const whole_bytes = try capture(state, a, tmp.dir, "whole.jsonl", &load);
-    const whole = try normalized(a, try capturedUpdates(a, whole_bytes, &.{ "session_info_update", "available_commands_update" }));
-    return .{ .state = state, .whole = whole, .id = id, .home = home };
+    _ = try capture(state, a, tmp.dir, "whole.jsonl", &load);
+    return .{ .state = state, .id = id };
 }
 
 test "a history cursor keeps naming the same page while the chat grows" {
@@ -1282,7 +1276,7 @@ test "a page cut from a stopped turn stays as the load saw it when a later turn 
         defer s.close();
         try s.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("first") }, .assistant = @constCast("hello") } }, language);
         // The window closes while the turn runs: the log ends with it stopped.
-        try s.appendProgress(user, .{ .tool_steps = steps }, .{});
+        try s.appendProgressWithRecord(user, .{ .tool_steps = steps }, null, .{}, .keep);
         break :blk try a.dupe(u8, s.id());
     };
     var load_msg = jsonrpc.Message{
@@ -1302,7 +1296,7 @@ test "a page cut from a stopped turn stays as the load saw it when a later turn 
     const more = try a.dupe(types.ToolExecutionStep, &.{ steps[0], steps[1], try shellStep(a, 2) });
     const base: types.ExecutionMemory = .{ .tool_steps = steps };
     v2.setContinuesYielded(&base, 0);
-    try v2.appendProgress(user, .{ .tool_steps = more }, .{});
+    try v2.appendProgressWithRecord(user, .{ .tool_steps = more }, null, .{}, .keep);
     try v2.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = more } } }, language);
     const after = try normalizedText(a, (try olderPage(ctx, a, above)).updates);
     try testing.expectEqual(before.len, after.len);
@@ -1377,7 +1371,7 @@ fn fuzzHistoryRequest(_: void, smith: *std.testing.Smith) !void {
     // A cursor fx reads writes back, within its bound, to one it reads the same.
     var out: std.Io.Writer.Allocating = .init(a);
     try request.cursor.write(&out.writer);
-    try testing.expect(out.written().len <= max_cursor_bytes);
+    try testing.expect(out.written().len <= 1024);
     const again = (try parseHistoryRequest(a, try a.print("{{\"sessionId\":\"s\",\"cursor\":{s}}}", .{out.written()}))) orelse return error.TestUnexpectedResult;
     try testing.expectEqualDeep(request.cursor, again.cursor);
 }

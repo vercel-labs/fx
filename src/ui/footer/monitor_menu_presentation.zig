@@ -42,12 +42,8 @@ pub const Projection = struct {
 };
 
 const DetailViewport = struct {
-    total_lines: usize = 0,
-    visible_lines: usize = 0,
     max_scroll: usize = 0,
     scroll: usize = 0,
-    action_line_start: ?usize = null,
-    selected_action_line: ?usize = null,
     selected_action_visible: bool = false,
     feedback_first_line: ?usize = null,
 };
@@ -302,10 +298,8 @@ fn escapeStartBefore(text: []const u8, cut: usize) usize {
 }
 
 const DetailLayout = struct {
-    row_count: u16 = 0,
     header: u16 = 0,
     visible_body: usize = 0,
-    spacer: bool = false,
     pin_feedback: bool = false,
     feedback_slot: usize = 0,
     action_slot: usize = 0,
@@ -364,10 +358,8 @@ fn layoutDetail(built: *const BuiltDetail, row: *const menu.Row, selected_action
     const selected_action_visible = action_slot > 0 and menu.actionIndex(row.*, selected_action) != null;
 
     return .{
-        .row_count = row_count,
         .header = header,
         .visible_body = visible_body,
-        .spacer = spacer,
         .pin_feedback = pin_feedback,
         .feedback_slot = feedback_slot,
         .action_slot = action_slot,
@@ -387,12 +379,8 @@ pub fn inspectDetailViewport(alloc: Allocator, p: Projection, width: u16, row_bu
     const built = try buildDetail(arena_state.allocator(), &p, &r, width);
     const lay = layoutDetail(&built, &r, p.state.selected_action, p.state.detail_scroll, row_budget);
     return .{
-        .total_lines = lay.scrollable_total,
-        .visible_lines = lay.visible_body,
         .max_scroll = lay.max_scroll,
         .scroll = lay.scroll,
-        .action_line_start = if (lay.action_slot > 0) lay.scrollable_total else null,
-        .selected_action_line = if (lay.selected_action_visible) lay.scrollable_total else null,
         .selected_action_visible = lay.selected_action_visible,
         .feedback_first_line = if (built.feedback_lines.len > 0)
             (if (lay.pin_feedback) lay.scrollable_total else @as(usize, 0))
@@ -722,21 +710,6 @@ pub fn hintVariants(p: Projection) []const []const u8 {
     };
 }
 
-fn plainRowText(alloc: Allocator, ansi: []const u8) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(alloc);
-    var i: usize = 0;
-    while (i < ansi.len) {
-        if (ansi[i] == 0x1b) {
-            i = display_width.ansiSequenceEnd(ansi, i);
-            continue;
-        }
-        try out.append(alloc, ansi[i]);
-        i += 1;
-    }
-    return out.toOwnedSlice(alloc);
-}
-
 fn renderToVtText(alloc: Allocator, p: Projection, width: u16, row_budget: u16) ![]u8 {
     const count = try menuRowCount(alloc, p, width, row_budget);
     const rows = try composeRows(alloc, p, width, count);
@@ -796,13 +769,13 @@ test "list rows fit 100 and 40 columns, collapse whitespace, handle unicode, and
         }
         for (rows) |r| {
             try std.testing.expect(display_width.visibleWidthIgnoringAnsi(r.items) < width);
-            const plain = try plainRowText(alloc, r.items);
+            const plain = try display_width.stripAnsiForTest(alloc, r.items);
             defer alloc.free(plain);
             try std.testing.expect(std.mem.findScalar(u8, plain, '\n') == null);
             try std.testing.expect(std.mem.findScalar(u8, plain, '\t') == null);
             try std.testing.expect(std.mem.findScalar(u8, plain, 0x1b) == null);
         }
-        const first_item = try plainRowText(alloc, rows[2].items);
+        const first_item = try display_width.stripAnsiForTest(alloc, rows[2].items);
         defer alloc.free(first_item);
         try std.testing.expect(std.mem.find(u8, first_item, "mon-1") != null);
         try std.testing.expect(std.mem.find(u8, first_item, "\\x1b") != null or width == 40);
@@ -824,7 +797,7 @@ test "empty state and detail view render inside the menu within terminal width" 
         for (empty_rows) |*r| r.deinit(alloc);
         alloc.free(empty_rows);
     }
-    const empty_msg = try plainRowText(alloc, empty_rows[2].items);
+    const empty_msg = try display_width.stripAnsiForTest(alloc, empty_rows[2].items);
     defer alloc.free(empty_msg);
     try std.testing.expect(std.mem.find(u8, empty_msg, "No monitors are running") != null);
 
@@ -880,7 +853,7 @@ test "a 200-char label ends with an ellipsis at 120 and 40 columns" {
             for (rows) |*r| r.deinit(alloc);
             alloc.free(rows);
         }
-        const plain = try plainRowText(alloc, rows[2].items);
+        const plain = try display_width.stripAnsiForTest(alloc, rows[2].items);
         defer alloc.free(plain);
         try std.testing.expect(display_width.visibleWidthIgnoringAnsi(rows[2].items) < width);
         try std.testing.expect(std.mem.find(u8, plain, "aaa…  ") != null);

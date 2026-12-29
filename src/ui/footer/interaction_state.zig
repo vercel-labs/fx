@@ -157,7 +157,7 @@ test "approval prompt enters amendment with tab and submits selected decision" {
 
     try std.testing.expect(try prompt.syncRequest(std.testing.allocator, .{ .label = "shell.run npm run dev" }));
     try std.testing.expect(prompt.isActive());
-    try std.testing.expect(prompt.can_amend_selected_choice());
+    try std.testing.expect(prompt.projection().?.can_amend_selected_choice());
 
     try std.testing.expectEqual(
         approval_decision.Event.redraw,
@@ -206,7 +206,7 @@ test "approval amendment bounded typing rejects without changing its draft" {
         try prompt.decision.insertAmendmentSlice(std.testing.allocator, "é", 2),
     );
     try std.testing.expectEqualStrings("a", prompt.decision.selectedDraft());
-    try std.testing.expectEqual(@as(usize, 1), prompt.draftCursorForChoice(0));
+    try std.testing.expectEqual(@as(usize, 1), prompt.decision.draftCursorForChoice(0));
     try std.testing.expectEqual(@as(u8, 0), prompt.decision.choice_index);
 }
 
@@ -227,8 +227,8 @@ test "approval prompt preserves amendment drafts while moving choices" {
         null,
     );
     try std.testing.expect(!prompt.isAmending());
-    try std.testing.expect(!prompt.can_amend_selected_choice());
-    try std.testing.expectEqualStrings("yes", prompt.draftForChoice(0));
+    try std.testing.expect(!prompt.projection().?.can_amend_selected_choice());
+    try std.testing.expectEqualStrings("yes", prompt.decision.draftForChoice(0));
 
     _ = try prompt.decision.apply(
         std.testing.allocator,
@@ -237,7 +237,7 @@ test "approval prompt preserves amendment drafts while moving choices" {
         null,
     );
     try std.testing.expectEqual(@as(u8, 2), prompt.decision.choice_index);
-    try std.testing.expect(prompt.can_amend_selected_choice());
+    try std.testing.expect(prompt.projection().?.can_amend_selected_choice());
     _ = try applyApprovalByteForTest(&prompt, std.testing.allocator, '\t', null);
     _ = try applyApprovalByteForTest(&prompt, std.testing.allocator, 'n', null);
     _ = try applyApprovalByteForTest(&prompt, std.testing.allocator, 'o', null);
@@ -262,7 +262,7 @@ test "non-amendable approval keeps tab choice navigation" {
         .amendment_allowed = false,
     }));
     for ([_]u8{ 1, 2, 0 }) |expected_choice| {
-        try std.testing.expect(!prompt.can_amend_selected_choice());
+        try std.testing.expect(!prompt.projection().?.can_amend_selected_choice());
         try std.testing.expectEqual(
             approval_decision.Event.redraw,
             try applyApprovalByteForTest(&prompt, std.testing.allocator, '\t', null),
@@ -353,20 +353,19 @@ test "approval prompt treats Ctrl+C as deny without exiting" {
 }
 
 test "kitty-protocol Ctrl+C decodes to byte 3" {
-    const input_runtime = @import("../input/runtime.zig");
-    var stage: u8 = 1;
-    var param: u16 = 0;
-    var param2: u16 = 0;
+    var runtime: ui_input.Runtime = .{};
+    const context: input_action.TerminalDecodeContext = .{ .now_ms = 100, .paste_active = false, .cancel_pending = false };
 
-    try std.testing.expectEqual(@as(?input_action.Action, null), input_runtime.consumeInputEscapeByte(&stage, &param, &param2, '['));
-    try std.testing.expectEqual(@as(?input_action.Action, null), input_runtime.consumeInputEscapeByte(&stage, &param, &param2, '9'));
-    try std.testing.expectEqual(@as(?input_action.Action, null), input_runtime.consumeInputEscapeByte(&stage, &param, &param2, '9'));
-    try std.testing.expectEqual(@as(?input_action.Action, null), input_runtime.consumeInputEscapeByte(&stage, &param, &param2, ';'));
-    try std.testing.expectEqual(@as(?input_action.Action, null), input_runtime.consumeInputEscapeByte(&stage, &param, &param2, '5'));
+    for ("\x1b[99;5") |byte| {
+        try std.testing.expect(runtime.decodeTerminalByte(byte, context).event == null);
+    }
 
-    const action = input_runtime.consumeInputEscapeByte(&stage, &param, &param2, 'u');
-    switch (action.?) {
-        .remapped_byte => |b| try std.testing.expectEqual(@as(u8, 3), b),
+    const event = runtime.decodeTerminalByte('u', context).event.?;
+    switch (event) {
+        .action => |decoded| switch (decoded.action) {
+            .remapped_byte => |b| try std.testing.expectEqual(@as(u8, 3), b),
+            else => return error.TestExpectedRemappedByte,
+        },
         else => return error.TestExpectedRemappedByte,
     }
 }

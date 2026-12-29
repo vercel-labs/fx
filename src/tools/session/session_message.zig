@@ -126,10 +126,6 @@ pub fn readsOnly(erased: tool_dispatch.ToolInput) bool {
     return erased.as(Input).action != .send;
 }
 
-pub fn isIrreversible(erased: tool_dispatch.ToolInput) bool {
-    return erased.as(Input).action == .send;
-}
-
 pub fn presentation(args: std.json.ObjectMap) ?tool_dispatch.CallPresentation {
     const raw = tool_args.optionalStringArg(args, "action") orelse return null;
     const action = std.meta.stringToEnum(Action, raw) orelse return null;

@@ -12,20 +12,14 @@ const doctor_areas = @import("../core/cli/doctor_areas.zig");
 // intercom stays std-only for standalone lab drivers.
 const intercom_supported = builtin.target.os.tag == .linux or builtin.target.os.tag == .macos;
 
-const Allocator = std.mem.Allocator;
-
-pub const TopLevelKind = command_specs.TopLevelKind;
-pub const TopLevelSpec = command_specs.TopLevelSpec;
-pub const TopLevelHelpGroup = command_specs.TopLevelHelpGroup;
-pub const TopLevelFlag = command_specs.TopLevelFlag;
-pub const TopLevelExample = command_specs.TopLevelExample;
-pub const TopLevelResource = command_specs.TopLevelResource;
-pub const TopLevelRegistry = command_specs.TopLevelRegistry;
-pub const HelpStyle = command_specs.HelpStyle;
-pub const SlashKind = command_specs.SlashKind;
-pub const SlashPresentationCategory = command_specs.SlashPresentationCategory;
-pub const SlashSpec = command_specs.SlashSpec;
-pub const SlashRegistry = command_specs.SlashRegistry;
+const TopLevelSpec = command_specs.TopLevelSpec;
+const TopLevelHelpGroup = command_specs.TopLevelHelpGroup;
+const TopLevelFlag = command_specs.TopLevelFlag;
+const TopLevelExample = command_specs.TopLevelExample;
+const TopLevelResource = command_specs.TopLevelResource;
+const TopLevelRegistry = command_specs.TopLevelRegistry;
+const SlashSpec = command_specs.SlashSpec;
+const SlashRegistry = command_specs.SlashRegistry;
 
 const json_option = command_specs.OptionDoc{ .flag = "--json", .description = "Emit machine-readable JSON instead of text" };
 
@@ -705,7 +699,6 @@ const top_level_specs_src = [_]TopLevelSpec{
     command_specs.slack_install_spec,
 };
 
-pub const top_level_help_default_width = command_specs.top_level_help_default_width;
 pub const top_level_help_fast_buffer_bytes: usize = 32 * 1024;
 
 const top_level_help_groups_src = [_]TopLevelHelpGroup{
@@ -961,12 +954,10 @@ const top_level_packed = command_specs.packCatalog(.{
     .workspace = &workspace_option_docs,
     .config_parse = &config_parse_option_docs,
     .session = &session_option_docs,
-    .session_fork = &session_fork_option_docs,
     .session_send = if (experiment_build.native and intercom_supported) &session_send_option_docs else &.{},
     .acp = &acp_option_docs,
     .pr = &pr_option_docs,
     .replay = &replay_option_docs,
-    .hook = if (experiment_build.included) &hook_option_docs else &.{},
     .hook_parse = if (experiment_build.included) &hook_parse_option_docs else &.{},
     .mcp_scope = &mcp_scope_option_docs,
     .mcp_add = &mcp_add_option_docs,
@@ -1022,34 +1013,10 @@ pub fn topLevelRegistry() TopLevelRegistry {
     return registry;
 }
 
-pub fn matchesTopLevel(token: []const u8, kind: TopLevelKind) bool {
-    return command_specs.matchesTopLevel(top_level_registry, token, kind);
-}
-
-pub fn renderTopLevelHelp(alloc: Allocator, columns: usize, version: []const u8) ![]u8 {
-    return command_specs.renderTopLevelHelp(alloc, top_level_registry, columns, version);
-}
-
-pub fn renderTopLevelHelpWithStyle(alloc: Allocator, columns: usize, version: []const u8, style: HelpStyle) ![]u8 {
-    return command_specs.renderTopLevelHelpWithStyle(alloc, top_level_registry, columns, version, style);
-}
-
-pub fn renderTopLevelCommandHelp(alloc: Allocator, kind: TopLevelKind) ![]u8 {
-    return command_specs.renderTopLevelCommandHelp(alloc, top_level_registry, kind);
-}
-
-pub fn topLevelKindFromToken(token: []const u8) ?TopLevelKind {
-    return command_specs.topLevelKindFromToken(top_level_registry, token);
-}
-
-pub fn topLevelUsage(kind: TopLevelKind) []const u8 {
-    return command_specs.topLevelUsage(top_level_registry, kind);
-}
-
 const slash_specs_src = [_]SlashSpec{
-    .{ .kind = .help, .command = "/help", .help_entry = "/help", .completion_description = "show available slash commands", .presentation_category = .general, .show_in_welcome = true },
-    .{ .kind = .clear_screen, .command = "/clear", .help_entry = "/clear", .completion_description = "start a fresh conversation while keeping managed processes", .presentation_category = .general, .show_in_welcome = true },
-    .{ .kind = .new_session, .command = "/new", .help_entry = "/new", .completion_description = "start a fresh session", .presentation_category = .session, .show_in_welcome = true },
+    .{ .kind = .help, .command = "/help", .help_entry = "/help", .completion_description = "show available slash commands", .presentation_category = .general },
+    .{ .kind = .clear_screen, .command = "/clear", .help_entry = "/clear", .completion_description = "start a fresh conversation while keeping managed processes", .presentation_category = .general },
+    .{ .kind = .new_session, .command = "/new", .help_entry = "/new", .completion_description = "start a fresh session", .presentation_category = .session },
     .{ .kind = .reset_session, .command = "/reset", .help_entry = "/reset", .completion_description = "reset the current session context", .presentation_category = .session },
     .{ .kind = .resume_session, .command = "/resume", .help_entry = "/resume", .completion_description = "resume a saved session", .presentation_category = .session },
 
@@ -1063,19 +1030,19 @@ const slash_specs_src = [_]SlashSpec{
     .{ .kind = .provider, .command = "/provider", .help_entry = "/provider", .completion_description = "choose the model provider and how it signs in", .presentation_category = .account, .has_args = true },
     .{ .kind = .stats, .command = "/stats", .help_entry = "/stats", .completion_description = "show terminal rendering counters", .presentation_category = .account },
     .{ .kind = .usage, .command = "/usage", .aliases = &.{}, .help_entry = "/usage", .completion_description = "show your provider's usage and spend", .presentation_category = .account },
-    .{ .kind = .status, .command = "/status", .help_entry = "/status", .completion_description = "show runtime configuration and the session ID", .presentation_category = .general, .show_in_welcome = true },
+    .{ .kind = .status, .command = "/status", .help_entry = "/status", .completion_description = "show runtime configuration and the session ID", .presentation_category = .general },
     .{ .kind = .image, .command = "/image", .aliases = &.{"/img"}, .help_entry = "/image <path> (/img)", .completion_description = "attach an image by path", .presentation_category = .media, .has_args = true, .requires_args = true, .accepts_payload = true },
     .{ .kind = .images, .command = "/images", .help_entry = "/images [clear]", .completion_description = "manage pending image attachments", .presentation_category = .media, .has_args = true, .accepts_payload = true },
     .{ .kind = .model, .command = "/model", .help_entry = "/model <id-or-query>", .completion_description = "choose what model and reasoning effort to use", .presentation_category = .model, .has_args = true, .accepts_payload = true },
     .{ .kind = .effort, .command = "/effort", .help_entry = "/effort [level]", .completion_description = "choose the reasoning effort for the current model", .presentation_category = .model, .has_args = true, .accepts_payload = true },
-    .{ .kind = .permissions, .command = "/permissions", .help_entry = "/permissions [ask|auto|full-access|reset]", .completion_description = "choose what fx is allowed to do", .presentation_category = .security, .show_in_welcome = true, .has_args = true, .accepts_payload = true },
-    .{ .kind = .allowlist, .command = "/allowlist", .help_entry = "/allowlist [view [effective|workspace|global]|[workspace|global] add|remove|reset ...]", .completion_description = "manage trusted commands, tools, and URLs", .presentation_category = .security, .show_in_welcome = true, .has_args = true, .accepts_payload = true },
+    .{ .kind = .permissions, .command = "/permissions", .help_entry = "/permissions [ask|auto|full-access|reset]", .completion_description = "choose what fx is allowed to do", .presentation_category = .security, .has_args = true, .accepts_payload = true },
+    .{ .kind = .allowlist, .command = "/allowlist", .help_entry = "/allowlist [view [effective|workspace|global]|[workspace|global] add|remove|reset ...]", .completion_description = "manage trusted commands, tools, and URLs", .presentation_category = .security, .has_args = true, .accepts_payload = true },
     .{ .kind = .undo, .command = "/undo", .help_entry = "/undo", .completion_description = "undo the latest tracked file operation", .presentation_category = .session },
     .{ .kind = .mcp, .command = "/mcp", .help_entry = "/mcp [list|show|add|remove|login|logout|approve|reject]", .completion_description = "manage MCP servers and their logins", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .hook, .command = "/hook", .aliases = &.{"/hooks"}, .help_entry = "/hook [list|show|trust|untrust|enable|disable|test|log]", .completion_description = "list, trust, and test hooks", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .skills, .command = "/skills", .help_entry = "/skills [list|add|install|show|create|remove|path] [name|url|path] ($ opens skill search)", .completion_description = "browse and manage skills", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .copy, .command = "/copy", .help_entry = "/copy [all|target]", .completion_description = "copy the latest reply or a named target from recent replies", .presentation_category = .session, .has_args = true, .accepts_payload = true },
-    .{ .kind = .feedback, .command = "/feedback", .help_entry = "/feedback", .completion_description = "open the fx feedback form", .presentation_category = .product, .show_in_welcome = true },
+    .{ .kind = .feedback, .command = "/feedback", .help_entry = "/feedback", .completion_description = "open the fx feedback form", .presentation_category = .product },
     .{ .kind = .trace, .command = "/trace", .help_entry = "/trace", .completion_description = "copy a private diagnostic trace as JSONL", .presentation_category = .product },
     .{ .kind = .compact, .command = "/compact", .help_entry = "/compact", .completion_description = command_specs.compact_description, .presentation_category = .session },
     .{ .kind = .settings, .command = "/settings", .help_entry = "/settings", .completion_description = "browse and update settings", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
@@ -1086,7 +1053,7 @@ const slash_specs_src = [_]SlashSpec{
     .{ .kind = .statusline, .command = "/statusline", .help_entry = "/statusline [context|session|workspace]", .completion_description = "toggle status line segments", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
     .{ .kind = .notifications, .command = "/sound", .help_entry = "/sound [on|off|max]", .completion_description = "toggle sounds and terminal bells", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
     .{ .kind = .theme, .command = "/theme", .help_entry = "/theme [name]", .completion_description = "choose the color theme", .presentation_category = .appearance, .has_args = true, .accepts_payload = true },
-    .{ .kind = .workspace, .command = "/workspace", .help_entry = "/workspace [list|add PATH|remove PATH|clear]", .completion_description = "manage additional workspace directories", .presentation_category = .workspace, .show_in_welcome = true, .has_args = true, .accepts_payload = true },
+    .{ .kind = .workspace, .command = "/workspace", .help_entry = "/workspace [list|add PATH|remove PATH|clear]", .completion_description = "manage additional workspace directories", .presentation_category = .workspace, .has_args = true, .accepts_payload = true },
     .{ .kind = .shell, .command = "/shell", .help_entry = "/shell reload", .completion_description = "reload shell startup files for commands", .presentation_category = .workspace, .has_args = true, .requires_args = true, .accepts_payload = true },
     .{ .kind = .sandbox, .command = "/sandbox", .help_entry = "/sandbox setup", .completion_description = "choose the Vercel team and project for remote commands", .presentation_category = .workspace, .has_args = true, .accepts_payload = true },
     .{ .kind = .monitor, .command = "/monitor", .help_entry = "/monitor [list|stop <id>]", .completion_description = "view and manage monitors and reminders", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
@@ -1103,7 +1070,7 @@ const slash_specs_src = [_]SlashSpec{
         .accepts_payload = true,
     },
     .{ .kind = .version, .command = "/version", .help_entry = "/version", .completion_description = "show the fx version", .presentation_category = .general },
-    .{ .kind = .quit, .command = "/quit", .aliases = &.{"/exit"}, .help_entry = "/quit", .completion_description = "exit the interactive shell", .presentation_category = .general, .show_in_welcome = true },
+    .{ .kind = .quit, .command = "/quit", .aliases = &.{"/exit"}, .help_entry = "/quit", .completion_description = "exit the interactive shell", .presentation_category = .general },
 };
 
 pub const slash_registry = SlashRegistry.fromSpecs(forBuild(SlashSpec, &slash_specs_src));
@@ -1114,52 +1081,6 @@ pub const slash_registry = SlashRegistry.fromSpecs(forBuild(SlashSpec, &slash_sp
 pub fn shortcutMayBind(command: []const u8) bool {
     return command_router.chordCommandRoute(command_router.parse(slash_registry, command)) != .refuse;
 }
-
-pub fn matchesSlashExact(cmd: []const u8, kind: SlashKind) bool {
-    return command_specs.matchesSlashExact(slash_registry, cmd, kind);
-}
-
-fn isExactSlashCommand(cmd: []const u8) bool {
-    return slash_registry.matchExact(cmd) != null;
-}
-
-pub fn matchedSlashPrefix(cmd: []const u8, kind: SlashKind) ?[]const u8 {
-    return command_specs.matchedSlashPrefix(slash_registry, cmd, kind);
-}
-
-pub fn renderSlashHelp(alloc: Allocator) ![]u8 {
-    return command_specs.renderSlashHelp(alloc, slash_registry);
-}
-
-pub fn firstSlashCompletion(prefix: []const u8) ?[]const u8 {
-    return command_specs.firstSlashCompletion(slash_registry, prefix);
-}
-
-pub fn slashCompletionCount(prefix: []const u8) usize {
-    return command_specs.slashCompletionCount(slash_registry, prefix);
-}
-
-pub fn nthSlashCompletion(prefix: []const u8, n: usize) ?[]const u8 {
-    return command_specs.nthSlashCompletion(slash_registry, prefix, n);
-}
-
-pub fn nthSlashCompletionLabel(prefix: []const u8, n: usize) ?[]const u8 {
-    return command_specs.nthSlashCompletionLabel(slash_registry, prefix, n);
-}
-
-pub fn nthSlashCompletionDescription(prefix: []const u8, n: usize) ?[]const u8 {
-    return command_specs.nthSlashCompletionDescription(slash_registry, prefix, n);
-}
-
-pub fn nthSlashCompletionCategory(prefix: []const u8, n: usize) ?SlashPresentationCategory {
-    return command_specs.nthSlashCompletionCategory(slash_registry, prefix, n);
-}
-
-pub fn slashCompletionHasArgs(command: []const u8) bool {
-    return command_specs.slashCompletionHasArgs(slash_registry, command);
-}
-
-pub const argCompletionAnchor = command_specs.argCompletionAnchor;
 
 test "fx config help names settings by their current keys" {
     const settings_keys = @import("../core/config/settings_keys.zig");
@@ -1240,16 +1161,16 @@ test "built-in slash commands register exact active order" {
 
 test "built-in slash registry resolves primary commands and aliases" {
     const image = slash_registry.lookup("/img") orelse return error.TestExpectedEqual;
-    try std.testing.expectEqual(SlashKind.image, image.kind);
+    try std.testing.expectEqual(command_specs.SlashKind.image, image.kind);
 
     const usage = slash_registry.lookup("/usage") orelse return error.TestExpectedEqual;
-    try std.testing.expectEqual(SlashKind.usage, usage.kind);
+    try std.testing.expectEqual(command_specs.SlashKind.usage, usage.kind);
 
     const trust = slash_registry.lookup("/trust") orelse return error.TestExpectedEqual;
-    try std.testing.expectEqual(SlashKind.trust, trust.kind);
+    try std.testing.expectEqual(command_specs.SlashKind.trust, trust.kind);
 
     const quit = slash_registry.matchExact("/exit\t") orelse return error.TestExpectedEqual;
-    try std.testing.expectEqual(SlashKind.quit, quit.command.kind);
+    try std.testing.expectEqual(command_specs.SlashKind.quit, quit.command.kind);
     try std.testing.expectEqualStrings("/exit", quit.token);
 
     const model = command_specs.matchedSlashPrefix(slash_registry, "/model\tmodel-id", .model) orelse return error.TestExpectedEqual;
@@ -1266,31 +1187,31 @@ test "built-in slash registry resolves primary commands and aliases" {
 }
 
 test "retired appearance slash commands are not registered" {
-    try std.testing.expect(!isExactSlashCommand("/appearance"));
-    try std.testing.expect(!isExactSlashCommand("/input"));
-    try std.testing.expect(!isExactSlashCommand("/maxxing\t"));
-    try std.testing.expect(!isExactSlashCommand("/input lines"));
-    try std.testing.expect(!isExactSlashCommand("/unknown"));
+    try std.testing.expect(slash_registry.matchExact("/appearance") == null);
+    try std.testing.expect(slash_registry.matchExact("/input") == null);
+    try std.testing.expect(slash_registry.matchExact("/maxxing\t") == null);
+    try std.testing.expect(slash_registry.matchExact("/input lines") == null);
+    try std.testing.expect(slash_registry.matchExact("/unknown") == null);
 }
 
 test "built-in paste completion describes clipboard image attachment" {
-    const completion = nthSlashCompletion("/pas", 0) orelse return error.TestExpectedEqual;
+    const completion = command_specs.nthSlashCompletion(slash_registry, "/pas", 0) orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("/paste", completion);
 
-    const description = nthSlashCompletionDescription("/pas", 0) orelse return error.TestExpectedEqual;
+    const description = command_specs.nthSlashCompletionDescription(slash_registry, "/pas", 0) orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("attach an image from the clipboard when supported", description);
 }
 
 test "built-in statusline help and completion include workspace" {
-    const help = try renderSlashHelp(std.testing.allocator);
-    defer std.testing.allocator.free(help);
-    try std.testing.expect(
-        std.mem.find(u8, help, "/statusline [context|session|workspace]") != null,
+    const statusline = slash_registry.lookup("/statusline") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings(
+        "/statusline [context|session|workspace]",
+        slash_registry.helpEntry(statusline.*) orelse return error.TestExpectedEqual,
     );
 
     try std.testing.expectEqualStrings(
         "/statusline workspace",
-        nthSlashCompletion("/statusline w", 0).?,
+        command_specs.nthSlashCompletion(slash_registry, "/statusline w", 0).?,
     );
 }
 
@@ -1398,9 +1319,9 @@ test "packed command registries match source tables entry by entry" {
         try expectPackedOptionsEqual(src.options, top_level_registry.specOptions(packed_spec));
         try expectPackedSubcommandsEqual(top_level_registry, src.subcommands, top_level_registry.specSubcommands(packed_spec));
         try expectPackedLinesEqual(src.details, packed_spec.details.slice(top_level_registry.blob));
-        try std.testing.expectEqual(src.kind, topLevelKindFromToken(src.token).?);
+        try std.testing.expectEqual(src.kind, command_specs.topLevelKindFromToken(top_level_registry, src.token).?);
         for (src.aliases) |alias| {
-            try std.testing.expectEqual(src.kind, topLevelKindFromToken(alias).?);
+            try std.testing.expectEqual(src.kind, command_specs.topLevelKindFromToken(top_level_registry, alias).?);
         }
     }
 
@@ -1466,8 +1387,6 @@ test "packed command registries match source tables entry by entry" {
             try std.testing.expect(slash_registry.completionDescription(packed_spec) == null);
         }
         try std.testing.expectEqual(src.presentation_category, packed_spec.presentation_category);
-        try std.testing.expectEqual(src.show_aliases_in_completion, packed_spec.show_aliases_in_completion);
-        try std.testing.expectEqual(src.show_in_welcome, packed_spec.show_in_welcome);
         try std.testing.expectEqual(src.has_args, packed_spec.has_args);
         try std.testing.expectEqual(src.requires_args, packed_spec.requires_args);
         try std.testing.expectEqual(src.accepts_payload, packed_spec.accepts_payload);

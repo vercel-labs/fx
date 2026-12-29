@@ -1783,8 +1783,15 @@ test "inspectTarget classifies same_workspace_same_class, cross_workspace, cross
     var long_peer = try h.addPeer(&long_id, "/Users/example/repo", "auto", .idle, null);
     defer long_peer.withdraw(io, h.scope);
     const r_long = inspectTarget(io, alloc, host, &long_id, "auto");
-    try std.testing.expectEqual(tool_dispatch.SessionMessageTargetScope.unknown, r_long.scope);
-    try std.testing.expectEqualStrings("", r_long.id());
+    try std.testing.expectEqual(tool_dispatch.SessionMessageTargetScope.same_workspace_same_class, r_long.scope);
+    try std.testing.expectEqualStrings(&long_id, r_long.id());
+
+    const max_id: [128]u8 = @splat('b');
+    var max_peer = try h.addPeer(&max_id, "/Users/example/repo", "auto", .idle, null);
+    defer max_peer.withdraw(io, h.scope);
+    const r_max = inspectTarget(io, alloc, host, &max_id, "auto");
+    try std.testing.expectEqual(tool_dispatch.SessionMessageTargetScope.same_workspace_same_class, r_max.scope);
+    try std.testing.expectEqualStrings(&max_id, r_max.id());
 
     for ([_][]const u8{ "", "cli", "self-1", "missing-peer" }) |bad_target| {
         const r_unk = inspectTarget(io, alloc, host, bad_target, "auto");

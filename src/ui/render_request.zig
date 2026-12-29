@@ -9,7 +9,6 @@ pub const Reason = enum {
     transcript,
     footer,
     modal,
-    subagent_panel,
     animation,
     notification,
     resize,
@@ -323,10 +322,6 @@ pub const RenderRequestState = struct {
 
     pub fn resizeLifecyclePending(self: RenderRequestState) bool {
         return self.resize_dirty or self.pending_settled_width_reflow;
-    }
-
-    pub fn shouldApplyDeferredResize(self: RenderRequestState, now_ms: i64) bool {
-        return self.resize_dirty and now_ms >= self.resize_apply_after_ms;
     }
 
     pub fn blocksFrameCommit(self: RenderRequestState) bool {
@@ -717,12 +712,12 @@ test "resize signals extend the deadline and block frame attempts until cleared"
     state.observeResizeSignal(100, 80);
 
     try std.testing.expect(state.blocksFrameCommit());
-    try std.testing.expect(!state.shouldApplyDeferredResize(179));
-    try std.testing.expect(state.shouldApplyDeferredResize(180));
+    try std.testing.expect(state.resize_dirty);
+    try std.testing.expectEqual(@as(i64, 180), state.resize_apply_after_ms);
 
     state.observeResizeSignal(170, 80);
-    try std.testing.expect(!state.shouldApplyDeferredResize(249));
-    try std.testing.expect(state.shouldApplyDeferredResize(250));
+    try std.testing.expect(state.resize_dirty);
+    try std.testing.expectEqual(@as(i64, 250), state.resize_apply_after_ms);
     try std.testing.expect((try state.beginAttempt()) == null);
 
     state.completeResizeGeometry(false);
@@ -818,9 +813,9 @@ test "approval settlement ignores animation and notification presentation work" 
     try std.testing.expect(!state.settledForApproval());
 }
 
-test "approval settlement ignores footer, transcript, and subagent panel work" {
+test "approval settlement ignores footer and transcript work" {
     var state = RenderRequestState{};
-    for ([_]Reason{ .footer, .transcript, .subagent_panel }) |reason| {
+    for ([_]Reason{ .footer, .transcript }) |reason| {
         state.request(reason);
         try std.testing.expect(state.settledForApproval());
         state.clearReason(reason);
@@ -920,10 +915,10 @@ test "the waiting row asks for a frame only when its clock changes or on the bli
 test "a stale shadow's rows stay unproven when more repaints than the set holds collapse into one" {
     // A busy terminal adds a partial-write repaint for each retry; past the
     // set's limit the ranges collapse into one range of the most severe
-    // reason, which can be `.partial_write` or `.diagnostic_wipe`. The rows
-    // the shadow does not follow are still not repainted.
+    // reason, which can be `.partial_write`. The rows the shadow does not
+    // follow are still not repainted.
     const stale_reasons = [_]paint_plan.FrameInvalidationReason{ .resize, .external_clear, .shadow_feed_failure };
-    for (stale_reasons) |stale_reason| for ([_]paint_plan.FrameInvalidationReason{ .partial_write, .diagnostic_wipe }) |later_reason| {
+    for (stale_reasons) |stale_reason| for ([_]paint_plan.FrameInvalidationReason{.partial_write}) |later_reason| {
         errdefer std.debug.print("stale {t}, then {t} repaints\n", .{ stale_reason, later_reason });
         var state = RenderRequestState{};
         state.requestInvalidation(.{ .reason = stale_reason, .top = 3, .bottom = 12 });

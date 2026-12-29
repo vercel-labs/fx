@@ -1869,7 +1869,6 @@ test "legacy URL completion is separate from consent and supports bounded manual
         Fixture.legacyOrigin(),
         .{
             .input_requests_json = required_json,
-            .legacy_retry_without_responses = true,
             .legacy_url_phase = .await_completion,
             .legacy_url_completion_signal = &signal,
         },
@@ -1894,7 +1893,6 @@ test "legacy URL completion is separate from consent and supports bounded manual
         Fixture.legacyOrigin(),
         .{
             .input_requests_json = required_json,
-            .legacy_retry_without_responses = true,
             .legacy_url_phase = .await_completion,
             .legacy_url_completion_signal = &signal,
         },

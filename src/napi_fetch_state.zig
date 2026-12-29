@@ -2,13 +2,13 @@ const std = @import("std");
 
 pub const Handle = i32;
 
-pub const TerminalKind = enum {
+const TerminalKind = enum {
     success,
     failure,
     aborted,
 };
 
-pub const Terminal = struct {
+const Terminal = struct {
     handle: Handle,
     kind: TerminalKind,
     /// The host gave the response's status before the response ended.
@@ -37,7 +37,7 @@ pub const Event = union(enum) {
     shutdown,
 };
 
-pub const Action = enum {
+const Action = enum {
     applied,
     stale,
     no_request,
@@ -45,18 +45,9 @@ pub const Action = enum {
     shutting_down,
 };
 
-const StaleReason = enum {
-    no_active_fetch,
-    handle_mismatch,
-    phase_mismatch,
-    terminal,
-    shutdown,
-};
-
-pub const Decision = struct {
+const Decision = struct {
     phase: Phase,
     action: Action,
-    stale_reason: ?StaleReason = null,
 };
 
 pub fn decide(phase: Phase, event: Event) Decision {
@@ -81,15 +72,15 @@ pub fn decide(phase: Phase, event: Event) Decision {
             .awaiting_response => |active| if (active == handle)
                 .{ .phase = .{ .streaming = handle }, .action = .applied }
             else
-                stale(phase, handle),
-            else => stale(phase, handle),
+                stale(phase),
+            else => stale(phase),
         },
         .push => |handle| switch (phase) {
             .streaming => |active| if (active == handle)
                 .{ .phase = phase, .action = .applied }
             else
-                stale(phase, handle),
-            else => stale(phase, handle),
+                stale(phase),
+            else => stale(phase),
         },
         .finish => |handle| switch (phase) {
             .streaming => |active| if (active == handle)
@@ -98,19 +89,19 @@ pub fn decide(phase: Phase, event: Event) Decision {
                     .action = .applied,
                 }
             else
-                stale(phase, handle),
-            else => stale(phase, handle),
+                stale(phase),
+            else => stale(phase),
         },
         .consumed => |handle| switch (phase) {
             .streaming => |active| if (active == handle)
                 .{ .phase = phase, .action = .applied }
             else
-                stale(phase, handle),
+                stale(phase),
             .terminal => |terminal| if (terminal.handle == handle and terminal.kind == .success)
                 .{ .phase = phase, .action = .applied }
             else
-                stale(phase, handle),
-            else => stale(phase, handle),
+                stale(phase),
+            else => stale(phase),
         },
         .fail => |handle| switch (phase) {
             .awaiting_response, .streaming => |active| if (active == handle)
@@ -119,19 +110,19 @@ pub fn decide(phase: Phase, event: Event) Decision {
                     .action = .applied,
                 }
             else
-                stale(phase, handle),
-            else => stale(phase, handle),
+                stale(phase),
+            else => stale(phase),
         },
         .close => |handle| switch (phase) {
             .request_pending, .awaiting_response, .streaming => |active| if (active == handle)
                 .{ .phase = .idle, .action = .applied }
             else
-                stale(phase, handle),
+                stale(phase),
             .terminal => |terminal| if (terminal.handle == handle)
                 .{ .phase = .idle, .action = .applied }
             else
-                stale(phase, handle),
-            else => stale(phase, handle),
+                stale(phase),
+            else => stale(phase),
         },
         .cancel => switch (phase) {
             .idle => .{ .phase = .idle, .action = .no_request },
@@ -242,19 +233,10 @@ pub fn readStep(phase: Phase, handle: Handle, unread: usize) ReadStep {
     };
 }
 
-fn stale(phase: Phase, handle: Handle) Decision {
+fn stale(phase: Phase) Decision {
     return .{
         .phase = phase,
         .action = .stale,
-        .stale_reason = switch (phase) {
-            .idle => .no_active_fetch,
-            .shutdown => .shutdown,
-            .terminal => |terminal| if (terminal.handle == handle) .terminal else .handle_mismatch,
-            .request_pending, .awaiting_response, .streaming => |active| if (active == handle)
-                .phase_mismatch
-            else
-                .handle_mismatch,
-        },
     };
 }
 
@@ -311,7 +293,6 @@ test "N-API fetch state keeps stale operations inert" {
         try expectDecision(.{
             .phase = active,
             .action = .stale,
-            .stale_reason = .handle_mismatch,
         }, decide(active, event));
     }
 
@@ -324,14 +305,12 @@ test "N-API fetch state keeps stale operations inert" {
         try expectDecision(.{
             .phase = terminal,
             .action = .stale,
-            .stale_reason = .terminal,
         }, decide(terminal, event));
     }
 
     try expectDecision(.{
         .phase = .idle,
         .action = .stale,
-        .stale_reason = .no_active_fetch,
     }, decide(.idle, .{ .close = 11 }));
 }
 
@@ -372,7 +351,6 @@ test "N-API fetch state handles failure cancellation and shutdown" {
         try expectDecision(.{
             .phase = .shutdown,
             .action = .stale,
-            .stale_reason = .shutdown,
         }, decide(.shutdown, event));
     }
     try expectDecision(.{

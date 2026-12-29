@@ -86,7 +86,7 @@ test "a notice never names no turn" {
 /// NoticeKept). They are at most as many turns as the turn marks' ring
 /// holds, the ring that tells the screen a turn is final; `park` refuses one
 /// more, which then keeps saying "Cancelling…".
-pub const ClosingCancelNotices = struct {
+const ClosingCancelNotices = struct {
     items: [turn_marks.capacity]CancelNotice = undefined,
     len: usize = 0,
 
@@ -213,6 +213,9 @@ pub const Agent = struct {
     /// Resolved display title for this agent's session. The agent owns these
     /// bytes; empty means no title has been derived or restored yet.
     session_title: std.ArrayList(u8) = .empty,
+    /// True only when `session_title` came from `/rename` or title generation
+    /// rather than a verbatim first-prompt fallback or unknown-origin resume.
+    session_title_shareable: bool = false,
     total_input_tokens: u64 = 0,
     total_output_tokens: u64 = 0,
     total_web_search_requests: u64 = 0,

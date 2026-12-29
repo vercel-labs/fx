@@ -53,7 +53,6 @@ const max_combining_pool_bytes: usize = 4 * 1024 * 1024;
 
 const FeedMode = enum {
     native_live,
-    tmux_live,
     journal_replay,
 };
 
@@ -2306,7 +2305,6 @@ pub const Grid = struct {
                 cells[output_index] = .{
                     .kind = kind,
                     .text = text,
-                    .style = renderStyle(cell.style),
                 };
                 output_index += 1;
             }
@@ -2317,22 +2315,6 @@ pub const Grid = struct {
             .cursor = .{
                 .row = self.cursor_row - 1,
                 .column = self.cursor_col - 1,
-                .visible = self.cursor_visible,
-                .shape = self.cursor_shape,
-                .blinking = self.cursor_blinking,
-            },
-            .modes = .{
-                .alternate_screen = self.saved_normal_screen != null,
-                .origin = self.origin_mode,
-                .autowrap = self.autowrap,
-                .insert = self.insert_mode,
-                .bracketed_paste = self.bracketed_paste,
-                .mouse_tracking = self.mouse_modes != 0,
-                .focus_tracking = self.focus_tracking,
-                .application_cursor_keys = self.application_cursor_keys,
-                .application_keypad = self.application_keypad,
-                .keyboard_protocol = self.keyboard_protocol,
-                .synchronized_updates = self.sync_active,
             },
             .cells = cells,
             .text_storage = text_storage,
@@ -2800,11 +2782,6 @@ pub const Grid = struct {
         return copy;
     }
 
-    /// Whether `row` of `a` and `b`, grids of one size, holds the same cells.
-    pub fn rowsMatch(a: Grid, b: Grid, row: u16) bool {
-        return rowsMatchAt(a, row, b, row);
-    }
-
     /// Whether row `a_row` of `a` and row `b_row` of `b`, grids as wide,
     /// hold the same cells. A row outside its grid matches nothing.
     pub fn rowsMatchAt(a: Grid, a_row: u16, b: Grid, b_row: u16) bool {
@@ -2816,25 +2793,6 @@ pub const Grid = struct {
             if (!cellsEqual(a, a.cells[a_base + col], b, b.cells[b_base + col])) return false;
         }
         return true;
-    }
-
-    /// Emits the ANSI diff between equal-sized grids. Wide-glyph continuation
-    /// cells affect change detection but are not emitted independently.
-    pub fn diffTo(prev: Grid, next: Grid, out: *std.Io.Writer) !void {
-        return diffBand(prev, next, 1, next.rows, out);
-    }
-
-    /// Diffs only the inclusive row band, preserving terminal content outside it.
-    /// Empty bands emit nothing; callers that require a final cursor position
-    /// must emit their own CUP sequence.
-    pub fn diffBand(
-        prev: Grid,
-        next: Grid,
-        top_row: u16,
-        bottom_row: u16,
-        out: *std.Io.Writer,
-    ) !void {
-        return diffBandHoldingStyle(prev, next, top_row, bottom_row, prev.current_style, out);
     }
 
     /// `diffBand` for a terminal that holds `held_style`, where `prev` may not
@@ -3784,31 +3742,6 @@ fn isBlankCell(cell: Cell) bool {
     return cell.width == 1 and
         cell.codepoint == ' ' and
         cell.combining_suffix_id == 0;
-}
-
-fn renderStyle(style: Style) contracts.CellStyle {
-    return .{
-        .foreground = renderColor(style.fg),
-        .background = renderColor(style.bg),
-        .bold = style.flags.bold,
-        .faint = style.flags.dim,
-        .italic = style.flags.italic,
-        .underline = style.flags.underline,
-        .inverse = style.flags.reverse,
-        .strikethrough = style.flags.strike,
-    };
-}
-
-fn renderColor(color: Color) contracts.CellColor {
-    return switch (color) {
-        .default => .default,
-        .indexed => |index| .{ .indexed = index },
-        .rgb => |rgb| .{ .rgb = .{
-            .red = rgb.r,
-            .green = rgb.g,
-            .blue = rgb.b,
-        } },
-    };
 }
 
 fn physicalRowIndex(origin: u16, logical_row: u16, rows: u16) usize {
@@ -4988,7 +4921,7 @@ test "diff re-anchors the cursor after a glyph with a variation selector" {
 
     var diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer diff.deinit();
-    try Grid.diffTo(previous, target, &diff.writer);
+    try Grid.diffBandHoldingStyle(previous, target, 1, target.rows, previous.current_style, &diff.writer);
     // Both of its cells are cleared first, so a narrow drawing leaves no stale
     // second cell, then the cursor is re-anchored after it.
     try testing.expect(std.mem.find(u8, diff.written(), "\x1b[2X\u{26A1}\u{FE0E}\x1b[5G") != null);
@@ -5003,7 +4936,7 @@ test "diff re-anchors the cursor after a glyph with a variation selector" {
     try plain.feed("a \u{26A1} b");
     var plain_diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer plain_diff.deinit();
-    try Grid.diffTo(plain_prev, plain, &plain_diff.writer);
+    try Grid.diffBandHoldingStyle(plain_prev, plain, 1, plain.rows, plain_prev.current_style, &plain_diff.writer);
     try testing.expect(std.mem.find(u8, plain_diff.written(), "G") == null);
 }
 
@@ -5019,7 +4952,7 @@ test "diff compares logical rows across different physical origins" {
 
     var diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer diff.deinit();
-    try Grid.diffTo(previous, target, &diff.writer);
+    try Grid.diffBandHoldingStyle(previous, target, 1, target.rows, previous.current_style, &diff.writer);
     try previous.feed(diff.written());
 
     try testing.expect(gridsEqual(previous, target));
@@ -5350,7 +5283,7 @@ test "OSC 8 link identity survives row diffs and checkpoints" {
 
     var writer: std.Io.Writer.Allocating = .init(alloc);
     defer writer.deinit();
-    try Grid.diffTo(previous, restored, &writer.writer);
+    try Grid.diffBandHoldingStyle(previous, restored, 1, restored.rows, previous.current_style, &writer.writer);
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, writer.written(), first));
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, writer.written(), second));
     try testing.expectEqual(@as(usize, 0), std.mem.count(u8, writer.written(), "\x1b]8;;https://example.com"));
@@ -5597,7 +5530,7 @@ fn assertDiffRoundTrip(
     var diff_buf: std.ArrayList(u8) = .empty;
     defer diff_buf.deinit(testing.allocator);
     var writer = std.Io.Writer.Allocating.fromArrayList(testing.allocator, &diff_buf);
-    try Grid.diffTo(prev, next, &writer.writer);
+    try Grid.diffBandHoldingStyle(prev, next, 1, next.rows, prev.current_style, &writer.writer);
     diff_buf = writer.toArrayList();
 
     try prev.feed(diff_buf.items);
@@ -5650,7 +5583,7 @@ test "Unicode display diff anchors vertical dividers at their grid columns" {
 
     var diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer diff.deinit();
-    try Grid.diffTo(prev, next, &diff.writer);
+    try Grid.diffBandHoldingStyle(prev, next, 1, next.rows, prev.current_style, &diff.writer);
     try testing.expect(std.mem.find(u8, diff.written(), "\x1b[10G│") != null);
 }
 
@@ -5665,7 +5598,7 @@ test "diffBand emits combining suffix changes" {
 
     var diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer diff.deinit();
-    try Grid.diffBand(prev, next, 1, 1, &diff.writer);
+    try Grid.diffBandHoldingStyle(prev, next, 1, 1, prev.current_style, &diff.writer);
     try testing.expect(std.mem.find(u8, diff.written(), "\u{0301}") != null);
 
     try prev.feed(diff.written());
@@ -5685,7 +5618,7 @@ test "diffBand clears shifted wide-cell overlap before repaint" {
 
     var diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer diff.deinit();
-    try Grid.diffBand(prev, next, 1, 1, &diff.writer);
+    try Grid.diffBandHoldingStyle(prev, next, 1, 1, prev.current_style, &diff.writer);
     try testing.expect(std.mem.find(u8, diff.written(), "\x1b[1;3H\x1b[3X") != null);
     try testing.expect(std.mem.find(u8, diff.written(), "\x1b[K") != null);
     try prev.feed(diff.written());
@@ -5703,7 +5636,7 @@ test "diffBand clears shifted wide-cell overlap before repaint" {
     try flag_next.feed("\x1b[1;3H🇺🇸B ");
     var flag_diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer flag_diff.deinit();
-    try Grid.diffBand(flag, flag_next, 1, 1, &flag_diff.writer);
+    try Grid.diffBandHoldingStyle(flag, flag_next, 1, 1, flag.current_style, &flag_diff.writer);
     try testing.expect(std.mem.startsWith(u8, flag_diff.written(), "\x1b[1;1H\x1b[K"));
     try testing.expect(std.mem.find(u8, flag_diff.written(), "🇺🇸B") != null);
     try testing.expect(std.mem.find(u8, flag_diff.written(), "X") == null);
@@ -5717,7 +5650,7 @@ test "diffBand clears shifted wide-cell overlap before repaint" {
 
     var ascii_diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer ascii_diff.deinit();
-    try Grid.diffBand(ascii, ascii_next, 1, 1, &ascii_diff.writer);
+    try Grid.diffBandHoldingStyle(ascii, ascii_next, 1, 1, ascii.current_style, &ascii_diff.writer);
     try testing.expect(std.mem.find(u8, ascii_diff.written(), "\x1b[4X") == null);
 
     var stationary = try Grid.init(testing.allocator, 8, 1);
@@ -5729,7 +5662,7 @@ test "diffBand clears shifted wide-cell overlap before repaint" {
 
     var stationary_diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer stationary_diff.deinit();
-    try Grid.diffBand(stationary, stationary_next, 1, 1, &stationary_diff.writer);
+    try Grid.diffBandHoldingStyle(stationary, stationary_next, 1, 1, stationary.current_style, &stationary_diff.writer);
     try testing.expect(std.mem.find(u8, stationary_diff.written(), "X") == null);
 }
 
@@ -5745,7 +5678,7 @@ test "diffBand temporarily enables autowrap for a suffixed wide cell at the marg
 
     var diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer diff.deinit();
-    try Grid.diffBand(prev, next, 1, 2, &diff.writer);
+    try Grid.diffBandHoldingStyle(prev, next, 1, 2, prev.current_style, &diff.writer);
     try testing.expect(std.mem.find(u8, diff.written(), "\x1b[?7h👩‍💻\x1b[?7l") != null);
 
     var non_margin_prev = try Grid.init(testing.allocator, 6, 1);
@@ -5758,7 +5691,7 @@ test "diffBand temporarily enables autowrap for a suffixed wide cell at the marg
 
     var non_margin_diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer non_margin_diff.deinit();
-    try Grid.diffBand(non_margin_prev, non_margin, 1, 1, &non_margin_diff.writer);
+    try Grid.diffBandHoldingStyle(non_margin_prev, non_margin, 1, 1, non_margin_prev.current_style, &non_margin_diff.writer);
     try testing.expect(std.mem.find(u8, non_margin_diff.written(), "\x1b[?7h") == null);
     try testing.expect(std.mem.find(u8, non_margin_diff.written(), "👩‍💻") != null);
 }
@@ -5773,7 +5706,7 @@ test "diffTo emits \\x1b[0m at end when last style was non-default" {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(testing.allocator);
     var writer = std.Io.Writer.Allocating.fromArrayList(testing.allocator, &buf);
-    try Grid.diffTo(prev, next, &writer.writer);
+    try Grid.diffBandHoldingStyle(prev, next, 1, next.rows, prev.current_style, &writer.writer);
     buf = writer.toArrayList();
     try testing.expect(std.mem.find(u8, buf.items, "\x1b[0m") != null);
 }
@@ -5789,7 +5722,7 @@ test "diffBand keeps adjacent regional indicators in their own cells" {
     defer screen.deinit();
     var diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer diff.deinit();
-    try Grid.diffBand(screen, prev, 1, 1, &diff.writer);
+    try Grid.diffBandHoldingStyle(screen, prev, 1, 1, screen.current_style, &diff.writer);
     try testing.expect(std.mem.find(u8, diff.written(), "\x1b[4G🇸") != null);
 
     try screen.feed(diff.written());
@@ -5807,7 +5740,7 @@ test "OSC 8 hyperlink round-trips through diffBand" {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(testing.allocator);
     var writer = std.Io.Writer.Allocating.fromArrayList(testing.allocator, &buf);
-    try Grid.diffBand(prev, next, 1, 1, &writer.writer);
+    try Grid.diffBandHoldingStyle(prev, next, 1, 1, prev.current_style, &writer.writer);
     buf = writer.toArrayList();
 
     try testing.expect(std.mem.find(u8, buf.items, "\x1b]8;;https://x.com/vercel_dev\x1b\\") != null);
@@ -5824,7 +5757,7 @@ test "diffBand reopens an OSC 8 hyperlink for each emitted row" {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(testing.allocator);
     var writer = std.Io.Writer.Allocating.fromArrayList(testing.allocator, &buf);
-    try Grid.diffBand(prev, next, 1, 2, &writer.writer);
+    try Grid.diffBandHoldingStyle(prev, next, 1, 2, prev.current_style, &writer.writer);
     buf = writer.toArrayList();
 
     const marker = "\x1b]8;;https://example.com\x1b\\";
@@ -5850,7 +5783,7 @@ test "diffBand clears active presentation before plain repaint cells" {
 
     var diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer diff.deinit();
-    try Grid.diffBand(previous, target, 1, 1, &diff.writer);
+    try Grid.diffBandHoldingStyle(previous, target, 1, 1, previous.current_style, &diff.writer);
     try previous.feed(diff.written());
 
     const cell = previous.cellAt(1, 1).?;
@@ -6083,12 +6016,6 @@ test "fragmented native queries emit one ordered reply and observational modes e
     try testing.expectEqualStrings("\x1b[3;7R", second.replies.items[0].bytes);
     try testing.expectEqualStrings("\x1b[8;24;80t", second.replies.items[1].bytes);
 
-    var tmux = try Grid.init(testing.allocator, 80, 24);
-    defer tmux.deinit();
-    var tmux_result = try tmux.feedMode("\x1b[6n\x1b[18t", .tmux_live);
-    defer tmux_result.deinit(testing.allocator);
-    try testing.expectEqual(@as(usize, 0), tmux_result.replies.items.len);
-
     var replay = try Grid.init(testing.allocator, 80, 24);
     defer replay.deinit();
     var replay_result = try replay.feedMode("\x1b[6n\x1b[18t", .journal_replay);
@@ -6104,11 +6031,8 @@ test "render snapshot is immutable row-major styled state" {
     defer snapshot.deinit(testing.allocator);
     try snapshot.view().validate();
     try testing.expectEqual(contracts.CellKind.single, snapshot.cells[0].kind);
-    try testing.expect(snapshot.cells[0].style.bold);
     try testing.expectEqual(contracts.CellKind.wide, snapshot.cells[1].kind);
     try testing.expectEqual(contracts.CellKind.continuation, snapshot.cells[2].kind);
-    try testing.expect(!snapshot.cursor.visible);
-    try testing.expectEqual(contracts.CursorShape.bar, snapshot.cursor.shape);
     try grid.feed("Z");
     try testing.expectEqualStrings("A", snapshot.cells[0].text);
 }
@@ -6735,7 +6659,7 @@ fn fuzzScreensEqual(a: Grid, b: Grid) bool {
 fn expectFuzzRepaint(screen: *Grid, to: Grid) !void {
     var diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer diff.deinit();
-    try Grid.diffTo(screen.*, to, &diff.writer);
+    try Grid.diffBandHoldingStyle(screen.*, to, 1, to.rows, screen.current_style, &diff.writer);
     try screen.feed(diff.written());
     try testing.expect(fuzzScreensEqual(screen.*, to));
 }
@@ -7155,9 +7079,9 @@ test "rowsMatch is false for a row outside either grid, row 0 included" {
     defer a.deinit();
     var b = try Grid.init(std.testing.allocator, 4, 2);
     defer b.deinit();
-    try std.testing.expect(Grid.rowsMatch(a, b, 1));
-    try std.testing.expect(!Grid.rowsMatch(a, b, 0));
-    try std.testing.expect(!Grid.rowsMatch(a, b, 3));
+    try std.testing.expect(Grid.rowsMatchAt(a, 1, b, 1));
+    try std.testing.expect(!Grid.rowsMatchAt(a, 0, b, 0));
+    try std.testing.expect(!Grid.rowsMatchAt(a, 3, b, 3));
 }
 
 test "diffBand positions cursor accurately after decomposed kana combining marks" {
@@ -7174,7 +7098,7 @@ test "diffBand positions cursor accurately after decomposed kana combining marks
 
     var diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer diff.deinit();
-    try Grid.diffBand(prev, next, 1, 1, &diff.writer);
+    try Grid.diffBandHoldingStyle(prev, next, 1, 1, prev.current_style, &diff.writer);
     // Must resume at column 7 right after く\u{3099}, never drifted to column 13.
     try testing.expect(std.mem.find(u8, diff.written(), "\x1b[1;7H") != null);
     try testing.expect(std.mem.find(u8, diff.written(), "\x1b[1;13H") == null);
@@ -7195,7 +7119,7 @@ test "diffBand erases trailing default-blank cells with EL instead of literal sp
 
     var diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer diff.deinit();
-    try Grid.diffBand(prev, next, 1, 2, &diff.writer);
+    try Grid.diffBandHoldingStyle(prev, next, 1, 2, prev.current_style, &diff.writer);
 
     // Row 1 writes "short" then ESC[K (no run of 10+ trailing literal spaces).
     try testing.expect(std.mem.find(u8, diff.written(), "short\x1b[K") != null);
@@ -7244,7 +7168,7 @@ test "long reply burst: diffBand and writeRowRelative guard single-width combini
 
     var diff: std.Io.Writer.Allocating = .init(alloc);
     defer diff.deinit();
-    try Grid.diffBand(prev, next, 1, 1, &diff.writer);
+    try Grid.diffBandHoldingStyle(prev, next, 1, 1, prev.current_style, &diff.writer);
     try testing.expect(std.mem.find(u8, diff.written(), "\x1b[?7ha\u{0308}\x1b[?7l") != null);
 
     try prev.feed(diff.written());

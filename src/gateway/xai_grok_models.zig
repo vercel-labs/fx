@@ -12,6 +12,7 @@ const types = @import("../core/shared/types.zig");
 const gateway_client = @import("client.zig");
 const versions = @import("../core/gateway/provider_versions.zig");
 const catalog_fetch_failure = @import("catalog_fetch_failure.zig");
+const openai_codex_models = @import("openai_codex_models.zig");
 
 const max_catalog_models: usize = 128;
 pub const title_model = "grok-4.5";
@@ -38,27 +39,7 @@ fn fetchCliModelCatalog(
     alloc: std.mem.Allocator,
     input: gateway_provider.CliModelCatalogInput,
 ) gateway_provider.CliModelCatalogResult {
-    return switch (model_catalog.fetchWithPublicFallback(model_catalog_provider, alloc, .{
-        .access = input.access,
-        .endpoint = input.endpoint,
-        .cancel_flag = input.cancel_flag,
-        .view = .full,
-    })) {
-        .loaded => |loaded| blk: {
-            var catalog = loaded.catalog;
-            defer model_catalog.freeModelCatalog(alloc, &catalog);
-            const ids = model_catalog.projectModelIds(alloc, catalog.items) catch return .{ .failure = .{
-                .access = loaded.provenance.access,
-                .anonymous_fallback_used = false,
-                .failure = .{ .category = .resource_exhausted },
-            } };
-            break :blk .{ .loaded = .{
-                .ids = ids,
-                .provenance = loaded.provenance,
-            } };
-        },
-        .failed => |failure| .{ .failure = failure },
-    };
+    return openai_codex_models.fetchCliModelCatalogFor(model_catalog_provider, alloc, input);
 }
 
 fn fetchCatalogForProvider(
