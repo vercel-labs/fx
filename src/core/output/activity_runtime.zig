@@ -106,7 +106,6 @@ pub const LifecycleSnapshot = struct {
     active_tool_count: usize,
     focused_entry_id: ?u32,
     focused_activity_kind: ?types.ToolActivityKind,
-    activity: ActivityProjection,
 };
 
 /// Result of one lifecycle mutation. Any slices in the terminal record share
@@ -634,7 +633,6 @@ test "lifecycle transition reports focus changes from immutable snapshots" {
             .active_tool_count = 1,
             .focused_entry_id = 4,
             .focused_activity_kind = .read,
-            .activity = .none,
         },
         .applied_activity_kind = .read,
         .terminal_record = null,

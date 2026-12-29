@@ -1693,7 +1693,6 @@ pub fn Runtime(comptime App: type) type {
             const advanced = advanceVisibleAnimation(
                 app,
                 agent,
-                event_handlers.tool_lifecycle,
                 now_ms,
             );
             if (!advanced) _ = advanceLoadingMarkerBlink(app, now_ms);
@@ -1831,7 +1830,6 @@ pub fn Runtime(comptime App: type) type {
         fn advanceVisibleAnimation(
             app: *App,
             agent: *AppAgent,
-            presenter: activity_runtime.LifecyclePresenter,
             now_ms: i64,
         ) bool {
             // The compaction row's number moves with the time handed in here,
@@ -1849,7 +1847,7 @@ pub fn Runtime(comptime App: type) type {
             if (!compaction_active and !agent.stream.active and !app.pacer.hasCompletedAssistantPresentationTail()) {
                 return waited;
             }
-            const animated = advanceTurnAnimation(app, agent, presenter, compaction, now_ms);
+            const animated = advanceTurnAnimation(app, agent, compaction, now_ms);
             const stage_changed = if (comptime @hasDecl(@TypeOf(app.shell), "syncCollapsedRunningStage"))
                 !offScreen(app, agent) and app.shell.syncCollapsedRunningStage(now_ms)
             else
@@ -1862,7 +1860,6 @@ pub fn Runtime(comptime App: type) type {
         fn advanceTurnAnimation(
             app: *App,
             agent: *AppAgent,
-            presenter: activity_runtime.LifecyclePresenter,
             compaction: @import("../output/compaction_activity.zig").Snapshot,
             now_ms: i64,
         ) bool {
@@ -1874,7 +1871,7 @@ pub fn Runtime(comptime App: type) type {
             }
 
             var label_buf: [256]u8 = undefined;
-            _ = activityShimmerLabel(app, agent, presenter, compaction, now_ms, &label_buf) orelse return false;
+            _ = activityShimmerLabel(app, agent, compaction, now_ms, &label_buf) orelse return false;
             const previous_deadline = app.shell.render_requests.animation_next_deadline_ms;
             if (!app.shell.render_requests.requestAnimationDue(now_ms)) return false;
             debug_trace.logf(
@@ -1915,7 +1912,6 @@ pub fn Runtime(comptime App: type) type {
         fn activityShimmerLabel(
             app: *App,
             agent: *AppAgent,
-            presenter: activity_runtime.LifecyclePresenter,
             compaction: @import("../output/compaction_activity.zig").Snapshot,
             now_ms: i64,
             buf: []u8,
@@ -1935,13 +1931,7 @@ pub fn Runtime(comptime App: type) type {
             if (!agent.stream.active and app.pacer.hasCompletedAssistantPresentationTail()) {
                 return activity_status.buildTurnLabel(buf, .{ .active = true, .phase = .generating }, 0);
             }
-            if (activity_status.buildTurnLabel(buf, agent.stream, 0)) |label| return label;
-            if (agent.stream.last_activity_kind == .ask) return ui_render.ask_activity_label;
-            switch (presenter.snapshot().activity) {
-                .tool_slot => |slot| return slot.fallback_label,
-                .none, .turn_thinking => {},
-            }
-            return activity_status.buildProgressLabel(buf, agent.stream);
+            return if (agent.stream.active) "" else null;
         }
 
         /// Logs a `host` trace line for one of main's events. Only a worker
@@ -4090,7 +4080,6 @@ const NoopBridge = struct {
             .active_tool_count = app.shell.activeToolActivityCount(),
             .focused_entry_id = app.shell.focusedToolEntryId(),
             .focused_activity_kind = app.shell.focusedToolActivityKind(),
-            .activity = app.shell.activityProjection(),
         };
     }
 
@@ -4858,21 +4847,20 @@ test "manual compaction schedules initial repaint animation and terminal expiry 
     defer app.deinit();
     const id = app.agent().worker.compaction.begin(.manual, null, 1_000);
     app.agent().worker.compaction.running(id, .summary);
-    const presenter = NoopBridge.lifecyclePresenter(&app);
-    try std.testing.expect(!Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), presenter, 1_000));
+    try std.testing.expect(!Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), 1_000));
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
     try std.testing.expectEqual(@as(usize, 1), app.agent().worker.compaction_reads);
     try std.testing.expect(!app.agent().stream.active);
     app.shell.shimmer_active = true;
     app.shell.render_requests.animation_visible = true;
     app.shell.render_requests.animation_next_deadline_ms = 1_050;
-    try std.testing.expect(Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), presenter, 1_050));
+    try std.testing.expect(Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), 1_050));
     try std.testing.expect(app.shell.render_requests.hasReason(.animation));
     app.shell.render_requests.clearReason(.animation);
     app.agent().worker.compaction.settle(id, .{ .outcome = .no_op }, 1_100);
-    try std.testing.expect(!Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), presenter, 2_599));
+    try std.testing.expect(!Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), 2_599));
     try std.testing.expect(!app.agent().worker.compaction.snapshot.operation.?.dismissed);
-    try std.testing.expect(!Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), presenter, 2_600));
+    try std.testing.expect(!Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), 2_600));
     try std.testing.expect(app.agent().worker.compaction.snapshot.operation.?.dismissed);
     try std.testing.expect(!app.agent().stream.active);
 }
@@ -4890,15 +4878,15 @@ test "core.app_worker_runtime advances visible animation exactly at its deadline
     app.shell.render_requests.animation_next_deadline_ms = 1_050;
     const before = app.shell.render_requests.visibleAnimationPhase();
 
-    try std.testing.expect(!Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app), 1_049));
+    try std.testing.expect(!Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), 1_049));
     try std.testing.expectEqual(before, app.shell.render_requests.visibleAnimationPhase());
     try std.testing.expect(!app.shell.render_requests.hasReason(.animation));
 
-    try std.testing.expect(Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app), 1_050));
+    try std.testing.expect(Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), 1_050));
     try std.testing.expectEqual(before, app.shell.render_requests.visibleAnimationPhase());
     try std.testing.expect(app.shell.render_requests.hasReason(.animation));
 
-    try std.testing.expect(!Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app), 1_050));
+    try std.testing.expect(!Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), 1_050));
     try std.testing.expectEqual(before, app.shell.render_requests.visibleAnimationPhase());
 }
 
@@ -4917,7 +4905,6 @@ test "core.app_worker_runtime keeps visible animation alive after native history
     try std.testing.expect(Runtime(FakeApp).advanceVisibleAnimation(
         &app,
         (&app).agent(),
-        NoopBridge.lifecyclePresenter(&app),
         1,
     ));
     try std.testing.expect(app.shell.render_requests.hasReason(.animation));
@@ -4985,7 +4972,7 @@ test "core.app_worker_runtime keeps frames coming while a resend's status shows,
         .attempt = 4,
     });
     app.shell.render_requests = .{ .animation_visible = true, .animation_next_deadline_ms = 1 };
-    try std.testing.expect(Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app), 1));
+    try std.testing.expect(Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), 1));
     try std.testing.expect(app.shell.render_requests.hasReason(.animation));
 
     // A wait has no bullet, and the recovery module refreshes its countdown
@@ -4996,7 +4983,7 @@ test "core.app_worker_runtime keeps frames coming while a resend's status shows,
         .attempt = 4,
     });
     app.shell.render_requests = .{ .animation_visible = true, .animation_next_deadline_ms = 1 };
-    try std.testing.expect(!Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app), 1));
+    try std.testing.expect(!Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), 1));
     try std.testing.expect(!app.shell.render_requests.hasReason(.animation));
 }
 
@@ -9470,7 +9457,6 @@ const FlushApp = struct {
             .active_tool_count = 0,
             .focused_entry_id = null,
             .focused_activity_kind = null,
-            .activity = .none,
         };
     }
 
