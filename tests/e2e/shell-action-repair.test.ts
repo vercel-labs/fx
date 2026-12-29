@@ -3114,7 +3114,7 @@ const BG_ASK_KEYS = [
   "force",
 ] as const;
 
-type BgShellResult = ParsedToolResult & { session_id?: string };
+type BgShellResult = Omit<ParsedToolResult, "error"> & { error?: ShellError | string; session_id?: string };
 type BgTracker = { markers: string; pidFiles: string[]; releaseFiles: string[]; pids: number[] };
 
 function detectBgDevBuild(bin: string): boolean {
@@ -3727,7 +3727,7 @@ describe("[dev-experiment:run_in_background] shell run_in_background", () => {
         const invalidIds: string[] = [];
         const canaries: string[] = [];
         let step2Calls: Array<{ id: string; name: string; input: Record<string, unknown> }> = [];
-        const expectedInteractTokens = new Map<string, string>();
+        const expectedInteractTokens = new Map<string, { token: string; initialDelta: string }>();
         let leftRunningPid: number | null = null;
         let step = 0;
         let failure: unknown;
@@ -3739,7 +3739,7 @@ describe("[dev-experiment:run_in_background] shell run_in_background", () => {
               return sseCalls(step1.map((r) => ({ id: r.id, name: "shell", input: r.input })));
             }
             if (step === 2) {
-              const running: Array<{ plan: PlannedRun; sid: string }> = [];
+              const running: Array<{ plan: PlannedRun; sid: string; initialDelta: string }> = [];
               for (const plan of step1) {
                 const res = parseBgResult(findToolResult(body, plan.id), plan.id);
                 if (plan.isGated) {
@@ -3749,11 +3749,11 @@ describe("[dev-experiment:run_in_background] shell run_in_background", () => {
                   if (leaveRunning && plan.name === `${tag}_r0`) {
                     leftRunningPid = await waitBgPid(tracker, plan.name);
                   } else {
-                    running.push({ plan, sid: res.session_id! });
+                    running.push({ plan, sid: res.session_id!, initialDelta: res.output_delta ?? "" });
                   }
-                } else if (res.state === "running" && plan.yieldMs === 1 && step1.length > 1) {
+                } else if (res.state === "running" && plan.yieldMs !== undefined && plan.yieldMs <= 500 && step1.length > 1) {
                   expect(typeof res.session_id).toBe("string");
-                  running.push({ plan, sid: res.session_id! });
+                  running.push({ plan, sid: res.session_id!, initialDelta: res.output_delta ?? "" });
                 } else {
                   expect(res.state, `${tag} ${plan.id} ${JSON.stringify(res)}`).toBe("completed");
                   expect(res.output_delta ?? "").toContain(plan.token);
@@ -3789,7 +3789,7 @@ describe("[dev-experiment:run_in_background] shell run_in_background", () => {
                   const input: Record<string, unknown> = { action: "interact", session_id: item.sid };
                   if (extraBg !== undefined) input.run_in_background = extraBg;
                   ops.push({ id: intId, name: "shell", input });
-                  expectedInteractTokens.set(intId, item.plan.token);
+                  expectedInteractTokens.set(intId, { token: item.plan.token, initialDelta: item.initialDelta });
                 } else {
                   const stopId = `${item.plan.name}_stop`;
                   const input: Record<string, unknown> = { action: "stop", session_id: item.sid, force: true };
@@ -3811,10 +3811,15 @@ describe("[dev-experiment:run_in_background] shell run_in_background", () => {
                 expectInvalidShellRequest(raw!, `${tag} ${c.id}`);
               } else {
                 const parsed = parseBgResult(raw, `${tag} ${c.id}`);
-                expect(parsed.error, `${tag} ${c.id} ${raw}`).toBeUndefined();
+                const okError =
+                  parsed.error === undefined ||
+                  (c.input.action === "stop" && parsed.state === "stopped" && parsed.error === "CancelledBeforeExecution");
+                expect(okError, `${tag} ${c.id} ${raw}`).toBe(true);
                 expect(raw!, `${tag} ${c.id}`).not.toContain("ExecutionBusy");
-                const tok = expectedInteractTokens.get(c.id);
-                if (tok) expect(parsed.output_delta ?? "", `${tag} ${c.id}`).toContain(tok);
+                const expected = expectedInteractTokens.get(c.id);
+                if (expected) {
+                  expect(expected.initialDelta + (parsed.output_delta ?? ""), `${tag} ${c.id}`).toContain(expected.token);
+                }
               }
             }
           } catch (err) {

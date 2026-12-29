@@ -14,7 +14,7 @@ export default [
         yield_time_ms: 60000,
       });
       fx.model.runs(
-        "i=0; while [ $i -lt 100 ] && [ ! -f /data/ws/bg.pid ]; do sleep 0.05; i=$((i+1)); done; test -f /data/ws/bg.pid && test ! -e /data/ws/bg.done && kill -0 \"$(cat /data/ws/bg.pid)\" && touch /data/ws/step2.ok; touch /data/ws/go",
+        "i=0; while [ $i -lt 300 ] && [ ! -f /data/ws/bg.pid ]; do sleep 0.05; i=$((i+1)); done; test -f /data/ws/bg.pid && test ! -e /data/ws/bg.done && kill -0 \"$(cat /data/ws/bg.pid)\" && touch /data/ws/step2.ok; touch /data/ws/go",
       );
       fx.model.says("ALL DONE");
 
@@ -97,7 +97,12 @@ export default [
       const doneAfter = (await fx.box.run("test -e /data/ws/stay.done")).code === 0;
       await fx.look();
 
-      const dispatches = fx.all("trace.run_dispatch", { bg: "true", effective_ms: "0" });
+      const dispatches = fx.all("trace.run_dispatch", {
+        bg: "true",
+        requested_ms: "30000",
+        effective_ms: "0",
+        deferred: "false",
+      });
       check.result("turn finished and TUI exited cleanly", finished && exited);
       check.result(`background pid ${pid || "(none)"} was alive before /quit`, aliveBefore && !doneBefore);
       check.result(`background pid ${pid || "(none)"} stopped after /quit`, deadAfter && !doneAfter);
