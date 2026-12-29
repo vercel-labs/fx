@@ -254,6 +254,13 @@ pub const Clipboard = struct {
     }
 };
 
+/// The host's decision for a single `libfx` host-tool permission request.
+pub const HostPermissionOutcome = enum {
+    allow_once,
+    deny,
+    cancelled,
+};
+
 pub fn current() Capabilities {
     return capabilitiesForTarget(builtin.target.cpu.arch, builtin.target.os.tag);
 }

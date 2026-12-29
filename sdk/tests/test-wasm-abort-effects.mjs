@@ -84,6 +84,7 @@ const imports = [
   ["fx", "fx_session_commit", i32Params(9)],
   ["fx", "fx_session_remove", i32Params(2)],
   ["fx", "fx_host_tool_call", i32Params(9)],
+  ["fx", "fx_permission_ask", i32Params(2)],
   ["fx", "fx_oauth_session_commit", i32Params(7)],
   ["fx", "fx_oauth_session_remove", i32Params(2)],
   ["fx", "fx_config_set", i32Params(4)],
@@ -108,6 +109,7 @@ const effects = [
   ["session_commit", [...span("session"), ...span("bytes"), ...i32(0), ...i32(0), ...i32(revisionBuffer), ...i32(64), ...i32(revisionLength), ...call("fx_session_commit")]],
   ["session_remove", [...span("session"), ...call("fx_session_remove")]],
   ["host_tool_call", [...span("tool"), ...span("args"), ...i32(responseBuffer), ...i32(64), ...i32(statusOut), ...span("callId"), ...call("fx_host_tool_call")]],
+  ["permission_ask", [...span("args"), ...call("fx_permission_ask")]],
   ["oauth_session_commit", [...span("bytes"), ...i32(0), ...i32(0), ...i32(revisionBuffer), ...i32(64), ...i32(revisionLength), ...call("fx_oauth_session_commit")]],
   ["oauth_session_remove", [...i32(0), ...i32(0), ...call("fx_oauth_session_remove")]],
   ["config_set", [...span("configId"), ...span("configValue"), ...call("fx_config_set")]],
@@ -156,7 +158,7 @@ function effectsModule() {
 // module's wait on stdin; `respond` answers each request.
 async function runEffects(release, respond = () => new Response("ok", { status: 200 })) {
   const calls = {
-    fetch: 0, exec: 0, readFile: 0, commit: 0, remove: 0, hostTool: 0,
+    fetch: 0, exec: 0, readFile: 0, commit: 0, remove: 0, hostTool: 0, permission: 0,
     oauthCommit: 0, oauthRemove: 0, configSet: 0, historyAppend: 0, historyClear: 0,
     journalFlush: 0, openUrl: 0, clipboard: 0,
   };
@@ -194,6 +196,7 @@ async function runEffects(release, respond = () => new Response("ok", { status: 
       calls.hostTool += 1;
       return { content: "done", isError: false };
     },
+    permissionAnswerer: () => { calls.permission += 1; return "allow_once"; },
     oauthSessionStore: {
       load: () => null,
       commit() {
@@ -252,7 +255,7 @@ const live = await runEffects((runtime) => {
   runtime.write("x");
 });
 assert.deepEqual(live.calls, {
-  fetch: 2, exec: 1, readFile: 1, commit: 1, remove: 1, hostTool: 1,
+  fetch: 2, exec: 1, readFile: 1, commit: 1, remove: 1, hostTool: 1, permission: 1,
   oauthCommit: 1, oauthRemove: 1, configSet: 1, historyAppend: 1, historyClear: 1,
   journalFlush: 1, openUrl: 1, clipboard: 1,
 }, "a running module reaches every host effect");
@@ -307,7 +310,7 @@ assert.equal(aborted.statuses.steering_yield, 0, "the module reads no yield requ
 assert.deepEqual(afterAbort, { steer: "no prompt is running", handoff: false, yield: false, error: firstAbort }, "after abort() steering stays closed, also when a prompt opens it, and the first abort's error stays");
 assert.equal(aborted.code, 130, "abort() settles exited with 130");
 assert.deepEqual(aborted.calls, {
-  fetch: 0, exec: 0, readFile: 0, commit: 0, remove: 0, hostTool: 0,
+  fetch: 0, exec: 0, readFile: 0, commit: 0, remove: 0, hostTool: 0, permission: 0,
   oauthCommit: 0, oauthRemove: 0, configSet: 0, historyAppend: 0, historyClear: 0,
   journalFlush: 0, openUrl: 0, clipboard: 0,
 }, `no host effect runs after abort(): ${JSON.stringify(aborted.statuses)}`);
@@ -319,6 +322,7 @@ assert.deepEqual(aborted.statuses, {
   session_commit: -1,
   session_remove: -1,
   host_tool_call: -2,
+  permission_ask: -1,
   oauth_session_commit: -1,
   oauth_session_remove: -1,
   config_set: -1,

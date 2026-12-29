@@ -285,6 +285,26 @@ On the native backend, calls to idempotent tools from one model response run at 
 
 `tools` can also be an object keyed by tool name. Add `{ name: "web_search", providerExecuted: true }` for AI Gateway's web search, which runs at the provider instead of in your code.
 
+### Tool permissions
+
+Pass `onPermission(request, { signal })` to gate host-tool calls before `execute()` runs (currently experimental in dev):
+
+```js
+const agent = createFxAgent({
+  tools,
+  async onPermission(request, { signal }) {
+    if (request.toolName === "read_note") return "allow_once";
+    return await promptUser(request, { signal }); // "allow_once" | "deny"
+  },
+});
+```
+
+- **Request snapshot:** `{ toolName, input, sessionId, toolCallId, options: ["allow_once", "deny"] }`. `input` and `options` are cloned, so mutating them inside `onPermission` does not alter `execute()` or later calls.
+- **Default:** omitting `onPermission` runs host tools without asking (`allow_once`).
+- **Fail-closed:** throwing, rejecting, or returning any value other than `"allow_once"` is treated as `"deny"`.
+- **Cancellation:** pending hooks stay open until the turn is cancelled or the agent closes, which aborts `signal`. To add a timeout, race against `AbortSignal.timeout(ms)` or `Promise.race` returning `"deny"`. Late resolutions are ignored.
+- **WebAssembly without JSPI:** supplying `onPermission` on WebAssembly when JSPI is unavailable is rejected synchronously for Node `createFxAgent({ backend: "wasm" })`, on creation for `createFxEngine()`, and on first session open for `libfx/browser` `createFxAgent()` or Node `backend: "auto"` fallback when no native addon is available, instead of hanging or allowing.
+
 ### MCP and skills
 
 ```js

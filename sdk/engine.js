@@ -1,7 +1,7 @@
 // The fx engine: options, sessions, journals and checkpoints, prompts,
 // tools, and errors. It runs on the runtime its caller supplies, the native
 // addon or the WebAssembly host, and loads neither itself.
-import { maxCoreMessageBytes } from "./core-output.js";
+import { answerPermission, maxCoreMessageBytes, normalizeObserve } from "./core-output.js";
 import { codexSubscription } from "./chatgpt.js";
 import { customProviderDefinition, customProviderSpec } from "./custom-provider.js";
 import { googleApiKeySpec, googlePlanSpec } from "./google.js";
@@ -159,37 +159,6 @@ export function normalizeModelChoice(options) {
   };
 }
 
-// Checks the observer given as `observe`, or as `hooks` (its deprecated name), and returns it
-// normalized, or undefined when neither is given. Error texts name the option the caller used.
-// Each property is read once, so an accessor can't show the checks one value and fx another.
-function normalizeObserve(options) {
-  const { observe, hooks } = options;
-  if (observe !== undefined && hooks !== undefined) {
-    throw new TypeError("pass observe or hooks, not both; hooks is the old name of observe");
-  }
-  const name = observe === undefined ? "hooks" : "observe";
-  const observer = observe === undefined ? hooks : observe;
-  if (observer === undefined) return undefined;
-  if (!observer || typeof observer !== "object" || Array.isArray(observer)) throw new TypeError(`${name} must be an object with onEvent()`);
-  const { onEvent, onError, captureContent, parent } = observer;
-  if (typeof onEvent !== "function") throw new TypeError(`${name} must be an object with onEvent()`);
-  if (onError !== undefined && typeof onError !== "function") throw new TypeError(`${name}.onError must be a function`);
-  if (captureContent !== undefined && typeof captureContent !== "boolean") throw new TypeError(`${name}.captureContent must be a boolean`);
-  const normalized = {
-    captureContent: captureContent === true,
-    onEvent: onEvent.bind(observer),
-    ...(onError === undefined ? {} : { onError: onError.bind(observer) }),
-    ...(parent === undefined ? {} : { parent: { ...parent } }),
-  };
-  if (normalized.parent !== undefined) {
-    for (const field of ["rootSessionId", "sessionId", "turnId", "callId"]) {
-      const id = normalized.parent[field];
-      if (typeof id !== "string" || id.length === 0 || id.length > 1024) throw new TypeError(`${name}.parent.${field} must be a bounded identity`);
-    }
-  }
-  return normalized;
-}
-
 export function normalizeAgentOptions(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new TypeError("createFxEngine() options must be an object");
@@ -233,7 +202,7 @@ export function normalizeAgentOptions(value) {
   for (const name of ["onCredentials", "refreshLock"]) {
     if (!subscription && options[name] !== undefined) throw new TypeError(`${name} needs provider "codex" or "grok"`);
   }
-  for (const name of ["credentials", "onCredentials", "refreshLock"]) {
+  for (const name of ["credentials", "onCredentials", "refreshLock", "onPermission"]) {
     if (options[name] !== undefined && typeof options[name] !== "function") throw new TypeError(`${name} must be a function`);
   }
   Object.assign(options, normalizeModelChoice(options));
@@ -1738,6 +1707,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     if (isError && content === "") content = `Tool ${String(name)} failed without a message`;
     return { content, isError, rich, cancelled: controller.signal.aborted || !isCurrentTurn(turn) };
   };
+  const askHostPermission = (params, sendResult) => answerPermission(params, sessionId, activeTurn, isCurrentTurn, options.onPermission, emit, sendResult);
   emit("runtime.start");
   const runtimeOptions = {
     ...options,
@@ -1745,6 +1715,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     args: ["acp"],
     env: agentEnvironment(options),
     hostToolExecutor: executeHostTool,
+    permissionAnswerer: askHostPermission,
     journalFlush: () => journalSettled(),
     onTransportChunk(byteLength) {
       const turn = activeTurn;
@@ -1854,6 +1825,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     for (const entry of followUps.splice(0)) entry.rejectTurn?.(error);
     const turn = activeTurn;
     turn?.failImagePrep(error);
+    if (turn) for (const controller of turn.toolControllers) controller.abort();
     for (const waiter of pending.values()) waiter.reject(error);
     pending.clear();
     emit("runtime.exit", { code });
@@ -1887,16 +1859,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   });
   async function handleControlMessage(message) {
     if (message.method === "session/request_permission") {
-      const turn = activeTurn;
-      if (!isCurrentTurn(turn)) return;
-      emit("permission.request", { request: message.params });
-      if (!isCurrentTurn(turn)) return;
-      let optionId = null;
-      try { optionId = await options.onPermission?.(message.params); } catch {}
-      if (!isCurrentTurn(turn)) return;
-      emit("permission.resolve", { optionId });
-      if (!isCurrentTurn(turn)) return;
-      send({ jsonrpc: "2.0", id: message.id, result: optionId ? { outcome: { outcome: "selected", optionId } } : { outcome: { outcome: "cancelled" } } });
+      await askHostPermission(message.params, (result) => send({ jsonrpc: "2.0", id: message.id, result }));
       return;
     }
     if (message.method === "libfx/journal_flush") {
@@ -1935,8 +1898,8 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     await request("initialize", {
       protocolVersion: 1,
       clientCapabilities: {
-        ...(hostTools.descriptors.length || instructions
-          ? { libfx: { tools: hostTools.descriptors, instructions } }
+        ...(hostTools.descriptors.length || instructions || options.onPermission
+          ? { libfx: { tools: hostTools.descriptors, instructions, ...(options.onPermission ? { hostToolPermission: true } : {}) } }
           : {}),
       },
     });
@@ -2727,6 +2690,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         queueMicrotask(runNextFollowUp);
         queueMicrotask(() => { void maybeCheckpoint(); });
         runtime.closeSteering?.();
+        for (const controller of toolControllers) controller.abort();
         toolControllers.clear();
         if (discardedBytes) emit("output.discarded", { reason: "cancelled", bytes: discardedBytes });
         for (const waiter of waiters.splice(0)) {

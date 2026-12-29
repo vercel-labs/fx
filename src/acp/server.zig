@@ -540,6 +540,7 @@ pub const ServerState = struct {
     ending: bool = false,
     host_tools: host_tool_runtime.Runtime = .{},
     host_instructions: []u8 = &.{},
+    host_tool_permission: bool = false,
     outbound_mutex: std.Io.Mutex = .init,
     outbound_cond: std.Io.Condition = .init,
     outbound_closed: bool = false,
@@ -3985,6 +3986,7 @@ const InitializeRequest = struct {
     client_elicitation: elicitation.Capabilities = .{},
     host_tools: host_tool_runtime.Runtime = .{},
     host_instructions: []u8 = &.{},
+    host_tool_permission: bool = false,
 
     fn deinit(self: *InitializeRequest, alloc: Allocator) void {
         self.host_tools.deinit();
@@ -4041,6 +4043,10 @@ fn parseInitializeRequest(
     if (allow_libfx) {
         if (capabilities.object.get("libfx")) |libfx| {
             if (libfx != .object) return error.InvalidInitializeParams;
+            if (libfx.object.get("hostToolPermission")) |flag| {
+                if (flag != .bool) return error.InvalidInitializeParams;
+                request.host_tool_permission = flag.bool;
+            }
             request.host_tools = try host_tool_runtime.Runtime.initWithProviderRegistry(
                 alloc,
                 libfx.object.get("tools"),
@@ -4070,6 +4076,32 @@ test "ACP initialize owns libfx tools and instructions" {
     try std.testing.expectEqual(@as(usize, 1), request.host_tools.tools.len);
     try std.testing.expectEqualStrings("lookup", request.host_tools.tools[0].name);
     try std.testing.expectEqualStrings("Be concise.", request.host_instructions);
+}
+
+test "ACP initialize validates libfx hostToolPermission only when libfx is allowed" {
+    const alloc = std.testing.allocator;
+    for ([_]struct { libfx: []const u8, allow: bool, expected: bool }{
+        .{ .libfx = "{}", .allow = true, .expected = false },
+        .{ .libfx = "{\"hostToolPermission\":true}", .allow = true, .expected = true },
+        .{ .libfx = "{\"hostToolPermission\":false}", .allow = true, .expected = false },
+        .{ .libfx = "{\"hostToolPermission\":true}", .allow = false, .expected = false },
+        .{ .libfx = "{\"hostToolPermission\":\"yes\"}", .allow = false, .expected = false },
+    }) |case| {
+        const params = try alloc.print("{{\"protocolVersion\":1,\"clientCapabilities\":{{\"libfx\":{s}}}}}", .{case.libfx});
+        defer alloc.free(params);
+        var req = try parseInitializeRequest(alloc, params, case.allow);
+        defer req.deinit(alloc);
+        try std.testing.expectEqual(case.expected, req.host_tool_permission);
+    }
+    for ([_][]const u8{
+        "{\"tools\":[{\"name\":\"lookup\",\"description\":\"Lookup\",\"inputSchema\":{\"type\":\"object\"}}],\"instructions\":\"Be concise.\",\"hostToolPermission\":\"yes\"}",
+        "{\"hostToolPermission\":null}",
+        "{\"hostToolPermission\":1}",
+    }) |libfx| {
+        const params = try alloc.print("{{\"protocolVersion\":1,\"clientCapabilities\":{{\"libfx\":{s}}}}}", .{libfx});
+        defer alloc.free(params);
+        try std.testing.expectError(error.InvalidInitializeParams, parseInitializeRequest(alloc, params, true));
+    }
 }
 
 test "ACP initialize accepts registered provider-executed libfx tools" {
@@ -5049,6 +5081,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     if (state.host_instructions.len > 0) alloc.free(state.host_instructions);
     state.host_instructions = request.host_instructions;
     request.host_instructions = &.{};
+    state.host_tool_permission = request.host_tool_permission;
     debug_trace.logf("acp", "libfx host capabilities tools={d} instructions_bytes={d}", .{
         state.host_tools.tools.len,
         state.host_instructions.len,

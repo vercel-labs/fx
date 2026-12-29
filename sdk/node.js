@@ -758,6 +758,12 @@ export function createFxAgent(options = {}) {
   // Options that are not an object get the factory's own error.
   if (!options || typeof options !== "object" || Array.isArray(options)) return createDurableFxAgent(options);
   const { handOffOnSigterm = true, ...agentOptions } = options;
+  if (agentOptions.onPermission !== undefined && typeof agentOptions.onPermission !== "function") {
+    throw new TypeError("onPermission must be a function");
+  }
+  if (agentOptions.backend === "wasm" && agentOptions.onPermission !== undefined && !supportsJspi()) {
+    throw jspiFallbackError("agent", null, undefined);
+  }
   const within = sigtermBound(handOffOnSigterm);
   const agent = createDurableFxAgent(agentOptions);
   if (within !== null) watchSigterm(agent, within);

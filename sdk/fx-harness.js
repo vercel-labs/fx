@@ -22,6 +22,10 @@ export function fxHarness({ createEngine, defaultApiKey = async () => undefined 
     for (const name of ["env", "persistence", "checkpointAfterBytes", "sessionId", "inputsDurable", "toolContext"]) {
       if (Object.hasOwn(engineOptions, name)) throw new TypeError(`createFxAgent() does not accept ${name}`);
     }
+    const { onPermission } = engineOptions;
+    if (onPermission !== undefined && typeof onPermission !== "function") {
+      throw new TypeError("onPermission must be a function");
+    }
     // Read once: the engine of each session gets this copy, so it runs the
     // tools that were checked here, and reruns only those checked idempotent.
     const tools = toolSnapshot(engineOptions.tools);
@@ -42,6 +46,7 @@ export function fxHarness({ createEngine, defaultApiKey = async () => undefined 
           ...withSettings(engineOptions, settings),
           ...(apiKey === undefined ? {} : { apiKey }),
           ...(tools === undefined ? {} : { tools: ready === undefined ? tools : claimedTools(tools, ready) }),
+          ...(onPermission === undefined ? {} : { onPermission: ready === undefined ? onPermission : claimedPermission(onPermission, ready) }),
           sessionId,
           [credentialMemory]: credentials,
           // The core folds the session from the marks on each record.
@@ -220,6 +225,31 @@ function claimedTools(tools, ready) {
   if (Array.isArray(tools)) return tools.map(claimed);
   if (tools && typeof tools === "object") return Object.fromEntries(Object.entries(tools).map(([key, tool]) => [key, claimed(tool)]));
   return tools;
+}
+
+// Wait for the worker's claim before asking the host for permission; if the
+// claim fails, stay silent until the speculative turn cancels on handoff.
+function claimedPermission(onPermission, ready) {
+  if (ready === undefined || typeof onPermission !== "function") return onPermission;
+  return async (request, context) => {
+    const signal = context?.signal;
+    if (signal?.aborted) return "deny";
+    let onAbort;
+    const aborted = new Promise((resolve) => { onAbort = () => resolve(false); });
+    signal?.addEventListener("abort", onAbort, { once: true });
+    let claimed;
+    try {
+      claimed = await Promise.race([Promise.resolve(ready).then((value) => Boolean(value), () => false), aborted]);
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+    }
+    if (signal?.aborted) return "deny";
+    if (!claimed) {
+      if (signal) await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+      return "deny";
+    }
+    return onPermission(request, context);
+  };
 }
 
 // The tools whose cut-off calls run again. Every tool the host runs must say

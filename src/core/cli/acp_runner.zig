@@ -91,6 +91,10 @@ pub const Config = struct {
     /// every other host, whose journal waits on a `libfx/journal_flush`
     /// request.
     journal_flush: ?*const fn () error{JournalFlushFailed}!void = null,
+    /// How a host that cannot await an ACP response asks for host-tool
+    /// permission: fx-core.wasm calls its JSPI import. Null for every other
+    /// host, which uses `session/request_permission`.
+    host_permission_ask: ?*const fn ([]const u8) host.HostPermissionOutcome = null,
     /// Aborts the model request a libfx host has open for fx: the Node
     /// addon's fetch bridge. fx calls it when it takes the host's cancel,
     /// after it marks the turn cancelling and sets the cancel flags, so the
