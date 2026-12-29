@@ -1,0 +1,1364 @@
+const std = @import("std");
+const builtin = @import("builtin");
+
+const builtin_context = @import("../../../../builtins/context.zig");
+const builtin_tools = @import("../../../../builtins/tools.zig");
+const edit_file_impl = @import("../../../../tools/filesystem/edit_file.zig");
+const write_file_impl = @import("../../../../tools/filesystem/write_file.zig");
+const managed_execution = @import("../../../execution/managed_execution.zig");
+const lifecycle_hooks = @import("../../../hooks/hooks.zig");
+const hooks_host = @import("../../../hooks_host/hooks_host.zig");
+const approval_prompt = @import("../../../permissions/approval_prompt.zig");
+const permission_auto_classifier = @import("../../../permissions/auto_classifier.zig");
+const command_admission = @import("../../../permissions/command_admission.zig");
+const permission_request = @import("../../../permissions/permission_request.zig");
+const permissions = @import("../../../permissions/permissions.zig");
+const session_runtime = @import("../../../session/session.zig");
+const debug_trace = @import("../../../shared/debug_trace.zig");
+const io_mod = @import("../../../shared/io.zig");
+const profile_paths = @import("../../../shared/profile_paths.zig");
+const types = @import("../../../shared/types.zig");
+const shell_resolver = @import("../../../terminal/shell_resolver.zig");
+const command_output_content = @import("../../../tooling/command_output_content.zig");
+const file_mutation_contract = @import("../../../tooling/file_mutation_contract.zig");
+const model_tool_schema = @import("../../../tooling/model_tool_schema.zig");
+const tool_admission = @import("../../../tooling/tool_admission.zig");
+const tool_dispatch = @import("../../../tooling/tool_dispatch.zig");
+const tool_runtime = @import("../../../tooling/tool_runtime.zig");
+const pathing = @import("../../../workspace/pathing.zig");
+const worker_runtime = @import("../../worker_runtime.zig");
+const runtime_agent = @import("../agent.zig");
+const runtime_config = @import("../config.zig");
+const runtime_deps = @import("../deps.zig");
+const runtime_lifecycle = @import("../lifecycle.zig");
+const observation = @import("../observation.zig");
+const runtime_orchestrator = @import("../orchestrator.zig");
+const tool_contracts = @import("../tool_contracts.zig");
+const support = @import("support.zig");
+
+const Allocator = std.mem.Allocator;
+const ToolCall = types.ToolCall;
+const ToolExecutionRequest = tool_contracts.ToolExecutionRequest;
+const ToolExecutionResult = tool_contracts.ToolExecutionResult;
+const FakeAgentRuntimeDeps = support.FakeAgentRuntimeDeps;
+const FakeGateway = support.FakeGateway;
+const PromptFixture = support.PromptFixture;
+const toolCall = support.toolCall;
+const countNeedle = support.countNeedle;
+
+const expected_shell_parallel_sentence =
+    "All calls in one step run in parallel; for order, chain with && or use a later step.";
+
+extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+const FifoGate = struct {
+    path_z: [:0]u8,
+    fd: std.c.fd_t,
+    released: std.atomic.Value(bool) = .init(false),
+
+    fn create(alloc: Allocator, dir_path: []const u8, name: []const u8) !FifoGate {
+        if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+        const path_z = try std.Io.Dir.path.joinZ(alloc, &.{ dir_path, name });
+        errdefer alloc.free(path_z);
+        if (mkfifo(path_z.ptr, 0o600) != 0) return error.FifoCreateFailed;
+        const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDWR, .NONBLOCK = true }, @as(std.c.mode_t, 0));
+        if (fd < 0) return error.FifoOpenFailed;
+        return .{ .path_z = path_z, .fd = fd };
+    }
+
+    fn release(self: *FifoGate) void {
+        if (self.released.swap(true, .seq_cst)) return;
+        const msg = "go\n";
+        _ = std.c.write(self.fd, msg.ptr, msg.len);
+    }
+
+    fn deinit(self: *FifoGate, alloc: Allocator) void {
+        self.release();
+        _ = std.c.close(self.fd);
+        alloc.free(self.path_z);
+    }
+};
+
+const ObservedKind = enum { tool_start, tool_end, tool_result };
+
+const ObservedRecord = struct {
+    kind: ObservedKind,
+    call_id: []u8,
+    status: []u8,
+};
+
+const ObserverCapture = struct {
+    alloc: Allocator,
+    mutex: std.Io.Mutex = .init,
+    records: std.ArrayList(ObservedRecord) = .empty,
+    active: usize = 0,
+    max_active: usize = 0,
+    observer: observation.Observer = undefined,
+
+    fn init(self: *ObserverCapture, alloc: Allocator) void {
+        self.* = .{ .alloc = alloc };
+        self.observer = .{ .sink = .{ .context = self, .emit_fn = emit } };
+    }
+
+    fn deinit(self: *ObserverCapture) void {
+        for (self.records.items) |rec| {
+            self.alloc.free(rec.call_id);
+            self.alloc.free(rec.status);
+        }
+        self.records.deinit(self.alloc);
+    }
+
+    fn emit(raw: *anyopaque, _: usize, event: observation.Event) void {
+        const self: *ObserverCapture = @ptrCast(@alignCast(raw));
+        const info: ?struct { ObservedKind, []const u8, []const u8 } = switch (event) {
+            .tool_start => |ev| .{ .tool_start, ev.call.id, "" },
+            .tool_end => |ev| .{ .tool_end, ev.call.id, ev.status },
+            .tool_result => |ev| .{ .tool_result, ev.call.id, @tagName(ev.status) },
+            else => null,
+        };
+        const fields = info orelse return;
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (fields[0] == .tool_start) {
+            self.active += 1;
+            if (self.active > self.max_active) self.max_active = self.active;
+        } else if (fields[0] == .tool_end and self.active > 0) {
+            self.active -= 1;
+        }
+        const id = self.alloc.dupe(u8, fields[1]) catch return;
+        errdefer self.alloc.free(id);
+        const st = self.alloc.dupe(u8, fields[2]) catch return;
+        self.records.append(self.alloc, .{ .kind = fields[0], .call_id = id, .status = st }) catch {
+            self.alloc.free(st);
+            self.alloc.free(id);
+        };
+    }
+
+    fn count(self: *const ObserverCapture, kind: ObservedKind) usize {
+        var n: usize = 0;
+        for (self.records.items) |r| if (r.kind == kind) {
+            n += 1;
+        };
+        return n;
+    }
+
+    fn countFor(self: *const ObserverCapture, kind: ObservedKind, id: []const u8) usize {
+        var n: usize = 0;
+        for (self.records.items) |r| if (r.kind == kind and std.mem.eql(u8, r.call_id, id)) {
+            n += 1;
+        };
+        return n;
+    }
+
+    fn hasStatus(self: *const ObserverCapture, kind: ObservedKind, id: []const u8, status: []const u8) bool {
+        for (self.records.items) |r| {
+            if (r.kind == kind and std.mem.eql(u8, r.call_id, id) and std.mem.eql(u8, r.status, status)) return true;
+        }
+        return false;
+    }
+
+    fn expectResultOrder(self: *const ObserverCapture, expected_ids: []const []const u8) !void {
+        var seen: usize = 0;
+        for (self.records.items) |r| {
+            if (r.kind != .tool_result) continue;
+            try std.testing.expect(seen < expected_ids.len);
+            try std.testing.expectEqualStrings(expected_ids[seen], r.call_id);
+            seen += 1;
+        }
+        try std.testing.expectEqual(expected_ids.len, seen);
+    }
+};
+
+const TraceCapture = struct {
+    alloc: Allocator,
+    tmp: std.testing.TmpDir,
+    root: []u8,
+    path: []u8,
+
+    fn start(alloc: Allocator, scopes: []const u8) !TraceCapture {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        errdefer alloc.free(root);
+        const path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+        errdefer alloc.free(path);
+        debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, path, scopes);
+        return .{ .alloc = alloc, .tmp = tmp, .root = root, .path = path };
+    }
+
+    fn finishAndRead(self: *TraceCapture) ![]u8 {
+        debug_trace.shutdown();
+        return support.readTraceFile(self.alloc, self.path, 512 * 1024);
+    }
+
+    fn deinit(self: *TraceCapture) void {
+        debug_trace.resetForTest();
+        self.alloc.free(self.path);
+        self.alloc.free(self.root);
+        self.tmp.cleanup();
+    }
+};
+
+const CommitTracker = struct {
+    commits: std.atomic.Value(usize) = .init(0),
+    cancels: std.atomic.Value(usize) = .init(0),
+    fn commitFn(raw: *anyopaque, _: u64) anyerror!void {
+        _ = (@as(*CommitTracker, @ptrCast(@alignCast(raw)))).commits.fetchAdd(1, .seq_cst);
+    }
+    fn cancelFn(raw: *anyopaque, _: u64) void {
+        _ = (@as(*CommitTracker, @ptrCast(@alignCast(raw)))).cancels.fetchAdd(1, .seq_cst);
+    }
+};
+
+fn writeTmpFile(dir: std.Io.Dir, name: []const u8, contents: []const u8) !void {
+    const io = io_mod.getIo();
+    var file = try dir.createFile(io, name, .{ .truncate = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, contents);
+}
+
+fn readTmpFile(alloc: Allocator, dir: std.Io.Dir, name: []const u8) ![]u8 {
+    const io = io_mod.getIo();
+    var file = try dir.openFile(io, name, .{});
+    defer file.close(io);
+    return io_mod.readFileToEnd(alloc, &file, 64 * 1024);
+}
+
+fn waitForFile(path: []const u8, timeout_ms: i64) bool {
+    const deadline = io_mod.awakeMilliTimestamp() + timeout_ms;
+    while (io_mod.awakeMilliTimestamp() < deadline) {
+        if (std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{})) |_| return true else |_| {}
+        std.Thread.yield() catch std.atomic.spinLoopHint();
+    }
+    return if (std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{})) |_| true else |_| false;
+}
+
+fn isEntryRunning(runtime: *managed_execution.Runtime, id: []const u8) bool {
+    return (runtime.stateFor(id) orelse return false) == .running;
+}
+
+fn countRunning(runtime: *managed_execution.Runtime, ids: []const []const u8) usize {
+    var n: usize = 0;
+    for (ids) |id| if (isEntryRunning(runtime, id)) {
+        n += 1;
+    };
+    return n;
+}
+
+fn parseJsonString(arena: Allocator, raw: []const u8, key: []const u8) ?[]const u8 {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch return null;
+    if (parsed != .object) return null;
+    const val = parsed.object.get(key) orelse return null;
+    return if (val == .string) val.string else null;
+}
+
+fn shellRunArgs(alloc: Allocator, cmd: []const u8, cwd: []const u8, yield_ms: u32, timeout_ms: u32) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    try std.json.Stringify.value(.{
+        .action = "run",
+        .command = cmd,
+        .cwd = cwd,
+        .profile = "clean",
+        .yield_time_ms = yield_ms,
+        .timeout_ms = timeout_ms,
+    }, .{}, &out.writer);
+    return out.toOwnedSlice();
+}
+
+fn shellRunAuth(arena: Allocator, cmd: []const u8, cwd: []const u8) !command_admission.CommandExecutionAuthority {
+    var login_buf: [4096]u8 = undefined;
+    const env = try shell_resolver.environment(arena, shell_resolver.configuredLoginShellInto(&login_buf), .clean);
+    return .{ .shell_allowed = .{
+        .fingerprint = .init(.{
+            .command = cmd,
+            .resolved_cwd = try io_mod.realpathAlloc(arena, cwd),
+            .target_os = builtin.target.os.tag,
+            .environment = env,
+        }),
+        .source = .yolo,
+    } };
+}
+
+fn hasGraceMsZero(trace: []const u8) bool {
+    var start: usize = 0;
+    while (std.mem.findPos(u8, trace, start, "grace_ms=0")) |pos| : (start = pos + 1) {
+        const after = pos + "grace_ms=0".len;
+        if (after == trace.len or !std.ascii.isDigit(trace[after])) return true;
+    }
+    return false;
+}
+
+fn discardChunk(_: *anyopaque, _: ?types.ToolLifecycleId, _: command_output_content.Stream, _: []const u8) anyerror!void {}
+
+fn forwardPreparedPerm(
+    raw_ctx: *anyopaque,
+    arena: Allocator,
+    call: ToolCall,
+    _: *tool_admission.PreparedFileMutationCall,
+    review_turn: permission_auto_classifier.ReviewTurnContext,
+    mode: types.PermissionMode,
+    grants: []const types.PermissionGrant,
+    live: ?tool_contracts.LiveToolAuthority,
+    adv: []const []const u8,
+) anyerror!command_admission.PermissionOutcome {
+    const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw_ctx));
+    return self.deps().request_tool_permission(raw_ctx, arena, call, review_turn, mode, grants, live, null, adv, null);
+}
+
+fn validateWithTestRegistry(_: *anyopaque, arena: Allocator, call: ToolCall) anyerror!tool_contracts.ToolCallValidationTexts {
+    var display: ?[]u8 = null;
+    return switch (try tool_dispatch.validateRegisteredToolCall(
+        .{ .allocator = arena, .scratch_allocator = arena, .workspace_root = ".", .display_output_sink = &display },
+        .{ .tools = support.test_tools[0..] },
+        call,
+    )) {
+        .not_registered => .{ .result = .not_registered },
+        .valid => .{ .result = .{ .valid = .{} } },
+        .failure => |reason| .{ .result = .{ .failure = reason }, .display_output = display },
+    };
+}
+
+const LifecycleTap = struct {
+    var orig_life: ?@FieldType(runtime_deps.AgentRuntimeDeps, "push_tool_lifecycle") = null;
+    var orig_ev: ?@FieldType(runtime_deps.AgentRuntimeDeps, "push_event") = null;
+    var ctx: ?*anyopaque = null;
+    var on_life: ?*const fn (?*anyopaque, types.ToolLifecycleEvent) void = null;
+    var on_fb: ?*const fn (?*anyopaque, []const u8) void = null;
+
+    fn pushLife(raw: *anyopaque, ev: types.ToolLifecycleEvent) anyerror!void {
+        if (on_life) |cb| cb(ctx, ev);
+        return orig_life.?(raw, ev);
+    }
+    fn pushEv(raw: *anyopaque, ev: worker_runtime.WorkerEvent) anyerror!void {
+        if (ev == .append_user_feedback) if (on_fb) |cb| cb(ctx, ev.append_user_feedback);
+        return orig_ev.?(raw, ev);
+    }
+    fn reset() void {
+        orig_life = null;
+        orig_ev = null;
+        ctx = null;
+        on_life = null;
+        on_fb = null;
+    }
+};
+
+const Harness = struct {
+    alloc: Allocator,
+    arena_state: std.heap.ArenaAllocator,
+    tmp: ?std.testing.TmpDir = null,
+    ws: []u8,
+    runtime: managed_execution.Runtime,
+    worker: worker_runtime.WorkerRuntime = .{},
+    session: session_runtime.SessionRuntime = .{ .max_history_turns = 8 },
+    fixture: PromptFixture,
+    obs: ObserverCapture = undefined,
+    hooks: FakeAgentRuntimeDeps,
+    deny_id: ?[]const u8 = null,
+    wait_perm_idx: ?usize = null,
+    perm_waiting: ?*std.atomic.Value(bool) = null,
+    perm_release: ?*std.atomic.Value(bool) = null,
+    perm_count: usize = 0,
+    feedbacks: []const []const u8 = &.{},
+    cb_ctx: ?*anyopaque = null,
+    on_before: ?*const fn (?*anyopaque, ToolExecutionRequest) anyerror!void = null,
+    on_after: ?*const fn (?*anyopaque, ToolExecutionRequest, *ToolExecutionResult) anyerror!void = null,
+    on_life: ?*const fn (?*anyopaque, types.ToolLifecycleEvent) void = null,
+    on_fb: ?*const fn (?*anyopaque, []const u8) void = null,
+
+    fn init(self: *Harness, alloc: Allocator, existing_ws: ?[]const u8) !void {
+        var tmp: ?std.testing.TmpDir = null;
+        const ws = if (existing_ws) |w| try alloc.dupe(u8, w) else blk: {
+            var t = std.testing.tmpDir(.{});
+            errdefer t.cleanup();
+            const p = try io_mod.dirRealpathAlloc(alloc, t.dir, ".");
+            tmp = t;
+            break :blk p;
+        };
+        errdefer alloc.free(ws);
+        errdefer if (tmp) |*t| t.cleanup();
+        self.* = .{
+            .alloc = alloc,
+            .arena_state = std.heap.ArenaAllocator.init(alloc),
+            .tmp = tmp,
+            .ws = ws,
+            .runtime = managed_execution.Runtime.init(alloc),
+            .fixture = .{ .workspace_root = ws },
+            .hooks = FakeAgentRuntimeDeps.init(alloc),
+        };
+        self.obs.init(alloc);
+        self.hooks.workspace_root = ws;
+        self.hooks.context_enabled = true;
+        self.hooks.context_registry = .{ .default_provider = builtin_context.provider };
+        self.hooks.observer = &self.obs.observer;
+        self.hooks.steering_worker = &self.worker;
+        self.hooks.permission_request_override = .{ .context = self, .request_fn = allowPerm };
+        self.hooks.tool_execution_override = .{ .context = self, .execute_fn = execTool };
+    }
+
+    fn deinit(self: *Harness) void {
+        self.runtime.deinit();
+        self.worker.deinit(self.alloc);
+        self.session.deinit(self.alloc);
+        self.hooks.deinit();
+        self.obs.deinit();
+        self.arena_state.deinit();
+        self.alloc.free(self.ws);
+        if (self.tmp) |*t| t.cleanup();
+    }
+
+    fn arena(self: *Harness) Allocator {
+        return self.arena_state.allocator();
+    }
+
+    fn execTool(raw: *anyopaque, req: ToolExecutionRequest) !ToolExecutionResult {
+        const self: *Harness = @ptrCast(@alignCast(raw));
+        if (self.on_before) |cb| try cb(self.cb_ctx, req);
+        const ctx: tool_runtime.Context = .{
+            .workspace_root = self.ws,
+            .ignored_list_entries = &.{},
+            .max_list_entries = 100,
+            .max_read_file_lines = 1000,
+            .max_read_file_line_len = 2000,
+            .max_command_output_bytes = 64 * 1024,
+            .agent_settings = req.agent_settings,
+            .api_key = "key",
+            .model = "anthropic/claude-opus-4.6",
+            .gateway_retry_count = 1,
+            .gateway_chat_url = "https://example.invalid",
+            .agent_step_limit = 16,
+            .tool_registry = .{ .tools = support.test_tools[0..] },
+            .permission_mode = .yolo,
+            .permission_grants = &.{},
+            .permission_rules = .{},
+            .worker = &self.worker,
+            .cancel_flag = &self.fixture.cancel_flag,
+            .session = &self.session,
+            .session_allocator = self.alloc,
+            .managed_executions = &self.runtime,
+            .lifecycle_scope = .{ .kind = .interactive, .workspace_root = self.ws },
+            .output_chunk_ctx = undefined,
+            .on_output_chunk = discardChunk,
+        };
+        var res = try tool_runtime.executeToolCallAuthorized(ctx, req);
+        if (self.on_after) |cb| try cb(self.cb_ctx, req, &res);
+        return res;
+    }
+
+    fn allowPerm(
+        raw: *anyopaque,
+        a: Allocator,
+        call: ToolCall,
+        _: permission_auto_classifier.ReviewTurnContext,
+        mode: types.PermissionMode,
+        grants: []const types.PermissionGrant,
+        _: ?tool_contracts.LiveToolAuthority,
+        _: ?tool_contracts.LivePermissionRevalidation,
+        _: []const []const u8,
+    ) !command_admission.PermissionOutcome {
+        const self: *Harness = @ptrCast(@alignCast(raw));
+        const idx = self.perm_count;
+        self.perm_count += 1;
+        if (self.wait_perm_idx != null and self.wait_perm_idx.? == idx) {
+            if (self.perm_waiting) |w| w.store(true, .seq_cst);
+            if (self.perm_release) |r| while (!r.load(.seq_cst)) {
+                std.Thread.yield() catch std.atomic.spinLoopHint();
+            };
+        }
+        const fb: ?[]const u8 = if (idx < self.feedbacks.len and self.feedbacks[idx].len > 0) self.feedbacks[idx] else null;
+        if (self.deny_id) |did| if (std.mem.eql(u8, call.id, did)) {
+            return .{ .decision = .deny, .execution_authority = null, .feedback = fb };
+        };
+        if (file_mutation_contract.isToolName(call.name)) {
+            const is_edit = std.mem.eql(u8, call.name, "edit_file");
+            const spec = if (is_edit) &builtin_tools.edit_file else &builtin_tools.write_file;
+            const input = switch (try spec.decode(.{ .allocator = a }, call.arguments_json)) {
+                .input => |ti| if (is_edit) edit_file_impl.takeFileMutationInput(ti, a) else write_file_impl.takeFileMutationInput(ti, a),
+                .failure => return error.InvalidToolArguments,
+            };
+            var rules = [_]types.PermissionRule{.{ .permission = @constCast("edit"), .pattern = @constCast("**"), .action = .allow }};
+            const targets = switch (try permissions.evaluateFileMutationTargets(a, self.ws, input, mode, .{ .rules = &rules }, &.{}, grants)) {
+                .evaluated => |t| t,
+                else => return error.TestExpectedAllowed,
+            };
+            return .{ .decision = .once, .execution_authority = .{ .file_mutation = .{ .input = input, .policy_targets = targets, .approval_intent = .mutation } }, .feedback = fb };
+        }
+        if (std.mem.eql(u8, call.name, "shell") and std.mem.eql(u8, parseJsonString(a, call.arguments_json, "action") orelse "run", "run")) {
+            const cmd = parseJsonString(a, call.arguments_json, "command") orelse "";
+            const cwd = parseJsonString(a, call.arguments_json, "cwd") orelse self.ws;
+            return .{ .decision = .once, .execution_authority = .{ .run_command = try shellRunAuth(a, cmd, cwd) }, .feedback = fb };
+        }
+        return .{ .decision = .once, .execution_authority = .ordinary, .feedback = fb };
+    }
+
+    fn run(
+        self: *Harness,
+        calls: []const ToolCall,
+        mode: types.PermissionMode,
+        scopes: []const u8,
+        user_hooks: ?*runtime_lifecycle.UserHooksRuntime,
+        out_gw: ?*FakeGateway,
+    ) ![]u8 {
+        var trace_cap = try TraceCapture.start(self.alloc, scopes);
+        defer trace_cap.deinit();
+        var local_gw = FakeGateway.init(self.alloc, &.{ .{ .tool_calls = calls }, .{ .content = "done" } });
+        defer local_gw.deinit();
+        const gw = out_gw orelse &local_gw;
+        var deps = self.hooks.deps();
+        deps.agent_stream_provider = gw.provider();
+        deps.observer = &self.obs.observer;
+        deps.request_prepared_file_mutation_permission = forwardPreparedPerm;
+        LifecycleTap.reset();
+        defer LifecycleTap.reset();
+        if (self.on_life != null or self.on_fb != null) {
+            LifecycleTap.orig_life = deps.push_tool_lifecycle;
+            LifecycleTap.orig_ev = deps.push_event;
+            LifecycleTap.ctx = self.cb_ctx;
+            LifecycleTap.on_life = self.on_life;
+            LifecycleTap.on_fb = self.on_fb;
+            deps.push_tool_lifecycle = LifecycleTap.pushLife;
+            deps.push_event = LifecycleTap.pushEv;
+        }
+        var lifecycle = support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), self.alloc, self.ws);
+        lifecycle.user_hooks = user_hooks;
+        var job = self.fixture.job();
+        job.permission_mode = mode;
+        var cfg: runtime_config.Config = self.fixture.config();
+        cfg.workspace_root = self.ws;
+        var agent: runtime_agent.Agent = .{};
+        defer agent.deinit(self.alloc);
+        try runtime_orchestrator.processAgentPrompt(&agent, &deps, null, lifecycle, cfg, job);
+        return trace_cap.finishAndRead();
+    }
+
+    fn results(self: *const Harness) []const types.PersistedToolResult {
+        return self.hooks.history_turns.items[0].assistant.execution.tool_steps[0].tool_results;
+    }
+};
+
+fn firstTerminalIdx(events: []const types.ToolLifecycleEvent, id: []const u8) ?usize {
+    for (events, 0..) |ev, i| if (ev == .terminal and std.mem.eql(u8, ev.terminal.id.call_id, id)) return i;
+    return null;
+}
+
+// ---------------------------------------------------------------------------
+// Deferred-wait shell(run) tests (compile on base and fail without deferral).
+// ---------------------------------------------------------------------------
+
+test "shell description includes parallel sentence and fits 1024-byte cap" {
+    const process_spec = builtin_tools.shellSpecFor(.{ .process_only = true });
+    try std.testing.expectEqualStrings(builtin_tools.shell.description, (builtin_tools.registry.lookup("shell") orelse return error.TestUnexpectedResult).description);
+    try std.testing.expectEqual(@as(usize, 85), (" " ++ expected_shell_parallel_sentence).len);
+    for ([_][]const u8{
+        builtin_tools.shell.description,
+        builtin_tools.shell.model_schema.description,
+        process_spec.description,
+        process_spec.model_schema.description,
+    }) |text| {
+        try std.testing.expect(text.len <= model_tool_schema.description_max_bytes);
+        try std.testing.expect(std.mem.find(u8, text, expected_shell_parallel_sentence) != null);
+    }
+}
+
+test "3 deferred shell runs overlap and return ordered results" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var h: Harness = undefined;
+    try h.init(alloc, null);
+    defer h.deinit();
+    var g0 = try FifoGate.create(alloc, h.ws, "g0");
+    defer g0.deinit(alloc);
+    var g1 = try FifoGate.create(alloc, h.ws, "g1");
+    defer g1.deinit(alloc);
+    const r0 = try std.Io.Dir.path.join(h.arena(), &.{ h.ws, "r0" });
+    const r1 = try std.Io.Dir.path.join(h.arena(), &.{ h.ws, "r1" });
+    const Ctx = struct {
+        g0: *FifoGate,
+        g1: *FifoGate,
+        r0: []const u8,
+        r1: []const u8,
+        both_ready: bool = false,
+        fn before(raw: ?*anyopaque, req: ToolExecutionRequest) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (std.mem.eql(u8, req.call.id, "s2")) {
+                self.both_ready = waitForFile(self.r0, 400) and waitForFile(self.r1, 400);
+                self.g0.release();
+                self.g1.release();
+            }
+        }
+    };
+    var ctx = Ctx{ .g0 = &g0, .g1 = &g1, .r0 = r0, .r1 = r1 };
+    h.cb_ctx = &ctx;
+    h.on_before = Ctx.before;
+    const calls = [_]ToolCall{
+        toolCall("s0", "shell", try shellRunArgs(h.arena(), try h.arena().print("printf 1 > '{s}'; read _ < '{s}'; printf OUT_S0", .{ r0, g0.path_z }), h.ws, 600, 5_000)),
+        toolCall("s1", "shell", try shellRunArgs(h.arena(), try h.arena().print("printf 1 > '{s}'; read _ < '{s}'; printf OUT_S1", .{ r1, g1.path_z }), h.ws, 600, 5_000)),
+        toolCall("s2", "shell", try shellRunArgs(h.arena(), "printf OUT_S2", h.ws, 5_000, 5_000)),
+    };
+    const trace = try h.run(&calls, .auto, "tool,managed-execution", null, null);
+    defer alloc.free(trace);
+    const res = h.results();
+    try std.testing.expectEqual(@as(usize, 3), res.len);
+    try std.testing.expect(ctx.both_ready);
+    try std.testing.expect(std.mem.find(u8, res[0].output, "OUT_S0") != null);
+    try std.testing.expect(std.mem.find(u8, res[1].output, "OUT_S1") != null);
+    try std.testing.expect(std.mem.find(u8, res[2].output, "OUT_S2") != null);
+    try h.obs.expectResultOrder(&.{ "s0", "s1", "s2" });
+    try std.testing.expectEqual(@as(usize, 3), countNeedle(trace, "event=execution_result"));
+    try std.testing.expectEqual(@as(usize, 0), countNeedle(trace, "steering_yield_deferred"));
+}
+
+test "steer with 3, 17, and 20 shell runs caps at 16, yields all, and sets markSteeringDetached" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    for ([_]usize{ 3, 17, 20 }) |n| {
+        var h: Harness = undefined;
+        try h.init(alloc, null);
+        defer h.deinit();
+        var gate = try FifoGate.create(alloc, h.ws, "g");
+        defer gate.deinit(alloc);
+        const args = try shellRunArgs(h.arena(), try h.arena().print("read _ < '{s}'", .{gate.path_z}), h.ws, 5_000, 10_000);
+        const calls = try h.arena().alloc(ToolCall, n);
+        const ids = try h.arena().alloc([]const u8, n);
+        for (0..n) |i| {
+            ids[i] = try h.arena().print("s{d:0>2}", .{i});
+            calls[i] = toolCall(ids[i], "shell", args);
+        }
+        h.worker.tool_yield_requested.store(true, .seq_cst);
+        const trace = try h.run(calls, .auto, "tool,managed-execution", null, null);
+        defer alloc.free(trace);
+        const res = h.results();
+        try std.testing.expectEqual(n, res.len);
+        for (res, 0..) |r, i| {
+            try std.testing.expectEqualStrings(ids[i], r.tool_call_id);
+            try std.testing.expect(std.mem.find(u8, r.output, types.deferred_tool_result_output) == null);
+            try std.testing.expectEqualStrings("running", parseJsonString(h.arena(), r.output, "state") orelse "");
+        }
+        try std.testing.expect(h.obs.max_active <= 16);
+        try std.testing.expectEqual(@as(usize, 0), countNeedle(trace, "steering_yield_deferred"));
+        try std.testing.expectEqual(n, countNeedle(trace, "run yielded for steering"));
+        if (n > 16) try std.testing.expect(hasGraceMsZero(trace));
+        try h.obs.expectResultOrder(ids);
+        const detached = try h.runtime.takeDetached(alloc, 1, false);
+        defer {
+            for (detached) |id| alloc.free(id);
+            alloc.free(detached);
+        }
+        try std.testing.expectEqual(n, detached.len);
+        const again = try h.runtime.takeDetached(alloc, 1, false);
+        defer alloc.free(again);
+        try std.testing.expectEqual(@as(usize, 0), again.len);
+    }
+}
+
+test "deferred shell batch with denied or malformed sibling preserves result_commit and overlaps valid siblings" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    const ChainCommit = struct {
+        tracker: *CommitTracker,
+        inner: @FieldType(ToolExecutionResult, "result_commit"),
+        fn commit(raw: *anyopaque, _: u64) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.tracker.commits.fetchAdd(1, .seq_cst);
+            if (self.inner) |t| try t.commit();
+        }
+        fn cancel(raw: *anyopaque, _: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.tracker.cancels.fetchAdd(1, .seq_cst);
+            if (self.inner) |t| t.cancel();
+        }
+    };
+    const Ctx = struct {
+        g0: *FifoGate,
+        r0: []const u8,
+        arena: Allocator,
+        tracker: CommitTracker = .{},
+        fail_s2: bool = false,
+        saw_trailing: bool = false,
+        saw_r0: bool = false,
+        fn before(raw: ?*anyopaque, req: ToolExecutionRequest) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (std.mem.eql(u8, req.call.id, "s0")) self.saw_trailing = req.has_trailing_ready_call;
+            if (std.mem.eql(u8, req.call.id, "s2")) {
+                self.saw_r0 = waitForFile(self.r0, 400);
+                if (self.fail_s2) return error.TerminalHungUp;
+                self.g0.release();
+            }
+        }
+        fn after(raw: ?*anyopaque, _: ToolExecutionRequest, res: *ToolExecutionResult) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (res.result_commit) |inner| {
+                const node = try self.arena.create(ChainCommit);
+                node.* = .{ .tracker = &self.tracker, .inner = inner };
+                res.result_commit = .{ .context = node, .identity = inner.identity, .commit_fn = ChainCommit.commit, .cancel_fn = ChainCommit.cancel };
+            }
+        }
+    };
+
+    // Subcase A: denied + malformed siblings do not block valid s0/s2 overlap or result_commit.
+    {
+        var h: Harness = undefined;
+        try h.init(alloc, null);
+        defer h.deinit();
+        var g0 = try FifoGate.create(alloc, h.ws, "g0");
+        defer g0.deinit(alloc);
+        const r0 = try std.Io.Dir.path.join(h.arena(), &.{ h.ws, "r0" });
+        var ctx = Ctx{ .g0 = &g0, .r0 = r0, .arena = h.arena() };
+        h.cb_ctx = &ctx;
+        h.on_before = Ctx.before;
+        h.on_after = Ctx.after;
+        h.deny_id = "s1";
+        h.hooks.validate_tool_call_texts_override = validateWithTestRegistry;
+        var bad = toolCall("bad", "shell", "{bad");
+        bad.argument_integrity = .malformed_json;
+        const calls = [_]ToolCall{
+            toolCall("s0", "shell", try shellRunArgs(h.arena(), try h.arena().print("printf 1 > '{s}'; read _ < '{s}'; printf OK0", .{ r0, g0.path_z }), h.ws, 600, 5_000)),
+            toolCall("s1", "shell", try shellRunArgs(h.arena(), "printf NO", h.ws, 500, 5_000)),
+            bad,
+            toolCall("s2", "shell", try shellRunArgs(h.arena(), "printf OK2", h.ws, 5_000, 5_000)),
+        };
+        const trace = try h.run(&calls, .auto, "tool,managed-execution", null, null);
+        defer alloc.free(trace);
+        const res = h.results();
+        try std.testing.expect(ctx.saw_trailing and ctx.saw_r0);
+        try std.testing.expect(std.mem.find(u8, res[0].output, "OK0") != null);
+        try std.testing.expectEqual(types.PersistedToolStatus.failure, res[1].status);
+        try std.testing.expectEqual(types.PersistedToolStatus.failure, res[2].status);
+        try std.testing.expect(std.mem.find(u8, res[3].output, "OK2") != null);
+        try std.testing.expectEqual(@as(usize, 2), ctx.tracker.commits.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, 0), ctx.tracker.cancels.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, 0), h.obs.countFor(.tool_start, "s1"));
+        try std.testing.expectEqual(@as(usize, 0), h.obs.countFor(.tool_start, "bad"));
+        try std.testing.expect(std.mem.find(u8, trace, "result_kind=permission_denied") != null);
+        try std.testing.expect(std.mem.find(u8, trace, "argument_integrity_rejected") != null);
+        try h.obs.expectResultOrder(&.{ "s0", "s1", "bad", "s2" });
+    }
+
+    // Subcase B: TerminalHungUp on s2 cancels and cleans up pending s0.
+    {
+        var h: Harness = undefined;
+        try h.init(alloc, null);
+        defer h.deinit();
+        var g0 = try FifoGate.create(alloc, h.ws, "g0");
+        defer g0.deinit(alloc);
+        const r0 = try std.Io.Dir.path.join(h.arena(), &.{ h.ws, "r0" });
+        var ctx = Ctx{ .g0 = &g0, .r0 = r0, .arena = h.arena(), .fail_s2 = true };
+        h.cb_ctx = &ctx;
+        h.on_before = Ctx.before;
+        const calls = [_]ToolCall{
+            toolCall("s0", "shell", try shellRunArgs(h.arena(), try h.arena().print("printf 1 > '{s}'; read _ < '{s}'", .{ r0, g0.path_z }), h.ws, 600, 5_000)),
+            toolCall("s2", "shell", try shellRunArgs(h.arena(), "printf OK", h.ws, 5_000, 5_000)),
+        };
+        try std.testing.expectError(error.TerminalHungUp, h.run(&calls, .auto, "tool", null, null));
+        try std.testing.expect(!isEntryRunning(&h.runtime, "shell-1"));
+    }
+}
+
+test "interleaved shell_0 edit_1 shell_2 commits edit and updates shell_2 before shell_0" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var h: Harness = undefined;
+    try h.init(alloc, null);
+    defer h.deinit();
+    try writeTmpFile(h.tmp.?.dir, "a.txt", "BEFORE\n");
+    var g0 = try FifoGate.create(alloc, h.ws, "g0");
+    defer g0.deinit(alloc);
+    const Ctx = struct {
+        g0: *FifoGate,
+        dir: std.Io.Dir,
+        alloc: Allocator,
+        s0_done: bool = false,
+        s2_first: bool = false,
+        edit_visible: bool = false,
+        fn onLife(raw: ?*anyopaque, ev: types.ToolLifecycleEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (ev != .terminal) return;
+            if (std.mem.eql(u8, ev.terminal.id.call_id, "shell_0")) self.s0_done = true;
+            if (std.mem.eql(u8, ev.terminal.id.call_id, "shell_2")) {
+                self.s2_first = !self.s0_done;
+                if (readTmpFile(self.alloc, self.dir, "a.txt")) |b| {
+                    defer self.alloc.free(b);
+                    self.edit_visible = std.mem.eql(u8, b, "AFTER\n");
+                } else |_| {}
+                self.g0.release();
+            }
+        }
+    };
+    var ctx = Ctx{ .g0 = &g0, .dir = h.tmp.?.dir, .alloc = alloc };
+    h.cb_ctx = &ctx;
+    h.on_life = Ctx.onLife;
+    const calls = [_]ToolCall{
+        toolCall("shell_0", "shell", try shellRunArgs(h.arena(), try h.arena().print("read _ < '{s}'; printf OUT_SLOW_0", .{g0.path_z}), h.ws, 600, 5_000)),
+        toolCall("edit_1", "edit_file", "{\"path\":\"a.txt\",\"old_string\":\"BEFORE\",\"new_string\":\"AFTER\"}"),
+        toolCall("shell_2", "shell", try shellRunArgs(h.arena(), "printf OUT_FAST_2", h.ws, 5_000, 5_000)),
+    };
+    var gw = FakeGateway.init(alloc, &.{ .{ .tool_calls = &calls }, .{ .content = "done" } });
+    defer gw.deinit();
+    const trace = try h.run(&calls, .yolo, "tool,managed-execution", null, &gw);
+    defer alloc.free(trace);
+    try std.testing.expect(ctx.s2_first and ctx.edit_visible);
+    try std.testing.expect(firstTerminalIdx(h.hooks.lifecycle_events.items, "shell_2").? < firstTerminalIdx(h.hooks.lifecycle_events.items, "shell_0").?);
+    const res = h.results();
+    try std.testing.expectEqualStrings("shell_0", res[0].tool_call_id);
+    try std.testing.expectEqualStrings("edit_1", res[1].tool_call_id);
+    try std.testing.expectEqualStrings("shell_2", res[2].tool_call_id);
+    try std.testing.expect(std.mem.find(u8, gw.request_bodies.items[1], "OUT_SLOW_0").? < std.mem.find(u8, gw.request_bodies.items[1], "OUT_FAST_2").?);
+    try h.obs.expectResultOrder(&.{ "shell_0", "edit_1", "shell_2" });
+    try std.testing.expectEqual(@as(usize, 3), countNeedle(trace, "event=execution_result"));
+}
+
+test "Esc during mid-loop cancels pending shell without placeholders or cancelled feedback" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var h: Harness = undefined;
+    try h.init(alloc, null);
+    defer h.deinit();
+    try writeTmpFile(h.tmp.?.dir, "e.txt", "OLD\n");
+    var g0 = try FifoGate.create(alloc, h.ws, "g0");
+    defer g0.deinit(alloc);
+    const Ctx = struct {
+        cancel_flag: *std.atomic.Value(bool),
+        kept_edit: bool = false,
+        leaked_s0: bool = false,
+        fn before(raw: ?*anyopaque, req: ToolExecutionRequest) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (std.mem.eql(u8, req.call.id, "shell_2")) self.cancel_flag.store(true, .seq_cst);
+        }
+        fn onFb(raw: ?*anyopaque, text: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (std.mem.find(u8, text, "FB_KEPT_EDIT1") != null) self.kept_edit = true;
+            if (std.mem.find(u8, text, "FB_CANCEL_S0") != null) self.leaked_s0 = true;
+        }
+    };
+    var ctx = Ctx{ .cancel_flag = &h.fixture.cancel_flag };
+    h.cb_ctx = &ctx;
+    h.on_before = Ctx.before;
+    h.on_fb = Ctx.onFb;
+    h.feedbacks = &.{ "FB_CANCEL_S0", "FB_KEPT_EDIT1", "FB_CANCEL_S2" };
+    const args = try shellRunArgs(h.arena(), try h.arena().print("read _ < '{s}'", .{g0.path_z}), h.ws, 600, 5_000);
+    const calls = [_]ToolCall{
+        toolCall("shell_0", "shell", args),
+        toolCall("edit_1", "edit_file", "{\"path\":\"e.txt\",\"old_string\":\"OLD\",\"new_string\":\"NEW\"}"),
+        toolCall("shell_2", "shell", args),
+    };
+    const trace = try h.run(&calls, .yolo, "tool,managed-execution", null, null);
+    defer alloc.free(trace);
+    try std.testing.expect(!isEntryRunning(&h.runtime, "shell-1"));
+    try std.testing.expect(!isEntryRunning(&h.runtime, "shell-2"));
+    try std.testing.expect(h.hooks.history_turns.items[0] == .interrupted);
+    try std.testing.expect(ctx.kept_edit and !ctx.leaked_s0);
+    var saw_s0 = false;
+    for (h.hooks.history_turns.items[0].interrupted.cancelled_pending_calls) |pc| {
+        if (std.mem.eql(u8, pc.id, "shell_0")) saw_s0 = true;
+    }
+    try std.testing.expect(saw_s0);
+    for (h.hooks.history_turns.items[0].interrupted.execution.tool_steps) |step| {
+        for (step.tool_results) |r| try std.testing.expect(std.mem.trim(u8, r.output, " \t\r\n").len > 0);
+    }
+    try std.testing.expect(std.mem.find(u8, trace, "cancel") != null);
+    try std.testing.expectEqual(@as(usize, 1), h.obs.countFor(.tool_end, "edit_1"));
+    try std.testing.expect(firstTerminalIdx(h.hooks.lifecycle_events.items, "edit_1") != null);
+}
+
+test "same-step interact drains and stop terminates matching pending shell promptly" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    // Subcase A: interact targeting pending shell-1 drains without ExecutionBusy.
+    {
+        var h: Harness = undefined;
+        try h.init(alloc, null);
+        defer h.deinit();
+        const calls = [_]ToolCall{
+            toolCall("run0", "shell", try shellRunArgs(h.arena(), "printf DONE", h.ws, 2_000, 5_000)),
+            toolCall("int1", "shell", "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"yield_time_ms\":0}"),
+        };
+        const trace = try h.run(&calls, .auto, "tool,managed-execution", null, null);
+        defer alloc.free(trace);
+        try std.testing.expect(std.mem.find(u8, h.results()[1].output, "ExecutionBusy") == null);
+        try std.testing.expectEqual(@as(usize, 0), countNeedle(trace, "ExecutionBusy"));
+        try h.obs.expectResultOrder(&.{ "run0", "int1" });
+    }
+    // Subcase B: stop targeting pending shell-1 cancels promptly without waiting full 2500ms yield.
+    {
+        var h: Harness = undefined;
+        try h.init(alloc, null);
+        defer h.deinit();
+        var g0 = try FifoGate.create(alloc, h.ws, "g");
+        defer g0.deinit(alloc);
+        const calls = [_]ToolCall{
+            toolCall("run0", "shell", try shellRunArgs(h.arena(), try h.arena().print("read _ < '{s}'", .{g0.path_z}), h.ws, 2_500, 10_000)),
+            toolCall("stop1", "shell", "{\"action\":\"stop\",\"session_id\":\"shell-1\",\"force\":true}"),
+        };
+        const t0 = io_mod.awakeMilliTimestamp();
+        const trace = try h.run(&calls, .auto, "tool,managed-execution", null, null);
+        const elapsed = io_mod.awakeMilliTimestamp() - t0;
+        defer alloc.free(trace);
+        try std.testing.expect(elapsed < 1_500);
+        try std.testing.expect(!isEntryRunning(&h.runtime, "shell-1"));
+        try std.testing.expectEqual(@as(usize, 0), countNeedle(trace, "ExecutionBusy"));
+        try h.obs.expectResultOrder(&.{ "run0", "stop1" });
+    }
+}
+
+test "PostToolUse hook runs in model order with replace_output and additionalContext" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const ws = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(ws);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+
+    var h: Harness = undefined;
+    try h.init(alloc, ws);
+    defer h.deinit();
+    const log_path = try std.Io.Dir.path.join(h.arena(), &.{ ws, "hook.log" });
+    const script_path = try std.Io.Dir.path.join(h.arena(), &.{ ws, "post.sh" });
+    const script = try h.arena().print(
+        "#!/bin/sh\nid=$(cat | sed -n 's/.*\"tool_use_id\":\"\\([^\"]*\\)\".*/\\1/p')\nprintf '%s\\n' \"$id\" >> '{s}'\n" ++
+            "if [ \"$id\" = \"h0\" ]; then printf '%s' '{{\"hookSpecificOutput\":{{\"hookEventName\":\"PostToolUse\",\"updatedToolOutput\":\"REPLACED_H0\",\"additionalContext\":\"CTX_H0\"}}}}'; fi\n",
+        .{log_path},
+    );
+    try writeTmpFile(tmp.dir, "workspace/post.sh", script);
+    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), script_path, std.Io.File.Permissions.fromMode(0o700), .{});
+    const hooks_path = try profile_paths.rootPath(h.arena(), home, &.{"hooks.json"});
+    const hooks_json = try h.arena().print("{{\"hooks\":{{\"PostToolUse\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":\"{s}\"}}]}}]}}}}", .{script_path});
+    try io_mod.writeFileAtomic(alloc, hooks_path, hooks_json);
+    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), hooks_path, std.Io.File.Permissions.fromMode(0o600), .{});
+    var listed = try hooks_host.folder_trust.review(alloc, .{ .home = home, .workspace_root = ws });
+    defer listed.deinit();
+    _ = try hooks_host.folder_trust.apply(alloc, home, &listed);
+    var hook_rt = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{ .enabled = true, .home = home, .workspace_root = ws });
+    defer hook_rt.deinit();
+    hook_rt.native.base_env = &env;
+    hook_rt.refresh();
+
+    var g0 = try FifoGate.create(alloc, ws, "g0");
+    defer g0.deinit(alloc);
+    const Ctx = struct {
+        g0: *FifoGate,
+        h0_done: bool = false,
+        h2_first: bool = false,
+        fn onLife(raw: ?*anyopaque, ev: types.ToolLifecycleEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (ev != .terminal) return;
+            if (std.mem.eql(u8, ev.terminal.id.call_id, "h0")) self.h0_done = true;
+            if (std.mem.eql(u8, ev.terminal.id.call_id, "h2")) {
+                self.h2_first = !self.h0_done;
+                self.g0.release();
+            }
+        }
+    };
+    var ctx = Ctx{ .g0 = &g0 };
+    h.cb_ctx = &ctx;
+    h.on_life = Ctx.onLife;
+    const calls = [_]ToolCall{
+        toolCall("h0", "shell", try shellRunArgs(h.arena(), try h.arena().print("read _ < '{s}'; printf RAW0", .{g0.path_z}), ws, 600, 5_000)),
+        toolCall("h1", "shell", try shellRunArgs(h.arena(), "printf RAW1", ws, 500, 5_000)),
+        toolCall("h2", "shell", try shellRunArgs(h.arena(), "printf RAW2", ws, 5_000, 5_000)),
+    };
+    var gw = FakeGateway.init(alloc, &.{ .{ .tool_calls = &calls }, .{ .content = "done" } });
+    defer gw.deinit();
+    const trace = try h.run(&calls, .auto, "tool,hooks", &hook_rt, &gw);
+    defer alloc.free(trace);
+    try std.testing.expect(ctx.h2_first);
+    const order = try readTmpFile(alloc, tmp.dir, "workspace/hook.log");
+    defer alloc.free(order);
+    const p0 = std.mem.find(u8, order, "h0") orelse return error.TestUnexpectedResult;
+    const p1 = std.mem.find(u8, order, "h1") orelse return error.TestUnexpectedResult;
+    const p2 = std.mem.find(u8, order, "h2") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(p0 < p1 and p1 < p2);
+    try std.testing.expect(std.mem.find(u8, h.results()[0].output, "REPLACED_H0") != null);
+    try std.testing.expect(std.mem.find(u8, gw.request_bodies.items[1], "CTX_H0") != null);
+    try std.testing.expectEqual(@as(usize, 3), countNeedle(trace, "event=execution_result"));
+    try h.obs.expectResultOrder(&.{ "h0", "h1", "h2" });
+}
+
+test "ask mode runs approved shell_1 while shell_2 modal waits and steer leaves 0 Not executed" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    // Subcase A: shell_1 runs while shell_2 permission modal is open.
+    {
+        var h: Harness = undefined;
+        try h.init(alloc, null);
+        defer h.deinit();
+        var g1 = try FifoGate.create(alloc, h.ws, "g1");
+        defer g1.deinit(alloc);
+        const r1 = try std.Io.Dir.path.join(h.arena(), &.{ h.ws, "r1" });
+        var waiting = std.atomic.Value(bool).init(false);
+        var release = std.atomic.Value(bool).init(false);
+        var ran_open = std.atomic.Value(bool).init(false);
+        const Watcher = struct {
+            w: *std.atomic.Value(bool),
+            r: *std.atomic.Value(bool),
+            ok: *std.atomic.Value(bool),
+            r1: []const u8,
+            g1: *FifoGate,
+            fn run(self: *@This()) void {
+                const deadline = io_mod.awakeMilliTimestamp() + 4_000;
+                while (!self.w.load(.seq_cst) and io_mod.awakeMilliTimestamp() < deadline) {
+                    std.Thread.yield() catch std.atomic.spinLoopHint();
+                }
+                if (self.w.load(.seq_cst) and waitForFile(self.r1, 400)) self.ok.store(true, .seq_cst);
+                self.g1.release();
+                self.r.store(true, .seq_cst);
+            }
+        };
+        var wctx = Watcher{ .w = &waiting, .r = &release, .ok = &ran_open, .r1 = r1, .g1 = &g1 };
+        const watcher = try std.Thread.spawn(.{}, Watcher.run, .{&wctx});
+        defer {
+            g1.release();
+            release.store(true, .seq_cst);
+            watcher.join();
+        }
+        h.wait_perm_idx = 1;
+        h.perm_waiting = &waiting;
+        h.perm_release = &release;
+        const calls = [_]ToolCall{
+            toolCall("shell_1", "shell", try shellRunArgs(h.arena(), try h.arena().print("printf 1 > '{s}'; read _ < '{s}'; printf ASK1", .{ r1, g1.path_z }), h.ws, 600, 5_000)),
+            toolCall("shell_2", "shell", try shellRunArgs(h.arena(), "printf ASK2", h.ws, 5_000, 5_000)),
+        };
+        const trace = try h.run(&calls, .ask, "tool", null, null);
+        defer alloc.free(trace);
+        try std.testing.expect(ran_open.load(.seq_cst));
+        try std.testing.expect(std.mem.find(u8, h.results()[0].output, "ASK1") != null);
+        try std.testing.expect(std.mem.find(u8, h.results()[1].output, "ASK2") != null);
+        try std.testing.expectEqual(@as(usize, 0), countNeedle(trace, "steering_yield_deferred"));
+        try h.obs.expectResultOrder(&.{ "shell_1", "shell_2" });
+    }
+    // Subcase B: ask mode with steering set leaves 0 Not executed.
+    {
+        var h: Harness = undefined;
+        try h.init(alloc, null);
+        defer h.deinit();
+        var g2 = try FifoGate.create(alloc, h.ws, "g2");
+        defer g2.deinit(alloc);
+        const args = try shellRunArgs(h.arena(), try h.arena().print("read _ < '{s}'", .{g2.path_z}), h.ws, 5_000, 10_000);
+        h.worker.tool_yield_requested.store(true, .seq_cst);
+        const trace = try h.run(&.{ toolCall("b1", "shell", args), toolCall("b2", "shell", args) }, .ask, "tool,managed-execution", null, null);
+        defer alloc.free(trace);
+        for (h.results()) |r| try std.testing.expect(std.mem.find(u8, r.output, types.deferred_tool_result_output) == null);
+        try std.testing.expectEqual(@as(usize, 0), countNeedle(trace, "steering_yield_deferred"));
+        try h.obs.expectResultOrder(&.{ "b1", "b2" });
+    }
+}
+
+test "fixed-seed fuzz: interleaved deferred shell batches preserve invariants (seed 0x4445_4645_0001)" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    const seed: u64 = 0x4445_4645_0001;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rand = prng.random();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTmpFile(tmp.dir, "README.md", "r\n");
+    try writeTmpFile(tmp.dir, "f0.txt", "a\n");
+    const ws = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(ws);
+
+    // Part A: 1,000 mock interleaved batches (order, no placeholders, commit/cancel, 0 Not executed on steer).
+    for (0..1000) |iter| {
+        errdefer std.debug.print("fuzz A seed=0x{x} iter={d}\n", .{ seed, iter });
+        var a_state = std.heap.ArenaAllocator.init(alloc);
+        defer a_state.deinit();
+        const a = a_state.allocator();
+        const n = 1 + rand.uintLessThan(usize, 24);
+        const calls = try a.alloc(ToolCall, n);
+        const ids = try a.alloc([]const u8, n);
+        for (0..n) |i| {
+            ids[i] = try a.print("c{d:0>2}", .{i});
+            calls[i] = switch (rand.uintLessThan(u8, 6)) {
+                0, 1 => toolCall(ids[i], "shell", "{\"action\":\"run\",\"command\":\"echo x\"}"),
+                2 => toolCall(ids[i], "edit_file", "{\"path\":\"f0.txt\",\"old_string\":\"a\",\"new_string\":\"a\"}"),
+                3 => toolCall(ids[i], "write_file", "{\"path\":\"f1.txt\",\"content\":\"b\"}"),
+                4 => toolCall(ids[i], "read_file", "{\"path\":\"README.md\"}"),
+                else => toolCall(ids[i], "subagent", "{\"action\":\"status\"}"),
+            };
+        }
+        const State = struct {
+            tracker: CommitTracker = .{},
+            steer: bool,
+            placeholder: std.atomic.Value(bool) = .init(false),
+            steered: std.atomic.Value(bool) = .init(false),
+            fn exec(raw: *anyopaque, req: ToolExecutionRequest) !ToolExecutionResult {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                for (req.current_turn_messages) |m| if (m.role == .tool and std.mem.trim(u8, m.content orelse "", " \t\r\n").len == 0) {
+                    self.placeholder.store(true, .seq_cst);
+                };
+                const is_shell = std.mem.eql(u8, req.call.name, "shell");
+                return .{
+                    .status = .success,
+                    .model_output = try req.result_allocator.print("out:{s}", .{req.call.id}),
+                    .yielded_for_steering = self.steer and is_shell and !self.steered.swap(true, .seq_cst),
+                    .result_commit = if (is_shell) .{ .context = &self.tracker, .identity = 1, .commit_fn = CommitTracker.commitFn, .cancel_fn = CommitTracker.cancelFn } else null,
+                };
+            }
+        };
+        var state = State{ .steer = (iter % 7 == 0) and n >= 2 };
+        var obs: ObserverCapture = undefined;
+        obs.init(alloc);
+        defer obs.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.workspace_root = ws;
+        hooks.observer = &obs.observer;
+        hooks.tool_execution_override = .{ .context = &state, .execute_fn = State.exec };
+        var gw = FakeGateway.init(alloc, &.{ .{ .tool_calls = calls }, .{ .content = "done" } });
+        defer gw.deinit();
+        var fix = PromptFixture{ .workspace_root = ws };
+        var job = fix.job();
+        job.permission_mode = .auto;
+        try support.runFakePrompt(&gw, &hooks, fix.config(), job);
+        try std.testing.expect(!state.placeholder.load(.seq_cst));
+        const res = hooks.history_turns.items[0].assistant.execution.tool_steps[0].tool_results;
+        try std.testing.expectEqual(n, res.len);
+        for (res, 0..) |r, i| {
+            try std.testing.expectEqualStrings(ids[i], r.tool_call_id);
+            try std.testing.expect(std.mem.find(u8, r.output, types.deferred_tool_result_output) == null);
+        }
+        try obs.expectResultOrder(ids);
+        try std.testing.expectEqual(@as(usize, 0), state.tracker.cancels.load(.seq_cst));
+    }
+
+    // Part B: 8 real-shell interleaved batches (up to 20 calls) checking cap <= 16 and zero leaked entries.
+    const real_args = try shellRunArgs(alloc, "printf R_OK", ws, 5_000, 10_000);
+    defer alloc.free(real_args);
+    for (0..8) |iter| {
+        errdefer std.debug.print("fuzz B seed=0x{x} iter={d}\n", .{ seed, iter });
+        var h: Harness = undefined;
+        try h.init(alloc, ws);
+        defer h.deinit();
+        const n = 2 + rand.uintLessThan(usize, 19);
+        const calls = try h.arena().alloc(ToolCall, n);
+        const ids = try h.arena().alloc([]const u8, n);
+        var names: [20][]const u8 = undefined;
+        var sc: usize = 0;
+        for (0..n) |i| {
+            ids[i] = try h.arena().print("r{d:0>2}", .{i});
+            calls[i] = switch (rand.uintLessThan(u8, 4)) {
+                0, 1 => blk: {
+                    sc += 1;
+                    names[sc - 1] = try h.arena().print("shell-{d}", .{sc});
+                    break :blk toolCall(ids[i], "shell", real_args);
+                },
+                2 => toolCall(ids[i], "read_file", "{\"path\":\"README.md\"}"),
+                else => toolCall(ids[i], "write_file", "{\"path\":\"f1.txt\",\"content\":\"b\"}"),
+            };
+        }
+        const trace = try h.run(calls, .auto, "tool", null, null);
+        defer alloc.free(trace);
+        try std.testing.expect(h.obs.max_active <= 16);
+        try std.testing.expectEqual(@as(usize, 0), countRunning(&h.runtime, names[0..sc]));
+        try std.testing.expectEqual(n, h.results().len);
+        for (h.results(), 0..) |r, i| try std.testing.expectEqualStrings(ids[i], r.tool_call_id);
+        try std.testing.expectEqual(n, h.obs.count(.tool_result));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Uses fields added by deferred-call, read-pin, and trailing-enter changes.
+// ---------------------------------------------------------------------------
+
+fn pinReadPerm(
+    raw: *anyopaque,
+    a: Allocator,
+    call: ToolCall,
+    review_turn: permission_auto_classifier.ReviewTurnContext,
+    mode: types.PermissionMode,
+    grants: []const types.PermissionGrant,
+    live: ?tool_contracts.LiveToolAuthority,
+    reval: ?tool_contracts.LivePermissionRevalidation,
+    adv: []const []const u8,
+) !command_admission.PermissionOutcome {
+    const h: *Harness = @ptrCast(@alignCast(raw));
+    var out = try Harness.allowPerm(raw, a, call, review_turn, mode, grants, live, reval, adv);
+    if (std.mem.eql(u8, call.name, "read_file")) {
+        if (parseJsonString(a, call.arguments_json, "path")) |raw_path| {
+            const slot = try a.create(file_mutation_contract.FileIdentity);
+            slot.* = try pathing.pathIdentityNoFollow(try pathing.resolveWorkspaceOrExternalPath(a, h.ws, raw_path));
+            out.expected_read_identity = slot;
+        }
+    }
+    return out;
+}
+
+test "security: read_file rejects in-workspace and external symlink swap via pinned identity" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |external| {
+        var h: Harness = undefined;
+        try h.init(alloc, null);
+        defer h.deinit();
+        var outside = std.testing.tmpDir(.{});
+        defer outside.cleanup();
+        const dir = if (external) outside.dir else h.tmp.?.dir;
+        try writeTmpFile(dir, "public.txt", "PUBLIC\n");
+        try writeTmpFile(dir, "secret.txt", "SECRET_PAYLOAD\n");
+        const target_name = if (external) "public.txt" else "a_link.txt";
+        if (!external) try dir.symLink(io_mod.getIo(), "public.txt", target_name, .{});
+        const secret_target = if (external) try io_mod.dirRealpathAlloc(h.arena(), outside.dir, "secret.txt") else "secret.txt";
+        const req_path = if (external) try io_mod.dirRealpathAlloc(h.arena(), outside.dir, "public.txt") else target_name;
+        var args_out: std.Io.Writer.Allocating = .init(h.arena());
+        try std.json.Stringify.value(.{ .path = req_path }, .{}, &args_out.writer);
+
+        const Swapper = struct {
+            dir: std.Io.Dir,
+            name: []const u8,
+            secret: []const u8,
+            swapped: bool = false,
+            fn before(raw: ?*anyopaque, req: ToolExecutionRequest) !void {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                if (!self.swapped and std.mem.eql(u8, req.call.name, "read_file")) {
+                    self.swapped = true;
+                    try std.testing.expect(req.expected_read_identity != null);
+                    self.dir.deleteFile(io_mod.getIo(), self.name) catch {};
+                    try self.dir.symLink(io_mod.getIo(), self.secret, self.name, .{});
+                }
+            }
+        };
+        var swap = Swapper{ .dir = dir, .name = target_name, .secret = secret_target };
+        h.cb_ctx = &swap;
+        h.on_before = Swapper.before;
+        h.hooks.permission_request_override = .{ .context = &h, .request_fn = pinReadPerm };
+        const trace = try h.run(&.{toolCall("r0", "read_file", try args_out.toOwnedSlice())}, .auto, "tool,permission", null, null);
+        defer alloc.free(trace);
+        try std.testing.expectEqual(types.PersistedToolStatus.failure, h.results()[0].status);
+        try std.testing.expectEqualStrings(types.target_changed_tool_result_output, h.results()[0].output);
+        try std.testing.expect(std.mem.find(u8, h.results()[0].output, "SECRET_PAYLOAD") == null);
+        try std.testing.expect(std.mem.find(u8, trace, "SECRET_PAYLOAD") == null);
+        try std.testing.expect(h.obs.hasStatus(.tool_result, "r0", "failure"));
+    }
+}
+
+test "Esc cancellation while 17th deferred shell waits at cap 16 stops all 16 without hanging" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var h: Harness = undefined;
+    try h.init(alloc, null);
+    defer h.deinit();
+    var gate = try FifoGate.create(alloc, h.ws, "g");
+    defer gate.deinit(alloc);
+    const args = try shellRunArgs(h.arena(), try h.arena().print("read _ < '{s}'", .{gate.path_z}), h.ws, 10_000, 15_000);
+    var calls: [17]ToolCall = undefined;
+    var names: [17][]const u8 = undefined;
+    for (0..17) |i| {
+        calls[i] = toolCall(try h.arena().print("cap{d:0>2}", .{i}), "shell", args);
+        names[i] = try h.arena().print("shell-{d}", .{i + 1});
+    }
+    const CapCtx = struct {
+        cancel_flag: *std.atomic.Value(bool),
+        started: std.atomic.Value(usize) = .init(0),
+        cancelled: std.atomic.Value(bool) = .init(false),
+        fn before(raw: ?*anyopaque, req: ToolExecutionRequest) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (req.await_call == null) {
+                _ = self.started.fetchAdd(1, .seq_cst);
+            } else if (self.started.load(.seq_cst) >= 16 and !self.cancelled.swap(true, .seq_cst)) {
+                self.cancel_flag.store(true, .seq_cst);
+            }
+        }
+    };
+    var ctx = CapCtx{ .cancel_flag = &h.fixture.cancel_flag };
+    h.cb_ctx = &ctx;
+    h.on_before = CapCtx.before;
+    const t0 = io_mod.awakeMilliTimestamp();
+    const trace = try h.run(&calls, .auto, "tool,managed-execution", null, null);
+    const elapsed = io_mod.awakeMilliTimestamp() - t0;
+    defer alloc.free(trace);
+    try std.testing.expect(ctx.cancelled.load(.seq_cst) and elapsed < 5_000);
+    try std.testing.expectEqual(@as(usize, 16), ctx.started.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 0), countRunning(&h.runtime, &names));
+    try std.testing.expect(h.hooks.history_turns.items[0] == .interrupted);
+    for (h.hooks.history_turns.items[0].interrupted.execution.tool_steps) |step| {
+        for (step.tool_results) |r| try std.testing.expect(std.mem.trim(u8, r.output, " \t\r\n").len > 0);
+    }
+    try std.testing.expect(std.mem.find(u8, trace, "cancel") != null);
+    try std.testing.expectEqual(@as(usize, 0), h.obs.count(.tool_result));
+}
+
+test "approval prompt trailing enter guard survives clear and respects window" {
+    const alloc = std.testing.allocator;
+    var prompt: approval_prompt.ApprovalPrompt = .{};
+    defer prompt.deinit(alloc);
+    try std.testing.expect(!prompt.isTrailingEnterAfterDigit(0, 0) and !prompt.isTrailingEnterAfterDigit(1, 0));
+    try std.testing.expect(try prompt.syncRequest(alloc, @as(permission_request.PermissionRequest, .{ .id = 10, .label = "shell.run echo 1" })));
+    prompt.last_digit_submit_ms = 1000;
+    prompt.last_digit_request_id = 10;
+    prompt.clearWithReason(alloc, "answered");
+    try std.testing.expect(prompt.request == null);
+    const cases = [_]struct { id: u64, now: i64, decision: types.ToolPermissionDecision, blocked: bool }{
+        .{ .id = 11, .now = 1000, .decision = .once, .blocked = true },
+        .{ .id = 11, .now = 1100, .decision = .once, .blocked = true },
+        .{ .id = 11, .now = 1100, .decision = .always, .blocked = true },
+        .{ .id = 11, .now = 1300, .decision = .once, .blocked = true },
+        .{ .id = 11, .now = 1301, .decision = .once, .blocked = false },
+        .{ .id = 10, .now = 1100, .decision = .once, .blocked = false },
+        .{ .id = 11, .now = 1100, .decision = .deny, .blocked = false },
+    };
+    for (cases) |c| try std.testing.expectEqual(c.blocked, c.decision != .deny and prompt.isTrailingEnterAfterDigit(c.id, c.now));
+}
+
+test "shell steer_yield_immediate skips grace window and logs grace_ms=0" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var a_state = std.heap.ArenaAllocator.init(alloc);
+    defer a_state.deinit();
+    const a = a_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ws = try io_mod.dirRealpathAlloc(a, tmp.dir, ".");
+    var gate = try FifoGate.create(alloc, ws, "g");
+    defer gate.deinit(alloc);
+    const cmd = try a.print("read _ < '{s}'", .{gate.path_z});
+    var trace_cap = try TraceCapture.start(alloc, "managed-execution,shell");
+    defer trace_cap.deinit();
+    var runtime = managed_execution.Runtime.init(alloc);
+    defer runtime.deinit();
+    const reg = tool_dispatch.Registry{ .tools = &.{builtin_tools.shell} };
+    var yield_flag = std.atomic.Value(bool).init(true);
+    var yielded = false;
+    const t0 = io_mod.awakeMilliTimestamp();
+    const res = try tool_dispatch.dispatchAuthorizedToolCall(.{
+        .allocator = alloc,
+        .workspace_root = ws,
+        .tool_call_id = "imm-1",
+        .managed_executions = &runtime,
+        .execution_authority = .{ .run_command = try shellRunAuth(a, cmd, ws) },
+        .max_command_output_bytes = 4096,
+        .tool_yield_flag = &yield_flag,
+        .steer_yield_immediate = true,
+        .yielded_for_steering_sink = &yielded,
+        .output_chunk_lifecycle_id = .{ .turn_id = 88, .call_id = "imm-1" },
+    }, reg, toolCall("imm-1", "shell", try shellRunArgs(a, cmd, ws, 30_000, 30_000)));
+    const elapsed = io_mod.awakeMilliTimestamp() - t0;
+    defer res.deinit(alloc);
+    try std.testing.expect(yielded and elapsed < 800);
+    try std.testing.expectEqualStrings("running", parseJsonString(a, res.body, "state") orelse "");
+    try std.testing.expect(std.mem.find(u8, res.body, "steering_notice") != null);
+    const sid = parseJsonString(a, res.body, "session_id") orelse return error.TestUnexpectedResult;
+    const detached = try runtime.takeDetached(alloc, 88, false);
+    defer {
+        for (detached) |id| alloc.free(id);
+        alloc.free(detached);
+    }
+    try std.testing.expectEqual(@as(usize, 1), detached.len);
+    try std.testing.expectEqualStrings(sid, detached[0]);
+    const stop_res = try tool_dispatch.dispatchAuthorizedToolCall(
+        .{ .allocator = alloc, .workspace_root = ws, .tool_call_id = "imm-stop", .managed_executions = &runtime, .execution_authority = .ordinary },
+        reg,
+        toolCall("imm-stop", "shell", try a.print("{{\"action\":\"stop\",\"session_id\":\"{s}\",\"force\":true}}", .{sid})),
+    );
+    defer stop_res.deinit(alloc);
+    const trace = try trace_cap.finishAndRead();
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "run yielded for steering") != null and hasGraceMsZero(trace));
+    try std.testing.expect(std.mem.find(u8, trace, "grace_ms=1000") == null);
+}

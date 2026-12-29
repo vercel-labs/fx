@@ -1,7 +1,7 @@
 const std = @import("std");
 const workspace_access = @import("workspace_access.zig");
 
-pub const Action = union(enum) {
+const Action = union(enum) {
     add,
     remove: usize,
     clear,
@@ -19,7 +19,7 @@ pub const State = struct {
         self.* = .{};
     }
 
-    pub fn actionCount(entries: []const workspace_access.Entry) usize {
+    fn actionCount(entries: []const workspace_access.Entry) usize {
         const saved_count = savedEntryCount(entries);
         return 1 + saved_count + @intFromBool(saved_count > 0);
     }

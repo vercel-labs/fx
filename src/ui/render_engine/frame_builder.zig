@@ -20,7 +20,6 @@ const Metrics = types.Metrics;
 
 pub const FrameBody = union(enum) {
     transcript,
-    subagent_panel: []const u8,
     none,
 };
 
@@ -34,7 +33,6 @@ pub const TraceCounters = struct {
     retained_transcript_changed_cells: usize = 0,
 };
 
-pub const RetainedTranscriptBody = frame_retention.RetainedTranscriptBody;
 pub const TranscriptBodyDisposition = frame_retention.TranscriptBodyDisposition;
 
 pub const FramePresentation = frame_surface.FramePresentation;
@@ -559,8 +557,6 @@ fn testPlan() paint_plan.PaintPlan {
             .content_bottom = 2,
             .divider_top_row = 3,
             .input_row = 3,
-            .divider_bottom_row = 3,
-            .hint_row = 4,
         },
         .viewport = .{
             .top_row = 2,
@@ -591,8 +587,6 @@ fn testPlan() paint_plan.PaintPlan {
         .footer_clean_allowed = true,
         .synchronized_update = false,
         .cursor_target = .{ .row = 3, .col = 1, .visible = true },
-        .bottom_reserved_rows = 0,
-        .preserve_scrollback = true,
     };
 }
 
@@ -604,8 +598,6 @@ fn resizedTestPlan() paint_plan.PaintPlan {
         .content_bottom = 4,
         .divider_top_row = 5,
         .input_row = 5,
-        .divider_bottom_row = 5,
-        .hint_row = 6,
     };
     plan.viewport.bottom_row = 4;
     plan.viewport.last_visible_row = 4;
@@ -1022,8 +1014,6 @@ test "buildAndFlushFrame retains prior transcript and paints only a pending tail
     plan.layout.content_bottom = 3;
     plan.layout.divider_top_row = 4;
     plan.layout.input_row = 4;
-    plan.layout.divider_bottom_row = 4;
-    plan.layout.hint_row = 4;
     plan.activity = .none;
     plan.activity_band = paint_plan.FrameBand.empty(.activity);
     plan.transcript_band = .{ .top = 2, .bottom = 3, .owner = .transcript };
@@ -1170,8 +1160,6 @@ test "buildAndFlushFrame clears active transcript rows outside retained source" 
     plan.layout.content_bottom = 3;
     plan.layout.divider_top_row = 4;
     plan.layout.input_row = 4;
-    plan.layout.divider_bottom_row = 4;
-    plan.layout.hint_row = 4;
     plan.activity = .none;
     plan.activity_band = paint_plan.FrameBand.empty(.activity);
     plan.transcript_band = .{ .top = 2, .bottom = 3, .owner = .transcript };
@@ -1348,8 +1336,6 @@ test "buildAndFlushFrame does not resize authoritative shadow when sink fails" {
     plan.layout.content_bottom = 3;
     plan.layout.divider_top_row = 4;
     plan.layout.input_row = 4;
-    plan.layout.divider_bottom_row = 4;
-    plan.layout.hint_row = 5;
     plan.viewport.bottom_row = 3;
     plan.viewport.last_visible_row = 3;
     plan.footer.top = 4;

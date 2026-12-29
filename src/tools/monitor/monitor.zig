@@ -21,7 +21,7 @@ const shell_impl = @import("../shell/shell.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const Action = enum { start, list, stop };
+const Action = enum { start, list, stop };
 
 /// The longest label, in bytes. A label defaults to the start of the command.
 const max_label_bytes: usize = 48;
@@ -32,7 +32,7 @@ const max_label_bytes: usize = 48;
 /// instead of a "started" that its first event then contradicts.
 const first_look_ms: u32 = 2000;
 
-pub const Input = struct {
+const Input = struct {
     action: Action,
     command: []u8 = &.{},
     label: []u8 = &.{},
@@ -629,10 +629,6 @@ pub fn readsOnly(erased: tool_dispatch.ToolInput) bool {
     return erased.as(Input).action == .list;
 }
 
-pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
-    return false;
-}
-
 pub fn presentation(args: std.json.ObjectMap) ?tool_dispatch.CallPresentation {
     const action = std.meta.stringToEnum(Action, tool_args.optionalStringArg(args, "action") orelse return null) orelse return null;
     return switch (action) {
@@ -819,7 +815,7 @@ test "list and stop work on the registry, and stop of an unknown id fails" {
     const alloc = std.testing.allocator;
     var registry: monitor.Registry = .{ .alloc = alloc };
     defer registry.deinit();
-    const id = try registry.add(alloc, "shell-7", "ci", "gh pr checks 1 --watch", "merged");
+    const id = try registry.start(alloc, .{ .label = "ci", .command = "gh pr checks 1 --watch", .until = "merged" }, .{ .stream = "shell-7" }, 0);
     defer alloc.free(id);
     try std.testing.expectEqualStrings("mon-1", id);
     const ctx: tool_dispatch.DispatchContext = .{ .allocator = alloc, .monitors = &registry };

@@ -389,7 +389,7 @@ pub const Client = struct {
         }
         var client = c;
         c.write_mutex.lockUncancelable(c.io);
-        const sent = client.sendOn(stream, .{ .hello = .{ .pid = @intCast(std.c.getpid()) } });
+        const sent = client.sendOn(stream, .hello);
         c.write_mutex.unlock(c.io);
         try sent;
         // The welcome names the owner, and its version must match ours.
@@ -604,7 +604,7 @@ pub fn peek(io: std.Io, arena: Allocator, fx_home: []const u8, keys: []const sha
         process_group.releaseConnection(slot);
         stream.close(io);
     }
-    try sendMessage(io, arena, stream, .{ .hello = .{ .pid = @intCast(std.c.getpid()) } });
+    try sendMessage(io, arena, stream, .hello);
     switch (try readOwnerFrame(io, arena, stream, deadline)) {
         .welcome => {},
         else => return error.SharingUnavailable,
@@ -859,10 +859,11 @@ fn wakeEvent(context: *anyopaque) void {
     event.set(testing.io);
 }
 
-/// Waits for `client.isClosed()` using its `Wake` event. `markClosed` sets
+/// Test only: waits for `client.isClosed()` using its `Wake` event. `markClosed` sets
 /// `closed` under `client.mutex` before calling `wake`, and we reset `woken`
 /// before calling `isClosed`, so a wake can never be lost (RULES.md V6).
-fn waitClosed(client: *Client, woken: *std.Io.Event, limit_ms: i64, err: anyerror) !void {
+pub fn waitClosed(client: *Client, woken: *std.Io.Event, limit_ms: i64, err: anyerror) !void {
+    if (!builtin.is_test) @compileError("waitClosed is for tests");
     const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + limit_ms;
     while (true) {
         woken.reset();

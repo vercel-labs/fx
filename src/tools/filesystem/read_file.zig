@@ -4,7 +4,6 @@ const edit_range = @import("../../core/tooling/edit_range.zig");
 const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const pathing = @import("../../core/workspace/pathing.zig");
-const read_tracker = @import("../../core/workspace/read_tracker.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const image_data = @import("../../core/images/image_data.zig");
@@ -28,7 +27,7 @@ const line_truncated_suffix = "... (line truncated)";
 const whitespace = " \t\r\n";
 
 /// Typed input for the built-in read_file tool.
-pub const Input = struct {
+const Input = struct {
     path: []u8,
     start_line: usize = 1,
     line_count: usize = tool_dispatch.default_read_file_lines,
@@ -161,6 +160,8 @@ fn replaceOwnedPath(alloc: Allocator, input: *Input, owned: []u8) void {
 
 /// Reads the validated file and returns an owned tool result body.
 pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    const policy = io_mod.dataless_policy.off();
+    defer policy.restore();
     const input = erased.as(Input);
 
     // Scratch memory returns when the call ends; only the result uses ctx.allocator.
@@ -174,18 +175,23 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
     };
 
     const zio = io_mod.getIo();
-    var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), target, .no_follow) catch |err| {
+    const opened = io_mod.openExistingReadOnlyRegularFileWithStat(std.Io.Dir.cwd(), target, .no_follow) catch |err| {
         return readFileFailure(
             ctx.allocator,
             if (err == error.DurablePathUnsafe) error.NotRegularFile else err,
             target,
         );
     };
+    var file = opened.file;
     defer file.close(zio);
-
-    const stat = file.stat(zio) catch |err| {
-        return readFileFailure(ctx.allocator, err, target);
-    };
+    const stat = opened.stat;
+    if (ctx.expected_read_identity) |expected| {
+        const dev = pathing.descriptorDevice(file.handle) catch return .{ .failure = try ctx.allocator.dupe(u8, core_types.target_changed_tool_result_output) };
+        const actual = pathing.fileIdentity(dev, stat);
+        if (actual.device != expected.device or actual.inode != expected.inode or actual.kind != expected.kind) {
+            return .{ .failure = try ctx.allocator.dupe(u8, core_types.target_changed_tool_result_output) };
+        }
+    }
     const truncated_by_size = stat.size > max_snapshot_file_bytes;
     const read_len: usize = @intCast(@min(stat.size, max_snapshot_file_bytes));
     const content = try arena.alloc(u8, read_len);
@@ -218,12 +224,11 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
     defer freeLineRecords(arena, &records);
     const scan = try selectLinesFromContent(arena, text, &selected, ctx.max_read_file_line_len, &records);
     const model_view_covers_full_file = snapshot_covers_full_file and modelViewCoversFullFile(&selected, scan, records.items.len);
-    try recordSuccessfulRead(ctx, target, stat, scan.content_hash, model_view_covers_full_file, snapshot_covers_full_file);
     tool_dispatch.reportToolResultMemory(ctx, .{
         .model_view_covers_full_file = model_view_covers_full_file,
     });
 
-    const range_token = selectEditRangeToken(target, &selected, records.items.len, scan, snapshot_covers_full_file);
+    const range_token = selectEditRangeToken(target, text, &selected, records.items.len, scan, snapshot_covers_full_file);
     var range_buf: [edit_range.max_token_bytes]u8 = undefined;
     const range_text: ?[]const u8 = if (range_token) |token| edit_range.format(token, &range_buf) else null;
 
@@ -265,7 +270,7 @@ fn readFileFailure(alloc: Allocator, err: anyerror, path: []const u8) tool_dispa
     };
     return .{ .failure = try tool_result_errors.toolExecutionFailureJson(alloc, .{
         .tool_name = "read_file",
-        .message = "read_file failed",
+        .message = if (io_mod.dataless_policy.pathFailedOnCloudStorage(path)) "read_file failed: " ++ io_mod.dataless_policy.unavailable_text else "read_file failed",
         .details = &details,
         .suggestion = "Run glob_files to discover matching paths, or check the path relative to the workspace.",
     }) };
@@ -301,9 +306,6 @@ fn trimIncompletePrefix(raw: []const u8, truncated: bool) []const u8 {
     if (tail_len == 0 or !isValidUtf8Prefix(raw[raw.len - tail_len ..])) return raw;
     return raw[0 .. raw.len - tail_len];
 }
-
-/// Raw image bytes that fit the encoded tool-image attach limit.
-const max_attach_image_bytes: usize = image_data.max_encoded_image_bytes / 4 * 3;
 
 /// Attaches supported images within the absolute pixel and encoded byte
 /// limits. An animated image attaches its first frame only, since some
@@ -405,7 +407,6 @@ const LineRecord = struct {
 
 const ReadScan = struct {
     total_lines: usize,
-    content_hash: read_tracker.ContentHash,
     display_truncated: bool,
     content_truncated: bool,
 };
@@ -461,9 +462,6 @@ fn selectLinesFromContent(
     max_line_len: usize,
     records: *std.ArrayList(LineRecord),
 ) !ReadScan {
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update(content);
-
     var selection = LineSelectionState{
         .alloc = alloc,
         .input = input,
@@ -485,7 +483,6 @@ fn selectLinesFromContent(
 
     return .{
         .total_lines = total_lines,
-        .content_hash = hasher.finalResult(),
         .display_truncated = selection.display_truncated,
         .content_truncated = selection.content_truncated,
     };
@@ -496,6 +493,7 @@ fn selectLinesFromContent(
 /// exists and was shown in full from a complete file read.
 fn selectEditRangeToken(
     canonical_path: []const u8,
+    content: []const u8,
     input: *const Input,
     returned_lines: usize,
     scan: ReadScan,
@@ -507,28 +505,13 @@ fn selectEditRangeToken(
     if (returned_lines != req_count or req_start > scan.total_lines) return null;
     const end_line = std.math.add(usize, req_start - 1, req_count) catch return null;
     if (end_line > scan.total_lines) return null;
-    return edit_range.create(canonical_path, scan.content_hash, req_start, req_count);
+    var content_hash: core_types.ContentHash = undefined;
+    std.crypto.hash.sha2.Sha256.hash(content, &content_hash, .{});
+    return edit_range.create(canonical_path, content_hash, req_start, req_count);
 }
 
 fn modelViewCoversFullFile(input: *const Input, scan: ReadScan, returned_lines: usize) bool {
     return !scan.display_truncated and input.start_line == 1 and returned_lines == scan.total_lines;
-}
-
-fn recordSuccessfulRead(
-    ctx: tool_dispatch.DispatchContext,
-    path: []const u8,
-    stat: std.Io.File.Stat,
-    content_hash: read_tracker.ContentHash,
-    model_view_covers_full_file: bool,
-    snapshot_covers_full_file: bool,
-) tool_dispatch.DispatchError!void {
-    const tracker = ctx.read_tracker orelse return;
-    try tracker.record(path, .{
-        .mtime_ns = stat.mtime.nanoseconds,
-        .content_hash = content_hash,
-        .model_view_covers_full_file = model_view_covers_full_file,
-        .snapshot_covers_full_file = snapshot_covers_full_file,
-    });
 }
 
 fn formatReadOutput(
@@ -612,11 +595,6 @@ pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
     return true;
 }
 
-/// Reports that read_file has no irreversible side effects.
-pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
-    return false;
-}
-
 const read_file_dispatch_tool = tool_dispatch.Tool{
     .name = "read_file",
     .description = "Read file dispatch test fixture.",
@@ -631,38 +609,49 @@ const read_file_dispatch_tool = tool_dispatch.Tool{
     .validate = validate,
     .call = call,
     .reads_only_fn = readsOnly,
-    .irreversible_fn = isIrreversible,
 };
 
-fn dispatchReadFileInWorkspace(alloc: Allocator, workspace_root: []const u8, args_json: []const u8) !tool_dispatch.DispatchResult {
-    const registry = tool_dispatch.Registry{ .tools = &.{read_file_dispatch_tool} };
-    return tool_dispatch.dispatchToolCall(.{ .allocator = alloc, .permission_mode = .auto, .workspace_root = workspace_root }, registry, .{
-        .id = "call_1",
-        .name = "read_file",
-        .arguments_json = args_json,
-    });
-}
+const ReadFileDispatchResult = struct {
+    authorized: tool_dispatch.AuthorizedDispatchResult,
+    status: tool_dispatch.AuthorizedDispatchResult.Status,
+    body: []u8,
+    images: []core_types.ToolImage,
+    tool_result_memory: ?core_types.ToolResultMemory,
 
-fn dispatchReadFile(alloc: Allocator, args_json: []const u8) !tool_dispatch.DispatchResult {
-    return dispatchReadFileInWorkspace(alloc, "", args_json);
-}
+    fn deinit(self: ReadFileDispatchResult, alloc: Allocator) void {
+        self.authorized.deinit(alloc);
+        if (self.tool_result_memory) |memory| {
+            if (memory.command_output_replay) |replay| switch (replay) {
+                .available => |descriptor| alloc.free(@constCast(descriptor.handle)),
+                .unavailable => {},
+            };
+        }
+    }
+};
 
-fn dispatchReadFileWithTrackerInWorkspace(alloc: Allocator, workspace_root: []const u8, args_json: []const u8, tracker: *read_tracker.ReadTracker) !tool_dispatch.DispatchResult {
+fn dispatchReadFileInWorkspace(alloc: Allocator, workspace_root: []const u8, args_json: []const u8) !ReadFileDispatchResult {
     const registry = tool_dispatch.Registry{ .tools = &.{read_file_dispatch_tool} };
-    return tool_dispatch.dispatchToolCall(.{
+    var tool_result_memory: ?core_types.ToolResultMemory = null;
+    const authorized = try tool_dispatch.dispatchAuthorizedToolCall(.{
         .allocator = alloc,
-        .permission_mode = .auto,
         .workspace_root = workspace_root,
-        .read_tracker = tracker,
+        .tool_result_memory_sink = &tool_result_memory,
     }, registry, .{
         .id = "call_1",
         .name = "read_file",
         .arguments_json = args_json,
     });
+    return .{
+        .authorized = authorized,
+        .status = authorized.status,
+        .body = authorized.body,
+        .images = authorized.images,
+        .tool_result_memory = tool_result_memory,
+    };
 }
 
-fn dispatchReadFileWithTracker(alloc: Allocator, args_json: []const u8, tracker: *read_tracker.ReadTracker) !tool_dispatch.DispatchResult {
-    return dispatchReadFileWithTrackerInWorkspace(alloc, "", args_json, tracker);
+fn dispatchReadFile(alloc: Allocator, args_json: []const u8) !ReadFileDispatchResult {
+    return dispatchReadFileInWorkspace(alloc, "", args_json);
 }
 
 fn tmpPath(alloc: Allocator, tmp: std.testing.TmpDir, sub_path: []const u8) ![]u8 {
@@ -671,12 +660,6 @@ fn tmpPath(alloc: Allocator, tmp: std.testing.TmpDir, sub_path: []const u8) ![]u
 
 fn workspaceRoot(alloc: Allocator, tmp: std.testing.TmpDir) ![]u8 {
     return io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-}
-
-fn readAbsolute(alloc: Allocator, path: []const u8) ![]u8 {
-    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
-    defer file.close(io_mod.getIo());
-    return io_mod.readFileToEnd(alloc, &file, 1024 * 1024);
 }
 
 fn noopInputDeinit(_: *anyopaque, _: Allocator) void {}
@@ -799,10 +782,9 @@ test "read_file keeps its per-call read on the scratch allocator" {
     defer turn_state.deinit();
     const registry = tool_dispatch.Registry{ .tools = &.{read_file_dispatch_tool} };
     const before = turn_state.queryCapacity();
-    const result = try tool_dispatch.dispatchToolCall(.{
+    const result = try tool_dispatch.dispatchAuthorizedToolCall(.{
         .allocator = turn_state.allocator(),
         .scratch_allocator = alloc,
-        .permission_mode = .auto,
         .workspace_root = workspace,
     }, registry, .{ .id = "call_1", .name = "read_file", .arguments_json = "{\"path\":\"big.txt\"}" });
     try std.testing.expectEqual(.success, result.status);
@@ -895,6 +877,22 @@ test "read_file non-regular paths return structured recovery" {
             defer alloc.free(body);
             try std.testing.expect(false);
         },
+    }
+}
+
+test "read_file non-cloud failure after a cloud failure keeps the main text" {
+    if (comptime !io_mod.dataless_policy.supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    std.c._errno().* = 11;
+    const result = try readFileFailure(alloc, error.FileTooBig, "/");
+    switch (result) {
+        .rich => return error.TestUnexpectedRichResult,
+        .failure => |body| {
+            defer alloc.free(body);
+            try std.testing.expect(std.mem.find(u8, body, "\"message\":\"read_file failed\"") != null);
+            try std.testing.expect(std.mem.find(u8, body, "cloud storage") == null);
+        },
+        .success => return error.TestUnexpectedSuccessfulResult,
     }
 }
 
@@ -1143,7 +1141,7 @@ test "read_file reports images over the attach limit without pixels" {
         defer file.close(io_mod.getIo());
         const header = "\x89PNG\r\n\x1a\n".*;
         try file.writeStreamingAll(io_mod.getIo(), &header);
-        var remaining: usize = max_attach_image_bytes + 1 - header.len;
+        var remaining: usize = image_data.max_encoded_image_bytes / 4 * 3 + 1 - header.len;
         var filler: [8192]u8 = @splat(0xAB);
         while (remaining > 0) {
             const chunk = @min(remaining, filler.len);
@@ -1392,64 +1390,6 @@ test "read_file classifiers are read-only and reversible" {
     defer erased.deinit(std.testing.allocator);
 
     try std.testing.expect(readsOnly(erased));
-    try std.testing.expect(!isIrreversible(erased));
-}
-
-test "read_file records display-truncated reads with complete snapshot when possible" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const content = try alloc.alloc(u8, max_model_output_bytes + 128);
-    defer alloc.free(content);
-    @memset(content, 'a');
-    {
-        var file = try tmp.dir.createFile(std.testing.io, "between-caps.txt", .{});
-        defer file.close(io_mod.getIo());
-        try file.writeStreamingAll(io_mod.getIo(), content);
-    }
-    const path = try tmpPath(alloc, tmp, "between-caps.txt");
-    defer alloc.free(path);
-    const args = try alloc.print("{{\"path\":\"{s}\"}}", .{path});
-    defer alloc.free(args);
-    var tracker = read_tracker.ReadTracker.init(alloc);
-    defer tracker.deinit();
-
-    const result = try dispatchReadFileWithTracker(alloc, args, &tracker);
-    defer result.deinit(alloc);
-
-    try std.testing.expectEqual(.success, result.status);
-    try std.testing.expect(std.mem.find(u8, result.body, line_truncated_suffix) != null);
-    const record = tracker.lookup(path).?;
-    try std.testing.expect(!record.model_view_covers_full_file);
-    try std.testing.expect(record.snapshot_covers_full_file);
-    try std.testing.expectEqualSlices(u8, &read_tracker.contentHash(content), &record.content_hash);
-}
-
-test "read_file records full coverage for files within both caps" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const content = "one\ntwo\n";
-    {
-        var file = try tmp.dir.createFile(std.testing.io, "small.txt", .{});
-        defer file.close(io_mod.getIo());
-        try file.writeStreamingAll(io_mod.getIo(), content);
-    }
-    const path = try tmpPath(alloc, tmp, "small.txt");
-    defer alloc.free(path);
-    const args = try alloc.print("{{\"path\":\"{s}\"}}", .{path});
-    defer alloc.free(args);
-    var tracker = read_tracker.ReadTracker.init(alloc);
-    defer tracker.deinit();
-
-    const result = try dispatchReadFileWithTracker(alloc, args, &tracker);
-    defer result.deinit(alloc);
-
-    try std.testing.expectEqual(.success, result.status);
-    const record = tracker.lookup(path).?;
-    try std.testing.expect(record.model_view_covers_full_file);
-    try std.testing.expect(record.snapshot_covers_full_file);
-    try std.testing.expectEqualSlices(u8, &read_tracker.contentHash(content), &record.content_hash);
 }
 
 test "read_file display budget counts unpadded line number digits" {
@@ -1471,183 +1411,6 @@ test "read_file display budget counts unpadded line number digits" {
     try selection.keepLine(10, "bbb");
     try std.testing.expect(!selection.display_truncated);
     try std.testing.expectEqual(renderedLineBytes(1, "aa".len) + renderedLineBytes(2, "bbb".len), selection.budget_bytes);
-}
-
-test "read_file records full-file hash for successful full read" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    {
-        var file = try tmp.dir.createFile(std.testing.io, "file.txt", .{});
-        defer file.close(io_mod.getIo());
-        try file.writeStreamingAll(io_mod.getIo(), "one\ntwo\n");
-    }
-    const path = try tmpPath(alloc, tmp, "file.txt");
-    defer alloc.free(path);
-    const args = try alloc.print("{{\"path\":\"{s}\"}}", .{path});
-    defer alloc.free(args);
-    var tracker = read_tracker.ReadTracker.init(alloc);
-    defer tracker.deinit();
-
-    const result = try dispatchReadFileWithTracker(alloc, args, &tracker);
-    defer result.deinit(alloc);
-
-    try std.testing.expectEqual(.success, result.status);
-    const record = tracker.lookup(path).?;
-    try std.testing.expect(record.model_view_covers_full_file);
-    try std.testing.expect(record.snapshot_covers_full_file);
-    try std.testing.expectEqualSlices(u8, &read_tracker.contentHash("one\ntwo\n"), &record.content_hash);
-}
-
-test "read_file line range fields narrow model view but preserve full snapshot" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    {
-        var file = try tmp.dir.createFile(std.testing.io, "file.txt", .{});
-        defer file.close(io_mod.getIo());
-        try file.writeStreamingAll(io_mod.getIo(), "one\ntwo\nthree\n");
-    }
-    const path = try tmpPath(alloc, tmp, "file.txt");
-    defer alloc.free(path);
-    const args = try alloc.print("{{\"path\":\"{s}\",\"start_line\":2,\"line_count\":1}}", .{path});
-    defer alloc.free(args);
-    var tracker = read_tracker.ReadTracker.init(alloc);
-    defer tracker.deinit();
-
-    const result = try dispatchReadFileWithTracker(alloc, args, &tracker);
-    defer result.deinit(alloc);
-
-    try std.testing.expectEqual(.success, result.status);
-    const record = tracker.lookup(path).?;
-    try std.testing.expect(!record.model_view_covers_full_file);
-    try std.testing.expect(record.snapshot_covers_full_file);
-    try std.testing.expectEqualSlices(u8, &read_tracker.contentHash("one\ntwo\nthree\n"), &record.content_hash);
-}
-
-test "read_file records capped default reads as truncated model view" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const content = try longLineText(alloc, tool_dispatch.default_read_file_lines + 1);
-    defer alloc.free(content);
-    {
-        var file = try tmp.dir.createFile(std.testing.io, "long.txt", .{});
-        defer file.close(io_mod.getIo());
-        try file.writeStreamingAll(io_mod.getIo(), content);
-    }
-    const path = try tmpPath(alloc, tmp, "long.txt");
-    defer alloc.free(path);
-    const args = try alloc.print("{{\"path\":\"{s}\"}}", .{path});
-    defer alloc.free(args);
-    var tracker = read_tracker.ReadTracker.init(alloc);
-    defer tracker.deinit();
-
-    const result = try dispatchReadFileWithTracker(alloc, args, &tracker);
-    defer result.deinit(alloc);
-
-    try std.testing.expectEqual(.success, result.status);
-    try std.testing.expect(!tracker.lookup(path).?.model_view_covers_full_file);
-    try std.testing.expect(tracker.lookup(path).?.snapshot_covers_full_file);
-}
-
-test "read_file records exact default cap as full" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var content_buf: std.ArrayList(u8) = .empty;
-    defer content_buf.deinit(alloc);
-    var i: usize = 0;
-    while (i < tool_dispatch.default_read_file_lines) : (i += 1) {
-        if (i != 0) try content_buf.append(alloc, '\n');
-        try content_buf.append(alloc, 'x');
-    }
-    const content = content_buf.items;
-    {
-        var file = try tmp.dir.createFile(std.testing.io, "exact.txt", .{});
-        defer file.close(io_mod.getIo());
-        try file.writeStreamingAll(io_mod.getIo(), content);
-    }
-    const path = try tmpPath(alloc, tmp, "exact.txt");
-    defer alloc.free(path);
-    const args = try alloc.print("{{\"path\":\"{s}\"}}", .{path});
-    defer alloc.free(args);
-    var tracker = read_tracker.ReadTracker.init(alloc);
-    defer tracker.deinit();
-
-    const result = try dispatchReadFileWithTracker(alloc, args, &tracker);
-    defer result.deinit(alloc);
-
-    try std.testing.expectEqual(.success, result.status);
-    try std.testing.expect(tracker.lookup(path).?.model_view_covers_full_file);
-    try std.testing.expect(tracker.lookup(path).?.snapshot_covers_full_file);
-}
-
-test "read_file preserves complete snapshot for truncated model view" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const content = try longLineText(alloc, tool_dispatch.default_read_file_lines + 1);
-    defer alloc.free(content);
-    {
-        var file = try tmp.dir.createFile(std.testing.io, "long.txt", .{});
-        defer file.close(io_mod.getIo());
-        try file.writeStreamingAll(io_mod.getIo(), content);
-    }
-    const path = try tmpPath(alloc, tmp, "long.txt");
-    defer alloc.free(path);
-    const read_args = try alloc.print("{{\"path\":\"{s}\"}}", .{path});
-    defer alloc.free(read_args);
-    var tracker = read_tracker.ReadTracker.init(alloc);
-    defer tracker.deinit();
-
-    const read_result = try dispatchReadFileWithTracker(alloc, read_args, &tracker);
-    defer read_result.deinit(alloc);
-    try std.testing.expectEqual(.success, read_result.status);
-    try std.testing.expect(!tracker.lookup(path).?.model_view_covers_full_file);
-    try std.testing.expect(tracker.lookup(path).?.snapshot_covers_full_file);
-
-    const after = try readAbsolute(alloc, path);
-    defer alloc.free(after);
-    try std.testing.expectEqualStrings(content, after);
-}
-
-test "read_file records empty and beyond-end successes" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    {
-        var empty = try tmp.dir.createFile(std.testing.io, "empty.txt", .{});
-        defer empty.close(io_mod.getIo());
-        var file = try tmp.dir.createFile(std.testing.io, "file.txt", .{});
-        defer file.close(io_mod.getIo());
-        try file.writeStreamingAll(io_mod.getIo(), "one\n");
-    }
-    const empty_path = try tmpPath(alloc, tmp, "empty.txt");
-    defer alloc.free(empty_path);
-    const file_path = try tmpPath(alloc, tmp, "file.txt");
-    defer alloc.free(file_path);
-    const empty_args = try alloc.print("{{\"path\":\"{s}\"}}", .{empty_path});
-    defer alloc.free(empty_args);
-    const beyond_args = try alloc.print("{{\"path\":\"{s}\",\"start_line\":5}}", .{file_path});
-    defer alloc.free(beyond_args);
-    var tracker = read_tracker.ReadTracker.init(alloc);
-    defer tracker.deinit();
-
-    var empty_result = try dispatchReadFileWithTracker(alloc, empty_args, &tracker);
-    defer empty_result.deinit(alloc);
-    var beyond_result = try dispatchReadFileWithTracker(alloc, beyond_args, &tracker);
-    defer beyond_result.deinit(alloc);
-
-    try std.testing.expectEqual(.success, empty_result.status);
-    try std.testing.expectEqual(.success, beyond_result.status);
-    const empty_record = tracker.lookup(empty_path).?;
-    try std.testing.expect(empty_record.model_view_covers_full_file);
-    try std.testing.expect(empty_record.snapshot_covers_full_file);
-    try std.testing.expectEqualSlices(u8, &read_tracker.contentHash(""), &empty_record.content_hash);
-    const beyond_record = tracker.lookup(file_path).?;
-    try std.testing.expect(!beyond_record.model_view_covers_full_file);
-    try std.testing.expect(beyond_record.snapshot_covers_full_file);
 }
 
 test "read_file for_edit emits a verified edit_range only for fully shown requested text lines" {
@@ -1695,8 +1458,10 @@ test "read_file for_edit emits a verified edit_range only for fully shown reques
         const token = edit_range.parse(raw_token) orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(@as(usize, 2), token.start_line);
         try std.testing.expectEqual(@as(usize, 2), token.line_count);
-        try std.testing.expect(edit_range.verify(token, canonical, read_tracker.contentHash(content)));
-        try std.testing.expect(!edit_range.verify(token, "/other/sample.txt", read_tracker.contentHash(content)));
+        var expected_hash: core_types.ContentHash = undefined;
+        std.crypto.hash.sha2.Sha256.hash(content, &expected_hash, .{});
+        try std.testing.expect(edit_range.verify(token, canonical, expected_hash));
+        try std.testing.expect(!edit_range.verify(token, "/other/sample.txt", expected_hash));
     }
 
     // Out-of-bounds, past-EOF, missing/zero range args, empty, and binary reads omit edit_range.
@@ -1730,9 +1495,8 @@ test "read_file for_edit emits a verified edit_range only for fully shown reques
         .{ .args = "{\"path\":\"sample.txt\",\"start_line\":1,\"line_count\":3,\"for_edit\":true}", .max_lines = 2 },
         .{ .args = "{\"path\":\"sample.txt\",\"start_line\":1,\"line_count\":2,\"for_edit\":true}", .max_result_bytes = 80 },
     }) |case| {
-        const res = try tool_dispatch.dispatchToolCall(.{
+        const res = try tool_dispatch.dispatchAuthorizedToolCall(.{
             .allocator = alloc,
-            .permission_mode = .auto,
             .workspace_root = workspace,
             .max_read_file_line_len = case.max_line_len,
             .max_read_file_lines = case.max_lines,
@@ -1772,9 +1536,8 @@ test "read_file keeps default 400-line read while allowing explicit line_count u
         .{ .args = "{\"path\":\"many.txt\",\"line_count\":750}", .max_lines = 500, .expected_footer = "... [showing 500 of 1050 lines; use start_line/line_count to read more.]\n</content>" },
         .{ .args = "{\"path\":\"many.txt\",\"line_count\":10}", .max_lines = 0, .expected_footer = "... [showing 0 of 1050 lines; use start_line/line_count to read more.]\n</content>" },
     }) |case| {
-        const res = try tool_dispatch.dispatchToolCall(.{
+        const res = try tool_dispatch.dispatchAuthorizedToolCall(.{
             .allocator = alloc,
-            .permission_mode = .auto,
             .workspace_root = workspace,
             .max_read_file_lines = case.max_lines,
         }, registry, .{
@@ -1847,9 +1610,8 @@ test "read_file clips 2-, 3-, and 4-byte UTF-8 lines on codepoint boundaries" {
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "smp.txt", .data = "𐐀\n" });
     const registry = tool_dispatch.Registry{ .tools = &.{read_file_dispatch_tool} };
     for ([_]usize{ 0, 2 }) |limit| {
-        const res = try tool_dispatch.dispatchToolCall(.{
+        const res = try tool_dispatch.dispatchAuthorizedToolCall(.{
             .allocator = alloc,
-            .permission_mode = .auto,
             .workspace_root = workspace,
             .max_read_file_line_len = limit,
         }, registry, .{ .id = "c_tiny", .name = "read_file", .arguments_json = "{\"path\":\"smp.txt\"}" });
@@ -1979,9 +1741,8 @@ test "read_file prints truthful clipped footer when all lines are shown and pres
     }
 
     const registry = tool_dispatch.Registry{ .tools = &.{read_file_dispatch_tool} };
-    const custom = try tool_dispatch.dispatchToolCall(.{
+    const custom = try tool_dispatch.dispatchAuthorizedToolCall(.{
         .allocator = alloc,
-        .permission_mode = .auto,
         .workspace_root = workspace,
         .max_read_file_line_len = 80,
     }, registry, .{ .id = "c_80", .name = "read_file", .arguments_json = "{\"path\":\"clip2.txt\"}" });

@@ -15,7 +15,7 @@ const cert_der_check = @import("cert_der_check.zig");
 /// Names a PEM file of extra trusted certificates.
 pub const cert_file_env = "SSL_CERT_FILE";
 
-pub const LoadError = Bundle.RescanError || error{ CertificateBundleLoadFailure, SslCertFileUnusable };
+const LoadError = Bundle.RescanError || error{ CertificateBundleLoadFailure, SslCertFileUnusable };
 
 /// What `prepareClient` returns, matching std's own TLS preamble errors.
 pub const PrepareError = error{ Canceled, CertificateBundleLoadFailure, SslCertFileUnusable };
@@ -27,7 +27,7 @@ pub const unusable_file_text = "SSL_CERT_FILE is set but could not be read or ha
 pub const load_failed_text = "couldn't load trusted certificates";
 
 /// The system-store scan that `load` runs. `Bundle.rescan` in production.
-pub const Scan = *const fn (*Bundle, std.mem.Allocator, std.Io, std.Io.Timestamp) Bundle.RescanError!void;
+const Scan = *const fn (*Bundle, std.mem.Allocator, std.Io, std.Io.Timestamp) Bundle.RescanError!void;
 
 const cache_ttl_ms: i64 = 6 * std.time.ms_per_hour;
 /// Process-long allocator for the cached immutable root bundle so clients
@@ -126,19 +126,6 @@ fn loadOnTermux(
     if (roots.map.count() == 0) return error.CertificateBundleLoadFailure;
     std.mem.swap(Bundle, bundle, &roots);
     return true;
-}
-
-/// `load` with its environment value and system scan passed in, so tests can
-/// pick each case.
-pub fn loadFrom(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    now: std.Io.Timestamp,
-    bundle: *Bundle,
-    cert_file: ?[]const u8,
-    scan: Scan,
-) LoadError!void {
-    _ = try loadFromStatus(gpa, io, now, bundle, cert_file, scan);
 }
 
 fn loadFromStatus(
@@ -327,7 +314,7 @@ fn storeCached(
 }
 
 /// Test-only: drops any cached process-wide root bundle.
-pub fn resetCacheForTest() void {
+fn resetCacheForTest() void {
     if (comptime !builtin.is_test) @compileError("resetCacheForTest is test-only");
     const io = io_mod.getIo();
     var previous: ?CachedRoots = null;
@@ -586,7 +573,7 @@ test "SSL_CERT_FILE adds its certificate to the system roots" {
 
     var bundle: Bundle = .empty;
     defer bundle.deinit(std.testing.allocator);
-    try loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, path, emptyScan);
+    _ = try loadFromStatus(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, path, emptyScan);
     try std.testing.expectEqual(@as(usize, 1), bundle.map.count());
 }
 
@@ -598,7 +585,7 @@ test "a failed system scan with a good SSL_CERT_FILE uses the file alone" {
 
     var bundle: Bundle = .empty;
     defer bundle.deinit(std.testing.allocator);
-    try loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, path, failingScan);
+    _ = try loadFromStatus(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, path, failingScan);
     try std.testing.expectEqual(@as(usize, 1), bundle.map.count());
 }
 
@@ -607,7 +594,7 @@ test "a missing SSL_CERT_FILE is a named error, even when the system scan fails"
     defer bundle.deinit(std.testing.allocator);
     try std.testing.expectError(
         error.SslCertFileUnusable,
-        loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, "/nonexistent/fx-ca.pem", failingScan),
+        loadFromStatus(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, "/nonexistent/fx-ca.pem", failingScan),
     );
 }
 
@@ -623,11 +610,11 @@ test "an SSL_CERT_FILE with no certificate is a named error" {
     defer bundle.deinit(std.testing.allocator);
     try std.testing.expectError(
         error.SslCertFileUnusable,
-        loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, empty_path, emptyScan),
+        loadFromStatus(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, empty_path, emptyScan),
     );
     try std.testing.expectError(
         error.SslCertFileUnusable,
-        loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, text_path, failingScan),
+        loadFromStatus(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, text_path, failingScan),
     );
 }
 
@@ -665,7 +652,7 @@ fn expectUnusableFile(pem: []const u8) !void {
     defer bundle.deinit(std.testing.allocator);
     try std.testing.expectError(
         error.SslCertFileUnusable,
-        loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, path, emptyScan),
+        loadFromStatus(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, path, emptyScan),
     );
     try std.testing.expectEqual(@as(usize, 0), bundle.map.count());
 }
@@ -737,7 +724,7 @@ test "a system scan that runs out of memory fails the load even with a good SSL_
     defer bundle.deinit(std.testing.allocator);
     try std.testing.expectError(
         error.OutOfMemory,
-        loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, path, outOfMemoryScan),
+        loadFromStatus(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, path, outOfMemoryScan),
     );
 }
 
@@ -746,17 +733,17 @@ test "no SSL_CERT_FILE, or an empty one, keeps the system store's result" {
     defer bundle.deinit(std.testing.allocator);
     try std.testing.expectError(
         error.OutOfMemory,
-        loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, null, outOfMemoryScan),
+        loadFromStatus(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, null, outOfMemoryScan),
     );
     try std.testing.expectError(
         error.OutOfMemory,
-        loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, "", outOfMemoryScan),
+        loadFromStatus(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, "", outOfMemoryScan),
     );
     try std.testing.expectError(
         error.AccessDenied,
-        loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, null, failingScan),
+        loadFromStatus(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, null, failingScan),
     );
-    try loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, null, emptyScan);
+    _ = try loadFromStatus(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, null, emptyScan);
     try std.testing.expectEqual(@as(usize, 0), bundle.map.count());
 }
 
@@ -771,7 +758,7 @@ test "SSL_CERT_FILE's certificates join the roots of a system store that loads" 
 
     var bundle: Bundle = .empty;
     defer bundle.deinit(std.testing.allocator);
-    try loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, path, OneRootScan.scan);
+    _ = try loadFromStatus(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, path, OneRootScan.scan);
     try std.testing.expectEqual(@as(usize, 2), bundle.map.count());
 }
 
@@ -787,7 +774,7 @@ test "SSL_CERT_FILE is read once, so a change during the system scan changes no 
 
         var bundle: Bundle = .empty;
         defer bundle.deinit(std.testing.allocator);
-        try loadFrom(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, path, RewritingScan.scan);
+        _ = try loadFromStatus(std.testing.allocator, std.testing.io, std.Io.Timestamp.zero, &bundle, path, RewritingScan.scan);
         try std.testing.expect(RewritingScan.rewrote);
         try std.testing.expectEqual(@as(usize, 1), bundle.map.count());
     }
@@ -822,7 +809,7 @@ test "a cancelled read of SSL_CERT_FILE ends as a cancel, not as an unusable fil
     var bundle: Bundle = .empty;
     defer bundle.deinit(std.testing.allocator);
     const io = std.testing.io;
-    var loading = try io.concurrent(loadFrom, .{ std.testing.allocator, io, std.Io.Timestamp.zero, &bundle, path, emptyScan });
+    var loading = try io.concurrent(loadFromStatus, .{ std.testing.allocator, io, std.Io.Timestamp.zero, &bundle, path, emptyScan });
     try std.testing.expectError(error.Canceled, loading.cancel(io));
 }
 

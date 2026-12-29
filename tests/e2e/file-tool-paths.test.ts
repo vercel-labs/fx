@@ -2489,11 +2489,23 @@ describe("filesystem path handling", () => {
             type: "tool-call",
             toolCallId: "make_file_1",
             toolName: "shell",
-            input: { action: "run", command: "printf made-content > made.txt" },
+            input: { action: "run", command: "sleep 0.1 && printf made-content > made.txt" },
           },
           {
             type: "tool-call",
             toolCallId: "read_made_1",
+            toolName: "read_file",
+            input: { path: "made.txt" },
+          },
+          {
+            type: "finish",
+            finishReason: { unified: "tool-calls", raw: "tool-calls" },
+          },
+        ]),
+        sse([
+          {
+            type: "tool-call",
+            toolCallId: "read_made_2",
             toolName: "read_file",
             input: { path: "made.txt" },
           },
@@ -2515,15 +2527,21 @@ describe("filesystem path handling", () => {
         );
         const json = parseFxJson(result);
 
-        expect(gateway.requests).toHaveLength(2);
+        expect(gateway.requests).toHaveLength(3);
         expect(gateway.remainingResponseCount()).toBe(0);
         expect(readFileSync(join(root.workspace, "made.txt"), "utf8")).toBe(
           "made-content",
         );
         const readOutput = toolResultOutput(gateway.requests[1].body, "read_made_1");
-        expect(readOutput).toContain("made-content");
+        expect(readOutput).toContain("Path not found: made.txt");
+        expect(readOutput).toContain(
+          "Calls in the same step start together; if an earlier call in this step creates this path, retry in the next step.",
+        );
         expect(readOutput).not.toContain("Not executed");
+        const retryOutput = toolResultOutput(gateway.requests[2].body, "read_made_2");
+        expect(retryOutput).toContain("made-content");
         expect(json.tool_calls.map(({ name, status }) => ({ name, status }))).toEqual([
+          { name: "read_file", status: "error" },
           { name: "shell", status: "success" },
           { name: "read_file", status: "success" },
         ]);

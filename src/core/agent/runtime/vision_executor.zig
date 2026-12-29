@@ -49,21 +49,6 @@ pub const Config = struct {
     scratch_allocator: Allocator = std.heap.c_allocator,
 };
 
-pub fn execute(
-    alloc: Allocator,
-    args_json: []const u8,
-    authorized_catalog: []const types.ImageAttachment,
-    config: Config,
-) !tool_contracts.ToolExecutionResult {
-    const request = vision_contracts.parse_vision_request(alloc, args_json) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return failedArguments(alloc, err),
-    };
-    defer request.deinit(alloc);
-
-    return executeRequest(alloc, request, authorized_catalog, config);
-}
-
 pub fn executeRequest(
     alloc: Allocator,
     request: vision_contracts.VisionRequest,
@@ -513,7 +498,8 @@ fn totalFailureStatusDetail(records: []const vision_contracts.VisionImageResult)
 }
 
 fn parseBatchAttemptForTest(json: []const u8) !BatchAttempt {
-    const parsed = vision_contracts.parse_vision_provider_result(
+    const parsed = vision_contracts.parse_vision_provider_result_with_scratch(
+        std.testing.allocator,
         std.testing.allocator,
         json,
         json.len,

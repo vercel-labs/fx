@@ -94,6 +94,14 @@ _EMBEDDED_DURATION_RE = re.compile(r'"duration_ms":\d+')
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _MAX_DIFF_LINES = 80
 _MAX_MISMATCHES_PER_SCENARIO = 50
+# src/core/session/result_store.zig (`summary_preview_bytes = 4 * 1024`) cuts
+# `data.preview` (and the `fx ask --json` tool-result `text` preview) on a UTF-8
+# boundary at or just below 4096 bytes. When an ephemeral token inside that
+# prefix (such as `"duration_ms":\d+` or a temp root path) changes byte width
+# across runs, the raw cut shifts by a few bytes at the tail.
+_SUMMARY_PREVIEW_BYTES = 4096
+_SUMMARY_PREVIEW_MIN_BYTES = 4088
+_SUMMARY_PREVIEW_COMPARE_BYTES = 4000
 
 
 @dataclasses.dataclass(frozen=True)
@@ -191,6 +199,24 @@ def _normalize_tui_pane_event(
     }
 
 
+def _normalize_summary_preview(
+    value: str,
+    *,
+    roots: Sequence[str],
+    id_map: dict[str, str],
+) -> str:
+    raw_bytes = len(value.encode("utf-8"))
+    normalized = normalize_text(value, roots=roots, id_map=id_map)
+    if (
+        _SUMMARY_PREVIEW_MIN_BYTES <= raw_bytes <= _SUMMARY_PREVIEW_BYTES
+        and normalized != value
+    ):
+        encoded = normalized.encode("utf-8")
+        if len(encoded) > _SUMMARY_PREVIEW_COMPARE_BYTES:
+            return encoded[:_SUMMARY_PREVIEW_COMPARE_BYTES].decode("utf-8", errors="ignore") + "<TRUNCATED_TAIL>"
+    return normalized
+
+
 def normalize_json_value(
     value: object,
     *,
@@ -219,14 +245,8 @@ def normalize_json_value(
         ]
     if key == "record" and isinstance(value, str) and _HEX64_RE.fullmatch(value):
         return "<RECOVERY_RECORD>"
-    if key in ("preview", "text") and isinstance(value, str) and '"output_truncated":true' in value and len(value) >= 4088:
-        normalized_preview = normalize_text(value, roots=roots, id_map=id_map)
-        # A 4096-byte raw preview shifts its tail cutoff by 1-2 chars when an
-        # earlier `duration_ms` has 1 vs 2 vs 3 digits. Fixing the normalized
-        # comparison window to 4000 chars compares >99% of the preview cleanly.
-        if len(normalized_preview) > 4000:
-            return normalized_preview[:4000] + "<TRUNCATED_TAIL>"
-        return normalized_preview
+    if key in ("preview", "text") and isinstance(value, str):
+        return _normalize_summary_preview(value, roots=roots, id_map=id_map)
     if key == "session_id" and isinstance(value, str) and value:
         return _map_id(value, id_map, "SESSION")
     if isinstance(value, str):

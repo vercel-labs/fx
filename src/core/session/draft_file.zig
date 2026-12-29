@@ -96,7 +96,7 @@ pub fn store(alloc: Allocator, io: std.Io, dir: *io_mod.VerifiedDir, draft: Draf
 
 /// Removes the draft in `dir`, if any. A failure leaves a draft that the
 /// next send or clear removes; it is traced by the caller, never shown.
-pub fn remove(io: std.Io, dir: std.Io.Dir) void {
+fn remove(io: std.Io, dir: std.Io.Dir) void {
     dir.deleteFile(io, file_name) catch |err| switch (err) {
         error.FileNotFound => {},
         // The next store replaces it, and a load past its age drops it.
@@ -152,7 +152,7 @@ pub fn load(alloc: Allocator, io: std.Io, dir: *io_mod.VerifiedDir, max_bytes: u
 pub const DecodeError = error{BadDraft} || Allocator.Error;
 
 /// Reads a draft's bytes. Pure, so it is fuzzed on its own.
-pub fn decode(alloc: Allocator, bytes: []const u8, max_bytes: usize, now_ms: i64) DecodeError!Loaded {
+fn decode(alloc: Allocator, bytes: []const u8, max_bytes: usize, now_ms: i64) DecodeError!Loaded {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const wire = json_decode.parseFromSliceLeaky(Wire, arena.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {

@@ -25,7 +25,8 @@ pub const Classification = union(enum) {
     request_too_large,
     /// The conversation is longer than the model's context window.
     context_overflow,
-    other: struct { status: u16, image: ImageRefusal },
+    /// `blocked`: a policy or safety block.
+    other: struct { status: u16, image: ImageRefusal, blocked: bool },
 };
 
 const body_max_bytes: usize = 8 * 1024;
@@ -154,7 +155,7 @@ pub fn classify(status: u16, body: []const u8, retry_after_header: ?[]const u8) 
     if (status == status_unauthorized) return .unauthenticated;
     if (status == status_not_found) return if (namesModel(err, message)) .model_not_found else .project_not_allowlisted;
     if (status >= status_server_error_min and status <= status_server_error_max) return .server_error;
-    return .{ .other = .{ .status = status, .image = imageRefusal(codeText(err), message) } };
+    return .{ .other = .{ .status = status, .image = imageRefusal(codeText(err), message), .blocked = isBlock(codeText(err), message) } };
 }
 
 fn classifyTooManyRequests(
@@ -196,7 +197,7 @@ fn classifyBadRequest(err: ErrorObject, message: []const u8) Classification {
     if (containsAny(message, &unsupported_feature_phrases)) return .{ .model_unavailable = .{ .model = null } };
     if (namesContextOverflow(message)) return .context_overflow;
     if (containsAny(message, &too_large_phrases)) return .request_too_large;
-    return .{ .other = .{ .status = status_bad_request, .image = imageRefusal(codeText(err), message) } };
+    return .{ .other = .{ .status = status_bad_request, .image = imageRefusal(codeText(err), message), .blocked = isBlock(codeText(err), message) } };
 }
 
 /// Whether Google's own wording says the conversation is too long.
@@ -209,11 +210,16 @@ fn codeText(err: ErrorObject) ?[]const u8 {
     return if (code == .string) code.string else null;
 }
 
+fn isBlock(code: ?[]const u8, message: []const u8) bool {
+    if (code) |name| if (isAny(name, &blocked_codes)) return true;
+    return containsAny(message, &input_blocked_phrases);
+}
+
 /// What a refusal with `code` and `message` says about the request's images.
 /// Google documents no code for a refused image, so its words decide.
 pub fn imageRefusal(code: ?[]const u8, message: []const u8) ImageRefusal {
-    if (code) |name| if (isAny(name, &blocked_codes) or isAny(name, &other_cause_codes)) return .other_cause;
-    if (containsAny(message, &input_blocked_phrases)) return .other_cause;
+    if (isBlock(code, message)) return .other_cause;
+    if (code) |name| if (isAny(name, &other_cause_codes)) return .other_cause;
     const names_image = containsAny(message, &image_phrases);
     const names_other = containsAny(message, &other_cause_phrases);
     if (names_image and !names_other) return .named;

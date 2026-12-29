@@ -35,7 +35,7 @@ pub fn repoKey(arena: Allocator, user_id: []const u8, canonical_root: []const u8
     return arena.dupe(u8, digest[0..16]);
 }
 
-pub fn parse(arena: Allocator, bytes: []const u8) ParseError!Record {
+fn parse(arena: Allocator, bytes: []const u8) ParseError!Record {
     if (bytes.len > max_bytes) return error.InvalidConsent;
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -75,7 +75,7 @@ fn copyRequiredText(arena: Allocator, value: ?std.json.Value, max: usize) ParseE
     return arena.dupe(u8, text);
 }
 
-pub fn encode(arena: Allocator, record: Record) Allocator.Error![]u8 {
+fn encode(arena: Allocator, record: Record) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     std.json.Stringify.value(.{
         .version = record.version,

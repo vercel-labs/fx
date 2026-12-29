@@ -634,7 +634,8 @@ fn storeGooglePlan(alloc: Allocator, access_token: []const u8) !void {
     const kp = try dpop.keyPairFromSeed(seed);
     const dpop_key = try dpop.encodeSecretKeyAlloc(alloc, kp);
     defer secret.zeroAndFree(alloc, dpop_key);
-    var mutation = try google_session.beginMutation(alloc);
+    const never_cancel: std.atomic.Value(bool) = .init(false);
+    var mutation = try google_session.beginCancellableMutation(alloc, &never_cancel);
     defer mutation.deinit(alloc);
     var record = google_session.Record{};
     defer record.deinit(alloc);

@@ -163,7 +163,7 @@ fn scanFields(scanner: *std.json.Scanner, handle_buffer: []u8) !TextFields {
             else => return error.SyntaxError,
         }
         var name_buffer: [longest_field_name]u8 = undefined;
-        const name = try readString(scanner, &name_buffer) orelse "";
+        const name = try readBoundedScannerString(scanner, &name_buffer) orelse "";
         // A field that repeats makes a parse of the text fail, so the text
         // names nothing.
         if (std.mem.eql(u8, name, "search")) {
@@ -174,7 +174,7 @@ fn scanFields(scanner: *std.json.Scanner, handle_buffer: []u8) !TextFields {
             if (fields.has_handle) return error.DuplicateField;
             fields.has_handle = true;
             fields.handle = switch (try scanner.peekNextTokenType()) {
-                .string => try readString(scanner, handle_buffer),
+                .string => try readBoundedScannerString(scanner, handle_buffer),
                 else => blk: {
                     try scanner.skipValue();
                     break :blk null;
@@ -206,7 +206,7 @@ fn scanFields(scanner: *std.json.Scanner, handle_buffer: []u8) !TextFields {
 /// bytes in `buffer`. Null when it decodes to more than `buffer` holds. The
 /// string's tokens are as `std.json.Token` describes: any number of partial
 /// pieces, then the last piece as `.string`.
-fn readString(scanner: *std.json.Scanner, buffer: []u8) !?[]const u8 {
+pub fn readBoundedScannerString(scanner: *std.json.Scanner, buffer: []u8) !?[]const u8 {
     var len: usize = 0;
     var fits = true;
     var escaped = false;

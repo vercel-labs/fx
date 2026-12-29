@@ -28,12 +28,10 @@ const Allocator = std.mem.Allocator;
 /// The largest config file fx reads.
 const max_config_bytes: usize = config.max_bytes;
 
-/// Why `place` refuses. The login error is E5; its text is the one remote setup
-/// gives (`login_missing_text`).
+/// Why `place` refuses.
 pub const PlaceError = error{
     SandboxConfigInvalid,
     SandboxProviderUnavailable,
-    SandboxLoginMissing,
     /// The workspace folder cannot be resolved (E16).
     SandboxWorkspaceUnresolved,
     /// The keyed state folder cannot be created (E17).
@@ -367,7 +365,6 @@ fn hostFor(self: *Policy, home: []const u8) Allocator.Error!setup_host.Host {
         .os = builtin.target.os.tag,
         .files = vercel.disk,
         .trace = setup_host.debug_trace_sink,
-        .user_check = .{ .slot = self.remote },
     };
 }
 
@@ -979,7 +976,7 @@ test "remote setup prepares the built-in provider once the config exists, and pl
     // The user check passed for this login during setup, so the slot holds its digest and user (R5).
     var checked: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash("fx-policy-token", &checked, .{});
-    try policy.remote_host.user_check.store(alloc, checked, "usr_1");
+    try policy.remote_host.slot.storeCheckedUser(checked, "usr_1", null);
 
     const placed = try policy.place(arena, repo, "zig build test", .remote, null);
     const run = placed.launch orelse return error.TestExpectedLaunch;
@@ -1051,7 +1048,7 @@ test "placement passes the digest that the user check passed, not a fresh read o
     // The user check passed for the login "fx-policy-token". The login has then changed to another token.
     var checked: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash("fx-policy-token", &checked, .{});
-    try policy.remote_host.user_check.store(alloc, checked, "usr_1");
+    try policy.remote_host.slot.storeCheckedUser(checked, "usr_1", null);
     policy.remote_host.env = .{ .vercel_token = "fx-policy-changed", .home = policy.remote_host.home };
 
     const repo = try makeRepo(alloc, tmp.dir);
@@ -1240,7 +1237,7 @@ test "ensureRemote is ready from the config's remote with no request, and then p
     policy.remote_host.env = .{ .vercel_token = token, .home = policy.remote_host.home };
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(token, &digest, .{});
-    try policy.remote_host.user_check.storeWithTeam(alloc, digest, "usr_1", "team_1");
+    try policy.remote_host.slot.storeCheckedUser(digest, "usr_1", "team_1");
 
     const repo = try makeRepo(alloc, tmp.dir);
     defer alloc.free(repo);
@@ -1282,7 +1279,7 @@ test "ensureRemote refuses headless without consent, and accepts isolated once r
     policy.remote_host.env = .{ .vercel_token = token, .home = policy.remote_host.home };
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(token, &digest, .{});
-    try policy.remote_host.user_check.storeWithTeam(alloc, digest, "usr_1", "team_1");
+    try policy.remote_host.slot.storeCheckedUser(digest, "usr_1", "team_1");
 
     const repo = try makeRepo(alloc, tmp.dir);
     defer alloc.free(repo);
@@ -1331,7 +1328,7 @@ test "the policy keeps no copy of VERCEL_TOKEN: a check reads it, and no block t
     // The user check passed for this login before, so the check makes no request.
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(probe, &digest, .{});
-    try policy.remote_host.user_check.storeWithTeam(testing.allocator, digest, "usr_1", "team_1");
+    try policy.remote_host.slot.storeCheckedUser(digest, "usr_1", "team_1");
 
     // Without consent, a check that found the login refuses with E7; one that found none refuses with E5.
     var cancel = std.atomic.Value(bool).init(false);

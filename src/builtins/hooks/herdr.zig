@@ -144,7 +144,7 @@ pub const Client = struct {
     next_id: u64 = 1,
     last_report: LastReport = .{},
 
-    pub fn shouldEnable(
+    fn shouldEnable(
         fx_herdr: ?[]const u8,
         socket_path: ?[]const u8,
         pane_id: ?[]const u8,

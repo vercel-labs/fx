@@ -1938,6 +1938,63 @@ describe("custom connection on openai-responses: encrypted reasoning", () => {
       expect(sent[0].body.include).toEqual(include ? ["reasoning.encrypted_content"] : undefined);
     } finally { f.close(); }
   }, 25000);
+
+  test("replays plaintext reasoning_text items across tool calls and saved-session resume without forwarding summary-only items or crossing connections", async () => {
+    let calls = 0;
+    const f = fixture(undefined, {
+      [responsesFake.path]: body => {
+        calls++;
+        if (calls === 1) return responsesFake.reasoningTextToolCompletion(body.model, "Inspect note first.", "read_file", { path: "note.txt" }, "call-1", "rs-1");
+        if (calls === 2) return responsesFake.reasoningTextCompletion(body.model, "Finish answer.", "read complete", "rs-2");
+        if (calls === 3) return responsesFake.summaryOnlyReasoningCompletion(body.model, "Summary only.", "resumed reply");
+        return responsesFake.completion(body.model, "final reply");
+      },
+    });
+    const tracePath = join(f.home, "responses-plaintext-reasoning.trace.log");
+    const env = { ...f.env, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,session" };
+    try {
+      for (const name of ["local", "remote"] as const) connection(f, name).protocol = "openai-responses";
+      f.save();
+      writeFileSync(join(f.workspace, "note.txt"), "fixture contents");
+      const first = await runFx(["ask", "--json", "Read note.txt"], { cwd: f.workspace, env, timeoutMs: 20000 });
+      if (first.code !== 0) throw new Error(`trace=${tracePath}\n${first.stdout}${first.stderr}`);
+      const saved = JSON.parse(first.stdout);
+      expect(saved.output).toBe("read complete");
+      const sent = () => f.requests.filter(request => request.path === responsesFake.path);
+      expect(sent()).toHaveLength(2);
+      const afterTool = sent()[1].body.input as any[];
+      const toolReasoningIndex = afterTool.findIndex(item => item.type === "reasoning");
+      const toolCallIndex = afterTool.findIndex(item => item.type === "function_call" && item.call_id === "call-1");
+      expect({ tracePath, toolReasoningIndex, toolCallIndex, item: afterTool[toolReasoningIndex] }).toMatchObject({
+        tracePath,
+        item: { id: "rs-1", type: "reasoning", content: [{ type: "reasoning_text", text: "Inspect note first." }] },
+      });
+      expect(toolReasoningIndex).toBeGreaterThanOrEqual(0);
+      expect(toolReasoningIndex).toBeLessThan(toolCallIndex);
+
+      const resumed = await runFx(["ask", "--json", "--resume", saved.session_id, "Continue the saved task"], { cwd: f.workspace, env, timeoutMs: 20000 });
+      if (resumed.code !== 0) throw new Error(`trace=${tracePath}\n${resumed.stdout}${resumed.stderr}`);
+      expect(JSON.parse(resumed.stdout).output).toBe("resumed reply");
+      expect(sent()).toHaveLength(3);
+      const afterResume = (sent()[2].body.input as any[]).filter(item => item.type === "reasoning");
+      expect(afterResume.map(item => item.content?.[0]?.text)).toEqual(["Inspect note first.", "Finish answer."]);
+
+      // Summary-only reasoning without encrypted_content or reasoning_text stays omitted (OpenAI rejects it under store: false).
+      const afterSummaryOnly = await runFx(["ask", "--json", "--resume", saved.session_id, "One more"], { cwd: f.workspace, env, timeoutMs: 20000 });
+      if (afterSummaryOnly.code !== 0) throw new Error(`trace=${tracePath}\n${afterSummaryOnly.stdout}${afterSummaryOnly.stderr}`);
+      expect(sent()).toHaveLength(4);
+      expect((sent()[3].body.input as any[]).filter(item => item.type === "reasoning").map(item => item.content?.[0]?.text)).toEqual([
+        "Inspect note first.",
+        "Finish answer.",
+      ]);
+
+      // Switching connections strips plaintext reasoning recorded for `local`.
+      const switched = await runFx(["ask", "--json", "--resume", saved.session_id, "Switch"], { cwd: f.workspace, env: { ...env, FX_PROVIDER: "remote" }, timeoutMs: 20000 });
+      if (switched.code !== 0) throw new Error(`trace=${tracePath}\n${switched.stdout}${switched.stderr}`);
+      expect(sent()).toHaveLength(5);
+      expect((sent()[4].body.input as any[]).some(item => item.type === "reasoning")).toBe(false);
+    } finally { f.close(); }
+  }, 60000);
 });
 
 describe("automatic permission review on a custom connection", () => {

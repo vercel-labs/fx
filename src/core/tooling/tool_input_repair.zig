@@ -140,7 +140,6 @@ test "a built-in schema becomes a contract with its types, required fields, and 
         .decode = undefined,
         .call = undefined,
         .reads_only_fn = undefined,
-        .irreversible_fn = undefined,
     };
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();

@@ -16,26 +16,20 @@ const max_masked_label_bytes = 2 * max_raw_label_bytes;
 const ellipsis = "\u{2026}";
 
 /// What a subagent's running turn reports to its parent while it runs: its
-/// token count, and its latest tool call that has not ended, for `status`.
+/// latest tool call that has not ended and its turn activity, for `status`.
 /// The child's turn writes it, on its slot thread or, in the interactive
 /// app, on the main thread; the parent reads it from any thread.
 pub const LiveMetrics = struct {
-    input_tokens: std.atomic.Value(u64) = .init(0),
     call_mutex: std.Io.Mutex = .init,
     call: Call = .{},
     activity: Activity = .{},
 
-    pub fn snapshot(self: *const LiveMetrics) Snapshot {
-        return .{ .input_tokens = self.input_tokens.load(.monotonic) };
-    }
-
-    /// Clears the counts and the call for the slot's next work.
+    /// Clears the call and activity for the slot's next work.
     pub fn reset(self: *LiveMetrics) void {
-        self.input_tokens.store(0, .monotonic);
         self.clearActivity();
     }
 
-    /// Clears the current call and turn activity without touching `input_tokens`.
+    /// Clears the current call and turn activity.
     pub fn clearActivity(self: *LiveMetrics) void {
         self.call_mutex.lockUncancelable(io_mod.getIo());
         defer self.call_mutex.unlock(io_mod.getIo());
@@ -83,13 +77,6 @@ pub const LiveMetrics = struct {
         if (self.call.active and std.mem.eql(u8, self.call.id(), id)) self.call = .{};
     }
 
-    /// The current call, if one runs.
-    pub fn currentCall(self: *LiveMetrics) ?Call {
-        self.call_mutex.lockUncancelable(io_mod.getIo());
-        defer self.call_mutex.unlock(io_mod.getIo());
-        return if (self.call.active) self.call else null;
-    }
-
     /// The current call and turn activity read together under `call_mutex`.
     pub fn currentStatus(self: *LiveMetrics) ?Status {
         self.call_mutex.lockUncancelable(io_mod.getIo());
@@ -125,10 +112,6 @@ pub const Activity = struct {
     pub fn any(self: Activity) bool {
         return self.step_count > 0 or self.tool_count > 0 or self.phase != null;
     }
-};
-
-pub const Snapshot = struct {
-    input_tokens: u64 = 0,
 };
 
 /// A subagent's current tool call, copied by value.
@@ -227,15 +210,15 @@ test "a call ends only itself, and a later call stays current" {
     metrics.callStarted("call-1", "Running a", 1_000);
     metrics.callStarted("call-2", "Running b", 2_000);
     metrics.callEnded("call-1");
-    const current = metrics.currentCall().?;
+    const current = metrics.currentStatus().?.call.?;
     try std.testing.expectEqualStrings("Running b", current.label());
     try std.testing.expectEqual(@as(u64, 3_000), current.runningMs(5_000));
     try std.testing.expectEqual(@as(u64, 0), current.runningMs(1_000));
     metrics.callEnded("call-2");
-    try std.testing.expect(metrics.currentCall() == null);
+    try std.testing.expect(metrics.currentStatus().?.call == null);
     metrics.callStarted("call-3", "Running c", 3_000);
     metrics.reset();
-    try std.testing.expect(metrics.currentCall() == null);
+    try std.testing.expect(metrics.currentStatus() == null);
 }
 
 test "activity tracks steps, phases, tool counts, and clears on reset" {
@@ -282,17 +265,14 @@ test "activity tracks steps, phases, tool counts, and clears on reset" {
     try std.testing.expect(metrics.currentStatus() == null);
 }
 
-test "clearActivity clears call and activity while keeping input_tokens" {
+test "clearActivity clears call and activity" {
     var metrics: LiveMetrics = .{};
-    metrics.input_tokens.store(42, .monotonic);
     metrics.notePhase(2, .thinking, 1_000);
     metrics.callStarted("call-1", "read_file", 2_000);
     try std.testing.expect(metrics.currentStatus() != null);
 
     metrics.clearActivity();
-    try std.testing.expect(metrics.currentCall() == null);
     try std.testing.expect(metrics.currentStatus() == null);
-    try std.testing.expectEqual(@as(u64, 42), metrics.snapshot().input_tokens);
 
     metrics.notePhase(1, .working, 3_000);
     const next = metrics.currentStatus().?.activity.?;

@@ -3,7 +3,7 @@
 
 const std = @import("std");
 
-pub const Line = struct {
+const Line = struct {
     /// The line without its newline and one trailing CR. Valid until
     /// the next read into the same buffer.
     bytes: []const u8,

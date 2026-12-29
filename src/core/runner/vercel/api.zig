@@ -17,13 +17,7 @@ const json_decode = @import("../../shared/json_decode.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// The most teams one listing returns (U5).
-pub const max_teams: usize = 300;
-/// The most team pages one listing reads. A page holds up to `team_page_limit` teams.
-pub const max_team_pages: usize = 16;
 pub const max_team_hints: usize = 10;
-const team_page_limit: usize = 100;
-const project_page_limit: usize = 20;
 /// The most bytes one setup reply may hold. Real list entries are large, and a page of
 /// projects can be several MiB (U5). Every other REST reply keeps the transport's limit.
 const setup_reply_bytes: usize = 8 * 1024 * 1024;
@@ -97,40 +91,6 @@ pub fn getUser(arena: Allocator, link: Link) Allocator.Error!Outcome(User) {
     return settle(User, arena, "user", fetched, parseUser);
 }
 
-/// The teams of the account, in the order the API returns them, up to `max_teams`.
-/// A listing that reaches `max_team_pages` pages returns the teams it has read.
-pub fn listTeams(arena: Allocator, link: Link) Allocator.Error!Outcome([]const Team) {
-    var teams: std.ArrayList(Team) = .empty;
-    var cursor: ?[]const u8 = null;
-    var pages: usize = 0;
-    while (pages < max_team_pages) : (pages += 1) {
-        const path = if (cursor) |value|
-            try fmt_rt.allocPrint(arena, "/v2/teams?limit={d}&until={s}", .{ team_page_limit, try escapeComponent(arena, value) })
-        else
-            try fmt_rt.allocPrint(arena, "/v2/teams?limit={d}", .{team_page_limit});
-        const fetched = try fetch(arena, link, "teams", .GET, path, null);
-        const page = switch (try settle(TeamsPage, arena, "teams", fetched, parseTeamsPage)) {
-            .ok => |value| value,
-            .rejected => return .rejected,
-            .not_found => return .not_found,
-            .canceled => return .canceled,
-            .failed => |failure| return .{ .failed = failure },
-        };
-        if (page.teams.len == 0 and page.next != null) return failedAs([]const Team, "teams", .bad_reply);
-        for (page.teams) |team| {
-            if (teams.items.len == max_teams) break;
-            try teams.append(arena, team);
-        }
-        if (teams.items.len == max_teams) break;
-        const next = page.next orelse break;
-        if (cursor) |previous| {
-            if (std.mem.eql(u8, previous, next)) return failedAs([]const Team, "teams", .bad_reply);
-        }
-        cursor = next;
-    }
-    return .{ .ok = teams.items };
-}
-
 /// First page of teams for a login, capped at `max_team_hints`.
 pub fn listTeamsFirstPage(arena: Allocator, link: Link) Allocator.Error!Outcome([]const Team) {
     const path = try fmt_rt.allocPrint(arena, "/v2/teams?limit={d}", .{max_team_hints});
@@ -187,19 +147,11 @@ pub fn idField(arena: Allocator, value: ?std.json.Value, field: []const u8, max:
 }
 
 /// One team by its slug. A slug is path text, so it is escaped.
-pub fn getTeamBySlug(arena: Allocator, link: Link, slug: []const u8) Allocator.Error!Outcome(Team) {
+fn getTeamBySlug(arena: Allocator, link: Link, slug: []const u8) Allocator.Error!Outcome(Team) {
     const segment = pathSegment(arena, slug) catch |err| return segmentRefused(Team, "team", err);
     const path = try fmt_rt.allocPrint(arena, "/v2/teams/{s}", .{segment});
     const fetched = try fetch(arena, link, "team", .GET, path, null);
     return settle(Team, arena, "team", fetched, parseTeamReply);
-}
-
-/// The first `project_page_limit` projects of a team, newest first.
-pub fn listProjects(arena: Allocator, link: Link, team_id: []const u8) Allocator.Error!Outcome([]const Project) {
-    if (team_id.len == 0) return failedAs([]const Project, "projects", .bad_reply);
-    const path = try fmt_rt.allocPrint(arena, "/v10/projects?teamId={s}&limit={d}", .{ try escapeComponent(arena, team_id), project_page_limit });
-    const fetched = try fetch(arena, link, "projects", .GET, path, null);
-    return settle([]const Project, arena, "projects", fetched, parseProjectsPage);
 }
 
 /// One project of a team by its name. A name is path text, so it is escaped.
@@ -409,7 +361,6 @@ const requiredText = reply.requiredText;
 
 const TeamsPage = struct {
     teams: []const Team,
-    next: ?[]const u8,
 };
 
 // The fields fx reads from a setup reply. A field is an optional JSON value so `requiredText`
@@ -480,7 +431,8 @@ fn parseTeamsPage(scratch: Allocator, bytes: []const u8) ParseError!TeamsPage {
     for (items, 0..) |item, index| {
         teams[index] = try teamFrom(scratch, item);
     }
-    return .{ .teams = teams, .next = try cursorOf(scratch, page.pagination) };
+    _ = try cursorOf(scratch, page.pagination);
+    return .{ .teams = teams };
 }
 
 /// The `pagination.next` cursor. Absent or null means the last page. A number or
@@ -716,8 +668,6 @@ test "every field a setup reply gives stays readable after its parse is wiped" {
     var server: test_server.Server = .{ .replies = &.{
         .{ .body = "{\"user\":{\"id\":\"user_\\u0031\",\"defaultTeamId\":\"team_\\u0031\"}}" },
         .{ .body = "{\"teams\":[{\"id\":\"team_\\u0031\",\"slug\":\"fake-\\u0031\",\"name\":\"Fake \\u0031\"}],\"pagination\":{\"next\":\"cur\\u0073or\"}}" },
-        .{ .body = "{\"teams\":[{\"id\":\"team_\\u0032\",\"slug\":\"fake-\\u0032\",\"name\":\"Fake \\u0032\"}],\"pagination\":{\"next\":null}}" },
-        .{ .body = "{\"projects\":[{\"id\":\"prj_\\u0031\",\"name\":\"web-\\u0031\"}]}" },
         .{ .body = "{\"id\":\"prj_\\u0032\",\"name\":\"fx-\\u0073andbox\"}" },
         .{ .body = "{\"id\":\"team_\\u0033\",\"slug\":\"fake-\\u0033\",\"name\":\"Fake \\u0033\"}" },
     } };
@@ -730,23 +680,17 @@ test "every field a setup reply gives stays readable after its parse is wiped" {
     const link = linkTo(try originFor(&origin_buffer, server.port()), &cancel, capture.trace());
 
     const user = try expectOk(User, try getUser(arena, link));
-    const teams = try expectOk([]const Team, try listTeams(arena, link));
-    const projects = try expectOk([]const Project, try listProjects(arena, link, "team_1"));
+    const teams = try expectOk([]const Team, try listTeamsFirstPage(arena, link));
     const project = try expectOk(Project, try createProject(arena, link, "team_1"));
     const team = try expectOk(Team, try getTeamBySlug(arena, link, "fake-3"));
     server.close();
 
     try std.testing.expectEqualStrings("user_1", user.id);
     try std.testing.expectEqualStrings("team_1", user.default_team_id orelse return error.TestUnexpectedResult);
-    try std.testing.expectEqual(@as(usize, 2), teams.len);
+    try std.testing.expectEqual(@as(usize, 1), teams.len);
     try std.testing.expectEqualStrings("team_1", teams[0].id);
     try std.testing.expectEqualStrings("fake-1", teams[0].slug);
     try std.testing.expectEqualStrings("Fake 1", teams[0].name);
-    try std.testing.expectEqualStrings("Fake 2", teams[1].name);
-    try std.testing.expectEqualStrings("GET /v2/teams?limit=100&until=cursor HTTP/1.1", server.line(2));
-    try std.testing.expectEqual(@as(usize, 1), projects.len);
-    try std.testing.expectEqualStrings("prj_1", projects[0].id);
-    try std.testing.expectEqualStrings("web-1", projects[0].name);
     try std.testing.expectEqualStrings("prj_2", project.id);
     try std.testing.expectEqualStrings("fx-sandbox", project.name);
     try std.testing.expectEqualStrings("team_3", team.id);
@@ -840,79 +784,6 @@ test "a reply with an empty, missing or non-string id is refused as a bad reply"
     }
 }
 
-test "a teams listing follows pagination.next, and stops at 300 teams" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const page1 = try teamsPageBody(arena, 0, 120, 1000);
-    const page2 = try teamsPageBody(arena, 120, 120, 2000);
-    const page3 = try teamsPageBody(arena, 240, 120, 3000);
-    const replies = [_]test_server.Reply{
-        .{ .status = "200 OK", .body = page1 },
-        .{ .status = "200 OK", .body = page2 },
-        .{ .status = "200 OK", .body = page3 },
-    };
-    var server: test_server.Server = .{ .replies = &replies };
-    try server.listen();
-    defer server.close();
-    try server.start();
-    var origin_buffer: [64]u8 = undefined;
-    var cancel = std.atomic.Value(bool).init(false);
-    var capture: credentials.CaptureTrace = .{};
-    const link = linkTo(try originFor(&origin_buffer, server.port()), &cancel, capture.trace());
-    const teams = try expectOk([]const Team, try listTeams(arena, link));
-    server.close();
-    try std.testing.expectEqual(max_teams, teams.len);
-    try std.testing.expectEqualStrings("team_299", teams[299].id);
-    try std.testing.expectEqual(@as(usize, 3), server.servedCount());
-    try std.testing.expectEqualStrings("GET /v2/teams?limit=100 HTTP/1.1", server.line(0));
-    try std.testing.expectEqualStrings("GET /v2/teams?limit=100&until=1000 HTTP/1.1", server.line(1));
-    try std.testing.expectEqualStrings("GET /v2/teams?limit=100&until=2000 HTTP/1.1", server.line(2));
-}
-
-test "a teams listing with no pagination.next makes one request" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const single = try teamsPageBody(arena, 0, 2, null);
-    const replies = [_]test_server.Reply{.{ .status = "200 OK", .body = single }};
-    var server: test_server.Server = .{ .replies = &replies };
-    try server.listen();
-    defer server.close();
-    try server.start();
-    var origin_buffer: [64]u8 = undefined;
-    var cancel = std.atomic.Value(bool).init(false);
-    var capture: credentials.CaptureTrace = .{};
-    const link = linkTo(try originFor(&origin_buffer, server.port()), &cancel, capture.trace());
-    const teams = try expectOk([]const Team, try listTeams(arena, link));
-    server.close();
-    try std.testing.expectEqual(@as(usize, 2), teams.len);
-    try std.testing.expectEqual(@as(usize, 1), server.servedCount());
-}
-
-test "a teams cursor that does not move is refused as a bad reply" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const first = try teamsPageBody(arena, 0, 1, 1000);
-    const second = try teamsPageBody(arena, 1, 1, 1000);
-    const replies = [_]test_server.Reply{
-        .{ .status = "200 OK", .body = first },
-        .{ .status = "200 OK", .body = second },
-    };
-    var server: test_server.Server = .{ .replies = &replies };
-    try server.listen();
-    defer server.close();
-    try server.start();
-    var origin_buffer: [64]u8 = undefined;
-    var cancel = std.atomic.Value(bool).init(false);
-    var capture: credentials.CaptureTrace = .{};
-    const link = linkTo(try originFor(&origin_buffer, server.port()), &cancel, capture.trace());
-    try expectFailed([]const Team, try listTeams(arena, link), "teams", .bad_reply);
-    server.close();
-    try std.testing.expectEqual(@as(usize, 2), server.servedCount());
-}
-
 test "a 404 on getTeamBySlug is not found, and the slug is escaped in the path" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -929,11 +800,10 @@ test "a 404 on getTeamBySlug is not found, and the slug is escaped in the path" 
     try std.testing.expectEqualStrings("GET /v2/teams/a%2Fb%3Fc%23d%25e HTTP/1.1", server.line(0));
 }
 
-test "listProjects and getProjectByName escape the team id and the name" {
+test "getProjectByName escapes the team id and the name" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     var server: test_server.Server = .{ .replies = &.{
-        .{ .status = "200 OK", .body = "{\"projects\":[],\"pagination\":{\"count\":0,\"next\":null}}" },
         .{ .status = "200 OK", .body = "{\"id\":\"prj_1\",\"name\":\"web/x?#%\"}" },
     } };
     try server.listen();
@@ -943,13 +813,10 @@ test "listProjects and getProjectByName escape the team id and the name" {
     var cancel = std.atomic.Value(bool).init(false);
     var capture: credentials.CaptureTrace = .{};
     const link = linkTo(try originFor(&origin_buffer, server.port()), &cancel, capture.trace());
-    const projects = try expectOk([]const Project, try listProjects(arena_state.allocator(), link, "team_a&x=1"));
-    try std.testing.expectEqual(@as(usize, 0), projects.len);
     const project = try expectOk(Project, try getProjectByName(arena_state.allocator(), link, "team_a&x=1", "web/x?#%"));
     server.close();
     try std.testing.expectEqualStrings("prj_1", project.id);
-    try std.testing.expectEqualStrings("GET /v10/projects?teamId=team_a%26x%3D1&limit=20 HTTP/1.1", server.line(0));
-    try std.testing.expectEqualStrings("GET /v9/projects/web%2Fx%3F%23%25?teamId=team_a%26x%3D1 HTTP/1.1", server.line(1));
+    try std.testing.expectEqualStrings("GET /v9/projects/web%2Fx%3F%23%25?teamId=team_a%26x%3D1 HTTP/1.1", server.line(0));
 }
 
 test "a setup reply of 1 MiB is read whole (U5)" {
@@ -1283,7 +1150,6 @@ test "an empty slug, team id or name is refused without a request" {
     try expectFailed(Team, try getTeamBySlug(arena, link, ""), "team", .bad_reply);
     try expectFailed(Team, try getTeamBySlug(arena, link, "."), "team", .bad_reply);
     try expectFailed(Team, try getTeamBySlug(arena, link, ".."), "team", .bad_reply);
-    try expectFailed([]const Project, try listProjects(arena, link, ""), "projects", .bad_reply);
     try expectFailed(Project, try getProjectByName(arena, link, "team_1", ""), "project", .bad_reply);
     try expectFailed(Project, try getProjectByName(arena, link, "team_1", "."), "project", .bad_reply);
     try expectFailed(Project, try getProjectByName(arena, link, "team_1", ".."), "project", .bad_reply);
@@ -1391,7 +1257,6 @@ fn fuzzSetupReply(_: void, smith: *std.testing.Smith) !void {
                 try expectBoundedText(team.slug, max_name_bytes);
                 try expectBoundedText(team.name, max_name_bytes);
             }
-            if (page.next) |next| try expectBoundedText(next, max_cursor_bytes);
         },
         2 => {
             const projects = parseWiped([]const Project, arena, body, parseProjectsPage) catch |err| return refusedOnly(err);

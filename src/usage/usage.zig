@@ -58,9 +58,6 @@ pub const Accounts = accounts.Accounts;
 pub const Connections = accounts.Connections;
 pub const SignIn = accounts.SignIn;
 pub const Provider = accounts.Provider;
-pub const Account = accounts.Account;
-pub const Row = accounts.Row;
-pub const Overview = accounts.Overview;
 
 /// Which service a request goes to; fx resolves the origin.
 pub const Service = enum {
@@ -340,7 +337,7 @@ pub const Dashboard = struct {
     /// Runs each fetch inside `tick` and `waitForFetch` instead of on a worker
     /// thread: always in single-threaded builds (wasm), and in tests of that
     /// path.
-    inline_fetches: bool = builtin.single_threaded,
+    inline_fetches: if (builtin.is_test) bool else void = if (builtin.is_test) builtin.single_threaded else {},
     /// A fetch `inline_fetches` started, waiting for `tick` or `waitForFetch`
     /// to run it outside the lock.
     queued_job: ?Job = null,
@@ -790,7 +787,7 @@ pub const Dashboard = struct {
         self.reloadEntryLocked();
         const finished_day: ?i64 = if (self.entry) |e| (if (e.entry.finished) |f| f.day else null) else null;
         const job = Job.init(self.gpa, s, policy.plan(s.scope, finished_day, now), now) catch return false;
-        if (builtin.single_threaded or self.inline_fetches) {
+        if (builtin.single_threaded or (builtin.is_test and self.inline_fetches)) {
             // `open` and `refresh` only queue it, because a key read during
             // a model turn can call them; `tick` or `waitForFetch` runs it
             // once the lock is free.

@@ -13,22 +13,15 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const io_mod = @import("../shared/io.zig");
+const hold_marker = @import("../shared/hold_marker.zig");
 
 const release_env_key = "FX_TEST_AUTHORITATIVE_START_RELEASE";
 const isolated_gateway_env_key = "FX_TEST_GATEWAY_CHAT_URL";
-const max_hold_ms: i64 = 60_000;
+const max_hold_ms: i64 = hold_marker.max_hold_ms;
 
 /// Per-instance non-blocking gate for `.authoritative_started` event delivery.
 pub const Hold = struct {
-    state: State = .uninitialized,
-    deadline_ms: i64 = 0,
-    traced: bool = false,
-
-    const State = enum {
-        uninitialized,
-        disabled,
-        active,
-    };
+    inner: hold_marker.ReleaseHold = .{},
 
     /// Returns whether the main loop should retain `.authoritative_started` for
     /// a later tick. Resolves environment opt-in lazily once, performs no
@@ -36,21 +29,19 @@ pub const Hold = struct {
     /// disables itself permanently once released or expired.
     pub fn shouldHold(self: *Hold) bool {
         if (comptime build_options.libfx or builtin.is_test) return false;
-        if (self.state == .disabled) return false;
+        if (self.inner.state == .disabled) return false;
         return self.shouldHoldWith(
             io_mod.getenvAbsolutePath(release_env_key),
             hasIsolatedTestGateway(),
             io_mod.milliTimestamp(),
-            pathExists,
+            hold_marker.pathExists,
         );
     }
 
     /// Returns true once per active hold so callers trace entering the hold
     /// without emitting a duplicate trace line on every poll while held.
     pub fn claimHoldTrace(self: *Hold) bool {
-        if (self.state != .active or self.traced) return false;
-        self.traced = true;
-        return true;
+        return self.inner.claimHoldTrace();
     }
 
     fn shouldHoldWith(
@@ -60,34 +51,13 @@ pub const Hold = struct {
         now_ms: i64,
         existsFn: *const fn ([]const u8) bool,
     ) bool {
-        if (self.state == .disabled) return false;
-        const path = if (has_test_gateway) release_path orelse {
-            self.state = .disabled;
-            return false;
-        } else {
-            self.state = .disabled;
-            return false;
-        };
-        if (self.state == .uninitialized) {
-            self.state = .active;
-            self.deadline_ms = now_ms + max_hold_ms;
-        }
-        if (now_ms >= self.deadline_ms or existsFn(path)) {
-            self.state = .disabled;
-            return false;
-        }
-        return true;
+        return self.inner.shouldHoldWith(release_path, has_test_gateway, now_ms, existsFn);
     }
 };
 
 fn hasIsolatedTestGateway() bool {
     const url = io_mod.getenv(isolated_gateway_env_key) orelse return false;
     return url.len > 0;
-}
-
-fn pathExists(path: []const u8) bool {
-    std.Io.Dir.accessAbsolute(io_mod.getIo(), path, .{}) catch return false;
-    return true;
 }
 
 test "a test build never reads environment or holds authoritative start" {

@@ -224,8 +224,6 @@ const FrameMeta = struct {
     log_offset: u64,
     /// Byte length of the corresponding log line.
     log_bytes: u32,
-    /// CRC32 of the corresponding log line bytes.
-    line_crc: u32,
 };
 
 // The codec normalizes every integer to an 8-byte little-endian value, so the
@@ -326,7 +324,6 @@ pub fn openAndVerify(
             .file_offset = file_offset,
             .log_offset = log_offset,
             .log_bytes = log_bytes,
-            .line_crc = line_crc,
         });
         covered_log_bytes += log_bytes;
         tail_crc = line_crc;

@@ -9,7 +9,6 @@ const theme_detection = @import("terminal/theme_detection.zig");
 const theme_protocol = @import("terminal/theme_protocol.zig");
 const shared_theme = @import("../core/shared/theme.zig");
 const vt_emulator = @import("../core/terminal/engine.zig");
-const visual_layout = @import("input/visual_layout.zig");
 const output_contracts = @import("../core/output/output_contracts.zig");
 const update_target = @import("../core/upgrade/update_target.zig");
 
@@ -184,17 +183,17 @@ test "a theme's background is the one the message fill tints and the one program
     setMessageBackground(true);
 
     user_message_card.applyTheme(holly, .{ .r = 0x0b, .g = 0x3d, .b = 0x0b }, truecolor_enabled);
-    const on_holly = try user_message_card.buildUserPromptCard(alloc, "merry", &.{}, 40);
+    const on_holly = try user_message_card.buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "merry", &.{}, 40, &.{});
     defer alloc.free(on_holly);
     user_message_card.applyTheme(holly, light_terminal, truecolor_enabled);
-    const on_terminal = try user_message_card.buildUserPromptCard(alloc, "merry", &.{}, 40);
+    const on_terminal = try user_message_card.buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "merry", &.{}, 40, &.{});
     defer alloc.free(on_terminal);
     try std.testing.expect(!std.mem.eql(u8, on_holly, on_terminal));
 
     applyTheme(holly, light_terminal);
     try std.testing.expectEqual(@as(?bool, false), shared_theme.backgroundLight());
     try std.testing.expectEqual(light_terminal, activeTerminalBackground().?);
-    const card = try user_message_card.buildUserPromptCard(alloc, "merry", &.{}, 40);
+    const card = try user_message_card.buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "merry", &.{}, 40, &.{});
     defer alloc.free(card);
     try std.testing.expectEqualStrings(on_holly, card);
 
@@ -257,41 +256,7 @@ pub const explicitThemeOverride = theme_detection.explicitThemeOverride;
 pub const beginLaunchThemeDetection = theme_detection.beginLaunchThemeDetection;
 pub const detectTheme = theme_detection.detectTheme;
 pub const environmentTerminalMode = theme_detection.environmentMode;
-pub const parseOsc11Response = theme_protocol.parseOsc11Response;
 pub const truecolorSupportedForValues = theme_protocol.truecolorSupportedForValues;
-
-const InputLineView = struct {
-    line: []const u8,
-    cursor_col: u16,
-};
-
-const MultilineInfo = struct {
-    total_lines: u16,
-    cursor_line: u16,
-};
-
-fn countMultilineInfo(input: []const u8, cursor: usize, width: u16) MultilineInfo {
-    const summary = visual_layout.summarize(.{ .input = input, .cursor = cursor, .terminal_cols = width }, null);
-    return .{
-        .total_lines = @intCast(@min(summary.total_rows, std.math.maxInt(u16))),
-        .cursor_line = @intCast(@min(summary.cursor.row_index, std.math.maxInt(u16))),
-    };
-}
-
-fn buildInputLineForRow(input: []const u8, cursor: usize, line_index: usize, total_lines: usize, width: u16, out: []u8) InputLineView {
-    if (width == 0 or out.len == 0) return .{ .line = "", .cursor_col = 1 };
-
-    const source = visual_layout.Source{ .input = input, .cursor = cursor, .terminal_cols = width };
-    const summary = visual_layout.summarize(source, null);
-    const visible_rows = @max(total_lines, 1);
-    const window = visual_layout.visibleWindow(summary.cursor.row_index, summary.total_rows, visible_rows);
-    const actual_row = window.first_row + line_index;
-    const line = copyVisualRowToBuffer(source, actual_row, out);
-    return .{
-        .line = line,
-        .cursor_col = if (summary.cursor.row_index == actual_row) visual_layout.terminalColumn(summary.cursor, width) else 0,
-    };
-}
 
 const build_channel = update_target.Channel.parse(build_options.update_channel) orelse .stable;
 const welcome_build_label_bytes: usize = 96;
@@ -676,208 +641,6 @@ pub fn buildHintLine(
     return out[0..end];
 }
 
-fn buildInputLine(input: []const u8, cursor: usize, width: u16, out: []u8) InputLineView {
-    const ml = countMultilineInfo(input, cursor, width);
-    return buildInputLineForRow(input, cursor, ml.cursor_line, ml.total_lines, width, out);
-}
-
-fn inputColumnForIndex(input: []const u8, cursor: usize, target: usize, width: u16) u16 {
-    const summary = visual_layout.summarize(.{ .input = input, .cursor = cursor, .terminal_cols = width }, target);
-    return visual_layout.projectedAnchorColumn(summary, width);
-}
-
-fn copyVisualRowToBuffer(source: visual_layout.Source, target_row: usize, out: []u8) []const u8 {
-    if (source.terminal_cols == 0 or out.len == 0) return "";
-
-    var len: usize = 0;
-    var row_started = false;
-    var remaining_cells: usize = 0;
-    var omitted_positive_unit = false;
-    var it = visual_layout.iterator(source);
-    while (it.next()) |event| switch (event) {
-        .unit => |unit| {
-            if (unit.row_index < target_row) continue;
-            if (unit.row_index > target_row) break;
-            startVisualRow(source.terminal_cols, target_row, out, &len, &row_started, &remaining_cells);
-            if (remaining_cells == 0) continue;
-            switch (unit.kind) {
-                .text => {
-                    if (unit.cell_width == 0) {
-                        if (!omitted_positive_unit) appendBytesToBuffer(out, &len, source.input[unit.raw_start..unit.raw_end]);
-                    } else if (unit.cell_width <= remaining_cells) {
-                        appendBytesToBuffer(out, &len, source.input[unit.raw_start..unit.raw_end]);
-                        remaining_cells -= unit.cell_width;
-                        omitted_positive_unit = false;
-                    } else {
-                        omitted_positive_unit = true;
-                    }
-                },
-                .paste_placeholder => {
-                    const visible = display_width.prefixByWidth(
-                        source.input[unit.raw_start..unit.raw_end],
-                        remaining_cells,
-                    );
-                    appendBytesToBuffer(out, &len, visible);
-                    const emitted_width = display_width.visibleWidth(visible);
-                    remaining_cells -= emitted_width;
-                    omitted_positive_unit = emitted_width < unit.cell_width;
-                },
-                .tab => {
-                    if (unit.cell_width > 0 and unit.cell_width <= remaining_cells) {
-                        appendSpacesToBuffer(out, &len, unit.cell_width);
-                        remaining_cells -= unit.cell_width;
-                        omitted_positive_unit = false;
-                    } else if (unit.cell_width > 0) {
-                        omitted_positive_unit = true;
-                    }
-                },
-                .skill_token => |token_index| {
-                    const token = source.skill_tokens[token_index];
-                    if (unit.cell_width <= remaining_cells) {
-                        appendBytesToBuffer(out, &len, token.name);
-                        remaining_cells -= unit.cell_width;
-                        omitted_positive_unit = false;
-                    } else {
-                        omitted_positive_unit = true;
-                    }
-                },
-                .image_badge => {},
-            }
-        },
-        .row_end => |row| {
-            if (row.index < target_row) continue;
-            if (row.index == target_row) startVisualRow(source.terminal_cols, target_row, out, &len, &row_started, &remaining_cells);
-            break;
-        },
-    };
-    return out[0..len];
-}
-
-fn startVisualRow(width: u16, row_index: usize, out: []u8, len: *usize, started: *bool, remaining_cells: *usize) void {
-    if (started.*) return;
-    started.* = true;
-    const prefix = visual_layout.inputPrefix(row_index);
-    const clipped = display_width.prefixByWidth(prefix.bytes, width);
-    appendBytesToBuffer(out, len, clipped);
-    const width_usize: usize = width;
-    remaining_cells.* = if (width_usize > prefix.cell_width) width_usize - prefix.cell_width else 0;
-}
-
-fn appendBytesToBuffer(out: []u8, len: *usize, bytes: []const u8) void {
-    if (bytes.len > out.len - len.*) return;
-    @memcpy(out[len.* .. len.* + bytes.len], bytes);
-    len.* += bytes.len;
-}
-
-fn appendSpacesToBuffer(out: []u8, len: *usize, count: usize) void {
-    var i: usize = 0;
-    while (i < count and len.* < out.len) : (i += 1) {
-        out[len.*] = ' ';
-        len.* += 1;
-    }
-}
-
-test "input line wraps to the cursor row" {
-    var buf: [64]u8 = undefined;
-    const view = buildInputLine("abcdefghijklmnopqrstuvwxyz", 26, 16, &buf);
-    try std.testing.expectEqualStrings("  opqrstuvwxyz", view.line);
-    try std.testing.expectEqual(@as(u16, 15), view.cursor_col);
-}
-
-test "input line wraps without cutting emoji bytes" {
-    var buf: [64]u8 = undefined;
-    const view = buildInputLine("a😀b", "a😀b".len, 5, &buf);
-    try std.testing.expectEqualStrings("  b", view.line);
-    try std.testing.expectEqual(@as(u16, 4), view.cursor_col);
-}
-
-test "wrapped input row builder exposes all visual rows" {
-    var buf: [64]u8 = undefined;
-    const input = "abcdefgh";
-    const ml = countMultilineInfo(input, input.len, 6);
-    try std.testing.expectEqual(@as(u16, 2), ml.total_lines);
-    try std.testing.expectEqual(@as(u16, 1), ml.cursor_line);
-
-    const first = buildInputLineForRow(input, input.len, 0, ml.total_lines, 6, &buf);
-    try std.testing.expectEqualStrings("❯ abcd", first.line);
-    try std.testing.expectEqual(@as(u16, 0), first.cursor_col);
-
-    const second = buildInputLineForRow(input, input.len, 1, ml.total_lines, 6, &buf);
-    try std.testing.expectEqualStrings("  efgh", second.line);
-    try std.testing.expectEqual(@as(u16, 6), second.cursor_col);
-}
-
-test "hard newline keeps cursor at end of previous row" {
-    var buf: [64]u8 = undefined;
-    const input = "abc\ndef";
-    const view = buildInputLine(input, 3, 20, &buf);
-    try std.testing.expectEqualStrings("❯ abc", view.line);
-    try std.testing.expectEqual(@as(u16, 6), view.cursor_col);
-}
-
-test "inputColumnForIndex aligns active token under input" {
-    const input = "/model openai/gpt-5 high";
-    const col = inputColumnForIndex(input, input.len, "/model openai/gpt-5 ".len, 80);
-    try std.testing.expectEqual(@as(u16, 23), col);
-}
-
-test "render geometry wrappers match visual layout projections" {
-    const input = "abc\ndefgh";
-    const source = visual_layout.Source{ .input = input, .cursor = input.len, .terminal_cols = 6 };
-    const summary = visual_layout.summarize(source, "abc\n".len + 1);
-    const ml = countMultilineInfo(input, input.len, 6);
-    try std.testing.expectEqual(@as(u16, @intCast(summary.total_rows)), ml.total_lines);
-    try std.testing.expectEqual(@as(u16, @intCast(summary.cursor.row_index)), ml.cursor_line);
-    try std.testing.expectEqual(visual_layout.projectedAnchorColumn(summary, 6), inputColumnForIndex(input, input.len, "abc\n".len + 1, 6));
-
-    try std.testing.expectEqual(@as(u16, 3), visual_layout.terminalColumn(.{ .raw_offset = 0, .row_index = 0, .content_column = 0 }, 80));
-    try std.testing.expectEqual(@as(u16, 3), visual_layout.terminalColumn(.{ .raw_offset = 0, .row_index = 1, .content_column = 0 }, 80));
-    try std.testing.expectEqual(@as(u16, 6), visual_layout.terminalColumn(.{ .raw_offset = 3, .row_index = 0, .content_column = 3 }, 80));
-}
-
-test "render row window stays cursor-containing for direct and restored input" {
-    var buf: [128]u8 = undefined;
-    inline for (.{ text_utils.repeat("x", 4096), text_utils.repeat("y", 5000) }) |input| {
-        const summary = visual_layout.summarize(.{ .input = input, .cursor = input.len, .terminal_cols = 80 }, null);
-        const window = visual_layout.visibleWindow(summary.cursor.row_index, summary.total_rows, 4);
-        try std.testing.expect(window.first_row <= summary.cursor.row_index);
-        try std.testing.expect(summary.cursor.row_index < window.first_row + window.row_count);
-
-        const view = buildInputLineForRow(input, input.len, 3, 4, 80, &buf);
-        try std.testing.expect(std.mem.startsWith(u8, view.line, "  "));
-        try std.testing.expect(view.cursor_col > 0);
-    }
-}
-
-test "render soft-wrap boundary and earlier anchors use cursor row columns" {
-    var buf: [64]u8 = undefined;
-    const input = "abcd";
-    const view = buildInputLine(input, 3, 5, &buf);
-    try std.testing.expectEqualStrings("  d", view.line);
-    try std.testing.expectEqual(@as(u16, 3), view.cursor_col);
-
-    const earlier_anchor_col = inputColumnForIndex("abcdef", 5, 1, 5);
-    try std.testing.expectEqual(@as(u16, 3), earlier_anchor_col);
-}
-
-test "render tabs use visual layout absolute tab stops" {
-    const input = "\tX";
-    const summary = visual_layout.summarize(.{ .input = input, .cursor = 1, .terminal_cols = 10 }, 1);
-    try std.testing.expectEqual(@as(u16, 9), visual_layout.projectedAnchorColumn(summary, 10));
-    try std.testing.expectEqual(@as(u16, 9), inputColumnForIndex(input, 1, 1, 10));
-
-    const wrapped = "aaaaaa\tXY";
-    const wrapped_summary = visual_layout.summarize(.{ .input = wrapped, .cursor = wrapped.len, .terminal_cols = 10 }, wrapped.len - 1);
-    try std.testing.expectEqual(visual_layout.projectedAnchorColumn(wrapped_summary, 10), inputColumnForIndex(wrapped, wrapped.len, wrapped.len - 1, 10));
-}
-
-test "render width zero emits no row bytes and first cursor column" {
-    var buf: [8]u8 = undefined;
-    const view = buildInputLine("abc", 3, 0, &buf);
-    try std.testing.expectEqualStrings("", view.line);
-    try std.testing.expectEqual(@as(u16, 1), view.cursor_col);
-}
-
 // OSC 0 sets both icon/tab title and window title (OSC 2 only sets the window
 // title and is ignored by iTerm2 tabs and some tab strips). Terminating with
 // ST (`ESC \`) matches fx's other OSC sequences and avoids emitting stray BEL
@@ -1105,7 +868,7 @@ test "themeNeedsUpdate compares the active terminal background" {
 
 test "initTheme selects the light inline code foreground" {
     const alloc = std.testing.allocator;
-    assistant_presentation.setInlineCodeTheme(false);
+    assistant_presentation.applyTheme(shared_theme.builtin(false));
     defer initTheme(false, null);
 
     initTheme(true, null);

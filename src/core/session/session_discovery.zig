@@ -28,20 +28,15 @@ const CandidateStorage = types.CandidateStorage;
 const DiscoveryCause = types.DiscoveryCause;
 const ProjectionState = types.ProjectionState;
 const SessionSummary = types.SessionSummary;
-const StorageFormat = types.StorageFormat;
 const automatic_legacy_max_bytes = types.automatic_legacy_max_bytes;
 
 pub const DiscoveryMode = enum {
     read_only_list,
-    global_read_only_last,
-    workspace_writable_last,
 };
 
 const DiscoveryOutcome = enum {
-    selected,
     retained,
     excluded,
-    skipped,
 };
 
 pub const ReadOnlyCandidate = struct {
@@ -295,7 +290,6 @@ fn classifySchemaV3Candidate(
             .origin_workspace_root = origin_workspace_root,
             .title = display.title,
             .preview = display.preview,
-            .display_metadata_present = display.present,
             .created_at_ms = manifest.created_at_ms,
             .updated_at_ms = manifest.updated_at_ms,
             .conversation_language = manifest.conversation_language,
@@ -352,7 +346,6 @@ pub fn recoverSchemaV3Candidate(
                 .id = id,
                 .title = display.title,
                 .preview = display.preview,
-                .display_metadata_present = display.present,
                 .created_at_ms = 0,
                 .updated_at_ms = 0,
                 .conversation_language = .default(),
@@ -596,7 +589,6 @@ pub fn summaryFromState(
         .origin_workspace_root = origin_workspace_root,
         .title = display.title,
         .preview = display.preview,
-        .display_metadata_present = display.present,
         .created_at_ms = state.created_at_ms,
         .updated_at_ms = state.updated_at_ms,
         .conversation_language = state.conversation_language,
@@ -613,16 +605,6 @@ fn candidateStorageForLegacy(
     };
 }
 
-/// Maps a legacy schema version to its public `StorageFormat` tag.
-pub fn storageFormatForLegacy(
-    schema: session_json.LegacySchemaVersion,
-) StorageFormat {
-    return switch (schema) {
-        .v1 => .legacy_v1,
-        .v2 => .legacy_v2,
-    };
-}
-
 /// Emits one structured discovery trace line. Pure logging; never fails.
 fn logDiscovery(
     mode: DiscoveryMode,
@@ -633,7 +615,6 @@ fn logDiscovery(
     outcome: DiscoveryOutcome,
     err: ?anyerror,
 ) void {
-    if (err == null and outcome != .selected) return;
     debug_trace.logf(
         "core",
         "session discovery mode={s} cause={s} storage_format={s} projection_state={s} validated_candidate_id={s} outcome={s} error={s}",

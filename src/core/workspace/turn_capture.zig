@@ -1981,7 +1981,7 @@ test "two turns that end before the UI commits the first: each commit writes onl
     var tokens: [prompts.len]Session.CaptureTurn = undefined;
     for (prompts, &tokens, 0..) |name, *token, index| {
         captures.begin(context, index == 0);
-        try t.session.appendProgress(.{ .text = @constCast(name) }, .{}, .{});
+        try t.session.appendProgressWithRecord(.{ .text = @constCast(name) }, .{}, null, .{}, .keep);
         SavingRecorder.label = name;
         captures.start(context, &lock);
         captures.settle();
@@ -2019,13 +2019,13 @@ test "an ordinary prompt after an ended, uncommitted turn keeps that turn's capt
     // before B took its end capture: B is abandoned. D then runs alone.
     SavingRecorder.label = "A";
     captures.begin(context, true);
-    try t.session.appendProgress(.{ .text = @constCast("A") }, .{}, .{});
+    try t.session.appendProgressWithRecord(.{ .text = @constCast("A") }, .{}, null, .{}, .keep);
     captures.start(context, &lock);
     captures.settle();
     const a = captures.end(context, &lock).?;
     SavingRecorder.label = "B";
     captures.begin(context, true);
-    try t.session.appendProgress(.{ .text = @constCast("B") }, .{}, .{});
+    try t.session.appendProgressWithRecord(.{ .text = @constCast("B") }, .{}, null, .{}, .keep);
     captures.start(context, &lock);
     captures.settle();
     const b = captures.current.?;
@@ -2041,7 +2041,7 @@ test "an ordinary prompt after an ended, uncommitted turn keeps that turn's capt
     try std.testing.expectEqual(b, captures.current.?);
     SavingRecorder.label = "C";
     captures.begin(context, true);
-    try t.session.appendProgress(.{ .text = @constCast("C") }, .{}, .{});
+    try t.session.appendProgressWithRecord(.{ .text = @constCast("C") }, .{}, null, .{}, .keep);
     captures.start(context, &lock);
     captures.settle();
     const c = captures.end(context, &lock).?;

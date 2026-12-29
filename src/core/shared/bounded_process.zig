@@ -15,9 +15,6 @@ pub const Options = struct {
     timeout_ms: u64,
     /// When set and true, the run is stopped. A null flag means the run cannot be cancelled.
     cancel: ?*const std.atomic.Value(bool) = null,
-    /// Overwrite the stdout of an abandoned run before it is freed, for a
-    /// process whose output is a secret.
-    scrub_abandoned_stdout: bool = false,
     /// Runs the child. Callers leave the default; the tests replace it to
     /// choose when a run's output arrives.
     run_child: *const fn (alloc: std.mem.Allocator, io: std.Io, options: *const Options) std.process.RunError!std.process.RunResult = runChild,
@@ -75,7 +72,7 @@ fn runCancellable(
         return .{ .unavailable = err };
     };
     const event = select.await() catch {
-        abandonRun(alloc, options.scrub_abandoned_stdout, &select, &watch);
+        abandonRun(alloc, &select, &watch);
         return .cancelled;
     };
     switch (event) {
@@ -84,7 +81,7 @@ fn runCancellable(
             return .{ .finished = result };
         },
         .watch => {
-            abandonRun(alloc, options.scrub_abandoned_stdout, &select, &watch);
+            abandonRun(alloc, &select, &watch);
             return .cancelled;
         },
     }
@@ -92,18 +89,13 @@ fn runCancellable(
 
 fn abandonRun(
     alloc: std.mem.Allocator,
-    scrub: bool,
     select: *std.Io.Select(RunEvent),
     watch: *CancelWatch,
 ) void {
     watch.stop(select.io);
     while (select.cancel()) |item| switch (item) {
         .process => |result| if (result) |late| {
-            if (scrub) {
-                zeroAndFree(alloc, late.stdout);
-            } else {
-                alloc.free(late.stdout);
-            }
+            zeroAndFree(alloc, late.stdout);
             alloc.free(late.stderr);
         } else |_| {},
         .watch => {},
@@ -230,7 +222,7 @@ fn setFlagAfter(flag: *std.atomic.Value(bool), delay_ms: i64) void {
     flag.store(true, .release);
 }
 
-fn runLateOutputAfterCancel(scrub: bool) !ZeroCheck {
+fn runLateOutputAfterCancel() !ZeroCheck {
     var check: ZeroCheck = .{};
     var cancel = std.atomic.Value(bool).init(false);
     LateOutput.started = .unset;
@@ -241,7 +233,6 @@ fn runLateOutputAfterCancel(scrub: bool) !ZeroCheck {
         .stderr_limit = 1024,
         .timeout_ms = 60_000,
         .cancel = &cancel,
-        .scrub_abandoned_stdout = scrub,
         .run_child = LateOutput.run,
     });
     LateOutput.started.set(std.testing.io);
@@ -332,14 +323,8 @@ test "a cancel stops a command that closed its output and still runs" {
     try std.testing.expect(elapsed_ns < 2 * std.time.ns_per_s);
 }
 
-test "with scrub_abandoned_stdout, output that arrives after a cancel is zeroed before it is freed" {
-    const check = try runLateOutputAfterCancel(true);
+test "output that arrives after a cancel is zeroed before it is freed" {
+    const check = try runLateOutputAfterCancel();
     try std.testing.expect(check.frees >= 1);
     try std.testing.expectEqual(@as(usize, 0), check.nonzero_frees);
-}
-
-test "without scrub_abandoned_stdout, the same output is freed without zeroing" {
-    const check = try runLateOutputAfterCancel(false);
-    try std.testing.expect(check.frees >= 1);
-    try std.testing.expect(check.nonzero_frees >= 1);
 }

@@ -709,6 +709,9 @@ class PipelineColdPreMinsizeFailClosedTests(unittest.TestCase):
         patcher = mock.patch.object(mod, "RESUME_FULL_TRANSCRIPT_KEEP_PREFIXES", ())
         patcher.start()
         self.addCleanup(patcher.stop)
+        enable_patcher = mock.patch.object(pipeline, "cold_pre_minsize_enabled", return_value=True)
+        enable_patcher.start()
+        self.addCleanup(enable_patcher.stop)
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -2969,6 +2972,9 @@ class ColdPreMinsizeFallbackAndSummaryTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.root = pathlib.Path(self.temp.name)
+        enable_patcher = mock.patch.object(pipeline, "cold_pre_minsize_enabled", return_value=True)
+        enable_patcher.start()
+        self.addCleanup(enable_patcher.stop)
 
     def tearDown(self) -> None:
         self.temp.cleanup()
@@ -4283,6 +4289,9 @@ class ColdPreMinsizeKRootsProtectionTests(unittest.TestCase):
         self.paths = PipelinePaths.create(self.root / "run")
         self.paths.bitcode.write_bytes(b"BC\xc0\xde" + b"seed")
         self.paths.merged_profile.write_bytes(b"prof")
+        enable_patcher = mock.patch.object(pipeline, "cold_pre_minsize_enabled", return_value=True)
+        enable_patcher.start()
+        self.addCleanup(enable_patcher.stop)
 
     def tearDown(self) -> None:
         self.tmp.cleanup()

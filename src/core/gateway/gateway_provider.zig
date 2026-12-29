@@ -430,7 +430,7 @@ pub const CapabilityResolver = struct {
 
     /// The owner must exclude capability readers during refresh. Borrowed
     /// catalog entries stay valid until the next exclusive refresh or adoption.
-    pub fn refreshIfDue(
+    fn refreshIfDue(
         self: *CapabilityResolver,
         alloc: Allocator,
         provider: model_catalog.Provider,
@@ -642,16 +642,6 @@ pub const CapabilityResolver = struct {
             debug_trace.logf("gateway", "model catalog load not started early err={s}", .{@errorName(err)});
             return;
         };
-    }
-
-    /// Whether the first load runs, from `startLoad` or a wait that was
-    /// cancelled, and nothing has loaded yet.
-    fn firstLoadRunning(self: *const CapabilityResolver) bool {
-        const mutex = @constCast(&self.load_mutex);
-        mutex.lockUncancelable(io_mod.getIo());
-        defer mutex.unlock(io_mod.getIo());
-        if (self.pending_load == null) return false;
-        return self.isIdle();
     }
 
     /// Whether a load started on its own thread still runs.
@@ -1539,7 +1529,7 @@ test "a catalog that failed before sign-in loads again once the credential is th
     // once the run has one.
     const signed_in: model_catalog.FetchInput = .{
         .endpoint = "https://example.invalid",
-        .access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", null),
+        .access = credentials.catalogAccessForCredentialAndAccount(.ai_gateway_api_key, "test-key", null, null),
     };
     const after = try resolver.resolveWithin(alloc, fake.provider(), signed_in, "provider/model", .{}, 1_000);
     try std.testing.expectEqual(@as(?u32, 256_000), after.context_window);
@@ -1643,7 +1633,7 @@ test "capability resolver uses provider catalog metadata" {
         std.testing.allocator,
         fake.provider(),
         .{
-            .access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", "team_123"),
+            .access = credentials.catalogAccessForCredentialAndAccount(.ai_gateway_api_key, "test-key", "team_123", null),
             .endpoint = "/v1/models",
             .cancel_flag = &cancel_flag,
         },
@@ -1681,7 +1671,7 @@ test "capability resolver retries rejected authenticated catalog access anonymou
         std.testing.allocator,
         fake.provider(),
         .{
-            .access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", "team_123"),
+            .access = credentials.catalogAccessForCredentialAndAccount(.ai_gateway_api_key, "test-key", "team_123", null),
             .endpoint = "/v1/models",
         },
         "provider/model",
@@ -1802,7 +1792,7 @@ test "a first catalog load that never connects answers from the fallback after i
     var resolver_freed = false;
     errdefer if (!resolver_freed) resolver.deinit(alloc);
     const input = model_catalog.FetchInput{
-        .access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", "team_123"),
+        .access = credentials.catalogAccessForCredentialAndAccount(.ai_gateway_api_key, "test-key", "team_123", null),
         .endpoint = "/v1/models",
     };
 
@@ -1890,14 +1880,14 @@ test "a catalog load started before the first lookup returns at once, and the lo
 
     // The catalog is held, yet the start returns with the load running.
     resolver.startLoad(alloc, gated.provider(), input);
-    try std.testing.expect(resolver.firstLoadRunning());
+    try std.testing.expect(resolver.loadRunning() and resolver.isIdle());
     // A second start leaves the one load running.
     resolver.startLoad(alloc, gated.provider(), input);
 
     gated.released.store(true, .seq_cst);
     const capabilities = try resolver.resolveWithin(alloc, gated.provider(), input, "provider/model", .{}, 60_000);
     try std.testing.expectEqual(@as(?u32, 256_000), capabilities.context_window);
-    try std.testing.expect(!resolver.firstLoadRunning());
+    try std.testing.expect(!resolver.loadRunning());
     try std.testing.expectEqual(@as(usize, 1), gated.calls.load(.seq_cst));
 
     // A catalog that loaded and is not due starts nothing.
@@ -2135,7 +2125,7 @@ test "a provider that does not report its connection starts no early catalog loa
 
     // Its first lookup loads on the caller's thread, as `resolve` does.
     resolver.startLoad(alloc, gated.provider(), .{ .endpoint = "/v1/models" });
-    try std.testing.expect(!resolver.firstLoadRunning());
+    try std.testing.expect(!resolver.loadRunning());
     try std.testing.expectEqual(@as(usize, 0), gated.calls.load(.seq_cst));
 }
 
@@ -2159,7 +2149,7 @@ test "a first catalog load keeps the public retry after a rejected credential" {
     defer resolver.deinit(alloc);
 
     const capabilities = try resolver.resolveWithin(alloc, reportingProvider(&fake), .{
-        .access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", "team_123"),
+        .access = credentials.catalogAccessForCredentialAndAccount(.ai_gateway_api_key, "test-key", "team_123", null),
         .endpoint = "/v1/models",
     }, "provider/model", .{}, 60_000);
     try std.testing.expectEqual(@as(usize, 2), fake.calls);
@@ -2802,7 +2792,9 @@ test "CapabilityResolver.adoptSavedCatalog keeps catalogEntries live-only and le
     defer model_catalog.freeModelCatalog(alloc, &saved);
     saved.items[0].context_window = 123_000;
     saved.items[0].token_pass = true;
-    try model_catalog_cache.write(alloc, home, &name, saved.items);
+    const bytes = try model_catalog_cache.encodeAlloc(alloc, saved.items);
+    defer alloc.free(bytes);
+    try model_catalog_cache.writeBytes(alloc, home, &name, bytes);
 
     var fake: FakeCatalog = .{ .outcome = .ready };
     var provider = fake.provider();
@@ -2880,7 +2872,9 @@ test "CapabilityResolver tracks live_attempted at clockMs 0 and clears last_fail
     const name = model_catalog_cache.fileName("test-scope", requested);
     var saved = try testCatalogOf(alloc, &.{"provider/saved"});
     defer model_catalog.freeModelCatalog(alloc, &saved);
-    try model_catalog_cache.write(alloc, home, &name, saved.items);
+    const bytes = try model_catalog_cache.encodeAlloc(alloc, saved.items);
+    defer alloc.free(bytes);
+    try model_catalog_cache.writeBytes(alloc, home, &name, bytes);
 
     var fake: FakeCatalog = .{ .outcome = .unavailable };
     var provider = fake.provider();
@@ -2937,7 +2931,7 @@ test "CapabilityResolver waits live over disk_copy and skips saving invalid, can
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
 
-    const access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", null);
+    const access = credentials.catalogAccessForCredentialAndAccount(.ai_gateway_api_key, "test-key", null, null);
     const requested = model_catalog.AccessMetadata.init(access);
     const name = model_catalog_cache.fileName("test-scope", requested);
     var fake: FakeCatalog = .{ .outcome = .ready };
@@ -3154,7 +3148,7 @@ test "CapabilityResolver.adoptSavedCatalog handles seeded fuzz inputs, timestamp
         }
     };
 
-    const access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", "team-a");
+    const access = credentials.catalogAccessForCredentialAndAccount(.ai_gateway_api_key, "test-key", "team-a", null);
     const requested = model_catalog.AccessMetadata.init(access);
     const scope = (try Scoped.gatewayScope(alloc, "/v1/models", access)).?;
     defer alloc.free(scope);
@@ -3185,8 +3179,8 @@ test "CapabilityResolver.adoptSavedCatalog handles seeded fuzz inputs, timestamp
     try Scoped.checkAdopt(alloc, home, other_provider, "/v1/models", access, .reject);
     try Scoped.checkAdopt(alloc, home, provider, "/v1/models", .{ .public_only = .no_credential }, .reject);
     try Scoped.checkAdopt(alloc, home, provider, "/v1/models", .host_managed, .reject);
-    try Scoped.checkAdopt(alloc, home, provider, "/v1/models", credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", "team-b"), .reject);
-    try Scoped.checkAdopt(alloc, home, provider, "/v1/models", credentials.catalogAccessForCredential(.fx_login, "test-token", "team-a"), .reject);
+    try Scoped.checkAdopt(alloc, home, provider, "/v1/models", credentials.catalogAccessForCredentialAndAccount(.ai_gateway_api_key, "test-key", "team-b", null), .reject);
+    try Scoped.checkAdopt(alloc, home, provider, "/v1/models", credentials.catalogAccessForCredentialAndAccount(.fx_login, "test-token", "team-a", null), .reject);
 
     // Every strict prefix truncation (including empty) is refused.
     for (0..valid_seed.len) |cut| {
@@ -3312,12 +3306,14 @@ test "CapabilityResolver.loadWithin and startLoad still fetch live over a saved 
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
 
-    const access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", "team-a");
+    const access = credentials.catalogAccessForCredentialAndAccount(.ai_gateway_api_key, "test-key", "team-a", null);
     const requested = model_catalog.AccessMetadata.init(access);
     const name = model_catalog_cache.fileName("test-scope", requested);
     var saved = try testCatalogOf(alloc, &.{"provider/saved"});
     defer model_catalog.freeModelCatalog(alloc, &saved);
-    try model_catalog_cache.write(alloc, home, &name, saved.items);
+    const bytes = try model_catalog_cache.encodeAlloc(alloc, saved.items);
+    defer alloc.free(bytes);
+    try model_catalog_cache.writeBytes(alloc, home, &name, bytes);
     const input = model_catalog.FetchInput{ .endpoint = "/v1/models", .access = access };
 
     // loadWithin(.first_load) must still fetch live over a disk_copy, then skip once live is adopted.

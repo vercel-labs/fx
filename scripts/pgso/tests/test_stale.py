@@ -2480,6 +2480,67 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
             self.assertIn('"status":"profile_stale"', res.stdout)
             self.assertIn("No fresh PGSO stale profile is available", res.stdout)
 
+    def test_stale_run_candidate_keeps_cold_pre_minsize_off_for_fx(self) -> None:
+        class _Stop(Exception):
+            pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            prof_dir = root / "prof"
+            prof_dir.mkdir()
+            prof = prof_dir / "merged.profdata"
+            prof.write_bytes(b"prof")
+            no_merge = prof_dir / "no-merge-functions.txt"
+            no_merge.write_text("fn_a\n", encoding="utf-8")
+            exclude = prof_dir / "cold-rodata-exclude.txt"
+            exclude.write_text("fn_b\n", encoding="utf-8")
+            night = stale.NightProfile(
+                profile=prof,
+                profile_sha256="p" * 64,
+                source_sha="a" * 40,
+                update_channel="stable",
+                lists={
+                    "no-merge-functions.txt": no_merge,
+                    "cold-rodata-exclude.txt": exclude,
+                },
+                source="nightly",
+            )
+            fake_tc = mock.Mock(
+                platform=mock.Mock(read_control_identity=mock.Mock(return_value={"arch": "x86_64"}))
+            )
+            fake_records = mock.Mock(check_share=mock.Mock(return_value=0.0))
+            seen: list[tuple[str, bool]] = []
+
+            def fake_apply(_tc, paths, _sha, **kwargs):
+                explicit = kwargs.get("enable_cold_pre_minsize")
+                effective = (
+                    pipeline.cold_pre_minsize_enabled(paths.selector)
+                    if explicit is None
+                    else explicit
+                )
+                seen.append((paths.selector, bool(effective)))
+                raise _Stop()
+
+            args = types.SimpleNamespace(
+                output_dir=root / "out",
+                profile_dir=prof_dir,
+                target="x86_64-linux",
+                zig="zig",
+                llvm_bin="/tmp/llvm/bin",
+            )
+            with (
+                mock.patch.object(stale, "load_night_profile", return_value=night),
+                mock.patch.object(stale.Toolchain, "discover", return_value=fake_tc),
+                mock.patch.object(stale, "build_control_and_bitcode", return_value=(root / "ctrl", "b" * 64)),
+                mock.patch.object(stale, "profiled_function_count", return_value=10),
+                mock.patch.object(stale, "probe_profile_use", return_value=fake_records),
+                mock.patch.object(stale, "add_zero_records", return_value=(0, 0, 0)),
+                mock.patch.object(stale, "apply_profile", side_effect=fake_apply),
+                self.assertRaises(_Stop),
+            ):
+                stale.run_candidate(args)
+            self.assertEqual([("fx", False)], seen)
+
 
 if __name__ == "__main__":
     unittest.main()

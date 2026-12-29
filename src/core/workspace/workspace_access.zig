@@ -17,18 +17,6 @@ pub fn addDirectoryIdentityAlloc(
     return canonicalExistingDirectory(alloc, primary_directory, input_path);
 }
 
-/// Returns an owned identity for a stored directory. Existing directories use
-/// their real path; unavailable directories use their normalized absolute path.
-/// The caller frees it with the allocator passed here.
-pub fn storedDirectoryIdentityAlloc(
-    alloc: Allocator,
-    primary_directory: []const u8,
-    input_path: []const u8,
-) Error![]u8 {
-    const resolved = try resolveSavedDirectory(alloc, primary_directory, input_path);
-    return resolved.path;
-}
-
 pub const Error = Allocator.Error || error{
     InvalidPath,
     PathNotFound,
@@ -75,36 +63,18 @@ pub const AccessScope = struct {
         return (scope orelse primaryOnly(workspace_root)).primary_directory;
     }
 
-    pub fn additionalRootForPath(self: AccessScope, absolute_path: []const u8) ?[]const u8 {
+    fn additionalRootForPath(self: AccessScope, absolute_path: []const u8) ?[]const u8 {
         for (self.additional_directories) |entry| {
             if (entry.active and pathing.pathInside(entry.path, absolute_path)) return entry.path;
         }
         return null;
     }
 
-    pub fn rootForPath(self: AccessScope, absolute_path: []const u8) ?[]const u8 {
+    fn rootForPath(self: AccessScope, absolute_path: []const u8) ?[]const u8 {
         if (pathing.pathInside(self.primary_directory, absolute_path)) {
             return self.primary_directory;
         }
         return self.additionalRootForPath(absolute_path);
-    }
-
-    pub fn resolvePath(
-        self: AccessScope,
-        arena: Allocator,
-        input_path: []const u8,
-        mode: @import("../shared/types.zig").ResolveMode,
-    ) ![]const u8 {
-        const trimmed = std.mem.trim(u8, input_path, " \t\r\n");
-        if (!std.Io.Dir.path.isAbsolute(trimmed) and !std.mem.startsWith(u8, trimmed, "~")) {
-            return pathing.resolveWorkspacePath(arena, self.primary_directory, input_path, mode);
-        }
-        const resolved = switch (mode) {
-            .existing => try pathing.resolveWorkspaceOrExternalPath(arena, self.primary_directory, input_path),
-            .create => try pathing.resolveWorkspaceOrExternalCreatePath(arena, self.primary_directory, input_path),
-        };
-        if (!self.contains(resolved)) return error.PathOutsideWorkspace;
-        return resolved;
     }
 };
 
@@ -311,13 +281,25 @@ pub const WorkspaceAccess = struct {
     /// Returns an owned slice and owned paths. The caller frees every path and
     /// then the slice with the allocator passed here.
     pub fn savedDirectoriesAlloc(self: *const WorkspaceAccess, alloc: Allocator) Allocator.Error![][]u8 {
+        return self.directoriesAlloc(alloc, .saved);
+    }
+
+    fn directoriesAlloc(
+        self: *const WorkspaceAccess,
+        alloc: Allocator,
+        comptime field: enum { saved, command_line },
+    ) Allocator.Error![][]u8 {
         var paths: std.ArrayList([]u8) = .empty;
         errdefer {
             for (paths.items) |path| alloc.free(path);
             paths.deinit(alloc);
         }
         for (self.entries) |entry| {
-            if (!entry.saved) continue;
+            const include = switch (field) {
+                .saved => entry.saved,
+                .command_line => entry.command_line,
+            };
+            if (!include) continue;
             try paths.append(alloc, try alloc.dupe(u8, entry.path));
         }
         return paths.toOwnedSlice(alloc);
@@ -544,16 +526,7 @@ pub const WorkspaceAccess = struct {
         self: *const WorkspaceAccess,
         alloc: Allocator,
     ) Allocator.Error![][]u8 {
-        var paths: std.ArrayList([]u8) = .empty;
-        errdefer {
-            for (paths.items) |path| alloc.free(path);
-            paths.deinit(alloc);
-        }
-        for (self.entries) |entry| {
-            if (!entry.command_line) continue;
-            try paths.append(alloc, try alloc.dupe(u8, entry.path));
-        }
-        return paths.toOwnedSlice(alloc);
+        return self.directoriesAlloc(alloc, .command_line);
     }
 
     fn recomputeActive(self: *WorkspaceAccess) void {

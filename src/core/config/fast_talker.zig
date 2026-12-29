@@ -33,7 +33,7 @@ pub const key = "fast_talker";
 
 /// The most entries the map holds: one for each provider fx can name, as the
 /// `models` map allows.
-pub const max_entries = model_preferences.max_preferences;
+const max_entries = model_preferences.max_preferences;
 
 /// The most problems kept for `fx doctor`; the rest are counted.
 const max_problems = 8;
