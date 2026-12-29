@@ -333,3 +333,24 @@ test "line safe prefix preserves utf8 and complete lines when possible" {
     try std.testing.expectEqual(@as(usize, 2), lineSafePrefixLength("éclair", 2));
     try std.testing.expectEqual(@as(usize, 3), lineSafePrefixLength(&.{ 'a', 'b', 'c', 0xe4 }, 4));
 }
+
+test "image adapter output default is 64 KiB" {
+    const expected: usize = 64 * 1024;
+    try std.testing.expectEqual(expected, Name.image_adapter_output_bytes.defaultBytes());
+    try std.testing.expect(expected <= emergency_ceiling_bytes);
+
+    var values = Values{};
+    try std.testing.expectEqual(expected, values.image_adapter_output_bytes.effectiveBytes());
+    try std.testing.expectEqual(Source.compiled_default, values.image_adapter_output_bytes.source);
+
+    const lower = try parseOverride("image_adapter_output_bytes=20480");
+    values.applyCommandLine(&.{lower});
+    try std.testing.expectEqual(@as(usize, 20 * 1024), values.image_adapter_output_bytes.effectiveBytes());
+    try std.testing.expectEqual(Source.command_line, values.image_adapter_output_bytes.source);
+
+    const off = try parseOverride("image_adapter_output_bytes=off");
+    values.applyCommandLine(&.{off});
+    try std.testing.expectEqual(Value.off, values.image_adapter_output_bytes.value);
+    try std.testing.expectEqual(emergency_ceiling_bytes, values.image_adapter_output_bytes.effectiveBytes());
+    try std.testing.expectEqual(Source.command_line, values.image_adapter_output_bytes.source);
+}

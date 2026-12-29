@@ -704,3 +704,139 @@ test "buildUserPrompt allocation sweep returns OutOfMemory and never WriteFailed
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
 }
+
+test "default output budget accepts payloads up to 64 KiB and rejects larger" {
+    const io_mod = @import("../../shared/io.zig");
+    const alloc = std.testing.allocator;
+    const expected_limit: usize = 64 * 1024;
+    const default_limit = (context_limits.Values{}).image_adapter_output_bytes;
+    try std.testing.expectEqual(
+        context_limits.Name.image_adapter_output_bytes.defaultBytes(),
+        default_limit.effectiveBytes(),
+    );
+
+    const png_bytes = [_]u8{
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+        0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+        0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78,
+        0xda, 0x63, 0xfc, 0xcf, 0xc0, 0x50, 0x0f, 0x00, 0x04, 0x85, 0x01, 0x80, 0x84, 0xa9,
+        0x8c, 0x21, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        var file = try tmp.dir.createFile(std.testing.io, "fixture.png", .{});
+        defer file.close(std.testing.io);
+        try file.writeStreamingAll(std.testing.io, &png_bytes);
+    }
+    const image_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "fixture.png");
+    defer alloc.free(image_path);
+    const tmp_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(tmp_root);
+    const snapshot_dir = try std.Io.Dir.path.join(alloc, &.{ tmp_root, "snapshots" });
+    defer alloc.free(snapshot_dir);
+
+    const source = [_]types.ImageAttachment{.{
+        .id = 1,
+        .path = @constCast(image_path),
+        .media_type = @constCast("image/png"),
+    }};
+    const owned = try types.dupeImageAttachmentSlice(alloc, &source);
+    defer alloc.free(owned);
+    var image = owned[0];
+    defer types.freeImageAttachment(alloc, image);
+    try image_attachments.captureImageSnapshot(alloc, &image, snapshot_dir);
+    const catalog = [_]types.ImageAttachment{image};
+
+    const request = try vision_contracts.parse_vision_request(
+        alloc,
+        "{\"image_ids\":[1],\"focus\":\"extract all visible text\"}",
+    );
+    defer request.deinit(alloc);
+
+    const Fake = struct {
+        reply: []const u8,
+        calls: usize = 0,
+
+        fn stream(raw: ?*anyopaque, _: Allocator, model_req: agent_stream_provider.ModelRequest) !agent_stream_provider.Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls += 1;
+            try model_req.admission.admit();
+            return .{ .completed = .{ .completion = .{ .content = self.reply } } };
+        }
+    };
+
+    const prefix = "{\"images\":[{\"image_id\":1,\"status\":\"ok\",\"summary\":\"";
+    const suffix = "\",\"visible_text\":[],\"details\":[]}]}";
+    const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
+    const explicit_sizes = [_]usize{ 20_480, 20_481, 34_281, 65_536, 65_537 };
+
+    var prng = std.Random.DefaultPrng.init(0x2026_1242);
+    const random = prng.random();
+    const iterations: usize = 64;
+
+    for (0..iterations) |iter| {
+        const total_len: usize = if (iter < explicit_sizes.len)
+            explicit_sizes[iter]
+        else
+            random.intRangeAtMost(usize, 1024, 80 * 1024);
+
+        const payload = try alloc.alloc(u8, total_len);
+        defer alloc.free(payload);
+        @memcpy(payload[0..prefix.len], prefix);
+        @memcpy(payload[total_len - suffix.len ..], suffix);
+
+        var body_prng = std.Random.DefaultPrng.init(0x2026_1242 ^ @as(u64, iter) ^ (@as(u64, total_len) << 17));
+        const body_rand = body_prng.random();
+        var cursor: usize = prefix.len;
+        const body_end: usize = total_len - suffix.len;
+        var row: usize = 0;
+        while (cursor < body_end) : (row += 1) {
+            var line_buf: [32]u8 = undefined;
+            var line_writer = std.Io.Writer.fixed(&line_buf);
+            const word = body_rand.int(u64);
+            line_writer.print("r{d:0>5}-{x:0>16}", .{ row, word }) catch unreachable;
+            const line = line_writer.buffered();
+            const take = @min(line.len, body_end - cursor);
+            @memcpy(payload[cursor .. cursor + take], line[0..take]);
+            cursor += take;
+            if (cursor < body_end) {
+                payload[cursor] = alphabet[@intCast(word % alphabet.len)];
+                cursor += 1;
+            }
+        }
+
+        var fake: Fake = .{ .reply = payload };
+        const result = try executeRequest(alloc, request, &catalog, .{
+            .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream },
+            .api_key = "test-key",
+            .gateway_team = null,
+            .retry_count = 0,
+            .cancel_flag = null,
+            .trace_ctx = .{},
+            .output_limit = default_limit,
+            .scratch_allocator = alloc,
+        });
+        defer alloc.free(result.model_output);
+
+        try std.testing.expectEqual(@as(usize, 1), fake.calls);
+        if (total_len <= expected_limit) {
+            try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, result.status);
+            try std.testing.expect(std.mem.find(u8, result.model_output, "output_limit_exceeded") == null);
+            try std.testing.expectEqualStrings(payload, result.model_output);
+        } else {
+            try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, result.status);
+            try std.testing.expect(std.mem.find(u8, result.model_output, "\"code\":\"output_limit_exceeded\"") != null);
+            try std.testing.expectEqualStrings(
+                "response exceeded the configured output budget",
+                result.status_detail.?,
+            );
+            const expected_message = try alloc.print(
+                "Vision produced {d} bytes; the configured budget is 65536 bytes.",
+                .{total_len},
+            );
+            defer alloc.free(expected_message);
+            try std.testing.expect(std.mem.find(u8, result.model_output, expected_message) != null);
+        }
+    }
+}
