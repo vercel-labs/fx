@@ -5,8 +5,10 @@
 //! enum names, and internal counters only, never credentials or user prompts.
 //! A second ring keeps only the failed events, so a failure stays in the
 //! report however many events come after it.
+const builtin = @import("builtin");
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
+const sign_in_trace = @import("../auth/sign_in_trace.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
 pub const ring_capacity = 32;
@@ -48,47 +50,7 @@ pub const Event = struct {
 };
 
 fn Ring(comptime capacity: usize) type {
-    return struct {
-        const Self = @This();
-
-        events: [capacity]Event = std.mem.zeroes([capacity]Event),
-        head: usize = 0,
-        stored: usize = 0,
-        total: u64 = 0,
-
-        /// Stores `event` as the newest, numbered by this ring's count.
-        fn append(self: *Self, event: Event) void {
-            self.keep(event);
-            self.events[(self.head + capacity - 1) % capacity].sequence = self.total;
-        }
-
-        /// Stores `event` as the newest with the sequence number it carries.
-        fn keep(self: *Self, event: Event) void {
-            self.total +|= 1;
-            self.events[self.head] = event;
-            self.head = (self.head + 1) % capacity;
-            self.stored = @min(self.stored + 1, capacity);
-        }
-
-        fn newest(self: *const Self) ?*const Event {
-            if (self.stored == 0) return null;
-            return &self.events[(self.head + capacity - 1) % capacity];
-        }
-
-        fn snapshot(self: *const Self, out: []Event) usize {
-            const count = @min(self.stored, out.len);
-            for (out[0..count], 0..) |*event, index| {
-                event.* = self.events[(self.head + capacity - count + index) % capacity];
-            }
-            return count;
-        }
-
-        fn clear(self: *Self) void {
-            self.head = 0;
-            self.stored = 0;
-            self.total = 0;
-        }
-    };
+    return sign_in_trace.Ring(Event, capacity);
 }
 
 var mutex: std.Io.Mutex = .init;
@@ -154,12 +116,17 @@ pub fn failureCount() u64 {
     return failures.total;
 }
 
-pub fn reset() void {
+pub fn resetForTest() void {
+    if (comptime !builtin.is_test) @compileError("resetForTest is test-only");
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
-    ring.clear();
-    failures.clear();
+    ring.head = 0;
+    ring.stored = 0;
+    ring.total = 0;
+    failures.head = 0;
+    failures.stored = 0;
+    failures.total = 0;
 }
 
 test "model catalog diagnostic ring retains the newest events in order" {
@@ -179,8 +146,8 @@ test "model catalog diagnostic ring retains the newest events in order" {
 }
 
 test "model catalog diagnostics stay bounded, dedup consecutive repeats, and reset" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
     record(.lookup, true, "outcome=missing_entry model={s}", .{"provider/model-a"});
     record(.lookup, true, "outcome=missing_entry model={s}", .{"provider/model-a"});
     record(.image_gate, true, "model={s} image_support=unknown err=ModelImageCapabilityUnavailable", .{"provider/model-a"});
@@ -197,7 +164,7 @@ test "model catalog diagnostics stay bounded, dedup consecutive repeats, and res
     try std.testing.expect(events[2].truncated);
     try std.testing.expect(events[2].detail_len <= max_detail_bytes);
 
-    reset();
+    resetForTest();
     try std.testing.expectEqual(@as(usize, 0), snapshot(&events));
     record(.load, false, "entries={d}", .{12});
     try std.testing.expectEqual(@as(usize, 1), snapshot(&events));
@@ -206,8 +173,8 @@ test "model catalog diagnostics stay bounded, dedup consecutive repeats, and res
 }
 
 test "a cut catalog detail ends on a UTF-8 boundary" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
     // "é" is two bytes, and the cut falls between them.
     const head: [max_detail_bytes - 1]u8 = @splat('a');
     record(.load, true, "{s}\xc3\xa9", .{head});
@@ -219,8 +186,8 @@ test "a cut catalog detail ends on a UTF-8 boundary" {
 }
 
 test "a failed catalog event stays kept after later events move it out of the window" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
     record(.load, true, "outcome=failed category={s}", .{"transport"});
     for (0..ring_capacity) |index| record(.lookup, false, "outcome=missing_entry model=m{d}", .{index});
 
@@ -237,8 +204,8 @@ test "a failed catalog event stays kept after later events move it out of the wi
 }
 
 test "a repeated catalog failure collapses in both rings" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
     record(.lookup, true, "outcome=cache_failed model={s}", .{"a"});
     record(.lookup, true, "outcome=cache_failed model={s}", .{"a"});
     var kept: [failure_ring_capacity]Event = undefined;
@@ -254,8 +221,8 @@ test "a repeated catalog failure collapses in both rings" {
 }
 
 test "the catalog failure ring keeps the newest failures in order and a reset clears it" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
     for (0..failure_ring_capacity + 1) |index| record(.image_gate, true, "model=m{d}", .{index});
     var kept: [failure_ring_capacity]Event = undefined;
     try std.testing.expectEqual(failure_ring_capacity, snapshotFailures(&kept));
@@ -263,14 +230,14 @@ test "the catalog failure ring keeps the newest failures in order and a reset cl
     try std.testing.expectEqual(@as(u64, 2), kept[0].sequence);
     try std.testing.expectEqual(@as(u64, failure_ring_capacity + 1), kept[failure_ring_capacity - 1].sequence);
     try std.testing.expectEqual(@as(u64, failure_ring_capacity + 1), failureCount());
-    reset();
+    resetForTest();
     try std.testing.expectEqual(@as(usize, 0), snapshotFailures(&kept));
     try std.testing.expectEqual(@as(u64, 0), failureCount());
 }
 
 test "the catalog rings match a reference list on seeded random sequences" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     const Recorded = struct { failed: bool, detail: u8 };
     var window_ref: std.ArrayList(Recorded) = .empty;
@@ -284,7 +251,7 @@ test "the catalog rings match a reference list on seeded random sequences" {
     while (seed < 64) : (seed += 1) {
         var prng = std.Random.DefaultPrng.init(seed);
         const random = prng.random();
-        reset();
+        resetForTest();
         window_ref.clearRetainingCapacity();
         failed_ref.clearRetainingCapacity();
         const steps = random.uintAtMost(u32, 300);
@@ -292,7 +259,7 @@ test "the catalog rings match a reference list on seeded random sequences" {
         while (step < steps) : (step += 1) {
             const roll = random.uintLessThan(u8, 100);
             if (roll == 0) {
-                reset();
+                resetForTest();
                 window_ref.clearRetainingCapacity();
                 failed_ref.clearRetainingCapacity();
                 continue;
@@ -327,8 +294,8 @@ test "the catalog rings match a reference list on seeded random sequences" {
 }
 
 test "catalog detail cuts keep their bounds on seeded random text" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
     var buffer: [max_detail_bytes * 2]u8 = undefined;
     const pieces = [_][]const u8{ "a", " ", "=", "\xc3\xa9", "\xe2\x82\xac", "\xf0\x9f\x91\x8d" };
     var events: [1]Event = undefined;

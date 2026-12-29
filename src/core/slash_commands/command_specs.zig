@@ -2,6 +2,7 @@ const std = @import("std");
 const display_width = @import("../shared/display_width.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const list_window = @import("../shared/list_window.zig");
+const packed_words = @import("../shared/packed_words.zig");
 
 /// A completion for a command's arguments that only the running app knows,
 /// such as a server name.
@@ -149,12 +150,6 @@ pub const SubcommandDoc = struct {
         }
         return false;
     }
-
-    /// Whether the argument after the word is a setting key.
-    pub fn takesSettingKey(self: SubcommandDoc) bool {
-        const rest = self.usage[self.name().len..];
-        return std.mem.startsWith(u8, rest, " <key>");
-    }
 };
 
 pub const TopLevelSpec = struct {
@@ -205,7 +200,7 @@ pub const PackedSpan = struct {
 
     pub const null_offset: u16 = std.math.maxInt(u16);
 
-    pub fn isNull(self: PackedSpan) bool {
+    fn isNull(self: PackedSpan) bool {
         return self.off == null_offset;
     }
 
@@ -220,19 +215,7 @@ pub const PackedSpan = struct {
     }
 };
 
-pub const PackedWordIter = struct {
-    bytes: []const u8,
-    offset: usize = 0,
-
-    pub fn next(self: *PackedWordIter) ?[]const u8 {
-        if (self.offset >= self.bytes.len) return null;
-        const len = self.bytes[self.offset];
-        self.offset += 1;
-        const word = self.bytes[self.offset..][0..len];
-        self.offset += len;
-        return word;
-    }
-};
+pub const PackedWordIter = packed_words.Iter;
 
 pub const PackedLineIter = struct {
     bytes: []const u8,
@@ -248,28 +231,7 @@ pub const PackedLineIter = struct {
     }
 };
 
-fn packedWordsLen(comptime words: anytype) usize {
-    @setEvalBranchQuota(50_000);
-    comptime var total: usize = 0;
-    inline for (words) |word| {
-        if (word.len > std.math.maxInt(u8)) @compileError("packed word exceeds u8");
-        total += 1 + word.len;
-    }
-    return total;
-}
-
-fn packWords(comptime words: anytype) [packedWordsLen(words)]u8 {
-    @setEvalBranchQuota(100_000);
-    var result: [packedWordsLen(words)]u8 = undefined;
-    comptime var offset: usize = 0;
-    inline for (words) |word| {
-        result[offset] = word.len;
-        offset += 1;
-        @memcpy(result[offset..][0..word.len], word);
-        offset += word.len;
-    }
-    return result;
-}
+const packWords = packed_words.pack;
 
 fn internBytes(buf: []u8, len: *usize, bytes: []const u8) PackedSpan {
     if (bytes.len == 0) return .{ .off = 0, .len = 0 };
@@ -335,7 +297,7 @@ const PackedOption = struct {
     values: PackedSpan,
     hidden: bool,
 
-    pub fn eql(a: PackedOption, b: PackedOption) bool {
+    fn eql(a: PackedOption, b: PackedOption) bool {
         return a.flag.off == b.flag.off and a.flag.len == b.flag.len and
             a.description.off == b.description.off and a.description.len == b.description.len and
             a.replacement.off == b.replacement.off and a.replacement.len == b.replacement.len and
@@ -506,10 +468,6 @@ pub const TopLevelRegistry = struct {
     interactive_hint: PackedSpan = .{ .off = 0, .len = 0 },
     notes: PackedSpan = .{ .off = 0, .len = 0 },
     exclude_child_cooperation: bool = false,
-
-    pub fn fromSpec(comptime spec: TopLevelRegistrySpec) TopLevelRegistry {
-        return packCatalog(spec, .{}).registry;
-    }
 
     /// The registry without `fx session current` and `fx session info`, as
     /// help and completion show it while the `child_cooperation` experiment is
@@ -870,11 +828,9 @@ pub const SlashSpec = struct {
     kind: SlashKind,
     command: []const u8,
     aliases: []const []const u8 = &.{},
-    show_aliases_in_completion: bool = true,
     help_entry: ?[]const u8 = null,
     completion_description: ?[]const u8 = null,
     presentation_category: ?SlashPresentationCategory = null,
-    show_in_welcome: bool = false,
     has_args: bool = false,
     /// The command does nothing useful without an argument, so choosing it
     /// from the slash menu with Enter types it and waits for the argument
@@ -891,8 +847,6 @@ pub const PackedSlashSpec = struct {
     completion_description: PackedSpan,
     kind: SlashKind,
     presentation_category: ?SlashPresentationCategory,
-    show_aliases_in_completion: bool,
-    show_in_welcome: bool,
     has_args: bool,
     requires_args: bool,
     accepts_payload: bool,
@@ -941,8 +895,6 @@ pub const SlashRegistry = struct {
                     .completion_description = internOptionalBytes(&buf, &used, spec.completion_description),
                     .kind = spec.kind,
                     .presentation_category = spec.presentation_category,
-                    .show_aliases_in_completion = spec.show_aliases_in_completion,
-                    .show_in_welcome = spec.show_in_welcome,
                     .has_args = spec.has_args,
                     .requires_args = spec.requires_args,
                     .accepts_payload = spec.accepts_payload,
@@ -968,7 +920,7 @@ pub const SlashRegistry = struct {
     /// Commands omitted from discovery (`/help`, slash menu, completion) while
     /// still remaining routable when typed directly (such as `/monitor` when
     /// `experimental.monitor` is off, which prints the enable hint).
-    pub fn hidesFromMenu(self: SlashRegistry, spec: PackedSlashSpec) bool {
+    fn hidesFromMenu(self: SlashRegistry, spec: PackedSlashSpec) bool {
         return self.hide_monitor and spec.kind == .monitor;
     }
 
@@ -1005,7 +957,7 @@ pub const SlashRegistry = struct {
         return null;
     }
 
-    pub fn matchEntryPrefix(self: SlashRegistry, command: []const u8, entry: *const PackedSlashSpec) ?[]const u8 {
+    fn matchEntryPrefix(self: SlashRegistry, command: []const u8, entry: *const PackedSlashSpec) ?[]const u8 {
         for (self.commands) |*candidate| {
             if (candidate != entry) continue;
             const primary = self.commandText(candidate.*);
@@ -1033,26 +985,6 @@ pub const SlashRegistry = struct {
         return input.len == command.len or input[command.len] == ' ' or input[command.len] == '\t';
     }
 };
-
-const child_chat_slash_command_count: usize = 3;
-
-fn childChatSlashRegistry(
-    registry: SlashRegistry,
-    storage: *[child_chat_slash_command_count]PackedSlashSpec,
-) SlashRegistry {
-    var count: usize = 0;
-    for (registry.commands) |spec| {
-        switch (spec.kind) {
-            .quit, .model, .skills => {
-                std.debug.assert(count < storage.len);
-                storage[count] = spec;
-                count += 1;
-            },
-            else => {},
-        }
-    }
-    return .{ .blob = registry.blob, .commands = storage[0..count] };
-}
 
 pub const HelpMenu = struct {
     active: bool = false,
@@ -1292,32 +1224,12 @@ pub fn topLevelKindFromToken(registry: TopLevelRegistry, token: []const u8) ?Top
     return null;
 }
 
-pub fn renderSlashHelp(alloc: Allocator, registry: SlashRegistry) ![]u8 {
-    return renderSlashEntries(alloc, registry, false);
-}
-
-fn renderSlashWelcome(alloc: Allocator, registry: SlashRegistry) ![]u8 {
-    return renderSlashEntries(alloc, registry, true);
-}
-
-fn helpCatalogCount(registry: SlashRegistry, query: []const u8) usize {
-    return helpCatalogCountForCategory(registry, null, query);
-}
-
 pub fn helpCatalogCountForCategory(
     registry: SlashRegistry,
     category: ?SlashPresentationCategory,
     query: []const u8,
 ) usize {
     return helpCatalogFilter(registry, category, query).count();
-}
-
-fn helpCatalogCategoryCount(registry: SlashRegistry, query: []const u8, category: SlashPresentationCategory) usize {
-    return helpCatalogCountForCategory(registry, category, query);
-}
-
-fn helpCatalogSpecAt(registry: SlashRegistry, query: []const u8, display_index: usize) ?*const PackedSlashSpec {
-    return helpCatalogSpecAtForCategory(registry, null, query, display_index);
 }
 
 pub fn helpCatalogSpecAtForCategory(
@@ -1397,12 +1309,10 @@ pub fn firstSlashCompletion(registry: SlashRegistry, prefix: []const u8) ?[]cons
         if (std.mem.startsWith(u8, command, prefix) and command.len > prefix.len) {
             return command;
         }
-        if (spec.show_aliases_in_completion) {
-            var aliases: PackedWordIter = .{ .bytes = registry.aliasesBytes(spec) };
-            while (aliases.next()) |alias| {
-                if (std.mem.startsWith(u8, alias, prefix) and alias.len > prefix.len) {
-                    return alias;
-                }
+        var aliases: PackedWordIter = .{ .bytes = registry.aliasesBytes(spec) };
+        while (aliases.next()) |alias| {
+            if (std.mem.startsWith(u8, alias, prefix) and alias.len > prefix.len) {
+                return alias;
             }
         }
     }
@@ -1423,7 +1333,6 @@ const completion_field_limit = fuzzy_match.ranked_field_limit;
 /// aliases it shows in completion. The matched one is the one shown.
 fn completionFields(registry: SlashRegistry, spec: PackedSlashSpec, buf: *[completion_field_limit]fuzzy_match.Field) []const fuzzy_match.Field {
     buf[0] = .{ .text = registry.commandText(spec) };
-    if (!spec.show_aliases_in_completion) return buf[0..1];
     var alias_count: usize = 0;
     var aliases: PackedWordIter = .{ .bytes = registry.aliasesBytes(spec) };
     while (aliases.next()) |alias| {
@@ -2252,30 +2161,6 @@ fn splitAllowlistArgQuery(query: []const u8) AllowlistArgQuery {
     return .{ .word = trimmed_start, .rest = "", .has_rest = false };
 }
 
-fn renderSlashEntries(alloc: Allocator, registry: SlashRegistry, welcome_only: bool) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-
-    var first = true;
-    for (registry.commands) |spec| {
-        if (registry.hidesFromMenu(spec)) continue;
-        if (welcome_only) {
-            if (!spec.show_in_welcome) continue;
-            if (!first) try out.writer.writeAll("  ");
-            first = false;
-            try out.writer.writeAll(registry.commandText(spec));
-            continue;
-        }
-
-        const entry = registry.helpEntry(spec) orelse continue;
-        if (!first) try out.writer.writeByte(' ');
-        first = false;
-        try out.writer.writeAll(entry);
-    }
-
-    return try out.toOwnedSlice();
-}
-
 fn topLevelSpec(registry: TopLevelRegistry, kind: TopLevelKind) PackedTopLevelSpec {
     for (registry.specs) |spec| {
         if (spec.kind == kind) return spec;
@@ -2540,8 +2425,7 @@ fn testTopLevelRegistry() TopLevelRegistry {
 }
 
 fn testTopLevelHelpText(alloc: Allocator) ![]u8 {
-    const builtin_commands = @import("../../builtins/commands.zig");
-    return builtin_commands.renderTopLevelHelp(alloc, top_level_help_default_width, "9.8.7");
+    return renderTopLevelHelp(alloc, testTopLevelRegistry(), top_level_help_default_width, "9.8.7");
 }
 
 fn stripAnsiForTest(alloc: Allocator, text: []const u8) ![]u8 {
@@ -2696,7 +2580,7 @@ test "command help lists subcommands under Commands, nested words with their par
             } },
         },
     }};
-    const registry = TopLevelRegistry.fromSpec(.{ .specs = &specs, .description = "", .interactive_hint = "" });
+    const registry = packCatalog(.{ .specs = &specs, .description = "", .interactive_hint = "" }, .{}).registry;
     const text = try renderTopLevelCommandHelp(std.testing.allocator, registry, .mcp);
     defer std.testing.allocator.free(text);
     try std.testing.expect(std.mem.find(u8, text,
@@ -2707,8 +2591,19 @@ test "command help lists subcommands under Commands, nested words with their par
         \\
     ) != null);
     try std.testing.expectEqualStrings("set", (SubcommandDoc{ .usage = "set <key> <value>", .description = "" }).name());
-    try std.testing.expect((SubcommandDoc{ .usage = "get <key>", .description = "" }).takesSettingKey());
-    try std.testing.expect(!(SubcommandDoc{ .usage = "add PATH", .description = "" }).takesSettingKey());
+    const key_specs = [_]TopLevelSpec{.{
+        .kind = .config,
+        .token = "config",
+        .usage = "config",
+        .summary = "",
+        .subcommands = &.{
+            .{ .usage = "get <key>", .description = "" },
+            .{ .usage = "add PATH", .description = "" },
+        },
+    }};
+    const key_registry = packCatalog(.{ .specs = &key_specs, .description = "", .interactive_hint = "" }, .{}).registry;
+    try std.testing.expect(key_registry.subcommands[0].takesSettingKey(key_registry.blob));
+    try std.testing.expect(!key_registry.subcommands[1].takesSettingKey(key_registry.blob));
 }
 
 test "top-level help hides developer recording surfaces" {
@@ -2878,20 +2773,20 @@ test "/theme completes the app's theme list with its descriptions" {
 test "help catalog groups visible commands and searches all command metadata" {
     const registry = testSlashRegistry();
 
-    try std.testing.expectEqual(@as(usize, 45), helpCatalogCount(registry, ""));
-    try std.testing.expectEqual(@as(usize, 44), helpCatalogCount(registry.withoutMonitorInMenu(), ""));
-    try std.testing.expectEqualStrings("/help", registry.commandText(helpCatalogSpecAt(registry, "", 0).?.*));
-    try std.testing.expectEqual(@as(usize, 5), helpCatalogCategoryCount(registry, "", .general));
-    try std.testing.expectEqual(@as(usize, 4), helpCatalogCount(registry, "appearance"));
-    try std.testing.expectEqualStrings("/paste", registry.commandText(helpCatalogSpecAt(registry, "clipboard", 0).?.*));
+    try std.testing.expectEqual(@as(usize, 45), helpCatalogCountForCategory(registry, null, ""));
+    try std.testing.expectEqual(@as(usize, 44), helpCatalogCountForCategory(registry.withoutMonitorInMenu(), null, ""));
+    try std.testing.expectEqualStrings("/help", registry.commandText(helpCatalogSpecAtForCategory(registry, null, "", 0).?.*));
+    try std.testing.expectEqual(@as(usize, 5), helpCatalogCountForCategory(registry, .general, ""));
+    try std.testing.expectEqual(@as(usize, 4), helpCatalogCountForCategory(registry, null, "appearance"));
+    try std.testing.expectEqualStrings("/paste", registry.commandText(helpCatalogSpecAtForCategory(registry, null, "clipboard", 0).?.*));
 }
 
 test "withoutMonitorInMenu hides /monitor from /help and completion while still routing /monitor" {
     const full = testSlashRegistry();
     const hidden = full.withoutMonitorInMenu();
 
-    try std.testing.expectEqual(@as(usize, 1), helpCatalogCount(full, "monitor"));
-    try std.testing.expectEqual(@as(usize, 0), helpCatalogCount(hidden, "monitor"));
+    try std.testing.expectEqual(@as(usize, 1), helpCatalogCountForCategory(full, null, "monitor"));
+    try std.testing.expectEqual(@as(usize, 0), helpCatalogCountForCategory(hidden, null, "monitor"));
     try std.testing.expectEqual(@as(usize, 0), slashCompletionCount(hidden, "/mon"));
     try std.testing.expect(firstSlashCompletion(hidden, "/mon") == null);
     try std.testing.expect(!slashCompletionHasArgs(hidden, "/monitor"));
@@ -2942,16 +2837,6 @@ test "completion command matcher returns primary or alias" {
     try std.testing.expect(matchedCompletionCommand(registry, help_spec, "/cl") == null);
 }
 
-test "rendered slash summaries include aliases and welcome entries" {
-    const help_text = try renderSlashHelp(std.testing.allocator, testSlashRegistry());
-    defer std.testing.allocator.free(help_text);
-    try std.testing.expect(std.mem.find(u8, help_text, "/image <path> (/img)") != null);
-
-    const welcome_text = try renderSlashWelcome(std.testing.allocator, testSlashRegistry());
-    defer std.testing.allocator.free(welcome_text);
-    try std.testing.expect(std.mem.find(u8, welcome_text, "/quit") != null);
-}
-
 test "top-level specs cover every TopLevelKind" {
     const registry = testTopLevelRegistry();
     var seen: [@typeInfo(TopLevelKind).@"enum".field_names.len]bool = @splat(false);
@@ -2980,18 +2865,6 @@ test "slash specs cover every SlashKind" {
         try std.testing.expect(seen[@backingInt(kind)]);
         _ = slashSpecPtr(registry, kind);
     }
-}
-
-test "child chat slash registry exposes only locally handled commands" {
-    var storage: [child_chat_slash_command_count]PackedSlashSpec = undefined;
-    const child = childChatSlashRegistry(testSlashRegistry(), &storage);
-
-    try std.testing.expectEqual(@as(usize, 3), child.commands.len);
-    try std.testing.expect(matchesSlashExact(child, "/quit", .quit));
-    try std.testing.expect(matchesSlashExact(child, "/model", .model));
-    try std.testing.expect(child.matchExact("/models") == null);
-    try std.testing.expect(matchesSlashExact(child, "/skills", .skills));
-    try std.testing.expect(child.matchExact("/help") == null);
 }
 
 test "interactive model command has no plural spelling" {
@@ -3242,23 +3115,6 @@ test "slash completion aliases participate in ranked order" {
     try std.testing.expectEqualStrings("/balance", firstSlashCompletion(testSlashRegistry(), "/bal").?);
 }
 
-test "rendered slash welcome excludes non-welcome help entries" {
-    const welcome_text = try renderSlashWelcome(std.testing.allocator, testSlashRegistry());
-    defer std.testing.allocator.free(welcome_text);
-
-    try std.testing.expect(std.mem.find(u8, welcome_text, "/image") == null);
-    try std.testing.expect(std.mem.find(u8, welcome_text, "/help") != null);
-    try std.testing.expect(std.mem.find(u8, welcome_text, "/clear") != null);
-    try std.testing.expect(std.mem.find(u8, welcome_text, "/new") != null);
-    try std.testing.expect(std.mem.find(u8, welcome_text, "/status") != null);
-    try std.testing.expect(std.mem.find(u8, welcome_text, "/background") == null);
-    try std.testing.expect(std.mem.find(u8, welcome_text, "/pr") == null);
-    try std.testing.expect(std.mem.find(u8, welcome_text, "/issue") == null);
-    try std.testing.expect(std.mem.find(u8, welcome_text, "/permissions") != null);
-    try std.testing.expect(std.mem.find(u8, welcome_text, "/allowlist") != null);
-    try std.testing.expect(std.mem.find(u8, welcome_text, "/quit") != null);
-}
-
 test "top-level help renders every visible command token" {
     const registry = testTopLevelRegistry();
     const text = try testTopLevelHelpText(std.testing.allocator);
@@ -3445,28 +3301,16 @@ test "/mcp runtime argument completion returns no match for seeded queries with 
     try std.testing.expect(option_hits >= 250);
 }
 
-fn typeContainsPointer(comptime T: type) bool {
-    return switch (@typeInfo(T)) {
-        .pointer => true,
-        .optional => |opt| typeContainsPointer(opt.child),
-        .@"struct" => |info| inline for (info.field_types) |field_type| {
-            if (typeContainsPointer(field_type)) break true;
-        } else false,
-        .array => |arr| typeContainsPointer(arr.child),
-        else => false,
-    };
-}
-
 test "command registries store pointer-free packed entries" {
     const SlashElem = @typeInfo(@FieldType(SlashRegistry, "commands")).pointer.child;
     const TopLevelElem = @typeInfo(@FieldType(TopLevelRegistry, "specs")).pointer.child;
-    try std.testing.expect(!typeContainsPointer(SlashElem));
-    try std.testing.expect(!typeContainsPointer(TopLevelElem));
-    try std.testing.expect(!typeContainsPointer(PackedOption));
-    try std.testing.expect(!typeContainsPointer(PackedSubcommand));
-    try std.testing.expect(!typeContainsPointer(PackedHelpEntry));
-    try std.testing.expect(!typeContainsPointer(PackedHelpGroup));
-    try std.testing.expect(!typeContainsPointer(PackedFlag));
-    try std.testing.expect(!typeContainsPointer(PackedExample));
-    try std.testing.expect(!typeContainsPointer(PackedResource));
+    try std.testing.expect(!packed_words.typeContainsPointer(SlashElem));
+    try std.testing.expect(!packed_words.typeContainsPointer(TopLevelElem));
+    try std.testing.expect(!packed_words.typeContainsPointer(PackedOption));
+    try std.testing.expect(!packed_words.typeContainsPointer(PackedSubcommand));
+    try std.testing.expect(!packed_words.typeContainsPointer(PackedHelpEntry));
+    try std.testing.expect(!packed_words.typeContainsPointer(PackedHelpGroup));
+    try std.testing.expect(!packed_words.typeContainsPointer(PackedFlag));
+    try std.testing.expect(!packed_words.typeContainsPointer(PackedExample));
+    try std.testing.expect(!packed_words.typeContainsPointer(PackedResource));
 }

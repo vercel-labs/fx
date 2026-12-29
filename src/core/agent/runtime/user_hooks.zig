@@ -1552,11 +1552,6 @@ pub const HookGate = struct {
         return !job.done.load(.acquire);
     }
 
-    /// Whether a gate is open: started, and not yet taken.
-    fn isOpen(self: *const HookGate) bool {
-        return self.current != null;
-    }
-
     /// Cancels and awaits an open gate, then frees it. The hooks stop within one poll, so exit does not wait on them.
     pub fn deinit(self: *HookGate) void {
         if (comptime !file_hooks_included) {
@@ -4290,14 +4285,14 @@ test "a second gate is refused while one is open, and the first one still finish
     const fields = [_]hooks_engine.Field{.{ .key = "source", .value = .{ .string = "settings" } }};
 
     try gate.start(&runtime, .setting, settingEvent(&fixture, "settings", &fields), false);
-    try std.testing.expect(gate.isOpen());
+    try std.testing.expect(gate.current != null);
     try std.testing.expectError(error.HookGateBusy, gate.start(&runtime, .model, settingEvent(&fixture, "settings", &fields), false));
 
     try std.testing.expect(gate.requestCancel());
     var result = try waitForGate(&gate);
     defer result.deinit();
     try std.testing.expectEqual(HookGate.Outcome.cancelled, result.outcome);
-    try std.testing.expect(!gate.isOpen());
+    try std.testing.expect(gate.current == null);
 }
 
 test "wouldRunFor is true only for an enabled, trusted hook that listens for the event" {

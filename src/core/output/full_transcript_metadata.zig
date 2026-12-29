@@ -57,7 +57,7 @@ fn writeDuration(writer: *std.Io.Writer, elapsed_ms: u64) !void {
 }
 
 /// `33,542`.
-pub fn writeCount(writer: *std.Io.Writer, count: u64) !void {
+fn writeCount(writer: *std.Io.Writer, count: u64) !void {
     var digits: [20]u8 = undefined;
     const text = fmt_rt.bufPrint(&digits, "{d}", .{count}) catch unreachable;
     for (text, 0..) |digit, index| {

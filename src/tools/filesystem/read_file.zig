@@ -27,7 +27,7 @@ const line_truncated_suffix = "... (line truncated)";
 const whitespace = " \t\r\n";
 
 /// Typed input for the built-in read_file tool.
-pub const Input = struct {
+const Input = struct {
     path: []u8,
     start_line: usize = 1,
     line_count: usize = tool_dispatch.default_read_file_lines,
@@ -173,18 +173,23 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
     };
 
     const zio = io_mod.getIo();
-    var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), target, .no_follow) catch |err| {
+    const opened = io_mod.openExistingReadOnlyRegularFileWithStat(std.Io.Dir.cwd(), target, .no_follow) catch |err| {
         return readFileFailure(
             ctx.allocator,
             if (err == error.DurablePathUnsafe) error.NotRegularFile else err,
             target,
         );
     };
+    var file = opened.file;
     defer file.close(zio);
-
-    const stat = file.stat(zio) catch |err| {
-        return readFileFailure(ctx.allocator, err, target);
-    };
+    const stat = opened.stat;
+    if (ctx.expected_read_identity) |expected| {
+        const dev = pathing.descriptorDevice(file.handle) catch return .{ .failure = try ctx.allocator.dupe(u8, core_types.target_changed_tool_result_output) };
+        const actual = pathing.fileIdentity(dev, stat);
+        if (actual.device != expected.device or actual.inode != expected.inode or actual.kind != expected.kind) {
+            return .{ .failure = try ctx.allocator.dupe(u8, core_types.target_changed_tool_result_output) };
+        }
+    }
     const truncated_by_size = stat.size > max_snapshot_file_bytes;
     const read_len: usize = @intCast(@min(stat.size, max_snapshot_file_bytes));
     const content = try arena.alloc(u8, read_len);
@@ -299,9 +304,6 @@ fn trimIncompletePrefix(raw: []const u8, truncated: bool) []const u8 {
     if (tail_len == 0 or !isValidUtf8Prefix(raw[raw.len - tail_len ..])) return raw;
     return raw[0 .. raw.len - tail_len];
 }
-
-/// Raw image bytes that fit the encoded tool-image attach limit.
-const max_attach_image_bytes: usize = image_data.max_encoded_image_bytes / 4 * 3;
 
 /// Attaches supported images within the absolute pixel and encoded byte
 /// limits. An animated image attaches its first frame only, since some
@@ -591,11 +593,6 @@ pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
     return true;
 }
 
-/// Reports that read_file has no irreversible side effects.
-pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
-    return false;
-}
-
 const read_file_dispatch_tool = tool_dispatch.Tool{
     .name = "read_file",
     .description = "Read file dispatch test fixture.",
@@ -610,19 +607,48 @@ const read_file_dispatch_tool = tool_dispatch.Tool{
     .validate = validate,
     .call = call,
     .reads_only_fn = readsOnly,
-    .irreversible_fn = isIrreversible,
 };
 
-fn dispatchReadFileInWorkspace(alloc: Allocator, workspace_root: []const u8, args_json: []const u8) !tool_dispatch.DispatchResult {
+const ReadFileDispatchResult = struct {
+    authorized: tool_dispatch.AuthorizedDispatchResult,
+    status: tool_dispatch.AuthorizedDispatchResult.Status,
+    body: []u8,
+    images: []core_types.ToolImage,
+    tool_result_memory: ?core_types.ToolResultMemory,
+
+    fn deinit(self: ReadFileDispatchResult, alloc: Allocator) void {
+        self.authorized.deinit(alloc);
+        if (self.tool_result_memory) |memory| {
+            if (memory.command_output_replay) |replay| switch (replay) {
+                .available => |descriptor| alloc.free(@constCast(descriptor.handle)),
+                .unavailable => {},
+            };
+        }
+    }
+};
+
+fn dispatchReadFileInWorkspace(alloc: Allocator, workspace_root: []const u8, args_json: []const u8) !ReadFileDispatchResult {
     const registry = tool_dispatch.Registry{ .tools = &.{read_file_dispatch_tool} };
-    return tool_dispatch.dispatchToolCall(.{ .allocator = alloc, .permission_mode = .auto, .workspace_root = workspace_root }, registry, .{
+    var tool_result_memory: ?core_types.ToolResultMemory = null;
+    const authorized = try tool_dispatch.dispatchAuthorizedToolCall(.{
+        .allocator = alloc,
+        .workspace_root = workspace_root,
+        .tool_result_memory_sink = &tool_result_memory,
+    }, registry, .{
         .id = "call_1",
         .name = "read_file",
         .arguments_json = args_json,
     });
+    return .{
+        .authorized = authorized,
+        .status = authorized.status,
+        .body = authorized.body,
+        .images = authorized.images,
+        .tool_result_memory = tool_result_memory,
+    };
 }
 
-fn dispatchReadFile(alloc: Allocator, args_json: []const u8) !tool_dispatch.DispatchResult {
+fn dispatchReadFile(alloc: Allocator, args_json: []const u8) !ReadFileDispatchResult {
     return dispatchReadFileInWorkspace(alloc, "", args_json);
 }
 
@@ -754,10 +780,9 @@ test "read_file keeps its per-call read on the scratch allocator" {
     defer turn_state.deinit();
     const registry = tool_dispatch.Registry{ .tools = &.{read_file_dispatch_tool} };
     const before = turn_state.queryCapacity();
-    const result = try tool_dispatch.dispatchToolCall(.{
+    const result = try tool_dispatch.dispatchAuthorizedToolCall(.{
         .allocator = turn_state.allocator(),
         .scratch_allocator = alloc,
-        .permission_mode = .auto,
         .workspace_root = workspace,
     }, registry, .{ .id = "call_1", .name = "read_file", .arguments_json = "{\"path\":\"big.txt\"}" });
     try std.testing.expectEqual(.success, result.status);
@@ -1098,7 +1123,7 @@ test "read_file reports images over the attach limit without pixels" {
         defer file.close(io_mod.getIo());
         const header = "\x89PNG\r\n\x1a\n".*;
         try file.writeStreamingAll(io_mod.getIo(), &header);
-        var remaining: usize = max_attach_image_bytes + 1 - header.len;
+        var remaining: usize = image_data.max_encoded_image_bytes / 4 * 3 + 1 - header.len;
         var filler: [8192]u8 = @splat(0xAB);
         while (remaining > 0) {
             const chunk = @min(remaining, filler.len);
@@ -1347,7 +1372,6 @@ test "read_file classifiers are read-only and reversible" {
     defer erased.deinit(std.testing.allocator);
 
     try std.testing.expect(readsOnly(erased));
-    try std.testing.expect(!isIrreversible(erased));
 }
 
 test "read_file display budget counts unpadded line number digits" {
@@ -1453,9 +1477,8 @@ test "read_file for_edit emits a verified edit_range only for fully shown reques
         .{ .args = "{\"path\":\"sample.txt\",\"start_line\":1,\"line_count\":3,\"for_edit\":true}", .max_lines = 2 },
         .{ .args = "{\"path\":\"sample.txt\",\"start_line\":1,\"line_count\":2,\"for_edit\":true}", .max_result_bytes = 80 },
     }) |case| {
-        const res = try tool_dispatch.dispatchToolCall(.{
+        const res = try tool_dispatch.dispatchAuthorizedToolCall(.{
             .allocator = alloc,
-            .permission_mode = .auto,
             .workspace_root = workspace,
             .max_read_file_line_len = case.max_line_len,
             .max_read_file_lines = case.max_lines,
@@ -1495,9 +1518,8 @@ test "read_file keeps default 400-line read while allowing explicit line_count u
         .{ .args = "{\"path\":\"many.txt\",\"line_count\":750}", .max_lines = 500, .expected_footer = "... [showing 500 of 1050 lines; use start_line/line_count to read more.]\n</content>" },
         .{ .args = "{\"path\":\"many.txt\",\"line_count\":10}", .max_lines = 0, .expected_footer = "... [showing 0 of 1050 lines; use start_line/line_count to read more.]\n</content>" },
     }) |case| {
-        const res = try tool_dispatch.dispatchToolCall(.{
+        const res = try tool_dispatch.dispatchAuthorizedToolCall(.{
             .allocator = alloc,
-            .permission_mode = .auto,
             .workspace_root = workspace,
             .max_read_file_lines = case.max_lines,
         }, registry, .{
@@ -1570,9 +1592,8 @@ test "read_file clips 2-, 3-, and 4-byte UTF-8 lines on codepoint boundaries" {
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "smp.txt", .data = "𐐀\n" });
     const registry = tool_dispatch.Registry{ .tools = &.{read_file_dispatch_tool} };
     for ([_]usize{ 0, 2 }) |limit| {
-        const res = try tool_dispatch.dispatchToolCall(.{
+        const res = try tool_dispatch.dispatchAuthorizedToolCall(.{
             .allocator = alloc,
-            .permission_mode = .auto,
             .workspace_root = workspace,
             .max_read_file_line_len = limit,
         }, registry, .{ .id = "c_tiny", .name = "read_file", .arguments_json = "{\"path\":\"smp.txt\"}" });
@@ -1702,9 +1723,8 @@ test "read_file prints truthful clipped footer when all lines are shown and pres
     }
 
     const registry = tool_dispatch.Registry{ .tools = &.{read_file_dispatch_tool} };
-    const custom = try tool_dispatch.dispatchToolCall(.{
+    const custom = try tool_dispatch.dispatchAuthorizedToolCall(.{
         .allocator = alloc,
-        .permission_mode = .auto,
         .workspace_root = workspace,
         .max_read_file_line_len = 80,
     }, registry, .{ .id = "c_80", .name = "read_file", .arguments_json = "{\"path\":\"clip2.txt\"}" });

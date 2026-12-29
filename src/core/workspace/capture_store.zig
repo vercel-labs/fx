@@ -81,7 +81,7 @@ const Allocator = std.mem.Allocator;
 
 /// The repository a capture read, as absolute paths with every symlink
 /// resolved, so two spellings of one repository name the same one.
-pub const Repository = struct {
+const Repository = struct {
     /// Root of the worktree being captured.
     work_tree: []const u8,
     /// This worktree's git directory (`.git`, or `.git/worktrees/<name>`).
@@ -128,10 +128,10 @@ pub const Status = enum { complete, partial, failed, unavailable };
 
 /// HEAD as the capture saw it: not read, a repository with no commit yet,
 /// or a commit.
-pub const Head = union(enum) { unknown, unborn, commit: []const u8 };
+const Head = union(enum) { unknown, unborn, commit: []const u8 };
 
 /// Where the untracked listing came from.
-pub const Listing = enum { indexer, git };
+const Listing = enum { indexer, git };
 
 /// How the capture index started: a copy of the user's index, a rebuild
 /// from HEAD (split index), or this worktree's index from a previous capture.
@@ -954,7 +954,7 @@ fn logIoError(step: []const u8, path: []const u8, err: anyerror) void {
 }
 
 /// Whether `path` is `root` or inside it; both absolute and resolved.
-pub fn isWithin(root: []const u8, path: []const u8) bool {
+fn isWithin(root: []const u8, path: []const u8) bool {
     if (!std.mem.startsWith(u8, path, root)) return false;
     return path.len == root.len or root[root.len - 1] == '/' or path[root.len] == '/';
 }
@@ -1501,7 +1501,7 @@ fn lossReason(excluded: []const policy.Exclusion) ?policy.Reason {
     return if (best) |i| ranked[i][0] else null;
 }
 
-pub const EncodeError = Allocator.Error || error{InvalidOutcome};
+const EncodeError = Allocator.Error || error{InvalidOutcome};
 
 /// Excluded paths the record names one by one; the rest are only counted.
 const max_sample_paths = 32;
@@ -2374,7 +2374,6 @@ const TestRepos = struct {
     env: *std.process.Environ.Map,
 
     fn init(arena: Allocator, dir: std.Io.Dir) !TestRepos {
-        if (builtin.target.os.tag == .windows) return error.SkipZigTest;
         std.Io.Dir.accessAbsolute(testing.io, test_git, .{}) catch return error.SkipZigTest;
         switch (try safe_git.prepareStore(arena, .{})) {
             .ready => {},
@@ -5792,7 +5791,8 @@ test "capture store: retention's gc and repack keep every copied object and take
         .refused => return error.SkipZigTest,
     };
     const store = try refStore(repos.arena, try storeDir(repos.arena, repos.profile, repo.common_dir));
-    for ([_]safe_git.StoreCommand{ .gc, .repack }) |command| {
+    const locked_unix = @divFloor(io_mod.milliTimestamp(), std.time.ms_per_s);
+    for ([_]safe_git.StoreCommand{ .{ .gc_locked = .{ .locked_unix = locked_unix } }, .repack }) |command| {
         switch (try storeOutput(repos.arena, ready, store, command, .{})) {
             .ok => {},
             .failed => |failure| {

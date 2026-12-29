@@ -35,12 +35,14 @@ pub const cli_model_catalog_provider = gateway_provider.CliModelCatalogProvider{
     .fetch_fn = fetchCliModelCatalog,
 };
 
-fn fetchCliModelCatalog(
-    _: ?*anyopaque,
+/// Fetches `provider`'s full model catalog with public fallback and projects its
+/// model IDs into a CLI catalog result. The returned result owns `loaded.ids`.
+pub fn fetchCliModelCatalogFor(
+    provider: model_catalog.Provider,
     alloc: std.mem.Allocator,
     input: gateway_provider.CliModelCatalogInput,
 ) gateway_provider.CliModelCatalogResult {
-    return switch (model_catalog.fetchWithPublicFallback(model_catalog_provider, alloc, .{
+    return switch (model_catalog.fetchWithPublicFallback(provider, alloc, .{
         .access = input.access,
         .endpoint = input.endpoint,
         .cancel_flag = input.cancel_flag,
@@ -61,6 +63,14 @@ fn fetchCliModelCatalog(
         },
         .failed => |failure| .{ .failure = failure },
     };
+}
+
+fn fetchCliModelCatalog(
+    _: ?*anyopaque,
+    alloc: std.mem.Allocator,
+    input: gateway_provider.CliModelCatalogInput,
+) gateway_provider.CliModelCatalogResult {
+    return fetchCliModelCatalogFor(model_catalog_provider, alloc, input);
 }
 
 fn fetchCatalogForProvider(

@@ -23,16 +23,13 @@ const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const StartResult = enum { started, already_running };
 const StartError = error{ OutOfMemory, OwnerClosed, ChildUnavailable, ThreadSpawnFailed };
-pub const WaitError = error{ OutOfMemory, ChildUnavailable, StateUnavailable };
-const CancelError = error{ChildUnavailable};
+const WaitError = error{ OutOfMemory, ChildUnavailable, StateUnavailable };
 
 pub const Observation = struct {
     phase: child_state.Phase,
     outcome: ?child_state.Outcome = null,
     failure: ?types.ModelFailureDiagnostic = null,
-    metrics: live_metrics.Snapshot = .{},
 };
 
 const Slot = struct {
@@ -136,7 +133,6 @@ const Slot = struct {
     route_changed: std.Io.Condition = .init,
     thread: ?std.Thread = null,
     completion: union(enum) { running, published: Observation, unpublished } = .running,
-    done: std.Io.Event = .unset,
 };
 
 /// A child with this many unread messages from its parent takes no more
@@ -505,15 +501,6 @@ pub const Owner = struct {
         };
     }
 
-    pub fn hasRunningChild(self: *Owner, child_id: []const u8) bool {
-        self.mutex.lockUncancelable(io_mod.getIo());
-        defer self.mutex.unlock(io_mod.getIo());
-        for (self.slots.items) |slot| {
-            if (std.mem.eql(u8, slot.child_id, child_id)) return slot.completion == .running;
-        }
-        return false;
-    }
-
     /// Each running turn's current tool call, by child id, allocated in
     /// `alloc`. Status reads them before it takes the registry's lock, since
     /// `wait` takes that lock under this owner's mutex.
@@ -586,13 +573,13 @@ pub const Owner = struct {
     /// messages its work carries that no turn has begun on: the one message of
     /// the call that made it where the app hosts the turn (`hostsTurns`), or the
     /// waiting ones a next work takes.
-    pub fn start(self: *Owner, child_id: []const u8, unstarted: usize) StartError!StartResult {
+    pub fn start(self: *Owner, child_id: []const u8, unstarted: usize) StartError!void {
         return self.startSlot(child_id, unstarted, false);
     }
 
     /// Starts child `child_id`'s slot in continue mode for a work that resumes
     /// its yielded turn with no unstarted parent message.
-    pub fn startContinue(self: *Owner, child_id: []const u8) StartError!StartResult {
+    pub fn startContinue(self: *Owner, child_id: []const u8) StartError!void {
         return self.startSlot(child_id, 0, true);
     }
 
@@ -601,7 +588,7 @@ pub const Owner = struct {
         child_id: []const u8,
         unstarted: usize,
         continues_yielded: bool,
-    ) StartError!StartResult {
+    ) StartError!void {
         // A single-threaded build, such as the WebAssembly terminal, has no
         // slot threads, and its subagent tool is off, so no child is started.
         if (comptime builtin.single_threaded) return error.ThreadSpawnFailed;
@@ -616,7 +603,7 @@ pub const Owner = struct {
                         self.waiters_changed.waitUncancelable(io_mod.getIo(), &self.mutex);
                         continue :start_attempt;
                     }
-                    if (slot.completion == .running) return .already_running;
+                    if (slot.completion == .running) return;
                     if (slot.waiters != 0) {
                         self.waiters_changed.waitUncancelable(io_mod.getIo(), &self.mutex);
                         continue :start_attempt;
@@ -638,51 +625,10 @@ pub const Owner = struct {
                 if (start_test_controls.spawnFails()) return error.ThreadSpawnFailed;
                 slot.thread = std.Thread.spawn(.{}, slotMain, .{slot}) catch
                     return error.ThreadSpawnFailed;
-                return .started;
+                return;
             };
             destroySlot(self, finished);
         }
-    }
-
-    pub fn wait(
-        self: *Owner,
-        child_id: []const u8,
-        duration: std.Io.Clock.Duration,
-    ) WaitError!Observation {
-        self.mutex.lockUncancelable(io_mod.getIo());
-        var slot: ?*Slot = null;
-        for (self.slots.items) |candidate| {
-            if (std.mem.eql(u8, candidate.child_id, child_id)) {
-                slot = candidate;
-                break;
-            }
-        }
-        const active = slot orelse {
-            self.mutex.unlock(io_mod.getIo());
-            return self.observe(child_id);
-        };
-        active.waiters += 1;
-        self.waiters_changed.broadcast(io_mod.getIo());
-        self.mutex.unlock(io_mod.getIo());
-        active.done.waitTimeout(io_mod.getIo(), .{ .duration = duration }) catch |err| switch (err) {
-            error.Timeout, error.Canceled => {},
-        };
-        self.mutex.lockUncancelable(io_mod.getIo());
-        // A finished slot's observation must not follow the registry into a new turn.
-        const unpublished = active.completion == .unpublished;
-        var observation: WaitError!Observation = switch (active.completion) {
-            .published => |completed| completed,
-            .unpublished => error.StateUnavailable,
-            .running => self.observe(child_id),
-        };
-        if (observation) |*observed| observed.metrics = active.metrics.snapshot() else |_| {}
-        active.waiters -= 1;
-        self.waiters_changed.broadcast(io_mod.getIo());
-        const reaped = !self.closed and self.takeCompletedSlotLocked(active);
-        self.mutex.unlock(io_mod.getIo());
-        if (reaped) destroySlot(self, active);
-        if (unpublished) return error.StateUnavailable;
-        return observation;
     }
 
     /// The host chose a next work for the child's slot, which goes on to run
@@ -1022,24 +968,6 @@ pub const Owner = struct {
         return 0;
     }
 
-    pub fn cancel(self: *Owner, child_id: []const u8) CancelError!void {
-        self.mutex.lockUncancelable(io_mod.getIo());
-        defer self.mutex.unlock(io_mod.getIo());
-        for (self.slots.items) |slot| {
-            if (!std.mem.eql(u8, slot.child_id, child_id)) continue;
-            if (slot.completion != .running) return;
-            slot.cancel.store(true, .seq_cst);
-            stopTurn(slot, .cancel, true);
-            return;
-        }
-        return error.ChildUnavailable;
-    }
-
-    /// The parent drains tool callers before releasing its borrowed context.
-    pub fn cancelAndJoin(self: *Owner, child_id: []const u8) void {
-        self.stopAndJoin(child_id, .cancelled);
-    }
-
     /// Ends the running turn of each child that waits on an approval, as a
     /// quit ends every turn: its work ends interrupted and owes its report,
     /// and the wait ends. The other children keep running. Returns how many
@@ -1333,15 +1261,22 @@ fn waitForCancel(slot: *Slot) !void {
     }
 }
 
-/// Waits until `slot` has `count` waiters, on `Owner.waiters_changed`.
-fn waitForWaiters(slot: *Slot, count: usize) !void {
-    const owner = slot.owner;
+/// Waits until `child_id`'s slot has no running work, on `Owner.waiters_changed`.
+fn waitForSlotEnd(owner: *Owner, child_id: []const u8) !void {
     const io = io_mod.getIo();
     const deadline = test_wait_limit.toDeadline(io);
     owner.mutex.lockUncancelable(io);
     defer owner.mutex.unlock(io);
-    while (slot.waiters != count) {
-        owner.waiters_changed.waitTimeout(io, &owner.mutex, deadline) catch return waitRanOut(error.WaiterNeverCounted, "the slot's waiters reached the count");
+    while (true) {
+        const active = for (owner.slots.items) |slot| {
+            if (std.mem.eql(u8, slot.child_id, child_id)) break slot;
+        } else return;
+        switch (active.completion) {
+            .published => return,
+            .unpublished => return error.StateUnavailable,
+            .running => {},
+        }
+        owner.waiters_changed.waitTimeout(io, &owner.mutex, deadline) catch return waitRanOut(error.SlotNeverEnded, "the slot finished its work");
     }
 }
 
@@ -1364,7 +1299,6 @@ const TeardownTest = struct {
         owner.markEnding(slot.child_id);
         owner.mutex.lockUncancelable(io_mod.getIo());
         slot.completion = .unpublished;
-        slot.done.set(io_mod.getIo());
         owner.waiters_changed.broadcast(io_mod.getIo());
         owner.noteStartChange();
         owner.mutex.unlock(io_mod.getIo());
@@ -1815,7 +1749,7 @@ test "currentCalls, noteCall, and notePhase ignore ended and ending slots" {
     try std.testing.expect(slot.metrics.currentStatus() == null);
 }
 
-test "hostedTurnBegins clears stale call and activity while keeping input_tokens" {
+test "hostedTurnBegins clears stale call and activity" {
     const alloc = std.testing.allocator;
     var owner = Owner{ .alloc = alloc, .children = undefined, .state_store = undefined, .services = undefined, .authority_resolver = undefined, .approvals = undefined };
     const slot = try alloc.create(Slot);
@@ -1823,12 +1757,10 @@ test "hostedTurnBegins clears stale call and activity while keeping input_tokens
     try owner.slots.append(alloc, slot);
     defer owner.deinit();
 
-    slot.metrics.input_tokens.store(77, .monotonic);
     slot.metrics.notePhase(1, .thinking, 1_000);
     slot.metrics.callStarted("tc-1", "read_file", 1_500);
     try std.testing.expect(hostedTurnBegins(slot));
     try std.testing.expect(slot.metrics.currentStatus() == null);
-    try std.testing.expectEqual(@as(u64, 77), slot.metrics.snapshot().input_tokens);
 }
 
 test "a steer into a child whose restart was asked is refused and never queued" {
@@ -2018,7 +1950,6 @@ fn slotMain(slot: *Slot) void {
             continue;
         }
         slot.completion = if (finished.observation) |value| .{ .published = value } else .unpublished;
-        slot.done.set(io_mod.getIo());
         // A start that waited for this slot to finish goes on.
         owner.waiters_changed.broadcast(io_mod.getIo());
         owner.noteStartChange();
@@ -2587,7 +2518,7 @@ fn stopTurn(slot: *Slot, how: enum { cancel, shutdown }, durable: bool) void {
 fn stopHostedTurn(slot: *Slot, worker: *worker_runtime.WorkerRuntime, keep: worker_runtime.CancelKeep) void {
     switch (slot.prompt_turn) {
         .not_queued, .queueing => {},
-        .id => |id| _ = worker.stopTurn(id, keep),
+        .id => |id| worker.stopTurn(id, keep),
     }
 }
 
@@ -2842,7 +2773,7 @@ const CancellationJoinTest = struct {
 
     fn joinMain(self: *@This()) void {
         switch (self.end) {
-            .cancel => self.owner.cancelAndJoin("child"),
+            .cancel => self.owner.stopAndJoin("child", .cancelled),
             .interrupt => self.interrupted = self.owner.interruptApprovalWaits(),
         }
     }
@@ -3007,15 +2938,18 @@ fn testCancellationJoin(timing: enum { pending, before_permission, before_attach
         }
         try std.testing.expectEqual(@as(usize, 0), fixture.commits);
         try std.testing.expectEqual(end == .interrupt, slot.shutdown.load(.seq_cst));
+        try CancellationJoinTest.wait(&fixture.registered);
         fixture.finish.set(io_mod.getIo());
         // Detach invalidates the approval, but cannot release the worker while pinned.
-        const deadline = test_wait_limit.toDeadline(io_mod.getIo());
-        while (true) {
-            const seen = approvals.pendingRevision();
-            if (seen >= 2) break;
-            approvals.waitForPendingChange(seen, deadline) catch return waitRanOut(error.ApprovalNeverInvalidated, "the detach invalidated the approval");
+        {
+            const io = io_mod.getIo();
+            const deadline = test_wait_limit.toDeadline(io);
+            approvals.mutex.lockUncancelable(io);
+            defer approvals.mutex.unlock(io);
+            while (approvals.bindings.items.len != 0) {
+                approvals.pending_changed.waitTimeout(io, &approvals.mutex, deadline) catch return waitRanOut(error.ApprovalNeverInvalidated, "the detach invalidated the approval");
+            }
         }
-        try std.testing.expectEqual(@as(u64, 2), approvals.pendingRevision());
         owner.mutex.lockUncancelable(io_mod.getIo());
         const retained = slot.worker != null and slot.route_refs.load(.seq_cst) == 1 and slot.completion == .running;
         owner.mutex.unlock(io_mod.getIo());
@@ -3027,85 +2961,10 @@ fn testCancellationJoin(timing: enum { pending, before_permission, before_attach
     try std.testing.expectEqual(if (end == .interrupt) child_state.Outcome.interrupted else child_state.Outcome.cancelled, observation.outcome.?);
     try std.testing.expectEqual(if (end == .interrupt) @as(usize, 1) else 0, fixture.interrupted);
     try std.testing.expect(observation.failure == null);
-    var pending = try approvals.firstPendingRequest(alloc, "parent");
+    var pending = try approvals.firstPendingForChild(alloc, "child");
     defer if (pending) |*request| request.deinit(alloc);
     try std.testing.expect(pending == null);
     try std.testing.expectEqual(false, rescued);
-}
-
-test "subagent failure to publish completion returns state unavailable instead of waiting" {
-    const alloc = std.testing.allocator;
-    var approvals = approval_registry.Registry{ .alloc = alloc };
-    defer approvals.deinit();
-    var owner = Owner{
-        .alloc = alloc,
-        .children = undefined,
-        .state_store = undefined,
-        .services = undefined,
-        .authority_resolver = undefined,
-        .approvals = &approvals,
-    };
-    defer owner.deinit();
-    const slot = try alloc.create(Slot);
-    slot.* = .{
-        .owner = &owner,
-        .child_id = try alloc.dupe(u8, "child"),
-        .completion = .unpublished,
-    };
-    try owner.slots.append(alloc, slot);
-    const Waiter = struct {
-        owner: *Owner,
-        result: ?WaitError = null,
-        fn run(self: *@This()) void {
-            _ = self.owner.wait("child", .{ .clock = .awake, .raw = .fromSeconds(30) }) catch |err| {
-                self.result = err;
-                return;
-            };
-        }
-    };
-    var waiter = Waiter{ .owner = &owner };
-    const thread = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
-    var joined = false;
-    defer if (!joined) {
-        slot.done.set(io_mod.getIo());
-        thread.join();
-    };
-    try waitForWaiters(slot, 1);
-    {
-        owner.mutex.lockUncancelable(io_mod.getIo());
-        defer owner.mutex.unlock(io_mod.getIo());
-        try std.testing.expect(!owner.takeCompletedSlotLocked(slot));
-    }
-    slot.done.set(io_mod.getIo());
-    thread.join();
-    joined = true;
-    try std.testing.expectEqual(@as(?WaitError, error.StateUnavailable), waiter.result);
-    try std.testing.expectEqual(@as(usize, 0), owner.slots.items.len);
-}
-
-test "subagent wait returns its completed observation after the registry advances" {
-    const alloc = std.testing.allocator;
-    var parent: child_state.TestParent = undefined;
-    try parent.init(alloc);
-    defer parent.deinit();
-    const store = parent.stateStore();
-    var registry = try child_state.Registry.init(alloc, parent.parent.id());
-    defer registry.deinit(alloc);
-    try registry.appendPersistent(alloc, "child", "reviewer", "", .{ .id = @constCast("old-work"), .message = @constCast("old task"), .created_at_ms = 1 });
-    try registry.finish(alloc, "child", "old-work", .completed, null);
-    _ = try registry.startPersistentWork(alloc, "reviewer", null, .{ .id = @constCast("new-work"), .message = @constCast("new task"), .created_at_ms = 2 });
-    try store.save(alloc, registry);
-    var owner = Owner{ .alloc = alloc, .children = &parent.children, .state_store = store, .services = undefined, .authority_resolver = undefined, .approvals = undefined };
-    defer owner.deinit();
-    const slot = try alloc.create(Slot);
-    slot.* = .{ .owner = &owner, .child_id = try alloc.dupe(u8, "child"), .completion = .{ .published = .{ .phase = .idle, .outcome = .completed } } };
-    try owner.slots.append(alloc, slot);
-    slot.done.set(io_mod.getIo());
-    const observed = try owner.wait("child", .{ .clock = .awake, .raw = .fromMilliseconds(1) });
-    try std.testing.expectEqual(child_state.Phase.idle, observed.phase);
-    try std.testing.expectEqual(@as(?child_state.Outcome, .completed), observed.outcome);
-    const current = try owner.observe("child");
-    try std.testing.expectEqual(child_state.Phase.running, current.phase);
 }
 
 // The owner's copy of a leftover can fail. Then no list holds the message, so the
@@ -3202,7 +3061,7 @@ test "worker detach invalidates approval routes before worker deinit" {
     const active = child_state.ActiveWork{ .id = @constCast("work"), .message = @constCast(""), .created_at_ms = 0 };
     detachWorker(&slot, &active);
     try std.testing.expect(slot.worker == null);
-    var pending = try approvals.firstPendingRequest(alloc, "root");
+    var pending = try approvals.firstPendingForChild(alloc, "child");
     defer if (pending) |*request| request.deinit(alloc);
     try std.testing.expect(pending == null);
     try std.testing.expectEqual(
@@ -3326,8 +3185,8 @@ test "continue mode sets continues_yielded with empty content once, preserves st
     owner.services = .{ .context = &fixture, .capture_fn = ContinueSlotTest.capture, .run_fn = ContinueSlotTest.run };
     owner.on_end = .{ .context = &fixture, .end_fn = ContinueSlotTest.ended };
 
-    try std.testing.expectEqual(StartResult.started, try owner.startContinue("child"));
-    _ = try owner.wait("child", .{ .clock = .awake, .raw = .fromSeconds(5) });
+    try owner.startContinue("child");
+    try waitForSlotEnd(&owner, "child");
 
     try std.testing.expectEqual(@as(usize, 2), fixture.runs);
     try std.testing.expect(fixture.continues[0]);
@@ -3378,8 +3237,8 @@ test "slotMain records user starter and user_stop cause when user-started contin
     owner.services = .{ .context = &fixture, .capture_fn = ContinueSlotTest.capture, .run_fn = ContinueSlotTest.run };
     owner.on_end = .{ .context = &fixture, .end_fn = ContinueSlotTest.ended };
 
-    try std.testing.expectEqual(StartResult.started, try owner.startContinue("child"));
-    _ = try owner.wait("child", .{ .clock = .awake, .raw = .fromSeconds(5) });
+    try owner.startContinue("child");
+    try waitForSlotEnd(&owner, "child");
 
     try std.testing.expectEqual(@as(usize, 1), fixture.end_count);
     try std.testing.expect(fixture.ends[0].report_owed);

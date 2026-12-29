@@ -9,6 +9,7 @@
         "src/builtins/tools.zig",
         "src/ci_test_runner.zig",
         "src/core/agent/runtime/closer.zig",
+        "src/core/agent/runtime/tests/deferred_shell_run_test.zig",
         "src/core/app/app_commands.zig",
         "src/core/app/app_control_runtime.zig",
         "src/core/app/app_entry_runtime.zig",
