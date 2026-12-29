@@ -3274,3 +3274,184 @@ test "a VS Code theme with a type fx can't read reports it on its key" {
         try std.testing.expectEqual(Issue.bad_type, report.findings.items[0].issue);
     }
 }
+
+pub const TestSync = if (@import("builtin").is_test) struct {
+    const io = @import("io.zig");
+    pub const resetTrace = debug_trace.resetForTest;
+    const escapes = [8][]const u8{
+        "\x1b[31m",         "\x1b[1;32m",         "\x1b[3;1;33m",         "\x1b[4;34;1;7m",
+        "\x1b[7;35;1;3;4m", "\x1b[9;36;1;3;4;7m", "\x1b[38;5;200;1;3;4m", "\x1b[38;2;99;88;77;1;3;4;7m",
+    };
+    const Latch = struct {
+        ready: std.atomic.Value(bool) = .init(false),
+        stop: std.atomic.Value(bool) = .init(false),
+        count: std.atomic.Value(usize) = .init(0),
+    };
+
+    pub fn makeTheme(comptime T: type, v: usize, offset: usize) T {
+        return switch (@typeInfo(T)) {
+            .pointer => escapes[(v + offset) % escapes.len],
+            .bool => (v & 1) != 0,
+            .optional => .{ .r = @intCast(v * 20 + 1), .g = @intCast(v * 10 + 2), .b = @intCast(v + 3) },
+            .@"struct" => |info| blk: {
+                var out: T = undefined;
+                inline for (info.field_names, 0..) |name, fi| {
+                    @field(out, name) = makeTheme(@FieldType(T, name), v, offset + fi);
+                }
+                break :blk out;
+            },
+            else => @compileError(@typeName(T)),
+        };
+    }
+
+    pub fn runFlips(
+        pool: []const Theme,
+        apply: *const fn (Theme) void,
+        seed: ?u64,
+        ctx: anytype,
+        need_mask: u8,
+        comptime step: anytype,
+    ) !void {
+        const Writer = struct {
+            fn run(l: *Latch, f: *const fn (Theme) void, ts: []const Theme, s: ?u64) void {
+                var prng = if (s) |v| std.Random.DefaultPrng.init(v) else null;
+                f(ts[0]);
+                l.ready.store(true, .release);
+                var i: usize = 1;
+                while (!l.stop.load(.acquire)) : (i += 1) {
+                    f(ts[if (prng) |*p| p.random().uintLessThan(usize, ts.len) else i % ts.len]);
+                    _ = l.count.fetchAdd(1, .release);
+                }
+            }
+        };
+        var latch: Latch = .{};
+        const thread = try std.Thread.spawn(.{}, Writer.run, .{ &latch, apply, pool, seed });
+        defer {
+            latch.stop.store(true, .release);
+            thread.join();
+        }
+        while (!latch.ready.load(.acquire)) std.atomic.spinLoopHint();
+        var seen: u8 = 0;
+        var iters: usize = 0;
+        while (iters < 2_000_000 and
+            (iters < 20_000 or (seen & need_mask) != need_mask or latch.count.load(.acquire) < 2)) : (iters += 1)
+        {
+            const bit = step(ctx);
+            if (bit == 0) return error.TornSnapshot;
+            seen |= bit;
+            if (iters % 4096 == 0) std.Thread.yield() catch {};
+        }
+        try std.testing.expect(latch.count.load(.acquire) >= 2 and (seen & need_mask) == need_mask);
+    }
+
+    pub fn verifyTrace(
+        pool: []const Theme,
+        apply: *const fn (Theme) void,
+        comptime read_fn: anytype,
+        writes: usize,
+        pub_event: []const u8,
+        read_event: []const u8,
+    ) !void {
+        const alloc = std.testing.allocator;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try io.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(root);
+        const path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+        defer alloc.free(path);
+        resetTrace();
+        defer resetTrace();
+        try debug_trace.configureForTestWithScopes(alloc, path, "theme");
+
+        const Reader = struct {
+            fn run(l: *Latch) void {
+                l.ready.store(true, .release);
+                while (!l.stop.load(.acquire)) {
+                    _ = read_fn();
+                    _ = l.count.fetchAdd(1, .release);
+                    std.Thread.yield() catch {};
+                }
+            }
+        };
+        var latch: Latch = .{};
+        var joined = false;
+        const thread = try std.Thread.spawn(.{}, Reader.run, .{&latch});
+        defer if (!joined) {
+            latch.stop.store(true, .release);
+            thread.join();
+        };
+        while (!latch.ready.load(.acquire)) std.atomic.spinLoopHint();
+        for (0..writes) |i| {
+            apply(pool[i % pool.len]);
+            if (i % @max(1, writes / 4) == 0) {
+                const before = latch.count.load(.acquire);
+                while (latch.count.load(.acquire) == before) std.Thread.yield() catch {};
+            }
+        }
+        latch.stop.store(true, .release);
+        thread.join();
+        joined = true;
+        resetTrace();
+
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io.getIo(), path, alloc, .limited(64 * 1024));
+        defer alloc.free(bytes);
+        var pub_count: usize = 0;
+        var first_pub: u32 = 0;
+        var last_pub: u32 = 0;
+        var min_read: u32 = std.math.maxInt(u32);
+        var max_read: u32 = 0;
+        var seen: std.AutoHashMap(u32, void) = .init(alloc);
+        defer seen.deinit();
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        while (lines.next()) |line| {
+            if (std.mem.find(u8, line, "sync=none") != null) return error.UnsyncedTrace;
+            const is_pub = std.mem.find(u8, line, pub_event) != null;
+            if (!is_pub and std.mem.find(u8, line, read_event) == null) continue;
+            try std.testing.expect(std.mem.find(u8, line, " v=1 ") != null);
+            try std.testing.expect(std.mem.find(u8, line, " sync=mutex ") != null);
+            const gen_pos = (std.mem.find(u8, line, " gen=") orelse return error.MissingGen) + 5;
+            const gen = try std.fmt.parseInt(u32, std.mem.sliceTo(line[gen_pos..], ' '), 10);
+            if (is_pub) {
+                try std.testing.expect(pub_count == 0 or gen == last_pub +% 1);
+                if (pub_count == 0) first_pub = gen;
+                last_pub = gen;
+                pub_count += 1;
+            } else {
+                try std.testing.expect(try seen.fetchPut(gen, {}) == null);
+                min_read = @min(min_read, gen);
+                max_read = @max(max_read, gen);
+            }
+        }
+        try std.testing.expectEqual(writes, pub_count);
+        try std.testing.expect(seen.count() >= 2 and first_pub > 0);
+        try std.testing.expect(min_read +| 1 >= first_pub and max_read <= last_pub);
+    }
+} else struct {};
+
+test "concurrent seeded theme pool stays coherent and traces sync" {
+    var applied: AppliedThemes = .{};
+    defer applied.deinit();
+    const saved = current();
+    defer activate(saved);
+    TestSync.resetTrace();
+    defer TestSync.resetTrace();
+
+    var pool: [8]Theme = undefined;
+    for (0..pool.len) |i| {
+        const base = TestSync.makeTheme(Theme, i, 0);
+        pool[i] = if (i < 4) base else try applied.keep(std.testing.allocator, base);
+    }
+    const step = struct {
+        fn run(ps: *const [8]Theme) u8 {
+            const snap = current();
+            for (ps, 0..) |candidate, idx| {
+                if (std.meta.eql(snap, candidate) and deepEql(Theme, snap, candidate)) {
+                    return if (idx < 4) 1 else 2;
+                }
+            }
+            return 0;
+        }
+    }.run;
+    try TestSync.runFlips(&pool, &activate, 0x5f3759df, &pool, 0b11, step);
+    try TestSync.verifyTrace(&pool, &activate, current, 24, "event=theme.activate ", "event=theme.snapshot.read ");
+}

@@ -1393,3 +1393,75 @@ test "buildSessionStatusLine cuts at the Ultrafast marker without leaving its co
         try std.testing.expect(grid.current_style.fg.eql(case.fg));
     }
 }
+
+test "concurrent applyTheme keeps theme, styles, and status line coherent" {
+    const TS = shared_theme.TestSync;
+    const saved_theme = shared_theme.current();
+    const saved_source = shared_theme.currentSource();
+    const saved_bg = activeTerminalBackground();
+    const saved_tc = truecolorIsEnabled();
+    defer {
+        shared_theme.restoreSource(saved_source);
+        setTruecolorSupport(saved_tc);
+        applyTheme(saved_theme, saved_bg);
+        TS.resetTrace();
+    }
+    TS.resetTrace();
+
+    var pair = [2]shared_theme.Theme{ TS.makeTheme(shared_theme.Theme, 0, 0), TS.makeTheme(shared_theme.Theme, 1, 0) };
+    pair[0].statusline_style = "\x1b[31m";
+    pair[1].statusline_style = "\x1b[38;2;200;100;50;48;2;10;20;30;1;3;000m";
+    shared_theme.setSource("probe", .none);
+    setTruecolorSupport(false);
+
+    const items: StatuslineItems = .{ .ultrafast_indicator_active = true, .session_title = "x" };
+    var narrow_bufs: [2][36]u8 = undefined;
+    var wide_bufs: [2][128]u8 = undefined;
+    var want_styles: [2]ActiveStyles = undefined;
+    var want_lines: [2][2][]const u8 = undefined;
+    for (pair, 0..) |theme, i| {
+        applyTheme(theme, null);
+        want_styles[i] = currentStyles();
+        want_lines[i] = .{
+            buildSessionStatusLine("m", .auto, false, items, 6, &narrow_bufs[i]),
+            buildSessionStatusLine("m", .auto, false, items, 6, &wide_bufs[i]),
+        };
+    }
+    try std.testing.expect(!std.meta.eql(want_styles[0], want_styles[1]));
+    try std.testing.expect(want_lines[0][0].len == 27 and want_lines[1][1].len == 62);
+    try std.testing.expectEqualStrings("m \xc2\xb7 x", want_lines[1][0]);
+
+    const Hooks = struct {
+        fn apply(t: shared_theme.Theme) void {
+            applyTheme(t, null);
+        }
+        fn pairBit(comptime T: type, value: T, opts: [2]T) u8 {
+            return if (std.meta.eql(value, opts[0])) 1 else if (std.meta.eql(value, opts[1])) 2 else 0;
+        }
+        fn step(ctx: anytype) u8 {
+            const t_bit = pairBit(shared_theme.Theme, shared_theme.current(), ctx.pair);
+            const s_bit = pairBit(ActiveStyles, currentStyles(), ctx.styles);
+            if (t_bit == 0 or s_bit == 0) return 0;
+            var narrow: [36]u8 = undefined;
+            var wide: [128]u8 = undefined;
+            for ([2][]u8{ &narrow, &wide }, 0..) |buf, i| {
+                const line = buildSessionStatusLine("m", .auto, false, ctx.items, 6, buf);
+                const in_buf = @intFromPtr(line.ptr) >= @intFromPtr(buf.ptr) and
+                    @intFromPtr(line.ptr) + line.len <= @intFromPtr(buf.ptr) + buf.len;
+                const ok = std.mem.eql(u8, line, ctx.lines[0][i]) or std.mem.eql(u8, line, ctx.lines[1][i]);
+                if (!in_buf or !ok) return 0;
+            }
+            return t_bit | (s_bit << 2);
+        }
+    };
+    const ctx = .{ .pair = pair, .styles = want_styles, .items = items, .lines = want_lines };
+    try TS.runFlips(&pair, &Hooks.apply, null, ctx, 0b1111, Hooks.step);
+    try TS.verifyTrace(
+        &pair,
+        &Hooks.apply,
+        currentStyles,
+        16,
+        "event=theme.styles.publish ",
+        "event=theme.styles.read ",
+    );
+}

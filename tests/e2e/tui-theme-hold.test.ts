@@ -8,7 +8,13 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
 import { PtySession } from "./pty-session";
-import { FAKE_GATEWAY_MODEL, startFakeGateway } from "./tmux-helpers";
+import {
+  FAKE_GATEWAY_MODEL,
+  type FakeGatewayResponse,
+  fakeGatewayToolCall,
+  heldFakeGatewayFinalText,
+  startFakeGateway,
+} from "./tmux-helpers";
 
 const OSC11_QUERY = "\x1b]11;?\x1b\\";
 const DA1_QUERY = "\x1b[c";
@@ -17,7 +23,9 @@ const CPR_QUERY = "\x1b[6n";
 /// Every query the terminal answers.
 const QUERIES = [OSC11_QUERY, DA1_QUERY, SCHEME_QUERY, CPR_QUERY];
 const LIGHT_REPLY = "\x1b]11;rgb:ffff/ffff/ffff\x1b\\";
+const DARK_REPLY = "\x1b]11;rgb:0000/0000/0000\x1b\\";
 const LIGHT_REPORT = "\x1b[?997;2n";
+const DARK_REPORT = "\x1b[?997;1n";
 const DA1_REPLY = "\x1b[?1;2c";
 
 /// Every byte sequence that reads the terminal's mode or sets its colors.
@@ -72,6 +80,7 @@ class LightTerminal {
   reportFirstFrom: number | null = null;
   private reportedFirst = false;
   pasting = false;
+  dark = false;
   private pastedAt = 0;
   /// The queries it took, also the color-scheme requests it leaves
   /// unanswered, and the output it last read them from.
@@ -102,13 +111,16 @@ class LightTerminal {
     for (const { at, query } of queries) {
       next = Math.max(next, at + query.length);
       this.taken += 1;
+      const report = this.dark ? DARK_REPORT : LIGHT_REPORT;
+      const reply = this.dark ? DARK_REPLY : LIGHT_REPLY;
       if (query === OSC11_QUERY) {
         const first = this.reportFirstFrom !== null && at >= this.reportFirstFrom && !this.reportedFirst;
         if (first) this.reportedFirst = true;
-        this.pty.write((first ? LIGHT_REPORT : "") + LIGHT_REPLY);
-      } else if (query === DA1_QUERY) this.pty.write(DA1_REPLY);
-      else if (query === SCHEME_QUERY) {
-        if (this.reportFirstFrom === null) this.pty.write(LIGHT_REPORT);
+        this.pty.write((first ? report : "") + reply);
+      } else if (query === DA1_QUERY) {
+        this.pty.write(DA1_REPLY);
+      } else if (query === SCHEME_QUERY) {
+        if (this.reportFirstFrom === null) this.pty.write(report);
       }
       else {
         // The cursor is where the column move before the query put it.
@@ -178,15 +190,23 @@ async function untilQuiet(run: Run, quietMs: number): Promise<boolean> {
   );
 }
 
-async function launchPinned(): Promise<Run> {
+type LaunchOpts = {
+  theme?: string;
+  responses?: FakeGatewayResponse[];
+  dark?: boolean;
+  setup?: (home: string) => void;
+  env?: Record<string, string>;
+};
+
+async function launchPinned(opts: LaunchOpts = {}): Promise<Run> {
   const home = createIsolatedTestHome();
   mkdirSync(join(home, ".fx"), { recursive: true });
-  writeSettings(home, "off");
+  writeSettings(home, opts.theme ?? "off");
+  opts.setup?.(home);
   const ptyDir = join(home, "pty");
   mkdirSync(ptyDir, { recursive: true });
   const tracePath = join(home, "trace.log");
-  // No test here sends a prompt; the gateway keeps fx off the network.
-  const gateway = startFakeGateway([]);
+  const gateway = startFakeGateway(opts.responses ?? []);
   const pty = await PtySession.launch({
     bin: FX_BIN,
     cwd: home,
@@ -207,9 +227,12 @@ async function launchPinned(): Promise<Run> {
       FX_TRACE: "1",
       FX_TRACE_LOG: tracePath,
       FX_TRACE_SCOPES: "theme,input",
+      ...opts.env,
     },
   });
-  const run = { pty, terminal: new LightTerminal(pty), home, tracePath, gateway };
+  const terminal = new LightTerminal(pty);
+  terminal.dark = opts.dark ?? false;
+  const run = { pty, terminal, home, tracePath, gateway };
   runs.push(run);
   expect(await until(run, () => pty.output().includes("Run /help for commands"), 15_000)).toBe(true);
   expect(await untilQuiet(run, 300)).toBe(true);
@@ -257,5 +280,150 @@ describe("a switch out of a pinned theme while a paste can hold fx's input", () 
     expect({ osc11_query: count(after, "osc11_query"), da1: count(after, "da1") }).toEqual({ osc11_query: 1, da1: 1 });
     expectEachQueryTakenOnce(run);
     expect(run.pty.stderr()).toBe("");
+  }, 40_000);
+});
+
+type HeldReply = ReturnType<typeof heldFakeGatewayFinalText>;
+
+async function runPairedThemeTurn(
+  tokens: string[],
+  drive: (run: Run, held: HeldReply, flip: (dark: boolean) => Promise<void>) => Promise<void>,
+): Promise<void> {
+  const held = heldFakeGatewayFinalText();
+  const rich = { fg: "#123", bg: "#def", bold: true, italic: true };
+  const mkTheme = (type: string, slot: unknown, add: string, rem: string) =>
+    JSON.stringify({
+      type,
+      colors: {
+        statusline: slot,
+        inline_code: slot,
+        task_completed: slot,
+        diff_added_marker: add,
+        diff_removed_marker: rem,
+      },
+    });
+  let run: Run | undefined;
+  try {
+    run = await launchPinned({
+      theme: "pair-dark",
+      dark: true,
+      env: { FX_PERMISSION_MODE: "yolo" },
+      setup: (home) => {
+        const dir = join(home, ".fx", "themes");
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(home, "note.txt"), "DIFF_OLD_1\n");
+        writeFileSync(join(dir, "pair-dark.json"), mkTheme("dark", "#eee", "#0a0", "#a00"));
+        writeFileSync(join(dir, "pair-light.json"), mkTheme("light", rich, "#060", "#600"));
+      },
+      responses: [
+        fakeGatewayToolCall("call-edit-1", "write_file", { path: "note.txt", content: "DIFF_NEW_1\n" }),
+        held.response,
+      ],
+    });
+    const active = run;
+    const flip = async (dark: boolean) => {
+      const offset = trace(active).length;
+      active.terminal.dark = dark;
+      active.pty.write(dark ? DARK_REPORT : LIGHT_REPORT);
+      const settled = `theme_update_settled light=${!dark}`;
+      expect(await until(active, () => trace(active).slice(offset).includes(settled), 6_000)).toBe(true);
+    };
+    active.pty.write("go\r");
+    const wroteFile = () => readFileSync(join(active.home, "note.txt"), "utf8") === "DIFF_NEW_1\n";
+    expect(await until(active, wroteFile, 10_000)).toBe(true);
+    await drive(active, held, flip);
+    expect(await untilQuiet(active, 300)).toBe(true);
+    active.pty.write("/exit\r");
+    expect((await active.pty.waitForExit(10_000))?.code).toBe(0);
+    expect(active.pty.stderr()).toBe("");
+
+    const raw = active.pty.output();
+    const plain = raw.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
+    const log = trace(active);
+    for (const token of tokens) expect(plain).toContain(token);
+    for (const line of log.split("\n")) {
+      expect(line).not.toContain("sync=none");
+      if (/event=theme\.(activate|snapshot\.read|styles\.publish|styles\.read)\b/.test(line)) {
+        expect(line).toContain(" v=1 ");
+        expect(line).toContain(" sync=mutex ");
+      }
+    }
+    const required = [
+      /event=theme\.activate\b[^\n]*light=true/,
+      /event=theme\.activate\b[^\n]*light=false/,
+      /event=theme\.styles\.publish\b/,
+      /event=theme\.styles\.read\b/,
+    ];
+    for (const pattern of required) expect(log).toMatch(pattern);
+    const readGens = new Set(
+      [...log.matchAll(/event=theme\.snapshot\.read\b[^\n]*\bgen=(\d+)/g)].map((m) => m[1]),
+    );
+    expect(readGens.size).toBeGreaterThanOrEqual(2);
+    expect(raw).not.toMatch(/\x1b\[[0-9;?]*\x1b/);
+    expect(log).not.toMatch(/theme_transcript_retint_failed|applied_themes_left/);
+    expectEachQueryTakenOnce(active);
+  } catch (err) {
+    if (run) console.error("tracePath:", run.tracePath);
+    throw err;
+  } finally {
+    held.dispose();
+  }
+}
+
+describe("live theme flips during streaming", () => {
+  test("streams markdown and diff cleanly across live theme flips", async () => {
+    const tokens = [
+      "CHUNK1_START", "alpha", "done_item", "CHUNK2_MID", "link_code",
+      "Wrote note.txt +1/-1", "-FENCE_OLD_2", "+FENCE_NEW_2", "CHUNK3_END",
+    ];
+    await runPairedThemeTurn(tokens, async (run, held, flip) => {
+      held.send("CHUNK1_START `alpha` \n- [x] done_item\n");
+      expect(await until(run, () => run.pty.output().includes("CHUNK1_START"), 6_000)).toBe(true);
+      await flip(false);
+      expect(trace(run)).toContain("theme_variant_swapped from=pair-dark to=pair-light");
+      held.send("CHUNK2_MID [`link_code`](https://example.com)\n```diff\n-FENCE_OLD_2\n+FENCE_NEW_2\n```\n");
+      expect(await until(run, () => run.pty.output().includes("CHUNK2_MID"), 6_000)).toBe(true);
+      for (const dark of [true, false, true]) await flip(dark);
+      held.release("CHUNK3_END\n");
+      expect(await until(run, () => run.pty.output().includes("CHUNK3_END"), 6_000)).toBe(true);
+    });
+  }, 40_000);
+
+  test("fuzzes seeded chunk splits and live theme flip order cleanly", async () => {
+    const body = "FZ_HEAD `code_tok` **bold_tok**\n- [x] task_tok\n" +
+      "[`link_tok`](https://example.com)\n```diff\n-FZ_OLD\n+FZ_NEW\n```\n";
+    const tokens = [
+      "FZ_HEAD", "code_tok", "bold_tok", "task_tok", "link_tok",
+      "Wrote note.txt +1/-1", "-FZ_OLD", "+FZ_NEW", "FZ_TAIL",
+    ];
+    let seed = 0x5f3759df;
+    const next = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed;
+    };
+    const chunks: string[] = [];
+    for (let pos = 0; pos < body.length; ) {
+      const len = (next() % 11) + 1;
+      chunks.push(body.slice(pos, pos + len));
+      pos += len;
+    }
+    await runPairedThemeTurn(tokens, async (run, held, flip) => {
+      let flips = 0;
+      let idx = 0;
+      while (idx < chunks.length) {
+        if (flips < 6 && (next() % 4) === 0) {
+          await flip(!run.terminal.dark);
+          flips += 1;
+        } else {
+          held.send(chunks[idx++]);
+        }
+      }
+      while (flips < 2) {
+        await flip(!run.terminal.dark);
+        flips += 1;
+      }
+      held.release("FZ_TAIL\n");
+      expect(await until(run, () => run.pty.output().includes("FZ_TAIL"), 6_000)).toBe(true);
+    });
   }, 40_000);
 });
