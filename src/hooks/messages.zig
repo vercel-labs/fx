@@ -45,8 +45,8 @@ pub fn writeCause(writer: *Writer, cause: answer.Cause) Writer.Error!void {
 }
 
 /// C10: a project hook whose id the own file already uses.
-pub fn writeDuplicateAcross(writer: *Writer, file_name: []const u8, id: []const u8, own_file: []const u8) Writer.Error!void {
-    try writer.print("{s}: the id \"{s}\" is already in {s}. This hook does not run.", .{ file_name, id, own_file });
+pub fn writeDuplicateAcross(writer: *Writer, file_name: []const u8, id: []const u8, other_file: []const u8) Writer.Error!void {
+    try writer.print("{s}: the id \"{s}\" is already in {s}. This hook does not run.", .{ file_name, id, other_file });
 }
 
 /// D09: the trust file cannot be read, with the reason words.
@@ -244,7 +244,7 @@ fn writeStderrLine(writer: *Writer, text: []const u8) Writer.Error!void {
 
 fn writeGrouped(writer: *Writer, value: usize) Writer.Error!void {
     var buffer: [32]u8 = undefined;
-    const text = std.fmt.bufPrint(&buffer, "{d}", .{value}) catch unreachable;
+    const text = std.mem.print(&buffer, "{d}", .{value}) catch unreachable;
     for (text, 0..) |digit, index| {
         if (index > 0 and (text.len - index) % 3 == 0) try writer.writeByte(',');
         try writer.writeByte(digit);

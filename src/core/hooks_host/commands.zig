@@ -32,7 +32,7 @@ pub fn Outcome(comptime T: type) type {
 }
 
 fn fail(arena: Allocator, code: []const u8, comptime fmt: []const u8, args: anytype) Allocator.Error!Failure {
-    return .{ .code = code, .message = try std.fmt.allocPrint(arena, fmt, args) };
+    return .{ .code = code, .message = try arena.print(fmt, args) };
 }
 
 pub const State = trust.State;
@@ -112,7 +112,7 @@ fn listResolved(arena: Allocator, home: []const u8, workspace_root: []const u8) 
     try appendFileProblems(arena, &problems, snapshot.own, loader.ownDisplay());
     try appendFileProblems(arena, &problems, snapshot.project, project_display);
     for (snapshot.duplicates) |duplicate| {
-        try problems.append(arena, .{ .file = duplicate.file_display, .message = try loader.duplicateText(arena, duplicate.file_display, duplicate.id) });
+        try problems.append(arena, .{ .file = duplicate.file_display, .message = try loader.duplicateText(arena, duplicate) });
     }
     if (snapshot.trust_failed) |failure| {
         const text = try loader.written(arena, hooks_lib.messages.writeTrustRefused, .{ loader.trustDisplay(), loader.trustFailureReason(failure) });
@@ -195,7 +195,7 @@ pub fn reviewTrust(alloc: Allocator, home: []const u8, workspace_root: []const u
     try appendFileProblems(arena, &problems, snapshot.own, loader.ownDisplay());
     try appendFileProblems(arena, &problems, snapshot.project, project_display);
     for (snapshot.duplicates) |duplicate| {
-        try problems.append(arena, .{ .file = duplicate.file_display, .message = try loader.duplicateText(arena, duplicate.file_display, duplicate.id) });
+        try problems.append(arena, .{ .file = duplicate.file_display, .message = try loader.duplicateText(arena, duplicate) });
     }
     if (snapshot.trust_failed) |failure| {
         const text = try loader.written(arena, hooks_lib.messages.writeTrustRefused, .{ loader.trustDisplay(), loader.trustFailureReason(failure) });
@@ -405,7 +405,7 @@ fn writeTempAndVerify(arena: Allocator, path: []const u8, display: []const u8, e
         else => return try fail(arena, "HookFileWrite", "could not write {s}: {f}", .{ display, error_words.of(err) }),
     }
     const permissions = existing_permissions orelse std.Io.File.Permissions.fromMode(0o600);
-    const temp_path = try std.fmt.allocPrint(arena, "{s}.tmp", .{path});
+    const temp_path = try arena.print("{s}.tmp", .{path});
     std.Io.Dir.deleteFileAbsolute(io, temp_path) catch {};
     var cleanup = true;
     defer if (cleanup) std.Io.Dir.deleteFileAbsolute(io, temp_path) catch {};
@@ -457,7 +457,7 @@ fn restoreHookFile(arena: Allocator, path: []const u8, expected_text: []const u8
 }
 
 fn commandForSave(arena: Allocator, command: []const u8, workspace_root: []const u8, project: bool) Allocator.Error![]const u8 {
-    if (std.mem.indexOfScalar(u8, command, '/') == null) return command;
+    if (std.mem.findScalar(u8, command, '/') == null) return command;
     const absolute = if (std.Io.Dir.path.isAbsolute(command))
         try std.Io.Dir.path.resolve(arena, &.{command})
     else
@@ -719,7 +719,7 @@ fn mcpFailureMessage(arena: Allocator, home: []const u8, failure: config_runtime
         .lock => profile_paths.settingsLockPath(arena, home) catch return error.OutOfMemory,
         .file => profile_paths.settingsPath(arena, home) catch return error.OutOfMemory,
     };
-    return std.fmt.allocPrint(arena, "{s} the servers in {s}: could not save the settings at {s}: {f}", .{ taking, project_mcp_file, settings, error_words.of(failure.err) });
+    return arena.print("{s} the servers in {s}: could not save the settings at {s}: {f}", .{ taking, project_mcp_file, settings, error_words.of(failure.err) });
 }
 
 pub fn trustAll(arena: Allocator, home: []const u8, workspace_root: []const u8) Allocator.Error!Outcome(Trusted) {
@@ -1332,7 +1332,7 @@ test "commands.trustAll keeps a damaged trust file as a copy and trusts the list
     const arena = arena_state.allocator();
     const outcome = try trustAll(arena, fixture.home, fixture.workspace);
     try std.testing.expect(outcome == .ok);
-    const backup = try std.fmt.allocPrint(alloc, "{s}.damaged", .{trust_file});
+    const backup = try alloc.print("{s}.damaged", .{trust_file});
     defer alloc.free(backup);
     try std.Io.Dir.cwd().access(io_mod.getIo(), backup, .{});
     const listed = try list(arena, fixture.home, fixture.workspace);

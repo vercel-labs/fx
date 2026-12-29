@@ -114,7 +114,8 @@ pub const Entry = struct {
     trust_state: trust.State,
 };
 
-pub const Duplicate = struct { id: []const u8, file_display: []const u8 };
+/// A hook that does not run because the file `other_display` has its id.
+pub const Duplicate = struct { id: []const u8, file_display: []const u8, other_display: []const u8 };
 pub const Gone = struct { id: []const u8, file_display: []const u8 };
 
 pub const Snapshot = struct {
@@ -254,20 +255,25 @@ pub fn load(
     var seen = std.StringHashMap(void).init(arena);
     if (snapshot.own.state == .ok) {
         for (snapshot.own.hooks) |hook| {
+            const own_state = stateOf(view, workspace_root, snapshot.own.path, .own, hook);
+            if (own_state == .new and approvedInProject(view, workspace_root, &snapshot.project, hook.id)) {
+                try duplicates.append(arena, .{ .id = hook.id, .file_display = ownDisplay(), .other_display = project_display });
+                continue;
+            }
             try seen.put(hook.id, {});
             try entries.append(arena, .{
                 .hook = hook,
                 .file_path = snapshot.own.path,
                 .file_display = ownDisplay(),
                 .source = .own,
-                .trust_state = stateOf(view, workspace_root, snapshot.own.path, .own, hook),
+                .trust_state = own_state,
             });
         }
     }
     if (snapshot.project.state == .ok) {
         for (snapshot.project.hooks) |hook| {
             if (seen.contains(hook.id)) {
-                try duplicates.append(arena, .{ .id = hook.id, .file_display = project_display });
+                try duplicates.append(arena, .{ .id = hook.id, .file_display = project_display, .other_display = ownDisplay() });
                 continue;
             }
             try seen.put(hook.id, {});
@@ -308,6 +314,20 @@ pub fn load(
     }
     snapshot.gone = try gone.toOwnedSlice(arena);
     return snapshot;
+}
+
+/// Whether the person approved a hook of the project file with this id. A new hook in the own file never takes
+/// its place: a new hook does not run, so nothing would guard the action.
+fn approvedInProject(view: trust.View, workspace_root: []const u8, project: *const File, id: []const u8) bool {
+    if (project.state != .ok) return false;
+    for (project.hooks) |hook| {
+        if (!std.mem.eql(u8, hook.id, id)) continue;
+        return switch (stateOf(view, workspace_root, project.path, .project, hook)) {
+            .trusted, .changed => true,
+            .new, .disabled => false,
+        };
+    }
+    return false;
 }
 
 fn stateOf(
@@ -471,8 +491,8 @@ pub fn problemText(arena: Allocator, file_name: []const u8, problem: hooks_lib.P
     return writtenSafe(arena, hooks_lib.messages.writeProblem, .{ file_name, problem });
 }
 
-pub fn duplicateText(arena: Allocator, file_name: []const u8, id: []const u8) Allocator.Error![]const u8 {
-    return writtenSafe(arena, hooks_lib.messages.writeDuplicateAcross, .{ file_name, id, ownDisplay() });
+pub fn duplicateText(arena: Allocator, duplicate: Duplicate) Allocator.Error![]const u8 {
+    return writtenSafe(arena, hooks_lib.messages.writeDuplicateAcross, .{ duplicate.file_display, duplicate.id, duplicate.other_display });
 }
 
 pub fn oldFormatText(arena: Allocator, file_name: []const u8, old: hooks_lib.OldFormat) Allocator.Error![]const u8 {
@@ -554,7 +574,7 @@ pub fn report(arena: Allocator, snapshot: *const Snapshot, place: hooks_lib.Plac
         }
     }
     for (snapshot.duplicates) |duplicate| {
-        try messages.append(arena, try duplicateText(arena, duplicate.file_display, duplicate.id));
+        try messages.append(arena, try duplicateText(arena, duplicate));
     }
 
     var own_new: std.ArrayList([]const u8) = .empty;
@@ -578,7 +598,7 @@ pub fn report(arena: Allocator, snapshot: *const Snapshot, place: hooks_lib.Plac
         const suffix = if (place == .terminal)
             ". Run /trust."
         else
-            try std.fmt.allocPrint(arena, ": run fx hook trust in {s}.", .{snapshot.workspace_root});
+            try arena.print(": run fx hook trust in {s}.", .{snapshot.workspace_root});
         var raw: Writer.Allocating = .init(arena);
         defer raw.deinit();
         hooks_lib.messages.writeNewProjectHooks(&raw.writer, project_new, project_display, suffix) catch return error.OutOfMemory;
