@@ -26,7 +26,10 @@ class NamedModule:
         return path.startswith(self.folder + "/")
 
 
-NAMED_MODULES = (NamedModule("protocol", "src/protocol", "src/protocol/protocol.zig"),)
+NAMED_MODULES = (
+    NamedModule("protocol", "src/protocol", "src/protocol/protocol.zig"),
+    NamedModule("libfx_hooks", "src/hooks", "src/hooks/hooks.zig"),
+)
 
 
 def present(exists: Callable[[str], bool]) -> tuple[NamedModule, ...]:

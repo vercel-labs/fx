@@ -93,7 +93,8 @@ const fmt_rt = @import("../shared/fmt_rt.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const display_width = @import("../shared/display_width.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
-const hooks_host = @import("../hooks_host/hooks_host.zig");
+const host_hooks = @import("../hooks_host/hooks.zig");
+const folder_trust = @import("../folder_trust/folder_trust.zig");
 const hook_verbs = @import("hook_verbs.zig");
 const tool_set_contract = @import("../tooling/tool_set.zig");
 const workspace_commands = @import("../workspace/workspace_commands.zig");
@@ -4538,7 +4539,7 @@ fn localMcpView(
 /// trust change, read nothing. A settings file that does not parse is ignored with its diagnostic, as
 /// `fx status` ignores it: hooks stay off and the verb still runs.
 fn runTopLevelHook(alloc: Allocator, rest: []const [:0]const u8, deps: RunDeps) !RunResult {
-    const agent_is_fx = hooks_host.trust.refusedForAgent(io_mod.getenv("AI_AGENT"));
+    const agent_is_fx = folder_trust.refusedForAgent(io_mod.getenv("AI_AGENT"));
     if (!hook_verbs.needsSettings(rest, agent_is_fx)) {
         return printHookRun(alloc, deps, rest, false, "", agent_is_fx);
     }
@@ -4574,8 +4575,8 @@ fn printHookRun(
     // A signal ends the hook group too (RULES D7). Only this command-line path installs the handlers: the TUI runs the same
     // verbs on its job thread, and a handler there would replace the TUI's own signal closer (RULES P2).
     const code = blk: {
-        hooks_host.installExitSignals(&hooks_host.surface_exit_signals);
-        defer hooks_host.restoreExitSignals(&hooks_host.surface_exit_signals);
+        host_hooks.installExitSignals(&host_hooks.surface_exit_signals);
+        defer host_hooks.restoreExitSignals(&host_hooks.surface_exit_signals);
         break :blk hook_verbs.run(.{
             .gpa = alloc,
             .out = &stdout_text.writer,
@@ -4728,7 +4729,7 @@ fn runMcpVerbs(alloc: Allocator, rest: []const [:0]const u8, cfg: Config, deps: 
         .home = home,
         .workspace_root = workspace_root,
         .hosts = .{ .context = &hosts, .get = CliMcpHosts.get, .release = CliMcpHosts.release, .changed = CliMcpHosts.changed },
-        .agent_is_fx = hooks_host.trust.refusedForAgent(io_mod.getenv("AI_AGENT")),
+        .agent_is_fx = folder_trust.refusedForAgent(io_mod.getenv("AI_AGENT")),
         .cancel = &hangup_watch.cancel,
         .kept_sign_outs = .{
             .transport = kept_transport.provider(),
@@ -6724,7 +6725,7 @@ const workspace_write_message = "preferences apply to every workspace, so set an
 /// `fx theme set`, and names it in each message.
 fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options, comptime command: []const u8) !RunResult {
     const message_line = "fx " ++ command ++ ": {s}\n";
-    const agent_is_fx = hooks_host.trust.refusedForAgent(io_mod.getenv("AI_AGENT"));
+    const agent_is_fx = folder_trust.refusedForAgent(io_mod.getenv("AI_AGENT"));
     var problem: cli_config.WriteProblem = .none;
     const planned = cli_config.change(opts, agent_is_fx, &problem) catch |err| {
         const message = try cli_config.formatWriteProblem(alloc, opts.key.?, opts.value, problem, "fx " ++ command);

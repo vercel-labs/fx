@@ -967,12 +967,14 @@ pub const WorkerEvent = union(enum) {
     /// A turn gave its prompt back to the composer: its session already left
     /// the turn out, so the prompt is the person's alone. Owned by the event;
     /// the consumer frees it.
-    prompt_given_back: GivenBackPrompt,
+    prompt_given_back: *const GivenBackPrompt,
 };
 
 /// A prompt a turn gave back to the composer (`AgentRuntimeDeps.give_back_prompt`).
 pub const GivenBackPrompt = struct {
     text: []u8,
+    /// The turn that gave the prompt back, so its saved draft snapshot is found by ID.
+    turn_id: ?u64 = null,
     /// The unsent input the session log keeps the prompt as, until the draft
     /// file holds it; null when the session keeps no log.
     input_id: ?u64 = null,
@@ -3078,8 +3080,8 @@ pub const WorkerRuntime = struct {
         };
     }
 
-    /// Records a prompt the person typed that waits before this worker, such as one the submit gate holds while a
-    /// hook check runs, through the same writer as the worker's own admission, so a crash during the wait keeps
+    /// Records a prompt the person typed that waits before this worker, through the same writer as the worker's
+    /// own admission, so a crash during the wait keeps
     /// it (RULES H1). The caller keeps the id with the prompt, hands it on in `QueuedPrompt.input_id` so the prompt
     /// gets no second record, and withdraws it if the prompt leaves first (`withdrawAcceptedInput`).
     pub fn acceptUserInput(self: *WorkerRuntime, turn_id: u64, text: []const u8, images: []const types.ImageAttachment) ?u64 {
@@ -5014,7 +5016,7 @@ pub const WorkerRuntime = struct {
     }
 
     /// Generation of the active unconsumed root/instance missing-model wait for
-    /// the current turn, or 0 when nothing waits. Captured before deferred hooks
+    /// the current turn, or 0 when nothing waits. Captured before later waits
     /// so a late completion cannot resume a different wait.
     pub fn activeMissingModelWaitGeneration(self: *WorkerRuntime) u64 {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
@@ -8649,7 +8651,7 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         .finish_prompt => |finished| .{ .finish_prompt = try boxOrFree(alloc, try types.dupeFinishedPrompt(alloc, finished.*), types.freeFinishedPrompt) },
         .session_grant => |grant| .{ .session_grant = try types.dupePermissionGrant(alloc, grant) },
         .error_text => |notice| .{ .error_text = try boxOrFree(alloc, try types.dupeSemanticNotice(alloc, notice.*), types.freeSemanticNotice) },
-        .prompt_given_back => |given| .{ .prompt_given_back = try dupeGivenBackPrompt(alloc, given) },
+        .prompt_given_back => |given| .{ .prompt_given_back = try boxOrFree(alloc, try dupeGivenBackPrompt(alloc, given.*), freeGivenBackPrompt) },
     };
 }
 
@@ -8679,10 +8681,16 @@ fn dupeGivenBackPrompt(alloc: std.mem.Allocator, given: GivenBackPrompt) !GivenB
     errdefer alloc.free(text);
     return .{
         .text = text,
+        .turn_id = given.turn_id,
         .input_id = given.input_id,
         .session_id = if (given.session_id) |id| try alloc.dupe(u8, id) else null,
         .copy = given.copy,
     };
+}
+
+fn freeGivenBackPrompt(alloc: std.mem.Allocator, given: GivenBackPrompt) void {
+    alloc.free(given.text);
+    if (given.session_id) |id| alloc.free(id);
 }
 
 pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
@@ -8721,10 +8729,7 @@ pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
             types.freePermissionGrant(alloc, grant);
         },
         .error_text => |notice| freeBox(alloc, notice, types.freeSemanticNotice),
-        .prompt_given_back => |given| {
-            alloc.free(given.text);
-            if (given.session_id) |id| alloc.free(id);
-        },
+        .prompt_given_back => |given| freeBox(alloc, given, freeGivenBackPrompt),
         .turn_held_block_update => |held| freeBox(alloc, held, freeHeldBlockUpdate),
         else => {},
     }

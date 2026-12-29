@@ -47,11 +47,6 @@
         "src/core/flight_recorder/test_support.zig",
         "src/core/gateway_endpoint/key_file.zig",
         "src/core/github/git_context.zig",
-        "src/core/hooks_host/exit_signals.zig",
-        "src/core/hooks_host/live_groups.zig",
-        "src/core/hooks_host/process.zig",
-        "src/core/hooks_host/runtime.zig",
-        "src/core/hooks_host/test_signal.zig",
         "src/core/hosts/host.zig",
         "src/core/hosts/native.zig",
         "src/core/hosts/native_keychain.zig",
@@ -141,7 +136,10 @@
         "src/ui/terminal/late_answers.zig",
         "src/ui/terminal/terminal.zig",
         "src/ui/terminal/theme_monitor.zig",
-        "src/ui/transcript/io.zig"
+        "src/ui/transcript/io.zig",
+        "src/core/hooks_host/exit_signals.zig",
+        "src/core/shared/testing_signal.zig",
+        "src/core/hooks_host/process.zig"
       ],
       "own": [
         "scripts/binary_size.py",
@@ -340,7 +338,6 @@
         "src/core/flight_recorder/reader_fuzz.zig",
         "src/core/gateway/token_pass_memory.zig",
         "src/core/gateway_endpoint/gateway_endpoint.zig",
-        "src/core/hooks_host/decoder_tests.zig",
         "src/core/images/clipboard_read.zig",
         "src/core/images/image_attachments.zig",
         "src/core/images/image_data.zig",
@@ -1581,61 +1578,23 @@
       },
       "why": "Fuzz target grok_refresh_reply covering src/core/auth/grok_oauth.zig."
     },
-    "fuzz:hook_file_parse": {
+    "fuzz:hook_answer_read": {
       "covers": [
-        "src/core/hooks_host/decoder_tests.zig"
+        "src/hooks/answer.zig",
+        "src/hooks_fuzz.zig"
       ],
       "own": [
-        "tests/fuzz/corpus/hook_file_parse/"
+        "tests/fuzz/corpus/hook_answer_read/"
       ],
       "jobs": [],
       "measure": {
-        "zig-test": "hook_file_parse"
+        "zig-test": "hook_answer_read"
       },
-      "why": "Fuzz target hook_file_parse covering src/core/hooks_host/decoder_tests.zig."
-    },
-    "fuzz:hook_log_line": {
-      "covers": [
-        "src/core/hooks_host/decoder_tests.zig"
-      ],
-      "own": [
-        "tests/fuzz/corpus/hook_log_line/"
-      ],
-      "jobs": [],
-      "measure": {
-        "zig-test": "hook_log_line"
-      },
-      "why": "Fuzz target hook_log_line covering src/core/hooks_host/decoder_tests.zig."
-    },
-    "fuzz:hook_matcher_compile": {
-      "covers": [
-        "src/core/hooks_host/decoder_tests.zig"
-      ],
-      "own": [
-        "tests/fuzz/corpus/hook_matcher_compile/"
-      ],
-      "jobs": [],
-      "measure": {
-        "zig-test": "hook_matcher_compile"
-      },
-      "why": "Fuzz target hook_matcher_compile covering src/core/hooks_host/decoder_tests.zig."
-    },
-    "fuzz:hook_output_read": {
-      "covers": [
-        "src/core/hooks_host/decoder_tests.zig"
-      ],
-      "own": [
-        "tests/fuzz/corpus/hook_output_read/"
-      ],
-      "jobs": [],
-      "measure": {
-        "zig-test": "hook_output_read"
-      },
-      "why": "Fuzz target hook_output_read covering src/core/hooks_host/decoder_tests.zig."
+      "why": "Fuzz target hook_answer_read covering src/hooks/answer.zig."
     },
     "fuzz:hook_trust_load": {
       "covers": [
-        "src/core/hooks_host/decoder_tests.zig"
+        "src/core/folder_trust/decoder_tests.zig"
       ],
       "own": [
         "tests/fuzz/corpus/hook_trust_load/"
@@ -1644,7 +1603,7 @@
       "measure": {
         "zig-test": "hook_trust_load"
       },
-      "why": "Fuzz target hook_trust_load covering src/core/hooks_host/decoder_tests.zig."
+      "why": "Fuzz target hook_trust_load covering src/core/folder_trust/decoder_tests.zig."
     },
     "fuzz:host_record_decode": {
       "covers": [
@@ -4129,6 +4088,20 @@
         "zig-test": "zstd_decompress"
       },
       "why": "Fuzz target zstd_decompress covering src/core/shared/zstd_decompress.zig."
+    },
+    "fuzz:hook_file_parse_v2": {
+      "covers": [
+        "src/hooks/file.zig",
+        "src/hooks_fuzz.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/hook_file_parse_v2/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "hook_file_parse_v2"
+      },
+      "why": "Fuzz target hook_file_parse_v2 covering src/hooks/file.zig."
     }
   }
 }

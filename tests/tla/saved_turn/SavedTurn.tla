@@ -25,9 +25,9 @@
 (*   "T"  steering the user typed                                         *)
 (*   "K"  fx's own prompt: a continuation, the empty-reply nudge, the     *)
 (*        prefill recovery prompt                                          *)
-(*   "H"  a Stop hook's message to continue                               *)
-(*   "S"  fx's turn-start steering: a UserPromptSubmit hook's context and  *)
-(*        PostModelSwitch notes, saved as steering at boundary 0           *)
+(*   "H"  a Stop hook's continuation message                           *)
+(*   "S"  fx's turn-start steering: a UserPromptSubmit hook's context,   *)
+(*        saved as steering at boundary 0                                 *)
 (*   "Q"  a tool's notice to the model, such as Vision's                   *)
 (*   "X"  a user message fx sent with no marker, which the save drops      *)
 (* The steering kinds are T, K, H, Q and S: the save keeps each in the  *)
@@ -47,8 +47,7 @@
 (*                the step's results and feedback are in, which is how fx  *)
 (*                sends it; "inline", right after its own result, which    *)
 (*                ends the step there; "plain", with no marker             *)
-(*   Hook         a Stop hook may continue the turn (no production code    *)
-(*                registers a Stop hook today)                             *)
+(*   Hook         a Stop hook may continue the turn                        *)
 (*   DoubleTrail  a second steering message may follow one the last        *)
 (*                request already carried, with no reply between them      *)
 (*   Bug          "none" is the design: a boundary's notes join before the *)
@@ -56,7 +55,7 @@
 (*                plants one defect; check.sh names the rule that must     *)
 (*                catch it:                                                *)
 (*     append_notes     notes join after that steering, as fx did before   *)
-(*     hook_plain       a Stop hook's message has no marker                *)
+(*     hook_plain       a Stop hook's continuation message has no marker   *)
 (*     steering_first   Restore puts a boundary's steering before its notes *)
 (*     prefix_dropped   Save forgets the assistant message before steering *)
 (*     ctx_joined       the turn-start context joins the prompt, no marker *)
@@ -149,8 +148,9 @@ vars == <<live, sent, pend, ctx, phase, requests, how>>
 
 \* The turn's messages before its first request: the cancel steering the user
 \* typed, if any, then fx's turn-start steering, if any: a UserPromptSubmit
-\* hook's context and PostModelSwitch notes (orchestrator.zig:6857-6860, after
-\* the stale-shell note and the cancel steering). Bug = "ctx_joined" is fx
+\* hook's context (src/core/agent/runtime/hook_events.zig:166;
+\* orchestrator.zig:13383, after the stale-shell note and the cancel steering).
+\* Bug = "ctx_joined" is fx
 \* before H2b: the context joined the prompt with no marker, so the save drops it.
 TurnStartAtom == IF Bug = "ctx_joined" THEN "X" ELSE "S"
 

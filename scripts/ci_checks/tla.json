@@ -152,7 +152,10 @@
         "src/core/shared/terminal_hangup.zig",
         "src/ui/ask_presentation.zig",
         "src/core/cli/",
-        "src/core/app/app_entry_runtime.zig"
+        "src/core/app/app_entry_runtime.zig",
+        "src/core/hooks_host/",
+        "src/hooks/",
+        "src/core/agent/runtime/hook_events.zig"
       ],
       "own": [
         "tests/tla/cli_hangup/",
@@ -274,20 +277,26 @@
     },
     "tla-hooks": {
       "covers": [
+        "src/core/hooks_host/",
         "src/hooks/",
-        "src/core/hooks/",
-        "src/core/hooks_host/"
+        "src/core/folder_trust/",
+        "src/core/agent/runtime/hook_events.zig"
       ],
       "own": [
         "tests/tla/hooks/",
+        "tests/tla/drivers/hooks/",
+        "tests/tla/drivers/lib/",
         "tests/tla/lib/",
         "scripts/download-tla2tools.sh",
-        "scripts/download-verified.sh"
+        "scripts/download-verified.sh",
+        "tests/e2e/hook-harness.ts",
+        "tests/e2e/tmux-helpers.ts",
+        "tests/evals/eval-helpers.ts"
       ],
       "jobs": [
         "tla-hooks"
       ],
-      "why": "User hooks and folder trust model."
+      "why": "User hooks and folder trust models, and their drivers."
     },
     "tla-live-steering": {
       "covers": [

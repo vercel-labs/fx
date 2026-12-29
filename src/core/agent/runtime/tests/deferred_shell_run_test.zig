@@ -6,8 +6,7 @@ const builtin_tools = @import("../../../../builtins/tools.zig");
 const edit_file_impl = @import("../../../../tools/filesystem/edit_file.zig");
 const write_file_impl = @import("../../../../tools/filesystem/write_file.zig");
 const managed_execution = @import("../../../execution/managed_execution.zig");
-const lifecycle_hooks = @import("../../../hooks/hooks.zig");
-const hooks_host = @import("../../../hooks_host/hooks_host.zig");
+const host_hooks = @import("../../../hooks_host/hooks.zig");
 const approval_prompt = @import("../../../permissions/approval_prompt.zig");
 const permission_auto_classifier = @import("../../../permissions/auto_classifier.zig");
 const command_admission = @import("../../../permissions/command_admission.zig");
@@ -498,7 +497,7 @@ const Harness = struct {
         calls: []const ToolCall,
         mode: types.PermissionMode,
         scopes: []const u8,
-        user_hooks: ?*runtime_lifecycle.UserHooksRuntime,
+        user_hooks: ?*host_hooks.Hooks,
         out_gw: ?*FakeGateway,
     ) ![]u8 {
         var trace_cap = try TraceCapture.start(self.alloc, scopes);
@@ -521,8 +520,8 @@ const Harness = struct {
             deps.push_tool_lifecycle = LifecycleTap.pushLife;
             deps.push_event = LifecycleTap.pushEv;
         }
-        var lifecycle = support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), self.alloc, self.ws);
-        lifecycle.user_hooks = user_hooks;
+        var lifecycle = support.testLifecycleContext(runtime_lifecycle.RuntimeView.empty(), self.alloc, self.ws);
+        lifecycle.hooks = user_hooks;
         var job = self.fixture.job();
         job.permission_mode = mode;
         var cfg: runtime_config.Config = self.fixture.config();
@@ -902,7 +901,7 @@ test "same-step interact drains and stop terminates matching pending shell promp
     }
 }
 
-test "PostToolUse hook runs in model order with replace_output and additionalContext" {
+test "a PostToolUse hook sees each late shell result in the model's order, after its command ended, and adds its context" {
     if (comptime builtin.target.os.tag == .wasi) return;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -913,9 +912,6 @@ test "PostToolUse hook runs in model order with replace_output and additionalCon
     defer alloc.free(home);
     const ws = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
     defer alloc.free(ws);
-    var env = std.process.Environ.Map.init(alloc);
-    defer env.deinit();
-    try env.put("PATH", "/usr/bin:/bin");
 
     var h: Harness = undefined;
     try h.init(alloc, ws);
@@ -924,22 +920,17 @@ test "PostToolUse hook runs in model order with replace_output and additionalCon
     const script_path = try std.Io.Dir.path.join(h.arena(), &.{ ws, "post.sh" });
     const script = try h.arena().print(
         "#!/bin/sh\nid=$(cat | sed -n 's/.*\"tool_use_id\":\"\\([^\"]*\\)\".*/\\1/p')\nprintf '%s\\n' \"$id\" >> '{s}'\n" ++
-            "if [ \"$id\" = \"h0\" ]; then printf '%s' '{{\"hookSpecificOutput\":{{\"hookEventName\":\"PostToolUse\",\"updatedToolOutput\":\"REPLACED_H0\",\"additionalContext\":\"CTX_H0\"}}}}'; fi\n",
+            "if [ \"$id\" = \"h0\" ]; then printf '%s' '{{\"additional_context\":\"CTX_H0\"}}'; fi\n",
         .{log_path},
     );
     try writeTmpFile(tmp.dir, "workspace/post.sh", script);
     try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), script_path, std.Io.File.Permissions.fromMode(0o700), .{});
     const hooks_path = try profile_paths.rootPath(h.arena(), home, &.{"hooks.json"});
-    const hooks_json = try h.arena().print("{{\"hooks\":{{\"PostToolUse\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":\"{s}\"}}]}}]}}}}", .{script_path});
+    const hooks_json = try h.arena().print("{{\"hooks\":{{\"PostToolUse\":[{{\"id\":\"post\",\"command\":\"{s}\"}}]}}}}", .{script_path});
     try io_mod.writeFileAtomic(alloc, hooks_path, hooks_json);
     try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), hooks_path, std.Io.File.Permissions.fromMode(0o600), .{});
-    var listed = try hooks_host.folder_trust.review(alloc, .{ .home = home, .workspace_root = ws });
-    defer listed.deinit();
-    _ = try hooks_host.folder_trust.apply(alloc, home, &listed);
-    var hook_rt = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{ .enabled = true, .home = home, .workspace_root = ws });
+    var hook_rt = try support.startTrustedHooks(alloc, home, ws);
     defer hook_rt.deinit();
-    hook_rt.native.base_env = &env;
-    hook_rt.refresh();
 
     var g0 = try FifoGate.create(alloc, ws, "g0");
     defer g0.deinit(alloc);
@@ -967,7 +958,7 @@ test "PostToolUse hook runs in model order with replace_output and additionalCon
     };
     var gw = FakeGateway.init(alloc, &.{ .{ .tool_calls = &calls }, .{ .content = "done" } });
     defer gw.deinit();
-    const trace = try h.run(&calls, .auto, "tool,hooks", &hook_rt, &gw);
+    const trace = try h.run(&calls, .auto, "tool,hook_step", &hook_rt, &gw);
     defer alloc.free(trace);
     try std.testing.expect(ctx.h2_first);
     const order = try readTmpFile(alloc, tmp.dir, "workspace/hook.log");
@@ -976,7 +967,17 @@ test "PostToolUse hook runs in model order with replace_output and additionalCon
     const p1 = std.mem.find(u8, order, "h1") orelse return error.TestUnexpectedResult;
     const p2 = std.mem.find(u8, order, "h2") orelse return error.TestUnexpectedResult;
     try std.testing.expect(p0 < p1 and p1 < p2);
-    try std.testing.expect(std.mem.find(u8, h.results()[0].output, "REPLACED_H0") != null);
+    try std.testing.expect(std.mem.find(u8, h.results()[0].output, "RAW0") != null);
+    // Each command ended before the hook for its result started.
+    var rest: []const u8 = trace;
+    for ([_][]const u8{ "h0", "h1", "h2" }) |id| {
+        const needle = try h.arena().print("event=tool_end agent=test-session call={s}\n", .{id});
+        const ended = std.mem.find(u8, rest, needle) orelse return error.TestUnexpectedResult;
+        const fired = std.mem.find(u8, rest, "event=fire ") orelse return error.TestUnexpectedResult;
+        try std.testing.expect(ended < fired);
+        rest = rest[fired + 1 ..];
+    }
+    try std.testing.expectEqual(@as(usize, 3), countNeedle(trace, "event=tool_end "));
     try std.testing.expect(std.mem.find(u8, gw.request_bodies.items[1], "CTX_H0") != null);
     try std.testing.expectEqual(@as(usize, 3), countNeedle(trace, "event=execution_result"));
     try h.obs.expectResultOrder(&.{ "h0", "h1", "h2" });

@@ -17,21 +17,17 @@ const runtime_profile = @import("../hosts/runtime_profile.zig");
 const host = @import("../hosts/host.zig");
 const host_target = @import("../hosts/target.zig");
 const runtime_lifecycle = @import("../agent/runtime/lifecycle.zig");
-const runtime_user_hooks = @import("../agent/runtime/user_hooks.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
-const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
-const setting_change = @import("../config/setting_change.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
+const app_hooks_runtime = @import("app_hooks_runtime.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
-const hooks = @import("../hooks/hooks.zig");
 const io_mod = @import("../shared/io.zig");
 const cond_wait = @import("../shared/cond_wait.zig");
-const settings_catalog = @import("../config/settings_catalog.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const mcp_elicitation_interaction = @import("../mcp/elicitation_interaction.zig");
 const permissions = @import("../permissions/permissions.zig");
@@ -89,114 +85,6 @@ const ChatMessage = types.ChatMessage;
 const PermissionGrant = types.PermissionGrant;
 const PermissionMode = types.PermissionMode;
 const ToolCall = types.ToolCall;
-
-/// Holds a setting change for its ConfigChange hooks (RULES H3, RULES S1). True when the change must not apply now: its check
-/// waits, or the check could not start (a notice says so). False when no trusted hook would run for it: the caller
-/// applies the change now. A refusal arrives when the check finishes (`finishGatedSetting`). An App without a hook gate
-/// never asks. The gate copies the change, so its strings may go away once this returns.
-pub fn holdConfigChange(app: anytype, agent: anytype, change: setting_change.SettingChange) !bool {
-    if (comptime !experiment_build.included or !@hasField(@TypeOf(app.*), "hook_gate")) return false;
-    const lifecycle = Runtime(@TypeOf(app.*)).lifecycleContext(app, agent);
-    const session_id = app_session_runtime.Runtime(@TypeOf(app.*)).activeSessionId(agent);
-    const started = app.hook_gate.begin(lifecycle, .{ .setting = change }, @intFromPtr(agent), session_id) catch |err| {
-        switch (err) {
-            error.HookGateBusy => app_permission_runtime.Runtime(@TypeOf(app.*)).writeChangeNotice(app, "A hook check is still running. Press Esc twice to stop it."),
-            else => {
-                debug_trace.logf("hooks", "refused the setting change: its hook check could not start: {t}", .{err});
-                app_permission_runtime.Runtime(@TypeOf(app.*)).writeChangeNotice(app, "The setting change was refused: its hook check could not start.");
-            },
-        }
-        return true;
-    };
-    return started;
-}
-
-/// `holdConfigChange` for the screen agent, which the settings, statusline, sound, and history commands act on. The guard
-/// comes first, so an App without a hook gate never reaches `screenAgentOf`.
-pub fn holdScreenConfigChange(app: anytype, change: setting_change.SettingChange) !bool {
-    if (comptime !experiment_build.included or !@hasField(@TypeOf(app.*), "hook_gate")) return false;
-    return holdConfigChange(app, agents.screenAgentOf(app), change);
-}
-
-/// Holds an on/off change of a screen setting for its ConfigChange hooks (RULES H3). True when it must not apply now. The
-/// settings menu, the typed settings commands, and the picker's speed all ask through this one shape.
-pub fn holdOnOffSetting(app: anytype, setting: settings_catalog.SettingId, enabled: bool) !bool {
-    return holdScreenConfigChange(app, setting_change.onOffSettingChange(setting, enabled));
-}
-
-/// Shows the notices of a settings or model hook, each under the `hooks` topic with its tone. A
-/// notice that cannot be shown is traced; the change's decision stands either way.
-pub fn showHookNotices(app: anytype, notices: []const runtime_user_hooks.HookNotice, change: []const u8) void {
-    for (notices) |notice| {
-        app.writeDomainNotice(.{
-            .topic = "hooks",
-            .tone = switch (notice.tone) {
-                .neutral => .neutral,
-                .warning => .warning,
-            },
-            .body = notice.text,
-        }, true) catch |err| {
-            debug_trace.logf("hooks", "dropped {s} hook notice: tone={s} bytes={d}: {t}", .{ change, @tagName(notice.tone), notice.text.len, err });
-        };
-    }
-}
-
-/// Starts the PostModelSwitch check for a model change that already applied, on the hook gate (RULES H3). Its notices show
-/// when the check ends, and its context waits for the session's next turn. The gate is idle here, because the model
-/// change either applied with no check pending or finished its own check first. An App without a hook gate never asks.
-pub fn announceModelSwitch(app: anytype, agent: anytype, old_model: []const u8, new_model: []const u8) void {
-    if (comptime !@hasField(@TypeOf(app.*), "hook_gate")) return;
-    const lifecycle = Runtime(@TypeOf(app.*)).lifecycleContext(app, agent);
-    const session_id = app_session_runtime.Runtime(@TypeOf(app.*)).activeSessionId(agent);
-    const change: app_hook_gate_runtime.Change = .{ .model_switched = .{ .from = old_model, .to = new_model } };
-    _ = app.hook_gate.begin(lifecycle, change, @intFromPtr(agent), session_id) catch |err| {
-        debug_trace.logf("hooks", "could not start the PostModelSwitch check: {t}", .{err});
-        return;
-    };
-}
-
-/// What a finished hook check reaches: the agent it is for, or why it reaches none (`Reach`).
-fn GatedTarget(comptime Agent: type) type {
-    return union(enum) {
-        agent: Agent,
-        dropped: app_hook_gate_runtime.Reach,
-    };
-}
-
-/// The one decision of where a finished hook check lands (RULES H3), so every finish applies it to the right agent or
-/// names why it was dropped. A screen change is the screen agent's, in the session it was made in. A pick and the
-/// PostModelSwitch check of a switch are the agent the check started for (`Taken.agent_key`), whatever opened, closed,
-/// or showed while its hooks ran, found by the one lookup of open agents (`openAgentAt`); an agent or instance that
-/// closed took its check with it (`forgetAgent`). One exception: main's model choice is the screen's selection, so
-/// main's pick applies only while main is on screen. A subagent keeps its own choice in its session, and a switch's
-/// notices and context need no screen, so those reach their agent wherever the screen is.
-pub fn gatedTarget(app: anytype, taken: *const app_hook_gate_runtime.Taken) GatedTarget(@TypeOf(agents.screenAgentOf(app))) {
-    const App = @TypeOf(app.*);
-    const owner = taken.change.owner();
-    const key = taken.agent_key orelse return .{ .dropped = .agent_closed };
-    const screen = agents.screenAgentOf(app);
-    const agent = switch (owner) {
-        .screen => screen,
-        .pick, .switched => (if (comptime @hasDecl(App, "openAgentAt"))
-            app.openAgentAt(key)
-        else if (@intFromPtr(screen) == key) screen else null) orelse return .{ .dropped = .agent_closed },
-    };
-    if (@intFromPtr(agent) != key) return .{ .dropped = .screen_changed };
-    if (comptime @hasField(App, "main_agent")) {
-        if (owner == .pick and agent == &app.main_agent and agent != screen) return .{ .dropped = .screen_changed };
-    }
-    if (!app_hook_gate_runtime.sameSession(taken, app_session_runtime.Runtime(App).activeSessionId(agent))) {
-        return .{ .dropped = .session_changed };
-    }
-    return .{ .agent = agent };
-}
-
-/// The instruction filter state for a context gather on this agent: the lifecycle that the user's
-/// InstructionsLoaded hooks run with. An App without user hooks gets no filter.
-fn instructionFilterState(app: anytype, agent: anytype) runtime_user_hooks.InstructionFilterState {
-    if (comptime !@hasField(@TypeOf(app.*), "user_hooks")) return .{};
-    return .{ .lifecycle = Runtime(@TypeOf(app.*)).lifecycleContext(app, agent) };
-}
 
 pub fn Runtime(comptime App: type) type {
     return struct {
@@ -1100,13 +988,9 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn monitorNeedsHookCheck(app: *App) bool {
-            if (comptime @hasField(App, "lifecycle_view")) {
-                if (app.lifecycle_view.hasPreToolUse()) return true;
-            }
-            if (comptime !host_target.is_wasm and @hasField(App, "user_hooks")) {
-                // A missing native runtime means setup failed, not that hooks are off.
-                const rt = userHooks(app) orelse return true;
-                return rt.enabled or rt.wants(.pre_tool_use, "monitor", true);
+            if (comptime !host_target.is_wasm and @hasField(App, "hooks")) {
+                const hooks = app_hooks_runtime.Runtime(App).hooksPtr(app) orelse return true;
+                return hooks.enabled;
             }
             return false;
         }
@@ -1587,7 +1471,6 @@ pub fn Runtime(comptime App: type) type {
             if (!app.context_enabled) return;
 
             const workspace = turnWorkspace(app);
-            var instructions = instructionFilterState(app, agent);
             var rules_arena_state = std.heap.ArenaAllocator.init(app.alloc);
             defer rules_arena_state.deinit();
             const read_rules: permissions.InstructionReadRules = .{
@@ -1598,7 +1481,6 @@ pub fn Runtime(comptime App: type) type {
             agent.context_snapshot = app.contextRegistry().gatherDefaultSnapshot(app.alloc, .{
                 .workspace_root = workspace.root,
                 .access_scope = workspace.access_scope,
-                .instruction_filter = instructions.filter(),
                 .read_policy = read_rules.policy(),
                 .context_limits = if (comptime @hasField(App, "context_limits")) app.context_limits else .{},
             }) catch |err| {
@@ -1935,12 +1817,6 @@ pub fn Runtime(comptime App: type) type {
             defer summary_model.deinit();
             // A hosted child's hooks report its own live mode, as its turns' do.
             if (childRun(agent)) |run| deps.live_tool_authority = childLiveToolAuthority(run);
-            const root_mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode;
-            var user_hooks = runtime_user_hooks.TurnHooks.init(lifecycleContext(app, agent), &deps, job.turn_id, &agent.worker.worker_cancel_requested, root_mode);
-            // The manual compaction runs outside a turn, so it reads the hook files itself (no turn's refresh ran yet).
-            if (comptime experiment_build.included and !host_target.is_wasm) {
-                if (user_hooks.runtime) |rt| rt.refresh();
-            }
             // Raw turns fx's own summary kept with reasoning this route binds
             // go into a new summary with every other turn, however small, as
             // the next turn would compact them.
@@ -1961,19 +1837,7 @@ pub fn Runtime(comptime App: type) type {
                 }
                 if (agent.worker.isCancelRequested()) return;
             }
-            const pre_compact = user_hooks.preCompact(arena, "manual");
-            // A cancel stops the PreCompact hooks early, so their answer is not a check, and the compaction does not start.
-            // This matches the quiet return on a cancelled compaction below.
             if (agent.worker.worker_cancel_requested.load(.seq_cst)) return;
-            if (pre_compact.blocked_notice) |notice| {
-                deps.pushHookNotice(.warning, notice) catch |err| {
-                    debug_trace.logf("hooks", "compaction block notice dropped: {t}", .{err});
-                };
-                // The hook's notice above already says why, so the activity shows no row of its own
-                // instead of "No context to compact.", which is false when the history has turns to compact.
-                agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op, .stopped_by_hook = true });
-                return;
-            }
             var note: ManualCompactionNote = .{ .arena = arena, .deps = &deps, .model = job.model };
             summary_model.last_taken_bytes = agent.session.agent.lastTakenRequestBytes(job.provider.label(), job.model);
             // The summary works in the allocator under the arena, which
@@ -1982,7 +1846,7 @@ pub fn Runtime(comptime App: type) type {
                 .operation_id = operation_id,
                 .activity_origin = .manual,
                 .before_summary = if (asked) null else .{ .context = &note, .run_fn = ManualCompactionNote.show },
-                .instructions = pre_compact.instructions,
+                .instructions = null,
                 .compactor = .{
                     .history = job.history,
                     .append_messages = agent_runtime.appendCompactionHistoryMessages,
@@ -2000,7 +1864,6 @@ pub fn Runtime(comptime App: type) type {
                 if (err == error.Cancelled and agent.worker.worker_cancel_requested.load(.seq_cst)) return;
                 return @as(anyerror!void, err);
             };
-            if (result) |value| user_hooks.postCompact(arena, "manual", value.cut.turns, value.model_text.len);
             if (result == null) agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op });
         }
 
@@ -2014,8 +1877,8 @@ pub fn Runtime(comptime App: type) type {
                     .subagent_id = run.subagent_id,
                 },
                 .outcome_allocator = app.alloc,
-                .user_hooks = userHooks(app),
-                .trust_required = true,
+                .hooks = if (comptime @hasField(App, "hooks")) app_hooks_runtime.Runtime(App).hooksPtr(app) else null,
+                .session_hooks = if (comptime agents.hasAgentField(App, "session_hooks")) &agent.session_hooks else null,
                 .parent_session_id = run.admission.parent_id,
                 .program_identity = run.programIdentity(),
             };
@@ -2030,20 +1893,9 @@ pub fn Runtime(comptime App: type) type {
                         null,
                 },
                 .outcome_allocator = app.alloc,
-                .user_hooks = userHooks(app),
-                .trust_required = true,
+                .hooks = if (comptime @hasField(App, "hooks")) app_hooks_runtime.Runtime(App).hooksPtr(app) else null,
+                .session_hooks = if (comptime agents.hasAgentField(App, "session_hooks")) &agent.session_hooks else null,
             };
-        }
-
-        /// The app's hooks runtime, or null when this build or host has none.
-        fn userHooks(app: *App) ?*runtime_lifecycle.UserHooksRuntime {
-            if (comptime !experiment_build.included or host_target.is_wasm) {
-                return null;
-            } else if (comptime @hasField(App, "user_hooks")) {
-                return if (app.user_hooks) |*rt| rt else null;
-            } else {
-                return null;
-            }
         }
 
         /// Binds a child's run to the child's own agent, started on first use,
@@ -2884,21 +2736,16 @@ const FakeApp = struct {
         .provider = test_builtin_gateway.default_web_search_provider,
     }),
     web_search_models_path: []const u8 = "/models",
-    lifecycle_runtime: hooks.Runtime,
-    lifecycle_view: hooks.RuntimeView,
+    lifecycle_view: runtime_lifecycle.RuntimeView = .{},
     tool_registry: tool_dispatch.Registry = test_tool_registry,
     context_registry: context_contract.Registry = test_context_registry,
     /// Holds what a test's tool contexts copy, until the app ends.
     context_arena: std.heap.ArenaAllocator,
 
     fn init(alloc: Allocator) !FakeApp {
-        var lifecycle_runtime = hooks.Runtime.init(alloc);
-        const lifecycle_view = lifecycle_runtime.freeze();
         var app = FakeApp{
             .alloc = alloc,
             .provider_selection = .init(alloc),
-            .lifecycle_runtime = lifecycle_runtime,
-            .lifecycle_view = lifecycle_view,
             .main_agent = .{ .context_snapshot = try makeTestContextSnapshot(alloc, "test.default_context", "project context") },
             .context_arena = std.heap.ArenaAllocator.init(alloc),
         };
@@ -2991,7 +2838,6 @@ const FakeApp = struct {
         self.web_search_runtime.deinit();
         self.agent().session.deinit(self.alloc);
         self.agent().change_tracker.deinit(self.alloc);
-        self.lifecycle_runtime.deinit();
         self.context_arena.deinit();
     }
 

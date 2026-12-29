@@ -30,7 +30,7 @@
 # was hidden. Three mutants send a prompt with such a credential: one never
 # clears a passed check, one clears it only in a hidden tick and not at the
 # switch, and one is fx before the clear-first fix, which also clears it only
-# after the return of a prompt that waits for a hook check.
+# after the return of a prompt that waits for the MCP config reload.
 #
 # SubmitRecord models the session log's record of each prompt the person
 # sends, through the gate, the worker, and a crash.
@@ -76,7 +76,7 @@ SubmitGate mutant-switch-never-releases NoHoldOutsideStop
 SubmitGate mutant-switch-never-releases-starts temporal
 SubmitGate current-foreign-credential NoForeignCredential
 SubmitGate mutant-no-clear NoForeignCredential
-SubmitGate mutant-clear-after-hook-return NoForeignCredential
+SubmitGate mutant-clear-after-mcp-reload-return NoForeignCredential
 SubmitGate mutant-clear-only-on-tick NoForeignCredential
 SubmitGate mutant-configured-holds-on-screen NoForeignCredential
 SubmitRecord record-design - -deadlock

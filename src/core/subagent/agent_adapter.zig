@@ -2,6 +2,7 @@ const std = @import("std");
 const skill_invocation = @import("../skills/skill_invocation.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
 const runtime_lifecycle = @import("../agent/runtime/lifecycle.zig");
+const host_hooks = @import("../hooks_host/hooks.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
@@ -24,7 +25,6 @@ const permissions = @import("../permissions/permissions.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const mcp_access = @import("../mcp/access_policy.zig");
 const context_contract = @import("../workspace/context_contract.zig");
-const hooks = @import("../hooks/hooks.zig");
 const execution_memory = @import("../agent/execution_memory.zig");
 const gateway_error_format = @import("../shared/gateway_error_format.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -72,12 +72,12 @@ pub const Config = struct {
     context_registry: context_contract.Registry,
     context_enabled: bool,
     project_context: []const u8 = "",
-    lifecycle_view: hooks.RuntimeView = hooks.RuntimeView.empty(),
+    lifecycle_view: runtime_lifecycle.RuntimeView = runtime_lifecycle.RuntimeView.empty(),
     /// The parent's capture target while `experimental.workspace_capture` is
     /// on; the child's own session receives its captures (D98).
     workspace_capture: ?turn_capture.Target = null,
     /// The parent's hooks runtime, or null when hooks run nowhere on this surface.
-    user_hooks: ?*runtime_lifecycle.UserHooksRuntime = null,
+    hooks: ?*host_hooks.Hooks = null,
     /// The surface's rule for the credential of a child's route, the one its
     /// main agent uses. Without one, a child whose parent's credential does
     /// not authorize its route reads that route's own sign-in.
@@ -505,8 +505,7 @@ pub fn run(
                 .subagent_id = trace_context.subagent_id,
             },
             .outcome_allocator = turn.alloc,
-            .user_hooks = config.user_hooks,
-            .trust_required = true,
+            .hooks = config.hooks,
             .parent_session_id = admission.parent_id,
             // The same chat and name as the child's programs get (`Context.toolContext`).
             .program_identity = .{

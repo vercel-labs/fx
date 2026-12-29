@@ -786,22 +786,6 @@ describe("fx doctor local checks", () => {
     ]);
   });
 
-  describe("[dev-experiment:hooks]", () => {
-    test("a hook written with a name fx no longer uses is a warning with what to write", async () => {
-      const r = makeRoot();
-      writeFileSync(join(r.home, ".fx", "settings.json"), JSON.stringify({
-        experimental: { hooks: true },
-      }));
-      writeFileSync(join(r.home, ".fx", "hooks.json"), JSON.stringify({ hooks: { PreToolUse: [{ matcher: "mcp_select_tool|shell", hooks: [{ type: "command", command: "true" }] }] } }));
-      const { stdout, code } = await doctor(r, env(r), ["config"]);
-      expect(code).toBe(0);
-      const warnings = stdout.split("\n").filter((line) => /^  ! /.test(line)).map((line) => line.replace(/^  ! (\S+) +/, "$1: "));
-      expect(warnings).toEqual([
-        expect.stringMatching(/^hooks: .*hooks\.json: Hook \S+ matches mcp_select_tool, which is never a tool's name, so that name never makes it run\. Match toolbox, which hooks match for every search and open\.$/),
-      ]);
-    });
-  });
-
   // A profile reads whole tool names and * on its own, and never decides MCP tools, so it ignores patterns, !*, and
   // mcp_ names. Each gets a warning, and advice for an entry written with ! keeps the !.
   test("a profile entry fx ignores, a left-out provider or unknown name, and an empty mcp_select_tool pattern each warn truly", async () => {

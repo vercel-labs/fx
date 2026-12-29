@@ -201,7 +201,7 @@ pub const Request = struct {
     cancel_flag: *std.atomic.Value(bool),
     trace_ctx: debug_trace.TraceContext,
     progress: ?Progress = null,
-    /// Extra instructions for the summary, such as the user's PreCompact hooks gave; null for none.
+    /// Extra instructions for the summary; null for none.
     instructions: ?[]const u8 = null,
     /// The runtime context the conversation was sent with, one system
     /// message text each. A provider block keeps it, so the turns after the

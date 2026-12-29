@@ -1788,7 +1788,6 @@ pub fn Runtime(comptime App: type) type {
             const borrower = instanceOnScreen(app) orelse return;
             if (viewPickerHoldsItem(app)) return;
             if (viewSignInHoldsItem(app)) return;
-            if (viewHookHoldsPick(app, borrower)) return;
             if (borrower.approval_prompt.isActive() or borrower.question_prompt.isActive() or borrower.wait_card_prompt.isActive()) return;
             var oldest: ?struct { child: *ChildAgent, kind: PromptKind, asked: u64 } = null;
             for (app.child_agents.items) |child| {
@@ -1965,21 +1964,6 @@ pub fn Runtime(comptime App: type) type {
             debug_trace.eventf("host", "sign_in_target_cleared", .{}, "", .{});
         }
 
-        /// Whether a hook check holds a pick the person submitted in this view:
-        /// for the view's own agent, or for a subagent whose items it shows.
-        /// The pick stands where its picker stood, so it is the view's one
-        /// modal until the hooks decide: nothing is lent beside it, and Esc
-        /// twice reaches the check (`tests/tla/subagent/ViewWaits.tla`
-        /// OneAtATime, CardYieldsToHeldPick).
-        fn viewHookHoldsPick(app: *App, borrower: *const AppAgent) bool {
-            if (comptime !@hasField(App, "hook_gate")) return false;
-            const key = app.hook_gate.heldPickAgent() orelse return false;
-            const agent = openAgentAt(app, key) orelse return false;
-            if (agent == borrower) return true;
-            const child = hostedOf(app, agent) orelse return false;
-            return lendsTo(app, child, borrower);
-        }
-
         /// Whether the `/model` picker the view opened for `child`'s wait is
         /// still open. It stands where the card would, so the card is not
         /// lent over it, and the view keeps its wait as it does a card.
@@ -2053,8 +2037,6 @@ pub fn Runtime(comptime App: type) type {
             if (viewPickerHoldsItem(app)) return false;
             if (viewSignInHoldsItem(app)) return false;
             const borrower = rootInstance(app, child);
-            // So does a pick its hook check still holds.
-            if (viewHookHoldsPick(app, borrower)) return false;
             if (instanceOnScreen(app) != borrower) return false;
             if (borrower.approval_prompt.isActive() or borrower.question_prompt.isActive()) return false;
             if (borrower.wait_card_prompt.asked != child.wait_asked) return false;
@@ -4656,12 +4638,6 @@ pub fn Runtime(comptime App: type) type {
         /// agent on it, the one kept with its transcript for a hidden one.
         fn requestWaitsForUser(app: *App, target: ?*ChildAgent) bool {
             const agent = targetAgent(app, target);
-            // A request whose model pick a hook check holds is being answered, not waiting for the person, until the
-            // hooks decide: so no card is lent for it, the footer and the list do not ask for it, and the keys stay
-            // with the composer and the check (`tests/tla/subagent/ViewWaits.tla` CardYieldsToHeldPick).
-            if (comptime @hasField(App, "hook_gate")) {
-                if (app.hook_gate.holdsPickFor(@intFromPtr(agent))) return false;
-            }
             // The status row keeps the old wait until the worker's next status
             // drains; once the person answered it, no stale card is lent back.
             if (comptime agents.hasAgentField(App, "worker")) {
@@ -5714,13 +5690,11 @@ pub fn Runtime(comptime App: type) type {
         /// What an agent that leaves takes with it, in the one step both
         /// closes run (`dropHosted`, `closeFirstInstance`), before a new agent
         /// can take its address: a clipboard read it started finishes without
-        /// it, and a hook check it started stops, so its answer is dropped and
-        /// no view waits on it any more (`tests/tla/subagent/ViewWaits.tla`
-        /// HeldOnlyWhileOpen).
+        /// it, so its answer is dropped and no view waits on it any more
+        /// (`tests/tla/subagent/ViewWaits.tla` ShownOnlyWhileWaiting).
         /// `screen_id` is the agent's own, taken before its teardown reset it.
         fn forgetAgent(app: *App, agent: *AppAgent, screen_id: u64) void {
             if (comptime @hasField(App, "clipboard_read")) app.clipboard_read.forget(agent);
-            if (comptime @hasField(App, "hook_gate")) app.hook_gate.forgetAgent(@intFromPtr(agent));
             // Its transcript closed with it, so no frame can show the notices it still owed, and its session keeps no
             // such notice: they stay owed for the exit alone (`app_lifecycle.OwedNotices.closed`).
             if (comptime @hasField(App, "owed_notices")) app.owed_notices.closed(screen_id);
@@ -5728,8 +5702,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// The open agent at address `key`: the first instance's while it is
         /// open, or a subagent's or another instance's in the list. Null once
-        /// it closed. The one lookup of the agent a hook check belongs to
-        /// (`app_agent_runtime.gatedTarget`, `viewHookHoldsPick`).
+        /// it closed.
         pub fn openAgentAt(app: *App, key: usize) ?*AppAgent {
             if (firstOpen(app) and key == @intFromPtr(&app.main_agent)) return &app.main_agent;
             for (app.child_agents.items) |child| {
@@ -6255,6 +6228,7 @@ pub fn Runtime(comptime App: type) type {
             for (agent.diff_entries.items) |*entry| entry.deinit(std.heap.c_allocator);
             agent.diff_entries.deinit(std.heap.c_allocator);
             agent.context_snapshot.deinit(app.alloc);
+            agent.session_hooks.deinit();
             if (agent.child_run) |*run| run.deinit(app.alloc);
             agent.profile.deinit();
             agent.initInto();
@@ -6837,7 +6811,7 @@ const ApprovalAttentionTest = struct {
         approval_lender: ?*ChildAgent = null,
         attention_count: usize = 0,
 
-        pub fn dispatchAttentionRequired(self: *App, _: *agents.Agent, _: u64, _: @import("../hooks/hooks.zig").AttentionKind) void {
+        pub fn dispatchAttentionRequired(self: *App, _: *agents.Agent, _: u64, _: @import("../notifications/notification_contract.zig").AttentionKind) void {
             self.attention_count += 1;
         }
     };

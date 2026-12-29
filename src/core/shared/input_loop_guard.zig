@@ -46,6 +46,7 @@ const WaitKind = enum {
     mcp_owner_request,
     mcp_credentials_restored,
     mcp_retired_wait,
+    file_read,
 };
 
 const WaitKinds = std.EnumSet(WaitKind);
@@ -88,6 +89,11 @@ pub fn enter() void {
 
 pub fn leave() void {
     on_input_loop = false;
+}
+
+/// Whether the calling thread is the input loop entered with `enter`.
+pub fn onInputLoop() bool {
+    return on_input_loop;
 }
 
 /// Reports work that is about to wait on something outside the calling

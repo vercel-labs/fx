@@ -640,7 +640,7 @@ const UnexpectedStop = union(enum) {
     }
 };
 
-pub const NoticeKind = union(enum) {
+const NoticeKind = union(enum) {
     low_events: u32,
     failed: i64,
     timed_out: usize,

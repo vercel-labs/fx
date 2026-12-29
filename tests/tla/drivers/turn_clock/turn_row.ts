@@ -53,7 +53,7 @@ const MS = 1000;
 // way fails here instead of leaving an action unwalked.
 const ACTIONS = [
   "StartupRead", "StartupDone", "Enter", "GraceEnds", "NextWait", "WaitDone", "Limited", "SignInNeeded", "SignedIn",
-  "HookStart", "HookDone", "Queue", "Take", "Begin", "Settle", "ApprovalOpen", "ApprovalClose", "End", "Tick",
+  "Queue", "Take", "Begin", "Settle", "ApprovalOpen", "ApprovalClose", "End", "Tick",
   "SwitchStart", "SwitchEnd",
 ];
 
@@ -165,13 +165,13 @@ async function loadGraph(out: string): Promise<Graph> {
 // setup limit, or the turn's settling, which only fx before showed.
 const codeView = (s: Model) => JSON.stringify([s.now, s.stage, s.pend, s.stream, s.approval, s.swAt]);
 
-const SETUP = ["pending", "auth", "hook", "queued", "taken"];
+const SETUP = ["pending", "auth", "queued", "taken"];
 
 // TurnRow.tla's Row for design "a", in seconds, or null with no row.
 function modelRow(s: Model): number | null {
   const at = (m: number[]) => (m[0] === 0 ? null : (m[1]! > 0 ? m[1]! : s.now) - m[0]!);
   if (s.stage === "idle") return s.swAt > 0 ? s.now - s.swAt : null;
-  if (s.stage === "auth" || s.stage === "hook" || s.approval) return null;
+  if (s.stage === "auth" || s.approval) return null;
   if (["pending", "queued", "taken"].includes(s.stage)) return at(s.pend);
   return at(s.stream);
 }
@@ -183,8 +183,6 @@ function opsFor(label: string, t: Model): Op[] {
     case "Enter": return [{ op: "enter", now }];
     case "SignInNeeded": return [{ op: "sign_in", now }];
     case "SignedIn": return [{ op: "signed_in", now }];
-    case "HookStart": return [{ op: "hook_start", now }];
-    case "HookDone": return [{ op: "hook_done", now }];
     case "Begin": return [{ op: "begin", now }];
     case "ApprovalOpen": return [{ op: "approval_open", now }];
     case "ApprovalClose": return [{ op: "approval_close", now }];
@@ -211,7 +209,7 @@ function stepsFor(graph: Graph, hops: { from: string; to: string; label: string 
 
 // Each walk picks among the next steps in proportion to
 // 1 / (1 + how often their action was taken so far), so rare actions such as
-// a sign-in or a hook check are exercised as often as a tick.
+// a sign-in are exercised as often as a tick.
 function randomWalks(graph: Graph, seed: number): Walk[] {
   const random = rng(seed);
   const walks: Walk[] = [];
@@ -393,7 +391,7 @@ if (options.selfCheck) {
   console.log(`self-check: tampered expectation ${tamperCaught ? "rejected" : "NOT rejected"}`);
   // The coverage checks themselves: walks that never take one action, and an
   // edge label TLC writes with arguments, must each be refused.
-  const skipping = walks.filter((walk) => !walk.steps.some((step) => step.label === "HookDone"));
+  const skipping = walks.filter((walk) => !walk.steps.some((step) => step.label === "SignInNeeded"));
   const skippingSeen = new Set(skipping.flatMap((walk) => walk.steps.map((step) => step.label)));
   const skipCaught = ACTIONS.some((action) => !skippingSeen.has(action));
   console.log(`self-check: walks that skip an action ${skipCaught ? "rejected" : "NOT rejected"}`);

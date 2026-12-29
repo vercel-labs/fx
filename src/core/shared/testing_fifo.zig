@@ -14,8 +14,8 @@ pub fn makeFifo(path: [*:0]const u8) !void {
 /// the FIFO, which releases that reader. `fired` reports that the code under test did not
 /// return within the bound.
 pub const WriterGuard = struct {
-    const bound_ms = 2000;
-
+    /// How long the code under test may take. A test that starts a process needs more on a busy machine.
+    bound_ms: i64 = 2000,
     done: std.Io.Event = .unset,
     fired: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     thread: std.Thread = undefined,
@@ -32,7 +32,7 @@ pub const WriterGuard = struct {
     fn run(self: *WriterGuard, fifo: [*:0]const u8) void {
         self.done.waitTimeout(std.testing.io, .{ .duration = .{
             .clock = .awake,
-            .raw = .fromMilliseconds(bound_ms),
+            .raw = .fromMilliseconds(self.bound_ms),
         } }) catch |err| switch (err) {
             error.Timeout => {
                 self.fired.store(true, .seq_cst);
@@ -48,8 +48,8 @@ pub const WriterGuard = struct {
 /// reader, so this releases it. `WriterGuard` cannot do that, because its own open never waits. The read
 /// end stays open until `finish`, so a write that follows the release cannot raise SIGPIPE.
 pub const ReaderGuard = struct {
-    const bound_ms = 2000;
-
+    /// How long the code under test may take. A test that starts a process needs more on a busy machine.
+    bound_ms: i64 = 2000,
     done: std.Io.Event = .unset,
     fired: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     thread: std.Thread = undefined,
@@ -68,7 +68,7 @@ pub const ReaderGuard = struct {
     fn run(self: *ReaderGuard, fifo: [*:0]const u8) void {
         self.done.waitTimeout(std.testing.io, .{ .duration = .{
             .clock = .awake,
-            .raw = .fromMilliseconds(bound_ms),
+            .raw = .fromMilliseconds(self.bound_ms),
         } }) catch |err| switch (err) {
             error.Timeout => {
                 self.fired.store(true, .seq_cst);

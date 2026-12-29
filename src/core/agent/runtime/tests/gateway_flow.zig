@@ -26,7 +26,7 @@ const runtime_tool_contracts = @import("../tool_contracts.zig");
 const vision_contracts = @import("../vision_contracts.zig");
 const vision_executor = @import("../vision_executor.zig");
 const diagnostics = @import("../../../workspace/diagnostics.zig");
-const lifecycle_hooks = @import("../../../hooks/hooks.zig");
+const lifecycle_hooks = @import("../lifecycle.zig");
 const tool_dispatch = @import("../../../tooling/tool_dispatch.zig");
 const model_tool_schema = @import("../../../tooling/model_tool_schema.zig");
 const prompt_context = @import("../prompt_context.zig");
@@ -1602,7 +1602,6 @@ test "required Vision rejects non-Vision before effects and stays required until
     defer vision_runtime.deinit();
     var executor = VisionAndReadExecutor{ .vision = vision_runtime.delegate() };
     hooks.execute_delegate = executor.delegate();
-    const lifecycle_view = lifecycle_hooks.RuntimeView.empty();
     var fixture = PromptFixture{};
     var job = fixture.job();
     job.model = @constCast("zai/glm-5.2");
@@ -1614,7 +1613,7 @@ test "required Vision rejects non-Vision before effects and stays required until
     config.advertised_tool_names = &terminal_advertised_names;
     config.advertised_functions = &terminal_advertised_functions;
     var lifecycle = test_support.testLifecycleContext(
-        lifecycle_view,
+        lifecycle_hooks.RuntimeView.empty(),
         alloc,
         config.workspace_root,
     );
@@ -4352,7 +4351,7 @@ test "steering while the hooks before a refold run keeps the refold, so the stee
     var gateway = FakeGateway.init(alloc, &completions);
     defer gateway.deinit();
     // Steering comes as the first request is built, by a build that does not
-    // look at the cancel, so the PreCompact hooks' check is the first to see
+    // look at the cancel, so the first check sees
     // it, as when it comes while they run.
     gateway.build_sees_cancel = false;
     gateway.cancel_build_after_requests = 0;
@@ -12673,15 +12672,12 @@ test "a paragraph break after a tool with no row never moves the provider's sign
         var hooks = FakeAgentRuntimeDeps.init(alloc);
         defer hooks.deinit();
         var fixture = PromptFixture{};
-        var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-        defer lifecycle_runtime.deinit();
-        var handler = test_support.StopTestHandler{ .alloc = alloc, .action = .{ .continue_once = "verify the answer" } };
-        defer handler.deinit();
-        const view = try test_support.registerStopTestHandler(&lifecycle_runtime, &handler);
+        var stop_hook = try test_support.UserStopHook.init(alloc, .continue_once, "verify the answer");
+        defer stop_hook.deinit(alloc);
 
-        try test_support.runFakePromptWithLifecycle(&gateway, &hooks, fixture.config(), fixture.job(), test_support.testLifecycleContext(view, alloc, fixture.workspace_root));
+        try test_support.runFakePromptWithLifecycle(&gateway, &hooks, fixture.config(), fixture.job(), stop_hook.lifecycle(alloc));
 
-        try std.testing.expectEqual(@as(usize, 1), handler.calls);
+        try std.testing.expectEqual(@as(usize, 2), try stop_hook.runs(alloc));
         try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
         try expectBodyContains(&gateway, 1, "verify the answer");
         try expectReplyKeepsItsReplay(&gateway, 1, "The answer is 2.", reply);

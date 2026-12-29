@@ -17,7 +17,7 @@ const runtime_telemetry = @import("telemetry.zig");
 const runtime_tool_admission = @import("tool_admission.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
 const runtime_tool_presentation = @import("tool_presentation.zig");
-const runtime_user_hooks = @import("user_hooks.zig");
+const runtime_hook_events = @import("hook_events.zig");
 
 const Allocator = std.mem.Allocator;
 const ChatMessage = types.ChatMessage;
@@ -38,10 +38,8 @@ pub const StepBatchState = struct {
     /// Turn-scoped identical-failure tracker owned by the orchestrator step
     /// loop. Null disables escalation (tests and non-turn callers).
     identical_failure_escalation: ?*runtime_tool_admission.IdenticalFailureEscalationState = null,
-    /// Set when a hook asked to end the turn; the turn ends after this step.
-    stop_reason: ?[]const u8 = null,
-    /// The turn's user hooks, which see each executed tool's result; null in tests and outside a turn.
-    user_hooks: ?*runtime_user_hooks.TurnHooks = null,
+    /// The turn's host hook events, which see each executed tool's result; null in tests and outside a turn.
+    turn_events: ?*runtime_hook_events.TurnEvents = null,
 };
 
 const ToolResultAccounting = struct {
@@ -105,26 +103,19 @@ pub fn appendToolResultContent(
 ) !void {
     if (accounting.increment_total) batch.step_total_count += 1;
     var content = model_output;
-    var result_memory = memory;
-    var hook_replaced = false;
     const result_status: types.PersistedToolStatus = accounting.status orelse
         if (accounting.increment_error) .failure else .success;
-    // A post-tool hook sees the tool's own output and may replace it, before escalation.
+    // A post-tool hook sees the tool's own output and may add context to the step.
     if (accounting.post_hook) {
-        if (batch.user_hooks) |hooks| {
-            const applied = hooks.postToolResult(arena, batch, tool_call, model_output, result_status == .success);
-            if (applied.replaced) {
-                // The saved copy of the tool's output is dropped, so resume cannot send the original.
-                debug_trace.logf("hooks", "post-tool hook replaced the output of {s}; its saved memory is dropped", .{tool_call.name});
-                content = applied.output;
-                result_memory = null;
-                hook_replaced = true;
+        if (batch.turn_events) |events| {
+            if (try events.postToolUse(arena, tool_call, model_output)) |context| {
+                try appendToolNotice(arena, batch, context);
             }
         }
     }
     // Only well-formed calls escalate: malformed-argument rejections never
     // execute and already have their own hard-stop path. Escalation adds to the
-    // final output, so a hook's replacement keeps the escalation text.
+    // final output.
     if (tool_call.argument_integrity == .valid) {
         if (batch.identical_failure_escalation) |escalation| {
             const record_failure = accounting.increment_error and accounting.escalate;
@@ -140,7 +131,7 @@ pub fn appendToolResultContent(
             }
         }
     }
-    try within_turn_suffix.append(arena, try toolResultMessage(arena, tool_call, content, result_memory, result_status));
+    try within_turn_suffix.append(arena, try toolResultMessage(arena, tool_call, content, memory, result_status));
     if (accounting.record_completion) {
         try runtime_interruption.recordCompletedToolName(arena, completed_tool_names, tool_call.name);
     }
@@ -148,7 +139,6 @@ pub fn appendToolResultContent(
         .call = tool_call,
         .output = content,
         .status = result_status,
-        .hook_replaced = hook_replaced,
     } });
 }
 
@@ -496,35 +486,30 @@ pub fn processCommittedFileResult(
         execution.status,
         model_output,
     );
-    // A post-tool hook sees the committed file's result and may replace it. The file is
+    // A post-tool hook sees the committed file's result and may add context. The file is
     // already written, so nothing before the append below may return an error.
-    var content = model_output;
-    var message_memory: ?types.ToolResultMemory = prepared_memory;
-    var hook_replaced = false;
-    if (batch.user_hooks) |user_hooks| {
-        const applied = user_hooks.postToolResult(history_allocator, batch, tool_call, model_output, result_status == .success);
-        if (applied.replaced) {
-            hook_replaced = true;
-            // The saved copy of the tool's output is dropped, so resume cannot send the original.
-            debug_trace.logf("hooks", "post-tool hook replaced the output of {s}; its saved memory is dropped", .{tool_call.name});
-            content = applied.output;
-            message_memory = null;
-        }
+    if (batch.turn_events) |events| {
+        const context = events.postToolUse(history_allocator, tool_call, model_output) catch |err| blk: {
+            debug_trace.logf("hooks", "dropped PostToolUse for {s} after committed file: {t}", .{ tool_call.name, err });
+            break :blk null;
+        };
+        if (context) |text| appendToolNotice(history_allocator, batch, text) catch |err| {
+            debug_trace.logf("hooks", "dropped PostToolUse notice for {s} after committed file: {t}", .{ tool_call.name, err });
+        };
     }
     within_turn_suffix.appendAssumeCapacity(.{
         .role = .tool,
-        .content = content,
+        .content = model_output,
         .tool_call_id = tool_call.id,
         .tool_name = tool_call.calledName(),
         .tool_result_status = result_status,
-        .tool_result_memory = message_memory,
+        .tool_result_memory = prepared_memory,
         .tool_result_created_at_ms = io_mod.milliTimestamp(),
     });
     if (batch.observer) |observer| observer.emit(.{ .tool_result = .{
         .call = tool_call,
-        .output = content,
+        .output = model_output,
         .status = result_status,
-        .hook_replaced = hook_replaced,
     } });
     debug_trace.eventf(
         "tool",

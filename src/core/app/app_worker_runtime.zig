@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const session_notices = @import("../session/session.zig");
 const agents = @import("../agents/agents.zig");
@@ -10,6 +11,7 @@ const activity_status = @import("../output/activity_status.zig");
 const compaction_activity = @import("../output/compaction_activity.zig");
 const turn_clock = @import("../output/turn_clock.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
+const app_hooks_runtime = @import("app_hooks_runtime.zig");
 const token_pass_runtime = @import("token_pass_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
@@ -37,6 +39,7 @@ const ui_render = @import("../../ui/render.zig");
 const activity_runtime = @import("../output/activity_runtime.zig");
 const worker_status = @import("../output/worker_status.zig");
 const core_input_runtime = @import("../input/runtime.zig");
+const composer_stash = @import("../input/composer_stash.zig");
 const render_input = @import("../../ui/footer/render_input.zig");
 const interaction_state = @import("../../ui/footer/interaction_state.zig");
 const render_request = @import("../../ui/render_request.zig");
@@ -967,7 +970,10 @@ pub fn Runtime(comptime App: type) type {
             while (batch.claim()) |event| {
                 defer worker_runtime.freeWorkerEvent(batch.alloc, event);
                 switch (event) {
-                    .finish_prompt => |finished| try persistFinishedPrompt(app, agent, finished.*),
+                    .finish_prompt => |finished| {
+                        app_hooks_runtime.Runtime(App).dropPrompt(app, finished.turn_id);
+                        try persistFinishedPrompt(app, agent, finished.*);
+                    },
                     else => debug_trace.logf("worker", "shutdown worker event dropped kind={s}", .{@tagName(event)}),
                 }
             }
@@ -1023,6 +1029,7 @@ pub fn Runtime(comptime App: type) type {
                 defer worker_runtime.freeWorkerEvent(batch.alloc, event);
                 switch (event) {
                     .finish_prompt => |finished| {
+                        app_hooks_runtime.Runtime(App).dropPrompt(app, finished.turn_id);
                         if (can_persist) {
                             persistFinishedPrompt(app, agent, finished.*) catch {
                                 can_persist = false;
@@ -2541,6 +2548,7 @@ pub fn Runtime(comptime App: type) type {
                         try applyToolLifecycle(app, agent, handlers.tool_lifecycle, lifecycle.*);
                     },
                     .finish_prompt => |finished| {
+                        app_hooks_runtime.Runtime(App).dropPrompt(app, finished.turn_id);
                         var accepted = false;
                         errdefer if (!accepted) {
                             if (can_persist_finished) {
@@ -2597,7 +2605,7 @@ pub fn Runtime(comptime App: type) type {
                         app.shell.render_requests.request(.footer);
                         try handlers.error_text(handlers.ctx, notice.*);
                     },
-                    .prompt_given_back => |given| try putGivenBackPrompt(app, agent, given),
+                    .prompt_given_back => |given| try putGivenBackPrompt(app, agent, given.*),
                 }
                 applied = true;
             }
@@ -2634,18 +2642,146 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
             }
-            if (!try placeGivenBackPrompt(app, agent, given.text, .after_draft)) {
+            var snapshot: ?app_hooks_runtime.PromptSnapshot = if (given.turn_id) |turn_id|
+                app_hooks_runtime.Runtime(App).takePrompt(app, turn_id)
+            else
+                null;
+            defer if (snapshot) |*owned| owned.deinit(app.alloc);
+            const missing_snapshot_images = if (snapshot == null) std.mem.count(u8, given.text, "[Image #") else 0;
+            defer if (missing_snapshot_images > 0) noteImagesMissing(app, missing_snapshot_images);
+            if (snapshot) |*owned| {
+                if (restorePromptSnapshot(app, agent, owned)) {
+                    if (comptime has_session) {
+                        if (given.input_id) |input_id| Session.holdInput(app, agent, input_id);
+                    }
+                    return;
+                }
+            }
+            const placed = placeGivenBackPrompt(app, agent, given.text, .after_draft) catch |err| {
+                if (snapshot) |owned| if (owned.images.len > 0) try noteImagesKeptOut(app, owned.images.len);
+                return err;
+            };
+            if (!placed) {
                 if (given.input_id == null) {
                     debug_trace.logf("worker", "event=given_back_prompt_dropped reason=not_placed bytes={d}", .{given.text.len});
                 } else {
                     debug_trace.logf("worker", "event=given_back_prompt_left_in_log reason=not_placed bytes={d}", .{given.text.len});
                 }
                 if (comptime has_session) Session.noteGivenBackPromptNotPlaced(app, given.input_id != null);
+                if (snapshot) |owned| if (owned.images.len > 0) try noteImagesKeptOut(app, owned.images.len);
                 return;
             }
+            if (snapshot) |owned| if (owned.images.len > 0) try noteImagesKeptOut(app, owned.images.len);
             if (comptime has_session) {
                 if (given.input_id) |input_id| Session.holdInput(app, agent, input_id);
             }
+        }
+
+        fn noteImagesMissing(app: *App, images: usize) void {
+            if (comptime !@hasDecl(App, "writeDomainNotice")) return;
+            var buf: [192]u8 = undefined;
+            const body = fmt_rt.bufPrint(
+                &buf,
+                "The returned prompt's {d} image{s} did not come back.",
+                .{ images, if (images == 1) "" else "s" },
+            ) catch "The returned prompt's images did not come back.";
+            app.writeDomainNotice(.{ .topic = "prompt", .tone = .warning, .body = body }, true) catch |err| {
+                debug_trace.logf("input", "dropped images_missing notice err={t}", .{err});
+            };
+        }
+
+        fn noteImagesKeptOut(app: *App, images: usize) !void {
+            if (comptime !@hasDecl(App, "writeDomainNotice")) return;
+            var buf: [192]u8 = undefined;
+            const body = fmt_rt.bufPrint(
+                &buf,
+                "The returned prompt came back after your draft, but its {d} image{s} could not go back into the draft.",
+                .{ images, if (images == 1) "" else "s" },
+            ) catch "The returned prompt came back after your draft without its images.";
+            try app.writeDomainNotice(.{ .topic = "prompt", .tone = .warning, .body = body }, true);
+        }
+
+        fn restorePromptSnapshot(app: *App, agent: *AppAgent, snapshot: *const app_hooks_runtime.PromptSnapshot) bool {
+            if (offScreen(app, agent)) {
+                if (comptime !@hasField(App, "agent_on_screen")) return false;
+                const draft = app_agents_runtime.Runtime(App).hiddenDraftOf(app, agent) orelse return false;
+                if (!restoreIntoStash(app, agent, draft, snapshot)) return false;
+                debug_trace.logf("hooks", "restored blocked prompt hidden raw={d} pastes={d} images={d}", .{ snapshot.raw_input.len, snapshot.pasted_blocks.len, snapshot.images.len });
+                return true;
+            }
+            const input = &app.input_runtime;
+            if (!input.composerHoldsInput() and agent.pending_images.items.len == 0) {
+                input.textReplacementState().replace(app.alloc, snapshot.raw_input) catch return false;
+                input.entities.pasted_blocks.clearRetainingCapacity();
+                for (snapshot.pasted_blocks, 0..) |block, block_index| {
+                    const text = app.alloc.dupe(u8, block.text) catch {
+                        for (input.entities.pasted_blocks.items[0..block_index]) |*moved| app.alloc.free(moved.text);
+                        input.entities.pasted_blocks.clearRetainingCapacity();
+                        return false;
+                    };
+                    input.entities.pasted_blocks.append(app.alloc, .{
+                        .id = block.id,
+                        .text = text,
+                        .line_count = block.line_count,
+                        .span = block.span,
+                    }) catch {
+                        app.alloc.free(text);
+                        for (input.entities.pasted_blocks.items[0..block_index]) |*moved| app.alloc.free(moved.text);
+                        input.entities.pasted_blocks.clearRetainingCapacity();
+                        return false;
+                    };
+                }
+                input.entities.image_tokens.clearRetainingCapacity();
+                input.entities.image_tokens.appendSlice(app.alloc, snapshot.image_tokens) catch return false;
+                input.entities.next_paste_id = snapshot.next_paste_id;
+                const images = types.dupeImageAttachmentSlice(app.alloc, snapshot.images) catch return false;
+                agent.pending_images.deinit(app.alloc);
+                agent.pending_images = std.ArrayList(types.ImageAttachment).fromOwnedSlice(images);
+                input.composer_history.resetNavigation(app.alloc);
+                syncSkillList(app);
+                app.shell.render_requests.request(.footer);
+                debug_trace.logf("hooks", "restored blocked prompt raw={d} pastes={d} images={d}", .{ snapshot.raw_input.len, snapshot.pasted_blocks.len, snapshot.images.len });
+                return true;
+            }
+            return false;
+        }
+
+        fn restoreIntoStash(app: *App, agent: *AppAgent, draft: *composer_stash.State, snapshot: *const app_hooks_runtime.PromptSnapshot) bool {
+            if (draft.holdsInput() or agent.pending_images.items.len != 0) return false;
+            draft.edit.setText(app.alloc, snapshot.raw_input) catch return false;
+            draft.edit_history.reset(app.alloc);
+            draft.vertical_navigation.reset();
+            draft.history_nav.deinit(app.alloc);
+            draft.entities.deinit(app.alloc);
+            draft.entities = .{};
+            for (snapshot.pasted_blocks) |block| {
+                const text = app.alloc.dupe(u8, block.text) catch {
+                    draft.entities.deinit(app.alloc);
+                    return false;
+                };
+                draft.entities.pasted_blocks.append(app.alloc, .{
+                    .id = block.id,
+                    .text = text,
+                    .line_count = block.line_count,
+                    .span = block.span,
+                }) catch {
+                    app.alloc.free(text);
+                    draft.entities.deinit(app.alloc);
+                    return false;
+                };
+            }
+            draft.entities.image_tokens.appendSlice(app.alloc, snapshot.image_tokens) catch {
+                draft.entities.deinit(app.alloc);
+                return false;
+            };
+            draft.entities.next_paste_id = snapshot.next_paste_id;
+            const images = types.dupeImageAttachmentSlice(app.alloc, snapshot.images) catch {
+                draft.entities.deinit(app.alloc);
+                return false;
+            };
+            agent.pending_images.deinit(app.alloc);
+            agent.pending_images = std.ArrayList(types.ImageAttachment).fromOwnedSlice(images);
+            return true;
         }
 
         /// Puts `prompt` after the person's own draft: in the composer, once
@@ -3765,7 +3901,9 @@ const FakeApp = struct {
         worker: FakeWorker = .{},
         stream: types.StreamState = .{},
         session_title: std.ArrayList(u8) = .empty,
+        pending_images: std.ArrayList(types.ImageAttachment) = .empty,
     } = .{},
+    hooks: app_hooks_runtime.Runtime(FakeApp).State = .{},
     approval_screen: interaction_state.ApprovalScreenState = .{},
     input_runtime: InputRuntime = .{},
     shell: FakeShell = .{},
@@ -3776,7 +3914,7 @@ const FakeApp = struct {
     transcript: std.ArrayList(u8) = .empty,
     attention_count: usize = 0,
     last_attention_turn_id: u64 = 0,
-    last_attention_kind: ?@import("../hooks/hooks.zig").AttentionKind = null,
+    last_attention_kind: ?@import("../notifications/notification_contract.zig").AttentionKind = null,
     persisted_finishes: std.ArrayList(types.FinishedPrompt) = .empty,
     finish_persistence_error: ?anyerror = null,
     program_status: program_status.Reporter = .{},
@@ -3810,6 +3948,9 @@ const FakeApp = struct {
         self.agent().worker.deinit();
         self.agent().approval_prompt.deinit(self.alloc);
         self.agent().session_title.deinit(self.alloc);
+        for (self.agent().pending_images.items) |image| types.freeImageAttachment(self.alloc, image);
+        self.agent().pending_images.deinit(self.alloc);
+        app_hooks_runtime.Runtime(FakeApp).deinitPrompts(self);
         self.input_runtime.deinit(self.alloc);
         self.shell.deinit(self.alloc);
         self.transcript.deinit(self.alloc);
@@ -3857,7 +3998,7 @@ const FakeApp = struct {
         self: *FakeApp,
         _: anytype,
         turn_id: u64,
-        kind: @import("../hooks/hooks.zig").AttentionKind,
+        kind: @import("../notifications/notification_contract.zig").AttentionKind,
     ) void {
         self.attention_count += 1;
         self.last_attention_turn_id = turn_id;
@@ -4701,7 +4842,7 @@ test "core.app_worker_runtime a given-back prompt that closes the /effort menu o
     try app.input_runtime.openEffortMenu(alloc, "test/model", .{ .reasoning_efforts = .fromSlice(&levels) }, .auto);
     try app.input_runtime.textReplacementState().replace(alloc, "l");
     app.shell.render_requests = .{};
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("failed prompt") } });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{ .text = @constCast("failed prompt") } });
 
     try tickNoop(&app);
 
@@ -4719,7 +4860,7 @@ test "core.app_worker_runtime a given-back prompt over a card's model picker giv
         app.input_runtime.setDraftAsideForModelPicker(.agent_choice);
         try app.input_runtime.textReplacementState().replace(alloc, "/model ");
         app.shell.render_requests = .{};
-        try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("failed prompt") } });
+        try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{ .text = @constCast("failed prompt") } });
 
         try tickNoop(&app);
 
@@ -4743,7 +4884,7 @@ test "core.app_worker_runtime a failed prompt closes the help and settings menus
             }
             try app.input_runtime.textReplacementState().replace(alloc, query);
             app.shell.render_requests = .{};
-            try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("failed prompt") } });
+            try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{ .text = @constCast("failed prompt") } });
 
             try tickNoop(&app);
 
@@ -5885,7 +6026,7 @@ test "core.app_worker_runtime emits permission attention once when approval open
     try std.testing.expectEqual(@as(usize, 1), app.attention_count);
     try std.testing.expectEqual(@as(u64, 73), app.last_attention_turn_id);
     try std.testing.expectEqual(
-        @as(?@import("../hooks/hooks.zig").AttentionKind, .permission),
+        @as(?@import("../notifications/notification_contract.zig").AttentionKind, .permission),
         app.last_attention_kind,
     );
 
@@ -5918,7 +6059,7 @@ test "core.app_worker_runtime signals an approval for the person that replaces o
 test "core.app_worker_runtime emits question and route recovery attention only for active prompts" {
     const cases = [_]struct {
         source: worker_runtime.QuestionPromptSource,
-        expected: @import("../hooks/hooks.zig").AttentionKind,
+        expected: @import("../notifications/notification_contract.zig").AttentionKind,
     }{
         .{ .source = .agent_question, .expected = .question },
         .{ .source = .mcp_elicitation, .expected = .question },
@@ -5940,7 +6081,7 @@ test "core.app_worker_runtime emits question and route recovery attention only f
 
         try std.testing.expectEqual(@as(usize, 1), app.attention_count);
         try std.testing.expectEqual(@as(u64, 81), app.last_attention_turn_id);
-        try std.testing.expectEqual(@as(?@import("../hooks/hooks.zig").AttentionKind, case.expected), app.last_attention_kind);
+        try std.testing.expectEqual(@as(?@import("../notifications/notification_contract.zig").AttentionKind, case.expected), app.last_attention_kind);
     }
 
     var invalid = FakeApp.init(std.testing.allocator);
@@ -7597,7 +7738,7 @@ test "core.app_worker_runtime cancelled drain preserves notification events" {
         CancelledEventAdmission.admit,
         Runtime(FakeApp).cancelledEventAdmission(
             NoopBridge.lifecyclePresenter(&app),
-            .{ .prompt_given_back = .{ .text = @constCast("  rejected prompt  ") } },
+            .{ .prompt_given_back = &.{ .text = @constCast("  rejected prompt  ") } },
             &.{},
         ),
     );
@@ -7607,7 +7748,7 @@ test "core.app_worker_runtime cancelled drain preserves notification events" {
         CancelledEventAdmission.admit,
         Runtime(FakeApp).cancelledEventAdmission(
             NoopBridge.lifecyclePresenter(&app),
-            .{ .prompt_given_back = .{ .text = @constCast("look at [Image #1]"), .copy = .after_cancel } },
+            .{ .prompt_given_back = &.{ .text = @constCast("look at [Image #1]"), .copy = .after_cancel } },
             &.{},
         ),
     );
@@ -7615,7 +7756,7 @@ test "core.app_worker_runtime cancelled drain preserves notification events" {
         CancelledEventAdmission.drop,
         Runtime(FakeApp).cancelledEventAdmission(
             NoopBridge.lifecyclePresenter(&app),
-            .{ .prompt_given_back = .{ .text = @constCast("look at [Image #1]"), .copy = .after_failure } },
+            .{ .prompt_given_back = &.{ .text = @constCast("look at [Image #1]"), .copy = .after_failure } },
             &.{},
         ),
     );
@@ -7627,7 +7768,7 @@ test "core.app_worker_runtime a copy of a prompt goes only to an empty composer 
         var app = FakeApp.init(alloc);
         defer app.deinit();
         try app.input_runtime.textReplacementState().replace(alloc, draft);
-        try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{
+        try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{
             .text = @constCast("look at [Image #1]"),
             .copy = .after_cancel,
         } });
@@ -7644,7 +7785,7 @@ test "core.app_worker_runtime a prompt given back by a session the agent no long
     var app = FakeApp.init(alloc);
     defer app.deinit();
 
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{
         .text = @constCast("from the other chat"),
         .input_id = 7,
         .session_id = @constCast("left-session"),
@@ -7659,12 +7800,12 @@ test "core.app_worker_runtime a cancelled drain puts every given-back prompt in 
     defer app.deinit();
     app.agent().worker.worker_cancel_requested.store(true, .seq_cst);
 
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("  keep outer spaces\n") } });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{ .text = @constCast("  keep outer spaces\n") } });
     try tickNoop(&app);
     try std.testing.expectEqualStrings("  keep outer spaces\n", app.input_runtime.edit_state.input.items);
 
     // An occupied composer is never overwritten, and the prompt is never dropped.
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("second") } });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{ .text = @constCast("second") } });
     try tickNoop(&app);
     try std.testing.expectEqualStrings("  keep outer spaces\n\n\nsecond", app.input_runtime.edit_state.input.items);
 }
@@ -9408,6 +9549,7 @@ const FlushApp = struct {
         session: @import("../session/session.zig").SessionRuntime = .{ .max_history_turns = 8 },
         session_persistence: app_session_runtime.Persistence = .{},
         worker: worker_runtime.WorkerRuntime = .{},
+        pending_images: std.ArrayList(types.ImageAttachment) = .empty,
         stream: types.StreamState = .{},
         approval_prompt: FakeApprovalPrompt = .{},
         question_prompt: FakeQuestionPrompt = .{},
@@ -9703,7 +9845,7 @@ test "B1828 U3: a given-back prompt closes /usage with empty search and comes ba
     app.input_runtime.usage_menu.active = true;
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("fix the bug") } });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{ .text = @constCast("fix the bug") } });
     try tickNoop(&app);
 
     try std.testing.expect(!app.input_runtime.usage_menu.active);
@@ -9718,7 +9860,7 @@ test "B1828 U4: a given-back prompt closes /usage with typed search and comes ba
     app.input_runtime.usage_menu.active = true;
     try app.input_runtime.textReplacementState().replace(alloc, "op");
 
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("fix the bug") } });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{ .text = @constCast("fix the bug") } });
     try tickNoop(&app);
 
     try std.testing.expect(!app.input_runtime.usage_menu.active);
@@ -9745,7 +9887,7 @@ test "B1828 U5: a given-back prompt over /usage follows the draft it set aside" 
     app.input_runtime.usage_menu.active = true;
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("fix the bug") } });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{ .text = @constCast("fix the bug") } });
     try tickNoop(&app);
 
     try std.testing.expect(!app.input_runtime.usage_menu.active);
@@ -9782,7 +9924,7 @@ test "a given-back prompt over /usage follows a draft history browsing set aside
     app.input_runtime.stashUsageDraft();
     app.input_runtime.usage_menu.active = true;
 
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("fix the bug") } });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{ .text = @constCast("fix the bug") } });
     try tickNoop(&app);
 
     try std.testing.expect(!app.input_runtime.usage_menu.active);
@@ -9941,4 +10083,137 @@ test "program status writes only a turn's result once a restart lets the held tu
     app.program_status_reports.clearRetainingCapacity();
     RT.reportProgramStatus(&app, &app.main_agent, true, .{}, 10_500);
     try std.testing.expectEqualStrings("", app.program_status_reports.items);
+}
+
+test "core.app_worker_runtime two prompts with the same text restore their own images" {
+    const alloc = std.testing.allocator;
+    var app = FakeApp.init(alloc);
+    defer app.deinit();
+    const Hooks = app_hooks_runtime.Runtime(FakeApp);
+    const addImage = struct {
+        fn add(a: std.mem.Allocator, app_in: *FakeApp, name: []const u8) !void {
+            try app_in.main_agent.pending_images.append(a, .{
+                .id = 1,
+                .path = try a.dupe(u8, name),
+                .media_type = try a.dupe(u8, "image/png"),
+            });
+        }
+    };
+    try app.input_runtime.textReplacementState().replace(alloc, "look [Image #1]");
+    try addImage.add(alloc, &app, "image-A.png");
+    Hooks.keepPrompt(&app, 1, try Hooks.capturePrompt(&app, &app.main_agent, "look [Image #1]"));
+    for (app.main_agent.pending_images.items) |image| types.freeImageAttachment(alloc, image);
+    app.main_agent.pending_images.clearRetainingCapacity();
+    try app.input_runtime.textReplacementState().replace(alloc, "look [Image #1]");
+    try addImage.add(alloc, &app, "image-B.png");
+    Hooks.keepPrompt(&app, 2, try Hooks.capturePrompt(&app, &app.main_agent, "look [Image #1]"));
+    for (app.main_agent.pending_images.items) |image| types.freeImageAttachment(alloc, image);
+    app.main_agent.pending_images.clearRetainingCapacity();
+    try app.input_runtime.textReplacementState().replace(alloc, "");
+
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{
+        .text = @constCast("look [Image #1]"),
+        .turn_id = 2,
+    } });
+    try tickNoop(&app);
+    try std.testing.expectEqual(@as(usize, 1), app.main_agent.pending_images.items.len);
+    try std.testing.expectEqualStrings("image-B.png", app.main_agent.pending_images.items[0].path);
+    try std.testing.expectEqualStrings("look [Image #1]", app.input_runtime.edit_state.input.items);
+}
+
+test "core.app_worker_runtime a queued prompt restores its own snapshot by turn ID" {
+    const alloc = std.testing.allocator;
+    var app = FakeApp.init(alloc);
+    defer app.deinit();
+    const Hooks = app_hooks_runtime.Runtime(FakeApp);
+    Hooks.keepPrompt(&app, 3, .{
+        .sent_text = try alloc.dupe(u8, "same text"),
+        .raw_input = try alloc.dupe(u8, "first prompt"),
+        .pasted_blocks = &.{},
+        .image_tokens = &.{},
+        .images = &.{},
+        .next_paste_id = 1,
+    });
+    Hooks.keepPrompt(&app, 4, .{
+        .sent_text = try alloc.dupe(u8, "same text"),
+        .raw_input = try alloc.dupe(u8, "queued prompt"),
+        .pasted_blocks = &.{},
+        .image_tokens = &.{},
+        .images = &.{},
+        .next_paste_id = 1,
+    });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{
+        .text = @constCast("same text"),
+        .turn_id = 4,
+    } });
+    try tickNoop(&app);
+    try std.testing.expectEqualStrings("queued prompt", app.input_runtime.edit_state.input.items);
+    var first = Hooks.takePrompt(&app, 3).?;
+    defer first.deinit(alloc);
+    try std.testing.expectEqualStrings("first prompt", first.raw_input);
+}
+
+test "core.app_worker_runtime a given back prompt with images after a draft says so in the message" {
+    const alloc = std.testing.allocator;
+    var app = FakeApp.init(alloc);
+    defer app.deinit();
+    const Hooks = app_hooks_runtime.Runtime(FakeApp);
+    try app.input_runtime.textReplacementState().replace(alloc, "look [Image #1]");
+    try app.main_agent.pending_images.append(alloc, .{
+        .id = 1,
+        .path = try alloc.dupe(u8, "image-A.png"),
+        .media_type = try alloc.dupe(u8, "image/png"),
+    });
+    Hooks.keepPrompt(&app, 9, try Hooks.capturePrompt(&app, &app.main_agent, "look [Image #1]"));
+    for (app.main_agent.pending_images.items) |image| types.freeImageAttachment(alloc, image);
+    app.main_agent.pending_images.clearRetainingCapacity();
+    try app.input_runtime.textReplacementState().replace(alloc, "my draft");
+
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{
+        .text = @constCast("look [Image #1]"),
+        .turn_id = 9,
+    } });
+    try tickNoop(&app);
+    try std.testing.expectEqualStrings("my draft\n\nlook [Image #1]", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "could not go back into the draft") != null);
+}
+
+test "core.app_worker_runtime a given back prompt with a big paste restores the pasted block" {
+    const alloc = std.testing.allocator;
+    var app = FakeApp.init(alloc);
+    defer app.deinit();
+    const Hooks = app_hooks_runtime.Runtime(FakeApp);
+    try app.input_runtime.textReplacementState().replace(alloc, "see [Pasted text #1]");
+    try app.input_runtime.entities.pasted_blocks.append(alloc, .{
+        .id = 1,
+        .text = try alloc.dupe(u8, "the big pasted text"),
+        .line_count = 1,
+        .span = .{ .raw_start = 4, .raw_end = 22 },
+    });
+    Hooks.keepPrompt(&app, 12, try Hooks.capturePrompt(&app, &app.main_agent, "see [Pasted text #1]"));
+    try app.input_runtime.textReplacementState().replace(alloc, "");
+    for (app.input_runtime.entities.pasted_blocks.items) |*block| alloc.free(block.text);
+    app.input_runtime.entities.pasted_blocks.clearRetainingCapacity();
+
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{
+        .text = @constCast("see [Pasted text #1]"),
+        .turn_id = 12,
+    } });
+    try tickNoop(&app);
+    try std.testing.expectEqualStrings("see [Pasted text #1]", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.pasted_blocks.items.len);
+    try std.testing.expectEqualStrings("the big pasted text", app.input_runtime.entities.pasted_blocks.items[0].text);
+}
+
+test "core.app_worker_runtime a given back prompt with images and no snapshot says the images did not come back" {
+    const alloc = std.testing.allocator;
+    var app = FakeApp.init(alloc);
+    defer app.deinit();
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = &.{
+        .text = @constCast("look [Image #1]"),
+        .turn_id = 77,
+    } });
+    try tickNoop(&app);
+    try std.testing.expectEqualStrings("look [Image #1]", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "did not come back") != null);
 }

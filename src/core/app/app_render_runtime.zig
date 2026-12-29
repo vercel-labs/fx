@@ -284,7 +284,7 @@ fn pendingPromptAwaitingPresentation(comptime App: type, app: *const App) bool {
     const pending = agents.screenAgentOf(app).submission.pending orelse return false;
     return switch (pending.phase) {
         .awaiting_frame, .awaiting_adoption => true,
-        .adopted, .awaiting_auth, .awaiting_hook_check, .queued => false,
+        .adopted, .awaiting_auth, .queued => false,
     };
 }
 
@@ -1378,7 +1378,6 @@ pub fn Runtime(comptime App: type) type {
                 else
                     false,
                 .status_note_replaces_hint = orphanDiscardHintShown(app),
-                .gate_status = if (comptime @hasField(App, "hook_gate")) app.hook_gate.statusText() else "",
                 .danger_status = if (yolo_warning_active)
                     app_permission_runtime.yolo_warning_text
                 else

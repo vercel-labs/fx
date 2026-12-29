@@ -184,8 +184,10 @@ pub fn handleNewLibfxSession(
         .permission_mode = start.permission_mode,
         .permission_rules = state.permission_rules,
         .session_rt = session_rt,
+        .session_hooks = .{ .alloc = state.alloc },
         .cancel_flag = std.atomic.Value(bool).init(false),
     };
+    state.setHookNoticeSession();
     session_id_owned = false;
     model_owned = false;
     session_rt_owned = false;
@@ -240,8 +242,10 @@ pub fn handleNewWasmSession(state: *server.ServerState, alloc: Allocator, msg: *
         .permission_mode = start.permission_mode,
         .permission_rules = state.permission_rules,
         .session_rt = session_rt,
+        .session_hooks = .{ .alloc = state.alloc },
         .cancel_flag = std.atomic.Value(bool).init(false),
     };
+    state.setHookNoticeSession();
     session_id_owned = false;
     model_owned = false;
     session_rt_owned = false;
@@ -781,8 +785,10 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
         .permission_mode = start.permission_mode,
         .permission_rules = state.permission_rules,
         .session_rt = session_rt,
+        .session_hooks = .{ .alloc = state.alloc, .resumed = true },
         .cancel_flag = std.atomic.Value(bool).init(false),
     };
+    state.setHookNoticeSession();
     sink_owned = false;
     sid_owned = false;
     model_owned = false;
@@ -1080,6 +1086,7 @@ fn handleRestoreSession(
         .client_system_prompt = client_system_prompt,
         .workspace = if (workspace) |*binding| binding else null,
         .owed_reports = if (paged) .later else .now,
+        .resumed = true,
     }) catch
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.internal_error,
@@ -1258,6 +1265,7 @@ fn reloadActiveSession(
 ) !void {
     const active = &state.active_session.?;
     const session_id = active.session_id;
+    active.session_hooks.resumed = true;
     const subagents_for_reload = if (state.cfg.allowsNativeTools()) state.subagent_host else null;
     if (subagents_for_reload) |subagents| subagents.beginInterruptingApprovalWaits();
     defer if (subagents_for_reload) |subagents| subagents.endInterruptingApprovalWaits();
@@ -1534,6 +1542,8 @@ const SessionActivation = struct {
     workspace: ?*workspace_binding.Binding = null,
     /// When its subagent host posts the reports its log owes.
     owed_reports: server.OwedReports = .now,
+    /// A loaded or resumed session runs no SessionStart hook.
+    resumed: bool = false,
 };
 
 /// Returns the owned persisted client prompt of a restored session, or an
@@ -1593,9 +1603,11 @@ fn activateSession(state: *server.ServerState, activation: SessionActivation) !v
         .permission_mode = start.permission_mode,
         .permission_rules = state.permission_rules,
         .session_rt = activation.session_rt,
+        .session_hooks = .{ .alloc = state.alloc, .resumed = activation.resumed },
         .mcp_host = activation.mcp_host,
         .cancel_flag = std.atomic.Value(bool).init(false),
     };
+    state.setHookNoticeSession();
     // The session lives in `state.active_session` until the next switch,
     // which closes its store first (`releaseActiveSession`).
     state.active_session.?.sink.watchTurns(&state.active_session.?.turn_marks);

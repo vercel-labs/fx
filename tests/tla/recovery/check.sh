@@ -182,8 +182,8 @@
 #                       groups, so a running shell command outlives it     ToolsStopped
 #   stopped-tool-saves  a command the close stopped returns, and its
 #                       cancelled result is saved                          StoppedToolUnsaved
-#   chain-skips-hold    only a step's first hook holds, so the next hook
-#                       of a chain starts after the save                   NoStepAfterClose
+#   group-skips-hold    only a step's first hook holds, so the next hook
+#                       of a group starts after the save                  NoStepAfterClose
 #   close-ignores-cancel  a close saves a cancelled turn as closed      CloseKeepsCancel
 #   ack-before-durable  fx says "cancelled" before the mark is synced     CancelKept
 #   mark-not-synced     the mark is a plain line that is never synced     CancelKept
@@ -354,7 +354,7 @@ HeadlessClose headless-close-mutation-exit-checks-latch-only OneEnd
 HeadlessClose headless-close-mutation-eof-skips-claim OneEnd
 HeadlessClose headless-close-mutation-close-skips-stop ToolsStopped
 HeadlessClose headless-close-mutation-stopped-tool-saves StoppedToolUnsaved
-HeadlessClose headless-close-mutation-chain-skips-hold NoStepAfterClose
+HeadlessClose headless-close-mutation-group-skips-hold NoStepAfterClose
 HeadlessClose headless-close-cancel-today CloseKeepsCancel
 HeadlessClose headless-close-mutation-close-ignores-cancel CloseKeepsCancel
 HeadlessClose headless-close-mutation-ack-before-durable CancelKept

@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { spawnFx } from "./fx-spawn";
-import { childExited } from "./hooks-helpers";
+import { childExited } from "./fixtures/wait-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -47,7 +47,7 @@ function createRoot(settings: object = SETTINGS) {
   for (const dir of [fxDir, join(workspace, ".fx")]) mkdirSync(dir, { recursive: true, mode: 0o700 });
   const hookRan = join(top, "hook-ran");
   writeFileSync(join(workspace, ".fx", "hooks.json"), JSON.stringify({
-    hooks: { PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id: "guard", command: `echo ran >> '${hookRan}'; exit 0` }] }] },
+    hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: "/bin/sh", args: ["-c", `echo ran >> '${hookRan}'; exit 0`] }] },
   }));
   writeFileSync(join(fxDir, "settings.json"), JSON.stringify(settings));
   return { top, home, fxDir, workspace, hookRan };

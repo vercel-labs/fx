@@ -1,5 +1,5 @@
 // Tests for the file waits the E2E tests share: `waitForFileState` and `shownFileState` in
-// `fixtures/shared-helpers.ts`, and `untilChange` in `hooks-helpers.ts`. A wait that opens a fifo with
+// `fixtures/shared-helpers.ts`, and `untilChange` in `fixtures/wait-helpers.ts`. A wait that opens a fifo with
 // readFileSync blocks the whole Bun process, so no test time limit can end it. The fifo cases run each wait in
 // a child Bun process and kill it after CHILD_LIMIT_MS.
 import { afterEach, describe, expect, test } from "bun:test";
@@ -7,7 +7,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, w
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { shownFileState, waitForCondition, waitForFileState, waitForPath } from "./fixtures/shared-helpers";
-import { makeFifo } from "./hooks-helpers";
+import { makeFifo } from "./fixtures/wait-helpers";
 
 const CHILD_LIMIT_MS = 10_000;
 
@@ -41,7 +41,7 @@ if (readsWithoutPermission()) {
 const CHILD_SCRIPT = `
 import { openSync } from "node:fs";
 import { waitForFileState } from ${JSON.stringify(join(import.meta.dir, "fixtures", "shared-helpers.ts"))};
-import { untilChange } from ${JSON.stringify(join(import.meta.dir, "hooks-helpers.ts"))};
+import { untilChange } from ${JSON.stringify(join(import.meta.dir, "fixtures/wait-helpers.ts"))};
 const [wait, path, heldFifo] = process.argv.slice(2);
 if (heldFifo) openSync(heldFifo, "r+");
 try {

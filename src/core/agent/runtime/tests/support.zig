@@ -1,4 +1,6 @@
 const std = @import("std");
+const mem_utils = @import("../../../shared/mem_utils.zig");
+const fmt_rt = @import("../../../shared/fmt_rt.zig");
 const text_utils = @import("../../../shared/text_utils.zig");
 const debug_trace = @import("../../../shared/debug_trace.zig");
 const builtin = @import("builtin");
@@ -19,13 +21,15 @@ const session_runtime = @import("../../../session/session.zig");
 const session_codec = @import("../../../session/session_codec.zig");
 const command_replay_store = @import("../../../session/command_replay_store.zig");
 const session_child_store = @import("../../../session/session_child_store.zig");
-const lifecycle_hooks = @import("../../../hooks/hooks.zig");
+const lifecycle_hooks = @import("../lifecycle.zig");
 const model_capabilities = @import("../../../config/model_capabilities.zig");
 const model_catalog = @import("../../../gateway/model_catalog.zig");
 const file_mutation = @import("../../../tooling/file_mutation.zig");
 const file_mutation_contract = @import("../../../tooling/file_mutation_contract.zig");
 const context_contract = @import("../../../workspace/context_contract.zig");
 const io_mod = @import("../../../shared/io.zig");
+const host_hooks = @import("../../../hooks_host/hooks.zig");
+const profile_paths = @import("../../../shared/profile_paths.zig");
 const close_latch = @import("../../../shared/close_latch.zig");
 const pathing = @import("../../../workspace/pathing.zig");
 const tool_dispatch = @import("../../../tooling/tool_dispatch.zig");
@@ -259,7 +263,7 @@ pub const FakeCompletion = struct {
 /// runtime had to continue unless the test expects that repair.
 pub fn expectReplyablePromptTail(alloc: Allocator, payload: []const u8, allow_continuation: bool) !void {
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, payload, .{}) catch return;
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object) return;
     const prompt = parsed.value.object.get("prompt") orelse return;
     if (prompt != .array or prompt.array.items.len == 0) return;
@@ -809,6 +813,8 @@ pub const FakeAgentRuntimeDeps = struct {
     lifecycle_events: std.ArrayList(types.ToolLifecycleEvent) = .empty,
     cancel_on_text: ?*std.atomic.Value(bool) = null,
     cancel_on_text_match: ?[]const u8 = null,
+    /// Sets the turn's cancel flag when the context meter reports usage.
+    cancel_on_usage: ?*std.atomic.Value(bool) = null,
     cancel_on_auto_retry_status: ?*std.atomic.Value(bool) = null,
     cancel_on_auto_retry_attempt: ?usize = null,
     /// Presses Enter (sets the flag) when a request waits for the user.
@@ -1491,7 +1497,7 @@ pub const FakeAgentRuntimeDeps = struct {
 
     fn sameFxLoginAccount(raw: *anyopaque, _: Allocator, turn_token: []const u8, new_token: []const u8) !credentials.TurnAccountProof {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
-        try self.compared_turn_tokens.append(self.alloc, try self.alloc.print("{s}>{s}", .{ turn_token, new_token }));
+        try self.compared_turn_tokens.append(self.alloc, try fmt_rt.allocPrint(self.alloc, "{s}>{s}", .{ turn_token, new_token }));
         return self.same_fx_login_account_result.?;
     }
 
@@ -1861,7 +1867,7 @@ pub const FakeAgentRuntimeDeps = struct {
         }
         for (self.validation_failure_names) |name| {
             if (std.mem.eql(u8, name, call.name)) {
-                return .{ .result = .{ .failure = try arena.print("{s} arguments failed registered-tool validation", .{call.name}) } };
+                return .{ .result = .{ .failure = try fmt_rt.allocPrint(arena, "{s} arguments failed registered-tool validation", .{call.name}) } };
             }
         }
         const mcp_runtime_generation = if (self.validation_mcp_tool_name) |name|
@@ -2184,20 +2190,20 @@ pub const FakeAgentRuntimeDeps = struct {
 
     fn describeAction(_: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, _: []const []const u8) ![]const u8 {
         return if (display_target) |target|
-            arena.print("start {s} {s}", .{ call.name, target })
+            fmt_rt.allocPrint(arena, "start {s} {s}", .{ call.name, target })
         else
-            arena.print("start {s}", .{call.name});
+            fmt_rt.allocPrint(arena, "start {s}", .{call.name});
     }
 
     fn describeCompleted(_: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, _: []const []const u8) ![]const u8 {
         return if (display_target) |target|
-            arena.print("done {s} {s}", .{ call.name, target })
+            fmt_rt.allocPrint(arena, "done {s} {s}", .{ call.name, target })
         else
-            arena.print("done {s}", .{call.name});
+            fmt_rt.allocPrint(arena, "done {s}", .{call.name});
     }
 
     fn describeDenied(_: *anyopaque, arena: Allocator, call: ToolCall, _: ?[]const u8, label: []const u8, _: []const []const u8) ![]const u8 {
-        return arena.print("{s} {s}", .{ label, call.name });
+        return fmt_rt.allocPrint(arena, "{s} {s}", .{ label, call.name });
     }
 
     fn refreshBeforeRecord(self: *FakeAgentRuntimeDeps) void {
@@ -2395,6 +2401,10 @@ pub const FakeAgentRuntimeDeps = struct {
     fn reportCapturedUsage(raw: *anyopaque, usage: types.Usage) void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.reported_usages.append(self.alloc, usage) catch return;
+        if (self.cancel_on_usage) |flag| {
+            self.cancel_on_usage = null;
+            flag.store(true, .seq_cst);
+        }
     }
 
     fn reportCapturedInnerToolUsage(raw: *anyopaque, tool_name: []const u8, usage: types.ToolUsage) void {
@@ -2708,7 +2718,7 @@ pub const FakeAgentRuntimeDeps = struct {
     }
 
     fn formatError(_: *anyopaque, arena: Allocator, tool_name: []const u8, err: anyerror) ![]const u8 {
-        return arena.print("Tool {s} failed: {s}", .{ tool_name, @errorName(err) });
+        return fmt_rt.allocPrint(arena, "Tool {s} failed: {s}", .{ tool_name, @errorName(err) });
     }
 };
 
@@ -2748,71 +2758,6 @@ pub const PromptFixture = struct {
     }
 };
 
-pub const StopTestHandler = struct {
-    pub const Action = union(enum) {
-        allow,
-        continue_once: []const u8,
-        fail,
-        cancel_error,
-        cancel_allow,
-        cancel_continue: []const u8,
-    };
-
-    alloc: Allocator,
-    action: Action,
-    cancel_flag: ?*std.atomic.Value(bool) = null,
-    calls: usize = 0,
-    seen_text: ?[]u8 = null,
-    seen_step_index: usize = 0,
-    seen_can_continue: bool = false,
-    seen_disposition: ?types.ProviderCompletionDisposition = null,
-
-    pub fn deinit(self: *StopTestHandler) void {
-        if (self.seen_text) |text| self.alloc.free(text);
-    }
-
-    fn run(
-        raw: *anyopaque,
-        input: lifecycle_hooks.definitions.StopInput,
-    ) lifecycle_hooks.HandlerError!lifecycle_hooks.definitions.StopAction {
-        const self: *StopTestHandler = @ptrCast(@alignCast(raw));
-        self.calls += 1;
-        if (self.seen_text) |text| self.alloc.free(text);
-        self.seen_text = self.alloc.dupe(u8, input.assistant_text) catch
-            return error.Failed;
-        self.seen_step_index = input.step_index;
-        self.seen_can_continue = input.can_continue;
-        self.seen_disposition = input.provider_disposition;
-
-        return switch (self.action) {
-            .allow => .allow,
-            .continue_once => |context| .{ .continue_once = context },
-            .fail => error.Failed,
-            .cancel_error => error.Cancelled,
-            .cancel_allow => blk: {
-                if (self.cancel_flag) |flag| flag.store(true, .seq_cst);
-                break :blk .allow;
-            },
-            .cancel_continue => |context| blk: {
-                if (self.cancel_flag) |flag| flag.store(true, .seq_cst);
-                break :blk .{ .continue_once = context };
-            },
-        };
-    }
-};
-
-pub fn registerStopTestHandler(
-    runtime: *lifecycle_hooks.Runtime,
-    handler: *StopTestHandler,
-) !lifecycle_hooks.RuntimeView {
-    try runtime.registerStop(.{
-        .name = "test-stop",
-        .ctx = handler,
-        .run = StopTestHandler.run,
-    });
-    return runtime.freeze();
-}
-
 pub fn testLifecycleContext(
     view: lifecycle_hooks.RuntimeView,
     alloc: Allocator,
@@ -2823,6 +2768,7 @@ pub fn testLifecycleContext(
         .scope = .{
             .kind = .interactive,
             .workspace_root = workspace_root,
+            .session_id = "test-session",
         },
         .outcome_allocator = alloc,
     };
@@ -3012,7 +2958,7 @@ pub fn expectGatewayPromptFinalUserText(gateway: *const FakeGateway, index: usiz
     try std.testing.expect(index < gateway.request_bodies.items.len);
 
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, gateway.request_bodies.items[index], .{});
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
 
     const prompt = parsed.value.object.get("prompt").?.array.items;
     try std.testing.expect(prompt.len > 0);
@@ -3035,18 +2981,18 @@ pub fn expectGatewayPromptFinalUserText(gateway: *const FakeGateway, index: usiz
 pub fn expectPromptExtends(previous_body: []const u8, next_body: []const u8) !void {
     const alloc = std.testing.allocator;
     var previous = try std.json.parseFromSlice(std.json.Value, alloc, previous_body, .{});
-    defer previous.deinit();
+    defer mem_utils.deinitParsed(previous);
     var next = try std.json.parseFromSlice(std.json.Value, alloc, next_body, .{});
-    defer next.deinit();
+    defer mem_utils.deinitParsed(next);
     const previous_prompt = previous.value.object.get("prompt").?.array.items;
     const next_prompt = next.value.object.get("prompt").?.array.items;
     try std.testing.expect(next_prompt.len >= previous_prompt.len);
     for (previous_prompt, next_prompt[0..previous_prompt.len]) |earlier, later| {
         var earlier_bytes: std.Io.Writer.Allocating = .init(alloc);
-        defer earlier_bytes.deinit();
+        defer mem_utils.deinit_writer_allocating(&earlier_bytes);
         try text_utils.writeJsonCompact(earlier, &earlier_bytes.writer);
         var later_bytes: std.Io.Writer.Allocating = .init(alloc);
-        defer later_bytes.deinit();
+        defer mem_utils.deinit_writer_allocating(&later_bytes);
         try text_utils.writeJsonCompact(later, &later_bytes.writer);
         try std.testing.expectEqualStrings(earlier_bytes.written(), later_bytes.written());
     }
@@ -3138,3 +3084,130 @@ pub const SteerAfterExecutionsPulse = struct {
         self.cancel_flag.store(true, .seq_cst);
     }
 };
+
+/// Trusts every hook in the files, as `fx hook trust` does, and starts the runner on them.
+pub fn startTrustedHooks(alloc: std.mem.Allocator, home: []const u8, workspace: []const u8) !host_hooks.Hooks {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer mem_utils.deinit_arena_ref(&arena_state);
+    const trusted = try host_hooks.commands.trustAll(arena_state.allocator(), home, workspace);
+    if (trusted != .ok) return error.HooksNotTrusted;
+    return host_hooks.Hooks.init(alloc, .{ .enabled = true, .home = home, .place = .elsewhere });
+}
+
+/// A temp profile and workspace for a user hooks runtime, set up as the user-hook tests set them up.
+pub const UserStopFixture = struct {
+    tmp: std.testing.TmpDir,
+    home: []u8,
+    workspace: []u8,
+
+    pub fn init(alloc: std.mem.Allocator) !UserStopFixture {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+        try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+        errdefer alloc.free(home);
+        const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+        errdefer alloc.free(workspace);
+        return .{ .tmp = tmp, .home = home, .workspace = workspace };
+    }
+
+    pub fn deinit(self: *UserStopFixture, alloc: std.mem.Allocator) void {
+        alloc.free(self.home);
+        alloc.free(self.workspace);
+        self.tmp.cleanup();
+        self.* = undefined;
+    }
+
+    /// Starts a v2 hook that runs one shell command for `event`.
+    pub fn startCommand(self: *UserStopFixture, alloc: std.mem.Allocator, event: []const u8, command: []const u8) !host_hooks.Hooks {
+        const file_path = try profile_paths.rootPath(alloc, self.home, &.{"hooks.json"});
+        defer alloc.free(file_path);
+        var escaped_cmd: std.ArrayList(u8) = .empty;
+        defer escaped_cmd.deinit(alloc);
+        for (command) |byte| {
+            if (byte == '"' or byte == '\\') try escaped_cmd.append(alloc, '\\');
+            try escaped_cmd.append(alloc, byte);
+        }
+        const hooks_json = try fmt_rt.allocPrint(alloc, "{{\"hooks\":{{\"{s}\":[{{\"id\":\"test-hook\",\"command\":\"/bin/sh\",\"args\":[\"-c\",\"{s}\"]}}]}}}}", .{ event, escaped_cmd.items });
+        defer alloc.free(hooks_json);
+        try io_mod.writeFileAtomic(alloc, file_path, hooks_json);
+        try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), file_path, std.Io.File.Permissions.fromMode(0o600), .{});
+        return try startTrustedHooks(alloc, self.home, self.workspace);
+    }
+};
+
+pub const StopHookMode = enum { allow, continue_once, always_continue };
+
+/// A user Stop hook in a temp profile, logging each input under the workspace.
+pub const UserStopHook = struct {
+    fixture: UserStopFixture,
+    hooks: host_hooks.Hooks,
+
+    pub fn init(alloc: std.mem.Allocator, mode: StopHookMode, reason: []const u8) !UserStopHook {
+        var fixture = try UserStopFixture.init(alloc);
+        errdefer fixture.deinit(alloc);
+        const script_path = try std.Io.Dir.path.join(alloc, &.{ fixture.workspace, "stop.sh" });
+        defer alloc.free(script_path);
+        const log_path = try std.Io.Dir.path.join(alloc, &.{ fixture.workspace, "stop-hook.log" });
+        defer alloc.free(log_path);
+        const body = switch (mode) {
+            .allow => try fmt_rt.allocPrint(alloc, "cat >> '{s}'; printf '\\n' >> '{s}'", .{ log_path, log_path }),
+            .continue_once => try fmt_rt.allocPrint(alloc, "input=$(cat)\nprintf '%s\\n' \"$input\" >> '{s}'\ncase \"$input\" in\n  *'\"continuation_active\":true'*) printf '%s' '{{}}' ;;\n  *) printf '%s' '{{\"decision\":\"continue\",\"reason\":\"{s}\"}}' ;;\nesac\n", .{ log_path, reason }),
+            .always_continue => try fmt_rt.allocPrint(alloc, "input=$(cat)\nprintf '%s\\n' \"$input\" >> '{s}'\nprintf '%s' '{{\"decision\":\"continue\",\"reason\":\"{s}\"}}'", .{ log_path, reason }),
+        };
+        defer alloc.free(body);
+        const text = try fmt_rt.allocPrint(alloc, "#!/bin/sh\n{s}\n", .{body});
+        defer alloc.free(text);
+        try io_mod.writeFileAtomic(alloc, script_path, text);
+        try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), script_path, std.Io.File.Permissions.fromMode(0o755), .{});
+        const file_path = try profile_paths.rootPath(alloc, fixture.home, &.{"hooks.json"});
+        defer alloc.free(file_path);
+        var escaped: std.ArrayList(u8) = .empty;
+        defer escaped.deinit(alloc);
+        for (script_path) |byte| {
+            if (byte == '"' or byte == '\\') try escaped.append(alloc, '\\');
+            try escaped.append(alloc, byte);
+        }
+        const hooks_json = try fmt_rt.allocPrint(alloc, "{{\"hooks\":{{\"Stop\":[{{\"id\":\"test-hook\",\"command\":\"/bin/sh\",\"args\":[\"{s}\"]}}]}}}}", .{escaped.items});
+        defer alloc.free(hooks_json);
+        try io_mod.writeFileAtomic(alloc, file_path, hooks_json);
+        try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), file_path, std.Io.File.Permissions.fromMode(0o600), .{});
+        const hooks = try startTrustedHooks(alloc, fixture.home, fixture.workspace);
+        return .{ .fixture = fixture, .hooks = hooks };
+    }
+
+    pub fn deinit(self: *UserStopHook, alloc: std.mem.Allocator) void {
+        self.hooks.deinit();
+        self.fixture.deinit(alloc);
+    }
+
+    pub fn lifecycle(self: *UserStopHook, alloc: std.mem.Allocator) runtime_lifecycle.LifecycleContext {
+        var context = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, self.fixture.workspace);
+        context.scope.session_id = "stop-test-session";
+        context.hooks = &self.hooks;
+        return context;
+    }
+
+    /// How many times the Stop hook ran.
+    pub fn runs(self: *UserStopHook, alloc: std.mem.Allocator) !usize {
+        const text = try self.log(alloc);
+        defer alloc.free(text);
+        return countNeedle(text, "\n");
+    }
+
+    /// What the Stop hook was given, one JSON input per run, or "" when it never ran.
+    pub fn log(self: *UserStopHook, alloc: std.mem.Allocator) ![]u8 {
+        return readHookOutput(alloc, &self.fixture, "workspace/stop-hook.log") catch |err| switch (err) {
+            error.FileNotFound => alloc.dupe(u8, ""),
+            else => err,
+        };
+    }
+};
+
+/// Reads what a test hook wrote, from under the fixture's tmp dir.
+pub fn readHookOutput(alloc: std.mem.Allocator, fixture: *UserStopFixture, name: []const u8) ![]u8 {
+    var file = try fixture.tmp.dir.openFile(io_mod.getIo(), name, .{});
+    defer file.close(io_mod.getIo());
+    return io_mod.readFileToEnd(alloc, &file, 65536);
+}

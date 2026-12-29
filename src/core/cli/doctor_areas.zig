@@ -18,7 +18,7 @@ pub fn deadlineSeconds(ms: i64) i64 {
 
 /// What an area's checks reach beyond the files on this machine, so a person
 /// or a model can tell which areas may wait on something outside fx.
-pub const Reach = enum {
+const Reach = enum {
     local,
     network,
     /// Starts each approved MCP server, which may also reach the network.

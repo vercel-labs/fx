@@ -409,19 +409,7 @@ const ReviewView = enum {
 };
 
 /// What a user's PreToolUse hook asked of the permission check for one call.
-pub const HookPermission = enum { none, allow, ask };
-
-/// What a user's PermissionRequest hook answered in place of a person.
-pub const PermissionRequestVerdict = union(enum) {
-    allow,
-    /// The reason fx gives the model.
-    deny: []const u8,
-    /// A hook that changed since it was trusted did not run, so it did not deny the request: fx stops the
-    /// request. The reason fx gives the model.
-    stopped: []const u8,
-    /// The turn was cancelled while the hooks ran, so the request ends as a person's cancelled prompt does.
-    cancelled,
-};
+pub const HookPermission = enum { none, allow };
 
 /// Refreshed credential borrowed from the turn's owner for one replayed review.
 pub const RefreshedCredential = struct {
@@ -444,17 +432,15 @@ pub const CredentialRefresher = struct {
     ) error{OutOfMemory}!?RefreshedCredential,
 };
 
-/// Asks the user's hooks about one permission prompt before a person sees it.
-pub const PermissionRequestHook = struct {
-    context: *anyopaque,
-    /// Whether a built-in tool needs a hook decision. Null if the host cannot check without running hooks.
-    checks_tool: ?*const fn (context: *anyopaque, name: []const u8) bool = null,
-    /// Null means no hook answered; fx then asks the person. Memory comes from `arena`.
-    run: *const fn (context: *anyopaque, arena: std.mem.Allocator, call: types.ToolCall, label: []const u8) ?PermissionRequestVerdict,
-};
-
 /// Borrowed view of the successful model turn. Every referenced slice must
 /// remain valid until `Reviewer.review` returns.
+/// Whether a PreToolUse hook would match `tool_name`, without reading a file
+/// or starting a hook.
+const PreToolUseHookMatch = struct {
+    context: *anyopaque,
+    matches: *const fn (context: *anyopaque, tool_name: []const u8) bool,
+};
+
 pub const ReviewTurnContext = struct {
     observer: ?*observation.Observer = null,
     model: []const u8,
@@ -466,8 +452,9 @@ pub const ReviewTurnContext = struct {
     review_attempt_available: bool = true,
     /// The PreToolUse hook's answer for this call; `none` when no hook answered.
     hook_permission: HookPermission = .none,
-    /// The user's PermissionRequest hooks for this call, or null when none can run.
-    permission_request_hook: ?PermissionRequestHook = null,
+    /// The front door's answer to whether a PreToolUse hook would match a
+    /// tool name, null when the host has no hooks.
+    pre_tool_use_hook_matches: ?PreToolUseHookMatch = null,
     /// Where the review shows that it waits to try again, or null when no
     /// one sees it.
     wait_status: ?WaitStatus = null,

@@ -23,6 +23,7 @@ const routed_model_mod = @import("routed_model.zig");
 const profiles = @import("../profiles/profiles.zig");
 const tool_set = @import("../tooling/tool_set.zig");
 const diagnostics = @import("../workspace/diagnostics.zig");
+const runtime_lifecycle = @import("../agent/runtime/lifecycle.zig");
 
 /// How many history turns an agent's session keeps in memory.
 pub const max_history_turns: usize = 8;
@@ -197,6 +198,8 @@ pub const Agent = struct {
     /// takes no lock.
     session_grants: std.ArrayList(types.PermissionGrant) = .empty,
     submission: submission_state.State = .{},
+    /// This chat's SessionStart hook state, kept across its turns.
+    session_hooks: runtime_lifecycle.SessionHooksState = .{},
     pending_images: std.ArrayList(types.ImageAttachment) = .empty,
     next_image_id: usize = 1,
     managed_executions: managed_execution.Runtime = managed_execution.Runtime.init(std.heap.c_allocator),

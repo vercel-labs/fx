@@ -1,37 +1,48 @@
-%% FolderTrust.tla, for one repo hook file (.fx/hooks.json) on one surface.
-%% Left out: the person's own hook file (it needs only its approval, not the
-%% folder), the other surfaces (each follows the same rule), and a trust step
-%% that the person never confirms.
+%% FolderTrust.tla, for one hook id in each hook file (.fx/hooks.json and the
+%% profile file) on two symmetric surfaces. The code is not landed yet.
+%% Left out: more than one hook id per file, the other surfaces (each follows
+%% the same rule), notices once per session, and scripts (trust covers the
+%% hook, not the script text).
 %% Rule breaks (planted bugs, from folder-trust-mutation-*.cfg):
 %%   NoRepoHookInUntrustedFolder: a surface that skips the check starts a hook
-%%     in a folder nobody trusted (skip-surface), or a check only at load starts
-%%     a hook after untrust (check-at-load).
-%%   NoHookFromChangedFile: a check that does not compare the snapshot starts
-%%     the old hook after the person approved the new file (approve-now).
-%%   ChangedGuardDenies: a changed guard counts as one that waits, so the
-%%     action it guards goes ahead (changed-passes).
+%%     in a folder nobody trusted (skip-surface).
+%%   TrustCheckBeforeStart: a check only at load starts a hook after untrust or
+%%     a file change (check-at-load), or a check that does not compare the
+%%     snapshot starts the old hook after the person approved the new one
+%%     (approve-now).
+%%   ChangedHookBlocks: a changed hook counts as one that waits, so the action
+%%     it guards goes ahead (changed-passes).
+%%   NoNewHookRuns: a hook that was never approved starts (new-runs).
+%%   NewHookDoesNotBlock: a hook that was never approved blocks its action
+%%     (new-blocks).
 stateDiagram-v2
-    [*] --> Waiting: fx opens a folder with hooks
-    Waiting: Hooks wait for trust (notice - run /trust)
-    Listed: /trust lists each hook file and its hooks
-    Running: Hooks run
-    Held: Hook file changed - its hooks do not run, and the actions they guard are denied (notice)
-    Stale: The file changed again - fx still holds the old hooks
+    [*] --> New: fx opens a folder with an unapproved hook
+    New: Hook waits for trust (notice - run /trust); it does not run and does not block
+    Listed: /trust lists each hook with its file, id, and hash
+    Running: Hook runs - its (path, id, sha256) is approved and the hash is current
+    Held: Hook hash changed - it does not run, and the action it guards is blocked (notice)
+    Gone: Approved hook disappeared from its file (notice); it does not run and does not block
+    Stale: Policy file changed again - fx still holds the old snapshot
 
-    Waiting --> Listed: you run /trust
-    Listed --> Running: you answer /trust yes
-    Listed --> Waiting: the file changes before you answer (refused - review again)
+    New --> Listed: you run /trust
+    Listed --> Running: you answer /trust yes, with the exact hashes
+    Listed --> New: a hook changes before you answer (refused - review again)
     Running --> Held: someone edits the hook file (git pull, editor, agent)
     Held --> Listed: you run /trust
-    Running --> Waiting: you run fx hook untrust
-    Held --> Stale: you trust the new file in another fx, before this one refreshes
-    Stale --> Running: the next turn reloads the file
+    Running --> New: you run fx hook untrust
+    Running --> Gone: someone removes the hook from its file
+    Held --> Stale: you trust the new hash in another fx, before this one refreshes
+    Stale --> Running: the next load checks the current file and trust file
 
-    Waiting --> BreakSkip: a surface starts the hook with no check
+    New --> BreakSkip: a surface starts the hook with no check
     BreakSkip: RULE BROKEN NoRepoHookInUntrustedFolder (skip-surface)
-    Running --> BreakLoadOnly: you untrust, and the hook starts on its load-time answer
-    BreakLoadOnly: RULE BROKEN NoRepoHookInUntrustedFolder (check-at-load)
-    Stale --> BreakStale: the old hook starts because the new file is approved
-    BreakStale: RULE BROKEN NoHookFromChangedFile (approve-now)
+    Running --> BreakLoadOnly: you untrust or edit after the load, and the hook starts on its load-time answer
+    BreakLoadOnly: RULE BROKEN TrustCheckBeforeStart (check-at-load)
+    Stale --> BreakStale: the old snapshot hook starts because the new hash is approved
+    BreakStale: RULE BROKEN TrustCheckBeforeStart (approve-now)
     Held --> BreakPass: the guarded action goes ahead as if the hook waited for trust
-    BreakPass: RULE BROKEN ChangedGuardDenies (changed-passes)
+    BreakPass: RULE BROKEN ChangedHookBlocks (changed-passes)
+    New --> BreakNewRuns: a new hook starts
+    BreakNewRuns: RULE BROKEN NoNewHookRuns (new-runs)
+    New --> BreakNewBlocks: a new hook blocks its action
+    BreakNewBlocks: RULE BROKEN NewHookDoesNotBlock (new-blocks)

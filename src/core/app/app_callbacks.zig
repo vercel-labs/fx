@@ -1799,7 +1799,7 @@ pub fn Bindings(comptime App: type) type {
         fn agentPushHookNotice(ctx: *anyopaque, tone: agent_runtime.HookNoticeTone, text: []const u8) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            // The hook's text is escaped where the notice is built (user_hooks.zig), so it is safe to draw here (RULES S8).
+            // The hook's text is escaped where the notice is built, so it is safe to draw here (RULES S8).
             try app_worker_runtime.Runtime(App).pushSemanticNotice(app, agent, .{
                 .topic = "hooks",
                 .tone = switch (tone) {
@@ -1862,8 +1862,10 @@ pub fn Bindings(comptime App: type) type {
             var kept = try app_session_runtime.Runtime(App).giveBackOpenTurn(agent, prompt, taken);
             defer kept.deinit();
             // pushEvent copies the payload into the queue's ownership.
-            app_worker_runtime.Runtime(App).pushEvent(app, agent, .{ .prompt_given_back = .{
+            const active_turn = if (comptime @hasDecl(@TypeOf(agent.worker), "activeTurnId")) agent.worker.activeTurnId() else 0;
+            app_worker_runtime.Runtime(App).pushEvent(app, agent, .{ .prompt_given_back = &.{
                 .text = @constCast(prompt),
+                .turn_id = if (active_turn != 0) active_turn else null,
                 .input_id = kept.input_id,
                 .session_id = kept.session_id,
             } }) catch |err| {
@@ -1878,7 +1880,7 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             // pushEvent copies the payload into the queue's ownership.
-            try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{ .prompt_given_back = .{
+            try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{ .prompt_given_back = &.{
                 .text = @constCast(prompt),
                 .copy = copy,
             } });
@@ -4372,6 +4374,7 @@ const CommitSplitTestApp = struct {
         session: session_runtime.SessionRuntime = .{ .max_history_turns = 8 },
         session_persistence: app_session_runtime.Persistence = .{},
         worker: worker_runtime.WorkerRuntime = .{},
+        pending_images: std.ArrayList(types.ImageAttachment) = .empty,
         stream: types.StreamState = .{},
         approval_prompt: struct {
             pub fn isActive(_: *const @This()) bool {

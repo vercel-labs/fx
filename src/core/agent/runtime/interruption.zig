@@ -1,6 +1,6 @@
 const std = @import("std");
 const build_options = @import("build_options");
-const lifecycle_hooks = @import("../../hooks/hooks.zig");
+const lifecycle_hooks = @import("lifecycle.zig");
 const types = @import("../../shared/types.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const execution_memory_helpers = @import("../execution_memory.zig");

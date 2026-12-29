@@ -42,7 +42,6 @@
 #   note-after-take      the idle note is decided after the next turn took the
 #                        waiting messages, so it says idle while a turn starts   IdleNoteHonest
 #   names-busy           a new subagent's start names every other open one      NamesTheIdle
-#   no-cap               a subagent's turn is continued past the hook's cap     ContinueCapped
 #
 # stop-message-before-idle.cfg and -before-names.cfg are fx before the idle
 # note: no report says its subagent is idle, and no start names any.
@@ -345,7 +344,6 @@ StopMessage stop-message-before-idle IdleNoteHonest
 StopMessage stop-message-before-names NamesTheIdle
 StopMessage stop-message-mutation-note-after-take IdleNoteHonest
 StopMessage stop-message-mutation-names-busy NamesTheIdle
-StopMessage stop-message-mutation-no-cap ContinueCapped
 MainMail main-mail -
 MainMail main-mail-acp -
 MainMail main-mail-today JoinsOpenTurn
@@ -473,19 +471,13 @@ TuiParentApproval tui-approval-simulate-nonideal simulate -simulate num=20000 -d
 #                                                    CardYieldsToPicker
 #     lend-under-own    a view lends the card under its own prompt, such as
 #                       the sign-in a card's Sign in opens  OneAtATime
-#     lend-under-hook   a view lends the card while a hook checks its pick
-#                                                    CardYieldsToHeldPick
-#     lend-beside-hook  a view lends another card beside a held pick
-#                                            NothingLentBesideHeldPick
-#     check-outlives-close  a child's hook check runs on after it closed
-#                                                    HeldOnlyWhileOpen
 #     stale-pick        a continue keeps its pick       OnceForTheWait
 #     own-model-keeps-pick  the own-screen model does not beat an older pick
 #                                                    LatestChoiceWins
 #   The simulate pair runs under ideal and non-ideal conditions.
 #
-#   view-waits-held-deep is design A three passes deeper with two children,
-#   deep enough for a held pick beside another child's wait.
+#   view-waits-held-deep is design A three passes deeper with two children in
+#   main's tree only: deep coverage of two children.
 #
 #   view-waits-chart is the same design with one child in each tree, small enough
 #   to draw every state as a chart.
@@ -508,9 +500,6 @@ ViewWaits view-waits-mutant-view-only OwnScreenActable
 ViewWaits view-waits-mutant-row-as-wait ShownOnlyWhileWaiting
 ViewWaits view-waits-mutant-lend-under-picker CardYieldsToPicker
 ViewWaits view-waits-mutant-lend-under-own OneAtATime
-ViewWaits view-waits-mutant-lend-under-hook CardYieldsToHeldPick
-ViewWaits view-waits-mutant-lend-beside-hook NothingLentBesideHeldPick
-ViewWaits view-waits-mutant-check-outlives-close HeldOnlyWhileOpen
 ViewWaits view-waits-mutant-stale-pick OnceForTheWait
 ViewWaits view-waits-mutant-own-model-keeps-pick LatestChoiceWins
 ViewWaits view-waits-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1

@@ -178,6 +178,7 @@ jobs:
             scripts/check-compactor-boundary.sh
             scripts/check-continuation-boundary.sh
             scripts/check-declaration-use.sh
+            scripts/check-folder-trust-boundary.sh
             scripts/check-gateway-routing-boundary.sh
             scripts/check-hooks-boundary.sh
             scripts/check-image-fit-boundary.sh
@@ -330,6 +331,9 @@ jobs:
 
       - name: Check hooks boundary
         run: ./scripts/check-hooks-boundary.sh
+
+      - name: Check folder trust boundary
+        run: ./scripts/check-folder-trust-boundary.sh
 
       - name: Check request door boundary
         run: ./scripts/check-request-door-boundary.sh
@@ -1404,20 +1408,49 @@ jobs:
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/agents/
 
   tla-hooks:
-    name: TLA+ hooks model
-    needs: [plan]
+    name: TLA+ hooks models and drivers
+    needs: [plan, build]
     if: contains(fromJSON(needs.plan.outputs.groups), 'tla-hooks')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
     steps:
       - uses: actions/checkout@v4
 
-      - name: Model-check one turn with user hooks and its planted bugs
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Download TLC
         run: |
           set -euo pipefail
           jar="$RUNNER_TEMP/tla2tools.jar"
           scripts/download-tla2tools.sh "$jar"
-          TLA2TOOLS_JAR="$jar" tests/tla/hooks/check.sh
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Install tmux
+        run: |
+          command -v tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }
+          tmux -V
+
+      - name: Model-check the hook run, the turn, and folder trust with their planted bugs
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/hooks/check.sh
+
+      - name: Walk fx along the hook models and the written sequences
+        env:
+          FX_REQUIRE_TMUX: "1"
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/hooks/
 
   tla-shell-command:
     name: TLA+ shell command models

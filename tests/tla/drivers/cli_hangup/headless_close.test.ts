@@ -253,9 +253,9 @@ async function eventually(ready: () => boolean, ms: number): Promise<boolean> {
 // NoStepAfterClose for the steps beside the turn's own sends. The close
 // saves while the first request is on the wire; its reply, a shell call that
 // auto mode reviews, arrives after the save. Without hooks the turn's next
-// step is the safety review's request; with hooks it is the PostModelRequest
-// hook. Each must hold, so no request reaches the server and no hook runs
-// after the save, until the closer ends fx by the signal.
+// step is the safety review's request; with hooks it is the PreToolUse hook
+// before the reply's tools. Each must hold, so no request reaches the server
+// and no hook runs after the save, until the closer ends fx by the signal.
 for (const hooked of [false, true]) {
   const name = hooked ? "hooks" : "review";
   test(`fx ask sends no model request and runs no hook once its close saved (${name})`, async () => {
@@ -278,11 +278,16 @@ for (const hooked of [false, true]) {
       NO_COLOR: "1",
     };
     if (hooked) {
-      const hook = (event: string) => [{ hooks: [{ type: "command", command: `echo ${event} >> ${shellQuote(hookLog)}` }] }];
+      const hook = (event: string) => ({ command: "/bin/sh", args: ["-c", `echo ${event} >> ${shellQuote(hookLog)}`] });
       mkdirSync(join(workspace, ".fx"));
       writeFileSync(
         join(workspace, ".fx", "hooks.json"),
-        JSON.stringify({ hooks: { PreModelRequest: hook("PreModelRequest"), PostModelRequest: hook("PostModelRequest"), PreToolUse: hook("PreToolUse") } }),
+        JSON.stringify({
+          hooks: {
+            UserPromptSubmit: [{ id: "prompt", ...hook("UserPromptSubmit") }],
+            PreToolUse: [{ id: "pre", tool: "shell", ...hook("PreToolUse") }],
+          },
+        }),
       );
       execFileSync(binary, ["hook", "trust"], { cwd: workspace, env: testEnvironment(env), stdio: "ignore" });
     }
@@ -356,7 +361,7 @@ for (const hooked of [false, true]) {
       await within(eventually(() => existsSync(held), TIMEOUT), "the closer's save");
       closed = true;
       const hooksAtClose = lines(hookLog);
-      if (hooked) expect(hooksAtClose).toEqual(["PreModelRequest"]);
+      if (hooked) expect(hooksAtClose).toEqual(["UserPromptSubmit"]);
       answerFirst();
       // Waits until the turn holds at its next step, or a step got past the
       // hold: a request reached the server or a hook ran.

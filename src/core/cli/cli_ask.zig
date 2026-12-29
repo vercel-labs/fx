@@ -6,7 +6,6 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const std_builtin = @import("builtin");
 const command_admission = @import("../permissions/command_admission.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
-const runtime_user_hooks = @import("../agent/runtime/user_hooks.zig");
 const agent_stream_provider = @import("../agent/stream_provider.zig");
 const startup_state = @import("../config/startup_state.zig");
 const shared_theme = @import("../shared/theme.zig");
@@ -41,9 +40,12 @@ const gateway_error_format = @import("../shared/gateway_error_format.zig");
 const http_pool = @import("../shared/http_pool.zig");
 const gateway_client = @import("../../gateway/client.zig");
 const image_attachments = @import("../images/image_attachments.zig");
-const hooks = @import("../hooks/hooks.zig");
+const runtime_lifecycle = @import("../agent/runtime/lifecycle.zig");
+const notification_contract = @import("../notifications/notification_contract.zig");
 const io_mod = @import("../shared/io.zig");
-const hooks_host = @import("../hooks_host/hooks_host.zig");
+const profile_paths = @import("../shared/profile_paths.zig");
+const host_hooks = @import("../hooks_host/hooks.zig");
+const folder_trust = @import("../folder_trust/folder_trust.zig");
 const closer = @import("../agent/runtime/closer.zig");
 const select_watch = @import("../shared/select_watch.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
@@ -183,10 +185,9 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
         // After a close signal, the closer saves the turn open and ends fx by that signal. A cancel now would end
         // the turn the close leaves open for the next launch (`tests/tla/recovery/HeadlessClose.tla` CloseResumes).
         if (closer.closeTaken()) return;
-        // Stops the hook groups too, so a hook that runs after the cancel (SessionEnd) ends with the turn (RULES D7). A
-        // cancel stops only what the turns own: fx's own children, a terminal or a server, are left to fx's exit,
+        // The turn's hooks and commands watch this flag and end their own process groups (RULES D7). A cancel
+        // stops only what the turns own: fx's own children, a terminal or a server, are left to fx's exit,
         // which ends each by its own stop (`tests/tla/recovery/HeadlessClose.tla` CancelScope).
-        hooks_host.killLiveGroups();
         cancel_requested.store(true, .seq_cst);
         // The session's cancel marker writes the turn's durable cancel
         // mark; this handler only asks for it and wakes the marker: atomic
@@ -208,7 +209,7 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
         // On the closer thread this is plain code, and the drop is traced.
         ask_presentation.dropOpenPasteAtClose(closer.onCloserThread());
         ask_presentation.giveBackTerminal();
-        hooks_host.exitBySignal(sig);
+        host_hooks.exitBySignal(sig);
     }
 
     /// Fallback `sigaction` handler when the closer thread cannot start: drops
@@ -221,7 +222,7 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
             _ = io_mod.dropQueuedInput(std.posix.STDIN_FILENO);
         }
         ask_presentation.giveBackTerminal();
-        hooks_host.exitBySignal(sig);
+        host_hooks.exitBySignal(sig);
     }
 
     const Scope = struct {
@@ -417,10 +418,8 @@ fn runAskChild(
         .context_registry = ctx.deps.context_registry,
         .context_enabled = ctx.context_enabled,
         .project_context = ctx.modelVisibleProjectContext(),
-        .lifecycle_view = ctx.lifecycle_view,
         .workspace_capture = if (ctx.workspaceCaptureContext()) |context| .{ .home = context.home, .path = context.path } else null,
-        // Hook trust is enforced unconditionally in subagent_agent_adapter (.trust_required = true).
-        .user_hooks = if (ctx.user_hooks) |*rt| rt else null,
+        .hooks = if (ctx.hooks) |*h| h else null,
         .recovery_retry_budget_ms = ctx.recovery_retry_budget_ms,
     }, turn, message, admission, cancel);
 }
@@ -616,7 +615,7 @@ const ToolCallRecord = struct {
     result_preview: ?ask_tool_call_json.ResultPreview = null,
     /// The tool's own whole output, masked before any cut, so a secret whose
     /// key the runtime's budget cut away stays masked. `result` shows it
-    /// only when no PostToolUse hook replaced the output.
+    /// once the runtime settles the call.
     own_result_preview: ?ask_tool_call_json.ResultPreview = null,
     action: ?ShellAction = null,
     error_category: ?workspace_diagnostics.ToolCallOutcome = null,
@@ -635,17 +634,12 @@ const ToolCallClock = struct {
     ended_ms: ?i64 = null,
 };
 
-/// One call the runtime settled: its `tool_result` observation. A hook's
-/// replacement is masked on its own, as `preview`; otherwise the record's
-/// own masked output stands for what the model read.
+/// One call the runtime settled: its `tool_result` observation.
 const FinalToolResult = struct {
     call_id: []u8,
-    hook_replaced: bool,
-    preview: ?ask_tool_call_json.ResultPreview,
 
     fn deinit(self: FinalToolResult, alloc: Allocator) void {
         mem_utils.free(alloc, self.call_id);
-        if (self.preview) |preview| preview.deinit(alloc);
     }
 };
 
@@ -725,7 +719,7 @@ const PermissionApprovalPromptResult = enum {
     deny,
     unavailable,
 };
-const NotifyAttentionFn = *const fn (?*anyopaque) void;
+const NotifyAttentionFn = *const fn (?*anyopaque, ?[]const u8) void;
 /// The terminal's approval prompt. Its last argument, when given, ends the
 /// prompt with `error.Cancelled`, its answer unread.
 const PermissionApprovalPromptFn = *const fn (
@@ -1073,9 +1067,11 @@ const AskContext = struct {
     web_fetch_runtime: web_fetch_runtime.Runtime = web_fetch_runtime.Runtime.init(.{}),
     web_search_runtime: web_search_runtime.Runtime,
     capability_resolver: gateway_provider.CapabilityResolver = .{},
-    lifecycle_view: hooks.RuntimeView,
-    /// The user's hooks runtime for this run, or null when hooks are off.
-    user_hooks: ?hooks_host.Runtime = null,
+    hooks: ?host_hooks.Hooks = null,
+    session_hooks: runtime_lifecycle.SessionHooksState = .{},
+    hook_notice_mutex: std.Io.Mutex = .init,
+    /// An ID for this run only when it saves no session. Empty before it is made.
+    ephemeral_session_id: ?[]u8 = null,
     active_turn_id: u64 = 0,
     /// The turn of this `fx ask` process, set once at its start. Mail turns that
     /// follow run under it too (the known U4 gap).
@@ -1108,7 +1104,7 @@ const AskContext = struct {
             ),
             .managed_executions = managed_execution.Runtime.init(alloc),
             .ephemeral_command_replay = command_replay_store.EphemeralStore.init(alloc),
-            .lifecycle_view = hooks.RuntimeView.empty(),
+            .session_hooks = runtime_lifecycle.SessionHooksState.init(alloc),
         };
         self.worker.initInto();
         self.session.initInto(cfg.max_history_turns);
@@ -1123,11 +1119,17 @@ const AskContext = struct {
         return self;
     }
 
-    fn dispatchAttentionRequired(self: *AskContext, kind: hooks.AttentionKind) void {
+    fn dispatchAttentionRequired(self: *AskContext, kind: notification_contract.AttentionKind, detail: ?[]const u8) void {
         agent_runtime.dispatchAttentionRequiredCheckpoint(self.lifecycleContext(), .{
             .turn_id = self.active_turn_id,
             .kind = kind,
         });
+        agent_runtime.notifyAttention(
+            if (self.hooks) |*h| h else null,
+            agent_runtime.hookScope(self.lifecycleContext()),
+            kind,
+            detail,
+        );
     }
 
     fn deinit(self: *AskContext) void {
@@ -1162,8 +1164,11 @@ const AskContext = struct {
         if (self.refreshed_credential) |*credential| credential.deinit(self.alloc);
         self.capability_resolver.discardForExit(self.alloc);
         if (comptime experiment_build.included) {
-            if (self.user_hooks) |*rt| rt.deinit();
+            if (self.hooks) |*h| h.deinit();
         }
+        self.session_hooks.deinit();
+        if (self.ephemeral_session_id) |id| self.alloc.free(id);
+        self.ephemeral_session_id = null;
         self.tool_identities.deinit(self.alloc);
         if (self.v2) |v2| v2.close();
         self.v2 = null;
@@ -1209,15 +1214,15 @@ const AskContext = struct {
 
     fn lifecycleContext(self: *AskContext) agent_runtime.LifecycleContext {
         return .{
-            .view = self.lifecycle_view,
             .scope = .{
                 .kind = .ask,
                 .workspace_root = self.workspace_root,
                 .session_id = self.activeSessionId(),
             },
+            .unsaved_hook_session_id = self.ephemeral_session_id,
             .outcome_allocator = self.alloc,
-            .user_hooks = if (self.user_hooks) |*rt| rt else null,
-            .trust_required = true,
+            .hooks = if (self.hooks) |*h| h else null,
+            .session_hooks = &self.session_hooks,
         };
     }
 
@@ -1303,6 +1308,12 @@ const AskContext = struct {
     /// The saved session's id.
     fn activeSessionId(self: *const AskContext) ?[]const u8 {
         return if (self.v2) |v2| v2.id() else null;
+    }
+
+    /// The id hooks and traces use: the session's id, or this run's own id
+    /// when it saves no session or could not open one.
+    fn hookSessionId(self: *const AskContext) ?[]const u8 {
+        return self.activeSessionId() orelse self.ephemeral_session_id;
     }
 
     /// The saved session's side-file capability, if any.
@@ -1968,7 +1979,7 @@ fn runWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Config, deps: 
     defer interrupt_scope.restoreAndRedeliver();
 
     var problem: AskUsageProblem = .none;
-    const agent_is_fx = hooks_host.trust.refusedForAgent(io_mod.getenv("AI_AGENT"));
+    const agent_is_fx = folder_trust.refusedForAgent(io_mod.getenv("AI_AGENT"));
     var options = parseAskOptions(alloc, args, std.Io.File.stdin(), agent_is_fx, &problem) catch |err| {
         return handleParseAskError(alloc, args, cfg, deps, problem, err);
     };
@@ -2483,6 +2494,56 @@ fn takeStartupRead(scope: *AskExitScope, provider: model_provider.ProviderId, pr
     return read;
 }
 
+fn initAskHooks(alloc: Allocator, enabled: bool, home: ?[]const u8) !host_hooks.Hooks {
+    return host_hooks.Hooks.init(alloc, .{
+        .enabled = enabled,
+        .home = home,
+        .place = .elsewhere,
+    });
+}
+
+fn askHookScope(ctx: *AskContext) host_hooks.Scope {
+    const session_id = ctx.hookSessionId() orelse "unsaved";
+    return .{ .session_id = session_id, .cwd = ctx.workspace_root, .agent = session_id };
+}
+
+/// Checks the hook files before the run takes the prompt. Returns the run's
+/// result when a hook file stops it before any model request.
+fn checkAskHooks(ctx: *AskContext, alloc: Allocator) !?PromptRunResult {
+    const hooks = if (ctx.hooks) |*value| value else return null;
+    try ctx.checkCancellation();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer mem_utils.deinit_arena_ref(&arena_state);
+    const scope = askHookScope(ctx);
+    const report = try hooks.check(arena_state.allocator(), scope, .{ .flag = ctx.cancelFlag() });
+    try ctx.checkCancellation();
+    for (report.messages) |message| {
+        pushHookNotice(@ptrCast(ctx), .neutral, message) catch |err| {
+            debug_trace.logf("hooks", "dropped a hook notice: {t}", .{err});
+        };
+    }
+    const stop = report.stop orelse return null;
+    hooks.step(scope, .turn_end);
+    recordNotice(ctx, "hooks", "warning", stop);
+    try ctx.writeStderr(stop);
+    try ctx.writeStderr("\n");
+    ctx.failed = true;
+    ctx.typed_error_code = "HookFileInvalid";
+    var result = try takePromptRunResult(ctx, alloc);
+    if (ctx.hookSessionId()) |id| {
+        const copy = try alloc.dupe(u8, id);
+        if (result.session_id.len > 0) alloc.free(result.session_id);
+        result.session_id = copy;
+    }
+    return result;
+}
+
+fn deliverAskHookNotice(raw: *anyopaque, _: []const u8, text: []const u8) void {
+    pushHookNotice(raw, .warning, text) catch |err| {
+        debug_trace.logf("hooks", "dropped notification hook notice: {t}", .{err});
+    };
+}
+
 fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: ?PermissionMode, initial_cfg: Config, options: RunOptions) !PromptRunResult {
     @branchHint(.cold);
     var cfg = initial_cfg;
@@ -2643,18 +2704,14 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     ctx.context_enabled = startup.context_enabled;
     if (comptime experiment_build.included) {
         ctx.workspace_capture = startup.workspace_capture;
-        ctx.user_hooks = hooks_host.Runtime.init(std.heap.c_allocator, .{
-            .enabled = startup.experimental_hooks,
-            .home = io_mod.homeDir(),
-            .workspace_root = ctx.workspace_root,
-        }) catch |err| blk: {
-            debug_trace.logf("hooks", "could not start hooks: {t}", .{err});
-            break :blk null;
-        };
+        ctx.hooks = try initAskHooks(std.heap.c_allocator, startup.experimental_hooks, io_mod.homeDir());
+        if (ctx.hooks) |*hooks| hooks.notice_sink = .{ .ctx = &ctx, .deliver = deliverAskHookNotice };
         if (comptime !host_target.is_wasm) {
             if (startup.sandbox_execution) ctx.sandbox_policy = sandbox_policy.loadForProcess(alloc);
         }
     }
+    ctx.session_hooks.resumed = options.resume_target != null;
+    if (!options.save_session) ctx.ephemeral_session_id = try session_store.generateSessionId(alloc);
     ctx.session.setConversationLanguageFromUserMessage(owned_prompt);
     if (options.save_session) {
         try ctx.checkCancellation();
@@ -2681,6 +2738,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         if (startup.ultrafast_process_override) |ultrafast| ctx.turn_settings.ultrafast_mode = ultrafast;
         ctx.session.setConversationLanguageFromUserMessage(owned_prompt);
     }
+    if (ctx.hookSessionId() == null) ctx.ephemeral_session_id = try session_store.generateSessionId(alloc);
+    if (try checkAskHooks(&ctx, alloc)) |stopped| return stopped;
 
     // Ask flags win over startup and over a resumed session's preferences.
     // Each value goes to `session_codec.runChoices` with its source, and what
@@ -2980,7 +3039,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     loaded_skills.dir = &.{};
     if (startup.context_enabled) {
         try ctx.checkCancellation();
-        var instructions: runtime_user_hooks.InstructionFilterState = .{ .lifecycle = ctx.lifecycleContext() };
         const read_rules: permissions.InstructionReadRules = .{
             .mode = ctx.permission_mode,
             .rules = ctx.permission_rules,
@@ -2990,7 +3048,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             .workspace_root = startup.workspace_root,
             .access_scope = ctx.workspace_access.scope(ctx.workspace_root),
             .context_limits = ctx.context_limits,
-            .instruction_filter = instructions.filter(),
             .read_policy = read_rules.policy(),
         });
         try ctx.checkCancellation();
@@ -3473,9 +3530,9 @@ fn takeToolCallRecords(ctx: *AskContext, alloc: Allocator) ![]ToolCallRecord {
 
 /// Gives each record the result of its call: the n-th record of a call id
 /// takes the n-th settled result of that id, since both keep the order the
-/// calls settled in. A hook's replacement shows when a hook replaced the
-/// output, else the record's own masked output; a record the runtime never
-/// settled shows none. Results left over, for a call with no record, are freed.
+/// calls settled. The record's own masked output shows when the runtime
+/// settled the call; a record it never settled shows none. Results left over,
+/// for a call with no record, are freed.
 fn attachFinalResultsLocked(ctx: *AskContext) void {
     var used = std.bit_set.Dynamic.initEmpty(ctx.alloc, ctx.final_tool_results.items.len) catch {
         // Out of memory: the records go out without `result`, never with the tool's own output.
@@ -3492,13 +3549,8 @@ fn attachFinalResultsLocked(ctx: *AskContext) void {
         for (ctx.final_tool_results.items, 0..) |*final, index| {
             if (used.isSet(index) or !std.mem.eql(u8, final.call_id, record.call_id)) continue;
             used.set(index);
-            if (final.hook_replaced) {
-                record.result_preview = final.preview;
-                final.preview = null;
-            } else {
-                record.result_preview = own;
-                own_shown = true;
-            }
+            record.result_preview = own;
+            own_shown = true;
             break;
         }
         if (!own_shown) if (own) |preview| preview.deinit(ctx.alloc);
@@ -3512,8 +3564,8 @@ fn clearFinalResultsLocked(ctx: *AskContext) void {
 }
 
 /// The observer that `agentRuntimeDeps` hands the runtime in `--json` and
-/// `--stream-events` modes, so `result` shows only the output the model
-/// read after PostToolUse hooks.
+/// `--stream-events` modes, so `result` shows only the calls the runtime
+/// settled.
 fn toolResultObserver(ctx: *AskContext) *observation.Observer {
     ctx.tool_result_observer = .{ .sink = .{ .context = @ptrCast(ctx), .emit_fn = observeToolResult } };
     return &ctx.tool_result_observer;
@@ -3525,23 +3577,19 @@ fn observeToolResult(raw_ctx: *anyopaque, _: usize, event: observation.Event) vo
         .tool_result => |value| value,
         else => return,
     };
-    appendFinalToolResult(ctx, result.call.id, result.output, result.hook_replaced) catch |err| {
+    appendFinalToolResult(ctx, result.call.id) catch |err| {
         // The record then has no `result`, never the tool's own output.
         debug_trace.logf("cli_ask", "tool-call final result dropped name={s} err={t}", .{ result.call.name, err });
     };
 }
 
-/// Notes that the runtime settled `call_id`. A hook's replacement is masked
-/// here, on its own; the tool's own output was masked whole when its record
-/// was made, before the runtime's budget could cut a secret from its key.
-fn appendFinalToolResult(ctx: *AskContext, call_id: []const u8, output: []const u8, hook_replaced: bool) Allocator.Error!void {
-    const preview = if (hook_replaced) try ask_tool_call_json.previewResult(ctx.alloc, output) else null;
-    errdefer if (preview) |value| value.deinit(ctx.alloc);
+/// Notes that the runtime settled `call_id`.
+fn appendFinalToolResult(ctx: *AskContext, call_id: []const u8) Allocator.Error!void {
     const owned_id = try ctx.alloc.dupe(u8, call_id);
     errdefer mem_utils.free(ctx.alloc, owned_id);
     ctx.tool_call_records_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.tool_call_records_mutex.unlock(io_mod.getIo());
-    try ctx.final_tool_results.append(ctx.alloc, .{ .call_id = owned_id, .hook_replaced = hook_replaced, .preview = preview });
+    try ctx.final_tool_results.append(ctx.alloc, .{ .call_id = owned_id });
 }
 
 fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
@@ -3867,7 +3915,7 @@ fn finalizeTurn(raw_ctx: *anyopaque, finished: types.TurnFinished) !void {
 
 /// Takes the subagent mail that joined the running turn at a model or final
 /// boundary. An ask has no one to steer it, so a cancel always ends the
-/// turn, as it does with no hook.
+/// turn.
 fn takeSteeringBoundary(
     raw_ctx: *anyopaque,
     arena: Allocator,
@@ -4220,9 +4268,9 @@ fn writeAskStderr(raw_ctx: ?*anyopaque, text: []const u8) anyerror!void {
     try ctx.writeStderr(text);
 }
 
-fn notifyAskPermissionAttention(raw: ?*anyopaque) void {
+fn notifyAskPermissionAttention(raw: ?*anyopaque, detail: ?[]const u8) void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw.?));
-    ctx.dispatchAttentionRequired(.permission);
+    ctx.dispatchAttentionRequired(.permission, detail);
 }
 
 fn cliPermissionPromptAllowed(
@@ -5659,6 +5707,8 @@ fn pushTurnFailureNotice(raw_ctx: *anyopaque, text: []const u8) !void {
 
 fn pushHookNotice(raw_ctx: *anyopaque, tone: agent_runtime.HookNoticeTone, text: []const u8) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    ctx.hook_notice_mutex.lockUncancelable(io_mod.getIo());
+    defer ctx.hook_notice_mutex.unlock(io_mod.getIo());
     recordNotice(ctx, "hooks", switch (tone) {
         .neutral => "neutral",
         .warning => "warning",
@@ -6147,6 +6197,7 @@ fn readAskMcpAnswers(
             return false;
         }
         try ctx.writeStderr("\n");
+        ctx.dispatchAttentionRequired(.question, entry.question);
         try writeServerText(ctx, alloc, entry.question, .lines);
         try ctx.writeStderr("\n");
         for (entry.options, 0..) |option, index| {
@@ -6167,7 +6218,6 @@ fn readAskMcpAnswers(
         } else {
             try ctx.writeStderr("Enter a value: ");
         }
-        ctx.dispatchAttentionRequired(.question);
         const line = (try readAskTerminalLine(
             ctx,
             alloc,
@@ -7022,13 +7072,13 @@ fn promptRealPermissionApproval(
     // Only keys typed after the prompt showed approve: what waits now came
     // before it.
     const before = dropWaitingDecisionInput("before the approval prompt");
+    notify_attention(attention_ctx, request.label);
     try writeCliPermissionPrompt(alloc, stderr_ctx, write_stderr, &request, review, stop);
     if (before.tainted) {
         debug_trace.logf("cli_ask", "approval counts as no: input from a paste was still arriving", .{});
         try write_stderr(stderr_ctx, "\n" ++ tainted_decision_notice);
         return .deny;
     }
-    notify_attention(attention_ctx);
 
     var read_buf: [256]u8 = undefined;
     const read = if (stop) |ends| readApprovalLineUntil(&read_buf, ends) else readApprovalLine(&read_buf);
@@ -7417,7 +7467,7 @@ const TestPermissionPrompt = struct {
         self.label = request.label;
         if (self.result != .unavailable) {
             try writeCliPermissionPrompt(alloc, stderr_ctx, write_stderr, &request, review, cancel);
-            notify_attention(attention_ctx);
+            notify_attention(attention_ctx, request.label);
         }
         return self.result;
     }
@@ -7457,19 +7507,6 @@ const TestYoloPersistence = struct {
 const TestFailingStderr = struct {
     fn write(_: ?*anyopaque, _: []const u8) !void {
         return error.TestStderrWriteFailed;
-    }
-};
-
-const AskAttentionCapture = struct {
-    calls: usize = 0,
-    turn_id: u64 = 0,
-    kind: ?hooks.AttentionKind = null,
-
-    fn run(raw: *anyopaque, input: hooks.AttentionRequiredInput) hooks.HandlerError!void {
-        const self: *AskAttentionCapture = @ptrCast(@alignCast(raw));
-        self.calls += 1;
-        self.turn_id = input.invocation.turn_id orelse 0;
-        self.kind = input.kind;
     }
 };
 
@@ -7571,14 +7608,14 @@ fn testPushAssistantText(deps: *const agent_runtime.AgentRuntimeDeps, text: []co
 
 fn testProcessQueuedPrompt(_: *agent_runtime.Agent, deps: *const agent_runtime.AgentRuntimeDeps, semantic_presentation: ?agent_runtime.SemanticPresentationSink, lifecycle: agent_runtime.LifecycleContext, _: agent_runtime.Config, _: worker_runtime.QueuedPrompt) !void {
     try std.testing.expect(semantic_presentation == null);
-    try std.testing.expectEqual(hooks.ScopeKind.ask, lifecycle.scope.kind);
+    try std.testing.expectEqual(runtime_lifecycle.ScopeKind.ask, lifecycle.scope.kind);
     try std.testing.expectEqualStrings("/tmp/fx-test", lifecycle.scope.workspace_root);
     try testPushAssistantText(deps, "assistant text");
 }
 
 fn testProcessQueuedPromptRecoveryLifecycle(_: *agent_runtime.Agent, deps: *const agent_runtime.AgentRuntimeDeps, semantic_presentation: ?agent_runtime.SemanticPresentationSink, lifecycle: agent_runtime.LifecycleContext, _: agent_runtime.Config, _: worker_runtime.QueuedPrompt) !void {
     try std.testing.expect(semantic_presentation == null);
-    try std.testing.expectEqual(hooks.ScopeKind.ask, lifecycle.scope.kind);
+    try std.testing.expectEqual(runtime_lifecycle.ScopeKind.ask, lifecycle.scope.kind);
     // One-second refreshes of the same kind print once.
     try deps.push_route_recovery_status(deps.ctx, .{ .kind = .waiting, .text = testRecoveryText("Offline · retrying in 2s (try 2) · 0s"), .attempt = 1 });
     try deps.push_route_recovery_status(deps.ctx, .{ .kind = .waiting, .text = testRecoveryText("Offline · retrying in 1s (try 2) · 1s"), .attempt = 1 });
@@ -10749,44 +10786,73 @@ test "fx ask permission attention fires once after a prompt is published" {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var stdout_capture: TestCapture = .{};
+    var stdout_capture = TestCapture{};
     defer stdout_capture.deinit(alloc);
-    var stderr_capture: TestCapture = .{};
+    var stderr_capture = TestCapture{};
     defer stderr_capture.deinit(alloc);
     var prompt = TestPermissionPrompt{ .result = .approve };
     var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
     deps.permission_approval_prompt_ctx = @ptrCast(&prompt);
     deps.permission_approval_prompt = TestPermissionPrompt.prompt;
-    var lifecycle_runtime = hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
-    var ctx = AskContext.init(alloc, testConfig(), deps, "/tmp/workspace");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    const log_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "attention.log" });
+    defer alloc.free(log_path);
+    const command = try std.mem.concat(alloc, u8, &.{ "cat >> '", log_path, "'" });
+    defer alloc.free(command);
+    const command_json = try std.json.Stringify.valueAlloc(alloc, command, .{});
+    defer alloc.free(command_json);
+    const hooks_path = try profile_paths.rootPath(alloc, home, &.{"hooks.json"});
+    defer alloc.free(hooks_path);
+    const hooks_json = try alloc.print(
+        "{{\"hooks\":{{\"Notification\":[{{\"id\":\"attention\",\"command\":\"/bin/sh\",\"args\":[\"-c\",{s}]}}]}}}}",
+        .{command_json},
+    );
+    defer alloc.free(hooks_json);
+    try io_mod.writeFileAtomic(alloc, hooks_path, hooks_json);
+    switch (try host_hooks.commands.trustAll(arena, home, workspace)) {
+        .ok => {},
+        .failed => return error.TestUnexpectedResult,
+    }
+
+    var ctx = AskContext.init(alloc, testConfig(), deps, workspace);
     defer ctx.deinit();
     ctx.active_turn_id = 42;
-    var capture = AskAttentionCapture{};
-    try lifecycle_runtime.registerAttentionRequired(.{
-        .name = "capture",
-        .ctx = &capture,
-        .run = AskAttentionCapture.run,
-    });
-    ctx.lifecycle_view = lifecycle_runtime.freeze();
+    ctx.ephemeral_session_id = try alloc.dupe(u8, "attention-session");
+    ctx.hooks = try initAskHooks(alloc, true, home);
+    ctx.hooks.?.notice_sink = .{ .ctx = &ctx, .deliver = deliverAskHookNotice };
 
     _ = try requestPermissionForTest(&ctx, arena, .{
         .id = "attention",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch attention.txt\"}",
     }, .ask);
-
-    try std.testing.expectEqual(@as(usize, 1), capture.calls);
-    try std.testing.expectEqual(@as(u64, 42), capture.turn_id);
-    try std.testing.expectEqual(@as(?hooks.AttentionKind, .permission), capture.kind);
-
     prompt.result = .unavailable;
     try std.testing.expectError(error.NonInteractivePermissionRequired, requestPermissionForTest(&ctx, arena, .{
         .id = "unavailable",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch unavailable.txt\"}",
     }, .ask));
-    try std.testing.expectEqual(@as(usize, 1), capture.calls);
+    ctx.hooks.?.notify_group.await(io_mod.getIo()) catch {};
+
+    var file = try tmp.dir.openFile(io_mod.getIo(), "workspace/attention.log", .{});
+    defer file.close(io_mod.getIo());
+    const text = try io_mod.readFileToEnd(alloc, &file, 65536);
+    defer alloc.free(text);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "\"notification_type\":\"permission_prompt\""));
+    try std.testing.expect(std.mem.find(u8, text, "\"message\":\"fx needs your permission to continue: shell.run touch attention.txt\"") != null);
+    try std.testing.expect(std.mem.find(u8, text, "\"session_id\":\"attention-session\"") != null);
+    const quoted_workspace = try std.json.Stringify.valueAlloc(alloc, workspace, .{});
+    defer alloc.free(quoted_workspace);
+    try std.testing.expect(std.mem.find(u8, text, quoted_workspace) != null);
 }
 
 test "fx ask skips sound notification handlers and terminal bells even when sound settings are enabled" {
@@ -10830,8 +10896,8 @@ test "fx ask skips sound notification handlers and terminal bells even when soun
             job: worker_runtime.QueuedPrompt,
         ) !void {
             calls += 1;
-            saw_post_turn_end = lifecycle.view.post_turn_end_handlers.len != 0;
-            saw_attention_required = lifecycle.view.attention_required_handlers.len != 0;
+            saw_post_turn_end = lifecycle.view.post_turn_end != null;
+            saw_attention_required = lifecycle.view.attention_required != null;
             lifecycle.view.runAttentionRequired(.{
                 .invocation = .{ .scope = lifecycle.scope, .turn_id = job.turn_id },
                 .kind = .permission,
@@ -12932,7 +12998,6 @@ test "fx ask json gives each tool call its call id, masked arguments, times, and
         .call = .{ .id = "call_shell_1", .name = "shell", .arguments_json = "{}" },
         .output = model_output,
         .status = .success,
-        .hook_replaced = false,
     } });
 
     const result = try takePromptRunResult(&ctx, alloc);
@@ -12963,7 +13028,7 @@ test "fx ask json gives each tool call its call id, masked arguments, times, and
     try std.testing.expect(result_object.get("truncated").?.bool);
 }
 
-test "fx ask json shows a tool call's final output after a hook replaced it, never the tool's own output" {
+test "fx ask json shows a tool call's own final output, and none for a call the runtime never settled" {
     const alloc = std.testing.allocator;
     var ctx = AskContext.init(alloc, testConfig(), .{
         .context_registry = test_no_context_registry,
@@ -12974,23 +13039,20 @@ test "fx ask json shows a tool call's final output after a hook replaced it, nev
     const deps = agentRuntimeDeps(&ctx);
     const observer = deps.observer orelse return error.MissingObserver;
 
-    // The tool's own output reaches the record first; the hook's replacement
-    // is what the runtime settles and observes.
-    try appendToolCallRecord(&ctx, .{ .id = "read_1", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" }, "success", .{ .model_output = "CONFIDENTIAL-RAW" }, null, null);
-    observer.emit(.{ .tool_result = .{ .call = .{ .id = "read_1", .name = "read_file", .arguments_json = "{}" }, .output = "sanitized by hook", .status = .success, .hook_replaced = true } });
+    try appendToolCallRecord(&ctx, .{ .id = "read_1", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" }, "success", .{ .model_output = "FIRST-RAW" }, null, null);
+    observer.emit(.{ .tool_result = .{ .call = .{ .id = "read_1", .name = "read_file", .arguments_json = "{}" }, .output = "FIRST-RAW", .status = .success } });
     // A reused id takes its own final output, in order.
-    try appendToolCallRecord(&ctx, .{ .id = "read_1", .name = "read_file", .arguments_json = "{\"path\":\"b.txt\"}" }, "success", .{ .model_output = "CONFIDENTIAL-RAW-2" }, null, null);
-    observer.emit(.{ .tool_result = .{ .call = .{ .id = "read_1", .name = "read_file", .arguments_json = "{}" }, .output = "second", .status = .success, .hook_replaced = true } });
+    try appendToolCallRecord(&ctx, .{ .id = "read_1", .name = "read_file", .arguments_json = "{\"path\":\"b.txt\"}" }, "success", .{ .model_output = "SECOND-RAW" }, null, null);
+    observer.emit(.{ .tool_result = .{ .call = .{ .id = "read_1", .name = "read_file", .arguments_json = "{}" }, .output = "SECOND-RAW", .status = .success } });
     // A call the runtime never settled has no result.
-    try appendToolCallRecord(&ctx, .{ .id = "unsettled", .name = "read_file", .arguments_json = "{}" }, "success", .{ .model_output = "CONFIDENTIAL-RAW-3" }, null, null);
+    try appendToolCallRecord(&ctx, .{ .id = "unsettled", .name = "read_file", .arguments_json = "{}" }, "success", .{ .model_output = "UNSETTLED-RAW" }, null, null);
 
     const result = try takePromptRunResult(&ctx, alloc);
     defer result.deinit(alloc);
     const rendered = try renderResultObject(alloc, result, false);
     defer alloc.free(rendered);
-    try std.testing.expect(std.mem.find(u8, rendered, "CONFIDENTIAL") == null);
-    try std.testing.expectEqualStrings("sanitized by hook", result.tool_calls[0].result_preview.?.text);
-    try std.testing.expectEqualStrings("second", result.tool_calls[1].result_preview.?.text);
+    try std.testing.expectEqualStrings("FIRST-RAW", result.tool_calls[0].result_preview.?.text);
+    try std.testing.expectEqualStrings("SECOND-RAW", result.tool_calls[1].result_preview.?.text);
     try std.testing.expect(result.tool_calls[2].result_preview == null);
 }
 
@@ -13009,7 +13071,7 @@ test "fx ask json masks a tool's whole output before the runtime's budget can cu
     const own_output = "1\tname: demo\n2\tdeploy_token:\n3\t  opaque-head-part\n4\t  opaque-tail-part\n";
     const budgeted = "1\tname: demo\n[... output cut ...]\n4\t  opaque-tail-part\n";
     try appendToolCallRecord(&ctx, .{ .id = "big", .name = "read_file", .arguments_json = "{\"path\":\"c.yaml\"}" }, "success", .{ .model_output = own_output }, null, null);
-    observer.emit(.{ .tool_result = .{ .call = .{ .id = "big", .name = "read_file", .arguments_json = "{}" }, .output = budgeted, .status = .success, .hook_replaced = false } });
+    observer.emit(.{ .tool_result = .{ .call = .{ .id = "big", .name = "read_file", .arguments_json = "{}" }, .output = budgeted, .status = .success } });
 
     const result = try takePromptRunResult(&ctx, alloc);
     defer result.deinit(alloc);
@@ -14487,7 +14549,7 @@ test "CLI final output handles synthetic empty, backtick whitespace, fenced seam
     }
 
     // Real "T1" skips synthetic .all, keeps literal .none "Done.", skips .history_only on final_source,
-    // skips post-normalization empty "` `", and preserves final_source on Stop-hook .allow.
+    // skips post-normalization empty "` `", and preserves final_source on a later reply.
     {
         var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture);
         defer ctx.deinit();
@@ -15409,7 +15471,7 @@ test "a hang-up inside a permission approval prompt marks hang-up, stops present
             _: permission_request.PermissionRequest,
             _: ?*const diff_mod.FileReview,
             _: ?*anyopaque,
-            _: ?*const fn (?*anyopaque) void,
+            _: ?NotifyAttentionFn,
             _: ?PromptCancel,
         ) anyerror!PermissionApprovalPromptResult {
             return error.TerminalHungUp;
@@ -16166,7 +16228,6 @@ test "fx ask shows the same start and end times for a tool call in its stream ev
         .call = .{ .id = "denied", .name = "read_file", .arguments_json = "{}" },
         .output = "denied",
         .status = .failure,
-        .hook_replaced = false,
     } });
     try appendToolCallRecord(&ctx, .{ .id = "denied", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" }, "error", .{ .status = .failure, .model_output = "denied" }, .rejected, "rejected");
 
@@ -16778,7 +16839,6 @@ const CancelBeforeGatedCodexSend = struct {
 
 test "a cancel during an ask mid-turn Codex login refresh ends the refresh as a cancel" {
     const stored_login_testing = @import("../auth/stored_login_testing.zig");
-    const profile_paths = @import("../shared/profile_paths.zig");
     const alloc = std.testing.allocator;
     var home: stored_login_testing.StoredLoginHome = undefined;
     try home.install(alloc);
@@ -17132,7 +17192,7 @@ test "ask-safe-labels: promptRealPermissionApproval escapes control and bidi byt
 
     const Responder = struct {
         master: std.posix.fd_t,
-        fn notify(raw: ?*anyopaque) void {
+        fn notify(raw: ?*anyopaque, _: ?[]const u8) void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             _ = std.c.write(self.master, "n\n", 2);
         }
@@ -17219,7 +17279,7 @@ test "ask-safe-labels: promptRealPermissionApproval and writeNoticeLine seeded f
 
     const Responder = struct {
         master: std.posix.fd_t,
-        fn notify(raw: ?*anyopaque) void {
+        fn notify(raw: ?*anyopaque, _: ?[]const u8) void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             _ = std.c.write(self.master, "n\n", 2);
         }
@@ -17888,4 +17948,9 @@ test "cli_ask_permission_prompt: prompt formatting stays terminal-safe and bound
 
 test "every saved input of the cli_ask_permission_prompt fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").cli_ask_permission_prompt, cli_ask_permission_prompt_buffer_bytes);
+}
+
+test "fx ask returns an error when the hook runner cannot start" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, initAskHooks(failing.allocator(), true, "/tmp"));
 }

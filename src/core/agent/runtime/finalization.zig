@@ -1,6 +1,6 @@
 const std = @import("std");
 const build_options = @import("build_options");
-const hooks = @import("../../hooks/hooks.zig");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const types = @import("../../shared/types.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const session_codec = @import("../../session/session_codec.zig");
@@ -93,7 +93,7 @@ pub const TurnFinalizationGuard = struct {
     /// the turn theirs, so it ends with its turn-end sound.
     monitor_events_only: bool = false,
     /// The user stopped the turn with a cancel, not a steering message. Set in `finish`
-    /// once the host has said so; `processAgentPrompt` runs the user's Interrupt hooks for it.
+    /// once the host has said so.
     ended_by_user: bool = false,
     compacted_execution: execution_memory.CompactedExecutionBoundary = .{},
     /// The runtime context this turn captured for the session, if it did.
@@ -130,6 +130,8 @@ pub const TurnFinalizationGuard = struct {
     /// The prompt's write at the turn's start failed, and no write of the
     /// turn has landed since, so the next send writes it first.
     prompt_unsaved: bool = false,
+    /// The turn ended with a finished prompt kept in history.
+    turn_kept: bool = false,
     /// The step an error ended had its request closed for a closed window,
     /// whose clean record keeps the turn open for the next launch
     /// (`tests/tla/recovery/Resume.tla` Close).
@@ -549,6 +551,7 @@ pub const TurnFinalizationGuard = struct {
                 return err;
             };
             try self.deps.push_event(self.deps.ctx, .{ .finish_prompt = boxed });
+            self.turn_kept = true;
         }
     }
 };
@@ -637,6 +640,30 @@ pub const TerminalText = struct {
     synthetic_empty: types.SyntheticEmpty = .none,
 };
 
+/// Joins two visible parts with one newline when both are non-empty.
+pub fn joinVisibleSegments(
+    alloc: Allocator,
+    first: ?[]const u8,
+    second: ?[]const u8,
+) Allocator.Error![]u8 {
+    const earlier = first orelse "";
+    const later = second orelse "";
+    if (earlier.len == 0) return alloc.dupe(u8, later);
+    if (later.len == 0) return alloc.dupe(u8, earlier);
+    return fmt_rt.allocPrint(alloc, "{s}\n{s}", .{ earlier, later });
+}
+
+test "visible segments join with one newline" {
+    const joined = try joinVisibleSegments(
+        std.testing.allocator,
+        "first",
+        "second",
+    );
+    defer std.testing.allocator.free(joined);
+
+    try std.testing.expectEqualStrings("first\nsecond", joined);
+}
+
 /// The candidate is already retained as an original response. History borrows
 /// only current text; the caller owns the joined presentation.
 pub fn stopTerminalText(
@@ -644,7 +671,7 @@ pub fn stopTerminalText(
     candidate: ?[]const u8,
     current: ?[]const u8,
 ) Allocator.Error!TerminalText {
-    const presentation = try hooks.prompt.joinVisibleSegments(alloc, candidate, current);
+    const presentation = try joinVisibleSegments(alloc, candidate, current);
     return .{
         .history = current orelse "",
         .presentation = presentation,
@@ -716,27 +743,6 @@ pub fn finishExecutionOnlyFailureIfNeeded(
 
     try finishFailedTurn(deps, finalization, job, execution, summary, finish_trace, terminal_materializing, trace_outcome);
     return true;
-}
-
-/// A turn that a hook stopped before its first request is saved as a failed
-/// turn with its prompt even when it did nothing else, so each stopped turn
-/// keeps its prompt, not only one that happened to hold a turn note.
-pub fn finishFailureKeepingPrompt(
-    deps: *const AgentRuntimeDeps,
-    finalization: *TurnFinalizationGuard,
-    arena: Allocator,
-    job: *const QueuedPrompt,
-    current_turn_messages: []const ChatMessage,
-    summary: *TurnSummaryAccumulator,
-    finish_trace: *PromptFinishTrace,
-    terminal_materializing: *bool,
-    trace_outcome: []const u8,
-) !void {
-    const execution = try execution_memory.buildExecutionMemory(
-        arena,
-        current_turn_messages,
-    );
-    try finishFailedTurn(deps, finalization, job, execution, summary, finish_trace, terminal_materializing, trace_outcome);
 }
 
 fn finishFailedTurn(
@@ -878,7 +884,7 @@ test "eb03: finishAssistantTerminalWithExecution carries job.input_id to UserTur
     defer fake.deinit();
     var runtime_deps = fake.deps();
 
-    var guard = TurnFinalizationGuard.init(&runtime_deps, 7, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, "/tmp"));
+    var guard = TurnFinalizationGuard.init(&runtime_deps, 7, support.testLifecycleContext(lifecycle_runtime.RuntimeView.empty(), alloc, "/tmp"));
     defer guard.deinit();
     var summary = TurnSummaryAccumulator.init(0, "hello");
     var trace: PromptFinishTrace = .{ .ctx = .{} };
@@ -936,12 +942,12 @@ test "TurnFinalizationGuard emits recovered_from_retry only on completed outcome
     }.push;
     runtime_deps.turn_ends_by_explicit_cancel = null;
     runtime_deps.stop_steering_detached_commands = null;
-    var ok_guard = TurnFinalizationGuard.init(&runtime_deps, 1, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, "/tmp"));
+    var ok_guard = TurnFinalizationGuard.init(&runtime_deps, 1, support.testLifecycleContext(lifecycle_runtime.RuntimeView.empty(), alloc, "/tmp"));
     defer ok_guard.deinit();
     ok_guard.noteRecoveredFromRetry();
     try ok_guard.finish(.completed, null, null);
     try std.testing.expect(capture.last.?.recovered_from_retry);
-    var fail_guard = TurnFinalizationGuard.init(&runtime_deps, 2, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, "/tmp"));
+    var fail_guard = TurnFinalizationGuard.init(&runtime_deps, 2, support.testLifecycleContext(lifecycle_runtime.RuntimeView.empty(), alloc, "/tmp"));
     defer fail_guard.deinit();
     fail_guard.noteRecoveredFromRetry();
     try fail_guard.finish(.failed, null, null);

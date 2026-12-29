@@ -1,426 +1,261 @@
-//! Compiles hook matchers and tests values against them. A matcher is a name
-//! list such as `Edit|Write`, a regular expression, or `*` for every value.
+//! Chooses the hooks that fit one event.
 
 const std = @import("std");
-const limits = @import("limits.zig");
-const regex = @import("../core/regex/regex.zig");
+const types = @import("types.zig");
 
-/// Errors from compiling a matcher.
-const CompileError = std.mem.Allocator.Error || error{ InvalidMatcher, MatcherTooLong };
-
-/// A compiled matcher. Owns its memory; free it with deinit.
-pub const Matcher = struct {
-    kind: Kind,
-    /// Owned copies of the names the matcher spells out whole
-    /// (`spelledNames`).
-    names: [][]u8 = &.{},
-    /// Compiled regular expression when `kind == .regex`.
-    compiled: ?regex.Regex = null,
-
-    const Kind = enum { all, names, regex };
-
-    pub fn deinit(self: *Matcher, alloc: std.mem.Allocator) void {
-        for (self.names) |name| alloc.free(name);
-        if (self.names.len > 0) alloc.free(self.names);
-        if (self.compiled) |*re| re.deinit(alloc);
-        self.* = undefined;
+/// True when `hook` listens for `tag` and, for a tool event, `tool_name` fits
+/// its tool names: none fits all, a name ending in `*` fits a name with that
+/// start, another name fits only itself. Other events ignore tool names.
+/// `hook` and `tool_name` are borrowed.
+pub fn fits(hook: types.Hook, tag: types.Tag, tool_name: ?[]const u8) bool {
+    if (hook.event != tag) return false;
+    switch (tag) {
+        .pre_tool_use, .post_tool_use => {
+            const patterns = hook.tool orelse return true;
+            const name = tool_name orelse return false;
+            for (patterns) |pattern| {
+                if (nameFits(pattern, name)) return true;
+            }
+            return false;
+        },
+        .user_prompt_submit, .stop, .session_start, .notification => return true,
     }
+}
 
-    /// Whether the matcher names its values one by one, a list such as `Edit|Write`, so it matches only names it
-    /// spells out in full; false for `*` and a regular expression.
-    pub fn isExact(self: *const Matcher) bool {
-        return self.kind == .names;
-    }
+/// How a hook fits a tool call. A hook that fits with `.no_allow` runs and can deny, but its allow is no decision.
+pub const Fit = enum { no, no_allow, yes };
 
-    /// The names the matcher spells out whole: each name of a list, or each
-    /// alternative at the top of a regular expression that is a plain name,
-    /// such as `mcp_my-server_tool_2` in `Read|mcp_my-server_tool_2`. A `-`
-    /// makes a matcher a regular expression, so a name with one is spelled
-    /// out there. Empty for `*`.
-    pub fn spelledNames(self: *const Matcher) []const []const u8 {
-        return self.names;
-    }
-
-    /// Whether `value` matches. Allocates nothing; safe to call from many threads at once.
-    pub fn matches(self: *const Matcher, value: []const u8) bool {
-        return switch (self.kind) {
-            .all => true,
-            .names => blk: {
-                for (self.names) |name| {
-                    if (std.mem.eql(u8, name, value)) break :blk true;
-                }
-                break :blk false;
-            },
-            .regex => self.compiled.?.matches(value),
+/// `fits` for a tool that can have a second name. A hook fits by either name. For an MCP tool, an allow stands only
+/// as `rules` says, because its second name can be several tools' name. A pattern that spells out a name an older fx
+/// gave the tool still fits, so an update never takes away a hook that denies.
+pub fn fitsTool(hook: types.Hook, tag: types.Tag, tool_name: []const u8, second_name: ?[]const u8, rules: ?types.McpNameRules) Fit {
+    if (hook.event != tag) return .no;
+    const patterns = hook.tool orelse return .yes;
+    var best: Fit = .no;
+    for (patterns) |pattern| {
+        const on_name = nameFits(pattern, tool_name);
+        const on_second = nameFits(pattern, second_name orelse tool_name);
+        const mcp = rules orelse {
+            if (on_name or on_second) return .yes;
+            continue;
         };
-    }
-
-    /// For tool events: whether the fx tool name, or one of its Claude Code names, matches.
-    pub fn matchesTool(self: *const Matcher, fx_name: []const u8) bool {
-        if (self.matches(fx_name)) return true;
-        for (claudeNames(fx_name)) |name| {
-            if (self.matches(name)) return true;
+        const exact = !std.mem.endsWith(u8, pattern, "*");
+        if (on_name or on_second) {
+            if (mcp.allow_stands(on_name, on_second, exact)) return .yes;
+            best = .no_allow;
+        } else if (exact and mcp.older_name(pattern, second_name orelse tool_name)) {
+            best = .no_allow;
         }
-        return false;
     }
+    return best;
+}
+
+fn nameFits(pattern: []const u8, tool_name: []const u8) bool {
+    if (pattern.len > 0 and pattern[pattern.len - 1] == '*') {
+        return std.mem.startsWith(u8, tool_name, pattern[0 .. pattern.len - 1]);
+    }
+    return std.mem.eql(u8, pattern, tool_name);
+}
+
+/// Whether a pattern can fit a tool as it is written: one name, with at most one `*`, at its end. No tool has a
+/// `*` or a `|` in its name, so another pattern would never fit, and its hook would guard nothing.
+pub fn validPattern(pattern: []const u8) bool {
+    const stem = if (std.mem.endsWith(u8, pattern, "*")) pattern[0 .. pattern.len - 1] else pattern;
+    return std.mem.findAny(u8, stem, "*| \t\r\n") == null;
+}
+
+/// Names another agent uses for a tool fx has, and the fx tool name for each.
+const other_agent_names = [_]struct { other: []const u8, fx: []const u8 }{
+    .{ .other = "Bash", .fx = "shell" },
+    .{ .other = "Read", .fx = "read_file" },
+    .{ .other = "Write", .fx = "write_file" },
+    .{ .other = "Edit", .fx = "edit_file" },
+    .{ .other = "MultiEdit", .fx = "edit_file" },
+    .{ .other = "Glob", .fx = "glob_files" },
+    .{ .other = "Grep", .fx = "grep_files" },
+    .{ .other = "WebFetch", .fx = "web_fetch" },
+    .{ .other = "WebSearch", .fx = "web_search" },
+    .{ .other = "Task", .fx = "subagent" },
+    .{ .other = "Agent", .fx = "subagent" },
+    .{ .other = "AskUserQuestion", .fx = "ask_user_question" },
+    .{ .other = "Skill", .fx = "toolbox" },
 };
 
-/// Compiles `pattern`. The caller owns the result.
-pub fn compile(alloc: std.mem.Allocator, pattern: []const u8) CompileError!Matcher {
-    if (pattern.len > limits.matcher_bytes) return error.MatcherTooLong;
-    if (pattern.len == 0 or std.mem.eql(u8, pattern, "*")) return .{ .kind = .all };
-    if (isNameList(pattern)) return compileNames(alloc, pattern);
-    return compileRegex(alloc, pattern);
+/// The fx tool name for a tool name another agent uses, or null.
+pub fn fxNameFor(tool: []const u8) ?[]const u8 {
+    for (other_agent_names) |entry| {
+        if (std.mem.eql(u8, entry.other, tool)) return entry.fx;
+    }
+    return null;
 }
 
-/// Whether every byte of the pattern belongs to a name list.
-fn isNameList(pattern: []const u8) bool {
-    for (pattern) |c| {
-        switch (c) {
-            'A'...'Z', 'a'...'z', '0'...'9', '_', '|' => {},
-            else => return false,
+test "other agent tool names map to their fx tool names" {
+    try std.testing.expectEqualStrings("shell", fxNameFor("Bash").?);
+    try std.testing.expectEqualStrings("edit_file", fxNameFor("Edit").?);
+    try std.testing.expectEqualStrings("edit_file", fxNameFor("MultiEdit").?);
+    try std.testing.expectEqualStrings("read_file", fxNameFor("Read").?);
+    try std.testing.expectEqualStrings("write_file", fxNameFor("Write").?);
+    try std.testing.expectEqualStrings("glob_files", fxNameFor("Glob").?);
+    try std.testing.expectEqualStrings("grep_files", fxNameFor("Grep").?);
+    try std.testing.expectEqualStrings("web_fetch", fxNameFor("WebFetch").?);
+    try std.testing.expectEqualStrings("web_search", fxNameFor("WebSearch").?);
+    try std.testing.expectEqualStrings("subagent", fxNameFor("Task").?);
+    try std.testing.expectEqualStrings("subagent", fxNameFor("Agent").?);
+    try std.testing.expectEqualStrings("ask_user_question", fxNameFor("AskUserQuestion").?);
+    try std.testing.expectEqualStrings("toolbox", fxNameFor("Skill").?);
+    try std.testing.expect(fxNameFor("shell") == null);
+    try std.testing.expect(fxNameFor("Bash*") == null);
+}
+
+test "L16: a name without * fits exactly that tool, and a name with * at the end fits every tool that starts with the text before it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const edge_patterns = [_][]const u8{ "", "*", "a*b", "shell", "mcp_demo_*", "shell*" };
+    const edge_names = [_][]const u8{ "", "*", "a*b", "shell", "shell2", "mcp_demo_get", "mcp_other" };
+    for (edge_patterns) |pattern| {
+        const names = try arena.alloc([]const u8, 1);
+        names[0] = pattern;
+        const hook: types.Hook = .{ .event = .pre_tool_use, .id = "h", .command = "c", .tool = names };
+        for (edge_names) |tool_name| {
+            const expected = if (std.mem.endsWith(u8, pattern, "*"))
+                std.mem.startsWith(u8, tool_name, pattern[0 .. pattern.len - 1])
+            else
+                std.mem.eql(u8, pattern, tool_name);
+            try std.testing.expectEqual(expected, fits(hook, .pre_tool_use, tool_name));
         }
     }
-    return true;
+
+    var prng = std.Random.DefaultPrng.init(0x16_1601);
+    const random = prng.random();
+    var iterations: usize = 0;
+    while (iterations < 4000) : (iterations += 1) {
+        const pattern = try randomPattern(random, arena);
+        const tool_name = try randomName(random, arena, 0, 6);
+        const names = try arena.alloc([]const u8, 1);
+        names[0] = pattern;
+        const hook: types.Hook = .{ .event = .pre_tool_use, .id = "h", .command = "c", .tool = names };
+        try std.testing.expectEqual(expectedNameFits(pattern, tool_name), fits(hook, .pre_tool_use, tool_name));
+        var post_hook = hook;
+        post_hook.event = .post_tool_use;
+        try std.testing.expectEqual(expectedNameFits(pattern, tool_name), fits(post_hook, .post_tool_use, tool_name));
+        try std.testing.expect(!fits(hook, .stop, tool_name));
+    }
 }
 
-/// Compiles a pattern of names separated by `|`, skipping empty parts.
-fn compileNames(alloc: std.mem.Allocator, pattern: []const u8) CompileError!Matcher {
-    var parts: std.ArrayList([]u8) = .empty;
-    errdefer {
-        for (parts.items) |part| alloc.free(part);
-        parts.deinit(alloc);
-    }
+test "L17: a list fits a tool if one of its names fits" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
 
-    var it = std.mem.splitScalar(u8, pattern, '|');
-    while (it.next()) |part| {
-        if (part.len == 0) continue;
-        const copy = try alloc.dupe(u8, part);
-        errdefer alloc.free(copy);
-        try parts.append(alloc, copy);
-    }
-    if (parts.items.len == 0) return error.InvalidMatcher;
+    const no_tool: types.Hook = .{ .event = .pre_tool_use, .id = "h", .command = "c", .tool = null };
+    try std.testing.expect(fits(no_tool, .pre_tool_use, "anything"));
+    try std.testing.expect(fits(no_tool, .pre_tool_use, null));
+    const stop_no_tool: types.Hook = .{ .event = .stop, .id = "h", .command = "c", .tool = null };
+    try std.testing.expect(fits(stop_no_tool, .stop, null));
 
-    return .{ .kind = .names, .names = try parts.toOwnedSlice(alloc) };
-}
+    const names_one = [_][]const u8{"shell"};
+    const tool_hook: types.Hook = .{ .event = .stop, .id = "h", .command = "c", .tool = &names_one };
+    try std.testing.expect(fits(tool_hook, .stop, "shell"));
+    try std.testing.expect(!fits(tool_hook, .pre_tool_use, null));
+    const prompt_hook: types.Hook = .{ .event = .user_prompt_submit, .id = "h", .command = "c", .tool = &names_one };
+    try std.testing.expect(fits(prompt_hook, .user_prompt_submit, null));
 
-fn compileRegex(alloc: std.mem.Allocator, pattern: []const u8) CompileError!Matcher {
-    var compiled = regex.compile(alloc, pattern) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidPattern => return error.InvalidMatcher,
-        error.PatternTooLong => return error.MatcherTooLong,
-    };
-    errdefer compiled.deinit(alloc);
-    return .{ .kind = .regex, .compiled = compiled, .names = try plainAlternatives(alloc, pattern) };
-}
-
-/// Owned copies of the alternatives at the top of `pattern`, a regular
-/// expression that compiled, that are plain names: letters, digits, `_`, and
-/// `-`, with no syntax. A `|` inside a group or a class, or escaped, does not
-/// split the pattern.
-fn plainAlternatives(alloc: std.mem.Allocator, pattern: []const u8) std.mem.Allocator.Error![][]u8 {
-    var parts: std.ArrayList([]u8) = .empty;
-    errdefer {
-        for (parts.items) |part| alloc.free(part);
-        parts.deinit(alloc);
-    }
-    var depth: usize = 0;
-    var in_class = false;
-    var start: usize = 0;
-    var at: usize = 0;
-    while (at < pattern.len) : (at += 1) {
-        const byte = pattern[at];
-        if (byte == '\\') {
-            at += 1;
-        } else if (in_class) {
-            in_class = byte != ']';
-        } else switch (byte) {
-            '[' => {
-                in_class = true;
-                // A `]` first in a class, after any `^`, is a literal byte.
-                if (at + 1 < pattern.len and pattern[at + 1] == '^') at += 1;
-                if (at + 1 < pattern.len and pattern[at + 1] == ']') at += 1;
-            },
-            '(' => depth += 1,
-            ')' => depth -|= 1,
-            '|' => if (depth == 0) {
-                try appendPlain(alloc, &parts, pattern[start..at]);
-                start = at + 1;
-            },
-            else => {},
+    var prng = std.Random.DefaultPrng.init(0x17_1701);
+    const random = prng.random();
+    var iterations: usize = 0;
+    while (iterations < 4000) : (iterations += 1) {
+        const count = random.uintLessThan(usize, 5);
+        const names = try arena.alloc([]const u8, count);
+        for (names) |*slot| slot.* = try randomPattern(random, arena);
+        const tool_name = try randomName(random, arena, 0, 6);
+        const hook: types.Hook = .{ .event = .pre_tool_use, .id = "h", .command = "c", .tool = names };
+        var expected = false;
+        for (names) |pattern| {
+            if (expectedNameFits(pattern, tool_name)) expected = true;
         }
+        try std.testing.expectEqual(expected, fits(hook, .pre_tool_use, tool_name));
+        var post_hook = hook;
+        post_hook.event = .post_tool_use;
+        try std.testing.expectEqual(expected, fits(post_hook, .post_tool_use, tool_name));
+        var notification_hook = hook;
+        notification_hook.event = .notification;
+        try std.testing.expect(fits(notification_hook, .notification, null));
     }
-    try appendPlain(alloc, &parts, pattern[start..]);
-    return parts.toOwnedSlice(alloc);
 }
 
-fn appendPlain(alloc: std.mem.Allocator, parts: *std.ArrayList([]u8), part: []const u8) std.mem.Allocator.Error!void {
-    if (part.len == 0) return;
-    for (part) |byte| switch (byte) {
-        'A'...'Z', 'a'...'z', '0'...'9', '_', '-' => {},
-        else => return,
+const name_chars = "abcXYZ0123_-";
+
+fn randomName(random: std.Random, arena: std.mem.Allocator, min_len: usize, max_len: usize) std.mem.Allocator.Error![]u8 {
+    const len = if (max_len <= min_len) min_len else random.intRangeAtMost(usize, min_len, max_len);
+    const name = try arena.alloc(u8, len);
+    for (name) |*byte| byte.* = name_chars[random.uintLessThan(usize, name_chars.len)];
+    return name;
+}
+
+fn randomPattern(random: std.Random, arena: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
+    const base = try randomName(random, arena, 0, 5);
+    if (random.boolean()) return std.mem.concat(arena, u8, &.{ base, "*" });
+    return base;
+}
+
+fn expectedNameFits(pattern: []const u8, tool_name: []const u8) bool {
+    if (pattern.len > 0 and pattern[pattern.len - 1] == '*') {
+        return std.mem.startsWith(u8, tool_name, pattern[0 .. pattern.len - 1]);
+    }
+    return std.mem.eql(u8, pattern, tool_name);
+}
+
+test "an MCP hook fits by either name, and its allow stands only for the tool the pattern names" {
+    const rules: types.McpNameRules = .{
+        // `permissions.mcpAllowStands` and a stand-in for `tool_names.olderFxAliasOf`: this module imports only std.
+        .older_name = struct {
+            fn call(written: []const u8, permission_name: []const u8) bool {
+                return written.len == permission_name.len + 2 and std.mem.startsWith(u8, written, permission_name) and std.mem.endsWith(u8, written, "_2");
+            }
+        }.call,
+        .allow_stands = struct {
+            fn call(on_alias: bool, on_permission: bool, exact: bool) bool {
+                return on_alias and (exact or on_permission);
+            }
+        }.call,
     };
-    const copy = try alloc.dupe(u8, part);
-    errdefer alloc.free(copy);
-    try parts.append(alloc, copy);
-}
-
-/// The Claude Code names of an fx tool, or an empty slice.
-fn claudeNames(fx_name: []const u8) []const []const u8 {
-    const table = [_]struct { fx: []const u8, names: []const []const u8 }{
-        .{ .fx = "shell", .names = &.{"Bash"} },
-        .{ .fx = "read_file", .names = &.{"Read"} },
-        .{ .fx = "write_file", .names = &.{"Write"} },
-        .{ .fx = "edit_file", .names = &.{ "Edit", "MultiEdit" } },
-        .{ .fx = "glob_files", .names = &.{"Glob"} },
-        .{ .fx = "grep_files", .names = &.{"Grep"} },
-        .{ .fx = "web_fetch", .names = &.{"WebFetch"} },
-        .{ .fx = "web_search", .names = &.{"WebSearch"} },
-        .{ .fx = "subagent", .names = &.{ "Task", "Agent" } },
-        .{ .fx = "ask_user_question", .names = &.{"AskUserQuestion"} },
-        .{ .fx = "skill", .names = &.{"Skill"} },
-    };
-    for (table) |entry| {
-        if (std.mem.eql(u8, entry.fx, fx_name)) return entry.names;
-    }
-    return &.{};
-}
-
-fn expectMatches(alloc: std.mem.Allocator, pattern: []const u8, value: []const u8, want: bool) !void {
-    var matcher = try compile(alloc, pattern);
-    defer matcher.deinit(alloc);
-    try std.testing.expectEqual(want, matcher.matches(value));
-}
-
-fn expectTool(alloc: std.mem.Allocator, pattern: []const u8, fx_name: []const u8, want: bool) !void {
-    var matcher = try compile(alloc, pattern);
-    defer matcher.deinit(alloc);
-    try std.testing.expectEqual(want, matcher.matchesTool(fx_name));
-}
-
-fn expectInvalid(alloc: std.mem.Allocator, pattern: []const u8) !void {
-    if (compile(alloc, pattern)) |value| {
-        var matcher = value;
-        matcher.deinit(alloc);
-        return error.ExpectedInvalidMatcher;
-    } else |err| {
-        try std.testing.expect(err == error.InvalidMatcher);
+    const hashed = "mcp_files_read_page_1ab767d02ee36b6a";
+    const plain = "mcp_files_read_page";
+    const cut_alias = "mcp_long-server_039eb2aa06e6c0cf";
+    const cut_permission = "mcp_long-server-two_send";
+    const Case = struct { patterns: ?[]const []const u8, alias: []const u8, permission: ?[]const u8, rules: ?types.McpNameRules = rules, want: Fit };
+    for ([_]Case{
+        .{ .patterns = null, .alias = hashed, .permission = plain, .want = .yes },
+        .{ .patterns = &.{plain}, .alias = plain, .permission = plain, .want = .yes },
+        .{ .patterns = &.{plain}, .alias = plain, .permission = null, .want = .yes },
+        .{ .patterns = &.{hashed}, .alias = hashed, .permission = plain, .want = .yes },
+        // The permission name can be another tool's name too.
+        .{ .patterns = &.{plain}, .alias = hashed, .permission = plain, .want = .no_allow },
+        .{ .patterns = &.{"mcp_files_*"}, .alias = hashed, .permission = plain, .want = .yes },
+        // A cut alias can start like another server's tools.
+        .{ .patterns = &.{"mcp_long-server_*"}, .alias = cut_alias, .permission = cut_permission, .want = .no_allow },
+        .{ .patterns = &.{ plain, hashed }, .alias = hashed, .permission = plain, .want = .yes },
+        .{ .patterns = &.{plain ++ "_2"}, .alias = hashed, .permission = plain, .want = .no_allow },
+        .{ .patterns = &.{plain ++ "_2"}, .alias = plain, .permission = null, .want = .no_allow },
+        .{ .patterns = &.{plain ++ "_2*"}, .alias = hashed, .permission = plain, .want = .no },
+        .{ .patterns = &.{"mcp_other_*"}, .alias = hashed, .permission = plain, .want = .no },
+        // The second name of any other tool counts in full.
+        .{ .patterns = &.{"toolbox"}, .alias = "skill", .permission = "toolbox", .rules = null, .want = .yes },
+        .{ .patterns = &.{"shell"}, .alias = "skill", .permission = "toolbox", .rules = null, .want = .no },
+    }, 0..) |case, index| {
+        const hook: types.Hook = .{ .id = "h", .event = .pre_tool_use, .command = "c", .tool = case.patterns };
+        errdefer std.debug.print("case {d}\n", .{index});
+        try std.testing.expectEqual(case.want, fitsTool(hook, .pre_tool_use, case.alias, case.permission, case.rules));
+        try std.testing.expectEqual(Fit.no, fitsTool(hook, .post_tool_use, case.alias, case.permission, case.rules));
     }
 }
 
-test "an empty pattern and a star match every value" {
-    const alloc = std.testing.allocator;
-    try expectMatches(alloc, "", "Bash", true);
-    try expectMatches(alloc, "", "", true);
-    try expectMatches(alloc, "*", "anything", true);
-    try expectMatches(alloc, "*", "", true);
-}
-
-test "a name list matches whole names" {
-    const alloc = std.testing.allocator;
-    try expectMatches(alloc, "Bash", "Bash", true);
-    try expectMatches(alloc, "Bash", "BashOutput", false);
-    try expectMatches(alloc, "Bash", "bash", false);
-    try expectMatches(alloc, "Bash", "", false);
-    try expectMatches(alloc, "Edit|Write", "Edit", true);
-    try expectMatches(alloc, "Edit|Write", "Write", true);
-    try expectMatches(alloc, "Edit|Write", "Read", false);
-    try expectMatches(alloc, "Edit||Write", "Edit", true);
-    try expectMatches(alloc, "Edit||Write", "Write", true);
-    try expectInvalid(alloc, "|");
-    try expectInvalid(alloc, "||");
-}
-
-fn expectSpelled(alloc: std.mem.Allocator, pattern: []const u8, want: []const []const u8) !void {
-    var matcher = try compile(alloc, pattern);
-    defer matcher.deinit(alloc);
-    const got = matcher.spelledNames();
-    try std.testing.expectEqual(want.len, got.len);
-    for (want, got) |expected, name| {
-        try std.testing.expectEqualStrings(expected, name);
-        // A name the matcher spells out, it matches.
-        try std.testing.expect(matcher.matches(name));
+test "a pattern is one name with at most one star, at its end" {
+    for ([_][]const u8{ "*", "shell", "shell*", "mcp_github_*", "mcp_my-server_a.b" }) |pattern| try std.testing.expect(validPattern(pattern));
+    for ([_][]const u8{ "sh*ll", "*shell", "shell**", "shell|read_file", "mcp_x_*_y", "shell ", "shell, read_file" }) |pattern| {
+        errdefer std.debug.print("pattern: {s}\n", .{pattern});
+        try std.testing.expect(!validPattern(pattern));
     }
-}
-
-test "a matcher spells out the names of a list, and the plain names at the top of a regular expression" {
-    const alloc = std.testing.allocator;
-    try expectSpelled(alloc, "*", &.{});
-    try expectSpelled(alloc, "Edit|Write", &.{ "Edit", "Write" });
-    // A `-` makes the matcher a regular expression; its plain alternatives are still names.
-    try expectSpelled(alloc, "mcp_my-fixture_get_item_2", &.{"mcp_my-fixture_get_item_2"});
-    try expectSpelled(alloc, "Read|mcp_my-fixture_get_item_2", &.{ "Read", "mcp_my-fixture_get_item_2" });
-    try expectSpelled(alloc, "mcp_.*|my-tool", &.{"my-tool"});
-    // A name inside a group, a class, or after an escaped `|`, or with any syntax, is not spelled out whole.
-    try expectSpelled(alloc, "(Read|my-tool)x", &.{});
-    try expectSpelled(alloc, "[a|b-c|d]", &.{});
-    try expectSpelled(alloc, "[]|]|my-tool", &.{"my-tool"});
-    try expectSpelled(alloc, "[^]|]a|my-tool", &.{"my-tool"});
-    try expectSpelled(alloc, "a\\|my-tool", &.{});
-    try expectSpelled(alloc, "^my-tool$|my-tool.x", &.{});
-    // `-` keeps a hook matcher a regular expression, which searches anywhere in a value.
-    try expectMatches(alloc, "my-tool", "xmy-toolx", true);
-}
-
-test "a regex can match a prefix" {
-    const alloc = std.testing.allocator;
-    try expectMatches(alloc, "mcp__github__.*", "mcp__github__create_issue", true);
-    try expectMatches(alloc, "mcp__github__.*", "mcp__gitlab__list", false);
-}
-
-test "a regex is searched anywhere in the value" {
-    const alloc = std.testing.allocator;
-    try expectMatches(alloc, "a.c", "xxabcxx", true);
-    try expectMatches(alloc, "^mcp__", "mcp__a__b", true);
-    try expectMatches(alloc, "^mcp__", "x_mcp__a", false);
-    try expectMatches(alloc, "_file$", "edit_file", true);
-    try expectMatches(alloc, "_file$", "edit_file2", false);
-}
-
-test "quantifiers repeat the atom before them" {
-    const alloc = std.testing.allocator;
-    try expectMatches(alloc, "colou?r", "color", true);
-    try expectMatches(alloc, "colou?r", "colour", true);
-    try expectMatches(alloc, "ab+c", "abbc", true);
-    try expectMatches(alloc, "ab+c", "ac", false);
-    try expectMatches(alloc, "ab*c", "ac", true);
-    try expectMatches(alloc, "a*?b", "aab", true);
-}
-
-test "groups and alternation" {
-    const alloc = std.testing.allocator;
-    try expectMatches(alloc, "(Edit|Write)$", "MultiEdit", true);
-    try expectMatches(alloc, "(Edit|Write)$", "Editor", false);
-    try expectMatches(alloc, "(?:Read|Grep)", "Grep", true);
-    try expectMatches(alloc, "x(a|b)*y", "xababy", true);
-    try expectMatches(alloc, "x(a|b)*y", "xy", true);
-    try expectMatches(alloc, "x(a|b)*y", "xcy", false);
-}
-
-test "classes and escapes" {
-    const alloc = std.testing.allocator;
-    try expectMatches(alloc, "[a-c]x", "bx", true);
-    try expectMatches(alloc, "[a-c]x", "dx", false);
-    try expectMatches(alloc, "[^a]b", "cb", true);
-    try expectMatches(alloc, "[^a]b", "ab", false);
-    try expectMatches(alloc, "[]a]", "]", true);
-    try expectMatches(alloc, "[a-]", "-", true);
-    try expectMatches(alloc, "\\d+", "abc123", true);
-    try expectMatches(alloc, "\\d+", "abc", false);
-    try expectMatches(alloc, "\\w\\s\\W", "a !", true);
-    try expectMatches(alloc, "a\\.b", "a.b", true);
-    try expectMatches(alloc, "a\\.b", "axb", false);
-    try expectMatches(alloc, "a\\{2\\}", "a{2}", true);
-}
-
-test "escaped punctuation is literal, and a letter, digit, or brace that is not escaped as a class is invalid" {
-    const alloc = std.testing.allocator;
-    try expectMatches(alloc, "a\\|b", "a|b", true);
-    try expectMatches(alloc, "a\\(b\\)", "a(b)", true);
-    try expectMatches(alloc, "a\\\\b", "a\\b", true);
-    try expectMatches(alloc, "a\\/b", "a/b", true);
-    try expectMatches(alloc, "a\\-b", "a-b", true);
-    try expectMatches(alloc, "\\d+", "x42", true);
-    try expectInvalid(alloc, "\\b");
-    try expectInvalid(alloc, "\\B");
-    try expectInvalid(alloc, "\\n");
-    try expectInvalid(alloc, "\\t");
-    try expectInvalid(alloc, "\\1");
-    try expectInvalid(alloc, "a{2}");
-    try expectInvalid(alloc, "a{");
-    try expectInvalid(alloc, "}");
-    try expectInvalid(alloc, "[\\b]");
-}
-
-test "an invalid pattern is rejected" {
-    const alloc = std.testing.allocator;
-    try expectInvalid(alloc, "(");
-    try expectInvalid(alloc, ")");
-    try expectInvalid(alloc, "(a");
-    try expectInvalid(alloc, "[a");
-    try expectInvalid(alloc, "*a");
-    try expectInvalid(alloc, "a|*");
-    try expectInvalid(alloc, "a**");
-    try expectInvalid(alloc, "a+*");
-    try expectInvalid(alloc, "\\");
-    try expectInvalid(alloc, "[z-a]");
-    try expectInvalid(alloc, "(?=a)");
-}
-
-test "group nesting is capped" {
-    const alloc = std.testing.allocator;
-
-    var deep: [67]u8 = undefined;
-    @memset(deep[0..33], '(');
-    deep[33] = 'a';
-    @memset(deep[34..], ')');
-    try expectInvalid(alloc, &deep);
-
-    var allowed: [65]u8 = undefined;
-    @memset(allowed[0..32], '(');
-    allowed[32] = 'a';
-    @memset(allowed[33..], ')');
-    var matcher = try compile(alloc, &allowed);
-    defer matcher.deinit(alloc);
-    try std.testing.expect(matcher.matches("a"));
-}
-
-test "a pattern longer than the matcher limit is rejected" {
-    const alloc = std.testing.allocator;
-    const long = try alloc.alloc(u8, limits.matcher_bytes + 1);
-    defer alloc.free(long);
-    @memset(long, 'a');
-
-    if (compile(alloc, long)) |value| {
-        var matcher = value;
-        matcher.deinit(alloc);
-        return error.ExpectedMatcherTooLong;
-    } else |err| {
-        try std.testing.expect(err == error.MatcherTooLong);
-    }
-}
-
-test "a star of a star does not blow up" {
-    const alloc = std.testing.allocator;
-    const value = try alloc.alloc(u8, 4000);
-    defer alloc.free(value);
-    @memset(value, 'a');
-
-    var matcher = try compile(alloc, "(a*)*b");
-    defer matcher.deinit(alloc);
-    try std.testing.expect(!matcher.matches(value));
-}
-
-test "tool names match through their Claude Code names" {
-    const alloc = std.testing.allocator;
-    try expectTool(alloc, "Bash", "shell", true);
-    try expectTool(alloc, "Edit|Write", "edit_file", true);
-    try expectTool(alloc, "Edit|Write", "write_file", true);
-    try expectTool(alloc, "MultiEdit", "edit_file", true);
-    try expectTool(alloc, "shell", "shell", true);
-    try expectTool(alloc, "mcp__.*", "mcp__server__tool", true);
-    try expectTool(alloc, "Task", "subagent", true);
-    try expectTool(alloc, "Agent", "subagent", true);
-    try expectTool(alloc, "Bash", "read_file", false);
-}
-
-test "the Claude Code names of a tool" {
-    try std.testing.expectEqual(@as(usize, 0), claudeNames("unknown").len);
-    try std.testing.expectEqual(@as(usize, 2), claudeNames("edit_file").len);
-}
-
-test "a name list stays whole-name in hooks while the shared regex engine searches substrings" {
-    const alloc = std.testing.allocator;
-    try expectMatches(alloc, "a|b", "a", true);
-    try expectMatches(alloc, "a|b", "b", true);
-    try expectMatches(alloc, "a|b", "xax", false);
-    try expectMatches(alloc, "a|b", "ab", false);
-
-    var re = try regex.compile(alloc, "a|b");
-    defer re.deinit(alloc);
-    try std.testing.expect(re.matches("a"));
-    try std.testing.expect(re.matches("b"));
-    try std.testing.expect(re.matches("xax"));
-    try std.testing.expect(re.matches("ab"));
-    try std.testing.expect(!re.matches("xyz"));
 }

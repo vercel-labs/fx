@@ -30,7 +30,6 @@
 #   turn-row-mutation-words                 the row names the setup wait                     WorkingWhileSetup
 #   turn-row-mutation-no-copy               the begin does not take the prompt's clock       ClockCountsFromEnter
 #   turn-row-mutation-no-signin-pause       the person's sign-in counts                      ClockCountsFromEnter
-#   turn-row-mutation-pause-on-hook         fx's own hook check holds the clock              ClockCountsFromEnter
 #   turn-row-mutation-switch-bleeds         a prompt's clock starts at a switch's start      ClockCountsFromEnter
 #   turn-row-mutation-deadline-from-enter   a setup limit counts from Enter                  DeadlineUnchanged
 #   turn-row-mutation-b-restart-on-begin    design b restarts the clock at the begin         ClockCountsFromEnter
@@ -77,7 +76,6 @@ TurnRow turn-row-mutation-keep-grace FirstFrameHasClock
 TurnRow turn-row-mutation-words WorkingWhileSetup
 TurnRow turn-row-mutation-no-copy ClockCountsFromEnter
 TurnRow turn-row-mutation-no-signin-pause ClockCountsFromEnter
-TurnRow turn-row-mutation-pause-on-hook ClockCountsFromEnter
 TurnRow turn-row-mutation-switch-bleeds ClockCountsFromEnter
 TurnRow turn-row-mutation-deadline-from-enter DeadlineUnchanged
 TurnRow turn-row-mutation-b-restart-on-begin ClockCountsFromEnter

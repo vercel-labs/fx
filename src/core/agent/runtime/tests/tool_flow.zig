@@ -24,7 +24,7 @@ const tool_result_limits = @import("../../../tooling/tool_result_limits.zig");
 const workspace_access = @import("../../../workspace/workspace_access.zig");
 const context_contract = @import("../../../workspace/context_contract.zig");
 const diagnostics = @import("../../../workspace/diagnostics.zig");
-const lifecycle_hooks = @import("../../../hooks/hooks.zig");
+const lifecycle_hooks = @import("../lifecycle.zig");
 const runtime_parallel_execution = @import("../parallel_execution.zig");
 const runtime_config = @import("../config.zig");
 const runtime_agent = @import("../agent.zig");
@@ -1322,7 +1322,7 @@ test "a yielded turn is traced as yielded, not as an HTTP error" {
 const YieldPostTurnEndCapture = struct {
     calls: usize = 0,
 
-    fn run(raw: *anyopaque, _: lifecycle_hooks.PostTurnEndInput) lifecycle_hooks.HandlerError!void {
+    fn run(raw: *anyopaque, _: lifecycle_hooks.PostTurnEndInput) void {
         const self: *YieldPostTurnEndCapture = @ptrCast(@alignCast(raw));
         self.calls += 1;
     }
@@ -1346,20 +1346,13 @@ test "a yielded turn stays open: no host hears it finished and no post-turn hook
     var config = fixture.config();
     config.yield_flag = &yield_flag;
     var post_turn_end = YieldPostTurnEndCapture{};
-    var hook_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer hook_runtime.deinit();
-    try hook_runtime.registerPostTurnEnd(.{
-        .name = "capture",
-        .ctx = &post_turn_end,
-        .run = YieldPostTurnEndCapture.run,
-    });
 
     try std.testing.expectError(error.TurnYielded, runFakePromptWithLifecycle(
         &gateway,
         &hooks,
         config,
         fixture.job(),
-        testLifecycleContext(hook_runtime.freeze(), alloc, fixture.workspace_root),
+        testLifecycleContext(.{ .post_turn_end = YieldPostTurnEndCapture.run, .post_turn_end_ctx = &post_turn_end }, alloc, fixture.workspace_root),
     ));
 
     try std.testing.expectEqual(@as(usize, 1), hooks.turn_yielded_marks);
@@ -2597,6 +2590,43 @@ test "cancellation returned with permission allow starts no serial or parallel e
         try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
         try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
     }
+}
+
+var cancel_before_prep_running_calls: usize = 0;
+
+fn countRunningCallsBeforePrep(progress: runtime_deps.TurnProgress) !void {
+    if (progress.running_calls.len > 0) cancel_before_prep_running_calls += 1;
+}
+
+test "a cancel after the reply and before tool preparation starts no tool and ends the turn cancelled" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall("call_read", "read_file", "{\"path\":\"README.md\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls, .usage = .{ .input_tokens = 7, .output_tokens = 3 } },
+        .{ .content = "UNEXPECTED_REQUEST_AFTER_CANCEL" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    var fixture = PromptFixture{};
+    cancel_before_prep_running_calls = 0;
+    deps.cancel_on_usage = &fixture.cancel_flag;
+    deps.enable_session_log = true;
+    deps.on_turn_piece = countRunningCallsBeforePrep;
+
+    try runFakePrompt(&gateway, &deps, fixture.config(), fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 0), deps.validated_names.items.len);
+    try std.testing.expectEqual(@as(usize, 0), deps.permission_names.items.len);
+    try std.testing.expectEqual(@as(usize, 0), deps.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 0), cancel_before_prep_running_calls);
+    try std.testing.expectEqual(@as(usize, 1), deps.interrupted_history_count);
+    try std.testing.expectEqual(@as(usize, 1), deps.history_turns.items.len);
+    try std.testing.expect(deps.history_turns.items[0] == .interrupted);
+    try std.testing.expect(deps.history_turns.items[0].interrupted.execution.isEmpty());
+    try std.testing.expectEqualStrings("call_read", deps.history_turns.items[0].interrupted.tool_call.?.id);
 }
 
 test "parallel streamed cancellation closes every concrete tool action" {
@@ -10388,7 +10418,6 @@ const FileRevalidationAdmission = struct {
     tools: []const tool_dispatch.Tool,
     auto_classifier: ?permission_auto_classifier.Classifier = null,
     initial_grant_scope: ?file_mutation_contract.FileApprovalScope = null,
-    permission_request_hook: ?permission_auto_classifier.PermissionRequestHook = null,
 
     fn request(
         raw: *anyopaque,
@@ -10402,8 +10431,7 @@ const FileRevalidationAdmission = struct {
         advertised_dynamic_tool_names: []const []const u8,
     ) !command_admission.PermissionOutcome {
         const self: *@This() = @ptrCast(@alignCast(raw));
-        var turn = review_turn;
-        if (self.permission_request_hook) |hook| turn.permission_request_hook = hook;
+        const turn = review_turn;
         const input: tooling_tool_admission.Input = .{
             .workspace_root = self.workspace_root,
             .access_scope = self.access_scope,
@@ -12376,94 +12404,6 @@ test "reveal-once on ext_a retargeted to ext_b in auto never passes edit ext_a/*
     try std.testing.expect(!permissions.sessionGrantAllowed(hooks.last_execute_grants.items, "write_file", ext_a_note));
     try std.testing.expect(!permissions.sessionGrantAllowed(hooks.last_execute_grants.items, "write_file", ext_a_other));
     try std.testing.expect(!permissions.sessionGrantAllowed(hooks.last_execute_grants.items, "write_file", ext_b_other));
-}
-
-/// Answers every PermissionRequest prompt with `allow` and counts the asks.
-const AllowingPermissionRequestHook = struct {
-    calls: usize = 0,
-
-    fn run(
-        raw: *anyopaque,
-        _: std.mem.Allocator,
-        _: ToolCall,
-        _: []const u8,
-    ) ?permission_auto_classifier.PermissionRequestVerdict {
-        const self: *@This() = @ptrCast(@alignCast(raw));
-        self.calls += 1;
-        return .allow;
-    }
-
-    fn asHook(self: *@This()) permission_auto_classifier.PermissionRequestHook {
-        return .{ .context = @ptrCast(self), .run = run };
-    }
-};
-
-test "a PermissionRequest hook allow passes the exact target grant, not the folder offer, to the executor" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, "workspace");
-    try tmp.dir.createDirPath(std.testing.io, "external");
-    {
-        var f = try tmp.dir.createFile(std.testing.io, "external/secret.txt", .{});
-        defer f.close(std.testing.io);
-        try f.writeStreamingAll(std.testing.io, "before\n");
-    }
-    {
-        var f = try tmp.dir.createFile(std.testing.io, "external/other.txt", .{});
-        defer f.close(std.testing.io);
-        try f.writeStreamingAll(std.testing.io, "other\n");
-    }
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-    const external = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "external");
-    defer alloc.free(external);
-    const secret_path = try std.Io.Dir.path.join(alloc, &.{ external, "secret.txt" });
-    defer alloc.free(secret_path);
-    const other_path = try std.Io.Dir.path.join(alloc, &.{ external, "other.txt" });
-    defer alloc.free(other_path);
-
-    const mutate_args = try alloc.print("{{\"path\":\"{s}\",\"content\":\"changed\\n\"}}", .{secret_path});
-    defer alloc.free(mutate_args);
-    const call1 = [_]ToolCall{toolCall("tst2336-o1-hook-allow", "write_file", mutate_args)};
-    const completions = [_]FakeCompletion{
-        .{ .tool_calls = &call1 },
-        .{ .content = "done" },
-    };
-    var gateway = FakeGateway.init(alloc, &completions);
-    defer gateway.deinit();
-    var hooks = FakeAgentRuntimeDeps.init(alloc);
-    defer hooks.deinit();
-    hooks.exec_plans = &.{.{ .result = .{ .model_output = "matches" } }};
-
-    // The person would deny, so an executed call proves the hook answered in their place.
-    var prompter = FileRevalidationPrompter{ .decisions = &.{.deny} };
-    var worker: worker_runtime.WorkerRuntime = .{};
-    defer worker.deinit(alloc);
-    const write_tools = [_]tool_dispatch.Tool{builtin_tools.write_file};
-    var permission_hook = AllowingPermissionRequestHook{};
-    var admission = FileRevalidationAdmission{
-        .workspace_root = workspace,
-        .worker = &worker,
-        .prompter = &prompter,
-        .tools = &write_tools,
-        .permission_request_hook = permission_hook.asHook(),
-    };
-    hooks.permission_request_override = .{
-        .context = &admission,
-        .request_fn = FileRevalidationAdmission.request,
-    };
-
-    var fixture = PromptFixture{ .workspace_root = workspace };
-    var job = fixture.job();
-    job.permission_mode = .ask;
-    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
-
-    try std.testing.expectEqual(@as(usize, 1), permission_hook.calls);
-    try std.testing.expectEqual(@as(usize, 0), prompter.prompts);
-    try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
-    try std.testing.expect(permissions.sessionGrantAllowed(hooks.last_execute_grants.items, "write_file", secret_path));
-    try std.testing.expect(!permissions.sessionGrantAllowed(hooks.last_execute_grants.items, "write_file", other_path));
 }
 
 const CountingClearClassifier = struct {

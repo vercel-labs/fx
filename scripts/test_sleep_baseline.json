@@ -1,7 +1,6 @@
 {
   "src/acp/server.zig": 1,
   "src/core/agent/runtime/execution_memory.zig": 1,
-  "src/core/agent/runtime/tests/finalization_flow.zig": 1,
   "src/core/agent/worker_runtime.zig": 1,
   "src/core/app/app_agents_runtime.zig": 1,
   "src/core/app/app_auth_runtime.zig": 3,

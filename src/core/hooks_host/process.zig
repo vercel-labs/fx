@@ -1,1193 +1,1490 @@
-//! Runs one hook process for the hooks engine: a real process with a bounded
-//! read loop, a deadline, and a kill that reaches everything it started.
+//! Runs one hook process from start to end: a process of its own in its own
+//! process group, the hook's input on stdin, bounded output, and the whole
+//! group stopped when the hook's own process exits, times out, or is cancelled.
 
 const std = @import("std");
 const builtin = @import("builtin");
-const hooks = @import("../../hooks/hooks.zig");
-const io_mod = @import("../shared/io.zig");
-const experiments = @import("../config/experiments.zig");
-const test_signal = @import("test_signal.zig");
+const hooks_lib = @import("libfx_hooks");
 const debug_trace = @import("../shared/debug_trace.zig");
-const error_words = @import("../shared/error_words.zig");
-const live_groups = @import("live_groups.zig");
+const net_connect = @import("../shared/net_connect.zig");
+const poll_once = @import("../shared/poll_once.zig");
 const process_group = @import("../shared/process_group.zig");
-const close_latch = @import("../shared/close_latch.zig");
-const testing_pid = @import("../shared/testing_pid.zig");
-const test_markers = @import("../shared/test_markers.zig");
-const child_env = @import("../child_env/child_env.zig");
-const session_layout = @import("../session/session_layout.zig");
-const self_exe = @import("../shared/self_exe.zig");
+const process_tree = @import("../execution/process_tree.zig");
 
-/// Why the read loop stopped before both streams ended.
-const Stop = enum { none, cancelled, timed_out, too_much_output };
+const Allocator = std.mem.Allocator;
+const Timestamp = std.Io.Clock.Timestamp;
+const limits = hooks_lib.limits;
 
-/// How much input fx writes in the calling task when it cannot start one.
-const inline_stdin_bytes = 16 * 1024;
+/// What one hook process is asked to do. All slices are borrowed for the call.
+pub const Request = struct {
+    command: []const u8,
+    args: []const []const u8 = &.{},
+    cwd: []const u8,
+    environment: *const std.process.Environ.Map,
+    input: []const u8 = "",
+    timeout_seconds: u32,
+    /// A second cancel flag, such as fx shutting the hooks module down.
+    cancel_extra: ?*const std.atomic.Value(bool) = null,
+};
 
-/// How long the read loop waits for data before it looks at the deadline and the cancel flag.
-const poll_ms = 50;
-/// Room the reader keeps free for each read of hook output, in bytes.
-const read_room_bytes = 256;
+/// How one hook process ended and what it printed. The output slices are
+/// allocated in the arena passed to `runProcess`; the caller frees them by
+/// freeing that arena.
+pub const Finished = struct {
+    exit: hooks_lib.Exit,
+    output: hooks_lib.Output,
+};
 
-/// Runs one hook process to its end: writes `request.stdin`, reads stdout and
-/// stderr up to their limits, and stops the whole process group on timeout,
-/// cancel, or too much output. Buffers in the result are allocated with `alloc`.
-const Clock = if (builtin.is_test) struct {
-    ctx: *anyopaque,
-    now_ms: *const fn (*anyopaque) i64,
+const empty_output: hooks_lib.Output = .{ .stdout = "" };
 
-    fn read(self: @This()) i64 {
-        return self.now_ms(self.ctx);
-    }
-} else void;
+/// The shortest and longest wait on the pipes before the loop looks again at
+/// the hook process, its deadline, and the cancel flag.
+const poll_min_ms: i64 = 1;
+const poll_max_ms: i64 = 10;
+/// The longest `runProcess` waits for the hook's process group to be empty
+/// after the hook process itself has been collected.
+const group_gone_wait_ms: i64 = 200;
+/// How many bytes the loop reads from one pipe in one turn.
+const read_chunk_bytes = 16 * 1024;
 
-const OptionalClock = if (builtin.is_test) ?Clock else void;
-const default_clock: OptionalClock = if (builtin.is_test) null else {};
-
-inline fn awakeMs(io: std.Io, clock: OptionalClock) i64 {
-    if (comptime builtin.is_test) {
-        if (clock) |override| return override.read();
-    }
-    return std.Io.Clock.awake.now(io).toMilliseconds();
+/// Runs one hook process to its end. A cancel by the caller before the start
+/// spawns nothing and returns `.stopped`. On every path the function closes
+/// its pipes, collects its process, and leaves no process of its group alive.
+pub fn runProcess(
+    arena: Allocator,
+    io: std.Io,
+    request: Request,
+    cancel: ?*const std.atomic.Value(bool),
+) Allocator.Error!Finished {
+    return runWithTimeout(arena, io, request, cancel, .fromSeconds(request.timeout_seconds));
 }
 
-/// `base_env` is the environment the hook starts from; null means fx's own. `owner` is the runtime that starts
-/// the hook, so its group is stopped with that runtime and no other.
-pub fn run(
-    alloc: std.mem.Allocator,
+fn runWithTimeout(
+    arena: Allocator,
     io: std.Io,
-    base_env: ?*const std.process.Environ.Map,
-    owner: live_groups.Owner,
-    request: hooks.host.ProcessRequest,
-) std.mem.Allocator.Error!hooks.host.ProcessResult {
-    return runWithClock(alloc, io, base_env, owner, request, default_clock);
+    request: Request,
+    cancel: ?*const std.atomic.Value(bool),
+    timeout: std.Io.Duration,
+) Allocator.Error!Finished {
+    if (isCancelled(cancel) or isCancelled(request.cancel_extra)) return finished(.stopped);
+    const deadline = Timestamp.now(io, .awake).addDuration(.{ .raw = timeout, .clock = .awake });
+    if (!Timestamp.now(io, .awake).compare(.lt, deadline)) {
+        return .{ .exit = .{ .timeout = request.timeout_seconds }, .output = empty_output };
+    }
+
+    var started = try start(arena, io, request);
+    switch (started) {
+        .finished => |result| return result,
+        .running => {},
+    }
+    var owner = &started.running;
+    defer owner.deinit(io);
+    owner.setup(request) catch |err| return otherFailure(@errorName(err));
+
+    var collected: Collected = .{};
+    var stdin_offset: usize = 0;
+    var buffer: [read_chunk_bytes]u8 = undefined;
+    var wait_ms: i64 = poll_min_ms;
+    const stop = while (true) {
+        // The hook's own exit ends the result, also while a child holds the
+        // output pipes open.
+        if (!process_tree.childIsRunning(owner.pid)) break Stop.exited;
+        if (isCancelled(cancel) or isCancelled(request.cancel_extra)) break Stop.cancelled;
+        const now = Timestamp.now(io, .awake);
+        if (!now.compare(.lt, deadline)) break Stop.timed_out;
+        switch (try pollTurn(arena, owner, &collected, request, &stdin_offset, &buffer, waitForMs(deadline, now, wait_ms))) {
+            .active => wait_ms = poll_min_ms,
+            .interrupted => {},
+            .timed_out => wait_ms = @min(poll_max_ms, wait_ms * 2),
+            .failed => |name| return otherFailure(name),
+        }
+    };
+    return finish(arena, io, owner, request, deadline, stop, &collected, &buffer);
 }
 
-fn runWithClock(
-    alloc: std.mem.Allocator,
-    io: std.Io,
-    base_env: ?*const std.process.Environ.Map,
-    owner: live_groups.Owner,
-    request: hooks.host.ProcessRequest,
-    clock: OptionalClock,
-) std.mem.Allocator.Error!hooks.host.ProcessResult {
-    if (builtin.target.os.tag == .wasi or builtin.single_threaded) {
-        return .{ .spawn_failed = try alloc.dupe(u8, "this fx build cannot run hook processes") };
-    }
-    if (request.cancel) |flag| {
-        if (flag.load(.acquire)) return .cancelled;
-    }
-    const deadline = awakeMs(io, clock) + @as(i64, request.timeout_ms);
+const Started = union(enum) {
+    running: Owner,
+    finished: Finished,
+};
 
-    // A hook that would be past the list's size does not start. The check is only a hint: the door decides below.
-    if (!process_group.hasRoom()) return refuseFull(alloc, request.argv);
+fn start(arena: Allocator, io: std.Io, request: Request) Allocator.Error!Started {
+    const arg_count = std.math.add(usize, request.args.len, 1) catch return error.OutOfMemory;
+    const argv = try arena.alloc([]const u8, arg_count);
+    argv[0] = request.command;
+    @memcpy(argv[1..], request.args);
 
-    var env = if (base_env) |map|
-        try map.clone(alloc)
-    else
-        io_mod.cloneEnvironMap(alloc) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return .{ .spawn_failed = try alloc.dupe(u8, "fx could not read its environment") },
-        };
-    defer env.deinit();
-    // The event agent's chat and names, as every program of that agent gets
-    // them, so the ones fx inherited from an outer fx are removed.
-    try child_env.apply(&env, .{
-        .session_id = request.session_id,
-        .agent = request.agent,
-        .parent_session_id = session_layout.outerChat(base_env),
-        .executable = self_exe.programPath(),
-    }, .{ .identity = experiments.on(.child_cooperation) });
-    for (request.env) |entry| try env.put(entry.name, entry.value);
-    if (awakeMs(io, clock) >= deadline) return .timed_out;
-
-    // The door lists the group at once, so a signal handler or a close can
-    // stop it, and from a close's save on no hook starts: not even the next
-    // hook of a chain whose first one ended after the save
-    // (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose). fx does not
-    // run a hook it could not stop.
     const spawned = process_group.spawn(io, .{
-        .argv = request.argv,
+        .argv = argv,
         .cwd = .{ .path = request.cwd },
-        .environ_map = &env,
+        .environ_map = request.environment,
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
         .pgid = 0,
-    }, .{ .owner = owner }) catch |err| switch (err) {
-        error.TooManyChildren => return refuseFull(alloc, request.argv),
-        else => return .{ .spawn_failed = try alloc.print("{s}: {f}", .{ request.argv[0], error_words.of(err) }) },
+    }, .{}) catch |err| {
+        return .{ .finished = try spawnFailure(arena, io, request, err) };
     };
-    var child = spawned.child;
-    const slot = spawned.slot;
-    const pid = child.id.?;
+    return .{ .running = Owner.init(spawned) };
+}
 
-    const stdin_file = child.stdin.?;
-    child.stdin = null;
-    var tasks: std.Io.Group = .init;
-    tasks.concurrent(io, writeInput, .{ io, stdin_file, request.stdin }) catch |err| {
-        if (request.stdin.len <= inline_stdin_bytes) {
-            writeInput(io, stdin_file, request.stdin);
-        } else {
-            stdin_file.close(io);
-            stopGroup(pid, request.argv[0], "no task to write its input");
-            process_group.release(slot);
-            _ = reap(io, &child, &tasks);
-            debug_trace.logf("hooks", "could not start a task to write hook input err={t}", .{err});
-            return .{ .spawn_failed = try alloc.dupe(u8, "fx could not start a task to write the hook's input") };
-        }
-    };
-
-    var multi_reader_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
-    var multi_reader: std.Io.File.MultiReader = undefined;
-    multi_reader.init(alloc, io, multi_reader_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
-    defer multi_reader.deinit();
-    const stdout_reader = multi_reader.reader(0);
-    const stderr_reader = multi_reader.reader(1);
-
-    var stop: Stop = .none;
-    while (true) {
-        if (request.cancel) |flag| {
-            if (flag.load(.acquire)) {
-                stop = .cancelled;
-                break;
-            }
-        }
-        const now = std.Io.Clock.awake.now(io).toMilliseconds();
-        if (now >= deadline) {
-            stop = .timed_out;
-            break;
-        }
-        const wait_ms = @min(poll_ms, deadline - now);
-        multi_reader.fill(read_room_bytes, .{ .duration = .{
-            .clock = .awake,
-            .raw = .fromMilliseconds(wait_ms),
-        } }) catch |err| switch (err) {
-            error.Timeout => continue,
-            error.EndOfStream => break,
-            error.Canceled => {
-                stop = .cancelled;
-                break;
-            },
-            else => break,
-        };
-        if (stdout_reader.buffered().len > request.stdout_limit or
-            stderr_reader.buffered().len > request.stderr_limit)
-        {
-            stop = .too_much_output;
-            break;
-        }
-    }
-
-    // Both streams ended, or a read failed, but the hook may still run. Watch its
-    // exit under the same limits. The watch reaps the pid itself, so `reap` must
-    // not wait for it again.
-    var exit_term: ?std.process.Child.Term = null;
-    var reaped = false;
-    if (stop == .none) {
-        stop = watchExit(io, pid, request.cancel, deadline, &exit_term);
-        reaped = stop == .none;
-    }
-    if (stop != .none) {
-        stopGroup(pid, request.argv[0], @tagName(stop));
-    }
-    // The group has ended or is about to be stopped, so the list lets go before the reap.
-    process_group.release(slot);
-    // Pending reads point into the reader buffers, so they must stop before the
-    // buffers move and before the pipes close.
-    multi_reader.batch.cancel(io);
-    const term = if (reaped) finishPolled(io, &child, &tasks, exit_term) else reap(io, &child, &tasks);
-
-    switch (stop) {
-        .timed_out => return .timed_out,
-        .cancelled => return .cancelled,
-        .too_much_output => {
-            const out = try takeOutputs(alloc, &multi_reader, request.stdout_limit, request.stderr_limit);
-            return .{ .exited = .{
-                .code = exitCodeOf(term),
-                .stdout = out.stdout,
-                .stderr = out.stderr,
-                .stdout_overflow = true,
-            } };
-        },
-        .none => {},
-    }
-
-    if (term == null) {
-        return .{ .spawn_failed = try alloc.dupe(u8, "fx could not wait for the hook process") };
-    }
-
-    const out = try takeOutputs(alloc, &multi_reader, request.stdout_limit, request.stderr_limit);
-    return switch (term.?) {
-        .exited => |code| .{ .exited = .{ .code = code, .stdout = out.stdout, .stderr = out.stderr } },
-        .signal => |sig| signaled: {
-            alloc.free(out.stdout);
-            break :signaled .{ .signaled = .{ .signal = @backingInt(sig), .stderr = out.stderr } };
-        },
-        .stopped, .unknown => signaled: {
-            alloc.free(out.stdout);
-            break :signaled .{ .signaled = .{ .signal = 0, .stderr = out.stderr } };
-        },
+fn spawnFailure(
+    arena: Allocator,
+    io: std.Io,
+    request: Request,
+    err: process_group.SpawnError,
+) Allocator.Error!Finished {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    return switch (err) {
+        error.FileNotFound => if (try programExists(arena, io, request))
+            startFailed(.{ .missing_interpreter = request.command })
+        else
+            startFailed(.{ .missing_program = request.command }),
+        error.InvalidExe => startFailed(.{ .not_a_program = request.command }),
+        error.AccessDenied, error.PermissionDenied, error.IsDir, error.NotDir => startFailed(.{ .not_executable = request.command }),
+        else => |other_err| startFailed(.{ .other = @errorName(other_err) }),
     };
 }
 
-/// Writes every byte a hook asked for, then closes its stdin.
-fn writeInput(io: std.Io, file: std.Io.File, stdin: []const u8) void {
-    // A hook that exits without reading makes this write fail. Its exit status decides the outcome.
-    file.writeStreamingAll(io, stdin) catch {};
-    file.close(io);
+/// Whether the program path itself exists. A script whose `#!` interpreter is
+/// missing fails the spawn with FileNotFound as a missing program does; this
+/// tells the two apart.
+fn programExists(arena: Allocator, io: std.Io, request: Request) Allocator.Error!bool {
+    const command = request.command;
+    if (std.Io.Dir.path.isAbsolute(command) or std.mem.findScalar(u8, command, '/') != null) {
+        const path = if (std.Io.Dir.path.isAbsolute(command))
+            command
+        else
+            try std.Io.Dir.path.join(arena, &.{ request.cwd, command });
+        std.Io.Dir.cwd().access(io, path, .{}) catch return false;
+        return true;
+    }
+    const path_value = request.environment.get("PATH") orelse return false;
+    var dirs = std.mem.tokenizeScalar(u8, path_value, ':');
+    while (dirs.next()) |dir| {
+        if (dir.len == 0) continue;
+        const candidate = try std.Io.Dir.path.join(arena, &.{ dir, command });
+        std.Io.Dir.cwd().access(io, candidate, .{}) catch continue;
+        return true;
+    }
+    return false;
 }
 
-/// Kills the hook's whole process group, or the process alone when the group is gone.
-fn stopGroup(pid: std.posix.pid_t, argv0: []const u8, reason: []const u8) void {
-    // Both kills fail only with ESRCH: the hook and its group have already exited, so there is nothing to stop.
-    std.posix.kill(-pid, .KILL) catch std.posix.kill(pid, .KILL) catch {};
-    debug_trace.logf("hooks", "stopped hook process {s} pid={d}: {s}", .{ argv0, pid, reason });
-}
+const Stop = enum { exited, timed_out, cancelled };
 
-/// The result for a hook that does not start because the registry is full. The trace gives the size of
-/// the command, never its text (RULES D9).
-fn refuseFull(alloc: std.mem.Allocator, argv: []const []const u8) std.mem.Allocator.Error!hooks.host.ProcessResult {
-    debug_trace.logf("hooks", "refused kind=hook process bytes={d} reason=too many live groups", .{argvBytes(argv)});
-    return .{ .spawn_failed = try alloc.dupe(u8, "fx could not start the hook: too many hook processes are running") };
-}
-
-/// The bytes in a command's arguments. A trace reports this size, never the text.
-pub fn argvBytes(argv: []const []const u8) usize {
-    var total: usize = 0;
-    for (argv) |arg| total += arg.len;
-    return total;
-}
-
-/// One non-blocking look at whether the hook has exited.
-const Poll = union(enum) {
-    running,
-    exited: std.process.Child.Term,
-    failed: std.posix.E,
+const TurnOutcome = union(enum) {
+    active,
+    timed_out,
+    interrupted,
+    failed: []const u8,
 };
 
-/// Asks the kernel, without blocking, whether `pid` has exited. An exit reaps the
-/// pid, so the caller must not wait for it again.
-fn pollExit(pid: std.posix.pid_t) Poll {
-    var status: if (builtin.link_libc) c_int else i32 = undefined;
-    while (true) {
-        const rc = std.posix.system.wait4(pid, &status, std.posix.W.NOHANG, null);
-        switch (std.posix.errno(rc)) {
-            .SUCCESS => {
-                if (rc == 0) return .running;
-                return .{ .exited = statusToTerm(@bitCast(status)) };
-            },
-            .INTR => continue,
-            else => |err| return .{ .failed = err },
-        }
+fn pollTurn(
+    arena: Allocator,
+    owner: *Owner,
+    collected: *Collected,
+    request: Request,
+    stdin_offset: *usize,
+    buffer: []u8,
+    wait_ms: i64,
+) Allocator.Error!TurnOutcome {
+    const result = owner.pipes.poll(wait_ms) catch |err| return .{ .failed = @errorName(err) };
+    switch (result) {
+        .timed_out => return .timed_out,
+        .interrupted => return .interrupted,
+        .ready => |ready| {
+            if (ready.stdin) writeInput(owner, request.input, stdin_offset);
+            if (ready.stdout) try readStdout(arena, owner, collected, buffer);
+            if (ready.stderr) try readStderr(arena, owner, collected, buffer);
+            return .active;
+        },
     }
 }
 
-/// Reads a wait status the way the standard library's `Child.wait` does.
-fn statusToTerm(status: u32) std.process.Child.Term {
-    return if (std.posix.W.IFEXITED(status))
-        .{ .exited = std.posix.W.EXITSTATUS(status) }
-    else if (std.posix.W.IFSIGNALED(status))
-        .{ .signal = std.posix.W.TERMSIG(status) }
-    else if (std.posix.W.IFSTOPPED(status))
-        .{ .stopped = std.posix.W.STOPSIG(status) }
-    else
-        .{ .unknown = status };
-}
-
-/// Watches the hook's exit after its output has ended. It checks the cancel flag
-/// and the deadline every `poll_ms`. Returns `.none` once the hook has exited: the
-/// poll reaped the pid, and `exit_term` holds its exit (null when the poll
-/// failed). Returns `.cancelled` or `.timed_out` while the hook still runs, and
-/// the caller then stops its group.
-fn watchExit(
-    io: std.Io,
-    pid: std.posix.pid_t,
-    cancel: ?*const std.atomic.Value(bool),
-    deadline: i64,
-    exit_term: *?std.process.Child.Term,
-) Stop {
-    while (true) {
-        if (cancel) |flag| {
-            if (flag.load(.acquire)) return .cancelled;
-        }
-        const now = std.Io.Clock.awake.now(io).toMilliseconds();
-        if (now >= deadline) return .timed_out;
-        switch (pollExit(pid)) {
-            .running => {},
-            .exited => |term| {
-                exit_term.* = term;
-                return .none;
-            },
-            .failed => |err| {
-                // The state of the pid is unknown, so no group signal is sent: after a
-                // reap, the pid could belong to another process.
-                debug_trace.logf("hooks", "could not poll hook process pid={d} err={s}", .{ pid, @tagName(err) });
-                return .none;
-            },
-        }
-        const wait_ms = @min(poll_ms, deadline - now);
-        // Nothing signals this loop: the cancel flag is a plain atomic, and Child.wait has no timeout, so poll.
-        io_mod.sleep(@as(u64, @intCast(wait_ms)) * std.time.ns_per_ms);
+fn writeInput(owner: *Owner, input: []const u8, offset: *usize) void {
+    const fd = owner.pipes.stdin orelse return;
+    switch (writeSome(fd, input[offset.*..], &owner.sigpipe)) {
+        .wrote => |written| {
+            offset.* += written;
+            if (offset.* >= input.len) owner.pipes.closeStdin();
+        },
+        .would_block => {},
+        .closed => owner.pipes.closeStdin(),
     }
 }
 
-/// Ends a child that `watchExit` reaped. It closes the pipes that `Child.wait`
-/// would close, clears the child's id, and stops the input task. Stdin is already
-/// with the input task, which closes it.
-fn finishPolled(
+fn readStdout(arena: Allocator, owner: *Owner, collected: *Collected, buffer: []u8) Allocator.Error!void {
+    const fd = owner.pipes.stdout orelse return;
+    if (try readOnce(arena, collected, .stdout, fd, buffer) == .eof) owner.pipes.closeStdout();
+}
+
+fn readStderr(arena: Allocator, owner: *Owner, collected: *Collected, buffer: []u8) Allocator.Error!void {
+    const fd = owner.pipes.stderr orelse return;
+    if (try readOnce(arena, collected, .stderr, fd, buffer) == .eof) owner.pipes.closeStderr();
+}
+
+/// Finishes a hook whose own process has ended, timed out, or been cancelled
+/// by the caller. The owner's `deinit` still releases anything left.
+fn finish(
+    arena: Allocator,
     io: std.Io,
-    child: *std.process.Child,
-    tasks: *std.Io.Group,
-    exit_term: ?std.process.Child.Term,
-) ?std.process.Child.Term {
-    if (child.stdout) |file| {
-        file.close(io);
+    owner: *Owner,
+    request: Request,
+    deadline: Timestamp,
+    stop: Stop,
+    collected: *Collected,
+    buffer: []u8,
+) Allocator.Error!Finished {
+    switch (stop) {
+        .exited => {
+            // Take what the hook left in the pipes, then stop the rest of its
+            // group while the hook's pid still names the group.
+            try drainAvailable(arena, collected, &owner.pipes, buffer);
+            const held = process_tree.childHeldUntilCollected(owner.pid);
+            if (held) process_group.stopChild(owner.slot);
+            const term = process_group.waitWithDeadline(&owner.child, owner.slot, deadline) catch |err| {
+                process_group.killAndReap(&owner.child, owner.slot, "hook");
+                if (held) waitGroupGone(io, owner.pid);
+                return otherFailure(@errorName(err));
+            };
+            waitGroupGone(io, owner.pid);
+            return .{ .exit = exitFromTerm(term), .output = collected.output() };
+        },
+        .timed_out => {
+            process_group.killAndReap(&owner.child, owner.slot, "hook");
+            waitGroupGone(io, owner.pid);
+            return .{ .exit = .{ .timeout = request.timeout_seconds }, .output = empty_output };
+        },
+        .cancelled => {
+            process_group.killAndReap(&owner.child, owner.slot, "hook");
+            waitGroupGone(io, owner.pid);
+            return finished(.stopped);
+        },
+    }
+}
+
+fn finished(exit: hooks_lib.Exit) Finished {
+    return .{ .exit = exit, .output = empty_output };
+}
+
+fn startFailed(why: hooks_lib.NotStarted) Finished {
+    return .{ .exit = .{ .not_started = why }, .output = empty_output };
+}
+
+fn otherFailure(name: []const u8) Finished {
+    return startFailed(.{ .other = name });
+}
+
+fn isCancelled(cancel: ?*const std.atomic.Value(bool)) bool {
+    const flag = cancel orelse return false;
+    return flag.load(.seq_cst);
+}
+
+fn exitFromTerm(term: std.process.Child.Term) hooks_lib.Exit {
+    return switch (term) {
+        .exited => |code| .{ .code = code },
+        .signal => |signal| .{ .signal = @intCast(@backingInt(signal)) },
+        .stopped, .unknown => .{ .signal = 0 },
+    };
+}
+
+/// The milliseconds the loop may wait on the pipes before it looks at the
+/// hook process, its deadline, and the cancel flag again.
+fn waitForMs(deadline: Timestamp, now: Timestamp, limit_ms: i64) i64 {
+    const left_ns = now.raw.durationTo(deadline.raw).nanoseconds;
+    if (left_ns <= 0) return 1;
+    const rounded = @divTrunc(left_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms);
+    return @intCast(@max(1, @min(@as(i96, limit_ms), rounded)));
+}
+
+const Source = enum { stdin, stdout, stderr };
+
+const Ready = struct {
+    stdin: bool = false,
+    stdout: bool = false,
+    stderr: bool = false,
+};
+
+const PollResult = union(enum) {
+    ready: Ready,
+    timed_out,
+    interrupted,
+};
+
+const Pipes = struct {
+    stdin: ?std.posix.fd_t,
+    stdout: ?std.posix.fd_t,
+    stderr: ?std.posix.fd_t,
+
+    fn take(child: *std.process.Child) Pipes {
+        const stdin = if (child.stdin) |file| file.handle else null;
+        const stdout = if (child.stdout) |file| file.handle else null;
+        const stderr = if (child.stderr) |file| file.handle else null;
+        child.stdin = null;
         child.stdout = null;
-    }
-    if (child.stderr) |file| {
-        file.close(io);
         child.stderr = null;
+        return .{ .stdin = stdin, .stdout = stdout, .stderr = stderr };
     }
-    child.id = null;
-    tasks.cancel(io);
-    return exit_term;
+
+    fn setNonblocking(self: *const Pipes) error{PipeSetupFailed}!void {
+        if (self.stdin) |fd| net_connect.setNonblocking(fd) catch return error.PipeSetupFailed;
+        if (self.stdout) |fd| net_connect.setNonblocking(fd) catch return error.PipeSetupFailed;
+        if (self.stderr) |fd| net_connect.setNonblocking(fd) catch return error.PipeSetupFailed;
+    }
+
+    fn poll(self: *const Pipes, wait_ms: i64) std.posix.PollError!PollResult {
+        const Events = @FieldType(std.posix.pollfd, "events");
+        const entries = [_]struct { fd: ?std.posix.fd_t, kind: Source, events: Events }{
+            .{ .fd = self.stdin, .kind = .stdin, .events = std.posix.POLL.OUT },
+            .{ .fd = self.stdout, .kind = .stdout, .events = std.posix.POLL.IN },
+            .{ .fd = self.stderr, .kind = .stderr, .events = std.posix.POLL.IN },
+        };
+        var fds: [entries.len]std.posix.pollfd = undefined;
+        var kinds: [entries.len]Source = undefined;
+        var count: usize = 0;
+        for (entries) |entry| {
+            const fd = entry.fd orelse continue;
+            fds[count] = .{ .fd = fd, .events = entry.events, .revents = 0 };
+            kinds[count] = entry.kind;
+            count += 1;
+        }
+        switch (try poll_once.pollOnce(fds[0..count], wait_ms)) {
+            .timed_out => return .timed_out,
+            .interrupted => return .interrupted,
+            .ready => {},
+        }
+        var ready: Ready = .{};
+        for (fds[0..count], kinds[0..count]) |pfd, kind| {
+            if (pfd.revents == 0) continue;
+            switch (kind) {
+                .stdin => ready.stdin = true,
+                .stdout => ready.stdout = true,
+                .stderr => ready.stderr = true,
+            }
+        }
+        return .{ .ready = ready };
+    }
+
+    fn closeStdin(self: *Pipes) void {
+        if (self.stdin) |fd| _ = std.c.close(fd);
+        self.stdin = null;
+    }
+
+    fn closeStdout(self: *Pipes) void {
+        if (self.stdout) |fd| _ = std.c.close(fd);
+        self.stdout = null;
+    }
+
+    fn closeStderr(self: *Pipes) void {
+        if (self.stderr) |fd| _ = std.c.close(fd);
+        self.stderr = null;
+    }
+
+    fn closeAll(self: *Pipes) void {
+        self.closeStdin();
+        self.closeStdout();
+        self.closeStderr();
+    }
+};
+
+const Owner = struct {
+    child: std.process.Child,
+    slot: process_group.Slot,
+    pid: std.posix.pid_t,
+    pipes: Pipes,
+    sigpipe: Sigpipe = .{},
+
+    fn init(spawned: process_group.Spawned) Owner {
+        var child = spawned.child;
+        const pid = child.id.?;
+        const pipes = Pipes.take(&child);
+        return .{ .child = child, .slot = spawned.slot, .pid = pid, .pipes = pipes };
+    }
+
+    fn setup(self: *Owner, request: Request) error{ PipeSetupFailed, SigpipeSetupFailed }!void {
+        try self.pipes.setNonblocking();
+        if (request.input.len > 0) {
+            if (self.pipes.stdin) |fd| self.sigpipe = try Sigpipe.init(fd);
+        } else {
+            self.pipes.closeStdin();
+        }
+    }
+
+    fn deinit(self: *Owner, io: std.Io) void {
+        const still_owned = self.child.id != null;
+        process_group.killAndReap(&self.child, self.slot, "hook");
+        if (still_owned) waitGroupGone(io, self.pid);
+        self.pipes.closeAll();
+        self.sigpipe.deinit();
+    }
+};
+
+const Collected = struct {
+    stdout: std.ArrayList(u8) = .empty,
+    stderr: std.ArrayList(u8) = .empty,
+    stdout_over_limit: bool = false,
+
+    fn takeStdout(self: *Collected, arena: Allocator, chunk: []const u8) Allocator.Error!void {
+        if (chunk.len == 0) return;
+        if (self.stdout.items.len >= limits.max_stdout_bytes) {
+            self.stdout_over_limit = true;
+            return;
+        }
+        const room = limits.max_stdout_bytes - self.stdout.items.len;
+        const keep = @min(room, chunk.len);
+        try self.stdout.appendSlice(arena, chunk[0..keep]);
+        if (keep < chunk.len) self.stdout_over_limit = true;
+    }
+
+    fn takeStderr(self: *Collected, arena: Allocator, chunk: []const u8) Allocator.Error!void {
+        if (chunk.len == 0 or self.stderr.items.len >= limits.max_stderr_bytes) return;
+        const room = limits.max_stderr_bytes - self.stderr.items.len;
+        const keep = @min(room, chunk.len);
+        try self.stderr.appendSlice(arena, chunk[0..keep]);
+    }
+
+    fn output(self: *const Collected) hooks_lib.Output {
+        return .{
+            .stdout = self.stdout.items,
+            .stderr = self.stderr.items,
+            .stdout_over_limit = self.stdout_over_limit,
+        };
+    }
+};
+
+const Stream = enum { stdout, stderr };
+const ReadOutcome = enum { data, eof, would_block };
+
+/// Reads once from one output pipe. `eof` means the pipe is closed; a read
+/// error leaves the kept bytes and closes the pipe too.
+fn readOnce(
+    arena: Allocator,
+    collected: *Collected,
+    stream: Stream,
+    fd: std.posix.fd_t,
+    buffer: []u8,
+) Allocator.Error!ReadOutcome {
+    while (true) {
+        const rc = std.c.read(fd, buffer.ptr, buffer.len);
+        if (rc > 0) {
+            const chunk = buffer[0..@intCast(rc)];
+            switch (stream) {
+                .stdout => try collected.takeStdout(arena, chunk),
+                .stderr => try collected.takeStderr(arena, chunk),
+            }
+            return .data;
+        }
+        if (rc == 0) return .eof;
+        switch (std.posix.errno(rc)) {
+            .INTR => continue,
+            .AGAIN => return .would_block,
+            else => return .eof,
+        }
+    }
 }
 
-/// Waits for the hook without being cancelled, then stops its input task. The
-/// task may be blocked writing to a pipe a background job still holds open, so
-/// it is cancelled rather than awaited. `writeInput` closes the pipe either way.
-fn reap(io: std.Io, child: *std.process.Child, tasks: *std.Io.Group) ?std.process.Child.Term {
-    const protection = io.swapCancelProtection(.blocked);
-    const term = child.wait(io) catch |err| blk: {
-        debug_trace.logf("hooks", "could not wait for hook process err={t}", .{err});
-        break :blk null;
-    };
-    _ = io.swapCancelProtection(protection);
-    tasks.cancel(io);
-    return term;
+const WriteResult = union(enum) {
+    wrote: usize,
+    would_block,
+    closed,
+};
+
+fn writeSome(fd: std.posix.fd_t, bytes: []const u8, sigpipe: *Sigpipe) WriteResult {
+    while (true) {
+        const rc = std.c.write(fd, bytes.ptr, bytes.len);
+        if (rc > 0) return .{ .wrote = @intCast(rc) };
+        if (rc == 0) return .closed;
+        switch (std.posix.errno(rc)) {
+            .INTR => continue,
+            .AGAIN => return .would_block,
+            .PIPE => {
+                // The hook closed its stdin or exited: its exit decides the
+                // result, not the failed write.
+                sigpipe.consume();
+                return .closed;
+            },
+            else => return .closed,
+        }
+    }
 }
 
-/// The output a finished hook left, each cut to its limit. The caller owns both slices.
-const Outputs = struct { stdout: []u8, stderr: []u8 };
-
-/// Takes the bytes the reader buffered for stdout and stderr, each cut to its limit. A failed
-/// cut frees the bytes it was given, so an error leaves nothing behind.
-fn takeOutputs(
-    alloc: std.mem.Allocator,
-    multi_reader: *std.Io.File.MultiReader,
-    stdout_limit: usize,
-    stderr_limit: usize,
-) std.mem.Allocator.Error!Outputs {
-    const raw_stdout = try multi_reader.toOwnedSlice(0);
-    const stdout = cutOwned(alloc, raw_stdout, stdout_limit) catch |err| {
-        alloc.free(raw_stdout);
-        return err;
-    };
-    errdefer alloc.free(stdout);
-    const raw_stderr = try multi_reader.toOwnedSlice(1);
-    const stderr = cutOwned(alloc, raw_stderr, stderr_limit) catch |err| {
-        alloc.free(raw_stderr);
-        return err;
-    };
-    return .{ .stdout = stdout, .stderr = stderr };
+/// Takes the output already in the pipes when the hook process has exited,
+/// and nothing that a later writer adds. Reading stops once stdout is over
+/// its limit and stderr has its first 4 KiB.
+fn drainAvailable(arena: Allocator, collected: *Collected, pipes: *Pipes, buffer: []u8) Allocator.Error!void {
+    while (true) {
+        var progress = false;
+        if (pipes.stdout) |fd| {
+            switch (try readOnce(arena, collected, .stdout, fd, buffer)) {
+                .data => {
+                    progress = true;
+                    if (collected.stdout_over_limit) pipes.closeStdout();
+                },
+                .eof => pipes.closeStdout(),
+                .would_block => {},
+            }
+        }
+        if (pipes.stderr) |fd| {
+            switch (try readOnce(arena, collected, .stderr, fd, buffer)) {
+                .data => {
+                    progress = true;
+                    if (collected.stderr.items.len >= limits.max_stderr_bytes) pipes.closeStderr();
+                },
+                .eof => pipes.closeStderr(),
+                .would_block => {},
+            }
+        }
+        if (!progress) return;
+    }
 }
 
-/// Returns the first `limit` bytes of `bytes`, freeing `bytes` when it must copy.
-fn cutOwned(alloc: std.mem.Allocator, bytes: []u8, limit: usize) std.mem.Allocator.Error![]u8 {
-    if (bytes.len <= limit) return bytes;
-    const short = alloc.dupe(u8, bytes[0..limit]) catch |err| {
-        alloc.free(bytes);
-        return err;
-    };
-    alloc.free(bytes);
-    return short;
+/// Keeps the thread that writes stdin from receiving SIGPIPE when a hook
+/// closes its stdin early. macOS sets it on the descriptor; Linux blocks it
+/// in this thread and consumes the one pending signal a failed write makes.
+const LinuxSigpipe = struct {
+    saved: std.posix.sigset_t = undefined,
+    blocked: bool = false,
+
+    fn init(fd: std.posix.fd_t) error{SigpipeSetupFailed}!LinuxSigpipe {
+        _ = fd;
+        var set = std.posix.sigemptyset();
+        std.posix.sigaddset(&set, .PIPE);
+        var old: std.posix.sigset_t = undefined;
+        if (std.c.pthread_sigmask(std.posix.SIG.BLOCK, &set, &old) != 0) return error.SigpipeSetupFailed;
+        return .{ .saved = old, .blocked = true };
+    }
+
+    fn consume(self: *LinuxSigpipe) void {
+        if (!self.blocked) return;
+        var set = std.posix.sigemptyset();
+        std.posix.sigaddset(&set, .PIPE);
+        const zero: std.posix.timespec = .{ .sec = 0, .nsec = 0 };
+        while (true) {
+            const rc = sigtimedwait(&set, null, &zero);
+            if (rc >= 0) return;
+            switch (std.posix.errno(rc)) {
+                .INTR => continue,
+                else => return,
+            }
+        }
+    }
+
+    fn deinit(self: *LinuxSigpipe) void {
+        if (!self.blocked) return;
+        var unused: std.posix.sigset_t = undefined;
+        _ = std.c.pthread_sigmask(std.posix.SIG.SETMASK, &self.saved, &unused);
+        self.blocked = false;
+    }
+};
+
+const MacSigpipe = struct {
+    fn init(fd: std.posix.fd_t) error{SigpipeSetupFailed}!MacSigpipe {
+        const rc = std.c.fcntl(fd, @as(c_int, std.c.F.SETNOSIGPIPE), @as(c_int, 1));
+        if (rc == -1) return error.SigpipeSetupFailed;
+        return .{};
+    }
+
+    fn consume(_: *MacSigpipe) void {}
+
+    fn deinit(_: *MacSigpipe) void {}
+};
+
+const OtherSigpipe = struct {
+    fn init(_: std.posix.fd_t) error{SigpipeSetupFailed}!OtherSigpipe {
+        return .{};
+    }
+
+    fn consume(_: *OtherSigpipe) void {}
+
+    fn deinit(_: *OtherSigpipe) void {}
+};
+
+const Sigpipe = if (builtin.target.os.tag == .linux)
+    LinuxSigpipe
+else if (builtin.target.os.tag == .macos)
+    MacSigpipe
+else
+    OtherSigpipe;
+
+extern "c" fn sigtimedwait(
+    set: *const std.posix.sigset_t,
+    info: ?*anyopaque,
+    timeout: *const std.posix.timespec,
+) c_int;
+
+/// Waits, bounded, until the process group `pgid` has no member left.
+fn waitGroupGone(io: std.Io, pgid: std.posix.pid_t) void {
+    if (pgid <= 1) return;
+    const deadline = Timestamp.now(io, .awake)
+        .addDuration(.{ .raw = .fromMilliseconds(group_gone_wait_ms), .clock = .awake });
+    while (true) {
+        if (!groupHasMember(pgid)) return;
+        const now = Timestamp.now(io, .awake);
+        if (!now.compare(.lt, deadline)) {
+            debug_trace.logf("hooks", "hook process group still has a member after wait_ms={d} pgid={d}", .{ group_gone_wait_ms, pgid });
+            return;
+        }
+        var none: [0]std.posix.pollfd = .{};
+        _ = poll_once.pollOnce(none[0..], 1) catch {};
+    }
 }
 
-/// The exit code of a finished hook, or 0 when it did not exit.
-fn exitCodeOf(term: ?std.process.Child.Term) u8 {
-    const ended = term orelse return 0;
-    return switch (ended) {
-        .exited => |code| code,
-        else => 0,
+fn groupHasMember(pgid: std.posix.pid_t) bool {
+    std.posix.kill(-pgid, @fromBackingInt(0)) catch |err| return switch (err) {
+        error.ProcessNotFound => false,
+        else => true,
     };
+    return true;
 }
 
-/// An environment with only PATH, so tests do not depend on the runner's.
-fn testEnv(alloc: std.mem.Allocator) std.mem.Allocator.Error!std.process.Environ.Map {
+const testing_fifo = @import("../shared/testing_fifo.zig");
+const testing_pid = @import("../shared/testing_pid.zig");
+
+fn testEnv(alloc: Allocator) !std.process.Environ.Map {
     var env = std.process.Environ.Map.init(alloc);
     errdefer env.deinit();
     try env.put("PATH", "/usr/bin:/bin");
     return env;
 }
 
-fn freeResult(alloc: std.mem.Allocator, result: hooks.host.ProcessResult) void {
-    switch (result) {
-        .exited => |exited| {
-            alloc.free(exited.stdout);
-            alloc.free(exited.stderr);
-        },
-        .signaled => |signaled| alloc.free(signaled.stderr),
-        .spawn_failed => |text| alloc.free(text),
-        .timed_out, .cancelled => {},
-    }
+fn runScriptCancel(
+    arena: Allocator,
+    env: *const std.process.Environ.Map,
+    script: []const u8,
+    input: []const u8,
+    timeout_seconds: u32,
+    cancel: ?*const std.atomic.Value(bool),
+) Allocator.Error!Finished {
+    const args = [_][]const u8{ "-c", script };
+    return runProcess(arena, std.testing.io, .{
+        .command = "/bin/sh",
+        .args = &args,
+        .cwd = "/tmp",
+        .environment = env,
+        .input = input,
+        .timeout_seconds = timeout_seconds,
+    }, cancel);
 }
 
-/// How long a cancel test waits for its hook's pid line before it sets the cancel flag anyway.
-const started_deadline_ms = 5000;
+fn runScript(
+    arena: Allocator,
+    env: *const std.process.Environ.Map,
+    script: []const u8,
+    input: []const u8,
+    timeout_seconds: u32,
+) Allocator.Error!Finished {
+    return runScriptCancel(arena, env, script, input, timeout_seconds, null);
+}
 
-/// What a cancel test's canceller learns from its hook: the flag it sets, the signal it waits on, and the
-/// hook's pid once a valid line arrives (null otherwise).
-const StartWatch = struct {
-    flag: *std.atomic.Value(bool),
-    signal: *test_signal.Signal,
-    pid: ?std.posix.pid_t = null,
-};
+fn runScriptWithin(
+    arena: Allocator,
+    env: *const std.process.Environ.Map,
+    script: []const u8,
+    input: []const u8,
+    timeout_seconds: u32,
+    timeout: std.Io.Duration,
+    cancel: ?*const std.atomic.Value(bool),
+) Allocator.Error!Finished {
+    const args = [_][]const u8{ "-c", script };
+    return runWithTimeout(arena, std.testing.io, .{
+        .command = "/bin/sh",
+        .args = &args,
+        .cwd = "/tmp",
+        .environment = env,
+        .input = input,
+        .timeout_seconds = timeout_seconds,
+    }, cancel, timeout);
+}
 
-/// Sets `watch.flag` once the hook has written its pid to `watch.signal`, which its script does before anything
-/// else, and keeps that pid in `watch.pid`. It waits up to `started_deadline_ms`, so a hook that never starts
-/// cannot hang the test.
-fn cancelWhenSignaled(watch: *StartWatch) void {
-    var buf: [64]u8 = undefined;
-    const line = watch.signal.waitLine(&buf, started_deadline_ms) catch {
-        // A timeout sets the flag too, so the test ends even when the hook never starts.
-        watch.flag.store(true, .release);
-        return;
+fn tempDirPath(arena: Allocator, tmp: *std.testing.TmpDir) ![]const u8 {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const length = try tmp.dir.realPath(std.testing.io, &buffer);
+    return arena.dupe(u8, buffer[0..length]);
+}
+
+fn writeScript(
+    arena: Allocator,
+    tmp: *std.testing.TmpDir,
+    name: []const u8,
+    text: []const u8,
+    mode: std.posix.mode_t,
+) ![]const u8 {
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = text });
+    try tmp.dir.setFilePermissions(std.testing.io, name, std.Io.File.Permissions.fromMode(mode), .{});
+    return std.Io.Dir.path.join(arena, &.{ try tempDirPath(arena, tmp), name });
+}
+
+fn readPid(arena: Allocator, tmp: *std.testing.TmpDir, name: []const u8) !std.posix.pid_t {
+    const text = try tmp.dir.readFileAlloc(std.testing.io, name, arena, .limited(64));
+    return testing_pid.parse(text);
+}
+
+fn nowMs() i64 {
+    return std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
+}
+
+fn expectNotStarted(result: Finished, comptime kind: std.meta.Tag(hooks_lib.NotStarted), text: []const u8) !void {
+    try std.testing.expect(result.exit == .not_started);
+    const got = result.exit.not_started;
+    if (std.meta.activeTag(got) != kind) return error.TestUnexpectedResult;
+    const value = switch (got) {
+        inline else => |payload| payload,
     };
-    watch.pid = parsePid(line);
-    watch.flag.store(true, .release);
-}
-
-/// The pid on a hook's line, or null when it does not name one process (`testing_pid.parse`).
-fn parsePid(line: []const u8) ?std.posix.pid_t {
-    return testing_pid.parse(line) catch null;
+    try std.testing.expectEqualStrings(text, value);
 }
 
 test "a hook reads its input and both streams come back" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var env = try testEnv(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testEnv(std.testing.allocator);
     defer env.deinit();
 
-    const result = try run(alloc, io, &env, live_groups.newOwner(), .{
-        .argv = &.{ "/bin/sh", "-c", "cat; printf err >&2; exit 3" },
-        .stdin = "hello",
+    const result = try runScript(arena, &env, "cat; printf err >&2; exit 3", "hello", 5);
+    try std.testing.expect(result.exit == .code);
+    try std.testing.expectEqual(@as(u8, 3), result.exit.code);
+    try std.testing.expectEqualStrings("hello", result.output.stdout);
+    try std.testing.expectEqualStrings("err", result.output.stderr);
+    try std.testing.expect(!result.output.stdout_over_limit);
+}
+
+test "arguments reach the program exactly, without a shell" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testEnv(std.testing.allocator);
+    defer env.deinit();
+    const args = [_][]const u8{ "-c", "printf '%s|' \"$@\"", "sh", "a b", "\"q\"", "$HOME" };
+
+    const result = try runProcess(arena, std.testing.io, .{
+        .command = "/bin/sh",
+        .args = &args,
         .cwd = "/tmp",
-        .env = &.{},
-        .timeout_ms = 5000,
-        .stdout_limit = 1024 * 1024,
-        .stderr_limit = 64 * 1024,
-        .cancel = null,
-    });
-    defer freeResult(alloc, result);
-
-    const exited = result.exited;
-    try std.testing.expectEqual(@as(u8, 3), exited.code);
-    try std.testing.expectEqualStrings("hello", exited.stdout);
-    try std.testing.expectEqualStrings("err", exited.stderr);
+        .environment = &env,
+        .timeout_seconds = 5,
+    }, null);
+    try std.testing.expect(result.exit == .code);
+    try std.testing.expectEqual(@as(u8, 0), result.exit.code);
+    try std.testing.expectEqualStrings("a b|\"q\"|$HOME|", result.output.stdout);
 }
 
-test "no hook process starts once a close saved" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    close_latch.resetForTest();
-    defer close_latch.resetForTest();
-    var env = try testEnv(alloc);
-    defer env.deinit();
-    var dir = std.testing.tmpDir(.{});
-    defer dir.cleanup();
-    const dir_path = try io_mod.dirRealpathAlloc(alloc, dir.dir, ".");
-    defer alloc.free(dir_path);
-    const marker = try std.Io.Dir.path.join(alloc, &.{ dir_path, "ran" });
-    defer alloc.free(marker);
-    const script = try alloc.print("touch '{s}'", .{marker});
-    defer alloc.free(script);
-
-    // The close saved before this hook, the second of a chain, reached its
-    // start: it holds there and never runs until the latch goes.
-    close_latch.close();
-    const Hook = struct {
-        fn start(a: std.mem.Allocator, hook_io: std.Io, hook_env: *const std.process.Environ.Map, argv: []const []const u8, done: *std.atomic.Value(bool)) void {
-            const result = run(a, hook_io, hook_env, live_groups.newOwner(), .{
-                .argv = argv,
-                .stdin = "",
-                .cwd = "/tmp",
-                .env = &.{},
-                .timeout_ms = 5000,
-                .stdout_limit = 1024,
-                .stderr_limit = 1024,
-                .cancel = null,
-            }) catch return;
-            freeResult(a, result);
-            done.store(true, .seq_cst);
-        }
-    };
-    var done: std.atomic.Value(bool) = .init(false);
-    const argv = [_][]const u8{ "/bin/sh", "-c", script };
-    const thread = try std.Thread.spawn(.{}, Hook.start, .{ alloc, io, &env, &argv, &done });
-    // A failed yield only makes this wait look again sooner.
-    while (close_latch.heldForTest() == 0) std.Thread.yield() catch {};
-    const ran_while_closing = test_markers.pathExists(marker);
-    const returned_while_closing = done.load(.seq_cst);
-    close_latch.resetForTest();
-    thread.join();
-    try std.testing.expect(!ran_while_closing);
-    try std.testing.expect(!returned_while_closing);
-}
-
-test "hook environment adds AI_AGENT and the request entries win" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var env = try testEnv(alloc);
+test "a hook starts as the leader of its own process group" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testEnv(std.testing.allocator);
     defer env.deinit();
 
-    const result = try run(alloc, io, &env, live_groups.newOwner(), .{
-        .argv = &.{ "/bin/sh", "-c", "printf %s \"$FX_HOOK_EVENT:$AI_AGENT\"" },
-        .stdin = "",
-        .cwd = "/tmp",
-        .env = &.{.{ .name = "FX_HOOK_EVENT", .value = "PreToolUse" }},
-        .timeout_ms = 5000,
-        .stdout_limit = 1024 * 1024,
-        .stderr_limit = 64 * 1024,
-        .cancel = null,
-    });
-    defer freeResult(alloc, result);
-
-    try std.testing.expectEqualStrings("PreToolUse:fx", result.exited.stdout);
+    const result = try runScript(arena, &env, "set -- $(ps -o pgid= -p $$); printf '%s %s' \"$$\" \"$1\"", "", 5);
+    try std.testing.expect(result.exit == .code);
+    try std.testing.expectEqual(@as(u8, 0), result.exit.code);
+    var numbers = std.mem.tokenizeScalar(u8, result.output.stdout, ' ');
+    const pid = try std.fmt.parseInt(std.posix.pid_t, numbers.next() orelse return error.TestUnexpectedResult, 10);
+    const pgid = try std.fmt.parseInt(std.posix.pid_t, numbers.next() orelse return error.TestUnexpectedResult, 10);
+    _ = testing_pid.check(pid) catch return error.TestUnexpectedResult;
+    try std.testing.expectEqual(pid, pgid);
 }
 
-test "a hook's outer chat comes from the environment it starts from" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    const print_parent = [_][]const u8{ "/bin/sh", "-c", "printf %s \"${FX_PARENT_SESSION_ID-unset}\"" };
-    const cases = [_]struct { inherited: ?[]const u8, expected: []const u8 }{
-        .{ .inherited = "outer-chat-9", .expected = "outer-chat-9" },
-        // A value that is not a session id names no outer chat.
-        .{ .inherited = "bad/id", .expected = "unset" },
-        .{ .inherited = null, .expected = "unset" },
-    };
-    for (cases) |case| {
-        var env = try testEnv(alloc);
-        defer env.deinit();
-        try env.put("FX_PARENT_SESSION_ID", "stale-parent");
-        if (case.inherited) |id| try env.put("FX_SESSION_ID", id);
-        const result = try run(alloc, io, &env, live_groups.newOwner(), .{
-            .argv = &print_parent,
-            .stdin = "",
-            .cwd = "/tmp",
-            .env = &.{},
-            .timeout_ms = 5000,
-            .stdout_limit = 1024 * 1024,
-            .stderr_limit = 64 * 1024,
-            .cancel = null,
-        });
-        defer freeResult(alloc, result);
-        try std.testing.expectEqualStrings(case.expected, result.exited.stdout);
-    }
-}
-
-test "a hook sees the chat and the subagent its event names, never ones fx inherited" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var env = try testEnv(alloc);
-    defer env.deinit();
-    try env.put("FX_SESSION_ID", "outer-session");
-    try env.put("FX_AGENT", "outer-agent");
-    const print_ids = [_][]const u8{ "/bin/sh", "-c", "printf %s \"${FX_SESSION_ID-unset}/${FX_AGENT-unset}\"" };
-
-    const cases = [_]struct { session_id: ?[]const u8, agent: ?[]const u8, expected: []const u8 }{
-        .{ .session_id = null, .agent = null, .expected = "unset/unset" },
-        .{ .session_id = "own-session", .agent = null, .expected = "own-session/unset" },
-        .{ .session_id = "chat-1", .agent = "reviewer/helper", .expected = "chat-1/reviewer/helper" },
-        // A subagent whose chat is not saved names no chat.
-        .{ .session_id = "", .agent = "reviewer", .expected = "unset/reviewer" },
-    };
-    for (cases) |case| {
-        const result = try run(alloc, io, &env, live_groups.newOwner(), .{
-            .argv = &print_ids,
-            .stdin = "",
-            .cwd = "/tmp",
-            .session_id = case.session_id,
-            .agent = case.agent,
-            .env = &.{},
-            .timeout_ms = 5000,
-            .stdout_limit = 1024 * 1024,
-            .stderr_limit = 64 * 1024,
-            .cancel = null,
-        });
-        defer freeResult(alloc, result);
-        try std.testing.expectEqualStrings(case.expected, result.exited.stdout);
-    }
-}
-
-test "while child_cooperation is off, a hook learns no chat, agent, outer chat, or fx path, not even inherited ones" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    experiments.forceForTest(.child_cooperation, false);
-    defer experiments.forceForTest(.child_cooperation, true);
-    var env = try testEnv(alloc);
-    defer env.deinit();
-    try env.put("FX_SESSION_ID", "outer-session");
-    try env.put("FX_AGENT", "outer-agent");
-    try env.put("FX_PARENT_SESSION_ID", "outer-parent");
-    try env.put("FX_BIN", "/outer/fx");
-    const result = try run(alloc, io, &env, live_groups.newOwner(), .{
-        .argv = &.{ "/bin/sh", "-c", "printf %s \"${FX_SESSION_ID-unset}/${FX_AGENT-unset}/${FX_PARENT_SESSION_ID-unset}/${FX_BIN-unset}\"" },
-        .stdin = "",
-        .cwd = "/tmp",
-        .session_id = "chat-1",
-        .agent = "reviewer",
-        .env = &.{},
-        .timeout_ms = 5000,
-        .stdout_limit = 1024 * 1024,
-        .stderr_limit = 64 * 1024,
-        .cancel = null,
-    });
-    defer freeResult(alloc, result);
-    try std.testing.expectEqualStrings("unset/unset/unset/unset", result.exited.stdout);
-}
-
-test "a hook starts in the directory it is given" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var env = try testEnv(alloc);
+test "a hook starts in the folder it is given" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testEnv(std.testing.allocator);
     defer env.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(path);
+    const dir = try tempDirPath(arena, &tmp);
 
-    const result = try run(alloc, io, &env, live_groups.newOwner(), .{
-        .argv = &.{"/bin/pwd"},
-        .stdin = "",
-        .cwd = path,
-        .env = &.{},
-        .timeout_ms = 5000,
-        .stdout_limit = 1024 * 1024,
-        .stderr_limit = 64 * 1024,
-        .cancel = null,
-    });
-    defer freeResult(alloc, result);
-
-    const expected = try alloc.print("{s}\n", .{path});
-    defer alloc.free(expected);
-    try std.testing.expectEqualStrings(expected, result.exited.stdout);
+    const result = try runProcess(arena, std.testing.io, .{
+        .command = "/bin/pwd",
+        .cwd = dir,
+        .environment = &env,
+        .timeout_seconds = 5,
+    }, null);
+    try std.testing.expect(result.exit == .code);
+    try std.testing.expectEqual(@as(u8, 0), result.exit.code);
+    const expected = try arena.print("{s}\n", .{dir});
+    try std.testing.expectEqualStrings(expected, result.output.stdout);
 }
 
-test "a hook that runs too long is stopped" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var env = try testEnv(alloc);
+test "a hook gets the environment it is given" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testEnv(std.testing.allocator);
+    defer env.deinit();
+    try env.put("HOOK_ENV_VALUE", "from-map");
+
+    const result = try runScript(arena, &env, "printf '%s' \"$HOOK_ENV_VALUE\"", "", 5);
+    try std.testing.expect(result.exit == .code);
+    try std.testing.expectEqual(@as(u8, 0), result.exit.code);
+    try std.testing.expectEqualStrings("from-map", result.output.stdout);
+}
+
+test "a missing program is not started with its path" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testEnv(std.testing.allocator);
     defer env.deinit();
 
-    const started = io_mod.milliTimestamp();
-    const result = try run(alloc, io, &env, live_groups.newOwner(), .{
-        .argv = &.{ "/bin/sh", "-c", "sleep 5" },
-        .stdin = "",
+    const result = try runProcess(arena, std.testing.io, .{
+        .command = "/nonexistent/fx-hook-missing",
         .cwd = "/tmp",
-        .env = &.{},
-        .timeout_ms = 200,
-        .stdout_limit = 1024 * 1024,
-        .stderr_limit = 64 * 1024,
-        .cancel = null,
-    });
-    const elapsed = io_mod.milliTimestamp() - started;
-    defer freeResult(alloc, result);
-
-    try std.testing.expect(result == .timed_out);
-    try std.testing.expect(elapsed < 3000);
+        .environment = &env,
+        .timeout_seconds = 5,
+    }, null);
+    try expectNotStarted(result, .missing_program, "/nonexistent/fx-hook-missing");
 }
 
-test "a hook whose timeout elapses before spawn returns timed_out without spawning" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var env = try testEnv(alloc);
-    defer env.deinit();
-
-    // With timeout_ms == 0, the deadline anchored at run() entry is already
-    // reached at the post-env/pre-spawn check; a nonexistent executable proves
-    // spawn was never attempted (otherwise run returns .spawn_failed).
-    const result = try run(alloc, io, &env, live_groups.newOwner(), .{
-        .argv = &.{"/nonexistent/fx-hook-zero-timeout"},
-        .stdin = "",
-        .cwd = "/tmp",
-        .env = &.{},
-        .timeout_ms = 0,
-        .stdout_limit = 1024,
-        .stderr_limit = 1024,
-        .cancel = null,
-    });
-    defer freeResult(alloc, result);
-
-    try std.testing.expect(result == .timed_out);
-}
-
-test "a positive timeout spent during environment setup returns timed_out without spawning" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var env = try testEnv(alloc);
-    defer env.deinit();
-
-    const SteppingClock = struct {
-        reads: usize = 0,
-
-        fn nowMs(ctx: *anyopaque) i64 {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            const index = self.reads;
-            self.reads += 1;
-            // First read anchors deadline = 1000 + 50 = 1050; second read after
-            // env cloning and child_env.apply crosses the deadline before spawn.
-            return if (index == 0) 1000 else 1050;
-        }
-    };
-    var stepping: SteppingClock = .{};
-    const result = try runWithClock(alloc, io, &env, live_groups.newOwner(), .{
-        .argv = &.{"/nonexistent/fx-hook-post-env-timeout"},
-        .stdin = "",
-        .cwd = "/tmp",
-        .env = &.{},
-        .timeout_ms = 50,
-        .stdout_limit = 1024,
-        .stderr_limit = 1024,
-        .cancel = null,
-    }, .{ .ctx = &stepping, .now_ms = SteppingClock.nowMs });
-    defer freeResult(alloc, result);
-
-    try std.testing.expect(result == .timed_out);
-    try std.testing.expectEqual(@as(usize, 2), stepping.reads);
-}
-
-test "an already cancelled hook never starts" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var env = try testEnv(alloc);
-    defer env.deinit();
-    var flag = std.atomic.Value(bool).init(true);
-
-    const result = try run(alloc, io, &env, live_groups.newOwner(), .{
-        .argv = &.{ "/bin/sh", "-c", "exit 0" },
-        .stdin = "",
-        .cwd = "/tmp",
-        .env = &.{},
-        .timeout_ms = 5000,
-        .stdout_limit = 1024 * 1024,
-        .stderr_limit = 64 * 1024,
-        .cancel = &flag,
-    });
-    defer freeResult(alloc, result);
-
-    try std.testing.expect(result == .cancelled);
-}
-
-test "a hook is stopped when it is cancelled while running" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var env = try testEnv(alloc);
+test "a file that is not executable is not started with its path" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testEnv(std.testing.allocator);
     defer env.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(dir);
-    var pid_signal = try test_signal.Signal.create(alloc, dir, "pid");
-    defer pid_signal.deinit(alloc);
-    const script = try alloc.print("echo $$ > '{s}'; exec sleep 5", .{pid_signal.path});
-    defer alloc.free(script);
-    var flag = std.atomic.Value(bool).init(false);
-    var watch: StartWatch = .{ .flag = &flag, .signal = &pid_signal };
-    const canceller = try std.Thread.spawn(.{}, cancelWhenSignaled, .{&watch});
-    defer canceller.join();
+    const path = try writeScript(arena, &tmp, "guard.sh", "#!/bin/sh\nexit 0\n", 0o644);
 
-    const started = io_mod.milliTimestamp();
-    const result = try run(alloc, io, &env, live_groups.newOwner(), .{
-        .argv = &.{ "/bin/sh", "-c", script },
-        .stdin = "",
+    const result = try runProcess(arena, std.testing.io, .{
+        .command = path,
         .cwd = "/tmp",
-        .env = &.{},
-        .timeout_ms = 10000,
-        .stdout_limit = 1024 * 1024,
-        .stderr_limit = 64 * 1024,
-        .cancel = &flag,
-    });
-    const elapsed = io_mod.milliTimestamp() - started;
-    defer freeResult(alloc, result);
-
-    try std.testing.expect(result == .cancelled);
-    try std.testing.expect(elapsed < 3000);
-    try std.testing.expect(watch.pid != null);
+        .environment = &env,
+        .timeout_seconds = 5,
+    }, null);
+    try expectNotStarted(result, .not_executable, path);
 }
 
-test "a hook that finds the list full does not start" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var env = try testEnv(alloc);
+test "a script with no interpreter line and a folder are not executable" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testEnv(std.testing.allocator);
     defer env.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(dir);
-    const marker = try alloc.print("{s}/started", .{dir});
-    defer alloc.free(marker);
-    const script = try alloc.print("touch '{s}'", .{marker});
-    defer alloc.free(script);
+    const script = try writeScript(arena, &tmp, "plain.sh", "echo hi\n", 0o755);
+    try tmp.dir.createDir(std.testing.io, "folder", .default_dir);
+    const folder = try std.Io.Dir.path.join(arena, &.{ try tempDirPath(arena, &tmp), "folder" });
 
+    const no_interpreter = try runProcess(arena, std.testing.io, .{
+        .command = script,
+        .cwd = "/tmp",
+        .environment = &env,
+        .timeout_seconds = 5,
+    }, null);
+    try expectNotStarted(no_interpreter, .not_a_program, script);
+
+    const is_folder = try runProcess(arena, std.testing.io, .{
+        .command = folder,
+        .cwd = "/tmp",
+        .environment = &env,
+        .timeout_seconds = 5,
+    }, null);
+    try expectNotStarted(is_folder, .not_executable, folder);
+}
+
+test "a script whose interpreter is missing reports a missing interpreter" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testEnv(std.testing.allocator);
+    defer env.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const script = try writeScript(arena, &tmp, "guard.sh", "#!/nonexistent/fx-hook-interp\nexit 0\n", 0o755);
+
+    const result = try runProcess(arena, std.testing.io, .{
+        .command = script,
+        .cwd = "/tmp",
+        .environment = &env,
+        .timeout_seconds = 5,
+    }, null);
+    try expectNotStarted(result, .missing_interpreter, script);
+}
+
+test "a full child list gives another reason with the error name" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testEnv(std.testing.allocator);
+    defer env.deinit();
     var taken: [process_group.capacity]process_group.Slot = undefined;
     const count = process_group.fillForTest(&taken);
     defer for (taken[0..count]) |slot| process_group.release(slot);
 
-    const result = try run(alloc, io, &env, live_groups.newOwner(), .{
-        .argv = &.{ "/bin/sh", "-c", script },
-        .stdin = "",
-        .cwd = "/tmp",
-        .env = &.{},
-        .timeout_ms = 5000,
-        .stdout_limit = 1024,
-        .stderr_limit = 1024,
-        .cancel = null,
-    });
-    defer freeResult(alloc, result);
-
-    try std.testing.expect(result == .spawn_failed);
-    try std.testing.expectError(error.FileNotFound, std.Io.Dir.openFileAbsolute(io, marker, .{}));
+    const result = try runScript(arena, &env, "exit 0", "", 5);
+    try expectNotStarted(result, .other, "TooManyChildren");
 }
 
-test "a hook run frees its group slot on success, on timeout, and on cancel" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var env = try testEnv(alloc);
+test "the new start causes have the exact text of behaviors.md" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cases = [_]struct { cause: hooks_lib.Cause, text: []const u8 }{
+        .{
+            .cause = .{ .not_a_program = "/guard.sh" },
+            .text = "fx cannot start /guard.sh: it needs a first line such as #!/bin/sh",
+        },
+        .{
+            .cause = .{ .missing_interpreter = "/guard.sh" },
+            .text = "fx cannot start /guard.sh: the program in its first line does not exist",
+        },
+        .{
+            .cause = .{ .other = "TooManyChildren" },
+            .text = "fx could not run it (TooManyChildren)",
+        },
+    };
+    for (cases) |case| {
+        var out: std.Io.Writer.Allocating = .init(arena);
+        defer out.deinit();
+        try hooks_lib.messages.writeCause(&out.writer, case.cause);
+        try std.testing.expectEqualStrings(case.text, out.written());
+    }
+}
+
+test "a hook killed by a signal reports that signal" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testEnv(std.testing.allocator);
     defer env.deinit();
-    const before = process_group.listedCount();
 
-    const exited = try run(alloc, io, &env, live_groups.newOwner(), .{
-        .argv = &.{ "/bin/sh", "-c", "exit 0" },
-        .stdin = "",
-        .cwd = "/tmp",
-        .env = &.{},
-        .timeout_ms = 5000,
-        .stdout_limit = 1024,
-        .stderr_limit = 1024,
-        .cancel = null,
-    });
-    defer freeResult(alloc, exited);
-    try std.testing.expect(exited == .exited);
-    try std.testing.expectEqual(before, process_group.listedCount());
+    const result = try runScript(arena, &env, "kill -9 $$", "", 5);
+    try std.testing.expect(result.exit == .signal);
+    try std.testing.expectEqual(@as(u8, 9), result.exit.signal);
+}
 
-    const timed_out = try run(alloc, io, &env, live_groups.newOwner(), .{
-        .argv = &.{ "/bin/sh", "-c", "exec sleep 30" },
-        .stdin = "",
-        .cwd = "/tmp",
-        .env = &.{},
-        .timeout_ms = 300,
-        .stdout_limit = 1024,
-        .stderr_limit = 1024,
-        .cancel = null,
-    });
-    try std.testing.expect(timed_out == .timed_out);
-    try std.testing.expectEqual(before, process_group.listedCount());
-
+test "a zero timeout starts no hook" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testEnv(std.testing.allocator);
+    defer env.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(dir);
-    var pid_signal = try test_signal.Signal.create(alloc, dir, "pid");
-    defer pid_signal.deinit(alloc);
-    const script = try alloc.print("echo $$ > '{s}'; exec sleep 30", .{pid_signal.path});
-    defer alloc.free(script);
-    var flag = std.atomic.Value(bool).init(false);
-    var watch: StartWatch = .{ .flag = &flag, .signal = &pid_signal };
-    const canceller = try std.Thread.spawn(.{}, cancelWhenSignaled, .{&watch});
-    defer canceller.join();
-    const cancelled = try run(alloc, io, &env, live_groups.newOwner(), .{
-        .argv = &.{ "/bin/sh", "-c", script },
-        .stdin = "",
-        .cwd = "/tmp",
-        .env = &.{},
-        .timeout_ms = 10000,
-        .stdout_limit = 1024,
-        .stderr_limit = 1024,
-        .cancel = &flag,
-    });
-    try std.testing.expect(cancelled == .cancelled);
-    try std.testing.expect(watch.pid != null);
-    try std.testing.expectEqual(before, process_group.listedCount());
+    const dir = try tempDirPath(arena, &tmp);
+    const marker = try std.Io.Dir.path.join(arena, &.{ dir, "ran" });
+    const script = try arena.print("touch '{s}'", .{marker});
+
+    const result = try runScript(arena, &env, script, "", 0);
+    try std.testing.expect(result.exit == .timeout);
+    try std.testing.expectEqual(@as(u32, 0), result.exit.timeout);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "ran", .{}));
 }
 
-/// Runs a hook that writes its pid to `pid` in `dir`, closes its output, and then sleeps 5 s.
-fn runOutputClosingHook(
-    alloc: std.mem.Allocator,
-    io: std.Io,
+test "200 KB of input reaches a hook that reads it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testEnv(std.testing.allocator);
+    defer env.deinit();
+    const input = try arena.alloc(u8, 200_000);
+    for (input, 0..) |*byte, index| byte.* = @intCast('a' + index % 26);
+
+    const result = try runProcess(arena, std.testing.io, .{
+        .command = "/bin/cat",
+        .cwd = "/tmp",
+        .environment = &env,
+        .input = input,
+        .timeout_seconds = 10,
+    }, null);
+    try std.testing.expect(result.exit == .code);
+    try std.testing.expectEqual(@as(u8, 0), result.exit.code);
+    try std.testing.expectEqualStrings(input, result.output.stdout);
+}
+
+test "a hook that ignores 200 KB of input does not hang" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testEnv(std.testing.allocator);
+    defer env.deinit();
+    const input = try arena.alloc(u8, 200_000);
+    @memset(input, 'a');
+
+    const started = nowMs();
+    const result = try runScript(arena, &env, "exit 0", input, 5);
+    const elapsed = nowMs() - started;
+    try std.testing.expect(result.exit == .code);
+    try std.testing.expectEqual(@as(u8, 0), result.exit.code);
+    try std.testing.expect(elapsed < 2000);
+}
+
+test "a hook that closes its stdin early does not break" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testEnv(std.testing.allocator);
+    defer env.deinit();
+    const input = try arena.alloc(u8, 200_000);
+    @memset(input, 'a');
+
+    const result = try runScript(arena, &env, "exec 0<&-; sleep 0.1; exit 0", input, 5);
+    try std.testing.expect(result.exit == .code);
+    try std.testing.expectEqual(@as(u8, 0), result.exit.code);
+}
+
+test "stdout of exactly 1 MiB is not over the limit" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testEnv(std.testing.allocator);
+    defer env.deinit();
+
+    const result = try runScript(arena, &env, "head -c 1048576 /dev/zero", "", 10);
+    try std.testing.expect(result.exit == .code);
+    try std.testing.expectEqual(@as(u8, 0), result.exit.code);
+    try std.testing.expectEqual(limits.max_stdout_bytes, result.output.stdout.len);
+    try std.testing.expect(!result.output.stdout_over_limit);
+}
+
+test "stdout over 1 MiB is cut, the rest is read, and the hook keeps running" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testEnv(std.testing.allocator);
+    defer env.deinit();
+
+    const result = try runScript(arena, &env, "head -c 2000000 /dev/zero; printf done >&2; exit 3", "", 10);
+    try std.testing.expect(result.exit == .code);
+    try std.testing.expectEqual(@as(u8, 3), result.exit.code);
+    try std.testing.expectEqual(limits.max_stdout_bytes, result.output.stdout.len);
+    try std.testing.expect(result.output.stdout_over_limit);
+    try std.testing.expectEqualStrings("done", result.output.stderr);
+}
+
+test "stderr over 4 KiB is cut and the hook keeps running" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testEnv(std.testing.allocator);
+    defer env.deinit();
+
+    const result = try runScript(arena, &env, "head -c 10000000 /dev/zero >&2; printf ok", "", 10);
+    try std.testing.expect(result.exit == .code);
+    try std.testing.expectEqual(@as(u8, 0), result.exit.code);
+    try std.testing.expectEqualStrings("ok", result.output.stdout);
+    try std.testing.expectEqual(limits.max_stderr_bytes, result.output.stderr.len);
+}
+
+test "stdout and stderr are read together" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testEnv(std.testing.allocator);
+    defer env.deinit();
+
+    const result = try runScript(arena, &env, "head -c 400000 /dev/zero & head -c 400000 /dev/zero >&2 & wait", "", 10);
+    try std.testing.expect(result.exit == .code);
+    try std.testing.expectEqual(@as(u8, 0), result.exit.code);
+    try std.testing.expectEqual(@as(usize, 400000), result.output.stdout.len);
+    try std.testing.expectEqual(limits.max_stderr_bytes, result.output.stderr.len);
+}
+
+const TestFifo = struct {
+    path: [:0]u8,
+    file: std.Io.File,
+
+    fn create(arena: Allocator, dir: []const u8, name: []const u8) !TestFifo {
+        const path = try std.Io.Dir.path.joinZ(arena, &.{ dir, name });
+        try testing_fifo.makeFifo(path.ptr);
+        const file = try std.Io.Dir.openFileAbsolute(std.testing.io, path, .{ .mode = .read_write });
+        return .{ .path = path, .file = file };
+    }
+
+    fn deinit(self: *TestFifo) void {
+        self.file.close(std.testing.io);
+    }
+
+    fn waitLine(self: *TestFifo, buffer: []u8, limit_ms: i64) ![]const u8 {
+        const io = std.testing.io;
+        const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + limit_ms;
+        var filled: usize = 0;
+        while (true) {
+            if (std.mem.findScalar(u8, buffer[0..filled], '\n')) |end| return buffer[0..end];
+            if (filled == buffer.len) return error.LineTooLong;
+            const left = deadline - std.Io.Clock.awake.now(io).toMilliseconds();
+            if (left <= 0) return error.Timeout;
+            var fds = [_]std.posix.pollfd{.{ .fd = self.file.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+            switch (try poll_once.pollOnce(&fds, left)) {
+                .interrupted => continue,
+                .timed_out => return error.Timeout,
+                .ready => {},
+            }
+            const rc = std.c.read(self.file.handle, buffer[filled..].ptr, buffer.len - filled);
+            if (rc == 0) return error.EndOfStream;
+            if (rc < 0) {
+                switch (std.posix.errno(rc)) {
+                    .INTR => continue,
+                    .AGAIN => continue,
+                    else => return error.ReadFailed,
+                }
+            }
+            filled += @intCast(rc);
+        }
+    }
+};
+
+const CancelWatch = struct {
+    flag: *std.atomic.Value(bool),
+    fifo: *TestFifo,
+    cancel_ms: std.atomic.Value(i64) = .init(0),
+    pid: std.atomic.Value(std.posix.pid_t) = .init(0),
+    timed_out: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *CancelWatch) void {
+        var buffer: [64]u8 = undefined;
+        const line = self.fifo.waitLine(&buffer, 5000) catch {
+            self.timed_out.store(true, .seq_cst);
+            self.cancel_ms.store(nowMs(), .seq_cst);
+            self.flag.store(true, .seq_cst);
+            return;
+        };
+        self.pid.store(testing_pid.parse(line) catch 0, .seq_cst);
+        self.cancel_ms.store(nowMs(), .seq_cst);
+        self.flag.store(true, .seq_cst);
+    }
+};
+
+fn processGone(pid: std.posix.pid_t) bool {
+    if (pid <= 1) return true;
+    std.posix.kill(pid, @fromBackingInt(0)) catch |err| return err == error.ProcessNotFound;
+    return false;
+}
+
+test "the hook exits and a child holding its output open does not delay the result" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testEnv(std.testing.allocator);
+    defer env.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tempDirPath(arena, &tmp);
+    const hook_pid_path = try std.Io.Dir.path.join(arena, &.{ dir, "hook.pid" });
+    const child_pid_path = try std.Io.Dir.path.join(arena, &.{ dir, "child.pid" });
+    const script = try arena.print(
+        "printf '%s' 'deny'; echo $$ > '{s}'; sleep 30 & echo $! > '{s}'; exit 0",
+        .{ hook_pid_path, child_pid_path },
+    );
+
+    const started = nowMs();
+    const result = try runScript(arena, &env, script, "", 10);
+    const elapsed = nowMs() - started;
+    try std.testing.expect(result.exit == .code);
+    try std.testing.expectEqual(@as(u8, 0), result.exit.code);
+    try std.testing.expectEqualStrings("deny", result.output.stdout);
+    try std.testing.expect(elapsed < 2000);
+    const hook_pid = try readPid(arena, &tmp, "hook.pid");
+    const child_pid = try readPid(arena, &tmp, "child.pid");
+    try std.testing.expect(processGone(child_pid));
+    try std.testing.expect(!groupHasMember(hook_pid));
+}
+
+test "a hook that ignores SIGTERM is stopped at its timeout with its child" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testEnv(std.testing.allocator);
+    defer env.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tempDirPath(arena, &tmp);
+    const hook_pid_path = try std.Io.Dir.path.join(arena, &.{ dir, "hook.pid" });
+    const child_pid_path = try std.Io.Dir.path.join(arena, &.{ dir, "child.pid" });
+    const script = try arena.print(
+        "trap '' TERM\necho $$ > '{s}'\nsleep 30 &\necho $! > '{s}'\nwait\n",
+        .{ hook_pid_path, child_pid_path },
+    );
+
+    const started = nowMs();
+    const result = try runScript(arena, &env, script, "", 1);
+    const elapsed = nowMs() - started;
+    try std.testing.expect(result.exit == .timeout);
+    try std.testing.expectEqual(@as(u32, 1), result.exit.timeout);
+    try std.testing.expect(elapsed < 3000);
+    const hook_pid = try readPid(arena, &tmp, "hook.pid");
+    const child_pid = try readPid(arena, &tmp, "child.pid");
+    try std.testing.expect(processGone(child_pid));
+    try std.testing.expect(!groupHasMember(hook_pid));
+}
+
+test "a hook is stopped when cancelled while it runs, well under a second" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testEnv(std.testing.allocator);
+    defer env.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tempDirPath(arena, &tmp);
+    var fifo = try TestFifo.create(arena, dir, "pid.fifo");
+    defer fifo.deinit();
+    const script = try arena.print("echo $$ > '{s}'; trap '' TERM; exec sleep 30", .{fifo.path});
+    var flag = std.atomic.Value(bool).init(false);
+    var watch: CancelWatch = .{ .flag = &flag, .fifo = &fifo };
+    const canceller = try std.Thread.spawn(.{}, CancelWatch.run, .{&watch});
+
+    const result = runScriptCancel(arena, &env, script, "", 5, &flag) catch |err| {
+        canceller.join();
+        return err;
+    };
+    const returned_ms = nowMs();
+    canceller.join();
+    try std.testing.expect(!watch.timed_out.load(.seq_cst));
+    const pid = watch.pid.load(.seq_cst);
+    try std.testing.expect(pid > 1);
+    try std.testing.expect(result.exit == .stopped);
+    try std.testing.expect(returned_ms - watch.cancel_ms.load(.seq_cst) < 1000);
+    try std.testing.expect(!groupHasMember(pid));
+}
+
+test "a cancel before the start spawns nothing" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testEnv(std.testing.allocator);
+    defer env.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tempDirPath(arena, &tmp);
+    const marker = try std.Io.Dir.path.join(arena, &.{ dir, "ran" });
+    const script = try arena.print("touch '{s}'", .{marker});
+    var flag = std.atomic.Value(bool).init(true);
+
+    const result = try runScriptCancel(arena, &env, script, "", 5, &flag);
+    try std.testing.expect(result.exit == .stopped);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "ran", .{}));
+}
+
+test "a hook that closes its output still ends at its timeout" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testEnv(std.testing.allocator);
+    defer env.deinit();
+
+    const started = nowMs();
+    const result = try runScriptWithin(arena, &env, "exec >/dev/null 2>&1; exec sleep 30", "", 1, .fromMilliseconds(50), null);
+    const elapsed = nowMs() - started;
+    try std.testing.expect(result.exit == .timeout);
+    try std.testing.expect(elapsed < 1000);
+}
+
+test "a hook that closes its output and exits keeps its code" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testEnv(std.testing.allocator);
+    defer env.deinit();
+
+    const started = nowMs();
+    const result = try runScript(arena, &env, "exec >/dev/null 2>&1; exit 4", "", 5);
+    const elapsed = nowMs() - started;
+    try std.testing.expect(result.exit == .code);
+    try std.testing.expectEqual(@as(u8, 4), result.exit.code);
+    try std.testing.expect(elapsed < 2000);
+}
+
+test "a stopped hook runs into its timeout" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testEnv(std.testing.allocator);
+    defer env.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tempDirPath(arena, &tmp);
+    const pid_path = try std.Io.Dir.path.join(arena, &.{ dir, "pid" });
+    const script = try arena.print("echo $$ > '{s}'; kill -STOP $$", .{pid_path});
+
+    const started = nowMs();
+    const result = try runScriptWithin(arena, &env, script, "", 1, .fromMilliseconds(50), null);
+    const elapsed = nowMs() - started;
+    try std.testing.expect(result.exit == .timeout);
+    try std.testing.expect(elapsed < 1000);
+    const pid = try readPid(arena, &tmp, "pid");
+    try std.testing.expect(!groupHasMember(pid));
+}
+
+test "the timeout counts from the start, not again for each read" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testEnv(std.testing.allocator);
+    defer env.deinit();
+
+    const started = nowMs();
+    const result = try runScriptWithin(arena, &env, "exec yes", "", 1, .fromMilliseconds(100), null);
+    const elapsed = nowMs() - started;
+    try std.testing.expect(result.exit == .timeout);
+    try std.testing.expect(elapsed < 1000);
+}
+
+test "an exit at the same time as the timeout is either result" {
+    var env = try testEnv(std.testing.allocator);
+    defer env.deinit();
+    for (0..12) |index| {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const ms: i64 = 10 + @as(i64, @intCast(index)) * 5;
+        const result = try runScriptWithin(arena_state.allocator(), &env, "sleep 0.02; exit 0", "", 1, .fromMilliseconds(ms), null);
+        switch (result.exit) {
+            .code => |code| try std.testing.expectEqual(@as(u8, 0), code),
+            .timeout => {},
+            else => return error.TestUnexpectedResult,
+        }
+    }
+}
+
+test "an exit at the same time as a cancel is either result" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testEnv(std.testing.allocator);
+    defer env.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tempDirPath(arena, &tmp);
+    var fifo = try TestFifo.create(arena, dir, "pid.fifo");
+    defer fifo.deinit();
+    const script = try arena.print("echo $$ > '{s}'; exit 0", .{fifo.path});
+
+    for (0..50) |_| {
+        var flag = std.atomic.Value(bool).init(false);
+        var watch: CancelWatch = .{ .flag = &flag, .fifo = &fifo };
+        const canceller = try std.Thread.spawn(.{}, CancelWatch.run, .{&watch});
+        const result = runScriptCancel(arena, &env, script, "", 5, &flag) catch |err| {
+            canceller.join();
+            return err;
+        };
+        canceller.join();
+        try std.testing.expect(!watch.timed_out.load(.seq_cst));
+        const pid = watch.pid.load(.seq_cst);
+        if (pid > 1) try std.testing.expect(!groupHasMember(pid));
+        switch (result.exit) {
+            .stopped => {},
+            .code => |code| try std.testing.expectEqual(@as(u8, 0), code),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+}
+
+const ConcurrentRun = struct {
+    index: usize,
     env: *const std.process.Environ.Map,
-    dir: []const u8,
-    timeout_ms: u32,
-    cancel: ?*std.atomic.Value(bool),
-) std.mem.Allocator.Error!hooks.host.ProcessResult {
-    const script = try alloc.print("echo $$ > '{s}/pid'; exec >/dev/null 2>&1; exec sleep 5", .{dir});
-    defer alloc.free(script);
-    return run(alloc, io, env, live_groups.newOwner(), .{
-        .argv = &.{ "/bin/sh", "-c", script },
-        .stdin = "",
-        .cwd = "/tmp",
-        .env = &.{},
-        .timeout_ms = timeout_ms,
-        .stdout_limit = 1024 * 1024,
-        .stderr_limit = 64 * 1024,
-        .cancel = cancel,
-    });
-}
+    barrier: *std.atomic.Value(usize),
+    arena: std.heap.ArenaAllocator = undefined,
+    finished: Finished = undefined,
+    failed: ?anyerror = null,
 
-/// The pid the hook wrote, which is also its process group id.
-fn hookGroup(alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !std.posix.pid_t {
-    var file = try dir.openFile(io, "pid", .{});
-    defer file.close(io);
-    const bytes = try io_mod.readFileToEnd(alloc, &file, 64);
-    defer alloc.free(bytes);
-    return testing_pid.parse(bytes);
-}
+    fn run(self: *ConcurrentRun) void {
+        _ = self.barrier.fetchAdd(1, .seq_cst);
+        while (self.barrier.load(.seq_cst) < 8) std.Thread.yield() catch {};
+        self.arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        const arena = self.arena.allocator();
+        const arg = arena.print("out-{d}", .{self.index}) catch |err| {
+            self.failed = err;
+            return;
+        };
+        const input = arena.print("in-{d}", .{self.index}) catch |err| {
+            self.failed = err;
+            return;
+        };
+        const args = [_][]const u8{ "-c", "printf '%s' \"$1\"; cat", "sh", arg };
+        self.finished = runProcess(arena, std.testing.io, .{
+            .command = "/bin/sh",
+            .args = &args,
+            .cwd = "/tmp",
+            .environment = self.env,
+            .input = input,
+            .timeout_seconds = 10,
+        }, null) catch |err| {
+            self.failed = err;
+            return;
+        };
+    }
+};
 
-test "a hook that closes its output is still stopped at its timeout" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var env = try testEnv(alloc);
+test "eight hooks run at the same time" {
+    var env = try testEnv(std.testing.allocator);
     defer env.deinit();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(dir);
-
-    const started = io_mod.milliTimestamp();
-    const result = try runOutputClosingHook(alloc, io, &env, dir, 300, null);
-    const elapsed = io_mod.milliTimestamp() - started;
-    defer freeResult(alloc, result);
-
-    try std.testing.expect(result == .timed_out);
-    try std.testing.expect(elapsed < 2000);
-    // The hook is one process, and reap has waited for it, so its group is empty once run returns.
-    try std.testing.expect(test_signal.groupGone(try hookGroup(alloc, io, tmp.dir)));
+    var barrier: std.atomic.Value(usize) = .init(0);
+    var runs: [8]ConcurrentRun = undefined;
+    for (&runs, 0..) |*run, index| run.* = .{ .index = index, .env = &env, .barrier = &barrier };
+    var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+    errdefer {
+        barrier.store(8, .seq_cst);
+        for (threads[0..spawned]) |thread| thread.join();
+    }
+    for (&runs, &threads) |*run, *thread| {
+        thread.* = try std.Thread.spawn(.{}, ConcurrentRun.run, .{run});
+        spawned += 1;
+    }
+    for (threads) |thread| thread.join();
+    for (&runs, 0..) |*run, index| {
+        defer run.arena.deinit();
+        try std.testing.expect(run.failed == null);
+        try std.testing.expect(run.finished.exit == .code);
+        try std.testing.expectEqual(@as(u8, 0), run.finished.exit.code);
+        const expected = try run.arena.allocator().print("out-{d}in-{d}", .{ index, index });
+        try std.testing.expectEqualStrings(expected, run.finished.output.stdout);
+    }
 }
 
-test "a hook that closes its output is stopped by a cancel" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var env = try testEnv(alloc);
-    defer env.deinit();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(dir);
-    var flag = std.atomic.Value(bool).init(false);
-    var pid_signal = try test_signal.Signal.create(alloc, dir, "pid");
-    defer pid_signal.deinit(alloc);
-    var watch: StartWatch = .{ .flag = &flag, .signal = &pid_signal };
-    const canceller = try std.Thread.spawn(.{}, cancelWhenSignaled, .{&watch});
-    defer canceller.join();
-
-    const started = io_mod.milliTimestamp();
-    const result = try runOutputClosingHook(alloc, io, &env, dir, 10000, &flag);
-    const elapsed = io_mod.milliTimestamp() - started;
-    defer freeResult(alloc, result);
-
-    try std.testing.expect(result == .cancelled);
-    try std.testing.expect(elapsed < 2000);
-    try std.testing.expect(watch.pid != null);
-    try std.testing.expect(test_signal.groupGone(watch.pid.?));
+fn openFdCount() usize {
+    var count: usize = 0;
+    var fd: c_int = 0;
+    while (fd < 1024) : (fd += 1) {
+        if (std.c.fcntl(fd, @as(c_int, std.c.F.GETFD)) != -1) count += 1;
+    }
+    return count;
 }
 
-test "a hook that closes its output and exits at once keeps its exit code" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var env = try testEnv(alloc);
+test "one hundred runs in a row leave no file descriptor behind" {
+    var env = try testEnv(std.testing.allocator);
     defer env.deinit();
-
-    const started = io_mod.milliTimestamp();
-    const result = try run(alloc, io, &env, live_groups.newOwner(), .{
-        .argv = &.{ "/bin/sh", "-c", "exec >/dev/null 2>&1; exit 0" },
-        .stdin = "",
-        .cwd = "/tmp",
-        .env = &.{},
-        .timeout_ms = 5000,
-        .stdout_limit = 1024 * 1024,
-        .stderr_limit = 64 * 1024,
-        .cancel = null,
-    });
-    const elapsed = io_mod.milliTimestamp() - started;
-    defer freeResult(alloc, result);
-
-    try std.testing.expect(result == .exited);
-    try std.testing.expectEqual(@as(u8, 0), result.exited.code);
-    try std.testing.expect(elapsed < 2000);
+    {
+        var warm_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer warm_state.deinit();
+        const warm = try runScript(warm_state.allocator(), &env, "printf ok", "", 5);
+        try std.testing.expect(warm.exit == .code);
+    }
+    const before = openFdCount();
+    for (0..100) |index| {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        if (index % 2 == 0) {
+            const result = try runScript(arena_state.allocator(), &env, "printf ok", "", 5);
+            try std.testing.expect(result.exit == .code);
+            try std.testing.expectEqual(@as(u8, 0), result.exit.code);
+            try std.testing.expectEqualStrings("ok", result.output.stdout);
+        } else {
+            const result = try runScript(arena_state.allocator(), &env, "printf no; exit 1", "", 5);
+            try std.testing.expect(result.exit == .code);
+            try std.testing.expectEqual(@as(u8, 1), result.exit.code);
+            try std.testing.expectEqualStrings("no", result.output.stdout);
+        }
+    }
+    try std.testing.expectEqual(before, openFdCount());
 }
 
-test "too much stdout stops the hook and keeps the first bytes" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var env = try testEnv(alloc);
+test "a signal storm does not stretch a hook timeout" {
+    const testing_signal_storm = @import("../shared/testing_signal_storm.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = try testEnv(std.testing.allocator);
     defer env.deinit();
+    var storm: testing_signal_storm.Storm = .{ .interval = 20, .signals = 40 };
+    try storm.start();
+    defer storm.stop();
 
-    const result = try run(alloc, io, &env, live_groups.newOwner(), .{
-        .argv = &.{ "/bin/sh", "-c", "head -c 300000 /dev/zero" },
-        .stdin = "",
-        .cwd = "/tmp",
-        .env = &.{},
-        .timeout_ms = 10000,
-        .stdout_limit = 100000,
-        .stderr_limit = 64 * 1024,
-        .cancel = null,
-    });
-    defer freeResult(alloc, result);
-
-    const exited = result.exited;
-    try std.testing.expect(exited.stdout_overflow);
-    try std.testing.expectEqual(@as(usize, 100000), exited.stdout.len);
-}
-
-test "a hook that cannot start says why" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var env = try testEnv(alloc);
-    defer env.deinit();
-
-    const result = try run(alloc, io, &env, live_groups.newOwner(), .{
-        .argv = &.{"/nonexistent/fx-hook"},
-        .stdin = "",
-        .cwd = "/tmp",
-        .env = &.{},
-        .timeout_ms = 5000,
-        .stdout_limit = 1024 * 1024,
-        .stderr_limit = 64 * 1024,
-        .cancel = null,
-    });
-    defer freeResult(alloc, result);
-
-    // The program and why it did not start, in words (`error_words`).
-    try std.testing.expectEqualStrings("/nonexistent/fx-hook: the file was not found", result.spawn_failed);
-}
-
-test "a hook that ignores a large input does not deadlock" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var env = try testEnv(alloc);
-    defer env.deinit();
-    const big = try alloc.alloc(u8, 200_000);
-    defer alloc.free(big);
-    @memset(big, 'a');
-
-    const result = try run(alloc, io, &env, live_groups.newOwner(), .{
-        .argv = &.{ "/bin/sh", "-c", "exit 0" },
-        .stdin = big,
-        .cwd = "/tmp",
-        .env = &.{},
-        .timeout_ms = 5000,
-        .stdout_limit = 1024 * 1024,
-        .stderr_limit = 64 * 1024,
-        .cancel = null,
-    });
-    defer freeResult(alloc, result);
-
-    try std.testing.expectEqual(@as(u8, 0), result.exited.code);
-}
-
-test "a hook stopped by a signal says so" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var env = try testEnv(alloc);
-    defer env.deinit();
-
-    const result = try run(alloc, io, &env, live_groups.newOwner(), .{
-        .argv = &.{ "/bin/sh", "-c", "kill -9 $$" },
-        .stdin = "",
-        .cwd = "/tmp",
-        .env = &.{},
-        .timeout_ms = 5000,
-        .stdout_limit = 1024 * 1024,
-        .stderr_limit = 64 * 1024,
-        .cancel = null,
-    });
-    defer freeResult(alloc, result);
-
-    try std.testing.expectEqual(@as(u32, 9), result.signaled.signal);
-}
-
-test "a background job that holds the output open runs into the deadline" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var env = try testEnv(alloc);
-    defer env.deinit();
-
-    const holding = try run(alloc, io, &env, live_groups.newOwner(), .{
-        .argv = &.{ "/bin/sh", "-c", "sleep 3 & exit 0" },
-        .stdin = "",
-        .cwd = "/tmp",
-        .env = &.{},
-        .timeout_ms = 300,
-        .stdout_limit = 1024 * 1024,
-        .stderr_limit = 64 * 1024,
-        .cancel = null,
-    });
-    defer freeResult(alloc, holding);
-    try std.testing.expect(holding == .timed_out);
-
-    const started = io_mod.milliTimestamp();
-    const closed = try run(alloc, io, &env, live_groups.newOwner(), .{
-        .argv = &.{ "/bin/sh", "-c", "sleep 3 >/dev/null 2>&1 & exit 0" },
-        .stdin = "",
-        .cwd = "/tmp",
-        .env = &.{},
-        .timeout_ms = 2000,
-        .stdout_limit = 1024 * 1024,
-        .stderr_limit = 64 * 1024,
-        .cancel = null,
-    });
-    const elapsed = io_mod.milliTimestamp() - started;
-    defer freeResult(alloc, closed);
-    try std.testing.expectEqual(@as(u8, 0), closed.exited.code);
-    try std.testing.expect(elapsed < 1500);
-}
-
-test "too much stderr stops the hook and keeps the first bytes" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var env = try testEnv(alloc);
-    defer env.deinit();
-
-    const result = try run(alloc, io, &env, live_groups.newOwner(), .{
-        .argv = &.{ "/bin/sh", "-c", "head -c 100000 /dev/zero >&2" },
-        .stdin = "",
-        .cwd = "/tmp",
-        .env = &.{},
-        .timeout_ms = 10000,
-        .stdout_limit = 1024 * 1024,
-        .stderr_limit = 20000,
-        .cancel = null,
-    });
-    defer freeResult(alloc, result);
-
-    const exited = result.exited;
-    try std.testing.expect(exited.stdout_overflow);
-    try std.testing.expectEqual(@as(usize, 20000), exited.stderr.len);
-}
-
-test "a background job that keeps stdin open does not hang the run" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var env = try testEnv(alloc);
-    defer env.deinit();
-    const big = try alloc.alloc(u8, 300_000);
-    defer alloc.free(big);
-    @memset(big, 'a');
-
-    const started = std.Io.Clock.awake.now(io).toMilliseconds();
-    const result = try run(alloc, io, &env, live_groups.newOwner(), .{
-        .argv = &.{ "/bin/sh", "-c", "sleep 3 >/dev/null 2>&1 & exit 0" },
-        .stdin = big,
-        .cwd = "/tmp",
-        .env = &.{},
-        .timeout_ms = 5000,
-        .stdout_limit = 1024 * 1024,
-        .stderr_limit = 64 * 1024,
-        .cancel = null,
-    });
-    const elapsed = std.Io.Clock.awake.now(io).toMilliseconds() - started;
-    defer freeResult(alloc, result);
-
-    try std.testing.expectEqual(@as(u8, 0), result.exited.code);
-    try std.testing.expect(elapsed < 1500);
+    const started = nowMs();
+    const result = try runScriptWithin(arena, &env, "exec sleep 30", "", 1, .fromMilliseconds(100), null);
+    const elapsed = nowMs() - started;
+    try std.testing.expect(result.exit == .timeout);
+    try std.testing.expect(elapsed < 1000);
 }
