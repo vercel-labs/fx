@@ -50,20 +50,15 @@ pub fn providerRejectedRequestSize(alloc: Allocator, err_body: []const u8) bool 
     return false;
 }
 
-/// The display text, if any, borrowed from an Anthropic refusal's finish event.
-pub fn anthropicRefusalField(root: std.json.Value, key: []const u8) ?[]const u8 {
-    const details = objectPath(root, &.{ "providerMetadata", "anthropic", "stopDetails" }) orelse return null;
-    const text = details.object.get(key) orelse return null;
-    if (text != .string or text.string.len > max_error_body_bytes or std.mem.trim(u8, text.string, " \t\r\n").len == 0) return null;
-    return text.string;
-}
-pub fn anthropicRefusalFallback(root: std.json.Value) types.RefusalFallback {
-    const cat = (objectPath(root, &.{ "providerMetadata", "anthropic", "stopDetails" }) orelse return .allow).object.get("category") orelse return .allow;
-    if (cat != .string or cat.string.len > 64) return if (cat == .null) .allow else .no_fallback;
-    const trimmed = std.mem.trim(u8, cat.string, " \t\r\n");
-    if (std.ascii.eqlIgnoreCase(trimmed, "reasoning_extraction") or std.ascii.eqlIgnoreCase(trimmed, "general_harms")) return .stop;
-    for ([_][]const u8{ "cyber", "bio", "frontier_llm", "cryptanalysis" }) |ok| if (std.mem.eql(u8, cat.string, ok)) return .allow;
-    return .no_fallback;
+pub noinline fn anthropicRefusal(root: std.json.Value, fallback: *types.RefusalFallback) ?[]const u8 {
+    const obj = (objectPath(root, &.{ "providerMetadata", "anthropic", "stopDetails" }) orelse return null).object;
+    const expl = if (obj.get("explanation")) |t| if (t == .string and t.string.len <= max_error_body_bytes and std.mem.trim(u8, t.string, " \t\r\n").len > 0) t.string else null else null;
+    fallback.* = if (obj.get("category")) |cat| if (cat == .null) .allow else if (cat != .string or cat.string.len > 64) .no_fallback else blk: {
+        for (@as([]const []const u8, &.{ "reasoning_extraction", "general_harms" })) |b| if (@call(.never_inline, std.ascii.eqlIgnoreCase, .{ std.mem.trim(u8, cat.string, " \t\r\n"), b })) break :blk .stop;
+        for (@as([]const []const u8, &.{ "cyber", "bio", "frontier_llm", "cryptanalysis" })) |ok| if (std.mem.eql(u8, cat.string, ok)) break :blk .allow;
+        break :blk .no_fallback;
+    } else .allow;
+    return expl;
 }
 
 fn objectPath(root: std.json.Value, keys: []const []const u8) ?std.json.Value {

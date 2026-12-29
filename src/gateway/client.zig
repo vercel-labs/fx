@@ -6804,12 +6804,11 @@ fn parseSseFinishEvent(
     if (finish_reason == .provider_error) {
         try captureProviderFailureDetail(alloc, provider_failure_detail, root);
     } else if (finish_reason == .content_filter) {
-        if (vercel_failure_diagnostics.anthropicRefusalField(root, "explanation")) |text| {
+        if (vercel_failure_diagnostics.anthropicRefusal(root, &provider_failure_detail.refusal_fallback)) |text| {
             const prev = provider_failure_detail.text;
             try replaceProviderFailureDetail(alloc, provider_failure_detail, text);
             provider_failure_detail.from_refusal_explanation = provider_failure_detail.text != null and (prev == null or provider_failure_detail.text.?.ptr != prev.?.ptr);
         }
-        provider_failure_detail.refusal_fallback = vercel_failure_diagnostics.anthropicRefusalFallback(root);
     }
     const usage = parseSseUsage(root);
     return .{
