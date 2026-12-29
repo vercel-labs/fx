@@ -163,16 +163,16 @@
       "iterations": 3000000
     },
     {
-      "name": "checksum_hex",
-      "module": "fx",
-      "test": "a fetched .sha256 file yields part of its text or nothing on fuzzed bytes",
-      "iterations": 3000000
-    },
-    {
       "name": "upgrade_redirect",
       "module": "fx",
       "test": "upgrade_redirect: resolved HTTPS upgrade redirects stay on the same origin or fail on fuzzed bytes",
       "iterations": 1000000
+    },
+    {
+      "name": "upgrade_signature",
+      "module": "fx",
+      "test": "fuzz upgrade_signature",
+      "iterations": 1500000
     },
     {
       "name": "gateway_endpoint_settings",
@@ -787,6 +787,12 @@
       "iterations": 100000
     },
     {
+      "name": "gemini_tool_images",
+      "module": "fx",
+      "test": "a tool's images reach a Gemini request whole, in order, and only of a type Google takes",
+      "iterations": 20000
+    },
+    {
       "name": "reply_call_ids",
       "module": "fx",
       "test": "reply call ids stay usable, new, and the provider's own when they can",
@@ -1108,6 +1114,12 @@
       "name": "subagent_parallel_groups",
       "module": "fx",
       "test": "fuzzed subagent calls never run two calls to one subagent at once",
+      "iterations": 2000
+    },
+    {
+      "name": "subagent_kept_settings",
+      "module": "fx",
+      "test": "a message with fuzzed settings always reaches an open subagent, which keeps its own",
       "iterations": 2000
     },
     {
@@ -1597,6 +1609,12 @@
       "iterations": 200000
     },
     {
+      "name": "cert_name_constraints",
+      "module": "fx",
+      "test": "cert_name_constraints: decoders accept or refuse arbitrary bytes without crashing",
+      "iterations": 200000
+    },
+    {
       "name": "cert_der_check",
       "module": "fx",
       "test": "certificateFits accepts only DER that std parses without a panic, for fuzzed bytes",
@@ -1697,12 +1715,6 @@
       "module": "fx",
       "test": "the prose wrap keeps its rules on fuzzed texts of words, blanks, marks, styles, and links",
       "iterations": 50000
-    },
-    {
-      "name": "jev_decision",
-      "module": "fx",
-      "test": "a jev answer parses to a clear or caution decision or is refused as malformed, on fuzzed bytes",
-      "iterations": 400000
     },
     {
       "name": "draft_file",
@@ -1930,6 +1942,18 @@
       "name": "ignore_parse",
       "module": "fx",
       "test": "ignore_parse parses and matches without crashing or hanging on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "mcp_discovery_url",
+      "module": "fx",
+      "test": "mcp_discovery_url: refusal enforces canonical host and IP rules on fuzzed URLs",
+      "iterations": 400000
+    },
+    {
+      "name": "command_permission_identity",
+      "module": "fx",
+      "test": "command_permission_identity: fuzz parse and round-trip",
       "iterations": 200000
     }
   ]

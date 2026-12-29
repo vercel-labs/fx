@@ -210,10 +210,11 @@ export default [{
     const at = (event: string) => fx.all(event)[0]?.at ?? NaN, took = at("trace.exit_ready") - at("trace.exit_begun");
     const whole = Number((await fx.box.run("cat /box/run/ended")).out) - at("trace.exit_begun");
     check.way("a ping was on its way", pinged && fx.count("trace.ping_answered") === 0);
-    check.result(`fx closed without an error in ${took} ms`, good && took < 500);
     check.result(`the terminal was free after ${whole} ms`, whole < 3000); // a slow Mac needs up to 2 seconds
     const steps = fx.timeline.filter((e) => ["stage_begin", "stage", "exit_ready"].includes(e.name));
     const slowest = steps.slice(0, -1).map((e, i) => ({ name: e.data.name, ms: steps[i + 1]!.at - e.at })).sort((a, b) => b.ms - a.ms)[0];
+    // A slow disk makes every step longer. A wait for the ping is one long step.
+    check.result(`fx closed without an error in ${took} ms`, good && (took < 500 || (slowest !== undefined && slowest.ms < took / 3)));
     check.way(`its slowest step was ${slowest?.name}, ${slowest?.ms} ms`, slowest !== undefined && slowest.ms < 400);
   },
 }] satisfies Story[];

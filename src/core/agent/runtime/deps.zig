@@ -34,7 +34,6 @@ const ToolCall = types.ToolCall;
 const WorkerEvent = worker_runtime.WorkerEvent;
 
 const DeferredToolCompletion = tool_contracts.DeferredToolCompletion;
-const DiffEntryPayload = tool_contracts.DiffEntryPayload;
 const ToolCallValidationTexts = tool_contracts.ToolCallValidationTexts;
 const ToolExecutionRequest = tool_contracts.ToolExecutionRequest;
 const ToolExecutionResult = tool_contracts.ToolExecutionResult;
@@ -534,16 +533,11 @@ pub const AgentRuntimeDeps = struct {
     /// turn had not reached yet before the action runs (D98). Never fails
     /// the call.
     reach_workspace: ?*const fn (ctx: *anyopaque, dir: []const u8, tool_name: []const u8) void = null,
-    /// Confirms, without writing, that this process still owns the saved
-    /// session after a main-model completion and before its tool calls run.
-    /// Another process may have taken the session over.
-    confirm_session_writer: ?*const fn (ctx: *anyopaque) anyerror!void = null,
     propagate_grant: *const fn (ctx: *anyopaque, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) anyerror!void,
     push_event: *const fn (ctx: *anyopaque, event: WorkerEvent) anyerror!void,
     push_text: *const fn (ctx: *anyopaque, emission: TextEmission) anyerror!void,
     push_reasoning_delta: ?*const fn (ctx: *anyopaque, delta: []const u8) anyerror!void = null,
     push_tool_lifecycle: *const fn (ctx: *anyopaque, event: types.ToolLifecycleEvent) anyerror!void = discardToolLifecycle,
-    push_diff_block: *const fn (ctx: *anyopaque, payload: DiffEntryPayload) anyerror!void,
     push_system_notice: *const fn (ctx: *anyopaque, text: []const u8) anyerror!void,
     /// The text that ends a turn on an error, such as a provider's error
     /// event. A host that sets no hook shows it as a system notice. ACP sets
@@ -705,25 +699,31 @@ pub const AgentRuntimeDeps = struct {
         if (self.turn_failure_told) |told| told.* = true;
     }
 
-    pub fn executeToolCall(self: *const AgentRuntimeDeps, request: ToolExecutionRequest) !ToolExecutionResult {
-        // No tool starts once a close has saved the turn
-        // (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose).
-        close_latch.holdWhileClosing("tool_start");
-        // No tool acts before the turn's start capture is saved (D98).
-        if (self.start_workspace_capture) |capture| capture(self.ctx, false, .settle);
-        if (self.reach_workspace) |reach| if (reachedDirectory(request.authority)) |dir| reach(self.ctx, dir, request.call.name);
-        if (self.observer) |observer| observer.emit(.{ .tool_start = .{ .call = request.call } });
+    pub noinline fn executeToolCall(self: *const AgentRuntimeDeps, request: ToolExecutionRequest) !ToolExecutionResult {
+        const is_await = request.await_call != null;
+        if (!is_await) {
+            // No tool starts once a close has saved the turn
+            // (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose).
+            close_latch.holdWhileClosing("tool_start");
+            // No tool acts before the turn's start capture is saved (D98).
+            if (self.start_workspace_capture) |capture| capture(self.ctx, false, .settle);
+            if (self.reach_workspace) |reach| if (reachedDirectory(request.authority)) |dir| reach(self.ctx, dir, request.call.name);
+            if (self.observer) |observer| observer.emit(.{ .tool_start = .{ .call = request.call } });
+        }
         var observed_request = request;
         observed_request.observer = self.observer orelse request.observer;
         const result = self.execute_tool_call(self.ctx, observed_request) catch |err| {
-            close_latch.holdToolEnd();
-            if (self.observer) |observer| observer.emit(.{ .tool_end = .{
-                .call = request.call,
-                .status = if (err == error.Cancelled) "cancelled" else "failure",
-                .error_name = @errorName(err),
-            } });
+            if (!(is_await and request.await_call.?.action == .wait)) {
+                close_latch.holdToolEnd();
+                if (self.observer) |observer| observer.emit(.{ .tool_end = .{
+                    .call = request.call,
+                    .status = if (err == error.Cancelled) "cancelled" else "failure",
+                    .error_name = @errorName(err),
+                } });
+            }
             return err;
         };
+        if (result.pending_call != null) return result;
         // Nor is its end saved once the close stopped the process it may
         // have waited on (`tests/tla/recovery/HeadlessClose.tla`
         // StoppedToolUnsaved).

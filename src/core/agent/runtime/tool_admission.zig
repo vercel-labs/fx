@@ -3,7 +3,6 @@ const fmt_rt = @import("../../shared/fmt_rt.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
-const host_target = @import("../../hosts/target.zig");
 const permission_auto_classifier = @import("../../permissions/auto_classifier.zig");
 const command_admission = @import("../../permissions/command_admission.zig");
 const permissions = @import("../../permissions/permissions.zig");
@@ -13,6 +12,7 @@ const debug_trace = @import("../../shared/debug_trace.zig");
 const json_depth = @import("../../shared/json_depth.zig");
 const sort_utils = @import("../../shared/sort_utils.zig");
 const file_mutation_contract = @import("../../tooling/file_mutation_contract.zig");
+const read_result_presentation = @import("../../tooling/read_tool_result_presentation.zig");
 const tooling_tool_admission = @import("../../tooling/tool_admission.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
@@ -176,13 +176,13 @@ pub const ReviewWaitLine = struct {
         var line = types.RouteRecoveryStatus.fromRecovery(planned, attempt) orelse return clear(raw);
         line.safety_review = true;
         self.deps.push_route_recovery_status(self.deps.ctx, line) catch |err|
-            debug_trace.logf("permission", "event=auto_review_wait_status_dropped attempt={d} err={s}", .{ attempt, @errorName(err) });
+            debug_trace.logf("permission", "event=auto_review_wait_status_dropped attempt={d} err={t}", .{ attempt, err });
     }
 
     fn clear(raw: *anyopaque) void {
         const self: *ReviewWaitLine = @ptrCast(@alignCast(raw));
         self.deps.push_event(self.deps.ctx, .clear_route_recovery_status) catch |err|
-            debug_trace.logf("permission", "event=auto_review_wait_status_clear_dropped err={s}", .{@errorName(err)});
+            debug_trace.logf("permission", "event=auto_review_wait_status_clear_dropped err={t}", .{err});
     }
 };
 
@@ -344,7 +344,7 @@ pub const TerminalValidationRetryState = struct {
     /// Ends the step and returns whether the turn should end. The step's
     /// errors become the ones the next step is checked against, also when
     /// steering goes on past the limit.
-    pub fn finishBatch(self: *TerminalValidationRetryState) bool {
+    fn finishBatch(self: *TerminalValidationRetryState) bool {
         std.mem.swap(std.ArrayList(TerminalValidationDigest), &self.previous, &self.current);
         self.current.clearRetainingCapacity();
         return self.stop_after_batch;
@@ -402,7 +402,7 @@ pub const ShellExecutionFailureRetryState = struct {
 
     /// Ends the step and returns whether the turn should end. `files_changed`
     /// is whether the step wrote or edited a file successfully.
-    pub fn finishBatch(self: *ShellExecutionFailureRetryState, files_changed: bool) bool {
+    fn finishBatch(self: *ShellExecutionFailureRetryState, files_changed: bool) bool {
         var stop = false;
         for (self.current.items) |*streak| {
             const before: u32 = if (files_changed)
@@ -498,7 +498,7 @@ const shell_semantic_error_fields = [_][]const u8{
 };
 
 noinline fn failureErrorDigest(alloc: Allocator, tool_name: []const u8, error_output: []const u8) Allocator.Error![32]u8 {
-    if (comptime !host_target.is_wasm and build_options.builtin_tools) {
+    if (comptime !build_options.libfx) {
         if (std.mem.eql(u8, tool_name, "shell")) {
             var buffer: [256]u8 = undefined;
             var hashing: std.Io.Writer.Hashing(std.crypto.hash.sha2.Sha256) = .init(&buffer);
@@ -579,7 +579,7 @@ pub const MalformedArgumentsRetryState = struct {
         self.current_malformed_count += 1;
     }
 
-    pub fn finishBatch(self: *MalformedArgumentsRetryState) bool {
+    fn finishBatch(self: *MalformedArgumentsRetryState) bool {
         const all_malformed = self.current_call_count > 0 and
             self.current_call_count == self.current_malformed_count;
         if (!all_malformed) {
@@ -682,22 +682,8 @@ test "malformed arguments retry state stops consecutive all-malformed batches" {
 
 test "terminal validation retry state retains independent batch corrections" {
     const alloc = std.testing.allocator;
-    const correction_s = try tool_result_errors.terminalActionFieldCorrectionJson(alloc, .{
-        .action = "start",
-        .invalid_fields = &.{"session_id"},
-        .missing_fields = &.{},
-        .allowed_fields = &.{ "action", "command" },
-        .conflicts = &.{},
-    });
-    defer alloc.free(correction_s);
-    const correction_t = try tool_result_errors.terminalActionFieldCorrectionJson(alloc, .{
-        .action = "read",
-        .invalid_fields = &.{"command"},
-        .missing_fields = &.{},
-        .allowed_fields = &.{ "action", "session_id", "cursor_segment" },
-        .conflicts = &.{},
-    });
-    defer alloc.free(correction_t);
+    const correction_s = "{\"error\":{\"code\":\"invalid_action_fields\",\"action\":\"start\",\"invalid_fields\":[\"session_id\"],\"missing_fields\":[],\"allowed_fields\":[\"action\",\"command\"],\"conflicts\":[]}}";
+    const correction_t = "{\"error\":{\"code\":\"invalid_action_fields\",\"action\":\"read\",\"invalid_fields\":[\"command\"],\"missing_fields\":[],\"allowed_fields\":[\"action\",\"session_id\",\"cursor_segment\"],\"conflicts\":[]}}";
     const call: ToolCall = .{
         .id = "terminal-call",
         .name = "shell",
@@ -1521,8 +1507,8 @@ pub fn requestToolPermissionTraced(
             "permission",
             "warning_notice_failed",
             ctx,
-            "call_id={s} name={s} err={s}",
-            .{ call.id, call.name, @errorName(err) },
+            "call_id={s} name={s} err={t}",
+            .{ call.id, call.name, err },
         );
     };
     tracePermissionOutcome(call, mode, local_grants.len, target_class, ctx, outcome);
@@ -1586,10 +1572,10 @@ fn permissionErrorOutcome(
     ctx: TraceContext,
 ) anyerror!command_admission.PermissionOutcome {
     if (try tooling_tool_admission.permissionTargetResolutionFailureMessageTexts(arena, call, err)) |failure| {
-        debug_trace.eventf("permission", "permission_target_resolution_error", ctx, "call_id={s} tool_name={s} permission_mode={s} err={s} outside_workspace={s} approval_source=tool_layer", .{ call.id, call.name, @tagName(mode), @errorName(err), target_class });
+        debug_trace.eventf("permission", "permission_target_resolution_error", ctx, "call_id={s} tool_name={s} permission_mode={s} err={t} outside_workspace={s} approval_source=tool_layer", .{ call.id, call.name, @tagName(mode), err, target_class });
         return .{ .tool_failure = failure.model, .display_output = failure.display };
     }
-    debug_trace.eventf("permission", "permission_error", ctx, "call_id={s} tool_name={s} permission_mode={s} err={s} outside_workspace={s}", .{ call.id, call.name, @tagName(mode), @errorName(err), target_class });
+    debug_trace.eventf("permission", "permission_error", ctx, "call_id={s} tool_name={s} permission_mode={s} err={t} outside_workspace={s}", .{ call.id, call.name, @tagName(mode), err, target_class });
     return err;
 }
 
@@ -1985,7 +1971,7 @@ fn extractBoundedPathJson(
         const next_type = scanner.peekNextTokenType() catch return null;
         if (next_type == .object_end) return null;
         if (next_type != .string) return null;
-        const key = (readBoundedScannerString(&scanner, &key_buf) catch |err| return switch (err) {
+        const key = (read_result_presentation.readBoundedScannerString(&scanner, &key_buf) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             else => null,
         });
@@ -2005,7 +1991,7 @@ fn extractBoundedPathJson(
             };
             continue;
         }
-        const raw_path = (readBoundedScannerString(&scanner, &path_buf) catch |err| return switch (err) {
+        const raw_path = (read_result_presentation.readBoundedScannerString(&scanner, &path_buf) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             else => null,
         }) orelse return null;
@@ -2013,41 +1999,6 @@ fn extractBoundedPathJson(
         text_utils.writeJsonCompact(raw_path, &writer) catch return null;
         return writer.buffered();
     }
-}
-
-fn readBoundedScannerString(scanner: *std.json.Scanner, buffer: []u8) !?[]const u8 {
-    var len: usize = 0;
-    var fits = true;
-    var escaped = false;
-    while (true) switch (try scanner.next()) {
-        .string => |last| {
-            if (!escaped) return last;
-            appendBoundedPiece(buffer, &len, &fits, last);
-            return if (fits) buffer[0..len] else null;
-        },
-        .partial_string => |text| {
-            escaped = true;
-            appendBoundedPiece(buffer, &len, &fits, text);
-        },
-        inline .partial_string_escaped_1,
-        .partial_string_escaped_2,
-        .partial_string_escaped_3,
-        .partial_string_escaped_4,
-        => |bytes| {
-            escaped = true;
-            appendBoundedPiece(buffer, &len, &fits, &bytes);
-        },
-        else => return error.SyntaxError,
-    };
-}
-
-fn appendBoundedPiece(buffer: []u8, len: *usize, fits: *bool, piece: []const u8) void {
-    if (!fits.* or piece.len > buffer.len - len.*) {
-        fits.* = false;
-        return;
-    }
-    @memcpy(buffer[len.*..][0..piece.len], piece);
-    len.* += piece.len;
 }
 
 pub fn registeredToolValidationFailure(hooks: *const AgentRuntimeDeps, arena: Allocator, call: ToolCall) !?ToolExecutionResult {

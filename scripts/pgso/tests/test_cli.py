@@ -590,6 +590,27 @@ class PgsoCliTests(unittest.TestCase):
         self.assertEqual("validate", payload["stage"])
         self.assertFalse(payload["eligible"])
 
+    def test_fast_mode_caller_keeps_cold_pre_minsize_off_for_fx(self) -> None:
+        from scripts.pgso import pipeline
+
+        captured: list[tuple[str, bool]] = []
+
+        def capture_apply(_toolchain, paths, _sha, **kwargs):
+            explicit = kwargs.get("enable_cold_pre_minsize")
+            effective = (
+                pipeline.cold_pre_minsize_enabled(paths.selector)
+                if explicit is None
+                else explicit
+            )
+            captured.append((paths.selector, bool(effective)))
+            paths.profile_use_ir.write_text("ir\n", encoding="utf-8")
+
+        def install_capture():
+            return mock.patch("scripts.pgso.__main__.apply_profile", side_effect=capture_apply)
+
+        self.run_all_command(around=install_capture)
+        self.assertEqual([("fx", False)], captured)
+
 
 if __name__ == "__main__":
     unittest.main()

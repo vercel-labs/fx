@@ -132,7 +132,6 @@ fn profileFileFromHome(
 }
 
 test "a login file another fx replaces after this one opened it is opened again" {
-    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = "old", .flags = .{ .permissions = .fromMode(0o600) } });
@@ -163,7 +162,6 @@ test "a login file another fx replaces after this one opened it is opened again"
 }
 
 test "a login file another fx deletes after this one opened it is none" {
-    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = "old", .flags = .{ .permissions = .fromMode(0o600) } });
@@ -182,7 +180,6 @@ test "a login file another fx deletes after this one opened it is none" {
 }
 
 test "a login file another fx replaces after every open is given up after the last open" {
-    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = "old", .flags = .{ .permissions = .fromMode(0o600) } });

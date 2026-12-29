@@ -73,7 +73,7 @@ pub const OwnedQuestionOption = struct {
     is_freeform_slot: bool = false,
 };
 
-pub const OwnedQuestionEntry = struct {
+const OwnedQuestionEntry = struct {
     question: []const u8,
     /// The question and descriptions are Markdown; see
     /// `types.QuestionBatchEntry.markdown`.
@@ -310,16 +310,6 @@ pub const QuestionPrompt = struct {
         return true;
     }
 
-    /// Label the user currently has highlighted in the active entry.
-    pub fn selectedLabel(self: QuestionPrompt) ?[]const u8 {
-        if (!self.active or self.entries.items.len == 0) return null;
-        if (self.current_index >= self.entries.items.len) return null;
-        const entry = self.entries.items[self.current_index];
-        if (entry.options.items.len == 0) return null;
-        const idx: usize = @min(entry.choice_index, entry.options.items.len - 1);
-        return entry.options.items[idx].label;
-    }
-
     pub fn apply(self: *QuestionPrompt, alloc: Allocator, action: Action) !QuestionInputEvent {
         return self.applyWithLimit(alloc, action, null);
     }
@@ -459,7 +449,7 @@ pub const QuestionPrompt = struct {
         }
     }
 
-    pub fn freeformCursorRight(self: *QuestionPrompt) void {
+    fn freeformCursorRight(self: *QuestionPrompt) void {
         if (self.current_index >= self.entries.items.len) return;
         var entry = &self.entries.items[self.current_index];
         entry.freeform_preferred_column = null;
@@ -468,7 +458,7 @@ pub const QuestionPrompt = struct {
         }
     }
 
-    pub fn freeformCursorHome(self: *QuestionPrompt) void {
+    fn freeformCursorHome(self: *QuestionPrompt) void {
         if (self.current_index >= self.entries.items.len) return;
         var entry = &self.entries.items[self.current_index];
         entry.freeform_preferred_column = null;
@@ -482,21 +472,21 @@ pub const QuestionPrompt = struct {
         entry.freeform_cursor = entry.freeform_buffer.items.len;
     }
 
-    pub fn freeformCursorWordLeft(self: *QuestionPrompt) void {
+    fn freeformCursorWordLeft(self: *QuestionPrompt) void {
         if (self.current_index >= self.entries.items.len) return;
         var entry = &self.entries.items[self.current_index];
         entry.freeform_preferred_column = null;
         entry.freeform_cursor = text_boundaries.previousWordStart(entry.freeform_buffer.items, entry.freeform_cursor);
     }
 
-    pub fn freeformCursorWordRight(self: *QuestionPrompt) void {
+    fn freeformCursorWordRight(self: *QuestionPrompt) void {
         if (self.current_index >= self.entries.items.len) return;
         var entry = &self.entries.items[self.current_index];
         entry.freeform_preferred_column = null;
         entry.freeform_cursor = text_boundaries.nextWordEnd(entry.freeform_buffer.items, entry.freeform_cursor);
     }
 
-    pub const FreeformCursorView = struct {
+    const FreeformCursorView = struct {
         buffer: []const u8,
         cursor: usize,
         preferred_column: ?usize,
@@ -527,7 +517,7 @@ pub const QuestionPrompt = struct {
         entry.freeform_preferred_column = preferred_column;
     }
 
-    pub fn freeformDeleteNext(self: *QuestionPrompt) void {
+    fn freeformDeleteNext(self: *QuestionPrompt) void {
         if (self.current_index >= self.entries.items.len) return;
         var entry = &self.entries.items[self.current_index];
         entry.freeform_preferred_column = null;
@@ -536,7 +526,7 @@ pub const QuestionPrompt = struct {
         _ = edit_contract.deleteRange(&entry.freeform_buffer, &entry.freeform_cursor, entry.freeform_cursor, end);
     }
 
-    pub fn freeformDeleteWordLeft(self: *QuestionPrompt) void {
+    fn freeformDeleteWordLeft(self: *QuestionPrompt) void {
         if (!self.isFreeformSelected()) return;
         var entry = &self.entries.items[self.current_index];
         entry.freeform_preferred_column = null;
@@ -544,7 +534,7 @@ pub const QuestionPrompt = struct {
         _ = edit_contract.deleteRange(&entry.freeform_buffer, &entry.freeform_cursor, start, entry.freeform_cursor);
     }
 
-    pub fn freeformDeleteWhitespaceDelimitedWordLeft(self: *QuestionPrompt) void {
+    fn freeformDeleteWhitespaceDelimitedWordLeft(self: *QuestionPrompt) void {
         if (!self.isFreeformSelected()) return;
         var entry = &self.entries.items[self.current_index];
         entry.freeform_preferred_column = null;
@@ -557,7 +547,7 @@ pub const QuestionPrompt = struct {
         _ = edit_contract.deleteRange(&entry.freeform_buffer, &entry.freeform_cursor, start, entry.freeform_cursor);
     }
 
-    pub fn freeformDeleteWordRight(self: *QuestionPrompt) void {
+    fn freeformDeleteWordRight(self: *QuestionPrompt) void {
         if (!self.isFreeformSelected()) return;
         var entry = &self.entries.items[self.current_index];
         entry.freeform_preferred_column = null;
@@ -565,7 +555,7 @@ pub const QuestionPrompt = struct {
         _ = edit_contract.deleteRange(&entry.freeform_buffer, &entry.freeform_cursor, entry.freeform_cursor, end);
     }
 
-    pub fn freeformDeleteToLineStart(self: *QuestionPrompt) void {
+    fn freeformDeleteToLineStart(self: *QuestionPrompt) void {
         if (!self.isFreeformSelected()) return;
         var entry = &self.entries.items[self.current_index];
         entry.freeform_preferred_column = null;
@@ -577,7 +567,7 @@ pub const QuestionPrompt = struct {
         _ = edit_contract.deleteRange(&entry.freeform_buffer, &entry.freeform_cursor, start, entry.freeform_cursor);
     }
 
-    pub fn freeformDeleteToLineEnd(self: *QuestionPrompt) void {
+    fn freeformDeleteToLineEnd(self: *QuestionPrompt) void {
         if (!self.isFreeformSelected()) return;
         var entry = &self.entries.items[self.current_index];
         entry.freeform_preferred_column = null;
@@ -1137,7 +1127,7 @@ test "question prompt submit on single-entry batch returns all_decided" {
     try syncTestQuestion(&prompt);
 
     prompt.moveChoice(1);
-    try std.testing.expectEqualStrings("No", prompt.selectedLabel().?);
+    try std.testing.expectEqualStrings("No", prompt.entries.items[0].options.items[prompt.entries.items[0].choice_index].label);
     try std.testing.expectEqual(QuestionInputEvent.all_decided, try prompt.apply(std.testing.allocator, .submit));
     try std.testing.expectEqualStrings("No", prompt.entries.items[0].answer.?);
 }
@@ -1169,7 +1159,7 @@ test "question prompt submit advances through a multi-entry batch" {
 
     // Submitting B2 as the last entry completes the batch.
     prompt.moveChoice(1);
-    try std.testing.expectEqualStrings("B2", prompt.selectedLabel().?);
+    try std.testing.expectEqualStrings("B2", prompt.entries.items[1].options.items[prompt.entries.items[1].choice_index].label);
     try std.testing.expectEqual(QuestionInputEvent.all_decided, try prompt.apply(std.testing.allocator, .submit));
 
     try std.testing.expectEqualStrings("A1", prompt.entries.items[0].answer.?);
@@ -1961,6 +1951,6 @@ test "a batch with control bytes asked again keeps the choice, and its labels ar
 
     try std.testing.expectEqual(@as(u8, 1), prompt.entries.items[0].choice_index);
     try std.testing.expectEqualStrings("Pick \\x1b[2J", prompt.entries.items[0].question);
-    try std.testing.expectEqualStrings("two \\u{009b}", prompt.selectedLabel().?);
+    try std.testing.expectEqualStrings("two \\u{009b}", prompt.entries.items[0].options.items[1].label);
     try std.testing.expectEqualStrings("first \\x1b]8;;https://example.com\\x1b\\", prompt.entries.items[0].options.items[0].description.?);
 }

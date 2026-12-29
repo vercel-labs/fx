@@ -11,7 +11,7 @@ const Allocator = std.mem.Allocator;
 const HelpMenuProjection = render_input.HelpMenuProjection;
 
 const roomy_header_rows: u16 = 2;
-pub const max_visible_items: u16 = 20;
+const max_visible_items: u16 = 20;
 pub const max_inline_rows: u16 = roomy_header_rows + max_visible_items;
 
 const BodyRow = union(enum) {
@@ -85,14 +85,14 @@ fn buildLayout(projection: HelpMenuProjection, width: u16, max_rows: u16) Layout
     const body_budget = max_rows - body_start_row;
     var first_item = @min(projection.window_start, match_count - 1);
     if (selected < first_item) first_item = selected;
-    var body = measureBody(projection, width, first_item, body_budget);
+    var body = measureBody(projection, first_item, body_budget);
     while (selected >= first_item + body.visible_items and first_item < selected) {
         first_item += 1;
-        body = measureBody(projection, width, first_item, body_budget);
+        body = measureBody(projection, first_item, body_budget);
     }
     if (body.visible_items == 0) {
         first_item = selected;
-        body = measureBody(projection, width, first_item, body_budget);
+        body = measureBody(projection, first_item, body_budget);
     }
     return .{
         .match_count = match_count,
@@ -109,9 +109,8 @@ const BodyMeasurement = struct {
     rows: u16 = 0,
 };
 
-fn measureBody(projection: HelpMenuProjection, width: u16, first_item: usize, row_budget: u16) BodyMeasurement {
+fn measureBody(projection: HelpMenuProjection, first_item: usize, row_budget: u16) BodyMeasurement {
     var measurement: BodyMeasurement = .{};
-    _ = width;
     var display_index = first_item;
     while (projection.itemAt(display_index) != null) : (display_index += 1) {
         const required: u16 = 1;

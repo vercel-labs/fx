@@ -20,8 +20,8 @@ const secret_wipe = @import("../core/auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const ToolChoiceMode = configured_provider.ToolChoiceMode;
-pub const Options = struct {
+const ToolChoiceMode = configured_provider.ToolChoiceMode;
+const Options = struct {
     tool_choice_mode: ToolChoiceMode = .omit,
     /// Borrowed only during serialization; includes the configured authority binding.
     provider: ?*const model_provider.ProviderId = null,
@@ -37,7 +37,7 @@ pub const Options = struct {
     effort_fields: ?request_fragment.Fragment = null,
 };
 
-pub const Error = error{
+const Error = error{
     OutOfMemory,
     InvalidProviderPrompt,
     InvalidModel,
@@ -83,7 +83,6 @@ pub const Error = error{
 const max_selected_tools = function_tools.max_selected_tools;
 const max_name_bytes = function_tools.max_name_bytes;
 const max_history_arguments_bytes = 1024 * 1024;
-const max_json_depth = json_depth.max_depth;
 
 fn validate_request(request: stream_provider.RequestData, effort_declared: bool) Error!void {
     try request.validatePrompt();
@@ -112,7 +111,7 @@ fn validate_request(request: stream_provider.RequestData, effort_declared: bool)
     }
 }
 
-fn check_json_depth(text: []const u8) Error!void {
+fn check_json_depth(text: []const u8) error{JsonTooDeep}!void {
     if (json_depth.exceeds(text)) return error.JsonTooDeep;
 }
 
@@ -571,12 +570,25 @@ test "chat completions error masking releases partial allocations" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Probe.run, .{});
 }
 
-fn validate_arguments(alloc: Allocator, text: []const u8) Error!void {
+fn validate_arguments(alloc: Allocator, text: []const u8) error{ OutOfMemory, JsonTooDeep, InvalidToolArguments }!void {
     try check_json_depth(text);
     if (try types.ToolArgumentIntegrity.classifyFunctionInput(alloc, text) != .valid) return error.InvalidToolArguments;
 }
 
-fn validate_history(alloc: Allocator, messages: []const types.ChatMessage) Error!void {
+pub fn validate_history(
+    alloc: Allocator,
+    messages: []const types.ChatMessage,
+) error{
+    OutOfMemory,
+    InvalidToolCallId,
+    InvalidToolHistory,
+    TooManyTools,
+    UnsupportedToolProvenance,
+    InvalidToolName,
+    ArgumentsTooLarge,
+    JsonTooDeep,
+    InvalidToolArguments,
+}!void {
     var pending: collections.StringArrayMap([]const u8) = .empty;
     defer pending.deinit(alloc);
     for (messages) |message| {
@@ -969,7 +981,7 @@ const Tool = struct {
 /// borrows the request's model. Any accept/finish failure poisons the reducer;
 /// deinit remains mandatory. A successful finish transfers independent owned
 /// results.
-pub const Reducer = struct {
+const Reducer = struct {
     alloc: Allocator,
     limits: Limits,
     choice: types.ToolChoice,

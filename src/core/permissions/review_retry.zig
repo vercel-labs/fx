@@ -108,8 +108,7 @@ pub const Failure = struct {
     gateway_reason: GatewayReason = .{},
     /// True when the server rejected the session's own credential as
     /// unauthorized (HTTP 401 or provider `.unauthorized` without a status),
-    /// rather than 403 forbidden, quota/account-change refusal, or a separate
-    /// direct API key such as `TYPESAFE_API_KEY`.
+    /// rather than 403 forbidden or a quota/account-change refusal.
     authentication_rejected: bool = false,
     /// True when the send failed because the connection's local address left
     /// the machine (`error.LocalAddressGone`).
@@ -254,7 +253,7 @@ pub const Retry = struct {
 
     /// A status line the module planned, and the try count a host reports
     /// beside it.
-    pub const Planned = struct {
+    const Planned = struct {
         status: Status,
         /// Sends of the review so far, as the module counts the tries its
         /// text names (`recovery.currentTry`): during the wait for try N,
@@ -265,7 +264,7 @@ pub const Retry = struct {
         attempt: u16,
     };
 
-    pub const Next = enum {
+    const Next = enum {
         /// Wait, asking `due`, then send again.
         wait,
         /// The review ends without a decision.
