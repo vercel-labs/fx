@@ -38,6 +38,8 @@
 #   fallback-mutates-choice  a refusal fallback changes the chosen model   FallbackKeepsChoice
 #   fallback-replays-tool    a refusal fallback executes a tool twice      FallbackNoDoubleTool
 #   fallback-no-end     a refusal on the fallback model keeps resending    FallbackEnds
+#   fallback-retries-next  a refusal on a fallback retries the same model  FallbackSingleTry
+#   fallback-skips-chosen-retry  a first refusal skips retrying the chosen model  FallbackBounded
 #
 # RecoveryTimed.tla adds a discrete clock. recovery-timed.cfg must pass, and
 # each of its mutations plants one defect:
@@ -266,6 +268,8 @@ Recovery recovery-mutation-fallback-twice FallbackOnce
 Recovery recovery-mutation-fallback-mutates-choice FallbackKeepsChoice
 Recovery recovery-mutation-fallback-replays-tool FallbackNoDoubleTool
 Recovery recovery-mutation-fallback-no-end FallbackEnds
+Recovery recovery-mutation-fallback-retries-next FallbackSingleTry
+Recovery recovery-mutation-fallback-skips-chosen-retry FallbackBounded
 RecoveryTimed recovery-timed -
 RecoveryTimed recovery-mutation-unbounded-wait WaitBounded
 RecoveryTimed recovery-mutation-frozen-countdown StatusFresh

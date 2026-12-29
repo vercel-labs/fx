@@ -90,7 +90,8 @@ Bugs == {"none", "stall_stop", "no_wake", "stale_socket", "frozen_status",
          "schedule_never_ends", "schedule_on_uncapped",
          "not_sent_ends", "not_sent_relaunch_asks", "pick_dropped",
          "fallback_twice", "fallback_mutates_choice", "fallback_replays_tool",
-         "fallback_no_end",
+         "fallback_no_end", "fallback_retries_next",
+         "fallback_skips_chosen_retry",
          \* Planted in RecoveryTimed.tla.
          "unbounded_wait", "frozen_countdown", "handoff", "poll_hot",
          "never_poll"}
@@ -113,7 +114,8 @@ Statuses == {"clear", "waiting", "retrying", "need_user", "stopped", "failed",
 Alarms   == {"waiting", "retrying", "need_user", "stopped", "failed"}
 MaxAttempt == 3   \* attempts saturate here; status only distinguishes 1 from >1
 FilterResends == 3   \* recovery.zig content_filter_resends
-RefusalResends == 2  \* recovery.zig refusal_resends (3 tries total before switching)
+RefusalResends == 1   \* recovery.zig refusal_resends (2 tries total on chosen model)
+MaxFallbacks == 3   \* recovery.zig max_refusal_fallbacks (5.6 -> 5.5 -> 5 -> 4.8)
 CrashLoopAfter == 3   \* recovery.zig crash_loop_after
 Budget == 2          \* transient failures before a budgeted host (`fx ask` or subagent) ends
 Schedule == 2        \* a capped request's own waits (google_gemini.zig plan_unavailable_resend_waits_ms)
@@ -153,7 +155,7 @@ VARIABLES
     localFault,     \* world: fx itself fails a send before it leaves
     notSent,        \* the module waits for the person because fx could not send (`not_sent`)
     fbState,        \* refusal fallback state: off | armed | switched
-    fbSwitches,     \* refusal fallback switches made in this process (saturating at 2)
+    fbSwitches,     \* refusal fallback switches made in this process (saturating at MaxFallbacks + 1)
     chosenChanged,  \* whether a fallback switch changed the user's chosen model
     toolRuns,       \* tool executions for this request (saturating at 2; >1 under planted bug)
     picked          \* a model the person picked waits for the sign-in resend on the wire
@@ -216,7 +218,9 @@ TypeOK ==
     /\ (notSent => phase = "need_user")
     /\ fbState \in {"off", "armed", "switched"}
     /\ (fbState = "armed" => blocked)
-    /\ fbSwitches \in 0..2
+    /\ fbSwitches \in 0..(MaxFallbacks + 1)
+    /\ (fbState \in {"off", "armed"} => fbSwitches = 0)
+    /\ (fbState = "switched" => fbSwitches >= 1)
     /\ chosenChanged \in BOOLEAN
     /\ toolRuns \in 0..2
     /\ picked \in BOOLEAN
@@ -452,6 +456,19 @@ Blocked ==
     /\ net = "up" /\ ~needUser /\ gateway = "ok"
     /\ LET run   == Min(filterRun + 1, FilterResends + 1)
            limit == IF Bug = "filter_asks_early" THEN 0 ELSE FilterResends
+           needUserNext ==
+               /\ phase' = "need_user" /\ status' = "need_user"
+               /\ inflight' = FALSE /\ flowing' = FALSE
+               /\ savedInflight' = FALSE
+               /\ askedSignIn' = FALSE /\ polling' = FALSE
+               /\ notSent' = FALSE
+               /\ UNCHANGED <<attempt, lastSendWaited>>
+           switchNext ==
+               /\ SendNow(TRUE)
+               /\ fbState' = "switched"
+               /\ fbSwitches' = Min(fbSwitches + 1, MaxFallbacks + 1)
+               /\ chosenChanged' = (chosenChanged \/ Bug = "fallback_mutates_choice")
+               /\ toolRuns' = IF Bug = "fallback_replays_tool" THEN 2 ELSE toolRuns
        IN /\ filterRun' = IF PickAnswers THEN 0 ELSE run
           /\ sameFail' = 0
           \* A model picked during a sign-in resend answers its block.
@@ -462,35 +479,32 @@ Blocked ==
              ELSE IF fbState = "off"
                 THEN /\ IF run <= limit \/ Bug = "filter_unbounded"
                            THEN SendNow(TRUE)
-                           ELSE /\ phase' = "need_user" /\ status' = "need_user"
-                                /\ inflight' = FALSE /\ flowing' = FALSE
-                                /\ savedInflight' = FALSE
-                                /\ askedSignIn' = FALSE /\ polling' = FALSE
-                                /\ notSent' = FALSE
-                                /\ UNCHANGED <<attempt, lastSendWaited>>
+                           ELSE needUserNext
                      /\ UNCHANGED fallbackVars
              ELSE IF fbState = "armed"
                 THEN IF run <= RefusalResends
+                        THEN IF Bug = "fallback_skips_chosen_retry"
+                                THEN switchNext
+                                ELSE /\ SendNow(TRUE)
+                                     /\ UNCHANGED fallbackVars
+                        \* Early exhaust models starting at the end of the chain or no later model available.
+                        ELSE \/ switchNext
+                             \/ (needUserNext /\ UNCHANGED fallbackVars)
+             ELSE IF fbSwitches < MaxFallbacks
+                THEN IF Bug = "fallback_retries_next"
                         THEN /\ SendNow(TRUE)
                              /\ UNCHANGED fallbackVars
-                        ELSE /\ SendNow(TRUE)
-                             /\ fbState' = "switched"
-                             /\ fbSwitches' = Min(fbSwitches + 1, 2)
-                             /\ chosenChanged' = (Bug = "fallback_mutates_choice")
-                             /\ toolRuns' = IF Bug = "fallback_replays_tool" THEN 2 ELSE 0
+                        \* Early exhaust models remaining models unavailable or starting later in the chain.
+                        ELSE \/ switchNext
+                             \/ (needUserNext /\ UNCHANGED fallbackVars)
              ELSE IF Bug = "fallback_twice"
                 THEN /\ SendNow(TRUE)
-                     /\ fbSwitches' = Min(fbSwitches + 1, 2)
+                     /\ fbSwitches' = Min(fbSwitches + 1, MaxFallbacks + 1)
                      /\ UNCHANGED <<fbState, chosenChanged, toolRuns>>
              ELSE IF Bug = "fallback_no_end"
                 THEN /\ SendNow(TRUE)
                      /\ UNCHANGED fallbackVars
-             ELSE /\ phase' = "need_user" /\ status' = "need_user"
-                  /\ inflight' = FALSE /\ flowing' = FALSE
-                  /\ savedInflight' = FALSE
-                  /\ askedSignIn' = FALSE /\ polling' = FALSE
-                  /\ notSent' = FALSE
-                  /\ UNCHANGED <<attempt, lastSendWaited>>
+             ELSE /\ needUserNext
                   /\ UNCHANGED fallbackVars
     /\ UNCHANGED <<savedClean, hostCrashes, deaths, cleanExit, net, gateway,
                    needUser, faults, alive, cancelled, unattended, blocked>>
@@ -723,9 +737,11 @@ FilterClears ==
     /\ PickKept
 
 \* The content filter starts refusing an eligible request while its one-turn
-\* fallback model is available. Distinct from RefusalFault below, which models
+\* fallback chain may apply. Distinct from RefusalFault below, which models
 \* HTTP 400 effort-update refusals.
 FallbackFault ==
+    \* Only while alive and active: Relaunch/Continue clears fbState, and Terminal cannot run Blocked.
+    /\ alive /\ phase \in Active
     /\ ~blocked /\ fbState = "off" /\ faults < MaxFaults
     /\ blocked' = TRUE /\ fbState' = "armed" /\ faults' = faults + 1
     /\ UNCHANGED <<phase, status, inflight, flowing, attempt, sameFail,
@@ -1256,8 +1272,8 @@ NotSentResendsOnRelaunch ==
     [][(Relaunch /\ phase = "need_user" /\ notSent /\ phase' # "done_crash_loop")
          => (phase' = "working" /\ inflight')]_vars
 
-\* At most one refusal-fallback switch occurs in a turn (within one process).
-FallbackOnce == fbSwitches <= 1
+\* At most MaxFallbacks refusal-fallback switches occur in a turn (within one process).
+FallbackOnce == fbSwitches <= MaxFallbacks
 
 \* Switching for a refusal never changes the user's chosen model.
 FallbackKeepsChoice == ~chosenChanged
@@ -1265,17 +1281,26 @@ FallbackKeepsChoice == ~chosenChanged
 \* Switching for a refusal never executes a tool twice.
 FallbackNoDoubleTool == toolRuns <= 1
 
-\* An eligible refusal resends at most RefusalResends times before switching once.
+\* An eligible refusal resends at most RefusalResends times on the chosen model
+\* before switching once or asking the user if no later model is available.
 FallbackBounded ==
     [][(Blocked /\ ~PickAnswers /\ fbState = "armed") =>
          IF filterRun < RefusalResends
             THEN inflight' /\ filterRun' = filterRun + 1 /\ fbState' = "armed"
-            ELSE inflight' /\ fbState' = "switched"]_vars
+            ELSE (inflight' /\ fbState' = "switched" /\ fbSwitches' = 1)
+                 \/ (phase' = "need_user" /\ ~inflight' /\ fbState' = "armed")]_vars
 
-\* Once switched to the fallback model, a further refusal needs the user
+\* Each fallback model gets a single try: a refusal either advances to the next
+\* fallback or needs the user when no remaining model is available.
+FallbackSingleTry ==
+    [][(Blocked /\ ~PickAnswers /\ fbState = "switched" /\ fbSwitches < MaxFallbacks) =>
+         (inflight' /\ fbState' = "switched" /\ fbSwitches' = fbSwitches + 1)
+         \/ (phase' = "need_user" /\ ~inflight' /\ fbState' = "switched" /\ fbSwitches' = fbSwitches)]_vars
+
+\* Once MaxFallbacks switches have been spent, a further refusal needs the user
 \* (and an unattended host ends via HostEnds).
 FallbackEnds ==
-    [][(Blocked /\ ~PickAnswers /\ fbState = "switched") =>
+    [][(Blocked /\ ~PickAnswers /\ fbState = "switched" /\ fbSwitches >= MaxFallbacks) =>
          phase' = "need_user" /\ ~inflight']_vars
 
 =============================================================================
