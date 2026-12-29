@@ -336,6 +336,8 @@ pub const Context = struct {
     }
 };
 
+const Containment = struct { root: []const u8, dir: std.Io.Dir };
+
 const Loader = struct {
     arena: Allocator,
     context: *const Context,
@@ -347,7 +349,7 @@ const Loader = struct {
     bytes_parsed: usize = 0,
     stopped: bool = false,
 
-    fn readFile(self: *Loader, path: []const u8, scope: Scope, depth: usize) Allocator.Error!void {
+    fn readFile(self: *Loader, path: []const u8, scope: Scope, depth: usize, bound: anytype) Allocator.Error!void {
         if (self.stopped) return;
         if (self.files_seen == max_config_files) return self.stop(path, "include_limit");
         self.files_seen += 1;
@@ -361,6 +363,8 @@ const Loader = struct {
         try self.paths.append(self.arena, .{ .path = path, .follow_symlinks = follow });
         const outcome = if (follow)
             try bounded_read.readUserAbsolute(self.arena, path, max_config_file_bytes)
+        else if (@TypeOf(bound) != void)
+            try bounded_read.readContained(self.arena, bound.root, bound.dir, path, max_config_file_bytes)
         else
             try bounded_read.readAbsolute(self.arena, path, max_config_file_bytes);
         const content = switch (outcome) {
@@ -395,7 +399,7 @@ const Loader = struct {
                 try self.markUnavailable(path, "include_unresolved");
                 continue;
             };
-            try self.readFile(target, scope, depth + 1);
+            try self.readFile(target, scope, depth + 1, bound);
         }
     }
 
@@ -490,21 +494,38 @@ const Loader = struct {
 /// Loads system, user and repository config in git's precedence order, in
 /// `values` mode. Memory belongs to `arena`.
 pub fn loadAll(arena: Allocator, context: *const Context) Allocator.Error!Loaded {
+    return loadAllWith(arena, context, {});
+}
+
+/// Like `loadAll`, confining repository-scoped config files and their includes
+/// to `dir` (`root`) without following symlinks.
+pub fn loadAllContained(
+    arena: Allocator,
+    context: *const Context,
+    root: []const u8,
+    dir: std.Io.Dir,
+) Allocator.Error!Loaded {
+    return loadAllWith(arena, context, Containment{ .root = root, .dir = dir });
+}
+
+fn loadAllWith(arena: Allocator, context: *const Context, bound: anytype) Allocator.Error!Loaded {
     var loader: Loader = .{ .arena = arena, .context = context, .mode = .values };
-    if (!context.no_system) try loader.readFile(context.system_path, .system, 0);
+    if (!context.no_system) try loader.readFile(context.system_path, .system, 0, {});
     if (context.global_override) |path| {
-        if (path.len > 0) try loader.readFile(path, .global, 0);
+        if (path.len > 0) try loader.readFile(path, .global, 0, {});
     } else {
         if (context.xdg_config_home) |xdg| {
-            try loader.readFile(try std.Io.Dir.path.join(arena, &.{ xdg, "git", "config" }), .global, 0);
+            try loader.readFile(try std.Io.Dir.path.join(arena, &.{ xdg, "git", "config" }), .global, 0, {});
         } else if (context.home) |home| {
-            try loader.readFile(try std.Io.Dir.path.join(arena, &.{ home, ".config", "git", "config" }), .global, 0);
+            const cfg = try std.Io.Dir.path.join(arena, &.{ home, ".config", "git", "config" });
+            try loader.readFile(cfg, .global, 0, {});
         }
-        if (context.home) |home| try loader.readFile(try std.Io.Dir.path.join(arena, &.{ home, ".gitconfig" }), .global, 0);
+        if (context.home) |home|
+            try loader.readFile(try std.Io.Dir.path.join(arena, &.{ home, ".gitconfig" }), .global, 0, {});
     }
     if (context.layout) |layout| {
         const local_start = loader.entries.items.len;
-        try loader.readFile(try std.Io.Dir.path.join(arena, &.{ layout.common_dir, "config" }), .local, 0);
+        try loader.readFile(try std.Io.Dir.path.join(arena, &.{ layout.common_dir, "config" }), .local, 0, bound);
         var worktree_config = false;
         for (loader.entries.items[local_start..]) |loaded| {
             const entry = loaded.entry;
@@ -512,7 +533,10 @@ pub fn loadAll(arena: Allocator, context: *const Context) Allocator.Error!Loaded
                 worktree_config = parseBool(entry.value) orelse false;
             }
         }
-        if (worktree_config) try loader.readFile(try std.Io.Dir.path.join(arena, &.{ layout.git_dir, "config.worktree" }), .worktree, 0);
+        if (worktree_config) {
+            const cfg = try std.Io.Dir.path.join(arena, &.{ layout.git_dir, "config.worktree" });
+            try loader.readFile(cfg, .worktree, 0, bound);
+        }
     }
     return loader.result();
 }
@@ -523,8 +547,8 @@ pub fn loadAll(arena: Allocator, context: *const Context) Allocator.Error!Loaded
 pub fn loadRepositoryEveryInclude(arena: Allocator, context: *const Context) Allocator.Error!Loaded {
     var loader: Loader = .{ .arena = arena, .context = context, .mode = .every_include };
     if (context.layout) |layout| {
-        try loader.readFile(try std.Io.Dir.path.join(arena, &.{ layout.common_dir, "config" }), .local, 0);
-        try loader.readFile(try std.Io.Dir.path.join(arena, &.{ layout.git_dir, "config.worktree" }), .worktree, 0);
+        try loader.readFile(try std.Io.Dir.path.join(arena, &.{ layout.common_dir, "config" }), .local, 0, {});
+        try loader.readFile(try std.Io.Dir.path.join(arena, &.{ layout.git_dir, "config.worktree" }), .worktree, 0, {});
     }
     return loader.result();
 }
@@ -551,8 +575,9 @@ const ObjectFormat = enum { sha1, sha256 };
 pub const IgnoreSettings = struct {
     /// Absolute path of the excludes file to read, or null for none.
     excludes_file: ?[]const u8,
-    /// Whether system or user config named the excludes file, or it is git's
-    /// default location, so it is the user's own and a symlink is followed.
+    /// Whether system or user config named the excludes file (not a relative
+    /// path joined to the worktree root), or it is git's default location, so
+    /// it is the user's own and a symlink is followed.
     excludes_file_follows_symlinks: bool,
     ignore_case: bool,
     object_format: ObjectFormat,
@@ -599,6 +624,7 @@ pub fn ignoreSettings(arena: Allocator, loaded: Loaded, context: *const Context)
         }
         if (std.Io.Dir.path.isAbsolute(raw)) break :blk raw;
         // git resolves a relative path from the worktree root, its cwd.
+        excludes_file_follows_symlinks = false;
         const layout = context.layout orelse break :blk null;
         break :blk try std.Io.Dir.path.join(arena, &.{ layout.worktree_root, raw });
     } else if (context.xdg_config_home) |xdg|
@@ -773,7 +799,7 @@ test "config includeIf evaluates gitdir, gitdir/i and onbranch, and never hascon
     try std.testing.expectEqualStrings(try std.Io.Dir.path.join(arena, &.{ root, "home/.config/git/ignore" }), none.excludes_file.?);
 }
 
-test "config gitdir patterns relative to the including file" {
+test "config gitdir patterns relative to the including file and relative excludesfile" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -785,6 +811,16 @@ test "config gitdir patterns relative to the including file" {
     const settings = try ignoreSettings(arena, try loadAll(arena, &repo.context), &repo.context);
     const expected = try std.Io.Dir.path.join(arena, &.{ repo.context.layout.?.worktree_root, "relative/ignore" });
     try std.testing.expectEqualStrings(expected, settings.excludes_file.?);
+    try std.testing.expect(!settings.excludes_file_follows_symlinks);
+    try writeTestFile(tmp.dir, "sys.cfg", "[core]\nexcludesfile = relative/sys\n");
+    var sys_ctx = repo.context;
+    sys_ctx.no_system = false;
+    sys_ctx.system_path = try std.Io.Dir.path.join(arena, &.{ repo.root, "sys.cfg" });
+    sys_ctx.global_override = "/dev/null";
+    const sys = try ignoreSettings(arena, try loadAll(arena, &sys_ctx), &sys_ctx);
+    const expected_sys = try std.Io.Dir.path.join(arena, &.{ repo.context.layout.?.worktree_root, "relative/sys" });
+    try std.testing.expectEqualStrings(expected_sys, sys.excludes_file.?);
+    try std.testing.expect(!sys.excludes_file_follows_symlinks);
 }
 
 test "user config links are followed and repository config links are not" {

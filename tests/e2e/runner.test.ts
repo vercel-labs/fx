@@ -35,7 +35,7 @@ import {
   startRemoteSetupFixture,
   writeCliLoginAndTeam,
 } from "./remote-setup-fixture";
-import { bunSpawnFxSync, spawnFx } from "./fx-spawn";
+import { bunSpawnFx, bunSpawnFxSync, spawnFx } from "./fx-spawn";
 import { waitForFileState } from "./fixtures/shared-helpers";
 
 // The `runner` field of `shell`. With the sandbox policy on, the shell schema
@@ -4981,3 +4981,136 @@ describe("shell rows and group headers name non-local runners (D8)", () => {
   );
 });
 
+describe("remote runner ignoreFiles containment", () => {
+  type Case = {
+    id: string; ex?: string; files?: [string, string][]; links?: [string, string][];
+    rmInfo?: boolean; bare?: boolean; sub?: string; cut: boolean; want?: string;
+  };
+  const cutNote = "fx: the file list was cut short, so nothing was deleted in the sandbox";
+  const tokenSha = createHash("sha256").update(fakeLoginToken).digest("hex");
+  const seen = new Map<string, { reqs: string[]; body?: Uint8Array }>();
+  let srv: ReturnType<typeof Bun.serve> | undefined;
+  let root: string | undefined;
+  const tarRead = (gz: Uint8Array) => {
+    const buf = Bun.gunzipSync(new Uint8Array(gz));
+    const dec = new TextDecoder();
+    const entries = new Map<string, string>();
+    const f = (o: number, l: number) => dec.decode(buf.subarray(o, o + l)).replace(/\0.*$/s, "");
+    for (let o = 0; o + 512 <= buf.length && !buf.subarray(o, o + 512).every((b) => b === 0); ) {
+      const t = String.fromCharCode(buf[o + 156]!);
+      if ("LKxg".includes(t)) throw new Error(`unsupported tar type ${t}`);
+      const sz = parseInt(f(o + 124, 12).trim() || "0", 8);
+      const pre = f(o + 345, 155);
+      entries.set(pre ? `${pre}/${f(o, 100)}` : f(o, 100), dec.decode(buf.subarray(o + 512, o + 512 + sz)));
+      o += 512 + Math.ceil(sz / 512) * 512;
+    }
+    return { raw: dec.decode(buf), entries };
+  };
+  const mkGit = (dir: string) => {
+    for (const s of ["objects", "refs", "info"]) mkdirSync(join(dir, s), { recursive: true });
+    writeFileSync(join(dir, "HEAD"), "ref: refs/heads/main\n");
+  };
+  beforeAll(() => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-ignore-e2e-")));
+    for (const d of ["out", "home", "oi", "p/c", "state"]) mkdirSync(join(root, d), { recursive: true });
+    for (const g of ["ext", "p/.git"]) mkGit(join(root, g));
+    for (const f of ["out/s", "home/s", "oi/exclude", "ext/info/exclude", "p/.git/info/exclude"]) {
+      writeFileSync(join(root, f), "SENTINEL_OUT\n");
+    }
+    srv = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      async fetch(req) {
+        const m = new URL(req.url).pathname.match(/^\/v2\/sandboxes\/sessions\/([^/]+)\/(fs\/write|cmd)$/);
+        if (!m) return new Response("not found", { status: 404 });
+        const rec = seen.get(m[1]!) ?? { reqs: [] };
+        rec.reqs.push(m[2]!);
+        seen.set(m[1]!, rec);
+        if (m[2] !== "fs/write") return new Response('{"error":{"message":"stop"}}', { status: 403 });
+        rec.body = new Uint8Array(await req.arrayBuffer());
+        return Response.json({});
+      },
+    });
+  });
+  afterAll(() => {
+    srv?.stop(true);
+    if (root) rmSync(root, { recursive: true, force: true });
+  });
+  async function runCase(c: Case) {
+    const r = root!;
+    const dir = join(r, c.sub ?? `r_${c.id}`);
+    const key = createHash("sha256").update(c.id).digest("hex").slice(0, 16);
+    const state = join(r, "state", key);
+    for (const d of [dir, state]) mkdirSync(d, { recursive: true });
+    chmodSync(state, 0o700);
+    if (!c.bare && !c.sub) mkGit(join(dir, ".git"));
+    if (c.rmInfo) rmSync(join(dir, ".git/info"), { recursive: true });
+    if (c.ex !== undefined) {
+      writeFileSync(join(dir, ".git/config"), `[core]\nexcludesfile = ${c.ex.replaceAll("@O", `${r}/out`)}\n`);
+    }
+    for (const [rel, data] of c.files ?? []) writeFileSync(join(dir, rel), data);
+    for (const [to, rel] of c.links ?? []) symlinkSync(to, join(dir, rel));
+    writeFileSync(join(dir, "marker.txt"), "MARKER_OK");
+    const sb = { name: `fx-${key}`, session_id: `s_${c.id}`, expires_at_ms: 9e12, vcpus: 4, vcpus_requested: null };
+    writeFileSync(join(state, "sandbox.json"), JSON.stringify(sb), { mode: 0o600 });
+    const args = [
+      "__fx_runner__", "run", "--contract", "1", "--mode", "remote", "--root", dir, "--cwd", dir,
+      "--state", state, "--team", fakeTeam.id, "--project", fakeTeam.projects[0]!.id, "--token-sha256", tokenSha,
+      "--team-slug", fakeTeam.slug, "--project-name", fakeTeam.projects[0]!.name, "--user-id", "u",
+      "--grace-ms", "1000", "--", "true",
+    ];
+    const env = {
+      PATH: "/usr/bin:/bin", HOME: `${r}/home`, VERCEL_TOKEN: fakeLoginToken,
+      FX_TEST_VERCEL_API_URL: `http://127.0.0.1:${srv!.port}`, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
+    };
+    const proc = bunSpawnFx(args, { cwd: dir, env, stdin: "ignore", stdout: "ignore", stderr: "pipe" });
+    let code: number;
+    let stderr: string;
+    try {
+      [code, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
+    } finally {
+      proc.kill();
+    }
+    const rec = seen.get(sb.session_id);
+    if (!rec?.body) throw new Error(`missing fs/write (code=${code}): ${stderr}`);
+    const tar = tarRead(rec.body);
+    expect({
+      code, reqs: rec.reqs, m: tar.entries.get("marker.txt"), ex: tar.entries.get(".git/info/exclude"),
+      leak: tar.raw.includes("SENTINEL_OUT"), cut: stderr.includes(cutNote),
+    }).toEqual({ code: 125, reqs: ["fs/write", "cmd"], m: "MARKER_OK", ex: c.want, leak: false, cut: c.cut });
+  }
+  test("table blocks uncontained ignore sources and keeps valid in-repo rules", async () => {
+    const rows: Case[] = [
+      { id: "dotdot", ex: "../out/s", cut: true },
+      { id: "abs", ex: "@O/s", cut: true },
+      { id: "tilde", ex: "~/s", cut: true },
+      { id: "ldir", ex: "ld/s", links: [["../out", "ld"]], cut: true },
+      { id: "info_dir", rmInfo: true, links: [["../../oi", ".git/info"]], cut: true },
+      { id: "link_git", bare: true, links: [["../ext", ".git"]], cut: true },
+      { id: "gitdir_out", bare: true, files: [[".git", "gitdir: ../ext\n"]], cut: true },
+      { id: "parent", sub: "p/c", cut: false },
+      { id: "valid", ex: "./my.ignore", files: [[".git/info/exclude", "INF\n"], ["my.ignore", "IGN\n"]],
+        cut: false, want: "IGN\nINF\n" },
+    ];
+    for (const c of rows) await runCase(c);
+  }, TIMEOUT);
+  test("fixed-seed randomized excludesFile paths never leak outside sentinel", async () => {
+    let seed = 0x243f6a88;
+    const pick = <T,>(a: T[]) => a[(seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) % a.length]!;
+    const toks = ["", ".", "./", "..", "../out/s", "ok", "lf", "ld", "/", "~/", "@O/"];
+    for (let i = 0; i < 16; i += 1) {
+      let pat = "";
+      for (let k = 0; k < pick([1, 2, 3]); k += 1) pat += pick(toks);
+      const val = pat.replaceAll("@O", `${root!}/out`);
+      const segs = val.split("/");
+      const real = segs.filter((s) => s && s !== ".");
+      const norm = real.join("/");
+      const bad = val !== "" && (val.startsWith("/") || val.startsWith("~/") || val.endsWith("/") ||
+        segs.includes("") || segs.at(-1) === "." || segs.includes("..") ||
+        real[0] === "lf" || real[0] === "ld" || norm === "" || norm.startsWith("ok/"));
+      await runCase({
+        id: `f${i}`, ex: pat, files: [["ok", "OK\n"]], links: [["../out/s", "lf"], ["../out", "ld"]],
+        cut: bad, want: !bad && norm === "ok" ? "OK\n" : undefined,
+      });
+    }
+  }, TIMEOUT);
+});
