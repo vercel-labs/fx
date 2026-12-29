@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 const host_target = @import("../../core/hosts/target.zig");
 const experiment_build = @import("../../core/config/experiment_build.zig");
 const has_runner = experiment_build.included and !host_target.is_wasm;
+const has_run_in_background = experiment_build.native and !host_target.is_wasm;
 const fx_version = @import("../../version.zig").version;
 const command_admission = @import("../../core/permissions/command_admission.zig");
 const command_contract = @import("../../core/execution/command_contract.zig");
@@ -1086,6 +1087,14 @@ pub fn call(
             if (!input.tty and input.yield_time_ms > 0 and input.yield_time_ms < managed_contract.min_captured_run_yield_time_ms) {
                 debug_trace.logf("shell", "shell run yield floored requested_ms={d} effective_ms={d} trailing={}", .{ input.yield_time_ms, run_input.yield_time_ms, ctx.has_trailing_ready_call });
             }
+            if (comptime has_run_in_background) debug_trace.eventf("shell", "run_dispatch", .{}, "v=1 tty={} bg={} requested_ms={d} effective_ms={d} deferred={} call_id={s}", .{
+                input.tty,
+                false,
+                input.yield_time_ms,
+                run_input.yield_time_ms,
+                !run_input.tty and ctx.defer_wait and run_input.yield_time_ms > 0 and ctx.pending_call_sink != null,
+                ctx.tool_call_id[0..@min(ctx.tool_call_id.len, 64)],
+            });
             break :blk callRun(ctx, run_input, owned.runner);
         },
         .interact => callInteract(ctx, input),
