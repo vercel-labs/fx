@@ -2385,6 +2385,94 @@ test "bg_compaction: E13 non-latching flush save errors surface T-B text and tra
     }
 }
 
+test "bg_compaction: E13 2-call flush save error marks only last call failed and earlier cancelled" {
+    try requireAsyncCompaction();
+    const alloc = std.testing.allocator;
+    compactor.resetTraceForTest();
+    defer compactor.resetTraceForTest();
+    compactor.openTraceChat(1);
+    defer compactor.closeTraceChat(1);
+
+    const payload_bytes: usize = 32_000;
+    var trace = try TraceSession.init(alloc, false);
+    defer trace.deinit();
+    var history = try OwnedHistory.initCompactable(alloc, payload_bytes);
+    defer history.deinit();
+    var spy_blobs = SpyBlobs.init(alloc, trace.clock.base_io);
+    defer spy_blobs.deinit();
+    var cap = try spy_blobs.capability(alloc);
+    defer cap.deinit();
+
+    var gateway = FakeGateway.init(alloc, &.{ .{ .content = "t1" }, .{ .content = "t2" } });
+    defer gateway.deinit();
+    // Call 1 writes only a Facts entry (no Turn 1 heading) so compactor runs a follow-up call; both complete.
+    gateway.compaction_completions = &.{
+        .{ .content = "Facts:\nF1 (T1): read baseline fixture file.\n", .generation_id = "gen-bg-1" },
+        .{ .content = valid_summary, .generation_id = "gen-bg-2" },
+    };
+    var gate = CompactionGate.init(trace.clock.base_io, false);
+    gate.attach(&gateway);
+
+    const overrides = makeSoftCaps(payload_bytes);
+    var spy = SpyDeps.init(alloc);
+    defer spy.deinit();
+    spy.hooks.available_capability_overrides = &overrides;
+
+    var fixture = PromptFixture{ .workspace_root = trace.root };
+    var config = fixture.config();
+    config.session_child_capability = &cap;
+    config.trace_chat = 1;
+    config.gateway_retry_count = 1;
+
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(alloc);
+    try agent.restoreHistory(alloc, history.turns.items);
+
+    var job = fixture.job();
+    job.model = @constCast(default_model);
+    job.history = history.turns.items;
+    job.agent_settings.max_tool_result_bytes = 256 * 1024;
+    try runTurn(alloc, &agent, &gateway, &spy, config, job);
+    try std.testing.expectEqual(@as(usize, 0), gate.main_thread_calls.load(.seq_cst));
+    try std.testing.expect(TraceClockIo.waitFor(.bg_done, 1, wait_limit_ms));
+    try std.testing.expectEqual(@as(usize, 2), gatewayCompactionCount(&gateway));
+
+    spy_blobs.setError(error.AccessDenied);
+    _ = try history.syncFromHooks(&spy.hooks, 0);
+    job.history = history.turns.items;
+    try runTurn(alloc, &agent, &gateway, &spy, config, job);
+
+    var comp_calls: [4]types.ModelCallRecord = undefined;
+    var comp_len: usize = 0;
+    for (spy.hooks.model_calls.items) |call| {
+        if (call.purpose != .compaction) continue;
+        try std.testing.expect(comp_len < comp_calls.len);
+        comp_calls[comp_len] = call;
+        comp_len += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), comp_len);
+
+    // Earlier call is cancelled with finish preserved ("not used (compaction)"), no failure text.
+    try std.testing.expectEqual(types.ModelCallOutcome.cancelled, comp_calls[0].outcome);
+    try std.testing.expectEqual(@as(?[]const u8, null), comp_calls[0].failure);
+    try std.testing.expectEqualStrings("stop", comp_calls[0].finish.?);
+    try std.testing.expectEqualStrings("gen-bg-1", comp_calls[0].generation_id.?);
+    const earlier_row = try formatModelCallText(alloc, comp_calls[0]);
+    defer alloc.free(earlier_row);
+    try std.testing.expect(std.mem.find(u8, earlier_row, " · not used (compaction)") != null);
+    try std.testing.expect(std.mem.find(u8, earlier_row, "gen-bg-1") != null);
+
+    // Only the last call is marked failed with the concrete save error cause and cleared finish.
+    try std.testing.expectEqual(types.ModelCallOutcome.failed, comp_calls[1].outcome);
+    try std.testing.expectEqual(@as(?[]const u8, null), comp_calls[1].finish);
+    try std.testing.expectEqualStrings("compaction not saved: permission denied", comp_calls[1].failure.?);
+    try std.testing.expectEqualStrings("gen-bg-2", comp_calls[1].generation_id.?);
+    const last_row = try formatModelCallText(alloc, comp_calls[1]);
+    defer alloc.free(last_row);
+    try std.testing.expect(std.mem.find(u8, last_row, "compaction not saved: permission denied") != null);
+    try std.testing.expect(std.mem.find(u8, last_row, "(compaction)") != null);
+}
+
 test "bg_compaction: E13 SessionPersistenceUncertain stops loudly and latches session (RULES H1)" {
     try requireAsyncCompaction();
     const alloc = std.testing.allocator;

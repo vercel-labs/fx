@@ -90,13 +90,17 @@ pub const Job = if (enabled) struct {
         return model_call_record.ofError(lbl, c.model, .compaction, self.started_ms, now_ms, true, error.Cancelled);
     }
     pub noinline fn rewriteCompleted(self: *Job, outcome: types.ModelCallOutcome, fail: ?[]const u8, clr: bool) void {
+        var cur = outcome;
         var i = self.calls.items.len;
         while (i > 0) : (i -= 1) {
             const rec = &self.calls.items[i - 1];
             if (rec.purpose != .compaction or rec.outcome != .completed) continue;
-            rec.outcome = outcome;
-            if (clr) rec.finish = null;
-            if (fail) |t| rec.failure = dupeU8(self.arena_state.allocator(), t) catch t;
+            rec.outcome = cur;
+            if (cur == outcome) {
+                if (clr) rec.finish = null;
+                if (fail) |t| rec.failure = dupeU8(self.arena_state.allocator(), t) catch t;
+            } else rec.failure = null;
+            if (cur == .failed) cur = .cancelled;
         }
     }
     pub fn flushStaged(self: *const Job, dest: compactor.Store, alloc: Allocator) compactor.Store.Error!void {
