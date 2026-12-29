@@ -5662,16 +5662,16 @@ test "shell interaction wait bounds empty observations without delaying writes" 
         .{ .backend = .tty, .has_input = false, .requested_ms = 30_000, .expected_ms = 30_000 },
         .{ .backend = .tty, .has_input = false, .requested_ms = 45_000, .expected_ms = 45_000 },
         .{ .backend = .tty, .has_input = false, .requested_ms = 60_000, .expected_ms = 60_000 },
-        .{ .backend = .tty, .has_input = false, .requested_ms = 300_000, .expected_ms = 300_000 },
-        .{ .backend = .tty, .has_input = false, .requested_ms = 999_999, .expected_ms = 300_000 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 300_000, .expected_ms = 120_000 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 999_999, .expected_ms = 120_000 },
         .{ .backend = .captured, .has_input = false, .requested_ms = 0, .expected_ms = 30_000 },
         .{ .backend = .captured, .has_input = false, .requested_ms = 200, .expected_ms = 30_000 },
         .{ .backend = .captured, .has_input = false, .requested_ms = 5_000, .expected_ms = 30_000 },
         .{ .backend = .captured, .has_input = false, .requested_ms = 29_999, .expected_ms = 30_000 },
         .{ .backend = .captured, .has_input = false, .requested_ms = 30_000, .expected_ms = 30_000 },
         .{ .backend = .captured, .has_input = false, .requested_ms = 60_000, .expected_ms = 60_000 },
-        .{ .backend = .captured, .has_input = false, .requested_ms = 300_000, .expected_ms = 300_000 },
-        .{ .backend = .captured, .has_input = false, .requested_ms = 999_999, .expected_ms = 300_000 },
+        .{ .backend = .captured, .has_input = false, .requested_ms = 300_000, .expected_ms = 120_000 },
+        .{ .backend = .captured, .has_input = false, .requested_ms = 999_999, .expected_ms = 120_000 },
         .{ .backend = .tty, .has_input = true, .requested_ms = 0, .expected_ms = 0 },
         .{ .backend = .tty, .has_input = true, .requested_ms = 200, .expected_ms = 200 },
         .{ .backend = .tty, .has_input = true, .requested_ms = 1_000, .expected_ms = 1_000 },
@@ -5717,8 +5717,10 @@ test "shell caps a wait over the action limit instead of refusing the call" {
     const ctx = tool_dispatch.DispatchContext{ .allocator = alloc };
     const cases = [_]struct { args: []const u8, expected_ms: u32 }{
         .{ .args = "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":120000}", .expected_ms = 120_000 },
+        .{ .args = "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"yield_time_ms\":120001}", .expected_ms = 120_000 },
         .{ .args = "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":300001}", .expected_ms = managed_contract.max_wait_ceiling_ms },
         .{ .args = "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":1000}", .expected_ms = 1_000 },
+        .{ .args = "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"yield_time_ms\":120001}", .expected_ms = 120_000 },
         .{ .args = "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"yield_time_ms\":300001}", .expected_ms = managed_contract.max_wait_ceiling_ms },
         .{ .args = "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"yield_time_ms\":45000}", .expected_ms = 45_000 },
     };
@@ -5790,6 +5792,107 @@ test "runInputFor applies the 10 s floor only to solo waiting captured runs" {
             try std.testing.expect(withoutSteeringYield(ctx, out.yield_time_ms).tool_yield_flag == &flag);
         }
     }
+}
+
+test "shell wait cap bounds run and interact at 120000 ms with quiet crossing" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqual(@as(u32, 30_000), defaultYieldTime(.run));
+    try std.testing.expectEqual(@as(u32, 120_000), boundedYieldTime(.run, 120_000));
+    try std.testing.expectEqual(@as(u32, 30_000), boundedYieldTime(.run, 30_000));
+    try std.testing.expectEqual(@as(u32, 0), boundedYieldTime(.run, 0));
+    try std.testing.expectEqual(@as(u32, 30_000), effective_interact_yield_time(.tty, true, 120_000));
+    const limit = quiet_notice.limitFromValue(null);
+    const t0: i64 = 1_000;
+    const before = quiet_notice.poll(quiet_notice.beginWait(t0, t0, 120_000, limit), t0 + 119_999, t0, limit);
+    try std.testing.expect(limit == 120_000 and before.end == null and !before.crossed and before.wait.armed);
+    const at_cap = quiet_notice.poll(before.wait, t0 + 120_000, t0, limit);
+    try std.testing.expect(at_cap.end == .ceiling and at_cap.crossed);
+    const times = quiet_notice.timesFor(true, t0 + 120_000, t0, t0, limit).?;
+    try std.testing.expect(times.running_ms == 120_000 and times.quiet_ms == 120_000 and times.notice);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ dir, "wait-cap.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "shell,managed-execution,core");
+    var memory: ?types.ToolResultMemory = null;
+    try publishQuietCrossing(.{ .allocator = alloc, .tool_result_memory_sink = &memory }, .{ .execution_id = @constCast("shell-cap"), .command = @constCast("true"), .cwd = @constCast("/tmp"), .retained = true, .state = .running, .output_delta = @constCast(""), .output_truncated = false, .running_ms = times.running_ms, .quiet_ms = times.quiet_ms, .quiet_notice = times.notice, .quiet_crossed = at_cap.crossed });
+    defer if (memory) |m| types.freeToolResultMemory(alloc, m);
+    var runtime = managed_execution.Runtime.init(alloc);
+    defer runtime.deinit();
+    var cancel = std.atomic.Value(bool).init(true);
+    const auth: command_admission.CommandExecutionAuthority = .{ .shell_allowed = .{ .fingerprint = .init(.{ .command = "true", .resolved_cwd = "/tmp", .target_os = builtin.target.os.tag, .environment = .legacy }), .source = .yolo } };
+    const over: managed_execution.StartCapturedInput = .{ .execution_id = "cap-over", .command = "true", .cwd = "/tmp", .environment = .legacy, .authority = auth, .max_output_bytes = 4096, .timeout_ms = 600_000, .command_artifact_dir = null, .yield_time_ms = 120_001, .cancel_flag = &cancel };
+    const start_res = runtime.startCaptured(alloc, over);
+    const wait_res = runtime.waitOrYield(alloc, "cap-over", 120_001, null, null, false);
+    const trace = try readTraceForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    _ = try traceLineWith(trace, "[shell] event=quiet_crossing", "quiet_ms=120000");
+    try std.testing.expect(std.mem.find(u8, trace, "yielded for steering") == null and std.mem.find(u8, trace, "source=timeout") == null and std.mem.find(u8, trace, "quiet_crossing_dropped") == null);
+    try std.testing.expectEqual(@as(u64, 120_000), memory.?.quiet_crossing.?.quiet_ms);
+    try std.testing.expectEqual(@as(u32, 120_000), boundedYieldTime(.run, 300_000));
+    try std.testing.expectEqual(@as(u32, 120_000), boundedYieldTime(.run, 120_001));
+    try std.testing.expectEqual(@as(u32, 120_000), boundedYieldTime(.interact, 300_000));
+    try std.testing.expectEqual(@as(u32, 120_000), effective_interact_yield_time(.captured, false, 300_000));
+    try std.testing.expectEqual(@as(u32, 120_000), effective_interact_yield_time(.tty, false, 300_000));
+    try std.testing.expectError(error.InvalidYieldTime, start_res);
+    try std.testing.expectError(error.InvalidWaitCeiling, wait_res);
+}
+
+test "shell wait cap fuzz covers random, broken, and quiet poll laws" {
+    const alloc = std.testing.allocator;
+    var jbuf: [128]u8 = undefined;
+    for ([_]struct { raw: []const u8, exp: ?u32 }{ .{ .raw = "-1", .exp = null }, .{ .raw = "1.5", .exp = null }, .{ .raw = "1e3", .exp = null }, .{ .raw = "\"abc\"", .exp = null }, .{ .raw = "4294967296", .exp = null }, .{ .raw = "\"120001\"", .exp = null }, .{ .raw = "-0", .exp = null }, .{ .raw = "true", .exp = null }, .{ .raw = "[]", .exp = null }, .{ .raw = "{}", .exp = null }, .{ .raw = "", .exp = null }, .{ .raw = "null", .exp = 30_000 } }) |c| {
+        const raw = try std.fmt.bufPrint(&jbuf, "{{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":{s}}}", .{c.raw});
+        if (try decodeInputFor(alloc, raw, false)) |in| {
+            defer in.deinit(alloc);
+            try std.testing.expectEqual(c.exp.?, in.as(OwnedInput).value.yield_time_ms);
+        } else try std.testing.expect(c.exp == null);
+    }
+    var prng = std.Random.DefaultPrng.init(0x5eed_120c_a901_0001);
+    const rng = prng.random();
+    const edges = [_]u32{ 0, 1, 5_000, 10_000, 30_000, 119_999, 120_000, 120_001, 300_000, std.math.maxInt(u32) };
+    const limit = quiet_notice.limitFromValue(null);
+    var seen_capped, var seen_floored, var seen_passthrough, var seen_acp_capped, var seen_zero = .{ false, false, false, false, false };
+    for (0..512) |i| {
+        const action = rng.enumValue(Action);
+        const backend = rng.enumValue(managed_contract.Backend);
+        const role = rng.enumValue(terminal_contracts.TransportRole);
+        const has_input, const tty, const trailing = .{ rng.boolean(), rng.boolean(), rng.boolean() };
+        const req = if (i % 4 == 0) edges[rng.uintLessThan(usize, edges.len)] else rng.intRangeAtMost(u32, 0, 1_000_000);
+        const timeout_ms: ?u64 = if (rng.boolean()) null else rng.intRangeAtMost(u64, 1, 3_600_000);
+        const bounded = boundedYieldTime(action, req);
+        if (action == .stop) {
+            try std.testing.expectEqual(req, bounded);
+            continue;
+        }
+        try std.testing.expectEqual(@min(req, @as(u32, 120_000)), bounded);
+        const dj = try std.fmt.bufPrint(&jbuf, "{{\"action\":\"{s}\",{s},\"yield_time_ms\":{d}}}", .{ @tagName(action), if (action == .run) (if (tty) "\"command\":\"true\",\"tty\":true" else "\"command\":\"true\"") else "\"session_id\":\"s1\"", req });
+        const din = (try decodeInputFor(alloc, dj, false)) orelse return error.TestUnexpectedResult;
+        defer din.deinit(alloc);
+        try std.testing.expectEqual(bounded, din.as(OwnedInput).value.yield_time_ms);
+        seen_capped = seen_capped or (req > 120_000);
+        const step: struct { eff: u32, lo: u32, hi: u32 } = if (action == .run) blk: {
+            const out = runInputFor(.{ .allocator = std.testing.allocator, .terminal_transport_role = role, .has_trailing_ready_call = trailing }, .{ .action = .run, .command = "true", .tty = tty, .yield_time_ms = bounded, .timeout_ms = timeout_ms });
+            try std.testing.expectEqual(timeout_ms, out.timeout_ms);
+            seen_zero = seen_zero or (req == 0);
+            seen_acp_capped = seen_acp_capped or (role == .acp and bounded > 30_000);
+            break :blk .{ .eff = out.yield_time_ms, .lo = if (!tty and req > 0 and !trailing) 10_000 else 0, .hi = if (role == .acp) 30_000 else 120_000 };
+        } else .{ .eff = effective_interact_yield_time(backend, has_input, bounded), .lo = if (has_input) 0 else if (backend == .captured) 30_000 else 5_000, .hi = if (has_input) 30_000 else 120_000 };
+        try std.testing.expect(step.lo <= step.hi and step.eff == @min(@max(bounded, step.lo), step.hi));
+        const paths: u2 = @as(u2, @intFromBool(step.eff > req)) + @intFromBool(req > step.hi) + @intFromBool(step.eff == req);
+        try std.testing.expectEqual(@as(u2, 1), paths);
+        seen_floored = seen_floored or (step.eff > req);
+        seen_passthrough = seen_passthrough or (step.eff == req and req > 0);
+        const w = quiet_notice.beginWait(0, 0, step.eff, limit);
+        if (step.eff > 0) try std.testing.expect(quiet_notice.poll(w, @as(i64, step.eff) - 1, 0, limit).end == null);
+        const done = quiet_notice.poll(w, @as(i64, step.eff), 0, limit);
+        try std.testing.expect(done.end == .ceiling and done.crossed == (step.eff >= limit));
+    }
+    try std.testing.expect(seen_capped and seen_floored and seen_passthrough and seen_acp_capped and seen_zero);
 }
 
 test "shell decoder rejects removed handoff and legacy actions" {
