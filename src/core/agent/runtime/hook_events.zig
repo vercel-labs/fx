@@ -33,7 +33,7 @@ pub fn notifyAttention(
     var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena_state.deinit();
     const text = if (nonEmpty(detail)) |value|
-        std.fmt.allocPrint(arena_state.allocator(), "{s}: {s}", .{ prefix, value }) catch {
+        arena_state.allocator().print("{s}: {s}", .{ prefix, value }) catch {
             debug_trace.logf("hooks", "dropped notification hook run: out of memory", .{});
             return;
         }
@@ -56,7 +56,7 @@ fn hookToolOf(call: types.ToolCall) HookTool {
 }
 
 pub fn scopeForLifecycle(lifecycle: runtime_lifecycle.LifecycleContext) host_hooks.Scope {
-    const session_id = nonEmpty(lifecycle.scope.session_id) orelse "unsaved";
+    const session_id = nonEmpty(lifecycle.scope.session_id) orelse nonEmpty(lifecycle.unsaved_hook_session_id) orelse "unsaved";
     const main_agent = lifecycle.scope.kind != .subagent;
     const main_session: []const u8 = if (main_agent)
         session_id
@@ -83,7 +83,7 @@ fn nonEmpty(value: ?[]const u8) ?[]const u8 {
 }
 
 fn firstLine(text: []const u8) []const u8 {
-    return if (std.mem.indexOfScalar(u8, text, '\n')) |index| text[0..index] else text;
+    return if (std.mem.findScalar(u8, text, '\n')) |index| text[0..index] else text;
 }
 
 fn messageFirstLine(arena: Allocator, comptime write: anytype, args: anytype) Allocator.Error![]const u8 {
@@ -129,8 +129,8 @@ pub const TurnEvents = struct {
     }
 
     fn frameContext(arena: Allocator, event: []const u8, tool: ?[]const u8, text: []const u8) Allocator.Error![]u8 {
-        if (tool) |name| return std.fmt.allocPrint(arena, "<hook-context event=\"{s}\" tool=\"{s}\">\n{s}\n</hook-context>", .{ event, name, text });
-        return std.fmt.allocPrint(arena, "<hook-context event=\"{s}\">\n{s}\n</hook-context>", .{ event, text });
+        if (tool) |name| return arena.print("<hook-context event=\"{s}\" tool=\"{s}\">\n{s}\n</hook-context>", .{ event, name, text });
+        return arena.print("<hook-context event=\"{s}\">\n{s}\n</hook-context>", .{ event, text });
     }
 
     pub fn check(self: *TurnEvents, arena: Allocator) error{ OutOfMemory, Cancelled }!bool {

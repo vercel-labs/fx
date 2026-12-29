@@ -195,6 +195,7 @@ export class HookWorld {
         code: result.code, stdout: result.stdout, stderr: result.stderr, json,
         messages: (json?.notices ?? []).map((notice) => notice.text),
         bodies: gateway.requests.map((request) => request.body), times, took: Date.now() - began,
+        headers: gateway.requests.map((request) => JSON.stringify([...request.headers])),
       };
     } finally {
       gateway.stop();
@@ -210,6 +211,8 @@ export type AskTurn = {
   /// The text of each message that fx shows the person.
   messages: string[];
   bodies: string[];
+  /// The headers of each request, as text.
+  headers: string[];
   /// When the fake model got each request.
   times: number[];
   took: number;

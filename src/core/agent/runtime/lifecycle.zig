@@ -118,6 +118,9 @@ pub const LifecycleContext = struct {
     hooks: ?*host_hooks.Hooks = null,
     /// The open session's hook state, when the surface keeps one across turns.
     session_hooks: ?*SessionHooksState = null,
+    /// The session ID that hooks get when the run saves no session. `scope.session_id` stays null then, because
+    /// the model request and the programs that tools start read it.
+    unsaved_hook_session_id: ?[]const u8 = null,
     /// The turn runs inside the libfx SDK (reported as surface "libfx").
     libfx: bool = false,
     /// A subagent's parent session id, borrowed for the turn. Null for the main agent.

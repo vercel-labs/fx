@@ -562,7 +562,12 @@ describe("[dev-experiment:hooks] what a hook answers", () => {
       },
     });
     await world.trust();
-    const turn = await world.ask("Make the file.", runTool(), { flags: ["--yolo", "--no-save"] });
+    const toolEnv = join(world.workspace, "tool-env");
+    const turn = await world.ask(
+      "Make the file.",
+      [fakeShellRun("call_1", `touch '${world.toolRan}'; env > '${toolEnv}'`), fakeGatewayFinalText("done")],
+      { flags: ["--yolo", "--no-save"] },
+    );
     const start = expectHookRan(world, "start-run")[0]!;
     const tool = expectHookRan(world, "tool-run")[0]!;
     expect(existsSync(world.toolRan)).toBe(true);
@@ -578,6 +583,10 @@ describe("[dev-experiment:hooks] what a hook answers", () => {
     expect(turn.code, turn.stderr).toBe(0);
     const saved = Array.from(new Bun.Glob(`**/*${startInput.session_id}*`).scanSync({ cwd: join(world.home, ".fx"), dot: true, onlyFiles: false }));
     expect(saved, "--no-save must save nothing with this session ID").toEqual([]);
+    // Only the hooks get the ID of a run that saves no session.
+    expect(turn.headers.length).toBeGreaterThan(0);
+    for (const sent of [...turn.headers, ...turn.bodies]) expect(sent, "the model must not get the ID").not.toContain(startInput.session_id);
+    expect(readFileSync(toolEnv, "utf8"), "a tool's program must not get the ID").not.toContain(startInput.session_id);
   }, HOOK_TIMEOUT);
 
   test("[A28] 12,000 characters of context reach the model as the first 10,000, with the exact cut message", async () => {

@@ -1217,8 +1217,9 @@ const AskContext = struct {
             .scope = .{
                 .kind = .ask,
                 .workspace_root = self.workspace_root,
-                .session_id = self.hookSessionId(),
+                .session_id = self.activeSessionId(),
             },
+            .unsaved_hook_session_id = self.ephemeral_session_id,
             .outcome_allocator = self.alloc,
             .hooks = if (self.hooks) |*h| h else null,
             .session_hooks = &self.session_hooks,
@@ -10810,8 +10811,7 @@ test "fx ask permission attention fires once after a prompt is published" {
     defer alloc.free(command_json);
     const hooks_path = try profile_paths.rootPath(alloc, home, &.{"hooks.json"});
     defer alloc.free(hooks_path);
-    const hooks_json = try std.fmt.allocPrint(
-        alloc,
+    const hooks_json = try alloc.print(
         "{{\"hooks\":{{\"Notification\":[{{\"id\":\"attention\",\"command\":\"/bin/sh\",\"args\":[\"-c\",{s}]}}]}}}}",
         .{command_json},
     );
