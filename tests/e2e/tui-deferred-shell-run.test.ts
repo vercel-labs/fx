@@ -463,12 +463,12 @@ describe("deferred shell execution", () => {
 
   tTui("T_cap_tty_fuzz: fuzz subagent parallel tty stops across stop/close never leak terminal directory fds", async () => {
     const rng = mulberry32(0x5eedca94);
-    const rounds: TtyStopRound[] = Array.from({ length: 4 }, (_, i) => ({
+    const rounds: TtyStopRound[] = Array.from({ length: 20 }, (_, i) => ({
       tag: `r${i + 1}`,
       ttyCount: i === 0 ? 2 : 1 + Math.floor(rng() * 3),
       yieldMs: 150 + Math.floor(rng() * 101),
       cancelAction: rng() < 0.5 ? "stop" : "close",
     }));
     await runSubagentTtyStopRounds("cap-tty-fuzz", rounds, true);
-  }, 60_000);
+  }, 120_000);
 });
