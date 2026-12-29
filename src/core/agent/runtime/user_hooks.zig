@@ -4378,3 +4378,59 @@ test "toolResponseValue returns OutOfMemory on parse OOM and string fallback on 
         else => return error.TestUnexpectedResult,
     }
 }
+
+test "a turn reads hook and trust files with the caller's policy and a deny hook still denies" {
+    const probe = @import("../../shared/dataless_policy_probe.zig");
+    if (!probe.is_macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try writeHookFile(alloc, &fixture, deny_file);
+    const trust_path = try profile_paths.rootPath(alloc, fixture.home, &.{"hooks-trust.json"});
+    defer alloc.free(trust_path);
+    try io_mod.writeFileAtomic(alloc, trust_path, "{\"version\":1}\n");
+    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), trust_path, std.Io.File.Permissions.fromMode(0o600), .{});
+
+    const old = probe.threadPolicy();
+    defer _ = probe.setThreadPolicy(old);
+    _ = probe.setThreadPolicy(2);
+    const Watch = struct {
+        var hooks_seen = false;
+        var trust_seen = false;
+        var bad = false;
+        fn check(path: []const u8) std.Io.Dir.StatFileError!void {
+            if (std.mem.endsWith(u8, path, "/hooks.json")) {
+                hooks_seen = true;
+                if (probe.threadPolicy() != 2) bad = true;
+            }
+            if (std.mem.endsWith(u8, path, "/hooks-trust.json")) {
+                trust_seen = true;
+                if (probe.threadPolicy() != 2) bad = true;
+            }
+        }
+    };
+    io_mod.stat_check_for_test = &Watch.check;
+    defer io_mod.stat_check_for_test = null;
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var capture = NoticeCapture{};
+    var deps = testDeps();
+    deps.ctx = &capture;
+    deps.push_system_notice = NoticeCapture.pushSystem;
+    deps.push_hook_notice = NoticeCapture.pushHook;
+    var turn = hookTurnWithDeps(&runtime, fixture.workspace, arena, &deps);
+    var call = readyCall();
+    var subject: ?types.ToolCall = null;
+    _ = try turn.preToolUse(arena, &call, &subject);
+    io_mod.stat_check_for_test = null;
+    try std.testing.expect(Watch.hooks_seen and Watch.trust_seen and !Watch.bad);
+    switch (call) {
+        .blocked => {},
+        else => return error.ExpectedBlocked,
+    }
+    try std.testing.expectEqual(@as(usize, 1), capture.hook_count);
+    try std.testing.expect(std.mem.endsWith(u8, capture.hook_texts[0], "blocked shell: no rm"));
+}
