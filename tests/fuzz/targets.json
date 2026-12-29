@@ -1979,6 +1979,12 @@
       "module": "fx",
       "test": "typing_gate_enter_guard enforces single-Enter drop and gesture state invariants on fuzzed events",
       "iterations": 200000
+    },
+    {
+      "name": "pending_cancel_outcomes",
+      "module": "fx",
+      "test": "pending_cancel_outcomes preserves ordered outcomes, commits, and unstarted suffix on fuzzed sequences",
+      "iterations": 20000
     }
   ]
 }
