@@ -285,7 +285,7 @@ noinline fn findCached(
     return @min(slot.end, slice.len);
 }
 
-fn spanEnd(slice: []const u8, start: usize, auth_s: usize, is_json: bool, cache: *SpanCache) usize {
+fn spanEnd(slice: []const u8, start: usize, auth_s: usize, is_json: bool, cache: *SpanCache) [2]usize {
     var i = start;
     while (i < slice.len) {
         const b = slice[i];
@@ -311,6 +311,7 @@ fn spanEnd(slice: []const u8, start: usize, auth_s: usize, is_json: bool, cache:
             i += if (esc) 2 else 1;
         } else break;
     }
+    const full = i;
     while (i > start) {
         const b = slice[i - 1];
         const trailing = std.mem.findScalar(u8, "\"'<>`\\)},;!?", b) != null or
@@ -318,7 +319,7 @@ fn spanEnd(slice: []const u8, start: usize, auth_s: usize, is_json: bool, cache:
             (b == '.' and (i - start < 2 or slice[i - 2] != '.'));
         if (trailing) i -= 1 else break;
     }
-    return i;
+    return .{ i, full };
 }
 
 fn trimTrailingRule(text: []const u8, start: usize, end: usize, seg_end: usize, http: bool) Trim {
@@ -350,14 +351,25 @@ fn trimTrailingRule(text: []const u8, start: usize, end: usize, seg_end: usize, 
     return .{ .end = end };
 }
 
+fn endsWithSecretParam(s: []const u8) bool {
+    const q = std.mem.findAny(u8, s, "?#") orelse return false;
+    const tail = s[q + 1 ..];
+    const ps = if (std.mem.findLastAny(u8, tail, "&#?")) |j| j + 1 else 0;
+    const eq = std.mem.findScalarPos(u8, tail, ps, '=') orelse return false;
+    return isCredentialKey(tail[ps..eq]) and !std.mem.eql(u8, tail[eq + 1 ..], redacted_text);
+}
+
 fn httpSpan(text: []const u8, start: usize, after: usize, seg_end: usize, is_json: bool, cache: *SpanCache) ?Found {
     if (after >= seg_end or std.mem.findScalar(u8, trimmed_bytes, text[after]) != null) return null;
-    const raw_end = spanEnd(text[0..seg_end], start, after, is_json, cache);
+    const bounds = spanEnd(text[0..seg_end], start, after, is_json, cache);
+    const raw_end = bounds[0];
     if (raw_end <= after) return null;
     const tr = trimTrailingRule(text, start, raw_end, seg_end, true);
-    const p = inspect(text[start..tr.end], 0);
-    const end = if (tr.end > after and tr.end < raw_end and (p.whole or start + p.tail < tr.end)) raw_end else tr.end;
-    var c = if (end != tr.end) inspect(text[start..end], 0) else p;
+    const keep = tr.end == raw_end and bounds[1] > raw_end and endsWithSecretParam(text[start..raw_end]);
+    const tr_end = if (keep) bounds[1] else tr.end;
+    const p = inspect(text[start..tr_end], 0);
+    const end = if (tr_end > after and tr_end < raw_end and (p.whole or start + p.tail < tr_end)) raw_end else tr_end;
+    var c = if (end != tr_end) inspect(text[start..end], 0) else p;
     if (p.whole) c.whole = true else c.tail = @min(c.tail, p.tail);
     const g = if (tr.glued) std.mem.findLastAny(u8, text[after .. raw_end - 6], "/?&=#") else null;
     if (tr.glued and g == null) c.whole = true else if (g) |j| c.tail = @min(c.tail, after + j + 1 - start);
@@ -394,7 +406,7 @@ pub noinline fn spanAt(
             if (start > seg_start and (text[start - 1] == ':' or text[start - 1] == '/')) break :blk null;
             const ws = findCached(slice, start, &cache.ws, trimmed_bytes, .any);
             if (findCached(slice[0..ws], start, &cache.at, "@", .any) >= ws) break :blk null;
-            const end = spanEnd(slice, start, start + 2, is_json, cache);
+            const end = spanEnd(slice, start, start + 2, is_json, cache)[0];
             if (end > start + 2 and findCached(slice[0..end], start, &cache.at, "@", .any) < end) {
                 break :blk .{ .end = end, .first = .{ start, end } };
             }
@@ -426,7 +438,7 @@ pub noinline fn spanAt(
                 findCached(slice[0 .. bad_at - 1], start, &cache.colon, ":", .any) >= bad_at - 1;
             if (skip_non_uri) break :blk null;
         }
-        const raw_end = spanEnd(slice, after, after, is_json, cache);
+        const raw_end = spanEnd(slice, after, after, is_json, cache)[0];
         if (raw_end <= after) {
             next_end = after;
             break :blk null;
@@ -2073,5 +2085,74 @@ test "single_url_rule: nested links without secrets stay visible up to depth 2" 
         try std.testing.expectEqualStrings(md, md2);
         try std.testing.expect(std.mem.find(u8, r.free, "1234567890abcdef") == null);
         try std.testing.expect(std.mem.find(u8, md, "1234567890abcdef") == null);
+    }
+}
+
+test "single_url_rule: trailing punctuation query password is masked in free text" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const MaskFn = *const fn (std.mem.Allocator, []const u8) std.mem.Allocator.Error![]const u8;
+    const fns = [_]struct { name: []const u8, f: MaskFn }{
+        .{ .name = "maskSecretsCutShort", .f = text_utils.maskSecretsCutShort },
+        .{ .name = "maskSecrets", .f = text_utils.maskSecrets },
+        .{ .name = "maskForDisplay", .f = maskForDisplay },
+    };
+    const exact_cases = [_]struct { in: []const u8, want: []const u8 }{
+        .{ .in = "https://example.com/p?password=!!!", .want = "https://example.com/p?password=[redacted]" },
+        .{ .in = "https://example.com/p?password=abc!!!", .want = "https://example.com/p?password=[redacted]" },
+        .{ .in = "https://example.com/p?a=1&password=!!!", .want = "https://example.com/p?a=1&password=[redacted]" },
+        .{ .in = "https://example.com/p?token=abc&page=2)", .want = "https://example.com/p?token=[redacted])" },
+        .{ .in = "https://example.com/p?password=abc\\\\", .want = "https://example.com/p?password=[redacted]" },
+        .{ .in = "https://example.com/p?x-api-key=!!!", .want = "https://example.com/p?x-api-key=[redacted]" },
+        .{ .in = "{\"u\":\"https://example.com/p?password=!!!\\nnext\"}", .want = "{\"u\":\"https://example.com/p?password=[redacted]\\nnext\"}" },
+        .{ .in = "{\"u\":\"https://example.com/p?password=abc.\\nnext\"}", .want = "{\"u\":\"https://example.com/p?password=[redacted]\\nnext\"}" },
+        .{ .in = "{\"u\":\"https://example.com/p?password=abc\\\"next\"}", .want = "{\"u\":\"https://example.com/p?password=[redacted]\\\"next\"}" },
+        .{ .in = "[docs](https://example.com/docs)", .want = "[docs](https://example.com/docs)" },
+    };
+    const absent_cases = [_]struct { in: []const u8, absent: []const u8 }{
+        .{ .in = "https://example.com/p?next=https://a.com/p?password=!!!", .absent = "!!!" },
+        .{ .in = "https://example.com/p?password=abc...", .absent = "abc" },
+    };
+    const json_in = "{\"u\":\"https://example.com/p?password=abc\\\\\"}";
+    const idem_in = "https://example.com/p?password=[redacted]!";
+    for (fns) |entry| {
+        for (exact_cases) |c| {
+            _ = arena_state.reset(.retain_capacity);
+            const a = arena_state.allocator();
+            const out = try entry.f(a, c.in);
+            const out2 = try entry.f(a, out);
+            errdefer std.debug.print("{s} exact in={s}\ngot={s}\nagain={s}\n", .{ entry.name, c.in, out, out2 });
+            try std.testing.expectEqualStrings(c.want, out);
+            try std.testing.expectEqualStrings(out, out2);
+        }
+        for (absent_cases) |c| {
+            _ = arena_state.reset(.retain_capacity);
+            const a = arena_state.allocator();
+            const out = try entry.f(a, c.in);
+            const out2 = try entry.f(a, out);
+            errdefer std.debug.print("{s} absent in={s}\ngot={s}\nagain={s}\n", .{ entry.name, c.in, out, out2 });
+            try std.testing.expect(std.mem.find(u8, out, c.absent) == null);
+            try std.testing.expectEqualStrings(out, out2);
+        }
+        {
+            _ = arena_state.reset(.retain_capacity);
+            const a = arena_state.allocator();
+            const out = try entry.f(a, json_in);
+            const out2 = try entry.f(a, out);
+            errdefer std.debug.print("{s} json in={s}\ngot={s}\nagain={s}\n", .{ entry.name, json_in, out, out2 });
+            try std.testing.expect(std.mem.find(u8, out, "abc") == null);
+            try std.testing.expectEqualStrings(out, out2);
+            const parsed = try std.json.parseFromSlice(std.json.Value, a, out, .{});
+            defer parsed.deinit();
+        }
+        {
+            _ = arena_state.reset(.retain_capacity);
+            const a = arena_state.allocator();
+            const out = try entry.f(a, idem_in);
+            const out2 = try entry.f(a, out);
+            errdefer std.debug.print("{s} idem in={s}\ngot={s}\nagain={s}\n", .{ entry.name, idem_in, out, out2 });
+            try std.testing.expectEqualStrings(out, out2);
+        }
     }
 }
