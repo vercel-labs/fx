@@ -4788,7 +4788,7 @@ const Segment = struct {
 
     /// The bytes that the units in `text[from..to]` stand for, in `buf`, cut
     /// at `buf.len` bytes.
-    fn decode(self: Segment, from: usize, to: usize, buf: []u8) []const u8 {
+    noinline fn decode(self: Segment, from: usize, to: usize, buf: []u8) []const u8 {
         var len: usize = 0;
         var i = from;
         while (i < to and len < buf.len) {
@@ -4906,7 +4906,7 @@ fn matchesPasswordOrCookie(rule: RuleAt) ?SecretSpan {
     if (rule.prev == '\\') return null;
     const first = rule.seg.unitAt(rule.at).byte;
     switch (first) {
-        '-' => return matchesPasswordFlag(rule) orelse matchesMysqlPassword(rule),
+        '-' => return matchesPasswordFlag(rule) orelse matchesMysqlPassword(rule) orelse matchesCurlUser(rule),
         'c', 'C' => if (matchesCookieHeader(rule)) |span| return span,
         else => {},
     }
@@ -4988,6 +4988,53 @@ fn lineRunsMysqlClient(line: []const u8) bool {
         for (mysql_client_prefixes) |prefix| {
             if (std.mem.startsWith(u8, line[at..], prefix)) return true;
         }
+    }
+    return false;
+}
+
+/// The credential passed to `curl -u` or `--user` in the current unquoted
+/// shell command segment. Non-`curl` `-u` flags, `--user-agent`, `-u -flag`,
+/// and unquoted/double-quoted pure shell variable references stay intact.
+noinline fn matchesCurlUser(rule: RuleAt) ?SecretSpan {
+    const seg = rule.seg;
+    const prev = rule.prev orelse return null;
+    if (!isWordGap(prev) and !escapeSequenceEndsAt(seg.text, rule.at)) return null;
+    const long = seg.matchWord(rule.at, "--user", false);
+    const flag_end = long orelse seg.matchWord(rule.at, "-u", false) orelse return null;
+    const eq_unit = if (long != null and flag_end < seg.end) seg.unitAt(flag_end) else Unit{ .byte = 0, .len = 0 };
+    const value_start = if (eq_unit.byte == '=') flag_end + eq_unit.len else skipShellSpace(seg, flag_end);
+    const spaced = eq_unit.byte != '=' and value_start > flag_end;
+    if ((long != null and eq_unit.byte != '=' and !spaced) or value_start >= seg.end) return null;
+    if (spaced and seg.unitAt(value_start).byte == '-') return null;
+    const line_start = rule.line_start orelse return null;
+    var buf: [max_field_line_bytes]u8 = undefined;
+    if (!commandRunsCurl(seg.decode(rule.command_start orelse line_start, rule.at, &buf))) return null;
+    const span = valueSpan(seg, value_start, openQuoteAt(seg, line_start, rule.at), "curl_user", true) orelse return null;
+    const val = seg.decode(span.prefix_end, span.prefix_end + span.value_len, &buf);
+    const sym = if (std.mem.findScalar(u8, val, ':')) |c|
+        isPureShellVariableReference(val[0..c]) and isPureShellVariableReference(val[c + 1 ..])
+    else
+        isPureShellVariableReference(val);
+    return if (span.quote != '\'' and span.value_len <= buf.len and sym) null else span;
+}
+
+fn commandRunsCurl(line: []const u8) bool {
+    var quote: u8 = 0;
+    var seg: usize = 0;
+    var i: usize = 0;
+    while (i < line.len) : (i += 1) {
+        switch (line[i]) {
+            '\\' => i += @intFromBool(quote != '\''),
+            '\'', '"' => quote = if (quote == 0) line[i] else if (quote == line[i]) 0 else quote,
+            ';', '|', '&', '(', '`' => if (quote == 0) {
+                seg = i + 1;
+            },
+            else => {},
+        }
+    }
+    for (seg..line.len) |at| {
+        if (at > seg and !(isWordGap(line[at - 1]) or line[at - 1] == '/')) continue;
+        if (std.mem.startsWith(u8, line[at..], "curl") and at + 4 < line.len and isWordGap(line[at + 4])) return true;
     }
     return false;
 }
@@ -5949,7 +5996,7 @@ fn isShellWordBoundary(text: []const u8, index: usize) bool {
     };
 }
 
-fn isPureShellVariableReference(value: []const u8) bool {
+noinline fn isPureShellVariableReference(value: []const u8) bool {
     if (value.len < 2 or value[0] != '$') return false;
     if (value[1] == '{') {
         if (value.len < 4 or value[value.len - 1] != '}') return false;
@@ -10397,4 +10444,106 @@ test "writeJsonCompact matches std.json.Stringify.value across string and value 
     );
     defer parsed.deinit();
     try expectSame(alloc, parsed.value);
+}
+
+test "maskSecrets redacts curl user flags and keeps non-curl flags and pure shell vars" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const masked_cases = [_][2][]const u8{
+        .{ "curl -u alice:tok_test_1 https://example.com", "curl -u [redacted] https://example.com" },
+        .{ "curl -ualice:tok_test_2 https://example.com", "curl -u[redacted] https://example.com" },
+        .{ "curl --user alice:tok_test_3 https://example.com", "curl --user [redacted] https://example.com" },
+        .{ "curl --user=alice:tok_test_4 https://example.com", "curl --user=[redacted] https://example.com" },
+        .{ "curl -u tok_test_5: https://example.com", "curl -u [redacted] https://example.com" },
+        .{ "curl -u :tok_test_6 https://example.com", "curl -u [redacted] https://example.com" },
+        .{ "curl -utok_test_7: https://example.com", "curl -u[redacted] https://example.com" },
+        .{ "curl -u:tok_test_8 https://example.com", "curl -u[redacted] https://example.com" },
+        .{ "curl -u 'alice:p@ss_9' https://example.com", "curl -u '[redacted]' https://example.com" },
+        .{ "curl -u \"alice:p@ss_10\" https://example.com", "curl -u \"[redacted]\" https://example.com" },
+        .{ "curl -s -u alice:tok_test_11 https://example.com", "curl -s -u [redacted] https://example.com" },
+        .{ "/usr/bin/curl -u alice:tok_test_12 https://example.com", "/usr/bin/curl -u [redacted] https://example.com" },
+        .{ "curl -u '$VAR' https://example.com", "curl -u '[redacted]' https://example.com" },
+        .{ "curl -u '$USER:$PASS' https://example.com", "curl -u '[redacted]' https://example.com" },
+        .{ "curl -u $USER:tok_test_13 https://example.com", "curl -u [redacted] https://example.com" },
+        .{ "curl 'https://example.com?a=1&b=2' -u alice:tok_test_14", "curl 'https://example.com?a=1&b=2' -u [redacted]" },
+        .{ "curl -s \\\n  -u alice:tok_test_15 https://example.com", "curl -s \\\n  -u [redacted] https://example.com" },
+        .{ "curl -s \\\r\n  -u alice:tok_test_15b https://example.com", "curl -s \\\r\n  -u [redacted] https://example.com" },
+        .{ "{\"command\":\"curl -u \\\"alice:tok_test_16\\\" https://example.com\"}", "{\"command\":\"curl -u \\\"[redacted]\\\" https://example.com\"}" },
+    };
+    for (masked_cases) |c| {
+        errdefer std.debug.print("in={s}\n", .{c[0]});
+        try std.testing.expectEqualStrings(c[1], try maskSecrets(arena, c[0]));
+    }
+    const kept_cases = [_][]const u8{
+        "git push -u origin main",
+        "sort -u file.txt",
+        "env -u MYVAR cmd",
+        "id -u",
+        "diff -u a.txt b.txt",
+        "python -u script.py",
+        "libcurl -u foo",
+        "curl-config -u foo",
+        "curlify -u foo",
+        "curl https://example.com | sort -u file.txt",
+        "curl https://example.com && git push -u origin main",
+        "curl --user-agent Mozilla/5.0 https://example.com",
+        "curl -u -v https://example.com",
+        "curl -u $VAR https://example.com",
+        "curl -u ${VAR} https://example.com",
+        "curl -u \"$VAR\" https://example.com",
+        "curl -u $USER:$PASS https://example.com",
+        "curl -u \"$USER:$PASS\" https://example.com",
+    };
+    for (kept_cases) |c| {
+        errdefer std.debug.print("kept={s}\n", .{c});
+        try std.testing.expectEqualStrings(c, try maskSecrets(arena, c));
+    }
+    var tf = try debug_trace.TestTraceFile.start(alloc, "curl-trace.log", "core");
+    defer tf.deinit(alloc);
+    _ = try maskSecretsCutShort(arena, "curl -u bob:tok_test_TRACE9 https://example.com");
+    const log = try tf.finish(alloc, 16384);
+    defer alloc.free(log);
+    try std.testing.expect(std.mem.find(u8, log, "event=secret_redacted_v1") != null);
+    try std.testing.expect(std.mem.find(u8, log, "kind=curl_user") != null);
+    try std.testing.expect(std.mem.find(u8, log, "tok_test_TRACE9") == null);
+}
+
+test "maskSecrets seeded fuzz covers curl user flags and pipeline boundaries" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var prng = std.Random.DefaultPrng.init(0x2026_1229);
+    const rng = prng.random();
+    const flags = [_][]const u8{ "-u ", "-u", "--user ", "--user=" };
+    const seps = [_][]const u8{ " | ", " && ", "; " };
+    const non_curl = [_][]const u8{ "git push -u", "sort -u", "env -u", "diff -u", "libcurl -u", "curl-config -u" };
+    for (0..120) |iter| {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+        const tag = try arena.print("toktestF{d}X{x}", .{ iter, rng.int(u16) });
+        const fl = flags[rng.uintLessThan(usize, flags.len)];
+        const mode = rng.uintLessThan(u8, 5);
+        const arg = switch (mode) {
+            0 => try arena.print("u:{s}", .{tag}),
+            1 => try arena.print("{s}:", .{tag}),
+            2 => try arena.print(":{s}", .{tag}),
+            3 => try arena.print("'u:p@{s}'", .{tag}),
+            else => try arena.print("$U:{s}", .{tag}),
+        };
+        const sep = seps[rng.uintLessThan(usize, seps.len)];
+        const other = non_curl[rng.uintLessThan(usize, non_curl.len)];
+        const cmd = try arena.print("curl -s {s}{s} https://example.com{s}{s} keep{d}", .{ fl, arg, sep, other, iter });
+        const m_cmd = try maskSecretsCutShort(arena, cmd);
+        try std.testing.expect(std.mem.find(u8, m_cmd, tag) == null);
+        const keep = try arena.print("keep{d}", .{iter});
+        try std.testing.expect(std.mem.find(u8, m_cmd, keep) != null);
+
+        const sym = if (rng.boolean())
+            try arena.print("curl -u $U_{d}:$P_{d} https://example.com", .{ iter, iter })
+        else
+            try arena.print("curl -u \"$U_{d}:$P_{d}\" https://example.com", .{ iter, iter });
+        try std.testing.expectEqualStrings(sym, try maskSecretsCutShort(arena, sym));
+    }
 }

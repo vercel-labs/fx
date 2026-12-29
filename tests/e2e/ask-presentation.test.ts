@@ -6213,3 +6213,113 @@ test("single_url_rule: outside seeded fuzz sends random URLs to real fx", async 
   expect(trace, `trace: ${tracePath}`).not.toContain("tok_test_");
   expect(trace, `trace: ${tracePath}`).toContain("event=secret_redacted_v1");
 }, TIMEOUT * 3);
+
+test("curl_mask: outside exit doors mask curl user flags and keep non-curl flags and vars", async () => {
+  expect(existsSync(FX_BIN)).toBe(true);
+  const { home, workspace } = createRoot();
+  const tracePath = join(home, "curl-trace.log");
+  const curlCmd = [
+    "echo curl -u alice:tok_test_C1 https://example.com",
+    "echo curl -ubob:tok_test_C2 https://example.com",
+    "echo curl --user carol:tok_test_C3 https://example.com",
+    "echo curl --user=dave:tok_test_C4 https://example.com",
+    "echo curl -u tok_test_C5: https://example.com",
+    "echo curl -u :tok_test_C6 https://example.com",
+    "echo \"curl -u 'erin:p@ss_C7' https://example.com\"",
+    "echo 'curl -s -u frank:tok_test_C8 https://example.com | sort -u keep_sort'",
+    "echo 'curl --user-agent KeepAgent https://example.com && git push -u keep_origin'",
+    "echo 'curl -u $KEEP_VAR -u \"$KEEP_U:$KEEP_P\" -u -v https://example.com'",
+  ].join(" && ");
+  const answer = "DONE_VERBATIM tok_test_ANS";
+  const gateway = startFakeGateway([
+    fakeShellRun("c_curl", curlCmd),
+    fakeGatewayFinalText(answer),
+    badRequest("bad curl -u eve:tok_test_E9 https://example.com curl -u '$LIT_E10' https://example.com"),
+  ]);
+  gateways.push(gateway);
+  const env = { ...gatewayEnv(home, gateway), FX_PERMISSION_MODE: "yolo", FX_SOUND: "0", FX_TRACE_LOG: tracePath };
+
+  const ok = await runFx(["ask", "--json", "--no-save", "--no-color", "run"], { cwd: workspace, env, timeoutMs: TIMEOUT });
+  expect(ok.code, `trace: ${tracePath}`).toBe(0);
+  const parsed = JSON.parse(ok.stdout) as { output: string; final_output?: string };
+  expect(parsed.output.trim()).toBe(answer);
+  if (parsed.final_output !== undefined) expect(parsed.final_output.trim()).toBe(answer);
+  const jsonNoAnswer = JSON.stringify({ ...parsed, output: "", final_output: "" });
+  const hidden = [
+    "tok_test_C1",
+    "tok_test_C2",
+    "tok_test_C3",
+    "tok_test_C4",
+    "tok_test_C5",
+    "tok_test_C6",
+    "p@ss_C7",
+    "tok_test_C8",
+  ];
+  for (const s of hidden) {
+    expect(ok.stderr, `stderr leaked ${s}; trace: ${tracePath}`).not.toContain(s);
+    expect(jsonNoAnswer, `json leaked ${s}; trace: ${tracePath}`).not.toContain(s);
+  }
+  for (const k of ["keep_sort", "KeepAgent", "keep_origin", "$KEEP_VAR", "$KEEP_U:$KEEP_P"]) {
+    expect(ok.stderr + jsonNoAnswer, `missing kept ${k}; trace: ${tracePath}`).toContain(k);
+  }
+
+  const err = await runFx(["ask", "--no-save", "--no-color", "err"], { cwd: workspace, env, timeoutMs: TIMEOUT });
+  expect(err.code, `trace: ${tracePath}`).toBe(1);
+  for (const s of ["tok_test_E9", "LIT_E10"]) {
+    expect(err.stdout + err.stderr, `err leaked ${s}; trace: ${tracePath}`).not.toContain(s);
+  }
+
+  const trace = readFileSync(tracePath, "utf8");
+  for (const s of [...hidden, "tok_test_E9", "LIT_E10"]) {
+    expect(trace, `trace leaked ${s}; trace: ${tracePath}`).not.toContain(s);
+  }
+  expect(trace, `trace: ${tracePath}`).toContain("event=secret_redacted_v1");
+  expect(trace, `trace: ${tracePath}`).toContain("kind=curl_user");
+}, TIMEOUT * 3);
+
+test("curl_mask: outside seeded fuzz masks random curl user flags", async () => {
+  expect(existsSync(FX_BIN)).toBe(true);
+  const { home, workspace } = createRoot();
+  const tracePath = join(home, "curl-fuzz-trace.log");
+  const rng = mulberry32(0x20261229);
+  const flags = ["-u ", "-u", "--user ", "--user="];
+  const seps = [" | ", " && ", "; "];
+  const lines: string[] = [];
+  const secrets: string[] = [];
+  for (let i = 0; i < 24; i++) {
+    const tag = `toktestQ${i}R${Math.floor(rng() * 0xffff).toString(16)}`;
+    secrets.push(tag);
+    const fl = flags[Math.floor(rng() * flags.length)]!;
+    const form = Math.floor(rng() * 4);
+    const arg = form === 0 ? `u:${tag}` : form === 1 ? `${tag}:` : form === 2 ? `:${tag}` : `'u:p@${tag}'`;
+    const sep = seps[Math.floor(rng() * seps.length)]!;
+    lines.push(`curl -s ${fl}${arg} https://example.com${sep}sort -u kf${i}`);
+  }
+  const batches: string[] = [];
+  for (const line of lines) {
+    const last = batches[batches.length - 1];
+    if (last && last.length + 1 + line.length <= 500) batches[batches.length - 1] = `${last}; ${line}`;
+    else batches.push(line);
+  }
+  const gateway = startFakeGateway([
+    ...batches.map(badRequest),
+    badRequest("curl https://example.com | sort -u keep_fuzz_sort && git push -u keep_fuzz_orig && curl -u $KEEP_FUZZ"),
+  ]);
+  gateways.push(gateway);
+  const env = { ...gatewayEnv(home, gateway), FX_SOUND: "0", FX_TRACE_LOG: tracePath };
+
+  for (const _ of batches) {
+    const r = await runFx(["ask", "--no-save", "--no-color", "fuzz"], { cwd: workspace, env, timeoutMs: TIMEOUT });
+    expect(r.code, `trace: ${tracePath}`).toBe(1);
+    for (const s of secrets) expect(r.stdout + r.stderr, `err leaked ${s}; trace: ${tracePath}`).not.toContain(s);
+  }
+  const safe = await runFx(["ask", "--no-save", "--no-color", "safe"], { cwd: workspace, env, timeoutMs: TIMEOUT });
+  expect(safe.code, `trace: ${tracePath}`).toBe(1);
+  for (const k of ["keep_fuzz_sort", "keep_fuzz_orig", "$KEEP_FUZZ"]) {
+    expect(safe.stderr, `missing kept ${k}; trace: ${tracePath}`).toContain(k);
+  }
+  const trace = readFileSync(tracePath, "utf8");
+  for (const s of secrets) expect(trace, `trace leaked ${s}; trace: ${tracePath}`).not.toContain(s);
+  expect(trace, `trace: ${tracePath}`).toContain("event=secret_redacted_v1");
+  expect(trace, `trace: ${tracePath}`).toContain("kind=curl_user");
+}, TIMEOUT * 3);
