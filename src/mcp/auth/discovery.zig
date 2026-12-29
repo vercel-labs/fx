@@ -171,25 +171,6 @@ pub fn sameOrigin(x: Url, y: Url) bool {
     return std.ascii.eqlIgnoreCase(x.scheme, y.scheme) and std.ascii.eqlIgnoreCase(x.host, y.host) and x.port == y.port;
 }
 
-/// The server's canonical URI, for `resource`: scheme and
-/// host lowercased, no fragment, no trailing slash on the path.
-fn canonicalResource(a: Allocator, url: []const u8) (Allocator.Error || error{InvalidUrl})![]const u8 {
-    const u = parseUrl(url) orelse return error.InvalidUrl;
-    const out = try a.alloc(u8, u.origin.len + u.rest.len);
-    _ = std.ascii.lowerString(out[0..u.origin.len], u.origin);
-    var rest = u.rest;
-    // The trailing slash of the path, before any query.
-    const q = std.mem.findScalar(u8, rest, '?') orelse rest.len;
-    var n = u.origin.len;
-    if (q > 0 and rest[q - 1] == '/') {
-        @memcpy(out[n..][0 .. q - 1], rest[0 .. q - 1]);
-        n += q - 1;
-        rest = rest[q..];
-    }
-    @memcpy(out[n..][0..rest.len], rest);
-    return out[0 .. n + rest.len];
-}
-
 /// RFC 9728 §3.3: the resource metadata's `resource` names this server:
 /// the same origin, and its path the server's or a whole-segment prefix of it.
 fn resourceAllowed(server_url: []const u8, resource: []const u8) bool {
@@ -263,7 +244,7 @@ pub fn fetchable(url: []const u8, server_url: []const u8) bool {
     return refusal(url, server_url) == null;
 }
 
-pub fn isLoopback(host: []const u8) bool {
+fn isLoopback(host: []const u8) bool {
     if (std.ascii.eqlIgnoreCase(host, "localhost") or std.ascii.endsWithIgnoreCase(host, ".localhost")) return true;
     if (std.mem.eql(u8, host, "::1")) return true;
     const ip = ipv4(host) orelse return false;
@@ -480,12 +461,6 @@ test "an error written with escapes is read as the word it spells" {
 }
 
 test "canonical URIs and the resource check" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    try testing.expectEqualStrings("https://mcp.example.com/mcp", try canonicalResource(a, "HTTPS://MCP.Example.com/mcp/#frag"));
-    try testing.expectEqualStrings("http://127.0.0.1:8080", try canonicalResource(a, "http://127.0.0.1:8080/"));
-    try testing.expectEqualStrings("https://x.com/a?b=/", try canonicalResource(a, "https://x.com/a/?b=/"));
     try testing.expect(resourceAllowed("https://x.com/mcp", "https://X.com/mcp"));
     try testing.expect(resourceAllowed("https://x.com/mcp", "https://x.com"));
     try testing.expect(resourceAllowed("https://x.com:443/a/mcp", "https://x.com/a/"));

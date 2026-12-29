@@ -42,7 +42,7 @@ pub const Limit = struct {
     secondary: ?Window = null,
 };
 
-pub const Credits = struct {
+const Credits = struct {
     has_credits: bool,
     unlimited: bool,
     /// The balance as ChatGPT reports it, when it reports one.
@@ -50,7 +50,7 @@ pub const Credits = struct {
 };
 
 /// Tokens on one UTC day.
-pub const Day = struct {
+const Day = struct {
     /// Days since the Unix epoch.
     day: i64,
     tokens: u64,
@@ -453,18 +453,28 @@ pub const ProfileOwned = struct {
     }
 };
 
-/// Parses a `wham/profiles/me` body. Caller owns the result, which copies
-/// every string, so `body` may be freed right after.
-pub fn parseProfile(gpa: Allocator, body: []const u8) ParseError!ProfileOwned {
+fn parseOwned(
+    comptime T: type,
+    comptime parseIn: fn (Allocator, []const u8) ParseError!T,
+    gpa: Allocator,
+    body: []const u8,
+) ParseError!struct { arena: std.heap.ArenaAllocator, value: T } {
     if (body.len > max_profile_bytes) return error.InvalidResponse;
     var wiping: secret.Wiping = .init(gpa);
     var scratch = std.heap.ArenaAllocator.init(wiping.allocator());
     defer scratch.deinit();
-    const profile = try profileIn(scratch.allocator(), body);
+    const parsed = try parseIn(scratch.allocator(), body);
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
-    const kept = try profile.clone(arena.allocator());
-    return .{ .arena = arena, .profile = kept };
+    const kept = try parsed.clone(arena.allocator());
+    return .{ .arena = arena, .value = kept };
+}
+
+/// Parses a `wham/profiles/me` body. Caller owns the result, which copies
+/// every string, so `body` may be freed right after.
+pub fn parseProfile(gpa: Allocator, body: []const u8) ParseError!ProfileOwned {
+    const owned = try parseOwned(Profile, profileIn, gpa, body);
+    return .{ .arena = owned.arena, .profile = owned.value };
 }
 
 /// The profile in a `wham/profiles/me` body, with its strings in `alloc`, a
@@ -538,15 +548,8 @@ pub const BreakdownOwned = struct {
 /// Parses a `daily-token-usage-breakdown` body, keeping the newest days.
 /// Caller owns the result, which copies every string.
 pub fn parseBreakdown(gpa: Allocator, body: []const u8) ParseError!BreakdownOwned {
-    if (body.len > max_profile_bytes) return error.InvalidResponse;
-    var wiping: secret.Wiping = .init(gpa);
-    var scratch = std.heap.ArenaAllocator.init(wiping.allocator());
-    defer scratch.deinit();
-    const breakdown = try breakdownIn(scratch.allocator(), body);
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    errdefer arena.deinit();
-    const kept = try breakdown.clone(arena.allocator());
-    return .{ .arena = arena, .breakdown = kept };
+    const owned = try parseOwned(Breakdown, breakdownIn, gpa, body);
+    return .{ .arena = owned.arena, .breakdown = owned.value };
 }
 
 /// The breakdown in a `daily-token-usage-breakdown` body, with its strings in

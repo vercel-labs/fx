@@ -35,7 +35,7 @@ pub fn repoKey(arena: Allocator, user_id: []const u8, canonical_root: []const u8
     return arena.dupe(u8, digest[0..16]);
 }
 
-pub fn parse(arena: Allocator, bytes: []const u8) ParseError!Record {
+fn parse(arena: Allocator, bytes: []const u8) ParseError!Record {
     if (bytes.len > max_bytes) return error.InvalidConsent;
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -75,7 +75,7 @@ fn copyRequiredText(arena: Allocator, value: ?std.json.Value, max: usize) ParseE
     return arena.dupe(u8, text);
 }
 
-pub fn encode(arena: Allocator, record: Record) Allocator.Error![]u8 {
+fn encode(arena: Allocator, record: Record) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     std.json.Stringify.value(.{
         .version = record.version,
@@ -102,36 +102,36 @@ pub fn hasForDestination(
 ) Allocator.Error!bool {
     const zio = io_mod.getIo();
     var home_dir = io_mod.openDirAbsoluteNoFollow(fx_home, .{ .iterate = true }) catch |err| {
-        if (err != error.FileNotFound) debug_trace.logf("remote setup", "consent check skipped: {s}", .{@errorName(err)});
+        if (err != error.FileNotFound) debug_trace.logf("remote setup", "consent check skipped: {t}", .{err});
         return false;
     };
     defer home_dir.close(zio);
     var home_root: io_mod.VerifiedDir = .{ .dir = home_dir };
     var sandbox_dir = (io_mod.openRealDirIfPresent(&home_root, "sandbox") catch |err| {
-        debug_trace.logf("remote setup", "consent sandbox dir unreadable: {s}", .{@errorName(err)});
+        debug_trace.logf("remote setup", "consent sandbox dir unreadable: {t}", .{err});
         return false;
     }) orelse return false;
     defer sandbox_dir.close();
     var state_dir = (io_mod.openRealDirIfPresent(&sandbox_dir, "state") catch |err| {
-        debug_trace.logf("remote setup", "consent state dir unreadable: {s}", .{@errorName(err)});
+        debug_trace.logf("remote setup", "consent state dir unreadable: {t}", .{err});
         return false;
     }) orelse return false;
     defer state_dir.close();
     var repo_dir = (io_mod.openRealDirIfPresent(&state_dir, key) catch |err| {
-        debug_trace.logf("remote setup", "consent repo dir unreadable: {s}", .{@errorName(err)});
+        debug_trace.logf("remote setup", "consent repo dir unreadable: {t}", .{err});
         return false;
     }) orelse return false;
     defer repo_dir.close();
 
     var file = io_mod.openExistingReadOnlyRegularFile(repo_dir.dir, file_name, .no_follow) catch |err| {
-        if (err != error.FileNotFound) debug_trace.logf("remote setup", "consent file unreadable: {s}", .{@errorName(err)});
+        if (err != error.FileNotFound) debug_trace.logf("remote setup", "consent file unreadable: {t}", .{err});
         return false;
     };
     defer file.close(zio);
     const bytes = io_mod.readFileToEnd(arena, &file, max_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            debug_trace.logf("remote setup", "consent file read failed: {s}", .{@errorName(err)});
+            debug_trace.logf("remote setup", "consent file read failed: {t}", .{err});
             return false;
         },
     };

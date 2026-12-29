@@ -227,7 +227,7 @@ const CatalogSignIn = struct {
     /// (tests/tla/session_title/SessionTitle.tla CatalogFirstSendUsesStore).
     fn storedToken(self: *CatalogSignIn, current: []const u8) ?[]const u8 {
         var credential = (auth_runtime.readStoredCredential(self.alloc, self.sign_in) catch |err| {
-            debug_trace.logf("catalog", "model catalog keeps its credential reason=stored_read_failed err={s}", .{@errorName(err)});
+            debug_trace.logf("catalog", "model catalog keeps its credential reason=stored_read_failed err={t}", .{err});
             return null;
         }) orelse return null;
         if (std.mem.eql(u8, credential.token, current)) {
@@ -247,7 +247,7 @@ const CatalogSignIn = struct {
     fn replace(context: *anyopaque, rejected: []const u8) ?[]const u8 {
         const self: *CatalogSignIn = @ptrCast(@alignCast(context));
         const credential = (auth_runtime.storedReplacement(self.alloc, self.sign_in, rejected) catch |err| {
-            debug_trace.logf("catalog", "model catalog falls back reason=stored_read_failed err={s}", .{@errorName(err)});
+            debug_trace.logf("catalog", "model catalog falls back reason=stored_read_failed err={t}", .{err});
             return null;
         }) orelse return null;
         if (self.replacement) |*old| old.deinit(self.alloc);
@@ -770,15 +770,6 @@ pub const Runtime = struct {
         return trigger;
     }
 
-    fn startWarmup(
-        self: *Self,
-        provider: model_catalog.Provider,
-        access: credentials.CatalogAccess,
-        trigger: LoadTrigger,
-    ) void {
-        self.startWarmupWithSharedSignIn(provider, access, trigger, null);
-    }
-
     /// Starts a warmup for `access`. With a shared sign-in, the warmup fetches
     /// with its stored token, and after a 401 tries once more with a stored
     /// token that replaced the rejected one before it falls back to the public
@@ -1148,10 +1139,6 @@ pub const Runtime = struct {
 
     /// Keeps `query` until the catalog load ends, in place of any query held
     /// before it: the newest `/model <name>` wins.
-    pub fn holdModelQuery(self: *Self, query: []const u8) !void {
-        return self.holdModelQueryWithWaitGen(query, 0);
-    }
-
     pub fn holdModelQueryWithWaitGen(self: *Self, query: []const u8, wait_gen: u64) !void {
         const copy = try self.alloc.dupe(u8, query);
         self.dropHeldModelQuery("replaced");
@@ -1217,7 +1204,7 @@ pub const Runtime = struct {
         return self.newestMetadataLocked(model);
     }
 
-    pub const TraceSnapshot = struct {
+    const TraceSnapshot = struct {
         state: []const u8,
         entries: usize,
         /// Null before the first fetch for the current access.
@@ -1493,7 +1480,7 @@ pub const Runtime = struct {
         if (!self.completeFetch(fetch.generation, result)) return;
         if (copy) |file| if (copy_bytes) |bytes| {
             model_catalog_cache.writeBytes(self.alloc, file.home, &file.name, bytes) catch |err| {
-                debug_trace.logf("catalog", "model catalog copy not saved err={s}", .{@errorName(err)});
+                debug_trace.logf("catalog", "model catalog copy not saved err={t}", .{err});
             };
         };
     }
@@ -1518,7 +1505,7 @@ pub const Runtime = struct {
     /// The fetch's own result replaces it as any revalidation does.
     fn adoptCopy(self: *Self, generation: u64, file: CopyFile, access: credentials.CatalogAccess) void {
         var copy = (model_catalog_cache.read(self.alloc, file.home, &file.name) catch |err| {
-            debug_trace.logf("catalog", "model catalog copy not read err={s}", .{@errorName(err)});
+            debug_trace.logf("catalog", "model catalog copy not read err={t}", .{err});
             return;
         }) orelse return;
         self.mutex.lockUncancelable(io_mod.getIo());
@@ -1720,7 +1707,7 @@ fn copyBytes(alloc: Allocator, result: *const model_catalog.FetchResult, access:
     if (loaded.provenance.anonymous_fallback_used or loaded.catalog.items.len == 0) return null;
     if (!std.meta.eql(loaded.provenance.access, model_catalog.AccessMetadata.init(access))) return null;
     return model_catalog_cache.encodeAlloc(alloc, loaded.catalog.items) catch |err| {
-        debug_trace.logf("catalog", "model catalog copy not saved err={s}", .{@errorName(err)});
+        debug_trace.logf("catalog", "model catalog copy not saved err={t}", .{err});
         return null;
     };
 }
@@ -1913,7 +1900,7 @@ fn modelIdListContains(ids: []const []u8, needle: []const u8) bool {
 }
 
 fn authenticatedCatalogAccess(credential: []const u8, team_context: ?[]const u8) credentials.CatalogAccess {
-    return credentials.catalogAccessForCredential(.ai_gateway_api_key, credential, team_context);
+    return credentials.catalogAccessForCredentialAndAccount(.ai_gateway_api_key, credential, team_context, null);
 }
 
 fn testCatalog(alloc: Allocator, model_id: []const u8) !std.ArrayList(model_catalog.ModelCatalogEntry) {
@@ -2054,7 +2041,9 @@ const SavedCopyHome = struct {
         defer model_catalog.freeModelCatalog(alloc, &saved);
         saved.items[0].context_window = saved_context_window;
         const name = model_catalog_cache.fileName("test-scope", .init(access));
-        try model_catalog_cache.write(alloc, home, &name, saved.items);
+        const bytes = try model_catalog_cache.encodeAlloc(alloc, saved.items);
+        defer alloc.free(bytes);
+        try model_catalog_cache.writeBytes(alloc, home, &name, bytes);
         return .{ .tmp = tmp, .home = home };
     }
 
@@ -2080,7 +2069,7 @@ test "a launch's first request reads the saved catalog copy while its fetch is s
     runtime.keepCopiesUnder(saved.home);
     var source = CopyCatalog{ .hold = true };
     const ended_before = FetchesEnded.count.load(.seq_cst);
-    runtime.startWarmup(source.provider(), no_credential_access, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), no_credential_access, .activity, null);
     try source.started.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
 
     // The fetch is held, so only the saved copy can name this window.
@@ -2108,7 +2097,7 @@ test "a model the saved copy does not list waits for the launch's fetch" {
     defer runtime.deinit();
     runtime.keepCopiesUnder(saved.home);
     var source = CopyCatalog{ .hold = true, .model_id = "new/model", .context_window = 555_000 };
-    runtime.startWarmup(source.provider(), no_credential_access, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), no_credential_access, .activity, null);
     try source.started.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
 
     // A cancelled request in that wait ends at once.
@@ -2148,7 +2137,7 @@ test "a model the saved copy does not list reads the fetched list before the UI 
     defer runtime.deinit();
     runtime.keepCopiesUnder(saved.home);
     var source = CopyCatalog{ .hold = true, .model_id = "new/model", .context_window = 555_000 };
-    runtime.startWarmup(source.provider(), no_credential_access, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), no_credential_access, .activity, null);
     try source.started.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
     source.release.set(io_mod.getIo());
     try waitForFetchToSettle(&runtime);
@@ -2167,7 +2156,7 @@ test "a launch effort, a request, and a launch's model wait for the launch's fet
     defer runtime.deinit();
     runtime.keepCopiesUnder(saved.home);
     var source = CopyCatalog{ .hold = true, .model_id = "new/model", .reasoning_effort = types.ReasoningEffort.literal("high") };
-    runtime.startWarmup(source.provider(), no_credential_access, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), no_credential_access, .activity, null);
     try source.started.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
     try std.testing.expect(runtime.isReady());
 
@@ -2207,7 +2196,7 @@ test "a fetch a cancel retired saves no catalog copy" {
     runtime.keepCopiesUnder(home);
     var source = CopyCatalog{ .hold = true, .model_id = "late/model" };
     const ended_before = FetchesEnded.count.load(.seq_cst);
-    runtime.startWarmup(source.provider(), no_credential_access, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), no_credential_access, .activity, null);
     try source.started.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
     runtime.reset();
     source.release.set(io_mod.getIo());
@@ -2226,14 +2215,16 @@ test "a saved catalog copy's Token Pass marks do not answer for the team before 
         defer model_catalog.freeModelCatalog(alloc, &marked);
         marked.items[0].token_pass = true;
         const name = model_catalog_cache.fileName("test-scope", .init(no_credential_access));
-        try model_catalog_cache.write(alloc, saved.home, &name, marked.items);
+        const bytes = try model_catalog_cache.encodeAlloc(alloc, marked.items);
+        defer alloc.free(bytes);
+        try model_catalog_cache.writeBytes(alloc, saved.home, &name, bytes);
     }
     var runtime = Runtime.init(alloc, "/v1/models");
     defer runtime.deinit();
     runtime.keepCopiesUnder(saved.home);
     runtime.adoptSavedTokenPass(.no_pass);
     var source = CopyCatalog{ .hold = true, .model_id = "pass/model", .token_pass = true };
-    runtime.startWarmup(source.provider(), no_credential_access, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), no_credential_access, .activity, null);
     try source.started.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
     try std.testing.expect(runtime.isReady());
     try std.testing.expect(!token_pass_team.catalogAnswers());
@@ -2252,7 +2243,7 @@ test "a failed fetch keeps the saved catalog copy" {
     defer runtime.deinit();
     runtime.keepCopiesUnder(saved.home);
     var source = CopyCatalog{ .fail = true };
-    runtime.startWarmup(source.provider(), no_credential_access, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), no_credential_access, .activity, null);
     try waitForWarmup(&runtime);
     try std.testing.expect(runtime.isReady());
     try std.testing.expectEqualStrings("saved/model", runtime.catalog.items[0].id);
@@ -2275,7 +2266,7 @@ test "a catalog copy saved for another access is not read" {
     defer runtime.deinit();
     runtime.keepCopiesUnder(saved.home);
     var source = CopyCatalog{ .hold = true };
-    runtime.startWarmup(source.provider(), no_credential_access, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), no_credential_access, .activity, null);
     try source.started.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
     try std.testing.expect(!runtime.isReady());
     try std.testing.expect(runtime.isLoading());
@@ -2298,7 +2289,7 @@ test "a public list that answered for a rejected credential is not saved as its 
     provider.copy_scope_fn = CopyCatalog.scope;
     const key_access = authenticatedCatalogAccess("key", null);
     const ended_before = FetchesEnded.count.load(.seq_cst);
-    runtime.startWarmup(provider, key_access, .activity);
+    runtime.startWarmupWithSharedSignIn(provider, key_access, .activity, null);
     try waitForWarmup(&runtime);
     try FetchesEnded.waitFor(ended_before + 1);
     try std.testing.expectEqualStrings("public/model", runtime.catalog.items[0].id);
@@ -2310,8 +2301,8 @@ test "a held model query keeps the newest one and goes stale when its catalog re
     var runtime = Runtime.init(std.testing.allocator, "/v1/models");
     defer runtime.deinit();
     try std.testing.expect(!runtime.holdsModelQuery());
-    try runtime.holdModelQuery("carbon");
-    try runtime.holdModelQuery("neon");
+    try runtime.holdModelQueryWithWaitGen("carbon", 0);
+    try runtime.holdModelQueryWithWaitGen("neon", 0);
     try std.testing.expect(!runtime.heldModelQueryIsStale());
     const taken = runtime.takeHeldModelQuery().?;
     defer std.testing.allocator.free(taken);
@@ -2320,10 +2311,10 @@ test "a held model query keeps the newest one and goes stale when its catalog re
 
     // A provider change, a new credential, and a chat change each leave the
     // query stale; a newer query is not.
-    try runtime.holdModelQuery("carbon");
+    try runtime.holdModelQueryWithWaitGen("carbon", 0);
     runtime.resetForProviderChange();
     try std.testing.expect(runtime.heldModelQueryIsStale());
-    try runtime.holdModelQuery("hydrogen");
+    try runtime.holdModelQueryWithWaitGen("hydrogen", 0);
     try std.testing.expect(!runtime.heldModelQueryIsStale());
     runtime.reset();
     try std.testing.expect(runtime.heldModelQueryIsStale());
@@ -2333,7 +2324,7 @@ test "a held model query keeps the newest one and goes stale when its catalog re
     try std.testing.expect(!runtime.heldModelQueryIsStale());
 
     // deinit frees a query still held.
-    try runtime.holdModelQuery("hydrogen");
+    try runtime.holdModelQueryWithWaitGen("hydrogen", 0);
 }
 
 test "model cache expires successful catalogs only when the provider requests refresh" {
@@ -2373,7 +2364,7 @@ test "model cache clears an old failure after a clean empty refresh" {
     runtime.reset();
 
     var provider = RefreshCatalog{};
-    runtime.startWarmup(provider.provider(), .{ .public_only = .no_credential }, .activity);
+    runtime.startWarmupWithSharedSignIn(provider.provider(), .{ .public_only = .no_credential }, .activity, null);
     try waitForWarmup(&runtime);
 
     try std.testing.expectEqual(@as(usize, 1), provider.calls);
@@ -2555,7 +2546,7 @@ test "model cache: a provider change on the input loop retires a held catalog fe
     defer releaser.join();
     defer stop.store(true, .seq_cst);
 
-    runtime.startWarmup(held.provider(), public, .activity);
+    runtime.startWarmupWithSharedSignIn(held.provider(), public, .activity, null);
     held.waitCalled();
     const reports = input_loop_guard.reportCountForTest();
     input_loop_guard.enter();
@@ -2580,7 +2571,7 @@ test "model cache: a catalog fetch that ends after a cancel never lands in the n
     defer stop.store(true, .seq_cst);
     const ended_before = FetchesEnded.count.load(.seq_cst);
 
-    runtime.startWarmup(held.provider(), public, .activity);
+    runtime.startWarmupWithSharedSignIn(held.provider(), public, .activity, null);
     held.waitCalled();
     // Team preparation hands over a catalog it already fetched.
     var newer = try testCatalog(alloc, "new");
@@ -2614,13 +2605,13 @@ test "model cache serves the cached catalog while it revalidates and adopts the 
     var runtime = Runtime.init(std.testing.allocator, "/v1/models");
     defer runtime.deinit();
     var source = GatedCatalog{};
-    runtime.startWarmup(source.provider(), public, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
     try waitForWarmup(&runtime);
 
     source.model_id = "second";
     source.setOpen(false);
     runtime.last_attempt_ms -= 60_000;
-    runtime.startWarmup(source.provider(), public, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
     try std.testing.expect(fetchInFlight(&runtime));
 
     // Readers keep answering from the cached catalog without waiting.
@@ -2633,7 +2624,7 @@ test "model cache serves the cached catalog while it revalidates and adopts the 
 
     // Another trigger joins the running fetch instead of starting one.
     runtime.last_attempt_ms -= picker_revalidate_floor_ms;
-    runtime.startWarmup(source.provider(), public, .picker_open);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .picker_open, null);
     source.setOpen(true);
     try waitForFetchToSettle(&runtime);
     try std.testing.expectEqual(@as(usize, 2), source.calls.load(.seq_cst));
@@ -2651,12 +2642,12 @@ test "model cache keeps the cached catalog when a revalidation fails" {
     var runtime = Runtime.init(std.testing.allocator, "/v1/models");
     defer runtime.deinit();
     var source = GatedCatalog{};
-    runtime.startWarmup(source.provider(), public, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
     try waitForWarmup(&runtime);
 
     source.fail = true;
     runtime.last_attempt_ms -= 60_000;
-    runtime.startWarmup(source.provider(), public, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
     try waitForWarmup(&runtime);
 
     try std.testing.expectEqual(@as(usize, 2), source.calls.load(.seq_cst));
@@ -2674,18 +2665,18 @@ test "model picker revalidates past the reopen floor while activity waits for th
         var runtime = Runtime.init(std.testing.allocator, "/v1/models");
         defer runtime.deinit();
         var source = GatedCatalog{ .refresh_interval_ms = interval };
-        runtime.startWarmup(source.provider(), public, .activity);
+        runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
         try waitForWarmup(&runtime);
 
-        runtime.startWarmup(source.provider(), public, .activity);
-        runtime.startWarmup(source.provider(), public, .picker_open);
+        runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
+        runtime.startWarmupWithSharedSignIn(source.provider(), public, .picker_open, null);
         try std.testing.expect(!fetchInFlight(&runtime));
         try std.testing.expectEqual(@as(usize, 1), source.calls.load(.seq_cst));
 
         runtime.last_attempt_ms -= picker_revalidate_floor_ms;
-        runtime.startWarmup(source.provider(), public, .activity);
+        runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
         try std.testing.expect(!fetchInFlight(&runtime));
-        runtime.startWarmup(source.provider(), public, .picker_open);
+        runtime.startWarmupWithSharedSignIn(source.provider(), public, .picker_open, null);
         try waitForWarmup(&runtime);
         try std.testing.expectEqual(@as(usize, 2), source.calls.load(.seq_cst));
     }
@@ -2696,7 +2687,7 @@ test "model cache retries a failed catalog behind the failed state so requests w
     var runtime = Runtime.init(std.testing.allocator, "/v1/models");
     defer runtime.deinit();
     var source = GatedCatalog{ .fail = true };
-    runtime.startWarmup(source.provider(), public, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
     try waitForFetchToSettle(&runtime);
     _ = try runtime.pollLoadTransition("");
     try std.testing.expect(runtime.isFailed());
@@ -2704,7 +2695,7 @@ test "model cache retries a failed catalog behind the failed state so requests w
     source.fail = false;
     source.setOpen(false);
     runtime.retry_not_before_ms = model_catalog.clockMs();
-    runtime.startWarmup(source.provider(), public, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
     try std.testing.expect(fetchInFlight(&runtime));
     try std.testing.expect(runtime.isFailed());
     try std.testing.expect(runtime.isLoading());
@@ -2737,7 +2728,7 @@ test "a slow first catalog load holds a request only for the bound, then the cat
     defer runtime.deinit();
     var source = GatedCatalog{};
     source.setOpen(false);
-    runtime.startWarmup(source.provider(), public, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
     try std.testing.expectEqual(ModelCacheState.loading, runtime.state);
 
     // A set cancel flag fails any wait at once, so the error proves the
@@ -2772,7 +2763,7 @@ test "model catalog loading follows each fetch: first load, failed retry, and ba
 
     // The first load is loading while it runs, then fails with no retry in flight.
     source.setOpen(false);
-    runtime.startWarmup(source.provider(), public, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
     try std.testing.expectEqual(ModelCacheState.loading, runtime.state);
     try std.testing.expect(runtime.isLoading());
     try std.testing.expect(!runtime.isFailed());
@@ -2787,7 +2778,7 @@ test "model catalog loading follows each fetch: first load, failed retry, and ba
     // wait, and the picker shows loading while it runs. The retry fails again.
     source.setOpen(false);
     runtime.retry_not_before_ms = model_catalog.clockMs();
-    runtime.startWarmup(source.provider(), public, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
     try std.testing.expect(fetchInFlight(&runtime));
     try std.testing.expectEqual(ModelCacheState.failed, runtime.state);
     try std.testing.expect(runtime.isLoading());
@@ -2804,7 +2795,7 @@ test "model catalog loading follows each fetch: first load, failed retry, and ba
     source.fail = false;
     source.setOpen(false);
     runtime.retry_not_before_ms = model_catalog.clockMs();
-    runtime.startWarmup(source.provider(), public, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
     try std.testing.expect(runtime.isLoading());
     source.setOpen(true);
     try waitForFetchToSettle(&runtime);
@@ -2819,7 +2810,7 @@ test "model catalog loading follows each fetch: first load, failed retry, and ba
     source.model_id = "second";
     source.setOpen(false);
     runtime.last_attempt_ms -= picker_revalidate_floor_ms;
-    runtime.startWarmup(source.provider(), public, .picker_open);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .picker_open, null);
     try std.testing.expect(fetchInFlight(&runtime));
     try std.testing.expectEqual(ModelCacheState.ready, runtime.state);
     try std.testing.expect(!runtime.isLoading());
@@ -2841,19 +2832,19 @@ test "model catalog failures back off every trigger until a success or access ch
     var runtime = Runtime.init(std.testing.allocator, "/v1/models");
     defer runtime.deinit();
     var source = GatedCatalog{ .fail = true };
-    runtime.startWarmup(source.provider(), public, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
     try waitForFetchToSettle(&runtime);
     try std.testing.expectEqual(@as(u32, 1), runtime.failure_streak);
 
     // Neither activity nor the picker fetches during the backoff.
     runtime.last_attempt_ms -= picker_revalidate_floor_ms;
-    runtime.startWarmup(source.provider(), public, .activity);
-    runtime.startWarmup(source.provider(), public, .picker_open);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .picker_open, null);
     try std.testing.expectEqual(@as(usize, 1), source.calls.load(.seq_cst));
 
     runtime.retry_not_before_ms = model_catalog.clockMs();
     const before_second_failure = model_catalog.clockMs();
-    runtime.startWarmup(source.provider(), public, .picker_open);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .picker_open, null);
     try waitForFetchToSettle(&runtime);
     try std.testing.expectEqual(@as(usize, 2), source.calls.load(.seq_cst));
     try std.testing.expectEqual(@as(u32, 2), runtime.failure_streak);
@@ -2862,14 +2853,14 @@ test "model catalog failures back off every trigger until a success or access ch
     // An access change starts over with an immediate load.
     runtime.reset();
     try std.testing.expectEqual(@as(u32, 0), runtime.failure_streak);
-    runtime.startWarmup(source.provider(), public, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
     try waitForFetchToSettle(&runtime);
     try std.testing.expectEqual(@as(usize, 3), source.calls.load(.seq_cst));
 
     // A success clears the backoff.
     source.fail = false;
     runtime.retry_not_before_ms = model_catalog.clockMs();
-    runtime.startWarmup(source.provider(), public, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), public, .activity, null);
     try waitForWarmup(&runtime);
     try std.testing.expectEqual(@as(usize, 4), source.calls.load(.seq_cst));
     try std.testing.expectEqual(@as(u32, 0), runtime.failure_streak);
@@ -2880,16 +2871,16 @@ test "model cache reloads a public catalog whose public reason changes while a r
     var runtime = Runtime.init(std.testing.allocator, "/v1/models");
     defer runtime.deinit();
     var source = GatedCatalog{};
-    runtime.startWarmup(source.provider(), .{ .public_only = .fx_login_refresh_required }, .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), .{ .public_only = .fx_login_refresh_required }, .activity, null);
     try waitForWarmup(&runtime);
 
     source.setOpen(false);
     runtime.last_attempt_ms -= picker_revalidate_floor_ms;
-    runtime.startWarmup(source.provider(), .{ .public_only = .fx_login_refresh_required }, .picker_open);
+    runtime.startWarmupWithSharedSignIn(source.provider(), .{ .public_only = .fx_login_refresh_required }, .picker_open, null);
     try std.testing.expect(fetchInFlight(&runtime));
 
     // The refresh started under the old reason must not land over the new one.
-    runtime.startWarmup(source.provider(), credentials.catalogAccessAfterRefreshFailure(.fx_login), .activity);
+    runtime.startWarmupWithSharedSignIn(source.provider(), credentials.catalogAccessAfterRefreshFailure(.fx_login), .activity, null);
     source.setOpen(true);
     try waitForWarmup(&runtime);
     try std.testing.expectEqual(@as(usize, 3), source.calls.load(.seq_cst));
@@ -2974,7 +2965,7 @@ test "model cache fetches with the stored token of a shared sign-in and never re
     var home: stored_login_testing.StoredLoginHome = undefined;
     try home.install(alloc);
     defer home.deinit();
-    const access = credentials.catalogAccessForCredential(.fx_login, "launch-token", "team-a");
+    const access = credentials.catalogAccessForCredentialAndAccount(.fx_login, "launch-token", "team-a", null);
     const sign_in: auth_runtime.SharedSignIn = .{ .source = .fx_login, .team = "team-a" };
 
     // Another fx process refreshed the login after this one read it.
@@ -3039,7 +3030,7 @@ test "model cache projects anonymous fallback provenance for 401 and 403" {
             .fallback_model = "public/fallback",
         };
 
-        runtime.startWarmup(provider.provider(), authenticatedCatalogAccess("rejected-key", "team_123"), .activity);
+        runtime.startWarmupWithSharedSignIn(provider.provider(), authenticatedCatalogAccess("rejected-key", "team_123"), .activity, null);
         try waitForWarmup(&runtime);
 
         const provenance = runtime.outcome.loaded.?;
@@ -3059,7 +3050,7 @@ test "model cache projects anonymous fallback provenance for 401 and 403" {
         try std.testing.expectEqual(model_catalog.FailureCategory.authentication, runtime.menu.catalog_state.failure.?.category);
         try std.testing.expect(!runtime.menu.catalog_state.failure.?.retryable);
 
-        runtime.startWarmup(provider.provider(), authenticatedCatalogAccess("rejected-key", "team_123"), .activity);
+        runtime.startWarmupWithSharedSignIn(provider.provider(), authenticatedCatalogAccess("rejected-key", "team_123"), .activity, null);
         try std.testing.expectEqual(@as(usize, 2), provider.calls);
     }
 }
@@ -3078,7 +3069,7 @@ test "model cache catalog auth refresh preserves the last public catalog" {
         .category = .authentication,
         .http_status = .forbidden,
     } };
-    runtime.startWarmup(refresh_provider.provider(), authenticatedCatalogAccess("rejected-key", "team_123"), .activity);
+    runtime.startWarmupWithSharedSignIn(refresh_provider.provider(), authenticatedCatalogAccess("rejected-key", "team_123"), .activity, null);
     try waitForWarmup(&runtime);
 
     try std.testing.expectEqual(@as(usize, 2), refresh_provider.calls);
@@ -3096,7 +3087,7 @@ test "model cache catalog auth refresh preserves the last public catalog" {
         .category = .transport,
         .retryable = true,
     } };
-    runtime.startWarmup(failed_provider.provider(), authenticatedCatalogAccess("test-key", "team_123"), .activity);
+    runtime.startWarmupWithSharedSignIn(failed_provider.provider(), authenticatedCatalogAccess("test-key", "team_123"), .activity, null);
     try waitForWarmup(&runtime);
     try std.testing.expectEqual(@as(usize, 1), failed_provider.calls);
     try std.testing.expectEqual(model_catalog.AccessLevel.public_only, runtime.outcome.loaded.?.access.level);
@@ -3111,10 +3102,10 @@ test "model cache catalog auth refresh preserves the last public catalog" {
     try std.testing.expect(runtime.menu.catalog_state.failure.?.retryable);
     runtime.closeMenu();
     // The retained catalog retries once the failure backoff runs out.
-    runtime.startWarmup(failed_provider.provider(), authenticatedCatalogAccess("test-key", "team_123"), .activity);
+    runtime.startWarmupWithSharedSignIn(failed_provider.provider(), authenticatedCatalogAccess("test-key", "team_123"), .activity, null);
     try std.testing.expectEqual(@as(usize, 1), failed_provider.calls);
     runtime.retry_not_before_ms = model_catalog.clockMs();
-    runtime.startWarmup(failed_provider.provider(), authenticatedCatalogAccess("test-key", "team_123"), .activity);
+    runtime.startWarmupWithSharedSignIn(failed_provider.provider(), authenticatedCatalogAccess("test-key", "team_123"), .activity, null);
     try waitForWarmup(&runtime);
     try std.testing.expectEqual(@as(usize, 2), failed_provider.calls);
     try std.testing.expect(runtime.outcome.last_failure == null);
@@ -3127,7 +3118,7 @@ test "model cache refetches effective access across auth and team changes" {
     const public_access: credentials.CatalogAccess = .{ .public_only = .no_credential };
     const team_a_access = authenticatedCatalogAccess("team-key", "team_a");
     const team_b_access = authenticatedCatalogAccess("team-key", "team_b");
-    const fx_login_access = credentials.catalogAccessForCredential(.fx_login, "login-token", "ignored-team");
+    const fx_login_access = credentials.catalogAccessForCredentialAndAccount(.fx_login, "login-token", "ignored-team", null);
     const cases = [_]struct { access: credentials.CatalogAccess, model_id: []const u8 }{
         .{ .access = public_access, .model_id = "public/original" },
         .{ .access = team_a_access, .model_id = "private/team-a" },
@@ -3142,7 +3133,7 @@ test "model cache refetches effective access across auth and team changes" {
     for (cases, 0..) |case, index| {
         if (index > 0) runtime.reset();
         provider.model_id = case.model_id;
-        runtime.startWarmup(provider.provider(), case.access, .activity);
+        runtime.startWarmupWithSharedSignIn(provider.provider(), case.access, .activity, null);
         try waitForWarmup(&runtime);
 
         const expected_access = model_catalog.AccessMetadata.init(case.access);
@@ -3176,15 +3167,16 @@ test "model cache reloads a ready authenticated catalog after fx login access do
         var runtime = Runtime.init(std.testing.allocator, "/v1/models");
         defer runtime.deinit();
         var private_provider = AuthChangeCatalog{ .model_id = "private/team-model" };
-        runtime.startWarmup(
+        runtime.startWarmupWithSharedSignIn(
             private_provider.provider(),
-            credentials.catalogAccessForCredential(.fx_login, "login-token", "team_123"),
+            credentials.catalogAccessForCredentialAndAccount(.fx_login, "login-token", "team_123", null),
             .activity,
+            null,
         );
         try waitForWarmup(&runtime);
 
         var public_provider = AuthChangeCatalog{ .model_id = "public/base-model" };
-        runtime.startWarmup(public_provider.provider(), case.access, .activity);
+        runtime.startWarmupWithSharedSignIn(public_provider.provider(), case.access, .activity, null);
         try waitForWarmup(&runtime);
 
         try std.testing.expectEqual(@as(usize, 1), public_provider.calls);
@@ -3200,14 +3192,15 @@ test "model cache reuses a ready public catalog when only its public reason chan
     var runtime = Runtime.init(std.testing.allocator, "/v1/models");
     defer runtime.deinit();
     var initial_provider = AuthChangeCatalog{ .model_id = "public/base-model" };
-    runtime.startWarmup(initial_provider.provider(), .{ .public_only = .fx_login_refresh_required }, .activity);
+    runtime.startWarmupWithSharedSignIn(initial_provider.provider(), .{ .public_only = .fx_login_refresh_required }, .activity, null);
     try waitForWarmup(&runtime);
 
     var unused_provider = AuthChangeCatalog{ .model_id = "public/redundant-model" };
-    runtime.startWarmup(
+    runtime.startWarmupWithSharedSignIn(
         unused_provider.provider(),
         credentials.catalogAccessAfterRefreshFailure(.fx_login),
         .activity,
+        null,
     );
 
     try std.testing.expectEqual(@as(usize, 0), unused_provider.calls);
@@ -3223,7 +3216,7 @@ test "model cache auth change prevents a stale load from replacing the newer cat
     var runtime = Runtime.init(std.testing.allocator, "/v1/models");
     defer runtime.deinit();
     var stale = StaleCatalog{};
-    runtime.startWarmup(stale.provider(), .{ .public_only = .no_credential }, .activity);
+    runtime.startWarmupWithSharedSignIn(stale.provider(), .{ .public_only = .no_credential }, .activity, null);
 
     try stale.started.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
 
@@ -3231,7 +3224,7 @@ test "model cache auth change prevents a stale load from replacing the newer cat
     runtime.reset();
 
     var current = RefreshCatalog{ .fallback_model = "private/current" };
-    runtime.startWarmup(current.provider(), authenticatedCatalogAccess("current-key", "team_current"), .activity);
+    runtime.startWarmupWithSharedSignIn(current.provider(), authenticatedCatalogAccess("current-key", "team_current"), .activity, null);
     try waitForWarmup(&runtime);
     // The stale load ends after the reset returned; its catalog is dropped.
     try FetchesEnded.waitFor(ended_before + 2);
@@ -3331,7 +3324,7 @@ fn runRepeatedAuthChangeCycle(iteration: usize) !void {
     defer runtime.deinit();
 
     var stale = StaleCatalog{};
-    runtime.startWarmup(stale.provider(), .{ .public_only = .no_credential }, .activity);
+    runtime.startWarmupWithSharedSignIn(stale.provider(), .{ .public_only = .no_credential }, .activity, null);
     try stale.started.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
 
     const ended_before = FetchesEnded.count.load(.seq_cst);
@@ -3340,7 +3333,7 @@ fn runRepeatedAuthChangeCycle(iteration: usize) !void {
     const model_id = if (iteration % 2 == 0) "private/repeated-a" else "private/repeated-b";
     const team = if (iteration % 2 == 0) "team_a" else "team_b";
     var current = RefreshCatalog{ .fallback_model = model_id };
-    runtime.startWarmup(current.provider(), authenticatedCatalogAccess("current-key", team), .activity);
+    runtime.startWarmupWithSharedSignIn(current.provider(), authenticatedCatalogAccess("current-key", team), .activity, null);
     try waitForWarmup(&runtime);
     // The stale load ends after the reset returned; its catalog is dropped.
     try FetchesEnded.waitFor(ended_before + 2);
@@ -3375,7 +3368,7 @@ test "model cache warmup publishes a snapshot and filtered completion" {
 
     var runtime = Runtime.init(std.testing.allocator, "/v1/models");
     defer runtime.deinit();
-    runtime.startWarmup(test_builtin_gateway.model_catalog_provider, authenticatedCatalogAccess("test-key", "team_123"), .activity);
+    runtime.startWarmupWithSharedSignIn(test_builtin_gateway.model_catalog_provider, authenticatedCatalogAccess("test-key", "team_123"), .activity, null);
     try waitForWarmup(&runtime);
 
     const provenance = runtime.outcome.loaded.?;
@@ -3399,9 +3392,6 @@ test "model cache warmup publishes a snapshot and filtered completion" {
     try std.testing.expect(metadata.supports_reasoning);
     try std.testing.expect(metadata.supports_vision);
     try std.testing.expect(metadata.supports_file_input);
-    try std.testing.expect(metadata.supports_web_search);
-    try std.testing.expect(metadata.supports_explicit_caching);
-    try std.testing.expect(metadata.supports_implicit_caching);
     try std.testing.expectEqual(@as(?u32, 256_000), metadata.context_window);
     try std.testing.expectEqual(@as(?u32, 32_000), metadata.max_output_tokens);
 
@@ -3500,7 +3490,6 @@ test "model menu owns resolved catalog state and filters without changing catalo
     // The catalog claims the tier, but the model is off the openai/ route, so the menu shows no Ultrafast badge.
     try std.testing.expect(!runtime.menu.itemAt("", 1).?.capabilities.supports_ultrafast_mode);
     try std.testing.expect(runtime.menu.itemAt("", 1).?.capabilities.supports_file_input);
-    try std.testing.expect(runtime.menu.itemAt("", 1).?.capabilities.supports_web_search);
 
     runtime.menu.resetForQuery();
     try std.testing.expectEqual(@as(usize, 1), runtime.menu.filteredItemCount("BLUE"));
@@ -3781,7 +3770,7 @@ test "model cache completion hydrates an open menu and reports once" {
 
     var runtime = Runtime.init(std.testing.allocator, "/v1/models");
     defer runtime.deinit();
-    runtime.startWarmup(test_builtin_gateway.model_catalog_provider, authenticatedCatalogAccess("test-key", "team_123"), .activity);
+    runtime.startWarmupWithSharedSignIn(test_builtin_gateway.model_catalog_provider, authenticatedCatalogAccess("test-key", "team_123"), .activity, null);
     try runtime.openMenu();
     try std.testing.expectEqual(ModelMenuLoadState.loading, runtime.menu.load_state);
 
@@ -3908,7 +3897,7 @@ test "model cache reset replaces ready public catalog with team catalog" {
         const env = try TestEnv.install(std.testing.allocator, models_url);
         defer env.deinit();
 
-        runtime.startWarmup(test_builtin_gateway.model_catalog_provider, .{ .public_only = .no_credential }, .activity);
+        runtime.startWarmupWithSharedSignIn(test_builtin_gateway.model_catalog_provider, .{ .public_only = .no_credential }, .activity, null);
         try waitForWarmup(&runtime);
 
         var snapshot = (try runtime.snapshotCachedModelIds(std.testing.allocator)).?;
@@ -3935,7 +3924,7 @@ test "model cache reset replaces ready public catalog with team catalog" {
         const env = try TestEnv.install(std.testing.allocator, models_url);
         defer env.deinit();
 
-        runtime.startWarmup(test_builtin_gateway.model_catalog_provider, authenticatedCatalogAccess("team-key", "team_123"), .activity);
+        runtime.startWarmupWithSharedSignIn(test_builtin_gateway.model_catalog_provider, authenticatedCatalogAccess("team-key", "team_123"), .activity, null);
         try waitForWarmup(&runtime);
 
         var snapshot = (try runtime.snapshotCachedModelIds(std.testing.allocator)).?;
@@ -4135,7 +4124,7 @@ test "model menu keeps sanitized display name while selecting raw model id" {
 
     var runtime = Runtime.init(alloc, "/v1/models");
     defer runtime.deinit();
-    runtime.adoptOwnedCatalog(credentials.catalogAccessForCredential(.gemini_api_key, "AIza-key", null), &entries, true, .google);
+    runtime.adoptOwnedCatalog(credentials.catalogAccessForCredentialAndAccount(.gemini_api_key, "AIza-key", null, null), &entries, true, .google);
     try runtime.openMenu();
 
     try std.testing.expect(runtime.menu.shows_display_names);
@@ -4162,7 +4151,7 @@ test "model menu shows no Ultrafast badge for a catalog entry adopted under a no
 
     var runtime = Runtime.init(alloc, "/v1/models");
     defer runtime.deinit();
-    runtime.adoptOwnedCatalog(credentials.catalogAccessForCredential(.gemini_api_key, "AIza-key", null), &entries, false, .google);
+    runtime.adoptOwnedCatalog(credentials.catalogAccessForCredentialAndAccount(.gemini_api_key, "AIza-key", null, null), &entries, false, .google);
     try runtime.openMenu();
 
     try std.testing.expectEqual(@as(usize, 1), runtime.menu.filteredItemCount(""));
@@ -4181,7 +4170,7 @@ test "model menu hides catalog display names and searches only ids when shows_di
 
     var runtime = Runtime.init(alloc, "/v1/models");
     defer runtime.deinit();
-    runtime.adoptOwnedCatalog(credentials.catalogAccessForCredential(.ai_gateway_api_key, "gw-key", null), &entries, false, .gateway);
+    runtime.adoptOwnedCatalog(credentials.catalogAccessForCredentialAndAccount(.ai_gateway_api_key, "gw-key", null, null), &entries, false, .gateway);
     try runtime.openMenu();
 
     try std.testing.expect(!runtime.menu.shows_display_names);

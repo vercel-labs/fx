@@ -2246,7 +2246,7 @@ pub const Page = struct {
     /// Reading stopped at a damaged line: nothing past it can be trusted.
     damaged: bool,
 
-    pub fn deinit(page: *Page) void {
+    pub noinline fn deinit(page: *Page) void {
         page.arena.deinit();
     }
 };
@@ -3118,9 +3118,10 @@ fn copyFolded(
 
 const DeleteError = error{ NotFound, Busy, OutOfMemory } || storage.IoFault;
 
-/// The child ids a session owns, from its `child_spawned` lines. The
+/// Test-only: the child ids a session owns, from its `child_spawned` lines. The
 /// caller frees each id and the list.
 pub fn childrenOf(env: *const Env, id_: []const u8) DeleteError![][]u8 {
+    if (comptime !builtin.is_test) @compileError("childrenOf is test-only");
     const s = env.s;
     const gpa = env.gpa;
     if (!schema.validId(id_)) return error.NotFound;
@@ -3224,6 +3225,7 @@ pub fn isBusy(env: *const Env, id_: []const u8) DeleteError!bool {
 /// `forked_from.seq` are copies of its source's, and so are the children they name (`Identity.forkSeq`).
 /// A log whose first line is not a readable `session_created` owns none.
 fn collectChildren(env: *const Env, dir: storage.Dir, out: *std.ArrayList([]u8)) DeleteError!void {
+    if (comptime !builtin.is_test) @compileError("collectChildren is test-only");
     const s = env.s;
     const gpa = env.gpa;
     const file = s.openFile(dir, "log.jsonl", .read_only) catch |err| return switch (err) {
@@ -4022,7 +4024,7 @@ const session_tests = struct {
     }
 
     test "a cancel on a disk that filled after the turn's first write lands in the log's reserve, synced, and survives a power loss (D117)" {
-        if (!hooks or !storage.reserve_supported) return error.SkipZigTest;
+        if (!hooks or !storage.reserve_supported_for_test) return error.SkipZigTest;
         var t: TestEnv = undefined;
         t.init(.{});
         defer t.deinit();
@@ -4064,7 +4066,7 @@ const session_tests = struct {
     }
 
     test "a snapshot the full disk has no room for touches nothing and fails nothing, and the mark still lands after the next refused write (D117, D114)" {
-        if (!hooks or !storage.reserve_supported) return error.SkipZigTest;
+        if (!hooks or !storage.reserve_supported_for_test) return error.SkipZigTest;
         var t: TestEnv = undefined;
         t.init(.{ .snapshot_every_bytes = 1 });
         defer t.deinit();
@@ -4100,7 +4102,7 @@ const session_tests = struct {
     }
 
     test "a sync that failed after the full disk's clean refusal leaves the log's bytes unknown, so the reserve takes no mark (D40, D117)" {
-        if (!hooks or !storage.reserve_supported) return error.SkipZigTest;
+        if (!hooks or !storage.reserve_supported_for_test) return error.SkipZigTest;
         var t: TestEnv = undefined;
         t.init(.{});
         defer t.deinit();

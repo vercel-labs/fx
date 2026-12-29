@@ -15,7 +15,6 @@ pub const CandidateResolution = struct {
 pub const FramePlan = struct {
     layout: frame_layout.FrameLayout,
     scroll_plan: frame_scroll_plan.FrameScrollPlan,
-    iterations: usize,
 };
 
 pub fn solve(
@@ -79,7 +78,6 @@ pub fn solve(
             return .{
                 .layout = candidate,
                 .scroll_plan = scroll_plan,
-                .iterations = iteration,
             };
         }
         previous_candidate = .{
@@ -146,8 +144,6 @@ fn fixedPointTestInput(
             .content_bottom = terminal_rows -| 4,
             .divider_top_row = terminal_rows -| 3,
             .input_row = terminal_rows -| 2,
-            .divider_bottom_row = terminal_rows -| 1,
-            .hint_row = terminal_rows,
         },
         .owned_top = owned_top,
         .footer = .{
@@ -177,7 +173,7 @@ test "frame fixed point releases footer only growth" {
     var ctx = FixedPointTestContext{};
     const fixed_point = try solveFixedPointForTest(&ctx, fixedPointTestInput(12, 8, 0, 6, .transcript));
 
-    try std.testing.expectEqual(@as(usize, 1), fixed_point.iterations);
+    try std.testing.expectEqual(@as(usize, 1), ctx.calls);
     try std.testing.expectEqual(@as(u16, 7), fixed_point.layout.owned_top);
     try std.testing.expectEqual(@as(u16, 1), fixed_point.scroll_plan.preserved_release_rows);
     try std.testing.expectEqual(@as(u16, 0), fixed_point.scroll_plan.requested_inline_advance_rows);
@@ -187,7 +183,7 @@ test "frame fixed point releases preserved rows before inline advancement" {
     var ctx = FixedPointTestContext{ .inline_advance_rows = 3 };
     const fixed_point = try solveFixedPointForTest(&ctx, fixedPointTestInput(12, 5, 1, 3, .transcript));
 
-    try std.testing.expectEqual(@as(usize, 3), fixed_point.iterations);
+    try std.testing.expectEqual(@as(usize, 3), ctx.calls);
     try std.testing.expectEqualSlices(u16, &.{ 5, 2, 1 }, ctx.candidate_tops[0..ctx.calls]);
     try std.testing.expectEqual(@as(u16, 1), fixed_point.layout.owned_top);
     try std.testing.expectEqual(@as(u16, 7), fixed_point.scroll_plan.terminal_scroll_rows);
@@ -197,7 +193,7 @@ test "frame fixed point compacts a same-owner prepared projection" {
     var ctx = FixedPointTestContext{ .prepared_occupied_rows = 9 };
     const fixed_point = try solveFixedPointForTest(&ctx, fixedPointTestInput(20, 1, 15, 4, .transcript));
 
-    try std.testing.expectEqual(@as(usize, 2), fixed_point.iterations);
+    try std.testing.expectEqual(@as(usize, 2), ctx.calls);
     try std.testing.expectEqualSlices(u16, &.{ 1, 1 }, ctx.candidate_tops[0..ctx.calls]);
     try std.testing.expectEqualSlices(u16, &.{ 15, 9 }, ctx.candidate_transcript_rows[0..ctx.calls]);
     try std.testing.expectEqual(frame_layout.FrameRect{ .top = 1, .bottom = 9 }, fixed_point.layout.transcript_area);
@@ -231,7 +227,7 @@ test "frame fixed point resolves final extent after merging scroll plan" {
         fixedPointTestInput(20, 1, 15, 4, .transcript),
     );
 
-    try std.testing.expectEqual(@as(usize, 2), fixed_point.iterations);
+    try std.testing.expectEqual(@as(usize, 2), ctx.calls);
     try std.testing.expectEqual(ctx.calls, ctx.resolution_calls);
     try std.testing.expectEqualSlices(
         u32,
@@ -243,12 +239,11 @@ test "frame fixed point resolves final extent after merging scroll plan" {
 
 test "frame fixed point compacts prepared extent before target resolution" {
     var ctx = FixedPointTestContext{ .prepared_occupied_rows = 9 };
-    const fixed_point = try solveFixedPointForTest(
+    _ = try solveFixedPointForTest(
         &ctx,
         fixedPointTestInput(20, 1, 15, 4, .transcript),
     );
 
-    try std.testing.expectEqual(@as(usize, 2), fixed_point.iterations);
     try std.testing.expectEqual(@as(usize, 2), ctx.calls);
     try std.testing.expectEqual(@as(usize, 1), ctx.resolution_calls);
     try std.testing.expectEqualSlices(u16, &.{ 15, 9 }, ctx.candidate_transcript_rows[0..ctx.calls]);
@@ -258,7 +253,7 @@ test "frame fixed point permits document movement beyond terminal height" {
     var ctx = FixedPointTestContext{ .inline_advance_rows = 7 };
     const fixed_point = try solveFixedPointForTest(&ctx, fixedPointTestInput(4, 1, 1, 2, .transcript));
 
-    try std.testing.expectEqual(@as(usize, 1), fixed_point.iterations);
+    try std.testing.expectEqual(@as(usize, 1), ctx.calls);
     try std.testing.expectEqual(@as(u16, 7), fixed_point.scroll_plan.terminal_scroll_rows);
     try std.testing.expectEqual(@as(u16, 0), fixed_point.scroll_plan.remaining_inline_advance_rows);
 }
@@ -273,9 +268,9 @@ test "frame fixed point shared footer growth paths use fixed point release" {
     }
 }
 
-test "frame fixed point subagent growth uses fixed point release" {
+test "frame fixed point transcript body growth uses fixed point release" {
     var ctx = FixedPointTestContext{};
-    const fixed_point = try solveFixedPointForTest(&ctx, fixedPointTestInput(12, 8, 8, 4, .subagent_panel));
+    const fixed_point = try solveFixedPointForTest(&ctx, fixedPointTestInput(12, 8, 8, 4, .transcript));
 
     try std.testing.expect(fixed_point.scroll_plan.preserved_release_rows > 0);
     try std.testing.expectEqual(fixed_point.layout.owned_top, fixed_point.scroll_plan.post_scroll_owned_top);

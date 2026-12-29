@@ -17,10 +17,6 @@ pub const strike_close = "\x1b[29m";
 pub var inline_code_open: []const u8 = shared_theme.fx_dark.inline_code_open;
 pub var inline_code_close: []const u8 = "\x1b[39m";
 
-pub fn setInlineCodeTheme(light: bool) void {
-    applyTheme(shared_theme.builtin(light));
-}
-
 pub fn applyTheme(theme: shared_theme.Theme) void {
     inline_code_open = theme.inline_code_open;
     task_completed_open = theme.task_completed_open;
@@ -34,7 +30,7 @@ pub fn applyTheme(theme: shared_theme.Theme) void {
 /// (`heading`, `quote`, `list_marker`, `rule`) empty, as the builtins do.
 const Unthemed = enum { dim, plain };
 
-pub const Mark = struct { open: []const u8, close: []const u8 };
+const Mark = struct { open: []const u8, close: []const u8 };
 
 /// The open and close for a markdown structure color from the active theme,
 /// or the historical look when the theme leaves it empty.

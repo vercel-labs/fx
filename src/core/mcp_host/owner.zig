@@ -108,9 +108,6 @@ fn hashPart(hash: *std.crypto.hash.sha2.Sha256, part: []const u8) void {
 
 /// How long the owner waits for a client to reconnect after the last one left.
 pub const exit_grace_ms: i64 = 500;
-/// Polling interval used only by test-only `serve()` to observe its caller's
-/// external atomic `stop` flag (`run()` blocks on `poll(..., -1)`).
-const poll_ms = 20;
 /// Upper bound on an idle `ownerLoop` wait; events, disconnects, and shutdown
 /// wake `engine` immediately via `Bell.ring`.
 const idle_wait_ms: u32 = 60_000;
@@ -638,7 +635,7 @@ const Owner = struct {
             o.gpa.free(frame);
             // What this frame carried (a call's end, a status, a tool page) is
             // gone with it; the session hears nothing more for it.
-            debug_trace.logf("mcp-owner", "owner frame dropped reason=queue append err={s} client={d} frame={s} bytes={d}", .{ @errorName(err), @backingInt(conn.id), what, frame.len });
+            debug_trace.logf("mcp-owner", "owner frame dropped reason=queue append err={t} client={d} frame={s} bytes={d}", .{ err, @backingInt(conn.id), what, frame.len });
             return;
         };
         conn.queued_bytes += frame.len;
@@ -850,7 +847,7 @@ fn reloadEngine(owner: *Owner, engine_value: *engine.Engine, a: Allocator) void 
     };
     for (owner.engine_configs.items, configs) |entry, *config| config.* = entry.config;
     engine_value.reload(configs) catch |err| {
-        debug_trace.logf("mcp-owner", "owner engine not reloaded reason={s} configs={d}", .{ @errorName(err), configs.len });
+        debug_trace.logf("mcp-owner", "owner engine not reloaded reason={t} configs={d}", .{ err, configs.len });
     };
 }
 
@@ -868,7 +865,7 @@ fn removeEngineConfig(owner: *Owner, engine_value: *engine.Engine, a: Allocator,
         at += 1;
     }
     engine_value.reload(configs) catch |err| {
-        debug_trace.logf("mcp-owner", "owner engine slot not dropped reason={s} key={s}", .{ @errorName(err), key[0..] });
+        debug_trace.logf("mcp-owner", "owner engine slot not dropped reason={t} key={s}", .{ err, key[0..] });
         return false;
     };
     var removed = owner.engine_configs.orderedRemove(index);
@@ -925,7 +922,7 @@ const ready_byte = [_]u8{1};
 fn signalReadyOnFd(io: std.Io, fd: std.posix.fd_t) void {
     const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
     const stat = file.stat(io) catch |err| {
-        debug_trace.logf("mcp-owner", "event=owner_ready_skipped reason=stat err={s}", .{@errorName(err)});
+        debug_trace.logf("mcp-owner", "event=owner_ready_skipped reason=stat err={t}", .{err});
         return;
     };
     if (stat.kind != .named_pipe) return;
@@ -977,9 +974,10 @@ fn signalReadyOnFd(io: std.Io, fd: std.posix.fd_t) void {
     }
 }
 
-/// Serves until the last client has been gone for `exit_grace_ms` or `stop`
-/// is set. `error.LockBusy` means another owner holds the lock.
+/// Test only: serves until the last client has been gone for `exit_grace_ms`
+/// or `stop` is set. `error.LockBusy` means another owner holds the lock.
 pub fn serve(io: std.Io, gpa: Allocator, fx_home: []const u8, stop: *std.atomic.Value(bool), client_version: []const u8) !void {
+    if (!builtin.is_test) @compileError("serve is for tests");
     return serveInternal(io, gpa, fx_home, stop, client_version, false);
 }
 
@@ -1027,7 +1025,7 @@ fn serveInternal(
     // made 0700 still keeps them out when this mode can't be set, so the
     // failure is logged rather than ignored or fatal.
     std.Io.Dir.cwd().setFilePermissions(io, socket_path, .fromMode(0o600), .{ .follow_symlinks = false }) catch |err| {
-        debug_trace.logf("mcp-owner", "owner socket not private reason=set mode err={s}", .{@errorName(err)});
+        debug_trace.logf("mcp-owner", "owner socket not private reason=set mode err={t}", .{err});
     };
     if (comptime builtin.is_test) {
         if (owner_test_controls.on_listening_hook) |hook| hook(io);
@@ -1054,8 +1052,8 @@ fn serveInternal(
 
     // In production (`run()`), every stop source writes to `wake_pipe[1]`, so
     // `poll` sleeps with `-1` and zero spin. Test-only `serve()` keeps its
-    // external atomic `stop` pointer and polls it every `poll_ms`.
-    const accept_timeout_ms: i32 = if (signal_stdout) -1 else poll_ms;
+    // external atomic `stop` pointer and polls it every 20 ms.
+    const accept_timeout_ms: i32 = if (comptime !builtin.is_test) -1 else if (signal_stdout) -1 else 20;
     while (!owner.stopping()) {
         var fds = [_]std.posix.pollfd{
             .{ .fd = listener.socket.handle, .events = std.posix.POLL.IN, .revents = 0 },
@@ -1082,13 +1080,13 @@ fn serveInternal(
         }
         const stream = listener.accept(io) catch |err| {
             if (owner.stopping()) break;
-            debug_trace.logf("mcp-owner", "owner accept failed err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp-owner", "owner accept failed err={t}", .{err});
             continue;
         };
         // The connection owns the stream once it is taken, and closes it on
         // any failure of its own.
         owner.addConnection(stream) catch |err| {
-            debug_trace.logf("mcp-owner", "owner connection refused err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp-owner", "owner connection refused err={t}", .{err});
         };
     }
 
@@ -1263,7 +1261,7 @@ fn ownerLoop(owner: *Owner) void {
         .gate = mcp.core.engine.limitsFor(idle_control.idleMs()),
         .judge = dropped_tools.judge(&owner.gpa),
     }, &.{}) catch |err| {
-        debug_trace.logf("mcp-owner", "owner engine did not start err={s}", .{@errorName(err)});
+        debug_trace.logf("mcp-owner", "owner engine did not start err={t}", .{err});
         owner.requestStop();
         return;
     };
@@ -1279,7 +1277,7 @@ fn ownerLoop(owner: *Owner) void {
         owner.mutex.unlock(io);
     }
     const state = gpa.create(core.State) catch |err| {
-        debug_trace.logf("mcp-owner", "owner route table did not allocate err={s}", .{@errorName(err)});
+        debug_trace.logf("mcp-owner", "owner route table did not allocate err={t}", .{err});
         owner.requestStop();
         return;
     };
@@ -1350,7 +1348,7 @@ fn ownerLoop(owner: *Owner) void {
                 stepEngineEvent(owner, state, &engine_value, &scratch, event);
             }
         } else |err| {
-            debug_trace.logf("mcp-owner", "owner engine step failed err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp-owner", "owner engine step failed err={t}", .{err});
         }
         owner.reapConnections();
         owner.mutex.lockUncancelable(io);
@@ -1405,7 +1403,7 @@ fn frameThatEndsTheCall(message: wire.OwnerMessage) ?wire.OwnerMessage {
 fn sendFrame(owner: *Owner, conn: *Connection, message: wire.OwnerMessage, a: Allocator) void {
     const what = @tagName(std.meta.activeTag(message));
     const frame = wire.encode(owner.gpa, message) catch |err| {
-        debug_trace.logf("mcp-owner", "owner frame dropped kind={s} {s} err={s}", .{ what, frameAbout(a, message) catch "?", @errorName(err) });
+        debug_trace.logf("mcp-owner", "owner frame dropped kind={s} {s} err={t}", .{ what, frameAbout(a, message) catch "?", err });
         const end = frameThatEndsTheCall(message) orelse return;
         const small = wire.encode(owner.gpa, end) catch return;
         owner.enqueue(conn, small, "called");
@@ -1459,7 +1457,7 @@ fn apply(owner: *Owner, state: *core.State, engine_value: *engine.Engine, scratc
         },
         .need => |need| {
             engine_value.needTools(&need.key) catch |err| {
-                debug_trace.logf("mcp-owner", "owner tool list not started err={s}", .{@errorName(err)});
+                debug_trace.logf("mcp-owner", "owner tool list not started err={t}", .{err});
                 continue;
             };
             // A ready server that lists its first tools again (its first list
@@ -1476,7 +1474,7 @@ fn apply(owner: *Owner, state: *core.State, engine_value: *engine.Engine, scratc
         },
         .call => |call| {
             const handle = engine_value.call(&call.key, call.tool, call.arguments) catch |err| {
-                debug_trace.logf("mcp-owner", "owner call not issued err={s}", .{@errorName(err)});
+                debug_trace.logf("mcp-owner", "owner call not issued err={t}", .{err});
                 owner.push(.{ .core = .{ .issue_failed = .{ .call = call.call } } });
                 continue;
             };
@@ -1486,7 +1484,7 @@ fn apply(owner: *Owner, state: *core.State, engine_value: *engine.Engine, scratc
             // A session asked to end its call: say when the engine didn't take
             // the cancel, since the call then runs on for its deadline.
             engine_value.cancel(cancel.handle) catch |err| {
-                debug_trace.logf("mcp-owner", "owner cancel not sent err={s}", .{@errorName(err)});
+                debug_trace.logf("mcp-owner", "owner cancel not sent err={t}", .{err});
             };
         },
         .respond => |respond| {
@@ -1494,20 +1492,20 @@ fn apply(owner: *Owner, state: *core.State, engine_value: *engine.Engine, scratc
                 // The session's answer to a 2026 input request can't be read:
                 // end the call instead of leaving it waiting for input it will
                 // never get.
-                debug_trace.logf("mcp-owner", "owner respond dropped reason=malformed values handle={d} err={s}", .{ respond.handle, @errorName(err) });
+                debug_trace.logf("mcp-owner", "owner respond dropped reason=malformed values handle={d} err={t}", .{ respond.handle, err });
                 engine_value.cancel(respond.handle) catch |cancel_err| {
-                    debug_trace.logf("mcp-owner", "owner cancel not sent handle={d} err={s}", .{ respond.handle, @errorName(cancel_err) });
+                    debug_trace.logf("mcp-owner", "owner cancel not sent handle={d} err={t}", .{ respond.handle, cancel_err });
                 };
                 continue;
             };
             // A session's answer to a 2026 input request, dropped when the
             // engine doesn't take it: the call then ends as unsupported input.
             engine_value.respond(respond.handle, values) catch |err| {
-                debug_trace.logf("mcp-owner", "owner respond not sent err={s}", .{@errorName(err)});
+                debug_trace.logf("mcp-owner", "owner respond not sent err={t}", .{err});
             };
         },
         .answer => |answer| engine_value.answerElicitation(&answer.key, .{ .slot = answer.slot, .n = answer.n }, .{ .action = answer.action, .content = answer.content }) catch |err| {
-            debug_trace.logf("mcp-owner", "owner answer not sent err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp-owner", "owner answer not sent err={t}", .{err});
         },
         .disconnect => |disconnect| {
             // No session is left on the key: its config and its engine slot go
@@ -1517,7 +1515,7 @@ fn apply(owner: *Owner, state: *core.State, engine_value: *engine.Engine, scratc
             forgetConfig(owner, disconnect.key);
             if (removeEngineConfig(owner, engine_value, a, disconnect.key)) continue;
             engine_value.disconnect(&disconnect.key) catch |err| {
-                debug_trace.logf("mcp-owner", "owner server not disconnected err={s}", .{@errorName(err)});
+                debug_trace.logf("mcp-owner", "owner server not disconnected err={t}", .{err});
             };
         },
         .refuse => |refuse| {
@@ -1566,7 +1564,7 @@ fn broadcastMessage(owner: *Owner, engine_value: *engine.Engine, a: Allocator, k
                 // copies them, as it copies the list.
                 .list_refusal = refusalMessage(owner, engine_value, a, key),
                 .dropped = droppedMessage(owner, engine_value, key),
-                .tools = toolsJson(owner, engine_value, a, key),
+                .tools = toolsJson(engine_value, a, key),
             },
         },
         .status => statusMessage(owner, engine_value, a, key) orelse return null,
@@ -1623,8 +1621,7 @@ fn droppedMessage(owner: *Owner, engine_value: *engine.Engine, key: core.Key) mc
     return engine_value.status(index).dropped;
 }
 
-fn toolsJson(owner: *Owner, engine_value: *engine.Engine, a: Allocator, key: core.Key) []const u8 {
-    _ = owner;
+fn toolsJson(engine_value: *engine.Engine, a: Allocator, key: core.Key) []const u8 {
     const list = engine_value.toolList(&key) catch return "[]";
     var out: std.ArrayList(u8) = .empty;
     out.append(a, '[') catch return "[]";
@@ -1659,7 +1656,7 @@ fn stepEngineEvent(owner: *Owner, state: *core.State, engine_value: *engine.Engi
                 // Only out of memory fails here. The call still ends, without
                 // its answer's detail, and this line says why none came.
                 answer = std.json.Stringify.valueAlloc(a, call, .{}) catch |err| blk: {
-                    debug_trace.logf("mcp-owner", "owner call answer dropped reason=out of memory err={s}", .{@errorName(err)});
+                    debug_trace.logf("mcp-owner", "owner call answer dropped reason=out of memory err={t}", .{err});
                     break :blk null;
                 };
             }
@@ -1689,7 +1686,6 @@ fn stepEngineEvent(owner: *Owner, state: *core.State, engine_value: *engine.Engi
         .server => |server| switch (server) {
             .tools => |tools| core_event = .{ .engine_tools = .{ .key = key, .ok = tools.ok, .fresh = tools.fresh, .needs_auth = tools.needs_auth } },
             .elicit => |elicit| {
-                const version = if (liveSlotOf(owner, engine_value, key)) |index| engine_value.status(index).version else null;
                 // The question's mode is JSON, read as JSON: a formatted
                 // `"mode": "url"` is a URL question, and a form whose text
                 // happens to name one is still a form.
@@ -1699,7 +1695,7 @@ fn stepEngineEvent(owner: *Owner, state: *core.State, engine_value: *engine.Engi
                     // it, so the server does not wait for an answer.
                     debug_trace.logf("mcp-owner", "owner question declined reason=unreadable params key={s} slot={d} n={d}", .{ key[0..], elicit.id.slot, elicit.id.n });
                     engine_value.answerElicitation(&key, .{ .slot = elicit.id.slot, .n = elicit.id.n }, .{ .action = .cancel, .content = null }) catch |err| {
-                        debug_trace.logf("mcp-owner", "owner question not declined reason={s} key={s}", .{ @errorName(err), key[0..] });
+                        debug_trace.logf("mcp-owner", "owner question not declined reason={t} key={s}", .{ err, key[0..] });
                     };
                     return;
                 };
@@ -1712,7 +1708,6 @@ fn stepEngineEvent(owner: *Owner, state: *core.State, engine_value: *engine.Engi
                         debug_trace.logf("mcp-owner", "owner question dropped reason=out of memory key={s} slot={d} n={d}", .{ key[0..], elicit.id.slot, elicit.id.n });
                         return;
                     },
-                    .version = if (version) |v| a.dupe(u8, v) catch null else null,
                     .required = elicit.required,
                 } };
             },
@@ -1852,14 +1847,14 @@ fn writerTask(conn: *Connection) std.Io.Cancelable!void {
         writer.interface.writeAll(frame) catch {
             const cause = writer.err orelse error.WriteFailed;
             if (cause == error.Canceled) return error.Canceled;
-            debug_trace.logf("mcp-owner", "owner write failed client={d} err={s}", .{ @backingInt(conn.id), @errorName(cause) });
+            debug_trace.logf("mcp-owner", "owner write failed client={d} err={t}", .{ @backingInt(conn.id), cause });
             owner.disconnect(conn);
             return;
         };
         writer.interface.flush() catch {
             const cause = writer.err orelse error.WriteFailed;
             if (cause == error.Canceled) return error.Canceled;
-            debug_trace.logf("mcp-owner", "owner write failed client={d} err={s}", .{ @backingInt(conn.id), @errorName(cause) });
+            debug_trace.logf("mcp-owner", "owner write failed client={d} err={t}", .{ @backingInt(conn.id), cause });
             owner.disconnect(conn);
             return;
         };
@@ -1941,7 +1936,7 @@ test "the names fit 25 bytes, so an fx home of up to 73 bytes keeps the socket p
 
 fn serveThread(io: std.Io, gpa: Allocator, home: []const u8, stop: *std.atomic.Value(bool)) void {
     serve(io, gpa, home, stop, test_client_version) catch |err| {
-        debug_trace.logf("mcp-owner", "test owner ended err={s}", .{@errorName(err)});
+        debug_trace.logf("mcp-owner", "test owner ended err={t}", .{err});
     };
 }
 
@@ -2123,7 +2118,7 @@ test "running refuses a pid that names no one process before it probes" {
 }
 
 fn registerFor(c: *TestClient, server: []const u8) !void {
-    try c.send(.{ .hello = .{ .pid = 1 } });
+    try c.send(.hello);
     try c.send(.{ .register = .{
         .key = test_key,
         .config = .{ .argv = &.{server}, .timeouts = .{ .start_ms = 15_000 } },
@@ -2641,7 +2636,7 @@ test "every key a session leaves is free for the next one, past the slot limit" 
 
     var client = try TestClient.connect(path);
     defer client.close();
-    try client.send(.{ .hello = .{ .pid = 1 } });
+    try client.send(.hello);
     // Past every slot the owner has (300 > 256): each is registered and then left,
     // so none is still held when the next arrives.
     const count = core.max_keys + 44;
@@ -2749,7 +2744,7 @@ test "an owner gives back wiped every block that held a registration's environme
 
     var client = try TestClient.connect(path);
     defer client.close();
-    try client.send(.{ .hello = .{ .pid = 1 } });
+    try client.send(.hello);
     try client.send(.{ .register = .{ .key = test_key, .config = secret_config, .ask_form = true, .ask_url = true } });
     // The owner answers a peek after it took the registration before it.
     try client.send(.{ .peek = .{ .id = 7, .keys = &.{test_key} } });
@@ -2840,7 +2835,7 @@ test "a client's 33rd key is refused for that key, and the connection keeps the 
 
     var client = try TestClient.connect(path);
     defer client.close();
-    try client.send(.{ .hello = .{ .pid = 1 } });
+    try client.send(.hello);
 
     // Each key is its own launch config, so the owner gives each its own slot.
     const hex = "0123456789abcdef";
@@ -2984,7 +2979,7 @@ fn registerLingering(c: *TestClient, server: []const u8) !void {
 
 /// Starts the key's server for `c` and leaves it, so the server is stopping.
 fn startThenLeaveLingering(c: *TestClient, arena: Allocator, server: []const u8) !void {
-    try c.send(.{ .hello = .{ .pid = 1 } });
+    try c.send(.hello);
     try registerLingering(c, server);
     try c.send(.{ .call = .{ .key = test_key, .id = 1, .tool = "echo", .arguments = "{\"text\":\"pid\"}" } });
     _ = try c.called(arena, 1, 10_000);
@@ -3095,7 +3090,7 @@ test "a client that leaves while its requests wait for a stopping server leaves 
     // so by then any call of the first client's would have reached it.
     var next = try TestClient.connect(path);
     defer next.close();
-    try next.send(.{ .hello = .{ .pid = 2 } });
+    try next.send(.hello);
     try registerLingering(&next, fixture.server);
     try next.send(.{ .call = .{ .key = test_key, .id = 1, .tool = "echo", .arguments = "{}" } });
     const answered = try next.called(arena.allocator(), 1, 10_000);
@@ -3176,7 +3171,7 @@ test "stopping the owner with a connected client returns within 2 s, and the cli
     // The owner closes its side of this socket below, so close the raw
     // descriptor rather than asking the io to close an already ended stream.
     defer _ = std.c.close(client.stream.socket.handle);
-    try client.send(.{ .hello = .{ .pid = 1 } });
+    try client.send(.hello);
     var arena: std.heap.ArenaAllocator = .init(alloc);
     defer arena.deinit();
     // The welcome, so the owner has taken this connection.
@@ -3435,7 +3430,7 @@ test "a failing server's status reaches a client before the phase frame that end
 
     var client = try TestClient.connect(path);
     defer client.close();
-    try client.send(.{ .hello = .{ .pid = 1 } });
+    try client.send(.hello);
     try client.send(.{
         .register = .{
             .key = test_key,
@@ -3612,7 +3607,7 @@ test "a server process spawned by the owner starts with the default SIGPIPE disp
     defer alloc.free(path);
     var client = try TestClient.connect(path);
     defer client.close();
-    try client.send(.{ .hello = .{ .pid = 1 } });
+    try client.send(.hello);
     try client.send(.{
         .register = .{
             .key = test_key,
@@ -3776,7 +3771,7 @@ test "owner wakes immediately without poll_ms_override, sleeps while idle, and e
     defer arena.deinit();
     // Drain welcome, then send hello + peek with `poll_ms_override` unset:
     // without immediate engine wake this would wait out `idle_wait_ms` (60 s).
-    try client.send(.{ .hello = .{ .pid = 1 } });
+    try client.send(.hello);
     try client.send(.{ .peek = .{ .id = 1, .keys = &.{test_key} } });
     const peek_deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 5_000;
     while (true) {

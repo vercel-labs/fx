@@ -10,7 +10,7 @@ const Allocator = std.mem.Allocator;
 const max_content_bytes = file_mutation_contract.max_preparation_bytes;
 
 /// Typed input for the core edit_file tool.
-pub const Input = file_mutation_contract.EditInput;
+const Input = file_mutation_contract.EditInput;
 
 /// The fields edit_file takes, in the order its schema advertises them
 /// (`src/builtins/tools.zig` pins the two lists equal).
@@ -100,11 +100,6 @@ pub fn call(
 /// Reports that edit_file mutates filesystem state.
 pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
     return false;
-}
-
-/// Reports that edit_file can destroy prior file content.
-pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
-    return true;
 }
 
 fn noopInputDeinit(_: *anyopaque, _: Allocator) void {}

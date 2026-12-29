@@ -523,30 +523,6 @@
       "job": "test",
       "stability": "internal"
     },
-    "FX_TEST_TERMINAL_BACKEND_CLEANUP_DELAY_MS": {
-      "job": "test",
-      "stability": "internal"
-    },
-    "FX_TEST_TERMINAL_COMMAND_BOUNDARY_DELAY_MS": {
-      "job": "test",
-      "stability": "internal"
-    },
-    "FX_TEST_TERMINAL_FAIL_CANCELLATION_OPEN": {
-      "job": "test",
-      "stability": "internal"
-    },
-    "FX_TEST_TERMINAL_FAIL_SIGNAL_STAGE": {
-      "job": "test",
-      "stability": "internal"
-    },
-    "FX_TEST_TERMINAL_WRITE_BARRIER_PATH": {
-      "job": "test",
-      "stability": "internal"
-    },
-    "FX_TEST_TERMINAL_WRITE_DELAY_MS": {
-      "job": "test",
-      "stability": "internal"
-    },
     "FX_TEST_UPGRADE_BASE_URL": {
       "job": "test",
       "stability": "internal"

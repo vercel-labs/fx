@@ -67,7 +67,7 @@ pub const ServerConfig = struct {
 /// What a session sends the owner.
 pub const ClientMessage = union(enum) {
     /// A new connection, before anything else.
-    hello: struct { pid: u32 },
+    hello,
     /// The session needs this key's server; `ask_form` and `ask_url` say
     /// whether it can show the server's questions.
     register: struct { key: share_key.Key, config: ServerConfig, ask_form: bool, ask_url: bool },
@@ -111,7 +111,7 @@ pub const OwnerMessage = union(enum) {
     input: struct { id: u32, requests: []const u8 },
     /// A 2025 question, which names no call.
     /// `required`: listed in a call's -32042 error, so nothing is sent back.
-    question: struct { key: share_key.Key, slot: u8, n: u32, params: []const u8, version: ?[]const u8 = null, required: bool = false },
+    question: struct { key: share_key.Key, slot: u8, n: u32, params: []const u8, required: bool = false },
     /// The server completed, or withdrew, the 2025 question in `slot`.
     elicitation_complete: struct { key: share_key.Key, slot: u8 },
     elicit_withdrawn: struct { key: share_key.Key, slot: u8 },
@@ -136,7 +136,7 @@ pub const Message = union(enum) {
 pub const DecodeError = error{ Malformed, UnsupportedVersion, OutOfMemory };
 
 /// Writes the length of a frame, refusing one over the cap.
-pub fn writeLength(out: *[header_bytes]u8, len: usize) error{TooLarge}!void {
+fn writeLength(out: *[header_bytes]u8, len: usize) error{TooLarge}!void {
     if (len > max_frame_bytes) return error.TooLarge;
     std.mem.writeInt(u32, out, @intCast(len), .big);
 }
@@ -208,7 +208,7 @@ fn writeObject(writer: *std.Io.Writer, message: anytype) std.Io.Writer.Error!voi
 
 fn writeClientFields(writer: *std.Io.Writer, comptime tag: std.meta.Tag(ClientMessage), m: anytype) std.Io.Writer.Error!void {
     switch (tag) {
-        .hello => try uint(writer, "pid", m.pid),
+        .hello => {},
         .register => {
             try bytes(writer, "key", &m.key);
             try writer.writeAll(",\"config\":");
@@ -304,7 +304,6 @@ fn writeOwnerFields(writer: *std.Io.Writer, comptime tag: std.meta.Tag(OwnerMess
             try uint(writer, "slot", m.slot);
             try uint(writer, "n", m.n);
             try raw(writer, "params", m.params);
-            if (m.version) |version_text| try textField(writer, "version", version_text);
             try boolean(writer, "required", m.required);
         },
         .elicitation_complete => {
@@ -376,7 +375,7 @@ fn writeServerConfig(writer: *std.Io.Writer, config: ServerConfig) std.Io.Writer
 
 fn clientMessage(arena: Allocator, object: std.json.ObjectMap, tag: std.meta.Tag(ClientMessage)) DecodeError!ClientMessage {
     return switch (tag) {
-        .hello => .{ .hello = .{ .pid = try u32Field(object, "pid") } },
+        .hello => .hello,
         .register => .{ .register = .{
             .key = try keyField(object, "key"),
             .config = try serverConfig(arena, object.get("config") orelse return error.Malformed),
@@ -447,7 +446,6 @@ fn ownerMessage(object: std.json.ObjectMap, tag: std.meta.Tag(OwnerMessage)) Dec
             .slot = try u8Field(object, "slot"),
             .n = try u32Field(object, "n"),
             .params = try rawField(object, "params"),
-            .version = try optionalText(object, "version"),
             .required = try boolFieldDefault(object, "required", false),
         } },
         .refused => .{ .refused = .{
@@ -754,7 +752,7 @@ test "every client message round-trips" {
     defer arena.deinit();
     const a = arena.allocator();
     const key: share_key.Key = "00112233445566778899aabbccddeeff".*;
-    try testing.expectEqual(@as(u32, 42), (try expectClient(a, .{ .hello = .{ .pid = 42 } })).hello.pid);
+    try testing.expect((try expectClient(a, .hello)) == .hello);
 
     const r = try expectClient(a, .{ .register = .{
         .key = key,
@@ -819,9 +817,8 @@ test "every owner message round-trips" {
     const input = try expectOwner(a, .{ .input = .{ .id = 3, .requests = "[{\"key\":\"k\",\"raw\":{}}]" } });
     try testing.expectEqualStrings("[{\"key\":\"k\",\"raw\":{}}]", input.input.requests);
 
-    const question = try expectOwner(a, .{ .question = .{ .key = key, .slot = 1, .n = 2, .params = "{\"mode\":\"form\"}", .version = "2025-11-25", .required = true } });
+    const question = try expectOwner(a, .{ .question = .{ .key = key, .slot = 1, .n = 2, .params = "{\"mode\":\"form\"}", .required = true } });
     try testing.expectEqual(@as(u8, 1), question.question.slot);
-    try testing.expectEqualStrings("2025-11-25", question.question.version.?);
     try testing.expect(question.question.required);
 
     try testing.expectEqual(key, (try expectOwner(a, .{ .stopped_idle = .{ .key = key } })).stopped_idle.key);

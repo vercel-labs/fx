@@ -60,23 +60,6 @@ pub const State = struct {
         );
     }
 
-    pub fn insertByte(
-        self: State,
-        alloc: Allocator,
-        byte: u8,
-    ) Allocator.Error!void {
-        try self.insertSlice(alloc, &.{byte});
-    }
-
-    pub fn insertByteBounded(
-        self: State,
-        alloc: Allocator,
-        byte: u8,
-        max_len: usize,
-    ) Allocator.Error!InsertResult {
-        return self.insertSliceBounded(alloc, &.{byte}, max_len);
-    }
-
     /// Inserts typed `bytes`: a typed space that an auto separator already
     /// stands for at the cursor is absorbed instead of added.
     pub fn insertSlice(
@@ -312,11 +295,11 @@ test "bounded rejection preserves a pending auto separator" {
 
     try std.testing.expectEqual(
         InsertResult.limit_exceeded,
-        try insertion.insertByteBounded(alloc, 'x', edit.input.items.len),
+        try insertion.insertSliceBounded(alloc, "x", edit.input.items.len),
     );
     try std.testing.expectEqual(
         InsertResult.inserted,
-        try insertion.insertByteBounded(alloc, ' ', edit.input.items.len),
+        try insertion.insertSliceBounded(alloc, " ", edit.input.items.len),
     );
     try std.testing.expectEqualStrings("@AGENTS.md ", edit.input.items);
 }

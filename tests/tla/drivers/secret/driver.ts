@@ -440,7 +440,6 @@ function codexEnv(base: string): Record<string, string> {
     FX_TEST_CHATGPT_TOKEN_URL: `${base}/chatgpt/token`,
     FX_TEST_OPENAI_CODEX_MODELS_URL: `${base}/chatgpt/models`,
     FX_TEST_OPENAI_CODEX_RESPONSES_URL: `${base}/chatgpt/responses`,
-    FX_TEST_CODEX_CLIENT_VERSION: "0.153.0",
   };
 }
 
@@ -482,7 +481,6 @@ function grokEnv(base: string): Record<string, string> {
     FX_TEST_XAI_GROK_MODELS_URL: `${base}/v1/models`,
     FX_TEST_XAI_GROK_MODALITIES_URL: `${base}/v1/language-models`,
     FX_TEST_XAI_GROK_RESPONSES_URL: `${base}/v1/responses`,
-    FX_TEST_GROK_CLIENT_VERSION: "1.0.6",
   };
 }
 

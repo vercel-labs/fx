@@ -19,7 +19,6 @@ const settings_keys = @import("../config/settings_keys.zig");
 
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
-const OptionDoc = command_specs.OptionDoc;
 const PackedOptionList = command_specs.PackedOptionList;
 const PackedSubcommand = command_specs.PackedSubcommand;
 
@@ -96,14 +95,6 @@ fn addEntry(arena: Allocator, list: *std.ArrayList(Entry), entry: Entry) !void {
         if (std.mem.eql(u8, existing.name, entry.name)) return;
     }
     try list.append(arena, entry);
-}
-
-/// A flag's fixed values: its `values` list, or the alternatives written in
-/// its placeholder, such as `today`, `7d`, and `month` in `--period <today|7d|month>`.
-/// The caller owns the result when it isn't `doc.values`.
-fn fixedValues(arena: Allocator, doc: OptionDoc) ![]const []const u8 {
-    if (doc.values.len > 0) return doc.values;
-    return placeholderValues(arena, doc.flag);
 }
 
 fn placeholderValues(arena: Allocator, usage: []const u8) ![]const []const u8 {
@@ -315,16 +306,16 @@ fn writeSlot(w: *Writer, shell: Shell, model: *const Model, slot: Slot) !void {
             }
         },
         .takes_value => switch (shell) {
-            .bash, .zsh => try writeAlternatives(w, model.value_flags.items, false),
+            .bash, .zsh => try writeAlternatives(w, model.value_flags.items),
             .fish => try writeWords(w, model.value_flags.items),
         },
         .takes_key => switch (shell) {
-            .bash, .zsh => try writeKeyPaths(w, model, true, .all),
+            .bash, .zsh => try writeKeyPaths(w, model, .all),
             .fish => try writeFishKeyPaths(w, model, .all),
         },
         .keys => try writeWords(w, model.setting_keys.items),
         .takes_settable_key => switch (shell) {
-            .bash, .zsh => try writeKeyPaths(w, model, true, .settable),
+            .bash, .zsh => try writeKeyPaths(w, model, .settable),
             .fish => try writeFishKeyPaths(w, model, .settable),
         },
         .settable_keys => try writeWords(w, model.settable_keys.items),
@@ -365,12 +356,12 @@ fn writeWords(w: *Writer, words: []const []const u8) !void {
     }
 }
 
-/// `a|b|c` for a shell `case` pattern, each quoted when `quote` is set.
-fn writeAlternatives(w: *Writer, words: []const []const u8, quote: bool) !void {
+/// `a|b|c` for a shell `case` pattern.
+fn writeAlternatives(w: *Writer, words: []const []const u8) !void {
     if (words.len == 0) return w.writeAll("''");
     for (words, 0..) |word, i| {
         if (i > 0) try w.writeByte('|');
-        if (quote) try fmt_rt.print(w, "'{s}'", .{word}) else try w.writeAll(word);
+        try w.writeAll(word);
     }
 }
 
@@ -384,13 +375,13 @@ fn writeFishKeyPaths(w: *Writer, model: *const Model, list: KeyList) !void {
     }
 }
 
-fn writeKeyPaths(w: *Writer, model: *const Model, quote: bool, list: KeyList) !void {
+fn writeKeyPaths(w: *Writer, model: *const Model, list: KeyList) !void {
     var first = true;
     for (model.nodes.items) |n| {
         if (n.keys != list) continue;
         if (!first) try w.writeByte('|');
         first = false;
-        if (quote) try fmt_rt.print(w, "'{s}'", .{n.path}) else try w.writeAll(n.path);
+        try fmt_rt.print(w, "'{s}'", .{n.path});
     }
     if (first) try w.writeAll("''");
 }
@@ -442,13 +433,19 @@ test "a flag's fixed values come from its list or its placeholder" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const period = try fixedValues(arena, .{ .flag = "--period <today|7d|month>", .description = "" });
+    const options = command_specs.packOptions(&.{
+        .{ .flag = "--period <today|7d|month>", .description = "" },
+        .{ .flag = "--permission-mode <mode>", .description = "", .values = &.{ "ask", "auto" } },
+        .{ .flag = "--limit <1-100>", .description = "" },
+        .{ .flag = "--model <id>", .description = "" },
+    });
+    const period = try packedOptionValues(arena, options, 0);
     try std.testing.expectEqual(@as(usize, 3), period.len);
     try std.testing.expectEqualStrings("7d", period[1]);
-    const listed = try fixedValues(arena, .{ .flag = "--permission-mode <mode>", .description = "", .values = &.{ "ask", "auto" } });
+    const listed = try packedOptionValues(arena, options, 1);
     try std.testing.expectEqualStrings("auto", listed[1]);
-    try std.testing.expectEqual(@as(usize, 0), (try fixedValues(arena, .{ .flag = "--limit <1-100>", .description = "" })).len);
-    try std.testing.expectEqual(@as(usize, 0), (try fixedValues(arena, .{ .flag = "--model <id>", .description = "" })).len);
+    try std.testing.expectEqual(@as(usize, 0), (try packedOptionValues(arena, options, 2)).len);
+    try std.testing.expectEqual(@as(usize, 0), (try packedOptionValues(arena, options, 3)).len);
     const resume_values = try placeholderValues(arena, "--resume [last|<id>|<folder>]");
     try std.testing.expectEqual(@as(usize, 1), resume_values.len);
     try std.testing.expectEqualStrings("last", resume_values[0]);
@@ -469,12 +466,12 @@ test "the model follows subcommands, keeps parent flags, and marks setting-key p
             .{ .usage = "trust", .description = "", .subcommands = &.{.{ .usage = "reset", .description = "Forget" }} },
         },
     }};
-    const registry = command_specs.TopLevelRegistry.fromSpec(.{
+    const registry = command_specs.packCatalog(.{
         .specs = &specs,
         .description = "",
         .interactive_hint = "",
         .flags = &.{.{ .usage = "--permission-mode <mode>", .description = "Set the mode" }},
-    });
+    }, .{}).registry;
     const launch = command_specs.packOptions(&.{.{ .flag = "--permission-mode <mode>", .description = "", .values = &.{ "ask", "auto" } }});
     const model = try buildModel(arena, registry, launch);
 
@@ -514,12 +511,12 @@ test "a registry without child cooperation leaves session current, info, and sta
             .{ .usage = "status TEXT", .description = "Set the command's status line" },
         },
     }};
-    const registry = command_specs.TopLevelRegistry.fromSpec(.{
+    const registry = command_specs.packCatalog(.{
         .specs = &specs,
         .description = "",
         .interactive_hint = "",
         .flags = &.{.{ .usage = "--permission-mode <mode>", .description = "Set the mode" }},
-    });
+    }, .{}).registry;
     const launch = command_specs.packOptions(&.{.{ .flag = "--permission-mode <mode>", .description = "", .values = &.{ "ask", "auto" } }});
     for ([_]bool{ false, true }) |dark| {
         const model = try buildModel(arena, if (dark) registry.withoutChildCooperation() else registry, launch);

@@ -49,7 +49,7 @@ fn takeSlotId() u64 {
     }
 }
 
-pub const Slot = struct {
+const Slot = struct {
     id: u64 = 0,
     key: u64,
     state: PreparationResume,
@@ -81,10 +81,10 @@ pub const FrozenPrefix = struct {
     read_only: bool = false,
     slots: [@typeInfo(Mode).@"enum".field_names.len]?Slot = @splat(null),
     /// Preparations that resumed, that found no valid slot, and captures,
-    /// for tests and traces.
-    hits: u64 = 0,
-    misses: u64 = 0,
-    captures: u64 = 0,
+    /// for tests.
+    hits: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {},
+    misses: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {},
+    captures: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {},
     /// Incremental wrap cache for a growing committed `.assistant_turn` entry,
     /// cleared once the finished turn is captured into the frozen prefix.
     assistant_wrap_cache: assistant_wrap.AssistantWrapCache = .{},
@@ -138,7 +138,7 @@ pub const FrozenPrefix = struct {
             .state = state,
             .alloc = alloc,
         };
-        self.captures += 1;
+        if (comptime builtin.is_test) self.captures += 1;
     }
 
     /// Monotonic identity of the immutable bytes held in the slot for `mode`,
@@ -185,12 +185,6 @@ pub const FrozenPrefix = struct {
             .starts = owned_starts,
             .visual_rows = owned_rows,
         };
-    }
-
-    pub fn discard(self: *FrozenPrefix, mode: Mode) void {
-        if (self.read_only) return;
-        clear(&self.slots[@backingInt(mode)]);
-        if (mode == .prepared) self.clearStreamingCaches();
     }
 
     pub fn clearStreamingCaches(self: *FrozenPrefix) void {
@@ -439,7 +433,7 @@ fn provenanceWord(line: transcript_blocks.LineProvenance) u64 {
         .folded_command_output => |value| tag |
             (if (value.entry_id) |id| @as(u64, id) << 8 | 1 << 40 else 0) |
             @as(u64, @backingInt(value.stream)) << 41,
-        .block_separator, .boundary_blank, .capped_continuation, .unattributed, .empty_transcript => tag,
+        .block_separator, .capped_continuation, .unattributed, .empty_transcript => tag,
     };
 }
 
@@ -529,6 +523,4 @@ test "a slot is valid only while its entries hash the same" {
     // An entry after it did not matter.
     const later = [_]TranscriptEntry{ rawEntry(1, "one\n", .unknown_raw), rawEntry(2, "0s\n", .turn_summary), rawEntry(3, "done\n", .tool_status) };
     try testing.expect(store.valid(.plain, &later, &.{}, 80, .{}, 3) != null);
-    store.discard(.plain);
-    try testing.expect(store.valid(.plain, &entries, &.{}, 80, .{}, 3) == null);
 }

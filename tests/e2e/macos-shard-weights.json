@@ -6,6 +6,7 @@
   { "file": "auto-mode-reliability.test.ts", "weight": 37 },
   { "file": "ci-shards.test.ts", "weight": 11 },
   { "file": "cli.test.ts", "weight": 15 },
+  { "file": "cloud-files.test.ts", "weight": 60 },
   { "file": "compaction-policy.test.ts", "weight": 6 },
   { "file": "config-persistence.test.ts", "weight": 85 },
   { "file": "configured-providers.test.ts", "weight": 220 },

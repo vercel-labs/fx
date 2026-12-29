@@ -25,8 +25,8 @@ const oauth = mcp.auth.oauth;
 const discovery = mcp.auth.discovery;
 const wire = mcp.wire;
 
-pub const Tokens = pending_revocation.Tokens;
-pub const RetryOutcome = pending_revocation.RetryOutcome;
+const Tokens = pending_revocation.Tokens;
+const RetryOutcome = pending_revocation.RetryOutcome;
 pub const Lease = pending_revocation.Lease;
 
 /// Room for `oauth.basicAuthorization`'s work on a kept client id and

@@ -45,7 +45,7 @@ pub const Member = struct {
 /// the resumed session ran in, and the group's other sessions in their saved
 /// order. `others` is allocated by `chooseRestore`; its strings are borrowed
 /// from the records.
-pub const Restore = struct {
+const Restore = struct {
     group_id: []const u8,
     profile: ?[]const u8,
     others: []const Member,
@@ -135,7 +135,7 @@ const Wire = struct {
 };
 
 /// The record's file contents. The caller owns the bytes.
-pub fn encode(alloc: Allocator, record: Record) ![]u8 {
+fn encode(alloc: Allocator, record: Record) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try std.json.Stringify.value(Wire{
@@ -153,7 +153,7 @@ pub fn encode(alloc: Allocator, record: Record) ![]u8 {
 /// and a profile list that doesn't match the sessions. `encode` writes each
 /// id and name as a JSON string, so one saved as an array of numbers is not
 /// fx's.
-pub fn decode(arena: Allocator, group_id: []const u8, bytes: []const u8) !Record {
+fn decode(arena: Allocator, group_id: []const u8, bytes: []const u8) !Record {
     if (!isValidId(group_id)) return error.InvalidHostRecord;
     const wire = json_decode.text_only.parseFromSliceLeaky(Wire, arena, bytes, .{ .ignore_unknown_fields = true }) catch
         return error.InvalidHostRecord;
@@ -209,11 +209,11 @@ pub fn loadAll(alloc: Allocator, dir_path: []const u8) !Loaded {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".json")) continue;
         const group_id = entry.name[0 .. entry.name.len - ".json".len];
         const bytes = dir.readFileAlloc(io, entry.name, arena, .limited(max_record_bytes)) catch |err| {
-            debug_trace.logf("host", "host_record_skipped file={s} err={s}", .{ entry.name, @errorName(err) });
+            debug_trace.logf("host", "host_record_skipped file={s} err={t}", .{ entry.name, err });
             continue;
         };
         const record = decode(arena, group_id, bytes) catch |err| {
-            debug_trace.logf("host", "host_record_skipped file={s} err={s}", .{ entry.name, @errorName(err) });
+            debug_trace.logf("host", "host_record_skipped file={s} err={t}", .{ entry.name, err });
             continue;
         };
         try records.append(arena, record);
@@ -273,7 +273,7 @@ pub fn pruneOldest(alloc: Allocator, dir_path: []const u8, records: []const Reco
     var removed: usize = 0;
     for (stale) |group| {
         remove(alloc, dir_path, group) catch |err| {
-            debug_trace.logf("host", "host_record_prune_failed group={s} err={s}", .{ group, @errorName(err) });
+            debug_trace.logf("host", "host_record_prune_failed group={s} err={t}", .{ group, err });
             continue;
         };
         removed += 1;

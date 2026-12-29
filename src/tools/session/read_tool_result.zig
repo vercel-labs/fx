@@ -17,7 +17,7 @@ const types = @import("../../core/shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const Input = struct {
+const Input = struct {
     handle: []u8,
     selector: union(enum) {
         range: struct {
@@ -333,17 +333,8 @@ fn formatReadFailureResult(ctx: tool_dispatch.DispatchContext, handle: []const u
     return tool_result_errors.failureForError(ctx, model_text, err);
 }
 
-fn formatReadFailure(alloc: Allocator, handle: []const u8, err: anyerror) ![]u8 {
-    const res = try formatReadFailureResult(.{ .allocator = alloc }, handle, err);
-    return res.failure;
-}
-
 pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
     return true;
-}
-
-pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
-    return false;
 }
 
 /// Labels each call by what it reads. See `read_tool_result_presentation.zig`.
@@ -1024,8 +1015,7 @@ test "read_tool_result opens and searches turns and tool calls saved by compacti
     for (saved) |record| {
         const id, const content = record;
         var name: compactor.RecordFileBuffer = undefined;
-        var entry = try capability.atomicReplace(alloc, .tool_results, compactor.recordFile(&name, id).?, content);
-        entry.deinit(alloc);
+        try capability.atomicReplace(alloc, .tool_results, compactor.recordFile(&name, id).?, content);
     }
     const ctx: tool_dispatch.DispatchContext = .{ .allocator = alloc, .session_child_capability = &capability };
     const requests = [_]struct { []const u8, []const u8 }{
@@ -1089,8 +1079,7 @@ test "read_tool_result search takes six phrases and finds each, and past six sea
     for (saved) |record| {
         const id, const content = record;
         var name: compactor.RecordFileBuffer = undefined;
-        var entry = try capability.atomicReplace(alloc, .tool_results, compactor.recordFile(&name, id).?, content);
-        entry.deinit(alloc);
+        try capability.atomicReplace(alloc, .tool_results, compactor.recordFile(&name, id).?, content);
     }
     const ctx: tool_dispatch.DispatchContext = .{ .allocator = alloc, .session_child_capability = &capability };
 
@@ -1188,8 +1177,7 @@ test "a reopened tool call record reports what the saved call did, and the model
     for (saved) |record| {
         const id, const content = record;
         var name: compactor.RecordFileBuffer = undefined;
-        var entry = try capability.atomicReplace(alloc, .tool_results, compactor.recordFile(&name, id).?, content);
-        entry.deinit(alloc);
+        try capability.atomicReplace(alloc, .tool_results, compactor.recordFile(&name, id).?, content);
     }
     const ctx: tool_dispatch.DispatchContext = .{ .allocator = alloc, .session_child_capability = &capability };
     const Case = struct { args: []const u8, kind: ?types.OpenedRecord.Kind = null, target: []const u8 = "" };
@@ -1236,8 +1224,7 @@ test "a reopened record's head is read and parsed in the scratch allocator and l
     const note = text_utils.repeat("a line\\n", 768);
     var name: compactor.RecordFileBuffer = undefined;
     const file = compactor.recordFile(&name, "T7").?;
-    var entry = try capability.atomicReplace(alloc, .tool_results, file, "T7 read_file: notes.txt\nCall ID: c7\n\nArguments:\n{\"path\":\"notes.txt\",\"note\":\"" ++ note ++ "\"}\n\nResult:\nnotes\n");
-    entry.deinit(alloc);
+    try capability.atomicReplace(alloc, .tool_results, file, "T7 read_file: notes.txt\nCall ID: c7\n\nArguments:\n{\"path\":\"notes.txt\",\"note\":\"" ++ note ++ "\"}\n\nResult:\nnotes\n");
 
     var memory: ?types.ToolResultMemory = null;
     var turn: testing_allocator.TurnArena = .init();
@@ -1255,12 +1242,12 @@ test "a reopened record's head is read and parsed in the scratch allocator and l
     try std.testing.expect(turn.requested_bytes < 1024);
 }
 
-test "read_tool_result formatReadFailure encodes control bytes and quotes and leaves plain handles unchanged" {
+test "read_tool_result formatReadFailureResult encodes control bytes and quotes and leaves plain handles unchanged" {
     const alloc = std.testing.allocator;
     const raw_handle = "bad\x1b[31m\x07\n\"handle";
     const encoded_handle = "bad&#x1b;[31m&#x07;&#x0a;&quot;handle";
 
-    const not_found = try formatReadFailure(alloc, raw_handle, error.ResultHandleNotFound);
+    const not_found = (try formatReadFailureResult(.{ .allocator = alloc }, raw_handle, error.ResultHandleNotFound)).failure;
     defer alloc.free(not_found);
     try std.testing.expect(std.mem.startsWith(u8, not_found, "read_tool_result failed for handle "));
     try std.testing.expect(std.mem.findScalar(u8, not_found, 0x1b) == null);
@@ -1269,18 +1256,18 @@ test "read_tool_result formatReadFailure encodes control bytes and quotes and le
     try std.testing.expect(std.mem.findScalar(u8, not_found, '"') == null);
     try std.testing.expect(std.mem.find(u8, not_found, encoded_handle) != null);
 
-    const other_err = try formatReadFailure(alloc, raw_handle, error.InvalidHandle);
+    const other_err = (try formatReadFailureResult(.{ .allocator = alloc }, raw_handle, error.InvalidHandle)).failure;
     defer alloc.free(other_err);
     try std.testing.expectEqualStrings("read_tool_result failed for handle " ++ encoded_handle ++ ": InvalidHandle", other_err);
 
-    const plain_not_found = try formatReadFailure(alloc, "unknown-dogfood-handle", error.ResultHandleNotFound);
+    const plain_not_found = (try formatReadFailureResult(.{ .allocator = alloc }, "unknown-dogfood-handle", error.ResultHandleNotFound)).failure;
     defer alloc.free(plain_not_found);
     try std.testing.expectEqualStrings(
         "read_tool_result failed for handle unknown-dogfood-handle: ResultHandleNotFound. No exact match exists in the active tool-result store; handles are session-scoped and must be copied exactly from the tool result preview.",
         plain_not_found,
     );
 
-    const plain_other = try formatReadFailure(alloc, "plain-handle-1", error.InvalidHandle);
+    const plain_other = (try formatReadFailureResult(.{ .allocator = alloc }, "plain-handle-1", error.InvalidHandle)).failure;
     defer alloc.free(plain_other);
     try std.testing.expectEqualStrings("read_tool_result failed for handle plain-handle-1: InvalidHandle", plain_other);
 }

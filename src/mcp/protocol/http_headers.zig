@@ -51,15 +51,12 @@ fn encodeValue(gpa: std.mem.Allocator, value: []const u8) std.mem.Allocator.Erro
     return out;
 }
 
-pub const Kind = enum { string, integer, boolean };
-
 /// One `x-mcp-header` annotation: the header name part, and the chain of
 /// `properties` keys leading to the annotated property. Slices of the schema.
 pub const Annotation = struct {
     name: []const u8,
     path: [max_depth][]const u8 = undefined,
     depth: u8 = 0,
-    kind: Kind,
 };
 
 pub const Invalid = error{
@@ -141,17 +138,13 @@ pub fn annotations(schema: []const u8, out: *[max_annotations]Annotation) Invali
                 const frame = frames[top];
                 if (frame.header) |name| {
                     if (!frame.property) return error.NotReachable;
-                    const kind: Kind = if (std.mem.eql(u8, frame.type orelse "", "string"))
-                        .string
-                    else if (std.mem.eql(u8, frame.type orelse "", "integer"))
-                        .integer
-                    else if (std.mem.eql(u8, frame.type orelse "", "boolean"))
-                        .boolean
-                    else
+                    const kind = frame.type orelse "";
+                    if (!std.mem.eql(u8, kind, "string") and !std.mem.eql(u8, kind, "integer") and !std.mem.eql(u8, kind, "boolean")) {
                         return error.NotPrimitive;
+                    }
                     for (out[0..count]) |other| if (std.ascii.eqlIgnoreCase(other.name, name)) return error.Duplicate;
                     if (count == max_annotations) return error.TooMany;
-                    out[count] = .{ .name = name, .depth = frame.depth, .kind = kind };
+                    out[count] = .{ .name = name, .depth = frame.depth };
                     @memcpy(out[count].path[0..frame.depth], path[0..frame.depth]);
                     count += 1;
                 }
@@ -376,7 +369,6 @@ test "accepts x-mcp-header only on primitive properties reached through properti
     , &out);
     try testing.expectEqual(@as(usize, 3), n);
     try testing.expectEqualStrings("Region", out[0].name);
-    try testing.expectEqual(Kind.boolean, out[1].kind);
     try testing.expectEqual(@as(u8, 2), out[1].depth);
     try testing.expectEqualStrings("opts", out[1].path[0]);
     try testing.expectEqualStrings("debug", out[1].path[1]);
