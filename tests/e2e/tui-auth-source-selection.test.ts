@@ -48,6 +48,7 @@ import { spawnFx } from "./fx-spawn";
 import { completion } from "./fixtures/chat-completions";
 import { withoutCallDetails } from "./ask-tool-calls";
 import { waitForFileState, waitForPath } from "./fixtures/shared-helpers";
+import { seededRandom } from "./shared-login-fakes";
 
 const HAS_TMUX = tmuxAvailable();
 if (process.env.FX_REQUIRE_TMUX === "1" && !HAS_TMUX) {
@@ -19057,4 +19058,224 @@ tmuxTest(
     }
   },
   60_000,
+);
+
+tmuxTest(
+  "fx_login TUI stops mid-turn and waits when an older fx writes another account v1 login",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-old-v1-mid-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const tracePath = join(home, "trace.log");
+    const doneFile = join(home, "v1-replaced");
+    const staged = join(home, "older-b-auth.json");
+    const issuer = startFakeIssuer({
+      refresh: () => "unexpected-refresh",
+      pendingDeviceSignIn: true,
+      userinfo: (tok) => (tok === "tok-a-v1" ? "acct_a" : tok === "tok-b-v1" ? "acct_b" : null),
+    });
+    writeFileSync(
+      staged,
+      JSON.stringify({
+        version: 1,
+        issuer: issuer.issuerUrl,
+        client_id: "test-client",
+        access_token: "tok-b-v1",
+        refresh_token: "tok-b-v1-refresh",
+        expires_at_ms: Date.now() + 3_600_000,
+        scope: "openid offline_access use:ai-gateway",
+        token_type: "Bearer",
+        team_id: "team_other",
+      }) + "\n",
+      { mode: 0o600 },
+    );
+    const swapCmd = [
+      "env",
+      `HOME=${shellQuote(home)}`,
+      "FX_DISABLE_KEYCHAIN=1",
+      "FX_AUTO_UPGRADE=0",
+      "FX_SOUND=0",
+      "FX_OAUTH_CLIENT_ID=test-client",
+      `FX_TEST_OAUTH_ISSUER_URL=${shellQuote(issuer.issuerUrl)}`,
+      shellQuote(FX_BIN),
+      "logout",
+      "&&",
+      "mv -f",
+      shellQuote(staged),
+      shellQuote(join(home, ".fx", "auth.json")),
+      "&&",
+      "touch",
+      shellQuote(doneFile),
+    ].join(" ");
+    let calls = 0;
+    gateway = startDynamicFakeGateway((body) => {
+      calls += 1;
+      if (body.includes("MID_TURN_OLD_V1") && calls === 1) {
+        return fakeGatewayToolCall("c_old_v1", "shell", { request: { action: "run", command: swapCmd, yield_time_ms: 30_000 } });
+      }
+      return fakeGatewayFinalText("MUST_NOT_SEND_OLD_V1");
+    });
+    try {
+      writeFxLogin(home, issuer.issuerUrl, "tok-a-v1", { fxAccount: "acct_a" });
+      session = await startFx(home, stderrPath, gateway, issuer.issuerUrl, tracePath, {
+        AI_GATEWAY_API_KEY: undefined,
+        FX_TRACE_SCOPES: "auth,gateway,prompt",
+        FX_SOUND: "0",
+      }, home, undefined, ["--yolo"]);
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("MID_TURN_OLD_V1");
+      await session.waitForPane(() => existsSync(doneFile), TIMEOUT);
+      const pane = await session.waitForPane(
+        (p) =>
+          p.includes("An older fx changed the login. Confirm your account to continue.") ||
+          p.includes("MUST_NOT_SEND_OLD_V1") ||
+          p.includes("Request failed"),
+        TIMEOUT,
+      );
+      expect(pane, `trace=${tracePath}`).toContain("An older fx changed the login. Confirm your account to continue.");
+      expect(pane, `trace=${tracePath}`).not.toContain("MUST_NOT_SEND_OLD_V1");
+      expect(calls, `trace=${tracePath}`).toBe(1);
+      expect(gateway.requests.map((r) => r.headers.get("authorization")), `trace=${tracePath}`).toEqual(["Bearer tok-a-v1"]);
+    } finally {
+      issuer.stop();
+    }
+  },
+  60_000,
+);
+
+tmuxTest(
+  "fx_login TUI stops mid-turn after manual deletion of auth files without fx logout",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-manual-del-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const tracePath = join(home, "trace.log");
+    const doneFile = join(home, "deleted");
+    const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh", pendingDeviceSignIn: true });
+    const delCmd = `rm -rf ${shellQuote(join(home, ".fx", "auth.json"))} ${shellQuote(join(home, ".fx", "logins.json"))} ${shellQuote(join(home, ".fx", "logins"))} ${shellQuote(join(home, ".fx", "credentials"))} && touch ${shellQuote(doneFile)}`;
+    let calls = 0;
+    gateway = startDynamicFakeGateway((body) => {
+      calls += 1;
+      if (body.includes("MID_TURN_MANUAL_DEL") && calls === 1) {
+        return fakeGatewayToolCall("c_man_del", "shell", { request: { action: "run", command: delCmd, yield_time_ms: 30_000 } });
+      }
+      return fakeGatewayFinalText("MUST_NOT_SEND_MANUAL_DEL");
+    });
+    try {
+      writeFxLogin(home, issuer.issuerUrl, "tok-a-del", { fxAccount: "acct_a" });
+      session = await startFx(home, stderrPath, gateway, issuer.issuerUrl, tracePath, {
+        AI_GATEWAY_API_KEY: undefined,
+        FX_TRACE_SCOPES: "auth,gateway,prompt",
+        FX_SOUND: "0",
+      }, home, undefined, ["--yolo"]);
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("MID_TURN_MANUAL_DEL");
+      await session.waitForPane(() => existsSync(doneFile), TIMEOUT);
+      const pane = await session.waitForPane(
+        (p) => p.includes("Request failed") || p.includes("unavailable") || p.includes("MUST_NOT_SEND_MANUAL_DEL"),
+        TIMEOUT,
+      );
+      expect(pane, `trace=${tracePath}`).not.toContain("MUST_NOT_SEND_MANUAL_DEL");
+      expect(calls, `trace=${tracePath}`).toBe(1);
+      expect(gateway.requests.map((r) => r.headers.get("authorization")), `trace=${tracePath}`).toEqual(["Bearer tok-a-del"]);
+      expect(anyFxLoginStored(home), `trace=${tracePath}`).toBe(false);
+    } finally {
+      issuer.stop();
+    }
+  },
+  60_000,
+);
+
+tmuxTest(
+  "fx_login TUI fixed-seed fuzz across manual delete, v1 replacement, and fx logout",
+  async () => {
+    const SEED = 0x6047_0005;
+    const rng = seededRandom(SEED);
+    const ops = ["manual_delete", "v1_replace_other", "fx_logout", "keep"] as const;
+    const steps: string[] = [];
+    for (let i = 0; i < 6; i += 1) {
+      const op = ops[Math.floor(rng() * ops.length)]!;
+      steps.push(`${i}:${op}`);
+      home = mkdtempSync(join(tmpdir(), `fx-tui-fz-${i}-`));
+      stderrPath = join(home, "stderr.log");
+      writeFileSync(stderrPath, "");
+      const tracePath = join(home, "trace.log");
+      const doneFile = join(home, "done");
+      const oldTok = `tok-tfz-a-${i}`;
+      const bTok = `tok-tfz-b-${i}`;
+      const issuer = startFakeIssuer({
+        refresh: () => "unexpected-refresh",
+        pendingDeviceSignIn: true,
+        userinfo: (tok) => (tok === oldTok ? "acct_a" : tok === bTok ? "acct_b" : null),
+      });
+      let cmd = `touch ${shellQuote(doneFile)}`;
+      if (op === "manual_delete") {
+        cmd = `rm -rf ${shellQuote(join(home, ".fx", "auth.json"))} ${shellQuote(join(home, ".fx", "logins.json"))} && touch ${shellQuote(doneFile)}`;
+      } else if (op === "fx_logout") {
+        cmd = [
+          "env", `HOME=${shellQuote(home)}`, "FX_DISABLE_KEYCHAIN=1", "FX_AUTO_UPGRADE=0", "FX_SOUND=0",
+          "FX_OAUTH_CLIENT_ID=test-client", `FX_TEST_OAUTH_ISSUER_URL=${shellQuote(issuer.issuerUrl)}`,
+          shellQuote(FX_BIN), "logout", "&&", "touch", shellQuote(doneFile),
+        ].join(" ");
+      } else if (op === "v1_replace_other") {
+        const staged = join(home, "staged-b.json");
+        writeFileSync(staged, JSON.stringify({
+          version: 1, issuer: issuer.issuerUrl, client_id: "test-client",
+          access_token: bTok, refresh_token: `${bTok}-r`, expires_at_ms: Date.now() + 3_600_000,
+          scope: "openid offline_access use:ai-gateway", token_type: "Bearer", team_id: "team_other",
+        }) + "\n", { mode: 0o600 });
+        cmd = `mv -f ${shellQuote(staged)} ${shellQuote(join(home, ".fx", "auth.json"))} && touch ${shellQuote(doneFile)}`;
+      }
+      let calls = 0;
+      gateway = startDynamicFakeGateway((body) => {
+        calls += 1;
+        if (body.includes(`TFZ_${i}`) && calls === 1) {
+          return fakeGatewayToolCall(`c_tfz_${i}`, "shell", { request: { action: "run", command: cmd, yield_time_ms: 30_000 } });
+        }
+        return fakeGatewayFinalText(`TFZ_OK_${i}`);
+      });
+      try {
+        writeFxLogin(home, issuer.issuerUrl, oldTok, { fxAccount: "acct_a" });
+        session = await startFx(home, stderrPath, gateway, issuer.issuerUrl, tracePath, {
+          AI_GATEWAY_API_KEY: undefined,
+          FX_TRACE_SCOPES: "auth,gateway,prompt",
+          FX_SOUND: "0",
+        }, home, undefined, ["--yolo"]);
+        await session.waitForComposer(TIMEOUT);
+        await session.sendText(`TFZ_${i}`);
+        await session.waitForPane(() => existsSync(doneFile), TIMEOUT);
+        const diag = `seed=0x${SEED.toString(16)} steps=${steps.join(",")} trace=${tracePath}`;
+        if (op === "keep") {
+          await session.waitForReplyAndTurnEnd(`TFZ_OK_${i}`, TIMEOUT);
+          expect(calls, diag).toBe(2);
+          expect(gateway.requests.map((r) => r.headers.get("authorization")), diag).toEqual([`Bearer ${oldTok}`, `Bearer ${oldTok}`]);
+        } else if (op === "v1_replace_other") {
+          const pane = await session.waitForPane(
+            (p) => p.includes("An older fx changed the login. Confirm your account to continue.") || p.includes(`TFZ_OK_${i}`) || p.includes("Request failed"),
+            TIMEOUT,
+          );
+          expect(pane, diag).toContain("An older fx changed the login. Confirm your account to continue.");
+          expect(calls, diag).toBe(1);
+          expect(gateway.requests.map((r) => r.headers.get("authorization")), diag).toEqual([`Bearer ${oldTok}`]);
+        } else {
+          const pane = await session.waitForPane(
+            (p) => p.includes("Request failed") || p.includes("unavailable") || p.includes(`TFZ_OK_${i}`),
+            TIMEOUT,
+          );
+          expect(pane, diag).not.toContain(`TFZ_OK_${i}`);
+          expect(calls, diag).toBe(1);
+          expect(gateway.requests.map((r) => r.headers.get("authorization")), diag).toEqual([`Bearer ${oldTok}`]);
+        }
+      } finally {
+        await session?.kill();
+        session = undefined;
+        gateway.stop();
+        gateway = undefined;
+        issuer.stop();
+        rmSync(home, { recursive: true, force: true });
+        home = undefined;
+      }
+    }
+  },
+  120_000,
 );

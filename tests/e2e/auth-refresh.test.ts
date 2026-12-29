@@ -4206,6 +4206,53 @@ describe("fx_login cross-process logout revalidation", () => {
     }
   }, 30_000);
 
+  test("fx ask stops mid-turn when an older fx writes another account v1 login", async () => {
+    const home = createIsolatedTestHome("fx-ask-old-v1-mid-");
+    const trace = join(home, "trace.log");
+    const done = join(home, "v1-swapped");
+    const staged = join(home, "older-b-auth.json");
+    const issuer = startSharedFakeIssuer({
+      refresh: () => "unexpected-refresh",
+      userinfo: (tok) => (tok === "tok-ask-a1" ? "acct_a" : tok === "tok-ask-b1" ? "acct_b" : null),
+    });
+    writeFileSync(staged, JSON.stringify({
+      version: 1,
+      issuer: issuer.issuerUrl,
+      client_id: "test-client",
+      access_token: "tok-ask-b1",
+      refresh_token: "tok-ask-b1-r",
+      expires_at_ms: Date.now() + 3_600_000,
+      scope: "openid offline_access use:ai-gateway",
+      token_type: "Bearer",
+      team_id: "team_other",
+    }) + "\n", { mode: 0o600 });
+    const swapCmd = `${logoutCmd(home, issuer.issuerUrl, `${done}.1`)} && mv -f ${shellQuote(staged)} ${shellQuote(join(home, ".fx", "auth.json"))} && touch ${shellQuote(done)}`;
+    let calls = 0;
+    const gateway = startSharedDynamicFakeGateway(() => {
+      calls += 1;
+      if (calls === 1) return fakeShellRun("c_ask_v1", swapCmd);
+      return fakeGatewayFinalText("MUST_NOT_SEND_ASK_V1");
+    });
+    try {
+      writeSharedFxLogin(home, issuer.issuerUrl, "tok-ask-a1", { fxAccount: "acct_a" });
+      const res = await runFx(["ask", "--yolo", "--no-save", "swap v1 login"], {
+        cwd: home,
+        env: fxLoginEnv(home, gateway, issuer.issuerUrl, trace),
+        timeoutMs: 20_000,
+      });
+      const diag = `trace=${trace} code=${res.code} calls=${calls} tokens=${JSON.stringify(gateway.requests.map((r) => bearer(r.headers)))} stderr=${res.stderr}`;
+      expect(existsSync(done), diag).toBe(true);
+      expect(calls, diag).toBe(1);
+      expect(gateway.requests.map((r) => bearer(r.headers)), diag).toEqual(["tok-ask-a1"]);
+      expect(res.code, diag).not.toBe(0);
+      expect(res.stdout, diag).not.toContain("MUST_NOT_SEND_ASK_V1");
+    } finally {
+      gateway.stop();
+      issuer.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 30_000);
+
   test("fx ask subagent stops after cross-process fx logout", async () => {
     const home = createIsolatedTestHome("fx-subagent-logout-");
     const trace = join(home, "trace.log");

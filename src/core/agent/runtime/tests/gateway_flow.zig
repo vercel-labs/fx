@@ -21712,9 +21712,10 @@ test "processQueuedPrompt refuses preflight unavailable and authority errors wit
     try expectPreflightStop(.google, .google_subscription, error.GoogleAccountChanged, chg, "refused_authority");
     try expectPreflightStop(.gateway, .fx_login, un, un, null);
     try expectPreflightStop(.gateway, .fx_login, error.ChatGptAccountChanged, chg, null);
+    try expectPreflightStop(.gateway, .fx_login, error.OldFxLoginChanged, error.OldFxLoginChanged, null);
 }
 
-test "processQueuedPrompt interactive fx_login preflight stops on logout or fresh authority change" {
+test "processQueuedPrompt interactive fx_login preflight fails closed unless retired by refresh and waits on OldFxLoginChanged" {
     const t = std.testing;
     const sp = @import("../../../auth/session_presence.zig");
     const slt = @import("../../../auth/stored_login_testing.zig");
@@ -21723,7 +21724,8 @@ test "processQueuedPrompt interactive fx_login preflight stops on logout or fres
     defer home.deinit();
     home.tmp.dir.createDir(t.io, ".fx", .fromMode(0o700)) catch {};
     sp.noteFxLoginVerified(sp.authStamp(true, true));
-    // 1. Unavailable without explicit logout still reaches interactive recovery.
+    defer sp.bumpAuthStamp(false);
+    // 1. Unavailable without fx-refresh-retired (manual delete / initial) refuses with 0 sends.
     {
         var gw = FakeGateway.init(t.allocator, &.{.{ .content = "ok" }});
         defer gw.deinit();
@@ -21739,9 +21741,8 @@ test "processQueuedPrompt interactive fx_login preflight stops on logout or fres
         job.credential_source = .fx_login;
         job.api_key = @constCast("held-tok-a");
         job.account_id = @constCast("acct-a");
-        try runFakePrompt(&gw, &hooks, cfg, job);
-        try t.expectEqual(@as(usize, 1), gw.request_api_keys.items.len);
-        try t.expectEqualStrings("held-tok-a", gw.request_api_keys.items[0]);
+        try t.expectError(error.CredentialRefreshUnavailable, runFakePrompt(&gw, &hooks, cfg, job));
+        try t.expectEqual(@as(usize, 0), gw.request_api_keys.items.len);
     }
     // 2. Fresh authority change (before auth_reason_shown) refuses with 0 sends.
     {
@@ -21762,8 +21763,29 @@ test "processQueuedPrompt interactive fx_login preflight stops on logout or fres
         try t.expectError(error.CredentialAuthorityChanged, runFakePrompt(&gw, &hooks, cfg, job));
         try t.expectEqual(@as(usize, 0), gw.request_api_keys.items.len);
     }
-    // 3. Explicit logout (bumpAuthStamp(true)) refuses unavailable with 0 sends.
+    // 3. Retired by refresh (bumpAuthStamp(true)) allows interactive recovery.
     sp.bumpAuthStamp(true);
+    {
+        var gw = FakeGateway.init(t.allocator, &.{.{ .content = "ok" }});
+        defer gw.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(t.allocator);
+        defer hooks.deinit();
+        var cont: std.atomic.Value(bool) = .init(false);
+        hooks.credential_refresh_error = error.CredentialRefreshUnavailable;
+        var fix = PromptFixture{};
+        var cfg = fix.config();
+        cfg.recovery_continue_flag = &cont;
+        var job = fix.job();
+        job.provider = .gateway;
+        job.credential_source = .fx_login;
+        job.api_key = @constCast("held-tok-a");
+        job.account_id = @constCast("acct-a");
+        try runFakePrompt(&gw, &hooks, cfg, job);
+        try t.expectEqual(@as(usize, 1), gw.request_api_keys.items.len);
+        try t.expectEqualStrings("held-tok-a", gw.request_api_keys.items[0]);
+    }
+    // 4. Subsequent change (save or explicit fx logout) clears fx-refresh-retired and refuses with 0 sends.
+    sp.bumpAuthStamp(false);
     {
         var gw = FakeGateway.init(t.allocator, &.{.{ .content = "ok" }});
         defer gw.deinit();
@@ -21782,7 +21804,116 @@ test "processQueuedPrompt interactive fx_login preflight stops on logout or fres
         try t.expectError(error.CredentialRefreshUnavailable, runFakePrompt(&gw, &hooks, cfg, job));
         try t.expectEqual(@as(usize, 0), gw.request_api_keys.items.len);
     }
+    // 5. Interactive OldFxLoginChanged waits with the older-fx notice and sends 0 HTTP requests.
+    {
+        var gw = FakeGateway.init(t.allocator, &.{.{ .content = "MUST_NOT_SEND" }});
+        defer gw.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(t.allocator);
+        defer hooks.deinit();
+        var cont: std.atomic.Value(bool) = .init(false);
+        hooks.credential_refresh_error = error.OldFxLoginChanged;
+        var fix = PromptFixture{};
+        hooks.cancel_on_need_user = &fix.cancel_flag;
+        var cfg = fix.config();
+        cfg.recovery_continue_flag = &cont;
+        var job = fix.job();
+        job.provider = .gateway;
+        job.credential_source = .fx_login;
+        job.api_key = @constCast("held-tok-a");
+        job.account_id = null;
+        try runFakePrompt(&gw, &hooks, cfg, job);
+        try t.expectEqual(@as(usize, 0), gw.request_api_keys.items.len);
+        try t.expect(hasSystemNotice(&hooks, credentials.older_fx_changed_login_message));
+    }
     sp.noteFxLoginVerified(sp.authStamp(true, true));
+}
+
+test "fuzz fx_login preflight refusal transitions across OldFxLoginChanged, refresh_retired, save, logout, and manual delete" {
+    const t = std.testing;
+    const sp = @import("../../../auth/session_presence.zig");
+    const slt = @import("../../../auth/stored_login_testing.zig");
+    const seed: u64 = 0x6047_a11c_e001;
+    var prng: std.Random.DefaultPrng = .init(seed);
+    const rng = prng.random();
+    var home: slt.StoredLoginHome = undefined;
+    try home.install(t.allocator);
+    defer home.deinit();
+    home.tmp.dir.createDir(t.io, ".fx", .fromMode(0o700)) catch {};
+    sp.noteFxLoginVerified(sp.authStamp(true, true));
+    defer sp.bumpAuthStamp(false);
+    var retired = false;
+    var step: usize = 0;
+    while (step < 40) : (step += 1) {
+        const op = rng.uintLessThan(u8, 6);
+        const interactive = rng.boolean();
+        errdefer std.debug.print("seed=0x{x} step={d} op={d} interactive={} retired={}\n", .{ seed, step, op, interactive, retired });
+        switch (op) {
+            0 => {
+                sp.bumpAuthStamp(true);
+                retired = true;
+            },
+            1, 2 => {
+                sp.bumpAuthStamp(false);
+                retired = false;
+            },
+            3 => {
+                home.tmp.dir.writeFile(t.io, .{ .sub_path = ".fx/auth.json", .data = "{}" }) catch {};
+                home.tmp.dir.deleteFile(t.io, ".fx/auth.json") catch {};
+            },
+            4 => {
+                var gw = FakeGateway.init(t.allocator, &.{.{ .content = "ok" }});
+                defer gw.deinit();
+                var hooks = FakeAgentRuntimeDeps.init(t.allocator);
+                defer hooks.deinit();
+                var cont: std.atomic.Value(bool) = .init(false);
+                hooks.credential_refresh_error = error.CredentialRefreshUnavailable;
+                var fix = PromptFixture{};
+                var cfg = fix.config();
+                if (interactive) cfg.recovery_continue_flag = &cont;
+                var job = fix.job();
+                job.provider = .gateway;
+                job.credential_source = .fx_login;
+                job.api_key = @constCast("held-tok");
+                job.account_id = @constCast("acct-a");
+                const res = runFakePrompt(&gw, &hooks, cfg, job);
+                if (interactive and retired) {
+                    try res;
+                    try t.expectEqual(@as(usize, 1), gw.request_api_keys.items.len);
+                } else {
+                    try t.expectError(error.CredentialRefreshUnavailable, res);
+                    try t.expectEqual(@as(usize, 0), gw.request_api_keys.items.len);
+                }
+            },
+            else => {
+                var gw = FakeGateway.init(t.allocator, &.{.{ .content = "MUST_NOT_SEND" }});
+                defer gw.deinit();
+                var hooks = FakeAgentRuntimeDeps.init(t.allocator);
+                defer hooks.deinit();
+                var cont: std.atomic.Value(bool) = .init(false);
+                hooks.credential_refresh_error = error.OldFxLoginChanged;
+                var fix = PromptFixture{};
+                var cfg = fix.config();
+                if (interactive) {
+                    hooks.cancel_on_need_user = &fix.cancel_flag;
+                    cfg.recovery_continue_flag = &cont;
+                }
+                var job = fix.job();
+                job.provider = .gateway;
+                job.credential_source = .fx_login;
+                job.api_key = @constCast("held-tok");
+                job.account_id = null;
+                const res = runFakePrompt(&gw, &hooks, cfg, job);
+                try t.expectEqual(@as(usize, 0), gw.request_api_keys.items.len);
+                if (interactive) {
+                    try res;
+                    try t.expect(hasSystemNotice(&hooks, credentials.older_fx_changed_login_message));
+                } else {
+                    try t.expectError(error.OldFxLoginChanged, res);
+                }
+            },
+        }
+        try t.expectEqual(retired, sp.fxLoginRetiredByRefresh());
+    }
 }
 
 test "processQueuedPrompt clears sign_in_detail across resend retry so subsequent HTTP error keeps its detail" {

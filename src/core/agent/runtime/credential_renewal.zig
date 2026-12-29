@@ -59,6 +59,7 @@ pub const PreflightRefusal = enum {
     google_no_active_account,
     credential_unavailable,
     authority_changed,
+    old_fx_login_changed,
 };
 
 /// The sign-in's credential from the host in `mode`, owned by the caller.
@@ -84,6 +85,7 @@ pub fn loadBeforeRequest(
             .google_no_active_account => "refused_no_google_account",
             .credential_unavailable => "refused_unavailable",
             .authority_changed => "refused_authority",
+            .old_fx_login_changed => "refused_old_login",
             .none => if (saw_error) "error_ignored" else "allowed",
         };
         const source_name: []const u8 = @typeInfo(types.CredentialSource).@"enum".field_names[@backingInt(source)];
@@ -182,6 +184,7 @@ noinline fn loadCheckingSignIn(
             error.GoogleAccountChanged,
             error.SessionChanged,
             => out.* = .authority_changed,
+            error.OldFxLoginChanged => out.* = .old_fx_login_changed,
             else => {},
         };
         if (err == error.Cancelled) {
@@ -317,7 +320,7 @@ test "loadBeforeRequest classifies preflight refusal outcomes and emits auth.pre
         .{ .e = error.GoogleAccountChanged, .r = .authority_changed, .o = "refused_authority" },
         .{ .e = error.SessionChanged, .r = .authority_changed, .o = "refused_authority" },
         .{ .e = error.GoogleSignInRequired, .r = .none, .o = "outcome=error_ignored" },
-        .{ .e = error.OldFxLoginChanged, .r = .none, .o = "outcome=error_ignored" },
+        .{ .e = error.OldFxLoginChanged, .r = .old_fx_login_changed, .o = "refused_old_login" },
         .{ .e = error.OAuthRequestFailed, .r = .none, .o = "error_ignored" },
         .{ .e = error.Cancelled, .r = .none, .o = "allowed" },
     };

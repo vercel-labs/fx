@@ -8960,19 +8960,29 @@ test "request-path fx_login stamp avoids repeated keychain reads until bumpAuthS
     try t.expectEqual(base_loads + 1, keychain.load_calls);
     try t.expect((try refreshRequestPathCredentialAt(tr.provider(), alloc, .fx_login, .if_needed, null, null, 200)) == null);
     try t.expectEqual(base_loads + 1, keychain.load_calls);
-    try t.expect(!session_presence.fxLoginSignedOutSinceVerified());
+    try t.expect(!session_presence.fxLoginRetiredByRefresh());
     session_presence.bumpAuthStamp(false);
     var second = (try refreshRequestPathCredentialAt(tr.provider(), alloc, .fx_login, .if_needed, null, null, 250)).?;
     defer second.deinit(alloc);
     try t.expectEqual(base_loads + 2, keychain.load_calls);
-    try t.expect(!session_presence.fxLoginSignedOutSinceVerified());
+    try t.expect(!session_presence.fxLoginRetiredByRefresh());
     session_presence.bumpAuthStamp(true);
-    try t.expect(session_presence.fxLoginSignedOutSinceVerified());
+    try t.expect(session_presence.fxLoginRetiredByRefresh());
     try t.expect(!requestPathCredentialVerifiedRecentlyAt(.fx_login, 260));
+    // A subsequent change (save/logout) clears fx-refresh-retired.
+    session_presence.bumpAuthStamp(false);
+    try t.expect(!session_presence.fxLoginRetiredByRefresh());
+    session_presence.bumpAuthStamp(true);
+    try t.expect(session_presence.fxLoginRetiredByRefresh());
     var third = (try refreshRequestPathCredentialAt(tr.provider(), alloc, .fx_login, .if_needed, null, null, 260)).?;
     defer third.deinit(alloc);
     try t.expectEqual(base_loads + 3, keychain.load_calls);
-    try t.expect(!session_presence.fxLoginSignedOutSinceVerified());
+    try t.expect(!session_presence.fxLoginRetiredByRefresh());
+    // Direct keychain delete (no bumpAuthStamp) is caught once the 30s window expires, with retired=false.
+    keychain.forgetAll();
+    try t.expect((try refreshRequestPathCredentialAt(tr.provider(), alloc, .fx_login, .if_needed, null, null, 270)) == null);
+    try t.expectError(error.CredentialRefreshUnavailable, refreshRequestPathCredentialAt(tr.provider(), alloc, .fx_login, .if_needed, null, null, 260 + request_path_verified_window_ms));
+    try t.expect(!session_presence.fxLoginRetiredByRefresh());
 }
 
 test "request-path fx_login stamp skips keychain read and refresh across unrelated profile writes" {
@@ -9042,24 +9052,31 @@ test "fuzz cross-process fx_login stamp, logout, and keychain load count" {
     var stamped_at: ?u32 = null;
     var gen: u64 = 0;
     var stamped_gen: u64 = 0;
-    var logged_out = false;
+    var retired = false;
     var expected_loads = keychain.load_calls;
     var step: usize = 0;
     while (step < 120) : (step += 1) {
-        const op = rng.uintLessThan(u8, 5);
-        errdefer std.debug.print("seed=0x{x} step={d} op={d} gen={d} loads={d}/{d} out={}\n", .{ seed, step, op, gen, keychain.load_calls, expected_loads, logged_out });
+        const op = rng.uintLessThan(u8, 6);
+        errdefer std.debug.print("seed=0x{x} step={d} op={d} gen={d} loads={d}/{d} retired={}\n", .{ seed, step, op, gen, keychain.load_calls, expected_loads, retired });
         switch (op) {
             0 => now +%= if (rng.boolean()) 100 else 30_000,
             1 => {
                 session_presence.bumpAuthStamp(false);
                 gen += 1;
+                retired = false;
             },
             2 => {
                 session_presence.bumpAuthStamp(true);
                 gen += 1;
-                logged_out = true;
+                retired = true;
             },
-            3 => try t.expectEqual(logged_out, session_presence.fxLoginSignedOutSinceVerified()),
+            3 => try t.expectEqual(retired, session_presence.fxLoginRetiredByRefresh()),
+            4 => {
+                // Manual file touch/delete never marks fx-refresh-retired.
+                home.tmp.dir.writeFile(t.io, .{ .sub_path = ".fx/auth.json", .data = "{}" }) catch {};
+                home.tmp.dir.deleteFile(t.io, ".fx/auth.json") catch {};
+                try t.expectEqual(retired, session_presence.fxLoginRetiredByRefresh());
+            },
             else => {
                 const norm: u32 = if (now == 0) 1 else now;
                 const fresh = stamped_at != null and norm -% stamped_at.? < request_path_verified_window_ms and stamped_gen == gen;
@@ -9075,7 +9092,7 @@ test "fuzz cross-process fx_login stamp, logout, and keychain load count" {
                     expected_loads += 1;
                     stamped_at = norm;
                     stamped_gen = gen;
-                    logged_out = false;
+                    retired = false;
                 }
                 try t.expectEqual(expected_loads, keychain.load_calls);
             },

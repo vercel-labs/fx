@@ -132,8 +132,8 @@ fn profileFileFromHome(
 }
 
 pub const Stamp = struct { home: u32 = 0, value: u32 = 0 };
-var fx_logout_home: std.atomic.Value(u32) = .init(0);
-var fx_logout_val: std.atomic.Value(u32) = .init(0);
+var fx_retired_home: std.atomic.Value(u32) = .init(0);
+var fx_retired_val: std.atomic.Value(u32) = .init(0);
 
 fn openProfileDir(home: []const u8) ?std.Io.Dir {
     const io = io_mod.getIo();
@@ -148,15 +148,15 @@ fn mixEntry(h: *std.hash.Wyhash, dir: std.Io.Dir, name: []const u8) bool {
     return true;
 }
 
-/// Cross-process fingerprint of the auth profile (or `fx-logout-stamp` when `logout_only`).
-pub noinline fn authStamp(is_fx: bool, logout_only: bool) Stamp {
+/// Cross-process fingerprint of the auth profile (or `fx-refresh-retired` when `retired_only`).
+pub noinline fn authStamp(is_fx: bool, retired_only: bool) Stamp {
     if (comptime host_target.is_wasm) return .{};
     const home = io_mod.homeDir() orelse return .{};
     const home_fp = @as(u32, @truncate(std.hash.Wyhash.hash(std.hash.Wyhash.hash(1, profile_paths.rootParent(home)), profile_paths.rootName()))) | 1;
-    var dir = openProfileDir(home) orelse return .{ .home = home_fp, .value = if (logout_only) 0 else home_fp };
+    var dir = openProfileDir(home) orelse return .{ .home = home_fp, .value = if (retired_only) 0 else home_fp };
     defer dir.close(io_mod.getIo());
-    var h = std.hash.Wyhash.init(if (logout_only) 3 else home_fp);
-    if (logout_only) return .{ .home = home_fp, .value = if (mixEntry(&h, dir, "fx-logout-stamp")) @as(u32, @truncate(h.final())) | 1 else 0 };
+    var h = std.hash.Wyhash.init(if (retired_only) 3 else home_fp);
+    if (retired_only) return .{ .home = home_fp, .value = if (mixEntry(&h, dir, "fx-refresh-retired")) @as(u32, @truncate(h.final())) | 1 else 0 };
     if (dir.stat(io_mod.getIo())) |ds| h.update(std.mem.asBytes(&[1]u64{@intCast(ds.inode)})) else |_| h.update(&.{0});
     const files: []const []const u8 = if (is_fx) &.{ "auth-stamp", profile_paths.auth_file_name, "logins.json", "logins", "credentials" } else &.{ "auth-stamp", profile_paths.google_auth_file_name };
     for (files, 1..) |name, i| if (!mixEntry(&h, dir, name)) h.update(&.{@intCast(i)});
@@ -165,25 +165,26 @@ pub noinline fn authStamp(is_fx: bool, logout_only: bool) Stamp {
 
 pub fn noteFxLoginVerified(s: Stamp) void {
     if (s.home == 0) return;
-    fx_logout_val.store(s.value, .seq_cst);
-    fx_logout_home.store(s.home, .seq_cst);
+    fx_retired_val.store(s.value, .seq_cst);
+    fx_retired_home.store(s.home, .seq_cst);
 }
 
-pub fn fxLoginSignedOutSinceVerified() bool {
-    const home = fx_logout_home.load(.seq_cst);
-    const val = fx_logout_val.load(.seq_cst);
+pub fn fxLoginRetiredByRefresh() bool {
+    const home = fx_retired_home.load(.seq_cst);
+    const val = fx_retired_val.load(.seq_cst);
     if (home == 0) return false;
     const cur = authStamp(true, true);
     return cur.home == home and cur.value != 0 and cur.value != val;
 }
 
 /// Best-effort marker update inside an existing profile dir; never creates it.
-pub noinline fn bumpAuthStamp(is_logout: bool) void {
+pub noinline fn bumpAuthStamp(refresh_retired: bool) void {
     if (comptime host_target.is_wasm) return;
     const io = io_mod.getIo();
     var dir = openProfileDir(io_mod.homeDir() orelse return) orelse return;
     defer dir.close(io);
-    for ([2]?[]const u8{ "auth-stamp", if (is_logout) "fx-logout-stamp" else null }) |maybe| {
+    if (!refresh_retired) dir.deleteFile(io, "fx-refresh-retired") catch {};
+    for ([2]?[]const u8{ "auth-stamp", if (refresh_retired) "fx-refresh-retired" else null }) |maybe| {
         const name = maybe orelse continue;
         var raw: [8]u8 = undefined;
         io.random(&raw);
@@ -319,7 +320,7 @@ test "credential write admission accepts missing files and rejects read-only tar
     }
 }
 
-test "authStamp and bumpAuthStamp detect changes and logout without creating profile dir" {
+test "authStamp and bumpAuthStamp track fx-refresh-retired without creating profile dir" {
     const t = std.testing;
     const alloc = t.allocator;
     const stored_login_testing = @import("stored_login_testing.zig");
@@ -327,9 +328,10 @@ test "authStamp and bumpAuthStamp detect changes and logout without creating pro
     try home.install(alloc);
     defer home.deinit();
     defer {
-        fx_logout_home.store(0, .seq_cst);
-        fx_logout_val.store(0, .seq_cst);
+        fx_retired_home.store(0, .seq_cst);
+        fx_retired_val.store(0, .seq_cst);
     }
+    try t.expect(!fxLoginRetiredByRefresh());
     home.tmp.dir.deleteTree(t.io, ".fx") catch {};
     bumpAuthStamp(true);
     try t.expectError(error.FileNotFound, home.tmp.dir.statFile(t.io, ".fx", .{}));
@@ -343,16 +345,27 @@ test "authStamp and bumpAuthStamp detect changes and logout without creating pro
     const l0 = authStamp(true, true);
     try t.expectEqual(@as(u32, 0), l0.value);
     noteFxLoginVerified(l0);
-    try t.expect(!fxLoginSignedOutSinceVerified());
+    try t.expect(!fxLoginRetiredByRefresh());
     bumpAuthStamp(false);
     try t.expect(authStamp(true, false).value != s_new_dir.value);
-    try t.expect(!fxLoginSignedOutSinceVerified());
+    try t.expect(!fxLoginRetiredByRefresh());
+    // Manual write + delete of auth.json never sets fx-refresh-retired.
+    try home.tmp.dir.writeFile(t.io, .{ .sub_path = ".fx/auth.json", .data = "{}" });
+    try home.tmp.dir.deleteFile(t.io, ".fx/auth.json");
+    try t.expect(!fxLoginRetiredByRefresh());
     const s1 = authStamp(true, false);
     bumpAuthStamp(true);
     try t.expect(authStamp(true, false).value != s1.value);
-    try t.expect(fxLoginSignedOutSinceVerified());
+    try t.expect(fxLoginRetiredByRefresh());
+    // A subsequent change (save or explicit fx logout) clears fx-refresh-retired.
+    bumpAuthStamp(false);
+    try t.expect(!fxLoginRetiredByRefresh());
+    try t.expectError(error.FileNotFound, home.tmp.dir.statFile(t.io, ".fx/fx-refresh-retired", .{}));
+    // Re-verifying a login (new login) also resets the baseline.
+    bumpAuthStamp(true);
+    try t.expect(fxLoginRetiredByRefresh());
     noteFxLoginVerified(authStamp(true, true));
-    try t.expect(!fxLoginSignedOutSinceVerified());
+    try t.expect(!fxLoginRetiredByRefresh());
     const s_fx = authStamp(true, false);
     const s_g = authStamp(false, false);
     for ([_][]const u8{ ".fx/history.jsonl", ".fx/auth.lock", ".fx/logins.lock", ".fx/google-auth.lock" }) |p| try home.tmp.dir.writeFile(t.io, .{ .sub_path = p, .data = "x" });

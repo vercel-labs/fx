@@ -33625,6 +33625,73 @@ describe("ACP auth revalidation across logout and account swap", () => {
     }
   }, TIMEOUT);
 
+  test("fx_login ACP stops mid-turn when an older fx writes another account v1 login", async () => {
+    const root = createIsolatedRoot("fx-acp-old-v1-mid-");
+    const trace = join(root.root, "acp-trace.log");
+    const issuer = startFakeIssuer({
+      refresh: () => "unexpected-refresh",
+      userinfo: (tok) => (tok === "tok-acp-a1" ? "acct_a" : tok === "tok-acp-b1" ? "acct_b" : null),
+    });
+    let shellStep = 0;
+    const gateway = startDynamicFakeGateway(() => {
+      shellStep += 1;
+      if (shellStep === 1) return fakeShellRun("c_acp_v1", "echo hi");
+      return finalText("MUST_NOT_SEND_ACP_V1");
+    });
+    const env: Record<string, string | undefined> = {
+      ...fakeGatewayEnv(root, gateway),
+      AI_GATEWAY_API_KEY: "",
+      VERCEL_OIDC_TOKEN: "",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+      FX_OAUTH_CLIENT_ID: "test-client",
+      FX_TRACE_LOG: trace,
+      FX_TRACE_SCOPES: "auth,gateway",
+    };
+    writeFxLogin(root.home, issuer.issuerUrl, "tok-acp-a1", { fxAccount: "acct_a" });
+    const c = await AcpClient.create({ cwd: root.workspace, env });
+    try {
+      expect(((await c.request("initialize", { protocolVersion: 1 }, 1)) as any).error).toBeFalsy();
+      expect(((await c.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any).error).toBeFalsy();
+      await c.request("session/set_mode", { modeId: "ask" }, 3);
+      c.setHoldPermissionRequests(true);
+      sendPrompt(c, 4, "run echo");
+      let perm: any;
+      while (true) {
+        perm = await c.readLine(TIMEOUT);
+        if (perm.method === "session/request_permission" || perm.id === 4) break;
+      }
+      expect(perm.method, JSON.stringify(perm)).toBe("session/request_permission");
+      const lo = await runFx(["logout"], { cwd: root.workspace, env: { ...env, FX_TRACE_LOG: `${trace}.lo` } });
+      expect(lo.code, lo.stderr).toBe(0);
+      writeFileSync(join(root.home, ".fx", "auth.json"), JSON.stringify({
+        version: 1,
+        issuer: issuer.issuerUrl,
+        client_id: "test-client",
+        access_token: "tok-acp-b1",
+        refresh_token: "tok-acp-b1-r",
+        expires_at_ms: Date.now() + 3_600_000,
+        scope: "openid offline_access use:ai-gateway",
+        token_type: "Bearer",
+        team_id: "team_other",
+      }) + "\n", { mode: 0o600 });
+      c.send({ jsonrpc: "2.0", id: perm.id, result: { outcome: { outcome: "selected", optionId: "allow_once" } } });
+      const resp = await readResponse(c, 4, TIMEOUT);
+      expect(resp.error, `trace=${trace} resp=${JSON.stringify(resp)}`).toEqual({
+        code: -32000,
+        message: "An older fx changed the login. Confirm your account to continue.",
+      });
+      expect(gateway.requests.map((r) => bearer(r.headers)), `trace=${trace}`).toEqual(["tok-acp-a1"]);
+    } finally {
+      if (c.isRunning()) await c.close();
+      gateway.stop();
+      issuer.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
   test("fx_login ACP fixed-seed fuzz across cross-process logout and account switch", async () => {
     const SEED = 0x2026_f10b;
     const rng = seededRandom(SEED);
