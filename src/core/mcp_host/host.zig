@@ -190,7 +190,7 @@ pub const Host = struct {
         // Without threads, as in the wasm builds, it is destroyed in place.
         if (comptime builtin.single_threaded) return h.destroy();
         const thread = std.Thread.spawn(.{}, destroy, .{h}) catch |err| {
-            debug_trace.logf("mcp", "MCP host stopped in place err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp", "MCP host stopped in place err={t}", .{err});
             return h.destroy();
         };
         thread.detach();

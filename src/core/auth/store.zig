@@ -292,7 +292,7 @@ pub const Locked = struct {
         };
         const durable: io_mod.DurableOps = .{};
         durable.sync_dir(durable.ctx, self.dir.dir) catch |err| {
-            debug_trace.logf("store", "delete not synced name={s} err={s}", .{ self.name, @errorName(err) });
+            debug_trace.logf("store", "delete not synced name={s} err={t}", .{ self.name, err });
         };
         return true;
     }

@@ -2075,7 +2075,7 @@ const OpenJob = struct {
                     http_pool.endPooledRequest(pool, &late);
                     debug_trace.logf("gateway", "open_job late connection {s}", .{if (pool == null) "closed" else "released"});
                 } else |err| {
-                    debug_trace.logf("gateway", "open_job late open failed err={s}", .{@errorName(err)});
+                    debug_trace.logf("gateway", "open_job late open failed err={t}", .{err});
                 }
                 if (pool == null) destroyOwnClient(self.operation.client);
                 self.destroy();
@@ -2167,16 +2167,16 @@ const OpenJob = struct {
                 .take => return self.take(uri, options, reused),
             };
             switch (self.handoff.stop()) {
-                .walk_away => debug_trace.logf("gateway", "open_job walked away err={s}", .{@errorName(stopped)}),
+                .walk_away => debug_trace.logf("gateway", "open_job walked away err={t}", .{stopped}),
                 .close_handed => {
                     // The open finished as the request stopped, so it closes
                     // the connection itself.
                     if (self.take(uri, options, reused)) |handed| {
                         var closing = handed;
                         closing.deinit();
-                        debug_trace.logf("gateway", "open_job closed a handed connection err={s}", .{@errorName(stopped)});
+                        debug_trace.logf("gateway", "open_job closed a handed connection err={t}", .{stopped});
                     } else |err| {
-                        debug_trace.logf("gateway", "open_job handed open failed err={s} stopped={s}", .{ @errorName(err), @errorName(stopped) });
+                        debug_trace.logf("gateway", "open_job handed open failed err={t} stopped={t}", .{ err, stopped });
                     }
                 },
             }
@@ -2433,7 +2433,7 @@ const OpenRace = struct {
                         if (self.launched > 1) debug_trace.logf("gateway", "open_race attempt={d} won of {d}", .{ index + 1, self.launched });
                         return opened;
                     } else |err| {
-                        if (self.launched > 1) debug_trace.logf("gateway", "open_race attempt={d} failed err={s}", .{ index + 1, @errorName(err) });
+                        if (self.launched > 1) debug_trace.logf("gateway", "open_race attempt={d} failed err={t}", .{ index + 1, err });
                         self.last_error = err;
                         self.last_dns_error = job_dns_error;
                     }
@@ -2458,7 +2458,7 @@ const OpenRace = struct {
                         closing.deinit();
                         debug_trace.logf("gateway", "open_job closed a handed connection attempt={d} reason={s}", .{ index + 1, reason });
                     } else |err| {
-                        debug_trace.logf("gateway", "open_job handed open failed attempt={d} err={s} reason={s}", .{ index + 1, @errorName(err), reason });
+                        debug_trace.logf("gateway", "open_job handed open failed attempt={d} err={t} reason={s}", .{ index + 1, err, reason });
                     }
                 },
             }
@@ -2540,7 +2540,7 @@ fn raceOpens(
                 std.Io.Clock.Timestamp.now(zio, started.clock);
             if (started.raw.durationTo(elapsed_now.raw).toMilliseconds() >= start_ms) {
                 race.launch(pool, uri, options, request_open_override, force_fresh) catch |err| {
-                    debug_trace.logf("gateway", "open_race attempt={d} not started err={s}", .{ race.launched, @errorName(err) });
+                    debug_trace.logf("gateway", "open_race attempt={d} not started err={t}", .{ race.launched, err });
                 };
                 continue;
             }
@@ -3187,7 +3187,7 @@ fn streamGatewayCompletionCoreWithOptions(
             .keep_alive = request.shared_pool != null,
             .redirect_behavior = .unhandled,
         }, core_options.request_open_override, epoch, cancel_flag, &reused_connection, stale_retry_used) catch |err| {
-            debug_trace.eventf("gateway", "http_open_connect_error", trace_ctx, "attempt={d} err={s}", .{ attempt + 1, @errorName(err) });
+            debug_trace.eventf("gateway", "http_open_connect_error", trace_ctx, "attempt={d} err={t}", .{ attempt + 1, err });
             if (request.attempt_evidence) |ev| {
                 if (epoch.last_dns_error) |dns_name| ev.setDnsError(dns_name);
             }
@@ -3250,7 +3250,7 @@ fn streamGatewayCompletionCoreWithOptions(
         var cancel_watcher = if (watch_connected_socket)
             if (req.connection) |conn|
                 spawn_gateway_cancel_watcher(&cancel_watch_done, cancel_flag, null, &connected_watch, conn.stream_writer.stream) catch |err| {
-                    debug_trace.eventf("gateway", "cancel_watcher_spawn_error", trace_ctx, "attempt={d} err={s}", .{ attempt + 1, @errorName(err) });
+                    debug_trace.eventf("gateway", "cancel_watcher_spawn_error", trace_ctx, "attempt={d} err={t}", .{ attempt + 1, err });
                     return @as(anyerror!StreamResult, err);
                 }
             else
@@ -3285,9 +3285,9 @@ fn streamGatewayCompletionCoreWithOptions(
         }
         sendRequestBody(req, payload, &send_buf) catch |err| {
             const socket_error = transportErrorDetail(req, null, err);
-            debug_trace.eventf("gateway", "request_send_error", trace_ctx, "attempt={d} err={s} socket_err={s}", .{
+            debug_trace.eventf("gateway", "request_send_error", trace_ctx, "attempt={d} err={t} socket_err={s}", .{
                 attempt + 1,
-                @errorName(err),
+                err,
                 errorNameOrNone(socket_error),
             });
             markPooledConnectionClosing(req, request);
@@ -3345,9 +3345,9 @@ fn streamGatewayCompletionCoreWithOptions(
             // would otherwise make `endPooledRequest` discard an unbounded stream.
             if (req.connection) |conn| conn.closing = true;
             const socket_error = transportErrorDetail(req, null, err);
-            debug_trace.eventf("gateway", "receive_head_error", trace_ctx, "attempt={d} err={s} socket_err={s}", .{
+            debug_trace.eventf("gateway", "receive_head_error", trace_ctx, "attempt={d} err={t} socket_err={s}", .{
                 attempt + 1,
-                @errorName(err),
+                err,
                 errorNameOrNone(socket_error),
             });
             const mapped = connectedIoFailureWithWatch(
@@ -3517,9 +3517,9 @@ fn streamGatewayCompletionCoreWithOptions(
             }
             const body_error = transportErrorDetail(req, &response, err);
             if (req.reader.state == .received_head) markPooledConnectionClosing(req, request);
-            debug_trace.eventf("gateway", "sse_consume_error", trace_ctx, "attempt={d} err={s} socket_err={s}", .{
+            debug_trace.eventf("gateway", "sse_consume_error", trace_ctx, "attempt={d} err={t} socket_err={s}", .{
                 attempt + 1,
-                @errorName(err),
+                err,
                 errorNameOrNone(body_error),
             });
             const reported = connectedIoFailureWithWatch(
@@ -3579,7 +3579,7 @@ fn streamGatewayCompletionCoreWithOptions(
                         debug_trace.eventf("gateway", "pool_body_drain", trace_ctx, "attempt={d} result=ok bytes={d} elapsed_ms={d}", .{ attempt + 1, drained_bytes, io_mod.milliTimestamp() - drain_started });
                         break :blk true;
                     } else |err| blk: {
-                        debug_trace.eventf("gateway", "pool_body_drain", trace_ctx, "attempt={d} result=error err={s}", .{ attempt + 1, @errorName(err) });
+                        debug_trace.eventf("gateway", "pool_body_drain", trace_ctx, "attempt={d} result=error err={t}", .{ attempt + 1, err });
                         break :blk false;
                     };
                     drain_watch_done.set(io_mod.getIo());
@@ -7109,7 +7109,7 @@ const SseStreamScope = struct {
             for (self.streamed_tool_inputs.items) |*record| record.deinit(alloc);
             self.streamed_tool_inputs.deinit(alloc);
         }
-        if (self.event_arena_live) mem_utils.deinit_arena(self.event_arena);
+        if (self.event_arena_live) mem_utils.deinit_arena_ref(&self.event_arena);
         if (self.call_ids) |*ids| ids.deinit(alloc);
         if (self.replay_live) self.replay.deinit();
         if (self.content_buf_live) self.content_buf.deinit(alloc);

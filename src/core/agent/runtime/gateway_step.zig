@@ -243,7 +243,7 @@ fn recordProviderResultMetric(
     const output_tokens = clampTokenCount(completion.usage.output_tokens);
     const terminal_stop_reason = if (completion.finish_reason) |reason| reason.label() else "";
     const error_message = providerFailureWords(std.heap.c_allocator, result, credential) catch |err| message: {
-        debug_trace.logf("agent", "trace error message dropped err={s} dropped=provider_failure_words", .{@errorName(err)});
+        debug_trace.logf("agent", "trace error message dropped err={t} dropped=provider_failure_words", .{err});
         break :message null;
     };
     defer if (error_message) |message| std.heap.c_allocator.free(message);

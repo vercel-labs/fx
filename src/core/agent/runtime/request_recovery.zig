@@ -422,7 +422,7 @@ pub const RequestRecovery = struct {
             return false;
         };
         _ = self.stepLocked(.closing) catch |err| {
-            debug_trace.logf("recovery", "closing status publication failed err={s}", .{@errorName(err)});
+            debug_trace.logf("recovery", "closing status publication failed err={t}", .{err});
         };
         const written = self.record_written;
         self.closed = true;
@@ -455,7 +455,7 @@ pub const RequestRecovery = struct {
         const own_resend_before = self.record_own_resend;
         const written_before = self.record_written;
         _ = self.stepLocked(.closing) catch |err| {
-            debug_trace.logf("recovery", "closing status publication failed err={s}", .{@errorName(err)});
+            debug_trace.logf("recovery", "closing status publication failed err={t}", .{err});
         };
         if (!self.record_written) {
             self.state = state_before;
@@ -784,7 +784,7 @@ pub const RequestRecovery = struct {
         if (self.responded) return;
         self.responded = true;
         _ = self.stepLocked(.responding) catch |err| {
-            debug_trace.logf("recovery", "responding status publication failed err={s}", .{@errorName(err)});
+            debug_trace.logf("recovery", "responding status publication failed err={t}", .{err});
         };
     }
 
@@ -887,7 +887,7 @@ pub const RequestRecovery = struct {
             .failure = self.last_failure,
         };
         self.deps.push_route_recovery_status(self.deps.ctx, failed_status) catch |err| {
-            debug_trace.logf("recovery", "failed status publication failed err={s}", .{@errorName(err)});
+            debug_trace.logf("recovery", "failed status publication failed err={t}", .{err});
         };
         self.saveStatusLocked(failed_status);
     }
@@ -900,7 +900,7 @@ pub const RequestRecovery = struct {
         if (self.saved) |last| if (last.kind == status.kind and last.attempt == status.attempt) return;
         self.saved = .{ .kind = status.kind, .attempt = status.attempt };
         save(self.deps.ctx, status) catch |err| {
-            debug_trace.logf("recovery", "status save failed err={s} kind={s}", .{ @errorName(err), @tagName(status.kind) });
+            debug_trace.logf("recovery", "status save failed err={t} kind={s}", .{ err, @tagName(status.kind) });
         };
     }
 
@@ -908,7 +908,7 @@ pub const RequestRecovery = struct {
         if (!self.host_showing) return;
         self.host_showing = false;
         self.deps.push_event(self.deps.ctx, .clear_route_recovery_status) catch |err| {
-            debug_trace.logf("recovery", "stale status clear failed err={s}", .{@errorName(err)});
+            debug_trace.logf("recovery", "stale status clear failed err={t}", .{err});
         };
     }
 
@@ -992,7 +992,7 @@ pub const RequestRecovery = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         _ = self.stepLocked(.{ .stage_changed = mapped }) catch |err| {
-            debug_trace.logf("recovery", "stage status publication failed err={s}", .{@errorName(err)});
+            debug_trace.logf("recovery", "stage status publication failed err={t}", .{err});
         };
     }
 
@@ -1047,7 +1047,7 @@ pub const RequestRecovery = struct {
         // thread for each send (RULES D7).
         self.ticker = io_mod.getIo().concurrent(tickerMain, .{self}) catch |err| {
             // The status then refreshes at the next event instead.
-            debug_trace.logf("recovery", "status ticker unavailable err={s}", .{@errorName(err)});
+            debug_trace.logf("recovery", "status ticker unavailable err={t}", .{err});
             return;
         };
     }
@@ -1081,7 +1081,7 @@ pub const RequestRecovery = struct {
         if (now_ms >= self.next_beat_ms) {
             self.next_beat_ms = now_ms +| tick_ms;
             _ = self.event(.tick) catch |err| {
-                debug_trace.logf("recovery", "status tick publication failed err={s}", .{@errorName(err)});
+                debug_trace.logf("recovery", "status tick publication failed err={t}", .{err});
             };
         }
         if (self.inner_pulse) |inner| try inner.pulse();
@@ -1101,7 +1101,7 @@ pub const RequestRecovery = struct {
             };
             if (self.ticker_stop) return;
             _ = self.stepLocked(.tick) catch |err| {
-                debug_trace.logf("recovery", "status tick publication failed err={s}", .{@errorName(err)});
+                debug_trace.logf("recovery", "status tick publication failed err={t}", .{err});
             };
         }
     }
@@ -1249,7 +1249,7 @@ pub const RequestRecovery = struct {
     fn saveLocked(self: *RequestRecovery, write: types.RecoveryRecordWrite) bool {
         const save = self.deps.save_recovery_record orelse return false;
         const written = save(self.deps.ctx, write) catch |err| {
-            debug_trace.logf("recovery", "record {s} failed err={s}", .{ @tagName(write), @errorName(err) });
+            debug_trace.logf("recovery", "record {s} failed err={t}", .{ @tagName(write), err });
             return false;
         };
         if (written and write == .clear) self.record_live = false;
@@ -1297,7 +1297,7 @@ pub const RequestRecovery = struct {
         // before the cancel could arrive.
         if (comptime builtin.single_threaded) {
             if (self.inner_pulse) |inner| inner.pulse() catch |err| {
-                debug_trace.logf("recovery", "wait pulse failed err={s}", .{@errorName(err)});
+                debug_trace.logf("recovery", "wait pulse failed err={t}", .{err});
             };
         }
         // An early wakeup (such as task cancellation) simply returns to the loop, which rechecks cancellation and the clock.

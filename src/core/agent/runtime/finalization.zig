@@ -247,12 +247,12 @@ pub const TurnFinalizationGuard = struct {
             return;
         }
         const owned = types.dupeModelCallRecord(self.lease_allocator, record) catch |err| {
-            debug_trace.logf("agent", "model call record dropped turn={d} err={s} dropped=saved_call_record", .{ self.turn_id, @errorName(err) });
+            debug_trace.logf("agent", "model call record dropped turn={d} err={t} dropped=saved_call_record", .{ self.turn_id, err });
             return;
         };
         self.model_calls.append(self.lease_allocator, owned) catch |err| {
             types.freeModelCallRecordStrings(self.lease_allocator, owned);
-            debug_trace.logf("agent", "model call record dropped turn={d} err={s} dropped=saved_call_record", .{ self.turn_id, @errorName(err) });
+            debug_trace.logf("agent", "model call record dropped turn={d} err={t} dropped=saved_call_record", .{ self.turn_id, err });
         };
     }
 
@@ -412,8 +412,8 @@ pub const TurnFinalizationGuard = struct {
             ) catch |err| {
                 debug_trace.logf(
                     "terminal",
-                    "turn lease cleanup failed turn_id={d} session_id={s} err={s}",
-                    .{ self.turn_id, session_id, @errorName(err) },
+                    "turn lease cleanup failed turn_id={d} session_id={s} err={t}",
+                    .{ self.turn_id, session_id, err },
                 );
             };
         }
@@ -444,8 +444,8 @@ pub const TurnFinalizationGuard = struct {
         stop(self.deps.ctx, self.turn_id) catch |err| {
             debug_trace.logf(
                 "shell",
-                "steering-detached command cleanup failed turn_id={d} err={s} dropped=background_command_stop",
-                .{ self.turn_id, @errorName(err) },
+                "steering-detached command cleanup failed turn_id={d} err={t} dropped=background_command_stop",
+                .{ self.turn_id, err },
             );
         };
     }
@@ -503,7 +503,7 @@ pub const TurnFinalizationGuard = struct {
         // answer. Only a host's display reads it, so a failed send ends no
         // turn.
         self.deps.push_text(self.deps.ctx, .answer_break) catch |err| {
-            debug_trace.logf("agent", "dropped the answer break at the end of turn_id={d}: {s}", .{ self.turn_id, @errorName(err) });
+            debug_trace.logf("agent", "dropped the answer break at the end of turn_id={d}: {t}", .{ self.turn_id, err });
         };
         // Decided before the report, since a prompt typed once the turn is
         // reported can join its ending as steering. The stops start after
@@ -656,7 +656,7 @@ pub fn stopTerminalText(
 pub fn finishAssistantTerminalWithExecution(
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
-    job: QueuedPrompt,
+    job: *const QueuedPrompt,
     execution: types.ExecutionMemory,
     summary: *TurnSummaryAccumulator,
     assistant_text: []const u8,
@@ -703,7 +703,7 @@ pub fn finishExecutionOnlyFailureIfNeeded(
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
     arena: Allocator,
-    job: QueuedPrompt,
+    job: *const QueuedPrompt,
     current_turn_messages: []const ChatMessage,
     summary: *TurnSummaryAccumulator,
     finish_trace: *PromptFinishTrace,
@@ -727,7 +727,7 @@ pub fn finishFailureKeepingPrompt(
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
     arena: Allocator,
-    job: QueuedPrompt,
+    job: *const QueuedPrompt,
     current_turn_messages: []const ChatMessage,
     summary: *TurnSummaryAccumulator,
     finish_trace: *PromptFinishTrace,
@@ -744,7 +744,7 @@ pub fn finishFailureKeepingPrompt(
 fn finishFailedTurn(
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
-    job: QueuedPrompt,
+    job: *const QueuedPrompt,
     execution: types.ExecutionMemory,
     summary: *TurnSummaryAccumulator,
     finish_trace: *PromptFinishTrace,
@@ -773,7 +773,7 @@ pub fn finalizeRetainedCandidateFailure(
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
     arena: Allocator,
-    job: QueuedPrompt,
+    job: *const QueuedPrompt,
     current_turn_messages: []const ChatMessage,
     summary: *TurnSummaryAccumulator,
     finish_trace: *PromptFinishTrace,
@@ -899,7 +899,7 @@ test "eb03: finishAssistantTerminalWithExecution carries job.input_id to UserTur
     try finishAssistantTerminalWithExecution(
         &runtime_deps,
         &guard,
-        job,
+        &job,
         .{},
         &summary,
         "done",

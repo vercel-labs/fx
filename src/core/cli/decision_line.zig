@@ -78,7 +78,7 @@ pub fn dropWaiting(fd: std.posix.fd_t, marks: *paste_marks.Tracker, read_cut: ?*
     reading.cc[@backingInt(std.posix.V.TIME)] = 0;
     io_mod.tcsetattr(fd, .NOW, reading) catch return .{};
     defer io_mod.tcsetattr(fd, .NOW, own) catch |err| {
-        debug_trace.logf("decision", "terminal mode not put back after a decision's input drop err={s}", .{@errorName(err)});
+        debug_trace.logf("decision", "terminal mode not put back after a decision's input drop err={t}", .{err});
     };
     const markers_before = marks.markers;
     var dropped: usize = 0;
@@ -369,7 +369,7 @@ pub const OneShot = struct {
         if (!self.on_terminal) return;
         if (!paste_marks.leftUnfinished(&self.marks, self.line_open)) return;
         debug_trace.logf("decision", "input is still open as a [y/N] prompt ends: read to its end paste={} line={}", .{ self.marks.inside, self.line_open });
-        _ = self.readOpenPaste(self.fd) catch |err| debug_trace.logf("decision", "open input at the end of a prompt not read: {s}", .{@errorName(err)});
+        _ = self.readOpenPaste(self.fd) catch |err| debug_trace.logf("decision", "open input at the end of a prompt not read: {t}", .{err});
     }
 
     /// Ends the question. Inside a span, paste mode stays on until `endSpan`.
