@@ -11,8 +11,27 @@ import { endedLogLines, onlySessionId, rootSessionIds, savedSession, savedToolRe
 import { fakeGatewayFinalText, heldFakeGatewayFinalText, startFakeGateway, tmuxAvailable, type TmuxSession } from "./tmux-helpers";
 import { parseToolResultJson } from "./tool-result-json";
 
-const SEED = Number.parseInt(process.env.FX_DEFERRED_SHELL_FUZZ_SEED ?? "", 10) || 0x5a17_f001;
-const COUNT = Number.parseInt(process.env.FX_DEFERRED_SHELL_FUZZ_COUNT ?? "", 10) || 24;
+function parseSeed(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const trimmed = raw.trim();
+  const match = /^(?:0[xX]([0-9a-fA-F]+)|([0-9]+))$/.exec(trimmed);
+  if (!match) throw new Error(`Invalid FX_DEFERRED_SHELL_FUZZ_SEED: ${JSON.stringify(raw)} (expected decimal or 0x hex integer)`);
+  const parsed = match[1] !== undefined ? Number.parseInt(match[1], 16) : Number.parseInt(match[2]!, 10);
+  if (!Number.isSafeInteger(parsed)) throw new Error(`Invalid FX_DEFERRED_SHELL_FUZZ_SEED: ${JSON.stringify(raw)} (out of safe integer range)`);
+  return parsed >>> 0;
+}
+
+function parseCount(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const trimmed = raw.trim();
+  if (!/^[0-9]+$/.test(trimmed)) throw new Error(`Invalid FX_DEFERRED_SHELL_FUZZ_COUNT: ${JSON.stringify(raw)} (expected integer >= 1)`);
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) throw new Error(`Invalid FX_DEFERRED_SHELL_FUZZ_COUNT: ${JSON.stringify(raw)} (expected integer >= 1)`);
+  return parsed;
+}
+
+const SEED = parseSeed(process.env.FX_DEFERRED_SHELL_FUZZ_SEED, 0x5a17_f001);
+const COUNT = parseCount(process.env.FX_DEFERRED_SHELL_FUZZ_COUNT, 24);
 const tTui = test.skipIf(!tmuxAvailable());
 
 function mulberry32(seed: number): () => number {
@@ -104,7 +123,10 @@ describe(`deferred shell execution fixed-seed fuzz (seed=0x${SEED.toString(16)})
             expect(await waitForCondition(() => alive(f).length === 0, 5_000), `${desc} alive=${alive(f)}`).toBe(true);
             const ev = parseTrace(f.tracePath), sid = rootSessionIds(f.home)[0] ?? onlySessionId(f.home);
             expect(ev.some((e) => e.event === "cancel_requested"), desc).toBe(true);
-            if (act === "steer_esc2") { expect(ev.some((e) => e.event === "steering_tool_yield_requested"), desc).toBe(true); expect(ev.some((e) => e.message.includes("steering-detached command stops done") && e.fields.count === String(det)), `${desc} det=${det}`).toBe(true); }
+            if (act === "steer_esc2") {
+              expect(ev.some((e) => e.event === "steering_tool_yield_requested"), desc).toBe(true);
+              expect(await waitForCondition(() => parseTrace(f.tracePath).some((e) => e.message.includes("steering-detached command stops done") && e.fields.count === String(det)), 5_000), `${desc} det=${det}`).toBe(true);
+            }
             const sr = savedToolResults((await savedSession(f.home, sid)).history).map((r) => String(r.tool_call_id ?? ""));
             expect(endedLogLines(f.home, sid).length, desc).toBeGreaterThan(0); expect(sr.length, `${desc} dup`).toBe(new Set(sr).size);
           } else {
