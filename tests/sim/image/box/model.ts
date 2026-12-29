@@ -6,13 +6,14 @@ import { appendFileSync, readFileSync } from "node:fs";
 // On a Mac the clock of the box is a file (mac/clock.ts).
 const clock = process.env.SIM_CLOCK ? new (await import(process.env.SIM_CLOCK_CODE!)).Clock(process.env.SIM_CLOCK) : { now: Date.now, pause: (seconds: number) => Bun.sleep(seconds * 1000), hold: (seconds: number) => Bun.sleep(seconds * 1000) };
 
-type Answer = { say?: string; tool?: string; input?: object; seconds?: number; chat?: string; status?: number; body?: object; finish?: string };
-const { answers, pingSeconds, reviewerQuotes, models: listedModels }: { answers: Answer[]; pingSeconds: number; reviewerQuotes?: string; models?: string[] } = JSON.parse(readFileSync("/box/run/answers.json", "utf8"));
+type Answer = { say?: string; tool?: string; input?: object; tools?: { tool: string; input: object }[]; seconds?: number; chat?: string; status?: number; body?: object; finish?: string };
+const { answers, pingSeconds, reviewerQuotes, models: listedModels, vision }: { answers: Answer[]; pingSeconds: number; reviewerQuotes?: string; models?: string[]; vision?: { waitFor: number } } = JSON.parse(readFileSync("/box/run/answers.json", "utf8"));
 const usage = { inputTokens: { total: 9000, noCache: 0, cacheRead: 4242, cacheWrite: 0 }, outputTokens: { total: 1 } };
 const seen = (name: string, data: object = {}) => appendFileSync("/box/run/seen", JSON.stringify({ at: clock.now(), room: "model", name, ...data }) + "\n");
 const sse = (...events: object[]) => new Response(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
 const end = (raw: string) => ({ type: "finish", finishReason: { unified: raw, raw }, usage });
 const call = (toolCallId: string, toolName: string, input: object) => sse({ type: "tool-call", toolCallId, toolName, input }, end("tool-calls"));
+const callMany = (list: { tool: string; input: object }[]) => sse(...list.map((c) => ({ type: "tool-call", toolCallId: `call_${++calls}`, toolName: c.tool, input: c.input })), end("tool-calls"));
 const defaultModels = ["anthropic/claude-opus-5.5", "anthropic/claude-sonnet-5.5"].map((id) => ({
   id, type: "language", owned_by: "anthropic", tags: ["explicit-caching", "reasoning", "tool-use", "vision", "file-input"], context_window: 1_000_000, max_tokens: 64_000,
   reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
@@ -54,7 +55,8 @@ const signIn = async (req: Request, path: string) => {
   }
 };
 const requests: { rest: string; headers: Record<string, string> }[] = [];
-let calls = 0;
+let calls = 0, visionInFlight = 0, visionMax = 0;
+const visionWaiters: (() => void)[] = [];
 
 Bun.serve({
   port: 8080, hostname: "127.0.0.1", idleTimeout: 0, maxRequestBodySize: 512 << 20,
@@ -68,6 +70,21 @@ Bun.serve({
     const body = await req.text();
     if (body.includes('"permission_decision"')) { seen("review"); return call("review", "permission_decision", reviewerQuotes ? { decision: "caution", category: "system_harm", evidence: reviewerQuotes } : { decision: "clear" }); }
     if (body.includes("Generate a short title")) return sse(end("stop"));
+    if (body.includes('"fx_vision_evidence"')) {
+      visionInFlight += 1;
+      visionMax = Math.max(visionMax, visionInFlight);
+      const need = vision?.waitFor ?? 1;
+      if (visionInFlight < need) {
+        await new Promise<void>((resolve) => {
+          const wake = () => { clearTimeout(timer); resolve(); };
+          const timer = setTimeout(() => { const i = visionWaiters.indexOf(wake); if (i >= 0) visionWaiters.splice(i, 1); resolve(); }, 1000);
+          visionWaiters.push(wake);
+        });
+      } else while (visionWaiters.length) visionWaiters.pop()!();
+      seen("vision", { inFlight: visionInFlight, max: visionMax, overlapped: visionMax >= need });
+      visionInFlight -= 1;
+      return sse({ type: "text-delta", id: "v", delta: JSON.stringify({ images: [{ image_id: 1, status: "ok", summary: "ok", visible_text: [], details: [] }] }) }, end("stop"));
+    }
     const { limit, rest } = limitOf(body), headers = headersOf(req.headers), chat = headers["x-ai-trace-kind"] === "subagent" ? "subagent" : "main";
     if (limit === 1) {
       const of = requests.findLastIndex((r) => r.rest === rest) + 1; // 0 when no request had these bytes
@@ -86,7 +103,7 @@ Bun.serve({
       return Response.json(answer.body ?? {}, { status: answer.status, headers: { "content-type": "application/json" } });
     }
     if (answer.finish === "content_filter") return sse({ type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } });
-    return answer.tool ? call(`call_${++calls}`, answer.tool, answer.input!) : sse({ type: "text-delta", id: "a", delta: answer.say }, end("stop"));
+    return answer.tools ? callMany(answer.tools) : answer.tool ? call(`call_${++calls}`, answer.tool, answer.input!) : sse({ type: "text-delta", id: "a", delta: answer.say }, end("stop"));
   },
 });
 seen("ready");

@@ -24325,3 +24325,98 @@ test "onProviderEvent latches standalone early tool-call without notices, empty 
         try std.testing.expectEqual(@as(usize, 2), running_count);
     }
 }
+
+test "validateParallelAuthority and always grant isolate vision_paths in parallel admission" {
+    const alloc = std.testing.allocator;
+    const support = @import("tests/support.zig");
+
+    const sample_targets = [_]command_admission.VisionPathExecutionTarget{
+        .{ .canonical_path = "/tmp/a.png", .identity = .{ .device = 1, .inode = 11, .kind = .file } },
+    };
+    const vision_auth: ?command_admission.ToolExecutionAuthority = .{ .vision_paths = .{ .targets = &sample_targets } };
+    const ordinary_auth: ?command_admission.ToolExecutionAuthority = .ordinary;
+    const missing_auth: ?command_admission.ToolExecutionAuthority = null;
+
+    var host_vision = support.vision_agent_test_tools[0];
+    host_vision.executor_kind = .host;
+    host_vision.activity_kind = .read;
+    const host_tools = [_]tool_dispatch.Tool{host_vision};
+    const host_calls = [_]ToolCall{support.toolCall("h1", "vision", "{\"paths\":[\"a.png\"]}")};
+    const host_group = runtime_parallel_execution.leadingParallelGroup(alloc, .{ .tools = &host_tools }, &host_calls);
+    try std.testing.expect(host_group.kind != .read_only);
+
+    try std.testing.expectError(
+        error.UnexpectedCommandExecutionAuthority,
+        validateParallelAuthority(&vision_auth, host_group.kind == .read_only, "vision"),
+    );
+    try std.testing.expectError(
+        error.UnexpectedCommandExecutionAuthority,
+        validateParallelAuthority(&vision_auth, true, "read_file"),
+    );
+    try std.testing.expectError(
+        error.MissingToolExecutionAuthority,
+        validateParallelAuthority(&missing_auth, true, "vision"),
+    );
+    try std.testing.expectError(
+        error.MissingToolExecutionAuthority,
+        validateParallelAuthority(&missing_auth, false, "vision"),
+    );
+    try std.testing.expectEqual(&vision_auth.?, try validateParallelAuthority(&vision_auth, true, "vision"));
+    try std.testing.expectEqual(&ordinary_auth.?, try validateParallelAuthority(&ordinary_auth, false, "vision"));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.png", .data = "\x89PNG\r\n\x1a\na" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "b.png", .data = "\x89PNG\r\n\x1a\nb" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "denied.png", .data = "\x89PNG\r\n\x1a\nd" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const path_a = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "a.png");
+    defer alloc.free(path_a);
+    const path_b = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "b.png");
+    defer alloc.free(path_b);
+    const path_denied = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "denied.png");
+    defer alloc.free(path_denied);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "parallel-vision.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "tool");
+
+    const calls = [_]ToolCall{
+        support.toolCall("v1", "vision", "{\"paths\":[\"a.png\",\"b.png\"],\"focus\":\"first\"}"),
+        support.toolCall("v2", "vision", "{\"paths\":[\"denied.png\"],\"focus\":\"second\"}"),
+    };
+    const completions = [_]support.FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "done" },
+    };
+    var gateway = support.FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var fake_deps = support.FakeAgentRuntimeDeps.init(alloc);
+    defer fake_deps.deinit();
+    fake_deps.tool_registry = .{ .tools = support.vision_agent_test_tools[0..] };
+    fake_deps.workspace_root = workspace;
+    fake_deps.permission_decisions = &.{ .always, .policy_denied };
+    var fixture = support.PromptFixture{ .workspace_root = workspace };
+    var job = fixture.job();
+    job.model = @constCast("zai/glm-5.2");
+    job.permission_mode = .auto;
+
+    try support.runFakePrompt(&gateway, &fake_deps, fixture.config(), job);
+    debug_trace.shutdown();
+
+    const trace = try support.readTraceFile(alloc, trace_path, 65536);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 1), support.countNeedle(trace, "event=parallel_tool_group_start"));
+    try std.testing.expectEqual(@as(usize, 1), fake_deps.executed_call_ids.items.len);
+    try std.testing.expectEqualStrings("v1", fake_deps.executed_call_ids.items[0]);
+    try std.testing.expectEqual(@as(usize, 2), fake_deps.propagated_grants.items.len);
+    for (fake_deps.propagated_grants.items) |grant| {
+        try std.testing.expectEqualStrings("vision", grant.tool_name);
+        try std.testing.expect(!std.mem.eql(u8, grant.target_path, path_denied));
+    }
+    try std.testing.expectEqualStrings(path_a, fake_deps.propagated_grants.items[0].target_path);
+    try std.testing.expectEqualStrings(path_b, fake_deps.propagated_grants.items[1].target_path);
+}
