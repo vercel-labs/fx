@@ -90,8 +90,8 @@ pub fn reserveVisibleViewportRows(self: anytype, min_body_rows: u16) void {
     }) catch |err| {
         debug_trace.logf(
             "frame_plan",
-            "viewport_reserve_invalidation_drop top={d} bottom={d} err={s}",
-            .{ target_top, self.layout.rows, @errorName(err) },
+            "viewport_reserve_invalidation_drop top={d} bottom={d} err={t}",
+            .{ target_top, self.layout.rows, err },
         );
     };
 }
@@ -109,8 +109,8 @@ pub fn recordViewportInvalidation(
         self.recordFrameInvalidation(.{ .reason = reason, .top = top, .bottom = bottom }) catch |err| {
             debug_trace.logf(
                 "frame_plan",
-                drop_tag ++ " reason={s} top={d} bottom={d} err={s}",
-                .{ @tagName(reason), top, bottom, @errorName(err) },
+                drop_tag ++ " reason={s} top={d} bottom={d} err={t}",
+                .{ @tagName(reason), top, bottom, err },
             );
         };
     }

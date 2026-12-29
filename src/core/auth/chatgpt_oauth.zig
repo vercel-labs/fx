@@ -89,7 +89,7 @@ const BrowserLoginContext = struct {
         defer callback.deinit();
         defer callback.callback.deinit(alloc);
         callback.respond(if (saved) .ok else .failed) catch |err| {
-            debug_trace.logf("auth", "Codex completion response failed err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "Codex completion response failed err={t}", .{err});
         };
     }
 };
@@ -491,7 +491,7 @@ fn refreshSession(
     };
     errdefer replacement.deinit(alloc);
     mutation.save(alloc, replacement) catch |err| {
-        debug_trace.logf("auth", "Codex refresh save failed err={s}", .{@errorName(err)});
+        debug_trace.logf("auth", "Codex refresh save failed err={t}", .{err});
         const rotated = if (openai_rotated) replacement.refresh_token else null;
         const settled = try settleFailedRefresh(alloc, mutation, session.*, .save_failed, rotated);
         // The kept login holds the rotated token, so a later refresh can use it.
@@ -553,7 +553,7 @@ pub fn settleFailedSessionRefresh(
             var kept = saved;
             kept.refresh_token = rotated.?;
             mutation.save(alloc, kept) catch |err| {
-                debug_trace.logf("auth", trace_label ++ " rotated refresh token not saved err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", trace_label ++ " rotated refresh token not saved err={t}", .{err});
                 return error.CredentialRefreshPersistenceUncertain;
             };
         },

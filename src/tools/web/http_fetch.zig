@@ -1619,16 +1619,16 @@ fn closeFd(fd: posix.fd_t) void {
 fn traceFailure(stage: FailureStage, err: anyerror) void {
     debug_trace.logf(
         "tool",
-        "web_fetch transport failed stage={s} err={s}",
-        .{ @tagName(stage), @errorName(err) },
+        "web_fetch transport failed stage={s} err={t}",
+        .{ @tagName(stage), err },
     );
 }
 
 fn traceDialFailure(attempt_index: usize, attempt_count: usize, err: anyerror) void {
     debug_trace.logf(
         "tool",
-        "web_fetch dial failed stage=connect attempt={d}/{d} err={s}",
-        .{ attempt_index + 1, attempt_count, @errorName(err) },
+        "web_fetch dial failed stage=connect attempt={d}/{d} err={t}",
+        .{ attempt_index + 1, attempt_count, err },
     );
 }
 

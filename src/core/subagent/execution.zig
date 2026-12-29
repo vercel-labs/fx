@@ -810,7 +810,7 @@ pub const TurnContext = struct {
 /// A v2 child's turn that did not reach its log is dropped; the trace names
 /// the cause the commit error hides.
 fn commitFailed(child: *session_adapter.Session, work_id: []const u8, stage: []const u8, err: anyerror) CommitError {
-    debug_trace.logf("subagent", "child turn dropped child_id={s} work_id={s} stage={s} err={s}", .{ child.id(), work_id, stage, @errorName(err) });
+    debug_trace.logf("subagent", "child turn dropped child_id={s} work_id={s} stage={s} err={t}", .{ child.id(), work_id, stage, err });
     return if (err == error.OutOfMemory) error.OutOfMemory else error.SessionCommitFailed;
 }
 

@@ -4367,13 +4367,13 @@ fn writeTraceFallingBack(alloc: std.mem.Allocator, folder: []const u8, home: ?[]
         if (std.mem.eql(u8, fallback, folder)) return err;
         openFallbackTraceFolder(home_dir) catch |fallback_err| {
             if (fallback_err == error.Canceled) return fallback_err;
-            debug_trace.logf("core", "trace temp folder failed err={s}; no fallback folder err={s}", .{ @errorName(err), @errorName(fallback_err) });
+            debug_trace.logf("core", "trace temp folder failed err={t}; no fallback folder err={t}", .{ err, fallback_err });
             return err;
         };
-        debug_trace.logf("core", "trace temp folder failed err={s}; writing in fx's traces folder", .{@errorName(err)});
+        debug_trace.logf("core", "trace temp folder failed err={t}; writing in fx's traces folder", .{err});
         return writeTraceIn(alloc, fallback, contents) catch |fallback_err| {
             if (fallback_err == error.Canceled) return fallback_err;
-            debug_trace.logf("core", "trace fallback folder failed err={s}", .{@errorName(fallback_err)});
+            debug_trace.logf("core", "trace fallback folder failed err={t}", .{fallback_err});
             return err;
         };
     };
@@ -4507,14 +4507,14 @@ fn deleteTraceFile(path: []const u8, comptime left_line: []const u8) void {
 fn removeStalePartialTraces(dir_path: []const u8, now_ms: i64) error{Canceled}!void {
     var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), dir_path, .{ .iterate = true }) catch |err| {
         if (err == error.Canceled) return error.Canceled;
-        debug_trace.logf("core", "stale trace files not checked err={s}", .{@errorName(err)});
+        debug_trace.logf("core", "stale trace files not checked err={t}", .{err});
         return;
     };
     defer dir.close(io_mod.getIo());
     var entries = dir.iterate();
     while (entries.next(io_mod.getIo()) catch |err| {
         if (err == error.Canceled) return error.Canceled;
-        debug_trace.logf("core", "stale trace files not checked err={s}", .{@errorName(err)});
+        debug_trace.logf("core", "stale trace files not checked err={t}", .{err});
         return;
     }) |entry| {
         if (entry.kind != .file) continue;
@@ -4526,7 +4526,7 @@ fn removeStalePartialTraces(dir_path: []const u8, now_ms: i64) error{Canceled}!v
         if (!partialTraceIsStale(stat.mtime.nanoseconds, now_ms)) continue;
         dir.deleteFile(io_mod.getIo(), entry.name) catch |err| {
             if (err == error.Canceled) return error.Canceled;
-            debug_trace.logf("core", "stale trace file left err={s}", .{@errorName(err)});
+            debug_trace.logf("core", "stale trace file left err={t}", .{err});
             continue;
         };
         debug_trace.logf("core", "stale trace file removed", .{});
@@ -4558,7 +4558,7 @@ pub const SavedCrashReport = struct {
 /// first, by `capCrashReportBytes`.
 pub fn writeCrashReport(app: anytype, err: anyerror) anyerror!SavedCrashReport {
     return writeCrashReportInner(app, err) catch |write_err| {
-        debug_trace.logf("core", "crash report write failed err={s}", .{@errorName(write_err)});
+        debug_trace.logf("core", "crash report write failed err={t}", .{write_err});
         return write_err;
     };
 }

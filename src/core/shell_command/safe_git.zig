@@ -2202,7 +2202,7 @@ fn terminateGroup(child: *std.process.Child) void {
         for ([_]std.posix.SIG{ .TERM, .CONT }) |signal| {
             std.posix.kill(-pid, signal) catch |err| switch (err) {
                 error.ProcessNotFound => return,
-                else => debug_trace.logf("core", "capture git group signal failed sig={t} err={s}", .{ signal, @errorName(err) }),
+                else => debug_trace.logf("core", "capture git group signal failed sig={t} err={t}", .{ signal, err }),
             };
         }
     }

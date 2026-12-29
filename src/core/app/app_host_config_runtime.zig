@@ -25,8 +25,8 @@ pub fn Runtime(comptime App: type) type {
                 } else |err| {
                     debug_trace.logf(
                         "host_config",
-                        "restore_ignored id=model reason=invalid_value err={s}",
-                        .{@errorName(err)},
+                        "restore_ignored id=model reason=invalid_value err={t}",
+                        .{err},
                     );
                 }
             }
@@ -51,8 +51,8 @@ pub fn Runtime(comptime App: type) type {
                 error.ValueTooLarge, error.HostFailure => {
                     debug_trace.logf(
                         "host_config",
-                        "restore_ignored id={s} reason=load_failed err={s}",
-                        .{ id, @errorName(err) },
+                        "restore_ignored id={s} reason=load_failed err={t}",
+                        .{ id, err },
                     );
                     return null;
                 },
@@ -75,8 +75,8 @@ fn persist(id: []const u8, value: []const u8) void {
     js_host_config_store.setAccepted(id, value) catch |err| {
         debug_trace.logf(
             "host_config",
-            "persist_ignored id={s} reason=host_failure err={s}",
-            .{ id, @errorName(err) },
+            "persist_ignored id={s} reason=host_failure err={t}",
+            .{ id, err },
         );
     };
 }

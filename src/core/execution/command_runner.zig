@@ -511,7 +511,7 @@ const foreground_session_inline_script_bytes: usize = 4096;
 fn writeForegroundTargetScript(target_input: std.Io.File, script: []const u8) void {
     const zio = io_mod.getIo();
     target_input.writeStreamingAll(zio, script) catch |err| {
-        debug_trace.logf("core", "foreground session script write stopped err={s}", .{@errorName(err)});
+        debug_trace.logf("core", "foreground session script write stopped err={t}", .{err});
     };
     target_input.close(zio);
 }
@@ -1151,7 +1151,7 @@ fn approvalResetResult(
     try emitAcceptedOutputChunk(cfg, .stderr, approval_reset_text);
     if (cfg.output_chunk_ctx) |ctx| if (cfg.on_output_chunk) |callback| {
         emitOutputChunk(ctx, callback, cfg.output_chunk_lifecycle_id, .stderr, approval_reset_text, cfg.callback_projection) catch |err| {
-            debug_trace.logf("core", "command runner dropped the live stale approval notice err={s}", .{@errorName(err)});
+            debug_trace.logf("core", "command runner dropped the live stale approval notice err={t}", .{err});
         };
     };
     return formatOutputWithStatus(
@@ -1326,8 +1326,8 @@ const ReplayMarkerFilter = struct {
         const held_len = self.held_len;
         self.finish() catch |err| debug_trace.logf(
             "core",
-            "command output dropped {d} held stderr bytes err={s}",
-            .{ held_len, @errorName(err) },
+            "command output dropped {d} held stderr bytes err={t}",
+            .{ held_len, err },
         );
     }
 
@@ -1794,7 +1794,7 @@ fn finishCollectedProcess(
             }
             if (output.totalBytes() != 0 and output.artifact == null and output.hasArtifactDestination()) {
                 output.startArtifact() catch |err| {
-                    debug_trace.logf("core", "cancelled command artifact promotion failed err={s}", .{@errorName(err)});
+                    debug_trace.logf("core", "cancelled command artifact promotion failed err={t}", .{err});
                     return error.Cancelled;
                 };
             }
@@ -1803,7 +1803,7 @@ fn finishCollectedProcess(
 
     var result = output.finish(status, output_incomplete) catch |err| {
         if (source != .cancelled) return err;
-        debug_trace.logf("core", "cancelled command artifact finalization failed err={s}", .{@errorName(err)});
+        debug_trace.logf("core", "cancelled command artifact finalization failed err={t}", .{err});
         return error.Cancelled;
     };
     result.duration_ms = duration_ms;
@@ -2050,7 +2050,7 @@ pub fn finishDetachedSession(
     waiter.door_slot = session.slot;
     waiter.start() catch |err| {
         // The supervisor still exits on its own, so wait for it here.
-        debug_trace.logf("core", "detached session exit watch unavailable pid={d} err={s}", .{ pid, @errorName(err) });
+        debug_trace.logf("core", "detached session exit watch unavailable pid={d} err={t}", .{ pid, err });
         return child.wait(io);
     };
     const deadline_ms = io_mod.milliTimestamp() + detached_session_exit_wait_ms;
@@ -2062,7 +2062,7 @@ pub fn finishDetachedSession(
                 .{ detached_session_exit_wait_ms, pid },
             );
             signalProcessGroup(pid, std.posix.SIG.KILL) catch |err| {
-                debug_trace.logf("core", "detached session process group kill failed pid={d} err={s}", .{ pid, @errorName(err) });
+                debug_trace.logf("core", "detached session process group kill failed pid={d} err={t}", .{ pid, err });
             };
             break;
         }
@@ -2137,15 +2137,15 @@ fn cleanupForegroundSessionChild(
         error.ProcessNotFound => {},
         else => debug_trace.logf(
             "core",
-            "foreground session cleanup kill failed phase={s} err={s}",
-            .{ @tagName(phase), @errorName(err) },
+            "foreground session cleanup kill failed phase={s} err={t}",
+            .{ @tagName(phase), err },
         ),
     };
     _ = child.wait(io_mod.getIo()) catch |err| {
         debug_trace.logf(
             "core",
-            "foreground session cleanup wait failed phase={s} err={s}",
-            .{ @tagName(phase), @errorName(err) },
+            "foreground session cleanup wait failed phase={s} err={t}",
+            .{ @tagName(phase), err },
         );
     };
 }
@@ -2179,7 +2179,7 @@ fn createCommandArtifact(
         if (createCommandArtifactInDir(alloc, dir)) |artifact| {
             return artifact;
         } else |err| {
-            debug_trace.logf("core", "command artifact preferred dir failed dir={s} err={s}", .{ dir, @errorName(err) });
+            debug_trace.logf("core", "command artifact preferred dir failed dir={s} err={t}", .{ dir, err });
         }
     }
 
@@ -3262,7 +3262,7 @@ fn commandStatusFromTerm(term: std.process.Child.Term) command_contract.CommandS
 fn formatCollectedOutput(alloc: Allocator, command: []const u8, cwd: []const u8, result: CollectedProcess) !command_contract.RunCommandResult {
     return formatCollectedOutputValue(alloc, command, cwd, result) catch |err| {
         if (!result.cancelled) return err;
-        debug_trace.logf("core", "cancelled command result formatting failed err={s}", .{@errorName(err)});
+        debug_trace.logf("core", "cancelled command result formatting failed err={t}", .{err});
         return error.Cancelled;
     };
 }
@@ -3548,8 +3548,8 @@ const OutputChunkEmitter = struct {
     fn suppressPresentation(self: *@This(), err: anyerror) void {
         debug_trace.logf(
             "core",
-            "command output presentation suppressed err={s}",
-            .{@errorName(err)},
+            "command output presentation suppressed err={t}",
+            .{err},
         );
         self.presentation_suppressed = true;
         self.stdout_pending.clearRetainingCapacity();
@@ -3785,8 +3785,8 @@ const ProcessObserver = struct {
     ) command_contract.CommandStatus {
         debug_trace.logf(
             "core",
-            "command termination became indeterminate boundary=process_wait err={s}",
-            .{@errorName(err)},
+            "command termination became indeterminate boundary=process_wait err={t}",
+            .{err},
         );
         return .indeterminate;
     }
@@ -3825,8 +3825,8 @@ const ProcessObserver = struct {
         signalProcessGroup(pid, std.posix.SIG.KILL) catch |err| {
             debug_trace.logf(
                 "core",
-                "command observer cleanup kill failed err={s}",
-                .{@errorName(err)},
+                "command observer cleanup kill failed err={t}",
+                .{err},
             );
         };
         self.waiter.awaitDiscard();
@@ -4149,8 +4149,8 @@ fn recordOutputDrainFailure(
     output_incomplete.* = true;
     debug_trace.logf(
         "core",
-        "command output drain incomplete reason={s} err={s}",
-        .{ reason, @errorName(err) },
+        "command output drain incomplete reason={s} err={t}",
+        .{ reason, err },
     );
 }
 
@@ -4224,8 +4224,8 @@ fn collectSpawnedProcess(
     observer.start() catch |err| {
         debug_trace.logf(
             "core",
-            "command wait authority unavailable after spawn err={s}",
-            .{@errorName(err)},
+            "command wait authority unavailable after spawn err={t}",
+            .{err},
         );
         cleanupChild(child);
         return .{
@@ -4332,11 +4332,11 @@ fn mapTerminationError(
     return switch (effective_source) {
         .natural => err,
         .cancelled => blk: {
-            debug_trace.logf("core", "cancelled command {s} failed err={s}", .{ phase, @errorName(err) });
+            debug_trace.logf("core", "cancelled command {s} failed err={t}", .{ phase, err });
             break :blk error.Cancelled;
         },
         .timed_out => blk: {
-            debug_trace.logf("core", "timed out command {s} failed err={s}", .{ phase, @errorName(err) });
+            debug_trace.logf("core", "timed out command {s} failed err={t}", .{ phase, err });
             break :blk error.TimeoutExpired;
         },
     };
@@ -4446,8 +4446,8 @@ fn terminateRemainingProcessGroup(pid: std.posix.pid_t) void {
     signalProcessGroup(pid, std.posix.SIG.KILL) catch |err| {
         debug_trace.logf(
             "core",
-            "remaining captured process group cleanup failed err={s}",
-            .{@errorName(err)},
+            "remaining captured process group cleanup failed err={t}",
+            .{err},
         );
     };
 }
@@ -4500,10 +4500,10 @@ fn cleanupChild(child: *std.process.Child) void {
     const pid = child.id orelse return;
     std.posix.kill(-pid, std.posix.SIG.KILL) catch |err| switch (err) {
         error.ProcessNotFound => {},
-        else => debug_trace.logf("core", "command cleanup kill failed err={s}", .{@errorName(err)}),
+        else => debug_trace.logf("core", "command cleanup kill failed err={t}", .{err}),
     };
     _ = child.wait(io_mod.getIo()) catch |err| {
-        debug_trace.logf("core", "command cleanup wait failed err={s}", .{@errorName(err)});
+        debug_trace.logf("core", "command cleanup wait failed err={t}", .{err});
     };
 }
 

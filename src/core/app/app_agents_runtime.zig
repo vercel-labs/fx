@@ -1620,13 +1620,13 @@ pub fn Runtime(comptime App: type) type {
             // A closed first instance keeps its address and its slot, but its screen is never shown again.
             if (app.agent_on_screen != null and firstOpen(app)) {
                 visitScreen(app, &app.main_agent, &app.main_screen, themes, Themes.retint) catch |err| {
-                    debug_trace.logf("theme", "hidden_retint_failed agent=main err={s} kept=old_colors", .{@errorName(err)});
+                    debug_trace.logf("theme", "hidden_retint_failed agent=main err={t} kept=old_colors", .{err});
                 };
             }
             for (app.child_agents.items) |child| {
                 if (child == app.agent_on_screen) continue;
                 visit(app, child, themes, Themes.retint) catch |err| {
-                    debug_trace.logf("theme", "hidden_retint_failed agent={s} err={s} kept=old_colors", .{ child.id, @errorName(err) });
+                    debug_trace.logf("theme", "hidden_retint_failed agent={s} err={t} kept=old_colors", .{ child.id, err });
                 };
             }
         }
@@ -1649,13 +1649,13 @@ pub fn Runtime(comptime App: type) type {
             };
             if (app.agent_on_screen != null and firstOpen(app)) {
                 visitScreen(app, &app.main_agent, &app.main_screen, {}, Mark.mark) catch |err| {
-                    debug_trace.logf("theme", "hidden_redraw_failed agent=main err={s} kept=cached_rows", .{@errorName(err)});
+                    debug_trace.logf("theme", "hidden_redraw_failed agent=main err={t} kept=cached_rows", .{err});
                 };
             }
             for (app.child_agents.items) |child| {
                 if (child == app.agent_on_screen) continue;
                 visit(app, child, {}, Mark.mark) catch |err| {
-                    debug_trace.logf("theme", "hidden_redraw_failed agent={s} err={s} kept=cached_rows", .{ child.id, @errorName(err) });
+                    debug_trace.logf("theme", "hidden_redraw_failed agent={s} err={t} kept=cached_rows", .{ child.id, err });
                 };
             }
         }
@@ -2286,7 +2286,7 @@ pub fn Runtime(comptime App: type) type {
         /// list, those started before a restart too (`syncChildList`).
         pub fn listRestoredSubagents(app: *App) void {
             syncChildList(app) catch |err| {
-                debug_trace.logf("host", "child list sync failed err={s}", .{@errorName(err)});
+                debug_trace.logf("host", "child list sync failed err={t}", .{err});
             };
         }
 
@@ -2335,7 +2335,7 @@ pub fn Runtime(comptime App: type) type {
                         restored_child.last_end = LastEnd.of(entry.last_outcome);
                         try showSavedTitle(app, host, restored_child);
                         const history = host.childHistory(app.alloc, entry.id) catch |err| {
-                            debug_trace.logf("host", "saved reply time unavailable agent={s} err={s}", .{ entry.id, @errorName(err) });
+                            debug_trace.logf("host", "saved reply time unavailable agent={s} err={t}", .{ entry.id, err });
                             break :restored restored_child;
                         };
                         defer types.freeHistoryTurnSlice(app.alloc, history);
@@ -2356,7 +2356,7 @@ pub fn Runtime(comptime App: type) type {
         /// so its row in the list names it before its conversation opens.
         fn showSavedTitle(app: *App, host: *subagent_tool_host.Runtime, child: *ChildAgent) !void {
             const title = host.childTitle(app.alloc, child.id) catch |err| {
-                debug_trace.logf("host", "saved title unavailable agent={s} err={s}", .{ child.id, @errorName(err) });
+                debug_trace.logf("host", "saved title unavailable agent={s} err={t}", .{ child.id, err });
                 return;
             } orelse return;
             defer app.alloc.free(title);
@@ -3417,7 +3417,7 @@ pub fn Runtime(comptime App: type) type {
             menu.close_armed = null;
             menu.window_start = 0;
             previewHighlight(app) catch |err| {
-                debug_trace.logf("host", "agent list search preview failed err={s}; keeping agent={s}", .{ @errorName(err), nameOf(app.agent_on_screen) });
+                debug_trace.logf("host", "agent list search preview failed err={t}; keeping agent={s}", .{ err, nameOf(app.agent_on_screen) });
             };
             debug_trace.eventf("host", "agents_menu_search", .{}, "bytes={d} agent={s}", .{ searchText(app).len, nameOf(app.agent_on_screen) });
             app.shell.render_requests.request(.footer);
@@ -3553,7 +3553,7 @@ pub fn Runtime(comptime App: type) type {
                     app.openMonitorDetail(id_copy) catch |err| {
                         _ = app_commands.Handlers(App).giveBackQueryMenuDraft(app, "monitor_detail_failed");
                         restoreOrigin(app, origin) catch |restore_err| {
-                            debug_trace.logf("host", "monitor detail error restore origin failed err={s}", .{@errorName(restore_err)});
+                            debug_trace.logf("host", "monitor detail error restore origin failed err={t}", .{restore_err});
                         };
                         return err;
                     }
@@ -3713,7 +3713,7 @@ pub fn Runtime(comptime App: type) type {
             };
             if (!hasAnotherAgent(app) and !has_owner_monitors) {
                 restoreOrigin(app, ret.origin) catch |err| {
-                    debug_trace.logf("host", "monitor detail return restore origin failed err={s}", .{@errorName(err)});
+                    debug_trace.logf("host", "monitor detail return restore origin failed err={t}", .{err});
                 };
                 app.shell.render_requests.request(.footer);
                 return;
@@ -3725,7 +3725,7 @@ pub fn Runtime(comptime App: type) type {
             menu.close_armed = null;
             menu.edit_run = null;
             menu.setSelectedMonitor(app.alloc, ret.monitor_id) catch |err| {
-                debug_trace.logf("host", "monitor detail return highlight failed err={s}", .{@errorName(err)});
+                debug_trace.logf("host", "monitor detail return highlight failed err={t}", .{err});
                 menu.clearSelectedMonitor(app.alloc);
             };
             setDraftAside(app);
@@ -3748,7 +3748,7 @@ pub fn Runtime(comptime App: type) type {
         pub fn restoreMonitorDetailOrigin(app: *App, origin: AgentsMenu.Highlight) void {
             if (comptime !hasFullAgentsMenu()) return;
             restoreOrigin(app, origin) catch |err| {
-                debug_trace.logf("host", "monitor detail ctrl+c restore origin failed err={s}", .{@errorName(err)});
+                debug_trace.logf("host", "monitor detail ctrl+c restore origin failed err={t}", .{err});
             };
         }
 
@@ -4329,7 +4329,7 @@ pub fn Runtime(comptime App: type) type {
                 // Attach the child's own saved session before rebuilding its
                 // view so `rebuildChildView` sees `v2 != null`, as `startInContext` does.
                 if (!child.session_attached) attachSession(app, agents.screenAgentOf(app), child) catch |err| {
-                    debug_trace.logf("host", "session not opened on show agent={s} err={s}", .{ child.id, @errorName(err) });
+                    debug_trace.logf("host", "session not opened on show agent={s} err={t}", .{ child.id, err });
                 };
                 if (!child.view_built) buildSavedView(app, agents.screenAgentOf(app), child);
             }
@@ -4364,22 +4364,22 @@ pub fn Runtime(comptime App: type) type {
             if (child.agent.role == .instance) {
                 const instance_history = child.agent.session.agent.history.items;
                 buildView(app, agent, instance_history) catch |err| {
-                    debug_trace.logf("host", "instance view failed agent={s} err={s}", .{ child.id, @errorName(err) });
+                    debug_trace.logf("host", "instance view failed agent={s} err={t}", .{ child.id, err });
                 };
                 // A fresh instance says after its welcome that its sessions are not saved, once: its view is built once.
                 if (instance_history.len == 0) app_session_runtime.Runtime(App).writeSessionsUnsavedNotice(app, &child.agent) catch |err| {
-                    debug_trace.logf("host", "instance unsaved notice failed agent={s} err={s}", .{ child.id, @errorName(err) });
+                    debug_trace.logf("host", "instance unsaved notice failed agent={s} err={t}", .{ child.id, err });
                 };
                 return;
             }
             const host = hostOf(app, child) orelse return;
             const history = host.childHistory(app.alloc, child.id) catch |err| {
-                debug_trace.logf("host", "saved view unavailable agent={s} err={s}", .{ child.id, @errorName(err) });
+                debug_trace.logf("host", "saved view unavailable agent={s} err={t}", .{ child.id, err });
                 return;
             };
             defer types.freeHistoryTurnSlice(app.alloc, history);
             buildView(app, agent, history) catch |err| {
-                debug_trace.logf("host", "saved view failed agent={s} err={s}", .{ child.id, @errorName(err) });
+                debug_trace.logf("host", "saved view failed agent={s} err={t}", .{ child.id, err });
                 return;
             };
             debug_trace.eventf("host", "agent_view_rebuilt", .{}, "agent={s} turns={d}", .{ child.id, history.len });
@@ -4886,7 +4886,7 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
                 deliverReport(app, post) catch |err| {
-                    debug_trace.eventf("host", "child_delivery_dropped", .{}, "child={s} work_id={s} kind={s} reason={s}", .{ post.child_id, post.work_id, @tagName(post.kind), @errorName(err) });
+                    debug_trace.eventf("host", "child_delivery_dropped", .{}, "child={s} work_id={s} kind={s} reason={t}", .{ post.child_id, post.work_id, @tagName(post.kind), err });
                 };
                 removeDelivered(app, post);
             }
@@ -5103,7 +5103,7 @@ pub fn Runtime(comptime App: type) type {
                 if (taken) |_| {
                     post.settle(.taken);
                 } else |err| {
-                    debug_trace.eventf("host", "child_handoff_failed", .{}, "agent={s} kind={s} reason={s}", .{ post.turn.child_id orelse "", kind, @errorName(err) });
+                    debug_trace.eventf("host", "child_handoff_failed", .{}, "agent={s} kind={s} reason={t}", .{ post.turn.child_id orelse "", kind, err });
                     post.settle(switch (err) {
                         error.Cancelled => .closed,
                         // The slot's report names this cause to the parent.
@@ -5286,7 +5286,7 @@ pub fn Runtime(comptime App: type) type {
                 return error.StoppedTurnMissing;
             };
             const found = (v2.interruptedRequest() catch |err| {
-                debug_trace.eventf("host", "child_continue_failed", .{}, "agent={s} work_id={s} reason=continue_failed err={s}", .{ child.id, work_id, @errorName(err) });
+                debug_trace.eventf("host", "child_continue_failed", .{}, "agent={s} work_id={s} reason=continue_failed err={t}", .{ child.id, work_id, err });
                 return err;
             }) orelse {
                 debug_trace.eventf("host", "child_continue_failed", .{}, "agent={s} work_id={s} reason=continue_failed", .{ child.id, work_id });
@@ -5297,7 +5297,7 @@ pub fn Runtime(comptime App: type) type {
                 return error.StoppedTurnMissing;
             };
             SessionRuntime.continueStoppedTurn(app, agent, .{ .record = found.record, .crashes = found.crashes }, stop) catch |err| {
-                debug_trace.eventf("host", "child_continue_failed", .{}, "agent={s} work_id={s} reason=continue_failed err={s}", .{ child.id, work_id, @errorName(err) });
+                debug_trace.eventf("host", "child_continue_failed", .{}, "agent={s} work_id={s} reason=continue_failed err={t}", .{ child.id, work_id, err });
                 return err;
             };
         }
