@@ -2983,7 +2983,7 @@ const FakeApp = struct {
     }
 
     pub fn workspaceAccessScopeCopy(self: *FakeApp, alloc: Allocator) Allocator.Error!workspace_access.AccessScope {
-        return WsRt.scopeCopy(self, alloc);
+        return app_workspace_runtime.Runtime(FakeApp).scopeCopy(self, alloc);
     }
 
     pub fn agentStreamProvider(self: *const FakeApp, _: anytype) agent_stream_provider.Provider {
@@ -2999,7 +2999,7 @@ const FakeApp = struct {
         self.permission_engine.deinit(self.alloc);
         self.agent().context_snapshot.deinit(self.alloc);
         self.agent().worker.deinit(std.heap.c_allocator);
-        WsRt.deinit(self);
+        app_workspace_runtime.Runtime(FakeApp).deinit(self);
         self.web_fetch_runtime.deinit(self.alloc);
         self.web_search_runtime.deinit();
         self.agent().session.deinit(self.alloc);
