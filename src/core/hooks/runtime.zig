@@ -377,16 +377,16 @@ const HandlerTrace = struct {
                 "hooks",
                 "handler_finish",
                 trace_ctx,
-                "lifecycle_event={s} handler={s} scope={s} call_id={s} duration_ms={d} outcome=error error={s}",
-                .{ self.event.definition().lifecycle_event, self.handler_name, @tagName(self.invocation.scope.kind), id, duration_ms, @errorName(err) },
+                "lifecycle_event={s} handler={s} scope={s} call_id={s} duration_ms={d} outcome=error error={t}",
+                .{ self.event.definition().lifecycle_event, self.handler_name, @tagName(self.invocation.scope.kind), id, duration_ms, err },
             );
         } else {
             debug_trace.eventf(
                 "hooks",
                 "handler_finish",
                 trace_ctx,
-                "lifecycle_event={s} handler={s} scope={s} duration_ms={d} outcome=error error={s}",
-                .{ self.event.definition().lifecycle_event, self.handler_name, @tagName(self.invocation.scope.kind), duration_ms, @errorName(err) },
+                "lifecycle_event={s} handler={s} scope={s} duration_ms={d} outcome=error error={t}",
+                .{ self.event.definition().lifecycle_event, self.handler_name, @tagName(self.invocation.scope.kind), duration_ms, err },
             );
         }
     }

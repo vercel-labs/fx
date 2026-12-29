@@ -748,12 +748,13 @@ test "picker deinit releases owned text and restores declared defaults" {
 }
 
 /// Every field of `value` holds its declared default, the nested states'
-/// fields included, but the file binding's query buffers, which have none.
+/// fields included, but the file binding's query buffers and held row, which
+/// have none.
 fn expectDeclaredDefaults(comptime T: type, value: *const T) !void {
     const info = @typeInfo(T).@"struct";
     inline for (info.field_names, info.field_types, info.field_attrs) |field_name, field_type, field_attrs| {
         if (comptime T == file_completion_state.State and
-            (std.mem.eql(u8, field_name, "raw_query") or std.mem.eql(u8, field_name, "lookup_query"))) continue;
+            (std.mem.eql(u8, field_name, "raw_query") or std.mem.eql(u8, field_name, "lookup_query") or std.mem.eql(u8, field_name, "held"))) continue;
         if (comptime field_type == DraftLists or field_type == file_completion_state.State) {
             try expectDeclaredDefaults(field_type, &@field(value.*, field_name));
         } else {

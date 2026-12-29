@@ -7647,14 +7647,14 @@ tmuxTest(
     await session.waitForPane((pane) => pane.includes("Vercel team · Search:") && pane.includes(pickerHint), TIMEOUT);
 
     releaseRefusal();
-    const card = await session.waitForPane((pane) => pane.includes(cardOf("helper")) && pane.includes("Change model"), TIMEOUT);
+    const card = await session.waitForPane((pane) => cardShown(pane, "helper") && pane.includes("Change model"), TIMEOUT);
     expect(card).not.toContain("Vercel team · Search:");
     expect(card).not.toContain("type to search");
     expect(card).not.toContain("enter use");
 
     await session.sendKeys("Escape");
     const back = await session.waitForPane(
-      (pane) => !pane.includes(cardOf("helper")) && pane.includes("Vercel team · Search:"),
+      (pane) => !cardShown(pane, "helper") && pane.includes("Vercel team · Search:"),
       TIMEOUT,
     );
     expect(back).toContain(pickerHint);
@@ -7777,8 +7777,8 @@ tmuxTest(
     await session.sendText("TEAM_STOP_MAIN_TASK");
     await mainOpen;
     releaseRefusal();
-    const card = await session.waitForPane((pane) => pane.includes(cardOf("signer")) && pane.includes("Sign in"), TIMEOUT);
-    const signIn = card.split("\n").map((line) => line.match(/^\s*(?:[▸›>]\s*)?(\d)\.?\s+(.*)$/))
+    const card = await session.waitForPane((pane) => cardShown(pane, "signer") && pane.includes("Sign in"), TIMEOUT);
+    const signIn = card.split("\n").map((line) => line.match(/^\s*(\d)\)\s+(.*)$/))
       .find((match) => match?.[2].includes("Sign in"));
     if (!signIn) throw new Error(`no Sign in option in:\n${card}`);
     await session.sendKeys(signIn[1]);
@@ -7797,7 +7797,7 @@ tmuxTest(
     // The picker's first screen closes on the next Ctrl+C, and the subagent,
     // which still waits, lends its card again.
     await session.sendKeys("C-c");
-    const closed = await session.waitForPane((pane) => pane.includes(cardOf("signer")), TIMEOUT);
+    const closed = await session.waitForPane((pane) => cardShown(pane, "signer"), TIMEOUT);
     expect(closed).not.toContain("Cancelled");
     expect(closed).not.toContain("ctrl+c again");
     expect(mainReply.cancelled).toBe(false);
@@ -7880,19 +7880,19 @@ tmuxTest(
     expect(deviceCodesIssued()).toBe(1);
 
     releaseRefusal();
-    const card = await session.waitForPane((pane) => pane.includes(cardOf("signer")) && pane.includes("Sign in"), TIMEOUT);
-    const signIn = card.split("\n").map((line) => line.match(/^\s*(?:[▸›>]\s*)?(\d)\.?\s+(.*)$/))
+    const card = await session.waitForPane((pane) => cardShown(pane, "signer") && pane.includes("Sign in"), TIMEOUT);
+    const signIn = card.split("\n").map((line) => line.match(/^\s*(\d)\)\s+(.*)$/))
       .find((match) => match?.[2].includes("Sign in"));
     if (!signIn) throw new Error(`no Sign in option in:\n${card}`);
     await session.sendKeys(signIn[1]);
-    await session.waitForPane((pane) => !pane.includes(cardOf("signer")) && pane.includes("TEST-CODE"), TIMEOUT);
+    await session.waitForPane((pane) => !cardShown(pane, "signer") && pane.includes("TEST-CODE"), TIMEOUT);
     expect(deviceCodesIssued()).toBe(1);
 
     approved = true;
     await session.waitForText("Vercel team · Search:", TIMEOUT);
     await session.sendKeys("Enter");
     await session.waitForText("ADOPT_TRIGGER_DONE", TIMEOUT);
-    await session.waitForPane((pane) => pane.includes(cardOf("signer")) && !pane.includes("Vercel team · Search:"), TIMEOUT);
+    await session.waitForPane((pane) => cardShown(pane, "signer") && !pane.includes("Vercel team · Search:"), TIMEOUT);
     expect(deviceCodesIssued()).toBe(1);
     expect(session.isAlive()).toBe(true);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -7974,11 +7974,11 @@ tmuxTest(
     await session.waitForText("keep my draft", TIMEOUT);
     releaseRefusal();
     const card = await session.waitForPane(
-      (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Change model"),
+      (pane) => cardShown(pane, "refuser") && pane.includes("Change model"),
       TIMEOUT,
     );
     const cardOption = (pane: string, label: string): string => {
-      const option = pane.split("\n").map((line) => line.match(/^\s*(?:[▸›>]\s*)?(\d)\.?\s+(.*)$/))
+      const option = pane.split("\n").map((line) => line.match(/^\s*(\d)\)\s+(.*)$/))
         .find((match) => match?.[2].includes(label));
       if (!option) throw new Error(`no ${label} option in:\n${pane}`);
       return option[1];
@@ -8122,11 +8122,11 @@ tmuxTest(
     await session.waitForText("keep my draft", TIMEOUT);
     releaseRefusal();
     const card = await session.waitForPane(
-      (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Change model"),
+      (pane) => cardShown(pane, "refuser") && pane.includes("Change model"),
       TIMEOUT,
     );
     const cardOption = (pane: string, label: string): string => {
-      const option = pane.split("\n").map((line) => line.match(/^\s*(?:[▸›>]\s*)?(\d)\.?\s+(.*)$/))
+      const option = pane.split("\n").map((line) => line.match(/^\s*(\d)\)\s+(.*)$/))
         .find((match) => match?.[2].includes(label));
       if (!option) throw new Error(`no ${label} option in:\n${pane}`);
       return option[1];
@@ -8229,27 +8229,29 @@ async function startRefusedCards(
   await session.waitForText("keep my draft", TIMEOUT);
   releases[0]!();
   const card = await session.waitForPane(
-    (pane) => pane.includes(cardOf(children[0]!)) && pane.includes("Change model"),
+    (pane) => cardShown(pane, children[0]!) && pane.includes("Change model"),
     TIMEOUT,
   );
   for (const [index, name] of children.entries()) {
     if (index === 0) continue;
     releases[index]!();
-    await session.waitForText(`${name} needs you`, TIMEOUT);
+    // The card's hint row names only the shown wait; main hears of each
+    // other waiting child as its message.
+    await session.waitForText(`Message from ${name}`, TIMEOUT);
   }
   return { card, workspace, tracePath };
 }
 
-/** The first line of `name`'s wait card for a refused request. */
-function cardOf(name: string): string {
-  return `${name}: The provider rejected this request`;
-}
+const REFUSED_CARD_TITLE = "The provider rejected this request. What should fx do?";
 
-const REFUSER_CARD = cardOf("refuser");
+/** Whether `pane` shows the refused card for `name`. */
+function cardShown(pane: string, name: string): boolean {
+  return pane.includes(REFUSED_CARD_TITLE) && pane.includes(`Open ${name}'s screen`);
+}
 
 /** Picks `openai/gpt-5-mini` in the model picker the card's "Change model" opens, and submits it. */
 async function pickModelFromCard(card: string): Promise<void> {
-  const option = card.split("\n").map((line) => line.match(/^\s*(?:[▸›>]\s*)?(\d)\.?\s+(.*)$/))
+  const option = card.split("\n").map((line) => line.match(/^\s*(\d)\)\s+(.*)$/))
     .find((match) => match?.[2].includes("Change model"));
   if (!option) throw new Error(`no Change model option in:\n${card}`);
   await session!.sendKeys(option[1]);
@@ -8308,14 +8310,14 @@ tmuxTest(
     await session!.sendLiteral("x");
     const held = await session!.waitForPane((pane) => pane.includes("keep my draftx"), TIMEOUT);
     expect(held).toContain("Checking hooks for the model change");
-    expect(held).not.toContain(REFUSER_CARD);
+    expect(cardShown(held, "refuser")).toBe(false);
 
     // Esc twice, as the footer says, stops the check, and the subagent stays.
     await session!.sendKeys("Escape");
     await session!.sendKeys("Escape");
     await session!.waitForText("The model change was cancelled", TIMEOUT);
     // The refused request still waits, so its card comes back.
-    await session!.waitForText(REFUSER_CARD, TIMEOUT);
+    await session!.waitForPane((pane) => cardShown(pane, "refuser"), TIMEOUT);
     const scrollback = await session!.captureFullScrollback();
     expect(scrollback).not.toContain("refuser was cancelled");
     expect(readFileSync(tracePath, "utf8")).not.toContain("choice=cancel");
@@ -8343,15 +8345,15 @@ tmuxTest(
     // beside it, the footer names beta, and the keys reach the composer.
     await session!.sendLiteral("x");
     const held = await session!.waitForPane((pane) => pane.includes("keep my draftx"), TIMEOUT);
-    expect(held).not.toContain(cardOf("alpha"));
-    expect(held).not.toContain(cardOf("beta"));
+    expect(cardShown(held, "alpha")).toBe(false);
+    expect(cardShown(held, "beta")).toBe(false);
     expect(held).toContain("beta needs you");
 
     await session!.sendKeys("Escape");
     await session!.sendKeys("Escape");
     await session!.waitForText("The model change was cancelled", TIMEOUT);
     // Alpha still waits, and its card is the oldest, so it comes back first.
-    await session!.waitForText(cardOf("alpha"), TIMEOUT);
+    await session!.waitForPane((pane) => cardShown(pane, "alpha"), TIMEOUT);
     const scrollback = await session!.captureFullScrollback();
     expect(scrollback).not.toContain("beta was cancelled");
     expect(scrollback).not.toContain("alpha was cancelled");
@@ -8390,7 +8392,7 @@ tmuxTest(
     expect(alive(hookPid)).toBe(true);
     // Beta's card waits beside the held pick, so the composer has the keys.
     await session!.waitForText("keep my draft", TIMEOUT);
-    expect(await session!.capturePane()).not.toContain(cardOf("beta"));
+    expect(cardShown(await session!.capturePane(), "beta")).toBe(false);
 
     // Close alpha in the agent list. The list puts a subagent that waits for
     // the person first, so beta's row comes before alpha's: Down opens the
@@ -8415,7 +8417,7 @@ tmuxTest(
     expect(alive(hookPid)).toBe(false);
     await session!.sendKeys("Escape");
     // Nothing holds the view now, so beta's card is lent, and beta still waits.
-    await session!.waitForText(cardOf("beta"), TIMEOUT);
+    await session!.waitForPane((pane) => cardShown(pane, "beta"), TIMEOUT);
     const scrollback = await session!.captureFullScrollback();
     expect(scrollback).not.toContain("beta was cancelled");
     expect(scrollback).not.toContain("the session changed while its hooks ran");

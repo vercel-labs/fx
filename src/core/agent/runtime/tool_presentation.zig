@@ -1,5 +1,6 @@
 const std = @import("std");
 const fmt_rt = @import("../../shared/fmt_rt.zig");
+const mem_utils = @import("../../shared/mem_utils.zig");
 const collections = @import("../../shared/collections.zig");
 const toolbox = @import("../../tooling/toolbox.zig");
 const skill_contract = @import("../../skills/skill_contract.zig");
@@ -430,7 +431,7 @@ pub const ProvisionalToolStatuses = struct {
             },
         }) catch |err| {
             alloc.free(owned_progress_label);
-            debug_trace.logf("ui_activity", "dropped provisional tool progress publish: {s}", .{@errorName(err)});
+            debug_trace.logf("ui_activity", "dropped provisional tool progress publish: {t}", .{err});
             return;
         };
         if (self.tracked.items[index].last_progress_label) |previous| alloc.free(previous);
@@ -1103,7 +1104,7 @@ pub fn activityKindForCall(
     const shown = toolbox.shownBuiltinRun(scratch_state.allocator(), registry, call) catch |err| blk: {
         // Out of memory keeps the toolbox call's own kind, as a call whose
         // arguments don't parse keeps its tool's static kind.
-        debug_trace.logf("tool", "toolbox run kind not resolved call={s} err={s}", .{ call.id, @errorName(err) });
+        debug_trace.logf("tool", "toolbox run kind not resolved call={s} err={t}", .{ call.id, err });
         break :blk null;
     };
     return tool_dispatch.toolActivityKindForCall(registry, shown orelse call);
@@ -1691,7 +1692,7 @@ fn finishCancelledToolStatus(
     const shell_command = command_activity and std.mem.eql(u8, call.name, "shell");
     const command_artifact_handle = if (command_activity and !shell_command)
         commandArtifactHandle(arena, result.command_result_json) catch |err| blk: {
-            debug_trace.logf("tool", "cancelled command artifact handle omitted err={s}", .{@errorName(err)});
+            debug_trace.logf("tool", "cancelled command artifact handle omitted err={t}", .{err});
             break :blk null;
         }
     else
@@ -1734,7 +1735,7 @@ fn cancelledLabel(call: ToolCall) Allocator.Error![]const u8 {
 
 fn isShellWaitCall(call: ToolCall) Allocator.Error!bool {
     if (!std.mem.eql(u8, call.name, "shell")) return false;
-    var parsed = std.json.parseFromSlice(
+    const parsed = std.json.parseFromSlice(
         std.json.Value,
         tool_dispatch.presentation_scratch_allocator,
         call.arguments_json,
@@ -1743,7 +1744,7 @@ fn isShellWaitCall(call: ToolCall) Allocator.Error!bool {
         error.OutOfMemory => error.OutOfMemory,
         else => false,
     };
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     const outer = switch (parsed.value) {
         .object => |object| object,
         else => return false,
@@ -2616,7 +2617,7 @@ fn mcpFailureEnvelopeText(
     arena: Allocator,
     safe_result: []const u8,
 ) Allocator.Error!?[]const u8 {
-    var parsed = std.json.parseFromSlice(
+    const parsed = std.json.parseFromSlice(
         std.json.Value,
         tool_dispatch.presentation_scratch_allocator,
         safe_result,
@@ -2625,7 +2626,7 @@ fn mcpFailureEnvelopeText(
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     const envelope = switch (parsed.value) {
         .object => |object| object,
         else => return null,
@@ -2666,8 +2667,8 @@ fn commandArtifactHandle(
     command_result_json: ?[]const u8,
 ) !?[]const u8 {
     const json = command_result_json orelse return null;
-    var parsed = try std.json.parseFromSlice(std.json.Value, tool_dispatch.presentation_scratch_allocator, json, .{});
-    defer parsed.deinit();
+    const parsed = try std.json.parseFromSlice(std.json.Value, tool_dispatch.presentation_scratch_allocator, json, .{});
+    defer mem_utils.deinitParsed(parsed);
     const object = switch (parsed.value) {
         .object => |value| value,
         else => return null,
