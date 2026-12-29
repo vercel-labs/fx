@@ -18,6 +18,7 @@ const session_usage = @import("../../session_usage/session_usage.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const input_loop_guard = @import("../../shared/input_loop_guard.zig");
 const io_mod = @import("../../shared/io.zig");
+const mem_utils = @import("../../shared/mem_utils.zig");
 const types = @import("../../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
@@ -109,7 +110,7 @@ pub const Job = if (enabled) struct {
     pub noinline fn destroy(self: *Job) void {
         if (self.result) |*r| r.deinit();
         std.crypto.secureZero(u8, self.api_key_buf);
-        self.arena_state.deinit();
+        mem_utils.deinit_arena_ref(&self.arena_state);
         c_alloc.destroy(self);
     }
     fn capabilitiesFn(ctx: *anyopaque, _: []const u8) model_capabilities.Capabilities {
@@ -190,7 +191,7 @@ const RetryState = struct {
         }
         return now_ms >= self.next_retry_at_ms;
     }
-    pub noinline fn recordFailure(self: *RetryState, f: FailInfo, finished_ms: i64, ak: u64, cc: usize) void {
+    pub noinline fn recordFailure(self: *RetryState, f: *const FailInfo, fin_ms: i64, ak: u64, cc: usize) void {
         self.noteCompaction(cc);
         if (f.auth_or_quota) {
             self.blocked_auth_key = ak;
@@ -207,11 +208,11 @@ const RetryState = struct {
             @min(max_backoff_ms, @as(u32, 60_000) << @intCast(@min(self.stage - table.len, 3)));
         self.stage = @min(self.stage + 1, 9);
         const span: u64 = 100 - recovery.jitter_floor_percent + 1;
-        const mix = std.hash.Wyhash.hash(self.stage, std.mem.asBytes(&finished_ms));
+        const mix = std.hash.Wyhash.hash(self.stage, std.mem.asBytes(&fin_ms));
         const pct = recovery.jitter_floor_percent + (mix % span);
         const jittered: u32 = @intCast((@as(u64, base) * pct) / 100);
         const wait = if (f.retry_after_ms) |ra| @max(jittered, @min(ra, max_backoff_ms)) else jittered;
-        self.next_retry_at_ms = finished_ms +| wait;
+        self.next_retry_at_ms = fin_ms +| wait;
     }
 };
 
@@ -255,7 +256,7 @@ pub const Slot = if (enabled) struct {
         self.close_sink = null;
         unlockGlobal(io);
     }
-    pub noinline fn takeDone(self: *Slot, check: ?MismatchCheck) ?*Job {
+    pub noinline fn takeDone(self: *Slot, check: ?*const MismatchCheck) ?*Job {
         const io = lockGlobal();
         const j = blk: {
             defer unlockGlobal(io);
@@ -327,7 +328,7 @@ pub const Slot = if (enabled) struct {
         self.close_sink = input.close_sink;
         unlockGlobal(io);
     }
-    pub noinline fn retire(self: *Slot, wait: bool, now_ms: i64, alloc: ?Allocator, out: ?*types.ModelCallRecord) bool {
+    pub noinline fn retire(self: *Slot, wait: bool, now_ms: i64, out: ?*types.ModelCallRecord) bool {
         const io = lockGlobal();
         var sink: ?CloseSink = null;
         var has_rec = false;
@@ -342,8 +343,8 @@ pub const Slot = if (enabled) struct {
             if (!wait and !cur.discarded and !cur.done.load(.acquire)) {
                 rec = cur.buildCancelledRecord(now_ms);
                 has_rec = true;
-                if (alloc) |a| if (types.dupeModelCallRecord(a, rec)) |dup| {
-                    out.?.* = dup;
+                if (out) |dst| if (types.dupeModelCallRecord(c_alloc, rec)) |dup| {
+                    dst.* = dup;
                     wrote = true;
                 } else |_| {};
             }
@@ -364,10 +365,10 @@ pub const Slot = if (enabled) struct {
         return wrote;
     }
     pub noinline fn leave(self: *Slot) void {
-        _ = self.retire(false, io_mod.milliTimestamp(), null, null);
+        _ = self.retire(false, io_mod.milliTimestamp(), null);
     }
     pub noinline fn destroy(self: *Slot) void {
-        _ = self.retire(true, 0, null, null);
+        _ = self.retire(true, 0, null);
     }
     pub noinline fn reset(self: *Slot) void {
         self.leave();
@@ -404,7 +405,7 @@ noinline fn awaitFinished(j: *Job, io: std.Io) void {
     awaitGroup(j, io);
     guard.end();
 }
-noinline fn emitCancelled(sink: CloseSink, record: *const types.ModelCallRecord) void {
+fn emitCancelled(sink: CloseSink, record: *const types.ModelCallRecord) void {
     const owned = types.dupeModelCallRecord(c_alloc, record.*) catch return;
     const boxed = worker_runtime.box(c_alloc, owned) catch {
         types.freeModelCallRecordStrings(c_alloc, owned);
@@ -597,7 +598,7 @@ noinline fn drainLeftImpl(wait_all: bool) void {
 pub inline fn hasLeftJobs() bool {
     return if (comptime enabled) hasLeftJobsImpl() else false;
 }
-noinline fn hasLeftJobsImpl() bool {
+fn hasLeftJobsImpl() bool {
     drainLeftImpl(false);
     const io = lockGlobal();
     defer unlockGlobal(io);

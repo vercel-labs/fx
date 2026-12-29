@@ -866,7 +866,7 @@ fn afterConversationPrompt(alloc: Allocator, plan: Plan, system_text: []const u8
 }
 
 /// Builds the call-1 `after_conversation` user prompt without writing records.
-pub noinline fn planAfterConversation(alloc: Allocator, request: Request, has_store: bool) Allocator.Error!?[]u8 {
+pub noinline fn planAfterConversation(alloc: Allocator, request: *const Request, has_store: bool) Allocator.Error!?[]u8 {
     if (comptime !bg_enabled) return null;
     const room = request.conversation_room orelse return null;
     if (request.turns.len == 0) return null;
@@ -879,7 +879,7 @@ pub noinline fn planAfterConversation(alloc: Allocator, request: Request, has_st
         fold = folded.fold;
     };
     const system_text = try summarySystem(alloc, request.instructions);
-    if (partEnd(request, tokens(&.{system_text}), earlier, fold, 0) < request.turns.len) return null;
+    if (partEnd(request.*, tokens(&.{system_text}), earlier, fold, 0) < request.turns.len) return null;
     const base: Compacted = earlier orelse .{};
     var next_tool = base.tool_count + 1;
     var next_turn = base.turn_count + 1;

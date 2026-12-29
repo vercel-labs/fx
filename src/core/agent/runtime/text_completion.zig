@@ -39,7 +39,7 @@ pub const FailureInfo = struct {
     kind_name: []const u8 = "",
 };
 
-const BgRequest = struct { deadline: ?std.Io.Clock.Timestamp = null, prepared_body: ?[]const u8 = null };
+const BgRequest = struct { deadline: ?std.Io.Clock.Timestamp = null, prepared_body: ?[]const u8 = null, out_failure: ?*?FailureInfo = null };
 const BgCaller = struct {
     deadline: ?std.Io.Clock.Timestamp = null,
     prepared_body: ?[]const u8 = null,
@@ -134,7 +134,6 @@ const Outcome = union(enum) {
         renews_credential_on_replay: bool = false,
         context_overflow: bool = false,
         offline: bool = false,
-        bg: if (bg_enabled) FailureInfo else void = if (bg_enabled) .{} else {},
     },
 };
 
@@ -223,7 +222,9 @@ fn sendAndRead(alloc: Allocator, request: Request) Error!Outcome {
             else => {
                 var outcome = try failed(alloc, .transport, "err={s}", .{@errorName(err)});
                 if (attempt_evidence.network_failure) |evidence| outcome.failed.offline = evidence.cause == .connectivity_lost;
-                if (comptime bg_enabled) outcome.failed.bg = .{ .retryable = true, .kind_name = @errorName(err) };
+                if (comptime bg_enabled) if (request.bg.out_failure) |out| {
+                    out.* = .{ .retryable = true, .kind_name = @errorName(err) };
+                };
                 return outcome;
             },
         }
@@ -254,7 +255,9 @@ fn sendAndRead(alloc: Allocator, request: Request) Error!Outcome {
             outcome.failed.unauthorized = failure.kind == .unauthorized;
             outcome.failed.renews_credential_on_replay = failure.renews_credential_on_replay;
             const out_of_credits = if (comptime bg_enabled) gateway_error_format.namesOutOfCredits(mask_arena.allocator(), detail) else false;
-            if (comptime bg_enabled) outcome.failed.bg = makeFailure(failure, out_of_credits, .provider, false);
+            if (comptime bg_enabled) if (request.bg.out_failure) |out| {
+                out.* = makeFailure(&failure, out_of_credits, .provider, false);
+            };
             outcome.failed.context_overflow = agent_stream_provider.isContextOverflow(failure) or
                 agent_stream_provider.refusedForLength(failure, .{
                     .names_no_cause = gateway_error_format.namesNoCause(mask_arena.allocator(), detail),
@@ -294,7 +297,7 @@ fn stoppedBeforeEnd(streamed: *const agent_stream_provider.Result, cancel_flag: 
 }
 
 noinline fn makeFailure(
-    failure: agent_stream_provider.Failure,
+    failure: *const agent_stream_provider.Failure,
     out_of_credits: bool,
     reason: compactor.FailureReason,
     is_pb: bool,
@@ -313,10 +316,10 @@ noinline fn makeFailure(
     };
 }
 
-pub noinline fn providerCompactionRequest(sent: agent_stream_provider.RequestData, source: []const types.ChatMessage, older: []const types.ChatMessage, kind: model_capabilities.ProviderCompaction) ?agent_stream_provider.RequestData {
+pub noinline fn providerCompactionRequest(sent: *const agent_stream_provider.RequestData, source: []const types.ChatMessage, older: []const types.ChatMessage, kind: model_capabilities.ProviderCompaction) ?agent_stream_provider.RequestData {
     if (older.len > source.len) return null;
     for (older, source[0..older.len]) |projected, message| if (!sameMessage(projected, message)) return null;
-    var conversation = sent;
+    var conversation = sent.*;
     conversation.messages = sent.messages[0 .. sentPrefixEnd(sent.messages, older.len) orelse return null];
     conversation.provider_options.compaction = kind;
     conversation.provider_options.ultrafast = false;
@@ -778,7 +781,7 @@ pub const CompactorCaller = struct {
                     return .updates_refused;
                 }
                 const reason: compactor.FailureReason = if (agent_stream_provider.isContextOverflow(failure)) .overflow else .provider;
-                if (comptime bg_enabled) self.bg.last_failure = makeFailure(failure, gateway_error_format.namesOutOfCredits(alloc, failure.detail orelse ""), reason, true);
+                if (comptime bg_enabled) self.bg.last_failure = makeFailure(&failure, gateway_error_format.namesOutOfCredits(alloc, failure.detail orelse ""), reason, true);
                 return .{ .reply = try providerFailed(alloc, reason, "kind={s}", .{@tagName(failure.kind)}) };
             },
             .completed => |completed| completed.completion,
@@ -867,7 +870,7 @@ pub const CompactorCaller = struct {
             .model_calls = self.model_calls,
             .window_unknown = self.capabilities_fn(self.capabilities_context, call.model).context_window == null,
             .last_taken_bytes = if (own) self.last_taken_bytes else null,
-            .bg = if (comptime bg_enabled) .{ .deadline = self.bg.deadline, .prepared_body = prepared_body } else {},
+            .bg = if (comptime bg_enabled) .{ .deadline = self.bg.deadline, .prepared_body = prepared_body, .out_failure = &self.bg.last_failure } else {},
         });
     }
 
@@ -944,6 +947,7 @@ pub const CompactorCaller = struct {
             alloc.free(outcome.failed.detail);
             receipt = null;
             stopped_receipt = null;
+            if (comptime bg_enabled) self.bg.last_failure = null;
             outcome = try self.completeCall(alloc, call, conversation, prepared, options, &receipt, &stopped_receipt);
         }
         const usage: types.Usage = if (receipt) |settled| settled.usage else .{};
@@ -972,9 +976,7 @@ pub const CompactorCaller = struct {
                     .truncated => .truncated,
                 };
                 if (comptime bg_enabled) {
-                    var info = failure.bg;
-                    info.reason = reason;
-                    self.bg.last_failure = info;
+                    if (self.bg.last_failure) |*info| info.reason = reason else self.bg.last_failure = .{ .reason = reason };
                 }
                 break :blk .{ .failed = .{ .reason = reason, .detail = failure.detail, .offline = failure.offline } };
             },

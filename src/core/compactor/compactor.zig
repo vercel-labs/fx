@@ -301,8 +301,8 @@ fn olderMessages(out: Allocator, history: []const types.HistoryTurn, older: []co
     return messages.items;
 }
 
-pub noinline fn planBackground(arena: Allocator, request: *const Request, route: model_provider.ProviderSelection, with_provider: bool) !?BackgroundPlan {
-    var chosen = (try window.choose(arena, request.history, null, request.size, route, request.trace_ctx)) orelse return null;
+pub noinline fn planBackground(arena: Allocator, request: *const Request, route: *const model_provider.ProviderSelection, with_provider: bool) !?BackgroundPlan {
+    var chosen = (try window.choose(arena, request.history, null, request.size, route.*, request.trace_ctx)) orelse return null;
     if (chosen.splitsLastTurn()) return null;
     if (chosen.earlier) |saved| if (checkpoint.legacyStateRef(saved) != null) return null;
     const earlier = try earlierFrom(arena, request.records, chosen.earlier);
@@ -315,7 +315,7 @@ pub noinline fn planBackground(arena: Allocator, request: *const Request, route:
     const turns = try turnsFrom(arena, chosen.older, request.append_messages);
     if (turns.len == 0) return null;
     const sz = request.size;
-    const after_user = try summarize.planAfterConversation(arena, .{ .model = route.model, .earlier = earlier, .turns = turns, .kept = try turnsFrom(arena, chosen.kept, request.append_messages), .max_prompt_tokens = sz.summaryRequestTokens(), .conversation_room = sz.roomAfterConversation(), .max_text_tokens = sz.compactedTokens(), .toolbox_name = request.toolbox_name, .toolbox_opened = request.toolbox_opened }, request.records != null);
+    const after_user = try summarize.planAfterConversation(arena, &.{ .model = route.model, .earlier = earlier, .turns = turns, .kept = try turnsFrom(arena, chosen.kept, request.append_messages), .max_prompt_tokens = sz.summaryRequestTokens(), .conversation_room = sz.roomAfterConversation(), .max_text_tokens = sz.compactedTokens(), .toolbox_name = request.toolbox_name, .toolbox_opened = request.toolbox_opened }, request.records != null);
     return .{ .cut = chosen.cut, .after_user = after_user };
 }
 

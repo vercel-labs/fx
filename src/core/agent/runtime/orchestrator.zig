@@ -1435,7 +1435,7 @@ const StepCancel = struct {
     fn interrupt(self: *const StepCancel, partial_assistant: []const u8, origin: types.CancellationOrigin) !void {
         if (comptime bg.enabled) {
             var rec: types.ModelCallRecord = undefined;
-            if (self.agent.bg_compaction.retire(false, io_mod.milliTimestamp(), std.heap.c_allocator, &rec)) {
+            if (self.agent.bg_compaction.retire(false, io_mod.milliTimestamp(), &rec)) {
                 defer types.freeModelCallRecordStrings(std.heap.c_allocator, rec);
                 self.finalization.recordModelCall(rec);
             }
@@ -8629,38 +8629,34 @@ fn recordReplyFor(
     };
 }
 
-noinline fn drainBgCallsAndUsage(
-    agent: *runtime_agent.Agent,
-    deps: *const AgentRuntimeDeps,
-    finalization: *TurnFinalizationGuard,
-    rows: ?*CallRows,
-    j: *bg.Job,
-) void {
+const BgSink = struct { agent: *runtime_agent.Agent, deps: *const AgentRuntimeDeps, finalization: *TurnFinalizationGuard, rows: ?*CallRows, ctx: *const TraceContext };
+
+noinline fn drainBgCallsAndUsage(s: *const BgSink, j: *bg.Job) void {
     for (j.calls.items, 0..) |rec, i| {
-        finalization.recordModelCall(rec);
+        s.finalization.recordModelCall(rec);
         if (i >= j.live_shown_count) {
-            if (rows) |r| r.showOther(rec) else publishModelCall(deps, rec);
+            if (s.rows) |r| r.showOther(rec) else publishModelCall(s.deps, rec);
         }
     }
     for (j.usages.items) |u| {
-        if (!u.stopped) agent.observeUsage(u.receipt.usage);
+        if (!u.stopped) s.agent.observeUsage(u.receipt.usage);
         if (u.stopped and ((comptime !experiment_build.included) or !experiments.on(.provider_usage))) continue;
-        recordReplyFor(deps, j.caller.provider.label(), j.billing, &u.receipt);
+        recordReplyFor(s.deps, j.caller.provider.label(), j.billing, &u.receipt);
     }
 }
 
-noinline fn settleBgJob(agent: *runtime_agent.Agent, deps: *const AgentRuntimeDeps, finalization: *TurnFinalizationGuard, rows: ?*CallRows, j: *bg.Job, cur_cc: usize, ekey: u64, ctx: *const TraceContext, destroy: bool) void {
+noinline fn settleBgJob(s: *const BgSink, j: *bg.Job, cur_cc: usize, ekey: u64, destroy: bool) void {
     defer if (destroy) j.destroy();
     if (j.outcome == .ready or j.discarded) {
-        if (j.outcome == .ready) bg.trace("bg_discard", ctx.*);
+        if (j.outcome == .ready) bg.trace("bg_discard", s.ctx.*);
         j.rewriteCompleted(.cancelled, null, false);
     } else if (j.outcome == .failed) {
-        bg.emitFailureTrace(ctx, &j.failure, j.failure_err);
+        bg.emitFailureTrace(s.ctx, &j.failure, j.failure_err);
         if (j.meta.compaction_count == cur_cc and j.meta.early_key == ekey) {
-            agent.bg_compaction.retry.recordFailure(j.failure, j.finished_at_ms, j.meta.auth_key, cur_cc);
+            s.agent.bg_compaction.retry.recordFailure(&j.failure, j.finished_at_ms, j.meta.auth_key, cur_cc);
         }
     }
-    drainBgCallsAndUsage(agent, deps, finalization, rows, j);
+    drainBgCallsAndUsage(s, j);
 }
 
 fn drainBgEarly(agent: *runtime_agent.Agent, deps: *const AgentRuntimeDeps, finalization: *TurnFinalizationGuard, config: *const Config, job: *const QueuedPrompt, ctx: TraceContext) void {
@@ -8669,8 +8665,9 @@ fn drainBgEarly(agent: *runtime_agent.Agent, deps: *const AgentRuntimeDeps, fina
     const raw = history_range.rawHistoryTurnCount(job.history);
     const ekey = bg.earlyKey(job, job.model, config.session_child_capability != null, &agent.image_refusals);
     const epoch = agent.rewrite_epoch.load(.seq_cst);
-    if (agent.bg_compaction.takeDone(.{ .cur_cc = cur_cc, .raw_turns = raw, .epoch = epoch, .ekey = ekey })) |j| {
-        settleBgJob(agent, deps, finalization, null, j, cur_cc, ekey, &ctx, true);
+    if (agent.bg_compaction.takeDone(&.{ .cur_cc = cur_cc, .raw_turns = raw, .epoch = epoch, .ekey = ekey })) |j| {
+        const s: BgSink = .{ .agent = agent, .deps = deps, .finalization = finalization, .rows = null, .ctx = &ctx };
+        settleBgJob(&s, j, cur_cc, ekey, true);
     }
 }
 
@@ -8694,14 +8691,14 @@ const BgCtx = struct {
     has_hook: bool,
 };
 
-noinline fn failBgSplice(c: *const BgCtx, j: *bg.Job, kind: compactor.TraceKind, err_name: []const u8, msg: []const u8, cc: usize) void {
+noinline fn failBgSplice(s: *const BgSink, j: *bg.Job, kind: compactor.TraceKind, err_name: []const u8, msg: []const u8, cc: usize) void {
     j.rewriteCompleted(.failed, msg, true);
-    compactor.traceFailureKind(&c.source.trace_ctx, kind, err_name);
-    drainBgCallsAndUsage(c.agent, c.source.deps, c.source.finalization, c.rows, j);
-    c.agent.bg_compaction.retry.blockPermanent(cc);
+    compactor.traceFailureKind(s.ctx, kind, err_name);
+    drainBgCallsAndUsage(s, j);
+    s.agent.bg_compaction.retry.blockPermanent(cc);
 }
 
-noinline fn spliceBgReady(c: *const BgCtx, vkey: ?u64, ekey: u64, cur_cc: usize, raw_turns: usize, j: *bg.Job) !?compactor.Result {
+noinline fn spliceBgReady(c: *const BgCtx, s: *const BgSink, vkey: ?u64, ekey: u64, cur_cc: usize, raw_turns: usize, j: *bg.Job) !?compactor.Result {
     defer j.destroy();
     const source = c.source;
     const m = c.m;
@@ -8734,7 +8731,7 @@ noinline fn spliceBgReady(c: *const BgCtx, vkey: ?u64, ekey: u64, cur_cc: usize,
     const retained = retained_list.items;
     const binds: RouteBinds = .{ .provider = source.deps.agent_stream_provider };
     if (!prep_ok or (!is_pb and compactor.hasBoundReasoning(binds, retained, suffix))) {
-        settleBgJob(c.agent, source.deps, source.finalization, c.rows, j, cur_cc, ekey, &ctx, false);
+        settleBgJob(s, j, cur_cc, ekey, false);
         return null;
     }
     var cp = res.checkpoint;
@@ -8762,12 +8759,12 @@ noinline fn spliceBgReady(c: *const BgCtx, vkey: ?u64, ekey: u64, cur_cc: usize,
         }
     };
     prep_res catch {
-        settleBgJob(c.agent, source.deps, source.finalization, c.rows, j, cur_cc, ekey, &ctx, false);
+        settleBgJob(s, j, cur_cc, ekey, false);
         return null;
     };
     if (too_large) {
         const tag = "provider_block_too_large";
-        failBgSplice(c, j, .provider_block_failed, tag, tag, cur_cc);
+        failBgSplice(s, j, .provider_block_failed, tag, tag, cur_cc);
         return null;
     }
     const persist_res: anyerror!void = blk: {
@@ -8784,7 +8781,7 @@ noinline fn spliceBgReady(c: *const BgCtx, vkey: ?u64, ekey: u64, cur_cc: usize,
     persist_res catch |err| {
         if (err == error.SessionPersistenceUncertain) {
             const tag = "SessionPersistenceUncertain";
-            failBgSplice(c, j, .transaction_failed, tag, tag, cur_cc);
+            failBgSplice(s, j, .transaction_failed, tag, tag, cur_cc);
             if (source.deps.compaction_activity) |act| {
                 const op = act.begin(source.deps.ctx, .automatic, ctx.turn_id);
                 act.running(source.deps.ctx, op, .publication);
@@ -8794,12 +8791,12 @@ noinline fn spliceBgReady(c: *const BgCtx, vkey: ?u64, ekey: u64, cur_cc: usize,
             return error.SessionPersistenceUncertain;
         }
         var err_buf: [256]u8 = undefined;
-        failBgSplice(c, j, .transaction_failed, @errorName(err), bg.saveFailureText(&err_buf, err), cur_cc);
+        failBgSplice(s, j, .transaction_failed, @errorName(err), bg.saveFailureText(&err_buf, err), cur_cc);
         return null;
     };
     bg.trace("bg_splice", ctx);
     compactor.traceFailureKind(&ctx, .committed, null);
-    drainBgCallsAndUsage(c.agent, source.deps, source.finalization, c.rows, j);
+    drainBgCallsAndUsage(s, j);
     return .{ .arena = undefined, .checkpoint = cp, .model_text = model_text, .retained_history = retained, .cut = res.cut, .tool_count = res.tool_count };
 }
 
@@ -8817,15 +8814,14 @@ noinline fn stepBgCompaction(c: *const BgCtx) !?compactor.Result {
         bg.validationKey(ekey, fb, anchor, m.no_effort_updates, c.vision_mode, c.image_choice)
     else
         null;
+    const s: BgSink = .{ .agent = agent, .deps = source.deps, .finalization = source.finalization, .rows = c.rows, .ctx = &source.trace_ctx };
     agent.bg_compaction.retry.noteCompaction(cc);
     if (agent.bg_compaction.takeDone(null)) |done| {
         if (!c.force_sync and !done.discarded and done.outcome == .ready and done.result != null) {
-            if (try spliceBgReady(c, vkey, ekey, cc, raw, done)) |res| return res;
-        } else settleBgJob(agent, source.deps, source.finalization, c.rows, done, cc, ekey, &ctx, true);
+            if (try spliceBgReady(c, &s, vkey, ekey, cc, raw, done)) |res| return res;
+        } else settleBgJob(&s, done, cc, ekey, true);
     } else if (agent.bg_compaction.isActive() and (c.force_sync or c.wants_compaction)) {
-        if (agent.bg_compaction.cancelMidSession(&ctx)) |done| {
-            settleBgJob(agent, source.deps, source.finalization, c.rows, done, cc, ekey, &ctx, true);
-        }
+        if (agent.bg_compaction.cancelMidSession(&ctx)) |done| settleBgJob(&s, done, cc, ekey, true);
     }
     const job = &source.job;
     const eligible = !c.wants_compaction and c.has_new and raw >= 2 and c.size.softDue() and c.fixed_body != null and
@@ -8849,11 +8845,11 @@ noinline fn stepBgCompaction(c: *const BgCtx) !?compactor.Result {
     };
     const pb_kind = source.deps.agent_stream_provider.providerCompaction(m.gateway_model);
     const route: model_provider.ProviderSelection = .{ .provider = job.provider, .model = m.gateway_model };
-    const plan = (compactor.planBackground(c.attempt_arena, &req, route, pb_kind != null) catch null) orelse return null;
+    const plan = (compactor.planBackground(c.attempt_arena, &req, &route, pb_kind != null) catch null) orelse return null;
     var caller = caller_in.*;
     caller.starts_user_turn = false;
     var prep_ok = pb_kind == null;
-    if (caller_in.conversation) |anchored| {
+    if (caller_in.conversation) |*anchored| {
         const sp = source.deps.agent_stream_provider;
         if (pb_kind) |kind| {
             const older = plan.older_messages orelse &.{};
@@ -8864,7 +8860,7 @@ noinline fn stepBgCompaction(c: *const BgCtx) !?compactor.Result {
         } else if (plan.after_user) |user_text| if (c.attempt_arena.alloc(ChatMessage, anchored.messages.len + 1)) |msgs| {
             @memcpy(msgs[0..anchored.messages.len], anchored.messages);
             msgs[anchored.messages.len] = .{ .role = .user, .content = user_text };
-            var conv = anchored;
+            var conv = anchored.*;
             conv.messages = msgs;
             conv.provider_options.ultrafast = false;
             if (sp.buildRequest(c.attempt_arena, conv) catch null) |body| {
