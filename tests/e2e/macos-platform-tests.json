@@ -14,6 +14,7 @@
   "tui-auth-source-selection.test.ts",
   "tui-cache-warming-stop.test.ts",
   "tui-command-permissions.test.ts",
+  "tui-deferred-shell-run.test.ts",
   "tui-full-transcript-brutal.test.ts",
   "tui-host-instances.test.ts",
   "tui-interrupt-recovery.test.ts",

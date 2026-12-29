@@ -9132,6 +9132,124 @@ test "process exit during a busy-client retry ends the steered stop at once and 
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "dropped=background_command_stop"));
 }
 
+test "capability parallel tty stops of one subagent turn do not leak file descriptors" {
+    const os_tag = builtin.target.os.tag;
+    if (comptime builtin.single_threaded or (os_tag != .linux and os_tag != .macos)) return error.SkipZigTest;
+
+    const Helper = struct {
+        fn countOpenFdsUnder(root_path: []const u8) !usize {
+            const fd_dir_path = comptime switch (os_tag) {
+                .linux => "/proc/self/fd",
+                .macos => "/dev/fd",
+                else => unreachable,
+            };
+            const io = io_mod.getIo();
+            var dir = try std.Io.Dir.openDirAbsolute(io, fd_dir_path, .{ .iterate = true });
+            defer dir.close(io);
+            var total: usize = 0;
+            var it = dir.iterate();
+            while (try it.next(io)) |entry| {
+                const fd = std.fmt.parseInt(std.posix.fd_t, entry.name, 10) catch continue;
+                if (fd == dir.handle) continue;
+                var path_buf: [std.Io.Dir.max_path_bytes:0]u8 = undefined;
+                const resolved: []const u8 = comptime_blk: switch (os_tag) {
+                    .macos => {
+                        if (std.c.fcntl(fd, @as(c_int, 50), @intFromPtr(&path_buf)) == -1) continue;
+                        break :comptime_blk std.mem.sliceTo(&path_buf, 0);
+                    },
+                    .linux => {
+                        const len = dir.readLink(io, entry.name, path_buf[0..]) catch continue;
+                        const raw = path_buf[0..len];
+                        const deleted = " (deleted)";
+                        break :comptime_blk if (std.mem.endsWith(u8, raw, deleted)) raw[0 .. raw.len - deleted.len] else raw;
+                    },
+                    else => unreachable,
+                };
+                if (std.mem.eql(u8, resolved, root_path) or
+                    (resolved.len > root_path.len and std.mem.startsWith(u8, resolved, root_path) and resolved[root_path.len] == '/'))
+                {
+                    total += 1;
+                }
+            }
+            return total;
+        }
+
+        fn stopSteeredBatch(alloc: Allocator, iter: usize, session_count: usize) !void {
+            var memory = session_child_store.MemoryBlobsForTesting.init(alloc);
+            defer memory.deinit();
+
+            var t: TtySteeringCancelTest = undefined;
+            try t.init();
+            var torn_down = false;
+            errdefer if (!torn_down) t.deinit();
+
+            // Use a v2 blob-backed capability so detached stops share a fresh
+            // duplicate with cold terminal directory slots.
+            const terminal_path = try std.Io.Dir.path.join(
+                alloc,
+                &.{ t.home, ".fx", "terminal", TtySteeringCancelTest.owner_session_id },
+            );
+            defer alloc.free(terminal_path);
+            const v2_cap = try session_child_store.SessionChildCapability.initBlobs(
+                alloc,
+                memory.blobs(),
+                terminal_path,
+                .writable,
+            );
+            t.capability.deinit();
+            t.capability = v2_cap;
+            try t.tmp.dir.deleteDir(io_mod.getIo(), ".fx/sessions/" ++ TtySteeringCancelTest.owner_session_id);
+            try std.testing.expectEqual(@as(usize, 0), try countOpenFdsUnder(terminal_path));
+
+            var ids: [2][]u8 = undefined;
+            var started: usize = 0;
+            defer for (ids[0..started]) |id| alloc.free(id);
+            while (started < session_count) : (started += 1) {
+                ids[started] = try t.startSteeredTty("sleep 30", 5);
+            }
+
+            try stopDetachedForTurn(t.context(), 5, true);
+            t.runtime.shutdown();
+            for (ids[0..started]) |id| {
+                if (t.runtime.stateFor(id)) |state| try std.testing.expect(state != .running);
+            }
+            // Confirm the path filter observes the owner capability's live fds.
+            try std.testing.expect((try countOpenFdsUnder(terminal_path)) > 0);
+
+            // Inspect backend_drained before client.deinit() resets it, and
+            // count remaining fds before tmp.cleanup() removes the directory.
+            t.client.closeOwnedTerminals();
+            t.client.joinExitDrainForTest(10_000);
+            const drained = t.client.backend_drained;
+            t.client.deinit();
+            t.runtime.deinit();
+            t.capability.deinit();
+            torn_down = true;
+            defer {
+                t.alloc.free(t.home);
+                t.tmp.cleanup();
+            }
+            try std.testing.expect(drained);
+            const leaked_fds = try countOpenFdsUnder(terminal_path);
+            if (leaked_fds != 0) {
+                std.debug.print(
+                    "capability parallel tty stop leaked fds at iter={d} sessions={d}: leaked={d}\n",
+                    .{ iter, session_count, leaked_fds },
+                );
+                try std.testing.expectEqual(@as(usize, 0), leaked_fds);
+            }
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    // Prime one-time runtime state with a single-session stop (no concurrency).
+    try Helper.stopSteeredBatch(alloc, 0, 1);
+
+    for (0..8) |iter| {
+        try Helper.stopSteeredBatch(alloc, iter, 2);
+    }
+}
+
 /// Fails unless the retry wait that process exit interrupted ended at its
 /// next exit check: at most one of its sleeps began after exit began. A wait
 /// that ran on to its end would begin one every `busy_wait_exit_check_ms`.

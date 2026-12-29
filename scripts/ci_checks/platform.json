@@ -186,6 +186,7 @@
         "tests/e2e/tui-auth-source-selection.test.ts",
         "tests/e2e/tui-cache-warming-stop.test.ts",
         "tests/e2e/tui-command-permissions.test.ts",
+        "tests/e2e/tui-deferred-shell-run.test.ts",
         "tests/e2e/tui-full-transcript-brutal.test.ts",
         "tests/e2e/tui-host-instances.test.ts",
         "tests/e2e/tui-interrupt-recovery.test.ts",

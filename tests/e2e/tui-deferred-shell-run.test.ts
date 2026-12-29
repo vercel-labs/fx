@@ -1,16 +1,17 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expectCallDetails } from "./ask-tool-calls";
 import {
-  barrierCmd, cleanupFixture, createFixture, fastCmd, gatedCmd, mtimeMs, parseTrace, readCount, readPid, readStderr,
+  barrierCmd, cleanupFixture, createFixture, fastCmd, gatedCmd, gwToolResults, mtimeMs, parseTrace, readCount, readPid, readStderr,
   releaseGates, runAsk, saveScreen, sseCalls, startTui, TIMEOUT, traceTail, verifyBindings, verifyTraceOverlap, isSubagentReq,
 } from "./deferred-shell-helpers";
 import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
 import { processAlive } from "./process-alive";
 import { waitForRootTurnCommitted } from "./saved-sessions";
 import { fakeGatewayFinalText, heldFakeGatewayFinalText, startDynamicFakeGateway, startFakeGateway, tmuxAvailable, type TmuxSession } from "./tmux-helpers";
-import { parseToolResultJson } from "./tool-result-json";
+import { contentText, parseToolResultJson } from "./tool-result-json";
 
 const tTui = test.skipIf(!tmuxAvailable());
 const shellCall = (id: string, command: string) => ({ id, name: "shell", input: { action: "run", command, yield_time_ms: 30_000 } });
@@ -281,4 +282,193 @@ describe("deferred shell execution", () => {
       expect(stops.some((e) => e.fields.count === "2"), traceTail(f.tracePath)).toBe(true);
     } finally { releaseGates(f); gw.stop(); if (s) await s.kill(); cleanupFixture(f); }
   }, TIMEOUT);
+
+  type TtyCancelAction = "stop" | "close";
+  type TtyStopRound = { tag: string; ttyCount: number; yieldMs: number; cancelAction: TtyCancelAction };
+
+  function mulberry32(seed: number): () => number {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function terminalFds(pid: number, home: string): string[] {
+    const prefix = join(realpathSync(home), ".fx", "terminal");
+    if (process.platform === "linux") {
+      const out: string[] = [];
+      for (const entry of readdirSync(`/proc/${pid}/fd`)) {
+        try {
+          const target = readlinkSync(`/proc/${pid}/fd/${entry}`);
+          if (target.startsWith(prefix)) out.push(`${entry}:${target}`);
+        } catch {}
+      }
+      return out;
+    }
+    const raw = execFileSync("lsof", ["-n", "-P", "-Fn", "-p", String(pid)], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 10_000,
+    });
+    const out: string[] = [];
+    let fd = "";
+    for (const line of raw.split("\n")) {
+      if (line.startsWith("f")) fd = line.slice(1);
+      else if (line.startsWith("n") && line.slice(1).startsWith(prefix)) out.push(`${fd}:${line.slice(1)}`);
+    }
+    return out;
+  }
+
+  async function runSubagentTtyStopRounds(tagPrefix: string, rounds: readonly TtyStopRound[], closeAfterWarmup: boolean) {
+    const f = createFixture(tagPrefix);
+    const warmup: TtyStopRound = { tag: "r0", ttyCount: 1, yieldMs: 200, cancelAction: "stop" };
+    const allRounds = [warmup, ...rounds];
+    const byTag = new Map(allRounds.map((r) => [r.tag, r]));
+    const state = new Map(allRounds.map((r) => [r.tag, { yielded: false, states: [] as string[], hold: undefined as ReturnType<typeof heldFakeGatewayFinalText> | undefined }]));
+    const routeErrors: string[] = [];
+
+    const gw = startDynamicFakeGateway((raw) => {
+      try {
+        const prompt: any[] = JSON.parse(raw).prompt ?? [];
+        if (isSubagentReq(raw)) {
+          let jobTag: string | null = null;
+          for (const m of prompt) {
+            if (m?.role !== "user") continue;
+            for (const match of contentText(m.content).matchAll(/\bSUB_JOB (r\d+)\b/g)) jobTag = match[1]!;
+          }
+          if (!jobTag || !byTag.has(jobTag)) throw new Error(`missing subagent job tag`);
+          const round = byTag.get(jobTag)!;
+          const st = state.get(jobTag)!;
+          const results = gwToolResults(raw);
+          const roundResults = Array.from({ length: round.ttyCount }, (_, i) => results.find((r) => r.toolCallId === `tty-${jobTag}-${i}`));
+          if (roundResults.some((r) => !r)) {
+            return sseCalls(Array.from({ length: round.ttyCount }, (_, i) => {
+              const pidFile = join(f.markers, `${jobTag}_${i}.pid`);
+              if (!f.pids.includes(pidFile)) f.pids.push(pidFile);
+              return {
+                id: `tty-${jobTag}-${i}`,
+                name: "shell",
+                input: { action: "run", tty: true, command: `printf %s $$ > .m/${jobTag}_${i}.pid; exec sleep 60`, yield_time_ms: round.yieldMs },
+              };
+            }));
+          }
+          st.states = roundResults.map((r) => String(parseToolResultJson(r!.rawOutput).state ?? ""));
+          st.yielded = true;
+          st.hold?.dispose();
+          st.hold = heldFakeGatewayFinalText();
+          return st.hold.response;
+        }
+        const last = prompt.at(-1);
+        if (last?.role === "tool" && Array.isArray(last.content)) {
+          const part = last.content.find((p: any) => p?.type === "tool-result");
+          const id = String(part?.toolCallId ?? "");
+          if (id.startsWith("msg-")) return fakeGatewayFinalText(`SUB_SENT_${id.slice(4)}`);
+          if (id.startsWith("act-")) return fakeGatewayFinalText(`SUB_DONE_${id.slice(4)}`);
+          if (id === "warm-close") return fakeGatewayFinalText("SUB_WARM_CLOSED");
+        }
+        const latestUser = contentText(prompt.findLast((m: any) => m?.role === "user")?.content);
+        const startMatch = /\bSUB_START (r\d+)\b/.exec(latestUser);
+        if (startMatch) {
+          const tag = startMatch[1]!;
+          return sseCalls([{ id: `msg-${tag}`, name: "subagent", input: { action: "message", agent: "worker", message: `SUB_JOB ${tag}` } }]);
+        }
+        const cancelMatch = /\bSUB_CANCEL (r\d+) (stop|close)\b/.exec(latestUser);
+        if (cancelMatch) {
+          return sseCalls([{ id: `act-${cancelMatch[1]!}`, name: "subagent", input: { action: cancelMatch[2]!, agent: "worker" } }]);
+        }
+        if (latestUser.includes("SUB_WARM_CLOSE")) {
+          return sseCalls([{ id: "warm-close", name: "subagent", input: { action: "close", agent: "worker" } }]);
+        }
+        throw new Error(`unexpected parent prompt: ${latestUser}`);
+      } catch (err) {
+        routeErrors.push(String(err));
+        return new Response("route error", { status: 422 });
+      }
+    });
+
+    let s: TmuxSession | undefined;
+    try {
+      // Keep the trace file on for failure diagnostics, but omit the `shell`
+      // scope: its per-worker `stopping steering-detached` log runs right
+      // before `stopDetachedOnce` and serializes stop workers past the race.
+      s = await startTui(f, gw, {
+        FX_PERMISSION_MODE: "full-access",
+        FX_TRACE_LOG: f.tracePath,
+        FX_TRACE_SCOPES: "agent,subagent",
+      });
+      const fxPid = s.processPid();
+
+      const executeRound = async (round: TtyStopRound) => {
+        const st = state.get(round.tag)!;
+        await s!.sendText(`SUB_START ${round.tag}`);
+        await s!.waitForReplyAndTurnEnd(`SUB_SENT_${round.tag}`, TIMEOUT);
+        const pidFiles = Array.from({ length: round.ttyCount }, (_, i) => join(f.markers, `${round.tag}_${i}.pid`));
+        for (const pf of pidFiles) await waitForPath(pf, TIMEOUT);
+        expect(await waitForCondition(() => st.yielded, TIMEOUT), `${round.tag}: subagent did not yield\n${traceTail(f.tracePath)}`).toBe(true);
+        expect(st.states, `${round.tag}: expected all tty calls running`).toEqual(Array(round.ttyCount).fill("running"));
+        const pids = pidFiles.map((pf) => readPid(pf)!);
+        for (const pid of pids) expect(processAlive(pid), `${round.tag}: pid ${pid} died early`).toBe(true);
+
+        await s!.sendText(`SUB_CANCEL ${round.tag} ${round.cancelAction}`);
+        await s!.waitForReplyAndTurnEnd(`SUB_DONE_${round.tag}`, TIMEOUT);
+        expect(await waitForCondition(() => pids.every((pid) => !processAlive(pid)), 10_000), `${round.tag}: pid survived ${round.cancelAction}\n${traceTail(f.tracePath)}`).toBe(true);
+        st.hold?.dispose();
+        expect(routeErrors).toEqual([]);
+      };
+
+      await executeRound(warmup);
+      // Let the warmup stop job close its duplicate fds before reading baseline.
+      await waitForCondition(() => {
+        const cur = terminalFds(fxPid, f.home);
+        return cur.length > 0 && cur.length === new Set(cur.map((e) => e.slice(e.indexOf(":") + 1))).size;
+      }, 1_500);
+      const baseOpenFds = terminalFds(fxPid, f.home);
+      let baseClosedFds = baseOpenFds;
+      if (closeAfterWarmup) {
+        await s.sendText("SUB_WARM_CLOSE");
+        await s.waitForReplyAndTurnEnd("SUB_WARM_CLOSED", TIMEOUT);
+        await waitForCondition(() => terminalFds(fxPid, f.home).length === 0, 1_500);
+        baseClosedFds = terminalFds(fxPid, f.home);
+      }
+
+      for (const round of rounds) {
+        await executeRound(round);
+        const limit = round.cancelAction === "close" ? baseClosedFds : baseOpenFds;
+        await waitForCondition(() => terminalFds(fxPid, f.home).length <= limit.length, 1_500);
+        const afterFds = terminalFds(fxPid, f.home);
+        expect(
+          afterFds.length,
+          `${round.tag} (${round.cancelAction}, tty=${round.ttyCount}): leaked terminal fds (base=${limit.length}, after=${afterFds.length})\nbase=${JSON.stringify(limit)}\nafter=${JSON.stringify(afterFds)}\n${traceTail(f.tracePath)}`,
+        ).toBeLessThanOrEqual(limit.length);
+      }
+      expect(readStderr(f)).toBe("");
+    } finally {
+      for (const st of state.values()) st.hold?.dispose();
+      gw.stop();
+      if (s) await s.kill();
+      cleanupFixture(f);
+    }
+  }
+
+  tTui("T_cap_tty_stop: subagent parallel tty stops do not leak terminal directory fds", async () => {
+    await runSubagentTtyStopRounds("cap-tty-stop", [
+      { tag: "r1", ttyCount: 2, yieldMs: 200, cancelAction: "stop" },
+      { tag: "r2", ttyCount: 2, yieldMs: 200, cancelAction: "stop" },
+      { tag: "r3", ttyCount: 2, yieldMs: 200, cancelAction: "stop" },
+    ], false);
+  }, 60_000);
+
+  tTui("T_cap_tty_fuzz: fuzz subagent parallel tty stops across stop/close never leak terminal directory fds", async () => {
+    const rng = mulberry32(0x5eedca94);
+    const rounds: TtyStopRound[] = Array.from({ length: 4 }, (_, i) => ({
+      tag: `r${i + 1}`,
+      ttyCount: i === 0 ? 2 : 1 + Math.floor(rng() * 3),
+      yieldMs: 150 + Math.floor(rng() * 101),
+      cancelAction: rng() < 0.5 ? "stop" : "close",
+    }));
+    await runSubagentTtyStopRounds("cap-tty-fuzz", rounds, true);
+  }, 60_000);
 });
