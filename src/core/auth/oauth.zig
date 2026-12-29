@@ -413,8 +413,9 @@ pub fn revokeToken(
         .payload = writer.written(),
     });
     defer response.deinit(alloc);
-    const redirected = response.redirected();
-    const ok = !redirected and response.disposition == .accepted;
+    // RFC 7009 section 2.2 specifies 200; some issuers return another 2xx
+    // such as 204, so treat any 2xx response as revoked.
+    const ok = response.isSuccess();
     debug_trace.eventf(
         "auth",
         "oauth_revoke_result",
@@ -422,10 +423,7 @@ pub fn revokeToken(
         "v=1 status={d} ok={}",
         .{ response.status, ok },
     );
-    if (redirected) return OAuthError.OAuthRequestFailed;
-    if (ok) return;
-    try mapOAuthHttpError(alloc, response.body);
-    return OAuthError.OAuthRequestFailed;
+    if (!ok) return OAuthError.OAuthRequestFailed;
 }
 
 fn writeRevocationForm(
@@ -1431,6 +1429,334 @@ test "an OAuth device poll, refresh, or revocation gives back no block that stil
             try scan.expectWiped();
         }
     }
+}
+
+const RevokeTraceEvent = struct {
+    status: u16,
+    ok: bool,
+};
+
+const RevokeProbe = struct {
+    disposition: oauth_transport.Disposition = .rejected,
+    status: u16 = 0,
+    body: []const u8 = "",
+    dpop_nonce: ?[]const u8 = null,
+    date_header: ?[]const u8 = null,
+    expected_url: []const u8,
+    expected_client_id: []const u8,
+    expected_token: []const u8,
+    calls: usize = 0,
+    last_matched: bool = false,
+
+    fn provider(self: *RevokeProbe) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(
+        raw: ?*anyopaque,
+        alloc: Allocator,
+        req: oauth_transport.Request,
+    ) !oauth_transport.Response {
+        const self: *RevokeProbe = @ptrCast(@alignCast(raw.?));
+        self.calls += 1;
+        const payload = req.payload orelse "";
+        const has_client = std.mem.find(u8, payload, "client_id=") != null and
+            std.mem.find(u8, payload, self.expected_client_id) != null;
+        const has_token = std.mem.find(u8, payload, "token=") != null and
+            std.mem.find(u8, payload, self.expected_token) != null;
+        self.last_matched = req.method == .post_form and
+            std.mem.eql(u8, req.url, self.expected_url) and
+            has_client and has_token;
+        const body = try alloc.dupe(u8, self.body);
+        errdefer secret.zeroAndFree(alloc, body);
+        const nonce = if (self.dpop_nonce) |n| try alloc.dupe(u8, n) else null;
+        errdefer if (nonce) |n| secret.zeroAndFree(alloc, n);
+        const date = if (self.date_header) |d| try alloc.dupe(u8, d) else null;
+        return .{
+            .disposition = self.disposition,
+            .body = body,
+            .status = self.status,
+            .dpop_nonce = nonce,
+            .date_header = date,
+        };
+    }
+};
+
+fn expectedRevokeOk(status: u16, disposition: oauth_transport.Disposition) bool {
+    if (status == 0) return disposition == .accepted;
+    return status >= 200 and status <= 299;
+}
+
+fn parseRevokeTrace(alloc: Allocator, bytes: []const u8) ![]RevokeTraceEvent {
+    const marker = " [auth] event=oauth_revoke_result v=1 status=";
+    const ok_sep = " ok=";
+    var list: std.ArrayList(RevokeTraceEvent) = .empty;
+    errdefer list.deinit(alloc);
+    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+    while (lines.next()) |line| {
+        const idx = std.mem.find(u8, line, marker) orelse
+            return error.TestUnexpectedTraceLine;
+        _ = std.fmt.parseInt(i64, line[0..idx], 10) catch
+            return error.TestUnexpectedTraceLine;
+        const rest = line[idx + marker.len ..];
+        const sep = std.mem.find(u8, rest, ok_sep) orelse
+            return error.TestUnexpectedTraceLine;
+        const status = std.fmt.parseInt(u16, rest[0..sep], 10) catch
+            return error.TestUnexpectedTraceLine;
+        const ok_text = rest[sep + ok_sep.len ..];
+        const ok = if (std.mem.eql(u8, ok_text, "true"))
+            true
+        else if (std.mem.eql(u8, ok_text, "false"))
+            false
+        else
+            return error.TestUnexpectedTraceLine;
+        try list.append(alloc, .{ .status = status, .ok = ok });
+    }
+    return list.toOwnedSlice(alloc);
+}
+
+test "revokeToken accepts any 2xx status and records trace" {
+    const alloc = std.testing.allocator;
+    const Case = struct {
+        status: u16,
+        disposition: oauth_transport.Disposition,
+        body: []const u8,
+        ok: bool,
+        headers: bool = false,
+    };
+    const cases = [_]Case{
+        .{ .status = 204, .disposition = .rejected, .body = "", .ok = true },
+        .{ .status = 200, .disposition = .accepted, .body = "", .ok = true },
+        .{ .status = 200, .disposition = .rejected, .body = "", .ok = true },
+        .{
+            .status = 201,
+            .disposition = .rejected,
+            .body = "SECRET_MARK_reply_201",
+            .ok = true,
+            .headers = true,
+        },
+        .{ .status = 204, .disposition = .accepted, .body = "", .ok = true },
+        .{ .status = 299, .disposition = .rejected, .body = "{}", .ok = true },
+        .{ .status = 0, .disposition = .accepted, .body = "", .ok = true },
+        .{ .status = 0, .disposition = .rejected, .body = "", .ok = false },
+        .{ .status = 199, .disposition = .rejected, .body = "", .ok = false },
+        .{ .status = 199, .disposition = .accepted, .body = "", .ok = false },
+        .{ .status = 300, .disposition = .rejected, .body = "", .ok = false },
+        .{ .status = 300, .disposition = .accepted, .body = "", .ok = false },
+        .{ .status = 302, .disposition = .accepted, .body = "", .ok = false },
+        .{
+            .status = 307,
+            .disposition = .rejected,
+            .body = "{\"error\":\"invalid_grant\"}",
+            .ok = false,
+        },
+        .{
+            .status = 400,
+            .disposition = .rejected,
+            .body = "{\"error\":\"invalid_token\"}",
+            .ok = false,
+            .headers = true,
+        },
+        .{
+            .status = 400,
+            .disposition = .rejected,
+            .body = "{\"error\":\"unsupported_token_type\"}",
+            .ok = false,
+        },
+        .{
+            .status = 400,
+            .disposition = .rejected,
+            .body = "{\"error\":\"invalid_client\"}",
+            .ok = false,
+        },
+        .{ .status = 401, .disposition = .rejected, .body = "", .ok = false },
+        .{ .status = 429, .disposition = .rejected, .body = "", .ok = false },
+        .{
+            .status = 500,
+            .disposition = .rejected,
+            .body = "SECRET_MARK_reply_500",
+            .ok = false,
+        },
+        .{ .status = 503, .disposition = .rejected, .body = "", .ok = false },
+        .{ .status = 600, .disposition = .accepted, .body = "", .ok = false },
+        .{ .status = 999, .disposition = .accepted, .body = "", .ok = false },
+        .{ .status = 1023, .disposition = .accepted, .body = "", .ok = false },
+        .{ .status = 65535, .disposition = .rejected, .body = "", .ok = false },
+    };
+
+    var token: [1536]u8 = @splat('x');
+    @memcpy(token[0.."SECRET_MARK".len], "SECRET_MARK");
+    const endpoint = "https://issuer.test/revoke";
+    var trace = try debug_trace.TestTraceFile.start(alloc, "oauth-revoke-table.log", "auth");
+    defer trace.deinit(alloc);
+
+    var expected: [cases.len]RevokeTraceEvent = undefined;
+    var cur_status: u16 = 0;
+    var cur_disp: oauth_transport.Disposition = .rejected;
+    errdefer {
+        std.debug.print(
+            "revokeToken table failed status={d} disposition={s}\n",
+            .{ cur_status, @tagName(cur_disp) },
+        );
+        if (trace.read(alloc, 64 * 1024)) |raw| {
+            defer alloc.free(raw);
+            std.debug.print("trace:\n{s}\n", .{raw});
+        } else |_| {}
+    }
+
+    for (cases, 0..) |case, i| {
+        cur_status = case.status;
+        cur_disp = case.disposition;
+        try std.testing.expectEqual(
+            case.ok,
+            expectedRevokeOk(case.status, case.disposition),
+        );
+        var probe: RevokeProbe = .{
+            .disposition = case.disposition,
+            .status = case.status,
+            .body = case.body,
+            .dpop_nonce = if (case.headers) "SECRET_MARK_nonce" else null,
+            .date_header = if (case.headers) "Thu, 01 Jan 1970 00:00:00 GMT" else null,
+            .expected_url = endpoint,
+            .expected_client_id = "cl_test",
+            .expected_token = &token,
+        };
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const res = revokeToken(
+            scan.allocator(),
+            probe.provider(),
+            endpoint,
+            "cl_test",
+            &token,
+            .refresh_token,
+        );
+        if (case.ok) {
+            try res;
+        } else {
+            try std.testing.expectError(OAuthError.OAuthRequestFailed, res);
+        }
+        try scan.expectWiped();
+        try std.testing.expectEqual(@as(usize, 1), probe.calls);
+        try std.testing.expect(probe.last_matched);
+        expected[i] = .{ .status = case.status, .ok = case.ok };
+    }
+
+    const raw = try trace.finish(alloc, 256 * 1024);
+    defer alloc.free(raw);
+    try std.testing.expect(std.mem.find(u8, raw, "SECRET_MARK") == null);
+    try std.testing.expect(std.mem.find(u8, raw, &token) == null);
+    const events = try parseRevokeTrace(alloc, raw);
+    defer alloc.free(events);
+    try std.testing.expectEqualSlices(RevokeTraceEvent, &expected, events);
+}
+
+test "revokeToken fuzz status matrix matches oracle and trace" {
+    const alloc = std.testing.allocator;
+    const extras = [_]u16{ 600, 999, 1023, 65535 };
+    const status_count = 600 + extras.len;
+    const dispositions = [_]oauth_transport.Disposition{ .rejected, .accepted };
+    const total = status_count * dispositions.len;
+    const endpoint = "https://issuer.test/revoke";
+    const token = "SECRET_MARK_fuzz_tok";
+
+    var prng: std.Random.DefaultPrng = .init(0x7009_2041);
+    const rand = prng.random();
+    var trace = try debug_trace.TestTraceFile.start(alloc, "oauth-revoke-fuzz.log", "auth");
+    defer trace.deinit(alloc);
+
+    var expected: [total]RevokeTraceEvent = undefined;
+    var probe: RevokeProbe = .{
+        .expected_url = endpoint,
+        .expected_client_id = "cl_fuzz",
+        .expected_token = token,
+    };
+    var idx: usize = 0;
+    var cur_status: u16 = 0;
+    var cur_disp: oauth_transport.Disposition = .rejected;
+    errdefer {
+        std.debug.print(
+            "revokeToken fuzz failed i={d} status={d} disposition={s}\n",
+            .{ idx, cur_status, @tagName(cur_disp) },
+        );
+        if (trace.read(alloc, 512 * 1024)) |raw| {
+            defer alloc.free(raw);
+            const start = raw.len -| 256;
+            std.debug.print("trace tail:\n{s}\n", .{raw[start..]});
+        } else |_| {}
+    }
+
+    var body_buf: [128]u8 = undefined;
+    for (dispositions) |disposition| {
+        for (0..status_count) |s_idx| {
+            const status: u16 = if (s_idx < 600)
+                @intCast(s_idx)
+            else
+                extras[s_idx - 600];
+            cur_status = status;
+            cur_disp = disposition;
+            const kind = rand.intRangeAtMost(u8, 0, 3);
+            const body: []const u8 = switch (kind) {
+                0 => "",
+                1 => "{\"error\":\"invalid_grant\"}",
+                2 => blk: {
+                    const n = rand.intRangeAtMost(usize, "SECRET_MARK".len, body_buf.len);
+                    rand.bytes(body_buf[0..n]);
+                    @memcpy(body_buf[0.."SECRET_MARK".len], "SECRET_MARK");
+                    break :blk body_buf[0..n];
+                },
+                else => blk: {
+                    const n = rand.intRangeAtMost(usize, 0, body_buf.len);
+                    rand.bytes(body_buf[0..n]);
+                    break :blk body_buf[0..n];
+                },
+            };
+            probe.disposition = disposition;
+            probe.status = status;
+            probe.body = body;
+            const before = probe.calls;
+            const ok = expectedRevokeOk(status, disposition);
+            if (kind == 2) {
+                var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+                const res = revokeToken(
+                    scan.allocator(),
+                    probe.provider(),
+                    endpoint,
+                    "cl_fuzz",
+                    token,
+                    null,
+                );
+                if (ok) try res else try std.testing.expectError(
+                    OAuthError.OAuthRequestFailed,
+                    res,
+                );
+                try scan.expectWiped();
+            } else {
+                const res = revokeToken(
+                    alloc,
+                    probe.provider(),
+                    endpoint,
+                    "cl_fuzz",
+                    token,
+                    null,
+                );
+                if (ok) try res else try std.testing.expectError(
+                    OAuthError.OAuthRequestFailed,
+                    res,
+                );
+            }
+            try std.testing.expectEqual(before + 1, probe.calls);
+            try std.testing.expect(probe.last_matched);
+            expected[idx] = .{ .status = status, .ok = ok };
+            idx += 1;
+        }
+    }
+
+    const raw = try trace.finish(alloc, 512 * 1024);
+    defer alloc.free(raw);
+    try std.testing.expect(std.mem.find(u8, raw, "SECRET_MARK") == null);
+    const events = try parseRevokeTrace(alloc, raw);
+    defer alloc.free(events);
+    try std.testing.expectEqualSlices(RevokeTraceEvent, &expected, events);
 }
 
 test "an OAuth reply refused after its token was copied gives back no block that still holds it" {

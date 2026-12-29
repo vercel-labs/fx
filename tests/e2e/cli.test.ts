@@ -85,6 +85,7 @@ import {
 import { bunSpawnFx, spawnFxSync } from "./fx-spawn";
 import { waitForCondition, waitForFileState, waitForPath } from "./fixtures/shared-helpers";
 import { ISO_UTC_MS, SECRET_CUT_MARKER, expectShownFreeText, withoutCallDetails } from "./ask-tool-calls";
+import { SeededRng } from "./net-sandbox/prng";
 
 // The Linux revoked-terminal tests inject EIO through LD_PRELOAD.
 const PRELOADS_LIBRARIES = loadsPreloadedLibraries(FX_BIN);
@@ -8940,6 +8941,424 @@ describe("cli: logout", () => {
       }
     },
     TIMEOUT,
+  );
+
+  type RevokeReply = { status: number; body?: string; location?: string };
+  type RevokePost = {
+    method: string;
+    token: string | null;
+    clientId: string | null;
+    hint: string | null;
+    localSessionPresent: boolean;
+  };
+  type RevokeTraceEvent = { status: number; ok: boolean };
+  type LogoutTarget = {
+    label: string;
+    argv: string[];
+    seed: (home: string, issuerUrl: string) => void;
+    envFor: (revokeUrl: string) => Record<string, string>;
+    loginRel: string;
+    keptRel: string;
+    lockLine: string;
+    stdout: string;
+    warn: string;
+    tokens: string[];
+    refreshToken: string;
+    hints: Array<string | null>;
+    checkStoreEmpty?: boolean;
+  };
+
+  const LOGOUT_TARGETS: readonly LogoutTarget[] = [
+    {
+      label: "codex",
+      argv: ["logout", "codex"],
+      seed: (home) => writeChatGptLogin(home),
+      envFor: (url) => ({ FX_TEST_CHATGPT_REVOKE_URL: url }),
+      loginRel: join(".fx", "chatgpt-auth.json"),
+      keptRel: join(".fx", "chatgpt-revocations.json"),
+      lockLine: "ChatGPT login lock released",
+      stdout: "Signed out of Codex.\n",
+      warn:
+        "fx logout: local Codex session removed, but remote revocation " +
+        "could not be confirmed; fx will try again later\n",
+      tokens: ["chatgpt-refresh"],
+      refreshToken: "chatgpt-refresh",
+      hints: ["refresh_token"],
+    },
+    {
+      label: "grok",
+      argv: ["logout", "grok"],
+      seed: (home) => writeGrokLogin(home),
+      envFor: (url) => ({ FX_TEST_GROK_REVOKE_URL: url }),
+      loginRel: join(".fx", "grok-auth.json"),
+      keptRel: join(".fx", "grok-revocations.json"),
+      lockLine: "Grok login lock released",
+      stdout: "Signed out of Grok.\n",
+      warn:
+        "fx logout: local Grok session removed, but remote revocation " +
+        "could not be confirmed; fx will try again later\n",
+      tokens: ["grok-refresh"],
+      refreshToken: "grok-refresh",
+      hints: [null],
+    },
+    {
+      label: "fx_login",
+      argv: ["logout"],
+      seed: (home, issuerUrl) => writeSeededFxAuth(home, undefined, issuerUrl),
+      envFor: () => ({}),
+      loginRel: join(".fx", "auth.json"),
+      keptRel: join(".fx", "auth-revocations.json"),
+      lockLine: "fx login lock released",
+      stdout: "Signed out of fx.\n",
+      warn:
+        "Warning: signed out locally, but the remote session could not be revoked. " +
+        "fx will try again later.\n",
+      tokens: ["seeded-refresh-token", SEEDED_GATEWAY_TOKEN],
+      refreshToken: "seeded-refresh-token",
+      hints: ["refresh_token", "access_token"],
+      checkStoreEmpty: true,
+    },
+  ];
+
+  function parseRevokeFuzzSeed(): number {
+    const raw = process.env.FX_REVOKE_FUZZ_SEED?.trim();
+    if (!raw) return 0x7009_2040;
+    if (!/^(?:0x[0-9a-f]+|\d+)$/i.test(raw)) {
+      throw new Error(`Invalid FX_REVOKE_FUZZ_SEED=${JSON.stringify(raw)}`);
+    }
+    const parsed = Number.parseInt(raw, 0);
+    if (!Number.isSafeInteger(parsed)) {
+      throw new Error(`Invalid FX_REVOKE_FUZZ_SEED=${JSON.stringify(raw)}`);
+    }
+    return parsed >>> 0;
+  }
+
+  function parseRevokeTraceEvents(text: string): RevokeTraceEvent[] {
+    const re = /^\d+ \[auth\] event=oauth_revoke_result v=1 status=(\d+) ok=(true|false)$/;
+    const events: RevokeTraceEvent[] = [];
+    for (const line of text.split("\n")) {
+      const m = re.exec(line);
+      if (m) events.push({ status: Number(m[1]), ok: m[2] === "true" });
+    }
+    return events;
+  }
+
+  function readTraceIfPresent(path: string): string {
+    return existsSync(path) ? readFileSync(path, "utf8") : "";
+  }
+
+  function startRevokeServer(
+    replyFor: (attempt: number, issuerUrl: string) => RevokeReply,
+    loginPath: string,
+  ) {
+    const posts: RevokePost[] = [];
+    let elsewhereHits = 0;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        const issuerUrl = `http://127.0.0.1:${server.port}`;
+        if (url.pathname === "/.well-known/openid-configuration") {
+          return Response.json({
+            issuer: issuerUrl,
+            device_authorization_endpoint: `${issuerUrl}/oauth/device`,
+            token_endpoint: `${issuerUrl}/oauth/token`,
+            revocation_endpoint: `${issuerUrl}/revoke`,
+          });
+        }
+        if (url.pathname === "/elsewhere") {
+          elsewhereHits += 1;
+          return new Response("redirect target", { status: 200 });
+        }
+        if (url.pathname === "/revoke" && req.method === "POST") {
+          const params = new URLSearchParams(await req.text());
+          const attempt = posts.length;
+          posts.push({
+            method: req.method,
+            token: params.get("token"),
+            clientId: params.get("client_id"),
+            hint: params.get("token_type_hint"),
+            localSessionPresent: existsSync(loginPath),
+          });
+          const reply = replyFor(attempt, issuerUrl);
+          const headers: Record<string, string> = {};
+          if (reply.location) headers.Location = reply.location;
+          if (reply.status === 204 || reply.status === 205 || reply.status === 304) {
+            return new Response(null, { status: reply.status, headers });
+          }
+          return new Response(reply.body ?? "", { status: reply.status, headers });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    const issuerUrl = `http://127.0.0.1:${server.port}`;
+    return {
+      issuerUrl,
+      revokeUrl: `${issuerUrl}/revoke`,
+      posts,
+      getElsewhereHits: () => elsewhereHits,
+      stop: () => server.stop(true),
+    };
+  }
+
+  async function startRawClose204Server(loginPath: string) {
+    let requests = 0;
+    let localSessionPresent: boolean | null = null;
+    const server = createServer((socket) => {
+      let buf = Buffer.alloc(0);
+      let responded = false;
+      socket.on("data", (chunk) => {
+        if (responded) return;
+        buf = Buffer.concat([buf, chunk]);
+        const headEnd = buf.indexOf("\r\n\r\n");
+        if (headEnd === -1) return;
+        const head = buf.subarray(0, headEnd).toString("latin1");
+        const m = /^content-length:\s*(\d+)/im.exec(head);
+        const need = m ? Number(m[1]) : 0;
+        if (buf.length < headEnd + 4 + need) return;
+        responded = true;
+        requests += 1;
+        localSessionPresent = existsSync(loginPath);
+        socket.end("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("unexpected socket address");
+    return {
+      revokeUrl: `http://127.0.0.1:${addr.port}/revoke`,
+      getRequests: () => requests,
+      getLocalSessionPresent: () => localSessionPresent,
+      stop: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    };
+  }
+
+  function logoutEnv(home: string, tracePath: string, extra: Record<string, string>) {
+    return {
+      ...NO_GATEWAY_AUTH,
+      HOME: home,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_SOUND: "0",
+      FX_AUTO_UPGRADE: "0",
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "auth",
+      ...extra,
+    };
+  }
+
+  async function runLogoutCase(opts: {
+    target: LogoutTarget;
+    replies: (issuerUrl: string) => RevokeReply[];
+    traceName: string;
+    label: string;
+  }) {
+    const { target, traceName, label } = opts;
+    const home = createIsolatedTestHome();
+    const realHome = realpathSync(home);
+    const loginPath = join(realHome, target.loginRel);
+    const keptPath = join(realHome, target.keptRel);
+    const tracePath = join(realHome, traceName);
+    let planned: RevokeReply[] = [];
+    const server = startRevokeServer((attempt, issuerUrl) => {
+      planned = opts.replies(issuerUrl);
+      return planned[attempt] ?? planned[planned.length - 1]!;
+    }, loginPath);
+    try {
+      planned = opts.replies(server.issuerUrl);
+      target.seed(realHome, server.issuerUrl);
+      const res = await runFx(target.argv, {
+        cwd: realHome,
+        env: logoutEnv(realHome, tracePath, target.envFor(server.revokeUrl)),
+        timeoutMs: 15_000,
+      });
+      const trace = readTraceIfPresent(tracePath);
+      const events = parseRevokeTraceEvents(trace);
+      const ctx =
+        `${label} trace=${tracePath} events=${JSON.stringify(events)} ` +
+        `stderr=${JSON.stringify(res.stderr)}`;
+      const expectedEvents = planned.map((r) => ({
+        status: r.status,
+        ok: r.status >= 200 && r.status <= 299,
+      }));
+      const allOk = expectedEvents.every((e) => e.ok);
+
+      expect(res.code, ctx).toBe(0);
+      expect(res.stdout, ctx).toBe(target.stdout);
+      expect(existsSync(loginPath), ctx).toBe(false);
+      if (target.checkStoreEmpty) expect(anyFxLoginStored(realHome), ctx).toBe(false);
+      expect(server.posts.length, ctx).toBe(target.hints.length);
+      expect(server.getElsewhereHits(), ctx).toBe(0);
+      for (let i = 0; i < target.hints.length; i += 1) {
+        const post = server.posts[i]!;
+        expect(post.localSessionPresent, ctx).toBe(false);
+        expect(post.hint, ctx).toBe(target.hints[i] ?? null);
+        expect(post.token, ctx).toBe(target.tokens[i]!);
+        expect(Boolean(post.clientId), ctx).toBe(true);
+      }
+      expect(trace, ctx).toContain(target.lockLine);
+      expect(res.stderr, ctx).toBe(allOk ? "" : target.warn);
+      expect(existsSync(keptPath), ctx).toBe(!allOk);
+      if (!allOk) {
+        expect(readFileSync(keptPath, "utf8"), ctx).toContain(target.refreshToken);
+      }
+      for (const secret of target.tokens) {
+        expect(res.stdout, ctx).not.toContain(secret);
+        expect(res.stderr, ctx).not.toContain(secret);
+        expect(trace, ctx).not.toContain(secret);
+      }
+      expect(events, ctx).toEqual(expectedEvents);
+    } finally {
+      server.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }
+
+  test(
+    "revocation accepts 2xx statuses including 204 and rejects non-2xx",
+    async () => {
+      for (const target of LOGOUT_TARGETS) {
+        for (const status of [204, 200, 400, 500]) {
+          await runLogoutCase({
+            target,
+            replies: () => target.hints.map(() => ({ status })),
+            traceName: `${target.label}-${status}.log`,
+            label: `${target.label}:${status}`,
+          });
+        }
+      }
+      const fxTarget = LOGOUT_TARGETS.find((t) => t.label === "fx_login")!;
+      for (const pair of [[200, 204], [204, 400]] as const) {
+        await runLogoutCase({
+          target: fxTarget,
+          replies: () => [{ status: pair[0] }, { status: pair[1] }],
+          traceName: `fx-mixed-${pair[0]}-${pair[1]}.log`,
+          label: `fx_login:${pair[0]}/${pair[1]}`,
+        });
+      }
+      const codex = LOGOUT_TARGETS.find((t) => t.label === "codex")!;
+      await runLogoutCase({
+        target: codex,
+        replies: (issuer) => [{ status: 307, location: `${issuer}/elsewhere` }],
+        traceName: "codex-307.log",
+        label: "codex:307",
+      });
+
+      const rawHome = createIsolatedTestHome();
+      const rawReal = realpathSync(rawHome);
+      const rawLogin = join(rawReal, codex.loginRel);
+      const rawKept = join(rawReal, codex.keptRel);
+      const rawTrace = join(rawReal, "codex-raw-204.log");
+      const rawServer = await startRawClose204Server(rawLogin);
+      try {
+        codex.seed(rawReal, "");
+        const res = await runFx(codex.argv, {
+          cwd: rawReal,
+          env: logoutEnv(rawReal, rawTrace, codex.envFor(rawServer.revokeUrl)),
+          timeoutMs: 15_000,
+        });
+        const trace = readTraceIfPresent(rawTrace);
+        const events = parseRevokeTraceEvents(trace);
+        const ctx =
+          `codex:raw204 trace=${rawTrace} events=${JSON.stringify(events)} ` +
+          `stderr=${JSON.stringify(res.stderr)}`;
+        expect(res.code, ctx).toBe(0);
+        expect(res.stdout, ctx).toBe(codex.stdout);
+        expect(res.stderr, ctx).toBe("");
+        expect(existsSync(rawKept), ctx).toBe(false);
+        expect(rawServer.getRequests(), ctx).toBe(1);
+        expect(rawServer.getLocalSessionPresent(), ctx).toBe(false);
+        expect(events, ctx).toEqual([{ status: 204, ok: true }]);
+        expect(trace, ctx).not.toContain(codex.refreshToken);
+      } finally {
+        await rawServer.stop();
+        cleanupIsolatedTestHome(rawHome);
+      }
+
+      const retryHome = createIsolatedTestHome();
+      const retryReal = realpathSync(retryHome);
+      const retryLogin = join(retryReal, codex.loginRel);
+      const retryKept = join(retryReal, codex.keptRel);
+      const t1 = join(retryReal, "codex-retry-1.log");
+      const t2 = join(retryReal, "codex-retry-2.log");
+      const retryServer = startRevokeServer(
+        (attempt) => ({ status: attempt === 0 ? 503 : 204 }),
+        retryLogin,
+      );
+      try {
+        codex.seed(retryReal, "");
+        const r1 = await runFx(codex.argv, {
+          cwd: retryReal,
+          env: logoutEnv(retryReal, t1, codex.envFor(retryServer.revokeUrl)),
+          timeoutMs: 15_000,
+        });
+        const e1 = parseRevokeTraceEvents(readTraceIfPresent(t1));
+        const c1 = `codex:retry1 events=${JSON.stringify(e1)} stderr=${JSON.stringify(r1.stderr)}`;
+        expect(r1.code, c1).toBe(0);
+        expect(r1.stdout, c1).toBe(codex.stdout);
+        expect(r1.stderr, c1).toBe(codex.warn);
+        expect(existsSync(retryKept), c1).toBe(true);
+        expect(e1, c1).toEqual([{ status: 503, ok: false }]);
+
+        const r2 = await runFx(codex.argv, {
+          cwd: retryReal,
+          env: logoutEnv(retryReal, t2, codex.envFor(retryServer.revokeUrl)),
+          timeoutMs: 15_000,
+        });
+        const e2 = parseRevokeTraceEvents(readTraceIfPresent(t2));
+        const c2 = `codex:retry2 events=${JSON.stringify(e2)} stderr=${JSON.stringify(r2.stderr)}`;
+        expect(r2.code, c2).toBe(0);
+        expect(r2.stdout, c2).toBe("No Codex login session found.\n");
+        expect(r2.stderr, c2).toBe("");
+        expect(existsSync(retryKept), c2).toBe(false);
+        expect(retryServer.posts.length, c2).toBe(2);
+        expect(e2, c2).toEqual([{ status: 204, ok: true }]);
+      } finally {
+        retryServer.stop();
+        cleanupIsolatedTestHome(retryHome);
+      }
+    },
+    60_000,
+  );
+
+  test(
+    "revocation fuzz status outcomes and trace invariants",
+    async () => {
+      const seed = parseRevokeFuzzSeed();
+      const rng = new SeededRng(seed);
+      const pinned = [204, 200, 201, 205, 299, 300, 301, 302, 304, 307, 400, 500, 599];
+      const bodies = ["", "{}", '{"error":"invalid_grant"}', "plain"];
+      const statuses = [...pinned];
+      while (statuses.length < 24) {
+        statuses.push(rng.chance(0.5) ? rng.int(200, 299) : rng.int(300, 599));
+      }
+      let non200TwoXx = 0;
+      let nonTwoXx = 0;
+      for (let i = 0; i < statuses.length; i += 1) {
+        const status = statuses[i]!;
+        const target = LOGOUT_TARGETS[i < 3 ? i : rng.int(0, 2)]!;
+        const body = bodies[rng.int(0, bodies.length - 1)]!;
+        if (status >= 200 && status <= 299) {
+          if (status !== 200) non200TwoXx += 1;
+        } else {
+          nonTwoXx += 1;
+        }
+        await runLogoutCase({
+          target,
+          replies: (issuer) =>
+            target.hints.map(() => ({
+              status,
+              body,
+              location: status >= 300 && status <= 399 ? `${issuer}/elsewhere` : undefined,
+            })),
+          traceName: `fuzz-${i}-${status}.log`,
+          label: `seed=0x${seed.toString(16)} trial=${i} target=${target.label} status=${status}`,
+        });
+      }
+      expect(non200TwoXx).toBeGreaterThan(0);
+      expect(nonTwoXx).toBeGreaterThan(0);
+    },
+    60_000,
   );
 });
 
