@@ -463,6 +463,21 @@ test "dash-operand mode keeps a dash-leading operand but still checks long flags
     var typo: Parser = .initDashOperands(docs, &.{"--jsno"});
     try std.testing.expectError(error.InvalidFlag, typo.next());
     try std.testing.expectEqualStrings("--jsno", typo.failure.?.unknown.flag);
+
+    var before_dd: Parser = .initDashOperands(docs, &.{ "-target", "-", "--json" });
+    try std.testing.expectEqualStrings("-target", (try before_dd.next()).?.positional);
+    try std.testing.expect(!before_dd.options_ended);
+    try std.testing.expectEqualStrings("-", (try before_dd.next()).?.positional);
+    try std.testing.expect(!before_dd.options_ended);
+    try std.testing.expectEqual(@as(usize, 1), (try before_dd.next()).?.option.index);
+
+    var after_dd: Parser = .initDashOperands(docs, &.{ "target", "--", "-", "--json" });
+    try std.testing.expectEqualStrings("target", (try after_dd.next()).?.positional);
+    try std.testing.expect(!after_dd.options_ended);
+    try std.testing.expectEqualStrings("-", (try after_dd.next()).?.positional);
+    try std.testing.expect(after_dd.options_ended);
+    try std.testing.expectEqualStrings("--json", (try after_dd.next()).?.positional);
+    try std.testing.expectEqual(@as(?Item, null), try after_dd.next());
 }
 
 test "bad flags fail with a message that names them" {

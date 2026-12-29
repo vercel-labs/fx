@@ -202,6 +202,10 @@ fn appendValue(
             if (std.mem.eql(u8, key, "tool_placement") and @import("tool_placement.zig").disabled(child.key_ptr.*)) continue;
             if (setting) |known| {
                 if (known.children().len > 0 and !known.hasChild(child.key_ptr.*)) continue;
+                if (known.hasSecretChild(child.key_ptr.*)) {
+                    // Secret experiment switches apply only as top-level profile booleans.
+                    if (origin != .global or child.value_ptr.* != .bool) continue;
+                }
             }
             const child_key = try std.mem.concat(alloc, u8, &.{ key, ".", child.key_ptr.* });
             defer alloc.free(child_key);
@@ -326,6 +330,70 @@ test "a workspace override never shows a key that only the top level sets" {
     try std.testing.expectEqualStrings("fast_talker.codex.model", all.items[0].key);
     try std.testing.expectEqualStrings("top/model", all.items[0].value.string);
     try std.testing.expectEqual(Origin.global, all.items[0].origin);
+}
+
+test "secret experiment entries require a top-level profile boolean" {
+    const alloc = std.testing.allocator;
+    var project = try parseForTest("{\"experimental\":{\"walkie_talkie\":true}}");
+    defer project.deinit();
+
+    // Workspace-only secret experiment is dropped while non-secret workspace switches stay.
+    {
+        var profile = try parseForTest(
+            \\{"workspaces":{"/w":{"experimental":{"walkie_talkie":true,"hooks":true}}}}
+        );
+        defer profile.deinit();
+        const files: Files = .{ .profile = profile.value, .project = project.value, .workspace_root = "/w" };
+        for ([_]Scope{ .all, .workspace }) |scope| {
+            var entries = try collect(alloc, files, scope);
+            defer entries.deinit(alloc);
+            try std.testing.expectEqual(@as(usize, 1), entries.items.len);
+            try std.testing.expectEqualStrings("experimental.hooks", entries.items[0].key);
+            try std.testing.expectEqual(Origin.workspace, entries.items[0].origin);
+        }
+    }
+
+    // Workspace override cannot shadow a top-level boolean secret experiment.
+    {
+        var profile = try parseForTest(
+            \\{"experimental":{"walkie_talkie":true},
+            \\ "workspaces":{"/w":{"experimental":{"walkie_talkie":false}}}}
+        );
+        defer profile.deinit();
+        var entries = try collect(alloc, .{ .profile = profile.value, .project = project.value, .workspace_root = "/w" }, .all);
+        defer entries.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), entries.items.len);
+        try std.testing.expectEqualStrings("experimental.walkie_talkie", entries.items[0].key);
+        try std.testing.expectEqual(Origin.global, entries.items[0].origin);
+        try std.testing.expect(entries.items[0].value == .bool and entries.items[0].value.bool);
+    }
+
+    // Top-level false stays visible as a global boolean.
+    {
+        var profile = try parseForTest("{\"experimental\":{\"walkie_talkie\":false}}");
+        defer profile.deinit();
+        var entries = try collect(alloc, .{ .profile = profile.value, .workspace_root = "/w" }, .all);
+        defer entries.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), entries.items.len);
+        try std.testing.expect(entries.items[0].value == .bool and !entries.items[0].value.bool);
+    }
+
+    // Non-boolean top-level values (including nested objects) are dropped.
+    for ([_][]const u8{
+        "{\"experimental\":{\"walkie_talkie\":\"true\"}}",
+        "{\"experimental\":{\"walkie_talkie\":1}}",
+        "{\"experimental\":{\"walkie_talkie\":null}}",
+        "{\"experimental\":{\"walkie_talkie\":[]}}",
+        "{\"experimental\":{\"walkie_talkie\":{\"nested\":true}}}",
+    }) |json| {
+        var profile = try parseForTest(json);
+        defer profile.deinit();
+        for ([_]Scope{ .all, .global }) |scope| {
+            var entries = try collect(alloc, .{ .profile = profile.value, .workspace_root = "/w" }, scope);
+            defer entries.deinit(alloc);
+            try std.testing.expectEqual(@as(usize, 0), entries.items.len);
+        }
+    }
 }
 
 test "lookup keeps the entry fx uses for each key under the name" {
