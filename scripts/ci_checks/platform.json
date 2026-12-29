@@ -1887,19 +1887,6 @@
       },
       "why": "Fuzz target intercom_spool_state covering src/core/intercom/spool.zig."
     },
-    "fuzz:intercom_watches": {
-      "covers": [
-        "src/core/intercom/spool.zig"
-      ],
-      "own": [
-        "tests/fuzz/corpus/intercom_watches/"
-      ],
-      "jobs": [],
-      "measure": {
-        "zig-test": "intercom_watches"
-      },
-      "why": "Fuzz target intercom_watches covering src/core/intercom/spool.zig."
-    },
     "fuzz:journal_crash_count": {
       "covers": [
         "src/core/agent/runtime/journal.zig"

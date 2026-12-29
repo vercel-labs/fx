@@ -725,7 +725,6 @@ const session_message_properties = [_]model_tool_schema.Property{
     .{ .name = "message", .json_type = .string, .description = "For send: UTF-8 message body, up to 65536 bytes." },
     .{ .name = "reply_to", .json_type = .string, .description = "For send: optional 1 to 128 byte correlation tag; carries no routing or authority." },
     .{ .name = "wake", .json_type = .boolean, .description = "For send: wake an idle target session (default true)." },
-    .{ .name = "notify_when_idle", .json_type = .boolean, .description = "For send: one-shot notice when a working target goes idle; ignored while held (default false)." },
     .{ .name = "message_id", .json_type = .string, .description = "Optional id (1 to 128 bytes of letters, digits, ., _, -). Defaults from the tool call on send; filters status to one message." },
 };
 

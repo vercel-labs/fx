@@ -37,9 +37,6 @@ pub const rate_refill_ms = core.rate_refill_ms;
 pub const debounce_quiet_ms = core.debounce_quiet_ms;
 pub const debounce_max_ms = core.debounce_max_ms;
 pub const max_drain_batch_bytes = core.max_drain_batch_bytes;
-pub const max_idle_watches = core.max_idle_watches;
-pub const idle_watch_ttl_ms = core.idle_watch_ttl_ms;
-pub const watch_probe_interval_ms = core.watch_probe_interval_ms;
 pub const PeerClass = core.PeerClass;
 pub const HoldReason = core.HoldReason;
 pub const PeerGrantSet = core.PeerGrantSet;
@@ -55,10 +52,6 @@ pub const SendPreflight = core.SendPreflight;
 pub const evalSendPreflight = core.evalSendPreflight;
 pub const ToolInfo = core.ToolInfo;
 pub const IdleDebounce = core.IdleDebounce;
-pub const WatchState = core.WatchState;
-pub const WatchEvent = core.WatchEvent;
-pub const IdleWatch = core.IdleWatch;
-pub const WatchSet = core.WatchSet;
 
 pub const Contact = contact.Contact;
 pub const State = contact.State;
@@ -108,9 +101,6 @@ pub const spoolEnqueue = spool.enqueue;
 pub const readAckForSender = spool.readAckForSender;
 pub const matchPendingBodyForSender = spool.matchPendingBodyForSender;
 pub const ackBodyHashMatches = spool.ackBodyHashMatches;
-pub const saveWatches = spool.saveWatches;
-pub const loadWatches = spool.loadWatches;
-pub const watcherAlive = spool.watcherAlive;
 
 test {
     _ = contact;

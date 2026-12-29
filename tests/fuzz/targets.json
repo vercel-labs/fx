@@ -1993,12 +1993,6 @@
       "iterations": 1000
     },
     {
-      "name": "intercom_watches",
-      "module": "fx",
-      "test": "an Intercom watches.json record parses safely on fuzzed bytes",
-      "iterations": 200000
-    },
-    {
       "name": "wildmatch_match",
       "module": "fx",
       "test": "wildmatch_match returns without crashing or hanging on fuzzed bytes",

@@ -69,25 +69,6 @@ pub const Host = struct {
         self_id: []const u8,
         out: []intercom.SentReceipt,
     ) usize,
-    /// Optional hook recording a verified outbound `notify_when_idle` watch so
-    /// the watcher can accept a subsequent `.closed` notice after the target
-    /// withdraws its live contact offer.
-    record_outbound_watch_fn: ?*const fn (
-        ctx: *anyopaque,
-        io: std.Io,
-        self_id: []const u8,
-        target_id: []const u8,
-        target_class: intercom.PeerClass,
-        target_started_ms: i64,
-        target_folder: []const u8,
-    ) void = null,
-    /// Optional rollback hook removing a recorded outbound watch if `spoolEnqueue` does not enqueue.
-    remove_outbound_watch_fn: ?*const fn (
-        ctx: *anyopaque,
-        io: std.Io,
-        self_id: []const u8,
-        target_id: []const u8,
-    ) void = null,
 
     fn info(self: Host, io: std.Io, out: *intercom.ToolInfo) bool {
         return self.info_fn(self.ctx, io, out);
@@ -123,25 +104,6 @@ pub const Host = struct {
 
     fn recentReceipts(self: Host, io: std.Io, out: []intercom.SentReceipt) usize {
         return self.recent_receipts_fn(self.ctx, io, self.self_id, out);
-    }
-
-    fn recordOutboundWatch(
-        self: Host,
-        io: std.Io,
-        target_id: []const u8,
-        target_class: intercom.PeerClass,
-        target_started_ms: i64,
-        target_folder: []const u8,
-    ) void {
-        if (self.record_outbound_watch_fn) |func| {
-            func(self.ctx, io, self.self_id, target_id, target_class, target_started_ms, target_folder);
-        }
-    }
-
-    fn removeOutboundWatch(self: Host, io: std.Io, target_id: []const u8) void {
-        if (self.remove_outbound_watch_fn) |func| {
-            func(self.ctx, io, self.self_id, target_id);
-        }
     }
 };
 
@@ -389,7 +351,6 @@ fn hashSendPayload(
     message: []const u8,
     reply_to: ?[]const u8,
     wake: bool,
-    notify_when_idle: bool,
 ) [32]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     hasher.update(payload_hash_domain);
@@ -397,7 +358,7 @@ fn hashSendPayload(
     updateLenPrefixed(&hasher, message);
     hasher.update(&.{@intFromBool(reply_to != null)});
     if (reply_to) |rt| updateLenPrefixed(&hasher, rt);
-    hasher.update(&.{ @intFromBool(wake), @intFromBool(notify_when_idle) });
+    hasher.update(&.{@intFromBool(wake)});
     var digest: [32]u8 = undefined;
     hasher.final(&digest);
     return digest;
@@ -793,7 +754,7 @@ fn callSend(
     const peer_state = @tagName(target.state);
     const blocked_label: ?[]const u8 = if (target.blocked) |b| @tagName(b) else null;
     const is_held = target.blocked == .hold;
-    const payload_hash = hashSendPayload(target.id, input.message, input.reply_to, input.wake, input.notify_when_idle);
+    const payload_hash = hashSendPayload(target.id, input.message, input.reply_to, input.wake);
 
     const hop: u8 = switch (handle.prepareSend(io, target.id, message_id, payload_hash, ctx.session_message_peer_turn)) {
         .unavailable => return unavailableResult(ctx.allocator),
@@ -824,19 +785,8 @@ fn callSend(
     const from_name = handle.self_id;
     const from_mode = intercom.SenderMode.parse(ctx.permission_mode.label()) orelse .ask;
     const now_ms: i64 = @max(io_mod.milliTimestamp(), 0);
-    const arm_idle_watch = input.notify_when_idle and !is_held and target.state == .working;
 
     if (isCloseLatched()) return unavailableResult(ctx.allocator);
-
-    var watch_recorded = false;
-    var keep_watch = false;
-    defer if (watch_recorded and !keep_watch) handle.removeOutboundWatch(io, target.id);
-    if (arm_idle_watch) {
-        if (intercom.PeerClass.classifyMode(target.mode)) |target_class| {
-            handle.recordOutboundWatch(io, target.id, target_class, target.started_ms, target.folder);
-            watch_recorded = true;
-        }
-    }
 
     const forwarded_intent: ?[]const u8 = if (comptime tool_dispatch.session_message_supported) blk: {
         if (hop != 0 or ctx.session_message_peer_turn or target_scope != .same_workspace_same_class) break :blk null;
@@ -858,7 +808,6 @@ fn callSend(
         .reply_to = input.reply_to,
         .host = info.host(),
         .body = input.message,
-        .notify_when_idle = arm_idle_watch,
         .user_intent = forwarded_intent,
         .from_started_ms = if (forwarded_intent != null) info.started_ms else null,
     };
@@ -880,7 +829,6 @@ fn callSend(
     const receipt_status: intercom.ReceiptStatus = if (is_held) .held else .queued;
     switch (enqueued) {
         .queued => {
-            keep_watch = true;
             if (input.wake) {
                 if (target.doorbell) |doorbell_path| {
                     const scope_path = io_mod.dirRealpathAlloc(scratch, scope_dir, ".") catch "";
@@ -903,7 +851,6 @@ fn callSend(
         .duplicate => {
             const ack: ResolvedAck = switch (try intercom.matchPendingBodyForSender(scratch, io, scope_dir, target.id, handle.self_id, spool_msg_id, .intercom, input.message)) {
                 .match => blk: {
-                    keep_watch = true;
                     const receipt = intercom.SentReceipt.init(message_id, spool_id_buf, target.id, payload_hash, receipt_status);
                     handle.recordSend(io, receipt, false);
                     break :blk try readReceiptStatus(scratch, io, scope_dir, handle.self_id, target.id, spool_msg_id, receipt_status, null);
@@ -1058,8 +1005,6 @@ const TestHarness = struct {
     started_ms: i64 = 0,
     guards: intercom.PeerGuardState = .{},
     receipts: intercom.SentReceiptCache = .{},
-    watch_records: usize = 0,
-    watch_removes: usize = 0,
 
     fn init() !TestHarness {
         var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -1094,8 +1039,6 @@ const TestHarness = struct {
             .record_send_fn = recordSendFn,
             .find_receipt_fn = findReceiptFn,
             .recent_receipts_fn = recentReceiptsFn,
-            .record_outbound_watch_fn = recordOutboundWatchFn,
-            .remove_outbound_watch_fn = removeOutboundWatchFn,
         };
     }
 
@@ -1178,16 +1121,6 @@ const TestHarness = struct {
         const self: *TestHarness = @ptrCast(@alignCast(raw));
         if (self.workspace.len == 0) return null;
         return try alloc.dupe(u8, self.workspace);
-    }
-
-    fn recordOutboundWatchFn(raw: *anyopaque, _: std.Io, _: []const u8, _: []const u8, _: intercom.PeerClass, _: i64, _: []const u8) void {
-        const self: *TestHarness = @ptrCast(@alignCast(raw));
-        self.watch_records += 1;
-    }
-
-    fn removeOutboundWatchFn(raw: *anyopaque, _: std.Io, _: []const u8, _: []const u8) void {
-        const self: *TestHarness = @ptrCast(@alignCast(raw));
-        self.watch_removes += 1;
     }
 
     fn openScopeFn(raw: *anyopaque, _: std.Io, _: []const u8) intercom.OpenScopeResult {
@@ -1325,8 +1258,8 @@ test "session_message send covers 7 statuses, dedup, idempotency_conflict, and s
     try std.testing.expect(r_conflict == .failure);
     try std.testing.expect(std.mem.find(u8, resultText(r_conflict), "\"reason\":\"idempotency_conflict\"") != null);
 
-    // 2. held (and notify_when_idle is never armed while held)
-    const r_held = try runCall(alloc, ctx, "{\"action\":\"send\",\"to\":\"peer-held\",\"message\":\"wait\",\"message_id\":\"req-held\",\"notify_when_idle\":true}");
+    // 2. held
+    const r_held = try runCall(alloc, ctx, "{\"action\":\"send\",\"to\":\"peer-held\",\"message\":\"wait\",\"message_id\":\"req-held\"}");
     defer r_held.deinit(alloc);
     try std.testing.expect(r_held == .success);
     try std.testing.expect(std.mem.find(u8, resultText(r_held), "\"status\":\"held\"") != null);
@@ -1334,10 +1267,6 @@ test "session_message send covers 7 statuses, dedup, idempotency_conflict, and s
     defer held_drain.close(io);
     var held_pending: [intercom.max_scan_entries]intercom.PendingEntry = undefined;
     try std.testing.expectEqual(@as(usize, 1), held_drain.listPending(io, &held_pending));
-    var held_arena: std.heap.ArenaAllocator = .init(alloc);
-    defer held_arena.deinit();
-    const held_msg = held_drain.readMessage(held_arena.allocator(), io, &held_pending[0]);
-    try std.testing.expect(!held_msg.ok.notify_when_idle);
 
     // 3. delivered, 4. denied, 7. failed (expired & rejected) via status + readAck
     const r_send_deny = try runCall(alloc, ctx, "{\"action\":\"send\",\"to\":\"peer-alpha\",\"message\":\"d\",\"message_id\":\"req-deny\"}");
@@ -1780,7 +1709,7 @@ test "inspectTarget classifies same_workspace_same_class, cross_workspace, cross
     try std.testing.expectEqual(tool_dispatch.SessionMessageTargetScope.unknown, r_bad_mode.scope);
 }
 
-test "session_message send enforces TOCTOU pin, rejects cli target, and rolls back outbound watch on queue_full" {
+test "session_message send enforces TOCTOU pin, rejects cli target, and reports queue_full" {
     if (comptime !tool_dispatch.session_message_supported or !intercom.supported) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
@@ -1862,11 +1791,9 @@ test "session_message send enforces TOCTOU pin, rejects cli target, and rolls ba
         .started_ms = 500,
         .host = h.host,
     });
-    const r_ok = try runCall(alloc, ctx, "{\"action\":\"send\",\"to\":\"peer-pin\",\"message\":\"hi\",\"message_id\":\"p4\",\"notify_when_idle\":true}");
+    const r_ok = try runCall(alloc, ctx, "{\"action\":\"send\",\"to\":\"peer-pin\",\"message\":\"hi\",\"message_id\":\"p4\"}");
     defer r_ok.deinit(alloc);
     try std.testing.expect(r_ok == .success);
-    try std.testing.expectEqual(@as(usize, 1), h.watch_records);
-    try std.testing.expectEqual(@as(usize, 0), h.watch_removes);
 
     for (1..intercom.max_sender_pending) |i| {
         var mid_buf: [intercom.msg_id_bytes]u8 = undefined;
@@ -1884,12 +1811,10 @@ test "session_message send enforces TOCTOU pin, rejects cli target, and rolls ba
             .body = "fill",
         }, 1_000 + @as(i64, @intCast(i))));
     }
-    const r_full = try runCall(alloc, ctx, "{\"action\":\"send\",\"to\":\"peer-pin\",\"message\":\"hi\",\"message_id\":\"p5\",\"notify_when_idle\":true}");
+    const r_full = try runCall(alloc, ctx, "{\"action\":\"send\",\"to\":\"peer-pin\",\"message\":\"hi\",\"message_id\":\"p5\"}");
     defer r_full.deinit(alloc);
     try std.testing.expect(r_full == .failure);
     try std.testing.expect(std.mem.find(u8, resultText(r_full), "\"reason\":\"queue_full\"") != null);
-    try std.testing.expectEqual(@as(usize, 2), h.watch_records);
-    try std.testing.expectEqual(@as(usize, 1), h.watch_removes);
 }
 
 test "session_message send emits user_intent only for same-workspace auto hop-0 and retries without it on MessageTooLarge" {

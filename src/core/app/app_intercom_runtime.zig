@@ -169,7 +169,7 @@ pub const State = struct {
     /// `workspace`, `started_ms`,
     /// `OfferSlot.active`, `OfferSlot.retry_id_*`, `OfferSlot.muted`,
     /// `OfferSlot.has_pending_mail`, `OfferSlot.guards`, `OfferSlot.receipts`,
-    /// `OfferSlot.outbound_watches`, `OfferSlot.pending_in_flight`). Never held
+    /// `OfferSlot.pending_in_flight`). Never held
     /// across `App` callbacks, `WorkerRuntime` locks, or directory scans.
     guard_mutex: std.Io.Mutex = .init,
     /// Allocator recorded by the owning `App` so lazy slot state allocated from
@@ -579,158 +579,6 @@ const PendingInFlightSet = struct {
     }
 };
 
-/// Parallel bounded map storing the highest inbound hop observed when each
-/// `notify_when_idle` watcher armed its watch (keyed by truncated SHA-256).
-const WatchHopSet = struct {
-    const Entry = struct {
-        key: [16]u8,
-        hop: u8,
-    };
-
-    entries: [intercom.max_idle_watches]Entry = undefined,
-    len: u8 = 0,
-
-    fn hashId(id: []const u8) [16]u8 {
-        var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(id, &digest, .{});
-        return digest[0..16].*;
-    }
-
-    fn count(self: *const WatchHopSet) usize {
-        return @min(@as(usize, self.len), intercom.max_idle_watches);
-    }
-
-    fn record(self: *WatchHopSet, watcher_id: []const u8, hop: u8) void {
-        const key = hashId(watcher_id);
-        const n = self.count();
-        for (self.entries[0..n]) |*entry| {
-            if (std.mem.eql(u8, &entry.key, &key)) {
-                entry.hop = @max(entry.hop, hop);
-                return;
-            }
-        }
-        if (n >= intercom.max_idle_watches) return;
-        self.entries[n] = .{ .key = key, .hop = hop };
-        self.len = @intCast(n + 1);
-    }
-
-    fn hopFor(self: *const WatchHopSet, watcher_id: []const u8) u8 {
-        const key = hashId(watcher_id);
-        for (self.entries[0..self.count()]) |*entry| {
-            if (std.mem.eql(u8, &entry.key, &key)) return entry.hop;
-        }
-        return 0;
-    }
-
-    fn retainMatching(self: *WatchHopSet, live: []const intercom.IdleWatch) void {
-        const n = self.count();
-        var write: usize = 0;
-        for (0..n) |read| {
-            var keep = false;
-            for (live) |*w| {
-                const key = hashId(w.watcherId());
-                if (std.mem.eql(u8, &self.entries[read].key, &key)) {
-                    keep = true;
-                    break;
-                }
-            }
-            if (!keep) continue;
-            if (write != read) self.entries[write] = self.entries[read];
-            write += 1;
-        }
-        self.len = @intCast(write);
-    }
-};
-
-const OutboundWatch = struct {
-    target_id_buf: [intercom.max_id_bytes]u8 = undefined,
-    target_id_len: u8 = 0,
-    class: intercom.PeerClass = .prompting,
-    started_ms: i64 = 0,
-    folder_hash: [32]u8 = @splat(0),
-    expires_ms: i64 = 0,
-
-    fn targetId(self: *const OutboundWatch) []const u8 {
-        return self.target_id_buf[0..@min(@as(usize, self.target_id_len), intercom.max_id_bytes)];
-    }
-};
-
-/// Bounded per-slot set of outbound `notify_when_idle` watches armed by this
-/// session so a subsequent watch notice (e.g. `.closed`) can still verify the
-/// target's class, launch time, and folder after the target withdraws its offer.
-/// Guarded by `State.guard_mutex`.
-const OutboundWatchSet = struct {
-    entries: [intercom.max_idle_watches]OutboundWatch = undefined,
-    len: u8 = 0,
-
-    fn count(self: *const OutboundWatchSet) usize {
-        return @min(@as(usize, self.len), intercom.max_idle_watches);
-    }
-
-    fn pruneExpired(self: *OutboundWatchSet, now_ms: i64) void {
-        const n = self.count();
-        var write: usize = 0;
-        for (0..n) |read| {
-            if (now_ms >= self.entries[read].expires_ms) continue;
-            if (write != read) self.entries[write] = self.entries[read];
-            write += 1;
-        }
-        self.len = @intCast(write);
-    }
-
-    fn record(
-        self: *OutboundWatchSet,
-        target_id: []const u8,
-        class: intercom.PeerClass,
-        started_ms: i64,
-        folder_hash: [32]u8,
-        now_ms: i64,
-    ) void {
-        if (target_id.len == 0 or target_id.len > intercom.max_id_bytes or started_ms < 0) return;
-        self.pruneExpired(now_ms);
-        const expires_ms = now_ms +| intercom.idle_watch_ttl_ms;
-        const n = self.count();
-        for (self.entries[0..n]) |*entry| {
-            if (std.mem.eql(u8, entry.targetId(), target_id)) {
-                entry.class = class;
-                entry.started_ms = started_ms;
-                entry.folder_hash = folder_hash;
-                entry.expires_ms = expires_ms;
-                return;
-            }
-        }
-        if (n >= intercom.max_idle_watches) return;
-        var item: OutboundWatch = .{
-            .target_id_len = @intCast(target_id.len),
-            .class = class,
-            .started_ms = started_ms,
-            .folder_hash = folder_hash,
-            .expires_ms = expires_ms,
-        };
-        @memcpy(item.target_id_buf[0..target_id.len], target_id);
-        self.entries[n] = item;
-        self.len = @intCast(n + 1);
-    }
-
-    fn find(self: *const OutboundWatchSet, target_id: []const u8, now_ms: i64) ?OutboundWatch {
-        for (self.entries[0..self.count()]) |*entry| {
-            if (now_ms >= entry.expires_ms) continue;
-            if (std.mem.eql(u8, entry.targetId(), target_id)) return entry.*;
-        }
-        return null;
-    }
-
-    fn remove(self: *OutboundWatchSet, target_id: []const u8) void {
-        const n = self.count();
-        for (0..n) |i| {
-            if (!std.mem.eql(u8, self.entries[i].targetId(), target_id)) continue;
-            if (i + 1 < n) self.entries[i] = self.entries[n - 1];
-            self.len = @intCast(n - 1);
-            return;
-        }
-    }
-};
-
 const OfferSlot = struct {
     active: bool = false,
     offer: intercom.Offer = undefined,
@@ -765,18 +613,10 @@ const OfferSlot = struct {
     drain_retry_needed: bool = false,
     /// One-shot follow-up sweep armed after any `new/` stamp change or drain
     /// so writes sharing a coarse mtime tick are never stranded; kept separate
-    /// from `drain_retry_needed` so an idle empty inbox does not block watches.
+    /// from `drain_retry_needed` so an idle empty inbox does not trigger retries.
     inbox_recheck_needed: bool = false,
     debounce: intercom.IdleDebounce = .{},
-    /// Lazily allocated on the first armed or reloaded `notify_when_idle` watch;
-    /// freed by `resetSlot` or when emptied.
-    watches: ?*intercom.WatchSet = null,
-    watch_hops: ?*WatchHopSet = null,
-    watches_loaded: bool = false,
-    watches_next_probe_ms: i64 = 0,
     last_mode: intercom.SenderMode = .ask,
-    /// Lazily allocated set of verified outbound `notify_when_idle` watches.
-    outbound_watches: ?*OutboundWatchSet = null,
     /// Lazily allocated on the first held cross-class or untrusted-folder
     /// message; freed by `resetSlot` or when emptied. Held messages stay on
     /// disk in `new/` until explicitly allowed or denied.
@@ -890,17 +730,12 @@ pub fn Runtime(comptime App: type) type {
                 for (slots) |*slot| {
                     if (!slot.active) {
                         if (slot.retry_id_len > 0 and findChat(chats, slot.retry_id_buf[0..slot.retry_id_len]) == null) {
-                            if (slot.watches != null and !isCloseLatched()) {
-                                const retry_id = slot.retry_id_buf[0..slot.retry_id_len];
-                                fireWatches(app.alloc, state, slot, io, dir, retry_id, slot.last_mode, .closed, now);
-                            }
                             lockAndResetSlot(state, io, app.alloc, slot);
                         }
                         continue;
                     }
                     if (findChat(chats, slot.offer.chatId()) != null) continue;
                     debug_trace.logf("intercom", "event=withdrawn session={s}", .{slot.offer.chatId()});
-                    if (!isCloseLatched()) fireClosedWatches(app.alloc, state, slot, io, dir, now);
                     if (detachOfferAndResetSlot(state, io, app.alloc, slot)) |detached| {
                         var offer = detached;
                         offer.withdraw(io, dir);
@@ -999,7 +834,6 @@ pub fn Runtime(comptime App: type) type {
                     slot.last_mode = intercom.SenderMode.parse(chat.mode) orelse .ask;
                     pollAndDrainSlot(app, slot, chat, dir, awake_now, now, force_all or created);
                     syncPresentedHold(app, slot, chat, dir);
-                    syncWatches(app, slot, chat, dir, awake_now, now);
                     syncWaitingNotice(app, slot, chat, dir, now);
                 }
             } else {
@@ -1246,11 +1080,6 @@ pub fn Runtime(comptime App: type) type {
             for (slots) |*slot| {
                 if (!slot.active) {
                     if (slot.matchesRetryId(session_id)) {
-                        if (dirs_opt) |dirs| {
-                            if (slot.watches != null and !isCloseLatched()) {
-                                fireWatches(app.alloc, state, slot, io, dirs.scope, session_id, slot.last_mode, .closed, io_mod.milliTimestamp());
-                            }
-                        }
                         lockAndResetSlot(state, io, app.alloc, slot);
                     }
                     continue;
@@ -1258,9 +1087,6 @@ pub fn Runtime(comptime App: type) type {
                 if (!std.mem.eql(u8, slot.offer.chatId(), session_id)) continue;
                 debug_trace.logf("intercom", "event=withdrawn session={s} by=switch", .{slot.offer.chatId()});
                 if (dirs_opt) |dirs| {
-                    if (slot.watches != null and !isCloseLatched()) {
-                        fireClosedWatches(app.alloc, state, slot, io, dirs.scope, io_mod.milliTimestamp());
-                    }
                     if (detachOfferAndResetSlot(state, io, app.alloc, slot)) |detached| {
                         var offer = detached;
                         offer.withdraw(io, dirs.scope);
@@ -1305,16 +1131,8 @@ pub fn Runtime(comptime App: type) type {
                 for (slots) |*slot| {
                     if (slot.active) {
                         if (dirs_opt) |dirs| {
-                            if (slot.watches != null and !isCloseLatched()) {
-                                fireClosedWatches(slot_alloc, state, slot, io, dirs.scope, io_mod.milliTimestamp());
-                            }
                             debug_trace.logf("intercom", "event=withdrawn session={s} by=exit", .{slot.offer.chatId()});
                             slot.offer.withdraw(io, dirs.scope);
-                        }
-                    } else if (slot.watches != null and slot.retry_id_len > 0 and !isCloseLatched()) {
-                        if (dirs_opt) |dirs| {
-                            const retry_id = slot.retry_id_buf[0..slot.retry_id_len];
-                            fireWatches(slot_alloc, state, slot, io, dirs.scope, retry_id, slot.last_mode, .closed, io_mod.milliTimestamp());
                         }
                     }
                     resetSlot(slot_alloc, slot);
@@ -1387,10 +1205,9 @@ pub fn Runtime(comptime App: type) type {
 
             const io = io_mod.getIo();
             const worker_peer = agent.worker.hasPeerActivity();
-            const has_watches = slot.watches != null and !slot.watches.?.isEmpty();
             const has_holds = slot.holds != null and !slot.holds.?.isEmpty();
             state.guard_mutex.lockUncancelable(io);
-            const active_or_sent = worker_peer or has_watches or has_holds or
+            const active_or_sent = worker_peer or has_holds or
                 slotIsMutedLocked(slot) or
                 slotHasPendingInFlightLocked(slot) or
                 (slot.guards != null and slot.guards.?.sent_peer_mail);
@@ -1409,7 +1226,6 @@ pub fn Runtime(comptime App: type) type {
             const was_muted = slotIsMutedLocked(slot);
             slot.muted = true;
             if (guards) |g| g.muted = true;
-            clearSlotOutboundWatchesLocked(slot_alloc, slot);
             const live_dirs = state.dirs;
             state.guard_mutex.unlock(io);
             slot.debounce.clear();
@@ -1421,7 +1237,6 @@ pub fn Runtime(comptime App: type) type {
                 .{ .dropped = agent.worker.dropPeerMessages(std.heap.c_allocator) };
             const dropped = drop_res.dropped;
             const captured_len = @min(drop_res.ids_len, dropped_ids.len);
-            clearSlotWatches(slot_alloc, slot, io, if (live_dirs) |d| d.scope else null, id);
             if (captured_len > 0) {
                 rejectPendingInFlight(app, id, dropped_ids[0..captured_len], .peer_muted);
             }
@@ -1886,7 +1701,7 @@ pub fn Runtime(comptime App: type) type {
                     if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
                     return;
                 }
-                switch (deliverPeerMessage(app, arena.allocator(), io, dirs.scope, &drain, slot, g, id, agent, &presented.item.entry, id16, msg, null, presented.item.senderTitle(), awake_now, now)) {
+                switch (deliverPeerMessage(app, arena.allocator(), io, &drain, slot, g, id, agent, &presented.item.entry, id16, msg, null, presented.item.senderTitle(), awake_now, now)) {
                     .delivered => {
                         const is_cli = presented.item.is_cli or std.mem.eql(u8, msg.from_id, "cli");
                         if (decision == .always and !is_cli) {
@@ -2265,8 +2080,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Earliest `awake_now`-based deadline (ms) across active idle-debounce
-        /// timers and non-empty watch-probe schedules, or `null` when neither is
-        /// active (`+0 Hz` idle).
+        /// timers, or `null` when none is active (`+0 Hz` idle).
         pub fn nextWakeMs(app: *const App) ?i64 {
             const state = &app.intercom;
             if (!state.enabled) return null;
@@ -2276,12 +2090,6 @@ pub fn Runtime(comptime App: type) type {
                 if (!slot.active) continue;
                 if (slot.debounce.deadlineMs()) |d| {
                     earliest = if (earliest) |cur| @min(cur, d) else d;
-                }
-                if (slot.watches) |w| {
-                    if (!w.isEmpty()) {
-                        const d = slot.watches_next_probe_ms;
-                        earliest = if (earliest) |cur| @min(cur, d) else d;
-                    }
                 }
             }
             if (earliest != null and isCloseLatched()) return null;
@@ -2369,53 +2177,6 @@ pub fn Runtime(comptime App: type) type {
             return false;
         }
 
-        fn isChatMonitoring(app: *const App, agent: *AppAgent) bool {
-            if (comptime !agents.hasAgentField(App, "monitors")) return false;
-            if (comptime @FieldType(AppAgent, "monitors") == void) return false;
-            if (comptime @hasField(App, "monitor_enabled")) {
-                if (!app.monitor_enabled) return false;
-            }
-            return agent.monitors.activity().count > 0;
-        }
-
-        fn hasHandoffMail(app: *App, agent: *AppAgent) bool {
-            if (comptime @hasField(App, "child_handoffs") and @hasField(App, "permission_state")) {
-                return AgentsRuntime.handoffMailWaiting(app, agent);
-            }
-            if (comptime @hasDecl(App, "handoffMailWaiting")) {
-                return app.handoffMailWaiting(agent);
-            }
-            return false;
-        }
-
-        fn isCompacting(agent: *AppAgent) bool {
-            if (comptime agents.hasAgentField(App, "submission")) {
-                if (comptime @hasField(@FieldType(AppAgent, "submission"), "compaction_pending")) {
-                    if (agent.submission.compaction_pending) return true;
-                }
-            }
-            if (comptime @hasDecl(@TypeOf(agent.worker), "contextCompactionStatus")) {
-                if (agent.worker.contextCompactionStatus() != .idle) return true;
-            }
-            return false;
-        }
-
-        fn evaluateWatchState(app: *App, slot: *const OfferSlot, agent: *AppAgent) ?intercom.WatchState {
-            if (hasActivePermissionOrQuestion(app, agent)) return .blocked;
-            if (comptime agents.hasAgentField(App, "wait_card_prompt")) {
-                if (agent.wait_card_prompt.isActive()) return null;
-            }
-            if (comptime agents.hasAgentField(App, "submission")) {
-                if (agent.submission.pending != null) return null;
-            }
-            if (turnInFlight(agent)) return null;
-            if (isChatMonitoring(app, agent)) return null;
-            if (hasHandoffMail(app, agent)) return null;
-            if (isCompacting(agent)) return null;
-            if (slot.debounce.active() or slot.drain_retry_needed) return null;
-            return .idle;
-        }
-
         fn pollAndDrainSlot(app: *App, slot: *OfferSlot, chat: Chat, scope_dir: std.Io.Dir, awake_now: i64, now: i64, force_scan: bool) void {
             if (!slot.active or isCloseLatched()) return;
             const io = io_mod.getIo();
@@ -2472,55 +2233,6 @@ pub fn Runtime(comptime App: type) type {
                 slot.debounce.clear();
                 drainSlot(app, slot, chat, scope_dir, awake_now, now);
             }
-        }
-
-        fn syncWatches(app: *App, slot: *OfferSlot, chat: Chat, scope_dir: std.Io.Dir, awake_now: i64, now: i64) void {
-            if (!slot.active or isCloseLatched()) return;
-            const io = io_mod.getIo();
-            const state = &app.intercom;
-            if (slotIsMuted(state, io, slot)) {
-                clearSlotWatches(app.alloc, slot, io, scope_dir, chat.id);
-                return;
-            }
-            loadWatchesIfNeeded(app.alloc, slot, io, scope_dir, chat.id, awake_now, now);
-            const watches = slot.watches orelse return;
-            if (watches.isEmpty()) {
-                releaseWatchesIfEmpty(app.alloc, slot);
-                return;
-            }
-            if (awake_now >= slot.watches_next_probe_ms) {
-                slot.watches_next_probe_ms = awake_now +| intercom.watch_probe_interval_ms;
-                var changed = watches.pruneExpired(now);
-                if (!watches.isEmpty()) {
-                    var snapshot: [intercom.max_idle_watches]intercom.IdleWatch = undefined;
-                    const n = watches.count();
-                    @memcpy(snapshot[0..n], watches.slice());
-                    for (snapshot[0..n]) |*entry| {
-                        if (!intercom.watcherAlive(io, scope_dir, entry.watcherId())) {
-                            if (watches.remove(entry.watcherId())) changed = true;
-                        }
-                    }
-                }
-                if (changed) {
-                    if (slot.watch_hops) |wh| wh.retainMatching(watches.slice());
-                    persistWatches(watches.slice(), io, scope_dir, chat.id);
-                }
-                if (watches.isEmpty()) {
-                    releaseWatchesIfEmpty(app.alloc, slot);
-                    return;
-                }
-            }
-            const watch_state = evaluateWatchState(app, slot, chat.agent) orelse return;
-            if (watches.pruneExpired(now)) {
-                if (slot.watch_hops) |wh| wh.retainMatching(watches.slice());
-                persistWatches(watches.slice(), io, scope_dir, chat.id);
-                if (watches.isEmpty()) {
-                    releaseWatchesIfEmpty(app.alloc, slot);
-                    return;
-                }
-            }
-            const from_mode = intercom.SenderMode.parse(chat.mode) orelse slot.last_mode;
-            fireWatches(app.alloc, state, slot, io, scope_dir, chat.id, from_mode, watch_state, now);
         }
 
         fn syncWaitingNotice(app: *App, slot: *OfferSlot, chat: Chat, scope_dir: std.Io.Dir, now: i64) void {
@@ -2779,24 +2491,8 @@ pub fn Runtime(comptime App: type) type {
                 var sender_info: SenderTrust = .{};
                 var effective_sender_class: ?intercom.PeerClass = null;
                 var hold_reason: ?intercom.HoldReason = null;
-                var used_watch_fallback = false;
                 if (valid_envelope) {
                     sender_info = resolveSenderTrust(app.alloc, io, scope_dir, chat.id, host, msg, app.workspace_root);
-                    // A watched peer withdraws its contact offer right after emitting
-                    // `.closed` (or before idle debounce drains `.idle`/`.blocked`).
-                    // Verify matching watch-state notices against the recorded outbound watch.
-                    if (!is_cli and sender_info.class == null and msg.source == .intercom and msg.reply_to == null and !msg.notify_when_idle and isWatchStateBody(msg.body)) {
-                        if (lookupOutboundWatch(state, io, slot, msg.from_id, now)) |watched| {
-                            var ws_hash: [32]u8 = undefined;
-                            std.crypto.hash.sha2.Sha256.hash(app.workspace_root, &ws_hash, .{});
-                            sender_info = .{
-                                .class = watched.class,
-                                .started_ms = watched.started_ms,
-                                .cross_folder = !std.mem.eql(u8, &watched.folder_hash, &ws_hash),
-                            };
-                            used_watch_fallback = true;
-                        }
-                    }
                     const claimed_class = intercom.PeerClass.classifyMode(msg.from_mode.label());
                     effective_sender_class = if (is_cli)
                         .prompting
@@ -2873,7 +2569,6 @@ pub fn Runtime(comptime App: type) type {
                     std.mem.eql(u8, chat.mode, "auto") and
                     msg.hop == 0 and
                     hold_reason == null and
-                    !used_watch_fallback and
                     recipient_class == .prompting and
                     sender_info.class == .prompting and
                     effective_sender_class == .prompting and
@@ -2903,7 +2598,7 @@ pub fn Runtime(comptime App: type) type {
                     continue;
                 }
 
-                switch (deliverPeerMessage(app, a, io, scope_dir, &drain, slot, guards, chat.id, chat.agent, entry, id16, msg, forwarded_intent, sender_info.title(), awake_now, now)) {
+                switch (deliverPeerMessage(app, a, io, &drain, slot, guards, chat.id, chat.agent, entry, id16, msg, forwarded_intent, sender_info.title(), awake_now, now)) {
                     .delivered => {
                         delivered_count += 1;
                         delivered_bytes +|= msg.body.len;
@@ -2933,7 +2628,6 @@ pub fn Runtime(comptime App: type) type {
             app: *App,
             a: Allocator,
             io: std.Io,
-            scope_dir: std.Io.Dir,
             drain: *const intercom.DrainSession,
             slot: *OfferSlot,
             guards: *intercom.PeerGuardState,
@@ -3054,9 +2748,7 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
             }
-            if (!is_cli and msg.source == .intercom and isWatchStateBody(msg.body)) {
-                if (slot.outbound_watches) |ow| ow.remove(msg.from_id);
-            } else if (!is_cli and msg.source == .intercom and !isWaitingNoticeBody(msg.body) and msg.from_id.len > 0 and msg.from_id.len <= slot.last_peer_sender_buf.len) {
+            if (!is_cli and msg.source == .intercom and !isWaitingNoticeBody(msg.body) and msg.from_id.len > 0 and msg.from_id.len <= slot.last_peer_sender_buf.len) {
                 @memcpy(slot.last_peer_sender_buf[0..msg.from_id.len], msg.from_id);
                 slot.last_peer_sender_len = @intCast(msg.from_id.len);
                 slot.last_peer_sender_hop = msg.hop;
@@ -3064,17 +2756,6 @@ pub fn Runtime(comptime App: type) type {
             }
             state.guard_mutex.unlock(io);
 
-            if (msg.notify_when_idle and msg.source == .intercom and blockedState(agent) != .hold and !slotIsMuted(state, io, slot)) {
-                loadWatchesIfNeeded(app.alloc, slot, io, scope_dir, chat_id, awake_now, now);
-                if (ensureWatches(app.alloc, slot, awake_now)) |watches| {
-                    if (watches.arm(msg.from_id, now)) {
-                        if (ensureWatchHops(app.alloc, slot)) |wh| wh.record(msg.from_id, msg.hop);
-                        persistWatches(watches.slice(), io, scope_dir, chat_id);
-                    } else {
-                        releaseWatchesIfEmpty(app.alloc, slot);
-                    }
-                }
-            }
             debug_trace.logf("intercom", "event=delivered_queued session={s} bytes={d} hop={d}", .{ chat_id, msg.body.len, msg.hop });
             return .delivered;
         }
@@ -3296,9 +2977,6 @@ fn freeSlotOwned(alloc: Allocator, slot: *OfferSlot) void {
     if (slot.guards) |g| alloc.destroy(g);
     if (slot.receipts) |r| alloc.destroy(r);
     if (slot.pending_in_flight) |p| alloc.destroy(p);
-    if (slot.watches) |w| alloc.destroy(w);
-    if (slot.watch_hops) |wh| alloc.destroy(wh);
-    if (slot.outbound_watches) |ow| alloc.destroy(ow);
     if (slot.holds) |h| alloc.destroy(h);
     if (slot.grants) |g| alloc.destroy(g);
 }
@@ -3473,51 +3151,6 @@ fn ensurePendingInFlight(alloc: Allocator, slot: *OfferSlot) ?*PendingInFlightSe
     p.* = .{};
     slot.pending_in_flight = p;
     return p;
-}
-
-fn ensureWatchHops(alloc: Allocator, slot: *OfferSlot) ?*WatchHopSet {
-    if (slot.watch_hops) |wh| return wh;
-    const wh = alloc.create(WatchHopSet) catch return null;
-    wh.* = .{};
-    slot.watch_hops = wh;
-    return wh;
-}
-
-fn ensureOutboundWatches(alloc: Allocator, slot: *OfferSlot) ?*OutboundWatchSet {
-    if (slot.outbound_watches) |ow| return ow;
-    const ow = alloc.create(OutboundWatchSet) catch return null;
-    ow.* = .{};
-    slot.outbound_watches = ow;
-    return ow;
-}
-
-fn clearSlotOutboundWatchesLocked(alloc: Allocator, slot: *OfferSlot) void {
-    const ow = slot.outbound_watches orelse return;
-    alloc.destroy(ow);
-    slot.outbound_watches = null;
-}
-
-fn lookupOutboundWatch(state: *State, io: std.Io, slot: *const OfferSlot, target_id: []const u8, now_ms: i64) ?OutboundWatch {
-    state.guard_mutex.lockUncancelable(io);
-    defer state.guard_mutex.unlock(io);
-    const ow = slot.outbound_watches orelse return null;
-    return ow.find(target_id, now_ms);
-}
-
-fn clearSlotWatches(alloc: Allocator, slot: *OfferSlot, io: std.Io, scope_dir: ?std.Io.Dir, session_id: []const u8) void {
-    const needs_unlink = slot.watches != null or !slot.watches_loaded;
-    if (slot.watches) |w| {
-        alloc.destroy(w);
-        slot.watches = null;
-    }
-    if (slot.watch_hops) |wh| {
-        alloc.destroy(wh);
-        slot.watch_hops = null;
-    }
-    slot.watches_loaded = true;
-    if (needs_unlink and !isCloseLatched()) {
-        if (scope_dir) |dir| persistWatches(&.{}, io, dir, session_id);
-    }
 }
 
 fn maybePruneStaleContacts(
@@ -3757,73 +3390,12 @@ fn ensureReceipts(alloc: Allocator, slot: *OfferSlot) ?*intercom.SentReceiptCach
     return r;
 }
 
-fn ensureWatches(alloc: Allocator, slot: *OfferSlot, awake_now: i64) ?*intercom.WatchSet {
-    if (slot.watches) |w| return w;
-    const w = alloc.create(intercom.WatchSet) catch return null;
-    w.* = .{};
-    slot.watches = w;
-    slot.watches_next_probe_ms = awake_now +| intercom.watch_probe_interval_ms;
-    return w;
-}
-
-fn releaseWatchesIfEmpty(alloc: Allocator, slot: *OfferSlot) void {
-    const w = slot.watches orelse return;
-    if (!w.isEmpty()) return;
-    alloc.destroy(w);
-    slot.watches = null;
-    if (slot.watch_hops) |wh| {
-        alloc.destroy(wh);
-        slot.watch_hops = null;
-    }
-}
-
-fn loadWatchesIfNeeded(
-    alloc: Allocator,
-    slot: *OfferSlot,
-    io: std.Io,
-    scope_dir: std.Io.Dir,
-    session_id: []const u8,
-    awake_now: i64,
-    now: i64,
-) void {
-    if (slot.watches_loaded) return;
-    slot.watches_loaded = true;
-    var loaded_buf: [intercom.max_idle_watches]intercom.IdleWatch = undefined;
-    const count = intercom.loadWatches(io, scope_dir, session_id, &loaded_buf, now);
-    if (count == 0) return;
-    const watches = alloc.create(intercom.WatchSet) catch return;
-    watches.* = .{};
-    for (loaded_buf[0..count]) |entry| watches.insertLoaded(entry);
-    slot.watches = watches;
-    slot.watches_next_probe_ms = awake_now;
-}
-
-fn persistWatches(watches: []const intercom.IdleWatch, io: std.Io, scope_dir: std.Io.Dir, session_id: []const u8) void {
-    intercom.saveWatches(io, scope_dir, session_id, watches) catch |err| {
-        debug_trace.logf("intercom", "event=watch_save_failed session={s} err={t}", .{ session_id, err });
-    };
-}
-
-fn watchStateBody(state: intercom.WatchState) []const u8 {
-    return switch (state) {
-        .blocked => "Session is now blocked.",
-        .idle => "Session is now idle.",
-        .closed => "Session is now closed.",
-    };
-}
-
 const waiting_question_body = "Session is waiting for your answer.";
 const waiting_permission_body = "Session is waiting for your approval.";
 
 fn isWaitingNoticeBody(body: []const u8) bool {
     return std.mem.eql(u8, body, waiting_question_body) or
         std.mem.eql(u8, body, waiting_permission_body);
-}
-
-fn isWatchStateBody(body: []const u8) bool {
-    return std.mem.eql(u8, body, watchStateBody(.closed)) or
-        std.mem.eql(u8, body, watchStateBody(.idle)) or
-        std.mem.eql(u8, body, watchStateBody(.blocked));
 }
 
 fn sendWaitingNotice(
@@ -3873,7 +3445,6 @@ fn sendWaitingNotice(
         .hop = out_hop,
         .host = host,
         .body = body,
-        .notify_when_idle = false,
     }, sent_ms) catch |err| {
         debug_trace.logf("intercom", "event=waiting_notice_enqueue_failed session={s} err={t}", .{ session_id, err });
         return;
@@ -3885,128 +3456,6 @@ fn sendWaitingNotice(
     }
 }
 
-fn fireWatches(
-    alloc: Allocator,
-    state: *State,
-    slot: *OfferSlot,
-    io: std.Io,
-    scope_dir: std.Io.Dir,
-    session_id: []const u8,
-    from_mode: intercom.SenderMode,
-    watch_state: intercom.WatchState,
-    now: i64,
-) void {
-    if (isCloseLatched()) return;
-    if (slotIsMuted(state, io, slot)) {
-        clearSlotWatches(alloc, slot, io, scope_dir, session_id);
-        return;
-    }
-    const watches = slot.watches orelse return;
-    if (watches.isEmpty()) {
-        releaseWatchesIfEmpty(alloc, slot);
-        return;
-    }
-    var pending: [intercom.max_idle_watches]intercom.IdleWatch = undefined;
-    const count = watches.takeAll(&pending);
-    const hops_copy: ?WatchHopSet = if (slot.watch_hops) |wh| wh.* else null;
-    releaseWatchesIfEmpty(alloc, slot);
-    persistWatches(&.{}, io, scope_dir, session_id);
-    if (count == 0) return;
-
-    const sent_ms = @max(now, 0);
-    const from_name = session_id;
-    var host_buf: [intercom.max_host_bytes]u8 = undefined;
-    const copied_host = state.copyHost(io, &host_buf);
-    const host = if (copied_host.len > 0) copied_host else "unknown";
-    state.guard_mutex.lockUncancelable(io);
-    const max_seen_hop: u8 = if (slot.guards) |g| g.max_seen_hop else 0;
-    state.guard_mutex.unlock(io);
-
-    var live_scan = intercom.scan(alloc, io, scope_dir, .{
-        .self_id = session_id,
-        .host = host,
-        .prune_stale = false,
-    }) catch null;
-    defer if (live_scan) |*s| s.deinit();
-
-    for (pending[0..count]) |*entry| {
-        if (isCloseLatched()) break;
-        if (entry.isExpired(now)) continue;
-        const event: intercom.WatchEvent = .{
-            .watcher_id = entry.watcherId(),
-            .state = watch_state,
-        };
-        const armed_hop: u8 = if (hops_copy) |*wh| wh.hopFor(event.watcher_id) else 0;
-        const out_hop: u8 = @max(armed_hop, max_seen_hop) +| 1;
-        if (out_hop > intercom.max_hop) {
-            debug_trace.logf("intercom", "event=watch_skipped session={s} state={s} reason=hop_limit", .{ session_id, @tagName(event.state) });
-            continue;
-        }
-        state.guard_mutex.lockUncancelable(io);
-        const at_pair_limit = if (slot.guards) |g| g.pairAtLimit(event.watcher_id) else false;
-        state.guard_mutex.unlock(io);
-        if (at_pair_limit) {
-            debug_trace.logf("intercom", "event=watch_skipped session={s} state={s} reason=pair_cap", .{ session_id, @tagName(event.state) });
-            continue;
-        }
-        var watcher_doorbell: ?[]const u8 = null;
-        if (live_scan) |scanned| {
-            var found_watcher = false;
-            for (scanned.found) |contact| {
-                if (std.mem.eql(u8, contact.id, event.watcher_id)) {
-                    found_watcher = true;
-                    watcher_doorbell = contact.doorbell;
-                    break;
-                }
-            }
-            if (!found_watcher and !scanned.truncated and scanned.unreadable.len == 0) {
-                debug_trace.logf("intercom", "event=watch_skipped session={s} state={s} reason=watcher_dead", .{ session_id, @tagName(event.state) });
-                continue;
-            }
-        }
-        var msg_id_buf: [intercom.msg_id_bytes]u8 = undefined;
-        intercom.randomHex32(io, &msg_id_buf);
-        const enq = intercom.spoolEnqueue(io, scope_dir, .{
-            .msg_id = &msg_id_buf,
-            .source = .intercom,
-            .from_id = session_id,
-            .from_name = from_name,
-            .from_mode = from_mode,
-            .to_id = event.watcher_id,
-            .sent_ms = sent_ms,
-            .hop = out_hop,
-            .host = host,
-            .body = watchStateBody(event.state),
-            .notify_when_idle = false,
-        }, sent_ms) catch |err| {
-            debug_trace.logf("intercom", "event=watch_failed session={s} state={s} err={t}", .{ session_id, @tagName(event.state), err });
-            continue;
-        };
-        if (enq == .queued) {
-            if (watch_state != .closed) {
-                state.guard_mutex.lockUncancelable(io);
-                const slot_alloc = state.alloc orelse alloc;
-                state.alloc = slot_alloc;
-                if (ensureGuards(slot_alloc, slot)) |g| {
-                    _ = intercom.recordOutbound(g, event.watcher_id);
-                    g.sent_peer_mail = true;
-                }
-                state.guard_mutex.unlock(io);
-            }
-            if (watcher_doorbell) |db_path| {
-                intercom.ringInScope(resolveScopePath(alloc, state, scope_dir), io_mod.getenv("TMPDIR"), db_path);
-            }
-            debug_trace.logf("intercom", "event=watch_fired session={s} state={s} hop={d}", .{ session_id, @tagName(event.state), out_hop });
-        } else {
-            debug_trace.logf("intercom", "event=watch_skipped session={s} state={s} reason={s}", .{ session_id, @tagName(event.state), @tagName(enq) });
-        }
-    }
-}
-
-fn fireClosedWatches(alloc: Allocator, state: *State, slot: *OfferSlot, io: std.Io, scope_dir: std.Io.Dir, now: i64) void {
-    fireWatches(alloc, state, slot, io, scope_dir, slot.offer.chatId(), slot.last_mode, .closed, now);
-}
-
 fn findActiveSlot(state: *const State, session_id: []const u8) ?*OfferSlot {
     const slots = state.slots orelse return null;
     for (slots) |*slot| {
@@ -4016,7 +3465,7 @@ fn findActiveSlot(state: *const State, session_id: []const u8) ?*OfferSlot {
 }
 
 /// Matches either an active offered slot or an inactive retry-backoff slot for
-/// `session_id` (whose preserved `guards`, `holds`, `grants`, and `watches`
+/// `session_id` (whose preserved `guards`, `holds`, and `grants`
 /// are restored by `slotForGuarded` once the offer recovers).
 fn findSlotById(state: *const State, session_id: []const u8) ?*OfferSlot {
     const slots = state.slots orelse return null;
@@ -4186,13 +3635,11 @@ fn drainMutedSlot(
 fn withdrawInvalidFolder(alloc: Allocator, state: *State, io: std.Io, folder: []const u8) void {
     var snapshot_dirty = false;
     const dirs_opt = state.readDirs(io);
-    const scope_opt: ?std.Io.Dir = if (dirs_opt) |d| d.scope else null;
     if (state.slots) |slots| {
         for (slots) |*slot| {
             if (slot.active) {
-                if (dirs_opt) |dirs| {
+                if (dirs_opt != null) {
                     debug_trace.logf("intercom", "event=withdrawn session={s} by=invalid_folder", .{slot.offer.chatId()});
-                    clearSlotWatches(alloc, slot, io, dirs.scope, slot.offer.chatId());
                 }
                 if (detachOfferAndResetSlot(state, io, alloc, slot)) |detached| {
                     if (dirs_opt) |dirs| {
@@ -4201,10 +3648,7 @@ fn withdrawInvalidFolder(alloc: Allocator, state: *State, io: std.Io, folder: []
                     }
                 }
                 snapshot_dirty = true;
-            } else if (slot.retry_id_len > 0 or slot.guards != null or slot.receipts != null or slot.pending_in_flight != null or slot.watches != null or slot.watch_hops != null or slot.outbound_watches != null or slot.holds != null or slot.grants != null or slot.muted or slot.mute_cutoff_ms > 0) {
-                if (slot.retry_id_len > 0) {
-                    clearSlotWatches(alloc, slot, io, scope_opt, slot.retry_id_buf[0..slot.retry_id_len]);
-                }
+            } else if (slot.retry_id_len > 0 or slot.guards != null or slot.receipts != null or slot.pending_in_flight != null or slot.holds != null or slot.grants != null or slot.muted or slot.mute_cutoff_ms > 0) {
                 lockAndResetSlot(state, io, alloc, slot);
             }
         }
@@ -4270,49 +3714,29 @@ fn slotForGuarded(guard_mutex: ?*std.Io.Mutex, alloc: Allocator, slots: *[max_ch
     const slot = retry_slot orelse empty_slot orelse oldest_retry_slot orelse return null;
     const prev_backoff = if (retry_slot != null) slot.backoff_ms else retry_after_ms;
     const offer = intercom.Offer.take(io, dir, id) catch |err| {
-        var evicted_id_buf: [intercom.max_id_bytes]u8 = undefined;
-        var evicted_id_len: usize = 0;
         if (guard_mutex) |m| m.lockUncancelable(io);
         if (retry_slot == null) {
-            if (slot.watches != null and slot.retry_id_len > 0) {
-                evicted_id_len = slot.retry_id_len;
-                @memcpy(evicted_id_buf[0..evicted_id_len], slot.retry_id_buf[0..evicted_id_len]);
-            }
             resetSlot(alloc, slot);
         }
         slot.setRetry(id, awake_now +| retry_after_ms);
         slot.backoff_ms = prev_backoff;
         if (guard_mutex) |m| m.unlock(io);
-        if (evicted_id_len > 0 and !isCloseLatched()) {
-            persistWatches(&.{}, io, dir, evicted_id_buf[0..evicted_id_len]);
-        }
         debug_trace.logf("intercom", "event=offer_failed session={s} err={t}", .{ id, err });
         return null;
     };
-    var evicted_id_buf: [intercom.max_id_bytes]u8 = undefined;
-    var evicted_id_len: usize = 0;
     if (guard_mutex) |m| m.lockUncancelable(io);
     const keep = retry_slot != null;
     const prev_guards = if (keep) slot.guards else null;
     const prev_receipts = if (keep) slot.receipts else null;
     const prev_pending_in_flight = if (keep) slot.pending_in_flight else null;
-    const prev_watches = if (keep) slot.watches else null;
-    const prev_watch_hops = if (keep) slot.watch_hops else null;
-    const prev_outbound_watches = if (keep) slot.outbound_watches else null;
     const prev_holds = if (keep) slot.holds else null;
     const prev_grants = if (keep) slot.grants else null;
     const prev_muted = if (keep) slot.muted else false;
     const prev_mute_cutoff_ms = if (keep) slot.mute_cutoff_ms else 0;
     const prev_has_pending_mail = if (keep) slot.has_pending_mail else false;
     const prev_inbox_recheck = if (keep) slot.inbox_recheck_needed else false;
-    const prev_watches_loaded = if (keep) slot.watches_loaded else false;
-    const prev_watches_next_probe_ms = if (keep) slot.watches_next_probe_ms else 0;
     const prev_last_mode = if (keep) slot.last_mode else .ask;
     if (!keep) {
-        if (slot.watches != null and slot.retry_id_len > 0) {
-            evicted_id_len = slot.retry_id_len;
-            @memcpy(evicted_id_buf[0..evicted_id_len], slot.retry_id_buf[0..evicted_id_len]);
-        }
         freeSlotOwned(alloc, slot);
     }
     slot.* = .{
@@ -4328,19 +3752,11 @@ fn slotForGuarded(guard_mutex: ?*std.Io.Mutex, alloc: Allocator, slots: *[max_ch
         .receipts = prev_receipts,
         .pending_in_flight = prev_pending_in_flight,
         .inbox_recheck_needed = prev_inbox_recheck,
-        .watches = prev_watches,
-        .watch_hops = prev_watch_hops,
-        .watches_loaded = prev_watches_loaded,
-        .watches_next_probe_ms = prev_watches_next_probe_ms,
         .last_mode = prev_last_mode,
-        .outbound_watches = prev_outbound_watches,
         .holds = prev_holds,
         .grants = prev_grants,
     };
     if (guard_mutex) |m| m.unlock(io);
-    if (evicted_id_len > 0 and !isCloseLatched()) {
-        persistWatches(&.{}, io, dir, evicted_id_buf[0..evicted_id_len]);
-    }
     created.* = true;
     debug_trace.logf("intercom", "event=offered session={s}", .{id});
     return slot;
@@ -4462,8 +3878,6 @@ fn toolHost(
         .record_send_fn = toolRecordSendFn,
         .find_receipt_fn = toolFindReceiptFn,
         .recent_receipts_fn = toolRecentReceiptsFn,
-        .record_outbound_watch_fn = toolRecordOutboundWatchFn,
-        .remove_outbound_watch_fn = toolRemoveOutboundWatchFn,
     };
 }
 
@@ -4579,38 +3993,6 @@ fn toolRecordSendFn(
             guards.sent_peer_mail = true;
         }
     }
-}
-
-fn toolRecordOutboundWatchFn(
-    raw: *anyopaque,
-    io: std.Io,
-    self_id: []const u8,
-    target_id: []const u8,
-    target_class: intercom.PeerClass,
-    target_started_ms: i64,
-    target_folder: []const u8,
-) void {
-    var folder_hash: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(target_folder, &folder_hash, .{});
-    const now_ms = io_mod.milliTimestamp();
-    const state: *State = @ptrCast(@alignCast(raw));
-    state.guard_mutex.lockUncancelable(io);
-    defer state.guard_mutex.unlock(io);
-    if (!state.enabled) return;
-    const alloc = state.alloc orelse return;
-    const slot = findSlotById(state, self_id) orelse return;
-    if (ensureOutboundWatches(alloc, slot)) |watches| {
-        watches.record(target_id, target_class, target_started_ms, folder_hash, now_ms);
-    }
-}
-
-fn toolRemoveOutboundWatchFn(raw: *anyopaque, io: std.Io, self_id: []const u8, target_id: []const u8) void {
-    const state: *State = @ptrCast(@alignCast(raw));
-    state.guard_mutex.lockUncancelable(io);
-    defer state.guard_mutex.unlock(io);
-    if (!state.enabled) return;
-    const slot = findSlotById(state, self_id) orelse return;
-    if (slot.outbound_watches) |watches| watches.remove(target_id);
 }
 
 fn toolFindReceiptFn(raw: *anyopaque, io: std.Io, self_id: []const u8, message_id: []const u8) ?intercom.SentReceipt {
@@ -4751,7 +4133,6 @@ const FakeV2 = struct {
 
 const FakeWorker = struct {
     const ReserveResult = enum { reserved, queue_full, deferred };
-    const CompactionStatus = enum { idle, queued, running };
     const Counts = struct { total: usize, sender: usize };
     const QueuedItem = struct {
         author: types.MessageAuthor,
@@ -4774,7 +4155,6 @@ const FakeWorker = struct {
     active_peer_turn: bool = false,
     processing: bool = false,
     queued_prompts: usize = 0,
-    compaction_status: CompactionStatus = .idle,
     batch_depth: usize = 0,
     batch_count: usize = 0,
     queued: [64]QueuedItem = undefined,
@@ -4795,10 +4175,6 @@ const FakeWorker = struct {
 
     pub fn queuedPromptCount(self: *const @This()) usize {
         return self.queued_prompts;
-    }
-
-    pub fn contextCompactionStatus(self: *const @This()) CompactionStatus {
-        return self.compaction_status;
     }
 
     fn pushQueued(self: *@This(), author: types.MessageAuthor, sender_id: []const u8) void {
@@ -4912,12 +4288,6 @@ const FakeDrainApp = struct {
                 return self.active;
             }
         } = .{},
-        monitors: struct {
-            active_count: usize = 0,
-            pub fn activity(self: *const @This()) struct { count: usize } {
-                return .{ .count = self.active_count };
-            }
-        } = .{},
         session_persistence: struct {
             v2: ?*FakeV2 = null,
             js_host_session: ?struct { state: struct { id: []const u8 } } = null,
@@ -4953,7 +4323,6 @@ const FakeDrainApp = struct {
     shell: FakeShell = .{},
     should_exit: bool = false,
     untrusted_workspace: bool = false,
-    handoff_mail_waiting: bool = false,
     fail_post: bool = false,
     last_posted_msg_id: [intercom.msg_id_bytes]u8 = @splat(0),
     has_last_posted_msg_id: bool = false,
@@ -4970,10 +4339,6 @@ const FakeDrainApp = struct {
 
     pub fn workspaceUntrustedForPeer(self: *const @This()) bool {
         return self.untrusted_workspace;
-    }
-
-    pub fn handoffMailWaiting(self: *const @This(), _: *FakeAgent) bool {
-        return self.handoff_mail_waiting;
     }
 
     pub fn showStatusNote(self: *@This(), notice: types.SemanticNotice) void {
@@ -5663,7 +5028,6 @@ fn enqueueTestPeerMsg(
     to_id: []const u8,
     body: []const u8,
     now_ms: i64,
-    notify_when_idle: bool,
 ) !void {
     var id_buf: [intercom.msg_id_bytes]u8 = undefined;
     const msg_id = makeTestMsgId(&id_buf, id_num);
@@ -5678,30 +5042,7 @@ fn enqueueTestPeerMsg(
         .hop = 0,
         .host = "studio",
         .body = body,
-        .notify_when_idle = notify_when_idle,
     }, now_ms));
-}
-
-fn popAllInboxBodies(alloc: Allocator, io: std.Io, scope: std.Io.Dir, session_id: []const u8, out: *std.ArrayList([]u8)) !void {
-    var ds = intercom.DrainSession.open(io, scope, session_id) orelse return;
-    defer ds.close(io);
-    var buf: [intercom.max_scan_entries]intercom.PendingEntry = undefined;
-    const n = ds.listPending(io, &buf);
-    var arena_state: std.heap.ArenaAllocator = .init(alloc);
-    defer arena_state.deinit();
-    for (buf[0..n]) |*entry| {
-        _ = arena_state.reset(.retain_capacity);
-        switch (ds.readMessage(arena_state.allocator(), io, entry)) {
-            .ok => |msg| {
-                try std.testing.expectEqual(@as(u8, 1), msg.hop);
-                const copy = try alloc.dupe(u8, msg.body);
-                errdefer alloc.free(copy);
-                try out.append(alloc, copy);
-            },
-            else => return error.TestUnexpectedResult,
-        }
-        ds.unlinkDuplicate(entry.name());
-    }
 }
 
 test "pollAndDrainSlot debounces idle mail 25 ms quiet / 200 ms max and drains busy immediately" {
@@ -5743,7 +5084,7 @@ test "pollAndDrainSlot debounces idle mail 25 ms quiet / 200 ms max and drains b
     try std.testing.expectEqual(@as(?i64, null), FakeDrainRuntime.nextWakeMs(&app));
 
     // Arrival at 1_000 arms debounce_quiet_ms quiet window and leaves mail in new/.
-    try enqueueTestPeerMsg(io, scope, 0x301, "sender-1", "recv-deb", "first", 1_000, false);
+    try enqueueTestPeerMsg(io, scope, 0x301, "sender-1", "recv-deb", "first", 1_000);
     FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 1_000, 1_000, false);
     try std.testing.expectEqual(@as(usize, 0), app.posted.items.len);
     try std.testing.expect(intercom.hasPendingMail(io, scope, "recv-deb"));
@@ -5752,7 +5093,7 @@ test "pollAndDrainSlot debounces idle mail 25 ms quiet / 200 ms max and drains b
     // Still deferred before deadline; another arrival bumps deadline by debounce_quiet_ms.
     FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, mid, mid, false);
     try std.testing.expectEqual(@as(usize, 0), app.posted.items.len);
-    try enqueueTestPeerMsg(io, scope, 0x302, "sender-1", "recv-deb", "second", bump_at - 1, false);
+    try enqueueTestPeerMsg(io, scope, 0x302, "sender-1", "recv-deb", "second", bump_at - 1);
     slot.inbox_stamp.?.mtime_ns -|= 1;
     FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, bump_at, bump_at, false);
     try std.testing.expectEqual(@as(usize, 0), app.posted.items.len);
@@ -5767,7 +5108,7 @@ test "pollAndDrainSlot debounces idle mail 25 ms quiet / 200 ms max and drains b
     try std.testing.expectEqual(@as(?i64, null), FakeDrainRuntime.nextWakeMs(&app));
 
     // Continuous burst (woken by doorbell before the 2 s fallback sweep) is capped at debounce_max_ms from first arrival.
-    try enqueueTestPeerMsg(io, scope, 0x310, "sender-2", "recv-deb", "b0", 5_000, false);
+    try enqueueTestPeerMsg(io, scope, 0x310, "sender-2", "recv-deb", "b0", 5_000);
     slot.inbox_stamp.?.mtime_ns -|= 1;
     FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 5_000, 5_000, true);
     try std.testing.expectEqual(@as(?i64, 5_000 + quiet), FakeDrainRuntime.nextWakeMs(&app));
@@ -5779,7 +5120,7 @@ test "pollAndDrainSlot debounces idle mail 25 ms quiet / 200 ms max and drains b
         seq += 1;
     }) {
         const sender = if (seq % 2 == 0) "sender-2" else "sender-3";
-        try enqueueTestPeerMsg(io, scope, seq, sender, "recv-deb", "burst", t, false);
+        try enqueueTestPeerMsg(io, scope, seq, sender, "recv-deb", "burst", t);
         slot.inbox_stamp.?.mtime_ns -|= 1;
         FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, t, t, true);
         try std.testing.expectEqual(@as(usize, 2), app.posted.items.len);
@@ -5793,7 +5134,7 @@ test "pollAndDrainSlot debounces idle mail 25 ms quiet / 200 ms max and drains b
     // Busy chat drains immediately with no debounce.
     const before_busy = app.posted.items.len;
     app.main_agent.worker.processing = true;
-    try enqueueTestPeerMsg(io, scope, 0x320, "sender-1", "recv-deb", "urgent", 10_000, false);
+    try enqueueTestPeerMsg(io, scope, 0x320, "sender-1", "recv-deb", "urgent", 10_000);
     slot.inbox_stamp.?.mtime_ns -|= 1;
     FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 10_000, 10_000, false);
     try std.testing.expectEqual(before_busy + 1, app.posted.items.len);
@@ -5832,7 +5173,7 @@ test "drainSlot enforces 256 KiB batch cap while delivering at least one message
     const big_body: [60_000]u8 = @splat('x');
     for (0..5) |i| {
         const sender = if (i < 3) "sender-big-1" else "sender-big-2";
-        try enqueueTestPeerMsg(io, scope, 0x400 + i, sender, "recv-big", &big_body, 1_000 + @as(i64, @intCast(i)), false);
+        try enqueueTestPeerMsg(io, scope, 0x400 + i, sender, "recv-big", &big_body, 1_000 + @as(i64, @intCast(i)));
     }
 
     FakeDrainRuntime.drainSlot(&app, slot, chat, scope, 2_000, 2_000);
@@ -5849,171 +5190,6 @@ test "drainSlot enforces 256 KiB batch cap while delivering at least one message
     try std.testing.expect(!slot.drain_retry_needed);
     FakeDrainRuntime.notePeerMailPersisted(&app, "recv-big", makeTestMsgId(&big_id_buf, 0x404));
     try std.testing.expect(!intercom.hasPendingMail(io, scope, "recv-big"));
-}
-
-test "notify_when_idle arms only on delivery, fires once on blocked/idle/closed, ignores hold, and prunes dead watchers" {
-    if (comptime !supported) return error.SkipZigTest;
-    const alloc = std.testing.allocator;
-    const io = io_mod.getIo();
-    defer resetCloseSnapshotForTest(io);
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-
-    var v2: FakeV2 = .{ .session_id = "recv-watch" };
-    var app: FakeDrainApp = undefined;
-    const slot = try initFakeDrainApp(alloc, io, &tmp, &v2, &app);
-    defer FakeDrainRuntime.withdrawAll(&app);
-    defer app.deinit();
-    const scope = try tmp.dir.openDir(io, "fx-home/intercom/v2/scope1", .{ .iterate = true });
-    defer scope.close(io);
-
-    var watcher = try publishTestContact(io, scope, "watcher-a", "auto", "/Users/example/repo", "studio");
-    defer watcher.withdraw(io, scope);
-    var watcher_dead = try publishTestContact(io, scope, "watcher-dead", "auto", "/Users/example/repo", "studio");
-    var dead_open = true;
-    defer if (dead_open) watcher_dead.withdraw(io, scope);
-    var full_sender = try publishTestContact(io, scope, "watcher-full", "full-access", "/Users/example/repo", "studio");
-    defer full_sender.withdraw(io, scope);
-
-    const chat: FakeDrainRuntime.Chat = .{
-        .id = "recv-watch",
-        .title = "recv",
-        .mode = "auto",
-        .state = .idle,
-        .agent = &app.main_agent,
-    };
-
-    var notices: std.ArrayList([]u8) = .empty;
-    defer {
-        for (notices.items) |item| alloc.free(item);
-        notices.deinit(alloc);
-    }
-
-    // Rejected/denied message never arms a watch.
-    try std.testing.expectEqual(intercom.EnqueueResult.queued, try intercom.spoolEnqueue(io, scope, .{
-        .msg_id = "00000000000000000000000000000501",
-        .source = .intercom,
-        .from_id = "watcher-full",
-        .from_name = "full",
-        .from_mode = .full_access,
-        .to_id = "recv-watch",
-        .sent_ms = 1_000,
-        .hop = 0,
-        .host = "studio",
-        .body = "denied",
-        .notify_when_idle = true,
-    }, 1_000));
-    FakeDrainRuntime.drainSlot(&app, slot, chat, scope, 1_000, 1_000);
-    try std.testing.expect(slot.watches == null);
-    try std.testing.expectEqual(@as(?i64, null), FakeDrainRuntime.nextWakeMs(&app));
-
-    // Delivered message arms watch and persists to watches.json.
-    var watch_msg_buf: [intercom.msg_id_bytes]u8 = undefined;
-    app.main_agent.worker.processing = true;
-    try enqueueTestPeerMsg(io, scope, 0x502, "watcher-a", "recv-watch", "ping", 1_000, true);
-    FakeDrainRuntime.drainSlot(&app, slot, chat, scope, 1_000, 1_000);
-    FakeDrainRuntime.notePeerMailPersisted(&app, "recv-watch", makeTestMsgId(&watch_msg_buf, 0x502));
-    try std.testing.expect(slot.watches != null);
-    try std.testing.expectEqual(@as(usize, 1), slot.watches.?.count());
-    try std.testing.expectEqual(@as(?i64, 1_000 + intercom.watch_probe_interval_ms), FakeDrainRuntime.nextWakeMs(&app));
-    var loaded: [intercom.max_idle_watches]intercom.IdleWatch = undefined;
-    try std.testing.expectEqual(@as(usize, 1), intercom.loadWatches(io, scope, "recv-watch", &loaded, 1_000));
-    try std.testing.expectEqual(@as(i64, 1_000 + intercom.idle_watch_ttl_ms), loaded[0].expires_ms);
-
-    // Busy, hold, monitoring, handoff mail, compaction, and active debounce suppress idle/blocked firing.
-    FakeDrainRuntime.syncWatches(&app, slot, chat, scope, 1_100, 1_100);
-    app.main_agent.worker.processing = false;
-    app.main_agent.wait_card_prompt.active = true;
-    FakeDrainRuntime.syncWatches(&app, slot, chat, scope, 1_200, 1_200);
-    app.main_agent.wait_card_prompt.active = false;
-    app.main_agent.monitors.active_count = 1;
-    FakeDrainRuntime.syncWatches(&app, slot, chat, scope, 1_300, 1_300);
-    app.main_agent.monitors.active_count = 0;
-    app.handoff_mail_waiting = true;
-    FakeDrainRuntime.syncWatches(&app, slot, chat, scope, 1_400, 1_400);
-    app.handoff_mail_waiting = false;
-    app.main_agent.submission.compaction_pending = true;
-    FakeDrainRuntime.syncWatches(&app, slot, chat, scope, 1_500, 1_500);
-    app.main_agent.submission.compaction_pending = false;
-    app.main_agent.worker.compaction_status = .running;
-    FakeDrainRuntime.syncWatches(&app, slot, chat, scope, 1_600, 1_600);
-    app.main_agent.worker.compaction_status = .idle;
-    slot.debounce.armOrBump(1_600);
-    FakeDrainRuntime.syncWatches(&app, slot, chat, scope, 1_700, 1_700);
-    slot.debounce.clear();
-    try popAllInboxBodies(alloc, io, scope, "watcher-a", &notices);
-    try std.testing.expectEqual(@as(usize, 0), notices.items.len);
-
-    // Permission approval fires `blocked` once and unlinks watches.json.
-    app.main_agent.approval_prompt.active = true;
-    FakeDrainRuntime.syncWatches(&app, slot, chat, scope, 1_800, 1_800);
-    FakeDrainRuntime.syncWatches(&app, slot, chat, scope, 1_900, 1_900);
-    app.main_agent.approval_prompt.active = false;
-    try popAllInboxBodies(alloc, io, scope, "watcher-a", &notices);
-    try std.testing.expectEqual(@as(usize, 1), notices.items.len);
-    try std.testing.expectEqualStrings("Session is now blocked.", notices.items[0]);
-    try std.testing.expect(slot.watches == null);
-    try std.testing.expectEqual(@as(usize, 0), intercom.loadWatches(io, scope, "recv-watch", &loaded, 2_000));
-    try std.testing.expectEqual(@as(?i64, null), FakeDrainRuntime.nextWakeMs(&app));
-
-    // Question prompt also fires `blocked` once.
-    const ws_q = ensureWatches(alloc, slot, 2_000) orelse return error.OutOfMemory;
-    try std.testing.expect(ws_q.arm("watcher-a", 2_000));
-    app.main_agent.question_prompt.active = true;
-    FakeDrainRuntime.syncWatches(&app, slot, chat, scope, 2_100, 2_100);
-    app.main_agent.question_prompt.active = false;
-    try popAllInboxBodies(alloc, io, scope, "watcher-a", &notices);
-    try std.testing.expectEqual(@as(usize, 2), notices.items.len);
-    try std.testing.expectEqualStrings("Session is now blocked.", notices.items[1]);
-    try std.testing.expect(slot.watches == null);
-
-    // Re-arm and clear all blockers -> fires `idle` once.
-    try enqueueTestPeerMsg(io, scope, 0x503, "watcher-a", "recv-watch", "again", 20_000, true);
-    FakeDrainRuntime.drainSlot(&app, slot, chat, scope, 20_000, 20_000);
-    FakeDrainRuntime.notePeerMailPersisted(&app, "recv-watch", makeTestMsgId(&watch_msg_buf, 0x503));
-    FakeDrainRuntime.syncWatches(&app, slot, chat, scope, 20_000, 20_000);
-    FakeDrainRuntime.syncWatches(&app, slot, chat, scope, 20_100, 20_100);
-    try popAllInboxBodies(alloc, io, scope, "watcher-a", &notices);
-    try std.testing.expectEqual(@as(usize, 3), notices.items.len);
-    try std.testing.expectEqualStrings("Session is now idle.", notices.items[2]);
-    try std.testing.expect(slot.watches == null);
-
-    // Dead watcher is pruned at the 30 s probe without firing.
-    app.main_agent.worker.processing = true;
-    try enqueueTestPeerMsg(io, scope, 0x504, "watcher-dead", "recv-watch", "watch me", 30_000, true);
-    FakeDrainRuntime.drainSlot(&app, slot, chat, scope, 30_000, 30_000);
-    FakeDrainRuntime.notePeerMailPersisted(&app, "recv-watch", makeTestMsgId(&watch_msg_buf, 0x504));
-    watcher_dead.lock.close(io);
-    dead_open = false;
-    FakeDrainRuntime.syncWatches(&app, slot, chat, scope, 30_000 + intercom.watch_probe_interval_ms, 30_000 + intercom.watch_probe_interval_ms);
-    try std.testing.expect(slot.watches == null);
-    try std.testing.expect(!intercom.hasPendingMail(io, scope, "watcher-dead"));
-    try std.testing.expectEqual(@as(usize, 0), intercom.loadWatches(io, scope, "recv-watch", &loaded, 70_000));
-
-    // withdrawSession fires `closed` once, unlinks watches.json, and frees watches.
-    var created = false;
-    const slot2 = slotFor(alloc, app.intercom.slots.?, io, scope, "recv-close", 0, &created) orelse return error.TestUnexpectedResult;
-    slot2.last_mode = .auto;
-    const ws2 = ensureWatches(alloc, slot2, 40_000) orelse return error.OutOfMemory;
-    try std.testing.expect(ws2.arm("watcher-a", io_mod.milliTimestamp()));
-    persistWatches(ws2.slice(), io, scope, "recv-close");
-    FakeDrainRuntime.withdrawSession(&app, "recv-close");
-    try std.testing.expect(!slot2.active);
-    try std.testing.expect(slot2.watches == null);
-    try std.testing.expectEqual(@as(usize, 0), intercom.loadWatches(io, scope, "recv-close", &loaded, 0));
-    try popAllInboxBodies(alloc, io, scope, "watcher-a", &notices);
-    try std.testing.expectEqual(@as(usize, 4), notices.items.len);
-    try std.testing.expectEqualStrings("Session is now closed.", notices.items[3]);
-
-    // withdrawAll also fires `closed` and frees watches cleanly (verified by testing.allocator).
-    const ws1 = ensureWatches(alloc, slot, 50_000) orelse return error.OutOfMemory;
-    try std.testing.expect(ws1.arm("watcher-a", io_mod.milliTimestamp()));
-    persistWatches(ws1.slice(), io, scope, "recv-watch");
-    FakeDrainRuntime.withdrawAll(&app);
-    try std.testing.expectEqual(@as(usize, 0), intercom.loadWatches(io, scope, "recv-watch", &loaded, 0));
-    try popAllInboxBodies(alloc, io, scope, "watcher-a", &notices);
-    try std.testing.expectEqual(@as(usize, 5), notices.items.len);
-    try std.testing.expectEqualStrings("Session is now closed.", notices.items[4]);
 }
 
 var peer_scan_test_wake_event: std.Io.Event = .unset;
@@ -6162,13 +5338,13 @@ test "doorbell wake drains before 2_000 ms sweep, detachDoorbell resets fd, and 
     };
 
     // Initial poll schedules the next fallback sweep at +2_000 ms.
-    try enqueueTestPeerMsg(io, scope, 0x601, "sender-db", "recv-db", "m1", 1_000, false);
+    try enqueueTestPeerMsg(io, scope, 0x601, "sender-db", "recv-db", "m1", 1_000);
     FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 1_000, 1_000, false);
     try std.testing.expectEqual(@as(usize, 1), app.posted.items.len);
     try std.testing.expectEqual(@as(i64, 3_000), slot.inbox_next_poll_ms);
 
     // Without a doorbell wake, a message at 1_500 waits for the 2_000 ms sweep.
-    try enqueueTestPeerMsg(io, scope, 0x602, "sender-db", "recv-db", "m2", 1_500, false);
+    try enqueueTestPeerMsg(io, scope, 0x602, "sender-db", "recv-db", "m2", 1_500);
     FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 1_500, 1_500, false);
     try std.testing.expectEqual(@as(usize, 1), app.posted.items.len);
 
@@ -6186,7 +5362,7 @@ test "doorbell wake drains before 2_000 ms sweep, detachDoorbell resets fd, and 
 
     // Ringing the doorbell wakes a busy slot immediately at 3_200 ms (< 5_000 ms),
     // even when the cached stamp matches the current directory stamp.
-    try enqueueTestPeerMsg(io, scope, 0x603, "sender-db", "recv-db", "m3", 3_200, false);
+    try enqueueTestPeerMsg(io, scope, 0x603, "sender-db", "recv-db", "m3", 3_200);
     slot.inbox_stamp = intercom.pollInboxStamp(io, scope, "recv-db");
     intercom.ringInScope(&long_scope, null, app.intercom.doorbell.?.path());
     try std.testing.expect(app.intercom.doorbell.?.drain());
@@ -6215,7 +5391,7 @@ test "doorbell wake drains before 2_000 ms sweep, detachDoorbell resets fd, and 
     try std.testing.expect(app.intercom.doorbell == null);
 }
 
-test "pollAndDrainSlot retries once on same-second mtime change and fireWatches rings watcher doorbell" {
+test "pollAndDrainSlot retries once on same-second mtime change" {
     if (comptime !supported) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
@@ -6230,25 +5406,8 @@ test "pollAndDrainSlot retries once on same-second mtime change and fireWatches 
     defer app.deinit();
     const scope = app.intercom.dirs.?.scope;
 
-    var long_scope: [90]u8 = @splat('s');
-    long_scope[0] = '/';
-    var watcher_db = try intercom.Doorbell.bind(io, scope, &long_scope, null);
-    defer watcher_db.close(io);
-
-    var watcher = try intercom.Offer.take(io, scope, "watcher-db");
-    defer watcher.withdraw(io, scope);
-    try watcher.write(io, scope, .{
-        .id = "watcher-db",
-        .title = "watcher-db",
-        .folder = "/Users/example/repo",
-        .mode = "auto",
-        .state = .idle,
-        .activity_ms = 1_000,
-        .pid = intercom.processId(),
-        .started_ms = 1_000,
-        .host = "studio",
-        .doorbell = watcher_db.path(),
-    });
+    var sender = try publishTestContact(io, scope, "sender-sec", "auto", "/Users/example/repo", "studio");
+    defer sender.withdraw(io, scope);
 
     app.main_agent.worker.processing = true;
     const chat: FakeDrainRuntime.Chat = .{
@@ -6259,14 +5418,14 @@ test "pollAndDrainSlot retries once on same-second mtime change and fireWatches 
         .agent = &app.main_agent,
     };
 
-    try enqueueTestPeerMsg(io, scope, 0x701, "watcher-db", "recv-sec", "s1", 1_000, false);
+    try enqueueTestPeerMsg(io, scope, 0x701, "sender-sec", "recv-sec", "s1", 1_000);
     FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 1_000, 1_000, false);
     try std.testing.expectEqual(@as(usize, 1), app.posted.items.len);
     try std.testing.expect(!slot.drain_retry_needed);
     try std.testing.expect(slot.inbox_recheck_needed);
 
     // Same-second mtime change arms one-shot inbox_recheck_needed without stalling drain_retry_needed.
-    try enqueueTestPeerMsg(io, scope, 0x702, "watcher-db", "recv-sec", "s2", 3_000, false);
+    try enqueueTestPeerMsg(io, scope, 0x702, "sender-sec", "recv-sec", "s2", 3_000);
     const cur_stamp = intercom.pollInboxStamp(io, scope, "recv-sec") orelse return error.TestUnexpectedResult;
     var same_sec_prev = cur_stamp;
     same_sec_prev.mtime_ns = if (@rem(cur_stamp.mtime_ns, std.time.ns_per_s) > 0) cur_stamp.mtime_ns - 1 else cur_stamp.mtime_ns + 1;
@@ -6277,7 +5436,7 @@ test "pollAndDrainSlot retries once on same-second mtime change and fireWatches 
     try std.testing.expect(!slot.drain_retry_needed);
 
     // Next poll drains even with an unchanged stamp (coarse-mtime update).
-    try enqueueTestPeerMsg(io, scope, 0x703, "watcher-db", "recv-sec", "s3", 5_000, true);
+    try enqueueTestPeerMsg(io, scope, 0x703, "sender-sec", "recv-sec", "s3", 5_000);
     slot.inbox_stamp = intercom.pollInboxStamp(io, scope, "recv-sec");
     FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 5_000, 5_000, false);
     try std.testing.expectEqual(@as(usize, 3), app.posted.items.len);
@@ -6290,11 +5449,6 @@ test "pollAndDrainSlot retries once on same-second mtime change and fireWatches 
     slot.inbox_stamp = intercom.pollInboxStamp(io, scope, "recv-sec");
     FakeDrainRuntime.pollAndDrainSlot(&app, slot, chat, scope, 7_000, 7_000, false);
     try std.testing.expect(!slot.inbox_recheck_needed);
-
-    // Transitioning to idle fires the watch notice and rings watcher-db's doorbell.
-    app.main_agent.worker.processing = false;
-    FakeDrainRuntime.syncWatches(&app, slot, chat, scope, 7_100, 7_100);
-    try std.testing.expect(watcher_db.drain());
 }
 
 const FakeHoldApp = struct {
@@ -6522,14 +5676,12 @@ test "hold queue coalesces attention, enforces 6 deferrals, preempts safely, and
             .hop = 0,
             .host = "studio",
             .body = "cross",
-            .notify_when_idle = idx == 1,
         }, 2_000 + @as(i64, @intCast(idx))));
     }
     FakeHoldRuntime.drainSlot(&app, slot, chat, scope, 2_100, 2_100);
     try std.testing.expectEqual(@as(usize, 1), app.attention_count);
     try std.testing.expect(FakeHoldRuntime.hasHeldPeerMessage(&app));
     try std.testing.expectEqual(@as(usize, 3), FakeHoldRuntime.deferredHeldPeerCount(&app, "recv-hold"));
-    try std.testing.expect(slot.watches == null);
 
     // All 6 deferral conditions keep the card off ApprovalPrompt.
     app.input_runtime.holds_input = true;
@@ -6601,13 +5753,12 @@ test "hold queue coalesces attention, enforces 6 deferrals, preempts safely, and
     try std.testing.expectEqualStrings("Message denied from peer-full", app.last_notice_body.items);
     try std.testing.expectEqual(@as(usize, 1), app.attention_count);
 
-    // Present m2 and Allow once -> delivers m2, arms notify_when_idle, leaves m3 held without grant.
+    // Present m2 and Allow once -> delivers m2, leaves m3 held without grant.
     FakeHoldRuntime.syncPresentedHold(&app, slot, chat, scope);
     FakeHoldRuntime.answerPeerMessageApproval(&app, &app.main_agent, .once);
     FakeHoldRuntime.notePeerMailPersisted(&app, "recv-hold", m2);
     try std.testing.expectEqual(posted_before_deny + 1, app.posted.items.len);
     try expectAckContains(alloc, io, scope, "recv-hold", m2, "\"status\":\"delivered\"");
-    try std.testing.expect(slot.watches != null);
     try std.testing.expect(slot.grants == null);
     try std.testing.expectEqual(@as(usize, 1), FakeHoldRuntime.deferredHeldPeerCount(&app, "recv-hold"));
 
@@ -6835,7 +5986,7 @@ test "deliverPeerMessage leaves new/ intact without ack on crash and noteUserSto
     defer sender.withdraw(io, scope);
 
     const m1 = "00000000000000000000000000000801";
-    try enqueueTestPeerMsg(io, scope, 0x801, "sender-c", "recv-crash", "persist me", 1_000, false);
+    try enqueueTestPeerMsg(io, scope, 0x801, "sender-c", "recv-crash", "persist me", 1_000);
     const chat: FakeDrainRuntime.Chat = .{ .id = "recv-crash", .title = "r", .mode = "auto", .state = .idle, .agent = &app.main_agent };
     FakeDrainRuntime.drainSlot(&app, slot, chat, scope, 1_000, 1_000);
     try std.testing.expectEqual(@as(usize, 1), app.posted.items.len);
@@ -6862,8 +6013,8 @@ test "deliverPeerMessage leaves new/ intact without ack on crash and noteUserSto
     defer sender2.withdraw(io, scope2);
     const m2 = "00000000000000000000000000000802";
     const m3 = "00000000000000000000000000000803";
-    try enqueueTestPeerMsg(io, scope2, 0x802, "sender-c", "recv-stop-if", "stop me", 1_000, false);
-    try enqueueTestPeerMsg(io, scope2, 0x803, "sender-c", "recv-stop-if", "already popped", 1_001, false);
+    try enqueueTestPeerMsg(io, scope2, 0x802, "sender-c", "recv-stop-if", "stop me", 1_000);
+    try enqueueTestPeerMsg(io, scope2, 0x803, "sender-c", "recv-stop-if", "already popped", 1_001);
     const chat2: FakeDrainRuntime.Chat = .{ .id = "recv-stop-if", .title = "r", .mode = "auto", .state = .idle, .agent = &app2.main_agent };
     FakeDrainRuntime.drainSlot(&app2, slot2, chat2, scope2, 1_000, 1_000);
     try std.testing.expectEqual(@as(usize, 2), app2.posted.items.len);
@@ -6882,7 +6033,7 @@ test "deliverPeerMessage leaves new/ intact without ack on crash and noteUserSto
     try std.testing.expect(!intercom.hasPendingMail(io, scope2, "recv-stop-if"));
 }
 
-test "noteUserStop matches retry slot, clears armed watches, and fireWatches propagates hop and suppresses while muted" {
+test "noteUserStop matches retry slot and suppresses mail while muted" {
     if (comptime !supported) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
@@ -6897,69 +6048,12 @@ test "noteUserStop matches retry slot, clears armed watches, and fireWatches pro
     defer app.deinit();
     const scope = app.intercom.dirs.?.scope;
 
-    var watcher = try publishTestContact(io, scope, "watcher-h", "auto", "/Users/example/repo", "studio");
-    defer watcher.withdraw(io, scope);
+    var sender = try publishTestContact(io, scope, "sender-h", "auto", "/Users/example/repo", "studio");
+    defer sender.withdraw(io, scope);
 
-    // Incoming message at hop 3 fires watch notice at hop 4.
-    app.main_agent.worker.processing = true;
-    var id_buf: [intercom.msg_id_bytes]u8 = undefined;
-    const m_hop3 = makeTestMsgId(&id_buf, 0x901);
-    try std.testing.expectEqual(intercom.EnqueueResult.queued, try intercom.spoolEnqueue(io, scope, .{
-        .msg_id = m_hop3,
-        .source = .intercom,
-        .from_id = "watcher-h",
-        .from_name = "watcher-h",
-        .from_mode = .auto,
-        .to_id = "recv-hop",
-        .sent_ms = 1_000,
-        .hop = 3,
-        .host = "studio",
-        .body = "ping",
-        .notify_when_idle = true,
-    }, 1_000));
-    const chat: FakeDrainRuntime.Chat = .{ .id = "recv-hop", .title = "r", .mode = "auto", .state = .idle, .agent = &app.main_agent };
-    FakeDrainRuntime.drainSlot(&app, slot, chat, scope, 1_000, 1_000);
-    FakeDrainRuntime.notePeerMailPersisted(&app, "recv-hop", m_hop3);
-    app.main_agent.worker.processing = false;
-    FakeDrainRuntime.syncWatches(&app, slot, chat, scope, 2_000, 2_000);
-    {
-        var ds = intercom.DrainSession.open(io, scope, "watcher-h").?;
-        defer ds.close(io);
-        var pbuf: [intercom.max_scan_entries]intercom.PendingEntry = undefined;
-        try std.testing.expectEqual(@as(usize, 1), ds.listPending(io, &pbuf));
-        var arena = std.heap.ArenaAllocator.init(alloc);
-        defer arena.deinit();
-        const notice = ds.readMessage(arena.allocator(), io, &pbuf[0]).ok;
-        try std.testing.expectEqual(@as(u8, 4), notice.hop);
-        ds.unlinkDuplicate(pbuf[0].name());
-    }
-
-    // Incoming message at max_hop (16) does not emit a watch notice (would exceed max_hop).
-    app.main_agent.worker.processing = true;
-    const m_hop16 = makeTestMsgId(&id_buf, 0x902);
-    try std.testing.expectEqual(intercom.EnqueueResult.queued, try intercom.spoolEnqueue(io, scope, .{
-        .msg_id = m_hop16,
-        .source = .intercom,
-        .from_id = "watcher-h",
-        .from_name = "watcher-h",
-        .from_mode = .auto,
-        .to_id = "recv-hop",
-        .sent_ms = 5_000,
-        .hop = intercom.max_hop,
-        .host = "studio",
-        .body = "max",
-        .notify_when_idle = true,
-    }, 5_000));
-    FakeDrainRuntime.drainSlot(&app, slot, chat, scope, 5_000, 5_000);
-    FakeDrainRuntime.notePeerMailPersisted(&app, "recv-hop", m_hop16);
-    app.main_agent.worker.processing = false;
-    FakeDrainRuntime.syncWatches(&app, slot, chat, scope, 6_000, 6_000);
-    try std.testing.expect(!intercom.hasPendingMail(io, scope, "watcher-h"));
-
-    // Reset guards, arm a watch, transition slot into inactive retry backoff, and stop.
+    // Transition slot into inactive retry backoff with peer activity and stop.
     FakeDrainRuntime.noteLocalUserTurn(&app, &app.main_agent);
-    const ws = ensureWatches(alloc, slot, 7_000) orelse return error.OutOfMemory;
-    try std.testing.expect(ws.arm("watcher-h", 7_000));
+    app.main_agent.worker.active_peer_turn = true;
     if (detachOfferForRetry(&app.intercom, io, slot, "recv-hop", 20_000, null)) |detached| {
         var offer = detached;
         offer.withdraw(io, scope);
@@ -6967,80 +6061,13 @@ test "noteUserStop matches retry slot, clears armed watches, and fireWatches pro
     try std.testing.expect(!slot.active);
     try std.testing.expect(FakeDrainRuntime.noteUserStop(&app, &app.main_agent));
     try std.testing.expect(FakeDrainRuntime.isPeerMuted(&app, "recv-hop"));
-    try std.testing.expect(slot.watches == null);
-    try std.testing.expect(!intercom.hasPendingMail(io, scope, "watcher-h"));
 
     // Mail arriving while muted is flushed on noteLocalUserTurn (including while in retry backoff).
-    try enqueueTestPeerMsg(io, scope, 0x903, "watcher-h", "recv-hop", "while muted", 8_000, false);
+    var id_buf: [intercom.msg_id_bytes]u8 = undefined;
+    try enqueueTestPeerMsg(io, scope, 0x903, "sender-h", "recv-hop", "while muted", 8_000);
     FakeDrainRuntime.noteLocalUserTurn(&app, &app.main_agent);
     try std.testing.expect(!FakeDrainRuntime.isPeerMuted(&app, "recv-hop"));
     try expectAckContains(alloc, io, scope, "recv-hop", makeTestMsgId(&id_buf, 0x903), "\"reason\":\"peer_muted\"");
-}
-
-test "closed watch notice delivers after sender withdraw when outbound watch was recorded" {
-    if (comptime !supported) return error.SkipZigTest;
-    const alloc = std.testing.allocator;
-    const io = io_mod.getIo();
-    defer resetCloseSnapshotForTest(io);
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-
-    var v2_target: FakeV2 = .{ .session_id = "target-close" };
-    var target_app: FakeDrainApp = undefined;
-    const target_slot = try initFakeDrainApp(alloc, io, &tmp, &v2_target, &target_app);
-    defer FakeDrainRuntime.withdrawAll(&target_app);
-    defer target_app.deinit();
-    const scope = target_app.intercom.dirs.?.scope;
-
-    var v2_watcher: FakeV2 = .{ .session_id = "watcher-close" };
-    var watcher_app: FakeDrainApp = .{ .alloc = alloc };
-    defer FakeDrainRuntime.withdrawAll(&watcher_app);
-    defer watcher_app.deinit();
-    watcher_app.intercom.enabled = true;
-    watcher_app.intercom.dirs = .{
-        .v2 = try target_app.intercom.dirs.?.v2.openDir(io, ".", .{ .iterate = true }),
-        .scope = try scope.openDir(io, ".", .{ .iterate = true }),
-    };
-    const host = "studio";
-    @memcpy(watcher_app.intercom.host_buf[0..host.len], host);
-    watcher_app.intercom.host_len = host.len;
-    watcher_app.main_agent.session_persistence.v2 = &v2_watcher;
-    const wslots = ensureSlots(alloc, &watcher_app.intercom, 0) orelse return error.OutOfMemory;
-    var created = false;
-    const watcher_slot = slotFor(alloc, wslots, io, scope, "watcher-close", 0, &created) orelse return error.TestUnexpectedResult;
-    try watcher_slot.offer.write(io, scope, .{
-        .id = "watcher-close",
-        .title = "w",
-        .folder = "/Users/example/repo",
-        .mode = "auto",
-        .state = .idle,
-        .activity_ms = 1_000,
-        .pid = intercom.processId(),
-        .started_ms = 1_000,
-        .host = host,
-    });
-
-    // Record watcher's outbound watch and arm target's inbound watch, then withdraw target.
-    toolRecordOutboundWatchFn(&watcher_app.intercom, io, "watcher-close", "target-close", .prompting, 1_000, "/Users/example/repo");
-    target_slot.last_mode = .auto;
-    const ws = ensureWatches(alloc, target_slot, 1_000) orelse return error.OutOfMemory;
-    try std.testing.expect(ws.arm("watcher-close", io_mod.milliTimestamp()));
-    FakeDrainRuntime.withdrawSession(&target_app, "target-close");
-
-    // Draining watcher after target's offer is gone delivers the `.closed` notice instead of holding it.
-    const wchat: FakeDrainRuntime.Chat = .{ .id = "watcher-close", .title = "w", .mode = "auto", .state = .idle, .agent = &watcher_app.main_agent };
-    const now = io_mod.milliTimestamp();
-    FakeDrainRuntime.drainSlot(&watcher_app, watcher_slot, wchat, scope, now, now);
-    try std.testing.expectEqual(@as(usize, 1), watcher_app.posted.items.len);
-    try std.testing.expect(std.mem.find(u8, watcher_app.posted.items[0].text, "Session is now closed.") != null);
-    try std.testing.expect(watcher_slot.holds == null);
-    FakeDrainRuntime.notePeerMailPersisted(&watcher_app, "watcher-close", &watcher_app.last_posted_msg_id);
-
-    // The outbound watch is one-shot: a second `.closed` notice from the vanished target is held.
-    try enqueueTestPeerMsg(io, scope, 0x950, "target-close", "watcher-close", "Session is now closed.", now + 1, false);
-    FakeDrainRuntime.drainSlot(&watcher_app, watcher_slot, wchat, scope, now + 1_000, now + 1_000);
-    try std.testing.expectEqual(@as(usize, 1), watcher_app.posted.items.len);
-    try std.testing.expect(watcher_slot.holds != null);
 }
 
 test "answerPeerMessageApproval and syncPresentedHold defer when model_requests_blocked is true" {
@@ -7150,7 +6177,7 @@ test "maybePruneStaleContacts prunes stale records and orphan locks while keepin
     try std.testing.expectEqual(@as(i64, 1_000 + stale_prune_interval_ms), state.stale_prune_next_ms);
 }
 
-test "close_latch gates drainSlot, syncWatches, and withdrawAll" {
+test "close_latch gates drainSlot and withdrawAll" {
     if (comptime !supported) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
@@ -7167,9 +6194,7 @@ test "close_latch gates drainSlot, syncWatches, and withdrawAll" {
 
     var sender = try publishTestContact(io, scope, "sender-l", "auto", "/Users/example/repo", "studio");
     defer sender.withdraw(io, scope);
-    try enqueueTestPeerMsg(io, scope, 0x970, "sender-l", "recv-latch", "after close", 1_000, false);
-    const ws = ensureWatches(alloc, slot, 1_000) orelse return error.OutOfMemory;
-    try std.testing.expect(ws.arm("sender-l", io_mod.milliTimestamp()));
+    try enqueueTestPeerMsg(io, scope, 0x970, "sender-l", "recv-latch", "after close", 1_000);
 
     close_latch.close();
     defer close_latch.resetForTest();
@@ -7177,9 +6202,8 @@ test "close_latch gates drainSlot, syncWatches, and withdrawAll" {
     const chat: FakeDrainRuntime.Chat = .{ .id = "recv-latch", .title = "r", .mode = "auto", .state = .idle, .agent = &app.main_agent };
     FakeDrainRuntime.drainSlot(&app, slot, chat, scope, 1_000, 1_000);
     try std.testing.expectEqual(@as(usize, 0), app.posted.items.len);
-    FakeDrainRuntime.syncWatches(&app, slot, chat, scope, 2_000, io_mod.milliTimestamp());
     FakeDrainRuntime.withdrawAll(&app);
-    try std.testing.expect(!intercom.hasPendingMail(io, scope, "sender-l"));
+    try std.testing.expect(intercom.hasPendingMail(io, scope, "recv-latch"));
     try std.testing.expect(app.intercom.slots != null);
 }
 
@@ -7203,8 +6227,8 @@ test "reconcilePendingInFlight prunes missing unpersisted entries, backoff caps 
 
     const m1 = "00000000000000000000000000000981";
     const m2 = "00000000000000000000000000000982";
-    try enqueueTestPeerMsg(io, scope, 0x981, "sender-r", "recv-rec", "gone", 1_000, false);
-    try enqueueTestPeerMsg(io, scope, 0x982, "sender-r", "recv-rec", "still here", 1_001, false);
+    try enqueueTestPeerMsg(io, scope, 0x981, "sender-r", "recv-rec", "gone", 1_000);
+    try enqueueTestPeerMsg(io, scope, 0x982, "sender-r", "recv-rec", "still here", 1_001);
     const chat: FakeDrainRuntime.Chat = .{ .id = "recv-rec", .title = "r", .mode = "auto", .state = .idle, .agent = &app.main_agent };
     FakeDrainRuntime.drainSlot(&app, slot, chat, scope, 1_000, 1_000);
     const inflight = slot.pending_in_flight orelse return error.TestUnexpectedResult;
