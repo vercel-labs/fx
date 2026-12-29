@@ -7404,10 +7404,7 @@ describe("theme monitor synthetic reply-hold provenance on a direct PTY", () => 
       while (Date.now() < outcomeDeadline) {
         if (existsSync(marker)) break;
         const tail = readTrace(tracePath).slice(traceMark);
-        if (
-          tail.includes("dropped replayed control-string byte") ||
-          (opts.suffix === "]5" && tail.includes("orphan control string entered"))
-        ) {
+        if (tail.includes("dropped replayed control-string byte")) {
           sawDropped = true;
           break;
         }
