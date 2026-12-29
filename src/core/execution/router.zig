@@ -32,7 +32,7 @@ pub fn prepareAuthorizedRoute(
     return switch (authority) {
         .direct_only => |fingerprint| blk: {
             if (!fingerprint.matches(command_ctx)) return error.CommandAdmissionChanged;
-            if (!host_target.is_wasm and command_ctx.placement != .local) break :blk try placedRoute(alloc, command_ctx, null);
+            if (command_ctx.placement != .local) return error.CommandAdmissionChanged;
             var admission = command_effect.plan(
                 alloc,
                 command_ctx.command,
@@ -296,7 +296,7 @@ test "router executes direct plan without consulting approved shell capacity" {
     );
 }
 
-test "router sends a placed command to its provider invocation for either authority" {
+test "router requires shell authority for a placed command and sends it to its provider" {
     const provider = [_][]const u8{"/opt/fx/vercel.sh"};
     const sandbox: launch.Launch = .{
         .provider = &provider,
@@ -308,15 +308,10 @@ test "router sends a placed command to its provider invocation for either author
     ctx.placement = .remote;
     ctx.sandbox = &sandbox;
 
-    var direct = try prepareAuthorizedRoute(std.testing.allocator, ctx, directAuthority(ctx));
-    defer direct.deinit(std.testing.allocator);
-    try std.testing.expect(direct == .approved_shell);
-    try std.testing.expectEqualStrings(
-        "exec /opt/fx/vercel.sh run --mode remote --root /tmp --cwd /tmp --state /tmp/state -- pwd",
-        direct.approved_shell.run_command.?,
+    try std.testing.expectError(
+        error.CommandAdmissionChanged,
+        prepareAuthorizedRoute(std.testing.allocator, ctx, directAuthority(ctx)),
     );
-    try std.testing.expectEqual(@as(?i64, 2500), direct.approved_shell.termination_grace_ms);
-    try std.testing.expectEqualStrings("pwd", direct.approved_shell.command_ctx.command);
 
     var shell = try prepareAuthorizedRoute(
         std.testing.allocator,
@@ -325,14 +320,19 @@ test "router sends a placed command to its provider invocation for either author
     );
     defer shell.deinit(std.testing.allocator);
     try std.testing.expect(shell == .approved_shell);
-    try std.testing.expectEqualStrings(direct.approved_shell.run_command.?, shell.approved_shell.run_command.?);
+    try std.testing.expectEqualStrings(
+        "exec /opt/fx/vercel.sh run --mode remote --root /tmp --cwd /tmp --state /tmp/state -- pwd",
+        shell.approved_shell.run_command.?,
+    );
+    try std.testing.expectEqual(@as(?i64, 2500), shell.approved_shell.termination_grace_ms);
+    try std.testing.expectEqualStrings("pwd", shell.approved_shell.command_ctx.command);
 }
 
-test "router refuses a placed command without a sandbox launch" {
+test "router refuses a placed command with direct-only authority or without a sandbox launch" {
     var ctx = context("zig build test", false);
     ctx.placement = .isolated;
     try std.testing.expectError(
-        error.SandboxUnavailable,
+        error.CommandAdmissionChanged,
         prepareAuthorizedRoute(std.testing.allocator, ctx, directAuthority(ctx)),
     );
     try std.testing.expectError(
