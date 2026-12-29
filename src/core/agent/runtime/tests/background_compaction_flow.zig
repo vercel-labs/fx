@@ -821,7 +821,7 @@ const OwnedHistory = struct {
                 const kept = turn.compacted_summary.kept_turns;
                 const keep_start = self.turns.items.len -| kept;
                 for (self.turns.items[0..keep_start]) |old| types.freeHistoryTurn(self.alloc, old);
-                std.mem.copyForwards(HistoryTurn, self.turns.items[0 .. self.turns.items.len - keep_start], self.turns.items[keep_start..]);
+                @memmove(self.turns.items[0 .. self.turns.items.len - keep_start], self.turns.items[keep_start..]);
                 self.turns.items.len -= keep_start;
                 try self.turns.insert(self.alloc, 0, try types.dupeHistoryTurn(self.alloc, turn));
             } else {
@@ -853,10 +853,7 @@ fn expectTraceEventsInOrder(trace: []const u8, events: []const WatchEvent) !void
     var cursor: usize = 0;
     for (events) |ev| {
         const needle = ev.needle();
-        const found = std.mem.findPos(u8, trace, cursor, needle) orelse {
-            std.debug.print("missing or out-of-order trace event: {s}\ntrace:\n{s}\n", .{ needle, trace });
-            return error.TestExpectedTraceEvent;
-        };
+        const found = std.mem.findPos(u8, trace, cursor, needle) orelse return error.TestExpectedTraceEvent;
         cursor = found + needle.len;
     }
 }
@@ -1119,7 +1116,6 @@ const ValidationMutation = enum {
 };
 
 fn expectDiscardOnMutation(alloc: Allocator, mutation: ValidationMutation) !void {
-    errdefer std.debug.print("S3 failed mutation: {s}\n", .{@tagName(mutation)});
     compactor.resetTraceForTest();
     defer compactor.resetTraceForTest();
 

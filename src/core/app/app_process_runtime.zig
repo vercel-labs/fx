@@ -272,7 +272,7 @@ pub fn Runtime(comptime App: type) type {
             // Last, after the loop's own last event: the exit waits for this
             // with its deadline (`Agent.waitWorkerEnded`).
             defer markWorkerEnded(agent);
-            defer agent.session.agent.leaveBgCompaction(std.heap.c_allocator);
+            defer if (comptime @hasField(@TypeOf(agent.*), "session")) agent.session.agent.leaveBgCompaction(std.heap.c_allocator);
             workerLoop(app, agent) catch |err| {
                 const body = formatErrorBody(std.heap.c_allocator, "fx hit an internal error", err) catch return;
                 defer std.heap.c_allocator.free(body);

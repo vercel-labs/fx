@@ -10,7 +10,7 @@ const { FAMILIES, isCompactionRequest, isFxSummaryRequest, lastUserText, leading
 const { TmuxSession, nonRepeatingText, shellQuote, tmuxAvailable } = await import("./tmux-helpers");
 const { bunSpawnFx, bunSpawnFxSync } = await import("./fx-spawn");
 const { FX_BIN, makeSkillFixtureRoot } = await import("../evals/eval-helpers");
-const { shouldRunAsyncCompaction } = await import("./async-compaction-fuzz-helper");
+const { shouldRunAsyncCompaction, waitForFileMatch } = await import("./async-compaction-fuzz-helper");
 type Gateway = ReturnType<typeof startProviderGateway>;
 
 // Claude 4.6 and later, and OpenAI GPT-6 and later, bind each reply's
@@ -3023,7 +3023,6 @@ test("a nested folder with the root's AGENTS.md gets a same-as reference in the 
 // b3e6502eb9 because soft-threshold Turn 3 launches no background compaction
 // (RULES V4).
 {
-  const { watch } = await import("node:fs");
   const { resolve } = await import("node:path");
   const { AcpSession } = await import("./acp-helper");
 
@@ -3134,31 +3133,6 @@ test("a nested folder with the root's AGENTS.md gets a same-as reference in the 
     };
   }
 
-  function waitForTraceMatch(root: string, pattern: RegExp, cleanups: Array<() => void>): Promise<string> {
-    const tracePath = join(root, "trace.log");
-    const initial = trace(root).match(pattern);
-    if (initial) return Promise.resolve(initial[0]);
-    return new Promise<string>((resolveMatch) => {
-      let done = false;
-      let watcher: ReturnType<typeof watch> | undefined;
-      const check = () => {
-        if (done) return;
-        const hit = trace(root).match(pattern);
-        if (!hit) return;
-        done = true;
-        watcher?.close();
-        resolveMatch(hit[0]);
-      };
-      watcher = watch(existsSync(tracePath) ? tracePath : root, { persistent: false }, check);
-      cleanups.push(() => {
-        if (done) return;
-        done = true;
-        watcher?.close();
-      });
-      check();
-    });
-  }
-
   // With context_window=400_000, max_tokens=8192, FX_AUTO_COMPACT_PERCENT=10:
   // usable=391_808, compact_at=39_180, fixed≈4_350, duePoint≈43_095.
   // - Turn 1 reply (~17k tokens): total ≈ 21.4k (44% of duePoint - fixed).
@@ -3209,12 +3183,11 @@ test("a nested folder with the root's AGENTS.md gets a same-as reference in the 
           AI_GATEWAY_API_KEY: "synthetic-provider-compaction", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1",
           ...sanitizerOptions(),
           FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: family.model, FX_AUTO_COMPACT_PERCENT: "10",
-          FX_TRACE_LOG: join(root, "trace.log"),
+          FX_TRACE_LOG: join(root, "trace.log"), FX_TRACE_SCOPES: "context_compaction",
           FX_GATEWAY_BASE_URL: proxy.baseUrl, FX_GATEWAY_CHAT_URL: proxy.chatUrl,
           FX_TEST_GATEWAY_CHAT_URL: proxy.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${proxy.baseUrl}/coding-agent/v1/models`,
         };
         const acp = new AcpSession({ bin: FX_BIN, cwd, env, args: ["--full-access"], timeoutMs: 12_000 });
-        const cleanups: Array<() => void> = [];
         const agentTextSince = (from: number) =>
           acp.notifications
             .slice(from)
@@ -3292,8 +3265,11 @@ test("a nested folder with the root's AGENTS.md gets a same-as reference in the 
           const blockKey = finishedCompaction.block ?? compactionReq.block;
           expect(blockKey).toBeTruthy();
 
-          const terminalBgEvent = await waitForTraceMatch(root, /\b(bg_done|bg_discard|bg_cancel|bg_unavailable|bg_skip_cap)\b/, cleanups);
-          expect(terminalBgEvent).toBe("bg_done");
+          const terminalPattern = /\b(bg_done|bg_discard|bg_cancel|bg_unavailable|bg_skip_cap)\b/;
+          const tracePath = join(root, "trace.log");
+          const matched = await waitForFileMatch(tracePath, (text) => terminalPattern.test(text), 10_000);
+          expect(matched, `E1: timed out waiting 10s for terminal bg compaction trace event in ${tracePath}`).toBe(true);
+          expect(trace(root).match(terminalPattern)?.[0]).toBe("bg_done");
 
           const turn4Mark = acp.notifications.length;
           const beforeTurn4 = started.observed.length;
@@ -3341,7 +3317,6 @@ test("a nested folder with the root's AGENTS.md gets a same-as reference in the 
           expect(started.edits).toEqual([]);
           passed = true;
         } finally {
-          for (const cleanup of cleanups) cleanup();
           proxy.compactionHold.resolve(undefined);
           await acp.close().catch(() => {});
           proxy.stop();
@@ -3352,7 +3327,7 @@ test("a nested folder with the root's AGENTS.md gets a same-as reference in the 
           }
         }
       },
-      15_000,
+      30_000,
     );
   }
 }

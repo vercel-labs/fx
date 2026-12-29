@@ -303,7 +303,7 @@ const Host = struct {
 
     fn noteViolationLocked(self: *Host, comptime fmt: []const u8, args: anytype) void {
         if (self.last_violation_len != 0) return;
-        const written = std.fmt.bufPrint(&self.last_violation_buf, fmt, args) catch
+        const written = std.mem.print(&self.last_violation_buf, fmt, args) catch
             self.last_violation_buf[0..self.last_violation_buf.len];
         self.last_violation_len = written.len;
     }
@@ -511,10 +511,10 @@ const Host = struct {
                 };
                 if (request.provider_options.compaction) |kind| switch (kind) {
                     .openai => {
-                        const id = std.fmt.bufPrint(&tag.block_id_buf, "BGCMP_ID_{d:0>4}", .{seq}) catch unreachable;
-                        const secret = std.fmt.bufPrint(&tag.block_secret_buf, "BGCMP_ENC_{d:0>4}", .{seq}) catch unreachable;
-                        const content = std.fmt.bufPrint(&tag.content_buf, "Compacted.", .{}) catch unreachable;
-                        const json = std.fmt.bufPrint(
+                        const id = std.mem.print(&tag.block_id_buf, "BGCMP_ID_{d:0>4}", .{seq}) catch unreachable;
+                        const secret = std.mem.print(&tag.block_secret_buf, "BGCMP_ENC_{d:0>4}", .{seq}) catch unreachable;
+                        const content = std.mem.print(&tag.content_buf, "Compacted.", .{}) catch unreachable;
+                        const json = std.mem.print(
                             &tag.provider_json_buf,
                             "[{{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{{\"openai\":{{\"itemId\":\"{s}\",\"encryptedContent\":\"{s}\"}}}}}}]",
                             .{ id, secret },
@@ -531,10 +531,10 @@ const Host = struct {
                         };
                     },
                     .anthropic => {
-                        const sig = std.fmt.bufPrint(&tag.block_id_buf, "BGCMP_SIG_{d:0>4}", .{seq}) catch unreachable;
-                        const marker = std.fmt.bufPrint(&tag.summary_marker_buf, "BGCMP_ANT_{d:0>4}", .{seq}) catch unreachable;
-                        const content = std.fmt.bufPrint(&tag.content_buf, "{s}", .{marker}) catch unreachable;
-                        const json = std.fmt.bufPrint(
+                        const sig = std.mem.print(&tag.block_id_buf, "BGCMP_SIG_{d:0>4}", .{seq}) catch unreachable;
+                        const marker = std.mem.print(&tag.summary_marker_buf, "BGCMP_ANT_{d:0>4}", .{seq}) catch unreachable;
+                        const content = std.mem.print(&tag.content_buf, "{s}", .{marker}) catch unreachable;
+                        const json = std.mem.print(
                             &tag.provider_json_buf,
                             "[{{\"type\":\"text\",\"offset\":0,\"length\":{d},\"providerOptions\":{{\"anthropic\":{{\"type\":\"compaction\",\"signature\":\"{s}\"}}}}}}]",
                             .{ content.len, sig },
@@ -549,8 +549,8 @@ const Host = struct {
                         };
                     },
                 };
-                const marker = std.fmt.bufPrint(&tag.summary_marker_buf, "BGCMP_SUM_{d:0>4}", .{seq}) catch unreachable;
-                const content = std.fmt.bufPrint(&tag.content_buf, "Turn 1\nIn between: {s}.", .{marker}) catch unreachable;
+                const marker = std.mem.print(&tag.summary_marker_buf, "BGCMP_SUM_{d:0>4}", .{seq}) catch unreachable;
+                const content = std.mem.print(&tag.content_buf, "Turn 1\nIn between: {s}.", .{marker}) catch unreachable;
                 tag.summary_marker_len = marker.len;
                 tag.content_len = content.len;
                 break :blk .{ .content = tag.content() };
@@ -657,7 +657,7 @@ const Host = struct {
             const slot = self.gateway.index;
             if (needs_tool) {
                 const storage = &self.main_storage[slot];
-                const id = std.fmt.bufPrint(&storage.call_id_buf, "bg_call_{d:0>4}", .{slot}) catch unreachable;
+                const id = std.mem.print(&storage.call_id_buf, "bg_call_{d:0>4}", .{slot}) catch unreachable;
                 storage.calls[0] = support.toolCall(id, "read_file", "{\"path\":\"note.txt\"}");
                 completion = .{
                     .content = filler_buf[0..filler_bytes],
@@ -830,22 +830,12 @@ const Host = struct {
 
     fn checkInvariants(self: *Host, prev_expected_raw_len: usize, allow_shrink: bool) !void {
         const io = io_mod.getIo();
-        if (self.max_bg_in_flight.load(.seq_cst) > 1) {
-            std.debug.print("bg_compaction_fuzz: S6 violation max_bg_in_flight={d}\n", .{self.max_bg_in_flight.load(.seq_cst)});
-            return error.ConcurrentBackgroundCompaction;
-        }
-        if (self.illegal_mutation_count.load(.seq_cst) != 0) {
-            self.printLastViolation("S2");
-            return error.MutationOutsideSpliceWindow;
-        }
+        if (self.max_bg_in_flight.load(.seq_cst) > 1) return error.ConcurrentBackgroundCompaction;
+        if (self.illegal_mutation_count.load(.seq_cst) != 0) return error.MutationOutsideSpliceWindow;
         if (self.stale_block_violations.load(.seq_cst) != 0 or self.stale_commit_violations.load(.seq_cst) != 0) {
-            self.printLastViolation("S3");
             return error.StaleCompactionBlock;
         }
-        if (self.post_snapshot_loss_violations.load(.seq_cst) != 0) {
-            self.printLastViolation("C1");
-            return error.PostSnapshotTurnLost;
-        }
+        if (self.post_snapshot_loss_violations.load(.seq_cst) != 0) return error.PostSnapshotTurnLost;
 
         self.state_mutex.lockUncancelable(io);
         defer self.state_mutex.unlock(io);
@@ -855,53 +845,26 @@ const Host = struct {
                 self.committed_compactions != self.committed_compactions_at_uncertain or
                 historyDigest(self.session.agent.history.items) != self.history_digest_at_uncertain)
             {
-                std.debug.print("bg_compaction_fuzz: RULES H1 violation: history mutated after SessionPersistenceUncertain\n", .{});
                 return error.CommitAfterPersistenceUncertain;
             }
         }
 
         // At most one compacted_summary, and only at index 0.
         for (self.session.agent.history.items, 0..) |turn, i| {
-            if (turn == .compacted_summary and i != 0) {
-                std.debug.print("bg_compaction_fuzz: C1 violation: compacted_summary at index {d}\n", .{i});
-                return error.MisplacedCompactionSummary;
-            }
+            if (turn == .compacted_summary and i != 0) return error.MisplacedCompactionSummary;
         }
 
         // Raw user turns must be strictly increasing, duplicate-free, and an
         // exact contiguous suffix of `expected_turns`.
         var actual: [max_expected_turns]u32 = undefined;
         const actual_len = collectRawUserSeqs(self.session.agent.history.items, &actual);
-        if (!allow_shrink and actual_len < prev_expected_raw_len) {
-            std.debug.print("bg_compaction_fuzz: C1 violation: raw turns shrank {d} -> {d} without compaction\n", .{ prev_expected_raw_len, actual_len });
-            return error.UnexpectedHistoryShrink;
-        }
-        if (actual_len > self.expected_len) {
-            std.debug.print("bg_compaction_fuzz: C1 violation: actual_len={d} > expected_len={d}\n", .{ actual_len, self.expected_len });
-            return error.UnexpectedExtraTurn;
-        }
+        if (!allow_shrink and actual_len < prev_expected_raw_len) return error.UnexpectedHistoryShrink;
+        if (actual_len > self.expected_len) return error.UnexpectedExtraTurn;
         const suffix_start = self.expected_len - actual_len;
         for (actual[0..actual_len], 0..) |seq, i| {
-            if (i > 0 and seq <= actual[i - 1]) {
-                std.debug.print("bg_compaction_fuzz: C1 violation: duplicate/out-of-order turn {d} after {d}\n", .{ seq, actual[i - 1] });
-                return error.DuplicateOrReorderedTurn;
-            }
+            if (i > 0 and seq <= actual[i - 1]) return error.DuplicateOrReorderedTurn;
             const expected_seq = self.expected_turns[suffix_start + i];
-            if (seq != expected_seq) {
-                std.debug.print("bg_compaction_fuzz: C1 violation: expected turn {d}, got {d}\n", .{ expected_seq, seq });
-                return error.TurnSequenceMismatch;
-            }
-        }
-    }
-
-    fn printLastViolation(self: *Host, tag: []const u8) void {
-        const io = io_mod.getIo();
-        self.state_mutex.lockUncancelable(io);
-        defer self.state_mutex.unlock(io);
-        if (self.last_violation_len > 0) {
-            std.debug.print("bg_compaction_fuzz: {s}\n", .{self.last_violation_buf[0..self.last_violation_len]});
-        } else {
-            std.debug.print("bg_compaction_fuzz: {s} invariant violation\n", .{tag});
+            if (seq != expected_seq) return error.TurnSequenceMismatch;
         }
     }
 
@@ -942,7 +905,7 @@ const Host = struct {
         const seq = self.next_turn_seq;
         self.next_turn_seq += 1;
         var prompt_buf: [64]u8 = undefined;
-        const prompt_text = std.fmt.bufPrint(&prompt_buf, "{s}{d:0>4} please respond briefly.", .{ user_turn_prefix, seq }) catch unreachable;
+        const prompt_text = std.mem.print(&prompt_buf, "{s}{d:0>4} please respond briefly.", .{ user_turn_prefix, seq }) catch unreachable;
 
         const cur_tokens = self.estimateCurrentHistoryTokens();
         var filler_bytes: usize = 0;
@@ -1027,21 +990,14 @@ const Host = struct {
 
         const now_uncertain = self.persistence_uncertain.load(.acquire);
         if (result) |_| {
-            if (was_uncertain or now_uncertain) {
-                std.debug.print("bg_compaction_fuzz: RULES H1 violation: turn returned ok after SessionPersistenceUncertain\n", .{});
-                return error.UncertainPersistenceSwallowed;
-            }
+            if (was_uncertain or now_uncertain) return error.UncertainPersistenceSwallowed;
         } else |err| {
             if (was_uncertain or now_uncertain) {
-                if (err != error.SessionPersistenceUncertain) {
-                    std.debug.print("bg_compaction_fuzz: RULES H1 violation: expected SessionPersistenceUncertain, got {s}\n", .{@errorName(err)});
-                    return err;
-                }
+                if (err != error.SessionPersistenceUncertain) return err;
                 return;
             }
             if (self.no_space_triggered_in_turn and err == error.NoSpaceLeft) return;
             if (err == error.ContextCapacityExceeded) return;
-            std.debug.print("bg_compaction_fuzz: unexpected turn error: {s}\n", .{@errorName(err)});
             return err;
         }
     }
@@ -1267,7 +1223,6 @@ fn runOpcodeSequenceWithAllocator(alloc: Allocator, opcodes: []const u8) !RunSta
                 host.history_mutation_count.load(.seq_cst) != before_mutations or
                 host.snapshotDigest() != before_digest)
             {
-                std.debug.print("bg_compaction_fuzz: S2 violation during non-turn opcode {s}\n", .{@tagName(op)});
                 return error.MutationOutsideSpliceWindow;
             }
         }
@@ -1291,10 +1246,7 @@ fn runOpcodeSequence(opcodes: []const u8) !RunStats {
     const outcome = runOpcodeSequenceWithAllocator(std.testing.allocator, opcodes);
     const leaks = std.testing.allocator_instance.deinit();
     std.testing.allocator_instance = saved;
-    if (leaks != 0) {
-        std.debug.print("bg_compaction_fuzz: {d} leaked allocation(s)\n", .{leaks});
-        return error.LeakedAllocation;
-    }
+    if (leaks != 0) return error.LeakedAllocation;
     return outcome;
 }
 
