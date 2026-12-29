@@ -8,10 +8,12 @@ const words = @import("words.zig");
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const max_json_depth: usize = 256;
-/// One problem that stops an event or one hook from running.
+/// One problem in a hook file. It stops an event or one hook from running, unless `hook_runs`.
 pub const Problem = struct {
     place: Place,
     wrong: Wrong,
+    /// Whether the hook still runs, for its other tools.
+    hook_runs: bool = false,
     pub const Place = union(enum) {
         event: []const u8,
         hook: struct { event: []const u8, index: usize, id: ?[]const u8 },
@@ -266,7 +268,21 @@ fn isHookKey(key: []const u8) bool {
         std.mem.eql(u8, key, "timeout") or std.mem.eql(u8, key, "if_broken");
 }
 
-fn parseHook(arena: Allocator, tag: types.Tag, event_name: []const u8, index: usize, item: Value) Allocator.Error!HookResult {
+/// What is wrong with each tool name that can never fit a tool.
+fn wrongTools(arena: Allocator, tools: []const []const u8) Allocator.Error![]const Problem.Wrong {
+    var wrong: std.ArrayList(Problem.Wrong) = .empty;
+    for (tools) |name| {
+        if (match.fxNameFor(std.mem.trimEnd(u8, name, "*"))) |right| {
+            try wrong.append(arena, .{ .tool_name = .{ .tool = name, .right = right } });
+        } else if (!match.validPattern(name)) {
+            try wrong.append(arena, .{ .bad_tool_pattern = name });
+        }
+    }
+    return wrong.items;
+}
+
+/// Reads one hook. `notes` gets each problem that leaves the hook running.
+fn parseHook(arena: Allocator, tag: types.Tag, event_name: []const u8, index: usize, item: Value, notes: *std.ArrayList(Problem)) Allocator.Error!HookResult {
     const index_place: Problem.Place = .{ .hook = .{ .event = event_name, .index = index, .id = null } };
     const obj = switch (item) {
         .object => |object| object,
@@ -297,11 +313,10 @@ fn parseHook(arena: Allocator, tag: types.Tag, event_name: []const u8, index: us
     var tool: ?[]const []const u8 = null;
     if (obj.get("tool")) |value| {
         tool = (try toolList(arena, value)) orelse return hookFailure(place, .{ .invalid_value = "tool" });
-        for (tool.?) |name| {
-            const stem = std.mem.trimEnd(u8, name, "*");
-            if (match.fxNameFor(stem)) |right| return hookFailure(place, .{ .tool_name = .{ .tool = name, .right = right } });
-            if (!match.validPattern(name)) return hookFailure(place, .{ .bad_tool_pattern = name });
-        }
+        // A name that can never fit must not take the hook's other tools away, so then the hook stays.
+        const wrong = try wrongTools(arena, tool.?);
+        if (wrong.len > 0 and wrong.len == tool.?.len) return hookFailure(place, wrong[0]);
+        for (wrong) |one| try notes.append(arena, .{ .place = place, .wrong = one, .hook_runs = true });
     }
     var timeout: u32 = limits.default_timeout_seconds;
     if (obj.get("timeout")) |value| {
@@ -345,7 +360,7 @@ fn parseNew(arena: Allocator, hooks_obj: std.json.ObjectMap) Allocator.Error!Loa
         };
         for (items, 0..) |item, position| {
             const index = position + 1;
-            switch (try parseHook(arena, tag, event_key, index, item)) {
+            switch (try parseHook(arena, tag, event_key, index, item, &problems)) {
                 .problem => |problem| try problems.append(arena, problem),
                 .hook => |hook| {
                     if (seen_ids.contains(hook.id)) {
@@ -566,7 +581,9 @@ fn convertOldHandler(
     if (decided) |value| {
         if (value == .@"continue") try new_obj.put(arena, "if_broken", .{ .string = "continue" });
     }
-    switch (try parseHook(arena, tag, event_name, index, .{ .object = new_obj })) {
+    // The converted file is loaded next, and that load reports these notes.
+    var notes: std.ArrayList(Problem) = .empty;
+    switch (try parseHook(arena, tag, event_name, index, .{ .object = new_obj }, &notes)) {
         .problem => |problem| return .{ .problem = problem },
         .hook => |hook| {
             if (explicit_id) |given| {
@@ -1121,13 +1138,27 @@ test "C18: a tool name another agent uses is a problem that names the fx tool" {
     }
 
     const list = try parseFile(arena, "{\"hooks\":{\"PreToolUse\":[{\"id\":\"guard\",\"tool\":[\"shell\",\"Bash\"],\"command\":\"/usr/bin/true\"}]}}");
-    const list_problem = switch (list) {
-        .hooks => |value| value.problems,
+    const list_loaded = switch (list) {
+        .hooks => |value| value,
         else => return error.TestUnexpectedResult,
     };
-    try std.testing.expectEqual(@as(usize, 1), list_problem.len);
-    try std.testing.expect(list_problem[0].wrong == .tool_name);
-    try std.testing.expectEqualStrings("Bash", list_problem[0].wrong.tool_name.tool);
+    // The wrong name does not take `shell` away from the hook.
+    try std.testing.expectEqual(@as(usize, 1), list_loaded.hooks.len);
+    try std.testing.expect(match.fits(list_loaded.hooks[0], .pre_tool_use, "shell"));
+    try std.testing.expectEqual(@as(usize, 1), list_loaded.problems.len);
+    try std.testing.expectEqualStrings(
+        "~/.fx/hooks.json: hook \"guard\" has the tool \"Bash\", but fx calls it \"shell\". This hook runs for its other tools only.",
+        try written(arena, messages.writeProblem, .{ "~/.fx/hooks.json", list_loaded.problems[0] }),
+    );
+
+    const all_wrong = try parseFile(arena, "{\"hooks\":{\"PreToolUse\":[{\"id\":\"guard\",\"tool\":[\"sh*ll\",\"Bash\"],\"command\":\"/usr/bin/true\"}]}}");
+    switch (all_wrong) {
+        .hooks => |value| {
+            try std.testing.expectEqual(@as(usize, 0), value.hooks.len);
+            try std.testing.expectEqualStrings("sh*ll", value.problems[0].wrong.bad_tool_pattern);
+        },
+        else => return error.TestUnexpectedResult,
+    }
 
     const wildcard = try parseFile(arena, "{\"hooks\":{\"PreToolUse\":[{\"id\":\"guard\",\"tool\":\"Bash*\",\"command\":\"/usr/bin/true\"}]}}");
     const wildcard_loaded = switch (wildcard) {

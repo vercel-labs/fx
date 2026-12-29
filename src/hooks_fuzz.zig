@@ -63,6 +63,14 @@ fn expectSameTool(expected: ?[]const []const u8, actual: ?[]const []const u8) !v
     for (expected.?, actual.?) |want, got| try std.testing.expectEqualStrings(want, got);
 }
 
+/// fx wrote this file, so its only problems are notes on a tool name that can never fit, in a hook that still runs.
+fn expectNoHookLost(problems: []const hooks.Problem) !void {
+    for (problems) |problem| {
+        try std.testing.expect(problem.hook_runs);
+        try std.testing.expect(problem.wrong == .tool_name or problem.wrong == .bad_tool_pattern);
+    }
+}
+
 fn fuzzHookFileParseV2(_: void, smith: *std.testing.Smith) !void {
     var buffer: [hook_file_parse_v2_buffer_bytes]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
@@ -85,7 +93,7 @@ fn fuzzHookFileParseV2(_: void, smith: *std.testing.Smith) !void {
                 .hooks => |value| value,
                 .old_format, .refused => return error.TestUnexpectedResult,
             };
-            try std.testing.expectEqual(@as(usize, 0), rewrote.problems.len);
+            try expectNoHookLost(rewrote.problems);
             try expectSameHooks(rewrote.hooks, loaded.hooks);
         },
         .old_format => |old| {
@@ -94,14 +102,14 @@ fn fuzzHookFileParseV2(_: void, smith: *std.testing.Smith) !void {
                 .hooks => |value| value,
                 .old_format, .refused => return error.TestUnexpectedResult,
             };
-            try std.testing.expectEqual(@as(usize, 0), loaded.problems.len);
+            try expectNoHookLost(loaded.problems);
             const text = try hooks.file.writeNewFile(arena, loaded.hooks);
             const third = try hooks.parseFile(arena, text);
             const rewrote = switch (third) {
                 .hooks => |value| value,
                 .old_format, .refused => return error.TestUnexpectedResult,
             };
-            try std.testing.expectEqual(@as(usize, 0), rewrote.problems.len);
+            try expectNoHookLost(rewrote.problems);
             try expectSameHooks(rewrote.hooks, loaded.hooks);
         },
         .refused => {},

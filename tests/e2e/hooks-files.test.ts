@@ -539,6 +539,7 @@ describe("[dev-experiment:hooks] the hook file", () => {
           ...wrong.map((tool, index) => ({ id: `wrong-${index}`, tool, command: guard })),
           { id: "other-agent", tool: "Bash*", command: guard },
           { id: "right", tool: "sh*", command: world.script("right") },
+          { id: "mixed", tool: ["sh*ll", "shell"], command: world.answers("mixed", { decision: "deny", reason: "mixed list" }) },
         ],
       },
     });
@@ -548,7 +549,11 @@ describe("[dev-experiment:hooks] the hook file", () => {
       expectMessageOnce(turn, `~/.fx/hooks.json: hook "wrong-${index}" has the tool "${tool}", but a tool is one name, with a "*" only at its end. This hook does not run.`, "C21");
     }
     expectMessageOnce(turn, '~/.fx/hooks.json: hook "other-agent" has the tool "Bash*", but fx calls it "shell". This hook does not run.', "C21");
+    // A wrong name in a list does not take the hook's other tools away.
+    expectMessageOnce(turn, '~/.fx/hooks.json: hook "mixed" has the tool "sh*ll", but a tool is one name, with a "*" only at its end. This hook runs for its other tools only.', "C21");
     expectHookRan(world, "right");
+    expectHookRan(world, "mixed");
+    expect(existsSync(world.toolRan)).toBe(false);
     expect(world.runsOf("guard").length).toBe(0);
   }, HOOK_TIMEOUT);
 

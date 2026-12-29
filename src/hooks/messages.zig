@@ -153,7 +153,7 @@ pub fn writeProblem(writer: *Writer, file_name: []const u8, problem: file.Proble
             try writePlace(writer, problem.place);
             try writer.writeByte(' ');
             try writeWrong(writer, problem.wrong);
-            try writer.writeAll(". This hook does not run.");
+            try writer.writeAll(if (problem.hook_runs) ". This hook runs for its other tools only." else ". This hook does not run.");
         },
     }
 }
