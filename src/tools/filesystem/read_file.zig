@@ -1876,3 +1876,57 @@ test "read_file_streaming_bounded matches exact prefix and covers_full flag on f
         }) ++ @import("fuzz_corpus").read_file_streaming_bounded.*),
     });
 }
+
+test "seeded fuzz: read_file and edit_file refuse non-null for_edit and edit_range, and null asks for nothing" {
+    const alloc = std.testing.allocator;
+    const edit_file_tool = @import("edit_file.zig");
+    var prng: std.Random.DefaultPrng = .init(0x4d92b7e1);
+    const rand = prng.random();
+    const removed = [_][]const u8{ "for_edit", "edit_range" };
+    const values = [_][]const u8{ "true", "false", "null", "1", "0", "\"x\"", "\"\"", "{}", "[]", "\"v1:1:1:00\"" };
+    var iteration: usize = 0;
+    while (iteration < 20_000) : (iteration += 1) {
+        const is_edit = rand.boolean();
+        var json: std.ArrayList(u8) = .empty;
+        defer json.deinit(alloc);
+        try json.appendSlice(alloc, if (is_edit) "{\"path\":\"a.txt\",\"old_string\":\"a\",\"new_string\":\"b\"" else "{\"path\":\"a.txt\"");
+        if (!is_edit and rand.boolean()) try json.appendSlice(alloc, ",\"start_line\":2,\"line_count\":3");
+        var refused = [_]bool{ false, false };
+        for (removed, 0..) |key, k| {
+            if (rand.boolean()) continue;
+            const value = values[rand.uintLessThan(usize, values.len)];
+            const part = try alloc.print(",\"{s}\":{s}", .{ key, value });
+            defer alloc.free(part);
+            try json.appendSlice(alloc, part);
+            refused[k] = !std.mem.eql(u8, value, "null");
+        }
+        try json.append(alloc, '}');
+        const decoded = if (is_edit)
+            try edit_file_tool.decode(.{ .allocator = alloc }, json.items)
+        else
+            try decode(.{ .allocator = alloc }, json.items);
+        switch (decoded) {
+            .input => |input| {
+                input.deinit(alloc);
+                if (refused[0] or refused[1]) {
+                    std.debug.print("accepted a removed field: {s}\n", .{json.items});
+                    return error.TestUnexpectedResult;
+                }
+            },
+            .failure => |reason| {
+                defer alloc.free(reason);
+                if (!refused[0] and !refused[1]) {
+                    std.debug.print("refused {s}: {s}\n", .{ json.items, reason });
+                    return error.TestUnexpectedResult;
+                }
+                for (removed, refused) |key, want| {
+                    if (!want) continue;
+                    if (std.mem.find(u8, reason, key) == null) {
+                        std.debug.print("refusal of {s} does not name {s}: {s}\n", .{ json.items, key, reason });
+                        return error.TestUnexpectedResult;
+                    }
+                }
+            },
+        }
+    }
+}
