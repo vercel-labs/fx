@@ -42,6 +42,7 @@ const vercel_model_policy = @import("vercel_model_policy.zig");
 const vercel_protocol = @import("vercel_protocol.zig");
 const gateway_base_url = @import("../core/shared/gateway_base_url.zig");
 const gateway_endpoint = @import("../core/gateway_endpoint/gateway_endpoint.zig");
+const gateway_reporting = @import("../core/shared/gateway_reporting.zig");
 const raw_answer_testing = @import("raw_answer_testing.zig");
 const host_transport_testing = @import("host_transport_testing.zig");
 
@@ -3135,14 +3136,20 @@ fn streamGatewayCompletionCoreWithOptions(
         request_headers.authorization = .{ .override = auth_header.? };
     }
 
-    var extra_headers_buf: [gateway_extra_headers_max]std.http.Header = undefined;
-    const extra_headers = gatewayExtraHeaders(
+    var extra_headers_buf: [gateway_extra_headers_max + if (experiment_build.native) gateway_reporting.max_headers else 0]std.http.Header = undefined;
+    var reporting_storage: gateway_reporting.Storage = undefined;
+    if (comptime !experiment_build.native) _ = &reporting_storage;
+    const base_headers = gatewayExtraHeaders(
         &extra_headers_buf,
         model,
         request.team,
         request.session_id,
         request.agent_trace,
     );
+    const extra_headers = if (comptime experiment_build.native)
+        extra_headers_buf[0 .. base_headers.len + gateway_reporting.appendCurrentHeaders(extra_headers_buf[base_headers.len..], &reporting_storage, .gateway_stream, request.trace_ctx)]
+    else
+        base_headers;
 
     if (request.admission) |admission| try admission.admit();
     var attempt: usize = 0;

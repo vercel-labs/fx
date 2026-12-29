@@ -744,7 +744,14 @@ pub const RefusedEnvOverride = enum {
     permission_mode,
     max_agent_steps,
     auto_compact_percent,
+    pub const variable = refused_env.variable;
+    pub const rule = refused_env.rule;
+    pub const accepts = refused_env.accepts;
+    pub const startupError = refused_env.startupError;
+    pub const fromErrorName = refused_env.fromErrorName;
+};
 
+const refused_env = struct {
     const Error = error{
         InvalidProviderOrderOverride,
         InvalidProviderStrictOverride,
@@ -755,7 +762,7 @@ pub const RefusedEnvOverride = enum {
         InvalidAutoCompactPercentOverride,
     };
 
-    pub fn variable(self: RefusedEnvOverride) []const u8 {
+    fn variable(self: RefusedEnvOverride) []const u8 {
         return switch (self) {
             .provider_order => "FX_PROVIDER_ORDER",
             .provider_strict => "FX_PROVIDER_STRICT",
@@ -769,14 +776,14 @@ pub const RefusedEnvOverride = enum {
 
     /// What the variable accepts, such as "FX_PERMISSION_MODE accepts ask,
     /// auto, or full-access".
-    pub fn rule(self: RefusedEnvOverride) []const u8 {
+    fn rule(self: RefusedEnvOverride) []const u8 {
         return switch (self) {
             inline else => |override| comptime override.variable() ++ " accepts " ++ override.accepts(),
         };
     }
 
     /// The values the variable takes, such as "ask, auto, or full-access".
-    pub fn accepts(self: RefusedEnvOverride) []const u8 {
+    fn accepts(self: RefusedEnvOverride) []const u8 {
         return switch (self) {
             .provider_order => provider_order.text_rule,
             .provider_strict, .ultrafast_mode => env_bool_words,
@@ -788,7 +795,7 @@ pub const RefusedEnvOverride = enum {
     }
 
     /// The error startup refuses the value with.
-    pub fn startupError(self: RefusedEnvOverride) Error {
+    fn startupError(self: RefusedEnvOverride) Error {
         return switch (self) {
             .provider_order => error.InvalidProviderOrderOverride,
             .provider_strict => error.InvalidProviderStrictOverride,
@@ -801,7 +808,7 @@ pub const RefusedEnvOverride = enum {
     }
 
     /// The override a startup error name refuses, or null for another name.
-    pub fn fromErrorName(name: []const u8) ?RefusedEnvOverride {
+    fn fromErrorName(name: []const u8) ?RefusedEnvOverride {
         inline for (comptime std.enums.values(RefusedEnvOverride)) |override| {
             if (std.mem.eql(u8, name, @errorName(override.startupError()))) return override;
         }

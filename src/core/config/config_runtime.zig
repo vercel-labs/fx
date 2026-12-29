@@ -11,6 +11,7 @@ const host_target = @import("../hosts/target.zig");
 const net_proxy = if (build_options.libfx) struct {} else @import("../shared/net_proxy.zig");
 const gateway_base_url = @import("../shared/gateway_base_url.zig");
 const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
+const gateway_reporting = @import("../shared/gateway_reporting.zig");
 const provider_order = @import("../shared/provider_order.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const provider_catalog = @import("../auth/provider_catalog.zig");
@@ -1233,6 +1234,7 @@ pub fn loadMergedSettingsDetailedFor(
         debug_trace.logf("config", "refusing invalid FX_AUTO_COMPACT_PERCENT value", .{});
         refused.insert(.auto_compact_percent);
     }
+    if (comptime experiment_build.native) _ = gateway_reporting.validateEnv();
     var refused_overrides = refused.iterator();
     while (refused_overrides.next()) |override| {
         try diagnostics.append(alloc, .{ .layer = .user, .cause = refusedCause(override) });

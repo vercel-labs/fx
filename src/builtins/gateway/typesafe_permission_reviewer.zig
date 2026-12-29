@@ -21,6 +21,8 @@ const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const secret = @import("../../core/auth/secret.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const gateway_client = @import("../../gateway/client.zig");
+const experiment_build = @import("../../core/config/experiment_build.zig");
+const gateway_reporting = @import("../../core/shared/gateway_reporting.zig");
 const model_capabilities = @import("../../core/config/model_capabilities.zig");
 const refusal_reason = @import("refusal_reason.zig");
 
@@ -425,7 +427,9 @@ fn sendReview(
     const auth_header = secret.allocPrint(alloc, "Bearer {s}", .{config.api_key}) catch |err| return err;
     defer secret.zeroAndFree(alloc, auth_header);
 
-    var extra_buf: [3]std.http.Header = undefined;
+    var extra_buf: [3 + if (experiment_build.native) gateway_reporting.max_headers else 0]std.http.Header = undefined;
+    var reporting_storage: gateway_reporting.Storage = undefined;
+    if (comptime !experiment_build.native) _ = &reporting_storage;
     var extra_len: usize = 0;
     if (config.via_gateway) {
         extra_buf[extra_len] = .{ .name = "ai-gateway-protocol-version", .value = "0.0.1" };
@@ -436,6 +440,7 @@ fn sendReview(
             extra_buf[extra_len] = .{ .name = "x-vercel-ai-gateway-team", .value = team };
             extra_len += 1;
         }
+        if (comptime experiment_build.native) extra_len += gateway_reporting.appendCurrentHeaders(extra_buf[extra_len..], &reporting_storage, .gateway_eval, .{});
     }
 
     // A refusal's body can quote the key, so the answer's blocks go back
