@@ -1311,7 +1311,7 @@ pub fn Runtime(comptime App: type) type {
                 if (config_runtime.clearSavedGatewayFxLoginSourceForWorkspace(app.alloc, ws_root)) |cleared| {
                     if (cleared) debug_trace.logf("auth", "credential choice cleared", .{});
                 } else |err| {
-                    debug_trace.logf("auth", "credential choice not cleared err={s}", .{@errorName(err)});
+                    debug_trace.logf("auth", "credential choice not cleared err={t}", .{err});
                 }
             };
             errdefer if (result.session_deleted) app_agents_runtime.Runtime(App).cancelAllCacheWarmers(app, "logout");
