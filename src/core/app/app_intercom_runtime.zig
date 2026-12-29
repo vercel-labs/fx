@@ -784,6 +784,13 @@ const OfferSlot = struct {
     /// Lazily allocated on the first `Allow this session` grant; freed by
     /// `resetSlot`, class flip, `resetNow`, or session transition.
     grants: ?*intercom.PeerGrantSet = null,
+    /// Sender of the latest delivered peer message on the active turn, notified
+    /// once with a local (non-waking) notice if this session blocks on a
+    /// question or permission prompt. Guarded by `State.guard_mutex`.
+    last_peer_sender_buf: [intercom.max_id_bytes]u8 = undefined,
+    last_peer_sender_len: u8 = 0,
+    last_peer_sender_hop: u8 = 0,
+    blocked_notify_sent: bool = false,
 
     fn matchesRetryId(self: *const OfferSlot, id: []const u8) bool {
         return self.retry_id_len == id.len and std.mem.eql(u8, self.retry_id_buf[0..self.retry_id_len], id);
@@ -993,6 +1000,7 @@ pub fn Runtime(comptime App: type) type {
                     pollAndDrainSlot(app, slot, chat, dir, awake_now, now, force_all or created);
                     syncPresentedHold(app, slot, chat, dir);
                     syncWatches(app, slot, chat, dir, awake_now, now);
+                    syncWaitingNotice(app, slot, chat, dir, now);
                 }
             } else {
                 state.force_drain_all = false;
@@ -1619,6 +1627,8 @@ pub fn Runtime(comptime App: type) type {
             const currently_muted = slotIsMutedLocked(slot);
             const guards_opt = slot.guards;
             const dirs_opt = state.dirs;
+            slot.last_peer_sender_len = 0;
+            slot.blocked_notify_sent = false;
             state.guard_mutex.unlock(io);
             const unmute_now = io_mod.milliTimestamp();
             var drain_outcome: MutedDrainOutcome = if (dirs_opt != null and !isCloseLatched()) .more else .failed;
@@ -1971,6 +1981,28 @@ pub fn Runtime(comptime App: type) type {
                 .body = body,
             }, true) catch |err| {
                 debug_trace.logf("intercom", "event=denied_notice_failed err={t}", .{err});
+            };
+        }
+
+        fn emitPeerWaitingNotice(app: *App, agent: *AppAgent, sender_title: []const u8, from_id: []const u8, msg_body: []const u8) void {
+            if (comptime !@hasDecl(App, "writeDomainNotice")) return;
+            var handle_buf: [intercom.max_handle_bytes]u8 = undefined;
+            const label = if (intercom.isUsableTitle(sender_title))
+                sender_title
+            else
+                intercom.formatHandle(from_id, false, &handle_buf) orelse "A peer session";
+            const is_question = std.mem.eql(u8, msg_body, waiting_question_body);
+            var body_buf: [intercom.max_id_bytes + 64]u8 = undefined;
+            const body = if (is_question)
+                std.mem.print(&body_buf, "{f} is waiting for your answer.", .{text_utils.terminalSafe(label)}) catch "A peer session is waiting for your answer."
+            else
+                std.mem.print(&body_buf, "{f} is waiting for your approval.", .{text_utils.terminalSafe(label)}) catch "A peer session is waiting for your approval.";
+            AgentsRuntime.writeNoticeForAgent(app, agent, .{
+                .topic = "",
+                .tone = .information,
+                .body = body,
+            }, true) catch |err| {
+                debug_trace.logf("intercom", "event=waiting_notice_failed err={t}", .{err});
             };
         }
 
@@ -2495,6 +2527,49 @@ pub fn Runtime(comptime App: type) type {
             fireWatches(app.alloc, state, slot, io, scope_dir, chat.id, from_mode, watch_state, now);
         }
 
+        fn syncWaitingNotice(app: *App, slot: *OfferSlot, chat: Chat, scope_dir: std.Io.Dir, now: i64) void {
+            if (!slot.active or isCloseLatched()) return;
+            const io = io_mod.getIo();
+            const state = &app.intercom;
+            if (slotIsMuted(state, io, slot)) {
+                state.guard_mutex.lockUncancelable(io);
+                slot.last_peer_sender_len = 0;
+                slot.blocked_notify_sent = false;
+                state.guard_mutex.unlock(io);
+                return;
+            }
+            state.guard_mutex.lockUncancelable(io);
+            const sender_len = slot.last_peer_sender_len;
+            if (sender_len == 0) {
+                state.guard_mutex.unlock(io);
+                return;
+            }
+            var target_buf: [intercom.max_id_bytes]u8 = undefined;
+            @memcpy(target_buf[0..sender_len], slot.last_peer_sender_buf[0..sender_len]);
+            const target_id = target_buf[0..sender_len];
+            const sender_hop = slot.last_peer_sender_hop;
+            const already_sent = slot.blocked_notify_sent;
+            const has_inflight = slotHasPendingInFlightLocked(slot);
+            state.guard_mutex.unlock(io);
+
+            const blocked = blockedState(chat.agent);
+            if (blocked == .question or blocked == .permission) {
+                if (already_sent or sender_hop >= intercom.max_hop) return;
+                state.guard_mutex.lockUncancelable(io);
+                slot.blocked_notify_sent = true;
+                state.guard_mutex.unlock(io);
+                const from_mode = intercom.SenderMode.parse(chat.mode) orelse slot.last_mode;
+                const body = if (blocked == .question) waiting_question_body else waiting_permission_body;
+                sendWaitingNotice(app.alloc, state, io, scope_dir, chat.id, from_mode, target_id, sender_hop +| 1, body, now);
+            } else {
+                const idle_done = !turnInFlight(chat.agent) and !has_inflight and !slot.debounce.active() and !slot.drain_retry_needed;
+                state.guard_mutex.lockUncancelable(io);
+                slot.blocked_notify_sent = false;
+                if (idle_done) slot.last_peer_sender_len = 0;
+                state.guard_mutex.unlock(io);
+            }
+        }
+
         fn isRestartingOrExiting(app: *const App) bool {
             if (comptime @hasField(App, "should_exit")) {
                 if (app.should_exit) return true;
@@ -2816,6 +2891,22 @@ pub fn Runtime(comptime App: type) type {
                 else
                     null;
 
+                if (!is_cli and msg.source == .intercom and hold_reason == null and isWaitingNoticeBody(msg.body)) {
+                    _ = drain.ackAndUnlink(io, entry.name(), .{
+                        .msg_id = &entry.parsed.msg_id,
+                        .status = .delivered,
+                        .at_ms = now,
+                    }) catch |err| {
+                        debug_trace.logf("intercom", "event=waiting_notice_ack_failed session={s} err={t}", .{ chat.id, err });
+                        slot.drain_retry_needed = true;
+                        non_inflight_remaining = true;
+                        continue;
+                    };
+                    guardsDedupInsert(state, io, guards, id16);
+                    emitPeerWaitingNotice(app, chat.agent, sender_info.title(), msg.from_id, msg.body);
+                    continue;
+                }
+
                 switch (deliverPeerMessage(app, a, io, scope_dir, &drain, slot, guards, chat.id, chat.agent, entry, id16, msg, forwarded_intent, sender_info.title(), awake_now, now)) {
                     .delivered => {
                         delivered_count += 1;
@@ -2969,6 +3060,11 @@ pub fn Runtime(comptime App: type) type {
             }
             if (!is_cli and msg.source == .intercom and isWatchStateBody(msg.body)) {
                 if (slot.outbound_watches) |ow| ow.remove(msg.from_id);
+            } else if (!is_cli and msg.source == .intercom and !isWaitingNoticeBody(msg.body) and msg.from_id.len > 0 and msg.from_id.len <= slot.last_peer_sender_buf.len) {
+                @memcpy(slot.last_peer_sender_buf[0..msg.from_id.len], msg.from_id);
+                slot.last_peer_sender_len = @intCast(msg.from_id.len);
+                slot.last_peer_sender_hop = msg.hop;
+                slot.blocked_notify_sent = false;
             }
             state.guard_mutex.unlock(io);
 
@@ -3734,10 +3830,78 @@ fn watchStateBody(state: intercom.WatchState) []const u8 {
     };
 }
 
+const waiting_question_body = "Session is waiting for your answer.";
+const waiting_permission_body = "Session is waiting for your approval.";
+
+fn isWaitingNoticeBody(body: []const u8) bool {
+    return std.mem.eql(u8, body, waiting_question_body) or
+        std.mem.eql(u8, body, waiting_permission_body);
+}
+
 fn isWatchStateBody(body: []const u8) bool {
     return std.mem.eql(u8, body, watchStateBody(.closed)) or
         std.mem.eql(u8, body, watchStateBody(.idle)) or
         std.mem.eql(u8, body, watchStateBody(.blocked));
+}
+
+fn sendWaitingNotice(
+    alloc: Allocator,
+    state: *State,
+    io: std.Io,
+    scope_dir: std.Io.Dir,
+    session_id: []const u8,
+    from_mode: intercom.SenderMode,
+    target_id: []const u8,
+    out_hop: u8,
+    body: []const u8,
+    now: i64,
+) void {
+    if (isCloseLatched() or std.mem.eql(u8, target_id, session_id)) return;
+    var host_buf: [intercom.max_host_bytes]u8 = undefined;
+    const copied_host = state.copyHost(io, &host_buf);
+    const host = if (copied_host.len > 0) copied_host else "unknown";
+    var live_scan = intercom.scan(alloc, io, scope_dir, .{
+        .self_id = session_id,
+        .host = host,
+        .prune_stale = false,
+    }) catch return;
+    defer live_scan.deinit();
+    var target_doorbell: ?[]const u8 = null;
+    var found = false;
+    for (live_scan.found) |contact| {
+        if (std.mem.eql(u8, contact.id, target_id)) {
+            found = true;
+            target_doorbell = contact.doorbell;
+            break;
+        }
+    }
+    if (!found) return;
+    var handle_buf: [intercom.max_handle_bytes]u8 = undefined;
+    const from_name = intercom.formatHandle(session_id, false, &handle_buf) orelse session_id;
+    var msg_id_buf: [intercom.msg_id_bytes]u8 = undefined;
+    intercom.randomHex32(io, &msg_id_buf);
+    const sent_ms = @max(now, 0);
+    const enq = intercom.spoolEnqueue(io, scope_dir, .{
+        .msg_id = &msg_id_buf,
+        .source = .intercom,
+        .from_id = session_id,
+        .from_name = from_name,
+        .from_mode = from_mode,
+        .to_id = target_id,
+        .sent_ms = sent_ms,
+        .hop = out_hop,
+        .host = host,
+        .body = body,
+        .notify_when_idle = false,
+    }, sent_ms) catch |err| {
+        debug_trace.logf("intercom", "event=waiting_notice_enqueue_failed session={s} err={t}", .{ session_id, err });
+        return;
+    };
+    if (enq == .queued) {
+        if (target_doorbell) |db_path| {
+            intercom.ringInScope(resolveScopePath(alloc, state, scope_dir), io_mod.getenv("TMPDIR"), db_path);
+        }
+    }
 }
 
 fn fireWatches(
