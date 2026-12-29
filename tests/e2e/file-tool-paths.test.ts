@@ -80,7 +80,6 @@ function toolCall(id: string, name: string, input: object) {
 
 function permissionDecision(decision: "clear" | "caution" = "clear") {
     return toolCall("permission_decision_1", "permission_decision", {
-    risk: decision === "clear" ? "medium" : "high",
     decision,
     rationale: "test fixture",
   });
@@ -112,6 +111,21 @@ function contentText(content: unknown): string {
     ].join("");
   }
   return "";
+}
+
+function reviewPayload(body: string): {
+  action: { tool: string; cmd: string; cwd: string; ws: string };
+  user_messages: Array<{ seq: number; text: string }>;
+} {
+  const request = JSON.parse(body) as {
+    prompt: Array<{ role?: string; content: unknown }>;
+  };
+  const user = request.prompt.find((message) => message.role === "user");
+  if (!user) throw new Error("Missing user message in review request");
+  return JSON.parse(contentText(user.content)) as {
+    action: { tool: string; cmd: string; cwd: string; ws: string };
+    user_messages: Array<{ seq: number; text: string }>;
+  };
 }
 
 function toolResultOutput(body: string, callId: string): string {
@@ -1493,9 +1507,9 @@ describe("filesystem path handling", () => {
             const json = parseFxJson(result);
             expect(gateway.requests).toHaveLength(2);
             expect(gateway.classifierRequests).toHaveLength(1);
-            expect(gateway.classifierRequests[0]!.body).toContain(
-              `cwd: ${scenario.canonical}`,
-            );
+            expect(
+              reviewPayload(gateway.classifierRequests[0]!.body).action.cwd,
+            ).toBe(scenario.canonical);
             expect(gateway.requests[1]!.body).toContain(scenario.canonical);
             expect(gateway.requests[1]!.body).not.toContain("target outside workspace");
             expect(gateway.requests[1]!.body).not.toContain("Not executed");
@@ -1604,17 +1618,16 @@ describe("filesystem path handling", () => {
             if (scenario.expectedReview) {
               const reviewBody = classifierGateway.classifierRequests[0]!.body;
               expect(reviewBody).toContain("\"permission_decision\"");
-              expect(reviewBody).toContain("review_context_kind: normal");
-              expect(reviewBody).not.toContain("Execute the requested file tool once.");
+              const payload = reviewPayload(reviewBody);
+              expect(payload.action.tool).toBe("write_file");
+              expect(payload.action.ws).toBe(root.workspace);
+              expect(payload.action.cmd).toContain(`${scenario.target} (+1/-1)`);
+              expect(payload.action.cmd).toContain("CLASSIFIED_CONTENT");
+              expect(payload.user_messages).toEqual([
+                { seq: 1, text: "Execute the requested file tool once." },
+              ]);
               expect(reviewBody).not.toContain("escalation_reason:");
-              expect(reviewBody).not.toContain("workspace:");
               expect(reviewBody).not.toContain("external_file_mutation");
-              expect(reviewBody).toContain(`target[target]: ${scenario.target}`);
-              expect(reviewBody).toContain("action: prepared_file_mutation");
-              expect(reviewBody).toContain("preimage: present");
-              expect(reviewBody).toContain("additions: 1");
-              expect(reviewBody).toContain("deletions: 1");
-              expect(reviewBody).toContain("CLASSIFIED_CONTENT");
             }
             expect(withoutCallDetails(classifiedJson.tool_calls)).toEqual([
               { name: "write_file", status: "success" },
@@ -1708,9 +1721,12 @@ describe("filesystem path handling", () => {
 
         expect(gateway.requests).toHaveLength(2);
         expect(gateway.classifierRequests).toHaveLength(1);
-        expect(
-          Buffer.byteLength(gateway.classifierRequests[0]!.body),
-        ).toBeGreaterThan(16 * 1024);
+        const largePayload = reviewPayload(gateway.classifierRequests[0]!.body);
+        expect(largePayload.action.tool).toBe("write_file");
+        expect(largePayload.action.cmd).toContain(target);
+        expect(largePayload.action.cmd).toContain("review row 001");
+        expect(Buffer.byteLength(largePayload.action.cmd)).toBeGreaterThan(1024);
+        expect(Buffer.byteLength(largePayload.action.cmd)).toBeLessThanOrEqual(4096);
         expect(gateway.remainingResponseCount()).toBe(0);
         expect(withoutCallDetails(json.tool_calls)).toEqual([
           { name: "write_file", status: "error" },
@@ -1768,11 +1784,11 @@ describe("filesystem path handling", () => {
         expect(gateway.requests).toHaveLength(2);
         expect(gateway.classifierRequests).toHaveLength(1);
         expect(gateway.remainingResponseCount()).toBe(0);
+        const cautionPayload = reviewPayload(gateway.classifierRequests[0]!.body);
+        expect(cautionPayload.action.tool).toBe("write_file");
+        expect(cautionPayload.action.cmd).toContain(target);
         expect(gateway.classifierRequests[0]!.body).not.toContain(
           "escalation_reason:",
-        );
-        expect(gateway.classifierRequests[0]!.body).toContain(
-          `target[target]: ${target}`,
         );
         expect(gateway.classifierRequests[0]!.body).not.toContain(
           "external_file_mutation",

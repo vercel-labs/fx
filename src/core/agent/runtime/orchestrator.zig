@@ -66,7 +66,6 @@ const pathing = @import("../../workspace/pathing.zig");
 const tool_preparation = @import("../tool_preparation.zig");
 const command_admission = @import("../../permissions/command_admission.zig");
 const permission_auto_classifier = @import("../../permissions/auto_classifier.zig");
-const auto_review = @import("../../permissions/auto_review.zig");
 const auto_classifier_context = @import("../../permissions/auto_classifier_context.zig");
 const subagent_reports = @import("../../subagent/reports.zig");
 
@@ -13744,6 +13743,30 @@ fn containsImageId(image_ids: []const usize, candidate: usize) bool {
     return false;
 }
 
+const PrefetchState = if (!builtin.single_threaded and !build_options.libfx and !host_target.is_wasm) struct {
+    slots: [16]PrefetchSlot = undefined,
+    count: usize = 0,
+    noinline fn deinit(self: *@This()) void {
+        for (self.slots[0..self.count]) |*s| {
+            for ([2]?[]u8{ s.capture.cred_buf, s.refreshed }) |mb| if (mb) |b| std.crypto.secureZero(u8, b);
+            s.arena.deinit();
+        }
+    }
+    fn find(self: *const @This(), idx: usize) ?*const permission_auto_classifier.PrefetchedReview {
+        for (self.slots[0..self.count]) |*s| if (s.done and s.call_index == idx) return &s.result;
+        return null;
+    }
+    noinline fn runAll(self: *@This(), wait: permission_auto_classifier.WaitStatus, ref: permission_auto_classifier.CredentialRefresher, cancel: *std.atomic.Value(bool), chat: u64) void {
+        var sh: PrefetchShared = .{ .wait = wait, .ref = ref };
+        var ctxs: [16]PrefetchCtx = undefined;
+        var group: std.Io.Group = .init;
+        for (0..self.count) |k| {
+            ctxs[k] = .{ .sh = &sh, .slot = &self.slots[k], .bit = @as(u16, 1) << @intCast(k) };
+            group.concurrent(io_mod.getIo(), PrefetchCtx.run, .{ &ctxs[k], cancel, chat }) catch PrefetchCtx.run(&ctxs[k], cancel, chat);
+        }
+        group.await(io_mod.getIo()) catch {};
+    }
+} else void;
 const PrefetchSlot = struct { call_index: usize = 0, arena: std.heap.ArenaAllocator = .init(tool_dispatch.presentation_scratch_allocator), capture: permission_auto_classifier.PrefetchCapture = .{}, refreshed: ?[]u8 = null, result: permission_auto_classifier.PrefetchedReview = .{}, done: bool = false };
 const PrefetchShared = struct { mu: std.Io.Mutex = .init, wait: permission_auto_classifier.WaitStatus, ref: permission_auto_classifier.CredentialRefresher, mask: u16 = 0 };
 const PrefetchCtx = struct {
@@ -20398,37 +20421,25 @@ fn processQueuedPromptLoop(
         var steering_yielded = false;
         var pending_scope: PendingCallScope = .{ .deps = deps, .config = &config, .arena = arena, .provisional_statuses = &stream_ctx.provisional_statuses, .provisional_alloc = stream_ctx.alloc, .within_turn_suffix = &within_turn_suffix, .completed_tool_names = &completed_tool_names, .step_batch = &step_batch, .failure_retry = &shell_execution_failure_retry, .effective_calls = effective_tool_calls, .step_results_base = step_results_base, .max_tool_result_bytes = job.agent_settings.max_tool_result_bytes, .turn_id = turn_id, .advertised_dynamic_tool_names = advertised_dynamic_tool_names, .step_ctx = step_ctx };
         defer pending_scope.cancelAllAndJoin();
-        var pf_slots: [16]PrefetchSlot = @splat(.{});
-        var pf_count: usize = 0;
-        defer for (pf_slots[0..pf_count]) |*s| {
-            for ([2]?[]u8{ s.capture.cred_buf, s.refreshed }) |mb| if (mb) |b| std.crypto.secureZero(u8, b);
-            s.arena.deinit();
-        };
-        if (comptime (!builtin.single_threaded and !build_options.libfx and !host_target.is_wasm)) if (permissionModeForAction(job.permission_mode, snapshotRootPermissionMode(deps), null) == .auto and prepared_tool_calls.len > 1 and deps.live_tool_authority == null) {
+        var pf: PrefetchState = if (comptime PrefetchState != void) .{} else {};
+        defer if (comptime PrefetchState != void) pf.deinit();
+        if (comptime PrefetchState == void) _ = &pf;
+        if (comptime PrefetchState != void) if (permissionModeForAction(job.permission_mode, snapshotRootPermissionMode(deps), null) == .auto and prepared_tool_calls.len > 1 and deps.live_tool_authority == null) {
             var pf_refresher: ReviewCredentialRefresher = .{ .deps = deps, .job = &job, .job_arena = arena, .active_api_key = &active_api_key, .owned_api_key = &owned_refreshed_api_key, .trace_ctx = step_ctx };
             for (prepared_tool_calls, 0..) |pc, pi| {
-                if (@min(@as(usize, 16), runtime_tool_admission.max_turn_unavailable_reviews -| turn_review_cache.unavailable_reviews) <= 1 or pf_count >= @min(@as(usize, 16), runtime_tool_admission.max_turn_unavailable_reviews -| turn_review_cache.unavailable_reviews)) break;
+                if (@min(@as(usize, 16), runtime_tool_admission.max_turn_unavailable_reviews -| turn_review_cache.unavailable_reviews) <= 1 or pf.count >= @min(@as(usize, 16), runtime_tool_admission.max_turn_unavailable_reviews -| turn_review_cache.unavailable_reviews)) break;
                 var dup = false;
                 for (0..pi) |pj| dup = dup or (std.mem.eql(u8, (toolbox_subjects[pj] orelse prepared_tool_calls[pj].call()).name, (toolbox_subjects[pi] orelse pc.call()).name) and std.mem.eql(u8, (toolbox_subjects[pj] orelse prepared_tool_calls[pj].call()).arguments_json, (toolbox_subjects[pi] orelse pc.call()).arguments_json));
                 if (!context_deferred_calls[pi] and !dup and pc != .blocked and (toolbox_subjects[pi] orelse pc.call()).provenance != .provider_executed and hook_permissions[pi] != .ask and (toolbox_subjects[pi] orelse pc.call()).mcp_permission == null and turn_review_cache.cached(toolbox_subjects[pi] orelse pc.call()) == null) {
-                    pf_slots[pf_count].call_index = pi;
+                    pf.slots[pf.count] = .{ .call_index = pi };
                     var rc = buildReviewTurnContext(&config, successful_gateway_model, root_user_intent_context, within_turn_suffix.items, &pending_assistant, active_api_key, &job, (toolbox_subjects[pi] orelse pc.call()).id, true, hook_permissions[pi], &user_hooks, &review_wait_line, &pf_refresher);
-                    rc.prefetch_capture = &pf_slots[pf_count].capture;
-                    _ = deps.request_tool_permission(deps.ctx, pf_slots[pf_count].arena.allocator(), toolbox_subjects[pi] orelse pc.call(), rc, .auto, local_grants.items, null, null, advertised_dynamic_tool_names, null) catch {};
-                    if (pf_slots[pf_count].capture.captured) pf_count += 1 else _ = pf_slots[pf_count].arena.reset(.free_all);
+                    rc.prefetch_capture = &pf.slots[pf.count].capture;
+                    _ = deps.request_tool_permission(deps.ctx, pf.slots[pf.count].arena.allocator(), toolbox_subjects[pi] orelse pc.call(), rc, .auto, local_grants.items, null, null, advertised_dynamic_tool_names, null) catch {};
+                    if (pf.slots[pf.count].capture.captured) pf.count += 1 else pf.slots[pf.count].arena.deinit();
                 }
-                if (file_mutation_contract.isToolName((toolbox_subjects[pi] orelse pc.call()).name) or ((std.mem.eql(u8, (toolbox_subjects[pi] orelse pc.call()).name, "shell") or std.mem.eql(u8, (toolbox_subjects[pi] orelse pc.call()).name, "run_command")) and auto_review.shellCallWritesFile((toolbox_subjects[pi] orelse pc.call()).arguments_json))) break;
+                if (file_mutation_contract.isToolName((toolbox_subjects[pi] orelse pc.call()).name) or ((std.mem.eql(u8, (toolbox_subjects[pi] orelse pc.call()).name, "shell") or std.mem.eql(u8, (toolbox_subjects[pi] orelse pc.call()).name, "run_command")) and @import("../../permissions/auto_review.zig").shellCallWritesFile((toolbox_subjects[pi] orelse pc.call()).arguments_json))) break;
             }
-            if (pf_count > 1) {
-                var sh: PrefetchShared = .{ .wait = review_wait_line.status(), .ref = pf_refresher.asCallback() };
-                var ctxs: [16]PrefetchCtx = undefined;
-                var group: std.Io.Group = .init;
-                for (0..pf_count) |k| {
-                    ctxs[k] = .{ .sh = &sh, .slot = &pf_slots[k], .bit = @as(u16, 1) << @intCast(k) };
-                    group.concurrent(io_mod.getIo(), PrefetchCtx.run, .{ &ctxs[k], config.cancel_flag, config.trace_chat }) catch PrefetchCtx.run(&ctxs[k], config.cancel_flag, config.trace_chat);
-                }
-                group.await(io_mod.getIo()) catch {};
-            }
+            if (pf.count > 1) pf.runAll(review_wait_line.status(), pf_refresher.asCallback(), config.cancel_flag, config.trace_chat);
         };
         for (prepared_tool_calls, 0..) |prepared_tool_call, tool_call_index| {
             if (tool_call_index < parallel_skip_until) continue;
@@ -20726,9 +20737,7 @@ fn processQueuedPromptLoop(
                         &review_wait_line,
                         &parallel_review_refresher,
                     );
-                    for (pf_slots[0..pf_count]) |*s| if (s.done and s.call_index == tool_call_index + group_index) {
-                        parallel_review_context.prefetched_review = &s.result;
-                    };
+                    if (comptime PrefetchState != void) parallel_review_context.prefetched_review = pf.find(tool_call_index + group_index);
                     if (parallel_preserved_review_hold) |hold| {
                         debug_trace.eventf(
                             "permission",
@@ -21805,9 +21814,7 @@ fn processQueuedPromptLoop(
                 &review_wait_line,
                 &review_refresher,
             );
-            for (pf_slots[0..pf_count]) |*s| if (s.done and s.call_index == tool_call_index) {
-                review_context.prefetched_review = &s.result;
-            };
+            if (comptime PrefetchState != void) review_context.prefetched_review = pf.find(tool_call_index);
             const tool_execution_root_user_context = try buildToolExecutionRootUserContext(
                 call_allocator,
                 root_user_intent_context,

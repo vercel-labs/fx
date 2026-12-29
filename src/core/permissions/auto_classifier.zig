@@ -2,7 +2,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const observation = @import("../agent/runtime/observation.zig");
 const auto_classifier_context = @import("auto_classifier_context.zig");
-const auto_review = @import("auto_review.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const cold_blob = @import("../shared/cold_blob.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -918,7 +917,7 @@ pub const Reviewer = struct {
         const cancel_flag = self.cancel_flag orelse &fallback_cancel;
         const deadline = reviewAttemptDeadline(review_retry.attemptTimeoutMs(0, null, self.timeout_ms));
         checkBudget(deadline, cancel_flag) catch |err| return constructionFailure(err);
-        if (auto_review.active()) return auto_review.review(&self, alloc, transport, cancel_flag, deadline, request);
+        if (@import("auto_review.zig").active()) return @import("auto_review.zig").review(&self, alloc, transport, cancel_flag, deadline, request);
 
         const review_turn = request.review_turn;
         // The user's words are evidence a review may read, never a condition
@@ -2063,6 +2062,7 @@ pub const Classifier = struct {
     }
 
     pub fn enabled(self: Classifier) bool {
+        if (comptime @import("build_options").libfx) return false;
         return self.override_fn != null or self.provider != null;
     }
 

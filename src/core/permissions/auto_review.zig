@@ -1,4 +1,3 @@
-//! Single-shot automatic permission review (pure core + thin driver over `auto_classifier`).
 const std = @import("std");
 const ascii_case = @import("../shared/ascii_case.zig");
 const auto_classifier = @import("auto_classifier.zig");
@@ -10,7 +9,7 @@ const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 pub const ShellClass = enum { reversible_no_exec, reversible_exec, needs_review };
-const ActionInfo = struct { tool: []const u8, cmd: []const u8, cwd: []const u8, ws: []const u8, origin: []const u8 = "root" };
+const ActionInfo = struct { tool: []const u8, cmd: []const u8, cwd: []const u8, ws: []const u8, origin: []const u8 = "root", git_config_warning: ?[]const u8 = null, monitor_kind: ?[]const u8 = null, monitor_every: ?[]const u8 = null, monitor_until: ?[]const u8 = null };
 const EditedFile = struct { path: []const u8, content: []const u8 };
 pub const ParseOutcome = union(enum) { valid: struct { decision: auto_classifier.Decision, rationale: []const u8 }, invalid: auto_classifier.InvalidReason };
 pub fn active() bool {
@@ -235,12 +234,11 @@ pub fn hasAnyDirtyWrite(history: []const types.HistoryTurn, within_turn_msgs: []
     return scanWrites(history, within_turn_msgs, pending_call_id, null, null) catch unreachable;
 }
 pub fn collectDirtyWrites(alloc: std.mem.Allocator, history: []const types.HistoryTurn, within_turn_msgs: []const types.ChatMessage, pending_call_id: []const u8, cmd: []const u8) std.mem.Allocator.Error![]EditedFile {
-    const Cand = struct { path: []const u8, content: []const u8, seq: usize, rel: bool };
     var tmp = std.heap.ArenaAllocator.init(alloc);
     defer tmp.deinit();
     var calls: std.ArrayList(types.ToolCall) = .empty;
     _ = try scanWrites(history, within_turn_msgs, pending_call_id, tmp.allocator(), &calls);
-    var list: std.ArrayList(Cand) = .empty;
+    var list: std.ArrayList(struct { path: []const u8, content: []const u8, seq: usize, rel: bool }) = .empty;
     for (calls.items, 1..) |call, seq| {
         const p = std.json.parseFromSliceLeaky(std.json.Value, tmp.allocator(), call.arguments_json, .{}) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else continue;
         const path_str: []const u8 = if (p != .object) continue else if (inList(&.{ "shell", "run_command" }, call.name, false)) try tmp.allocator().print("shell:{d}", .{seq}) else if (p.object.get("path")) |pv| (if (pv == .string and pv.string.len > 0) pv.string else continue) else continue;
@@ -259,7 +257,7 @@ pub fn collectDirtyWrites(alloc: std.mem.Allocator, history: []const types.Histo
     while (n < @min(list.items.len, 4) and rem > 0) : (n += 1) {
         var best = n;
         for (n + 1..list.items.len) |j| best = if (if (list.items[j].rel != list.items[best].rel) list.items[j].rel else list.items[j].seq > list.items[best].seq) j else best;
-        std.mem.swap(Cand, &list.items[n], &list.items[best]);
+        std.mem.swap(@TypeOf(list.items[0]), &list.items[n], &list.items[best]);
         var buf: std.Io.Writer.Allocating = .init(tmp.allocator());
         text_utils.writeHeadTailBounded(&buf.writer, list.items[n].content, @min(768, rem), " [... omitted ...] ", .down) catch return error.OutOfMemory;
         rem -|= buf.written().len;
@@ -288,8 +286,7 @@ fn writeJsonKv(alloc: std.mem.Allocator, w: *std.Io.Writer, prefix: []const u8, 
 pub fn formatReviewPayload(alloc: std.mem.Allocator, action: ActionInfo, user_msgs: []const []const u8, global_agents: ?[]const u8, project_agents: ?[]const u8, edited_files: []const EditedFile) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    for ([_]struct { []const u8, []const u8, usize }{ .{ "{\"action\":{\"tool\":", action.tool, 0 }, .{ ",\"cmd\":", action.cmd, 4096 }, .{ ",\"cwd\":", action.cwd, 0 }, .{ ",\"ws\":", action.ws, 0 } }) |f| try writeJsonKv(alloc, &out.writer, f[0], f[1], f[2]);
-    if (action.origin.len > 0 and !std.mem.eql(u8, action.origin, "root")) try writeJsonKv(alloc, &out.writer, ",\"origin\":", action.origin, 0);
+    for ([_]struct { []const u8, ?[]const u8, usize }{ .{ "{\"action\":{\"tool\":", action.tool, 0 }, .{ ",\"cmd\":", action.cmd, 4096 }, .{ ",\"cwd\":", action.cwd, 0 }, .{ ",\"ws\":", action.ws, 0 }, .{ ",\"origin\":", if (action.origin.len > 0 and !std.mem.eql(u8, action.origin, "root")) action.origin else null, 0 }, .{ ",\"git_config_warning\":", action.git_config_warning, 4096 }, .{ ",\"monitor_kind\":", action.monitor_kind, 0 }, .{ ",\"monitor_every\":", action.monitor_every, 256 }, .{ ",\"monitor_until\":", action.monitor_until, 1024 } }) |f| if (f[1]) |v| try writeJsonKv(alloc, &out.writer, f[0], v, f[2]);
     try out.writer.writeAll("},\"user_messages\":[");
     const caps = try alloc.alloc(?usize, user_msgs.len);
     defer alloc.free(caps);
@@ -338,9 +335,8 @@ pub fn sanitizeRationale(alloc: std.mem.Allocator, raw: []const u8) std.mem.Allo
         alloc.free(full);
         return alloc.dupe(u8, "");
     };
-    if (full.len <= 160) return full;
-    defer alloc.free(full);
-    return (try text_utils.encodeTerminalSafeInline(alloc, full, 160)).bytes;
+    defer if (full.len > 160) alloc.free(full);
+    return if (full.len <= 160) full else (try text_utils.encodeTerminalSafeInline(alloc, full, 160)).bytes;
 }
 pub fn parseDecision(alloc: std.mem.Allocator, completion: types.ModelCompletion) std.mem.Allocator.Error!ParseOutcome {
     if (completion.finish_reason) |r| if (r == .length or r == .content_filter or r == .provider_error) return .{ .invalid = .provider_failed };
@@ -358,7 +354,7 @@ pub fn buildPayloadForRequest(arena: std.mem.Allocator, request: auto_classifier
         buf.writer.print("{s} (+{d}/-{d})", .{ request.action.file_mutation.display_path, request.action.file_mutation.additions, request.action.file_mutation.deletions }) catch return error.OutOfMemory;
         for ((try request.action.file_mutation.review.viewport(arena, 0, if (request.action.file_mutation.review.rowCount() > 0) 64 else 0)).lines) |l| if (buf.written().len < 4096) buf.writer.print("\n{c}{s}", .{ @as(u8, if (l.op == .addition) '+' else if (l.op == .deletion) '-' else ' '), l.text }) catch return error.OutOfMemory;
         break :blk buf.written();
-    }, .cwd = if (request.action == .command) request.action.command.resolved_cwd else if (request.action == .shell_input) request.action.shell_input.receiver.?.cwd else request.review_turn.workspace_root, .ws = request.review_turn.workspace_root, .origin = @tagName(request.review_turn.origin) };
+    }, .cwd = if (request.action == .command) request.action.command.resolved_cwd else if (request.action == .shell_input) request.action.shell_input.receiver.?.cwd else request.review_turn.workspace_root, .ws = request.review_turn.workspace_root, .origin = @tagName(request.review_turn.origin), .git_config_warning = if (request.action == .command) request.action.command.git_config_warning else null, .monitor_kind = if (request.action == .command and request.action.command.monitor_kind != .none) @tagName(request.action.command.monitor_kind) else null, .monitor_every = if (request.action == .command and request.action.command.monitor_kind != .none) request.action.command.monitor_every else null, .monitor_until = if (request.action == .command and request.action.command.monitor_kind != .none) request.action.command.monitor_until else null };
     var msgs: std.ArrayList([]const u8) = .empty;
     if (request.review_turn.origin == .root) _ = try auto_classifier_context.appendHistoryUserTurns(arena, &msgs, request.review_turn.history, null);
     if (request.review_turn.origin == .root and request.review_turn.opener_author == .user) if (request.review_turn.opener_text) |t| if (t.len > 0) try msgs.append(arena, t);

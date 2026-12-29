@@ -896,7 +896,7 @@ describe("configured providers", () => {
   test("automatic permission review sends no assistant call or reasoning to the custom connection", async () => {
     const reasoning = "REVIEW_REASONING_SENTINEL: the agent planned this call.";
     const f = fixture(body => {
-      if (body.tools?.some((tool: any) => tool.function?.name === "permission_decision")) return toolCompletion(body.model, "permission_decision", { decision: "clear" });
+      if (body.tools?.some((tool: any) => tool.function?.name === "permission_decision")) return toolCompletion(body.model, "permission_decision", { decision: "clear", rationale: "fixture review" });
       if (body.messages.some((message: any) => message.role === "tool")) return completion(body.model, "review finished");
       return withReasoning(toolCompletion(body.model, "shell", { request: { action: "run", command: "python3 -c 'print(42)'" } }, "call-thinking"), { reasoning_content: reasoning });
     });
@@ -912,8 +912,13 @@ describe("configured providers", () => {
       expect(review.messages.some((message: any) => message.tool_calls !== undefined || message.tool_call_id !== undefined)).toBe(false);
       expect(JSON.stringify(review)).not.toContain(reasoning);
       expect(review.messages[0].content).not.toContain("<review_data");
-      expect(review.messages[1].content).toContain('target_tool_call_id: "call-thinking"');
-      expect(review.messages[1].content).toContain("command: python3 -c 'print(42)'");
+      const payload = JSON.parse(review.messages[1].content) as {
+        action: { tool: string; cmd: string };
+        user_messages: Array<{ seq: number; text: string }>;
+      };
+      expect(payload.action.tool).toBe("shell");
+      expect(payload.action.cmd).toBe("python3 -c 'print(42)'");
+      expect(payload.user_messages).toEqual([{ seq: 1, text: "Run the Python snippet" }]);
       // The main loop still replays the reasoning with the call.
       const main = f.requests.at(-1)!;
       expect(main.body.messages.find((message: any) => message.role === "assistant")?.reasoning_content).toBe(reasoning);
@@ -926,22 +931,20 @@ describe("configured providers", () => {
     const f = fixture(body => {
       if (body.tools?.some((tool: any) => tool.function?.name === "permission_decision")) {
         reviews++;
-        if (reviews === 1 || (outcome === "missing" && reviews === 2)) {
-          if (outcome === "malformed") return rawToolCalls(body.model, [{ id: "review-1", name: "permission_decision", arguments: "{\"decision\":\"clear\"" }]);
-          if (outcome === "refused" || outcome === "truncated" || outcome === "incomplete") {
-            // An incomplete review ends before its finish_reason: a stream
-            // may end without [DONE] once the choice has finished.
-            const chunks = [
-              { id: "review", model: body.model, choices: [{ index: 0, delta: outcome === "refused" ? { refusal: "Cannot review this." } : { content: "Incomplete review." }, finish_reason: null }] },
-              ...(outcome === "incomplete" ? [] : [{ id: "review", model: body.model, choices: [{ index: 0, delta: {}, finish_reason: outcome === "truncated" ? "length" : "stop" }] }]),
-            ];
-            return chatStream(chunks, outcome !== "incomplete");
-          }
-          return completion(body.model, "The action looks safe.");
+        if (outcome === "clear" || outcome === "caution") {
+          return toolCompletion(body.model, "permission_decision", { decision: outcome, rationale: "fixture review" });
         }
-        return toolCompletion(body.model, "permission_decision", outcome === "caution"
-          ? { decision: "caution", category: "system_harm", evidence: reviewedActionEvidence(JSON.stringify(body)) }
-          : { decision: "clear" });
+        if (outcome === "malformed") return rawToolCalls(body.model, [{ id: "review-1", name: "permission_decision", arguments: "{\"decision\":\"clear\"" }]);
+        if (outcome === "refused" || outcome === "truncated" || outcome === "incomplete") {
+          // An incomplete review ends before its finish_reason: a stream
+          // may end without [DONE] once the choice has finished.
+          const chunks = [
+            { id: "review", model: body.model, choices: [{ index: 0, delta: outcome === "refused" ? { refusal: "Cannot review this." } : { content: "Incomplete review." }, finish_reason: null }] },
+            ...(outcome === "incomplete" ? [] : [{ id: "review", model: body.model, choices: [{ index: 0, delta: {}, finish_reason: outcome === "truncated" ? "length" : "stop" }] }]),
+          ];
+          return chatStream(chunks, outcome !== "incomplete");
+        }
+        return completion(body.model, "The action looks safe.");
       }
       if (body.messages.some((message: any) => message.role === "tool")) return completion(body.model, "review finished");
       return toolCompletion(body.model, "shell", { request: { action: "run", command: `python3 -c 'from pathlib import Path; p=Path(${JSON.stringify(marker)}); p.write_text(p.read_text()+"one\\n")'` } });
@@ -953,11 +956,15 @@ describe("configured providers", () => {
       f.save();
       const result = await runFx(["ask", "--json", "--no-save", "Run the local fixture once."], { cwd: f.workspace, env: f.env, timeoutMs: 15000 });
       if (result.code !== 0) throw new Error(result.stdout + result.stderr);
-      expect(readFileSync(marker, "utf8")).toBe(["clear", "malformed"].includes(outcome) ? "one\n" : "");
-      // A held caution adds one confirming review of the same request.
-      expect(reviews).toBe(outcome === "caution" ? 3 : ["clear", "missing", "malformed"].includes(outcome) ? 2 : 1);
-      const requests = f.requests.filter(request => request.body.tools?.some((tool: any) => tool.function?.name === "permission_decision"));
-      for (const request of requests.slice(1)) expect(request.body).toEqual(requests[0].body);
+      expect(readFileSync(marker, "utf8")).toBe(outcome === "clear" ? "one\n" : "");
+      // Single-shot review never retries malformed replies or replays a caution.
+      expect(reviews).toBe(1);
+      const toolReply = f.requests.at(-1)!.body.messages.find((message: any) => message.role === "tool")?.content ?? "";
+      if (outcome === "caution") {
+        expect(toolReply).toContain("review_caution");
+      } else if (outcome !== "clear") {
+        expect(toolReply).toContain("review_unavailable");
+      }
       expect(f.requests.every(request => request.path === "/v1/chat/completions")).toBe(true);
     } finally { f.close(); }
   }, 20000);

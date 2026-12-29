@@ -608,7 +608,7 @@ describe("generic permission typed errors", () => {
         steps: [
           {
             id: "c4_run",
-            args: { action: "run", command: "printf tst2262-reviewed" },
+            args: { action: "run", command: "sh -c 'printf tst2262-reviewed'" },
             assertResult: (t) => {
               expect(t).toContain("tst2262-reviewed");
               expect(t).not.toContain("Not executed");

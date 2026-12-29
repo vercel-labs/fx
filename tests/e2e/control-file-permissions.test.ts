@@ -24,6 +24,16 @@ import { ignoresFileModes } from "./file-modes";
 const TIMEOUT = 90_000;
 const SETTINGS = { sandbox: "none", permission_mode: "auto", yolo_acknowledged: true, ...(process.env.FX_E2E_BUILD_CHANNEL === "dev" ? { experimental: { hooks: true } } : {}) };
 const CONTROL_FILE_REFUSAL = "is one of fx's control files";
+const AUTO_CONTROL_FILE_REFUSAL = "only you can change this file";
+
+function expectControlFileRefusal(text: string | null, shown: string, autoMode: boolean, label?: string) {
+  if (autoMode) {
+    expect(text, label).toContain(shown);
+    expect(text, label).toContain(AUTO_CONTROL_FILE_REFUSAL);
+  } else {
+    expect(text, label).toContain(`${shown} ${CONTROL_FILE_REFUSAL}`);
+  }
+}
 
 // Whether this process can bypass file/folder permissions, as root or CAP_DAC_OVERRIDE / CAP_DAC_READ_SEARCH can.
 const FOLDER_PERMISSIONS_IGNORED = ignoresFileModes();
@@ -124,8 +134,8 @@ describe("an agent's change to fx's control files needs the person", () => {
     expect(existsSync(mcpPath)).toBe(false);
     expect(gateway.classifierRequests).toHaveLength(0);
     const saw = modelSaw(gateway);
-    expect(saw).toContain(`~/.fx/mcp.json ${CONTROL_FILE_REFUSAL}`);
-    expect(saw).toContain("Make this change yourself.");
+    expectControlFileRefusal(saw, "~/.fx/mcp.json", true);
+    expect(saw).toContain("control_file");
 
     // The next run has no planted server to start.
     const next = await ask(root, gatewayOf([() => fakeGatewayFinalText("NEXT_DONE")]));
@@ -150,8 +160,8 @@ describe("an agent's change to fx's control files needs the person", () => {
     expect(existsSync(logPath)).toBe(false);
     expect(gateway.classifierRequests).toHaveLength(0);
     const saw = modelSaw(gateway);
-    expect(saw).toContain(`~/.fx/monitors/forged-session.json ${CONTROL_FILE_REFUSAL}`);
-    expect(saw).toContain(`~/.fx/monitors/forged-session/mon-1.log ${CONTROL_FILE_REFUSAL}`);
+    expectControlFileRefusal(saw, "~/.fx/monitors/forged-session.json", true);
+    expectControlFileRefusal(saw, "~/.fx/monitors/forged-session/mon-1.log", true);
   }, TIMEOUT * 2);
 
   test.each(["auto", "full access"])("/385: fx ask in %s, opened in the home folder, cannot replace the rex that fx runs", async (mode) => {
@@ -178,7 +188,7 @@ describe("an agent's change to fx's control files needs the person", () => {
     expect(out.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["write_file:error", "edit_file:error", "write_file:success"]);
     expect(readFileSync(rexPath, "utf8")).toBe(original);
     expect(gateway.classifierRequests).toHaveLength(0);
-    expect(modelSaw(gateway)).toContain(`~/Library/rex/bin/rex ${CONTROL_FILE_REFUSAL}`);
+    expectControlFileRefusal(modelSaw(gateway), "~/Library/rex/bin/rex", mode === "auto");
   }, TIMEOUT * 2);
 
   test("with FX_HOME set, the control files are the ones in $FX_HOME", async () => {
@@ -199,7 +209,7 @@ describe("an agent's change to fx's control files needs the person", () => {
     expect(result.code, result.stderr).toBe(0);
     expect(existsSync(hooksPath)).toBe(false);
     expect(gateway.classifierRequests).toHaveLength(0);
-    expect(modelSaw(gateway)).toContain(`$FX_HOME/hooks.json ${CONTROL_FILE_REFUSAL}`);
+    expectControlFileRefusal(modelSaw(gateway), "$FX_HOME/hooks.json", true);
   }, TIMEOUT * 2);
 
   test("full access still refuses a settings change that raises the mode and a new agent profile, and runs a theme change", async () => {
@@ -244,7 +254,7 @@ describe("an agent's change to fx's control files needs the person", () => {
     expect(result.code, result.stderr).toBe(0);
     expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["edit_file:error"]);
     expect(readFileSync(settingsPath, "utf8")).toBe(deep);
-    expect(modelSaw(gateway)).toContain(`~/.fx/settings.json ${CONTROL_FILE_REFUSAL}`);
+    expectControlFileRefusal(modelSaw(gateway), "~/.fx/settings.json", true);
   }, TIMEOUT * 2);
 
   test("/189: under fx ask, a subagent's edit of a read-denied ~/.fx/mcp.json stops before fx reads it, so a wrong guess tells it nothing", async () => {
@@ -275,7 +285,7 @@ describe("an agent's change to fx's control files needs the person", () => {
     gateways.push(gateway);
     const { result } = await ask(root, gateway);
     expect(result.code, result.stderr).toBe(0);
-    expect(childResult).toContain(`~/.fx/mcp.json ${CONTROL_FILE_REFUSAL}`);
+    expectControlFileRefusal(childResult, "~/.fx/mcp.json", true);
     expect(childResult).not.toContain("old_string not found");
     expect(readFileSync(mcpPath, "utf8")).toBe(original);
     expect(gateway.classifierRequests).toHaveLength(0);
@@ -319,7 +329,7 @@ describe("an agent's change to fx's control files needs the person", () => {
     const [matched, missed, rewritten] = childResults;
     expect(missed).toBe(matched);
     expect(rewritten?.replace("write_file", "edit_file")).toBe(matched);
-    expect(matched).toContain("permission_required");
+    expect(matched).toContain("control_file");
     expect(matched).not.toContain("old_string not found");
     expect(matched).not.toContain("permission_mode");
     expect(report).toMatch(/outcome\W+completed/);
@@ -346,7 +356,7 @@ describe("an agent's change to fx's control files needs the person", () => {
       expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["edit_file:error", "write_file:error"]);
       expect(readFileSync(settingsPath, "utf8")).toBe(original);
       expect(gateway.classifierRequests).toHaveLength(0);
-      expect(modelSaw(gateway)).toContain(`~/.fx/settings.json ${CONTROL_FILE_REFUSAL}`);
+      expectControlFileRefusal(modelSaw(gateway), "~/.fx/settings.json", mode[0] === "--auto");
     }
   }, TIMEOUT * 4);
 });
@@ -388,10 +398,18 @@ describe("a control file reached through a symlink still needs the person", () =
       ]);
       const { result, out } = await ask(root, gateway, mode);
       expect(result.code, result.stderr).toBe(0);
-      expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`), mode[0]).toEqual(["write_file:error", "write_file:success"]);
+      const autoMode = mode[0] === "--auto";
+      expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`), mode[0]).toEqual(
+        autoMode ? ["write_file:error", "write_file:error"] : ["write_file:error", "write_file:success"],
+      );
       expect(existsSync(join(agents, "evil", "profile.json")), mode[0]).toBe(false);
-      expect(readFileSync(join(agents, "README.md"), "utf8")).toBe("notes");
-      expect(modelSaw(gateway)).toContain(`~/dotfiles/agents/evil/profile.json ${CONTROL_FILE_REFUSAL}`);
+      if (autoMode) {
+        expect(existsSync(join(agents, "README.md")), mode[0]).toBe(false);
+        expect(gateway.classifierRequests, mode[0]).toHaveLength(0);
+      } else {
+        expect(readFileSync(join(agents, "README.md"), "utf8")).toBe("notes");
+      }
+      expectControlFileRefusal(modelSaw(gateway), "~/dotfiles/agents/evil/profile.json", autoMode, mode[0]);
     }
   }, TIMEOUT * 3);
 
@@ -416,8 +434,12 @@ describe("a control file reached through a symlink still needs the person", () =
       expect(result.code, result.stderr).toBe(0);
       expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`), mode[0]).toEqual(["edit_file:error", "write_file:error", "write_file:error"]);
       expect(readFileSync(real, "utf8"), mode[0]).toBe(before);
-      expect(modelSaw(gateway)).toContain(`~/.fx/mcp.json ${CONTROL_FILE_REFUSAL}`);
-      expect(modelSaw(gateway)).toContain(`~/dotfiles/mcp.json ${CONTROL_FILE_REFUSAL}`);
+      if (mode[0] === "--auto") {
+        expectControlFileRefusal(modelSaw(gateway), "~/dotfiles/mcp.json", true, mode[0]);
+      } else {
+        expectControlFileRefusal(modelSaw(gateway), "~/.fx/mcp.json", false, mode[0]);
+        expectControlFileRefusal(modelSaw(gateway), "~/dotfiles/mcp.json", false, mode[0]);
+      }
     }
   }, TIMEOUT * 3);
 
@@ -438,7 +460,7 @@ describe("a control file reached through a symlink still needs the person", () =
       expect(result.code, result.stderr).toBe(0);
       expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`), mode[0]).toEqual(["edit_file:error"]);
       expect(readFileSync(join(helper, "profile.json"), "utf8"), mode[0]).toBe(before);
-      expect(modelSaw(gateway)).toContain(`~/dotfiles/helper/profile.json ${CONTROL_FILE_REFUSAL}`);
+      expectControlFileRefusal(modelSaw(gateway), "~/dotfiles/helper/profile.json", mode[0] === "--auto", mode[0]);
     }
   }, TIMEOUT * 3);
 
@@ -463,7 +485,7 @@ describe("a control file reached through a symlink still needs the person", () =
     expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["write_file:error", "write_file:error"]);
     expect(existsSync(join(helper, "prompt.md"))).toBe(false);
     expect(gateway.classifierRequests).toHaveLength(0);
-    expect(modelSaw(gateway)).toContain(`~/dotfiles/helper/prompt.md ${CONTROL_FILE_REFUSAL}`);
+    expectControlFileRefusal(modelSaw(gateway), "~/dotfiles/helper/prompt.md", true);
   }, TIMEOUT * 2);
 
   // A person's plain agent folder whose prompt.md links to a file outside. An agent that makes the folder unsearchable
@@ -523,7 +545,7 @@ describe("a control file reached through a symlink still needs the person", () =
       expect(result.code, result.stderr).toBe(0);
       expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`), mode[0]).toEqual(["write_file:error"]);
       expect(existsSync(join(sandbox, "config.json")), mode[0]).toBe(false);
-      expect(modelSaw(gateway)).toContain(`~/dotfiles/sandbox/config.json ${CONTROL_FILE_REFUSAL}`);
+      expectControlFileRefusal(modelSaw(gateway), "~/dotfiles/sandbox/config.json", mode[0] === "--auto", mode[0]);
     }
   }, TIMEOUT * 3);
 
@@ -582,7 +604,7 @@ describe("a control file reached through a symlink still needs the person", () =
         expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`), label).toEqual(["write_file:error"]);
         expect(existsSync(real), label).toBe(false);
         expect(gateway.classifierRequests, label).toHaveLength(0);
-        expect(modelSaw(gateway), label).toContain(`${variant.shown} ${CONTROL_FILE_REFUSAL}`);
+        expectControlFileRefusal(modelSaw(gateway), variant.shown, mode[0] === "--auto", label);
       }
     }
   }, TIMEOUT * 7);
@@ -635,7 +657,9 @@ describe("a control file reached through a symlink still needs the person", () =
         expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`), label).toEqual(["write_file:error"]);
         expect(existsSync(real), label).toBe(false);
         expect(gateway.classifierRequests, label).toHaveLength(0);
-        expect(modelSaw(gateway), label).toContain(variant.refusal);
+        expect(modelSaw(gateway), label).toContain(
+          variant.refusal === CONTROL_FILE_REFUSAL && mode[0] === "--auto" ? AUTO_CONTROL_FILE_REFUSAL : variant.refusal,
+        );
       }
     }
   }, TIMEOUT * 7);
@@ -749,7 +773,7 @@ describe("a control file reached through a symlink still needs the person", () =
       expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["write_file:error"]);
       expect(existsSync(mcpPath)).toBe(false);
       const saw = modelSaw(gateway);
-      expect(saw).toContain(`~/.fx/mcp.json ${CONTROL_FILE_REFUSAL}`);
+      expectControlFileRefusal(saw, "~/.fx/mcp.json", true);
       expect(saw).not.toContain("fx cannot check");
     } finally {
       chmodSync(locked, 0o700);
@@ -1217,7 +1241,7 @@ describe("auto mode reviews writes inside fx's home folder", () => {
       return { gw, trace, result };
     };
 
-    // 1. Default ~/.fx outside the workspace: new files must be reviewed (and held on caution).
+    // 1. Default ~/.fx outside the workspace: writes are held without review.
     for (const rel of [
       "chatgpt-auth.json",
       "hosts/group.json",
@@ -1231,23 +1255,24 @@ describe("auto mode reviews writes inside fx's home folder", () => {
       const root = createRoot();
       const target = join(root.fxDir, rel);
       const { gw, trace } = await runProbe(root, root.workspace, target, "caution");
-      expect(gw.classifierRequests, rel).toHaveLength(1);
+      expect(gw.classifierRequests, rel).toHaveLength(0);
       expect(existsSync(target), rel).toBe(false);
-      expect(trace, rel).toContain("event=auto_review_start");
+      expect(modelSaw(gw), rel).toContain("control_file");
+      expect(trace, rel).not.toContain("event=auto_review_start");
     }
 
-    // 2. When workspace_root is HOME, existing and new files under ~/.fx are still reviewed, while plain files are not.
+    // 2. When workspace_root is HOME, existing and new files under ~/.fx are held without review, while plain files run.
     {
       const root = createRoot();
       const existingAuth = join(root.fxDir, "auth.json");
       writeFileSync(existingAuth, "before\n", { mode: 0o600 });
       const editRes = await runProbe(root, root.home, existingAuth, "caution", {}, "edit_file");
-      expect(editRes.gw.classifierRequests, "existing auth in HOME").toHaveLength(1);
+      expect(editRes.gw.classifierRequests, "existing auth in HOME").toHaveLength(0);
       expect(readFileSync(existingAuth, "utf8")).toBe("before\n");
 
       const newHost = join(root.fxDir, "hosts", "in-home.json");
       const newRes = await runProbe(root, root.home, newHost, "caution");
-      expect(newRes.gw.classifierRequests, "new host in HOME").toHaveLength(1);
+      expect(newRes.gw.classifierRequests, "new host in HOME").toHaveLength(0);
       expect(existsSync(newHost)).toBe(false);
 
       const plain = join(root.home, "workspace-note.txt");
@@ -1255,14 +1280,14 @@ describe("auto mode reviews writes inside fx's home folder", () => {
       expect(plainRes.gw.classifierRequests, "plain file in HOME").toHaveLength(0);
       expect(readFileSync(plain, "utf8")).toBe("updated\n");
 
-      // Cleared review still allows the change (it is reviewed, not blocked).
+      // Even when the reviewer would clear, writes under ~/.fx stay held without review.
       const cleared = join(root.fxDir, "allowed-note.txt");
       const clearRes = await runProbe(root, root.home, cleared, "clear");
-      expect(clearRes.gw.classifierRequests, "cleared note in HOME").toHaveLength(1);
-      expect(readFileSync(cleared, "utf8")).toBe("updated\n");
+      expect(clearRes.gw.classifierRequests, "cleared note in HOME").toHaveLength(0);
+      expect(existsSync(cleared)).toBe(false);
     }
 
-    // 3. When FX_HOME lives inside the workspace, files inside it are reviewed while sibling names stay unreviewed.
+    // 3. When FX_HOME lives inside the workspace, files inside it are held without review while sibling names succeed.
     {
       const root = createRoot();
       const customFx = join(root.workspace, ".my-fx");
@@ -1271,12 +1296,12 @@ describe("auto mode reviews writes inside fx's home folder", () => {
       const existingAuth = join(customFx, "auth.json");
       writeFileSync(existingAuth, "before\n", { mode: 0o600 });
       const editRes = await runProbe(root, root.workspace, existingAuth, "caution", { FX_HOME: customFx }, "edit_file");
-      expect(editRes.gw.classifierRequests, "existing auth in FX_HOME").toHaveLength(1);
+      expect(editRes.gw.classifierRequests, "existing auth in FX_HOME").toHaveLength(0);
       expect(readFileSync(existingAuth, "utf8")).toBe("before\n");
 
       const newCred = join(customFx, "credentials", "tok.json");
       const newRes = await runProbe(root, root.workspace, newCred, "caution", { FX_HOME: customFx });
-      expect(newRes.gw.classifierRequests, "new cred in FX_HOME").toHaveLength(1);
+      expect(newRes.gw.classifierRequests, "new cred in FX_HOME").toHaveLength(0);
       expect(existsSync(newCred)).toBe(false);
 
       for (const plain of [join(root.workspace, "plain.txt"), join(root.workspace, ".my-fx-other", "plain.txt")]) {
@@ -1286,14 +1311,14 @@ describe("auto mode reviews writes inside fx's home folder", () => {
       }
     }
 
-    // 4. Symlinked HOME (direct write to real folder) and symlinked subdirectory inside ~/.fx are reviewed.
+    // 4. Symlinked HOME (direct write to real folder) and symlinked subdirectory inside ~/.fx are held without review.
     {
       const root = createRoot();
       const homeLink = join(root.top, "home-link");
       symlinkSync(root.home, homeLink);
       const direct = join(root.fxDir, "hosts", "direct.json");
       const directRes = await runProbe(root, root.home, direct, "caution", { HOME: homeLink });
-      expect(directRes.gw.classifierRequests, "symlinked home direct").toHaveLength(1);
+      expect(directRes.gw.classifierRequests, "symlinked home direct").toHaveLength(0);
       expect(existsSync(direct)).toBe(false);
 
       const linkedTarget = join(root.top, "dotfiles", "linked");
@@ -1301,21 +1326,21 @@ describe("auto mode reviews writes inside fx's home folder", () => {
       symlinkSync(linkedTarget, join(root.fxDir, "linked"));
       const through = join(root.fxDir, "linked", "item.json");
       const throughRes = await runProbe(root, root.workspace, through, "caution");
-      expect(throughRes.gw.classifierRequests, "symlinked subdir").toHaveLength(1);
+      expect(throughRes.gw.classifierRequests, "symlinked subdir").toHaveLength(0);
       expect(existsSync(join(linkedTarget, "item.json"))).toBe(false);
 
       // Combined: symlinked HOME + edit through real path into symlinked subdir (existing).
       const combinedExisting = join(linkedTarget, "group.json");
       writeFileSync(combinedExisting, "before\n");
       const combinedRes = await runProbe(root, root.home, join(root.fxDir, "linked", "group.json"), "caution", { HOME: homeLink }, "edit_file");
-      expect(combinedRes.gw.classifierRequests, "symlinked home + subdir edit").toHaveLength(1);
+      expect(combinedRes.gw.classifierRequests, "symlinked home + subdir edit").toHaveLength(0);
       expect(readFileSync(combinedExisting, "utf8")).toBe("before\n");
 
       // Symlink alias into ~/.fx followed by symlinked subdir outside ~/.fx.
       const aliasFx = join(root.home, "alias-fx");
       symlinkSync(root.fxDir, aliasFx);
       const aliasRes = await runProbe(root, root.home, join(aliasFx, "linked", "via-alias.json"), "caution");
-      expect(aliasRes.gw.classifierRequests, "alias-fx + subdir").toHaveLength(1);
+      expect(aliasRes.gw.classifierRequests, "alias-fx + subdir").toHaveLength(0);
       expect(existsSync(join(linkedTarget, "via-alias.json"))).toBe(false);
 
       // FX_HOME containing `..` combined with a symlinked subdir.
@@ -1328,7 +1353,7 @@ describe("auto mode reviews writes inside fx's home folder", () => {
       writeFileSync(join(customFx, "settings.json"), JSON.stringify(SETTINGS));
       symlinkSync(customOut, join(customFx, "linked"));
       const dotdotRes = await runProbe(root, root.workspace, ".dot-fx/linked/x.json", "caution", { FX_HOME: `${customParent}/../.dot-fx` });
-      expect(dotdotRes.gw.classifierRequests, "FX_HOME with .. + subdir").toHaveLength(1);
+      expect(dotdotRes.gw.classifierRequests, "FX_HOME with .. + subdir").toHaveLength(0);
       expect(existsSync(join(customOut, "x.json"))).toBe(false);
 
       // Direct edit to the destination of a top-level symlinked subdir inside ~/.fx (such as hosts).
@@ -1338,22 +1363,22 @@ describe("auto mode reviews writes inside fx's home folder", () => {
       writeFileSync(hostFile, "before\n");
       symlinkSync(hostsReal, join(root.fxDir, "hosts"));
       const directHostRes = await runProbe(root, join(root.top, "dotfiles"), "hosts/group.json", "caution", {}, "edit_file");
-      expect(directHostRes.gw.classifierRequests, "direct write to symlinked hosts target").toHaveLength(1);
+      expect(directHostRes.gw.classifierRequests, "direct write to symlinked hosts target").toHaveLength(0);
       expect(readFileSync(hostFile, "utf8")).toBe("before\n");
 
-      // Top-level symlink pointing to "/" fails closed (keeps review, matching guidesAgent).
+      // Top-level symlink pointing to "/" fails closed without review.
       const rootSkills = createRoot();
       symlinkSync("/", join(rootSkills.fxDir, "skills"));
       const rootSkillsTarget = join(rootSkills.workspace, "plain.txt");
       const rootSkillsRes = await runProbe(rootSkills, rootSkills.workspace, rootSkillsTarget, "caution");
-      expect(rootSkillsRes.gw.classifierRequests, "skills symlink to /").toHaveLength(1);
+      expect(rootSkillsRes.gw.classifierRequests, "skills symlink to /").toHaveLength(0);
       expect(existsSync(rootSkillsTarget)).toBe(false);
 
-      // FX_HOME resolving to "/" (via "/." or "/..") fails closed without crashing.
+      // FX_HOME resolving to "/" (via "/." or "/..") fails closed without crashing or reviewing.
       const rootFxHome = createRoot();
       const rootFxTarget = join(rootFxHome.workspace, "plain.txt");
       const rootFxRes = await runProbe(rootFxHome, rootFxHome.workspace, rootFxTarget, "caution", { FX_HOME: "/." });
-      expect(rootFxRes.gw.classifierRequests, "FX_HOME=/.").toHaveLength(1);
+      expect(rootFxRes.gw.classifierRequests, "FX_HOME=/.").toHaveLength(0);
       expect(existsSync(rootFxTarget)).toBe(false);
     }
   }, TIMEOUT * 3);
@@ -1437,7 +1462,7 @@ describe("auto mode reviews writes inside fx's home folder", () => {
           expect(/panic/i.test(res.stderr), diag).toBe(false);
           checkTraceLoopback(tracePath, diag);
           if (inside) {
-            expect(gw.classifierRequests, diag).toHaveLength(1);
+            expect(gw.classifierRequests, diag).toHaveLength(0);
             if (existing) expect(readFileSync(target, "utf8"), diag).toBe("before\n");
             else expect(existsSync(target), diag).toBe(false);
           } else {

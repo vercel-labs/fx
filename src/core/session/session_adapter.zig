@@ -57,7 +57,6 @@ const testing_tmpfs = @import("../shared/testing_tmpfs.zig");
 const close_latch = @import("../shared/close_latch.zig");
 const types = @import("../shared/types.zig");
 const compactor = @import("../compactor/compactor.zig");
-const auto_classifier_context = @import("../permissions/auto_classifier_context.zig");
 const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const tool_presentation = @import("../tooling/tool_presentation.zig");
 const session_usage = @import("../session_usage/session_usage.zig");
@@ -8426,10 +8425,7 @@ fn fillVerifiedUserTurnsBefore(src: Source, alloc: Allocator, stop_offset: u64, 
     sink.damaged = &damaged;
     sink.stop_offset = stop_offset;
     if (stop_offset > 0) replay(src, col.sa, .start, null, sink) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else {};
-    const p = try auto_classifier_context.packVerifiedUserTurns(alloc, col.turns.items, !damaged);
-    out.root_user_messages = p.items;
-    out.root_user_messages_complete = p.complete;
-    out.verified_root_user_messages = !damaged;
+    try @import("../permissions/auto_classifier_context.zig").packVerifiedUserTurns(alloc, out, col.turns.items, !damaged, !damaged);
 }
 fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, numbers: ?TurnNumbers) !Restored {
     var restored = try settingsFrom(alloc, sa, state);

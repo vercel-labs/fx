@@ -2257,13 +2257,23 @@ scenario("auto mode safety review receives monitor kind, every interval, and sto
   await shell.session.sendText("Schedule a push check.");
   await shell.session.waitForReplyAndTurnEnd("AUTO_SCHED_STARTED", 30_000);
   const reviewBodies = profile.gateway.classifierRequests
-    .map((r) => r.body)
-    .filter((b) => b.includes("action: command") && b.includes("https://example.com/hook"));
+    .map((r) => {
+      const parsed = JSON.parse(r.body) as { prompt?: Array<{ role?: string; content?: unknown }> };
+      const user = (parsed.prompt ?? []).find((m) => m.role === "user");
+      if (!user) return "";
+      if (typeof user.content === "string") return user.content;
+      if (Array.isArray(user.content)) {
+        return user.content
+          .map((p) => (p && typeof p === "object" && "text" in p && typeof p.text === "string" ? p.text : ""))
+          .join("");
+      }
+      return "";
+    })
+    .filter((b) => b.includes('"tool":"shell"') && b.includes("https://example.com/hook"));
   expect(reviewBodies.length).toBeGreaterThanOrEqual(1);
-  expect(reviewBodies[0]).toContain("monitor_kind: scheduled");
-  expect(reviewBodies[0]).toContain("every: 5m");
-  expect(reviewBodies[0]).toContain("MERGED");
-  expect(reviewBodies[0]).toContain("100 events");
+  expect(reviewBodies[0]).toContain('"monitor_kind":"scheduled"');
+  expect(reviewBodies[0]).toContain('"monitor_every":"5m"');
+  expect(reviewBodies[0]).toContain('"monitor_until":"MERGED"');
   await shell.quit();
 });
 

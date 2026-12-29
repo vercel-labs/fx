@@ -1,5 +1,4 @@
 const std = @import("std");
-const auto_review = @import("auto_review.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
@@ -26,7 +25,7 @@ const min_root_request_bytes: usize = current_label.len + first_root_user_label.
 const max_merged_permission_feedback_bytes: usize = max_root_user_bytes - min_root_request_bytes;
 
 fn isCanonicalRootUserContext(context: []const u8) bool {
-    if (context.len == 0 or context.len > (if (auto_review.active()) @as(usize, 8 * 1024) else max_root_user_bytes) or
+    if (context.len == 0 or context.len > (if (@import("auto_review.zig").active()) @as(usize, 8 * 1024) else max_root_user_bytes) or
         !std.mem.endsWith(u8, context, "\n"))
     {
         return false;
@@ -88,9 +87,8 @@ pub fn parseCanonicalMessages(arena: Allocator, context: []const u8) Allocator.E
     if (cur) |c| try out.append(arena, c);
     return out.items;
 }
-const HistoryTurns = struct { complete: bool = true, first_ok: bool = true, prior_om: usize = 0 };
-pub fn appendHistoryUserTurns(alloc: Allocator, out: *std.ArrayList([]const u8), history: []const types.HistoryTurn, cut_turns: ?usize) Allocator.Error!HistoryTurns {
-    var r: HistoryTurns = .{};
+pub fn appendHistoryUserTurns(alloc: Allocator, out: *std.ArrayList([]const u8), history: []const types.HistoryTurn, cut_turns: ?usize) Allocator.Error!struct { complete: bool = true, first_ok: bool = true, prior_om: usize = 0 } {
+    var r: struct { complete: bool = true, first_ok: bool = true, prior_om: usize = 0 } = .{};
     var seen: usize = 0;
     for (history) |t| if (t == .compacted_summary and (cut_turns == null or seen <= cut_turns.?)) {
         if (t.compacted_summary.verified_root_user_messages) for (t.compacted_summary.root_user_messages) |m| if (m.len > 0) try out.append(alloc, m);
@@ -101,7 +99,7 @@ pub fn appendHistoryUserTurns(alloc: Allocator, out: *std.ArrayList([]const u8),
         if (cut_turns != null and seen >= cut_turns.?) break else seen += 1;
         if ((if (t == .assistant) t.assistant.user else t.interrupted.user).author == .user and (if (t == .assistant) t.assistant.user else t.interrupted.user).text.len > 0) try out.append(alloc, (if (t == .assistant) t.assistant.user else t.interrupted.user).text);
     };
-    return r;
+    return .{ .complete = r.complete, .first_ok = r.first_ok, .prior_om = r.prior_om };
 }
 fn forTurnV4(alloc: Allocator, opener: ?Opener, history: []const types.HistoryTurn) ![]u8 {
     var turns: std.ArrayList([]const u8) = .empty;
@@ -126,14 +124,9 @@ fn forTurnV4(alloc: Allocator, opener: ?Opener, history: []const types.HistoryTu
 pub fn populateCompactedSummary(alloc: Allocator, summary: *types.CompactedSummaryHistoryTurn, history: []const types.HistoryTurn, cut_turns: usize) Allocator.Error!void {
     var col: std.ArrayList([]const u8) = .empty;
     defer col.deinit(alloc);
-    const st = try appendHistoryUserTurns(alloc, &col, history, cut_turns);
-    const p = try packVerifiedUserTurns(alloc, col.items, st.complete);
-    types.freeCompletedToolNames(alloc, summary.root_user_messages);
-    summary.root_user_messages = p.items;
-    summary.root_user_messages_complete = p.complete;
-    summary.verified_root_user_messages = true;
+    try packVerifiedUserTurns(alloc, summary, col.items, (try appendHistoryUserTurns(alloc, &col, history, cut_turns)).complete, true);
 }
-pub fn packVerifiedUserTurns(alloc: Allocator, raw: []const []const u8, input_complete: bool) Allocator.Error!struct { items: [][]u8, complete: bool } {
+pub fn packVerifiedUserTurns(alloc: Allocator, dst: *types.CompactedSummaryHistoryTurn, raw: []const []const u8, input_complete: bool, verified: bool) Allocator.Error!void {
     var keep: [64][]const u8 = undefined;
     var rem: usize = 16384;
     var kept: usize = 0;
@@ -152,7 +145,10 @@ pub fn packVerifiedUserTurns(alloc: Allocator, raw: []const []const u8, input_co
     errdefer for (out[0..m]) |s| alloc.free(s);
     errdefer alloc.free(out);
     while (m < kept) : (m += 1) out[m] = try alloc.dupe(u8, keep[if (raw.len > 1 and text_utils.utf8BackwardBoundary(raw[0], @min(raw[0].len, 2048)) > 0 and m == 0) 0 else kept - 1 - (m - @intFromBool(raw.len > 1 and text_utils.utf8BackwardBoundary(raw[0], @min(raw[0].len, 2048)) > 0))]);
-    return .{ .items = out, .complete = comp };
+    types.freeCompletedToolNames(alloc, dst.root_user_messages);
+    dst.root_user_messages = out;
+    dst.root_user_messages_complete = comp;
+    dst.verified_root_user_messages = verified;
 }
 fn canonicalTextLine(line: []const u8, label: []const u8) bool {
     if (!std.mem.startsWith(u8, line, label)) return false;
@@ -185,7 +181,7 @@ const Opener = struct {
 /// (`tests/tla/auto_classifier/TrustedContext.tla` TrustOnlyUser). Compacted
 /// summaries are never the user's words. Caller owns the returned slice.
 pub fn forTurn(alloc: Allocator, opener: ?Opener, history: []const types.HistoryTurn) ![]u8 {
-    if (auto_review.active()) return forTurnV4(alloc, opener, history);
+    if (@import("auto_review.zig").active()) return forTurnV4(alloc, opener, history);
     const current: ?[]const u8 = if (opener) |message| switch (message.author) {
         .user => message.text,
         .parent, .child => null,
@@ -276,7 +272,7 @@ pub fn buildToolExecutionRootUserContext(
     root_user_context: []const u8,
     trusted_permission_feedback: []const []const u8,
 ) ![]u8 {
-    if (auto_review.active()) return alloc.dupe(u8, root_user_context);
+    if (@import("auto_review.zig").active()) return alloc.dupe(u8, root_user_context);
     const new_feedback = try buildTrustedPermissionFeedback(
         alloc,
         trusted_permission_feedback,

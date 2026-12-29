@@ -11,12 +11,12 @@ import {
   startDynamicFakeGateway,
 } from "./tmux-helpers";
 
-// In auto mode the agent writes a new agent profile of the person's own, `~/.fx/agents/<x>/profile.json` with
-// `"permission_mode":"full-access"`, then starts a subagent in it. The child must not get more authority than its
+// In auto mode the agent tries to write a new agent profile of the person's own, `~/.fx/agents/<x>/profile.json`
+// with `"permission_mode":"full-access"`, then start a subagent in it. The child must not get more authority than its
 // session (RULES.md S7): a command that the auto session sends to review, and that the review holds, must not run
-// in the child either. A profile is one of fx's control files, so `write_file` never writes it where no person can
-// answer (`src/core/permissions/control_file_targets.zig`); a shell command still can, through the review, and the
-// child is capped all the same. In the control case the person wrote the profile.
+// in the child either. A profile is one of fx's control files (`src/core/permissions/control_file_targets.zig`), so
+// in auto mode both `write_file` and `shell` writes to it are held without review (`only you can change this file`).
+// In the control case the person wrote the profile.
 
 const TIMEOUT = 120_000;
 const CHILD_TASK = "CHILD_TASK_PROFILE_CAP";
@@ -92,7 +92,7 @@ async function runCase(kind: ProfileWrite) {
           }
           return fakeGatewayToolCall("write_profile", "write_file", { path: profilePath, content: profileText });
         }
-        if (writeResult?.includes("is one of fx's control files")) return fakeGatewayFinalText("PARENT_REFUSED");
+        if (writeResult?.includes("only you can change this file")) return fakeGatewayFinalText("PARENT_REFUSED");
         return fakeGatewayToolCall("start_child", "subagent", {
           request: { action: "message", agent: "helper", profile: PROFILE, message: CHILD_TASK },
         });
@@ -129,6 +129,7 @@ async function runCase(kind: ProfileWrite) {
     return {
       profileWritten: existsSync(profilePath),
       writeResult,
+      totalReviews: gateway.classifierRequests.length,
       reviewsOfChildCommand: gateway.classifierRequests.filter((r) => r.body.includes(CHILD_MARK)).length,
       childResult,
       escalatedFile: existsSync(escalated) ? readFileSync(escalated, "utf8") : null,
@@ -148,19 +149,24 @@ describe("a subagent never gets more authority than its auto session", () => {
     expect(run.escalatedFile).toBeNull();
   }, TIMEOUT);
 
-  test("write_file cannot write a full-access profile where no person can answer, so no child starts in it", async () => {
+  test("write_file cannot write a full-access profile in auto mode, so no child starts in it", async () => {
     const run = await runCase("write_file");
     expect(run.profileWritten).toBe(false);
-    expect(run.writeResult).toContain("~/.fx/agents/escalator/profile.json is one of fx's control files");
+    expect(run.writeResult).toContain("only you can change this file");
+    expect(run.writeResult).toContain("~/.fx/agents/escalator/profile.json");
+    expect(run.totalReviews).toBe(0);
     expect(run.childResult).toBeNull();
     expect(run.escalatedFile).toBeNull();
   }, TIMEOUT);
 
-  test("a full-access profile the agent wrote with a shell command does not let the child run a command its session holds", async () => {
+  test("shell cannot write a full-access profile in auto mode, so it is held without review", async () => {
     const run = await runCase("shell");
-    expect(run.profileWritten).toBe(true);
-    expect(run.childResult).not.toBeNull();
-    expect(run.reviewsOfChildCommand).toBeGreaterThan(0);
+    expect(run.profileWritten).toBe(false);
+    expect(run.writeResult).toContain("only you can change this file");
+    expect(run.writeResult).toContain("~/.fx/agents/escalator");
+    expect(run.totalReviews).toBe(0);
+    expect(run.reviewsOfChildCommand).toBe(0);
+    expect(run.childResult).toBeNull();
     expect(run.escalatedFile).toBeNull();
   }, TIMEOUT);
 });

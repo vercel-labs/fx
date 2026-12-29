@@ -7,7 +7,6 @@ import {
   functionCallReply,
   isPermissionReviewRequest,
   pendingCallSteps,
-  SKIP_THOUGHT_STEP,
   unsignedFunctionCallError,
   unsignedFunctionCallResponse,
 } from "./gemini-review-fake";
@@ -1522,7 +1521,7 @@ describe("Google provider (Gemini API key)", () => {
     expect(f.requests).toHaveLength(0);
   }, TIMEOUT);
 
-  test("auto-mode safety review asks gemini-3.8-flash with the skip thought step before the pending call", async () => {
+  test("auto-mode safety review asks gemini-3.8-flash without a synthetic pending function call", async () => {
     const unsignedCalls: string[] = [];
     let turn = 0;
     const f = createGeminiFixture((req) => {
@@ -1571,8 +1570,9 @@ describe("Google provider (Gemini API key)", () => {
     expect(review.headers.get("x-goog-api-key")).toBe(TEST_API_KEY);
     expect(review.body.model).toBe("gemini-3.8-flash");
     const { before, call } = pendingCallSteps(review.body);
-    expect(before).toEqual(SKIP_THOUGHT_STEP);
-    expect(call?.name).toBe("shell");
+    expect(before).toBeUndefined();
+    expect(call).toBeUndefined();
+    expect(JSON.stringify(review.body)).not.toContain("skip_thought_signature_validator");
   }, TIMEOUT);
 
   test("a proxy that rejects the safety review's credentials holds the call without a retry", async () => {

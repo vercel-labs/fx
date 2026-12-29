@@ -9752,8 +9752,14 @@ describe("acp: model-independent", () => {
         // The command's review trusts the user's request, never the report.
         expect(gateway.classifierRequests).toHaveLength(1);
         const review = gateway.classifierRequests[0]!.body;
-        const requests = [...review.matchAll(/current_request: (.*?)(?:\\n|")/g)].map((match) => match[1]);
-        expect(requests).toEqual([userRequest]);
+        const userPart = (JSON.parse(review).prompt as Array<{ role?: string; content?: string | Array<{ type?: string; text?: string }> }>)
+          .find((m) => m.role === "user");
+        const reviewText = typeof userPart?.content === "string"
+          ? userPart.content
+          : (userPart?.content ?? []).filter((p) => p.type === "text").map((p) => p.text ?? "").join("");
+        const reviewPayload = JSON.parse(reviewText) as { user_messages: Array<{ text: string }> };
+        expect(reviewPayload.user_messages.map((m) => m.text)).toContain(userRequest);
+        expect(review).not.toContain(report);
         // The continued turn is saved as the child's, as the stopped one was.
         const log = parseCompleteJsonlLines<{ kind?: string; type?: string; data?: unknown }>(readFileSync(join(sessionDir(root.home, sessionId), "log.jsonl"), "utf8"));
         const marked = log.findLastIndex((line) => line.type === "turn_continued");
@@ -9843,10 +9849,16 @@ describe("acp: model-independent", () => {
         // One review of the command, on the action alone.
         expect(gateway.classifierRequests).toHaveLength(1);
         const review = gateway.classifierRequests[0]!.body;
-        expect(review).toContain("report-command.txt");
-        expect(review).toContain("review_context_kind: normal");
-        expect(review).not.toContain("review_context_kind: contextual");
-        expect(review).not.toContain(userRequest);
+        const userPart = (JSON.parse(review).prompt as Array<{ role?: string; content?: string | Array<{ type?: string; text?: string }> }>)
+          .find((m) => m.role === "user");
+        const reviewText = typeof userPart?.content === "string"
+          ? userPart.content
+          : (userPart?.content ?? []).filter((p) => p.type === "text").map((p) => p.text ?? "").join("");
+        const reviewPayload = JSON.parse(reviewText) as { action: { cmd: string }; user_messages: Array<{ text: string }> };
+        expect(reviewPayload.action.cmd).toContain("report-command.txt");
+        expect(reviewPayload.user_messages.map((m) => m.text)).toEqual([userRequest]);
+        expect(review).not.toContain("REPORT_A_7K");
+        expect(review).not.toContain("REPORT_B_7K");
         expect(client.rawLines.some((line) => JSON.parse(line).method === "session/request_permission")).toBe(false);
         expect(existsSync(marker)).toBe(decision === "clear");
         expect(client.stderr).toBe("");
@@ -20040,16 +20052,20 @@ describe("acp: model-independent", () => {
           const asked = result.messages.filter(
             (message: any) => message.method === "session/request_permission",
           );
-          expect(asked).toHaveLength(1);
-          // A 401 is not sent again; the person sees why fx asks.
-          expect(asked[0].params.toolCall.content).toEqual([{
-            type: "content",
-            content: {
-              type: "text",
-              text: "Safety review unavailable: unauthorized (HTTP 401). Allow or reject this action yourself.",
-            },
-          }]);
-          expect(readFileSync(target, "utf-8")).toBe("FX_ACP_PERSON_ALLOWED");
+          expect(asked).toHaveLength(0);
+          // A 401 is not sent again; auto mode holds the action without prompting.
+          const failedUpdate = result.messages.find((message: any) =>
+            message.method === "session/update" &&
+            message.params?.update?.sessionUpdate === "tool_call_update" &&
+            message.params.update.toolCallId === "write_review_unavailable" &&
+            message.params.update.status === "failed"
+          );
+          expect(failedUpdate).toBeDefined();
+          const held = JSON.parse(failedUpdate!.params.update.content[0].content.text) as {
+            error: { type: string; reason: string; held: boolean };
+          };
+          expect(held.error).toMatchObject({ type: "tool_review_held", reason: "review_unavailable", held: true });
+          expect(readFileSync(target, "utf-8")).toBe("before");
           expect(gateway.classifierRequests).toHaveLength(1);
           expect(client.stderr).toBe("");
         } finally {
@@ -20098,20 +20114,13 @@ describe("acp: model-independent", () => {
             TIMEOUT,
           );
           expect(JSON.stringify(result)).toContain("ACP review retried");
-          expect(readFileSync(target, "utf-8")).toBe("FX_ACP_REVIEW_RETRIED");
-          expect(gateway.classifierRequests).toHaveLength(3);
-          const reports = result.messages
-            .map((message: any) => message.params?.update?._meta?.fx?.modelResponseRecovery)
-            .filter((report: any) => report?.message?.startsWith("Waiting for safety review"));
-          expect(reports.map((report: any) => report.state)).toEqual(["waiting", "retrying"]);
-          // A wait for try N comes after N - 1 sends; try N on the wire is
-          // send N, as a model request reports it.
-          for (const report of reports) {
-            const named = Number(/\(try (\d+)\)/.exec(report.message)?.[1]);
-            expect(report.attempt, JSON.stringify(reports)).toBe(report.state === "waiting" ? named - 1 : named);
-          }
-          expect(reports[0]).toMatchObject({ state: "waiting", attempt: 1, message: "Waiting for safety review · in 1s (try 2)" });
-          expect(reports[1]).toMatchObject({ state: "retrying", attempt: 2, message: "Waiting for safety review · retrying (try 2)" });
+          expect(readFileSync(target, "utf-8")).toBe("before");
+          expect(gateway.classifierRequests).toHaveLength(1);
+          expect(
+            result.messages.filter((message: any) => message.method === "session/request_permission"),
+          ).toHaveLength(0);
+          expect(JSON.stringify(result.messages)).toContain("tool_review_held");
+          expect(JSON.stringify(result.messages)).toContain("review_unavailable");
           expect(client.stderr).toBe("");
         } finally {
           gateway.stop();
@@ -20163,18 +20172,18 @@ describe("acp: model-independent", () => {
           expect(
             acceptedGateway.classifierRequests[0]!.headers.get("x-vercel-ai-gateway-team"),
           ).toBe("team_123");
-          expect(acceptedGateway.classifierRequests[0]!.body).toContain(
-            "review_context_kind: normal",
-          );
-          expect(acceptedGateway.classifierRequests[0]!.body).not.toContain(
-            acceptedPrompt,
-          );
-          expect(acceptedGateway.classifierRequests[0]!.body).toContain(
-            "action: prepared_file_mutation",
-          );
-          expect(acceptedGateway.classifierRequests[0]!.body).toContain(
-            "FX_ACP_AUTO_ACCEPTED",
-          );
+          const acceptedUser = (JSON.parse(acceptedGateway.classifierRequests[0]!.body).prompt as Array<{ role?: string; content?: string | Array<{ type?: string; text?: string }> }>)
+            .find((m) => m.role === "user");
+          const acceptedText = typeof acceptedUser?.content === "string"
+            ? acceptedUser.content
+            : (acceptedUser?.content ?? []).filter((p) => p.type === "text").map((p) => p.text ?? "").join("");
+          const acceptedPayload = JSON.parse(acceptedText) as {
+            action: { tool: string; cmd: string };
+            user_messages: Array<{ text: string }>;
+          };
+          expect(acceptedPayload.user_messages.map((m) => m.text)).toEqual([acceptedPrompt]);
+          expect(acceptedPayload.action.tool).toBe("write_file");
+          expect(acceptedPayload.action.cmd).toContain("FX_ACP_AUTO_ACCEPTED");
         } finally {
           acceptedGateway.stop();
           await client?.close();
@@ -20219,12 +20228,17 @@ describe("acp: model-independent", () => {
           expect(held.error.held).toBe(true);
           expect(readFileSync(blockedTarget, "utf-8")).toBe("before");
           expect(blockedGateway.classifierRequests).toHaveLength(1);
-          expect(blockedGateway.classifierRequests[0]!.body).toContain(
-            "review_context_kind: normal",
-          );
-          expect(blockedGateway.classifierRequests[0]!.body).not.toContain(
-            blockedPrompt,
-          );
+          const blockedUser = (JSON.parse(blockedGateway.classifierRequests[0]!.body).prompt as Array<{ role?: string; content?: string | Array<{ type?: string; text?: string }> }>)
+            .find((m) => m.role === "user");
+          const blockedText = typeof blockedUser?.content === "string"
+            ? blockedUser.content
+            : (blockedUser?.content ?? []).filter((p) => p.type === "text").map((p) => p.text ?? "").join("");
+          const blockedPayload = JSON.parse(blockedText) as {
+            action: { tool: string };
+            user_messages: Array<{ text: string }>;
+          };
+          expect(blockedPayload.user_messages.map((m) => m.text)).toEqual([blockedPrompt]);
+          expect(blockedPayload.action.tool).toBe("write_file");
         } finally {
           blockedGateway.stop();
         }
@@ -25345,8 +25359,9 @@ describe("acp: model-independent", () => {
         const result = await runPrompt(client, "Write the refused marker.", TIMEOUT);
         expect(result.promptResult.result.stopReason).toBe("end_turn");
         const asked = result.messages.filter((entry: any) => entry.method === "session/request_permission");
-        expect(asked).toHaveLength(1);
-        expect(JSON.stringify(asked[0].params.toolCall.content)).toContain(`Safety review unavailable: ${message} (HTTP 403 · no_providers_available).`);
+        expect(asked).toHaveLength(0);
+        expect(JSON.stringify(result.messages)).toContain("tool_review_held");
+        expect(JSON.stringify(result.messages)).toContain("review_unavailable");
         expect(existsSync(marker)).toBe(false);
         expect(gateway.classifierRequests.map((request) => JSON.parse(request.body).providerOptions?.gateway?.only)).toEqual([["azure"]]);
         expect(client.stderr).toBe("");
@@ -25379,10 +25394,10 @@ describe("acp: model-independent", () => {
         const result = await runPrompt(client, "Write the jev marker.", TIMEOUT);
         expect(result.promptResult.result.stopReason).toBe("end_turn");
         const asked = result.messages.filter((entry: any) => entry.method === "session/request_permission");
-        expect(asked).toHaveLength(1);
-        expect(JSON.stringify(asked[0].params.toolCall.content)).toContain(
-          "Safety review unavailable: provider_strict keeps AI Gateway requests with the providers in provider_order, and the typesafeai/jev review cannot be limited to them.",
-        );
+        expect(asked).toHaveLength(0);
+        expect(JSON.stringify(result.messages)).toContain("tool_review_held");
+        expect(JSON.stringify(result.messages)).toContain("review_unavailable");
+        expect(JSON.stringify(result.messages)).toContain("routing_restricted");
         expect(existsSync(marker)).toBe(false);
         expect(gateway.evaluationRequests).toHaveLength(0);
         expect(gateway.classifierRequests).toHaveLength(0);
@@ -25914,12 +25929,12 @@ describe("acp: model-independent", () => {
         const permissions = run.messages.filter(
           (message: any) => message.method === "session/request_permission",
         );
-        expect(permissions).toHaveLength(1);
-        expect(permissions[0]!.params.toolCall.toolCallId).toBe("subagent:writer:child_write");
+        expect(permissions).toHaveLength(0);
+        expect(gateway.classifierRequests).toHaveLength(0);
         expect(existsSync(target)).toBe(false);
         expect(childBodies).toHaveLength(2);
-        expect(childBodies[1]!).toContain("Permission denied by user");
-        expect(childBodies[1]!).not.toContain("is one of fx's control files");
+        expect(childBodies[1]!).toContain("control_file");
+        expect(childBodies[1]!).toContain("only you can change this file");
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
@@ -25971,20 +25986,11 @@ describe("acp: model-independent", () => {
         const permissions = run.messages.filter(
           (message: any) => message.method === "session/request_permission",
         );
-        expect(permissions).toHaveLength(1);
-        expect(permissions[0]!.params.toolCall.toolCallId).toBe("subagent:worker:child_command");
-        expect(permissions[0]!.params.toolCall.content).toEqual([{
-          type: "content",
-          content: {
-            type: "text",
-            text: "Safety review unavailable: unauthorized (HTTP 401). Allow or reject this action yourself.",
-          },
-        }]);
-        // The child's review and main's check each asked the reviewer once.
-        expect(gateway.classifierRequests).toHaveLength(2);
-        expect(readFileSync(marker, "utf8")).toBe("ran");
+        expect(permissions).toHaveLength(0);
+        expect(gateway.classifierRequests).toHaveLength(1);
+        expect(existsSync(marker)).toBe(false);
         expect(childBodies).toHaveLength(2);
-        expect(childBodies[1]!).not.toContain("review_unavailable");
+        expect(childBodies[1]!).toContain("review_unavailable");
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();

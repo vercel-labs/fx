@@ -7468,7 +7468,7 @@ describe.skipIf(!tmuxAvailable())("TUI subagent approvals go to main", () => {
   // review gives none either, so the person sees one prompt on main's screen
   // (`tests/tla/auto_classifier/ReviewWait.tla` NoSilentHold).
   test(
-    "a subagent's review with no decision goes to main, and main's approve asks the person once",
+    "a subagent's review with no decision is held without prompting main or the person",
     async () => {
       const file = "spike-unreviewed.txt";
       const reviewerRefuses = () => new Response(
@@ -7476,11 +7476,13 @@ describe.skipIf(!tmuxAvailable())("TUI subagent approvals go to main", () => {
         { status: 401, headers: { "content-type": "application/json" } },
       );
       let childCalls = 0;
+      let childHeld = "";
       let noteSeen = false;
       await withFx((body) => {
         if (!SPIKE_MAIN(body)) {
           childCalls += 1;
           if (childCalls === 1) return toolCall("child_run", "shell", { action: "run", command: `printf ran > ${file}` });
+          childHeld = body;
           return text("child_done", "SPIKE_CHILD_DONE");
         }
         if (!body.includes('"main_start"')) {
@@ -7495,15 +7497,13 @@ describe.skipIf(!tmuxAvailable())("TUI subagent approvals go to main", () => {
         return text("main_done", "SPIKE_MAIN_DONE");
       }, async (session, { workspace, classifierRequests }) => {
         await session.sendText("SPIKE_USER_r1");
-        await session.waitForText("Safety review unavailable: unauthorized (HTTP 401)", 30_000);
-        expect(noteSeen).toBe(true);
-        expect(existsSync(join(workspace, file))).toBe(false);
-        await session.sendKeys("1");
-        await until("the command", () => existsSync(join(workspace, file)), 30_000);
-        expect(readFileSync(join(workspace, file), "utf8")).toBe("ran");
         await session.waitForText("SPIKE_MAIN_DONE", 30_000);
-        // The child's review and main's check each asked the reviewer once.
-        expect(classifierRequests).toHaveLength(2);
+        await until("the child finished", () => childCalls >= 2, 30_000);
+        expect(noteSeen).toBe(false);
+        expect(existsSync(join(workspace, file))).toBe(false);
+        expect(childHeld).toContain("review_unavailable");
+        expect(await session.capturePane()).not.toContain("Safety review unavailable:");
+        expect(classifierRequests).toHaveLength(1);
       }, (home) => {
         const folder = join(home, ".fx", "agents", "runner");
         mkdirSync(folder, { recursive: true });
@@ -11230,7 +11230,12 @@ describe.skipIf(!tmuxAvailable())("TUI subagent turns that main did not send are
             expect(done).not.toContain("Safety review unavailable");
             const reviews = classifierRequests.filter((request) => request.body.includes("GC_PROBE"));
             expect(reviews).toHaveLength(1);
-            expect(reviews[0]!.body).toContain("review_context_kind: normal");
+            const payload = JSON.parse(userTexts(reviews[0]!.body).join("")) as {
+              action: { tool: string; cmd: string };
+              user_messages: Array<{ seq: number; text: string }>;
+            };
+            expect(payload.action.tool).toBe("shell");
+            expect(payload.user_messages).toEqual([]);
             expect(reviews[0]!.body).not.toContain("GC_MAIN_REQUEST");
             expect(reviews[0]!.body).not.toContain("GC_PARENT_TASK");
           },

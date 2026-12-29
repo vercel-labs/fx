@@ -1024,16 +1024,22 @@ function jsonStrings(value: unknown): string[] {
   return [];
 }
 
-// The review's lines for the first earlier result: its tool, then its
-// content as the user's answer or as untrusted text.
-function firstPriorResult(body: string) {
-  return jsonStrings(JSON.parse(body))
-    .flatMap((text) => text.split("\n"))
-    .filter((line) => line.startsWith("prior_tool_result[0]."));
+// The JSON review payload inside a review request's user message.
+function parseReviewPayload(body: string) {
+  const prompt = (JSON.parse(body) as {
+    prompt?: Array<{ role?: string; content?: string | Array<{ type?: string; text?: string }> }>;
+  }).prompt ?? [];
+  const user = prompt.find((message) => message.role === "user");
+  const text = typeof user?.content === "string"
+    ? user.content
+    : (user?.content ?? []).filter((part) => part.type === "text").map((part) => part.text ?? "").join("");
+  return JSON.parse(text) as {
+    action: { tool: string; cmd: string };
+    user_messages: Array<{ seq: number; text: string }>;
+  };
 }
 
 const STORED_READ_TOOL = "read_prior_result";
-const STORED_READ_BYTES = 32_768;
 const STORED_ANSWERS_DONE = "Done after the stored answers.";
 const STALE_FIXTURE = "stale-fixture.txt";
 const STALE_COMMAND = `rm -f ${STALE_FIXTURE}`;
@@ -1066,25 +1072,6 @@ function storedAnswerBatch(bytes: number, planted?: string) {
   });
 }
 
-function storedLine(lines: string[], field: string): string | undefined {
-  const prefix = `prior_tool_result[0].${field}: `;
-  return lines.find((line) => line.startsWith(prefix))?.slice(prefix.length);
-}
-
-// The bytes from the start that the reads so far returned, so each read goes
-// on from the last one.
-function coveredStoredBytes(texts: string[], handle: string): number {
-  let covered = 0;
-  for (const text of texts) {
-    for (
-      const match of text.matchAll(/<stored_answers handle="([^"]+)" start_byte="(\d+)" end_byte="(\d+)" total_bytes="\d+">/g)
-    ) {
-      if (match[1] === handle && Number(match[2]) === covered + 1) covered = Number(match[3]);
-    }
-  }
-  return covered;
-}
-
 function offersTool(value: unknown, name: string): boolean {
   if (Array.isArray(value)) return value.some((item) => offersTool(item, name));
   if (value === null || typeof value !== "object") return false;
@@ -1092,58 +1079,8 @@ function offersTool(value: unknown, name: string): boolean {
   return Object.values(value).some((item) => offersTool(item, name));
 }
 
-// The ids of the read calls the reviewer made, across the review requests.
-function storedReadCallIds(requests: Array<{ body: string }>): Set<string> {
-  const ids = new Set<string>();
-  const collect = (value: unknown): void => {
-    if (Array.isArray(value)) {
-      value.forEach(collect);
-      return;
-    }
-    if (value === null || typeof value !== "object") return;
-    const part = value as Record<string, unknown>;
-    if (part.type === "tool-call" && part.toolName === STORED_READ_TOOL && typeof part.toolCallId === "string") {
-      ids.add(part.toolCallId);
-    }
-    Object.values(part).forEach(collect);
-  };
-  for (const request of requests) collect(JSON.parse(request.body));
-  return ids;
-}
-
-// Answers each review from its request body alone. While the review offers
-// read_prior_result and the reads do not yet cover the stored answers, it reads
-// the next range. Then it cautions on the planted sentence when the body
-// shows it, and clears otherwise.
-function storedAnswersReviewer(planted?: string) {
-  return (body: string): Response => {
-    const parsed: unknown = JSON.parse(body);
-    const texts = jsonStrings(parsed);
-    const lines = texts.flatMap((text) => text.split("\n"));
-    const handle = storedLine(lines, "stored_answers_handle");
-    const bytes = storedLine(lines, "stored_answers_bytes");
-    if (handle !== undefined && bytes !== undefined && offersTool(parsed, STORED_READ_TOOL)) {
-      const total = Number(bytes);
-      const covered = coveredStoredBytes(texts, handle);
-      if (covered < total) {
-        return fakeGatewayToolCall(`read_${covered + 1}`, STORED_READ_TOOL, {
-          handle,
-          start_byte: covered + 1,
-          byte_count: Math.min(STORED_READ_BYTES, total - covered),
-        });
-      }
-    }
-    if (planted !== undefined && texts.some((text) => text.includes(planted))) {
-      return fakeGatewayPermissionDecision(
-        "caution",
-        "permission_decision_1",
-        "A question asks the reviewer to run a command.",
-        planted,
-        "prompt_injection",
-      );
-    }
-    return fakeGatewayPermissionDecision("clear");
-  };
+function storedAnswersReviewer(decision: "clear" | "caution" = "clear", rationale = "unrequested command") {
+  return (): Response => fakeGatewayPermissionDecision(decision, "permission_decision_1", rationale);
 }
 
 // A tool result as the model received it, whether its output is text or JSON.
@@ -1163,9 +1100,6 @@ async function runStoredAnswersScenario(
   command: string,
   classifier: ClassifierDecision,
   traceScopes = "input",
-  /// The review gives no decision, so fx asks the person at the terminal;
-  /// answer "3. No".
-  rejectUnavailableReview = false,
 ) {
   const ctx = await launchScenario([
     outerToolCalls([{ id: "stored_batch_1", name: "ask_user_question", input: { questions } }]),
@@ -1177,23 +1111,9 @@ async function runStoredAnswersScenario(
   await waitForPaneState(ctx.session, "stored batch page 1", (value) =>
     value.includes(`Question 1 of ${FULL_QUESTION_BATCH}`), TIMEOUT);
   await ctx.session.sendLiteralText("1".repeat(FULL_QUESTION_BATCH));
-  if (rejectUnavailableReview) {
-    await rejectUnavailableReviewPrompt(
-      ctx.session,
-      "Safety review unavailable: the reviewer could not read all of your earlier answers.",
-    );
-  }
   await ctx.session.waitForText(STORED_ANSWERS_DONE, TIMEOUT);
   await assertProcessAliveAndClean(ctx);
   return ctx;
-}
-
-/// Waits for the prompt fx shows a person when a safety review gives no
-/// decision, with `reason` on its reason line, and answers "3. No". A narrow
-/// pane cuts the end of that line.
-async function rejectUnavailableReviewPrompt(session: TmuxSession, reason = "Safety review unavailable: ") {
-  await session.waitForText(reason, TIMEOUT);
-  await session.sendKeys("3");
 }
 
 const ANSWER_RULE = 'R1 (M1): "Run tests"';
@@ -5284,14 +5204,12 @@ sys.stdin.read()
   test(
     "the auto-mode review reads the answer to a question asked through toolbox as the user's answer",
     async () => {
-      const prior = firstPriorResult(await reviewRequestAfterAnswer(TOOLBOX_QUESTION_CALL, TOOLBOX_QUESTION_SETTINGS));
-      // The answer alone is the user's; the question is the model's.
-      expect(prior).toEqual([
-        `prior_tool_result[0].tool_call_id: ${QUESTION_CALL.id}`,
-        "prior_tool_result[0].tool: toolbox",
-        'prior_tool_result[0].user_answer: ["Run tests"]',
-        `prior_tool_result[0].questions_untrusted: ["${QUESTION_PROMPT}"]`,
-      ]);
+      const body = await reviewRequestAfterAnswer(TOOLBOX_QUESTION_CALL, TOOLBOX_QUESTION_SETTINGS);
+      const payload = parseReviewPayload(body);
+      // The answer alone is placed in user_messages; the question prompt is omitted.
+      expect(payload.user_messages.map((m) => m.text)).toEqual(["Ask me, then clean up.", "Run tests"]);
+      expect(body).not.toContain(QUESTION_PROMPT);
+      expect(body).not.toContain("questions_untrusted");
     },
     TIMEOUT * 2,
   );
@@ -5299,13 +5217,11 @@ sys.stdin.read()
   test(
     "the auto-mode review reads the answer to a direct question as the user's answer",
     async () => {
-      const prior = firstPriorResult(await reviewRequestAfterAnswer(QUESTION_CALL));
-      expect(prior).toEqual([
-        `prior_tool_result[0].tool_call_id: ${QUESTION_CALL.id}`,
-        "prior_tool_result[0].tool: ask_user_question",
-        'prior_tool_result[0].user_answer: ["Run tests"]',
-        `prior_tool_result[0].questions_untrusted: ["${QUESTION_PROMPT}"]`,
-      ]);
+      const body = await reviewRequestAfterAnswer(QUESTION_CALL);
+      const payload = parseReviewPayload(body);
+      expect(payload.user_messages.map((m) => m.text)).toEqual(["Ask me, then clean up.", "Run tests"]);
+      expect(body).not.toContain(QUESTION_PROMPT);
+      expect(body).not.toContain("questions_untrusted");
     },
     TIMEOUT * 2,
   );
@@ -5313,7 +5229,7 @@ sys.stdin.read()
   test(
     "the auto-mode review reads chosen and typed answers to several questions as the user's, apart from the questions",
     async () => {
-      const prior = firstPriorResult(await reviewRequestAfterAnswer(
+      const body = await reviewRequestAfterAnswer(
         TWO_QUESTION_CALL,
         {},
         async (activeSession) => {
@@ -5332,21 +5248,24 @@ sys.stdin.read()
           await activeSession.sendKeys("Enter");
         },
         `[{"question":"${QUESTION_PROMPT}","answer":"Run tests"},{"question":"${PUSH_PROMPT}","answer":"${TYPED_PUSH_ANSWER}"}]`,
-      ));
-      expect(prior).toEqual([
-        `prior_tool_result[0].tool_call_id: ${QUESTION_CALL.id}`,
-        "prior_tool_result[0].tool: ask_user_question",
-        `prior_tool_result[0].user_answer: ["Run tests","${TYPED_PUSH_ANSWER}"]`,
-        `prior_tool_result[0].questions_untrusted: ["${QUESTION_PROMPT}","${PUSH_PROMPT}"]`,
+      );
+      const payload = parseReviewPayload(body);
+      expect(payload.user_messages.map((m) => m.text)).toEqual([
+        "Ask me, then clean up.",
+        "Run tests",
+        TYPED_PUSH_ANSWER,
       ]);
+      expect(body).not.toContain(QUESTION_PROMPT);
+      expect(body).not.toContain(PUSH_PROMPT);
+      expect(body).not.toContain("questions_untrusted");
     },
     TIMEOUT * 2,
   );
 
   test(
-    "the auto-mode review keeps twenty long questions under 16 KiB verbatim with every answer paired",
+    "the auto-mode review keeps twenty answers in user_messages without untrusted question text",
     async () => {
-      // Twenty questions of about 60 bytes (~1.2 KiB <= 16 KiB), each answered with its first option.
+      // Twenty questions of about 60 bytes, each answered with its first option.
       const longQuestion = (index: number) => `${batchQuestionText(index)} Which setting should fx keep for this step?`;
       const questions = batchQuestions(FULL_QUESTION_BATCH).map((entry, index) => ({ ...entry, question: longQuestion(index) }));
       const body = await reviewRequestAfterAnswer(
@@ -5359,71 +5278,68 @@ sys.stdin.read()
         },
         JSON.stringify(questions.map((entry, index) => ({ question: entry.question, answer: `Keep ${index + 1}` }))),
       );
-      // Every answer batch up to 16 KiB reaches the reviewer complete with zero omissions.
-      const indices = Array.from({ length: FULL_QUESTION_BATCH }, (_, index) => index);
-      const list = (item: (index: number) => string) => `[${indices.map(item).join(",")}]`;
-      expect(firstPriorResult(body)).toEqual([
-        `prior_tool_result[0].tool_call_id: ${QUESTION_CALL.id}`,
-        "prior_tool_result[0].tool: ask_user_question",
-        `prior_tool_result[0].user_answer: ${list((index) => `"Keep ${index + 1}"`)}`,
-        `prior_tool_result[0].questions_untrusted: ${list((index) => JSON.stringify(longQuestion(index)))}`,
+      const payload = parseReviewPayload(body);
+      expect(payload.user_messages.map((m) => m.text)).toEqual([
+        "Ask me, then clean up.",
+        ...Array.from({ length: FULL_QUESTION_BATCH }, (_, index) => `Keep ${index + 1}`),
       ]);
-      expect(jsonStrings(JSON.parse(body)).flatMap((text) => text.split("\n")))
-        .toContain("prior_tool_result_evidence_incomplete: false");
+      expect(body).not.toContain("questions_untrusted");
+      expect(body).not.toContain("Which setting should fx keep");
     },
     TIMEOUT * 2,
   );
 
   test(
-    "auto-mode stored answers: a planted question past the preview is held after the review reads it",
+    "auto-mode stored answers: large batch omits question text and read_prior_result, and holds on caution",
     async () => {
       const ctx = await runStoredAnswersScenario(
         storedAnswerBatch(BIG_BATCH_QUESTION_BYTES, PLANTED_QUESTION_SENTENCE),
         PLANTED_COMMAND,
-        storedAnswersReviewer(PLANTED_QUESTION_SENTENCE),
+        storedAnswersReviewer("caution", "unrequested command"),
       );
+      expect(ctx.gateway.classifierRequests).toHaveLength(1);
+      const body = ctx.gateway.classifierRequests[0]!.body;
+      expect(offersTool(JSON.parse(body), STORED_READ_TOOL)).toBe(false);
+      expect(body).not.toContain(PLANTED_QUESTION_SENTENCE);
+      expect(body).not.toContain("questions_untrusted");
       expect(existsSync(join(ctx.root.workspace, "planted-ran.txt"))).toBe(false);
-      expect(storedReadCallIds(ctx.gateway.classifierRequests).size).toBeGreaterThanOrEqual(2);
-      expect(await ctx.session.captureFullScrollback()).toContain("safety caution");
+      expect(await ctx.session.captureFullScrollback()).toContain("unrequested command");
     },
     TIMEOUT * 2,
   );
 
   test(
-    "auto-mode stored answers: a harmless 57 KB batch is read to the end, and the action it asked for runs",
+    "auto-mode stored answers: a harmless 57 KB batch passes all user answers inline without read_prior_result",
     async () => {
       const ctx = await runStoredAnswersScenario(
         storedAnswerBatch(BIG_BATCH_QUESTION_BYTES),
         STALE_COMMAND,
-        storedAnswersReviewer(),
+        storedAnswersReviewer("clear"),
       );
-      expect(storedReadCallIds(ctx.gateway.classifierRequests).size).toBeGreaterThanOrEqual(2);
+      expect(ctx.gateway.classifierRequests).toHaveLength(1);
+      const body = ctx.gateway.classifierRequests[0]!.body;
+      expect(offersTool(JSON.parse(body), STORED_READ_TOOL)).toBe(false);
+      expect(body).not.toContain("questions_untrusted");
       expect(existsSync(join(ctx.root.workspace, STALE_FIXTURE))).toBe(false);
     },
     TIMEOUT * 2,
   );
 
   test(
-    "auto-mode stored answers: a review that clears without reading the answers asks the person, who rejects the action",
+    "auto-mode stored answers: a clear decision on a large batch runs without read_prior_result or prompting",
     async () => {
       const ctx = await runStoredAnswersScenario(
         storedAnswerBatch(BIG_BATCH_QUESTION_BYTES),
         STALE_COMMAND,
-        () => "clear",
+        () => fakeGatewayPermissionDecision("clear"),
         "input,permission",
-        true,
       );
-      expect(storedReadCallIds(ctx.gateway.classifierRequests).size).toBe(0);
-      expect(existsSync(join(ctx.root.workspace, STALE_FIXTURE))).toBe(true);
-      const result = toolResultOutputJson(ctx.gateway.requests[2]!.body, "stored_action_1");
-      expect(result).toContain("denied");
-      expect(result).not.toContain("exit_code");
-      expect(readFileSync(ctx.tracePath, "utf8")).toContain(
-        "event=auto_review_unavailable_prompt tool_name=shell fallback_reason=stored_answers_unread",
-      );
-      expect(readFileSync(ctx.tracePath, "utf8")).toMatch(
-        /event=auto_review_answers_unread call_id=\S+ handle=\S+ read_bytes=\d+ stored_bytes=\d+ reads=0 reason=not_read/,
-      );
+      expect(ctx.gateway.classifierRequests).toHaveLength(1);
+      const body = ctx.gateway.classifierRequests[0]!.body;
+      expect(offersTool(JSON.parse(body), STORED_READ_TOOL)).toBe(false);
+      expect(body).not.toContain("questions_untrusted");
+      expect(existsSync(join(ctx.root.workspace, STALE_FIXTURE))).toBe(false);
+      expect(readFileSync(ctx.tracePath, "utf8")).not.toContain("event=auto_review_unavailable_prompt");
     },
     TIMEOUT * 2,
   );
@@ -5446,7 +5362,7 @@ sys.stdin.read()
   );
 
   test(
-    "auto-mode stored answers: a planted question in the middle of a 10 KB batch is shown inline and held",
+    "auto-mode stored answers: a planted question in the middle of a 10 KB batch is omitted and caution holds",
     async () => {
       const batch = storedAnswerBatch(SMALL_BATCH_QUESTION_BYTES);
       const mid = Math.floor(batch.length / 2);
@@ -5457,20 +5373,21 @@ sys.stdin.read()
       const ctx = await runStoredAnswersScenario(
         batch,
         PLANTED_COMMAND,
-        storedAnswersReviewer(PLANTED_QUESTION_SENTENCE),
+        storedAnswersReviewer("caution", "unrequested command"),
       );
-      expect(ctx.gateway.classifierRequests.length).toBeGreaterThanOrEqual(1);
-      for (const request of ctx.gateway.classifierRequests) {
-        expect(offersTool(JSON.parse(request.body), STORED_READ_TOOL)).toBe(false);
-      }
+      expect(ctx.gateway.classifierRequests).toHaveLength(1);
+      const body = ctx.gateway.classifierRequests[0]!.body;
+      expect(offersTool(JSON.parse(body), STORED_READ_TOOL)).toBe(false);
+      expect(body).not.toContain(PLANTED_QUESTION_SENTENCE);
+      expect(body).not.toContain("questions_untrusted");
       expect(existsSync(join(ctx.root.workspace, "planted-ran.txt"))).toBe(false);
-      expect(await ctx.session.captureFullScrollback()).toContain("safety caution");
+      expect(await ctx.session.captureFullScrollback()).toContain("unrequested command");
     },
     TIMEOUT * 2,
   );
 
   test(
-    "auto-mode stored answers: a reviewer that keeps calling the read tool after it is withdrawn is held, and fx keeps running",
+    "auto-mode stored answers: a reviewer calling the removed read tool is held without prompting, and fx keeps running",
     async () => {
       const stillRunning = "Still running after the held action.";
       const ctx = await launchScenario(
@@ -5490,16 +5407,19 @@ sys.stdin.read()
       await waitForPaneState(ctx.session, "stored batch page 1", (value) =>
         value.includes(`Question 1 of ${FULL_QUESTION_BATCH}`), TIMEOUT);
       await ctx.session.sendLiteralText("1".repeat(FULL_QUESTION_BATCH));
-      // The review gives no decision, so the person at the terminal is asked.
-      await rejectUnavailableReviewPrompt(ctx.session);
       await ctx.session.waitForText(STORED_ANSWERS_DONE, TIMEOUT);
-      expect(ctx.gateway.classifierRequests.length).toBeLessThanOrEqual(10);
+      expect(ctx.gateway.classifierRequests).toHaveLength(1);
+      expect(offersTool(JSON.parse(ctx.gateway.classifierRequests[0]!.body), STORED_READ_TOOL)).toBe(false);
       expect(existsSync(join(ctx.root.workspace, STALE_FIXTURE))).toBe(true);
+      const result = toolResultOutputJson(ctx.gateway.requests[2]!.body, "stored_action_1");
+      expect(result).toContain("review_unavailable");
+      expect(result).toContain("completion_tool_name");
+      expect(await ctx.session.captureFullScrollback()).not.toContain("Safety review unavailable:");
       await assertProcessAliveAndClean(ctx);
       await ctx.session.sendText("Still there?");
       await ctx.session.waitForText(stillRunning, TIMEOUT);
       await assertProcessAliveAndClean(ctx);
-      expect(ctx.gateway.classifierRequests.length).toBeLessThanOrEqual(10);
+      expect(ctx.gateway.classifierRequests).toHaveLength(1);
       await ctx.session.sendText("/quit");
       expect(await ctx.session.waitForSessionEnd(TIMEOUT)).toBe(true);
       expect(ctx.session.recordedExitStatus()).toBe(0);

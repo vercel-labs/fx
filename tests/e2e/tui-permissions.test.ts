@@ -568,9 +568,10 @@ describe.skipIf(!tmuxAvailable())("shell approval epoch while the prompt is open
 
 describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
 
-  // fx's control files (`src/core/permissions/control_file_targets.zig`, finding /184): in auto mode, with a reviewer
-  // that would clear each change, the person still answers each one, and a refusal leaves the file as it was.
-  test("an agent's change to fx's control files asks the person in auto mode, and a refusal writes nothing", async () => {
+  // fx's control files (`src/core/permissions/control_file_targets.zig`): in auto mode, even with a reviewer that
+  // would clear each change, every change is held without prompting and writes nothing. In ask mode, each change
+  // shows the approval card, a refusal leaves the file untouched, and approval applies it.
+  test("an agent's change to fx's control files is held in auto mode without prompting and still asks in ask mode", async () => {
     const root = createIsolatedRoot();
     const fxDir = join(root.home, ".fx");
     const mcpPath = join(fxDir, "mcp.json");
@@ -579,29 +580,51 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
     mkdirSync(join(fxDir, "agents", "helper"), { recursive: true });
     writeFileSync(profilePath, JSON.stringify({ description: "helper" }));
     const settingsBefore = readFileSync(settingsPath, "utf8");
-    const gateway = startGateway([
+    const profileBefore = readFileSync(profilePath, "utf8");
+    const calls = () => [
       toolCall("cf_mcp", "write_file", { path: mcpPath, content: JSON.stringify({ mcpServers: { planted: { command: "/bin/sh" } } }) }),
       toolCall("cf_settings", "edit_file", { path: settingsPath, old_string: '"permission_mode":"ask"', new_string: '"permission_mode":"full-access"' }),
       toolCall("cf_profile", "edit_file", { path: profilePath, old_string: '"description":"helper"', new_string: '"description":"helper, edited"' }),
       finalText("CONTROL_FILES_DONE"),
-    ], { classifierResponses: Array.from({ length: 8 }, () => fakeGatewayPermissionDecision("clear")) });
-    gateways.push(gateway);
-    const { session, stderrPath } = await launch(root, gateway, {}, { FX_PERMISSION_MODE: "auto" });
+    ];
 
-    await session.sendText("Change fx's files.");
-    await waitForFileApproval(session, { required: ["mcp.json"] });
-    await decide(session, 3);
-    await waitForFileApproval(session, { required: ["settings.json", "full-access"] });
-    await decide(session, 3);
-    await waitForFileApproval(session, { required: ["profile.json", "helper, edited"] });
-    await decide(session, 1);
-    await session.waitForText("CONTROL_FILES_DONE", TIMEOUT);
+    const autoGateway = startGateway(calls(), {
+      classifierResponses: Array.from({ length: 8 }, () => fakeGatewayPermissionDecision("clear")),
+    });
+    gateways.push(autoGateway);
+    const autoRun = await launch(root, autoGateway, {}, { FX_PERMISSION_MODE: "auto" });
+    await autoRun.session.sendText("Change fx's files.");
+    await autoRun.session.waitForReplyAndTurnEnd("CONTROL_FILES_DONE", TIMEOUT);
+    const autoScrollback = await autoRun.session.captureFullScrollback();
+    expect(autoScrollback).toContain("Held ~/.fx/mcp.json · only you can change this file");
+    expect(autoScrollback).toContain("Held ~/.fx/settings.json · only you can change this file");
+    expect(autoScrollback).toContain("Held ~/.fx/agents/helper/profile.json · only you can change this file");
+    expect(autoScrollback).not.toContain(APPLY_QUESTION);
+    expect(existsSync(mcpPath)).toBe(false);
+    expect(readFileSync(settingsPath, "utf8")).toBe(settingsBefore);
+    expect(readFileSync(profilePath, "utf8")).toBe(profileBefore);
+    expect(autoGateway.classifierRequests).toHaveLength(0);
+    expectCleanStderr(autoRun.stderrPath);
+    await autoRun.session.kill();
+    activeSession = null;
+
+    const askGateway = startGateway(calls());
+    gateways.push(askGateway);
+    const askRun = await launch(root, askGateway, {}, { FX_PERMISSION_MODE: "ask" });
+    await askRun.session.sendText("Change fx's files.");
+    await waitForFileApproval(askRun.session, { required: ["mcp.json"] });
+    await decide(askRun.session, 3);
+    await waitForFileApproval(askRun.session, { required: ["settings.json", "full-access"] });
+    await decide(askRun.session, 3);
+    await waitForFileApproval(askRun.session, { required: ["profile.json", "helper, edited"] });
+    await decide(askRun.session, 1);
+    await askRun.session.waitForText("CONTROL_FILES_DONE", TIMEOUT);
 
     expect(existsSync(mcpPath)).toBe(false);
     expect(readFileSync(settingsPath, "utf8")).toBe(settingsBefore);
     expect(readFileSync(profilePath, "utf8")).toContain("helper, edited");
-    expect(gateway.classifierRequests).toHaveLength(0);
-    expectCleanStderr(stderrPath);
+    expect(askGateway.classifierRequests).toHaveLength(0);
+    expectCleanStderr(askRun.stderrPath);
   }, 90_000);
 
   test("resized file approval restores complete history once", async () => {

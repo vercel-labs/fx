@@ -2336,6 +2336,7 @@ describe("denied-read file mutation disclosure", () => {
         ".config/rex/fx.lua",
         ".config/systemd/user/app.service",
         ".config/systemd/user-generators/gen",
+        "AGENTS.md",
       ];
       for (let i = 0; i < workspaceControlPaths.length; i += 3) {
         await Promise.all(
@@ -2493,7 +2494,6 @@ describe("denied-read file mutation disclosure", () => {
         "clone.git/src/hooks/useThing.ts",
         "clone.git/src/info/doc.md",
         "clone.git/src/head.ts",
-        "AGENTS.md",
         ".fx/skills/build/SKILL.md",
       ];
       for (let i = 0; i < plainWorkspacePaths.length; i += 3) {

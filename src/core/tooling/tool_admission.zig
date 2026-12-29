@@ -24,7 +24,6 @@ const text_utils = @import("../shared/text_utils.zig");
 const diff_mod = @import("../output/diff.zig");
 const pathing = @import("../workspace/pathing.zig");
 const auto_review = @import("../permissions/auto_review.zig");
-const config_runtime = @import("../config/config_runtime.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const permission_auto_classifier = @import("../permissions/auto_classifier.zig");
@@ -95,11 +94,11 @@ const ReviewResultStore = struct {
 };
 
 fn canonicalPathTrimmed(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
-    const p = if (comptime host_target.is_wasm) raw else io_mod.realpathAlloc(arena, raw) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory else io_mod.onDiskPathAlloc(arena, raw) catch |e2| if (e2 == error.OutOfMemory) return error.OutOfMemory else raw;
+    const p = if (comptime host_target.is_wasm or build_options.libfx) raw else io_mod.realpathAlloc(arena, raw) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory else io_mod.onDiskPathAlloc(arena, raw) catch |e2| if (e2 == error.OutOfMemory) return error.OutOfMemory else raw;
     return if (std.mem.trimEnd(u8, p, "/").len == 0 and raw.len > 0 and raw[0] == '/') "/" else std.mem.trimEnd(u8, p, "/");
 }
 fn isWorkspaceTrusted(arena: Allocator, home: []const u8, ws: []const u8) Allocator.Error!bool {
-    if ((comptime host_target.is_wasm) or ws.len == 0 or (home.len == 0 and !profile_paths.fxHomeActive())) return false;
+    if ((comptime host_target.is_wasm or build_options.libfx) or ws.len == 0 or (home.len == 0 and !profile_paths.fxHomeActive())) return false;
     const cw = try canonicalPathTrimmed(arena, ws);
     if ((try hooks_host.trust.resolvedFolderRefusal(arena, cw)) != null) return false;
     const tp = try hooks_host.trust.path(arena, home);
@@ -107,11 +106,11 @@ fn isWorkspaceTrusted(arena: Allocator, home: []const u8, ws: []const u8) Alloca
     const store = hooks_host.trust.load(arena, tp) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else false;
     if (store.isFolderTrusted(ws) or store.isFolderTrusted(cw)) return true;
     for (store.folders.items) |f| if (std.mem.eql(u8, try canonicalPathTrimmed(arena, f), cw)) return true;
-    for ([2][]const u8{ ws, cw }, 0..) |r, idx| if (idx == 0 or !std.mem.eql(u8, r, ws)) if ((config_runtime.loadProjectMcpChoicesFromHome(arena, home, r) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else false).choices.enable_all) return true;
+    for ([2][]const u8{ ws, cw }, 0..) |r, idx| if (idx == 0 or !std.mem.eql(u8, r, ws)) if ((@import("../config/config_runtime.zig").loadProjectMcpChoicesFromHome(arena, home, r) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else false).choices.enable_all) return true;
     return false;
 }
 fn loadAgentsMd(arena: Allocator, ws: []const u8) Allocator.Error!struct { global: ?[]u8 = null, project: ?[]u8 = null } {
-    if (comptime host_target.is_wasm) return .{};
+    if (comptime host_target.is_wasm or build_options.libfx) return .{};
     const home = io_mod.homeDir() orelse profile_paths.fxHomeParent() orelse "";
     var out: [2]?[]u8 = .{ null, null };
     var gcanon: ?[]const u8 = null;
@@ -125,15 +124,15 @@ fn loadAgentsMd(arena: Allocator, ws: []const u8) Allocator.Error!struct { globa
     return .{ .global = out[0], .project = out[1] };
 }
 fn agentsForbid(input: Input, arena: Allocator, tool: []const u8, cmd: []const u8, targets: []const []const u8, inst: bool) Allocator.Error!bool {
-    if (inst and (if (registeredTool(input, tool)) |r| r.executor_kind == .read_file else false)) return false;
+    if ((comptime host_target.is_wasm or build_options.libfx) or (inst and (if (registeredTool(input, tool)) |r| r.executor_kind == .read_file else false))) return false;
     const a = try loadAgentsMd(arena, input.workspace_root);
     return auto_review.prohibitionMatchesAction(a.global, a.project, tool, cmd, targets);
 }
-fn controlFileHoldOutcome(arena: Allocator, resolved_path: []const u8) Allocator.Error!command_admission.PermissionOutcome {
-    return .{ .decision = .deny, .denial_reason = .control_file, .display_output = try arena.print("{s} · only you can change this file", .{try control_file_targets.displayTarget(arena, resolved_path)}), .review_explanation = "only you can change this file" };
+fn controlFileHoldOutcome(arena: Allocator, ws: []const u8, control: file_mutation_contract.ControlFile, resolved_path: []const u8) Allocator.Error!command_admission.PermissionOutcome {
+    return if (control == .unchecked) .{ .tool_failure = try control_file_targets.noPersonRefusal(arena, ws, .unchecked, resolved_path) } else .{ .decision = .deny, .denial_reason = .control_file, .display_output = try arena.print("{s} · only you can change this file", .{try control_file_targets.displayTarget(arena, resolved_path)}), .review_explanation = "only you can change this file" };
 }
 fn autoControlHoldForPath(arena: Allocator, ws: []const u8, base_dir: []const u8, raw: []const u8, expand: bool) Allocator.Error!?command_admission.PermissionOutcome {
-    if ((comptime host_target.is_wasm) or raw.len == 0 or (expand and (std.mem.trim(u8, raw, "\"'`").len == 0 or std.mem.trim(u8, raw, "\"'`")[0] == '-' or std.mem.find(u8, std.mem.trim(u8, raw, "\"'`"), "://") != null))) return null;
+    if ((comptime host_target.is_wasm or build_options.libfx) or raw.len == 0 or (expand and (std.mem.trim(u8, raw, "\"'`").len == 0 or std.mem.trim(u8, raw, "\"'`")[0] == '-' or std.mem.find(u8, std.mem.trim(u8, raw, "\"'`"), "://") != null))) return null;
     const abs = if (!expand) raw else blk: {
         const home = io_mod.homeDir() orelse profile_paths.fxHomeParent() orelse "";
         const fx_h = io_mod.getenv("FX_HOME") orelse (try profile_paths.activeRoot(arena, if (home.len > 0) home else null)) orelse "";
@@ -142,12 +141,13 @@ fn autoControlHoldForPath(arena: Allocator, ws: []const u8, base_dir: []const u8
     };
     const base = io_mod.realpathAlloc(arena, abs) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory else control_file_targets.resolveStored(arena, abs) catch |e2| if (e2 == error.OutOfMemory) return error.OutOfMemory else abs;
     const res = (try control_file_targets.storedSpelling(arena, base)) orelse base;
-    if ((try control_file_targets.classify(arena, ws, if (expand) abs else null, res)) != .none or try permissions.namesHooksTrustFile(arena, res) or try control_file_targets.inFxFolderOrGuidesAgent(arena, if (expand) abs else null, res)) return try controlFileHoldOutcome(arena, res);
-    for ([2]?[]const u8{ res, if (expand) abs else null }) |mp| if (mp) |p| if (name_fold.eql(std.Io.Dir.path.basename(p), ".fx.json") or name_fold.eql(std.Io.Dir.path.basename(p), ".mcp.json") or pathContainsComponentSequence(p, &.{ ".fx", "settings.json" })) return try controlFileHoldOutcome(arena, res);
+    const cls = try control_file_targets.classify(arena, ws, if (expand) abs else null, res);
+    if (cls != .none or try permissions.namesHooksTrustFile(arena, res) or try control_file_targets.inFxFolderOrGuidesAgent(arena, if (expand) abs else null, res)) return try controlFileHoldOutcome(arena, ws, cls, res);
+    for ([2]?[]const u8{ res, if (expand) abs else null }) |mp| if (mp) |p| if (name_fold.eql(std.Io.Dir.path.basename(p), ".fx.json") or name_fold.eql(std.Io.Dir.path.basename(p), ".mcp.json") or pathContainsComponentSequence(p, &.{ ".fx", "settings.json" })) return try controlFileHoldOutcome(arena, ws, .person_only, res);
     return null;
 }
 fn shellTargetsControlFile(arena: Allocator, ws: []const u8, cmd: command_admission.CommandContext) Allocator.Error!?command_admission.PermissionOutcome {
-    if ((try command_effect.plan(arena, cmd.command, cmd.resolved_cwd, cmd.execution_mode != .captured or cmd.monitor_kind != .none, cmd.target_os)) == .direct_read_only or (!auto_review.shellWritesFile(cmd.command) and std.mem.findAny(u8, cmd.command, ";&\n") == null and blk: {
+    if ((comptime host_target.is_wasm or build_options.libfx) or (try command_effect.plan(arena, cmd.command, cmd.resolved_cwd, cmd.execution_mode != .captured or cmd.monitor_kind != .none, cmd.target_os)) == .direct_read_only or (!auto_review.shellWritesFile(cmd.command) and std.mem.findAny(u8, cmd.command, ";&\n") == null and blk: {
         var stages = std.mem.splitScalar(u8, cmd.command, '|');
         while (stages.next()) |st| for ([_][]const u8{ "cat", "ls", "head", "tail", "wc", "stat", "file", "grep", "rg", "less", "bat", "readlink", "realpath" }) |v| if (std.mem.eql(u8, std.Io.Dir.path.basename(std.mem.trim(u8, std.mem.trimStart(u8, st, " \t\r")[0 .. std.mem.findAny(u8, std.mem.trimStart(u8, st, " \t\r"), " \t\r") orelse std.mem.trimStart(u8, st, " \t\r").len], "\"'`")), v) and (!std.mem.eql(u8, v, "rg") or (std.mem.find(u8, st, "--pre") == null and std.mem.findAny(u8, st, "'\"\\$") == null))) break else {} else break :blk false;
         break :blk true;
@@ -1895,6 +1895,7 @@ fn automaticReviewOutcome(
     reviewable_file: ?ReviewableFileMutation,
     git_config_warning: ?[]const u8,
 ) !command_admission.PermissionOutcome {
+    if (comptime build_options.libfx) return reviewerUnavailableOutcome(input, arena, call, .reviewer_unconfigured);
     if (!input.auto_classifier.enabled()) {
         return reviewerUnavailableOutcome(input, arena, call, .reviewer_unconfigured);
     }
@@ -2141,7 +2142,7 @@ fn resolveOrdinaryPermissionOutcome(
                     break;
                 };
             }
-            if (permission_mode == .auto and !forbid_match and warning == null and command.placement == .local and command.monitor_kind == .none and command.execution_mode == .captured and !git_scan.incomplete and (command.environment != .user or startupNamesForAuto(input, command, try shellCallRequestsReload(arena, call)) == .clear) and (auto_review.classifyShell(input.workspace_root, command.resolved_cwd, command.command) == .reversible_no_exec or (auto_review.classifyShell(input.workspace_root, command.resolved_cwd, command.command) == .reversible_exec and (if (input.permission_review_turn) |t| !auto_review.hasAnyDirtyWrite(t.history, t.current_turn_untrusted_messages, if (t.target_call_id.len > 0) t.target_call_id else call.id) else false)))) {
+            if (permission_mode == .auto and !forbid_match and warning == null and command.placement == .local and command.monitor_kind == .none and command.execution_mode == .captured and !git_scan.incomplete and git_scan.dirs.len == 0 and (command.environment != .user or startupNamesForAuto(input, command, try shellCallRequestsReload(arena, call)) == .clear) and (auto_review.classifyShell(input.workspace_root, command.resolved_cwd, command.command) == .reversible_no_exec or (auto_review.classifyShell(input.workspace_root, command.resolved_cwd, command.command) == .reversible_exec and (if (input.permission_review_turn) |t| !auto_review.hasAnyDirtyWrite(t.history, t.current_turn_untrusted_messages, if (t.target_call_id.len > 0) t.target_call_id else call.id) else false)))) {
                 debug_trace.logf("permission", "event=auto_v4_result call_id={s} verdict=reversible_direct dirty=0", .{call.id});
                 return shellPermissionOutcome(command, .once, .auto_classifier);
             }
@@ -2266,7 +2267,7 @@ fn resolveFileMutationPreflightAdmission(
     return switch (preflight) {
         .tool_failure => |reason| .{ .resolved = .{ .tool_failure = reason } },
         .policy_denied => .{ .resolved = .{ .decision = .policy_denied } },
-        .allowed => |authorization| if (permission_mode == .auto and try agentsForbid(input, arena, call.name, "", &.{ authorization.policy_targets.canonical_target_path, authorization.input.path() }, false)) blk: {
+        .allowed => |authorization| if ((comptime !host_target.is_wasm and !build_options.libfx) and permission_mode == .auto and try agentsForbid(input, arena, call.name, "", &.{ authorization.policy_targets.canonical_target_path, authorization.input.path() }, false)) blk: {
             var auth = authorization;
             auth.approval_intent = auth.approval_intent orelse .mutation;
             if (comptime builtin_tools_built) if (auth.prepared == null) switch (try file_mutation.prepareResolvedTarget(arena, call, auth.input, auth.policy_targets, auth.edit_failure_detail)) {
@@ -2284,7 +2285,7 @@ fn resolveFileMutationPreflightAdmission(
             // goes to its parent, whose own check of the call comes here again, only in a tree a person answers.
             // Where no one can ask a person, the change does not run.
             if (authorization.control_file != .none) {
-                if (permission_mode == .auto) break :blk .{ .resolved = try controlFileHoldOutcome(arena, authorization.policy_targets.canonical_target_path) };
+                if (permission_mode == .auto) break :blk .{ .resolved = try controlFileHoldOutcome(arena, input.workspace_root, authorization.control_file, authorization.policy_targets.canonical_target_path) };
                 if (personCanAnswer(input) and authorization.prepared != null) break :blk .{ .prompt = .{ .authorization = authorization } };
                 break :blk .{ .resolved = .{ .tool_failure = try control_file_targets.noPersonRefusal(
                     arena,
@@ -3028,7 +3029,7 @@ noinline fn requestPermissionOutcomeResolvedInner(input: Input, arena: Allocator
         }
     }
 
-    const forbid_match = permission_mode == .auto and blk: {
+    const forbid_match = (comptime !host_target.is_wasm and !build_options.libfx) and permission_mode == .auto and blk: {
         const tp = try arena.alloc([]const u8, policy_targets.len);
         for (policy_targets, tp) |t, *s| s.* = t.path;
         break :blk try agentsForbid(input, arena, call.name, if (builtin_tools_built and command_call) if (runCommandContext(input, arena, call) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory else null) |c| c.command else "" else "", tp, input.judge_missing_path);
@@ -20645,7 +20646,7 @@ test "auto mode admission reviews non-direct shell commands" {
     };
     for (clean_only_direct) |command| {
         try Helper.expectDirectOnly(input, arena, &fake, command, "clean");
-        if (auto_review.classifyShell(input.workspace_root, input.workspace_root, command) == .needs_review) {
+        if (auto_review.classifyShell(input.workspace_root, input.workspace_root, command) == .needs_review or (try command_effect.collectGitTargetDirs(arena, command, input.workspace_root)).dirs.len > 0) {
             try Helper.expectReviewed(input, arena, &fake, command, null);
         } else {
             const before = fake.calls;
@@ -20843,7 +20844,7 @@ test "auto mode admission fixed-seed fuzz reviews non-direct shell commands" {
             admitted += 1;
             try std.testing.expectEqual(before, fake.calls);
             try std.testing.expect(outcome.execution_authority.?.run_command == .direct_only);
-        } else if (auto_review.classifyShell(workspace_root, workspace_root, command) != .needs_review) {
+        } else if (auto_review.classifyShell(workspace_root, workspace_root, command) != .needs_review and (try command_effect.collectGitTargetDirs(arena, command, workspace_root)).dirs.len == 0) {
             admitted += 1;
             try std.testing.expectEqual(before, fake.calls);
             try std.testing.expectEqual(
@@ -21262,6 +21263,29 @@ test "auto_review holds escaped or output-flag control-file commands and honors 
     input.permission_review_turn = .{ .model = "m", .pending_assistant = w_npm[0], .target_call_id = "r-npm", .origin = .root, .workspace_root = fx.workspace, .current_turn_untrusted_messages = &w_npm };
     _ = try requestPermissionOutcome(input, arena, c_npm, .auto, &.{});
     try std.testing.expectEqual(before + 2, fake.calls);
+
+    // git commands outside hardened direct_only (git_scan.dirs.len > 0) go to reviewer, not reversible_direct.
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/AGENTS.md", .data = "" });
+    const c_git = ToolCall{ .id = "r-git", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git checkout main\",\"profile\":\"clean\"}" };
+    const w_git = [_]types.ChatMessage{.{ .role = .assistant, .tool_calls = &.{c_git} }};
+    input.permission_review_turn = .{ .model = "m", .pending_assistant = w_git[0], .target_call_id = "r-git", .origin = .root, .workspace_root = fx.workspace, .current_turn_untrusted_messages = &w_git };
+    const before_git = fake.calls;
+    _ = try requestPermissionOutcome(input, arena, c_git, .auto, &.{});
+    try std.testing.expectEqual(before_git + 1, fake.calls);
+
+    // Unreadable control folder (.unchecked) returns noPersonRefusal naming it, while known control file stays .control_file.
+    try fx.tmp.dir.createDirPath(io, "home/.fx/agents/locked");
+    const locked = try std.Io.Dir.path.join(arena, &.{ fx.home, ".fx", "agents", "locked" });
+    try std.Io.Dir.cwd().setFilePermissions(io, locked, std.Io.File.Permissions.fromMode(0o000), .{});
+    defer std.Io.Dir.cwd().setFilePermissions(io, locked, std.Io.File.Permissions.fromMode(0o700), .{}) catch {};
+    const plain = try std.Io.Dir.path.join(arena, &.{ fx.workspace, "plain.txt" });
+    const mcp = try std.Io.Dir.path.join(arena, &.{ fx.home, ".fx", "mcp.json" });
+    if ((try control_file_targets.classify(arena, fx.workspace, null, plain)) == .unchecked) {
+        const u_out = try requestPermissionOutcome(input, arena, .{ .id = "u-1", .name = "write_file", .arguments_json = try std.json.Stringify.valueAlloc(arena, .{ .path = plain, .content = "x" }, .{}) }, .auto, &.{});
+        try std.testing.expect(u_out.tool_failure != null and std.mem.find(u8, u_out.tool_failure.?, "fx cannot check") != null and std.mem.find(u8, u_out.tool_failure.?, "locked") != null);
+        const m_out = try requestPermissionOutcome(input, arena, .{ .id = "u-2", .name = "write_file", .arguments_json = try std.json.Stringify.valueAlloc(arena, .{ .path = mcp, .content = "{}" }, .{}) }, .auto, &.{});
+        try std.testing.expectEqual(@as(?types.ToolPermissionDenialReason, .control_file), m_out.denial_reason);
+    }
 }
 
 test "an unreadable permission target is a failed tool call, never allowed" {

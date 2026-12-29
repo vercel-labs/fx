@@ -789,3 +789,27 @@ test "auto review fixed-seed random inputs and transitions" {
         if (si <= 1 and vi == 4 and (ai == 3 or ai == 4)) try testing.expect(writes and cls == .needs_review);
     }
 }
+
+test "auto_review buildPayloadForRequest includes git_config_warning and monitor fields when present" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const calls = [_]types.ToolCall{.{ .id = "c1", .name = "shell", .arguments_json = "{\"command\":\"git diff\"}" }};
+    var req: auto_classifier.ReviewRequest = .{
+        .review_turn = .{ .model = "m", .pending_assistant = .{ .role = .assistant, .tool_calls = &calls }, .target_call_id = "c1", .origin = .root, .workspace_root = ws },
+        .targets = &.{},
+        .action = .{ .command = .{ .command = "git diff", .resolved_cwd = ws, .background = false, .target_os = .linux, .environment = .{ .clean = "/bin/sh" }, .git_config_warning = "null byte in git config", .monitor_kind = .scheduled, .monitor_every = "5m", .monitor_until = "MERGED" } },
+    };
+    const with_fields = (try auto_review.buildPayloadForRequest(arena, req, &.{}, null)).?;
+    try testing.expect(mem.find(u8, with_fields, "\"git_config_warning\":\"null byte in git config\"") != null);
+    try testing.expect(mem.find(u8, with_fields, "\"monitor_kind\":\"scheduled\"") != null);
+    try testing.expect(mem.find(u8, with_fields, "\"monitor_every\":\"5m\"") != null);
+    try testing.expect(mem.find(u8, with_fields, "\"monitor_until\":\"MERGED\"") != null);
+    req.action.command.git_config_warning = null;
+    req.action.command.monitor_kind = .none;
+    const without_fields = (try auto_review.buildPayloadForRequest(arena, req, &.{}, null)).?;
+    try testing.expect(mem.find(u8, without_fields, "git_config_warning") == null);
+    try testing.expect(mem.find(u8, without_fields, "monitor_kind") == null);
+    try testing.expect(mem.find(u8, without_fields, "monitor_every") == null);
+    try testing.expect(mem.find(u8, without_fields, "monitor_until") == null);
+}

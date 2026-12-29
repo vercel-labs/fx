@@ -2849,7 +2849,16 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         // names its call.
         const fresh = classifierRequests.slice(reviewed);
         expect(fresh).toHaveLength(1);
-        expect(fresh[0]!.body).toMatch(/target_tool_call_id: [\\"]+then_1/);
+        const prompt = (JSON.parse(fresh[0]!.body) as {
+          prompt?: Array<{ role?: string; content?: string | Array<{ type?: string; text?: string }> }>;
+        }).prompt ?? [];
+        const user = prompt.find((m) => m.role === "user");
+        const raw = typeof user?.content === "string"
+          ? user.content
+          : (user?.content ?? []).filter((p) => p.type === "text").map((p) => p.text ?? "").join("");
+        const payload = JSON.parse(raw) as { action: { tool: string; cmd: string } };
+        expect(payload.action.tool).toBe("shell");
+        expect(payload.action.cmd).toBe(other);
       });
     },
     TIMEOUT,

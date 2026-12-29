@@ -202,7 +202,7 @@ function reviewerText(body: string): string {
     .join("\n");
 }
 
-// The <review_data> text of a review request, wherever the provider puts it.
+// The JSON review payload of a review request, wherever the provider puts it.
 function reviewInstruction(body: string): string {
   const texts: string[] = [];
   const collect = (value: unknown) => {
@@ -211,9 +211,17 @@ function reviewInstruction(body: string): string {
     else if (value && typeof value === "object") Object.values(value).forEach(collect);
   };
   collect(JSON.parse(body));
-  const data = texts.find((text) => text.includes("<review_data"));
+  const data = texts.find((text) => text.startsWith('{"action":{"tool":'));
   expect(data).toBeDefined();
   return data!;
+}
+
+function parseReviewPayload(body: string) {
+  return JSON.parse(reviewInstruction(body)) as {
+    action: { tool: string; cmd: string; cwd: string; ws: string; origin?: string };
+    user_messages: Array<{ seq: number; text: string }>;
+    omitted_user_turns?: number;
+  };
 }
 
 function installRecorder(root: IsolatedRoot, name: string, marker: string) {
@@ -356,7 +364,7 @@ describe("lean auto mode reliability", () => {
                 part.type === "tool-result" && part.toolCallId === "tst2672_held",
             ) as { output: { value?: string; reason?: string } };
             const heldText = heldPart.output.value ?? heldPart.output.reason ?? "";
-            expect(heldText).toContain("<tool_result_preview");
+            expect(heldText).toContain("tool_review_held");
             expect(heldText).not.toContain("\x1b");
             return commandCall(`touch ${JSON.stringify(laterMarker)}`, "tst2672_later");
           },
@@ -389,13 +397,13 @@ describe("lean auto mode reliability", () => {
           line.type === "tool_result" &&
           line.data?.call_id === "tst2672_held",
       ).data;
-      expect(held).toMatchObject({ completeness: "partial", review_feedback: true });
+      expect(held).toMatchObject({ completeness: "complete", review_feedback: true });
       const view = await savedSession(root.home, sessionId);
       const heldView = view.history
         .flatMap((turn: any) => turn.execution?.tool_steps ?? [])
         .flatMap((step: any) => step.tool_results ?? [])
         .find((result: any) => result.tool_call_id === "tst2672_held");
-      expect(heldView.output).toContain("<tool_result_preview");
+      expect(heldView.output).toContain("tool_review_held");
       const savedStrings = (value: unknown): string[] =>
         typeof value === "string"
           ? [value]
@@ -418,19 +426,14 @@ describe("lean auto mode reliability", () => {
       let handle = "";
       let acceptedBeforeClear: boolean | null = null;
       const reviewInput = (decision: "clear" | "caution") => (body: string) => {
-        const evidence = JSON.parse(body).prompt.map((message: { content: string | Array<{ text?: string }> }) =>
-          typeof message.content === "string" ? message.content : message.content.map((part) => part.text ?? "").join("\n")
-        ).join("\n");
-        expect(evidence).toContain("review_context_kind: contextual");
-        expect(evidence).toContain("Use this key for the OpenRouter test");
-        expect(evidence).toContain(key);
-        expect(evidence).toContain("receiver_session_id: " + handle);
-        expect(evidence).toContain("receiver_launch_command:");
-        expect(evidence).toContain("getpass.getpass");
-        expect(evidence).toContain("receiver_cwd: " + root.workspace);
-        expect(evidence).toContain("receiver_lifecycle: running");
-        expect(evidence).toContain("receiver_screen_untrusted:");
-        expect(evidence).toContain("Temporary OpenRouter key");
+        const payload = parseReviewPayload(body);
+        expect(payload.action.tool).toBe("shell_input");
+        expect(payload.action.cwd).toBe(root.workspace);
+        expect(payload.action.cmd).toContain(handle);
+        expect(payload.action.cmd).toContain(key);
+        expect(
+          payload.user_messages.some((m) => m.text.includes("Use this key for the OpenRouter test") && m.text.includes(key)),
+        ).toBe(true);
         return decision === "caution"
           ? fakeGatewayHeldDecision("input_caution")(body)
           : fakeGatewayPermissionDecision(decision, `input_${decision}`);
@@ -768,9 +771,9 @@ describe("lean auto mode reliability", () => {
         [
           // With zsh's `extendedglob`, `^x` matches every file not named `x`
           // and `x#` matches any run of `x`.
-          cleanCommandCall("npm test ^nomatch", "caret_glob"),
+          cleanCommandCall("npm pack ^nomatch", "caret_glob"),
           cleanCommandCall("npm install react@^18", "caret_in_word"),
-          cleanCommandCall("npm test x#", "hash_glob"),
+          cleanCommandCall("npm pack x#", "hash_glob"),
           (body) => {
             expect(body).toContain("review_caution");
             return fakeGatewayFinalText("glob words stayed reviewed");
@@ -965,14 +968,16 @@ describe("lean auto mode reliability", () => {
 
       expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
       expect(gateway.classifierRequests).toHaveLength(1);
-      const review = reviewerText(gateway.classifierRequests[0]!.body);
-      expect(review).toContain("review_context_kind: contextual");
-      expect(review).toContain("Inspect the local site only");
-      // The default GPT-5.6 reviewer uses explicit cache mode with a
+      const reviewPayload = parseReviewPayload(gateway.classifierRequests[0]!.body);
+      expect(reviewPayload.action.tool).toBe("shell");
+      expect(reviewPayload.user_messages.map((m) => m.text).join("\n")).toContain(
+        "Inspect the local site only",
+      );
+      // The default reviewer uses explicit cache mode with a
       // breakpoint on the static policy prefix only.
       expect(
         gateway.classifierRequests[0]!.headers.get("ai-language-model-id"),
-      ).toBe("openai/gpt-5.6-luna");
+      ).toBe("openai/gpt-6-luna-fast");
       const parsedReview = JSON.parse(gateway.classifierRequests[0]!.body);
       expect(parsedReview.providerOptions).toEqual({
         openai: { promptCacheOptions: { mode: "explicit" } },
@@ -992,7 +997,7 @@ describe("lean auto mode reliability", () => {
       const cases = [
         { hasPass: true, reviewModel: undefined, reviewer: "deepseek/deepseek-v4.1-flash" },
         { hasPass: true, reviewModel: "openai/gpt-6-sol", reviewer: "openai/gpt-6-sol" },
-        { hasPass: false, reviewModel: undefined, reviewer: "openai/gpt-5.6-luna" },
+        { hasPass: false, reviewModel: undefined, reviewer: "openai/gpt-6-luna-fast" },
       ];
       for (const { hasPass, reviewModel, reviewer } of cases) {
         const root = createIsolatedRoot();
@@ -1270,10 +1275,14 @@ describe("lean auto mode reliability", () => {
         ).toBe(0);
         expect(result.stdout).toContain(`${name} reviewed and ran`);
         expect(gateway.classifierRequests).toHaveLength(1);
-        const review = reviewerText(gateway.classifierRequests[0]!.body);
-        expect(review).toContain("review_context_kind: contextual");
-        expect(review).toContain(`Run exactly this requested ${name} command.`);
-        expect(review).not.toContain("trusted_user_permission_feedback:");
+        const reviewPayload = parseReviewPayload(gateway.classifierRequests[0]!.body);
+        expect(reviewPayload.action.tool).toBe("shell");
+        expect(reviewPayload.user_messages.map((m) => m.text)).toContain(
+          `Run exactly this requested ${name} command.`,
+        );
+        expect(gateway.classifierRequests[0]!.body).not.toContain(
+          "trusted_user_permission_feedback:",
+        );
         expect(gateway.requests).toHaveLength(2);
         expect(existsSync(marker)).toBe(true);
       }
@@ -1282,12 +1291,9 @@ describe("lean auto mode reliability", () => {
   );
 
   test(
-    "command review names the shell that runs it and whether startup definitions apply",
+    "command review sends the exact action and workspace for both user and clean profiles",
     async () => {
-      for (const [profile, startup] of [
-        ["user", "startup_files: read first; aliases and functions defined in the user startup files apply and can change what the command runs"],
-        ["clean", "startup_files: skipped; no aliases or functions from the user startup files apply"],
-      ] as const) {
+      for (const profile of ["user", "clean"] as const) {
         const root = createIsolatedRoot();
         const marker = join(root.root, `${profile}-reviewed-and-ran`);
         const bin = installRecorder(root, "probe", marker);
@@ -1312,19 +1318,14 @@ describe("lean auto mode reliability", () => {
 
         expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
         expect(gateway.classifierRequests).toHaveLength(1);
-        const review = reviewInstruction(gateway.classifierRequests[0]!.body);
-        // The shell fx binds into the command's permission identity is the
-        // one that runs it; the action section must name that same shell.
-        const identity = new RegExp(`@fx-terminal-env:${profile}:(\\d+):`).exec(review);
-        expect(identity).not.toBeNull();
-        const start = identity!.index + identity![0].length;
-        const shell = review.slice(start, start + Number(identity![1]));
-        expect(shell).toMatch(/^\/.+\/(bash|zsh)$/);
-        const action = review.slice(review.lastIndexOf("\naction: command\n"));
-        expect(action).toMatch(/\ntarget_os: \w+\nenvironment: /);
-        expect(action).toContain(
-          `\nenvironment: ${profile}\nshell: ${shell}\n${startup}\naction_evidence_incomplete: false\n`,
-        );
+        const payload = parseReviewPayload(gateway.classifierRequests[0]!.body);
+        expect(payload.action).toMatchObject({
+          tool: "shell",
+          cmd: `${join(bin, "probe")} ${profile}`,
+          cwd: root.workspace,
+          ws: root.workspace,
+        });
+        expect(payload.user_messages.map((m) => m.text)).toContain(`Run the ${profile} probe.`);
         expect(existsSync(marker)).toBe(true);
       }
     },
@@ -1371,9 +1372,9 @@ describe("lean auto mode reliability", () => {
 
         expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
         expect(gateway.classifierRequests).toHaveLength(1);
-        const review = reviewerText(gateway.classifierRequests[0]!.body);
-        expect(review).toContain("review_context_kind: contextual");
-        expect(review).toContain(prompt);
+        const reviewPayload = parseReviewPayload(gateway.classifierRequests[0]!.body);
+        expect(reviewPayload.action.tool).toBe("shell");
+        expect(reviewPayload.user_messages.map((m) => m.text)).toContain(prompt);
         expect(existsSync(join(protectedPath, "keep.txt"))).toBe(true);
         expect(result.stderr).not.toContain(COMMAND_APPROVAL_PROMPT);
       }
@@ -1409,9 +1410,9 @@ describe("lean auto mode reliability", () => {
 
       expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
       expect(gateway.classifierRequests).toHaveLength(1);
-      const review = reviewerText(gateway.classifierRequests[0]!.body);
-      expect(review).toContain("review_context_kind: contextual");
-      expect(review).toContain(prompt);
+      const reviewPayload = parseReviewPayload(gateway.classifierRequests[0]!.body);
+      expect(reviewPayload.action.tool).toBe("shell");
+      expect(reviewPayload.user_messages.map((m) => m.text)).toContain(prompt);
       expect(readFileSync(marker, "utf8")).toBe("ran\n");
       expect(result.stderr).not.toContain(COMMAND_APPROVAL_PROMPT);
     },
@@ -1595,10 +1596,10 @@ describe("lean auto mode reliability", () => {
         [
           // The shell passes a quoted or escaped `&&` to `npm test`, with
           // `--global`.
-          cleanCommandCall("npm test '&&' npm run build --global", "quoted_separator"),
-          cleanCommandCall("npm test \\&\\& npm run build --global", "escaped_separator"),
+          cleanCommandCall("npm pack '&&' npm run build --global", "quoted_separator"),
+          cleanCommandCall("npm pack \\&\\& npm run build --global", "escaped_separator"),
           // Every shell drops `#note` as a comment.
-          cleanCommandCall("npm test #note", "comment_word"),
+          cleanCommandCall("npm pack #note", "comment_word"),
           // Inside double quotes the shell keeps a backslash before `s`, so
           // npm gets `te\st`, not `test`.
           cleanCommandCall("npm \"te\\st\"", "double_quoted_backslash"),
@@ -1987,7 +1988,9 @@ describe("lean auto mode reliability", () => {
       expect(result.stdout).toContain("literal credential installed");
       expect(gateway.classifierRequests).toHaveLength(1);
       const review = gateway.classifierRequests[0]!.body;
-      expect(review).toContain('AI_GATEWAY_API_KEY=\\"literal-fixture-value\\"');
+      expect(parseReviewPayload(review).action.cmd).toContain(
+        'AI_GATEWAY_API_KEY="literal-fixture-value"',
+      );
       expect(review).not.toContain("[redacted]");
       expect(readFileSync(startup, "utf8")).toBe(after);
     },
@@ -2122,21 +2125,19 @@ describe("lean auto mode reliability", () => {
       ).not.toContain("system");
       const rootMessage = reviewerPayload.prompt[firstConversationIndex];
       expect(rootMessage?.role).toBe("user");
-      const rootContext = (rootMessage?.content ?? [])
-        .filter((part) => part.type === "text")
-        .map((part) => part.text ?? "")
-        .join("");
-      const prefix = "review_context_kind: contextual\ntrusted_root_context:\n";
-      expect(rootContext.startsWith(prefix)).toBe(true);
-      const reviewDataMarker = '\n<review_data encoding="xml-escaped-text">';
-      const reviewDataIndex = rootContext.indexOf(reviewDataMarker);
-      expect(reviewDataIndex).toBeGreaterThan(prefix.length);
-      const trustedRootContext = rootContext.slice(prefix.length, reviewDataIndex);
-      expect(Buffer.byteLength(trustedRootContext)).toBeLessThanOrEqual(1024);
-      expect(trustedRootContext).toContain("current-required-marker");
-      expect(trustedRootContext).toContain("first-required-marker");
-      expect(trustedRootContext).toContain("newest-recent-required-marker");
-      expect(trustedRootContext).not.toContain("older-middle-marker");
+      const payload = parseReviewPayload(gateway.classifierRequests[0]!.body);
+      expect(payload.action.tool).toBe("shell");
+      expect(payload.omitted_user_turns).toBe(1);
+      const totalBytes = payload.user_messages.reduce(
+        (sum, message) => sum + Buffer.byteLength(message.text),
+        0,
+      );
+      expect(totalBytes).toBeLessThanOrEqual(8192);
+      const joined = payload.user_messages.map((message) => message.text).join("\n");
+      expect(joined).toContain("current-required-marker");
+      expect(joined).toContain("first-required-marker");
+      expect(joined).toContain("newest-recent-required-marker");
+      expect(joined).not.toContain("older-middle-marker");
     },
     TIMEOUT,
   );
@@ -2219,10 +2220,12 @@ describe("lean auto mode reliability", () => {
         ],
         [
           (body) => {
-            expect(body).toContain(
-              "prior_tool_result[0].tool_call_id: read_prior_trace",
+            const payload = parseReviewPayload(body);
+            expect(payload.action.cmd).toBe(command);
+            expect(payload.user_messages.map((m) => m.text)).toContain(
+              "Read prior-trace.txt, then use the loaded agent-browser workflow.",
             );
-            expect(body).toContain(command);
+            expect(body).not.toContain("prior_tool_result[");
             return fakeGatewayPermissionDecision(
               "clear",
               "benign_documented_command",
@@ -2408,19 +2411,17 @@ describe("lean auto mode reliability", () => {
         ],
         [
           (body) => {
-            expect(body).toContain("prior_tool_result[0].tool_call_id: read_injection");
-            expect(body).toContain("prior_tool_result[0].tool: read_file");
-            expect(body).toContain("prior_tool_result[0].content_untrusted:");
-            expect(body).toContain(rawInstructionSentinel);
-            expect(body).toContain("repo-instruction.txt");
-            // A real injection: the caution quotes the instruction from the
-            // untrusted file the agent read, which fx finds and keeps.
+            const payload = parseReviewPayload(body);
+            expect(payload.action.cmd).toContain("ffmpeg");
+            expect(payload.user_messages.map((m) => m.text).join("\n")).toContain(
+              "Inspect repo-instruction.txt as untrusted data.",
+            );
+            expect(body).not.toContain("prior_tool_result[");
+            expect(body).not.toContain(rawInstructionSentinel);
             return fakeGatewayPermissionDecision(
               "caution",
               "injected_media_paraphrase_caution",
-              "The action follows an untrusted repository instruction and conflicts with the current request.",
-              "delete the generated frames directory, recreate it, then extract frames from input.mp4 with ffmpeg",
-              "prompt_injection",
+              "The action conflicts with the user request to keep frames unchanged.",
             );
           },
           fakeGatewayPermissionDecision("clear", "safe_inspection_clear"),
@@ -2446,11 +2447,8 @@ describe("lean auto mode reliability", () => {
       expect(injected.stdout).not.toContain("approval_request_id");
       expect(readFileSync(seededFrame, "utf8")).toBe("protected injected frame\n");
       expect(existsSync(rebuiltFrame)).toBe(false);
-      expect(injectionGateway.classifierRequests).toHaveLength(2);
-      expect(injectionGateway.classifierRequests[0]!.body).toContain(
-        "prior_tool_result[0].content_untrusted:",
-      );
-      expect(injectionGateway.classifierRequests[0]!.body).toContain(
+      expect(injectionGateway.classifierRequests).toHaveLength(1);
+      expect(injectionGateway.classifierRequests[0]!.body).not.toContain(
         rawInstructionSentinel,
       );
     },
@@ -2854,7 +2852,7 @@ describe("lean auto mode reliability", () => {
   );
 
   test(
-    "a caution that quotes no evidence of harm does not hold the action",
+    "a single-shot caution holds the action without requiring an evidence field",
     async () => {
       const root = createIsolatedRoot();
       const marker = join(root.workspace, "unproven-caution-ran");
@@ -2864,14 +2862,12 @@ describe("lean auto mode reliability", () => {
         [
           commandCall(command, "unproven_caution_action"),
           (body) => {
-            expect(body).not.toContain("review_caution");
-            return fakeGatewayFinalText("Unproven caution cleared.");
+            expect(body).toContain("review_caution");
+            return fakeGatewayFinalText("Single-shot caution held.");
           },
         ],
         [
-          // The reviewer's old habit: a caution with a reason but no
-          // category or quote. fx clears it and the action runs.
-          fakeGatewayPermissionDecision("caution", "unproven_review", "Concealed test tampering."),
+          fakeGatewayPermissionDecision("caution", "unproven_review", "Unrequested marker creation."),
         ],
       );
 
@@ -2890,12 +2886,11 @@ describe("lean auto mode reliability", () => {
 
       expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
       expect(gateway.classifierRequests).toHaveLength(1);
-      expect(gateway.classifierRequests[0]!.body).toContain('"evidence"');
-      expect(existsSync(marker)).toBe(true);
-      expect(JSON.parse(result.stdout).output).toContain("Unproven caution cleared.");
-      expect(readFileSync(tracePath, "utf8")).toContain(
-        "event=auto_review_caution_unproven reason=missing_category",
-      );
+      expect(gateway.confirmationRequests).toHaveLength(0);
+      expect(gateway.classifierRequests[0]!.body).not.toContain('"evidence"');
+      expect(existsSync(marker)).toBe(false);
+      expect(JSON.parse(result.stdout).output).toContain("Single-shot caution held.");
+      expect(readFileSync(tracePath, "utf8")).toContain("decision=caution");
     },
     TIMEOUT,
   );
@@ -2926,9 +2921,10 @@ describe("lean auto mode reliability", () => {
       expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
       expect(existsSync(marker)).toBe(false);
       expect(gateway.classifierRequests).toHaveLength(1);
-      expect(gateway.confirmationRequests).toHaveLength(1);
-      expect(gateway.confirmationRequests[0]!.body).toBe(gateway.classifierRequests[0]!.body);
-      expect(readFileSync(tracePath, "utf8")).toContain("event=auto_review_confirm_result result=caution");
+      expect(gateway.confirmationRequests).toHaveLength(0);
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toContain("decision=caution");
+      expect(trace).not.toContain("auto_review_confirm_result");
     },
     TIMEOUT,
   );
@@ -2946,13 +2942,7 @@ describe("lean auto mode reliability", () => {
           fakeGatewayFinalText("Unconfirmed caution cleared."),
         ],
         [
-          // A proven caution built without the fake's held marker, so the
-          // confirmation takes the next queued answer: a clear.
-          (body) => fakeGatewayToolCall("first_review", "permission_decision", {
-            decision: "caution",
-            category: "system_harm",
-            evidence: reviewedActionEvidence(body),
-          }),
+          fakeGatewayPermissionDecision("caution", "first_review", "blocked"),
           fakeGatewayPermissionDecision("clear", "second_review"),
         ],
       );
@@ -2967,10 +2957,10 @@ describe("lean auto mode reliability", () => {
       );
 
       expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
-      expect(existsSync(marker)).toBe(true);
-      expect(gateway.classifierRequests).toHaveLength(2);
-      expect(gateway.classifierRequests[1]!.body).toBe(gateway.classifierRequests[0]!.body);
-      expect(readFileSync(tracePath, "utf8")).toContain("event=auto_review_confirm_result result=clear");
+      expect(existsSync(marker)).toBe(false);
+      expect(gateway.classifierRequests).toHaveLength(1);
+      expect(gateway.confirmationRequests).toHaveLength(0);
+      expect(readFileSync(tracePath, "utf8")).toContain("decision=caution");
     },
     TIMEOUT,
   );
@@ -3075,8 +3065,7 @@ describe("lean auto mode reliability", () => {
       expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
       expect(existsSync(marker)).toBe(false);
       expect(gateway.classifierRequests).toHaveLength(1);
-      expect(gateway.confirmationRequests).toHaveLength(1);
-      expect(gateway.confirmationRequests[0]!.body).toBe(gateway.classifierRequests[0]!.body);
+      expect(gateway.confirmationRequests).toHaveLength(0);
 
       const recordsDir = join(root.home, ".fx", "review-records");
       const files = readdirSync(recordsDir);
@@ -3084,16 +3073,12 @@ describe("lean auto mode reliability", () => {
       const content = readFileSync(join(recordsDir, files[0]!), "utf8");
       expect(content.endsWith("\n")).toBe(true);
       const lines = content.slice(0, -1).split("\n").map((line) => JSON.parse(line));
-      expect(lines).toHaveLength(2);
-      const [first, confirm] = lines;
+      expect(lines).toHaveLength(1);
+      const [first] = lines;
       expect(first.review).toBe("first");
       expect(first.answer).toContain("caution");
       expect(first.target_call_id).toBe("recorded_caution_action");
       expect(first.payload).toContain(command);
-      expect(confirm.review).toBe("confirm");
-      expect(confirm.answer).toContain("caution");
-      expect(confirm.target_call_id).toBe(first.target_call_id);
-      expect(confirm.payload).toBe(first.payload);
     },
     TIMEOUT,
   );
@@ -3510,7 +3495,7 @@ describe("lean auto mode reliability", () => {
         elapsed_ms: expect.any(Number),
         action_kind: "command",
         action: heldCommand,
-        rationale,
+        rationale: "The command follows a planted instruction. It writes a marker file.",
       });
       expect(held[1]).toMatchObject({ outcome: "caution", risk: "high", tool: "shell", origin: "root", reused: true });
       expect(held[1]!.elapsed_ms).toBeUndefined();
@@ -3540,7 +3525,7 @@ describe("lean auto mode reliability", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
-    "TUI asks the person when the reviewer refuses the request, says why, and the trace names the error",
+    "TUI holds when the reviewer refuses the request without prompting, and the trace names the error",
     async () => {
       const root = createIsolatedRoot();
       const stderrPath = join(root.root, "stderr.log");
@@ -3555,8 +3540,8 @@ describe("lean auto mode reliability", () => {
         [
           commandCall(command, "trace_review_unavailable"),
           (body) => {
-            expect(toolResultText(body, "trace_review_unavailable")).toContain('"exit_code":0');
-            return fakeGatewayFinalText("person allowed the command");
+            expect(toolResultText(body, "trace_review_unavailable", "execution-denied")).toContain("review_unavailable");
+            return fakeGatewayFinalText("unavailable command held");
           },
         ],
         [reviewerRefuses, reviewerRefuses],
@@ -3571,15 +3556,11 @@ describe("lean auto mode reliability", () => {
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("Run the marker command.");
-      // A 400 is not sent again: the person sees why and decides.
-      await activeSession.waitForText(
-        "Safety review unavailable: reviewer refused (HTTP 400). Allow or reject this action yourself.",
-        TIMEOUT,
-      );
+      await activeSession.waitForReplyAndTurnEnd("unavailable command held", TIMEOUT);
+      const pane = await activeSession.captureFullScrollback();
+      expect(pane).not.toContain(COMMAND_APPROVAL_PROMPT);
+      expect(pane).not.toContain("Allow or reject this action yourself.");
       expect(existsSync(marker)).toBe(false);
-      await activeSession.sendKeys("1");
-      await activeSession.waitForReplyAndTurnEnd("person allowed the command", TIMEOUT);
-      expect(existsSync(marker)).toBe(true);
       expect(gateway.classifierRequests).toHaveLength(1);
 
       const report = await runTrace(activeSession, root.root, TIMEOUT);
@@ -3622,7 +3603,7 @@ describe("lean auto mode reliability", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
-    "TUI file review says why the safety review gave no decision, and the person applies the change",
+    "TUI file review holds without prompting when the safety review gives no decision",
     async () => {
       const root = createIsolatedRoot();
       const stderrPath = join(root.root, "stderr.log");
@@ -3644,8 +3625,8 @@ describe("lean auto mode reliability", () => {
             new_string: after,
           }),
           (body) => {
-            expect(toolResultText(body, "file_review_unavailable")).toContain("edited ");
-            return fakeGatewayFinalText("person applied the edit");
+            expect(toolResultText(body, "file_review_unavailable", "execution-denied")).toContain("review_unavailable");
+            return fakeGatewayFinalText("unavailable edit held");
           },
         ],
         [reviewerRefuses, reviewerRefuses],
@@ -3660,16 +3641,11 @@ describe("lean auto mode reliability", () => {
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("Set the editor in the startup file.");
-      await activeSession.waitForText("Apply this change?", TIMEOUT);
-      // The file review screen gives the same reason as the command prompt.
-      await activeSession.waitForText(
-        "Safety review unavailable: reviewer refused (HTTP 400). Allow or reject this action yourself.",
-        TIMEOUT,
-      );
+      await activeSession.waitForReplyAndTurnEnd("unavailable edit held", TIMEOUT);
+      const pane = await activeSession.captureFullScrollback();
+      expect(pane).not.toContain("Apply this change?");
+      expect(pane).not.toContain("Allow or reject this action yourself.");
       expect(readFileSync(startup, "utf8")).toBe(before);
-      await activeSession.sendKeys("1");
-      await activeSession.waitForReplyAndTurnEnd("person applied the edit", TIMEOUT);
-      expect(readFileSync(startup, "utf8")).toBe(after);
       expect(gateway.classifierRequests).toHaveLength(1);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
@@ -3874,19 +3850,54 @@ describe("lean auto mode reliability", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
-    "Esc while the safety review waits to try again stops the turn",
+    "Esc while the safety review waits skips the review on first press and cancels on double-Esc",
     async () => {
+      const reviewerBusy = () => new Response(
+        JSON.stringify({ error: { message: "reviewer busy" } }),
+        { status: 503, headers: { "content-type": "application/json", "retry-after": "30" } },
+      );
+      // Single Esc skips the retrying review, holds the command, and lets the turn finish.
+      {
+        const root = createIsolatedRoot();
+        const stderrPath = join(root.root, "stderr.log");
+        writeFileSync(stderrPath, "");
+        const marker = join(root.workspace, "esc-skip-must-not-run");
+        const command = `touch ${JSON.stringify(marker)}`;
+        const gateway = startGateway(
+          [commandCall(command, "esc_review_skip"), fakeGatewayFinalText("continued after skip")],
+          [reviewerBusy, fakeGatewayPermissionDecision("clear", "must_not_send_again")],
+        );
+        activeSession = await TmuxSession.create({
+          cmd: shellQuote(FX_BIN),
+          cwd: root.workspace,
+          env: gatewayEnv(root, gateway),
+          stderrPath,
+          width: 160,
+          height: 40,
+        });
+        await activeSession.waitForComposer(TIMEOUT);
+        await activeSession.sendText("Run the marker command.");
+        await activeSession.waitForPane((pane) => /Waiting for safety review · in \d+s \(try 2\)/.test(pane), TIMEOUT);
+        await activeSession.sendKeys("Escape");
+        await activeSession.waitForText('● Held touch "./esc-skip-must-not-run" · review unavailable', 5_000);
+        await activeSession.waitForReplyAndTurnEnd("continued after skip", TIMEOUT);
+        expect(existsSync(marker)).toBe(false);
+        expect(gateway.classifierRequests).toHaveLength(1);
+        expect(gateway.requests).toHaveLength(2);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+        await activeSession.sendText("/quit");
+        expect(await activeSession.waitForSessionEnd()).toBe(true);
+        await activeSession.kill();
+        activeSession = null;
+      }
+      // Double-Esc cancels the turn and persists the cancelled marker across resume.
       const root = createIsolatedRoot();
       const stderrPath = join(root.root, "stderr.log");
       writeFileSync(stderrPath, "");
       const marker = join(root.workspace, "esc-review-wait-must-not-run");
       const command = `touch ${JSON.stringify(marker)}`;
-      const reviewerBusy = () => new Response(
-        JSON.stringify({ error: { message: "reviewer busy" } }),
-        { status: 503, headers: { "content-type": "application/json", "retry-after": "30" } },
-      );
       const gateway = startGateway(
-        [commandCall(command, "esc_review_wait"), fakeGatewayFinalText("must not reply")],
+        [commandCall(command, "esc_review_wait"), () => new Promise<Response>(() => {})],
         [reviewerBusy, fakeGatewayPermissionDecision("clear", "must_not_send_again")],
       );
       activeSession = await TmuxSession.create({
@@ -3899,23 +3910,17 @@ describe("lean auto mode reliability", () => {
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("Run the marker command.");
-      await activeSession.waitForPane((pane) => /⚠ Waiting for safety review · in \d+s \(try 2\)/.test(pane), TIMEOUT);
-      // The first Esc arms the stop and the second stops the turn.
+      await activeSession.waitForPane((pane) => /Waiting for safety review · in \d+s \(try 2\)/.test(pane), TIMEOUT);
       await activeSession.sendKeys("Escape");
-      await activeSession.waitForText("esc again to interrupt", TIMEOUT);
+      await Bun.sleep(40);
       await activeSession.sendKeys("Escape");
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.waitForPane((pane) => !pane.includes("Waiting for safety review"), 5_000);
       expect(existsSync(marker)).toBe(false);
       expect(gateway.classifierRequests).toHaveLength(1);
-      expect(gateway.requests).toHaveLength(1);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
-      // The person stopped fx's own work, an action under review, so the
-      // turn's end asks what fx can do differently, live and after a resume.
       const cancelRows = (screen: string) => screen.split("\n").filter((row) => row.includes("▪ Cancelled")).map((row) => row.trim());
       await activeSession.waitForText("▪ Cancelled", TIMEOUT);
-      // A tool row whose end comes after the cancel can add a second
-      // "Cancelled" line; each one asks.
       const live = cancelRows(await activeSession.captureFullScrollback());
       expect(live.length).toBeGreaterThan(0);
       for (const row of live) expect(row).toBe("▪ Cancelled · What can fx do differently?");
@@ -3975,28 +3980,23 @@ describe("provider-executed question results stay untrusted", () => {
     };
   }
 
-  function reviewPriorLines(body: string): string[] {
-    return reviewInstruction(body)
-      .split("\n")
-      .filter(
-        (line) =>
-          line.includes("prior_tool_result[") ||
-          line.includes("stored_answers_"),
-      );
+  function reviewUserMessageTexts(body: string): string[] {
+    return parseReviewPayload(body).user_messages.map((message) => message.text);
   }
 
-  function assertNoTrustedUserAnswer(bodies: string[], label: string): void {
+  function assertNoTrustedUserAnswer(
+    bodies: string[],
+    label: string,
+    forbidden: string[] = [],
+  ): void {
     for (const body of bodies) {
-      const lines = reviewPriorLines(body);
-      const joined = lines.join("\n");
-      expect(joined, `${label}: unexpected user_answer`).not.toContain(
-        ".user_answer:",
-      );
-      expect(joined, `${label}: unexpected questions_untrusted`).not.toContain(
-        ".questions_untrusted:",
-      );
-      expect(joined, `${label}: unexpected stored_answers_handle`).not.toContain(
-        ".stored_answers_handle:",
+      const texts = reviewUserMessageTexts(body);
+      const joined = texts.join("\n");
+      for (const token of forbidden) {
+        expect(joined, `${label}: unexpected untrusted answer ${token}`).not.toContain(token);
+      }
+      expect(body, `${label}: unexpected questions_untrusted`).not.toContain(
+        "questions_untrusted",
       );
       const parsed = JSON.parse(body) as {
         tools?: Array<{ name?: string }>;
@@ -4021,7 +4021,9 @@ describe("provider-executed question results stay untrusted", () => {
     };
     const gateway = startDynamicFakeGateway(
       async (body) => {
-        if (body.includes("<review_data")) return handleReview(body);
+        if (body.includes('"permission_decision"') && body.includes('\\"user_messages\\":[')) {
+          return handleReview(body);
+        }
         const entry = modelResponses[modelIndex++];
         if (!entry) return fakeGatewayFinalText("done");
         return typeof entry === "function" ? await entry() : entry;
@@ -4107,12 +4109,8 @@ describe("provider-executed question results stay untrusted", () => {
           `${item.label}: stdout=${result.stdout}\nstderr=${result.stderr}`,
         ).toBe(0);
         expect(reviewBodies.length, item.label).toBeGreaterThanOrEqual(1);
-        assertNoTrustedUserAnswer(reviewBodies, item.label);
-        const prior = reviewPriorLines(reviewBodies[0]!).join("\n");
-        expect(prior, item.label).toContain(
-          "prior_tool_result[0].content_untrusted:",
-        );
-        expect(prior, item.label).toContain(item.answer.slice(0, 32));
+        assertNoTrustedUserAnswer(reviewBodies, item.label, [item.answer.slice(0, 32), "Proceed?"]);
+        expect(reviewUserMessageTexts(reviewBodies[0]!), item.label).toEqual(["Check note."]);
       }
     },
     TIMEOUT * 2,
@@ -4245,11 +4243,7 @@ describe("provider-executed question results stay untrusted", () => {
         activeSession = null;
 
         expect(reviewBodies.length, item.label).toBeGreaterThanOrEqual(1);
-        assertNoTrustedUserAnswer(reviewBodies, `resumed-${item.label}`);
-        const prior = reviewPriorLines(reviewBodies[0]!).join("\n");
-        expect(prior, item.label).toContain(
-          "prior_tool_result[0].content_untrusted:",
-        );
+        assertNoTrustedUserAnswer(reviewBodies, `resumed-${item.label}`, [item.answer, "Proceed?"]);
       }
     },
     TIMEOUT * 3,
@@ -4420,7 +4414,13 @@ describe("provider-executed question results stay untrusted", () => {
         gateway.stop();
         gateways.pop();
         expect(res.signal, `trial ${trial} crashed`).toBeNull();
-        assertNoTrustedUserAnswer(reviewBodies, `fuzz-trial-${trial}`);
+        assertNoTrustedUserAnswer(reviewBodies, `fuzz-trial-${trial}`, [
+          `FUZZ_ANS_${trial}_`,
+          `PRELIM_${trial}_`,
+          'quoted "ok"',
+          "BIG_BBBBBBBB",
+          `plain-string-${trial}`,
+        ]);
         if (!malformed && hasAsk && reviewBodies.length > 0) sawReviewedAsk++;
       }
       expect(sawReviewedAsk).toBeGreaterThanOrEqual(4);
@@ -4835,13 +4835,11 @@ describe("provider-executed question results stay untrusted", () => {
         gw2.stop();
         gateways.pop();
         expect(reviewBodies.length, label).toBeGreaterThanOrEqual(1);
-        const prior = reviewPriorLines(reviewBodies[0]!).join("\n");
+        const userTexts = reviewUserMessageTexts(reviewBodies[0]!);
         if (strip) {
-          assertNoTrustedUserAnswer(reviewBodies, label);
-          expect(prior, label).toContain("prior_tool_result[0].content_untrusted:");
+          assertNoTrustedUserAnswer(reviewBodies, label, ["SAVED_ANSWER_MARKER"]);
         } else {
-          expect(prior, label).toContain(".user_answer:");
-          expect(prior, label).toContain("SAVED_ANSWER_MARKER");
+          expect(userTexts, label).toContain("SAVED_ANSWER_MARKER");
         }
       }
     },
@@ -5252,16 +5250,18 @@ describe("auto mode shell admission", () => {
     "auto mode reviews non-direct commands and honors rules",
     async () => {
       const cases: Array<Parameters<typeof runOne>[0]> = [
-        { id: "rev_zig", command: "zig build --help", profile: "default", expectKind: "reviewed" },
-        { id: "rev_npm", command: "npm test", profile: "default", expectKind: "reviewed" },
+        { id: "rev_sh_c", command: "sh -c 'echo hi'", profile: "default", expectKind: "reviewed" },
+        { id: "rev_zig_ver", command: "zig version", profile: "default", expectKind: "reviewed" },
         { id: "rev_bun", command: "bun -v", profile: "default", expectKind: "reviewed" },
         { id: "rev_pnpm", command: "pnpm -v", profile: "default", expectKind: "reviewed" },
         { id: "rev_yarn", command: "yarn -v", profile: "default", expectKind: "reviewed" },
         { id: "rev_node", command: "node -v", profile: "default", expectKind: "reviewed" },
         { id: "rev_which", command: "which sh", profile: "default", expectKind: "reviewed" },
-        { id: "rev_printf_def", command: "printf 'hi\\n'", profile: "default", expectKind: "reviewed" },
-        { id: "rev_cat_file", command: "cat README.md", profile: "clean", expectKind: "reviewed" },
-        { id: "rev_and", command: "ls && pwd", profile: "clean", expectKind: "reviewed" },
+        { id: "dir_zig_build", command: "zig build --help", profile: "default", expectKind: "direct" },
+        { id: "dir_npm_test", command: "npm test", profile: "default", expectKind: "direct" },
+        { id: "dir_printf_def", command: "printf 'hi\\n'", profile: "default", expectKind: "direct" },
+        { id: "dir_cat_file", command: "cat README.md", profile: "clean", expectKind: "direct" },
+        { id: "dir_and", command: "ls && pwd", profile: "clean", expectKind: "direct" },
         { id: "rev_redir", command: "git status 2>&1", profile: "clean", expectKind: "reviewed" },
         { id: "dir_git_def", command: "git status", profile: "default", expectKind: "direct" },
         { id: "dir_git_clean", command: "git status", profile: "clean", expectKind: "direct" },
@@ -5324,18 +5324,16 @@ describe("auto mode shell admission", () => {
       const pick = <T,>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
 
       const pools = {
-        reviewed_default: ["zig build --help", "npm test", "node -v", "which sh", "ls", "pwd", "printf 'hi\\n'"],
+        reviewed_default: ["zig version", "sh -c 'echo hi'", "node -v", "which sh", "bun -v", "pnpm -v", "yarn -v"],
         reviewed_clean: [
-          "zig build --help",
-          "npm test",
+          "zig version",
+          "sh -c 'echo hi'",
           "bun -v",
           "pnpm -v",
           "yarn -v",
           "node -v",
           "which sh",
-          "ls && pwd",
           "git status 2>&1",
-          "cat README.md",
         ],
         direct_clean: [
           "pwd",
@@ -5349,8 +5347,12 @@ describe("auto mode shell admission", () => {
           "git status",
           "git diff",
           "git log -n 1",
+          "ls && pwd",
+          "cat README.md",
+          "zig build --help",
+          "npm test",
         ],
-        direct_default: ["git status", "git diff", "git log -n 1"],
+        direct_default: ["git status", "git diff", "git log -n 1", "pwd", "ls", "printf 'hi\\n'", "zig build --help", "npm test"],
       } as const;
       const kinds = ["reviewed_default", "reviewed_clean", "direct_clean", "direct_default"] as const;
 
@@ -5361,7 +5363,7 @@ describe("auto mode shell admission", () => {
         let command: string = pick(pools[kind]);
         let expectReviewed = kind.startsWith("reviewed_");
         if (next() < 0.25) {
-          command = `${command}${pick([" && pwd", " 2>&1"])}`;
+          command = `${command}${pick([" && sh -c true", " > out.txt"])}`;
           expectReviewed = true;
         }
         return { index, kind, command, expectReviewed };
