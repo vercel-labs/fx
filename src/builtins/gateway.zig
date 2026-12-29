@@ -491,6 +491,76 @@ test "agent requests ask a Claude model that writes progress updates to send the
     }
 }
 
+test "buildAgentRequest gates reasoning summary omission to OpenAI-served gateway models" {
+    const alloc = std.testing.allocator;
+    const messages = [_]shared_types.ChatMessage{.{ .role = .user, .content = "question" }};
+    const allowed = [_][]const u8{
+        "openai/gpt-5.5",
+        "openai/gpt-5.6-luna",
+        "openai/gpt-6.1-sol",
+        "openai/o3",
+        "openai/o4-mini",
+        "openai/codex-mini-latest",
+        "openai/chatgpt-4o-latest",
+    };
+    const excluded = [_][]const u8{
+        "openai/gpt-oss-120b",
+        "anthropic/claude-opus-5.6",
+        "google/gemini-4-neon",
+        "provider/new-reasoning-model",
+        "azure/gpt-5",
+    };
+
+    for (allowed) |model| {
+        errdefer std.debug.print("failed allowed model: {s}\n", .{model});
+        const body = try buildAgentRequest(alloc, .{
+            .model = model,
+            .instructions = &.{},
+            .messages = &messages,
+            .tool_choice = .auto,
+            .provider_options = .{ .omit_reasoning_summary = true },
+        });
+        defer alloc.free(body);
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer parsed.deinit();
+        const summary = parsed.value.object.get("providerOptions").?.object.get("openai").?.object.get("reasoningSummary").?;
+        try std.testing.expect(summary == .null);
+    }
+
+    for (excluded) |model| {
+        errdefer std.debug.print("failed excluded model: {s}\n", .{model});
+        const body = try buildAgentRequest(alloc, .{
+            .model = model,
+            .instructions = &.{},
+            .messages = &messages,
+            .tool_choice = .auto,
+            .provider_options = .{ .omit_reasoning_summary = true },
+        });
+        defer alloc.free(body);
+        try std.testing.expect(std.mem.find(u8, body, "reasoningSummary") == null);
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer parsed.deinit();
+        if (parsed.value.object.get("providerOptions")) |po| {
+            try std.testing.expect(po.object.get("openai") == null);
+        }
+    }
+
+    const disabled_body = try buildAgentRequest(alloc, .{
+        .model = "openai/gpt-5.5",
+        .instructions = &.{},
+        .messages = &messages,
+        .tool_choice = .auto,
+        .provider_options = .{ .omit_reasoning_summary = false },
+    });
+    defer alloc.free(disabled_body);
+    try std.testing.expect(std.mem.find(u8, disabled_body, "reasoningSummary") == null);
+    const parsed_disabled = try std.json.parseFromSlice(std.json.Value, alloc, disabled_body, .{});
+    defer parsed_disabled.deinit();
+    if (parsed_disabled.value.object.get("providerOptions")) |po| {
+        try std.testing.expect(po.object.get("openai") == null);
+    }
+}
+
 test "agent request builder sends effort updates only to a model that takes them (D106)" {
     const alloc = std.testing.allocator;
     const effort = shared_types.ReasoningEffort.literal;

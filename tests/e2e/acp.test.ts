@@ -28891,6 +28891,59 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
+  test(
+    "acp and acp subagent do not emit reasoning summary option for OpenAI",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-reasoning-summary-");
+      const tracePath = join(root.root, "trace.log");
+      const sendId = "acp_summary_send";
+      const gateway = startDynamicFakeGateway((body) => {
+        if (!body.includes('"name":"subagent"')) return finalText("ACP_SUMMARY_CHILD_DONE");
+        if (acpLatestUserIsReport(body)) return finalText("ACP_SUMMARY_REPORT_READ");
+        if (acpHasCurrentToolResult(body, sendId)) return finalText("ACP_SUMMARY_DISPATCHED");
+        return fakeGatewaySse([
+          {
+            type: "tool-call",
+            toolCallId: sendId,
+            toolName: "subagent",
+            input: { request: { action: "message", agent: "worker", message: "Reply ACP_SUMMARY_CHILD_DONE." } },
+          },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool_calls" } },
+        ]);
+      });
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: {
+            ...fakeGatewayEnv(root, gateway),
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "gateway",
+          },
+        });
+        await startAutoSession(client);
+        const result = await runPrompt(client, "Delegate the reasoning summary check.", TIMEOUT);
+        expect(result.promptResult.result.stopReason).toBe("end_turn");
+        const childRequests = gateway.requests.filter((req) => !req.body.includes('"name":"subagent"'));
+        const parentRequests = gateway.requests.filter((req) => req.body.includes('"name":"subagent"'));
+        expect(childRequests.length).toBeGreaterThanOrEqual(1);
+        expect(parentRequests.length).toBeGreaterThanOrEqual(1);
+        for (const [idx, req] of gateway.requests.entries()) {
+          expect(JSON.parse(req.body).providerOptions?.openai, `request ${idx}`).toBeUndefined();
+          expect(req.body, `request ${idx}`).not.toContain("reasoningSummary");
+        }
+        const trace = readFileSync(tracePath, "utf8");
+        expect(trace).toContain("[gateway] event=provider_options");
+        expect(trace).toContain("subagent_id=");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   // Main sends work, one report starts a turn in which main sends more, and
   // that work's report starts the third turn of the same prompt.
   test(

@@ -171,3 +171,29 @@ test "a request's provider options keep what its model takes and add the provide
     try std.testing.expectEqualDeep(@as([]const []const u8, &order), options.provider_order);
     try std.testing.expect(options.provider_strict);
 }
+
+test "config defaults and forwards omit reasoning summary" {
+    var cancel = std.atomic.Value(bool).init(false);
+    const default_cfg: Config = .{
+        .system_prompt = "",
+        .gateway_retry_count = 0,
+        .agent_step_limit = 1,
+        .cancel_flag = &cancel,
+        .recovery_retry_budget_ms = null,
+    };
+    try std.testing.expect(!default_cfg.omit_reasoning_summary);
+    const default_opts = default_cfg.requestProviderOptions(.{ .omit_reasoning_summary = true }, .{});
+    try std.testing.expect(!default_opts.omit_reasoning_summary);
+
+    const ask_cfg: Config = .{
+        .system_prompt = "",
+        .gateway_retry_count = 0,
+        .agent_step_limit = 1,
+        .cancel_flag = &cancel,
+        .recovery_retry_budget_ms = null,
+        .omit_reasoning_summary = true,
+    };
+    const order = [_][]const u8{"openai"};
+    const ask_opts = ask_cfg.requestProviderOptions(.{ .omit_reasoning_summary = false }, .on(.gateway, &order, false));
+    try std.testing.expect(ask_opts.omit_reasoning_summary);
+}

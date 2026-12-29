@@ -3020,6 +3020,63 @@ test "agent_adapter forwards recovery_retry_budget_ms on transient 503 and dropp
     }
 }
 
+test "agent adapter defaults and forwards omit reasoning summary" {
+    const info = @typeInfo(Config).@"struct";
+    comptime var found = false;
+    inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
+        if (comptime std.mem.eql(u8, name, "omit_reasoning_summary")) {
+            found = true;
+            try std.testing.expect(Field == bool);
+            try std.testing.expect(attrs.default_value_ptr != null);
+            const default_ptr: *const bool = @ptrCast(@alignCast(attrs.default_value_ptr.?));
+            try std.testing.expect(!default_ptr.*);
+        }
+    }
+    try std.testing.expect(found);
+
+    const Stub = struct {
+        observed: ?bool = null,
+        fn stream(raw: ?*anyopaque, _: Allocator, request: CancelMarkTest.agent_stream.ModelRequest) anyerror!CancelMarkTest.agent_stream.Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            if (!request.delivery.beginDelivery()) return error.Cancelled;
+            self.observed = request.provider_options.omit_reasoning_summary;
+            return .{ .completed = .{ .completion = .{ .content = "ok", .finish_reason = .stop } } };
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |omit| {
+        var parent: child_state.TestParent = undefined;
+        try parent.init(alloc);
+        defer parent.deinit();
+        const host = try tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = CancelMarkTest.resolve }, .{});
+        defer host.deinit();
+        const child = try CancelMarkTest.session_adapter.Session.openChild(alloc, &parent.store, parent.parent.id(), "summary-child", parent.home, parent.seed(""));
+        defer child.close();
+        var turn = try execution.TurnContext.init(alloc, child, 0);
+        defer turn.deinit();
+        turn.active_work_id = "summary-work";
+        var admission = try domain.captureAdmission(alloc, .{
+            .parent_id = parent.parent.id(),
+            .source_id = parent.parent.id(),
+            .model = "openai/gpt-5.5",
+            .effort = .auto,
+            .permission_mode = .yolo,
+            .provider = .gateway,
+        });
+        defer admission.deinit(alloc);
+        var cancel = std.atomic.Value(bool).init(false);
+        var parent_cancel = std.atomic.Value(bool).init(false);
+        var stub: Stub = .{};
+        var cfg = CancelMarkTest.config(host, &turn, parent.home, &parent_cancel, .{ .context = &stub, .stream_fn = Stub.stream });
+        try std.testing.expect(!cfg.omit_reasoning_summary);
+        cfg.omit_reasoning_summary = omit;
+        try std.testing.expectEqual(execution.RunOutcome.completed, try run(cfg, &turn, CancelMarkTest.message(), admission, &cancel));
+        try std.testing.expectEqual(@as(?bool, omit), stub.observed);
+    }
+}
+
 const DetachedCancelTest = struct {
     const builtin = @import("builtin");
     const managed_execution = @import("../execution/managed_execution.zig");
