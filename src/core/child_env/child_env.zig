@@ -7,11 +7,11 @@
 //! startup text that `shell_resolver.buildBootstrapWithPathRestore` writes from `variables`.
 //! Each one says through `Tell` whether the program learns where it runs.
 //!
-//! It also owns fx's built-in credential variable names and removes them from
-//! a child's environment (`own_credential_names`, `removeOwnCredentials`), and
-//! decides which of fx's variables a program loses when the
-//! `remove_env_secrets` experiment is on (`secretVerdict`, `removeSecrets`).
-//! The caller hands in the rule (`Secrets`).
+//! It also owns fx's built-in credential variable names and removes the stripped
+//! ones from a child's environment (`own_credential_names`, `removeOwnCredentials`,
+//! intentionally preserving `VERCEL_OIDC_TOKEN`), and decides which of fx's
+//! variables a program loses when the `remove_env_secrets` experiment is on
+//! (`secretVerdict`, `removeSecrets`). The caller hands in the rule (`Secrets`).
 //!
 //! Outside code imports only this file, and this file imports only `std`
 //! (`scripts/check-child-env-boundary.sh`).
@@ -143,10 +143,12 @@ pub const vercel_oidc_token_name = "VERCEL_OIDC_TOKEN";
 /// The variable that holds the Gemini API key.
 pub const gemini_api_key_name = "GEMINI_API_KEY";
 
-/// Built-in credential environment variables owned by fx.
+/// Built-in credential environment variables owned by fx that
+/// `removeOwnCredentials` strips from child environments. `VERCEL_OIDC_TOKEN`
+/// is intentionally preserved so workload-identity federation helpers continue
+/// to receive it.
 pub const own_credential_names = [_][]const u8{
     ai_gateway_api_key_name,
-    vercel_oidc_token_name,
     gemini_api_key_name,
 };
 
@@ -285,7 +287,7 @@ pub fn removeBridgeNames(environment: *std.process.Environ.Map, tell: Tell) void
 
 /// Removes every variable in `own_credential_names` from `environment`
 /// (including empty values) without preserving order, and returns how many
-/// were removed.
+/// were removed. `VERCEL_OIDC_TOKEN` is intentionally preserved.
 pub fn removeOwnCredentials(environment: *std.process.Environ.Map) usize {
     var removed: usize = 0;
     for (own_credential_names) |name| {
@@ -815,30 +817,38 @@ fn putBoth(a: *std.process.Environ.Map, b: *std.process.Environ.Map, k: []const 
     try b.put(k, v);
 }
 
-test "removeOwnCredentials strips exact built-in credential names only" {
-    const want = [_][]const u8{ "AI_GATEWAY_API_KEY", "VERCEL_OIDC_TOKEN", "GEMINI_API_KEY" };
-    try std.testing.expectEqual(@as(usize, 3), own_credential_names.len);
+test "removeOwnCredentials strips exact built-in API keys and keeps VERCEL_OIDC_TOKEN" {
+    const want = [_][]const u8{ "AI_GATEWAY_API_KEY", "GEMINI_API_KEY" };
+    try std.testing.expectEqual(@as(usize, 2), own_credential_names.len);
     for (own_credential_names, want) |g, w| try std.testing.expectEqualStrings(w, g);
     const Map = std.process.Environ.Map;
     for ([_][]const u8{ "", "AI_GATEWAY_API_KEY\x00", "AI_GATEWAY_API_KEY=", "=VAL" }) |bad| {
         try std.testing.expect(!Map.validateKeyForPut(bad));
     }
-    var env = Map.init(std.testing.allocator);
-    defer env.deinit();
-    var kept = Map.init(std.testing.allocator);
-    defer kept.deinit();
-    for (want, [_][]const u8{ "fxsentinel-gw-alpha01", "", "fxsentinel-gem-gamma3" }) |k, v| try env.put(k, v);
-    for ([_]struct { []const u8, []const u8 }{
-        .{ "PATH", "/usr/bin:/bin" },
-        .{ "AWS_PROFILE", "dev" },
-        .{ "CHILD_ENV_TEST_KEEP", "keep-val" },
-        .{ "CHILD_ENV_TEST_EMPTY", "" },
-    }) |p| try putBoth(&env, &kept, p[0], p[1]);
-    for (own_cred_near_misses ++ bridge_variable_names) |name| try putBoth(&env, &kept, name, "kept");
-    try std.testing.expectEqual(@as(usize, 3), removeOwnCredentials(&env));
-    try std.testing.expectEqual(@as(usize, 0), removeOwnCredentials(&env));
-    for (own_credential_names) |name| try std.testing.expect(env.get(name) == null);
-    try expectSameMap(&kept, &env);
+    const rounds = [_][3][]const u8{
+        .{ "fxsentinel-gw-alpha01", "", "fxsentinel-oidc-beta2" },
+        .{ "", "fxsentinel-gem-gamma3", "" },
+    };
+    for (rounds) |vals| {
+        var env = Map.init(std.testing.allocator);
+        defer env.deinit();
+        var kept = Map.init(std.testing.allocator);
+        defer kept.deinit();
+        for (want, vals[0..2]) |k, v| try env.put(k, v);
+        try putBoth(&env, &kept, vercel_oidc_token_name, vals[2]);
+        for ([_]struct { []const u8, []const u8 }{
+            .{ "PATH", "/usr/bin:/bin" },
+            .{ "AWS_PROFILE", "dev" },
+            .{ "CHILD_ENV_TEST_KEEP", "keep-val" },
+            .{ "CHILD_ENV_TEST_EMPTY", "" },
+        }) |p| try putBoth(&env, &kept, p[0], p[1]);
+        for (own_cred_near_misses ++ bridge_variable_names) |name| try putBoth(&env, &kept, name, "kept");
+        try std.testing.expectEqual(@as(usize, 2), removeOwnCredentials(&env));
+        try std.testing.expectEqual(@as(usize, 0), removeOwnCredentials(&env));
+        for (own_credential_names) |name| try std.testing.expect(env.get(name) == null);
+        try std.testing.expectEqualStrings(vals[2], env.get(vercel_oidc_token_name).?);
+        try expectSameMap(&kept, &env);
+    }
 }
 
 test "removeOwnCredentials fuzz preserves non-target entries" {
@@ -859,7 +869,7 @@ test "removeOwnCredentials fuzz preserves non-target entries" {
             try map.put(name, vals[rng.uintLessThan(usize, vals.len)]);
             saw_own[idx] = true;
         };
-        for (own_cred_near_misses ++ bridge_variable_names) |name| if (rng.boolean()) {
+        for ([_][]const u8{vercel_oidc_token_name} ++ own_cred_near_misses ++ bridge_variable_names) |name| if (rng.boolean()) {
             try putBoth(&map, &expected, name, vals[rng.uintLessThan(usize, vals.len)]);
         };
         // Single mutation of a built-in name: lowercase, digit suffix, prefix, or truncation.

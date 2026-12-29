@@ -1,9 +1,10 @@
 //! Runs a custom connection's sign-in helper and decodes the token it prints.
 //! The helper runs without a shell, under a deadline, with capped output and
-//! a cancel flag. Its environment is cloned through `secret.Wiping` with fx's
-//! built-in credential variables stripped unconditionally (failing closed with
-//! `.spawn_failed` on non-OOM read errors), and every copy of its output is
-//! zeroed once it is no longer needed.
+//! a cancel flag. Its environment is cloned through `secret.Wiping` with
+//! `child_env.own_credential_names` stripped unconditionally (preserving
+//! `VERCEL_OIDC_TOKEN`, and failing closed with `.spawn_failed` on non-OOM
+//! read errors), and every copy of its output is zeroed once it is no longer
+//! needed.
 
 const std = @import("std");
 const child_env = @import("../child_env/child_env.zig");
@@ -160,11 +161,12 @@ const ReadEnvFn = fn (std.mem.Allocator) io_mod.CloneEnvironMapError!std.process
 const RunChildFn = @FieldType(bounded_process.Options, "run_child");
 
 /// Runs `argv` without a shell and returns the decoded token, or why none came.
-/// The helper's environment is cloned through `secret.Wiping`, fx's built-in
-/// credential variables (`child_env.own_credential_names`) are stripped
-/// unconditionally, and a non-OOM environment read error fails closed with
-/// `.spawn_failed`. The caller owns the result and calls `deinit`. A null `cwd`
-/// inherits fx's directory, and a null `cancel_flag` cannot be cancelled.
+/// The helper's environment is cloned through `secret.Wiping`,
+/// `child_env.own_credential_names` are stripped unconditionally
+/// (`VERCEL_OIDC_TOKEN` is intentionally preserved), and a non-OOM environment
+/// read error fails closed with `.spawn_failed`. The caller owns the result and
+/// calls `deinit`. A null `cwd` inherits fx's directory, and a null
+/// `cancel_flag` cannot be cancelled.
 pub fn run(
     alloc: std.mem.Allocator,
     argv: []const []const u8,
@@ -694,12 +696,13 @@ const test_sentinel_len = 37;
 const test_unset_mark = "__UNSET__";
 const test_stderr_sentinel = "fxsentinel-stderr-secret";
 const test_sentinel_gem_dup: [:0]const u8 = "fxsentinel-gem-gamma4-unique-pad-0004";
-const test_own_creds = [_][:0]const u8{ "AI_GATEWAY_API_KEY", "VERCEL_OIDC_TOKEN", "GEMINI_API_KEY" };
+const test_own_creds = [_][:0]const u8{ "AI_GATEWAY_API_KEY", "GEMINI_API_KEY" };
 const test_own_sentinels = [_][:0]const u8{
     "fxsentinel-gw-alpha01-unique-pad-0001",
-    "fxsentinel-oidc-beta2-unique-pad-0002",
     "fxsentinel-gem-gamma3-unique-pad-0003",
 };
+const test_oidc_name: [:0]const u8 = "VERCEL_OIDC_TOKEN";
+const test_oidc_sentinel: [:0]const u8 = "fxsentinel-oidc-beta2-unique-pad-0002";
 const test_bridge_entries = [_]EnvEntry{
     .{ "FX_SOCKET", "/tmp/fx-outer-bridge-sock" },
     .{ "FX_MCP_CALL_SOCKET", "/tmp/fx-outer-bridge-sock" },
@@ -712,10 +715,11 @@ const test_near_misses = [_][:0]const u8{
 };
 
 comptime {
-    std.debug.assert(test_stderr_sentinel.len == 24 and child_env.own_credential_names.len == 3);
+    std.debug.assert(test_stderr_sentinel.len == 24 and child_env.own_credential_names.len == 2);
     for (child_env.own_credential_names, test_own_creds) |a, b| std.debug.assert(std.mem.eql(u8, a, b));
-    for (test_own_sentinels ++ .{test_sentinel_gem_dup}) |s| std.debug.assert(s.len == test_sentinel_len);
-    for (test_own_creds ++ test_near_misses) |k| std.debug.assert(k.len != test_sentinel_len);
+    std.debug.assert(std.mem.eql(u8, child_env.vercel_oidc_token_name, test_oidc_name));
+    for (test_own_sentinels ++ .{ test_oidc_sentinel, test_sentinel_gem_dup }) |s| std.debug.assert(s.len == test_sentinel_len);
+    for (test_own_creds ++ .{test_oidc_name} ++ test_near_misses) |k| std.debug.assert(k.len != test_sentinel_len);
     for (test_bridge_entries) |e| std.debug.assert(e[0].len != test_sentinel_len and e[1].?.len != test_sentinel_len);
     for ([_][]const u8{ "CMD_HELPER_TEST_KEEP", "CMD_HELPER_TEST_KEEP_EMPTY", "keep-val", "near-keep" }) |s| {
         std.debug.assert(s.len != test_sentinel_len);
@@ -920,7 +924,7 @@ const ProbeFixture = struct {
         const a = self.alloc;
         var harness = try EnvHarness.init(a);
         defer harness.restore();
-        for (test_own_creds) |k| try harness.set(k, null);
+        for (test_own_creds ++ .{test_oidc_name}) |k| try harness.set(k, null);
         for (test_bridge_entries) |e| try harness.set(e[0], if (spec.bridge) e[1] else null);
         for (test_near_misses) |k| try harness.set(k, if (spec.near_misses) "near-keep" else null);
         for ([_][:0]const u8{ "CMD_HELPER_TEST_KEEP", "CMD_HELPER_TEST_KEEP_EMPTY" }) |k| try harness.set(k, null);
@@ -931,6 +935,7 @@ const ProbeFixture = struct {
         var stripped: usize = 0;
         var min_zeroed: usize = 0;
         for (test_own_creds) |k| try expects.append(a, .{ k, null });
+        var oidc_set = false;
         for (spec.entries) |e| {
             try harness.set(e[0], e[1]);
             if (isTestOwnCred(e[0])) {
@@ -939,8 +944,18 @@ const ProbeFixture = struct {
                     if (v.len > 0) try sents.append(a, v);
                     min_zeroed += @intFromBool(v.len == test_sentinel_len);
                 }
-            } else try expects.append(a, e);
+            } else {
+                if (std.mem.eql(u8, e[0], test_oidc_name)) {
+                    oidc_set = true;
+                    if (e[1]) |v| {
+                        if (v.len > 0) try sents.append(a, v);
+                        min_zeroed += @intFromBool(v.len == test_sentinel_len);
+                    }
+                }
+                try expects.append(a, e);
+            }
         }
+        if (!oidc_set) try expects.append(a, .{ test_oidc_name, null });
         if (spec.bridge) for (test_bridge_entries) |e| try expects.append(a, .{ e[0], null });
         if (spec.near_misses) for (test_near_misses) |k| try expects.append(a, .{ k, "near-keep" });
         io_mod.setEnvironMap(&harness.view);
@@ -1073,34 +1088,35 @@ fn putEnvBoth(a: *std.process.Environ.Map, b: *std.process.Environ.Map, k: []con
     try b.put(k, v);
 }
 
-test "command helper strips built-in credentials from child environment" {
+test "command helper strips built-in API keys and keeps VERCEL_OIDC_TOKEN" {
     var fx = try ProbeFixture.init(std.testing.allocator, "cmd-env.log");
     defer fx.deinit();
-    const all3 = [_]EnvEntry{
+    const all_env = [_]EnvEntry{
         .{ test_own_creds[0], test_own_sentinels[0] },
         .{ test_own_creds[1], test_own_sentinels[1] },
-        .{ test_own_creds[2], test_own_sentinels[2] },
+        .{ test_oidc_name, test_oidc_sentinel },
     };
-    const empty3 = [_]EnvEntry{
+    const all_empty = [_]EnvEntry{
         .{ test_own_creds[0], "" },
         .{ test_own_creds[1], "" },
-        .{ test_own_creds[2], "" },
+        .{ test_oidc_name, "" },
         .{ "CMD_HELPER_TEST_KEEP_EMPTY", "" },
     };
     const cases = [_]ProbeSpec{
         .{
-            .label = "all3-and-bridge",
-            .entries = &(all3 ++ .{ .{ "CMD_HELPER_TEST_KEEP", "keep-val" }, .{ "CMD_HELPER_TEST_KEEP_EMPTY", "" } }),
+            .label = "all-and-bridge",
+            .entries = &(all_env ++ .{ .{ "CMD_HELPER_TEST_KEEP", "keep-val" }, .{ "CMD_HELPER_TEST_KEEP_EMPTY", "" } }),
             .bridge = true,
             .near_misses = true,
         },
-        .{ .label = "only-gw", .entries = all3[0..1] },
-        .{ .label = "only-oidc", .entries = all3[1..2] },
-        .{ .label = "only-oidc-empty", .entries = empty3[1..2] },
-        .{ .label = "only-gemini", .entries = all3[2..3] },
-        .{ .label = "all3-empty", .entries = &empty3 },
+        .{ .label = "keys-only", .entries = all_env[0..2] },
+        .{ .label = "only-gw", .entries = all_env[0..1] },
+        .{ .label = "only-gemini", .entries = all_env[1..2] },
+        .{ .label = "only-oidc", .entries = all_env[2..3] },
+        .{ .label = "only-oidc-empty", .entries = all_empty[2..3] },
+        .{ .label = "all-empty", .entries = &all_empty },
         .{ .label = "none-set", .entries = &.{.{ "CMD_HELPER_TEST_KEEP", "keep-val" }} },
-        .{ .label = "fail-stderr", .entries = &all3, .expect_fail = true },
+        .{ .label = "fail-stderr", .entries = &all_env, .expect_fail = true },
     };
     for (cases) |spec| fx.runCase(spec) catch |err| {
         std.debug.print("case {s} failed err={t}\n", .{ spec.label, err });
@@ -1128,6 +1144,10 @@ test "command helper real-spawn fuzz strips built-in credentials" {
             if (trial > 1 and !rng.boolean()) continue;
             const empty = if (trial == 0) true else if (trial == 1) false else rng.boolean();
             try entries.append(a, .{ k, if (empty) "" else s });
+        }
+        if (trial <= 1 or rng.boolean()) {
+            const empty = if (trial == 0) true else if (trial == 1) false else rng.boolean();
+            try entries.append(a, .{ test_oidc_name, if (empty) "" else test_oidc_sentinel });
         }
         const n = 1 + rng.uintLessThan(usize, users.len);
         for (users, 0..) |u, idx| {
@@ -1166,8 +1186,9 @@ test "command helper fails closed on non-OOM environment read error" {
 test "command helper strips duplicate built-in credential entries from raw environ" {
     const a = std.testing.allocator;
     const raw = [_:null]?[*:0]const u8{
-        child_env.gemini_api_key_name ++ "=" ++ test_own_sentinels[2],
+        child_env.gemini_api_key_name ++ "=" ++ test_own_sentinels[1],
         child_env.gemini_api_key_name ++ "=" ++ test_sentinel_gem_dup,
+        child_env.vercel_oidc_token_name ++ "=" ++ test_oidc_sentinel,
         "CMD_HELPER_TEST_KEEP=ok",
     };
     io_mod.setRawEnviron(&raw);
@@ -1176,13 +1197,14 @@ test "command helper strips duplicate built-in credential entries from raw envir
     defer trace.deinit(a);
     var exp = std.process.Environ.Map.init(a);
     defer exp.deinit();
+    try exp.put(child_env.vercel_oidc_token_name, test_oidc_sentinel);
     try exp.put("CMD_HELPER_TEST_KEEP", "ok");
     var off: usize = 0;
     try runFakeCase(a, &trace, &off, .{
         .exp = &exp,
         .stripped = 1,
-        .min_zeroed = 2,
-        .sents = &.{ test_own_sentinels[2], test_sentinel_gem_dup },
+        .min_zeroed = 3,
+        .sents = &.{ test_own_sentinels[1], test_sentinel_gem_dup, test_oidc_sentinel },
     });
 }
 
@@ -1195,7 +1217,7 @@ test "command helper fuzz strips built-in credentials and traces outcomes" {
     const users = [_][]const u8{
         "CMD_HELPER_TEST_RW_U0", "CMD_HELPER_TEST_RW_U1", "CMD_HELPER_TEST_RW_U2", "CMD_HELPER_TEST_RW_U3",
     };
-    const sents = [_][]const u8{ test_own_sentinels[0], test_own_sentinels[1], test_own_sentinels[2] };
+    const sents = [_][]const u8{ test_own_sentinels[0], test_own_sentinels[1], test_oidc_sentinel };
     var trace = try debug_trace.TestTraceFile.start(a, "cmd-rw-fuzz.log", "command_helper");
     defer trace.deinit(a);
     var off: usize = 0;
@@ -1212,6 +1234,11 @@ test "command helper fuzz strips built-in credentials and traces outcomes" {
             try src.put(k, if (empty) "" else s);
             min_zeroed += @intFromBool(!empty);
         };
+        if (rng.boolean()) {
+            const empty = rng.uintLessThan(u8, 4) == 0;
+            try putEnvBoth(&src, &exp, test_oidc_name, if (empty) "" else test_oidc_sentinel);
+            min_zeroed += @intFromBool(!empty);
+        }
         for (test_bridge_entries) |e| if (rng.boolean()) try putEnvBoth(&src, &exp, e[0], e[1].?);
         for (test_near_misses) |k| if (rng.uintLessThan(u8, 3) == 0) try putEnvBoth(&src, &exp, k, "near-keep");
         for (users) |u| if (rng.boolean()) {
@@ -1241,6 +1268,7 @@ test "command helper OOM sweep leaves no unwiped frees" {
     var exp = std.process.Environ.Map.init(a);
     defer exp.deinit();
     for (test_own_creds, test_own_sentinels) |k, s| try src.put(k, s);
+    try putEnvBoth(&src, &exp, test_oidc_name, test_oidc_sentinel);
     try putEnvBoth(&src, &exp, "CMD_HELPER_TEST_KEEP", "ok");
     io_mod.setEnvironMap(&src);
     defer io_mod.resetEnvironForTest();
@@ -1254,6 +1282,7 @@ test "command helper OOM sweep leaves no unwiped frees" {
         if (runWith(fa, &.{"/bin/sh"}, null, null, 1_000, io_mod.cloneEnvironMap, FakeEnvChild.runChild)) |r| {
             var res = r;
             res.deinit(fa);
+            // 2 stripped API keys + 1 preserved VERCEL_OIDC_TOKEN, all wiped via secret.Wiping.
             try std.testing.expect(zc.non_zero_frees == 0 and zc.seen_len_zeroed >= 3);
             break;
         } else |err| try std.testing.expect(err == error.OutOfMemory and zc.non_zero_frees == 0);

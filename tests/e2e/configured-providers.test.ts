@@ -3472,13 +3472,14 @@ describe("custom connection command auth", () => {
     }, 40000);
   }
 
-  const OWN_CREDS = ["AI_GATEWAY_API_KEY", "VERCEL_OIDC_TOKEN", "GEMINI_API_KEY"] as const;
+  const OWN_CREDS = ["AI_GATEWAY_API_KEY", "GEMINI_API_KEY"] as const;
   const OWN_SET = new Set<string>(OWN_CREDS);
   const OWN_SENTINELS = [
     "fxsentinel-gw-alpha01-unique-pad-0001",
-    "fxsentinel-oidc-beta2-unique-pad-0002",
     "fxsentinel-gem-gamma3-unique-pad-0003",
   ] as const;
+  const OIDC_VAR = "VERCEL_OIDC_TOKEN";
+  const OIDC_SENTINEL = "fxsentinel-oidc-beta2-unique-pad-0002";
   const BRIDGE_VARS = ["FX_SOCKET", "FX_MCP_CALL_SOCKET", "FX_TOKEN", "FX_MCP_CALL_TOKEN"] as const;
   const BRIDGE_SET = new Set<string>(BRIDGE_VARS);
   const BRIDGE_VALS = [
@@ -3490,7 +3491,7 @@ describe("custom connection command auth", () => {
   ] as const;
   const FUZZ_USERS = ["CMD_HELPER_TEST_FZ_U0", "CMD_HELPER_TEST_FZ_U1", "CMD_HELPER_TEST_FZ_U2"] as const;
   const CLEARED_ENV: Record<string, undefined> = Object.fromEntries(
-    [...OWN_CREDS, ...BRIDGE_VARS, ...NEAR_MISSES, ...FUZZ_USERS, "CMD_HELPER_TEST_KEEP", "CMD_HELPER_TEST_KEEP_EMPTY"]
+    [...OWN_CREDS, OIDC_VAR, ...BRIDGE_VARS, ...NEAR_MISSES, ...FUZZ_USERS, "CMD_HELPER_TEST_KEEP", "CMD_HELPER_TEST_KEEP_EMPTY"]
       .map((k) => [k, undefined]),
   );
   const STDERR_SENTINEL = "fxsentinel-e2e-stderr";
@@ -3518,13 +3519,19 @@ describe("custom connection command auth", () => {
   type EnvCaseSpec = { nonce: string; cmd: "ask" | "models"; env: Record<string, string | undefined>; fail?: boolean };
 
   async function runEnvProbeCase(f: ReturnType<typeof fixture>, helper: string, spec: EnvCaseSpec): Promise<string[]> {
-    const expects: Record<string, string> = Object.fromEntries(OWN_CREDS.map((k) => [k, UNSET]));
+    const expects: Record<string, string> = Object.fromEntries([
+      ...OWN_CREDS.map((k) => [k, UNSET]),
+      [OIDC_VAR, UNSET],
+    ]);
     const sentinels: string[] = [];
     let stripped = 0;
     for (const [k, v] of Object.entries(spec.env)) {
       if (OWN_SET.has(k) && v !== undefined) { stripped += 1; if (v.length > 0) sentinels.push(v); }
       else if (BRIDGE_SET.has(k)) expects[k] = UNSET;
-      else if (!OWN_SET.has(k)) expects[k] = v ?? UNSET;
+      else if (!OWN_SET.has(k)) {
+        expects[k] = v ?? UNSET;
+        if (k === OIDC_VAR && v && v.length > 0) sentinels.push(v);
+      }
     }
     const [probeFile, seenFile, keysFile, traceLog] = ["probe", "seen", "keys", "trace.log"].map((s) =>
       join(f.home, `${spec.nonce}-${s}`),
@@ -3602,22 +3609,30 @@ describe("custom connection command auth", () => {
     return errs;
   }
 
-  test("16. command helper strips built-in credentials and preserves user environment", async () => {
+  test("16. command helper strips built-in API keys and keeps VERCEL_OIDC_TOKEN", async () => {
     const f = modelsFixture();
     try {
       const helper = installCommandHelper(f.home, "env-probe.sh", envProbeHelperBody());
-      const allCreds = Object.fromEntries(OWN_CREDS.map((k, i) => [k, OWN_SENTINELS[i]]));
+      const allCreds = {
+        ...Object.fromEntries(OWN_CREDS.map((k, i) => [k, OWN_SENTINELS[i]])),
+        [OIDC_VAR]: OIDC_SENTINEL,
+      };
       const allEnv = {
         ...allCreds, ...Object.fromEntries(BRIDGE_VARS.map((k, i) => [k, BRIDGE_VALS[i]])),
         ...Object.fromEntries(NEAR_MISSES.map((k) => [k, "near-keep"])),
         CMD_HELPER_TEST_KEEP: "keep-val", CMD_HELPER_TEST_KEEP_EMPTY: "",
       };
-      const emptyCreds = Object.fromEntries(OWN_CREDS.map((k) => [k, ""]));
+      const emptyCreds = {
+        ...Object.fromEntries(OWN_CREDS.map((k) => [k, ""])),
+        [OIDC_VAR]: "",
+      };
       const cases: EnvCaseSpec[] = [
         { nonce: "all3", cmd: "ask", env: allEnv },
         { nonce: "empty3", cmd: "ask", env: { ...emptyCreds, CMD_HELPER_TEST_KEEP_EMPTY: "" } },
         { nonce: "none-models", cmd: "models", env: { CMD_HELPER_TEST_KEEP: "keep-val" } },
         { nonce: "all3-models", cmd: "models", env: { ...allCreds, CMD_HELPER_TEST_KEEP: "keep-val" } },
+        { nonce: "oidc-only", cmd: "ask", env: { [OIDC_VAR]: OIDC_SENTINEL } },
+        { nonce: "oidc-empty", cmd: "ask", env: { [OIDC_VAR]: "" } },
         { nonce: "fail-stderr", cmd: "ask", env: allCreds, fail: true },
       ];
       const failures: string[] = [];
@@ -3629,7 +3644,7 @@ describe("custom connection command auth", () => {
     } finally { f.close(); }
   }, 30_000);
 
-  test("17. command helper fuzz strips built-in credentials across random environments", async () => {
+  test("17. command helper fuzz strips built-in API keys and keeps VERCEL_OIDC_TOKEN", async () => {
     const SEED = 0x20261229;
     let a = SEED >>> 0;
     const rng = () => {
@@ -3648,6 +3663,10 @@ describe("custom connection command auth", () => {
           if (i === 0 || (i > 2 && rng() >= 0.5)) continue;
           const empty = i === 1 ? false : i === 2 ? true : rng() < 0.25;
           env[OWN_CREDS[j]!] = empty ? "" : OWN_SENTINELS[j]!;
+        }
+        if (i === 1 || i === 2 || (i > 2 && rng() < 0.5)) {
+          const empty = i === 1 ? false : i === 2 ? true : rng() < 0.25;
+          env[OIDC_VAR] = empty ? "" : OIDC_SENTINEL;
         }
         for (const b of [0, 2]) {
           if (rng() < 0.5) { env[BRIDGE_VARS[b]!] = BRIDGE_VALS[b]; env[BRIDGE_VARS[b + 1]!] = BRIDGE_VALS[b + 1]; }
