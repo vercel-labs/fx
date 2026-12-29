@@ -19284,3 +19284,30 @@ describe("interrupted provider search history parity", () => {
     TIMEOUT * 3,
   );
 });
+
+test.skipIf(!tmuxAvailable())(
+  "tui does not emit reasoning summary option for OpenAI",
+  async () => {
+    const { queuedGateway, stderrPath, tracePath } = await launchRouteRecoveryTui(
+      "fx-tui-reasoning-summary-",
+      [fakeGatewayFinalText("TUI_NO_OMIT_OK")],
+      { traceScopes: "gateway" },
+    );
+
+    await session!.sendText("Say hello.");
+    await session!.waitForReplyAndTurnEnd("TUI_NO_OMIT_OK", TIMEOUT);
+
+    expect(queuedGateway.requests.length).toBeGreaterThanOrEqual(1);
+    const raw = queuedGateway.requests[0]!.body;
+    const body = JSON.parse(raw);
+    expect(body.providerOptions?.openai).toBeUndefined();
+    expect(raw).not.toContain("reasoningSummary");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    const traceLines = readFileSync(tracePath, "utf8")
+      .split("\n")
+      .filter((line) => line.includes("[gateway] event=provider_options"));
+    expect(traceLines.length).toBeGreaterThanOrEqual(1);
+    expect(traceLines[0]).toContain(`model=${MODEL} `);
+  },
+  TIMEOUT,
+);
