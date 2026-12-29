@@ -61,6 +61,13 @@ const person_only_files = [_][]const []const u8{
     &.{ "sandbox", "config.json" },
 };
 
+/// The files in a project folder that every change to needs the person.
+const project_person_only_files = [_][]const []const u8{
+    &.{ ".fx", "hooks.json" },
+    &.{".mcp.json"},
+    &.{ ".fx", "mcp.json" },
+};
+
 /// The files of an agent profile, `agents/<name>/<file>` in fx's folder.
 const profile_files = [_][]const u8{ "profile.json", "prompt.md" };
 
@@ -83,10 +90,10 @@ const rex_name = "rex";
 ///   it points to, and a change straight to that file is a change to the control file.
 ///
 /// Names compare as a folding file system compares them (`name_fold.zig`), because on macOS a name that differs in case,
-/// or in a letter APFS reads as an ASCII one, can be the same file. A project's
-/// `.fx/hooks.json` is a control file in any folder, since any folder can be the workspace of a later run, and so is
-/// the file `workspace_root`'s hooks file resolves to. A process with no home folder has no fx folder; only the
-/// project hooks files are then control files. Each call resolves a few paths and lists the `agents` folder once,
+/// or in a letter APFS reads as an ASCII one, can be the same file. A project's `.fx/hooks.json`, `.mcp.json`, and
+/// `.fx/mcp.json` are control files in any folder, since any folder can be the workspace of a later run, and so are the
+/// files those entries resolve to under `workspace_root`. A process with no home folder has no fx folder; only the
+/// project control files are then control files. Each call resolves a few paths and lists the `agents` folder once,
 /// one file-tool call at a time.
 ///
 /// When fx cannot resolve a control location, such as one inside a folder it may not search, a link there can lead
@@ -144,14 +151,16 @@ fn check(arena: std.mem.Allocator, workspace_root: []const u8, written: ?[]const
         }
     }
     if (written) |path| {
-        if (isProjectHooksFile(path)) return .{ .control = .person_only };
+        if (isProjectControlFile(path)) return .{ .control = .person_only };
     }
-    if (isProjectHooksFile(target)) return .{ .control = .person_only };
-    if (workspace_root.len > 0) switch (try resolveUnder(arena, workspace_root, &.{ ".fx", "hooks.json" })) {
-        .resolved => |path| if (name_fold.eql(path, target)) return .{ .control = .person_only },
-        .nothing => {},
-        .unchecked => |place| unchecked = unchecked orelse place,
-    };
+    if (isProjectControlFile(target)) return .{ .control = .person_only };
+    if (workspace_root.len > 0) {
+        for (project_person_only_files) |parts| switch (try resolveUnder(arena, workspace_root, parts)) {
+            .resolved => |path| if (name_fold.eql(path, target)) return .{ .control = .person_only },
+            .nothing => {},
+            .unchecked => |place| unchecked = unchecked orelse place,
+        };
+    }
     if (try isRexProgram(arena, written, target)) return .{ .control = .person_only };
     if (unchecked) |place| return .{ .control = .unchecked, .unchecked = place };
     return .{ .control = if (settings) .settings else .none };
@@ -517,12 +526,18 @@ fn isProfileRest(rest: []const u8) bool {
     return false;
 }
 
-/// Whether `target` ends in `.fx/hooks.json`, a project's hooks file.
-fn isProjectHooksFile(target: []const u8) bool {
-    const name = std.Io.Dir.path.basename(target);
-    if (!name_fold.eql(name, "hooks.json")) return false;
-    const folder = std.Io.Dir.path.dirname(target) orelse return false;
-    return name_fold.eql(std.Io.Dir.path.basename(folder), ".fx");
+/// Whether `target` ends in one of `project_person_only_files`.
+fn isProjectControlFile(target: []const u8) bool {
+    for (project_person_only_files) |parts| {
+        var current = target;
+        var i = parts.len;
+        while (i > 0) : (i -= 1) {
+            if (!name_fold.eql(std.Io.Dir.path.basename(current), parts[i - 1])) break;
+            if (i == 1) return true;
+            current = std.Io.Dir.path.dirname(current) orelse break;
+        }
+    }
+    return false;
 }
 
 fn partsEqual(rest: []const u8, parts: []const []const u8) bool {
@@ -870,16 +885,45 @@ test "every saved input of the control_file_settings fuzz target starts with the
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").control_file_settings, control_file_settings_buffer_bytes);
 }
 
-test "profile files and project hooks files are named by their place" {
+test "profile files and project control files are named by their place" {
     try std.testing.expect(isProfileFile("agents/reviewer/profile.json"));
     try std.testing.expect(isProfileFile("Agents/reviewer/PROMPT.md"));
     try std.testing.expect(!isProfileFile("agents/reviewer/notes.md"));
     try std.testing.expect(!isProfileFile("agents/profile.json"));
     try std.testing.expect(!isProfileFile("agents/a/b/profile.json"));
-    try std.testing.expect(isProjectHooksFile("/Users/example/repo/.fx/hooks.json"));
-    try std.testing.expect(isProjectHooksFile("/Users/example/repo/.FX/Hooks.json"));
-    try std.testing.expect(!isProjectHooksFile("/Users/example/repo/hooks.json"));
-    try std.testing.expect(!isProjectHooksFile("/Users/example/repo/.fx/hooks.json.bak"));
+    try std.testing.expect(isProjectControlFile("/Users/example/repo/.fx/hooks.json") and isProjectControlFile("/Users/example/repo/.FX/Hooks.json"));
+    try std.testing.expect(!isProjectControlFile("/Users/example/repo/hooks.json") and !isProjectControlFile("/Users/example/repo/.fx/hooks.json.bak"));
+}
+
+test "project MCP files classify as person-only across spellings and env" {
+    const a = std.testing.allocator;
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    for ([_][]const u8{ ".mcp.json", "/.mcp.json", ".fx/mcp.json", "/.fx/mcp.json", "/Users/example/ws/.mcp.json", "/Users/example/ws/.fx/mcp.json", "/Users/example/ws/.mcp.json/", "/Users/example/ws/.fx/mcp.json/", "/Users/example/ws///.mcp.json", "/Users/example/ws/.fx//mcp.json", "/Users/example/ws/sub/.mcp.json", "/Users/example/ws/sub/.fx/mcp.json", "/Users/example/ws/.MCP.JSON", "/Users/example/ws/.FX/MCP.JSON", "/Users/example/ws/.mcp.j\u{17F}on", "/Users/example/ws/.m\u{200C}cp.json", "/Users/example/ws/\u{F029}mcp.json", "/Users/example/ws/\u{F029}fx/mcp.j\u{17F}on", "/Users/example/ws/.f\u{200B}x/mcp.json" }) |p| try std.testing.expectEqual(Control.person_only, try classify(a, "", null, p));
+    for ([_][]const u8{ "", "/", "mcp.json", "/mcp.json", "/Users/example/ws/mcp.json", "/Users/example/ws/foo.mcp.json", "/Users/example/ws/not.fx/mcp.json", "/Users/example/ws/mcp.json/.fx", "/Users/example/.mcp.json/repo/notes.txt", "/Users/example/.fx/mcp.json/notes.txt", "/Users/example/ws/.mcp.json.bak", "/Users/example/ws/.fx/mcp.json.bak", "/Users/example/ws/.fx/sub/mcp.json", "/Users/example/ws/.fx-other/mcp.json" }) |p| try std.testing.expectEqual(Control.none, try classify(a, "", null, p));
+    for ([_][2][]const u8{ .{ "/Users/example/other/.fx/mcp.json", "/Users/example/other/real/mcp.json" }, .{ "/Users/example/other/alias/mcp.json", "/Users/example/other/.fx/mcp.json" } }) |pair| try std.testing.expectEqual(Control.person_only, try classify(a, "/Users/example/ws", pair[0], pair[1]));
+}
+
+test "fixed-seed fuzz: project control-file check matches folded targets and rejects decoys" {
+    var prng = std.Random.DefaultPrng.init(0x2026_1228);
+    const rng = prng.random();
+    var w: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer w.deinit();
+    for (0..256) |_| {
+        w.clearRetainingCapacity();
+        const hit = rng.boolean();
+        const root = ([_][]const u8{ "/Users/example/ws", "/Users/example/ws/sub", "/Users/example", "/" })[rng.uintLessThan(usize, 4)];
+        try w.writer.writeAll(root);
+        if (!std.mem.endsWith(u8, root, "/") or (hit and rng.boolean())) try w.writer.writeByte('/');
+        for (if (hit) ([_][]const u8{ ".mcp.json", ".fx/mcp.json", ".fx/hooks.json" })[rng.uintLessThan(usize, 3)] else ([_][]const u8{ "mcp.json", "x.mcp.json", ".mcp.json.bak", ".fx/sub/mcp.json", ".fx-other/mcp.json", ".fx/mcp.json/x", "hooks.json" })[rng.uintLessThan(usize, 7)]) |c| {
+            if (c != '/' and hit and rng.uintLessThan(u8, 5) == 0) try w.writer.writeAll("\u{200C}");
+            if (hit and c == 's' and rng.boolean()) try w.writer.writeAll("\u{017F}") else if (hit and c == '.' and rng.boolean()) try w.writer.writeAll("\u{F029}") else try w.writer.writeByte(if (c != '/' and rng.boolean()) std.ascii.toUpper(c) else c);
+        }
+        if (rng.boolean()) try w.writer.writeByte('/');
+        try std.testing.expectEqual(hit, isProjectControlFile(w.written()));
+    }
 }
 
 /// A home folder with fx's folder, a dotfiles folder beside it, and a workspace, with `HOME` set for the test.
@@ -955,6 +999,8 @@ test "a control file or folder that is a symlink is the file it points to" {
     try fx.link(alloc, "home/dotfiles/sandbox-real", "home/.fx/sandbox", true);
     try fx.link(alloc, "home/dotfiles/mcp-not-yet.json", "home/.fx/mcp.json", false);
     // A project whose .fx folder is a symlink.
+    try fx.write("home/dotfiles/proj-mcp.json");
+    try fx.link(alloc, "home/dotfiles/proj-mcp.json", "workspace/.mcp.json", false);
     try fx.tmp.dir.createDirPath(io, "home/dotfiles/project-fx");
     try fx.link(alloc, "home/dotfiles/project-fx", "workspace/.fx", true);
 
@@ -969,6 +1015,8 @@ test "a control file or folder that is a symlink is the file it points to" {
         .{ .path = "home/dotfiles/sandbox-real/config.json", .control = .person_only },
         .{ .path = "home/dotfiles/mcp-not-yet.json", .control = .person_only },
         .{ .path = "home/dotfiles/project-fx/hooks.json", .control = .person_only },
+        .{ .path = "home/dotfiles/project-fx/mcp.json", .control = .person_only },
+        .{ .path = "home/dotfiles/proj-mcp.json", .control = .person_only },
         // The places under fx's folder still count, as before.
         .{ .path = "home/.fx/mcp.json", .control = .person_only },
         .{ .path = "home/.fx/settings.json", .control = .settings },
@@ -979,6 +1027,20 @@ test "a control file or folder that is a symlink is the file it points to" {
             return err;
         };
     }
+    var hb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var mb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try std.testing.expectEqual(Control.person_only, try classify(alloc, try std.mem.print(&hb, "{s}/home", .{fx.top}), null, try std.mem.print(&mb, "{s}/home/.mcp.json", .{fx.top})));
+    try fx.link(alloc, "home/dotfiles/dangling-mcp.json", "home/dotfiles/project-fx/mcp.json", false);
+    try std.testing.expectEqual(Control.person_only, try fx.classifyAt(alloc, "home/dotfiles/dangling-mcp.json"));
+    _ = fx.env.orderedRemove("HOME");
+    io_mod.setEnvironMap(&fx.env);
+    for ([_][]const u8{ "workspace/.mcp.json", "workspace/.fx/mcp.json" }) |p| try std.testing.expectEqual(Control.person_only, try fx.classifyAt(alloc, p));
+    try fx.tmp.dir.deleteFile(io, "workspace/.mcp.json");
+    try fx.tmp.dir.createDirPath(io, "home/dotfiles/locked");
+    try fx.link(alloc, "home/dotfiles/locked/mcp.json", "workspace/.mcp.json", false);
+    const locked = try lockFolder(fx.tmp.dir, "home/dotfiles/locked");
+    defer fx.tmp.dir.setFilePermissions(io, "home/dotfiles/locked", .fromMode(0o700), .{}) catch {};
+    if (locked) try std.testing.expect(try fx.classifyAt(alloc, "workspace/notes.md") == .unchecked and try fx.classifyAt(alloc, "workspace/.mcp.json") == .person_only);
 }
 
 test "guidance files count by their place and through symlinks, and are not control files" {

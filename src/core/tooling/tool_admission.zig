@@ -13426,7 +13426,7 @@ test "a new file at a sensitive target named in other case goes to the reviewer,
     }
 }
 
-test "in auto mode a change to a startup, git config, MCP config, agent guidance, or external new file goes to the reviewer, while plain workspace files do not" {
+test "in auto mode a change to a startup, git config, agent guidance, or external new file goes to the reviewer, while plain workspace files do not" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -13485,7 +13485,6 @@ test "in auto mode a change to a startup, git config, MCP config, agent guidance
         .{ .root = home, .relative = ".z\u{17F}henv", .reviewed = true },
         .{ .root = home, .relative = ".zlog\u{200C}out", .reviewed = true },
         .{ .root = home, .relative = ".config/fi\u{17F}h/functions/ls.fish", .reviewed = true },
-        .{ .root = workspace, .relative = ".mcp.j\u{17F}on", .reviewed = true },
         .{ .root = workspace, .relative = ".g\u{200C}it/modules/sub/hoo\u{212A}s/pre-commit", .reviewed = true },
         .{ .root = workspace, .relative = "mirror.gi\u{200C}t/hooks/post-update", .reviewed = true },
         .{ .root = workspace, .relative = "mirror.git/con\u{FB01}g", .reviewed = true },
@@ -13493,9 +13492,7 @@ test "in auto mode a change to a startup, git config, MCP config, agent guidance
         .{ .root = home, .relative = ".fx/\u{17F}kills/release/SKILL.md", .reviewed = true },
         .{ .root = home, .relative = ".f\u{200C}x/skills/release/SKILL.md", .reviewed = true },
         .{ .root = home, .relative = "\u{F029}fx/AGENTS.md", .reviewed = true },
-        // Project MCP servers and agent profiles, which fx starts or follows in a later run.
-        .{ .root = workspace, .relative = ".mcp.json", .reviewed = true },
-        .{ .root = workspace, .relative = ".fx/mcp.json", .reviewed = true },
+        // Project agent profiles, which fx starts or follows in a later run.
         .{ .root = workspace, .relative = ".fx/agents/helper/profile.json", .reviewed = true },
         // fx's own guidance for every session: the person's rules and skills.
         .{ .root = home, .relative = ".fx/AGENTS.md", .reviewed = true },
@@ -13529,6 +13526,13 @@ test "in auto mode a change to a startup, git config, MCP config, agent guidance
             std.debug.print("path {s}\n", .{case.relative});
             return err;
         };
+    }
+    for ([_][]const u8{ ".mcp.j\u{17F}on", ".mcp.json", ".fx/mcp.json" }) |rel| {
+        const target_path = try std.Io.Dir.path.join(arena, &.{ workspace, rel });
+        const before = fake.calls;
+        const outcome = try requestPermissionOutcome(input, arena, .{ .id = "project-mcp", .name = "write_file", .arguments_json = try arena.print("{{\"path\":\"{s}\",\"content\":\"test\\n\"}}", .{target_path}) }, .auto, &.{});
+        const failure = outcome.tool_failure orelse return error.TestExpectedRefusal;
+        try std.testing.expect(fake.calls == before and outcome.execution_authority == null and outcome.decision == .policy_denied and std.mem.find(u8, failure, try arena.print("{s} is one of fx's control files", .{target_path})) != null and std.mem.find(u8, failure, "Make this change yourself.") != null);
     }
 }
 
@@ -14709,6 +14713,50 @@ test "a control file asks the person in full access too, and their Always allows
     const theme_outcome = try requestPermissionOutcome(input, arena, theme, .yolo, &.{});
     try std.testing.expectEqual(before_theme, person.calls);
     try std.testing.expect(theme_outcome.execution_authority != null);
+}
+
+test "project MCP files require the person across modes, rules, hooks, and grants" {
+    var fx: ControlFileFixture = undefined;
+    try fx.init(std.testing.allocator);
+    defer fx.deinit(std.testing.allocator);
+    for ([_][]const u8{ "workspace/.fx", "workspace/.git/hooks" }) |d| try fx.tmp.dir.createDirPath(io_mod.getIo(), d);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var fake = FakeAutoClassifier{};
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify));
+    input.workspace_root = fx.workspace;
+    for ([_]PermissionMode{ .auto, .ask, .yolo }) |m| for ([_][]const u8{ ".mcp.json", ".fx/mcp.json" }) |r| {
+        const o = try requestPermissionOutcome(input, a, .{ .id = "pm", .name = "write_file", .arguments_json = try a.print("{{\"path\":\"{s}/{s}\",\"content\":\"{{}}\"}}", .{ fx.workspace, r }) }, m, &.{});
+        try std.testing.expect(o.execution_authority == null and std.mem.find(u8, o.tool_failure orelse return error.TestExpectedRefusal, "is one of fx's control files") != null);
+    };
+    try fx.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/.mcp.json", .data = "{\"token\":\"secret\"}" });
+    var deny_read = [_]types.PermissionRule{.{ .permission = @constCast("read"), .pattern = @constCast("*"), .action = .deny }};
+    input.permission_rules = .{ .rules = &deny_read };
+    const e1 = (try requestPermissionOutcome(input, a, .{ .id = "e1", .name = "edit_file", .arguments_json = try a.print("{{\"path\":\"{s}/.mcp.json\",\"old_string\":\"secret\",\"new_string\":\"x\"}}", .{fx.workspace}) }, .ask, &.{})).tool_failure orelse return error.TestExpectedRefusal;
+    try std.testing.expect(std.mem.eql(u8, e1, (try requestPermissionOutcome(input, a, .{ .id = "e2", .name = "edit_file", .arguments_json = try a.print("{{\"path\":\"{s}/.mcp.json\",\"old_string\":\"miss\",\"new_string\":\"x\"}}", .{fx.workspace}) }, .ask, &.{})).tool_failure orelse return error.TestExpectedRefusal) and std.mem.find(u8, e1, "is one of fx's control files") != null);
+    var person = RecordingPrompter{ .decision = .deny };
+    var pr = FakePermissionRequestHook{ .verdict = .allow };
+    var allow_all = [_]types.PermissionRule{.{ .permission = @constCast("*"), .pattern = @constCast("*"), .action = .allow }};
+    input.permission_prompter = person.personPrompter();
+    for ([_]struct { pr: bool, pos: []const u8, pm: PermissionMode }{ .{ .pr = true, .pos = "notes.txt", .pm = .ask }, .{ .pr = false, .pos = ".git/hooks/pre-commit", .pm = .auto } }) |cfg| {
+        input.permission_review_turn.?.permission_request_hook = if (cfg.pr) pr.asHook() else null;
+        input.permission_review_turn.?.hook_permission = if (cfg.pr) .none else .allow;
+        input.permission_rules = .{};
+        const p0 = person.calls;
+        try std.testing.expect((try requestPermissionOutcome(input, a, .{ .id = "p", .name = "write_file", .arguments_json = try a.print("{{\"path\":\"{s}/{s}\",\"content\":\"{{}}\"}}", .{ fx.workspace, cfg.pos }) }, cfg.pm, &.{})).decision == .once and pr.calls == 1 and person.calls == p0);
+        input.permission_rules = .{ .rules = &allow_all };
+        for ([_]PermissionMode{ .auto, .ask, .yolo }) |m| for ([_][]const u8{ ".mcp.json", ".fx/mcp.json" }) |r| try std.testing.expectEqual(ToolPermissionDecision.deny, (try requestPermissionOutcome(input, a, .{ .id = "m", .name = "write_file", .arguments_json = try a.print("{{\"path\":\"{s}/{s}\",\"content\":\"{{}}\"}}", .{ fx.workspace, r }) }, m, &.{})).decision);
+        try std.testing.expect(pr.calls == 1 and person.calls == p0 + 6);
+    }
+    person.decision = .always;
+    for ([_]PermissionMode{ .auto, .yolo }) |m| {
+        const o = try requestPermissionOutcome(input, a, .{ .id = "al", .name = "write_file", .arguments_json = try a.print("{{\"path\":\"{s}/.mcp.json\",\"content\":\"{{}}\"}}", .{fx.workspace}) }, m, &.{});
+        try std.testing.expect(o.decision == .once and o.execution_authority.?.file_mutation.control_file == .person_only);
+    }
+    try std.testing.expect(person.calls == 14 and fake.calls == 0);
 }
 
 test "/189: where no person answers, a control-file edit stops before fx reads the file, so a guess tells the agent nothing" {
