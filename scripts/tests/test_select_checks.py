@@ -85,6 +85,37 @@ class PlantedPullRequests(unittest.TestCase):
         own = {**OWN, "e2e:new.test.ts": {"tests/e2e/new.test.ts"}}
         self.assertEqual(chosen(["src/core/session/session.zig"], own=own), (False, ["e2e:new.test.ts", "e2e:resume.test.ts"]))
 
+    def test_zig_source_audits_run_for_any_zig_change_even_with_empty_or_partial_coverage(self) -> None:
+        own = {
+            **OWN,
+            "e2e:tui-direct-write-audit.test.ts": {"tests/e2e/tui-direct-write-audit.test.ts"},
+            "e2e:tmux-helpers.test.ts": {"tests/e2e/tmux-helpers.test.ts"},
+        }
+        coverage = {
+            **MAP,
+            "e2e:tui-direct-write-audit.test.ts": set(),
+            "e2e:tmux-helpers.test.ts": {"src/main.zig"},
+        }
+        selection = select_checks.select(["src/core/session/session.zig"], own, coverage, importers_of)
+        self.assertFalse(selection.all)
+        self.assertEqual(
+            sorted(selection.reasons),
+            ["e2e:resume.test.ts", "e2e:tmux-helpers.test.ts", "e2e:tui-direct-write-audit.test.ts"],
+        )
+        for audit in select_checks.ZIG_SOURCE_AUDITS:
+            self.assertIn("it statically audits Zig source files, and src/core/session/session.zig changed", selection.reasons[audit])
+        # Docs-only changes still do not trigger static Zig source audits.
+        self.assertEqual(chosen(["docs/reference.md", "README.md"], coverage=coverage, own=own), (False, []))
+
+    def test_every_zig_source_audit_exists_and_has_a_shard_weight(self) -> None:
+        checks = select_checks.checks_in(select_checks.REPO_ROOT)
+        manifest = json.loads((select_checks.REPO_ROOT / select_checks.WEIGHTS).read_text(encoding="utf-8"))
+        weighted = {entry["file"] for entry in manifest}
+        self.assertTrue(select_checks.ZIG_SOURCE_AUDITS)
+        for audit in select_checks.ZIG_SOURCE_AUDITS:
+            self.assertIn(audit, checks)
+            self.assertIn(audit.removeprefix("e2e:"), weighted)
+
 
 class OutputTests(unittest.TestCase):
     def test_every_check_runs_with_its_reason(self) -> None:
