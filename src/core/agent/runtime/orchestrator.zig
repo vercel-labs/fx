@@ -15738,8 +15738,8 @@ noinline fn advanceFallback(job: *QueuedPrompt, caps: *model_capabilities.Capabi
     debug_trace.eventf("agent", "refusal_fallback", rr.trace_ctx, "attempt={d} from={s} to={s}", .{ rr.attempt(), prev_id, job.model });
     return caps.supports_fast_mode;
 }
-noinline fn noteFallbackAnswered(fin: *TurnFinalizationGuard, fb: *FallbackState, cancel_flag: *const std.atomic.Value(bool)) void {
-    if (!fb.pending_notice or cancel_flag.load(.seq_cst)) return;
+noinline fn noteFallbackAnswered(fin: *TurnFinalizationGuard, fb: *FallbackState) void {
+    if (!fb.pending_notice) return;
     fb.pending_notice = false;
     fin.refusal_fallback = .{ .from = fb.start.?, .to = fb.pos, .active = true };
     var buf: [64]u8 = undefined;
@@ -18800,7 +18800,7 @@ fn processQueuedPromptLoop(
                         resend_now,
                     );
                     if (resend_now) {
-                        if (planned_send.?.fallback_switches > fallback.switches and next_fallback.caps != null) route_fast_mode = selected_fast_mode and advanceFallback(&job, &request_capabilities, &image_route_state, &cut_reply_output_tokens, &fallback, &next_fallback, &request_recovery) else debug_trace.eventf("agent", "content_filter_resend", step_ctx, "attempt={d} model={s}", .{
+                        if (planned_send.?.fallback_switches > fallback.switches and next_fallback.caps != null) route_fast_mode = advanceFallback(&job, &request_capabilities, &image_route_state, &cut_reply_output_tokens, &fallback, &next_fallback, &request_recovery) and selected_fast_mode else debug_trace.eventf("agent", "content_filter_resend", step_ctx, "attempt={d} model={s}", .{
                             request_recovery.attempt(),
                             gateway_model,
                         });
@@ -19610,6 +19610,7 @@ fn processQueuedPromptLoop(
             provider_replay;
 
         if (output_limit_action == .end_turn) {
+            noteFallbackAnswered(finalization, &fallback);
             const calls = cut_reply.?;
             diagnostics.recordOutputLimitStop(.{
                 .model = job.model,
@@ -19805,7 +19806,7 @@ fn processQueuedPromptLoop(
                 return;
             }
 
-            noteFallbackAnswered(finalization, &fallback, config.cancel_flag);
+            noteFallbackAnswered(finalization, &fallback);
             if (stopGateClosed(lifecycle, stop_state, &user_hooks)) {
                 if (!has_content) {
                     try deps.push_text(deps.ctx, .{ .saved_reply = rendered });
@@ -19963,7 +19964,7 @@ fn processQueuedPromptLoop(
         // The step works on its tool calls from here, also ones the model
         // sent whole, with no streamed arguments to publish this phase, so a
         // steer waits for the step's tools (`tests/tla/sdk/DurableSteer.tla`).
-        noteFallbackAnswered(finalization, &fallback, config.cancel_flag);
+        noteFallbackAnswered(finalization, &fallback);
         stream_ctx.saw_blocking_tool_start = true;
         runtime_assistant_stream.publishTurnPhase(&stream_ctx, .running);
 

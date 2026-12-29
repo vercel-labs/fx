@@ -3865,7 +3865,7 @@ fn finalizeTurn(raw_ctx: *anyopaque, finished: types.TurnFinished) !void {
     if (finished.outcome == .failed or finished.outcome == .paused) {
         ctx.failed = true;
     }
-    if (finished.refusal_fallback.active) ctx.refusal_fallback = finished.refusal_fallback;
+    if (finished.outcome == .completed or finished.refusal_fallback.active) ctx.refusal_fallback = finished.refusal_fallback;
     if (finished.outcome == .completed) discard_restarted_json_preview(ctx);
 }
 
@@ -5780,7 +5780,7 @@ fn pushRouteRecoveryStatus(raw_ctx: *anyopaque, status: types.RouteRecoveryStatu
         .content_filter,
         => !ctx.output_mode.capturesJson() and ctx.output_mode != .quiet,
     };
-    if (!notice or recovery_policy.isRefusalFallbackStatus(status.text.slice())) return;
+    if (!notice or (status.kind == .retrying and recovery_policy.isRefusalFallbackStatus(status.text.slice()))) return;
     var label_buf: [types.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
     try pushSystemNotice(raw_ctx, status.label(&label_buf));
 }
