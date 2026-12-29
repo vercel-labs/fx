@@ -129,7 +129,6 @@ PR_CI_ONLY_E2E_TESTS = (
     "tui-decision-prompts.test.ts",
     "tui-deferred-shell-run.test.ts",
     "tui-deferred-shell-run-fuzz.test.ts",
-    "tui-control-dir.test.ts",
     "tui-file-picker.test.ts",
     "tui-host-instances.test.ts",
     "tui-input-line-delete.test.ts",

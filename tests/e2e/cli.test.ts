@@ -786,6 +786,70 @@ With --prompt-permissions, JSON and quiet requests may prompt on stderr only whe
     },
     TIMEOUT,
   );
+
+  const runRejectedLaunch = async (home: string, args: string[], reason: string, flag?: string) => {
+    const tracePath = join(home, "trace.log");
+    rmSync(tracePath, { force: true });
+    const r = await runFx(args, { env: { HOME: home, ...NO_GATEWAY_AUTH, FX_SOUND: "0", FX_TRACE_LOG: tracePath }, timeoutMs: TIMEOUT });
+    const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+    const ctx = `args=${JSON.stringify(args)} trace=${tracePath} log=${JSON.stringify(trace)} stderr=${JSON.stringify(r.stderr)}`;
+    expect([r.code, r.stdout], ctx).toEqual([2, ""]);
+    if (flag) {
+      expect(r.stderr.startsWith(`fx: unknown flag ${flag}\nusage: fx `) && r.stderr.endsWith(" <command>\n"), ctx).toBe(true);
+      expect(r.stderr, ctx).not.toMatch(/--control-dir <path>|--control-key-fd <n>|[\x00-\x09\x0b-\x1f\x7f]/);
+    }
+    const lines = trace.trimEnd().split("\n").filter(Boolean);
+    expect(lines, ctx).toHaveLength(1);
+    expect(lines[0], ctx).toMatch(new RegExp(`^\\d+ \\[cli\\] event=launch_parse v=1 outcome=rejected reason=${reason}$`));
+    expect(trace, ctx).not.toMatch(/\[control\]|SECRET_VAL_42/);
+  };
+
+  test("fx rejects removed control flags as unknown input", async () => {
+    const home = createIsolatedTestHome(), ctrl = join(home, "missing-control"), d = "--control-dir", k = "--control-key-fd", x = "/Users/example/x";
+    try {
+      const cases: [string[], string, string?][] = [
+        [[d], "unknown_flag", d], [[d, x], "unknown_flag", d], [["--control-dir=SECRET_VAL_42"], "unknown_flag", d], [[k], "unknown_flag", k],
+        [[k, "3"], "unknown_flag", k], [["--control-key-fd=3"], "unknown_flag", k], [[k, "3", d, x], "unknown_flag", k], [[d, x, k, "3"], "unknown_flag", d],
+        [[d, x, k, "1"], "unknown_flag", d], [[d, x, k, "3", "status"], "unknown_flag", d], [[d, x, k, "3", "--help"], "unknown_flag", d],
+        [[d, x, k, "3", "--bogus"], "unknown_flag", d], [["fix it", d, x], "unknown_flag", d], [["-c", d, x], "unknown_flag", d],
+        [[d, ctrl], "unknown_flag", d], [["--instances", "0"], "invalid_option"], [["--resume-last"], "removed"],
+      ];
+      for (const [args, reason, flag] of cases) await runRejectedLaunch(home, args, reason, flag);
+      expect(existsSync(ctrl)).toBe(false);
+      for (const args of [["--help"], ["completion", "bash"], ["completion", "zsh"], ["completion", "fish"]]) {
+        const r = await runFx(args, { env: { HOME: home, ...NO_GATEWAY_AUTH, FX_SOUND: "0" }, timeoutMs: TIMEOUT });
+        expect([r.code, r.stderr], args.join(" ")).toEqual([0, ""]);
+        expect(r.stdout).not.toMatch(/--control-dir|--control-key-fd/);
+      }
+    } finally { cleanupIsolatedTestHome(home); }
+  }, TIMEOUT);
+
+  // POSIX execve cannot carry NUL bytes and runFx closes fds >= 3; raw bytes are covered inside.
+  test("fx rejects removed control flags across fixed-seed argv fuzz", async () => {
+    const home = createIsolatedTestHome();
+    let s = 0x5c3a91e7 >>> 0;
+    const next = (n: number) => { s ^= s << 13; s ^= s >>> 17; s ^= s << 5; return (s >>> 0) % n; };
+    const groups = [["--ask"], ["--auto"], ["--fast"], ["--no-fast"], ["--no-additional-dirs"], ["--model", "x"], ["--effort", "low"], ["--profile", "dev"], ["--instances", "2"], ["--add-dir", "/Users/example/extra"]];
+    const vals = ["/Users/example/x", "3", "1", "SECRET_VAL_42", "\x1b[31m\x07\r\n"];
+    const prompts = ["fix it", "wat", "explain code"];
+    try {
+      for (let i = 0; i < 20; i += 1) {
+        const args: string[] = [];
+        for (let g = next(3); g > 0; g -= 1) args.push(...groups[next(groups.length)]!);
+        const res = next(3);
+        if (res === 1) args.push("-c"); else if (res === 2) args.push("-r", "last");
+        if (next(2) === 1) args.push(prompts[next(prompts.length)]!);
+        let expected = "";
+        for (let j = 0, cnt = 1 + next(2); j < cnt; j += 1) {
+          const flag = next(2) === 0 ? "--control-dir" : "--control-key-fd", form = next(4);
+          if (j === 0) expected = flag;
+          args.push(...(form === 0 ? [flag] : form === 1 ? [flag, vals[next(vals.length)]!] : [`${flag}=${form === 2 ? vals[next(vals.length)]! : ""}`]));
+        }
+        if (next(2) === 1) args.push(next(2) === 0 ? "--auto" : "status");
+        await runRejectedLaunch(home, args, "unknown_flag", expected);
+      }
+    } finally { cleanupIsolatedTestHome(home); }
+  }, TIMEOUT);
 });
 
 describe("cli: launch flags", () => {

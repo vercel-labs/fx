@@ -442,47 +442,6 @@ fn namesHooksTrustFile(alloc: std.mem.Allocator, target: []const u8) !bool {
     return name_fold.eql(target, resolved_file);
 }
 
-/// The control dir's root (`--control-dir`), absolute, or empty when it is
-/// off. No file tool writes under it: a command there acts for the person
-/// (RULES.md S2). The control runtime sets it once at startup, before any
-/// tool runs, and nothing changes it after.
-var control_root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-var control_root_len: usize = 0;
-
-pub fn protectControlRoot(absolute_root: []const u8) error{NameTooLong}!void {
-    if (absolute_root.len > control_root_buf.len) return error.NameTooLong;
-    @memcpy(control_root_buf[0..absolute_root.len], absolute_root);
-    control_root_len = absolute_root.len;
-}
-
-/// Where a file tool's target is against the control root.
-const ControlRootPlace = enum {
-    outside,
-    inside,
-    /// fx cannot resolve the root, such as behind a folder it may not search: a link on its path could lead anywhere,
-    /// so any target could be inside it.
-    unchecked,
-};
-
-/// Where `target`, a canonical path from the resolver, is against the control root. The root resolves the way a
-/// target does, so a symlinked parent cannot hide it, and names compare without case, as `namesHooksTrustFile` does.
-/// A root fx cannot resolve is `unchecked`, so no file tool writes until it can (`RULES.md` S1).
-fn controlRootPlace(alloc: std.mem.Allocator, target: []const u8) !ControlRootPlace {
-    if (control_root_len == 0) return .outside;
-    const root = control_root_buf[0..control_root_len];
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const resolved = control_file_targets.resolveStored(arena_state.allocator(), root) catch |err| resolved: {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        // No folder can be there, so the controller reads nothing there either; the root as written still counts.
-        if (pathing.nothingCanBeThere(err)) break :resolved root;
-        return .unchecked;
-    };
-    const trimmed = std.mem.trimEnd(u8, resolved, "/");
-    if (name_fold.eql(target, trimmed) or name_fold.isInside(trimmed, target)) return .inside;
-    return .outside;
-}
-
 /// The kind of control file that needs more from the person, of two spellings of one target.
 fn stricterControlFile(a: file_mutation_contract.ControlFile, b: file_mutation_contract.ControlFile) file_mutation_contract.ControlFile {
     const rank = struct {
@@ -538,12 +497,6 @@ pub fn prepareFileMutationTargets(
         (if (stored) |path| try namesHooksTrustFile(alloc, path) else false))
     {
         return .{ .target_resolution_failure = .hooks_trust_file };
-    }
-    const root_place = try controlRootPlace(alloc, bounded.canonical_target_path);
-    const stored_root_place: ControlRootPlace = if (stored) |path| try controlRootPlace(alloc, path) else .outside;
-    if (root_place == .inside or stored_root_place == .inside) return .{ .target_resolution_failure = .control_dir };
-    if (root_place == .unchecked or stored_root_place == .unchecked) {
-        return .{ .target_resolution_failure = .control_dir_unchecked };
     }
     // Checked here for the same reason: a control file asks the person in every mode (`tool_admission.zig`). The path
     // as the agent wrote it counts too, before its symlinks resolve, since it resolved once already above.
@@ -1447,78 +1400,6 @@ test "a dangling hooks trust file whose target passes a symlinked folder before 
     }
 }
 
-test "while fx cannot resolve the control dir, no file tool writes, and once it can, a file beside it is written" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const io = io_mod.getIo();
-    // The control dir is reached through `locked/link`; with `locked` unsearchable, fx cannot tell where it is.
-    try tmp.dir.createDirPath(io, "workspace/real/ctrl");
-    try tmp.dir.createDirPath(io, "locked");
-    const top = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(top);
-    const real = try std.Io.Dir.path.join(alloc, &.{ top, "workspace/real" });
-    defer alloc.free(real);
-    try tmp.dir.symLink(io, real, "locked/link", .{ .is_directory = true });
-    const root = try std.Io.Dir.path.join(alloc, &.{ top, "locked/link/ctrl" });
-    defer alloc.free(root);
-    const workspace = try std.Io.Dir.path.join(alloc, &.{ top, "workspace" });
-    defer alloc.free(workspace);
-    try protectControlRoot(root);
-    defer control_root_len = 0;
-
-    const testing_permissions = @import("testing_permissions");
-    try testing_permissions.skipIfReadPermissionsBypassed();
-    try tmp.dir.setFilePermissions(io, "locked", .fromMode(0o000), .{});
-    var locked = true;
-    // A folder left locked fails only the temporary folder's cleanup, which reports it.
-    defer if (locked) tmp.dir.setFilePermissions(io, "locked", .fromMode(0o700), .{}) catch {};
-    for ([_][]const u8{ "notes.txt", "real/ctrl/sess-1/inbox/cmd-1.json" }) |path| {
-        switch (try prepareFileMutationTargets(alloc, workspace, testWriteMutationInput(path))) {
-            .target_resolution_failure => |failure| std.testing.expectEqual(
-                file_mutation_contract.FileTargetResolutionFailure.control_dir_unchecked,
-                failure,
-            ) catch |err| {
-                std.debug.print("path {s}\n", .{path});
-                return err;
-            },
-            .prepared => |value| {
-                var prepared = value;
-                prepared.deinit(alloc);
-                std.debug.print("path {s}\n", .{path});
-                return error.TestExpectedRefusal;
-            },
-        }
-    }
-
-    try tmp.dir.setFilePermissions(io, "locked", .fromMode(0o700), .{});
-    locked = false;
-    var beside = switch (try prepareFileMutationTargets(alloc, workspace, testWriteMutationInput("notes.txt"))) {
-        .target_resolution_failure => return error.TestUnexpectedResult,
-        .prepared => |value| value,
-    };
-    defer beside.deinit(alloc);
-}
-
-test "a control dir below a plain file can hold nothing, so it stops no write" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "plain", .data = "x" });
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(workspace);
-    const root = try std.Io.Dir.path.join(alloc, &.{ workspace, "plain/ctrl" });
-    defer alloc.free(root);
-    try protectControlRoot(root);
-    defer control_root_len = 0;
-
-    var prepared = switch (try prepareFileMutationTargets(alloc, workspace, testWriteMutationInput("notes.txt"))) {
-        .target_resolution_failure => return error.TestUnexpectedResult,
-        .prepared => |value| value,
-    };
-    defer prepared.deinit(alloc);
-}
-
 test "fx's control files are marked as file-mutation targets, missing or not, and a plain file is not" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1595,16 +1476,11 @@ test "a control file named through another spelling of its folder is still a con
     try env.put("HOME", home);
     io_mod.setEnvironMap(&env);
     defer io_mod.resetEnvironForTest();
-    const control_root = try std.Io.Dir.path.join(alloc, &.{ top, "ctl" });
-    defer alloc.free(control_root);
-    try protectControlRoot(control_root);
-    defer control_root_len = 0;
 
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const Refused = file_mutation_contract.FileTargetResolutionFailure;
     for ([_]struct { rest: []const u8, refused: Refused }{
         .{ .rest = "/home/.fx/hooks-trust.json", .refused = .hooks_trust_file },
-        .{ .rest = "/ctl/notes.txt", .refused = .control_dir },
     }) |case| {
         const path = try std.mem.print(&path_buf, "{s}{s}", .{ alias, case.rest });
         switch (try prepareFileMutationTargets(alloc, workspace, testWriteMutationInput(path))) {
@@ -1802,73 +1678,6 @@ test "a control file under a folder named in another Unicode form is still a con
     };
     defer prepared.deinit(alloc);
     try std.testing.expectEqual(file_mutation_contract.ControlFile.person_only, prepared.control_file);
-}
-
-test "no file tool writes inside the control dir, and a file beside it is written" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(workspace);
-    try tmp.dir.createDirPath(io_mod.getIo(), "ctrl/sess-1/inbox");
-    const root = try std.Io.Dir.path.join(alloc, &.{ workspace, "ctrl" });
-    defer alloc.free(root);
-    try protectControlRoot(root);
-    defer control_root_len = 0;
-
-    for ([_][]const u8{ "ctrl/sess-1/inbox/cmd-1.json", "ctrl/sess-1/wait.json", "ctrl/new-session/inbox/cmd-2.json" }) |path| {
-        switch (try prepareFileMutationTargets(alloc, workspace, testWriteMutationInput(path))) {
-            .target_resolution_failure => |failure| try std.testing.expectEqual(
-                file_mutation_contract.FileTargetResolutionFailure.control_dir,
-                failure,
-            ),
-            .prepared => |value| {
-                var prepared = value;
-                prepared.deinit(alloc);
-                return error.TestExpectedRefusal;
-            },
-        }
-    }
-    // A name that only starts like the root is not inside it.
-    var beside = switch (try prepareFileMutationTargets(alloc, workspace, testWriteMutationInput("ctrl-notes.txt"))) {
-        .target_resolution_failure => return error.TestUnexpectedResult,
-        .prepared => |value| value,
-    };
-    defer beside.deinit(alloc);
-}
-
-test "no file tool writes inside the control dir named with letters a file system reads as its ASCII name" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(workspace);
-    try tmp.dir.createDirPath(io_mod.getIo(), "tasks");
-    const root = try std.Io.Dir.path.join(alloc, &.{ workspace, "tasks" });
-    defer alloc.free(root);
-    try protectControlRoot(root);
-    defer control_root_len = 0;
-
-    for ([_][]const u8{ "ta\u{17F}ks/inbox/cmd-1.json", "ta\u{17F}\u{212A}s/wait.json", "task\u{17F}/wait.json" }) |path| {
-        switch (try prepareFileMutationTargets(alloc, workspace, testWriteMutationInput(path))) {
-            .target_resolution_failure => |failure| try std.testing.expectEqual(
-                file_mutation_contract.FileTargetResolutionFailure.control_dir,
-                failure,
-            ),
-            .prepared => |value| {
-                var prepared = value;
-                prepared.deinit(alloc);
-                std.debug.print("path {s}\n", .{path});
-                return error.TestExpectedRefusal;
-            },
-        }
-    }
-    // A name that only starts like the root, after folding, is not inside it.
-    var beside = switch (try prepareFileMutationTargets(alloc, workspace, testWriteMutationInput("ta\u{17F}ks-notes.txt"))) {
-        .target_resolution_failure => return error.TestUnexpectedResult,
-        .prepared => |value| value,
-    };
-    defer beside.deinit(alloc);
 }
 
 fn checkHooksTrustFileRefusedAllocationFailures(alloc: std.mem.Allocator, workspace: []const u8) !void {

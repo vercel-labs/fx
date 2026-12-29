@@ -74,7 +74,6 @@ test {
     _ = @import("core/compactor/ledger.zig");
     _ = @import("core/app/host_record.zig");
     _ = @import("core/intercom/contact.zig");
-    _ = @import("core/app/app_control_runtime.zig");
     _ = @import("core/config/tool_placement.zig");
     _ = @import("core/gateway/token_pass_memory.zig");
     _ = @import("core/auth/chatgpt_oauth.zig");

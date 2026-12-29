@@ -3168,9 +3168,7 @@ not drop the cached prompt):
   - **When:** a continued turn asks each such call of its newest step
     before its first model request, on every host that continues a stopped
     turn: the terminal's resume (`fx -c`, `fx -r`, the picker, after a
-    kill, a crash, or a closed window) and ACP's `continueRecovery`. A
-    control dir answer that waits for the call (the Mac app) answers it
-    first, and then nothing is asked.
+    kill, a crash, or a closed window) and ACP's `continueRecovery`.
   - **What:** the same call, under the id and arguments the model gave it,
     goes through the host's own question path, so it gets the answer a live
     call gets: the terminal's box with the same questions and options in
@@ -3184,10 +3182,8 @@ not drop the cached prompt):
     resume asks again.
   - **Count:** before each question shows again, the continuation writes
     the turn as it stands, so its count of abrupt deaths reaches the log
-    first, and with it every answer the step already holds: a control dir
-    answer to another question of the step, which is acked and deleted once
-    the turn is queued, and the answer to a question of the step that
-    showed again before this one. A question that kills fx each time it shows still
+    first, and with it every answer the step already holds, including the
+    answer to a question of the step that showed again before this one. A question that kills fx each time it shows still
     meets the crash-loop guard (`tests/tla/recovery/Resume.tla` `Rerun`),
     and a turn at the guard asks nothing. The continuation writes the whole
     turn (the copy format), since its answer replaces the one the stopped
@@ -3196,8 +3192,7 @@ not drop the cached prompt):
   - **Same call:** a question that `toolbox` ran is asked as the question
     itself, as the live loop runs it, and its answer comes back under the
     `toolbox` call. The answer gets a live answer's size limit and stored
-    body (`max_tool_result_bytes`), and so does a control dir answer that
-    waited for the call.
+    body (`max_tool_result_bytes`).
   - **Cancel:** Esc on the question cancels the turn, as it does live: the
     turn ends cancelled, and the next launch does not resume it. A turn
     cancelled before its question shows asks nothing and writes nothing.

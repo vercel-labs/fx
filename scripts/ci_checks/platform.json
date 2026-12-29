@@ -11,7 +11,6 @@
         "src/core/agent/runtime/closer.zig",
         "src/core/agent/runtime/tests/deferred_shell_run_test.zig",
         "src/core/app/app_commands.zig",
-        "src/core/app/app_control_runtime.zig",
         "src/core/app/app_entry_runtime.zig",
         "src/core/app/app_lifecycle.zig",
         "src/core/app/composer_clipboard.zig",
@@ -307,7 +306,6 @@
         "src/core/agent/runtime/vision_contracts.zig",
         "src/core/agent/worker_runtime.zig",
         "src/core/app/app_agents_runtime.zig",
-        "src/core/app/app_control_runtime.zig",
         "src/core/app/copy_targets.zig",
         "src/core/app/host_record.zig",
         "src/core/app/trace_report.zig",
@@ -954,19 +952,6 @@
         "zig-test": "continued_crashes"
       },
       "why": "Fuzz target continued_crashes covering src/core/session/session_adapter.zig."
-    },
-    "fuzz:control_dir_command": {
-      "covers": [
-        "src/core/app/app_control_runtime.zig"
-      ],
-      "own": [
-        "tests/fuzz/corpus/control_dir_command/"
-      ],
-      "jobs": [],
-      "measure": {
-        "zig-test": "control_dir_command"
-      },
-      "why": "Fuzz target control_dir_command covering src/core/app/app_control_runtime.zig."
     },
     "fuzz:control_file_fx_folder": {
       "covers": [

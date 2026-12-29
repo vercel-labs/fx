@@ -30586,28 +30586,6 @@ test "a shown command approval answers a digit shortcut at once" {
     try std.testing.expectEqual(types.ToolPermissionDecision.always, app.agent().worker.submitted_permission.?);
 }
 
-test "a control answer grants a command approval no frame showed, and a file approval waits for its frame" {
-    const alloc = std.testing.allocator;
-    const Approvals = input_approval_runtime.ApprovalRuntime(RoutingFakeApp);
-    {
-        var app = try RoutingFakeApp.init(alloc);
-        defer app.deinit();
-        try installRoutingCommandApproval(&app);
-        // The control channel's signed wait proved what its controller saw.
-        try std.testing.expectEqual(Approvals.ExternalOutcome.applied, try Approvals.submitExternalDecision(&app, app.agent(), .once));
-        try std.testing.expectEqual(types.ToolPermissionDecision.once, app.agent().worker.submitted_permission.?);
-    }
-    {
-        var app = try RoutingFakeApp.init(alloc);
-        defer app.deinit();
-        try installReadyRoutingFileApproval(&app);
-        app.approval_screen.invalidateScreenCommit();
-        try std.testing.expectEqual(Approvals.ExternalOutcome.not_shown, try Approvals.submitExternalDecision(&app, app.agent(), .once));
-        try std.testing.expect(app.agent().worker.submitted_permission == null);
-        try std.testing.expect(app.agent().approval_prompt.isActive());
-    }
-}
-
 /// What the composer and the approval hold after a landing outside the byte
 /// stream that came while a bracketed paste's start marker was half read.
 fn expectHalfMarkerPasteAnswersNothing(app: *RoutingFakeApp) !void {

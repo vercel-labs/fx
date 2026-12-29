@@ -1093,6 +1093,17 @@ fn rotateIfTooLargeFile(zio: std.Io, file: std.Io.File, max_bytes: u64) void {
     file.setLength(zio, 0) catch {};
 }
 
+pub fn isEnabled() bool {
+    if (comptime !trace_compiled_in) return false;
+    return enabled_atomic.load(.acquire);
+}
+
+pub fn hasEnvSink() bool {
+    if (comptime !trace_compiled_in) return false;
+    if (loadOptionalEnv("FX_TRACE_LOG")) |raw| return std.mem.trim(u8, raw, " \t\r\n").len > 0;
+    return isTruthy(loadOptionalEnv("FX_TRACE")) or isTruthy(loadOptionalEnv("FX_TRACE_STDERR"));
+}
+
 pub fn isScopeEnabled(scope: []const u8) bool {
     if (comptime !trace_compiled_in) return false;
     if (!enabled_atomic.load(.acquire)) return false;
@@ -1528,6 +1539,25 @@ test "configureFromEnv leaves tracing disabled without env" {
     try std.testing.expect(io_mod.getenv("FX_TRACE_STDERR") == null);
     configureFromEnv(std.testing.allocator, "/tmp/workspace");
     try std.testing.expect(!isScopeEnabled("test"));
+}
+
+test "hasEnvSink matches env trace sink precedence" {
+    const cases = [_]struct { pairs: []const [2][]const u8, want: bool }{
+        .{ .pairs = &.{}, .want = false },
+        .{ .pairs = &.{ .{ "FX_TRACE_LOG", "   " }, .{ "FX_TRACE", "1" } }, .want = false },
+        .{ .pairs = &.{.{ "FX_TRACE_LOG", "/Users/example/t.log" }}, .want = true },
+        .{ .pairs = &.{.{ "FX_TRACE", "1" }}, .want = true },
+        .{ .pairs = &.{.{ "FX_TRACE_STDERR", "on" }}, .want = true },
+        .{ .pairs = &.{.{ "FX_TRACE_SCOPES", "cli" }}, .want = false },
+    };
+    for (cases) |case| {
+        var env = std.process.Environ.Map.init(std.testing.allocator);
+        defer env.deinit();
+        for (case.pairs) |pair| try env.put(pair[0], pair[1]);
+        io_mod.setEnvironMap(&env);
+        defer io_mod.resetEnvironForTest();
+        try std.testing.expectEqual(case.want, hasEnvSink());
+    }
 }
 
 fn mkfifoForTest(alloc: Allocator, path: []const u8) !void {

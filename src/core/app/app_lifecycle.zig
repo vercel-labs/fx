@@ -283,7 +283,6 @@ fn installAbnormalExitHandlersWithProgress(
 pub const DeadlineRestart = struct {
     argv: [:null]const ?[*:0]const u8,
     envp: [:null]const ?[*:0]const u8,
-    keep_fd: ?i32,
     replace: *const fn (*const DeadlineRestart) void,
 };
 
@@ -4688,7 +4687,7 @@ const CutFinishForTest = struct {
         replaced.store(true, .seq_cst);
     }
 
-    const restart: RestartPlan = .{ .ready = .{ .argv = &.{}, .envp = &.{}, .keep_fd = null, .replace = replace } };
+    const restart: RestartPlan = .{ .ready = .{ .argv = &.{}, .envp = &.{}, .replace = replace } };
 
     fn finish(sig: std.posix.SIG) callconv(.c) void {
         signal.store(@intCast(@backingInt(sig)), .seq_cst);

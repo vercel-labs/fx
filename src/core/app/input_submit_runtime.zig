@@ -1581,22 +1581,6 @@ pub fn SubmitRuntime(comptime App: type) type {
             return lookupSlashCommand(app.slashRegistry(), text);
         }
 
-        const ExternalPromptResult = enum {
-            applied,
-            busy,
-            rejected,
-        };
-
-        /// Enqueues `text` on `agent` from an external control channel without
-        /// modifying the interactive composer draft.
-        pub fn submitExternalPrompt(app: *App, agent: *AppAgent, text: []const u8) !ExternalPromptResult {
-            return switch (try enqueuePromptForSubmit(app, agent, text, &.{})) {
-                .pending, .held, .enqueued => .applied,
-                .held_list_full => .busy,
-                .rejected => .rejected,
-            };
-        }
-
         /// Sends `text` as the user's next prompt, the way Enter sends plain
         /// composer text: a turn that is already running queues it, and a
         /// prompt that waits to start holds it behind. The

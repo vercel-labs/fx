@@ -56,7 +56,6 @@
   { "file": "tui-decision-prompts.test.ts", "weight": 205 },
   { "file": "tui-deferred-shell-run-fuzz.test.ts", "weight": 60 },
   { "file": "tui-deferred-shell-run.test.ts", "weight": 90 },
-  { "file": "tui-control-dir.test.ts", "weight": 52 },
   { "file": "tui-direct-write-audit.test.ts", "weight": 6 },
   { "file": "tui-effort-menu.test.ts", "weight": 193 },
   { "file": "tui-custom-connection-errors.test.ts", "weight": 16 },

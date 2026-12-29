@@ -1729,9 +1729,8 @@ fn askStoppedQuestionsAgain(
     };
     for (step.tool_calls) |call| {
         const question = (try stoppedBuiltinQuestion(arena, deps.tool_registry, call, step.tool_results)) orelse continue;
-        // The turn as it stands, with every answer it holds, such as one the
-        // control dir gave before the turn was queued or one to a question
-        // before this one, so none is lost when fx stops while this one shows.
+        // The turn as it stands, with every answer it holds, such as one to a
+        // question before this one, so none is lost when fx stops while this one shows.
         try persistTurnSoFar(deps, finalization, job, within_turn_suffix.items);
         debug_trace.logf("agent", "event=stopped_question_asked call={s}", .{call.id});
         const execution = deps.executeToolCall(.{

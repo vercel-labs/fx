@@ -491,10 +491,6 @@ pub const FileTargetResolutionFailure = enum {
     filesystem_unavailable,
     /// The hooks trust file: it changes only through `fx hook trust`, so no file tool writes it.
     hooks_trust_file,
-    /// Inside the control dir (`--control-dir`): a command there acts for the person, so no file tool writes it.
-    control_dir,
-    /// fx cannot resolve the control dir, such as behind a folder it may not search, so any target could be inside it.
-    control_dir_unchecked,
 };
 
 pub const Kind = enum {
