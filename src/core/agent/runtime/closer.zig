@@ -516,7 +516,7 @@ pub fn start(finish: Finish) bool {
     // Close-on-exec, so the commands and servers fx starts do not inherit it.
     const wake = std.Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch return false;
     const thread = std.Thread.spawn(.{}, closerMain, .{ wake[0], finish }) catch |err| {
-        debug_trace.logf("app", "closer unavailable err={s}", .{@errorName(err)});
+        debug_trace.logf("app", "closer unavailable err={t}", .{err});
         _ = std.c.close(wake[0]);
         _ = std.c.close(wake[1]);
         return false;

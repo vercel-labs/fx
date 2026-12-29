@@ -67,7 +67,7 @@ pub fn resetFxHomeForTest() void {
 /// The folder that holds `$FX_HOME`, or null when it isn't set. fx uses it
 /// as the home folder when `HOME` is unset, since profile paths then come
 /// from `FX_HOME` alone.
-pub fn fxHomeParent() ?[]const u8 {
+pub noinline fn fxHomeParent() ?[]const u8 {
     const root = fx_home orelse return null;
     return std.Io.Dir.path.dirname(root) orelse "/";
 }

@@ -184,6 +184,21 @@ pub const State = struct {
     /// that session.
     restore_on_pick: bool = false,
 
+    /// Initializes every field to its declared default in place without
+    /// materializing a full `State` aggregate or copying `agents_menu` or the
+    /// undefined scratch buffers.
+    pub fn initInto(self: *State) void {
+        const state_info = @typeInfo(State).@"struct";
+        inline for (state_info.field_names, state_info.field_types, state_info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "agents_menu") or
+                std.mem.eql(u8, field_name, "label_buf") or
+                std.mem.eql(u8, field_name, "subagent_wait_buf") or
+                std.mem.eql(u8, field_name, "group_id")) continue;
+            @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
+        }
+        self.agents_menu.initInto();
+    }
+
     pub fn deinit(self: *State, alloc: Allocator) void {
         self.seed.deinit(alloc);
         if (self.exit_handoff) |*handoff| handoff.deinit(alloc);
@@ -434,7 +449,7 @@ pub fn Runtime(comptime App: type) type {
         /// failed; the next pass of the main loop tries again.
         fn dropRecordUpdate(app: *App, err: anyerror) void {
             app.instances.clearWritten(app.alloc);
-            debug_trace.logf("host", "host_record_update_dropped err={s}", .{@errorName(err)});
+            debug_trace.logf("host", "host_record_update_dropped err={t}", .{err});
         }
 
         /// The profile instance `agent` runs in: `main` unless one was applied.
@@ -464,12 +479,12 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             const dir = profile_paths.hostsDir(app.alloc, home) catch |err| {
-                debug_trace.logf("host", "host_record_skipped reason=hosts_dir err={s}", .{@errorName(err)});
+                debug_trace.logf("host", "host_record_skipped reason=hosts_dir err={t}", .{err});
                 return;
             };
             defer app.alloc.free(dir);
             body(app, dir) catch |err| {
-                debug_trace.logf("host", "host_record_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("host", "host_record_failed err={t}", .{err});
             };
         }
 
@@ -523,21 +538,21 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             const dir = profile_paths.hostsDir(app.alloc, home) catch |err| {
-                debug_trace.logf("host", "host_restore_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("host", "host_restore_failed err={t}", .{err});
                 return;
             };
             defer app.alloc.free(dir);
             var loaded = host_record.loadAll(app.alloc, dir) catch |err| {
-                debug_trace.logf("host", "host_restore_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("host", "host_restore_failed err={t}", .{err});
                 return;
             };
             defer loaded.deinit();
             const chosen = host_record.chooseRestore(app.alloc, loaded.records, resumed) catch |err| {
-                debug_trace.logf("host", "host_restore_failed session={s} err={s}", .{ resumed, @errorName(err) });
+                debug_trace.logf("host", "host_restore_failed session={s} err={t}", .{ resumed, err });
                 return;
             };
             _ = host_record.pruneOldest(app.alloc, dir, loaded.records, if (chosen) |value| value.group_id else null) catch |err| {
-                debug_trace.logf("host", "host_record_prune_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("host", "host_record_prune_failed err={t}", .{err});
             };
             var restore = chosen orelse return;
             defer restore.deinit(app.alloc);
@@ -553,7 +568,7 @@ pub fn Runtime(comptime App: type) type {
             if (restore.profile) |name| if (app.instances.seed.profile_name == null) restoreFirstProfile(app, name);
             for (restore.others) |member| {
                 _ = launchResumed(app, member.id, member.profile) catch |err| {
-                    debug_trace.logf("host", "host_restore_skipped session={s} err={s}", .{ member.id, @errorName(err) });
+                    debug_trace.logf("host", "host_restore_skipped session={s} err={t}", .{ member.id, err });
                     if (err == error.SessionNotFound) continue;
                     var prefix_buf: [192]u8 = undefined;
                     const prefix = std.mem.print(&prefix_buf, "Couldn't bring back session {s} with this one", .{member.id}) catch "Couldn't bring back a session with this one";
@@ -571,7 +586,7 @@ pub fn Runtime(comptime App: type) type {
             // even the launch profile's.
             const starter: Starter = if (profile_name == null) .startup else .later_launch;
             const child = launch(app, profile_name, starter) catch |err| {
-                debug_trace.logf("host", "instance launch failed profile={s} err={s}", .{ profile_name orelse "default", @errorName(err) });
+                debug_trace.logf("host", "instance launch failed profile={s} err={t}", .{ profile_name orelse "default", err });
                 writeFailure(app, .@"error", "Couldn't start another fx instance", profile_name, err);
                 return;
             };
@@ -589,7 +604,7 @@ pub fn Runtime(comptime App: type) type {
             }
             while (app.instances.launched < app.instances.startup_count) {
                 _ = launch(app, null, .startup) catch |err| {
-                    debug_trace.logf("host", "startup instance launch failed index={d} err={s}", .{ app.instances.launched, @errorName(err) });
+                    debug_trace.logf("host", "startup instance launch failed index={d} err={t}", .{ app.instances.launched, err });
                     var prefix_buf: [128]u8 = undefined;
                     const prefix = std.mem.print(&prefix_buf, "Started {d} of {d} fx instances", .{
                         AgentsRuntime.openInstanceCount(app),
@@ -633,7 +648,7 @@ pub fn Runtime(comptime App: type) type {
                 app.alloc.print("{s}: {s}.", .{ prefix, failureText(err) }) catch return;
             defer app.alloc.free(body);
             app.writeDomainNotice(.{ .topic = "instances", .tone = tone, .body = body }, true) catch |write_err| {
-                debug_trace.logf("host", "instance_notice_dropped err={s}", .{@errorName(write_err)});
+                debug_trace.logf("host", "instance_notice_dropped err={t}", .{write_err});
             };
         }
 
@@ -643,7 +658,7 @@ pub fn Runtime(comptime App: type) type {
         fn restoreFirstProfile(app: *App, name: []const u8) void {
             if (std.mem.eql(u8, name, profileName(&app.main_agent))) return;
             app.applyFirstInstanceProfile(name) catch |err| {
-                debug_trace.logf("host", "host_restore_profile_failed name={s} err={s}", .{ name, @errorName(err) });
+                debug_trace.logf("host", "host_restore_profile_failed name={s} err={t}", .{ name, err });
                 const reason = app_profile_runtime.failureReason(app.alloc, name) catch null;
                 defer if (reason) |text| app.alloc.free(text);
                 const body = if (reason) |text|
