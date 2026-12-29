@@ -392,6 +392,7 @@ pub const TurnContext = struct {
     failure_diagnostic: ?types.ModelFailureDiagnostic = null,
     /// True when this turn completed after at least one automatic retry.
     recovered_from_retry: bool = false,
+    refusal_fallback: bool = false,
     committed: bool = false,
     /// Where the child's workspace captures go while
     /// `experimental.workspace_capture` is on; null when it is off. A hosted

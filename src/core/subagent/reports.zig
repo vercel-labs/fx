@@ -4,6 +4,7 @@
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const child_state = @import("child_state.zig");
+const recovery_rules = @import("../recovery/recovery.zig");
 const session_adapter = @import("../session/session_adapter.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
 const types = @import("../shared/types.zig");
@@ -273,6 +274,7 @@ pub fn message(alloc: Allocator, report: Report, max_output_bytes: usize) error{
         // the parent sent would, so only the user's turns are named.
         .started_by = if (report.end.started_by == .user) @as(?[]const u8, "user") else null,
         .cause = if (report.end.cause) |cause| @as(?[]const u8, @tagName(cause)) else null,
+        .model_fallback = if (report.end.refusal_fallback) @as(?[]const u8, recovery_rules.refusal_fallback_notice) else null,
         // A parent tends to start a new subagent for each task and leave
         // the finished ones idle; this keeps the one it has in view, and
         // asks for its judgment on it.

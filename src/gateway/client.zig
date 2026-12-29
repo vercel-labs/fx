@@ -6141,6 +6141,7 @@ const FailureDetail = struct {
     /// Owned, at most `provider_failure_detail_max_bytes`.
     text: ?[]u8 = null,
     from_refusal_explanation: bool = false,
+    refusal_fallback: types.RefusalFallback = .allow,
     /// The key the request sent. The detail masks it before the trim and the
     /// cut, so a cut that splits it shows none of its bytes (RULES.md S3).
     key: ?[]const u8 = null,
@@ -6156,7 +6157,7 @@ fn replaceProviderFailureDetail(alloc: std.mem.Allocator, current: *FailureDetai
     var cut_buf: [provider_failure_detail_max_bytes]u8 = undefined;
     defer std.crypto.secureZero(u8, &cut_buf);
     const owned = try alloc.dupe(u8, text_utils.cutOutsideLinks(&cut_buf, trimmed));
-    if (current.text) |old| alloc.free(old);
+    if (current.text) |old| secret.zeroAndFree(alloc, old);
     current.text = owned;
 }
 
@@ -6803,10 +6804,12 @@ fn parseSseFinishEvent(
     if (finish_reason == .provider_error) {
         try captureProviderFailureDetail(alloc, provider_failure_detail, root);
     } else if (finish_reason == .content_filter) {
-        if (vercel_failure_diagnostics.anthropicRefusalExplanation(root)) |text| {
+        if (vercel_failure_diagnostics.anthropicRefusalField(root, "explanation")) |text| {
+            const prev = provider_failure_detail.text;
             try replaceProviderFailureDetail(alloc, provider_failure_detail, text);
-            provider_failure_detail.from_refusal_explanation = true;
+            provider_failure_detail.from_refusal_explanation = provider_failure_detail.text != null and (prev == null or provider_failure_detail.text.?.ptr != prev.?.ptr);
         }
+        provider_failure_detail.refusal_fallback = vercel_failure_diagnostics.anthropicRefusalFallback(root);
     }
     const usage = parseSseUsage(root);
     return .{
@@ -7896,6 +7899,7 @@ fn consumeSseStreamBounded(
         streamFailureCause(error_event_class, finish_reason_holder, finish_timeout);
     completion.provider_failure_detail = scope.provider_failure_detail.text;
     completion.has_refusal_explanation = scope.provider_failure_detail.from_refusal_explanation;
+    completion.refusal_fallback = if (finish_reason_holder == .content_filter) scope.provider_failure_detail.refusal_fallback else .allow;
     scope.provider_failure_detail.text = null;
     completion.generation_id = scope.generation_id;
     scope.generation_id = null;

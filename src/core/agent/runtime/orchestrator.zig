@@ -15507,6 +15507,9 @@ fn processQueuedPromptLoop(
     // A refresh can move the job to another Vercel team (see
     // `refreshGatewayCredentialForJobPinned`), so the loop keeps its own copy.
     var job = initial_job;
+    const opus_5_6 = "anthropic/claude-opus-5.6";
+    const opus_5_5 = "anthropic/claude-opus-5.5";
+    var refusal_fallback_used = false;
     var request_capabilities = initial_request_capabilities;
     // The image route core's turn state. This loop is its shell: it runs each
     // effect `image_route.step` returns and feeds the result back, and tells
@@ -15762,6 +15765,12 @@ fn processQueuedPromptLoop(
     else
         null;
     var response_language_correction_attempted = false;
+    if (earlier_run.toRestore()) |cp| if (job.provider == .gateway and std.mem.eql(u8, job.model, opus_5_6) and std.mem.eql(u8, cp.authority.model, opus_5_5)) {
+        job.model = @constCast(opus_5_5);
+        refusal_fallback_used = true;
+        finalization.refusal_fallback = true;
+        request_capabilities = deps.available_model_capabilities(deps.ctx, job.model);
+    };
     // How the next resend is phrased, from the tool evidence of the attempt
     // that failed. `src/core/recovery/` decides when to resend.
     var recovery_strategy: ?resend_strategy.Strategy = if (earlier_run.toRestore()) |checkpoint|
@@ -16087,6 +16096,7 @@ fn processQueuedPromptLoop(
         request_recovery.exit_flag = config.exit_flag;
         request_recovery.resend_wait_flag = config.resend_wait_flag;
         request_recovery.retry_budget_ms = config.recovery_retry_budget_ms;
+        request_recovery.fallback_used = refusal_fallback_used;
         request_recovery.failure_noted = call_rows.hook();
         if (config.recovery_retry_budget_exhausted) |out| out.* = false;
         step_scope.request_recovery = &request_recovery;
@@ -16181,13 +16191,17 @@ fn processQueuedPromptLoop(
             var picked_settings: ?runtime_deps.PickedSettings = null;
             if (picked_model) {
                 if (config.origin != .root) {
-                    if (try applyContinuedSelection(deps, arena, &job, &request_capabilities, &picked_settings)) modelChangedForImages(&image_route_state, request_capabilities);
+                    if (try applyContinuedSelection(deps, arena, &job, &request_capabilities, &picked_settings)) {
+                        modelChangedForImages(&image_route_state, request_capabilities);
+                        refusal_fallback_used = false;
+                    }
                 } else {
                     if (!try applyRootContinuedSelection(deps, arena, &job, &request_capabilities, root_wait_gen, &picked_settings)) {
                         debug_trace.eventf("recovery", "root_model_pick_aborted", step_ctx, "reason=selection_unavailable_or_stale gen={d}", .{root_wait_gen});
                         return error.ModelError;
                     }
                     modelChangedForImages(&image_route_state, request_capabilities);
+                    refusal_fallback_used = false;
                     root_model_pick_retry = true;
                 }
             }
@@ -18485,7 +18499,14 @@ fn processQueuedPromptLoop(
                         types.RouteRecoveryStatus.causeDisplayName(cause)
                     else
                         null;
-                    const resend_now = try request_recovery.failed(.{ .kind = failure_kind.?, .cause_text = stream_cause_text }) != null;
+                    var fallback_caps: ?model_capabilities.Capabilities = null;
+                    const refusal_mode: runtime_request_recovery.Failure.Refusal = if (!content_filtered or !std.mem.eql(u8, attempt_completion.finish_reason_raw.slice(), "refusal")) .none else if (refusal_fallback_used or attempt_completion.refusal_fallback == .stop) .stop else if (job.provider != .gateway or !std.mem.eql(u8, job.model, opus_5_6)) .none else if (attempt_completion.refusal_fallback == .no_fallback or !request_recovery.needsRefusalFallback() or config.cancel_flag.load(.seq_cst)) .retry_only else blk: {
+                        fallback_caps = deps.resolve_model_capabilities(deps.ctx, attempt_arena, opus_5_5) catch |err| if (err != error.Cancelled) return err else null;
+                        break :blk if (fallback_caps != null and fallback_caps.?.catalog_listed) .fallback else .retry_only;
+                    };
+                    if (config.cancel_flag.load(.seq_cst)) continue :attempt;
+                    const planned_send = try request_recovery.failed(.{ .kind = failure_kind.?, .cause_text = stream_cause_text, .refusal = refusal_mode });
+                    const resend_now = planned_send != null;
                     if (content_filtered) traceRouteFailure(
                         arena,
                         step_ctx,
@@ -18498,7 +18519,16 @@ fn processQueuedPromptLoop(
                         resend_now,
                     );
                     if (resend_now) {
-                        debug_trace.eventf("agent", "content_filter_resend", step_ctx, "attempt={d} model={s}", .{
+                        if (planned_send.?.use_fallback and !refusal_fallback_used) {
+                            refusal_fallback_used = true;
+                            finalization.refusal_fallback = true;
+                            job.model = @constCast(opus_5_5);
+                            request_capabilities = fallback_caps.?;
+                            modelChangedForImages(&image_route_state, request_capabilities);
+                            route_fast_mode = route_fast_mode and request_capabilities.supports_fast_mode;
+                            debug_trace.eventf("agent", "refusal_fallback", step_ctx, "attempt={d} from={s} to={s}", .{ request_recovery.attempt(), opus_5_6, job.model });
+                            if (!config.cancel_flag.load(.seq_cst)) deps.pushWarningNotice(recovery_rules.refusal_fallback_notice) catch |err| debug_trace.logf("agent", "refusal fallback notice not shown err={s}", .{@errorName(err)});
+                        } else debug_trace.eventf("agent", "content_filter_resend", step_ctx, "attempt={d} model={s}", .{
                             request_recovery.attempt(),
                             gateway_model,
                         });

@@ -2,6 +2,7 @@ const std = @import("std");
 const vercel_protocol = @import("vercel_protocol.zig");
 const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
 const secret = @import("../core/auth/secret.zig");
+const types = @import("../core/shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -50,11 +51,19 @@ pub fn providerRejectedRequestSize(alloc: Allocator, err_body: []const u8) bool 
 }
 
 /// The display text, if any, borrowed from an Anthropic refusal's finish event.
-pub fn anthropicRefusalExplanation(root: std.json.Value) ?[]const u8 {
+pub fn anthropicRefusalField(root: std.json.Value, key: []const u8) ?[]const u8 {
     const details = objectPath(root, &.{ "providerMetadata", "anthropic", "stopDetails" }) orelse return null;
-    const text = details.object.get("explanation") orelse return null;
-    if (text != .string or std.mem.trim(u8, text.string, " \t\r\n").len == 0) return null;
+    const text = details.object.get(key) orelse return null;
+    if (text != .string or text.string.len > max_error_body_bytes or std.mem.trim(u8, text.string, " \t\r\n").len == 0) return null;
     return text.string;
+}
+pub fn anthropicRefusalFallback(root: std.json.Value) types.RefusalFallback {
+    const cat = (objectPath(root, &.{ "providerMetadata", "anthropic", "stopDetails" }) orelse return .allow).object.get("category") orelse return .allow;
+    if (cat != .string or cat.string.len > 64) return if (cat == .null) .allow else .no_fallback;
+    const trimmed = std.mem.trim(u8, cat.string, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(trimmed, "reasoning_extraction") or std.ascii.eqlIgnoreCase(trimmed, "general_harms")) return .stop;
+    for ([_][]const u8{ "cyber", "bio", "frontier_llm", "cryptanalysis" }) |ok| if (std.mem.eql(u8, cat.string, ok)) return .allow;
+    return .no_fallback;
 }
 
 fn objectPath(root: std.json.Value, keys: []const []const u8) ?std.json.Value {

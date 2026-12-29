@@ -159,6 +159,7 @@ pub const RequestRecovery = struct {
     registered: bool = false,
     /// Set by `start` when the request ends at the crash-loop guard.
     stopped_by_crash_loop: bool = false,
+    fallback_used: bool = false,
     /// Set by the host when it asks this turn to yield for a restart (Ctrl+G).
     yield_flag: ?*const std.atomic.Value(bool) = null,
     /// Whether this request may yield while waiting between retries.
@@ -292,6 +293,7 @@ pub const RequestRecovery = struct {
         const from = resumed orelse Resume{};
         return self.event(.{ .start = .{
             .fast = fast,
+            .fallback_used = self.fallback_used,
             .resume_from = from.record,
             .crashes = from.crashes,
             .continues = from.continues,
@@ -821,6 +823,11 @@ pub const RequestRecovery = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         return self.auto_retried;
+    }
+    pub fn needsRefusalFallback(self: *RequestRecovery) bool {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        return recovery.needsRefusalFallback(&self.state);
     }
 
     /// Esc or quitting: ends the request and clears its status.

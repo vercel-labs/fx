@@ -287,6 +287,7 @@ pub const TurnFinished = struct {
     failure: ?ModelFailureDiagnostic = null,
     /// True when a completed turn recovered from at least one automatic retry.
     recovered_from_retry: bool = false,
+    refusal_fallback: bool = false,
 };
 
 /// Why a turn failed when its reply was cut off at the output limit, in the
@@ -3587,6 +3588,7 @@ test "Provider service tier parser recognizes Gateway tiers" {
     }
 }
 
+pub const RefusalFallback = enum { allow, stop, no_fallback };
 pub const ModelCompletion = struct {
     content: ?[]const u8 = null,
     tool_calls: []const ToolCall = &.{},
@@ -3617,6 +3619,7 @@ pub const ModelCompletion = struct {
     provider_failure_detail: ?[]const u8 = null,
     /// The detail is the provider's user-facing refusal explanation, not an earlier error.
     has_refusal_explanation: bool = false,
+    refusal_fallback: RefusalFallback = .allow,
     /// Provider-owned opaque response items for the next stateless request in this turn.
     provider_state_json: ?[]const u8 = null,
     finish_reason: ?ProviderFinishReason = null,

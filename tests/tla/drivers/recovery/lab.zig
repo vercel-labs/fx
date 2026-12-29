@@ -31,6 +31,7 @@ const Op = struct {
     name: []const u8 = "",
     kind: []const u8 = "",
     updates_refused: bool = false,
+    refusal: ?[]const u8 = null,
     /// The failure carries the provider's own waits (`Recovery.tla` capped).
     capped: bool = false,
 };
@@ -43,7 +44,7 @@ const lab_resend_waits_ms = [_]u32{ 2_000, 4_000 };
 /// failure passes it (`Recovery.tla` Budget == 2).
 const lab_budget_ms: u64 = 1_500;
 
-const SendOut = struct { compact: bool, no_fast: bool, no_effort_updates: bool };
+const SendOut = struct { compact: bool, no_fast: bool, no_effort_updates: bool, use_fallback: bool };
 const StatusOut = struct { kind: []const u8, need: ?[]const u8 };
 
 const PlanOut = struct {
@@ -62,6 +63,7 @@ const StateOut = struct {
     streak: u8,
     streak_kind: ?[]const u8,
     no_effort_updates: bool,
+    fallback_used: bool,
 };
 
 const DiskOut = struct {
@@ -142,6 +144,7 @@ fn stateOut(state: *const recovery.State) StateOut {
         .streak = state.streak,
         .streak_kind = if (state.streak_kind) |kind| @tagName(kind) else null,
         .no_effort_updates = state.no_effort_updates,
+        .fallback_used = state.fallback_used,
     };
 }
 
@@ -177,7 +180,7 @@ fn diskOut(record: recovery.Record) DiskOut {
 fn planOut(plan: recovery.Plan) PlanOut {
     return .{
         .save = plan.save != null,
-        .send = if (plan.send) |send| .{ .compact = send.compact_first, .no_fast = send.no_fast, .no_effort_updates = send.no_effort_updates } else null,
+        .send = if (plan.send) |send| .{ .compact = send.compact_first, .no_fast = send.no_fast, .no_effort_updates = send.no_effort_updates, .use_fallback = send.use_fallback } else null,
         .status = if (plan.status) |status| .{
             .kind = @tagName(status.kind),
             .need = if (status.need) |need| @tagName(need) else null,
@@ -225,9 +228,17 @@ fn run(lab: *Lab, op: Op, result: *Result) void {
             result.@"error" = "unknown failure kind";
             return;
         };
+        const refusal: recovery.Failure.Refusal = if (op.refusal) |name|
+            std.meta.stringToEnum(recovery.Failure.Refusal, name) orelse {
+                result.@"error" = "unknown refusal mode";
+                return;
+            }
+        else
+            .none;
         result.plan = planOut(lab.step(.{ .failed = .{
             .kind = kind,
             .updates_refused = op.updates_refused,
+            .refusal = refusal,
             .resend_waits_ms = if (op.capped) &lab_resend_waits_ms else null,
         } }));
     } else if (is(op.op, "wait")) {

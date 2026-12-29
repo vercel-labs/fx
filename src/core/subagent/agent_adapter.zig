@@ -1069,6 +1069,7 @@ fn finalizeTurn(raw: *anyopaque, finished: types.TurnFinished) !void {
     if (finished.outcome == .completed and finished.recovered_from_retry) {
         context.turn.recovered_from_retry = true;
     }
+    if (finished.refusal_fallback) context.turn.refusal_fallback = true;
     // The parent hears why, such as the provider's refusal or a reply cut off
     // at the output limit, in place of `agent_turn_failed`; a failure set
     // earlier stays first.

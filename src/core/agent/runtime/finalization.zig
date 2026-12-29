@@ -87,6 +87,7 @@ pub const TurnFinalizationGuard = struct {
     failure: ?types.ModelFailureDiagnostic = null,
     /// True once any step of this turn succeeded after an automatic retry.
     recovered_from_retry: bool = false,
+    refusal_fallback: bool = false,
     /// Every message the turn answers is a monitor's event: the prompt that
     /// opened it (`noteOpeningPrompt`) and each message that joined it
     /// (`noteJoined`). One message from the person or another agent makes
@@ -520,6 +521,7 @@ pub const TurnFinalizationGuard = struct {
             .disposition = settled,
             .failure = if (outcome == .failed) self.failure else null,
             .recovered_from_retry = outcome == .completed and self.recovered_from_retry,
+            .refusal_fallback = self.refusal_fallback,
         }) catch |err| {
             self.state = .fatal;
             if (stop_detached) self.stop_steering_detached_commands();

@@ -33,8 +33,8 @@ type Edge = { to: string; label: string };
 type Graph = { states: Map<string, Model>; next: Map<string, Edge[]>; inits: string[] };
 type Op = Record<string, unknown> & { continues?: boolean; crashes?: number };
 type Result = {
-  plan: { save: boolean; send: { compact: boolean; no_fast: boolean; no_effort_updates: boolean } | null; status: { kind: string; need: string | null } | null; finish: string | null } | null;
-  state: { phase: string; need: string | null; attempt: number; clean: boolean; flowing: boolean; streak: number; streak_kind: string | null; no_effort_updates: boolean };
+  plan: { save: boolean; send: { compact: boolean; no_fast: boolean; no_effort_updates: boolean; use_fallback: boolean } | null; status: { kind: string; need: string | null } | null; finish: string | null } | null;
+  state: { phase: string; need: string | null; attempt: number; clean: boolean; flowing: boolean; streak: number; streak_kind: string | null; no_effort_updates: boolean; fallback_used: boolean };
   disk: { ph: string; clean: boolean; deaths: number; need: string | null; cause: string | null } | null;
   error: string | null;
 };
@@ -158,7 +158,7 @@ function opsFor(label: string, s: Model): Op[] {
       return [{ op: "event", name: "succeeded" }];
     case "SignInPoll":
       return s.attempt % 2 === 0 ? [{ op: "event", name: "sign_in_closed" }] : [{ op: "poll" }];
-    case "Blocked": return [{ op: "failed", kind: "content_filter" }];
+    case "Blocked": return [{ op: "failed", kind: "content_filter", refusal: s.fbState === "off" ? "none" : "fallback" }];
     case "Refused": return [{ op: "failed", kind: "rejected", updates_refused: true }];
     case "HostEnds": return [{ op: "abandon" }];
     case "Drop": return [{ op: "failed", kind: "dropped" }];
@@ -173,7 +173,7 @@ function opsFor(label: string, s: Model): Op[] {
     case "UserActs": return [{ op: "event", name: "user_continue" }];
     case "PickDuringPoll": return [{ op: "event", name: "model_picked" }];
     case "NetDown": case "NetUp": case "GatewayBreak": case "GatewayHeal": case "NeedUserFault":
-    case "TroubleClears": case "FilterFault": case "FilterClears": case "RefusalFault": case "RefusalClears":
+    case "TroubleClears": case "FilterFault": case "FilterClears": case "FallbackFault": case "RefusalFault": case "RefusalClears":
     case "LocalFault": case "LocalClears":
       return [];
     default:
@@ -317,7 +317,10 @@ function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean):
       // A send leaves out the effort updates once the request dropped them,
       // and only then (DropsUpdatesOnce).
       const send = own.find((result) => result.plan?.send)?.plan?.send;
-      if (send) expect("send without effort updates", t.dropped, send.no_effort_updates);
+      if (send) {
+        expect("send without effort updates", t.dropped, send.no_effort_updates);
+        expect("send on fallback model", t.fbState === "switched", send.use_fallback);
+      }
 
       // A minute of silence before the first byte never clears a resend's
       // retry status (RetryStaysUntilAnswer).
@@ -357,6 +360,7 @@ function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean):
       expect("attempt", t.attempt, Math.min(real.attempt, MaxAttempt));
       expect("flowing", t.flowing, real.flowing);
       expect("effort updates dropped", t.dropped, real.no_effort_updates);
+      expect("fallback used", t.fbState === "switched", real.fallback_used);
       // The run of blocks is the module's streak while it counts blocks;
       // the model's saturates one past the resends.
       expect("blocks in a row", t.filterRun,
@@ -418,8 +422,8 @@ if (options.selfCheck) {
     },
     {
       name: "shows the retry status on a resend while waiting for a sign-in",
-      target: "        .send = .{ .no_fast = state.flags.no_fast, .no_effort_updates = state.no_effort_updates },\n        .status = show(state, signInStatus(state, now_ms)),",
-      planted: "        .send = .{ .no_fast = state.flags.no_fast, .no_effort_updates = state.no_effort_updates },\n        .status = show(state, retryingStatus(state, now_ms)),",
+      target: "        .send = .{ .no_fast = state.flags.no_fast, .no_effort_updates = state.no_effort_updates, .use_fallback = state.fallback_used },\n        .status = show(state, signInStatus(state, now_ms)),",
+      planted: "        .send = .{ .no_fast = state.flags.no_fast, .no_effort_updates = state.no_effort_updates, .use_fallback = state.fallback_used },\n        .status = show(state, retryingStatus(state, now_ms)),",
     },
     {
       name: "hands a silent resend's status back to the thinking row, as fx did",
@@ -428,12 +432,12 @@ if (options.selfCheck) {
     },
     {
       name: "resends every blocked reply",
-      target: "if (state.streak > content_filter_resends) return askUser(state, .content_filter, now_ms);",
-      planted: "if (state.streak > 200) return askUser(state, .content_filter, now_ms);",
+      target: "if (refusal == .none) state.streak > content_filter_resends",
+      planted: "if (refusal == .none) state.streak > 200",
     },
     {
       name: "asks the user at the first blocked reply",
-      target: ".content_filter => resendAfterContentFilter(state, now_ms),",
+      target: ".content_filter => resendAfterContentFilter(state, failure.refusal, now_ms),",
       planted: ".content_filter => askUser(state, .content_filter, now_ms),",
     },
     {
@@ -453,8 +457,8 @@ if (options.selfCheck) {
     },
     {
       name: "sends the request again with the effort updates the provider refused",
-      target: "        .no_fast = state.flags.no_fast,\n        .no_effort_updates = state.no_effort_updates,\n    };",
-      planted: "        .no_fast = state.flags.no_fast,\n    };",
+      target: "        .no_fast = state.flags.no_fast,\n        .no_effort_updates = state.no_effort_updates,\n        .use_fallback = state.fallback_used,\n    };",
+      planted: "        .no_fast = state.flags.no_fast,\n        .use_fallback = state.fallback_used,\n    };",
     },
     {
       name: "asks the user when a provider refuses the effort updates",
@@ -485,6 +489,16 @@ if (options.selfCheck) {
       name: "keeps the cause of a send fx could not make on a later question, as fx did",
       target: "    noteCause(state, .sign_in, null);\n    state.wait_until_ms = now_ms +| sign_in_poll_ms;",
       planted: "    state.wait_until_ms = now_ms +| sign_in_poll_ms;",
+    },
+    {
+      name: "switches to the fallback model after three resends instead of two",
+      target: "const refusal_resends: u8 = 2;",
+      planted: "const refusal_resends: u8 = 3;",
+    },
+    {
+      name: "ignores fallback_used and keeps resending after a fallback refusal",
+      target: "or state.fallback_used or",
+      planted: "or false or",
     },
   ];
   let mutantsCaught = true;

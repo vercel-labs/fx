@@ -74,6 +74,7 @@ pub const EndFacts = struct {
     unrun_messages: ?usize = null,
     /// True when a completed work experienced at least one automatic retry.
     recovered_from_retry: bool = false,
+    refusal_fallback: bool = false,
 };
 
 pub const ActiveWork = struct {

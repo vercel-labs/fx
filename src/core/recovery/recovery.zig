@@ -104,6 +104,7 @@ pub const Start = struct {
     /// Optional per-request salt mixed into the jitter seed so concurrent
     /// requests started in the same millisecond spread out their retries.
     seed_salt: u64 = 0,
+    fallback_used: bool = false,
 };
 
 pub const Failure = struct {
@@ -122,6 +123,7 @@ pub const Failure = struct {
     /// send carried, as a provider the AI Gateway falls back to that takes
     /// none does. Sending again without them is then a real option.
     updates_refused: bool = false,
+    refusal: Refusal = .none,
     /// fx's own words for what failed, such as a custom connection that sent
     /// no first response within its bound. The status line shows them in
     /// place of the kind's name until the next failure. Borrowed for the
@@ -163,6 +165,7 @@ pub const Failure = struct {
         /// person, and a relaunch, which can clear it, sends it once.
         not_sent,
     };
+    pub const Refusal = enum { none, stop, retry_only, fallback };
 };
 
 /// What the module asks fx to do, in field order.
@@ -184,6 +187,7 @@ pub const Send = packed struct {
     /// Leave out the request's effort update messages and name the turn's
     /// own effort instead.
     no_effort_updates: bool = false,
+    use_fallback: bool = false,
 };
 
 /// `crash_loop`: a start found the turn at the guard. Nothing was sent or
@@ -277,6 +281,8 @@ pub const State = struct {
     /// The rest of this request goes without its effort update messages. A
     /// new process builds the request again, with them.
     no_effort_updates: bool = false,
+    fallback_used: bool = false,
+    refusal_retry: bool = false,
     flowing: bool = false,
     retry_label: RetryLabel = .after_failure,
     /// Key of the status line fx is showing; 0 means clear.
@@ -380,6 +386,8 @@ pub fn crashesAfter(before: u8, stop: Stop) u8 {
 /// Resends of a blocked reply in a row before the request needs the user
 /// (`tests/tla/recovery/Recovery.tla` FilterBounded).
 const content_filter_resends: u8 = 3;
+const refusal_resends: u8 = 2;
+pub const refusal_fallback_notice = "Opus 5.6 refused this. fx uses Opus 5.5 for this turn.";
 /// How long a wait for a sign-in lasts before the module resends by itself.
 /// Long, so a login that stays bad costs one refused request every few
 /// minutes (`tests/tla/recovery/RecoveryTimed.tla` PollBounded, PollWaits).
@@ -430,9 +438,10 @@ fn onStart(state: *State, start: Start, now_ms: u64) Plan {
         .started_ms = now_ms,
         .stage_started_ms = now_ms,
         .fast = start.fast,
+        .fallback_used = start.fallback_used,
         .retry_budget_ms = start.retry_budget_ms,
     };
-    return .{ .save = encode(state, now_ms), .send = .{} };
+    return .{ .save = encode(state, now_ms), .send = .{ .use_fallback = start.fallback_used } };
 }
 
 /// A record left by SIGHUP or SIGTERM resumes without a question, and so does
@@ -443,6 +452,7 @@ fn onStart(state: *State, start: Start, now_ms: u64) Plan {
 fn resumeFrom(state: *State, saved: State, start: Start, now_ms: u64) Plan {
     state.* = saved;
     state.fast = start.fast;
+    state.fallback_used = start.fallback_used;
     state.started_ms = now_ms;
     state.retry_budget_ms = start.retry_budget_ms;
     state.first_failure_ms = null;
@@ -526,7 +536,7 @@ fn onFailed(state: *State, failure: Failure, now_ms: u64) Plan {
             askSignIn(state, failure.cause_text, now_ms),
         .quota => askUser(state, .quota, now_ms),
         .daily_limit => askDailyLimit(state, failure.retry_after_ms, now_ms),
-        .content_filter => resendAfterContentFilter(state, now_ms),
+        .content_filter => resendAfterContentFilter(state, failure.refusal, now_ms),
         .not_sent => if (polled and !signed_in)
             waitForSignInAgain(state, now_ms)
         else
@@ -689,6 +699,7 @@ fn answerWait(state: *State, answer: PendingAnswer, now_ms: u64) Plan {
         // The old model's gateway errors are not the picked one's, so it
         // gets its own run of them before Fast drops again.
         state.streak = 0;
+        state.fallback_used = false;
     }
     const label: RetryLabel = if (answer == .user_continue and state.need == .sign_in) .after_sign_in else .after_user;
     state.need = null;
@@ -764,6 +775,7 @@ fn sendNow(state: *State, now_ms: u64, extra: Send) Plan {
         .compact_first = extra.compact_first,
         .no_fast = state.flags.no_fast,
         .no_effort_updates = state.no_effort_updates,
+        .use_fallback = state.fallback_used,
     };
     return .{
         .save = encode(state, now_ms),
@@ -958,7 +970,7 @@ fn poll(state: *State, now_ms: u64) Plan {
     state.attempt +|= 1;
     return .{
         .save = encode(state, now_ms),
-        .send = .{ .no_fast = state.flags.no_fast, .no_effort_updates = state.no_effort_updates },
+        .send = .{ .no_fast = state.flags.no_fast, .no_effort_updates = state.no_effort_updates, .use_fallback = state.fallback_used },
         .status = show(state, signInStatus(state, now_ms)),
     };
 }
@@ -971,9 +983,14 @@ fn poll(state: *State, now_ms: u64) Plan {
 /// toward a streak starts it over, offline leaves it as it was, and the
 /// user's answer starts it over too, so the blocks after it get the resends
 /// again (`tests/tla/recovery/Recovery.tla` FilterBounded).
-fn resendAfterContentFilter(state: *State, now_ms: u64) Plan {
+pub fn needsRefusalFallback(state: *const State) bool {
+    return !state.fallback_used and state.streak_kind == .content_filter and state.streak >= refusal_resends;
+}
+fn resendAfterContentFilter(state: *State, refusal: Failure.Refusal, now_ms: u64) Plan {
     noteStreak(state, .content_filter);
-    if (state.streak > content_filter_resends) return askUser(state, .content_filter, now_ms);
+    if (if (refusal == .none) state.streak > content_filter_resends else refusal == .stop or state.fallback_used or (state.streak > refusal_resends and refusal != .fallback)) return askUser(state, .content_filter, now_ms);
+    if (refusal == .fallback and state.streak > refusal_resends) state.fallback_used = true;
+    state.refusal_retry = refusal != .none;
     noteCause(state, .content_filter, null);
     state.retry_label = .after_content_filter;
     return sendNow(state, now_ms, .{});
@@ -1150,10 +1167,7 @@ fn retryingStatus(state: *const State, now_ms: u64) Status {
         // 34 columns, so it needs no short form.
         .without_effort_updates => constText("Retrying without the effort change"),
         // 46 columns, so it needs no short form.
-        .after_content_filter => textOf(content_filter_name ++ " · retrying ({d}/{d})", .{
-            state.streak,
-            content_filter_resends,
-        }),
+        .after_content_filter => if (state.fallback_used) constText("Opus 5.6 refused · trying Opus 5.5") else textOf(content_filter_name ++ " · retrying ({d}/{d})", .{ state.streak, if (state.refusal_retry) refusal_resends else content_filter_resends }),
         .after_failure => if (state.cause == .server and state.flags.no_fast)
             textOf("Gateway error · retrying without Fast (try {d})", .{state.attempt})
         else

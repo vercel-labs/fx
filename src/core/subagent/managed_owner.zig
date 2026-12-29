@@ -1967,6 +1967,7 @@ fn slotMain(slot: *Slot) void {
             .started_by = outcome.started_by,
             .unrun_messages = outcome.unrun_messages,
             .recovered_from_retry = outcome.outcome == .completed and outcome.recovered_from_retry,
+            .refusal_fallback = outcome.refusal_fallback,
             .cause = if (slot.closed_by_user and (outcome.outcome == .cancelled or outcome.outcome == .completed))
                 .user_close
             else
@@ -2037,6 +2038,7 @@ const OneOutcome = struct {
     /// began.
     unrun_messages: ?usize = null,
     recovered_from_retry: bool = false,
+    refusal_fallback: bool = false,
 
     fn deinit(self: OneOutcome, alloc: Allocator) void {
         alloc.free(self.work_id);
@@ -2192,15 +2194,18 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
                 turn.failureDiagnostic() orelse execution.failureDiagnosticValue("agent_execution", @errorName(err))
             else
                 null,
+            .refusal_fallback = turn.refusal_fallback,
         };
     };
     if (interruptedByTeardown(slot)) return .{
         .work_id = work_id,
         .outcome = .interrupted,
+        .refusal_fallback = turn.refusal_fallback,
     };
     if (slot.cancel.load(.seq_cst)) return .{
         .work_id = work_id,
         .outcome = .cancelled,
+        .refusal_fallback = turn.refusal_fallback,
     };
     return .{
         .work_id = work_id,
@@ -2209,6 +2214,7 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
             .awaiting_approval, .paused => .interrupted,
         },
         .recovered_from_retry = result == .completed and turn.recovered_from_retry,
+        .refusal_fallback = turn.refusal_fallback,
     };
 }
 
