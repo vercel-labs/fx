@@ -156,7 +156,7 @@ const Loaded = struct {
             error.OutOfMemory => return err,
             error.FileNotFound => .{},
             else => blk: {
-                debug_trace.logf("core", "session catalog cache ignored err={s}", .{@errorName(err)});
+                debug_trace.logf("core", "session catalog cache ignored err={t}", .{err});
                 break :blk .{};
             },
         };
@@ -280,7 +280,7 @@ fn encodeRows(alloc: Allocator, rows_in: []const Row) ![]u8 {
 
 /// A listing never fails because its rows could not be written; it says why.
 fn logNotWritten(err: anyerror) void {
-    debug_trace.logf("core", "session catalog cache not written err={s}", .{@errorName(err)});
+    debug_trace.logf("core", "session catalog cache not written err={t}", .{err});
 }
 
 fn putInt(alloc: Allocator, out: *std.ArrayList(u8), comptime T: type, value: T) !void {
@@ -662,7 +662,7 @@ const CatalogRead = struct {
     prefetched: []const []u8 = &.{},
     prefetched_index: usize = 0,
     /// Remaining iterator when the folder held more than `sessions_before_helper_threads` entries.
-    candidates: ?session_store.CandidateIterator = null,
+    candidates: ?*session_store.CandidateIterator = null,
     iterator_mutex: std.Io.Mutex = .init,
     active_id: ?[]const u8,
     cancelled: *std.atomic.Value(bool),
@@ -720,7 +720,7 @@ const CatalogRead = struct {
             self.prefetched_index += 1;
             return .{ .borrowed = id };
         }
-        if (self.candidates) |*candidates| {
+        if (self.candidates) |candidates| {
             const id = (try candidates.nextId(alloc, self.readCancel())) orelse return null;
             return .{ .owned = id };
         }
@@ -960,7 +960,7 @@ pub fn listActionableCatalog(
     var read = CatalogRead{
         .store = store,
         .prefetched = prefetched.items,
-        .candidates = if (start_helpers) candidates else null,
+        .candidates = if (start_helpers) &candidates else null,
         .active_id = active_id,
         .cancelled = stop_requested,
         .external = external_cancel,

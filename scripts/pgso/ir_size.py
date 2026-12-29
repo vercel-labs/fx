@@ -3884,10 +3884,24 @@ _FORK_CALLEES = frozenset((
     "fork",
     "vfork",
     "_fork",
+    "_vfork",
     "posix_spawn",
     "posix_spawnp",
     "clone",
 ))
+
+_FORK_STD_PREFIXES = (
+    "c.",
+    "std.c.",
+    "posix.",
+    "std.posix.",
+    "os.",
+    "std.os.",
+    "Io.Threaded.",
+    "std.Io.Threaded.",
+    "process.Child.",
+    "std.process.Child.",
+)
 
 
 def _is_crash_panic_root(name: str) -> bool:
@@ -3920,7 +3934,10 @@ def _is_pthread_atfork_callee(name: str) -> bool:
 def _is_fork_callee(name: str) -> bool:
     if name in _FORK_CALLEES:
         return True
-    if name.endswith((".fork", ".vfork", ".forkLinux", ".forkPosix")):
+    base = name.split("__func_", 1)[0]
+    if base.startswith(_FORK_STD_PREFIXES) and base.endswith(
+        (".fork", ".vfork", ".forkLinux", ".forkPosix")
+    ):
         return True
     return "Io.Threaded.processSpawn" in name or "Io.Threaded.processReplace" in name
 

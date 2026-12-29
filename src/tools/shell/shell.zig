@@ -17,6 +17,7 @@ const mcp_call_bridge = @import("../../core/tool_bridge/tool_bridge.zig").bridge
 const child_env = @import("../../core/child_env/child_env.zig");
 const experiments = @import("../../core/config/experiments.zig");
 const io_mod = @import("../../core/shared/io.zig");
+const json_decode = @import("../../core/shared/json_decode.zig");
 const testing_event = @import("../../core/shared/testing_event.zig");
 const testing_threads = @import("../../core/shared/testing_threads.zig");
 const testing_pid = @import("../../core/shared/testing_pid.zig");
@@ -134,7 +135,7 @@ pub fn actionFieldContractFor(action: Action, runner_field: bool) ActionFieldCon
 /// (`tests/tla/shell_command/ShellContract.tla` AdmissionConsistency).
 pub noinline fn pendingConflict(alloc: Allocator, arguments_json: []const u8) ?tool_dispatch.PendingConflict {
     const Obj = struct { action: ?[]const u8 = null, session_id: ?[]const u8 = null };
-    const root = std.json.parseFromSliceLeaky(struct { action: ?[]const u8 = null, session_id: ?[]const u8 = null, request: ?Obj = null }, alloc, arguments_json, .{ .ignore_unknown_fields = true }) catch return null;
+    const root = json_decode.parseFromSliceLeaky(struct { action: ?[]const u8 = null, session_id: ?[]const u8 = null, request: ?Obj = null }, alloc, arguments_json, .{ .ignore_unknown_fields = true }) catch return null;
     const obj: Obj = root.request orelse .{ .action = root.action, .session_id = root.session_id };
     const action = obj.action orelse return null;
     const is_stop = std.mem.eql(u8, action, "stop");
@@ -395,7 +396,7 @@ fn runnerValueProblem(ctx: tool_dispatch.DispatchContext, args_json: []const u8)
     if (comptime !has_runner) return null;
     if (ctx.sandbox_policy == null) return null;
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
-    defer mem_utils.deinit_arena(arena_state);
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const arena = arena_state.allocator();
     const raw = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -556,7 +557,7 @@ fn decodeInputFor(
 ) tool_dispatch.DispatchError!?tool_dispatch.ToolInput {
     const ctx: tool_dispatch.DispatchContext = .{ .allocator = alloc };
     var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
-    defer mem_utils.deinit_arena(arena_state);
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const arena = arena_state.allocator();
     var raw = std.json.parseFromSliceLeaky(
         std.json.Value,
@@ -717,7 +718,7 @@ fn requestCorrectionFor(
     runner_field: bool,
 ) Allocator.Error![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(scratch_alloc);
-    defer mem_utils.deinit_arena(arena_state);
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const arena = arena_state.allocator();
     if (args_json.len > 16 * 1024) {
         return correction_json(alloc, &.{"Arguments are too large to suggest a repair; submit the intended action with only its required fields."}, null);
@@ -1017,7 +1018,7 @@ pub fn validate(
 ) tool_dispatch.DispatchError!?[]u8 {
     const input = erased.as(OwnedInput).value;
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
-    defer mem_utils.deinit_arena(arena_state);
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const arena = arena_state.allocator();
     const refusal = switch (input.action) {
         .run => try validateRun(ctx, arena, input),
@@ -1097,7 +1098,7 @@ fn callRun(
     // command runs under the startup files its approval was given for.
     if (input.reload) shell_snapshot.processOwner().markDirty(.agent_reload);
     var request_arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
-    defer mem_utils.deinit_arena(request_arena_state);
+    defer mem_utils.deinit_arena_ref(&request_arena_state);
     const request_arena = request_arena_state.allocator();
     const cwd = resolveCwd(request_arena, ctx, input.cwd, true) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -1322,7 +1323,7 @@ fn registerWithBridge(ctx: tool_dispatch.DispatchContext) ?*mcp_call_bridge.Regi
         .mcp_tools = ctx.mcp_call_capability != null,
         .peer_tainted = ctx.mcp_call_peer_tainted,
     }) catch |err| {
-        debug_trace.logf("mcp-call", "shell call not registered with the bridge err={s}", .{@errorName(err)});
+        debug_trace.logf("mcp-call", "shell call not registered with the bridge err={t}", .{err});
         return null;
     };
 }
@@ -1356,7 +1357,7 @@ fn terminalEndNotice(registration: *const mcp_call_bridge.Registration) terminal
 fn revokeTerminalBridgeAccess(ctx: tool_dispatch.DispatchContext, session_id: []const u8) void {
     var claim = reloadTerminalAuthority(ctx, session_id) catch |err| {
         // The stop's own terminal call reports the refusal; nothing is revoked.
-        debug_trace.logf("mcp-call", "a terminal stop revokes no bridge access: no authority session={s} err={s}", .{ session_id, @errorName(err) });
+        debug_trace.logf("mcp-call", "a terminal stop revokes no bridge access: no authority session={s} err={t}", .{ session_id, err });
         return;
     };
     claim.deinit();
@@ -1554,8 +1555,8 @@ pub fn stopDetachedForTurn(
     // ones that did not start never run, so they give up their share.
     debug_trace.logf(
         "shell",
-        "steering-detached command stops started turn_id={d} tasks={d} of={d} err={s}",
-        .{ turn_id, started, tasks, @errorName(refused) },
+        "steering-detached command stops started turn_id={d} tasks={d} of={d} err={t}",
+        .{ turn_id, started, tasks, refused },
     );
     if (started > 0) {
         if (job.tasks.fetchSub(tasks - started, .acq_rel) == tasks - started) job.finish();
@@ -1578,8 +1579,8 @@ pub fn stopDetachedForTurn(
     for (0..tasks) |_| group.async(io, DetachedStopJob.run, .{job});
     group.await(io) catch |err| debug_trace.logf(
         "shell",
-        "steering-detached command stops awaited on the caller turn_id={d} err={s}",
-        .{ turn_id, @errorName(err) },
+        "steering-detached command stops awaited on the caller turn_id={d} err={t}",
+        .{ turn_id, err },
     );
 }
 
@@ -1649,8 +1650,8 @@ const DetachedStopJob = struct {
                 else => blk: {
                     debug_trace.logf(
                         "shell",
-                        "steering-detached command stops lost the session capability turn_id={d} err={s}",
-                        .{ turn_id, @errorName(err) },
+                        "steering-detached command stops lost the session capability turn_id={d} err={t}",
+                        .{ turn_id, err },
                     );
                     break :blk null;
                 },
@@ -1947,8 +1948,8 @@ const DetachedStopRun = struct {
             else => {
                 debug_trace.logf(
                     "shell",
-                    "steering-detached command stop errored session_id={s} force={s} err={s}",
-                    .{ self.session_id, force_name, @errorName(err) },
+                    "steering-detached command stop errored session_id={s} force={s} err={t}",
+                    .{ self.session_id, force_name, err },
                 );
                 self.cause.set(@errorName(err));
                 return .not_ended;
@@ -2148,7 +2149,7 @@ fn placementFailure(
     if (comptime !has_runner) return unavailable(ctx);
     const sandbox = ctx.sandbox_policy orelse return unavailable(ctx);
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
-    defer mem_utils.deinit_arena(arena_state);
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const texts = try tool_admission.placeErrorText(arena_state.allocator(), sandbox, err, refusal, false);
     tool_admission.traceRefusal("placement", texts.model);
     if (texts.display) |plain| {
@@ -2284,7 +2285,7 @@ fn sandboxRefusal(
     if (comptime !has_runner) return null;
     const sandbox = ctx.sandbox_policy orelse return null;
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
-    defer mem_utils.deinit_arena(arena_state);
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const refusal = (try tool_admission.shellRunRefusalTexts(
         arena_state.allocator(),
         sandbox,
@@ -2318,7 +2319,7 @@ fn callTtyRun(
     };
     defer ctx.allocator.free(@constCast(cwd));
     var shell_arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
-    defer mem_utils.deinit_arena(shell_arena_state);
+    defer mem_utils.deinit_arena_ref(&shell_arena_state);
     // Admission refused every non-local tty run before this point, so the
     // placement that gives the reason is local.
     var refusal: sandbox_runner.Refusal = .{};
@@ -2840,11 +2841,15 @@ fn cloneTerminalFailure(
     ctx: tool_dispatch.DispatchContext,
     result: terminal_contracts.Result,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
-    if (result == .success) return runtimeFailure(ctx, error.InvalidTerminalResult);
+    const failure = switch (result) {
+        .success => return runtimeFailure(ctx, error.InvalidTerminalResult),
+        .failure => |value| value,
+    };
     var out: std.Io.Writer.Allocating = .init(ctx.allocator);
     errdefer out.deinit();
-    text_utils.writeJsonCompact(result, &out.writer) catch
-        return error.OutOfMemory;
+    out.writer.writeAll("{\"failure\":") catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(failure, &out.writer) catch return error.OutOfMemory;
+    out.writer.writeByte('}') catch return error.OutOfMemory;
     return .{ .failure = try out.toOwnedSlice() };
 }
 
@@ -2869,8 +2874,8 @@ fn releaseTtyLease(
     } }) catch |err| {
         debug_trace.logf(
             "shell",
-            "TTY write lease release failed session_id={s} err={s}",
-            .{ session_id, @errorName(err) },
+            "TTY write lease release failed session_id={s} err={t}",
+            .{ session_id, err },
         );
         return;
     };
@@ -2973,8 +2978,8 @@ const UnpublishedCloseRun = struct {
         } }) catch |err| {
             debug_trace.logf(
                 "shell",
-                "unpublished TTY cleanup failed session_id={s} err={s} dropped=unpublished_tty_close",
-                .{ self.session_id, @errorName(err) },
+                "unpublished TTY cleanup failed session_id={s} err={t} dropped=unpublished_tty_close",
+                .{ self.session_id, err },
             );
             return {};
         };
@@ -3307,8 +3312,8 @@ fn cancelManagedDelivery(raw: *anyopaque, reservation_id: u64) void {
     runtime.cancelReservation(reservation_id) catch |err| {
         debug_trace.logf(
             "shell",
-            "managed delivery cancellation failed reservation={d} err={s}",
-            .{ reservation_id, @errorName(err) },
+            "managed delivery cancellation failed reservation={d} err={t}",
+            .{ reservation_id, err },
         );
     };
 }

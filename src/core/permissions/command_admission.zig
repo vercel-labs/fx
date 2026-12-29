@@ -1,5 +1,6 @@
 const std = @import("std");
 const build_options = @import("build_options");
+const builtin = @import("builtin");
 const auto_classifier = @import("auto_classifier.zig");
 const command_effect = @import("../shell_command/command_effect.zig");
 const command_environment = @import("../execution/command_environment.zig");
@@ -29,6 +30,13 @@ pub const SessionMessagePin = if (session_message_pin_supported) struct {
         return self.id_buf[0..self.id_len];
     }
 } else void;
+
+/// Returns `tag`'s name without pulling `std.Target.Os.Tag`'s full tag table into non-test builds.
+pub fn osTagName(tag: std.Target.Os.Tag) []const u8 {
+    if (comptime builtin.is_test) return @tagName(tag);
+    std.debug.assert(tag == builtin.target.os.tag);
+    return @tagName(builtin.target.os.tag);
+}
 
 pub const CommandExecutionMode = enum {
     captured,
