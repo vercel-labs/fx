@@ -4,11 +4,13 @@ scripts.tests.test_cdn_backfill
 scripts.tests.test_check_alloc_literals
 scripts.tests.test_check_architecture_lane
 scripts.tests.test_check_architecture_ratchet
+scripts.tests.test_check_binary_size_hygiene
 scripts.tests.test_check_boundaries
 scripts.tests.test_check_cli_shape
 scripts.tests.test_check_declaration_use
 scripts.tests.test_check_forbidden_symbols
 scripts.tests.test_check_provider_versions
+scripts.tests.test_check_split_opt_artifact
 scripts.tests.test_check_static_tls
 scripts.tests.test_check_test_sleeps
 scripts.tests.test_child_process

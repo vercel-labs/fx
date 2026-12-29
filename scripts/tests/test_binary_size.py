@@ -28,7 +28,6 @@ from scripts.binary_size import (
     CEILINGS_FILE,
     ENFORCE_BUDGET,
     FAIL_GROWTH_BYTES,
-    GROWTH_LABEL,
     KIB,
     MIB,
     NEAR_CEILING_HEADROOM_BYTES,
@@ -116,6 +115,7 @@ class BinarySizeCliTests(unittest.TestCase):
                     "aarch64-macos",
                     "--warning-bytes",
                     "52429",
+                    "--no-enforce",
                     "--output-json",
                     str(json_path),
                     "--output-markdown",
@@ -493,7 +493,7 @@ def bash_shells() -> list[str]:
     return list(shells.values())
 
 
-def run_compare_step(shell: str, tmp: pathlib.Path, event: str, label: str, changed_files: str) -> list[str]:
+def run_compare_step(shell: str, tmp: pathlib.Path, event: str, changed_files: str) -> list[str]:
     """Runs the action's comparison script with `shell` and a fake python3,
     and returns the arguments the script passed to it."""
     script = run_script(action_step(REPORT_ACTION_PATH.read_text(encoding="utf-8"), COMPARE_STEP), "      ")
@@ -513,7 +513,6 @@ def run_compare_step(shell: str, tmp: pathlib.Path, event: str, label: str, chan
         "HEAD_SHA": "head",
         "TARGET": "x86_64-macos",
         "EVENT_NAME": event,
-        "GROWTH_LABEL": label,
         "CHANGED_FILES": changed_files,
         "CEILINGS_PATH": "scripts/binary-size-ceilings.json",
     }
@@ -557,19 +556,29 @@ class CompareStepShellTests(unittest.TestCase):
     def test_push_without_extra_arguments_runs_in_every_bash(self) -> None:
         for shell in self.shells():
             with self.subTest(shell=shell), tempfile.TemporaryDirectory(prefix="fx-binary-size-") as tmp:
-                args = run_compare_step(shell, pathlib.Path(tmp), "push", "false", "")
+                args = run_compare_step(shell, pathlib.Path(tmp), "push", "")
                 self.assertEqual(["-m", "scripts.binary_size"], args[:2])
                 self.assertNotIn("--growth-label", args)
                 self.assertNotIn("--changed-files", args)
                 self.assertEqual("--output-json", args[args.index("push") + 1])
 
-    def test_pull_request_passes_the_label_and_the_changed_files(self) -> None:
+    def test_pull_request_passes_the_changed_files(self) -> None:
         for shell in self.shells():
             with self.subTest(shell=shell), tempfile.TemporaryDirectory(prefix="fx-binary-size-") as tmp:
                 changed = str(pathlib.Path(tmp) / "changed files.txt")
-                args = run_compare_step(shell, pathlib.Path(tmp), "pull_request", "true", changed)
+                args = run_compare_step(shell, pathlib.Path(tmp), "pull_request", changed)
                 at = args.index("pull_request") + 1
-                self.assertEqual(["--growth-label", "--changed-files", changed, "--output-json"], args[at : at + 4])
+                self.assertNotIn("--growth-label", args)
+                self.assertEqual(["--changed-files", changed, "--output-json"], args[at : at + 3])
+
+    def test_merge_group_omits_changed_files_and_growth_label(self) -> None:
+        for shell in self.shells():
+            with self.subTest(shell=shell), tempfile.TemporaryDirectory(prefix="fx-binary-size-") as tmp:
+                changed = str(pathlib.Path(tmp) / "changed files.txt")
+                args = run_compare_step(shell, pathlib.Path(tmp), "merge_group", changed)
+                self.assertNotIn("--growth-label", args)
+                self.assertNotIn("--changed-files", args)
+                self.assertEqual("--output-json", args[args.index("merge_group") + 1])
 
 
 class NoShellTests(unittest.TestCase):
@@ -578,7 +587,8 @@ class NoShellTests(unittest.TestCase):
         with unittest.mock.patch(f"{__name__}.bash_shells", return_value=[]):
             for name in (
                 "test_push_without_extra_arguments_runs_in_every_bash",
-                "test_pull_request_passes_the_label_and_the_changed_files",
+                "test_pull_request_passes_the_changed_files",
+                "test_merge_group_omits_changed_files_and_growth_label",
             ):
                 with self.subTest(name=name):
                     result = unittest.TestResult()
@@ -879,13 +889,13 @@ def make_minimal_elf64(func_symbols: list[tuple[str, int, int, int]]) -> bytes:
 
 
 class BinarySizeBudgetTests(unittest.TestCase):
-    def test_default_constants_and_warn_only_switch(self) -> None:
+    def test_default_constants_and_enforcement_switch(self) -> None:
         self.assertEqual(16 * KIB, WARN_GROWTH_BYTES)
         self.assertEqual(32 * KIB, FAIL_GROWTH_BYTES)
         self.assertEqual(64 * KIB, NEAR_CEILING_HEADROOM_BYTES)
-        self.assertEqual("ci:size-growth", GROWTH_LABEL)
+        self.assertFalse(hasattr(binary_size, "GROWTH_LABEL"))
         self.assertEqual("scripts/binary-size-ceilings.json", CEILINGS_FILE)
-        self.assertFalse(ENFORCE_BUDGET)
+        self.assertTrue(ENFORCE_BUDGET)
 
     def test_checked_in_ceilings_cover_all_four_targets(self) -> None:
         ceilings = load_ceilings(REPO_ROOT / CEILINGS_FILE)
@@ -897,7 +907,7 @@ class BinarySizeBudgetTests(unittest.TestCase):
             self.assertGreater(limit, 10 * MIB, target)
             self.assertLess(limit, 30 * MIB, target)
 
-    def test_per_pr_growth_thresholds_and_label(self) -> None:
+    def test_growth_thresholds_by_event(self) -> None:
         ceiling = 20 * MIB
         base = 16 * MIB
         # Under +16 KiB: ok
@@ -907,7 +917,6 @@ class BinarySizeBudgetTests(unittest.TestCase):
             base_bytes=base,
             ceiling_bytes=ceiling,
             event="pull_request",
-            growth_label=False,
         )
         self.assertEqual([], ok["warnings"])
         self.assertEqual([], ok["failures"])
@@ -920,50 +929,52 @@ class BinarySizeBudgetTests(unittest.TestCase):
             base_bytes=base,
             ceiling_bytes=ceiling,
             event="pull_request",
-            growth_label=False,
         )
         self.assertEqual(1, len(warn["warnings"]))
         self.assertEqual([], warn["failures"])
         self.assertTrue(warn["needs_attribution"])
 
-        # >= +32 KiB without label on PR: failure
-        fail = judge_budget(
-            target="aarch64-linux",
-            head_bytes=base + 32 * KIB,
-            base_bytes=base,
-            ceiling_bytes=ceiling,
-            event="pull_request",
-            growth_label=False,
-        )
-        self.assertEqual(1, len(fail["failures"]))
-        self.assertIn(GROWTH_LABEL, fail["failures"][0])
-        self.assertTrue(fail["needs_attribution"])
+        # >= +32 KiB on pull_request and merge_group: hard failure (no label bypass)
+        for event in ("pull_request", "merge_group"):
+            with self.subTest(event=event):
+                fail = judge_budget(
+                    target="aarch64-linux",
+                    head_bytes=base + 32 * KIB,
+                    base_bytes=base,
+                    ceiling_bytes=ceiling,
+                    event=event,
+                )
+                self.assertEqual([], fail["warnings"])
+                self.assertEqual(1, len(fail["failures"]))
+                self.assertIn("+32.00 KiB limit", fail["failures"][0])
+                self.assertNotIn("ci:size-growth", fail["failures"][0])
+                self.assertNotIn("growth_label", fail)
+                self.assertTrue(fail["needs_attribution"])
 
-        # >= +32 KiB WITH ci:size-growth label on PR: warning only
-        labeled = judge_budget(
-            target="aarch64-linux",
-            head_bytes=base + 64 * KIB,
-            base_bytes=base,
-            ceiling_bytes=ceiling,
-            event="pull_request",
-            growth_label=True,
-        )
-        self.assertEqual([], labeled["failures"])
-        self.assertEqual(1, len(labeled["warnings"]))
-        self.assertIn(GROWTH_LABEL, labeled["warnings"][0])
-        self.assertTrue(labeled["needs_attribution"])
+        # The old growth_label bypass argument is gone
+        with self.assertRaises(TypeError):
+            judge_budget(  # type: ignore[call-arg]
+                target="aarch64-linux",
+                head_bytes=base + 64 * KIB,
+                base_bytes=base,
+                ceiling_bytes=ceiling,
+                event="pull_request",
+                growth_label=True,
+            )
 
-        # >= +32 KiB on push to main: warning only
-        pushed = judge_budget(
-            target="aarch64-linux",
-            head_bytes=base + 64 * KIB,
-            base_bytes=base,
-            ceiling_bytes=ceiling,
-            event="push",
-            growth_label=False,
-        )
-        self.assertEqual([], pushed["failures"])
-        self.assertEqual(1, len(pushed["warnings"]))
+        # >= +32 KiB on push, schedule, and workflow_dispatch: warning only
+        for event in ("push", "schedule", "workflow_dispatch"):
+            with self.subTest(event=event):
+                non_pr = judge_budget(
+                    target="aarch64-linux",
+                    head_bytes=base + 64 * KIB,
+                    base_bytes=base,
+                    ceiling_bytes=ceiling,
+                    event=event,
+                )
+                self.assertEqual([], non_pr["failures"])
+                self.assertEqual(1, len(non_pr["warnings"]))
+                self.assertIn(f"warn-only on {event}", non_pr["warnings"][0])
 
     def test_ceiling_breach_and_near_ceiling_warning(self) -> None:
         # At today's main (~256 KiB below the checked-in ceilings), a PR adding
@@ -979,7 +990,6 @@ class BinarySizeBudgetTests(unittest.TestCase):
                 base_bytes=main_bytes,
                 ceiling_bytes=ceilings[target],
                 event="pull_request",
-                growth_label=False,
             )
             self.assertEqual([], small_pr["failures"], target)
             self.assertEqual([], small_pr["warnings"], target)
@@ -993,7 +1003,6 @@ class BinarySizeBudgetTests(unittest.TestCase):
             base_bytes=ceiling - 68 * KIB,
             ceiling_bytes=ceiling,
             event="pull_request",
-            growth_label=False,
         )
         self.assertEqual([], at_margin["failures"])
         self.assertEqual([], at_margin["warnings"])
@@ -1008,7 +1017,6 @@ class BinarySizeBudgetTests(unittest.TestCase):
                 base_bytes=base_b,
                 ceiling_bytes=ceiling,
                 event=event,
-                growth_label=False,
             )
             self.assertEqual([], near["failures"], event)
             self.assertEqual(1, len(near["warnings"]), event)
@@ -1016,17 +1024,16 @@ class BinarySizeBudgetTests(unittest.TestCase):
             self.assertIn("MiB", near["warnings"][0])
             self.assertFalse(near["needs_attribution"])
 
-        # Over ceiling: fails on PR even with ci:size-growth label, and fails on push
-        for event, label in (("pull_request", True), ("push", False)):
+        # Over ceiling: fails on pull_request, merge_group, and push
+        for event in ("pull_request", "merge_group", "push"):
             over = judge_budget(
                 target="aarch64-linux",
                 head_bytes=ceiling + 1,
                 base_bytes=ceiling,
                 ceiling_bytes=ceiling,
                 event=event,
-                growth_label=label,
             )
-            self.assertEqual(1, len(over["failures"]), (event, label))
+            self.assertEqual(1, len(over["failures"]), event)
             self.assertIn("ceiling", over["failures"][0])
             self.assertTrue(over["needs_attribution"])
 
@@ -1040,7 +1047,6 @@ class BinarySizeBudgetTests(unittest.TestCase):
             base_bytes=base,
             ceiling_bytes=ceiling,
             event="pull_request",
-            growth_label=False,
             changed_files=(("M", CEILINGS_FILE),),
         )
         self.assertEqual([], alone["failures"])
@@ -1052,7 +1058,6 @@ class BinarySizeBudgetTests(unittest.TestCase):
             base_bytes=base,
             ceiling_bytes=ceiling,
             event="pull_request",
-            growth_label=False,
             changed_files=(("A", CEILINGS_FILE), ("M", "scripts/binary_size.py")),
         )
         self.assertEqual([], added["failures"])
@@ -1064,11 +1069,22 @@ class BinarySizeBudgetTests(unittest.TestCase):
             base_bytes=base,
             ceiling_bytes=ceiling,
             event="pull_request",
-            growth_label=False,
             changed_files=(("M", CEILINGS_FILE), ("M", "src/main.zig")),
         )
         self.assertEqual(1, len(mixed["failures"]))
         self.assertIn("pull request of its own", mixed["failures"][0])
+
+        # Stacked merge_group commits may combine a standalone ceiling PR with
+        # other PRs, so the standalone-ceiling check stays scoped to pull_request.
+        queued_mixed = judge_budget(
+            target="aarch64-linux",
+            head_bytes=base,
+            base_bytes=base,
+            ceiling_bytes=ceiling,
+            event="merge_group",
+            changed_files=(("M", CEILINGS_FILE), ("M", "src/main.zig")),
+        )
+        self.assertEqual([], queued_mixed["failures"])
 
         # Rename / delete parsed from git diff --name-status also caught
         parsed = parse_changed_files("R100\tscripts/binary-size-ceilings.json\tother.json\nM\tsrc/main.zig\n")
@@ -1078,7 +1094,6 @@ class BinarySizeBudgetTests(unittest.TestCase):
             base_bytes=base,
             ceiling_bytes=ceiling,
             event="pull_request",
-            growth_label=False,
             changed_files=parsed,
         )
         self.assertEqual(1, len(renamed["failures"]))
@@ -1112,15 +1127,42 @@ class BinarySizeBudgetTests(unittest.TestCase):
                 "--output-markdown", str(root / "report.md"),
                 "--github-output", str(root / "out.txt"),
             ]
-            warn_only = subprocess.run(common, cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+            default_enforced = subprocess.run(common, cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+            self.assertEqual(1, default_enforced.returncode, default_enforced.stdout + default_enforced.stderr)
+            self.assertIn("::error title=Binary size budget::", default_enforced.stdout)
+            out_text = (root / "out.txt").read_text(encoding="utf-8")
+            self.assertIn("would_fail=true\n", out_text)
+            self.assertIn("needs_attribution=true\n", out_text)
+            self.assertIn("status=fail\n", out_text)
+            self.assertTrue(json.loads((root / "report.json").read_text(encoding="utf-8"))["budget"]["enforced"])
+
+            warn_only = subprocess.run([*common, "--no-enforce"], cwd=REPO_ROOT, capture_output=True, text=True, check=False)
             self.assertEqual(0, warn_only.returncode, warn_only.stdout + warn_only.stderr)
             self.assertIn("::warning title=Binary size budget (warn-only)::", warn_only.stdout)
-            self.assertIn("would_fail=true\n", (root / "out.txt").read_text(encoding="utf-8"))
-            self.assertIn("needs_attribution=true\n", (root / "out.txt").read_text(encoding="utf-8"))
+            warn_out = (root / "out.txt").read_text(encoding="utf-8")
+            self.assertIn("would_fail=true\n", warn_out)
+            self.assertIn("needs_attribution=true\n", warn_out)
+            self.assertIn("status=warning\n", warn_out)
+            self.assertFalse(json.loads((root / "report.json").read_text(encoding="utf-8"))["budget"]["enforced"])
 
             enforced = subprocess.run([*common, "--enforce"], cwd=REPO_ROOT, capture_output=True, text=True, check=False)
             self.assertEqual(1, enforced.returncode, enforced.stdout + enforced.stderr)
             self.assertIn("::error title=Binary size budget::", enforced.stdout)
+
+            merge_group_cmd = [arg if arg != "pull_request" else "merge_group" for arg in common]
+            queued = subprocess.run(merge_group_cmd, cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+            self.assertEqual(1, queued.returncode, queued.stdout + queued.stderr)
+            self.assertIn("::error title=Binary size budget::", queued.stdout)
+            self.assertIn("status=fail\n", (root / "out.txt").read_text(encoding="utf-8"))
+
+            push_cmd = [arg if arg != "pull_request" else "push" for arg in common]
+            pushed = subprocess.run(push_cmd, cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+            self.assertEqual(0, pushed.returncode, pushed.stdout + pushed.stderr)
+            self.assertIn("would_fail=false\n", (root / "out.txt").read_text(encoding="utf-8"))
+            self.assertIn("status=warning\n", (root / "out.txt").read_text(encoding="utf-8"))
+
+            removed_flag = subprocess.run([*common, "--growth-label"], cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+            self.assertEqual(2, removed_flag.returncode, removed_flag.stdout + removed_flag.stderr)
 
     def test_elf64_and_nm_attribution_parsers_and_markdown(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fx-binary-size-elf-") as tmp:
@@ -1366,7 +1408,7 @@ class CompareInputTests(unittest.TestCase):
                 compare_command(root, "--changed-files", str(changed)),
                 cwd=REPO_ROOT, capture_output=True, text=True, check=False,
             )
-            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+            self.assertEqual(1, result.returncode, result.stdout + result.stderr)
             self.assertNotIn("Traceback", result.stderr)
             self.assertIn("caf\\xe9.txt", result.stdout)
             self.assertIn("caf\\xe9.txt", (root / "report.md").read_text(encoding="utf-8"))
@@ -1638,40 +1680,16 @@ class WorkflowFollowUpTests(unittest.TestCase):
         self.action = REPORT_ACTION_PATH.read_text(encoding="utf-8")
         self.compare = workflow_job(self.workflow, "binary-size")
 
-    def label_present(self, labels: str) -> str:
-        step = workflow_step(self.compare, "      - name: Read the size growth label\n")
-        with tempfile.TemporaryDirectory(prefix="fx-binary-size-label-") as tmp:
-            root = pathlib.Path(tmp)
-            (root / "gh").write_text(
-                "#!/bin/sh\n"
-                f"[ \"$*\" = \"api repos/vercel-labs/fx/issues/7/labels --jq .[].name\" ] || exit 9\n"
-                f"printf '%s' '{labels}'\n",
-                encoding="utf-8",
-            )
-            (root / "gh").chmod(0o755)
-            output = root / "output"
-            result = run_bash(
-                run_script(step, "        "),
-                {"PATH": f"{root}{os.pathsep}{os.environ['PATH']}", "GITHUB_OUTPUT": str(output),
-                 "GITHUB_REPOSITORY": "vercel-labs/fx", "PR_NUMBER": "7"},
-            )
-            self.assertEqual(0, result.returncode, result.stderr)
-            return output.read_text(encoding="utf-8")
+    def test_report_action_has_no_growth_label_bypass(self) -> None:
+        self.assertNotIn("ci:size-growth", self.action)
+        self.assertNotIn("growth-label", self.action)
+        self.assertNotIn("GROWTH_LABEL", self.action)
 
-    def test_the_growth_label_is_read_live_so_a_rerun_sees_it(self) -> None:
-        self.assertEqual("present=true\n", self.label_present("bug\nci:size-growth\n"))
-        self.assertEqual("present=false\n", self.label_present("bug\nci:size-growth-old\n"))
-        self.assertEqual("present=false\n", self.label_present(""))
-        step = workflow_step(self.compare, "      - name: Read the size growth label\n")
-        self.assertTrue(has_line(step, "GH_TOKEN: ${{ github.token }}"))
-        self.assertTrue(has_line(step, "PR_NUMBER: ${{ github.event.pull_request.number }}"))
-        self.assertTrue(has_line(step, "if: github.event_name == 'pull_request'"))
+    def test_binary_size_job_has_no_growth_label_bypass(self) -> None:
+        self.assertNotIn("Read the size growth label", self.compare)
+        self.assertNotIn("ci:size-growth", self.compare)
+        self.assertNotIn("growth-label", self.compare)
         self.assertNotIn("github.event.pull_request.labels", self.compare)
-        self.assertIn(
-            "growth-label: ${{ steps.growth-label.outputs.present == 'true' }}",
-            workflow_step(self.compare, "      - name: Report Linux binary size\n"),
-        )
-        self.assertEqual("read", permissions_entries(self.compare, "    ")["pull-requests"])
 
     def test_attribution_builds_each_commit_with_its_own_zig(self) -> None:
         self.assertLess(

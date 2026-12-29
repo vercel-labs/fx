@@ -19,12 +19,11 @@ from scripts.zig_imports import display
 KIB = 1024
 MIB = 1_048_576
 CEILINGS_FILE = "scripts/binary-size-ceilings.json"
-GROWTH_LABEL = "ci:size-growth"
 WARN_GROWTH_BYTES = 16 * KIB
 FAIL_GROWTH_BYTES = 32 * KIB
 NEAR_CEILING_HEADROOM_BYTES = 64 * KIB
-# Warn-only for the first week; flip to True in a one-line PR to fail CI.
-ENFORCE_BUDGET = False
+# Fail CI by default on budget breaches; pass --no-enforce for warn-only runs.
+ENFORCE_BUDGET = True
 CHANGED_FILES_SHOWN = 5
 
 SHA_PATTERN = re.compile(r"[0-9a-f]{40}")
@@ -285,7 +284,6 @@ def _growth_findings(
     target: str,
     delta_bytes: int,
     event: str,
-    growth_label: bool,
     warn_growth_bytes: int,
     fail_growth_bytes: int,
 ) -> tuple[list[str], list[str]]:
@@ -297,14 +295,9 @@ def _growth_findings(
     if delta_bytes < fail_growth_bytes:
         warn_limit = format_kib(warn_growth_bytes, signed=True)
         return [f"{grew}, at or above the {warn_limit} warning threshold."], []
-    if event != "pull_request":
+    if event not in ("pull_request", "merge_group"):
         return [f"{grew} (threshold {fail_limit}; warn-only on {event})."], []
-    if growth_label:
-        return [f"{grew}, allowed by the {GROWTH_LABEL} label."], []
-    return [], [
-        f"{grew}, over the {fail_limit} limit. If this growth is intended, "
-        f"add the {GROWTH_LABEL} label and re-run."
-    ]
+    return [], [f"{grew}, over the {fail_limit} limit."]
 
 
 def _ceiling_findings(
@@ -338,7 +331,6 @@ def judge_budget(
     base_bytes: int | None,
     ceiling_bytes: int | None,
     event: str = "pull_request",
-    growth_label: bool = False,
     changed_files: Sequence[tuple[str, str]] | None = None,
     warn_growth_bytes: int = WARN_GROWTH_BYTES,
     fail_growth_bytes: int = FAIL_GROWTH_BYTES,
@@ -362,7 +354,6 @@ def judge_budget(
             target=target,
             delta_bytes=delta_bytes,
             event=event,
-            growth_label=growth_label,
             warn_growth_bytes=warn_growth_bytes,
             fail_growth_bytes=fail_growth_bytes,
         )
@@ -396,7 +387,6 @@ def judge_budget(
         "warn_growth_bytes": warn_growth_bytes,
         "fail_growth_bytes": fail_growth_bytes,
         "event": event,
-        "growth_label": growth_label,
         "warnings": warnings,
         "failures": failures,
         "needs_attribution": needs_attribution,
@@ -416,7 +406,6 @@ def build_report(
     fail_bytes: int | None = None,
     ceiling_bytes: int | None = None,
     event: str = "pull_request",
-    growth_label: bool = False,
     changed_files: Sequence[tuple[str, str]] | None = None,
     enforce: bool = ENFORCE_BUDGET,
 ) -> dict[str, object]:
@@ -448,7 +437,6 @@ def build_report(
         base_bytes=int(base["size_bytes"]),
         ceiling_bytes=ceiling_bytes,
         event=event,
-        growth_label=growth_label,
         changed_files=changed_files,
         warn_growth_bytes=warning_bytes,
         fail_growth_bytes=resolved_fail_bytes,
@@ -640,7 +628,6 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--fail-bytes", type=int, default=None)
     parser.add_argument("--ceilings", type=pathlib.Path, default=None)
     parser.add_argument("--event", default="pull_request")
-    parser.add_argument("--growth-label", action="store_true")
     parser.add_argument("--changed-files", type=pathlib.Path, default=None)
     enforce_group = parser.add_mutually_exclusive_group()
     enforce_group.add_argument("--enforce", dest="enforce", action="store_true", default=ENFORCE_BUDGET)
@@ -718,7 +705,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             fail_bytes=args.fail_bytes,
             ceiling_bytes=_ceiling_for(args),
             event=args.event,
-            growth_label=args.growth_label,
             changed_files=_changed_files(args),
             enforce=args.enforce,
         )

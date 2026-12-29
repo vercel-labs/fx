@@ -581,6 +581,34 @@
     },
     {
       "job": "static",
+      "step": "Check binary-size source hygiene",
+      "job_if": "github.event_name != 'pull_request' || github.event.pull_request.state == 'open'",
+      "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "CI"
+      ],
+      "run": "python3 -m scripts.check_binary_size_hygiene"
+    },
+    {
+      "job": "static",
+      "step": "Check binary-size baselines against base commit",
+      "job_if": "github.event_name != 'pull_request' || github.event.pull_request.state == 'open'",
+      "if": "github.event_name == 'pull_request'",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "CI"
+      ],
+      "run": "set -euo pipefail\ngit fetch --quiet --no-tags --depth=2 origin \"$GITHUB_SHA\"\nbase=\"$(git rev-parse --verify \"${GITHUB_SHA}^1^{commit}\")\"\nbase_dir=\"$RUNNER_TEMP/base-size-guard\"\ncleanup() {\n  rm -rf \"$base_dir\"\n}\ntrap cleanup EXIT\nrm -rf \"$base_dir\"\nif ! git cat-file -e \"$base:scripts/check_binary_size_hygiene.py\" 2>/dev/null \\\n  || ! git cat-file -e \"$base:scripts/binary_size_hygiene_baseline.json\" 2>/dev/null; then\n  echo \"Skipping base-commit binary-size baseline check: base commit $base does not yet include check_binary_size_hygiene.\"\n  exit 0\nfi\nmkdir -p \"$base_dir/scripts\"\nfor rel in \\\n  scripts/__init__.py \\\n  scripts/check_binary_size_hygiene.py \\\n  scripts/binary_size_hygiene_baseline.json \\\n  scripts/check_test_sleeps.py \\\n  scripts/child_process.py \\\n  scripts/count_baseline.py \\\n  scripts/zig_facts.py \\\n  scripts/zig_facts.zig \\\n  scripts/zig_imports.py \\\n  scripts/zig_text.py; do\n  git show \"$base:$rel\" > \"$base_dir/$rel\"\ndone\nhas_artifact_base=false\nif git cat-file -e \"$base:scripts/check_split_opt_artifact.py\" 2>/dev/null \\\n  && git cat-file -e \"$base:scripts/split_opt_artifact_baseline.json\" 2>/dev/null; then\n  has_artifact_base=true\n  for rel in \\\n    scripts/check_split_opt_artifact.py \\\n    scripts/split_opt_artifact_baseline.json \\\n    scripts/check_forbidden_symbols.py; do\n    git show \"$base:$rel\" > \"$base_dir/$rel\"\n  done\nfi\nhead_dir=\"$PWD\"\n(\n  CDPATH='' cd -- \"$base_dir\"\n  export PYTHONPATH=\"$base_dir\"\n  python3 -B -m scripts.check_binary_size_hygiene \\\n    --baseline \"$head_dir/scripts/binary_size_hygiene_baseline.json\" \\\n    --check-baseline-against \"$base_dir/scripts/binary_size_hygiene_baseline.json\"\n  if [ \"$has_artifact_base\" = true ]; then\n    python3 -B -m scripts.check_split_opt_artifact \\\n      --baseline \"$head_dir/scripts/split_opt_artifact_baseline.json\" \\\n      --check-baseline-against \"$base_dir/scripts/split_opt_artifact_baseline.json\"\n  fi\n  python3 -B -m scripts.check_binary_size_hygiene \\\n    --root \"$head_dir\" \\\n    --baseline \"$base_dir/scripts/binary_size_hygiene_baseline.json\"\n)"
+    },
+    {
+      "job": "static",
       "step": "Check that no file uses old rule names",
       "job_if": "github.event_name != 'pull_request' || github.event.pull_request.state == 'open'",
       "if": "",
@@ -773,7 +801,7 @@
       "required_by": [
         "CI"
       ],
-      "run": "zig build -Doptimize=ReleaseSafe -Dcpu=baseline --prefix zig-out/stable\npython3 -m scripts.check_stable --run zig-out/stable/bin/fx"
+      "run": "zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dstrip=false --prefix zig-out/stable\nstrip --strip-debug zig-out/stable/bin/fx\npython3 -m scripts.check_stable --run zig-out/stable/bin/fx\npython3 -m scripts.check_forbidden_symbols --binary zig-out/stable/bin/fx --check-binary-symbols --require-symbols --min-simple-panic 20"
     },
     {
       "job": "unit",
@@ -3320,20 +3348,6 @@
         "CI"
       ],
       "run": "set -euo pipefail\nbase=\"$(scripts/ci-diff-base.sh)\"\ngit diff --name-status -z \"$base\" HEAD > \"$RUNNER_TEMP/fx-binary-size-evidence/changed-files.txt\""
-    },
-    {
-      "job": "binary-size",
-      "step": "Read the size growth label",
-      "job_if": "github.event_name != 'pull_request' || github.event.pull_request.state == 'open'",
-      "if": "github.event_name == 'pull_request'",
-      "job_continue_on_error": "",
-      "continue_on_error": "",
-      "working_directory": "",
-      "shell": "",
-      "required_by": [
-        "CI"
-      ],
-      "run": "set -euo pipefail\nlabels=\"$(gh api \"repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels\" --jq '.[].name')\"\nif grep -qxF ci:size-growth <<< \"$labels\"; then\n  echo \"present=true\" >> \"$GITHUB_OUTPUT\"\nelse\n  echo \"present=false\" >> \"$GITHUB_OUTPUT\"\nfi"
     },
     {
       "job": "binary-size",

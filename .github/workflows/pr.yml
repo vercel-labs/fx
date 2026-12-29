@@ -398,6 +398,68 @@ jobs:
       - name: Check that no new struct literal leaves an allocation on an error
         run: python3 -m scripts.check_alloc_literals
 
+      - name: Check binary-size source hygiene
+        run: python3 -m scripts.check_binary_size_hygiene
+
+      - name: Check binary-size baselines against base commit
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          git fetch --quiet --no-tags --depth=2 origin "$GITHUB_SHA"
+          base="$(git rev-parse --verify "${GITHUB_SHA}^1^{commit}")"
+          base_dir="$RUNNER_TEMP/base-size-guard"
+          cleanup() {
+            rm -rf "$base_dir"
+          }
+          trap cleanup EXIT
+          rm -rf "$base_dir"
+          if ! git cat-file -e "$base:scripts/check_binary_size_hygiene.py" 2>/dev/null \
+            || ! git cat-file -e "$base:scripts/binary_size_hygiene_baseline.json" 2>/dev/null; then
+            echo "Skipping base-commit binary-size baseline check: base commit $base does not yet include check_binary_size_hygiene."
+            exit 0
+          fi
+          mkdir -p "$base_dir/scripts"
+          for rel in \
+            scripts/__init__.py \
+            scripts/check_binary_size_hygiene.py \
+            scripts/binary_size_hygiene_baseline.json \
+            scripts/check_test_sleeps.py \
+            scripts/child_process.py \
+            scripts/count_baseline.py \
+            scripts/zig_facts.py \
+            scripts/zig_facts.zig \
+            scripts/zig_imports.py \
+            scripts/zig_text.py; do
+            git show "$base:$rel" > "$base_dir/$rel"
+          done
+          has_artifact_base=false
+          if git cat-file -e "$base:scripts/check_split_opt_artifact.py" 2>/dev/null \
+            && git cat-file -e "$base:scripts/split_opt_artifact_baseline.json" 2>/dev/null; then
+            has_artifact_base=true
+            for rel in \
+              scripts/check_split_opt_artifact.py \
+              scripts/split_opt_artifact_baseline.json \
+              scripts/check_forbidden_symbols.py; do
+              git show "$base:$rel" > "$base_dir/$rel"
+            done
+          fi
+          head_dir="$PWD"
+          (
+            CDPATH='' cd -- "$base_dir"
+            export PYTHONPATH="$base_dir"
+            python3 -B -m scripts.check_binary_size_hygiene \
+              --baseline "$head_dir/scripts/binary_size_hygiene_baseline.json" \
+              --check-baseline-against "$base_dir/scripts/binary_size_hygiene_baseline.json"
+            if [ "$has_artifact_base" = true ]; then
+              python3 -B -m scripts.check_split_opt_artifact \
+                --baseline "$head_dir/scripts/split_opt_artifact_baseline.json" \
+                --check-baseline-against "$base_dir/scripts/split_opt_artifact_baseline.json"
+            fi
+            python3 -B -m scripts.check_binary_size_hygiene \
+              --root "$head_dir" \
+              --baseline "$base_dir/scripts/binary_size_hygiene_baseline.json"
+          )
+
       - name: Check that no file uses old rule names
         run: python3 -m scripts.rule_ids check
 
@@ -583,8 +645,10 @@ jobs:
 
       - name: Check stable feature set
         run: |
-          zig build -Doptimize=ReleaseSafe -Dcpu=baseline --prefix zig-out/stable
+          zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dstrip=false --prefix zig-out/stable
+          strip --strip-debug zig-out/stable/bin/fx
           python3 -m scripts.check_stable --run zig-out/stable/bin/fx
+          python3 -m scripts.check_forbidden_symbols --binary zig-out/stable/bin/fx --check-binary-symbols --require-symbols --min-simple-panic 20
 
   unit:
     name: Unit tests (${{ matrix.label }})
@@ -3447,13 +3511,11 @@ jobs:
     # Long enough for the head and base builds and the size attribution's two
     # unstripped builds; one aarch64 ReleaseSafe build takes about 11 minutes.
     timeout-minutes: 60
-    # The PGSO size estimate reads the nightly release dry run's evidence, the
-    # growth label check reads the pull request's labels, and pushes to main
-    # prune stale binary-size base caches.
+    # The PGSO size estimate reads the nightly release dry run's evidence, and
+    # pushes to main prune stale binary-size base caches.
     permissions:
       actions: write
       contents: read
-      pull-requests: read
     strategy:
       fail-fast: false
       matrix:
@@ -3645,30 +3707,12 @@ jobs:
           base="$(scripts/ci-diff-base.sh)"
           git diff --name-status -z "$base" HEAD > "$RUNNER_TEMP/fx-binary-size-evidence/changed-files.txt"
 
-      # Read the labels now: a re-run of the job keeps the old event payload,
-      # so a label added after a failed run would not count.
-      - name: Read the size growth label
-        id: growth-label
-        if: github.event_name == 'pull_request'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          set -euo pipefail
-          labels="$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels" --jq '.[].name')"
-          if grep -qxF ci:size-growth <<< "$labels"; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Report Linux binary size
         id: linux-report
         uses: ./.github/actions/binary-size-report
         with:
           has-base: ${{ steps.base-binary.outcome == 'success' }}
           event-name: ${{ github.event_name }}
-          growth-label: ${{ steps.growth-label.outputs.present == 'true' }}
           changed-files: ${{ runner.temp }}/fx-binary-size-evidence/changed-files.txt
           ceilings: scripts/binary-size-ceilings.json
 
