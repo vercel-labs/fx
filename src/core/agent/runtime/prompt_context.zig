@@ -9,7 +9,12 @@ const json_decode = @import("../../shared/json_decode.zig");
 const Allocator = std.mem.Allocator;
 const ChatMessage = types.ChatMessage;
 
-const textTokens = token_estimate.textTokens;
+noinline fn textTokens(body: []const u8) usize {
+    var estimator = token_estimate.StreamingEstimator{};
+    var cursor: usize = 0;
+    skipOpaque(body, &estimator, &cursor, body.len, body.len, null);
+    return @intCast(@min(estimator.estimate(), std.math.maxInt(usize)));
+}
 
 pub const RequestCost = struct {
     serialized_bytes: usize,
@@ -27,6 +32,10 @@ pub const RequestCost = struct {
     /// so a resumed calibration anchors as the live one does. Null when the
     /// order is unknown, as in an estimate an older fx saved.
     image_order: ?types.ImageOrderDigest = null,
+    opaque_bytes: ?usize = 0,
+    pub fn hasOpaque(self: RequestCost) bool {
+        return (self.opaque_bytes orelse 0) != 0;
+    }
 };
 
 /// The most images whose order a measurement keeps. Past this many (for
@@ -60,6 +69,7 @@ pub const RequestTokenCalibration = struct {
     /// it had. New images add their own cost, which the next count shows.
     pub fn applies(self: RequestTokenCalibration, cost: RequestCost) bool {
         if (self.request.serialized_bytes == 0 or self.exact_input_tokens == 0) return false;
+        if (if (cost.hasOpaque()) self.request.opaque_bytes == null else self.request.hasOpaque()) return false;
         if (std.meta.eql(cost.image_identity, self.request.image_identity)) return true;
         const before = self.request.image_order orelse return false;
         const after = cost.images orelse return false;
@@ -75,6 +85,7 @@ pub fn estimateOf(cost: RequestCost) types.RequestEstimate {
         .estimated_input_tokens = cost.estimated_input_tokens,
         .image_identity = cost.image_identity,
         .image_order = cost.image_order,
+        .opaque_bytes = cost.opaque_bytes,
     };
 }
 
@@ -87,13 +98,58 @@ pub fn costOfEstimate(estimate: types.RequestEstimate) ?RequestCost {
         .estimated_input_tokens = std.math.cast(usize, estimate.estimated_input_tokens) orelse return null,
         .image_identity = estimate.image_identity,
         .image_order = estimate.image_order,
+        .opaque_bytes = if (estimate.opaque_bytes) |b| if (b > estimate.serialized_bytes) return null else @as(usize, @intCast(b)) else null,
     };
+}
+
+const OpaqueSpan = struct {
+    start: u32 = 0,
+    end: u32 = 0,
+    pub fn jsonParse(_: Allocator, source: anytype, _: std.json.ParseOptions) !OpaqueSpan {
+        const is_str = try source.peekNextTokenType() == .string;
+        const start = source.cursor;
+        try source.skipValue();
+        return if (is_str and source.cursor <= std.math.maxInt(u32)) .{ .start = @intCast(start), .end = @intCast(source.cursor) } else .{};
+    }
+};
+const OpaqueOptions = struct {
+    spans: [8]OpaqueSpan = undefined,
+    len: u8 = 0,
+    pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !OpaqueOptions {
+        var out: OpaqueOptions = .{};
+        var depth: u8 = 0;
+        while (true) switch (try source.peekNextTokenType()) {
+            .object_begin, .object_end => |tok| {
+                _ = try source.next();
+                depth = if (tok == .object_begin) depth + 1 else depth - 1;
+                if (depth == 0) return out;
+            },
+            else => {
+                const k = try OpaqueSpan.jsonParse(alloc, source, options);
+                if (depth < 2) if (depth == 0) return out else continue;
+                const span = try OpaqueSpan.jsonParse(alloc, source, options);
+                const key = if (k.end > k.start +| 2) source.input[k.start + 1 .. k.end - 1] else "";
+                if (span.end > span.start +| 2 and out.len < out.spans.len and (std.mem.eql(u8, key, "reasoningEncryptedContent") or std.mem.eql(u8, key, "thoughtSignature") or std.mem.eql(u8, key, "signature") or std.mem.eql(u8, key, "redactedData"))) {
+                    out.spans[out.len] = span;
+                    out.len += 1;
+                }
+            },
+        };
+    }
+};
+noinline fn skipOpaque(body: []const u8, estimator: *token_estimate.StreamingEstimator, cursor: *usize, start: usize, end: usize, opaque_bytes: ?*usize) void {
+    const from = if (opaque_bytes != null) start +| 1 else start;
+    const to = if (opaque_bytes != null) end -| 1 else end;
+    if (opaque_bytes != null and (to <= from or from < cursor.* or to > body.len)) return;
+    estimator.consume(body[cursor.*..from]);
+    cursor.* = to;
+    if (opaque_bytes) |ob| ob.* += to - from;
 }
 
 /// AI SDK file parts wrap the payload as `{type,data}`; Gemini Interactions
 /// `image` parts carry the base64 payload as a bare string.
 const ImagePartData = union(enum) {
-    bare: []const u8,
+    bare: OpaqueSpan,
     wrapped: struct {
         type: []const u8 = "",
         data: ?[]const u8 = null,
@@ -101,7 +157,7 @@ const ImagePartData = union(enum) {
 
     pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ImagePartData {
         if (try source.peekNextTokenType() == .string) {
-            return .{ .bare = try json_decode.innerParse([]const u8, alloc, source, options) };
+            return .{ .bare = try OpaqueSpan.jsonParse(alloc, source, options) };
         }
         return .{ .wrapped = try json_decode.innerParse(@FieldType(ImagePartData, "wrapped"), alloc, source, options) };
     }
@@ -129,6 +185,8 @@ const ImagePart = struct {
     detail: ?[]const u8 = null,
     data: ?ImagePartData = null,
     image_url: ?ImageUrl = null,
+    signature: OpaqueSpan = .{},
+    providerOptions: OpaqueOptions = .{},
 };
 
 const MessageContent = struct {
@@ -149,6 +207,9 @@ const CostMessage = struct {
     content: MessageContent = .{},
     output: MessageContent = .{},
     result: MessageContent = .{},
+    encrypted_content: OpaqueSpan = .{},
+    signature: OpaqueSpan = .{},
+    reasoning_details: ?[]const struct { type: []const u8 = "", data: OpaqueSpan = .{}, signature: OpaqueSpan = .{} } = null,
 };
 
 const CostRequest = struct {
@@ -165,7 +226,7 @@ pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: strea
     const has_images = image_input: {
         if (request.verified_images) |images| if (images.len != 0) break :image_input true;
         for (request.messages) |message| {
-            if (message.images.len != 0) break :image_input true;
+            if (message.images.len != 0 or message.provider_replay != null) break :image_input true;
             // Retained tool images serialize as follow-up user-message file
             // parts, so they never appear in message.images. Count them as
             // image input or their base64 payloads are priced as text.
@@ -201,10 +262,22 @@ pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: strea
     var estimator = token_estimate.StreamingEstimator{};
     var identity = std.crypto.hash.sha2.Sha256.init(.{});
     var cursor: usize = 0;
+    var opaque_bytes: usize = 0;
     var found_image = false;
     var order: ImageOrder = .{};
     var order_complete = true;
-    for (messages) |message| {
+    for (messages) |*message| {
+        if (parsed.value.input != null and (std.mem.eql(u8, message.type, "reasoning") or std.mem.eql(u8, message.type, "thought"))) {
+            const span = if (message.type[0] == 'r') message.encrypted_content else message.signature;
+            skipOpaque(body, &estimator, &cursor, span.start, span.end, &opaque_bytes);
+        } else if (std.mem.eql(u8, message.role, "assistant")) {
+            for (message.content.parts) |*part| {
+                const single: OpaqueSpan = if (parsed.value.messages == null) .{} else if (std.mem.eql(u8, part.type, "thinking")) part.signature else if (std.mem.eql(u8, part.type, "redacted_thinking") and part.data != null and part.data.? == .bare) part.data.?.bare else .{};
+                for (if (parsed.value.prompt != null and (std.mem.eql(u8, part.type, "reasoning") or std.mem.eql(u8, part.type, "text") or std.mem.eql(u8, part.type, "tool-call"))) part.providerOptions.spans[0..part.providerOptions.len] else (&single)[0..1]) |span| skipOpaque(body, &estimator, &cursor, span.start, span.end, &opaque_bytes);
+            }
+            for (message.reasoning_details orelse &.{}) |d| if (parsed.value.messages != null and std.mem.eql(u8, d.type, "reasoning.encrypted"))
+                for (if (d.data.start <= d.signature.start) [2]OpaqueSpan{ d.data, d.signature } else .{ d.signature, d.data }) |span| skipOpaque(body, &estimator, &cursor, span.start, span.end, &opaque_bytes);
+        }
         // Retained tool images never land in user-message content on
         // input-style bodies: the responses protocol writes them as
         // input_image parts inside function_call_output items, which carry no
@@ -226,8 +299,9 @@ pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: strea
                 (part.image_url orelse return error.InvalidRequestMeasurement).url
             else if (parsed.value.input != null and std.mem.eql(u8, part.type, "image")) payload: {
                 const data = part.data orelse return error.InvalidRequestMeasurement;
-                if (data != .bare) return error.InvalidRequestMeasurement;
-                break :payload data.bare;
+                if (data != .bare or data.bare.end < data.bare.start +| 2) return error.InvalidRequestMeasurement;
+                const raw = body[data.bare.start + 1 .. data.bare.end - 1];
+                break :payload if (std.mem.findScalar(u8, raw, '\\') == null) raw else return error.InvalidRequestMeasurement;
             } else if (parsed.value.messages != null and std.mem.eql(u8, part.type, "image_url"))
                 (part.image_url orelse return error.InvalidRequestMeasurement).url
             else if (parsed.value.prompt != null and std.mem.eql(u8, part.type, "file") and
@@ -241,8 +315,7 @@ pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: strea
             if (address < @intFromPtr(body.ptr)) return error.InvalidRequestMeasurement;
             const offset = address - @intFromPtr(body.ptr);
             if (offset < cursor or offset > body.len or payload.len > body.len - offset) return error.InvalidRequestMeasurement;
-            estimator.consume(body[cursor..offset]);
-            cursor = offset + payload.len;
+            skipOpaque(body, &estimator, &cursor, offset, offset + payload.len, null);
             var digest = std.hash.Wyhash.init(0);
             for ([_][]const u8{ part.type, part.mediaType orelse part.mime_type orelse "", part.detail orelse "", payload }) |value| {
                 identity.update(std.mem.asBytes(&value.len));
@@ -257,7 +330,7 @@ pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: strea
             found_image = true;
         }
     }
-    estimator.consume(body[cursor..]);
+    skipOpaque(body, &estimator, &cursor, body.len, body.len, null);
     const tokens: usize = @intCast(@min(estimator.estimate(), std.math.maxInt(usize)));
     return .{
         .serialized_bytes = body.len,
@@ -266,6 +339,7 @@ pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: strea
         .estimated_input_tokens = tokens,
         .images = if (order_complete) order else null,
         .image_order = if (order_complete) order.whole() else null,
+        .opaque_bytes = opaque_bytes,
     };
 }
 
@@ -274,7 +348,7 @@ pub fn calibrateProviderRequest(
     calibration: RequestTokenCalibration,
 ) RequestCost {
     if (!calibration.applies(cost)) return cost;
-    const calibrated_tokens = if (cost.image_identity != null)
+    const calibrated_tokens = if (cost.image_identity != null or cost.hasOpaque())
         if (cost.text_tokens >= calibration.request.text_tokens)
             calibration.exact_input_tokens +| (cost.text_tokens - calibration.request.text_tokens)
         else
@@ -283,7 +357,7 @@ pub fn calibrateProviderRequest(
         multiplyDivideCeilSaturating(cost.serialized_bytes, calibration.exact_input_tokens, calibration.request.serialized_bytes);
     var result = cost;
     // Provider usage wins in both directions. The text estimate is no floor:
-    // it counts opaque payloads such as encrypted reasoning as text.
+    // opaque payloads (encrypted reasoning and images) are excluded from it.
     result.estimated_input_tokens = @max(1, calibrated_tokens);
     return result;
 }
@@ -759,14 +833,13 @@ fn encryptedReasoningBody(alloc: Allocator, cipher_bytes: usize, extra_text: usi
 }
 
 test "an image request keeps provider usage below its text estimate" {
-    // Encrypted reasoning is counted as text, so fx estimated about 100,000
-    // tokens where the provider counted 5,000. The next request keeps the
-    // same image and adds text: the estimate follows the provider plus that
-    // growth, never less than what the provider reported.
+    // When fx estimates over 100,000 text tokens where the provider counted
+    // 5,000, the next request keeps the same image and adds text: the estimate
+    // follows the provider plus that growth, never clamping up to the text count.
     const alloc = std.testing.allocator;
-    const first_body = try encryptedReasoningBody(alloc, 400_000, 0);
+    const first_body = try encryptedReasoningBody(alloc, 0, 400_000);
     defer alloc.free(first_body);
-    const next_body = try encryptedReasoningBody(alloc, 400_000, 6_000);
+    const next_body = try encryptedReasoningBody(alloc, 0, 406_000);
     defer alloc.free(next_body);
     const first = try measureProviderRequest(alloc, first_body, measurement_test_request(true));
     const next = try measureProviderRequest(alloc, next_body, measurement_test_request(true));
@@ -1959,4 +2032,28 @@ test "fuzz opaque reasoning differential against main for non-opaque requests" {
         prev_ref = ref;
         prev_exact = @max(1, ref.text_tokens + rand.intRangeAtMost(usize, 0, 500) -| rand.intRangeAtMost(usize, 0, 200));
     }
+}
+
+test "costOfEstimate round-trips opaque_bytes, preserves legacy null, and rejects damaged values" {
+    const base = RequestCost{ .serialized_bytes = 1000, .text_tokens = 200, .estimated_input_tokens = 200, .opaque_bytes = 400 };
+    const saved = estimateOf(base);
+    try std.testing.expectEqual(@as(?u64, 400), saved.opaque_bytes);
+    try std.testing.expectEqual(@as(?usize, 400), costOfEstimate(saved).?.opaque_bytes);
+
+    var legacy = saved;
+    legacy.opaque_bytes = null;
+    try std.testing.expectEqual(@as(?usize, null), costOfEstimate(legacy).?.opaque_bytes);
+
+    var damaged = saved;
+    damaged.opaque_bytes = 1001;
+    try std.testing.expectEqual(@as(?RequestCost, null), costOfEstimate(damaged));
+
+    const escaped = try std.testing.allocator.print(
+        "{{\"messages\":[{{\"role\":\"assistant\",\"content\":[{{\"type\":\"redacted_thinking\",\"data\":\"{s}\"}}]}}]}}",
+        .{text_utils.repeat("a\\\"b\\\\", 2_000)},
+    );
+    defer std.testing.allocator.free(escaped);
+    const measured = try measureProviderRequest(std.testing.allocator, escaped, measurement_test_request_with(false, true));
+    try std.testing.expectEqual(escaped.len, measured.serialized_bytes);
+    try std.testing.expect(measured.text_tokens < 100);
 }

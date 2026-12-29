@@ -14445,7 +14445,7 @@ fn compactionSize(agent: *const runtime_agent.Agent, capabilities: model_capabil
     size.fixed_tokens = agent.requestFixedTokens(provider.label(), model);
     if (agent.request_token_calibration) |*calibration| {
         const cost = calibration.cost;
-        if (model_provider.routeKeyMatches(calibration.routeSlice(), provider.label(), model) and cost.request.image_identity == null) {
+        if (model_provider.routeKeyMatches(calibration.routeSlice(), provider.label(), model) and cost.request.image_identity == null and !cost.request.hasOpaque()) {
             size.correction = .{ .estimated = cost.request.text_tokens, .measured = cost.exact_input_tokens };
         }
     }
