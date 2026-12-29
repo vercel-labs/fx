@@ -100,7 +100,7 @@ fn loadStampedParts(alloc: Allocator, workspace_root: []const u8, home: ?[]const
     var choice_load = config_runtime.loadProjectMcpChoices(alloc, workspace_root) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         keepCancel(err);
-        debug_trace.logf("mcp", "workspace MCP choices unavailable err={s}", .{@errorName(err)});
+        debug_trace.logf("mcp", "workspace MCP choices unavailable err={t}", .{err});
         if (home != null) parts.choices = config_stamp.failure(err);
         var empty_workspace: project_config.WorkspaceParseResult = .{};
         try mergeNativeConfigs(alloc, &loaded, &profile, &empty_workspace);
@@ -274,7 +274,7 @@ pub fn loadHost(
             &inherited,
             try renderNotes(alloc, loaded.diagnostics.items),
         )) |_| return h else |err| {
-            debug_trace.logf("mcp", "MCP host not reloaded in place, starting a new one err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp", "MCP host not reloaded in place, starting a new one err={t}", .{err});
         }
     }
     // Once more right before a new host is built, on every way out of the
@@ -289,7 +289,7 @@ pub fn loadHost(
     // Servers shared with other fx sessions live under the profile's folder;
     // when it can't be named, each server stays in this process.
     const fx_home: ?[]u8 = profile_paths.rootDir(alloc, home) catch |err| blk: {
-        debug_trace.logf("mcp", "MCP servers run in this session reason=no fx home err={s}", .{@errorName(err)});
+        debug_trace.logf("mcp", "MCP servers run in this session reason=no fx home err={t}", .{err});
         if (err == error.OutOfMemory) return error.OutOfMemory;
         break :blk null;
     };
@@ -518,7 +518,7 @@ fn composeForInspection(
         // The host cannot start without the environment either, so there is
         // nothing it runs to match; the servers stay as configured.
         else => {
-            debug_trace.logf("mcp", "MCP inspection not composed: environment unavailable err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp", "MCP inspection not composed: environment unavailable err={t}", .{err});
             return;
         },
     };
@@ -661,8 +661,8 @@ fn freeConfigs(alloc: Allocator, configs: *std.ArrayList(McpServerConfig)) void 
 noinline fn logConfigFailure(action: []const u8, path: []const u8, err: anyerror) void {
     debug_trace.logf(
         "mcp",
-        "failed to {s} config {s}: {s}",
-        .{ action, path, @errorName(err) },
+        "failed to {s} config {s}: {t}",
+        .{ action, path, err },
     );
 }
 

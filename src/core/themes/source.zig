@@ -303,7 +303,7 @@ pub const PinnedSource = if (build_options.libfx) struct {
 fn hasThemeFileInDir(alloc: std.mem.Allocator, dir_path: []const u8, name: []const u8) !bool {
     var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), dir_path, .{}) catch |err| {
         if (err != error.FileNotFound and err != error.NotDir) {
-            debug_trace.logf("theme", "theme_dir_open_failed err={s}", .{@errorName(err)});
+            debug_trace.logf("theme", "theme_dir_open_failed err={t}", .{err});
         }
         return false;
     };

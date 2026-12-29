@@ -760,7 +760,7 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
         cfg.shell.layout.rows,
         cfg.fx_version,
     ) catch |err| {
-        debug_trace.logf("record", "startup recording failed err={s}", .{@errorName(err)});
+        debug_trace.logf("record", "startup recording failed err={t}", .{err});
         return record_tape.startFailure(err);
     };
 
@@ -779,7 +779,7 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
     // Asked before theme detection and the session load, so the terminal
     // answers while fx does them; `finishLaunchViewport` reads the answer.
     if (cfg.launch_cursor) |launch| cfg.terminal.askLaunchCursor(launch) catch |err| {
-        debug_trace.logf("render", "launch_cursor_query_failed err={s}", .{@errorName(err)});
+        debug_trace.logf("render", "launch_cursor_query_failed err={t}", .{err});
     };
 
     const truecolor = ui_render.truecolorSupportedForValues(
@@ -811,7 +811,7 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
             state.theme_background_probe_write_uncertain = probe.probe_write_uncertain;
             if (detected.known) ui_render.noteTerminalMode(detected.light);
             const resolved = state.theme_source.resolve(cfg.alloc, cfg.alloc, name, detected.light, .{ .truecolor = truecolor }) catch |err| blk: {
-                debug_trace.logf("theme", "custom_theme_resolve_failed name={s} err={s}", .{ name, @errorName(err) });
+                debug_trace.logf("theme", "custom_theme_resolve_failed name={s} err={t}", .{ name, err });
                 break :blk null;
             };
             if (if (resolved) |result| result.loaded() else null) |theme| {
@@ -1270,7 +1270,7 @@ pub fn writeLastShutdownReport(alloc: Allocator, trace: *ShutdownStageTrace) voi
     debug_trace.logf("shutdown", "stage_begin name=shutdown_report_write total_ms={d}", .{io_mod.awakeMilliTimestamp() - trace.started_ms});
     const write_started_ms = io_mod.awakeMilliTimestamp();
     writeLastShutdownReportInner(alloc, trace) catch |err| {
-        debug_trace.logf("shutdown", "last shutdown report write failed err={s}", .{@errorName(err)});
+        debug_trace.logf("shutdown", "last shutdown report write failed err={t}", .{err});
     };
     const now_ms = io_mod.awakeMilliTimestamp();
     debug_trace.logf("shutdown", "stage name=shutdown_report_write step_ms={d} total_ms={d}", .{ now_ms - write_started_ms, now_ms - trace.started_ms });
@@ -1785,7 +1785,7 @@ fn resumeStartRow(
     launch.prepareRequery();
     const prior_held_len = launch.heldBytes().len;
     terminal.askLaunchCursor(launch) catch |err| {
-        debug_trace.logf("render", "resume_cursor_query_failed err={s} fallback_row={d}", .{ @errorName(err), fallback_row });
+        debug_trace.logf("render", "resume_cursor_query_failed err={t} fallback_row={d}", .{ err, fallback_row });
         return fallback_row;
     };
     if (launch.waiting()) terminal.awaitLaunchCursorAnswer(launch);
@@ -1842,7 +1842,7 @@ fn adoptResumedLayout(shell: *TranscriptRuntime, read: anyerror!types.Layout) vo
     const layout = read catch |err| {
         if (!ui_terminal.isInvalidLayoutError(err)) return;
         shell.terminal_dimensions_invalid = true;
-        debug_trace.logf("resize", "invalid_dimensions err={s} prior_layout={d}x{d} after=job_control_resume", .{ @errorName(err), shell.layout.cols, shell.layout.rows });
+        debug_trace.logf("resize", "invalid_dimensions err={t} prior_layout={d}x{d} after=job_control_resume", .{ err, shell.layout.cols, shell.layout.rows });
         return;
     };
     // A tape replays its frames at the size its last resize frame names, so
@@ -2326,8 +2326,8 @@ pub fn feedLifecycleShadow(shell: *TranscriptRuntime, bytes: []const u8) void {
     if (shell.shadow_vt) |grid| {
         grid.feed(bytes) catch |err| debug_trace.logf(
             "render",
-            "lifecycle_shadow_feed_drop bytes={d} err={s}",
-            .{ bytes.len, @errorName(err) },
+            "lifecycle_shadow_feed_drop bytes={d} err={t}",
+            .{ bytes.len, err },
         );
     }
 }

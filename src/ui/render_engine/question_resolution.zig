@@ -155,7 +155,7 @@ fn writeMarkdownQuestion(
         if (err == error.InputPending) return error.InputPending;
         // The question still shows, as plain text, as it does when the
         // terminal is too narrow for its Markdown.
-        debug_trace.logf("question", "answered question markdown failed err={s}; drawn as plain text", .{@errorName(err)});
+        debug_trace.logf("question", "answered question markdown failed err={t}; drawn as plain text", .{err});
         return false;
     };
     defer alloc.free(rendered);

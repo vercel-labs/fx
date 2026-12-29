@@ -209,11 +209,11 @@ pub fn loadAll(alloc: Allocator, dir_path: []const u8) !Loaded {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".json")) continue;
         const group_id = entry.name[0 .. entry.name.len - ".json".len];
         const bytes = dir.readFileAlloc(io, entry.name, arena, .limited(max_record_bytes)) catch |err| {
-            debug_trace.logf("host", "host_record_skipped file={s} err={s}", .{ entry.name, @errorName(err) });
+            debug_trace.logf("host", "host_record_skipped file={s} err={t}", .{ entry.name, err });
             continue;
         };
         const record = decode(arena, group_id, bytes) catch |err| {
-            debug_trace.logf("host", "host_record_skipped file={s} err={s}", .{ entry.name, @errorName(err) });
+            debug_trace.logf("host", "host_record_skipped file={s} err={t}", .{ entry.name, err });
             continue;
         };
         try records.append(arena, record);
@@ -273,7 +273,7 @@ pub fn pruneOldest(alloc: Allocator, dir_path: []const u8, records: []const Reco
     var removed: usize = 0;
     for (stale) |group| {
         remove(alloc, dir_path, group) catch |err| {
-            debug_trace.logf("host", "host_record_prune_failed group={s} err={s}", .{ group, @errorName(err) });
+            debug_trace.logf("host", "host_record_prune_failed group={s} err={t}", .{ group, err });
             continue;
         };
         removed += 1;

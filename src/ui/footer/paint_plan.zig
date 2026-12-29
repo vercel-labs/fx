@@ -242,6 +242,29 @@ pub fn composeFooterFrame(
     input: FooterPlannerInput,
     plan: PaintPlan,
 ) !footer_viewport.ComposedFooterFrame {
+    if (input.approval) |approval| {
+        if (approval.request.file) |file_request| {
+            return composeFileApprovalFooterFrame(alloc, shell, input, plan, file_request);
+        }
+    }
+
+    if (input.ctx.transcript_depth.active()) {
+        return composeTranscriptViewerFooterFrame(alloc, shell, input, plan);
+    }
+
+    var frame = footer_viewport.ComposedFooterFrame{};
+    errdefer frame.deinit(alloc);
+    try composeFooterFrameInto(alloc, &frame, shell, input, plan);
+    return frame;
+}
+
+noinline fn composeFooterFrameInto(
+    alloc: Allocator,
+    frame: *footer_viewport.ComposedFooterFrame,
+    shell: *TranscriptRuntime,
+    input: FooterPlannerInput,
+    plan: PaintPlan,
+) !void {
     const rows = plan.footer;
     const ctx = input.ctx;
     const approval_active = input.approval != null;
@@ -255,25 +278,12 @@ pub fn composeFooterFrame(
         null;
     const compact_command_active = compact_command_menu != null;
 
-    if (approval_active) {
-        if (input.approval.?.request.file) |file_request| {
-            return composeFileApprovalFooterFrame(alloc, shell, input, plan, file_request);
-        }
-    }
-
-    if (ctx.transcript_depth.active()) {
-        return composeTranscriptViewerFooterFrame(alloc, shell, input, plan);
-    }
-
-    var frame = footer_viewport.ComposedFooterFrame{};
-    errdefer frame.deinit(alloc);
-
-    try pushSteeringRows(alloc, &frame, plan, ctx, shell.layout.cols);
+    try pushSteeringRows(alloc, frame, plan, ctx, shell.layout.cols);
 
     const needs_top_divider = !input.input_visible or input.composer_top_chrome_rows > 0;
     if (needs_top_divider) {
         var top_divider_row = try composeComposerTopDividerRow(alloc, shell.layout.cols);
-        try pushFooterBandRow(alloc, &frame, plan, rows.top_divider, &top_divider_row);
+        try pushFooterBandRow(alloc, frame, plan, rows.top_divider, &top_divider_row);
     }
 
     const base_row = rows.input_base;
@@ -286,7 +296,7 @@ pub fn composeFooterFrame(
             .start = selection.start,
             .end = selection.end,
         } else null;
-        const cursor = try composeAndPushVisibleInputRows(alloc, &frame, plan, base_row, input.input_summary, input.input_window, .{
+        const cursor = try composeAndPushVisibleInputRows(alloc, frame, plan, base_row, input.input_summary, input.input_window, .{
             .input = ctx.input.edit_state.input.items,
             .cursor = ctx.input.edit_state.cursor,
             .terminal_cols = shell.layout.cols,
@@ -303,7 +313,7 @@ pub fn composeFooterFrame(
     if (input.picker_rows > 0 and (approval_active or question_active or wait_card_active or compact_command_active or input.show_picker)) {
         if (input.input_visible) {
             var picker_divider = try row_text.composeDividerRow(alloc, shell.layout.cols);
-            try pushFooterBandRow(alloc, &frame, plan, rows.picker_divider, &picker_divider);
+            try pushFooterBandRow(alloc, frame, plan, rows.picker_divider, &picker_divider);
         }
 
         if (approval_active) {
@@ -316,15 +326,22 @@ pub fn composeFooterFrame(
                     shell.layout.rows,
                     approval_row_index,
                 );
-                try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + approval_row_index, &approval_row);
+                try pushFooterBandRow(alloc, frame, plan, rows.picker_start + approval_row_index, &approval_row);
             }
         } else if (question_projection) |projection| {
-            try pushQuestionPanelRows(alloc, &frame, plan, rows.picker_start, input.picker_rows, projection, shell.layout.cols);
+            try pushQuestionPanelRows(alloc, frame, plan, rows.picker_start, input.picker_rows, projection, shell.layout.cols);
         } else if (wait_card) |card| {
+            const text = try wait_card_ui.composePanelText(alloc, card, shell.layout.cols, input.picker_rows);
+            defer alloc.free(text);
+            var line_start: usize = 0;
             var card_row_index: u16 = 0;
             while (card_row_index < input.picker_rows) : (card_row_index += 1) {
-                var card_row = try wait_card_ui.composeRow(alloc, card, card_row_index, shell.layout.cols);
-                try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + card_row_index, &card_row);
+                const line = question_ui.nextPanelLine(text, &line_start);
+                var card_row: std.ArrayList(u8) = .empty;
+                defer card_row.deinit(alloc);
+                try row_text.appendClipped(alloc, &card_row, line, shell.layout.cols);
+                try card_row.appendSlice(alloc, ui_render.reset_style);
+                try pushFooterBandRow(alloc, frame, plan, rows.picker_start + card_row_index, &card_row);
             }
         } else if (compact_command_menu) |menu| {
             var menu_row_index: u16 = 0;
@@ -336,7 +353,7 @@ pub fn composeFooterFrame(
                     input.picker_rows,
                     shell.layout.cols,
                 );
-                try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + menu_row_index, &menu_row);
+                try pushFooterBandRow(alloc, frame, plan, rows.picker_start + menu_row_index, &menu_row);
             }
         } else if (input.picker_kind == .settings and ctx.settings_menu.active) {
             const prepared = settings_menu_presentation.prepareSettingsMenu(
@@ -351,7 +368,7 @@ pub fn composeFooterFrame(
                     &prepared,
                     menu_row_index,
                 );
-                try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + menu_row_index, &menu_row);
+                try pushFooterBandRow(alloc, frame, plan, rows.picker_start + menu_row_index, &menu_row);
             }
         } else if (input.picker_kind == .mcp and ctx.mcp_host_menu.active()) {
             frame.loading_marker_visible = input.picker_rows > 0 and ctx.mcp_host_menu.showsLoading();
@@ -362,12 +379,9 @@ pub fn composeFooterFrame(
                 shell.layout.cols,
                 input.picker_rows,
             );
-            defer {
-                for (menu_rows) |*menu_row| menu_row.deinit(alloc);
-                alloc.free(menu_rows);
-            }
+            defer freeComposedRows(alloc, menu_rows);
             for (menu_rows, 0..) |*menu_row, menu_row_index| {
-                try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + @as(u16, @intCast(menu_row_index)), menu_row);
+                try pushFooterBandRow(alloc, frame, plan, rows.picker_start + @as(u16, @intCast(menu_row_index)), menu_row);
             }
         } else if (experiment_build.included and input.picker_kind == .monitors and ctx.monitor_menu.active()) {
             const menu_rows = try monitor_menu_presentation.composeRows(
@@ -376,12 +390,9 @@ pub fn composeFooterFrame(
                 shell.layout.cols,
                 input.picker_rows,
             );
-            defer {
-                for (menu_rows) |*menu_row| menu_row.deinit(alloc);
-                alloc.free(menu_rows);
-            }
+            defer freeComposedRows(alloc, menu_rows);
             for (menu_rows, 0..) |*menu_row, menu_row_index| {
-                try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + @as(u16, @intCast(menu_row_index)), menu_row);
+                try pushFooterBandRow(alloc, frame, plan, rows.picker_start + @as(u16, @intCast(menu_row_index)), menu_row);
             }
         } else if (input.picker_kind == .help and ctx.help_menu.active) {
             var menu_row_index: u16 = 0;
@@ -393,7 +404,7 @@ pub fn composeFooterFrame(
                     shell.layout.cols,
                     input.picker_rows,
                 );
-                try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + menu_row_index, &menu_row);
+                try pushFooterBandRow(alloc, frame, plan, rows.picker_start + menu_row_index, &menu_row);
             }
         } else if (input.picker_kind == .sessions and ctx.session_menu.active) {
             frame.loading_marker_visible = input.picker_rows > 0 and ctx.session_menu.showsOpening();
@@ -406,7 +417,7 @@ pub fn composeFooterFrame(
                     shell.layout.cols,
                     input.picker_rows,
                 );
-                try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + menu_row_index, &menu_row);
+                try pushFooterBandRow(alloc, frame, plan, rows.picker_start + menu_row_index, &menu_row);
             }
         } else if (input.picker_kind == .fork and ctx.fork_menu.active()) {
             var menu_row_index: u16 = 0;
@@ -418,7 +429,7 @@ pub fn composeFooterFrame(
                     shell.layout.cols,
                     input.picker_rows,
                 );
-                try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + menu_row_index, &menu_row);
+                try pushFooterBandRow(alloc, frame, plan, rows.picker_start + menu_row_index, &menu_row);
             }
         } else if (input.picker_kind == .agents and ctx.agents_menu.active()) {
             var menu_row_index: u16 = 0;
@@ -430,7 +441,7 @@ pub fn composeFooterFrame(
                     shell.layout.cols,
                     input.picker_rows,
                 );
-                try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + menu_row_index, &menu_row);
+                try pushFooterBandRow(alloc, frame, plan, rows.picker_start + menu_row_index, &menu_row);
             }
         } else if (input.picker_kind == .models and ctx.model_menu.active) {
             prepared_model_menu = model_menu_presentation.prepareModelMenu(
@@ -446,7 +457,7 @@ pub fn composeFooterFrame(
                     prepared,
                     menu_row_index,
                 );
-                try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + menu_row_index, &menu_row);
+                try pushFooterBandRow(alloc, frame, plan, rows.picker_start + menu_row_index, &menu_row);
             }
         } else if (input.picker_kind == .effort and ctx.effort_menu.active) {
             var menu_row_index: u16 = 0;
@@ -458,10 +469,10 @@ pub fn composeFooterFrame(
                     shell.layout.cols,
                     input.picker_rows,
                 );
-                try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + menu_row_index, &menu_row);
+                try pushFooterBandRow(alloc, frame, plan, rows.picker_start + menu_row_index, &menu_row);
             }
         } else if (input.picker_kind == .usage and ctx.usage_menu.active) {
-            try composeAndPushUsageMenuRows(alloc, &frame, plan, rows.picker_start, input.picker_rows, shell.layout.cols, ctx.usage_menu);
+            try composeAndPushUsageMenuRows(alloc, frame, plan, rows.picker_start, input.picker_rows, shell.layout.cols, ctx.usage_menu);
         } else if (input.picker_kind == .skills and ctx.skills_menu.active) {
             var prepared = try skills_menu_presentation.prepareInlineSkillsMenu(
                 alloc,
@@ -479,7 +490,7 @@ pub fn composeFooterFrame(
                 );
                 try pushFooterBandRow(
                     alloc,
-                    &frame,
+                    frame,
                     plan,
                     rows.picker_start + menu_row_index,
                     &menu_row,
@@ -495,7 +506,7 @@ pub fn composeFooterFrame(
                     input.picker_rows,
                     shell.layout.cols,
                 );
-                try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + auth_row_index, &auth_row);
+                try pushFooterBandRow(alloc, frame, plan, rows.picker_start + auth_row_index, &auth_row);
             }
             if (picker_presentation.authPickerQueryCursorColumn(ctx.auth_picker, shell.layout.cols)) |column| {
                 if (plan.footer_band.containsRow(rows.picker_start)) {
@@ -525,7 +536,7 @@ pub fn composeFooterFrame(
                     var menu_row_index: u16 = 0;
                     while (menu_row_index < layout.row_count) : (menu_row_index += 1) {
                         var menu_row = try menu_frame.composePreparedRow(alloc, spec, menu_layout, menu_row_index);
-                        try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + menu_row_index, &menu_row);
+                        try pushFooterBandRow(alloc, frame, plan, rows.picker_start + menu_row_index, &menu_row);
                     }
                 } else {
                     const selected = input.picker_selection_index % count;
@@ -539,17 +550,17 @@ pub fn composeFooterFrame(
                     var match_idx = window.start;
                     while (match_idx < window.end) : (match_idx += 1) {
                         var slash_row = try picker_presentation.composeMixedSlashCompletionOptionRow(alloc, ctx.slash_registry, slash_prefix, ctx.skills_menu.items, match_idx, match_idx == selected, input.picker_start_col, command_width, shell.layout.cols);
-                        try pushFooterBandRow(alloc, &frame, plan, row, &slash_row);
+                        try pushFooterBandRow(alloc, frame, plan, row, &slash_row);
                         row += 1;
                     }
                     if (item_rows < input.picker_rows) {
                         var more_row = try picker_presentation.composeListMoreRow(alloc, input.picker_start_col, count - window.end, shell.layout.cols);
-                        try pushFooterBandRow(alloc, &frame, plan, row, &more_row);
+                        try pushFooterBandRow(alloc, frame, plan, row, &more_row);
                     }
                 }
             }
         } else if (paints_mention_list and input.picker_kind == .file and ctx.mention.agentCount() > 0) {
-            try paintMentionList(alloc, &frame, plan, ctx, input, rows.picker_start, shell.layout.cols);
+            try paintMentionList(alloc, frame, plan, ctx, input, rows.picker_start, shell.layout.cols);
         } else if (input.picker_kind == .file and input.file_picker_items.len > 0) {
             const selected = input.picker_selection_index % input.file_picker_items.len;
             var row = rows.picker_start;
@@ -562,12 +573,12 @@ pub fn composeFooterFrame(
             const start_col = picker_presentation.filePickerStartColumn(input.picker_start_col, items, shown_status, shell.layout.cols);
             if (shown_status) |status| {
                 var status_row = try picker_presentation.composePickerOptionRow(alloc, .file, start_col, status, false, shell.layout.cols);
-                try pushFooterBandRow(alloc, &frame, plan, row, &status_row);
+                try pushFooterBandRow(alloc, frame, plan, row, &status_row);
                 row += 1;
             }
             for (items, window.start..) |item, i| {
                 var picker_row = try picker_presentation.composeFilePickerOptionRow(alloc, start_col, item, ctx.file_completion_has_selection and i == selected, shell.layout.cols);
-                try pushFooterBandRow(alloc, &frame, plan, row, &picker_row);
+                try pushFooterBandRow(alloc, frame, plan, row, &picker_row);
                 row += 1;
             }
         } else if (input.picker_items.len > 0) {
@@ -579,7 +590,7 @@ pub fn composeFooterFrame(
             for (input.picker_items[window.start..window.end], window.start..) |item, i| {
                 const annotation = if (i < input.picker_annotations.len) input.picker_annotations[i] else "";
                 var picker_row = try picker_presentation.composePickerOptionRowAnnotated(alloc, input.picker_kind, input.picker_start_col, item, annotation, label_column_width, i == selected, shell.layout.cols);
-                try pushFooterBandRow(alloc, &frame, plan, row, &picker_row);
+                try pushFooterBandRow(alloc, frame, plan, row, &picker_row);
                 row += 1;
             }
             const picker_end = rows.picker_start + input.picker_rows;
@@ -588,7 +599,7 @@ pub fn composeFooterFrame(
                 for (input.picker_detail_lines) |detail| {
                     if (row >= picker_end) break;
                     var detail_row = try picker_presentation.composePickerDetailRow(alloc, input.picker_start_col, detail, shell.layout.cols);
-                    try pushFooterBandRow(alloc, &frame, plan, row, &detail_row);
+                    try pushFooterBandRow(alloc, frame, plan, row, &detail_row);
                     row += 1;
                 }
             }
@@ -596,10 +607,10 @@ pub fn composeFooterFrame(
             const status = ctx.file_completion_status orelse picker_presentation.filePickerStatusLabel(input.picker_loading, input.picker_failed);
             const start_col = picker_presentation.filePickerStartColumn(input.picker_start_col, &.{}, status, shell.layout.cols);
             var status_row = try picker_presentation.composePickerOptionRow(alloc, .file, start_col, status, false, shell.layout.cols);
-            try pushFooterBandRow(alloc, &frame, plan, rows.picker_start, &status_row);
+            try pushFooterBandRow(alloc, frame, plan, rows.picker_start, &status_row);
         } else {
             var status_row = try picker_presentation.composePickerStatusRowWithProvider(alloc, input.picker_kind, ctx.model_picker_stage, ctx.provider_picker_stage, input.picker_loading, input.picker_failed, input.picker_start_col, shell.layout.cols);
-            try pushFooterBandRow(alloc, &frame, plan, rows.picker_start, &status_row);
+            try pushFooterBandRow(alloc, frame, plan, rows.picker_start, &status_row);
         }
     }
 
@@ -608,7 +619,7 @@ pub fn composeFooterFrame(
         try row_text.composeDividerRow(alloc, shell.layout.cols)
     else
         .empty;
-    try pushFooterBandRow(alloc, &frame, plan, rows.bottom_divider, &bottom_row);
+    try pushFooterBandRow(alloc, frame, plan, rows.bottom_divider, &bottom_row);
 
     var danger_status_visible = false;
     var hint_row_is_status_line = false;
@@ -674,7 +685,21 @@ pub fn composeFooterFrame(
         try input_presentation.composeUsageMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, ctx.usage_menu)
     else if (input.show_picker and input.picker_kind == .slash and input.slash_menu_layout != null)
         try input_presentation.composeSlashMenuHintRow(alloc, shell.layout.cols)
-    else blk: {
+    else if (wait_card) |card| blk: {
+        var card_view: wait_card_ui.View = undefined;
+        try wait_card_ui.viewFor(card, &card_view);
+        var hint_ctx = ctx;
+        hint_ctx.question = question_ui.panelProjection(card_view.panel);
+        hint_ctx.wait_card = null;
+        hint_row_is_status_line = true;
+        break :blk try input_presentation.composeHintRow(
+            alloc,
+            approval_active,
+            hint_ctx,
+            signInOnScreen(input),
+            shell.layout.cols,
+        );
+    } else blk: {
         hint_row_is_status_line = true;
         danger_status_visible = input_presentation.dangerStatusText(
             approval_active,
@@ -696,7 +721,7 @@ pub fn composeFooterFrame(
     // unless `status_note_replaces_hint` is set (e.g. while orphan control-string discard is ignoring plain keys, RULES D9).
     const keep_hint_row = (approval_active and !ctx.status_note_replaces_hint) or ctx.ctrl_c_pending;
     if (!hint_row_is_status_line) try input_presentation.addStatusNote(alloc, &hint_row, ctx, shell.layout.cols, keep_hint_row);
-    try pushFooterBandRow(alloc, &frame, plan, rows.hint, &hint_row);
+    try pushFooterBandRow(alloc, frame, plan, rows.hint, &hint_row);
 
     if (input.input_visible) {
         frame.cursor = .{ .row = cursor_row, .col = cursor_col };
@@ -707,7 +732,11 @@ pub fn composeFooterFrame(
         frame.cursor = .{ .row = lastFooterRowOnScreen(rows, shell.layout.rows), .col = 1 };
         frame.cursor_visible = false;
     }
-    return frame;
+}
+
+noinline fn freeComposedRows(alloc: Allocator, rows: []std.ArrayList(u8)) void {
+    for (rows) |*row| row.deinit(alloc);
+    alloc.free(rows);
 }
 
 fn composeTranscriptViewerFooterFrame(

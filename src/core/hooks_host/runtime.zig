@@ -392,7 +392,7 @@ pub const Runtime = struct {
             return;
         };
         const line = runLogLine(self.alloc, ev, outcome) catch |err| {
-            debug_trace.logf("hooks", "dropped hook run log line: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped hook run log line: {t}", .{err});
             return;
         };
         defer self.alloc.free(line);
@@ -409,7 +409,7 @@ pub const Runtime = struct {
                 debug_trace.logf("hooks", "dropped kind=run log line bytes={d} reason=not a regular file", .{line.len});
                 return;
             }
-            debug_trace.logf("hooks", "dropped hook run log line: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped hook run log line: {t}", .{err});
         };
     }
 
@@ -454,7 +454,7 @@ pub const Runtime = struct {
             self.detached_running -= 1;
             job.arena.deinit();
             self.alloc.destroy(job);
-            debug_trace.logf("hooks", "dropped background {s} hooks: {s}", .{ label, @errorName(err) });
+            debug_trace.logf("hooks", "dropped background {s} hooks: {t}", .{ label, err });
             return;
         };
     }
@@ -767,7 +767,7 @@ pub const Runtime = struct {
         if (entry.info.surface == .subagent) return;
         if (!self.enabled) return;
         const project = project_dir catch |err| {
-            debug_trace.logf("hooks", "dropped SessionEnd hooks for {s}: {s}", .{ entry.info.session_id, @errorName(err) });
+            debug_trace.logf("hooks", "dropped SessionEnd hooks for {s}: {t}", .{ entry.info.session_id, err });
             return;
         };
         var arena = std.heap.ArenaAllocator.init(self.alloc);
@@ -794,7 +794,7 @@ pub const Runtime = struct {
         // Only an exit reaches here: the early return above took every other end, so the deadline is set.
         var budget = ExitBudget{ .inner = self.native.host(), .deadline_ms = deadline.? };
         const outcome = self.dispatchOn(arena.allocator(), event, entry.info.trust_required, null, budget.host()) catch |err| {
-            debug_trace.logf("hooks", "dropped SessionEnd hooks for {s}: {s}", .{ entry.info.session_id, @errorName(err) });
+            debug_trace.logf("hooks", "dropped SessionEnd hooks for {s}: {t}", .{ entry.info.session_id, err });
             return;
         };
         // No surface can show a notice once its session has ended, so each notice is traced instead.
@@ -1086,7 +1086,7 @@ fn detachedMain(self: *Runtime, job: *DetachedJob) void {
     defer run_arena.deinit();
     // The exit cancels a background run (see `deinit`), so exit does not wait out the hook's timeout.
     const maybe_outcome = self.dispatch(run_arena.allocator(), job.event, job.trust_required, &self.exiting) catch |err| {
-        debug_trace.logf("hooks", "dropped background {s} hooks: {s}", .{ label, @errorName(err) });
+        debug_trace.logf("hooks", "dropped background {s} hooks: {t}", .{ label, err });
         return;
     };
     const outcome = maybe_outcome orelse return;

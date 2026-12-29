@@ -1033,7 +1033,7 @@ const Apply = struct {
         const temp_name = try self.tempName();
         const mode: std.posix.mode_t = if (file.mode & 0o111 != 0) 0o755 else 0o644;
         var renamed = false;
-        defer if (!renamed) parent.deleteFile(io, temp_name) catch |err| debug_trace.logf("remote run", "event=temp_cleanup_failed reason={s}", .{@errorName(err)});
+        defer if (!renamed) parent.deleteFile(io, temp_name) catch |err| debug_trace.logf("remote run", "event=temp_cleanup_failed reason={t}", .{err});
         try writeTemp(parent, temp_name, mode, file, iterator);
 
         const new_sha = try hashNamed(parent, temp_name);
