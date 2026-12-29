@@ -549,14 +549,14 @@ test "the space after a pasted image counts as the first space typed after it, a
     defer runtime.deinit(alloc);
     try setDraftWithSeparatedImage(&runtime, alloc, "", "");
 
-    try runtime.insertionState().insertByte(alloc, 'a');
+    try runtime.insertionState().insertSlice(alloc, "a");
     try std.testing.expectEqualStrings("[Image #1] a", runtime.edit_state.input.items);
     try std.testing.expect(try runtime.undoState().undo(alloc));
     try std.testing.expectEqualStrings("[Image #1] ", runtime.edit_state.input.items);
 
-    try runtime.insertionState().insertByte(alloc, ' ');
+    try runtime.insertionState().insertSlice(alloc, " ");
     try std.testing.expectEqualStrings("[Image #1] ", runtime.edit_state.input.items);
-    try runtime.insertionState().insertByte(alloc, ' ');
+    try runtime.insertionState().insertSlice(alloc, " ");
     try std.testing.expectEqualStrings("[Image #1]  ", runtime.edit_state.input.items);
 }
 
@@ -718,7 +718,7 @@ test "deleting a pasted image takes the space fx added after it, from either sid
 
     // A space the person claimed is theirs, and Backspace takes only it.
     try setDraftWithSeparatedImage(&runtime, alloc, "", "");
-    try runtime.insertionState().insertByte(alloc, ' ');
+    try runtime.insertionState().insertSlice(alloc, " ");
     try std.testing.expect(runtime.deletionState(null).delete(alloc, .character_left));
     try std.testing.expectEqualStrings("[Image #1]", runtime.edit_state.input.items);
 }

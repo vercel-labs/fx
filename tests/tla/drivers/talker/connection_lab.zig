@@ -43,8 +43,6 @@ const max_inputs = 2;
 const main_input: u64 = 99;
 const Provider = enum { codex, grok };
 
-const LabError = error{ LabFailed, OutOfMemory };
-
 const Collector = struct {
     io: std.Io,
     mutex: std.Io.Mutex = .init,

@@ -114,7 +114,7 @@ pub fn resolveLiveToolActionFor(
 test "a hosted run's turn context leaves saving to the child's own agent" {
     var turn = TurnContext.initHosted(std.testing.allocator, 8);
     defer turn.deinit();
-    try std.testing.expect(turn.isHosted());
+    try std.testing.expect(turn.child == null);
     try turn.beginTurn();
     try std.testing.expectError(error.ChildCapabilityUnavailable, turn.childCapability());
     const saved: types.HistoryTurn = .{ .assistant = .{
@@ -387,8 +387,6 @@ pub const TurnContext = struct {
     /// This work's turn id in `turn_marks`: each work of the slot takes the
     /// next (`Owner.markNext`).
     host_turn: u64 = 0,
-    /// This child's event queue, which only the main loop drains.
-    /// Borrowed from the subagent host for the turn.
     failure_diagnostic: ?types.ModelFailureDiagnostic = null,
     /// True when this turn completed after at least one automatic retry.
     recovered_from_retry: bool = false,
@@ -472,11 +470,6 @@ pub const TurnContext = struct {
         self.turn_capture.reach(context, dir, tool_name, &self.capture_lock);
     }
 
-    /// True when the child's own agent holds the session.
-    pub fn isHosted(self: *const TurnContext) bool {
-        return self.child == null;
-    }
-
     /// Whether a hosted turn may begin now (`begin_fn`). True when nothing asks.
     pub fn hostedTurnBegins(self: *TurnContext) bool {
         const begin = self.begin_fn orelse return true;
@@ -541,14 +534,7 @@ pub const TurnContext = struct {
         return self.hosted_worker orelse &self.worker;
     }
 
-    pub fn appendLiveText(_: *TurnContext, _: []const u8) void {}
-
-    pub fn appendLiveEvent(
-        _: *TurnContext,
-        _: worker_runtime.WorkerEvent,
-    ) void {}
-
-    pub fn resolveLiveAuthority(
+    fn resolveLiveAuthority(
         self: *TurnContext,
         alloc: Allocator,
     ) authority_mod.Error!authority_mod.Snapshot {
@@ -570,10 +556,6 @@ pub const TurnContext = struct {
         const self: *TurnContext = @ptrCast(@alignCast(raw));
         const resolver = self.live_authority orelse return error.HostAuthorityUnavailable;
         return livePermissionModeFor(resolver, self.child_id orelse return error.ChildNotAttached, null, alloc);
-    }
-
-    pub fn toolActivityRecorder(self: *TurnContext) runtime_deps.ToolActivityRecorder {
-        return .{ .context = self, .record_fn = recordToolActivity };
     }
 
     /// The parent answers, and its approval only runs the exact call through
@@ -701,13 +683,6 @@ pub const TurnContext = struct {
             target_kind,
         );
     }
-
-    fn recordToolActivity(
-        _: *anyopaque,
-        _: []const u8,
-        _: []const u8,
-        _: runtime_deps.ToolActivityPhase,
-    ) !void {}
 
     pub fn registerApproval(
         self: *TurnContext,

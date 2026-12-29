@@ -143,24 +143,6 @@ fn writeTranscriptBytesInternal(
     requestTranscriptPaint(self, record, dirty_entry_id);
 }
 
-fn recordTranscriptFrameInvalidation(self: anytype, reason: render_engine.paint_plan.FrameInvalidationReason) void {
-    if (self.layout.rows == 0) return;
-    const Shell = @TypeOf(self.*);
-    if (comptime !@hasDecl(Shell, "recordFrameInvalidation")) return;
-    const top = if (self.owned_top_row == 0 or self.owned_top_row > self.layout.rows) @as(u16, 1) else self.owned_top_row;
-    self.recordFrameInvalidation(.{
-        .reason = reason,
-        .top = top,
-        .bottom = self.layout.rows,
-    }) catch |err| {
-        debug_trace.logf(
-            "frame_plan",
-            "transcript_invalidation_drop reason={s} top={d} bottom={d} err={s}",
-            .{ @tagName(reason), top, self.layout.rows, @errorName(err) },
-        );
-    };
-}
-
 pub fn writeTranscript(self: anytype, alloc: Allocator, metrics: *Metrics, text: []const u8, record: bool) !void {
     _ = try writeTranscriptReturningEntryIdClassified(self, alloc, metrics, text, record, .unknown_raw);
 }
@@ -200,25 +182,6 @@ pub fn writeTranscriptReturningEntryIdClassified(
     );
     self.forgetShimmer();
     return entry_id;
-}
-
-pub fn reconstructivePaint(self: anytype, alloc: Allocator, metrics: *Metrics) !void {
-    _ = metrics;
-    debug_trace.logf("reconstructive", "enter cols={d} rows={d} content_bottom={d} entries={d} cap={d}", .{ self.layout.cols, self.layout.rows, self.layout.content_bottom, self.notebook.entries.items.len, self.notebook.max_transcript_bytes });
-    try self.ensurePaintReservation(alloc);
-    try self.rebuildTranscriptCacheFromEntries(alloc, "reconstructive paint");
-    self.recomputeCursorFromTranscript();
-    self.pending_scroll_compact = false;
-    self.invalidateTranscriptAnchor("reconstructive_paint");
-    self.viewport_clear_pending = true;
-    requestTranscriptPaint(self, false, null);
-    recordTranscriptFrameInvalidation(self, .diagnostic_wipe);
-    debug_trace.logf(
-        "frame_plan",
-        "reconstructive_paint_frame_deferred rows={d} entries={d}",
-        .{ self.layout.rows, self.notebook.entries.items.len },
-    );
-    debug_trace.logf("reconstructive", "exit cursor={d},{d} viewport_top={d} transcript_bytes={d} replaceable={s}", .{ self.cursor_row, self.cursor_col, self.viewport_top_row, self.notebook.transcript.items.len, if (self.notebook.replaceable_last_line) "true" else "false" });
 }
 
 test "long reply burst: writeTranscriptBytes overflow skips walking scrolled-off lines" {

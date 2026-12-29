@@ -68,10 +68,6 @@ pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
     return true;
 }
 
-pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
-    return false;
-}
-
 test "vision decode failure says how to fix the call" {
     const alloc = std.testing.allocator;
     const decoded = try decode(.{ .allocator = alloc }, "{\"image_ids\":[1],\"paths\":[\"a.png\"],\"focus\":\"read it\"}");

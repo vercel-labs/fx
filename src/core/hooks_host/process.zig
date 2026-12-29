@@ -259,17 +259,6 @@ pub fn argvBytes(argv: []const []const u8) usize {
     return total;
 }
 
-/// Closes the pipes a child still holds, for a child that never reaches the readers. Each field is set
-/// to null, so the reap that follows does not close it again.
-fn closeChildPipes(io: std.Io, child: *std.process.Child) void {
-    if (child.stdin) |file| file.close(io);
-    child.stdin = null;
-    if (child.stdout) |file| file.close(io);
-    child.stdout = null;
-    if (child.stderr) |file| file.close(io);
-    child.stderr = null;
-}
-
 /// One non-blocking look at whether the hook has exited.
 const Poll = union(enum) {
     running,
