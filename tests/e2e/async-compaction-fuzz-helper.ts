@@ -438,17 +438,31 @@ export function waitForFileMatch(
   if (predicate(readSafe())) return Promise.resolve(true);
   return new Promise<boolean>((res) => {
     let settled = false;
+    let fileWatcher: ReturnType<typeof watch> | undefined;
     const finish = (matched: boolean) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      watcher.close();
+      fileWatcher?.close();
+      dirWatcher.close();
       res(matched);
     };
     const check = () => {
+      if (settled) return;
+      if (!fileWatcher && existsSync(filePath)) {
+        try {
+          fileWatcher = watch(filePath, check);
+          fileWatcher.on("error", () => {
+            fileWatcher?.close();
+            fileWatcher = undefined;
+          });
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+        }
+      }
       if (predicate(readSafe())) finish(true);
     };
-    const watcher = watch(dirname(filePath), check);
+    const dirWatcher = watch(dirname(filePath), check);
     const timer = setTimeout(() => finish(predicate(readSafe())), deadlineMs);
     check();
   });

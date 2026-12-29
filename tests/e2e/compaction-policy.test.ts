@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { compactionRecordPath, endedLogLines, logLines, rebuildLog, sessionDir } from "./saved-sessions";
 import { createConfiguredProviderFixture, toolCompletion } from "./fixtures/chat-completions";
 import { endPending, untilStopped } from "./fixtures/held-replies";
@@ -2394,23 +2394,7 @@ function readTraceSafe(tracePath: string): string {
 }
 
 function waitForTraceMatch(tracePath: string, predicate: (text: string) => boolean, deadlineMs: number): Promise<boolean> {
-  if (predicate(readTraceSafe(tracePath))) return Promise.resolve(true);
-  return new Promise<boolean>((res) => {
-    let settled = false;
-    const finish = (matched: boolean) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      watcher.close();
-      res(matched);
-    };
-    const check = () => {
-      if (predicate(readTraceSafe(tracePath))) finish(true);
-    };
-    const watcher = watch(dirname(tracePath), check);
-    const timer = setTimeout(() => finish(predicate(readTraceSafe(tracePath))), deadlineMs);
-    check();
-  });
+  return waitForFileMatch(tracePath, predicate, deadlineMs);
 }
 
 function countOccurrences(haystack: string, needle: string): number {
@@ -3501,14 +3485,23 @@ asyncCompactionTest(
     let currentPromptTag = "";
     let lastAgentCall: CapturedGatewayCall | undefined;
     let activeSeedTracePath = "";
+    let traceProcessOffset = 0;
 
     const isLatestCompactionBackground = (): boolean => {
       if (!holdNextCompaction || !activeSeedTracePath) return false;
-      const t = readTraceSafe(activeSeedTracePath);
+      const t = readTraceSafe(activeSeedTracePath).slice(traceProcessOffset);
       const starts = [...t.matchAll(/event=provider_start turn_id=(\d+) step_id=(\d+)/g)];
       const last = starts.at(-1);
       if (!last) return false;
-      return t.includes(`event=bg_launch turn_id=${last[1]} step_id=${last[2]}`);
+      const [, tid, sid] = last;
+      const launchIdx = t.lastIndexOf(`event=bg_launch turn_id=${tid} step_id=${sid}`);
+      if (launchIdx === -1) return false;
+      if (t.includes(`event=bg_done turn_id=${tid} step_id=${sid}`, launchIdx)) return false;
+      const decisionRe = new RegExp(`event=decision turn_id=${tid} step_id=${sid}\\b[^\\n]*\\bdecision=(\\w+)`, "g");
+      if ([...t.matchAll(decisionRe)].at(-1)?.[1] === "compact") return false;
+      const lastLaunchIdx = t.lastIndexOf("event=bg_launch ");
+      if (/event=decision\b[^\n]*\bdecision=compact\b/.test(t.slice(Math.max(launchIdx, lastLaunchIdx)))) return false;
+      return true;
     };
 
     const gateway = startAsyncCompactionGateway((call) => {
@@ -3590,6 +3583,7 @@ asyncCompactionTest(
         pendingBgGate = asyncDeferred<HeldBg>();
         holdNextCompaction = true;
         activeSeedTracePath = seedTracePath;
+        traceProcessOffset = 0;
         queuedReads = [];
         currentPromptTag = "";
         lastAgentCall = undefined;
@@ -3764,6 +3758,7 @@ asyncCompactionTest(
               const closed = await acp.close();
               expect(closed.exitCode, `${stepLabel}: close failed`).toBe(0);
               expect(closed.stderr, `${stepLabel}: panic on close`).not.toMatch(PANIC_RE);
+              traceProcessOffset = readTraceSafe(seedTracePath).length;
               assertWholeLog(logPath, stepLabel);
               acp = await openAsyncAcp(template.cwd, env);
               await acp.loadSession(sessionId, template.cwd);
