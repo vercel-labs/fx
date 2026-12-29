@@ -2,6 +2,7 @@ const std = @import("std");
 const build_options = @import("build_options");
 const io_mod = @import("io.zig");
 const profile_paths = @import("profile_paths.zig");
+const text_utils = @import("text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -854,9 +855,12 @@ const TraceLine = struct {
     noinline fn end(line: *TraceLine) void {
         defer line.out.deinit();
         if (line.failed) return;
+        var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+        defer arena.deinit();
+        const masked = text_utils.maskSecretsCutShortQuiet(arena.allocator(), line.out.written()) catch return;
         var safe: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
         defer safe.deinit();
-        writeTerminalSafeTraceLine(&safe.writer, line.out.written()) catch return;
+        writeTerminalSafeTraceLine(&safe.writer, masked) catch return;
         safe.writer.writeByte('\n') catch return;
         writeLine(safe.written());
     }
@@ -2159,4 +2163,16 @@ test "packed trace {t} defers error-name lookup past enabled and scope checks an
 
     // 1 + 2 + 1 = 4 deferred error-name lookups across the three enabled {t} lines.
     try std.testing.expectEqual(before_enabled + 4, testDeferredErrorNameCount());
+}
+
+test "single_url_rule: debug trace masks URLs without recursing" {
+    const alloc = std.testing.allocator;
+    var tf = try TestTraceFile.start(alloc, "url-mask.log", "core");
+    defer tf.deinit(alloc);
+    logf("core", "seen={s}", .{"https://tok_test_DT1@example.com/y"});
+    const content = try tf.finish(alloc, 8192);
+    defer alloc.free(content);
+    try std.testing.expect(std.mem.find(u8, content, "https://[redacted]@example.com/y") != null);
+    try std.testing.expect(std.mem.find(u8, content, "tok_test_DT1") == null);
+    try std.testing.expect(std.mem.find(u8, content, "secret_redacted_v1") == null);
 }

@@ -1203,7 +1203,7 @@ fn expectReaderLaws(alloc: Allocator, text: []const u8, marker: ?[]const u8) !vo
     for (output) |byte| try std.testing.expect(byte >= 0x20 and byte != 0x7f);
     switch (url_reader.read(text)) {
         .unreadable => try std.testing.expectEqualStrings("[redacted URL]", output),
-        .url => try std.testing.expect(output.len <= text.len + std.mem.count(u8, output, "[redacted]") * "[redacted]".len),
+        .url => try std.testing.expect(output.len <= text.len + std.mem.count(u8, output, "[redacted]") * "[redacted]".len or std.mem.eql(u8, output, "[redacted URL]")),
     }
     // F4: showing the output again changes nothing.
     var again: std.Io.Writer.Allocating = .init(alloc);
@@ -1212,4 +1212,77 @@ fn expectReaderLaws(alloc: Allocator, text: []const u8, marker: ?[]const u8) !vo
     try std.testing.expectEqualStrings(output, again.written());
     // F3: a shown host is the host the fetch reads, and a URL the fetch takes reads.
     _ = try expectReaderMatchesFetch(alloc, text);
+}
+
+test "single_url_rule: seeded url fuzz checks laws and trace" {
+    const text_utils = @import("../../core/shared/text_utils.zig");
+    const debug_trace = @import("../../core/shared/debug_trace.zig");
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var tf = try debug_trace.TestTraceFile.start(alloc, "url-fuzz.log", "core");
+    defer tf.deinit(alloc);
+    var prng = std.Random.DefaultPrng.init(0x2026_1229);
+    const rng = prng.random();
+    const schemes = [_][]const u8{ "http://", "https://", "https:/", "https:\\\\", "https:", "postgres://" };
+    const normal_hosts = [_][]const u8{ "example.com", "a.b.example" };
+    const odd_hosts = [_][]const u8{ "example.com:8080", "user:1234", "[::1]", "a.", ".a", "" };
+    const paths = [_][]const u8{ "", "/", "/p/item", "/@writer/post", "/react@18/index.js", "/My%20File.md", "/caf\u{e9}/menu", "/a%40b" };
+    const uis = [_][]const u8{ "U@", "user:P@", "user:p@P@", "user:12'P@", "U:P%40@", "TOKEN=U@", "u:password=P@" };
+    const tails = [_][]const u8{ "/x;token=", "?token=", "#token=#", "?sig%20=", "/r/http://user:", "?next=https%3A%2F%2Fevil.com%3Ftoken%3D" };
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+    var into_buf: [513]u8 = undefined;
+    for (0..2000) |i| {
+        buf.clearRetainingCapacity();
+        const mode = rng.uintLessThan(usize, 6);
+        const host = normal_hosts[rng.uintLessThan(usize, normal_hosts.len)];
+        const scheme = if (mode == 5) schemes[rng.uintLessThan(usize, schemes.len)] else if (rng.boolean()) "https://" else "http://";
+        try buf.appendSlice(alloc, scheme);
+        switch (mode) {
+            0 => {
+                const ui = uis[rng.uintLessThan(usize, uis.len)];
+                const pos = std.mem.findAny(u8, ui, "UP").?;
+                try buf.print(alloc, "{s}{s}{s}{s}{s}", .{ ui[0..pos], fuzz_marker, ui[pos..], host, paths[rng.uintLessThan(usize, paths.len)] });
+                if (i % 17 == 0) {
+                    try buf.append(alloc, '/');
+                    try buf.appendNTimes(alloc, 'a', 520);
+                }
+            },
+            1 => try buf.print(alloc, "{s}/{s}A@other.com", .{ odd_hosts[rng.uintLessThan(usize, odd_hosts.len)], fuzz_marker }),
+            2 => {
+                try buf.appendSlice(alloc, host);
+                if (i % 17 == 0) {
+                    try buf.append(alloc, '/');
+                    try buf.appendNTimes(alloc, 'p', 490 + rng.uintLessThan(usize, 50));
+                }
+                const suffix = if (rng.boolean()) "@other.com/x" else "";
+                try buf.print(alloc, "{s}{s}V{s}", .{ tails[rng.uintLessThan(usize, tails.len)], fuzz_marker, suffix });
+            },
+            3 => try buf.print(alloc, "{s}/r/https://user:1234?x={s}N@other.com/x", .{ host, fuzz_marker }),
+            4 => try buf.print(alloc, "{s}/p/foo%20sk-{s}ABCDEFGH", .{ host, fuzz_marker }),
+            else => try buf.print(alloc, "bob:{s}S@db.example/prod", .{fuzz_marker}),
+        }
+        const input = buf.items;
+        errdefer std.debug.print("iter={d} input={s}\n", .{ i, input });
+        const shown = try url_reader.displayAlloc(alloc, input);
+        defer alloc.free(shown);
+        try std.testing.expect(std.mem.find(u8, shown, fuzz_marker) == null);
+        for (shown) |b| try std.testing.expect(b >= 0x20 and b != 0x7f);
+        const again = try url_reader.displayAlloc(alloc, shown);
+        defer alloc.free(again);
+        try std.testing.expectEqualStrings(shown, again);
+        _ = arena.reset(.retain_capacity);
+        const masked = try text_utils.maskSecretsCutShort(arena.allocator(), input);
+        try std.testing.expect(std.mem.find(u8, masked, fuzz_marker) == null);
+        try std.testing.expectEqualStrings(masked, try text_utils.maskSecretsCutShort(arena.allocator(), masked));
+        const into = text_utils.maskSecretsCutShortInto(513, &into_buf, input);
+        try std.testing.expect(into.len <= into_buf.len);
+        try std.testing.expect(std.mem.find(u8, into, fuzz_marker) == null);
+        try std.testing.expect(std.mem.startsWith(u8, masked, into));
+    }
+    const log = try tf.finish(alloc, 4 * 1024 * 1024);
+    defer alloc.free(log);
+    try std.testing.expect(std.mem.find(u8, log, fuzz_marker) == null);
+    try std.testing.expect(std.mem.find(u8, log, "event=secret_redacted_v1") != null);
 }

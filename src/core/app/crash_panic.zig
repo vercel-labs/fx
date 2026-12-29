@@ -244,7 +244,8 @@ fn saveOnceWithPcOffset(error_name: []const u8, msg: []const u8, pc_offset: ?usi
 pub fn handle(msg: []const u8, first_trace_addr: ?usize) noreturn {
     const pc = first_trace_addr orelse @returnAddress();
     saveOnceWithPcOffset("panic", msg, pcOffsetFromBase(pc, imageRange()));
-    std.debug.defaultPanic(msg, first_trace_addr);
+    var masked_buf: [masked_buf_bytes]u8 = undefined;
+    std.debug.defaultPanic(keptMessage(text_utils.maskSecretsCutShortInto(masked_buf_bytes, &masked_buf, msg)), first_trace_addr);
 }
 
 /// Panic handler for release builds: keeps every safety check, one static
@@ -1214,4 +1215,41 @@ test "crash panic pcOffsetFromBase subtracts image base and rejects out-of-range
         try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(range.base + range.extent, imageRange()));
         try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(range.base + 0x4000_0000, imageRange()));
     }
+}
+
+test "single_url_rule: panic stderr masks URL in message" {
+    if (comptime builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    const pid = std.c.fork();
+    if (pid < 0) return error.Unexpected;
+    if (pid == 0) {
+        _ = std.c.close(fds[0]);
+        if (std.c.dup2(fds[1], std.posix.STDERR_FILENO) < 0) std.c._exit(2);
+        _ = std.c.close(fds[1]);
+        path_len = 0;
+        handle("boom https://tok_test_CP1@example.com/y", null);
+    }
+    _ = std.c.close(fds[1]);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+    var chunk: [1024]u8 = undefined;
+    while (true) {
+        const n = std.c.read(fds[0], &chunk, chunk.len);
+        if (n < 0) {
+            if (std.posix.errno(n) == .INTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        const count: usize = @intCast(n);
+        if (out.items.len < 65536) try out.appendSlice(std.testing.allocator, chunk[0..@min(count, 65536 - out.items.len)]);
+    }
+    _ = std.c.close(fds[0]);
+    var status: c_int = 0;
+    while (true) {
+        const waited = std.c.waitpid(pid, &status, 0);
+        if (waited != -1 or std.posix.errno(waited) != .INTR) break;
+    }
+    try std.testing.expect(std.mem.find(u8, out.items, "tok_test_CP1") == null);
+    try std.testing.expect(std.mem.find(u8, out.items, "[redacted]") != null);
 }

@@ -764,17 +764,17 @@ const Records = struct {
 
     /// A string inside an array.
     noinline fn itemText(self: *Records, value: []const u8) !void {
-        try self.json.write(try validUtf8(self.arena, value));
+        try self.json.write(try text_utils.maskSecretsCutShort(self.arena, try validUtf8(self.arena, value)));
     }
 
     noinline fn text(self: *Records, name: []const u8, value: []const u8) !void {
         try self.json.objectField(name);
-        try self.json.write(try validUtf8(self.arena, value));
+        try self.json.write(try text_utils.maskSecretsCutShort(self.arena, try validUtf8(self.arena, value)));
     }
 
     /// Text with obvious secrets replaced by `[redacted]`.
     noinline fn masked(self: *Records, name: []const u8, value: []const u8) !void {
-        try self.text(name, try text_utils.maskSecretsCutShort(self.arena, value));
+        try self.text(name, value);
     }
 
     /// Text that is left out when it is empty.
@@ -7492,13 +7492,13 @@ fn checkSubagentText(fuzzed: []const u8) !void {
             if (name.len == 0) {
                 try expectAbsent(record, field);
             } else {
-                try std.testing.expectEqualStrings(try text_utils.dupeValidUtf8(ta, name), try testString(record, field));
+                try std.testing.expectEqualStrings(try text_utils.maskSecretsCutShort(ta, try text_utils.dupeValidUtf8(ta, name)), try testString(record, field));
             }
         }
         const masked = try text_utils.maskSecretsCutShort(ta, text);
         const kept = text_utils.utf8PrefixByBytes(masked, subagent_text_max_bytes);
         inline for (.{ "last_reason", "title", "status" }) |field| {
-            try std.testing.expectEqualStrings(try text_utils.dupeValidUtf8(ta, kept), try testString(record, field));
+            try std.testing.expectEqualStrings(try text_utils.maskSecretsCutShort(ta, try text_utils.dupeValidUtf8(ta, kept)), try testString(record, field));
             if (kept.len < masked.len) {
                 try std.testing.expectEqual(@as(i64, @intCast(masked.len)), try testInt(record, field ++ "_bytes"));
             } else try expectAbsent(record, field ++ "_bytes");
@@ -7508,7 +7508,7 @@ fn checkSubagentText(fuzzed: []const u8) !void {
             // The ring kept nothing, such as a first word that holds a URL.
             try expectAbsent(record, "task");
         } else {
-            try std.testing.expectEqualStrings(try text_utils.dupeValidUtf8(ta, task), try testString(record, "task"));
+            try std.testing.expectEqualStrings(try text_utils.maskSecretsCutShort(ta, try text_utils.dupeValidUtf8(ta, task)), try testString(record, "task"));
         }
         try std.testing.expectEqual(@as(i64, @intCast(prompt.len)), try testInt(record, "task_bytes"));
         try std.testing.expectEqual(@as(i64, 1), try testInt(try trace.one("subagent_turn"), "subagent_id"));
@@ -10742,14 +10742,12 @@ fn checkTextRoundTrip(input: []const u8) !void {
     defer trace.deinit();
     const a = trace.arena.allocator();
     const record = try trace.one("probe");
-    const plain = try text_utils.dupeValidUtf8(a, input);
-    try std.testing.expectEqualStrings(plain, try testString(record, "plain"));
-    try std.testing.expectEqualStrings(plain, record.get("items").?.array.items[0].string);
-    const masked = try text_utils.dupeValidUtf8(a, try text_utils.maskSecretsCutShort(a, input));
+    const masked = try text_utils.maskSecretsCutShort(a, try text_utils.dupeValidUtf8(a, input));
+    try std.testing.expectEqualStrings(masked, try testString(record, "plain"));
+    try std.testing.expectEqualStrings(masked, record.get("items").?.array.items[0].string);
     try std.testing.expectEqualStrings(masked, try testString(record, "masked"));
     const neutral = try testString(record, "neutral");
     try std.testing.expect(std.mem.count(u8, neutral, "web_search") >= std.mem.count(u8, input, "web_search"));
-    if (std.unicode.utf8ValidateSlice(input)) try std.testing.expectEqualStrings(input, try testString(record, "plain"));
 }
 
 /// The most bytes of an input that `fuzzRecordText` reads. A saved input past it
@@ -11579,4 +11577,24 @@ test "the trace's settings come from the home its snapshot took, not the one the
     defer trace.deinit();
     const settings = try trace.one("settings");
     try expectEndsWith(try testString(settings, "unreadable"), "settings.json");
+}
+
+test "single_url_rule: Records.text and itemText mask URLs" {
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try w.records.begin("probe");
+    try w.records.text("t", "https://tok_test_TR1@example.com/y");
+    try w.records.beginArray("items");
+    try w.records.itemText("https://tok_test_TR2@example.com/z");
+    try w.records.endArray();
+    try w.records.end();
+    var trace = try w.trace();
+    defer trace.deinit();
+    const probe = try trace.one("probe");
+    const t = try testString(probe, "t");
+    const item = probe.get("items").?.array.items[0].string;
+    try std.testing.expect(std.mem.find(u8, t, "https://[redacted]@example.com/") != null);
+    try std.testing.expect(std.mem.find(u8, item, "https://[redacted]@example.com/") != null);
+    try std.testing.expect(std.mem.find(u8, t, "tok_test_TR1") == null);
+    try std.testing.expect(std.mem.find(u8, item, "tok_test_TR2") == null);
 }
