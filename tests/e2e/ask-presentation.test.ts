@@ -6213,3 +6213,119 @@ test("single_url_rule: outside seeded fuzz sends random URLs to real fx", async 
   expect(trace, `trace: ${tracePath}`).not.toContain("tok_test_");
   expect(trace, `trace: ${tracePath}`).toContain("event=secret_redacted_v1");
 }, TIMEOUT * 3);
+
+function randB64Url(rng: () => number, len: number): string {
+  const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
+  let out = "";
+  for (let i = 0; i < len; i++) out += alphabet[Math.floor(rng() * alphabet.length)]!;
+  return out;
+}
+
+test("jwt_mask: real fx masks bare and cut-short JWTs in error output, JSON, and trace", async () => {
+  expect(existsSync(FX_BIN)).toBe(true);
+  const { home, workspace } = createRoot();
+  const tracePath = join(home, "jwt-trace.log");
+  const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0b2tfdGVzdF8xMjM0In0.tok_test_sig_1234567890";
+  const cutSeg2 = "eyJhbGciOiJIUzI1NiJ9.eyJtok_test_cut2...";
+  const cutSeg3 = "eyJhbGciOiJIUzI1NiJ9.eyJtok_test_cut3.ab...";
+  const cutEllip = "eyJhbGciOiJIUzI1NiJ9.eyJtok_test_ellip\u{2026}";
+  const harmless = ["eyJhbGciOiJIUzI1NiJ9...", "eyJaaaa.eyJbbbb", "eyJaaaa.eyJbbbb.cccccccc.dddd"];
+  const errMsg = [
+    `bare=${jwt}`,
+    `json={"x-grafana-id":"${jwt}"}`,
+    `url=https://example.com/cb?state=${jwt}`,
+    `cut2=${cutSeg2}`,
+    `cut3=${cutSeg3}`,
+    `ellip=${cutEllip}`,
+    ...harmless,
+  ].join(" ");
+  const gateway = startFakeGateway(
+    [
+      badRequest(errMsg),
+      fakeShellRun("emit_jwt", `printf 'tool ${jwt} ${cutSeg2}\\n'`),
+      fakeGatewayFinalText("done\n"),
+    ],
+    { classifierResponses: [fakeGatewayPermissionDecision()] },
+  );
+  gateways.push(gateway);
+  const env = { ...gatewayEnv(home, gateway), FX_SOUND: "0", FX_TRACE_LOG: tracePath };
+
+  const err = await runFx(["ask", "--no-save", "--no-color", "hi"], { cwd: workspace, env, timeoutMs: TIMEOUT });
+  expect(err.code, `trace: ${tracePath}`).toBe(1);
+  const errOut = err.stdout + err.stderr;
+  for (const leak of ["eyJzdWIiOiJ0b2tfdGVzdF8xMjM0In0", "tok_test_sig_1234567890", "tok_test_cut2", "tok_test_cut3", "tok_test_ellip"]) {
+    expect(errOut, `trace: ${tracePath}`).not.toContain(leak);
+  }
+  expect(errOut, `trace: ${tracePath}`).toContain("bare=[redacted]");
+  expect(errOut, `trace: ${tracePath}`).toContain('json={"x-grafana-id":"[redacted]"}');
+  expect(errOut, `trace: ${tracePath}`).toContain("cut2=[redacted]...");
+  expect(errOut, `trace: ${tracePath}`).toContain("cut3=[redacted]...");
+  expect(errOut, `trace: ${tracePath}`).toContain("ellip=[redacted]\u{2026}");
+  for (const keep of harmless) expect(err.stderr, `trace: ${tracePath}`).toContain(keep);
+
+  const tool = await runFx(["ask", "--json", "--no-save", "--no-color", "run"], { cwd: workspace, env, timeoutMs: TIMEOUT });
+  expect(tool.code, `trace: ${tracePath}`).toBe(0);
+  expect(tool.stderr, `trace: ${tracePath}`).not.toContain("tok_test_sig_1234567890");
+  expect(tool.stderr, `trace: ${tracePath}`).not.toContain("tok_test_cut2");
+
+  const trace = readFileSync(tracePath, "utf8");
+  for (const leak of ["eyJzdWIiOiJ0b2tfdGVzdF8xMjM0In0", "tok_test_sig_1234567890", "tok_test_cut2", "tok_test_cut3", "tok_test_ellip"]) {
+    expect(trace, `trace: ${tracePath}`).not.toContain(leak);
+  }
+  expect(trace, `trace: ${tracePath}`).toContain("event=secret_redacted_v1");
+  expect(trace, `trace: ${tracePath}`).toContain("kind=jwt");
+}, TIMEOUT * 2);
+
+test("jwt_mask: outside seeded fuzz masks random bare and cut-short JWTs", async () => {
+  expect(existsSync(FX_BIN)).toBe(true);
+  const { home, workspace } = createRoot();
+  const tracePath = join(home, "jwt-fuzz-trace.log");
+  const rng = mulberry32(0x20261230);
+  const batches: string[] = [];
+  const benign: string[] = [];
+  let cur = "";
+  for (let i = 0; i < 24; i++) {
+    const hdr = `eyJ${randB64Url(rng, 4 + Math.floor(rng() * 10))}`;
+    const tag = `tok_test_j${i}_${Math.floor(rng() * 0xffff).toString(16)}`;
+    const pay = `eyJ${tag}${randB64Url(rng, 2 + Math.floor(rng() * 8))}`;
+    const sig = `sig${tag}${randB64Url(rng, 2 + Math.floor(rng() * 10))}`;
+    const jwt = `${hdr}.${pay}.${sig}`;
+    const item = [
+      jwt,
+      `{"x-custom-id":"${jwt}"}`,
+      `https://example.com/cb?state=${jwt}`,
+      `${hdr}.eyJ${tag}...`,
+      `${hdr}.${pay}.ab\u{2026}`,
+    ][i % 5]!;
+    if (cur.length + 1 + item.length > 500) {
+      batches.push(cur);
+      cur = item;
+    } else {
+      cur = cur ? `${cur} ${item}` : item;
+    }
+    if (i < 6) {
+      benign.push(
+        [`${hdr}...`, `${hdr}.eyJkeep${i}a`, `${hdr}.eyJkeep${i}a.cccccccc.dddd`, `foo_${hdr}.eyJkeep${i}a.cccccccc`][i % 4]!,
+      );
+    }
+  }
+  if (cur) batches.push(cur);
+  const gateway = startFakeGateway([...batches.map(badRequest), badRequest(benign.join(" "))]);
+  gateways.push(gateway);
+  const env = { ...gatewayEnv(home, gateway), FX_SOUND: "0", FX_TRACE_LOG: tracePath };
+
+  for (const _ of batches) {
+    const r = await runFx(["ask", "--no-save", "--no-color", "hi"], { cwd: workspace, env, timeoutMs: TIMEOUT });
+    expect(r.code, `trace: ${tracePath}`).toBe(1);
+    expect(r.stdout + r.stderr, `trace: ${tracePath}`).not.toContain("tok_test_j");
+    expect(r.stderr, `trace: ${tracePath}`).toContain("[redacted]");
+  }
+  const safe = await runFx(["ask", "--no-save", "--no-color", "hi"], { cwd: workspace, env, timeoutMs: TIMEOUT });
+  expect(safe.code, `trace: ${tracePath}`).toBe(1);
+  for (const keep of benign) expect(safe.stderr, `trace: ${tracePath}`).toContain(keep);
+
+  const trace = readFileSync(tracePath, "utf8");
+  expect(trace, `trace: ${tracePath}`).not.toContain("tok_test_j");
+  expect(trace, `trace: ${tracePath}`).toContain("event=secret_redacted_v1");
+  expect(trace, `trace: ${tracePath}`).toContain("kind=jwt");
+}, TIMEOUT * 3);
