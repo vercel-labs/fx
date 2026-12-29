@@ -10450,7 +10450,7 @@ fn appendDetailContent(
                     }
                 }
             } else {
-                const display = tool_result_display.contentForDisplay(result);
+                const display = if (detail.subagent_report) result else tool_result_display.contentForDisplay(result);
                 try appendTerminalSafeToolOutputInterruptible(
                     &out.writer,
                     alloc,

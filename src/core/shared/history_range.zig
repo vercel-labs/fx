@@ -2,10 +2,19 @@
 //! shared by the session and context compaction.
 
 const std = @import("std");
+const agent_frame = @import("agent_frame.zig");
 const types = @import("types.zig");
 
 const Allocator = std.mem.Allocator;
 const HistoryTurn = types.HistoryTurn;
+
+/// Whether any steering item in `steering` carries peer taint.
+pub fn steeringHasPeerTaint(steering: []const types.PersistedSteering) bool {
+    for (steering) |item| {
+        if (item.peer_tainted or agent_frame.isPeerTaintedFrameNoAlloc(item.text)) return true;
+    }
+    return false;
+}
 
 /// The saved turns of `history`, leaving out compaction checkpoints.
 pub fn rawHistoryTurnCount(history: []const HistoryTurn) usize {
@@ -49,6 +58,9 @@ pub fn contextHistoryRange(
             return error.InvalidContextHistoryStart;
         const first_note = coveredContextNotes(execution.*, first_step, first_steering);
         const last_note = if (partial_end) coveredContextNotes(execution.*, last_step, last_steering) else execution.context_notes.len;
+        if (!execution.peer_tainted_prefix and steeringHasPeerTaint(execution.steering[0..first_steering])) {
+            execution.peer_tainted_prefix = true;
+        }
         execution.tool_steps = execution.tool_steps[first_step..last_step];
         execution.steering = execution.steering[first_steering..last_steering];
         execution.context_notes = try rebasedContextNotes(arena, execution.context_notes[first_note..last_note], first_step);
@@ -216,4 +228,59 @@ test "a cut covers the notes before its boundary and keeps the rest" {
     try std.testing.expectEqual(@as(usize, 0), kept[0].after_tool_step_count);
     try std.testing.expectEqual(@as(usize, 2), notes[2].after_tool_step_count);
     try std.testing.expectError(error.InvalidContextHistoryStart, rebasedContextNotes(arena_state.allocator(), notes[0..1], 1));
+}
+
+test "contextHistoryRange preserves peer_tainted_prefix across steering cuts" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const peer_frame = try agent_frame.peerMessage(alloc, .{
+        .name = "alpha",
+        .peer_id = "peer-1",
+        .message_id = "m1",
+        .text = "hello",
+    });
+    defer alloc.free(peer_frame);
+
+    var tainted_steering = [_]types.PersistedSteering{
+        .{ .text = @constCast("steer"), .after_tool_step_count = 0, .peer_tainted = true },
+        .{ .text = @constCast("later"), .after_tool_step_count = 0 },
+    };
+    const tainted_history = [_]HistoryTurn{.{ .interrupted = .{
+        .user = .{ .text = @constCast("go") },
+        .execution = .{ .steering = &tainted_steering },
+    } }};
+    const cut_tainted = try contextHistoryRange(arena, &tainted_history, .{ .turns = 0, .steering = 1 }, null);
+    try std.testing.expect(cut_tainted[0].interrupted.execution.peer_tainted_prefix);
+    try std.testing.expectEqual(@as(usize, 1), cut_tainted[0].interrupted.execution.steering.len);
+
+    // A second cut stays tainted even though only clean steering remains.
+    const cut_twice = try contextHistoryRange(arena, cut_tainted, .{ .turns = 0, .steering = 1 }, null);
+    try std.testing.expect(cut_twice[0].interrupted.execution.peer_tainted_prefix);
+    try std.testing.expectEqual(@as(usize, 0), cut_twice[0].interrupted.execution.steering.len);
+
+    var framed_steering = [_]types.PersistedSteering{
+        .{ .text = peer_frame, .after_tool_step_count = 0 },
+    };
+    const framed_history = [_]HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("go") },
+        .assistant = @constCast("done"),
+        .execution = .{ .steering = &framed_steering },
+    } }};
+    const cut_framed = try contextHistoryRange(arena, &framed_history, .{ .turns = 0, .steering = 1 }, null);
+    try std.testing.expect(cut_framed[0].assistant.execution.peer_tainted_prefix);
+
+    var clean_steering = [_]types.PersistedSteering{
+        .{ .text = @constCast("first"), .after_tool_step_count = 0 },
+        .{ .text = @constCast("second"), .after_tool_step_count = 0 },
+    };
+    const clean_history = [_]HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("go") },
+        .assistant = @constCast("done"),
+        .execution = .{ .steering = &clean_steering },
+    } }};
+    const cut_clean = try contextHistoryRange(arena, &clean_history, .{ .turns = 0, .steering = 1 }, null);
+    try std.testing.expect(!cut_clean[0].assistant.execution.peer_tainted_prefix);
 }

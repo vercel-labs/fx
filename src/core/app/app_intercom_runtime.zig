@@ -18,6 +18,8 @@
 //! record; with Intercom off, nothing here runs at all.
 
 const std = @import("std");
+
+pub const supported = false;
 const intercom = @import("../intercom/intercom.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");

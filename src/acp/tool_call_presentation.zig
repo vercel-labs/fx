@@ -41,6 +41,9 @@ pub fn mapToolKind(name: []const u8) acp_types.ToolCallKind {
     if (std.mem.eql(u8, tool_name, "shell")) return .execute;
     if (std.mem.eql(u8, tool_name, "terminal")) return .execute;
     if (std.mem.eql(u8, tool_name, "run_command")) return .execute;
+    if (comptime tool_dispatch.session_message_supported) {
+        if (std.mem.eql(u8, tool_name, "session_message")) return .other;
+    }
     return .other;
 }
 
@@ -50,7 +53,9 @@ pub fn describeToolTitle(registry: tool_dispatch.Registry, arena: Allocator, cal
         // A read's input is an opaque handle, and a toolbox open or search
         // shows no input an editor reads, so the verb alone says nothing
         // about what they do.
-        if (tool.executor_kind == .read_tool_result or tool.executor_kind == .toolbox) {
+        if (tool.executor_kind == .read_tool_result or tool.executor_kind == .toolbox or
+            ((comptime tool_dispatch.session_message_supported) and tool.executor_kind == .session_message))
+        {
             return tool_presentation.formatPlainAction(arena, .{ .tool_registry = registry, .call = call });
         }
     }

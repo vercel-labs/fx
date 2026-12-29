@@ -4,11 +4,16 @@
 //! `src/core/app/input_submit_runtime.zig` runs it.
 
 const std = @import("std");
+const agent_mentions = @import("../agent_mentions/agent_mentions.zig");
+const experiment_build = @import("../config/experiment_build.zig");
+const host_target = @import("../hosts/target.zig");
 const types = @import("../shared/types.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const compaction_activity = @import("../output/compaction_activity.zig");
 const turn_clock = @import("../output/turn_clock.zig");
 const Wait = @import("../wait/wait.zig").Wait;
+
+const peer_mentions_enabled = experiment_build.native and !host_target.is_wasm;
 
 pub const PendingPhase = enum {
     awaiting_frame,
@@ -31,15 +36,24 @@ pub const PendingPromptDraft = struct {
     prompt: []u8,
     images: []types.ImageAttachment,
     skill_display_spans: []worker_runtime.SkillDisplaySpan,
+    /// Immutable peer mentions captured at submit (never re-resolved by handle).
+    /// Compiled to `void` when `!experiment_build.native or host_target.is_wasm`.
+    peer_mentions: if (peer_mentions_enabled) []agent_mentions.Ref else void = if (peer_mentions_enabled) &.{} else {},
     /// The id of the prompt's `input_accepted` line in the session log, written when the prompt left the composer
     /// (`WorkerRuntime.acceptUserInput`), or null when the session keeps no log. The draft holds it until the
     /// worker takes the prompt with it, and withdraws it if the prompt leaves first.
     input_id: ?u64 = null,
 
+    pub fn peerMentionsSlice(self: *const PendingPromptDraft) []const agent_mentions.Ref {
+        if (comptime !peer_mentions_enabled) return &.{};
+        return self.peer_mentions;
+    }
+
     pub fn deinit(self: PendingPromptDraft, alloc: std.mem.Allocator) void {
         alloc.free(self.prompt);
         types.freeImageAttachmentSlice(alloc, self.images);
         worker_runtime.freeSkillDisplaySpans(alloc, self.skill_display_spans);
+        if (comptime peer_mentions_enabled) agent_mentions.freeRefs(alloc, self.peer_mentions);
     }
 };
 

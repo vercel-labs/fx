@@ -254,9 +254,9 @@ pub const ResumeProjection = struct {
         entry_id: u32,
         call: types.ToolCall,
         result: types.PersistedToolResult,
-        from_monitor: bool,
+        update_source: types.UpdateSource,
     ) !void {
-        try self.runtime.attachSubagentReportDetail(self.alloc, entry_id, call, result, from_monitor);
+        try self.runtime.attachSubagentReportDetail(self.alloc, entry_id, call, result, update_source);
     }
 
     pub fn setHistoricalToolCommandMetadata(

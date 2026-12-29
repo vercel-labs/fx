@@ -1,12 +1,35 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const builtin = @import("builtin");
 const auto_classifier = @import("auto_classifier.zig");
 const command_effect = @import("../shell_command/command_effect.zig");
 const command_environment = @import("../execution/command_environment.zig");
+const experiment_build = @import("../config/experiment_build.zig");
 const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
+const host_target = @import("../hosts/target.zig");
 const launch = @import("../runner/runner.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const types = @import("../shared/types.zig");
+
+pub const session_message_pin_supported = experiment_build.native and build_options.builtin_tools and !host_target.is_wasm;
+
+pub const SessionMessagePinScope = if (session_message_pin_supported) enum {
+    unknown,
+    same_workspace_same_class,
+    cross_workspace,
+    cross_class,
+} else void;
+
+pub const SessionMessagePin = if (session_message_pin_supported) struct {
+    id_buf: [128]u8 = undefined,
+    id_len: u8 = 0,
+    started_ms: i64 = 0,
+    scope: SessionMessagePinScope = .unknown,
+
+    pub fn id(self: *const @This()) []const u8 {
+        return self.id_buf[0..self.id_len];
+    }
+} else void;
 
 /// Returns `tag`'s name without pulling `std.Target.Os.Tag`'s full tag table into non-test builds.
 pub fn osTagName(tag: std.Target.Os.Tag) []const u8 {
@@ -203,6 +226,8 @@ pub const PermissionOutcome = struct {
     mcp_permission: ?types.McpPermission = null,
     /// Static user-visible warning emitted once when this outcome resolves.
     warning: ?[]const u8 = null,
+    session_message_pin: if (session_message_pin_supported) ?SessionMessagePin else void =
+        if (session_message_pin_supported) null else {},
 };
 
 pub const PermissionRequirement = enum {
