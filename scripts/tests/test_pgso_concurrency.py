@@ -52,18 +52,22 @@ class PgsoConcurrencyTests(unittest.TestCase):
                 self.assertNotEqual(render(group, context), other)
 
     def test_pgso_runs_nightly_through_the_dry_run_and_never_on_pull_requests(self) -> None:
-        # The release dry run is the PGSO workflows' nightly run, so a
-        # schedule of their own would run each of them twice a night.
+        # The release dry run runs nightly through _release-build.yml; the PGSO
+        # workflows stay workflow_call/workflow_dispatch only (called by
+        # release.yml) and never run on their own schedule or pull requests.
         dry_run = (WORKFLOWS / "release-dry-run.yml").read_text(encoding="utf-8")
+        release = RELEASE_PATH.read_text(encoding="utf-8")
         self.assertRegex(
             top_level_triggers(dry_run)["schedule"],
             r'^    - cron: "\d{1,2} \d{1,2} \* \* \*"\n$',
         )
+        self.assertIn("uses: ./.github/workflows/_release-build.yml", dry_run)
         for name in PGSO_WORKFLOWS:
             with self.subTest(name):
                 triggers = top_level_triggers((WORKFLOWS / name).read_text(encoding="utf-8"))
                 self.assertEqual({"workflow_call", "workflow_dispatch"}, set(triggers))
-                self.assertIn(f"uses: ./.github/workflows/{name}", dry_run)
+                self.assertNotIn(f"uses: ./.github/workflows/{name}", dry_run)
+                self.assertIn(f"uses: ./.github/workflows/{name}", release)
 
     def test_the_dry_run_cannot_cancel_the_release_call(self) -> None:
         dry_run = (WORKFLOWS / "release-dry-run.yml").read_text(encoding="utf-8")

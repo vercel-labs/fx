@@ -528,6 +528,27 @@
       ],
       "why": "Linux arm64 stale-profile PGSO candidate check when PGSO pipeline files change."
     },
+    "split-opt-ir": {
+      "covers": [
+        "src/core/shared/pgso_inflate.zig"
+      ],
+      "own": [
+        ".github/actions/setup-llvm/",
+        "scripts/__init__.py",
+        "scripts/split_opt/",
+        "scripts/split_opt_artifact_baseline.json",
+        "scripts/split_opt_build.py",
+        "scripts/split_opt_hot_prefixes.txt",
+        "scripts/split_opt_rodata_exclude_prefixes.txt",
+        "scripts/split_opt_std_neutral.txt",
+        "scripts/zig_imports.py",
+        "scripts/zig_verbose.py"
+      ],
+      "jobs": [
+        "split-opt-ir-tests"
+      ],
+      "why": "LLVM 22 split-opt IR and outliner-suffix pass tests (and native Zig-compiled inflate/helper checks) when split-opt files or pgso_inflate.zig change."
+    },
     "fuzz:acp_command_output_utf8": {
       "covers": [
         "src/acp/command_output_text.zig"

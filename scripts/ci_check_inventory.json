@@ -703,7 +703,7 @@
       "required_by": [
         "CI"
       ],
-      "run": "mapfile -t modules < <(find scripts/pgso/tests scripts/split_opt/tests -maxdepth 1 -name 'test_*.py' ! -name test_build_step.py | sort | sed 's|/|.|g; s|\\.py$||')\npython3 -m unittest \"${modules[@]}\""
+      "run": "mapfile -t modules < <(find scripts/pgso/tests -maxdepth 1 -name 'test_*.py' ! -name test_build_step.py | sort | sed 's|/|.|g; s|\\.py$||')\npython3 -m unittest \"${modules[@]}\""
     },
     {
       "job": "more-script-tests",
@@ -4042,6 +4042,20 @@
         "CI"
       ],
       "run": "scripts/smoke-binary.sh \"$RUNNER_TEMP/fx-pgso-stale/candidate/fx\""
+    },
+    {
+      "job": "split-opt-ir-tests",
+      "step": "Run split-opt IR and outliner-suffix tests",
+      "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'split-opt-ir')",
+      "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "CI"
+      ],
+      "run": "python3 -B -m unittest -v scripts.split_opt.tests.test_ir_size scripts.split_opt.tests.test_ir_merge_similar scripts.split_opt.tests.test_outliner_suffix"
     },
     {
       "job": "ci",

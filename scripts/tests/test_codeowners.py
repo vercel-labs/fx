@@ -30,6 +30,7 @@ EXPECTED_PATTERNS = (
     "/scripts/check_binary_size_hygiene.py",
     "/scripts/check_forbidden_symbols.py",
     "/scripts/check_split_opt_artifact.py",
+    "/scripts/release_guard.py",
     "/scripts/split_opt/",
     "/scripts/split_opt_artifact_baseline.json",
     "/scripts/split_opt_build.py",
@@ -37,6 +38,7 @@ EXPECTED_PATTERNS = (
     "/scripts/split_opt_rodata_exclude_prefixes.txt",
     "/scripts/split_opt_std_neutral.txt",
     "/.github/actions/binary-size-report/action.yml",
+    "/.github/workflows/_release-build.yml",
     "/.fx/skills/fx-binary-size/",
 )
 VALID_TEXT = "".join(f"{p} {OWNER[0]}\n" for p in EXPECTED_PATTERNS)

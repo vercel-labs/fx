@@ -1374,11 +1374,16 @@ class NightlyNameTests(unittest.TestCase):
 
     def test_each_target_reads_the_aggregate_job_and_artifact_its_nightly_writes(self) -> None:
         self.assertEqual(set(self.PGSO_WORKFLOWS), set(stale.TARGETS))
-        nightly = (WORKFLOWS / stale.NIGHTLY_WORKFLOW).read_text(encoding="utf-8")
+        # release-dry-run.yml now calls _release-build.yml (split-opt), while
+        # release.yml still calls the PGSO workflows under the same job IDs
+        # until stale.py is retired alongside PGSO.
+        dry_run = (WORKFLOWS / stale.NIGHTLY_WORKFLOW).read_text(encoding="utf-8")
+        self.assertEqual("build", caller_job(dry_run, "_release-build.yml"))
+        release = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
         for target, workflow in self.PGSO_WORKFLOWS.items():
             text = (WORKFLOWS / workflow).read_text(encoding="utf-8")
-            caller = caller_job(nightly, workflow)
-            self.assertIsNotNone(caller, f"{stale.NIGHTLY_WORKFLOW} does not call {workflow}")
+            caller = caller_job(release, workflow)
+            self.assertIsNotNone(caller, f"release.yml does not call {workflow}")
             self.assertEqual(f"{caller} / {job_name(text, 'aggregate')}", stale.TARGETS[target].aggregate_job, target)
             self.assertIn(f"name: {stale.TARGETS[target].artifact_prefix}${{{{ github.sha }}}}-attempt-", text, target)
 

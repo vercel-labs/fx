@@ -558,7 +558,7 @@ jobs:
       # workflows run them all (`unittest discover -s scripts/pgso/tests`).
       - name: Test the PGSO driver
         run: |
-          mapfile -t modules < <(find scripts/pgso/tests scripts/split_opt/tests -maxdepth 1 -name 'test_*.py' ! -name test_build_step.py | sort | sed 's|/|.|g; s|\.py$||')
+          mapfile -t modules < <(find scripts/pgso/tests -maxdepth 1 -name 'test_*.py' ! -name test_build_step.py | sort | sed 's|/|.|g; s|\.py$||')
           python3 -m unittest "${modules[@]}"
 
       - name: Test benchmark scripts
@@ -4826,6 +4826,37 @@ jobs:
             ${{ runner.temp }}/fx-pgso-stale/logs
           if-no-files-found: warn
           retention-days: 7
+
+  # Runs the shared split-opt LLVM IR and outliner-suffix pass tests against the
+  # pinned LLVM 22 toolchain (and Zig, which native test_ir_size cases invoke).
+  # Uses ubuntu-24.04 for the pinned LLVM linker's libxml2 (like sdk-napi-pgso)
+  # and to run the native x86_64 Linux runtime test in test_ir_size.py.
+  split-opt-ir-tests:
+    name: Split-opt IR pass tests (LLVM 22)
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'split-opt-ir')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-checks
+
+      - name: Setup LLVM
+        id: llvm
+        uses: ./.github/actions/setup-llvm
+
+      - name: Run split-opt IR and outliner-suffix tests
+        env:
+          FX_PGSO_LLVM_BIN: ${{ steps.llvm.outputs.llvm-bin }}
+          FX_PGSO_TEST_LLVM_BIN: ${{ steps.llvm.outputs.llvm-bin }}
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -B -m unittest -v scripts.split_opt.tests.test_ir_size scripts.split_opt.tests.test_ir_merge_similar scripts.split_opt.tests.test_outliner_suffix
   # ---- area: platform ---- end
 
   # The one check a pull request needs. It passes only when every always-on job
@@ -4930,6 +4961,7 @@ jobs:
       - fuzz-plan
       - fuzz-search
       - pgso-stale-linux-arm64
+      - split-opt-ir-tests
       # ---- area: platform ---- end
     runs-on: ubuntu-latest
     timeout-minutes: 5

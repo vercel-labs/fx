@@ -22,6 +22,7 @@ from scripts.tests.workflow_text import WORKFLOWS, read_workflow, workflow_job
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 RELEASE_PATH = WORKFLOWS / "release.yml"
+RELEASE_BUILD_PATH = WORKFLOWS / "_release-build.yml"
 DRY_RUN_PATH = WORKFLOWS / "release-dry-run.yml"
 SIGN_FROM_RUN_PATH = WORKFLOWS / "sign-macos-arm64-from-run.yml"
 
@@ -995,10 +996,21 @@ class ReleaseGuardWorkflowWiringTests(unittest.TestCase):
                 )
 
     def test_dry_run_checks_candidates(self) -> None:
-        text = DRY_RUN_PATH.read_text(encoding="utf-8")
-        for job_name in ("package-linux", "check-macos-arm64"):
-            with self.subTest(job=job_name):
-                self.assertIn("python3 -m scripts.release_guard check-candidate", workflow_job(text, job_name))
+        dry_run_text = DRY_RUN_PATH.read_text(encoding="utf-8")
+        self.assertIn("uses: ./.github/workflows/_release-build.yml", workflow_job(dry_run_text, "build"))
+
+        build_workflow = RELEASE_BUILD_PATH.read_text(encoding="utf-8")
+        split_opt_job = workflow_job(build_workflow, "build-split-opt")
+        self.assertIn('python3 -B -m scripts.release_guard "${guard_args[@]}"', split_opt_job)
+        self.assertIn("check-candidate", split_opt_job)
+        self.assertIn("--mode split-opt", split_opt_job)
+        self.assertLess(split_opt_job.index("check-candidate"), split_opt_job.index("scripts.release_guard"))
+        self.assertLess(split_opt_job.index("scripts.release_guard"), split_opt_job.index("Upload release artifact"))
+
+        guard_job = workflow_job(build_workflow, "release-guard")
+        self.assertIn('python3 -B -m scripts.release_guard "${args[@]}"', guard_job)
+        self.assertIn("check-split-opt-release", guard_job)
+        self.assertLess(guard_job.index("check-split-opt-release"), guard_job.index("scripts.release_guard"))
 
 
 class FastReleaseGuardTests(unittest.TestCase):
