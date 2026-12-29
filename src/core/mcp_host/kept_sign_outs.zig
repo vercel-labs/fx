@@ -47,7 +47,16 @@ pub fn tokensOf(arena: Allocator, saved: []const u8, server_url: []const u8) All
     var text: [names.len]?[]const u8 = undefined;
     for (raw, &text) |r, *t| t.* = if (r) |v| try wire.decodeString(arena, v) else null;
     const endpoint = text[2] orelse return null;
-    if (!discovery.fetchable(endpoint, server_url)) return null;
+    if (discovery.refusal(endpoint, server_url)) |why| {
+        debug_trace.eventf(
+            "mcp",
+            "mcp_revocation_endpoint_refused",
+            .{},
+            "v=1 stage=keep refusal={s}",
+            .{@tagName(why)},
+        );
+        return null;
+    }
     const client_id = text[3] orelse return null;
     const method = text[5] orelse return null;
     _ = std.meta.stringToEnum(oauth.Method, method) orelse return null;
@@ -155,7 +164,16 @@ fn revoke(alloc: Allocator, transport: oauth_transport.Provider, tokens: Tokens)
     const method = std.meta.stringToEnum(oauth.Method, tokens.client_auth) orelse return error.KeptSignOutUnusable;
     const hint_known = std.mem.eql(u8, tokens.token_type_hint, "refresh_token") or std.mem.eql(u8, tokens.token_type_hint, "access_token");
     if (!hint_known or tokens.client_id.len == 0) return error.KeptSignOutUnusable;
-    if (!discovery.fetchable(tokens.revocation_endpoint, tokens.server_url)) return error.KeptSignOutUnusable;
+    if (discovery.refusal(tokens.revocation_endpoint, tokens.server_url)) |why| {
+        debug_trace.eventf(
+            "mcp",
+            "mcp_revocation_endpoint_refused",
+            .{},
+            "v=1 stage=revoke refusal={s}",
+            .{@tagName(why)},
+        );
+        return error.KeptSignOutUnusable;
+    }
     const client: oauth.Client = .{
         .id = tokens.client_id,
         .secret = if (tokens.client_secret.len != 0) tokens.client_secret else null,
