@@ -329,7 +329,8 @@ function checkAgent(steps: Step[], options: CheckOptions): string[] {
       }
     }
   }
-  for (const item of runs.values()) if (!done(item) && turnEndAfter(item.line)) fail("Q16", steps.find((step) => step.line === item.line)!, `run ${item.id} never ends`);
+  // A Notification hook can outlive its turn, so a stop of fx can end it with no last step. Every other run ends before its turn does.
+  for (const item of runs.values()) if (!done(item) && turnEndAfter(item.line) && !(options.killed && item.on === "Notification")) fail("Q16", steps.find((step) => step.line === item.line)!, `run ${item.id} never ends`);
   if (!options.killed) for (const left of running) bad.push(`Q11: ${left} started and never exits`);
   if (!options.killed && !options.cutTrace && steps.length > 0) {
     const lastEnd = steps.map((step, index) => step.step === "turn_end" ? index : -1).filter((index) => index >= 0).pop();

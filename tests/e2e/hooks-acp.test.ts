@@ -64,6 +64,8 @@ class AcpClient {
         ) {
           this.pausedOnToolCard = true;
           this.proc.stdout!.destroy();
+          // One chunk can hold the next message too; a client that stopped reading does not see it.
+          return;
         }
         if (message.method === "session/request_permission" && message.id !== undefined) {
           this.send({

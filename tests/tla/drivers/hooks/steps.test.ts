@@ -1368,3 +1368,35 @@ describe("the exhaustive change check on 40 generated traces", () => {
     console.log(`generated exhaustive: tried=${tried} accepted=${accepted.length}`, counts);
   }, 120_000);
 });
+
+describe("a stop of fx while a hook runs", () => {
+  const NOTICE = `
+    model_request n=1
+    fire run=1 on=Notification
+    match run=1 hooks=ding
+    question kind=permission_prompt
+    trust run=1 hook=ding state=trusted loop=no
+    start run=1 hook=ding input=aa
+    turn_end`;
+  const TOOL = `
+    model_request n=1
+    fire run=1 on=PreToolUse call=c1
+    match run=1 hooks=slow
+    trust run=1 hook=slow state=trusted loop=no
+    start run=1 hook=slow input=aa
+    turn_end`;
+
+  test("a Notification hook that outlived its turn may end with fx", () => {
+    expect(brokenRules(trace(NOTICE), { killed: true, cutTrace: true })).toEqual([]);
+  });
+
+  test("the same Notification hook must end when fx was not stopped", () => {
+    const found = brokenRules(trace(NOTICE), { cutTrace: true }).join("\n");
+    expect(found).toContain("Q16: run 1 never ends");
+    expect(found).toContain("Q11: 1/ding started and never exits");
+  });
+
+  test("a tool hook must end before its turn, also when fx was stopped", () => {
+    expect(brokenRules(trace(TOOL), { killed: true, cutTrace: true }).join("\n")).toContain("Q16");
+  });
+});
