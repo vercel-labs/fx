@@ -5,7 +5,6 @@
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const collections = @import("../shared/collections.zig");
-const command_lex = @import("../shell_command/command_lex.zig");
 const credentials = @import("credentials.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
@@ -126,13 +125,15 @@ pub const Resolved = struct {
     engine_server: []usize,
 };
 
-/// The command and its arguments as one line, quoting what a shell would split.
+/// The command and its arguments as one line, quoting any word a shell could split or expand.
 pub noinline fn commandLine(arena: Allocator, command: []const u8, args: []const []const u8) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (0..args.len + 1) |k| {
         const word = if (k == 0) command else args[k - 1];
         if (k > 0) try out.append(arena, ' ');
-        const plain = word.len > 0 and std.mem.findAny(u8, word, command_lex.whitespace ++ "'\"$`\\;|&()<>") == null;
+        const plain = word.len > 0 and word[0] != '=' and for (word) |b| {
+            if (!std.ascii.isAlphanumeric(b) and std.mem.findScalar(u8, "_./:-=@+", b) == null) break false;
+        } else true;
         if (plain) {
             try out.appendSlice(arena, word);
             continue;
@@ -682,4 +683,84 @@ test "a stdio server's command line quotes what a shell would split" {
     defer arena.deinit();
     try std.testing.expectEqualStrings("node server.js --port 3", try commandLine(arena.allocator(), "node", &.{ "server.js", "--port", "3" }));
     try std.testing.expectEqualStrings("npx '' 'a b' 'it'\\''s' '$HOME'", try commandLine(arena.allocator(), "npx", &.{ "", "a b", "it's", "$HOME" }));
+}
+
+test "commandLine quotes glob, expansion, and control bytes while keeping plain words bare" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const plain_words = [_][]const u8{
+        "fx",    "mcp",          "approve",          "docs",
+        "--all", "./docs-v2.py", "/private/tmp/foo", "https://web.example/mcp",
+        "a=b",   "docs@1234",    "@scope/pkg",       "a+b",
+    };
+    for (plain_words) |word| {
+        const line = try commandLine(a, "fx", &.{word});
+        try testing.expectEqualStrings(word, line[3..]);
+    }
+
+    const quoted_cases = [_][2][]const u8{
+        .{ "docs*", "'docs*'" },
+        .{ "*", "'*'" },
+        .{ "a?b", "'a?b'" },
+        .{ "[ab]", "'[ab]'" },
+        .{ "{a,b}", "'{a,b}'" },
+        .{ "~docs", "'~docs'" },
+        .{ "#docs", "'#docs'" },
+        .{ "!docs", "'!docs'" },
+        .{ "^docs", "'^docs'" },
+        .{ "=sh", "'=sh'" },
+        .{ "a,b", "'a,b'" },
+        .{ "a%1", "'a%1'" },
+        .{ "my server", "'my server'" },
+        .{ "it's", "'it'\\''s'" },
+        .{ "a 'b' *", "'a '\\''b'\\'' *'" },
+        .{ "", "''" },
+        .{ "a\rb", "'a\rb'" },
+        .{ "a\x1bb", "'a\x1bb'" },
+        .{ "caf\xc3\xa9", "'caf\xc3\xa9'" },
+    };
+    for (quoted_cases) |case| {
+        const line = try commandLine(a, "fx", &.{case[0]});
+        try testing.expectEqualStrings(case[1], line[3..]);
+    }
+    try testing.expectEqualStrings("'=sh' 'docs*'", try commandLine(a, "=sh", &.{"docs*"}));
+
+    // Fixed-seed fuzz over metacharacter-heavy and arbitrary bytes.
+    const alphabet = "aZ09_./:-=@+'\" \t\n\r*?[]{}~#!^%,$`\\;|&()<>\x00\x1b\x7f\xc3\xa9";
+    var prng = std.Random.DefaultPrng.init(0x2026_1229_51e7);
+    const rand = prng.random();
+    var buf: [32]u8 = undefined;
+    for (0..256) |iter| {
+        const len = rand.uintLessThan(usize, buf.len + 1);
+        for (buf[0..len]) |*slot| {
+            slot.* = if (iter < 192) alphabet[rand.uintLessThan(usize, alphabet.len)] else rand.int(u8);
+        }
+        const word = buf[0..len];
+        const line = try commandLine(a, "fx", &.{word});
+        try testing.expect(std.mem.startsWith(u8, line, "fx "));
+        const tok = line[3..];
+        const is_plain = word.len > 0 and word[0] != '=' and for (word) |b| {
+            if (!std.ascii.isAlphanumeric(b) and std.mem.findScalar(u8, "_./:-=@+", b) == null) break false;
+        } else true;
+        if (is_plain) {
+            try testing.expectEqualStrings(word, tok);
+            continue;
+        }
+        try testing.expect(tok.len >= 2 and tok[0] == '\'' and tok[tok.len - 1] == '\'');
+        var decoded: std.ArrayList(u8) = .empty;
+        var i: usize = 1;
+        while (i < tok.len - 1) {
+            if (tok[i] == '\'') {
+                try testing.expect(i + 4 <= tok.len - 1 and std.mem.eql(u8, tok[i .. i + 4], "'\\''"));
+                try decoded.append(a, '\'');
+                i += 4;
+            } else {
+                try decoded.append(a, tok[i]);
+                i += 1;
+            }
+        }
+        try testing.expectEqualStrings(word, decoded.items);
+    }
 }

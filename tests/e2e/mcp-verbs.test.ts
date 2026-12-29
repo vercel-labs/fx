@@ -3833,4 +3833,162 @@ describe("fx mcp leading-dash and empty server names", () => {
       }
     }
   }, 60_000);
+
+  test("fx ask approval hint quotes shell glob and special characters without changing plain names", async () => {
+    const gw = startFakeGateway(
+      Array.from({ length: 16 }, () => fakeGatewayFinalText("OK_QUOTE")),
+      { models: [{ id: TUI_MODEL, type: "language", tags: ["tool-use"] }] },
+    );
+    const makeBinDir = (home: string) => {
+      const binDir = join(home, "bin");
+      mkdirSync(binDir, { recursive: true });
+      symlinkSync(FX_BIN, join(binDir, "fx"));
+      return binDir;
+    };
+    const askEnv = (c: IsolatedCase, trace: string) => ({
+      ...c.env,
+      FX_TRACE_LOG: trace,
+      FX_TRACE_SCOPES: "mcp",
+      FX_GATEWAY_BASE_URL: gw.baseUrl,
+      FX_GATEWAY_CHAT_URL: gw.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gw.chatUrl,
+      FX_MODEL: TUI_MODEL,
+    });
+    const shellEnv = (c: IsolatedCase, binDir: string) => {
+      const env: Record<string, string> = { PATH: `${binDir}:/usr/bin:/bin` };
+      for (const [k, v] of Object.entries(c.env)) {
+        if (v !== undefined) env[k] = v;
+      }
+      return env;
+    };
+    const extractHint = (stderr: string, trace: string) => {
+      const line = stderr.split("\n").find((l) => l.startsWith("fx ask: skipped unapproved project MCP servers: "));
+      expect(line, `missing hint line trace=${trace} stderr=${stderr}`).toBeDefined();
+      const marker = ". Approve with: ";
+      const idx = line!.indexOf(marker);
+      expect(idx, `missing marker line=${line} trace=${trace}`).toBeGreaterThan(0);
+      return line!.slice(idx + marker.length);
+    };
+    const statusesOf = async (cwd: string, env: Record<string, string | undefined>) => {
+      const res = await runFx(["mcp", "list", "--json"], { cwd, env, timeoutMs: 20_000 });
+      expect(res.code, `mcp list stderr=${res.stderr}`).toBe(0);
+      return new Map((JSON.parse(res.stdout).servers as { name: string; status: string }[]).map((s) => [s.name, s.status]));
+    };
+    const singleQuote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
+
+    try {
+      // 1. Pending glob server names stay literal when run through sh and do not match a sibling file/server.
+      for (const name of ["docs*", "*"]) {
+        const c = createIsolatedCase({
+          project: {
+            mcpServers: {
+              [name]: { command: "/usr/bin/true" },
+              "docs-prod": { command: "/usr/bin/true" },
+            },
+          },
+        });
+        const trace = join(c.home, `glob-${name === "*" ? "star" : "prefix"}.log`);
+        const binDir = makeBinDir(c.home);
+        expect((await runMcp(c, "reject", "docs-prod")).code).toBe(0);
+        writeFileSync(join(c.workspace, "docs-prod"), "");
+
+        const ask = await runFx(["ask", "--no-save", "hi"], { cwd: c.workspace, env: askEnv(c, trace), timeoutMs: 30_000 });
+        expect(ask.code, `name=${name} trace=${trace} stderr=${ask.stderr}`).toBe(0);
+        expect(ask.stderr, `name=${name} trace=${trace}`).toContain(
+          `fx ask: skipped unapproved project MCP servers: ${name}. Approve with: fx mcp approve ${singleQuote(name)}`,
+        );
+
+        const hint = extractHint(ask.stderr, trace);
+        const ran = Bun.spawnSync(["/bin/sh", "-c", hint], { cwd: c.workspace, env: shellEnv(c, binDir) });
+        expect(ran.exitCode, `name=${name} hint=${hint} stderr=${ran.stderr.toString()}`).toBe(0);
+
+        const statuses = await statusesOf(c.workspace, c.env);
+        expect(statuses.get(name), `name=${name}`).toBe("idle");
+        expect(statuses.get("docs-prod"), `name=${name}`).toBe("rejected");
+      }
+
+      // 2a. Server name and resumed workspace path with space, single quote, and glob both quote safely.
+      {
+        const c = createIsolatedCase();
+        const trace = join(c.home, "quoted-path.log");
+        const binDir = makeBinDir(c.home);
+        const specialWs = join(c.home, "my 'repo' *");
+        const otherDir = join(c.home, "other");
+        const serverName = "my 's' *";
+        mkdirSync(specialWs, { recursive: true });
+        mkdirSync(otherDir, { recursive: true });
+        writeFileSync(join(specialWs, ".mcp.json"), JSON.stringify({ mcpServers: { [serverName]: { command: "/usr/bin/true" } } }));
+
+        const first = await runFx(["ask", "init"], { cwd: specialWs, env: askEnv(c, trace), timeoutMs: 30_000 });
+        expect(first.code, `init trace=${trace} stderr=${first.stderr}`).toBe(0);
+        const sessionId = onlySessionId(c.home);
+
+        const resumed = await runFx(["ask", "--resume", sessionId, "next"], { cwd: otherDir, env: askEnv(c, trace), timeoutMs: 30_000 });
+        expect(resumed.code, `resume trace=${trace} stderr=${resumed.stderr}`).toBe(0);
+        const hint = extractHint(resumed.stderr, trace);
+        expect(hint, `trace=${trace}`).toBe(`cd ${singleQuote(realpathSync(specialWs))} && fx mcp approve ${singleQuote(serverName)}`);
+
+        const ran = Bun.spawnSync(["/bin/sh", "-c", hint], { cwd: otherDir, env: shellEnv(c, binDir) });
+        expect(ran.exitCode, `hint=${hint} stderr=${ran.stderr.toString()}`).toBe(0);
+        expect((await statusesOf(specialWs, c.env)).get(serverName)).toBe("idle");
+      }
+
+      // 2b. Resumed workspace path containing only a glob character is quoted so sh does not expand cd.
+      {
+        const c = createIsolatedCase();
+        const trace = join(c.home, "glob-path.log");
+        const binDir = makeBinDir(c.home);
+        const globWs = join(c.home, "repo*");
+        const siblingWs = join(c.home, "repo!");
+        const otherDir = join(c.home, "other");
+        mkdirSync(globWs, { recursive: true });
+        mkdirSync(siblingWs, { recursive: true });
+        mkdirSync(otherDir, { recursive: true });
+        writeFileSync(join(globWs, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "/usr/bin/true" } } }));
+        writeFileSync(join(siblingWs, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "/usr/bin/true" } } }));
+
+        const first = await runFx(["ask", "init"], { cwd: globWs, env: askEnv(c, trace), timeoutMs: 30_000 });
+        expect(first.code, `init trace=${trace} stderr=${first.stderr}`).toBe(0);
+        const sessionId = onlySessionId(c.home);
+
+        const resumed = await runFx(["ask", "--resume", sessionId, "next"], { cwd: otherDir, env: askEnv(c, trace), timeoutMs: 30_000 });
+        expect(resumed.code, `resume trace=${trace} stderr=${resumed.stderr}`).toBe(0);
+        const hint = extractHint(resumed.stderr, trace);
+        expect(hint, `trace=${trace}`).toBe(`cd ${singleQuote(realpathSync(globWs))} && fx mcp approve docs`);
+
+        const ran = Bun.spawnSync(["/bin/sh", "-c", hint], { cwd: otherDir, env: shellEnv(c, binDir) });
+        expect(ran.exitCode, `hint=${hint} stderr=${ran.stderr.toString()}`).toBe(0);
+        expect((await statusesOf(globWs, c.env)).get("docs")).toBe("idle");
+        expect((await statusesOf(siblingWs, c.env)).get("docs")).toBe("waiting_for_approval");
+      }
+
+      // 3. Plain server name stays unquoted.
+      {
+        const c = createIsolatedCase({ project: { mcpServers: { docs: { command: "/usr/bin/true" } } } });
+        const trace = join(c.home, "plain.log");
+        const ask = await runFx(["ask", "--no-save", "hi"], { cwd: c.workspace, env: askEnv(c, trace), timeoutMs: 30_000 });
+        expect(ask.code, `trace=${trace} stderr=${ask.stderr}`).toBe(0);
+        expect(extractHint(ask.stderr, trace)).toBe("fx mcp approve docs");
+      }
+
+      // 4. Other shell expansion characters stay single-quoted and round-trip through sh.
+      {
+        const c = createIsolatedCase();
+        const trace = join(c.home, "special-chars.log");
+        const binDir = makeBinDir(c.home);
+        for (const name of ["a?b", "[ab]", "{a,b}", "~docs", "#docs", "!docs", "^docs", "=sh"]) {
+          writeFileSync(c.projectPath, JSON.stringify({ mcpServers: { [name]: { command: "/usr/bin/true" } } }));
+          const ask = await runFx(["ask", "--no-save", "hi"], { cwd: c.workspace, env: askEnv(c, trace), timeoutMs: 30_000 });
+          expect(ask.code, `name=${name} trace=${trace} stderr=${ask.stderr}`).toBe(0);
+          const hint = extractHint(ask.stderr, trace);
+          expect(hint, `name=${name} trace=${trace}`).toBe(`fx mcp approve ${singleQuote(name)}`);
+          const ran = Bun.spawnSync(["/bin/sh", "-c", hint], { cwd: c.workspace, env: shellEnv(c, binDir) });
+          expect(ran.exitCode, `name=${name} hint=${hint} stderr=${ran.stderr.toString()}`).toBe(0);
+          expect((await statusesOf(c.workspace, c.env)).get(name), `name=${name}`).toBe("idle");
+        }
+      }
+    } finally {
+      gw.stop();
+    }
+  }, 60_000);
 });
