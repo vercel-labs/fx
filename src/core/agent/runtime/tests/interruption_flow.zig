@@ -575,6 +575,33 @@ test "a call that finishes as the user cancels keeps its result, and no model re
     try expectBodyContainsInOrder(&follow_gateway, 0, &.{ "finished result", "<turn_aborted>", "go on" });
 }
 
+test "a glob_files result that finishes as the user cancels starts no further model request and ends the turn cancelled" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall("call_glob", "glob_files", "{\"pattern\":\"**/*.txt\"}")};
+    const completions = [_]FakeCompletion{ .{ .tool_calls = &calls }, .{ .content = "UNEXPECTED_REQUEST_AFTER_CANCEL" } };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    // The tool finishes its search and returns a normal result, while the
+    // user's cancel becomes visible to the orchestrator as the call returns.
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "[glob] 1 matches for **/*.txt\n - a.txt\n" } }};
+    hooks.cancel_on_execute = &fixture.cancel_flag;
+    hooks.cancel_on_execute_name = "glob_files";
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.history_turns.items.len);
+    try std.testing.expect(hooks.history_turns.items[0] == .interrupted);
+    try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
+    try std.testing.expectEqual(types.InterruptedTerminalReason.cancelled, hooks.history_turns.items[0].interrupted.terminal_reason);
+    try std.testing.expectEqual(@as(usize, 1), hooks.finalization_count);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
+}
+
 test "processQueuedPrompt projects no-output interrupted turn as closed before follow-up" {
     const alloc = std.testing.allocator;
     const interrupted_prompt = "create another file in the folder called test.md and add 200 lines in that - anything";

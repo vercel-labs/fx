@@ -51,7 +51,7 @@ type Case = {
   // Searches limited to these roots; every folder when absent.
   roots?: string[];
 };
-type Search = { tool: "glob_files" | "grep_files"; root: string };
+type Search = { tool: "glob_files" | "grep_files"; root: string; pattern?: string; filtered?: boolean };
 type Observation = {
   id: string;
   repo: boolean;
@@ -61,6 +61,9 @@ type Observation = {
   tool: string;
   root: string;
   keep: boolean;
+  filtered: boolean;
+  pass: string[];
+  match_names: string[];
   listed: string[];
   truncated: boolean;
   note: { count: number; names: string[] };
@@ -73,6 +76,9 @@ const MODEL = "openai/gpt-5";
 // without .git, which every scan drops whatever the mode.
 const SKIP = [".zig-cache", "zig-out", "node_modules", ".next", "dist", "build", "coverage", "target"];
 const NOTE = /^\.\.\. skipped (\d+) entr(?:y|ies) named (.+) outside a git repository; pass path to search one$/;
+// A filtered search whose first segment can match only root folders starting
+// with s, and whose `**/*` matches any file below them.
+const FILTERED_PATTERN = "s*/**/*";
 const tlaDir = join(TLA_ROOT, "indexer");
 
 function option(name: string, fallback: number): number {
@@ -145,6 +151,20 @@ function prefixes(path: string): string[] {
 
 function foldersOf(layout: Layout): string[] {
   return [...new Set(layout.files.flatMap((file) => prefixes(file)))].sort();
+}
+
+// What FILTERED_PATTERN can match in a layout: root folder names its first
+// segment can match, and the files below them that pass its file filter.
+function filteredLayout(layout: Layout): { matchNames: string[]; pass: string[] } {
+  const matchNames = [...new Set(foldersOf(layout).map((path) => path.split("/")[0]!))]
+    .filter((name) => name.startsWith("s"))
+    .sort();
+  const wanted = new Set(matchNames);
+  const pass = layout.files.filter((file) => {
+    const parts = file.split("/");
+    return parts.length > 1 && wanted.has(parts[0]!);
+  }).sort();
+  return { matchNames, pass };
 }
 
 function stressLayout(packages: number): Layout {
@@ -395,6 +415,7 @@ async function runCase(helpers: any, c: Case, scratch: string, out: string): Pro
   for (const folder of c.roots ?? ["", ...foldersOf(c.layout)]) {
     for (const tool of ["glob_files", "grep_files"] as const) searches.push({ tool, root: folder });
   }
+  if (!c.roots || c.roots.includes("")) searches.push({ tool: "glob_files", root: "", pattern: FILTERED_PATTERN, filtered: true });
   const served: number[] = [];
   const gateway = helpers.startDynamicFakeGateway((body: string) => {
     const index = served.length;
@@ -407,7 +428,7 @@ async function runCase(helpers: any, c: Case, scratch: string, out: string): Pro
       ]);
     }
     const input = search.tool === "glob_files"
-      ? { pattern: "**/*", ...(search.root ? { path: search.root } : {}) }
+      ? { pattern: search.pattern ?? "**/*", ...(search.root ? { path: search.root } : {}) }
       : { pattern: "NEEDLE", mode: "files_with_matches", ...(search.root ? { path: search.root } : {}) };
     return helpers.fakeGatewaySse([
       { type: "tool-call", toolCallId: `call_${index}`, toolName: search.tool, input },
@@ -464,6 +485,8 @@ async function runCase(helpers: any, c: Case, scratch: string, out: string): Pro
       const output = text(result.output);
       const parsed = parseResult(output);
       if (parsed.unknown.length > 0) return { observations: [], error: `call_${index} (${search.tool} ${search.root || "."}) has lines the driver cannot read: ${JSON.stringify(parsed.unknown)}`, evidence };
+      const filtered = search.filtered === true;
+      const filter = filtered ? filteredLayout(c.layout) : { matchNames: [], pass: [] };
       observations.push({
         id: `${c.id}#${index}`,
         repo: c.repo,
@@ -473,6 +496,9 @@ async function runCase(helpers: any, c: Case, scratch: string, out: string): Pro
         tool: search.tool,
         root: search.root,
         keep: keepsHidden(search, c.repo),
+        filtered,
+        pass: filter.pass,
+        match_names: filter.matchNames,
         listed: parsed.listed,
         truncated: parsed.truncated,
         note: parsed.note,
@@ -507,6 +533,8 @@ function observedModule(observations: Observation[], layouts: Map<string, { repo
   const value = (o: Observation) => {
     const key = keyOf.get(o.id.split("#")[0]!)!;
     return `[repo |-> ${o.repo ? "TRUE" : "FALSE"}, fs |-> ${key}fs, files |-> ${key}files, folders |-> ${key}folders, ` +
+      `filtered |-> ${o.filtered ? "TRUE" : "FALSE"}, pass |-> ${set(o.pass)}, ` +
+      `match_names |-> {${o.match_names.map(str).join(", ")}}, ` +
       `snapshot |-> ${str(o.snapshot)}, reused |-> ${o.reused ? "TRUE" : "FALSE"}, root |-> ${seq(o.root)}, ` +
       `keep |-> ${o.keep ? "TRUE" : "FALSE"}, listed |-> ${set(o.listed)}, truncated |-> ${o.truncated ? "TRUE" : "FALSE"}, ` +
       `note |-> [count |-> ${o.note.count}, names |-> {${o.note.names.map(str).join(", ")}}]]`;

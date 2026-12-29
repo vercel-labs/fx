@@ -468,7 +468,12 @@ fn buildFooterSurfaceProjection(
             question_ui.questionPanelRowBudget(shell.layout.rows, banner_rows),
         )
     else if (wait_card_projection) |card|
-        wait_card_ui.rowCount(card, question_ui.questionPanelRowBudget(shell.layout.rows, banner_rows))
+        try wait_card_ui.rowsForLayout(
+            alloc,
+            card,
+            shell.layout.cols,
+            question_ui.questionPanelRowBudget(shell.layout.rows, banner_rows),
+        )
     else if (compact_command_menu) |menu|
         compact_command_menu_presentation.footerRowCount(menu, shell.layout.cols, shell.layout.rows)
     else if (show_auth_picker)
@@ -1825,6 +1830,7 @@ test "the hint row names the sign-in picker's keys only while the footer draws t
     const team_hint = "type to search     ↑↓ navigate     enter use     esc back";
     const key_hint = "enter saves";
     const model_line = "gpt-5.1";
+    const card_hint_five = "1–5 choose now    ↑↓ options    enter answer    esc cancel";
 
     var card: wait_card.WaitCardPrompt = .{};
     var status: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = .sign_in };
@@ -1850,9 +1856,9 @@ test "the hint row names the sign-in picker's keys only while the footer draws t
         hides: ?[]const u8,
     }{
         .{ .picker = team_picker, .cover = .none, .shows = team_hint, .hides = model_line },
-        // The card covers the picker and takes its keys, so the hint row
-        // says the model, as under the card alone.
-        .{ .picker = team_picker, .cover = .wait_card, .shows = model_line, .hides = team_hint },
+        // The card covers the picker and takes its keys, so the hint row is
+        // the card's question hint, named for the subagent that waits.
+        .{ .picker = team_picker, .cover = .wait_card, .shows = card_hint_five, .hides = team_hint },
         .{ .picker = team_picker, .cover = .question, .shows = "enter answer", .hides = team_hint },
         .{ .picker = team_picker, .cover = .approval, .shows = "esc", .hides = team_hint },
         .{ .picker = team_picker, .cover = .fork_question, .shows = "enter yes", .hides = team_hint },
@@ -1864,7 +1870,7 @@ test "the hint row names the sign-in picker's keys only while the footer draws t
         // running turn too, but not under a prompt.
         .{ .picker = key_field, .cover = .none, .shows = key_hint, .hides = null },
         .{ .picker = key_field, .cover = .turn, .shows = key_hint, .hides = null },
-        .{ .picker = key_field, .cover = .wait_card, .shows = model_line, .hides = key_hint },
+        .{ .picker = key_field, .cover = .wait_card, .shows = card_hint_five, .hides = key_hint },
     };
     for (cases) |case| {
         errdefer std.debug.print("stage={t} cover={t}\n", .{ case.picker.stage, case.cover });
@@ -1888,6 +1894,10 @@ test "the hint row names the sign-in picker's keys only while the footer draws t
         errdefer std.debug.print("hint row: {s}\n", .{row.items});
         try std.testing.expect(std.mem.find(u8, row.items, case.shows) != null);
         if (case.hides) |hidden| try std.testing.expect(std.mem.find(u8, row.items, hidden) == null);
+        if (case.cover == .wait_card) {
+            try std.testing.expect(std.mem.find(u8, row.items, model_line) == null);
+            try std.testing.expect(std.mem.endsWith(u8, row.items, "helper asks"));
+        }
     }
 }
 
@@ -1956,6 +1966,7 @@ test "the key field, and its row while the key saves, shows in the composer colu
     const field_row = "\u{2022}\u{2022}\u{2022}";
     const key_hint = "enter saves";
     const model_line = "gpt-5.1";
+    const card_hint_four = "1–4 choose now    ↑↓ options    enter answer    esc cancel";
 
     var card: wait_card.WaitCardPrompt = .{};
     var status: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = .quota };
@@ -1989,7 +2000,7 @@ test "the key field, and its row while the key saves, shows in the composer colu
         .{ .column = .key_field, .cover = .none, .shows = &.{ field_row, key_hint }, .hides = &.{model_line} },
         .{ .column = .key_field, .cover = .turn, .shows = &.{ field_row, key_hint }, .hides = &.{model_line} },
         // A prompt over the field takes its keys, so neither shows.
-        .{ .column = .key_field, .cover = .wait_card, .shows = &.{model_line}, .hides = &.{ field_row, key_hint } },
+        .{ .column = .key_field, .cover = .wait_card, .shows = &.{card_hint_four}, .hides = &.{ field_row, key_hint, model_line } },
         .{ .column = .key_field, .cover = .question, .shows = &.{"enter answer"}, .hides = &.{ field_row, key_hint } },
         .{ .column = .key_field, .cover = .approval, .shows = &.{"esc"}, .hides = &.{ field_row, key_hint } },
         // The column stays in the composer while its key saves, so its row

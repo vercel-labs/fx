@@ -52,11 +52,11 @@ pub fn rexPath(alloc: std.mem.Allocator, rex_bin_dir: []const u8, workspace_root
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
     const real = checkedRexPath(scratch.allocator(), rex_bin_dir, workspace_root, home, std.c.getuid()) catch |err| {
-        debug_trace.logf(trace_scope, "rex gate closed check=rex path error={s}", .{@errorName(err)});
+        debug_trace.logf(trace_scope, "rex gate closed check=rex path error={t}", .{err});
         return null;
     } orelse return null;
     return alloc.dupe(u8, real) catch |err| {
-        debug_trace.logf(trace_scope, "rex gate closed check=rex path error={s}", .{@errorName(err)});
+        debug_trace.logf(trace_scope, "rex gate closed check=rex path error={t}", .{err});
         return null;
     };
 }

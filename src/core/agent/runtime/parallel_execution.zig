@@ -1808,3 +1808,105 @@ test "parallel batch contract: runParallelCalls sequential runs in order and can
     try std.testing.expect(run.attempts[1] == .cancelled);
     try std.testing.expect(run.attempts[2] == .cancelled);
 }
+
+const ParallelToolPolicyContext = struct { workspace: []const u8, old: c_int, restored: bool = true, bad: bool = false };
+
+fn parallelToolExec(raw: *anyopaque, alloc: Allocator, call: ToolCall, _: usize) anyerror!ToolExecutionResult {
+    const probe = @import("../../shared/dataless_policy_probe.zig");
+    const tools = @import("../../../builtins/tools.zig");
+    const ctx: *ParallelToolPolicyContext = @ptrCast(@alignCast(raw));
+    const dispatch_ctx: tool_dispatch.DispatchContext = .{ .allocator = alloc, .scratch_allocator = alloc, .workspace_root = ctx.workspace };
+    var one = try tool_dispatch.dispatchAuthorizedToolCall(dispatch_ctx, tools.registry, call);
+    defer one.deinit(alloc);
+    var two = try tool_dispatch.dispatchAuthorizedToolCall(dispatch_ctx, tools.registry, call);
+    defer two.deinit(alloc);
+    if (probe.is_macos and probe.threadPolicy() != ctx.old) ctx.restored = false;
+    return .{ .status = if (two.status == .success) .success else .failure, .model_output = try alloc.dupe(u8, two.body) };
+}
+
+fn parallelPolicyRun(alloc: Allocator, old_policy: c_int, sequential: bool, path: []const u8) !void {
+    const probe = @import("../../shared/dataless_policy_probe.zig");
+    if (!probe.is_macos) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "cloud.txt", .data = "hello\n" });
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const keep = probe.threadPolicy();
+    defer _ = probe.setThreadPolicy(keep);
+    _ = probe.setThreadPolicy(old_policy);
+    probe.Probe.start(1);
+    defer probe.Probe.stop();
+    var ctx: ParallelToolPolicyContext = .{ .workspace = root, .old = old_policy };
+    const args = try std.mem.concat(alloc, u8, &.{ "{\"path\":\"", path, "\"}" });
+    defer alloc.free(args);
+    const calls = [_]ToolCall{toolCall("c1", "read_file", args)};
+    var run = try runParallelCalls(alloc, &calls, .{ .exec_ctx = @ptrCast(&ctx), .execute = parallelToolExec, .format_ctx = @ptrCast(&ctx), .format_error = parallelTestFormatError, .sequential = sequential });
+    defer run.deinit(alloc);
+    probe.Probe.stop();
+    try probe.Probe.verify(sequential == false);
+    try std.testing.expect(ctx.restored);
+    try std.testing.expectEqual(old_policy, probe.threadPolicy());
+}
+
+const CancelPolicyWatch = struct {
+    var cancel: ?*std.atomic.Value(bool) = null;
+    var seen: usize = 0;
+    var bad: bool = false;
+    fn check(_: []const u8) std.Io.Dir.StatFileError!void {
+        const probe = @import("../../shared/dataless_policy_probe.zig");
+        if (probe.threadPolicy() != 1) bad = true;
+        seen += 1;
+        if (cancel) |flag| flag.store(true, .seq_cst);
+    }
+};
+
+fn parallelCancelExec(raw: *anyopaque, alloc: Allocator, call: ToolCall, _: usize) anyerror!ToolExecutionResult {
+    const probe = @import("../../shared/dataless_policy_probe.zig");
+    const tools = @import("../../../builtins/tools.zig");
+    const ctx: *ParallelToolPolicyContext = @ptrCast(@alignCast(raw));
+    var cancel = std.atomic.Value(bool).init(false);
+    CancelPolicyWatch.cancel = &cancel;
+    CancelPolicyWatch.seen = 0;
+    CancelPolicyWatch.bad = false;
+    io_mod.stat_check_for_test = &CancelPolicyWatch.check;
+    defer io_mod.stat_check_for_test = null;
+    const dispatch_ctx: tool_dispatch.DispatchContext = .{ .allocator = alloc, .scratch_allocator = alloc, .workspace_root = ctx.workspace, .cancel_flag = &cancel };
+    var result = try tool_dispatch.dispatchAuthorizedToolCall(dispatch_ctx, tools.registry, call);
+    defer result.deinit(alloc);
+    if (probe.is_macos and probe.threadPolicy() != ctx.old) ctx.restored = false;
+    if (CancelPolicyWatch.bad or CancelPolicyWatch.seen == 0) ctx.bad = true;
+    return .{ .status = if (result.status == .success) .success else .failure, .model_output = try alloc.dupe(u8, result.body) };
+}
+
+fn parallelCancelPolicyRun(alloc: Allocator, old_policy: c_int, sequential: bool) !void {
+    const probe = @import("../../shared/dataless_policy_probe.zig");
+    if (!probe.is_macos) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (0..8) |i| {
+        var buf: [24]u8 = undefined;
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = try std.mem.print(&buf, "f{d}.txt", .{i}), .data = "needle\n" });
+    }
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const keep = probe.threadPolicy();
+    defer _ = probe.setThreadPolicy(keep);
+    _ = probe.setThreadPolicy(old_policy);
+    var ctx: ParallelToolPolicyContext = .{ .workspace = root, .old = old_policy };
+    const calls = [_]ToolCall{toolCall("g1", "glob_files", "{\"pattern\":\"**/*.txt\"}")};
+    var run = try runParallelCalls(alloc, &calls, .{ .exec_ctx = @ptrCast(&ctx), .execute = parallelCancelExec, .format_ctx = @ptrCast(&ctx), .format_error = parallelTestFormatError, .sequential = sequential });
+    defer run.deinit(alloc);
+    try std.testing.expect(ctx.restored and !ctx.bad);
+    try std.testing.expectEqual(old_policy, probe.threadPolicy());
+}
+
+test "a parallel tool thread makes file calls with the dataless read policy off" {
+    try parallelPolicyRun(std.testing.allocator, 0, false, "cloud.txt");
+}
+
+test "a file tool call restores the caller policy after success, an error and a cancel" {
+    for ([_]c_int{ 0, 1, 2 }) |old| try parallelPolicyRun(std.testing.allocator, old, true, "cloud.txt");
+    try parallelPolicyRun(std.testing.allocator, 0, false, "missing.txt");
+    try parallelCancelPolicyRun(std.testing.allocator, 0, false);
+}

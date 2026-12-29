@@ -127,7 +127,7 @@ fn loadAccess(state: *const server.ServerState, alloc: Allocator, root: []const 
     var detailed = config_runtime.loadMergedSettingsDetailedFor(alloc, state.cfg.home_override orelse io_mod.homeDir(), root, .chosen_by_caller) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            debug_trace.logf("acp", "session workspace settings unavailable err={s}", .{@errorName(err)});
+            debug_trace.logf("acp", "session workspace settings unavailable err={t}", .{err});
             return error.WorkspaceSettingsUnavailable;
         },
     };
@@ -142,7 +142,7 @@ fn loadAccess(state: *const server.ServerState, alloc: Allocator, root: []const 
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            debug_trace.logf("acp", "session workspace access unavailable err={s}", .{@errorName(err)});
+            debug_trace.logf("acp", "session workspace access unavailable err={t}", .{err});
             return error.CwdUnavailable;
         },
     };
@@ -162,7 +162,7 @@ pub fn commit(state: *server.ServerState, binding: *Binding) !void {
     binding.root = &.{};
     if (comptime experiment_build.included and !host_target.is_wasm) {
         if (state.user_hooks) |*rt| rt.setWorkspace(state.workspace_root) catch |err| {
-            debug_trace.logf("hooks", "could not move hooks to the new workspace: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "could not move hooks to the new workspace: {t}", .{err});
         };
     }
     state.workspace_access.deinit(state.alloc);

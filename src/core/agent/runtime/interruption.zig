@@ -35,7 +35,7 @@ pub fn persistInterruptedTurnOnce(
     return persistInterruptedTurnWithPresentation(
         hooks,
         finalization,
-        job,
+        &job,
         partial_assistant,
         active_tool_call,
         completed_tool_names,
@@ -56,7 +56,7 @@ pub fn persistInterruptedTurnOnce(
 pub fn persistInterruptedTurnWithPendingOnce(
     hooks: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
-    job: QueuedPrompt,
+    job: *const QueuedPrompt,
     partial_assistant: ?[]const u8,
     active_tool_call: ?ToolCall,
     completed_tool_names: [][]u8,
@@ -91,7 +91,7 @@ pub fn persistInterruptedTurnWithPendingOnce(
 pub fn persistCancelledTurnOnce(
     hooks: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
-    job: QueuedPrompt,
+    job: *const QueuedPrompt,
     partial_assistant: []const u8,
     origin: types.CancellationOrigin,
     completed_tool_names: [][]u8,
@@ -123,7 +123,7 @@ pub fn persistCancelledTurnOnce(
 pub fn persistInterruptedCommandTurnOnce(
     hooks: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
-    job: QueuedPrompt,
+    job: *const QueuedPrompt,
     partial_assistant: ?[]const u8,
     active_tool_call: ToolCall,
     completed_tool_names: [][]u8,
@@ -160,7 +160,7 @@ pub fn persistInterruptedCommandTurnOnce(
 pub fn persistInterruptedWaitTurnOnce(
     hooks: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
-    job: QueuedPrompt,
+    job: *const QueuedPrompt,
     partial_assistant: ?[]const u8,
     active_tool_call: ToolCall,
     completed_tool_names: [][]u8,
@@ -226,7 +226,7 @@ fn dupePendingCancelledCalls(
 fn persistInterruptedTurnWithPresentation(
     hooks: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
-    job: QueuedPrompt,
+    job: *const QueuedPrompt,
     partial_assistant: ?[]const u8,
     active_tool_call: ?ToolCall,
     completed_tool_names: [][]u8,
@@ -388,7 +388,7 @@ pub fn persistFailedPartialTurnOnce(
     terminal_materializing: *bool,
 ) !void {
     if (partial_assistant.len == 0) return;
-    try persistFailedTurnOnce(hooks, finalization, job, partial_assistant, persisted, trace_ctx, current_turn_messages, terminal_materializing);
+    try persistFailedTurnOnce(hooks, finalization, &job, partial_assistant, persisted, trace_ctx, current_turn_messages, terminal_materializing);
 }
 
 /// Saves the turn as interrupted with a failed terminal reason, with or
@@ -399,7 +399,7 @@ pub fn persistFailedPartialTurnOnce(
 pub fn persistFailedTurnOnce(
     hooks: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
-    job: QueuedPrompt,
+    job: *const QueuedPrompt,
     partial_assistant: []const u8,
     persisted: *bool,
     trace_ctx: TraceContext,
@@ -430,7 +430,7 @@ pub fn persistFailedTurnOnce(
 fn persistFailedTurn(
     hooks: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
-    job: QueuedPrompt,
+    job: *const QueuedPrompt,
     partial_assistant: []const u8,
     persisted: *bool,
     trace_ctx: TraceContext,
@@ -481,7 +481,7 @@ fn persistFailedTurn(
 
 fn traceInterruptedPersistence(
     alloc: Allocator,
-    job: QueuedPrompt,
+    job: *const QueuedPrompt,
     partial_assistant: ?[]const u8,
     active_tool_call: ?ToolCall,
     completed_tool_names: [][]u8,
@@ -648,11 +648,11 @@ test "traceInterruptedPersistence skips formatting when off or filtered and gate
     defer debug_trace.resetForTest();
 
     // Off: skips formatting allocation.
-    try traceInterruptedPersistence(std.testing.failing_allocator, job, "partial", active_tool, &completed_names, ctx);
+    try traceInterruptedPersistence(std.testing.failing_allocator, &job, "partial", active_tool, &completed_names, ctx);
 
     // Unrelated scope: skips formatting allocation and writes nothing.
     try debug_trace.configureForTestWithScopes(alloc, filtered_path, "mcp");
-    try traceInterruptedPersistence(std.testing.failing_allocator, job, "partial", active_tool, &completed_names, ctx);
+    try traceInterruptedPersistence(std.testing.failing_allocator, &job, "partial", active_tool, &completed_names, ctx);
     debug_trace.shutdown();
     const filtered_trace = try tmp.dir.readFileAlloc(std.testing.io, "filtered.log", alloc, .limited(1 << 16));
     defer alloc.free(filtered_trace);
@@ -661,7 +661,7 @@ test "traceInterruptedPersistence skips formatting when off or filtered and gate
     // agent only: emits [agent] lines and zero [interrupt] lines.
     debug_trace.resetForTest();
     try debug_trace.configureForTestWithScopes(alloc, agent_path, "agent");
-    try traceInterruptedPersistence(alloc, job, "partial", active_tool, &completed_names, ctx);
+    try traceInterruptedPersistence(alloc, &job, "partial", active_tool, &completed_names, ctx);
     debug_trace.shutdown();
     const agent_trace = try tmp.dir.readFileAlloc(std.testing.io, "agent.log", alloc, .limited(1 << 16));
     defer alloc.free(agent_trace);
@@ -672,7 +672,7 @@ test "traceInterruptedPersistence skips formatting when off or filtered and gate
     // interrupt only: emits [interrupt] lines and zero [agent] lines.
     debug_trace.resetForTest();
     try debug_trace.configureForTestWithScopes(alloc, interrupt_path, "interrupt");
-    try traceInterruptedPersistence(alloc, job, "partial", active_tool, &completed_names, ctx);
+    try traceInterruptedPersistence(alloc, &job, "partial", active_tool, &completed_names, ctx);
     debug_trace.shutdown();
     const interrupt_trace = try tmp.dir.readFileAlloc(std.testing.io, "interrupt.log", alloc, .limited(1 << 16));
     defer alloc.free(interrupt_trace);
@@ -821,7 +821,7 @@ test "recorded provider searches fold once across cancel, compaction, retained c
 
         var persisted = false;
         var materializing = false;
-        try persistCancelledTurnOnce(&deps, &guard, job, "Checking tail", .compaction, &.{}, &persisted, .{}, &.{}, null, &materializing);
+        try persistCancelledTurnOnce(&deps, &guard, &job, "Checking tail", .compaction, &.{}, &persisted, .{}, &.{}, null, &materializing);
         const turn = fake.history_turns.items[0].interrupted;
         try std.testing.expectEqual(@as(usize, 2), turn.execution.tool_steps.len);
         const saved_e1 = turn.execution.tool_steps[0];
@@ -855,7 +855,7 @@ test "recorded provider searches fold once across cancel, compaction, retained c
         guard.commitRecordedSearch(&p1);
         var persisted = false;
         var materializing = false;
-        try persistCancelledTurnOnce(&deps, &guard, job, "Intro.Tail", .turn, &.{}, &persisted, .{}, &.{}, "Earlier.", &materializing);
+        try persistCancelledTurnOnce(&deps, &guard, &job, "Intro.Tail", .turn, &.{}, &persisted, .{}, &.{}, "Earlier.", &materializing);
         const turn = fake.history_turns.items[0].interrupted;
         try std.testing.expectEqual(@as(usize, 1), turn.execution.tool_steps.len);
         try std.testing.expectEqualStrings("Intro.", turn.execution.tool_steps[0].assistant.?);
@@ -910,7 +910,7 @@ test "recorded provider searches fold once across cancel, compaction, retained c
             const messages = [_]types.ChatMessage{.{ .role = .assistant, .content = "Run", .tool_calls = &calls }};
             var persisted = false;
             var materializing = false;
-            try persistInterruptedCommandTurnOnce(&deps, &guard, job, "Run", sh, &.{}, &persisted, .{}, &messages, null, &materializing, null, &.{e1});
+            try persistInterruptedCommandTurnOnce(&deps, &guard, &job, "Run", sh, &.{}, &persisted, .{}, &messages, null, &materializing, null, &.{e1});
             const turn = fake.history_turns.items[1].interrupted;
             try std.testing.expectEqual(@as(usize, 1), turn.execution.tool_steps.len);
             try std.testing.expectEqualStrings("s1", turn.execution.tool_steps[0].tool_calls[0].id);
@@ -932,7 +932,7 @@ test "recorded provider searches fold once across cancel, compaction, retained c
             };
             var persisted = false;
             var materializing = false;
-            try persistInterruptedCommandTurnOnce(&deps, &guard, job, "Run", sh, &.{}, &persisted, .{}, &messages, null, &materializing, null, &.{});
+            try persistInterruptedCommandTurnOnce(&deps, &guard, &job, "Run", sh, &.{}, &persisted, .{}, &messages, null, &materializing, null, &.{});
             const turn = fake.history_turns.items[2].interrupted;
             try std.testing.expectEqual(@as(usize, 1), turn.execution.tool_steps.len);
             try std.testing.expectEqualStrings("s1", turn.execution.tool_steps[0].tool_calls[0].id);
@@ -954,7 +954,7 @@ test "recorded provider searches fold once across cancel, compaction, retained c
             };
             var persisted = false;
             var materializing = false;
-            try persistInterruptedCommandTurnOnce(&deps, &guard, job, "Run", sh, &.{}, &persisted, .{}, &messages, null, &materializing, null, &.{e1});
+            try persistInterruptedCommandTurnOnce(&deps, &guard, &job, "Run", sh, &.{}, &persisted, .{}, &messages, null, &materializing, null, &.{e1});
             const turn = fake.history_turns.items[3].interrupted;
             try std.testing.expectEqual(@as(usize, 2), turn.execution.tool_steps.len);
             try std.testing.expectEqualStrings("Run", turn.execution.tool_steps[0].assistant.?);
@@ -984,7 +984,7 @@ test "recorded provider searches fold once across cancel, compaction, retained c
             };
             var persisted = false;
             var materializing = false;
-            try persistInterruptedCommandTurnOnce(&deps, &guard, job, "Run more", sh, &.{}, &persisted, .{}, &messages, null, &materializing, null, &.{e2});
+            try persistInterruptedCommandTurnOnce(&deps, &guard, &job, "Run more", sh, &.{}, &persisted, .{}, &messages, null, &materializing, null, &.{e2});
             const turn = fake.history_turns.items[4].interrupted;
             try std.testing.expectEqual(@as(usize, 2), turn.execution.tool_steps.len);
             try std.testing.expectEqualStrings("Run more", turn.execution.tool_steps[0].assistant.?);

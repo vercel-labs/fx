@@ -569,6 +569,7 @@ test {
     _ = @import("core/shared/collections.zig");
     _ = @import("core/shared/cond_wait.zig");
     _ = @import("core/shared/darwin_process_spawn.zig");
+    _ = @import("core/shared/dataless_policy.zig");
     _ = @import("core/shared/debug_trace.zig");
     _ = @import("core/shared/display_width.zig");
     _ = @import("core/shared/entity_spans.zig");

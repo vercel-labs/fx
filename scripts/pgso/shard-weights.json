@@ -28,6 +28,7 @@
     "verify-auth-refresh": 26,
     "verify-auto-mode-reliability": 38,
     "verify-cli": 85,
+    "verify-cloud-files": 5,
     "verify-compaction-policy": 7,
     "verify-config-persistence": 86,
     "verify-configured-providers": 231,
