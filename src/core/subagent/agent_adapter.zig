@@ -3216,7 +3216,7 @@ test "subagent runtimeDeps explicit cancel and detached command isolation fuzz" 
     }
 
     if (comptime DetachedCancelTest.builtin.target.os.tag == .wasi or DetachedCancelTest.builtin.target.os.tag == .windows) return;
-    for (0..8) |trial| {
+    for (0..20) |trial| {
         const child_turn: u64 = 100 + trial;
         const mode: DetachedCancelTest.Mode = if (trial == 0) .worker_cancel else modes[rand.uintLessThan(usize, modes.len)];
         f.context.config.tool_context.lifecycle_scope.kind = if (rand.boolean()) .ask else .acp;

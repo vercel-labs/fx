@@ -264,9 +264,12 @@ export async function runSubagentCancelScenario(opts: SubagentCancelOptions): Pr
         if (fail !== undefined || aborted) return fakeGatewayFinalText("ABORT");
         return sseCalls([{ id: "cancel_w", name: "subagent", input: { request: { action: opts.cancelAction, agent: "worker" } } }]);
       }
-      if (opts.surface === "ask" && !verified) {
+      if (!verified) {
         verified = true;
-        try { await verify(() => !askDone); } catch (err) { fail ??= err; }
+        const hostAlive = opts.surface === "ask"
+          ? () => !askDone
+          : () => !acpClosed && acpProc?.pid !== undefined && processAlive(acpProc.pid);
+        try { await verify(hostAlive); } catch (err) { fail ??= err; }
         held.worker.dispose();
         held.peer.release("PEER_DONE");
       }
@@ -304,7 +307,8 @@ export async function runSubagentCancelScenario(opts: SubagentCancelOptions): Pr
       const promptRes = await req(4, "session/prompt", { sessionId, prompt: [{ type: "text", text: "go" }] });
       if (fail !== undefined) throw fail;
       expect(promptRes.result?.stopReason, `${opts.tag}: ${JSON.stringify(promptRes)}`).toBe("end_turn");
-      await verify(() => !acpClosed && proc.pid !== undefined && processAlive(proc.pid));
+      expect(verified, `${opts.tag}: verification step did not run`).toBe(true);
+      expect(!acpClosed && proc.pid !== undefined && processAlive(proc.pid), `${opts.tag}: acp server exited after prompt`).toBe(true);
     }
   } finally {
     aborted = true;

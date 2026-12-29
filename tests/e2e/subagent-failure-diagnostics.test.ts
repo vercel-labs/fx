@@ -891,7 +891,7 @@ describe("subagent failure diagnostics and post-failure/post-recovery summary (h
         return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
       };
       const siblings = ["none", "parent", "peer"] as const;
-      const trials = Array.from({ length: 8 }, (_, index) => ({
+      const trials = Array.from({ length: 20 }, (_, index) => ({
         tag: `sc-fuzz-${index}`,
         surface: next() < 0.5 ? ("ask" as const) : ("acp" as const),
         cancelAction: next() < 0.5 ? ("stop" as const) : ("close" as const),
@@ -902,6 +902,7 @@ describe("subagent failure diagnostics and post-failure/post-recovery summary (h
       expect(new Set(trials.map((t) => t.cancelAction)).size).toBe(2);
       expect(trials.some((t) => t.childYieldMs === 0) && trials.some((t) => t.childYieldMs > 0)).toBe(true);
       expect(new Set(trials.map((t) => t.sibling)).size).toBe(3);
+      expect(new Set(trials.map((t) => `${t.surface}:${t.sibling}`)).size).toBe(6);
       for (let i = 0; i < trials.length; i += 2) {
         const results = await Promise.allSettled(
           trials.slice(i, i + 2).map((trial) =>
