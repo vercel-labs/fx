@@ -826,6 +826,8 @@ pub const ProviderInput = struct {
     credential_source: ?types.CredentialSource = null,
     account_id: ?[]const u8 = null,
     tenant: ?[]const u8 = null,
+    session_id: ?[]const u8 = null,
+    agent_trace: ?stream_provider.AgentTrace = null,
     endpoint: []const u8 = "",
     /// Resolved review-model override (`review_model` setting or
     /// FX_REVIEW_MODEL). Empty means the provider's compiled default.

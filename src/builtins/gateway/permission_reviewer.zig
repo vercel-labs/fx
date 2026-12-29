@@ -11,6 +11,7 @@ const typesafe_permission_reviewer = @import("typesafe_permission_reviewer.zig")
 const token_pass = @import("../../core/gateway/token_pass.zig");
 const token_pass_team = @import("../../core/gateway/token_pass_team.zig");
 const refusal_reason = @import("refusal_reason.zig");
+const stream_provider = @import("../../core/agent/stream_provider.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -20,11 +21,9 @@ const reviewer_model = "openai/gpt-5.6-luna";
 const StreamFn = *const fn (
     *anyopaque,
     Allocator,
-    []const u8,
-    ?[]const u8,
+    *const GatewayConfig,
     []const u8,
     usize,
-    []const u8,
     []const u8,
     std.Io.Clock.Timestamp,
     *gateway_client.DeliveryCertainty,
@@ -41,6 +40,8 @@ const GatewayConfig = struct {
     api_key: ?[]const u8,
     credential_source: ?types.CredentialSource = null,
     team: ?[]const u8 = null,
+    session_id: ?[]const u8 = null,
+    agent_trace: ?stream_provider.AgentTrace = null,
     chat_url: []const u8,
     cancel_flag: ?*std.atomic.Value(bool) = null,
     /// The session's routing; the review sends what a side request sends.
@@ -91,6 +92,8 @@ fn reviewGatewayWithStream(
         .api_key = if (input.credential_source == .host_managed) null else input.credential,
         .credential_source = input.credential_source,
         .team = input.tenant,
+        .session_id = input.session_id,
+        .agent_trace = input.agent_trace,
         .chat_url = input.endpoint,
         .cancel_flag = input.cancel_flag,
         .routing = input.gateway_routing,
@@ -204,11 +207,9 @@ fn sendGatewayReview(
     var stream = config.stream_fn(
         config.stream_ctx,
         alloc,
-        config.api_key orelse "",
-        config.team,
+        config,
         model,
         single_transport_attempt,
-        config.chat_url,
         payload,
         deadline,
         &delivery,
@@ -281,11 +282,9 @@ fn mapTransportError(
 fn streamGatewayReviewer(
     raw_ctx: *anyopaque,
     alloc: Allocator,
-    api_key: []const u8,
-    team: ?[]const u8,
+    config: *const GatewayConfig,
     model: []const u8,
     retry_count: usize,
-    chat_url: []const u8,
     payload: []const u8,
     deadline: std.Io.Clock.Timestamp,
     delivery: *gateway_client.DeliveryCertainty,
@@ -295,11 +294,13 @@ fn streamGatewayReviewer(
     return gateway_client.streamGatewayRequiredToolCompletionBounded(
         alloc,
         .{
-            .api_key = if (api_key.len > 0) api_key else null,
-            .team = team,
+            .api_key = if (config.api_key) |k| if (k.len > 0) k else null else null,
+            .team = config.team,
+            .session_id = config.session_id,
+            .agent_trace = config.agent_trace,
             .model = model,
             .retry_count = retry_count,
-            .chat_url = chat_url,
+            .chat_url = config.chat_url,
             .payload = payload,
             .delivery = delivery,
             .shared_pool = stream_ctx.shared_pool,
@@ -312,6 +313,9 @@ fn streamGatewayReviewer(
 
 const FakeOutcome = enum {
     valid,
+    proven_caution,
+    unproven_caution,
+    read_prior,
     malformed,
     transient_error,
     permanent_error,
@@ -336,6 +340,63 @@ const budget_exceeded_body =
     \\{"error":{"code":"quota_for_entity_exceeded","message":"User budget exceeded."}}
 ;
 
+const RecordedConfig = struct {
+    has_team: bool = false,
+    team_buf: [64]u8 = @splat(0),
+    team_len: usize = 0,
+    has_session_id: bool = false,
+    session_id_buf: [160]u8 = @splat(0),
+    session_id_len: usize = 0,
+    has_trace: bool = false,
+    trace_kind: stream_provider.AgentTrace.Kind = .main,
+    has_parent: bool = false,
+    parent_buf: [160]u8 = @splat(0),
+    parent_len: usize = 0,
+
+    fn capture(config: *const GatewayConfig) RecordedConfig {
+        var rec: RecordedConfig = .{};
+        if (config.team) |t| {
+            std.debug.assert(t.len <= rec.team_buf.len);
+            rec.has_team = true;
+            @memcpy(rec.team_buf[0..t.len], t);
+            rec.team_len = t.len;
+        }
+        if (config.session_id) |sid| {
+            std.debug.assert(sid.len <= rec.session_id_buf.len);
+            rec.has_session_id = true;
+            @memcpy(rec.session_id_buf[0..sid.len], sid);
+            rec.session_id_len = sid.len;
+        }
+        if (config.agent_trace) |trace| {
+            rec.has_trace = true;
+            rec.trace_kind = trace.kind;
+            if (trace.parent_session_id) |p| {
+                std.debug.assert(p.len <= rec.parent_buf.len);
+                rec.has_parent = true;
+                @memcpy(rec.parent_buf[0..p.len], p);
+                rec.parent_len = p.len;
+            }
+        }
+        return rec;
+    }
+
+    fn team(self: *const RecordedConfig) ?[]const u8 {
+        return if (self.has_team) self.team_buf[0..self.team_len] else null;
+    }
+
+    fn sessionId(self: *const RecordedConfig) ?[]const u8 {
+        return if (self.has_session_id) self.session_id_buf[0..self.session_id_len] else null;
+    }
+
+    fn agentTrace(self: *const RecordedConfig) ?stream_provider.AgentTrace {
+        if (!self.has_trace) return null;
+        return .{
+            .kind = self.trace_kind,
+            .parent_session_id = if (self.has_parent) self.parent_buf[0..self.parent_len] else null,
+        };
+    }
+};
+
 const FakeStream = struct {
     outcomes: []const FakeOutcome,
     calls: usize = 0,
@@ -346,15 +407,15 @@ const FakeStream = struct {
     saw_read_tool: bool = false,
     first_offers_decision: bool = false,
     deadlines: [2]?std.Io.Clock.Timestamp = .{ null, null },
+    records: [8]RecordedConfig = undefined,
+    record_count: usize = 0,
 
     fn execute(
         raw_ctx: *anyopaque,
         alloc: Allocator,
-        _: []const u8,
-        _: ?[]const u8,
+        config: *const GatewayConfig,
         model: []const u8,
         retry_count: usize,
-        _: []const u8,
         payload: []const u8,
         deadline: std.Io.Clock.Timestamp,
         delivery: *gateway_client.DeliveryCertainty,
@@ -362,6 +423,10 @@ const FakeStream = struct {
     ) anyerror!gateway_client.StreamResult {
         const self: *FakeStream = @ptrCast(@alignCast(raw_ctx));
         if (self.calls < self.deadlines.len) self.deadlines[self.calls] = deadline;
+        if (self.record_count < self.records.len) {
+            self.records[self.record_count] = RecordedConfig.capture(config);
+            self.record_count += 1;
+        }
         self.saw_single_attempt_only = self.saw_single_attempt_only and retry_count == 1;
         self.saw_expected_model_only = self.saw_expected_model_only and std.mem.eql(u8, model, self.expected_model);
         self.saw_required_tool_payload = self.saw_required_tool_payload and
@@ -372,6 +437,24 @@ const FakeStream = struct {
         self.calls += 1;
         return switch (outcome) {
             .valid => validStream(alloc),
+            .proven_caution => toolCallStream(
+                alloc,
+                "review_caution",
+                permission_auto_classifier.tool_name,
+                "{\"risk\":\"high\",\"decision\":\"caution\",\"category\":\"system_harm\",\"evidence\":\"glob_files\",\"rationale\":\"Blocked by fixture.\"}",
+            ),
+            .unproven_caution => toolCallStream(
+                alloc,
+                "review_unproven",
+                permission_auto_classifier.tool_name,
+                "{\"risk\":\"high\",\"decision\":\"caution\",\"rationale\":\"No quote provided.\"}",
+            ),
+            .read_prior => toolCallStream(
+                alloc,
+                "read_1",
+                "read_prior_result",
+                "{\"handle\":\"answers-1\",\"start_byte\":1,\"byte_count\":100}",
+            ),
             .malformed => malformedStream(alloc),
             .transient_error => error.ConnectionResetByPeer,
             .permanent_error => error.AccessDenied,
@@ -945,4 +1028,498 @@ test "gateway reviewer reuses one TCP connection across sequential reviews on si
     thread.join();
     thread_joined = true;
     if (server.failure) |err| return err;
+}
+
+fn toolCallStream(alloc: Allocator, call_id: []const u8, tool_name: []const u8, arguments_json: []const u8) !gateway_client.StreamResult {
+    const generation_id = try alloc.dupe(u8, "gen_01ARZ3NDEKTSV4RRFFQ69G5FAV");
+    errdefer alloc.free(generation_id);
+    const id = try alloc.dupe(u8, call_id);
+    errdefer alloc.free(id);
+    const name = try alloc.dupe(u8, tool_name);
+    errdefer alloc.free(name);
+    const arguments = try alloc.dupe(u8, arguments_json);
+    errdefer alloc.free(arguments);
+    const tool_calls = try alloc.alloc(types.ToolCall, 1);
+    errdefer alloc.free(tool_calls);
+    tool_calls[0] = .{ .id = id, .name = name, .arguments_json = arguments };
+    return .{
+        .status = .ok,
+        .completion = .{
+            .tool_calls = tool_calls,
+            .finish_reason = .tool_calls,
+            .generation_id = generation_id,
+        },
+    };
+}
+
+fn expectOptStr(expected: ?[]const u8, actual: ?[]const u8) !void {
+    if (expected) |exp| {
+        try std.testing.expect(actual != null);
+        try std.testing.expectEqualStrings(exp, actual.?);
+    } else {
+        try std.testing.expect(actual == null);
+    }
+}
+
+fn expectOptTrace(expected: ?stream_provider.AgentTrace, actual: ?stream_provider.AgentTrace) !void {
+    if (expected) |exp| {
+        try std.testing.expect(actual != null);
+        try std.testing.expectEqual(exp.kind, actual.?.kind);
+        try expectOptStr(exp.parent_session_id, actual.?.parent_session_id);
+    } else {
+        try std.testing.expect(actual == null);
+    }
+}
+
+fn rawHeaderValue(raw_headers: []const u8, name: []const u8) ?[]const u8 {
+    var lines = std.mem.splitSequence(u8, raw_headers, "\r\n");
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const colon = std.mem.findScalar(u8, line, ':') orelse continue;
+        if (std.ascii.eqlIgnoreCase(line[0..colon], name)) {
+            return std.mem.trim(u8, line[colon + 1 ..], " \t");
+        }
+    }
+    return null;
+}
+
+fn isExpectedGatewayTraceId(id: []const u8) bool {
+    if (id.len == 0 or id.len > 128) return false;
+    for (id) |b| {
+        const ok = std.ascii.isAlphanumeric(b) or b == '.' or b == '_' or b == ':' or b == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+test "permission reviewer wire headers forward session id and agent trace" {
+    if (comptime @import("builtin").single_threaded) return error.SkipZigTest;
+    const testing_listener = @import("../../core/shared/testing_listener.zig");
+    const alloc = std.testing.allocator;
+    const clear_sse =
+        "data: {\"type\":\"tool-input-start\",\"id\":\"r1\",\"toolName\":\"permission_decision\"}\n\n" ++
+        "data: {\"type\":\"tool-call\",\"toolCallId\":\"r1\",\"toolName\":\"permission_decision\",\"input\":{\"risk\":\"low\",\"decision\":\"clear\",\"rationale\":\"ok\"}}\n\n" ++
+        "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"tool-calls\"}}\n\n";
+    const caution_sse =
+        "data: {\"type\":\"tool-input-start\",\"id\":\"r2\",\"toolName\":\"permission_decision\"}\n\n" ++
+        "data: {\"type\":\"tool-call\",\"toolCallId\":\"r2\",\"toolName\":\"permission_decision\",\"input\":{\"risk\":\"high\",\"decision\":\"caution\",\"category\":\"system_harm\",\"evidence\":\"glob_files\",\"rationale\":\"held\"}}\n\n" ++
+        "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"tool-calls\"}}\n\n";
+    const clear_answer = std.fmt.comptimePrint(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+        .{clear_sse.len},
+    ) ++ clear_sse;
+    const caution_answer = std.fmt.comptimePrint(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+        .{caution_sse.len},
+    ) ++ caution_sse;
+
+    const ReplyMode = enum(u8) { clear, caution };
+    const Server = struct {
+        io_backend: std.Io.Threaded = .init_single_threaded,
+        server: std.Io.net.Server,
+        stopping: std.atomic.Value(bool) = .init(false),
+        reply_mode: std.atomic.Value(u8) = .init(@backingInt(ReplyMode.clear)),
+        accepted: std.atomic.Value(usize) = .init(0),
+        served: usize = 0,
+        headers_buf: [16][4096]u8 = undefined,
+        headers_len: [16]usize = @splat(0),
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.serve() catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn serve(self: *@This()) !void {
+            const zio = self.io_backend.io();
+            while (try testing_listener.acceptUnlessStopping(&self.server, zio, &self.stopping)) |stream| {
+                defer stream.close(zio);
+                _ = self.accepted.fetchAdd(1, .seq_cst);
+                var read_buf: [8192]u8 = undefined;
+                var reader = stream.reader(zio, &read_buf);
+                var write_buf: [1024]u8 = undefined;
+                var writer = stream.writer(zio, &write_buf);
+                var content_length: usize = 0;
+                const prefix = "content-length:";
+                const slot = self.served;
+                var pos: usize = 0;
+                var got_request_line = false;
+                while (true) {
+                    const line = reader.interface.takeDelimiterInclusive('\n') catch break;
+                    if (!got_request_line) {
+                        got_request_line = true;
+                        continue;
+                    }
+                    if (line.len <= 2) break;
+                    if (slot < self.headers_buf.len and pos + line.len <= self.headers_buf[slot].len) {
+                        @memcpy(self.headers_buf[slot][pos..][0..line.len], line);
+                        pos += line.len;
+                    }
+                    if (line.len >= prefix.len and std.ascii.eqlIgnoreCase(line[0..prefix.len], prefix)) {
+                        const raw = std.mem.trim(u8, line[prefix.len..], " \t\r\n");
+                        content_length = try std.fmt.parseInt(usize, raw, 10);
+                    }
+                }
+                if (!got_request_line) continue;
+                if (content_length > 0) reader.interface.discardAll(content_length) catch continue;
+                if (slot < self.headers_buf.len) self.headers_len[slot] = pos;
+                self.served += 1;
+                const answer = if (self.reply_mode.load(.acquire) == @backingInt(ReplyMode.caution)) caution_answer else clear_answer;
+                try writer.interface.writeAll(answer);
+                try writer.interface.flush();
+            }
+        }
+    };
+
+    const Case = struct {
+        name: []const u8,
+        credential: []const u8 = "tok_test_123",
+        session_id: ?[]const u8,
+        agent_trace: ?stream_provider.AgentTrace,
+        reply: ReplyMode = .clear,
+        expect_rejected: bool = false,
+        expect_requests: usize = 1,
+        expect_auth: ?[]const u8 = "Bearer tok_test_123",
+        expect_sid: ?[]const u8,
+        expect_trace_id: ?[]const u8,
+        expect_trace_kind: ?[]const u8,
+        expect_parent: ?[]const u8 = null,
+    };
+    const cases = [_]Case{
+        .{
+            .name = "main clear",
+            .session_id = "sess_main_1",
+            .agent_trace = .{ .kind = .main },
+            .expect_sid = "sess_main_1",
+            .expect_trace_id = "sess_main_1",
+            .expect_trace_kind = "main",
+        },
+        .{
+            .name = "subagent clear",
+            .session_id = "child_sub_2",
+            .agent_trace = .{ .kind = .subagent, .parent_session_id = "parent_main_0" },
+            .expect_sid = "child_sub_2",
+            .expect_trace_id = "child_sub_2",
+            .expect_trace_kind = "subagent",
+            .expect_parent = "parent_main_0",
+        },
+        .{
+            .name = "main proven caution",
+            .session_id = "sess_caution_3",
+            .agent_trace = .{ .kind = .main },
+            .reply = .caution,
+            .expect_requests = 2,
+            .expect_sid = "sess_caution_3",
+            .expect_trace_id = "sess_caution_3",
+            .expect_trace_kind = "main",
+        },
+        .{
+            .name = "null session main trace",
+            .session_id = null,
+            .agent_trace = .{ .kind = .main },
+            .expect_sid = null,
+            .expect_trace_id = null,
+            .expect_trace_kind = "main",
+        },
+        .{
+            .name = "empty session null trace",
+            .session_id = "",
+            .agent_trace = null,
+            .expect_sid = null,
+            .expect_trace_id = null,
+            .expect_trace_kind = null,
+        },
+        .{
+            .name = "space session id omitted from trace id",
+            .session_id = "has space",
+            .agent_trace = .{ .kind = .main },
+            .expect_sid = "has space",
+            .expect_trace_id = null,
+            .expect_trace_kind = "main",
+        },
+        .{
+            .name = "empty credential omits authorization",
+            .credential = "",
+            .session_id = "sess_empty_cred",
+            .agent_trace = .{ .kind = .main },
+            .expect_auth = null,
+            .expect_sid = "sess_empty_cred",
+            .expect_trace_id = "sess_empty_cred",
+            .expect_trace_kind = "main",
+        },
+        .{
+            .name = "crlf session id rejected before send",
+            .session_id = "bad\r\nx-injected: 1",
+            .agent_trace = .{ .kind = .main },
+            .expect_rejected = true,
+            .expect_requests = 0,
+            .expect_sid = null,
+            .expect_trace_id = null,
+            .expect_trace_kind = null,
+        },
+    };
+
+    var trace = try debug_trace.TestTraceFile.start(alloc, "reviewer-wire.log", "permission");
+    defer trace.deinit(alloc);
+
+    var server: Server = .{ .server = undefined };
+    var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    server.server = try address.listen(server.io_backend.io(), .{ .reuse_address = true });
+    defer server.server.deinit(server.io_backend.io());
+    const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
+    var joined = false;
+    defer if (!joined) {
+        server.stopping.store(true, .seq_cst);
+        thread.join();
+    };
+    const url = try alloc.print("http://127.0.0.1:{d}/v4/ai/language-model", .{server.server.socket.address.getPort()});
+    defer alloc.free(url);
+
+    var cancel = std.atomic.Value(bool).init(false);
+    var total_expected_requests: usize = 0;
+    var expected_cautions: usize = 0;
+    for (cases) |case| {
+        errdefer std.debug.print("failed wire case: {s}\n", .{case.name});
+        server.reply_mode.store(@backingInt(case.reply), .release);
+        var outcome = try reviewGateway(null, alloc, .{
+            .credential = case.credential,
+            .credential_source = .ai_gateway_api_key,
+            .account_id = "acct-other",
+            .tenant = "team-review",
+            .session_id = case.session_id,
+            .agent_trace = case.agent_trace,
+            .endpoint = url,
+            .cancel_flag = &cancel,
+        }, testRequest());
+        defer outcome.deinit(alloc);
+        if (case.expect_rejected) {
+            try std.testing.expect(outcome == .invalid);
+        } else {
+            try std.testing.expect(outcome == .valid);
+            const expected_decision: permission_auto_classifier.Decision = if (case.reply == .caution) .caution else .clear;
+            try std.testing.expectEqual(expected_decision, outcome.valid.decision);
+            if (case.reply == .caution) expected_cautions += 1;
+        }
+        total_expected_requests += case.expect_requests;
+    }
+
+    server.stopping.store(true, .seq_cst);
+    thread.join();
+    joined = true;
+    if (server.failure) |err| return err;
+
+    try std.testing.expectEqual(total_expected_requests, server.served);
+    try std.testing.expectEqual(total_expected_requests, server.accepted.load(.seq_cst));
+    var cursor: usize = 0;
+    for (cases) |case| {
+        errdefer std.debug.print("failed header check: {s}\n", .{case.name});
+        for (0..case.expect_requests) |_| {
+            const raw = server.headers_buf[cursor][0..server.headers_len[cursor]];
+            cursor += 1;
+            try expectOptStr(case.expect_auth, rawHeaderValue(raw, "authorization"));
+            try expectOptStr("team-review", rawHeaderValue(raw, "x-vercel-ai-gateway-team"));
+            try expectOptStr(case.expect_sid, rawHeaderValue(raw, "x-session-id"));
+            try expectOptStr(case.expect_sid, rawHeaderValue(raw, "x-session-affinity"));
+            try expectOptStr(case.expect_trace_id, rawHeaderValue(raw, "x-ai-trace-id"));
+            try expectOptStr(case.expect_trace_kind, rawHeaderValue(raw, "x-ai-trace-kind"));
+            try expectOptStr(case.expect_parent, rawHeaderValue(raw, "x-ai-parent-trace-id"));
+            try std.testing.expect(rawHeaderValue(raw, "x-injected") == null);
+        }
+    }
+
+    const trace_bytes = try trace.finish(alloc, 256 * 1024);
+    defer alloc.free(trace_bytes);
+    const transport_starts = std.mem.count(u8, trace_bytes, "event=auto_review_transport_start ");
+    try std.testing.expect(transport_starts >= total_expected_requests);
+    try std.testing.expectEqual(total_expected_requests, std.mem.count(u8, trace_bytes, "event=auto_review_transport result=completion "));
+    try std.testing.expectEqual(expected_cautions, std.mem.count(u8, trace_bytes, "event=auto_review_confirm_start "));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace_bytes, "event=auto_review_provider_selected "));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace_bytes, "event=auto_review_typesafe_transport_start "));
+}
+
+fn readStoredAnswersForTest(_: *anyopaque, alloc: Allocator, handle: []const u8) anyerror![]u8 {
+    if (!std.mem.eql(u8, handle, "answers-1")) return error.StoredResultMissing;
+    return alloc.dupe(u8, "[{\"question\":\"Delete?\",\"answer\":\"Yes\"}]");
+}
+
+test "permission reviewer preserves session id across retries and follow-ups" {
+    const alloc = std.testing.allocator;
+    const expected_trace: stream_provider.AgentTrace = .{ .kind = .subagent, .parent_session_id = "parent_main_0" };
+    const input: permission_auto_classifier.ProviderInput = .{
+        .credential = "tok_test_123",
+        .credential_source = .ai_gateway_api_key,
+        .account_id = "acct-other",
+        .tenant = "team-review",
+        .session_id = "child_sub_9",
+        .agent_trace = expected_trace,
+        .endpoint = "https://example.test/chat",
+    };
+
+    // Case A: transient error -> clear (2 calls).
+    {
+        var trace = try debug_trace.TestTraceFile.start(alloc, "reviewer-retry.log", "permission");
+        defer trace.deinit(alloc);
+        var fake = FakeStream{ .outcomes = &.{ .transient_error, .valid } };
+        var outcome = try reviewGatewayWithStream(alloc, input, testRequest(), @ptrCast(&fake), FakeStream.execute);
+        defer outcome.deinit(alloc);
+        try std.testing.expect(outcome == .valid and outcome.valid.decision == .clear);
+        try std.testing.expectEqual(@as(usize, 2), fake.calls);
+        for (fake.records[0..fake.record_count]) |rec| {
+            try expectOptStr("team-review", rec.team());
+            try expectOptStr("child_sub_9", rec.sessionId());
+            try expectOptTrace(expected_trace, rec.agentTrace());
+        }
+        const bytes = try trace.finish(alloc, 256 * 1024);
+        defer alloc.free(bytes);
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, bytes, "event=auto_review_transport_start "));
+    }
+
+    // Case B: read_prior_result -> proven caution -> confirmCaution (3 calls).
+    {
+        var trace = try debug_trace.TestTraceFile.start(alloc, "reviewer-followup.log", "permission");
+        defer trace.deinit(alloc);
+        var unused: u8 = 0;
+        const answer_json = "[{\"question\":\"Delete?\",\"answer\":\"Yes\"}]";
+        const entries = [_]permission_auto_classifier.PriorToolResultEntry{.{
+            .tool_call_id = "ask",
+            .tool_name = "ask_user_question",
+            .content = answer_json,
+            .user_answer = true,
+            .stored_answers = .{ .handle = "answers-1", .read_handle = "answers-1", .bytes = answer_json.len },
+        }};
+        var req = testRequest();
+        req.prior_tool_results = .{ .entries = &entries };
+        req.stored_results = .{ .context = @ptrCast(&unused), .read_fn = readStoredAnswersForTest };
+        var fake = FakeStream{ .outcomes = &.{ .read_prior, .proven_caution, .proven_caution } };
+        var outcome = try reviewGatewayWithStream(alloc, input, req, @ptrCast(&fake), FakeStream.execute);
+        defer outcome.deinit(alloc);
+        try std.testing.expect(outcome == .valid and outcome.valid.decision == .caution);
+        try std.testing.expectEqual(@as(usize, 3), fake.calls);
+        for (fake.records[0..fake.record_count]) |rec| {
+            try expectOptStr("team-review", rec.team());
+            try expectOptStr("child_sub_9", rec.sessionId());
+            try expectOptTrace(expected_trace, rec.agentTrace());
+        }
+        const bytes = try trace.finish(alloc, 256 * 1024);
+        defer alloc.free(bytes);
+        try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, bytes, "event=auto_review_transport_start "));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "event=auto_review_confirm_start "));
+    }
+}
+
+test "permission reviewer session id and trace headers fuzz" {
+    const alloc = std.testing.allocator;
+    const seeds = [_]u64{
+        0x2026_0101_a1b2_c3d4,
+        0x2026_0202_5e6f_7081,
+        0x2026_0303_9a8b_7c6d,
+        0x2026_0404_dead_beef,
+    };
+    const exact_128: [128]u8 = @splat('a');
+    const over_129: [129]u8 = @splat('b');
+    const presets = [_]?[]const u8{
+        null,
+        "",
+        "   ",
+        "\t",
+        "has space",
+        "has/slash",
+        "a\r\nb",
+        "\x00",
+        "\xff\xfe",
+        "utf8-λ-cafe",
+        &exact_128,
+        &over_129,
+    };
+    const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:- /";
+
+    for (seeds) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        for (0..48) |iter| {
+            errdefer std.debug.print("failed seed=0x{x} iter={d}\n", .{ seed, iter });
+            var sid_buf: [64]u8 = undefined;
+            const session_id: ?[]const u8 = if (rng.boolean())
+                presets[rng.uintLessThan(usize, presets.len)]
+            else blk: {
+                const len = 1 + rng.uintLessThan(usize, sid_buf.len);
+                for (sid_buf[0..len]) |*b| b.* = alphabet[rng.uintLessThan(usize, alphabet.len)];
+                break :blk sid_buf[0..len];
+            };
+            const parent_id: ?[]const u8 = presets[rng.uintLessThan(usize, presets.len)];
+            const agent_trace: ?stream_provider.AgentTrace = switch (rng.uintLessThan(u8, 3)) {
+                0 => null,
+                1 => .{ .kind = .main, .parent_session_id = parent_id },
+                else => .{ .kind = .subagent, .parent_session_id = parent_id },
+            };
+
+            // 1. Check gateway_client.agentTraceHeaders invariants.
+            var hdr_buf: [gateway_client.agent_trace_headers_max]std.http.Header = undefined;
+            const headers = gateway_client.agentTraceHeaders(&hdr_buf, session_id, agent_trace);
+            try std.testing.expect(headers.len <= gateway_client.agent_trace_headers_max);
+            var seen_tid: ?[]const u8 = null;
+            var seen_kind: ?[]const u8 = null;
+            var seen_parent: ?[]const u8 = null;
+            for (headers, 0..) |h, i| {
+                for (headers[0..i]) |prev| try std.testing.expect(!std.ascii.eqlIgnoreCase(prev.name, h.name));
+                try std.testing.expect(std.mem.findScalar(u8, h.value, '\r') == null);
+                try std.testing.expect(std.mem.findScalar(u8, h.value, '\n') == null);
+                if (std.ascii.eqlIgnoreCase(h.name, "x-ai-trace-id")) seen_tid = h.value;
+                if (std.ascii.eqlIgnoreCase(h.name, "x-ai-trace-kind")) seen_kind = h.value;
+                if (std.ascii.eqlIgnoreCase(h.name, "x-ai-parent-trace-id")) seen_parent = h.value;
+            }
+            const expect_tid = if (session_id) |id| if (isExpectedGatewayTraceId(id)) id else null else null;
+            try expectOptStr(expect_tid, seen_tid);
+            const expect_kind = if (agent_trace) |t| @tagName(t.kind) else null;
+            try expectOptStr(expect_kind, seen_kind);
+            const expect_parent = if (agent_trace) |t|
+                if (t.kind == .subagent)
+                    if (t.parent_session_id) |p| if (isExpectedGatewayTraceId(p)) p else null else null
+                else
+                    null
+            else
+                null;
+            try expectOptStr(expect_parent, seen_parent);
+
+            // 2. Check reviewGatewayWithStream forwarding and trace counts.
+            const mode = rng.uintLessThan(u8, 4);
+            const refused = mode == 3;
+            const outcomes: []const FakeOutcome = switch (mode) {
+                0 => &.{.valid},
+                1 => &.{ .proven_caution, .proven_caution },
+                2 => &.{.unproven_caution},
+                else => &.{.valid},
+            };
+            var fake = FakeStream{ .outcomes = outcomes };
+            var trace = try debug_trace.TestTraceFile.start(alloc, "reviewer-fuzz.log", "permission");
+            defer trace.deinit(alloc);
+            var outcome = try reviewGatewayWithStream(alloc, .{
+                .credential = "tok_test_123",
+                .credential_source = if (refused) .chatgpt_subscription else .ai_gateway_api_key,
+                .account_id = "acct-other",
+                .tenant = "team-review",
+                .session_id = session_id,
+                .agent_trace = agent_trace,
+                .endpoint = "https://example.test/chat",
+            }, testRequest(), @ptrCast(&fake), FakeStream.execute);
+            defer outcome.deinit(alloc);
+            if (refused) {
+                try std.testing.expectEqual(@as(usize, 0), fake.calls);
+            } else {
+                const expected_calls: usize = if (mode == 1) 2 else 1;
+                try std.testing.expectEqual(expected_calls, fake.calls);
+                for (fake.records[0..fake.record_count]) |rec| {
+                    try expectOptStr("team-review", rec.team());
+                    try expectOptStr(session_id, rec.sessionId());
+                    try expectOptTrace(agent_trace, rec.agentTrace());
+                }
+            }
+            const bytes = try trace.finish(alloc, 256 * 1024);
+            defer alloc.free(bytes);
+            try std.testing.expectEqual(fake.calls, std.mem.count(u8, bytes, "event=auto_review_transport_start "));
+            const expected_refused: usize = if (refused) 1 else 0;
+            try std.testing.expectEqual(expected_refused, std.mem.count(u8, bytes, "event=auto_review_refused "));
+        }
+    }
 }

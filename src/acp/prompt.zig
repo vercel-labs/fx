@@ -2891,7 +2891,7 @@ fn titleFromRecentMessages(
         .credential_source = sign_in.credential_source,
         .account_id = sign_in.account_id,
         .gateway_team = sign_in.gateway_team,
-        .session_id = session.sink.id(),
+        .session_id = if (session.session_id.len > 0) session.session_id else null,
         .prompt_excerpt = excerpt,
         .source = .recent_messages,
         .cancel_flag = &session.cancel_flag,
@@ -14040,6 +14040,224 @@ test "ACP randomized bridge capability and same-session reload sequence stays us
                     slots[idx] = null;
                 }
             },
+        }
+    }
+}
+
+const TitleSessionCapture = struct {
+    calls: usize = 0,
+    has_session_id: bool = false,
+    session_id_buf: [256]u8 = @splat(0),
+    session_id_len: usize = 0,
+    fail: bool = false,
+
+    fn stream(raw: ?*anyopaque, _: Allocator, request: agent_stream_provider.ModelRequest) anyerror!agent_stream_provider.Result {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        self.calls += 1;
+        if (request.session_id) |sid| {
+            std.debug.assert(sid.len <= self.session_id_buf.len);
+            self.has_session_id = true;
+            @memcpy(self.session_id_buf[0..sid.len], sid);
+            self.session_id_len = sid.len;
+        } else {
+            self.has_session_id = false;
+            self.session_id_len = 0;
+        }
+        try request.admission.admit();
+        if (self.fail) return .{ .failed = .{ .kind = .server_error } };
+        return .{ .completed = .{ .completion = .{
+            .content = "Generated Title",
+            .finish_reason = .stop,
+        } } };
+    }
+
+    fn sessionId(self: *const @This()) ?[]const u8 {
+        if (!self.has_session_id) return null;
+        return self.session_id_buf[0..self.session_id_len];
+    }
+};
+
+fn titleUsageTraceNeedleAlloc(alloc: Allocator, session_id: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    try out.writer.writeAll("event=title_generation_usage session=");
+    for (session_id) |byte| {
+        if (byte >= 0x20 and byte <= 0x7e) {
+            try out.writer.writeByte(byte);
+        } else {
+            try out.writer.print("\\x{x:0>2}", .{byte});
+        }
+    }
+    try out.writer.writeByte(' ');
+    return out.toOwnedSlice();
+}
+
+fn runTitleSessionIdCheck(
+    alloc: Allocator,
+    state: *server.ServerState,
+    store: *session_adapter.Store,
+    workspace: []const u8,
+    use_v2: bool,
+    raw_session_id: []const u8,
+    fail: bool,
+) !void {
+    const session = &state.active_session.?;
+    session.sink.close();
+    session.sink = .none;
+    var expected_buf: [256]u8 = undefined;
+    var expected: ?[]const u8 = null;
+    if (use_v2) {
+        const v2 = try session_adapter.Session.create(alloc, store, workspace, .acp, .{
+            .preferences = .{ .model = @constCast("test-model"), .effort = .auto, .fast_mode = false },
+            .language = types.ConversationLanguage.default(),
+            .permission_state = .{},
+        });
+        session.sink = .{ .v2 = v2 };
+        const id_slice = v2.id();
+        @memcpy(expected_buf[0..id_slice.len], id_slice);
+        expected = expected_buf[0..id_slice.len];
+        const next_id = try alloc.dupe(u8, id_slice);
+        alloc.free(session.session_id);
+        session.session_id = next_id;
+    } else {
+        const next_id = try alloc.dupe(u8, raw_session_id);
+        alloc.free(session.session_id);
+        session.session_id = next_id;
+        expected = if (raw_session_id.len > 0) raw_session_id else null;
+    }
+
+    var capture: TitleSessionCapture = .{ .fail = fail };
+    state.cfg.provider_set.gateway.agent_stream = .{ .context = &capture, .stream_fn = TitleSessionCapture.stream };
+
+    var trace = try debug_trace.TestTraceFile.start(alloc, "acp-title-sid.log", "session");
+    defer trace.deinit(alloc);
+
+    const outcome = try titleFromRecentMessages(state, alloc, session, null);
+    defer switch (outcome) {
+        .title => |title| alloc.free(title),
+        .cancelled, .kept => {},
+    };
+    const trace_bytes = try trace.finish(alloc, 256 * 1024);
+    defer alloc.free(trace_bytes);
+
+    try std.testing.expectEqual(@as(usize, 1), capture.calls);
+    if (fail) {
+        try std.testing.expect(outcome == .kept);
+    } else {
+        try std.testing.expect(outcome == .title);
+    }
+    if (expected) |exp| {
+        try std.testing.expect(capture.sessionId() != null);
+        try std.testing.expectEqualStrings(exp, capture.sessionId().?);
+    } else {
+        try std.testing.expect(capture.sessionId() == null);
+    }
+    if (!fail) {
+        const needle = try titleUsageTraceNeedleAlloc(alloc, expected orelse "");
+        defer alloc.free(needle);
+        try std.testing.expect(std.mem.find(u8, trace_bytes, needle) != null);
+    }
+}
+
+test "titleFromRecentMessages forwards session id on non-v2 and v2 sinks" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var store = try session_adapter.Store.open(alloc, home);
+    defer store.deinit(alloc);
+    var state = try initTestAcpState(alloc, workspace, .auto);
+    defer state.deinit();
+    state.cfg.auth_mode = .local;
+    state.cfg.provider_set.gateway.title_model = "test/title";
+    const session = &state.active_session.?;
+    session.provider = .gateway;
+    try session.session_rt.appendHistoryEntry(alloc, .{ .assistant = .{
+        .user = .{ .text = @constCast("summarize this thread") },
+        .assistant = @constCast("done"),
+    } });
+
+    const cases = [_]struct {
+        name: []const u8,
+        use_v2: bool,
+        session_id: []const u8,
+    }{
+        .{ .name = "none with non-empty session id", .use_v2 = false, .session_id = "acp-non-v2-1" },
+        .{ .name = "none with empty session id", .use_v2 = false, .session_id = "" },
+        .{ .name = "v2 sink", .use_v2 = true, .session_id = "" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        try runTitleSessionIdCheck(alloc, &state, &store, workspace, case.use_v2, case.session_id, false);
+    }
+}
+
+test "titleFromRecentMessages session id fuzz" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var store = try session_adapter.Store.open(alloc, home);
+    defer store.deinit(alloc);
+    var state = try initTestAcpState(alloc, workspace, .auto);
+    defer state.deinit();
+    state.cfg.auth_mode = .local;
+    state.cfg.provider_set.gateway.title_model = "test/title";
+    const session = &state.active_session.?;
+    session.provider = .gateway;
+    try session.session_rt.appendHistoryEntry(alloc, .{ .assistant = .{
+        .user = .{ .text = @constCast("summarize this thread") },
+        .assistant = @constCast("done"),
+    } });
+
+    const seeds = [_]u64{
+        0x2026_0101_a1b2_c3d4,
+        0x2026_0202_5e6f_7081,
+        0x2026_0303_9a8b_7c6d,
+        0x2026_0404_dead_beef,
+    };
+    const presets = [_][]const u8{
+        "",
+        "   ",
+        "\t",
+        "utf8-λ-cafe",
+        "line1\r\nline2",
+        "line1\nline2",
+        "sess_a.b:c-1",
+    };
+    const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:- ";
+    for (seeds) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        for (0..16) |iter| {
+            errdefer std.debug.print("failed seed=0x{x} iter={d}\n", .{ seed, iter });
+            const use_v2 = rng.boolean();
+            const fail = rng.uintLessThan(u8, 4) == 0;
+            var rand_buf: [64]u8 = undefined;
+            const candidate: []const u8 = if (rng.boolean())
+                presets[rng.uintLessThan(usize, presets.len)]
+            else blk: {
+                const len = 1 + rng.uintLessThan(usize, rand_buf.len);
+                for (rand_buf[0..len]) |*slot| {
+                    slot.* = alphabet[rng.uintLessThan(usize, alphabet.len)];
+                }
+                break :blk rand_buf[0..len];
+            };
+            try runTitleSessionIdCheck(alloc, &state, &store, workspace, use_v2, candidate, fail);
         }
     }
 }

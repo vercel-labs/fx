@@ -1609,6 +1609,8 @@ const AskContext = struct {
             .credential_source = self.credential_source,
             .account_id = self.account_id,
             .tenant = self.gateway_team,
+            .session_id = self.activeSessionId(),
+            .agent_trace = .{ .kind = .main },
             .endpoint = self.cfg.gateway_chat_url,
             .reviewer_model = self.turn_settings.review_model,
             .gateway_routing = .on(self.provider, self.turn_settings.provider_order, self.turn_settings.provider_strict),
@@ -17857,4 +17859,149 @@ test "cli_ask_permission_prompt: prompt formatting stays terminal-safe and bound
 
 test "every saved input of the cli_ask_permission_prompt fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").cli_ask_permission_prompt, cli_ask_permission_prompt_buffer_bytes);
+}
+
+test "ask admissionAutoClassifier forwards session id and trace" {
+    const alloc = std.testing.allocator;
+    const Capture = struct {
+        calls: usize = 0,
+        last: permission_auto_classifier.ProviderInput = .{},
+        override_calls: usize = 0,
+
+        fn review(
+            raw: ?*anyopaque,
+            _: Allocator,
+            input: permission_auto_classifier.ProviderInput,
+            _: permission_auto_classifier.ReviewRequest,
+        ) anyerror!permission_auto_classifier.ParseOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls += 1;
+            self.last = input;
+            return .evidence_incomplete;
+        }
+
+        fn overrideReview(
+            raw: *anyopaque,
+            _: Allocator,
+            _: permission_auto_classifier.ReviewRequest,
+        ) anyerror!permission_auto_classifier.ParseOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.override_calls += 1;
+            return .evidence_incomplete;
+        }
+    };
+    const call: ToolCall = .{
+        .id = "c1",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"touch x\"}",
+    };
+    const review_turn = TestReviewTurn.init("Create x.", call);
+    const request: permission_auto_classifier.ReviewRequest = .{
+        .review_turn = review_turn.context(),
+        .targets = &.{},
+        .action = .{ .tool = .{ .tool_name = call.name, .arguments_json = call.arguments_json } },
+    };
+
+    for ([_]bool{ true, false }) |saved| {
+        errdefer std.debug.print("failed cli_ask saved={}\n", .{saved});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io_mod.getIo(), "home");
+        try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+        defer alloc.free(home);
+        const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+        defer alloc.free(workspace);
+
+        var stdout_capture: TestCapture = .{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture: TestCapture = .{};
+        defer stderr_capture.deinit(alloc);
+        var cap: Capture = .{};
+        var cfg = testConfig();
+        cfg.provider_set.gateway.permission_reviewer = .{ .context = &cap, .review_fn = Capture.review };
+        var ctx = AskContext.init(alloc, cfg, testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), workspace);
+        defer ctx.deinit();
+        ctx.provider = .gateway;
+        ctx.api_key = "tok_test_123";
+        ctx.account_id = "acct-cli";
+        ctx.gateway_team = "team-cli";
+
+        var store = try session_adapter.Store.open(alloc, home);
+        defer store.deinit(alloc);
+        var v2_opt: ?*session_adapter.Session = null;
+        defer if (v2_opt) |v2| {
+            ctx.v2 = null;
+            v2.close();
+        };
+        if (saved) {
+            var perm = try ctx.session.snapshotPermissionState(alloc);
+            defer perm.deinit(alloc);
+            v2_opt = try session_adapter.Session.create(alloc, &store, workspace, .ask, .{
+                .preferences = .{ .provider = .gateway, .model = @constCast("model"), .effort = .auto, .fast_mode = false, .ultrafast_mode = false },
+                .language = ctx.session.languageSnapshot(),
+                .permission_state = perm,
+            });
+            ctx.v2 = v2_opt;
+        }
+        const expected_sid: ?[]const u8 = if (v2_opt) |v2| v2.id() else null;
+        if (saved) try std.testing.expect((expected_sid orelse return error.TestUnexpectedResult).len > 0);
+
+        var trace = try debug_trace.TestTraceFile.start(alloc, "cli-classifier.log", "permission");
+        defer trace.deinit(alloc);
+
+        // Unauthorized sign-in is refused and traced without invoking the stub.
+        ctx.credential_source = .chatgpt_subscription;
+        try std.testing.expectEqual(
+            permission_auto_classifier.ParseOutcome{ .invalid = .provider_context_missing },
+            try ctx.admissionAutoClassifier().review(alloc, request),
+        );
+        try std.testing.expectEqual(@as(usize, 0), cap.calls);
+        const mid = try trace.read(alloc, 64 * 1024);
+        defer alloc.free(mid);
+        const refused_count = std.mem.count(u8, mid, "event=auto_review_refused ");
+        try std.testing.expectEqual(@as(usize, 1), refused_count);
+
+        // Authorized sign-in forwards session_id, main agent_trace, tenant, and account_id.
+        ctx.credential_source = .ai_gateway_api_key;
+        try std.testing.expect(try ctx.admissionAutoClassifier().review(alloc, request) == .evidence_incomplete);
+        try std.testing.expectEqual(@as(usize, 1), cap.calls);
+        try std.testing.expectEqualStrings("team-cli", cap.last.tenant orelse return error.TestUnexpectedResult);
+        try std.testing.expectEqualStrings("acct-cli", cap.last.account_id orelse return error.TestUnexpectedResult);
+        if (expected_sid) |exp| {
+            try std.testing.expectEqualStrings(exp, cap.last.session_id orelse return error.TestUnexpectedResult);
+        } else {
+            try std.testing.expect(cap.last.session_id == null);
+        }
+        const direct_trace = cap.last.agent_trace orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(agent_stream_provider.AgentTrace.Kind.main, direct_trace.kind);
+        try std.testing.expect(direct_trace.parent_session_id == null);
+
+        // Bridge captureMcpCallContext preserves session_id and agent_trace while v2 is open.
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const bridge = try ctx.captureMcpCallContext(arena_state.allocator(), null);
+        try std.testing.expect(try bridge.auto_classifier.review(alloc, request) == .evidence_incomplete);
+        try std.testing.expectEqual(@as(usize, 2), cap.calls);
+        try std.testing.expectEqualStrings("team-cli", cap.last.tenant orelse return error.TestUnexpectedResult);
+        try std.testing.expectEqualStrings("acct-cli", cap.last.account_id orelse return error.TestUnexpectedResult);
+        if (expected_sid) |exp| {
+            try std.testing.expectEqualStrings(exp, cap.last.session_id orelse return error.TestUnexpectedResult);
+        } else {
+            try std.testing.expect(cap.last.session_id == null);
+        }
+        const bridge_trace = cap.last.agent_trace orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(agent_stream_provider.AgentTrace.Kind.main, bridge_trace.kind);
+        try std.testing.expect(bridge_trace.parent_session_id == null);
+        try std.testing.expect(bridge.auto_classifier.provider_input.cancel_flag == null);
+
+        const end = try trace.finish(alloc, 64 * 1024);
+        defer alloc.free(end);
+        try std.testing.expectEqual(refused_count, std.mem.count(u8, end, "event=auto_review_refused "));
+
+        // Pre-enabled auto_classifier takes precedence.
+        ctx.auto_classifier = permission_auto_classifier.Classifier.withOverride(&cap, Capture.overrideReview);
+        try std.testing.expect(try ctx.admissionAutoClassifier().review(alloc, request) == .evidence_incomplete);
+        try std.testing.expectEqual(@as(usize, 1), cap.override_calls);
+    }
 }

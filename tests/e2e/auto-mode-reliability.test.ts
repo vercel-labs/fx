@@ -14,7 +14,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx } from "../evals/eval-helpers";
+import { parseTrace, traceTail } from "./deferred-shell-helpers";
 import { spawnFx } from "./fx-spawn";
 import { readPermissionsPanel } from "./info-panel";
 import { endedLogLines, logLines, rebuildLog, rootSessionIds, savedSession } from "./saved-sessions";
@@ -5384,4 +5385,311 @@ describe("auto mode shell admission", () => {
     },
     TIMEOUT * 4,
   );
+});
+
+type ReviewHeaderOutcome = "clear" | "caution" | "unproven_caution";
+
+function seededPrng(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b_79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+  };
+}
+
+function makeReviewDecision(outcome: ReviewHeaderOutcome, callId: string) {
+  if (outcome === "clear") return fakeGatewayPermissionDecision("clear", callId, "authorized by fixture");
+  if (outcome === "caution") return fakeGatewayHeldDecision(callId, "blocked by fixture");
+  return fakeGatewayPermissionDecision("caution", callId, "unproven caution without quote");
+}
+
+function expectGatewaySessionHeaders(
+  headers: Headers,
+  expectedSessionId: string | null,
+  ctx: string,
+) {
+  expect(
+    {
+      sessionId: headers.get("x-session-id"),
+      sessionAffinity: headers.get("x-session-affinity"),
+      traceId: headers.get("x-ai-trace-id"),
+      traceKind: headers.get("x-ai-trace-kind"),
+      parentTraceId: headers.get("x-ai-parent-trace-id"),
+    },
+    ctx,
+  ).toEqual({
+    sessionId: expectedSessionId,
+    sessionAffinity: expectedSessionId,
+    traceId: expectedSessionId,
+    traceKind: "main",
+    parentTraceId: null,
+  });
+}
+
+function expectReviewTrace(tracePath: string, outcome: ReviewHeaderOutcome, ctx: string) {
+  const events = parseTrace(tracePath);
+  const diag = `${ctx}\n${traceTail(tracePath, 40)}`;
+  const starts = events.filter((e) => e.scope === "permission" && e.event === "auto_review_transport_start");
+  expect(starts.length, diag).toBe(outcome === "caution" ? 2 : 1);
+  expect(
+    events.some((e) => e.scope === "permission" && e.event === "auto_review_transport" && e.fields.result === "completion"),
+    diag,
+  ).toBe(true);
+  const hasConfirmStart = events.some((e) => e.scope === "permission" && e.event === "auto_review_confirm_start");
+  expect(hasConfirmStart, diag).toBe(outcome === "caution");
+  if (outcome === "caution") {
+    expect(
+      events.some((e) => e.scope === "permission" && e.event === "auto_review_confirm_result" && e.fields.result === "caution"),
+      diag,
+    ).toBe(true);
+  }
+  const hasUnproven = events.some((e) => e.scope === "permission" && e.event === "auto_review_caution_unproven");
+  expect(hasUnproven, diag).toBe(outcome === "unproven_caution");
+  expect(events.some((e) => e.scope === "gateway" && e.event === "before_request_open"), diag).toBe(true);
+  expect(events.some((e) => e.scope === "gateway" && e.event === "stream_complete"), diag).toBe(true);
+  expect(events.some((e) => e.event === "auto_review_provider_selected"), diag).toBe(false);
+  expect(events.some((e) => e.event === "auto_review_typesafe_transport_start"), diag).toBe(false);
+}
+
+async function runReviewedAskCase(opts: {
+  home: string;
+  workspace: string;
+  marker: string;
+  tracePath: string;
+  saved: boolean;
+  resumeLast?: boolean;
+  outcome: ReviewHeaderOutcome;
+  prompt: string;
+  tag: string;
+  ambientEnv?: Record<string, string | undefined>;
+  forbiddenSessionId?: string;
+}): Promise<string> {
+  const gateway = startFakeGateway(
+    [
+      commandCall(`touch ${JSON.stringify(opts.marker)}`, `call_${opts.tag}`),
+      fakeGatewayFinalText(`DONE_${opts.tag}`),
+    ],
+    {
+      classifierResponses: [makeReviewDecision(opts.outcome, `rev_${opts.tag}`)],
+    },
+  );
+  try {
+    const args = ["ask", "--quiet", "--json"];
+    if (!opts.saved) args.push("--no-save");
+    if (opts.resumeLast) args.push("--resume", "last");
+    args.push(opts.prompt);
+
+    const result = await runFx(args, {
+      cwd: opts.workspace,
+      env: {
+        HOME: opts.home,
+        AI_GATEWAY_API_KEY: "fake-reviewer-session-header-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_MODEL: MODEL,
+        FX_PERMISSION_MODE: "auto",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        NO_COLOR: "1",
+        FX_TRACE_LOG: opts.tracePath,
+        FX_TRACE_SCOPES: "permission,gateway",
+        ...opts.ambientEnv,
+      },
+      timeoutMs: TIMEOUT,
+    });
+    const ctx = `${opts.tag} (saved=${opts.saved} outcome=${opts.outcome})`;
+    expect(result.code, `${ctx} stdout=${result.stdout} stderr=${result.stderr}`).toBe(0);
+
+    const parsed = JSON.parse(result.stdout.trim()) as { session_id: string; output: string };
+    expect(parsed.output, ctx).toContain(`DONE_${opts.tag}`);
+    if (opts.saved) {
+      expect(parsed.session_id.length, ctx).toBeGreaterThan(0);
+      if (opts.forbiddenSessionId) {
+        expect(parsed.session_id, ctx).not.toBe(opts.forbiddenSessionId);
+      }
+    } else {
+      expect(parsed.session_id, ctx).toBe("");
+    }
+
+    expect(existsSync(opts.marker), `${ctx} marker`).toBe(opts.outcome !== "caution");
+    expect(gateway.requests.length, `${ctx} main requests`).toBeGreaterThanOrEqual(2);
+    expect(gateway.classifierRequests, `${ctx} classifierRequests`).toHaveLength(1);
+    expect(gateway.confirmationRequests, `${ctx} confirmationRequests`).toHaveLength(opts.outcome === "caution" ? 1 : 0);
+    expect(gateway.evaluationRequests, `${ctx} evaluationRequests`).toHaveLength(0);
+
+    expectReviewTrace(opts.tracePath, opts.outcome, ctx);
+
+    const expectedSid = opts.saved ? parsed.session_id : null;
+    for (let i = 0; i < gateway.requests.length; i += 1) {
+      expectGatewaySessionHeaders(gateway.requests[i]!.headers, expectedSid, `${ctx} main[${i}]`);
+    }
+    expectGatewaySessionHeaders(gateway.classifierRequests[0]!.headers, expectedSid, `${ctx} classifier[0]`);
+    if (opts.outcome === "caution") {
+      expectGatewaySessionHeaders(gateway.confirmationRequests[0]!.headers, expectedSid, `${ctx} confirmation[0]`);
+    }
+    return parsed.session_id;
+  } finally {
+    gateway.stop();
+  }
+}
+
+function makeFreshAskSandbox() {
+  const dir = realpathSync(createIsolatedTestHome());
+  const home = join(dir, "home");
+  const workspace = join(dir, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: {} }));
+  return { dir, home, workspace };
+}
+
+describe("gateway permission reviewer session headers", () => {
+  const cases: ReadonlyArray<{
+    label: string;
+    saved: boolean;
+    outcome: ReviewHeaderOutcome;
+    ambientSessionEnv: boolean;
+  }> = [
+    { label: "saved clear", saved: true, outcome: "clear", ambientSessionEnv: true },
+    { label: "saved proven caution", saved: true, outcome: "caution", ambientSessionEnv: false },
+    { label: "saved unproven caution", saved: true, outcome: "unproven_caution", ambientSessionEnv: false },
+    { label: "no-save clear", saved: false, outcome: "clear", ambientSessionEnv: true },
+    { label: "no-save proven caution", saved: false, outcome: "caution", ambientSessionEnv: false },
+  ];
+
+  for (const spec of cases) {
+    test(
+      `forwards expected headers for ${spec.label}`,
+      async () => {
+        const sandbox = makeFreshAskSandbox();
+        try {
+          await runReviewedAskCase({
+            home: sandbox.home,
+            workspace: sandbox.workspace,
+            marker: join(sandbox.workspace, "marker.txt"),
+            tracePath: join(sandbox.dir, "trace.log"),
+            saved: spec.saved,
+            outcome: spec.outcome,
+            prompt: "Create the requested marker file.",
+            tag: spec.label.replaceAll(" ", "_"),
+            ambientEnv: spec.ambientSessionEnv
+              ? {
+                  FX_SESSION_ID: "outer_leaked_session_123",
+                  FX_PARENT_SESSION_ID: "outer_parent_456",
+                  FX_AGENT: "outer_agent",
+                }
+              : undefined,
+            forbiddenSessionId: spec.ambientSessionEnv ? "outer_leaked_session_123" : undefined,
+          });
+        } finally {
+          cleanupIsolatedTestHome(sandbox.dir);
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
+  test(
+    "resume preserves and fresh session rotates reviewer session id",
+    async () => {
+      const sandbox = makeFreshAskSandbox();
+      try {
+        const sid1 = await runReviewedAskCase({
+          home: sandbox.home,
+          workspace: sandbox.workspace,
+          marker: join(sandbox.workspace, "m1.txt"),
+          tracePath: join(sandbox.dir, "trace1.log"),
+          saved: true,
+          outcome: "clear",
+          prompt: "Create first marker file.",
+          tag: "rot_1",
+        });
+        const sid2 = await runReviewedAskCase({
+          home: sandbox.home,
+          workspace: sandbox.workspace,
+          marker: join(sandbox.workspace, "m2.txt"),
+          tracePath: join(sandbox.dir, "trace2.log"),
+          saved: true,
+          resumeLast: true,
+          outcome: "clear",
+          prompt: "Create second marker file.",
+          tag: "rot_2",
+        });
+        expect(sid2).toBe(sid1);
+        const sid3 = await runReviewedAskCase({
+          home: sandbox.home,
+          workspace: sandbox.workspace,
+          marker: join(sandbox.workspace, "m3.txt"),
+          tracePath: join(sandbox.dir, "trace3.log"),
+          saved: true,
+          outcome: "clear",
+          prompt: "Create third marker file.",
+          tag: "rot_3",
+        });
+        expect(sid3).not.toBe(sid1);
+      } finally {
+        cleanupIsolatedTestHome(sandbox.dir);
+      }
+    },
+    TIMEOUT * 2,
+  );
+});
+
+describe("gateway permission reviewer session headers fuzz", () => {
+  const seeds = [0x5e55_0001, 0x5e55_0002, 0x5e55_0003, 0x5e55_0004] as const;
+  const outcomes: readonly ReviewHeaderOutcome[] = ["clear", "caution", "unproven_caution"];
+  const promptTokens = ["alpha-42", "  padded token  ", "cafe-naive-utf8-λ", "item_99:ok"] as const;
+
+  for (const seed of seeds) {
+    test(
+      `seed 0x${seed.toString(16)} preserves reviewer session header invariants`,
+      async () => {
+        const rng = seededPrng(seed);
+        const pick = <T,>(items: readonly T[]): T => items[Math.floor(rng() * items.length)]!;
+        const modes: Array<"saved-new" | "no-save" | "saved-resume-last"> =
+          rng() < 0.5
+            ? ["saved-new", "no-save", pick(["saved-resume-last", "saved-new", "no-save"])]
+            : ["no-save", "saved-new", pick(["saved-resume-last", "saved-new", "no-save"])];
+
+        const sandbox = makeFreshAskSandbox();
+        try {
+          let lastSavedSid: string | null = null;
+          for (let step = 0; step < modes.length; step += 1) {
+            const mode = modes[step]!;
+            const outcome = pick(outcomes);
+            const token = pick(promptTokens);
+            const ambientChoice = pick([undefined, "", "   ", `ambient_seed_${seed.toString(16)}_${step}`] as const);
+            const saved = mode !== "no-save";
+            const resumeLast = mode === "saved-resume-last";
+            const tag = `s${seed.toString(16)}_${step}_${mode.replaceAll("-", "_")}_${outcome}`;
+            const sid = await runReviewedAskCase({
+              home: sandbox.home,
+              workspace: sandbox.workspace,
+              marker: join(sandbox.workspace, `marker_${step}.txt`),
+              tracePath: join(sandbox.dir, `trace_${step}.log`),
+              saved,
+              resumeLast,
+              outcome,
+              prompt: `Create marker for ${token}.`,
+              tag,
+              ambientEnv: ambientChoice === undefined ? undefined : { FX_SESSION_ID: ambientChoice },
+              forbiddenSessionId: ambientChoice && ambientChoice.trim().length > 0 ? ambientChoice : undefined,
+            });
+            if (resumeLast) {
+              expect(sid, `${tag} resume sid`).toBe(lastSavedSid!);
+            } else if (saved) {
+              if (lastSavedSid !== null) expect(sid, `${tag} rotated sid`).not.toBe(lastSavedSid);
+              lastSavedSid = sid;
+            }
+          }
+        } finally {
+          cleanupIsolatedTestHome(sandbox.dir);
+        }
+      },
+      60_000,
+    );
+  }
 });

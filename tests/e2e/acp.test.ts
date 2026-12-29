@@ -4,6 +4,7 @@ import { writeFile } from "node:fs/promises";
 import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, test } from "bun:test";
 import { processAlive, processGroupAlive } from "./process-alive";
+import { parseTrace, traceTail } from "./deferred-shell-helpers";
 import { parseToolResultJson } from "./tool-result-json";
 import { createConfiguredProviderFixture, completion as configuredCompletion, neverAnswers, toolCompletion as configuredToolCompletion } from "./fixtures/chat-completions";
 import { execFileSync, spawn as nodeSpawn, type ChildProcess } from "node:child_process";
@@ -53,6 +54,7 @@ import {
   fakeGatewayRoutedFinalText,
   heldFakeGatewayFinalText,
   hasEmptyComposer,
+  fakeGatewayHeldDecision,
   fakeGatewayPermissionDecision,
   fakeGatewaySerializedToolCall,
   fakeGatewaySse,
@@ -33163,4 +33165,274 @@ describe("imitated turns", () => {
       rmSync(root.root, { recursive: true, force: true });
     }
   }, TIMEOUT);
+});
+
+function acpSeededPrng(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b_79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+  };
+}
+
+function expectAcpSessionHeaders(headers: Headers, sessionId: string, ctx: string) {
+  expect(
+    {
+      sessionId: headers.get("x-session-id"),
+      sessionAffinity: headers.get("x-session-affinity"),
+      traceId: headers.get("x-ai-trace-id"),
+      traceKind: headers.get("x-ai-trace-kind"),
+      parentTraceId: headers.get("x-ai-parent-trace-id"),
+    },
+    ctx,
+  ).toEqual({
+    sessionId,
+    sessionAffinity: sessionId,
+    traceId: sessionId,
+    traceKind: "main",
+    parentTraceId: null,
+  });
+}
+
+function expectAcpTitleHeaders(headers: Headers, sessionId: string, ctx: string) {
+  expect(
+    {
+      sessionId: headers.get("x-session-id"),
+      sessionAffinity: headers.get("x-session-affinity"),
+      traceId: headers.get("x-ai-trace-id"),
+      traceKind: headers.get("x-ai-trace-kind"),
+      parentTraceId: headers.get("x-ai-parent-trace-id"),
+    },
+    ctx,
+  ).toEqual({
+    sessionId,
+    sessionAffinity: sessionId,
+    traceId: sessionId,
+    traceKind: null,
+    parentTraceId: null,
+  });
+}
+
+function configureUnsandboxedAcpHome(home: string) {
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: {} }));
+}
+
+async function runAcpReviewedSession(opts: {
+  outcome: "clear" | "caution";
+  prompt: string;
+  tag: string;
+  renameTitle?: string;
+}): Promise<string> {
+  const root = createIsolatedRoot(`fx-acp-hdr-${opts.tag}-`);
+  configureUnsandboxedAcpHome(root.home);
+  const marker = join(root.workspace, "marker.txt");
+  const tracePath = join(root.root, "trace.log");
+  const callId = `acp_call_${opts.tag}`;
+  const gateway = startFakeGateway(
+    [
+      fakeShellRun(callId, `touch ${JSON.stringify(marker)}`),
+      finalText(`ACP_DONE_${opts.tag}`),
+    ],
+    {
+      classifierResponses: [
+        opts.outcome === "clear"
+          ? fakeGatewayPermissionDecision("clear", `acp_rev_${opts.tag}`, "authorized by fixture")
+          : fakeGatewayHeldDecision(`acp_rev_${opts.tag}`, "blocked by fixture"),
+      ],
+      ...(opts.renameTitle !== undefined
+        ? { titleResponses: [finalText(`Initial ${opts.tag}`), finalText(opts.renameTitle)] }
+        : {}),
+    },
+  );
+  let client: AcpClient | undefined;
+  let sessionId = "";
+  let stderr = "";
+  try {
+    client = await AcpClient.create({
+      cwd: root.workspace,
+      env: {
+        ...fakeGatewayEnv(root, gateway),
+        FX_SOUND: "0",
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "permission,session,gateway",
+      },
+    });
+    sessionId = await startAutoSession(client);
+    const turn = await runPrompt(client, opts.prompt, TIMEOUT);
+    const ctx = `${opts.tag} (outcome=${opts.outcome})`;
+    expect(turn.promptResult.error, ctx).toBeUndefined();
+    expect(turn.promptResult.result.stopReason, ctx).toBe("end_turn");
+    if (opts.renameTitle !== undefined) {
+      const renamed = await runPrompt(client, "/rename", TIMEOUT);
+      expect(renamed.promptResult.error, `${ctx} rename`).toBeUndefined();
+      expect(renamed.promptResult.result.stopReason, `${ctx} rename`).toBe("end_turn");
+    }
+    stderr = client.stderr;
+    await client.close();
+    client = undefined;
+
+    expect(stderr, ctx).toBe("");
+    expect(existsSync(marker), `${ctx} marker`).toBe(opts.outcome === "clear");
+    expect(gateway.requests.length, `${ctx} requests`).toBeGreaterThanOrEqual(2);
+    expect(gateway.classifierRequests, `${ctx} classifierRequests`).toHaveLength(1);
+    expect(gateway.confirmationRequests, `${ctx} confirmationRequests`).toHaveLength(opts.outcome === "caution" ? 1 : 0);
+    expect(gateway.evaluationRequests, `${ctx} evaluationRequests`).toHaveLength(0);
+
+    const events = parseTrace(tracePath);
+    const diag = `${ctx}\n${traceTail(tracePath, 40)}`;
+    expect(
+      events.filter((e) => e.scope === "permission" && e.event === "auto_review_transport_start").length,
+      diag,
+    ).toBe(opts.outcome === "caution" ? 2 : 1);
+    expect(
+      events.some((e) => e.scope === "permission" && e.event === "auto_review_transport" && e.fields.result === "completion"),
+      diag,
+    ).toBe(true);
+    expect(
+      events.some((e) => e.scope === "permission" && e.event === "auto_review_confirm_start"),
+      diag,
+    ).toBe(opts.outcome === "caution");
+    if (opts.outcome === "caution") {
+      expect(
+        events.some((e) => e.scope === "permission" && e.event === "auto_review_confirm_result" && e.fields.result === "caution"),
+        diag,
+      ).toBe(true);
+    }
+    expect(events.some((e) => e.scope === "gateway" && e.event === "before_request_open"), diag).toBe(true);
+    expect(events.some((e) => e.scope === "gateway" && e.event === "stream_complete"), diag).toBe(true);
+    expect(events.some((e) => e.event === "auto_review_provider_selected"), diag).toBe(false);
+    expect(events.some((e) => e.event === "auto_review_typesafe_transport_start"), diag).toBe(false);
+
+    if (opts.renameTitle !== undefined) {
+      const traceText = readFileSync(tracePath, "utf8");
+      const usageCount = traceText.split(`event=title_generation_usage session=${sessionId} `).length - 1;
+      expect(usageCount, diag).toBe(2);
+      expect(traceText, diag).toContain(
+        `event=title_rename_apply result=installed surface=acp session=${sessionId}\n`,
+      );
+      expect(gateway.titleRequests, `${ctx} titleRequests`).toHaveLength(2);
+      for (let i = 0; i < gateway.titleRequests.length; i += 1) {
+        expectAcpTitleHeaders(gateway.titleRequests[i]!.headers, sessionId, `${ctx} title[${i}]`);
+      }
+    }
+
+    for (let i = 0; i < gateway.requests.length; i += 1) {
+      expectAcpSessionHeaders(gateway.requests[i]!.headers, sessionId, `${ctx} requests[${i}]`);
+    }
+    expectAcpSessionHeaders(gateway.classifierRequests[0]!.headers, sessionId, `${ctx} classifier[0]`);
+    if (opts.outcome === "caution") {
+      expectAcpSessionHeaders(gateway.confirmationRequests[0]!.headers, sessionId, `${ctx} confirmation[0]`);
+    }
+    return sessionId;
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}
+
+describe("ACP session headers on side requests", () => {
+  test(
+    "auto-mode tool review forwards ACP session id and trace headers",
+    async () => {
+      const sid1 = await runAcpReviewedSession({
+        outcome: "clear",
+        prompt: "Create the requested marker file.",
+        tag: "clear",
+      });
+      const sid2 = await runAcpReviewedSession({
+        outcome: "caution",
+        prompt: "Create the requested marker file.",
+        tag: "caution",
+      });
+      expect(sid1).not.toBe(sid2);
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "bare /rename forwards ACP session id on v2 sink",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-rename-hdr-");
+      const tracePath = join(root.root, "trace.log");
+      const gateway = startDynamicFakeGateway(() => finalText("ACP_RENAME_ANSWER_OK"), {
+        titleResponses: [finalText("Initial ACP Title"), finalText("Renamed ACP Title")],
+      });
+      let client: AcpClient | undefined;
+      let sessionId = "";
+      let stderr = "";
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: {
+            ...fakeGatewayEnv(root, gateway),
+            FX_SOUND: "0",
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "permission,session,gateway",
+          },
+        });
+        sessionId = await startAutoSession(client);
+        expect((await runPrompt(client, "Summarize the release checklist.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        const renamed = await runPrompt(client, "/rename", TIMEOUT);
+        expect(renamed.promptResult.error).toBeUndefined();
+        expect(renamed.promptResult.result.stopReason).toBe("end_turn");
+        stderr = client.stderr;
+        await client.close();
+        client = undefined;
+
+        expect(stderr).toBe("");
+        expect(gateway.requests).toHaveLength(1);
+        expect(gateway.classifierRequests).toHaveLength(0);
+        expect(gateway.evaluationRequests).toHaveLength(0);
+        expect(gateway.titleRequests).toHaveLength(2);
+        const traceText = readFileSync(tracePath, "utf8");
+        const events = parseTrace(tracePath);
+        const diag = traceTail(tracePath, 40);
+        const usageCount = traceText.split(`event=title_generation_usage session=${sessionId} `).length - 1;
+        expect(usageCount, diag).toBe(2);
+        expect(traceText, diag).toContain(
+          `event=title_rename_apply result=installed surface=acp session=${sessionId}\n`,
+        );
+        expect(events.some((e) => e.event === "auto_review_provider_selected"), diag).toBe(false);
+        expect(events.some((e) => e.event === "auto_review_typesafe_transport_start"), diag).toBe(false);
+        expectAcpSessionHeaders(gateway.requests[0]!.headers, sessionId, "main turn");
+        expectAcpTitleHeaders(gateway.titleRequests[0]!.headers, sessionId, "initial title");
+        expectAcpTitleHeaders(gateway.titleRequests[1]!.headers, sessionId, "bare /rename title");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+});
+
+describe("ACP session headers fuzz", () => {
+  const seeds = [0x5e55_a001, 0x5e55_a002, 0x5e55_a003, 0x5e55_a004] as const;
+  const promptTokens = ["alpha-1", "  spaced item  ", "utf8-naive-λ", "notes_77"] as const;
+  const titles = ["Focused Summary", "Release Notes Check", "Marker Update", "Workspace Cleanup"] as const;
+
+  for (const seed of seeds) {
+    test(
+      `seed 0x${seed.toString(16)} preserves ACP side-request session headers`,
+      async () => {
+        const rng = acpSeededPrng(seed);
+        const pick = <T,>(items: readonly T[]): T => items[Math.floor(rng() * items.length)]!;
+        const outcome: "clear" | "caution" = rng() < 0.5 ? "clear" : "caution";
+        const token = pick(promptTokens);
+        const renameTitle = pick(titles);
+        await runAcpReviewedSession({
+          outcome,
+          prompt: `Create marker for ${token}.`,
+          tag: `fz_${seed.toString(16)}_${outcome}`,
+          renameTitle,
+        });
+      },
+      60_000,
+    );
+  }
 });
