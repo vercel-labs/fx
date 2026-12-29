@@ -301,7 +301,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
   test("trust refuses a bad project file in an untrusted folder and changes nothing", async () => {
     const badFiles = [
       { text: "{broken\n", expected: "line 1 is not valid JSON" },
-      { text: JSON.stringify({ hooks: { PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id: "old", command: "/usr/bin/true" }] }] } }), expected: "The same hooks in the new format" },
+      { text: JSON.stringify({ hooks: { PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id: "old", command: "/usr/bin/true" }] }] } }), expected: "To see the same hooks in the new format, run: fx hook list" },
     ];
     for (const bad of badFiles) {
       const world = makeWorld();
@@ -322,7 +322,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
     }
   }, 60_000);
 
-  test("add and remove print the full old-format conversion text", async () => {
+  test("add and remove refuse an old-format file and say where to see the new format", async () => {
     const world = makeWorld();
     const old = JSON.stringify(
       {
@@ -344,9 +344,7 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
       expect(refused.code).not.toBe(0);
       const text = `${refused.stdout}${refused.stderr}`;
       expect(text).toContain("old hook format");
-      expect(text).toContain("The same hooks in the new format");
-      expect(text).toContain('"id": "old"');
-      expect(text).toContain('"tool": "shell"');
+      expect(text).toContain("To see the same hooks in the new format, run: fx hook list");
       expect(text).toContain('fx has no event "ConfigChange"');
       expect(readFileSync(world.ownFile).equals(before)).toBe(true);
     }

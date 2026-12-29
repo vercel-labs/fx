@@ -181,17 +181,16 @@ pub fn writeRefusal(writer: *Writer, file_name: []const u8, refused: file.Refusa
     }
 }
 
-/// Writes the message for a file in the old format, including the new file
-/// text and one line for each removed event.
+/// Writes the message for a file in the old format, with one line for each
+/// removed event. It shows no command, because a command can hold a secret
+/// and this message appears without a request for it.
 pub fn writeOldFormat(
     writer: *Writer,
     file_name: []const u8,
-    new_text: []const u8,
     removed_events: []const []const u8,
 ) Writer.Error!void {
     try words.say(writer, "fx cannot read {s}: it has the old hook format, which fx does not support any more.", .{file_name});
-    try writer.writeAll("\nThe same hooks in the new format:\n");
-    try writer.writeAll(new_text);
+    try writer.writeAll("\nTo see the same hooks in the new format, run: fx hook list");
     for (removed_events) |event| {
         try words.say(writer, "\nfx has no event \"{s}\", so its hook is not in the new file.", .{event});
     }

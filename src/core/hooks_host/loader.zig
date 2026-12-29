@@ -485,7 +485,7 @@ pub fn duplicateText(arena: Allocator, duplicate: Duplicate) Allocator.Error![]c
 pub fn oldFormatText(arena: Allocator, file_name: []const u8, old: hooks_lib.OldFormat) Allocator.Error![]const u8 {
     var out: Writer.Allocating = .init(arena);
     defer mem_utils.deinit_writer_allocating(&out);
-    hooks_lib.messages.writeOldFormat(&out.writer, file_name, old.new_text, old.removed_events) catch return error.OutOfMemory;
+    hooks_lib.messages.writeOldFormat(&out.writer, file_name, old.removed_events) catch return error.OutOfMemory;
     for (old.skipped) |problem| {
         out.writer.writeAll("\n") catch return error.OutOfMemory;
         hooks_lib.messages.writeProblem(&out.writer, file_name, problem) catch return error.OutOfMemory;

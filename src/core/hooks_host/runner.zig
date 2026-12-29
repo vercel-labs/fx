@@ -2064,7 +2064,8 @@ test "the old format stops with its new text and skipped hooks" {
     try std.testing.expect(checked.stop != null);
     const stop = checked.stop.?;
     try std.testing.expect(std.mem.startsWith(u8, stop, "fx cannot read ~/.fx/hooks.json: it has the old hook format, which fx does not support any more."));
-    try std.testing.expect(std.mem.find(u8, stop, "The same hooks in the new format:") != null);
+    try std.testing.expect(std.mem.find(u8, stop, "\nTo see the same hooks in the new format, run: fx hook list\n") != null);
+    try std.testing.expect(std.mem.find(u8, stop, script) == null);
     try std.testing.expect(std.mem.find(u8, stop, "fx has no event \"PreCompact\", so its hook is not in the new file.") != null);
     try std.testing.expect(std.mem.endsWith(u8, stop, hooks_lib.messages.fix_hint));
 }

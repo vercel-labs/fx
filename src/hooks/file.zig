@@ -1244,7 +1244,8 @@ test "an old-format file converts to a valid new file with the same hooks" {
     try std.testing.expectEqual(@as(usize, 0), hook.args.len);
 
     const messages = @import("messages.zig");
-    const printed = try written(arena, messages.writeOldFormat, .{ "~/.fx/hooks.json", old.new_text, old.removed_events });
+    const printed = try written(arena, messages.writeOldFormat, .{ "~/.fx/hooks.json", old.removed_events });
+    try std.testing.expect(std.mem.find(u8, printed, "keep.sh") == null);
     try std.testing.expect(std.mem.find(u8, printed, "fx has no event \"PreCompact\", so its hook is not in the new file.") != null);
 }
 

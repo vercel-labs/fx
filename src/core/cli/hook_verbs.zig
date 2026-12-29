@@ -111,7 +111,7 @@ const AddArgs = struct {
 const TestArgs = struct { id: []const u8, input: ?[]const u8 = null };
 const LogArgs = struct { limit: usize };
 
-const JsonProblem = struct { file: []const u8, message: []const u8 };
+const JsonProblem = struct { file: []const u8, message: []const u8, new_format: ?[]const u8 };
 const JsonHook = struct {
     id: []const u8,
     event: []const u8,
@@ -650,7 +650,7 @@ fn runList(ctx: Context, arena: Allocator, json: bool) !u8 {
         const hooks = try arena.alloc(JsonHook, all.rows.len);
         for (all.rows, 0..) |row, index| hooks[index] = try jsonHook(arena, row);
         const problems = try arena.alloc(JsonProblem, all.problems.len);
-        for (all.problems, 0..) |problem, index| problems[index] = .{ .file = problem.file, .message = problem.message };
+        for (all.problems, 0..) |problem, index| problems[index] = .{ .file = problem.file, .message = problem.message, .new_format = problem.new_text };
         try writeJsonValue(arena, ctx, JsonList{
             .enabled = ctx.hooks_enabled,
             .workspace = ctx.workspace_root,
@@ -691,8 +691,17 @@ fn runList(ctx: Context, arena: Allocator, json: bool) !u8 {
     if (all.problems.len > 0) {
         try w.writeAll("\nProblems:\n");
         for (all.problems) |problem| {
-            try w.writeAll("  ");
-            try w.print("{f}\n", .{text_utils.terminalSafeTextLine(problem.message)});
+            var lines = std.mem.splitScalar(u8, problem.message, '\n');
+            while (lines.next()) |line| {
+                try w.writeAll("  ");
+                try w.print("{f}\n", .{text_utils.terminalSafeTextLine(line)});
+            }
+        }
+        for (all.problems) |problem| {
+            const text = problem.new_text orelse continue;
+            try w.print("\n{f} in the new format:\n", .{text_utils.terminalSafeTextLine(problem.file)});
+            try w.writeAll(try text_utils.dupeTerminalSafeText(arena, text));
+            try w.writeByte('\n');
         }
     }
     try writeStdout(ctx, out.written());

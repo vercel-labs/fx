@@ -51,6 +51,9 @@ pub const Row = struct {
 pub const Problem = struct {
     file: []const u8,
     message: []const u8,
+    /// For a file in the old format, the same hooks as a new file. It holds each command as written, so show it
+    /// only where the person asks for the hooks.
+    new_text: ?[]const u8 = null,
 };
 
 pub const List = struct {
@@ -74,7 +77,7 @@ fn loadSnapshot(arena: Allocator, home: []const u8, workspace_root: []const u8) 
 fn appendFileProblems(arena: Allocator, problems: *std.ArrayList(Problem), file: loader.File, file_display: []const u8) Allocator.Error!void {
     if (file.state == .invalid or file.state == .untrusted) {
         if (file.old_format) |old| {
-            try problems.append(arena, .{ .file = file_display, .message = try loader.oldFormatText(arena, file_display, old) });
+            try problems.append(arena, .{ .file = file_display, .message = try loader.oldFormatText(arena, file_display, old), .new_text = old.new_text });
         } else if (file.refusal) |refusal| {
             try problems.append(arena, .{ .file = file_display, .message = try loader.refusalText(arena, file_display, refusal) });
         }

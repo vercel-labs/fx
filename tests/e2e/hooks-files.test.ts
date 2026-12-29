@@ -415,13 +415,14 @@ describe("[dev-experiment:hooks] the hook file", () => {
     }
   }, HOOK_TIMEOUT);
 
-  test("[C09] an old-format hook file stops fx ask, prints the hooks in the new format, and the old file stays the same", async () => {
+  test("[C09] an old-format hook file stops fx ask, fx hook list prints the hooks in the new format, and no other output shows a command", async () => {
     const world = makeWorld();
     const script = world.script("keep");
+    const secret = "hook-token-5f1c9a";
     const oldText = JSON.stringify({
       hooks: {
         PreToolUse: [
-          { matcher: "shell", hooks: [{ type: "command", id: "keep", command: script }] },
+          { matcher: "shell", hooks: [{ type: "command", id: "keep", command: script, args: ["--token", secret] }] },
           { matcher: "Bash", hooks: [{ type: "command", id: "bash-old", command: "/usr/bin/true" }] },
         ],
         PreCompact: [{ matcher: "manual", hooks: [{ type: "command", id: "gone", command: "/usr/bin/true" }] }],
@@ -438,9 +439,20 @@ describe("[dev-experiment:hooks] the hook file", () => {
     );
     expect(text, "C09: hooks v2 says the old format has no line number").not.toMatch(/\bline \d+/i);
     expect(
-      occurrences(text, "The same hooks in the new format:"),
-      "C09: hooks v2 prints the exact intro line once",
+      occurrences(text, "To see the same hooks in the new format, run: fx hook list"),
+      "C09: hooks v2 says once how to see the new format",
     ).toBe(1);
+    // A command can hold a secret, so only fx hook list shows it.
+    expect(`${first.stdout}${first.stderr}`).not.toContain(secret);
+    for (const command of [["doctor"], ["doctor", "--json"], ["status", "--json"], ["hook", "trust"], ["hook", "remove", "keep"], ["hook", "add", "more", "Stop", "--", "/usr/bin/true"]]) {
+      const other = await world.fx(command);
+      expect(`${other.stdout}${other.stderr}`, command.join(" ")).not.toContain(secret);
+    }
+    const listed = await world.fx(["hook", "list"]);
+    expect(listed.code, listed.stderr).toBe(0);
+    const json = JSON.parse((await world.fx(["hook", "list", "--json"])).stdout);
+    expect(json.problems).toHaveLength(1);
+    expect(json.problems[0].message).not.toContain(secret);
     expect(
       occurrences(text, 'fx has no event "PreCompact", so its hook is not in the new file.'),
       "C09: hooks v2 prints the exact removed-event line once",
@@ -451,7 +463,8 @@ describe("[dev-experiment:hooks] the hook file", () => {
     ).toBe(true);
     expect(world.runsOf("keep").length, "C09: the old-format hook must not run").toBe(0);
 
-    const printed = extractNewFormatHooks(text);
+    const printed = extractNewFormatHooks(listed.stdout);
+    expect(JSON.parse(json.problems[0].new_format), "C09: --json has the same new file").toEqual(printed.parsed);
     const printedHooks = printed.parsed.hooks as Record<string, Array<Record<string, unknown>>>;
     expect(
       Object.keys(printedHooks),
@@ -468,6 +481,7 @@ describe("[dev-experiment:hooks] the hook file", () => {
     const convertedKeep = printedHooks.PreToolUse.find((hook) => hook.command === script);
     const convertedBash = printedHooks.PreToolUse.find((hook) => hook.command === "/usr/bin/true");
     expect(convertedKeep, "C09: the printed new file has the shell-matcher hook").toBeDefined();
+    expect(convertedKeep?.args, "C09: the printed new file has the args as written").toEqual(["--token", secret]);
     expect(convertedBash, "C09: the printed new file has the Bash-matcher hook").toBeDefined();
     expect(convertedBash?.tool, "C09: the old Bash matcher is printed with the tool shell").toBe("shell");
 

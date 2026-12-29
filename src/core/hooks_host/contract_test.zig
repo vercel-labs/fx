@@ -332,11 +332,11 @@ test "hook file problems and refusals have the exact text of behaviors.md" {
         try std.testing.expectEqualStrings(case.text, text);
     }
 
-    const old = try written(alloc, hooks_lib.messages.writeOldFormat, .{ file_name, "{\n  \"hooks\": {}\n}", &.{"PreCompact"} });
+    const old = try written(alloc, hooks_lib.messages.writeOldFormat, .{ file_name, &.{"PreCompact"} });
     defer alloc.free(old);
     try std.testing.expectEqualStrings(
         "fx cannot read ~/.fx/hooks.json: it has the old hook format, which fx does not support any more.\n" ++
-            "The same hooks in the new format:\n{\n  \"hooks\": {}\n}\n" ++
+            "To see the same hooks in the new format, run: fx hook list\n" ++
             "fx has no event \"PreCompact\", so its hook is not in the new file.",
         old,
     );
