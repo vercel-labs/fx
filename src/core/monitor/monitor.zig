@@ -811,7 +811,8 @@ const Change = struct {
     approved: []bool,
 
     pub fn deinit(self: Change, alloc: Allocator) void {
-        mem_utils.deinit_arena(self.storage.promote(alloc));
+        const arena = self.storage.promote(alloc);
+        mem_utils.deinit_arena_ref(&arena);
     }
 };
 
@@ -2455,7 +2456,7 @@ pub const Registry = struct {
 
     fn snapshotEntriesLocked(self: *Registry, alloc: Allocator) Allocator.Error!Change {
         var storage = std.heap.ArenaAllocator.init(alloc);
-        errdefer mem_utils.deinit_arena(storage);
+        errdefer mem_utils.deinit_arena_ref(&storage);
         const arena = storage.allocator();
         const entries = try arena.alloc(saved.Entry, self.items.items.len);
         const approved = try arena.alloc(bool, self.items.items.len);

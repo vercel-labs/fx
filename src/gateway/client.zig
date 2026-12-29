@@ -7100,7 +7100,7 @@ const SseStreamScope = struct {
             for (self.streamed_tool_inputs.items) |*record| record.deinit(alloc);
             self.streamed_tool_inputs.deinit(alloc);
         }
-        if (self.event_arena_live) mem_utils.deinit_arena(self.event_arena);
+        if (self.event_arena_live) mem_utils.deinit_arena_ref(&self.event_arena);
         if (self.call_ids) |*ids| ids.deinit(alloc);
         if (self.replay_live) self.replay.deinit();
         if (self.content_buf_live) self.content_buf.deinit(alloc);

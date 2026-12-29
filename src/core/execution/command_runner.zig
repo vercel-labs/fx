@@ -1023,7 +1023,7 @@ fn executeCommand(
     cwd: []const u8,
 ) !command_contract.RunCommandResult {
     var scratch_state = std.heap.ArenaAllocator.init(arena);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
 
     var effective_cfg = cfg;
@@ -1046,7 +1046,7 @@ pub fn executeCommandInEnvironment(
     }
 
     var scratch_state = std.heap.ArenaAllocator.init(arena);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
 
     var effective_cfg = cfg;
@@ -1105,7 +1105,7 @@ pub fn executeRunnerLaunch(
     cwd: []const u8,
 ) !command_contract.RunCommandResult {
     var scratch_state = std.heap.ArenaAllocator.init(arena);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
 
     var effective_cfg = cfg;
@@ -3338,7 +3338,7 @@ fn writePreviewEnvelope(alloc: Allocator, writer: *std.Io.Writer, label: []const
 
     try writer.print("<{s}>\n", .{label});
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
 
     if (preview.total_bytes <= preview.max_bytes) {

@@ -296,6 +296,14 @@ fn firstFrameCommitted(comptime App: type, app: *const App) bool {
     return true;
 }
 
+fn initApp(comptime App: type, app: *App, alloc: Allocator, launch: *cli_surface.InteractiveLaunch, auth_mode: credentials.AuthMode) !void {
+    if (comptime @hasDecl(App, "initInto")) {
+        return App.initInto(app, alloc, launch, auth_mode);
+    } else {
+        app.* = try App.init(alloc, launch, auth_mode);
+    }
+}
+
 fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *App, alloc: Allocator, launch: *cli_surface.InteractiveLaunch, auth_mode: credentials.AuthMode, deps: RunDeps) !RunOutcome {
     var resume_requested = launch.requested_resume != null;
     // NO_COLOR keeps the session and removes its colors. Set before
@@ -304,7 +312,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
     if (comptime @hasDecl(App, "readControlKeyInput")) {
         App.readControlKeyInput(alloc, &launch.modifiers) catch |err| return initFailure(deps, launch, alloc, err);
     }
-    app.* = App.init(alloc, launch, auth_mode) catch |first_err| fresh: {
+    initApp(App, app, alloc, launch, auth_mode) catch |first_err| {
         // An update relaunched a session that had no turn, which v2 never
         // saved (D2): the new build opens a fresh session instead (D81).
         if (first_err == error.SessionNotFound and launch.upgrade_relaunch != null) {
@@ -312,12 +320,10 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
             if (launch.requested_resume) |*target| target.deinit(alloc);
             launch.requested_resume = null;
             resume_requested = false;
-            if (App.init(alloc, launch, auth_mode)) |started| break :fresh started else |err| return initFailure(deps, launch, alloc, err);
-        }
-        return initFailure(deps, launch, alloc, first_err);
+            initApp(App, app, alloc, launch, auth_mode) catch |err| return initFailure(deps, launch, alloc, err);
+        } else return initFailure(deps, launch, alloc, first_err);
     };
-    // `App.init` built the app in a local and copied it here: whatever holds
-    // a pointer to the app needs this address instead.
+    // Bind pointers and hooks that wait for the app's final address.
     if (@hasDecl(App, "rebindAfterInit")) app.rebindAfterInit(&app.main_agent);
     var app_needs_deinit = true;
     defer if (app_needs_deinit) {

@@ -329,7 +329,7 @@ fn envelope_without_copies(
     max_tool_result_bytes: usize,
 ) !EnvelopeWithoutCopies {
     var arena_impl = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(arena_impl);
+    defer mem_utils.deinit_arena_ref(&arena_impl);
     const arena = arena_impl.allocator();
     const without = try without_structured_text_copies(alloc, arena, result) orelse return .no_copies;
     var single = std.Io.Writer.Allocating.init(arena);
@@ -389,7 +389,7 @@ fn is_structured_text_copy(alloc: Allocator, item: std.json.Value, structured: s
     if (!std.meta.eql(text_structure_marks(text), structured_marks)) return false;
     if (json_depth.exceedsDepth(text, server_json_depth.max_server_json_depth)) return false;
     var parse_arena = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(parse_arena);
+    defer mem_utils.deinit_arena_ref(&parse_arena);
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, parse_arena.allocator(), text, .{ .parse_numbers = false }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return false,
@@ -533,7 +533,7 @@ fn render_owned_protocol_error(
     max_tool_result_bytes: usize,
 ) !tool_mcp_runtime.CallResult {
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
     var raw: std.Io.Writer.Allocating = .init(scratch);
     try write_protocol_diagnostic(
@@ -821,7 +821,7 @@ fn serialize_capped(
     max_tool_result_bytes: usize,
 ) ![]u8 {
     var arena_impl = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(arena_impl);
+    defer mem_utils.deinit_arena_ref(&arena_impl);
     const arena = arena_impl.allocator();
 
     var full = std.Io.Writer.Allocating.init(arena);
@@ -845,7 +845,7 @@ fn serialize_cut(
     max_tool_result_bytes: usize,
 ) ![]u8 {
     var arena_impl = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(arena_impl);
+    defer mem_utils.deinit_arena_ref(&arena_impl);
     const arena = arena_impl.allocator();
 
     const combined = try collect_result_text(arena, result);

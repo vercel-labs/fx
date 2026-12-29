@@ -375,7 +375,7 @@ pub fn inspectDetailViewport(alloc: Allocator, p: Projection, width: u16, row_bu
     if (!p.active() or p.state.screen != .detail or width == 0 or row_budget == 0) return .{};
     const r = p.state.openRow() orelse return .{};
     var arena_state: std.heap.ArenaAllocator = .init(alloc);
-    defer mem_utils.deinit_arena(arena_state);
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const built = try buildDetail(arena_state.allocator(), &p, &r, width);
     const lay = layoutDetail(&built, &r, p.state.selected_action, p.state.detail_scroll, row_budget);
     return .{
@@ -466,7 +466,7 @@ pub fn scrollDetailToFeedback(
 pub fn menuRowCount(alloc: Allocator, p: Projection, width: u16, row_budget: u16) Allocator.Error!u16 {
     if (!p.active() or row_budget == 0) return 0;
     var arena_state: std.heap.ArenaAllocator = .init(alloc);
-    defer mem_utils.deinit_arena(arena_state);
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const arena = arena_state.allocator();
     switch (p.state.screen) {
         .list => {
@@ -521,7 +521,7 @@ pub fn composeRows(alloc: Allocator, p: Projection, width: u16, row_count: u16) 
         return out;
     }
     var arena_state: std.heap.ArenaAllocator = .init(alloc);
-    defer mem_utils.deinit_arena(arena_state);
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const arena = arena_state.allocator();
     switch (p.state.screen) {
         .list => {
