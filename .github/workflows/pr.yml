@@ -558,7 +558,7 @@ jobs:
       # workflows run them all (`unittest discover -s scripts/pgso/tests`).
       - name: Test the PGSO driver
         run: |
-          mapfile -t modules < <(find scripts/pgso/tests -maxdepth 1 -name 'test_*.py' ! -name test_build_step.py | sort | sed 's|/|.|g; s|\.py$||')
+          mapfile -t modules < <(find scripts/pgso/tests scripts/split_opt/tests -maxdepth 1 -name 'test_*.py' ! -name test_build_step.py | sort | sed 's|/|.|g; s|\.py$||')
           python3 -m unittest "${modules[@]}"
 
       - name: Test benchmark scripts

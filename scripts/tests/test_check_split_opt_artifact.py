@@ -1399,6 +1399,99 @@ class StartupInflateTests(unittest.TestCase):
             self.assertIn("pgso.ensure_cold_rodata.0=2", violations[0].message)
 
 
+class LlvmBinResolutionTests(unittest.TestCase):
+    def test_llvm_bin_preferred_over_homebrew_and_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pinned = root / "pinned"
+            brew = root / "brew"
+            path_dir = root / "path"
+            empty = root / "empty"
+            for directory in (pinned, brew, path_dir, empty):
+                directory.mkdir()
+
+            tools = ("llvm-nm", "llvm-objdump", "llvm-readelf")
+            for directory in (pinned, brew, path_dir):
+                for name in tools:
+                    _write_fake_tool(directory, name, "exit 0")
+
+            with (
+                mock.patch.object(cfs, "HOMEBREW_LLVM_NM", brew / "llvm-nm"),
+                mock.patch.dict(os.environ, {"PATH": str(path_dir)}, clear=False),
+            ):
+                self.assertEqual(str(pinned / "llvm-nm"), csa.find_nm_tool(llvm_bin=pinned))
+                self.assertEqual(str(pinned / "llvm-objdump"), csa.find_objdump_tool(llvm_bin=pinned))
+                self.assertEqual(str(pinned / "llvm-readelf"), csa.find_readelf_tool(llvm_bin=pinned))
+
+                # Falls back cleanly to Homebrew when llvm_bin is None or lacks the tool.
+                self.assertEqual(str(brew / "llvm-nm"), csa.find_nm_tool())
+                self.assertEqual(str(brew / "llvm-objdump"), csa.find_objdump_tool())
+                self.assertEqual(str(brew / "llvm-readelf"), csa.find_readelf_tool())
+                self.assertEqual(str(brew / "llvm-nm"), csa.find_nm_tool(llvm_bin=empty))
+                self.assertEqual(str(brew / "llvm-objdump"), csa.find_objdump_tool(llvm_bin=empty))
+                self.assertEqual(str(brew / "llvm-readelf"), csa.find_readelf_tool(llvm_bin=empty))
+
+                # Non-executable file in llvm_bin is ignored in favor of Homebrew/PATH.
+                nonexec = root / "nonexec"
+                nonexec.mkdir()
+                for name in tools:
+                    (nonexec / name).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                self.assertEqual(str(brew / "llvm-nm"), csa.find_nm_tool(llvm_bin=nonexec))
+                self.assertEqual(str(brew / "llvm-objdump"), csa.find_objdump_tool(llvm_bin=nonexec))
+                self.assertEqual(str(brew / "llvm-readelf"), csa.find_readelf_tool(llvm_bin=nonexec))
+
+            # Without Homebrew, falls back cleanly to PATH when llvm_bin is None.
+            missing_brew = root / "no-brew" / "llvm-nm"
+            with (
+                mock.patch.object(cfs, "HOMEBREW_LLVM_NM", missing_brew),
+                mock.patch.dict(os.environ, {"PATH": str(path_dir)}, clear=False),
+            ):
+                self.assertEqual(str(path_dir / "llvm-nm"), csa.find_nm_tool())
+                self.assertEqual(str(path_dir / "llvm-objdump"), csa.find_objdump_tool())
+                self.assertEqual(str(path_dir / "llvm-readelf"), csa.find_readelf_tool())
+
+    def test_check_and_cli_thread_llvm_bin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fx = EndToEndMachoAndCliTests()._setup_fixture(root)
+            pinned = fx["tools"]
+
+            decoy = root / "decoy"
+            decoy.mkdir()
+            for name in ("llvm-nm", "llvm-objdump", "llvm-readelf"):
+                _write_fake_tool(decoy, name, 'echo "wrong tool" >&2; exit 99')
+
+            rc, _, err = _run_cli(
+                [
+                    "--baseline", str(fx["baseline"]),
+                    "--target", "aarch64-macos",
+                    "--summary", str(fx["summary"]),
+                    "--binary", str(fx["bin"]),
+                    "--object", str(fx["obj"]),
+                    "--link-map", str(fx["lmap"]),
+                    "--llvm-bin", str(pinned),
+                    "--init", "--write",
+                ],
+                tool_dir=decoy,
+            )
+            self.assertEqual(0, rc, err)
+
+            with (
+                mock.patch.object(cfs, "HOMEBREW_LLVM_NM", decoy / "llvm-nm"),
+                mock.patch.dict(os.environ, {"PATH": str(decoy)}, clear=False),
+            ):
+                report = csa.check(
+                    target="aarch64-macos",
+                    binary=fx["bin"],
+                    object_path=fx["obj"],
+                    summary_path=fx["summary"],
+                    link_map=fx["lmap"],
+                    baseline_path=fx["baseline"],
+                    llvm_bin=pinned,
+                )
+            self.assertTrue(report.ok, report.violations)
+
+
 if __name__ == "__main__":
     unittest.main()
 

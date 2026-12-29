@@ -30,6 +30,7 @@ EXPECTED_PATTERNS = (
     "/scripts/check_binary_size_hygiene.py",
     "/scripts/check_forbidden_symbols.py",
     "/scripts/check_split_opt_artifact.py",
+    "/scripts/split_opt/",
     "/scripts/split_opt_artifact_baseline.json",
     "/scripts/split_opt_build.py",
     "/scripts/split_opt_hot_prefixes.txt",

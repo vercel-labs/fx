@@ -703,7 +703,7 @@
       "required_by": [
         "CI"
       ],
-      "run": "mapfile -t modules < <(find scripts/pgso/tests -maxdepth 1 -name 'test_*.py' ! -name test_build_step.py | sort | sed 's|/|.|g; s|\\.py$||')\npython3 -m unittest \"${modules[@]}\""
+      "run": "mapfile -t modules < <(find scripts/pgso/tests scripts/split_opt/tests -maxdepth 1 -name 'test_*.py' ! -name test_build_step.py | sort | sed 's|/|.|g; s|\\.py$||')\npython3 -m unittest \"${modules[@]}\""
     },
     {
       "job": "more-script-tests",

@@ -27,6 +27,7 @@
 /scripts/check_binary_size_hygiene.py @fazxes
 /scripts/check_forbidden_symbols.py @fazxes
 /scripts/check_split_opt_artifact.py @fazxes
+/scripts/split_opt/ @fazxes
 /scripts/split_opt_artifact_baseline.json @fazxes
 /scripts/split_opt_build.py @fazxes
 /scripts/split_opt_hot_prefixes.txt @fazxes

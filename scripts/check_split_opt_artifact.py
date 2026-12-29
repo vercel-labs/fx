@@ -297,14 +297,28 @@ def _homebrew_llvm_bin() -> Path:
     return cfs.HOMEBREW_LLVM_NM.parent
 
 
-def find_nm_tool() -> str:
+def find_nm_tool(*, llvm_bin: Path | None = None) -> str:
+    if llvm_bin is not None:
+        candidate = llvm_bin / "llvm-nm"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
     try:
         return cfs.find_nm_tool()
     except cfs.UsageError as error:
         raise ArtifactError(str(error)) from None
 
 
-def _find_llvm_or_path_tool(names: Sequence[str], *, check_homebrew: bool = True) -> str:
+def _find_llvm_or_path_tool(
+    names: Sequence[str],
+    *,
+    check_homebrew: bool = True,
+    llvm_bin: Path | None = None,
+) -> str:
+    if llvm_bin is not None:
+        for name in names:
+            candidate = llvm_bin / name
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
     if check_homebrew:
         brew_bin = _homebrew_llvm_bin()
         for name in names:
@@ -318,12 +332,12 @@ def _find_llvm_or_path_tool(names: Sequence[str], *, check_homebrew: bool = True
     raise ArtifactError(f"none of {', '.join(names)} was found")
 
 
-def find_objdump_tool() -> str:
-    return _find_llvm_or_path_tool(("llvm-objdump", "objdump"))
+def find_objdump_tool(*, llvm_bin: Path | None = None) -> str:
+    return _find_llvm_or_path_tool(("llvm-objdump", "objdump"), llvm_bin=llvm_bin)
 
 
-def find_readelf_tool() -> str:
-    return _find_llvm_or_path_tool(("llvm-readelf", "readelf"))
+def find_readelf_tool(*, llvm_bin: Path | None = None) -> str:
+    return _find_llvm_or_path_tool(("llvm-readelf", "readelf"), llvm_bin=llvm_bin)
 
 
 def find_otool() -> str:
@@ -1400,13 +1414,14 @@ def inspect_arm64_stack_frames(
     link_map: LinkMapData | None,
     live_stripped_names: set[str] | None,
     threshold_bytes: int,
+    llvm_bin: Path | None = None,
 ) -> dict[str, int]:
     if fmt == "macho":
         # Apple `ld` strips linker-private `l_` labels from linked Mach-O `nlist_64`
         # even before `strip`, so prefer `--object` (filtered to live link-map symbols)
         # when using `llvm-objdump`, or decode directly from the linked binary + link map.
         if object_path is not None:
-            objdump_tool = find_objdump_tool()
+            objdump_tool = find_objdump_tool(llvm_bin=llvm_bin)
             frames = run_objdump_arm64_frames(
                 objdump_tool,
                 object_path,
@@ -1419,7 +1434,7 @@ def inspect_arm64_stack_frames(
             frames = decode_arm64_macho_frames(img_data, img_path, link_map)
             return {k: v for k, v in frames.items() if v > threshold_bytes}
         if unstripped_path is not None:
-            objdump_tool = find_objdump_tool()
+            objdump_tool = find_objdump_tool(llvm_bin=llvm_bin)
             frames = run_objdump_arm64_frames(objdump_tool, unstripped_path)
             return {k: v for k, v in frames.items() if v > threshold_bytes}
         return {}
@@ -1434,7 +1449,7 @@ def inspect_arm64_stack_frames(
         dis_path = unstripped_path
     if dis_path is None:
         return {}
-    objdump_tool = find_objdump_tool()
+    objdump_tool = find_objdump_tool(llvm_bin=llvm_bin)
     frames = run_objdump_arm64_frames(objdump_tool, dis_path)
     return {k: v for k, v in frames.items() if v > threshold_bytes}
 
@@ -1593,13 +1608,14 @@ def run_startup_inflate_check(
     chunks: int | None,
     nm_tool: str | None,
     require_ccr: bool,
+    llvm_bin: Path | None = None,
 ) -> tuple[dict[str, dict[str, Any]], list[Violation]]:
     if sys.platform != "darwin":
         raise ArtifactError("--check-startup-inflate is only supported on macOS (lldb)")
     lldb_tool = find_lldb()
     env = _scratch_env(work_dir)
     if chunks is None:
-        tool = nm_tool or find_nm_tool()
+        tool = nm_tool or find_nm_tool(llvm_bin=llvm_bin)
         entries = cfs.parse_nm_output(_run_nm(tool, unstripped_binary))
         indices = sorted(
             int(match.group(1))
@@ -1976,6 +1992,7 @@ def measure(
     check_startup_inflate: bool = False,
     work_dir: Path | None = None,
     require_ccr: bool = True,
+    llvm_bin: Path | None = None,
 ) -> tuple[MeasuredArtifact, list[Violation]]:
     if mode not in MODES:
         raise ArtifactError(f"unsupported --mode {mode!r} (expected {', '.join(MODES)})")
@@ -2057,7 +2074,7 @@ def measure(
     allow_musl_malloc_smp = is_static_musl_target(target)
     use_elf_unstripped = fmt == "elf" and unstripped_path is not None
     needs_nm = obj_path is not None or fmt in ("elf", "macho") or unstripped_path is not None
-    nm_tool = find_nm_tool() if needs_nm else None
+    nm_tool = find_nm_tool(llvm_bin=llvm_bin) if needs_nm else None
     forbidden_found: set[cfs.Violation] = set()
     forbidden_found.update(cfs.check_binary_markers(binary_data, str(bin_path)))
 
@@ -2199,6 +2216,7 @@ def measure(
             link_map=link_map,
             live_stripped_names=live_stripped_names,
             threshold_bytes=large_stack_frame_threshold_bytes,
+            llvm_bin=llvm_bin,
         )
     timings["stack_frames"] = round(time.perf_counter() - t0, 4)
 
@@ -2224,6 +2242,7 @@ def measure(
             chunks=ccr_chunks,
             nm_tool=nm_tool,
             require_ccr=require_ccr,
+            llvm_bin=llvm_bin,
         )
         timings["startup_inflate"] = round(time.perf_counter() - t0, 4)
 
@@ -2614,6 +2633,7 @@ def check(
     mode: str = DEFAULT_MODE,
     check_startup_inflate: bool = False,
     work_dir: Path | None = None,
+    llvm_bin: Path | None = None,
 ) -> CheckReport:
     baseline = read_baseline(baseline_path)
     if target not in baseline:
@@ -2643,6 +2663,7 @@ def check(
         check_startup_inflate=check_startup_inflate,
         work_dir=work_dir,
         require_ccr=require_ccr,
+        llvm_bin=llvm_bin,
     )
     violations = evaluate(
         measured,
@@ -2732,6 +2753,12 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Scratch dir for --check-startup-inflate (strictly under repo/caller dir, never system temp).",
+    )
+    parser.add_argument(
+        "--llvm-bin",
+        type=Path,
+        default=None,
+        help="Directory containing LLVM tools (llvm-nm, llvm-objdump, llvm-readelf), preferred over Homebrew and PATH.",
     )
     parser.add_argument(
         "--write",
@@ -2855,6 +2882,7 @@ def _run(argv: Sequence[str] | None, *, json_state: dict[str, bool] | None = Non
             check_startup_inflate=args.check_startup_inflate,
             work_dir=args.work_dir,
             require_ccr=True,
+            llvm_bin=args.llvm_bin,
         )
         if extra:
             if args.as_json:
@@ -2955,6 +2983,7 @@ def _run(argv: Sequence[str] | None, *, json_state: dict[str, bool] | None = Non
         mode=args.mode,
         check_startup_inflate=args.check_startup_inflate,
         work_dir=args.work_dir,
+        llvm_bin=args.llvm_bin,
     )
     if args.as_json:
         print(json.dumps(build_json_report(report), indent=2))

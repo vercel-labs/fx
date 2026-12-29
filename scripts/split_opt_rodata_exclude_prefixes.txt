@@ -11,7 +11,6 @@
 # Precedence (highest first): !exact: > exact: > !<prefix> > <prefix>.
 
 # First-wave startup functions (from p3-measure / probes3 trace)
-main.rawEnvValue
 main.needsFullEntryConfig
 main.writeTopLevelHelpFast
 core.mcp_host.owner.isModeRaw
