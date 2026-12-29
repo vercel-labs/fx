@@ -8228,6 +8228,8 @@ async function startRefusedCards(
   await session.sendLiteral("keep my draft");
   await session.waitForText("keep my draft", TIMEOUT);
   releases[0]!();
+  await session.waitForPane((pane) => pane.includes(`${children[0]!} asks`), TIMEOUT);
+  await session.sendKeys("C-x");
   const card = await session.waitForPane(
     (pane) => cardShown(pane, children[0]!) && pane.includes("Change model"),
     TIMEOUT,
@@ -8316,7 +8318,9 @@ tmuxTest(
     await session!.sendKeys("Escape");
     await session!.sendKeys("Escape");
     await session!.waitForText("The model change was cancelled", TIMEOUT);
-    // The refused request still waits, so its card comes back.
+    // The refused request still waits behind "keep my draftx" until Ctrl+X opens it.
+    await session!.waitForPane((pane) => pane.includes("refuser asks"), TIMEOUT);
+    await session!.sendKeys("C-x");
     await session!.waitForPane((pane) => cardShown(pane, "refuser"), TIMEOUT);
     const scrollback = await session!.captureFullScrollback();
     expect(scrollback).not.toContain("refuser was cancelled");
@@ -8352,7 +8356,9 @@ tmuxTest(
     await session!.sendKeys("Escape");
     await session!.sendKeys("Escape");
     await session!.waitForText("The model change was cancelled", TIMEOUT);
-    // Alpha still waits, and its card is the oldest, so it comes back first.
+    // Alpha and beta wait behind "keep my draftx"; Ctrl+X opens the oldest (alpha) first.
+    await session!.waitForPane((pane) => pane.includes("2 agents require attention") || pane.includes("alpha asks"), TIMEOUT);
+    await session!.sendKeys("C-x");
     await session!.waitForPane((pane) => cardShown(pane, "alpha"), TIMEOUT);
     const scrollback = await session!.captureFullScrollback();
     expect(scrollback).not.toContain("beta was cancelled");

@@ -2515,6 +2515,21 @@ pub fn Runtime(comptime App: type) type {
                 return .done;
             }
 
+            // One-key reach: when a subagent prompt is held solely behind
+            // typing (including while the footer advertises `<name> asks · ... · ctrl+x`
+            // over an open key field), the first Ctrl+X lends it directly
+            // without opening `/agents`.
+            if (resolved == .open_agent_list) {
+                if (comptime @hasDecl(App, "openAgentsMenu")) {
+                    if (!forkMenuAsking(agents.screenAgentOf(app)) and agentsMenuRefusal(app) == null and
+                        app_agents_runtime.Runtime(App).openHeldSubagentPrompt(app))
+                    {
+                        debug_trace.logf("input", "open_agent_list opened held_subagent_prompt", .{});
+                        return .done;
+                    }
+                }
+            }
+
             // A prompt over the sign-in or key picker hides it, and so do the
             // full transcript and a running turn that does not wait for the
             // sign-in, so the picker sees none of its keys. A paste is never

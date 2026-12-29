@@ -327,3 +327,101 @@ test "gesture disarm and reset report exactly what they clear" {
 
     try std.testing.expect(!reset(.{}).clearedAny());
 }
+
+const typing_gate_enter_guard_buffer_bytes = 512;
+
+fn fuzzTypingGateEnterGuard(_: void, smith: *std.testing.Smith) !void {
+    var buf: [typing_gate_enter_guard_buffer_bytes]u8 = undefined;
+    const input = buf[0..smith.slice(&buf)];
+    var guard: EnterGuard = .{};
+    var state: State = .{};
+    var now_ms: i64 = 10_000;
+    var drops_since_arm: usize = 0;
+    var pos: usize = 0;
+    while (pos < input.len) {
+        const op = input[pos];
+        pos += 1;
+        const delta: i64 = if (pos < input.len) blk: {
+            const b = input[pos];
+            pos += 1;
+            break :blk @as(i64, @as(i8, @bitCast(b))) * 8;
+        } else 0;
+        now_ms = @max(@as(i64, 0), @min(@as(i64, 1_000_000_000), now_ms + delta));
+        switch (op & 0x0f) {
+            0 => {
+                guard.arm(now_ms);
+                drops_since_arm = 0;
+                try std.testing.expect(guard.armed);
+            },
+            1 => {
+                guard.disarm();
+                try std.testing.expect(!guard.armed);
+            },
+            2, 3, 4 => {
+                const byte: u8 = if (pos < input.len) blk: {
+                    const b = input[pos];
+                    pos += 1;
+                    break :blk b;
+                } else '\r';
+                const was_armed = guard.armed;
+                const dropped = guard.dropEnter(byte);
+                try std.testing.expect(!guard.armed);
+                if (dropped) {
+                    try std.testing.expect(was_armed and (byte == '\r' or byte == '\n'));
+                    drops_since_arm += 1;
+                    try std.testing.expectEqual(@as(usize, 1), drops_since_arm);
+                } else if (was_armed) {
+                    try std.testing.expect(byte != '\r' and byte != '\n');
+                }
+            },
+            5, 6, 7 => {
+                const byte: u8 = if (pos < input.len) blk: {
+                    const b = input[pos];
+                    pos += 1;
+                    break :blk b;
+                } else '\n';
+                const was_armed = guard.armed;
+                const prev_ms = guard.armed_ms;
+                const dropped = guard.dropEnterInWindow(byte, now_ms);
+                if (dropped) {
+                    try std.testing.expect(was_armed and guard.armed);
+                    try std.testing.expect(byte == '\r' or byte == '\n');
+                    try std.testing.expect(now_ms - prev_ms <= EnterGuard.picker_window_ms);
+                    try std.testing.expect(guard.armed_ms >= prev_ms);
+                } else {
+                    try std.testing.expect(!guard.armed);
+                }
+            },
+            8 => state = pressCtrlCExit(state, now_ms).next,
+            9 => state = pressEscapeClear(state, now_ms).next,
+            10 => state = pressEscapeInterrupt(state, now_ms).next,
+            11 => state = expireCtrlCExit(state, now_ms).next,
+            12 => state = expireEscapeClear(state, now_ms).next,
+            13 => state = expireEscapeInterrupt(state, now_ms).next,
+            14 => {
+                state = disarmEscapeClear(state).next;
+                try std.testing.expect(!state.escapeClearArmed());
+            },
+            15 => {
+                state = reset(state).next;
+                try std.testing.expectEqual(State{}, state);
+            },
+            else => unreachable,
+        }
+    }
+}
+
+test "typing_gate_enter_guard saved seeds fit buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").typing_gate_enter_guard, typing_gate_enter_guard_buffer_bytes);
+}
+
+test "typing_gate_enter_guard enforces single-Enter drop and gesture state invariants on fuzzed events" {
+    try std.testing.fuzz({}, fuzzTypingGateEnterGuard, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x00\x00\x02\x00\r\x02\x00\r",
+            "\x00\x00\x05\x05\n\x05\x7f\r",
+            "\x00\x00\x03\x01a\x02\x01\r\x09\x00\x0f\x00",
+        }) ++ @import("fuzz_corpus").typing_gate_enter_guard.*),
+    });
+}

@@ -194,6 +194,9 @@ pub const InputResponder = struct {
     /// Tells the user, where this surface shows MCP warnings, that fx declined a question it could not take.
     /// The text is fx's reason (`elicitation_interaction.declinedText`), safe for a terminal, and valid for the call.
     declined_notice: ?*const fn (*anyopaque, text: []const u8) void = null,
+    /// Prompts the user to sign in to `server` after a tool call receives
+    /// `needs_auth`. Returns true when sign-in was queued.
+    ask_sign_in: ?*const fn (*anyopaque, Allocator, server: []const u8) anyerror!bool = null,
     /// Set (release) once the terminal behind this responder has hung up. A reader on another task checks it
     /// with an acquire load, so a question is not asked again on a dead terminal.
     hung_up: ?*const std.atomic.Value(bool) = null,

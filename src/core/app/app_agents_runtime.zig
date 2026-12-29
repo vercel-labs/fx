@@ -1781,20 +1781,58 @@ pub fn Runtime(comptime App: type) type {
         /// While an instance is on screen with nothing of its own showing,
         /// lends the oldest waiting approval, question, or `need_user` wait
         /// into the view's own `approval_prompt` or `question_prompt`.
+        fn waitHeldOpened(app: *const App) bool {
+            return if (comptime @hasField(App, "wait_held_opened_by_user")) app.wait_held_opened_by_user else false;
+        }
+
+        fn setWaitHeldOpened(app: *App, opened: bool) void {
+            if (comptime @hasField(App, "wait_held_opened_by_user")) app.wait_held_opened_by_user = opened;
+        }
+
+        fn stampLentQuestion(app: *App, prompt: *question_prompt.QuestionPrompt) void {
+            if (comptime !@hasField(App, "question_committed_stamp") or !@hasField(App, "question_stamp_seq")) return;
+            app.question_stamp_seq += 1;
+            prompt.stamp = app.question_stamp_seq;
+            app.question_committed_stamp = 0;
+        }
+
+        fn viewFreeForPrompt(app: *App) ?*AppAgent {
+            if (app.approval_lender != null or app.question_lender != null) return null;
+            if (alternateScreenOwned(app)) return null;
+            const borrower = instanceOnScreen(app) orelse return null;
+            if (viewPickerHoldsItem(app) or viewSignInHoldsItem(app) or viewHookHoldsPick(app, borrower)) return null;
+            if (borrower.approval_prompt.isActive() or borrower.question_prompt.isActive()) return null;
+            return borrower;
+        }
+
         pub fn lendPrompt(app: *App) void {
-            if (app.approval_lender != null or app.question_lender != null) return;
-            if (alternateScreenOwned(app)) return;
-            const borrower = instanceOnScreen(app) orelse return;
-            if (viewPickerHoldsItem(app) or viewSignInHoldsItem(app) or viewHookHoldsPick(app, borrower)) return;
-            if (borrower.approval_prompt.isActive() or borrower.question_prompt.isActive()) return;
+            _ = lendPromptIfReady(app, false);
+        }
+
+        /// Lends the oldest subagent prompt held solely behind `personTyping(app)`
+        /// onto the current instance view without touching the composer draft.
+        pub fn openHeldSubagentPrompt(app: *App) bool {
+            if (!personTyping(app)) return false;
+            if (!lendPromptIfReady(app, true)) return false;
+            setWaitHeldOpened(app, true);
+            return true;
+        }
+
+        fn lendPromptIfReady(app: *App, bypass_typing: bool) bool {
+            const borrower = viewFreeForPrompt(app) orelse return false;
+            if (!personTyping(app)) {
+                setWaitHeldOpened(app, false);
+            } else if (!bypass_typing and !waitHeldOpened(app)) {
+                return false;
+            }
             var oldest: ?struct { child: *ChildAgent, kind: PromptKind, asked: u64 } = null;
             for (app.child_agents.items) |child| {
                 if (!lendsTo(app, child, borrower)) continue;
                 if (comptime agents.hasAgentField(App, "worker") and @hasDecl(@TypeOf(child.agent.worker), "recoveryAnswerUnsettled")) {
-                    if (child.agent.worker.recoveryAnswerUnsettled()) return;
+                    if (child.agent.worker.recoveryAnswerUnsettled()) return false;
                 }
                 const approval = &child.agent.approval_prompt;
-                if (approval.isActive() and approval.rule_management == null and !parentRoutedApproval(app, child)) {
+                if (approval.isActive() and approval.rule_management == null and approvalLendable(app, child)) {
                     if (oldest == null or child.approval_asked < oldest.?.asked) oldest = .{ .child = child, .kind = .approval, .asked = child.approval_asked };
                 }
                 if (child.agent.question_prompt.isActive()) {
@@ -1804,18 +1842,21 @@ pub fn Runtime(comptime App: type) type {
                     if (oldest == null or child.wait_asked < oldest.?.asked) oldest = .{ .child = child, .kind = .wait, .asked = child.wait_asked };
                 }
             }
-            const lent = oldest orelse return;
+            const lent = oldest orelse return false;
             switch (lent.kind) {
                 .approval => lendApproval(app, borrower, lent.child),
                 .question => lendQuestion(app, borrower, lent.child),
                 .wait => lendWaitQuestion(app, borrower, lent.child),
             }
+            if (app.approval_lender == null and app.question_lender == null) return false;
             app.shell.render_requests.request(.modal);
+            return true;
         }
 
         fn lendQuestion(app: *App, borrower: *AppAgent, child: *ChildAgent) void {
             std.mem.swap(question_prompt.QuestionPrompt, &borrower.question_prompt, &child.agent.question_prompt);
             borrower.question_prompt.asker = child.displayName();
+            stampLentQuestion(app, &borrower.question_prompt);
             app.question_lender = child;
             debug_trace.eventf("host", "question_lent", .{}, "agent={s}", .{child.id});
         }
@@ -1824,6 +1865,7 @@ pub fn Runtime(comptime App: type) type {
             if (child.wait_asked == 0) return;
             const status = waitStatusOf(app, child) orelse return;
             _ = borrower.question_prompt.syncFromWait(app.alloc, child.wait_asked, status, child.displayName()) catch return;
+            stampLentQuestion(app, &borrower.question_prompt);
             app.question_lender = child;
             debug_trace.eventf("host", "wait_card_lent", .{}, "agent={s}", .{child.id});
         }
@@ -1835,8 +1877,11 @@ pub fn Runtime(comptime App: type) type {
                 borrower.question_prompt.discard(app.alloc, "wait_returned");
             } else {
                 borrower.question_prompt.asker = "";
+                borrower.question_prompt.stamp = 0;
                 std.mem.swap(question_prompt.QuestionPrompt, &borrower.question_prompt, &child.agent.question_prompt);
             }
+            if (comptime @hasField(App, "question_committed_stamp")) app.question_committed_stamp = 0;
+            setWaitHeldOpened(app, false);
             app.question_lender = null;
             app.shell.render_requests.request(.modal);
             return child;
@@ -1844,11 +1889,21 @@ pub fn Runtime(comptime App: type) type {
 
         pub fn settleLentQuestion(app: *App) void {
             const child = app.question_lender orelse return;
+            if (personTyping(app) and !waitHeldOpened(app) and !menuActive(app)) {
+                _ = returnQuestion(app);
+                return;
+            }
             const borrower = rootInstance(app, child);
             if (borrower.question_prompt.isWait()) {
                 const status = if (viewKeepsWait(app, child)) waitStatusOf(app, child) else null;
                 if (status) |s| {
+                    const prev_wait = borrower.question_prompt.wait;
                     if (borrower.question_prompt.syncFromWait(app.alloc, child.wait_asked, s, child.displayName()) catch false) {
+                        const choices_changed = if (prev_wait) |p|
+                            if (borrower.question_prompt.wait) |w| p.kind != w.kind or p.model_missing != w.model_missing or p.asked != w.asked else true
+                        else
+                            true;
+                        if (choices_changed) stampLentQuestion(app, &borrower.question_prompt);
                         app.shell.render_requests.request(.modal);
                     }
                 } else _ = returnQuestion(app);
@@ -1869,6 +1924,7 @@ pub fn Runtime(comptime App: type) type {
                 }
             };
             try visit(app, child, {}, Answer.run);
+            if (comptime @hasField(App, "wait_card_enter_guard")) app.wait_card_enter_guard.arm(io_mod.milliTimestamp());
             return true;
         }
 
@@ -2176,7 +2232,7 @@ pub fn Runtime(comptime App: type) type {
         /// own, or the subagent stops waiting (`keepLentApproval`). A request
         /// main answers is never lent: main's screen does not show it.
         fn lendApproval(app: *App, borrower: *AppAgent, child: *ChildAgent) void {
-            if (parentRoutedApproval(app, child)) return;
+            if (!approvalLendable(app, child)) return;
             std.mem.swap(@TypeOf(child.agent.approval_prompt), &borrower.approval_prompt, &child.agent.approval_prompt);
             forgetShownApproval(app);
             app.approval_lender = child;
@@ -2190,6 +2246,7 @@ pub fn Runtime(comptime App: type) type {
             const borrower = rootInstance(app, child);
             std.mem.swap(@TypeOf(child.agent.approval_prompt), &borrower.approval_prompt, &child.agent.approval_prompt);
             forgetShownApproval(app);
+            setWaitHeldOpened(app, false);
             app.approval_lender = null;
             app.shell.render_requests.request(.modal);
             return child;
@@ -2256,6 +2313,7 @@ pub fn Runtime(comptime App: type) type {
                 }
             };
             try visit(app, child, {}, Answer.run);
+            if (comptime @hasField(App, "wait_card_enter_guard")) app.wait_card_enter_guard.arm(io_mod.milliTimestamp());
             return true;
         }
 
@@ -2683,9 +2741,9 @@ pub fn Runtime(comptime App: type) type {
                 if (child == app.agent_on_screen) continue;
                 // What this view shows is not asked for again here.
                 if (viewShows(app, child)) continue;
-                // A request main answers is not a wait for the person: the
-                // screen shows no prompt for it and the footer stays quiet.
-                const approval = child.agent.approval_prompt.isActive() and !parentRoutedApproval(app, child);
+                // A request main answers is not a wait for the person while
+                // main can still answer it.
+                const approval = child.agent.approval_prompt.isActive() and approvalLendable(app, child);
                 const asks = child.agent.question_prompt.isActive();
                 if (!approval and !asks and !requestWaitsForUser(app, child)) continue;
                 if (!found) {
@@ -2698,7 +2756,13 @@ pub fn Runtime(comptime App: type) type {
             if (!found) return finishedNote(app, buf);
             if (count > 1) return std.mem.print(buf, "{d} agents require attention", .{count}) catch "";
             var name_buf: [32]u8 = undefined;
-            return std.mem.print(buf, "{s} {s}", .{ noteName(app, first, &name_buf), state.label() }) catch "";
+            const held = if (first) |child|
+                (state == .has_question or state == .needs_you) and
+                    personTyping(app) and !waitHeldOpened(app) and
+                    if (viewFreeForPrompt(app)) |borrower| lendsTo(app, child, borrower) else false
+            else
+                false;
+            return std.mem.print(buf, "{s} {s}", .{ noteName(app, first, &name_buf), if (held) "asks" else state.label() }) catch "";
         }
 
         /// The key that opens the agent list from the composer as it is now:
@@ -2717,6 +2781,21 @@ pub fn Runtime(comptime App: type) type {
             if (input.entities.pasted_blocks.items.len > 0) return false;
             if (agents.screenAgentOf(app).pending_images.items.len > 0) return false;
             return input.composer_history.activeIndex() == null;
+        }
+
+        /// Whether the person currently holds the composer with a draft, paste,
+        /// attachment, or recalled history entry (deterministic, no timer).
+        pub fn personTyping(app: *App) bool {
+            if (comptime !@hasField(App, "input_runtime")) return false;
+            if (!composerIdle(app)) return true;
+            const input = &app.input_runtime;
+            if (comptime @hasField(@TypeOf(input.*), "paste")) {
+                if (input.paste.active()) return true;
+            }
+            if (comptime @hasField(@TypeOf(input.*), "late_paste")) {
+                if (input.late_paste.active()) return true;
+            }
+            return false;
         }
 
         fn positionIn(order: []const ?*ChildAgent, agent: ?*ChildAgent) ?usize {
@@ -4226,6 +4305,14 @@ pub fn Runtime(comptime App: type) type {
             return run.turn != null and run.startedByParent();
         }
 
+        /// Whether `child`'s waiting approval may be lent to its root instance:
+        /// user-started runs always, and parent-routed runs once announced and
+        /// the parent can no longer answer (`announceUnansweredApprovals`).
+        fn approvalLendable(app: *App, child: *ChildAgent) bool {
+            return !parentRoutedApproval(app, child) or
+                (child.announced_approval != 0 and child.announced_approval == child.approval_asked and !parentMayAnswer(app, child));
+        }
+
         /// Whether `agent`'s approval waits on the person as it opens: an
         /// instance's always does, and a subagent's unless its parent is to
         /// answer it (`parentRoutedApproval`); `announceUnansweredApprovals`
@@ -4587,7 +4674,7 @@ pub fn Runtime(comptime App: type) type {
                 if (app.approval_lender == child) return .needs_approval;
                 if (app.question_lender == child) return if (rootInstance(app, child).question_prompt.isWait()) .waiting else .has_question;
                 if (viewShows(app, child)) return .waiting;
-                if (parentRoutedApproval(app, child) and child.agent.approval_prompt.isActive()) return .working;
+                if (!approvalLendable(app, child) and child.agent.approval_prompt.isActive()) return .working;
             }
             const last_end: LastEnd = if (target) |child| (if (child.agent.role == .subagent) child.last_end else .done) else .done;
             const state = instanceStateWithMonitors(targetAgent(app, target), requestWaitsForUser(app, target), last_end, worker, monitorsEnabled(app));
@@ -6892,10 +6979,17 @@ test "an approval main is to answer signals the person only after its note is po
     try std.testing.expect(t.app.main_agent.worker.beginDirectProcessing(5));
     try std.testing.expectEqual(@as(usize, 0), t.announce());
 
-    // Main ends its work with the approval left open: the person hears once.
+    // Main ends its work with the approval left open: the person hears once,
+    // and the previously parent-routed approval becomes lendable while idle.
     t.app.main_agent.worker.finishProcessing();
+    try std.testing.expect(!ApprovalAttentionTest.Agents.approvalLendable(&t.app, &t.child));
     try std.testing.expectEqual(@as(usize, 1), t.announce());
     try std.testing.expectEqual(@as(usize, 1), t.announce());
+    try std.testing.expect(ApprovalAttentionTest.Agents.approvalLendable(&t.app, &t.child));
+    // Once main starts a new turn, parentMayAnswer is true again.
+    try std.testing.expect(t.app.main_agent.worker.beginDirectProcessing(6));
+    defer t.app.main_agent.worker.finishProcessing();
+    try std.testing.expect(!ApprovalAttentionTest.Agents.approvalLendable(&t.app, &t.child));
 }
 
 test "an approval whose note was never posted gives no signal" {

@@ -1536,6 +1536,18 @@
       ],
       "test_file": "tui-subagent-wait-card-fuzz.test.ts",
       "requires_tmux": true
+    },
+    {
+      "name": "verify-tui-subagent-typing-gate-fuzz",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-subagent-typing-gate-fuzz.test.ts"
+      ],
+      "test_file": "tui-subagent-typing-gate-fuzz.test.ts",
+      "requires_tmux": true
     }
   ]
 }

@@ -1937,6 +1937,12 @@
       "module": "fx",
       "test": "question_wait_sync handles fuzzed wait statuses, names, and countdown ticks without crashing or leaking",
       "iterations": 200000
+    },
+    {
+      "name": "typing_gate_enter_guard",
+      "module": "fx",
+      "test": "typing_gate_enter_guard enforces single-Enter drop and gesture state invariants on fuzzed events",
+      "iterations": 200000
     }
   ]
 }

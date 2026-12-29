@@ -315,7 +315,19 @@ pub const Catalog = struct {
         // A call that gets the 401 itself, on a login that worked until now, hears the refusal and the
         // server's words, as a search that finds the server waiting for a login does.
         const refused: ?[]const u8 = switch (answer) {
-            .ended => |e| if (e.outcome == .needs_auth) try c.runtime.loginReason(arena, server) else null,
+            .ended => |e| if (e.outcome == .needs_auth) blk: {
+                if (options.view == .model) if (options.input_responder) |resp| if (resp.ask_sign_in) |ask| {
+                    if (ask(resp.context, arena, server) catch false) {
+                        const msg = try fmt_rt.allocPrint(arena, "Started signing in to MCP server '{s}'. Finish sign-in in the browser, then try again.", .{server});
+                        if (observed) |call| call.end(.failure, null);
+                        return .{
+                            .model_output = try tool_result_limits.prepareModelOutput(arena, name, msg, max_tool_result_bytes),
+                            .status = .tool_failure,
+                        };
+                    }
+                };
+                break :blk try c.runtime.loginReason(arena, server);
+            } else null,
             else => null,
         };
         const result = render(arena, server, name, answer, max_tool_result_bytes, options.view, how, refused) catch |err| {

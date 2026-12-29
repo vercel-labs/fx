@@ -201,6 +201,8 @@ pub const QuestionPrompt = struct {
     asker_owned: ?[]u8 = null,
     /// Non-null while this prompt carries a subagent's live recovery wait.
     wait: ?WaitState = null,
+    /// Monotonic stamp assigned while lent; 0 for an instance's own prompt.
+    stamp: u64 = 0,
 
     pub fn deinit(self: *QuestionPrompt, alloc: Allocator) void {
         self.discard(alloc, "deinit");
@@ -249,6 +251,7 @@ pub const QuestionPrompt = struct {
         self.active = false;
         self.current_index = 0;
         self.wait = null;
+        self.stamp = 0;
         if (self.asker_owned) |owned| {
             alloc.free(owned);
             self.asker_owned = null;
@@ -264,6 +267,7 @@ pub const QuestionPrompt = struct {
     pub fn resetAfterSubmission(self: *QuestionPrompt, alloc: Allocator) void {
         self.active = false;
         self.current_index = 0;
+        self.stamp = 0;
         for (self.entries.items, 0..) |*entry, entry_index| {
             const confirmed_freeform = if (entry.confirmed_choice_index) |choice_index|
                 choice_index < entry.options.items.len and

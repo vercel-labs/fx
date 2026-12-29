@@ -221,4 +221,5 @@ test {
     _ = @import("core/model_catalog_cache/model_catalog_cache.zig");
     _ = @import("core/terminal/shell_resolver.zig");
     _ = @import("core/agent/question_prompt.zig");
+    _ = @import("core/input/gesture_state.zig");
 }

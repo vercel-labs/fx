@@ -1136,6 +1136,16 @@ pub const State = struct {
         }
     };
 
+    /// Queues an off-UI-thread sign-in for `server` on the next `signInAfterAdd`
+    /// pass (reusing the `/mcp add` login job path). Safe from worker threads.
+    pub fn queueSignIn(self: *State, server: []const u8) bool {
+        const sink = self.host_sink orelse return false;
+        const copy = std.heap.c_allocator.dupe(u8, server) catch return false;
+        sink.keepSignInWhenLoaded(copy);
+        if (self.host_reload.wake) |wake| wake();
+        return true;
+    }
+
     /// On the UI thread, after each reload check: once the host has loaded
     /// the server `/mcp add` added and it asks for a login, signs in the way
     /// a typed `/mcp login` does, so the address and the outcome reach the
@@ -3083,4 +3093,31 @@ test "a host swap while the sign-in after /mcp add runs keeps the old host until
         try std.testing.expect(mcp_host.retiredGoneWithin(swap_stop_limit_ms));
     }
     try std.testing.expect(mcp_host.retiredGoneWithin(swap_stop_limit_ms));
+}
+
+test "queueSignIn returns false without host_sink, otherwise queues once and wakes the loop" {
+    var state: State = .{};
+    try std.testing.expect(!state.queueSignIn("linear"));
+
+    var sink: State.HostSink = .{};
+    defer sink.deinit();
+    const Woken = struct {
+        var count: usize = 0;
+        fn wake() void {
+            count += 1;
+        }
+    };
+    Woken.count = 0;
+    state.host_sink = &sink;
+    defer state.host_sink = null;
+    state.wakeLoopOnReload(Woken.wake);
+
+    try std.testing.expect(state.queueSignIn("linear"));
+    try std.testing.expectEqual(@as(usize, 1), Woken.count);
+    try std.testing.expectEqualStrings("linear", sink.sign_in_when_loaded.?);
+
+    // Second queue while pending keeps the first server without leaking.
+    try std.testing.expect(state.queueSignIn("notion"));
+    try std.testing.expectEqual(@as(usize, 2), Woken.count);
+    try std.testing.expectEqualStrings("linear", sink.sign_in_when_loaded.?);
 }

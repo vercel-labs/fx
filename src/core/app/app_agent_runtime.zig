@@ -635,6 +635,7 @@ pub fn Runtime(comptime App: type) type {
                     .legacy_url_manual_completion = true,
                     .callback = respondToMcpInput,
                     .declined_notice = if (comptime @hasDecl(App, "addMcpHostNotice")) tellMcpDeclined else null,
+                    .ask_sign_in = if (comptime @hasField(App, "mcp") and @hasDecl(@FieldType(App, "mcp"), "queueSignIn")) askMcpSignIn else null,
                 };
             }
             ctx.model_capability_resolver = app_callbacks.Bindings(App).modelCapabilityResolver(agent);
@@ -712,6 +713,24 @@ pub fn Runtime(comptime App: type) type {
         fn tellMcpDeclined(raw_ctx: *anyopaque, text: []const u8) void {
             const agent: *AppAgent = @ptrCast(@alignCast(raw_ctx));
             app_agents_runtime.appOf(App, agent).addMcpHostNotice(text);
+        }
+
+        noinline fn askMcpSignIn(raw_ctx: *anyopaque, alloc: Allocator, server: []const u8) anyerror!bool {
+            const agent: *AppAgent = @ptrCast(@alignCast(raw_ctx));
+            const app = app_agents_runtime.appOf(App, agent);
+            var q_buf: [256]u8 = undefined;
+            const q = std.mem.print(&q_buf, "MCP server '{s}' needs sign-in. What should fx do?", .{server}) catch "MCP server needs sign-in. What should fx do?";
+            const opts = [_]types.QuestionOption{
+                .{ .label = "Sign in" },
+                .{ .label = "Skip" },
+            };
+            const entry = types.QuestionBatchEntry{ .question = q, .options = &opts, .submission = .choice };
+            _ = alloc;
+            const c_alloc = std.heap.c_allocator;
+            const answers = try agent.worker.requestMcpElicitationAnswerBlocking(c_alloc, &.{entry}) orelse return false;
+            defer freeMcpAnswers(c_alloc, answers);
+            if (answers.len == 0 or !std.mem.eql(u8, answers[0], "{\"option\":0}")) return false;
+            return app.mcp.queueSignIn(server);
         }
 
         fn respondToMcpInput(
@@ -6814,4 +6833,64 @@ test "subagent openMcpCall resolution rejects ended turn, replaced turn, and can
     bridge = built.bridge;
     hook.mode = .cancel_only;
     try std.testing.expectError(error.AgentEnded, Runtime(FakeApp).resolveChildMcpCall(app.agent(), arena_state.allocator(), &bridge.ctx, built.child.?, &cancel));
+}
+
+test "askMcpSignIn asks with closed Sign in / Skip choices and queues sign-in only on option 0" {
+    const alloc = std.testing.allocator;
+    const MockWorker = struct {
+        reply: ?[]const u8 = null,
+        saw_question: []u8 = &.{},
+        saw_submission: @FieldType(types.QuestionBatchEntry, "submission") = .none,
+        saw_opts: usize = 0,
+        saw_sign_in: bool = false,
+        saw_skip: bool = false,
+
+        pub fn requestMcpElicitationAnswerBlocking(self: *@This(), a: Allocator, entries: []const types.QuestionBatchEntry) !?[][]u8 {
+            try std.testing.expectEqual(@as(usize, 1), entries.len);
+            if (self.saw_question.len > 0) alloc.free(self.saw_question);
+            self.saw_question = try alloc.dupe(u8, entries[0].question);
+            self.saw_submission = entries[0].submission;
+            self.saw_opts = entries[0].options.len;
+            self.saw_sign_in = entries[0].options.len >= 1 and std.mem.eql(u8, entries[0].options[0].label, "Sign in");
+            self.saw_skip = entries[0].options.len >= 2 and std.mem.eql(u8, entries[0].options[1].label, "Skip");
+            const r = self.reply orelse return null;
+            const out = try a.alloc([]u8, 1);
+            out[0] = try a.dupe(u8, r);
+            return out;
+        }
+    };
+    const MockApp = struct {
+        main_agent: struct {
+            worker: MockWorker = .{},
+        } = .{},
+        mcp: struct {
+            queued: ?[]u8 = null,
+            pub fn queueSignIn(self: *@This(), server: []const u8) bool {
+                if (self.queued) |old| alloc.free(old);
+                self.queued = alloc.dupe(u8, server) catch return false;
+                return true;
+            }
+        } = .{},
+    };
+    var app: MockApp = .{};
+    defer if (app.main_agent.worker.saw_question.len > 0) alloc.free(app.main_agent.worker.saw_question);
+    defer if (app.mcp.queued) |q| alloc.free(q);
+
+    app.main_agent.worker.reply = "{\"option\":0}";
+    try std.testing.expect(try Runtime(MockApp).askMcpSignIn(&app.main_agent, alloc, "linear"));
+    try std.testing.expectEqualStrings("MCP server 'linear' needs sign-in. What should fx do?", app.main_agent.worker.saw_question);
+    try std.testing.expectEqual(@FieldType(types.QuestionBatchEntry, "submission").choice, app.main_agent.worker.saw_submission);
+    try std.testing.expectEqual(@as(usize, 2), app.main_agent.worker.saw_opts);
+    try std.testing.expect(app.main_agent.worker.saw_sign_in and app.main_agent.worker.saw_skip);
+    try std.testing.expectEqualStrings("linear", app.mcp.queued.?);
+
+    alloc.free(app.mcp.queued.?);
+    app.mcp.queued = null;
+    app.main_agent.worker.reply = "{\"option\":1}";
+    try std.testing.expect(!try Runtime(MockApp).askMcpSignIn(&app.main_agent, alloc, "linear"));
+    try std.testing.expect(app.mcp.queued == null);
+
+    app.main_agent.worker.reply = null;
+    try std.testing.expect(!try Runtime(MockApp).askMcpSignIn(&app.main_agent, alloc, "linear"));
+    try std.testing.expect(app.mcp.queued == null);
 }

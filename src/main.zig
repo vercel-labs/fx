@@ -839,6 +839,13 @@ const App = struct {
     /// The Enter that answers a card is followed by one more, which must not
     /// submit the draft the card hid. Owned by `app_input_runtime.zig`.
     wait_card_enter_guard: gesture_state.EnterGuard = .{},
+    /// Stamp of the lent `question_prompt` committed on the last frame, or 0.
+    /// Blocks `.submit` / `.select_ordinal` until a frame shows the prompt.
+    question_committed_stamp: u64 = 0,
+    /// Monotonic counter for lent `question_prompt` stamps (separate from `prompt_order`).
+    question_stamp_seq: u64 = 0,
+    /// True while a subagent prompt held behind typing was opened via Ctrl+X.
+    wait_held_opened_by_user: bool = false,
     /// The agent the open model picker changes, while a view opened it for a
     /// subagent's wait. Owned by `app_agents_runtime.zig`.
     model_choice_target: ?*agents.Agent = null,
@@ -5457,8 +5464,8 @@ const App = struct {
         AgentsAppRuntime.settleLentQuestion(self);
         AgentsAppRuntime.settleModelChoiceTarget(self);
         AgentsAppRuntime.settleSignInTarget(self);
-        AgentsAppRuntime.lendPrompt(self);
         AgentsAppRuntime.announceUnansweredApprovals(self);
+        AgentsAppRuntime.lendPrompt(self);
         AgentsAppRuntime.reportSubagentStatus(self);
         HerdrAppRuntime.reconcile(self);
         self.herdr.advance();
@@ -27862,8 +27869,14 @@ test "wait card: Ctrl+C over the card's model picker gives back a draft that rea
     try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() != .agent_choice);
     try std.testing.expectEqualStrings("/model claude", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.model_choice_target == null);
+    // With a restored non-empty draft, the card stays held behind typing until Ctrl+X opens it.
     App.AgentsAppRuntime.lendPrompt(&app);
+    try std.testing.expect(app.question_lender == null);
+    var note_buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("payer asks", app.hiddenAgentWaitingNote(&note_buf));
+    try sendTerminalBytes(&app, "\x18");
     try std.testing.expect(app.question_lender == payer);
+    try std.testing.expectEqualStrings("/model claude", app.input_runtime.edit_state.input.items);
 }
 
 test "Ctrl+X over main's card model picker gives the draft back before the agent list sets it aside" {
@@ -29885,6 +29898,11 @@ test "Ctrl+X over a wait card that covers a key field closes the field with its 
         // of the keys.
         testLiveWait(&app, payer, testWaitStatus(.quota, "Out of credits \u{b7} press Esc to end this turn"));
         App.AgentsAppRuntime.lendPrompt(&app);
+        // The key field's `/provider ...` line holds the composer, so the card
+        // stays held until the first Ctrl+X opens it over the key field.
+        try std.testing.expect(!app.main_agent.question_prompt.isWait());
+        try sendTerminalBytes(&app, "\x18");
+        try std.testing.expect(!App.AgentsAppRuntime.menuActive(&app));
         try std.testing.expect(app.main_agent.question_prompt.isWait());
 
         try sendTerminalBytes(&app, "\x18");
@@ -33643,7 +33661,10 @@ fn runHookHeldWait(alloc: Allocator, outcome: HookHeldOutcome) !void {
     try std.testing.expectEqualStrings(if (outcome == .allow) "openai/gpt-5-mini" else "openai/gpt-5", fixture.payerModel());
     if (outcome != .allow) {
         try std.testing.expect(app.requestWaitsForUser(&payer.agent));
+        // "keep my draft" stays in the composer, so lendPrompt holds payer's card until Ctrl+X opens it.
         App.AgentsAppRuntime.lendPrompt(app);
+        try std.testing.expect(app.question_lender == null);
+        try sendTerminalBytes(app, "\x18");
         try std.testing.expect(app.question_lender == payer);
     }
 }
@@ -35256,4 +35277,140 @@ test "inline idle wait fuzz: fixed seed preserves single-row width, constant hei
         }
         try std.testing.expect(!fx.app.shell.shimmer_is_overlay);
     }
+}
+
+test "typing gate: holds wait as '<name> asks', Ctrl+X opens once then /agents, preserves draft, guards uncommitted frame and EnterGuard" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+
+    const worker = try addTestChildAgent(&app, "worker-id");
+    worker.name = try alloc.dupe(u8, "worker");
+    defer for ([_]*agents.Agent{ &app.main_agent, &worker.agent }) |agent| {
+        agent.approval_prompt.deinit(alloc);
+        agent.question_prompt.deinit(alloc);
+    };
+
+    // 1. personTyping reflects draft, paste.active, and late_paste.active.
+    try std.testing.expect(!App.AgentsAppRuntime.personTyping(&app));
+    app.input_runtime.late_paste.begin(.composer, 0);
+    try std.testing.expect(App.AgentsAppRuntime.personTyping(&app));
+    _ = app.input_runtime.late_paste.end(.late_end_marker);
+    try std.testing.expect(!App.AgentsAppRuntime.personTyping(&app));
+
+    // 2. Non-empty draft holds worker's wait and shows "worker asks" in waitingNote.
+    try app.input_runtime.edit_state.setText(alloc, "draft 123");
+    try std.testing.expect(App.AgentsAppRuntime.personTyping(&app));
+    testLiveWait(&app, worker, testWaitStatus(.quota, "Out of credits"));
+    // Even while main is actively streaming, typing holds the prompt.
+    app.main_agent.stream.active = true;
+    App.AgentsAppRuntime.lendPrompt(&app);
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expect(!app.main_agent.question_prompt.isWait());
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("worker asks", app.hiddenAgentWaitingNote(&buf));
+
+    // 3. First Ctrl+X opens the held wait card without touching the draft; settleLentQuestion keeps it.
+    try sendTerminalBytes(&app, "\x18");
+    try std.testing.expect(app.question_lender == worker);
+    try std.testing.expect(app.main_agent.question_prompt.isWait());
+    try std.testing.expect(app.wait_held_opened_by_user);
+    try std.testing.expect(!App.AgentsAppRuntime.menuActive(&app));
+    try std.testing.expectEqualStrings("draft 123", app.input_runtime.edit_state.input.items);
+    App.AgentsAppRuntime.settleLentQuestion(&app);
+    try std.testing.expect(app.question_lender == worker);
+
+    // 4. Uncommitted frame blocks .select_ordinal ('1') and .submit ('\r').
+    const stamp = app.main_agent.question_prompt.stamp;
+    try std.testing.expect(stamp != 0);
+    try std.testing.expectEqual(@as(u64, 0), app.question_committed_stamp);
+    try app.handleTerminalInputByte('1');
+    try std.testing.expect(app.question_lender == worker);
+    try app.handleTerminalInputByte('\r');
+    try std.testing.expect(app.question_lender == worker);
+    try std.testing.expectEqualStrings("draft 123", app.input_runtime.edit_state.input.items);
+
+    // 5. Second Ctrl+X opens /agents.
+    try sendTerminalBytes(&app, "\x18");
+    try std.testing.expect(App.AgentsAppRuntime.menuActive(&app));
+    try sendTerminalBytes(&app, "\x18");
+    try std.testing.expect(!App.AgentsAppRuntime.menuActive(&app));
+    try std.testing.expect(app.question_lender == worker);
+    try std.testing.expectEqualStrings("draft 123", app.input_runtime.edit_state.input.items);
+
+    // 6. Once committed frame records stamp, '1' (Retry) answers, arms EnterGuard, clears wait_held_opened_by_user, keeps draft.
+    app.question_committed_stamp = stamp;
+    try app.handleTerminalInputByte('1');
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expect(!app.wait_held_opened_by_user);
+    try std.testing.expectEqual(@as(u64, 0), app.question_committed_stamp);
+    try std.testing.expect(app.wait_card_enter_guard.armed);
+    try std.testing.expectEqualStrings("draft 123", app.input_runtime.edit_state.input.items);
+    app.wait_card_enter_guard.disarm();
+
+    // 7. Clearing the draft allows immediate lending even while main streams.
+    // Clear the first worker's pending retry answer state by using a second child.
+    worker.agent.worker.deinit(alloc);
+    worker.agent.worker = .{};
+    app.input_runtime.inputResetState().clearCurrent(alloc);
+    try std.testing.expect(!App.AgentsAppRuntime.personTyping(&app));
+    testLiveWait(&app, worker, testWaitStatus(.rejected, "The provider rejected this request"));
+    App.AgentsAppRuntime.lendPrompt(&app);
+    try std.testing.expect(app.question_lender == worker);
+
+    // 8. If person starts typing while a non-Ctrl+X wait is lent, settleLentQuestion returns it.
+    try app.input_runtime.edit_state.setText(alloc, "x");
+    App.AgentsAppRuntime.settleLentQuestion(&app);
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expectEqualStrings("worker asks", app.hiddenAgentWaitingNote(&buf));
+    app.main_agent.stream.active = false;
+    _ = worker.screen.transcript.notebook.worker_status.clear();
+    worker.agent.worker.worker_processing = false;
+
+    // 9. answerLentQuestion arms wait_card_enter_guard and preserves draft.
+    app.input_runtime.inputResetState().clearCurrent(alloc);
+    const opts = [_]types.QuestionOption{.{ .label = "Yes", .description = null }};
+    const entries = [_]types.QuestionBatchEntry{.{ .question = "Proceed?", .options = &opts }};
+    try worker.agent.question_prompt.syncFrom(alloc, &entries);
+    App.AgentsAppRuntime.lendPrompt(&app);
+    try std.testing.expect(app.question_lender == worker);
+    try std.testing.expect(app.main_agent.question_prompt.stamp > stamp);
+    const NoopBody = struct {
+        fn run(_: *App, _: *agents.Agent) anyerror!void {}
+    };
+    try std.testing.expect(try App.AgentsAppRuntime.answerLentQuestion(&app, &app.main_agent, NoopBody.run));
+    try std.testing.expect(app.wait_card_enter_guard.armed);
+    try std.testing.expectEqual(@as(u64, 0), worker.agent.question_prompt.stamp);
+    worker.agent.question_prompt.discard(alloc, "done");
+    app.wait_card_enter_guard.disarm();
+
+    // 10. Unanswered parentRoutedApproval becomes lendable only after announced and !parentMayAnswer.
+    const subagent_authority = @import("core/subagent/authority.zig");
+    var resolver: subagent_authority.Resolver = undefined;
+    var child_id = "worker-id".*;
+    var work_id = "w-1".*;
+    var turn: @import("core/subagent/execution.zig").TurnContext = undefined;
+    worker.agent.child_run = .{
+        .child_id = &child_id,
+        .admission = undefined,
+        .authority_resolver = &resolver,
+        .work_id = &work_id,
+        .turn = &turn,
+    };
+    defer worker.agent.child_run = null;
+    App.AgentsAppRuntime.notePromptAsked(&app, &worker.agent, .approval);
+    _ = try worker.agent.approval_prompt.syncRequest(alloc, .{ .id = 9, .label = "shell ls", .origin = .{ .subagent = "worker" } });
+    App.AgentsAppRuntime.lendPrompt(&app);
+    try std.testing.expect(app.approval_lender == null);
+    worker.announced_approval = worker.approval_asked;
+    App.AgentsAppRuntime.lendPrompt(&app);
+    try std.testing.expect(app.approval_lender == worker);
+    try std.testing.expect(try App.AgentsAppRuntime.answerLentApproval(&app, &app.main_agent, NoopBody.run));
+    try std.testing.expect(app.wait_card_enter_guard.armed);
 }
