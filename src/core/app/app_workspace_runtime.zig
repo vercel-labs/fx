@@ -27,13 +27,17 @@ pub const State = struct {
 };
 
 noinline fn replaceAccess(state: *State, alloc: std.mem.Allocator, value: Access, changed: bool) void {
+    const io = io_mod.getIo();
+    state.mutex.lockUncancelable(io);
+    var previous = state.access;
+    state.access = value;
     state.swap_gen +%= 1;
     const gen = state.swap_gen;
-    const had_old = state.access.entries.len > 0 or state.access.saved_sources.len > 0;
-    state.access.deinit(alloc);
-    if (had_old) debug_trace.eventf("workspace", "workspace.free", .{}, "v=1 gen={d} after_swap=false", .{gen});
-    state.access = value;
-    debug_trace.eventf("workspace", "workspace.swap", .{}, "v=1 gen={d} synced=false changed={}", .{ gen, changed });
+    state.mutex.unlock(io);
+    const had_old = previous.entries.len > 0 or previous.saved_sources.len > 0;
+    debug_trace.eventf("workspace", "workspace.swap", .{}, "v=1 gen={d} synced=true changed={}", .{ gen, changed });
+    previous.deinit(alloc);
+    if (had_old) debug_trace.eventf("workspace", "workspace.free", .{}, "v=1 gen={d} after_swap=true", .{gen});
 }
 
 pub fn Runtime(comptime App: type) type {
@@ -48,8 +52,12 @@ pub fn Runtime(comptime App: type) type {
 
         /// Returns a deep copy of the live scope. `alloc` owns the returned slices.
         pub fn scopeCopy(app: *App, alloc: std.mem.Allocator) std.mem.Allocator.Error!AccessScope {
-            const copy = try app.workspace.access.scope(app.workspace_root).clone(alloc);
-            debug_trace.eventf("workspace", "workspace.snapshot", .{}, "v=1 locked=false owned=false", .{});
+            const io = io_mod.getIo();
+            app.workspace.mutex.lockUncancelable(io);
+            const res = app.workspace.access.scope(app.workspace_root).clone(alloc);
+            app.workspace.mutex.unlock(io);
+            const copy = try res;
+            debug_trace.eventf("workspace", "workspace.snapshot", .{}, "v=1 locked=true owned=true", .{});
             return copy;
         }
 

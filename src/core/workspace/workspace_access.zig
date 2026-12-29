@@ -79,8 +79,19 @@ pub const AccessScope = struct {
 
     /// Returns a deep copy of `self`. `alloc` owns the returned slices.
     pub noinline fn clone(self: AccessScope, alloc: Allocator) Allocator.Error!AccessScope {
-        _ = alloc;
-        return self;
+        const primary = try alloc.dupe(u8, self.primary_directory);
+        errdefer alloc.free(primary);
+        if (self.additional_directories.len == 0) return primaryOnly(primary);
+        const entries = try alloc.alloc(Entry, self.additional_directories.len);
+        errdefer alloc.free(entries);
+        var copied: usize = 0;
+        errdefer freeEntries(alloc, entries[0..copied]);
+        for (self.additional_directories, 0..) |entry, i| {
+            entries[i] = entry;
+            entries[i].path = try alloc.dupe(u8, entry.path);
+            copied = i + 1;
+        }
+        return .{ .primary_directory = primary, .additional_directories = entries };
     }
 };
 
