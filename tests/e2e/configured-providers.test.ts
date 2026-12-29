@@ -3471,6 +3471,202 @@ describe("custom connection command auth", () => {
       }
     }, 40000);
   }
+
+  const OWN_CREDS = ["AI_GATEWAY_API_KEY", "VERCEL_OIDC_TOKEN", "GEMINI_API_KEY"] as const;
+  const OWN_SET = new Set<string>(OWN_CREDS);
+  const OWN_SENTINELS = [
+    "fxsentinel-gw-alpha01-unique-pad-0001",
+    "fxsentinel-oidc-beta2-unique-pad-0002",
+    "fxsentinel-gem-gamma3-unique-pad-0003",
+  ] as const;
+  const BRIDGE_VARS = ["FX_SOCKET", "FX_MCP_CALL_SOCKET", "FX_TOKEN", "FX_MCP_CALL_TOKEN"] as const;
+  const BRIDGE_SET = new Set<string>(BRIDGE_VARS);
+  const BRIDGE_VALS = [
+    "/tmp/fx-outer-bridge-sock", "/tmp/fx-outer-bridge-sock", "fxsentinel-bridge-tok", "fxsentinel-bridge-tok",
+  ] as const;
+  const NEAR_MISSES = [
+    "ai_gateway_api_key", "Ai_Gateway_Api_Key", "AI_GATEWAY_API_KEY_EXTRA", "MY_AI_GATEWAY_API_KEY",
+    "gemini_api_key", "GEMINI_API_KEY_EXTRA", "vercel_oidc_token", "VERCEL_OIDC_TOKEN_EXTRA",
+  ] as const;
+  const FUZZ_USERS = ["CMD_HELPER_TEST_FZ_U0", "CMD_HELPER_TEST_FZ_U1", "CMD_HELPER_TEST_FZ_U2"] as const;
+  const CLEARED_ENV: Record<string, undefined> = Object.fromEntries(
+    [...OWN_CREDS, ...BRIDGE_VARS, ...NEAR_MISSES, ...FUZZ_USERS, "CMD_HELPER_TEST_KEEP", "CMD_HELPER_TEST_KEEP_EMPTY"]
+      .map((k) => [k, undefined]),
+  );
+  const STDERR_SENTINEL = "fxsentinel-e2e-stderr";
+  const UNSET = "__UNSET__";
+
+  const modelsFixture = () =>
+    fixture(undefined, { "/v1/models": () => Response.json({ object: "list", data: [{ id: "served-cmd-env-1" }] }) });
+
+  const envProbeHelperBody = () => [
+    'probe_file="$1"; seen_file="$2"; trace_file="$3"; nonce="$4"; mode="$5"; keys_file="$6"',
+    "seen=$(grep -c 'event=env_prepared' \"$trace_file\" 2>/dev/null || true)",
+    'printf \'%s\' "${seen:-0}" > "$seen_file"',
+    'printf \'__NONCE__=%s\\n\' "$nonce" > "$probe_file"',
+    'while IFS= read -r k; do [ -n "$k" ] || continue; eval "val=\\${$k-__UNSET__}"',
+    '  printf \'%s=%s\\n\' "$k" "$val" >> "$probe_file"; done < "$keys_file"',
+    `if [ "$mode" = "fail" ]; then printf '${STDERR_SENTINEL}' >&2; exit 3; fi`,
+    'printf \'{"token":"tok-%s"}\\n\' "$nonce"',
+  ].join("\n");
+
+  const parseProbe = (text: string) => new Map(
+    text.split("\n").map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)] as const)
+      .filter(([k]) => k.length > 0),
+  );
+
+  type EnvCaseSpec = { nonce: string; cmd: "ask" | "models"; env: Record<string, string | undefined>; fail?: boolean };
+
+  async function runEnvProbeCase(f: ReturnType<typeof fixture>, helper: string, spec: EnvCaseSpec): Promise<string[]> {
+    const expects: Record<string, string> = Object.fromEntries(OWN_CREDS.map((k) => [k, UNSET]));
+    const sentinels: string[] = [];
+    let stripped = 0;
+    for (const [k, v] of Object.entries(spec.env)) {
+      if (OWN_SET.has(k) && v !== undefined) { stripped += 1; if (v.length > 0) sentinels.push(v); }
+      else if (BRIDGE_SET.has(k)) expects[k] = UNSET;
+      else if (!OWN_SET.has(k)) expects[k] = v ?? UNSET;
+    }
+    const [probeFile, seenFile, keysFile, traceLog] = ["probe", "seen", "keys", "trace.log"].map((s) =>
+      join(f.home, `${spec.nonce}-${s}`),
+    );
+    writeFileSync(keysFile!, `${[...Object.keys(expects), "PATH"].join("\n")}\n`);
+    const conn = connection(f);
+    const mode = spec.fail ? "fail" : "ok";
+    conn.auth = { type: "command", command: [helper, probeFile!, seenFile!, traceLog!, spec.nonce, mode, keysFile!] };
+    conn.fetch_models = spec.cmd === "models";
+    f.save();
+
+    const env = {
+      ...f.env, ...CLEARED_ENV, FX_DISABLE_KEYCHAIN: "1",
+      FX_TRACE_LOG: traceLog, FX_TRACE_SCOPES: "command_helper,command_auth", ...spec.env,
+    };
+    const reqBefore = f.requests.length;
+    const args = spec.cmd === "ask" ? ["ask", "--json", "--no-save", "hello"] : ["models", "--json"];
+    const res = await runFx(args, { cwd: f.workspace, env, timeoutMs: 20_000 });
+    const probeText = existsSync(probeFile!) ? readFileSync(probeFile!, "utf8") : "";
+    const probe = parseProbe(probeText);
+    const seen = existsSync(seenFile!) ? Number.parseInt(readFileSync(seenFile!, "utf8").trim(), 10) : -1;
+    const trace = existsSync(traceLog!) ? readFileSync(traceLog!, "utf8") : "";
+    const output = res.stdout + res.stderr;
+    const newReqs = f.requests.slice(reqBefore);
+    const errs: string[] = [];
+
+    if (spec.fail) {
+      if (res.code === 0) errs.push("expected non-zero exit code");
+      if (newReqs.length !== 0) errs.push(`expected 0 new requests, got ${newReqs.length}`);
+      if (output.includes(STDERR_SENTINEL)) errs.push("stderr sentinel leaked to output");
+      if (trace.includes(STDERR_SENTINEL)) errs.push("stderr sentinel leaked to trace");
+    } else {
+      if (res.code !== 0) errs.push(`exit=${res.code} stdout=${res.stdout.trim()} stderr=${res.stderr.trim()}`);
+      const wantPath = spec.cmd === "ask" ? "/v1/chat/completions" : "/v1/models";
+      if (newReqs.length !== 1) errs.push(`expected 1 new request, got ${newReqs.length}`);
+      else if (newReqs[0]!.path !== wantPath) errs.push(`req path=${newReqs[0]!.path} want=${wantPath}`);
+      else if (newReqs[0]!.authorization !== `Bearer tok-${spec.nonce}`) errs.push(`auth=${newReqs[0]!.authorization}`);
+      if (spec.cmd === "models") {
+        if (res.stderr.includes("could not get the model list")) errs.push("models fallback stderr shown");
+        try {
+          const ids: string[] = JSON.parse(res.stdout).ids;
+          if (!Array.isArray(ids) || !ids.includes("served-cmd-env-1")) errs.push("missing served-cmd-env-1 in ids");
+        } catch { errs.push(`invalid models JSON: ${res.stdout.trim()}`); }
+      }
+    }
+    if (probe.get("__NONCE__") !== spec.nonce) errs.push(`nonce=${probe.get("__NONCE__")} want=${spec.nonce}`);
+    if (seen !== 1) errs.push(`pre-spawn seen=${seen} want=1`);
+    for (const [k, want] of Object.entries(expects)) {
+      const got = probe.get(k) ?? "<MISSING>";
+      if (got !== want) errs.push(`env ${k} got=${JSON.stringify(got)} want=${JSON.stringify(want)}`);
+    }
+    const gotPath = probe.get("PATH") ?? "";
+    if (gotPath === UNSET || gotPath.length === 0) errs.push(`env PATH missing (got=${JSON.stringify(gotPath)})`);
+    for (const s of sentinels) {
+      if (output.includes(s) || trace.includes(s)) errs.push(`sentinel ${s} leaked`);
+    }
+    const prepCount = trace.split("event=env_prepared").length - 1;
+    if (prepCount !== 1) errs.push(`env_prepared count=${prepCount} want=1`);
+    const wantPrep = `event=env_prepared v=1 source=cloned outcome=ok stripped=${stripped}\n`;
+    const prepIdx = trace.indexOf(wantPrep);
+    const compIdx = trace.indexOf("event=run_completed v=1 outcome=ok\n");
+    if (prepIdx === -1) errs.push(`trace missing ${JSON.stringify(wantPrep)}`);
+    if (spec.fail) {
+      if (compIdx !== -1) errs.push("unexpected run_completed on exit failure");
+      const exitIdx = trace.indexOf(`helper exited status=3 stderr_bytes=${STDERR_SENTINEL.length}\n`);
+      const rfIdx = trace.indexOf("run failed kind=exited\n");
+      if (exitIdx === -1 || rfIdx === -1) errs.push("missing exit/run_failed trace lines");
+      else if (prepIdx !== -1 && !(prepIdx < exitIdx && exitIdx < rfIdx)) errs.push("bad failure trace order");
+    } else {
+      const delivIdx = trace.indexOf("event=token_delivered");
+      if (compIdx === -1 || delivIdx === -1) errs.push("missing run_completed/token_delivered trace line");
+      else if (prepIdx !== -1 && !(prepIdx < compIdx && compIdx < delivIdx)) errs.push("bad trace order");
+    }
+    if (errs.length > 0) errs.push(`trace:\n${trace.trim() || "<empty>"}\nprobe:\n${probeText.trim() || "<empty>"}`);
+    return errs;
+  }
+
+  test("16. command helper strips built-in credentials and preserves user environment", async () => {
+    const f = modelsFixture();
+    try {
+      const helper = installCommandHelper(f.home, "env-probe.sh", envProbeHelperBody());
+      const allCreds = Object.fromEntries(OWN_CREDS.map((k, i) => [k, OWN_SENTINELS[i]]));
+      const allEnv = {
+        ...allCreds, ...Object.fromEntries(BRIDGE_VARS.map((k, i) => [k, BRIDGE_VALS[i]])),
+        ...Object.fromEntries(NEAR_MISSES.map((k) => [k, "near-keep"])),
+        CMD_HELPER_TEST_KEEP: "keep-val", CMD_HELPER_TEST_KEEP_EMPTY: "",
+      };
+      const emptyCreds = Object.fromEntries(OWN_CREDS.map((k) => [k, ""]));
+      const cases: EnvCaseSpec[] = [
+        { nonce: "all3", cmd: "ask", env: allEnv },
+        { nonce: "empty3", cmd: "ask", env: { ...emptyCreds, CMD_HELPER_TEST_KEEP_EMPTY: "" } },
+        { nonce: "none-models", cmd: "models", env: { CMD_HELPER_TEST_KEEP: "keep-val" } },
+        { nonce: "all3-models", cmd: "models", env: { ...allCreds, CMD_HELPER_TEST_KEEP: "keep-val" } },
+        { nonce: "fail-stderr", cmd: "ask", env: allCreds, fail: true },
+      ];
+      const failures: string[] = [];
+      for (const c of cases) {
+        const errs = await runEnvProbeCase(f, helper, c);
+        if (errs.length > 0) failures.push(`[case=${c.nonce}]\n${errs.join("\n")}`);
+      }
+      if (failures.length > 0) throw new Error(failures.join("\n\n"));
+    } finally { f.close(); }
+  }, 30_000);
+
+  test("17. command helper fuzz strips built-in credentials across random environments", async () => {
+    const SEED = 0x20261229;
+    let a = SEED >>> 0;
+    const rng = () => {
+      a = (a + 0x6d2b_79f5) >>> 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+    };
+    const f = modelsFixture();
+    try {
+      const helper = installCommandHelper(f.home, "env-fuzz.sh", envProbeHelperBody());
+      const failures: string[] = [];
+      for (let i = 0; i < 12; i += 1) {
+        const env: Record<string, string | undefined> = {};
+        for (let j = 0; j < OWN_CREDS.length; j += 1) {
+          if (i === 0 || (i > 2 && rng() >= 0.5)) continue;
+          const empty = i === 1 ? false : i === 2 ? true : rng() < 0.25;
+          env[OWN_CREDS[j]!] = empty ? "" : OWN_SENTINELS[j]!;
+        }
+        for (const b of [0, 2]) {
+          if (rng() < 0.5) { env[BRIDGE_VARS[b]!] = BRIDGE_VALS[b]; env[BRIDGE_VARS[b + 1]!] = BRIDGE_VALS[b + 1]; }
+        }
+        for (const k of NEAR_MISSES) if (rng() < 0.35) env[k] = "near-ok";
+        const nUsers = 1 + Math.floor(rng() * FUZZ_USERS.length);
+        for (let u = 0; u < FUZZ_USERS.length; u += 1) {
+          env[FUZZ_USERS[u]!] = u < nUsers ? `val-${Math.floor(rng() * 0xffff).toString(16)}` : undefined;
+        }
+        const cmd = i === 0 ? "ask" : rng() < 0.5 ? "ask" : "models";
+        const errs = await runEnvProbeCase(f, helper, { nonce: `fz${i}`, cmd, env });
+        if (errs.length > 0) {
+          failures.push(`[seed=0x${SEED.toString(16)} trial=${i} cmd=${cmd}]\n${errs.join("\n")}`);
+          if (failures.length >= 2) break;
+        }
+      }
+      if (failures.length > 0) throw new Error(failures.join("\n\n"));
+    } finally { f.close(); }
+  }, 60_000);
 });
 
 type HelperPids = { helperFile: string; childFile: string; helper: number | null; child: number | null };

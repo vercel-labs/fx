@@ -1,9 +1,12 @@
 //! Runs a custom connection's sign-in helper and decodes the token it prints.
 //! The helper runs without a shell, under a deadline, with capped output and
-//! a cancel flag. Its output holds a secret, so every copy is zeroed once it
-//! is no longer needed.
+//! a cancel flag. Its environment is cloned through `secret.Wiping` with fx's
+//! built-in credential variables stripped unconditionally (failing closed with
+//! `.spawn_failed` on non-OOM read errors), and every copy of its output is
+//! zeroed once it is no longer needed.
 
 const std = @import("std");
+const child_env = @import("../child_env/child_env.zig");
 const configured_provider = @import("../config/configured_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
@@ -153,9 +156,15 @@ pub const Result = union(enum) {
     }
 };
 
+const ReadEnvFn = fn (std.mem.Allocator) io_mod.CloneEnvironMapError!std.process.Environ.Map;
+const RunChildFn = @FieldType(bounded_process.Options, "run_child");
+
 /// Runs `argv` without a shell and returns the decoded token, or why none came.
-/// The caller owns the result and calls `deinit`. A null `cwd` inherits fx's
-/// directory, and a null `cancel_flag` means the run cannot be cancelled.
+/// The helper's environment is cloned through `secret.Wiping`, fx's built-in
+/// credential variables (`child_env.own_credential_names`) are stripped
+/// unconditionally, and a non-OOM environment read error fails closed with
+/// `.spawn_failed`. The caller owns the result and calls `deinit`. A null `cwd`
+/// inherits fx's directory, and a null `cancel_flag` cannot be cancelled.
 pub fn run(
     alloc: std.mem.Allocator,
     argv: []const []const u8,
@@ -163,21 +172,53 @@ pub fn run(
     cancel_flag: ?*const std.atomic.Value(bool),
     timeout_ms: u32,
 ) std.mem.Allocator.Error!Result {
-    // The read buffers hold the helper's output as they grow, and on a time
-    // limit or an output cap they are freed unread, so every block they give
-    // back is wiped. They come straight from `alloc`, so `finishRun` frees
-    // the output through it.
+    return runWith(alloc, argv, cwd, cancel_flag, timeout_ms, io_mod.cloneEnvironMap, null);
+}
+
+fn runWith(
+    alloc: std.mem.Allocator,
+    argv: []const []const u8,
+    cwd: ?[]const u8,
+    cancel_flag: ?*const std.atomic.Value(bool),
+    timeout_ms: u32,
+    comptime read_env: ReadEnvFn,
+    comptime run_child: ?RunChildFn,
+) std.mem.Allocator.Error!Result {
+    // Both the cloned environment and the output read buffers may hold secrets,
+    // and `environment` stores `wiping`'s pointer, so `wiping` must outlive it.
+    // Read buffers come straight from `alloc`, so `finishRun` frees them there.
     var wiping: secret.Wiping = .init(alloc);
+    var environment = read_env(wiping.allocator()) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |read_err| {
+            debug_trace.logf(
+                "command_helper",
+                "event=env_prepared v=1 source=cloned outcome=failed stripped=0 err={t}",
+                .{read_err},
+            );
+            return failedWith(
+                alloc,
+                .spawn_failed,
+                "the helper environment could not be read: {s}",
+                .{@errorName(read_err)},
+            );
+        },
+    };
+    defer environment.deinit();
+    const stripped = child_env.removeOwnCredentials(&environment);
     // v=1 trace contract for helper env preparation (OOM returns directly without it).
-    debug_trace.logf("command_helper", "event=env_prepared v=1 source=inherited outcome=ok stripped=0", .{});
-    const outcome = bounded_process.run(wiping.allocator(), io_mod.getIo(), .{
+    debug_trace.logf("command_helper", "event=env_prepared v=1 source=cloned outcome=ok stripped={d}", .{stripped});
+    var options: bounded_process.Options = .{
         .argv = argv,
         .cwd = cwd,
+        .environ_map = &environment,
         .stdout_limit = max_output_bytes,
         .stderr_limit = max_stderr_bytes,
         .timeout_ms = timeout_ms,
         .cancel = cancel_flag,
-    });
+    };
+    if (comptime run_child) |override| options.run_child = override;
+    const outcome = bounded_process.run(wiping.allocator(), io_mod.getIo(), options);
     return switch (outcome) {
         .finished => |result| finishRun(alloc, timeout_ms, result),
         .cancelled => failedWith(alloc, .cancelled, "the helper was cancelled", .{}),
@@ -645,4 +686,577 @@ fn fuzzDecode(_: void, smith: *std.testing.Smith) anyerror!void {
     };
     defer output.deinit(alloc);
     try expectWithinLimits(output);
+}
+
+const EnvEntry = struct { [:0]const u8, ?[:0]const u8 };
+const TraceMode = enum { ok, exited, env_failed };
+const test_sentinel_len = 37;
+const test_unset_mark = "__UNSET__";
+const test_stderr_sentinel = "fxsentinel-stderr-secret";
+const test_sentinel_gem_dup: [:0]const u8 = "fxsentinel-gem-gamma4-unique-pad-0004";
+const test_own_creds = [_][:0]const u8{ "AI_GATEWAY_API_KEY", "VERCEL_OIDC_TOKEN", "GEMINI_API_KEY" };
+const test_own_sentinels = [_][:0]const u8{
+    "fxsentinel-gw-alpha01-unique-pad-0001",
+    "fxsentinel-oidc-beta2-unique-pad-0002",
+    "fxsentinel-gem-gamma3-unique-pad-0003",
+};
+const test_bridge_entries = [_]EnvEntry{
+    .{ "FX_SOCKET", "/tmp/fx-outer-bridge-sock" },
+    .{ "FX_MCP_CALL_SOCKET", "/tmp/fx-outer-bridge-sock" },
+    .{ "FX_TOKEN", "fxsentinel-bridge-tok" },
+    .{ "FX_MCP_CALL_TOKEN", "fxsentinel-bridge-tok" },
+};
+const test_near_misses = [_][:0]const u8{
+    "ai_gateway_api_key", "Ai_Gateway_Api_Key",   "AI_GATEWAY_API_KEY_EXTRA", "MY_AI_GATEWAY_API_KEY",
+    "gemini_api_key",     "GEMINI_API_KEY_EXTRA", "vercel_oidc_token",        "VERCEL_OIDC_TOKEN_EXTRA",
+};
+
+comptime {
+    std.debug.assert(test_stderr_sentinel.len == 24 and child_env.own_credential_names.len == 3);
+    for (child_env.own_credential_names, test_own_creds) |a, b| std.debug.assert(std.mem.eql(u8, a, b));
+    for (test_own_sentinels ++ .{test_sentinel_gem_dup}) |s| std.debug.assert(s.len == test_sentinel_len);
+    for (test_own_creds ++ test_near_misses) |k| std.debug.assert(k.len != test_sentinel_len);
+    for (test_bridge_entries) |e| std.debug.assert(e[0].len != test_sentinel_len and e[1].?.len != test_sentinel_len);
+    for ([_][]const u8{ "CMD_HELPER_TEST_KEEP", "CMD_HELPER_TEST_KEEP_EMPTY", "keep-val", "near-keep" }) |s| {
+        std.debug.assert(s.len != test_sentinel_len);
+    }
+}
+
+const env_probe_script =
+    \\#!/bin/sh
+    \\d="$1"; tf="$2"; n="$3"; m="$4"; shift 4
+    \\s=$(grep -c 'event=env_prepared' "$tf" 2>/dev/null || true)
+    \\printf '%s' "${s:-0}" > "$d/seen"; : > "$d/probe"
+    \\for k in "$@"; do eval "v=\${$k-__UNSET__}"; printf '%s=%s\n' "$k" "$v" >> "$d/probe"; done
+    \\if [ "$m" = "fail" ]; then printf 'fxsentinel-stderr-secret' >&2; exit 3; fi
+    \\printf '{"token":"tok-%s"}\n' "$n"
+    \\
+;
+
+const ZeroCheckAllocator = struct {
+    watch_len: usize,
+    non_zero_frees: usize = 0,
+    seen_len_zeroed: usize = 0,
+    const vtable: std.mem.Allocator.VTable = .{
+        .alloc = allocFn,
+        .resize = std.mem.Allocator.noResize,
+        .remap = std.mem.Allocator.noRemap,
+        .free = freeFn,
+    };
+    fn allocator(self: *ZeroCheckAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+    fn allocFn(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        return std.testing.allocator.rawAlloc(len, alignment, ret_addr);
+    }
+    fn freeFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *ZeroCheckAllocator = @ptrCast(@alignCast(ctx));
+        if (std.mem.findNone(u8, buf, &.{0}) != null) {
+            self.non_zero_frees += 1;
+        } else if (buf.len == self.watch_len) self.seen_len_zeroed += 1;
+        std.testing.allocator.rawFree(buf, alignment, ret_addr);
+    }
+};
+
+/// Updates both libc `environ` and `io_mod`'s map, restoring prior libc values on `restore`.
+/// On Linux, `Threaded.processSpawn` reads startup `init.environ`, so direct leaked-credential
+/// coverage for `environ_map = null` there comes from the E2E suite.
+const EnvHarness = struct {
+    const c = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const Detach = struct {
+        var detached: bool = false;
+    };
+    const Saved = struct { name: [:0]u8, prev: ?[:0]u8 };
+    alloc: std.mem.Allocator,
+    view: std.process.Environ.Map,
+    saved: std.ArrayList(Saved) = .empty,
+
+    fn init(alloc: std.mem.Allocator) !EnvHarness {
+        if (!Detach.detached) detach: {
+            for (0..32) |i| {
+                var buf: [32]u8 = undefined;
+                const s = std.mem.print(&buf, "CMD_HELPER_TEST_DETACH_{d}", .{i}) catch unreachable;
+                buf[s.len] = 0;
+                const name: [:0]const u8 = buf[0..s.len :0];
+                if (std.c.getenv(name.ptr) != null) continue;
+                if (c.setenv(name.ptr, "1", 1) != 0) return error.SetenvFailed;
+                _ = c.unsetenv(name.ptr);
+                Detach.detached = true;
+                break :detach;
+            }
+            @panic("all detach env slots set");
+        }
+        var view = std.process.Environ.Map.init(alloc);
+        errdefer view.deinit();
+        try view.put("PATH", if (std.c.getenv("PATH")) |p| std.mem.sliceTo(p, 0) else "/usr/bin:/bin");
+        return .{ .alloc = alloc, .view = view };
+    }
+
+    fn set(self: *EnvHarness, name: [:0]const u8, value: ?[:0]const u8) !void {
+        const seen = for (self.saved.items) |it| {
+            if (std.mem.eql(u8, it.name, name)) break true;
+        } else false;
+        if (!seen) {
+            const nc = try self.alloc.dupeSentinel(u8, name, 0);
+            errdefer self.alloc.free(nc);
+            const prev = if (std.c.getenv(name.ptr)) |p|
+                try self.alloc.dupeSentinel(u8, std.mem.sliceTo(p, 0), 0)
+            else
+                null;
+            errdefer if (prev) |v| self.alloc.free(v);
+            try self.saved.append(self.alloc, .{ .name = nc, .prev = prev });
+        }
+        if (value) |v| {
+            try self.view.put(name, v);
+            if (c.setenv(name.ptr, v.ptr, 1) != 0) return error.SetenvFailed;
+        } else {
+            _ = self.view.swapRemove(name);
+            if (std.c.getenv(name.ptr) != null and c.unsetenv(name.ptr) != 0) return error.UnsetenvFailed;
+        }
+    }
+
+    fn restore(self: *EnvHarness) void {
+        io_mod.resetEnvironForTest();
+        while (self.saved.pop()) |it| {
+            if (it.prev) |v| {
+                _ = c.setenv(it.name.ptr, v.ptr, 1);
+                self.alloc.free(v);
+            } else _ = c.unsetenv(it.name.ptr);
+            self.alloc.free(it.name);
+        }
+        self.saved.deinit(self.alloc);
+        self.view.deinit();
+    }
+};
+
+fn isTestOwnCred(name: []const u8) bool {
+    for (child_env.own_credential_names) |n| if (std.mem.eql(u8, name, n)) return true;
+    return false;
+}
+
+fn findOrFail(haystack: []const u8, needle: []const u8) !usize {
+    return std.mem.find(u8, haystack, needle) orelse error.TestUnexpectedResult;
+}
+
+fn lookupProbe(probe: []const u8, key: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, probe, '\n');
+    while (lines.next()) |line| {
+        if (line.len > key.len and std.mem.startsWith(u8, line, key) and line[key.len] == '=') {
+            return line[key.len + 1 ..];
+        }
+    }
+    return null;
+}
+
+fn expectHelperTrace(slice: []const u8, sentinels: []const []const u8, stripped: usize, mode: TraceMode) !void {
+    errdefer std.debug.print("unexpected trace:\n{s}\n", .{slice});
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, slice, "event=env_prepared"));
+    for (sentinels) |s| if (s.len > 0) try std.testing.expect(std.mem.find(u8, slice, s) == null);
+    var pbuf: [128]u8 = undefined;
+    const want_prep = if (mode == .env_failed)
+        "event=env_prepared v=1 source=cloned outcome=failed stripped=0 err=EnvironmentUnavailable\n"
+    else
+        try std.mem.print(&pbuf, "event=env_prepared v=1 source=cloned outcome=ok stripped={d}\n", .{stripped});
+    const prep = try findOrFail(slice, want_prep);
+    const comp = std.mem.find(u8, slice, "event=run_completed v=1 outcome=ok\n");
+    if (mode == .ok) {
+        try std.testing.expect(prep < (comp orelse return error.TestUnexpectedResult));
+        return;
+    }
+    try std.testing.expect(comp == null);
+    const rf_tag = if (mode == .exited) "run failed kind=exited\n" else "run failed kind=spawn_failed\n";
+    const rf = try findOrFail(slice, rf_tag);
+    if (mode == .exited) {
+        const ex = try findOrFail(slice, "helper exited status=3 stderr_bytes=24\n");
+        try std.testing.expect(prep < ex and ex < rf);
+    } else try std.testing.expect(prep < rf);
+}
+
+const ProbeSpec = struct {
+    label: []const u8,
+    entries: []const EnvEntry = &.{},
+    bridge: bool = false,
+    near_misses: bool = false,
+    expect_fail: bool = false,
+};
+
+const ProbeFixture = struct {
+    alloc: std.mem.Allocator,
+    tmp: std.testing.TmpDir,
+    dir: []u8,
+    script: []u8,
+    trace: debug_trace.TestTraceFile,
+    offset: usize = 0,
+    prior_prepared: usize = 0,
+
+    fn init(a: std.mem.Allocator, log_name: []const u8) !ProbeFixture {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "probe.sh", .data = env_probe_script });
+        const dir = try io_mod.dirRealpathAlloc(a, tmp.dir, ".");
+        errdefer a.free(dir);
+        const script = try std.Io.Dir.path.join(a, &.{ dir, "probe.sh" });
+        errdefer a.free(script);
+        return .{
+            .alloc = a,
+            .tmp = tmp,
+            .dir = dir,
+            .script = script,
+            .trace = try debug_trace.TestTraceFile.start(a, log_name, "command_helper"),
+        };
+    }
+
+    fn deinit(self: *ProbeFixture) void {
+        self.trace.deinit(self.alloc);
+        self.alloc.free(self.script);
+        self.alloc.free(self.dir);
+        self.tmp.cleanup();
+    }
+
+    fn runCase(self: *ProbeFixture, spec: ProbeSpec) !void {
+        const a = self.alloc;
+        var harness = try EnvHarness.init(a);
+        defer harness.restore();
+        for (test_own_creds) |k| try harness.set(k, null);
+        for (test_bridge_entries) |e| try harness.set(e[0], if (spec.bridge) e[1] else null);
+        for (test_near_misses) |k| try harness.set(k, if (spec.near_misses) "near-keep" else null);
+        for ([_][:0]const u8{ "CMD_HELPER_TEST_KEEP", "CMD_HELPER_TEST_KEEP_EMPTY" }) |k| try harness.set(k, null);
+        var expects: std.ArrayList(EnvEntry) = .empty;
+        defer expects.deinit(a);
+        var sents: std.ArrayList([]const u8) = .empty;
+        defer sents.deinit(a);
+        var stripped: usize = 0;
+        var min_zeroed: usize = 0;
+        for (test_own_creds) |k| try expects.append(a, .{ k, null });
+        for (spec.entries) |e| {
+            try harness.set(e[0], e[1]);
+            if (isTestOwnCred(e[0])) {
+                if (e[1]) |v| {
+                    stripped += 1;
+                    if (v.len > 0) try sents.append(a, v);
+                    min_zeroed += @intFromBool(v.len == test_sentinel_len);
+                }
+            } else try expects.append(a, e);
+        }
+        if (spec.bridge) for (test_bridge_entries) |e| try expects.append(a, .{ e[0], null });
+        if (spec.near_misses) for (test_near_misses) |k| try expects.append(a, .{ k, "near-keep" });
+        io_mod.setEnvironMap(&harness.view);
+
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(a);
+        const m_arg: []const u8 = if (spec.expect_fail) "fail" else "ok";
+        try argv.appendSlice(a, &.{ "/bin/sh", self.script, self.dir, self.trace.path, spec.label, m_arg });
+        for (expects.items) |e| try argv.append(a, e[0]);
+        try argv.append(a, "PATH");
+        for ([_][]const u8{ "probe", "seen" }) |f| {
+            self.tmp.dir.deleteFile(std.testing.io, f) catch |err| if (err != error.FileNotFound) return err;
+        }
+        var zc: ZeroCheckAllocator = .{ .watch_len = test_sentinel_len };
+        const ra = if (spec.expect_fail) a else zc.allocator();
+        {
+            var res = try run(ra, argv.items, null, null, test_timeout_ms);
+            defer res.deinit(ra);
+            var tbuf: [64]u8 = undefined;
+            if (spec.expect_fail) {
+                try std.testing.expectEqualStrings("the helper exited with status 3", try expectFailure(&res, .exited));
+            } else switch (res) {
+                .ok => |out| {
+                    try std.testing.expectEqualStrings(try std.mem.print(&tbuf, "tok-{s}", .{spec.label}), out.token);
+                },
+                .failed => return error.TestUnexpectedResult,
+            }
+        }
+        const probe = try self.tmp.dir.readFileAlloc(std.testing.io, "probe", a, .limited(64 * 1024));
+        defer a.free(probe);
+        const seen_raw = try self.tmp.dir.readFileAlloc(std.testing.io, "seen", a, .limited(64));
+        defer a.free(seen_raw);
+        const full = try self.trace.read(a, 256 * 1024);
+        defer a.free(full);
+        const slice = full[self.offset..];
+        self.offset = full.len;
+        const want_seen = self.prior_prepared + 1;
+        self.prior_prepared += std.mem.count(u8, slice, "event=env_prepared");
+        errdefer std.debug.print("[{s}] probe:\n{s}trace:\n{s}\n", .{ spec.label, probe, slice });
+        if (spec.expect_fail) {
+            try std.testing.expect(std.mem.find(u8, slice, test_stderr_sentinel) == null);
+        } else try std.testing.expect(zc.non_zero_frees == 0 and zc.seen_len_zeroed >= min_zeroed);
+        try std.testing.expectEqual(want_seen, try std.fmt.parseInt(usize, std.mem.trim(u8, seen_raw, " \r\n"), 10));
+        for (expects.items) |e| {
+            try std.testing.expectEqualStrings(e[1] orelse test_unset_mark, lookupProbe(probe, e[0]).?);
+        }
+        try std.testing.expectEqualStrings(harness.view.get("PATH").?, lookupProbe(probe, "PATH").?);
+        try expectHelperTrace(slice, sents.items, stripped, if (spec.expect_fail) .exited else .ok);
+    }
+};
+
+const FakeEnvChild = struct {
+    var calls: usize = 0;
+    var fail_read: bool = false;
+    var env_ok: bool = false;
+    var expected: ?*const std.process.Environ.Map = null;
+
+    fn reset(fail: bool, exp: ?*const std.process.Environ.Map) void {
+        calls = 0;
+        fail_read = fail;
+        env_ok = false;
+        expected = exp;
+    }
+
+    fn readEnv(a: std.mem.Allocator) io_mod.CloneEnvironMapError!std.process.Environ.Map {
+        return if (fail_read) error.EnvironmentUnavailable else io_mod.cloneEnvironMap(a);
+    }
+
+    fn runChild(
+        a: std.mem.Allocator,
+        _: std.Io,
+        opts: *const bounded_process.Options,
+    ) std.process.RunError!std.process.RunResult {
+        calls += 1;
+        const env = opts.environ_map orelse return error.Unexpected;
+        const exp = expected orelse unreachable;
+        env_ok = env.count() == exp.count();
+        for (child_env.own_credential_names) |n| env_ok = env_ok and env.get(n) == null;
+        var it = exp.iterator();
+        while (it.next()) |e| {
+            env_ok = env_ok and if (env.get(e.key_ptr.*)) |g| std.mem.eql(u8, g, e.value_ptr.*) else false;
+        }
+        const stdout = try a.dupe(u8, "{\"token\":\"tok-fake\"}");
+        errdefer a.free(stdout);
+        return .{ .term = .{ .exited = 0 }, .stdout = stdout, .stderr = try a.dupe(u8, "") };
+    }
+};
+
+const FakeCase = struct {
+    fail: bool = false,
+    exp: *const std.process.Environ.Map,
+    stripped: usize = 0,
+    min_zeroed: usize = 0,
+    sents: []const []const u8 = &.{},
+};
+
+fn runFakeCase(a: std.mem.Allocator, trace: *const debug_trace.TestTraceFile, off: *usize, fc: FakeCase) !void {
+    FakeEnvChild.reset(fc.fail, fc.exp);
+    defer FakeEnvChild.reset(false, null);
+    var zc: ZeroCheckAllocator = .{ .watch_len = test_sentinel_len };
+    // failedWith allocates its plain error string via raw alloc (not Wiping).
+    const ra = if (fc.fail) a else zc.allocator();
+    {
+        var res = try runWith(ra, &.{"/bin/sh"}, null, null, 1_000, FakeEnvChild.readEnv, FakeEnvChild.runChild);
+        defer res.deinit(ra);
+        if (fc.fail) {
+            try std.testing.expectEqualStrings(
+                "the helper environment could not be read: EnvironmentUnavailable",
+                try expectFailure(&res, .spawn_failed),
+            );
+            try std.testing.expectEqual(@as(usize, 0), FakeEnvChild.calls);
+        } else {
+            switch (res) {
+                .ok => |out| try std.testing.expectEqualStrings("tok-fake", out.token),
+                .failed => return error.TestUnexpectedResult,
+            }
+            try std.testing.expect(FakeEnvChild.calls == 1 and FakeEnvChild.env_ok);
+        }
+    }
+    if (!fc.fail) try std.testing.expect(zc.non_zero_frees == 0 and zc.seen_len_zeroed >= fc.min_zeroed);
+    const full = try trace.read(a, 256 * 1024);
+    defer a.free(full);
+    const slice = full[off.*..];
+    off.* = full.len;
+    try expectHelperTrace(slice, fc.sents, fc.stripped, if (fc.fail) .env_failed else .ok);
+}
+
+fn putEnvBoth(a: *std.process.Environ.Map, b: *std.process.Environ.Map, k: []const u8, v: []const u8) !void {
+    try a.put(k, v);
+    try b.put(k, v);
+}
+
+test "command helper strips built-in credentials from child environment" {
+    var fx = try ProbeFixture.init(std.testing.allocator, "cmd-env.log");
+    defer fx.deinit();
+    const all3 = [_]EnvEntry{
+        .{ test_own_creds[0], test_own_sentinels[0] },
+        .{ test_own_creds[1], test_own_sentinels[1] },
+        .{ test_own_creds[2], test_own_sentinels[2] },
+    };
+    const empty3 = [_]EnvEntry{
+        .{ test_own_creds[0], "" },
+        .{ test_own_creds[1], "" },
+        .{ test_own_creds[2], "" },
+        .{ "CMD_HELPER_TEST_KEEP_EMPTY", "" },
+    };
+    const cases = [_]ProbeSpec{
+        .{
+            .label = "all3-and-bridge",
+            .entries = &(all3 ++ .{ .{ "CMD_HELPER_TEST_KEEP", "keep-val" }, .{ "CMD_HELPER_TEST_KEEP_EMPTY", "" } }),
+            .bridge = true,
+            .near_misses = true,
+        },
+        .{ .label = "only-gw", .entries = all3[0..1] },
+        .{ .label = "only-oidc", .entries = all3[1..2] },
+        .{ .label = "only-oidc-empty", .entries = empty3[1..2] },
+        .{ .label = "only-gemini", .entries = all3[2..3] },
+        .{ .label = "all3-empty", .entries = &empty3 },
+        .{ .label = "none-set", .entries = &.{.{ "CMD_HELPER_TEST_KEEP", "keep-val" }} },
+        .{ .label = "fail-stderr", .entries = &all3, .expect_fail = true },
+    };
+    for (cases) |spec| fx.runCase(spec) catch |err| {
+        std.debug.print("case {s} failed err={t}\n", .{ spec.label, err });
+        return err;
+    };
+}
+
+test "command helper real-spawn fuzz strips built-in credentials" {
+    const seed: u64 = 0x5eed_c0de_1a2b_3c4d;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+    const a = std.testing.allocator;
+    var fx = try ProbeFixture.init(a, "cmd-fuzz.log");
+    defer fx.deinit();
+    const users = [_][:0]const u8{ "CMD_HELPER_TEST_FUZZ_U0", "CMD_HELPER_TEST_FUZZ_U1", "CMD_HELPER_TEST_FUZZ_U2" };
+    for (0..8) |trial| {
+        var entries: std.ArrayList(EnvEntry) = .empty;
+        defer entries.deinit(a);
+        var owned: std.ArrayList([:0]u8) = .empty;
+        defer {
+            for (owned.items) |s| a.free(s);
+            owned.deinit(a);
+        }
+        for (test_own_creds, test_own_sentinels) |k, s| {
+            if (trial > 1 and !rng.boolean()) continue;
+            const empty = if (trial == 0) true else if (trial == 1) false else rng.boolean();
+            try entries.append(a, .{ k, if (empty) "" else s });
+        }
+        const n = 1 + rng.uintLessThan(usize, users.len);
+        for (users, 0..) |u, idx| {
+            if (idx >= n) {
+                try entries.append(a, .{ u, null });
+                continue;
+            }
+            var vb: [32]u8 = undefined;
+            const v = try a.dupeSentinel(u8, try std.mem.print(&vb, "val-{x}", .{rng.int(u32)}), 0);
+            try owned.append(a, v);
+            try entries.append(a, .{ u, v });
+        }
+        var lb: [32]u8 = undefined;
+        const spec: ProbeSpec = .{
+            .label = try std.mem.print(&lb, "fuzz-{d}", .{trial}),
+            .entries = entries.items,
+            .near_misses = rng.boolean(),
+        };
+        fx.runCase(spec) catch |err| {
+            std.debug.print("real-spawn fuzz seed=0x{x} trial={d} err={t}\n", .{ seed, trial, err });
+            return err;
+        };
+    }
+}
+
+test "command helper fails closed on non-OOM environment read error" {
+    const a = std.testing.allocator;
+    var trace = try debug_trace.TestTraceFile.start(a, "cmd-fail-closed.log", "command_helper");
+    defer trace.deinit(a);
+    var empty = std.process.Environ.Map.init(a);
+    defer empty.deinit();
+    var off: usize = 0;
+    try runFakeCase(a, &trace, &off, .{ .fail = true, .exp = &empty });
+}
+
+test "command helper strips duplicate built-in credential entries from raw environ" {
+    const a = std.testing.allocator;
+    const raw = [_:null]?[*:0]const u8{
+        child_env.gemini_api_key_name ++ "=" ++ test_own_sentinels[2],
+        child_env.gemini_api_key_name ++ "=" ++ test_sentinel_gem_dup,
+        "CMD_HELPER_TEST_KEEP=ok",
+    };
+    io_mod.setRawEnviron(&raw);
+    defer io_mod.resetEnvironForTest();
+    var trace = try debug_trace.TestTraceFile.start(a, "cmd-dup-raw.log", "command_helper");
+    defer trace.deinit(a);
+    var exp = std.process.Environ.Map.init(a);
+    defer exp.deinit();
+    try exp.put("CMD_HELPER_TEST_KEEP", "ok");
+    var off: usize = 0;
+    try runFakeCase(a, &trace, &off, .{
+        .exp = &exp,
+        .stripped = 1,
+        .min_zeroed = 2,
+        .sents = &.{ test_own_sentinels[2], test_sentinel_gem_dup },
+    });
+}
+
+test "command helper fuzz strips built-in credentials and traces outcomes" {
+    const seed: u64 = 0x5eed_c0de_9b8a_7c6d;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+    const a = std.testing.allocator;
+    const Map = std.process.Environ.Map;
+    const users = [_][]const u8{
+        "CMD_HELPER_TEST_RW_U0", "CMD_HELPER_TEST_RW_U1", "CMD_HELPER_TEST_RW_U2", "CMD_HELPER_TEST_RW_U3",
+    };
+    const sents = [_][]const u8{ test_own_sentinels[0], test_own_sentinels[1], test_own_sentinels[2] };
+    var trace = try debug_trace.TestTraceFile.start(a, "cmd-rw-fuzz.log", "command_helper");
+    defer trace.deinit(a);
+    var off: usize = 0;
+    for (0..128) |trial| {
+        var src = Map.init(a);
+        defer src.deinit();
+        var exp = Map.init(a);
+        defer exp.deinit();
+        var stripped: usize = 0;
+        var min_zeroed: usize = 0;
+        for (child_env.own_credential_names, test_own_sentinels) |k, s| if (rng.boolean()) {
+            stripped += 1;
+            const empty = rng.uintLessThan(u8, 4) == 0;
+            try src.put(k, if (empty) "" else s);
+            min_zeroed += @intFromBool(!empty);
+        };
+        for (test_bridge_entries) |e| if (rng.boolean()) try putEnvBoth(&src, &exp, e[0], e[1].?);
+        for (test_near_misses) |k| if (rng.uintLessThan(u8, 3) == 0) try putEnvBoth(&src, &exp, k, "near-keep");
+        for (users) |u| if (rng.boolean()) {
+            var vb: [32]u8 = undefined;
+            const v = if (rng.uintLessThan(u8, 4) == 0) "" else try std.mem.print(&vb, "rw-{x}", .{rng.int(u32)});
+            try putEnvBoth(&src, &exp, u, v);
+        };
+        io_mod.setEnvironMap(&src);
+        defer io_mod.resetEnvironForTest();
+        const fail_read = rng.uintLessThan(u8, 100) < 15;
+        errdefer std.debug.print("runWith fuzz seed=0x{x} trial={d} fail={}\n", .{ seed, trial, fail_read });
+        const fc: FakeCase = .{
+            .fail = fail_read,
+            .exp = &exp,
+            .stripped = stripped,
+            .min_zeroed = min_zeroed,
+            .sents = &sents,
+        };
+        try runFakeCase(a, &trace, &off, fc);
+    }
+}
+
+test "command helper OOM sweep leaves no unwiped frees" {
+    const a = std.testing.allocator;
+    var src = std.process.Environ.Map.init(a);
+    defer src.deinit();
+    var exp = std.process.Environ.Map.init(a);
+    defer exp.deinit();
+    for (test_own_creds, test_own_sentinels) |k, s| try src.put(k, s);
+    try putEnvBoth(&src, &exp, "CMD_HELPER_TEST_KEEP", "ok");
+    io_mod.setEnvironMap(&src);
+    defer io_mod.resetEnvironForTest();
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        FakeEnvChild.reset(false, &exp);
+        defer FakeEnvChild.reset(false, null);
+        var zc: ZeroCheckAllocator = .{ .watch_len = test_sentinel_len };
+        var failing: std.testing.FailingAllocator = .init(zc.allocator(), .{ .fail_index = fail_index });
+        const fa = failing.allocator();
+        if (runWith(fa, &.{"/bin/sh"}, null, null, 1_000, io_mod.cloneEnvironMap, FakeEnvChild.runChild)) |r| {
+            var res = r;
+            res.deinit(fa);
+            try std.testing.expect(zc.non_zero_frees == 0 and zc.seen_len_zeroed >= 3);
+            break;
+        } else |err| try std.testing.expect(err == error.OutOfMemory and zc.non_zero_frees == 0);
+    }
+    try std.testing.expect(fail_index > 0);
 }

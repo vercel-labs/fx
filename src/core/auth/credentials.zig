@@ -8,6 +8,7 @@ const google_oauth = @import("google_oauth.zig");
 const google_session = @import("google_session.zig");
 const grok_oauth = @import("grok_oauth.zig");
 const grok_session = @import("grok_session.zig");
+const child_env = @import("../child_env/child_env.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const host = @import("../hosts/host.zig");
@@ -704,8 +705,8 @@ pub fn loadSource(
 ) !?Credential {
     if (isGatewaySource(source) and gateway_endpoint.isSet()) return try loadGatewayEndpointCredential(alloc);
     return switch (source) {
-        .vercel_oidc_token => loadEnvCredential(alloc, "VERCEL_OIDC_TOKEN", source),
-        .ai_gateway_api_key => loadEnvCredential(alloc, "AI_GATEWAY_API_KEY", source),
+        .vercel_oidc_token => loadEnvCredential(alloc, child_env.vercel_oidc_token_name, source),
+        .ai_gateway_api_key => loadEnvCredential(alloc, child_env.ai_gateway_api_key_name, source),
         .fx_login => loadFxLoginCredential(alloc, transport),
         .stored_key => loadStoredKeyCredential(alloc, secret_store),
         .chatgpt_subscription => loadChatGptCredential(alloc, transport, .if_needed),
@@ -744,8 +745,8 @@ pub fn sourceExists(
 ) !bool {
     try requireSourceStorage(source);
     return switch (source) {
-        .vercel_oidc_token => nonEmptyEnvValue("VERCEL_OIDC_TOKEN") != null,
-        .ai_gateway_api_key => nonEmptyEnvValue("AI_GATEWAY_API_KEY") != null,
+        .vercel_oidc_token => nonEmptyEnvValue(child_env.vercel_oidc_token_name) != null,
+        .ai_gateway_api_key => nonEmptyEnvValue(child_env.ai_gateway_api_key_name) != null,
         .fx_login => blk: {
             const loaded = oauth_session.load(alloc) catch |err| switch (err) {
                 error.OutOfMemory => return err,
@@ -785,7 +786,7 @@ pub fn sourceExists(
             },
         },
         .gemini_api_key => blk: {
-            if (nonEmptyEnvValue("GEMINI_API_KEY") != null) break :blk true;
+            if (nonEmptyEnvValue(child_env.gemini_api_key_name) != null) break :blk true;
             break :blk switch (gemini_api_key.presence()) {
                 .present => true,
                 .missing => false,
@@ -815,11 +816,11 @@ pub fn sourcePresence(
     source: Source,
 ) host.SecretStorePresence {
     return switch (source) {
-        .vercel_oidc_token => if (nonEmptyEnvValue("VERCEL_OIDC_TOKEN") != null)
+        .vercel_oidc_token => if (nonEmptyEnvValue(child_env.vercel_oidc_token_name) != null)
             .present
         else
             .missing,
-        .ai_gateway_api_key => if (nonEmptyEnvValue("AI_GATEWAY_API_KEY") != null)
+        .ai_gateway_api_key => if (nonEmptyEnvValue(child_env.ai_gateway_api_key_name) != null)
             .present
         else
             .missing,
@@ -827,7 +828,7 @@ pub fn sourcePresence(
         .stored_key => secret_store.presence(),
         .chatgpt_subscription => chatgpt_session.presence(),
         .grok_subscription => grok_session.presence(),
-        .gemini_api_key => if (nonEmptyEnvValue("GEMINI_API_KEY") != null)
+        .gemini_api_key => if (nonEmptyEnvValue(child_env.gemini_api_key_name) != null)
             .present
         else
             gemini_api_key.presence(),
@@ -846,7 +847,7 @@ pub fn credentialPresence(alloc: std.mem.Allocator, secret_store: host.SecretSto
 }
 
 pub fn geminiApiKeyEnvPresent() bool {
-    return nonEmptyEnvValue("GEMINI_API_KEY") != null;
+    return nonEmptyEnvValue(child_env.gemini_api_key_name) != null;
 }
 
 /// Whether reading `provider`'s credential with `preferred` can find a saved
@@ -990,7 +991,7 @@ fn loadStoredKeyCredential(
 }
 
 fn loadGeminiApiKeyCredential(alloc: std.mem.Allocator) !?Credential {
-    if (try loadEnvCredential(alloc, "GEMINI_API_KEY", .gemini_api_key)) |env_credential| {
+    if (try loadEnvCredential(alloc, child_env.gemini_api_key_name, .gemini_api_key)) |env_credential| {
         return env_credential;
     }
     const value = (try gemini_api_key.load(alloc)) orelse return null;
@@ -1871,8 +1872,11 @@ fn credentialRefreshAfterMs(expires_at_ms: i64, refreshed_at_ms: ?i64) i64 {
 
 pub fn sourceLabel(source: Source) []const u8 {
     return switch (source) {
-        .vercel_oidc_token => "VERCEL_OIDC_TOKEN",
-        .ai_gateway_api_key => if (gateway_endpoint.isSet()) gateway_endpoint.source_label else "AI_GATEWAY_API_KEY",
+        .vercel_oidc_token => child_env.vercel_oidc_token_name,
+        .ai_gateway_api_key => if (gateway_endpoint.isSet())
+            gateway_endpoint.source_label
+        else
+            child_env.ai_gateway_api_key_name,
         .fx_login => "fx login",
         .stored_key => if (native_keychain.mayUseKeychain())
             "stored API key (" ++ keychain_backend_label ++ ")"
