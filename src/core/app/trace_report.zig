@@ -494,7 +494,7 @@
 //!   of the footer, the one the keys go to, when a frame changed it, as
 //!   `surface=<name> was=<name> cols=<n> rows=<n>`. A name is `composer`,
 //!   `full_transcript`, `file_approval`, `approval`, `question`,
-//!   `wait_card`, `compact_command`, or a picker, such as `models`, `slash`,
+//!   `compact_command`, or a picker, such as `models`, `slash`,
 //!   or `file`. `status` events record footer worker status transitions using
 //!   only enum tags and attempt counts (such as `waiting attempt=2 cause=offline`,
 //!   `retrying attempt=2`, `api_status`, or `cleared`). They never hold keys or text the person typed.

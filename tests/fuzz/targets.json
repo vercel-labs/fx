@@ -1931,6 +1931,12 @@
       "module": "fx",
       "test": "ignore_parse parses and matches without crashing or hanging on fuzzed bytes",
       "iterations": 200000
+    },
+    {
+      "name": "question_wait_sync",
+      "module": "fx",
+      "test": "question_wait_sync handles fuzzed wait statuses, names, and countdown ticks without crashing or leaking",
+      "iterations": 200000
     }
   ]
 }

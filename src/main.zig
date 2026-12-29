@@ -206,7 +206,8 @@ const web_fetch_runtime = @import("core/tooling/web_fetch_runtime.zig");
 const web_search_runtime = @import("core/tooling/web_search_runtime.zig");
 const worker_runtime = @import("core/agent/worker_runtime.zig");
 const continuation = @import("core/continuation/continuation.zig");
-const wait_card = @import("core/agent/wait_card.zig");
+const gesture_state = @import("core/input/gesture_state.zig");
+const question_prompt = @import("core/agent/question_prompt.zig");
 const input_completion_runtime = @import("core/app/input_completion_runtime.zig");
 const gateway_client = @import("gateway/client.zig");
 const http_pool = @import("core/shared/http_pool.zig");
@@ -835,12 +836,9 @@ const App = struct {
     /// The subagent whose approval main's prompt holds, while main is on
     /// screen. Owned by `app_agents_runtime.zig`.
     approval_lender: ?*app_agents_runtime.ChildAgent = null,
-    /// The subagent whose wait only the person can continue, while a view
-    /// shows it as a card. Owned by `app_agents_runtime.zig`.
-    wait_card_lender: ?*app_agents_runtime.ChildAgent = null,
     /// The Enter that answers a card is followed by one more, which must not
     /// submit the draft the card hid. Owned by `app_input_runtime.zig`.
-    wait_card_enter_guard: wait_card.EnterGuard = .{},
+    wait_card_enter_guard: gesture_state.EnterGuard = .{},
     /// The agent the open model picker changes, while a view opened it for a
     /// subagent's wait. Owned by `app_agents_runtime.zig`.
     model_choice_target: ?*agents.Agent = null,
@@ -5459,7 +5457,6 @@ const App = struct {
         AgentsAppRuntime.settleLentQuestion(self);
         AgentsAppRuntime.settleModelChoiceTarget(self);
         AgentsAppRuntime.settleSignInTarget(self);
-        AgentsAppRuntime.settleLentWaitCard(self);
         AgentsAppRuntime.lendPrompt(self);
         AgentsAppRuntime.announceUnansweredApprovals(self);
         AgentsAppRuntime.reportSubagentStatus(self);
@@ -5490,10 +5487,9 @@ const App = struct {
         return AgentsAppRuntime.agentRequestWaitsForUser(self, agent);
     }
 
-    /// Runs the choice the person pressed on the card, in the context of the
-    /// subagent that waits. False when no card shows.
-    pub fn answerWaitCard(self: *App, choice: wait_card.Choice) !bool {
-        return AgentsAppRuntime.answerWaitCard(self, choice);
+    /// Runs `choice` on the lent `need_user` wait shown in `question_prompt`.
+    pub fn answerLentWait(self: *App, choice: question_prompt.WaitChoice) !bool {
+        return AgentsAppRuntime.answerLentWait(self, choice);
     }
 
     /// Opens the model picker for `agent`, so a subagent's wait changes its
@@ -20660,7 +20656,10 @@ fn openTestAgentListOver(app: *App, prompt: TestPromptUnderList) !void {
     listed.name = try app.alloc.dupe(u8, "listed");
     switch (prompt) {
         .none => {},
-        .wait_card => app.main_agent.wait_card_prompt.active = true,
+        .wait_card => {
+            app.main_agent.question_prompt.active = true;
+            app.main_agent.question_prompt.wait = .{ .asked = 1, .kind = .rejected, .model_missing = false };
+        },
         .question => {
             const options = [_]types.QuestionOption{.{ .label = "Alpha", .description = null }};
             const entries = [_]types.QuestionBatchEntry{.{ .question = "Pick one?", .options = &options }};
@@ -20673,7 +20672,7 @@ fn openTestAgentListOver(app: *App, prompt: TestPromptUnderList) !void {
 fn expectTestPromptShowing(app: *App, prompt: TestPromptUnderList) !void {
     try std.testing.expect(switch (prompt) {
         .none => true,
-        .wait_card => app.main_agent.wait_card_prompt.isActive(),
+        .wait_card => app.main_agent.question_prompt.isWait(),
         .question => app.main_agent.question_prompt.isActive(),
     });
 }
@@ -26892,10 +26891,10 @@ test "wait card: a hidden subagent's wait is lent to the view that owns it, and 
     // Main's screen owns the subagent, so it shows the wait under its name,
     // and the card keeps the reason without the keys.
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == writer);
-    try std.testing.expect(app.main_agent.wait_card_prompt.isActive());
-    try std.testing.expectEqualStrings("writer", app.main_agent.wait_card_prompt.nameText());
-    try std.testing.expectEqualStrings("The provider rejected this request", app.main_agent.wait_card_prompt.reasonText());
+    try std.testing.expect(app.question_lender == writer);
+    try std.testing.expect(app.main_agent.question_prompt.isWait());
+    try std.testing.expectEqualStrings("writer", app.main_agent.question_prompt.asker);
+    try std.testing.expectEqualStrings("The provider rejected this request. What should fx do?", app.main_agent.question_prompt.entries.items[0].question);
     // The card takes the keys, so the subagent's own prompt stays empty.
     try std.testing.expect(!writer.agent.question_prompt.isActive());
 
@@ -26907,18 +26906,18 @@ test "wait card: a hidden subagent's wait is lent to the view that owns it, and 
     // An instance's view holds its own tree, so the switch gives the card
     // back and that view shows nothing of it. The footer names it there.
     try App.AgentsAppRuntime.show(&app, instance);
-    try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expect(!app.main_agent.question_prompt.isWait());
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!instance.agent.wait_card_prompt.isActive());
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expect(!instance.agent.question_prompt.isWait());
     try std.testing.expectEqualStrings("writer needs you", app.hiddenAgentWaitingNote(&buf));
     try std.testing.expectEqual(app_agents_runtime.Busiest.needs_you, App.AgentsAppRuntime.busiest(&app));
 
     // Back on main's screen the same wait is lent again.
     try App.AgentsAppRuntime.show(&app, null);
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == writer);
+    try std.testing.expect(app.question_lender == writer);
 }
 
 test "wait card: a newer wait, or a wait that ended, returns the copy" {
@@ -26938,28 +26937,28 @@ test "wait card: a newer wait, or a wait that ended, returns the copy" {
     };
     testLiveWait(&app, writer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == writer);
+    try std.testing.expect(app.question_lender == writer);
 
     // The subagent raises a newer wait before the view lets the old one go.
     // The copy no longer matches its stamp, so it goes back, and the next
     // lend shows the newer wait.
     testLiveWait(&app, writer, testWaitStatus(.content_filter, "Blocked by the content filter \u{b7} press Esc and rephrase"));
     try std.testing.expectEqual(@as(u64, 2), writer.wait_asked);
-    App.AgentsAppRuntime.settleLentWaitCard(&app);
-    try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    App.AgentsAppRuntime.settleLentQuestion(&app);
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expect(!app.main_agent.question_prompt.isWait());
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == writer);
-    try std.testing.expectEqual(@as(u64, 2), app.main_agent.wait_card_prompt.asked);
-    try std.testing.expectEqualStrings("Blocked by the content filter", app.main_agent.wait_card_prompt.reasonText());
+    try std.testing.expect(app.question_lender == writer);
+    try std.testing.expectEqual(@as(u64, 2), app.main_agent.question_prompt.wait.?.asked);
+    try std.testing.expectEqualStrings("Blocked by the content filter. What should fx do?", app.main_agent.question_prompt.entries.items[0].question);
 
     // The wait ends by itself: the row clears and the card follows it.
     _ = writer.screen.transcript.notebook.worker_status.clear();
-    App.AgentsAppRuntime.settleLentWaitCard(&app);
-    try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    App.AgentsAppRuntime.settleLentQuestion(&app);
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expect(!app.main_agent.question_prompt.isWait());
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == null);
+    try std.testing.expect(app.question_lender == null);
 }
 
 test "wait card: the view's own prompt and the alternate screen return the copy" {
@@ -26979,37 +26978,39 @@ test "wait card: the view's own prompt and the alternate screen return the copy"
     };
     testLiveWait(&app, writer, testWaitStatus(.sign_in, "Sign-in expired \u{b7} waiting 12s \u{b7} next try in 8s"));
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == writer);
+    try std.testing.expect(app.question_lender == writer);
 
-    // The view gets a question of its own: the card yields the footer first.
+    // The view gets a question of its own: return any lent prompt first (as
+    // `app_worker_runtime` does before calling `syncFrom`).
+    app.returnLentQuestion();
     const options = [_]types.QuestionOption{.{ .label = "Alpha", .description = null }};
     const entries = [_]types.QuestionBatchEntry{.{ .question = "Pick one?", .options = &options }};
     try app.main_agent.question_prompt.syncFrom(alloc, &entries);
-    App.AgentsAppRuntime.settleLentWaitCard(&app);
-    try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    App.AgentsAppRuntime.settleLentQuestion(&app);
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expect(!app.main_agent.question_prompt.isWait());
     try std.testing.expect(app.main_agent.question_prompt.isActive());
     // Nothing is lent over the view's own prompt.
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == null);
+    try std.testing.expect(app.question_lender == null);
     app.main_agent.question_prompt.discard(alloc, "test");
 
     // The alternate screen takes the terminal: the card goes back, and
     // nothing is lent until it closes.
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == writer);
+    try std.testing.expect(app.question_lender == writer);
     app.terminal.alternate_screen_owner = .full_transcript;
     defer app.terminal.alternate_screen_owner = .none;
-    App.AgentsAppRuntime.settleLentWaitCard(&app);
-    try std.testing.expect(app.wait_card_lender == null);
+    App.AgentsAppRuntime.settleLentQuestion(&app);
+    try std.testing.expect(app.question_lender == null);
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == null);
+    try std.testing.expect(app.question_lender == null);
 
     // When it closes, the same wait is lent again with its countdown.
     app.terminal.alternate_screen_owner = .none;
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == writer);
-    try std.testing.expectEqualStrings("waiting 12s \u{b7} next try in 8s", app.main_agent.wait_card_prompt.detailText());
+    try std.testing.expect(app.question_lender == writer);
+    try std.testing.expectEqualStrings("waiting 12s \u{b7} next try in 8s", app.main_agent.question_prompt.entries.items[0].options.items[0].description.?);
 }
 
 test "wait card: a row left by a finished turn never shows, and a live one does" {
@@ -27029,21 +27030,21 @@ test "wait card: a row left by a finished turn never shows, and a live one does"
     };
     testLiveWait(&app, writer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == writer);
+    try std.testing.expect(app.question_lender == writer);
 
     // The turn ends and leaves its row behind: the card goes with the turn,
     // so a cancelled request never keeps a card in the view.
     writer.agent.worker.worker_processing = false;
-    App.AgentsAppRuntime.settleLentWaitCard(&app);
-    try std.testing.expect(app.wait_card_lender == null);
+    App.AgentsAppRuntime.settleLentQuestion(&app);
+    try std.testing.expect(app.question_lender == null);
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expect(!app.main_agent.question_prompt.isWait());
 
     // A turn that waits again is live again, so the card returns.
     writer.agent.worker.worker_processing = true;
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == writer);
+    try std.testing.expect(app.question_lender == writer);
 }
 
 test "wait card: the view holds only what it was lent, and the footer asks for the rest" {
@@ -27069,14 +27070,14 @@ test "wait card: the view holds only what it was lent, and the footer asks for t
     // One item at a time: the older wait is shown, and the other is still
     // the footer's to name.
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == writer);
+    try std.testing.expect(app.question_lender == writer);
     try std.testing.expect(App.AgentsAppRuntime.viewShows(&app, writer));
     try std.testing.expect(!App.AgentsAppRuntime.viewShows(&app, reader));
     var buf: [128]u8 = undefined;
     try std.testing.expectEqualStrings("reader needs you", app.hiddenAgentWaitingNote(&buf));
 
     // A lent approval and a lent question are what the view holds too.
-    _ = App.AgentsAppRuntime.returnWaitCard(&app);
+    _ = App.AgentsAppRuntime.returnQuestion(&app);
     try std.testing.expect(!App.AgentsAppRuntime.viewShows(&app, writer));
     _ = try writer.agent.approval_prompt.syncRequest(alloc, .{ .id = 7, .label = "shell ls", .origin = .{ .subagent = "writer" } });
     App.AgentsAppRuntime.lendPrompt(&app);
@@ -27113,8 +27114,8 @@ test "wait card: deinit gives the card back before a child's screen is freed" {
     writer.name = try alloc.dupe(u8, "writer");
     testLiveWait(&app, writer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == writer);
-    try std.testing.expectEqualStrings("writer", app.main_agent.wait_card_prompt.nameText());
+    try std.testing.expect(app.question_lender == writer);
+    try std.testing.expectEqualStrings("writer", app.main_agent.question_prompt.asker);
 
     // The view's copy points at the child that is about to be freed, so the
     // deinit gives it back first.
@@ -27123,9 +27124,9 @@ test "wait card: deinit gives the card back before a child's screen is freed" {
         agent.question_prompt.deinit(alloc);
     }
     App.AgentsAppRuntime.deinitChildren(&app);
-    try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
-    try std.testing.expectEqualStrings("", app.main_agent.wait_card_prompt.nameText());
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expect(!app.main_agent.question_prompt.isWait());
+    try std.testing.expectEqualStrings("", app.main_agent.question_prompt.asker);
 }
 
 test "wait card: each choice reaches the subagent that waits" {
@@ -27145,13 +27146,13 @@ test "wait card: each choice reaches the subagent that waits" {
     };
     testLiveWait(&app, writer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == writer);
+    try std.testing.expect(app.question_lender == writer);
 
     // Retry asks that subagent's worker for another send, and no other.
-    try std.testing.expect(try App.AgentsAppRuntime.answerWaitCard(&app, .retry));
+    try std.testing.expect(try App.AgentsAppRuntime.answerLentWait(&app, .retry));
     try std.testing.expect(writer.agent.worker.recovery_continue_requested.load(.seq_cst));
     try std.testing.expect(!app.main_agent.worker.recovery_continue_requested.load(.seq_cst));
-    try std.testing.expect(app.wait_card_lender == null);
+    try std.testing.expect(app.question_lender == null);
     // The answer arms the Enter guard, so the draft the card hid is safe.
     try std.testing.expect(app.wait_card_enter_guard.armed);
 
@@ -27159,15 +27160,15 @@ test "wait card: each choice reaches the subagent that waits" {
     app.wait_card_enter_guard = .{};
     testLiveWait(&app, writer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == writer);
-    try std.testing.expect(try App.AgentsAppRuntime.answerWaitCard(&app, .cancel));
+    try std.testing.expect(app.question_lender == writer);
+    try std.testing.expect(try App.AgentsAppRuntime.answerLentWait(&app, .cancel));
     try std.testing.expect(writer.agent.worker.worker_cancel_requested.load(.seq_cst));
     try std.testing.expect(!app.main_agent.worker.worker_cancel_requested.load(.seq_cst));
 
     // Open puts that subagent's own screen on, as its row would.
     testLiveWait(&app, writer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(try App.AgentsAppRuntime.answerWaitCard(&app, .open_screen));
+    try std.testing.expect(try App.AgentsAppRuntime.answerLentWait(&app, .open_screen));
     try std.testing.expect(app.agent_on_screen == writer);
     try App.AgentsAppRuntime.show(&app, null);
 
@@ -27176,9 +27177,9 @@ test "wait card: each choice reaches the subagent that waits" {
     // is what S5 exercises.
     testLiveWait(&app, writer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(try App.AgentsAppRuntime.answerWaitCard(&app, .stop));
-    try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(try App.AgentsAppRuntime.answerLentWait(&app, .stop));
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expect(!app.main_agent.question_prompt.isWait());
 }
 
 test "wait card: a cancel of a subagent's failed request saves that its line asks nothing" {
@@ -27199,11 +27200,11 @@ test "wait card: a cancel of a subagent's failed request saves that its line ask
     writer.agent.worker.active_turn_id = 7;
     testLiveWait(&app, writer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == writer);
+    try std.testing.expect(app.question_lender == writer);
 
     // The card shows the subagent's failed request, so its turn's saved end
     // keeps the line its own screen's Esc would show, and a resume shows it.
-    try std.testing.expect(try App.AgentsAppRuntime.answerWaitCard(&app, .cancel));
+    try std.testing.expect(try App.AgentsAppRuntime.answerLentWait(&app, .cancel));
     try std.testing.expect(writer.agent.worker.worker_cancel_requested.load(.seq_cst));
     try std.testing.expectEqual(types.CancelQuestion.none, writer.agent.worker.cancelQuestion(7));
 }
@@ -27690,10 +27691,10 @@ test "wait card: a model change from the card targets the subagent and keeps the
     };
     testLiveWait(&app, writer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == writer);
+    try std.testing.expect(app.question_lender == writer);
 
     // The picker opens for that subagent, and the composer holds its command.
-    try std.testing.expect(try App.AgentsAppRuntime.answerWaitCard(&app, .change_model));
+    try std.testing.expect(try App.AgentsAppRuntime.answerLentWait(&app, .change_model));
     try std.testing.expect(app.model_choice_target == &writer.agent);
     try std.testing.expect(std.mem.startsWith(u8, app.input_runtime.edit_state.input.items, "/model "));
 
@@ -27727,17 +27728,17 @@ test "wait card: the picker opened for the subagent's wait keeps the card out of
     };
     testLiveWait(&app, payer, testWaitStatus(.quota, "Out of credits \u{b7} press Esc to end this turn"));
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == payer);
+    try std.testing.expect(app.question_lender == payer);
 
     // The picker opens for that subagent: it stands where the card would,
     // so the card yields the footer and is not lent over it.
     try app.openModelPickerFor(&payer.agent);
     try std.testing.expect(app.model_choice_target == &payer.agent);
-    App.AgentsAppRuntime.settleLentWaitCard(&app);
-    try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    App.AgentsAppRuntime.settleLentQuestion(&app);
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expect(!app.main_agent.question_prompt.isWait());
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == null);
+    try std.testing.expect(app.question_lender == null);
 }
 
 test "a card's model picker left without a choice gives the draft back and paints the footer with it" {
@@ -27819,7 +27820,7 @@ test "wait card: the card comes back with its choices once the picker closes wit
     testLiveWait(&app, payer, testWaitStatus(.quota, "Out of credits \u{b7} press Esc to end this turn"));
     try app.openModelPickerFor(&payer.agent);
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == null);
+    try std.testing.expect(app.question_lender == null);
 
     // The picker still holds the composer, so its target stays.
     App.AgentsAppRuntime.settleModelChoiceTarget(&app);
@@ -27831,9 +27832,9 @@ test "wait card: the card comes back with its choices once the picker closes wit
     App.AgentsAppRuntime.settleModelChoiceTarget(&app);
     try std.testing.expect(app.model_choice_target == null);
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == payer);
-    try std.testing.expect(app.main_agent.wait_card_prompt.isActive());
-    try std.testing.expectEqualStrings("payer", app.main_agent.wait_card_prompt.nameText());
+    try std.testing.expect(app.question_lender == payer);
+    try std.testing.expect(app.main_agent.question_prompt.isWait());
+    try std.testing.expectEqualStrings("payer", app.main_agent.question_prompt.asker);
 }
 
 test "wait card: Ctrl+C over the card's model picker gives back a draft that reads /model and the card returns" {
@@ -27862,7 +27863,7 @@ test "wait card: Ctrl+C over the card's model picker gives back a draft that rea
     try std.testing.expectEqualStrings("/model claude", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.model_choice_target == null);
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == payer);
+    try std.testing.expect(app.question_lender == payer);
 }
 
 test "Ctrl+X over main's card model picker gives the draft back before the agent list sets it aside" {
@@ -28940,7 +28941,10 @@ test "Ctrl+J, Ctrl+K, Ctrl+L, and a key paste on the sign-in picker over the age
             const listed = try addTestChildAgent(&app, "listed-id");
             listed.name = try alloc.dupe(u8, "listed");
             switch (prompt) {
-                .wait_card => app.main_agent.wait_card_prompt.active = true,
+                .wait_card => {
+                    app.main_agent.question_prompt.active = true;
+                    app.main_agent.question_prompt.wait = .{ .asked = 1, .kind = .rejected, .model_missing = false };
+                },
                 .question => {
                     const options = [_]types.QuestionOption{.{ .label = "Alpha", .description = null }};
                     const entries = [_]types.QuestionBatchEntry{.{ .question = "Pick one?", .options = &options }};
@@ -28983,7 +28987,7 @@ test "Ctrl+J, Ctrl+K, Ctrl+L, and a key paste on the sign-in picker over the age
             try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
             try std.testing.expect(app.instances.agents_menu.open);
             try std.testing.expect(switch (prompt) {
-                .wait_card => app.main_agent.wait_card_prompt.isActive(),
+                .wait_card => app.main_agent.question_prompt.isWait(),
                 .question => app.main_agent.question_prompt.isActive(),
                 .approval => app.main_agent.approval_prompt.isActive(),
             });
@@ -29015,7 +29019,10 @@ test "Esc on the sign-in picker over the agent list closes the picker, not the p
             const listed = try addTestChildAgent(&app, "listed-id");
             listed.name = try alloc.dupe(u8, "listed");
             switch (prompt) {
-                .wait_card => app.main_agent.wait_card_prompt.active = true,
+                .wait_card => {
+                    app.main_agent.question_prompt.active = true;
+                    app.main_agent.question_prompt.wait = .{ .asked = 1, .kind = .rejected, .model_missing = false };
+                },
                 .question => {
                     const options = [_]types.QuestionOption{.{ .label = "Alpha", .description = null }};
                     const entries = [_]types.QuestionBatchEntry{.{ .question = "Pick one?", .options = &options }};
@@ -29040,7 +29047,7 @@ test "Esc on the sign-in picker over the agent list closes the picker, not the p
             // ends with it, as on the picker alone.
             if (!turn_waits) {
                 try std.testing.expect(switch (prompt) {
-                    .wait_card => app.main_agent.wait_card_prompt.isActive(),
+                    .wait_card => app.main_agent.question_prompt.isWait(),
                     .question => app.main_agent.question_prompt.isActive(),
                     .approval => app.main_agent.approval_prompt.isActive(),
                 });
@@ -29878,7 +29885,7 @@ test "Ctrl+X over a wait card that covers a key field closes the field with its 
         // of the keys.
         testLiveWait(&app, payer, testWaitStatus(.quota, "Out of credits \u{b7} press Esc to end this turn"));
         App.AgentsAppRuntime.lendPrompt(&app);
-        try std.testing.expect(app.main_agent.wait_card_prompt.isActive());
+        try std.testing.expect(app.main_agent.question_prompt.isWait());
 
         try sendTerminalBytes(&app, "\x18");
 
@@ -29915,27 +29922,27 @@ test "a subagent's card covers a sign-in main opened, and stays back while the s
     app.auth.picker_active = true;
     testLiveWait(&app, payer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(app.main_agent.question_prompt.isWait());
 
     // The card's Sign in opens the sign-in for the subagent's wait: the card
     // goes back and is not lent again while that sign-in shows.
     App.AgentsAppRuntime.noteSignInTarget(&app, &payer.agent);
-    App.AgentsAppRuntime.settleLentWaitCard(&app);
+    App.AgentsAppRuntime.settleLentQuestion(&app);
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(!app.main_agent.question_prompt.isWait());
 
     // The sign-in closes: the view forgets the subagent, and the card is back.
     app.auth.picker_active = false;
     App.AgentsAppRuntime.settleSignInTarget(&app);
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(app.main_agent.question_prompt.isWait());
     try std.testing.expectEqual(@as(?*agents.Agent, null), app.sign_in_target);
 
     // A sign-in for main remembers no subagent, so the card stays over it.
     app.auth.picker_active = true;
     App.AgentsAppRuntime.noteSignInTarget(&app, &app.main_agent);
-    App.AgentsAppRuntime.settleLentWaitCard(&app);
-    try std.testing.expect(app.main_agent.wait_card_prompt.isActive());
+    App.AgentsAppRuntime.settleLentQuestion(&app);
+    try std.testing.expect(app.main_agent.question_prompt.isWait());
 }
 
 test "a card's Sign in that opens no sign-in leaves the card over main's picker, and main's sign-in that opens none keeps the subagent's" {
@@ -29959,15 +29966,15 @@ test "a card's Sign in that opens no sign-in leaves the card over main's picker,
     app.auth.picker_active = true;
     testLiveWait(&app, payer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(app.main_agent.question_prompt.isWait());
 
     // The login in use takes no sign-in, so the card's Sign in opens none.
     // The open picker is still main's, and the card comes back over it.
-    try std.testing.expect(try App.AgentsAppRuntime.answerWaitCard(&app, .sign_in));
+    try std.testing.expect(try App.AgentsAppRuntime.answerLentWait(&app, .sign_in));
     try std.testing.expectEqual(@as(?*agents.Agent, null), app.sign_in_target);
-    App.AgentsAppRuntime.settleLentWaitCard(&app);
+    App.AgentsAppRuntime.settleLentQuestion(&app);
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(app.main_agent.question_prompt.isWait());
 
     // The open sign-in is the subagent's, and main's own sign-in opens none:
     // the open one stays the subagent's, so no card covers it.
@@ -30036,17 +30043,17 @@ test "a card's Sign in while main's own sign-in is open makes that sign-in the s
             openTestSignIn(&app, open, &teams);
             testLiveWait(&app, payer, card);
             App.AgentsAppRuntime.lendPrompt(&app);
-            try std.testing.expect(app.main_agent.wait_card_prompt.isActive());
+            try std.testing.expect(app.main_agent.question_prompt.isWait());
 
             // The card's Sign in starts no second sign-in: the open one
             // serves the subagent's wait, so the card goes back and stays
             // back while that sign-in shows, and its choices act for the
             // subagent.
-            try std.testing.expect(try App.AgentsAppRuntime.answerWaitCard(&app, .sign_in));
+            try std.testing.expect(try App.AgentsAppRuntime.answerLentWait(&app, .sign_in));
             try std.testing.expectEqual(@as(?*agents.Agent, &payer.agent), app.sign_in_target);
-            App.AgentsAppRuntime.settleLentWaitCard(&app);
+            App.AgentsAppRuntime.settleLentQuestion(&app);
             App.AgentsAppRuntime.lendPrompt(&app);
-            try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+            try std.testing.expect(!app.main_agent.question_prompt.isWait());
             try std.testing.expect(testSignInStillOpen(&app, open));
             try std.testing.expectEqual(&payer.agent, app.signInAgentFor(&app.main_agent));
 
@@ -31858,7 +31865,7 @@ test "wait card: the Enter after Change model reaches the /model picker the card
     // every repeat of a held key, is dropped so it cannot pick an unseen row.
     try app.openModelPickerFor(&refuser.agent);
     try std.testing.expect(app.input_runtime.picker.activeModelCommand(&app.input_runtime.edit_state) != null);
-    const window = wait_card.EnterGuard.picker_window_ms;
+    const window = gesture_state.EnterGuard.picker_window_ms;
     app.wait_card_enter_guard.arm(10_000);
     try std.testing.expectEqual(true, App.InputAppRuntime.dropEnterAfterCardAnswerAt(&app, &app.main_agent, '\r', 10_100));
     try std.testing.expectEqual(true, App.InputAppRuntime.dropEnterAfterCardAnswerAt(&app, &app.main_agent, '\r', 10_100 + window));
@@ -31886,7 +31893,7 @@ test "wait card: the Enter after Change model reaches the /model picker the card
 test "wait card: the Enter after Sign in is dropped by the sign-in picker or the key field the card opened" {
     const alloc = std.testing.allocator;
     const Opened = enum { sign_in_picker, key_field };
-    const window = wait_card.EnterGuard.picker_window_ms;
+    const window = gesture_state.EnterGuard.picker_window_ms;
     for (std.enums.values(Opened)) |opened| {
         errdefer std.debug.print("opened={t}\n", .{opened});
         var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
@@ -32067,7 +32074,7 @@ test "wait card: the view holds the subagent's item while its picker is open" {
     testLiveWait(&app, payer, testWaitStatus(.quota, "Out of credits \u{b7} press Esc to end this turn"));
     try app.openModelPickerFor(&payer.agent);
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == null);
+    try std.testing.expect(app.question_lender == null);
 
     // The picker is the view's own: the footer does not ask the person to go
     // to it, and the row says waiting, exactly as the card would.
@@ -32076,31 +32083,459 @@ test "wait card: the view holds the subagent's item while its picker is open" {
     try std.testing.expectEqualStrings("", app.hiddenAgentWaitingNote(&buf));
 }
 
-test "wait card: the picker the subagent's own answer opened keeps the card back before it shows" {
+/// One pass of the loop for a view: the subagents' events, then what the view
+/// shows, in `loopCollectFacts`'s order.
+fn passTestView(app: *App) !void {
+    const runtime = App.AgentsAppRuntime;
+    try runtime.tickChildren(app, {}, App.tickAgentInContext);
+    runtime.settleLentQuestion(app);
+    runtime.settleModelChoiceTarget(app);
+    runtime.settleSignInTarget(app);
+    runtime.settleLentQuestion(app);
+    runtime.lendPrompt(app);
+}
+
+/// A subagent's turn that raises waits through its worker's own events. Its
+/// question runs as a task beside the test, as a turn's does, and `takeAnswer`
+/// awaits that task: from then on the worker holds the answer and has done
+/// nothing with it, so the test decides when the worker goes on.
+const TestAsker = struct {
+    child: *app_agents_runtime.ChildAgent,
+    asking: ?std.Io.Future(void) = null,
+    turn: u64 = 100,
+
+    const question = "Out of credits. What should fx do?";
+    const retry = "Try again";
+    const switch_model = "Switch to another model";
+    const cancel = "Cancel this turn";
+
+    fn waitFor(self: *TestAsker, status: types.RouteRecoveryStatus) !void {
+        const worker = &self.child.agent.worker;
+        if (!worker.isProcessing()) {
+            self.turn += 1;
+            try std.testing.expect(worker.beginDirectProcessing(self.turn));
+        }
+        try worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = &status });
+    }
+
+    fn waitForCredits(self: *TestAsker) !void {
+        try self.waitFor(testWaitStatus(.quota, "Out of credits \u{b7} press Esc to end this turn"));
+    }
+
+    fn ask(self: *TestAsker) !void {
+        try self.waitForCredits();
+        const worker = &self.child.agent.worker;
+        const io = io_mod.getIo();
+        var asked: std.Io.Event = .unset;
+        worker.test_entered_wait = &asked;
+        self.asking = try io.concurrent(run, .{worker});
+        asked.waitUncancelable(io);
+    }
+
+    fn run(worker: *worker_runtime.WorkerRuntime) void {
+        const alloc = std.heap.c_allocator;
+        const options = [_]types.QuestionOption{ .{ .label = retry, .description = null }, .{ .label = switch_model, .description = null }, .{ .label = cancel, .description = null } };
+        const answers = (worker.requestRouteRecoveryAnswerBlocking(alloc, &.{.{ .question = question, .options = &options }}) catch return) orelse return;
+        for (answers) |answer| alloc.free(answer);
+        alloc.free(answers);
+    }
+
+    fn takeAnswer(self: *TestAsker) void {
+        if (self.asking) |*task| task.await(io_mod.getIo());
+        self.asking = null;
+    }
+
+    fn push(self: *TestAsker, event: worker_runtime.WorkerEvent) !void {
+        try self.child.agent.worker.pushEvent(std.heap.c_allocator, event);
+    }
+
+    /// The person's stop of the turn, which also ends its question.
+    fn cancelTurn(self: *TestAsker) void {
+        self.child.agent.worker.requestCancel();
+        _ = self.child.agent.worker.cancelPendingQuestionBatch();
+        self.takeAnswer();
+    }
+
+    /// `cancelTurn`, and the turn's end with the events it leaves.
+    fn stop(self: *TestAsker, app: *App) !void {
+        self.cancelTurn();
+        try self.push(.clear_route_recovery_status);
+        try App.AgentsAppRuntime.tickChildren(app, {}, App.tickAgentInContext);
+        self.child.agent.worker.finishProcessing();
+    }
+};
+
+fn answerTestQuestion(app: *App, label: []const u8) !void {
+    const Questions = @import("core/app/input_question_runtime.zig").QuestionRuntime(App);
+    try std.testing.expect(try Questions.submitExternalAnswers(app, &app.main_agent, &.{label}));
+}
+
+/// Two subagents wait in main's view: `payer`, whose out-of-credits question
+/// the view shows, and `later`, whose refused request came after it.
+const AnsweredWaitFixture = struct {
+    app: App,
+    sink: std.Io.File,
+    payer: TestAsker,
+    later: TestAsker,
+
+    fn init(self: *AnsweredWaitFixture, alloc: Allocator) !void {
+        self.sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        self.app = closingAppForTest(alloc, self.sink);
+        self.payer = .{ .child = try addTestChildAgent(&self.app, "payer-id") };
+        self.later = .{ .child = try addTestChildAgent(&self.app, "later-id") };
+        self.payer.child.name = try alloc.dupe(u8, "payer");
+        self.later.child.name = try alloc.dupe(u8, "later");
+        try self.payer.ask();
+        try passTestView(&self.app);
+        try self.later.waitFor(testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
+        try passTestView(&self.app);
+        try std.testing.expect(self.app.question_lender == self.payer.child);
+    }
+
+    fn deinit(self: *AnsweredWaitFixture) void {
+        for (self.app.child_agents.items) |child| {
+            child.agent.worker.requestCancel();
+            _ = child.agent.worker.cancelPendingQuestionBatch();
+        }
+        self.payer.takeAnswer();
+        for (self.app.child_agents.items) |child| freeTestQueuedEvents(&child.agent);
+        for (self.app.child_agents.items) |child| child.agent.question_prompt.deinit(self.app.alloc);
+        self.app.main_agent.question_prompt.deinit(self.app.alloc);
+        deinitClosingApp(&self.app);
+        self.sink.close(io_mod.getIo());
+    }
+
+    fn expectNothingLent(self: *AnsweredWaitFixture) !void {
+        try std.testing.expect(self.app.question_lender == null);
+        try std.testing.expect(!self.app.main_agent.question_prompt.isWait());
+        var buf: [128]u8 = undefined;
+        try std.testing.expect(std.mem.find(u8, self.app.hiddenAgentWaitingNote(&buf), "payer") == null);
+    }
+
+    fn expectCard(self: *AnsweredWaitFixture, asker: *const TestAsker) !void {
+        try passTestView(&self.app);
+        try std.testing.expect(self.app.question_lender == asker.child);
+    }
+};
+
+test "wait card: from the answer that opens a picker until the picker closes, the view lends no card" {
+    var fixture: AnsweredWaitFixture = undefined;
+    try fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+    const app = &fixture.app;
+
+    // The person's answer is in, and the worker has not taken it further: the
+    // pass that takes the question away must not show the old wait's card, nor
+    // the other subagent's (`tests/tla/subagent/ViewWaits.tla`
+    // CardYieldsToPicker, OneAtATime).
+    try answerTestQuestion(app, TestAsker.switch_model);
+    try passTestView(app);
+    try fixture.expectNothingLent();
+    fixture.payer.takeAnswer();
+    try passTestView(app);
+    try fixture.expectNothingLent();
+
+    // Its picker is queued, and then open.
+    try fixture.payer.push(.open_model_picker);
+    App.AgentsAppRuntime.lendPrompt(app);
+    try fixture.expectNothingLent();
+    try passTestView(app);
+    try std.testing.expect(app.model_choice_target == &fixture.payer.child.agent);
+    try fixture.expectNothingLent();
+
+    // Closed without a choice: the wait is the person's again.
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .model);
+    try fixture.expectCard(&fixture.payer);
+}
+
+test "wait card: an answered wait whose picker never opens gives the view back" {
+    const Way = enum { another_picker_open, turn_ends_on_its_failure, turn_stopped, question_stopped, subagents_closed };
+    for (std.enums.values(Way)) |way| {
+        errdefer std.debug.print("way={t}\n", .{way});
+        var fixture: AnsweredWaitFixture = undefined;
+        try fixture.init(std.testing.allocator);
+        defer fixture.deinit();
+        const app = &fixture.app;
+        switch (way) {
+            .question_stopped => fixture.payer.cancelTurn(),
+            .turn_ends_on_its_failure => try answerTestQuestion(app, TestAsker.cancel),
+            else => try answerTestQuestion(app, TestAsker.switch_model),
+        }
+        fixture.payer.takeAnswer();
+        try passTestView(app);
+        try fixture.expectNothingLent();
+
+        switch (way) {
+            // The picker the view holds for `later` keeps the composer, so the
+            // one `payer`'s answer asked for does not open.
+            .another_picker_open => {
+                try app.openModelPickerFor(&fixture.later.child.agent);
+                try fixture.payer.push(.open_model_picker);
+                try passTestView(app);
+                try std.testing.expect(app.model_choice_target == &fixture.later.child.agent);
+                app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .model);
+                try fixture.expectCard(&fixture.payer);
+            },
+            .turn_ends_on_its_failure => {
+                try fixture.payer.push(.{ .route_recovery_status = &.{ .kind = .failed } });
+                fixture.payer.child.agent.worker.finishProcessing();
+                try fixture.expectCard(&fixture.later);
+            },
+            // The stop comes with the picker already queued.
+            .turn_stopped => {
+                try fixture.payer.push(.open_model_picker);
+                try fixture.payer.stop(app);
+                try std.testing.expect(app.model_choice_target == null);
+                try fixture.expectCard(&fixture.later);
+            },
+            .question_stopped => {
+                try fixture.payer.stop(app);
+                try fixture.expectCard(&fixture.later);
+            },
+            .subagents_closed => {
+                _ = try App.AgentsAppRuntime.stopSubagentsForSwitch(app, &app.main_agent);
+                try passTestView(app);
+                try std.testing.expect(app.question_lender == null);
+                try std.testing.expect(app.model_choice_target == null);
+            },
+        }
+    }
+}
+
+test "wait card: an answer whose turn ended unseen does not hide the next turn's wait" {
+    const alloc = std.heap.c_allocator;
+    var fixture: AnsweredWaitFixture = undefined;
+    try fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+    const app = &fixture.app;
+    const worker = &fixture.payer.child.agent.worker;
+    try answerTestQuestion(app, TestAsker.cancel);
+    fixture.payer.takeAnswer();
+    // A stop drops the status that would have said the wait ended.
+    worker.requestCancel();
+    _ = worker.cancelPendingQuestionBatch();
+    try fixture.payer.push(.{ .route_recovery_status = &.{ .kind = .failed } });
+    try App.AgentsAppRuntime.tickChildren(app, {}, App.tickAgentInContext);
+    worker.finishProcessing();
+    // The other subagent's card does not wait for a turn that is over.
+    try fixture.expectCard(&fixture.later);
+    try fixture.later.stop(app);
+
+    try queueTestPrompt(&fixture.payer.child.agent, "go on");
+    const work = (try worker.tryTakeNextWork(alloc)) orelse return error.TestExpectedEqual;
+    defer worker_runtime.freeQueuedPrompt(alloc, work.prompt);
+    try fixture.payer.waitForCredits();
+    try fixture.expectCard(&fixture.payer);
+}
+
+test "an instance's answer that asks for the provider picker leaves its wait to the footer once the view has handled it" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
-    defer app.shell.deinit(alloc);
-    defer app.pacer.deinit(alloc);
-    defer app.input_runtime.deinit(alloc);
-    defer App.AgentsAppRuntime.deinitChildren(&app);
-    const payer = try addTestChildAgent(&app, "payer-id");
-    payer.name = try alloc.dupe(u8, "payer");
-    defer for ([_]*agents.Agent{ &app.main_agent, &payer.agent }) |agent| {
-        agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
-    };
-    testLiveWait(&app, payer, testWaitStatus(.quota, "Out of credits \u{b7} press Esc to end this turn"));
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    var asker: TestAsker = .{ .child = try addTestInstanceAgent(&app, "second") };
+    defer {
+        asker.cancelTurn();
+        freeTestQueuedEvents(&asker.child.agent);
+        asker.child.agent.question_prompt.deinit(alloc);
+    }
+    try asker.ask();
+    try asker.child.agent.worker.submitQuestionBatchAnswer(std.heap.c_allocator, &.{"Switch provider"}, null);
+    asker.takeAnswer();
+    var buf: [128]u8 = undefined;
+    try passTestView(&app);
+    try std.testing.expectEqualStrings("", app.hiddenAgentWaitingNote(&buf));
 
-    // "Switch to another model" queued the picker, and its event waits for
-    // the main loop: the card is not lent in the pass before it opens, so it
-    // never flashes under the picker.
-    try payer.agent.worker.pushEvent(alloc, .open_model_picker);
-    defer freeTestQueuedEventsWith(alloc, &payer.agent);
-    App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    // A draft keeps the composer, so the picker does not open, and the request
+    // still waits for the person.
+    try app.input_runtime.textReplacementState().replace(alloc, "keep me");
+    try asker.push(.open_provider_picker);
+    try passTestView(&app);
+    try std.testing.expectEqualStrings("fx 2 needs you", app.hiddenAgentWaitingNote(&buf));
+}
+
+/// Where the test last left one subagent's request.
+const AnsweredWaitStage = enum { idle, waits, asks, answered, queued, ending, resent };
+const AnsweredWaitStages = [3]AnsweredWaitStage;
+
+/// The main loop took the events: a queued picker opened, unless the view
+/// already held one, and its wait is the person's again either way.
+fn openQueuedPickers(stages: *AnsweredWaitStages, picker: *?usize) void {
+    for (stages, 0..) |*stage, index| if (stage.* == .queued) {
+        stage.* = .waits;
+        if (picker.* == null) picker.* = index;
+    };
+}
+
+/// Where a random order was, for the test to print when it fails.
+const AnsweredWaitSpot = struct {
+    step: usize = 0,
+    op: u8 = 0,
+    at: usize = 0,
+    stages: AnsweredWaitStages = @splat(.idle),
+    picker: ?usize = null,
+    card: ?usize = null,
+    question: ?usize = null,
+};
+
+/// Runs one random order of answers, worker steps, pickers, stops and passes
+/// over three subagents, and checks each pass against the rules of
+/// `tests/tla/subagent/ViewWaits.tla`: nothing is lent from an answer until
+/// what it opens is over (CardYieldsToPicker, OneAtATime), the oldest item is
+/// lent otherwise (OldestFirst, ShownWhenFree), and the footer never asks for
+/// an answered wait (FooterQuietForShown).
+fn runAnsweredWaitOrder(seed: u64, spot: *AnsweredWaitSpot) !void {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const names = [@typeInfo(AnsweredWaitStages).array.len][]const u8{ "ada", "bob", "cyd" };
+    var askers: [names.len]TestAsker = undefined;
+    for (&askers, names) |*asker, name| {
+        asker.* = .{ .child = try addTestChildAgent(&app, name) };
+        asker.child.name = try alloc.dupe(u8, name);
+    }
+    var closed = false;
+    defer {
+        if (!closed) for (&askers) |*asker| {
+            asker.cancelTurn();
+            freeTestQueuedEvents(&asker.child.agent);
+            asker.child.agent.question_prompt.deinit(alloc);
+        };
+        app.main_agent.question_prompt.deinit(alloc);
+    }
+    var stages: AnsweredWaitStages = @splat(.idle);
+    var picker: ?usize = null;
+
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rand = prng.random();
+    for (0..60) |step| {
+        const at = rand.uintLessThan(usize, names.len);
+        const asker = &askers[at];
+        const op = rand.uintLessThan(u8, 9);
+        spot.* = .{ .step = step, .op = op, .at = at, .stages = stages, .picker = picker };
+        switch (op) {
+            0 => if (stages[at] == .idle) {
+                if (rand.boolean()) {
+                    try asker.waitForCredits();
+                    stages[at] = .waits;
+                } else {
+                    try asker.ask();
+                    stages[at] = .asks;
+                }
+            },
+            // The countdown's next status, which can still be queued when the answer comes.
+            1 => if (stages[at] == .waits or stages[at] == .asks) try asker.waitForCredits(),
+            2, 3 => if (app.question_lender) |lender| {
+                const asked = for (&askers, 0..) |*one, index| {
+                    if (one.child == lender) break index;
+                } else unreachable;
+                if (app.main_agent.question_prompt.isWait()) {
+                    try std.testing.expect(try app.answerLentWait(.retry));
+                    stages[asked] = .resent;
+                } else {
+                    const label, const next: AnsweredWaitStage = switch (rand.uintLessThan(u8, 3)) {
+                        0 => .{ TestAsker.retry, .resent },
+                        1 => .{ TestAsker.switch_model, .answered },
+                        else => .{ TestAsker.cancel, .ending },
+                    };
+                    try answerTestQuestion(&app, label);
+                    askers[asked].takeAnswer();
+                    if (next == .resent) askers[asked].child.agent.worker.markBeganWork();
+                    stages[asked] = next;
+                }
+            },
+            4, 5 => switch (stages[at]) {
+                .answered => {
+                    try asker.push(.open_model_picker);
+                    stages[at] = .queued;
+                },
+                .ending, .resent => {
+                    try asker.push(.{ .route_recovery_status = &.{ .kind = if (stages[at] == .ending) .failed else .recovered } });
+                    try App.AgentsAppRuntime.tickChildren(&app, {}, App.tickAgentInContext);
+                    openQueuedPickers(&stages, &picker);
+                    asker.child.agent.worker.finishProcessing();
+                    stages[at] = .idle;
+                },
+                .idle, .waits, .asks, .queued => {},
+            },
+            // The person leaves the open picker, or opens another subagent's.
+            6 => if (picker != null) {
+                app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .model);
+                picker = null;
+            } else if (stages[at] == .waits and std.mem.findScalar(AnsweredWaitStage, &stages, .answered) != null) {
+                try app.openModelPickerFor(&asker.child.agent);
+                picker = at;
+            },
+            7 => if (stages[at] != .idle) {
+                stages[at] = .idle;
+                try asker.stop(&app);
+                openQueuedPickers(&stages, &picker);
+            },
+            8 => if (step > 40) {
+                for (&askers) |*one| {
+                    one.cancelTurn();
+                    freeTestQueuedEvents(&one.child.agent);
+                }
+                closed = true;
+                _ = try App.AgentsAppRuntime.stopSubagentsForSwitch(&app, &app.main_agent);
+                try passTestView(&app);
+                try std.testing.expect(app.question_lender == null);
+                try std.testing.expect(app.model_choice_target == null);
+                return;
+            },
+            else => unreachable,
+        }
+
+        // Workers go on between passes too.
+        if (op < 2 or op == 4 or op == 5) if (rand.uintLessThan(u8, 3) == 0) continue;
+        try passTestView(&app);
+        openQueuedPickers(&stages, &picker);
+
+        var held = picker != null;
+        var oldest: ?struct { child: *app_agents_runtime.ChildAgent, asked: u64, asks: bool } = null;
+        var buf: [128]u8 = undefined;
+        const note = app.hiddenAgentWaitingNote(&buf);
+        for (&stages, 0..) |stage, index| {
+            const child = askers[index].child;
+            switch (stage) {
+                .answered, .queued, .ending => held = true,
+                .waits, .asks => {
+                    const asks = stage == .asks;
+                    const asked = if (asks) child.question_asked else child.wait_asked;
+                    if (oldest == null or asked < oldest.?.asked) oldest = .{ .child = child, .asked = asked, .asks = asks };
+                    continue;
+                },
+                .idle, .resent => {},
+            }
+            try std.testing.expect(std.mem.find(u8, note, names[index]) == null);
+        }
+        const item = if (held) null else oldest;
+        const card = if (item) |one| (if (one.asks) null else one.child) else null;
+        const question = if (item) |one| (if (one.asks) one.child else null) else null;
+        spot.stages = stages;
+        spot.picker = picker;
+        const is_wait = app.main_agent.question_prompt.isWait();
+        const lent_card = if (is_wait) app.question_lender else null;
+        const lent_question = if (!is_wait) app.question_lender else null;
+        for (&askers, 0..) |*one, index| {
+            if (lent_card == one.child) spot.card = index;
+            if (lent_question == one.child) spot.question = index;
+        }
+        try std.testing.expect(lent_card == card);
+        try std.testing.expect(lent_question == question);
+    }
+}
+
+test "wait card: in any order of answers, pickers, stops and passes, a card shows only for a wait that is the person's" {
+    for (0..300) |index| {
+        const seed = 0x5936_0000 + index;
+        var spot: AnsweredWaitSpot = .{};
+        errdefer std.debug.print("seed={x} {any}\n", .{ seed, spot });
+        try runAnsweredWaitOrder(seed, &spot);
+    }
 }
 
 test "wait card: a view's picker for one subagent lends no other item" {
@@ -32128,8 +32563,8 @@ test "wait card: a view's picker for one subagent lends no other item" {
     // OneAtATime).
     try app.openModelPickerFor(&payer.agent);
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expect(!app.main_agent.question_prompt.isWait());
 }
 
 test "wait card: the view lends the oldest item again once the picker closes" {
@@ -32154,20 +32589,20 @@ test "wait card: the view lends the oldest item again once the picker closes" {
 
     // The older item's card is the view's one item.
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == payer);
+    try std.testing.expect(app.question_lender == payer);
 
     // A picker opens for the newer item: the card the view holds goes back,
     // because the picker is its one modal.
     try app.openModelPickerFor(&later.agent);
-    App.AgentsAppRuntime.settleLentWaitCard(&app);
-    try std.testing.expect(app.wait_card_lender == null);
+    App.AgentsAppRuntime.settleLentQuestion(&app);
+    try std.testing.expect(app.question_lender == null);
 
     // Closed without a choice: the oldest item is lent again.
     app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .model);
     App.AgentsAppRuntime.settleModelChoiceTarget(&app);
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == payer);
-    try std.testing.expectEqualStrings("payer", app.main_agent.wait_card_prompt.nameText());
+    try std.testing.expect(app.question_lender == payer);
+    try std.testing.expectEqualStrings("payer", app.main_agent.question_prompt.asker);
 }
 
 test "wait card: a finished turn's row shows no card, and the footer names it" {
@@ -32191,8 +32626,8 @@ test "wait card: a finished turn's row shows no card, and the footer names it" {
     // person is never told nothing.
     payer.agent.worker.worker_processing = false;
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expect(!app.main_agent.question_prompt.isWait());
     var buf: [128]u8 = undefined;
     try std.testing.expectEqualStrings("payer needs you", app.hiddenAgentWaitingNote(&buf));
 }
@@ -32214,12 +32649,13 @@ test "wait card: the alternate screen holds the card back until it closes" {
     };
     testLiveWait(&app, writer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(App.AgentsAppRuntime.waitCardFor(&app, &app.main_agent) != null);
+    try std.testing.expect(app.main_agent.question_prompt.isWait());
 
-    // The full transcript takes the terminal: the card is not drawn over it.
+    // The full transcript takes the terminal: the card is returned while it owns the screen.
     app.terminal.alternate_screen_owner = .full_transcript;
     defer app.terminal.alternate_screen_owner = .none;
-    try std.testing.expect(App.AgentsAppRuntime.waitCardFor(&app, &app.main_agent) == null);
+    App.AgentsAppRuntime.settleLentQuestion(&app);
+    try std.testing.expect(!app.main_agent.question_prompt.isWait());
 }
 
 /// Points fx's own files at a temporary `home` for one test, as
@@ -32506,8 +32942,8 @@ test "an answered subagent wait card is not lent again before the worker's next 
     testLiveWait(app, helper, refused);
 
     App.AgentsAppRuntime.lendPrompt(app);
-    try std.testing.expect(app.wait_card_lender == helper);
-    _ = try App.AgentsAppRuntime.answerWaitCard(app, .change_model);
+    try std.testing.expect(app.question_lender == helper);
+    _ = try App.AgentsAppRuntime.answerLentWait(app, .change_model);
     try @import("core/session/session_commands.zig").Commands(App).selectModelFromPicker(app, &helper.agent, "openai/gpt-5-mini", .auto, false, false);
     App.AgentsAppRuntime.settleModelChoiceTarget(app);
 
@@ -32515,22 +32951,22 @@ test "an answered subagent wait card is not lent again before the worker's next 
     // old wait, but the answered card must not be lent back onto the screen.
     try std.testing.expect(!app.requestWaitsForUser(&helper.agent));
     App.AgentsAppRuntime.lendPrompt(app);
-    try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expect(!app.main_agent.question_prompt.isWait());
 
     // Once the worker's retry status drains and a later request fails again,
     // the new wait lends its card normally.
     helper.agent.worker.noteRecoveryStatusShown();
     testLiveWait(app, helper, refused);
     App.AgentsAppRuntime.lendPrompt(app);
-    try std.testing.expect(app.wait_card_lender == helper);
+    try std.testing.expect(app.question_lender == helper);
 
     // Retry on the card hides it the same way until the worker's next status drains.
-    _ = try App.AgentsAppRuntime.answerWaitCard(app, .retry);
+    _ = try App.AgentsAppRuntime.answerLentWait(app, .retry);
     try std.testing.expect(!app.requestWaitsForUser(&helper.agent));
     App.AgentsAppRuntime.lendPrompt(app);
-    try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expect(!app.main_agent.question_prompt.isWait());
 }
 
 test "a subagent's worker model picker still changes that subagent's model, and the first instance's changes the app's selection" {
@@ -33184,10 +33620,10 @@ fn runHookHeldWait(alloc: Allocator, outcome: HookHeldOutcome) !void {
     testLiveWait(app, payer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     testLiveWait(app, other, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(app);
-    try std.testing.expect(app.wait_card_lender == payer);
+    try std.testing.expect(app.question_lender == payer);
 
     try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
-    try std.testing.expect(try app.answerWaitCard(.change_model));
+    try std.testing.expect(try app.answerLentWait(.change_model));
     try std.testing.expect(app.model_choice_target == &payer.agent);
     app.input_runtime.inputResetState().clearCurrent(alloc);
     try fixture.submitPick();
@@ -33195,8 +33631,8 @@ fn runHookHeldWait(alloc: Allocator, outcome: HookHeldOutcome) !void {
 
     App.AgentsAppRuntime.lendPrompt(app);
     var buf: [128]u8 = undefined;
-    try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expect(!app.main_agent.question_prompt.isWait());
     try std.testing.expect(!app.requestWaitsForUser(&payer.agent));
     try std.testing.expectEqualStrings("other needs you", app.hiddenAgentWaitingNote(&buf));
     // The keys stay with the composer and its draft.
@@ -33208,7 +33644,7 @@ fn runHookHeldWait(alloc: Allocator, outcome: HookHeldOutcome) !void {
     if (outcome != .allow) {
         try std.testing.expect(app.requestWaitsForUser(&payer.agent));
         App.AgentsAppRuntime.lendPrompt(app);
-        try std.testing.expect(app.wait_card_lender == payer);
+        try std.testing.expect(app.question_lender == payer);
     }
 }
 
@@ -33230,18 +33666,18 @@ test "a card lent when main's own pick starts its hook check goes back until the
         errdefer std.debug.print("outcome={t}\n", .{outcome});
         testLiveWait(app, fixture.other, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
         App.AgentsAppRuntime.lendPrompt(app);
-        try std.testing.expect(app.wait_card_lender == fixture.other);
+        try std.testing.expect(app.question_lender == fixture.other);
 
         try fixture.submitPick();
         try std.testing.expect(app.hook_gate.pending != null);
         // The pass after the key: the held pick is the view's, so the card goes back.
-        App.AgentsAppRuntime.settleLentWaitCard(app);
+        App.AgentsAppRuntime.settleLentQuestion(app);
         App.AgentsAppRuntime.lendPrompt(app);
-        try std.testing.expect(app.wait_card_lender == null);
+        try std.testing.expect(app.question_lender == null);
 
         try fixture.answer(outcome);
         App.AgentsAppRuntime.lendPrompt(app);
-        try std.testing.expect(app.wait_card_lender == fixture.other);
+        try std.testing.expect(app.question_lender == fixture.other);
     }
 }
 
@@ -33255,24 +33691,24 @@ test "closing a subagent while a hook checks its card pick ends the check, and t
     testLiveWait(app, fixture.payer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     testLiveWait(app, fixture.other, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(app);
-    try std.testing.expect(app.wait_card_lender == fixture.payer);
-    try std.testing.expect(try app.answerWaitCard(.change_model));
+    try std.testing.expect(app.question_lender == fixture.payer);
+    try std.testing.expect(try app.answerLentWait(.change_model));
     app.input_runtime.inputResetState().clearCurrent(alloc);
     try fixture.submitPick();
     const job = app.hook_gate.gate.current orelse return error.HookGateNotStarted;
     App.AgentsAppRuntime.lendPrompt(app);
-    try std.testing.expect(app.wait_card_lender == null);
+    try std.testing.expect(app.question_lender == null);
 
     // The check belongs to `payer`, so its close ends the check: no view
     // waits on it, and the next wait is lent where Esc reaches it.
     fixture.closePayer();
     try std.testing.expect(@import("core/shared/testing_listener.zig").waitFor(&job.done, 5_000));
     App.AgentsAppRuntime.lendPrompt(app);
-    try std.testing.expect(app.wait_card_lender == fixture.other);
+    try std.testing.expect(app.question_lender == fixture.other);
     try app_commands.Handlers(App).collectHookGateFacts(app);
     try std.testing.expect(app.hook_gate.pending == null);
     try std.testing.expectEqualStrings(fixture.main_model_before, provider_runtime.modelOf(app, &app.main_agent));
-    try std.testing.expect(app.wait_card_lender == fixture.other);
+    try std.testing.expect(app.question_lender == fixture.other);
 }
 
 /// Whether a notice on the screen on view says `text`.
@@ -34502,8 +34938,9 @@ const InlineWaitFx = struct {
 
     fn deinit(self: *InlineWaitFx, alloc: Allocator) void {
         self.app.main_agent.stream.active = false;
-        self.app.main_agent.wait_card_prompt.active = false;
-        self.app.wait_card_lender = null;
+        self.app.main_agent.question_prompt.active = false;
+        self.app.main_agent.question_prompt.wait = null;
+        self.app.question_lender = null;
         for (self.app.child_agents.items) |c| {
             c.agent.worker.worker_processing = false;
             c.parent_host = null;
@@ -34691,6 +35128,7 @@ test "inline idle wait truncates narrow rows, skips notices, stops at cancel, an
     var fx: InlineWaitFx = .{};
     try fx.init(alloc, 100, 14);
     defer fx.deinit(alloc);
+    defer fx.app.main_agent.question_prompt.deinit(alloc);
     const a1 = try fx.addChild("a1", true);
     _ = try fx.app.shell.appendRawTranscriptEntryClassified(alloc, "hi\n", .unknown_raw);
     try flushFrameForTest(&fx.app);
@@ -34725,7 +35163,7 @@ test "inline idle wait truncates narrow rows, skips notices, stops at cancel, an
         try std.testing.expectEqual(@as(u8, ' '), byte);
     }
     _ = waiter.screen.transcript.notebook.worker_status.clear();
-    App.AgentsAppRuntime.settleLentWaitCard(&fx.app);
+    App.AgentsAppRuntime.settleLentQuestion(&fx.app);
     waiter.agent.worker.worker_processing = false;
     _ = try fx.app.shell.appendRawTranscriptEntryClassified(alloc, "  Cancelled", .turn_cancellation);
     try flushFrameForTest(&fx.app);
@@ -34787,7 +35225,8 @@ test "inline idle wait fuzz: fixed seed preserves single-row width, constant hei
         }
         defer for (0..mons) |i| alloc.free(mids[i]);
         fx.app.main_agent.stream.active = busy;
-        fx.app.main_agent.wait_card_prompt.active = card;
+        fx.app.main_agent.question_prompt.active = card;
+        fx.app.main_agent.question_prompt.wait = if (card) .{ .asked = 1, .kind = .rejected, .model_missing = false } else null;
         try flushFrameForTest(&fx.app);
         const label = fx.app.subagentWaitStatus().label;
         const hint = try alloc.dupe(u8, try fx.footerRow());
@@ -34808,7 +35247,8 @@ test "inline idle wait fuzz: fixed seed preserves single-row width, constant hei
         for (0..subs) |i| children[i].agent.worker.worker_processing = false;
         for (0..mons) |i| _ = fx.app.main_agent.monitors.remove(mids[i]);
         fx.app.main_agent.stream.active = false;
-        fx.app.main_agent.wait_card_prompt.active = false;
+        fx.app.main_agent.question_prompt.active = false;
+        fx.app.main_agent.question_prompt.wait = null;
         try flushFrameForTest(&fx.app);
         if (!busy and !card) {
             if (base_row) |r| try std.testing.expectEqualStrings(base_text.?, try fx.row(r));

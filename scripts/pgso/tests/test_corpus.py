@@ -172,6 +172,7 @@ PR_CI_ONLY_E2E_TESTS = (
     "tui-subagent-failure-diagnostics.test.ts",
     "shell-action-repair.test.ts",
     "cloud-files.test.ts",
+    "tui-subagent-wait-card-fuzz.test.ts",
 )
 
 EXCLUDED_E2E_TESTS = (

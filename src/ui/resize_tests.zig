@@ -4,7 +4,6 @@
 const std = @import("std");
 
 const question_prompt = @import("../core/agent/question_prompt.zig");
-const wait_card = @import("../core/agent/wait_card.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const diagnostics = @import("../core/workspace/diagnostics.zig");
 const display_width = @import("../core/shared/display_width.zig");
@@ -6175,7 +6174,8 @@ test "a lent wait card stays in the visible pane while main's turn streams" {
     defer input.deinit(alloc);
     var approval = approval_prompt.ApprovalPrompt{};
     defer approval.deinit(alloc);
-    var card: wait_card.WaitCardPrompt = .{};
+    var card: question_prompt.QuestionPrompt = .{};
+    defer card.deinit(alloc);
 
     try h.shell.initViewport(&h.metrics, 1);
     try h.renderTranscriptFrame();
@@ -6204,12 +6204,13 @@ test "a lent wait card stays in the visible pane while main's turn streams" {
     try h.flush();
 
     // ship's request was rejected, so the card is lent mid-turn.
-    _ = card.sync(
+    _ = try card.syncFromWait(
+        alloc,
         1,
         testWaitCardStatus(.rejected, "The provider rejected this request \u{b7} press Esc"),
         "ship",
     );
-    ctx.wait_card = &card;
+    ctx.question = card.projection();
     h.frame_redraw = true;
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
@@ -6429,14 +6430,16 @@ test "each wait card kind draws through the question panel at 153x39 and 80 colu
             defer input.deinit(alloc);
             var approval = approval_prompt.ApprovalPrompt{};
             defer approval.deinit(alloc);
-            var card: wait_card.WaitCardPrompt = .{};
+            var card: question_prompt.QuestionPrompt = .{};
+            defer card.deinit(alloc);
             try h.shell.initViewport(&h.metrics, 1);
             try h.renderTranscriptFrame();
             try h.flush();
 
-            _ = card.sync(1, case.status, case.name);
+            _ = try card.syncFromWait(alloc, 1, case.status, case.name);
             var ctx = defaultFooterContext(&input);
-            ctx.wait_card = &card;
+            ctx.question = card.projection();
+            if (ctx.question != null) ctx.question = card.projection();
             try renderWaitCardFooter(&h, &approval, ctx);
 
             const panel_rows: u16 = @intCast(2 + 1 + case.labels.len);
@@ -6481,13 +6484,15 @@ test "wait card: the missing-model and five-option cards fit 40 columns, and 60x
         defer input.deinit(alloc);
         var approval = approval_prompt.ApprovalPrompt{};
         defer approval.deinit(alloc);
-        var card: wait_card.WaitCardPrompt = .{};
+        var card: question_prompt.QuestionPrompt = .{};
+        defer card.deinit(alloc);
         try h.shell.initViewport(&h.metrics, 1);
         try h.renderTranscriptFrame();
         try h.flush();
-        _ = card.sync(1, case.status, case.name);
+        _ = try card.syncFromWait(alloc, 1, case.status, case.name);
         var ctx = defaultFooterContext(&input);
-        ctx.wait_card = &card;
+        ctx.question = card.projection();
+        if (ctx.question != null) ctx.question = card.projection();
         try renderWaitCardFooter(&h, &approval, ctx);
 
         const heading_rows: u16 = 2;
@@ -6534,14 +6539,16 @@ test "wait card: the missing-model and five-option cards fit 40 columns, and 60x
         defer input.deinit(alloc);
         var approval = approval_prompt.ApprovalPrompt{};
         defer approval.deinit(alloc);
-        var card: wait_card.WaitCardPrompt = .{};
+        var card: question_prompt.QuestionPrompt = .{};
+        defer card.deinit(alloc);
         try h.shell.initViewport(&h.metrics, 1);
         try h.renderTranscriptFrame();
         try h.flush();
-        _ = card.sync(1, case.status, case.name);
+        _ = try card.syncFromWait(alloc, 1, case.status, case.name);
         var ctx = defaultFooterContext(&input);
-        ctx.wait_card = &card;
+        ctx.question = card.projection();
         for (0..case.labels.len) |step| {
+            if (ctx.question != null) ctx.question = card.projection();
             try renderWaitCardFooter(&h, &approval, ctx);
             const selected_label = case.labels[step];
             const label_row = try findRowContaining(&h, selected_label);
@@ -6552,6 +6559,7 @@ test "wait card: the missing-model and five-option cards fit 40 columns, and 60x
             card.moveChoice(1);
         }
         // Every option's label shows somewhere on the 60x12 screen.
+        if (ctx.question != null) ctx.question = card.projection();
         try renderWaitCardFooter(&h, &approval, ctx);
         for (case.labels) |label| {
             try expectGridContains(&h, label);
@@ -6568,15 +6576,17 @@ test "wait card: the sign-in card shows the countdown beside Retry and updates i
     defer input.deinit(alloc);
     var approval = approval_prompt.ApprovalPrompt{};
     defer approval.deinit(alloc);
-    var card: wait_card.WaitCardPrompt = .{};
+    var card: question_prompt.QuestionPrompt = .{};
+    defer card.deinit(alloc);
     try h.shell.initViewport(&h.metrics, 1);
     try h.renderTranscriptFrame();
     try h.flush();
 
     var status = cardWaitStatus(.sign_in, "Sign-in expired \u{b7} waiting 0s \u{b7} next try in 3m 00s", "");
-    _ = card.sync(3, status, "watch-build-queue");
+    _ = try card.syncFromWait(alloc, 3, status, "watch-build-queue");
     var ctx = defaultFooterContext(&input);
-    ctx.wait_card = &card;
+    ctx.question = card.projection();
+    if (ctx.question != null) ctx.question = card.projection();
     try renderWaitCardFooter(&h, &approval, ctx);
 
     const top = h.shell.committed_frame_layout.footer_area.top;
@@ -6587,7 +6597,8 @@ test "wait card: the sign-in card shows the countdown beside Retry and updates i
     try std.testing.expect(desc_cell.style.eql(try waitCardStyleFromEscape(alloc, ui_render.dim_style)));
 
     status = cardWaitStatus(.sign_in, "Sign-in expired \u{b7} waiting 3s \u{b7} next try in 2m 57s", "");
-    try std.testing.expect(card.sync(3, status, "watch-build-queue"));
+    try std.testing.expect(try card.syncFromWait(alloc, 3, status, "watch-build-queue"));
+    if (ctx.question != null) ctx.question = card.projection();
     try renderWaitCardFooter(&h, &approval, ctx);
     try expectWaitCardOptionRow(&h, option_row, 0, "Retry", true, "waiting 3s \u{b7} next try in 2m 57s");
     try expectGridNotContains(&h, "waiting 0s");
@@ -6601,7 +6612,8 @@ test "a wait card survives a resize while open, and closes leaving no card and t
     defer input.deinit(alloc);
     var approval = approval_prompt.ApprovalPrompt{};
     defer approval.deinit(alloc);
-    var card: wait_card.WaitCardPrompt = .{};
+    var card: question_prompt.QuestionPrompt = .{};
+    defer card.deinit(alloc);
     try input.edit_state.input.appendSlice(alloc, "DRAFT_KEEP_42");
     input.edit_state.cursor = input.edit_state.input.items.len;
 
@@ -6609,15 +6621,17 @@ test "a wait card survives a resize while open, and closes leaving no card and t
     try h.renderTranscriptFrame();
     try h.flush();
 
-    _ = card.sync(1, cardWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc", "google/gemini-4-neon-unknown"), "worker");
+    _ = try card.syncFromWait(alloc, 1, cardWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc", "google/gemini-4-neon-unknown"), "worker");
     var ctx = defaultFooterContext(&input);
-    ctx.wait_card = &card;
+    ctx.question = card.projection();
+    if (ctx.question != null) ctx.question = card.projection();
     try renderWaitCardFooter(&h, &approval, ctx);
     try expectGridContains(&h, "Model 'google/gemini-4-neon-unknown' not found. What should fx do?");
     try expectGridNotContains(&h, "DRAFT_KEEP_42");
 
     // Resize while the card is open: the card redraws at the new size.
     try h.driveResize(70, 20, 4, true);
+    if (ctx.question != null) ctx.question = card.projection();
     try renderWaitCardFooter(&h, &approval, ctx);
     const footer = h.shell.committed_frame_layout.footer_area;
     try expectGridContains(&h, "Model 'google/gemini-4-neon-unknown' not found. What should fx do?");
@@ -6629,8 +6643,9 @@ test "a wait card survives a resize while open, and closes leaving no card and t
     try expectGridNotContains(&h, "DRAFT_KEEP_42");
 
     // Close the card: nothing of it is left, and the draft returns.
-    card.clear();
-    ctx.wait_card = null;
+    card.discard(alloc, "test");
+    ctx.question = null;
+    if (ctx.question != null) ctx.question = card.projection();
     try renderWaitCardFooter(&h, &approval, ctx);
     try expectGridNotContains(&h, "What should fx do?");
     try expectGridNotContains(&h, "Change model");
@@ -6649,25 +6664,28 @@ test "wait card: the selection survives a status update that changes nothing and
     defer input.deinit(alloc);
     var approval = approval_prompt.ApprovalPrompt{};
     defer approval.deinit(alloc);
-    var card: wait_card.WaitCardPrompt = .{};
+    var card: question_prompt.QuestionPrompt = .{};
+    defer card.deinit(alloc);
     try h.shell.initViewport(&h.metrics, 1);
     try h.renderTranscriptFrame();
     try h.flush();
 
     // A sign-in card, with the second option (Sign in) selected.
     const sign_in = cardWaitStatus(.sign_in, "Sign-in expired \u{b7} waiting 0s \u{b7} next try in 3m 00s", "");
-    _ = card.sync(5, sign_in, "worker");
+    _ = try card.syncFromWait(alloc, 5, sign_in, "worker");
     card.moveChoice(1);
-    try std.testing.expectEqual(wait_card.Choice.sign_in, card.highlighted().?);
+    try std.testing.expectEqual(question_prompt.WaitChoice.sign_in, card.waitChoiceAt(card.entries.items[0].choice_index).?);
     var ctx = defaultFooterContext(&input);
-    ctx.wait_card = &card;
+    ctx.question = card.projection();
+    if (ctx.question != null) ctx.question = card.projection();
     try renderWaitCardFooter(&h, &approval, ctx);
     var top = h.shell.committed_frame_layout.footer_area.top;
     try expectWaitCardOptionRow(&h, top + 3, 0, "Retry", false, "waiting 0s \u{b7} next try in 3m 00s");
     try expectWaitCardOptionRow(&h, top + 4, 1, "Sign in", true, null);
 
     // The same status again changes nothing and keeps the selection.
-    try std.testing.expect(!card.sync(5, sign_in, "worker"));
+    try std.testing.expect(!(try card.syncFromWait(alloc, 5, sign_in, "worker")));
+    if (ctx.question != null) ctx.question = card.projection();
     try renderWaitCardFooter(&h, &approval, ctx);
     top = h.shell.committed_frame_layout.footer_area.top;
     try expectWaitCardOptionRow(&h, top + 4, 1, "Sign in", true, null);
@@ -6675,8 +6693,9 @@ test "wait card: the selection survives a status update that changes nothing and
     // The sign-in wait's own retry gets a 404: the choices change to the
     // three-option missing-model list, and the first option is selected.
     const missing = cardWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc", "google/gemini-4-neon-unknown");
-    try std.testing.expect(card.sync(5, missing, "worker"));
-    try std.testing.expectEqual(@as(usize, 0), card.selected);
+    try std.testing.expect(try card.syncFromWait(alloc, 5, missing, "worker"));
+    try std.testing.expectEqual(@as(usize, 0), @as(usize, card.entries.items[0].choice_index));
+    if (ctx.question != null) ctx.question = card.projection();
     try renderWaitCardFooter(&h, &approval, ctx);
     top = h.shell.committed_frame_layout.footer_area.top;
     try expectWaitCardOptionRow(&h, top + 3, 0, "Change model", true, null);
@@ -6708,7 +6727,8 @@ test "wait card: long, multi-byte, and hostile agent names and model IDs draw sa
             defer input.deinit(alloc);
             var approval = approval_prompt.ApprovalPrompt{};
             defer approval.deinit(alloc);
-            var card: wait_card.WaitCardPrompt = .{};
+            var card: question_prompt.QuestionPrompt = .{};
+            defer card.deinit(alloc);
             try h.shell.initViewport(&h.metrics, 1);
             try h.renderTranscriptFrame();
             try h.flush();
@@ -6716,9 +6736,10 @@ test "wait card: long, multi-byte, and hostile agent names and model IDs draw sa
             const mlen = @min(case.model.len, status.model_missing.bytes.len);
             @memcpy(status.model_missing.bytes[0..mlen], case.model[0..mlen]);
             status.model_missing.len = @intCast(mlen);
-            _ = card.sync(1, status, case.name);
+            _ = try card.syncFromWait(alloc, 1, status, case.name);
             var ctx = defaultFooterContext(&input);
-            ctx.wait_card = &card;
+            ctx.question = card.projection();
+            if (ctx.question != null) ctx.question = card.projection();
             try renderWaitCardFooter(&h, &approval, ctx);
 
             // Every cell is visible text, every row is valid UTF-8 and holds
@@ -6804,13 +6825,15 @@ test "wait card fuzz: random names, model IDs, kinds, and terminal sizes obey th
         defer input.deinit(alloc);
         var approval = approval_prompt.ApprovalPrompt{};
         defer approval.deinit(alloc);
-        var card: wait_card.WaitCardPrompt = .{};
+        var card: question_prompt.QuestionPrompt = .{};
+        defer card.deinit(alloc);
         try h.shell.initViewport(&h.metrics, 1);
         try h.renderTranscriptFrame();
         try h.flush();
-        _ = card.sync(iteration + 1, status, name);
+        _ = try card.syncFromWait(alloc, iteration + 1, status, name);
         var ctx = defaultFooterContext(&input);
-        ctx.wait_card = &card;
+        ctx.question = card.projection();
+        if (ctx.question != null) ctx.question = card.projection();
         try renderWaitCardFooter(&h, &approval, ctx);
         const footer = h.shell.committed_frame_layout.footer_area;
         errdefer std.debug.print("iter {d} cols={d} rows={d} top={d} bottom={d}\n", .{ iteration, cols, rows, footer.top, footer.bottom });

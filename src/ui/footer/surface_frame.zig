@@ -28,7 +28,6 @@ const fork_menu_presentation = @import("fork_menu_presentation.zig");
 const agents_menu_presentation = @import("agents_menu_presentation.zig");
 const usage_presentation = @import("usage_presentation.zig");
 const question_ui = @import("question_ui.zig");
-const wait_card_ui = @import("wait_card_ui.zig");
 const render_input = @import("render_input.zig");
 const surface_invalidation = @import("surface_invalidation.zig");
 const footer_paint_plan = @import("paint_plan.zig");
@@ -213,15 +212,12 @@ fn buildFooterSurfaceProjection(
     const activity_projection: ActivityProjection = if (viewer_active) .none else activity.projection;
     const approval_active = approval != null;
     const question_projection = if (!viewer_active and !approval_active) ctx.question else null;
-    // The wait card takes the block the question panel takes, and only when
-    // no approval or question has it.
-    const wait_card_projection = if (!viewer_active and !approval_active and question_projection == null) ctx.wait_card else null;
-    const compact_command_menu = if (!viewer_active and !approval_active and question_projection == null and wait_card_projection == null)
+    const compact_command_menu = if (!viewer_active and !approval_active and question_projection == null)
         render_input.activeCompactCommandMenu(ctx)
     else
         null;
     const compact_command_active = compact_command_menu != null;
-    const modal_active = !viewer_active and (approval_active or question_projection != null or wait_card_projection != null or compact_command_active);
+    const modal_active = !viewer_active and (approval_active or question_projection != null or compact_command_active);
     const input_visible = !modal_active and !viewer_active;
     const composer_top_chrome_rows = footer_paint_plan.composerTopChromeRows();
     // The menu block draws only the surface on top, the one the keys go to
@@ -467,13 +463,6 @@ fn buildFooterSurfaceProjection(
             shell.layout.cols,
             question_ui.questionPanelRowBudget(shell.layout.rows, banner_rows),
         )
-    else if (wait_card_projection) |card|
-        try wait_card_ui.rowsForLayout(
-            alloc,
-            card,
-            shell.layout.cols,
-            question_ui.questionPanelRowBudget(shell.layout.rows, banner_rows),
-        )
     else if (compact_command_menu) |menu|
         compact_command_menu_presentation.footerRowCount(menu, shell.layout.cols, shell.layout.rows)
     else if (show_auth_picker)
@@ -588,8 +577,6 @@ fn buildFooterSurfaceProjection(
             approvalSurface(request)
         else if (question_projection != null)
             "question"
-        else if (wait_card_projection != null)
-            "wait_card"
         else if (compact_command_active)
             "compact_command"
         else if (show_picker)
@@ -787,7 +774,7 @@ pub const SurfaceFooterMeasurement = struct {
     transcript_viewer_active: bool = false,
     /// The surface on top of the footer, the one the keys go to: `composer`,
     /// `full_transcript`, `file_approval`, `approval`, `question`,
-    /// `wait_card`, `compact_command`, or a picker's kind, such as `models`
+    /// `compact_command`, or a picker's kind, such as `models`
     /// or `slash`. Static text; never anything the person typed.
     shown_surface: []const u8 = "composer",
 
@@ -1232,7 +1219,6 @@ test "a change of the footer's top surface is one renderer event with the screen
 
 test "the measured footer names the surface the keys go to: the transcript, a prompt, a menu, or the composer" {
     const question_prompt = @import("../../core/agent/question_prompt.zig");
-    const wait_card = @import("../../core/agent/wait_card.zig");
     const alloc = std.testing.allocator;
     var input = InputRuntime{};
     defer input.deinit(alloc);
@@ -1254,12 +1240,13 @@ test "the measured footer names the surface the keys go to: the transcript, a pr
     const options = [_]types.QuestionOption{ .{ .label = "Alpha" }, .{ .label = "Bravo" } };
     const entries = [_]types.QuestionBatchEntry{.{ .question = "Which way?", .options = &options }};
     try question.syncFrom(alloc, &entries);
-    var card: wait_card.WaitCardPrompt = .{};
+    var card: @import("../../core/agent/question_prompt.zig").QuestionPrompt = .{};
+    defer card.deinit(alloc);
     var status: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = .quota };
     const reason = "Out of credits";
     @memcpy(status.text.bytes[0..reason.len], reason);
     status.text.len = reason.len;
-    _ = card.sync(1, status, "payer");
+    _ = try card.syncFromWait(alloc, 1, status, "payer");
 
     const Cover = enum { none, full_transcript, file_approval, approval, question, wait_card, compact_command, help, slash };
     const cases = [_]struct { cover: Cover, name: []const u8 }{
@@ -1269,7 +1256,7 @@ test "the measured footer names the surface the keys go to: the transcript, a pr
         .{ .cover = .file_approval, .name = "file_approval" },
         .{ .cover = .approval, .name = "approval" },
         .{ .cover = .question, .name = "question" },
-        .{ .cover = .wait_card, .name = "wait_card" },
+        .{ .cover = .wait_card, .name = "question" },
         .{ .cover = .compact_command, .name = "compact_command" },
         .{ .cover = .help, .name = "help" },
         .{ .cover = .slash, .name = "slash" },
@@ -1287,7 +1274,7 @@ test "the measured footer names the surface the keys go to: the transcript, a pr
             .file_approval => shown_approval = file_approval.projection(),
             .approval => shown_approval = command_approval.projection(),
             .question => ctx.question = question.projection(),
-            .wait_card => ctx.wait_card = &card,
+            .wait_card => ctx.question = card.projection(),
             .compact_command => ctx.statusline_menu.active = true,
             .help => ctx.help_menu.active = true,
         }
@@ -1803,7 +1790,6 @@ test "the hint row names the sign-in picker's keys only while the footer draws t
     const auth_runtime = @import("../../core/auth/auth_runtime.zig");
     const question_prompt = @import("../../core/agent/question_prompt.zig");
     const session_adapter = @import("../../core/session/session_adapter.zig");
-    const wait_card = @import("../../core/agent/wait_card.zig");
     const alloc = std.testing.allocator;
     var input = InputRuntime{};
     defer input.deinit(alloc);
@@ -1832,12 +1818,13 @@ test "the hint row names the sign-in picker's keys only while the footer draws t
     const model_line = "gpt-5.1";
     const card_hint_five = "1–5 choose now    ↑↓ options    enter answer    esc cancel";
 
-    var card: wait_card.WaitCardPrompt = .{};
+    var card: @import("../../core/agent/question_prompt.zig").QuestionPrompt = .{};
+    defer card.deinit(alloc);
     var status: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = .sign_in };
     const reason = "Sign-in expired";
     @memcpy(status.text.bytes[0..reason.len], reason);
     status.text.len = reason.len;
-    _ = card.sync(1, status, "helper");
+    _ = try card.syncFromWait(alloc, 1, status, "helper");
 
     var question = question_prompt.QuestionPrompt{};
     defer question.deinit(alloc);
@@ -1878,7 +1865,7 @@ test "the hint row names the sign-in picker's keys only while the footer draws t
         ctx.auth_picker = case.picker;
         switch (case.cover) {
             .none, .approval => {},
-            .wait_card => ctx.wait_card = &card,
+            .wait_card => ctx.question = card.projection(),
             .question => ctx.question = question.projection(),
             .fork_question => ctx.fork_menu = .{ .points = &points, .question = 1 },
             .turn => ctx.stream.active = true,
@@ -1935,7 +1922,6 @@ test "the key field, and its row while the key saves, shows in the composer colu
     const auth_runtime = @import("../../core/auth/auth_runtime.zig");
     const provider_picker_catalog = @import("../../core/auth/provider_picker_catalog.zig");
     const question_prompt = @import("../../core/agent/question_prompt.zig");
-    const wait_card = @import("../../core/agent/wait_card.zig");
     const alloc = std.testing.allocator;
     var input = InputRuntime{};
     defer input.deinit(alloc);
@@ -1968,12 +1954,13 @@ test "the key field, and its row while the key saves, shows in the composer colu
     const model_line = "gpt-5.1";
     const card_hint_four = "1–4 choose now    ↑↓ options    enter answer    esc cancel";
 
-    var card: wait_card.WaitCardPrompt = .{};
+    var card: @import("../../core/agent/question_prompt.zig").QuestionPrompt = .{};
+    defer card.deinit(alloc);
     var status: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = .quota };
     const reason = "Out of credits";
     @memcpy(status.text.bytes[0..reason.len], reason);
     status.text.len = reason.len;
-    _ = card.sync(1, status, "payer");
+    _ = try card.syncFromWait(alloc, 1, status, "payer");
 
     var question = question_prompt.QuestionPrompt{};
     defer question.deinit(alloc);
@@ -2038,7 +2025,7 @@ test "the key field, and its row while the key saves, shows in the composer colu
         switch (case.cover) {
             .none, .approval => {},
             .turn => ctx.stream.active = true,
-            .wait_card => ctx.wait_card = &card,
+            .wait_card => ctx.question = card.projection(),
             .question => ctx.question = question.projection(),
         }
         const shown_approval = if (case.cover == .approval) approval.projection() else no_approval.projection();
@@ -2361,16 +2348,16 @@ test "surface footer keeps the Vercel team query and cursor in bounds at 1 to 4 
 }
 
 test "surface footer renders menus and viewers at 1 to 4 rows with cursor in bounds" {
-    const wait_card = @import("../../core/agent/wait_card.zig");
     const alloc = std.testing.allocator;
     var input = InputRuntime{};
     defer input.deinit(alloc);
-    var card: wait_card.WaitCardPrompt = .{};
+    var card: @import("../../core/agent/question_prompt.zig").QuestionPrompt = .{};
+    defer card.deinit(alloc);
     var status: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = .quota };
     const reason = "Out of credits";
     @memcpy(status.text.bytes[0..reason.len], reason);
     status.text.len = reason.len;
-    _ = card.sync(1, status, "payer");
+    _ = try card.syncFromWait(alloc, 1, status, "payer");
 
     const Surface = enum { composer, slash, help, settings, statusline, wait_card, full_transcript };
     for ([_]u16{ 1, 2, 3, 4 }) |rows| {
@@ -2384,7 +2371,7 @@ test "surface footer renders menus and viewers at 1 to 4 rows with cursor in bou
                 .help => ctx.help_menu.active = true,
                 .settings => ctx.settings_menu.active = true,
                 .statusline => ctx.statusline_menu.active = true,
-                .wait_card => ctx.wait_card = &card,
+                .wait_card => ctx.question = card.projection(),
                 .full_transcript => ctx.transcript_depth = .full,
             }
             var force_redraw = false;

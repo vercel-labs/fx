@@ -1524,6 +1524,18 @@
       ],
       "test_file": "cloud-files.test.ts",
       "requires_tmux": false
+    },
+    {
+      "name": "verify-tui-subagent-wait-card-fuzz",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-subagent-wait-card-fuzz.test.ts"
+      ],
+      "test_file": "tui-subagent-wait-card-fuzz.test.ts",
+      "requires_tmux": true
     }
   ]
 }

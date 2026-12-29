@@ -104,7 +104,6 @@ test {
     _ = @import("core/agent/runtime/vision_executor.zig");
     _ = @import("core/agent/stream_provider.zig");
     _ = @import("core/agent/tool_preparation.zig");
-    _ = @import("core/agent/wait_card.zig");
     _ = @import("core/agent/worker_runtime.zig");
     _ = @import("core/agents/agent.zig");
     _ = @import("core/agents/agents.zig");
@@ -909,7 +908,6 @@ test {
     _ = @import("ui/footer/surface_invalidation.zig");
     _ = @import("ui/footer/usage_presentation.zig");
     _ = @import("ui/footer/viewport.zig");
-    _ = @import("ui/footer/wait_card_ui.zig");
     _ = @import("ui/full_transcript_screen.zig");
     _ = @import("ui/input/native_clear_probe.zig");
     _ = @import("ui/input/runtime.zig");

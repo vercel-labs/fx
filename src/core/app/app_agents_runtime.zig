@@ -11,7 +11,6 @@ const agents = @import("../agents/agents.zig");
 const monitor = @import("../monitor/monitor.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
 const approval_prompt = @import("../permissions/approval_prompt.zig");
-const wait_card = @import("../agent/wait_card.zig");
 const composer_stash = @import("../input/composer_stash.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
@@ -553,7 +552,7 @@ fn instanceStateWithMonitors(
     monitors_enabled: bool,
 ) InstanceState {
     if (agent.approval_prompt.isActive()) return .needs_approval;
-    if (agent.question_prompt.isActive()) return .has_question;
+    if (agent.question_prompt.isActive() and !agent.question_prompt.isWait()) return .has_question;
     if (request_waits) return .needs_you;
     if (worker.inFlight(agent)) return .working;
     if (monitor.supported and worker == .live and monitors_enabled and agent.monitors.activity().count > 0) return .monitoring;
@@ -1779,20 +1778,21 @@ pub fn Runtime(comptime App: type) type {
         /// wait only the person can continue, is lent to that view, so it
         /// shows on the instance's screen too. One is lent at a time, so the
         /// next shows once that one is answered or goes back
-        /// (`tests/tla/subagent/ViewWaits.tla` OldestFirst, OneAtATime). A
-        /// rule a subagent's `/permissions remember` would save is its own,
-        /// so it isn't lent, and nothing is lent behind the alternate screen.
+        /// While an instance is on screen with nothing of its own showing,
+        /// lends the oldest waiting approval, question, or `need_user` wait
+        /// into the view's own `approval_prompt` or `question_prompt`.
         pub fn lendPrompt(app: *App) void {
-            if (app.approval_lender != null or app.question_lender != null or app.wait_card_lender != null) return;
+            if (app.approval_lender != null or app.question_lender != null) return;
             if (alternateScreenOwned(app)) return;
             const borrower = instanceOnScreen(app) orelse return;
-            if (viewPickerHoldsItem(app)) return;
-            if (viewSignInHoldsItem(app)) return;
-            if (viewHookHoldsPick(app, borrower)) return;
-            if (borrower.approval_prompt.isActive() or borrower.question_prompt.isActive() or borrower.wait_card_prompt.isActive()) return;
+            if (viewPickerHoldsItem(app) or viewSignInHoldsItem(app) or viewHookHoldsPick(app, borrower)) return;
+            if (borrower.approval_prompt.isActive() or borrower.question_prompt.isActive()) return;
             var oldest: ?struct { child: *ChildAgent, kind: PromptKind, asked: u64 } = null;
             for (app.child_agents.items) |child| {
                 if (!lendsTo(app, child, borrower)) continue;
+                if (comptime agents.hasAgentField(App, "worker") and @hasDecl(@TypeOf(child.agent.worker), "recoveryAnswerUnsettled")) {
+                    if (child.agent.worker.recoveryAnswerUnsettled()) return;
+                }
                 const approval = &child.agent.approval_prompt;
                 if (approval.isActive() and approval.rule_management == null and !parentRoutedApproval(app, child)) {
                     if (oldest == null or child.approval_asked < oldest.?.asked) oldest = .{ .child = child, .kind = .approval, .asked = child.approval_asked };
@@ -1808,14 +1808,11 @@ pub fn Runtime(comptime App: type) type {
             switch (lent.kind) {
                 .approval => lendApproval(app, borrower, lent.child),
                 .question => lendQuestion(app, borrower, lent.child),
-                .wait => lendWaitCard(app, borrower, lent.child),
+                .wait => lendWaitQuestion(app, borrower, lent.child),
             }
             app.shell.render_requests.request(.modal);
         }
 
-        /// Lends `child`'s question to `borrower`'s prompt, named for the
-        /// subagent. It goes back before anything but the input that edits
-        /// it touches it.
         fn lendQuestion(app: *App, borrower: *AppAgent, child: *ChildAgent) void {
             std.mem.swap(question_prompt.QuestionPrompt, &borrower.question_prompt, &child.agent.question_prompt);
             borrower.question_prompt.asker = child.displayName();
@@ -1823,34 +1820,48 @@ pub fn Runtime(comptime App: type) type {
             debug_trace.eventf("host", "question_lent", .{}, "agent={s}", .{child.id});
         }
 
-        /// Gives a lent question back to the subagent that asked it, and
-        /// returns that subagent.
+        fn lendWaitQuestion(app: *App, borrower: *AppAgent, child: *ChildAgent) void {
+            if (child.wait_asked == 0) return;
+            const status = waitStatusOf(app, child) orelse return;
+            _ = borrower.question_prompt.syncFromWait(app.alloc, child.wait_asked, status, child.displayName()) catch return;
+            app.question_lender = child;
+            debug_trace.eventf("host", "wait_card_lent", .{}, "agent={s}", .{child.id});
+        }
+
         pub fn returnQuestion(app: *App) ?*ChildAgent {
             const child = app.question_lender orelse return null;
             const borrower = rootInstance(app, child);
-            borrower.question_prompt.asker = "";
-            std.mem.swap(question_prompt.QuestionPrompt, &borrower.question_prompt, &child.agent.question_prompt);
+            if (borrower.question_prompt.isWait()) {
+                borrower.question_prompt.discard(app.alloc, "wait_returned");
+            } else {
+                borrower.question_prompt.asker = "";
+                std.mem.swap(question_prompt.QuestionPrompt, &borrower.question_prompt, &child.agent.question_prompt);
+            }
             app.question_lender = null;
             app.shell.render_requests.request(.modal);
             return child;
         }
 
-        /// Ends a lent question its subagent no longer waits on, for
-        /// example because its turn was cancelled.
         pub fn settleLentQuestion(app: *App) void {
             const child = app.question_lender orelse return;
+            const borrower = rootInstance(app, child);
+            if (borrower.question_prompt.isWait()) {
+                const status = if (viewKeepsWait(app, child)) waitStatusOf(app, child) else null;
+                if (status) |s| {
+                    if (borrower.question_prompt.syncFromWait(app.alloc, child.wait_asked, s, child.displayName()) catch false) {
+                        app.shell.render_requests.request(.modal);
+                    }
+                } else _ = returnQuestion(app);
+                return;
+            }
             if (child.agent.worker.hasPendingQuestionBatch()) return;
             _ = returnQuestion(app);
             child.agent.question_prompt.discard(app.alloc, "owner_cleared");
         }
 
-        /// Runs `body`, an answer or a cancel, in the context of the subagent
-        /// whose question `agent`'s prompt shows, so the answer reaches its
-        /// worker and joins its conversation. False when the question is
-        /// `agent`'s own, also while another instance shows a lent one.
         pub fn answerLentQuestion(app: *App, agent: *AppAgent, comptime body: fn (*App, *AppAgent) anyerror!void) !bool {
             const asker = app.question_lender orelse return false;
-            if (agent != rootInstance(app, asker)) return false;
+            if (agent != rootInstance(app, asker) or agent.question_prompt.isWait()) return false;
             const child = returnQuestion(app).?;
             const Answer = struct {
                 fn run(_: void, a: *App, lender: *agents.Agent) anyerror!void {
@@ -1877,15 +1888,16 @@ pub fn Runtime(comptime App: type) type {
         /// footer the same way, so the card waits behind it. The row alone
         /// outlives a cancelled turn, so the wait also needs the worker still
         /// in its turn (`tests/tla/subagent/ViewWaits.tla` NoStaleShown).
-        fn childWaitsForCard(app: *App, child: *ChildAgent) bool {
-            if (app.approval_lender == child or app.question_lender == child) return false;
+        fn childHasLiveWait(app: *App, child: *ChildAgent) bool {
             if (child.agent.question_prompt.isActive()) return false;
             if (!child.agent.worker.isProcessing()) return false;
             if (modelPickerOpenFor(app, child)) return false;
-            // The picker the wait's own answer opened waits for the main loop:
-            // the card is not lent in the pass before it, so it never flashes.
-            if (child.agent.worker.hasPendingModelPicker()) return false;
             return requestWaitsForUser(app, child);
+        }
+
+        fn childWaitsForCard(app: *App, child: *ChildAgent) bool {
+            if (app.approval_lender == child or app.question_lender == child) return false;
+            return childHasLiveWait(app, child);
         }
 
         /// Whether the composer holds the `/model` picker.
@@ -2001,64 +2013,17 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        /// Copies `child`'s wait into `borrower`'s card, named for the
-        /// subagent. The copy takes the wait's stamp, so the view returns it
-        /// when the subagent raises a newer wait.
-        fn lendWaitCard(app: *App, borrower: *AppAgent, child: *ChildAgent) void {
-            if (child.wait_asked == 0) return;
-            const status = waitStatusOf(app, child) orelse return;
-            _ = borrower.wait_card_prompt.sync(child.wait_asked, status, child.displayName());
-            app.wait_card_lender = child;
-            debug_trace.eventf("host", "wait_card_lent", .{}, "agent={s}", .{child.id});
-        }
-
-        /// Gives the card back to the view that holds it, and returns the
-        /// subagent that waits.
-        pub fn returnWaitCard(app: *App) ?*ChildAgent {
-            const child = app.wait_card_lender orelse return null;
-            rootInstance(app, child).wait_card_prompt.clear();
-            app.wait_card_lender = null;
-            app.shell.render_requests.request(.modal);
-            return child;
-        }
-
-        /// Returns the card unless it still copies the subagent's current
-        /// wait, and otherwise re-syncs the copy so the countdown moves. The
-        /// copy goes back when the wait ended, the subagent raised a newer
-        /// one, its wait now shows a prompt, the view has a prompt of its
-        /// own, the person left the view, or the alternate screen took the
-        /// terminal (`FooterQuietForShown`, `HeldUnderAltScreen`). A caller
-        /// runs it in the same pass as `lendPrompt`, so nothing waits for the
-        /// next frame.
-        pub fn settleLentWaitCard(app: *App) void {
-            const child = app.wait_card_lender orelse return;
-            if (!viewKeepsWaitCard(app, child)) {
-                _ = returnWaitCard(app);
-                return;
-            }
-            const borrower = rootInstance(app, child);
-            const status = waitStatusOf(app, child) orelse {
-                _ = returnWaitCard(app);
-                return;
-            };
-            if (borrower.wait_card_prompt.sync(child.wait_asked, status, child.displayName())) {
-                app.shell.render_requests.request(.modal);
-            }
-        }
-
-        fn viewKeepsWaitCard(app: *App, child: *ChildAgent) bool {
+        fn viewKeepsWait(app: *App, child: *ChildAgent) bool {
             if (alternateScreenOwned(app)) return false;
-            // The picker takes the footer, and the card comes back after it
-            // closes, oldest item first.
             if (viewPickerHoldsItem(app)) return false;
             if (viewSignInHoldsItem(app)) return false;
             const borrower = rootInstance(app, child);
-            // So does a pick its hook check still holds.
             if (viewHookHoldsPick(app, borrower)) return false;
             if (instanceOnScreen(app) != borrower) return false;
-            if (borrower.approval_prompt.isActive() or borrower.question_prompt.isActive()) return false;
-            if (borrower.wait_card_prompt.asked != child.wait_asked) return false;
-            return childWaitsForCard(app, child);
+            if (borrower.approval_prompt.isActive()) return false;
+            const wait = borrower.question_prompt.wait orelse return false;
+            if (wait.asked != child.wait_asked) return false;
+            return childHasLiveWait(app, child);
         }
 
         /// Clears the picker target once the view has left that picker,
@@ -2081,20 +2046,8 @@ pub fn Runtime(comptime App: type) type {
         /// where that wait's card would: a subagent's row on its own screen
         /// is that screen's.
         pub fn viewShows(app: *App, child: *const ChildAgent) bool {
-            if (app.approval_lender == child or app.question_lender == child or app.wait_card_lender == child) return true;
+            if (app.approval_lender == child or app.question_lender == child) return true;
             return modelPickerOpenFor(app, child);
-        }
-
-        /// The card `agent` draws, when it holds one and nothing else owns the
-        /// footer. The alternate screen does, so the card waits for it to
-        /// close (`tests/tla/subagent/ViewWaits.tla` HeldUnderAltScreen).
-        pub fn waitCardFor(app: *const App, agent: *const AppAgent) ?*const wait_card.WaitCardPrompt {
-            if (comptime agents.hasAgentField(App, "wait_card_prompt")) {
-                if (alternateScreenOwned(app)) return null;
-                if (!agent.wait_card_prompt.isActive()) return null;
-                return &agent.wait_card_prompt;
-            }
-            return null;
         }
 
         /// Whether `agent`'s own status row waits for a sign-in: the screen's
@@ -2168,8 +2121,12 @@ pub fn Runtime(comptime App: type) type {
         /// The answer arms the Enter guard, because the card hid the view's
         /// draft and the Enter beside it must not submit that draft. False
         /// when no card shows.
-        pub fn answerWaitCard(app: *App, choice: wait_card.Choice) !bool {
-            const child = returnWaitCard(app) orelse return false;
+        /// Runs `choice` on the lent `need_user` wait currently shown in
+        /// `question_prompt`, in the context of the subagent that waits.
+        pub fn answerLentWait(app: *App, choice: question_prompt.WaitChoice) !bool {
+            const asker = app.question_lender orelse return false;
+            if (!rootInstance(app, asker).question_prompt.isWait()) return false;
+            const child = returnQuestion(app).?;
             if (comptime @hasField(App, "wait_card_enter_guard")) app.wait_card_enter_guard.arm(io_mod.milliTimestamp());
             debug_trace.eventf("host", "wait_card_answered", .{}, "agent={s} choice={t}", .{ child.id, choice });
             switch (choice) {
@@ -2715,7 +2672,7 @@ pub fn Runtime(comptime App: type) type {
                     request.origin == .active_session
                 else
                     false;
-                const asks = app.main_agent.question_prompt.isActive();
+                const asks = app.main_agent.question_prompt.isActive() and !app.main_agent.question_prompt.isWait();
                 if (main_waiting or asks or requestWaitsForUser(app, null)) {
                     found = true;
                     state = if (main_waiting) .needs_approval else if (asks) .has_question else .needs_you;
@@ -4061,7 +4018,6 @@ pub fn Runtime(comptime App: type) type {
             };
             if (inBranch(set, app.approval_lender)) _ = returnApproval(app);
             if (inBranch(set, app.question_lender)) _ = returnQuestion(app);
-            if (inBranch(set, app.wait_card_lender)) _ = returnWaitCard(app);
             for (set) |entry| letGoOfModelPickerFor(app, &entry.agent);
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 if (first_host) |host| host.closeTree();
@@ -4437,7 +4393,6 @@ pub fn Runtime(comptime App: type) type {
             // first, to show on its own subagent's screen.
             _ = returnQuestion(app);
             _ = returnApproval(app);
-            _ = returnWaitCard(app);
             const leaving = screenOf(app, app.agent_on_screen);
             const arriving = screenOf(app, target);
             if (leaving == arriving) return;
@@ -4630,13 +4585,8 @@ pub fn Runtime(comptime App: type) type {
         fn stateRead(app: *App, target: ?*ChildAgent, worker: WorkerRead) InstanceState {
             if (target) |child| {
                 if (app.approval_lender == child) return .needs_approval;
-                if (app.question_lender == child) return .has_question;
-                // The view shows this wait in its card, so the row says it
-                // waits and does not ask the person again
-                // (`tests/tla/subagent/ViewWaits.tla` FooterQuietForShown).
+                if (app.question_lender == child) return if (rootInstance(app, child).question_prompt.isWait()) .waiting else .has_question;
                 if (viewShows(app, child)) return .waiting;
-                // A request main answers is main's work, not a wait for the
-                // person, so the list says working, not "needs approval".
                 if (parentRoutedApproval(app, child) and child.agent.approval_prompt.isActive()) return .working;
             }
             const last_end: LastEnd = if (target) |child| (if (child.agent.role == .subagent) child.last_end else .done) else .done;
@@ -4664,7 +4614,8 @@ pub fn Runtime(comptime App: type) type {
             // drains; once the person answered it, no stale card is lent back.
             if (comptime agents.hasAgentField(App, "worker")) {
                 if (comptime @hasDecl(@TypeOf(agent.worker), "recoveryAnswerUnread")) {
-                    if (agent.worker.recoveryAnswerUnread()) return false;
+                    const unsettled = if (comptime @hasDecl(@TypeOf(agent.worker), "recoveryAnswerUnsettled")) agent.worker.recoveryAnswerUnsettled() else false;
+                    if (unsettled or agent.worker.recoveryAnswerUnread()) return false;
                 }
             }
             if (target == app.agent_on_screen) {
@@ -6245,7 +6196,6 @@ pub fn Runtime(comptime App: type) type {
             // A lent prompt is swapped into the view that shows it, so it
             // must be back with the child that owns its bytes before that
             // child's screen is freed.
-            _ = returnWaitCard(app);
             _ = returnQuestion(app);
             _ = returnApproval(app);
             for (app.child_agents.items) |child| {
@@ -7236,7 +7186,6 @@ test "full transcript screen isolation: attach clears while visitScreen preserve
         screen_owner: ?*agents.Agent = null,
         question_lender: ?*ChildAgent = null,
         approval_lender: ?*ChildAgent = null,
-        wait_card_lender: ?*ChildAgent = null,
         instances: struct {
             agents_menu: struct { open: bool = false, draft: ?composer_stash.State = null } = .{},
             first_open: bool = true,

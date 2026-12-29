@@ -8930,6 +8930,7 @@ fn needsUserFailureKind(
     if (failure.needs_account_change) return null;
     if (failure.daily_limit) return .daily_limit;
     if (failure.kind == .quota_exhausted or
+        failure.http_status == .payment_required or
         gateway_error_format.namesOutOfCredits(alloc, failure.detail orelse ""))
     {
         return .quota;
@@ -8996,6 +8997,18 @@ test "an AI Gateway 402 for a balance that is not positive waits as out of credi
             needsUserFailureKind(std.testing.allocator, failure, source),
         );
     }
+}
+
+test "bare HTTP 402 without a quota error code still waits as out of credits" {
+    const failure = agent_stream_provider.Failure{
+        .kind = agent_stream_provider.FailureKind.fromHttpStatus(.payment_required),
+        .http_status = .payment_required,
+        .detail = @constCast("{\"error\":{\"message\":\"Payment required\"}}"),
+    };
+    try std.testing.expectEqual(
+        @as(?runtime_request_recovery.Failure.Kind, .quota),
+        needsUserFailureKind(std.testing.allocator, failure, .ai_gateway_api_key),
+    );
 }
 
 /// The provider's HTTP error detail, clipped, as fx shows it. The clip

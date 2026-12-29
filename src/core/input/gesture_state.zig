@@ -154,6 +154,70 @@ pub fn reset(current: State) ResetTransition {
     };
 }
 
+fn isEnter(byte: u8) bool {
+    return byte == '\r' or byte == '\n';
+}
+
+/// Drops the Enter that follows a card's answer so it cannot submit the draft
+/// the card hid. When a picker the card opened holds keys, Enter is dropped
+/// through `picker_window_ms` (extending on held-key repeats); any other key
+/// disarms the guard.
+pub const EnterGuard = struct {
+    armed: bool = false,
+    armed_ms: i64 = 0,
+
+    pub const picker_window_ms = escape_clear_window_ms;
+
+    pub fn arm(self: *EnterGuard, now_ms: i64) void {
+        self.armed = true;
+        self.armed_ms = now_ms;
+    }
+
+    pub fn disarm(self: *EnterGuard) void {
+        self.armed = false;
+    }
+
+    pub fn dropEnter(self: *EnterGuard, byte: u8) bool {
+        const drop = self.armed and isEnter(byte);
+        self.armed = false;
+        return drop;
+    }
+
+    pub fn dropEnterInWindow(self: *EnterGuard, byte: u8, now_ms: i64) bool {
+        if (!self.armed) return false;
+        if (!isEnter(byte) or now_ms - self.armed_ms > picker_window_ms) {
+            self.armed = false;
+            return false;
+        }
+        if (now_ms > self.armed_ms) self.armed_ms = now_ms;
+        return true;
+    }
+};
+
+test "EnterGuard drops one Enter after an answer and repeats inside picker window" {
+    var guard: EnterGuard = .{};
+    try std.testing.expect(!guard.dropEnter('\r'));
+    guard.arm(100);
+    try std.testing.expect(guard.dropEnter('\r'));
+    try std.testing.expect(!guard.dropEnter('\r'));
+    guard.arm(200);
+    try std.testing.expect(!guard.dropEnter('a'));
+    try std.testing.expect(!guard.dropEnter('\r'));
+    guard.arm(300);
+    try std.testing.expect(guard.dropEnter('\n'));
+
+    const window = EnterGuard.picker_window_ms;
+    guard.arm(100);
+    try std.testing.expect(guard.dropEnterInWindow('\r', 120));
+    try std.testing.expect(guard.dropEnterInWindow('\r', 120 + window));
+    try std.testing.expect(guard.dropEnterInWindow('\n', 120 + window + 30));
+    try std.testing.expect(!guard.dropEnterInWindow('\r', 120 + window + 30 + window + 1));
+    try std.testing.expect(!guard.armed);
+    guard.arm(1_000);
+    try std.testing.expect(!guard.dropEnterInWindow('a', 1_010));
+    try std.testing.expect(!guard.dropEnterInWindow('\r', 1_020));
+}
+
 test "Ctrl-C exit activates only strictly inside its window" {
     const armed = pressCtrlCExit(.{}, 100);
     try std.testing.expectEqual(PressResult.armed, armed.result);

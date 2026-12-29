@@ -2278,7 +2278,7 @@ pub fn Runtime(comptime App: type) type {
                                 if (!isSubagent(app, agent)) app.returnLentQuestion();
                             }
                             const was_active = agent.question_prompt.isActive();
-                            agent.question_prompt.syncFrom(app.alloc, question_snapshot.entries) catch |err| {
+                            agent.question_prompt.syncFromOptions(app.alloc, question_snapshot.entries, question_snapshot.source != .route_recovery) catch |err| {
                                 try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
                                 drain_owns_current = false;
                                 return err;
@@ -2318,6 +2318,7 @@ pub fn Runtime(comptime App: type) type {
                             drain_owns_current = false;
                             break :events;
                         }
+                        if (comptime @hasDecl(@TypeOf(agent.worker), "noteRecoveryStatusShown")) agent.worker.noteRecoveryStatusShown();
                         try handlers.open_model_picker(handlers.ctx);
                         app.shell.render_requests.request(.modal);
                     },
@@ -2336,6 +2337,7 @@ pub fn Runtime(comptime App: type) type {
                             drain_owns_current = false;
                             break :events;
                         }
+                        if (comptime @hasDecl(@TypeOf(agent.worker), "noteRecoveryStatusShown")) agent.worker.noteRecoveryStatusShown();
                         try handlers.open_provider_picker(handlers.ctx);
                         app.shell.render_requests.request(.modal);
                     },

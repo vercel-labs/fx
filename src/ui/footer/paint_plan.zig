@@ -31,7 +31,6 @@ const fork_menu_presentation = @import("fork_menu_presentation.zig");
 const agents_menu_presentation = @import("agents_menu_presentation.zig");
 const usage_presentation = @import("usage_presentation.zig");
 const question_ui = @import("question_ui.zig");
-const wait_card_ui = @import("wait_card_ui.zig");
 const render_input = @import("render_input.zig");
 const row_text = @import("row_text.zig");
 const list_window = @import("../../core/shared/list_window.zig");
@@ -246,9 +245,7 @@ pub fn composeFooterFrame(
     const approval_active = input.approval != null;
     const question_projection = if (!approval_active) ctx.question else null;
     const question_active = question_projection != null;
-    const wait_card = if (!approval_active and !question_active) ctx.wait_card else null;
-    const wait_card_active = wait_card != null;
-    const compact_command_menu = if (!approval_active and !question_active and !wait_card_active)
+    const compact_command_menu = if (!approval_active and !question_active)
         render_input.activeCompactCommandMenu(ctx)
     else
         null;
@@ -299,7 +296,7 @@ pub fn composeFooterFrame(
         cursor_col = cursor.col;
     }
 
-    if (input.picker_rows > 0 and (approval_active or question_active or wait_card_active or compact_command_active or input.show_picker)) {
+    if (input.picker_rows > 0 and (approval_active or question_active or compact_command_active or input.show_picker)) {
         if (input.input_visible) {
             var picker_divider = try row_text.composeDividerRow(alloc, shell.layout.cols);
             try pushFooterBandRow(alloc, &frame, plan, rows.picker_divider, &picker_divider);
@@ -319,19 +316,6 @@ pub fn composeFooterFrame(
             }
         } else if (question_projection) |projection| {
             try pushQuestionPanelRows(alloc, &frame, plan, rows.picker_start, input.picker_rows, projection, shell.layout.cols);
-        } else if (wait_card) |card| {
-            const text = try wait_card_ui.composePanelText(alloc, card, shell.layout.cols, input.picker_rows);
-            defer alloc.free(text);
-            var line_start: usize = 0;
-            var card_row_index: u16 = 0;
-            while (card_row_index < input.picker_rows) : (card_row_index += 1) {
-                const line = question_ui.nextPanelLine(text, &line_start);
-                var card_row: std.ArrayList(u8) = .empty;
-                defer card_row.deinit(alloc);
-                try row_text.appendClipped(alloc, &card_row, line, shell.layout.cols);
-                try card_row.appendSlice(alloc, ui_render.reset_style);
-                try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + card_row_index, &card_row);
-            }
         } else if (compact_command_menu) |menu| {
             var menu_row_index: u16 = 0;
             while (menu_row_index < input.picker_rows) : (menu_row_index += 1) {
@@ -607,7 +591,7 @@ pub fn composeFooterFrame(
         }
     }
 
-    const needs_bottom_divider = !input.input_visible or approval_active or question_active or wait_card_active or compact_command_active or input.show_picker;
+    const needs_bottom_divider = !input.input_visible or approval_active or question_active or compact_command_active or input.show_picker;
     var bottom_row: std.ArrayList(u8) = if (needs_bottom_divider)
         try row_text.composeDividerRow(alloc, shell.layout.cols)
     else
@@ -678,21 +662,7 @@ pub fn composeFooterFrame(
         try input_presentation.composeUsageMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, ctx.usage_menu)
     else if (input.show_picker and input.picker_kind == .slash and input.slash_menu_layout != null)
         try input_presentation.composeSlashMenuHintRow(alloc, shell.layout.cols)
-    else if (wait_card) |card| blk: {
-        var card_view: wait_card_ui.View = undefined;
-        try wait_card_ui.viewFor(card, &card_view);
-        var hint_ctx = ctx;
-        hint_ctx.question = question_ui.panelProjection(card_view.panel);
-        hint_ctx.wait_card = null;
-        hint_row_is_status_line = true;
-        break :blk try input_presentation.composeHintRow(
-            alloc,
-            approval_active,
-            hint_ctx,
-            signInOnScreen(input),
-            shell.layout.cols,
-        );
-    } else blk: {
+    else blk: {
         hint_row_is_status_line = true;
         danger_status_visible = input_presentation.dangerStatusText(
             approval_active,

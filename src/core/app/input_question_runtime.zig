@@ -78,7 +78,14 @@ pub fn QuestionRuntime(comptime App: type) type {
             }
         }
 
+        fn answerWaitIfActive(app: *App, agent: *AppAgent, choice: question_prompt.WaitChoice) !bool {
+            if (!agent.question_prompt.isWait()) return false;
+            if (comptime @hasDecl(App, "answerLentWait")) _ = try app.answerLentWait(choice) else agent.question_prompt.discard(app.alloc, "wait");
+            return true;
+        }
+
         pub fn cancelQuestionPrompt(app: *App, agent: *AppAgent) !void {
+            if (try answerWaitIfActive(app, agent, .cancel)) return;
             if (comptime @hasDecl(App, "answerLentQuestion")) {
                 if (try app.answerLentQuestion(agent, cancelQuestionPrompt)) return;
             }
@@ -109,6 +116,11 @@ pub fn QuestionRuntime(comptime App: type) type {
         }
 
         pub fn submitQuestionBatch(app: *App, agent: *AppAgent) !void {
+            if (agent.question_prompt.isWait()) {
+                const e = agent.question_prompt.entries.items[0];
+                _ = try answerWaitIfActive(app, agent, agent.question_prompt.waitChoiceAt(e.confirmed_choice_index orelse e.choice_index) orelse .cancel);
+                return;
+            }
             if (comptime @hasDecl(App, "answerLentQuestion")) {
                 if (try app.answerLentQuestion(agent, submitQuestionBatch)) return;
             }

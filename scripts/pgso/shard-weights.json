@@ -116,6 +116,7 @@
     "verify-tui-startup": 112,
     "verify-tui-status-session": 83,
     "verify-tui-subagent-failure-diagnostics": 45,
+    "verify-tui-subagent-wait-card-fuzz": 45,
     "verify-tui-terminal-replies-composer": 20,
     "verify-tui-terminal-tool": 82,
     "verify-tui-theme-hold": 8,
