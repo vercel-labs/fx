@@ -405,6 +405,8 @@ pub const EffectiveToolProjection = struct {
     /// slice storage is owned by this projection.
     advertised_functions: []const model_tool_schema.FunctionSchema,
     custom_guidance: []u8,
+    /// Owned by this projection; freed in `deinit`.
+    profile_guidance: []u8 = &.{},
     /// The built-in tools behind toolbox that this agent may use: the ones
     /// `Options.behind_toolbox` names that would be offered if they were
     /// direct. Toolbox lists, searches, opens, and runs only these. Borrowed
@@ -416,6 +418,7 @@ pub const EffectiveToolProjection = struct {
         alloc.free(self.toolbox_builtins);
         alloc.free(self.advertised_functions);
         alloc.free(self.custom_guidance);
+        alloc.free(self.profile_guidance);
         self.* = undefined;
     }
 };
@@ -515,6 +518,9 @@ fn buildToolProjection(alloc: Allocator, tool_set: tool_set_contract.ToolSet, ki
 
     const custom_guidance = try guidance_out.toOwnedSlice();
     errdefer alloc.free(custom_guidance);
+    if (containsName(advertised_names.items, "subagent") and hasAdvertisedProfiles(options.subagent_profiles)) try writeProfileGuidance(&guidance_out.writer, options.subagent_profiles);
+    const profile_guidance = try guidance_out.toOwnedSlice();
+    errdefer alloc.free(profile_guidance);
     const names = try advertised_names.toOwnedSlice(alloc);
     errdefer alloc.free(names);
     const functions = try advertised_functions.toOwnedSlice(alloc);
@@ -524,6 +530,7 @@ fn buildToolProjection(alloc: Allocator, tool_set: tool_set_contract.ToolSet, ki
         .advertised_names = names,
         .advertised_functions = functions,
         .custom_guidance = custom_guidance,
+        .profile_guidance = profile_guidance,
         .toolbox_builtins = toolbox_builtins,
     };
 }
@@ -580,14 +587,6 @@ fn appendBuiltinTool(
     try advertised_names.append(alloc, tool.name);
     if (!tool.provider_executed and tool.write_provider_advertisement_fn == null) {
         try advertised_functions.append(alloc, tool.model_schema);
-    }
-    if (std.mem.eql(u8, tool.name, "subagent") and hasAdvertisedProfiles(options.subagent_profiles)) {
-        if (first_custom_guidance.*) {
-            first_custom_guidance.* = false;
-        } else {
-            try guidance_writer.writeAll("\n\n");
-        }
-        try writeProfileGuidance(guidance_writer, options.subagent_profiles);
     }
     if (tool.write_provider_advertisement_fn != null) {
         if (first_custom_guidance.*) {

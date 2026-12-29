@@ -2372,6 +2372,7 @@ pub fn Runtime(comptime App: type) type {
                 else
                     .{},
                 .custom_tool_guidance = tool_projection.custom_guidance,
+                .subagent_profile_guidance = tool_projection.profile_guidance,
                 .agent_step_limit = app.agent_step_limit,
                 .cancel_flag = &agent.worker.worker_cancel_requested,
                 .recovery_continue_flag = &agent.worker.recovery_continue_requested,

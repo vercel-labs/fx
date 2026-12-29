@@ -134,6 +134,10 @@ pub const Agent = struct {
     /// requests keep and each turn checks for changes. Owned by the agent and
     /// freed with its allocator in `dropHistory` and `deinit`.
     sent_rules: sent_rules.SentRules = .{},
+    /// Frozen profile guidance for the `subagent` tool. Owned by the agent,
+    /// freed with its allocator in `clearHistory`, `restoreHistory`, and
+    /// `deinit`, and kept across `dropHistory`.
+    subagent_profile_guidance: ?[]u8 = null,
 
     /// Initializes every field to its declared default in place so callers do
     /// not materialize a full `Agent` aggregate or copy `image_refusals`'s
@@ -222,6 +226,8 @@ pub const Agent = struct {
         self.dropHistory(alloc);
         // A new conversation lists what the toolbox holds now.
         self.toolbox_menu.clear(alloc);
+        if (self.subagent_profile_guidance) |g| alloc.free(g);
+        self.subagent_profile_guidance = null;
         // The new conversation's instructions and tools can differ, so its
         // first request measures its own fixed part.
         self.request_fixed_tokens = null;
@@ -626,6 +632,8 @@ pub const Agent = struct {
         // restores the one `history` saved, or renders one
         // (`tests/tla/toolbox/Toolbox.tla` Resume).
         self.toolbox_menu.clear(alloc);
+        if (self.subagent_profile_guidance) |g| alloc.free(g);
+        self.subagent_profile_guidance = null;
         self.fresh = false;
     }
 };
