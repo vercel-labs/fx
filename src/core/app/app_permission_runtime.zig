@@ -440,9 +440,9 @@ pub fn Runtime(comptime App: type) type {
         fn applySelectMode(app: *App, agent: *AppAgent, mode: types.PermissionMode) !void {
             setMode(app, agent, mode);
             if (comptime @hasDecl(App, "persistAcceptedPermissionMode")) {
-                try app.persistAcceptedPermissionMode(mode);
+                if (!isSubagent(app, agent)) try app.persistAcceptedPermissionMode(mode);
             }
-            try finalizeModePreference(app);
+            try finalizeModePreference(app, agent);
         }
 
         pub fn toggleMode(app: *App, agent: *AppAgent) !void {
@@ -455,11 +455,22 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// `/permissions reset` on `agent`'s screen: its permission owner goes
-        /// back to ask with no session approvals. The mode change the reset makes
-        /// (to ask) waits for a ConfigChange hook as `trySelectMode` does.
-        /// `refused` means nothing changed.
+        /// back to ask with no session approvals, and a subagent's own screen
+        /// override is cleared. The mode change the reset makes (to ask) waits
+        /// for a ConfigChange hook gated against the looser of the owner's and
+        /// `agent`'s modes as `trySelectMode` does. `refused` means nothing changed.
         pub fn tryReset(app: *App, agent: *AppAgent, origin: ChangeOrigin) !ModeChange {
-            const current = modeOf(app, agent);
+            const owner = permissionOwner(app, agent);
+            const owner_mode = modeOf(app, owner);
+            const current = if (owner == agent or owner_mode == .yolo) owner_mode else blk: {
+                const agent_mode = modeOf(app, agent);
+                break :blk if (owner_mode == .auto and agent_mode == .yolo)
+                    .yolo
+                else if (owner_mode != .ask)
+                    owner_mode
+                else
+                    agent_mode;
+            };
             if (current != .ask) {
                 if (try gateModeChange(app, agent, .{
                     .old = current,
@@ -553,9 +564,10 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn resetNow(app: *App, agent: *AppAgent) !void {
+            const owner = permissionOwner(app, agent);
+            const subagent = isSubagent(app, agent);
             lockAuthority(app);
             if (comptime per_instance) {
-                const owner = permissionOwner(app, agent);
                 owner.permission_mode = .ask;
                 if (comptime agents.hasAgentField(App, "permission_mode_chosen")) owner.permission_mode_chosen = true;
                 permissions.clearAllowedTools(app.alloc, &owner.session_grants);
@@ -563,14 +575,21 @@ pub fn Runtime(comptime App: type) type {
                 app.permission_engine.mode = .ask;
                 app.permission_engine.clear(app.alloc);
             }
+            const cleared = if (comptime own_mode_supported) blk: {
+                if (!subagent) break :blk false;
+                const had = agent.permission_mode != null;
+                agent.permission_mode = null;
+                break :blk had;
+            } else false;
             updateYoloWarningForMode(app);
             unlockAuthority(app);
+            debug_trace.eventf("permission", "permission_reset", .{}, "v=1 subagent={} override_cleared={}", .{ subagent, cleared });
             try app_worker_runtime.Runtime(App).syncQueuedPromptPermissionState(
                 app,
-                agent,
-                livePermissionSnapshot(app, agent),
+                owner,
+                livePermissionSnapshot(app, owner),
             );
-            try finalizeModePreference(app);
+            try finalizeModePreference(app, owner);
         }
 
         fn syncQueuedPermissionSnapshot(app: *App, agent: *AppAgent) void {
@@ -641,18 +660,19 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        fn finalizeModePreference(app: *App) !void {
-            try persistModePreference(app);
+        fn finalizeModePreference(app: *App, agent: *AppAgent) !void {
+            try persistModePreference(app, agent);
             debug_trace.logf(
                 "permission",
                 "interactive_permission_mode_selected mode={s}",
-                .{permissions.permissionModeLabel(currentMode(app))},
+                .{permissions.permissionModeLabel(modeOf(app, agent))},
             );
             app.shell.render_requests.request(.footer);
         }
 
-        fn persistModePreference(app: *App) !void {
-            const mode = currentMode(app);
+        fn persistModePreference(app: *App, agent: *AppAgent) !void {
+            if (isSubagent(app, agent)) return;
+            const mode = modeOf(app, agent);
             if (comptime @hasDecl(App, "persistPermissionModePreference")) {
                 try app.persistPermissionModePreference(mode);
                 return;
@@ -932,4 +952,533 @@ test "app_permission_runtime reset clears grants before syncing permission state
     try std.testing.expectEqual(@as(?types.PermissionMode, .ask), snapshot.synced_state_mode);
     try std.testing.expectEqual(@as(usize, 0), snapshot.synced_state_grant_count);
     try std.testing.expectEqual(@as(usize, 1), snapshot.state_sync_count);
+}
+
+test "app_permission_runtime per-instance reset, gating, persistence, isolation, and fuzz" {
+    const F = struct {
+        const Rt = Runtime(PerInstanceApp);
+
+        const FakeSessionId = struct {
+            value: []const u8,
+            pub fn id(self: @This()) []const u8 {
+                return self.value;
+            }
+        };
+
+        const FakeSessionPersistence = struct {
+            v2: ?FakeSessionId = .{ .value = "sess-1" },
+            js_host_session: ?struct { state: struct { id: []const u8 } } = null,
+        };
+
+        const FakeHookGate = struct {
+            const HookLifecycle = @typeInfo(@TypeOf(app_hook_gate_runtime.State.begin)).@"fn".param_types[1].?;
+            const HookView = @FieldType(HookLifecycle, "view");
+            const HookResult = @FieldType(app_hook_gate_runtime.Taken, "result");
+            const HookOutcome = @FieldType(HookResult, "outcome");
+
+            enabled: bool = false,
+            begin_count: usize = 0,
+            last_change: ?app_hook_gate_runtime.PermissionModeChange = null,
+            last_agent_key: ?usize = null,
+            last_session_id: ?[]const u8 = null,
+
+            pub fn begin(
+                self: *FakeHookGate,
+                _: HookLifecycle,
+                change: app_hook_gate_runtime.Change,
+                agent_key: usize,
+                session_id: ?[]const u8,
+            ) !bool {
+                if (!self.enabled) return false;
+                self.begin_count += 1;
+                self.last_change = change.permission_mode;
+                self.last_agent_key = agent_key;
+                self.last_session_id = session_id;
+                return true;
+            }
+
+            fn take(self: *const FakeHookGate, outcome: HookOutcome) app_hook_gate_runtime.Taken {
+                return .{
+                    .arena = std.heap.ArenaAllocator.init(std.testing.allocator),
+                    .change = .{ .permission_mode = self.last_change.? },
+                    .agent_key = self.last_agent_key,
+                    .session_id = self.last_session_id,
+                    .result = .{
+                        .outcome = outcome,
+                        .arena = std.heap.ArenaAllocator.init(std.testing.allocator),
+                    },
+                };
+            }
+        };
+
+        const PerInstanceAgent = struct {
+            role: agents.Role = .instance,
+            root_instance: ?*PerInstanceAgent = null,
+            permission_mode: ?types.PermissionMode = .ask,
+            permission_mode_chosen: bool = false,
+            session_grants: std.ArrayList(types.PermissionGrant) = .empty,
+            child_run: ?agents.ChildRun = null,
+            worker: TestWorker = .{},
+            session_persistence: FakeSessionPersistence = .{},
+        };
+
+        const PerInstanceApp = struct {
+            alloc: std.mem.Allocator,
+            permission_engine: permissions.PermissionEngine = .{},
+            permission_state: State = .{},
+            main_agent: PerInstanceAgent = .{},
+            screen_owner: ?*PerInstanceAgent = null,
+            workspace_root: []const u8 = "/tmp/workspace",
+            lifecycle_view: FakeHookGate.HookView = FakeHookGate.HookView.empty(),
+            hook_gate: FakeHookGate = .{},
+            shell: struct {
+                render_requests: render_request.RenderRequestState = .{},
+            } = .{},
+            pref_persist_count: usize = 0,
+            last_pref_mode: ?types.PermissionMode = null,
+            accepted_persist_count: usize = 0,
+            last_accepted_mode: ?types.PermissionMode = null,
+            notice_count: usize = 0,
+            last_notice_buf: [256]u8 = undefined,
+            last_notice_len: usize = 0,
+
+            fn deinit(self: *PerInstanceApp, extras: []const *PerInstanceAgent) void {
+                Rt.deinitSessionGrants(self, &self.main_agent);
+                for (extras) |extra| Rt.deinitSessionGrants(self, extra);
+                self.permission_engine.deinit(self.alloc);
+            }
+
+            pub fn persistPermissionModePreference(self: *PerInstanceApp, mode: types.PermissionMode) !void {
+                self.pref_persist_count += 1;
+                self.last_pref_mode = mode;
+            }
+
+            pub fn persistAcceptedPermissionMode(self: *PerInstanceApp, mode: types.PermissionMode) !void {
+                self.accepted_persist_count += 1;
+                self.last_accepted_mode = mode;
+            }
+
+            pub fn writeDomainNotice(self: *PerInstanceApp, notice: types.SemanticNotice, _: bool) !void {
+                self.notice_count += 1;
+                const n = @min(notice.body.len, self.last_notice_buf.len);
+                @memcpy(self.last_notice_buf[0..n], notice.body[0..n]);
+                self.last_notice_len = n;
+            }
+
+            fn lastNotice(self: *const PerInstanceApp) []const u8 {
+                return self.last_notice_buf[0..self.last_notice_len];
+            }
+        };
+
+        fn modeRank(mode: types.PermissionMode) u8 {
+            return switch (mode) {
+                .ask => 0,
+                .auto => 1,
+                .yolo => 2,
+            };
+        }
+
+        fn looserMode(a: types.PermissionMode, b: types.PermissionMode) types.PermissionMode {
+            return if (modeRank(a) >= modeRank(b)) a else b;
+        }
+
+        fn nextModeInCycle(mode: types.PermissionMode) types.PermissionMode {
+            return switch (mode) {
+                .ask => .auto,
+                .auto => .yolo,
+                .yolo => .ask,
+            };
+        }
+
+        fn finishFakeGate(app: *PerInstanceApp, outcome: FakeHookGate.HookOutcome) !void {
+            var taken = app.hook_gate.take(outcome);
+            defer taken.deinit();
+            try Rt.finishGatedChange(app, &taken);
+        }
+
+        fn testTryResetPairs() !void {
+            try std.testing.expect(Rt.own_mode_supported);
+            try std.testing.expect(Rt.per_instance);
+
+            const modes = [_]types.PermissionMode{ .ask, .auto, .yolo };
+            for (modes) |owner_mode| {
+                for (modes) |sub_mode| {
+                    var app = PerInstanceApp{
+                        .alloc = std.testing.allocator,
+                        .hook_gate = .{ .enabled = true },
+                    };
+                    var sub = PerInstanceAgent{
+                        .role = .subagent,
+                        .root_instance = &app.main_agent,
+                        .permission_mode = sub_mode,
+                        .session_persistence = .{ .v2 = .{ .value = "sub-sess" } },
+                    };
+                    defer app.deinit(&.{&sub});
+                    app.main_agent.permission_mode = owner_mode;
+                    app.screen_owner = &sub;
+                    try Rt.allowForSession(&app, &sub, "run_command", "/tmp/workspace::ls", 0);
+
+                    const expected_old = looserMode(owner_mode, sub_mode);
+                    const outcome = try Rt.tryReset(&app, &sub, .typed);
+                    if (expected_old == .ask) {
+                        try std.testing.expectEqual(ModeChange.applied, outcome);
+                        try std.testing.expectEqual(@as(usize, 0), app.hook_gate.begin_count);
+                        try std.testing.expectEqual(@as(?types.PermissionMode, null), sub.permission_mode);
+                        try std.testing.expectEqual(@as(?types.PermissionMode, .ask), app.main_agent.permission_mode);
+                        try std.testing.expectEqual(@as(usize, 0), app.main_agent.session_grants.items.len);
+                    } else {
+                        try std.testing.expectEqual(ModeChange.pending, outcome);
+                        try std.testing.expectEqual(@as(usize, 1), app.hook_gate.begin_count);
+                        try std.testing.expectEqual(@as(?usize, @intFromPtr(&sub)), app.hook_gate.last_agent_key);
+                        const change = app.hook_gate.last_change.?;
+                        try std.testing.expectEqual(expected_old, change.old);
+                        try std.testing.expectEqualStrings(expected_old.label(), change.old.label());
+                        try std.testing.expectEqual(types.PermissionMode.ask, change.target);
+                        try std.testing.expect(change.reset);
+                        if (owner_mode == .auto and sub_mode == .yolo) {
+                            try std.testing.expectEqualStrings("full-access", change.old.label());
+                        }
+
+                        // Refusal leaves state, grants, worker sync, and preference untouched.
+                        try finishFakeGate(&app, .refused);
+                        try std.testing.expectEqual(@as(?types.PermissionMode, owner_mode), app.main_agent.permission_mode);
+                        try std.testing.expectEqual(@as(?types.PermissionMode, sub_mode), sub.permission_mode);
+                        try std.testing.expectEqual(@as(usize, 1), app.main_agent.session_grants.items.len);
+                        try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.state_sync_count);
+                        try std.testing.expectEqual(@as(usize, 0), app.pref_persist_count);
+                    }
+                }
+            }
+        }
+
+        fn testSubagentResetAndPersistence() !void {
+            var trace = try debug_trace.TestTraceFile.start(std.testing.allocator, "perm-reset.log", "permission,host");
+            defer trace.deinit(std.testing.allocator);
+
+            var app = PerInstanceApp{ .alloc = std.testing.allocator };
+            var sub = PerInstanceAgent{
+                .role = .subagent,
+                .root_instance = &app.main_agent,
+                .permission_mode = null,
+            };
+            defer app.deinit(&.{&sub});
+
+            app.main_agent.permission_mode = .yolo;
+            Rt.initializeYoloWarning(&app);
+            try std.testing.expect(Rt.yoloWarningActive(&app));
+            app.screen_owner = &sub;
+
+            // Subagent selectMode and toggleMode never mutate owner or persist preference.
+            try std.testing.expectEqual(ModeChange.applied, try Rt.trySelectMode(&app, &sub, .auto, .typed));
+            try std.testing.expectEqual(@as(?types.PermissionMode, .yolo), app.main_agent.permission_mode);
+            try std.testing.expectEqual(@as(?types.PermissionMode, .auto), sub.permission_mode);
+            try std.testing.expectEqual(@as(usize, 0), app.pref_persist_count);
+            try std.testing.expectEqual(@as(usize, 0), app.accepted_persist_count);
+
+            try Rt.toggleMode(&app, &sub);
+            try std.testing.expectEqual(@as(?types.PermissionMode, .yolo), sub.permission_mode);
+            try std.testing.expectEqual(@as(usize, 0), app.pref_persist_count);
+            try std.testing.expectEqual(@as(usize, 0), app.accepted_persist_count);
+
+            try Rt.allowForSession(&app, &sub, "run_command", "/tmp/workspace::git status", 0);
+            try std.testing.expectEqual(@as(usize, 1), app.main_agent.session_grants.items.len);
+
+            try std.testing.expectEqual(ModeChange.applied, try Rt.tryReset(&app, &sub, .typed));
+            try std.testing.expectEqual(@as(?types.PermissionMode, null), sub.permission_mode);
+            try std.testing.expectEqual(@as(?types.PermissionMode, .ask), app.main_agent.permission_mode);
+            try std.testing.expect(app.main_agent.permission_mode_chosen);
+            try std.testing.expectEqual(@as(usize, 0), app.main_agent.session_grants.items.len);
+            try std.testing.expect(!Rt.yoloWarningActive(&app));
+            try std.testing.expectEqual(@as(usize, 1), app.main_agent.worker.state_sync_count);
+            try std.testing.expectEqual(@as(?types.PermissionMode, .ask), app.main_agent.worker.synced_state_mode);
+            try std.testing.expectEqual(@as(usize, 0), sub.worker.state_sync_count);
+            try std.testing.expectEqual(@as(usize, 1), app.pref_persist_count);
+            try std.testing.expectEqual(@as(?types.PermissionMode, .ask), app.last_pref_mode);
+            try std.testing.expectEqual(@as(usize, 0), app.accepted_persist_count);
+
+            // Second reset with no override records override_cleared=false.
+            try std.testing.expectEqual(ModeChange.applied, try Rt.tryReset(&app, &sub, .typed));
+            try std.testing.expectEqual(@as(usize, 2), app.main_agent.worker.state_sync_count);
+            try std.testing.expectEqual(@as(usize, 0), sub.worker.state_sync_count);
+
+            const log = try trace.finish(std.testing.allocator, 64 * 1024);
+            defer std.testing.allocator.free(log);
+            const first_reset = std.mem.find(u8, log, "event=permission_reset v=1 subagent=true override_cleared=true") orelse return error.TestUnexpectedResult;
+            const second_reset = std.mem.find(u8, log, "event=permission_reset v=1 subagent=true override_cleared=false") orelse return error.TestUnexpectedResult;
+            try std.testing.expect(first_reset < second_reset);
+        }
+
+        fn testSecondInstanceAndScreenSwitchDrop() !void {
+            var app = PerInstanceApp{ .alloc = std.testing.allocator };
+            var inst2 = PerInstanceAgent{
+                .role = .instance,
+                .permission_mode = .auto,
+                .session_persistence = .{ .v2 = .{ .value = "inst2-sess" } },
+            };
+            var sub2 = PerInstanceAgent{
+                .role = .subagent,
+                .root_instance = &inst2,
+                .permission_mode = .yolo,
+                .session_persistence = .{ .v2 = .{ .value = "sub2-sess" } },
+            };
+            defer app.deinit(&.{ &inst2, &sub2 });
+            app.main_agent.permission_mode = .yolo;
+            try Rt.allowForSession(&app, &app.main_agent, "run_command", "/tmp/workspace::main", 0);
+            try Rt.allowForSession(&app, &sub2, "run_command", "/tmp/workspace::inst2", 0);
+
+            // Pending reset on sub2 dropped when user switches screens before hook finishes.
+            app.hook_gate.enabled = true;
+            app.screen_owner = &sub2;
+            try std.testing.expectEqual(ModeChange.pending, try Rt.tryReset(&app, &sub2, .typed));
+            app.screen_owner = &app.main_agent;
+            try finishFakeGate(&app, .allowed);
+            try std.testing.expect(app.notice_count > 0);
+            try std.testing.expect(app.lastNotice().len > 0);
+            try std.testing.expectEqual(@as(?types.PermissionMode, .yolo), sub2.permission_mode);
+            try std.testing.expectEqual(@as(?types.PermissionMode, .auto), inst2.permission_mode);
+            try std.testing.expectEqual(@as(usize, 1), inst2.session_grants.items.len);
+            try std.testing.expectEqual(@as(usize, 0), app.pref_persist_count);
+
+            // Accepted reset on sub2 resets inst2 and persists ask without touching main_agent.
+            app.hook_gate.enabled = false;
+            app.screen_owner = &sub2;
+            try std.testing.expectEqual(ModeChange.applied, try Rt.tryReset(&app, &sub2, .typed));
+            try std.testing.expectEqual(@as(?types.PermissionMode, null), sub2.permission_mode);
+            try std.testing.expectEqual(@as(?types.PermissionMode, .ask), inst2.permission_mode);
+            try std.testing.expectEqual(@as(usize, 0), inst2.session_grants.items.len);
+            try std.testing.expectEqual(@as(usize, 1), inst2.worker.state_sync_count);
+            try std.testing.expectEqual(@as(usize, 0), sub2.worker.state_sync_count);
+            try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.state_sync_count);
+            try std.testing.expectEqual(@as(?types.PermissionMode, .yolo), app.main_agent.permission_mode);
+            try std.testing.expectEqual(@as(usize, 1), app.main_agent.session_grants.items.len);
+            try std.testing.expectEqual(@as(usize, 1), app.pref_persist_count);
+            try std.testing.expectEqual(@as(?types.PermissionMode, .ask), app.last_pref_mode);
+
+            // Selecting mode on second root instance still persists both hooks and leaves main untouched.
+            app.screen_owner = &inst2;
+            try std.testing.expectEqual(ModeChange.applied, try Rt.trySelectMode(&app, &inst2, .auto, .typed));
+            try std.testing.expectEqual(@as(?types.PermissionMode, .auto), inst2.permission_mode);
+            try std.testing.expectEqual(@as(?types.PermissionMode, .yolo), app.main_agent.permission_mode);
+            try std.testing.expectEqual(@as(usize, 2), app.pref_persist_count);
+            try std.testing.expectEqual(@as(?types.PermissionMode, .auto), app.last_pref_mode);
+            try std.testing.expectEqual(@as(usize, 1), app.accepted_persist_count);
+            try std.testing.expectEqual(@as(?types.PermissionMode, .auto), app.last_accepted_mode);
+        }
+
+        fn testFuzzInvariants() !void {
+            const seeds = [_]u64{ 0x1020_3040, 0x55aa_1337, 0xdead_beef, 0x9e37_79b9 };
+            const modes = [_]types.PermissionMode{ .ask, .auto, .yolo };
+            const GatePolicy = enum(u8) { immediate, allow, refuse, drop_on_switch };
+
+            for (seeds) |seed| {
+                var prng = std.Random.DefaultPrng.init(seed);
+                const rng = prng.random();
+                var app = PerInstanceApp{ .alloc = std.testing.allocator };
+                var inst2 = PerInstanceAgent{ .role = .instance, .permission_mode = .ask, .session_persistence = .{ .v2 = .{ .value = "i2" } } };
+                var sub1 = PerInstanceAgent{ .role = .subagent, .root_instance = &app.main_agent, .permission_mode = null, .session_persistence = .{ .v2 = .{ .value = "s1" } } };
+                var sub2 = PerInstanceAgent{ .role = .subagent, .root_instance = &app.main_agent, .permission_mode = null, .session_persistence = .{ .v2 = .{ .value = "s2" } } };
+                var sub_i2 = PerInstanceAgent{ .role = .subagent, .root_instance = &inst2, .permission_mode = null, .session_persistence = .{ .v2 = .{ .value = "si2" } } };
+                defer app.deinit(&.{ &inst2, &sub1, &sub2, &sub_i2 });
+
+                const list = [_]*PerInstanceAgent{ &app.main_agent, &inst2, &sub1, &sub2, &sub_i2 };
+                const owner_idx = [_]usize{ 0, 1, 0, 0, 1 };
+                var screen: usize = 0;
+                var owner_mode = [_]types.PermissionMode{ .ask, .ask };
+                var sub_override = [_]?types.PermissionMode{ null, null, null };
+                var grants = [_]usize{ 0, 0 };
+                var state_syncs = [_]usize{ 0, 0 };
+                var pref_count: usize = 0;
+                var last_pref: ?types.PermissionMode = null;
+                var accepted_count: usize = 0;
+                var last_accepted: ?types.PermissionMode = null;
+                var policy: GatePolicy = .immediate;
+                app.screen_owner = list[screen];
+
+                for (0..64) |_| {
+                    const op = rng.uintLessThan(u8, 6);
+                    switch (op) {
+                        0 => {
+                            screen = rng.uintLessThan(usize, list.len);
+                            app.screen_owner = list[screen];
+                        },
+                        1, 2 => {
+                            const oi = owner_idx[screen];
+                            const is_sub = screen >= 2;
+                            const eff = if (is_sub) (sub_override[screen - 2] orelse owner_mode[oi]) else owner_mode[oi];
+                            const target = if (op == 1) modes[rng.uintLessThan(usize, 3)] else nextModeInCycle(eff);
+                            const prev_begins = app.hook_gate.begin_count;
+                            if (op == 1) {
+                                _ = try Rt.trySelectMode(&app, list[screen], target, .typed);
+                            } else {
+                                try Rt.toggleMode(&app, list[screen]);
+                            }
+                            const gated = policy != .immediate and target != eff;
+                            if (gated) {
+                                try std.testing.expectEqual(prev_begins + 1, app.hook_gate.begin_count);
+                                try std.testing.expectEqual(@as(?usize, @intFromPtr(list[screen])), app.hook_gate.last_agent_key);
+                                if (policy == .drop_on_switch) {
+                                    app.screen_owner = list[(screen + 1) % list.len];
+                                    try finishFakeGate(&app, .allowed);
+                                    app.screen_owner = list[screen];
+                                } else {
+                                    try finishFakeGate(&app, if (policy == .allow) .allowed else .refused);
+                                }
+                            }
+                            if (!gated or policy == .allow) {
+                                if (is_sub) {
+                                    sub_override[screen - 2] = target;
+                                } else {
+                                    owner_mode[oi] = target;
+                                    pref_count += 1;
+                                    last_pref = target;
+                                    accepted_count += 1;
+                                    last_accepted = target;
+                                }
+                            }
+                        },
+                        3 => {
+                            const oi = owner_idx[screen];
+                            const is_sub = screen >= 2;
+                            const eff = if (is_sub) (sub_override[screen - 2] orelse owner_mode[oi]) else owner_mode[oi];
+                            const expected_old = looserMode(owner_mode[oi], eff);
+                            const prev_begins = app.hook_gate.begin_count;
+                            const outcome = try Rt.tryReset(&app, list[screen], .typed);
+                            const gated = policy != .immediate and expected_old != .ask;
+                            if (gated) {
+                                try std.testing.expectEqual(ModeChange.pending, outcome);
+                                try std.testing.expectEqual(prev_begins + 1, app.hook_gate.begin_count);
+                                try std.testing.expectEqual(@as(?usize, @intFromPtr(list[screen])), app.hook_gate.last_agent_key);
+                                try std.testing.expectEqual(expected_old, app.hook_gate.last_change.?.old);
+                                if (policy == .drop_on_switch) {
+                                    app.screen_owner = list[(screen + 1) % list.len];
+                                    try finishFakeGate(&app, .allowed);
+                                    app.screen_owner = list[screen];
+                                } else {
+                                    try finishFakeGate(&app, if (policy == .allow) .allowed else .refused);
+                                }
+                            } else {
+                                try std.testing.expectEqual(ModeChange.applied, outcome);
+                            }
+                            if (!gated or policy == .allow) {
+                                owner_mode[oi] = .ask;
+                                grants[oi] = 0;
+                                if (is_sub) sub_override[screen - 2] = null;
+                                state_syncs[oi] += 1;
+                                pref_count += 1;
+                                last_pref = .ask;
+                                try std.testing.expect(!Rt.yoloWarningActive(&app));
+                            }
+                        },
+                        4 => {
+                            const oi = owner_idx[screen];
+                            if (grants[oi] == 0) {
+                                try Rt.allowForSession(&app, list[screen], "run_command", "/tmp/workspace::echo ok", 0);
+                                grants[oi] = 1;
+                            }
+                        },
+                        else => {
+                            policy = @fromBackingInt(rng.uintLessThan(u8, 4));
+                            app.hook_gate.enabled = policy != .immediate;
+                        },
+                    }
+
+                    try std.testing.expectEqual(@as(?types.PermissionMode, owner_mode[0]), app.main_agent.permission_mode);
+                    try std.testing.expectEqual(@as(?types.PermissionMode, owner_mode[1]), inst2.permission_mode);
+                    try std.testing.expectEqual(sub_override[0], sub1.permission_mode);
+                    try std.testing.expectEqual(sub_override[1], sub2.permission_mode);
+                    try std.testing.expectEqual(sub_override[2], sub_i2.permission_mode);
+                    try std.testing.expectEqual(grants[0], app.main_agent.session_grants.items.len);
+                    try std.testing.expectEqual(grants[1], inst2.session_grants.items.len);
+                    try std.testing.expectEqual(state_syncs[0], app.main_agent.worker.state_sync_count);
+                    try std.testing.expectEqual(state_syncs[1], inst2.worker.state_sync_count);
+                    try std.testing.expectEqual(@as(usize, 0), sub1.worker.state_sync_count);
+                    try std.testing.expectEqual(@as(usize, 0), sub2.worker.state_sync_count);
+                    try std.testing.expectEqual(@as(usize, 0), sub_i2.worker.state_sync_count);
+                    try std.testing.expectEqual(pref_count, app.pref_persist_count);
+                    try std.testing.expectEqual(last_pref, app.last_pref_mode);
+                    try std.testing.expectEqual(accepted_count, app.accepted_persist_count);
+                    try std.testing.expectEqual(last_accepted, app.last_accepted_mode);
+                }
+            }
+        }
+    };
+
+    try F.testTryResetPairs();
+    try F.testSubagentResetAndPersistence();
+    try F.testSecondInstanceAndScreenSwitchDrop();
+    try F.testFuzzInvariants();
+}
+
+test "app_permission_runtime resolver fallback and reset without holding authority lock" {
+    const FakeResolver = struct {
+        mutex: *std.Io.Mutex,
+        calls: usize = 0,
+        locked_seen: bool = false,
+
+        pub fn currentMode(self: *@This(), _: std.mem.Allocator, _: []const u8) error{Unavailable}!types.PermissionMode {
+            self.calls += 1;
+            if (!self.mutex.tryLock()) {
+                self.locked_seen = true;
+                return error.Unavailable;
+            }
+            self.mutex.unlock(io_mod.getIo());
+            return error.Unavailable;
+        }
+    };
+    const FakeChildRun = struct {
+        child_id: []const u8 = "child-1",
+        admission: struct { permission_mode: types.PermissionMode } = .{ .permission_mode = .yolo },
+        authority_resolver: *FakeResolver,
+    };
+    const ResolverAgent = struct {
+        role: agents.Role = .instance,
+        root_instance: ?*@This() = null,
+        permission_mode: ?types.PermissionMode = .ask,
+        session_grants: std.ArrayList(types.PermissionGrant) = .empty,
+        child_run: ?FakeChildRun = null,
+        worker: TestWorker = .{},
+    };
+    const ResolverApp = struct {
+        alloc: std.mem.Allocator,
+        permission_engine: permissions.PermissionEngine = .{},
+        permission_state: State = .{},
+        main_agent: ResolverAgent = .{},
+        screen_owner: ?*ResolverAgent = null,
+        shell: struct { render_requests: render_request.RenderRequestState = .{} } = .{},
+        pref_mode: ?types.PermissionMode = null,
+        pub fn persistPermissionModePreference(self: *@This(), mode: types.PermissionMode) !void {
+            self.pref_mode = mode;
+        }
+    };
+    const ResRt = Runtime(ResolverApp);
+    var rapp = ResolverApp{ .alloc = std.testing.allocator };
+    var resolver = FakeResolver{ .mutex = &rapp.permission_state.authority_mutex };
+    var rsub = ResolverAgent{
+        .role = .subagent,
+        .root_instance = &rapp.main_agent,
+        .permission_mode = null,
+        .child_run = .{ .authority_resolver = &resolver },
+    };
+    defer {
+        ResRt.deinitSessionGrants(&rapp, &rapp.main_agent);
+        ResRt.deinitSessionGrants(&rapp, &rsub);
+        rapp.permission_engine.deinit(rapp.alloc);
+    }
+    try std.testing.expectEqual(types.PermissionMode.yolo, ResRt.modeOf(&rapp, &rsub));
+    try std.testing.expectEqual(@as(usize, 1), resolver.calls);
+    try std.testing.expect(!resolver.locked_seen);
+
+    // Owner already yolo short-circuits modeOf(sub) in tryReset.
+    rapp.main_agent.permission_mode = .yolo;
+    try std.testing.expectEqual(ModeChange.applied, try ResRt.tryReset(&rapp, &rsub, .typed));
+    try std.testing.expectEqual(@as(usize, 1), resolver.calls);
+    try std.testing.expect(!resolver.locked_seen);
+    try std.testing.expectEqual(@as(?types.PermissionMode, .ask), rapp.main_agent.permission_mode);
+    try std.testing.expectEqual(@as(?types.PermissionMode, .ask), rapp.pref_mode);
+
+    // Owner auto calls resolver (falls back safely to admission yolo) without holding lock.
+    rapp.main_agent.permission_mode = .auto;
+    try std.testing.expectEqual(ModeChange.applied, try ResRt.tryReset(&rapp, &rsub, .typed));
+    try std.testing.expectEqual(@as(usize, 2), resolver.calls);
+    try std.testing.expect(!resolver.locked_seen);
 }
