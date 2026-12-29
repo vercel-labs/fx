@@ -313,6 +313,8 @@ pub const Slot = if (enabled) struct {
         unlockGlobal(io);
         const job = createJob(input) catch return releaseRunning();
         trace("bg_snapshot", input.req.trace_ctx);
+        // Keep raw marker uncompressed in stripped dev binaries (`debug_trace` phrase-compresses packed event names).
+        std.mem.doNotOptimizeAway(@as([*:0]const u8, "bg_snapshot"));
         trace("bg_launch", input.req.trace_ctx);
         job.group.concurrent(io, jobMain, .{job}) catch {
             trace("bg_unavailable", input.req.trace_ctx);
