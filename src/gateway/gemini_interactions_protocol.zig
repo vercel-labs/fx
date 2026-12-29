@@ -3,10 +3,11 @@
 //! The transport owns the connection, headers, deadlines, and credentials;
 //! nothing here does I/O beyond the reader it is handed.
 const std = @import("std");
-const collections = @import("../core/shared/collections.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const types = @import("../core/shared/types.zig");
+const anthropic_messages_protocol = @import("anthropic_messages_protocol.zig");
+const chat_completions_protocol = @import("chat_completions_protocol.zig");
 const error_codes = @import("error_codes.zig");
 const gemini_errors = @import("gemini_errors.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
@@ -25,19 +26,18 @@ const Allocator = std.mem.Allocator;
 
 pub const ThinkingLevel = enum { minimal, low, medium, high, xhigh };
 
-pub const Options = struct {
+const Options = struct {
     provider: model_provider.ProviderId,
     thinking_level: ?ThinkingLevel = null,
 };
 
-pub const Error = error{
+const Error = error{
     OutOfMemory,
     InvalidProviderPrompt,
     InvalidModel,
     UnsupportedProviderOption,
     UnsupportedVision,
     UnsupportedResponseFormat,
-    UnsupportedReplay,
     InvalidProviderState,
     ReplayTooLarge,
     UnsupportedToolProvenance,
@@ -73,7 +73,6 @@ pub const Error = error{
     ReadFailed,
 };
 
-const max_history_arguments_bytes: usize = 1024 * 1024;
 const max_error_detail_bytes: usize = 64 * 1024;
 
 fn validate_request(request: stream_provider.RequestData, has_thinking_level: bool) Error!void {
@@ -102,54 +101,13 @@ fn check_json_depth(text: []const u8) Error!void {
     if (json_depth.exceeds(text)) return error.JsonTooDeep;
 }
 
-fn validate_arguments(alloc: Allocator, text: []const u8) Error!void {
-    try check_json_depth(text);
-    if (try types.ToolArgumentIntegrity.classifyFunctionInput(alloc, text) != .valid) return error.InvalidToolArguments;
-}
-
-fn validate_history(alloc: Allocator, messages: []const types.ChatMessage) Error!void {
-    var pending: collections.StringArrayMap([]const u8) = .empty;
-    defer pending.deinit(alloc);
-    for (messages) |message| {
-        if (message.role == .tool) {
-            const id = message.tool_call_id orelse return error.InvalidToolCallId;
-            const name = pending.get(id) orelse return error.InvalidToolHistory;
-            if (message.tool_name) |tool_name| if (!std.mem.eql(u8, tool_name, name)) return error.InvalidToolHistory;
-            _ = pending.remove(id);
-            continue;
-        }
-        if (pending.count() != 0) return error.InvalidToolHistory;
-        if (message.tool_calls.len > function_tools.max_selected_tools) return error.TooManyTools;
-        for (message.tool_calls) |call| {
-            if (call.provenance != .fx_local or call.provider_result != null) return error.UnsupportedToolProvenance;
-            if (call.id.len == 0 or call.final_identity != .valid) return error.InvalidToolCallId;
-            try function_tools.validate_name(call.name);
-            if (call.arguments_json.len > max_history_arguments_bytes) return error.ArgumentsTooLarge;
-            try validate_arguments(alloc, call.arguments_json);
-            const entry = try pending.getOrPut(alloc, call.id);
-            if (entry.found_existing) return error.InvalidToolHistory;
-            entry.value_ptr.* = call.name;
-        }
-    }
-    if (pending.count() != 0) return error.InvalidToolHistory;
-}
-
 /// Parses one assistant message's replay: the JSON array of `thought` steps
 /// `Reducer.provider_state` wrote, in the reply's order.
 fn parse_replay(alloc: Allocator, raw: []const u8) Error!std.json.Parsed(std.json.Value) {
-    if (raw.len > types.ProviderReplay.max_bytes) return error.ReplayTooLarge;
-    try check_json_depth(raw);
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{ .duplicate_field_behavior = .@"error", .parse_numbers = false }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.InvalidProviderState,
-    };
-    errdefer parsed.deinit();
-    if (parsed.value != .array or parsed.value.array.items.len == 0) return error.InvalidProviderState;
-    for (parsed.value.array.items) |step| try validate_replay_step(step);
-    return parsed;
+    return anthropic_messages_protocol.parse_replay_array(alloc, raw, validate_replay_step);
 }
 
-fn validate_replay_step(step: std.json.Value) Error!void {
+fn validate_replay_step(step: std.json.Value) error{InvalidProviderState}!void {
     if (step != .object) return error.InvalidProviderState;
     const fields = step.object;
     const kind = fields.get("type") orelse return error.InvalidProviderState;
@@ -190,7 +148,7 @@ pub fn build_request(alloc: Allocator, input: stream_provider.RequestData, optio
     defer if (projected) |messages| alloc.free(messages);
     var request = input;
     request.messages = projected orelse input.messages;
-    try validate_history(alloc, request.messages);
+    try chat_completions_protocol.validate_history(alloc, request.messages);
     var functions = try function_tools.select_functions(alloc, request.tools, request.tool_choice, request.vision_mode);
     defer functions.deinit(alloc);
     var projection = tool_call_ids.Projection.init(alloc, request.messages) catch |err| switch (err) {
@@ -466,7 +424,7 @@ fn non_empty(text: ?[]const u8) ?[]const u8 {
     return if (value.len == 0) null else value;
 }
 
-pub const Limits = struct {
+const Limits = struct {
     /// One event's data, and all wire between two dispatched events. An image
     /// a model makes arrives whole in one event.
     event_bytes: usize = 24 * 1024 * 1024,
@@ -485,21 +443,7 @@ pub const Limits = struct {
 
 /// What one event adds for presentation. Slices borrow reducer storage until
 /// the next accept, finish, or deinit.
-const Deltas = struct {
-    content: ?[]const u8 = null,
-    reasoning_started: bool = false,
-    reasoning: ?[]const u8 = null,
-    tool_started: ?struct {
-        id: []const u8,
-        name: []const u8,
-        arguments_json: ?[]const u8 = null,
-    } = null,
-    tool_input: ?[]const u8 = null,
-    tool_input_progress: ?struct {
-        id: []const u8,
-        arguments: []const u8,
-    } = null,
-};
+const Deltas = anthropic_messages_protocol.Deltas;
 
 const Step = struct {
     kind: enum { model_output, thought, function_call, ignored },
@@ -550,10 +494,7 @@ const Thought = struct {
     signature: std.ArrayList(u8) = .empty,
 };
 
-const Stop = struct {
-    reason: types.ProviderFinishReason,
-    raw: types.ProviderFinishRaw,
-};
+const Stop = anthropic_messages_protocol.Stop;
 
 const Failure = struct {
     kind: stream_provider.FailureKind,
@@ -1086,58 +1027,23 @@ fn non_null(fields: std.json.ObjectMap, key: []const u8) ?std.json.Value {
     return if (value == .null) null else value;
 }
 
-fn integer(value: std.json.Value) Error!i64 {
-    return switch (value) {
-        .integer => value.integer,
-        .number_string => std.fmt.parseInt(i64, value.number_string, 10) catch error.InvalidEvent,
-        else => error.InvalidEvent,
-    };
-}
-
 fn index_value(value: std.json.Value) Error!usize {
-    return std.math.cast(usize, try integer(value)) orelse error.InvalidEvent;
+    return std.math.cast(usize, try anthropic_messages_protocol.integer(value)) orelse error.InvalidEvent;
 }
 
 fn token_count(fields: std.json.ObjectMap, key: []const u8) Error!?u64 {
     const value = non_null(fields, key) orelse return null;
-    return std.math.cast(u64, try integer(value)) orelse error.InvalidEvent;
+    return std.math.cast(u64, try anthropic_messages_protocol.integer(value)) orelse error.InvalidEvent;
 }
 
 fn detail_count(fields: std.json.ObjectMap, key: []const u8) ?u64 {
     const value = non_null(fields, key) orelse return null;
-    return std.math.cast(u64, integer(value) catch return null);
+    return std.math.cast(u64, anthropic_messages_protocol.integer(value) catch return null);
 }
 
 fn append_bounded(alloc: Allocator, destination: *std.ArrayList(u8), text: []const u8, limit: usize, failure: Error) Error!void {
     if (text.len > limit - destination.items.len) return failure;
     try destination.appendSlice(alloc, text);
-}
-
-fn emit(sink: stream_provider.EventSink, deltas: Deltas, cancel_flag: *const std.atomic.Value(bool)) Error!void {
-    if (deltas.tool_started) |tool| {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-        sink.emit(.{ .tool_started = .{ .id = tool.id, .name = tool.name, .arguments_json = tool.arguments_json } });
-    }
-    if (deltas.reasoning_started) {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-        sink.emit(.reasoning_started);
-    }
-    if (deltas.reasoning) |text| {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-        sink.emit(.{ .reasoning_delta = text });
-    }
-    if (deltas.content) |text| {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-        sink.emit(.{ .content_delta = text });
-    }
-    if (deltas.tool_input) |text| {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-        sink.emit(.{ .tool_input_delta = text });
-    }
-    if (deltas.tool_input_progress) |progress| {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-        sink.emit(.{ .tool_input_progress = .{ .id = progress.id, .arguments = progress.arguments } });
-    }
 }
 
 /// Thin stream consumer, not a network transport. The source owns blocking-I/O
@@ -1173,7 +1079,7 @@ pub fn consume_stream(
             return error.IncompleteStream;
         };
         const deltas = try reducer.accept(chunk, cancel_flag.load(.seq_cst));
-        if (events) |sink| try emit(sink, deltas, cancel_flag);
+        if (events) |sink| try anthropic_messages_protocol.emit(sink, deltas, cancel_flag);
         if (reducer.phase == .done or reducer.phase == .failed) return reducer.finish(cancel_flag.load(.seq_cst));
     }
 }
@@ -2044,7 +1950,7 @@ test "gemini interactions reasoning start: a cancel before a thought step's star
         var recorder: Recorder = .{ .alloc = alloc };
         defer recorder.deinit();
         var cancelled = std.atomic.Value(bool).init(true);
-        try std.testing.expectError(error.Cancelled, emit(recorder.sink(), .{ .reasoning_started = true }, &cancelled));
+        try std.testing.expectError(error.Cancelled, anthropic_messages_protocol.emit(recorder.sink(), .{ .reasoning_started = true }, &cancelled));
         try std.testing.expectEqualStrings("", recorder.kinds.items);
     }
     const Canceller = struct {

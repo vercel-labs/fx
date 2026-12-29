@@ -538,7 +538,7 @@ const all_close_signals = [_]std.posix.SIG{ .TERM, .HUP, .INT };
 
 /// What each signal had before `installAll` took it, so `restore` puts it
 /// back. Null for a signal the install left alone.
-pub const Installed = struct {
+const Installed = struct {
     old: [all_close_signals.len]?std.posix.Sigaction = @splat(null),
 
     pub fn restore(self: *Installed) void {

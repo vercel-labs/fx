@@ -32,7 +32,7 @@ const BraceScan = union(enum) {
 };
 
 /// Error set for compiling a borrowed glob pattern.
-pub const CompileError = error{
+const CompileError = error{
     OutOfMemory,
     PatternTooLong,
     TooManyBraceExpansions,
@@ -41,7 +41,7 @@ pub const CompileError = error{
 /// Borrowed, pre-split glob pattern for matching workspace paths.
 pub const Pattern = struct {
     /// One expanded brace alternative owned by a compiled `Pattern`.
-    pub const Alternative = struct {
+    const Alternative = struct {
         raw: []const u8,
         segments: []const []const u8,
         has_path_separator: bool,

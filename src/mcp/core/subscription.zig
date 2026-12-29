@@ -9,7 +9,7 @@ const std = @import("std");
 const trace = @import("../io/trace.zig");
 const request = @import("request.zig");
 
-pub const Id = request.Id;
+const Id = request.Id;
 
 const max_subs = 4;
 
@@ -86,7 +86,7 @@ pub const Output = struct {
     }
 };
 
-pub const Sub = struct {
+const Sub = struct {
     phase: Phase = .off,
     id: Id = 0,
     asked: Filter = 0,

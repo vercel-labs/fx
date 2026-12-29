@@ -17,15 +17,6 @@ pub fn centered(count: usize, selected: usize, max_rows: u16) Window {
     return .{ .start = start, .end = start + rows };
 }
 
-pub fn edgeFromSelection(count: usize, selected: usize, max_rows: u16) Window {
-    if (count == 0 or max_rows == 0) return .{ .start = 0, .end = 0 };
-    const rows: usize = max_rows;
-    if (count <= rows) return .{ .start = 0, .end = count };
-
-    const start = if (selected >= rows) selected - rows + 1 else 0;
-    return .{ .start = start, .end = @min(start + rows, count) };
-}
-
 pub fn edgeFromStart(count: usize, start: usize, max_rows: u16) Window {
     if (count == 0 or max_rows == 0) return .{ .start = 0, .end = 0 };
     const rows: usize = max_rows;

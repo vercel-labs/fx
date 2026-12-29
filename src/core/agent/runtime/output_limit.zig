@@ -16,7 +16,7 @@ const std = @import("std");
 /// (`tests/tla/agent_runtime/OutputLimit.tla` EndsAfterThird).
 const max_notes_in_a_row: usize = 2;
 
-pub const Reply = struct {
+const Reply = struct {
     /// Cut replies in a row before this one. A step that ends without a cut
     /// starts the count again.
     earlier_cuts: usize,
