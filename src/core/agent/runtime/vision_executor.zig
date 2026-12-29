@@ -78,6 +78,7 @@ pub fn executeRequest(
 
     var batcher = vision_contracts.VisionBatchIterator.init(image_ids);
     var batch_start: usize = 0;
+    var saw_transport_unavailable = false;
     while (batcher.next()) |ids| {
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
         const pointers = authorized[batch_start .. batch_start + ids.len];
@@ -212,12 +213,15 @@ pub fn executeRequest(
                 healthy_ids.items,
                 .{ .output_limit_exceeded = limit },
             ),
-            .unavailable => try appendBatchFailures(
-                alloc,
-                &records,
-                healthy_ids.items,
-                .vision_unavailable,
-            ),
+            .unavailable => {
+                saw_transport_unavailable = true;
+                try appendBatchFailures(
+                    alloc,
+                    &records,
+                    healthy_ids.items,
+                    .vision_unavailable,
+                );
+            },
         }
     }
 
@@ -229,7 +233,7 @@ pub fn executeRequest(
     defer merged.deinit(alloc);
     const output = try vision_contracts.stringify_vision_result(alloc, merged);
     const any_success = hasSuccess(merged.images);
-    const unavailable = !any_success and allUnavailable(merged.images);
+    const unavailable = !any_success and saw_transport_unavailable and allUnavailable(merged.images);
     return .{
         .model_output = output,
         .status = if (any_success) .success else .failure,
