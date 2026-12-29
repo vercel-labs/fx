@@ -388,8 +388,6 @@ const sign_in_poll_ms: u64 = 180_000;
 /// fits: 999 hours and 59 minutes.
 const max_sign_in_wait_seconds: u64 = 999 * 3600 + 59 * 60;
 const record_version: u8 = 1;
-/// Short forms must fit a 48-column row after the two-column status sign.
-const short_columns = 46;
 /// The longest `Failure.cause_text` the status line shows. A custom
 /// connection's longest one is 147 bytes: a 64-byte name, a bound such as
 /// `86399999 ms`, and its setting.
@@ -2225,7 +2223,7 @@ test "hours of sign-in resends keep the status, the attempt count, and the recor
         try testing.expectEqual(Status.Need.sign_in, polled.status.?.need.?);
         const again = fail(&state, .sign_in, now_ms);
         try testing.expect(again.send == null);
-        try testing.expect(columns(again.status.?.short.slice()) <= short_columns);
+        try testing.expect(columns(again.status.?.short.slice()) <= 46);
         try testing.expect(!std.mem.eql(u8, "Recovering", again.status.?.text.slice()));
         try testing.expect(decode(again.save.?) != null);
     }
@@ -2502,9 +2500,9 @@ test "every status fits, and every short form fits 46 columns" {
         const status = needStatus(need);
         try testing.expect(status.text.len > 0);
         if (status.short.len == 0) {
-            try testing.expect(columns(status.text.slice()) <= short_columns);
+            try testing.expect(columns(status.text.slice()) <= 46);
         } else {
-            try testing.expect(columns(status.short.slice()) <= short_columns);
+            try testing.expect(columns(status.short.slice()) <= 46);
         }
     }
     var state: State = .{
@@ -2531,7 +2529,7 @@ test "every status fits, and every short form fits 46 columns" {
         const longest: State = .{ .phase = .need_user, .need = .sign_in, .polling = polling, .wait_until_ms = std.math.maxInt(u64) };
         const status = signInStatus(&longest, std.math.maxInt(u64));
         try testing.expect(!std.mem.eql(u8, "Recovering", status.text.slice()));
-        try testing.expect(columns(status.short.slice()) <= short_columns);
+        try testing.expect(columns(status.short.slice()) <= 46);
     }
 }
 
@@ -2717,7 +2715,7 @@ test "a blocked reply is resent at once three times, then the request needs the 
             try std.mem.print(&expected, "Blocked by the content filter · retrying ({d}/3)", .{count}),
             resend.status.?.text.slice(),
         );
-        try testing.expect(columns(resend.status.?.text.slice()) <= short_columns);
+        try testing.expect(columns(resend.status.?.text.slice()) <= 46);
         try testing.expectEqual(@as(u16, @intCast(count + 1)), state.attempt);
         now_ms += 500;
     }
@@ -2918,7 +2916,7 @@ const SimHost = struct {
                 .waiting, .retrying, .need_user => try testing.expect(status.text.len > 0),
             }
             try testing.expectEqual(status.kind == .need_user, status.need != null);
-            try testing.expect(columns(status.short.slice()) <= short_columns);
+            try testing.expect(columns(status.short.slice()) <= 46);
             try testing.expect(std.mem.find(u8, status.text.slice(), "Failed") == null);
             try testing.expect(std.mem.findScalar(u8, status.text.slice(), '_') == null);
         }
@@ -3381,7 +3379,7 @@ test "stage_changed formats retry transport stages with elapsed seconds and stay
     // tick updates elapsed seconds while stage is active.
     const ticked = step(&state, .tick, t0 + 45_000);
     try testing.expectEqualStrings("Waiting for reply (42s) · try 2", ticked.status.?.text.slice());
-    try testing.expect(columns(ticked.status.?.text.slice()) <= short_columns);
+    try testing.expect(columns(ticked.status.?.text.slice()) <= 46);
 
     // First byte clears and suppresses later stage updates.
     const cleared = step(&state, .responding, t0 + 45_200);

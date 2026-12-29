@@ -4,13 +4,14 @@
 //! cancelled turn in the network and tool records, so these name the key.
 //! Any other stop, such as a key on a prompt or a wait card, has no record
 //! here. They hold no key bytes and no typed text.
+const builtin = @import("builtin");
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 
 pub const ring_capacity = 16;
 
 /// The key that asked fx to stop its active work.
-pub const Key = enum {
+const Key = enum {
     ctrl_c,
     /// A second Esc inside the interrupt window after the first.
     esc_esc,
@@ -95,7 +96,8 @@ pub fn snapshot(out: []Stop) usize {
     return ring.snapshot(out);
 }
 
-pub fn reset() void {
+pub fn resetForTest() void {
+    if (comptime !builtin.is_test) @compileError("resetForTest is test-only");
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
@@ -103,8 +105,8 @@ pub fn reset() void {
 }
 
 test "stop keys keep the newest in order with what each stopped, and reset" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
     record(.{ .key = .esc_esc, .esc_gap_ms = 180, .stopped = .turn, .turn_id = 4, .chat = 1 });
     record(.{ .key = .ctrl_c, .stopped = .nothing, .subagent_id = 2, .chat = 1 });
     var stops: [ring_capacity]Stop = undefined;
@@ -124,7 +126,7 @@ test "stop keys keep the newest in order with what each stopped, and reset" {
     try std.testing.expectEqual(@as(u64, 3), stops[0].sequence);
     try std.testing.expectEqual(@as(u64, ring_capacity + 2), stops[ring_capacity - 1].sequence);
 
-    reset();
+    resetForTest();
     try std.testing.expectEqual(@as(usize, 0), snapshot(&stops));
     record(.{ .key = .ctrl_c });
     try std.testing.expectEqual(@as(usize, 1), snapshot(&stops));

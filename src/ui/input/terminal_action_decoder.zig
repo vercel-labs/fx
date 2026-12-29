@@ -840,13 +840,8 @@ pub const Decoder = struct {
         return ingress;
     }
 
-    pub fn isCprPlainByte(byte: u8) bool {
+    fn isCprPlainByte(byte: u8) bool {
         return byte == '[' or byte == ';' or byte == '?' or byte == 'R' or (byte >= '0' and byte <= '9');
-    }
-
-    /// Whether the pending sequence is a lone bare Escape byte (`stage == 1`).
-    fn isBareEscapePending(self: *const Decoder) bool {
-        return escape_parser.isBareEscapeStage(self.stage);
     }
 
     /// Whether the pending sequence is an incomplete CSI sequence (`ESC [`,
@@ -859,12 +854,8 @@ pub const Decoder = struct {
         return escape_parser.isCsiStage(self.stage);
     }
 
-    /// Milliseconds until `flushDue` becomes true for the currently pending
+    /// Milliseconds until `flushDueWithPolicy` becomes true for the currently pending
     /// sequence, or null when nothing is waiting on a flush deadline.
-    pub fn nextFlushWakeMs(self: *const Decoder, now_ms: i64, timeout_ms: i64) ?i32 {
-        return self.nextFlushWakeMsWithPolicy(now_ms, timeout_ms, false);
-    }
-
     pub fn nextFlushWakeMsWithPolicy(
         self: *const Decoder,
         now_ms: i64,
@@ -893,11 +884,7 @@ pub const Decoder = struct {
         return @intCast(@min(remaining_ms, std.math.maxInt(i32)));
     }
 
-    /// Whether a sequence has waited past its timeout, so `flush` would act on it.
-    pub fn flushDue(self: *const Decoder, now_ms: i64, timeout_ms: i64) bool {
-        return self.flushDueWithPolicy(now_ms, timeout_ms, false);
-    }
-
+    /// Whether a sequence has waited past its timeout, so a flush would act on it.
     pub fn flushDueWithPolicy(
         self: *const Decoder,
         now_ms: i64,
@@ -1151,44 +1138,6 @@ pub const Decoder = struct {
         const alt_chord = if (introducer_untrusted) null else self.alt_string_replay.alt_chord;
         self.reset();
         appendAction(ingress, .ignore, was_cancel_pending, alt_chord, introducer_untrusted);
-    }
-
-    pub fn flush(
-        self: *Decoder,
-        now_ms: i64,
-        timeout_ms: i64,
-        paste_active: bool,
-    ) input_action.TerminalInputIngress {
-        return self.flushWithOrphan(now_ms, timeout_ms, paste_active, false);
-    }
-
-    pub fn flushWithOrphan(
-        self: *Decoder,
-        now_ms: i64,
-        timeout_ms: i64,
-        paste_active: bool,
-        enter_orphan: bool,
-    ) input_action.TerminalInputIngress {
-        return self.flushWithOrphans(now_ms, timeout_ms, paste_active, enter_orphan, enter_orphan, false, false);
-    }
-
-    pub fn flushWithPolicy(
-        self: *Decoder,
-        now_ms: i64,
-        timeout_ms: i64,
-        paste_active: bool,
-        enter_orphan: bool,
-        paste_marker_no_idle_timeout: bool,
-    ) input_action.TerminalInputIngress {
-        return self.flushWithOrphans(
-            now_ms,
-            timeout_ms,
-            paste_active,
-            enter_orphan,
-            enter_orphan,
-            false,
-            paste_marker_no_idle_timeout,
-        );
     }
 
     pub fn flushWithOrphans(
@@ -1769,7 +1718,7 @@ test "escape timeout emits one semantic action" {
         .paste_active = false,
         .cancel_pending = true,
     });
-    const ingress = decoder.flush(31, 30, false);
+    const ingress = decoder.flushWithOrphans(31, 30, false, false, false, false, false);
 
     try std.testing.expectEqual(input_action.Action.escape, ingress.event.?.action.action);
     try std.testing.expect(ingress.event.?.action.cancel_pending);
@@ -1785,7 +1734,7 @@ test "an Esc whose cancel is forgotten stays pending and times out as an Esc wit
     });
     decoder.forgetPendingCancel();
     try std.testing.expect(decoder.hasPending());
-    const ingress = decoder.flush(31, 30, false);
+    const ingress = decoder.flushWithOrphans(31, 30, false, false, false, false, false);
 
     try std.testing.expectEqual(input_action.Action.escape, ingress.event.?.action.action);
     try std.testing.expect(!ingress.event.?.action.cancel_pending);
@@ -1853,7 +1802,7 @@ test "incomplete CSI expires without producing Escape" {
 
     _ = decoder.feed(0x1b, context);
     _ = decoder.feed('[', context);
-    const ingress = decoder.flush(31, 30, false);
+    const ingress = decoder.flushWithOrphans(31, 30, false, false, false, false, false);
     try std.testing.expect(ingress.event == null);
     try std.testing.expect(!decoder.hasPending());
 }
@@ -1875,13 +1824,13 @@ test "the decoder says which bytes it dropped with no event, so a caller can cou
 
     // A sequence its timeout cut short is dropped whole.
     for ("[12") |byte| try std.testing.expectEqual(input_action.TerminalInputIngress.Discarded.none, decoder.feed(byte, context).discarded);
-    const expired = decoder.flush(31, 30, false);
+    const expired = decoder.flushWithOrphans(31, 30, false, false, false, false, false);
     try std.testing.expect(expired.event == null);
     try std.testing.expectEqual(input_action.TerminalInputIngress.Discarded.all, expired.discarded);
 
     // An Esc the timeout ends is a key, not a drop.
     _ = decoder.feed(0x1b, context);
-    const escape = decoder.flush(31, 30, false);
+    const escape = decoder.flushWithOrphans(31, 30, false, false, false, false, false);
     try std.testing.expectEqual(input_action.Action.escape, escape.event.?.action.action);
     try std.testing.expectEqual(input_action.TerminalInputIngress.Discarded.none, escape.discarded);
 }
@@ -2073,7 +2022,7 @@ fn collectDecodedRawText(
                 const step = @min(remaining, 15);
                 now_ms += step;
                 remaining -= step;
-                drain(decoder, decoder.flush(now_ms, 30, false), now_ms, raw_out, &len, shortcut_fired);
+                drain(decoder, decoder.flushWithOrphans(now_ms, 30, false, false, false, false, false), now_ms, raw_out, &len, shortcut_fired);
             }
         }
         for (chunk.bytes) |byte| {
@@ -2210,13 +2159,13 @@ test "complete terminal replies never insert text or fire shortcuts" {
         // Standalone legacy Alt+] and Alt+_ still resolve their chord after the escape timeout.
         _ = decoder.feed(0x1b, ctx);
         _ = decoder.feed(']', ctx);
-        const alt_rbracket = decoder.flush(31, 30, false);
+        const alt_rbracket = decoder.flushWithOrphans(31, 30, false, false, false, false, false);
         try std.testing.expectEqual(input_action.Action.ignore, alt_rbracket.event.?.action.action);
         try expectChord("alt+]", alt_rbracket.chord);
 
         _ = decoder.feed(0x1b, ctx);
         _ = decoder.feed('_', ctx);
-        const alt_underscore = decoder.flush(31, 30, false);
+        const alt_underscore = decoder.flushWithOrphans(31, 30, false, false, false, false, false);
         try std.testing.expectEqual(input_action.Action.ignore, alt_underscore.event.?.action.action);
         try expectChord("alt+_", alt_underscore.chord);
     }
@@ -2308,7 +2257,7 @@ fn fuzzInputEscapeParser(_: void, smith: *std.testing.Smith) !void {
         // Flush past every timeout so no state stays stuck.
         now_ms += paste_framing.paste_stall_ms + mouse_report_escape_timeout_ms + 100;
         for (0..3) |_| {
-            const flushed = decoder.flush(now_ms, 30, false);
+            const flushed = decoder.flushWithOrphans(now_ms, 30, false, false, false, false, false);
             try drainDecoderIngress(&decoder, flushed, now_ms, &raw_out, &raw_len, &action_fired);
             now_ms += paste_framing.paste_stall_ms + mouse_report_escape_timeout_ms + 100;
         }
@@ -2346,7 +2295,7 @@ fn fuzzInputEscapeParser(_: void, smith: *std.testing.Smith) !void {
             if (byte == 0) {
                 const gap: i64 = if (idx > 0 and bytes[idx - 1] == 0) 300 else 40;
                 now_ms += gap;
-                const flushed = decoder.flush(now_ms, 30, false);
+                const flushed = decoder.flushWithOrphans(now_ms, 30, false, false, false, false, false);
                 try drainDecoderIngress(&decoder, flushed, now_ms, &raw_out, &raw_len, &action_fired);
                 continue;
             }
@@ -2360,7 +2309,7 @@ fn fuzzInputEscapeParser(_: void, smith: *std.testing.Smith) !void {
         }
         now_ms += paste_framing.paste_stall_ms + mouse_report_escape_timeout_ms + 100;
         for (0..3) |_| {
-            const flushed = decoder.flush(now_ms, 30, false);
+            const flushed = decoder.flushWithOrphans(now_ms, 30, false, false, false, false, false);
             try drainDecoderIngress(&decoder, flushed, now_ms, &raw_out, &raw_len, &action_fired);
             now_ms += paste_framing.paste_stall_ms + mouse_report_escape_timeout_ms + 100;
         }
@@ -2543,7 +2492,7 @@ test "unterminated replies and Alt introducer follow-ups never drop user typing"
             try drainDecoderIngress(&decoder, decoder.feed('a', .{ .now_ms = now_ms, .paste_active = false, .cancel_pending = false }), now_ms, &raw_buf, &raw_len, &action_fired);
         }
         now_ms += 45;
-        try drainDecoderIngress(&decoder, decoder.flush(now_ms, 30, false), now_ms, &raw_buf, &raw_len, &action_fired);
+        try drainDecoderIngress(&decoder, decoder.flushWithOrphans(now_ms, 30, false, false, false, false, false), now_ms, &raw_buf, &raw_len, &action_fired);
         try std.testing.expect(std.mem.endsWith(u8, raw_buf[0..raw_len], "aaaaaaaaaaaaaaaaaaaa"));
     }
 
@@ -2613,13 +2562,13 @@ test "unterminated replies and Alt introducer follow-ups never drop user typing"
             }
             if (gap_ms > 0) {
                 now_ms += gap_ms;
-                try stepEvent(&decoder, decoder.flush(now_ms, 30, false), now_ms, edge.chord, &saw_chord, &raw_buf, &raw_len);
+                try stepEvent(&decoder, decoder.flushWithOrphans(now_ms, 30, false, false, false, false, false), now_ms, edge.chord, &saw_chord, &raw_buf, &raw_len);
             }
             for (edge.follow) |byte| {
                 try stepEvent(&decoder, decoder.feed(byte, .{ .now_ms = now_ms, .paste_active = false, .cancel_pending = false }), now_ms, edge.chord, &saw_chord, &raw_buf, &raw_len);
             }
             now_ms += 40;
-            try stepEvent(&decoder, decoder.flush(now_ms, 30, false), now_ms, edge.chord, &saw_chord, &raw_buf, &raw_len);
+            try stepEvent(&decoder, decoder.flushWithOrphans(now_ms, 30, false, false, false, false, false), now_ms, edge.chord, &saw_chord, &raw_buf, &raw_len);
 
             try std.testing.expect(saw_chord);
             try std.testing.expectEqualStrings(edge.follow, raw_buf[0..raw_len]);
@@ -2676,39 +2625,39 @@ test "unterminated replies and Alt introducer follow-ups never drop user typing"
         const t0: i64 = 100;
         for ("\x1bPh") |byte| _ = decoder.feed(byte, .{ .now_ms = t0, .paste_active = false, .cancel_pending = false });
         _ = decoder.feed('e', .{ .now_ms = t0 + 20, .paste_active = false, .cancel_pending = false });
-        try std.testing.expect(!decoder.flushDue(t0 + 29, 30));
-        try std.testing.expect(decoder.flushDue(t0 + 30, 30));
+        try std.testing.expect(!decoder.flushDueWithPolicy(t0 + 29, 30, false));
+        try std.testing.expect(decoder.flushDueWithPolicy(t0 + 30, 30, false));
     }
 }
 
 test "bare Escape reports exact wake deadline, keeps 30 ms timeout for split chords, and emits both Escapes on rapid double-Esc" {
     var decoder = Decoder{};
-    try std.testing.expect(!decoder.isBareEscapePending());
-    try std.testing.expect(decoder.nextFlushWakeMs(100, 30) == null);
+    try std.testing.expect(!escape_parser.isBareEscapeStage(decoder.stage));
+    try std.testing.expect(decoder.nextFlushWakeMsWithPolicy(100, 30, false) == null);
 
     // Lone ESC reports bare-escape state and exact remaining ms until timeout.
     _ = decoder.feed(0x1b, .{ .now_ms = 100, .paste_active = false, .cancel_pending = false });
-    try std.testing.expect(decoder.isBareEscapePending());
-    try std.testing.expectEqual(@as(?i32, 30), decoder.nextFlushWakeMs(100, 30));
-    try std.testing.expectEqual(@as(?i32, 4), decoder.nextFlushWakeMs(126, 30));
-    try std.testing.expectEqual(@as(?i32, 0), decoder.nextFlushWakeMs(130, 30));
+    try std.testing.expect(escape_parser.isBareEscapeStage(decoder.stage));
+    try std.testing.expectEqual(@as(?i32, 30), decoder.nextFlushWakeMsWithPolicy(100, 30, false));
+    try std.testing.expectEqual(@as(?i32, 4), decoder.nextFlushWakeMsWithPolicy(126, 30, false));
+    try std.testing.expectEqual(@as(?i32, 0), decoder.nextFlushWakeMsWithPolicy(130, 30, false));
 
     // A split arrow sequence (`ESC`, then `[A` 25 ms later) still decodes cleanly as Up.
     const bracket = decoder.feed('[', .{ .now_ms = 125, .paste_active = false, .cancel_pending = false });
     try std.testing.expect(bracket.event == null);
-    try std.testing.expect(!decoder.isBareEscapePending());
-    try std.testing.expectEqual(@as(?i32, 30), decoder.nextFlushWakeMs(125, 30));
+    try std.testing.expect(!escape_parser.isBareEscapeStage(decoder.stage));
+    try std.testing.expectEqual(@as(?i32, 30), decoder.nextFlushWakeMsWithPolicy(125, 30, false));
     const up = decoder.feed('A', .{ .now_ms = 125, .paste_active = false, .cancel_pending = false });
     try std.testing.expect(up.event != null);
     try std.testing.expectEqual(input_action.Action.cursor_up, up.event.?.action.action);
-    try std.testing.expect(decoder.nextFlushWakeMs(125, 30) == null);
+    try std.testing.expect(decoder.nextFlushWakeMsWithPolicy(125, 30, false) == null);
 
     // F-T7224-01: rapid double-Esc (`\x1b\x1b`) emits BOTH Escape actions on flush
     // while `\x1b\x1b[D` still decodes as Option+Left (word_left).
     decoder.reset();
     _ = decoder.feed(0x1b, .{ .now_ms = 300, .paste_active = false, .cancel_pending = false });
     _ = decoder.feed(0x1b, .{ .now_ms = 302, .paste_active = false, .cancel_pending = false });
-    const first_esc = decoder.flush(332, 30, false);
+    const first_esc = decoder.flushWithOrphans(332, 30, false, false, false, false, false);
     try std.testing.expectEqual(input_action.Action.escape, first_esc.event.?.action.action);
     try std.testing.expectEqual(@as(?u8, 0x1b), first_esc.replay_byte_after_routing);
     const second_esc = decoder.feedReplay(0x1b, .{ .now_ms = 332, .paste_active = false, .cancel_pending = false });
@@ -2922,7 +2871,7 @@ test "orphan control string follows VT500 model: ST/BEL/CAN/SUB/ESC/idle, no 4 K
         _ = decoder.feed(']', orphan_ctx(300));
         _ = decoder.flushPendingControlString(300, true);
         try std.testing.expect(decoder.feed(0x1b, orphan_ctx(320)).event == null);
-        const bare_esc = decoder.flushWithOrphan(350, 30, false, true);
+        const bare_esc = decoder.flushWithOrphans(350, 30, false, true, true, false, false);
         try std.testing.expectEqual(input_action.Action.escape, bare_esc.event.?.action.action);
     }
 }
@@ -3005,10 +2954,10 @@ test "split paste start marker matrix across all split points, surfaces, pause l
                                 .paste_marker_no_idle_timeout = decision_surface,
                             };
                             if (decision_surface and split >= 2) {
-                                try std.testing.expect(!decoder.flushDue(t, timeout_ms));
-                                try std.testing.expectEqual(@as(?i32, null), decoder.nextFlushWakeMs(t, timeout_ms));
+                                try std.testing.expect(!decoder.flushDueWithPolicy(t, timeout_ms, false));
+                                try std.testing.expectEqual(@as(?i32, null), decoder.nextFlushWakeMsWithPolicy(t, timeout_ms, false));
                             }
-                            drainInto(&decoder, decoder.flush(t, timeout_ms, false), flush_ctx, &saw_paste, &saw_esc, &saw_cc, &raw_buf, &raw_len);
+                            drainInto(&decoder, decoder.flushWithOrphans(t, timeout_ms, false, false, false, false, false), flush_ctx, &saw_paste, &saw_esc, &saw_cc, &raw_buf, &raw_len);
                         }
                         now_ms += pause_ms;
                     }
@@ -3047,7 +2996,7 @@ test "split paste start marker matrix across all split points, surfaces, pause l
                         .cancel_pending = false,
                         .paste_marker_no_idle_timeout = decision_surface,
                     };
-                    if (pause_ms > 0) drainInto(&decoder, decoder.flush(now_ms, timeout_ms, false), after_ctx, &saw_paste, &saw_esc, &saw_cc, &raw_buf, &raw_len);
+                    if (pause_ms > 0) drainInto(&decoder, decoder.flushWithOrphans(now_ms, timeout_ms, false, false, false, false, false), after_ctx, &saw_paste, &saw_esc, &saw_cc, &raw_buf, &raw_len);
                     drainInto(&decoder, decoder.feed('x', after_ctx), after_ctx, &saw_paste, &saw_esc, &saw_cc, &raw_buf, &raw_len);
                     drainInto(&decoder, decoder.feed('z', after_ctx), after_ctx, &saw_paste, &saw_esc, &saw_cc, &raw_buf, &raw_len);
                     try std.testing.expect(!saw_paste);
@@ -3080,7 +3029,7 @@ test "split paste start marker matrix across all split points, surfaces, pause l
                         .cancel_pending = false,
                         .paste_marker_no_idle_timeout = decision_surface,
                     };
-                    if (pause_ms > 0) drainInto(&decoder, decoder.flush(now_ms, timeout_ms, false), after_ctx, &saw_paste, &saw_esc, &saw_cc, &raw_buf, &raw_len);
+                    if (pause_ms > 0) drainInto(&decoder, decoder.flushWithOrphans(now_ms, timeout_ms, false, false, false, false, false), after_ctx, &saw_paste, &saw_esc, &saw_cc, &raw_buf, &raw_len);
                     saw_esc = false;
                     drainInto(&decoder, decoder.feed(0x1b, after_ctx), after_ctx, &saw_paste, &saw_esc, &saw_cc, &raw_buf, &raw_len);
                     now_ms += timeout_ms;
@@ -3090,7 +3039,7 @@ test "split paste start marker matrix across all split points, surfaces, pause l
                         .cancel_pending = false,
                         .paste_marker_no_idle_timeout = decision_surface,
                     };
-                    drainInto(&decoder, decoder.flush(now_ms, timeout_ms, false), esc_flush_ctx, &saw_paste, &saw_esc, &saw_cc, &raw_buf, &raw_len);
+                    drainInto(&decoder, decoder.flushWithOrphans(now_ms, timeout_ms, false, false, false, false, false), esc_flush_ctx, &saw_paste, &saw_esc, &saw_cc, &raw_buf, &raw_len);
                     try std.testing.expect(!saw_paste);
                     try std.testing.expect(saw_esc);
                     try std.testing.expectEqual(@as(usize, 0), raw_len);
@@ -3119,7 +3068,7 @@ test "split paste start marker matrix across all split points, surfaces, pause l
                         .cancel_pending = false,
                         .paste_marker_no_idle_timeout = decision_surface,
                     };
-                    if (pause_ms > 0) drainInto(&decoder, decoder.flush(now_ms, timeout_ms, false), after_ctx, &saw_paste, &saw_esc, &saw_cc, &raw_buf, &raw_len);
+                    if (pause_ms > 0) drainInto(&decoder, decoder.flushWithOrphans(now_ms, timeout_ms, false, false, false, false, false), after_ctx, &saw_paste, &saw_esc, &saw_cc, &raw_buf, &raw_len);
                     drainInto(&decoder, decoder.feed(0x03, after_ctx), after_ctx, &saw_paste, &saw_esc, &saw_cc, &raw_buf, &raw_len);
                     try std.testing.expect(!saw_paste);
                     try std.testing.expect(saw_cc);
@@ -3139,9 +3088,9 @@ test "split paste start marker matrix across all split points, surfaces, pause l
             .paste_marker_no_idle_timeout = decision_surface,
         };
         _ = decoder.feed(0x1b, ctx);
-        try std.testing.expect(!decoder.flushDue(129, timeout_ms));
-        try std.testing.expect(decoder.flushDue(130, timeout_ms));
-        const esc_ing = decoder.flush(130, timeout_ms, false);
+        try std.testing.expect(!decoder.flushDueWithPolicy(129, timeout_ms, false));
+        try std.testing.expect(decoder.flushDueWithPolicy(130, timeout_ms, false));
+        const esc_ing = decoder.flushWithOrphans(130, timeout_ms, false, false, false, false, false);
         try std.testing.expectEqual(input_action.Action.escape, esc_ing.event.?.action.action);
         const up = feedSequence(&decoder, "\x1b[A", .{
             .now_ms = 135,
@@ -3163,11 +3112,11 @@ test "split paste start marker matrix across all split points, surfaces, pause l
             .cancel_pending = false,
             .paste_marker_no_idle_timeout = decision_surface,
         });
-        try std.testing.expect(!decoder.flushDue(229, timeout_ms));
-        try std.testing.expectEqual(!decision_surface, decoder.flushDue(230, timeout_ms));
+        try std.testing.expect(!decoder.flushDueWithPolicy(229, timeout_ms, false));
+        try std.testing.expectEqual(!decision_surface, decoder.flushDueWithPolicy(230, timeout_ms, false));
         if (decision_surface) {
             decoder.clearPasteMarkerNoIdleTimeout();
-            try std.testing.expect(decoder.flushDue(230, timeout_ms));
+            try std.testing.expect(decoder.flushDueWithPolicy(230, timeout_ms, false));
         }
     }
 }
@@ -3207,7 +3156,7 @@ test "decision surface retains ownership of incomplete CSI sequences across stal
             now_ms += 7_000;
             try std.testing.expect(!decoder.flushDueWithPolicy(now_ms, timeout_ms, true));
             try std.testing.expectEqual(@as(?i32, null), decoder.nextFlushWakeMsWithPolicy(now_ms, timeout_ms, true));
-            const flushed = decoder.flushWithPolicy(now_ms, timeout_ms, false, true, true);
+            const flushed = decoder.flushWithOrphans(now_ms, timeout_ms, false, true, true, false, true);
             try drainDecoderIngress(&decoder, flushed, now_ms, &raw_out, &raw_len, &action_fired);
 
             for (reply[split..]) |byte| {
@@ -3262,7 +3211,7 @@ test "decision surface retains ownership of incomplete CSI sequences across stal
         _ = feedSequence(&decoder, "\x1b[?62;", decision_ctx);
         _ = decoder.feed(0x1b, .{ .now_ms = 500, .paste_active = false, .cancel_pending = false, .paste_marker_no_idle_timeout = true });
         try std.testing.expect(decoder.flushDueWithPolicy(530, timeout_ms, true));
-        const esc = decoder.flushWithPolicy(530, timeout_ms, false, false, true);
+        const esc = decoder.flushWithOrphans(530, timeout_ms, false, false, false, false, true);
         try std.testing.expectEqual(input_action.Action.escape, esc.event.?.action.action);
     }
 
@@ -3282,7 +3231,7 @@ test "decision surface retains ownership of incomplete CSI sequences across stal
         try std.testing.expect(!decoder.flushDueWithPolicy(500, timeout_ms, true));
         decoder.clearPasteMarkerNoIdleTimeout();
         try std.testing.expect(decoder.flushDueWithPolicy(500, timeout_ms, false));
-        _ = decoder.flushWithPolicy(500, timeout_ms, false, false, false);
+        _ = decoder.flushWithOrphans(500, timeout_ms, false, false, false, false, false);
         try std.testing.expect(!decoder.hasPending());
     }
 
@@ -3325,15 +3274,15 @@ test "late marker window never expires while unheld and holds a stale lone '[' f
     {
         var decoder = Decoder{};
         _ = decoder.feed(0x1b, composer_ctx(100));
-        const esc = decoder.flush(130, timeout_ms, false);
+        const esc = decoder.flushWithOrphans(130, timeout_ms, false, false, false, false, false);
         try std.testing.expectEqual(input_action.Action.escape, esc.event.?.action.action);
 
         const t_bracket = 130 + fresh_window_ms;
         const bracket = decoder.feed('[', composer_ctx(t_bracket));
         try std.testing.expect(bracket.event == null);
-        try std.testing.expect(!decoder.flushDue(t_bracket + late_marker_short_hold_ms - 1, timeout_ms));
-        try std.testing.expect(decoder.flushDue(t_bracket + late_marker_short_hold_ms, timeout_ms));
-        const flushed = decoder.flush(t_bracket + late_marker_short_hold_ms, timeout_ms, false);
+        try std.testing.expect(!decoder.flushDueWithPolicy(t_bracket + late_marker_short_hold_ms - 1, timeout_ms, false));
+        try std.testing.expect(decoder.flushDueWithPolicy(t_bracket + late_marker_short_hold_ms, timeout_ms, false));
+        const flushed = decoder.flushWithOrphans(t_bracket + late_marker_short_hold_ms, timeout_ms, false, false, false, false, false);
         try std.testing.expectEqual(@as(u8, '['), flushed.event.?.raw.byte);
     }
 
@@ -3342,7 +3291,7 @@ test "late marker window never expires while unheld and holds a stale lone '[' f
     {
         var decoder = Decoder{};
         _ = decoder.feed(0x1b, composer_ctx(100));
-        _ = decoder.flush(130, timeout_ms, false);
+        _ = decoder.flushWithOrphans(130, timeout_ms, false, false, false, false, false);
         const t_rest = 130 + fresh_window_ms;
         var saw_paste = false;
         for ("[200~") |byte| {
@@ -3366,7 +3315,7 @@ test "late marker window never expires while unheld and holds a stale lone '[' f
     {
         var decoder = Decoder{};
         _ = decoder.feed(0x1b, composer_ctx(100));
-        _ = decoder.flush(130, timeout_ms, false);
+        _ = decoder.flushWithOrphans(130, timeout_ms, false, false, false, false, false);
         var saw_paste = false;
         for ("[200~") |byte| {
             const ing = decoder.feed(byte, composer_ctx(130 + 5_000));
@@ -3383,7 +3332,7 @@ test "late marker window never expires while unheld and holds a stale lone '[' f
     {
         var decoder = Decoder{};
         _ = decoder.feed(0x1b, decision_ctx(100));
-        _ = decoder.flushWithPolicy(130, timeout_ms, false, false, true);
+        _ = decoder.flushWithOrphans(130, timeout_ms, false, false, false, false, true);
         decoder.clearPasteMarkerNoIdleTimeout();
 
         var saw_paste = false;
@@ -3398,7 +3347,7 @@ test "late marker window never expires while unheld and holds a stale lone '[' f
     {
         var decoder = Decoder{};
         _ = decoder.feed(0x1b, decision_ctx(100));
-        _ = decoder.flushWithPolicy(130, timeout_ms, false, false, true);
+        _ = decoder.flushWithOrphans(130, timeout_ms, false, false, false, false, true);
         decoder.clearPasteMarkerNoIdleTimeout();
 
         const t_bracket = 130 + fresh_window_ms;
@@ -3406,7 +3355,7 @@ test "late marker window never expires while unheld and holds a stale lone '[' f
         try std.testing.expect(bracket.event == null);
         try std.testing.expect(!decoder.flushDueWithPolicy(t_bracket + late_marker_short_hold_ms - 1, timeout_ms, false));
         try std.testing.expect(decoder.flushDueWithPolicy(t_bracket + late_marker_short_hold_ms, timeout_ms, false));
-        const flushed = decoder.flush(t_bracket + late_marker_short_hold_ms, timeout_ms, false);
+        const flushed = decoder.flushWithOrphans(t_bracket + late_marker_short_hold_ms, timeout_ms, false, false, false, false, false);
         try std.testing.expectEqual(@as(u8, '['), flushed.event.?.raw.byte);
     }
 
@@ -3417,7 +3366,7 @@ test "late marker window never expires while unheld and holds a stale lone '[' f
         var decoder = Decoder{};
         for (marker[0..split]) |byte| _ = decoder.feed(byte, composer_ctx(100));
         const flush_t: i64 = if (split == 2) 130 else 100 + paste_framing.paste_stall_ms;
-        _ = decoder.flush(flush_t, timeout_ms, false);
+        _ = decoder.flushWithOrphans(flush_t, timeout_ms, false, false, false, false, false);
         var saw_paste = false;
         for (marker[split..]) |byte| {
             const ing = decoder.feed(byte, composer_ctx(flush_t + 30_000));
@@ -3432,7 +3381,7 @@ test "late marker window never expires while unheld and holds a stale lone '[' f
     {
         var decoder = Decoder{};
         _ = decoder.feed(0x1b, decision_ctx(100));
-        _ = decoder.flushWithPolicy(130, timeout_ms, false, false, true);
+        _ = decoder.flushWithOrphans(130, timeout_ms, false, false, false, false, true);
         var saw_paste = false;
         for ("[200~") |byte| {
             const ing = decoder.feed(byte, decision_ctx(130 + 60_000));
@@ -3469,7 +3418,7 @@ test "dropping held LateMarker or partial paste start marker bytes on Esc or Ctr
     {
         var decoder = Decoder{};
         _ = decoder.feed(0x1b, decision_ctx);
-        _ = decoder.flushWithPolicy(230, 30, false, false, true);
+        _ = decoder.flushWithOrphans(230, 30, false, false, false, false, true);
         _ = decoder.feed('[', decision_ctx);
         _ = decoder.feed('2', decision_ctx);
         _ = decoder.feed(0x1b, decision_ctx);
@@ -3479,7 +3428,7 @@ test "dropping held LateMarker or partial paste start marker bytes on Esc or Ctr
     {
         var decoder = Decoder{};
         _ = decoder.feed(0x1b, decision_ctx);
-        _ = decoder.flushWithPolicy(230, 30, false, false, true);
+        _ = decoder.flushWithOrphans(230, 30, false, false, false, false, true);
         _ = decoder.feed('[', decision_ctx);
         _ = decoder.feed('2', decision_ctx);
         _ = decoder.feed(0x03, decision_ctx);
@@ -3622,9 +3571,9 @@ test "bare Escape expires by timestamp on non-introducer bytes while keeping spl
             .cancel_pending = false,
             .escape_timeout_ms = 30,
         });
-        try std.testing.expect(!decoder.flushDue(7_075, 30));
-        try std.testing.expect(!decoder.flushDue(7_100, 30));
-        try std.testing.expect(decoder.flushDue(7_105, 30));
+        try std.testing.expect(!decoder.flushDueWithPolicy(7_075, 30, false));
+        try std.testing.expect(!decoder.flushDueWithPolicy(7_100, 30, false));
+        try std.testing.expect(decoder.flushDueWithPolicy(7_105, 30, false));
         try std.testing.expect(decoder.feed('[', .{
             .now_ms = 7_100,
             .paste_active = false,
@@ -3744,7 +3693,7 @@ test "split paste start marker rest split again at any delay frames the paste an
                     now_ms += timeout_ms;
                     try collector.drain(
                         &decoder,
-                        decoder.flushWithPolicy(now_ms, timeout_ms, false, false, true),
+                        decoder.flushWithOrphans(now_ms, timeout_ms, false, false, false, false, true),
                         now_ms,
                         false,
                     );
@@ -3752,18 +3701,18 @@ test "split paste start marker rest split again at any delay frames the paste an
                 } else {
                     decoder.clearPasteMarkerNoIdleTimeout();
                     now_ms += if (digits) paste_framing.paste_stall_ms else timeout_ms;
-                    try collector.drain(&decoder, decoder.flush(now_ms, timeout_ms, false), now_ms, false);
+                    try collector.drain(&decoder, decoder.flushWithOrphans(now_ms, timeout_ms, false, false, false, false, false), now_ms, false);
                 }
             } else {
                 now_ms += if (digits) paste_framing.paste_stall_ms else timeout_ms;
-                try collector.drain(&decoder, decoder.flush(now_ms, timeout_ms, false), now_ms, false);
+                try collector.drain(&decoder, decoder.flushWithOrphans(now_ms, timeout_ms, false, false, false, false, false), now_ms, false);
             }
             try std.testing.expect(decoder.late_marker.next != null);
             now_ms += delay;
             for (pieces, 0..) |piece, index| {
                 if (index > 0) {
                     now_ms += piece_gaps[index - 1];
-                    try collector.drain(&decoder, decoder.flush(now_ms, timeout_ms, false), now_ms, false);
+                    try collector.drain(&decoder, decoder.flushWithOrphans(now_ms, timeout_ms, false, false, false, false, false), now_ms, false);
                 }
                 for (piece) |byte| {
                     try collector.drain(
@@ -3863,9 +3812,9 @@ test "a bare Esc then a typed '[' after seven seconds shows within the short hol
         try collector.drain(
             &decoder,
             if (closed_decision)
-                decoder.flushWithPolicy(now_ms, timeout_ms, false, false, true)
+                decoder.flushWithOrphans(now_ms, timeout_ms, false, false, false, false, true)
             else
-                decoder.flush(now_ms, timeout_ms, false),
+                decoder.flushWithOrphans(now_ms, timeout_ms, false, false, false, false, false),
             now_ms,
             false,
         );
@@ -3880,10 +3829,10 @@ test "a bare Esc then a typed '[' after seven seconds shows within the short hol
         });
         try std.testing.expect(bracket.event == null);
         try std.testing.expect(decoder.late_marker.holds());
-        try std.testing.expect(!decoder.flushDue(now_ms + 30 - 1, timeout_ms));
-        try std.testing.expect(decoder.flushDue(now_ms + 30, timeout_ms));
+        try std.testing.expect(!decoder.flushDueWithPolicy(now_ms + 30 - 1, timeout_ms, false));
+        try std.testing.expect(decoder.flushDueWithPolicy(now_ms + 30, timeout_ms, false));
         now_ms += 30;
-        try collector.drain(&decoder, decoder.flush(now_ms, timeout_ms, false), now_ms, false);
+        try collector.drain(&decoder, decoder.flushWithOrphans(now_ms, timeout_ms, false, false, false, false, false), now_ms, false);
         try std.testing.expectEqualStrings("[", collector.raw[0..collector.raw_len]);
         try std.testing.expect(!decoder.hasPending());
     }
@@ -3911,9 +3860,9 @@ test "Esc, '[' with a pause, then typing after the short hold keeps every key" {
         try collector.drain(
             &decoder,
             if (closed_decision)
-                decoder.flushWithPolicy(now_ms, timeout_ms, false, false, true)
+                decoder.flushWithOrphans(now_ms, timeout_ms, false, false, false, false, true)
             else
-                decoder.flush(now_ms, timeout_ms, false),
+                decoder.flushWithOrphans(now_ms, timeout_ms, false, false, false, false, false),
             now_ms,
             false,
         );
@@ -3931,7 +3880,7 @@ test "Esc, '[' with a pause, then typing after the short hold keeps every key" {
             false,
         );
         now_ms += 40;
-        try collector.drain(&decoder, decoder.flush(now_ms, timeout_ms, false), now_ms, false);
+        try collector.drain(&decoder, decoder.flushWithOrphans(now_ms, timeout_ms, false, false, false, false, false), now_ms, false);
         try std.testing.expectEqualStrings("[", collector.raw[0..collector.raw_len]);
         for ("abc") |byte| {
             try collector.drain(
@@ -3968,7 +3917,7 @@ test "Esc, timed-out '[', then 200~ frames a paste, and arrows, Alt+[, Esc Esc s
                 false,
             );
             now_ms += timeout_ms;
-            try collector.drain(decoder, decoder.flush(now_ms, timeout_ms, false), now_ms, false);
+            try collector.drain(decoder, decoder.flushWithOrphans(now_ms, timeout_ms, false, false, false, false, false), now_ms, false);
             now_ms += 7_000;
             try collector.drain(
                 decoder,
@@ -3981,7 +3930,7 @@ test "Esc, timed-out '[', then 200~ frames a paste, and arrows, Alt+[, Esc Esc s
                 false,
             );
             now_ms += 40;
-            try collector.drain(decoder, decoder.flush(now_ms, timeout_ms, false), now_ms, false);
+            try collector.drain(decoder, decoder.flushWithOrphans(now_ms, timeout_ms, false, false, false, false, false), now_ms, false);
             try std.testing.expectEqualStrings("[", collector.raw[0..collector.raw_len]);
             return now_ms;
         }
@@ -4036,7 +3985,7 @@ test "Esc, timed-out '[', then 200~ frames a paste, and arrows, Alt+[, Esc Esc s
         };
         try collector.drain(&decoder, decoder.feed(0x1b, ctx), now_ms, false);
         try collector.drain(&decoder, decoder.feed(0x1b, ctx), now_ms, false);
-        try collector.drain(&decoder, decoder.flush(now_ms + timeout_ms, timeout_ms, false), now_ms + timeout_ms, false);
+        try collector.drain(&decoder, decoder.flushWithOrphans(now_ms + timeout_ms, timeout_ms, false, false, false, false, false), now_ms + timeout_ms, false);
         try std.testing.expect(collector.saw_escape);
     }
 }
@@ -4113,7 +4062,7 @@ test "random interleaved OSC sequences with empty BEL termination never emit str
             }
             if (rand.boolean()) {
                 now_ms += 40;
-                const fl = decoder.flush(now_ms, 30, false);
+                const fl = decoder.flushWithOrphans(now_ms, 30, false, false, false, false, false);
                 try drainDecoderIngress(&decoder, fl, now_ms, &raw_out, &raw_len, &action_fired);
             }
         }

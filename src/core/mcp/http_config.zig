@@ -22,7 +22,7 @@ const EndpointError = error{
     EndpointScheme,
 };
 
-pub const HeaderError = error{
+const HeaderError = error{
     InvalidHeaderName,
     InvalidHeaderValue,
     DuplicateHeader,

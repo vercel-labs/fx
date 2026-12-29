@@ -83,7 +83,7 @@ pub const Owned = struct {
 
 pub const ParseError = error{ InvalidResponse, OutOfMemory };
 
-pub fn validPercent(value: f64) bool {
+fn validPercent(value: f64) bool {
     return std.math.isFinite(value) and value >= 0.0 and value <= 100.0;
 }
 
