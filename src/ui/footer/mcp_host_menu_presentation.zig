@@ -3389,10 +3389,7 @@ test "approval confirm screen wraps changed notice and env/header names at row i
     try testing.expect(std.mem.find(u8, utext, "tok_test") == null);
     try testing.expect(std.mem.find(u8, utext, "https://api.example/mcp?token=[redacted]") != null);
 
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const masked_stdio = try verbs.maskedCommandLine(arena.allocator(), "node", &.{ "./docs-v2.js", "--token", "tok_test_CARD", "-H", "Authorization: Bearer tok_test_HDR" });
-    const stdio_rows = [_]menu.Row{.{ .status = status, .target = masked_stdio }};
+    const stdio_rows = [_]menu.Row{.{ .status = status, .target = "node ./docs-v2.js --token [redacted] -H 'Authorization: [redacted]'" }};
     var sp: Projection = .{ .rows = &stdio_rows };
     menu.open(&sp.state);
     _ = menu.press(&sp.state, .{ .rows = &stdio_rows }, .enter);
@@ -3405,4 +3402,13 @@ test "approval confirm screen wraps changed notice and env/header names at row i
     defer testing.allocator.free(confirm_stdio);
     try testing.expect(std.mem.find(u8, confirm_stdio, "tok_test") == null);
     try testing.expect(std.mem.find(u8, confirm_stdio, "--token [redacted] -H 'Authorization: [redacted]'") != null);
+
+    const pg_rows = [_]menu.Row{.{ .status = status, .target = "postgres://alice:tok_test_PG@db/app" }};
+    var pp: Projection = .{ .rows = &pg_rows };
+    menu.open(&pp.state);
+    _ = menu.press(&pp.state, .{ .rows = &pg_rows }, .enter);
+    const detail_pg = try render(pp, 120);
+    defer testing.allocator.free(detail_pg);
+    try testing.expect(std.mem.find(u8, detail_pg, "tok_test") == null);
+    try testing.expect(std.mem.find(u8, detail_pg, "postgres://[redacted]@db/app") != null);
 }

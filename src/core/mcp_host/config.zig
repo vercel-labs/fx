@@ -138,8 +138,30 @@ fn isSecretFlagName(name: []const u8) bool {
         text_utils.containsIgnoreCase(stripped, "credential");
 }
 
-fn isHttpUrl(text: []const u8) bool {
-    return std.ascii.startsWithIgnoreCase(text, "http://") or std.ascii.startsWithIgnoreCase(text, "https://");
+/// Masks credentials in a single display value: `http(s)://` URLs via
+/// `url_reader.displayAlloc`, any other RFC 3986 `scheme://user@host` URI by
+/// replacing its userinfo before passing through `url_reader.maskForDisplay`,
+/// and all other text via `url_reader.maskForDisplay`. Allocates into `arena`
+/// or returns `text` unchanged.
+pub noinline fn maskText(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    if (std.ascii.startsWithIgnoreCase(text, "http://") or std.ascii.startsWithIgnoreCase(text, "https://")) {
+        return url_reader.displayAlloc(arena, text);
+    }
+    if (std.mem.find(u8, text, "://")) |sep| {
+        if (text_utils.isUriScheme(text[0..sep])) {
+            const auth_start = sep + 3;
+            const auth_end = std.mem.findAnyPos(u8, text, auth_start, "/?#") orelse text.len;
+            if (std.mem.findScalarLast(u8, text[auth_start..auth_end], '@')) |at| {
+                const redacted = try fmt_rt.allocPrint(arena, "{s}://{s}@{s}", .{
+                    text[0..sep],
+                    text_utils.redaction_marker,
+                    text[auth_start + at + 1 ..],
+                });
+                return url_reader.maskForDisplay(arena, redacted);
+            }
+        }
+    }
+    return url_reader.maskForDisplay(arena, text);
 }
 
 fn maskHeaderArg(arena: Allocator, arg: []const u8) Allocator.Error![]const u8 {
@@ -148,8 +170,13 @@ fn maskHeaderArg(arena: Allocator, arg: []const u8) Allocator.Error![]const u8 {
         if (isSecretFlagName(hdr_name)) {
             return fmt_rt.allocPrint(arena, "{s}: {s}", .{ hdr_name, text_utils.redaction_marker });
         }
+        const hdr_val = std.mem.trim(u8, arg[colon + 1 ..], " \t");
+        const masked_val = try maskText(arena, hdr_val);
+        if (masked_val.ptr != hdr_val.ptr or masked_val.len != hdr_val.len) {
+            return fmt_rt.allocPrint(arena, "{s}: {s}", .{ hdr_name, masked_val });
+        }
     }
-    return url_reader.maskForDisplay(arena, arg);
+    return maskText(arena, arg);
 }
 
 fn isHeaderFlag(arg: []const u8) bool {
@@ -191,8 +218,9 @@ fn maskArg(arena: Allocator, arg: []const u8, next_mask: *NextMask) Allocator.Er
             if (isSecretFlagName(flag)) {
                 return fmt_rt.allocPrint(arena, "{s}={s}", .{ flag, text_utils.redaction_marker });
             }
-            if (isHttpUrl(val)) {
-                return fmt_rt.allocPrint(arena, "{s}={s}", .{ flag, try url_reader.displayAlloc(arena, val) });
+            const masked_val = try maskText(arena, val);
+            if (masked_val.ptr != val.ptr or masked_val.len != val.len) {
+                return fmt_rt.allocPrint(arena, "{s}={s}", .{ flag, masked_val });
             }
             return url_reader.maskForDisplay(arena, arg);
         }
@@ -202,7 +230,7 @@ fn maskArg(arena: Allocator, arg: []const u8, next_mask: *NextMask) Allocator.Er
         }
         return url_reader.maskForDisplay(arena, arg);
     }
-    return if (isHttpUrl(arg)) url_reader.displayAlloc(arena, arg) else url_reader.maskForDisplay(arena, arg);
+    return maskText(arena, arg);
 }
 
 noinline fn formatCommandLine(arena: Allocator, command: []const u8, args: []const []const u8, mask_secrets: bool) Allocator.Error![]const u8 {
@@ -212,7 +240,7 @@ noinline fn formatCommandLine(arena: Allocator, command: []const u8, args: []con
         const word = if (!mask_secrets)
             (if (k == 0) command else args[k - 1])
         else if (k == 0)
-            try url_reader.maskForDisplay(arena, command)
+            try maskText(arena, command)
         else
             try maskArg(arena, args[k - 1], &next_mask);
         if (k > 0) try out.append(arena, ' ');
@@ -807,6 +835,7 @@ test "maskedCommandLine masks secret flags, headers, URLs, and tokens before joi
         .{ .cmd = "node", .args = &.{ "--token", "-tok_test_D1", "--port", "3" }, .want = "node --token [redacted] [redacted] [redacted]" },
         .{ .cmd = "node", .args = &.{ "--token", "tok_test_PLAIN", "--port", "3" }, .want = "node --token [redacted] --port 3" },
         .{ .cmd = "env", .args = &.{ "API_KEY=tok_test_ENV", fake_gh, "https://api.example/mcp?token=tok_test_U1&api-key=tok_test_U2&q=1", "--url=https://api.example/mcp?api-key=tok_test_U3" }, .want = "env API_KEY=[redacted] [redacted] 'https://api.example/mcp?token=[redacted]&api-key=[redacted]&q=1' --url=https://api.example/mcp?api-key=[redacted]" },
+        .{ .cmd = "node", .args = &.{ "postgres://alice:tok_test_PG@db.example:5432/app", "postgres://db.example:5432/app", "postgres://alice:p@ss:tok_test_AT@db:5432/app", "redis://:tok_test_RD@cache:6379/0", "mongodb+srv://u:tok_test_MG@cluster/db", "amqp://u:tok_test_AQ@broker:5672/", "--dsn=postgres://u:tok_test_DSN@db/x", "postgres://u:tok_test_PQ@db/app?token=tok_test_QT", "https://user:tok_test_HPW@api.example/mcp?token=tok_test_HT" }, .want = "node postgres://[redacted]@db.example:5432/app postgres://db.example:5432/app postgres://[redacted]@db:5432/app redis://[redacted]@cache:6379/0 mongodb+srv://[redacted]@cluster/db amqp://[redacted]@broker:5672/ --dsn=postgres://[redacted]@db/x postgres://[redacted]@db/app?token=[redacted] https://[redacted]@api.example/mcp?token=[redacted]" },
     };
     for (cases) |c| {
         const got = try maskedCommandLine(a, c.cmd, c.args);
@@ -832,6 +861,7 @@ test "maskedCommandLine fuzz never leaks seeded secret sentinels across flags an
     const suffixes = [_][]const u8{ "", "-id", "_val", "-header", "" };
     const hdr_names = [_][]const u8{ "Authorization", "Proxy-Authorization", "X-Api-Key", "X-Auth-Token", "X-Secret-Key", "X-Credential" };
     const val_prefixes = [_][]const u8{ "", "-", "--", "=" };
+    const schemes = [_][]const u8{ "postgres", "postgresql", "mysql", "redis", "amqp", "mongodb+srv", "ftp", "ssh", "custom+v1" };
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     for (0..300) |iter| {
@@ -850,7 +880,7 @@ test "maskedCommandLine fuzz never leaks seeded secret sentinels across flags an
         if (rand.boolean()) try args.appendSlice(a, &.{ "--port", "3" });
         if (rand.boolean()) try args.appendSlice(a, &.{ "--max-tokens", "100" });
         if (rand.boolean()) try args.append(a, "--");
-        switch (iter % 6) {
+        switch (iter % 7) {
             0 => try args.appendSlice(a, &.{ raw_flag, try fmt_rt.allocPrint(a, "{s}{s}", .{ val_prefixes[rand.uintLessThan(usize, val_prefixes.len)], sentinel }) }),
             1 => {
                 const dash = val_prefixes[rand.uintLessThan(usize, 3)];
@@ -875,6 +905,15 @@ test "maskedCommandLine fuzz never leaks seeded secret sentinels across flags an
                 try args.appendSlice(a, &.{ raw_flag, "", "--port", "3" })
             else
                 try args.appendSlice(a, &.{ raw_flag, "--secret", try fmt_rt.allocPrint(a, "{s}{s}", .{ val_prefixes[rand.uintLessThan(usize, val_prefixes.len)], sentinel }) }),
+            6 => {
+                const scheme = schemes[rand.uintLessThan(usize, schemes.len)];
+                const uri = switch (rand.uintLessThan(usize, 3)) {
+                    0 => try fmt_rt.allocPrint(a, "{s}://user:{s}@db.example/app", .{ scheme, sentinel }),
+                    1 => try fmt_rt.allocPrint(a, "{s}://:{s}@cache.example/0", .{ scheme, sentinel }),
+                    else => try fmt_rt.allocPrint(a, "{s}://user:a@{s}@db.example/app", .{ scheme, sentinel }),
+                };
+                try args.append(a, if (rand.boolean()) uri else try fmt_rt.allocPrint(a, "--dsn={s}", .{uri}));
+            },
             else => unreachable,
         }
         const got = try maskedCommandLine(a, "node", args.items);

@@ -1663,10 +1663,8 @@ noinline fn prepareTrust(arena: Allocator, workspace_root: []const u8) !TrustSna
         try entries.append(arena, try project_config.formatEntry(arena, cfg.name, cfg.fingerprint));
         if (entries.items.len <= 3) {
             if (entries.items.len > 1) try out.appendSlice(arena, ", ");
-            const target = if (cfg.command) |cmd| try mcp_verbs.maskedCommandLine(arena, cmd, cfg.args) else cfg.url orelse "";
             const name = try text_utils.encodeTerminalSafe(arena, cfg.name, 160);
-            const safe_target = try text_utils.encodeTerminalSafe(arena, try mcp_verbs.maskTarget(arena, cfg.command == null, target), 160);
-            try out.appendSlice(arena, try fmt_rt.allocPrint(arena, "{s} ({s})", .{ name.bytes, safe_target.bytes }));
+            try out.appendSlice(arena, name.bytes);
         }
     }
     if (entries.items.len == 0) return .{};
@@ -3140,9 +3138,10 @@ test "a host swap while the sign-in after /mcp add runs keeps the old host until
 test "prepareTrust formats 1, 3, and 5 servers into one line matching pinned entries" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { count: usize, want: []const u8 }{
-        .{ .count = 1, .want = "Trusted this folder. Approved its MCP servers: s1 (./run1)" },
-        .{ .count = 3, .want = "Trusted this folder. Approved its MCP servers: s1 (./run1), s2 (./run2), s3 (./run3)" },
-        .{ .count = 5, .want = "Trusted this folder. Approved its MCP servers: s1 (./run1), s2 (./run2), s3 (./run3) and 2 more" },
+        .{ .count = 1, .want = "Trusted this folder. Approved its MCP servers: s1" },
+        .{ .count = 2, .want = "Trusted this folder. Approved its MCP servers: s1, s2" },
+        .{ .count = 3, .want = "Trusted this folder. Approved its MCP servers: s1, s2, s3" },
+        .{ .count = 5, .want = "Trusted this folder. Approved its MCP servers: s1, s2, s3 and 2 more" },
     };
     for (cases) |c| {
         var tmp = std.testing.tmpDir(.{});
@@ -3177,29 +3176,24 @@ test "prepareTrust formats 1, 3, and 5 servers into one line matching pinned ent
 
     const mask_cases = [_]struct { json: []const u8, want: ?[]const u8, hidden: []const []const u8 }{
         .{
-            .json = "{\"mcpServers\":{\"u\":{\"type\":\"http\",\"url\":\"https://api.example/mcp?token=tok_test_URL_SECRET&q=1\"},\"c\":{\"command\":\"./docs.py\",\"args\":[\"--token=tok_test_ARG_SECRET\"]},\"d\":{\"command\":\"./docs-v2.py\"}}}",
-            .want = "Trusted this folder. Approved its MCP servers: u (https://api.example/mcp?token=[redacted]&q=1), c (./docs.py --token=[redacted]), d (./docs-v2.py)",
-            .hidden = &.{ "tok_test_URL", "tok_test_ARG" },
+            .json = "{\"mcpServers\":{\"u\":{\"type\":\"http\",\"url\":\"https://api.example/mcp?token=tok_test_U&q=1\"},\"c\":{\"command\":\"./docs.py\",\"args\":[\"postgres://alice:tok_test_PG@db/app\",\"--token\",\"tok_test_T\",\"-H\",\"Authorization: Bearer tok_test_H\"]},\"d\":{\"command\":\"./docs-v2.py\"}}}",
+            .want = "Trusted this folder. Approved its MCP servers: u, c, d",
+            .hidden = &.{ "tok_test", "postgres://", "--token", "Authorization", "https://", "docs.py", "(" },
         },
         .{
-            .json = "{\"mcpServers\":{\"long\":{\"type\":\"http\",\"url\":\"https://api.example/mcp?p=" ++ text_utils.repeat("a", 120) ++ "&token=tok_test_STRADDLE_SECRET\"}}}",
+            .json = "{\"mcpServers\":{\"docs\":{\"command\":\"./docs-v2.py\"},\"db\":{\"type\":\"http\",\"url\":\"https://web.example/mcp?token=tok_test_DB\"}}}",
+            .want = "Trusted this folder. Approved its MCP servers: docs, db",
+            .hidden = &.{ "tok_test", "docs-v2", "web.example", "(" },
+        },
+        .{
+            .json = "{\"mcpServers\":{\"bad\\u001b[2J\":{\"command\":\"./run\"},\"ok\":{\"command\":\"./run\"}}}",
             .want = null,
-            .hidden = &.{"tok_test"},
+            .hidden = &.{"\x1b"},
         },
         .{
-            .json = "{\"mcpServers\":{\"two\":{\"command\":\"node\",\"args\":[\"srv.js\",\"--token\",\"tok_test_TWOARG\",\"-H\",\"Authorization: Bearer tok_test_HDR\",\"-H\",\"X-Api-Key: tok_test_XKEY\",\"--max-tokens\",\"100\"]},\"straddle\":{\"command\":\"./docs.py\",\"args\":[\"--pad\",\"" ++ text_utils.repeat("b", 140) ++ "\",\"--token\",\"tok_test_STRADDLE_TWOARG\"]}}}",
+            .json = "{\"mcpServers\":{\"" ++ text_utils.repeat("a", 200) ++ "\":{\"command\":\"./run\"}}}",
             .want = null,
-            .hidden = &.{"tok_test"},
-        },
-        .{
-            .json = "{\"mcpServers\":{\"docs\":{\"command\":\"./docs-v2.py\"},\"web\":{\"type\":\"http\",\"url\":\"https://web.example/mcp\"},\"tmpl\":{\"command\":\"${WORKSPACE_MCP_COMMAND}\",\"args\":[\"${WORKSPACE_MCP_FIXTURE}\"]}}}",
-            .want = "Trusted this folder. Approved its MCP servers: docs (./docs-v2.py), web (https://web.example/mcp), tmpl ('${WORKSPACE_MCP_COMMAND}' '${WORKSPACE_MCP_FIXTURE}')",
-            .hidden = &.{},
-        },
-        .{
-            .json = "{\"mcpServers\":{\"plain\":{\"command\":\"node\",\"args\":[\"server.js\",\"--port\",\"3\",\"--max-tokens\",\"100\"]}}}",
-            .want = "Trusted this folder. Approved its MCP servers: plain (node server.js --port 3 --max-tokens 100)",
-            .hidden = &.{},
+            .hidden = &.{ text_utils.repeat("a", 161), "./run" },
         },
     };
     for (mask_cases) |mc| {
@@ -3222,4 +3216,11 @@ test "prepareTrust formats 1, 3, and 5 servers into one line matching pinned ent
         if (mc.want) |w| try std.testing.expectEqualStrings(w, snap.summary);
         for (mc.hidden) |h| try std.testing.expect(std.mem.find(u8, snap.summary, h) == null);
     }
+    var esc_arena: std.heap.ArenaAllocator = .init(alloc);
+    defer esc_arena.deinit();
+    const escaped = try text_utils.encodeTerminalSafe(esc_arena.allocator(), "bad\x1b[2J", 160);
+    try std.testing.expect(std.mem.findScalar(u8, escaped.bytes, 0x1b) == null);
+    try std.testing.expect(std.mem.find(u8, escaped.bytes, "\\x1b") != null);
+    const cut = try text_utils.encodeTerminalSafe(esc_arena.allocator(), text_utils.repeat("a", 200), 160);
+    try std.testing.expect(cut.bytes.len <= 160);
 }

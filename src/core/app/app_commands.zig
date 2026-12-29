@@ -4630,7 +4630,7 @@ test "trustFolder reloads host and writes neutral notice on success, and warning
     var app = FakeApp{ .alloc = std.testing.allocator };
     defer app.deinit();
 
-    const ok_summary = "Trusted this folder. Approved its MCP servers: docs (node)";
+    const ok_summary = "Trusted this folder. Approved its MCP servers: docs";
     try app_mcp_runtime.trustFolderWithAttempt(&app, .{ .outcome = .unchanged }, ok_summary);
     try std.testing.expectEqual(@as(usize, 1), app.reloaded);
     try std.testing.expectEqualStrings("mcp", app.notice_topic.?);

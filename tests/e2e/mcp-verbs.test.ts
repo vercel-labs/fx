@@ -3824,6 +3824,7 @@ describe("fx mcp leading-dash and empty server names", () => {
           longcli: { command: "./docs.py", args: ["--pad", "b".repeat(210), "--token=tok_test_STRADDLE_ARG_SECRET"] },
           longcli2: { command: "./docs.py", args: ["--pad", "b".repeat(210), "--token", "tok_test_STRADDLE_TWOARG"] },
           dash: { command: "./docs.py", args: ["--token", "-tok_test_DASH", "--secret", "--tok_test_DDASH", "--api-key", "=tok_test_EQ", "--password", ""] },
+          pg: { command: "./docs.py", args: ["postgres://alice:tok_test_PG@db.example:5432/app", "redis://:tok_test_RD@cache:6379/0", "--dsn=mysql://u:tok_test_MY@db/x"] },
           plain: { command: "./docs-v2.py" },
           web: { type: "http", url: "https://web.example/mcp" },
         },
@@ -3832,12 +3833,18 @@ describe("fx mcp leading-dash and empty server names", () => {
     const badAdd = await runFx(["mcp", "add", "bad", "w.example?token=tok_test_BADURL"], { cwd: c.workspace, env, timeoutMs: 20_000 });
     expect(badAdd.code, `trace=${trace}`).toBe(2);
     expect(badAdd.stdout + badAdd.stderr).not.toContain("tok_test");
+    const badAddPg = await runFx(["mcp", "add", "bad", "postgres://u:tok_test_ADDPG@db/x"], { cwd: c.workspace, env, timeoutMs: 20_000 });
+    expect(badAddPg.code, `trace=${trace}`).toBe(2);
+    expect(badAddPg.stderr).toContain("postgres://[redacted]@db/x");
+    expect(badAddPg.stdout + badAddPg.stderr).not.toContain("tok_test");
 
     for (const [args, want] of [
       [["mcp", "show", "cli2"], "--token [redacted]"],
       [["mcp", "show", "--json", "cli2"], "'X-Api-Key: [redacted]'"],
       [["mcp", "show", "dash"], "--password [redacted]"],
       [["mcp", "show", "--json", "dash"], "--password [redacted]"],
+      [["mcp", "show", "pg"], "postgres://[redacted]@db.example:5432/app"],
+      [["mcp", "show", "--json", "pg"], "--dsn=mysql://[redacted]@db/x"],
       [["mcp", "show", "api"], "https://api.example/mcp?token=[redacted]&api-key=[redacted]&q=1"],
       [["mcp", "show", "--json", "api"], "https://api.example/mcp?token=[redacted]&api-key=[redacted]&q=1"],
     ] as const) {
@@ -3867,6 +3874,11 @@ describe("fx mcp leading-dash and empty server names", () => {
     expect(oneDash.stdout).toContain("--password [redacted]");
     expect(oneDash.stdout + oneDash.stderr).not.toContain("tok_test");
 
+    const onePg = await runFx(["mcp", "approve", "pg"], { cwd: c.workspace, env, timeoutMs: 20_000 });
+    expect(onePg.code, `trace=${trace}`).toBe(0);
+    expect(onePg.stdout).toBe("Approved pg, which runs: ./docs.py postgres://[redacted]@db.example:5432/app redis://[redacted]@cache:6379/0 --dsn=mysql://[redacted]@db/x\n");
+    expect(onePg.stdout + onePg.stderr).not.toContain("tok_test");
+
     const all = await runFx(["mcp", "approve", "--all"], { cwd: c.workspace, env, timeoutMs: 20_000 });
     expect(all.code, `trace=${trace}`).toBe(0);
     expect(all.stdout).toContain("Approved cli, which runs: ./docs.py --token=[redacted]\n");
@@ -3886,6 +3898,7 @@ describe("fx mcp leading-dash and empty server names", () => {
     const stems = ["token", "api-key", "secret", "password", "passwd", "auth", "credential"];
     const headers = ["Authorization", "Proxy-Authorization", "X-Api-Key", "X-Auth-Token", "X-Credential"];
     const valPrefixes = ["", "-", "--", "="];
+    const schemes = ["postgres", "postgresql", "mysql", "redis", "amqp", "mongodb+srv", "ftp", "ssh", "custom+v1"];
     for (let s = 1; s <= 20; s += 1) {
       let seed = (0x20261228 + s * 0x9e3779b1) >>> 0;
       const next = () => {
@@ -3898,20 +3911,25 @@ describe("fx mcp leading-dash and empty server names", () => {
       const stem = stems[next() % stems.length]!;
       const hdr = headers[next() % headers.length]!;
       const casedFlag = Array.from(`--${stem}`, (ch, idx) => (idx >= 2 && (next() & 1) === 1 ? ch.toUpperCase() : ch)).join("");
-      const kind = s % 6;
+      const kind = s % 7;
       const args: string[] = ["--port", String(s)];
       if ((next() & 1) === 1) args.push("--max-tokens", "100");
       if ((next() & 1) === 1) args.push("--");
       let expectEmptyRedacted = false;
-      if (kind === 0) args.push(casedFlag, `${valPrefixes[Math.floor(s / 6) % valPrefixes.length]}${sentinel}`);
+      if (kind === 0) args.push(casedFlag, `${valPrefixes[Math.floor(s / 7) % valPrefixes.length]}${sentinel}`);
       else if (kind === 1) args.push(`${casedFlag}=${valPrefixes[next() % 3]}${sentinel}`);
       else if (kind === 2) args.push((next() & 1) === 1 ? "-H" : "--header", `${hdr}: Bearer ${sentinel}`);
       else if (kind === 3) args.push(`${(next() & 1) === 1 ? "--header" : "-H"}=${hdr}: ${sentinel}`);
       else if (kind === 4) args.push(`-H${hdr}:${sentinel}`);
-      else if (Math.floor(s / 6) % 2 === 0) args.push(casedFlag, "--secret", `${valPrefixes[next() % valPrefixes.length]}${sentinel}`);
-      else {
+      else if (kind === 5 && Math.floor(s / 7) % 2 === 0) args.push(casedFlag, "--secret", `${valPrefixes[next() % valPrefixes.length]}${sentinel}`);
+      else if (kind === 5) {
         args.push(casedFlag, "", "--watch");
         expectEmptyRedacted = true;
+      } else {
+        const scheme = schemes[next() % schemes.length]!;
+        const shape = next() % 3;
+        const uri = shape === 0 ? `${scheme}://user:${sentinel}@db.example/app` : shape === 1 ? `${scheme}://:${sentinel}@cache.example/0` : `${scheme}://user:a@${sentinel}@db.example/app`;
+        args.push((next() & 1) === 0 ? uri : `--dsn=${uri}`);
       }
       writeFileSync(c.projectPath, JSON.stringify({ mcpServers: { s: { command: "./docs.py", args } } }));
       const shown = await runFx(["mcp", "show", "--json", "s"], { cwd: c.workspace, env, timeoutMs: 20_000 });

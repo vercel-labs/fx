@@ -15,8 +15,8 @@ const config_runtime = @import("../config/config_runtime.zig");
 const project_config = @import("../mcp/project_config.zig");
 const workspace_config = @import("../mcp/workspace_config.zig");
 pub const formatChangedServer = project_config.formatChangedServer;
-pub const commandLine = @import("config.zig").commandLine;
-pub const maskedCommandLine = @import("config.zig").maskedCommandLine;
+const config_mod = @import("config.zig");
+pub const commandLine = config_mod.commandLine;
 const config_file = @import("config_file.zig");
 const credentials = @import("credentials.zig");
 const kept_sign_outs = @import("kept_sign_outs.zig");
@@ -1371,7 +1371,7 @@ noinline fn trust(c: Context, arena: Allocator, only: ?[]const u8, reject: bool,
 }
 
 pub noinline fn maskTarget(arena: Allocator, is_url: bool, raw: []const u8) Allocator.Error![]const u8 {
-    return if (is_url and raw.len > 0) url_reader.displayAlloc(arena, raw) else url_reader.maskForDisplay(arena, raw);
+    return if (is_url and raw.len > 0) url_reader.displayAlloc(arena, raw) else config_mod.maskText(arena, raw);
 }
 
 /// A sign-in or sign-out that changed nothing, since the saved sign-ins can't
@@ -2666,8 +2666,10 @@ test "maskTarget masks URL credentials and secret command args without altering 
     for (cases) |c| {
         try testing.expectEqualStrings(c.want, try maskTarget(a, c.is_url, c.raw));
     }
-    const masked_cmd = try maskedCommandLine(a, "./docs.py", &.{ "--token", "tok_test_TWOARG", "-H", "Authorization: Bearer tok_test_HDR" });
+    const masked_cmd = try config_mod.maskedCommandLine(a, "./docs.py", &.{ "--token", "tok_test_TWOARG", "-H", "Authorization: Bearer tok_test_HDR" });
     try testing.expectEqualStrings("./docs.py --token [redacted] -H 'Authorization: [redacted]'", try maskTarget(a, false, masked_cmd));
     const bad_add = (try parseCli(a, &.{ "add", "web", "w.example?token=tok_test_BADURL" })).usage.message;
     try testing.expectEqualStrings("'w.example?token=[redacted]' isn't a URL. A stdio server's command goes after --.", bad_add);
+    const bad_pg = (try parseCli(a, &.{ "add", "bad", "postgres://u:tok_test_ADDPG@db/x" })).usage.message;
+    try testing.expectEqualStrings("'postgres://[redacted]@db/x' isn't a URL. A stdio server's command goes after --.", bad_pg);
 }
