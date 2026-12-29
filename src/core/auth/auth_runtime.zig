@@ -310,19 +310,39 @@ fn stampNowMs() u32 {
     return @truncate(@as(u64, @bitCast(io_mod.milliTimestamp())));
 }
 
-fn noteRequestPathCredentialVerified(source: credentials.Source) void {
+fn noteRequestPathCredentialVerifiedAt(source: credentials.Source, now_ms: u32) void {
     request_path_verified_source.store(@backingInt(source), .seq_cst);
-    request_path_verified_ms.store(stampNowMs(), .seq_cst);
+    request_path_verified_ms.store(now_ms, .seq_cst);
+    debug_trace.logf("auth", "event=auth.stamp.v1 action=record source={t} outcome=stored", .{source});
+}
+
+fn noteRequestPathCredentialVerified(source: credentials.Source) void {
+    noteRequestPathCredentialVerifiedAt(source, stampNowMs());
+}
+
+/// Clears any process-local verification proof for `source` after a sign-out.
+pub fn invalidateRequestPathCredentialVerification(source: credentials.Source) void {
+    debug_trace.logf("auth", "event=auth.stamp.v1 action=invalidate source={t} outcome=ignored", .{source});
+}
+
+fn requestPathCredentialVerifiedRecentlyAt(source: credentials.Source, now_ms: u32) bool {
+    const verified_ms = request_path_verified_ms.load(.seq_cst);
+    const hit = verified_ms != 0 and
+        request_path_verified_source.load(.seq_cst) == @backingInt(source) and
+        now_ms -% verified_ms < request_path_verified_window_ms;
+    debug_trace.logf(
+        "auth",
+        "event=auth.stamp.v1 action=check source={t} outcome={s}",
+        .{ source, @as([]const u8, if (hit) "hit" else "miss") },
+    );
+    return hit;
 }
 
 /// True when one refreshable source's credential was loaded successfully within
 /// the skip window. Request-path callers use this to bypass a redundant
 /// defensive reload; admission and forced refreshes must not consult it.
-pub fn requestPathCredentialVerifiedRecently(source: credentials.Source) bool {
-    const verified_ms = request_path_verified_ms.load(.seq_cst);
-    if (verified_ms == 0) return false;
-    if (request_path_verified_source.load(.seq_cst) != @backingInt(source)) return false;
-    return stampNowMs() -% verified_ms < request_path_verified_window_ms;
+fn requestPathCredentialVerifiedRecently(source: credentials.Source) bool {
+    return requestPathCredentialVerifiedRecentlyAt(source, stampNowMs());
 }
 
 /// Returns one complete owned credential after a provider-specific refresh.
@@ -373,6 +393,62 @@ pub fn refreshCredentialForAccount(
     // A stored read proves nothing about the login; only a send does.
     if (mode != .stored) noteRequestPathCredentialVerified(source);
     return credential;
+}
+
+fn refreshRequestPathCredentialAt(
+    transport: oauth_transport.Provider,
+    alloc: Allocator,
+    source: credentials.Source,
+    mode: CredentialRefreshMode,
+    expected_account_id: ?[]const u8,
+    rejected_token: ?[]const u8,
+    now_ms: u32,
+) !?credentials.Credential {
+    if (mode == .if_needed and requestPathCredentialVerifiedRecentlyAt(source, now_ms)) {
+        debug_trace.logf("auth", "event=auth.refresh.v1 source={t} mode={t} outcome=skipped_verified", .{ source, mode });
+        return null;
+    }
+    const credential = refreshCredentialForAccount(
+        transport,
+        alloc,
+        source,
+        mode,
+        expected_account_id,
+        rejected_token,
+    ) catch |err| {
+        debug_trace.logf("auth", "event=auth.refresh.v1 source={t} mode={t} outcome=failed", .{ source, mode });
+        return err;
+    };
+    if (credential != null) {
+        debug_trace.logf("auth", "event=auth.refresh.v1 source={t} mode={t} outcome=loaded", .{ source, mode });
+        return credential;
+    }
+    if (credentials.sourceRefreshable(source) and mode != .stored) {
+        debug_trace.logf("auth", "event=auth.refresh.v1 source={t} mode={t} outcome=missing_ignored", .{ source, mode });
+    }
+    return null;
+}
+
+/// Request-path wrapper around `refreshCredentialForAccount` that checks the
+/// verification skip window on `.if_needed` reads. The caller owns a non-null
+/// credential and must call `Credential.deinit`.
+pub fn refreshRequestPathCredential(
+    transport: oauth_transport.Provider,
+    alloc: Allocator,
+    source: credentials.Source,
+    mode: CredentialRefreshMode,
+    expected_account_id: ?[]const u8,
+    rejected_token: ?[]const u8,
+) !?credentials.Credential {
+    return refreshRequestPathCredentialAt(
+        transport,
+        alloc,
+        source,
+        mode,
+        expected_account_id,
+        rejected_token,
+        stampNowMs(),
+    );
 }
 
 /// The sign-in a background request, such as a session title or the model
@@ -5367,12 +5443,15 @@ pub const Runtime = struct {
     /// Drops the selected credential, whose it was (`configured_for`), and its failure, so no part of the old
     /// selection outlives it (RULES S3).
     fn dropSelectedCredential(self: *Self, alloc: Allocator) void {
-        {
+        const previous = blk: {
             self.selection_mutex.lockUncancelable(io_mod.getIo());
             defer self.selection_mutex.unlock(io_mod.getIo());
+            const source: ?credentials.Source = if (self.selected_credential) |credential| credential.source else null;
             if (self.selected_credential) |*credential| credential.deinit(alloc);
             self.selected_credential = null;
-        }
+            break :blk source;
+        };
+        if (previous) |source| invalidateRequestPathCredentialVerification(source);
         self.configured_for = null;
         self.credential_failure = null;
     }
@@ -5416,6 +5495,7 @@ pub const Runtime = struct {
     }
 
     pub fn reconcileAfterChatGptLogout(self: *Self, alloc: Allocator) !bool {
+        invalidateRequestPathCredentialVerification(.chatgpt_subscription);
         const was_available = self.source_inventory.contains(.chatgpt_subscription);
         const was_active = self.credentialSource() == .chatgpt_subscription;
         if (was_active) {
@@ -5426,6 +5506,7 @@ pub const Runtime = struct {
     }
 
     pub fn reconcileAfterGrokLogout(self: *Self, alloc: Allocator) !bool {
+        invalidateRequestPathCredentialVerification(.grok_subscription);
         const was_available = self.source_inventory.contains(.grok_subscription);
         const was_active = self.credentialSource() == .grok_subscription;
         if (was_active) {
@@ -5436,6 +5517,7 @@ pub const Runtime = struct {
     }
 
     pub fn reconcileAfterGoogleLogout(self: *Self, alloc: Allocator) !bool {
+        invalidateRequestPathCredentialVerification(.google_subscription);
         const was_available = self.source_inventory.contains(.gemini_api_key) or
             self.source_inventory.contains(.google_subscription);
         const was_active = self.credentialSource() == .gemini_api_key or
@@ -5463,6 +5545,7 @@ pub const Runtime = struct {
         probe: SourceProbeFn,
         loader: CredentialLoaderFn,
     ) !bool {
+        invalidateRequestPathCredentialVerification(.fx_login);
         const login_was_active = self.credentialSource() == .fx_login;
         if (login_was_active) {
             self.dropSelectedCredential(alloc);

@@ -3592,16 +3592,12 @@ fn refreshGatewayCredential(
     rejected_token: ?[]const u8,
 ) !?agent_runtime.RefreshedGatewayCredential {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    if (mode == .if_needed and auth_runtime.requestPathCredentialVerifiedRecently(source)) {
-        debug_trace.logf("auth", "credential refresh skipped source={t} reason=verified_recently", .{source});
-        return null;
-    }
     var transport: oauth_transport.Cancellable = .{
         .inner = ctx.cfg.gateway_provider.oauth_transport,
         .cancel_flag = ctx.cancelFlag(),
         .cancel_until_sent = true,
     };
-    var refreshed = (try auth_runtime.refreshCredentialForAccount(
+    var refreshed = (try auth_runtime.refreshRequestPathCredential(
         transport.provider(),
         ctx.alloc,
         source,

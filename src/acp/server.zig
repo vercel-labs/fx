@@ -819,7 +819,10 @@ pub fn selectCredentialForProvider(
         return true;
     }
     var prepared = prepareCredentialForProvider(state, provider) catch |err| {
-        if (err == error.ProviderCredentialUnavailable) return false;
+        if (err == error.ProviderCredentialUnavailable) {
+            debug_trace.logf("auth", "event=auth.admit.v1 provider={t} outcome=missing", .{provider});
+            return false;
+        }
         return err;
     };
     defer if (prepared) |*credential| credential.deinit(state.alloc);
@@ -827,6 +830,7 @@ pub fn selectCredentialForProvider(
         state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
         defer state.subagent_authority_mutex.unlock(io_mod.getIo());
         adoptServerCredential(state, credential);
+        debug_trace.logf("auth", "event=auth.admit.v1 provider={t} outcome=adopted", .{provider});
     }
     return true;
 }
@@ -855,7 +859,10 @@ const CredentialInUse = subagent_agent_adapter.CredentialInUse;
 /// The caller owns a non-null credential; null retains the current authorization.
 pub fn prepareCredentialForProvider(state: *ServerState, provider: model_provider.ProviderId) RouteCredentialError!?credentials.Credential {
     if (hostDecision(state.cfg, provider)) |decision| return decision.credential();
-    if (liveCredentialFits(state, provider)) return null;
+    if (liveCredentialFits(state, provider)) {
+        debug_trace.logf("auth", "event=auth.admit.v1 provider={t} outcome=reused_live", .{provider});
+        return null;
+    }
     return try makeCredentialForRoute(state, state.alloc, state.cfg.gateway_provider.oauth_transport, provider, state.credential_source);
 }
 
@@ -1057,11 +1064,7 @@ pub fn refreshModelCredential(
     rejected_token: ?[]const u8,
 ) !?[]u8 {
     const state: *ServerState = @ptrCast(@alignCast(raw));
-    if (mode == .if_needed and auth_runtime.requestPathCredentialVerifiedRecently(source)) {
-        debug_trace.logf("auth", "credential refresh skipped source={t} reason=verified_recently", .{source});
-        return null;
-    }
-    var refreshed = (try auth_runtime.refreshCredentialForAccount(
+    var refreshed = (try auth_runtime.refreshRequestPathCredential(
         state.cfg.gateway_provider.oauth_transport,
         state.alloc,
         source,

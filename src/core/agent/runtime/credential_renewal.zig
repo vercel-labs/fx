@@ -53,24 +53,41 @@ pub fn free(alloc: Allocator, credential: RefreshedGatewayCredential) void {
     if (credential.gateway_team_label) |label| alloc.free(label);
 }
 
+/// Why a pre-request credential check refused to send with the held token.
+pub const PreflightRefusal = enum {
+    none,
+    google_no_active_account,
+    credential_unavailable,
+    authority_changed,
+};
+
 /// The sign-in's credential from the host in `mode`, owned by the caller.
-/// `load` for the step before a model request: `no_active_google_account`
-/// is set when the host found that the Google account this sign-in holds
-/// signed out and no account is active, so the request must not go out with
-/// that account's token.
+/// `load` for the step before a model request: `refusal` records when the host
+/// found a sign-in state that must stop the request from going out with the
+/// held token.
 pub fn loadBeforeRequest(
     deps: *const AgentRuntimeDeps,
     alloc: Allocator,
     sign_in: SignIn,
     mode: CredentialRefreshMode,
     trace_ctx: TraceContext,
-    no_active_google_account: *bool,
+    refusal: *PreflightRefusal,
     old_fx_login_changed: *bool,
 ) Allocator.Error!?RefreshedGatewayCredential {
+    refusal.* = .none;
     var detail: ?[]const u8 = null;
-    const loaded = try loadCheckingSignIn(deps, alloc, sign_in, mode, null, trace_ctx, &detail);
-    no_active_google_account.* = detail != null and detail.?.ptr == credentials.no_active_google_account_message.ptr;
+    var saw_error = false;
+    const loaded = try loadCheckingSignIn(deps, alloc, sign_in, mode, null, trace_ctx, &detail, refusal, &saw_error);
     old_fx_login_changed.* = detail != null and detail.?.ptr == credentials.older_fx_changed_login_message.ptr;
+    if (sign_in.source) |source| {
+        const outcome: []const u8 = switch (refusal.*) {
+            .google_no_active_account => "refused_no_google_account",
+            .credential_unavailable => "refused_unavailable",
+            .authority_changed => "refused_authority",
+            .none => if (saw_error) "error_ignored" else "allowed",
+        };
+        debug_trace.eventf("gateway", "auth.preflight.v1", trace_ctx, "source={t} outcome={s}", .{ source, outcome });
+    }
     return loaded;
 }
 
@@ -119,7 +136,7 @@ pub fn load(
     trace_ctx: TraceContext,
 ) Allocator.Error!?RefreshedGatewayCredential {
     var unused: ?[]const u8 = null;
-    return loadCheckingSignIn(deps, alloc, sign_in, mode, rejected_token, trace_ctx, &unused);
+    return loadCheckingSignIn(deps, alloc, sign_in, mode, rejected_token, trace_ctx, &unused, null, null);
 }
 
 fn loadCheckingSignIn(
@@ -130,14 +147,21 @@ fn loadCheckingSignIn(
     rejected_token: ?[]const u8,
     trace_ctx: TraceContext,
     sign_in_detail: *?[]const u8,
+    refusal: ?*PreflightRefusal,
+    saw_error: ?*bool,
 ) Allocator.Error!?RefreshedGatewayCredential {
+    if (refusal) |out| out.* = .none;
+    if (saw_error) |out| out.* = false;
     const source = sign_in.source orelse return null;
     if (!credentials.sourceRenewsAfterRejection(source)) return null;
     const refresh = deps.refresh_gateway_credential orelse return null;
     return refresh(deps.ctx, alloc, source, mode, sign_in.account_id, rejected_token) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (err == error.GoogleSignInRequired) sign_in_detail.* = credentials.google_sign_in_required_message;
-        if (err == error.GoogleNoActiveAccount) sign_in_detail.* = credentials.no_active_google_account_message;
+        if (err == error.GoogleNoActiveAccount) {
+            sign_in_detail.* = credentials.no_active_google_account_message;
+            if (refusal) |out| out.* = .google_no_active_account;
+        }
         if (err == error.OldFxLoginChanged) sign_in_detail.* = credentials.older_fx_changed_login_message;
         if (err == error.Cancelled) {
             debug_trace.eventf(
@@ -149,6 +173,7 @@ fn loadCheckingSignIn(
             );
             return null;
         }
+        if (saw_error) |out| out.* = true;
         debug_trace.eventf(
             "gateway",
             "credential_refresh_failed",
@@ -177,13 +202,13 @@ pub fn renewRejected(
     trace_ctx: TraceContext,
 ) Allocator.Error!Renewal {
     var sign_in_detail: ?[]const u8 = null;
-    const stored = (try loadCheckingSignIn(deps, alloc, sign_in, .reload, null, trace_ctx, &sign_in_detail)) orelse {
+    const stored = (try loadCheckingSignIn(deps, alloc, sign_in, .reload, null, trace_ctx, &sign_in_detail, null, null)) orelse {
         debug_trace.eventf("gateway", "credential_renewal_skipped", trace_ctx, "reason=no_usable_stored_credential", .{});
         return .{ .sign_in_detail = sign_in_detail };
     };
     errdefer free(alloc, stored);
     if (!std.mem.eql(u8, stored.token, rejected)) return .{ .stored = stored, .resend = true };
-    const forced = (try loadCheckingSignIn(deps, alloc, sign_in, .force, rejected, trace_ctx, &sign_in_detail)) orelse
+    const forced = (try loadCheckingSignIn(deps, alloc, sign_in, .force, rejected, trace_ctx, &sign_in_detail, null, null)) orelse
         return .{ .stored = stored, .sign_in_detail = sign_in_detail };
     return .{ .stored = stored, .forced = forced, .resend = true };
 }

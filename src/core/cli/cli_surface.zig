@@ -2680,7 +2680,9 @@ fn runNonInteractiveWithDeps(
             const login_provider = logout_args.provider orelse .gateway;
             if (login_provider == .codex) {
                 const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.codex };
-                const outcome = chatgpt_oauth.logout(alloc, revocation_transport.provider(), wait_line.notice()) catch {
+                const outcome_res = chatgpt_oauth.logout(alloc, revocation_transport.provider(), wait_line.notice());
+                auth_runtime.invalidateRequestPathCredentialVerification(.chatgpt_subscription);
+                const outcome = outcome_res catch {
                     try writeStderr(deps, "fx logout: failed to durably remove saved Codex login\n");
                     return .handled_failure;
                 };
@@ -2710,7 +2712,9 @@ fn runNonInteractiveWithDeps(
             }
             if (login_provider == .grok) {
                 const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.grok };
-                const outcome = grok_oauth.logout(alloc, revocation_transport.provider(), wait_line.notice()) catch {
+                const outcome_res = grok_oauth.logout(alloc, revocation_transport.provider(), wait_line.notice());
+                auth_runtime.invalidateRequestPathCredentialVerification(.grok_subscription);
+                const outcome = outcome_res catch {
                     try writeStderr(deps, "fx logout: failed to durably remove saved Grok login\n");
                     return .handled_failure;
                 };
@@ -2740,7 +2744,9 @@ fn runNonInteractiveWithDeps(
             }
             if (login_provider == .google) return runGoogleLogout(alloc, cfg, deps, &hangup_watch, &revocation_transport, logout_args.disconnect);
             const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.fx_login };
-            const result = login_flow.logout(alloc, revocation_transport.provider(), wait_line.notice()) catch |err| switch (err) {
+            const result_res = login_flow.logout(alloc, revocation_transport.provider(), wait_line.notice());
+            auth_runtime.invalidateRequestPathCredentialVerification(.fx_login);
+            const result = result_res catch |err| switch (err) {
                 error.SessionDeleteFailed => {
                     try writeStderr(deps, "fx logout: failed to durably remove saved fx login\n");
                     return .handled_failure;
@@ -4143,7 +4149,9 @@ fn runGoogleLogout(
     disconnect: bool,
 ) !RunResult {
     if (disconnect) {
-        const disconnect_res = google_oauth.disconnectAccount(alloc, revocation_transport.provider(), null) catch {
+        const disconnect_entry = google_oauth.disconnectAccount(alloc, revocation_transport.provider(), null);
+        auth_runtime.invalidateRequestPathCredentialVerification(.google_subscription);
+        const disconnect_res = disconnect_entry catch {
             try writeStderr(deps, "fx logout: failed to durably remove saved Google session\n");
             return .handled_failure;
         };
@@ -4176,7 +4184,9 @@ fn runGoogleLogout(
         return .handled_success;
     }
 
-    const plan_deleted = google_oauth.signOutOnDevice(alloc, null) catch {
+    const sign_out_res = google_oauth.signOutOnDevice(alloc, null);
+    auth_runtime.invalidateRequestPathCredentialVerification(.google_subscription);
+    const plan_deleted = sign_out_res catch {
         try writeStderr(deps, "fx logout: failed to durably remove saved Google session\n");
         return .handled_failure;
     };

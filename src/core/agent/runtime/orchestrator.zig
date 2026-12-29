@@ -10686,12 +10686,12 @@ fn refreshGatewayCredentialForJobPinned(
     active_api_key: *[]const u8,
     owned_api_key: *?[]u8,
     trace_ctx: TraceContext,
-    no_active_google_account: *bool,
+    refusal: *credential_renewal.PreflightRefusal,
     pin_gateway_team: bool,
 ) !bool {
-    no_active_google_account.* = false;
+    refusal.* = .none;
     var old_fx_login_changed = false;
-    const refreshed = (try credential_renewal.loadBeforeRequest(deps, alloc, jobSignIn(job.*), mode, trace_ctx, no_active_google_account, &old_fx_login_changed)) orelse {
+    const refreshed = (try credential_renewal.loadBeforeRequest(deps, alloc, jobSignIn(job.*), mode, trace_ctx, refusal, &old_fx_login_changed)) orelse {
         if (pin_gateway_team and old_fx_login_changed and job.credential_source == .fx_login and job.account_id == null) {
             if (credential_renewal.proveChangedFxLogin(deps, alloc, active_api_key.*, trace_ctx)) |proof| switch (proof) {
                 .same => |proved| {
@@ -16247,8 +16247,8 @@ fn processQueuedPromptLoop(
         // Malformed tool calls this step has answered with feedback.
         var malformed_tool_call_feedbacks: usize = 0;
         var skip_next_preflight_refresh = false;
-        // The last credential check found no Google account active.
-        var preflight_no_active_google_account = false;
+        // Outcome of the step's last pre-request credential check.
+        var preflight_refusal: credential_renewal.PreflightRefusal = .none;
         var context_overflow_recovery: ContextOverflowRecoveryState = .ready;
         // Its size becomes the model's learned context window once a request
         // after the compaction is accepted, which proves the length was the cause.
@@ -16464,7 +16464,7 @@ fn processQueuedPromptLoop(
                     &active_api_key,
                     &owned_refreshed_api_key,
                     step_ctx,
-                    &preflight_no_active_google_account,
+                    &preflight_refusal,
                     root_model_pick_retry,
                 ) catch |err| switch (err) {
                     error.IdentityChanged, error.FxLoginAccountUnproven => {
@@ -17393,7 +17393,7 @@ fn processQueuedPromptLoop(
                 // The step's credential check found that the Google account this
                 // turn holds signed out and no account is active: nothing goes out
                 // with its token, and the turn ends with that error.
-                const streamed = if (preflight_no_active_google_account)
+                const streamed = if (preflight_refusal == .google_no_active_account)
                     refusedSignedOutGoogleRequest()
                 else
                     streamMainCompletion(deps, arena, model_request, if (user_hooks.active()) &user_hooks else null);
