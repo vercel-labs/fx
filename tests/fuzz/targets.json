@@ -1949,6 +1949,12 @@
       "module": "fx",
       "test": "command_permission_identity: fuzz parse and round-trip",
       "iterations": 200000
+    },
+    {
+      "name": "read_file_streaming_bounded",
+      "module": "fx",
+      "test": "read_file_streaming_bounded matches exact prefix and covers_full flag on fuzzed bytes",
+      "iterations": 200000
     }
   ]
 }
