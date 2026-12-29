@@ -42,7 +42,7 @@ pub const ConsumeFn = *const fn (alloc: Allocator, reader: *std.Io.Reader, reque
 /// The connection's extra headers with their values read from the
 /// environment (and any helper headers), plus the header its protocol needs.
 /// Free with `deinit`, which wipes the values.
-pub const Headers = struct {
+const Headers = struct {
     list: []std.http.Header = &.{},
     /// How many entries of `list` own a value. Settings headers come first
     /// (`0..settings_owned`), followed by helper headers (`settings_owned..owned`).

@@ -459,11 +459,7 @@ pub fn parseMetadata(alloc: Allocator, bytes: []const u8) !Metadata {
     };
 }
 
-pub fn parseDeviceAuthorization(alloc: Allocator, bytes: []const u8) !DeviceAuthorization {
-    return parseDeviceAuthorizationForIssuer(alloc, bytes, false);
-}
-
-fn parseDeviceAuthorizationForIssuer(alloc: Allocator, bytes: []const u8, allow_loopback_http: bool) !DeviceAuthorization {
+pub fn parseDeviceAuthorizationForIssuer(alloc: Allocator, bytes: []const u8, allow_loopback_http: bool) !DeviceAuthorization {
     var wiping: secret.Wiping = .init(alloc);
     var parsed = try std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{});
     defer parsed.deinit();
@@ -737,15 +733,11 @@ fn percentDecodeAllocDetailed(alloc: Allocator, value: []const u8) PercentDecode
 }
 
 pub const FormCallback = struct {
-    state: []u8,
     code: ?[]u8,
-    issuer: ?[]u8,
     denied: bool,
 
     pub fn deinit(self: *FormCallback, alloc: Allocator) void {
-        secret.zeroAndFree(alloc, self.state);
         if (self.code) |value| secret.zeroAndFree(alloc, value);
-        if (self.issuer) |value| secret.zeroAndFree(alloc, value);
         self.* = undefined;
     }
 };
@@ -753,8 +745,6 @@ pub const FormCallback = struct {
 pub const FormCallbackContext = struct {
     expected_state: []const u8,
     invalid_error: anyerror,
-    allow_issuer: bool = false,
-    require_visible_ascii: bool = false,
     max_value_bytes: usize,
     code_max_bytes: usize = 2048,
     consumed: bool = false,
@@ -782,19 +772,11 @@ fn decodeFormCallbackComponent(
 ) ![]u8 {
     const decoded = percentDecodeAllocDetailed(alloc, value) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.TruncatedPercentEncoding => return if (context.require_visible_ascii)
-            context.invalid_error
-        else
-            error.InvalidPercentEncoding,
-        error.InvalidPercentDigit => return if (context.require_visible_ascii)
-            error.InvalidCharacter
-        else
-            error.InvalidPercentEncoding,
+        error.TruncatedPercentEncoding => return context.invalid_error,
+        error.InvalidPercentDigit => return error.InvalidCharacter,
     };
     errdefer secret.zeroAndFree(alloc, decoded);
-    if (context.require_visible_ascii) {
-        for (decoded) |byte| if (byte < 0x21 or byte > 0x7e) return context.invalid_error;
-    }
+    for (decoded) |byte| if (byte < 0x21 or byte > 0x7e) return context.invalid_error;
     return decoded;
 }
 
@@ -803,7 +785,7 @@ fn parseFormCallbackBody(
     body: []const u8,
     context: *const FormCallbackContext,
 ) !FormCallback {
-    var values: [4]?[]u8 = @splat(null);
+    var values: [3]?[]u8 = @splat(null);
     defer for (values) |value| if (value) |bytes| secret.zeroAndFree(alloc, bytes);
     var fields = std.mem.splitScalar(u8, body, '&');
     while (fields.next()) |field| {
@@ -816,8 +798,6 @@ fn parseFormCallbackBody(
             1
         else if (std.mem.eql(u8, name, "error"))
             2
-        else if (context.allow_issuer and std.mem.eql(u8, name, "iss"))
-            3
         else
             return context.invalid_error;
         if (values[index] != null) return context.invalid_error;
@@ -831,14 +811,10 @@ fn parseFormCallbackBody(
     }
     if ((values[1] == null) == (values[2] == null)) return context.invalid_error;
     const result: FormCallback = .{
-        .state = values[0].?,
         .code = values[1],
-        .issuer = values[3],
         .denied = values[2] != null,
     };
-    values[0] = null;
     values[1] = null;
-    values[3] = null;
     return result;
 }
 
@@ -1022,9 +998,10 @@ fn checkMetadataAllocationFailures(alloc: Allocator) !void {
 }
 
 fn checkDeviceAuthorizationAllocationFailures(alloc: Allocator) !void {
-    var device = try parseDeviceAuthorization(
+    var device = try parseDeviceAuthorizationForIssuer(
         alloc,
         "{\"device_code\":\"device\",\"user_code\":\"user\",\"verification_uri\":\"https://vercel.com/verify\",\"verification_uri_complete\":\"https://vercel.com/verify?code=user\",\"expires_in\":600,\"interval\":5}",
+        false,
     );
     defer device.deinit(alloc);
 }
@@ -1319,7 +1296,7 @@ test "oauth expiry timestamps reject invalid durations" {
 
 test "oauth parsers reject non-object JSON" {
     try std.testing.expectError(OAuthError.InvalidOAuthResponse, parseMetadata(std.testing.allocator, "[]"));
-    try std.testing.expectError(OAuthError.InvalidOAuthResponse, parseDeviceAuthorization(std.testing.allocator, "null"));
+    try std.testing.expectError(OAuthError.InvalidOAuthResponse, parseDeviceAuthorizationForIssuer(std.testing.allocator, "null", false));
     try std.testing.expectError(OAuthError.InvalidOAuthResponse, parseTokenSet(std.testing.allocator, "\"token\""));
     try std.testing.expectError(OAuthError.OAuthRequestFailed, mapOAuthHttpError(std.testing.allocator, "42"));
 }
@@ -1385,8 +1362,11 @@ test "parsing an OAuth reply gives back no block that still holds its secrets" {
     {
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
         const alloc = scan.allocator();
-        var device = try parseDeviceAuthorization(alloc,
+        var device = try parseDeviceAuthorizationForIssuer(
+            alloc,
             \\{"device_code":"SECRET_MARK_device","user_code":"ABCD-EFGH","verification_uri":"https://vercel.com/device","expires_in":600,"interval":5}
+        ,
+            false,
         );
         device.deinit(alloc);
         try scan.expectWiped();
@@ -1464,7 +1444,6 @@ test "decoding a callback value gives back no block that still holds it, also wh
     var context: FormCallbackContext = .{
         .expected_state = "S1",
         .invalid_error = error.InvalidTestFormCallback,
-        .require_visible_ascii = true,
         .max_value_bytes = 256,
     };
     switch (parseFormCallback(&context, alloc, "state=S1&code=AUTH_CODE_MARK%20x")) {
@@ -1539,7 +1518,12 @@ fn fuzzReplySecrets(_: void, smith: *std.testing.Smith) anyerror!void {
     const text = reply.written();
     const bytes = if (recipe.len % 3 == 1) text[0 .. text.len * recipe[recipe.len - 1] / 256] else text;
 
-    inline for (.{ parseTokenSet, parseRefreshedTokenSet, parseDeviceAuthorization, parseBrowserTokenSet }) |parse| {
+    const DeviceAuth = struct {
+        fn parse(alloc: Allocator, input_bytes: []const u8) !DeviceAuthorization {
+            return parseDeviceAuthorizationForIssuer(alloc, input_bytes, false);
+        }
+    };
+    inline for (.{ parseTokenSet, parseRefreshedTokenSet, DeviceAuth.parse, parseBrowserTokenSet }) |parse| {
         var scan: testing_allocator.ReleaseScan = .{ .needle = marker };
         const alloc = scan.allocator();
         if (parse(alloc, bytes)) |value| {
@@ -1701,7 +1685,7 @@ test "OAuth discovery and device authorization validate URLs and user codes" {
         "{\"device_code\":\"SECRET_MARK_dev\",\"user_code\":\"AB\\u007fCD\",\"verification_uri\":\"https://vercel.test/v\",\"expires_in\":60}",
     }) |bad| {
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
-        try std.testing.expectError(OAuthError.InvalidOAuthResponse, parseDeviceAuthorization(scan.allocator(), bad));
+        try std.testing.expectError(OAuthError.InvalidOAuthResponse, parseDeviceAuthorizationForIssuer(scan.allocator(), bad, false));
         try scan.expectWiped();
     }
 }
@@ -1748,7 +1732,7 @@ fn fuzzSignInUrlValidation(_: void, smith: *std.testing.Smith) anyerror!void {
         if (metadata.userinfo_endpoint) |endpoint| try std.testing.expect(isAllowedOAuthUrl(endpoint, allow_loopback));
     } else |_| {}
 
-    if (parseDeviceAuthorization(alloc, input)) |value| {
+    if (parseDeviceAuthorizationForIssuer(alloc, input, false)) |value| {
         var device = value;
         defer device.deinit(alloc);
         try std.testing.expect(url_authority.isAllowedOpenUrl(device.verification_uri));

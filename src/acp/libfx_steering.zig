@@ -11,8 +11,8 @@ const Allocator = std.mem.Allocator;
 const RequestId = jsonrpc.RequestId;
 
 pub const max_message_bytes: usize = 64 * 1024;
-pub const max_messages: usize = 64;
-pub const max_queued_bytes: usize = 1024 * 1024;
+const max_messages: usize = 64;
+const max_queued_bytes: usize = 1024 * 1024;
 
 const max_input_id_bytes: usize = 128;
 
@@ -377,7 +377,7 @@ pub const Runtime = struct {
         defer self.mutex.unlock(io_mod.getIo());
         for (self.messages.items) |entry| {
             const id = entry.request_id orelse continue;
-            if (requestIdsEqual(id, request_id)) return .{ .v2_input_id = entry.v2_input_id };
+            if (id.eql(request_id)) return .{ .v2_input_id = entry.v2_input_id };
         }
         return null;
     }
@@ -387,7 +387,7 @@ pub const Runtime = struct {
         defer self.mutex.unlock(io_mod.getIo());
         for (self.messages.items, 0..) |entry, index| {
             const id = entry.request_id orelse continue;
-            if (!requestIdsEqual(id, request_id)) continue;
+            if (!id.eql(request_id)) continue;
             const removed = self.messages.orderedRemove(index);
             self.queued_bytes -= removed.text.len;
             freeEntry(alloc, removed);
@@ -426,7 +426,7 @@ pub const Runtime = struct {
 
     /// Queues text for the running turn. A supplied request ID is copied and
     /// reported by `finishTurn`.
-    pub fn enqueueRequest(
+    fn enqueueRequest(
         self: *Runtime,
         alloc: Allocator,
         text: []const u8,
@@ -524,7 +524,7 @@ pub const Runtime = struct {
         var copied: usize = 0;
         errdefer for (0..copied) |index| {
             result_alloc.free(texts[index]);
-            if (request_ids[index]) |id| freeRequestId(result_alloc, id);
+            if (request_ids[index]) |id| jsonrpc.freeRequestId(result_alloc, id);
             if (input_ids[index]) |id| result_alloc.free(id);
         };
         for (self.messages.items, 0..) |entry, index| {
@@ -591,12 +591,6 @@ pub const Runtime = struct {
         self.clearLocked(alloc, reason);
     }
 
-    pub fn clear(self: *Runtime, alloc: Allocator, reason: []const u8) void {
-        self.mutex.lockUncancelable(io_mod.getIo());
-        defer self.mutex.unlock(io_mod.getIo());
-        self.clearLocked(alloc, reason);
-    }
-
     fn clearLocked(self: *Runtime, alloc: Allocator, reason: []const u8) void {
         if (self.messages.items.len > 0) {
             debug_trace.logf(
@@ -629,33 +623,9 @@ pub const Runtime = struct {
     }
 };
 
-fn freeDrained(alloc: Allocator, drained: Drained) void {
-    for (drained.texts) |text| alloc.free(text);
-    if (drained.texts.len > 0) alloc.free(drained.texts);
-    for (drained.request_ids) |maybe_id| if (maybe_id) |id| freeRequestId(alloc, id);
-    if (drained.request_ids.len > 0) alloc.free(drained.request_ids);
-    for (drained.input_ids) |maybe_id| if (maybe_id) |id| alloc.free(id);
-    if (drained.input_ids.len > 0) alloc.free(drained.input_ids);
-    if (drained.v2_input_ids.len > 0) alloc.free(drained.v2_input_ids);
-}
-
-fn requestIdsEqual(lhs: RequestId, rhs: RequestId) bool {
-    return switch (lhs) {
-        .integer => |value| switch (rhs) {
-            .integer => |other| value == other,
-            else => false,
-        },
-        .string => |value| switch (rhs) {
-            .string => |other| std.mem.eql(u8, value, other),
-            else => false,
-        },
-        .null => rhs == .null,
-    };
-}
-
 fn freeEntry(alloc: Allocator, entry: Entry) void {
     alloc.free(entry.text);
-    if (entry.request_id) |id| freeRequestId(alloc, id);
+    if (entry.request_id) |id| jsonrpc.freeRequestId(alloc, id);
     if (entry.input_id) |id| alloc.free(id);
 }
 
@@ -667,15 +637,8 @@ fn dupeRequestId(alloc: Allocator, id: RequestId) Allocator.Error!RequestId {
     };
 }
 
-fn freeRequestId(alloc: Allocator, id: RequestId) void {
-    switch (id) {
-        .string => |value| alloc.free(value),
-        .integer, .null => {},
-    }
-}
-
 fn freeRequestIdItems(alloc: Allocator, ids: []const RequestId) void {
-    for (ids) |id| freeRequestId(alloc, id);
+    for (ids) |id| jsonrpc.freeRequestId(alloc, id);
 }
 
 fn freeRequestIds(alloc: Allocator, ids: []RequestId) void {
@@ -725,7 +688,7 @@ test "libfx steering runtime bounds each message and total queue" {
     const message = text_utils.repeat("x", max_queued_bytes / max_messages);
     for (0..max_messages) |_| try runtime.enqueue(alloc, message);
     try std.testing.expectError(error.SteeringQueueFull, runtime.enqueue(alloc, "overflow"));
-    runtime.clear(alloc, "test");
+    runtime.close(alloc, "test");
     try std.testing.expectEqual(@as(usize, 0), runtime.queued_bytes);
 }
 
@@ -1031,4 +994,16 @@ test "eb03: steering runtime carries v2_input_id, peeks ids, and withdraws reque
     try std.testing.expectEqual(@as(usize, 1), drained.texts.len);
     try std.testing.expectEqualStrings("second", drained.texts[0]);
     try std.testing.expectEqual(@as(?u64, 102), drained.v2_input_ids[0]);
+}
+
+/// Test-only helper; production allocates `Drained` in the turn arena.
+fn freeDrained(alloc: Allocator, drained: Drained) void {
+    if (comptime !@import("builtin").is_test) @compileError("freeDrained is test-only");
+    for (drained.texts) |text| alloc.free(text);
+    if (drained.texts.len > 0) alloc.free(drained.texts);
+    for (drained.request_ids) |maybe_id| if (maybe_id) |id| jsonrpc.freeRequestId(alloc, id);
+    if (drained.request_ids.len > 0) alloc.free(drained.request_ids);
+    for (drained.input_ids) |maybe_id| if (maybe_id) |id| alloc.free(id);
+    if (drained.input_ids.len > 0) alloc.free(drained.input_ids);
+    if (drained.v2_input_ids.len > 0) alloc.free(drained.v2_input_ids);
 }

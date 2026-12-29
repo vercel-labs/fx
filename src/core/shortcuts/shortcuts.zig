@@ -13,7 +13,6 @@ const check = @import("check.zig");
 
 pub const Chord = chord.Chord;
 pub const Reserved = chord.Reserved;
-pub const reserved = chord.reserved;
 pub const fromControlByte = chord.fromControlByte;
 pub const fromLegacyAlt = chord.fromLegacyAlt;
 pub const fromKitty = chord.fromKitty;
@@ -24,7 +23,6 @@ pub const fromTildeCode = chord.fromTildeCode;
 pub const Map = shortcut_map.Map;
 pub const Preset = shortcut_map.Preset;
 pub const Problem = shortcut_map.Problem;
-pub const CommandRule = shortcut_map.CommandRule;
 pub const problemReason = shortcut_map.problemReason;
 pub const max_reason_bytes = shortcut_map.max_reason_bytes;
 pub const reservedEntry = shortcut_map.reservedEntry;
