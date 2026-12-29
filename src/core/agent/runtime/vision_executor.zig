@@ -753,17 +753,17 @@ test "Vision outage notice requires a transport outage and skips parsed vision_u
                 return .{ .failed = .{ .kind = .provider_error } };
             }
             var pos: usize = 0;
-            pos += (try std.fmt.bufPrint(self.buf[pos..], "{{\"images\":[", .{})).len;
+            pos += (try std.mem.print(self.buf[pos..], "{{\"images\":[", .{})).len;
             var id = start_id;
             while (id <= end_id) : (id += 1) {
-                if (id > start_id) pos += (try std.fmt.bufPrint(self.buf[pos..], ",", .{})).len;
+                if (id > start_id) pos += (try std.mem.print(self.buf[pos..], ",", .{})).len;
                 const chunk = switch (kind) {
-                    .parsed_ok => try std.fmt.bufPrint(
+                    .parsed_ok => try std.mem.print(
                         self.buf[pos..],
                         "{{\"image_id\":{d},\"status\":\"ok\",\"summary\":\"ok\",\"visible_text\":[],\"details\":[]}}",
                         .{id},
                     ),
-                    .parsed_unavailable => try std.fmt.bufPrint(
+                    .parsed_unavailable => try std.mem.print(
                         self.buf[pos..],
                         "{{\"image_id\":{d},\"status\":\"failed\",\"error\":\"vision_unavailable\"}}",
                         .{id},
@@ -772,7 +772,7 @@ test "Vision outage notice requires a transport outage and skips parsed vision_u
                 };
                 pos += chunk.len;
             }
-            pos += (try std.fmt.bufPrint(self.buf[pos..], "]}}", .{})).len;
+            pos += (try std.mem.print(self.buf[pos..], "]}}", .{})).len;
             return .{ .completed = .{ .completion = .{ .content = self.buf[0..pos] } } };
         }
     };
@@ -922,17 +922,17 @@ test "Vision outage notice property across fixed-seed multi-batch attempts" {
                 return .{ .failed = .{ .kind = .provider_error } };
             }
             var pos: usize = 0;
-            pos += (try std.fmt.bufPrint(self.buf[pos..], "{{\"images\":[", .{})).len;
+            pos += (try std.mem.print(self.buf[pos..], "{{\"images\":[", .{})).len;
             var id = start_id;
             while (id <= end_id) : (id += 1) {
-                if (id > start_id) pos += (try std.fmt.bufPrint(self.buf[pos..], ",", .{})).len;
+                if (id > start_id) pos += (try std.mem.print(self.buf[pos..], ",", .{})).len;
                 const chunk = switch (kind) {
-                    .parsed_ok => try std.fmt.bufPrint(
+                    .parsed_ok => try std.mem.print(
                         self.buf[pos..],
                         "{{\"image_id\":{d},\"status\":\"ok\",\"summary\":\"ok\",\"visible_text\":[],\"details\":[]}}",
                         .{id},
                     ),
-                    .parsed_unavailable => try std.fmt.bufPrint(
+                    .parsed_unavailable => try std.mem.print(
                         self.buf[pos..],
                         "{{\"image_id\":{d},\"status\":\"failed\",\"error\":\"vision_unavailable\"}}",
                         .{id},
@@ -941,7 +941,7 @@ test "Vision outage notice property across fixed-seed multi-batch attempts" {
                 };
                 pos += chunk.len;
             }
-            pos += (try std.fmt.bufPrint(self.buf[pos..], "]}}", .{})).len;
+            pos += (try std.mem.print(self.buf[pos..], "]}}", .{})).len;
             return .{ .completed = .{ .completion = .{ .content = self.buf[0..pos] } } };
         }
     };
@@ -1008,12 +1008,12 @@ test "Vision outage notice property across fixed-seed multi-batch attempts" {
 
         var args_buf: [256]u8 = undefined;
         var pos: usize = 0;
-        pos += (try std.fmt.bufPrint(args_buf[pos..], "{{\"image_ids\":[", .{})).len;
+        pos += (try std.mem.print(args_buf[pos..], "{{\"image_ids\":[", .{})).len;
         for (1..total + 1) |id| {
-            if (id > 1) pos += (try std.fmt.bufPrint(args_buf[pos..], ",", .{})).len;
-            pos += (try std.fmt.bufPrint(args_buf[pos..], "{d}", .{id})).len;
+            if (id > 1) pos += (try std.mem.print(args_buf[pos..], ",", .{})).len;
+            pos += (try std.mem.print(args_buf[pos..], "{d}", .{id})).len;
         }
-        pos += (try std.fmt.bufPrint(args_buf[pos..], "],\"focus\":\"inspect\"}}", .{})).len;
+        pos += (try std.mem.print(args_buf[pos..], "],\"focus\":\"inspect\"}}", .{})).len;
 
         const request = try vision_contracts.parse_vision_request(alloc, args_buf[0..pos]);
         defer request.deinit(alloc);
