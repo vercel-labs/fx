@@ -148,7 +148,7 @@ pub const CatalogProbe = struct {
     /// cancels. `self` and everything it borrows must outlive `wait`.
     pub fn start(self: *CatalogProbe) void {
         self.task = io_mod.getIo().concurrent(run, .{self}) catch |err| {
-            debug_trace.logf("doctor", "provider check could not start err={s}", .{@errorName(err)});
+            debug_trace.logf("doctor", "provider check could not start err={t}", .{err});
             self.start_error = err;
             self.done.store(true, .release);
             return;
@@ -254,7 +254,7 @@ pub const ProcessProbe = struct {
         self.pid = self.child.id.?;
         waiters.concurrent(io, waitForExit, .{self}) catch |err| {
             // Nothing would read or reap it, so it stops now.
-            debug_trace.logf("doctor", "check {s} has no task to wait for it err={s}; killing it with what it started", .{ self.name, @errorName(err) });
+            debug_trace.logf("doctor", "check {s} has no task to wait for it err={t}; killing it with what it started", .{ self.name, err });
             stopTrees(&.{self});
             process_group.release(self.slot);
             self.child.kill(io);
@@ -387,7 +387,7 @@ const max_stop_rounds: usize = 8;
 fn killTree(pid: std.posix.pid_t) void {
     var tree = process_tree.Tracker.init(std.heap.c_allocator) catch return killGroup(pid);
     defer tree.deinit();
-    tree.refresh(pid) catch |err| debug_trace.logf("doctor", "check {d}: could not list the processes it started err={s}", .{ pid, @errorName(err) });
+    tree.refresh(pid) catch |err| debug_trace.logf("doctor", "check {d}: could not list the processes it started err={t}", .{ pid, err });
     if (builtin.is_test) if (test_after_listing) |hook| hook(pid);
     const outside_group = tree.processes.items.len > 0;
     if (outside_group) stopUntilNoneNew(&tree, pid);

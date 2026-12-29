@@ -349,7 +349,7 @@ pub const FrameSurface = struct {
             // Under `.drop` only bytes fx should never write are left, such
             // as a CSI with more parameters than the engine reads. They end
             // the frame under their own name, never as a failed allocation.
-            debug_trace.logf("frame_surface", "band feed failed err={s} bytes={d}", .{ @errorName(err), shown.len });
+            debug_trace.logf("frame_surface", "band feed failed err={t} bytes={d}", .{ err, shown.len });
             return error.AnsiBandUnreadable;
         };
         if (plan.overflowed(temp, stats)) return error.AnsiBandOverflow;

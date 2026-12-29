@@ -240,7 +240,7 @@ pub fn Runtime(comptime App: type) type {
         /// The notice for an error, in plain words. The raw error name goes
         /// only to the trace.
         fn formatErrorBody(alloc: std.mem.Allocator, context: []const u8, err: anyerror) ![]u8 {
-            debug_trace.logf("worker", "error notice context={s} err={s}", .{ context, @errorName(err) });
+            debug_trace.logf("worker", "error notice context={s} err={t}", .{ context, err });
             switch (err) {
                 error.ConnectionSetupTimedOut => return alloc.dupe(u8, "Connection setup timed out after 30 seconds."),
                 error.TlsInitializationFailed => return alloc.dupe(u8, "Couldn't make a secure connection."),

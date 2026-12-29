@@ -626,7 +626,7 @@ fn runMain(shared: *Shared, workers: []Worker) void {
             started = true;
             for (workers[1..]) |*worker| {
                 worker.thread = std.Thread.spawn(.{}, runHelper, .{ shared, worker }) catch |err| blk: {
-                    debug_trace.logf("indexer", "scan worker not started err={s}", .{@errorName(err)});
+                    debug_trace.logf("indexer", "scan worker not started err={t}", .{err});
                     break :blk null;
                 };
             }
@@ -669,7 +669,7 @@ fn listDirectory(shared: *Shared, worker: *Worker, job: Job, children: *std.Arra
     if (shared.stopped()) return;
 
     var dir = shared.root_dir.openDir(io, if (job.rel.len == 0) "." else job.rel, .{ .iterate = true, .follow_symlinks = false }) catch |err| {
-        debug_trace.logf("indexer", "scan folder unreadable err={s} bytes={d}", .{ @errorName(err), job.rel.len });
+        debug_trace.logf("indexer", "scan folder unreadable err={t} bytes={d}", .{ err, job.rel.len });
         shared.incomplete.store(true, .release);
         return;
     };
@@ -707,15 +707,17 @@ fn listDirectory(shared: *Shared, worker: *Worker, job: Job, children: *std.Arra
     var skipped: std.ArrayList([]const u8) = .empty;
     var saw_dot_git = false;
     var stopped_early = false;
-    var rel_scratch: PathScratch = .{};
+    var rel_scratch: PathScratch = undefined;
+    rel_scratch.heap = .empty;
     defer rel_scratch.deinit(shared.alloc);
-    var rule_scratch: PathScratch = .{};
+    var rule_scratch: PathScratch = undefined;
+    rule_scratch.heap = .empty;
     defer rule_scratch.deinit(shared.alloc);
     var iterator = dir.iterate();
     while (true) {
         if (shared.canceled()) return error.Canceled;
         const entry = iterator.next(io) catch |err| {
-            debug_trace.logf("indexer", "scan folder read stopped err={s} bytes={d}", .{ @errorName(err), job.rel.len });
+            debug_trace.logf("indexer", "scan folder read stopped err={t} bytes={d}", .{ err, job.rel.len });
             shared.incomplete.store(true, .release);
             stopped_early = true;
             break;

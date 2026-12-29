@@ -155,6 +155,7 @@ pub fn respond(
     required: tool_mcp_runtime.InputRequired,
     options: Options,
 ) Error![]u8 {
+    @branchHint(.cold);
     const requests = try mrtr.readRequests(
         alloc,
         required.requests,
@@ -164,7 +165,7 @@ pub fn respond(
     );
     defer {
         for (requests) |*request| request.deinit(alloc);
-        alloc.free(requests);
+        mem_utils.free(alloc, requests);
     }
     if (requests.len == 0) return error.UnsupportedInputRequest;
     if (required.legacy_url_phase == .await_completion) {
@@ -181,8 +182,8 @@ pub fn respond(
     const responses = try alloc.alloc([]u8, requests.len);
     var response_count: usize = 0;
     errdefer {
-        for (responses[0..response_count]) |response| alloc.free(response);
-        alloc.free(responses);
+        for (responses[0..response_count]) |response| mem_utils.free(alloc, response);
+        mem_utils.free(alloc, responses);
     }
 
     var cancelled = false;
@@ -221,7 +222,7 @@ pub fn respond(
     }
 
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     try out.writer.writeByte('{');
     for (requests, responses, 0..) |request, response, index| {
         if (index > 0) try out.writer.writeByte(',');
@@ -231,8 +232,8 @@ pub fn respond(
     }
     try out.writer.writeByte('}');
     const result = try out.toOwnedSlice();
-    for (responses) |response| alloc.free(response);
-    alloc.free(responses);
+    for (responses) |response| mem_utils.free(alloc, response);
+    mem_utils.free(alloc, responses);
     return result;
 }
 
@@ -245,8 +246,8 @@ const FieldValue = struct {
     choice_label: ?[]u8 = null,
 
     fn deinit(self: *FieldValue, alloc: Allocator) void {
-        if (self.json) |value| alloc.free(value);
-        if (self.choice_label) |label| alloc.free(label);
+        if (self.json) |value| mem_utils.free(alloc, value);
+        if (self.choice_label) |label| mem_utils.free(alloc, label);
         self.* = undefined;
     }
 };
@@ -325,10 +326,10 @@ fn answerForm(
     options: Options,
 ) Error![]u8 {
     const display_name = try terminalSafeAlloc(alloc, speaker.server_name);
-    defer alloc.free(display_name);
+    defer mem_utils.free(alloc, display_name);
     const display_speaker: Speaker = .{ .kind = speaker.kind, .server_name = display_name };
     const display_message = try terminalSafeAlloc(alloc, request.message);
-    defer alloc.free(display_message);
+    defer mem_utils.free(alloc, display_message);
     var form = try elicitation.parseFormSchema(
         alloc,
         request.wire,
@@ -347,7 +348,7 @@ fn answerForm(
     defer {
         if (!sent) traceDroppedFormAnswers(values, drop_reason);
         for (values) |*value| value.deinit(alloc);
-        alloc.free(values);
+        mem_utils.free(alloc, values);
     }
     return askForm(alloc, display_speaker, display_message, request, form, values, compact, deadline_ms, cancel_flag, options, &sent, &drop_reason) catch |err| {
         drop_reason = @errorName(err);
@@ -410,9 +411,9 @@ fn askForm(
                     break :blk chosen.json;
                 },
             };
-            if (current.json) |previous| alloc.free(previous);
+            if (current.json) |previous| mem_utils.free(alloc, previous);
             current.json = value;
-            if (current.choice_label) |previous| alloc.free(previous);
+            if (current.choice_label) |previous| mem_utils.free(alloc, previous);
             current.choice_label = null;
             current.choice_label = if (chosen_index) |index|
                 try choiceLabelAlloc(alloc, field.choices, &.{}, index)
@@ -436,7 +437,7 @@ fn askForm(
 
         const response = try buildAcceptedFormResponse(alloc, values);
         var response_owned = true;
-        defer if (response_owned) alloc.free(response);
+        defer if (response_owned) mem_utils.free(alloc, response);
         const action = elicitation.validateResponse(alloc, request, response, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
@@ -464,7 +465,7 @@ fn askForm(
             form,
             values,
         );
-        defer alloc.free(review_question);
+        defer mem_utils.free(alloc, review_question);
         const review_options = [_]types.QuestionOption{
             .{ .label = "Submit" },
             .{ .label = "Edit" },
@@ -484,7 +485,7 @@ fn askForm(
             .invalid => continue,
             .answer => |decision_text| decision_text,
         };
-        defer alloc.free(review_answer);
+        defer mem_utils.free(alloc, review_answer);
         if (std.mem.eql(u8, review_answer, "Submit")) {
             response_owned = false;
             sent.* = true;
@@ -513,6 +514,7 @@ fn answerField(
     questioner: Questioner,
     compact: bool,
 ) Error!FieldAnswer {
+    @branchHint(.cold);
     if (compact and !current.answered) {
         return answerCompactField(alloc, speaker, request_message, field, deadline_ms, cancel_flag, questioner);
     }
@@ -549,14 +551,14 @@ fn answerField(
     }
 
     const display_name = try terminalSafeAlloc(alloc, field.displayName());
-    defer alloc.free(display_name);
+    defer mem_utils.free(alloc, display_name);
     const display_description = if (field.description) |description|
         try terminalSafeAlloc(alloc, description)
     else
         null;
-    defer if (display_description) |description| alloc.free(description);
+    defer if (display_description) |description| mem_utils.free(alloc, description);
     const opening = try speaker.request(alloc, speaker.server_name);
-    defer alloc.free(opening);
+    defer mem_utils.free(alloc, opening);
     const question = if (display_description) |description|
         try alloc.print(
             "{s} {s}{s} — {s}\nReason: {s}",
@@ -578,7 +580,7 @@ fn answerField(
                 request_message,
             },
         );
-    defer alloc.free(question);
+    defer mem_utils.free(alloc, question);
     if (field.default_json != null or !field.required) {
         const fill_kind: FillKind = if (field.kind == .single_select) .single_select else .scalar;
         switch (try choose_fill_action(
@@ -603,8 +605,8 @@ fn answerField(
     defer {
         if (field.kind == .single_select) {
             for (option_list.items) |option| {
-                alloc.free(@constCast(option.label));
-                if (option.description) |description| alloc.free(@constCast(description));
+                mem_utils.free(alloc, @constCast(option.label));
+                if (option.description) |description| mem_utils.free(alloc, @constCast(description));
             }
         }
         option_list.deinit(alloc);
@@ -614,13 +616,13 @@ fn answerField(
         .single_select => for (field.choices, 0..) |choice, choice_index| {
             const label = try choiceLabelAlloc(alloc, field.choices, &.{}, choice_index);
             var owns_label = true;
-            errdefer if (owns_label) alloc.free(label);
+            errdefer if (owns_label) mem_utils.free(alloc, label);
             const description = if (choice.description) |raw| blk: {
                 const safe = try terminalSafeAlloc(alloc, raw);
                 break :blk safe;
             } else null;
             var owns_description = description != null;
-            errdefer if (owns_description) alloc.free(@constCast(description.?));
+            errdefer if (owns_description) mem_utils.free(alloc, @constCast(description.?));
             try option_list.append(alloc, .{ .label = label, .description = description });
             owns_label = false;
             owns_description = false;
@@ -649,7 +651,7 @@ fn answerField(
         cancel_flag,
         questioner,
     ) orelse return .cancelled;
-    defer alloc.free(answer);
+    defer mem_utils.free(alloc, answer);
 
     const result: []u8 = switch (field.kind) {
         .string => try stringifyString(alloc, answer),
@@ -663,7 +665,7 @@ fn answerField(
         .single_select => unreachable,
         .multi_select => unreachable,
     };
-    errdefer alloc.free(result);
+    errdefer mem_utils.free(alloc, result);
     elicitation.validateFieldJson(alloc, field, result, .{}) catch |err| switch (err) {
         error.InvalidResponse => return error.InvalidAnswer,
         else => return err,
@@ -767,7 +769,7 @@ fn askToKeepCurrentValue(
     questioner: Questioner,
 ) Error!KeepCurrentDecision {
     const display_name = try terminalSafeAlloc(alloc, field.displayName());
-    defer alloc.free(display_name);
+    defer mem_utils.free(alloc, display_name);
     // A choice label is already terminal-safe, so it is shown as it is.
     const display_value = if (current_label) |label|
         try alloc.dupe(u8, label)
@@ -775,14 +777,14 @@ fn askToKeepCurrentValue(
         try terminalSafeAlloc(alloc, json)
     else
         try alloc.dupe(u8, "(skipped)");
-    defer alloc.free(display_value);
+    defer mem_utils.free(alloc, display_value);
     const who = try speaker.subject(alloc, speaker.server_name);
-    defer alloc.free(who);
+    defer mem_utils.free(alloc, who);
     const question = try alloc.print(
         "{s}: current value for {s} is {s}. Keep it or edit it?",
         .{ who, display_name, display_value },
     );
-    defer alloc.free(question);
+    defer mem_utils.free(alloc, question);
     const options = [_]types.QuestionOption{
         .{ .label = "Keep current" },
         .{ .label = "Edit value" },
@@ -796,7 +798,7 @@ fn askToKeepCurrentValue(
         cancel_flag,
         questioner,
     ) orelse return .cancelled;
-    defer alloc.free(answer);
+    defer mem_utils.free(alloc, answer);
     if (std.mem.eql(u8, answer, "Keep current")) return .keep;
     if (std.mem.eql(u8, answer, "Edit value")) return .edit;
     if (std.mem.eql(u8, answer, "Cancel")) return .cancelled;
@@ -818,7 +820,7 @@ fn answerMultiSelect(
     questioner: Questioner,
 ) Error!FieldAnswer {
     const display_name = try terminalSafeAlloc(alloc, field.displayName());
-    defer alloc.free(display_name);
+    defer mem_utils.free(alloc, display_name);
     if (field.default_json != null or !field.required) {
         switch (try choose_fill_action(
             alloc,
@@ -839,17 +841,17 @@ fn answerMultiSelect(
     }
 
     const who = try speaker.subject(alloc, speaker.server_name);
-    defer alloc.free(who);
+    defer mem_utils.free(alloc, who);
     var selected: std.ArrayList([]const u8) = .empty;
     defer selected.deinit(alloc);
     for (field.choices) |choice| {
         const display_title = try terminalSafeAlloc(alloc, choice.title);
-        defer alloc.free(display_title);
+        defer mem_utils.free(alloc, display_title);
         const question = try alloc.print(
             "{s}: include {s} in {s}?\nReason: {s}",
             .{ who, display_title, display_name, request_message },
         );
-        defer alloc.free(question);
+        defer mem_utils.free(alloc, question);
         const choice_options = [_]types.QuestionOption{
             .{ .label = "Include" },
             .{ .label = "Exclude" },
@@ -862,7 +864,7 @@ fn answerMultiSelect(
             cancel_flag,
             questioner,
         ) orelse return .cancelled;
-        defer alloc.free(answer);
+        defer mem_utils.free(alloc, answer);
         if (!std.mem.eql(u8, answer, "Include") and !std.mem.eql(u8, answer, "Exclude")) {
             return error.InvalidAnswer;
         }
@@ -872,7 +874,7 @@ fn answerMultiSelect(
     if (field.max_items) |maximum| if (selected.items.len > maximum) return error.InvalidAnswer;
 
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     try out.writer.writeByte('[');
     for (selected.items, 0..) |value, index| {
         if (index > 0) try out.writer.writeByte(',');
@@ -894,7 +896,7 @@ fn choose_fill_action(
     questioner: Questioner,
 ) Error!FillAction {
     const who = try speaker.subject(alloc, speaker.server_name);
-    defer alloc.free(who);
+    defer mem_utils.free(alloc, who);
     const question = try alloc.print(
         "{s}: choose how to fill {s}{s}.\nReason: {s}",
         .{
@@ -904,7 +906,7 @@ fn choose_fill_action(
             request_message,
         },
     );
-    defer alloc.free(question);
+    defer mem_utils.free(alloc, question);
 
     var options: [3]types.QuestionOption = undefined;
     var option_count: usize = 0;
@@ -931,7 +933,7 @@ fn choose_fill_action(
         cancel_flag,
         questioner,
     ) orelse return .cancelled;
-    defer alloc.free(answer);
+    defer mem_utils.free(alloc, answer);
     if (std.mem.eql(u8, answer, kind.action_label())) return .enter;
     if (std.mem.eql(u8, answer, "Use default") and field.default_json != null) {
         return .use_default;
@@ -948,7 +950,7 @@ fn retryInvalidForm(
     questioner: Questioner,
 ) Error!bool {
     const who = try speaker.subject(alloc, speaker.server_name);
-    defer alloc.free(who);
+    defer mem_utils.free(alloc, who);
     const question = switch (speaker.kind) {
         .host => try alloc.dupe(u8, "Your answer did not fit the question. Edit the form or cancel?"),
         .mcp_server => try alloc.print(
@@ -956,7 +958,7 @@ fn retryInvalidForm(
             .{who},
         ),
     };
-    defer alloc.free(question);
+    defer mem_utils.free(alloc, question);
     const options = [_]types.QuestionOption{
         .{ .label = "Edit" },
         .{ .label = "Cancel" },
@@ -973,7 +975,7 @@ fn retryInvalidForm(
         .cancelled, .invalid => return false,
         .answer => |answer| answer,
     };
-    defer alloc.free(answer);
+    defer mem_utils.free(alloc, answer);
     if (std.mem.eql(u8, answer, "Edit")) return true;
     if (std.mem.eql(u8, answer, "Cancel")) return false;
     return false;
@@ -981,7 +983,7 @@ fn retryInvalidForm(
 
 fn buildAcceptedFormResponse(alloc: Allocator, values: []const FieldValue) Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     try out.writer.writeAll("{\"action\":\"accept\",\"content\":{");
     var wrote = false;
     for (values) |value| {
@@ -1007,9 +1009,9 @@ fn buildReviewQuestion(
     values: []const FieldValue,
 ) Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     const who = try speaker.subject(alloc, speaker.server_name);
-    defer alloc.free(who);
+    defer mem_utils.free(alloc, who);
     try out.writer.print(
         "Review the completed form requested by {s}.\nReason: {s}\nCurrent values:\n",
         .{ who, message },
@@ -1017,13 +1019,13 @@ fn buildReviewQuestion(
     for (values, 0..) |value, index| {
         const label = if (index < form.fields.len) form.fields[index].displayName() else value.name;
         const display_label = try terminalSafeAlloc(alloc, label);
-        defer alloc.free(display_label);
+        defer mem_utils.free(alloc, display_label);
         try out.writer.print("- {s}: ", .{display_label});
         if (value.choice_label) |chosen| {
             try out.writer.writeAll(chosen);
         } else if (value.json) |json| {
             const display_json = try terminalSafeAlloc(alloc, json);
-            defer alloc.free(display_json);
+            defer mem_utils.free(alloc, display_json);
             try out.writer.writeAll(display_json);
         } else {
             try out.writer.writeAll("(skipped)");
@@ -1036,7 +1038,7 @@ fn buildReviewQuestion(
 
 fn stringifyString(alloc: Allocator, value: []const u8) Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     try text_utils.writeJsonCompact(value, &out.writer);
     return out.toOwnedSlice();
 }
@@ -1048,7 +1050,7 @@ fn choiceLabelFor(alloc: Allocator, field: elicitation.Field, json: []const u8) 
     if (field.kind != .single_select) return null;
     const parsed = json_decode.parseFromSlice([]const u8, alloc, json, .{}) catch |err|
         return if (err == error.OutOfMemory) error.OutOfMemory else null;
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     for (field.choices, 0..) |choice, index| {
         if (std.mem.eql(u8, parsed.value, choice.value)) {
             return try choiceLabelAlloc(alloc, field.choices, &.{}, index);
@@ -1065,10 +1067,10 @@ fn validateNumberAnswer(
     if (trimmed.len == 0) return error.InvalidAnswer;
     // A number never nests, so text past the server limit is refused without a parse that could recurse this deep.
     if (json_depth.exceedsDepth(trimmed, server_json_depth.max_server_json_depth)) return error.InvalidAnswer;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, trimmed, .{
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, trimmed, .{
         .parse_numbers = false,
     }) catch return error.InvalidAnswer;
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     const valid = switch (parsed.value) {
         .integer, .float, .number_string => true,
         else => false,
@@ -1114,7 +1116,7 @@ fn singleSelectAnswer(
     const index = (try askChoiceIndex(alloc, question, options, deadline_ms, cancel_flag, questioner)) orelse
         return .cancelled;
     const value = try stringifyString(alloc, field.choices[index].value);
-    errdefer alloc.free(value);
+    errdefer mem_utils.free(alloc, value);
     elicitation.validateFieldJson(alloc, field, value, .{}) catch |err| switch (err) {
         error.InvalidResponse => return error.InvalidAnswer,
         else => return err,
@@ -1140,13 +1142,13 @@ fn askChoiceIndex(
             try alloc.print("{s}\n{s}", .{ question, ambiguous_choice_notice })
         else
             try alloc.dupe(u8, question);
-        defer alloc.free(asked);
+        defer mem_utils.free(alloc, asked);
         const answer = switch (try ask_single(alloc, asked, options, .choice, deadline_ms, cancel_flag, questioner)) {
             .cancelled => return null,
             .invalid => return error.InvalidAnswer,
             .answer => |answer| answer,
         };
-        defer alloc.free(answer);
+        defer mem_utils.free(alloc, answer);
         switch (try choiceAnswerIndex(alloc, options, answer)) {
             .none => return error.InvalidAnswer,
             .one => |index| return index,
@@ -1189,7 +1191,7 @@ fn choiceAnswerIndex(
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return error.InvalidAnswer;
     };
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value.option) |index| {
         if (parsed.value.value != null) return error.InvalidAnswer;
         return if (index < options.len) .{ .one = index } else .none;
@@ -1220,10 +1222,10 @@ fn choiceLabelAlloc(
     choice_index: usize,
 ) Error![]u8 {
     const title = try terminalSafeAlloc(alloc, choices[choice_index].title);
-    defer alloc.free(title);
+    defer mem_utils.free(alloc, title);
     if (!try titleRepeats(alloc, choices, reserved, choice_index, title)) return alloc.dupe(u8, title);
     const value = try terminalSafeAlloc(alloc, choices[choice_index].value);
-    defer alloc.free(value);
+    defer mem_utils.free(alloc, value);
     return alloc.print("{s} ({s})", .{ title, value });
 }
 
@@ -1241,7 +1243,7 @@ fn titleRepeats(
     for (choices, 0..) |other, other_index| {
         if (other_index == choice_index) continue;
         const other_title = try terminalSafeAlloc(alloc, other.title);
-        defer alloc.free(other_title);
+        defer mem_utils.free(alloc, other_title);
         if (std.mem.eql(u8, other_title, title)) return true;
     }
     return false;
@@ -1258,13 +1260,13 @@ fn answerUrl(
     const url = request.url orelse return error.InvalidAnswer;
     const host = request.url_host orelse return error.InvalidAnswer;
     const display_name = try terminalSafeAlloc(alloc, speaker.server_name);
-    defer alloc.free(display_name);
+    defer mem_utils.free(alloc, display_name);
     const opening = try speaker.request(alloc, display_name);
-    defer alloc.free(opening);
+    defer mem_utils.free(alloc, opening);
     const display_host = try terminalSafeAlloc(alloc, host);
-    defer alloc.free(display_host);
+    defer mem_utils.free(alloc, display_host);
     const display_url = try terminalSafeAlloc(alloc, url);
-    defer alloc.free(display_url);
+    defer mem_utils.free(alloc, display_url);
     const warning = switch (elicitation.classifyHost(host)) {
         .ordinary => "",
         .punycode => "\nWarning: This host uses Punycode and may disguise its destination.",
@@ -1274,7 +1276,7 @@ fn answerUrl(
         "{s} an external browser action. Target host: {s}\nComplete URL: {s}{s}\nOpen it? fx will not fetch this URL or see browser contents.",
         .{ opening, display_host, display_url, warning },
     );
-    defer alloc.free(question);
+    defer mem_utils.free(alloc, question);
     const consent_options = [_]types.QuestionOption{
         .{ .label = "Open URL" },
         .{ .label = "Decline" },
@@ -1289,7 +1291,7 @@ fn answerUrl(
     ) orelse {
         return alloc.dupe(u8, "{\"action\":\"cancel\"}");
     };
-    defer alloc.free(answer);
+    defer mem_utils.free(alloc, answer);
     if (std.mem.eql(u8, answer, "Decline")) {
         return alloc.dupe(u8, "{\"action\":\"decline\"}");
     }
@@ -1305,7 +1307,7 @@ fn answerUrl(
         "fx could not open the browser for {s}. The URL was not fetched. Continue manually, retry the browser, or cancel?",
         .{display_host},
     );
-    defer alloc.free(failure_question);
+    defer mem_utils.free(alloc, failure_question);
     const failure_options = [_]types.QuestionOption{
         .{ .label = "Continue manually" },
         .{ .label = "Retry browser" },
@@ -1326,7 +1328,7 @@ fn answerUrl(
             .invalid => continue,
             .answer => |decision_text| decision_text,
         };
-        defer alloc.free(decision);
+        defer mem_utils.free(alloc, decision);
         if (std.mem.eql(u8, decision, "Continue manually")) {
             return alloc.dupe(u8, "{\"action\":\"accept\"}");
         }
@@ -1363,14 +1365,14 @@ fn answerLegacyUrlCompletion(
     }
 
     const display_name = try terminalSafeAlloc(alloc, speaker.server_name);
-    defer alloc.free(display_name);
+    defer mem_utils.free(alloc, display_name);
     const who = try speaker.subject(alloc, display_name);
-    defer alloc.free(who);
+    defer mem_utils.free(alloc, who);
     const question = try alloc.print(
         "Complete the browser flow requested by {s}. fx will continue automatically if the server confirms every URL request. Otherwise choose I completed it / Retry, or Cancel.",
         .{who},
     );
-    defer alloc.free(question);
+    defer mem_utils.free(alloc, question);
     const completion_options = [_]types.QuestionOption{
         .{ .label = "I completed it / Retry" },
         .{ .label = "Cancel" },
@@ -1392,7 +1394,7 @@ fn answerLegacyUrlCompletion(
         .invalid => return error.InvalidAnswer,
         .answer => |answer| answer,
     };
-    defer alloc.free(answer);
+    defer mem_utils.free(alloc, answer);
     if (std.mem.eql(u8, answer, "I completed it / Retry")) {
         return renderUniformResponses(alloc, requests, .accept);
     }
@@ -1408,7 +1410,7 @@ fn renderUniformResponses(
     action: elicitation.Action,
 ) Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     try out.writer.writeByte('{');
     for (requests, 0..) |request, index| {
         if (index > 0) try out.writer.writeByte(',');
@@ -1472,12 +1474,12 @@ fn ask_single(
     const answers = try questioner.ask(alloc, &entries, deadline_ms, cancel_flag) orelse
         return .cancelled;
     if (answers.len != 1) {
-        for (answers) |answer| alloc.free(answer);
-        alloc.free(answers);
+        for (answers) |answer| mem_utils.free(alloc, answer);
+        mem_utils.free(alloc, answers);
         return .invalid;
     }
     const answer = answers[0];
-    alloc.free(answers);
+    mem_utils.free(alloc, answers);
     return .{ .answer = answer };
 }
 

@@ -570,6 +570,7 @@ pub const Family = struct {
 /// `error.InvalidSessionFormat` with `problem` set when the registry or
 /// relationship index cannot be read.
 pub fn lockFamily(alloc: Allocator, store: *session_store.Store, root_id: []const u8, wait_ms: u64, problem: *Problem) !Family {
+    @branchHint(.cold);
     const started = io_mod.milliTimestamp();
     var family: Family = .{ .alloc = alloc, .registry = try child_state.Registry.init(alloc, root_id) };
     errdefer family.release();
@@ -1342,11 +1343,11 @@ fn withImages(a: Allocator, dir: *io_mod.VerifiedDir, id: []const u8, images: []
 fn capturePathOnly(a: Allocator, id: []const u8, image: *types.ImageAttachment) !bool {
     const folder = try image_attachments.createTempSnapshotDir(a);
     defer std.Io.Dir.cwd().deleteTree(io_mod.getIo(), folder) catch |err|
-        debug_trace.logf("convert", "action=ImageCaptureLeftover session={s} err={s}", .{ id, @errorName(err) });
+        debug_trace.logf("convert", "action=ImageCaptureLeftover session={s} err={t}", .{ id, err });
     image_attachments.captureImageSnapshot(a, image, folder) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
-            debug_trace.logf("convert", "action=ImageDropped session={s} image={d} err={s}", .{ id, image.id, @errorName(err) });
+            debug_trace.logf("convert", "action=ImageDropped session={s} image={d} err={t}", .{ id, image.id, err });
             return false;
         },
     };
@@ -1436,20 +1437,20 @@ pub fn removeFolder(store: *session_store.Store, id: []const u8, why: []const u8
     const io = io_mod.getIo();
     const sessions = &(store.canonical_root.sessions orelse return false);
     var trash = io_mod.openOrCreateVerifiedPrivateDir(sessions, trash_dir_name) catch |err| {
-        debug_trace.logf("convert", "action=DeleteRefused session={s} why={s} step=trash err={s}", .{ id, why, @errorName(err) });
+        debug_trace.logf("convert", "action=DeleteRefused session={s} why={s} step=trash err={t}", .{ id, why, err });
         return false;
     };
     defer trash.close();
     // A same-id entry left by an earlier removal; if it stays, the rename
     // below fails and says so.
     trash.dir.deleteTree(io, id) catch |err|
-        debug_trace.logf("convert", "action=TrashKept entry={s} err={s}", .{ id, @errorName(err) });
+        debug_trace.logf("convert", "action=TrashKept entry={s} err={t}", .{ id, err });
     std.Io.Dir.rename(sessions.dir, id, trash.dir, id, io) catch |err| {
-        debug_trace.logf("convert", "action=DeleteRefused session={s} why={s} step=rename err={s}", .{ id, why, @errorName(err) });
+        debug_trace.logf("convert", "action=DeleteRefused session={s} why={s} step=rename err={t}", .{ id, why, err });
         return false;
     };
     trash.dir.deleteTree(io, id) catch |err| {
-        debug_trace.logf("convert", "action=DeleteRefused session={s} why={s} step=remove err={s}", .{ id, why, @errorName(err) });
+        debug_trace.logf("convert", "action=DeleteRefused session={s} why={s} step=remove err={t}", .{ id, why, err });
         return true;
     };
     debug_trace.logf("convert", "action=Deleted session={s} why={s}", .{ id, why });
@@ -1462,7 +1463,7 @@ pub fn emptyTrash(alloc: Allocator, store: *session_store.Store) void {
     const io = io_mod.getIo();
     const sessions = &(store.canonical_root.sessions orelse return);
     var trash = (io_mod.openVerifiedPrivateDirIfPresent(sessions, trash_dir_name) catch |err| {
-        debug_trace.logf("convert", "action=TrashKept entry=- err={s}", .{@errorName(err)});
+        debug_trace.logf("convert", "action=TrashKept entry=- err={t}", .{err});
         return;
     }) orelse return;
     defer trash.close();
@@ -1473,20 +1474,20 @@ pub fn emptyTrash(alloc: Allocator, store: *session_store.Store) void {
     }
     var it = trash.dir.iterate();
     while (it.next(io) catch |err| {
-        debug_trace.logf("convert", "action=TrashKept entry=- err={s}", .{@errorName(err)});
+        debug_trace.logf("convert", "action=TrashKept entry=- err={t}", .{err});
         return;
     }) |entry| {
         names.ensureUnusedCapacity(alloc, 1) catch |err| {
-            debug_trace.logf("convert", "action=TrashKept entry={s} err={s}", .{ entry.name, @errorName(err) });
+            debug_trace.logf("convert", "action=TrashKept entry={s} err={t}", .{ entry.name, err });
             return;
         };
         names.appendAssumeCapacity(alloc.dupe(u8, entry.name) catch |err| {
-            debug_trace.logf("convert", "action=TrashKept entry={s} err={s}", .{ entry.name, @errorName(err) });
+            debug_trace.logf("convert", "action=TrashKept entry={s} err={t}", .{ entry.name, err });
             return;
         });
     }
     for (names.items) |name| trash.dir.deleteTree(io, name) catch |err| {
-        debug_trace.logf("convert", "action=TrashKept entry={s} err={s}", .{ name, @errorName(err) });
+        debug_trace.logf("convert", "action=TrashKept entry={s} err={t}", .{ name, err });
     };
 }
 

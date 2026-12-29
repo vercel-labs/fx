@@ -8588,8 +8588,8 @@ fn activateStoredResultFallback(stored: *StoredResult, err: anyerror) bool {
         if (stored.fallback_artifact_handle) |artifact_handle| {
             debug_trace.logf(
                 "full_transcript",
-                "command_replay_unavailable handle_bytes={d} err={s}; using command artifact fallback",
-                .{ stored.handle.len, @errorName(err) },
+                "command_replay_unavailable handle_bytes={d} err={t}; using command artifact fallback",
+                .{ stored.handle.len, err },
             );
             stored.kind = .command_artifact;
             stored.handle = artifact_handle;
@@ -8599,8 +8599,8 @@ fn activateStoredResultFallback(stored: *StoredResult, err: anyerror) bool {
         if (stored.fallback_handle) |result_handle| {
             debug_trace.logf(
                 "full_transcript",
-                "command_replay_unavailable handle_bytes={d} err={s}; using stored result fallback",
-                .{ stored.handle.len, @errorName(err) },
+                "command_replay_unavailable handle_bytes={d} err={t}; using stored result fallback",
+                .{ stored.handle.len, err },
             );
             stored.kind = .command_result;
             stored.handle = result_handle;
@@ -8613,8 +8613,8 @@ fn activateStoredResultFallback(stored: *StoredResult, err: anyerror) bool {
     const fallback_handle = stored.fallback_handle orelse return false;
     debug_trace.logf(
         "full_transcript",
-        "command_artifact_unavailable handle_bytes={d} err={s}; using stored result fallback",
-        .{ stored.handle.len, @errorName(err) },
+        "command_artifact_unavailable handle_bytes={d} err={t}; using stored result fallback",
+        .{ stored.handle.len, err },
     );
     stored.kind = .command_result;
     stored.handle = fallback_handle;
@@ -8669,8 +8669,8 @@ fn storedResultFallbackBytes(
 fn logStoredResultUnavailable(handle: []const u8, err: anyerror) void {
     debug_trace.logf(
         "full_transcript",
-        "stored_result_unavailable handle_bytes={d} err={s}",
-        .{ handle.len, @errorName(err) },
+        "stored_result_unavailable handle_bytes={d} err={t}",
+        .{ handle.len, err },
     );
 }
 

@@ -1118,7 +1118,7 @@ pub const AssistantPacer = struct {
                 continue;
             };
             write(cb.emit_ctx, record) catch |err| {
-                debug_trace.logf("ui_activity", "model call line dropped err={s} dropped=live_call_record", .{@errorName(err)});
+                debug_trace.logf("ui_activity", "model call line dropped err={t} dropped=live_call_record", .{err});
             };
         }
     }
@@ -1180,8 +1180,8 @@ pub const AssistantPacer = struct {
             const result = cb.finish_fn(cb.finish_ctx, callback_presentation) catch |err| {
                 debug_trace.logf(
                     "pacer",
-                    "deferred finish presentation failed kind=turn_summary size=1 reason={s}",
-                    .{@errorName(err)},
+                    "deferred finish presentation failed kind=turn_summary size=1 reason={t}",
+                    .{err},
                 );
                 return;
             };
@@ -1189,8 +1189,8 @@ pub const AssistantPacer = struct {
                 .committed => self.reply_edge_this_tick = presentation.completesReply(),
                 .presentation_failed => |err| debug_trace.logf(
                     "pacer",
-                    "deferred finish presentation failed kind=turn_summary size=1 reason={s}",
-                    .{@errorName(err)},
+                    "deferred finish presentation failed kind=turn_summary size=1 reason={t}",
+                    .{err},
                 ),
             }
         }

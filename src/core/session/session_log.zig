@@ -232,6 +232,30 @@ pub fn loadConversationRecoveryCheckpoint(
     };
 }
 
+inline fn failDurableState(err: anytype) @TypeOf(err)!session_codec.DurableSessionState {
+    return @errorCast(failDurableStateDynamic(err));
+}
+
+noinline fn failDurableStateDynamic(err: anyerror) anyerror!session_codec.DurableSessionState {
+    return err;
+}
+
+inline fn failOptDurableState(err: anytype) @TypeOf(err)!?session_codec.DurableSessionState {
+    return @errorCast(failOptDurableStateDynamic(err));
+}
+
+noinline fn failOptDurableStateDynamic(err: anyerror) anyerror!?session_codec.DurableSessionState {
+    return err;
+}
+
+inline fn failHistoryTurn(err: anytype) @TypeOf(err)!session.HistoryTurn {
+    return @errorCast(failHistoryTurnDynamic(err));
+}
+
+noinline fn failHistoryTurnDynamic(err: anyerror) anyerror!session.HistoryTurn {
+    return err;
+}
+
 fn loadConversationStateIfPresent(
     alloc: Allocator,
     dir: *io_mod.VerifiedDir,
@@ -274,7 +298,7 @@ fn load_conversation_state_at_boundary(
     var metadata = try session_codec.decodeSessionMetadata(alloc, metadata_bytes);
     defer metadata.deinit();
     if (!std.mem.eql(u8, metadata.value.id, expected_session_id)) {
-        return error.InvalidSessionMetadata;
+        return failOptDurableState(error.InvalidSessionMetadata);
     }
     var conversation_seq: u64 = 0;
     var open_work_id: ?[]u8 = null;
@@ -296,7 +320,7 @@ fn load_conversation_state_at_boundary(
             // A cache-sourced replay failure is a cache problem, not a log
             // problem: retry once from the raw log so the cache can never fail
             // a load.
-            debug_trace.logf("session", "history cache replay rejected id={s} err={s}; reading log", .{ expected_session_id, @errorName(err) });
+            debug_trace.logf("session", "history cache replay rejected id={s} err={t}; reading log", .{ expected_session_id, err });
             conversation_seq = 0;
             open_work_id = null;
             frames.verified_cleanup(alloc);
@@ -342,10 +366,10 @@ fn load_conversation_state_at_boundary(
     errdefer mem_utils.free(alloc, model);
     const language = session.ConversationLanguage.fromSlice(
         metadata.value.conversation_language,
-    ) catch return error.InvalidSessionMetadata;
+    ) catch return failOptDurableState(error.InvalidSessionMetadata);
     const provider = metadata.value.provider;
     const effort = types.ReasoningEffort.parse(metadata.value.effort) orelse
-        return error.InvalidSessionMetadata;
+        return failOptDurableState(error.InvalidSessionMetadata);
     return .{
         .id = id,
         .origin_workspace_root = origin,
@@ -754,7 +778,7 @@ const HistoryFrameSource = struct {
     ) !HistoryFrameSource {
         var source = HistoryFrameSource{ .log_file = log_file, .log_length = log_length };
         if (history_snapshot.openAndVerify(alloc, dir, session_id, log_file, log_length) catch |err| blk: {
-            debug_trace.logf("session", "history cache verify failed id={s} err={s}", .{ session_id, @errorName(err) });
+            debug_trace.logf("session", "history cache verify failed id={s} err={t}", .{ session_id, err });
             break :blk null;
         }) |verified| {
             source.verified = verified;
@@ -811,7 +835,7 @@ const HistoryFrameSource = struct {
         if (self.verified != null) self.cursor.reset();
         self.reader = null;
         self.refresh() catch |err| {
-            debug_trace.logf("session", "history source refresh failed err={s}; keeping stale length", .{@errorName(err)});
+            debug_trace.logf("session", "history source refresh failed err={t}; keeping stale length", .{err});
         };
         self.log_next = self.coveredLogBytes();
     }
@@ -1043,7 +1067,7 @@ pub fn loadConversationArchive(
     if (readConversationMetadata(alloc, dir) catch null) |metadata| {
         defer metadata.deinit();
         const opened: ?HistoryFrameSource = HistoryFrameSource.open(alloc, dir, metadata.value.id, file, length) catch |err| blk: {
-            debug_trace.logf("session", "history cache archive open failed err={s}; reading log", .{@errorName(err)});
+            debug_trace.logf("session", "history cache archive open failed err={t}; reading log", .{err});
             break :blk null;
         };
         if (opened) |with_cache| {
@@ -1058,7 +1082,7 @@ pub fn loadConversationArchive(
     defer source.deinit(alloc);
     return load_conversation_archive_from_source(alloc, &source, false) catch |err| {
         if (err == error.OutOfMemory or source.verified == null) return err;
-        debug_trace.logf("session", "history cache archive rejected err={s}; reading log", .{@errorName(err)});
+        debug_trace.logf("session", "history cache archive rejected err={t}; reading log", .{err});
         source.verified_cleanup(alloc);
         source.reset();
         return load_conversation_archive_from_source(alloc, &source, false);
@@ -1716,7 +1740,7 @@ pub const ConversationTurnBuilder = struct {
         completed: session_event.ConversationTurnCompleted,
     ) !session.HistoryTurn {
         if (self.user == null or self.calls.items.len != 0 or self.results.items.len != 0) {
-            return error.InvalidConversationFrame;
+            return failHistoryTurn(error.InvalidConversationFrame);
         }
         const assistant = if (self.pending_assistant) |text|
             text
@@ -1748,7 +1772,7 @@ pub const ConversationTurnBuilder = struct {
         value: session_event.ConversationInterruption,
     ) !session.HistoryTurn {
         if (self.user == null or self.results.items.len != 0 or self.calls.items.len > 1) {
-            return error.InvalidConversationFrame;
+            return failHistoryTurn(error.InvalidConversationFrame);
         }
         if (self.calls.items.len == 0) try self.finishStandalone();
         const tool_call = if (self.calls.items.len == 1)
@@ -1779,7 +1803,7 @@ pub const ConversationTurnBuilder = struct {
                     value.command_replay_bytes.?,
                 ) orelse {
                     self.alloc.free(owned_handle);
-                    return error.ConversationSizeOverflow;
+                    return failHistoryTurn(error.ConversationSizeOverflow);
                 },
             } };
         } else null;
@@ -2332,7 +2356,7 @@ fn restoreExecutionResultBodies(
             break :blk result_store.readForReplayManaged(alloc, &capability.*.?, handle, result.stored_output_bytes) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
-                    debug_trace.logf("session", "event=context_result_unavailable handle={s} err={s}; marking content unavailable", .{ handle, @errorName(err) });
+                    debug_trace.logf("session", "event=context_result_unavailable handle={s} err={t}; marking content unavailable", .{ handle, err });
                     const unavailable = try alloc.dupe(u8, "Saved tool-result content is unavailable. The complete output could not be restored.");
                     result.truncated = true;
                     break :blk unavailable;
@@ -2573,13 +2597,13 @@ pub const Root = struct {
         alloc: Allocator,
         session_id: []const u8,
     ) !session_codec.DurableSessionState {
-        if (self.sessions == null) return error.SessionNotFound;
+        if (self.sessions == null) return failDurableState(error.SessionNotFound);
         var session_dir = openSessionDir(
             &self.sessions.?,
             session_id,
             .read_only,
         ) catch |err| switch (err) {
-            error.FileNotFound => return error.SessionNotFound,
+            error.FileNotFound => return failDurableState(error.SessionNotFound),
             else => return err,
         };
         defer session_dir.close();
@@ -2587,7 +2611,7 @@ pub const Root = struct {
             alloc,
             &session_dir,
             session_id,
-        )) orelse error.SessionMigrationRequired;
+        )) orelse return failDurableState(error.SessionMigrationRequired);
     }
 
     /// Reads the child identity a legacy session records in its first event,

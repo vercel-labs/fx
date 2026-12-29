@@ -488,7 +488,7 @@ pub fn onStreamContentChunk(ctx: *anyopaque, chunk: []const u8) void {
     publishTurnPhase(stream_ctx, .generating);
     if (stream_ctx.token_progress) |progress| {
         pushTokenProgressUpdate(stream_ctx, progress.consumeContent(chunk)) catch |err| {
-            debug_trace.logf("agent", "token progress publication failed source=content err={s}", .{@errorName(err)});
+            debug_trace.logf("agent", "token progress publication failed source=content err={t}", .{err});
         };
     }
     stream_ctx.own_reply.push(chunk, OwnTextSink{ .stream_ctx = stream_ctx });
@@ -523,12 +523,12 @@ pub fn onStreamReasoningChunk(ctx: *anyopaque, chunk: []const u8) void {
     publishTurnPhase(stream_ctx, .thinking);
     if (stream_ctx.token_progress) |progress| {
         pushTokenProgressUpdate(stream_ctx, progress.consumeReasoning(chunk)) catch |err| {
-            debug_trace.logf("agent", "token progress publication failed source=reasoning err={s}", .{@errorName(err)});
+            debug_trace.logf("agent", "token progress publication failed source=reasoning err={t}", .{err});
         };
     }
     if (stream_ctx.hooks.push_reasoning_delta) |push| {
         push(stream_ctx.hooks.ctx, chunk) catch |err| {
-            debug_trace.logf("agent", "reasoning publication failed err={s}", .{@errorName(err)});
+            debug_trace.logf("agent", "reasoning publication failed err={t}", .{err});
         };
     }
 }
@@ -546,11 +546,11 @@ fn publishHeldBlockProgress(stream_ctx: *StreamChunkContext, next: ?types.HeldBl
     if (next == null) {
         if (stream_ctx.published_held_block == null and stream_ctx.held_block_sent_bytes == 0 and stream_ctx.held_block_open_line_len == 0) return;
         const boxed = worker_runtime.box(std.heap.c_allocator, types.HeldBlockUpdate{}) catch |err| {
-            debug_trace.logf("agent", "held block progress allocation failed err={s}", .{@errorName(err)});
+            debug_trace.logf("agent", "held block progress allocation failed err={t}", .{err});
             return;
         };
         stream_ctx.hooks.push_event(stream_ctx.hooks.ctx, .{ .turn_held_block_update = boxed }) catch |err| {
-            debug_trace.logf("agent", "held block progress publication failed err={s}", .{@errorName(err)});
+            debug_trace.logf("agent", "held block progress publication failed err={t}", .{err});
             return;
         };
         stream_ctx.published_held_block = null;
@@ -560,7 +560,7 @@ fn publishHeldBlockProgress(stream_ctx: *StreamChunkContext, next: ?types.HeldBl
     }
     const processor = &stream_ctx.markdown;
     var raw = processor.heldBlockRaw(stream_ctx.alloc) catch |err| {
-        debug_trace.logf("agent", "held block snapshot failed err={s}", .{@errorName(err)});
+        debug_trace.logf("agent", "held block snapshot failed err={t}", .{err});
         return;
     };
     defer if (raw) |*r| r.deinit(stream_ctx.alloc);
@@ -580,16 +580,16 @@ fn publishHeldBlockProgress(stream_ctx: *StreamChunkContext, next: ?types.HeldBl
         .committed_delta = committed_delta,
         .open_line = open_line,
     }) catch |err| {
-        debug_trace.logf("agent", "held block progress allocation failed err={s}", .{@errorName(err)});
+        debug_trace.logf("agent", "held block progress allocation failed err={t}", .{err});
         return;
     };
     const boxed = worker_runtime.box(std.heap.c_allocator, update) catch |err| {
         worker_runtime.freeHeldBlockUpdate(std.heap.c_allocator, update);
-        debug_trace.logf("agent", "held block progress box allocation failed err={s}", .{@errorName(err)});
+        debug_trace.logf("agent", "held block progress box allocation failed err={t}", .{err});
         return;
     };
     stream_ctx.hooks.push_event(stream_ctx.hooks.ctx, .{ .turn_held_block_update = boxed }) catch |err| {
-        debug_trace.logf("agent", "held block progress publication failed err={s}", .{@errorName(err)});
+        debug_trace.logf("agent", "held block progress publication failed err={t}", .{err});
         return;
     };
     stream_ctx.published_held_block = next;
@@ -633,7 +633,7 @@ pub fn publishTurnPhase(stream_ctx: *StreamChunkContext, phase: types.TurnPhase)
         .phase = phase,
         .blocks_steering = blocks_steering,
     } }) catch |err| {
-        debug_trace.logf("agent", "turn phase publication failed phase={s} err={s}", .{ @tagName(phase), @errorName(err) });
+        debug_trace.logf("agent", "turn phase publication failed phase={s} err={t}", .{ @tagName(phase), err });
         return;
     };
     stream_ctx.published_phase = phase;
@@ -662,7 +662,7 @@ pub fn onStreamToolInputChunk(ctx: *anyopaque, chunk: []const u8) void {
     publishTurnPhase(stream_ctx, .running);
     if (stream_ctx.token_progress) |progress| {
         pushTokenProgressUpdate(stream_ctx, progress.consumeToolInput(chunk)) catch |err| {
-            debug_trace.logf("agent", "token progress publication failed source=tool_input err={s}", .{@errorName(err)});
+            debug_trace.logf("agent", "token progress publication failed source=tool_input err={t}", .{err});
         };
     }
 }
@@ -678,7 +678,7 @@ pub fn onStreamToolInputProgress(ctx: *anyopaque, tool_id: []const u8, arguments
         tool_id,
         arguments,
     ) catch |err| {
-        debug_trace.logf("ui_activity", "streamed tool row not named call_id={s} err={s}", .{ tool_id, @errorName(err) });
+        debug_trace.logf("ui_activity", "streamed tool row not named call_id={s} err={t}", .{ tool_id, err });
     };
 }
 
@@ -699,7 +699,7 @@ pub fn pushTokenProgressUpdate(stream_ctx: *StreamChunkContext, update: runtime_
 fn startAnswerAfterTool(stream_ctx: *StreamChunkContext) void {
     if (!stream_ctx.saw_visible_text) return;
     stream_ctx.hooks.push_text(stream_ctx.hooks.ctx, .answer_break) catch |err| {
-        debug_trace.logf("agent", "dropped the answer break after a tool start: {s}", .{@errorName(err)});
+        debug_trace.logf("agent", "dropped the answer break after a tool start: {t}", .{err});
     };
 }
 
@@ -785,7 +785,7 @@ pub fn onStreamToolStartWithProvenance(ctx: *anyopaque, tool_id: []const u8, too
             step_order,
             stream_ctx.saw_blocking_tool_start,
         ) catch |err| {
-            debug_trace.logf("agent", "dropped provisional tool status publish: {s}", .{@errorName(err)});
+            debug_trace.logf("agent", "dropped provisional tool status publish: {t}", .{err});
         };
     }
 }

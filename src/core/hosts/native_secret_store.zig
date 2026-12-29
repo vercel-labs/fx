@@ -252,12 +252,12 @@ fn writeFailed(step: []const u8, err: anyerror) StoreError {
 }
 
 fn writeFailedFor(comptime trace_scope: []const u8, step: []const u8, err: anyerror) StoreError {
-    debug_trace.logf(trace_scope, "store failed step={s} err={s}", .{ step, @errorName(err) });
+    debug_trace.logf(trace_scope, "store failed step={s} err={t}", .{ step, err });
     return error.StoredKeyWriteFailed;
 }
 
 fn writeUnsupported(step: []const u8, err: anyerror) StoreError {
-    debug_trace.logf("stored_key", "store refused step={s} err={s}", .{ step, @errorName(err) });
+    debug_trace.logf("stored_key", "store refused step={s} err={t}", .{ step, err });
     return error.StoredKeyUnsupportedForKeychain;
 }
 

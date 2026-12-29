@@ -245,8 +245,8 @@ pub const State = struct {
         ) catch |err| {
             debug_trace.logf(
                 "input",
-                "text edit history dropped reason=allocation_failure operation={s} error={s}",
-                .{ operation, @errorName(err) },
+                "text edit history dropped reason=allocation_failure operation={s} error={t}",
+                .{ operation, err },
             );
             self.insertion.history.reset(alloc);
             return .boundary;

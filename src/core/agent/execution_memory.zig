@@ -74,8 +74,8 @@ pub fn makePersistedToolResult(
             ) catch |err| blk: {
                 debug_trace.logf(
                     "session",
-                    "committed file resume presentation unavailable call_id={s} err={s}",
-                    .{ tool_call_id_src, @errorName(err) },
+                    "committed file resume presentation unavailable call_id={s} err={t}",
+                    .{ tool_call_id_src, err },
                 );
                 break :blk null;
             };

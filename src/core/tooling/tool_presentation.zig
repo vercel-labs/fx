@@ -1890,7 +1890,7 @@ pub fn startedCommandRow(
     call: ToolCall,
 ) StartedCommandRow {
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, call.arguments_json, .{}) catch |err| {
-        debug_trace.logf("ui_activity", "command metadata parse failed call={s} err={s}", .{ call.id, @errorName(err) });
+        debug_trace.logf("ui_activity", "command metadata parse failed call={s} err={t}", .{ call.id, err });
         return .unnamed;
     };
     defer parsed.deinit();
@@ -1898,7 +1898,7 @@ pub fn startedCommandRow(
     if (isCapturedCommandCall(registry, call, parsed.value.object))
         return capturedCommandRow(alloc, registry, workspace_root, call, parsed.value.object);
     const session_label = terminalSessionCompletedActionLabel(registry, call) catch |err| {
-        debug_trace.logf("ui_activity", "session command action label unavailable call={s} err={s}", .{ call.id, @errorName(err) });
+        debug_trace.logf("ui_activity", "session command action label unavailable call={s} err={t}", .{ call.id, err });
         return .unnamed;
     } orelse return .none;
     const live = sessions orelse return .{ .session = session_label };
@@ -1919,11 +1919,11 @@ fn capturedCommandRow(
         return .unnamed;
     };
     const matched = tool_dispatch.matchRunCommandCompatibility(registry, command) catch |err| {
-        debug_trace.logf("ui_activity", "command action label unavailable call={s} err={s}", .{ call.id, @errorName(err) });
+        debug_trace.logf("ui_activity", "command action label unavailable call={s} err={t}", .{ call.id, err });
         return .unnamed;
     };
     const display = formatRunCommandDetailBounded(alloc, command, workspace_root, max_run_command_reflow_bytes) catch |err| {
-        debug_trace.logf("ui_activity", "command display unavailable call={s} err={s}", .{ call.id, @errorName(err) });
+        debug_trace.logf("ui_activity", "command display unavailable call={s} err={t}", .{ call.id, err });
         return .unnamed;
     } orelse {
         debug_trace.logf("ui_activity", "command display withheld call={s}", .{call.id});
@@ -1953,7 +1953,7 @@ fn sessionCommandRow(
         call,
         max_run_command_reflow_bytes,
     ) catch |err| {
-        debug_trace.logf("ui_activity", "session command display unavailable call={s} err={s}", .{ call.id, @errorName(err) });
+        debug_trace.logf("ui_activity", "session command display unavailable call={s} err={t}", .{ call.id, err });
         return .unnamed;
     } orelse {
         debug_trace.logf("ui_activity", "session command display withheld call={s}", .{call.id});

@@ -145,8 +145,8 @@ pub const UiObserver = struct {
             self.state = .disabled;
             debug_trace.logf(
                 "ui_observer",
-                "disabled mkdir err={s}",
-                .{@errorName(err)},
+                "disabled mkdir err={t}",
+                .{err},
             );
             return;
         };
@@ -154,8 +154,8 @@ pub const UiObserver = struct {
             self.state = .disabled;
             debug_trace.logf(
                 "ui_observer",
-                "disabled frames_path err={s}",
-                .{@errorName(err)},
+                "disabled frames_path err={t}",
+                .{err},
             );
             return;
         };
@@ -168,8 +168,8 @@ pub const UiObserver = struct {
             self.state = .disabled;
             debug_trace.logf(
                 "ui_observer",
-                "disabled frames_open err={s}",
-                .{@errorName(err)},
+                "disabled frames_open err={t}",
+                .{err},
             );
             return;
         };
@@ -178,8 +178,8 @@ pub const UiObserver = struct {
             self.state = .disabled;
             debug_trace.logf(
                 "ui_observer",
-                "disabled root_alloc err={s}",
-                .{@errorName(err)},
+                "disabled root_alloc err={t}",
+                .{err},
             );
             return;
         };
@@ -198,8 +198,8 @@ pub const UiObserver = struct {
     ) void {
         debug_trace.logf(
             "ui_observer",
-            "disabled operation={s} err={s}",
-            .{ operation, @errorName(err) },
+            "disabled operation={s} err={t}",
+            .{ operation, err },
         );
         self.deinit(alloc);
         self.state = .disabled;

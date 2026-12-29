@@ -973,6 +973,7 @@ const SupportedRegistry = struct {
         cancelled: *const std.atomic.Value(bool),
         partial_write: *PartialWrite,
     ) Allocator.Error!contracts.OwnedResult {
+        @branchHint(.cold);
         return switch (request) {
             .start => |value| self.start(value, cancelled),
             .read => |value| self.read(value),
@@ -1161,8 +1162,8 @@ const SupportedRegistry = struct {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             debug_trace.logf(
                 "terminal_host",
-                "durable session start rejected err={s}",
-                .{@errorName(err)},
+                "durable session start rejected err={t}",
+                .{err},
             );
             return self.failure(
                 .start,
@@ -1182,8 +1183,8 @@ const SupportedRegistry = struct {
         self.profile.register_resident(&session.durable) catch |err| {
             debug_trace.logf(
                 "terminal_host",
-                "resident registration failed id={s} err={s}",
-                .{ session.id, @errorName(err) },
+                "resident registration failed id={s} err={t}",
+                .{ session.id, err },
             );
             session.deinitUnlaunched();
             if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -1210,16 +1211,16 @@ const SupportedRegistry = struct {
         session.launch(request) catch |err| {
             debug_trace.logf(
                 "terminal_host",
-                "session launch failed id={s} err={s}",
-                .{ session.id, @errorName(err) },
+                "session launch failed id={s} err={t}",
+                .{ session.id, err },
             );
             self.removeOwned(slot.index, session);
             if (!session.child_released) {
                 session.durable.rollback_unreleased_start() catch |rollback_err| {
                     debug_trace.logf(
                         "terminal_host",
-                        "unreleased start rollback failed id={s} err={s}",
-                        .{ session.id, @errorName(rollback_err) },
+                        "unreleased start rollback failed id={s} err={t}",
+                        .{ session.id, rollback_err },
                     );
                 };
             }
@@ -1372,8 +1373,8 @@ const SupportedRegistry = struct {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         debug_trace.logf(
             "terminal_host",
-            "session action failed action={s} id={s} err={s}",
-            .{ @tagName(action), session_id, @errorName(err) },
+            "session action failed action={s} id={s} err={t}",
+            .{ @tagName(action), session_id, err },
         );
         return self.failure(
             action,
@@ -1663,15 +1664,15 @@ fn requireCloseCandidate(
         .candidate => |deferred| if (deferred) |err| {
             debug_trace.logf(
                 "terminal_store",
-                "committed close reconciliation deferred id={s} err={s}",
-                .{ session_id, @errorName(err) },
+                "committed close reconciliation deferred id={s} err={t}",
+                .{ session_id, err },
             );
         },
         .indeterminate => |err| {
             debug_trace.logf(
                 "terminal_store",
-                "close intent indeterminate id={s} err={s}",
-                .{ session_id, @errorName(err) },
+                "close intent indeterminate id={s} err={t}",
+                .{ session_id, err },
             );
             return err;
         },
@@ -1896,8 +1897,8 @@ const Session = struct {
         self.durable.mark_timed_out(io_mod.milliTimestamp()) catch |err| {
             debug_trace.logf(
                 "terminal_host",
-                "terminal timeout persistence failed id={s} err={s}",
-                .{ self.id, @errorName(err) },
+                "terminal timeout persistence failed id={s} err={t}",
+                .{ self.id, err },
             );
         };
         if (!self.killTerminal()) self.markLost();
@@ -2189,8 +2190,8 @@ const Session = struct {
         ) catch |err| {
             debug_trace.logf(
                 "terminal_host",
-                "terminal launcher identity unavailable id={s} err={s}",
-                .{ self.id, @errorName(err) },
+                "terminal launcher identity unavailable id={s} err={t}",
+                .{ self.id, err },
             );
             return;
         };
@@ -2382,11 +2383,11 @@ const Session = struct {
         const target = self.signalTarget() orelse return null;
         if (!self.matchesSignalTarget(target, "exit_tree")) return null;
         var tree = process_tree.Tracker.init(self.alloc) catch |err| {
-            debug_trace.logf("terminal", "exit process tree unavailable id={s} err={s}", .{ self.id, @errorName(err) });
+            debug_trace.logf("terminal", "exit process tree unavailable id={s} err={t}", .{ self.id, err });
             return null;
         };
         tree.refresh(target.pid) catch |err| {
-            debug_trace.logf("terminal", "exit process tree unavailable id={s} err={s}", .{ self.id, @errorName(err) });
+            debug_trace.logf("terminal", "exit process tree unavailable id={s} err={t}", .{ self.id, err });
             tree.deinit();
             return null;
         };
@@ -2508,8 +2509,8 @@ const Session = struct {
         const summary = process_tree.endSession(self.alloc, target.pid) catch |err| {
             debug_trace.logf(
                 "terminal",
-                "terminal session not ended at exit id={s} err={s}",
-                .{ self.id, @errorName(err) },
+                "terminal session not ended at exit id={s} err={t}",
+                .{ self.id, err },
             );
             return;
         };
@@ -2551,8 +2552,8 @@ const Session = struct {
             // Not known to have ended, so nothing may collect it: `deinit` ends it.
             debug_trace.logf(
                 "terminal",
-                "terminal launcher end not read id={s} err={s}",
-                .{ self.id, @errorName(err) },
+                "terminal launcher end not read id={s} err={t}",
+                .{ self.id, err },
             );
             self.markLost();
             return;
@@ -2608,8 +2609,8 @@ const Session = struct {
         const empty = process_tree.sessionIsEmpty(self.alloc, target.pid) catch |err| {
             debug_trace.logf(
                 "terminal",
-                "terminal launcher kept, its session was not read id={s} err={s}",
-                .{ self.id, @errorName(err) },
+                "terminal launcher kept, its session was not read id={s} err={t}",
+                .{ self.id, err },
             );
             self.launcherEvent(.kept, target.pid);
             return;
@@ -2663,8 +2664,8 @@ const Session = struct {
         _ = child.wait(io_mod.getIo()) catch |err| {
             debug_trace.logf(
                 "terminal",
-                "terminal launcher not collected id={s} err={s}",
-                .{ self.id, @errorName(err) },
+                "terminal launcher not collected id={s} err={t}",
+                .{ self.id, err },
             );
         };
         self.releaseLauncherSlot();
@@ -2810,8 +2811,8 @@ const Session = struct {
         const complete = self.signalTerminalProcesses(.kill) catch |err| {
             debug_trace.logf(
                 "terminal_host",
-                "terminal tree kill failed id={s} err={s}; falling back to shell group",
-                .{ self.id, @errorName(err) },
+                "terminal tree kill failed id={s} err={t}; falling back to shell group",
+                .{ self.id, err },
             );
             return self.signalProcess(.kill);
         };
@@ -2977,13 +2978,13 @@ const Session = struct {
             const cursor = self.durable.record.output_cursor;
             debug_trace.logf(
                 "terminal_host",
-                "journal append failed id={s} cursor={d}:{d} raw_gap={any} err={s}",
+                "journal append failed id={s} cursor={d}:{d} raw_gap={any} err={t}",
                 .{
                     self.id,
                     cursor.segment,
                     cursor.offset,
                     self.durable.record.raw_gap != null,
-                    @errorName(err),
+                    err,
                 },
             );
             self.persistLostLocked(now_ms);
@@ -2996,8 +2997,8 @@ const Session = struct {
                 self.screen_available = false;
                 debug_trace.logf(
                     "terminal_host",
-                    "screen feed unavailable id={s} err={s}",
-                    .{ self.id, @errorName(err) },
+                    "screen feed unavailable id={s} err={t}",
+                    .{ self.id, err },
                 );
                 break :blk null;
             };
@@ -3015,8 +3016,8 @@ const Session = struct {
                 writeAllFd(fd, reply.bytes, true) catch |err| {
                     debug_trace.logf(
                         "terminal_host",
-                        "terminal protocol reply failed id={s} err={s}",
-                        .{ self.id, @errorName(err) },
+                        "terminal protocol reply failed id={s} err={t}",
+                        .{ self.id, err },
                     );
                     return;
                 };
@@ -3030,8 +3031,8 @@ const Session = struct {
             self.checkpointLocked(cursor, now_ms) catch |err| {
                 debug_trace.logf(
                     "terminal_host",
-                    "screen checkpoint failed id={s} err={s}",
-                    .{ self.id, @errorName(err) },
+                    "screen checkpoint failed id={s} err={t}",
+                    .{ self.id, err },
                 );
             };
         }
@@ -3215,8 +3216,8 @@ const Session = struct {
             ) catch |err| {
                 debug_trace.logf(
                     "terminal_host",
-                    "starting record update failed id={s} err={s}",
-                    .{ self.id, @errorName(err) },
+                    "starting record update failed id={s} err={t}",
+                    .{ self.id, err },
                 );
                 self.persistLostLocked(io_mod.milliTimestamp());
                 self.mutex.unlock(zio);
@@ -3240,8 +3241,8 @@ const Session = struct {
         self.startTimeoutWatcher() catch |err| {
             debug_trace.logf(
                 "terminal_host",
-                "terminal timeout watcher failed id={s} err={s}",
-                .{ self.id, @errorName(err) },
+                "terminal timeout watcher failed id={s} err={t}",
+                .{ self.id, err },
             );
             self.markLost();
         };
@@ -3261,8 +3262,8 @@ const Session = struct {
             ) catch |err| {
                 debug_trace.logf(
                     "terminal_host",
-                    "final screen checkpoint failed id={s} err={s}",
-                    .{ self.id, @errorName(err) },
+                    "final screen checkpoint failed id={s} err={t}",
+                    .{ self.id, err },
                 );
             };
         }
@@ -3314,8 +3315,8 @@ const Session = struct {
         ) catch |err| {
             debug_trace.logf(
                 "terminal_host",
-                "termination persistence failed id={s} err={s}",
-                .{ self.id, @errorName(err) },
+                "termination persistence failed id={s} err={t}",
+                .{ self.id, err },
             );
             self.persistLostLocked(io_mod.milliTimestamp());
             self.mutex.unlock(zio);
@@ -3385,8 +3386,8 @@ const Session = struct {
         self.durable.persist_lost(now_ms) catch |err| {
             debug_trace.logf(
                 "terminal_host",
-                "lost record update failed id={s} err={s}",
-                .{ self.id, @errorName(err) },
+                "lost record update failed id={s} err={t}",
+                .{ self.id, err },
             );
         };
         self.lifecycle = .lost;
@@ -3941,8 +3942,8 @@ fn closeAction(
                 force_signal_attempted = true;
                 debug_trace.logf(
                     "terminal_host",
-                    "force close tree signal failed id={s} err={s}; falling back to shell group",
-                    .{ session.id, @errorName(err) },
+                    "force close tree signal failed id={s} err={t}; falling back to shell group",
+                    .{ session.id, err },
                 );
                 break :blk session.signalProcess(.kill);
             };

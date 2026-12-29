@@ -88,6 +88,7 @@ const display_width = @import("../core/shared/display_width.zig");
 const link_rows = @import("../core/shared/link_rows.zig");
 const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
+const mem_utils = @import("../core/shared/mem_utils.zig");
 const command_output_text = @import("command_output_text.zig");
 const CommandOutputText = command_output_text.CommandOutputText;
 const tool_projection_mod = @import("../core/tooling/tool_projection.zig");
@@ -312,7 +313,7 @@ const CommandOutputTail = struct {
 
     fn deinit(self: *CommandOutputTail, alloc: Allocator) void {
         for (&self.plain.values) |*plain| plain.end(alloc, "a command's output");
-        alloc.free(self.call_id);
+        mem_utils.free(alloc, self.call_id);
     }
 };
 
@@ -535,13 +536,13 @@ const ModelRoute = struct {
     /// Copies the active session's route. Call with `subagent_authority_mutex` held.
     fn take(alloc: Allocator, state: *server.ServerState, active: *const server.ActiveSessionState) Allocator.Error!ModelRoute {
         const model = try alloc.dupe(u8, active.model);
-        errdefer alloc.free(model);
+        errdefer mem_utils.free(alloc, model);
         const api_key = try alloc.dupe(u8, active.api_key);
         errdefer secret.zeroAndFree(alloc, api_key);
         const account_id: ?[]u8 = if (active.account_id) |value| try alloc.dupe(u8, value) else null;
-        errdefer if (account_id) |value| alloc.free(value);
+        errdefer if (account_id) |value| mem_utils.free(alloc, value);
         const gateway_team: ?[]u8 = if (state.gateway_team) |value| try alloc.dupe(u8, value) else null;
-        errdefer if (gateway_team) |value| alloc.free(value);
+        errdefer if (gateway_team) |value| mem_utils.free(alloc, value);
         var resolver = try state.capability_resolver.snapshot(alloc);
         errdefer resolver.deinit(alloc);
         return .{
@@ -559,10 +560,10 @@ const ModelRoute = struct {
 
     fn deinit(self: *ModelRoute, alloc: Allocator) void {
         self.resolver.deinit(alloc);
-        if (self.gateway_team) |value| alloc.free(value);
-        if (self.account_id) |value| alloc.free(value);
+        if (self.gateway_team) |value| mem_utils.free(alloc, value);
+        if (self.account_id) |value| mem_utils.free(alloc, value);
         secret.zeroAndFree(alloc, self.api_key);
-        alloc.free(self.model);
+        mem_utils.free(alloc, self.model);
         self.* = undefined;
     }
 };
@@ -700,8 +701,8 @@ const AcpContext = struct {
             defer self.published_tool_calls_mutex.unlock(io);
             var cards = self.published_tool_calls.iterator();
             while (cards.next()) |entry| {
-                self.alloc.free(entry.key_ptr.*);
-                if (entry.value_ptr.action) |action| self.alloc.free(action.target);
+                mem_utils.free(self.alloc, entry.key_ptr.*);
+                if (entry.value_ptr.action) |action| mem_utils.free(self.alloc, action.target);
             }
             self.published_tool_calls.deinit(self.alloc);
         }
@@ -714,18 +715,18 @@ const AcpContext = struct {
             for (&tail.streams.values, &tail.plain.values) |*output, *plain| {
                 if (output.pending_len == 0) continue;
                 const text = output.finish(self.alloc) catch |err| {
-                    debug_trace.logf("acp", "held command output dropped at turn end call_id={s} err={s}", .{ tail.call_id, @errorName(err) });
+                    debug_trace.logf("acp", "held command output dropped at turn end call_id={s} err={t}", .{ tail.call_id, err });
                     continue;
                 };
-                defer self.alloc.free(text);
+                defer mem_utils.free(self.alloc, text);
                 const shown = plain.strip(self.alloc, text) catch |err| {
-                    debug_trace.logf("acp", "held command output dropped at turn end call_id={s} err={s}", .{ tail.call_id, @errorName(err) });
+                    debug_trace.logf("acp", "held command output dropped at turn end call_id={s} err={t}", .{ tail.call_id, err });
                     continue;
                 };
-                defer self.alloc.free(shown);
+                defer mem_utils.free(self.alloc, shown);
                 if (shown.len == 0) continue;
                 self.sendToolCallOutputText(tail.call_id, shown) catch |err| {
-                    debug_trace.logf("acp", "held command output not sent at turn end call_id={s} err={s}", .{ tail.call_id, @errorName(err) });
+                    debug_trace.logf("acp", "held command output not sent at turn end call_id={s} err={t}", .{ tail.call_id, err });
                 };
             }
         }
@@ -758,7 +759,7 @@ const AcpContext = struct {
 
     fn sendUpdate(self: *AcpContext, update_json: []const u8) !void {
         var out: std.Io.Writer.Allocating = .init(self.alloc);
-        defer out.deinit();
+        defer mem_utils.deinit_writer_allocating(&out);
         try acp_types.writeSessionUpdate(&out.writer, self.session_id, update_json);
         try self.state.writer.writeNotification(self.alloc, "session/update", out.writer.buffered());
     }
@@ -830,7 +831,7 @@ const AcpContext = struct {
         // end as it was.
         const sent = acp_types.ChunkText.of(chunk) orelse return;
         var out: std.Io.Writer.Allocating = .init(self.alloc);
-        defer out.deinit();
+        defer mem_utils.deinit_writer_allocating(&out);
         try acp_types.writeAgentMessageChunk(&out.writer, message_id, sent);
         try self.sendUpdate(out.writer.buffered());
         self.text_end = self.text_end.after(chunk);
@@ -840,9 +841,9 @@ const AcpContext = struct {
     /// A hook's notice as an ACP v1 Session Notice, with the tone as its severity.
     fn sendHookNotice(self: *AcpContext, tone: agent_runtime.HookNoticeTone, text: []const u8) !void {
         const plain = try stripAnsiAlloc(self.alloc, text);
-        defer if (plain.ptr != text.ptr) self.alloc.free(plain);
+        defer if (plain.ptr != text.ptr) mem_utils.free(self.alloc, plain);
         var out: std.Io.Writer.Allocating = .init(self.alloc);
-        defer out.deinit();
+        defer mem_utils.deinit_writer_allocating(&out);
         try acp_types.writeNotice(&out.writer, hookNoticeSeverity(tone), plain);
         try self.sendUpdate(out.writer.buffered());
     }
@@ -851,10 +852,10 @@ const AcpContext = struct {
     /// that is only whitespace sends nothing.
     fn sendNotice(self: *AcpContext, severity: NoticeSeverity, text: []const u8) !void {
         const plain = try stripAnsiAlloc(self.alloc, text);
-        defer if (plain.ptr != text.ptr) self.alloc.free(plain);
+        defer if (plain.ptr != text.ptr) mem_utils.free(self.alloc, plain);
         const title = noticeTitle(plain) orelse return;
         var out: std.Io.Writer.Allocating = .init(self.alloc);
-        defer out.deinit();
+        defer mem_utils.deinit_writer_allocating(&out);
         try acp_types.writeNotice(&out.writer, @tagName(severity), title);
         try self.sendUpdate(out.writer.buffered());
     }
@@ -864,14 +865,14 @@ const AcpContext = struct {
         status: types.RouteRecoveryStatus,
     ) !void {
         var out: std.Io.Writer.Allocating = .init(self.alloc);
-        defer out.deinit();
+        defer mem_utils.deinit_writer_allocating(&out);
         try acp_types.writeModelRecoveryInfoUpdate(&out.writer, status);
         try self.sendUpdate(out.writer.buffered());
     }
 
     fn clearModelRecoveryStatus(self: *AcpContext) !void {
         var out: std.Io.Writer.Allocating = .init(self.alloc);
-        defer out.deinit();
+        defer mem_utils.deinit_writer_allocating(&out);
         try acp_types.writeModelRecoveryInfoUpdate(&out.writer, null);
         try self.sendUpdate(out.writer.buffered());
     }
@@ -889,7 +890,7 @@ const AcpContext = struct {
     fn refuseAfterContentFilter(self: *AcpContext) void {
         self.applyRefusalStopReason();
         self.sendOwnText(self.operationalMessageId(), content_filter_refusal_text) catch |err| {
-            debug_trace.logf("acp", "content filter refusal text not sent err={s}", .{@errorName(err)});
+            debug_trace.logf("acp", "content filter refusal text not sent err={t}", .{err});
         };
     }
 
@@ -906,7 +907,7 @@ const AcpContext = struct {
         // The session keeps the record as a setting (D46).
         const target = session.sink.toolIdentityTarget();
         session.tool_identities.remember(self.state.alloc, target, name, identity) catch |err| {
-            debug_trace.logf("acp", "tool identity not recorded for replay tool={s} err={s}", .{ name, @errorName(err) });
+            debug_trace.logf("acp", "tool identity not recorded for replay tool={s} err={t}", .{ name, err });
         };
     }
 
@@ -958,8 +959,8 @@ const AcpContext = struct {
             shown.name,
             shown.arguments_json,
         );
-        defer arena.free(masked_arguments);
-        var parsed_arguments: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(
+        defer mem_utils.free(arena, masked_arguments);
+        const parsed_arguments: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(
             std.json.Value,
             arena,
             masked_arguments,
@@ -968,27 +969,27 @@ const AcpContext = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => null,
         };
-        defer if (parsed_arguments) |*parsed| parsed.deinit();
+        defer if (parsed_arguments) |parsed| mem_utils.deinitParsed(parsed);
         // Arguments that did not read show none, also when the runtime stood
         // `{}` in for them, as `fx ask` shows them (`arguments` is null).
         const raw_input = if (call.argument_integrity != .valid)
             null
-        else if (parsed_arguments) |*parsed| parsed.value else null;
+        else if (parsed_arguments) |parsed| parsed.value else null;
 
         // A check for another agent's call says whose it is, so main's screen
         // never shows it as main's own.
         var titled: std.Io.Writer.Allocating = .init(arena);
-        defer titled.deinit();
+        defer mem_utils.deinit_writer_allocating(&titled);
         const title = if (subagentCardAgent(call.id)) |agent| blk: {
             titled.writer.print("{s}: {s}", .{ agent, presentation.title }) catch return error.OutOfMemory;
             break :blk titled.writer.buffered();
         } else presentation.title;
 
         var tool_update_out: std.Io.Writer.Allocating = .init(arena);
-        defer tool_update_out.deinit();
+        defer mem_utils.deinit_writer_allocating(&tool_update_out);
         acp_types.writeToolCall(&tool_update_out.writer, call.id, name, title, kind, .pending, raw_input, presentation.meta) catch return error.OutOfMemory;
         var session_update_out: std.Io.Writer.Allocating = .init(arena);
-        defer session_update_out.deinit();
+        defer mem_utils.deinit_writer_allocating(&session_update_out);
         acp_types.writeSessionUpdate(&session_update_out.writer, self.session_id, tool_update_out.writer.buffered()) catch return error.OutOfMemory;
 
         var action = try tool_call_presentation.progressAction(arena, shown, mcp_identity, title);
@@ -1002,7 +1003,7 @@ const AcpContext = struct {
             if (try self.awaitPublishedToolCallLocked(call.id)) |published| return published;
             try self.published_tool_calls.ensureUnusedCapacity(self.alloc, 1);
             const id_copy = try self.alloc.dupe(u8, call.id);
-            errdefer self.alloc.free(id_copy);
+            errdefer mem_utils.free(self.alloc, id_copy);
             if (action) |*item| item.target = try self.alloc.dupe(u8, item.target);
             self.published_tool_calls.putAssumeCapacity(id_copy, .{ .card = card_state, .state = .announcing, .action = action });
             break :blk id_copy;
@@ -1063,7 +1064,7 @@ const AcpContext = struct {
         if (self.published_tool_calls.getPtr(tool_call_id)) |entry| {
             if (entry.state == .published) {
                 entry.card = .finished;
-                if (entry.action) |action| self.alloc.free(action.target);
+                if (entry.action) |action| mem_utils.free(self.alloc, action.target);
                 entry.action = null;
             }
         }
@@ -1083,14 +1084,14 @@ const AcpContext = struct {
             while (cards.next()) |entry| {
                 if (entry.value_ptr.state != .published or entry.value_ptr.card == .finished) continue;
                 open_ids.append(self.alloc, entry.key_ptr.*) catch |err| {
-                    debug_trace.logf("acp", "tool call card finish list truncated call_id={s} err={s}", .{ entry.key_ptr.*, @errorName(err) });
+                    debug_trace.logf("acp", "tool call card finish list truncated call_id={s} err={t}", .{ entry.key_ptr.*, err });
                     break;
                 };
             }
         }
         for (open_ids.items) |call_id| {
             self.sendToolCallFinal(call_id, if (std.mem.eql(u8, text, "Cancelled")) .cancelled else .failed, text, null) catch |err| {
-                debug_trace.logf("acp", "tool call card left open call_id={s} err={s}", .{ call_id, @errorName(err) });
+                debug_trace.logf("acp", "tool call card left open call_id={s} err={t}", .{ call_id, err });
             };
         }
     }
@@ -1099,7 +1100,7 @@ const AcpContext = struct {
     /// call's own result.
     fn sendReportUpdate(self: *AcpContext, tool_call_id: []const u8, text: []const u8) !void {
         var out: std.Io.Writer.Allocating = .init(self.alloc);
-        defer out.deinit();
+        defer mem_utils.deinit_writer_allocating(&out);
         try acp_types.writeToolCallUpdate(&out.writer, tool_call_id, .completed, text);
         try self.sendUpdate(out.writer.buffered());
     }
@@ -1108,7 +1109,7 @@ const AcpContext = struct {
         const call = entry.call orelse return;
         if (call.call_id.len == 0) return;
         self.sendReportUpdate(call.call_id, entry.prompt.prompt) catch |err| {
-            debug_trace.logf("acp", "report update not sent call_id={s} err={s}", .{ call.call_id, @errorName(err) });
+            debug_trace.logf("acp", "report update not sent call_id={s} err={t}", .{ call.call_id, err });
         };
         // A hook client learns how the work ended, as it learned it began.
         if (self.observer) |observer| if (call.outcome) |outcome| observer.emit(.{ .delegation = .{
@@ -1126,17 +1127,17 @@ const AcpContext = struct {
     fn sendToolCallProgressText(self: *AcpContext, tool_call_id: []const u8, text: ?[]const u8) !void {
         const plain = if (text) |value| try stripAnsiAlloc(self.alloc, value) else null;
         defer if (plain) |value| if (text) |original| {
-            if (value.ptr != original.ptr) self.alloc.free(value);
+            if (value.ptr != original.ptr) mem_utils.free(self.alloc, value);
         };
         var out: std.Io.Writer.Allocating = .init(self.alloc);
-        defer out.deinit();
+        defer mem_utils.deinit_writer_allocating(&out);
         try acp_types.writeToolCallUpdate(&out.writer, tool_call_id, .in_progress, plain);
         try self.sendUpdate(out.writer.buffered());
     }
 
     fn sendCommandStatus(self: *AcpContext, tool_call_id: []const u8, text: []const u8) !void {
         var out: std.Io.Writer.Allocating = .init(self.alloc);
-        defer out.deinit();
+        defer mem_utils.deinit_writer_allocating(&out);
         try acp_types.writeToolCallStatusMeta(&out.writer, tool_call_id, text);
         try self.sendUpdate(out.writer.buffered());
     }
@@ -1145,21 +1146,21 @@ const AcpContext = struct {
         const plain = try stripAnsiAlloc(self.alloc, text);
         defer if (plain.ptr != text.ptr) self.alloc.free(plain);
         var out: std.Io.Writer.Allocating = .init(self.alloc);
-        defer out.deinit();
+        defer mem_utils.deinit_writer_allocating(&out);
         try acp_types.writeToolCallContentUpdate(&out.writer, tool_call_id, plain);
         try self.sendUpdate(out.writer.buffered());
     }
 
     fn sendWebSearchProgress(self: *AcpContext, tool_call_id: []const u8, progress: types.WebSearchProgress) !void {
         var out: std.Io.Writer.Allocating = .init(self.alloc);
-        defer out.deinit();
+        defer mem_utils.deinit_writer_allocating(&out);
         try writeWebSearchProgressUpdate(self.alloc, &out.writer, tool_call_id, progress);
         try self.sendUpdate(out.writer.buffered());
     }
 
     fn sendWebFetchProgress(self: *AcpContext, tool_call_id: []const u8, progress: types.WebFetchProgress) !void {
         var out: std.Io.Writer.Allocating = .init(self.alloc);
-        defer out.deinit();
+        defer mem_utils.deinit_writer_allocating(&out);
         try writeWebFetchProgressUpdate(self.alloc, &out.writer, tool_call_id, progress);
         try self.sendUpdate(out.writer.buffered());
     }
@@ -1178,7 +1179,7 @@ const AcpContext = struct {
         }
         const index = held orelse index: {
             const owned_id = try self.alloc.dupe(u8, call_id);
-            errdefer self.alloc.free(owned_id);
+            errdefer mem_utils.free(self.alloc, owned_id);
             try self.command_output_tails.append(self.alloc, .{ .call_id = owned_id });
             break :index self.command_output_tails.items.len - 1;
         };
@@ -1209,9 +1210,9 @@ const AcpContext = struct {
         for (&tail.streams.values, &tail.plain.values) |*output, *plain| {
             if (output.pending_len == 0) continue;
             const text = try output.finish(self.alloc);
-            defer self.alloc.free(text);
+            defer mem_utils.free(self.alloc, text);
             const shown = try plain.strip(self.alloc, text);
-            defer self.alloc.free(shown);
+            defer mem_utils.free(self.alloc, shown);
             if (shown.len > 0) try self.sendToolCallOutputText(call_id, shown);
         }
     }
@@ -1240,7 +1241,7 @@ const AcpContext = struct {
     /// shows of its output (`tool_call_presentation.toolUpdateContentText`).
     fn sendToolCallOutcome(self: *AcpContext, tool_call_id: []const u8, failed: bool, output: []const u8, command_result_json: ?[]const u8) !void {
         const shown = try tool_call_presentation.toolUpdateContentText(self.alloc, failed, output);
-        defer self.alloc.free(shown);
+        defer mem_utils.free(self.alloc, shown);
         try self.sendToolCallFinal(tool_call_id, if (failed) .failed else .completed, shown, command_result_json);
     }
 
@@ -1258,11 +1259,11 @@ const AcpContext = struct {
     fn sendToolCallFinal(self: *AcpContext, tool_call_id: []const u8, end: tool_call_presentation.End, text: ?[]const u8, command_result_json: ?[]const u8) !void {
         try self.finishCommandOutput(tool_call_id);
         const plain = if (text) |value| try stripAnsiAlloc(self.alloc, value) else null;
-        defer if (plain) |value| if (value.ptr != text.?.ptr) self.alloc.free(value);
+        defer if (plain) |value| if (value.ptr != text.?.ptr) mem_utils.free(self.alloc, value);
         var out: std.Io.Writer.Allocating = .init(self.alloc);
-        defer out.deinit();
+        defer mem_utils.deinit_writer_allocating(&out);
         const title = try self.finalToolTitle(tool_call_id, end);
-        defer if (title) |value| self.alloc.free(value);
+        defer if (title) |value| mem_utils.free(self.alloc, value);
         const status: acp_types.ToolCallStatus = if (end == .completed) .completed else .failed;
         try acp_types.writeTitledToolCallUpdate(&out.writer, tool_call_id, status, plain, command_result_json, title);
         try self.sendUpdate(out.writer.buffered());
@@ -1295,7 +1296,7 @@ const AcpContext = struct {
             const api_key = try alloc.dupe(u8, route.api_key);
             errdefer secret.zeroAndFree(alloc, api_key);
             const account_id = if (route.account_id) |value| try alloc.dupe(u8, value) else null;
-            errdefer if (account_id) |value| alloc.free(value);
+            errdefer if (account_id) |value| mem_utils.free(alloc, value);
             const gateway_team = if (route.gateway_team) |value| try alloc.dupe(u8, value) else null;
             return .{
                 .api_key = api_key,
@@ -1480,7 +1481,7 @@ const ResumeRerun = struct {
     pub fn run(self: ResumeRerun, alloc: Allocator, call: types.ToolCall) !?tool_dispatch.ToolResult {
         const provider = hostToolProvider(self.ctx.state) orelse return null;
         var arena_state = std.heap.ArenaAllocator.init(alloc);
-        defer arena_state.deinit();
+        defer mem_utils.deinit_arena(arena_state);
         const acp_id = try pendingToolCallId(self.ctx, arena_state.allocator(), call);
         if (self.ctx.observer) |observer| observer.emit(.{ .tool_start = .{ .call = call, .rerun = true } });
         const outcome = provider.call(alloc, call.name, call.id, call.arguments_json, self.max_result_bytes, self.cancel_flag) catch |err| {
@@ -1507,7 +1508,7 @@ const ResumeRerun = struct {
             .output = text,
         } });
         self.ctx.sendToolCallOutcome(acp_id, failed, text, null) catch |err| {
-            debug_trace.logf("session", "event=libfx_resume_rerun_result_unpublished call={s} err={s}", .{ call.id, @errorName(err) });
+            debug_trace.logf("session", "event=libfx_resume_rerun_result_unpublished call={s} err={t}", .{ call.id, err });
         };
         return outcome;
     }
@@ -1534,7 +1535,7 @@ fn callHostToolWithSchemaTypes(
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const state: *server.ServerState = @ptrCast(@alignCast(raw_state));
     var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
+    defer mem_utils.deinit_arena(arena_state);
     const sent = try hostToolArguments(arena_state.allocator(), state.host_tools.dynamic_tools, name, arguments_json);
     if (comptime host_target.is_wasm) {
         const result = js_host_tools.provider().call(alloc, name, call_id, sent, max_result_bytes, cancel_flag);
@@ -1826,7 +1827,7 @@ fn callHostTool(
     };
 
     var params: std.Io.Writer.Allocating = .init(alloc);
-    defer params.deinit();
+    defer mem_utils.deinit_writer_allocating(&params);
     params.writer.writeAll("{\"sessionId\":") catch return error.OutOfMemory;
     text_utils.writeJsonCompact(
         if (state.active_session) |*session| session.session_id else "",
@@ -1872,7 +1873,7 @@ fn callHostTool(
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .failure = try alloc.dupe(u8, "Host tool returned an invalid result") },
     };
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object) {
         return .{ .failure = try alloc.dupe(u8, "Host tool returned an invalid result") };
     }
@@ -1914,7 +1915,7 @@ const AcpQuestionAsker = struct {
     fn ask(raw: ?*anyopaque, alloc: Allocator, entries: []const types.QuestionBatchEntry) anyerror!?[][]u8 {
         const self: *AcpQuestionAsker = @ptrCast(@alignCast(raw.?));
         var arena_state = std.heap.ArenaAllocator.init(alloc);
-        defer arena_state.deinit();
+        defer mem_utils.deinit_arena(arena_state);
         const arena = arena_state.allocator();
         const requests = try question_form.requestsJson(arena, entries);
         const cancel_flag = self.responder.operation_cancel_flag;
@@ -1988,7 +1989,7 @@ const AcpElicitationResponderContext = struct {
         acp_id: []u8,
 
         fn deinit(self: *AcceptedLegacyUrl, alloc: Allocator) void {
-            alloc.free(self.acp_id);
+            mem_utils.free(alloc, self.acp_id);
             self.* = undefined;
         }
     };
@@ -2000,7 +2001,7 @@ const AcpElicitationResponderContext = struct {
     accepted_legacy_urls: std.ArrayList(AcceptedLegacyUrl) = .empty,
 
     fn deinit(self: *AcpElicitationResponderContext) void {
-        for (self.accepted_url_ids.items) |id| self.acp.state.alloc.free(id);
+        for (self.accepted_url_ids.items) |id| mem_utils.free(self.acp.state.alloc, id);
         self.accepted_url_ids.deinit(self.acp.state.alloc);
         for (self.accepted_legacy_urls.items) |*accepted| {
             server.removeLegacyUrl(self.acp.state, accepted.acp_id);
@@ -2186,12 +2187,12 @@ const ChunkStripper = struct {
             if (open.shown) try appendMarkdownLinkClose(alloc, &out, open.uri);
         }
         const text = try out.toOwnedSlice(alloc);
-        errdefer alloc.free(text);
+        errdefer mem_utils.free(alloc, text);
         // The link still open is the one the chunk before left, or one that
         // this chunk opened, whose address is in bytes that go away.
         const same_link = if (link) |open| self.link != null and open.uri.ptr == self.link.?.ptr else false;
         const new_link: ?[]u8 = if (link) |open| (if (same_link) null else try alloc.dupe(u8, open.uri)) else null;
-        errdefer if (new_link) |uri| alloc.free(uri);
+        errdefer if (new_link) |uri| mem_utils.free(alloc, uri);
 
         var rest = raw[cut..];
         if (rest.len > max_held_bytes) {
@@ -2206,7 +2207,7 @@ const ChunkStripper = struct {
         }
 
         if (!same_link) {
-            if (self.link) |old| alloc.free(old);
+            if (self.link) |old| mem_utils.free(alloc, old);
             self.link = new_link;
         }
         return text;
@@ -2223,7 +2224,7 @@ const ChunkStripper = struct {
     fn end(self: *ChunkStripper, alloc: Allocator, what: []const u8) void {
         if (self.held.items.len > 0) debug_trace.logf("acp", "dropped an unfinished escape at the end of {s}: bytes={d}", .{ what, self.held.items.len });
         self.held.clearAndFree(alloc);
-        if (self.link) |uri| alloc.free(uri);
+        if (self.link) |uri| mem_utils.free(alloc, uri);
         self.link = null;
     }
 };
@@ -2273,7 +2274,7 @@ const TurnSignIn = struct {
         const api_key = try alloc.dupe(u8, session.api_key);
         errdefer secret.zeroAndFree(alloc, api_key);
         const account_id = if (session.account_id) |value| try alloc.dupe(u8, value) else null;
-        errdefer if (account_id) |value| alloc.free(value);
+        errdefer if (account_id) |value| mem_utils.free(alloc, value);
         const gateway_team = if (state.gateway_team) |value| try alloc.dupe(u8, value) else null;
         return .{
             .api_key = api_key,
@@ -2295,8 +2296,8 @@ const TurnSignIn = struct {
 
     fn deinit(self: *TurnSignIn, alloc: Allocator) void {
         secret.zeroAndFree(alloc, self.api_key);
-        if (self.account_id) |value| alloc.free(value);
-        if (self.gateway_team) |value| alloc.free(value);
+        if (self.account_id) |value| mem_utils.free(alloc, value);
+        if (self.gateway_team) |value| mem_utils.free(alloc, value);
         self.* = undefined;
     }
 };
@@ -2341,11 +2342,11 @@ pub fn promptCommand(
     if (std.mem.find(u8, raw, "compact") == null and
         std.mem.find(u8, raw, "rename") == null and
         std.mem.find(u8, raw, "\\u") == null) return null;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object) return null;
     const obj = parsed.value.object;
     if ((acp_types.fxMetaBool(obj, "continueRecovery") orelse false) or
@@ -2456,7 +2457,7 @@ const ManualCompactUsage = struct {
     fn writeSession(self: *const ManualCompactUsage, receipt: *const session_usage.Receipt) void {
         const write = self.deps.record_usage orelse return;
         write(self.deps.ctx, receipt.reply(self.provider.label(), types.billingOf(self.credential_source))) catch |err| {
-            debug_trace.logf("session", "event=manual_compact_usage_record_failed surface=acp err={s}", .{@errorName(err)});
+            debug_trace.logf("session", "event=manual_compact_usage_record_failed surface=acp err={t}", .{err});
         };
     }
 };
@@ -2467,7 +2468,7 @@ const ManualCompactUsage = struct {
 /// text inside the `/compact` prompt. The model never reads it.
 fn sendManualCompactionNote(arena: Allocator, ctx: *AcpContext, route: agent_stream_provider.Provider, model: []const u8) void {
     const note = agent_runtime.manualCompactionNote(arena, route, model, .stop_prompt) catch |err| {
-        debug_trace.logf("acp", "manual compaction note not built: {s}", .{@errorName(err)});
+        debug_trace.logf("acp", "manual compaction note not built: {t}", .{err});
         return;
     } orelse return;
     sendManualCompactionInfo(ctx, note);
@@ -2479,7 +2480,7 @@ fn sendManualCompactionNote(arena: Allocator, ctx: *AcpContext, route: agent_str
 fn sendManualCompactionInfo(ctx: *AcpContext, text: []const u8) void {
     const sent = if (ctx.state.client_notices) ctx.sendNotice(.info, text) else ctx.sendNoticeAsText(ctx.operationalMessageId(), text);
     // A closed client or no memory drops the text; the compaction still answers its prompt.
-    sent catch |err| debug_trace.logf("acp", "dropped manual compaction text: bytes={d}: {s}", .{ text.len, @errorName(err) });
+    sent catch |err| debug_trace.logf("acp", "dropped manual compaction text: bytes={d}: {t}", .{ text.len, err });
 }
 
 /// How the person answered `compaction_note.local_compaction_question`.
@@ -2497,16 +2498,16 @@ fn askLocalCompaction(ctx: *AcpContext, alloc: Allocator, cancel_flag: *const st
         _ = server.awaitPermissionDecision(ctx.state, request_id);
     }
     const card_id = try alloc.print("fx-compact-{d}", .{ctx.user_turn_id});
-    defer alloc.free(card_id);
+    defer mem_utils.free(alloc, card_id);
     const question = agent_runtime.local_compaction_question;
 
     var card: std.Io.Writer.Allocating = .init(alloc);
-    defer card.deinit();
+    defer mem_utils.deinit_writer_allocating(&card);
     try acp_types.writeToolCall(&card.writer, card_id, "compact", question, .other, .pending, null, .{});
     try ctx.sendUpdate(card.writer.buffered());
 
     var params: std.Io.Writer.Allocating = .init(alloc);
-    defer params.deinit();
+    defer mem_utils.deinit_writer_allocating(&params);
     try params.writer.writeAll("{\"sessionId\":");
     try jsonrpc.writeJsonStr(ctx.session_id, &params.writer);
     try params.writer.writeAll(",\"toolCall\":{\"toolCallId\":");
@@ -2532,13 +2533,13 @@ fn askLocalCompaction(ctx: *AcpContext, alloc: Allocator, cancel_flag: *const st
     };
     // A failed update costs only the card's status: the answer is decided.
     finishLocalCompactionCard(ctx, alloc, card_id, if (answer == .cancelled) .failed else .completed, shown) catch |err|
-        debug_trace.logf("acp", "compaction question card not finished: {s}", .{@errorName(err)});
+        debug_trace.logf("acp", "compaction question card not finished: {t}", .{err});
     return answer;
 }
 
 fn finishLocalCompactionCard(ctx: *AcpContext, alloc: Allocator, card_id: []const u8, status: acp_types.ToolCallStatus, text: ?[]const u8) !void {
     var finished: std.Io.Writer.Allocating = .init(alloc);
-    defer finished.deinit();
+    defer mem_utils.deinit_writer_allocating(&finished);
     try acp_types.writeToolCallUpdate(&finished.writer, card_id, status, text);
     try ctx.sendUpdate(finished.writer.buffered());
 }
@@ -2581,7 +2582,7 @@ fn handleManualCompact(
     );
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
+    defer mem_utils.deinit_arena(arena_state);
     const arena = arena_state.allocator();
 
     var sign_in = try TurnSignIn.capture(alloc, state, session);
@@ -2675,7 +2676,7 @@ fn handleManualCompact(
     if (session.cancel_flag.load(.seq_cst)) return .{ .stop_reason = .cancelled };
     if (pre_compact.blocked_notice) |notice| {
         deps.pushHookNotice(.warning, notice) catch |err| {
-            debug_trace.logf("hooks", "compaction block notice dropped: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "compaction block notice dropped: {t}", .{err});
         };
         return .{ .rpc_error = .{
             .code = ErrorCode.invalid_request,
@@ -2757,7 +2758,7 @@ fn handleRename(
     }
     const after_name = command_text[rename_command.len..];
     var generated: ?[]u8 = null;
-    defer if (generated) |title| alloc.free(title);
+    defer if (generated) |title| mem_utils.free(alloc, title);
     const raw_title = if (std.mem.trim(u8, after_name, " \t\r\n").len > 0) after_name else named: {
         switch (try titleFromRecentMessages(state, alloc, session, launch_sign_in_failure)) {
             .title => |title| generated = title,
@@ -2786,7 +2787,7 @@ fn handleRename(
         defer session.session_write_mutex.unlock(io_mod.getIo());
         session.sink.rename(title) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            debug_trace.logf("session", "event=title_rename_save_failed surface=acp err={s}", .{@errorName(err)});
+            debug_trace.logf("session", "event=title_rename_save_failed surface=acp err={t}", .{err});
             return .{ .rpc_error = .{
                 .code = ErrorCode.internal_error,
                 .message = sessions.v2StorageFaultMessage("Session title could not be saved", err) orelse "Session title could not be saved",
@@ -2796,7 +2797,7 @@ fn handleRename(
     debug_trace.logf("session", "event=title_rename_apply result=installed surface=acp session={s}", .{session.session_id});
     try sessions.sendActiveSessionInfoUpdate(state, alloc);
     const note = try alloc.print("Renamed to \"{s}\".", .{title});
-    defer alloc.free(note);
+    defer mem_utils.free(alloc, note);
     sendRenameNote(&ctx, .info, note);
     return .{ .stop_reason = .end_turn };
 }
@@ -2807,10 +2808,10 @@ fn sendKeptTitleNote(ctx: *AcpContext, session: *server.ActiveSessionState, why:
     var current = try session_display_metadata.deriveFromHistory(alloc, session.session_rt.agent.history.items);
     defer current.deinit(alloc);
     const info = try session.sink.info(alloc);
-    defer if (info) |saved| if (saved.title) |title| alloc.free(title);
+    defer if (info) |saved| if (saved.title) |title| mem_utils.free(alloc, title);
     const title = if (info) |saved| saved.title orelse current.title else current.title;
     const note = try keptTitleNote(alloc, title, why, detail);
-    defer alloc.free(note);
+    defer mem_utils.free(alloc, note);
     sendRenameNote(ctx, .warning, note);
 }
 
@@ -2820,11 +2821,11 @@ fn sendKeptTitleNote(ctx: *AcpContext, session: *server.ActiveSessionState, why:
 /// the whole note never reads those words as part of an escape or a link.
 fn keptTitleNote(alloc: Allocator, title: []const u8, why: []const u8, detail: []const u8) ![]u8 {
     const shown_title = try stripAnsiAlloc(alloc, title);
-    defer if (shown_title.ptr != title.ptr) alloc.free(shown_title);
+    defer if (shown_title.ptr != title.ptr) mem_utils.free(alloc, shown_title);
     const shown_detail = try stripAnsiAlloc(alloc, detail);
-    defer if (shown_detail.ptr != detail.ptr) alloc.free(shown_detail);
+    defer if (shown_detail.ptr != detail.ptr) mem_utils.free(alloc, shown_detail);
     var note: std.Io.Writer.Allocating = .init(alloc);
-    errdefer note.deinit();
+    errdefer mem_utils.deinit_writer_allocating(&note);
     try note.writer.print("Kept \"{s}\": {s}", .{ shown_title, why });
     if (shown_detail.len > 0) try note.writer.print(" ({s})", .{shown_detail});
     try note.writer.writeAll(".");
@@ -2853,7 +2854,7 @@ test "a kept-title note keeps fx's words out of the title's and the detail's esc
 fn sendRenameNote(ctx: *AcpContext, severity: NoticeSeverity, note: []const u8) void {
     const sent = if (ctx.state.client_notices) ctx.sendNotice(severity, note) else ctx.sendNoticeAsText(ctx.operationalMessageId(), note);
     // The title, saved or kept, is unchanged by a note the client never got.
-    sent catch |err| debug_trace.logf("acp", "dropped the rename note: bytes={d}: {s}", .{ note.len, @errorName(err) });
+    sent catch |err| debug_trace.logf("acp", "dropped the rename note: bytes={d}: {t}", .{ note.len, err });
 }
 
 const RecentTitle = union(enum) {
@@ -2871,7 +2872,7 @@ fn titleFromRecentMessages(
 ) !RecentTitle {
     const excerpt = try session_title_generation.recentMessagesExcerpt(alloc, session.session_rt.agent.history.items) orelse
         return .{ .kept = .{ .why = session_title_generation.nothing_to_name_text } };
-    defer alloc.free(excerpt);
+    defer mem_utils.free(alloc, excerpt);
     // A provider with no title model needs no sign-in to say so.
     if (!providerNamesTitles(state, session)) return .{ .kept = .{ .why = session_title_generation.no_title_model_text } };
     if (launch_sign_in_failure) |err| return titleWithoutSignIn(err);
@@ -2938,15 +2939,15 @@ const PromptExitScope = struct {
         if (self.complete_title_task and self.session.title_task != null) {
             completeAcpTitleTask(self.state, self.session);
         }
-        if (self.dynamic_tool_arena) |arena| arena.deinit();
+        if (self.dynamic_tool_arena) |arena| mem_utils.deinit_arena(arena.*);
         if (self.first_grants) |grants| types.freePermissionGrantSlice(self.alloc, grants);
         if (self.sign_in) |s| s.deinit(self.alloc);
         if (self.authorized_image_catalog) |cat| types.freeImageAttachmentSlice(self.alloc, cat);
         if (self.context_snapshot) |snap| snap.deinit(self.alloc);
         if (self.context_history) |hist| types.freeHistoryTurnSlice(self.alloc, hist);
-        if (self.host_instructions) |s| self.alloc.free(s);
+        if (self.host_instructions) |s| mem_utils.free(self.alloc, s);
         if (self.skill_catalog) |cat| cat.deinit();
-        if (self.owned_prompt) |s| self.alloc.free(s);
+        if (self.owned_prompt) |s| mem_utils.free(self.alloc, s);
         if (self.tool_projection) |proj| proj.deinit(self.alloc);
         if (self.native_taken) |taken_ptr| {
             if (taken_ptr.*) |taken| returnStoppedTurn(self.state.alloc, self.session, taken);
@@ -3053,11 +3054,11 @@ pub fn handlePromptWithInputId(
                 return promptInputFailure(error.UnsupportedPromptImage);
             }
             var temporary_snapshot_dir: ?[]u8 = null;
-            defer if (temporary_snapshot_dir) |path| alloc.free(path);
+            defer if (temporary_snapshot_dir) |path| mem_utils.free(alloc, path);
             // Captured into a temporary folder; the turn keeps the bytes
             // (D44).
             const snapshot_dir = try session_store.imageSnapshotTempDir(alloc, &temporary_snapshot_dir);
-            defer alloc.free(snapshot_dir);
+            defer mem_utils.free(alloc, snapshot_dir);
             prompt_input.captureImages(alloc, snapshot_dir) catch |err| {
                 return promptInputFailure(err);
             };
@@ -3431,7 +3432,7 @@ fn endPrompt(
             ctx.stop_reason = .cancelled;
             // If the commit fails, the turn still ends below.
             commitCancelledJournalTurn(alloc, state.alloc, session, prompt_input) catch |commit_err| {
-                debug_trace.logf("session", "event=libfx_journal_interrupted_commit_failed err={s}", .{@errorName(commit_err)});
+                debug_trace.logf("session", "event=libfx_journal_interrupted_commit_failed err={t}", .{commit_err});
             };
         } else if (refusesAfterContentFilter(err, ctx.content_filter_blocked, state.cfg.minimalKernel())) {
             // The turn ends as a failed one does, but the client gets a
@@ -3440,13 +3441,13 @@ fn endPrompt(
             ctx.refuseAfterContentFilter();
             dropRefusedV2Turn(state, session, ctx.stop_reason);
             endJournalTurn(alloc, state.alloc, session) catch |end_err| {
-                debug_trace.logf("session", "event=libfx_journal_turn_end_failed err={s} turn_err={s}", .{ @errorName(end_err), @errorName(err) });
+                debug_trace.logf("session", "event=libfx_journal_turn_end_failed err={t} turn_err={t}", .{ end_err, err });
             };
             return .{ .stop_reason = ctx.stop_reason };
         } else {
             // The turn's own failure is the one to report.
             endJournalTurn(alloc, state.alloc, session) catch |end_err| {
-                debug_trace.logf("session", "event=libfx_journal_turn_end_failed err={s} turn_err={s}", .{ @errorName(end_err), @errorName(err) });
+                debug_trace.logf("session", "event=libfx_journal_turn_end_failed err={t} turn_err={t}", .{ end_err, err });
             };
             dropFailedV2Turn(state, session, err);
             return promptExecutionFailure(err);
@@ -3500,7 +3501,7 @@ fn maybeStartAcpTitleTask(
     if (session.session_rt.agent.history.items.len != 0) return;
     const task = createAcpTitleTask(state, session, sign_in, prompt_text, observer) orelse return;
     task.spawn() catch |err| {
-        debug_trace.logf("session", "event=title_generation result=unavailable reason=spawn err={s}", .{@errorName(err)});
+        debug_trace.logf("session", "event=title_generation result=unavailable reason=spawn err={t}", .{err});
         task.destroy();
         return;
     };
@@ -3642,7 +3643,7 @@ fn completeAcpTitleTask(state: *server.ServerState, session: *server.ActiveSessi
         return;
     }
     const title = task.takeTitle() orelse return;
-    defer std.heap.c_allocator.free(title);
+    defer mem_utils.free(std.heap.c_allocator, title);
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
     if (session.sink.id()) |stored_id| {
@@ -3651,7 +3652,7 @@ fn completeAcpTitleTask(state: *server.ServerState, session: *server.ActiveSessi
             return;
         }
         const installed = session.sink.generatedTitle(session.session_rt.agent.history.items, title) catch |err| {
-            debug_trace.logf("session", "event=title_generation_apply result=failed session={s} err={s}", .{ task.session_id, @errorName(err) });
+            debug_trace.logf("session", "event=title_generation_apply result=failed session={s} err={t}", .{ task.session_id, err });
             return;
         };
         if (installed) debug_trace.logf("session", "event=title_generation_apply result=installed session={s}", .{task.session_id});
@@ -3808,7 +3809,7 @@ fn refreshProjectContext(
         .instruction_filter = instructions.filter(),
         .read_policy = if (read_rules) |*rules| rules.policy() else null,
     }) catch |err| {
-        debug_trace.logf("context", "acp gather failed err={s}", .{@errorName(err)});
+        debug_trace.logf("context", "acp gather failed err={t}", .{err});
         return err;
     };
     state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
@@ -3920,9 +3921,9 @@ const PendingPromptImage = struct {
     stored_name: ?session_codec.ImageName = null,
 
     fn deinit(self: *PendingPromptImage, alloc: Allocator) void {
-        alloc.free(self.bytes);
-        alloc.free(self.media_type);
-        if (self.source_ref) |value| alloc.free(value);
+        mem_utils.free(alloc, self.bytes);
+        mem_utils.free(alloc, self.media_type);
+        if (self.source_ref) |value| mem_utils.free(alloc, value);
         self.* = undefined;
     }
 };
@@ -3971,7 +3972,7 @@ const ParsedPromptInput = struct {
             for (images[0..captured]) |attachment| {
                 image_attachments.discardImageAttachment(alloc, attachment);
             }
-            alloc.free(images);
+            mem_utils.free(alloc, images);
         }
         for (self.pending_images, 0..) |pending, index| {
             images[index] = try image_attachments.captureInlineImageBytes(
@@ -3998,13 +3999,13 @@ const ParsedPromptInput = struct {
             for (images[0..captured]) |attachment| {
                 types.freeImageAttachment(alloc, attachment);
             }
-            alloc.free(images);
+            mem_utils.free(alloc, images);
         }
         for (self.pending_images, 0..) |pending, index| {
             var attachment = if (pending.bytes.len == 0) ref: {
                 if (pending.source_ref == null or !image_data.supportedMediaType(pending.media_type)) return error.InvalidPromptImage;
                 const path = try alloc.print(image_attachments.inline_image_path_prefix ++ "{d}", .{pending.id});
-                errdefer alloc.free(path);
+                errdefer mem_utils.free(alloc, path);
                 break :ref types.ImageAttachment{
                     .id = pending.id,
                     .path = path,
@@ -4040,17 +4041,17 @@ const ParsedPromptInput = struct {
     }
 
     fn deinit(self: *ParsedPromptInput, alloc: Allocator) void {
-        alloc.free(self.text);
-        if (self.input_id) |id| alloc.free(id);
-        if (self.turn_id) |id| alloc.free(id);
-        for (self.rerun_call_ids) |id| alloc.free(id);
-        if (self.rerun_call_ids.len > 0) alloc.free(self.rerun_call_ids);
-        for (self.targets) |target| alloc.free(@constCast(target.path));
-        if (self.targets.len > 0) alloc.free(self.targets);
-        for (self.omissions) |omission| alloc.free(@constCast(omission.source));
-        if (self.omissions.len > 0) alloc.free(self.omissions);
+        mem_utils.free(alloc, self.text);
+        if (self.input_id) |id| mem_utils.free(alloc, id);
+        if (self.turn_id) |id| mem_utils.free(alloc, id);
+        for (self.rerun_call_ids) |id| mem_utils.free(alloc, id);
+        if (self.rerun_call_ids.len > 0) mem_utils.free(alloc, self.rerun_call_ids);
+        for (self.targets) |target| mem_utils.free(alloc, @constCast(target.path));
+        if (self.targets.len > 0) mem_utils.free(alloc, self.targets);
+        for (self.omissions) |omission| mem_utils.free(alloc, @constCast(omission.source));
+        if (self.omissions.len > 0) mem_utils.free(alloc, self.omissions);
         for (self.pending_images) |*pending| pending.deinit(alloc);
-        if (self.pending_images.len > 0) alloc.free(self.pending_images);
+        if (self.pending_images.len > 0) mem_utils.free(alloc, self.pending_images);
         if (self.images.len > 0) {
             if (self.retain_image_snapshots) {
                 types.freeImageAttachmentSlice(alloc, self.images);
@@ -4077,7 +4078,7 @@ fn decodePromptImageData(alloc: Allocator, data_value: std.json.Value) ![]u8 {
         return error.InvalidPromptImage;
     }
     const decoded = try alloc.alloc(u8, decoded_len);
-    errdefer alloc.free(decoded);
+    errdefer mem_utils.free(alloc, decoded);
     // The standard decoder rejects non-zero padding bits, so canonical
     // validation needs no second encoded buffer.
     decoder.decode(decoded, data_value.string) catch
@@ -4101,7 +4102,7 @@ fn takePromptImageAttachment(
         error.AttachmentUnavailable => error.InvalidPromptImage,
     };
     if (bytes.len == 0) {
-        alloc.free(bytes);
+        mem_utils.free(alloc, bytes);
         return error.InvalidPromptImage;
     }
     return bytes;
@@ -4118,7 +4119,7 @@ fn ownedCallIds(alloc: Allocator, value: std.json.Value) Allocator.Error![][]u8 
     if (value != .array) return &.{};
     var ids: std.ArrayList([]u8) = .empty;
     errdefer {
-        for (ids.items) |id| alloc.free(id);
+        for (ids.items) |id| mem_utils.free(alloc, id);
         ids.deinit(alloc);
     }
     for (value.array.items) |item| {
@@ -4139,7 +4140,7 @@ fn parsePromptInputWithFirstImageId(
     if (first_image_id == 0) return error.InvalidImageId;
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, params_json, .{}) catch
         return .{ .text = try alloc.dupe(u8, "") };
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
 
     if (parsed.value != .object) return .{ .text = try alloc.dupe(u8, "") };
 
@@ -4171,7 +4172,7 @@ fn parsePromptInputWithFirstImageId(
     defer text_buf.deinit(alloc);
     var targets: std.ArrayList(context_contract.ApplicableTarget) = .empty;
     defer {
-        for (targets.items) |target| alloc.free(@constCast(target.path));
+        for (targets.items) |target| mem_utils.free(alloc, @constCast(target.path));
         targets.deinit(alloc);
     }
     var omissions: std.ArrayList(context_contract.ContextOmissionInput) = .empty;
@@ -4182,7 +4183,7 @@ fn parsePromptInputWithFirstImageId(
     }
     var omission_summary: context_contract.ContextOmissionSummaryBuilder = .{};
     defer {
-        for (omissions.items) |omission| alloc.free(@constCast(omission.source));
+        for (omissions.items) |omission| mem_utils.free(alloc, @constCast(omission.source));
         omissions.deinit(alloc);
     }
 
@@ -4216,7 +4217,7 @@ fn parsePromptInputWithFirstImageId(
                 if (source_ref_value == null or !image_data.supportedMediaType(media_type_value.string)) return error.InvalidPromptImage;
                 break :bytes try alloc.alloc(u8, 0);
             };
-            errdefer alloc.free(decoded);
+            errdefer mem_utils.free(alloc, decoded);
             // A host with an image store names the bytes it stored first.
             const stored_name: ?session_codec.ImageName = if (acp_types.fxMetaField(block.object, "stored")) |value| name: {
                 if (value != .string or decoded.len == 0) return error.InvalidPromptImage;
@@ -4227,14 +4228,14 @@ fn parsePromptInputWithFirstImageId(
                 return error.ImageIdOverflow;
             if (text_buf.items.len > 0) try text_buf.append(alloc, '\n');
             var placeholder: std.Io.Writer.Allocating = .init(alloc);
-            defer placeholder.deinit();
+            defer mem_utils.deinit_writer_allocating(&placeholder);
             try image_attachments.writeImagePlaceholder(&placeholder.writer, image_id);
             try text_buf.appendSlice(alloc, placeholder.writer.buffered());
 
             const media_type = try alloc.dupe(u8, media_type_value.string);
-            errdefer alloc.free(media_type);
+            errdefer mem_utils.free(alloc, media_type);
             const source_ref = if (source_ref_value) |value| try alloc.dupe(u8, value) else null;
-            errdefer if (source_ref) |value| alloc.free(value);
+            errdefer if (source_ref) |value| mem_utils.free(alloc, value);
             try pending_images.append(alloc, .{
                 .id = image_id,
                 .bytes = decoded,
@@ -4251,7 +4252,7 @@ fn parsePromptInputWithFirstImageId(
                         "";
                     if (uri.len > 0) {
                         if (try localFileTargetPath(alloc, uri)) |path| {
-                            errdefer alloc.free(path);
+                            errdefer mem_utils.free(alloc, path);
                             try targets.append(alloc, .{ .path = path, .kind = .file });
                         } else {
                             var duplicate = false;
@@ -4264,7 +4265,7 @@ fn parsePromptInputWithFirstImageId(
                             if (!duplicate) {
                                 if (omissions.items.len < context_contract.Limits.project_omission_records) {
                                     const source = try alloc.dupe(u8, uri);
-                                    errdefer alloc.free(source);
+                                    errdefer mem_utils.free(alloc, source);
                                     try omissions.append(alloc, .{
                                         .source = source,
                                         .reason = .unsafe_target,
@@ -4328,7 +4329,7 @@ fn localFileTargetPath(alloc: Allocator, uri_text: []const u8) Allocator.Error!?
         .raw, .percent_encoded => |path| path,
     };
     const decoded_storage = try alloc.dupe(u8, encoded_path);
-    defer alloc.free(decoded_storage);
+    defer mem_utils.free(alloc, decoded_storage);
 
     var read_index: usize = 0;
     var write_index: usize = 0;
@@ -4789,7 +4790,7 @@ fn publishSteeringReplay(ctx: *AcpContext, text: []const u8, request_id: ?jsonrp
     var message_id_storage: acp_types.MessageIdBuffer = undefined;
     const message_id = acp_types.generateMessageId(&message_id_storage);
     var update: std.Io.Writer.Allocating = .init(ctx.alloc);
-    defer update.deinit();
+    defer mem_utils.deinit_writer_allocating(&update);
     try update.writer.writeAll("{\"sessionId\":");
     try jsonrpc.writeJsonStr(ctx.session_id, &update.writer);
     try update.writer.writeAll(",\"update\":");
@@ -4801,7 +4802,7 @@ fn publishSteeringReplay(ctx: *AcpContext, text: []const u8, request_id: ?jsonrp
 fn releaseAgentTerminalLease(raw_ctx: *anyopaque, session_id: []const u8) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     var sign_in = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer sign_in.deinit();
+    defer mem_utils.deinit_arena(sign_in);
     return tool_runtime.release_agent_terminal_lease(try ctx.toolContext(sign_in.allocator()), session_id);
 }
 
@@ -4857,9 +4858,9 @@ fn resolveModelCapabilities(
     const route = ctx.routeView(session);
     const bundle = ctx.state.cfg.provider_set.select(route.provider);
     var sign_in_arena = std.heap.ArenaAllocator.init(ctx.state.alloc);
-    defer sign_in_arena.deinit();
+    defer mem_utils.deinit_arena(sign_in_arena);
     const sign_in = ctx.toolSignIn(sign_in_arena.allocator()) catch |err| {
-        debug_trace.logf("acp", "event=model_capabilities_fallback reason=sign_in_copy_failed err={s}", .{@errorName(err)});
+        debug_trace.logf("acp", "event=model_capabilities_fallback reason=sign_in_copy_failed err={t}", .{err});
         return bundle.fallbackModelCapabilities(model);
     };
     return ctx.capabilityResolver().resolveWithin(
@@ -4895,7 +4896,7 @@ fn resolveModelOverride(
     const bundle = ctx.state.cfg.provider_set.select(route.provider);
     if (!bundle.capabilities.authoritative_model_catalog) return .no_catalog;
     var sign_in_arena = std.heap.ArenaAllocator.init(ctx.state.alloc);
-    defer sign_in_arena.deinit();
+    defer mem_utils.deinit_arena(sign_in_arena);
     const sign_in = try ctx.toolSignIn(sign_in_arena.allocator());
     const catalog_provider = bundle.model_catalog orelse return .no_catalog;
     _ = ctx.capabilityResolver().resolveWithin(
@@ -4918,7 +4919,7 @@ fn resolveModelOverride(
     const entries = ctx.capabilityResolver().catalogEntries() orelse return .no_catalog;
     var ids = try gateway_model_catalog.projectModelIds(alloc, entries);
     defer {
-        for (ids.items) |id| alloc.free(id);
+        for (ids.items) |id| mem_utils.free(alloc, id);
         ids.deinit(alloc);
     }
     return subagent_model_contract.matchCatalogModel(alloc, ids.items, raw_model);
@@ -5024,14 +5025,14 @@ fn appendStaticContext(raw_ctx: *anyopaque, arena: Allocator, messages: *std.Arr
 fn snapshotMcpDefinition(raw_ctx: *anyopaque, arena: Allocator, name: []const u8, known: tool_mcp_runtime.Binding) !tool_mcp_runtime.DefinitionSnapshot {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     var copy = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer copy.deinit();
+    defer mem_utils.deinit_arena(copy);
     return tool_runtime.snapshotMcpDefinition(try ctx.toolContext(copy.allocator()), arena, name, known);
 }
 
 fn resolveUnselectedMcpTool(raw_ctx: *anyopaque, arena: Allocator, name: []const u8) !?tool_mcp_runtime.SelectedTool {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     var copy = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer copy.deinit();
+    defer mem_utils.deinit_arena(copy);
     return tool_runtime.resolveUnselectedMcpTool(try ctx.toolContext(copy.allocator()), arena, name);
 }
 
@@ -5044,14 +5045,14 @@ fn validateToolCallTexts(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) 
         }
     }
     var copy = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer copy.deinit();
+    defer mem_utils.deinit_arena(copy);
     return tool_runtime.validateToolCallTexts(try ctx.toolContext(copy.allocator()), arena, call);
 }
 
 fn checkToolAvailability(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !?[]const u8 {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     var copy = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer copy.deinit();
+    defer mem_utils.deinit_arena(copy);
     return tool_runtime.checkToolAvailability(try ctx.toolContext(copy.allocator()), arena, call);
 }
 
@@ -5071,7 +5072,7 @@ fn requestPreparedFileMutationPermissionOutcomeForRuntime(raw_ctx: *anyopaque, a
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     // The outcome holds nothing of the sign-in or approvals, so the copies end with the check.
     var copy = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer copy.deinit();
+    defer mem_utils.deinit_arena(copy);
     var tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(try ctx.toolContext(copy.allocator()), advertised_dynamic_tool_names);
     tool_ctx.permission_review_turn = review_turn;
     const merged_grants = try grantsForAdmission(copy.allocator(), local_grants, tool_ctx.permission_grants, live_authority);
@@ -5090,7 +5091,7 @@ fn requestToolPermissionOutcomeWithRequest(raw_ctx: *anyopaque, arena: Allocator
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     // The outcome holds nothing of the sign-in or approvals, so the copies end with the check.
     var copy = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer copy.deinit();
+    defer mem_utils.deinit_arena(copy);
     var tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(try ctx.toolContext(copy.allocator()), advertised_dynamic_tool_names);
     tool_ctx.permission_review_turn = review_turn;
     tool_ctx.mcp_review_schema_json = mcp_review_schema_json;
@@ -5118,7 +5119,7 @@ fn requestToolPermissionOutcomeWithRequest(raw_ctx: *anyopaque, arena: Allocator
 fn instructionReadAllowed(raw_ctx: *anyopaque, arena: Allocator, path: []const u8, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?agent_runtime.LiveToolAuthority) !bool {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     var copy = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer copy.deinit();
+    defer mem_utils.deinit_arena(copy);
     const tool_ctx = try ctx.toolContext(copy.allocator());
     const merged_grants = try grantsForAdmission(copy.allocator(), local_grants, tool_ctx.permission_grants, live_authority);
     return tool_admission.instructionReadAllowed(tool_ctx.admissionInputWithLiveAuthority(live_authority), arena, path, permission_mode, merged_grants);
@@ -5291,11 +5292,11 @@ fn askAcpPermission(
     bridge: ?*BridgeTurnAsker,
 ) anyerror!permission_request.OwnedPermissionResponse {
     var validated_arguments: std.Io.Writer.Allocating = .init(alloc);
-    defer validated_arguments.deinit();
+    defer mem_utils.deinit_writer_allocating(&validated_arguments);
     try writeValidatedToolArguments(alloc, &validated_arguments.writer, asked_call.arguments_json);
 
     var pending_arena = std.heap.ArenaAllocator.init(alloc);
-    defer pending_arena.deinit();
+    defer mem_utils.deinit_arena(pending_arena);
     // A request asks again in each turn until one answers, so each turn's
     // card has its own id.
     var call = asked_call;
@@ -5326,7 +5327,7 @@ fn askAcpPermission(
     const tool_call_id = try ctx.sendToolCallPending(pending_arena.allocator(), call);
 
     var params: std.Io.Writer.Allocating = .init(alloc);
-    defer params.deinit();
+    defer mem_utils.deinit_writer_allocating(&params);
     try params.writer.writeAll("{\"sessionId\":");
     try jsonrpc.writeJsonStr(ctx.session_id, &params.writer);
     try params.writer.writeAll(",\"toolCall\":{\"toolCallId\":");
@@ -5373,27 +5374,27 @@ fn askAcpPermission(
             else
                 "The turn ended before an answer. The command's fx mcp call asks again in the next turn."),
         };
-        finished catch |err| debug_trace.logf("acp", "fx mcp call approval card not finished call_id={s} err={s}", .{ tool_call_id, @errorName(err) });
+        finished catch |err| debug_trace.logf("acp", "fx mcp call approval card not finished call_id={s} err={t}", .{ tool_call_id, err });
     };
     if (for_subagent and !had_card) {
         switch (decision) {
             // A failed update costs only the card's status: the answer is
             // already decided, and the child reads it either way.
             .once, .always => ctx.sendToolCallCompletedWithCommandResult(tool_call_id, "The parent's check allowed this call.", null) catch |err|
-                debug_trace.logf("acp", "approval check card not finished call_id={s} err={s}", .{ tool_call_id, @errorName(err) }),
+                debug_trace.logf("acp", "approval check card not finished call_id={s} err={t}", .{ tool_call_id, err }),
             else => ctx.sendToolCallError(tool_call_id, "The parent's check refused this call.") catch |err|
-                debug_trace.logf("acp", "approval check card not failed call_id={s} err={s}", .{ tool_call_id, @errorName(err) }),
+                debug_trace.logf("acp", "approval check card not failed call_id={s} err={t}", .{ tool_call_id, err }),
         }
     }
     return permission_request.OwnedPermissionResponse.init(alloc, decision, null);
 }
 
 fn writeValidatedToolArguments(alloc: Allocator, writer: *std.Io.Writer, arguments_json: []const u8) !void {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidToolArgumentsJson,
     };
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     if (jsonrpc.exceedsValueDepth(parsed.value)) return error.InvalidToolArgumentsJson;
     try text_utils.writeJsonCompact(parsed.value, writer);
 }
@@ -5458,7 +5459,7 @@ fn describeToolActionDenied(raw_ctx: *anyopaque, arena: Allocator, call: ToolCal
 fn mcpPermissionForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) !?types.McpPermission {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     var copy = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer copy.deinit();
+    defer mem_utils.deinit_arena(copy);
     const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(
         try ctx.toolContext(copy.allocator()),
         advertised_dynamic_tool_names,
@@ -5469,7 +5470,7 @@ fn mcpPermissionForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, a
 fn permissionTargetForCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     var copy = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer copy.deinit();
+    defer mem_utils.deinit_arena(copy);
     const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(
         try ctx.toolContext(copy.allocator()),
         advertised_dynamic_tool_names,
@@ -5483,7 +5484,7 @@ fn pendingToolCallId(ctx: *AcpContext, arena: Allocator, call: ToolCall) Allocat
     return ctx.sendToolCallPending(arena, call) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            debug_trace.logf("acp", "tool call card dropped, updates use call_unknown call={s} err={s}", .{ call.id, @errorName(err) });
+            debug_trace.logf("acp", "tool call card dropped, updates use call_unknown call={s} err={t}", .{ call.id, err });
             return "call_unknown";
         },
     };
@@ -5514,7 +5515,7 @@ fn executeToolCall(
     // The call's own copy of the sign-in lives in this arena, which frees it on
     // every path: success, error, and cancel.
     var tool_sign_in = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer tool_sign_in.deinit();
+    defer mem_utils.deinit_arena(tool_sign_in);
     var tool_ctx = try ctx.toolContext(tool_sign_in.allocator());
     var elicitation_responder = AcpElicitationResponderContext{
         .acp = ctx,
@@ -5571,7 +5572,7 @@ fn sendAuthorizedToolCallError(
     err_text: []const u8,
 ) void {
     ctx.sendToolCallFinal(acp_id, if (err == error.Cancelled) .cancelled else .failed, err_text, null) catch |send_err| {
-        debug_trace.logf("acp", "tool error update not sent call_id={s} err={s}", .{ acp_id, @errorName(send_err) });
+        debug_trace.logf("acp", "tool error update not sent call_id={s} err={t}", .{ acp_id, send_err });
     };
 }
 
@@ -5601,7 +5602,7 @@ fn keepToolResult(ctx: *AcpContext, call: ToolCall, result: ToolExecutionResult)
         .output = result.model_output,
         .images = if (result.tool_result_memory) |memory| memory.tool_images else &.{},
     }) catch |err| {
-        debug_trace.logf("session", "event=libfx_journal_tool_result_dropped call={s} err={s} answered_by=next_progress", .{ call.id, @errorName(err) });
+        debug_trace.logf("session", "event=libfx_journal_tool_result_dropped call={s} err={t} answered_by=next_progress", .{ call.id, err });
     };
 }
 
@@ -5630,7 +5631,7 @@ fn completeToolCallTransport(
         call.name,
         result.display_output orelse result.model_output,
     ) catch null;
-    defer if (shell_text) |text| ctx.alloc.free(text);
+    defer if (shell_text) |text| mem_utils.free(ctx.alloc, text);
     const sent = if (shell_text) |text|
         ctx.sendToolCallFinal(acp_id, if (result.status == .failure) .failed else .completed, text, result.command_result_json)
     else
@@ -5661,8 +5662,8 @@ fn publishDeferredToolCompletion(
     ) catch |err| {
         debug_trace.logf(
             "acp",
-            "deferred ACP completion publication failed call_id={s} err={s}",
-            .{ completion.transport_id, @errorName(err) },
+            "deferred ACP completion publication failed call_id={s} err={t}",
+            .{ completion.transport_id, err },
         );
         return .failed;
     };
@@ -5700,9 +5701,9 @@ fn writeWebSearchProgressUpdate(alloc: Allocator, writer: *std.Io.Writer, tool_c
         .results_received => |entry| entry.query,
     };
     const label = try progressLabelAlloc(alloc, query, tool_presentation.web_search_progress_query_width);
-    defer alloc.free(label);
+    defer mem_utils.free(alloc, label);
     const text = try tool_presentation.formatWebSearchProgressShown(alloc, progress, label);
-    defer alloc.free(text);
+    defer mem_utils.free(alloc, text);
     try acp_types.writeToolCallUpdate(writer, tool_call_id, .in_progress, text);
 }
 
@@ -5711,9 +5712,9 @@ fn writeWebFetchProgressUpdate(alloc: Allocator, writer: *std.Io.Writer, tool_ca
         .fetching, .converting => |value| value,
     };
     const label = try progressLabelAlloc(alloc, url, tool_presentation.web_fetch_progress_url_width);
-    defer alloc.free(label);
+    defer mem_utils.free(alloc, label);
     const text = try tool_presentation.formatWebFetchProgressShown(alloc, progress, label);
-    defer alloc.free(text);
+    defer mem_utils.free(alloc, text);
     try acp_types.writeToolCallUpdate(writer, tool_call_id, .in_progress, text);
 }
 
@@ -5729,7 +5730,7 @@ fn progressLabelAlloc(alloc: Allocator, text: []const u8, max_width: usize) ![]u
     const fits = display_width.fitsWidthIgnoringAnsi(text, max_width);
     const kept = if (fits) text else display_width.cutPrefixIgnoringAnsi(text, max_width -| 3);
     const plain = try stripAnsiAlloc(alloc, kept);
-    defer if (plain.ptr != kept.ptr) alloc.free(plain);
+    defer if (plain.ptr != kept.ptr) mem_utils.free(alloc, plain);
     return alloc.print("{s}{s}", .{ plain, if (fits) "" else "..." });
 }
 
@@ -5941,7 +5942,7 @@ fn flushJournal(state: *server.ServerState, alloc: Allocator, session_id: []cons
         }
     };
     var params: std.Io.Writer.Allocating = .init(alloc);
-    defer params.deinit();
+    defer mem_utils.deinit_writer_allocating(&params);
     try params.writer.writeAll("{\"sessionId\":");
     try jsonrpc.writeJsonStr(session_id, &params.writer);
     try params.writer.writeByte('}');
@@ -5962,8 +5963,8 @@ fn flushJournal(state: *server.ServerState, alloc: Allocator, session_id: []cons
 fn handBackUnplacedSteersLocked(alloc: Allocator, backing: Allocator, session: *server.ActiveSessionState) !void {
     const ids = try session.steering.takeUnplacedInputs(backing, alloc);
     defer {
-        for (ids) |id| alloc.free(id);
-        if (ids.len > 0) alloc.free(ids);
+        for (ids) |id| mem_utils.free(alloc, id);
+        if (ids.len > 0) mem_utils.free(alloc, ids);
     }
     for (ids) |id| try session.sink.inputWithdrawn(.{ .named = id });
     if (ids.len > 0) debug_trace.logf("acp", "handed back unplaced libfx steers count={d}", .{ids.len});
@@ -5987,7 +5988,7 @@ const AcpUnansweredApprovalCheck = struct {
     fn check(raw: *anyopaque, arena: Allocator, agent: []const u8, call: ToolCall) anyerror!subagent_tool_host.ApprovalVerdict {
         const self: *AcpUnansweredApprovalCheck = @ptrCast(@alignCast(raw));
         var copy = std.heap.ArenaAllocator.init(self.ctx.alloc);
-        defer copy.deinit();
+        defer mem_utils.deinit_arena(copy);
         var tool_ctx = try self.ctx.toolContext(copy.allocator());
         tool_ctx.session_grants = tool_ctx.permission_grants;
         tool_ctx.advertised_dynamic_tool_names = self.advertised_dynamic_tool_names;
@@ -6015,7 +6016,7 @@ fn runReportTurns(
     if (!state.cfg.allowsNativeTools()) return null;
     const tree = state.subagent_host orelse return null;
     const advertised_dynamic_tool_names = try alloc.alloc([]const u8, agent_config.initial_dynamic_tools.len);
-    defer alloc.free(advertised_dynamic_tool_names);
+    defer mem_utils.free(alloc, advertised_dynamic_tool_names);
     for (agent_config.initial_dynamic_tools, advertised_dynamic_tool_names) |tool, *name| {
         name.* = tool.name;
     }
@@ -6031,7 +6032,7 @@ fn runReportTurns(
                 const history = try session.session_rt.snapshotHistory(alloc);
                 defer types.freeHistoryTurnSlice(alloc, history);
                 const root_user_intent_context = try auto_classifier_context.forTurn(alloc, null, history);
-                defer alloc.free(root_user_intent_context);
+                defer mem_utils.free(alloc, root_user_intent_context);
                 var check = AcpUnansweredApprovalCheck{
                     .ctx = ctx,
                     .root_user_intent_context = root_user_intent_context,
@@ -6109,7 +6110,7 @@ fn runReportTurns(
         report_turn catch |err| {
             if (yieldedTurnStop(err)) |stop| return stop;
             endJournalTurn(alloc, state.alloc, session) catch |end_err| {
-                debug_trace.logf("session", "event=libfx_journal_turn_end_failed err={s} turn_err={s}", .{ @errorName(end_err), @errorName(err) });
+                debug_trace.logf("session", "event=libfx_journal_turn_end_failed err={t} turn_err={t}", .{ end_err, err });
             };
             if (err == error.NonInteractivePermissionRequired) {
                 ctx.applyRefusalStopReason();
@@ -6137,7 +6138,7 @@ fn dropRefusedV2Turn(state: *server.ServerState, session: *server.ActiveSessionS
     if (stop_reason != .refused or state.cfg.minimalKernel()) return;
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    session.sink.dropOpenTurn("dropped_failure") catch |err| debug_trace.logf("session", "event=acp_refused_turn_drop_failed err={s}", .{@errorName(err)});
+    session.sink.dropOpenTurn("dropped_failure") catch |err| debug_trace.logf("session", "event=acp_refused_turn_drop_failed err={t}", .{err});
 }
 
 fn dropsFailedV2Turn(minimal_kernel: bool, err: anyerror) bool {
@@ -6152,7 +6153,7 @@ fn dropFailedV2Turn(state: *server.ServerState, session: *server.ActiveSessionSt
     if (!dropsFailedV2Turn(state.cfg.minimalKernel(), err)) return;
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
-    session.sink.dropOpenTurn("dropped_failure") catch |drop_err| debug_trace.logf("session", "event=acp_failed_turn_drop_failed err={s}", .{@errorName(drop_err)});
+    session.sink.dropOpenTurn("dropped_failure") catch |drop_err| debug_trace.logf("session", "event=acp_failed_turn_drop_failed err={t}", .{drop_err});
 }
 
 test "a failed ACP prompt drops its open turn only on native fx acp, never over a session write failure" {
@@ -6245,7 +6246,7 @@ fn returnStoppedTurn(session_alloc: Allocator, session: *server.ActiveSessionSta
     defer session.session_write_mutex.unlock(io_mod.getIo());
     session.sink.endFailedContinuation();
     session.session_rt.restoreTakenTurn(session_alloc, taken) catch |err| {
-        debug_trace.logf("session", "event=acp_resume_turn_dropped reason=history_append_failed err={s}", .{@errorName(err)});
+        debug_trace.logf("session", "event=acp_resume_turn_dropped reason=history_append_failed err={t}", .{err});
         types.freeHistoryTurn(session_alloc, taken.turn);
         return;
     };
@@ -6433,7 +6434,7 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
     // A reply comes in deltas, which can cut an escape or a link in two, so
     // it loses its escapes across them; fx's own text comes whole.
     const reply_plain: ?[]u8 = if (emission == .assistant_source) ctx.reply_text.strip(ctx.alloc, source) catch |err| {
-        debug_trace.logf("acp", "dropped {s} text for ACP: bytes={d}: {s}", .{ @tagName(emission), source.len, @errorName(err) });
+        debug_trace.logf("acp", "dropped {s} text for ACP: bytes={d}: {t}", .{ @tagName(emission), source.len, err });
         return;
     } else null;
     defer if (reply_plain) |plain| ctx.alloc.free(plain);
@@ -6451,7 +6452,7 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
         else => false,
     };
     if (notice and ctx.state.client_notices) return ctx.sendNotice(.info, text) catch |err| {
-        debug_trace.logf("acp", "dropped {s} notice for ACP: bytes={d}: {s}", .{ @tagName(emission), text.len, @errorName(err) });
+        debug_trace.logf("acp", "dropped {s} notice for ACP: bytes={d}: {t}", .{ @tagName(emission), text.len, err });
     };
     const sent = if (notice)
         ctx.sendNoticeAsText(message_id, text)
@@ -6460,7 +6461,7 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
         else => ctx.sendAgentText(message_id, text),
     };
     sent catch |err| {
-        debug_trace.logf("acp", "dropped {s} text for ACP: bytes={d}: {s}", .{ @tagName(emission), text.len, @errorName(err) });
+        debug_trace.logf("acp", "dropped {s} text for ACP: bytes={d}: {t}", .{ @tagName(emission), text.len, err });
     };
 }
 
@@ -6468,7 +6469,7 @@ fn pushReasoningDelta(raw_ctx: *anyopaque, delta: []const u8) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const text = acp_types.ChunkText.of(delta) orelse return;
     var update: std.Io.Writer.Allocating = .init(ctx.alloc);
-    defer update.deinit();
+    defer mem_utils.deinit_writer_allocating(&update);
     try acp_types.writeAgentThoughtChunk(&update.writer, text);
     try ctx.sendUpdate(update.written());
 }
@@ -6482,7 +6483,7 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
             const tool_name = provisional.tool_name orelse return;
             if (!tool_presentation.isProviderSearchAlias(tool_name)) return;
             var arena_state = std.heap.ArenaAllocator.init(ctx.alloc);
-            defer arena_state.deinit();
+            defer mem_utils.deinit_arena(arena_state);
             _ = try ctx.sendToolCallPending(arena_state.allocator(), .{
                 .id = provisional.id.call_id,
                 .name = tool_name,
@@ -6494,7 +6495,7 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
             // Startless streamed provider-search results open their row here; do not latch `.tools` for them.
             if (ctx.state.cfg.minimalKernel() and !tool_presentation.isProviderSearchAlias(started.tool_name)) server.noteSteeringTool(ctx.state, started.id.call_id, true);
             var arena_state = std.heap.ArenaAllocator.init(ctx.alloc);
-            defer arena_state.deinit();
+            defer mem_utils.deinit_arena(arena_state);
             _ = try ctx.sendToolCallPending(arena_state.allocator(), .{
                 .id = started.id.call_id,
                 .name = started.tool_name,
@@ -6525,10 +6526,10 @@ fn pushSystemNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     // NoTurnEndingNotice).
     // Display only: a failed send (a closed client or no memory) drops this text, but must not end the turn, which still answers session/prompt with its stop reason.
     if (ctx.state.client_notices) return ctx.sendNotice(.warning, text) catch |err| {
-        debug_trace.logf("acp", "dropped system notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
+        debug_trace.logf("acp", "dropped system notice for ACP: bytes={d}: {t}", .{ text.len, err });
     };
     ctx.sendNoticeAsText(message_id, text) catch |err| {
-        debug_trace.logf("acp", "dropped system notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
+        debug_trace.logf("acp", "dropped system notice for ACP: bytes={d}: {t}", .{ text.len, err });
     };
 }
 
@@ -6541,7 +6542,7 @@ fn pushTurnFailureNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     // A failed send (a closed client or no memory) must not end the turn early: the prompt still answers with its error.
     ctx.sendOwnText(ctx.operationalMessageId(), text) catch |err| {
-        debug_trace.logf("acp", "dropped turn failure text for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
+        debug_trace.logf("acp", "dropped turn failure text for ACP: bytes={d}: {t}", .{ text.len, err });
     };
 }
 
@@ -6560,7 +6561,7 @@ fn pushHookNotice(raw_ctx: *anyopaque, tone: agent_runtime.HookNoticeTone, text:
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     if (!ctx.state.client_notices) return pushSystemNotice(raw_ctx, text);
     ctx.sendHookNotice(tone, text) catch |err| {
-        debug_trace.logf("hooks", "dropped hook notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
+        debug_trace.logf("hooks", "dropped hook notice for ACP: bytes={d}: {t}", .{ text.len, err });
     };
 }
 
@@ -6586,7 +6587,7 @@ pub fn sendSettingsHookNotices(
     var ctx: AcpContext = .{ .alloc = alloc, .state = state, .session_id = session_id };
     for (notices) |notice| {
         pushHookNotice(&ctx, notice.tone, notice.text) catch |err| {
-            debug_trace.logf("hooks", "dropped settings hook notice for ACP: bytes={d}: {s}", .{ notice.text.len, @errorName(err) });
+            debug_trace.logf("hooks", "dropped settings hook notice for ACP: bytes={d}: {t}", .{ notice.text.len, err });
         };
     }
 }
@@ -6610,7 +6611,7 @@ pub fn sendStartupNotes(state: *server.ServerState, session_id: []const u8) void
     var ctx: AcpContext = .{ .alloc = state.alloc, .state = state, .session_id = session_id };
     for (notes) |note| {
         ctx.sendNotice(if (note.warning) .warning else .info, note.text) catch |err| {
-            debug_trace.logf("acp", "dropped startup note for ACP: bytes={d}: {s}", .{ note.text.len, @errorName(err) });
+            debug_trace.logf("acp", "dropped startup note for ACP: bytes={d}: {t}", .{ note.text.len, err });
         };
     }
 }
@@ -6631,13 +6632,13 @@ pub fn sendStoreNotice(state: *server.ServerState, session_id: []const u8, text:
         debug_trace.logf("acp", "dropped a store notice for ACP: bytes={d}: OutOfMemory", .{text.len});
         return;
     };
-    defer state.alloc.free(safe);
+    defer mem_utils.free(state.alloc, safe);
     var ctx: AcpContext = .{ .alloc = state.alloc, .state = state, .session_id = session_id };
     const sent = if (state.client_notices) ctx.sendNotice(.info, safe) else sent: {
         var message_id: acp_types.MessageIdBuffer = undefined;
         break :sent ctx.sendNoticeAsText(acp_types.generateMessageId(&message_id), safe);
     };
-    sent catch |err| debug_trace.logf("acp", "dropped a store notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
+    sent catch |err| debug_trace.logf("acp", "dropped a store notice for ACP: bytes={d}: {t}", .{ text.len, err });
 }
 
 /// Sends the store notices that the subagent host held while the session
@@ -6677,7 +6678,7 @@ fn pushInfoNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     // ACP v1 Session Notices where the client shows them;
     // otherwise a message, as ACP allows.
     if (ctx.state.client_notices) return ctx.sendNotice(.info, text) catch |err| {
-        debug_trace.logf("acp", "dropped info notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
+        debug_trace.logf("acp", "dropped info notice for ACP: bytes={d}: {t}", .{ text.len, err });
     };
     try pushSystemNotice(raw_ctx, text);
 }
@@ -6690,7 +6691,7 @@ fn pushDiffBlock(raw_ctx: *anyopaque, payload: agent_runtime.DiffEntryPayload) !
     if (payload.preview.len == 0) return;
     // Display only: a failed send (a closed client or no memory) drops this text, but must not end the turn, which still answers session/prompt with its stop reason.
     ctx.sendOwnText(message_id, payload.preview) catch |err| {
-        debug_trace.logf("acp", "dropped diff preview for ACP: bytes={d}: {s}", .{ payload.preview.len, @errorName(err) });
+        debug_trace.logf("acp", "dropped diff preview for ACP: bytes={d}: {t}", .{ payload.preview.len, err });
     };
 }
 
@@ -6714,13 +6715,13 @@ fn pushHttpError(raw_ctx: *anyopaque, status: std.http.Status, detail: []const u
         try failure.renderText(ctx.alloc)
     else
         try gateway_error_format.formatHttpErrorMessage(ctx.alloc, status, detail);
-    defer ctx.alloc.free(msg);
+    defer mem_utils.free(ctx.alloc, msg);
     // The failure that ends the turn stays an agent message even for a
     // client that shows notices: a failed turn returns only its stop reason,
     // and ACP v1 says an agent must not rely on a notice to report a fatal
     // error (`tests/tla/acp/AcpNotices.tla` FailureReportIsMessage).
     ctx.sendOwnText(ctx.operationalMessageId(), msg) catch |err| {
-        debug_trace.logf("acp", "dropped HTTP error text for ACP: bytes={d}: {s}", .{ msg.len, @errorName(err) });
+        debug_trace.logf("acp", "dropped HTTP error text for ACP: bytes={d}: {t}", .{ msg.len, err });
     };
 }
 
@@ -6739,14 +6740,14 @@ fn onCommandOutputChunk(raw_ctx: *anyopaque, lifecycle_id: ?types.ToolLifecycleI
 fn onCommandStatus(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     ctx.sendCommandStatus(lifecycle_id.call_id, text) catch |err| {
-        debug_trace.logf("acp", "command status not sent err={s} dropped=status bytes={d}", .{ @errorName(err), text.len });
+        debug_trace.logf("acp", "command status not sent err={t} dropped=status bytes={d}", .{ err, text.len });
     };
 }
 
 fn onMcpProgress(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     ctx.sendToolCallProgressText(lifecycle_id.call_id, text) catch |err| {
-        debug_trace.logf("mcp", "failed to publish ACP MCP progress err={s}", .{@errorName(err)});
+        debug_trace.logf("mcp", "failed to publish ACP MCP progress err={t}", .{err});
     };
 }
 
@@ -6755,7 +6756,7 @@ const AcpInputResponse = struct {
     json: []u8,
 
     fn deinit(self: *AcpInputResponse, alloc: Allocator) void {
-        alloc.free(self.json);
+        mem_utils.free(alloc, self.json);
         self.* = undefined;
     }
 };
@@ -6765,8 +6766,8 @@ const AcpInputResponse = struct {
 fn tellAcpMcpDeclined(raw_ctx: *anyopaque, text: []const u8) void {
     const responder: *AcpElicitationResponderContext = @ptrCast(@alignCast(raw_ctx));
     const ctx = responder.acp;
-    if (ctx.state.client_notices) return ctx.sendNotice(.info, text) catch |err| debug_trace.logf("mcp", "MCP declined-question notice not sent err={s}", .{@errorName(err)});
-    pushSystemNotice(@ptrCast(ctx), text) catch |err| debug_trace.logf("mcp", "MCP declined-question notice not sent err={s}", .{@errorName(err)});
+    if (ctx.state.client_notices) return ctx.sendNotice(.info, text) catch |err| debug_trace.logf("mcp", "MCP declined-question notice not sent err={t}", .{err});
+    pushSystemNotice(@ptrCast(ctx), text) catch |err| debug_trace.logf("mcp", "MCP declined-question notice not sent err={t}", .{err});
 }
 
 fn respondToAcpMcpInput(
@@ -6785,7 +6786,7 @@ fn respondToAcpMcpInput(
     );
     defer {
         for (requests) |*request| request.deinit(alloc);
-        alloc.free(requests);
+        mem_utils.free(alloc, requests);
     }
     if (requests.len == 0) return error.McpInputRequired;
 
@@ -6793,7 +6794,7 @@ fn respondToAcpMcpInput(
     var response_count: usize = 0;
     errdefer {
         for (responses[0..response_count]) |*response| response.deinit(alloc);
-        alloc.free(responses);
+        mem_utils.free(alloc, responses);
     }
 
     var cancelled = false;
@@ -6822,7 +6823,7 @@ fn respondToAcpMcpInput(
     }
 
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     try out.writer.writeByte('{');
     for (responses, 0..) |response, index| {
         if (index > 0) try out.writer.writeByte(',');
@@ -6833,7 +6834,7 @@ fn respondToAcpMcpInput(
     try out.writer.writeByte('}');
     const result = try out.toOwnedSlice();
     for (responses) |*response| response.deinit(alloc);
-    alloc.free(responses);
+    mem_utils.free(alloc, responses);
     return result;
 }
 
@@ -6880,7 +6881,7 @@ fn requestAcpElicitation(
     };
     const form_rules: mcp_elicitation.Limits = .{ .refuse_secret_fields = refusesSecretFields(origin) };
     const display_message = try formatAcpElicitationMessage(alloc, origin, input_request);
-    defer alloc.free(display_message);
+    defer mem_utils.free(alloc, display_message);
     const params = try mcp_elicitation.projectToAcpCreateParams(
         alloc,
         input_request,
@@ -6892,7 +6893,7 @@ fn requestAcpElicitation(
         display_message,
         form_rules,
     );
-    defer alloc.free(params);
+    defer mem_utils.free(alloc, params);
     const wait = if (responder.acp.observer) |observer| observer.beginWait(.{
         .kind = if (input_request.mode == .url) .mcp_url else .mcp_form,
         .call_id = responder.tool_call_id,
@@ -6945,7 +6946,7 @@ fn requestAcpElicitation(
         response_json,
         form_rules,
     );
-    errdefer alloc.free(canonical_response);
+    errdefer mem_utils.free(alloc, canonical_response);
     const action = try mcp_elicitation.validateResponse(
         alloc,
         projected_request,
@@ -6978,7 +6979,7 @@ fn requestAcpElicitation(
             const accept_result = sink.settleAccept(sink.accept(sink.context, origin, url_id.?)) orelse return error.McpInputRequired;
             if (accept_result == .awaiting_completion) {
                 const retained_acp_id = try state.alloc.dupe(u8, url_id.?);
-                errdefer state.alloc.free(retained_acp_id);
+                errdefer mem_utils.free(state.alloc, retained_acp_id);
                 try responder.accepted_legacy_urls.append(state.alloc, .{
                     .acp_id = retained_acp_id,
                 });
@@ -6986,7 +6987,7 @@ fn requestAcpElicitation(
             }
         } else {
             const retained_id = try state.alloc.dupe(u8, url_id.?);
-            errdefer state.alloc.free(retained_id);
+            errdefer mem_utils.free(state.alloc, retained_id);
             try responder.accepted_url_ids.append(state.alloc, retained_id);
         }
     }
@@ -7188,10 +7189,10 @@ fn finishAcpUrlElicitations(
 ) void {
     const responder: *AcpElicitationResponderContext = @ptrCast(@alignCast(raw_ctx));
     for (responder.accepted_url_ids.items) |id| {
-        defer responder.acp.state.alloc.free(id);
+        defer mem_utils.free(responder.acp.state.alloc, id);
         if (outcome == .completed) {
             var params: std.Io.Writer.Allocating = .init(alloc);
-            defer params.deinit();
+            defer mem_utils.deinit_writer_allocating(&params);
             params.writer.writeAll("{\"elicitationId\":") catch continue;
             text_utils.writeJsonCompact(id, &params.writer) catch continue;
             params.writer.writeByte('}') catch continue;

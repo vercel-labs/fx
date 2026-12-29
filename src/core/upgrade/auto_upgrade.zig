@@ -384,7 +384,7 @@ pub const AutoUpgrade = struct {
 
         self.downloadAndInstall(alloc, target, cdn_base) catch |err| {
             if (staged.installed) {
-                debug_trace.logf("upgrade", "event=later_download_dropped target={s} err={s} kept=waiting_update", .{ label, @errorName(err) });
+                debug_trace.logf("upgrade", "event=later_download_dropped target={s} err={t} kept=waiting_update", .{ label, err });
                 return;
             }
             if (!failureToShow(err)) return;
@@ -504,7 +504,7 @@ fn sweepStaleDownloadDirs(tmp_base: []const u8, now_ns: i128) void {
         const stat = dir.statFile(zio, entry.name, .{ .follow_symlinks = false }) catch continue;
         if (now_ns - stat.mtime.nanoseconds < stale_download_dir_ns) continue;
         dir.deleteTree(zio, entry.name) catch |err| {
-            debug_trace.logf("upgrade", "stale download dir not removed err={s}", .{@errorName(err)});
+            debug_trace.logf("upgrade", "stale download dir not removed err={t}", .{err});
             continue;
         };
         debug_trace.logf("upgrade", "removed stale download dir", .{});

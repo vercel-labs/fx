@@ -1,6 +1,8 @@
 const experiment_build = @import("../core/config/experiment_build.zig");
 const std = @import("std");
+const builtin = @import("builtin");
 const text_utils = @import("../core/shared/text_utils.zig");
+const mem_utils = @import("../core/shared/mem_utils.zig");
 const build_options = @import("build_options");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const managed_execution = @import("../core/execution/managed_execution.zig");
@@ -617,8 +619,8 @@ pub const ServerState = struct {
         closeActiveSession(self) catch |err| {
             debug_trace.logf(
                 "session",
-                "failed to flush ACP session usage during shutdown err={s}",
-                .{@errorName(err)},
+                "failed to flush ACP session usage during shutdown err={t}",
+                .{err},
             );
         };
         // The commands' ends and the session's end above can end the
@@ -1321,7 +1323,7 @@ pub fn postOwedReports(state: *ServerState) void {
 /// cannot start leaves them off and says why, as on v1.
 fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, children_value: subagent_child_state.V2Children, owed: OwedReports) void {
     const children = state.alloc.create(subagent_child_state.V2Children) catch |err| {
-        debug_trace.logf("acp", "subagent host unavailable session={s} err={s}", .{ active.session_id, @errorName(err) });
+        debug_trace.logf("acp", "subagent host unavailable session={s} err={t}", .{ active.session_id, err });
         return;
     };
     children.* = children_value;
@@ -1331,7 +1333,7 @@ fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, childr
         .{ .context = state, .resolve_fn = resolveSubagentAuthority, .parent_permission_mode_fn = subagentParentPermissionMode },
         .{ .context = state, .run_fn = prompt_handler.runSubagentChild },
     ) catch |err| {
-        debug_trace.logf("acp", "subagent host unavailable session={s} err={s}", .{ active.session_id, @errorName(err) });
+        debug_trace.logf("acp", "subagent host unavailable session={s} err={t}", .{ active.session_id, err });
         children.deinit();
         state.alloc.destroy(children);
         return;
@@ -1775,14 +1777,17 @@ fn serve(
         .cfg = cfg,
         .writer = writer_value,
         .owns_process = owns_process,
-        .web_search_runtime = web_search_runtime.Runtime.init(.{
-            .provider = cfg.provider_set.gateway.fx_search,
-        }),
+        .worker = undefined,
+        .web_search_runtime = undefined,
         .terminal_client = terminal_client_runtime.Runtime.init(
             cfg.process_provider,
         ),
         .managed_executions = managed_execution.Runtime.init(alloc),
     };
+    state.worker.initInto();
+    state.web_search_runtime.initInto(.{
+        .provider = cfg.provider_set.gateway.fx_search,
+    });
     defer state.deinit();
     // The wasm host keeps its sessions in the JS host's store (D63), and
     // has no session log store.
@@ -2103,9 +2108,9 @@ fn cancelPendingOutbound(state: *ServerState, notify_client: bool) void {
 
 fn publishRequestCancellation(state: *ServerState, id: u64) void {
     var params: std.Io.Writer.Allocating = .init(state.alloc);
-    defer params.deinit();
+    defer mem_utils.deinit_writer_allocating(&params);
     params.writer.print("{{\"requestId\":{d}}}", .{id}) catch |err| {
-        debug_trace.logf("acp", "request cancellation serialization failed id={d} err={s}", .{ id, @errorName(err) });
+        debug_trace.logf("acp", "request cancellation serialization failed id={d} err={t}", .{ id, err });
         return;
     };
     state.writer.writeNotification(
@@ -2113,7 +2118,7 @@ fn publishRequestCancellation(state: *ServerState, id: u64) void {
         "$/cancel_request",
         params.writer.buffered(),
     ) catch |err| {
-        debug_trace.logf("acp", "request cancellation publication failed id={d} err={s}", .{ id, @errorName(err) });
+        debug_trace.logf("acp", "request cancellation publication failed id={d} err={t}", .{ id, err });
     };
 }
 
@@ -2321,7 +2326,7 @@ fn publishLegacyUrlCompletionFromSink(raw_context: *anyopaque, id: []u8) void {
 fn publishLegacyUrlCompletion(state: *ServerState, id: []u8) void {
     defer state.alloc.free(id);
     var params: std.Io.Writer.Allocating = .init(state.alloc);
-    defer params.deinit();
+    defer mem_utils.deinit_writer_allocating(&params);
     params.writer.writeAll("{\"elicitationId\":") catch return;
     text_utils.writeJsonCompact(id, &params.writer) catch return;
     params.writer.writeByte('}') catch return;
@@ -2353,7 +2358,7 @@ pub fn awaitPermissionDecision(state: *ServerState, id: u64) types.ToolPermissio
     if (response.cancelled or response.error_json != null) return .deny;
     const raw = response.result_json orelse return .deny;
     const parsed = std.json.parseFromSlice(std.json.Value, state.alloc, raw, .{}) catch return .deny;
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     return parsePermissionDecision(parsed.value) orelse .deny;
 }
 
@@ -2457,6 +2462,23 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
         return writePromptInProgress(state, alloc, msg.id);
     }
 
+    if (comptime builtin.is_test or build_options.libfx_kernel) {
+        switch (method) {
+            .libfx_checkpoint => return handleKernelCheckpoint(state, alloc, msg),
+            .libfx_restore => return handleKernelRestore(state, alloc, msg),
+            .libfx_new => return sessions.handleNewLibfxSession(state, alloc, msg),
+            .libfx_steer => return handleKernelSteer(state, alloc, msg),
+            .libfx_withdraw => return handleKernelWithdraw(state, alloc, msg),
+            .libfx_handoff => return handleKernelHandoff(state, alloc, msg),
+            .libfx_yield => return handleKernelYield(state, alloc, msg),
+            .libfx_follow_up => return handleKernelFollowUp(state, alloc, msg),
+            .libfx_snapshot => return handleKernelSnapshot(state, alloc, msg),
+            .libfx_journal_open => return handleKernelJournalOpen(state, alloc, msg),
+            .libfx_journal_images => return handleKernelJournalImages(state, alloc, msg),
+            else => {},
+        }
+    }
+
     if (comptime host_target.is_wasm) {
         return switch (method) {
             .authenticate => handleAuthenticate(state, alloc, msg),
@@ -2467,17 +2489,6 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
             .session_prompt => startPrompt(state, alloc, msg),
             .session_set_config_option => handleSetConfigOption(state, alloc, msg),
             .session_set_mode => handleSetMode(state, alloc, msg),
-            .libfx_checkpoint => handleKernelCheckpoint(state, alloc, msg),
-            .libfx_restore => handleKernelRestore(state, alloc, msg),
-            .libfx_new => sessions.handleNewLibfxSession(state, alloc, msg),
-            .libfx_steer => handleKernelSteer(state, alloc, msg),
-            .libfx_withdraw => handleKernelWithdraw(state, alloc, msg),
-            .libfx_handoff => handleKernelHandoff(state, alloc, msg),
-            .libfx_yield => handleKernelYield(state, alloc, msg),
-            .libfx_follow_up => handleKernelFollowUp(state, alloc, msg),
-            .libfx_snapshot => handleKernelSnapshot(state, alloc, msg),
-            .libfx_journal_open => handleKernelJournalOpen(state, alloc, msg),
-            .libfx_journal_images => handleKernelJournalImages(state, alloc, msg),
             else => state.writer.writeError(alloc, msg.id, .{
                 .code = ErrorCode.method_not_found,
                 .message = "Method not available in the web core yet",
@@ -2495,17 +2506,6 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
         .session_prompt => startPrompt(state, alloc, msg),
         .session_set_config_option => handleSetConfigOption(state, alloc, msg),
         .session_set_mode => handleSetMode(state, alloc, msg),
-        .libfx_checkpoint => handleKernelCheckpoint(state, alloc, msg),
-        .libfx_restore => handleKernelRestore(state, alloc, msg),
-        .libfx_new => sessions.handleNewLibfxSession(state, alloc, msg),
-        .libfx_steer => handleKernelSteer(state, alloc, msg),
-        .libfx_withdraw => handleKernelWithdraw(state, alloc, msg),
-        .libfx_handoff => handleKernelHandoff(state, alloc, msg),
-        .libfx_yield => handleKernelYield(state, alloc, msg),
-        .libfx_follow_up => handleKernelFollowUp(state, alloc, msg),
-        .libfx_snapshot => handleKernelSnapshot(state, alloc, msg),
-        .libfx_journal_open => handleKernelJournalOpen(state, alloc, msg),
-        .libfx_journal_images => handleKernelJournalImages(state, alloc, msg),
         .fx_session_history => history_pages.handleHistory(state, alloc, msg),
         .fx_session_usage => handleSessionUsage(state, alloc, msg),
         .initialize,
@@ -2513,6 +2513,17 @@ fn dispatch(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void 
         .session_cancel,
         .session_remove,
         .mcp_message,
+        .libfx_checkpoint,
+        .libfx_restore,
+        .libfx_new,
+        .libfx_steer,
+        .libfx_withdraw,
+        .libfx_handoff,
+        .libfx_yield,
+        .libfx_follow_up,
+        .libfx_snapshot,
+        .libfx_journal_open,
+        .libfx_journal_images,
         .unknown,
         => state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.method_not_found,
@@ -2561,7 +2572,7 @@ fn handleRequestCancellation(
 ) void {
     const raw = params orelse return;
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch return;
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object) return;
     const value = parsed.value.object.get("requestId") orelse return;
     const requested = jsonrpc.RequestId.fromJson(value) orelse return;
@@ -2585,7 +2596,7 @@ fn handleRequestCancellation(
         };
         if (queued.v2_input_id) |input_id| {
             session.sink.inputWithdrawn(.{ .numbered = input_id }) catch |err| {
-                debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ input_id, @errorName(err) });
+                debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={t}", .{ input_id, err });
                 break :withdrawn false;
             };
         }
@@ -2597,13 +2608,13 @@ fn handleRequestCancellation(
     };
     if (!withdrawn) return;
     var response: std.Io.Writer.Allocating = .init(alloc);
-    defer response.deinit();
+    defer mem_utils.deinit_writer_allocating(&response);
     acp_types.writeSteeringPromptResponse(&response.writer, .cancelled, .dropped, .of(state.cfg.minimalKernel())) catch |err| {
-        debug_trace.logf("acp", "event=cancel_steering_response_encode_failed err={s}", .{@errorName(err)});
+        debug_trace.logf("acp", "event=cancel_steering_response_encode_failed err={t}", .{err});
         return;
     };
     state.writer.writeResponse(alloc, requested, response.written()) catch |err| {
-        debug_trace.logf("acp", "event=cancel_steering_response_failed err={s}", .{@errorName(err)});
+        debug_trace.logf("acp", "event=cancel_steering_response_failed err={t}", .{err});
     };
 }
 
@@ -2612,7 +2623,7 @@ fn libfxSessionId(alloc: Allocator, msg: *const jsonrpc.Message) !std.json.Parse
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch
         return error.InvalidLibfxParams;
     if (parsed.value != .object) {
-        parsed.deinit();
+        mem_utils.deinitParsed(parsed);
         return error.InvalidLibfxParams;
     }
     return parsed;
@@ -2656,11 +2667,11 @@ fn handleKernelWithdraw(
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
+    const parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.invalid_params,
         .message = "Invalid libfx withdraw params",
     });
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     const active = activeLibfxSession(state, parsed.value) orelse
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
@@ -2692,11 +2703,11 @@ fn handleKernelHandoff(
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
+    const parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.invalid_params,
         .message = "Invalid libfx handoff params",
     });
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     const active = activeLibfxSession(state, parsed.value) orelse
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
@@ -2717,11 +2728,11 @@ fn handleKernelYield(
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
+    const parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.invalid_params,
         .message = "Invalid libfx yield params",
     });
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     const active = activeLibfxSession(state, parsed.value) orelse
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
@@ -2758,7 +2769,7 @@ pub fn takeSteering(
 fn isModeConfigChange(alloc: Allocator, params: ?[]const u8) bool {
     const raw = params orelse return false;
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch return false;
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object) return false;
     const config_id = parsed.value.object.get("configId") orelse return false;
     return config_id == .string and std.mem.eql(u8, config_id.string, "mode");
@@ -2862,7 +2873,7 @@ fn handleSteeringPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonr
     const params = msg.params_raw orelse return writePromptInProgress(state, alloc, msg.id);
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch
         return writePromptInProgress(state, alloc, msg.id);
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object or !(acp_types.fxMetaBool(parsed.value.object, "steer") orelse false)) {
         return writePromptInProgress(state, alloc, msg.id);
     }
@@ -2910,7 +2921,7 @@ fn handleSteeringPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonr
             // inputs its host names (`libfx/steer`).
             if (session.sink.keeps(.inputs)) {
                 break :accept_blk session.sink.inputAccepted(text, null, .steer) catch |err| err_blk: {
-                    debug_trace.logf("session", "event=input_accepted_write_failed surface=acp kind=steer bytes={d} err={s}", .{ text.len, @errorName(err) });
+                    debug_trace.logf("session", "event=input_accepted_write_failed surface=acp kind=steer bytes={d} err={t}", .{ text.len, err });
                     break :err_blk null;
                 };
             }
@@ -2920,7 +2931,7 @@ fn handleSteeringPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonr
             if (err != error.SteeringNotActive) {
                 if (accepted_id) |id| {
                     session.sink.inputWithdrawn(.{ .numbered = id }) catch |w_err| {
-                        debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(w_err) });
+                        debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={t}", .{ id, w_err });
                     };
                 }
             }
@@ -2984,11 +2995,11 @@ fn handleKernelCheckpoint(
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
+    const parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.invalid_params,
         .message = "Invalid libfx checkpoint params",
     });
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     const active = activeLibfxSession(state, parsed.value) orelse
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
@@ -3018,11 +3029,11 @@ fn handleKernelRestore(
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
+    const parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.invalid_params,
         .message = "Invalid libfx restore params",
     });
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     const active = activeLibfxSession(state, parsed.value) orelse
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
@@ -3068,7 +3079,7 @@ fn handleKernelRestore(
     // What the checkpoint recorded about the agent that saved it, for the
     // host to compare with its own.
     var response: std.Io.Writer.Allocating = .init(alloc);
-    defer response.deinit();
+    defer mem_utils.deinit_writer_allocating(&response);
     try response.writer.writeAll("{\"checkpointMeta\":");
     try saved.writeJson(&response.writer);
     try response.writer.writeByte('}');
@@ -3082,11 +3093,11 @@ fn handleKernelJournalOpen(
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
+    const parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.invalid_params,
         .message = "Invalid libfx journal params",
     });
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     const active = activeLibfxSession(state, parsed.value) orelse
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
@@ -3213,7 +3224,7 @@ fn handleKernelJournalOpen(
     const follow_ups = active.sink.takeHeldFollowUps();
     defer journal_events.freePendingInputs(state.alloc, follow_ups);
     var response: std.Io.Writer.Allocating = .init(alloc);
-    defer response.deinit();
+    defer mem_utils.deinit_writer_allocating(&response);
     try response.writer.print("{{\"turns\":{d},\"resumable\":{s}", .{
         opened.turns,
         if (opened.resumable) "true" else "false",
@@ -3271,7 +3282,7 @@ fn handleKernelJournalOpen(
 /// staged: every such name, so one round of staging serves the next open.
 fn writeImagesNeeded(state: *ServerState, alloc: Allocator, id: ?jsonrpc.RequestId, names: []const session_codec.ImageName) !void {
     var response: std.Io.Writer.Allocating = .init(alloc);
-    defer response.deinit();
+    defer mem_utils.deinit_writer_allocating(&response);
     try response.writer.writeAll("{\"imagesNeeded\":[");
     for (names, 0..) |name, index| {
         if (index > 0) try response.writer.writeByte(',');
@@ -3335,8 +3346,8 @@ fn handleKernelJournalImages(
         .code = ErrorCode.invalid_params,
         .message = "libfx journal images are too large",
     };
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, invalid);
-    defer parsed.deinit();
+    const parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, invalid);
+    defer mem_utils.deinitParsed(parsed);
     const active = activeLibfxSession(state, parsed.value) orelse
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
@@ -3395,11 +3406,11 @@ fn handleKernelSnapshot(
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
+    const parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.invalid_params,
         .message = "Invalid libfx snapshot params",
     });
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     const active = activeLibfxSession(state, parsed.value) orelse
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
@@ -3447,11 +3458,11 @@ fn handleKernelFollowUp(
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
+    const parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.invalid_params,
         .message = "Invalid libfx follow-up params",
     });
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     const active = activeLibfxSession(state, parsed.value) orelse
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
@@ -3478,11 +3489,11 @@ fn handleKernelSteer(
     alloc: Allocator,
     msg: *const jsonrpc.Message,
 ) !void {
-    var parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
+    const parsed = libfxSessionId(alloc, msg) catch return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.invalid_params,
         .message = "Invalid libfx steer params",
     });
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     const active = activeLibfxSession(state, parsed.value) orelse
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
@@ -3545,7 +3556,7 @@ pub fn withdrawUnusedV2Input(session: *ActiveSessionState, maybe_id: ?u64) void 
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
     session.sink.inputWithdrawn(.{ .numbered = id }) catch |err| {
-        debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(err) });
+        debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={t}", .{ id, err });
     };
 }
 
@@ -3577,7 +3588,7 @@ fn preparePrompt(state: *ServerState, alloc: Allocator, command: ?prompt_handler
             settleStartupCredential(state) catch |err| switch (err) {
                 error.Cancelled, error.OutOfMemory => return err,
                 else => {
-                    debug_trace.logf("acp", "event=rename_without_sign_in err={s}", .{@errorName(err)});
+                    debug_trace.logf("acp", "event=rename_without_sign_in err={t}", .{err});
                     const failure: ?anyerror = err;
                     return failure;
                 },
@@ -3615,7 +3626,7 @@ fn startPromptWithInputId(
             // A failed write below must not withdraw it a second time.
             unused_v2_input_id = null;
             var response: std.Io.Writer.Allocating = .init(alloc);
-            defer response.deinit();
+            defer mem_utils.deinit_writer_allocating(&response);
             try acp_types.writePromptResponseWithUsage(&response.writer, .cancelled, .{}, .of(state.cfg.minimalKernel()));
             return state.writer.writeResponse(alloc, msg.id, response.writer.buffered());
         },
@@ -3719,7 +3730,7 @@ fn requireActiveSessionTarget(
         });
         return false;
     };
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     return requireParsedActiveSessionTarget(state, alloc, msg.id, parsed.value);
 }
 
@@ -3730,7 +3741,7 @@ fn notificationTargetsActiveSession(
 ) bool {
     const raw = params orelse return false;
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch return false;
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     const decision = parsedSessionTargetDecision(state, parsed.value);
     if (decision != .exact) {
         debug_trace.logf("acp", "ignored session notification target reason={s}", .{@tagName(decision)});
@@ -3776,12 +3787,12 @@ fn promptWorkerMain(active: *ActivePrompt) void {
                 const ids = session.steering.collectV2InputIdsChunk(&cursor, &chunk_buf);
                 if (ids.len == 0) break;
                 session.sink.inputsWithdrawn(ids) catch |err| {
-                    debug_trace.logf("session", "event=input_withdrawn_batch_failed surface=acp count={d} err={s}", .{ ids.len, @errorName(err) });
+                    debug_trace.logf("session", "event=input_withdrawn_batch_failed surface=acp count={d} err={t}", .{ ids.len, err });
                 };
             }
         }
         break :blk session.steering.finishTurn(active.state.alloc, active.alloc, "turn_finished") catch |err| {
-            debug_trace.logf("acp", "failed to collect steering prompts at turn end err={s}", .{@errorName(err)});
+            debug_trace.logf("acp", "failed to collect steering prompts at turn end err={t}", .{err});
             break :blk null;
         };
     } else null;
@@ -3873,7 +3884,7 @@ fn publishPromptOutcome(active: *ActivePrompt, outcome: prompt_handler.TerminalO
     switch (outcome) {
         .stop_reason => |stop_reason| {
             var response: std.Io.Writer.Allocating = .init(active.alloc);
-            defer response.deinit();
+            defer mem_utils.deinit_writer_allocating(&response);
             try acp_types.writePromptResponseWithUsage(
                 &response.writer,
                 stop_reason,
@@ -3920,7 +3931,7 @@ fn writeSteeringOutcome(
     switch (outcome) {
         .stop_reason => |stop_reason| {
             var response: std.Io.Writer.Allocating = .init(active.alloc);
-            defer response.deinit();
+            defer mem_utils.deinit_writer_allocating(&response);
             try acp_types.writeSteeringPromptResponse(
                 &response.writer,
                 stop_reason,
@@ -3992,7 +4003,7 @@ fn parseInitializeRequest(
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidInitializeParams,
     };
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object) return error.InvalidInitializeParams;
 
     const version = parsed.value.object.get("protocolVersion") orelse
@@ -4199,7 +4210,7 @@ fn applyTokenPassStartModel(state: *ServerState) void {
     const target = token_pass.startModelFor(state.selected_model, state.configured_model, has_pass) orelse return;
     if (!std.mem.eql(u8, state.selected_model, target)) {
         const owned = state.alloc.dupe(u8, target) catch |err| {
-            debug_trace.logf("token_pass", "start model not applied err={s}", .{@errorName(err)});
+            debug_trace.logf("token_pass", "start model not applied err={t}", .{err});
             return;
         };
         if (state.selected_model.len > 0) state.alloc.free(state.selected_model);
@@ -4816,7 +4827,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
             .home = state.cfg.home_override orelse io_mod.homeDir(),
             .workspace_root = state.workspace_root,
         }) catch |err| blk: {
-            debug_trace.logf("hooks", "could not start hooks: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "could not start hooks: {t}", .{err});
             break :blk null;
         };
     }
@@ -5045,7 +5056,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     state.initialized = true;
 
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     try acp_types.writeInitializeResponse(&out.writer, .{
         .image_prompts = !host_target.is_wasm,
         .mcp_servers = state.cfg.allowsAcpMcp(),
@@ -5146,7 +5157,7 @@ fn parseAuthenticateMethodId(alloc: Allocator, params: ?[]const u8) error{ Inval
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidAuthenticateParams,
     };
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object) return error.InvalidAuthenticateParams;
     const id = parsed.value.object.get("methodId") orelse return error.InvalidAuthenticateParams;
     if (id != .string) return error.InvalidAuthenticateParams;
@@ -5236,7 +5247,7 @@ fn takeStartupRead(state: *ServerState) void {
     if (!read.isFinished()) return;
     pending.read = null;
     var credential = (auth_runtime.prepareCredentialRead(state.alloc, state.provider, pending.preferred, read.finish()) catch |err| {
-        debug_trace.logf("auth", "acp launch credential read failed err={s}; the first use answers with it", .{@errorName(err)});
+        debug_trace.logf("auth", "acp launch credential read failed err={t}; the first use answers with it", .{err});
         pending.failure = err;
         return;
     }) orelse {
@@ -6059,7 +6070,7 @@ pub fn markCancelling(session: *ActiveSessionState) void {
     defer session.session_write_mutex.unlock(io_mod.getIo());
     session.sink.turnCancelling() catch |err| {
         // The turn still stops; its end, when it comes, is on record.
-        debug_trace.logf("session", "event=libfx_journal_cancel_mark_dropped session={s} err={s}", .{ session.session_id, @errorName(err) });
+        debug_trace.logf("session", "event=libfx_journal_cancel_mark_dropped session={s} err={t}", .{ session.session_id, err });
     };
 }
 
@@ -6096,7 +6107,7 @@ fn handleCloseSession(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messa
             .code = ErrorCode.invalid_params,
             .message = "Invalid params",
         });
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     const requested_id = if (parsed.value == .object)
         if (parsed.value.object.get("sessionId")) |value|
             if (value == .string and value.string.len > 0) value.string else null
@@ -6125,8 +6136,8 @@ fn handleCloseSession(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messa
     closeActiveSession(state) catch |err| {
         debug_trace.logf(
             "session",
-            "failed to flush ACP session usage during close session_id={s} err={s}",
-            .{ session_id, @errorName(err) },
+            "failed to flush ACP session usage during close session_id={s} err={t}",
+            .{ session_id, err },
         );
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.internal_error,
@@ -6147,7 +6158,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
 
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid params" });
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
 
     const root = parsed.value;
     if (root != .object) return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Params must be object" });
@@ -6205,7 +6216,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         }
         // A model change that a PreModelSwitch hook refuses leaves the session on its current model.
         var model_arena = std.heap.ArenaAllocator.init(alloc);
-        defer model_arena.deinit();
+        defer mem_utils.deinit_arena(model_arena);
         const old_model = try model_arena.allocator().dupe(u8, session.model);
         if (!std.mem.eql(u8, old_model, value)) {
             const decision = modelSwitchDecision(state, model_arena.allocator(), alloc, session, old_model, value);
@@ -6462,7 +6473,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
 
     if (!during_turn) try refreshModelCatalogForOptions(state);
     var options: std.Io.Writer.Allocating = .init(alloc);
-    defer options.deinit();
+    defer mem_utils.deinit_writer_allocating(&options);
     {
         // A turn's thread may adopt a catalog while this mode reply reads it
         // (`tests/tla/acp_eof/CatalogUpdate.tla` ReplyNeverReadsAdoption).
@@ -6472,7 +6483,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
     }
 
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     try out.writer.writeAll("{\"configOptions\":");
     try out.writer.writeAll(options.writer.buffered());
     try out.writer.writeAll("}");
@@ -6896,7 +6907,7 @@ fn handleSetMode(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !
 
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid params" });
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
 
     if (!try requireParsedActiveSessionTarget(state, alloc, msg.id, parsed.value)) return;
 
@@ -6960,7 +6971,7 @@ fn modelSwitchDecision(
 fn announceModelSwitch(state: *ServerState, alloc: Allocator, session: *ActiveSessionState, old_model: []const u8, new_model: []const u8) void {
     if (comptime host_target.is_wasm) return;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
+    defer mem_utils.deinit_arena(arena_state);
     const notices = runtime_user_hooks.postModelSwitch(connectionLifecycle(state, session, alloc), arena_state.allocator(), old_model, new_model);
     prompt_handler.sendSettingsHookNotices(state, alloc, session.session_id, notices);
 }
@@ -7054,7 +7065,7 @@ fn speedChangeAllowed(
     if (enabled == current) return true;
     if (enabled and !try speedSupported(state, alloc, msg, session, setting)) return false;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
+    defer mem_utils.deinit_arena(arena_state);
     const decision = settingChangeDecision(state, arena_state.allocator(), alloc, session, speedHookFields(setting, enabled));
     prompt_handler.sendSettingsHookNotices(state, alloc, session.session_id, decision.notices);
     if (decision.refusal) |notice| {
@@ -7108,7 +7119,7 @@ fn effortChangeAllowed(
     };
     if (std.mem.eql(u8, effort.label(), current.label())) return true;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
+    defer mem_utils.deinit_arena(arena_state);
     const decision = settingChangeDecision(
         state,
         arena_state.allocator(),
@@ -7147,7 +7158,7 @@ fn selectSessionMode(
     };
     if (spec.permission_mode != current) {
         var arena_state = std.heap.ArenaAllocator.init(alloc);
-        defer arena_state.deinit();
+        defer mem_utils.deinit_arena(arena_state);
         const decision = permissionModeDecision(state, arena_state.allocator(), alloc, session, current, spec.permission_mode);
         prompt_handler.sendSettingsHookNotices(state, alloc, session.session_id, decision.notices);
         if (decision.refusal) |notice| {
@@ -7184,7 +7195,7 @@ fn saveSessionPermissionMode(state: *ServerState, alloc: Allocator, mode: types.
         defer attempt.deinit(alloc);
         switch (attempt) {
             .outcome => |outcome| debug_trace.logf("acp", "permission_mode_saved mode={s} outcome={s}", .{ label, @tagName(outcome) }),
-            .failure => |failure| debug_trace.logf("acp", "permission_mode_save_failed mode={s} err={s}", .{ label, @errorName(failure.err) }),
+            .failure => |failure| debug_trace.logf("acp", "permission_mode_save_failed mode={s} err={t}", .{ label, failure.err }),
         }
     }
 }
@@ -7204,9 +7215,9 @@ pub fn loadStartingMode(state: *ServerState, alloc: Allocator) StartingMode {
             if (startup_state.loadSavedPermissionMode(alloc, state.cfg.home_override, state.workspace_root)) |saved| {
                 state.permission_mode = saved;
             } else |err| {
-                debug_trace.logf("acp", "permission_mode_reload_failed kept={s} err={s}", .{
+                debug_trace.logf("acp", "permission_mode_reload_failed kept={s} err={t}", .{
                     permissions.permissionModeLabel(state.permission_mode),
-                    @errorName(err),
+                    err,
                 });
             }
         }

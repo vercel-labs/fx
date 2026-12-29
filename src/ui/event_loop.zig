@@ -53,8 +53,8 @@ const input_read_buffer_bytes = 4096;
 fn attemptFinalFrameCommit(callbacks: EventLoopCallbacks, reason: []const u8) void {
     callbacks.commit_frame(callbacks.ctx) catch |err| debug_trace.logf(
         "event_loop",
-        "final_frame_commit_failed reason={s} err={s}",
-        .{ reason, @errorName(err) },
+        "final_frame_commit_failed reason={s} err={t}",
+        .{ reason, err },
     );
 }
 

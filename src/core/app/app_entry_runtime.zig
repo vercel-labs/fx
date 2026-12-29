@@ -411,7 +411,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
             .off => {},
             .ready => |handoff| control_handoff = handoff,
             .failed => |err| {
-                debug_trace.logf("upgrade", "event=relaunch_skipped reason=control_handoff_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("upgrade", "event=relaunch_skipped reason=control_handoff_failed err={t}", .{err});
                 writeStderr(deps, "fx: update installed, but fx could not hand its control dir to the new version, so it quit instead of restarting.\n");
                 relaunch_request = null;
             },
@@ -430,7 +430,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
                 error.InstancePermissionModeConflict => "fx: update installed, but the session's permission modes, profile, or workspace folders changed from the restart flags, so fx quit instead of restarting.\n",
                 error.OutOfMemory => "fx: update installed, but fx could not copy its launch flags to the new version, so it quit instead of restarting.\n",
             };
-            debug_trace.logf("upgrade", "event=relaunch_skipped reason=restart_args_failed err={s}", .{@errorName(err)});
+            debug_trace.logf("upgrade", "event=relaunch_skipped reason=restart_args_failed err={t}", .{err});
             writeStderr(deps, msg);
             relaunch_request = null;
             break :blk &.{};
@@ -681,7 +681,7 @@ pub fn deadlineRestart(arena: Allocator, upgrade: ?Upgrade, session_id: ?[]const
     const restart = upgrade orelse return .none;
     if (save_failure != null or session_id == null) return .unavailable;
     const prepared = restart.prepareDeadline(arena, session_id.?) catch |err| {
-        debug_trace.logf("upgrade", "event=deadline_relaunch_unavailable err={s}", .{@errorName(err)});
+        debug_trace.logf("upgrade", "event=deadline_relaunch_unavailable err={t}", .{err});
         return .unavailable;
     };
     return .{ .ready = prepared };
@@ -982,7 +982,7 @@ fn replaceWithIo(_: ?*anyopaque, zio: std.Io, options: std.process.ReplaceOption
 
 fn replaceAtDeadline(restart: *const app_lifecycle.DeadlineRestart) void {
     const err = replaceProcessDefault(.{ .prepared = restart }, restart.keep_fd);
-    debug_trace.logf("upgrade", "event=deadline_relaunch_failed err={s}", .{@errorName(err)});
+    debug_trace.logf("upgrade", "event=deadline_relaunch_failed err={t}", .{err});
 }
 
 fn replaceProcessDefault(replacement: Replacement, keep_fd: ?i32) std.process.ReplaceError {
@@ -993,7 +993,7 @@ fn replaceProcessDefault(replacement: Replacement, keep_fd: ?i32) std.process.Re
         .prepared => |launch| {
             // The main thread may be blocked in I/O. Use only the prebuilt vectors here.
             const rc = std.c.execve(launch.argv[0].?, launch.argv.ptr, launch.envp.ptr);
-            debug_trace.logf("upgrade", "event=deadline_exec_failed errno={s}", .{@tagName(std.posix.errno(rc))});
+            debug_trace.logf("upgrade", "event=deadline_exec_failed errno={s}", .{std.enums.tagName(std.posix.E, std.posix.errno(rc)) orelse "UNKNOWN"});
             return error.SystemResources;
         },
     }
@@ -1076,7 +1076,7 @@ fn writeFolderRelaunchSkipped(alloc: Allocator, deps: RunDeps, relaunch: *const 
 }
 
 fn writeFolderRelaunchFailure(deps: RunDeps, err: anyerror, relaunch: *const app_session_runtime.FolderRelaunch) void {
-    debug_trace.logf("session", "event=folder_relaunch_failed err={s}", .{@errorName(err)});
+    debug_trace.logf("session", "event=folder_relaunch_failed err={t}", .{err});
     var buffer: [std.Io.Dir.max_path_bytes + 512]u8 = undefined;
     var words: [128]u8 = undefined;
     const message = std.mem.print(
@@ -1097,7 +1097,7 @@ fn writeUpgradeRelaunchFailure(
     err: anyerror,
     session_id: []const u8,
 ) void {
-    debug_trace.logf("core", "upgrade relaunch failed err={s}", .{@errorName(err)});
+    debug_trace.logf("core", "upgrade relaunch failed err={t}", .{err});
     var buffer: [768]u8 = undefined;
     var words: [128]u8 = undefined;
     const message = std.mem.print(
@@ -1148,11 +1148,11 @@ fn upgradeRelaunchEnviron(comptime App: type, app: *const App, alloc: Allocator)
 
 /// The next fx then writes its first status report again, as a new start does.
 fn traceRelaunchStatusDropped(err: anyerror) void {
-    debug_trace.logf("upgrade", "event=relaunch_status_dropped err={s}", .{@errorName(err)});
+    debug_trace.logf("upgrade", "event=relaunch_status_dropped err={t}", .{err});
 }
 
 fn traceResumeTokenDropped(err: anyerror) void {
-    debug_trace.logf("core", "upgrade relaunch keeps no program resume token err={s}", .{@errorName(err)});
+    debug_trace.logf("core", "upgrade relaunch keeps no program resume token err={t}", .{err});
 }
 
 fn cliSurfaceConfig(cfg: Config) cli_surface.Config {
@@ -1265,7 +1265,7 @@ fn recordingStartMessage(err: anyerror) []const u8 {
 
 /// The raw error name goes only to the trace.
 fn reportUnexpectedInteractiveError(deps: RunDeps, err: anyerror) void {
-    debug_trace.logf("core", "interactive error err={s}", .{@errorName(err)});
+    debug_trace.logf("core", "interactive error err={t}", .{err});
     var buffer: [1024]u8 = undefined;
     const message = deps.format_unexpected_error(&buffer, err) catch return;
     deps.write_stderr(deps.stderr_ctx, message) catch {};

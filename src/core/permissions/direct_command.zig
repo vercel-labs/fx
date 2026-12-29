@@ -451,8 +451,8 @@ fn runDirectReadOnly(
         if (shared.cause == .timed_out) {
             output.flushCallbacks() catch |err| debug_trace.logf(
                 "core",
-                "direct command timeout callback flush failed err={s}",
-                .{@errorName(err)},
+                "direct command timeout callback flush failed err={t}",
+                .{err},
             );
         }
         debug_trace.logf(
@@ -886,7 +886,7 @@ fn signalGroup(group_id: ?std.posix.pid_t, force: bool) void {
     const pid = group_id orelse return;
     std.posix.kill(-pid, if (force) std.posix.SIG.KILL else std.posix.SIG.TERM) catch |err| switch (err) {
         error.ProcessNotFound => {},
-        else => debug_trace.logf("core", "direct command signal failed err={s}", .{@errorName(err)}),
+        else => debug_trace.logf("core", "direct command signal failed err={t}", .{err}),
     };
 }
 
@@ -917,7 +917,7 @@ fn waitChildren(children: []std.process.Child, slots: []const process_group.Slot
     for (children, slots) |*child, slot| {
         process_group.release(slot);
         _ = child.wait(io_mod.getIo()) catch |err| {
-            debug_trace.logf("core", "direct command cleanup wait failed err={s}", .{@errorName(err)});
+            debug_trace.logf("core", "direct command cleanup wait failed err={t}", .{err});
         };
     }
 }

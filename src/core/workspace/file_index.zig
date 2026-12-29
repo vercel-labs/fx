@@ -428,7 +428,7 @@ pub const FileIndex = struct {
         const generation_id = self.generation + 1;
         const loading = Generation.create(alloc, generation_id) catch |err| {
             if (self.active_generation == null) self.initial_failed = true;
-            debug_trace.logf("core", "file index generation allocation failed generation={d} err={s}", .{ generation_id, @errorName(err) });
+            debug_trace.logf("core", "file index generation allocation failed generation={d} err={t}", .{ generation_id, err });
             return false;
         };
         loading.scope_epoch = self.scope_epoch;
@@ -445,7 +445,7 @@ pub const FileIndex = struct {
             self.loading_generation = null;
             loading.destroy(alloc);
             if (self.active_generation == null) self.initial_failed = true;
-            debug_trace.logf("core", "file index generation spawn failed generation={d} err={s}", .{ generation_id, @errorName(err) });
+            debug_trace.logf("core", "file index generation spawn failed generation={d} err={t}", .{ generation_id, err });
             return false;
         };
         debug_trace.logf("core", "file index generation started generation={d} caller_thread={d} from_cache={}", .{ generation_id, std.Thread.getCurrentId(), allow_cache });
@@ -512,7 +512,7 @@ pub const FileIndex = struct {
     /// immutable roots and receives one owned, coalesced replacement snapshot.
     pub fn refreshScopeEpoch(self: *FileIndex, alloc: Allocator, scope: workspace_access.AccessScope, epoch: u64) void {
         const roots = activeRootsAlloc(alloc, scope) catch |err| {
-            debug_trace.logf("core", "file index scope snapshot failed generation={d} err={s}", .{ self.generation, @errorName(err) });
+            debug_trace.logf("core", "file index scope snapshot failed generation={d} err={t}", .{ self.generation, err });
             return;
         };
         self.refreshOwnedRoots(alloc, roots, epoch);
@@ -828,7 +828,7 @@ fn loadGeneration(
     if (snapshot_path) |path| {
         if (refreshed.scans.len > 0 and refreshed.trees.len == roots.len) {
             indexer.saveSnapshot(arena, path, refreshed.trees) catch |err| {
-                debug_trace.logf("core", "file index cache not saved generation={d} err={s}", .{ generation.id, @errorName(err) });
+                debug_trace.logf("core", "file index cache not saved generation={d} err={t}", .{ generation.id, err });
             };
         }
     }
@@ -925,7 +925,7 @@ fn refreshTrees(
         }
         const result = indexer.scan(alloc, root, .{ .candidate_cap = max_indexed_files }, stop_requested) catch |err| switch (err) {
             error.RootUnavailable => {
-                debug_trace.logf("core", "file index root discovery omitted root={d} err={s}", .{ root_index, @errorName(err) });
+                debug_trace.logf("core", "file index root discovery omitted root={d} err={t}", .{ root_index, err });
                 continue;
             },
             else => |e| return e,
@@ -1022,7 +1022,7 @@ fn isPlainRelativePath(path: []const u8) bool {
 fn publishLoaderOutcomeAfterCleanup(generation: *Generation, outcome: LoaderOutcome) void {
     switch (outcome) {
         .ready => debug_trace.logf("core", "file index generation ready generation={d} count={d} worker_cleanup=complete", .{ generation.id, generation.count() }),
-        .failed => |failure| debug_trace.logf("core", "file index generation failed generation={d} stage={s} err={s} worker_cleanup=complete", .{ generation.id, @tagName(failure.stage), @errorName(failure.err) }),
+        .failed => |failure| debug_trace.logf("core", "file index generation failed generation={d} stage={s} err={t} worker_cleanup=complete", .{ generation.id, @tagName(failure.stage), failure.err }),
         .canceled => debug_trace.logf("core", "file index generation canceled generation={d} worker_cleanup=complete", .{generation.id}),
     }
     generation.finish(outcome.terminalState());

@@ -287,8 +287,8 @@ fn Runtime(comptime App: type) type {
             app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .notification = notification }) catch |err| {
                 debug_trace.logf(
                     "notifications",
-                    "interactive notification enqueue failed kind={s} err={s}",
-                    .{ @tagName(notification.kind), @errorName(err) },
+                    "interactive notification enqueue failed kind={s} err={t}",
+                    .{ @tagName(notification.kind), err },
                 );
             };
         }

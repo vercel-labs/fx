@@ -42,7 +42,7 @@ pub fn programPath() ?[]const u8 {
         if (pathForPeerReexec(fixed.allocator())) |path| {
             program_path.path = path;
         } else |err| {
-            debug_trace.logf("self_exe", "no path for programs reason={s}", .{@errorName(err)});
+            debug_trace.logf("self_exe", "no path for programs reason={t}", .{err});
         }
     }
     return program_path.path;
@@ -71,8 +71,8 @@ fn productionPathForPeerReexec(alloc: Allocator) ![]u8 {
         } else |err| {
             debug_trace.logf(
                 "self_exe",
-                "peer re-exec falling back to /proc/{d}/exe reason={s}",
-                .{ pid, @errorName(err) },
+                "peer re-exec falling back to /proc/{d}/exe reason={t}",
+                .{ pid, err },
             );
         }
         return alloc.print("/proc/{d}/exe", .{pid});
