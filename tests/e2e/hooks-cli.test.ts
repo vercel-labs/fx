@@ -7,6 +7,7 @@ import { HOOK_TIMEOUT, HookWorld } from "./hook-harness";
 import { fakeGatewayFinalText } from "./tmux-helpers";
 import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import { FX_BIN, fxChildEnv, plainEnv, runFx } from "../evals/eval-helpers";
+import { spawnFx } from "./fx-spawn";
 import { childExited, makeFifo, pidWritten, untilChange, untilWritersGone } from "./fixtures/wait-helpers";
 import { processGroupAlive } from "./process-alive";
 
@@ -832,9 +833,9 @@ describe("[dev-experiment:hooks] fx hook commands", () => {
     const temps = () => readdirSync(join(world.home, ".fx")).filter((name) => name.startsWith("hooks.json.tmp"));
     let known = idsNow();
     for (let round = 0; round < 20; round++) {
-      const child = nodeSpawn(FX_BIN, ["hook", "add", `add-${round}`, "PreToolUse", "--tool", "shell", "--", "/usr/bin/true"], {
+      const child = spawnFx(["hook", "add", `add-${round}`, "PreToolUse", "--tool", "shell", "--", "/usr/bin/true"], {
         cwd: world.workspace,
-        env: plainEnv(fxChildEnv({ HOME: world.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0", NO_COLOR: "1" })),
+        env: { HOME: world.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0", NO_COLOR: "1" },
         stdio: ["ignore", "ignore", "ignore"],
       });
       const exited = childExited(child);

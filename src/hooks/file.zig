@@ -110,12 +110,12 @@ fn arrayItems(value: Value) ?[]Value {
 
 pub fn validId(id: []const u8) bool {
     if (id.len == 0) return false;
-    for (id) |c| if (std.mem.indexOfScalar(u8, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-", c) == null) return false;
+    for (id) |c| if (std.mem.findScalar(u8, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-", c) == null) return false;
     return true;
 }
 
 fn hasNul(text: []const u8) bool {
-    return std.mem.indexOfScalar(u8, text, 0) != null;
+    return std.mem.findScalar(u8, text, 0) != null;
 }
 
 fn hookFailure(place: Problem.Place, wrong: Problem.Wrong) HookResult {
@@ -430,7 +430,7 @@ const OldIdState = struct {
     arena: Allocator,
     fn generate(self: *OldIdState) Allocator.Error![]const u8 {
         while (true) {
-            const candidate = try std.fmt.allocPrint(self.arena, "hook-{d}", .{self.next_new});
+            const candidate = try self.arena.print("hook-{d}", .{self.next_new});
             self.next_new += 1;
             if (self.reserved.contains(candidate) or self.claimed.contains(candidate)) continue;
             try self.claimed.put(candidate, {});
@@ -541,7 +541,7 @@ fn convertOldHandler(
         } else {
             const text = timeout_value.number_string;
             const timeout = oldTimeout(text) orelse return hookFailure(place, .{ .bad_timeout = text });
-            try new_obj.put(arena, "timeout", .{ .number_string = try std.fmt.allocPrint(arena, "{d}", .{timeout}) });
+            try new_obj.put(arena, "timeout", .{ .number_string = try arena.print("{d}", .{timeout}) });
         }
     }
     var decided: ?types.IfBroken = null;
@@ -1096,8 +1096,7 @@ test "C18: a tool name another agent uses is a problem that names the fx tool" {
         .{ .tool = "AskUserQuestion", .right = "ask_user_question" },
     };
     for (cases) |case| {
-        const text = try std.fmt.allocPrint(
-            arena,
+        const text = try arena.print(
             "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"guard\",\"tool\":\"{s}\",\"command\":\"/usr/bin/true\"}}]}}}}",
             .{case.tool},
         );
@@ -1109,8 +1108,7 @@ test "C18: a tool name another agent uses is a problem that names the fx tool" {
         try std.testing.expectEqual(@as(usize, 0), loaded.hooks.len);
         try std.testing.expectEqual(@as(usize, 1), loaded.problems.len);
         const message = try written(arena, messages.writeProblem, .{ "~/.fx/hooks.json", loaded.problems[0] });
-        const expected = try std.fmt.allocPrint(
-            arena,
+        const expected = try arena.print(
             "~/.fx/hooks.json: hook \"guard\" has the tool \"{s}\", but fx calls it \"{s}\". This hook does not run.",
             .{ case.tool, case.right },
         );
@@ -1190,8 +1188,8 @@ test "an old-format file converts to a valid new file with the same hooks" {
     try std.testing.expectEqual(@as(usize, 1), old.removed_events.len);
     try std.testing.expectEqualStrings("PreCompact", old.removed_events[0]);
     try std.testing.expectEqual(@as(usize, 0), old.skipped.len);
-    try std.testing.expect(std.mem.indexOf(u8, old.new_text, "PreCompact") == null);
-    try std.testing.expect(std.mem.indexOf(u8, old.new_text, "\"matcher\"") == null);
+    try std.testing.expect(std.mem.find(u8, old.new_text, "PreCompact") == null);
+    try std.testing.expect(std.mem.find(u8, old.new_text, "\"matcher\"") == null);
 
     const again = try parseFile(arena, old.new_text);
     const loaded = switch (again) {
@@ -1210,7 +1208,7 @@ test "an old-format file converts to a valid new file with the same hooks" {
 
     const messages = @import("messages.zig");
     const printed = try written(arena, messages.writeOldFormat, .{ "~/.fx/hooks.json", old.new_text, old.removed_events });
-    try std.testing.expect(std.mem.indexOf(u8, printed, "fx has no event \"PreCompact\", so its hook is not in the new file.") != null);
+    try std.testing.expect(std.mem.find(u8, printed, "fx has no event \"PreCompact\", so its hook is not in the new file.") != null);
 }
 
 test "the old format converts command lists, args, timeout, if_broken, and a missing id" {
@@ -1412,7 +1410,7 @@ test "L13: a correct file that fx writes reads back as the same hooks in the sam
             const hook_count = random.intRangeAtMost(usize, 1, 4);
             var i: usize = 0;
             while (i < hook_count) : (i += 1) {
-                const id = try std.fmt.allocPrint(arena, "id-{d}", .{id_counter});
+                const id = try arena.print("id-{d}", .{id_counter});
                 id_counter += 1;
                 try expected.append(arena, try randomHook(random, arena, tag, id));
             }
@@ -1504,7 +1502,7 @@ test "L14: a problem in one hook does not change the other hooks" {
         var expected: std.ArrayList(types.Hook) = .empty;
         var i: usize = 0;
         while (i < valid_count) : (i += 1) {
-            const id = try std.fmt.allocPrint(arena, "v{d}", .{i});
+            const id = try arena.print("v{d}", .{i});
             try expected.append(arena, try randomHook(random, arena, tag, id));
         }
         const bad_at = random.intRangeAtMost(usize, 0, valid_count);
@@ -1624,7 +1622,7 @@ test "L15: an old-format file converts to a correct file with the same event, to
                     try out.appendSlice(arena, "{\"type\":\"command\"");
                     const has_id = random.boolean();
                     if (has_id) {
-                        const id = try std.fmt.allocPrint(arena, "h{d}", .{id_counter});
+                        const id = try arena.print("h{d}", .{id_counter});
                         id_counter += 1;
                         try out.appendSlice(arena, ",\"id\":");
                         try appendJsonString(&out, arena, id);

@@ -313,7 +313,7 @@ fn copyCause(arena: Allocator, cause: answer.Cause) Allocator.Error!answer.Cause
 fn charLength(bytes: []const u8) usize {
     const length = std.unicode.utf8ByteSequenceLength(bytes[0]) catch return 1;
     if (length > bytes.len) return 1;
-    _ = std.unicode.utf8Decode(bytes[0..length]) catch return 1;
+    if (!std.unicode.utf8ValidateSlice(bytes[0..length])) return 1;
     return length;
 }
 

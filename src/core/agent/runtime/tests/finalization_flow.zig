@@ -3743,7 +3743,7 @@ fn hookTestLifecycle(
 fn hookTestStartScript(fixture: *UserStopFixture, alloc: std.mem.Allocator, marker: []const u8) ![]u8 {
     const log_path = try std.Io.Dir.path.join(alloc, &.{ fixture.workspace, "start.log" });
     defer alloc.free(log_path);
-    const script = try std.fmt.allocPrint(alloc, "#!/bin/sh\necho start >> '{s}'\nprintf '%s' '{{\"additional_context\":\"{s}\"}}'\n", .{ log_path, marker });
+    const script = try alloc.print("#!/bin/sh\necho start >> '{s}'\nprintf '%s' '{{\"additional_context\":\"{s}\"}}'\n", .{ log_path, marker });
     defer alloc.free(script);
     return hookTestScript(fixture, alloc, "start.sh", script);
 }
@@ -3766,7 +3766,7 @@ test "finalization_flow hook SessionStart context is sent once after a denied fi
         \\case "$input" in *DENY*) printf '%s' '{"decision":"deny","reason":"blocked"}' ;; esac
     );
     defer alloc.free(deny_path);
-    const hooks_json = try std.fmt.allocPrint(alloc, "{{\"hooks\":{{\"SessionStart\":[{{\"id\":\"start\",\"command\":\"/bin/sh\",\"args\":[\"{s}\"]}}],\"UserPromptSubmit\":[{{\"id\":\"deny\",\"command\":\"/bin/sh\",\"args\":[\"{s}\"]}}]}}}}", .{ start_path, deny_path });
+    const hooks_json = try alloc.print("{{\"hooks\":{{\"SessionStart\":[{{\"id\":\"start\",\"command\":\"/bin/sh\",\"args\":[\"{s}\"]}}],\"UserPromptSubmit\":[{{\"id\":\"deny\",\"command\":\"/bin/sh\",\"args\":[\"{s}\"]}}]}}}}", .{ start_path, deny_path });
     defer alloc.free(hooks_json);
     var hooks = try hookTestHooks(&user_fixture, alloc, hooks_json);
     defer hooks.deinit();
@@ -3814,7 +3814,7 @@ test "finalization_flow hook SessionStart context survives a cancel before the f
     defer user_fixture.deinit(alloc);
     const start_path = try hookTestStartScript(&user_fixture, alloc, "SESSION_CTX");
     defer alloc.free(start_path);
-    const hooks_json = try std.fmt.allocPrint(alloc, "{{\"hooks\":{{\"SessionStart\":[{{\"id\":\"start\",\"command\":\"/bin/sh\",\"args\":[\"{s}\"]}}]}}}}", .{start_path});
+    const hooks_json = try alloc.print("{{\"hooks\":{{\"SessionStart\":[{{\"id\":\"start\",\"command\":\"/bin/sh\",\"args\":[\"{s}\"]}}]}}}}", .{start_path});
     defer alloc.free(hooks_json);
     var hooks = try hookTestHooks(&user_fixture, alloc, hooks_json);
     defer hooks.deinit();
@@ -3849,7 +3849,7 @@ test "finalization_flow hook SessionStart context survives an HTTP 400 first req
     defer user_fixture.deinit(alloc);
     const start_path = try hookTestStartScript(&user_fixture, alloc, "SESSION_CTX");
     defer alloc.free(start_path);
-    const hooks_json = try std.fmt.allocPrint(alloc, "{{\"hooks\":{{\"SessionStart\":[{{\"id\":\"start\",\"command\":\"/bin/sh\",\"args\":[\"{s}\"]}}]}}}}", .{start_path});
+    const hooks_json = try alloc.print("{{\"hooks\":{{\"SessionStart\":[{{\"id\":\"start\",\"command\":\"/bin/sh\",\"args\":[\"{s}\"]}}]}}}}", .{start_path});
     defer alloc.free(hooks_json);
     var hooks = try hookTestHooks(&user_fixture, alloc, hooks_json);
     defer hooks.deinit();
@@ -3888,7 +3888,7 @@ test "finalization_flow hook SessionStart context survives a prompt given back t
     defer user_fixture.deinit(alloc);
     const start_path = try hookTestStartScript(&user_fixture, alloc, "SESSION_CTX");
     defer alloc.free(start_path);
-    const hooks_json = try std.fmt.allocPrint(alloc, "{{\"hooks\":{{\"SessionStart\":[{{\"id\":\"start\",\"command\":\"/bin/sh\",\"args\":[\"{s}\"]}}]}}}}", .{start_path});
+    const hooks_json = try alloc.print("{{\"hooks\":{{\"SessionStart\":[{{\"id\":\"start\",\"command\":\"/bin/sh\",\"args\":[\"{s}\"]}}]}}}}", .{start_path});
     defer alloc.free(hooks_json);
     var hooks = try hookTestHooks(&user_fixture, alloc, hooks_json);
     defer hooks.deinit();
@@ -3938,7 +3938,7 @@ test "finalization_flow hook SessionStart context survives a turn stopped by a b
         \\case "$input" in *DENY*) printf '%s' '{"decision":"deny","reason":"blocked"}' ;; esac
     );
     defer alloc.free(deny_path);
-    const hooks_json = try std.fmt.allocPrint(alloc, "{{\"hooks\":{{\"SessionStart\":[{{\"id\":\"start\",\"command\":\"/bin/sh\",\"args\":[\"{s}\"]}}],\"UserPromptSubmit\":[{{\"id\":\"deny\",\"command\":\"/bin/sh\",\"args\":[\"{s}\"]}}]}}}}", .{ start_path, deny_path });
+    const hooks_json = try alloc.print("{{\"hooks\":{{\"SessionStart\":[{{\"id\":\"start\",\"command\":\"/bin/sh\",\"args\":[\"{s}\"]}}],\"UserPromptSubmit\":[{{\"id\":\"deny\",\"command\":\"/bin/sh\",\"args\":[\"{s}\"]}}]}}}}", .{ start_path, deny_path });
     defer alloc.free(hooks_json);
     var hooks = try hookTestHooks(&user_fixture, alloc, hooks_json);
     defer hooks.deinit();
@@ -3986,7 +3986,7 @@ test "finalization_flow hook SessionStart context after a compaction summary rea
     defer user_fixture.deinit(alloc);
     const start_path = try hookTestStartScript(&user_fixture, alloc, "SESSION_CTX");
     defer alloc.free(start_path);
-    const hooks_json = try std.fmt.allocPrint(alloc, "{{\"hooks\":{{\"SessionStart\":[{{\"id\":\"start\",\"command\":\"/bin/sh\",\"args\":[\"{s}\"]}}]}}}}", .{start_path});
+    const hooks_json = try alloc.print("{{\"hooks\":{{\"SessionStart\":[{{\"id\":\"start\",\"command\":\"/bin/sh\",\"args\":[\"{s}\"]}}]}}}}", .{start_path});
     defer alloc.free(hooks_json);
     var hooks = try hookTestHooks(&user_fixture, alloc, hooks_json);
     defer hooks.deinit();

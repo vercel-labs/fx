@@ -673,8 +673,7 @@ fn readTestFile(alloc: Allocator, path: []const u8) ![]u8 {
 }
 
 fn hookFileText(alloc: Allocator, command: []const u8) ![]u8 {
-    return std.fmt.allocPrint(
-        alloc,
+    return alloc.print(
         "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"guard\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}",
         .{command},
     );
@@ -1045,7 +1044,7 @@ test "a trust file from an older fx without the hooks list makes every hook new"
     const alloc = std.testing.allocator;
     var fixture = try TestFixture.init(alloc);
     defer fixture.deinit(alloc);
-    const folders_text = try std.fmt.allocPrint(alloc, "{{\"version\":1,\"folders\":[\"{s}\"]}}", .{fixture.workspace});
+    const folders_text = try alloc.print("{{\"version\":1,\"folders\":[\"{s}\"]}}", .{fixture.workspace});
     defer alloc.free(folders_text);
     try writeTestFile(alloc, fixture.trust_file, folders_text);
     try fixture.writeHook(alloc, fixture.project_file, "cmd-1");
@@ -1164,7 +1163,7 @@ fn expectRecovered(alloc: Allocator, kind: DamageKind) !void {
     const stat = try std.Io.Dir.cwd().statFile(io_mod.getIo(), fixture.trust_file, .{});
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
 
-    const backup = try std.fmt.allocPrint(alloc, "{s}.damaged", .{fixture.trust_file});
+    const backup = try alloc.print("{s}.damaged", .{fixture.trust_file});
     defer alloc.free(backup);
     switch (kind) {
         .invalid => {
@@ -1309,7 +1308,7 @@ test "two writers at once keep both changes for 100 rounds" {
     for ([_]u8{ 'a', 'b' }) |prefix| {
         for (0..100) |round| {
             var buffer: [32]u8 = undefined;
-            const id = try std.fmt.bufPrint(&buffer, "{c}-{d}", .{ prefix, round });
+            const id = try std.mem.print(&buffer, "{c}-{d}", .{ prefix, round });
             try std.testing.expect(store.isDisabled(fixture.workspace, id));
         }
     }
@@ -1328,7 +1327,7 @@ const Writer = struct {
         while (!self.go.load(.acquire)) std.atomic.spinLoopHint();
         var buffer: [32]u8 = undefined;
         for (0..100) |round| {
-            const id = std.fmt.bufPrint(&buffer, "{c}-{d}", .{ self.prefix, round }) catch {
+            const id = std.mem.print(&buffer, "{c}-{d}", .{ self.prefix, round }) catch {
                 self.failed.store(true, .release);
                 return;
             };

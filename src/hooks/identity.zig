@@ -126,7 +126,7 @@ test "L18: two different hooks never have the same text for the hash" {
 }
 
 fn jsonText(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(arena, "\"{s}\"", .{text});
+    return arena.print("\"{s}\"", .{text});
 }
 
 fn randomSpace(random: std.Random) []const u8 {
@@ -179,7 +179,7 @@ fn buildHookFileText(
         try entries.append(arena, .{ .key = "\"args\"", .value = try out.toOwnedSlice(arena) });
     }
     if (!omit_timeout) {
-        try entries.append(arena, .{ .key = "\"timeout\"", .value = try std.fmt.allocPrint(arena, "{d}", .{hook.timeout}) });
+        try entries.append(arena, .{ .key = "\"timeout\"", .value = try arena.print("{d}", .{hook.timeout}) });
     }
     if (!omit_if_broken) {
         try entries.append(arena, .{ .key = "\"if_broken\"", .value = try jsonText(arena, @tagName(hook.if_broken)) });

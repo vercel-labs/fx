@@ -1112,8 +1112,7 @@ test "the hooks list saves, loads, replaces an entry, and keeps a duplicate pair
     try std.testing.expectEqualStrings(&hex(testHash(2)), &loaded.hookApprovalOf("/work/app/.fx/hooks.json", "lint").?);
     try std.testing.expectEqual(@as(?HashHex, null), loaded.hookApprovalOf("/work/app/.fx/hooks.json", "missing"));
 
-    const dupes = try std.fmt.allocPrint(
-        alloc,
+    const dupes = try alloc.print(
         "{{\"version\":1,\"hooks\":[{{\"path\":\"/a\",\"id\":\"x\",\"sha256\":\"{s}\"}},{{\"path\":\"/a\",\"id\":\"x\",\"sha256\":\"{s}\"}}]}}",
         .{ &hex(testHash(1)), &hex(testHash(2)) },
     );
@@ -1140,7 +1139,7 @@ test "the hooks list cap refuses one entry too many, and an old file without hoo
     defer full.deinit(alloc);
     for (0..max_entries) |index| {
         var buffer: [32]u8 = undefined;
-        const file_path = try std.fmt.bufPrint(&buffer, "/p/{d}", .{index});
+        const file_path = try std.mem.print(&buffer, "/p/{d}", .{index});
         try std.testing.expect(try full.approveHook(alloc, file_path, "guard", testHash(1)));
     }
     try std.testing.expectError(error.TrustListFull, full.approveHook(alloc, "/p/overflow", "guard", testHash(1)));

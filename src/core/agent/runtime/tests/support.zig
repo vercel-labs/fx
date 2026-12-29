@@ -3127,7 +3127,7 @@ pub const UserStopFixture = struct {
             if (byte == '"' or byte == '\\') try escaped_cmd.append(alloc, '\\');
             try escaped_cmd.append(alloc, byte);
         }
-        const hooks_json = try std.fmt.allocPrint(alloc, "{{\"hooks\":{{\"{s}\":[{{\"id\":\"test-hook\",\"command\":\"/bin/sh\",\"args\":[\"-c\",\"{s}\"]}}]}}}}", .{ event, escaped_cmd.items });
+        const hooks_json = try alloc.print("{{\"hooks\":{{\"{s}\":[{{\"id\":\"test-hook\",\"command\":\"/bin/sh\",\"args\":[\"-c\",\"{s}\"]}}]}}}}", .{ event, escaped_cmd.items });
         defer alloc.free(hooks_json);
         try io_mod.writeFileAtomic(alloc, file_path, hooks_json);
         try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), file_path, std.Io.File.Permissions.fromMode(0o600), .{});
@@ -3150,12 +3150,12 @@ pub const UserStopHook = struct {
         const log_path = try std.Io.Dir.path.join(alloc, &.{ fixture.workspace, "stop-hook.log" });
         defer alloc.free(log_path);
         const body = switch (mode) {
-            .allow => try std.fmt.allocPrint(alloc, "cat >> '{s}'; printf '\\n' >> '{s}'", .{ log_path, log_path }),
-            .continue_once => try std.fmt.allocPrint(alloc, "input=$(cat)\nprintf '%s\\n' \"$input\" >> '{s}'\ncase \"$input\" in\n  *'\"continuation_active\":true'*) printf '%s' '{{}}' ;;\n  *) printf '%s' '{{\"decision\":\"continue\",\"reason\":\"{s}\"}}' ;;\nesac\n", .{ log_path, reason }),
-            .always_continue => try std.fmt.allocPrint(alloc, "input=$(cat)\nprintf '%s\\n' \"$input\" >> '{s}'\nprintf '%s' '{{\"decision\":\"continue\",\"reason\":\"{s}\"}}'", .{ log_path, reason }),
+            .allow => try alloc.print("cat >> '{s}'; printf '\\n' >> '{s}'", .{ log_path, log_path }),
+            .continue_once => try alloc.print("input=$(cat)\nprintf '%s\\n' \"$input\" >> '{s}'\ncase \"$input\" in\n  *'\"continuation_active\":true'*) printf '%s' '{{}}' ;;\n  *) printf '%s' '{{\"decision\":\"continue\",\"reason\":\"{s}\"}}' ;;\nesac\n", .{ log_path, reason }),
+            .always_continue => try alloc.print("input=$(cat)\nprintf '%s\\n' \"$input\" >> '{s}'\nprintf '%s' '{{\"decision\":\"continue\",\"reason\":\"{s}\"}}'", .{ log_path, reason }),
         };
         defer alloc.free(body);
-        const text = try std.fmt.allocPrint(alloc, "#!/bin/sh\n{s}\n", .{body});
+        const text = try alloc.print("#!/bin/sh\n{s}\n", .{body});
         defer alloc.free(text);
         try io_mod.writeFileAtomic(alloc, script_path, text);
         try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), script_path, std.Io.File.Permissions.fromMode(0o755), .{});
@@ -3167,7 +3167,7 @@ pub const UserStopHook = struct {
             if (byte == '"' or byte == '\\') try escaped.append(alloc, '\\');
             try escaped.append(alloc, byte);
         }
-        const hooks_json = try std.fmt.allocPrint(alloc, "{{\"hooks\":{{\"Stop\":[{{\"id\":\"test-hook\",\"command\":\"/bin/sh\",\"args\":[\"{s}\"]}}]}}}}", .{escaped.items});
+        const hooks_json = try alloc.print("{{\"hooks\":{{\"Stop\":[{{\"id\":\"test-hook\",\"command\":\"/bin/sh\",\"args\":[\"{s}\"]}}]}}}}", .{escaped.items});
         defer alloc.free(hooks_json);
         try io_mod.writeFileAtomic(alloc, file_path, hooks_json);
         try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), file_path, std.Io.File.Permissions.fromMode(0o600), .{});

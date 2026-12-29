@@ -239,7 +239,7 @@ test "every broken cause has the exact text of behaviors.md" {
     const long_line: [250]u8 = @splat('x');
     const long_text = try written(alloc, hooks_lib.messages.writeCause, .{hooks_lib.Cause{ .exit_code = .{ .code = 2, .stderr_first_line = &long_line } }});
     defer alloc.free(long_text);
-    const long_expected = try std.fmt.allocPrint(alloc, "it exited with code 2: {s}...", .{long_line[0..200]});
+    const long_expected = try alloc.print("it exited with code 2: {s}...", .{long_line[0..200]});
     defer alloc.free(long_expected);
     try std.testing.expectEqualStrings(long_expected, long_text);
 }

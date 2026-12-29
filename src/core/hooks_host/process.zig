@@ -802,7 +802,7 @@ test "a hook starts in the folder it is given" {
     }, null);
     try std.testing.expect(result.exit == .code);
     try std.testing.expectEqual(@as(u8, 0), result.exit.code);
-    const expected = try std.fmt.allocPrint(arena, "{s}\n", .{dir});
+    const expected = try arena.print("{s}\n", .{dir});
     try std.testing.expectEqualStrings(expected, result.output.stdout);
 }
 
@@ -812,9 +812,9 @@ test "a hook gets the environment it is given" {
     const arena = arena_state.allocator();
     var env = try testEnv(std.testing.allocator);
     defer env.deinit();
-    try env.put("FX_TEST_VALUE", "from-map");
+    try env.put("HOOK_ENV_VALUE", "from-map");
 
-    const result = try runScript(arena, &env, "printf '%s' \"$FX_TEST_VALUE\"", "", 5);
+    const result = try runScript(arena, &env, "printf '%s' \"$HOOK_ENV_VALUE\"", "", 5);
     try std.testing.expect(result.exit == .code);
     try std.testing.expectEqual(@as(u8, 0), result.exit.code);
     try std.testing.expectEqualStrings("from-map", result.output.stdout);
@@ -965,7 +965,7 @@ test "a zero timeout starts no hook" {
     defer tmp.cleanup();
     const dir = try tempDirPath(arena, &tmp);
     const marker = try std.Io.Dir.path.join(arena, &.{ dir, "ran" });
-    const script = try std.fmt.allocPrint(arena, "touch '{s}'", .{marker});
+    const script = try arena.print("touch '{s}'", .{marker});
 
     const result = try runScript(arena, &env, script, "", 0);
     try std.testing.expect(result.exit == .timeout);
@@ -1164,8 +1164,7 @@ test "the hook exits and a child holding its output open does not delay the resu
     const dir = try tempDirPath(arena, &tmp);
     const hook_pid_path = try std.Io.Dir.path.join(arena, &.{ dir, "hook.pid" });
     const child_pid_path = try std.Io.Dir.path.join(arena, &.{ dir, "child.pid" });
-    const script = try std.fmt.allocPrint(
-        arena,
+    const script = try arena.print(
         "printf '%s' 'deny'; echo $$ > '{s}'; sleep 30 & echo $! > '{s}'; exit 0",
         .{ hook_pid_path, child_pid_path },
     );
@@ -1194,8 +1193,7 @@ test "a hook that ignores SIGTERM is stopped at its timeout with its child" {
     const dir = try tempDirPath(arena, &tmp);
     const hook_pid_path = try std.Io.Dir.path.join(arena, &.{ dir, "hook.pid" });
     const child_pid_path = try std.Io.Dir.path.join(arena, &.{ dir, "child.pid" });
-    const script = try std.fmt.allocPrint(
-        arena,
+    const script = try arena.print(
         "trap '' TERM\necho $$ > '{s}'\nsleep 30 &\necho $! > '{s}'\nwait\n",
         .{ hook_pid_path, child_pid_path },
     );
@@ -1223,7 +1221,7 @@ test "a hook is stopped when cancelled while it runs, well under a second" {
     const dir = try tempDirPath(arena, &tmp);
     var fifo = try TestFifo.create(arena, dir, "pid.fifo");
     defer fifo.deinit();
-    const script = try std.fmt.allocPrint(arena, "echo $$ > '{s}'; trap '' TERM; exec sleep 30", .{fifo.path});
+    const script = try arena.print("echo $$ > '{s}'; trap '' TERM; exec sleep 30", .{fifo.path});
     var flag = std.atomic.Value(bool).init(false);
     var watch: CancelWatch = .{ .flag = &flag, .fifo = &fifo };
     const canceller = try std.Thread.spawn(.{}, CancelWatch.run, .{&watch});
@@ -1252,7 +1250,7 @@ test "a cancel before the start spawns nothing" {
     defer tmp.cleanup();
     const dir = try tempDirPath(arena, &tmp);
     const marker = try std.Io.Dir.path.join(arena, &.{ dir, "ran" });
-    const script = try std.fmt.allocPrint(arena, "touch '{s}'", .{marker});
+    const script = try arena.print("touch '{s}'", .{marker});
     var flag = std.atomic.Value(bool).init(true);
 
     const result = try runScriptCancel(arena, &env, script, "", 5, &flag);
@@ -1299,7 +1297,7 @@ test "a stopped hook runs into its timeout" {
     defer tmp.cleanup();
     const dir = try tempDirPath(arena, &tmp);
     const pid_path = try std.Io.Dir.path.join(arena, &.{ dir, "pid" });
-    const script = try std.fmt.allocPrint(arena, "echo $$ > '{s}'; kill -STOP $$", .{pid_path});
+    const script = try arena.print("echo $$ > '{s}'; kill -STOP $$", .{pid_path});
 
     const started = nowMs();
     const result = try runScriptWithin(arena, &env, script, "", 1, .fromMilliseconds(50), null);
@@ -1351,7 +1349,7 @@ test "an exit at the same time as a cancel is either result" {
     const dir = try tempDirPath(arena, &tmp);
     var fifo = try TestFifo.create(arena, dir, "pid.fifo");
     defer fifo.deinit();
-    const script = try std.fmt.allocPrint(arena, "echo $$ > '{s}'; exit 0", .{fifo.path});
+    const script = try arena.print("echo $$ > '{s}'; exit 0", .{fifo.path});
 
     for (0..50) |_| {
         var flag = std.atomic.Value(bool).init(false);
@@ -1386,11 +1384,11 @@ const ConcurrentRun = struct {
         while (self.barrier.load(.seq_cst) < 8) std.Thread.yield() catch {};
         self.arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         const arena = self.arena.allocator();
-        const arg = std.fmt.allocPrint(arena, "out-{d}", .{self.index}) catch |err| {
+        const arg = arena.print("out-{d}", .{self.index}) catch |err| {
             self.failed = err;
             return;
         };
-        const input = std.fmt.allocPrint(arena, "in-{d}", .{self.index}) catch |err| {
+        const input = arena.print("in-{d}", .{self.index}) catch |err| {
             self.failed = err;
             return;
         };
@@ -1431,7 +1429,7 @@ test "eight hooks run at the same time" {
         try std.testing.expect(run.failed == null);
         try std.testing.expect(run.finished.exit == .code);
         try std.testing.expectEqual(@as(u8, 0), run.finished.exit.code);
-        const expected = try std.fmt.allocPrint(run.arena.allocator(), "out-{d}in-{d}", .{ index, index });
+        const expected = try run.arena.allocator().print("out-{d}in-{d}", .{ index, index });
         try std.testing.expectEqualStrings(expected, run.finished.output.stdout);
     }
 }

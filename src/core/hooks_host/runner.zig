@@ -1157,7 +1157,7 @@ const TestWorld = struct {
     fn script(self: *TestWorld, alloc: Allocator, name: []const u8, folder: []const u8, body: []const u8) ![]const u8 {
         _ = self;
         const path = try std.Io.Dir.path.join(alloc, &.{ folder, name });
-        const text = try std.fmt.allocPrint(alloc, "#!/bin/sh\n{s}\n", .{body});
+        const text = try alloc.print("#!/bin/sh\n{s}\n", .{body});
         try writeFile(path, text, 0o755);
         return path;
     }
@@ -1209,7 +1209,7 @@ fn approveAll(hooks: *Hooks, world: *TestWorld, alloc: Allocator) !void {
 
 fn capturedAgentLines(arena: Allocator, capture: *steps.Capture, agent: []const u8) ![]const []const u8 {
     const all = try capture.finish(arena);
-    const needle = try std.fmt.allocPrint(arena, "agent={s}", .{agent});
+    const needle = try arena.print("agent={s}", .{agent});
     var found: std.ArrayList([]const u8) = .empty;
     for (all) |line| {
         if (std.mem.find(u8, line, needle) != null) try found.append(arena, line);
@@ -1243,7 +1243,7 @@ test "S01 a hook denies a tool" {
     const arena = arena_state.allocator();
 
     const deny = try world.script(arena, "no-rm.sh", try ownDir(arena, &world), "printf '%s' '{\"decision\":\"deny\",\"reason\":\"no\"}'");
-    const hooks_text = try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"no-rm\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{deny});
+    const hooks_text = try arena.print("{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"no-rm\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{deny});
     try world.writeOwn(hooks_text);
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
@@ -1266,7 +1266,7 @@ test "S01 a hook denies a tool" {
         .tool_input = "{\"command\":\"rm -rf build\"}",
     }, "s1", world.workspace);
     const hash = try hashPrefix(arena, stdin);
-    const start_line = try std.fmt.allocPrint(arena, "event=start agent=s1 run=1 hook=no-rm input={s}", .{hash});
+    const start_line = try arena.print("event=start agent=s1 run=1 hook=no-rm input={s}", .{hash});
     const lines = try capturedAgentLines(arena, &capture, "s1");
     try expectLines(lines, &.{
         "event=load agent=s1 file=own state=ok loop=no",
@@ -1293,7 +1293,7 @@ test "a turn reads hook and trust files with the caller's policy and a deny hook
     const arena = arena_state.allocator();
 
     const deny = try world.script(arena, "no-rm.sh", try ownDir(arena, &world), "printf '%s' '{\"decision\":\"deny\",\"reason\":\"no\"}'");
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"no-rm\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{deny}));
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"no-rm\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{deny}));
     const scope = makeScope(&world, "policy");
     {
         var setup = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
@@ -1343,7 +1343,7 @@ test "S07 a new hook trusts new and does not start, answer, or result" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const script = try world.script(arena, "new.sh", try ownDir(arena, &world), "exit 0");
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"new-hook\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"new-hook\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     var capture = try steps.Capture.start(alloc);
@@ -1375,7 +1375,7 @@ test "S02 a hook has no opinion, runs, and fires PostToolUse" {
     const dir = try ownDir(arena, &world);
     const pre = try world.script(arena, "look.sh", dir, "exit 0");
     const post = try world.script(arena, "post.sh", dir, "exit 0");
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"look\",\"tool\":\"shell\",\"command\":\"{s}\"}}]," ++
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"look\",\"tool\":\"shell\",\"command\":\"{s}\"}}]," ++
         "\"PostToolUse\":[{{\"id\":\"post\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{ pre, post }));
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
@@ -1401,8 +1401,8 @@ test "S02 a hook has no opinion, runs, and fires PostToolUse" {
 
     const pre_hash = try hashPrefix(arena, try hooks_lib.encodeInput(arena, .pre_tool_use, pre_payload, "s2", world.workspace));
     const post_hash = try hashPrefix(arena, try hooks_lib.encodeInput(arena, .post_tool_use, post_payload, "s2", world.workspace));
-    const pre_start = try std.fmt.allocPrint(arena, "event=start agent=s2 run=1 hook=look input={s}", .{pre_hash});
-    const post_start = try std.fmt.allocPrint(arena, "event=start agent=s2 run=2 hook=post input={s}", .{post_hash});
+    const pre_start = try arena.print("event=start agent=s2 run=1 hook=look input={s}", .{pre_hash});
+    const post_start = try arena.print("event=start agent=s2 run=2 hook=post input={s}", .{post_hash});
     const lines = try capturedAgentLines(arena, &capture, "s2");
     try expectLines(lines, &.{
         "event=load agent=s2 file=own state=ok loop=no",
@@ -1438,7 +1438,7 @@ test "S03 and S04 a hook allows, then the permission is by the hook or denied by
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const allow = try world.script(arena, "ok.sh", try ownDir(arena, &world), "printf '%s' '{\"decision\":\"allow\"}'");
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"ok\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{allow}));
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"ok\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{allow}));
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     var capture = try steps.Capture.start(alloc);
@@ -1458,8 +1458,8 @@ test "S03 and S04 a hook allows, then the permission is by the hook or denied by
     hooks.step(scope, .{ .permission = .{ .call = "call_1", .result = .denied, .by = .rule } });
 
     const hash = try hashPrefix(arena, try hooks_lib.encodeInput(arena, .pre_tool_use, payload, "s3", world.workspace));
-    const start1 = try std.fmt.allocPrint(arena, "event=start agent=s3 run=1 hook=ok input={s}", .{hash});
-    const start2 = try std.fmt.allocPrint(arena, "event=start agent=s3 run=2 hook=ok input={s}", .{hash});
+    const start1 = try arena.print("event=start agent=s3 run=1 hook=ok input={s}", .{hash});
+    const start2 = try arena.print("event=start agent=s3 run=2 hook=ok input={s}", .{hash});
     const lines = try capturedAgentLines(arena, &capture, "s3");
     try expectLines(lines, &.{
         "event=load agent=s3 file=own state=ok loop=no",
@@ -1495,7 +1495,7 @@ test "S05 a broken hook blocks by default and continues when if_broken says cont
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const broken = try world.script(arena, "broken.sh", try ownDir(arena, &world), "exit 2");
-    const block_text = try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"guard\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{broken});
+    const block_text = try arena.print("{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"guard\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{broken});
     try world.writeOwn(block_text);
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
@@ -1512,7 +1512,7 @@ test "S05 a broken hook blocks by default and continues when if_broken says cont
     try std.testing.expect(std.mem.find(u8, blocked.messages[0], "Hook guard broke, so fx blocked shell: it exited with code 2.") != null);
     try std.testing.expect(!blocked.allow);
 
-    const continue_text = try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"guard\",\"tool\":\"shell\",\"command\":\"{s}\",\"if_broken\":\"continue\"}}]}}}}", .{broken});
+    const continue_text = try arena.print("{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"guard\",\"tool\":\"shell\",\"command\":\"{s}\",\"if_broken\":\"continue\"}}]}}}}", .{broken});
     try world.writeOwn(continue_text);
     _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
@@ -1522,8 +1522,8 @@ test "S05 a broken hook blocks by default and continues when if_broken says cont
     try std.testing.expect(std.mem.find(u8, continued.messages[0], "Hook guard could not run and fx continued without it: it exited with code 2") != null);
 
     const hash = try hashPrefix(arena, try hooks_lib.encodeInput(arena, .pre_tool_use, payload, "s5", world.workspace));
-    const start1 = try std.fmt.allocPrint(arena, "event=start agent=s5 run=1 hook=guard input={s}", .{hash});
-    const start2 = try std.fmt.allocPrint(arena, "event=start agent=s5 run=2 hook=guard input={s}", .{hash});
+    const start1 = try arena.print("event=start agent=s5 run=1 hook=guard input={s}", .{hash});
+    const start2 = try arena.print("event=start agent=s5 run=2 hook=guard input={s}", .{hash});
     const lines = try capturedAgentLines(arena, &capture, "s5");
     const expected_continuation = [_][]const u8{
         "event=load agent=s5 file=own state=ok loop=no",
@@ -1560,7 +1560,7 @@ test "S06 a changed hook answers changed without a start" {
     const dir = try ownDir(arena, &world);
     const first = try world.script(arena, "guard.sh", dir, "exit 0");
     const second = try world.script(arena, "guard2.sh", dir, "exit 0");
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"guard\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{first}));
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"guard\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{first}));
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     var capture = try steps.Capture.start(alloc);
@@ -1568,7 +1568,7 @@ test "S06 a changed hook answers changed without a start" {
     const scope = makeScope(&world, "s6");
     _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"guard\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{second}));
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"guard\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{second}));
 
     const outcome = try hooks.run(arena, .pre_tool_use, prePayload("shell", "{}"), scope, .none);
     try std.testing.expect(outcome.deny != null);
@@ -1596,7 +1596,7 @@ test "S09 two hooks, one denies: both start before the result, which follows bot
     const dir = try ownDir(arena, &world);
     const deny = try world.script(arena, "deny.sh", dir, "printf '%s' '{\"decision\":\"deny\",\"reason\":\"no\"}'");
     const allow = try world.script(arena, "allow.sh", dir, "printf '%s' '{\"decision\":\"allow\"}'");
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"deny\",\"tool\":\"shell\",\"command\":\"{s}\"}}," ++
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"deny\",\"tool\":\"shell\",\"command\":\"{s}\"}}," ++
         "{{\"id\":\"allow\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{ deny, allow }));
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
@@ -1624,7 +1624,7 @@ test "S09 two hooks, one denies: both start before the result, which follows bot
         var exit_at: ?usize = null;
         var answer_at: ?usize = null;
         for (lines[4..12], 4..) |line, index| {
-            const hook_marker = try std.fmt.allocPrint(arena, "hook={s} ", .{id});
+            const hook_marker = try arena.print("hook={s} ", .{id});
             if (std.mem.find(u8, line, hook_marker) == null) continue;
             if (std.mem.find(u8, line, "event=trust ") != null) trust_at = index;
             if (std.mem.find(u8, line, "event=start ") != null) start_at = index;
@@ -1646,7 +1646,7 @@ test "S10 PostToolUse context adds after tool_end and before the next model requ
     const arena = arena_state.allocator();
     const dir = try ownDir(arena, &world);
     const ctx = try world.script(arena, "ctx.sh", dir, "printf '%s' '{\"additional_context\":\"note\"}'");
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PostToolUse\":[{{\"id\":\"ctx\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{ctx}));
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"PostToolUse\":[{{\"id\":\"ctx\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{ctx}));
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     var capture = try steps.Capture.start(alloc);
@@ -1665,7 +1665,7 @@ test "S10 PostToolUse context adds after tool_end and before the next model requ
     try std.testing.expectEqualStrings("note", outcome.context.?);
     hooks.step(scope, .{ .model_request = 1 });
     const hash = try hashPrefix(arena, try hooks_lib.encodeInput(arena, .post_tool_use, payload, "s10", world.workspace));
-    const start_line = try std.fmt.allocPrint(arena, "event=start agent=s10 run=1 hook=ctx input={s}", .{hash});
+    const start_line = try arena.print("event=start agent=s10 run=1 hook=ctx input={s}", .{hash});
     const lines = try capturedAgentLines(arena, &capture, "s10");
     try expectLines(lines, &.{
         "event=load agent=s10 file=own state=ok loop=no",
@@ -1693,7 +1693,7 @@ test "S11 a new session with a prompt: loads, SessionStart add, UserPromptSubmit
     const dir = try ownDir(arena, &world);
     const start_ctx = try world.script(arena, "start.sh", dir, "printf '%s' '{\"additional_context\":\"START-CONTEXT-S11\"}'");
     const prompt = try world.script(arena, "prompt.sh", dir, "exit 0");
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"SessionStart\":[{{\"id\":\"start-ctx\",\"command\":\"{s}\"}}]," ++
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"SessionStart\":[{{\"id\":\"start-ctx\",\"command\":\"{s}\"}}]," ++
         "\"UserPromptSubmit\":[{{\"id\":\"prompt\",\"command\":\"{s}\"}}]}}}}", .{ start_ctx, prompt }));
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
@@ -1711,8 +1711,8 @@ test "S11 a new session with a prompt: loads, SessionStart add, UserPromptSubmit
 
     const start_hash = try hashPrefix(arena, try hooks_lib.encodeInput(arena, .session_start, {}, "s11", world.workspace));
     const prompt_hash = try hashPrefix(arena, try hooks_lib.encodeInput(arena, .user_prompt_submit, prompt_payload, "s11", world.workspace));
-    const start_start = try std.fmt.allocPrint(arena, "event=start agent=s11 run=1 hook=start-ctx input={s}", .{start_hash});
-    const prompt_start = try std.fmt.allocPrint(arena, "event=start agent=s11 run=2 hook=prompt input={s}", .{prompt_hash});
+    const start_start = try arena.print("event=start agent=s11 run=1 hook=start-ctx input={s}", .{start_hash});
+    const prompt_start = try arena.print("event=start agent=s11 run=2 hook=prompt input={s}", .{prompt_hash});
     const lines = try capturedAgentLines(arena, &capture, "s11");
     try expectLines(lines, &.{
         "event=load agent=s11 file=own state=ok loop=no",
@@ -1745,7 +1745,7 @@ test "S12 a prompt is denied: result deny and act block, with no model request" 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const deny = try world.script(arena, "no-prompt.sh", try ownDir(arena, &world), "printf '%s' '{\"decision\":\"deny\",\"reason\":\"not now\"}'");
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"UserPromptSubmit\":[{{\"id\":\"no-prompt\",\"command\":\"{s}\"}}]}}}}", .{deny}));
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"UserPromptSubmit\":[{{\"id\":\"no-prompt\",\"command\":\"{s}\"}}]}}}}", .{deny}));
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     var capture = try steps.Capture.start(alloc);
@@ -1757,7 +1757,7 @@ test "S12 a prompt is denied: result deny and act block, with no model request" 
     const outcome = try hooks.run(arena, .user_prompt_submit, payload, scope, .none);
     try std.testing.expect(outcome.deny != null);
     const hash = try hashPrefix(arena, try hooks_lib.encodeInput(arena, .user_prompt_submit, payload, "s12", world.workspace));
-    const start_line = try std.fmt.allocPrint(arena, "event=start agent=s12 run=1 hook=no-prompt input={s}", .{hash});
+    const start_line = try arena.print("event=start agent=s12 run=1 hook=no-prompt input={s}", .{hash});
     const lines = try capturedAgentLines(arena, &capture, "s12");
     try expectLines(lines, &.{
         "event=load agent=s12 file=own state=ok loop=no",
@@ -1781,7 +1781,7 @@ test "S13 Stop continues, and the fourth Stop starts no hook" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const cont = try world.script(arena, "stop.sh", try ownDir(arena, &world), "printf '%s' '{\"decision\":\"continue\",\"reason\":\"more\"}'");
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"Stop\":[{{\"id\":\"loop\",\"command\":\"{s}\"}}]}}}}", .{cont}));
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"Stop\":[{{\"id\":\"loop\",\"command\":\"{s}\"}}]}}}}", .{cont}));
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     var capture = try steps.Capture.start(alloc);
@@ -1798,7 +1798,7 @@ test "S13 Stop continues, and the fourth Stop starts no hook" {
     try std.testing.expect(fourth.continue_reason == null);
     hooks.step(scope, .{ .turn_end = {} });
     const hash = try hashPrefix(arena, try hooks_lib.encodeInput(arena, .stop, first_payload, "s13", world.workspace));
-    const start_line = try std.fmt.allocPrint(arena, "event=start agent=s13 run=1 hook=loop input={s}", .{hash});
+    const start_line = try arena.print("event=start agent=s13 run=1 hook=loop input={s}", .{hash});
     const lines = try capturedAgentLines(arena, &capture, "s13");
     try expectLines(lines, &.{
         "event=load agent=s13 file=own state=ok loop=no",
@@ -1826,7 +1826,7 @@ test "S14 Notification fire and match come before notify returns and question ca
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const ding = try world.script(arena, "ding.sh", try ownDir(arena, &world), "sleep 0.1; exit 0");
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"Notification\":[{{\"id\":\"ding\",\"command\":\"{s}\"}}]}}}}", .{ding}));
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"Notification\":[{{\"id\":\"ding\",\"command\":\"{s}\"}}]}}}}", .{ding}));
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     var capture = try steps.Capture.start(alloc);
@@ -1848,7 +1848,7 @@ test "S14 Notification fire and match come before notify returns and question ca
     hooks.tasks.items[0].done.waitUncancelable(io_mod.getIo());
 
     const hash = try hashPrefix(arena, try hooks_lib.encodeInput(arena, .notification, payload, "s14", world.workspace));
-    const start_line = try std.fmt.allocPrint(arena, "event=start agent=s14 run=1 hook=ding input={s}", .{hash});
+    const start_line = try arena.print("event=start agent=s14 run=1 hook=ding input={s}", .{hash});
     const lines = try capturedAgentLines(arena, &capture, "s14");
     try std.testing.expectEqual(@as(usize, 9), lines.len);
     try std.testing.expectEqualStrings("event=load agent=s14 file=own state=ok loop=no", lines[0]);
@@ -1883,9 +1883,9 @@ test "S15 a cancel while two hooks run stops both and reports cancelled" {
     const dir = try ownDir(arena, &world);
     const marker_a = try std.Io.Dir.path.join(arena, &.{ world.root, "a.started" });
     const marker_b = try std.Io.Dir.path.join(arena, &.{ world.root, "b.started" });
-    const a = try world.script(arena, "a.sh", dir, try std.fmt.allocPrint(arena, "touch '{s}'; sleep 30", .{marker_a}));
-    const b = try world.script(arena, "b.sh", dir, try std.fmt.allocPrint(arena, "touch '{s}'; sleep 30", .{marker_b}));
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"a\",\"tool\":\"shell\",\"command\":\"{s}\"}}," ++
+    const a = try world.script(arena, "a.sh", dir, try arena.print("touch '{s}'; sleep 30", .{marker_a}));
+    const b = try world.script(arena, "b.sh", dir, try arena.print("touch '{s}'; sleep 30", .{marker_b}));
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"a\",\"tool\":\"shell\",\"command\":\"{s}\"}}," ++
         "{{\"id\":\"b\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{ a, b }));
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
@@ -1926,9 +1926,9 @@ test "S15 a cancel while two hooks run stops both and reports cancelled" {
     try std.testing.expectEqualStrings("event=result agent=s15 run=1 value=cancelled", lines[10]);
     try std.testing.expectEqualStrings("event=act agent=s15 run=1 do=none", lines[11]);
     for ([_][]const u8{ "a", "b" }) |id| {
-        const trust_line = try std.fmt.allocPrint(arena, "event=trust agent=s15 run=1 hook={s} state=trusted loop=no", .{id});
-        const start_prefix = try std.fmt.allocPrint(arena, "event=start agent=s15 run=1 hook={s} input=", .{id});
-        const exit_line = try std.fmt.allocPrint(arena, "event=exit agent=s15 run=1 hook={s} how=stopped", .{id});
+        const trust_line = try arena.print("event=trust agent=s15 run=1 hook={s} state=trusted loop=no", .{id});
+        const start_prefix = try arena.print("event=start agent=s15 run=1 hook={s} input=", .{id});
+        const exit_line = try arena.print("event=exit agent=s15 run=1 hook={s} how=stopped", .{id});
         var trust_at: ?usize = null;
         var start_at: ?usize = null;
         var exit_at: ?usize = null;
@@ -1950,7 +1950,7 @@ test "S18 three tool calls get three runs in call order, each acting before its 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const echo = try world.script(arena, "echo.sh", try ownDir(arena, &world), "exit 0");
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"echo\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{echo}));
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"echo\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{echo}));
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     var capture = try steps.Capture.start(alloc);
@@ -1962,24 +1962,24 @@ test "S18 three tool calls get three runs in call order, each acting before its 
     try expected.append(arena, "event=load agent=s18 file=own state=ok loop=no");
     try expected.append(arena, "event=load agent=s18 file=project state=missing loop=no");
     for (1..4) |index| {
-        const call = try std.fmt.allocPrint(arena, "call_{d}", .{index});
+        const call = try arena.print("call_{d}", .{index});
         const payload: hooks_lib.Payload(.pre_tool_use) = .{ .tool_use_id = call, .tool_name = "shell", .tool_input = "{}" };
         _ = try hooks.run(arena, .pre_tool_use, payload, scope, .none);
         hooks.step(scope, .{ .permission = .{ .call = call, .result = .allowed, .by = .mode } });
         hooks.step(scope, .{ .tool_start = call });
         hooks.step(scope, .{ .tool_end = call });
         const hash = try hashPrefix(arena, try hooks_lib.encodeInput(arena, .pre_tool_use, payload, "s18", world.workspace));
-        try expected.append(arena, try std.fmt.allocPrint(arena, "event=fire agent=s18 run={d} on=PreToolUse call={s}", .{ index, call }));
-        try expected.append(arena, try std.fmt.allocPrint(arena, "event=match agent=s18 run={d} hooks=echo", .{index}));
-        try expected.append(arena, try std.fmt.allocPrint(arena, "event=trust agent=s18 run={d} hook=echo state=trusted loop=no", .{index}));
-        try expected.append(arena, try std.fmt.allocPrint(arena, "event=start agent=s18 run={d} hook=echo input={s}", .{ index, hash }));
-        try expected.append(arena, try std.fmt.allocPrint(arena, "event=exit agent=s18 run={d} hook=echo how=exit:0", .{index}));
-        try expected.append(arena, try std.fmt.allocPrint(arena, "event=answer agent=s18 run={d} hook=echo value=none", .{index}));
-        try expected.append(arena, try std.fmt.allocPrint(arena, "event=result agent=s18 run={d} value=none", .{index}));
-        try expected.append(arena, try std.fmt.allocPrint(arena, "event=act agent=s18 run={d} do=ask", .{index}));
-        try expected.append(arena, try std.fmt.allocPrint(arena, "event=permission agent=s18 call={s} result=allowed by=mode", .{call}));
-        try expected.append(arena, try std.fmt.allocPrint(arena, "event=tool_start agent=s18 call={s}", .{call}));
-        try expected.append(arena, try std.fmt.allocPrint(arena, "event=tool_end agent=s18 call={s}", .{call}));
+        try expected.append(arena, try arena.print("event=fire agent=s18 run={d} on=PreToolUse call={s}", .{ index, call }));
+        try expected.append(arena, try arena.print("event=match agent=s18 run={d} hooks=echo", .{index}));
+        try expected.append(arena, try arena.print("event=trust agent=s18 run={d} hook=echo state=trusted loop=no", .{index}));
+        try expected.append(arena, try arena.print("event=start agent=s18 run={d} hook=echo input={s}", .{ index, hash }));
+        try expected.append(arena, try arena.print("event=exit agent=s18 run={d} hook=echo how=exit:0", .{index}));
+        try expected.append(arena, try arena.print("event=answer agent=s18 run={d} hook=echo value=none", .{index}));
+        try expected.append(arena, try arena.print("event=result agent=s18 run={d} value=none", .{index}));
+        try expected.append(arena, try arena.print("event=act agent=s18 run={d} do=ask", .{index}));
+        try expected.append(arena, try arena.print("event=permission agent=s18 call={s} result=allowed by=mode", .{call}));
+        try expected.append(arena, try arena.print("event=tool_start agent=s18 call={s}", .{call}));
+        try expected.append(arena, try arena.print("event=tool_end agent=s18 call={s}", .{call}));
     }
     const lines = try capturedAgentLines(arena, &capture, "s18");
     try expectLines(lines, expected.items);
@@ -1993,8 +1993,8 @@ test "S16 with hooks off nothing is read, traced, or run" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const marker = try std.Io.Dir.path.join(arena, &.{ world.root, "ran" });
-    const script = try world.script(arena, "off.sh", try ownDir(arena, &world), try std.fmt.allocPrint(arena, "touch '{s}'", .{marker}));
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"off\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
+    const script = try world.script(arena, "off.sh", try ownDir(arena, &world), try arena.print("touch '{s}'", .{marker}));
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"off\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
     var hooks = try Hooks.init(alloc, .{ .enabled = false, .home = world.home });
     defer hooks.deinit();
     var capture = try steps.Capture.start(alloc);
@@ -2046,7 +2046,7 @@ test "the old format stops with its new text and skipped hooks" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const script = try world.script(arena, "old.sh", try ownDir(arena, &world), "exit 0");
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"shell\",\"hooks\":[{{\"type\":\"command\",\"id\":\"keep\",\"command\":\"{s}\"}}]}}]," ++
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"shell\",\"hooks\":[{{\"type\":\"command\",\"id\":\"keep\",\"command\":\"{s}\"}}]}}]," ++
         "\"PreCompact\":[{{\"matcher\":\"auto\",\"hooks\":[{{\"type\":\"command\",\"id\":\"gone\",\"command\":\"/usr/bin/true\"}}]}}]}}}}", .{script}));
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
@@ -2094,10 +2094,10 @@ test "C06 to C18 messages appear once for each session" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const script = try world.script(arena, "ok.sh", try ownDir(arena, &world), "exit 0");
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreModelSwitch\":[{{\"id\":\"gone\",\"command\":\"/usr/bin/true\"}}]," ++
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"PreModelSwitch\":[{{\"id\":\"gone\",\"command\":\"/usr/bin/true\"}}]," ++
         "\"PreToolUse\":[{{\"id\":\"guard\",\"tool\":\"Bash\",\"command\":\"/usr/bin/true\"}}," ++
         "{{\"id\":\"ok\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
-    try world.writeProject(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"ok\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
+    try world.writeProject(try arena.print("{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"ok\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     const scope = makeScope(&world, "c1");
@@ -2126,7 +2126,7 @@ test "D01, D07, and D15 messages appear once for each session" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const script = try world.script(arena, "guard.sh", try ownDir(arena, &world), "exit 0");
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"no-rm\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"no-rm\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     const scope = makeScope(&world, "d");
@@ -2140,7 +2140,7 @@ test "D01, D07, and D15 messages appear once for each session" {
 
     try approveAll(&hooks, &world, alloc);
     _ = try hooks.check(arena, scope, Cancel.none);
-    try world.writeProject(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"newhook\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
+    try world.writeProject(try arena.print("{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"newhook\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
     const d01 = try hooks.check(arena, makeScope(&world, "d01"), Cancel.none);
     var found_d01 = false;
     for (d01.messages) |message| {
@@ -2152,7 +2152,7 @@ test "D01, D07, and D15 messages appear once for each session" {
     const d01_again = try hooks.check(arena, makeScope(&world, "d01"), Cancel.none);
     try std.testing.expectEqual(@as(usize, 0), d01_again.messages.len);
 
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"stay\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"stay\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
     const d07 = try hooks.check(arena, makeScope(&world, "d07"), Cancel.none);
     var found_gone = false;
     for (d07.messages) |message| {
@@ -2173,8 +2173,8 @@ test "C11, C12, C13: ./ commands start from their hook file folder and cwd is th
     const project_out = try std.Io.Dir.path.join(arena, &.{ world.root, "project.cwd" });
     const own_dir = try ownDir(arena, &world);
     const project_dir = try std.Io.Dir.path.join(arena, &.{ world.workspace, ".fx" });
-    _ = try world.script(arena, "guard.sh", own_dir, try std.fmt.allocPrint(arena, "pwd > '{s}'", .{own_out}));
-    _ = try world.script(arena, "guard.sh", project_dir, try std.fmt.allocPrint(arena, "pwd > '{s}'", .{project_out}));
+    _ = try world.script(arena, "guard.sh", own_dir, try arena.print("pwd > '{s}'", .{own_out}));
+    _ = try world.script(arena, "guard.sh", project_dir, try arena.print("pwd > '{s}'", .{project_out}));
     try world.writeOwn("{\"hooks\":{\"PreToolUse\":[{\"id\":\"own-hook\",\"tool\":\"shell\",\"command\":\"./guard.sh\"}]}}");
     try world.writeProject("{\"hooks\":{\"PreToolUse\":[{\"id\":\"project-hook\",\"tool\":\"shell\",\"command\":\"./guard.sh\"}]}}");
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
@@ -2197,15 +2197,15 @@ test "an MCP permission name matches and the tool input keeps its JSON shape wit
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const capture_file = try std.Io.Dir.path.join(arena, &.{ world.root, "stdin.json" });
-    const script = try world.script(arena, "mcp.sh", try ownDir(arena, &world), try std.fmt.allocPrint(arena, "cat > '{s}'", .{capture_file}));
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"mcp\",\"tool\":\"mcp_demo_ping\",\"command\":\"{s}\"}}]}}}}", .{script}));
+    const script = try world.script(arena, "mcp.sh", try ownDir(arena, &world), try arena.print("cat > '{s}'", .{capture_file}));
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"mcp\",\"tool\":\"mcp_demo_ping\",\"command\":\"{s}\"}}]}}}}", .{script}));
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     const scope = makeScope(&world, "mcp");
     _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
     const secret = "sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    const input = try std.fmt.allocPrint(arena, "{{\"command\":\"echo {s}\",\"nested\":[\"keep\",\"{s}\"]}}", .{ secret, secret });
+    const input = try arena.print("{{\"command\":\"echo {s}\",\"nested\":[\"keep\",\"{s}\"]}}", .{ secret, secret });
     const payload: hooks_lib.Payload(.pre_tool_use) = .{
         .tool_use_id = "call_1",
         .tool_name = "mcp_demo_ping_0123456789abcdef",
@@ -2237,7 +2237,7 @@ test "messages from hooks are terminal safe" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const deny = try world.script(arena, "esc.sh", try ownDir(arena, &world), "printf '%s' '{\"decision\":\"deny\",\"reason\":\"\\u001b[31mred\"}'");
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"esc\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{deny}));
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"esc\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{deny}));
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     const scope = makeScope(&world, "esc");
@@ -2258,7 +2258,7 @@ test "a broken Notification reaches the notice sink with no result or act" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const ding = try world.script(arena, "ding.sh", try ownDir(arena, &world), "exit 1");
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"Notification\":[{{\"id\":\"ding\",\"command\":\"{s}\"}}]}}}}", .{ding}));
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"Notification\":[{{\"id\":\"ding\",\"command\":\"{s}\"}}]}}}}", .{ding}));
     const Capture = struct {
         event: std.Io.Event = .unset,
         text: ?[]const u8 = null,
@@ -2307,10 +2307,10 @@ test "a cancel while 20 hooks wait starts only 8 and stops them at once" {
     try hooks_text.appendSlice(arena, "{\"hooks\":{\"PreToolUse\":[");
     for (0..20) |index| {
         if (index > 0) try hooks_text.append(arena, ',');
-        const name = try std.fmt.allocPrint(arena, "h{d}.sh", .{index});
-        const body = try std.fmt.allocPrint(arena, "printf '%s\\n' h{d} >> '{s}'; sleep 30", .{ index, runs_file });
+        const name = try arena.print("h{d}.sh", .{index});
+        const body = try arena.print("printf '%s\\n' h{d} >> '{s}'; sleep 30", .{ index, runs_file });
         const script = try world.script(arena, name, dir, body);
-        try hooks_text.appendSlice(arena, try std.fmt.allocPrint(arena, "{{\"id\":\"h{d}\",\"tool\":\"shell\",\"command\":\"{s}\"}}", .{ index, script }));
+        try hooks_text.appendSlice(arena, try arena.print("{{\"id\":\"h{d}\",\"tool\":\"shell\",\"command\":\"{s}\"}}", .{ index, script }));
     }
     try hooks_text.appendSlice(arena, "]}}");
     try world.writeOwn(hooks_text.items);
@@ -2389,7 +2389,7 @@ test "8 at once across 30 hooks from 4 threads" {
     try hooks_text.appendSlice(arena, "{\"hooks\":{\"PreToolUse\":[");
     for (0..30) |index| {
         if (index > 0) try hooks_text.append(arena, ',');
-        try hooks_text.appendSlice(arena, try std.fmt.allocPrint(arena, "{{\"id\":\"h{d}\",\"tool\":\"shell\",\"command\":\"{s}\"}}", .{ index, script }));
+        try hooks_text.appendSlice(arena, try arena.print("{{\"id\":\"h{d}\",\"tool\":\"shell\",\"command\":\"{s}\"}}", .{ index, script }));
     }
     try hooks_text.appendSlice(arena, "]}}");
     try world.writeOwn(hooks_text.items);
@@ -2498,7 +2498,7 @@ test "eight chats that check at once each show their messages exactly once" {
             var local = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer local.deinit();
             for (0..rounds) |round| {
-                const id = try std.fmt.allocPrint(local.allocator(), "chat-{d}-{d}", .{ self.number, round });
+                const id = try local.allocator().print("chat-{d}-{d}", .{ self.number, round });
                 for (0..2) |_| {
                     const found = try self.hooks.check(local.allocator(), .{ .session_id = id, .cwd = self.workspace }, Cancel.none);
                     self.shown += found.messages.len;
@@ -2614,8 +2614,8 @@ test "deinit stops and joins running Notification hooks" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const pid_file = try std.Io.Dir.path.join(arena, &.{ world.root, "pid" });
-    const script = try world.script(arena, "long.sh", try ownDir(arena, &world), try std.fmt.allocPrint(arena, "echo $$ > '{s}'; sleep 30", .{pid_file}));
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"Notification\":[{{\"id\":\"long\",\"command\":\"{s}\"}}]}}}}", .{script}));
+    const script = try world.script(arena, "long.sh", try ownDir(arena, &world), try arena.print("echo $$ > '{s}'; sleep 30", .{pid_file}));
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"Notification\":[{{\"id\":\"long\",\"command\":\"{s}\"}}]}}}}", .{script}));
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     var capture = try steps.Capture.start(alloc);
     defer capture.stop(alloc);
@@ -2649,7 +2649,7 @@ test "200 runs leave no open file descriptor" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const script = try world.script(arena, "exit.sh", try ownDir(arena, &world), "exit 0");
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"ok\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"ok\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     const scope = makeScope(&world, "fd");
@@ -2965,7 +2965,7 @@ test "random runs with 1 to 12 hooks obey the hook trace rules" {
         const delays = [_][]const u8{ "", "sleep 0.002; ", "sleep 0.01; ", "sleep 0.03; " };
         var continue_ids: std.ArrayList([]const u8) = .empty;
         for (0..count) |index| {
-            const id = try std.fmt.allocPrint(arena, "h{d}", .{index});
+            const id = try arena.print("h{d}", .{index});
             const kind: Kind = @fromBackingInt(@intCast(random.uintLessThan(u8, 6)));
             const state: TrustState = if (do_cancel and index == 0)
                 .trusted
@@ -2973,9 +2973,9 @@ test "random runs with 1 to 12 hooks obey the hook trace rules" {
                 @fromBackingInt(@intCast(random.uintLessThan(u8, 3)));
             const continue_on_broken = random.boolean();
             const delay = delays[random.uintLessThan(usize, delays.len)];
-            const name = try std.fmt.allocPrint(arena, "h{d}.sh", .{index});
+            const name = try arena.print("h{d}.sh", .{index});
             const body = if (do_cancel and index == 0)
-                try std.fmt.allocPrint(arena, "touch '{s}'; sleep 0.5; exit 0", .{marker})
+                try arena.print("touch '{s}'; sleep 0.5; exit 0", .{marker})
             else
                 try scriptBody(arena, kind, delay);
             const command = try world.script(arena, name, dir, body);
@@ -2994,7 +2994,7 @@ test "random runs with 1 to 12 hooks obey the hook trace rules" {
         defer hooks.deinit();
         var capture = try steps.Capture.start(alloc);
         defer capture.stop(alloc);
-        const session = try std.fmt.allocPrint(arena, "r{d}", .{iteration});
+        const session = try arena.print("r{d}", .{iteration});
         const scope = makeScope(&world, session);
         _ = try hooks.check(arena, scope, Cancel.none);
         try approveStates(&hooks, &world, alloc, specs[0..count]);
@@ -3003,7 +3003,7 @@ test "random runs with 1 to 12 hooks obey the hook trace rules" {
         for (specs[0..count], 0..) |spec, index| {
             if (spec.trust_state != .changed) continue;
             any_changed = true;
-            const new_name = try std.fmt.allocPrint(arena, "h{d}_v2.sh", .{index});
+            const new_name = try arena.print("h{d}_v2.sh", .{index});
             const body = try scriptBody(arena, spec.kind, spec.delay);
             specs[index].command = try world.script(arena, new_name, dir, body);
         }
@@ -3052,7 +3052,7 @@ fn scriptBody(arena: Allocator, kind: anytype, delay: []const u8) ![]const u8 {
         .broken_output => "printf '%s' 'hello'; exit 0",
         .broken_continue_decision => "printf '%s' '{\"decision\":\"continue\",\"reason\":\"x\"}'; exit 0",
     };
-    return std.fmt.allocPrint(arena, "{s}{s}", .{ delay, tail });
+    return arena.print("{s}{s}", .{ delay, tail });
 }
 
 fn writeHooksJson(world: *TestWorld, arena: Allocator, specs: anytype) !void {
@@ -3094,7 +3094,7 @@ test "an unreadable trust file turns a snapshot trusted hook into changed before
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const script = try world.script(arena, "guard.sh", try ownDir(arena, &world), "exit 0");
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"guard\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"guard\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     var capture = try steps.Capture.start(alloc);
@@ -3151,8 +3151,8 @@ test "fixing the own file loads the project file that was skipped" {
     const arena = arena_state.allocator();
     const marker = try std.Io.Dir.path.join(arena, &.{ world.root, "project.ran" });
     const project_dir = try std.Io.Dir.path.join(arena, &.{ world.workspace, ".fx" });
-    const script = try world.script(arena, "p.sh", project_dir, try std.fmt.allocPrint(arena, "touch '{s}'", .{marker}));
-    try world.writeProject(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"p\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
+    const script = try world.script(arena, "p.sh", project_dir, try arena.print("touch '{s}'", .{marker}));
+    try world.writeProject(try arena.print("{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"p\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
     try world.writeOwn("{not json");
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
@@ -3234,8 +3234,8 @@ test "invalid and duplicate-key tool input is a masked JSON string" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const capture_file = try std.Io.Dir.path.join(arena, &.{ world.root, "masked.json" });
-    const script = try world.script(arena, "mask.sh", try ownDir(arena, &world), try std.fmt.allocPrint(arena, "cat > '{s}'; if grep -q '\"command\":' '{s}'; then printf '%s' '{{\"decision\":\"allow\"}}'; exit 0; else echo 'cannot read .tool_input.command' >&2; exit 2; fi", .{ capture_file, capture_file }));
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"mask\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
+    const script = try world.script(arena, "mask.sh", try ownDir(arena, &world), try arena.print("cat > '{s}'; if grep -q '\"command\":' '{s}'; then printf '%s' '{{\"decision\":\"allow\"}}'; exit 0; else echo 'cannot read .tool_input.command' >&2; exit 2; fi", .{ capture_file, capture_file }));
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"mask\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     const scope = makeScope(&world, "mask");
@@ -3243,8 +3243,8 @@ test "invalid and duplicate-key tool input is a masked JSON string" {
     try approveAll(&hooks, &world, alloc);
     const secret = "sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     const cases = [_][]const u8{
-        try std.fmt.allocPrint(arena, "not json {s}", .{secret}),
-        try std.fmt.allocPrint(arena, "{{\"command\":\"echo {s}\",\"command\":\"echo {s}\"}}", .{ secret, secret }),
+        try arena.print("not json {s}", .{secret}),
+        try arena.print("{{\"command\":\"echo {s}\",\"command\":\"echo {s}\"}}", .{ secret, secret }),
     };
     for (cases, 0..) |input, index| {
         const outcome = try hooks.run(arena, .pre_tool_use, prePayload("shell", input), scope, .none);
@@ -3275,7 +3275,7 @@ test "run without check loads files and runs hooks" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const script = try world.script(arena, "ok.sh", try ownDir(arena, &world), "exit 0");
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"ok\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"ok\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
     var setup = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     _ = try setup.check(arena, makeScope(&world, "setup"), Cancel.none);
     try approveAll(&setup, &world, alloc);
@@ -3387,7 +3387,7 @@ test "notify without a snapshot runs a Notification hook off the caller" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const ding = try world.script(arena, "ding.sh", try ownDir(arena, &world), "exit 1");
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"Notification\":[{{\"id\":\"ding\",\"command\":\"{s}\"}}]}}}}", .{ding}));
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"Notification\":[{{\"id\":\"ding\",\"command\":\"{s}\"}}]}}}}", .{ding}));
     var setup = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     _ = try setup.check(arena, makeScope(&world, "setup"), Cancel.none);
     try approveAll(&setup, &world, alloc);
@@ -3423,7 +3423,7 @@ test "the hook log time_ms is the wall clock" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const script = try world.script(arena, "ok.sh", try ownDir(arena, &world), "exit 0");
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"ok\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"ok\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     const scope = makeScope(&world, "logt");
@@ -3473,11 +3473,11 @@ test "notify returns while eight hooks hold every slot on a FIFO" {
     var markers: [8][]const u8 = undefined;
     for (0..8) |index| {
         if (index > 0) try hooks_text.append(arena, ',');
-        const marker = try std.Io.Dir.path.join(arena, &.{ world.root, try std.fmt.allocPrint(arena, "hold{d}.started", .{index}) });
+        const marker = try std.Io.Dir.path.join(arena, &.{ world.root, try arena.print("hold{d}.started", .{index}) });
         markers[index] = marker;
-        const body = try std.fmt.allocPrint(arena, "touch '{s}'; read line < '{s}' || true; exit 0", .{ marker, fifo });
-        const script = try world.script(arena, try std.fmt.allocPrint(arena, "hold{d}.sh", .{index}), dir, body);
-        try hooks_text.appendSlice(arena, try std.fmt.allocPrint(arena, "{{\"id\":\"hold{d}\",\"tool\":\"shell\",\"command\":\"{s}\"}}", .{ index, script }));
+        const body = try arena.print("touch '{s}'; read line < '{s}' || true; exit 0", .{ marker, fifo });
+        const script = try world.script(arena, try arena.print("hold{d}.sh", .{index}), dir, body);
+        try hooks_text.appendSlice(arena, try arena.print("{{\"id\":\"hold{d}\",\"tool\":\"shell\",\"command\":\"{s}\"}}", .{ index, script }));
     }
     try hooks_text.appendSlice(arena, "],\"Notification\":[{\"id\":\"ding\",\"command\":\"/usr/bin/true\"}]}}");
     try world.writeOwn(hooks_text.items);
@@ -3533,13 +3533,13 @@ test "notify returns while eight hooks hold every slot on a FIFO" {
     var notification_run: ?[]const u8 = null;
     for (during) |line| {
         if (std.mem.find(u8, line, "event=fire ") != null and std.mem.find(u8, line, "on=Notification") != null) {
-            const start = std.mem.indexOf(u8, line, "run=") orelse return error.TestUnexpectedResult;
-            const end = std.mem.indexOfScalarPos(u8, line, start, ' ') orelse line.len;
+            const start = std.mem.find(u8, line, "run=") orelse return error.TestUnexpectedResult;
+            const end = std.mem.findScalarPos(u8, line, start, ' ') orelse line.len;
             notification_run = line[start + 4 .. end];
         }
     }
     const run_id = notification_run orelse return error.TestUnexpectedResult;
-    const match_prefix = try std.fmt.allocPrint(arena, "event=match agent=f3 run={s} ", .{run_id});
+    const match_prefix = try arena.print("event=match agent=f3 run={s} ", .{run_id});
     var saw_match = false;
     for (during) |line| if (std.mem.startsWith(u8, line, match_prefix)) {
         saw_match = true;
@@ -3621,7 +3621,7 @@ test "a cancel after every started hook answered does not change the run" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const script = try world.script(arena, "ok.sh", try ownDir(arena, &world), "exit 0");
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"ok\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"ok\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     var capture = try steps.Capture.start(alloc);
@@ -3697,10 +3697,10 @@ test "a run with a hook that never got a slot ends cancelled with act none" {
     try hooks_text.appendSlice(arena, "{\"hooks\":{\"PreToolUse\":[");
     for (0..8) |index| {
         if (index > 0) try hooks_text.append(arena, ',');
-        const marker = try std.Io.Dir.path.join(arena, &.{ world.root, try std.fmt.allocPrint(arena, "slot{d}.started", .{index}) });
-        const body = try std.fmt.allocPrint(arena, "touch '{s}'; sleep 30", .{marker});
-        const script = try world.script(arena, try std.fmt.allocPrint(arena, "slot{d}.sh", .{index}), dir, body);
-        try hooks_text.appendSlice(arena, try std.fmt.allocPrint(arena, "{{\"id\":\"slot{d}\",\"tool\":\"hold\",\"command\":\"{s}\"}}", .{ index, script }));
+        const marker = try std.Io.Dir.path.join(arena, &.{ world.root, try arena.print("slot{d}.started", .{index}) });
+        const body = try arena.print("touch '{s}'; sleep 30", .{marker});
+        const script = try world.script(arena, try arena.print("slot{d}.sh", .{index}), dir, body);
+        try hooks_text.appendSlice(arena, try arena.print("{{\"id\":\"slot{d}\",\"tool\":\"hold\",\"command\":\"{s}\"}}", .{ index, script }));
     }
     try hooks_text.appendSlice(arena, ",{\"id\":\"wait\",\"tool\":\"shell\",\"command\":\"/usr/bin/true\"}]}}");
     try world.writeOwn(hooks_text.items);
@@ -3740,7 +3740,7 @@ test "a run with a hook that never got a slot ends cancelled with act none" {
     };
     const hold_thread = try std.Thread.spawn(.{}, Worker.run, .{&hold_worker});
     for (0..8) |index| {
-        const marker = try std.Io.Dir.path.join(arena, &.{ world.root, try std.fmt.allocPrint(arena, "slot{d}.started", .{index}) });
+        const marker = try std.Io.Dir.path.join(arena, &.{ world.root, try arena.print("slot{d}.started", .{index}) });
         try waitForFile(marker, 5000);
     }
     var cancel_wait: std.atomic.Value(bool) = .init(false);
@@ -3777,7 +3777,7 @@ fn setLoaderFile(alloc: Allocator, path: []const u8, state: LoaderFileState, hoo
             error.FileNotFound => {},
             else => return err,
         },
-        .ok => try writeFile(path, try std.fmt.allocPrint(alloc, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"{s}\",\"tool\":\"shell\",\"command\":\"/usr/bin/true\"}}]}}}}", .{hook_id}), 0o600),
+        .ok => try writeFile(path, try alloc.print("{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"{s}\",\"tool\":\"shell\",\"command\":\"/usr/bin/true\"}}]}}}}", .{hook_id}), 0o600),
         .bad => try writeFile(path, "{not json", 0o600),
         .old => try writeFile(path, "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"old\",\"command\":\"/usr/bin/true\"}]}]}}", 0o600),
     }
@@ -3813,7 +3813,7 @@ test "random own, project, and trust changes keep check equal to a fresh Hooks" 
                 },
             },
         }
-        const session = try std.fmt.allocPrint(arena, "s{d}", .{step});
+        const session = try arena.print("s{d}", .{step});
         const kept_check = try kept.check(arena, .{ .session_id = session, .cwd = world.workspace }, Cancel.none);
         var fresh = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
         defer fresh.deinit();
@@ -3972,7 +3972,7 @@ test "every hook text field in an outcome is terminal safe once" {
     const ctx_esc = try world.script(arena, "ctx_esc.sh", dir, "printf '%s' '{\"additional_context\":\"c\\u001b[31mRED\"}'");
     const stop_esc = try world.script(arena, "stop_esc.sh", dir, "printf '%s' '{\"decision\":\"continue\",\"reason\":\"s\\u001b[31m\"}'");
     const normal_ctx = try world.script(arena, "normal_ctx.sh", dir, "printf '%s' '{\"additional_context\":\"ok\\t tab\\n 日本語 🧑‍💻\"}'");
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"deny-esc\",\"tool\":\"shell\",\"command\":\"{s}\"}},{{\"id\":\"broken-stderr\",\"tool\":\"stderr\",\"command\":\"{s}\"}},{{\"id\":\"broken-cause\",\"tool\":\"cause\",\"command\":\"{s}\"}}]," ++
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"deny-esc\",\"tool\":\"shell\",\"command\":\"{s}\"}},{{\"id\":\"broken-stderr\",\"tool\":\"stderr\",\"command\":\"{s}\"}},{{\"id\":\"broken-cause\",\"tool\":\"cause\",\"command\":\"{s}\"}}]," ++
         "\"SessionStart\":[{{\"id\":\"ctx-esc\",\"command\":\"{s}\"}}],\"Stop\":[{{\"id\":\"stop-esc\",\"command\":\"{s}\"}}],\"UserPromptSubmit\":[{{\"id\":\"normal-ctx\",\"command\":\"{s}\"}}]}}}}", .{ deny_esc, broken_stderr, broken_cause, ctx_esc, stop_esc, normal_ctx }));
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
@@ -4024,14 +4024,14 @@ test "link and trailing slash use the same project trust and link retarget reloa
     const arena = arena_state.allocator();
     const marker = try std.Io.Dir.path.join(arena, &.{ world.root, "ran" });
     const stdin_file = try std.Io.Dir.path.join(arena, &.{ world.root, "stdin.json" });
-    const script = try world.script(arena, "guard.sh", try std.Io.Dir.path.join(arena, &.{ world.workspace, ".fx" }), try std.fmt.allocPrint(arena, "cat > '{s}'; printf ran > '{s}'; printf '%s' '{{\"decision\":\"allow\"}}'", .{ stdin_file, marker }));
-    try world.writeProject(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"guard\",\"command\":\"{s}\"}}]}}}}", .{script}));
+    const script = try world.script(arena, "guard.sh", try std.Io.Dir.path.join(arena, &.{ world.workspace, ".fx" }), try arena.print("cat > '{s}'; printf ran > '{s}'; printf '%s' '{{\"decision\":\"allow\"}}'", .{ stdin_file, marker }));
+    try world.writeProject(try arena.print("{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"guard\",\"command\":\"{s}\"}}]}}}}", .{script}));
     var setup = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     _ = try setup.check(arena, makeScope(&world, "setup"), Cancel.none);
     try approveAll(&setup, &world, alloc);
     setup.deinit();
 
-    const slash = try std.fmt.allocPrint(arena, "{s}/", .{world.workspace});
+    const slash = try arena.print("{s}/", .{world.workspace});
     const link = try std.Io.Dir.path.join(arena, &.{ world.root, "ws-link" });
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
@@ -4083,15 +4083,15 @@ test "tool input masks secrets in keys and falls back on a masked key collision"
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const capture_file = try std.Io.Dir.path.join(arena, &.{ world.root, "stdin.json" });
-    const script = try world.script(arena, "capture.sh", try ownDir(arena, &world), try std.fmt.allocPrint(arena, "cat > '{s}'", .{capture_file}));
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"cap\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
+    const script = try world.script(arena, "capture.sh", try ownDir(arena, &world), try arena.print("cat > '{s}'", .{capture_file}));
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"cap\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     const scope = makeScope(&world, "mask");
     _ = try hooks.check(arena, scope, Cancel.none);
     try approveAll(&hooks, &world, alloc);
     const secret = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789ABCD";
-    const key_input = try std.fmt.allocPrint(arena, "{{\"{s}\":\"value\",\"nested\":{{\"API_KEY\":\"{s}\"}},\"command\":\"{s}\"}}", .{ secret, secret, secret });
+    const key_input = try arena.print("{{\"{s}\":\"value\",\"nested\":{{\"API_KEY\":\"{s}\"}},\"command\":\"{s}\"}}", .{ secret, secret, secret });
     _ = try hooks.run(arena, .pre_tool_use, prePayload("shell", key_input), scope, .none);
     var input = try std.Io.Dir.cwd().readFileAlloc(io_mod.getIo(), capture_file, arena, .limited(1 << 20));
     var root = (try std.json.parseFromSliceLeaky(std.json.Value, arena, input, .{})).object;
@@ -4106,7 +4106,7 @@ test "tool input masks secrets in keys and falls back on a masked key collision"
 
     const token_a = "sk-proj-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const token_b = "sk-proj-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    const collision = try std.fmt.allocPrint(arena, "{{\"{s}\":\"1\",\"{s}\":\"2\"}}", .{ token_a, token_b });
+    const collision = try arena.print("{{\"{s}\":\"1\",\"{s}\":\"2\"}}", .{ token_a, token_b });
     _ = try hooks.run(arena, .pre_tool_use, prePayload("shell", collision), scope, .none);
     input = try std.Io.Dir.cwd().readFileAlloc(io_mod.getIo(), capture_file, arena, .limited(1 << 20));
     root = (try std.json.parseFromSliceLeaky(std.json.Value, arena, input, .{})).object;
@@ -4154,7 +4154,7 @@ test "B01 broken hook message keeps both lines" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const broken = try world.script(arena, "broken.sh", try ownDir(arena, &world), "exit 1");
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"no-rm\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{broken}));
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"no-rm\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{broken}));
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     const scope = makeScope(&world, "b01");
@@ -4177,7 +4177,7 @@ test "S08 no hook fits: match -, act ask, no result" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const script = try world.script(arena, "other.sh", try ownDir(arena, &world), "exit 0");
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"other\",\"tool\":\"read_file\",\"command\":\"{s}\"}}]}}}}", .{script}));
+    try world.writeOwn(try arena.print("{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"other\",\"tool\":\"read_file\",\"command\":\"{s}\"}}]}}}}", .{script}));
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     var capture = try steps.Capture.start(alloc);

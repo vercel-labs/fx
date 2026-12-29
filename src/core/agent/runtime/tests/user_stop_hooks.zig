@@ -70,7 +70,7 @@ fn v2EventHooksJson(alloc: Allocator, event: []const u8, script_path: []const u8
         if (byte == '"' or byte == '\\') try escaped.append(alloc, '\\');
         try escaped.append(alloc, byte);
     }
-    return std.fmt.allocPrint(alloc, "{{\"hooks\":{{\"{s}\":[{{\"id\":\"test-hook\",\"command\":\"/bin/sh\",\"args\":[\"{s}\"]}}]}}}}", .{ event, escaped.items });
+    return alloc.print("{{\"hooks\":{{\"{s}\":[{{\"id\":\"test-hook\",\"command\":\"/bin/sh\",\"args\":[\"{s}\"]}}]}}}}", .{ event, escaped.items });
 }
 
 fn readOutput(alloc: Allocator, fixture: *StopFixture, name: []const u8) ![]u8 {
@@ -100,7 +100,7 @@ const UserStopHook = struct {
         errdefer fixture.deinit(alloc);
         const script_path = try std.Io.Dir.path.join(alloc, &.{ fixture.workspace, "stop-hook.sh" });
         defer alloc.free(script_path);
-        const script_text = try std.fmt.allocPrint(alloc, "#!{s}\n{s}", .{ "/bin/sh", script_body });
+        const script_text = try alloc.print("#!{s}\n{s}", .{ "/bin/sh", script_body });
         defer alloc.free(script_text);
         try io_mod.writeFileAtomic(alloc, script_path, script_text);
         try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), script_path, std.Io.File.Permissions.fromMode(0o755), .{});
