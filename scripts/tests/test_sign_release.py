@@ -1,5 +1,6 @@
 from __future__ import annotations
 import base64, hashlib, json, os, pathlib, random, re, shlex, shutil, stat, subprocess, tempfile, unittest
+from scripts import zig_text
 from scripts.tests.workflow_text import has_line, run_script, workflow_job, workflow_step
 ROOT = pathlib.Path(__file__).resolve().parents[2]; SCRIPT = ROOT / "scripts/sign-release.sh"
 PLATFORMS = ("linux-aarch64", "linux-x86_64", "macos-aarch64", "macos-x86_64"); OUT_FILES = ("SHA256SUMS", "SHA256SUMS.sig")
@@ -114,7 +115,7 @@ class TestSignRelease(unittest.TestCase):
         bad_s1 = f"{int(s1[:2], 16) ^ 1:02x}" + s1[2:]
         with self.assertRaises(AssertionError): _assert_pinned_keys_match_zig(syn.replace(esc(s1), esc(bad_s1), 1))
         zig = ROOT / "src/core/upgrade/upgrade_helpers.zig"
-        if zig.is_file() and "const pinned_keys" in (zt := zig.read_text("utf-8")): _assert_pinned_keys_match_zig(zt)
+        if zig.is_file() and "const pinned_keys" in (zt := zig_text.read(zig)): _assert_pinned_keys_match_zig(zt)
     def test_valid_stable_and_dev(self) -> None:
         self._require(); in_names = {f"fx-{p}.tar.gz{s}" for p in PLATFORMS for s in ("", ".sha256")}
         for args, kn, wrap in ((STABLE_ARGS, "s1", lambda k: f"  {k} \n"), (STABLE_ARGS, "s2", lambda k: k), (DEV_ARGS, "d1", lambda k: f"\n{k[:32]}\n{k[32:]} \n"), (DEV_ARGS, "d2", lambda k: k)):
