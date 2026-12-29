@@ -18,6 +18,7 @@ const command_specs = @import("../../core/slash_commands/command_specs.zig");
 const settings_catalog = @import("../../core/config/settings_catalog.zig");
 const skill_runtime = @import("../../core/skills/skill_runtime.zig");
 const display_width = @import("../../core/shared/display_width.zig");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const types = @import("../../core/shared/types.zig");
 const workspace_access = @import("../../core/workspace/workspace_access.zig");
@@ -1074,19 +1075,19 @@ fn buildWaitingOnRow(buf: []u8, wait: activity_status.IdleWait, now_ms: i64) ?Li
     var out: std.Io.Writer = .fixed(buf);
     out.writeAll(activity_status.wait_status_prefix) catch return null;
     if (wait.subagents > 0) {
-        out.print("{d} subagent{s}", .{ wait.subagents, if (wait.subagents == 1) "" else "s" }) catch return null;
+        fmt_rt.print(&out, "{d} subagent{s}", .{ wait.subagents, if (wait.subagents == 1) "" else "s" }) catch return null;
         if (wait.problem) |problem| {
             const shown_count = @min(@as(usize, problem.count), wait.subagents);
             if (shown_count > 0) writeSubagentProblem(&out, problem, shown_count) catch {};
         }
         if (wait.monitors > 0) {
             const saved = out.end;
-            out.print(" and {d} monitor{s}", .{ wait.monitors, if (wait.monitors == 1) "" else "s" }) catch {
+            fmt_rt.print(&out, " and {d} monitor{s}", .{ wait.monitors, if (wait.monitors == 1) "" else "s" }) catch {
                 out.end = saved;
             };
         }
     } else {
-        out.print("{d} monitor{s}", .{ wait.monitors, if (wait.monitors == 1) "" else "s" }) catch return null;
+        fmt_rt.print(&out, "{d} monitor{s}", .{ wait.monitors, if (wait.monitors == 1) "" else "s" }) catch return null;
     }
     const started = if (wait.since_ms > 0) @min(wait.since_ms, now_ms) else 1;
     if (wait.since_ms > 0) appendElapsed(&out, @divTrunc(now_ms - started, activity_status.activity_clock_ms_per_second)) catch {};
@@ -1134,8 +1135,8 @@ fn writeSubagentProblem(out: *std.Io.Writer, problem: activity_status.SubagentPr
     const detail = std.mem.trim(u8, text_utils.utf8PrefixByBytes(clean_w.buffered(), max), " ");
     const saved_end = out.end;
     errdefer out.end = saved_end;
-    try out.print(" ({d} {s}", .{ shown_count, kind_text });
-    if (detail.len > 0) try out.print(" · {s}", .{detail});
+    try fmt_rt.print(out, " ({d} {s}", .{ shown_count, kind_text });
+    if (detail.len > 0) try fmt_rt.print(out, " · {s}", .{detail});
     try out.writeByte(')');
 }
 
