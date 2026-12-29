@@ -1,5 +1,6 @@
 // The tree check must fail for each way that a turn can go wrong.
 import { expect, test } from "bun:test";
+import "./run.test";
 import type { Seen } from "./fx";
 import { compare } from "./tree";
 
