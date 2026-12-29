@@ -1504,7 +1504,7 @@ test "url_reader nested masking keeps laws on seeded random inputs" {
         const arena = arena_state.allocator();
         const hi = rng.uintLessThan(usize, heads.len);
         const has_at = rng.boolean();
-        const input = try std.fmt.allocPrint(arena, "https://h{s}{s}{s}{s}{s}{s}{s}", .{ places[rng.uintLessThan(usize, 4)], heads[hi], if (rng.boolean()) " " else "", breaks[rng.uintLessThan(usize, if (hi < 2) 4 else 5)], if (has_at) "tok_test_P" else "plain", if (has_at) mids[rng.uintLessThan(usize, 5)] else "", if (has_at) "@o.com/x" else tails[rng.uintLessThan(usize, 4)] });
+        const input = try arena.print("https://h{s}{s}{s}{s}{s}{s}{s}", .{ places[rng.uintLessThan(usize, 4)], heads[hi], if (rng.boolean()) " " else "", breaks[rng.uintLessThan(usize, if (hi < 2) 4 else 5)], if (has_at) "tok_test_P" else "plain", if (has_at) mids[rng.uintLessThan(usize, 5)] else "", if (has_at) "@o.com/x" else tails[rng.uintLessThan(usize, 4)] });
         const shown = try displayAlloc(arena, input);
         if (has_at) try std.testing.expect(std.mem.find(u8, shown, "tok_test_") == null);
         for (shown) |b| try std.testing.expect(b >= 0x20 and b != 0x7f);
