@@ -133,7 +133,7 @@ fn runWithClock(
             stopGroup(pid, request.argv[0], "no task to write its input");
             process_group.release(slot);
             _ = reap(io, &child, &tasks);
-            debug_trace.logf("hooks", "could not start a task to write hook input err={s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "could not start a task to write hook input err={t}", .{err});
             return .{ .spawn_failed = try alloc.dupe(u8, "fx could not start a task to write the hook's input") };
         }
     };
@@ -360,7 +360,7 @@ fn finishPolled(
 fn reap(io: std.Io, child: *std.process.Child, tasks: *std.Io.Group) ?std.process.Child.Term {
     const protection = io.swapCancelProtection(.blocked);
     const term = child.wait(io) catch |err| blk: {
-        debug_trace.logf("hooks", "could not wait for hook process err={s}", .{@errorName(err)});
+        debug_trace.logf("hooks", "could not wait for hook process err={t}", .{err});
         break :blk null;
     };
     _ = io.swapCancelProtection(protection);

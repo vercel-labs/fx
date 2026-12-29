@@ -11,7 +11,33 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 CODEOWNERS = REPO_ROOT / ".github" / "CODEOWNERS"
 OWNER = ("@fazxes",)
 OWNER_RE = re.compile(r"^@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:/[A-Za-z0-9][A-Za-z0-9_-]*)?$")
-EXPECTED_PATTERNS = ("/README.md", "/CONTRIBUTING.md", "/sdk/README.md", "/RULES.md", "/src/gateway/", "/src/core/recovery/", "/.github/", "/scripts/", "/src/version.zig", "/src/core/upgrade/", "/sdk/")
+EXPECTED_PATTERNS = (
+    "/README.md",
+    "/CONTRIBUTING.md",
+    "/sdk/README.md",
+    "/RULES.md",
+    "/src/gateway/",
+    "/src/core/recovery/",
+    "/.github/",
+    "/scripts/",
+    "/src/version.zig",
+    "/src/core/upgrade/",
+    "/sdk/",
+    "/build_std_tls.zig",
+    "/scripts/binary_size.py",
+    "/scripts/binary-size-ceilings.json",
+    "/scripts/binary_size_hygiene_baseline.json",
+    "/scripts/check_binary_size_hygiene.py",
+    "/scripts/check_forbidden_symbols.py",
+    "/scripts/check_split_opt_artifact.py",
+    "/scripts/split_opt_artifact_baseline.json",
+    "/scripts/split_opt_build.py",
+    "/scripts/split_opt_hot_prefixes.txt",
+    "/scripts/split_opt_rodata_exclude_prefixes.txt",
+    "/scripts/split_opt_std_neutral.txt",
+    "/.github/actions/binary-size-report/action.yml",
+    "/.fx/skills/fx-binary-size/",
+)
 VALID_TEXT = "".join(f"{p} {OWNER[0]}\n" for p in EXPECTED_PATTERNS)
 HOMONYMS = (".fx/skills/zig/scripts/x", ".fx/skills/fx-cli-shape/scripts/x", "tests/tla/sdk/x", "tests/tla/drivers/sdk/x")
 Entry = NamedTuple("Entry", [("line", int), ("pattern", str), ("owners", tuple[str, ...]), ("raw", str)])
@@ -116,20 +142,22 @@ class CodeownersTests(unittest.TestCase):
     def test_planted_defects(self) -> None:
         self.assertEqual([], validate_codeowners(VALID_TEXT))
         s = "/scripts/ @fazxes\n"
+        sl = EXPECTED_PATTERNS.index("/scripts/") + 1
+        al = len(EXPECTED_PATTERNS) + 1
         cases = (
             *((k, VALID_TEXT.replace(s, v), ("missing required entry: /scripts/",)) for k, v in (("missing", ""), ("commented required", "# " + s))),
-            *((k, VALID_TEXT.replace(s, v), (f"line 8: {m}",)) for k, v, m in (("unanchored", "scripts/ @fazxes\n", "unanchored pattern 'scripts/'"), ("extra owner", "/scripts/ @fazxes @other\n", "extra owner for '/scripts/': ('@fazxes', '@other')"), ("wrong owner", "/scripts/ @other\n", "wrong owner for '/scripts/': ('@other',)"))),
-            *((f"owner:{o}", VALID_TEXT.replace(s, f"/scripts/ {o}\n"), (f"line 8: malformed owner token {o!r}",)) for o in ("fazxes", "owner@example.com")),
-            ("subpath override", VALID_TEXT + "/scripts/sub @other\n", ("line 12: overrides '/scripts/' via '/scripts/sub' with ('@other',)",)),
-            ("ownerless override", VALID_TEXT + "/sdk/sub\n", ("line 12: ownerless rule '/sdk/sub'", "line 12: overrides '/sdk/' via '/sdk/sub' with ()")),
-            ("duplicate", VALID_TEXT + s, ("line 12: duplicate pattern '/scripts/' (first on line 8)",)),
+            *((k, VALID_TEXT.replace(s, v), (f"line {sl}: {m}",)) for k, v, m in (("unanchored", "scripts/ @fazxes\n", "unanchored pattern 'scripts/'"), ("extra owner", "/scripts/ @fazxes @other\n", "extra owner for '/scripts/': ('@fazxes', '@other')"), ("wrong owner", "/scripts/ @other\n", "wrong owner for '/scripts/': ('@other',)"))),
+            *((f"owner:{o}", VALID_TEXT.replace(s, f"/scripts/ {o}\n"), (f"line {sl}: malformed owner token {o!r}",)) for o in ("fazxes", "owner@example.com")),
+            ("subpath override", VALID_TEXT + "/scripts/sub @other\n", (f"line {al}: overrides '/scripts/' via '/scripts/sub' with ('@other',)",)),
+            ("ownerless override", VALID_TEXT + "/sdk/sub\n", (f"line {al}: ownerless rule '/sdk/sub'", f"line {al}: overrides '/sdk/' via '/sdk/sub' with ()")),
+            ("duplicate", VALID_TEXT + s, (f"line {al}: duplicate pattern '/scripts/' (first on line {sl})",)),
             ("wrong order", VALID_TEXT.replace("/README.md @fazxes\n/CONTRIBUTING.md @fazxes\n", "/CONTRIBUTING.md @fazxes\n/README.md @fazxes\n"), ("entries do not match expected order and owners",)),
             *((k, t, (m,)) for k, t, m in (("no trailing nl", VALID_TEXT.rstrip("\n"), "missing trailing newline"), ("double trailing nl", VALID_TEXT + "\n", "double trailing newline"), ("bom start", "\ufeff" + VALID_TEXT, "line 1: non-ASCII or control character"))),
-            *((k, t, (m,)) for k, t, m in (("lead rule", VALID_TEXT.replace(s, " " + s), "line 8: leading whitespace"), ("lead comment", VALID_TEXT + " # note\n", "line 12: leading whitespace"), ("trail space", VALID_TEXT.replace(s, "/scripts/ @fazxes \n"), "line 8: trailing whitespace"))),
-            *((k, VALID_TEXT.replace(s, v), ("line 8: non-canonical spacing or inline comment",)) for k, v in (("dbl space", "/scripts/  @fazxes\n"), ("inline cmt", "/scripts/ @fazxes # note\n"))),
-            *((k, VALID_TEXT.replace(s, v), ("line 8: non-ASCII or control character",)) for k, v in (("crlf", "/scripts/ @fazxes\r\n"), ("cr", "/scripts/ @fazxes\r"), ("ls", "/scripts/ @fazxes\u2028"), ("tab", "/scripts/\t@fazxes\n"), ("nbsp", "/scripts/\u00a0@fazxes\n"))),
-            *((k, VALID_TEXT + v, ("line 12: non-ASCII or control character",)) for k, v in (("bidi", "# \u202e\n"), ("nul", "# \x00\n"), ("bom cmt", "# \ufeff\n"))),
-            *((f"syntax:{p}", VALID_TEXT + f"{p} @fazxes\n", (f"line 12: unsupported syntax in {p!r}",)) for p in ("!/scripts/", r"\#note", "/[a-z]/", "/bad]/", "/scripts/*", "/src/version.zi?", "/scripts/\\", "/", "//scripts/")),
+            *((k, t, (m,)) for k, t, m in (("lead rule", VALID_TEXT.replace(s, " " + s), f"line {sl}: leading whitespace"), ("lead comment", VALID_TEXT + " # note\n", f"line {al}: leading whitespace"), ("trail space", VALID_TEXT.replace(s, "/scripts/ @fazxes \n"), f"line {sl}: trailing whitespace"))),
+            *((k, VALID_TEXT.replace(s, v), (f"line {sl}: non-canonical spacing or inline comment",)) for k, v in (("dbl space", "/scripts/  @fazxes\n"), ("inline cmt", "/scripts/ @fazxes # note\n"))),
+            *((k, VALID_TEXT.replace(s, v), (f"line {sl}: non-ASCII or control character",)) for k, v in (("crlf", "/scripts/ @fazxes\r\n"), ("cr", "/scripts/ @fazxes\r"), ("ls", "/scripts/ @fazxes\u2028"), ("tab", "/scripts/\t@fazxes\n"), ("nbsp", "/scripts/\u00a0@fazxes\n"))),
+            *((k, VALID_TEXT + v, (f"line {al}: non-ASCII or control character",)) for k, v in (("bidi", "# \u202e\n"), ("nul", "# \x00\n"), ("bom cmt", "# \ufeff\n"))),
+            *((f"syntax:{p}", VALID_TEXT + f"{p} @fazxes\n", (f"line {al}: unsupported syntax in {p!r}",)) for p in ("!/scripts/", r"\#note", "/[a-z]/", "/bad]/", "/scripts/*", "/src/version.zi?", "/scripts/\\", "/", "//scripts/")),
         )
         for case, bad, want in cases:
             with self.subTest(case=case):
