@@ -99,7 +99,7 @@ const Signal = struct {
                     return;
                 }
             },
-            else => if (comptime !builtin.cpu.arch.isWasm()) {
+            else => if (comptime !builtin.target.cpu.arch.isWasm()) {
                 io_mod.getIo().futexWake(u32, ptr, std.math.maxInt(u32));
             },
         }

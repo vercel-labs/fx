@@ -84,6 +84,7 @@
         "src/core/runner/vercel/bring_back.zig",
         "src/core/runner/vercel/credentials.zig",
         "src/core/runner/vercel/stream.zig",
+        "src/core/session/cancel_marker.zig",
         "src/core/session/command_replay_store.zig",
         "src/core/session/session_layout.zig",
         "src/core/session_manager/log.zig",
