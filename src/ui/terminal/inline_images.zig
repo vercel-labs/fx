@@ -21,7 +21,7 @@ const types = @import("../../core/shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const Environment = struct {
+const Environment = struct {
     term: ?[]const u8 = null,
     term_program: ?[]const u8 = null,
     kitty_window_id: ?[]const u8 = null,
@@ -53,7 +53,7 @@ pub fn supported() bool {
 /// `supported` for the given environment values. It names the terminals
 /// known to draw placeholder cells and fails closed for every other, since a
 /// terminal that does not would show the rows as blank or unknown characters.
-pub fn supportedFor(env: Environment) bool {
+fn supportedFor(env: Environment) bool {
     if (env.term) |term| {
         if (std.mem.eql(u8, term, "dumb")) return false;
         if (std.mem.startsWith(u8, term, "tmux") or std.mem.startsWith(u8, term, "screen")) return false;

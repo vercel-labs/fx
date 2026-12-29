@@ -163,7 +163,7 @@ pub const Inputs = struct {
 /// Parses the words after the subcommand (L1). `args[0]` must be `run`. The
 /// contract is checked first, so an older host's line gets N12 whatever its other
 /// flags are (AC-26).
-pub fn parse(arena: Allocator, args: []const []const u8) Allocator.Error!Parsed {
+fn parse(arena: Allocator, args: []const []const u8) Allocator.Error!Parsed {
     const words = try flags.sentinelWords(arena, args);
     if (!contractIsSupported(words)) return .{ .refused = .contract };
     if (args.len == 0 or !std.mem.eql(u8, args[0], "run")) {
@@ -342,7 +342,7 @@ pub const Run = struct {
 
 /// Parses `args`, the words after the subcommand, and checks the login (V1). It makes no
 /// network call.
-pub fn decide(arena: Allocator, args: []const []const u8, inputs: Inputs) !Decision {
+fn decide(arena: Allocator, args: []const []const u8, inputs: Inputs) !Decision {
     return switch (try parse(arena, args)) {
         .refused => |refused| .{ .refused = refused },
         .command => |command| switch (try checkLogin(arena, inputs, command.token_sha256)) {
@@ -1471,7 +1471,7 @@ test "the exit codes and notes of an exec outcome (V6 to V10, N3, N4, N5, N13, N
     try std.testing.expectEqual(exit_unknown, gone.code);
     try std.testing.expectEqualStrings("fx: the sandbox reached its time limit\n", gone.note);
 
-    const refused = try exitNoteOf(arena, .{ .sandbox_refused = .{ .step = "exec", .status = 410, .detail = vercel.session_ended_detail } });
+    const refused = try exitNoteOf(arena, .{ .sandbox_refused = .{ .step = "exec", .status = 410, .detail = "the session ended before the command started; run it again" } });
     try std.testing.expectEqual(exit_did_not_run, refused.code);
     try std.testing.expectEqualStrings("fx: did not run: the Vercel sandbox could not start: 410 the session ended before the command started; run it again\n", refused.note);
 
@@ -1574,8 +1574,7 @@ const SignalledRun = struct {
     ended: std.Io.Event = .unset,
 
     fn go(job: *SignalledRun) void {
-        const limits: vercel.ExecLimits = .{ .first_line_ms = 2_000, .extend_every_ms = 60 * 60 * 1000, .reattach_pause_ms = 1 };
-        job.outcome = vercel.runExec(job.context, job.session, job.request, .{ .stdout = job.stdout, .stderr = job.stderr }, limits);
+        job.outcome = vercel.runExec(job.context, job.session, job.request, .{ .stdout = job.stdout, .stderr = job.stderr }, .{ .first_line_ms = 2_000, .extend_every_ms = 60 * 60 * 1000, .reattach_pause_ms = 1 });
         job.ended.set(io_mod.getIo());
     }
 

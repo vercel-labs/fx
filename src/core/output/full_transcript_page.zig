@@ -32,23 +32,6 @@ pub const SourceRange = struct {
     }
 };
 
-/// The page's range when every entry costs one.
-pub fn sourceRange(request: Request, total_entries: usize) SourceRange {
-    return weightedSourceRange(request, UnitCosts{ .total = total_entries });
-}
-
-const UnitCosts = struct {
-    total: usize,
-
-    pub fn len(self: UnitCosts) usize {
-        return self.total;
-    }
-
-    pub fn cost(_: UnitCosts, _: usize) usize {
-        return 1;
-    }
-};
-
 /// The page's range when entries cost what they add to the page's render.
 /// `entries` has `len()` and `cost(index)`, and no entry costs more than
 /// `max_source_entries`, the page's budget. A page takes entries until it
@@ -137,33 +120,45 @@ pub fn nextAnchor(range: SourceRange, total_entries: usize) ?Anchor {
     return .{ .entry_index = range.end };
 }
 
+const TestUnitCosts = struct {
+    total: usize,
+
+    pub fn len(self: TestUnitCosts) usize {
+        return self.total;
+    }
+
+    pub fn cost(_: TestUnitCosts, _: usize) usize {
+        return 1;
+    }
+};
+
 test "full transcript page range stays bounded at the tail" {
     const request = Request{
         .content_revision = 41,
         .cols = 80,
         .anchor = .tail,
     };
-    const range = sourceRange(request, 10_000);
+    const range = weightedSourceRange(request, TestUnitCosts{ .total = 10_000 });
 
     try std.testing.expectEqual(@as(usize, 10_000), range.end);
     try std.testing.expectEqual(max_source_entries, range.len());
 }
 
 test "full transcript page range centers an entry without crossing bounds" {
-    const middle = sourceRange(.{
+    const middle = weightedSourceRange(.{
         .content_revision = 42,
         .cols = 120,
         .anchor = .{ .entry_index = 5_000 },
-    }, 10_000);
+    }, TestUnitCosts{ .total = 10_000 });
     try std.testing.expect(middle.start <= 5_000);
     try std.testing.expect(middle.end > 5_000);
     try std.testing.expectEqual(max_source_entries, middle.len());
 
-    const head = sourceRange(.{
+    const head = weightedSourceRange(.{
         .content_revision = 42,
         .cols = 120,
         .anchor = .{ .entry_index = 0 },
-    }, 3);
+    }, TestUnitCosts{ .total = 3 });
     try std.testing.expectEqual(SourceRange{ .start = 0, .end = 3 }, head);
 }
 
@@ -192,7 +187,7 @@ test "a weighted page with unit costs is the count page" {
         for (anchors) |anchor| {
             const request = Request{ .content_revision = 1, .cols = 80, .anchor = anchor };
             const weighted = weightedSourceRange(request, TestCosts{ .costs = ones[0..total] });
-            try std.testing.expectEqual(sourceRange(request, total), weighted);
+            try std.testing.expectEqual(weightedSourceRange(request, TestUnitCosts{ .total = total }), weighted);
         }
     }
 }
@@ -344,12 +339,12 @@ test "an archive page ranges over its own cycle's entries" {
         .cols = 80,
         .anchor = .{ .archive = .{ .back = 2, .entry_index = std.math.maxInt(usize) } },
     };
-    const tail = sourceRange(request, 1000);
+    const tail = weightedSourceRange(request, TestUnitCosts{ .total = 1000 });
     try std.testing.expectEqual(@as(usize, 1000), tail.end);
     try std.testing.expectEqual(max_source_entries, tail.len());
     var middle = request;
     middle.anchor.archive.entry_index = 500;
-    const range = sourceRange(middle, 1000);
+    const range = weightedSourceRange(middle, TestUnitCosts{ .total = 1000 });
     try std.testing.expect(range.start <= 500 and 500 < range.end);
     try std.testing.expect(!sameRequest(request, middle));
 }

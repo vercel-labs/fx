@@ -34,10 +34,10 @@ pub const max_title_bytes = 1024;
 /// request, less room for the fields it writes around the form, such as
 /// ACP's session and tool call ids, at most 256 bytes each before JSON
 /// escapes, and its "fx asks: " lead.
-pub const max_request_bytes = @min((elicitation.Limits{}).max_request_bytes, (mrtr.Limits{}).max_json_bytes) - host_fields_bytes;
+const max_request_bytes = @min((elicitation.Limits{}).max_request_bytes, (mrtr.Limits{}).max_json_bytes) - host_fields_bytes;
 const host_fields_bytes = 4 * 1024;
 
-pub const RequestError = Allocator.Error || error{
+const RequestError = Allocator.Error || error{
     /// A question, an option label, the message, or the whole request is
     /// longer than the form shows in full.
     QuestionsTooLong,
@@ -120,7 +120,7 @@ fn writeMessage(writer: *std.Io.Writer, entries: []const types.QuestionBatchEntr
     }
 }
 
-pub const Reply = union(enum) {
+const Reply = union(enum) {
     /// One answer for each question, in order, owned by the caller.
     answered: [][]u8,
     /// The user declined or cancelled the form.

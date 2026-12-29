@@ -374,17 +374,17 @@ pub fn StringArrayMap(comptime V: type) type {
 
         pub const empty: Self = .{};
 
-        pub const KV = struct {
+        const KV = struct {
             key: []const u8,
             value: V,
         };
 
-        pub const Entry = struct {
+        const Entry = struct {
             key_ptr: *[]const u8,
             value_ptr: *V,
         };
 
-        pub const GetOrPutResult = struct {
+        const GetOrPutResult = struct {
             key_ptr: *[]const u8,
             value_ptr: *V,
             found_existing: bool,
@@ -407,7 +407,7 @@ pub fn StringArrayMap(comptime V: type) type {
             }
         };
 
-        pub const KeyIterator = struct {
+        const KeyIterator = struct {
             keys_slice: [][]const u8,
             idx: usize = 0,
 
@@ -419,7 +419,7 @@ pub fn StringArrayMap(comptime V: type) type {
             }
         };
 
-        pub const ValueIterator = struct {
+        const ValueIterator = struct {
             vals_slice: []V,
             idx: usize = 0,
 

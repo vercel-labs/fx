@@ -20,7 +20,6 @@ const row_text = @import("../../ui/footer/row_text.zig");
 /// Decides tool membership for `tool_set.narrow` from a profile.
 const ProfileTools = struct {
     profile: *const profiles.Profile,
-    role: profiles.Role,
     /// The built-in tools the run offers through toolbox.
     behind: []const []const u8,
 
@@ -335,7 +334,6 @@ pub fn Runtime(comptime App: type) type {
             const held = &agent.profile;
             agent.profile_tools = try tool_set.narrow(held.arena.?.allocator(), base_tools, ProfileTools{
                 .profile = &held.profile,
-                .role = .main,
                 .behind = if (comptime @hasField(App, "toolbox_behind")) app.toolbox_behind.slice() else &toolbox.default_behind,
             });
         }

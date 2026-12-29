@@ -244,7 +244,7 @@ pub const Catalog = struct {
         return c.availability(access, name);
     }
 
-    pub fn validateTool(c: *Catalog, arena: Allocator, name: []const u8, arguments_json: []const u8, access: Access, cancel: Cancel) !tool_mcp_runtime.ValidationResult {
+    fn validateTool(c: *Catalog, arena: Allocator, name: []const u8, arguments_json: []const u8, access: Access, cancel: Cancel) !tool_mcp_runtime.ValidationResult {
         if (!c.mayAllow(access)) return .not_available;
         c.ensure(name, access, cancel) catch |err| switch (err) {
             error.OutOfMemory, error.Cancelled => return err,
@@ -259,7 +259,7 @@ pub const Catalog = struct {
     }
 
     /// Null when no server has the tool.
-    pub fn callTool(
+    fn callTool(
         c: *Catalog,
         arena: Allocator,
         name: []const u8,
@@ -409,7 +409,7 @@ pub const Catalog = struct {
         return tool_search.withUnavailable(alloc, page, reasons.items, max_bytes);
     }
 
-    pub fn toolSchema(
+    fn toolSchema(
         c: *Catalog,
         alloc: Allocator,
         name: []const u8,
@@ -473,7 +473,7 @@ pub const Catalog = struct {
     }
 
     /// Whether an advertised tool is still the one the model was shown.
-    pub fn snapshotToolDefinition(
+    fn snapshotToolDefinition(
         c: *Catalog,
         alloc: Allocator,
         name: []const u8,
@@ -878,7 +878,7 @@ pub const Catalog = struct {
     /// list that could hold `name` and does not is read again first, unless its server failed or needs a login, so
     /// no lookup waits on a server that is down. A missing tool carries the words a toolbox open of it gives: why
     /// its server is unavailable, or none when `access` may not hear it. Everything is owned by `alloc`.
-    pub fn permissionOf(c: *Catalog, alloc: Allocator, name: []const u8, rules: types.PermissionRuleSet, access: Access, cancel: Cancel) tool_mcp_runtime.LookupError!tool_mcp_runtime.PermissionLookup {
+    fn permissionOf(c: *Catalog, alloc: Allocator, name: []const u8, rules: types.PermissionRuleSet, access: Access, cancel: Cancel) tool_mcp_runtime.LookupError!tool_mcp_runtime.PermissionLookup {
         // A subagent's view from before the servers changed allows nothing, so no list is read for it; it hears the
         // cause its open and its call hear (`tool_mcp_runtime.staleViewRefusalTexts`), so it can start again.
         if (c.accessChanged(access)) {
@@ -1328,7 +1328,6 @@ const Asking = struct {
         if (!self.responder.legacy_url_manual_completion) return self.waitForUrls(signal, origin.deadline_ms);
         const answer = try self.respond(alloc, origin, .{
             .input_requests_json = question.input_requests_json,
-            .legacy_retry_without_responses = true,
             .legacy_url_phase = .await_completion,
             .legacy_url_completion_signal = signal,
         }, question.server);
@@ -1413,7 +1412,6 @@ fn render(arena: Allocator, server: []const u8, name: []const u8, answer: runtim
         .tool_name = name,
         .response = response,
         .max_tool_result_bytes = max_bytes,
-        .protocol = .modern,
         .view = view,
     });
 }
@@ -2913,7 +2911,7 @@ test "a tool name is blamed on the server it is bound to, or the one server that
     const a = arena.allocator();
 
     // The two names overlap, so their tools have hashed aliases (`tool_names.Registry`). linear_dev's own tool is found.
-    const dev_echo = try tool_names.hashedAliasOf(a, "linear_dev", "echo");
+    const dev_echo = (try c.names.peek(a, .{}, "linear_dev", "echo")).?;
     const listed = (try c.toolSchema(a, dev_echo, .{}, .{}, .unrestricted, null)).?;
     try testing.expect(listed == .selected);
     // A name that linear_dev's list lacks could be `gone` of linear_dev or `dev_gone` of linear. No list or alias binds it,
@@ -2987,7 +2985,12 @@ test "a name no list holds refreshes each server whose name could own it, and a 
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const dev_echo = try tool_names.hashedAliasOf(a, "linear_dev", "echo");
+    const dev_echo = blk: {
+        var names = tool_names.Registry.init(a);
+        defer names.deinit();
+        try names.setServers(&.{ "linear", "linear_dev" });
+        break :blk (try names.peek(a, .{}, "linear_dev", "echo")).?;
+    };
     {
         // Nothing binds the name, so `linear` is asked first and does not hold it, and `linear_dev` is asked next and does.
         var r: Runtime = undefined;
