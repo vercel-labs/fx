@@ -230,6 +230,7 @@ jobs:
             tests/tla/gateway_charge/check.sh
             tests/tla/gateway_open/check.sh
             tests/tla/hooks/check.sh
+            tests/tla/live_row/check.sh
             tests/tla/live_steering/check.sh
             tests/tla/managed_execution/check.sh
             tests/tla/mcp_call/check.sh
@@ -1073,6 +1074,22 @@ jobs:
 
       - name: Walk the compaction row's number along its model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/compaction_progress/driver.ts --self-check
+
+  tla-live-row:
+    name: TLA+ live row model
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-live-row')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check the live and finished turn-status row and its planted mutants
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/live_row/check.sh
 
   tla-live-steering:
     name: TLA+ live steering model and driver
@@ -4809,6 +4826,7 @@ jobs:
       - tla-gateway-open
       - tla-session-title
       - tla-compaction-progress
+      - tla-live-row
       - tla-live-steering
       - tla-talker-model
       - tla-talker-driver

@@ -289,6 +289,29 @@
       ],
       "why": "User hooks and folder trust model."
     },
+    "tla-live-row": {
+      "covers": [
+        "src/core/output/activity_status.zig",
+        "src/ui/footer/render_input.zig",
+        "src/ui/render_engine/frame_layout.zig",
+        "src/ui/render_engine/paint_plan.zig",
+        "src/ui/transcript/shimmer_runtime.zig",
+        "src/ui/transcript/resume_projection.zig",
+        "src/core/app/app_monitor_runtime.zig",
+        "src/core/app/app_callbacks.zig",
+        "src/core/app/app_render_runtime.zig"
+      ],
+      "own": [
+        "tests/tla/live_row/",
+        "tests/tla/lib/",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh"
+      ],
+      "jobs": [
+        "tla-live-row"
+      ],
+      "why": "Two-row live and finished turn-status model and planted mutants."
+    },
     "tla-live-steering": {
       "covers": [
         "src/core/live_steering/"
