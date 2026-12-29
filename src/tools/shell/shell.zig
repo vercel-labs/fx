@@ -396,7 +396,7 @@ fn runnerValueProblem(ctx: tool_dispatch.DispatchContext, args_json: []const u8)
     if (comptime !has_runner) return null;
     if (ctx.sandbox_policy == null) return null;
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
-    defer mem_utils.deinit_arena(arena_state);
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const arena = arena_state.allocator();
     const raw = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -557,7 +557,7 @@ fn decodeInputFor(
 ) tool_dispatch.DispatchError!?tool_dispatch.ToolInput {
     const ctx: tool_dispatch.DispatchContext = .{ .allocator = alloc };
     var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
-    defer mem_utils.deinit_arena(arena_state);
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const arena = arena_state.allocator();
     var raw = std.json.parseFromSliceLeaky(
         std.json.Value,
@@ -718,7 +718,7 @@ fn requestCorrectionFor(
     runner_field: bool,
 ) Allocator.Error![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(scratch_alloc);
-    defer mem_utils.deinit_arena(arena_state);
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const arena = arena_state.allocator();
     if (args_json.len > 16 * 1024) {
         return correction_json(alloc, &.{"Arguments are too large to suggest a repair; submit the intended action with only its required fields."}, null);
@@ -1018,7 +1018,7 @@ pub fn validate(
 ) tool_dispatch.DispatchError!?[]u8 {
     const input = erased.as(OwnedInput).value;
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
-    defer mem_utils.deinit_arena(arena_state);
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const arena = arena_state.allocator();
     const refusal = switch (input.action) {
         .run => try validateRun(ctx, arena, input),
@@ -1098,7 +1098,7 @@ fn callRun(
     // command runs under the startup files its approval was given for.
     if (input.reload) shell_snapshot.processOwner().markDirty(.agent_reload);
     var request_arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
-    defer mem_utils.deinit_arena(request_arena_state);
+    defer mem_utils.deinit_arena_ref(&request_arena_state);
     const request_arena = request_arena_state.allocator();
     const cwd = resolveCwd(request_arena, ctx, input.cwd, true) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -2139,7 +2139,7 @@ fn placementFailure(
     if (comptime !has_runner) return unavailable(ctx);
     const sandbox = ctx.sandbox_policy orelse return unavailable(ctx);
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
-    defer mem_utils.deinit_arena(arena_state);
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const texts = try tool_admission.placeErrorText(arena_state.allocator(), sandbox, err, refusal, false);
     tool_admission.traceRefusal("placement", texts.model);
     if (texts.display) |plain| {
@@ -2275,7 +2275,7 @@ fn sandboxRefusal(
     if (comptime !has_runner) return null;
     const sandbox = ctx.sandbox_policy orelse return null;
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
-    defer mem_utils.deinit_arena(arena_state);
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const refusal = (try tool_admission.shellRunRefusalTexts(
         arena_state.allocator(),
         sandbox,
@@ -2309,7 +2309,7 @@ fn callTtyRun(
     };
     defer ctx.allocator.free(@constCast(cwd));
     var shell_arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
-    defer mem_utils.deinit_arena(shell_arena_state);
+    defer mem_utils.deinit_arena_ref(&shell_arena_state);
     // Admission refused every non-local tty run before this point, so the
     // placement that gives the reason is local.
     var refusal: sandbox_runner.Refusal = .{};

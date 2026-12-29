@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const app_host_calls = @import("app_host_calls.zig");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -239,7 +240,7 @@ fn providerCatalogFailureText(
     const reason = try catalog_failure_text.reason(alloc, target, failure, .{ .surface = .tui, .source = source });
     defer alloc.free(reason);
     const lead = if (post_oauth and failure.category != .cancellation) "Subscription sign-in completed, but " else "";
-    return alloc.print("{s}{s} The current provider is unchanged.", .{ lead, reason });
+    return fmt_rt.allocPrint(alloc, "{s}{s} The current provider is unchanged.", .{ lead, reason });
 }
 
 test "a provider switch that stops at the model list says why, with the HTTP status" {
@@ -313,9 +314,9 @@ fn teamSignInKeptText(
         .refused => {
             const refusal = try teamRefusalText(alloc, team);
             defer alloc.free(refusal);
-            return alloc.print("{s} The current team is unchanged.", .{refusal});
+            return fmt_rt.allocPrint(alloc, "{s} The current team is unchanged.", .{refusal});
         },
-        .usable, .unchecked, .busy => return alloc.print("The sign-in finished, but fx kept the current team.", .{}),
+        .usable, .unchecked, .busy => return fmt_rt.allocPrint(alloc, "The sign-in finished, but fx kept the current team.", .{}),
     }
 }
 
@@ -339,7 +340,7 @@ fn teamsLostText(
         lost += 1;
     }
     if (lost == 0) return null;
-    return try alloc.print("With the new login, fx cannot use {s} as before: {s}.", .{ if (lost == 1) "this team" else "these teams", text.written() });
+    return try fmt_rt.allocPrint(alloc, "With the new login, fx cannot use {s} as before: {s}.", .{ if (lost == 1) "this team" else "these teams", text.written() });
 }
 
 fn teamWithId(teams: []const login_flow.Team, id: []const u8) ?login_flow.Team {
@@ -370,7 +371,7 @@ fn noUsableTeamText(alloc: std.mem.Allocator, teams: []const login_flow.Team) st
         const refused = team.state.refused;
         text.writer.print("\n{f}: {s}", .{ text_utils.terminalSafe(team.name), team_readiness.rowMark(team.state) }) catch return error.OutOfMemory;
         switch (refused.reason) {
-            .no_access, .refused => text.writer.print(" (HTTP {d})", .{refused.http_status}) catch return error.OutOfMemory,
+            .no_access, .refused => fmt_rt.print(&text.writer, " (HTTP {d})", .{refused.http_status}) catch return error.OutOfMemory,
             // The mark already names the status, or there is none to name.
             .login_not_accepted_here, .no_models => {},
         }
@@ -1276,7 +1277,8 @@ pub fn Runtime(comptime App: type) type {
                     }
                     var unavailable = app.auth.pickerView().unavailable_sources.iterator();
                     while (unavailable.next()) |source| {
-                        const body = try app.alloc.print(
+                        const body = try fmt_rt.allocPrint(
+                            app.alloc,
                             "{s} is unavailable. Check the saved credential or choose another option.",
                             .{credentials.sourceLabel(source)},
                         );
@@ -1596,7 +1598,7 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             try app.auth.refreshSourceInventory(app.alloc);
             const connected_body = if (safe_email.len > 0)
-                try app.alloc.print("Google AI Ultra plan connected ({s}).", .{safe_email})
+                try fmt_rt.allocPrint(app.alloc, "Google AI Ultra plan connected ({s}).", .{safe_email})
             else
                 try app.alloc.dupe(u8, "Google AI Ultra plan connected.");
             defer app.alloc.free(connected_body);
@@ -1767,7 +1769,7 @@ pub fn Runtime(comptime App: type) type {
         /// A key save that a newer choice or a change of routing replaced: the
         /// key is stored, and the agent keeps its provider and credential.
         fn writeKeyStoredOnlyNotice(app: *App, comptime saved_where: []const u8, backend: []const u8) !void {
-            const body = try app.alloc.print(saved_where ++ " Your later choice stays in use.", .{backend});
+            const body = try fmt_rt.allocPrint(app.alloc, saved_where ++ " Your later choice stays in use.", .{backend});
             defer app.alloc.free(body);
             try app.writeDomainNotice(.{ .topic = "auth", .tone = .neutral, .body = body }, true);
         }
@@ -1792,7 +1794,8 @@ pub fn Runtime(comptime App: type) type {
                     if (!saved.adopted) return writeKeyStoredOnlyNotice(app, "Saved the API key to {s}.", credentials.storedKeyBackendLabel());
                     applyCredentialChange(app, saved.changed);
                     rememberCredentialSource(app, .stored_key);
-                    const body = try app.alloc.print(
+                    const body = try fmt_rt.allocPrint(
+                        app.alloc,
                         "Saved the API key to {s} and made it active.",
                         .{credentials.storedKeyBackendLabel()},
                     );
@@ -1814,7 +1817,7 @@ pub fn Runtime(comptime App: type) type {
                 .gateway_unavailable => |cause| {
                     const reason = if (cause) |err| auth_runtime.signInFailureReason(.stored_key, err) else null;
                     const body = if (reason) |text|
-                        try app.alloc.print("Could not verify that API key with AI Gateway: {s}. Nothing was stored.", .{text})
+                        try fmt_rt.allocPrint(app.alloc, "Could not verify that API key with AI Gateway: {s}. Nothing was stored.", .{text})
                     else
                         try app.alloc.dupe(u8, "Could not verify that API key with AI Gateway. Nothing was stored.");
                     defer app.alloc.free(body);
@@ -1830,7 +1833,8 @@ pub fn Runtime(comptime App: type) type {
                     .body = credentials.keychain_gateway_key_unsupported_message,
                 }, true),
                 .store_failed => {
-                    const body = try app.alloc.print(
+                    const body = try fmt_rt.allocPrint(
+                        app.alloc,
                         "Could not save the API key to {s}. Nothing was stored.",
                         .{credentials.storedKeyBackendLabel()},
                     );
@@ -1842,7 +1846,8 @@ pub fn Runtime(comptime App: type) type {
                     }, true);
                 },
                 .reload_failed => {
-                    const body = try app.alloc.print(
+                    const body = try fmt_rt.allocPrint(
+                        app.alloc,
                         "Saved the API key to {s}, but could not make it active.",
                         .{credentials.storedKeyBackendLabel()},
                     );
@@ -1855,7 +1860,7 @@ pub fn Runtime(comptime App: type) type {
                 },
                 .saved_while_endpoint_set => {
                     rememberCredentialSource(app, .stored_key);
-                    const body = try app.alloc.print("Saved the API key to {s}.", .{credentials.storedKeyBackendLabel()});
+                    const body = try fmt_rt.allocPrint(app.alloc, "Saved the API key to {s}.", .{credentials.storedKeyBackendLabel()});
                     defer app.alloc.free(body);
                     try app.writeDomainNotice(.{ .topic = "auth", .tone = .neutral, .body = body }, true);
                     try writeGatewayEndpointNote(app, gateway_endpoint.inUseNote());
@@ -1881,7 +1886,8 @@ pub fn Runtime(comptime App: type) type {
                     .body = credentials.keychain_gemini_key_unsupported_message,
                 }, true),
                 .gemini_store_failed => {
-                    const body = try app.alloc.print(
+                    const body = try fmt_rt.allocPrint(
+                        app.alloc,
                         "Could not save the Gemini API key to {s}. Nothing was stored.",
                         .{gemini_api_key.backendLabel()},
                     );
@@ -1893,7 +1899,8 @@ pub fn Runtime(comptime App: type) type {
                     }, true);
                 },
                 .gemini_reload_failed => {
-                    const body = try app.alloc.print(
+                    const body = try fmt_rt.allocPrint(
+                        app.alloc,
                         "Saved the Gemini API key to {s}, but could not make it active.",
                         .{gemini_api_key.backendLabel()},
                     );
@@ -1957,7 +1964,8 @@ pub fn Runtime(comptime App: type) type {
         pub fn applySourceChoice(app: *App, agent: *AppAgent, source: credentials.Source) !SourceChoice {
             noteProviderChoice(app);
             if (try refuseCredentialChange(app, agent, .source_choice)) return .busy;
-            const body = try app.alloc.print(
+            const body = try fmt_rt.allocPrint(
+                app.alloc,
                 "Switched credential to {s}.",
                 .{credentials.sourceLabel(source)},
             );
@@ -2166,7 +2174,7 @@ pub fn Runtime(comptime App: type) type {
                 .prepare => {},
                 .no_change => {
                     const label = if (target == .configured) target.label() else provider_catalog.label(target);
-                    const body = try app.alloc.print("Already using {s}.", .{label});
+                    const body = try fmt_rt.allocPrint(app.alloc, "Already using {s}.", .{label});
                     defer app.alloc.free(body);
                     try app.writeDomainNotice(.{
                         .topic = "provider",
@@ -2288,7 +2296,8 @@ pub fn Runtime(comptime App: type) type {
             settings: *config_runtime.Settings,
         ) !void {
             const definition = app.provider_selection.definitions.get(target.label()) orelse {
-                const body = try app.alloc.print(
+                const body = try fmt_rt.allocPrint(
+                    app.alloc,
                     "Configured provider {s} is no longer defined. The current provider is unchanged.",
                     .{target.label()},
                 );
@@ -2297,7 +2306,8 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             const model = settings.models.get(target) orelse configured_provider.firstDeclaredModel(definition) orelse {
-                const body = try app.alloc.print(
+                const body = try fmt_rt.allocPrint(
+                    app.alloc,
                     "{s} declares no models; save one under \"models\" in {s}, or add models to the connection.",
                     .{ definition.id, profile_paths.displayText("~/.fx/settings.json") },
                 );
@@ -2332,11 +2342,11 @@ pub fn Runtime(comptime App: type) type {
                     // A connection edited or removed after fx loaded the settings is named as such,
                     // in this switch's words, not a resumed session's.
                     const reason = if (config_runtime.switchConnectionNotice(failure.err)) |notice|
-                        try app.alloc.print("{s}: {s}", .{ target.label(), notice })
+                        try fmt_rt.allocPrint(app.alloc, "{s}: {s}", .{ target.label(), notice })
                     else
                         try credentialFailureText(app.alloc, failure);
                     defer app.alloc.free(reason);
-                    const body = try app.alloc.print("{s} The current provider is unchanged.", .{reason});
+                    const body = try fmt_rt.allocPrint(app.alloc, "{s} The current provider is unchanged.", .{reason});
                     defer app.alloc.free(body);
                     try writeSwitchFailure(app, agent, .{ .topic = "auth", .tone = .@"error", .body = body }, true, .provider);
                     return;
@@ -2423,7 +2433,7 @@ pub fn Runtime(comptime App: type) type {
                 auth_runtime.preparationFailureNotice(err).?
             else
                 "Authentication is unavailable. Run /provider to repair this source.";
-            return alloc.print("{s}: {s}", .{ credentials.sourceLabel(failure.source), message });
+            return fmt_rt.allocPrint(alloc, "{s}: {s}", .{ credentials.sourceLabel(failure.source), message });
         }
 
         /// What a person asks for that opens a sign-in or changes the selected credential, for the one admission
@@ -2463,7 +2473,7 @@ pub fn Runtime(comptime App: type) type {
                     else
                         null;
                     if (busy) |reason| {
-                        const body = try app.alloc.print("{s} sign-in is unavailable until active and queued work finishes.", .{signInLabel(provider)});
+                        const body = try fmt_rt.allocPrint(app.alloc, "{s} sign-in is unavailable until active and queued work finishes.", .{signInLabel(provider)});
                         defer app.alloc.free(body);
                         try app.writeDomainNotice(.{ .topic = "auth", .tone = .warning, .body = body }, true);
                         noteSignInRefused(app, agent, provider, reason);
@@ -2974,7 +2984,7 @@ pub fn Runtime(comptime App: type) type {
                     try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = token_pass.default_model_notice }, true);
                 },
                 .builtin_default => {
-                    const body = try app.alloc.print(token_pass.not_active_notice_format, .{model});
+                    const body = try fmt_rt.allocPrint(app.alloc, token_pass.not_active_notice_format, .{model});
                     defer app.alloc.free(body);
                     try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = body }, true);
                 },
@@ -4236,23 +4246,28 @@ pub fn Runtime(comptime App: type) type {
             }
             const source_label = credentials.sourceLabel(failure.source);
             return switch (failure.reason) {
-                .invalid_credential => alloc.print(
+                .invalid_credential => fmt_rt.allocPrint(
+                    alloc,
                     "{s} sign-in expired.\npress enter to sign in again. Your prompt is saved.",
                     .{source_label},
                 ),
-                .invalid_storage => alloc.print(
+                .invalid_storage => fmt_rt.allocPrint(
+                    alloc,
                     "{s}: Saved credential storage is unavailable.\nCheck credential storage, then press enter to retry. Your prompt is saved.",
                     .{source_label},
                 ),
-                .persistence_uncertain => alloc.print(
+                .persistence_uncertain => fmt_rt.allocPrint(
+                    alloc,
                     "{s} refresh could not be saved.\npress enter to sign in again. Your prompt is saved.",
                     .{source_label},
                 ),
-                .authority_changed => alloc.print(
+                .authority_changed => fmt_rt.allocPrint(
+                    alloc,
                     "{s} account or team changed during refresh.\nReview authentication before retrying. Your prompt is saved.",
                     .{source_label},
                 ),
-                .temporary_unavailable => alloc.print(
+                .temporary_unavailable => fmt_rt.allocPrint(
+                    alloc,
                     "{s} credential refresh failed.\npress enter to retry. Your prompt is saved.",
                     .{source_label},
                 ),
@@ -4314,7 +4329,7 @@ pub fn Runtime(comptime App: type) type {
                     return;
                 }
                 const notice = auth_runtime.preparationFailureNotice(auth_runtime.preparationError(failure).?).?;
-                const body = try app.alloc.print("{s}: {s}", .{ credentials.sourceLabel(source), notice });
+                const body = try fmt_rt.allocPrint(app.alloc, "{s}: {s}", .{ credentials.sourceLabel(source), notice });
                 defer app.alloc.free(body);
                 try writeAuthNotice(app, .{ .topic = "auth", .tone = .@"error", .body = body });
                 return;
@@ -4354,9 +4369,9 @@ pub fn Runtime(comptime App: type) type {
         /// (`auth_runtime.signInFailureReason`).
         fn writeSignInFailed(app: *App, label: []const u8, source: credentials.Source, err: anyerror) !void {
             const body = if (auth_runtime.signInFailureReason(source, err)) |reason|
-                try app.alloc.print("{s} sign-in failed: {s}. The current credential is unchanged.", .{ label, reason })
+                try fmt_rt.allocPrint(app.alloc, "{s} sign-in failed: {s}. The current credential is unchanged.", .{ label, reason })
             else
-                try app.alloc.print("{s} sign-in failed. The current credential is unchanged.", .{label});
+                try fmt_rt.allocPrint(app.alloc, "{s} sign-in failed. The current credential is unchanged.", .{label});
             defer app.alloc.free(body);
             try writeAuthNotice(app, .{ .topic = "auth", .tone = .@"error", .body = body });
         }

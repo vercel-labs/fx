@@ -6216,7 +6216,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
         }
         // A model change that a PreModelSwitch hook refuses leaves the session on its current model.
         var model_arena = std.heap.ArenaAllocator.init(alloc);
-        defer mem_utils.deinit_arena(model_arena);
+        defer mem_utils.deinit_arena_ref(&model_arena);
         const old_model = try model_arena.allocator().dupe(u8, session.model);
         if (!std.mem.eql(u8, old_model, value)) {
             const decision = modelSwitchDecision(state, model_arena.allocator(), alloc, session, old_model, value);
@@ -6971,7 +6971,7 @@ fn modelSwitchDecision(
 fn announceModelSwitch(state: *ServerState, alloc: Allocator, session: *ActiveSessionState, old_model: []const u8, new_model: []const u8) void {
     if (comptime host_target.is_wasm) return;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(arena_state);
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const notices = runtime_user_hooks.postModelSwitch(connectionLifecycle(state, session, alloc), arena_state.allocator(), old_model, new_model);
     prompt_handler.sendSettingsHookNotices(state, alloc, session.session_id, notices);
 }
@@ -7065,7 +7065,7 @@ fn speedChangeAllowed(
     if (enabled == current) return true;
     if (enabled and !try speedSupported(state, alloc, msg, session, setting)) return false;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(arena_state);
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const decision = settingChangeDecision(state, arena_state.allocator(), alloc, session, speedHookFields(setting, enabled));
     prompt_handler.sendSettingsHookNotices(state, alloc, session.session_id, decision.notices);
     if (decision.refusal) |notice| {
@@ -7119,7 +7119,7 @@ fn effortChangeAllowed(
     };
     if (std.mem.eql(u8, effort.label(), current.label())) return true;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(arena_state);
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const decision = settingChangeDecision(
         state,
         arena_state.allocator(),
@@ -7158,7 +7158,7 @@ fn selectSessionMode(
     };
     if (spec.permission_mode != current) {
         var arena_state = std.heap.ArenaAllocator.init(alloc);
-        defer mem_utils.deinit_arena(arena_state);
+        defer mem_utils.deinit_arena_ref(&arena_state);
         const decision = permissionModeDecision(state, arena_state.allocator(), alloc, session, current, spec.permission_mode);
         prompt_handler.sendSettingsHookNotices(state, alloc, session.session_id, decision.notices);
         if (decision.refusal) |notice| {

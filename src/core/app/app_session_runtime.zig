@@ -6835,7 +6835,7 @@ pub fn Runtime(comptime App: type) type {
                 /// finished row puts first.
                 fn attachSessionCommandDisplay(self: *Self, entry_id: u32, call: types.ToolCall, label: []const u8) void {
                     var scratch_state = std.heap.ArenaAllocator.init(self.projection.alloc);
-                    defer mem_utils.deinit_arena(scratch_state);
+                    defer mem_utils.deinit_arena_ref(&scratch_state);
                     const scratch = scratch_state.allocator();
                     const reflow = historicalSessionReflow(scratch, self.app.toolRegistry(agents.screenAgentOf(self.app)), self.labels, call) orelse {
                         debug_trace.logf(
@@ -7214,7 +7214,7 @@ pub fn Runtime(comptime App: type) type {
             result: types.PersistedToolResult,
         ) Allocator.Error!void {
             var scratch_state = std.heap.ArenaAllocator.init(app.alloc);
-            defer mem_utils.deinit_arena(scratch_state);
+            defer mem_utils.deinit_arena_ref(&scratch_state);
             const scratch = scratch_state.allocator();
             const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch return;
             if (!tooling_presentation.isCapturedCommandCall(app.toolRegistry(agents.screenAgentOf(app)), call, args)) return;
@@ -7867,7 +7867,7 @@ pub fn Runtime(comptime App: type) type {
             labels: *HistoricalSessionLabels,
         ) !void {
             var action_arena = std.heap.ArenaAllocator.init(app.alloc);
-            defer mem_utils.deinit_arena(action_arena);
+            defer mem_utils.deinit_arena_ref(&action_arena);
             const call = try shownHistoricalCall(app, agent, action_arena.allocator(), model_call);
             const action = try app.describeToolActionDeniedWithAdvertised(
                 agent,
@@ -7973,7 +7973,7 @@ pub fn Runtime(comptime App: type) type {
             labels: *HistoricalSessionLabels,
         ) !bool {
             var action_arena = std.heap.ArenaAllocator.init(app.alloc);
-            defer mem_utils.deinit_arena(action_arena);
+            defer mem_utils.deinit_arena_ref(&action_arena);
             const arena = action_arena.allocator();
             const call = try namedHistoricalCall(app, agent, sink, arena, try shownHistoricalCall(app, agent, arena, model_call));
             const target = if (cancelled_wait) |wait|
@@ -8205,7 +8205,7 @@ pub fn Runtime(comptime App: type) type {
             const permission_denial_reason = tool_result_errors.toolPermissionDenialReason(result.output);
 
             var action_arena = std.heap.ArenaAllocator.init(app.alloc);
-            defer mem_utils.deinit_arena(action_arena);
+            defer mem_utils.deinit_arena_ref(&action_arena);
             const action_target = historicalSessionTarget(action_arena.allocator(), app.toolAdvertisementSet(agent).registry, labels, call) orelse
                 try tool_presentation.readToolResultDisplayTarget(
                     action_arena.allocator(),
@@ -8564,7 +8564,7 @@ pub fn Runtime(comptime App: type) type {
             errdefer if (owns_payload) diff.freeDiffEntryPayload(std.heap.c_allocator, payload);
 
             var action_arena = std.heap.ArenaAllocator.init(app.alloc);
-            defer mem_utils.deinit_arena(action_arena);
+            defer mem_utils.deinit_arena_ref(&action_arena);
             const base = try app.describeToolActionCompletedWithAdvertised(
                 agent,
                 action_arena.allocator(),
@@ -8614,7 +8614,7 @@ pub fn Runtime(comptime App: type) type {
                 !@hasDecl(App, "writeHistoricalQuestionResolution")) return false;
 
             var answer_arena = std.heap.ArenaAllocator.init(app.alloc);
-            defer mem_utils.deinit_arena(answer_arena);
+            defer mem_utils.deinit_arena_ref(&answer_arena);
             const answers = (try question_answer.decodeJson(
                 answer_arena.allocator(),
                 result.output,

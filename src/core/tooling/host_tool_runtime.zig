@@ -54,7 +54,7 @@ pub const Runtime = struct {
         const arena = try backing.create(std.heap.ArenaAllocator);
         errdefer backing.destroy(arena);
         arena.* = std.heap.ArenaAllocator.init(backing);
-        errdefer mem_utils.deinit_arena(arena.*);
+        errdefer mem_utils.deinit_arena_ref(arena);
         const alloc = arena.allocator();
 
         const tools = try alloc.alloc(tool_dispatch.Tool, tools_value.array.items.len);
@@ -161,7 +161,7 @@ pub const Runtime = struct {
     pub fn deinit(self: *Runtime) void {
         if (self.arena) |arena| {
             const backing = self.backing.?;
-            mem_utils.deinit_arena(arena.*);
+            mem_utils.deinit_arena_ref(arena);
             backing.destroy(arena);
         }
         self.* = .{};

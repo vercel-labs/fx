@@ -1822,9 +1822,9 @@ fn notFoundMessage(alloc: Allocator, content: []const u8, old_string: []const u8
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     if (span.first == span.last) {
-        try out.print(alloc, edit_failed_label ++ not_found_words ++ " in file; the closest match is line {d}.\nIt currently reads:\n", .{span.first + 1});
+        try fmt_rt.appendPrint(&out, alloc, edit_failed_label ++ not_found_words ++ " in file; the closest match is line {d}.\nIt currently reads:\n", .{span.first + 1});
     } else {
-        try out.print(alloc, edit_failed_label ++ not_found_words ++ " in file; the closest match is lines {d}-{d}.\nThey currently read:\n", .{ span.first + 1, span.last + 1 });
+        try fmt_rt.appendPrint(&out, alloc, edit_failed_label ++ not_found_words ++ " in file; the closest match is lines {d}-{d}.\nThey currently read:\n", .{ span.first + 1, span.last + 1 });
     }
     const snippet = content[span.start..span.end];
     try out.appendSlice(alloc, snippet);
@@ -1939,8 +1939,8 @@ fn appendHiddenCodepointNote(
     for (noted.items[0..noted.count], 0..) |item, i| {
         if (i > 0) try out.appendSlice(alloc, ", ");
         switch (item) {
-            .codepoint => |cp| try out.print(alloc, "U+{X:0>4}", .{cp}),
-            .invalid_byte => |byte| try out.print(alloc, "0x{X:0>2}", .{byte}),
+            .codepoint => |cp| try fmt_rt.appendPrint(out, alloc, "U+{X:0>4}", .{cp}),
+            .invalid_byte => |byte| try fmt_rt.appendPrint(out, alloc, "0x{X:0>2}", .{byte}),
         }
     }
     if (noted.more) try out.appendSlice(alloc, ", ...");
@@ -1953,9 +1953,9 @@ fn notUniqueMessage(alloc: Allocator, content: []const u8, old_string: []const u
     const found = occurrenceLines(content, old_string);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
-    try out.print(alloc, edit_failed_label ++ not_unique_words ++ "{d} occurrences, on line{s} ", .{ occurrence_count, if (found.count == 1) "" else "s" });
+    try fmt_rt.appendPrint(&out, alloc, edit_failed_label ++ not_unique_words ++ "{d} occurrences, on line{s} ", .{ occurrence_count, if (found.count == 1) "" else "s" });
     for (found.numbers[0..found.count], 0..) |number, i| {
-        try out.print(alloc, "{s}{d}", .{ if (i == 0) "" else ", ", number });
+        try fmt_rt.appendPrint(&out, alloc, "{s}{d}", .{ if (i == 0) "" else ", ", number });
     }
     if (found.more) try out.appendSlice(alloc, ", ...");
     try out.appendSlice(alloc, "), provide more context");
@@ -2019,9 +2019,9 @@ fn appendOccurrenceSnippets(alloc: Allocator, out: *std.ArrayList(u8), content: 
         const first_line = 1 + std.mem.count(u8, content[0..begin], "\n");
         const last_line = first_line + std.mem.count(u8, content[begin..end], "\n");
         if (first_line == last_line) {
-            try out.print(alloc, "\nLine {d} reads:\n", .{first_line});
+            try fmt_rt.appendPrint(out, alloc, "\nLine {d} reads:\n", .{first_line});
         } else {
-            try out.print(alloc, "\nLines {d}-{d} read:\n", .{ first_line, last_line });
+            try fmt_rt.appendPrint(out, alloc, "\nLines {d}-{d} read:\n", .{ first_line, last_line });
         }
         try out.appendSlice(alloc, content[begin..end]);
         shown += 1;

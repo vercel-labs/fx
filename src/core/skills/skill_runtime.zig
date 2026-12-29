@@ -3480,7 +3480,7 @@ pub fn buildSkillPrompt(
     var visible: std.ArrayList(Skill) = .empty;
     defer visible.deinit(alloc);
     var identity_scratch = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(identity_scratch);
+    defer mem_utils.deinit_arena_ref(&identity_scratch);
     var withheld: usize = 0;
     for (skills) |skill| {
         if (!try tool_result_limits.modelProjectionPreservesText(identity_scratch.allocator(), skill.name) or
