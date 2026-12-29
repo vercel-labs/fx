@@ -5848,7 +5848,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     async (succeeds) => {
       const o56 = "anthropic/claude-opus-5.6";
       const o55 = "anthropic/claude-opus-5.5";
-      const notice = "! Opus 5.6 refused this. fx uses Opus 5.5 for this turn.";
+      const notice = "» Opus 5.6 refused this. fx uses Opus 5.5 for this turn.";
       const expl = "Fallback model also declined this request.";
       const ref = (explanation?: string) => () => fakeGatewaySse([{
         type: "finish",
@@ -5879,6 +5879,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(noticeIdx).toBeGreaterThanOrEqual(0);
         expect(noticeIdx).toBeLessThan(waitIdx);
         expect(waitIdx).toBeLessThan(borderIdx);
+        expect(lines.some((l) => l.startsWith("! ") && l.includes(expl)) && lines[waitIdx]!.startsWith("⚠ ")).toBe(true);
         expect(lines.slice(waitIdx + 1, borderIdx).every((l) => l.trim() === "")).toBe(true);
         expect(queuedGateway.requests.map((r) => r.headers.get("ai-language-model-id"))).toEqual([o56, o56, o56, o55]);
         await session!.sendKeys("Escape");
