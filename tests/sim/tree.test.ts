@@ -103,3 +103,20 @@ test("a hanging Fx.start ends at SIM_LIMIT_MS, retries once, and reports ERROR",
     expect(out).not.toContain("BROKEN");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("a hanging makeReady times out, kills its QEMU, and is removed from the cache so the next start retries", async () => {
+  const { Box } = await import("./box");
+  const orig = (Box as any).makeReady, prev = process.env.SIM_READY_TIMEOUT_MS;
+  let calls = 0, killed = 0;
+  process.env.SIM_READY_TIMEOUT_MS = "50";
+  (Box as any).makeReady = async (_r: string, _m: number, _d: number, _f: string, maker?: any) => {
+    if (++calls === 1) { if (maker) maker.qemu = { kill: () => { killed += 1; }, exited: Promise.resolve(0) }; await new Promise(() => {}); }
+    throw new Error("second");
+  };
+  try {
+    await expect(Box.start({ memoryMb: 12345, diskMb: 67, fx: "pr" }, "m1")).rejects.toThrow(/makeReady timed out/);
+    expect(killed).toBe(1);
+    await expect(Box.start({ memoryMb: 12345, diskMb: 67, fx: "pr" }, "m2")).rejects.toThrow("second");
+    expect(calls).toBe(2);
+  } finally { (Box as any).makeReady = orig; if (prev === undefined) delete process.env.SIM_READY_TIMEOUT_MS; else process.env.SIM_READY_TIMEOUT_MS = prev; }
+}, 1_500);

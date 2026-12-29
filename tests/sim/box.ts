@@ -27,7 +27,17 @@ export class Box {
   /// Starts a box from the saved ready moment, which the first call makes.
   static async start({ memoryMb = 512, diskMb = 256, fx = "release" }: Options = {}, id = `${process.pid}`): Promise<Box> {
     const ready = `${files}/ready-${memoryMb}-${diskMb}`;
-    if (!making.has(ready)) making.set(ready, (existsSync(`${ready}.ram`) ? Promise.resolve() : Box.makeReady(ready, memoryMb, diskMb, fx)).catch((err) => { making.delete(ready); throw err; }));
+    if (!making.has(ready)) {
+      const maker = new Box(`making-${memoryMb}-${diskMb}`, memoryMb, diskMb, fx);
+      const ms = Number(process.env.SIM_READY_TIMEOUT_MS) || 240_000;
+      let t: ReturnType<typeof setTimeout> | undefined;
+      const build = existsSync(`${ready}.ram`) ? Promise.resolve() : Box.makeReady(ready, memoryMb, diskMb, fx, maker);
+      build.catch(() => {});
+      making.set(ready, Promise.race([
+        build,
+        new Promise<never>((_, fail) => { t = setTimeout(() => { if (maker.qemu) void maker.kill().catch(() => {}); fail(new Error(`makeReady timed out after ${ms} ms`)); }, ms); }),
+      ]).catch((err) => { making.delete(ready); throw err; }).finally(() => clearTimeout(t)));
+    }
     await making.get(ready);
     const box = new Box(id, memoryMb, diskMb, fx);
     sh("cp", "--sparse=always", `${ready}.data`, box.file("data"));
@@ -35,11 +45,10 @@ export class Box {
     return box;
   }
 
-  private static async makeReady(ready: string, memoryMb: number, diskMb: number, fx: string) {
+  private static async makeReady(ready: string, memoryMb: number, diskMb: number, fx: string, box = new Box(`making-${memoryMb}-${diskMb}`, memoryMb, diskMb, fx)) {
     sh("truncate", "-s", `${diskMb}M`, `${ready}.data`);
     sh("mkfs.ext4", "-q", `${ready}.data`);
     sh("qemu-img", "create", "-q", "-f", "qcow2", "-b", `${files}/system.img`, "-F", "raw", `${ready}.system`);
-    const box = new Box(`making-${memoryMb}-${diskMb}`, memoryMb, diskMb, fx);
     await box.qemuStart(`${ready}.system`, `${ready}.data`);
     await box.until("BOX-READY\n");
     await box.run("cat /usr/bin/bun /usr/bin/tmux /usr/bin/git > /dev/null; bun --version; tmux -V; git --version; sync");
