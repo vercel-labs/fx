@@ -357,6 +357,8 @@ const Harness = struct {
     obs: ObserverCapture = undefined,
     hooks: FakeAgentRuntimeDeps,
     deny_id: ?[]const u8 = null,
+    max_tool_result_bytes: ?usize = null,
+    default_await_agent_settings: bool = false,
     wait_perm_idx: ?usize = null,
     perm_waiting: ?*std.atomic.Value(bool) = null,
     perm_release: ?*std.atomic.Value(bool) = null,
@@ -423,7 +425,7 @@ const Harness = struct {
             .max_read_file_lines = 1000,
             .max_read_file_line_len = 2000,
             .max_command_output_bytes = 64 * 1024,
-            .agent_settings = req.agent_settings,
+            .agent_settings = if (self.default_await_agent_settings and req.await_call != null) .{} else req.agent_settings,
             .api_key = "key",
             .model = "anthropic/claude-opus-4.6",
             .gateway_retry_count = 1,
@@ -525,6 +527,7 @@ const Harness = struct {
         lifecycle.user_hooks = user_hooks;
         var job = self.fixture.job();
         job.permission_mode = mode;
+        if (self.max_tool_result_bytes) |limit| job.agent_settings.max_tool_result_bytes = limit;
         var cfg: runtime_config.Config = self.fixture.config();
         cfg.workspace_root = self.ws;
         var agent: runtime_agent.Agent = .{};
@@ -1441,4 +1444,204 @@ test "deferred shell interact overlaps sibling run, keeps same-session order, an
         if (isEntryRunning(&h.runtime, "shell-1")) return error.TestSubCRunning;
         try h.obs.expectResultOrder(&.{ "s0", "int1", "stop1" });
     }
+}
+
+test "short-yield shell exiting before longer sibling returns completed output in both orders" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |short_first| {
+        var h: Harness = undefined;
+        try h.init(alloc, null);
+        defer h.deinit();
+        var g_short = try FifoGate.create(alloc, h.ws, "gs");
+        defer g_short.deinit(alloc);
+        var g_long = try FifoGate.create(alloc, h.ws, "gl");
+        defer g_long.deinit(alloc);
+        const Ctx = struct {
+            g_short: *FifoGate,
+            g_long: *FifoGate,
+            saw_held_ceiling: bool = false,
+            long_done: bool = false,
+            short_before_long: bool = false,
+            fn before(raw: ?*anyopaque, req: ToolExecutionRequest) !void {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                const aw = req.await_call orelse return;
+                if (std.mem.eql(u8, req.call.id, "s_short") and aw.call.run.ceiling_reached) {
+                    self.saw_held_ceiling = true;
+                    self.g_short.release();
+                }
+            }
+            fn onLife(raw: ?*anyopaque, ev: types.ToolLifecycleEvent) void {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                if (ev != .terminal) return;
+                if (std.mem.eql(u8, ev.terminal.id.call_id, "s_long")) self.long_done = true;
+                if (std.mem.eql(u8, ev.terminal.id.call_id, "s_short")) {
+                    self.short_before_long = !self.long_done;
+                    self.g_long.release();
+                }
+            }
+        };
+        var ctx: Ctx = .{ .g_short = &g_short, .g_long = &g_long };
+        h.cb_ctx = &ctx;
+        h.on_before = Ctx.before;
+        h.on_life = Ctx.onLife;
+        const short_call = toolCall("s_short", "shell", try shellRunArgs(h.arena(), try h.arena().print("read _ < '{s}'; printf SHORT_DONE", .{g_short.path_z}), h.ws, 1, 10_000));
+        const long_call = toolCall("s_long", "shell", try shellRunArgs(h.arena(), try h.arena().print("read _ < '{s}'; printf LONG_DONE", .{g_long.path_z}), h.ws, 10_000, 10_000));
+        const calls = if (short_first) [_]ToolCall{ short_call, long_call } else [_]ToolCall{ long_call, short_call };
+        const trace = try h.run(&calls, .yolo, "tool,managed-execution", null, null);
+        defer alloc.free(trace);
+        try std.testing.expect(ctx.saw_held_ceiling and ctx.short_before_long);
+        const res = h.results();
+        try std.testing.expectEqual(@as(usize, 2), res.len);
+        const si: usize = if (short_first) 0 else 1;
+        const li: usize = 1 - si;
+        try std.testing.expectEqualStrings("s_short", res[si].tool_call_id);
+        try std.testing.expectEqualStrings("s_long", res[li].tool_call_id);
+        try std.testing.expect(std.mem.find(u8, res[si].output, "SHORT_DONE") != null);
+        try std.testing.expect(std.mem.find(u8, res[si].output, "\"state\":\"running\"") == null);
+        try std.testing.expect(std.mem.find(u8, res[li].output, "LONG_DONE") != null);
+        try std.testing.expectEqual(@as(usize, 1), h.obs.countFor(.tool_end, "s_short"));
+        try std.testing.expectEqual(@as(usize, 1), h.obs.countFor(.tool_result, "s_short"));
+    }
+}
+
+test "short-yield shell still running yields fresh running snapshot once sibling ends" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var h: Harness = undefined;
+    try h.init(alloc, null);
+    defer h.deinit();
+    var g_mid = try FifoGate.create(alloc, h.ws, "gm");
+    defer g_mid.deinit(alloc);
+    var g_hold = try FifoGate.create(alloc, h.ws, "gh");
+    defer g_hold.deinit(alloc);
+    var g_long = try FifoGate.create(alloc, h.ws, "gl");
+    defer g_long.deinit(alloc);
+    const Ctx = struct {
+        runtime: *managed_execution.Runtime,
+        g_mid: *FifoGate,
+        g_long: *FifoGate,
+        short_id: ?[]const u8 = null,
+        fn before(raw: ?*anyopaque, req: ToolExecutionRequest) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const aw = req.await_call orelse return;
+            if (std.mem.eql(u8, req.call.id, "s_short") and aw.call.run.ceiling_reached and self.short_id == null) {
+                self.short_id = aw.call.handle_id;
+                self.g_mid.release();
+            }
+            if (self.short_id) |sid| {
+                if ((self.runtime.pendingOutputBytesFor(sid) orelse 0) >= "LATE_LINE".len) {
+                    self.g_long.release();
+                }
+            }
+        }
+    };
+    var ctx: Ctx = .{ .runtime = &h.runtime, .g_mid = &g_mid, .g_long = &g_long };
+    h.cb_ctx = &ctx;
+    h.on_before = Ctx.before;
+    const calls = [_]ToolCall{
+        toolCall("s_long", "shell", try shellRunArgs(h.arena(), try h.arena().print("read _ < '{s}'; printf LONG_OK", .{g_long.path_z}), h.ws, 10_000, 10_000)),
+        toolCall("s_short", "shell", try shellRunArgs(h.arena(), try h.arena().print("read _ < '{s}'; printf LATE_LINE; read _ < '{s}'", .{ g_mid.path_z, g_hold.path_z }), h.ws, 1, 10_000)),
+    };
+    const t0 = io_mod.awakeMilliTimestamp();
+    const trace = try h.run(&calls, .yolo, "tool,managed-execution", null, null);
+    g_hold.release();
+    const elapsed = io_mod.awakeMilliTimestamp() - t0;
+    defer alloc.free(trace);
+    try std.testing.expect(elapsed < 5_000);
+    const res = h.results();
+    try std.testing.expectEqual(@as(usize, 2), res.len);
+    try std.testing.expect(std.mem.find(u8, res[0].output, "LONG_OK") != null);
+    try std.testing.expect(std.mem.find(u8, res[1].output, "\"state\":\"running\"") != null);
+    try std.testing.expect(std.mem.find(u8, res[1].output, "LATE_LINE") != null);
+}
+
+test "cancel preserves finished unsettled sibling and removes all live entries" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var h: Harness = undefined;
+    try h.init(alloc, null);
+    defer h.deinit();
+    var g_long = try FifoGate.create(alloc, h.ws, "gl");
+    defer g_long.deinit(alloc);
+    const Ctx = struct {
+        cancel_flag: *std.atomic.Value(bool),
+        kept_short: bool = false,
+        leaked_long: bool = false,
+        fn onLife(raw: ?*anyopaque, ev: types.ToolLifecycleEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (ev == .terminal and std.mem.eql(u8, ev.terminal.id.call_id, "s_short")) {
+                self.cancel_flag.store(true, .seq_cst);
+            }
+        }
+        fn onFb(raw: ?*anyopaque, text: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (std.mem.find(u8, text, "FB_KEEP_SHORT") != null) self.kept_short = true;
+            if (std.mem.find(u8, text, "FB_CANCEL_LONG") != null) self.leaked_long = true;
+        }
+    };
+    var ctx: Ctx = .{ .cancel_flag = &h.fixture.cancel_flag };
+    h.cb_ctx = &ctx;
+    h.on_life = Ctx.onLife;
+    h.on_fb = Ctx.onFb;
+    h.feedbacks = &.{ "FB_CANCEL_LONG", "FB_KEEP_SHORT" };
+    const calls = [_]ToolCall{
+        toolCall("s_long", "shell", try shellRunArgs(h.arena(), try h.arena().print("read _ < '{s}'", .{g_long.path_z}), h.ws, 10_000, 10_000)),
+        toolCall("s_short", "shell", try shellRunArgs(h.arena(), "printf SHORT_OK", h.ws, 10_000, 10_000)),
+    };
+    const trace = try h.run(&calls, .yolo, "tool,managed-execution", null, null);
+    defer alloc.free(trace);
+    try std.testing.expect(h.hooks.history_turns.items[0] == .interrupted);
+    const intr = h.hooks.history_turns.items[0].interrupted;
+    try std.testing.expectEqualStrings("s_long", intr.tool_call.?.id);
+    try std.testing.expectEqual(@as(usize, 1), intr.completed_tool_names.len);
+    try std.testing.expectEqualStrings("shell", intr.completed_tool_names[0]);
+    try std.testing.expectEqual(@as(usize, 1), intr.execution.tool_steps.len);
+    try std.testing.expectEqual(@as(usize, 1), intr.execution.tool_steps[0].tool_results.len);
+    try std.testing.expectEqualStrings("s_short", intr.execution.tool_steps[0].tool_results[0].tool_call_id);
+    try std.testing.expect(std.mem.find(u8, intr.execution.tool_steps[0].tool_results[0].output, "SHORT_OK") != null);
+    try std.testing.expect(ctx.kept_short and !ctx.leaked_long);
+    try std.testing.expect(h.runtime.stateFor("shell-1") == null);
+    try std.testing.expect(h.runtime.stateFor("shell-2") == null);
+    try std.testing.expectEqual(@as(usize, 1), h.obs.countFor(.tool_result, "s_short"));
+}
+
+test "deferred shell await honors custom max_tool_result_bytes below default cap" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var h: Harness = undefined;
+    try h.init(alloc, null);
+    defer h.deinit();
+    const limit: usize = 1024;
+    h.max_tool_result_bytes = limit;
+    h.default_await_agent_settings = true;
+    const Ctx = struct {
+        saw_await_limit: bool = false,
+        raw_big_len: usize = 0,
+        fn before(raw: ?*anyopaque, req: ToolExecutionRequest) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (req.await_call != null and req.agent_settings.max_tool_result_bytes == limit) {
+                self.saw_await_limit = true;
+            }
+        }
+        fn after(raw: ?*anyopaque, req: ToolExecutionRequest, res: *ToolExecutionResult) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (req.await_call != null and res.pending_call == null and std.mem.eql(u8, req.call.id, "big")) {
+                self.raw_big_len = res.model_output.len;
+            }
+        }
+    };
+    var ctx: Ctx = .{};
+    h.cb_ctx = &ctx;
+    h.on_before = Ctx.before;
+    h.on_after = Ctx.after;
+    const calls = [_]ToolCall{
+        toolCall("big", "shell", try shellRunArgs(h.arena(), "head -c 4096 /dev/zero | tr '\\0' A", h.ws, 10_000, 10_000)),
+        toolCall("small", "shell", try shellRunArgs(h.arena(), "printf ok", h.ws, 10_000, 10_000)),
+    };
+    const trace = try h.run(&calls, .yolo, "tool", null, null);
+    defer alloc.free(trace);
+    try std.testing.expect(ctx.saw_await_limit);
+    try std.testing.expect(ctx.raw_big_len > 0 and ctx.raw_big_len <= limit);
+    try std.testing.expect(h.results()[0].output.len <= limit);
 }

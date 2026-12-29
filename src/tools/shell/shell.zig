@@ -167,6 +167,7 @@ pub noinline fn awaitDeferred(ctx: *const tool_dispatch.DispatchContext, await_c
     const runtime = ctx.managed_executions orelse return unavailable(ctx.*);
     const pending = await_call.call;
     pending.run.steer_yield_immediate = pending.run.steer_yield_immediate or ctx.steer_yield_immediate;
+    pending.run.hold_ceiling = await_call.action == .poll_hold;
     if (await_call.action == .wait) {
         pending.change_seq = runtime.waitAnyChanged(await_call.since_seq, await_call.timeout_ms);
         if (ctx.pending_call_sink) |sink| sink.* = pending;

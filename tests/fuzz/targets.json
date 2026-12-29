@@ -1955,6 +1955,12 @@
       "module": "fx",
       "test": "deferred_wait_pending preserves active_waiter and ceiling invariants on fuzzed sequences",
       "iterations": 200000
+    },
+    {
+      "name": "pending_run_hold_ceiling",
+      "module": "fx",
+      "test": "pending_run_hold_ceiling preserves ceiling hold and cancel delete invariants",
+      "iterations": 200000
     }
   ]
 }

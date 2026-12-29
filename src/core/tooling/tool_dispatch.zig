@@ -538,7 +538,7 @@ pub const PendingCall = struct {
 };
 pub const AwaitCall = struct {
     call: *PendingCall,
-    action: enum { poll, wait, cancel } = .poll,
+    action: enum { poll, poll_hold, wait, cancel } = .poll,
     since_seq: u64 = 0,
     timeout_ms: i64 = 10,
 };

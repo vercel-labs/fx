@@ -1,15 +1,18 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, readlinkSync, realpathSync, watch, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { fxChildEnv } from "../evals/eval-helpers";
 import { expectCallDetails } from "./ask-tool-calls";
 import {
-  barrierCmd, cleanupFixture, createFixture, fastCmd, gatedCmd, gwToolResults, mtimeMs, parseTrace, readCount, readPid, readStderr,
-  releaseGates, runAsk, saveScreen, sseCalls, startTui, TIMEOUT, traceTail, verifyBindings, verifyTraceOverlap, isSubagentReq,
+  barrierCmd, cleanupFixture, createFixture, fastCmd, fxEnv, gatedCmd, gwToolResults, mtimeMs, parseTrace, readCount, readPid, readStderr,
+  releaseGates, runAsk, saveScreen, sseCalls, startTui, TIMEOUT, traceTail, verifyBindings, verifyTraceOverlap, isSubagentReq, type TraceEvent,
 } from "./deferred-shell-helpers";
 import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
+import { spawnFx } from "./fx-spawn";
+import { LineQueue } from "./line-queue";
 import { processAlive } from "./process-alive";
-import { waitForRootTurnCommitted } from "./saved-sessions";
+import { onlySessionId, rootSessionIds, savedSession, savedText, savedToolResults, waitForRootTurnCommitted } from "./saved-sessions";
 import { fakeGatewayFinalText, heldFakeGatewayFinalText, startDynamicFakeGateway, startFakeGateway, tmuxAvailable, type TmuxSession } from "./tmux-helpers";
 import { contentText, parseToolResultJson } from "./tool-result-json";
 
@@ -475,4 +478,543 @@ describe("deferred shell execution", () => {
     }));
     await runSubagentTtyStopRounds("cap-tty-fuzz", rounds, true);
   }, 120_000);
+
+  const shellYieldCall = (id: string, command: string, yieldMs: number) => ({
+    id,
+    name: "shell",
+    input: { action: "run", command, yield_time_ms: yieldMs },
+  });
+
+  const shellStopCall = (id: string, sessionId: string) => ({
+    id,
+    name: "shell",
+    input: { action: "stop", session_id: sessionId, force: true },
+  });
+
+  function assertUnpublishedEntriesDestroyed(
+    tracePath: string,
+    expectedMinCount: number,
+    label: string,
+    publishedIds: ReadonlySet<string> = new Set(),
+  ): void {
+    const events = parseTrace(tracePath);
+    const diag = `${label}\n${traceTail(tracePath, 40)}`;
+    const admitted = new Set<string>();
+    const releasesById = new Map<string, TraceEvent[]>();
+    for (const event of events) {
+      const id = event.fields.id;
+      if (!id) continue;
+      if (event.event === "execution.entry.admitted" && event.fields.created === "true") {
+        admitted.add(id);
+      } else if (event.event === "execution.entry.released") {
+        const list = releasesById.get(id);
+        if (list) list.push(event);
+        else releasesById.set(id, [event]);
+      }
+    }
+    const unpublished = [...admitted].filter((id) => !publishedIds.has(id));
+    expect(unpublished.length, `${diag}\nadmitted=${JSON.stringify([...admitted])}`).toBeGreaterThanOrEqual(expectedMinCount);
+    for (const id of unpublished) {
+      const releases = releasesById.get(id) ?? [];
+      expect(releases.length, `${diag}\nmissing execution.entry.released for ${id}`).toBeGreaterThan(0);
+      const destroyed = releases.some((e) => e.fields.pending_delete === "true" && e.fields.destroy === "true");
+      expect(
+        destroyed,
+        `${diag}\nleaked unpublished entry ${id}: ${releases.map((e) => e.raw).join(" | ")}`,
+      ).toBe(true);
+    }
+  }
+
+  async function watchForFile(dir: string, filename: string, abortPromise: Promise<never>): Promise<void> {
+    const target = join(dir, filename);
+    if (existsSync(target)) return;
+    let watcher: ReturnType<typeof watch> | undefined;
+    try {
+      await Promise.race([
+        abortPromise,
+        new Promise<void>((resolve, reject) => {
+          watcher = watch(dir, () => {
+            if (existsSync(target)) resolve();
+          });
+          watcher.on("error", reject);
+          if (existsSync(target)) resolve();
+        }),
+      ]);
+    } finally {
+      watcher?.close();
+    }
+  }
+
+  type AskJsonToolCall = {
+    call_id?: string;
+    name?: string;
+    status?: string;
+    command_result?: { exit_code?: number | null };
+  };
+
+  async function runShortYieldPair(label: string, shortFirst: boolean): Promise<void> {
+    const f = createFixture(label);
+    const longCall = shellYieldCall("c_long", "sleep 0.5; echo LONG_DONE", 5_000);
+    const shortCall = shellYieldCall("c_short", "sleep 0.2; echo SHORT_DONE", 80);
+    const batch = shortFirst ? [shortCall, longCall] : [longCall, shortCall];
+    let gw: ReturnType<typeof startDynamicFakeGateway> | undefined;
+    try {
+      let step = 0;
+      gw = startDynamicFakeGateway(() => {
+        const cur = step;
+        step += 1;
+        if (cur === 0) return sseCalls(batch);
+        return fakeGatewayFinalText(`${label}_DONE`);
+      }, { classifierDecision: "clear" });
+
+      const res = await runAsk(
+        ["--permission-mode", "auto", "--json", "--no-save", "Run parallel shell yields."],
+        f,
+        gw,
+        { FX_TRACE_SCOPES: "tool,managed-execution" },
+      );
+      const diag = `${label} exit=${res.code} stderr=${res.stderr}\n${traceTail(f.tracePath, 40)}`;
+      expect(res.code, diag).toBe(0);
+      expect(gw.requests.length, diag).toBeGreaterThanOrEqual(2);
+
+      const req2 = new Map(gwToolResults(gw.requests[1]!.body).map((r) => [r.toolCallId, r]));
+      const shortGw = req2.get("c_short");
+      const longGw = req2.get("c_long");
+      expect(shortGw, `${diag}\nmissing c_short tool-result`).toBeDefined();
+      expect(longGw, `${diag}\nmissing c_long tool-result`).toBeDefined();
+
+      const shortParsed = parseToolResultJson<Record<string, unknown>>(shortGw!.rawOutput);
+      const longParsed = parseToolResultJson<Record<string, unknown>>(longGw!.rawOutput);
+      expect(shortGw!.outputText, `${diag}\nshort=${shortGw!.outputText}`).toContain("SHORT_DONE");
+      expect(shortParsed.state, `${diag}\nshort=${JSON.stringify(shortParsed)}`).toBe("completed");
+      expect(shortParsed.exit_code, `${diag}\nshort=${JSON.stringify(shortParsed)}`).toBe(0);
+      expect(longGw!.outputText, `${diag}\nlong=${longGw!.outputText}`).toContain("LONG_DONE");
+      expect(longParsed.state, `${diag}\nlong=${JSON.stringify(longParsed)}`).toBe("completed");
+      expect(longParsed.exit_code, `${diag}\nlong=${JSON.stringify(longParsed)}`).toBe(0);
+
+      const askJson = JSON.parse(res.stdout) as { tool_calls?: AskJsonToolCall[] };
+      const shortJson = (askJson.tool_calls ?? []).find((tc) => tc.call_id === "c_short");
+      const longJson = (askJson.tool_calls ?? []).find((tc) => tc.call_id === "c_long");
+      expect(shortJson?.command_result?.exit_code, `${diag}\nask=${res.stdout}`).toBe(0);
+      expect(longJson?.command_result?.exit_code, `${diag}\nask=${res.stdout}`).toBe(0);
+
+      assertUnpublishedEntriesDestroyed(f.tracePath, 2, label);
+    } finally {
+      gw?.stop();
+      cleanupFixture(f);
+    }
+  }
+
+  test("short-yield shell settles with completed output while sibling runs and survives cancel", async () => {
+    // Subcase A: short-yield behind long-yield.
+    await runShortYieldPair("short-behind", false);
+
+    // Subcase B: short-yield ahead of long-yield.
+    await runShortYieldPair("short-ahead", true);
+
+    // Subcase C: cancel after c_short finished behind running c_long.
+    {
+      const f = createFixture("short-cancel");
+      const longPidFile = join(f.markers, "subc_long.pid");
+      f.pids.push(longPidFile);
+      let gw: ReturnType<typeof startDynamicFakeGateway> | undefined;
+      let proc: ReturnType<typeof spawnFx> | undefined;
+      let closed = false;
+      let exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }> = Promise.resolve({ code: null, signal: null });
+      let rejectEarly!: (err: Error) => void;
+      const earlyExit = new Promise<never>((_, reject) => { rejectEarly = reject; });
+      earlyExit.catch(() => {});
+      let stderr = "";
+      let stdoutAll = "";
+      try {
+        gw = startDynamicFakeGateway(() => sseCalls([
+          shellYieldCall("c_long", "printf %s $$ > .m/subc_long.pid; exec sleep 30", 30_000),
+          shellYieldCall("c_short", "echo SHORT_OK; : > short.end", 30_000),
+        ]), { classifierDecision: "clear" });
+
+        const queue = new LineQueue();
+        let lineBuf = "";
+        proc = spawnFx(
+          ["ask", "--permission-mode", "auto", "--stream-events", "Run cancel batch."],
+          {
+            cwd: f.workspace,
+            env: fxChildEnv({ NO_COLOR: "1", ...fxEnv(f, gw, { FX_TRACE_SCOPES: "tool,managed-execution,interrupt,agent" }) }),
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+        exited = new Promise((resolve) => {
+          proc!.on("close", (code, signal) => {
+            closed = true;
+            rejectEarly(new Error(`short-cancel exited before signal (code=${code}, signal=${signal}): ${stderr}`));
+            resolve({ code, signal });
+          });
+        });
+        proc.stderr!.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
+        proc.stdout!.on("data", (chunk: Buffer) => {
+          const text = chunk.toString("utf8");
+          stdoutAll += text;
+          lineBuf += text;
+          const parts = lineBuf.split("\n");
+          lineBuf = parts.pop() ?? "";
+          for (const line of parts) if (line.trim().length > 0) queue.push(line);
+        });
+
+        const shortEndReady = watchForFile(f.workspace, "short.end", earlyExit);
+        shortEndReady.catch(() => {});
+        let turnSessionId = "";
+        let shortEnded = false;
+        while (!shortEnded) {
+          const rawLine = await Promise.race([
+            queue.next(TIMEOUT, () => new Error(`short-cancel timed out waiting for c_short tool_end\nstderr=${stderr}\n${traceTail(f.tracePath, 40)}`)),
+            earlyExit,
+          ]);
+          const event = JSON.parse(rawLine) as { type?: string; session_id?: string; call_id?: string; status?: string };
+          if (event.type === "turn_start" && typeof event.session_id === "string") {
+            turnSessionId = event.session_id;
+          } else if (event.type === "tool_end" && event.call_id === "c_short") {
+            shortEnded = true;
+          } else if (event.type === "tool_end" && event.call_id === "c_long") {
+            throw new Error(`c_long ended before c_short: ${rawLine}`);
+          }
+        }
+        await shortEndReady;
+        expect(proc.kill("SIGINT"), "failed to deliver SIGINT to fx child").toBe(true);
+
+        const exit = await exited;
+        const diag = `short-cancel code=${exit.code} signal=${exit.signal} stderr=${stderr}\nstdout=${stdoutAll}\n${traceTail(f.tracePath, 40)}`;
+        expect(exit.code === 130 || exit.signal === "SIGINT", diag).toBe(true);
+
+        const sid = turnSessionId || rootSessionIds(f.home)[0] || onlySessionId(f.home);
+        expect(sid.length, diag).toBeGreaterThan(0);
+        const session = await savedSession(f.home, sid);
+        const savedResults = savedToolResults(session.history);
+        const shortSaved = savedResults.find((r) => String(r.tool_call_id ?? "") === "c_short");
+        const rawSaved = savedText(f.home, sid);
+        expect(shortSaved, `${diag}\nsaved_results=${JSON.stringify(savedResults)}\nlog=${rawSaved}`).toBeDefined();
+        const shortOut = typeof shortSaved.output === "string" ? shortSaved.output : contentText(shortSaved.output);
+        expect(shortOut, `${diag}\nshort_saved=${JSON.stringify(shortSaved)}`).toContain("SHORT_OK");
+        expect(rawSaved, diag).toContain("SHORT_OK");
+        expect(rawSaved, diag).not.toContain('"completed_tool_names":[]');
+
+        const interruptedTurn = session.history.find((turn) => turn?.kind === "interrupted");
+        expect(interruptedTurn, `${diag}\nhistory=${JSON.stringify(session.history)}`).toBeDefined();
+        expect(interruptedTurn.tool_call?.id, diag).toBe("c_long");
+        const toolSteps: Array<{ tool_calls?: Array<{ id?: string }>; tool_results?: Array<{ tool_call_id?: string; output?: unknown }> }> =
+          interruptedTurn.execution?.tool_steps ?? [];
+        const hasShortCall = toolSteps.some((step) => (step.tool_calls ?? []).some((call) => call.id === "c_short"));
+        const shortStepResult = toolSteps
+          .flatMap((step) => step.tool_results ?? [])
+          .find((result) => result.tool_call_id === "c_short");
+        expect(hasShortCall, `${diag}\nsteps=${JSON.stringify(toolSteps)}`).toBe(true);
+        expect(shortStepResult, `${diag}\nsteps=${JSON.stringify(toolSteps)}`).toBeDefined();
+        expect(
+          typeof shortStepResult!.output === "string" ? shortStepResult!.output : contentText(shortStepResult!.output),
+          `${diag}\nshort_step_result=${JSON.stringify(shortStepResult)}`,
+        ).toContain("SHORT_OK");
+        const interruptEvent = parseTrace(f.tracePath).find((e) => e.event === "interrupt_persisted");
+        expect(interruptEvent, diag).toBeDefined();
+        expect(interruptEvent!.fields.completed_tool_count, diag).toBe("1");
+        expect(interruptEvent!.fields.completed_tool_names, diag).toBe("shell");
+
+        assertUnpublishedEntriesDestroyed(f.tracePath, 2, "short-cancel");
+      } finally {
+        if (proc && !closed) {
+          try { proc.kill("SIGKILL"); } catch {}
+          await exited;
+        }
+        gw?.stop();
+        cleanupFixture(f);
+      }
+    }
+
+    // Subcase D: short-yield still running after sibling finishes -> yields running, then stopped.
+    {
+      const f = createFixture("short-still-running");
+      const slowPidFile = join(f.markers, "subd_slow.pid");
+      f.pids.push(slowPidFile);
+      let gw: ReturnType<typeof startDynamicFakeGateway> | undefined;
+      try {
+        let step = 0;
+        let slowSessionId = "";
+        let req2Body = "";
+        let req3Body = "";
+        gw = startDynamicFakeGateway((body) => {
+          const cur = step;
+          step += 1;
+          if (cur === 0) {
+            return sseCalls([
+              shellYieldCall("c_fast", "sleep 0.15; echo FAST", 5_000),
+              shellYieldCall("c_slow", "printf %s $$ > .m/subd_slow.pid; exec sleep 30", 80),
+            ]);
+          }
+          if (cur === 1) {
+            req2Body = body;
+            const slowRes = gwToolResults(body).find((r) => r.toolCallId === "c_slow");
+            if (slowRes) {
+              try {
+                const parsed = parseToolResultJson<Record<string, unknown>>(slowRes.rawOutput);
+                if (typeof parsed.session_id === "string") slowSessionId = parsed.session_id;
+              } catch {}
+            }
+            if (slowSessionId.length > 0) {
+              return sseCalls([shellStopCall("c_slow_stop", slowSessionId)]);
+            }
+            return fakeGatewayFinalText("SUBD_MISSING_SESSION");
+          }
+          req3Body = body;
+          return fakeGatewayFinalText("SUBD_DONE");
+        }, { classifierDecision: "clear" });
+
+        const res = await runAsk(
+          ["--permission-mode", "auto", "--json", "--no-save", "Run fast and slow shells."],
+          f,
+          gw,
+          { FX_TRACE_SCOPES: "tool,managed-execution" },
+        );
+        const diag = `short-still-running exit=${res.code} stderr=${res.stderr}\n${traceTail(f.tracePath, 40)}`;
+        expect(res.code, diag).toBe(0);
+        expect(req2Body.length, diag).toBeGreaterThan(0);
+
+        const req2 = new Map(gwToolResults(req2Body).map((r) => [r.toolCallId, r]));
+        const fastGw = req2.get("c_fast");
+        const slowGw = req2.get("c_slow");
+        expect(fastGw, diag).toBeDefined();
+        expect(slowGw, diag).toBeDefined();
+        const fastParsed = parseToolResultJson<Record<string, unknown>>(fastGw!.rawOutput);
+        const slowParsed = parseToolResultJson<Record<string, unknown>>(slowGw!.rawOutput);
+        expect(fastParsed.state, diag).toBe("completed");
+        expect(fastGw!.outputText, diag).toContain("FAST");
+        expect(slowParsed.state, `${diag}\nslow=${JSON.stringify(slowParsed)}`).toBe("running");
+        expect(slowSessionId.length, `${diag}\nslow=${JSON.stringify(slowParsed)}`).toBeGreaterThan(0);
+
+        expect(req3Body.length, diag).toBeGreaterThan(0);
+        const stopGw = gwToolResults(req3Body).find((r) => r.toolCallId === "c_slow_stop");
+        expect(stopGw, diag).toBeDefined();
+        const stopParsed = parseToolResultJson<Record<string, unknown>>(stopGw!.rawOutput);
+        expect(["stopped", "completed"], `${diag}\nstop=${JSON.stringify(stopParsed)}`).toContain(stopParsed.state);
+
+        assertUnpublishedEntriesDestroyed(f.tracePath, 1, "short-still-running", new Set([slowSessionId]));
+      } finally {
+        gw?.stop();
+        cleanupFixture(f);
+      }
+    }
+  }, TIMEOUT * 3);
+
+  test("short-yield and long-yield deferred shells preserve completion and entry cleanup across fuzzed steps", async () => {
+    const rng = mulberry32(0x27182818);
+    const randInt = (min: number, max: number) => min + Math.floor(rng() * (max - min + 1));
+    const sec = (ms: number) => (ms / 1_000).toFixed(3);
+    const kinds = [
+      "short_behind_long",
+      "short_ahead_of_long",
+      "three_shells_mixed_yields",
+      "short_stays_running_then_stop",
+    ] as const;
+
+    type FuzzSpec = {
+      id: string;
+      command: string;
+      yieldMs: number;
+      expectState: "completed" | "running";
+      marker?: string;
+    };
+
+    type FuzzTrial = {
+      index: number;
+      kind: (typeof kinds)[number];
+      specs: FuzzSpec[];
+      slowPidName?: string;
+    };
+
+    const shuffle = <T,>(items: T[]): T[] => {
+      const copy = [...items];
+      for (let i = copy.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(rng() * (i + 1));
+        [copy[i], copy[j]] = [copy[j]!, copy[i]!];
+      }
+      return copy;
+    };
+
+    const trialCount = 20;
+    const trials: FuzzTrial[] = Array.from({ length: trialCount }, (_, index) => {
+      const kind = index < kinds.length ? kinds[index]! : kinds[Math.floor(rng() * kinds.length)]!;
+      if (kind === "short_behind_long" || kind === "short_ahead_of_long") {
+        const shortYield = randInt(40, 90);
+        const shortMs = randInt(150, 240);
+        const longMs = randInt(380, 520);
+        const longSpec: FuzzSpec = {
+          id: `fz_${index}_long`,
+          command: `sleep ${sec(longMs)}; echo LONG_${index}`,
+          yieldMs: 5_000,
+          expectState: "completed",
+          marker: `LONG_${index}`,
+        };
+        const shortSpec: FuzzSpec = {
+          id: `fz_${index}_short`,
+          command: `sleep ${sec(shortMs)}; echo SHORT_${index}`,
+          yieldMs: shortYield,
+          expectState: "completed",
+          marker: `SHORT_${index}`,
+        };
+        return {
+          index,
+          kind,
+          specs: kind === "short_ahead_of_long" ? [shortSpec, longSpec] : [longSpec, shortSpec],
+        };
+      }
+      if (kind === "three_shells_mixed_yields") {
+        const longMs = randInt(420, 560);
+        const s1Ms = randInt(120, 200);
+        const s2Ms = randInt(220, 300);
+        return {
+          index,
+          kind,
+          specs: shuffle<FuzzSpec>([
+            {
+              id: `fz_${index}_long`,
+              command: `sleep ${sec(longMs)}; echo M3_LONG_${index}`,
+              yieldMs: 5_000,
+              expectState: "completed",
+              marker: `M3_LONG_${index}`,
+            },
+            {
+              id: `fz_${index}_s1`,
+              command: `sleep ${sec(s1Ms)}; echo M3_S1_${index}`,
+              yieldMs: randInt(30, 80),
+              expectState: "completed",
+              marker: `M3_S1_${index}`,
+            },
+            {
+              id: `fz_${index}_s2`,
+              command: `sleep ${sec(s2Ms)}; echo M3_S2_${index}`,
+              yieldMs: randInt(40, 100),
+              expectState: "completed",
+              marker: `M3_S2_${index}`,
+            },
+          ]),
+        };
+      }
+      const fastMs = randInt(100, 160);
+      const slowYield = randInt(30, 80);
+      const slowPidName = `fz_slow_${index}.pid`;
+      const pair: FuzzSpec[] = [
+        {
+          id: `fz_${index}_fast`,
+          command: `sleep ${sec(fastMs)}; echo FAST_${index}`,
+          yieldMs: 5_000,
+          expectState: "completed",
+          marker: `FAST_${index}`,
+        },
+        {
+          id: `fz_${index}_slow`,
+          command: `printf %s $$ > .m/${slowPidName}; exec sleep 30`,
+          yieldMs: slowYield,
+          expectState: "running",
+        },
+      ];
+      return {
+        index,
+        kind,
+        specs: rng() < 0.5 ? pair : [pair[1]!, pair[0]!],
+        slowPidName,
+      };
+    });
+
+    async function runTrial(trial: FuzzTrial): Promise<void> {
+      const tag = `fz-${trial.index}-${trial.kind}`;
+      const f = createFixture(tag);
+      if (trial.slowPidName) f.pids.push(join(f.markers, trial.slowPidName));
+      let gw: ReturnType<typeof startDynamicFakeGateway> | undefined;
+      try {
+        let step = 0;
+        let req2Body = "";
+        let stopSessionId = "";
+        const stopCallId = `fz_${trial.index}_stop`;
+        gw = startDynamicFakeGateway((body) => {
+          const cur = step;
+          step += 1;
+          if (cur === 0) {
+            return sseCalls(trial.specs.map((s) => shellYieldCall(s.id, s.command, s.yieldMs)));
+          }
+          if (cur === 1) {
+            req2Body = body;
+            const runningSpec = trial.specs.find((s) => s.expectState === "running");
+            if (runningSpec) {
+              const found = gwToolResults(body).find((r) => r.toolCallId === runningSpec.id);
+              if (found) {
+                try {
+                  const parsed = parseToolResultJson<Record<string, unknown>>(found.rawOutput);
+                  if (parsed.state === "running" && typeof parsed.session_id === "string") {
+                    stopSessionId = parsed.session_id;
+                    return sseCalls([shellStopCall(stopCallId, stopSessionId)]);
+                  }
+                } catch {}
+              }
+            }
+            return fakeGatewayFinalText(`FZ_${trial.index}_DONE`);
+          }
+          return fakeGatewayFinalText(`FZ_${trial.index}_DONE`);
+        }, { classifierDecision: "clear" });
+
+        const res = await runAsk(
+          ["--permission-mode", "auto", "--json", "--no-save", "Run deferred shell fuzz step."],
+          f,
+          gw,
+          { FX_TRACE_SCOPES: "tool,managed-execution" },
+        );
+        const diag = `${tag} exit=${res.code} stderr=${res.stderr}\n${traceTail(f.tracePath, 40)}`;
+        expect(res.code, diag).toBe(0);
+        expect(req2Body.length, diag).toBeGreaterThan(0);
+
+        const req2 = new Map(gwToolResults(req2Body).map((r) => [r.toolCallId, r]));
+        const publishedIds = new Set<string>();
+        let expectedCompleted = 0;
+        for (const spec of trial.specs) {
+          const entry = req2.get(spec.id);
+          expect(entry, `${diag}\nmissing ${spec.id}`).toBeDefined();
+          const parsed = parseToolResultJson<Record<string, unknown>>(entry!.rawOutput);
+          if (spec.expectState === "completed") {
+            expectedCompleted += 1;
+            expect(parsed.state, `${diag}\n${spec.id}=${JSON.stringify(parsed)}`).toBe("completed");
+            expect(parsed.exit_code, `${diag}\n${spec.id}=${JSON.stringify(parsed)}`).toBe(0);
+            expect(entry!.outputText, `${diag}\n${spec.id}=${entry!.outputText}`).toContain(spec.marker!);
+          } else {
+            expect(parsed.state, `${diag}\n${spec.id}=${JSON.stringify(parsed)}`).toBe("running");
+            expect(typeof parsed.session_id, `${diag}\n${spec.id}=${JSON.stringify(parsed)}`).toBe("string");
+            expect(String(parsed.session_id).length, diag).toBeGreaterThan(0);
+            expect(stopSessionId, diag).toBe(String(parsed.session_id));
+            publishedIds.add(String(parsed.session_id));
+          }
+        }
+
+        assertUnpublishedEntriesDestroyed(f.tracePath, expectedCompleted, tag, publishedIds);
+      } finally {
+        gw?.stop();
+        cleanupFixture(f);
+      }
+    }
+
+    const concurrency = 5;
+    let cursor = 0;
+    let firstError: unknown = null;
+    let hasError = false;
+    const workers = Array.from({ length: Math.min(concurrency, trials.length) }, async () => {
+      while (!hasError && cursor < trials.length) {
+        const trial = trials[cursor]!;
+        cursor += 1;
+        try {
+          await runTrial(trial);
+        } catch (error) {
+          if (!hasError) {
+            firstError = error;
+            hasError = true;
+          }
+          break;
+        }
+      }
+    });
+    await Promise.allSettled(workers);
+    if (hasError) throw firstError;
+  }, TIMEOUT * 3);
 });

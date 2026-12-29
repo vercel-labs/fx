@@ -207,6 +207,8 @@ pub const PendingRun = struct {
     /// Non-zero when waiting on an existing execution (`beginWaitDeferred`);
     /// 0 for a newly started execution (`startCapturedDeferred`).
     waiter_id: u64 = 0,
+    hold_ceiling: bool = false,
+    ceiling_reached: bool = false,
 };
 
 const DeferredStart = union(enum) {
@@ -1360,10 +1362,11 @@ pub const Runtime = struct {
         const now_ms = io_mod.awakeMilliTimestamp();
         const step = quiet_notice.poll(pending.quiet_wait, now_ms, last_output_ms, limit_ms);
         pending.quiet_wait = step.wait;
-        if (step.end == .ceiling) {
+        if (step.end == .ceiling and !pending.hold_ceiling) {
             if (pending.waiter_id == 0) yield_test_controls.holdTimedYield();
             return .{ .done = step.crossed };
         }
+        if (step.end == .ceiling) pending.ceiling_reached = true;
         if (steerYieldDue(tool_yield_flag, pending.started_ms, now_ms, yield_grace_ms)) {
             debug_trace.logf("managed-execution", "{s} yielded for steering execution={s} elapsed_ms={d} grace_ms={d}", .{ if (pending.waiter_id != 0) "wait" else "run", entry.execution_id, now_ms - pending.started_ms, yield_grace_ms });
             return .{ .done = quiet_notice.crossedAt(pending.quiet_wait, now_ms, last_output_ms, limit_ms) };
@@ -2056,14 +2059,19 @@ pub const Runtime = struct {
     }
 
     fn cancelEntryDelivery(
-        _: *Runtime,
+        self: *Runtime,
         entry: *Entry,
         reservation_id: u64,
     ) !void {
         const zio = io_mod.getIo();
         entry.mutex.lockUncancelable(zio);
-        defer entry.mutex.unlock(zio);
-        entry.delivery = try entry.delivery.cancel(reservation_id);
+        entry.delivery = entry.delivery.cancel(reservation_id) catch |err| {
+            entry.mutex.unlock(zio);
+            return err;
+        };
+        const should_remove = entry.isTerminal() and !entry.published_running;
+        entry.mutex.unlock(zio);
+        if (should_remove) self.markDelete(entry);
     }
 
     pub fn commitReservation(
@@ -6259,5 +6267,185 @@ test "deferred_wait_pending preserves active_waiter and ceiling invariants on fu
             &.{ 0, 4 | 8, 1, 0, 5 | 8, 1 },
             &.{ 0, 6, 1, 0, 7, 3 },
         }) ++ @import("fuzz_corpus").deferred_wait_pending.*),
+    });
+}
+
+test "cancelDelivery and cancelReservation delete unpublished terminal entries only" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.single_threaded) return;
+    var rt = Runtime.init(ta);
+    defer rt.deinit();
+    const zio = io_mod.getIo();
+
+    const unpub = try Entry.init(&rt, pinInput("cd-unpub", "true", 0, null));
+    unpub.state = .{ .stopped = null };
+    rt.entries[0] = unpub;
+    var snap_a = try rt.prepareSnapshot(ta, "cd-unpub");
+    defer snap_a.deinit(ta);
+    try std.testing.expectError(error.UnknownReservation, rt.cancelDelivery("cd-unpub", snap_a.reservation_id +% 1));
+    try std.testing.expect(rt.stateFor("cd-unpub") != null);
+    try rt.cancelDelivery("cd-unpub", snap_a.reservation_id);
+    try std.testing.expectEqual(@as(?SnapshotState, null), rt.stateFor("cd-unpub"));
+
+    const unpub_res = try Entry.init(&rt, pinInput("cd-res", "true", 0, null));
+    unpub_res.state = .{ .stopped = null };
+    rt.entries[0] = unpub_res;
+    var snap_b = try rt.prepareSnapshot(ta, "cd-res");
+    defer snap_b.deinit(ta);
+    try rt.cancelReservation(snap_b.reservation_id);
+    try std.testing.expectEqual(@as(?SnapshotState, null), rt.stateFor("cd-res"));
+
+    const pub_entry = try Entry.init(&rt, pinInput("cd-pub", "true", 0, null));
+    pub_entry.published_running = true;
+    pub_entry.state = .{ .stopped = null };
+    rt.entries[0] = pub_entry;
+    var snap_c = try rt.prepareSnapshot(ta, "cd-pub");
+    defer snap_c.deinit(ta);
+    try rt.cancelDelivery("cd-pub", snap_c.reservation_id);
+    try std.testing.expect(rt.stateFor("cd-pub") != null);
+    try std.testing.expect(!pub_entry.pending_delete);
+
+    rt.mutex.lockUncancelable(zio);
+    const live = rt.liveCountLocked();
+    rt.mutex.unlock(zio);
+    try std.testing.expectEqual(@as(usize, 1), live);
+}
+
+test "pollPendingRun holds ceiling while requested yet yields on exit, steering, or release" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.single_threaded) return;
+    var rt = Runtime.init(ta);
+    defer rt.deinit();
+    const entry = try Entry.init(&rt, pinInput("hc-1", "true", 0, null));
+    entry.state = .running;
+    rt.entries[0] = entry;
+    const now = io_mod.awakeMilliTimestamp();
+    var pending: PendingRun = .{
+        .execution_id = "hc-1",
+        .started_ms = now,
+        .yield_time_ms = 0,
+        .quiet_wait = quiet_notice.beginWait(now, now, 0, quietLimitMs()),
+        .hold_ceiling = true,
+    };
+
+    try std.testing.expectEqual(.still_running, std.meta.activeTag(try rt.pollPendingRun(ta, &pending, null, null)));
+    try std.testing.expect(pending.ceiling_reached);
+    try std.testing.expect(!entry.published_running);
+
+    var steer = std.atomic.Value(bool).init(true);
+    pending.steer_yield_immediate = true;
+    try std.testing.expectEqual(.done, std.meta.activeTag(Runtime.stepCapturedRun(entry, &pending, null, &steer)));
+    steer.store(false, .seq_cst);
+    pending.steer_yield_immediate = false;
+
+    entry.state = .{ .stopped = null };
+    switch (try rt.pollPendingRun(ta, &pending, null, null)) {
+        .ready => |snap| {
+            var mut = snap;
+            mut.deinit(ta);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    entry.delivery = .{};
+    entry.state = .running;
+    entry.published_running = false;
+    pending.hold_ceiling = false;
+    switch (try rt.pollPendingRun(ta, &pending, null, null)) {
+        .ready => |snap| {
+            var mut = snap;
+            defer mut.deinit(ta);
+            try std.testing.expectEqual(SnapshotState.running, mut.snapshot.state);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect(entry.published_running);
+}
+
+const pending_run_hold_ceiling_buffer_bytes = 256;
+
+test "pending_run_hold_ceiling saved seeds fit buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").pending_run_hold_ceiling, pending_run_hold_ceiling_buffer_bytes);
+}
+
+test "pending_run_hold_ceiling preserves ceiling hold and cancel delete invariants" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.single_threaded) return;
+    const Runner = struct {
+        fn run(ctx: DeferredWaitFuzzCtx, smith: *std.testing.Smith) !void {
+            var buf: [pending_run_hold_ceiling_buffer_bytes]u8 = undefined;
+            const ops = buf[0..smith.slice(&buf)];
+            const rt = ctx.rt;
+            const entry = ctx.entry;
+            entry.state = .running;
+            entry.barrier = .{};
+            entry.published_running = false;
+            entry.pending_delete = false;
+            entry.delivery = .{};
+            const now = io_mod.awakeMilliTimestamp();
+            var pending: PendingRun = .{
+                .execution_id = "hc-fz",
+                .started_ms = now,
+                .yield_time_ms = 0,
+                .quiet_wait = quiet_notice.beginWait(now, now, 0, quietLimitMs()),
+                .steer_yield_immediate = true,
+            };
+            var cancel = std.atomic.Value(bool).init(false);
+            var steer = std.atomic.Value(bool).init(false);
+            var reserved: ?u64 = null;
+            var next_rid: u64 = 0;
+            for (ops) |b| {
+                switch (b & 7) {
+                    0 => pending.hold_ceiling = (b & 8) != 0,
+                    1 => entry.state = if ((b & 8) != 0) .running else .{ .stopped = null },
+                    2 => entry.published_running = (b & 8) != 0,
+                    3 => cancel.store((b & 8) != 0, .seq_cst),
+                    4 => steer.store((b & 8) != 0, .seq_cst),
+                    5 => {
+                        const step = Runtime.stepCapturedRun(entry, &pending, &cancel, &steer);
+                        if (entry.isTerminal()) {
+                            try std.testing.expectEqual(Runtime.CapturedStep{ .done = false }, step);
+                        } else if (cancel.load(.seq_cst)) {
+                            try std.testing.expectEqual(Runtime.CapturedStep.cancelled, step);
+                        } else if (pending.hold_ceiling and !steer.load(.seq_cst)) {
+                            try std.testing.expectEqual(Runtime.CapturedStep.still_running, step);
+                            try std.testing.expect(pending.ceiling_reached);
+                        } else {
+                            try std.testing.expectEqual(.done, std.meta.activeTag(step));
+                        }
+                    },
+                    6 => if (reserved) |rid| {
+                        const bad = (b & 8) != 0;
+                        const res = rt.cancelEntryDelivery(entry, if (bad) rid +% 1 else rid);
+                        if (bad) {
+                            try std.testing.expectError(error.UnknownReservation, res);
+                            try std.testing.expect(!entry.pending_delete);
+                        } else {
+                            try res;
+                            reserved = null;
+                            try std.testing.expectEqual(entry.isTerminal() and !entry.published_running, entry.pending_delete);
+                            try std.testing.expectEqual(@as(?u64, null), if (entry.delivery.reservation) |r| r.waiter_id else null);
+                            entry.pending_delete = false;
+                        }
+                    } else {
+                        next_rid += 1;
+                        entry.delivery = try entry.delivery.prepare(next_rid, 0);
+                        reserved = next_rid;
+                    },
+                    7 => pending.ceiling_reached = false,
+                    else => unreachable,
+                }
+            }
+            entry.delivery = .{};
+            entry.pending_delete = false;
+        }
+    };
+    var rt = Runtime.init(ta);
+    defer rt.deinit();
+    const entry = try Entry.init(&rt, pinInput("hc-fz", "true", 0, null));
+    rt.entries[0] = entry;
+    try std.testing.fuzz(DeferredWaitFuzzCtx{ .rt = &rt, .entry = entry }, Runner.run, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            &.{ 0 | 8, 5, 0, 5 },
+            &.{ 0 | 8, 5, 1, 5, 6, 6 },
+            &.{ 0 | 8, 5, 4 | 8, 5, 3 | 8, 5 },
+            &.{ 1, 6, 6 | 8, 6, 2 | 8, 6, 6 },
+        }) ++ @import("fuzz_corpus").pending_run_hold_ceiling.*),
     });
 }
