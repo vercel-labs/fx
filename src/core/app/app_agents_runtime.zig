@@ -1816,6 +1816,7 @@ pub fn Runtime(comptime App: type) type {
         fn lendQuestion(app: *App, borrower: *AppAgent, child: *ChildAgent) void {
             std.mem.swap(question_prompt.QuestionPrompt, &borrower.question_prompt, &child.agent.question_prompt);
             borrower.question_prompt.asker = child.displayName();
+            borrower.question_prompt.appendOpenScreenOption(app.alloc, child.displayName()) catch {};
             app.question_lender = child;
             debug_trace.eventf("host", "question_lent", .{}, "agent={s}", .{child.id});
         }
@@ -1834,6 +1835,7 @@ pub fn Runtime(comptime App: type) type {
             if (borrower.question_prompt.isWait()) {
                 borrower.question_prompt.discard(app.alloc, "wait_returned");
             } else {
+                borrower.question_prompt.popOpenScreenOption(app.alloc);
                 borrower.question_prompt.asker = "";
                 std.mem.swap(question_prompt.QuestionPrompt, &borrower.question_prompt, &child.agent.question_prompt);
             }
@@ -2125,7 +2127,7 @@ pub fn Runtime(comptime App: type) type {
         /// `question_prompt`, in the context of the subagent that waits.
         pub fn answerLentWait(app: *App, choice: question_prompt.WaitChoice) !bool {
             const asker = app.question_lender orelse return false;
-            if (!rootInstance(app, asker).question_prompt.isWait()) return false;
+            if (!rootInstance(app, asker).question_prompt.isWait() and choice != .open_screen) return false;
             const child = returnQuestion(app).?;
             if (comptime @hasField(App, "wait_card_enter_guard")) app.wait_card_enter_guard.arm(io_mod.milliTimestamp());
             debug_trace.eventf("host", "wait_card_answered", .{}, "agent={s} choice={t}", .{ child.id, choice });

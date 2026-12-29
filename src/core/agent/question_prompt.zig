@@ -201,6 +201,10 @@ pub const QuestionPrompt = struct {
     asker_owned: ?[]u8 = null,
     /// Non-null while this prompt carries a subagent's live recovery wait.
     wait: ?WaitState = null,
+    /// True for closed route-recovery pickers (e.g. out of credits); when lent,
+    /// `has_open_screen` tracks the trailing `"Open <name>'s screen"` option.
+    is_route_recovery: bool = false,
+    has_open_screen: bool = false,
 
     pub fn deinit(self: *QuestionPrompt, alloc: Allocator) void {
         self.discard(alloc, "deinit");
@@ -219,6 +223,28 @@ pub const QuestionPrompt = struct {
         const w = self.wait orelse return null;
         const list = waitChoices(w.kind, w.model_missing);
         return if (index < list.len) list[index] else null;
+    }
+
+    pub fn appendOpenScreenOption(self: *QuestionPrompt, alloc: Allocator, name: []const u8) !void {
+        if (!self.is_route_recovery or self.has_open_screen or self.entries.items.len != 1) return;
+        var buf: [160]u8 = undefined;
+        try self.entries.items[0].options.append(alloc, .{ .label = try text_utils.dupeTerminalSafeText(alloc, waitChoiceLabel(.open_screen, name, &buf)), .description = null });
+        self.has_open_screen = true;
+    }
+
+    pub fn popOpenScreenOption(self: *QuestionPrompt, alloc: Allocator) void {
+        if (!self.has_open_screen or self.entries.items.len != 1) return;
+        self.has_open_screen = false;
+        const e = &self.entries.items[0];
+        if (e.options.pop()) |opt| alloc.free(opt.label);
+        if (e.choice_index >= e.options.items.len and e.options.items.len > 0) e.choice_index = @intCast(e.options.items.len - 1);
+        e.confirmed_choice_index = null;
+        self.current_index = 0;
+    }
+
+    pub fn selectedIsOpenScreen(self: *const QuestionPrompt) bool {
+        if (!self.active or !self.has_open_screen or self.entries.items.len != 1) return false;
+        return (self.entries.items[0].confirmed_choice_index orelse self.entries.items[0].choice_index) + 1 == self.entries.items[0].options.items.len;
     }
 
     /// Returns a borrowed immutable view of the active prompt. Every slice in
@@ -249,6 +275,8 @@ pub const QuestionPrompt = struct {
         self.active = false;
         self.current_index = 0;
         self.wait = null;
+        self.is_route_recovery = false;
+        self.has_open_screen = false;
         if (self.asker_owned) |owned| {
             alloc.free(owned);
             self.asker_owned = null;
@@ -264,6 +292,8 @@ pub const QuestionPrompt = struct {
     pub fn resetAfterSubmission(self: *QuestionPrompt, alloc: Allocator) void {
         self.active = false;
         self.current_index = 0;
+        self.is_route_recovery = false;
+        self.has_open_screen = false;
         for (self.entries.items, 0..) |*entry, entry_index| {
             const confirmed_freeform = if (entry.confirmed_choice_index) |choice_index|
                 choice_index < entry.options.items.len and
@@ -420,10 +450,12 @@ pub const QuestionPrompt = struct {
                 .choice_index = if (incoming.submission == .input) @intCast(incoming.options.len) else 0,
             });
         }
+        self.is_route_recovery = !append_freeform;
         self.active = true;
     }
 
     fn matches(self: QuestionPrompt, alloc: Allocator, entries: []const types.QuestionBatchEntry, append_freeform: bool) !bool {
+        if (self.is_route_recovery != !append_freeform) return false;
         if (self.entries.items.len != entries.len) return false;
         for (self.entries.items, entries) |owned, incoming| {
             if (owned.submission != incoming.submission) return false;
@@ -2179,6 +2211,34 @@ fn fuzzQuestionWaitSync(_: void, smith: *std.testing.Smith) !void {
             try std.testing.expect(std.mem.findScalar(u8, opt.label, 0x1b) == null);
         }
     }
+}
+
+test "route-recovery prompt appends Open <name>'s screen only when lent and strips it on return" {
+    const alloc = std.testing.allocator;
+    const opts = [_]types.QuestionOption{
+        .{ .label = "I added credits, retry" },
+        .{ .label = "Switch to another model" },
+        .{ .label = "Cancel this turn" },
+    };
+    const entries = [_]types.QuestionBatchEntry{.{ .question = "Out of credits. What should fx do?", .options = &opts }};
+    var qp: QuestionPrompt = .{};
+    defer qp.deinit(alloc);
+    try qp.syncFromOptions(alloc, &entries, false);
+    try std.testing.expectEqual(@as(usize, 3), qp.entries.items[0].options.items.len);
+    try std.testing.expect(!qp.selectedIsOpenScreen());
+    try qp.appendOpenScreenOption(alloc, "worker");
+    try std.testing.expectEqual(@as(usize, 4), qp.entries.items[0].options.items.len);
+    try std.testing.expectEqualStrings("Open worker's screen", qp.entries.items[0].options.items[3].label);
+    qp.entries.items[0].choice_index = 3;
+    try std.testing.expect(qp.selectedIsOpenScreen());
+    qp.popOpenScreenOption(alloc);
+    try std.testing.expectEqual(@as(usize, 3), qp.entries.items[0].options.items.len);
+    try std.testing.expectEqual(@as(usize, 2), qp.entries.items[0].choice_index);
+    try std.testing.expect(!qp.selectedIsOpenScreen());
+    // Plain user-facing question ignores appendOpenScreenOption.
+    try qp.syncFromOptions(alloc, &entries, true);
+    try qp.appendOpenScreenOption(alloc, "worker");
+    try std.testing.expect(!qp.has_open_screen);
 }
 
 test "question_wait_sync saved seeds fit buffer" {
