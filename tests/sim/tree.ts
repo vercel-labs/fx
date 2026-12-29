@@ -4,14 +4,35 @@
 import type { Seen } from "./fx";
 
 /// The steps that a story can check. fx may log more: those are ignored. Add a
-/// line here when a story needs another step.
-const known: Record<string, [under: "turn" | "step" | "call", text: (d: Record<string, any>) => string]> = {
+/// line here when a story needs another step. A text that is null leaves the
+/// node out, so a step can appear only when it did something.
+const known: Record<string, [under: "turn" | "step" | "call", text: (d: Record<string, any>) => string | null]> = {
   synced_before_send: ["step", () => "chat saved"],
   after_request_send: ["step", () => "request sent"],
   sse_termination: ["step", (d) => `model answered: ${d.finish_reason}`],
+  content_filter_resend: ["step", () => "content filter blocked, sends again"],
   permission_decision: ["call", (d) => `permission: ${d.decision}`],
   execution_start: ["call", () => "tool starts"],
   execution_result: ["call", () => "tool ends"],
+  // The recovery module's own steps: the wait a request opens, the person's
+  // answers, fx's own resend when a sign-in wait polls, and a cancel. Its
+  // other steps (a start, a success, and the countdown's ticks) are common or
+  // frequent, and stay out of the tree.
+  step: [
+    "step",
+    (d) =>
+      d.event === "failed" && d.status === "need_user"
+        ? "needs the user"
+        : d.event === "user_cancel"
+          ? "cancelled"
+          : d.event === "user_continue" && d.send === "true"
+            ? "user sends again"
+            : d.event === "model_picked" && d.send === "true"
+              ? "model picked, sends again"
+              : d.event === "tick" && d.send === "true"
+                ? "fx sends again on its own"
+                : null,
+  ],
   prompt_finish: ["turn", () => "turn ends"],
 };
 
@@ -32,7 +53,10 @@ export function trees(timeline: Seen[]): { turns: Node[]; lost: string[] } {
     if (name === "prompt_start") add(turn, undefined, d.subagent_id ? "subagent turn" : "turn", log);
     else if (name === "step_begin") add(step, turn, `step ${d.step_index}`, log);
     else if (name === "tool_call") add(call, step, `tool ${d.name}`, log);
-    else if (known[name]) add(undefined, { turn, step, call }[known[name][0]], known[name][1](d), log);
+    else if (known[name]) {
+      const text = known[name][1](d);
+      if (text !== null) add(undefined, { turn, step, call }[known[name][0]], text, log);
+    }
   }
   return { turns, lost };
 }

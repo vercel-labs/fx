@@ -9196,11 +9196,13 @@ fn waitForUser(
     job: QueuedPrompt,
     cause_text: ?[]const u8,
     pick_wait_open: bool,
+    model_missing: ?[]const u8,
 ) !UserAnswer {
     const report: runtime_request_recovery.Failure = .{
         .kind = kind,
         .retry_after_ms = if (kind == .daily_limit) retryAfterMs(failure.retry_after_seconds) else null,
         .cause_text = cause_text,
+        .model_missing = model_missing,
     };
     var send = if (pick_wait_open)
         try request_recovery.failedWithPickWait(report)
@@ -18327,7 +18329,7 @@ fn processQueuedPromptLoop(
                         request_recovery.sign_in_renewed = .{ .ctx = &stored_sign_in, .check = StoredSignInWatch.renewed };
                     }
                     defer request_recovery.sign_in_renewed = null;
-                    switch (try waitForUser(&request_recovery, deps, kind, failure, job, if (older_fx_changed_login) credentials.older_fx_changed_login_reason else null, wait_gen != 0)) {
+                    switch (try waitForUser(&request_recovery, deps, kind, failure, job, if (older_fx_changed_login) credentials.older_fx_changed_login_reason else null, wait_gen != 0, if (model_rejected) gateway_model else null)) {
                         .resend => {
                             pending_root_model_wait_gen = wait_gen;
                             stream_result.deinit(arena);
@@ -23928,7 +23930,7 @@ test "waitForUser checks sign_in_renewed immediately after publishing sign-in wa
     var job: QueuedPrompt = undefined;
     job.model = &model;
     job.credential_source = .fx_login;
-    const answer = try waitForUser(&rr, &deps, .sign_in, .{ .kind = .unauthorized, .http_status = .unauthorized }, job, null, false);
+    const answer = try waitForUser(&rr, &deps, .sign_in, .{ .kind = .unauthorized, .http_status = .unauthorized }, job, null, false, null);
 
     try std.testing.expectEqual(UserAnswer.resend, answer);
     // Must check and resume before entering waitForAnswer's sign_in_check_ms sleep.

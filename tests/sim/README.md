@@ -60,7 +60,7 @@ The clock moves in small steps, and only while every thread of fx and of the fak
 
 The box removes its folder and its disk at the end, and stops only the processes that it started. When fx crashes, macOS also saves a report in `~/Library/Logs/DiagnosticReports`.
 
-`SAVE-1` is broken on a Mac: fx saves with a plain `fsync`, which macOS does not keep in a power cut. That is decision D3 in `tests/tla/session_manager/system-design.md`.
+`SAVE-1` is broken on a Mac: fx saves with a plain `fsync`, which macOS does not keep in a power cut. That is decision D3 in `tests/tla/session_manager/system-design.md`. `WAIT-7` is broken on a Mac for the same reason: after the power cut the saved session is gone, so `fx -c` has nothing to resume.
 
 ## Write a story
 
@@ -113,9 +113,11 @@ When a story breaks, `out/` keeps its tree, every screen, fx's log, and what the
 | Env and settings | `setup: { env, settings, mode }` |
 | Sign-in | `setup: { login: true }` gives fx a fake Vercel login with two teams |
 | Reviewer of auto mode | It allows every command. `setup: { reviewerQuotes: "rm a.log" }` stops one, with that part of it as proof |
-| Model | `fx.model.says(text, seconds)`, `fx.model.runs(command)`, `fx.model.calls(tool, input)`, `fx.model.subagentSays(text)` |
+| Model | `fx.model.says(text, seconds)`, `fx.model.runs(command)`, `fx.model.calls(tool, input)`, `fx.model.subagentSays(text)`, `fx.model.refuses(status, body, chat)`, `fx.model.filters(count, chat)`, `fx.model.models(ids)` |
 | Keys and screen | `fx.type(text)`, `fx.press(key)`, `fx.shows(pattern)`, `fx.screen()` |
 | What happened | `fx.look()`, then `fx.count("trace.armed")` or `fx.all("model.ping")` |
+
+`fx.model.refuses` answers the next request from `chat` (`"main"`, the default, or `"subagent"`) with that HTTP status and JSON body, instead of a reply, as a provider refuses a request. `fx.model.filters(count, chat)` answers the next `count` requests from `chat` (`"subagent"` by default) with the content filter's finish reason instead of a reply. `fx.model.models` sets the list the gateway's `/models` returns; each id is listed without effort or speed options, so picking one in the model picker needs no second choice. Under `setup: { login: true }`, a refused request makes fx try to refresh its fake login, and the fake issuer answers `invalid_grant`, so a 401 request waits for a sign-in. The fake issuer also gives sign-in a device code (`TEST-CODE`) and keeps it pending, so a sign-in opened from a card shows its code until Esc closes it, and an expired sign-in opens that sign-in itself before its card shows.
 
 A new control is often one QEMU option or one QEMU command in `box.ts`. Give it to `mac/box.ts` too, or say in this file that a Mac has none.
 
