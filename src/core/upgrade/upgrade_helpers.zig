@@ -902,9 +902,8 @@ pub noinline fn verifyFileSha256(file_path: []const u8, expected_hex: *const [64
     defer file.close(io_mod.getIo());
 
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    var rbuf: [8192]u8 = undefined;
-    var r = file.readerStreaming(io_mod.getIo(), &rbuf);
-    var buf: [64 * 1024]u8 = undefined;
+    var r = file.readerStreaming(io_mod.getIo(), &.{});
+    var buf: [16 * 1024]u8 = undefined;
     while (true) {
         const n = r.interface.readSliceShort(&buf) catch return error.ChecksumMismatch;
         hasher.update(buf[0..n]);
