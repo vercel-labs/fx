@@ -19,7 +19,7 @@ noinline fn writeJsonOptionalString(writer: *std.Io.Writer, value: ?[]const u8) 
     return writer.writeAll("null");
 }
 
-/// Writes `value` as compact JSON with object keys sorted, so key order and spacing do not change the bytes.
+/// Writes `value` as compact JSON with object keys sorted, so key order and spacing do not change the bytes; callers must bound nesting with `json_depth` or `server_json_depth.within`.
 pub noinline fn writeSortedJson(arena: std.mem.Allocator, out: *std.Io.Writer, value: std.json.Value) (std.mem.Allocator.Error || std.Io.Writer.Error)!void {
     switch (value) {
         .object => |object| {

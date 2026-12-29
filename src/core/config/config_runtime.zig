@@ -23,7 +23,6 @@ const workspace_access = @import("../workspace/workspace_access.zig");
 const settings_store = @import("settings_store.zig");
 const settings_keys = @import("settings_keys.zig");
 const project_config = @import("../mcp/project_config.zig");
-const workspace_config = @import("../mcp/workspace_config.zig");
 const model_provider = @import("model_provider.zig");
 const google_gemini_models = @import("../../gateway/google_gemini_models.zig");
 const model_preferences = @import("model_preferences.zig");
@@ -2014,14 +2013,6 @@ pub fn attemptUserPreferencesInHome(
         } };
     };
     return .{ .outcome = outcome };
-}
-
-pub noinline fn attemptProjectMcpTrustAll(alloc: Allocator, workspace_root: []const u8) CommitAttempt {
-    var ws = workspace_config.load(alloc, workspace_root, .workspace, .{}) catch |err| return .{ .failure = .{ .err = err } };
-    defer ws.deinit(alloc);
-    const entries = project_config.formatEntries(alloc, ws.configs.items, false) catch |err| return .{ .failure = .{ .err = err } };
-    defer project_config.freeOwnedStrings(alloc, entries);
-    return attemptProjectMcpMutation(alloc, workspace_root, .{ .approve_all = entries });
 }
 
 pub fn attemptProjectMcpMutation(

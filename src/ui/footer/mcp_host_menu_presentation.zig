@@ -804,7 +804,7 @@ const Confirm = struct {
                 out.detail = "Its saved login is deleted too.";
             },
             .approve => {
-                out.target = try drawnText(alloc, r.target orelse "");
+                out.target = try drawnText(alloc, try verbs.maskTarget(alloc, r.status.transport != .stdio, r.target orelse ""));
                 if (r.status.meta) |m| out.detail = try drawnText(alloc, m);
             },
             else => {},
@@ -3349,13 +3349,15 @@ test "approval confirm screen wraps changed notice and env/header names at row i
         .approval_changed = true,
         .meta = "env: API_KEY, SECOND_TOKEN · headers: X-Tenant",
     };
-    const rows = [_]menu.Row{.{ .status = status, .target = "node ./docs-v2.js" }};
+    const rows = [_]menu.Row{.{ .status = status, .target = "node ./docs-v2.js --token=tok_test_CARD_SECRET" }};
     var p: Projection = .{ .rows = &rows };
     menu.open(&p.state);
     _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
     _ = menu.press(&p.state, .{ .rows = &rows, .open = rows[0], .layout = p.layout(rows[0]) }, .enter);
     const text = try render(p, 48);
     defer testing.allocator.free(text);
+    try testing.expect(std.mem.find(u8, text, "tok_test") == null);
+    try testing.expect(std.mem.find(u8, text, "node ./docs-v2.js") != null);
     const changed_at = std.mem.find(u8, text, "The MCP server \"docs\" has changed").?;
     const approve_at = std.mem.find(u8, text, "Approve docs for this project?").?;
     const meta_at = std.mem.find(u8, text, "API_KEY").?;
@@ -3369,4 +3371,13 @@ test "approval confirm screen wraps changed notice and env/header names at row i
         checked += 1;
     }
     try testing.expect(checked >= 4);
+
+    var url_status = status;
+    url_status.transport = .http;
+    const url_rows = [_]menu.Row{.{ .status = url_status, .target = "https://api.example/mcp?token=tok_test_CARD_URL&api-key=tok_test_CARD_KEY&q=1" }};
+    const up = testApproval(&url_rows);
+    const utext = try render(up, 80);
+    defer testing.allocator.free(utext);
+    try testing.expect(std.mem.find(u8, utext, "tok_test") == null);
+    try testing.expect(std.mem.find(u8, utext, "https://api.example/mcp?token=[redacted]") != null);
 }

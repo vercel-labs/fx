@@ -11,6 +11,8 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const mcp_contract = @import("mcp_contract.zig");
 const http_config = @import("http_config.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const json_depth = @import("../shared/json_depth.zig");
+const server_json_depth = @import("server_json_depth.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 
 const Allocator = std.mem.Allocator;
@@ -137,6 +139,7 @@ pub const EntryProblem = enum {
     name,
     name_empty,
     name_leading_dash,
+    too_deep,
     other,
 };
 
@@ -196,6 +199,7 @@ fn entryProblem(err: anyerror) EntryProblem {
         error.McpConfigInvalidStartupTimeout => .startup_timeout_ms,
         error.McpConfigInvalidOperationTimeout => .operation_timeout_ms,
         error.McpConfigInvalidRestartLimit => .restart_limit,
+        error.McpConfigTooDeep => .too_deep,
         else => .other,
     };
 }
@@ -324,6 +328,7 @@ pub fn entryProblemWords(problem: EntryProblem) []const u8 {
         .url_space_or_control => "its \"url\" has a space or control character in it; remove it, or write a space as %20",
         .url_no_host => "its \"url\" has no host name",
         .url_scheme => "its \"url\" must start with https:// (or http:// for localhost)",
+        .too_deep => std.fmt.comptimePrint("it is nested more than {d} levels deep", .{json_depth.max_depth}),
         .other => "fx can't read it",
         inline else => |field| "its \"" ++ @tagName(field) ++ "\" isn't valid",
     };
@@ -807,6 +812,7 @@ fn parseWorkspaceJsonWithEnvironment(
     return result;
 }
 
+/// `std.json.parseFromSlice` is iterative; each `mcpServers` entry is bounded to `json_depth.max_depth` (64) via `server_json_depth.within` before fingerprinting so top-level keys stay readable per `ConfigEdit.tla`.
 noinline fn parseWorkspaceJsonInternal(
     alloc: Allocator,
     json_text: []const u8,
@@ -836,6 +842,10 @@ noinline fn parseWorkspaceJsonInternal(
 
     var it = servers.object.iterator();
     while (it.next()) |entry| {
+        if (!server_json_depth.within(entry.value_ptr.*, json_depth.max_depth)) {
+            try noteInvalidEntry(alloc, &result.diagnostics, false, entry.key_ptr.*, error.McpConfigTooDeep, entry.value_ptr.*);
+            continue;
+        }
         var config = parseServerEntry(alloc, entry.key_ptr.*, entry.value_ptr.*, .{
             .source = .workspace,
             .scope = scope,
@@ -851,9 +861,8 @@ noinline fn parseWorkspaceJsonInternal(
             },
         };
         errdefer config.deinit(alloc);
-        const fp = try entryFingerprint(parsed.arena.allocator(), entry.value_ptr.*);
-        config.fingerprint = fp;
-        switch (resolveAdmission(config.name, fp, choices)) {
+        config.fingerprint = try entryFingerprint(parsed.arena.allocator(), entry.value_ptr.*);
+        switch (resolveAdmission(config.name, config.fingerprint, choices)) {
             .approved => config.workspace_admission = .approved,
             .legacy => {
                 config.workspace_admission = .approved;
@@ -1213,9 +1222,7 @@ pub noinline fn applyAction(
             }
             try appendNamesExcept(alloc, &rejected, current.rejected, null);
         },
-        .revoke_all => {
-            try appendNamesExcept(alloc, &rejected, current.rejected, null);
-        },
+        .revoke_all => try appendNamesExcept(alloc, &rejected, current.rejected, null),
         .reset => {},
     }
 
@@ -2921,6 +2928,49 @@ test "inline hash parsing, admission, meta names, and transitions" {
     try std.testing.expectEqualStrings("other@0000000000000005", all_res.choices.approved[0]);
 }
 
+test "parseWorkspaceJson enforces json_depth.max_depth per server entry" {
+    const alloc = std.testing.allocator;
+    // Entry object itself is level 1, so 63 inner `[` reach depth 64 (allowed) and 64 reach 65 (rejected).
+    const prefix = "{\"mcpServers\":{\"bad\":{\"command\":\"true\",\"x\":";
+    const mid = "},\"good\":{\"command\":\"true\"}},\"notes\":";
+    const deep_notes = text_utils.repeat("[", 300) ++ text_utils.repeat("]", 300);
+    const at_limit = prefix ++ text_utils.repeat("[", json_depth.max_depth - 1) ++ "0" ++ text_utils.repeat("]", json_depth.max_depth - 1) ++ mid ++ deep_notes ++ "}";
+    var ok = try parseWorkspaceJson(alloc, at_limit, .workspace, .{});
+    defer ok.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), ok.configs.items.len);
+    try std.testing.expectEqual(@as(usize, 0), ok.diagnostics.items.len);
+    try std.testing.expect(ok.configs.items[0].fingerprint != 0);
+
+    const past_limit = prefix ++ text_utils.repeat("[", json_depth.max_depth) ++ "0" ++ text_utils.repeat("]", json_depth.max_depth) ++ mid ++ deep_notes ++ "}";
+    var deep_one = try parseWorkspaceJson(alloc, past_limit, .workspace, .{});
+    defer deep_one.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), deep_one.configs.items.len);
+    try std.testing.expectEqualStrings("good", deep_one.configs.items[0].name);
+    try std.testing.expectEqual(@as(usize, 1), deep_one.diagnostics.items.len);
+    try std.testing.expectEqual(EntryProblem.too_deep, deep_one.diagnostics.items[0].problem.?);
+    const rendered = try renderWorkspaceDiagnostic(alloc, deep_one.diagnostics.items[0]);
+    defer alloc.free(rendered);
+    try std.testing.expectEqualStrings(".mcp.json server 'bad' was skipped: it is nested more than 64 levels deep.", rendered);
+
+    for ([_]struct { open: []const u8, close: []const u8 }{
+        .{ .open = "[", .close = "]" },
+        .{ .open = "{\"a\":", .close = "}" },
+    }) |shape| {
+        var huge: std.ArrayList(u8) = .empty;
+        defer huge.deinit(alloc);
+        try huge.appendSlice(alloc, prefix);
+        for (0..100_000) |_| try huge.appendSlice(alloc, shape.open);
+        try huge.append(alloc, '0');
+        for (0..100_000) |_| try huge.appendSlice(alloc, shape.close);
+        try huge.appendSlice(alloc, "},\"good\":{\"command\":\"true\"}}}");
+        var deep_huge = try parseWorkspaceJson(alloc, huge.items, .workspace, .{});
+        defer deep_huge.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), deep_huge.configs.items.len);
+        try std.testing.expectEqualStrings("good", deep_huge.configs.items[0].name);
+        try std.testing.expectEqual(EntryProblem.too_deep, deep_huge.diagnostics.items[0].problem.?);
+    }
+}
+
 test "inline hash fixed-seed property fuzz" {
     const alloc = std.testing.allocator;
     var prng: std.Random.DefaultPrng = .init(0x2026_1228);
@@ -2958,5 +3008,43 @@ test "inline hash fixed-seed property fuzz" {
         const m = (try formatMetaNames(alloc, &.{ .name = "s", .env = &ev })).?;
         defer alloc.free(m);
         try std.testing.expect(std.mem.find(u8, m, val) == null);
+
+        var raw: std.ArrayList(u8) = .empty;
+        defer raw.deinit(alloc);
+        const mode = i % 3;
+        if (mode == 0) {
+            const depth = rand.intRangeAtMost(usize, 0, 100);
+            try raw.appendSlice(alloc, "{\"mcpServers\":{\"s\":{\"command\":\"true\",\"x\":");
+            try raw.appendNTimes(alloc, '[', depth);
+            try raw.append(alloc, '0');
+            try raw.appendNTimes(alloc, ']', depth);
+            try raw.appendSlice(alloc, "},\"ok\":{\"command\":\"true\"}}}");
+            var rf = try parseWorkspaceJson(alloc, raw.items, .workspace, .{});
+            defer rf.deinit(alloc);
+            if (depth + 1 > json_depth.max_depth) {
+                try std.testing.expectEqual(@as(usize, 1), rf.configs.items.len);
+                try std.testing.expectEqualStrings("ok", rf.configs.items[0].name);
+                try std.testing.expectEqual(EntryProblem.too_deep, rf.diagnostics.items[0].problem.?);
+            } else {
+                try std.testing.expectEqual(@as(usize, 2), rf.configs.items.len);
+                try std.testing.expectEqual(@as(usize, 0), rf.diagnostics.items.len);
+            }
+        } else if (mode == 1) {
+            const depth = rand.intRangeAtMost(usize, 0, 100);
+            try raw.appendSlice(alloc, "{\"mcpServers\":{\"ok\":{\"command\":\"true\"}},\"notes\":");
+            try raw.appendNTimes(alloc, '[', depth);
+            try raw.appendNTimes(alloc, ']', depth);
+            try raw.append(alloc, '}');
+            var rf = try parseWorkspaceJson(alloc, raw.items, .workspace, .{});
+            defer rf.deinit(alloc);
+            try std.testing.expectEqual(@as(usize, 1), rf.configs.items.len);
+            try std.testing.expectEqual(@as(usize, 0), rf.diagnostics.items.len);
+        } else {
+            const json_chars = "{}[]\"\\a:,0";
+            const rlen = rand.intRangeAtMost(usize, 0, 160);
+            for (0..rlen) |_| try raw.append(alloc, json_chars[rand.uintLessThan(usize, json_chars.len)]);
+            var rf = try parseWorkspaceJson(alloc, raw.items, .workspace, .{});
+            defer rf.deinit(alloc);
+        }
     }
 }

@@ -19,6 +19,8 @@ const output_contracts = @import("../output/output_contracts.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
 const folder_trust = hooks_host.folder_trust;
 const config_runtime = @import("../config/config_runtime.zig");
+const project_config = @import("../mcp/project_config.zig");
+const workspace_config = @import("../mcp/workspace_config.zig");
 const hook_engine = @import("../../hooks/hooks.zig");
 const control_names = @import("../tooling/control_names.zig");
 
@@ -814,7 +816,10 @@ fn runHookTrust(alloc: Allocator, ctx: Context, arena: Allocator, json: bool, ho
         _ = folder_trust.apply(alloc, home, &listed) catch |err| return writeTrustStepFailure(alloc, ctx, json, "hook_trust", err);
     }
     if (has_mcp) {
-        var attempt = config_runtime.attemptProjectMcpTrustAll(arena, ctx.workspace_root);
+        var attempt: config_runtime.CommitAttempt = blk: {
+            const ws = workspace_config.load(arena, ctx.workspace_root, .workspace, .{}) catch |err| break :blk .{ .failure = .{ .err = err } };
+            break :blk config_runtime.attemptProjectMcpMutation(arena, ctx.workspace_root, .{ .approve_all = try project_config.formatEntries(arena, ws.configs.items, false) });
+        };
         defer attempt.deinit(arena);
         switch (attempt) {
             .failure => |failure| {

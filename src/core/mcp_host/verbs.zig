@@ -7,6 +7,7 @@ const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const url_reader = @import("../shared/url_reader.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const json_depth = @import("../shared/json_depth.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
@@ -1317,6 +1318,7 @@ noinline fn trust(c: Context, arena: Allocator, only: ?[]const u8, reject: bool,
         } else if (s.held != .rejected) try targets.append(arena, s);
     }
     if (targets.items.len == 0) {
+        if (host) |h| try writeNotes(c, arena, h);
         if (only) |name| {
             try fmt_rt.print(c.err, "No project server named {s} in .mcp.json.\n", .{try safe(arena, name)});
         } else try fmt_rt.print(c.err, "No project servers are waiting for approval.\n", .{});
@@ -1327,9 +1329,7 @@ noinline fn trust(c: Context, arena: Allocator, only: ?[]const u8, reject: bool,
     for (targets.items) |s| {
         if (!reject and expected != 0) {
             var live: u64 = 0;
-            if (workspace_config.load(arena, c.workspace_root, .workspace, .{})) |ws_val| {
-                var ws = ws_val;
-                defer ws.deinit(arena);
+            if (workspace_config.load(arena, c.workspace_root, .workspace, .{})) |ws| {
                 for (ws.configs.items) |cfg| if (std.mem.eql(u8, cfg.name, s.name)) {
                     live = cfg.fingerprint;
                 };
@@ -1355,17 +1355,20 @@ noinline fn trust(c: Context, arena: Allocator, only: ?[]const u8, reject: bool,
     }
     c.hosts.changed(c.hosts.context);
     for (targets.items) |s| {
-        const verb = if (reject) "Rejected" else "Approved";
-        const target = s.command orelse s.url orelse "";
-        const how = if (s.command != null) "runs" else "connects to";
         if (reject) {
-            try fmt_rt.print(c.out, "{s} {s}. fx won't start it in this project.\n", .{ verb, try safe(arena, s.name) });
+            try fmt_rt.print(c.out, "Rejected {s}. fx won't start it in this project.\n", .{try safe(arena, s.name)});
         } else {
-            try fmt_rt.print(c.out, "{s} {s}, which {s}: {s}\n", .{ verb, try safe(arena, s.name), how, try safe(arena, target) });
+            const target = s.command orelse s.url orelse "";
+            const how = if (s.command != null) "runs" else "connects to";
+            try fmt_rt.print(c.out, "Approved {s}, which {s}: {s}\n", .{ try safe(arena, s.name), how, try safe(arena, try maskTarget(arena, s.command == null, target)) });
             if (s.meta) |m| try fmt_rt.print(c.out, "  {s}\n", .{try safe(arena, m)});
         }
     }
     return 0;
+}
+
+pub noinline fn maskTarget(arena: Allocator, is_url: bool, raw: []const u8) Allocator.Error![]const u8 {
+    return if (is_url and raw.len > 0) url_reader.displayAlloc(arena, raw) else url_reader.maskForDisplay(arena, raw);
 }
 
 /// A sign-in or sign-out that changed nothing, since the saved sign-ins can't
@@ -2636,4 +2639,28 @@ test "MCP server names and menu dispatch reject empty or leading-dash names and 
 
 test "every saved input of the mcp_server_name_and_menu_dispatch fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_server_name_and_menu_dispatch, mcp_server_name_and_menu_dispatch_buffer_bytes);
+}
+
+test "maskTarget masks URL credentials and secret command args without altering plain targets" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const cases = [_]struct { is_url: bool, raw: []const u8, want: []const u8 }{
+        .{ .is_url = true, .raw = "https://api.example/mcp?token=tok_test_URL_SECRET&q=1", .want = "https://api.example/mcp?token=[redacted]&q=1" },
+        .{ .is_url = true, .raw = "https://api.example/mcp?api_key=tok_test_URL_SECRET", .want = "https://api.example/mcp?api_key=[redacted]" },
+        .{ .is_url = true, .raw = "https://api.example/mcp?api-key=tok_test_URL_SECRET", .want = "https://api.example/mcp?api-key=[redacted]" },
+        .{ .is_url = true, .raw = "https://api.example/mcp?key=tok_test_URL_SECRET", .want = "https://api.example/mcp?key=[redacted]" },
+        .{ .is_url = true, .raw = "https://user:pw_test_SECRET@api.example/mcp", .want = "https://[redacted]@api.example/mcp" },
+        .{ .is_url = false, .raw = "./docs.py --token=tok_test_ARG_SECRET", .want = "./docs.py --token=[redacted]" },
+        .{ .is_url = false, .raw = "./docs.py --api_key=tok_test_ARG_SECRET", .want = "./docs.py --api_key=[redacted]" },
+        .{ .is_url = false, .raw = "./docs.py " ++ "ghp_" ++ "1234567890abcdef1234567890abcdef1234", .want = "./docs.py [redacted]" },
+        .{ .is_url = false, .raw = "./docs-v2.py", .want = "./docs-v2.py" },
+        .{ .is_url = true, .raw = "https://web.example/mcp", .want = "https://web.example/mcp" },
+        .{ .is_url = false, .raw = "'${WORKSPACE_MCP_COMMAND}' '${WORKSPACE_MCP_FIXTURE}'", .want = "'${WORKSPACE_MCP_COMMAND}' '${WORKSPACE_MCP_FIXTURE}'" },
+        .{ .is_url = true, .raw = "", .want = "" },
+        .{ .is_url = false, .raw = "", .want = "" },
+    };
+    for (cases) |c| {
+        try testing.expectEqualStrings(c.want, try maskTarget(a, c.is_url, c.raw));
+    }
 }

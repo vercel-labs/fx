@@ -3754,4 +3754,113 @@ describe("fx mcp leading-dash and empty server names", () => {
       }
     }
   }, 90_000);
+
+  test("skips deeply nested .mcp.json server entry without crashing and keeps good and profile servers", async () => {
+    const c = createIsolatedCase({ profile: { mcpServers: { mine: { command: "/usr/bin/true" } } } });
+    const trace = join(c.home, "deep.log");
+    const env = { ...c.env, FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "mcp" };
+    const note = ".mcp.json server 'bad' was skipped: it is nested more than 64 levels deep.";
+    for (const [open, close] of [["[", "]"], ['{"a":', "}"]] as const) {
+      const deep = `{"mcpServers":{"bad":{"command":"/usr/bin/true","x":${open.repeat(100_000)}0${close.repeat(100_000)}},"good":{"command":"/usr/bin/true"}}}`;
+      writeFileSync(c.projectPath, deep);
+      const listed = await runFx(["mcp", "list", "--json"], { cwd: c.workspace, env, timeoutMs: 20_000 });
+      expect(listed.code, `shape=${open} trace=${trace} stderr=${listed.stderr}`).toBe(0);
+      expect(listed.stderr).toContain(note);
+      expect((JSON.parse(listed.stdout).servers as { name: string }[]).map((s) => s.name)).toEqual(["mine", "good"]);
+    }
+
+    const gw = startFakeGateway([fakeGatewayFinalText("OK_DEEP")], { models: [{ id: TUI_MODEL, type: "language", tags: ["tool-use"] }] });
+    try {
+      const ask = await runFx(["ask", "--no-save", "hi"], {
+        cwd: c.workspace,
+        env: { ...env, FX_GATEWAY_BASE_URL: gw.baseUrl, FX_GATEWAY_CHAT_URL: gw.chatUrl, FX_TEST_GATEWAY_CHAT_URL: gw.chatUrl, FX_MODEL: TUI_MODEL },
+        timeoutMs: 30_000,
+      });
+      expect(ask.code, `trace=${trace} stderr=${ask.stderr}`).toBe(0);
+      expect(ask.stderr).toContain(note);
+    } finally {
+      gw.stop();
+    }
+
+    const appr = await runFx(["mcp", "approve", "bad"], { cwd: c.workspace, env, timeoutMs: 20_000 });
+    expect(appr.code, `trace=${trace} stderr=${appr.stderr}`).toBe(1);
+    expect(appr.stderr).toContain(note);
+    expect(appr.stderr).toContain("No project server named bad in .mcp.json.");
+  }, 60_000);
+
+  test("fx mcp approve masks secret targets before truncation", async () => {
+    const c = createIsolatedCase();
+    const trace = join(c.home, "mask.log");
+    const env = { ...c.env, FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "mcp" };
+    writeFileSync(
+      c.projectPath,
+      JSON.stringify({
+        mcpServers: {
+          api: { type: "http", url: "https://api.example/mcp?token=tok_test_URL_SECRET&api-key=tok_test_KEY_SECRET&q=1" },
+          longurl: { type: "http", url: `https://api.example/mcp?p=${"a".repeat(200)}&token=tok_test_STRADDLE_URL_SECRET` },
+          cli: { command: "./docs.py", args: ["--token=tok_test_ARG_SECRET"] },
+          longcli: { command: "./docs.py", args: ["--pad", "b".repeat(210), "--token=tok_test_STRADDLE_ARG_SECRET"] },
+          plain: { command: "./docs-v2.py" },
+          web: { type: "http", url: "https://web.example/mcp" },
+        },
+      }),
+    );
+    const one = await runFx(["mcp", "approve", "api"], { cwd: c.workspace, env, timeoutMs: 20_000 });
+    expect(one.code).toBe(0);
+    expect(one.stdout).toBe("Approved api, which connects to: https://api.example/mcp?token=[redacted]&api-key=[redacted]&q=1\n");
+    expect(one.stdout + one.stderr).not.toContain("tok_test");
+
+    const all = await runFx(["mcp", "approve", "--all"], { cwd: c.workspace, env, timeoutMs: 20_000 });
+    expect(all.code).toBe(0);
+    expect(all.stdout).toContain("Approved cli, which runs: ./docs.py --token=[redacted]\n");
+    expect(all.stdout).toContain("Approved plain, which runs: ./docs-v2.py\n");
+    expect(all.stdout).toContain("Approved web, which connects to: https://web.example/mcp\n");
+    expect(all.stdout + all.stderr + (bytesOf(trace) ?? "")).not.toContain("tok_test");
+  }, 60_000);
+
+  test("seeded deep and random .mcp.json payloads never crash fx mcp list", async () => {
+    const c = createIsolatedCase();
+    const chars = '{}[]"\\a:,0';
+    for (let s = 1; s <= 20; s += 1) {
+      let seed = (0x20261229 + s * 0x9e3779b1) >>> 0;
+      const next = () => {
+        seed = (seed + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return (t ^ (t >>> 14)) >>> 0;
+      };
+      let payload: string;
+      let expectTooDeep = false;
+      let expectLoaded: string[] | null = null;
+      const kind = s % 4;
+      if (kind === 0) {
+        const d = (next() % 200) + 1;
+        payload = `{"mcpServers":{"s":{"command":"/usr/bin/true","x":${"[".repeat(d)}0${"]".repeat(d)}}}}`;
+        expectTooDeep = d + 1 > 64;
+        expectLoaded = expectTooDeep ? [] : ["s"];
+      } else if (kind === 1) {
+        const d = (next() % 200) + 65;
+        payload = `{"mcpServers":{"s":{"command":"/usr/bin/true"}},"notes":${"[".repeat(d)}${"]".repeat(d)}}`;
+        expectTooDeep = false;
+        expectLoaded = ["s"];
+      } else if (kind === 2) {
+        const q = "[{".repeat((next() % 120) + 1);
+        payload = `{"mcpServers":{"s":{"command":"/usr/bin/true","note":${JSON.stringify(`${q}\\"`)}}}}`;
+        expectTooDeep = false;
+        expectLoaded = ["s"];
+      } else {
+        const len = next() % 240;
+        payload = Array.from({ length: len }, () => chars[next() % chars.length]!).join("");
+      }
+      writeFileSync(c.projectPath, payload);
+      const res = await runMcp(c, "list", "--json");
+      expect(res.code, `seed=${s} kind=${kind}`).toBe(0);
+      const parsed = JSON.parse(res.stdout) as { servers: { name: string }[] };
+      expect(Array.isArray(parsed.servers)).toBe(true);
+      if (expectLoaded !== null) {
+        expect(res.stderr.includes("server 's' was skipped: it is nested more than 64 levels deep."), `seed=${s}`).toBe(expectTooDeep);
+        expect(parsed.servers.map((x) => x.name), `seed=${s}`).toEqual(expectLoaded);
+      }
+    }
+  }, 60_000);
 });

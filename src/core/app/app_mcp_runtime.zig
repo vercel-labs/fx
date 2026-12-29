@@ -1649,13 +1649,11 @@ const TrustSnapshot = struct { entries: [][]u8 = &.{}, summary: []const u8 = "Tr
 
 /// Reads `.mcp.json` once into `arena` and returns the non-rejected `name@16hex` entries and a 1-line summary.
 noinline fn prepareTrust(arena: Allocator, workspace_root: []const u8) !TrustSnapshot {
-    var ws = workspace_config.load(arena, workspace_root, .workspace, .{}) catch |err| switch (err) {
+    const ws = workspace_config.load(arena, workspace_root, .workspace, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{},
     };
-    defer ws.deinit(arena);
-    var choices: project_config.ProjectMcpChoices = .{};
-    if (config_runtime.loadProjectMcpChoices(arena, workspace_root)) |loaded| choices = loaded.choices else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+    const choices = if (config_runtime.loadProjectMcpChoices(arena, workspace_root)) |loaded| loaded.choices else |err| if (err == error.OutOfMemory) return error.OutOfMemory else project_config.ProjectMcpChoices{};
     var entries: std.ArrayList([]u8) = .empty;
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(arena, "Trusted this folder. Approved its MCP servers: ");
@@ -1666,7 +1664,7 @@ noinline fn prepareTrust(arena: Allocator, workspace_root: []const u8) !TrustSna
             if (entries.items.len > 1) try out.appendSlice(arena, ", ");
             const target = if (cfg.command) |cmd| try mcp_config.commandLine(arena, cmd, cfg.args) else cfg.url orelse "";
             const name = try text_utils.encodeTerminalSafe(arena, cfg.name, 160);
-            const safe_target = try text_utils.encodeTerminalSafe(arena, target, 160);
+            const safe_target = try text_utils.encodeTerminalSafe(arena, try mcp_verbs.maskTarget(arena, cfg.command == null, target), 160);
             try out.appendSlice(arena, try fmt_rt.allocPrint(arena, "{s} ({s})", .{ name.bytes, safe_target.bytes }));
         }
     }
@@ -3174,5 +3172,43 @@ test "prepareTrust formats 1, 3, and 5 servers into one line matching pinned ent
         const snap = try prepareTrust(arena.allocator(), ws);
         try std.testing.expectEqual(c.count, snap.entries.len);
         try std.testing.expectEqualStrings(c.want, snap.summary);
+    }
+
+    const mask_cases = [_]struct { json: []const u8, want: ?[]const u8, hidden: []const []const u8 }{
+        .{
+            .json = "{\"mcpServers\":{\"u\":{\"type\":\"http\",\"url\":\"https://api.example/mcp?token=tok_test_URL_SECRET&q=1\"},\"c\":{\"command\":\"./docs.py\",\"args\":[\"--token=tok_test_ARG_SECRET\"]},\"d\":{\"command\":\"./docs-v2.py\"}}}",
+            .want = "Trusted this folder. Approved its MCP servers: u (https://api.example/mcp?token=[redacted]&q=1), c (./docs.py --token=[redacted]), d (./docs-v2.py)",
+            .hidden = &.{ "tok_test_URL", "tok_test_ARG" },
+        },
+        .{
+            .json = "{\"mcpServers\":{\"long\":{\"type\":\"http\",\"url\":\"https://api.example/mcp?p=" ++ text_utils.repeat("a", 120) ++ "&token=tok_test_STRADDLE_SECRET\"}}}",
+            .want = null,
+            .hidden = &.{"tok_test"},
+        },
+        .{
+            .json = "{\"mcpServers\":{\"docs\":{\"command\":\"./docs-v2.py\"},\"web\":{\"type\":\"http\",\"url\":\"https://web.example/mcp\"},\"tmpl\":{\"command\":\"${WORKSPACE_MCP_COMMAND}\",\"args\":[\"${WORKSPACE_MCP_FIXTURE}\"]}}}",
+            .want = "Trusted this folder. Approved its MCP servers: docs (./docs-v2.py), web (https://web.example/mcp), tmpl ('${WORKSPACE_MCP_COMMAND}' '${WORKSPACE_MCP_FIXTURE}')",
+            .hidden = &.{},
+        },
+    };
+    for (mask_cases) |mc| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try writeTestFile(&tmp, "ws/.mcp.json", mc.json);
+        try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+        const ws = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "ws");
+        defer alloc.free(ws);
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+        defer alloc.free(home);
+        var env = std.process.Environ.Map.init(alloc);
+        defer env.deinit();
+        try env.put("HOME", home);
+        io_mod.setEnvironMap(&env);
+        defer io_mod.resetEnvironForTest();
+        var arena: std.heap.ArenaAllocator = .init(alloc);
+        defer arena.deinit();
+        const snap = try prepareTrust(arena.allocator(), ws);
+        if (mc.want) |w| try std.testing.expectEqualStrings(w, snap.summary);
+        for (mc.hidden) |h| try std.testing.expect(std.mem.find(u8, snap.summary, h) == null);
     }
 }
