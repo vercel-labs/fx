@@ -443,7 +443,7 @@ class BoundaryCheckTests(unittest.TestCase):
 
     def test_a_file_a_rule_names_that_is_gone_fails_the_check(self) -> None:
         # A rule about a file that moved would check nothing.
-        (self.repo.path / "src" / "host" / "hooks" / "hooks.zig").unlink()
+        (self.repo.path / "src" / "core" / "hooks_host" / "hooks.zig").unlink()
         result = self.repo.check("hooks")
         self.assertEqual(2, result.returncode, result.stderr)
         self.assertIn(b"src/core/hooks_host/hooks.zig is named in a boundary rule but is not in the tree", result.stderr)
