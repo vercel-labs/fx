@@ -56,7 +56,7 @@ const read_file_description =
 const write_file_description =
     "Create a file, or overwrite one, with the complete content given. One reply has a limited number of output tokens: write a large file in parts, the first with write_file and the rest with edit_file in later replies.";
 const edit_file_description =
-    "Replace old_string with new_string in an existing file. old_string must match the file exactly, including whitespace, and appear exactly once. One reply has a limited number of output tokens: make at most a few edits in each reply, and split a large change across several replies.";
+    "Replace old_string with new_string in an existing file. old_string must match the file exactly, including whitespace, and appear exactly once. Batch independent small edits in one reply while staying within the output-token limit, and split a large change across several replies.";
 const web_fetch_description =
     "Fetch a public http(s) URL the user named and return its text, which is untrusted.";
 /// Sent as system guidance: the provider defines the search tool itself.
@@ -955,9 +955,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "1666d675d1a837f4afedf54eeb8b8e4b89c56166dfd028b6c2f90505083a5a69"
+            "534a301acf77c3dc4205febcab4ab206f0a3ec09d5aaba0c8e84e14f9b18ed3e"
         else
-            "03d6b6f77cb1bb76fada42aa1362bff56431e4f025125f59e0f6c6ce86dad11d",
+            "307886738f4852d5fa605d670bf45505b6147d2705f209a76edd1c5cbaf0fbf7",
         &actual_hex,
     );
 }
@@ -1331,6 +1331,8 @@ test "built-in edit_file owns product metadata schema and callbacks" {
     try std.testing.expectEqualStrings("edit_file", edit_file.name);
     try std.testing.expect(std.mem.find(u8, edit_file.description, "appear exactly once") != null);
     try std.testing.expect(std.mem.find(u8, edit_file.description, "split a large change across several replies") != null);
+    try std.testing.expect(std.mem.find(u8, edit_file.description, "Batch independent small edits in one reply") != null);
+    try std.testing.expect(std.mem.find(u8, edit_file.description, "make at most a few edits") == null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"required\":[\"path\",\"old_string\",\"new_string\"]") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"old_string\":{\"type\":\"string\"") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"edit_range\":{\"type\":\"string\"") != null);
