@@ -19311,3 +19311,34 @@ test.skipIf(!tmuxAvailable())(
   },
   TIMEOUT,
 );
+
+test.skipIf(!tmuxAvailable())(
+  "tui does not emit Gemini thought summary option",
+  async () => {
+    const geminiModel = "google/gemini-4-neon";
+    const { queuedGateway, stderrPath, tracePath } = await launchRouteRecoveryTui(
+      "fx-tui-gemini-thought-summary-",
+      [fakeGatewayFinalText("TUI_GEMINI_NO_OMIT_OK")],
+      { model: geminiModel, traceScopes: "gateway" },
+    );
+
+    await session!.sendText("Say hello.");
+    await session!.waitForReplyAndTurnEnd("TUI_GEMINI_NO_OMIT_OK", TIMEOUT);
+
+    expect(queuedGateway.requests.length).toBeGreaterThanOrEqual(1);
+    const req = queuedGateway.requests[0]!;
+    expect(req.headers.get("ai-language-model-id")).toBe(geminiModel);
+    const raw = req.body;
+    const body = JSON.parse(raw);
+    expect(body.providerOptions?.google).toBeUndefined();
+    expect(raw).not.toContain("includeThoughts");
+    expect(raw).not.toContain("thinkingConfig");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    const traceLines = readFileSync(tracePath, "utf8")
+      .split("\n")
+      .filter((line) => line.includes("[gateway] event=provider_options"));
+    expect(traceLines.length).toBeGreaterThanOrEqual(1);
+    expect(traceLines[0]).toContain(`model=${geminiModel} `);
+  },
+  TIMEOUT,
+);

@@ -10320,6 +10320,135 @@ test "Gateway replay assembly is allocation-safe and rejects incomplete metadata
     try std.testing.expectError(error.ProviderStateTooLarge, replay.reserve(types.ProviderReplay.max_bytes));
 }
 
+test "Gateway replay preserves thoughtSignature with empty reasoning text across namespaces and events" {
+    const alloc = std.testing.allocator;
+    const Placement = enum {
+        reasoning_start_with_empty_delta,
+        reasoning_empty_delta,
+        reasoning_end_with_empty_delta,
+        reasoning_start_no_delta,
+        reasoning_end_no_delta,
+        tool_input_start,
+        tool_call,
+    };
+    const namespaces = [_][]const u8{ "googleVertex", "vertex", "google" };
+    const placements = [_]Placement{
+        .reasoning_start_with_empty_delta,
+        .reasoning_empty_delta,
+        .reasoning_end_with_empty_delta,
+        .reasoning_start_no_delta,
+        .reasoning_end_no_delta,
+        .tool_input_start,
+        .tool_call,
+    };
+    const calls = [_]types.ToolCall{.{
+        .id = "call-1",
+        .name = "read_file",
+        .arguments_json = "{\"path\":\"a.txt\"}",
+    }};
+
+    for (namespaces) |ns| {
+        for (placements) |placement| {
+            errdefer std.debug.print("failed thoughtSignature replay: ns={s} placement={t}\n", .{ ns, placement });
+            const sig = try alloc.print("sig-{s}-{t}", .{ ns, placement });
+            defer alloc.free(sig);
+            const meta = try alloc.print(",\"providerMetadata\":{{\"{s}\":{{\"thoughtSignature\":\"{s}\"}}}}", .{ ns, sig });
+            defer alloc.free(meta);
+
+            var events: std.ArrayList([]u8) = .empty;
+            defer {
+                for (events.items) |ev| alloc.free(ev);
+                events.deinit(alloc);
+            }
+            const is_tool_placement = placement == .tool_input_start or placement == .tool_call;
+            switch (placement) {
+                .reasoning_start_with_empty_delta => {
+                    try events.append(alloc, try alloc.print("{{\"type\":\"reasoning-start\",\"id\":\"r1\"{s}}}", .{meta}));
+                    try events.append(alloc, try alloc.dupe(u8, "{\"type\":\"reasoning-delta\",\"id\":\"r1\",\"delta\":\"\"}"));
+                    try events.append(alloc, try alloc.dupe(u8, "{\"type\":\"reasoning-end\",\"id\":\"r1\"}"));
+                },
+                .reasoning_empty_delta => {
+                    try events.append(alloc, try alloc.dupe(u8, "{\"type\":\"reasoning-start\",\"id\":\"r1\"}"));
+                    try events.append(alloc, try alloc.print("{{\"type\":\"reasoning-delta\",\"id\":\"r1\",\"delta\":\"\"{s}}}", .{meta}));
+                    try events.append(alloc, try alloc.dupe(u8, "{\"type\":\"reasoning-end\",\"id\":\"r1\"}"));
+                },
+                .reasoning_end_with_empty_delta => {
+                    try events.append(alloc, try alloc.dupe(u8, "{\"type\":\"reasoning-start\",\"id\":\"r1\"}"));
+                    try events.append(alloc, try alloc.dupe(u8, "{\"type\":\"reasoning-delta\",\"id\":\"r1\",\"delta\":\"\"}"));
+                    try events.append(alloc, try alloc.print("{{\"type\":\"reasoning-end\",\"id\":\"r1\"{s}}}", .{meta}));
+                },
+                .reasoning_start_no_delta => {
+                    try events.append(alloc, try alloc.print("{{\"type\":\"reasoning-start\",\"id\":\"r1\"{s}}}", .{meta}));
+                    try events.append(alloc, try alloc.dupe(u8, "{\"type\":\"reasoning-end\",\"id\":\"r1\"}"));
+                },
+                .reasoning_end_no_delta => {
+                    try events.append(alloc, try alloc.dupe(u8, "{\"type\":\"reasoning-start\",\"id\":\"r1\"}"));
+                    try events.append(alloc, try alloc.print("{{\"type\":\"reasoning-end\",\"id\":\"r1\"{s}}}", .{meta}));
+                },
+                .tool_input_start => {
+                    try events.append(alloc, try alloc.dupe(u8, "{\"type\":\"reasoning-start\",\"id\":\"r1\"}"));
+                    try events.append(alloc, try alloc.dupe(u8, "{\"type\":\"reasoning-delta\",\"id\":\"r1\",\"delta\":\"\"}"));
+                    try events.append(alloc, try alloc.dupe(u8, "{\"type\":\"reasoning-end\",\"id\":\"r1\"}"));
+                    try events.append(alloc, try alloc.print("{{\"type\":\"tool-input-start\",\"id\":\"call-1\",\"toolName\":\"read_file\"{s}}}", .{meta}));
+                    try events.append(alloc, try alloc.dupe(u8, "{\"type\":\"tool-call\",\"toolCallId\":\"call-1\",\"toolName\":\"read_file\",\"input\":{\"path\":\"a.txt\"}}"));
+                },
+                .tool_call => {
+                    try events.append(alloc, try alloc.dupe(u8, "{\"type\":\"reasoning-start\",\"id\":\"r1\"}"));
+                    try events.append(alloc, try alloc.dupe(u8, "{\"type\":\"reasoning-end\",\"id\":\"r1\"}"));
+                    try events.append(alloc, try alloc.dupe(u8, "{\"type\":\"tool-input-start\",\"id\":\"call-1\",\"toolName\":\"read_file\"}"));
+                    try events.append(alloc, try alloc.print("{{\"type\":\"tool-call\",\"toolCallId\":\"call-1\",\"toolName\":\"read_file\",\"input\":{{\"path\":\"a.txt\"}}{s}}}", .{meta}));
+                },
+            }
+
+            var replay = GatewayReplayBuilder{ .alloc = alloc };
+            defer replay.deinit();
+            for (events.items) |ev| {
+                const parsed = try std.json.parseFromSlice(std.json.Value, alloc, ev, .{});
+                defer parsed.deinit();
+                try replay.observe(parsed.value, 0, false);
+            }
+            const active_calls: []const types.ToolCall = if (is_tool_placement) &calls else &.{};
+            const parts_json = (try replay.finish("", active_calls, .keep)).?;
+            defer alloc.free(parts_json);
+
+            const parsed_parts = try std.json.parseFromSlice(std.json.Value, alloc, parts_json, .{});
+            defer parsed_parts.deinit();
+            try std.testing.expectEqualStrings("reasoning", parsed_parts.value.array.items[0].object.get("type").?.string);
+            try std.testing.expectEqualStrings("", parsed_parts.value.array.items[0].object.get("text").?.string);
+            const sig_idx: usize = if (is_tool_placement) 1 else 0;
+            const captured_sig = parsed_parts.value.array.items[sig_idx].object.get("providerOptions").?.object.get(ns).?.object.get("thoughtSignature").?.string;
+            try std.testing.expectEqualStrings(sig, captured_sig);
+
+            const replay_ref: types.ProviderReplay = .{
+                .source = .{ .provider = .gateway, .model = "google/gemini-4-neon" },
+                .parts_json = parts_json,
+            };
+            const body = if (is_tool_placement) blk: {
+                const msgs = [_]types.ChatMessage{
+                    .{ .role = .assistant, .content = "", .tool_calls = &calls, .provider_replay = replay_ref },
+                    .{ .role = .tool, .tool_call_id = "call-1", .tool_name = "read_file", .content = "ok" },
+                };
+                break :blk try vercel_protocol.buildGatewayRequestBodyWithOptionsAndOutputLimit(alloc, "[]", &msgs, .{}, .auto, null);
+            } else blk: {
+                const msgs = [_]types.ChatMessage{
+                    .{ .role = .assistant, .content = "", .provider_replay = replay_ref },
+                    .{ .role = .user, .content = "continue" },
+                };
+                break :blk try vercel_protocol.buildGatewayRequestBodyWithOptionsAndOutputLimit(alloc, "[]", &msgs, .{}, .auto, null);
+            };
+            defer alloc.free(body);
+
+            const parsed_body = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+            defer parsed_body.deinit();
+            const content = parsed_body.value.object.get("prompt").?.array.items[0].object.get("content").?.array.items;
+            try std.testing.expectEqualStrings("reasoning", content[0].object.get("type").?.string);
+            try std.testing.expectEqualStrings("", content[0].object.get("text").?.string);
+            const replayed_sig = content[sig_idx].object.get("providerOptions").?.object.get(ns).?.object.get("thoughtSignature").?.string;
+            try std.testing.expectEqualStrings(sig, replayed_sig);
+        }
+    }
+}
+
 test "consumeSseStream traces every SSE event with keyless metadata" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

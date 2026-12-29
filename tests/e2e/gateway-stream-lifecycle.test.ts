@@ -29810,4 +29810,507 @@ describe("ask reasoning summary omission", () => {
       rmSync(root.root, { recursive: true, force: true });
     }
   }, 120_000);
+
+  test("ask omits Gemini thought summary while preserving effort and thoughtSignature replay", async () => {
+    const root = createFixtureRoot("ask-gemini-thought-summary-replay");
+    const tracePath = join(root.root, "trace.log");
+    const geminiModel = "google/gemini-4-neon";
+    const sig = "GEMINI_THOUGHT_SIG_STEP1";
+    writeFileSync(join(root.workspace, "gemini-replay.txt"), "GEMINI_REPLAY_CONTENT\n");
+    const responses = [
+      fakeGatewaySse([
+        { type: "reasoning-start", id: "r1" },
+        { type: "reasoning-delta", id: "r1", delta: "" },
+        { type: "reasoning-end", id: "r1" },
+        {
+          type: "tool-call",
+          toolCallId: "read_gemini_1",
+          toolName: "read_file",
+          input: '{"path":"gemini-replay.txt"}',
+          providerMetadata: { vertex: { thoughtSignature: sig } },
+        },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool_calls" } },
+      ]),
+      fakeGatewayFinalText("GEMINI_REPLAY_OK"),
+    ];
+    const gateway = startDynamicFakeGateway(
+      () => responses.shift() ?? new Response("unexpected", { status: 500 }),
+      {
+        models: [
+          {
+            id: geminiModel,
+            type: "language",
+            tags: ["tool-use", "reasoning"],
+            reasoning_options: [{ type: "effort", values: ["low", "high"] }],
+          },
+        ],
+      },
+    );
+    try {
+      const result = await runFx(
+        [
+          "ask",
+          "--auto",
+          "--no-save",
+          "--json",
+          "--model",
+          geminiModel,
+          "--effort",
+          "high",
+          "Read gemini-replay.txt and finish.",
+        ],
+        {
+          cwd: root.workspace,
+          env: {
+            ...fixtureEnv(root, gateway, tracePath),
+            FX_MODEL: undefined,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          },
+          timeoutMs: 30_000,
+        },
+      );
+      expect(result.code, `stderr=${result.stderr} trace=${tracePath}`).toBe(0);
+      expect(parseAskJson(result.stdout).final_output).toContain("GEMINI_REPLAY_OK");
+      expect(result.stdout).not.toContain(sig);
+      expect(gateway.requests).toHaveLength(2);
+      for (const [idx, req] of gateway.requests.entries()) {
+        expect(req.headers.get("ai-language-model-id"), `step ${idx + 1}`).toBe(geminiModel);
+        const parsed = JSON.parse(req.body);
+        expect(parsed.reasoning, `step ${idx + 1}`).toBe("high");
+        expect(parsed.providerOptions?.google?.thinkingConfig?.includeThoughts, `step ${idx + 1}`).toBe(false);
+        expect(parsed.providerOptions?.openai, `step ${idx + 1}`).toBeUndefined();
+      }
+      const step2 = JSON.parse(gateway.requests[1]!.body);
+      const assistantParts = (step2.prompt as Array<{ role: string; content: unknown }>)
+        .filter((msg) => msg.role === "assistant" && Array.isArray(msg.content))
+        .flatMap((msg) => msg.content as Array<Record<string, any>>);
+      const toolPart = assistantParts.find((part) => part.type === "tool-call" && part.toolCallId === "read_gemini_1");
+      expect(toolPart?.providerOptions?.vertex?.thoughtSignature).toBe(sig);
+      for (const part of assistantParts.filter((p) => p.type === "reasoning")) {
+        expect(part.text).toBe("");
+      }
+      expect(gateway.requests[1]!.body).toContain("GEMINI_REPLAY_CONTENT");
+      const traceLines = readFileSync(tracePath, "utf8")
+        .split("\n")
+        .filter((line) => line.includes("[gateway] event=provider_options"));
+      expect(traceLines).toHaveLength(2);
+      for (const line of traceLines) {
+        expect(line).toContain(`model=${geminiModel} `);
+        expect(line).toContain("effort=high reasoning=selected");
+      }
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("ask omits Gemini thought summary only for Gemini gateway models and not Gemma", async () => {
+    const root = createFixtureRoot("ask-gemini-thought-summary-gating");
+    const models = [
+      "google/gemini-4-neon",
+      "google/gemini-2.5-pro",
+      "google/gemma-4-31b-it",
+      "google/veo-2",
+      "anthropic/claude-opus-5.6",
+      "openai/gpt-5.6",
+    ];
+    const gateway = startDynamicFakeGateway(
+      () => fakeGatewayFinalText("GEMINI_GATE_OK"),
+      {
+        models: models.map((id) => ({
+          id,
+          type: "language",
+          ...(id.startsWith("openai/") ? { owned_by: "openai" } : {}),
+          tags: ["tool-use", "reasoning"],
+          reasoning_options: [{ type: "effort", values: ["low", "high"] }],
+        })),
+      },
+    );
+    const cases: Array<{ label: string; model: string; args: string[]; expectGoogleOmit: boolean }> = [
+      { label: "gemini-neon-raw", model: "google/gemini-4-neon", args: [], expectGoogleOmit: true },
+      { label: "gemini-2.5-json", model: "google/gemini-2.5-pro", args: ["--json"], expectGoogleOmit: true },
+      { label: "gemma-json", model: "google/gemma-4-31b-it", args: ["--json"], expectGoogleOmit: false },
+      { label: "veo-json", model: "google/veo-2", args: ["--json"], expectGoogleOmit: false },
+      { label: "anthropic-json", model: "anthropic/claude-opus-5.6", args: ["--json"], expectGoogleOmit: false },
+      { label: "openai-json", model: "openai/gpt-5.6", args: ["--json"], expectGoogleOmit: false },
+    ];
+    try {
+      for (const c of cases) {
+        const tracePath = join(root.root, `trace-${c.label}.log`);
+        const before = gateway.requests.length;
+        const result = await runFx(
+          ["ask", "--auto", "--no-save", "--model", c.model, ...c.args, "Reply GEMINI_GATE_OK."],
+          {
+            cwd: root.workspace,
+            env: {
+              ...fixtureEnv(root, gateway, tracePath),
+              FX_MODEL: undefined,
+              FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+            },
+            timeoutMs: 30_000,
+          },
+        );
+        expect(result.code, `${c.label}: stderr=${result.stderr}`).toBe(0);
+        const added = gateway.requests.slice(before);
+        expect(added, c.label).toHaveLength(1);
+        expect(added[0]!.headers.get("ai-language-model-id"), c.label).toBe(c.model);
+        const raw = added[0]!.body;
+        const body = JSON.parse(raw);
+        if (c.expectGoogleOmit) {
+          expect(body.providerOptions?.google?.thinkingConfig?.includeThoughts, c.label).toBe(false);
+          expect(body.providerOptions?.openai, c.label).toBeUndefined();
+          expect(raw, c.label).not.toContain("reasoningSummary");
+        } else {
+          expect(body.providerOptions?.google, c.label).toBeUndefined();
+          expect(raw, c.label).not.toContain("includeThoughts");
+          expect(raw, c.label).not.toContain("thinkingConfig");
+        }
+        if (c.model === "openai/gpt-5.6") {
+          expect(body.providerOptions?.openai?.reasoningSummary, c.label).toBeNull();
+        }
+      }
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("ask subagent omits Gemini thought summary when spawned under ask", async () => {
+    const root = createFixtureRoot("ask-gemini-thought-summary-subagent");
+    const tracePath = join(root.root, "trace.log");
+    const geminiModel = "google/gemini-4-neon";
+    const gemmaModel = "google/gemma-4-31b-it";
+    const gateway = startDynamicFakeGateway(
+      (body) => {
+        if (!body.includes('"name":"subagent"')) {
+          return fakeGatewayFinalText(body.includes("CHILD_GEMINI_DONE") ? "CHILD_GEMINI_DONE" : "CHILD_GEMMA_DONE");
+        }
+        if (latestUserIsReport(body)) {
+          return fakeGatewayFinalText("PARENT_GEMINI_REPORT_DONE");
+        }
+        if (hasCurrentToolResult(body, "sub_gemini") || hasCurrentToolResult(body, "sub_gemma")) {
+          return fakeGatewayFinalText("PARENT_GEMINI_WAITING");
+        }
+        return fakeGatewaySse([
+          {
+            type: "tool-call",
+            toolCallId: "sub_gemini",
+            toolName: "subagent",
+            input: { request: { action: "message", agent: "worker_gemini", model: geminiModel, message: "Reply CHILD_GEMINI_DONE." } },
+          },
+          {
+            type: "tool-call",
+            toolCallId: "sub_gemma",
+            toolName: "subagent",
+            input: { request: { action: "message", agent: "worker_gemma", model: gemmaModel, message: "Reply CHILD_GEMMA_DONE." } },
+          },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool_calls" } },
+        ]);
+      },
+      {
+        models: [
+          { id: MODEL, type: "language", owned_by: "openai", tags: ["tool-use"] },
+          { id: geminiModel, type: "language", tags: ["tool-use", "reasoning"] },
+          { id: gemmaModel, type: "language", tags: ["tool-use"] },
+        ],
+      },
+    );
+    try {
+      const result = await runFx(
+        ["ask", "--yolo", "--json", "--", "Delegate the Gemini subagent check."],
+        {
+          cwd: root.workspace,
+          env: {
+            ...fixtureEnv(root, gateway, tracePath),
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          },
+          timeoutMs: 45_000,
+        },
+      );
+      expect(result.code, `stderr=${result.stderr} trace=${tracePath}`).toBe(0);
+      const childRequests = gateway.requests.filter((req) => !req.body.includes('"name":"subagent"'));
+      const parentRequests = gateway.requests.filter((req) => req.body.includes('"name":"subagent"'));
+      expect(parentRequests.length).toBeGreaterThanOrEqual(2);
+      for (const req of parentRequests) {
+        const parsed = JSON.parse(req.body);
+        expect(parsed.providerOptions?.openai?.reasoningSummary).toBeNull();
+        expect(parsed.providerOptions?.google).toBeUndefined();
+      }
+      const geminiChildren = childRequests.filter((req) => req.headers.get("ai-language-model-id") === geminiModel);
+      const gemmaChildren = childRequests.filter((req) => req.headers.get("ai-language-model-id") === gemmaModel);
+      expect(geminiChildren.length).toBeGreaterThanOrEqual(1);
+      expect(gemmaChildren.length).toBeGreaterThanOrEqual(1);
+      for (const req of geminiChildren) {
+        const parsed = JSON.parse(req.body);
+        expect(parsed.providerOptions?.google?.thinkingConfig?.includeThoughts).toBe(false);
+        expect(parsed.providerOptions?.openai).toBeUndefined();
+      }
+      for (const req of gemmaChildren) {
+        const parsed = JSON.parse(req.body);
+        expect(parsed.providerOptions?.google).toBeUndefined();
+        expect(req.body).not.toContain("includeThoughts");
+      }
+      const childTraces = readFileSync(tracePath, "utf8")
+        .split("\n")
+        .filter((line) => line.includes("[gateway] event=provider_options") && line.includes("subagent_id="));
+      expect(childTraces.some((line) => line.includes(`model=${geminiModel} `))).toBe(true);
+      expect(childTraces.some((line) => line.includes(`model=${gemmaModel} `))).toBe(true);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("ask leaves direct Google provider unchanged without Gemini thought summary gateway option", async () => {
+    const root = createFixtureRoot("ask-direct-google-gemini-thought-summary");
+    const tracePath = join(root.root, "trace.log");
+    const geminiModel = "gemini-4-hydrogen";
+    const captured: string[] = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      idleTimeout: 0,
+      fetch: async (request) => {
+        const url = new URL(request.url);
+        if (request.method === "GET" && url.pathname === "/v1beta/models") {
+          return Response.json({
+            models: [
+              {
+                name: `models/${geminiModel}`,
+                supportedGenerationMethods: ["generateContent"],
+                inputTokenLimit: 1_048_576,
+                outputTokenLimit: 65_536,
+              },
+            ],
+          });
+        }
+        if (request.method === "POST" && url.pathname === "/v1beta/interactions") {
+          captured.push(await request.text());
+          return geminiFinalText(geminiModel, "DIRECT_GEMINI_OK");
+        }
+        return new Response("unexpected direct gemini route", { status: 500 });
+      },
+    });
+    try {
+      const result = await runFx(
+        ["ask", "--auto", "--no-save", "--json", "Reply DIRECT_GEMINI_OK."],
+        {
+          cwd: root.workspace,
+          env: {
+            HOME: root.home,
+            FX_PROVIDER: "google",
+            FX_MODEL: geminiModel,
+            GEMINI_API_KEY: "AIza-fake-gemini-key-for-isolation",
+            FX_TEST_GEMINI_BASE_URL: `http://127.0.0.1:${server.port}`,
+            FX_AUTO_UPGRADE: "0",
+            FX_SOUND: "0",
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "gateway",
+            NO_COLOR: "1",
+          },
+          timeoutMs: 30_000,
+        },
+      );
+      expect(result.code, `stderr=${result.stderr} trace=${tracePath}`).toBe(0);
+      expect(parseAskJson(result.stdout).final_output).toContain("DIRECT_GEMINI_OK");
+      expect(captured).toHaveLength(1);
+      const body = JSON.parse(captured[0]!);
+      expect(body.generation_config?.thinking_summaries).toBe("auto");
+      expect(captured[0]!).not.toContain("includeThoughts");
+      expect(captured[0]!).not.toContain("thinkingConfig");
+      expect(captured[0]!).not.toContain("providerOptions");
+    } finally {
+      server.stop(true);
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("fuzz ask Gemini thought summary across seeded models, efforts, and thoughtSignature placements", async () => {
+    const root = createFixtureRoot("fuzz-ask-gemini-thought-summary");
+    writeFileSync(join(root.workspace, "gemini-fuzz-probe.txt"), "GEMINI_FUZZ_DATA\n");
+    const seed = 0x20261240;
+    let state = seed >>> 0;
+    const nextRand = (): number => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const pick = <T,>(items: readonly T[]): T => items[Math.floor(nextRand() * items.length)]!;
+    const hasOwn = (obj: unknown, key: string): boolean =>
+      obj !== null && typeof obj === "object" && Object.prototype.hasOwnProperty.call(obj, key);
+
+    const models = [
+      "google/gemini-4-neon",
+      "google/gemini-2.5-pro",
+      "google/gemini-3-flash",
+      "google/gemma-4-31b-it",
+      "openai/gpt-5.6",
+      "anthropic/claude-opus-5.6",
+    ] as const;
+    const efforts = [null, "low", "high"] as const;
+    const modes = ["raw", "json", "stream-events"] as const;
+    const placements = ["reasoning-start", "reasoning-delta", "reasoning-end", "tool-input-start", "tool-call"] as const;
+    const namespaces = ["google", "vertex", "googleVertex"] as const;
+
+    const pairs: Array<{ placement: (typeof placements)[number]; namespace: (typeof namespaces)[number] }> = [];
+    for (const placement of placements) {
+      for (const namespace of namespaces) {
+        pairs.push({ placement, namespace });
+      }
+    }
+    for (let i = pairs.length - 1; i > 0; i--) {
+      const j = Math.floor(nextRand() * (i + 1));
+      [pairs[i], pairs[j]] = [pairs[j]!, pairs[i]!];
+    }
+    pairs.push({ placement: pick(placements), namespace: pick(namespaces) });
+
+    let currentResponses: Response[] = [];
+    const gateway = startDynamicFakeGateway(
+      () => currentResponses.shift() ?? new Response("unexpected fuzz request", { status: 500 }),
+      {
+        models: models.map((id) => ({
+          id,
+          type: "language",
+          ...(id.startsWith("openai/") ? { owned_by: "openai" } : {}),
+          tags: ["tool-use", "reasoning"],
+          reasoning_options: [{ type: "effort", values: ["low", "high"] }],
+        })),
+      },
+    );
+
+    const failures: string[] = [];
+    let geminiCount = 0;
+    let nonGeminiCount = 0;
+    const seenPlacements = new Set<string>();
+    const seenNamespaces = new Set<string>();
+
+    try {
+      for (let trial = 0; trial < pairs.length; trial++) {
+        const pair = pairs[trial]!;
+        const model = trial === 0 ? "google/gemini-4-neon" : trial === 1 ? "google/gemma-4-31b-it" : pick(models);
+        const effort = pick(efforts);
+        const mode = pick(modes);
+        const includeEmptyDelta = pair.placement === "reasoning-delta" ? true : nextRand() < 0.5;
+        const isGemini = model.startsWith("google/gemini-") && model.length > "google/gemini-".length;
+        if (isGemini) geminiCount += 1;
+        else nonGeminiCount += 1;
+        seenPlacements.add(pair.placement);
+        seenNamespaces.add(pair.namespace);
+
+        const sig = `GEMINI_FUZZ_SIG_${trial}`;
+        const meta = { [pair.namespace]: { thoughtSignature: sig } };
+        const cfg = { model, effort, mode, placement: pair.placement, namespace: pair.namespace, includeEmptyDelta };
+        const tag = `seed=0x${seed.toString(16)} trial=${trial} cfg=${JSON.stringify(cfg)}`;
+
+        const step1: object[] = [
+          {
+            type: "reasoning-start",
+            id: `r_${trial}`,
+            ...(pair.placement === "reasoning-start" ? { providerMetadata: meta } : {}),
+          },
+        ];
+        if (includeEmptyDelta) {
+          step1.push({
+            type: "reasoning-delta",
+            id: `r_${trial}`,
+            delta: "",
+            ...(pair.placement === "reasoning-delta" ? { providerMetadata: meta } : {}),
+          });
+        }
+        step1.push({
+          type: "reasoning-end",
+          id: `r_${trial}`,
+          ...(pair.placement === "reasoning-end" ? { providerMetadata: meta } : {}),
+        });
+        if (pair.placement === "tool-input-start") {
+          step1.push({
+            type: "tool-input-start",
+            id: `tc_${trial}`,
+            toolName: "read_file",
+            providerMetadata: meta,
+          });
+        }
+        step1.push(
+          {
+            type: "tool-call",
+            toolCallId: `tc_${trial}`,
+            toolName: "read_file",
+            input: '{"path":"gemini-fuzz-probe.txt"}',
+            ...(pair.placement === "tool-call" ? { providerMetadata: meta } : {}),
+          },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool_calls" } },
+        );
+        currentResponses = [fakeGatewaySse(step1), fakeGatewayFinalText(`GEMINI_FUZZ_OK_${trial}`)];
+
+        const args = ["ask", "--auto", "--no-save", "--model", model];
+        if (effort !== null) args.push("--effort", effort);
+        if (mode === "json") args.push("--json");
+        else if (mode === "stream-events") args.push("--stream-events");
+        args.push(`Read gemini-fuzz-probe.txt for trial ${trial}.`);
+
+        const tracePath = join(root.root, `fuzz-trace-${trial}.log`);
+        const before = gateway.requests.length;
+        const result = await runFx(args, {
+          cwd: root.workspace,
+          env: {
+            ...fixtureEnv(root, gateway, tracePath),
+            FX_MODEL: undefined,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          },
+          timeoutMs: 30_000,
+        });
+
+        const added = gateway.requests.slice(before);
+        if (result.code !== 0) {
+          failures.push(`${tag}: exit=${result.code} stderr=${result.stderr}`);
+          continue;
+        }
+        if (added.length !== 2) {
+          failures.push(`${tag}: requests=${added.length} expected=2`);
+          continue;
+        }
+        for (let step = 0; step < 2; step++) {
+          const raw = added[step]!.body;
+          const body = JSON.parse(raw);
+          const hasFlag = hasOwn(body.providerOptions?.google?.thinkingConfig, "includeThoughts");
+          if (hasFlag !== isGemini) {
+            failures.push(`${tag} step=${step}: includeThoughts present=${hasFlag} expected=${isGemini} po=${JSON.stringify(body.providerOptions)}`);
+          } else if (isGemini && body.providerOptions.google.thinkingConfig.includeThoughts !== false) {
+            failures.push(`${tag} step=${step}: includeThoughts=${JSON.stringify(body.providerOptions.google.thinkingConfig.includeThoughts)} expected=false`);
+          }
+          if (isGemini && body.providerOptions?.openai !== undefined) {
+            failures.push(`${tag} step=${step}: unexpected providerOptions.openai=${JSON.stringify(body.providerOptions.openai)}`);
+          }
+          if (!isGemini && body.providerOptions?.google !== undefined) {
+            failures.push(`${tag} step=${step}: unexpected providerOptions.google=${JSON.stringify(body.providerOptions.google)}`);
+          }
+          if (effort !== null && body.reasoning !== effort) {
+            failures.push(`${tag} step=${step}: reasoning=${JSON.stringify(body.reasoning)} expected=${effort}`);
+          }
+        }
+        const step2 = JSON.parse(added[1]!.body);
+        const assistantParts = (step2.prompt as Array<{ role: string; content: unknown }>)
+          .filter((msg) => msg.role === "assistant" && Array.isArray(msg.content))
+          .flatMap((msg) => msg.content as Array<Record<string, any>>);
+        const replayed = assistantParts.some((part) => part.providerOptions?.[pair.namespace]?.thoughtSignature === sig);
+        if (!replayed) {
+          failures.push(`${tag}: step 2 missing ${pair.namespace}.thoughtSignature=${sig} in ${JSON.stringify(assistantParts)}`);
+        }
+        for (const part of assistantParts.filter((p) => p.type === "reasoning")) {
+          if (part.text !== "") {
+            failures.push(`${tag}: step 2 replayed non-empty reasoning text ${JSON.stringify(part.text)}`);
+          }
+        }
+      }
+      expect(failures).toEqual([]);
+      expect(geminiCount).toBeGreaterThan(0);
+      expect(nonGeminiCount).toBeGreaterThan(0);
+      expect(seenPlacements.size).toBe(placements.length);
+      expect(seenNamespaces.size).toBe(namespaces.length);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 120_000);
 });
