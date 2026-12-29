@@ -3047,4 +3047,133 @@ test "inline hash fixed-seed property fuzz" {
             defer rf.deinit(alloc);
         }
     }
+
+    for (0..320) |i| {
+        var name_buf: [16]u8 = undefined;
+        const name_len = rand.intRangeAtMost(usize, 1, name_buf.len);
+        for (name_buf[0..name_len]) |*b| b.* = alphabet[rand.uintLessThan(usize, alphabet.len)];
+        if (i % 2 == 0) name_buf[rand.uintLessThan(usize, name_len)] = '@';
+        const name = name_buf[0..name_len];
+        const other_name: []const u8 = if (std.mem.eql(u8, name, "other@srv")) "alt@srv" else "other@srv";
+
+        const fp: u64 = rand.int(u64) | 1;
+        const step: u64 = rand.int(u64) << 1;
+        const fp_other: u64 = fp ^ (if (step == 0) 2 else step);
+        const other_fp: u64 = rand.int(u64) | 1;
+
+        const pin_fp = try formatEntry(alloc, name, fp);
+        defer alloc.free(pin_fp);
+        const pin_other = try formatEntry(alloc, name, fp_other);
+        defer alloc.free(pin_other);
+        const other_pin = try formatEntry(alloc, other_name, other_fp);
+        defer alloc.free(other_pin);
+
+        const has_rejected = rand.boolean();
+        const has_match = rand.boolean();
+        const has_mismatch = rand.boolean();
+        const has_legacy = rand.boolean();
+        const enable_all = rand.boolean();
+        const other_approved_bare = rand.boolean();
+        const other_approved_pin = rand.boolean();
+        const other_rejected = rand.boolean();
+
+        var approved: std.ArrayList([]u8) = .empty;
+        defer approved.deinit(alloc);
+        if (has_match) try approved.append(alloc, pin_fp);
+        if (has_mismatch) try approved.append(alloc, pin_other);
+        if (has_legacy) try approved.append(alloc, name);
+        if (other_approved_bare) try approved.append(alloc, @constCast(other_name));
+        if (other_approved_pin) try approved.append(alloc, other_pin);
+        rand.shuffle([]u8, approved.items);
+
+        var rejected: std.ArrayList([]u8) = .empty;
+        defer rejected.deinit(alloc);
+        if (has_rejected) try rejected.append(alloc, name);
+        if (other_rejected) try rejected.append(alloc, @constCast(other_name));
+        rand.shuffle([]u8, rejected.items);
+
+        const choices: ProjectMcpChoices = .{
+            .enable_all = enable_all,
+            .approved = approved.items,
+            .rejected = rejected.items,
+        };
+        const want: Admission = if (has_rejected)
+            .rejected
+        else if (has_mismatch)
+            .changed
+        else if (has_match)
+            .approved
+        else if (has_legacy or enable_all)
+            .legacy
+        else
+            .pending;
+        try std.testing.expectEqual(want, resolveAdmission(name, fp, choices));
+
+        const want_other: Admission = if (has_rejected)
+            .rejected
+        else if (has_match)
+            .changed
+        else if (has_mismatch)
+            .approved
+        else if (has_legacy or enable_all)
+            .legacy
+        else
+            .pending;
+        try std.testing.expectEqual(want_other, resolveAdmission(name, fp_other, choices));
+
+        const unrelated_before = resolveAdmission(other_name, other_fp, choices);
+
+        var t_approve = try applyAction(alloc, choices, .{ .approve = pin_fp });
+        defer t_approve.choices.deinit(alloc);
+        try std.testing.expectEqual(Admission.approved, resolveAdmission(name, fp, t_approve.choices));
+        try std.testing.expectEqual(Admission.changed, resolveAdmission(name, fp_other, t_approve.choices));
+        try std.testing.expect(!containsName(t_approve.choices.rejected, name));
+        try std.testing.expectEqual(enable_all, t_approve.choices.enable_all);
+        try std.testing.expectEqual(unrelated_before, resolveAdmission(other_name, other_fp, t_approve.choices));
+        var name_entries: usize = 0;
+        for (t_approve.choices.approved) |entry| {
+            if (std.mem.eql(u8, splitEntry(entry).name, name)) {
+                try std.testing.expectEqualStrings(pin_fp, entry);
+                name_entries += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 1), name_entries);
+
+        var t_reapprove = try applyAction(alloc, t_approve.choices, .{ .approve = pin_other });
+        defer t_reapprove.choices.deinit(alloc);
+        try std.testing.expectEqual(Admission.approved, resolveAdmission(name, fp_other, t_reapprove.choices));
+        try std.testing.expectEqual(Admission.changed, resolveAdmission(name, fp, t_reapprove.choices));
+
+        var t_reject = try applyAction(alloc, choices, .{ .reject = name });
+        defer t_reject.choices.deinit(alloc);
+        try std.testing.expectEqual(Admission.rejected, resolveAdmission(name, fp, t_reject.choices));
+        try std.testing.expectEqual(Admission.rejected, resolveAdmission(name, fp_other, t_reject.choices));
+        try std.testing.expect(containsName(t_reject.choices.rejected, name));
+        for (t_reject.choices.approved) |entry| try std.testing.expect(!std.mem.eql(u8, splitEntry(entry).name, name));
+        try std.testing.expectEqual(unrelated_before, resolveAdmission(other_name, other_fp, t_reject.choices));
+
+        var t_pin = try applyAction(alloc, choices, .{ .pin = &.{pin_fp} });
+        defer t_pin.choices.deinit(alloc);
+        try std.testing.expect(!t_pin.choices.enable_all);
+        try std.testing.expectEqual(if (want == .legacy) Admission.approved else want, resolveAdmission(name, fp, t_pin.choices));
+        if (want == .legacy) try std.testing.expectEqual(Admission.changed, resolveAdmission(name, fp_other, t_pin.choices));
+
+        var t_all = try applyAction(alloc, choices, .{ .approve_all = &.{pin_fp} });
+        defer t_all.choices.deinit(alloc);
+        try std.testing.expect(!t_all.choices.enable_all);
+        if (has_rejected) {
+            try std.testing.expectEqual(Admission.rejected, resolveAdmission(name, fp, t_all.choices));
+        } else {
+            try std.testing.expectEqual(Admission.approved, resolveAdmission(name, fp, t_all.choices));
+            try std.testing.expectEqual(Admission.changed, resolveAdmission(name, fp_other, t_all.choices));
+        }
+
+        var t_revoke = try applyAction(alloc, choices, .revoke_all);
+        defer t_revoke.choices.deinit(alloc);
+        try std.testing.expect(!t_revoke.choices.enable_all);
+        try std.testing.expectEqual(@as(usize, 0), t_revoke.choices.approved.len);
+        try std.testing.expectEqual(has_rejected, containsName(t_revoke.choices.rejected, name));
+        try std.testing.expectEqual(if (has_rejected) Admission.rejected else Admission.pending, resolveAdmission(name, fp, t_revoke.choices));
+        try std.testing.expectEqual(if (other_rejected) Admission.rejected else Admission.pending, resolveAdmission(other_name, other_fp, t_revoke.choices));
+    }
 }
