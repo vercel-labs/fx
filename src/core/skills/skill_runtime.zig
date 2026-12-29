@@ -3603,7 +3603,6 @@ fn renderSkillPrompt(
     namespace: u64,
     workspace_root: ?[]const u8,
 ) !BoundedPromptSection {
-    @branchHint(.cold);
     if (skills.len == 0) return .{ .text = try alloc.dupe(u8, "") };
     const budget = SkillPromptBudget.resolve(limits.skill_catalog_bytes, context_window);
     const header =

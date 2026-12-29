@@ -1093,7 +1093,6 @@ pub const Reviewer = struct {
         quotes: CautionQuotes,
         retries: *Retries,
     ) !ParseOutcome {
-        @branchHint(.cold);
         const review_turn = prompt.request.review_turn;
         const cancel_flag = prompt.cancel_flag;
         var recovery_available = true;
