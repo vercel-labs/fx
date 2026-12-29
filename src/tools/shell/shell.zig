@@ -5846,7 +5846,7 @@ test "shell wait cap fuzz covers random, broken, and quiet poll laws" {
     const alloc = std.testing.allocator;
     var jbuf: [128]u8 = undefined;
     for ([_]struct { raw: []const u8, exp: ?u32 }{ .{ .raw = "-1", .exp = null }, .{ .raw = "1.5", .exp = null }, .{ .raw = "1e3", .exp = null }, .{ .raw = "\"abc\"", .exp = null }, .{ .raw = "4294967296", .exp = null }, .{ .raw = "\"120001\"", .exp = null }, .{ .raw = "-0", .exp = null }, .{ .raw = "true", .exp = null }, .{ .raw = "[]", .exp = null }, .{ .raw = "{}", .exp = null }, .{ .raw = "", .exp = null }, .{ .raw = "null", .exp = 30_000 } }) |c| {
-        const raw = try std.fmt.bufPrint(&jbuf, "{{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":{s}}}", .{c.raw});
+        const raw = try std.mem.print(&jbuf, "{{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":{s}}}", .{c.raw});
         if (try decodeInputFor(alloc, raw, false)) |in| {
             defer in.deinit(alloc);
             try std.testing.expectEqual(c.exp.?, in.as(OwnedInput).value.yield_time_ms);
@@ -5870,7 +5870,7 @@ test "shell wait cap fuzz covers random, broken, and quiet poll laws" {
             continue;
         }
         try std.testing.expectEqual(@min(req, @as(u32, 120_000)), bounded);
-        const dj = try std.fmt.bufPrint(&jbuf, "{{\"action\":\"{s}\",{s},\"yield_time_ms\":{d}}}", .{ @tagName(action), if (action == .run) (if (tty) "\"command\":\"true\",\"tty\":true" else "\"command\":\"true\"") else "\"session_id\":\"s1\"", req });
+        const dj = try std.mem.print(&jbuf, "{{\"action\":\"{s}\",{s},\"yield_time_ms\":{d}}}", .{ @tagName(action), if (action == .run) (if (tty) "\"command\":\"true\",\"tty\":true" else "\"command\":\"true\"") else "\"session_id\":\"s1\"", req });
         const din = (try decodeInputFor(alloc, dj, false)) orelse return error.TestUnexpectedResult;
         defer din.deinit(alloc);
         try std.testing.expectEqual(bounded, din.as(OwnedInput).value.yield_time_ms);
