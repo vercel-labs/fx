@@ -4257,6 +4257,7 @@ fn unexpectedTestPrompt(
 }
 
 const TestAutoReview = struct {
+    var cap: struct { n: usize = 0, last: permission_auto_classifier.ProviderInput = .{} } = .{};
     calls: usize = 0,
     decision: permission_auto_classifier.Decision = .clear,
     risk: permission_auto_classifier.Risk = .low,
@@ -4302,6 +4303,10 @@ const TestAutoReview = struct {
         } };
     }
 
+    fn rev(_: ?*anyopaque, _: Allocator, in: permission_auto_classifier.ProviderInput, _: permission_auto_classifier.ReviewRequest) anyerror!permission_auto_classifier.ParseOutcome {
+        cap = .{ .n = cap.n + 1, .last = in };
+        return .evidence_incomplete;
+    }
     fn classifier(self: *@This()) permission_auto_classifier.Classifier {
         return .withOverride(self, review);
     }
@@ -4328,7 +4333,7 @@ fn unexpectedTestReview(
     return error.TestUnexpectedReview;
 }
 
-test "a safety review never gets a sign-in its provider does not take" {
+test "a safety review never gets a sign-in its provider does not take and admissionAutoClassifier forwards session id and agent trace" {
     var rt = TestRuntime{};
     defer rt.deinit(std.testing.allocator);
     var ctx = rt.context();
@@ -4345,6 +4350,23 @@ test "a safety review never gets a sign-in its provider does not take" {
     // Codex's reviewer takes it.
     ctx.provider = .codex;
     try std.testing.expect(ctx.admissionInput().auto_classifier.provider.?.review_fn == unexpectedTestReview);
+    var arena: std.heap.ArenaAllocator, var ov: TestAutoReview = .{ .init(std.testing.allocator), .{} };
+    defer arena.deinit();
+    var tr = try debug_trace.TestTraceFile.start(std.testing.allocator, "tr-cls.log", "permission");
+    defer tr.deinit(std.testing.allocator);
+    const req: permission_auto_classifier.ReviewRequest = .{ .review_turn = .{ .model = "openai/gpt-5", .pending_assistant = .{ .role = .assistant, .tool_calls = &.{.{ .id = "c1", .name = "shell", .arguments_json = "{}" }} }, .target_call_id = "c1", .origin = .root, .trusted_root_context = "r" }, .targets = &.{}, .action = .{ .tool = .{ .tool_name = "shell", .arguments_json = "{}" } } };
+    for ([_]struct { ?[]const u8, ?agent_stream_provider.AgentTrace }{ .{ null, null }, .{ "", .{ .kind = .main } }, .{ "sess_tui_1", .{ .kind = .main } }, .{ "child_sub_1", .{ .kind = .subagent, .parent_session_id = "parent_1" } } }, 1..) |c, i| {
+        TestAutoReview.cap, ov.calls, ctx.provider, ctx.api_key, ctx.gateway_team, ctx.account_id, ctx.lifecycle_scope.session_id, ctx.agent_trace, ctx.permission_reviewer_provider, ctx.auto_classifier = .{ .{}, 0, .gateway, "tok_test_123", "team-tr", "acct-tr", c[0], c[1], null, .disabled() };
+        try std.testing.expect(!ctx.admissionAutoClassifier().enabled());
+        ctx.permission_reviewer_provider, ctx.credential_source = .{ .{ .review_fn = TestAutoReview.rev }, .chatgpt_subscription };
+        try std.testing.expect(std.meta.eql(try ctx.admissionAutoClassifier().review(std.testing.allocator, req), .{ .invalid = .provider_context_missing }) and TestAutoReview.cap.n == 0 and std.mem.count(u8, try tr.read(arena.allocator(), 64 * 1024), "event=auto_review_refused ") == i);
+        ctx.credential_source = .ai_gateway_api_key;
+        try std.testing.expect(try ctx.admissionAutoClassifier().review(std.testing.allocator, req) == .evidence_incomplete and TestAutoReview.cap.n == 1 and std.mem.count(u8, try (if (i == 4) tr.finish(arena.allocator(), 64 * 1024) else tr.read(arena.allocator(), 64 * 1024)), "event=auto_review_refused ") == i);
+        try std.testing.expectEqualDeep([_]?[]const u8{ "team-tr", "acct-tr", c[0] }, [_]?[]const u8{ TestAutoReview.cap.last.tenant, TestAutoReview.cap.last.account_id, TestAutoReview.cap.last.session_id });
+        try std.testing.expectEqualDeep(c[1], TestAutoReview.cap.last.agent_trace);
+        ctx.auto_classifier = ov.classifier();
+        try std.testing.expect((try ctx.admissionAutoClassifier().review(arena.allocator(), req)) == .valid and ov.calls == 1 and TestAutoReview.cap.n == 1);
+    }
 }
 
 fn expectContains(haystack: []const u8, needle: []const u8) !void {
@@ -10743,129 +10765,4 @@ fn executeToolCallForTest(ctx: Context, arena: Allocator, call: ToolCall) !ToolE
         .advertised_dynamic_tool_names = ctx.advertised_dynamic_tool_names,
         .agent_settings = ctx.agent_settings,
     });
-}
-
-test "admissionAutoClassifier forwards session id and agent trace" {
-    const alloc = std.testing.allocator;
-    const Capture = struct {
-        calls: usize = 0,
-        last: permission_auto_classifier.ProviderInput = .{},
-        override_calls: usize = 0,
-
-        fn review(
-            raw: ?*anyopaque,
-            _: Allocator,
-            input: permission_auto_classifier.ProviderInput,
-            _: permission_auto_classifier.ReviewRequest,
-        ) anyerror!permission_auto_classifier.ParseOutcome {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            self.calls += 1;
-            self.last = input;
-            return .evidence_incomplete;
-        }
-
-        fn overrideReview(
-            raw: *anyopaque,
-            _: Allocator,
-            _: permission_auto_classifier.ReviewRequest,
-        ) anyerror!permission_auto_classifier.ParseOutcome {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.override_calls += 1;
-            return .evidence_incomplete;
-        }
-    };
-    const pending: types.ChatMessage = .{
-        .role = .assistant,
-        .tool_calls = &.{.{ .id = "c1", .name = "shell", .arguments_json = "{}" }},
-    };
-    const request: permission_auto_classifier.ReviewRequest = .{
-        .review_turn = .{
-            .model = "openai/gpt-5",
-            .pending_assistant = pending,
-            .target_call_id = "c1",
-            .origin = .root,
-            .trusted_root_context = "Run command.",
-        },
-        .targets = &.{},
-        .action = .{ .tool = .{ .tool_name = "shell", .arguments_json = "{}" } },
-    };
-
-    const cases = [_]struct {
-        session_id: ?[]const u8,
-        agent_trace: ?agent_stream_provider.AgentTrace,
-    }{
-        .{ .session_id = null, .agent_trace = null },
-        .{ .session_id = "", .agent_trace = .{ .kind = .main } },
-        .{ .session_id = "sess_tui_1", .agent_trace = .{ .kind = .main } },
-        .{ .session_id = "child_sub_1", .agent_trace = .{ .kind = .subagent, .parent_session_id = "parent_1" } },
-    };
-
-    for (cases, 0..) |case, idx| {
-        errdefer std.debug.print("failed tool_runtime case {d}\n", .{idx});
-        var rt = TestRuntime{ .session_id = case.session_id };
-        var ctx = rt.context();
-        ctx.provider = .gateway;
-        ctx.api_key = "tok_test_123";
-        ctx.account_id = "acct-tr";
-        ctx.gateway_team = "team-tr";
-        ctx.agent_trace = case.agent_trace;
-
-        var cap: Capture = .{};
-        ctx.permission_reviewer_provider = .{ .context = &cap, .review_fn = Capture.review };
-
-        var trace = try debug_trace.TestTraceFile.start(alloc, "tr-classifier.log", "permission");
-        defer trace.deinit(alloc);
-
-        // Unauthorized sign-in is refused and traced without invoking the provider.
-        ctx.credential_source = .chatgpt_subscription;
-        try std.testing.expectEqual(
-            permission_auto_classifier.ParseOutcome{ .invalid = .provider_context_missing },
-            try ctx.admissionAutoClassifier().review(alloc, request),
-        );
-        try std.testing.expectEqual(@as(usize, 0), cap.calls);
-        const mid = try trace.read(alloc, 64 * 1024);
-        defer alloc.free(mid);
-        const refused_after_bad = std.mem.count(u8, mid, "event=auto_review_refused ");
-        try std.testing.expectEqual(@as(usize, 1), refused_after_bad);
-
-        // Authorized sign-in forwards session_id, agent_trace, tenant, and account_id without swapping.
-        ctx.credential_source = .ai_gateway_api_key;
-        try std.testing.expect(try ctx.admissionAutoClassifier().review(alloc, request) == .evidence_incomplete);
-        try std.testing.expectEqual(@as(usize, 1), cap.calls);
-        try std.testing.expectEqualStrings("team-tr", cap.last.tenant orelse return error.TestUnexpectedResult);
-        try std.testing.expectEqualStrings("acct-tr", cap.last.account_id orelse return error.TestUnexpectedResult);
-        if (case.session_id) |exp| {
-            try std.testing.expectEqualStrings(exp, cap.last.session_id orelse return error.TestUnexpectedResult);
-        } else {
-            try std.testing.expect(cap.last.session_id == null);
-        }
-        if (case.agent_trace) |exp| {
-            const got_trace = cap.last.agent_trace orelse return error.TestUnexpectedResult;
-            try std.testing.expectEqual(exp.kind, got_trace.kind);
-            if (exp.parent_session_id) |p| {
-                try std.testing.expectEqualStrings(p, got_trace.parent_session_id orelse return error.TestUnexpectedResult);
-            } else {
-                try std.testing.expect(got_trace.parent_session_id == null);
-            }
-        } else {
-            try std.testing.expect(cap.last.agent_trace == null);
-        }
-        const end = try trace.finish(alloc, 64 * 1024);
-        defer alloc.free(end);
-        try std.testing.expectEqual(refused_after_bad, std.mem.count(u8, end, "event=auto_review_refused "));
-    }
-
-    // Pre-enabled auto_classifier takes precedence; null provider returns disabled.
-    var rt = TestRuntime{ .session_id = "sess_prec" };
-    var ctx = rt.context();
-    ctx.provider = .gateway;
-    ctx.credential_source = .ai_gateway_api_key;
-    ctx.permission_reviewer_provider = null;
-    try std.testing.expect(!ctx.admissionAutoClassifier().enabled());
-    var cap: Capture = .{};
-    ctx.permission_reviewer_provider = .{ .context = &cap, .review_fn = Capture.review };
-    ctx.auto_classifier = permission_auto_classifier.Classifier.withOverride(&cap, Capture.overrideReview);
-    try std.testing.expect(try ctx.admissionAutoClassifier().review(alloc, request) == .evidence_incomplete);
-    try std.testing.expectEqual(@as(usize, 1), cap.override_calls);
-    try std.testing.expectEqual(@as(usize, 0), cap.calls);
 }
