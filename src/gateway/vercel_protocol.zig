@@ -537,7 +537,7 @@ fn writeProviderOptions(writer: *std.Io.Writer, options: model_capabilities.Reso
     const anthropic_compaction = options.compaction == .anthropic;
     const anthropic_options = anthropic_compaction or options.progress_updates;
     const openai_explicit_cache = options.explicit_prefix_caching and options.cache_markers == .openai;
-    const openai_options = options.ultrafast or openai_explicit_cache or openai_compaction;
+    const openai_options = options.ultrafast or openai_explicit_cache or openai_compaction or options.omit_reasoning_summary;
     if (!gateway_options and !openai_options and !anthropic_options and options.parallel_tool_calls == null) return;
 
     try writer.writeAll(",\"providerOptions\":{");
@@ -578,6 +578,10 @@ fn writeProviderOptions(writer: *std.Io.Writer, options: model_capabilities.Reso
         if (openai_compaction) {
             if (options.ultrafast or openai_explicit_cache) try writer.writeByte(',');
             try writer.writeAll("\"compactionTrigger\":true");
+        }
+        if (options.omit_reasoning_summary) {
+            if (options.ultrafast or openai_explicit_cache or openai_compaction) try writer.writeByte(',');
+            try writer.writeAll("\"reasoningSummary\":null");
         }
         try writer.writeByte('}');
     }

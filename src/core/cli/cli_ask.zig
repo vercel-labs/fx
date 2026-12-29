@@ -422,6 +422,7 @@ fn runAskChild(
         // Hook trust is enforced unconditionally in subagent_agent_adapter (.trust_required = true).
         .user_hooks = if (ctx.user_hooks) |*rt| rt else null,
         .recovery_retry_budget_ms = ctx.recovery_retry_budget_ms,
+        .omit_reasoning_summary = true,
     }, turn, message, admission, cancel);
 }
 
@@ -3080,6 +3081,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .cancel_flag = ctx.cancelFlag(),
         .recovery_retry_budget_ms = ctx.recovery_retry_budget_ms,
         .recovery_retry_budget_exhausted = &ctx.retry_budget_exhausted,
+        .omit_reasoning_summary = true,
         .workspace_root = ctx.workspace_root,
         .access_scope = ctx.workspace_access.scope(ctx.workspace_root),
         .context_limits = ctx.context_limits,

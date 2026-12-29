@@ -89,6 +89,7 @@ pub const Config = struct {
     /// `fx ask` passes its own budget; ACP and libfx pass null to retry
     /// transient failures without a time cap.
     recovery_retry_budget_ms: ?u64,
+    omit_reasoning_summary: bool = false,
 };
 
 pub const RouteCredentialError = auth_runtime.CredentialPreparationError || error{ProviderCredentialUnavailable};
@@ -537,6 +538,7 @@ pub fn run(
             .agent_step_limit = config.tool_context.agent_step_limit,
             .cancel_flag = cancel,
             .recovery_retry_budget_ms = config.recovery_retry_budget_ms,
+            .omit_reasoning_summary = config.omit_reasoning_summary,
             .workspace_root = config.tool_context.workspace_root,
             .access_scope = config.tool_context.access_scope,
             .origin = .subagent,

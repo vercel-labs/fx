@@ -54,6 +54,7 @@ pub const Config = struct {
     /// Optional retry budget in milliseconds from a request's first failure.
     /// `fx ask` and its subagents set this; null retries transient failures without a cap.
     recovery_retry_budget_ms: ?u64,
+    omit_reasoning_summary: bool = false,
     /// Call-scoped output flag set when the turn ended because
     /// `recovery_retry_budget_ms` ran out. Only `fx ask`'s parent turn sets this.
     recovery_retry_budget_exhausted: ?*bool = null,
@@ -123,6 +124,7 @@ pub const Config = struct {
     ) model_capabilities.ResolvedProviderOptions {
         var options = resolved;
         options.prompt_caching = self.provider_capabilities.gateway_prompt_caching;
+        options.omit_reasoning_summary = self.omit_reasoning_summary;
         return routing.apply(options, .agent);
     }
 };

@@ -811,6 +811,7 @@ pub const CompactorCaller = struct {
             .prompt_caching = self.provider_options.prompt_caching,
             .provider_order = self.provider_options.provider_order,
             .provider_strict = self.provider_options.provider_strict,
+            .omit_reasoning_summary = self.provider_options.omit_reasoning_summary,
         };
         if (conversation == null) options.reasoning = call.reasoning;
         options.ultrafast = false;
