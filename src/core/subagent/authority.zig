@@ -1234,7 +1234,7 @@ test "decideToolAuthority separates run_command and terminal grants and maps ren
     );
 
     const terminal_grant = [_]types.PermissionGrant{
-        .{ .tool_name = @constCast("terminal"), .target_path = @constCast("*"), .shell_epoch = epoch },
+        .{ .tool_name = @constCast("terminal"), .target_path = @constCast("shell"), .shell_epoch = epoch },
     };
     const live_terminal_grant = LiveAuthority{
         .generation = 1,
@@ -1251,6 +1251,10 @@ test "decideToolAuthority separates run_command and terminal grants and maps ren
     );
     try std.testing.expectEqual(
         ToolAuthorityDecision.allow,
+        try decideToolAuthority(alloc, live_terminal_grant, workspace, "shell", "shell", .none),
+    );
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.ask,
         try decideToolAuthority(alloc, live_terminal_grant, workspace, "shell", "", .none),
     );
 

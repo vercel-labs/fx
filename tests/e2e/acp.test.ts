@@ -24363,6 +24363,298 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "allow_always on a path with wildcard bytes matches only that literal directory",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-literal-grant-");
+      const tracePath = join(root.home, "trace.log");
+      const dirStar = join(root.external, "dir*lit");
+      const dirStarSibling = join(root.external, "dir_other_lit");
+      const dirQ = join(root.external, "dir?lit");
+      const dirQSibling = join(root.external, "dirXlit");
+      for (const dir of [dirStar, dirStarSibling, dirQ, dirQSibling]) mkdirSync(dir, { recursive: true });
+      const starFirst = join(dirStar, "first.txt");
+      const starPeer = join(dirStar, "peer.txt");
+      const starOther = join(dirStarSibling, "other.txt");
+      const qFirst = join(dirQ, "first.txt");
+      const qPeer = join(dirQ, "peer.txt");
+      const qOther = join(dirQSibling, "other.txt");
+      writeFileSync(starFirst, "STAR_FIRST_MARKER\n");
+      writeFileSync(starPeer, "STAR_PEER_MARKER\n");
+      writeFileSync(starOther, "STAR_SIBLING_MARKER\n");
+      writeFileSync(qFirst, "Q_FIRST_MARKER\n");
+      writeFileSync(qPeer, "Q_PEER_MARKER\n");
+      writeFileSync(qOther, "Q_SIBLING_MARKER\n");
+      writeFileSync(
+        join(root.home, ".fx", "settings.json"),
+        JSON.stringify({
+          permission: {
+            read: "ask",
+            glob: "ask",
+            grep: "ask",
+            capability_search: "ask",
+          },
+        }),
+      );
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("star_first", "read_file", { path: starFirst }),
+        finalText("star granted"),
+        fakeGatewayToolCall("star_other", "read_file", { path: starOther }),
+        fakeGatewayToolCall("star_peer", "read_file", { path: starPeer }),
+        finalText("star checked"),
+        fakeGatewayToolCall("q_first", "read_file", { path: qFirst }),
+        finalText("q granted"),
+        fakeGatewayToolCall("q_other", "read_file", { path: qOther }),
+        fakeGatewayToolCall("q_peer", "read_file", { path: qPeer }),
+        finalText("q checked"),
+        fakeGatewayToolCall("search_first", "toolbox", { search: "alpha" }),
+        finalText("search granted"),
+        fakeGatewayToolCall("search_second", "toolbox", { search: "beta" }),
+        finalText("search checked"),
+      ]);
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: {
+            ...fakeGatewayEnv(root, gateway),
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "permission",
+          },
+        });
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+
+        const askedIds = (run: Awaited<ReturnType<typeof runPrompt>>) =>
+          run.messages
+            .filter((message: any) => message.method === "session/request_permission")
+            .map((message: any) => message.params.toolCall.toolCallId);
+
+        const diag = () => `trace=${tracePath}\n${existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "(missing)"}`;
+
+        client.setPermissionOption("allow_always");
+        const t1 = await runPrompt(client, "Read star first.", TIMEOUT);
+        expect(askedIds(t1), diag()).toEqual(["star_first"]);
+
+        client.setPermissionOption("reject_once");
+        const t2 = await runPrompt(client, "Read star sibling and peer.", TIMEOUT);
+        expect(askedIds(t2), diag()).toEqual(["star_other"]);
+        const t2Wire = JSON.stringify(t2.messages);
+        expect(t2Wire, diag()).not.toContain("STAR_SIBLING_MARKER");
+        expect(t2Wire, diag()).toContain("STAR_PEER_MARKER");
+
+        client.setPermissionOption("allow_always");
+        const t3 = await runPrompt(client, "Read q first.", TIMEOUT);
+        expect(askedIds(t3), diag()).toEqual(["q_first"]);
+
+        client.setPermissionOption("reject_once");
+        const t4 = await runPrompt(client, "Read q sibling and peer.", TIMEOUT);
+        expect(askedIds(t4), diag()).toEqual(["q_other"]);
+        const t4Wire = JSON.stringify(t4.messages);
+        expect(t4Wire, diag()).not.toContain("Q_SIBLING_MARKER");
+        expect(t4Wire, diag()).toContain("Q_PEER_MARKER");
+
+        client.setPermissionOption("allow_always");
+        const t5 = await runPrompt(client, "Search tools first.", TIMEOUT);
+        expect(askedIds(t5), diag()).toEqual(["search_first"]);
+
+        client.setPermissionOption("reject_once");
+        const t6 = await runPrompt(client, "Search tools second.", TIMEOUT);
+        expect(askedIds(t6), diag()).toEqual([]);
+
+        const requestsText = gateway.requests.map((req) => req.body).join("\n");
+        expect(requestsText, diag()).not.toContain("STAR_SIBLING_MARKER");
+        expect(requestsText, diag()).not.toContain("Q_SIBLING_MARKER");
+        expect(client.stderr, diag()).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "seeded outside matrix checks literal session-grant matching across wildcard directories",
+    async () => {
+      const SEED = 0x51a7c0de;
+      const TRIALS = 20;
+      let state = SEED;
+      const next = () => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        const mixed = Math.imul(state ^ (state >>> 15), 1 | state);
+        return ((mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed) >>> 0;
+      };
+      const alpha = "abcdefghjkmnpqrstuvwxyz23456789";
+      const randWord = (minLen: number, maxLen: number) => {
+        const len = minLen + (next() % (maxLen - minLen + 1));
+        let out = "";
+        for (let i = 0; i < len; i += 1) out += alpha[next() % alpha.length]!;
+        return out;
+      };
+
+      const root = createIsolatedRoot("fx-acp-literal-fuzz-");
+      const tracePath = join(root.home, "trace.log");
+      writeFileSync(
+        join(root.home, ".fx", "settings.json"),
+        JSON.stringify({ permission: { read: "ask", glob: "ask", grep: "ask" } }),
+      );
+
+      type Trial = {
+        id: number;
+        tool: "read_file" | "glob_files" | "grep_files";
+        litName: string;
+        sibName: string;
+        sibMarker: string;
+        callFirst: string;
+        callSib: string;
+        callPeer: string;
+      };
+      const tools = ["read_file", "glob_files", "grep_files"] as const;
+      const trials: Trial[] = [];
+      const responses: Parameters<typeof startFakeGateway>[0] = [];
+      const usedNames = new Set<string>();
+
+      for (let i = 0; i < TRIALS; i += 1) {
+        let litName = "";
+        let sibName = "";
+        while (true) {
+          const parts = 2 + (next() % 3);
+          let pat = `t${i}_`;
+          let exp = `t${i}_`;
+          let hasWild = false;
+          for (let p = 0; p < parts; p += 1) {
+            const kind = next() % 5;
+            if (kind === 0) {
+              pat += "*";
+              exp += randWord(0, 3);
+              hasWild = true;
+            } else if (kind === 1) {
+              pat += "?";
+              exp += alpha[next() % alpha.length]!;
+              hasWild = true;
+            } else if (kind === 2) {
+              pat += "**";
+              exp += randWord(1, 3);
+              hasWild = true;
+            } else {
+              const w = randWord(1, 3);
+              pat += w;
+              exp += w;
+            }
+          }
+          if (!hasWild) {
+            pat += "*";
+            exp += randWord(1, 2);
+          }
+          if (pat.toLowerCase() === exp.toLowerCase()) continue;
+          if (usedNames.has(pat.toLowerCase()) || usedNames.has(exp.toLowerCase())) continue;
+          litName = pat;
+          sibName = exp;
+          usedNames.add(pat.toLowerCase());
+          usedNames.add(exp.toLowerCase());
+          break;
+        }
+
+        const litDir = join(root.external, litName);
+        const sibDir = join(root.external, sibName);
+        mkdirSync(litDir, { recursive: true });
+        mkdirSync(sibDir, { recursive: true });
+        const sibMarker = `SIB_BODY_${i}`;
+        const litFirst = join(litDir, "a.txt");
+        const litPeer = join(litDir, "b.txt");
+        const sibFile = join(sibDir, "c.txt");
+        writeFileSync(litFirst, `NEEDLE FIRST_BODY_${i}\n`);
+        writeFileSync(litPeer, `NEEDLE PEER_BODY_${i}\n`);
+        writeFileSync(sibFile, `NEEDLE ${sibMarker}\n`);
+
+        const tool = tools[next() % tools.length]!;
+        const callFirst = `c_${i}_first`;
+        const callSib = `c_${i}_sib`;
+        const callPeer = `c_${i}_peer`;
+        const makeArgs = (which: "first" | "sib" | "peer") => {
+          if (tool === "read_file") {
+            return { path: which === "first" ? litFirst : which === "sib" ? sibFile : litPeer };
+          }
+          if (tool === "glob_files") {
+            return {
+              pattern: which === "first" ? "a.txt" : which === "sib" ? "c.txt" : "b.txt",
+              path: which === "sib" ? sibDir : litDir,
+            };
+          }
+          return {
+            pattern: "NEEDLE",
+            path: which === "sib" ? sibDir : litDir,
+          };
+        };
+        responses.push(
+          fakeGatewayToolCall(callFirst, tool, makeArgs("first")),
+          finalText(`g_${i}`),
+          fakeGatewayToolCall(callSib, tool, makeArgs("sib")),
+          fakeGatewayToolCall(callPeer, tool, makeArgs("peer")),
+          finalText(`v_${i}`),
+        );
+        trials.push({ id: i, tool, litName, sibName, sibMarker, callFirst, callSib, callPeer });
+      }
+
+      const gateway = startFakeGateway(responses);
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: {
+            ...fakeGatewayEnv(root, gateway),
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "permission",
+          },
+        });
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+
+        const askedIds = (run: Awaited<ReturnType<typeof runPrompt>>) =>
+          run.messages
+            .filter((message: any) => message.method === "session/request_permission")
+            .map((message: any) => message.params.toolCall.toolCallId);
+
+        for (const trial of trials) {
+          const diag = `seed=0x${SEED.toString(16)} trial=${JSON.stringify(trial)} trace=${tracePath}`;
+          client.setPermissionOption("allow_always");
+          const grantRun = await runPrompt(client, `grant ${trial.id}`, TIMEOUT);
+          expect(askedIds(grantRun), diag).toEqual([trial.callFirst]);
+
+          client.setPermissionOption("reject_once");
+          const checkRun = await runPrompt(client, `check ${trial.id}`, TIMEOUT);
+          expect(askedIds(checkRun), diag).toEqual([trial.callSib]);
+          const wire = JSON.stringify(checkRun.messages);
+          expect(wire, diag).not.toContain(trial.sibMarker);
+          const sibDenied = checkRun.messages.some(
+            (message: any) =>
+              message.params?.update?.toolCallId === trial.callSib &&
+              message.params.update.status === "failed" &&
+              JSON.stringify(message.params.update.content ?? "").includes("tool_permission_denied"),
+          );
+          const peerCompleted = checkRun.messages.some(
+            (message: any) =>
+              message.params?.update?.toolCallId === trial.callPeer &&
+              message.params.update.status === "completed",
+          );
+          expect(sibDenied, diag).toBe(true);
+          expect(peerCompleted, diag).toBe(true);
+        }
+
+        const requestsText = gateway.requests.map((req) => req.body).join("\n");
+        for (const trial of trials) {
+          expect(requestsText, `seed=0x${SEED.toString(16)} trial=${trial.id}`).not.toContain(trial.sibMarker);
+        }
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    120_000,
+  );
+
+  test(
     "an su -c script's note reads only its first line, and no here-document body",
     async () => {
       const root = createIsolatedRoot("fx-acp-su-first-line-note-");

@@ -2261,17 +2261,13 @@ pub fn sessionGrantMatch(grants: []const types.PermissionGrant, tool_name: []con
     }
 
     const shell_epoch = shell_snapshot.processOwner().approvalEpoch();
-    const exact = isCommandGrantPermission(permission) or std.mem.startsWith(u8, permission, reminder_grant_prefix);
+    const allows_tree = isStructuredFilePermission(permission);
     for (grants) |grant| {
-        if (exact) {
-            // Command, monitor command, and reminder grants match exact permission
-            // domain and exact target identity, never wildcards or other monitor kinds.
-            if (!std.mem.eql(u8, permissionNameForTool(grant.tool_name), permission)) continue;
-            if (!std.mem.eql(u8, grant.target_path, pattern)) continue;
-        } else {
-            if (!permissionPatternMatchesTool(grant.tool_name, permission, tool_name)) continue;
-            if (!permissionPatternMatchesTarget(grant.target_path, pattern)) continue;
-        }
+        // Session grants match exact permission domain and literal target
+        // (plus literal-rooted `/**` directory trees for file permissions).
+        if (!std.mem.eql(u8, permissionNameForTool(grant.tool_name), permission)) continue;
+        if (!std.mem.eql(u8, grant.target_path, pattern) and
+            (!allows_tree or !directoryTreePatternMatches(grant.target_path, pattern))) continue;
         if (!grantAppliesInShellEpoch(grant, shell_epoch)) continue;
         return grant;
     }
@@ -2794,10 +2790,6 @@ fn ruleMatchesPermission(rule_permission: []const u8, permission: []const u8, to
     return false;
 }
 
-fn permissionPatternMatchesTool(pattern: []const u8, permission: []const u8, tool_name: ?[]const u8) bool {
-    return ruleMatchesPermission(pattern, permission, tool_name);
-}
-
 fn permissionPatternMatchesTarget(pattern: []const u8, candidate: []const u8) bool {
     if (directoryTreePatternMatches(pattern, candidate)) return true;
     return wildcard.match(pattern, candidate);
@@ -3133,7 +3125,7 @@ test "permissionDecisionFromIndex maps approval choices" {
     try std.testing.expectEqual(ToolPermissionDecision.deny, permissionDecisionFromIndex(99));
 }
 
-test "sessionGrantAllowed maps tool categories and matches command grants exactly" {
+test "sessionGrantAllowed maps tool categories and matches grants literally" {
     // Command grants are current only in the snapshot epoch they were made
     // in, so start from a fresh process owner.
     shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
@@ -3147,9 +3139,12 @@ test "sessionGrantAllowed maps tool categories and matches command grants exactl
     try std.testing.expect(sessionGrantAllowed(&grants, "run_command", "/tmp/workspace::git status"));
     try std.testing.expect(!sessionGrantAllowed(&grants, "run_command", "/tmp/workspace::git status --short"));
     try std.testing.expect(!sessionGrantAllowed(&grants, "run_command", "/tmp/workspace::npm test"));
-    try std.testing.expect(sessionGrantAllowed(&grants, "write_file", "/tmp/workspace/src/main.zig"));
-    try std.testing.expect(sessionGrantAllowed(&grants, "edit_file", "/tmp/workspace/src/main.zig"));
-    try std.testing.expect(sessionGrantAllowed(&grants, "install_skill", "vercel-react-best-practices"));
+    try std.testing.expect(sessionGrantAllowed(&grants, "write_file", "/tmp/workspace/src/*"));
+    try std.testing.expect(sessionGrantAllowed(&grants, "edit_file", "/tmp/workspace/src/*"));
+    try std.testing.expect(!sessionGrantAllowed(&grants, "write_file", "/tmp/workspace/src/main.zig"));
+    try std.testing.expect(!sessionGrantAllowed(&grants, "edit_file", "/tmp/workspace/src/main.zig"));
+    try std.testing.expect(sessionGrantAllowed(&grants, "install_skill", "vercel-*"));
+    try std.testing.expect(!sessionGrantAllowed(&grants, "install_skill", "vercel-react-best-practices"));
 }
 
 test "session command grants treat wildcard bytes literally" {
@@ -4711,7 +4706,7 @@ test "structured file grant offer rejects wildcard-bearing literal roots" {
     }
 }
 
-test "generic session matcher retains wildcard tree semantics" {
+test "generic session matcher treats wildcard bytes in tree roots literally" {
     const grants = [_]types.PermissionGrant{.{
         .shell_epoch = 0,
         .tool_name = @constCast("edit"),
@@ -4721,8 +4716,135 @@ test "generic session matcher retains wildcard tree semantics" {
     try std.testing.expect(sessionGrantAllowed(
         &grants,
         "write_file",
-        "/tmp/workspaceZZliteral/escaped.txt",
+        "/tmp/workspace*literal/inside.txt",
     ));
+    try std.testing.expect(!sessionGrantAllowed(
+        &grants,
+        "write_file",
+        "/tmp/workspaceZZliteral/other.txt",
+    ));
+}
+
+test "sessionGrantMatch matches non-command targets and tools literally" {
+    shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+
+    const grants = [_]types.PermissionGrant{
+        .{ .tool_name = @constCast("read"), .target_path = @constCast("/tmp/dir*lit/**"), .shell_epoch = 0 },
+        .{ .tool_name = @constCast("read"), .target_path = @constCast("/tmp/dir?lit/**"), .shell_epoch = 0 },
+        .{ .tool_name = @constCast("read"), .target_path = @constCast("/tmp/file*"), .shell_epoch = 0 },
+        .{ .tool_name = @constCast("read*"), .target_path = @constCast("/tmp/other.txt"), .shell_epoch = 0 },
+        .{ .tool_name = @constCast("*"), .target_path = @constCast("/tmp/any.txt"), .shell_epoch = 0 },
+        .{ .tool_name = @constCast("skill"), .target_path = @constCast("demo-*"), .shell_epoch = 0 },
+        .{ .tool_name = @constCast("skill"), .target_path = @constCast("tree/**"), .shell_epoch = 0 },
+        .{ .tool_name = @constCast("vision"), .target_path = @constCast("/tmp/img/*.png"), .shell_epoch = 0 },
+        .{ .tool_name = @constCast("capability_search"), .target_path = @constCast("*"), .shell_epoch = 0 },
+    };
+
+    try std.testing.expect(sessionGrantMatch(&grants, "read_file", "/tmp/dir*lit/ok.txt") != null);
+    try std.testing.expect(sessionGrantMatch(&grants, "read_file", "/tmp/dir*lit") != null);
+    try std.testing.expect(sessionGrantMatch(&grants, "read_file", "/tmp/dir_other_lit/no.txt") == null);
+    try std.testing.expect(sessionGrantMatch(&grants, "read_file", "/tmp/dir*lit2/no.txt") == null);
+
+    try std.testing.expect(sessionGrantMatch(&grants, "read_file", "/tmp/dir?lit/ok.txt") != null);
+    try std.testing.expect(sessionGrantMatch(&grants, "read_file", "/tmp/dirXlit/no.txt") == null);
+
+    try std.testing.expect(sessionGrantMatch(&grants, "read_file", "/tmp/file*") != null);
+    try std.testing.expect(sessionGrantMatch(&grants, "read_file", "/tmp/foo") == null);
+    try std.testing.expect(sessionGrantMatch(&grants, "read_file", "/tmp/file-other") == null);
+
+    try std.testing.expect(sessionGrantMatch(&grants, "read_file", "/tmp/other.txt") == null);
+    try std.testing.expect(sessionGrantMatch(&grants, "read_file", "/tmp/any.txt") == null);
+    try std.testing.expect(sessionGrantMatch(&grants, "read*", "/tmp/other.txt") != null);
+
+    try std.testing.expect(sessionGrantMatch(&grants, "skill", "demo-*") != null);
+    try std.testing.expect(sessionGrantMatch(&grants, "skill", "demo-other") == null);
+    try std.testing.expect(sessionGrantMatch(&grants, "skill", "tree/**") != null);
+    try std.testing.expect(sessionGrantMatch(&grants, "skill", "tree/child") == null);
+
+    try std.testing.expect(sessionGrantMatch(&grants, "vision", "/tmp/img/*.png") != null);
+    try std.testing.expect(sessionGrantMatch(&grants, "vision", "/tmp/img/other.png") == null);
+
+    try std.testing.expect(sessionGrantMatch(&grants, "capability_search", "*") != null);
+    try std.testing.expect(sessionGrantMatch(&grants, "capability_search", "other") == null);
+}
+
+test "sessionGrantMatch matches seeded randomized inputs by literal equality" {
+    shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+
+    var prng = std.Random.DefaultPrng.init(0x7365_7373_696f_6e31);
+    const rng = prng.random();
+    const tokens = [_][]const u8{
+        "a",   "b",    "z",    "0",  "*", "?",  "**", "/**",
+        "[",   "]",    "\\",   "/",  " ", "::", "-",  ".",
+        "caf", "\xc3", "\xa9", "__", "",
+    };
+    const tools = [_][]const u8{
+        "read",              "read_file",          "edit",          "write_file",
+        "edit_file",         "glob",               "glob_files",    "grep",
+        "grep_files",        "skill",              "install_skill", "vision",
+        "capability_search", "terminal",           "subagent",      "custom*",
+        "custom?",           "*",                  "bash",          "run_command",
+        "monitor:stream",    "monitor:reminder:1",
+    };
+
+    var grant_buf: [128]u8 = undefined;
+    var query_buf: [128]u8 = undefined;
+
+    for (0..4000) |step| {
+        const grant_tool = tools[rng.uintLessThan(usize, tools.len)];
+        const query_tool = tools[rng.uintLessThan(usize, tools.len)];
+
+        const makeTarget = struct {
+            fn build(r: std.Random, buf: *[128]u8, toks: []const []const u8) []u8 {
+                var len: usize = 0;
+                const count = r.uintLessThan(usize, 10);
+                for (0..count) |_| {
+                    const tok = toks[r.uintLessThan(usize, toks.len)];
+                    if (len + tok.len > buf.len) break;
+                    @memcpy(buf[len..][0..tok.len], tok);
+                    len += tok.len;
+                }
+                return buf[0..len];
+            }
+        }.build;
+
+        const grant_target = makeTarget(rng, &grant_buf, &tokens);
+        const query_target = if (rng.uintLessThan(u8, 4) == 0)
+            grant_target
+        else if (rng.uintLessThan(u8, 3) == 0 and grant_target.len > 0) blk: {
+            var qlen: usize = 0;
+            for (grant_target) |b| {
+                if (qlen >= query_buf.len) break;
+                query_buf[qlen] = if (b == '*') 'x' else if (b == '?') 'y' else b;
+                qlen += 1;
+            }
+            break :blk query_buf[0..qlen];
+        } else makeTarget(rng, &query_buf, &tokens);
+
+        const entry = [_]types.PermissionGrant{.{
+            .tool_name = @constCast(grant_tool),
+            .target_path = grant_target,
+            .shell_epoch = 0,
+        }};
+
+        const query_perm = permissionNameForTool(query_tool);
+        const grant_perm = permissionNameForTool(grant_tool);
+        const query_pat = patternForSessionGrantMatch(query_tool, query_target);
+        const same_perm = std.mem.eql(u8, grant_perm, query_perm);
+        const expected = same_perm and (std.mem.eql(u8, grant_target, query_pat) or
+            (isStructuredFilePermission(query_perm) and directoryTreePatternMatches(grant_target, query_pat)));
+
+        const actual = sessionGrantMatch(&entry, query_tool, query_target) != null;
+        if (actual != expected) {
+            std.debug.print(
+                "step={d} grant_tool={s} grant_target={s} query_tool={s} query_target={s} expected={} actual={}\n",
+                .{ step, grant_tool, grant_target, query_tool, query_target, expected, actual },
+            );
+            return error.TestExpectedEqual;
+        }
+    }
 }
 
 test "allowToolForSession cleans up all partial allocation failures" {
