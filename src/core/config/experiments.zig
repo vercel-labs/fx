@@ -18,6 +18,7 @@ const experiment_build = @import("experiment_build.zig");
 const config_runtime = @import("config_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const mem_utils = @import("../shared/mem_utils.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 
 pub const Experiment = enum {
@@ -87,11 +88,11 @@ fn readProfile(experiment: Experiment) bool {
         debug_trace.logf("config", "experiment {t} stays off: the profile settings did not load: {t}", .{ experiment, err });
         return false;
     }) orelse return false;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch |err| {
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch |err| {
         debug_trace.logf("config", "experiment {t} stays off: the profile settings did not load: {t}", .{ experiment, err });
         return false;
     };
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     return enabledInValue(parsed.value, experiment);
 }
 

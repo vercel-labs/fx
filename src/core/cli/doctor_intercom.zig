@@ -7,7 +7,9 @@ const std = @import("std");
 const experiment_build = @import("../config/experiment_build.zig");
 const experiments = @import("../config/experiments.zig");
 const intercom = @import("../intercom/intercom.zig");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
+const mem_utils = @import("../shared/mem_utils.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const doctor_areas = @import("doctor_areas.zig");
 const doctor_runtime = @import("doctor_runtime.zig");
@@ -69,7 +71,7 @@ fn appendIntercomReport(
     }
 
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     const w = &out.writer;
     const sep = ", ";
     var wrote = false;
@@ -77,12 +79,12 @@ fn appendIntercomReport(
 
     if (repaired and (removed_contacts > 0 or removed_orphans > 0)) {
         if (removed_contacts > 0) {
-            w.print("removed {d} stale contact(s)", .{removed_contacts}) catch return error.OutOfMemory;
+            fmt_rt.print(w, "removed {d} stale contact(s)", .{removed_contacts}) catch return error.OutOfMemory;
             wrote = true;
         }
         if (removed_orphans > 0) {
             w.writeAll(if (wrote) sep else "removed ") catch return error.OutOfMemory;
-            w.print("{d} orphan spool file(s)", .{removed_orphans}) catch return error.OutOfMemory;
+            fmt_rt.print(w, "{d} orphan spool file(s)", .{removed_orphans}) catch return error.OutOfMemory;
             wrote = true;
         }
         wrote_removed = true;
@@ -93,7 +95,7 @@ fn appendIntercomReport(
     }
     if (report.bad_permissions > 0) {
         if (wrote) w.writeAll(sep) catch return error.OutOfMemory;
-        w.print("{d} intercom director{s} accessible by group/other or symlinked", .{
+        fmt_rt.print(w, "{d} intercom director{s} accessible by group/other or symlinked", .{
             report.bad_permissions,
             if (report.bad_permissions == 1) "y is" else "ies are",
         }) catch return error.OutOfMemory;
@@ -101,17 +103,17 @@ fn appendIntercomReport(
     }
     if (report.stale_contacts > 0) {
         if (wrote) w.writeAll(sep) catch return error.OutOfMemory;
-        w.print("{d} stale contact(s)", .{report.stale_contacts}) catch return error.OutOfMemory;
+        fmt_rt.print(w, "{d} stale contact(s)", .{report.stale_contacts}) catch return error.OutOfMemory;
         wrote = true;
     }
     if (report.orphan_spool_files > 0) {
         if (wrote) w.writeAll(sep) catch return error.OutOfMemory;
-        w.print("{d} orphan spool file(s)", .{report.orphan_spool_files}) catch return error.OutOfMemory;
+        fmt_rt.print(w, "{d} orphan spool file(s)", .{report.orphan_spool_files}) catch return error.OutOfMemory;
         wrote = true;
     }
     if (report.oversized_socket_path) {
         if (wrote) w.writeAll(sep) catch return error.OutOfMemory;
-        w.print("doorbell socket path exceeds {d} bytes", .{intercom.max_doorbell_bytes}) catch return error.OutOfMemory;
+        fmt_rt.print(w, "doorbell socket path exceeds {d} bytes", .{intercom.max_doorbell_bytes}) catch return error.OutOfMemory;
     }
 
     const detail = try out.toOwnedSlice();

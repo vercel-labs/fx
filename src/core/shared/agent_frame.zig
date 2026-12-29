@@ -7,6 +7,7 @@
 const std = @import("std");
 const json_decode = @import("json_decode.zig");
 const json_depth = @import("json_depth.zig");
+const mem_utils = @import("mem_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -78,7 +79,7 @@ pub fn peerMessage(alloc: Allocator, peer: PeerMessage) error{ OutOfMemory, Inva
         if ((required and field.len == 0) or !std.unicode.utf8ValidateSlice(field)) return error.InvalidPeerMessage;
     }
     var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
+    errdefer mem_utils.deinit_writer_allocating(&out);
     const name = try std.mem.concat(alloc, u8, &.{ "@", peer.name });
     defer alloc.free(name);
     // An allocating writer fails only when it cannot grow.
@@ -140,7 +141,7 @@ pub fn wrapParentPeerTainted(alloc: Allocator, text: []const u8) error{OutOfMemo
         try alloc.print("{f}", .{std.unicode.fmtUtf8(text)});
     defer if (sanitized) |buf| alloc.free(buf);
     var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
+    errdefer mem_utils.deinit_writer_allocating(&out);
     out.writer.writeAll(message_header) catch return error.OutOfMemory;
     std.json.Stringify.value(.{
         .agent = "parent",
@@ -209,7 +210,7 @@ pub fn peerSender(alloc: Allocator, text: []const u8) error{OutOfMemory}!?std.js
     };
     const sender = parsed.value;
     if (!std.mem.eql(u8, sender.source, peer_source) or sender.agent.len == 0 or sender.peer_id.len == 0 or sender.message_id.len == 0) {
-        parsed.deinit();
+        mem_utils.deinitParsed(parsed);
         return null;
     }
     return parsed;

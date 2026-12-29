@@ -5,9 +5,10 @@
 //! Only a row picked in the composer binds a peer's immutable `Contact.id` /
 //! `session_id`; typed or pasted `@handle` text stays plain. This module
 //! performs no I/O, reads no clock, keeps no global state, and imports only
-//! `std`.
+//! `std` and `../shared/mem_utils.zig`.
 
 const std = @import("std");
+const mem_utils = @import("../shared/mem_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -309,7 +310,7 @@ pub fn formatContextBlock(alloc: Allocator, resolved: []const ResolvedPeer) Allo
     }
     if (count == 0) return null;
     var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
+    errdefer mem_utils.deinit_writer_allocating(&out);
     writeContextBlock(&out.writer, items[0..count]) catch return error.OutOfMemory;
     return try out.toOwnedSlice();
 }
