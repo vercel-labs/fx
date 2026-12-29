@@ -477,7 +477,7 @@ test "/hook untrust after a plain /hook trust takes back the .mcp.json servers t
         const output = try waitFinished(&state);
         try testing.expectEqualStrings("", output.err);
         if (std.mem.eql(u8, verb, "untrust")) {
-            try testing.expect(std.mem.find(u8, output.out, "its hooks and the servers in .mcp.json") != null);
+            try testing.expect(std.mem.find(u8, output.out, "its hooks and all approved servers in .mcp.json") != null);
         }
         state.finish();
     }

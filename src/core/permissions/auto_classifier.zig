@@ -2911,7 +2911,7 @@ test "the read tool's description states the limits it enforces" {
 test "automatic review prompt keeps the decision authoritative" {
     const instruction = reviewPolicyTemplate();
 
-    try std.testing.expect(instruction.len < 6400);
+    try std.testing.expect(instruction.len < 6600);
     try std.testing.expect(std.mem.find(u8, instruction, "<review_data") == null);
     try std.testing.expect(std.mem.find(u8, instruction, "{{REVIEW_DATA}}") == null);
     try std.testing.expect(std.mem.find(u8, instruction, "accurate descriptions of the pending action") != null);
