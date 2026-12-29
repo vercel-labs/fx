@@ -1801,7 +1801,7 @@ test "a file's age holds at the ends of i64 for any time the file system gives" 
 /// Milliseconds on the awake clock, which every process on the machine shares
 /// and which stops while the machine sleeps (mach uptime on macOS). For
 /// timeouts one process sets and another reads.
-pub fn awakeMilliTimestamp() i64 {
+pub noinline fn awakeMilliTimestamp() i64 {
     const ts = std.Io.Timestamp.now(getIo(), .awake);
     return @intCast(@divFloor(ts.nanoseconds, 1_000_000));
 }
@@ -1836,7 +1836,7 @@ const private_file_permissions = std.Io.File.Permissions.fromMode(0o600);
 pub const VerifiedDir = struct {
     dir: std.Io.Dir,
 
-    pub fn close(self: *VerifiedDir) void {
+    pub noinline fn close(self: *VerifiedDir) void {
         self.dir.close(getIo());
         self.* = undefined;
     }
