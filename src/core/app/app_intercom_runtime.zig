@@ -138,7 +138,7 @@ const PeerScanJob = struct {
         };
         defer scanned.deinit();
         if (self.cancel.load(.acquire) or isCloseLatched()) return;
-        self.snapshot = buildPeerSnapshot(self.alloc, scanned.found, self_id) catch |err| {
+        self.snapshot = buildPeerSnapshot(self.alloc, scanned.found) catch |err| {
             debug_trace.logf("intercom", "event=peer_scan_copy_failed gen={d} err={t}", .{ self.generation, err });
             return;
         };
@@ -1774,7 +1774,7 @@ pub fn Runtime(comptime App: type) type {
             const req = agent.approval_prompt.request orelse return;
             const request_id = req.id;
             const pm = if (agent.approval_prompt.peer_message) |*v| v else return;
-            var from_label_buf: [intercom.max_id_bytes + 2]u8 = undefined;
+            var from_label_buf: [max_peer_label_bytes]u8 = undefined;
             const copy_len = @min(pm.from_label.len, from_label_buf.len);
             @memcpy(from_label_buf[0..copy_len], pm.from_label[0..copy_len]);
             const from_label = from_label_buf[0..copy_len];
@@ -1973,7 +1973,7 @@ pub fn Runtime(comptime App: type) type {
 
         fn emitDeniedNotice(app: *App, agent: *AppAgent, from_label: []const u8) void {
             if (comptime !@hasDecl(App, "writeDomainNotice")) return;
-            var body_buf: [intercom.max_id_bytes + 32]u8 = undefined;
+            var body_buf: [max_peer_label_bytes + 32]u8 = undefined;
             const body = std.mem.print(&body_buf, "Message denied from {f}", .{text_utils.terminalSafe(from_label)}) catch "Message denied from peer";
             AgentsRuntime.writeNoticeForAgent(app, agent, .{
                 .topic = "",
@@ -1984,13 +1984,9 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        fn emitPeerWaitingNotice(app: *App, agent: *AppAgent, sender_title: []const u8, from_id: []const u8, msg_body: []const u8) void {
+        fn emitPeerWaitingNotice(app: *App, agent: *AppAgent, sender_title: []const u8, msg_body: []const u8) void {
             if (comptime !@hasDecl(App, "writeDomainNotice")) return;
-            var handle_buf: [intercom.max_handle_bytes]u8 = undefined;
-            const label = if (intercom.isUsableTitle(sender_title))
-                sender_title
-            else
-                intercom.formatHandle(from_id, false, &handle_buf) orelse "A peer session";
+            const label = if (intercom.isUsableTitle(sender_title)) sender_title else "A peer session";
             const is_question = std.mem.eql(u8, msg_body, waiting_question_body);
             var body_buf: [intercom.max_id_bytes + 64]u8 = undefined;
             const body = if (is_question)
@@ -2903,7 +2899,7 @@ pub fn Runtime(comptime App: type) type {
                         continue;
                     };
                     guardsDedupInsert(state, io, guards, id16);
-                    emitPeerWaitingNotice(app, chat.agent, sender_info.title(), msg.from_id, msg.body);
+                    emitPeerWaitingNotice(app, chat.agent, sender_info.title(), msg.body);
                     continue;
                 }
 
@@ -3248,27 +3244,15 @@ fn peerStateLabel(entry: intercom.Contact) []const u8 {
     };
 }
 
-fn buildPeerSnapshot(alloc: Allocator, found: []const intercom.Contact, self_id: ?[]const u8) Allocator.Error!PeerSnapshot {
+fn buildPeerSnapshot(alloc: Allocator, found: []const intercom.Contact) Allocator.Error!PeerSnapshot {
     var snap: PeerSnapshot = .{ .arena = .init(alloc) };
     errdefer mem_utils.deinit_arena_ref(&snap.arena);
     const arena = snap.arena.allocator();
     if (found.len == 0) return snap;
     var list: std.ArrayList(PeerEntry) = .empty;
     try list.ensureTotalCapacity(arena, found.len);
-    var handle_buf: [intercom.max_handle_bytes]u8 = undefined;
     var tok_buf: [agent_mentions.max_name_bytes]u8 = undefined;
-    for (found, 0..) |entry, idx| {
-        var collides = if (self_id) |own| intercom.sameBaseHandle(entry.id, own) else false;
-        if (!collides) {
-            for (found, 0..) |other, other_idx| {
-                if (idx == other_idx) continue;
-                if (!std.mem.eql(u8, entry.id, other.id) and intercom.sameBaseHandle(entry.id, other.id)) {
-                    collides = true;
-                    break;
-                }
-            }
-        }
-        const formatted = intercom.formatHandle(entry.id, collides, &handle_buf) orelse continue;
+    for (found) |entry| {
         const folder_base = std.Io.Dir.path.basename(entry.folder);
         const raw_mention = if (intercom.isUsableTitle(entry.title))
             agent_mentions.formatMentionToken(entry.title, &tok_buf)
@@ -3280,7 +3264,7 @@ fn buildPeerSnapshot(alloc: Allocator, found: []const intercom.Contact, self_id:
         // check_alloc_literals: all duplicated slices live in `snap.arena`, freed on `errdefer` or `PeerSnapshot.deinit`.
         list.appendAssumeCapacity(.{
             .id = try arena.dupe(u8, entry.id),
-            .handle = try arena.dupe(u8, formatted),
+            .handle = try arena.dupe(u8, entry.id),
             .mention_token = try arena.dupe(u8, mention),
             .folder = try arena.dupe(u8, entry.folder),
             .host = try arena.dupe(u8, entry.host),
@@ -3359,21 +3343,19 @@ fn clearSlotGrants(alloc: Allocator, slot: *OfferSlot) void {
     slot.grants = null;
 }
 
-const max_peer_label_bytes = 32 + 4 + intercom.max_handle_bytes + 1;
+const max_peer_label_bytes = 32 + 4 + intercom.max_id_bytes + 1;
 
 fn formatPeerLabel(from_id: []const u8, title: []const u8, is_cli: bool, buf: *[max_peer_label_bytes]u8) []const u8 {
     if (is_cli or std.mem.eql(u8, from_id, "cli")) return "cli";
-    var handle_buf: [intercom.max_handle_bytes]u8 = undefined;
-    const handle = intercom.formatHandle(from_id, false, &handle_buf) orelse from_id;
     if (intercom.isUsableTitle(title)) {
         var excerpt_buf: [32]u8 = undefined;
         if (intercom.formatTitleExcerpt(title, excerpt_buf.len, &excerpt_buf)) |excerpt| {
-            if (!std.ascii.eqlIgnoreCase(excerpt, handle)) {
-                return fmt_rt.bufPrint(buf, "@{s} ({s})", .{ handle, excerpt }) catch "peer";
+            if (!std.ascii.eqlIgnoreCase(excerpt, from_id)) {
+                return fmt_rt.bufPrint(buf, "{s} ({s})", .{ from_id, excerpt }) catch "peer";
             }
         }
     }
-    return fmt_rt.bufPrint(buf, "@{s}", .{handle}) catch "peer";
+    return fmt_rt.bufPrint(buf, "{s}", .{from_id}) catch "peer";
 }
 
 fn holdReasonToPrompt(reason: intercom.HoldReason) approval_prompt.PeerMessageReason {
@@ -3876,8 +3858,7 @@ fn sendWaitingNotice(
         }
     }
     if (!found) return;
-    var handle_buf: [intercom.max_handle_bytes]u8 = undefined;
-    const from_name = intercom.formatHandle(session_id, false, &handle_buf) orelse session_id;
+    const from_name = session_id;
     var msg_id_buf: [intercom.msg_id_bytes]u8 = undefined;
     intercom.randomHex32(io, &msg_id_buf);
     const sent_ms = @max(now, 0);
@@ -3933,8 +3914,7 @@ fn fireWatches(
     if (count == 0) return;
 
     const sent_ms = @max(now, 0);
-    var handle_buf: [intercom.max_handle_bytes]u8 = undefined;
-    const from_name = intercom.formatHandle(session_id, false, &handle_buf) orelse session_id;
+    const from_name = session_id;
     var host_buf: [intercom.max_host_bytes]u8 = undefined;
     const copied_host = state.copyHost(io, &host_buf);
     const host = if (copied_host.len > 0) copied_host else "unknown";
@@ -6054,7 +6034,7 @@ fn waitForPeerScanForTest(state: *const State) !void {
     loop_wake.disarm();
 }
 
-test "async peer scan runs once per at_offset, keeps stale files, filters self and foreign host, disambiguates handles, and wakes loop_wake" {
+test "async peer scan runs once per at_offset, keeps stale files, filters self and foreign host, records session ids, and wakes loop_wake" {
     if (comptime !supported or builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
@@ -6129,11 +6109,11 @@ test "async peer scan runs once per at_offset, keeps stale files, filters self a
         try std.testing.expect(!std.mem.eql(u8, peer.id, "foreign-sess"));
         if (std.mem.eql(u8, peer.id, "sess-example-1")) {
             saw_a = true;
-            try std.testing.expectEqualStrings("round-yak.22f7", peer.handle);
+            try std.testing.expectEqualStrings("sess-example-1", peer.handle);
             try std.testing.expectEqualStrings("needs approval", peer.state_label);
         } else if (std.mem.eql(u8, peer.id, "cand-251046")) {
             saw_b = true;
-            try std.testing.expect(std.mem.startsWith(u8, peer.handle, "round-yak."));
+            try std.testing.expectEqualStrings("cand-251046", peer.handle);
         }
     }
     try std.testing.expect(saw_a and saw_b);
@@ -6618,8 +6598,7 @@ test "hold queue coalesces attention, enforces 6 deferrals, preempts safely, and
     try expectAckContains(alloc, io, scope, "recv-hold", m1, "\"reason\":\"denied\"");
     try std.testing.expectEqual(@as(usize, 1), app.notice_count);
     try std.testing.expectEqual(@as(?types.NoticeTone, .cancelled), app.last_notice_tone);
-    try std.testing.expect(std.mem.startsWith(u8, app.last_notice_body.items, "Message denied from @"));
-    try std.testing.expect(std.mem.endsWith(u8, app.last_notice_body.items, " (peer-full)"));
+    try std.testing.expectEqualStrings("Message denied from peer-full", app.last_notice_body.items);
     try std.testing.expectEqual(@as(usize, 1), app.attention_count);
 
     // Present m2 and Allow once -> delivers m2, arms notify_when_idle, leaves m3 held without grant.

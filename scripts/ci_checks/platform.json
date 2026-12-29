@@ -367,7 +367,6 @@
         "src/core/input/paste_framing.zig",
         "src/core/intercom/contact.zig",
         "src/core/intercom/contacts.zig",
-        "src/core/intercom/core.zig",
         "src/core/intercom/spool.zig",
         "src/core/mcp/elicitation.zig",
         "src/core/mcp/features/tools.zig",
@@ -1848,19 +1847,6 @@
         "zig-test": "intercom_contact_name"
       },
       "why": "Fuzz target intercom_contact_name covering src/core/intercom/contacts.zig."
-    },
-    "fuzz:intercom_handles": {
-      "covers": [
-        "src/core/intercom/core.zig"
-      ],
-      "own": [
-        "tests/fuzz/corpus/intercom_handles/"
-      ],
-      "jobs": [],
-      "measure": {
-        "zig-test": "intercom_handles"
-      },
-      "why": "Fuzz target intercom_handles covering src/core/intercom/core.zig."
     },
     "fuzz:intercom_spool": {
       "covers": [

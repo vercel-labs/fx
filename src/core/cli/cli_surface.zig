@@ -5913,40 +5913,6 @@ fn mergeLiveSessionsWithContacts(
         });
     }
 
-    var base_counts: collections.StringArrayMap(usize) = .empty;
-    const base_handles = try arena.alloc(?[]const u8, sessions.items.len);
-    for (sessions.items, 0..) |entry, i| {
-        var buf: [intercom.max_handle_bytes]u8 = undefined;
-        if (intercom.formatHandle(entry.summary.id, false, &buf)) |raw_handle| {
-            const duped = try arena.dupe(u8, raw_handle);
-            base_handles[i] = duped;
-            const gop = try base_counts.getOrPut(arena, duped);
-            if (gop.found_existing) gop.value_ptr.* += 1 else gop.value_ptr.* = 1;
-        } else {
-            base_handles[i] = null;
-        }
-    }
-    // Count filtered-out local-host contacts too so handles stay disambiguated
-    // against the full scope that `fx session send` resolves over.
-    for (contact_by_id.values()) |entry| {
-        if (seen_ids.contains(entry.id)) continue;
-        var buf: [intercom.max_handle_bytes]u8 = undefined;
-        if (intercom.formatHandle(entry.id, false, &buf)) |raw_handle| {
-            if (base_counts.getPtr(raw_handle)) |count| count.* += 1;
-        }
-    }
-    for (sessions.items, 0..) |entry, i| {
-        const base_handle = base_handles[i] orelse continue;
-        if ((base_counts.get(base_handle) orelse 0) <= 1) {
-            meta.items[i].handle = base_handle;
-        } else {
-            var buf: [intercom.max_handle_bytes]u8 = undefined;
-            if (intercom.formatHandle(entry.summary.id, true, &buf)) |full_handle| {
-                meta.items[i].handle = try arena.dupe(u8, full_handle);
-            }
-        }
-    }
-
     return .{
         .sessions = sessions.items,
         .intercom = meta.items,
@@ -6003,7 +5969,7 @@ test "live session list flag off matches baseline text and json byte-for-byte" {
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "absent-fx", .{}));
 }
 
-test "live session list deduplicates saved and unsaved contacts, respects workspace scope, and disambiguates handles" {
+test "live session list deduplicates saved and unsaved contacts, respects workspace scope, and omits handles" {
     if (comptime !experiment_build.native or !intercom.supported) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(alloc);
@@ -6042,7 +6008,6 @@ test "live session list deduplicates saved and unsaved contacts, respects worksp
             .pid = 101,
         },
     };
-    // `sess-example-1` and `cand-251046` share the `round-yak` base handle (`core.zig`).
     const contacts = [_]intercom.Contact{
         .{ .id = "sess-example-1", .title = "API", .folder = "/Users/example/api", .mode = "full-access", .state = .working, .activity_ms = 25, .pid = 100, .started_ms = 10, .host = "studio" },
         .{ .id = "cand-251046", .title = "Dup", .folder = "/Users/example/api", .mode = "ask", .state = .idle, .activity_ms = 30, .pid = 102, .started_ms = 10, .host = "studio" },
@@ -6054,34 +6019,34 @@ test "live session list deduplicates saved and unsaved contacts, respects worksp
     try std.testing.expectEqual(@as(usize, 4), local.sessions.len);
     try std.testing.expectEqual(@as(usize, 4), local.intercom.len);
     try std.testing.expectEqualStrings("sess-example-1", local.sessions[0].summary.id);
-    try std.testing.expectEqualStrings("round-yak.22f7", local.intercom[0].handle.?);
+    try std.testing.expect(local.intercom[0].handle == null);
     try std.testing.expectEqualStrings("full-access", local.intercom[0].permission_mode.?);
     try std.testing.expectEqual(@as(?bool, true), local.intercom[0].reachable);
 
     try std.testing.expectEqualStrings("saved-only-1", local.sessions[1].summary.id);
-    try std.testing.expect(local.intercom[1].handle != null);
+    try std.testing.expect(local.intercom[1].handle == null);
     try std.testing.expect(local.intercom[1].permission_mode == null);
     try std.testing.expectEqual(@as(?bool, false), local.intercom[1].reachable);
 
     try std.testing.expectEqualStrings("cand-251046", local.sessions[2].summary.id);
-    try std.testing.expectEqualStrings("round-yak.63fc", local.intercom[2].handle.?);
+    try std.testing.expect(local.intercom[2].handle == null);
     try std.testing.expectEqualStrings("ask", local.intercom[2].permission_mode.?);
     try std.testing.expectEqual(@as(?bool, true), local.intercom[2].reachable);
 
     try std.testing.expectEqualStrings("legacy-mode-1", local.sessions[3].summary.id);
+    try std.testing.expect(local.intercom[3].handle == null);
     try std.testing.expect(local.intercom[3].permission_mode == null);
     try std.testing.expectEqual(@as(?bool, true), local.intercom[3].reachable);
 
     const all = try mergeLiveSessionsWithContacts(arena, &base, &contacts, null);
     try std.testing.expectEqual(@as(usize, 5), all.sessions.len);
 
-    // Deduplicated self-match does not disambiguate against itself.
     const single = try mergeLiveSessionsWithContacts(arena, base[0..1], contacts[0..1], "/Users/example/api");
     try std.testing.expectEqual(@as(usize, 1), single.sessions.len);
-    try std.testing.expectEqualStrings("round-yak", single.intercom[0].handle.?);
+    try std.testing.expect(single.intercom[0].handle == null);
 }
 
-test "live session list disambiguates handles against filtered-out cross-workspace contacts" {
+test "live session list omits handles and preserves reachability across workspace filters" {
     if (comptime !experiment_build.native or !intercom.supported) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(alloc);
@@ -6137,26 +6102,23 @@ test "live session list disambiguates handles against filtered-out cross-workspa
         .host = "studio",
     };
 
-    // Unreachable local `base` session must still disambiguate against a cross-workspace contact.
     const unreachable_local = try mergeLiveSessionsWithContacts(arena, &base, &.{web_collider}, "/Users/example/api");
     try std.testing.expectEqual(@as(usize, 1), unreachable_local.sessions.len);
-    try std.testing.expectEqualStrings("round-yak.22f7", unreachable_local.intercom[0].handle.?);
+    try std.testing.expect(unreachable_local.intercom[0].handle == null);
     try std.testing.expectEqual(@as(?bool, false), unreachable_local.intercom[0].reachable);
 
-    // Reachable local session (saved and unsaved) also disambiguates against the filtered-out contact.
     const reachable_local = try mergeLiveSessionsWithContacts(arena, &base, &.{ api_contact, web_collider }, "/Users/example/api");
     try std.testing.expectEqual(@as(usize, 1), reachable_local.sessions.len);
-    try std.testing.expectEqualStrings("round-yak.22f7", reachable_local.intercom[0].handle.?);
+    try std.testing.expect(reachable_local.intercom[0].handle == null);
     try std.testing.expectEqual(@as(?bool, true), reachable_local.intercom[0].reachable);
 
     const unsaved_local = try mergeLiveSessionsWithContacts(arena, &.{}, &.{ api_contact, web_collider }, "/Users/example/api");
     try std.testing.expectEqual(@as(usize, 1), unsaved_local.sessions.len);
-    try std.testing.expectEqualStrings("round-yak.22f7", unsaved_local.intercom[0].handle.?);
+    try std.testing.expect(unsaved_local.intercom[0].handle == null);
 
-    // A non-colliding contact in another workspace keeps the bare handle (and does not double-count `api_contact`).
     const non_colliding = try mergeLiveSessionsWithContacts(arena, &.{}, &.{ api_contact, web_other }, "/Users/example/api");
     try std.testing.expectEqual(@as(usize, 1), non_colliding.sessions.len);
-    try std.testing.expectEqualStrings("round-yak", non_colliding.intercom[0].handle.?);
+    try std.testing.expect(non_colliding.intercom[0].handle == null);
 }
 
 test "live session list intercom scan never creates or deletes on absent or read-only directories" {
@@ -8692,28 +8654,7 @@ fn findOfflineSessionId(
     stale_ids: []const []const u8,
     target: []const u8,
 ) error{OutOfMemory}!?[]const u8 {
-    const explicit_handle = std.mem.startsWith(u8, target, "@");
-    if (explicit_handle) {
-        const trimmed = target[1..];
-        if (trimmed.len > 0) {
-            const has_dot = std.mem.findScalar(u8, trimmed, '.') != null;
-            var matched: ?[]const u8 = null;
-            var ambiguous = false;
-            var hbuf: [intercom.max_handle_bytes]u8 = undefined;
-            for (stale_ids) |stale_id| {
-                if (matched) |prev| if (std.mem.eql(u8, prev, stale_id)) continue;
-                const label = intercom.formatHandle(stale_id, has_dot, &hbuf) orelse continue;
-                if (!std.ascii.eqlIgnoreCase(label, trimmed)) continue;
-                if (matched != null) {
-                    ambiguous = true;
-                    break;
-                }
-                matched = stale_id;
-            }
-            if (matched != null and !ambiguous) return matched;
-        }
-        return null;
-    }
+    if (std.mem.startsWith(u8, target, "@")) return null;
     for (stale_ids) |stale_id| {
         if (std.mem.eql(u8, stale_id, target)) return stale_id;
     }
@@ -8870,11 +8811,11 @@ fn runSessionSendWithEnv(
     defer mem_utils.deinit_arena_ref(&arena_state);
     const arena = arena_state.allocator();
 
-    // Leading `@` selects title lookup with handle fallback; bare targets match
-    // session ids only so a chosen session id cannot shadow a handle lookup or
-    // fall through from self_id.
+    // Leading `@` selects title lookup; bare targets match session ids only so
+    // a chosen session id cannot shadow a title lookup or fall through from
+    // self_id.
     var matches_buf: [session_send_max_candidates]*const intercom.Contact = undefined;
-    const resolved = if (std.mem.startsWith(u8, opts.target, "@")) intercom.resolveByTitleOrHandle(scanned.found, scanned.truncated, scanned.unreadable.len, "cli", opts.target, &matches_buf) else intercom.resolveTarget(scanned.found, scanned.truncated, scanned.unreadable.len, "cli", .{ .id = opts.target }, &matches_buf);
+    const resolved = if (std.mem.startsWith(u8, opts.target, "@")) intercom.resolveByTitle(scanned.found, scanned.truncated, scanned.unreadable.len, "cli", opts.target, &matches_buf) else intercom.resolveTarget(scanned.found, scanned.truncated, scanned.unreadable.len, "cli", .{ .id = opts.target }, &matches_buf);
 
     const target: *const intercom.Contact = switch (resolved) {
         .match => |contact| contact,
@@ -8885,16 +8826,12 @@ fn runSessionSendWithEnv(
         .ambiguous => |count| {
             const shown = @min(count, matches_buf.len);
             const candidates = try arena.alloc([]const u8, shown);
-            var written: usize = 0;
-            for (matches_buf[0..shown]) |entry| {
-                var hbuf: [intercom.max_handle_bytes]u8 = undefined;
-                const label = intercom.formatHandle(entry.id, true, &hbuf) orelse continue;
-                candidates[written] = try arena.dupe(u8, label);
-                written += 1;
+            for (matches_buf[0..shown], 0..) |entry, i| {
+                candidates[i] = try arena.dupe(u8, entry.id);
             }
-            sort_utils.sort([]const u8, candidates[0..written], {}, sort_utils.lessThanBytes);
-            const joined = try std.mem.join(arena, ", ", candidates[0..written]);
-            const message = try fmt_rt.allocPrint(alloc, "multiple live sessions match that handle: {s}", .{joined});
+            sort_utils.sort([]const u8, candidates, {}, sort_utils.lessThanBytes);
+            const joined = try std.mem.join(arena, ", ", candidates);
+            const message = try fmt_rt.allocPrint(alloc, "multiple live sessions match that target: {s}", .{joined});
             defer alloc.free(message);
             try writeSessionSendFailure(alloc, deps, opts.format, "AmbiguousTarget", message);
             return .handled_failure;
@@ -10148,7 +10085,7 @@ test "runSessionSendWithEnv enforces FX_AGENT, offline fail-fast, stdin cap, ide
         try std.testing.expectError(error.FileNotFound, root.statFile(io, "intercom", .{}));
     }
 
-    // Create scope with one stale (offline) contact and two colliding live contacts (`round-yak`).
+    // Create scope with one stale (offline) contact and two live contacts.
     const root_dir = try tmp.dir.openDir(io, "fx-send", .{ .iterate = true });
     defer root_dir.close(io);
     const scope_dirs = try intercom.openScopeFolder(io, root_dir, "scope1");
@@ -10179,27 +10116,31 @@ test "runSessionSendWithEnv enforces FX_AGENT, offline fail-fast, stdin cap, ide
         try std.testing.expect(std.mem.find(u8, cap.stdout.written(), "fx session resume offline-1") != null);
     }
 
-    // Bare handles (without `@`) never fall back from `.id` to `.handle` (live or stale).
+    // Bare titles and `@`-prefixed IDs/handles never resolve (live or stale).
     {
-        var offline_hbuf: [intercom.max_handle_bytes + 1]u8 = undefined;
-        const offline_handle = intercom.formatHandle("offline-1", true, offline_hbuf[0..intercom.max_handle_bytes]) orelse return error.TestUnexpectedResult;
-        offline_hbuf[offline_handle.len] = 0;
-        const offline_handle_z: [:0]const u8 = offline_hbuf[0..offline_handle.len :0];
-        for ([_][:0]const u8{ "round-yak", "round-yak.22f7", offline_handle_z, "cli" }) |bare| {
+        for ([_][:0]const u8{ "A", "Old", "@offline-1", "@Old", "round-yak", "cli" }) |bad| {
             var cap = CaptureOutput.init(alloc);
             defer cap.deinit();
-            try std.testing.expectEqual(RunResult.handled_failure, try runSessionSendWithEnv(alloc, cap.deps(), &.{ bare, "hi", "--json" }, base_env));
+            try std.testing.expectEqual(RunResult.handled_failure, try runSessionSendWithEnv(alloc, cap.deps(), &.{ bad, "hi", "--json" }, base_env));
             try std.testing.expect(std.mem.find(u8, cap.stdout.written(), "\"code\":\"SessionNotFound\"") != null);
         }
     }
 
-    // Ambiguous `@handle` returns AmbiguousTarget listing opaque candidates.
+    // Ambiguous `@title` returns AmbiguousTarget listing session ID candidates.
     {
+        var dup_a = try intercom.Offer.take(io, scope_dirs.scope, "sess-dup-a");
+        defer dup_a.withdraw(io, scope_dirs.scope);
+        try dup_a.write(io, scope_dirs.scope, .{ .id = "sess-dup-a", .title = "Shared", .folder = "/Users/example/api", .mode = "auto", .state = .idle, .activity_ms = 3, .pid = 21, .started_ms = 1, .host = "studio" });
+        var dup_b = try intercom.Offer.take(io, scope_dirs.scope, "sess-dup-b");
+        defer dup_b.withdraw(io, scope_dirs.scope);
+        try dup_b.write(io, scope_dirs.scope, .{ .id = "sess-dup-b", .title = "Shared", .folder = "/Users/example/api", .mode = "auto", .state = .idle, .activity_ms = 3, .pid = 22, .started_ms = 1, .host = "studio" });
+
         var cap = CaptureOutput.init(alloc);
         defer cap.deinit();
-        try std.testing.expectEqual(RunResult.handled_failure, try runSessionSendWithEnv(alloc, cap.deps(), &.{ "@round-yak", "hi", "--json" }, base_env));
+        try std.testing.expectEqual(RunResult.handled_failure, try runSessionSendWithEnv(alloc, cap.deps(), &.{ "@Shared", "hi", "--json" }, base_env));
         try std.testing.expect(std.mem.find(u8, cap.stdout.written(), "\"code\":\"AmbiguousTarget\"") != null);
-        try std.testing.expect(std.mem.find(u8, cap.stdout.written(), "round-yak.22f7") != null);
+        try std.testing.expect(std.mem.find(u8, cap.stdout.written(), "sess-dup-a") != null);
+        try std.testing.expect(std.mem.find(u8, cap.stdout.written(), "sess-dup-b") != null);
     }
 
     // Async enqueue with idempotency key queues message and rings doorbell; no schema_version.
@@ -10208,7 +10149,7 @@ test "runSessionSendWithEnv enforces FX_AGENT, offline fail-fast, stdin cap, ide
     {
         var cap = CaptureOutput.init(alloc);
         defer cap.deinit();
-        try std.testing.expectEqual(RunResult.handled_success, try runSessionSendWithEnv(alloc, cap.deps(), &.{ "@round-yak.22f7", "hello", "--idempotency-key", "key-1", "--json" }, base_env));
+        try std.testing.expectEqual(RunResult.handled_success, try runSessionSendWithEnv(alloc, cap.deps(), &.{ "@A", "hello", "--idempotency-key", "key-1", "--json" }, base_env));
         try std.testing.expect(bell.drain());
         try std.testing.expect(std.mem.find(u8, cap.stdout.written(), "schema_version") == null);
         try std.testing.expect(std.mem.find(u8, cap.stdout.written(), "\"kind\":\"session_send\"") != null);
@@ -10274,26 +10215,26 @@ test "runSessionSendWithEnv enforces FX_AGENT, offline fail-fast, stdin cap, ide
         try std.testing.expect(std.mem.find(u8, cap.stdout.written(), "\"deduplicated\":true") != null);
     }
 
-    // A contact whose id equals another peer's handle cannot shadow `@handle`;
+    // A contact whose id equals another peer's title cannot shadow `@title`;
     // bare `"cli"` stays rejected even when a live `"cli"` contact is present.
     {
-        var shadow = try intercom.Offer.take(io, scope_dirs.scope, "round-yak.22f7");
-        defer shadow.lock.close(io);
-        try shadow.write(io, scope_dirs.scope, .{ .id = "round-yak.22f7", .title = "Shadow", .folder = "/Users/example/api", .mode = "auto", .state = .idle, .activity_ms = 4, .pid = 13, .started_ms = 1, .host = "studio" });
+        var shadow = try intercom.Offer.take(io, scope_dirs.scope, "A");
+        defer shadow.withdraw(io, scope_dirs.scope);
+        try shadow.write(io, scope_dirs.scope, .{ .id = "A", .title = "Shadow", .folder = "/Users/example/api", .mode = "auto", .state = .idle, .activity_ms = 4, .pid = 13, .started_ms = 1, .host = "studio" });
 
         var cli_contact = try intercom.Offer.take(io, scope_dirs.scope, "cli");
-        defer cli_contact.lock.close(io);
+        defer cli_contact.withdraw(io, scope_dirs.scope);
         try cli_contact.write(io, scope_dirs.scope, .{ .id = "cli", .title = "Self", .folder = "/Users/example/api", .mode = "auto", .state = .idle, .activity_ms = 4, .pid = 14, .started_ms = 1, .host = "studio" });
 
-        var cap_handle = CaptureOutput.init(alloc);
-        defer cap_handle.deinit();
-        try std.testing.expectEqual(RunResult.handled_success, try runSessionSendWithEnv(alloc, cap_handle.deps(), &.{ "@round-yak.22f7", "ping-handle", "--json" }, base_env));
-        try std.testing.expect(std.mem.find(u8, cap_handle.stdout.written(), "\"target_id\":\"sess-example-1\"") != null);
+        var cap_title = CaptureOutput.init(alloc);
+        defer cap_title.deinit();
+        try std.testing.expectEqual(RunResult.handled_success, try runSessionSendWithEnv(alloc, cap_title.deps(), &.{ "@A", "ping-title", "--json" }, base_env));
+        try std.testing.expect(std.mem.find(u8, cap_title.stdout.written(), "\"target_id\":\"sess-example-1\"") != null);
 
         var cap_id = CaptureOutput.init(alloc);
         defer cap_id.deinit();
-        try std.testing.expectEqual(RunResult.handled_success, try runSessionSendWithEnv(alloc, cap_id.deps(), &.{ "round-yak.22f7", "ping-id", "--json" }, base_env));
-        try std.testing.expect(std.mem.find(u8, cap_id.stdout.written(), "\"target_id\":\"round-yak.22f7\"") != null);
+        try std.testing.expectEqual(RunResult.handled_success, try runSessionSendWithEnv(alloc, cap_id.deps(), &.{ "A", "ping-id", "--json" }, base_env));
+        try std.testing.expect(std.mem.find(u8, cap_id.stdout.written(), "\"target_id\":\"A\"") != null);
 
         var cap_cli = CaptureOutput.init(alloc);
         defer cap_cli.deinit();

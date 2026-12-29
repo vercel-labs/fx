@@ -4200,7 +4200,7 @@ fn onMentionTestWake() void {
     mention_test_wake_event.set(io_mod.getIo());
 }
 
-test "mention picker Tab and Enter complete plain handle.<id4>, persist window_start at zero files, and stay dark when walkie_talkie is off" {
+test "mention picker Tab and Enter complete plain peer mention, persist window_start at zero files, and stay dark when walkie_talkie is off" {
     const builtin = @import("builtin");
     if (comptime !experiment_build.native or !app_intercom_runtime.supported or host_target.is_wasm or builtin.single_threaded) {
         return error.SkipZigTest;
@@ -4316,13 +4316,6 @@ test "mention picker Tab and Enter complete plain handle.<id4>, persist window_s
     app.main_agent.permission_mode = .ask;
 
     // Tab completes highlighted peer row as plain `@repo ` (needs_quotes == false).
-    const encoded = try file_picker_path.encode(alloc, "round-yak.22f7", .{});
-    defer alloc.free(encoded);
-    try std.testing.expectEqualStrings("@round-yak.22f7", encoded);
-    try std.testing.expect(agent_mentions.isPeerHandle("round-yak.22f7"));
-    try std.testing.expect(!agent_mentions.isAgentName("round-yak.22f7"));
-    try std.testing.expect("round-yak.22f7".len <= agent_mentions.max_name_bytes);
-
     try std.testing.expectEqual(edit_contract.InsertResult.inserted, try rt.autocompleteFilePickerSelection(&app, &app.main_agent, 4096));
     try std.testing.expectEqualStrings("hi @repo ", app.input_runtime.edit_state.input.items);
     try std.testing.expect(agent_mentions.readsIn(app.input_runtime.edit_state.input.items, 3, "repo"));

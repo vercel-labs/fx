@@ -99,21 +99,6 @@ pub fn isAgentName(name: []const u8) bool {
     return true;
 }
 
-/// Whether `name` is a peer handle (`[a-z0-9_-]` with interior-only `.`
-/// followed by `[a-z0-9_-]`, up to `max_name_bytes`), such as `calm-fox` or
-/// `calm-fox.a1b2`. Rejects leading `.`, trailing `.`, and consecutive `..`.
-pub fn isPeerHandle(name: []const u8) bool {
-    if (name.len == 0 or name.len > max_name_bytes) return false;
-    for (name, 0..) |byte, i| {
-        if (byte == '.') {
-            if (i == 0 or i + 1 == name.len or !isAgentNameByte(name[i + 1])) return false;
-            continue;
-        }
-        if (!isAgentNameByte(byte)) return false;
-    }
-    return true;
-}
-
 fn isSimpleTitleToken(name: []const u8) bool {
     if (name.len == 0 or name.len > max_name_bytes) return false;
     for (name, 0..) |byte, i| {
@@ -430,32 +415,17 @@ fn writeContextBlock(writer: *std.Io.Writer, items: []const EncodedPeer) std.Io.
     try writer.writeAll("\n" ++ note_footer);
 }
 
-test "agent names stay strict while peer handles allow interior dot only" {
+test "agent names stay strict and reject dots, uppercase, and oversized input" {
     try std.testing.expect(isAgentName("reviewer_2-b"));
     try std.testing.expect(!isAgentName(""));
     try std.testing.expect(!isAgentName("Reviewer"));
     try std.testing.expect(!isAgentName("a b"));
-    try std.testing.expect(!isAgentName("round-yak.22f7"));
-
-    try std.testing.expect(isPeerHandle("round-yak"));
-    try std.testing.expect(isPeerHandle("round-yak.22f7"));
-    try std.testing.expect(isPeerHandle("a.b_1-c"));
-    try std.testing.expect(!isPeerHandle(""));
-    try std.testing.expect(!isPeerHandle("."));
-    try std.testing.expect(!isPeerHandle(".round-yak"));
-    try std.testing.expect(!isPeerHandle("round-yak."));
-    try std.testing.expect(!isPeerHandle("round-yak.22f7."));
-    try std.testing.expect(!isPeerHandle("round..yak"));
-    try std.testing.expect(!isPeerHandle("Round-Yak"));
-    try std.testing.expect(!isPeerHandle("round yak"));
-    try std.testing.expect(!isPeerHandle("round/yak"));
+    try std.testing.expect(!isAgentName("a.b"));
 
     const longest: [max_name_bytes]u8 = @splat('a');
     const too_long: [max_name_bytes + 1]u8 = @splat('a');
     try std.testing.expect(isAgentName(&longest));
     try std.testing.expect(!isAgentName(&too_long));
-    try std.testing.expect(isPeerHandle(&longest));
-    try std.testing.expect(!isPeerHandle(&too_long));
 }
 
 test "readsIn accepts interior handle dot and treats trailing dot as a boundary" {

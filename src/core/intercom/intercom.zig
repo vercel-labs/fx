@@ -23,14 +23,11 @@ pub const openOrCreatePrivateDirAt = sys.openOrCreatePrivateDirAt;
 pub const randomHex32 = sys.randomHex32;
 
 pub const RecordState = core.RecordState;
-pub const max_handle_bytes = core.max_handle_bytes;
-pub const formatHandle = core.formatHandle;
-pub const sameBaseHandle = core.sameBaseHandle;
 pub const ResolveResult = core.ResolveResult;
 pub const Scan = contacts.Scan;
 pub const resolveTarget = core.resolveTarget;
 pub const isUsableTitle = core.isUsableTitle;
-pub const resolveByTitleOrHandle = core.resolveByTitleOrHandle;
+pub const resolveByTitle = core.resolveByTitle;
 pub const formatTitleExcerpt = core.formatTitleExcerpt;
 pub const normalizeTargetQuery = core.normalizeTargetQuery;
 pub const titlesMatchNormalized = core.titlesMatchNormalized;

@@ -1969,12 +1969,6 @@
       "iterations": 400000
     },
     {
-      "name": "intercom_handles",
-      "module": "fx",
-      "test": "Intercom handles stay canonical and resolve fail-closed on fuzzed inputs",
-      "iterations": 400000
-    },
-    {
       "name": "intercom_spool",
       "module": "fx",
       "test": "an Intercom spool message decodes or is refused on fuzzed bytes",
