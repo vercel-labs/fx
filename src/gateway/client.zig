@@ -19073,3 +19073,261 @@ test "streaming repetition breaker: SSE error marks connection closing without r
     harness.fixture.deinit();
     if (harness.fixture.failure) |err| return err;
 }
+
+test "connection watch caps stream_progress trace output at 64" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "progress-cap.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "sse");
+
+    var watch = ConnectedRequestWatch.init(.{});
+    const hook = watch.progress();
+    for (0..80) |_| hook.mark_fn(hook.context);
+    debug_trace.shutdown();
+
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 80), watch.progress_marks);
+    try std.testing.expectEqual(@as(usize, 64), std.mem.count(u8, trace, "event=stream_progress"));
+    try std.testing.expect(std.mem.find(u8, trace, "[sse] event=stream_progress count=64") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "event=stream_progress count=65") == null);
+}
+
+test "consumeSseStream read_failure logs event and ignored counts without comment text" {
+    const Noop = struct {
+        fn chunk(_: *anyopaque, _: []const u8) void {}
+    };
+    const cases = [_]struct {
+        name: []const u8,
+        wire: []const u8,
+        data_events: usize,
+        expected_stream: []const u8,
+        expected_gateway_suffix: []const u8,
+    }{
+        .{
+            .name = "zero data events",
+            .wire = ": SECRET_COMMENT_SENTINEL\n: second\n",
+            .data_events = 0,
+            .expected_stream = "[stream] termination cause=read_failure finish_reason=(none) events=0 ignored=2",
+            .expected_gateway_suffix = "cause=read_failure finish_reason=(none) events=0 ignored=2",
+        },
+        .{
+            .name = "one data event",
+            .wire = ": SECRET_COMMENT_SENTINEL\ndata: {\"type\":\"text-delta\",\"id\":\"t1\",\"delta\":\"hi\"}\n\n: second\n",
+            .data_events = 1,
+            .expected_stream = "[stream] termination cause=read_failure finish_reason=(none) events=1 ignored=2",
+            .expected_gateway_suffix = "cause=read_failure finish_reason=(none) events=1 ignored=2",
+        },
+    };
+    const alloc = std.testing.allocator;
+    for (cases, 0..) |case, idx| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(root);
+        const trace_name = try std.fmt.allocPrint(alloc, "read-failure-{d}.log", .{idx});
+        defer alloc.free(trace_name);
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, trace_name });
+        defer alloc.free(trace_path);
+
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, trace_path, "stream,gateway,sse");
+
+        var watch = ConnectedRequestWatch.init(.{});
+        try std.testing.expect(watch.arm_response_head() == null);
+        try std.testing.expect(watch.commit_response_head() == null);
+        var source = std.Io.Reader.failing;
+        source.buffer = @constCast(case.wire);
+        source.end = case.wire.len;
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        const resolved_trace: ResolvedModelTrace = .{
+            .requested_model = "test/model",
+            .ctx = .{ .turn_id = 7, .step_id = 2 },
+        };
+        try std.testing.expectError(
+            error.ReadFailed,
+            consumeSseStreamBounded(
+                alloc,
+                &source,
+                undefined,
+                Noop.chunk,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                &cancel_flag,
+                resolved_trace,
+                null,
+                null,
+                max_sse_aggregate_bytes,
+                &watch,
+                .{},
+                null,
+                null,
+                .{},
+            ),
+        );
+        debug_trace.shutdown();
+
+        const trace = try readTraceFileForTest(alloc, trace_path);
+        defer alloc.free(trace);
+        try std.testing.expect(std.mem.find(u8, trace, "SECRET_COMMENT_SENTINEL") == null);
+        try std.testing.expect(std.mem.find(u8, trace, case.expected_stream) != null);
+        var saw_gateway = false;
+        var lines = std.mem.splitScalar(u8, trace, '\n');
+        while (lines.next()) |line| {
+            if (std.mem.find(u8, line, "[gateway] event=sse_termination") != null and
+                std.mem.find(u8, line, case.expected_gateway_suffix) != null)
+            {
+                saw_gateway = true;
+                break;
+            }
+        }
+        try std.testing.expect(saw_gateway);
+        const expected_progress = case.data_events + 2;
+        try std.testing.expectEqual(expected_progress, watch.progress_marks);
+        try std.testing.expectEqual(expected_progress, std.mem.count(u8, trace, "event=stream_progress"));
+    }
+}
+
+test "streamGatewayCompletionCoreWithOptions survives keepalive comments past stall window" {
+    const KeepaliveServer = struct {
+        io_backend: std.Io.Threaded = .init_single_threaded,
+        server: std.Io.net.Server = undefined,
+        send_keepalives: bool,
+        thread: ?std.Thread = null,
+        stopping: std.atomic.Value(bool) = .init(false),
+        accepting: std.Io.Event = .unset,
+        stop_event: std.Io.Event = .unset,
+
+        fn start(self: *@This()) !void {
+            var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+            self.server = try address.listen(self.io_backend.io(), .{ .reuse_address = true });
+            self.thread = try std.Thread.spawn(.{}, run, .{self});
+            self.accepting.waitTimeout(io_mod.getIo(), test_open_wait_limit) catch {};
+            if (!self.accepting.isSet()) return error.TestFixtureDidNotStart;
+        }
+
+        fn stop(self: *@This()) void {
+            self.stopping.store(true, .seq_cst);
+            self.stop_event.set(io_mod.getIo());
+            if (self.thread) |thread| {
+                thread.join();
+                self.thread = null;
+            }
+            self.server.deinit(self.io_backend.io());
+        }
+
+        fn waitGap(self: *@This(), ms: i64) bool {
+            self.stop_event.waitTimeout(io_mod.getIo(), .{ .duration = .{
+                .raw = .fromMilliseconds(ms),
+                .clock = .awake,
+            } }) catch {};
+            return !self.stopping.load(.seq_cst);
+        }
+
+        fn run(self: *@This()) void {
+            const zio = self.io_backend.io();
+            self.accepting.set(io_mod.getIo());
+            var stream = (testing_listener.acceptUnlessStopping(&self.server, zio, &self.stopping) catch return) orelse return;
+            defer stream.close(zio);
+            var req_buf: [4096]u8 = undefined;
+            var req_reader = stream.reader(zio, &req_buf);
+            readKeepAliveRequest(&req_reader.interface) catch return;
+            writeLoopbackGatewayBytes(
+                zio,
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            ) catch return;
+            for (0..5) |_| {
+                if (!self.waitGap(60)) return;
+                if (self.send_keepalives) {
+                    writeLoopbackGatewayBytes(zio, stream, ": ping\n\n") catch return;
+                }
+            }
+            writeLoopbackGatewayBytes(
+                zio,
+                stream,
+                "data: {\"type\":\"text-delta\",\"id\":\"t1\",\"delta\":\"OK\"}\n\n" ++
+                    "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\"}}\n\n",
+            ) catch return;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    // Run the silent negative control first, then the keepalive-comment stream.
+    for ([_]bool{ false, true }) |send_keepalives| {
+        errdefer std.debug.print("failed case: send_keepalives={}\n", .{send_keepalives});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(root);
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, if (send_keepalives) "keepalive.log" else "silent.log" });
+        defer alloc.free(trace_path);
+
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, trace_path, "sse");
+
+        var server: KeepaliveServer = .{ .send_keepalives = send_keepalives };
+        try server.start();
+        defer server.stop();
+        const url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/chat", .{server.server.socket.address.getPort()});
+        defer alloc.free(url);
+
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var callback_ctx: u8 = 0;
+        const result = streamGatewayCompletionCoreWithOptions(
+            alloc,
+            .{
+                .api_key = "test-key",
+                .model = "test/model",
+                .retry_count = 1,
+                .chat_url = url,
+                .payload = "{}",
+            },
+            @ptrCast(&callback_ctx),
+            discardConnectionSetupTestChunk,
+            null,
+            &cancel_flag,
+            null,
+            true,
+            .{ .response_head_timing = .{ .stall_timeout_ms = 200 } },
+        );
+        if (send_keepalives) {
+            var ok = try result;
+            defer ok.deinit(alloc);
+            try std.testing.expectEqualStrings("OK", ok.completion.content.?);
+        } else if (result) |unexpected| {
+            var owned = unexpected;
+            owned.deinit(alloc);
+            return error.TestExpectedStreamStalled;
+        } else |err| {
+            try std.testing.expectEqual(error.StreamStalled, err);
+        }
+
+        debug_trace.shutdown();
+        const trace = try readTraceFileForTest(alloc, trace_path);
+        defer alloc.free(trace);
+        if (send_keepalives) {
+            // 5 keepalive comment lines + text-delta + finish = 7 progress marks.
+            try std.testing.expectEqual(@as(usize, 7), std.mem.count(u8, trace, "event=stream_progress"));
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "event=stream_progress"));
+        }
+    }
+}

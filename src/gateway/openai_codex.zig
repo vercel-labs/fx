@@ -1299,6 +1299,83 @@ test "OpenAI Codex rejects cumulative event and byte limits" {
     );
 }
 
+test "OpenAI Codex rejects comment-only SSE exceeding aggregate byte limit" {
+    const CommentFlood = struct {
+        reader: std.Io.Reader,
+        line: []const u8,
+        line_offset: usize = 0,
+        bytes_emitted: usize = 0,
+        total_bytes: usize,
+
+        fn fill(self: *@This(), dest: []u8) std.Io.Reader.Error!usize {
+            if (self.bytes_emitted >= self.total_bytes) return error.EndOfStream;
+            const rem_total = self.total_bytes - self.bytes_emitted;
+            const rem_line = self.line[self.line_offset..];
+            const n = @min(dest.len, @min(rem_total, rem_line.len));
+            @memcpy(dest[0..n], rem_line[0..n]);
+            self.bytes_emitted += n;
+            self.line_offset += n;
+            if (self.line_offset == self.line.len) self.line_offset = 0;
+            return n;
+        }
+
+        fn readVec(raw: *std.Io.Reader, data: [][]u8) std.Io.Reader.Error!usize {
+            const self: *@This() = @alignCast(@fieldParentPtr("reader", raw));
+            for (data) |dest| if (dest.len > 0) return self.fill(dest);
+            const dest = raw.buffer[raw.end..];
+            if (dest.len == 0) return 0;
+            raw.end += try self.fill(dest);
+            return 0;
+        }
+    };
+    const alloc = std.testing.allocator;
+    const line_len: usize = 60 * 1024;
+    const line = try alloc.alloc(u8, line_len);
+    defer alloc.free(line);
+    line[0] = ':';
+    line[1] = ' ';
+    @memset(line[2 .. line_len - 1], 'p');
+    line[line_len - 1] = '\n';
+
+    const read_buf = try alloc.alloc(u8, 64 * 1024);
+    defer alloc.free(read_buf);
+    var source = CommentFlood{
+        .reader = .{
+            .buffer = read_buf,
+            .seek = 0,
+            .end = 0,
+            .vtable = &.{ .stream = std.Io.Reader.failing.vtable.stream, .readVec = CommentFlood.readVec },
+        },
+        .line = line,
+        // Cap emissions just past 64 MiB so an unbounded reader hits EOF instead of hanging.
+        .total_bytes = max_sse_aggregate_bytes + line_len,
+    };
+    var cancelled = std.atomic.Value(bool).init(false);
+    var callback_context: u8 = 0;
+    const result = consumeSseCallbacks(
+        alloc,
+        &source.reader,
+        .{
+            .context = &callback_context,
+            .on_content = struct {
+                fn ignore(_: *anyopaque, _: []const u8) void {}
+            }.ignore,
+        },
+        &cancelled,
+        null,
+        .{},
+        null,
+        .{},
+        &.{},
+    );
+    if (result) |completion| {
+        freeOpenAICodexTestCompletion(completion);
+        return error.TestExpectedOpenAICodexSseError;
+    } else |err| {
+        try std.testing.expectEqual(error.OpenAICodexResourceLimitExceeded, err);
+    }
+}
+
 test "OpenAI Codex gives an oversized call id an fx id and rejects an oversized tool name" {
     const completion = try consumeOpenAICodexTestSse(
         "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"call\",\"name\":\"ok\"}}\n\n" ++
