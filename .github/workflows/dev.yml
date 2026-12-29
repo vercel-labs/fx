@@ -730,7 +730,7 @@ jobs:
           package_dir="$RUNNER_TEMP/fx-package-${{ matrix.name }}"
           mkdir -p "$package_dir"
           cp zig-out/bin/fx LICENSE THIRD_PARTY_NOTICES.md "$package_dir/"
-          tar -czf fx-${{ matrix.name }}.tar.gz -C "$package_dir" fx LICENSE THIRD_PARTY_NOTICES.md
+          tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -C "$package_dir" -cf - fx LICENSE THIRD_PARTY_NOTICES.md | gzip -n > fx-${{ matrix.name }}.tar.gz
           sha256sum fx-${{ matrix.name }}.tar.gz > fx-${{ matrix.name }}.tar.gz.sha256
 
       - name: Upload artifact
@@ -849,7 +849,7 @@ jobs:
           package_dir="$RUNNER_TEMP/fx-package-${{ matrix.name }}"
           mkdir -p "$package_dir"
           cp zig-out/bin/fx LICENSE THIRD_PARTY_NOTICES.md "$package_dir/"
-          tar -czf fx-${{ matrix.name }}.tar.gz -C "$package_dir" fx LICENSE THIRD_PARTY_NOTICES.md
+          tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -C "$package_dir" -cf - fx LICENSE THIRD_PARTY_NOTICES.md | gzip -n > fx-${{ matrix.name }}.tar.gz
           sha256sum fx-${{ matrix.name }}.tar.gz > fx-${{ matrix.name }}.tar.gz.sha256
 
       - name: Upload artifact
@@ -974,6 +974,11 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/artifacts
 
+      - name: Sign dev release manifest
+        if: vars.FX_NEW_CI == 'true'
+        env:
+          FX_SIGNING_KEY_BASE64: ${{ secrets.FX_DEV_SIGNING_KEY_BASE64 }}
+        run: test "$(git rev-parse --is-shallow-repository)" = false && ./scripts/sign-release.sh "$RUNNER_TEMP/artifacts" "$RUNNER_TEMP/artifacts" dev "dev/${RELEASE_SHA}" "$(git show "${RELEASE_SHA}:src/version.zig" | sed -n 's/^pub const version = "\(.*\)";$/\1/p')" "$(git rev-list --count --first-parent "$RELEASE_SHA")"
       - name: Publish immutable dev artifacts
         if: vars.FX_NEW_CI == 'true'
         env:
@@ -982,10 +987,13 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/artifacts"
 
-          for FILE in fx-*.tar.gz fx-*.tar.gz.sha256; do
-            [ -f "$FILE" ] || continue
+          list=$(curl -fsS --connect-timeout 20 --max-time 30 -H "Authorization: Bearer ${BLOB_READ_WRITE_TOKEN}" -H "x-api-version: 7" "https://blob.vercel-storage.com/?prefix=cli/dev/${RELEASE_SHA}/SHA256SUMS&limit=5")
+          printf '%s' "$list" | jq -e '(.blobs | type == "array") and (.blobs | all(type == "object"))' >/dev/null; if printf '%s' "$list" | jq -e --arg p "cli/dev/${RELEASE_SHA}/SHA256SUMS" '.blobs[]? | select(.pathname == $p)' >/dev/null; then echo "Already published for ${RELEASE_SHA}"; exit 0; fi
+          for p in linux-aarch64 linux-x86_64 macos-aarch64 macos-x86_64; do sha256sum --check "fx-${p}.tar.gz.sha256"; done
+          for FILE in fx-linux-aarch64.tar.gz fx-linux-x86_64.tar.gz fx-macos-aarch64.tar.gz fx-macos-x86_64.tar.gz fx-linux-aarch64.tar.gz.sha256 fx-linux-x86_64.tar.gz.sha256 fx-macos-aarch64.tar.gz.sha256 fx-macos-x86_64.tar.gz.sha256 SHA256SUMS.sig SHA256SUMS; do
+            [ -f "$FILE" ] || exit 1
             CONTENT_TYPE="application/octet-stream"
-            [[ "$FILE" == *.sha256 ]] && CONTENT_TYPE="text/plain"
+            [[ "$FILE" == *.sha256 || "$FILE" == SHA256SUMS ]] && CONTENT_TYPE="text/plain"
             [[ "$FILE" == *.tar.gz ]] && CONTENT_TYPE="application/gzip"
 
             HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
