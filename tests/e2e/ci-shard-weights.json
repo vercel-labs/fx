@@ -136,5 +136,6 @@
   { "file": "tui-subagent-typing-gate-fuzz.test.ts", "weight": 45 },
   { "file": "tui-subagent-retry-row-fuzz.test.ts", "weight": 45 },
   { "file": "shell-action-repair.test.ts", "weight": 25 },
-  { "file": "subagent-authority-memory.test.ts", "weight": 5 }
+  { "file": "subagent-authority-memory.test.ts", "weight": 5 },
+  { "file": "read-file-zero-size-and-cap-fuzz.test.ts", "weight": 30 }
 ]

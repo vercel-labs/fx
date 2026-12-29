@@ -1957,6 +1957,12 @@
       "iterations": 200000
     },
     {
+      "name": "read_file_streaming_bounded",
+      "module": "fx",
+      "test": "read_file_streaming_bounded matches exact prefix and covers_full flag on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
       "name": "question_wait_sync",
       "module": "fx",
       "test": "question_wait_sync handles fuzzed wait statuses, names, and countdown ticks without crashing or leaking",
