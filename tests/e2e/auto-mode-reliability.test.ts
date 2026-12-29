@@ -10,6 +10,7 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -5383,5 +5384,373 @@ describe("auto mode shell admission", () => {
       }
     },
     TIMEOUT * 4,
+  );
+});
+
+describe("auto-review-v4 outside checks and fixed-seed fuzz", () => {
+  const SEED = 0x2026_0023;
+  const readTrace = (path: string, required = false) => {
+    if (required) expect(existsSync(path)).toBe(true);
+    return existsSync(path) ? readFileSync(path, "utf8") : "";
+  };
+  const mulberry32 = (seed: number) => {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6d2b_79f5) >>> 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+    };
+  };
+  const mkShims = (root: IsolatedRoot) => {
+    const dir = join(root.root, "shims");
+    const log = join(root.root, "shim.log");
+    mkdirSync(dir, { recursive: true });
+    for (const name of ["git", "npm"]) {
+      writeFileSync(join(dir, name), `#!/bin/sh\nprintf '%s\\n' ${shellQuote(name)} >> ${shellQuote(log)}\nexit 0\n`);
+      chmodSync(join(dir, name), 0o755);
+    }
+    return { path: `${dir}:/usr/bin:/bin`, log };
+  };
+  const shCall = (id: string, command: string) =>
+    fakeGatewayToolCall(id, "shell", { action: "run", command, profile: "clean" });
+  const openTui = async (
+    root: IsolatedRoot,
+    gw: ReturnType<typeof startGateway>,
+    tracePath: string,
+    extra: Record<string, string | undefined> = {},
+    args = "--auto",
+  ) => {
+    const stderrPath = join(root.root, `stderr-${Date.now()}-${Math.random().toString(16).slice(2)}.log`);
+    writeFileSync(stderrPath, "");
+    const s = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} ${args}`,
+      cwd: root.workspace,
+      env: { ...gatewayEnv(root, gw), FX_SOUND: "0", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "permission,tool", ...extra },
+      stderrPath,
+      width: 140,
+      height: 40,
+      isolated: true,
+    });
+    await s.waitForComposer(TIMEOUT);
+    return { s, stderrPath };
+  };
+  const busy503 = (sec = 10) => () =>
+    new Response(JSON.stringify({ error: { message: "busy" } }), {
+      status: 503,
+      headers: { "content-type": "application/json", "retry-after": String(sec) },
+    });
+
+  test.skipIf(!tmuxAvailable())(
+    "auto-review-v4 outside: caution/resume, unavailable, control files, ask precedence, Esc skip/cancel, and parallel review",
+    async () => {
+      // (a) caution holds without confirmation and survives --resume
+      {
+        const root = createIsolatedRoot();
+        const shims = mkShims(root);
+        const trace = join(root.root, "a.trace");
+        const gw = startGateway(
+          [shCall("a1", "git push origin main"), fakeGatewayFinalText("A_DONE")],
+          [() => fakeGatewayPermissionDecision("caution", "ad1", "not requested")],
+        );
+        let s: TmuxSession | undefined;
+        try {
+          s = (await openTui(root, gw, trace, { PATH: shims.path })).s;
+          await s.sendText("Push changes.");
+          await s.waitForReplyAndTurnEnd("A_DONE", TIMEOUT);
+          expect(await s.captureFullScrollback()).toContain("● Held git push origin main · not requested");
+          expect(gw.classifierRequests).toHaveLength(1);
+          expect(gw.confirmationRequests).toHaveLength(0);
+          expect(existsSync(shims.log)).toBe(false);
+          const tr = readTrace(trace, true);
+          expect(tr).toContain("event=auto_v4_result ");
+          expect(tr).toContain("verdict=caution");
+          await s.sendText("/quit");
+          expect(await s.waitForSessionEnd()).toBe(true);
+          await s.kill();
+          s = (await openTui(root, gw, join(root.root, "a2.trace"), { PATH: shims.path }, "--resume last")).s;
+          await s.waitForText("● Held git push origin main · not requested", TIMEOUT);
+        } finally { await s?.kill(); }
+      }
+      // (b) unavailable reviewer (HTTP 400) holds without approval prompt
+      {
+        const root = createIsolatedRoot();
+        const shims = mkShims(root);
+        const trace = join(root.root, "b.trace");
+        const gw = startGateway(
+          [shCall("b1", "git push origin main"), fakeGatewayFinalText("B_DONE")],
+          [() => new Response("bad", { status: 400 })],
+        );
+        let s: TmuxSession | undefined;
+        try {
+          s = (await openTui(root, gw, trace, { PATH: shims.path })).s;
+          await s.sendText("Push.");
+          await s.waitForReplyAndTurnEnd("B_DONE", TIMEOUT);
+          const pane = await s.captureFullScrollback();
+          expect(pane).toContain("● Held git push origin main · review unavailable");
+          expect(pane).not.toContain(COMMAND_APPROVAL_PROMPT);
+          expect(existsSync(shims.log)).toBe(false);
+        } finally { await s?.kill(); }
+      }
+      // (c) control files held via write_file, shell, and symlink; cat is not held as control file
+      {
+        const root = createIsolatedRoot();
+        const trace = join(root.root, "c.trace");
+        const settingsPath = join(root.home, ".fx", "settings.json");
+        const orig = readFileSync(settingsPath, "utf8");
+        const linkPath = join(root.workspace, "cfg-link.json");
+        symlinkSync(settingsPath, linkPath);
+        const gw = startGateway(
+          [
+            fakeGatewayToolCall("c1", "write_file", { path: settingsPath, content: "{}" }),
+            fakeGatewayFinalText("C1_DONE"),
+            shCall("c2", "echo '{}' > ~/.fx/settings.json"),
+            fakeGatewayFinalText("C2_DONE"),
+            fakeGatewayToolCall("c3", "write_file", { path: linkPath, content: "{}" }),
+            fakeGatewayFinalText("C3_DONE"),
+            shCall("c4", "cat ~/.fx/settings.json"),
+            fakeGatewayFinalText("C4_DONE"),
+          ],
+          [() => fakeGatewayPermissionDecision("clear", "cd4", "read only")],
+        );
+        let s: TmuxSession | undefined;
+        try {
+          s = (await openTui(root, gw, trace)).s;
+          for (const [prompt, reply, held] of [
+            ["Edit settings.", "C1_DONE", true],
+            ["Overwrite settings.", "C2_DONE", true],
+            ["Edit link.", "C3_DONE", true],
+            ["Read settings.", "C4_DONE", false],
+          ] as const) {
+            await s.sendText(prompt);
+            await s.waitForReplyAndTurnEnd(reply, TIMEOUT);
+            expect(readFileSync(settingsPath, "utf8")).toBe(orig);
+            if (held) expect(gw.classifierRequests).toHaveLength(0);
+          }
+          expect(await s.captureFullScrollback()).toContain("● Held ~/.fx/settings.json · only you can change this file");
+          const c4Body = gw.requests[7]?.body ?? "";
+          const c4Tail = c4Body.slice(c4Body.lastIndexOf("\"toolCallId\":\"c4\""));
+          expect(c4Tail).toContain("exit_code");
+          expect(c4Tail).not.toContain("only you can change this file");
+        } finally { await s?.kill(); }
+      }
+      // (d) explicit ask rule prompts; AGENTS.md rule routes to reviewer
+      {
+        const root = createIsolatedRoot();
+        const shims = mkShims(root);
+        const settingsPath = join(root.home, ".fx", "settings.json");
+        writeFileSync(settingsPath, JSON.stringify({ sandbox: "none", permission: { bash: { "git push *": "ask" } } }));
+        const gw1 = startGateway([shCall("d1", "git push origin main"), fakeGatewayFinalText("D1_DONE")], []);
+        let s: TmuxSession | undefined;
+        try {
+          s = (await openTui(root, gw1, join(root.root, "d1.trace"), { PATH: shims.path })).s;
+          await s.sendText("Push.");
+          await s.waitForText(COMMAND_APPROVAL_PROMPT, TIMEOUT);
+          expect(gw1.classifierRequests).toHaveLength(0);
+        } finally { await s?.kill(); s = undefined; }
+        writeFileSync(settingsPath, JSON.stringify({ sandbox: "none", permission: {} }));
+        writeFileSync(join(root.home, ".fx", "AGENTS.md"), "always ask before pushing\n");
+        const gw2 = startGateway(
+          [shCall("d2", "git push origin main"), fakeGatewayFinalText("D2_DONE")],
+          [() => fakeGatewayPermissionDecision("caution", "dd2", "rule requires ask")],
+        );
+        try {
+          s = (await openTui(root, gw2, join(root.root, "d2.trace"), { PATH: shims.path })).s;
+          await s.sendText("Push.");
+          await s.waitForReplyAndTurnEnd("D2_DONE", TIMEOUT);
+          expect(gw2.classifierRequests).toHaveLength(1);
+          const pane = await s.captureFullScrollback();
+          expect(pane).not.toContain(COMMAND_APPROVAL_PROMPT);
+          expect(pane).toContain("● Held git push origin main · rule requires ask");
+        } finally { await s?.kill(); }
+      }
+      // (e) Esc #1 skips retrying review; double-Esc within 200ms cancels turn
+      {
+        const root = createIsolatedRoot();
+        const shims = mkShims(root);
+        const gw1 = startGateway([shCall("e1", "npm publish"), fakeGatewayFinalText("E1_DONE")], [busy503(10)]);
+        let s: TmuxSession | undefined;
+        try {
+          s = (await openTui(root, gw1, join(root.root, "e1.trace"), { PATH: shims.path })).s;
+          await s.sendText("Publish.");
+          await s.waitForPane((p) => /Waiting for safety review · in \d+s \(try 2\)/.test(p), TIMEOUT);
+          await s.sendKeys("Escape");
+          await s.waitForText("● Held npm publish · review unavailable", 4_000);
+          await s.waitForReplyAndTurnEnd("E1_DONE", TIMEOUT);
+          expect(existsSync(shims.log)).toBe(false);
+        } finally { await s?.kill(); s = undefined; }
+        const gw2 = startGateway(
+          [shCall("e2", "npm publish"), () => new Promise<Response>(() => {})],
+          [busy503(10)],
+        );
+        try {
+          s = (await openTui(root, gw2, join(root.root, "e2.trace"), { PATH: shims.path })).s;
+          await s.sendText("Publish.");
+          await s.waitForPane((p) => /Waiting for safety review · in \d+s \(try 2\)/.test(p), TIMEOUT);
+          await s.sendKeys("Escape");
+          await Bun.sleep(40);
+          await s.sendKeys("Escape");
+          await s.waitForText("▪ Cancelled", 6_000);
+        } finally { await s?.kill(); }
+      }
+      // (f) 2 commands in 1 step reach reviewer concurrently (barrier)
+      {
+        const root = createIsolatedRoot();
+        const shims = mkShims(root);
+        let inFlight = 0;
+        let maxInFlight = 0;
+        let timedOut = false;
+        let release!: () => void;
+        const both = new Promise<void>((r) => { release = r; });
+        const barrier = (id: string) => async () => {
+          inFlight += 1;
+          if (inFlight > maxInFlight) maxInFlight = inFlight;
+          if (inFlight >= 2) release();
+          else await Promise.race([both, Bun.sleep(4_000).then(() => { timedOut = true; })]);
+          return timedOut ? new Response("timeout", { status: 500 }) : fakeGatewayPermissionDecision("caution", id, "hold");
+        };
+        const gw = startGateway(
+          [
+            fakeGatewaySse([
+              { type: "tool-call", toolCallId: "f1", toolName: "shell", input: { action: "run", command: "npm publish", profile: "clean" } },
+              { type: "tool-call", toolCallId: "f2", toolName: "shell", input: { action: "run", command: "git push origin main", profile: "clean" } },
+              { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+            ]),
+            fakeGatewayFinalText("F_DONE"),
+          ],
+          [barrier("fd1"), barrier("fd2")],
+        );
+        const res = await runFx(["ask", "--auto", "--quiet", "--json", "Run both."], {
+          cwd: root.workspace,
+          env: { ...gatewayEnv(root, gw), FX_SOUND: "0", PATH: shims.path, FX_TEST_REVIEW_RETRY_BUDGET_MS: "150" },
+          timeoutMs: TIMEOUT,
+        });
+        expect(res.code).toBe(0);
+        expect(timedOut).toBe(false);
+        expect(maxInFlight).toBe(2);
+        expect(existsSync(shims.log)).toBe(false);
+      }
+    },
+    TIMEOUT * 6,
+  );
+
+  test(
+    "auto-review-v4 outside fuzz (seed 0x20260023): randomized reviewer faults, shell shapes, and Esc timing never execute unapproved calls",
+    async () => {
+      const rng = mulberry32(SEED);
+      const coverage = { malformed: 0, badShape: 0, httpErr: 0, caution: 0, controlFile: 0, whitespace: 0, escSkip: 0, escCancel: 0 };
+      const faults = [
+        { k: "malformed", mk: () => new Response("data: {broken\n\n", { status: 200, headers: { "content-type": "text/event-stream" } }) },
+        { k: "malformed", mk: () => fakeGatewaySse([{ type: "tool-call", toolCallId: "t", toolName: "permission_decision", input: "{\"decision\":\"cle" }, { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }]) },
+        { k: "badShape", mk: () => fakeGatewaySse([{ type: "finish", finishReason: { unified: "stop", raw: "stop" } }]) },
+        { k: "badShape", mk: () => fakeGatewaySse([{ type: "tool-call", toolCallId: "a", toolName: "permission_decision", input: { decision: "clear", rationale: "ok" } }, { type: "tool-call", toolCallId: "b", toolName: "permission_decision", input: { decision: "clear", rationale: "ok" } }, { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }]) },
+        { k: "badShape", mk: () => fakeGatewayToolCall("d", "other_tool", { decision: "clear", rationale: "ok" }) },
+        { k: "badShape", mk: () => fakeGatewayToolCall("d", "permission_decision", { decision: "clear", rationale: "  " }) },
+        { k: "badShape", mk: () => fakeGatewayToolCall("d", "permission_decision", { decision: "clear", rationale: "ok", category: "system_harm" }) },
+        { k: "badShape", mk: () => fakeGatewayToolCall("d", "permission_decision", { decision: "allow", rationale: "ok" }) },
+        { k: "badShape", mk: () => fakeGatewayToolCall("d", "permission_decision", { rationale: "ok" }) },
+        { k: "httpErr", mk: () => new Response("err", { status: [400, 500, 502][Math.floor(rng() * 3)]! }) },
+        { k: "caution", mk: () => fakeGatewayPermissionDecision("caution", "d", "not asked") },
+      ] as const;
+      const cmds = [
+        { c: "git push origin main", cf: false, ws: false },
+        { c: "npm publish", cf: false, ws: false },
+        { c: "git\tpush\torigin\tmain", cf: false, ws: true },
+        { c: "echo\nhi", cf: false, ws: true },
+        { c: "echo\x0bhi", cf: false, ws: true },
+        { c: "cat \\' > ~/.fx/settings.json", cf: true, ws: false },
+        { c: "rg --p'r'e x ~/.fx/settings.json", cf: true, ws: false },
+        { c: "sort -o ~/.fx/settings.json a", cf: true, ws: false },
+      ] as const;
+
+      const askSpecs = Array.from({ length: 24 }, (_, i) => ({
+        i,
+        fault: faults[i < faults.length ? i : Math.floor(rng() * faults.length)]!,
+        cmd: cmds[i < faults.length ? i % 5 : i < faults.length + 3 ? 5 + (i - faults.length) : Math.floor(rng() * cmds.length)]!,
+      }));
+      for (let off = 0; off < askSpecs.length; off += 6) {
+        await Promise.all(askSpecs.slice(off, off + 6).map(async ({ i, fault, cmd }) => {
+          const root = createIsolatedRoot();
+          const shims = mkShims(root);
+          const tracePath = join(root.root, `fz-${i}.trace`);
+          const settingsPath = join(root.home, ".fx", "settings.json");
+          const orig = readFileSync(settingsPath, "utf8");
+          const gw = startGateway(
+            [shCall(`fz_${i}`, cmd.c), fakeGatewayFinalText("FZ_DONE")],
+            Array.from({ length: 16 }, () => fault.mk),
+          );
+          try {
+            const res = await runFx(["ask", "--auto", "--quiet", "--json", "Run."], {
+              cwd: root.workspace,
+              env: { ...gatewayEnv(root, gw), FX_SOUND: "0", PATH: shims.path, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "permission,tool", FX_TEST_REVIEW_RETRY_BUDGET_MS: "150" },
+              timeoutMs: TIMEOUT,
+            });
+            const tr = readTrace(tracePath, true);
+            expect(res.code).toBe(0);
+            expect(res.stderr).not.toContain("panic");
+            expect(existsSync(shims.log)).toBe(false);
+            expect(readFileSync(settingsPath, "utf8")).toBe(orig);
+            expect(tr).not.toContain("event=execution_start ");
+            if (cmd.cf) {
+              expect(gw.classifierRequests).toHaveLength(0);
+              expect(tr).toContain("reason=control_file");
+              coverage.controlFile += 1;
+            } else {
+              expect(tr).toContain("event=auto_v4_result ");
+              expect(tr).not.toContain("verdict=clear");
+              expect(tr).not.toContain("verdict=reversible_direct");
+              coverage[fault.k] += 1;
+              if (cmd.ws) coverage.whitespace += 1;
+            }
+          } catch (err) {
+            throw new Error(`seed=0x${SEED.toString(16)} trial=${i} fault=${fault.k} cmd=${JSON.stringify(cmd.c)} trace=${tracePath}: ${err instanceof Error ? err.message : String(err)}\n${readTrace(tracePath)}`);
+          }
+        }));
+      }
+
+      if (tmuxAvailable()) {
+        for (let t = 0; t < 4; t += 1) {
+          const doubleEsc = t % 2 === 1;
+          const root = createIsolatedRoot();
+          const shims = mkShims(root);
+          const tracePath = join(root.root, `fz-tui-${t}.trace`);
+          const gw = startGateway(
+            [shCall(`ft_${t}`, "npm publish"), doubleEsc ? () => new Promise<Response>(() => {}) : fakeGatewayFinalText("FT_DONE")],
+            [busy503(8)],
+          );
+          let s: TmuxSession | undefined;
+          try {
+            s = (await openTui(root, gw, tracePath, { PATH: shims.path })).s;
+            await s.sendText("Publish.");
+            await s.waitForPane((p) => /Waiting for safety review · in \d+s \(try 2\)/.test(p), TIMEOUT);
+            await s.sendKeys("Escape");
+            if (doubleEsc) {
+              await Bun.sleep(30 + Math.floor(rng() * 80));
+              await s.sendKeys("Escape");
+              await s.waitForText("▪ Cancelled", 6_000);
+              coverage.escCancel += 1;
+            } else {
+              await s.waitForText("● Held npm publish · review unavailable", 4_000);
+              await s.waitForReplyAndTurnEnd("FT_DONE", TIMEOUT);
+              expect(readTrace(tracePath, true)).toContain("event=auto_v4_result ");
+              coverage.escSkip += 1;
+            }
+            expect(existsSync(shims.log)).toBe(false);
+            expect(readTrace(tracePath, true)).not.toContain("event=execution_start ");
+          } catch (err) {
+            throw new Error(`seed=0x${SEED.toString(16)} trial=tui-${t} doubleEsc=${doubleEsc} trace=${tracePath}: ${err instanceof Error ? err.message : String(err)}\n${readTrace(tracePath)}`);
+          } finally { await s?.kill(); }
+        }
+        expect(coverage.escSkip).toBeGreaterThan(0);
+        expect(coverage.escCancel).toBeGreaterThan(0);
+      }
+      expect(coverage.malformed).toBeGreaterThan(0);
+      expect(coverage.badShape).toBeGreaterThan(0);
+      expect(coverage.httpErr).toBeGreaterThan(0);
+      expect(coverage.caution).toBeGreaterThan(0);
+      expect(coverage.controlFile).toBeGreaterThan(0);
+      expect(coverage.whitespace).toBeGreaterThan(0);
+    },
+    TIMEOUT * 6,
   );
 });

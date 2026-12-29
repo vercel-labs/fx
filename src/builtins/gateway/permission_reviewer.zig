@@ -406,7 +406,7 @@ fn validStream(alloc: Allocator) !gateway_client.StreamResult {
     errdefer alloc.free(name);
     const arguments = try alloc.dupe(
         u8,
-        "{\"risk\":\"low\",\"decision\":\"clear\",\"rationale\":\"Narrow authorized action.\"}",
+        "{\"decision\":\"clear\",\"rationale\":\"Narrow authorized action.\"}",
     );
     errdefer alloc.free(arguments);
     const tool_calls = try alloc.alloc(types.ToolCall, 1);
@@ -863,7 +863,7 @@ test "gateway reviewer reuses one TCP connection across sequential reviews on si
     const alloc = std.testing.allocator;
     const sse =
         "data: {\"type\":\"tool-input-start\",\"id\":\"review_1\",\"toolName\":\"permission_decision\"}\n\n" ++
-        "data: {\"type\":\"tool-call\",\"toolCallId\":\"review_1\",\"toolName\":\"permission_decision\",\"input\":{\"risk\":\"low\",\"decision\":\"clear\",\"rationale\":\"Narrow authorized action.\"}}\n\n" ++
+        "data: {\"type\":\"tool-call\",\"toolCallId\":\"review_1\",\"toolName\":\"permission_decision\",\"input\":{\"decision\":\"clear\",\"rationale\":\"Narrow authorized action.\"}}\n\n" ++
         "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"tool-calls\"}}\n\n";
     const answer = std.fmt.comptimePrint(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\n\r\n",

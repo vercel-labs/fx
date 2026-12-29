@@ -1245,6 +1245,8 @@ pub const WorkerRuntime = struct {
     worker_stop_requested: bool = false,
     finalization_failure: ?FinalizationFailure = null,
     worker_cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    review_cancel_requested: std.atomic.Value(bool) = .init(false),
+    review_retry_active: bool = false,
     /// Set with `worker_cancel_requested` only by a cancel that stops the
     /// turn: the user's, an approval turn's, a running compaction's, or a
     /// failed finalization. A steer or a subagent's report that interrupts
@@ -1787,6 +1789,7 @@ pub const WorkerRuntime = struct {
         self.clearHandoffLocked();
         if (stops_captures) self.turn_cancel_requested.store(true, .seq_cst);
         self.worker_cancel_requested.store(true, .seq_cst);
+        self.review_cancel_requested.store(true, .seq_cst);
         self.turn_wait.end();
         self.stopCompactionActivityLocked();
         self.worker_cond.broadcast(io_mod.getIo());
@@ -1827,6 +1830,7 @@ pub const WorkerRuntime = struct {
         self.clearHandoffLocked();
         self.turn_cancel_requested.store(true, .seq_cst);
         self.worker_cancel_requested.store(true, .seq_cst);
+        self.review_cancel_requested.store(true, .seq_cst);
         self.turn_wait.end();
         self.stopCompactionActivityLocked();
         self.worker_cond.broadcast(io_mod.getIo());
@@ -1840,6 +1844,7 @@ pub const WorkerRuntime = struct {
         self.clearHandoffLocked();
         self.turn_cancel_requested.store(true, .seq_cst);
         self.worker_cancel_requested.store(true, .seq_cst);
+        self.review_cancel_requested.store(true, .seq_cst);
         self.turn_wait.end();
         self.stopCompactionActivityLocked();
         _ = self.resolvePendingPermissionLocked(
@@ -1979,6 +1984,7 @@ pub const WorkerRuntime = struct {
         const kept = if (stop) |value| value.keep == .kept_in_log else false;
         self.turn_cancel_requested.store(stopped, .seq_cst);
         self.worker_cancel_requested.store(stopped, .seq_cst);
+        self.review_cancel_requested.store(stopped, .seq_cst);
         if (kept) self.turn_marks.request(turn_id);
         if (stopped) debug_trace.logf("worker", "prompt turn begins stopped turn_id={d} kept={}", .{ turn_id, kept });
     }
@@ -2094,6 +2100,14 @@ pub const WorkerRuntime = struct {
 
     pub fn setRecoverySignInWaiting(self: *WorkerRuntime, waiting: bool) void {
         self.recovery_sign_in_waiting.store(waiting, .seq_cst);
+    }
+    pub fn setSafetyReviewRetry(self: *WorkerRuntime, active: ?bool) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (active) |a| {
+            self.review_retry_active = a;
+            if (!a) self.review_cancel_requested.store(self.worker_cancel_requested.load(.seq_cst), .seq_cst);
+        } else if (self.review_retry_active) self.review_cancel_requested.store(true, .seq_cst);
     }
 
     pub fn recoverySignInWaiting(self: *const WorkerRuntime) bool {
@@ -2254,6 +2268,7 @@ pub const WorkerRuntime = struct {
         self.steering_cancel_turn_id = null;
         self.turn_cancel_requested.store(true, .seq_cst);
         self.worker_cancel_requested.store(true, .seq_cst);
+        self.review_cancel_requested.store(true, .seq_cst);
         self.turn_wait.end();
         self.stopCompactionActivityLocked();
         self.worker_cond.broadcast(io_mod.getIo());
@@ -2913,6 +2928,7 @@ pub const WorkerRuntime = struct {
         if (self.active_context_compaction) {
             self.turn_cancel_requested.store(true, .seq_cst);
             self.worker_cancel_requested.store(true, .seq_cst);
+            self.review_cancel_requested.store(true, .seq_cst);
             self.turn_wait.end();
             self.stopCompactionActivityLocked();
             self.worker_cond.broadcast(io_mod.getIo());
@@ -3055,12 +3071,14 @@ pub const WorkerRuntime = struct {
             self.turn_wait.end();
         }
         self.worker_cancel_requested.store(true, .seq_cst);
+        self.review_cancel_requested.store(true, .seq_cst);
     }
 
     /// The turn took what steering stopped it for, so it goes on.
     fn spendSteeringCancelLocked(self: *WorkerRuntime) void {
         self.steering_cancel_turn_id = null;
         self.worker_cancel_requested.store(false, .seq_cst);
+        self.review_cancel_requested.store(false, .seq_cst);
     }
 
     fn withdrawUnadmittedInput(accepted_hooks: ?AcceptedInputHooks, maybe_id: ?u64) void {
@@ -6265,6 +6283,26 @@ test "recoverySignInWaiting tracks a sign-in wait and clears on any recovery ans
     runtime.setRecoverySignInWaiting(true);
     runtime.markBeganWork();
     try std.testing.expect(!runtime.recoverySignInWaiting());
+}
+
+test "setSafetyReviewRetry signals review cancel only while retrying and preserves worker cancel" {
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(std.testing.allocator);
+    runtime.setSafetyReviewRetry(null);
+    try std.testing.expect(!runtime.review_cancel_requested.load(.seq_cst));
+    runtime.setSafetyReviewRetry(true);
+    runtime.setSafetyReviewRetry(null);
+    try std.testing.expect(runtime.review_cancel_requested.load(.seq_cst));
+    try std.testing.expect(!runtime.worker_cancel_requested.load(.seq_cst));
+    runtime.setSafetyReviewRetry(false);
+    try std.testing.expect(!runtime.review_cancel_requested.load(.seq_cst));
+    runtime.setSafetyReviewRetry(true);
+    runtime.worker_cancel_requested.store(true, .seq_cst);
+    runtime.review_cancel_requested.store(true, .seq_cst);
+    runtime.setSafetyReviewRetry(false);
+    try std.testing.expect(runtime.review_cancel_requested.load(.seq_cst));
+    runtime.setSafetyReviewRetry(null);
+    try std.testing.expect(runtime.review_cancel_requested.load(.seq_cst));
 }
 
 test "a copied tool start keeps whether its arguments read" {

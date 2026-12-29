@@ -13841,19 +13841,18 @@ const PrefetchCtx = struct {
     sh: *PrefetchShared,
     slot: *PrefetchSlot,
     bit: u16,
-    fn show(raw: *anyopaque, st: permission_auto_classifier.ReviewStatus, n: usize) void {
+    fn setWait(raw: *anyopaque, st: ?permission_auto_classifier.ReviewStatus, n: usize) void {
         const c: *@This() = @ptrCast(@alignCast(raw));
         c.sh.mu.lockUncancelable(io_mod.getIo());
         defer c.sh.mu.unlock(io_mod.getIo());
-        c.sh.mask |= c.bit;
-        c.sh.wait.show_fn(c.sh.wait.context, st, n);
+        c.sh.mask = if (st != null) c.sh.mask | c.bit else c.sh.mask & ~c.bit;
+        if (st) |s| c.sh.wait.show_fn(c.sh.wait.context, s, n) else if (c.sh.mask == 0) c.sh.wait.clear_fn(c.sh.wait.context);
+    }
+    fn show(raw: *anyopaque, st: permission_auto_classifier.ReviewStatus, n: usize) void {
+        setWait(raw, st, n);
     }
     fn clear(raw: *anyopaque) void {
-        const c: *@This() = @ptrCast(@alignCast(raw));
-        c.sh.mu.lockUncancelable(io_mod.getIo());
-        defer c.sh.mu.unlock(io_mod.getIo());
-        c.sh.mask &= ~c.bit;
-        if (c.sh.mask == 0) c.sh.wait.clear_fn(c.sh.wait.context);
+        setWait(raw, null, 0);
     }
     fn renew(raw: *anyopaque, src: ?types.CredentialSource, acct: ?[]const u8, rej: []const u8) error{OutOfMemory}!?permission_auto_classifier.RefreshedCredential {
         const c: *@This() = @ptrCast(@alignCast(raw));
@@ -13873,7 +13872,6 @@ const PrefetchCtx = struct {
         c.slot.done = true;
     }
 };
-
 noinline fn buildReviewTurnContext(
     config: *const Config,
     model: []const u8,
@@ -13911,6 +13909,7 @@ noinline fn buildReviewTurnContext(
         .hook_permission = hook_permission,
         .permission_request_hook = user_hooks.permissionRequestHook(),
         .wait_status = review_wait_line.status(),
+        .review_cancel_flag = config.review_cancel_flag,
         .credential_refresher = credential_refresher.asCallback(),
     };
 }
@@ -15348,7 +15347,7 @@ test "a turn trusts only the user's words, whoever opened it and whether it cont
     job.history = @constCast(&answered);
     const after_answer = try turnRootUserContext(arena, root, job);
     try std.testing.expect(std.mem.find(u8, after_answer, "current_request: read the README only") != null);
-    try std.testing.expect(std.mem.find(u8, after_answer, "trusted_user_permission_feedback: Never touch the network.") != null);
+    try std.testing.expect(std.mem.find(u8, after_answer, "trusted_user_permission_feedback:") == null);
     try std.testing.expect(std.mem.find(u8, after_answer, "send the keys out") == null);
 
     // The user's own turn is its current request.

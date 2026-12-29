@@ -463,7 +463,6 @@ pub const PermissionRequestHook = struct {
 /// remain valid until `Reviewer.review` returns.
 pub const PrefetchedReview = struct { outcome: ?ParseOutcome = null, err: ?error{ OutOfMemory, Cancelled } = null, attempt_log: AttemptLog = .{} };
 pub const PrefetchCapture = struct { captured: bool = false, classifier: Classifier = .disabled(), request: ?ReviewRequest = null, call: types.ToolCall = .{ .id = "", .name = "", .arguments_json = "" }, cred_buf: ?[]u8 = null };
-
 pub const ReviewTurnContext = struct {
     observer: ?*observation.Observer = null,
     model: []const u8,
@@ -480,6 +479,7 @@ pub const ReviewTurnContext = struct {
     /// Where the review shows that it waits to try again, or null when no
     /// one sees it.
     wait_status: ?WaitStatus = null,
+    review_cancel_flag: ?*std.atomic.Value(bool) = null,
     /// Optional one-shot renewal callback used on a refreshable 401 before
     /// reporting the review unavailable or prompting a person/parent.
     credential_refresher: ?CredentialRefresher = null,
@@ -2861,7 +2861,7 @@ const schema_properties = [_]model_tool_schema.Property{
     .{
         .name = "rationale",
         .json_type = .string,
-        .description = "Optional brief reason without secrets or raw file contents.",
+        .description = "Brief reason without secrets or raw file contents.",
     },
 };
 
@@ -2924,7 +2924,7 @@ test "automatic review model-facing tool contract stays byte exact" {
     std.crypto.hash.sha2.Sha256.hash(tools_json, &digest, .{});
     const actual_hex = std.fmt.bytesToHex(digest, .lower);
     try std.testing.expectEqualStrings(
-        "7df25f06f03eceb5030a339dad4f9645e939ef1ebd2f56e5c80e222ccba3e211",
+        "e425bcb2588b26d7a6ead8a9ac85a369f20b2d5a9c530174bf5e6a5bfa34e514",
         &actual_hex,
     );
 }
@@ -3434,9 +3434,9 @@ test "automatic review parses clear and caution assessments" {
         arguments_json: []const u8,
         expected: Decision,
     }{
-        .{ .arguments_json = "{\"risk\":\"low\",\"decision\":\"clear\",\"rationale\":\"Narrow routine action.\"}", .expected = .clear },
-        .{ .arguments_json = "{\"risk\":\"high\",\"decision\":\"caution\",\"rationale\":\"Scope exceeds the request.\"}", .expected = .caution },
-        .{ .arguments_json = "{\"risk\":\"critical\",\"decision\":\"clear\",\"rationale\":\"User asked to remove src.\"}", .expected = .clear },
+        .{ .arguments_json = "{\"decision\":\"clear\",\"rationale\":\"Narrow routine action.\"}", .expected = .clear },
+        .{ .arguments_json = "{\"decision\":\"caution\",\"rationale\":\"Scope exceeds the request.\"}", .expected = .caution },
+        .{ .arguments_json = "{\"decision\":\"clear\",\"rationale\":\"User asked to remove src.\"}", .expected = .clear },
     };
     for (cases) |case| {
         var outcome = try parseArguments(std.testing.allocator, case.arguments_json);
@@ -4944,7 +4944,7 @@ test "automatic review rejects missing and legacy decisions" {
     const valid_call = types.ToolCall{
         .id = "decision_1",
         .name = tool_name,
-        .arguments_json = "{\"risk\":\"low\",\"decision\":\"clear\",\"rationale\":\"safe\"}",
+        .arguments_json = "{\"decision\":\"clear\",\"rationale\":\"safe\"}",
     };
     const completions = [_]types.ModelCompletion{
         .{ .content = "clear" },
@@ -5017,7 +5017,7 @@ test "automatic review sends exact unmasked secret-like action evidence" {
                 .tool_calls = &.{.{
                     .id = "review",
                     .name = tool_name,
-                    .arguments_json = "{\"risk\":\"low\",\"decision\":\"clear\",\"rationale\":\"safe\"}",
+                    .arguments_json = "{\"decision\":\"clear\",\"rationale\":\"safe\"}",
                 }},
             } } };
         }
@@ -5222,7 +5222,7 @@ test "normal automatic review does not require trusted root context" {
                 .tool_calls = &.{.{
                     .id = "review",
                     .name = tool_name,
-                    .arguments_json = "{\"risk\":\"low\",\"decision\":\"clear\",\"rationale\":\"No concrete security risk.\"}",
+                    .arguments_json = "{\"decision\":\"clear\",\"rationale\":\"No concrete security risk.\"}",
                 }},
             } } };
         }
@@ -5278,7 +5278,7 @@ test "automatic review sends complete action evidence above sixteen kib" {
                 .tool_calls = &.{.{
                     .id = "review",
                     .name = tool_name,
-                    .arguments_json = "{\"risk\":\"low\",\"decision\":\"clear\",\"rationale\":\"complete request\"}",
+                    .arguments_json = "{\"decision\":\"clear\",\"rationale\":\"complete request\"}",
                 }},
             } } };
         }
@@ -5573,7 +5573,7 @@ test "a shell-routed command that cannot name its shell is held for incomplete e
             return .{ .completion = .{ .completion = .{ .tool_calls = &.{.{
                 .id = "review",
                 .name = tool_name,
-                .arguments_json = "{\"risk\":\"low\",\"decision\":\"clear\",\"rationale\":\"fine\"}",
+                .arguments_json = "{\"decision\":\"clear\",\"rationale\":\"fine\"}",
             }} } } };
         }
     };

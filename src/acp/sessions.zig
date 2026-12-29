@@ -1011,7 +1011,7 @@ fn handleRestoreSession(
             });
             return handleLoadFailure(state, alloc, msg, session_id, err);
         };
-        v2_resumed = sink.durableState(alloc, workspace_root) catch |err|
+        v2_resumed = sink.durableState(alloc, workspace_root, !paged) catch |err|
             return handleLoadFailure(state, alloc, msg, session_id, err);
     }
     const durable: *const session_codec.DurableSessionState = &v2_resumed.?.state;

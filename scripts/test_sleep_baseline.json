@@ -32,7 +32,6 @@
   "src/core/mcp_host/owner_client.zig": 3,
   "src/core/mcp_host/runtime.zig": 12,
   "src/core/mcp_host/shared_servers.zig": 3,
-  "src/core/permissions/auto_classifier.zig": 1,
   "src/core/permissions/direct_command.zig": 1,
   "src/core/rex_rule/rex_cli.zig": 1,
   "src/core/runner/vercel/stream.zig": 2,

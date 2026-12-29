@@ -2449,6 +2449,7 @@ pub fn Runtime(comptime App: type) type {
                 .custom_tool_guidance = tool_projection.custom_guidance,
                 .agent_step_limit = app.agent_step_limit,
                 .cancel_flag = &agent.worker.worker_cancel_requested,
+                .review_cancel_flag = &agent.worker.review_cancel_requested,
                 .recovery_continue_flag = &agent.worker.recovery_continue_requested,
                 .recovery_retry_budget_ms = null,
                 .recovery_sign_in_closed_flag = &agent.worker.recovery_sign_in_closed,
