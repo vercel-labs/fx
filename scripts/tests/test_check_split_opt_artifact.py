@@ -332,28 +332,26 @@ class CheckedInBaselineTests(unittest.TestCase):
         self.assertIn("aarch64-macos", data)
         self.assertIn("aarch64-linux", data)
         self.assertIn("x86_64-linux", data)
-        entry = data["aarch64-macos"]
-        self.assertEqual(8_398_432, entry["max_binary_bytes"])
-        self.assertEqual(8.43, entry["max_hot_pct"])
-        self.assertEqual(["approval_review."], entry["allowed_zero_hot_rules"])
-        self.assertIs(True, entry["require_compress_cold_rodata"])
-        self.assertEqual(150, entry["max_rodata_excluded_explicit"])
-        self.assertEqual(22, entry["min_simple_panic"])
-        self.assertEqual(8_192, entry["max_writable_data_bytes"])
-        self.assertEqual(4_096, entry["zero_blob_min_bytes"])
-        self.assertEqual(0.85, entry["zero_blob_min_ratio"])
-        self.assertEqual(32_768, entry["large_function_threshold_bytes"])
-        self.assertEqual(65_536, entry["large_stack_frame_threshold_bytes"])
-        self.assertEqual(
-            {
-                "core.agent.runtime.orchestrator.processQueuedPromptLoop": 141_524,
-                "main.App.loopCollectFacts": 45_180,
-            },
-            entry["large_functions"],
-        )
-        self.assertEqual({"pgso.overlaid_constants": 18_288}, entry["allowed_zero_blobs"])
-        for name in entry["large_stack_frames"]:
-            self.assertNotIn("__func_", name)
+        # Validate structural invariants across all baselined targets without
+        # pinning exact measured byte values, so standalone baseline-sync PRs
+        # only touch scripts/split_opt_artifact_baseline.json.
+        for target in ("aarch64-macos", "aarch64-linux", "x86_64-linux"):
+            entry = data[target]
+            self.assertGreater(entry["max_binary_bytes"], 0)
+            self.assertLessEqual(entry["max_hot_pct"], 10.0)
+            self.assertEqual(["approval_review."], entry["allowed_zero_hot_rules"])
+            self.assertIs(True, entry["require_compress_cold_rodata"])
+            self.assertGreater(entry["max_rodata_excluded_explicit"], 0)
+            self.assertGreaterEqual(entry["min_simple_panic"], 20)
+            self.assertGreater(entry["max_writable_data_bytes"], 0)
+            self.assertEqual(4_096, entry["zero_blob_min_bytes"])
+            self.assertEqual(0.85, entry["zero_blob_min_ratio"])
+            self.assertEqual(32_768, entry["large_function_threshold_bytes"])
+            self.assertEqual(65_536, entry["large_stack_frame_threshold_bytes"])
+            for name in entry["large_functions"]:
+                self.assertNotIn("__func_", name)
+            for name in entry["large_stack_frames"]:
+                self.assertNotIn("__func_", name)
         self.assertEqual([], csa.compare_baselines(data, data))
 
 
@@ -1397,6 +1395,99 @@ class StartupInflateTests(unittest.TestCase):
                 )
             self.assertEqual(1, len(violations))
             self.assertIn("pgso.ensure_cold_rodata.0=2", violations[0].message)
+
+
+class LlvmBinResolutionTests(unittest.TestCase):
+    def test_llvm_bin_preferred_over_homebrew_and_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pinned = root / "pinned"
+            brew = root / "brew"
+            path_dir = root / "path"
+            empty = root / "empty"
+            for directory in (pinned, brew, path_dir, empty):
+                directory.mkdir()
+
+            tools = ("llvm-nm", "llvm-objdump", "llvm-readelf")
+            for directory in (pinned, brew, path_dir):
+                for name in tools:
+                    _write_fake_tool(directory, name, "exit 0")
+
+            with (
+                mock.patch.object(cfs, "HOMEBREW_LLVM_NM", brew / "llvm-nm"),
+                mock.patch.dict(os.environ, {"PATH": str(path_dir)}, clear=False),
+            ):
+                self.assertEqual(str(pinned / "llvm-nm"), csa.find_nm_tool(llvm_bin=pinned))
+                self.assertEqual(str(pinned / "llvm-objdump"), csa.find_objdump_tool(llvm_bin=pinned))
+                self.assertEqual(str(pinned / "llvm-readelf"), csa.find_readelf_tool(llvm_bin=pinned))
+
+                # Falls back cleanly to Homebrew when llvm_bin is None or lacks the tool.
+                self.assertEqual(str(brew / "llvm-nm"), csa.find_nm_tool())
+                self.assertEqual(str(brew / "llvm-objdump"), csa.find_objdump_tool())
+                self.assertEqual(str(brew / "llvm-readelf"), csa.find_readelf_tool())
+                self.assertEqual(str(brew / "llvm-nm"), csa.find_nm_tool(llvm_bin=empty))
+                self.assertEqual(str(brew / "llvm-objdump"), csa.find_objdump_tool(llvm_bin=empty))
+                self.assertEqual(str(brew / "llvm-readelf"), csa.find_readelf_tool(llvm_bin=empty))
+
+                # Non-executable file in llvm_bin is ignored in favor of Homebrew/PATH.
+                nonexec = root / "nonexec"
+                nonexec.mkdir()
+                for name in tools:
+                    (nonexec / name).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                self.assertEqual(str(brew / "llvm-nm"), csa.find_nm_tool(llvm_bin=nonexec))
+                self.assertEqual(str(brew / "llvm-objdump"), csa.find_objdump_tool(llvm_bin=nonexec))
+                self.assertEqual(str(brew / "llvm-readelf"), csa.find_readelf_tool(llvm_bin=nonexec))
+
+            # Without Homebrew, falls back cleanly to PATH when llvm_bin is None.
+            missing_brew = root / "no-brew" / "llvm-nm"
+            with (
+                mock.patch.object(cfs, "HOMEBREW_LLVM_NM", missing_brew),
+                mock.patch.dict(os.environ, {"PATH": str(path_dir)}, clear=False),
+            ):
+                self.assertEqual(str(path_dir / "llvm-nm"), csa.find_nm_tool())
+                self.assertEqual(str(path_dir / "llvm-objdump"), csa.find_objdump_tool())
+                self.assertEqual(str(path_dir / "llvm-readelf"), csa.find_readelf_tool())
+
+    def test_check_and_cli_thread_llvm_bin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fx = EndToEndMachoAndCliTests()._setup_fixture(root)
+            pinned = fx["tools"]
+
+            decoy = root / "decoy"
+            decoy.mkdir()
+            for name in ("llvm-nm", "llvm-objdump", "llvm-readelf"):
+                _write_fake_tool(decoy, name, 'echo "wrong tool" >&2; exit 99')
+
+            rc, _, err = _run_cli(
+                [
+                    "--baseline", str(fx["baseline"]),
+                    "--target", "aarch64-macos",
+                    "--summary", str(fx["summary"]),
+                    "--binary", str(fx["bin"]),
+                    "--object", str(fx["obj"]),
+                    "--link-map", str(fx["lmap"]),
+                    "--llvm-bin", str(pinned),
+                    "--init", "--write",
+                ],
+                tool_dir=decoy,
+            )
+            self.assertEqual(0, rc, err)
+
+            with (
+                mock.patch.object(cfs, "HOMEBREW_LLVM_NM", decoy / "llvm-nm"),
+                mock.patch.dict(os.environ, {"PATH": str(decoy)}, clear=False),
+            ):
+                report = csa.check(
+                    target="aarch64-macos",
+                    binary=fx["bin"],
+                    object_path=fx["obj"],
+                    summary_path=fx["summary"],
+                    link_map=fx["lmap"],
+                    baseline_path=fx["baseline"],
+                    llvm_bin=pinned,
+                )
+            self.assertTrue(report.ok, report.violations)
 
 
 if __name__ == "__main__":

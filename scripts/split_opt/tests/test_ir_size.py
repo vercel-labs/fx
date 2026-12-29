@@ -13,8 +13,20 @@ import tempfile
 import time
 import unittest
 
-from scripts.pgso.pipeline import _require_bitcode_header
-from scripts.pgso.toolchain import IR_SIZE_SCRIPT
+from scripts.split_opt.ir_helpers import PgsoError, path_error
+
+IR_SIZE_SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "ir_size.py"
+_BITCODE_MAGICS = (b"BC\xc0\xde", b"\xde\xc0\x17\x0b")
+
+
+def _require_bitcode_header(path: pathlib.Path) -> None:
+    try:
+        with path.open("rb") as stream:
+            header = stream.read(4)
+    except OSError as error:
+        raise PgsoError(f"could not read LLVM bitcode: {path_error(path, error)}") from error
+    if header not in _BITCODE_MAGICS:
+        raise PgsoError(f"invalid LLVM bitcode header: {path}")
 
 LLVM_BIN = pathlib.Path(os.environ.get("FX_PGSO_LLVM_BIN", "/opt/homebrew/opt/llvm@22/bin"))
 LIBLLVM = (LLVM_BIN.parent / "lib" / ("libLLVM.dylib" if sys.platform == "darwin" else "libLLVM.so")).resolve()
@@ -253,7 +265,7 @@ class FakeZeroextLlvm:
     """Three cold private fastcc i16 functions, each called once from one cold caller."""
 
     def __init__(self, kinds: dict[str, int]) -> None:
-        from scripts.pgso import ir_size
+        from scripts.split_opt import ir_size
 
         self.ir_size = ir_size
         self.kinds = kinds
@@ -358,7 +370,7 @@ ZEROEXT_KINDS = {"signext": 1, "noext": 2, "inreg": 3, "zeroext": 4, "naked": 5,
 
 class ZeroextI16AttributeKindTests(unittest.TestCase):
     def run_pass(self, kinds: dict[str, int]) -> tuple[FakeZeroextLlvm, dict]:
-        from scripts.pgso import ir_size
+        from scripts.split_opt import ir_size
 
         llvm = FakeZeroextLlvm(kinds)
         summary = ir_size.zeroext_i16(llvm, pathlib.Path("in.bc"), pathlib.Path("out.bc"))
@@ -371,7 +383,7 @@ class ZeroextI16AttributeKindTests(unittest.TestCase):
         self.assertEqual(1, llvm.looked_up.count("optsize"))
 
     def test_refuses_an_llvm_that_does_not_recognize_a_size_attribute(self) -> None:
-        from scripts.pgso import ir_size
+        from scripts.split_opt import ir_size
 
         for name in ("minsize", "optsize"):
             with self.subTest(attribute=name):
@@ -402,7 +414,7 @@ class LlvmLibraryErrorTests(unittest.TestCase):
     def test_a_path_that_is_not_utf_8_reaches_llvm_as_its_bytes(self) -> None:
         # str(path).encode() raises UnicodeEncodeError for a path that is not
         # UTF-8.
-        from scripts.pgso import ir_size
+        from scripts.split_opt import ir_size
 
         seen: list[bytes] = []
         llvm = object.__new__(ir_size.Llvm)
@@ -418,7 +430,7 @@ class LlvmLibraryErrorTests(unittest.TestCase):
     def test_a_functions_list_that_is_not_utf_8_is_a_pass_error(self) -> None:
         # no-outline and opt-size read the list as UTF-8, and a
         # UnicodeDecodeError must not end the run in a traceback.
-        from scripts.pgso import ir_size
+        from scripts.split_opt import ir_size
 
         with tempfile.TemporaryDirectory() as tmp:
             functions = pathlib.Path(tmp) / "functions.txt"
@@ -4665,7 +4677,7 @@ class IrSizeJsonOutputTests(unittest.TestCase):
         import io
         from unittest import mock
 
-        from scripts.pgso import ir_size
+        from scripts.split_opt import ir_size
 
         summary = {"instances": ["f ##[add-mask]secret", "g\n::error::forged ##[error]x"], "count": 2}
         stdout = io.StringIO()
@@ -4834,7 +4846,7 @@ class CompressColdRodataTests(LlvmCase):
         self.assertNotIn("@s_cold =", cleaned)
 
     def test_is_fork_callee_ignores_domain_session_fork(self) -> None:
-        from scripts.pgso import ir_size
+        from scripts.split_opt import ir_size
 
         for real_fork in (
             "fork",
@@ -5048,7 +5060,7 @@ class CompressColdRodataTests(LlvmCase):
                 self.assertIn(expected_align, cleaned)
 
     def test_cold_rodata_page_align_uses_4096_on_elf_x86_64(self) -> None:
-        from scripts.pgso import ir_size
+        from scripts.split_opt import ir_size
 
         self.assertEqual(16384, ir_size.COLD_RODATA_PAGE_ALIGN_DARWIN)
         self.assertEqual(65536, ir_size.COLD_RODATA_PAGE_ALIGN_ELF)
@@ -7011,7 +7023,7 @@ class ColdRodataAndErrorNameHardeningTests(LlvmCase):
         import ctypes as C
         import struct
         import zlib
-        from scripts.pgso import ir_size
+        from scripts.split_opt import ir_size
 
         pad = ", ".join(["i64 0"] * 32)
         ir = (
@@ -8571,7 +8583,7 @@ class LazyInflateSideEffectStrippingTests(LlvmCase):
         self._opt_dis(output, "default<O2>,verify", "o2")
 
     def test_strip_inflate_side_effects_direct_helper(self) -> None:
-        from scripts.pgso import ir_size
+        from scripts.split_opt import ir_size
 
         ir = (
             self.CLI.META_DEFS
@@ -9164,7 +9176,7 @@ class _FakeStripLlvm:
 
 class StripInflateSideEffectsFuzzTests(unittest.TestCase):
     def test_randomized_strip_graphs_without_llvm(self) -> None:
-        from scripts.pgso import ir_size
+        from scripts.split_opt import ir_size
 
         rng = random.Random(0x5EED6502)
         base_kinds = {
@@ -9388,7 +9400,7 @@ class StripInflateSideEffectsFuzzTests(unittest.TestCase):
             self.assertTrue(any(old == s_orphan for old, _ in ll.rauw_log), trial)
 
     def test_deep_out_param_chain_without_recursion_error(self) -> None:
-        from scripts.pgso import ir_size
+        from scripts.split_opt import ir_size
 
         ll = _FakeStripLlvm({})
         ty_ptr = ll.mk_type(ir_size.POINTER)
