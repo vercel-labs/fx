@@ -27,7 +27,7 @@ pub const Name = enum {
             .mcp_selected_schema_bytes => 64 * 1024,
             .project_instruction_file_bytes => 64 * 1024,
             .project_instructions_total_bytes => 128 * 1024,
-            .image_adapter_output_bytes => 20 * 1024,
+            .image_adapter_output_bytes => 64 * 1024,
         };
     }
 
