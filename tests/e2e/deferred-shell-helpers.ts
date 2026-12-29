@@ -1,0 +1,188 @@
+import { expect } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { FX_BIN, cleanupIsolatedTestHome, createIsolatedTestHome, runFx } from "../evals/eval-helpers";
+import { processAlive } from "./process-alive";
+import { endedLogLines, onlySessionId, rootSessionIds, savedSession, savedToolCallIds, savedToolResults } from "./saved-sessions";
+import { FAKE_GATEWAY_MODEL, TmuxSession, fakeGatewaySse, shellQuote, type startDynamicFakeGateway, type startFakeGateway } from "./tmux-helpers";
+import { contentText, stripCarriedContextNotes } from "./tool-result-json";
+
+export const TIMEOUT = 30_000;
+const TRACE_SCOPES = "agent,tool,worker,shell,managed-execution,interrupt,permission,session,subagent,input,mailbox";
+const TRACE_RE = /^(\d+) \[([^\]]+)\] (?:event=(\S+)(?: (.*))?|(.*))$/;
+const KV_RE = /\b([A-Za-z_][A-Za-z0-9_]*)=([^\s]+)/g;
+
+export type Gateway = ReturnType<typeof startFakeGateway> | ReturnType<typeof startDynamicFakeGateway>;
+export type TraceEvent = { raw: string; scope: string; event: string | null; message: string; fields: Record<string, string> };
+export type GwResult = { toolCallId: string; toolName: string; outputText: string; outputType: string; rawOutput: unknown };
+export type CallExpect = { id: string; toolName: string; outputIncludes?: string; expectSuccess?: boolean };
+export type Fixture = { root: string; home: string; workspace: string; markers: string; tracePath: string; stderrPath: string; pids: string[]; releases: string[] };
+
+export function createFixture(tag: string): Fixture {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-ds-${tag}-`)));
+  const home = createIsolatedTestHome();
+  const workspace = join(root, "workspace");
+  const markers = join(workspace, ".m");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  writeFileSync(join(home, ".fx", "settings.json"), "{}\n");
+  mkdirSync(markers, { recursive: true });
+  return { root, home, workspace, markers, tracePath: join(home, "fx-trace.log"), stderrPath: join(root, "stderr.log"), pids: [], releases: [] };
+}
+
+export function releaseGates(f: Fixture): void {
+  for (const r of f.releases) if (!existsSync(r)) try { writeFileSync(r, "go\n"); } catch {}
+}
+
+export function cleanupFixture(f: Fixture): void {
+  releaseGates(f);
+  for (const pf of f.pids) {
+    const pid = readPid(pf);
+    if (pid !== null && processAlive(pid)) try { process.kill(pid, "SIGKILL"); } catch {}
+  }
+  rmSync(f.root, { recursive: true, force: true });
+  cleanupIsolatedTestHome(f.home);
+}
+
+const track = (f: Fixture, name: string): string => { const p = join(f.markers, `${name}.pid`); f.pids.push(p); return p; };
+export const readPid = (p: string): number | null => { if (!existsSync(p)) return null; const n = Number.parseInt(readFileSync(p, "utf8").trim(), 10); return Number.isSafeInteger(n) && n > 1 ? n : null; };
+export const readCount = (f: Fixture, name: string): number => { const p = join(f.markers, `${name}.count`); return existsSync(p) ? readFileSync(p, "utf8").split("\n").filter(Boolean).length : 0; };
+export const readStderr = (f: Fixture): string => (existsSync(f.stderrPath) ? readFileSync(f.stderrPath, "utf8") : "");
+export const mtimeMs = (f: Fixture, file: string): number => statSync(join(f.markers, file)).mtimeMs;
+
+export function barrierCmd(f: Fixture, name: string, peers: readonly string[], tok: string, steps = 100): string {
+  track(f, name);
+  const checks = peers.map((p) => `[ -f .m/${p}.ready ]`).join(" && ");
+  return `printf %s $$ > .m/${name}.pid; echo x >> .m/${name}.count; : > .m/${name}.ready; i=0; while [ $i -lt ${steps} ]; do if ${checks}; then : > .m/${name}.barrier_ok; break; fi; sleep 0.02; i=$((i+1)); done; echo ${tok}; : > .m/${name}.end`;
+}
+
+export function gatedCmd(f: Fixture, name: string, rel: string, tok: string, steps = 400): string {
+  track(f, name);
+  f.releases.push(join(f.markers, rel));
+  return `printf %s $$ > .m/${name}.pid; echo x >> .m/${name}.count; : > .m/${name}.ready; i=0; while [ $i -lt ${steps} ] && [ ! -f .m/${rel} ]; do sleep 0.02; i=$((i+1)); done; echo ${tok}; : > .m/${name}.end`;
+}
+
+export function fastCmd(f: Fixture, name: string, tok: string): string {
+  track(f, name);
+  return `printf %s $$ > .m/${name}.pid; echo x >> .m/${name}.count; echo ${tok}; : > .m/${name}.end`;
+}
+
+export function fxEnv(f: Fixture, gw: Gateway, overrides: Record<string, string | undefined> = {}): Record<string, string | undefined> {
+  return {
+    HOME: f.home, AI_GATEWAY_API_KEY: "fake-deferred-shell-key", FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0",
+    FX_SOUND: "0", FX_NO_OPEN_BROWSER: "1", FX_MODEL: FAKE_GATEWAY_MODEL, FX_PERMISSION_MODE: "auto",
+    FX_GATEWAY_BASE_URL: gw.baseUrl, FX_GATEWAY_CHAT_URL: gw.chatUrl, FX_TEST_GATEWAY_CHAT_URL: gw.chatUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gw.baseUrl}/coding-agent/v1/models`, FX_TEST_GATEWAY_CREDITS_URL: `${gw.baseUrl}/coding-agent/v1/credits`,
+    FX_TEST_UPGRADE_BASE_URL: `${gw.baseUrl}/upgrade`, FX_TRACE_LOG: f.tracePath, FX_TRACE_SCOPES: TRACE_SCOPES, ...overrides,
+  };
+}
+
+export async function startTui(f: Fixture, gw: Gateway, env: Record<string, string | undefined> = {}): Promise<TmuxSession> {
+  const s = await TmuxSession.create({ cmd: shellQuote(FX_BIN), cwd: f.workspace, width: 120, height: 40, isolated: true, remainOnExit: true, stderrPath: f.stderrPath, env: fxEnv(f, gw, env) });
+  await s.waitForComposer(TIMEOUT);
+  return s;
+}
+
+export const runAsk = (args: string[], f: Fixture, gw: Gateway, env: Record<string, string | undefined> = {}) =>
+  runFx(["ask", ...args], { cwd: f.workspace, env: fxEnv(f, gw, env), timeoutMs: TIMEOUT });
+
+export function sseCalls(calls: ReadonlyArray<{ id: string; name: string; input: Record<string, unknown> }>, text?: string): Response {
+  const ev: object[] = text ? [{ type: "text-delta", id: "t1", delta: text }] : [];
+  for (const c of calls) ev.push({ type: "tool-call", toolCallId: c.id, toolName: c.name, input: c.input });
+  ev.push({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, usage: { inputTokens: { total: 12 }, outputTokens: { total: 10 } } });
+  return fakeGatewaySse(ev);
+}
+
+export function gwToolResults(rawBody: string): GwResult[] {
+  const out: GwResult[] = [];
+  for (const m of JSON.parse(rawBody).prompt ?? []) {
+    if (m?.role !== "tool" || !Array.isArray(m.content)) continue;
+    for (const p of m.content) {
+      if (p?.type !== "tool-result") continue;
+      const t = p.output && typeof p.output === "object" && typeof p.output.type === "string" ? p.output.type : typeof p.output;
+      out.push({ toolCallId: String(p.toolCallId ?? ""), toolName: String(p.toolName ?? ""), outputText: stripCarriedContextNotes(contentText(p.output)), outputType: t, rawOutput: p.output });
+    }
+  }
+  return out;
+}
+
+export function isSubagentReq(rawBody: string): boolean {
+  try {
+    return (JSON.parse(rawBody).prompt ?? []).some((m: any) => (m?.role === "system" || m?.role === "user") && contentText(m.content).includes('You are the subagent "'));
+  } catch { return rawBody.includes("You are the subagent"); }
+}
+
+export function parseTrace(path: string): TraceEvent[] {
+  if (!existsSync(path)) return [];
+  const out: TraceEvent[] = [];
+  for (const raw of readFileSync(path, "utf8").split("\n")) {
+    const m = TRACE_RE.exec(raw);
+    if (!m) continue;
+    const message = (m[3] !== undefined ? m[4] : m[5]) ?? "";
+    const fields: Record<string, string> = {};
+    for (const kv of message.matchAll(KV_RE)) fields[kv[1]!] = kv[2]!;
+    out.push({ raw, scope: m[2]!, event: m[3] ?? null, message, fields });
+  }
+  return out;
+}
+
+export const traceTail = (path: string, n = 25): string => `trace=${path}:\n${parseTrace(path).slice(-n).map((e) => e.raw).join("\n")}`;
+
+export async function verifyBindings(opts: { home: string; sessionId?: string; requestBody: string; expected: readonly CallExpect[]; label: string }) {
+  const { home, requestBody, expected, label } = opts;
+  const gw = gwToolResults(requestBody);
+  expect(gw.length, `${label}: gw dup/count`).toBe(expected.length);
+  expect(new Set(gw.map((r) => r.toolCallId)).size, `${label}: gw dup`).toBe(expected.length);
+  const gwMap = new Map(gw.map((r) => [r.toolCallId, r]));
+  const assistantIds = (JSON.parse(requestBody).prompt ?? [])
+    .filter((m: any) => m?.role === "assistant" && Array.isArray(m.content))
+    .flatMap((m: any) => m.content.filter((p: any) => p?.type === "tool-call").map((p: any) => p.toolCallId));
+
+  const sid = opts.sessionId ?? rootSessionIds(home)[0] ?? onlySessionId(home);
+  expect(endedLogLines(home, sid).length, `${label}: empty v2 log`).toBeGreaterThan(0);
+  const session = await savedSession(home, sid);
+  const sCallIds = savedToolCallIds(session.history);
+  const sRes = savedToolResults(session.history);
+  expect(sRes.length, `${label}: saved count`).toBe(expected.length);
+  const sMap = new Map(sRes.map((r) => [String(r.tool_call_id ?? ""), r]));
+
+  for (const e of expected) {
+    const g = gwMap.get(e.id);
+    expect(g, `${label}: gw missing ${e.id}`).toBeDefined();
+    expect(g!.toolName, `${label}: gw name ${e.id}`).toBe(e.toolName);
+    expect(g!.outputText, `${label}: gw not executed ${e.id}`).not.toMatch(/not executed/i);
+    if (e.expectSuccess) expect(g!.outputType, `${label}: gw err ${e.id}: ${g!.outputText}`).not.toMatch(/^error|execution-denied/);
+    if (e.outputIncludes) expect(g!.outputText, `${label}: gw missing ${e.outputIncludes}`).toContain(e.outputIncludes);
+    expect(assistantIds, `${label}: gw call ${e.id}`).toContain(e.id);
+    expect(sCallIds, `${label}: saved call ${e.id}`).toContain(e.id);
+    const sr = sMap.get(e.id);
+    expect(sr, `${label}: saved missing ${e.id}`).toBeDefined();
+    if (sr.tool_name) expect(sr.tool_name, `${label}: saved name ${e.id}`).toBe(e.toolName);
+    if (e.expectSuccess && typeof sr.status === "string") expect(sr.status, `${label}: saved err ${e.id}`).not.toBe("failure");
+    const so = typeof sr.output === "string" ? sr.output : contentText(sr.output);
+    expect(so, `${label}: saved not executed ${e.id}`).not.toMatch(/not executed/i);
+    if (e.outputIncludes) expect(so, `${label}: saved missing ${e.outputIncludes}`).toContain(e.outputIncludes);
+  }
+  return { session, gwMap, gwIds: gw.map((r) => r.toolCallId), savedIds: sRes.map((r) => String(r.tool_call_id ?? "")) };
+}
+
+export function verifyTraceOverlap(tracePath: string, allIds: readonly string[], started: readonly string[], beforeRes: readonly string[], label: string) {
+  const events = parseTrace(tracePath);
+  const diag = traceTail(tracePath);
+  expect(events.length, `${label}: empty trace`).toBeGreaterThan(0);
+  expect(events.some((e) => e.raw.includes("invalid_context")), `${label}: invalid_context\n${diag}`).toBe(false);
+  const idx = (ev: string, id: string) => events.findIndex((e) => e.event === ev && e.fields.call_id === id);
+  for (const id of allIds) expect(idx("execution_result", id), `${label}: missing result ${id}\n${diag}`).toBeGreaterThanOrEqual(0);
+  const maxStart = Math.max(...started.map((id) => idx("execution_start", id)));
+  const minRes = Math.min(...beforeRes.map((id) => idx("execution_result", id)));
+  expect(Math.min(...started.map((id) => idx("execution_start", id))), `${label}: missing start\n${diag}`).toBeGreaterThanOrEqual(0);
+  expect(maxStart, `${label}: expected overlap maxStart=${maxStart} < minRes=${minRes}\n${diag}`).toBeLessThan(minRes);
+  return { events, idx };
+}
+
+export async function saveScreen(name: string, s: TmuxSession): Promise<void> {
+  const dir = process.env.FX_SAVE_SCREEN_DIR;
+  if (!dir) return;
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, `${name}.txt`), await s.capturePane());
+}

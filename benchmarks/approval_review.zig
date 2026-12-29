@@ -381,8 +381,6 @@ fn layout(cols: u16, rows: u16) fx.types.Layout {
         .content_bottom = 1,
         .divider_top_row = 1,
         .input_row = 1,
-        .divider_bottom_row = 1,
-        .hint_row = 1,
     };
 }
 

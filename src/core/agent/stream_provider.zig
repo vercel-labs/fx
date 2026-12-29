@@ -504,7 +504,7 @@ pub const VisionMode = enum {
     required,
 };
 
-pub const BuildBudget = struct {
+const BuildBudget = struct {
     deadline: ?std.Io.Clock.Timestamp = null,
     cancel_flag: ?*std.atomic.Value(bool) = null,
 };
@@ -1078,7 +1078,7 @@ pub const FailureKind = enum {
     }
 };
 
-pub const FailureDiagnostics = struct {
+const FailureDiagnostics = struct {
     schema: ?[]u8 = null,
     request_shape: ?[]u8 = null,
 };

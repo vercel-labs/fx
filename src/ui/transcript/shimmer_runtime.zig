@@ -482,7 +482,7 @@ pub fn paintActivityIntoSurface(
     input: ActivityPaintInput,
 ) !paint_plan.ActivityPaintResult {
     return switch (surface.plan.activity) {
-        .none => .{ .painted = false, .row = 0, .overlay = false },
+        .none => .{ .painted = false, .overlay = false },
         .transient_row => |activity| blk: {
             if (activity.tool_row) |tool_row| {
                 const tool_label = input.tool_label orelse return error.MissingToolActivityLabel;
@@ -490,7 +490,7 @@ pub fn paintActivityIntoSurface(
                     .label = tool_label,
                     .shimmer_pos = input.shimmer_pos,
                     .style = .tool_marker,
-                }, tool_row, false);
+                }, tool_row);
             }
             const primary = if (activity.tool_row == null) if (input.tool_label) |tool_label|
                 ActivityPaintInput{
@@ -500,9 +500,8 @@ pub fn paintActivityIntoSurface(
                 }
             else
                 input else input;
-            break :blk try paintPlannedActivityRow(surface, primary, activity.row, false);
+            break :blk try paintPlannedActivityRow(surface, primary, activity.row);
         },
-        .overlay_entry => |row| try paintPlannedActivityRow(surface, input, row, true),
     };
 }
 
@@ -510,20 +509,12 @@ fn paintPlannedActivityRow(
     surface: *frame_surface.FrameSurface,
     input: ActivityPaintInput,
     row: u16,
-    overlay: bool,
 ) !paint_plan.ActivityPaintResult {
-    if (overlay) {
-        if (!surface.plan.transcript_band.containsRow(row)) return error.WriteOutsideBand;
-    } else {
-        if (!surface.plan.activity_band.containsRow(row)) return error.WriteOutsideBand;
-    }
+    if (!surface.plan.activity_band.containsRow(row)) return error.WriteOutsideBand;
 
     traceSurfaceShimmerPaint(surface, row, input.label);
 
-    const max_rows = if (overlay)
-        @as(u16, 1)
-    else
-        surface.plan.activity_band.bottom -| row +| 1;
+    const max_rows = surface.plan.activity_band.bottom -| row +| 1;
     const static_status = switch (input.style) {
         .live, .neutral, .warning, .success, .danger => true,
         .thinking, .tool_marker => false,
@@ -562,7 +553,7 @@ fn paintPlannedActivityRow(
             max_rows,
             text,
             .activity,
-            if (overlay) .activity_over_transcript else .same_owner,
+            .same_owner,
         )
     else
         try surface.writeAnsiBandNoWrap(
@@ -570,14 +561,13 @@ fn paintPlannedActivityRow(
             1,
             text,
             .activity,
-            if (overlay) .activity_over_transcript else .same_owner,
+            .same_owner,
         );
     std.debug.assert(result.rows_touched <= max_rows);
 
     return .{
         .painted = true,
-        .row = row,
-        .overlay = overlay,
+        .overlay = false,
     };
 }
 
@@ -731,8 +721,6 @@ fn testPlan(
             .content_bottom = 4,
             .divider_top_row = 5,
             .input_row = 5,
-            .divider_bottom_row = 5,
-            .hint_row = 6,
         },
         .viewport = .{
             .top_row = 2,
@@ -763,8 +751,6 @@ fn testPlan(
         .footer_clean_allowed = true,
         .synchronized_update = true,
         .cursor_target = .{ .row = 5, .col = 1, .visible = true },
-        .bottom_reserved_rows = 0,
-        .preserve_scrollback = true,
     };
 }
 
@@ -793,7 +779,6 @@ test "activity surface painter writes transient activity only on planned row" {
 
     try std.testing.expect(result.painted);
     try std.testing.expect(!result.overlay);
-    try std.testing.expectEqual(@as(u16, 4), result.row);
     try std.testing.expectEqual(@as(u21, 't'), fixtures.surface.cellAt(4, 1).?.codepoint);
     try std.testing.expectEqual(paint_plan.CellOwner.activity, fixtures.surface.cellAt(4, 1).?.owner);
     try std.testing.expectEqual(@as(u21, ' '), fixtures.surface.cellAt(3, 1).?.codepoint);
@@ -817,7 +802,6 @@ test "activity surface painter clamps long transient label to one row" {
     });
 
     try std.testing.expect(result.painted);
-    try std.testing.expectEqual(@as(u16, 4), result.row);
     try std.testing.expectEqual(@as(u21, 'a'), fixtures.surface.cellAt(4, 1).?.codepoint);
     try std.testing.expectEqual(@as(u21, '.'), fixtures.surface.cellAt(4, 6).?.codepoint);
     try std.testing.expectEqual(@as(u21, '.'), fixtures.surface.cellAt(4, 7).?.codepoint);
@@ -854,7 +838,6 @@ test "activity surface painter wraps static status labels under marker" {
     });
 
     try std.testing.expect(result.painted);
-    try std.testing.expectEqual(@as(u16, 3), result.row);
     try std.testing.expectEqual(@as(u21, '⚠'), fixtures.surface.cellAt(3, 1).?.codepoint);
     try std.testing.expectEqual(@as(u21, ' '), fixtures.surface.cellAt(4, 1).?.codepoint);
     try std.testing.expectEqual(@as(u21, ' '), fixtures.surface.cellAt(4, 2).?.codepoint);
@@ -1923,33 +1906,10 @@ test "activity surface painter treats multiline transient label as one row" {
     });
 
     try std.testing.expect(result.painted);
-    try std.testing.expectEqual(@as(u16, 4), result.row);
     try std.testing.expectEqual(@as(u21, 'c'), fixtures.surface.cellAt(4, 1).?.codepoint);
     try std.testing.expectEqual(@as(u21, '.'), fixtures.surface.cellAt(4, 12).?.codepoint);
     try std.testing.expectEqual(@as(u21, ' '), fixtures.surface.cellAt(5, 1).?.codepoint);
     try std.testing.expectEqual(paint_plan.CellOwner.footer, fixtures.surface.cellAt(5, 1).?.owner);
-}
-
-test "activity surface painter overlays planned transcript row" {
-    var fixtures = try testSurface(testPlan(
-        .{ .overlay_entry = 3 },
-        paint_plan.FrameBand.empty(.activity),
-    ));
-    defer fixtures.surface.deinit();
-    defer fixtures.shadow.deinit();
-
-    _ = try fixtures.surface.writeAnsiBand(3, 1, "body", .transcript, .same_owner);
-    try std.testing.expectEqual(@as(u21, 'b'), fixtures.surface.cellAt(3, 1).?.codepoint);
-    try std.testing.expectEqual(paint_plan.CellOwner.transcript, fixtures.surface.cellAt(3, 1).?.owner);
-
-    const result = try paintActivityIntoSurface(&fixtures.surface, .{ .label = "go", .shimmer_pos = 0 });
-
-    try std.testing.expect(result.painted);
-    try std.testing.expect(result.overlay);
-    try std.testing.expectEqual(@as(u16, 3), result.row);
-    try std.testing.expectEqual(@as(u21, 'g'), fixtures.surface.cellAt(3, 1).?.codepoint);
-    try std.testing.expectEqual(paint_plan.CellOwner.activity, fixtures.surface.cellAt(3, 1).?.owner);
-    try fixtures.surface.validate();
 }
 
 test "activity surface painter limits tool animation to its marker" {
@@ -2092,7 +2052,7 @@ test "activity surface painter keeps trailing context when a live row truncates"
 
 test "activity surface painter rejects activity over footer" {
     var fixtures = try testSurface(testPlan(
-        .{ .overlay_entry = 5 },
+        .{ .transient_row = .{ .row = 5, .gap_above_rows = 0 } },
         paint_plan.FrameBand.empty(.activity),
     ));
     defer fixtures.surface.deinit();
@@ -2116,7 +2076,6 @@ test "activity surface painter skips none placement without writing cells" {
 
     try std.testing.expect(!result.painted);
     try std.testing.expect(!result.overlay);
-    try std.testing.expectEqual(@as(u16, 0), result.row);
     try std.testing.expectEqual(@as(u21, ' '), fixtures.surface.cellAt(2, 1).?.codepoint);
     try std.testing.expectEqual(paint_plan.CellOwner.transcript, fixtures.surface.cellAt(2, 1).?.owner);
 }

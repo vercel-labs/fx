@@ -5,6 +5,7 @@
 //! and, for a model request, when output first came and last came, and its
 //! deadline. It keeps no prompt, argument, or output text.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -13,10 +14,10 @@ const sort_utils = @import("../shared/sort_utils.zig");
 /// Calls tracked at once. A call that starts while the table is full is not
 /// tracked, and the trace counts it as omitted.
 pub const capacity: usize = 32;
-pub const max_name_len: usize = 64;
-pub const max_call_id_len: usize = 128;
+const max_name_len: usize = 64;
+const max_call_id_len: usize = 128;
 
-pub const Kind = enum(u8) { model_request, tool_call };
+const Kind = enum(u8) { model_request, tool_call };
 
 pub const Call = struct {
     kind: Kind = .model_request,
@@ -158,7 +159,8 @@ fn startedBefore(_: void, a: Call, b: Call) bool {
     return a.started_at_ms < b.started_at_ms;
 }
 
-pub fn reset() void {
+pub fn resetForTest() void {
+    if (comptime !builtin.is_test) @compileError("resetForTest is test-only");
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
@@ -169,8 +171,8 @@ pub fn reset() void {
 const testing = std.testing;
 
 test "a call is listed from its start to its end, and a stale ticket changes nothing" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
     const request = begin(.{ .kind = .model_request, .chat = 4, .turn_id = 2, .step_id = 3, .try_number = 1, .name = "openai/gpt-5", .started_at_ms = 1_000, .deadline_at_ms = 61_000 });
     const tool = begin(.{ .kind = .tool_call, .chat = 4, .subagent_id = 7, .name = "shell", .call_id = "call_9", .started_at_ms = 900 });
     var calls: [capacity]Call = undefined;
@@ -203,8 +205,8 @@ test "a call is listed from its start to its end, and a stale ticket changes not
 }
 
 test "a call that starts while the table is full is counted, not tracked" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
     var tickets: [capacity]?Ticket = undefined;
     for (&tickets, 0..) |*ticket, index| ticket.* = begin(.{ .kind = .tool_call, .name = "read_file", .started_at_ms = @intCast(index) });
     try testing.expectEqual(@as(?Ticket, null), begin(.{ .kind = .tool_call, .name = "one_more", .started_at_ms = 99 }));

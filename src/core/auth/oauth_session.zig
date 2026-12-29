@@ -28,7 +28,7 @@ pub const issuer = "https://vercel.com";
 const client_id_env = "FX_OAUTH_CLIENT_ID";
 pub const default_client_id = "cl_zzh5hiOZbwJ9bfqEcYqPIJv3TaPaEYL0";
 const e2e_issuer_url_env = "FX_TEST_OAUTH_ISSUER_URL";
-pub const auth_file_name = profile_paths.auth_file_name;
+const auth_file_name = profile_paths.auth_file_name;
 /// Keeps the Vercel team of the last fx login that fx retired, so a later
 /// sign-in in any fx process starts on the person's team. It holds the team's
 /// id and slug only, never a token.
@@ -126,14 +126,6 @@ fn nativeKeychainStore(_: ?*anyopaque, value: []const u8) KeychainError!void {
 
 fn nativeKeychainDelete(_: ?*anyopaque, alloc: Allocator) KeychainError!bool {
     return native_keychain.deleteOAuthSession(alloc);
-}
-
-fn selectStorageBackend(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) StorageBackend {
-    return if (native_keychain.mayUseKeychainFor(os_tag, disable_switch)) .macos_keychain else .profile_file;
-}
-
-pub fn selectStoresInKeychain(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) bool {
-    return selectStorageBackend(os_tag, disable_switch) == .macos_keychain;
 }
 
 /// Whether the fx login is kept in the macOS Keychain rather than the profile file.
@@ -1472,13 +1464,7 @@ const LoginStore = struct {
         return session;
     }
 
-    /// The login filed under `key`: its entry's team and account with its
-    /// credential's tokens; null when either is missing. The caller owns it.
-    fn readLogin(self: *LoginStore, alloc: Allocator, key: []const u8) !?Session {
-        return self.readLoginWithRawTeam(alloc, key, null);
-    }
-
-    /// The login filed under `key`, as `readLogin` reads it, with what this
+    /// The login filed under `key`, as `readLoginWithRawTeam` reads it, with what this
     /// process's chats may do with it when its entry names the old record
     /// (`checkOldRecordEntry`).
     fn readLoginChecked(self: *LoginStore, alloc: Allocator, key: []const u8) !CheckedLogin {
@@ -1735,14 +1721,6 @@ fn sameTokens(left: Session, right: Session) bool {
     return std.mem.eql(u8, left.access_token, right.access_token) and
         std.mem.eql(u8, left.refresh_token, right.refresh_token) and
         left.expires_at_ms == right.expires_at_ms;
-}
-
-/// Whether two logins hold the same tokens, expiry, team, and account.
-fn sameEntry(left: Session, right: Session) bool {
-    return sameTokens(left, right) and
-        optionalBytesEqual(left.team_id, right.team_id) and
-        optionalBytesEqual(left.team_slug, right.team_slug) and
-        optionalBytesEqual(left.account_id, right.account_id);
 }
 
 fn optionalBytesEqual(left: ?[]const u8, right: ?[]const u8) bool {
@@ -3294,7 +3272,7 @@ test "every saved input of the kept_team_file fuzz target starts with the length
 }
 
 /// Writes the old one-login record, as old fx reads it.
-pub fn stringify(alloc: Allocator, session: Session) ![]u8 {
+fn stringify(alloc: Allocator, session: Session) ![]u8 {
     return stringifyVersion(alloc, session, schema_version);
 }
 
@@ -3460,15 +3438,6 @@ test "oauth session stringifies and parses" {
     try std.testing.expectEqualStrings("access", parsed.access_token);
     try std.testing.expectEqualStrings("vercel-labs", parsed.team_slug.?);
     try std.testing.expectEqualStrings("team_123", parsed.team_id.?);
-}
-
-test "OAuth storage backend selection is platform scoped and explicitly disableable" {
-    try std.testing.expectEqual(StorageBackend.macos_keychain, selectStorageBackend(.macos, null));
-    try std.testing.expectEqual(StorageBackend.macos_keychain, selectStorageBackend(.macos, "0"));
-    try std.testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.macos, "1"));
-    try std.testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.macos, "true"));
-    try std.testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.linux, null));
-    try std.testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.windows, null));
 }
 
 test "OAuth test builds use profile file storage" {
@@ -4109,7 +4078,6 @@ test "oauth session loading propagates allocation failures" {
 }
 
 test "OAuth mutation loads report auth file open failures" {
-    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.symLink(std.testing.io, "missing-auth-target", auth_file_name, .{ .is_directory = false });
@@ -4240,8 +4208,8 @@ test "OAuth session mutation lock serializes independent handles" {
 }
 
 test "the fx login lock records each wait it makes, and none for a lock it only tries" {
-    sign_in_trace.reset();
-    defer sign_in_trace.reset();
+    sign_in_trace.resetForTest();
+    defer sign_in_trace.resetForTest();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -4497,7 +4465,10 @@ test "a login store credential writes back what it read, with its account" {
     defer secret.zeroAndFree(alloc, text);
     var again = try parseCredential(alloc, text);
     defer again.deinit(alloc);
-    try std.testing.expect(sameEntry(session, again));
+    try std.testing.expect(sameTokens(session, again) and
+        optionalBytesEqual(session.team_id, again.team_id) and
+        optionalBytesEqual(session.team_slug, again.team_slug) and
+        optionalBytesEqual(session.account_id, again.account_id));
     try std.testing.expect(std.mem.startsWith(u8, text, "{\"version\":2,"));
 }
 
@@ -4526,7 +4497,10 @@ fn fuzzParseCredential(_: void, smith: *std.testing.Smith) anyerror!void {
     defer secret.zeroAndFree(alloc, text);
     var again = try parseCredential(alloc, text);
     defer again.deinit(alloc);
-    try std.testing.expect(sameEntry(entry, again));
+    try std.testing.expect(sameTokens(entry, again) and
+        optionalBytesEqual(entry.team_id, again.team_id) and
+        optionalBytesEqual(entry.team_slug, again.team_slug) and
+        optionalBytesEqual(entry.account_id, again.account_id));
     try std.testing.expectEqualStrings(entry.issuer, again.issuer);
     try std.testing.expectEqualStrings(entry.scope, again.scope);
 }
@@ -4563,9 +4537,12 @@ test "a sign-in for team B writes only team B's entry and keeps team A's login" 
 
     var store = (try LoginStore.open(false)).?;
     defer store.close();
-    var kept = (try store.readLogin(alloc, "team_a")).?;
+    var kept = (try store.readLoginWithRawTeam(alloc, "team_a", null)).?;
     defer kept.deinit(alloc);
-    try std.testing.expect(sameEntry(team_a, kept));
+    try std.testing.expect(sameTokens(team_a, kept) and
+        optionalBytesEqual(team_a.team_id, kept.team_id) and
+        optionalBytesEqual(team_a.team_slug, kept.team_slug) and
+        optionalBytesEqual(team_a.account_id, kept.account_id));
     var index = try store.readIndex(alloc);
     defer index.deinit(alloc);
     try std.testing.expect(index.contains("team_a") and index.contains("team_b"));
@@ -5261,7 +5238,7 @@ test "a team pick of the same team id saves the slug the team has now, and a ren
         picked.team_slug = try alloc.dupe(u8, "new-slug");
         try mutation.save(alloc, picked);
     }
-    var read = (try store.readLogin(alloc, "team_a")).?;
+    var read = (try store.readLoginWithRawTeam(alloc, "team_a", null)).?;
     defer read.deinit(alloc);
     try std.testing.expectEqualStrings("new-slug", read.team_slug.?);
     try std.testing.expectEqualStrings("token-a2", read.access_token);
@@ -5318,7 +5295,7 @@ test "a renewal for one team reaches every team entry of that account" {
     }
     var store = (try LoginStore.open(false)).?;
     defer store.close();
-    var on_a = (try store.readLogin(alloc, "user_x.team_a")).?;
+    var on_a = (try store.readLoginWithRawTeam(alloc, "user_x.team_a", null)).?;
     defer on_a.deinit(alloc);
     try std.testing.expectEqualStrings("token-2", on_a.access_token);
     try std.testing.expectEqualStrings("team_a", on_a.team_id.?);
@@ -5344,7 +5321,7 @@ test "a new sign-in of the same account reaches every team entry of that account
     try signInAsAnotherFx(alloc, signed_in_again);
     var store = (try LoginStore.open(false)).?;
     defer store.close();
-    var on_b = (try store.readLogin(alloc, "user_x.team_b")).?;
+    var on_b = (try store.readLoginWithRawTeam(alloc, "user_x.team_b", null)).?;
     defer on_b.deinit(alloc);
     try std.testing.expectEqualStrings("token-new", on_b.access_token);
 }
@@ -5362,7 +5339,7 @@ test "a sign-in of another account leaves the first account's credential and ent
     try signInAsAnotherFx(alloc, account_y);
     var store = (try LoginStore.open(false)).?;
     defer store.close();
-    var on_x = (try store.readLogin(alloc, "user_x.team_a")).?;
+    var on_x = (try store.readLoginWithRawTeam(alloc, "user_x.team_a", null)).?;
     defer on_x.deinit(alloc);
     try std.testing.expectEqualStrings("token-x", on_x.access_token);
     try std.testing.expect(home.exists(".fx/credentials/user_x.json"));
@@ -5389,7 +5366,6 @@ test "a chat on an old login with no account takes the one sign-in of its team t
 }
 
 test "a sign-in is refused while the last login's credential or the login index cannot be written" {
-    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var home = try StoreTestHome.init(alloc);
     defer home.deinit(alloc);
@@ -5442,7 +5418,6 @@ test "presence reads a login entry of real size that another fx filed" {
 }
 
 test "a sign-in is refused while the last login's credential of real size cannot be written" {
-    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var home = try StoreTestHome.init(alloc);
     defer home.deinit(alloc);

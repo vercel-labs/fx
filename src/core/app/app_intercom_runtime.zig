@@ -3017,7 +3017,7 @@ pub fn Runtime(comptime App: type) type {
             const mode: types.PermissionMode = agent.permission_mode orelse .ask;
             buf[count.*] = .{
                 .id = id,
-                .title = SessionRuntime.cachedSessionTitle(agent) orelse "",
+                .title = SessionRuntime.shareableSessionTitle(agent) orelse "",
                 .mode = mode.label(),
                 .state = if (AgentsRuntime.instanceBusy(app, child)) .working else .idle,
                 .agent = agent,

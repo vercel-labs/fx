@@ -27,9 +27,7 @@ const floors = @import("floors.zig");
 const memo = @import("memo.zig");
 
 pub const clean = floors.clean;
-pub const Reuse = floors.Reuse;
 pub const Queued = floors.Queued;
-pub const Plan = floors.Plan;
 pub const plan = floors.plan;
 pub const Memo = memo.Memo;
 pub const Key = memo.Key;
@@ -52,11 +50,6 @@ pub const Derived = struct {
     /// The preparation that read the memo kept a new one.
     pub fn settle(self: *Derived) void {
         self.floors = .{};
-    }
-
-    /// The first entry any write changed since the last kept projection.
-    pub fn floor(self: *const Derived) usize {
-        return self.floors.lowest();
     }
 
     pub fn currentFloors(self: *const Derived) floors.Floors {
@@ -99,12 +92,6 @@ pub fn noteRowsAt(notebook: anytype, index: usize) void {
 /// Notes the entry with `entry_id`, when `notebook` holds it.
 pub fn noteEntryId(notebook: anytype, entry_id: u32) void {
     _ = noteEntryIdAs(notebook, entry_id, .actions);
-}
-
-/// Notes the entry with `entry_id` as `noteRowsAt` does, when `notebook`
-/// holds it.
-fn noteRowsEntryId(notebook: anytype, entry_id: u32) void {
-    _ = noteEntryIdAs(notebook, entry_id, .rows);
 }
 
 /// Notes as `noteRowsAt` does a group of entries whose ids are all at least
@@ -242,11 +229,11 @@ test "an appended turn end notes its turn's first entry" {
         try notebook.entries.append(alloc, .{ .raw_bytes = .{ .id = @intCast(id), .bytes = "", .class = class } });
     }
     noteAppend(&notebook, .tool_status);
-    try std.testing.expectEqual(@as(usize, 4), notebook.derived.floor());
+    try std.testing.expectEqual(@as(usize, 4), notebook.derived.floors.lowest());
     noteAppend(&notebook, .turn_cancellation);
-    try std.testing.expectEqual(@as(usize, 2), notebook.derived.floor());
+    try std.testing.expectEqual(@as(usize, 2), notebook.derived.floors.lowest());
     noteEntryId(&notebook, 1);
-    try std.testing.expectEqual(@as(usize, 0), notebook.derived.floor());
+    try std.testing.expectEqual(@as(usize, 0), notebook.derived.floors.lowest());
 }
 
 test "an appended command output entry notes only the row floor" {
@@ -262,10 +249,10 @@ test "an appended command output entry notes only the row floor" {
     }
     noteAppend(&notebook, .command_output);
     try std.testing.expectEqual(@as(usize, 3), notebook.derived.floors.rows);
-    try std.testing.expectEqual(clean, notebook.derived.floors.actions);
-    noteRowsEntryId(&notebook, 2);
+    try std.testing.expectEqual(floors.clean, notebook.derived.floors.actions);
+    _ = noteEntryIdAs(&notebook, 2, .rows);
     try std.testing.expectEqual(@as(usize, 1), notebook.derived.floors.rows);
-    try std.testing.expectEqual(clean, notebook.derived.floors.actions);
+    try std.testing.expectEqual(floors.clean, notebook.derived.floors.actions);
     noteEntryId(&notebook, 3);
     try std.testing.expectEqual(@as(usize, 2), notebook.derived.floors.actions);
 }

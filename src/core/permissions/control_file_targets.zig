@@ -172,18 +172,6 @@ fn isRexProgram(arena: std.mem.Allocator, written: ?[]const u8, target: []const 
     };
 }
 
-/// The file in fx's folder that holds the person's own rules for every session (`global-rules`).
-const guidance_files = [_][]const u8{"AGENTS.md"};
-
-/// The folders in fx's folder whose files fx offers every session as the person's own skills.
-const guidance_folders = [_][]const u8{"skills"};
-
-/// Whether `target`, a canonical path from the file tools' resolver, or `written`, the path as the agent wrote it, is
-/// one of the files fx reads from its folder as the person's own guidance for every session: `AGENTS.md`, or a file in
-/// `skills`. These are not control files: the agent may change them, and no person is asked for that alone.
-/// In auto mode a change to one goes to the automatic review even when the file is new or in the workspace, so text
-/// that would steer later sessions is checked first (`tool_admission.zig`). The three forms `classify` reads count
-/// here too. A location fx cannot resolve counts, so the review checks it (`RULES.md` S1).
 /// `absolute` resolved as `pathing.resolveAbsoluteCreateTargetPath` resolves a target, with the part that exists
 /// written as the file system stores it (`io.onDiskPathAlloc`), so two spellings of one of fx's folders, such as
 /// through a firmlink or in another Unicode form, resolve to the same text. Every control place resolves this way, and
@@ -209,46 +197,20 @@ pub fn storedSpelling(arena: std.mem.Allocator, target: []const u8) std.mem.Allo
     return stored;
 }
 
-pub fn guidesAgent(alloc: std.mem.Allocator, written: ?[]const u8, target: []const u8) !bool {
-    return checkAutoReviewTarget(alloc, written, target, false);
-}
-
 /// Whether `target` or `written` is fx's own folder (`~/.fx`, or `$FX_HOME`), lies inside it, reaches it through an
 /// intermediate directory symlink/alias, or targets a top-level symlinked child of fx's folder.
 pub fn inFxFolderOrGuidesAgent(alloc: std.mem.Allocator, written: ?[]const u8, target: []const u8) !bool {
-    return checkAutoReviewTarget(alloc, written, target, true);
-}
-
-fn checkAutoReviewTarget(alloc: std.mem.Allocator, written: ?[]const u8, target: []const u8, include_fx_folder: bool) !bool {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const folder = (try fxFolder(arena)) orelse return false;
     // fx's places resolve to the stored spelling (`resolveStored`), so the target counts in its stored spelling too,
-    // against fx's folder and every guidance place, a symlinked destination included.
+    // against fx's folder, a symlinked destination included.
     const stored = try storedSpelling(arena, target);
-    if (include_fx_folder) {
-        if (written) |path| if (try writtenReachesFolder(arena, folder, path)) return true;
-        if (isPathInFolder(folder.resolved, target)) return true;
-        if (stored) |path| if (isPathInFolder(folder.resolved, path)) return true;
-        return symlinkedChildMatches(arena, folder.resolved, target, stored);
-    }
-    if (written) |path| if (isGuidancePlace(folder.raw, path)) return true;
-    if (isGuidancePlace(folder.resolved, target)) return true;
-    if (stored) |path| if (isGuidancePlace(folder.resolved, path)) return true;
-    for (guidance_files) |name| switch (try resolveUnder(arena, folder.resolved, &.{name})) {
-        .resolved => |path| if (name_fold.eql(path, target) or
-            (if (stored) |other| name_fold.eql(path, other) else false)) return true,
-        .nothing => {},
-        .unchecked => return true,
-    };
-    for (guidance_folders) |name| switch (try resolveUnder(arena, folder.resolved, &.{name})) {
-        .resolved => |path| if (name_fold.isInside(path, target) or
-            (if (stored) |other| name_fold.isInside(path, other) else false)) return true,
-        .nothing => {},
-        .unchecked => return true,
-    };
-    return false;
+    if (written) |path| if (try writtenReachesFolder(arena, folder, path)) return true;
+    if (isPathInFolder(folder.resolved, target)) return true;
+    if (stored) |path| if (isPathInFolder(folder.resolved, path)) return true;
+    return symlinkedChildMatches(arena, folder.resolved, target, stored);
 }
 
 /// Whether `written` matches `folder` directly (raw or resolved) or passes through `folder.resolved` via an
@@ -305,18 +267,6 @@ fn isPathInFolder(root: []const u8, path: []const u8) bool {
     if (trimmed_root.len == 0) return false;
     const trimmed_path = std.mem.trimEnd(u8, path, "/");
     return name_fold.eql(trimmed_root, trimmed_path) or name_fold.isInside(trimmed_root, trimmed_path);
-}
-
-/// Whether `path` is a guidance file by its place under fx's folder `root`.
-fn isGuidancePlace(root: []const u8, path: []const u8) bool {
-    const rest = name_fold.restInside(root, path) orelse return false;
-    for (guidance_files) |name| {
-        if (partsEqual(rest, &.{name})) return true;
-    }
-    for (guidance_folders) |name| {
-        if (isInsideFolderNamed(rest, name)) return true;
-    }
-    return false;
 }
 
 /// What `path` is by its place under fx's folder `root`, or null when it is not a control file's place.
@@ -1005,15 +955,16 @@ test "guidance files count by their place and through symlinks, and are not cont
         // A change straight to the file or folder a symlink leads to counts too.
         .{ .path = "home/dotfiles/skills-real/release/SKILL.md", .guides = true },
         .{ .path = "home/dotfiles/rules-not-yet.md", .guides = true },
-        // Names beside them, and the same names in a workspace, are not fx's guidance.
-        .{ .path = "home/.fx/skills.md", .guides = false },
+        // Other files inside fx's folder still go to auto review (not control files);
+        // names outside fx's folder, and the same names in a workspace, do not.
+        .{ .path = "home/.fx/skills.md", .guides = true },
         .{ .path = "home/dotfiles/README.md", .guides = false },
         .{ .path = "workspace/AGENTS.md", .guides = false },
         .{ .path = "workspace/.fx/skills/build/SKILL.md", .guides = false },
     }) |case| {
         const target = try std.Io.Dir.path.join(alloc, &.{ fx.top, case.path });
         defer alloc.free(target);
-        std.testing.expectEqual(case.guides, try guidesAgent(alloc, null, target)) catch |err| {
+        std.testing.expectEqual(case.guides, try inFxFolderOrGuidesAgent(alloc, null, target)) catch |err| {
             std.debug.print("path {s}\n", .{case.path});
             return err;
         };
@@ -1664,7 +1615,7 @@ test "inFxFolderOrGuidesAgent matches every path under fx's folder across symlin
     try std.testing.expect(try inFxFolderOrGuidesAgent(alloc, inside, inside));
     try std.testing.expect(!try inFxFolderOrGuidesAgent(alloc, sibling, sibling));
 
-    // A top-level symlink pointing to "/" fails closed (matching guidesAgent), and an FX_HOME resolving to "/"
+    // A top-level symlink pointing to "/" fails closed, and an FX_HOME resolving to "/"
     // (trimmed to "" by fxFolder) fails closed without calling openDirAbsolute on an empty path.
     profile_paths.resetFxHomeForTest();
     try fx.tmp.dir.symLink(io, "/", "home/.fx/skills", .{ .is_directory = true });

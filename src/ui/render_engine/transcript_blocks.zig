@@ -44,7 +44,6 @@ pub const Styles = struct {
     system_notice_text_style: []const u8 = "",
     reset_style: []const u8 = "",
     dim_style: []const u8 = "",
-    red_style: []const u8 = "",
     notice_information_style: []const u8 = "",
     notice_success_style: []const u8 = "",
     notice_warning_style: []const u8 = "",
@@ -94,8 +93,6 @@ pub const ToolDetailRecord = struct {
     superseded_by_question_prompt: bool = false,
     /// The first call of a child row already painted in the compact transcript.
     compact_row_shown: bool = false,
-    /// First entry of the finished group this call belongs to in native scrollback.
-    compact_sealed_group: ?u32 = null,
     fallback_disposition: ?ToolFallbackDisposition = null,
     lifecycle_id: ?types.ToolLifecycleId = null,
     presentation_group_id: ?types.ToolPresentationGroupId = null,
@@ -270,7 +267,6 @@ pub const LineProvenance = union(enum) {
         projection_part: enum { body, group_header, group_child, group_cancel } = .body,
     },
     block_separator,
-    boundary_blank,
     capped_continuation,
     folded_command_output: struct {
         entry_id: ?u32,
@@ -376,7 +372,6 @@ const BlockGapPolicy = struct {
 };
 
 const EntryRenderOverride = struct {
-    entry_id: u32,
     kind: TranscriptBlockKind,
     bytes: []const u8,
     line_provenance: []const LineProvenance = &.{},
@@ -459,7 +454,7 @@ pub const TranscriptEntry = union(enum) {
         pending_replacement: bool = false,
     };
 
-    pub const UserTurnEntry = struct {
+    const UserTurnEntry = struct {
         id: u32,
         created_at_ms: i64 = 0,
         inline_hidden: bool = false,
@@ -467,7 +462,7 @@ pub const TranscriptEntry = union(enum) {
         skill_tokens: []input_visual_layout.SkillTokenSpan = &.{},
     };
 
-    pub const AssistantTurnEntry = struct {
+    const AssistantTurnEntry = struct {
         id: u32,
         created_at_ms: i64 = 0,
         inline_hidden: bool = false,
@@ -481,27 +476,27 @@ pub const TranscriptEntry = union(enum) {
         segments: AssistantTurnSegments,
     };
 
-    pub const AssistantTableEntry = struct {
+    const AssistantTableEntry = struct {
         id: u32,
         created_at_ms: i64 = 0,
         inline_hidden: bool = false,
         table: assistant_presentation.TablePayload,
     };
 
-    pub const AssistantCodeBlockEntry = struct {
+    const AssistantCodeBlockEntry = struct {
         id: u32,
         created_at_ms: i64 = 0,
         inline_hidden: bool = false,
         block: assistant_presentation.CodeBlockPayload,
     };
 
-    pub const AssistantThematicRuleEntry = struct {
+    const AssistantThematicRuleEntry = struct {
         id: u32,
         created_at_ms: i64 = 0,
         inline_hidden: bool = false,
     };
 
-    pub const QuestionAnswersEntry = struct {
+    const QuestionAnswersEntry = struct {
         id: u32,
         created_at_ms: i64 = 0,
         inline_hidden: bool = false,
@@ -571,15 +566,6 @@ pub const TranscriptEntry = union(enum) {
         }
     }
 };
-
-/// Reflow assistant text to fit within `cols` while preserving inline
-/// SGR attributes and OSC 8 links across wrap boundaries. Paragraphs wrap at whitespace
-/// and move a preceding word down when that avoids a single-word tail.
-/// Pre-existing hard newlines in `text` are honoured. The returned slice is
-/// owned by the caller and freed with `alloc`.
-pub fn wrapAssistantText(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
-    return assistant_wrap.wrapAssistantText(alloc, text, cols);
-}
 
 fn renderThematicRuleForTranscript(alloc: Allocator, cols: u16) ![]u8 {
     if (cols == 0) return alloc.dupe(u8, "");
@@ -1244,19 +1230,10 @@ fn appendDiffContinuation(
 /// or more, where a row holds every character, so it reads no text then. For
 /// rows that reach the terminal unwrapped: no row holds such a character, so
 /// the terminal engine drops it while the row count gives it a row, and the
-/// frame fails. Its marks go with it, and escape sequences stay.
-/// The caller owns the result.
-fn markUnfitCharacters(alloc: Allocator, text: []const u8, cols: u16) Allocator.Error!?[]u8 {
-    return markUnfitCharactersInterruptible(alloc, text, cols, null) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        // With no checkpoint it polls for no input.
-        error.InputPending => unreachable,
-    };
-}
-
-/// `markUnfitCharacters`, with the bytes that each step reads counted as work
-/// for `checkpoint`, the marks that a `?` drops with its character too, so a
-/// long text still polls for input (RULES H3).
+/// frame fails. Its marks go with it, and escape sequences stay. Counts the
+/// bytes that each step reads as work for `checkpoint`, the marks that a `?`
+/// drops with its character too, so a long text still polls for input
+/// (RULES H3). The caller owns the result.
 pub fn markUnfitCharactersInterruptible(
     alloc: Allocator,
     text: []const u8,
@@ -1308,10 +1285,10 @@ const UnitOnRow = struct {
 /// `?` takes the character's place in its style and link, and its zero-width
 /// marks go with it, with the tabs before them (`display_width.marksRunEnd`);
 /// a line break after it stays, and so does a tab that no mark follows.
-/// `markUnfitCharacters`, the full transcript's rows, and the rows of
-/// `assistant_wrap` draw one so.
+/// `markUnfitCharactersInterruptible`, the full transcript's rows, and the rows
+/// of `assistant_wrap` draw one so.
 /// Nothing draws at 0 columns, so there every character stays as it is, as
-/// `markUnfitCharacters` keeps the text then.
+/// `markUnfitCharactersInterruptible` keeps the text then.
 pub fn unitOnRow(text: []const u8, index: usize, unit: display_width.DisplayUnit, cols: u16) UnitOnRow {
     const unit_end = index + unit.byte_len;
     if (cols == 0 or unit.cell_width <= cols) return .{ .bytes = text[index..unit_end], .cell_width = unit.cell_width, .end = unit_end, .replaced = false };
@@ -1332,20 +1309,11 @@ test "a row draws a character wider than it as ? and keeps every character at 0 
     try std.testing.expect(!none.replaced);
 }
 
-/// Reflows logical diff rows for the current terminal width. The caller owns
-/// the returned bytes.
-fn reflowDiffBlock(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
-    return reflowDiffBlockInterruptible(alloc, text, cols, null) catch |err| switch (err) {
-        // With no checkpoint it polls for no input.
-        error.InputPending => unreachable,
-        else => |other| other,
-    };
-}
-
-/// `reflowDiffBlock` that counts its work for `checkpoint`: each line break,
-/// the bytes of each line as it reflows them, and the bytes that its pass for
-/// the characters no row holds reads, so a pending key stops a
-/// large diff or one long line (RULES H3).
+/// Reflows logical diff rows for the current terminal width, counting its work
+/// for `checkpoint`: each line break, the bytes of each line as it reflows
+/// them, and the bytes that its pass for the characters no row holds reads, so
+/// a pending key stops a large diff or one long line (RULES H3). The caller
+/// owns the returned bytes.
 pub fn reflowDiffBlockInterruptible(alloc: Allocator, text: []const u8, cols: u16, checkpoint: ?*build_checkpoint.BuildCheckpoint) ![]u8 {
     if (cols == 0 or text.len == 0) return alloc.dupe(u8, text);
 
@@ -1569,17 +1537,9 @@ test "a compact command status row reads a long line only up to the columns it h
     try std.testing.expectEqual(reads[0], reads[1]);
 }
 
-fn formatFullToolStatus(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
-    return formatFullToolStatusInterruptible(alloc, text, cols, null) catch |err| switch (err) {
-        // With no checkpoint it polls for no input.
-        error.InputPending => unreachable,
-        else => |other| other,
-    };
-}
-
-/// `formatFullToolStatus` that counts its work for `checkpoint`: the call
-/// itself and the bytes of each row it writes, so a pending key stops a long
-/// row in Ctrl+O (RULES H3).
+/// Formats an expanded tool status row and counts its work for `checkpoint`:
+/// the call itself and the bytes of each row it writes, so a pending key stops
+/// a long row in Ctrl+O (RULES H3).
 fn formatFullToolStatusInterruptible(
     alloc: Allocator,
     text: []const u8,
@@ -1693,23 +1653,9 @@ fn appendLeftOutEnds(alloc: Allocator, out: *std.ArrayList(u8), taken: []const u
 /// so output stays linear in the row length; styles the shared SGR state
 /// does not track, such as backgrounds, are not reopened. A prefix that
 /// leaves no room for content is omitted, and a wide character that cannot
-/// fit leaves a `?` marker. The caller owns the result.
-fn wrapFullToolStatus(
-    alloc: Allocator,
-    text: []const u8,
-    cols: u16,
-    continuation_prefix: []const u8,
-) ![]u8 {
-    return wrapFullToolStatusInterruptible(alloc, text, cols, continuation_prefix, null) catch |err| switch (err) {
-        // With no checkpoint it polls for no input.
-        error.InputPending => unreachable,
-        else => |other| other,
-    };
-}
-
-/// `wrapFullToolStatus` that counts its work for `checkpoint`: the call
-/// itself, so that many empty lines count, and the bytes of each row it
-/// writes, so a pending key stops a long row (RULES H3).
+/// fit leaves a `?` marker. Counts its work for `checkpoint`: the call itself,
+/// so that many empty lines count, and the bytes of each row it writes, so a
+/// pending key stops a long row (RULES H3). The caller owns the result.
 pub fn wrapFullToolStatusInterruptible(
     alloc: Allocator,
     text: []const u8,
@@ -1782,24 +1728,11 @@ fn trackToolStatusStyle(style: *assistant_pacer.SgrState, text: []const u8) bool
 
 /// Renders a table in the first layout that keeps every word whole within
 /// `cols`: a boxed grid, then a borderless grid, then cards
-/// (`table_layout.choose`). Caller owns the result.
-pub fn renderTableForTranscript(
-    alloc: Allocator,
-    table: assistant_presentation.TablePayload,
-    cols: u16,
-) ![]u8 {
-    return renderTableForTranscriptInterruptible(alloc, table, cols, null) catch |err| switch (err) {
-        // With no checkpoint it polls for no input.
-        error.InputPending => unreachable,
-        else => |other| other,
-    };
-}
-
-/// `renderTableForTranscript` that counts its work for `checkpoint`: in each
-/// pass over the rows, each row, cell, and column as the pass reaches it, and
-/// the bytes it reads there, so a pending key stops a large table, one huge
-/// cell, or a wide row of empty cells (RULES H3).
-fn renderTableForTranscriptInterruptible(
+/// (`table_layout.choose`). Caller owns the result. Counts its work for
+/// `checkpoint`: in each pass over the rows, each row, cell, and column as the
+/// pass reaches it, and the bytes it reads there, so a pending key stops a
+/// large table, one huge cell, or a wide row of empty cells (RULES H3).
+pub fn renderTableForTranscriptInterruptible(
     alloc: Allocator,
     table: assistant_presentation.TablePayload,
     cols: u16,
@@ -2006,9 +1939,6 @@ test "a table cell drawn in pieces is the same as drawn whole" {
 
 const line_break = assistant_presentation.table_cell_line_break;
 
-/// `text_utils.min_secret_cell_piece_bytes` is checked against it.
-pub const table_min_column_width = table_layout.min_column_cells;
-
 fn measureTableColumns(table: assistant_presentation.TablePayload, columns: []table_layout.Column, checkpoint: ?*build_checkpoint.BuildCheckpoint) !void {
     @memset(columns, .{});
     for (table.rows, 0..) |row, row_index| {
@@ -2018,14 +1948,6 @@ fn measureTableColumns(table: assistant_presentation.TablePayload, columns: []ta
             try columns[col].addCell(cell, row_index > 0, checkpoint);
         }
     }
-}
-
-fn renderCodeBlockForTranscript(
-    alloc: Allocator,
-    block: assistant_presentation.CodeBlockPayload,
-    cols: u16,
-) ![]u8 {
-    return renderCodeBlockForTranscriptWithTheme(alloc, block, cols, .dark, null);
 }
 
 /// `checkpoint` counts the bytes of the code's rows as work, so a long code
@@ -3837,28 +3759,6 @@ fn normalizeOwnedRenderedBlockWithAllocation(
     return block;
 }
 
-fn renderEntriesForFullPresentationInterruptible(
-    alloc: Allocator,
-    entries: []const TranscriptEntry,
-    cols: u16,
-    styles: Styles,
-    sink: *const FullPresentationSink,
-    out: *std.Io.Writer.Allocating,
-    checkpoint: ?*build_checkpoint.BuildCheckpoint,
-) !void {
-    return renderEntriesWithTailForFullPresentationInterruptible(
-        alloc,
-        entries,
-        &.{},
-        .closed,
-        cols,
-        styles,
-        sink,
-        out,
-        checkpoint,
-    );
-}
-
 pub fn renderEntriesWithTailForFullPresentationInterruptible(
     alloc: Allocator,
     entries: []const TranscriptEntry,
@@ -4031,9 +3931,11 @@ test "full presentation composition keeps normal block gaps around detail" {
         .append_detail = Context.append_detail,
         .attaches_below = Context.attaches_below,
     };
-    try renderEntriesForFullPresentationInterruptible(
+    try renderEntriesWithTailForFullPresentationInterruptible(
         alloc,
         entries.items,
+        &.{},
+        .closed,
         24,
         .{},
         &sink,
@@ -4342,7 +4244,7 @@ pub const TailBlockPreviewState = struct {
         };
     }
 
-    pub const PausedBlock = struct {
+    const PausedBlock = struct {
         index: usize,
         kind: PreviewKind,
     };
@@ -4618,7 +4520,6 @@ const RenderEntriesOptions = struct {
     summary_entry_ids: []const ?u32 = &.{},
     summary_transcript_indices: []usize = &.{},
     line_provenance: ?*std.ArrayList(LineProvenance) = null,
-    entry_overrides: []const EntryRenderOverride = &.{},
     /// Rendered after the committed entries, and never captured in a prefix.
     tail: []const TranscriptEntry = &.{},
     tail_last_line: assistant_wrap.LastLine = .open,
@@ -4659,23 +4560,18 @@ const RenderEntriesOptions = struct {
     fn overrideForEntry(
         self: RenderEntriesOptions,
         entry_index: usize,
-        entry: TranscriptEntry,
     ) ?EntryRenderOverride {
         if (self.entry_actions.len > 0 and entry_index >= self.entry_actions_start) {
             const action_index = entry_index - self.entry_actions_start;
             std.debug.assert(self.entry_actions.len > action_index);
             return switch (self.entry_actions[action_index]) {
                 .override => |override| .{
-                    .entry_id = entry.id(),
                     .kind = override.kind,
                     .bytes = override.bytes,
                     .line_provenance = override.line_provenance,
                 },
                 .keep, .hide => null,
             };
-        }
-        for (self.entry_overrides) |override| {
-            if (override.entry_id == entry.id()) return override;
         }
         return null;
     }
@@ -4999,7 +4895,7 @@ fn renderEntriesInterruptible(
         if (options.capture_at == entry_index) try builder.capture(alloc, options, entry_index);
         try build_checkpoint.tick(checkpoint);
         if (!isEntryVisibleInCompactPresentation(entry) or options.shouldOmit(entry_index, entry)) continue;
-        if (options.overrideForEntry(entry_index, entry)) |override| {
+        if (options.overrideForEntry(entry_index)) |override| {
             const block = try normalizeRenderedBlockTail(
                 alloc,
                 override.kind,
@@ -5215,30 +5111,6 @@ pub fn renderEntriesToBytesInterruptible(
     return (try renderEntriesInterruptible(alloc, entries, cols, styles, .{}, checkpoint)).bytes;
 }
 
-fn renderEntriesWithOverridesToBytes(
-    alloc: Allocator,
-    entries: []const TranscriptEntry,
-    cols: u16,
-    styles: Styles,
-    entry_overrides: []const EntryRenderOverride,
-) ![]u8 {
-    return (try renderEntries(alloc, entries, cols, styles, .{
-        .entry_overrides = entry_overrides,
-    })).bytes;
-}
-
-pub fn renderEntriesWithProjectionToBytes(
-    alloc: Allocator,
-    entries: []const TranscriptEntry,
-    cols: u16,
-    styles: Styles,
-    entry_actions: []const EntryRenderAction,
-) ![]u8 {
-    return (try renderEntries(alloc, entries, cols, styles, .{
-        .entry_actions = entry_actions,
-    })).bytes;
-}
-
 pub fn renderEntriesWithProjectionToBytesResumable(
     alloc: Allocator,
     entries: []const TranscriptEntry,
@@ -5293,73 +5165,21 @@ test "compact projection overrides its first entry and hides later entries" {
         .hide,
     };
 
-    const rendered = try renderEntriesWithProjectionToBytes(
+    const rendered = try renderEntriesWithProjectionToBytesResumable(
         alloc,
         &entries,
         80,
         .{},
         &actions,
+        null,
+        null,
+        null,
     );
     defer alloc.free(rendered);
 
     try std.testing.expectEqualStrings("● 2 tool calls · 1 read · 1 edit", rendered);
     try std.testing.expectEqualStrings("FIRST_TOOL", entries[0].raw_bytes.bytes);
     try std.testing.expectEqualStrings("SECOND_TOOL", entries[1].raw_bytes.bytes);
-}
-
-pub fn renderedEntryStartLine(
-    alloc: Allocator,
-    entries: []const TranscriptEntry,
-    entry_id: u32,
-    cols: u16,
-    styles: Styles,
-) !?usize {
-    const rendered = try renderEntries(alloc, entries, cols, styles, .{ .target_entry_id = entry_id });
-    defer alloc.free(rendered.bytes);
-    return rendered.target_entry_start_line;
-}
-
-const TranscriptFlowBytes = struct {
-    bytes: []u8,
-    trailing_boundary_blank_rows: u16,
-    target_entry_start_line: ?usize = null,
-};
-
-fn renderEntriesToFlowBytes(
-    alloc: Allocator,
-    entries: []const TranscriptEntry,
-    cols: u16,
-    styles: Styles,
-) !TranscriptFlowBytes {
-    return renderEntriesToFlowBytesForEntry(alloc, entries, cols, styles, null);
-}
-
-fn renderEntriesToFlowBytesForEntry(
-    alloc: Allocator,
-    entries: []const TranscriptEntry,
-    cols: u16,
-    styles: Styles,
-    target_entry_id: ?u32,
-) !TranscriptFlowBytes {
-    const rendered = try renderEntries(alloc, entries, cols, styles, .{ .target_entry_id = target_entry_id });
-    errdefer alloc.free(rendered.bytes);
-
-    const boundary = splitTrailingBoundaryRows(rendered.bytes);
-    if (boundary.content_len == rendered.bytes.len) {
-        return .{
-            .bytes = rendered.bytes,
-            .trailing_boundary_blank_rows = boundary.blank_rows,
-            .target_entry_start_line = rendered.target_entry_start_line,
-        };
-    }
-
-    const trimmed = try alloc.dupe(u8, rendered.bytes[0..boundary.content_len]);
-    alloc.free(rendered.bytes);
-    return .{
-        .bytes = trimmed,
-        .trailing_boundary_blank_rows = boundary.blank_rows,
-        .target_entry_start_line = rendered.target_entry_start_line,
-    };
 }
 
 pub const TranscriptPreparationBytes = struct {
@@ -5393,7 +5213,6 @@ pub const TranscriptPreparationOptions = struct {
     entry_actions: []const EntryRenderAction = &.{},
     folded_summary_entry_ids: []const ?u32 = &.{},
     capture_provenance: bool = false,
-    entry_overrides: []const EntryRenderOverride = &.{},
     tail: []const TranscriptEntry = &.{},
     tail_last_line: assistant_wrap.LastLine = .open,
     tail_preview_max_rows: ?u16 = null,
@@ -5452,7 +5271,6 @@ pub fn renderEntriesForPreparationInterruptible(
             .summary_entry_ids = options.folded_summary_entry_ids,
             .summary_transcript_indices = summary_indices,
             .line_provenance = if (options.capture_provenance) &line_provenance else null,
-            .entry_overrides = options.entry_overrides,
             .tail = options.tail,
             .tail_last_line = options.tail_last_line,
             .tail_preview_max_rows = options.tail_preview_max_rows,
@@ -5697,7 +5515,7 @@ fn isBoundaryBlankLine(line: []const u8) bool {
     return true;
 }
 
-pub fn stripTrailingNewline(text: []const u8) []const u8 {
+fn stripTrailingNewline(text: []const u8) []const u8 {
     if (text.len > 0 and text[text.len - 1] == '\n') return text[0 .. text.len - 1];
     return text;
 }
@@ -5791,17 +5609,6 @@ fn normalizeRenderedBlockTail(alloc: Allocator, kind: TranscriptBlockKind, bytes
 
 pub fn tailVisibleBlockKind(entries: []const TranscriptEntry) ?TranscriptBlockKind {
     return tailVisibleBlockKindOmittingEntries(entries, null, &.{}, .full);
-}
-
-pub fn compactTailVisibleBlockKind(entries: []const TranscriptEntry) ?TranscriptBlockKind {
-    return tailVisibleBlockKindOmittingEntries(entries, null, &.{}, .compact);
-}
-
-fn compactTailVisibleBlockKindWithoutEntry(
-    entries: []const TranscriptEntry,
-    omitted_entry_id: u32,
-) ?TranscriptBlockKind {
-    return tailVisibleBlockKindOmittingEntries(entries, omitted_entry_id, &.{}, .compact);
 }
 
 pub fn compactTailVisibleBlockKindForProjection(
@@ -5913,8 +5720,8 @@ test "compact tail policy ignores hidden context notices" {
     });
 
     try std.testing.expectEqual(@as(?TranscriptBlockKind, .system_notice), tailVisibleBlockKind(entries.items));
-    try std.testing.expectEqual(@as(?TranscriptBlockKind, .assistant_turn), compactTailVisibleBlockKind(entries.items));
-    try std.testing.expectEqual(@as(?TranscriptBlockKind, .assistant_turn), compactTailVisibleBlockKindWithoutEntry(entries.items, 2));
+    try std.testing.expectEqual(@as(?TranscriptBlockKind, .assistant_turn), compactTailVisibleBlockKindForProjection(entries.items, null, &.{}));
+    try std.testing.expectEqual(@as(?TranscriptBlockKind, .assistant_turn), compactTailVisibleBlockKindForProjection(entries.items, 2, &.{}));
 
     var only_context: std.ArrayList(TranscriptEntry) = .empty;
     defer deinitTestEntries(&only_context, alloc);
@@ -5924,7 +5731,7 @@ test "compact tail policy ignores hidden context notices" {
         .body = "only warning",
         .visibility = .full_only,
     });
-    try std.testing.expectEqual(@as(?TranscriptBlockKind, null), compactTailVisibleBlockKind(only_context.items));
+    try std.testing.expectEqual(@as(?TranscriptBlockKind, null), compactTailVisibleBlockKindForProjection(only_context.items, null, &.{}));
 
     var grouped_command: std.ArrayList(TranscriptEntry) = .empty;
     defer deinitTestEntries(&grouped_command, alloc);
@@ -7448,7 +7255,7 @@ test "a tool status row that leaves out a wide character takes the marks after i
         const line = scanToolStatusLine(case.text, 0, 1);
         try std.testing.expect(line.omitted_rune);
         try std.testing.expectEqualStrings(case.next, case.text[line.next..]);
-        const wrapped = try wrapFullToolStatus(alloc, case.text, 1, "  ");
+        const wrapped = try wrapFullToolStatusInterruptible(alloc, case.text, 1, "  ", null);
         defer alloc.free(wrapped);
         try std.testing.expectEqualStrings(case.rows, wrapped);
     }
@@ -7467,9 +7274,9 @@ test "wrapped tool status rows open no empty link and close no link they do not 
     };
     for (cases) |case| for ([_]u16{ 6, 8, 10 }) |cols| {
         errdefer std.debug.print("cols {d}: {s}\n", .{ cols, case.text });
-        const full = try formatFullToolStatus(alloc, case.text, cols);
+        const full = try formatFullToolStatusInterruptible(alloc, case.text, cols, null);
         defer alloc.free(full);
-        const wrapped = try wrapFullToolStatus(alloc, case.text, cols, "  ");
+        const wrapped = try wrapFullToolStatusInterruptible(alloc, case.text, cols, "  ", null);
         defer alloc.free(wrapped);
         const preview = try formatToolStatusPreview(alloc, case.text, cols);
         defer alloc.free(preview);
@@ -7535,9 +7342,9 @@ test "a wrapped tool status row takes its link back only on a row that draws tex
         .{ .text = link ++ "abc\n\u{200b}\ndef" ++ close, .rows = &.{ "abc", "\u{200b}", "def" }, .linked = 6 },
     };
     for (cases) |case| {
-        const full = try formatFullToolStatus(alloc, case.text, 20);
+        const full = try formatFullToolStatusInterruptible(alloc, case.text, 20, null);
         defer alloc.free(full);
-        const wrapped = try wrapFullToolStatus(alloc, case.text, 20, "  ");
+        const wrapped = try wrapFullToolStatusInterruptible(alloc, case.text, 20, "  ", null);
         defer alloc.free(wrapped);
         for ([_][]const u8{ full, wrapped }) |rendered| {
             errdefer std.debug.print("text: {any}\nrows: {any}\n", .{ case.text, rendered });
@@ -7586,9 +7393,9 @@ test "a wrapped row takes its link back only when its first cell is in it, and c
     };
     for (texts) |text| {
         errdefer std.debug.print("text: {any}\n", .{text});
-        const full = try formatFullToolStatus(alloc, text, 20);
+        const full = try formatFullToolStatusInterruptible(alloc, text, 20, null);
         defer alloc.free(full);
-        const wrapped = try wrapFullToolStatus(alloc, text, 20, "  ");
+        const wrapped = try wrapFullToolStatusInterruptible(alloc, text, 20, "  ", null);
         defer alloc.free(wrapped);
         const preview = try formatToolStatusPreview(alloc, text, 20);
         defer alloc.free(preview);
@@ -7623,11 +7430,11 @@ test "an assistant row opens its link only on a row that draws a cell" {
     };
     for (texts) |text| {
         errdefer std.debug.print("text: {any}\n", .{text});
-        const prose = try assistant_wrap.wrapTranscriptAssistantTextInterruptible(alloc, text, 20, null);
+        const prose = (try assistant_wrap.wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, text, 20, null, .closed)).bytes;
         defer alloc.free(prose);
-        const command = try assistant_wrap.wrapLiteralCommandOutput(alloc, text, 20);
+        const command = try assistant_wrap.wrapLiteralCommandOutputRows(alloc, text, 20, null);
         defer alloc.free(command);
-        const tool = try assistant_wrap.wrapLiteralToolOutput(alloc, text, 20);
+        const tool = try assistant_wrap.wrapLiteralToolOutputInterruptible(alloc, text, 20, null);
         defer alloc.free(tool);
         for ([_][]const u8{ prose, command, tool }) |rendered| {
             errdefer std.debug.print("rows: {any}\n", .{rendered});
@@ -7647,7 +7454,7 @@ test "a blank command output row leaves no style or link on the next row's rail"
         "\x1b[4;31maaa\r\n\r\naaa\x1b[0m",
     };
     for (texts) |text| for ([_]u16{ 6, 20 }) |cols| {
-        const rendered = try assistant_wrap.wrapLiteralCommandOutput(alloc, text, cols);
+        const rendered = try assistant_wrap.wrapLiteralCommandOutputRows(alloc, text, cols, null);
         defer alloc.free(rendered);
         errdefer std.debug.print("{d} columns: text {any}\nrows: {any}\n", .{ cols, text, rendered });
         const fed = try std.mem.replaceOwned(u8, alloc, rendered, "\n", "\r\n");
@@ -7678,8 +7485,8 @@ const LinkRowWriter = enum { full, wrapped, preview, notice_plain, notice_styled
 /// result.
 fn renderLinkRows(alloc: Allocator, writer: LinkRowWriter, text: []const u8, cols: u16) !?[]u8 {
     return switch (writer) {
-        .full => try formatFullToolStatus(alloc, text, cols),
-        .wrapped => try wrapFullToolStatus(alloc, text, cols, "  "),
+        .full => try formatFullToolStatusInterruptible(alloc, text, cols, null),
+        .wrapped => try wrapFullToolStatusInterruptible(alloc, text, cols, "  ", null),
         .preview => try formatToolStatusPreview(alloc, text, cols),
         .notice_plain, .notice_styled => try renderSemanticNotice(
             alloc,
@@ -7691,7 +7498,7 @@ fn renderLinkRows(alloc: Allocator, writer: LinkRowWriter, text: []const u8, col
             if (std.mem.findAny(u8, text, "\r\n") != null) break :blk null;
             const row = try std.mem.concat(alloc, u8, &.{ "  │ 1 + ", text });
             defer alloc.free(row);
-            break :blk try reflowDiffBlock(alloc, row, cols);
+            break :blk try reflowDiffBlockInterruptible(alloc, row, cols, null);
         },
         .table => blk: {
             if (std.mem.findAny(u8, text, "\r\n\t") != null) break :blk null;
@@ -7703,7 +7510,7 @@ fn renderLinkRows(alloc: Allocator, writer: LinkRowWriter, text: []const u8, col
             var body_cells = [_][]u8{cell};
             var rows = [_]assistant_presentation.TableRow{ .{ .cells = &header_cells }, .{ .cells = &body_cells } };
             var alignments = [_]assistant_presentation.TableColumnAlign{.left};
-            break :blk try renderTableForTranscript(alloc, .{ .rows = &rows, .alignments = &alignments, .column_count = 1 }, cols);
+            break :blk try renderTableForTranscriptInterruptible(alloc, .{ .rows = &rows, .alignments = &alignments, .column_count = 1 }, cols, null);
         },
         .table_header, .table_header_only => blk: {
             if (std.mem.findAny(u8, text, "\r\n\t") != null) break :blk null;
@@ -7718,11 +7525,11 @@ fn renderLinkRows(alloc: Allocator, writer: LinkRowWriter, text: []const u8, col
             var rows = [_]assistant_presentation.TableRow{ .{ .cells = &header_cells }, .{ .cells = &body_cells } };
             var alignments: [3]assistant_presentation.TableColumnAlign = @splat(.left);
             const row_count: usize = if (writer == .table_header) 2 else 1;
-            break :blk try renderTableForTranscript(alloc, .{ .rows = rows[0..row_count], .alignments = &alignments, .column_count = 3 }, cols);
+            break :blk try renderTableForTranscriptInterruptible(alloc, .{ .rows = rows[0..row_count], .alignments = &alignments, .column_count = 3 }, cols, null);
         },
-        .assistant => try assistant_wrap.wrapTranscriptAssistantTextInterruptible(alloc, text, cols, null),
-        .literal_command => try assistant_wrap.wrapLiteralCommandOutput(alloc, text, cols),
-        .literal_tool => try assistant_wrap.wrapLiteralToolOutput(alloc, text, cols),
+        .assistant => (try assistant_wrap.wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, text, cols, null, .closed)).bytes,
+        .literal_command => try assistant_wrap.wrapLiteralCommandOutputRows(alloc, text, cols, null),
+        .literal_tool => try assistant_wrap.wrapLiteralToolOutputInterruptible(alloc, text, cols, null),
     };
 }
 
@@ -7777,7 +7584,7 @@ test "a wrapped tool status row does not open again a style its text ended befor
         errdefer std.debug.print("end: {s}\n", .{end[1..]});
         const text = try std.mem.concat(alloc, u8, &.{ "abcd\x1b[1mefgh", end, "ijkl" });
         defer alloc.free(text);
-        const wrapped = try wrapFullToolStatus(alloc, text, 8, "");
+        const wrapped = try wrapFullToolStatusInterruptible(alloc, text, 8, "", null);
         defer alloc.free(wrapped);
         const fed = try std.mem.replaceOwned(u8, alloc, wrapped, "\n", "\r\n");
         defer alloc.free(fed);
@@ -7831,7 +7638,7 @@ test "a wrapped tool status row draws each character in the style an unwrapped r
         var wide = try vt_emulator.Grid.init(alloc, 40, 1);
         defer wide.deinit();
         try wide.feed(text);
-        const wrapped = try wrapFullToolStatus(alloc, text, 8, "");
+        const wrapped = try wrapFullToolStatusInterruptible(alloc, text, 8, "", null);
         defer alloc.free(wrapped);
         const fed = try std.mem.replaceOwned(u8, alloc, wrapped, "\n", "\r\n");
         defer alloc.free(fed);
@@ -7981,8 +7788,8 @@ test "a wide character left out of a tool status row takes its marks, its ends, 
     const Form = enum { full, wrap };
     for (texts) |text| for ([_]Form{ .full, .wrap }) |form| {
         const out = switch (form) {
-            .full => try formatFullToolStatus(alloc, text, 1),
-            .wrap => try wrapFullToolStatus(alloc, text, 1, ""),
+            .full => try formatFullToolStatusInterruptible(alloc, text, 1, null),
+            .wrap => try wrapFullToolStatusInterruptible(alloc, text, 1, "", null),
         };
         defer alloc.free(out);
         errdefer std.debug.print("{s} of {any}: {any}\n", .{ @tagName(form), text, out });
@@ -8024,9 +7831,9 @@ const LeftOutRowForm = enum {
 
     fn render(form: LeftOutRowForm, alloc: Allocator, text: []const u8) ![]u8 {
         return switch (form) {
-            .full => formatFullToolStatus(alloc, text, 1),
-            .wrap => wrapFullToolStatus(alloc, text, 1, ""),
-            .wrap_indented => wrapFullToolStatus(alloc, text, 5, "    "),
+            .full => formatFullToolStatusInterruptible(alloc, text, 1, null),
+            .wrap => wrapFullToolStatusInterruptible(alloc, text, 1, "", null),
+            .wrap_indented => wrapFullToolStatusInterruptible(alloc, text, 5, "    ", null),
         };
     }
 };
@@ -8148,8 +7955,8 @@ test "a wrapped tool status row draws its indent plain and keeps its text's styl
         for ([_]Form{ .preview, .full, .wrap }) |form| {
             const out = switch (form) {
                 .preview => try formatToolStatusPreview(alloc, case.text, 10),
-                .full => try formatFullToolStatus(alloc, case.text, 10),
-                .wrap => try wrapFullToolStatus(alloc, case.text, 10, "  "),
+                .full => try formatFullToolStatusInterruptible(alloc, case.text, 10, null),
+                .wrap => try wrapFullToolStatusInterruptible(alloc, case.text, 10, "  ", null),
             };
             defer alloc.free(out);
             errdefer std.debug.print("{s} of {any}: {any}\n", .{ @tagName(form), case.text, out });
@@ -8923,7 +8730,7 @@ test "semantic notice visibility tail classification and provenance remain seman
     });
 
     try std.testing.expectEqual(@as(?TranscriptBlockKind, .error_notice), tailVisibleBlockKind(entries.items));
-    try std.testing.expectEqual(@as(?TranscriptBlockKind, null), compactTailVisibleBlockKind(entries.items));
+    try std.testing.expectEqual(@as(?TranscriptBlockKind, null), compactTailVisibleBlockKindForProjection(entries.items, null, &.{}));
     const compact = try renderEntriesToBytes(alloc, entries.items, 80, .{});
     defer alloc.free(compact);
     try std.testing.expectEqualStrings("", compact);
@@ -8978,10 +8785,10 @@ test "renderCodeBlockForTranscript dims solid horizontal rules without side rail
     defer alloc.free(labeled_language);
     const labeled_code = try alloc.dupe(u8, "x");
     defer alloc.free(labeled_code);
-    const labeled = try renderCodeBlockForTranscript(alloc, .{
+    const labeled = try renderCodeBlockForTranscriptWithTheme(alloc, .{
         .language = labeled_language,
         .code = labeled_code,
-    }, 80);
+    }, 80, .dark, null);
     defer alloc.free(labeled);
     try std.testing.expectEqualStrings(
         "\x1b[2m─ zig ─\x1b[22m\n" ++
@@ -8994,10 +8801,10 @@ test "renderCodeBlockForTranscript dims solid horizontal rules without side rail
     defer alloc.free(unlabeled_language);
     const unlabeled_code = try alloc.dupe(u8, "x");
     defer alloc.free(unlabeled_code);
-    const unlabeled = try renderCodeBlockForTranscript(alloc, .{
+    const unlabeled = try renderCodeBlockForTranscriptWithTheme(alloc, .{
         .language = unlabeled_language,
         .code = unlabeled_code,
-    }, 80);
+    }, 80, .dark, null);
     defer alloc.free(unlabeled);
     try std.testing.expectEqualStrings(
         "\x1b[2m──────\x1b[22m\n" ++
@@ -9010,10 +8817,10 @@ test "renderCodeBlockForTranscript dims solid horizontal rules without side rail
     defer alloc.free(truncated_language);
     const truncated_code = try alloc.dupe(u8, "x");
     defer alloc.free(truncated_code);
-    const truncated = try renderCodeBlockForTranscript(alloc, .{
+    const truncated = try renderCodeBlockForTranscriptWithTheme(alloc, .{
         .language = truncated_language,
         .code = truncated_code,
-    }, 8);
+    }, 8, .dark, null);
     defer alloc.free(truncated);
     try std.testing.expectEqualStrings(
         "\x1b[2m─ type ─\x1b[22m\n" ++
@@ -9026,10 +8833,10 @@ test "renderCodeBlockForTranscript dims solid horizontal rules without side rail
     defer alloc.free(wide_rune_language);
     const wide_rune_code = try alloc.dupe(u8, "x");
     defer alloc.free(wide_rune_code);
-    const wide_rune = try renderCodeBlockForTranscript(alloc, .{
+    const wide_rune = try renderCodeBlockForTranscriptWithTheme(alloc, .{
         .language = wide_rune_language,
         .code = wide_rune_code,
-    }, 6);
+    }, 6, .dark, null);
     defer alloc.free(wide_rune);
     try std.testing.expectEqualStrings(
         "\x1b[2m─ 漢 ─\x1b[22m\n" ++
@@ -9056,7 +8863,7 @@ test "a code block row that draws a character as ? drops its marks" {
         defer alloc.free(language);
         const code = try alloc.dupe(u8, case.code);
         defer alloc.free(code);
-        const rendered = try renderCodeBlockForTranscript(alloc, .{ .language = language, .code = code }, case.cols);
+        const rendered = try renderCodeBlockForTranscriptWithTheme(alloc, .{ .language = language, .code = code }, case.cols, .dark, null);
         defer alloc.free(rendered);
         errdefer std.debug.print("code {f} at {d} columns: {f}\n", .{ std.zig.fmtString(case.code), case.cols, std.zig.fmtString(rendered) });
         try std.testing.expect(std.mem.find(u8, rendered, "?") != null);
@@ -9082,7 +8889,7 @@ test "renderCodeBlockForTranscript bounds highlighted rows across every supporte
     };
 
     for (1..81) |cols| {
-        const rendered = try renderCodeBlockForTranscript(alloc, block, @intCast(cols));
+        const rendered = try renderCodeBlockForTranscriptWithTheme(alloc, block, @intCast(cols), .dark, null);
         defer alloc.free(rendered);
         var lines = std.mem.splitScalar(u8, rendered, '\n');
         while (lines.next()) |line| {
@@ -9098,10 +8905,10 @@ test "renderCodeBlockForTranscript highlights registered profiles without stylin
     defer alloc.free(zig_language);
     const zig_code = try alloc.dupe(u8, "const value = 1;");
     defer alloc.free(zig_code);
-    const highlighted = try renderCodeBlockForTranscript(alloc, .{
+    const highlighted = try renderCodeBlockForTranscriptWithTheme(alloc, .{
         .language = zig_language,
         .code = zig_code,
-    }, 80);
+    }, 80, .dark, null);
     defer alloc.free(highlighted);
     try std.testing.expect(std.mem.find(u8, highlighted, shared_theme.fx_dark.syntax.keyword_style ++ "const\x1b[39m") != null);
 
@@ -9109,10 +8916,10 @@ test "renderCodeBlockForTranscript highlights registered profiles without stylin
     defer alloc.free(python_language);
     const python_code = try alloc.dupe(u8, "def ready():\n    return True");
     defer alloc.free(python_code);
-    const python = try renderCodeBlockForTranscript(alloc, .{
+    const python = try renderCodeBlockForTranscriptWithTheme(alloc, .{
         .language = python_language,
         .code = python_code,
-    }, 80);
+    }, 80, .dark, null);
     defer alloc.free(python);
     try std.testing.expect(std.mem.find(u8, python, "\x1b[2m─ python ─") != null);
     try std.testing.expect(std.mem.find(u8, python, shared_theme.fx_dark.syntax.keyword_style ++ "def\x1b[39m") != null);
@@ -9121,10 +8928,10 @@ test "renderCodeBlockForTranscript highlights registered profiles without stylin
     defer alloc.free(unknown_language);
     const unknown_code = try alloc.dupe(u8, "+++[>+++<-]");
     defer alloc.free(unknown_code);
-    const raw = try renderCodeBlockForTranscript(alloc, .{
+    const raw = try renderCodeBlockForTranscriptWithTheme(alloc, .{
         .language = unknown_language,
         .code = unknown_code,
-    }, 80);
+    }, 80, .dark, null);
     defer alloc.free(raw);
     try std.testing.expect(std.mem.find(u8, raw, "\x1b[38;5;") == null);
     try std.testing.expect(std.mem.find(u8, raw, "+++[>+++<-]") != null);
@@ -9161,10 +8968,10 @@ test "renderCodeBlockForTranscript infers registered high-confidence code blocks
     const code = try alloc.dupe(u8, "const hook = await resumeHook(token, { cleanup: true } as CleanupSignal);");
     defer alloc.free(code);
 
-    const unlabeled = try renderCodeBlockForTranscript(alloc, .{
+    const unlabeled = try renderCodeBlockForTranscriptWithTheme(alloc, .{
         .language = unlabeled_language,
         .code = code,
-    }, 100);
+    }, 100, .dark, null);
     defer alloc.free(unlabeled);
     try std.testing.expect(std.mem.find(u8, unlabeled, "\x1b[2m─ ts ─") != null);
     try std.testing.expect(std.mem.find(u8, unlabeled, shared_theme.fx_dark.syntax.keyword_style ++ "const\x1b[39m") != null);
@@ -9174,10 +8981,10 @@ test "renderCodeBlockForTranscript infers registered high-confidence code blocks
     defer alloc.free(json_language);
     const json_code = try alloc.dupe(u8, "{\"ready\": true}");
     defer alloc.free(json_code);
-    const json = try renderCodeBlockForTranscript(alloc, .{
+    const json = try renderCodeBlockForTranscriptWithTheme(alloc, .{
         .language = json_language,
         .code = json_code,
-    }, 100);
+    }, 100, .dark, null);
     defer alloc.free(json);
     try std.testing.expect(std.mem.find(u8, json, "\x1b[2m─ json ─") != null);
     try std.testing.expect(std.mem.find(u8, json, shared_theme.fx_dark.syntax.string_style ++ "\"ready\"\x1b[39m") != null);
@@ -9186,10 +8993,10 @@ test "renderCodeBlockForTranscript infers registered high-confidence code blocks
     defer alloc.free(ambiguous_language);
     const ambiguous_code = try alloc.dupe(u8, "const value = 1;");
     defer alloc.free(ambiguous_code);
-    const ambiguous = try renderCodeBlockForTranscript(alloc, .{
+    const ambiguous = try renderCodeBlockForTranscriptWithTheme(alloc, .{
         .language = ambiguous_language,
         .code = ambiguous_code,
-    }, 100);
+    }, 100, .dark, null);
     defer alloc.free(ambiguous);
     try std.testing.expect(std.mem.find(u8, ambiguous, "\x1b[2mts\x1b[22m") == null);
     try std.testing.expect(std.mem.find(u8, ambiguous, "\x1b[38;5;") == null);
@@ -9198,10 +9005,10 @@ test "renderCodeBlockForTranscript infers registered high-confidence code blocks
     defer alloc.free(explicit_unknown_language);
     const explicit_unknown_code = try alloc.dupe(u8, "const hook = await resumeHook(token, { cleanup: true } as CleanupSignal);");
     defer alloc.free(explicit_unknown_code);
-    const explicit_unknown = try renderCodeBlockForTranscript(alloc, .{
+    const explicit_unknown = try renderCodeBlockForTranscriptWithTheme(alloc, .{
         .language = explicit_unknown_language,
         .code = explicit_unknown_code,
-    }, 100);
+    }, 100, .dark, null);
     defer alloc.free(explicit_unknown);
     try std.testing.expect(std.mem.find(u8, explicit_unknown, "\x1b[2m─ brainfuck ─") != null);
     try std.testing.expect(std.mem.find(u8, explicit_unknown, "\x1b[38;5;") == null);
@@ -9218,7 +9025,7 @@ test "renderCodeBlockForTranscript contains CJK fallback color in ruled and unbo
         .code = code,
     };
 
-    const ruled = try renderCodeBlockForTranscript(alloc, block, 6);
+    const ruled = try renderCodeBlockForTranscriptWithTheme(alloc, block, 6, .dark, null);
     defer alloc.free(ruled);
     var ruled_grid = try vt_emulator.Grid.init(alloc, 6, 24);
     defer ruled_grid.deinit();
@@ -9246,7 +9053,7 @@ test "renderCodeBlockForTranscript contains CJK fallback color in ruled and unbo
     try std.testing.expect(ruled_next.?.style.eql(.{}));
     try std.testing.expect(ruled_wide_rune.?.style.fg.eql(.{ .indexed = 245 }));
 
-    const unboxed = try renderCodeBlockForTranscript(alloc, block, 1);
+    const unboxed = try renderCodeBlockForTranscriptWithTheme(alloc, block, 1, .dark, null);
     defer alloc.free(unboxed);
     var unboxed_grid = try vt_emulator.Grid.init(alloc, 1, 24);
     defer unboxed_grid.deinit();
@@ -9314,7 +9121,7 @@ test "renderCodeBlockForTranscript carries a foreground past ESC[m onto wrapped 
     for (cases) |case| for ([_]u16{ 6, 1 }) |cols| {
         const code = try std.mem.concat(alloc, u8, &.{ "\x1b[38;5;196mab", case.stop, "cdefghijklmnopqrstuvwxyZ" });
         defer alloc.free(code);
-        const rendered = try renderCodeBlockForTranscript(alloc, .{ .language = language, .code = code }, cols);
+        const rendered = try renderCodeBlockForTranscriptWithTheme(alloc, .{ .language = language, .code = code }, cols, .dark, null);
         defer alloc.free(rendered);
         var grid = try vt_emulator.Grid.init(alloc, cols, 80);
         defer grid.deinit();
@@ -9514,7 +9321,7 @@ test "full tool status reasserts ANSI before wrapped command continuations" {
     const alloc = std.testing.allocator;
     const source = "\x1b[38;5;252m●\x1b[0m\x1b[1m Ran\x1b[0m \x1b[38;5;245m" ++
         "printf command words that extend across several physical rows\x1b[0m";
-    const out = try formatFullToolStatus(alloc, source, 24);
+    const out = try formatFullToolStatusInterruptible(alloc, source, 24, null);
     defer alloc.free(out);
 
     var lines = std.mem.splitScalar(u8, out, '\n');
@@ -9538,7 +9345,7 @@ test "full tool status reasserts ANSI before wrapped command continuations" {
 test "full tool status paints its continuation prefix unstyled before replaying styles" {
     const alloc = std.testing.allocator;
     const source = "├ Ran \x1b[38;5;250m'every word of this quoted argument stays visible'\x1b[39m";
-    const out = try wrapFullToolStatus(alloc, source, 20, "│ ");
+    const out = try wrapFullToolStatusInterruptible(alloc, source, 20, "│ ", null);
     defer alloc.free(out);
 
     var row_count: u16 = 0;
@@ -9567,7 +9374,7 @@ test "full tool status paints its continuation prefix unstyled before replaying 
 
 test "full tool status drops a continuation prefix that leaves no room" {
     const alloc = std.testing.allocator;
-    const out = try wrapFullToolStatus(alloc, "abcdef", 2, "│ ");
+    const out = try wrapFullToolStatusInterruptible(alloc, "abcdef", 2, "│ ", null);
     defer alloc.free(out);
     try std.testing.expectEqualStrings("ab\ncd\nef", out);
 }
@@ -9577,7 +9384,7 @@ test "full tool status reopens a bounded style on every continuation row" {
     // A long highlighted command: replaying every earlier sequence on each
     // row would grow quadratically with its length.
     const source = "├ Ran " ++ text_utils.repeat("\x1b[38;5;250m'quoted token'\x1b[39m ", 400);
-    const out = try wrapFullToolStatus(alloc, source, 20, "│ ");
+    const out = try wrapFullToolStatusInterruptible(alloc, source, 20, "│ ", null);
     defer alloc.free(out);
 
     const rows = std.mem.count(u8, out, "\n") + 1;
@@ -9598,7 +9405,7 @@ test "full tool status reopens a bounded style on every continuation row" {
 
 test "full tool status marks a wide character that cannot fit" {
     const alloc = std.testing.allocator;
-    const out = try wrapFullToolStatus(alloc, "日本", 1, "");
+    const out = try wrapFullToolStatusInterruptible(alloc, "日本", 1, "", null);
     defer alloc.free(out);
     try std.testing.expectEqualStrings("?\n?", out);
 }
@@ -9628,9 +9435,9 @@ test "the expanded tool row marks a wide character that cannot fit as the full t
         link ++ "\u{6f22}ab" ++ notice_osc8_close,
         "x\n\u{6f22}ab",
     }) |text| {
-        const expanded = try formatFullToolStatus(alloc, text, 1);
+        const expanded = try formatFullToolStatusInterruptible(alloc, text, 1, null);
         defer alloc.free(expanded);
-        const full = try wrapFullToolStatus(alloc, text, 1, "");
+        const full = try wrapFullToolStatusInterruptible(alloc, text, 1, "", null);
         defer alloc.free(full);
         errdefer std.debug.print("{any}: expanded {any}, full {any}\n", .{ text, expanded, full });
         try link_rows.expectRowsLinkTheirOwnText(expanded);
@@ -9798,7 +9605,7 @@ test "a wrapped diff row draws its gutter plain and takes the text's style and l
         .{ .row = gutter ++ opener ++ "abcdefghijklmnop\x1b[1m" ++ link_close ++ "QRSTUVWXYZ", .linked = 16, .own_opener_reset = true },
     };
     for (cases) |case| {
-        const reflowed = try reflowDiffBlock(alloc, case.row, 24);
+        const reflowed = try reflowDiffBlockInterruptible(alloc, case.row, 24, null);
         defer alloc.free(reflowed);
         var grid = try vt_emulator.Grid.init(alloc, 24, 6);
         defer grid.deinit();
@@ -9832,14 +9639,14 @@ test "a wrapped diff row draws its gutter plain and takes the text's style and l
     }
     // The style-then-close order at every width where it matters.
     for ([_]u16{ 10, 12, 16, 24 }) |cols| {
-        const reflowed = try reflowDiffBlock(alloc, cases[cases.len - 1].row, cols);
+        const reflowed = try reflowDiffBlockInterruptible(alloc, cases[cases.len - 1].row, cols, null);
         defer alloc.free(reflowed);
         errdefer std.debug.print("cols {d}: {s}\n", .{ cols, reflowed });
         try expectEachOpenedLinkHoldsText(reflowed, opener);
     }
     // A zero-width mark after the sequences marks the character before them,
     // so they stay on its row.
-    const marked = try reflowDiffBlock(alloc, gutter ++ text_utils.repeat("b", 16) ++ "\x1b[1m\u{0301}c\x1b[0m", 24);
+    const marked = try reflowDiffBlockInterruptible(alloc, gutter ++ text_utils.repeat("b", 16) ++ "\x1b[1m\u{0301}c\x1b[0m", 24, null);
     defer alloc.free(marked);
     try std.testing.expect(std.mem.find(u8, marked, "b\x1b[1m\u{0301}\x1b[0m\n") != null);
 }
@@ -9852,7 +9659,7 @@ test "a diff row one column past its gutter keeps a wide first character and its
     const opener = "\x1b]8;;https://x.example\x1b\\";
     const row = "\x1b[38;5;252m  │ \x1b[38;5;77m3 +\x1b[38;5;252m " ++ opener ++ "\u{6f22}" ++ link_close ++ "ab";
     const prefix = diffPrefix(row).?;
-    const reflowed = try reflowDiffBlock(alloc, row, prefix.width + 1);
+    const reflowed = try reflowDiffBlockInterruptible(alloc, row, prefix.width + 1, null);
     defer alloc.free(reflowed);
     errdefer std.debug.print("{s}\n", .{reflowed});
     try expectEachOpenedLinkHoldsText(reflowed, opener);
@@ -9877,7 +9684,7 @@ test "a diff row on the widest terminal wraps after its last column with no over
     defer alloc.free(row);
     @memcpy(row[0..gutter.len], gutter);
     @memset(row[gutter.len..], 'a');
-    const reflowed = try reflowDiffBlock(alloc, row, cols);
+    const reflowed = try reflowDiffBlockInterruptible(alloc, row, cols, null);
     defer alloc.free(reflowed);
     var rows = std.mem.splitScalar(u8, reflowed, '\n');
     // The gutter takes 8 columns, so the first row holds the rest of them.
@@ -9891,17 +9698,17 @@ test "a diff row on the widest terminal wraps after its last column with no over
 test "diff block reflow preserves fitting malformed and unicode rows" {
     const alloc = std.testing.allocator;
     const fitting = "\x1b[38;5;252m  │ \x1b[38;5;203m1 -\x1b[38;5;252m short λ value\x1b[0m\n";
-    const wide = try reflowDiffBlock(alloc, fitting, 80);
+    const wide = try reflowDiffBlockInterruptible(alloc, fitting, 80, null);
     defer alloc.free(wide);
     try std.testing.expectEqualStrings(fitting, wide);
 
     const malformed = "\x1b[38;5;252m  │ not-a-diff-row that remains byte-identical\x1b[0m\n";
-    const unchanged = try reflowDiffBlock(alloc, malformed, 16);
+    const unchanged = try reflowDiffBlockInterruptible(alloc, malformed, 16, null);
     defer alloc.free(unchanged);
     try std.testing.expectEqualStrings(malformed, unchanged);
 
     const unicode = "\x1b[38;5;252m  │ \x1b[38;5;77m2 +\x1b[38;5;252m 😀😀😀😀UNICODE_TAIL\x1b[0m\n";
-    const narrow = try reflowDiffBlock(alloc, unicode, 16);
+    const narrow = try reflowDiffBlockInterruptible(alloc, unicode, 16, null);
     defer alloc.free(narrow);
     try std.testing.expect(std.mem.find(u8, narrow, "  │     \x1b[0m\x1b[38;5;252m\x1b[38;5;77m\x1b[38;5;252mUNICODE_") != null);
     try std.testing.expect(std.mem.find(u8, narrow, "TAIL") != null);
@@ -9982,12 +9789,11 @@ test "rendered entry start line follows identity after raw block normalization" 
         .tool_status,
     );
 
-    try std.testing.expectEqual(
-        @as(?usize, 2),
-        try renderedEntryStartLine(alloc, entries.items, 2, 80, .{}),
-    );
+    const untrimmed = try renderEntries(alloc, entries.items, 80, .{}, .{ .target_entry_id = 2 });
+    defer alloc.free(untrimmed.bytes);
+    try std.testing.expectEqual(@as(?usize, 2), untrimmed.target_entry_start_line);
 
-    const flow = try renderEntriesToFlowBytesForEntry(alloc, entries.items, 80, .{}, 2);
+    const flow = try renderEntries(alloc, entries.items, 80, .{}, .{ .target_entry_id = 2, .trim_trailing_boundary = true });
     defer alloc.free(flow.bytes);
     try std.testing.expectEqual(@as(?usize, 2), flow.target_entry_start_line);
     try std.testing.expectEqualStrings(
@@ -10043,7 +9849,7 @@ test "renderEntriesToFlowBytes separates final boundary blank row from content" 
 
     try appendRawTestEntry(&entries, alloc, 1, "assistant text\n\n", .unknown_raw);
 
-    const flow = try renderEntriesToFlowBytes(alloc, entries.items, 80, .{});
+    const flow = try renderEntries(alloc, entries.items, 80, .{}, .{ .trim_trailing_boundary = true });
     defer alloc.free(flow.bytes);
 
     try std.testing.expectEqualStrings("assistant text", flow.bytes);
@@ -10057,7 +9863,7 @@ test "renderEntriesToFlowBytes separates assistant final boundary blank row from
 
     try appendAssistantTestEntry(&entries, alloc, 1, "assistant text\n\n");
 
-    const flow = try renderEntriesToFlowBytes(alloc, entries.items, 80, .{});
+    const flow = try renderEntries(alloc, entries.items, 80, .{}, .{ .trim_trailing_boundary = true });
     defer alloc.free(flow.bytes);
 
     try std.testing.expectEqualStrings("  assistant text", flow.bytes);
@@ -10071,7 +9877,7 @@ test "renderEntriesToFlowBytes separates whitespace ansi tail as boundary row" {
 
     try appendAssistantTestEntry(&entries, alloc, 1, "assistant text\n  \x1b[0m");
 
-    const flow = try renderEntriesToFlowBytes(alloc, entries.items, 80, .{});
+    const flow = try renderEntries(alloc, entries.items, 80, .{}, .{ .trim_trailing_boundary = true });
     defer alloc.free(flow.bytes);
 
     try std.testing.expectEqualStrings("  assistant text", flow.bytes);
@@ -10303,7 +10109,7 @@ test "renderEntriesToFlowBytes hides command output in compact view and preserve
     try appendRawTestEntry(&entries, alloc, 2, "two\n", .command_output);
     try appendAssistantTestEntry(&entries, alloc, 3, "assistant after command");
 
-    const flow = try renderEntriesToFlowBytes(alloc, entries.items, 80, .{});
+    const flow = try renderEntries(alloc, entries.items, 80, .{}, .{ .trim_trailing_boundary = true });
     defer alloc.free(flow.bytes);
 
     try std.testing.expectEqualStrings("  assistant after command", flow.bytes);
@@ -10315,7 +10121,7 @@ test "renderEntriesToFlowBytes hides command output in compact view and preserve
     try appendRawTestEntry(&raw_entries, alloc, 2, "two\n", .unknown_raw);
     try appendAssistantTestEntry(&raw_entries, alloc, 3, "assistant after raw");
 
-    const raw_flow = try renderEntriesToFlowBytes(alloc, raw_entries.items, 80, .{});
+    const raw_flow = try renderEntries(alloc, raw_entries.items, 80, .{}, .{ .trim_trailing_boundary = true });
     defer alloc.free(raw_flow.bytes);
     try std.testing.expectEqualStrings("one\n\ntwo\n\n  assistant after raw", raw_flow.bytes);
     try std.testing.expectEqual(@as(u16, 0), raw_flow.trailing_boundary_blank_rows);
@@ -10684,7 +10490,7 @@ test "renderTableForTranscript draws an inline strong header span in the header'
     );
     defer table.deinit(alloc);
 
-    const out = try renderTableForTranscript(alloc, table, 80);
+    const out = try renderTableForTranscriptInterruptible(alloc, table, 80, null);
     defer alloc.free(out);
     try std.testing.expect(std.mem.find(
         u8,
@@ -10724,7 +10530,7 @@ test "renderTableForTranscript breaks a cell's line at <br> and keeps it in code
     );
     defer table.deinit(alloc);
 
-    const out = try renderTableForTranscript(alloc, table, 80);
+    const out = try renderTableForTranscriptInterruptible(alloc, table, 80, null);
     defer alloc.free(out);
     const plain = try withoutEscapesForTest(alloc, out);
     defer alloc.free(plain);
@@ -10752,7 +10558,7 @@ test "renderTableForTranscript gives a card's label and value a line each side o
     );
     defer table.deinit(alloc);
 
-    const out = try renderTableForTranscript(alloc, table, 10);
+    const out = try renderTableForTranscriptInterruptible(alloc, table, 10, null);
     defer alloc.free(out);
     const plain = try withoutEscapesForTest(alloc, out);
     defer alloc.free(plain);
@@ -10789,7 +10595,7 @@ test "renderTableForTranscript wraps long cells inside the grid instead of stack
     defer table.deinit(alloc);
 
     const cols: u16 = 100;
-    const out = try renderTableForTranscript(alloc, table, cols);
+    const out = try renderTableForTranscriptInterruptible(alloc, table, cols, null);
     defer alloc.free(out);
 
     try std.testing.expect(std.mem.startsWith(u8, out, "┌───┬"));
@@ -10817,7 +10623,7 @@ test "renderTableForTranscript closes and reopens inline styles across wrapped c
     defer table.deinit(alloc);
 
     const cols: u16 = 30;
-    const out = try renderTableForTranscript(alloc, table, cols);
+    const out = try renderTableForTranscriptInterruptible(alloc, table, cols, null);
     defer alloc.free(out);
     try std.testing.expect(try expectGridLines(out, cols) > 5);
 
@@ -11026,13 +10832,13 @@ test "renderTableForTranscript keeps a path column's longest path whole beside w
     defer table.deinit(alloc);
 
     // The path column keeps its 47-cell longest path, and the prose wraps at spaces.
-    const wide = try renderTableForTranscript(alloc, table, 241);
+    const wide = try renderTableForTranscriptInterruptible(alloc, table, 241, null);
     defer alloc.free(wide);
     try std.testing.expectEqualStrings(path_column_table_at_241, wide);
 
     // An even share is 30 cells, so paths break after a slash or a dash and
     // each comma stays with its path.
-    const narrow = try renderTableForTranscript(alloc, table, 100);
+    const narrow = try renderTableForTranscriptInterruptible(alloc, table, 100, null);
     defer alloc.free(narrow);
     try std.testing.expectEqualStrings(path_column_table_at_100, narrow);
 }
@@ -11063,7 +10869,7 @@ test "renderTableForTranscript keeps every line within the width at 3 to 120 col
 
     for (3..121) |width| {
         const cols: u16 = @intCast(width);
-        const out = try renderTableForTranscript(alloc, table, cols);
+        const out = try renderTableForTranscriptInterruptible(alloc, table, cols, null);
         defer alloc.free(out);
         try expectLinesWithin(out, cols);
         // Borders take ten cells; "#" needs one cell, Choice 16, and the consequences 14.
@@ -11102,7 +10908,7 @@ test "Unicode display units stay whole in a one-column table at three columns" {
         var table = try assistant_presentation.parseTablePayload(alloc, source);
         defer table.deinit(alloc);
 
-        const out = try renderTableForTranscript(alloc, table, 3);
+        const out = try renderTableForTranscriptInterruptible(alloc, table, 3, null);
         defer alloc.free(out);
         try std.testing.expect(std.unicode.utf8ValidateSlice(out));
         try std.testing.expect(std.mem.find(u8, out, sequence) != null);
@@ -11204,7 +11010,7 @@ test "a table writes no control from its cells at any width, and keeps its own s
         defer table.deinit(alloc);
         for ([_]u16{ 1, 2, 3, 4, 5, 6, 80 }) |cols| {
             errdefer std.debug.print("cell {f} at {d} columns\n", .{ std.zig.fmtString(cell), cols });
-            const out = try renderTableForTranscript(alloc, table, cols);
+            const out = try renderTableForTranscriptInterruptible(alloc, table, cols, null);
             defer alloc.free(out);
             try expectOnlyTableEscapes(out);
             if (cols == 80) try std.testing.expect(std.mem.find(u8, out, "\x1b]8;id=fx-1;https://example.com\x1b\\") != null);
@@ -11225,7 +11031,7 @@ test "a table keeps a link whose address holds UTF-8 text, with either terminato
         defer alloc.free(cell);
         var table = try tableOfCellsForTest(alloc, &.{ &.{ "k", "v" }, &.{ cell, "v" } });
         defer table.deinit(alloc);
-        const out = try renderTableForTranscript(alloc, table, 80);
+        const out = try renderTableForTranscriptInterruptible(alloc, table, 80, null);
         defer alloc.free(out);
         try expectOnlyTableEscapes(out);
         try std.testing.expect(std.mem.find(u8, out, opener) != null);
@@ -11233,7 +11039,7 @@ test "a table keeps a link whose address holds UTF-8 text, with either terminato
 
     var parsed = try assistant_presentation.parseTablePayload(alloc, "| Place |\n|---|\n| [Zürich](https://de.wikipedia.org/wiki/Zürich) |\n");
     defer parsed.deinit(alloc);
-    const out = try renderTableForTranscript(alloc, parsed, 80);
+    const out = try renderTableForTranscriptInterruptible(alloc, parsed, 80, null);
     defer alloc.free(out);
     try expectOnlyTableEscapes(out);
     try std.testing.expect(std.mem.find(u8, out, ";https://de.wikipedia.org/wiki/Zürich\x1b\\") != null);
@@ -11252,7 +11058,7 @@ test "a table draws a link whose address holds a character that draws nothing or
         defer alloc.free(source);
         var parsed = try assistant_presentation.parseTablePayload(alloc, source);
         defer parsed.deinit(alloc);
-        const out = try renderTableForTranscript(alloc, parsed, 80);
+        const out = try renderTableForTranscriptInterruptible(alloc, parsed, 80, null);
         defer alloc.free(out);
         try expectOnlyTableEscapes(out);
         for ([_][]const u8{ "a.example/", "b.example/", "c.example/" }) |host| {
@@ -11271,7 +11077,7 @@ test "a table draws a link whose address holds a character that draws nothing or
         defer alloc.free(cell);
         var table = try tableOfCellsForTest(alloc, &.{ &.{"k"}, &.{cell} });
         defer table.deinit(alloc);
-        const drawn = try renderTableForTranscript(alloc, table, 80);
+        const drawn = try renderTableForTranscriptInterruptible(alloc, table, 80, null);
         defer alloc.free(drawn);
         try expectOnlyTableEscapes(drawn);
         try std.testing.expect(std.mem.find(u8, drawn, opener) == null);
@@ -11298,7 +11104,7 @@ fn expectPlainTable(source: []const u8, cols: u16, expected: []const u8) !void {
     const alloc = std.testing.allocator;
     var table = try assistant_presentation.parseTablePayload(alloc, source);
     defer table.deinit(alloc);
-    const out = try renderTableForTranscript(alloc, table, cols);
+    const out = try renderTableForTranscriptInterruptible(alloc, table, cols, null);
     defer alloc.free(out);
     const plain = try plainTableText(alloc, out);
     defer alloc.free(plain);
@@ -11397,7 +11203,7 @@ test "renderTableForTranscript keeps an eleven-column numeric table a boxed grid
         "| Corvid-Pro | 230B (MoE, 22B active) | 256K | 86.9% | 49.3% | 87.2% | 38.8% | 520 ms | 1.6 s | $1.20 / 1M | $4.80 / 1M |\n";
     var table = try assistant_presentation.parseTablePayload(alloc, source);
     defer table.deinit(alloc);
-    const out = try renderTableForTranscript(alloc, table, 118);
+    const out = try renderTableForTranscriptInterruptible(alloc, table, 118, null);
     defer alloc.free(out);
     try std.testing.expect(std.mem.startsWith(u8, out, "┌"));
     try std.testing.expectEqual(@as(usize, 10), try expectGridLines(out, 118));
@@ -11438,7 +11244,7 @@ test "renderTableForTranscript closes the styles and links of each line it cuts 
         var table = try assistant_presentation.parseTablePayload(alloc, source);
         defer table.deinit(alloc);
         for ([_]u16{ 1, 2 }) |cols| {
-            const out = try renderTableForTranscript(alloc, table, cols);
+            const out = try renderTableForTranscriptInterruptible(alloc, table, cols, null);
             defer alloc.free(out);
             try expectLinesClose(out);
             try expectLinesWithin(out, cols);
@@ -11452,7 +11258,7 @@ test "renderTableForTranscript closes the styles and links of every line at ever
         var table = try assistant_presentation.parseTablePayload(alloc, source);
         defer table.deinit(alloc);
         for (1..81) |width| {
-            const out = try renderTableForTranscript(alloc, table, @intCast(width));
+            const out = try renderTableForTranscriptInterruptible(alloc, table, @intCast(width), null);
             defer alloc.free(out);
             try expectLinesClose(out);
         }
@@ -11561,7 +11367,7 @@ test "renderTableForTranscript breaks a long token instead of widening its colum
     // Check and Notes share the open width in proportion to their natural widths, and the long token breaks.
     try std.testing.expectEqualSlices(usize, &.{ 73, 13, 64 }, &widths);
 
-    const out = try renderTableForTranscript(alloc, table, 160);
+    const out = try renderTableForTranscriptInterruptible(alloc, table, 160, null);
     defer alloc.free(out);
     _ = try expectGridLines(out, 160);
     try std.testing.expect(std.mem.find(u8, out, "Pass (exit 0)") != null);
@@ -11582,7 +11388,7 @@ test "renderTableForTranscript never splits a word piece of up to 16 cells at 24
         defer table.deinit(alloc);
         for (24..241) |width| {
             const cols: u16 = @intCast(width);
-            const out = try renderTableForTranscript(alloc, table, cols);
+            const out = try renderTableForTranscriptInterruptible(alloc, table, cols, null);
             defer alloc.free(out);
             try expectLinesWithin(out, cols);
             const shown = try plainTableText(alloc, out);
@@ -11697,7 +11503,7 @@ test "a streamed word never moves to another row" {
             try processor.push(alloc, source[index .. index + 1], &committed);
             var tail: std.ArrayList(assistant_presentation.Event) = .empty;
             defer assistant_presentation.deinitEvents(alloc, &tail);
-            _ = try processor.renderProvisional(alloc, &tail);
+            _ = try processor.renderProvisionalWithPolicy(alloc, &tail, .decided);
             const rows = try streamedRowsForTest(alloc, committed.items, tail.items, cols);
             defer alloc.free(rows);
             defer freeRowsForTest(alloc, rows);
@@ -11733,7 +11539,7 @@ test "a streaming table never changes back to a wider layout" {
             text.clearRetainingCapacity();
             var tail: std.ArrayList(assistant_presentation.Event) = .empty;
             defer assistant_presentation.deinitEvents(alloc, &tail);
-            _ = try processor.renderProvisional(alloc, &tail);
+            _ = try processor.renderProvisionalWithPolicy(alloc, &tail, .decided);
             const shown = lastTableEvent(tail.items) orelse lastTableEvent(committed.items) orelse continue;
             if (shown.column_count == 0) continue;
             const columns = try alloc.alloc(table_layout.Column, shown.column_count);
@@ -11879,9 +11685,9 @@ test "renderEntriesToBytes preserves selected skill token spans through user car
 
 test "renderEntriesToBytes keeps current user rails scoped through reflow" {
     const alloc = std.testing.allocator;
-    user_message_card.setStyle(false, null);
-    user_message_card.setStyle(false, .{ .r = 20, .g = 80, .b = 140 });
-    defer user_message_card.setStyle(false, null);
+    user_message_card.applyTheme(shared_theme.builtin(false), null, true);
+    user_message_card.applyTheme(shared_theme.builtin(false), .{ .r = 20, .g = 80, .b = 140 }, true);
+    defer user_message_card.applyTheme(shared_theme.builtin(false), null, true);
 
     var entries: std.ArrayList(TranscriptEntry) = .empty;
     defer deinitTestEntries(&entries, alloc);
@@ -11920,14 +11726,14 @@ test "renderEntriesToBytes keeps current user rails scoped through reflow" {
 
 test "current compact rendering reflows user prompts without card background" {
     const alloc = std.testing.allocator;
-    user_message_card.setStyle(false, .{ .r = 20, .g = 80, .b = 140 });
-    defer user_message_card.setStyle(false, null);
+    user_message_card.applyTheme(shared_theme.builtin(false), .{ .r = 20, .g = 80, .b = 140 }, true);
+    defer user_message_card.applyTheme(shared_theme.builtin(false), null, true);
 
     var entries: std.ArrayList(TranscriptEntry) = .empty;
     defer deinitTestEntries(&entries, alloc);
     try appendUserTestEntry(&entries, alloc, 1, "minimal prompt");
 
-    const out = try renderEntriesWithOverridesToBytes(alloc, entries.items, 80, .{}, &.{});
+    const out = try renderEntriesToBytes(alloc, entries.items, 80, .{});
     defer alloc.free(out);
 
     try std.testing.expect(std.mem.startsWith(u8, out, shared_theme.fx_dark.user_card_marker_style ++ "┃\x1b[0m \x1b[1mminimal prompt"));
@@ -11937,18 +11743,18 @@ test "current compact rendering reflows user prompts without card background" {
 
 test "current compact rendering reflows user prompts with the fill after the rail when the message background is on" {
     const alloc = std.testing.allocator;
-    user_message_card.setStyle(false, .{ .r = 20, .g = 80, .b = 140 });
+    user_message_card.applyTheme(shared_theme.builtin(false), .{ .r = 20, .g = 80, .b = 140 }, true);
     user_message_card.setFillEnabled(true);
     defer {
         user_message_card.setFillEnabled(false);
-        user_message_card.setStyle(false, null);
+        user_message_card.applyTheme(shared_theme.builtin(false), null, true);
     }
 
     var entries: std.ArrayList(TranscriptEntry) = .empty;
     defer deinitTestEntries(&entries, alloc);
     try appendUserTestEntry(&entries, alloc, 1, "minimal prompt");
 
-    const out = try renderEntriesWithOverridesToBytes(alloc, entries.items, 80, .{}, &.{});
+    const out = try renderEntriesToBytes(alloc, entries.items, 80, .{});
     defer alloc.free(out);
 
     // The fill is the terminal background tinted toward white.
@@ -12071,7 +11877,7 @@ fn themedMarkerRows(alloc: Allocator, theme: shared_theme.Theme, source: []const
     if (cut == source.len) {
         try processor.flush(alloc, &committed);
     } else {
-        _ = try processor.renderProvisional(alloc, &tail);
+        _ = try processor.renderProvisionalWithPolicy(alloc, &tail, .decided);
     }
     return streamedRowsForTest(alloc, committed.items, tail.items, cols);
 }
@@ -12148,7 +11954,7 @@ test "rows with a character that no row holds draw on as many rows as they measu
 
         const diff = try std.mem.concat(alloc, u8, &.{ "\x1b[38;5;252m  │ \x1b[38;5;77m1 +\x1b[38;5;252m ", text, "\x1b[0m\n" });
         defer alloc.free(diff);
-        const reflowed = try reflowDiffBlock(alloc, diff, 1);
+        const reflowed = try reflowDiffBlockInterruptible(alloc, diff, 1, null);
         defer alloc.free(reflowed);
         try expectRowsDrawAsMeasured(reflowed, 1);
     }
@@ -12164,7 +11970,7 @@ test "only a character that no row holds draws as ?" {
     // From two columns on a row holds every character, and nothing draws at
     // zero, so rows keep their bytes.
     for ([_]u16{ 0, 2, 3, 8, 80 }) |cols| {
-        try std.testing.expect(try markUnfitCharacters(alloc, text, cols) == null);
+        try std.testing.expect(try markUnfitCharactersInterruptible(alloc, text, cols, null) == null);
         for ([_]TranscriptPresentation{ .compact, .full }) |presentation| {
             const block = try renderEntryToBlockForPresentation(alloc, raw.items[0], cols, .{}, presentation);
             defer block.deinit(alloc);
@@ -12173,18 +11979,18 @@ test "only a character that no row holds draws as ?" {
     }
 
     // The character and its marks draw as one `?`, in its style and its link.
-    const marked = (try markUnfitCharacters(alloc, text, 1)).?;
+    const marked = (try markUnfitCharactersInterruptible(alloc, text, 1, null)).?;
     defer alloc.free(marked);
     try std.testing.expectEqualStrings("\x1b[1m?\x1b[0m e\u{0301} ? ? \x1b]8;;https://x.example\x1b\\??\x1b]8;;\x1b\\", marked);
     // A line break, a carriage return, or a tab after it is not a mark.
-    const rows = (try markUnfitCharacters(alloc, "日\n本\u{0301}\r\nx\t漢\t", 1)).?;
+    const rows = (try markUnfitCharactersInterruptible(alloc, "日\n本\u{0301}\r\nx\t漢\t", 1, null)).?;
     defer alloc.free(rows);
     try std.testing.expectEqualStrings("?\n?\r\nx\t?\t", rows);
     // A keycap, which starts with an ASCII byte,
     // is one character; a digit or a `#` that no keycap follows stays.
     const keycaps = "1\u{fe0f}\u{20e3} \x1b[1m#\u{fe0f}\u{20e3}\x1b[0m*\u{fe0f}\u{20e3}9 #x";
-    for ([_]u16{ 0, 2, 80 }) |cols| try std.testing.expect(try markUnfitCharacters(alloc, keycaps, cols) == null);
-    const marked_keycaps = (try markUnfitCharacters(alloc, keycaps, 1)).?;
+    for ([_]u16{ 0, 2, 80 }) |cols| try std.testing.expect(try markUnfitCharactersInterruptible(alloc, keycaps, cols, null) == null);
+    const marked_keycaps = (try markUnfitCharactersInterruptible(alloc, keycaps, 1, null)).?;
     defer alloc.free(marked_keycaps);
     try std.testing.expectEqualStrings("? \x1b[1m?\x1b[0m?9 #x", marked_keycaps);
 
@@ -12196,7 +12002,7 @@ test "only a character that no row holds draws as ?" {
     for (own.items) |entry| for ([_]TranscriptPresentation{ .compact, .full }) |presentation| {
         const block = try renderEntryToBlockForPresentation(alloc, entry, 1, .{}, presentation);
         defer block.deinit(alloc);
-        try std.testing.expect(try markUnfitCharacters(alloc, block.bytes, 1) == null);
+        try std.testing.expect(try markUnfitCharactersInterruptible(alloc, block.bytes, 1, null) == null);
     };
 }
 
@@ -12216,27 +12022,27 @@ test "at one column, a mark after a tab goes with the character drawn as ?" {
     };
     for (cases) |case| {
         errdefer std.debug.print("text {f}\n", .{std.zig.fmtString(case.text)});
-        const marked = (try markUnfitCharacters(alloc, case.text, 1)).?;
+        const marked = (try markUnfitCharactersInterruptible(alloc, case.text, 1, null)).?;
         defer alloc.free(marked);
         try std.testing.expectEqualStrings(case.marked, marked);
     }
     // A character that fits keeps the mark after its tab.
-    try std.testing.expect(try markUnfitCharacters(alloc, "e\t\u{301}", 1) == null);
+    try std.testing.expect(try markUnfitCharactersInterruptible(alloc, "e\t\u{301}", 1, null) == null);
 }
 
 // Every raw entry, diff, notice, and
-// answered question goes through `markUnfitCharacters` at every width.
+// answered question goes through `markUnfitCharactersInterruptible` at every width.
 test "from two columns on, a row holds every character, so nothing reads the text for one it cannot hold" {
     const alloc = std.testing.allocator;
     const text = "日本 e\u{301} 👍🏽 🇯🇵 1\u{fe0f}\u{20e3}";
     for ([_]u16{ 0, 2, 3, 80, std.math.maxInt(u16) }) |cols| {
         errdefer std.debug.print("cols {d}\n", .{cols});
         const reads = display_width.unitReadsForTest();
-        try std.testing.expect(try markUnfitCharacters(alloc, text, cols) == null);
+        try std.testing.expect(try markUnfitCharactersInterruptible(alloc, text, cols, null) == null);
         try std.testing.expectEqual(reads, display_width.unitReadsForTest());
     }
     // One column reads it, and draws each character as `?`.
-    const marked = (try markUnfitCharacters(alloc, text, 1)).?;
+    const marked = (try markUnfitCharactersInterruptible(alloc, text, 1, null)).?;
     defer alloc.free(marked);
     try std.testing.expectEqualStrings("?? e\u{301} ? ? ?", marked);
 }
@@ -12245,7 +12051,7 @@ test "at one column, empty text, a byte that is not UTF-8, and a cut escape stay
     const alloc = std.testing.allocator;
     for ([_][]const u8{ "", "\xff", "\x1b", "\x1b[", "\x1b]8;;https://x.example" }) |text| {
         errdefer std.debug.print("text {f}\n", .{std.zig.fmtString(text)});
-        try std.testing.expect(try markUnfitCharacters(alloc, text, 1) == null);
+        try std.testing.expect(try markUnfitCharactersInterruptible(alloc, text, 1, null) == null);
     }
 }
 
@@ -13055,7 +12861,7 @@ test "a table on a screen of one or two columns polls within a bounded number of
         idle.noteReads();
         errdefer std.debug.print("widest gap {d} reads\n", .{idle.widest_gap});
         try std.testing.expect(idle.widest_gap <= 4 * quota);
-        const unpolled = try renderTableForTranscript(alloc, table, cols);
+        const unpolled = try renderTableForTranscriptInterruptible(alloc, table, cols, null);
         defer alloc.free(unpolled);
         try std.testing.expectEqualStrings(unpolled, polled);
     };

@@ -5002,6 +5002,10 @@ test.skipIf(!tmuxAvailable())(
             },
           },
         },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      // Emit write_file in the next step so Ctrl-O can open while the deferred shell runs.
+      fakeGatewaySse([
         {
           type: "tool-call",
           toolCallId: "ctrl-o-handoff-write",
@@ -5045,8 +5049,8 @@ test.skipIf(!tmuxAvailable())(
 
       await active.sendText("Run the prepared command and then write the file.");
       await active.waitForText("Would you like to run the following command?", TIMEOUT);
+      // Pressing `1` submits immediately; write_file runs in the next step so Ctrl-O can open first.
       await active.sendKeys("1");
-      await active.sendKeys("Enter");
       await active.waitForText("Running", TIMEOUT);
       await active.sendKeys("C-o");
       await writtenBytesHolding(tapePath, "Ctrl-O's alternate screen", (bytes) =>
@@ -5430,6 +5434,10 @@ test.skipIf(!tmuxAvailable())(
             },
           },
         },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      // Emit write_file in the next step so Ctrl-O can open while the deferred shell runs.
+      fakeGatewaySse([
         {
           type: "tool-call",
           toolCallId: "ctrl-o-pressure-write",
@@ -5499,8 +5507,8 @@ test.skipIf(!tmuxAvailable())(
 
       await active.sendText("Run the prepared streaming command and file review.");
       await active.waitForText("Would you like to run the following command?", TIMEOUT);
+      // Pressing `1` submits immediately; write_file runs in the next step so Ctrl-O can open first.
       await active.sendKeys("1");
-      await active.sendKeys("Enter");
       await active.waitForPane(
         (pane) =>
           pane.includes("Running printf, sleep, printf") &&
@@ -5654,7 +5662,7 @@ test.skipIf(!tmuxAvailable())(
       expect(finalPane).not.toContain("Apply this change?");
       expect(finalPane).not.toContain(questionAnswerInstruction);
       expect(finalPane).not.toContain(questionCancelInstruction);
-      expect(gateway.requests).toHaveLength(5);
+      expect(gateway.requests).toHaveLength(6);
 
       await active.sendLiteralText(composerProbe);
       await active.waitForText(composerProbe, TIMEOUT);

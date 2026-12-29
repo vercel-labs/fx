@@ -8,7 +8,7 @@ const std = @import("std");
 
 /// Chats whose totals are kept at once. A chat opened while the table is
 /// full keeps none, and its trace says that its totals are unknown.
-pub const capacity: usize = 32;
+const capacity: usize = 32;
 
 pub fn ChatTotals(comptime Totals: type) type {
     return struct {
@@ -52,10 +52,6 @@ pub fn ChatTotals(comptime Totals: type) type {
                 if (entry == chat) return self.totals[index];
             }
             return null;
-        }
-
-        pub fn clear(self: *Self) void {
-            self.chats = @splat(0);
         }
 
         fn indexOf(self: *const Self, chat: u64) ?usize {

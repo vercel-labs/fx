@@ -60,7 +60,7 @@ pub const List = struct {
         list.slots.deinit(gpa);
     }
 
-    pub fn clear(list: *List) void {
+    fn clear(list: *List) void {
         list.bytes.clearRetainingCapacity();
         list.spans.clearRetainingCapacity();
         list.slots.clearRetainingCapacity();
@@ -120,7 +120,6 @@ pub const List = struct {
 };
 
 pub const Added = struct {
-    added: u32 = 0,
     /// Tools with no `name`, an empty or non-string one, or whose `inputSchema` isn't an object. Such a tool takes no
     /// name, so a later tool of the same name is kept.
     invalid: u32 = 0,
@@ -135,13 +134,11 @@ pub const Added = struct {
     unreadable: u32 = 0,
     /// Tools named like one kept earlier: the first tool that passes the structure check and the host's reading wins.
     duplicate: u32 = 0,
-    /// Over HTTP, tools with an invalid `x-mcp-header`; the first
-    /// one is named, for the warning the spec asks for.
+    /// Over HTTP, tools with an invalid `x-mcp-header`.
     bad_headers: u32 = 0,
     /// Of `bad_headers`, the tools whose check gave up for size: a schema nested or branching past what it handles.
     /// They are over a limit, not wrong.
     header_limit: u32 = 0,
-    first_bad: ?struct { name: []const u8, reason: http_headers.Invalid } = null,
 
     /// What this page left out, by reason.
     pub fn dropped(a: Added) Dropped {
@@ -252,7 +249,7 @@ pub const Refusal = enum {
     /// A 2xx answer sent with a content type that is not JSON.
     not_json,
 
-    pub fn words(refusal: Refusal) []const u8 {
+    fn words(refusal: Refusal) []const u8 {
         return switch (refusal) {
             .error_reply => "the server answered the list with an error",
             .not_complete => "the server's answer was not a finished list",
@@ -372,7 +369,6 @@ pub const Store = struct {
                 if (http_headers.annotations(schema, &annotations)) |_| {} else |reason| {
                     added.bad_headers += 1;
                     if (reason == error.TooMany or reason == error.Malformed) added.header_limit += 1;
-                    if (added.first_bad == null) added.first_bad = .{ .name = name, .reason = reason };
                     continue;
                 }
             }
@@ -390,7 +386,6 @@ pub const Store = struct {
                 .name_len = @intCast(name.len),
             });
             list.place(list.len() - 1);
-            added.added += 1;
         }
         store.cursor.clearRetainingCapacity();
         store.has_cursor = page.next_cursor != null;
@@ -587,10 +582,11 @@ test "gathers valid tools, skipping malformed ones and later duplicates" {
         \\{"name":"b"},{"name":"c","inputSchema":null},7,{"name":"\u0064","inputSchema":{}},
         \\{"name":"a","inputSchema":{}},{"name":"d","name":"e","inputSchema":{}}],"nextCursor":"p2"}
     ));
-    try testing.expectEqual(Added{ .added = 1, .invalid = 3, .escaped_name = 1, .unreadable = 1, .repeated_field = 1, .duplicate = 1 }, first);
+    try testing.expectEqual(Added{ .invalid = 3, .escaped_name = 1, .unreadable = 1, .repeated_field = 1, .duplicate = 1 }, first);
+    try testing.expectEqual(@as(usize, 1), store.gathering.len());
     try testing.expectEqualStrings("\"p2\"", store.nextCursor().?);
     const second = try store.addPage(testing.allocator, try parsePage("{\"tools\":[{\"description\":\"x\",\"name\":\"b\",\"inputSchema\":{}},{\"name\":\"a\",\"inputSchema\":{}}]}"));
-    try testing.expectEqual(Added{ .added = 1, .duplicate = 1 }, second);
+    try testing.expectEqual(Added{ .duplicate = 1 }, second);
     try testing.expectEqual(@as(?[]const u8, null), store.nextCursor());
     try testing.expectEqual(@as(usize, 0), store.current.len());
     store.publish();
@@ -621,7 +617,8 @@ test "a tool whose inputSchema is missing or no object is skipped and takes no n
         var page: [192]u8 = undefined;
         const text = try std.mem.print(&page, "{{\"tools\":[{s},{{\"name\":\"a\",\"description\":\"the good one\",\"inputSchema\":{{\"type\":\"object\"}}}}]}}", .{bad});
         const added = try store.addPage(testing.allocator, try parsePage(text));
-        try testing.expectEqual(Added{ .added = 1, .invalid = 1 }, added);
+        try testing.expectEqual(Added{ .invalid = 1 }, added);
+        try testing.expectEqual(@as(usize, 1), store.gathering.len());
         store.publish();
         try testing.expect(std.mem.find(u8, store.current.find("a").?.raw, "the good one") != null);
     }
@@ -648,7 +645,7 @@ test "a name written with an escape is left out as its own reason, and the tools
         const page = try testing.allocator.print("{{\"tools\":[{s},{s}]}}", .{ case.tool, good_echo });
         defer testing.allocator.free(page);
         const added = try store.addPage(testing.allocator, try parsePage(page));
-        try testing.expectEqual(Added{ .added = 1, .invalid = case.invalid, .escaped_name = case.escaped_name }, added);
+        try testing.expectEqual(Added{ .invalid = case.invalid, .escaped_name = case.escaped_name }, added);
         const left = added.dropped();
         try testing.expectEqual(case.escaped_name, left.counts[@backingInt(Drop.escaped_name)]);
         try testing.expectEqual(case.invalid, left.counts[@backingInt(Drop.unnamed)]);
@@ -671,7 +668,7 @@ test "a tool whose escaped name decodes to the name of a good tool takes no name
         defer store.deinit(testing.allocator);
         const added = try gatherJudged(&store, tools_text);
         // Counted by its own reason and never as `duplicate`: the two names are different bytes to fx.
-        try testing.expectEqual(Added{ .added = 1, .escaped_name = 1 }, added);
+        try testing.expectEqual(Added{ .escaped_name = 1 }, added);
         store.publish();
         try testing.expectEqual(@as(usize, 1), store.current.len());
         try testing.expectEqualStrings(good_echo, store.current.find("echo").?.raw);
@@ -682,7 +679,7 @@ test "an escaped name is left out before the host's reading is asked, and by its
     var store: Store = .{ .judge = test_judge };
     defer store.deinit(testing.allocator);
     const added = try gatherJudged(&store, "{\"name\":\"n\\u006fpe\",\"description\":\"nope\",\"inputSchema\":{}}," ++ good_echo);
-    try testing.expectEqual(@as(u32, 1), added.added);
+    try testing.expectEqual(@as(usize, 1), store.gathering.len());
     try testing.expectEqual(@as(u32, 1), added.escaped_name);
     try testing.expectEqual(@as(u32, 0), added.refused.total());
 }
@@ -706,7 +703,7 @@ test "a large list over pages: each tool is found as first listed, and a later o
             }
             try page.writer.writeAll("]}");
             const added = try store.addPage(gpa, try parsePage(page.written()));
-            try testing.expectEqual(Added{ .added = if (p == 1) 1500 else 3000, .duplicate = if (p == 1) 1500 else 0 }, added);
+            try testing.expectEqual(Added{ .duplicate = if (p == 1) 1500 else 0 }, added);
         }
         // The second round gathers again into the memory the first left.
         if (round == 0) store.discard() else store.publish();
@@ -735,14 +732,14 @@ test "over HTTP, tools with an invalid x-mcp-header are dropped; the others stay
         \\{"name":"invalid_object","inputSchema":{"properties":{"d":{"type":"object","x-mcp-header":"Data"}}}}]}
     );
     const added = try store.addPage(testing.allocator, page);
-    try testing.expectEqual(@as(u32, 1), added.added);
+    try testing.expectEqual(@as(usize, 1), store.gathering.len());
     try testing.expectEqual(@as(u32, 2), added.bad_headers);
-    try testing.expectEqualStrings("invalid_space", added.first_bad.?.name);
-    try testing.expectEqual(error.NotToken, added.first_bad.?.reason);
+    try testing.expect(store.gathering.find("valid_tool") != null);
     // Over stdio the same page keeps every tool.
     var stdio: Store = .{};
     defer stdio.deinit(testing.allocator);
-    try testing.expectEqual(@as(u32, 3), (try stdio.addPage(testing.allocator, page)).added);
+    _ = try stdio.addPage(testing.allocator, page);
+    try testing.expectEqual(@as(usize, 3), stdio.gathering.len());
 }
 
 test "a page whose memory runs out leaves the store usable" {
@@ -882,7 +879,6 @@ test "a tool the host's reading leaves out takes no name: the first tool that bo
         var store: Store = .{ .judge = test_judge };
         defer store.deinit(testing.allocator);
         const added = try gatherJudged(&store, order.tools);
-        try testing.expectEqual(@as(u32, 1), added.added);
         try testing.expectEqual(@as(u32, order.duplicate), added.duplicate);
         try testing.expectEqual(@as(u32, order.refused), added.refused.counts[@backingInt(Drop.unusable)]);
         try expectKept(&store, "first", 1);
@@ -897,11 +893,9 @@ test "a tool the host's reading leaves out takes no name: the first tool that bo
 test "tools the host's reading leaves out on one page leave the name to a good tool of a later page" {
     var store: Store = .{ .judge = test_judge };
     defer store.deinit(testing.allocator);
-    const first = try gatherJudged(&store, nope_a);
-    try testing.expectEqual(@as(u32, 0), first.added);
+    _ = try gatherJudged(&store, nope_a);
     try testing.expectEqual(@as(usize, 0), store.gathering.len());
     const second = try gatherJudged(&store, good_a ++ "," ++ other_a);
-    try testing.expectEqual(@as(u32, 1), second.added);
     try testing.expectEqual(@as(u32, 1), second.duplicate);
     try expectKept(&store, "first", 1);
 }
@@ -910,7 +904,6 @@ test "a store with no judge keeps the first tool of a name that passes the struc
     var store: Store = .{};
     defer store.deinit(testing.allocator);
     const added = try gatherJudged(&store, nope_a ++ "," ++ good_a);
-    try testing.expectEqual(@as(u32, 1), added.added);
     try testing.expectEqual(@as(u32, 1), added.duplicate);
     try testing.expectEqual(@as(u32, 0), added.refused.total());
     try expectKept(&store, "nope", 1);
@@ -930,7 +923,7 @@ test "a reason the host gives is the reason a tool is counted by, over any limit
     defer store.deinit(testing.allocator);
     const huge = "{\"name\":\"b\",\"description\":\"huge\",\"inputSchema\":{}}";
     const added = try gatherJudged(&store, huge ++ "," ++ nope_a);
-    try testing.expectEqual(@as(u32, 0), added.added);
+    try testing.expectEqual(@as(usize, 0), store.gathering.len());
     try testing.expectEqual(@as(u32, 1), added.dropped().counts[@backingInt(Drop.over_limit)]);
     try testing.expectEqual(@as(u32, 1), added.dropped().counts[@backingInt(Drop.unusable)]);
 }

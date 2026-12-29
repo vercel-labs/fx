@@ -650,9 +650,6 @@ pub fn Runtime(comptime App: type) type {
             {
                 if (app.auth.apiKeyEntryActive()) return "update is unavailable during API key entry";
             }
-            if (comptime @hasField(App, "subagents")) {
-                if (app.subagents.isViewActive()) return "close the subagent view before updating";
-            }
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 if (agent.session_persistence.session_picker.active) return "close the session picker before updating";
             }
@@ -827,7 +824,6 @@ fn currentExecutablePathDefault(
 
 const TestUpgrader = struct {
     state: auto_upgrade.State = .idle,
-    stop_count: usize = 0,
     render_dirty: bool = false,
     restart: auto_upgrade.RestartWait = .none,
     held_prompt_noted: bool = false,
@@ -839,10 +835,6 @@ const TestUpgrader = struct {
 
     fn getState(self: *TestUpgrader) auto_upgrade.State {
         return self.state;
-    }
-
-    fn stop(self: *TestUpgrader) void {
-        self.stop_count += 1;
     }
 
     fn cancelRestart(self: *TestUpgrader) void {
@@ -867,7 +859,6 @@ const TestWorker = struct {
     queued_count: usize = 0,
     /// Whether the queue holds only prompts the session keeps whole.
     queue_survives_restart: bool = true,
-    shutdown_count: usize = 0,
 
     pub fn queuedPromptCount(self: *const TestWorker) usize {
         return self.queued_count;
@@ -875,10 +866,6 @@ const TestWorker = struct {
 
     pub fn queuedWorkSurvivesRestart(self: *const TestWorker) bool {
         return self.queue_survives_restart;
-    }
-
-    fn requestShutdown(self: *TestWorker) void {
-        self.shutdown_count += 1;
     }
 };
 
@@ -952,14 +939,6 @@ const TestAuth = struct {
 
     pub fn pickerView(self: *const TestAuth) struct { active: bool = false } {
         return .{ .active = self.picker_active };
-    }
-};
-
-const TestSubagents = struct {
-    view_active: bool = false,
-
-    pub fn isViewActive(self: *const TestSubagents) bool {
-        return self.view_active;
     }
 };
 
@@ -1048,7 +1027,6 @@ const TestApp = struct {
         }
     } = .{},
     auth: TestAuth = .{},
-    subagents: TestSubagents = .{},
     terminal: TestTerminal = .{},
     terminal_client: TestTerminalClient = .{},
     shell: TestShell = .{},
@@ -2228,19 +2206,6 @@ test "app_upgrade_runtime auto-restart holds during API key entry" {
     try expectAutoRestartHeldUntilCleared(&app, struct {
         fn clear(target: *TestApp) void {
             target.auth.api_key_entry = false;
-        }
-    }.clear);
-}
-
-test "app_upgrade_runtime auto-restart holds while subagent view is open" {
-    var app = TestApp{ .alloc = std.testing.allocator };
-    defer app.deinit();
-    app.upgrader.state = .ready;
-    app.subagents.view_active = true;
-
-    try expectAutoRestartHeldUntilCleared(&app, struct {
-        fn clear(target: *TestApp) void {
-            target.subagents.view_active = false;
         }
     }.clear);
 }

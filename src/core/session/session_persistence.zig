@@ -1160,7 +1160,7 @@ pub const SessionPickerOpen = struct {
 
         /// The session the read opens: the fork a `fork` request made, or
         /// the one the picker chose. Only the worker calls it before `done`.
-        pub fn openId(self: *const Task) []const u8 {
+        fn openId(self: *const Task) []const u8 {
             return self.forked_id orelse self.request.session_id;
         }
 
@@ -2077,7 +2077,7 @@ pub const PendingCancelledCommand = struct {
 
 /// The boundaries of the older compaction cycles, found walking back from
 /// the held one as Ctrl+O reads older, so each cycle is found once.
-pub const TranscriptArchiveBoundaries = struct {
+const TranscriptArchiveBoundaries = struct {
     /// The newest compaction, and whether the transcript window held the
     /// cycle before it, when the walk started: a change starts it over.
     key: ?struct { newest: session_adapter.LogCursor, holds_previous: bool } = null,
@@ -2311,7 +2311,7 @@ pub const TranscriptArchiveRead = struct {
     /// are dropped, the log keeps them, and the task goes on `retired_head`
     /// until it ended. Nothing reads its result: `completed` sees only the
     /// newer read.
-    pub fn cancel(self: *TranscriptArchiveRead) void {
+    fn cancel(self: *TranscriptArchiveRead) void {
         const task = self.task orelse return;
         self.task = null;
         task.cancel_requested.store(true, .release);
@@ -2327,7 +2327,7 @@ pub const TranscriptArchiveRead = struct {
     }
 
     /// Frees each retired read that ended. The await finds its task done.
-    pub fn reapRetired(self: *TranscriptArchiveRead) void {
+    fn reapRetired(self: *TranscriptArchiveRead) void {
         var prev: ?*Task = null;
         var curr = self.retired_head;
         while (curr) |task| {
@@ -2651,11 +2651,6 @@ pub const PendingInputRestore = struct {
 
     const alloc = std.heap.c_allocator;
 
-    pub fn isActive(self: *const PendingInputRestore) bool {
-        if (comptime !runtime_profile.host.durable_sessions) return false;
-        return self.state != .idle;
-    }
-
     pub fn needsFastPoll(self: *const PendingInputRestore) bool {
         if (comptime !runtime_profile.host.durable_sessions) return false;
         return switch (self.state) {
@@ -2723,7 +2718,7 @@ pub const PendingInputRestore = struct {
         }
     }
 
-    pub fn abandonActive(self: *PendingInputRestore, reason: []const u8) void {
+    fn abandonActive(self: *PendingInputRestore, reason: []const u8) void {
         if (comptime !runtime_profile.host.durable_sessions) return;
         switch (self.state) {
             .idle => return,
@@ -5114,7 +5109,7 @@ test "a handed-off draft save task keeps draft.lock until it ends so another win
         try std.testing.expectEqualStrings("stale from closed", kept.text);
 
         // Even before reapHandedOffTasks, the resumed window saves new work without overwrite.
-        resumed.flushForExit("new window draft", &.{}, &.{}, 64 * 1024, 4_000);
+        resumed.flushForExitBefore("new window draft", &.{}, &.{}, 64 * 1024, 4_000, null);
         awaitHandedOffTasks(null);
         try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
 
@@ -5188,7 +5183,7 @@ test "resuming a saved session right after /close before reap restores the draft
     reapHandedOffTasks();
     try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
 
-    resumed.flushForExit("new work in window 2", &.{}, &.{}, 64 * 1024, 4_000);
+    resumed.flushForExitBefore("new work in window 2", &.{}, &.{}, 64 * 1024, 4_000, null);
     resumed.deinit();
 
     var verify: draft_saver.DraftSaver = .{ .alloc = alloc };

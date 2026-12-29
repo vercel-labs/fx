@@ -7,13 +7,24 @@
 \* any folder with or without hidden folders. A search reuses the snapshot
 \* only when its stamps are unchanged (here: the same files), its format is
 \* current, and the root is the workspace or a folder the walk entered;
-\* otherwise it scans the root. Every answer must list what the folder holds
-\* and note exactly the entries skipped by name, so no file goes missing
-\* without its name in the note. See SkipNoteRules.tla for the rules and the
-\* Bug values.
+\* otherwise it scans the root.
+\*
+\* A filtered search (Filtered = TRUE, glob's pattern with a root folder
+\* filter) has a set Pass of files the filter keeps and MatchNames of
+\* top-level folder names the pattern can match. A fresh filtered scan
+\* prunes top-level folders whose names are not in MatchNames and lists only
+\* files in Pass: its listing is exactly the entries that pass the filter,
+\* and its note names exactly the skipped entries outside pruned folders.
+\* A pruned tree is never saved (NoPrunedSnapshot). A saved complete list
+\* (unpruned) may still be reused for a filtered search: its file list is
+\* filtered by Pass, but its note can still name skipped entries inside
+\* folders a fresh walk would prune; both notes are allowed on reuse, as
+\* noted in SkipNoteRules.tla. An unfiltered search keeps the old rules:
+\* every answer lists what the folder holds and notes exactly the entries
+\* skipped by name, so no file goes missing without its name in the note.
 EXTENDS SkipNoteRules
 
-CONSTANTS Folders, Files, Mutable
+CONSTANTS Folders, Files, Mutable, Filtered, Pass, MatchNames
 
 Paths == Folders \cup Files
 NoSnapshot == [kind |-> "none"]
@@ -37,9 +48,14 @@ Edit(p) ==
     /\ UNCHANGED <<repo, snap, out>>
 
 WorkspaceScan == Scan(repo, fs, Files, Folders, <<>>)
-\* file_index loadGeneration saves the workspace's tree.
+\* file_index loadGeneration saves the workspace's unfiltered tree. A pruned
+\* (dir-filtered) tree is never saved; the "saves_pruned" mistake saves one.
+SavedWorkspace ==
+    IF Bug = "saves_pruned"
+    THEN FilteredScan(repo, fs, Files, Folders, <<>>, Pass, MatchNames)
+    ELSE WorkspaceScan
 Save ==
-    /\ snap' = [kind |-> "tree", version |-> 4, fs |-> fs, tree |-> Saved(WorkspaceScan)]
+    /\ snap' = [kind |-> "tree", version |-> 4, fs |-> fs, tree |-> Saved(SavedWorkspace)]
     /\ UNCHANGED <<repo, fs, out>>
 \* An older fx saves its v3 snapshot to the same file.
 SaveOld ==
@@ -59,8 +75,8 @@ Reusable(root) ==
 Search(root, keep) ==
     /\ root = <<>> \/ root \in fs \cap Folders
     /\ LET reuse == Reusable(root)
-           tree == IF reuse THEN snap.tree ELSE Scan(repo, fs, Files, Folders, root)
-           a == Answer(repo, tree, root, keep)
+           tree == IF reuse THEN snap.tree ELSE Scanned(repo, fs, Files, Folders, root, Filtered, Pass, MatchNames)
+           a == Answer(repo, tree, root, keep, Filtered, Pass)
        IN out' = [kind |-> "answer", root |-> root, keep |-> keep, fs |-> fs,
                   reused |-> reuse, files |-> a.files, note |-> a.note]
     /\ UNCHANGED <<repo, fs, snap>>
@@ -82,25 +98,36 @@ TypeOK ==
     /\ snap.kind \in {"none", "tree", "garbage"}
     /\ out.kind \in {"none", "answer"}
 
-\* The listing holds exactly the files a fresh scan of the root lists.
+\* The listing holds exactly the files that pass the filter (a filtered
+\* search) or exactly the files a fresh scan of the root lists (unfiltered).
 ListingHonest ==
-    Answered => out.files = TrueFiles(repo, out.fs, Files, out.root, out.keep)
+    Answered => out.files = TrueFiles(repo, out.fs, Files, out.root, out.keep, Filtered, Pass)
 
-\* The note counts and names exactly the entries skipped by name below the
-\* root that the listing would otherwise have shown.
+\* For a filtered search the fresh note counts and names exactly the skipped
+\* entries outside pruned folders; a reused complete snapshot may also name
+\* skipped entries inside pruned folders, because its saved tree was never
+\* pruned. An unfiltered search keeps the old exact rule.
 NoteHonest ==
-    Answered => out.note = TrueNote(repo, out.fs, out.root, out.keep)
+    Answered =>
+        IF ~Filtered THEN out.note = TrueNote(repo, out.fs, out.root, out.keep)
+        ELSE IF out.reused
+            THEN out.note = TrueFilteredNote(repo, out.fs, Folders, out.root, out.keep, MatchNames)
+              \/ out.note = TrueNote(repo, out.fs, out.root, out.keep)
+        ELSE out.note = TrueFilteredNote(repo, out.fs, Folders, out.root, out.keep, MatchNames)
 
-\* No file under the root goes missing without a name on its way down in
-\* the note.
+\* No file that the listing should show goes missing without a name on its
+\* way down in the note.
 NothingSilent ==
     Answered =>
         \A f \in out.fs \cap Files :
-            (Under(out.root, f) /\ (out.keep \/ ~HiddenBelow(out.root, f)) /\ f \notin out.files)
+            (Under(out.root, f) /\ (out.keep \/ ~HiddenBelow(out.root, f)) /\ (~Filtered \/ f \in Pass) /\ f \notin out.files)
                 => Below(out.root, f) \cap out.note.names # {}
 
 \* Inside a repository git's rules decide, so there is never a note.
 NoNoteInRepository == (Answered /\ repo) => out.note.count = 0
+
+\* A pruned tree (Tree.dir_filtered) is never saved; saveSnapshot refuses it.
+NoPrunedSnapshot == snap.kind /= "tree" \/ ~snap.tree.pruned
 
 \* The fixture for the configs. `app/dist` is a file: the names skip files
 \* too. `build/dist` sits inside a skipped folder. `.next` is a hidden
@@ -112,4 +139,10 @@ CheckFiles ==
     {<<"src", "a">>, <<"build", "b">>, <<"build", "dist", "c">>, <<"app", "d">>,
      <<"app", "build", "e">>, <<"app", "dist">>, <<".next", "f">>, <<".cache", "dist", "g">>}
 CheckMutable == {<<"src", "a">>, <<"build", "b">>, <<"app", "build">>, <<"app", "build", "e">>}
+\* A filtered search keeps src and app; its pattern cannot match the other
+\* top-level folder names. `.cache/dist` is a skipped entry inside the pruned
+\* `.cache` folder, so a fresh note omits it while a saved snapshot may name it.
+CheckPass == {<<"src", "a">>, <<"app", "d">>}
+CheckMatchNames == {"src", "app"}
+EmptySet == {}
 ====

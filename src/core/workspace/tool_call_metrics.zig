@@ -21,6 +21,7 @@ const tool_result_display = @import("../tooling/tool_result_display.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const chat_totals = @import("../shared/chat_totals.zig");
+const network_metrics = @import("network_metrics.zig");
 
 pub const max_name_len: usize = 64;
 pub const max_args_len: usize = 1200;
@@ -405,7 +406,7 @@ pub const LifetimeStats = struct {
     outcome_counts: [@typeInfo(ToolCallOutcome).@"enum".field_names.len]u64 = @splat(0),
     total_duration_ms: u64 = 0,
 
-    pub fn countFor(self: *const LifetimeStats, outcome: ToolCallOutcome) u64 {
+    fn countFor(self: *const LifetimeStats, outcome: ToolCallOutcome) u64 {
         return self.outcome_counts[@backingInt(outcome)];
     }
 
@@ -421,7 +422,7 @@ var chat_lifetimes: chat_totals.ChatTotals(LifetimeStats) = .{};
 
 /// Records a metric whose payloads were set one by one; one that may hold a
 /// fetch's URL keeps none (`omitsPayloads`), decided before the lock.
-pub fn record(call: ToolCallMetric) void {
+fn record(call: ToolCallMetric) void {
     var stored_call = call;
     const truncated_uninspected = stored_call.args_total_bytes > stored_call.args_len and
         !stored_call.args_checked_full and
@@ -436,7 +437,6 @@ pub fn record(call: ToolCallMetric) void {
     defer mutex.unlock(zio);
     recordLocked(stored_call);
 }
-
 fn recordLocked(stored_call: ToolCallMetric) void {
     ring[head] = stored_call;
     head = (head + 1) % ring_capacity;
@@ -558,33 +558,16 @@ pub fn recordResult(input: ToolCallRecord) void {
 }
 
 pub fn snapshot(out: []ToolCallMetric) usize {
-    const zio = io_mod.getIo();
-    mutex.lockUncancelable(zio);
-    defer mutex.unlock(zio);
-    const n = @min(stored, out.len);
-    var i: usize = 0;
-    while (i < n) : (i += 1) {
-        const idx = (head + ring_capacity - n + i) % ring_capacity;
-        out[i] = ring[idx];
-    }
-    return n;
+    return network_metrics.snapshotRing(ToolCallMetric, ring_capacity, &mutex, &ring, &head, &stored, out);
 }
 
 /// Copies the newest kept failures into `out`, oldest first.
 pub fn snapshotFailures(out: []FailedToolCall) usize {
-    const zio = io_mod.getIo();
-    mutex.lockUncancelable(zio);
-    defer mutex.unlock(zio);
-    const n = @min(failures_stored, out.len);
-    var i: usize = 0;
-    while (i < n) : (i += 1) {
-        const idx = (failures_head + failure_ring_capacity - n + i) % failure_ring_capacity;
-        out[i] = failures[idx];
-    }
-    return n;
+    return network_metrics.snapshotRing(FailedToolCall, failure_ring_capacity, &mutex, &failures, &failures_head, &failures_stored, out);
 }
 
-pub fn reset() void {
+pub fn resetForTest() void {
+    if (comptime !builtin.is_test) @compileError("resetForTest is test-only");
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
     defer mutex.unlock(zio);
@@ -593,11 +576,7 @@ pub fn reset() void {
     failures_head = 0;
     failures_stored = 0;
     lifetime = .{};
-    chat_lifetimes.clear();
-}
-
-pub fn resetForTest() void {
-    reset();
+    chat_lifetimes.chats = @splat(0);
 }
 
 test "tool call ring keeps last N records in chronological order" {
@@ -610,7 +589,7 @@ test "tool call ring keeps last N records in chronological order" {
         call.setName("read_file");
         call.setArgs("{}");
         call.setResult("ok");
-        record(call);
+        recordLocked(call);
     }
 
     var buf: [ring_capacity]ToolCallMetric = undefined;
@@ -627,11 +606,13 @@ test "args and result are truncated and total length tracked" {
     const huge_len: usize = @as(usize, @max(max_args_len, max_result_len)) + 200;
     var huge: [huge_len]u8 = undefined;
     @memset(&huge, 'a');
-    var call: ToolCallMetric = .{};
-    call.setName("read_file");
-    call.setArgs(&huge);
-    call.setResult(&huge);
-    record(call);
+    recordResult(.{
+        .name = "read_file",
+        .arguments_json = &huge,
+        .model_output = &huge,
+        .outcome = .succeeded,
+        .started_at_ms = io_mod.milliTimestamp(),
+    });
 
     var buf: [1]ToolCallMetric = undefined;
     const n = snapshot(&buf);
@@ -654,7 +635,7 @@ test "lifetime stats count every outcome and survive ring eviction" {
             .outcome = if (i % 4 == 0) .rejected else .succeeded,
         };
         call.setName("shell");
-        record(call);
+        recordLocked(call);
     }
 
     const stats = lifetimeStats();
@@ -985,7 +966,7 @@ test "a session reset clears the failure ring" {
     defer resetForTest();
 
     recordTestCall("shell", .command_failed, "before_reset", "{}", "exit 1");
-    reset();
+    resetForTest();
     const kept = try snapshotFailuresForTest();
     defer freeFailuresForTest(kept);
     try std.testing.expectEqual(@as(usize, 0), kept.len);
@@ -1008,7 +989,7 @@ test "the rings match a reference list on seeded random sequences" {
     while (seed < 64) : (seed += 1) {
         var prng = std.Random.DefaultPrng.init(seed);
         const random = prng.random();
-        reset();
+        resetForTest();
         reference.clearRetainingCapacity();
         reference_failures.clearRetainingCapacity();
         const steps = random.uintAtMost(u32, 300);
@@ -1016,7 +997,7 @@ test "the rings match a reference list on seeded random sequences" {
         while (step < steps) : (step += 1) {
             const roll = random.uintLessThan(u8, 100);
             if (roll == 0) {
-                reset();
+                resetForTest();
                 reference.clearRetainingCapacity();
                 reference_failures.clearRetainingCapacity();
                 continue;
