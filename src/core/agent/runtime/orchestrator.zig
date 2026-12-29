@@ -852,7 +852,7 @@ const PeerMailPersistence = struct {
         if (!self.hasAny()) return;
         if (deps.sync_session_log) |sync| {
             sync(deps.ctx) catch |err| {
-                debug_trace.logf("session", "event=peer_mail_sync_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("session", "event=peer_mail_sync_failed err={t}", .{err});
                 return;
             };
         }
@@ -863,7 +863,7 @@ const PeerMailPersistence = struct {
         self: *PeerMailPersistence,
         deps: *const AgentRuntimeDeps,
         finalization: *TurnFinalizationGuard,
-        job: QueuedPrompt,
+        job: *const QueuedPrompt,
         current_turn_messages: []const ChatMessage,
         attempted_start_write: bool,
     ) void {
@@ -880,8 +880,8 @@ const PeerMailPersistence = struct {
         if (attempted_start_write) {
             if (finalization.prompt_unsaved) return;
         } else {
-            persistTurnSoFar(deps, finalization, &job, current_turn_messages) catch |err| {
-                debug_trace.logf("session", "event=peer_mail_persist_failed err={s}", .{@errorName(err)});
+            persistTurnSoFar(deps, finalization, job, current_turn_messages) catch |err| {
+                debug_trace.logf("session", "event=peer_mail_persist_failed err={t}", .{err});
                 return;
             };
         }
@@ -896,7 +896,7 @@ const PeerMailPersistence = struct {
     ) void {
         if (!self.hasAny()) return;
         const job = self.job orelse return;
-        self.ackAfterStart(deps, finalization, job.*, current_turn_messages, false);
+        self.ackAfterStart(deps, finalization, job, current_turn_messages, false);
     }
 };
 
@@ -13879,7 +13879,7 @@ fn processQueuedPromptInner(
     if (should_persist_start) {
         persistPromptAtStart(deps, finalization, &job, within_turn_suffix.items);
     }
-    peer_mail.ackAfterStart(deps, finalization, job, within_turn_suffix.items, should_persist_start);
+    peer_mail.ackAfterStart(deps, finalization, &job, within_turn_suffix.items, should_persist_start);
     if (deps.start_workspace_capture) |start| start(deps.ctx, fresh, .capture);
     // The turn owns the start capture's task: however it ends, failed or
     // paused before any tool and before any end capture included, the

@@ -810,7 +810,11 @@ pub fn scopeId(buf: *[max_scope_bytes]u8) ?[]const u8 {
         const ns_fd = rawOpenAt(system.AT.FDCWD, "/proc/self/ns/pid", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch return null;
         defer _ = system.close(ns_fd);
         const ns_info = statFd(ns_fd) catch return null;
-        return std.mem.print(buf, "{s}-{d}", .{ boot32, ns_info.ino }) catch null;
+        var w: Io.Writer = .fixed(buf);
+        w.writeAll(boot32) catch return null;
+        w.writeByte('-') catch return null;
+        w.printInt(ns_info.ino, 10, .lower, .{}) catch return null;
+        return w.buffered();
     } else {
         return null;
     }
@@ -900,6 +904,16 @@ pub fn randomHex16(io: Io, out: *[16]u8) void {
     var bytes: [8]u8 = undefined;
     io.random(&bytes);
     out.* = std.fmt.bytesToHex(bytes, .lower);
+}
+
+/// Writes `parts` sequentially into `buf`, returning the written slice or
+/// `error.NoSpaceLeft` if the total length exceeds `buf.len`.
+pub fn concatBuf(buf: []u8, parts: []const []const u8) error{NoSpaceLeft}![]u8 {
+    var w: Io.Writer = .fixed(buf);
+    for (parts) |part| {
+        w.writeAll(part) catch return error.NoSpaceLeft;
+    }
+    return w.buffered();
 }
 
 /// Whether every byte in `slice` is lowercase hexadecimal (`0-9`, `a-f`).

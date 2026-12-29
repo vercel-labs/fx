@@ -1139,8 +1139,9 @@ fn accentTrailingDiffStats(
     text: []const u8,
     ambient_style: []const u8,
 ) ![]u8 {
-    const added_style = ui_render.diff_added_marker_style;
-    const removed_style = ui_render.diff_removed_marker_style;
+    const markers = ui_render.currentStyles();
+    const added_style = markers.diff_added_marker_style;
+    const removed_style = markers.diff_removed_marker_style;
     if (added_style.len == 0 and removed_style.len == 0) return try alloc.dupe(u8, text);
     const reset = "\x1b[0m";
 
@@ -2629,8 +2630,9 @@ fn pluralWord(count: usize, singular: []const u8, plural_form: []const u8) []con
 /// Writes " +N -M" with the same accents the rows' diff counts use, then
 /// returns to the header's own style.
 fn writeDiffTotals(writer: *std.Io.Writer, diff: DiffTotals, style: SummaryStyle) !void {
-    if (diff.added > 0) try writeDiffCount(writer, "+", diff.added, ui_render.diff_added_marker_style, style);
-    if (diff.removed > 0) try writeDiffCount(writer, "-", diff.removed, ui_render.diff_removed_marker_style, style);
+    const markers = ui_render.currentStyles();
+    if (diff.added > 0) try writeDiffCount(writer, "+", diff.added, markers.diff_added_marker_style, style);
+    if (diff.removed > 0) try writeDiffCount(writer, "-", diff.removed, markers.diff_removed_marker_style, style);
 }
 
 /// " +2", or with an accent, " <accent>+2<reset><text style>".
@@ -20055,7 +20057,12 @@ fn fuzzPeerProjection(_: void, smith: *std.testing.Smith) !void {
         const plain_header = try stripStrictSgrAndLinks(arena, first_line);
         switch (group_kind) {
             0 => {
-                const want = try arena.print("● {s}{s}", .{ reword_prefix, label_a });
+                const split_at = std.mem.find(u8, label_a, ": ") orelse label_a.len;
+                const has_blank_name = std.mem.trim(u8, label_a[0..split_at], status_blank_bytes).len == 0;
+                const want = if (has_blank_name)
+                    try arena.print("● {s}another session{s}", .{ reword_prefix, label_a[split_at..] })
+                else
+                    try arena.print("● {s}{s}", .{ reword_prefix, label_a });
                 if (display_width.visibleWidthIgnoringAnsi(want) <= cols) {
                     try fuzz_seed.expectEqualEscaped(want, plain_header);
                 }

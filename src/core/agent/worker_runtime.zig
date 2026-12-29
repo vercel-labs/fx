@@ -2132,7 +2132,7 @@ pub const WorkerRuntime = struct {
             (self.last_begun_turn_id == turn_id and self.last_begun_turn_peer_tainted);
     }
 
-    fn promptIsPeerTainted(prompt: QueuedPrompt) bool {
+    fn promptIsPeerTainted(prompt: *const QueuedPrompt) bool {
         if (prompt.peer_tainted or prompt.author == .peer) return true;
         if (prompt.author != .user and agent_frame.isPeerTaintedFrameNoAlloc(prompt.prompt)) return true;
         if (prompt.resumed.checkpoint) |checkpoint| {
@@ -2886,7 +2886,7 @@ pub const WorkerRuntime = struct {
         self.worker_processing = true;
         self.began_work = true;
         self.noteTurnBegins();
-        self.beginActiveTurnLocked(turn_id, prompt.author, promptIsPeerTainted(prompt));
+        self.beginActiveTurnLocked(turn_id, prompt.author, promptIsPeerTainted(&prompt));
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
         const absorbed = self.absorbContinuationsLocked(turn_id, prompt.author, true);
@@ -4732,7 +4732,7 @@ pub const WorkerRuntime = struct {
         self.noteTurnBegins();
         // Before the main loop can take the begin event, under the lock it takes it with.
         self.turn_wait.begin(io_mod.milliTimestamp());
-        self.beginActiveTurnLocked(job.turn_id, job.author, promptIsPeerTainted(job));
+        self.beginActiveTurnLocked(job.turn_id, job.author, promptIsPeerTainted(&job));
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
         if (typedByUser(job)) self.noteTypedLocked(alloc, job.turn_id, job.prompt);

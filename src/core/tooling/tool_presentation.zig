@@ -2318,7 +2318,7 @@ pub fn shownAction(arena: Allocator, registry: tool_dispatch.Registry, spec: *co
                     if (tool_args.optionalStringArg(args, "message")) |msg| {
                         const preview = try subagentPreview(arena, msg);
                         if (preview.len > 0) {
-                            return .{ .presentation = base, .value = try arena.print("{s}: {s}", .{ target, preview }) };
+                            return .{ .presentation = base, .value = try fmt_rt.allocPrint(arena, "{s}: {s}", .{ target, preview }) };
                         }
                     }
                     return .{ .presentation = base, .value = if (target.len == 0) null else target };

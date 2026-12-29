@@ -1387,7 +1387,7 @@ pub fn CompletionRuntime(comptime App: type) type {
 
             if (comptime @hasField(App, "child_agents")) {
                 app_agents_runtime.Runtime(App).mentionRows(app, agent, &picker.agent_rows) catch |err| {
-                    debug_trace.logf("input", "agent rows unavailable err={s}", .{@errorName(err)});
+                    debug_trace.logf("input", "agent rows unavailable err={t}", .{err});
                     picker.agent_rows.clearRetainingCapacity();
                 };
             } else {
@@ -1420,7 +1420,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                     .title = peer.title,
                     .activity_ms = peer.activity_ms,
                 }) catch |err| {
-                    debug_trace.logf("input", "peer rows truncated err={s}", .{@errorName(err)});
+                    debug_trace.logf("input", "peer rows truncated err={t}", .{err});
                     break;
                 };
             }
@@ -1525,7 +1525,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                             .id = row.id,
                             .label = row.mention,
                         }) catch |err| blk: {
-                            debug_trace.logf("input", "peer mention bind failed err={s}", .{@errorName(err)});
+                            debug_trace.logf("input", "peer mention bind failed err={t}", .{err});
                             break :blk false;
                         };
                         if (!bound) debug_trace.logf("input", "peer mention stayed plain reason=cap_or_invalid", .{});
