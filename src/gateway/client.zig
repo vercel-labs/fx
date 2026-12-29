@@ -5564,7 +5564,25 @@ fn mergeReplayMetadata(alloc: std.mem.Allocator, previous: ?[]const u8, next: st
     else
         std.json.Value{ .object = .empty };
     try mergeReplayObject(arena, &merged, next);
+    if (merged == .object) try dedupeVertexThoughtSignature(arena, &merged.object);
     return (try vercel_protocol.sanitizeReplayMetadata(alloc, merged, .reasoning, .keep)) orelse error.InvalidProviderState;
+}
+
+/// Drops `vertex.thoughtSignature` on capture only when byte-identical to `googleVertex.thoughtSignature`, cloning in `arena` so caller JSON is never mutated.
+fn dedupeVertexThoughtSignature(arena: std.mem.Allocator, dst: *std.json.ObjectMap) !void {
+    const canonical = dst.get("googleVertex") orelse return;
+    const legacy = dst.getPtr("vertex") orelse return;
+    if (canonical != .object or legacy.* != .object) return;
+    const gs = canonical.object.get("thoughtSignature") orelse return;
+    const vs = legacy.object.get("thoughtSignature") orelse return;
+    if (gs != .string or vs != .string or !std.mem.eql(u8, gs.string, vs.string)) return;
+    if (legacy.object.count() == 1) {
+        _ = dst.orderedRemove("vertex");
+        return;
+    }
+    var copy = try legacy.object.clone(arena);
+    _ = copy.orderedRemove("thoughtSignature");
+    legacy.* = .{ .object = copy };
 }
 
 fn mergeReplayObject(alloc: std.mem.Allocator, target: *std.json.Value, next: std.json.Value) !void {
