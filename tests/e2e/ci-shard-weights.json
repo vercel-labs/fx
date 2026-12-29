@@ -7,6 +7,7 @@
   { "file": "auth-refresh.test.ts", "weight": 20 },
   { "file": "ci-shards.test.ts", "weight": 6 },
   { "file": "cli.test.ts", "weight": 69 },
+  { "file": "cloud-files.test.ts", "weight": 10 },
   { "file": "compaction-policy.test.ts", "weight": 5 },
   { "file": "provider-compaction.test.ts", "weight": 34 },
   { "file": "config-persistence.test.ts", "weight": 74 },
