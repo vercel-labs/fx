@@ -10,7 +10,7 @@ const tool_args = @import("../../core/tooling/tool_args.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const Input = struct {
+const Input = struct {
     request: model_contract.Request,
 
     pub fn deinit(self: *Input, alloc: Allocator) void {
@@ -399,10 +399,6 @@ pub fn readsOnly(erased: tool_dispatch.ToolInput) bool {
         .wait, .status => true,
         .message, .stop, .close, .approve, .deny => false,
     };
-}
-
-pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
-    return false;
 }
 
 fn expectDecodeFailure(args_json: []const u8, code: []const u8) !void {

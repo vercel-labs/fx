@@ -61,7 +61,7 @@ pub const Meta = struct {
         return self.libfx_version.len == 0 and self.tool_schema_hash.len == 0 and self.model.len == 0;
     }
 
-    pub fn fits(self: Meta) bool {
+    fn fits(self: Meta) bool {
         return self.libfx_version.len <= max_meta_field_bytes and
             self.tool_schema_hash.len <= max_meta_field_bytes and
             self.model.len <= durable_model.max_bytes;

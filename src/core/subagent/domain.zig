@@ -9,7 +9,6 @@ const durable_model = @import("../shared/durable_model.zig");
 const Allocator = std.mem.Allocator;
 
 pub const max_model_bytes: usize = durable_model.max_bytes;
-pub const max_prompt_bytes: usize = 64 * 1024;
 pub const max_message_bytes: usize = 64 * 1024;
 pub const max_agent_name_bytes: usize = 64;
 pub const max_instructions_bytes: usize = 64 * 1024;
@@ -111,7 +110,7 @@ const AdmissionInput = struct {
     mcp_view: ?mcp_access.View = null,
 };
 
-pub const AdmissionError = error{
+const AdmissionError = error{
     OutOfMemory,
     InvalidModel,
     TooManyAdmissionItems,
@@ -190,7 +189,7 @@ pub fn captureAdmission(
     };
 }
 
-pub const ValidationError = error{
+const ValidationError = error{
     InvalidId,
 };
 
@@ -235,10 +234,8 @@ fn validateBoundedText(text: []const u8, max_bytes: usize) error{InvalidText}!vo
     for (text) |byte| if (byte == 0) return error.InvalidText;
 }
 
-fn cloneStrings(
-    alloc: Allocator,
-    source: []const []const u8,
-) Allocator.Error![][]u8 {
+/// Caller owns the returned slice and each cloned string.
+pub fn cloneStrings(alloc: Allocator, source: anytype) Allocator.Error![][]u8 {
     const result = try alloc.alloc([]u8, source.len);
     var built: usize = 0;
     errdefer {

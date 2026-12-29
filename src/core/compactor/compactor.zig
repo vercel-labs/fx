@@ -66,7 +66,7 @@ pub const snapshotTrace = trace.snapshot;
 pub const trace_failure_capacity = trace.failure_ring_capacity;
 pub const snapshotTraceFailures = trace.snapshotFailures;
 pub const traceFailureCount = trace.failureCount;
-pub const resetTrace = trace.reset;
+pub const resetTraceForTest = trace.resetForTest;
 pub const openTraceChat = trace.openChat;
 pub const closeTraceChat = trace.closeChat;
 pub const traceChatFailureCount = trace.chatFailureCount;
@@ -79,7 +79,6 @@ pub const isValidPercent = settings.isValidPercent;
 pub const modelText = checkpoint.modelText;
 pub const replacesPriorContext = checkpoint.replacesPriorContext;
 pub const contextStart = checkpoint.contextStart;
-pub const ProviderBlock = checkpoint.ProviderBlock;
 pub const providerBlock = checkpoint.providerBlock;
 pub const savedRuntimeContext = checkpoint.savedRuntimeContext;
 pub const ToolboxMenu = checkpoint.ToolboxMenu;
@@ -99,7 +98,6 @@ pub fn recordFile(buffer: *RecordFileBuffer, text: []const u8) ?[]const u8 {
 
 /// The tool call a saved `T<n>` record holds, from the first bytes of its
 /// file, or null for any other record or a head cut short.
-pub const RecordedToolCall = summarize.RecordedToolCall;
 pub const recordedToolCall = summarize.recordedToolCall;
 
 /// Searches every saved turn, tool call and earlier compaction, and older

@@ -38,7 +38,6 @@ const render_request = @import("../render_request.zig");
 const shimmer_runtime = @import("../transcript/shimmer_runtime.zig");
 const transcript_runtime = @import("../transcript/runtime.zig");
 
-const activity_overlay = render_engine.activity_overlay;
 const StreamState = types.StreamState;
 const ActivityBlink = render_request.ActivityBlink;
 const ActivityProjection = activity_runtime.ActivityProjection;
@@ -104,10 +103,6 @@ pub const ModelMenuProjection = struct {
 
     pub fn filteredItemCount(self: ModelMenuProjection) usize {
         return model_cache_runtime.modelMenuFilteredItemCount(self.items, self.providerFilter(), self.query, self.shows_display_names);
-    }
-
-    pub fn itemAt(self: ModelMenuProjection, display_index: usize) ?*const model_cache_runtime.ModelMenuItem {
-        return model_cache_runtime.modelMenuItemAt(self.items, self.providerFilter(), self.query, self.shows_display_names, display_index);
     }
 
     pub fn itemLabel(self: ModelMenuProjection, item: model_cache_runtime.ModelMenuItem) []const u8 {
@@ -533,7 +528,6 @@ pub const RenderContext = struct {
     has_api_key: bool,
     model: []const u8,
     pending_images: []const types.ImageAttachment = &.{},
-    composer_visible: bool = true,
     permission_mode: types.PermissionMode = .ask,
     steering_messages: []const []const u8 = &.{},
     steering_waits_for_boundary: bool = false,
@@ -1026,53 +1020,6 @@ pub fn transientActivityGapRows(shell: *const TranscriptRuntime, tool_before_act
     return shell.transientAssistantGapRows();
 }
 
-pub fn activityOverlayInput(
-    shell: *TranscriptRuntime,
-    projection: ActivityProjection,
-    place_mid_line_active: bool,
-    cursor_row: u16,
-    cursor_col: u16,
-    footer_top_for_extra: u16,
-) activity_overlay.Input {
-    const entry_bound_active = switch (projection) {
-        .tool_slot => true,
-        .none, .turn_thinking => false,
-    };
-    const active_label_present = switch (projection) {
-        .turn_thinking => true,
-        .tool_slot => |slot| slot.thinking_label != null,
-        .none => false,
-    };
-    const tool_before_activity = switch (projection) {
-        .tool_slot => |slot| slot.thinking_label != null,
-        .none, .turn_thinking => false,
-    };
-    const stream_active = switch (projection) {
-        .tool_slot => |slot| slot.active,
-        .none, .turn_thinking => false,
-    };
-    const placement_cursor_col = if (entry_bound_active and stream_active and cursor_col == 1)
-        2
-    else
-        cursor_col;
-    return .{
-        .active_label_present = active_label_present,
-        .activity_rows = activityProjectionRows(projection, shell.layout.cols),
-        .tool_before_activity = tool_before_activity,
-        .cursor_row = cursor_row,
-        .cursor_col = placement_cursor_col,
-        .transient_gap_rows = transientActivityGapRows(shell, tool_before_activity),
-        .place_mid_line_active = place_mid_line_active,
-        .entry_bound_active = entry_bound_active,
-        .stream_active = stream_active,
-        .footer_top_for_extra = footer_top_for_extra,
-        .footer_clearance_rows = if (active_label_present)
-            render_engine.transcript_blocks.footerBoundaryGapRowsForTail(.turn_summary)
-        else
-            0,
-    };
-}
-
 pub fn activityProjectionRows(projection: ActivityProjection, cols: u16) u16 {
     return switch (projection) {
         .turn_thinking => |thinking| if (thinking.tone == .thinking)
@@ -1325,14 +1272,6 @@ fn appendWithoutAnsi(
     }
 }
 
-pub fn activityProjectionLabel(projection: ActivityProjection) ?[]const u8 {
-    return switch (projection) {
-        .none => null,
-        .turn_thinking => |thinking| thinking.label,
-        .tool_slot => |slot| slot.thinking_label orelse slot.fallback_label,
-    };
-}
-
 test "skillsMenuProjection mirrors runtime menu state" {
     var skills = [_]skill_runtime.Skill{
         .{ .name = "managed", .description = "managed desc", .path = "/tmp/managed/SKILL.md", .source = .global_fx },
@@ -1473,7 +1412,7 @@ test "collapsed mode shows Thinking instead of Running when no tool is active" {
     } });
     try std.testing.expectEqualStrings("• Running", frameOwnedActivityProjection(&dot_buf, &shell, ctx, null).turn_thinking.label);
 
-    // Non-running phases (working, waiting_for_subagent) stay unchanged even when collapsed.
+    // Non-running phase (working) stays unchanged even when collapsed.
     _ = try shell.applyToolLifecycle(alloc, .{ .terminal = .{
         .id = .{ .turn_id = 1, .step_id = 2, .call_id = "c2" },
         .outcome = .{ .kind = .completed, .summary = "Ran" },
@@ -1481,9 +1420,6 @@ test "collapsed mode shows Thinking instead of Running when no tool is active" {
     var working_ctx = ctx;
     working_ctx.stream.phase = .working;
     try std.testing.expectEqualStrings("• Working", frameOwnedActivityProjection(&dot_buf, &shell, working_ctx, null).turn_thinking.label);
-    var subagent_ctx = ctx;
-    subagent_ctx.stream.phase = .waiting_for_subagent;
-    try std.testing.expectEqualStrings("• Running", frameOwnedActivityProjection(&dot_buf, &shell, subagent_ctx, null).turn_thinking.label);
 }
 
 test "frame compaction overrides idle and tool activity but not blocking feedback or questions" {

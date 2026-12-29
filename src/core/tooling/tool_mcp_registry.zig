@@ -46,7 +46,6 @@ fn dynamicTool(name: []const u8) tool_dispatch.Tool {
         .decode = decode,
         .call = call,
         .reads_only_fn = readsOnly,
-        .irreversible_fn = isIrreversible,
     };
 }
 
@@ -137,10 +136,6 @@ fn unsupported(
 }
 
 fn readsOnly(_: tool_dispatch.ToolInput) bool {
-    return false;
-}
-
-fn isIrreversible(_: tool_dispatch.ToolInput) bool {
     return false;
 }
 
@@ -355,9 +350,14 @@ test "dynamic MCP descriptor executes through registered dispatch" {
     // A registry that holds the tool and one that does not name the same kind
     // of call: an MCP tool's.
     const without_it = tool_dispatch.Registry{ .tools = tools[0..0] };
-    const kind = tool_dispatch.toolActivityKind(registry, "mcp_fs_read");
+    const tool_call = core_types.ToolCall{
+        .id = "dynamic-test",
+        .name = "mcp_fs_read",
+        .arguments_json = "{\"path\":\"README.md\"}",
+    };
+    const kind = tool_dispatch.toolActivityKindForCall(registry, tool_call);
     try std.testing.expectEqual(@as(@TypeOf(kind), .mcp), kind);
-    try std.testing.expectEqual(tool_dispatch.toolActivityKind(without_it, "mcp_fs_read"), kind);
+    try std.testing.expectEqual(tool_dispatch.toolActivityKindForCall(without_it, tool_call), kind);
     var execution_error: ?anyerror = null;
     const result = try tool_dispatch.dispatchAuthorizedToolCall(.{
         .allocator = std.testing.allocator,

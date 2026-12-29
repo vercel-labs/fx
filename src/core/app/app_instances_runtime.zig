@@ -267,7 +267,7 @@ pub fn Runtime(comptime App: type) type {
         /// or the launch profile when its record names none. Its
         /// conversation is drawn into its own transcript now, in its own
         /// screen context. Only startup brings a group back.
-        pub fn launchResumed(app: *App, session_id: []const u8, profile_name: ?[]const u8) !*ChildAgent {
+        fn launchResumed(app: *App, session_id: []const u8, profile_name: ?[]const u8) !*ChildAgent {
             return launchWith(app, profile_name, .{ .session_id = session_id }, .startup);
         }
 
@@ -289,8 +289,8 @@ pub fn Runtime(comptime App: type) type {
         /// A fork of session `source_id`, which agent `source` holds.
         const Fork = struct { source_id: []const u8, source: *agents.Agent };
 
-        /// The saved session a resumed instance loads, and the instance it loads into.
-        const ResumeInContext = struct { opening: Opening, child: *ChildAgent };
+        /// The saved session a resumed instance loads.
+        const ResumeInContext = struct { opening: Opening };
 
         fn resumeInContext(resumed: ResumeInContext, app: *App, agent: *agents.Agent) anyerror!void {
             if (resumed.opening.fork) |fork| return SessionRuntime.resumeForkById(app, agent, resumed.opening.session_id, fork.source_id);
@@ -353,7 +353,7 @@ pub fn Runtime(comptime App: type) type {
             if (fork_source) |source| app_permission_runtime.Runtime(App).carryForkMode(app, source, agent);
             try SessionRuntime.initializePersistence(app, agent, opening != null);
             if (opening) |value| {
-                try AgentsRuntime.visit(app, child, ResumeInContext{ .opening = value, .child = child }, resumeInContext);
+                try AgentsRuntime.visit(app, child, ResumeInContext{ .opening = value }, resumeInContext);
                 child.view_built = true;
             } else {
                 try SessionRuntime.beginInstanceSession(app, agent);

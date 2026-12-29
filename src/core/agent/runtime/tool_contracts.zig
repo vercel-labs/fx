@@ -11,6 +11,8 @@ const result_commit = @import("../../tooling/result_commit.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const AgentTurnSettings = @import("../worker_runtime.zig").AgentTurnSettings;
 
+pub const PendingCall = tool_dispatch.PendingCall;
+pub const AwaitCall = tool_dispatch.AwaitCall;
 pub const vision = @import("vision_contracts.zig");
 
 test {
@@ -100,8 +102,6 @@ pub const ToolExecutionResult = struct {
     cancelled: bool = false,
     status_detail: ?[]const u8 = null,
     failure_kind: ToolFailureKind = .none,
-    diff_entry: ?DiffEntryPayload = null,
-    finish_turn: bool = false,
     system_notice: ?[]const u8 = null,
     interactive_notice: ?types.SemanticNotice = null,
     context_notices: []const []const u8 = &.{},
@@ -118,6 +118,7 @@ pub const ToolExecutionResult = struct {
     deferred_tool_completion: ?DeferredToolCompletion = null,
     command_replay_capture: ?*command_replay_store.Capture = null,
     result_commit: ?result_commit.Token = null,
+    pending_call: ?*PendingCall = null,
     /// Set when the tool returned early because new steering arrived (for
     /// example a `shell` call returning running with `steering_notice`), so
     /// the orchestrator defers remaining unexecuted calls in the same batch.
@@ -171,7 +172,6 @@ pub const ToolExecutionRequest = struct {
     /// Borrowed root-user evidence for subagent execution. This is never
     /// populated from an assistant-authored task prompt.
     root_user_intent_context: []const u8 = "",
-    root_user_messages: []const []const u8 = &.{},
     root_user_evidence_complete: bool = false,
     /// Borrowed caller-owned catalog of images authorized for this call. The
     /// executor must not retain this slice or any attachment pointer.
@@ -203,11 +203,6 @@ pub const ToolExecutionRequest = struct {
     /// The owning agent loop already ran its policy-neutral idempotency and
     /// availability classifiers for this exact effective call.
     classification_complete: bool = false,
-    /// Timeout origin retained across preparation and execution.
-    command_timeout_started_ms: ?i64 = null,
-    /// Continues accepted-byte capture across the prepared execution.
-    command_replay_capture: ?*command_replay_store.Capture = null,
-    command_replay_unavailable: bool = false,
     /// Present for interactive tool calls so streamed command output can stay
     /// attached to the status row that owns this exact call.
     lifecycle_id: ?types.ToolLifecycleId = null,
@@ -220,6 +215,10 @@ pub const ToolExecutionRequest = struct {
     /// True when a later ready call in the same assistant batch is still slated
     /// to execute, letting `shell` skip its solo-run yield floor.
     has_trailing_ready_call: bool = false,
+    defer_wait: bool = false,
+    steer_yield_immediate: bool = false,
+    await_call: ?*const AwaitCall = null,
+    expected_read_identity: @FieldType(command_admission.PermissionOutcome, "expected_read_identity") = null,
 };
 
 pub const DiffEntryPayload = diff.DiffEntryPayload;

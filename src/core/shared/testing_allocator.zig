@@ -288,7 +288,7 @@ pub const HeldScan = struct {
     len: usize = 0,
 
     /// An allocation past this many held blocks fails, so no block goes unchecked.
-    pub const max_blocks = 64;
+    const max_blocks = 64;
 
     pub fn allocator(self: *HeldScan) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &.{
