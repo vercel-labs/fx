@@ -1043,7 +1043,7 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         self.assertTrue(has_line(sign_arm64, "environment: apple-signing"))
         sign_release = sign_arm64
         self.assertIn(
-            "needs: [check-version, build-macos-x86_64, package-linux, sign-macos-x86_64, sign-macos-arm64, verify-macos-x86_64, verify-release]",
+            "needs: [check-version, build-macos-x86_64, package-linux, sign-macos-x86_64, sign-macos-arm64, verify-macos-x86_64, verify-release, sign-release]",
             release,
         )
         for fast_job in ("build-linux-aarch64-fast", "build-linux-x86_64-fast", "build-macos-arm64-fast"):
@@ -1461,7 +1461,7 @@ class IntelReleaseWorkflowTests(unittest.TestCase):
         self.assertTrue(has_line(verify, f"{binary} help"))
         download = workflow_step(self.verify, "      - name: Download the Intel release artifact\n")
         self.assertTrue(has_line(download, "name: fx-macos-x86_64"))
-        self.assertIn("    needs: [check-version, build-macos-x86_64, package-linux, sign-macos-x86_64, sign-macos-arm64, verify-macos-x86_64, verify-release]\n", self.release)
+        self.assertIn("    needs: [check-version, build-macos-x86_64, package-linux, sign-macos-x86_64, sign-macos-arm64, verify-macos-x86_64, verify-release, sign-release]\n", self.release)
 
     def test_the_notarized_arm64_candidate_is_verified_on_every_release(self) -> None:
         sign_arm64 = workflow_job(self.release, "sign-macos-arm64")
@@ -1767,6 +1767,7 @@ class ReleaseWorkflowStructureTests(unittest.TestCase):
         "sign-macos-arm64",
         "verify-macos-x86_64",
         "verify-release",
+        "sign-release",
     ]
 
     def setUp(self) -> None:

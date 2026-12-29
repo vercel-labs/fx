@@ -514,24 +514,26 @@ class DevReleaseScheduleTests(unittest.TestCase):
     def test_publish_downloads_only_its_own_artifacts(self) -> None:
         for name in artifact_names(CI_PATH.read_text(encoding="utf-8"), "actions/upload-artifact@v4"):
             self.assertFalse(name.startswith("dev-"), f"pr.yml artifact {name} would reach the dev publish")
-        download = re.search(r"uses: actions/download-artifact@v4\n\s+with:\n((?:\s{10}.*\n)+)", self.jobs["publish"])
+        self.assertIn("uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262", self.jobs["publish"])
+        download = re.search(r"uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093(?:\s+#.*)?\n\s+with:\n((?:\s{10}.*\n)+)", self.jobs["publish"])
         self.assertIsNotNone(download)
         self.assertTrue(has_line(download.group(1), f"pattern: ${{{{ {HEAD_GATE_PASSED} && 'dev-head' || 'dev-green' }}}}-*"))
         self.assertTrue(has_line(download.group(1), "merge-multiple: true"))
         self.assertTrue(has_line(download.group(1), "path: ${{ runner.temp }}/artifacts"))
 
     def test_publish_uploads_artifacts_from_runner_temp_not_checkout(self) -> None:
-        import hashlib
+        import base64, hashlib
         import shutil
 
         upload_curl = (
             "#!/usr/bin/env python3\n"
-            "import json, os, pathlib, sys\n"
+            "import base64, json, os, pathlib, sys\n"
             "args = sys.argv[1:]\n"
+            "if '-X' not in args: print(json.dumps({'blobs': [{'pathname': p} for p in os.environ.get('EXISTING_BLOBS', '').split(',') if p]}, separators=(',', ':')), end=''); sys.exit(0)\n"
             "url = args[args.index('-X') + 2]\n"
             "data_arg = args[args.index('--data-binary') + 1]\n"
             "assert data_arg.startswith('@'), data_arg\n"
-            "body = pathlib.Path(data_arg[1:]).read_bytes().decode('utf-8')\n"
+            "body = base64.b64encode(pathlib.Path(data_arg[1:]).read_bytes()).decode('ascii')\n"
             "with pathlib.Path(os.environ['UPLOAD_LOG']).open('a', encoding='utf-8') as out:\n"
             "    out.write(json.dumps({'url': url, 'body': body}) + '\\n')\n"
             "print('200', end='')\n"
@@ -561,10 +563,12 @@ class DevReleaseScheduleTests(unittest.TestCase):
                 sha_bin.chmod(0o755)
 
             tar_name = "fx-linux-x86_64.tar.gz"
-            (checkout / tar_name).write_text("from-checkout", encoding="utf-8")
-            (checkout / f"{tar_name}.sha256").write_text("decoy", encoding="utf-8")
-            (artifacts / tar_name).write_text("from-runner-temp", encoding="utf-8")
-            (artifacts / f"{tar_name}.sha256").write_text("real-sum", encoding="utf-8")
+            for plat in ("linux-aarch64", "linux-x86_64", "macos-aarch64", "macos-x86_64"):
+                fn, real = f"fx-{plat}.tar.gz", ("from-runner-temp" if plat == "linux-x86_64" else f"rt-{plat}").encode()
+                for folder, data in ((checkout, b"from-checkout"), (artifacts, real)):
+                    (folder / fn).write_bytes(data); (folder / f"{fn}.sha256").write_text(f"{hashlib.sha256(data).hexdigest()}  {fn}\n", encoding="utf-8")
+            for fn, d in (("SHA256SUMS", b"real-sums\n"), ("SHA256SUMS.sig", bytes(range(128, 192)))):
+                (artifacts / fn).write_bytes(d); (checkout / fn).write_bytes(b"decoy")
 
             web_files = ("fx-sdk.js", "core-output.js", "tool-observation.js", "wasm-module.js", "fx-term.wasm")
             for name in web_files:
@@ -600,10 +604,15 @@ class DevReleaseScheduleTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-            uploads = {entry["url"]: entry["body"] for entry in map(json.loads, log.read_text(encoding="utf-8").splitlines())}
+            rows = list(map(json.loads, log.read_text(encoding="utf-8").splitlines())); raw = {e["url"]: base64.b64decode(e["body"]) for e in rows}
+            uploads, urls, cli_base = {u: b.decode("utf-8") for u, b in raw.items() if not u.endswith(".sig")}, [e["url"] for e in rows], f"https://blob.vercel-storage.com/cli/dev/{BUILD_SHA}"
+            self.assertTrue(raw[f"{cli_base}/SHA256SUMS.sig"] == bytes(range(128, 192)) and urls.index(f"{cli_base}/SHA256SUMS.sig") < urls.index(f"{cli_base}/SHA256SUMS"))
             self.assertEqual(uploads[f"https://blob.vercel-storage.com/cli/dev/{BUILD_SHA}/{tar_name}"], "from-runner-temp")
             for name in web_files:
                 self.assertEqual(uploads[f"https://blob.vercel-storage.com/cli/dev/{BUILD_SHA}/web/{name}"], f"temp-{name}")
+            for existing, want_n in ((f"cli/dev/{BUILD_SHA}/SHA256SUMS", 0), (f"cli/dev/{BUILD_SHA}/SHA256SUMS.sig", 10)):
+                log.unlink(missing_ok=True); rerun = subprocess.run(["bash", "-c", step_script(self.jobs["publish"], "Publish immutable dev artifacts")], cwd=checkout, env={**env, "EXISTING_BLOBS": existing}, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+                self.assertEqual((rerun.returncode, len(log.read_text(encoding="utf-8").splitlines()) if log.exists() else 0), (0, want_n), rerun.stdout + rerun.stderr)
 
             # Removing a web artifact from runner temp must fail even when the checkout has one.
             (artifacts / "fx-sdk.js").unlink()

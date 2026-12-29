@@ -666,7 +666,7 @@ class ReleaseArtifactIsolationTests(unittest.TestCase):
             gh = self.steps["Create GitHub Release"]["with"]
             self.assertEqual(gh.get("working_directory"), "${{ runner.temp }}/archives")
             self.assertEqual(gh.get("body_path"), "${{ runner.temp }}/release-notes.md")
-            self.assertEqual(gh["files"].split(), ["fx-*.tar.gz", "fx-*.tar.gz.sha256"])
+            self.assertEqual(gh["files"].split(), ["fx-*.tar.gz", "fx-*.tar.gz.sha256", "SHA256SUMS", "SHA256SUMS.sig"])
 
     def test_guard_release_archives_uses_runner_temp_archives(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -716,9 +716,9 @@ class ReleaseArtifactIsolationTests(unittest.TestCase):
         script = self.steps["Publish to CDN"]["run"]
         fake_curl = (
             "#!/usr/bin/env python3\nimport base64, json, os, pathlib, sys\na = sys.argv[1:]\n"
-            "url, data = a[a.index('-X') + 2], a[a.index('--data-binary') + 1]\nassert data.startswith('@'), data\n"
+            "url, data = a[a.index('-X') + 2], a[a.index('--data-binary') + 1]; h = {k.lower(): v for i, x in enumerate(a) if i and a[i - 1] == '-H' for k, v in [x.split(': ', 1)]}\nassert data.startswith('@'), data\n"
             "with pathlib.Path(os.environ['UPLOAD_LOG']).open('a', encoding='utf-8') as out:\n"
-            "    out.write(json.dumps({'url': url, 'b64': base64.b64encode(pathlib.Path(data[1:]).read_bytes()).decode()}) + '\\n')\nprint('200', end='')\n"
+            "    out.write(json.dumps({'url': url, 'b64': base64.b64encode(pathlib.Path(data[1:]).read_bytes()).decode(), 'h': h}) + '\\n')\nprint('500' if os.environ.get('FAIL_URL_SUFFIX') and url.endswith(os.environ['FAIL_URL_SUFFIX']) else '200', end='')\n"
         )
         rng = random.Random(20261227)
         targets = ("fx-linux-x86_64.tar.gz", "fx-linux-aarch64.tar.gz", "fx-macos-arm64.tar.gz", "fx-macos-x86_64.tar.gz")
@@ -748,6 +748,8 @@ class ReleaseArtifactIsolationTests(unittest.TestCase):
                         (folder / f"{name}.sha256").write_bytes(digest)
                         if folder is archives:
                             expected[f"{base_url}/{name}"], expected[f"{base_url}/{name}.sha256"] = data, digest
+                for name, data in (("SHA256SUMS", f"# {version}\n".encode()), ("SHA256SUMS.sig", rng.randbytes(64))):
+                    (archives / name).write_bytes(data); (checkout / name).write_bytes(data + b"x"); expected[f"{base_url}/{name}"] = data
                 (checkout / "fx-extra-decoy.tar.gz").write_bytes(rng.randbytes(32))
                 log = base / f"uploads-{trial}.jsonl"
                 env = {**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "RUNNER_TEMP": str(runner_temp),
@@ -755,11 +757,17 @@ class ReleaseArtifactIsolationTests(unittest.TestCase):
                 with self.subTest(trial=trial, runner_temp=rt_name, version=version):
                     res = self._run(script, checkout, env)
                     self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-                    uploads = {e["url"]: base64.b64decode(e["b64"]) for e in map(json.loads, log.read_text(encoding="utf-8").splitlines())}
+                    rows = list(map(json.loads, log.read_text(encoding="utf-8").splitlines()))
+                    urls, by_u, uploads = [e["url"] for e in rows], {e["url"]: e["h"] for e in rows}, {e["url"]: base64.b64decode(e["b64"]) for e in rows}
+                    sig_u, sum_u = f"{base_url}/SHA256SUMS.sig", f"{base_url}/SHA256SUMS"
+                    self.assertEqual((len(urls), urls.index(sig_u), urls.index(sum_u), urls.index(latest_url), by_u[sig_u]["x-content-type"], by_u[sum_u]["x-content-type"], by_u[sig_u]["x-cache-control-max-age"], by_u[sum_u]["x-cache-control-max-age"], by_u[latest_url]["x-cache-control-max-age"]), (11, 8, 9, 10, "application/octet-stream", "text/plain", "31536000", "31536000", "60"))
                     self.assertEqual(uploads, expected)
                     self.assertEqual((runner_temp / "latest.txt").read_bytes(), version.encode("utf-8"))
                     self.assertFalse((checkout / "latest.txt").exists())
                 if trial == 0:
+                    for suf, forbidden in (("/SHA256SUMS.sig", {f"{base_url}/SHA256SUMS", latest_url}), ("/latest.txt", set())):
+                        log.unlink(missing_ok=True); fail = self._run(script, checkout, {**env, "FAIL_URL_SUFFIX": suf})
+                        self.assertTrue(fail.returncode != 0 and not (forbidden & {json.loads(ln)["url"] for ln in (log.read_text(encoding="utf-8").splitlines() if log.exists() else [])}), suf)
                     with self.subTest("empty runner temp archives"):
                         for item in archives.iterdir():
                             item.unlink()

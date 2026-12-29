@@ -45,6 +45,7 @@ scripts.tests.test_sdk_package_sizes
 scripts.tests.test_select_checks
 scripts.tests.test_shell_paths
 scripts.tests.test_shellcheck_list
+scripts.tests.test_sign_release
 scripts.tests.test_signed_macos
 scripts.tests.test_themes
 scripts.tests.test_tla_auth_check
