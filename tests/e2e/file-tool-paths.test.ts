@@ -1721,12 +1721,18 @@ describe("filesystem path handling", () => {
 
         expect(gateway.requests).toHaveLength(2);
         expect(gateway.classifierRequests).toHaveLength(1);
+        expect(
+          Buffer.byteLength(gateway.classifierRequests[0]!.body),
+        ).toBeGreaterThan(12 * 1024);
         const largePayload = reviewPayload(gateway.classifierRequests[0]!.body);
         expect(largePayload.action.tool).toBe("write_file");
         expect(largePayload.action.cmd).toContain(target);
         expect(largePayload.action.cmd).toContain("review row 001");
-        expect(Buffer.byteLength(largePayload.action.cmd)).toBeGreaterThan(1024);
-        expect(Buffer.byteLength(largePayload.action.cmd)).toBeLessThanOrEqual(4096);
+        expect(largePayload.action.cmd).toContain(longReviewRow);
+        expect(largePayload.action.cmd).toContain("review row 192");
+        expect(largePayload.action.cmd).not.toContain("[... omitted ...]");
+        expect(Buffer.byteLength(largePayload.action.cmd)).toBeGreaterThan(Buffer.byteLength(content));
+        expect(Buffer.byteLength(largePayload.action.cmd)).toBeLessThanOrEqual(64 * 1024);
         expect(gateway.remainingResponseCount()).toBe(0);
         expect(withoutCallDetails(json.tool_calls)).toEqual([
           { name: "write_file", status: "error" },

@@ -2560,6 +2560,7 @@ pub const Session = struct {
     turn_numbers: std.ArrayList(?u64) = .empty,
     /// What fx's history leaves out of its first kept turn (D87).
     trim: Trim = .{},
+    deferred_verified_stop_offset: ?u64 = null,
     /// The language tag last written, owned.
     language: ?[]u8 = null,
     /// Started in this process: its first commit may name it.
@@ -5485,6 +5486,7 @@ pub const Session = struct {
             return err;
         };
         self.trim = if (trim.tool_steps != 0 or trim.steering != 0) trim else .{};
+        self.deferred_verified_stop_offset = null;
         // fx's history is now the summary, then the retained turns.
         var kept: std.ArrayList(?u64) = .empty;
         errdefer kept.deinit(self.alloc);
@@ -5767,6 +5769,14 @@ pub const Session = struct {
     pub fn restore(self: *Session, alloc: Allocator) !Restored {
         return self.restoreWithVerified(alloc, true);
     }
+    pub fn fillDeferredVerifiedUserTurns(self: *Session, alloc: Allocator, out: *types.CompactedSummaryHistoryTurn) !void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        const stop = self.deferred_verified_stop_offset orelse return;
+        self.deferred_verified_stop_offset = null;
+        if (out.verified_root_user_messages) return;
+        try fillVerifiedUserTurnsBefore(self.source(), alloc, stop, out);
+    }
     fn restoreWithVerified(self: *Session, alloc: Allocator, collect_verified_turns: bool) !Restored {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -5776,7 +5786,8 @@ pub const Session = struct {
         const state = try self.handle.state(sa);
         self.last_turn = state.last_turn;
         self.turn_numbers.clearRetainingCapacity();
-        var restored = try restoreFrom(self.source(), alloc, sa, state, .{ .alloc = self.alloc, .list = &self.turn_numbers, .trim = &self.trim, .collect_verified_turns = collect_verified_turns });
+        self.deferred_verified_stop_offset = null;
+        var restored = try restoreFrom(self.source(), alloc, sa, state, .{ .alloc = self.alloc, .list = &self.turn_numbers, .trim = &self.trim, .collect_verified_turns = collect_verified_turns, .stop_out = &self.deferred_verified_stop_offset });
         errdefer restored.deinit(alloc);
         if (self.first_title) |value| self.alloc.free(value);
         self.first_title = null;
@@ -8401,6 +8412,7 @@ const TurnNumbers = struct {
     list: *std.ArrayList(?u64),
     trim: *Trim,
     collect_verified_turns: bool = true,
+    stop_out: ?*?u64 = null,
 };
 
 /// Rebuilds fx's history and settings from `state` and its log: the newest
@@ -8476,7 +8488,10 @@ fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, nu
             covered = .{ .tool_steps = start.keep_tool_steps, .steering = start.keep_steering };
             from = .{ .at = try src.findTurnStart(cursor, start.keep_from_turn.?) };
         };
-        if (numbers != null and numbers.?.collect_verified_turns) try fillVerifiedUserTurnsBefore(src, alloc, if (from == .at) from.at.offset else offset, &history.items[0].compacted_summary);
+        const stop = if (from == .at) from.at.offset else offset;
+        if (numbers) |n| if (n.collect_verified_turns) try fillVerifiedUserTurnsBefore(src, alloc, stop, &history.items[0].compacted_summary) else if (n.stop_out) |so| {
+            so.* = stop;
+        };
     }
     const cycle_start: u64 = switch (from) {
         .at => |cursor| cursor.offset,
@@ -30999,4 +31014,33 @@ test "full transcript screen isolation: randomized BlobHost and Store lifetime" 
         debug_trace.shutdown();
         try testing.expectEqual(@as(usize, 1), try countStoreCloseInTrace(alloc, trace_path));
     }
+}
+
+test "session_adapter fillDeferredVerifiedUserTurns hydrates compacted user turns once after paged restore" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try commitPlainTurn(s, "Keep pre-compaction rule intact.");
+    try s.commitCompaction(.{ .summary = @constCast("summary"), .removed_turn_count = 1, .compaction_count = 1 }, false, null);
+    const id = try closeForId(s);
+    defer testing.allocator.free(id);
+
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    var resumed = try r.durableStateWithVerified(testing.allocator, "/w", false);
+    defer resumed.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), resumed.state.history.len);
+    const cs = &resumed.state.history[0].compacted_summary;
+    try testing.expect(!cs.verified_root_user_messages);
+    try testing.expect(r.deferred_verified_stop_offset != null);
+    try r.fillDeferredVerifiedUserTurns(testing.allocator, cs);
+    try testing.expect(cs.verified_root_user_messages and cs.root_user_messages_complete);
+    try testing.expectEqual(@as(usize, 1), cs.root_user_messages.len);
+    try testing.expectEqualStrings("Keep pre-compaction rule intact.", cs.root_user_messages[0]);
+    try testing.expect(r.deferred_verified_stop_offset == null);
+    // Second call is a one-shot no-op.
+    try r.fillDeferredVerifiedUserTurns(testing.allocator, cs);
+    try testing.expectEqual(@as(usize, 1), cs.root_user_messages.len);
 }

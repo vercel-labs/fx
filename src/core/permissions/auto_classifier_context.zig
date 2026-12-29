@@ -74,18 +74,21 @@ pub fn rootUserRequestContext(context: []const u8) ?[]const u8 {
     return context[0..canonicalFeedbackStart(context)];
 }
 
-pub fn parseCanonicalMessages(arena: Allocator, context: []const u8) Allocator.Error![]const []const u8 {
-    if (!isCanonicalRootUserContext(context)) return &.{};
+pub fn parseCanonicalMessages(arena: Allocator, context: []const u8) Allocator.Error!struct { msgs: []const []const u8 = &.{}, omitted: usize = 0 } {
+    if (!isCanonicalRootUserContext(context)) return .{};
     var cur: ?[]const u8 = null;
+    var omitted: usize = 0;
     var rev: std.ArrayList([]const u8) = .empty;
     var out: std.ArrayList([]const u8) = .empty;
     var it = std.mem.splitScalar(u8, context[0 .. context.len - 1], '\n');
-    while (it.next()) |l| if (std.mem.startsWith(u8, l, first_root_user_label)) try out.append(arena, l[first_root_user_label.len..]) else if (std.mem.startsWith(u8, l, recent_root_user_label)) try rev.append(arena, l[recent_root_user_label.len..]) else if (std.mem.startsWith(u8, l, current_label)) {
+    while (it.next()) |l| if (std.mem.startsWith(u8, l, first_root_user_label)) try out.append(arena, l[first_root_user_label.len..]) else if (std.mem.startsWith(u8, l, recent_root_user_label)) try rev.append(arena, l[recent_root_user_label.len..]) else if (std.mem.startsWith(u8, l, omitted_root_user_label)) {
+        omitted +|= std.fmt.parseInt(usize, l[omitted_root_user_label.len..], 10) catch 1;
+    } else if (std.mem.startsWith(u8, l, current_label)) {
         cur = l[current_label.len..];
     };
     while (rev.pop()) |r| try out.append(arena, r);
     if (cur) |c| try out.append(arena, c);
-    return out.items;
+    return .{ .msgs = out.items, .omitted = omitted };
 }
 pub fn appendHistoryUserTurns(alloc: Allocator, out: *std.ArrayList([]const u8), history: []const types.HistoryTurn, cut_turns: ?usize) Allocator.Error!struct { complete: bool = true, first_ok: bool = true, prior_om: usize = 0 } {
     var r: struct { complete: bool = true, first_ok: bool = true, prior_om: usize = 0 } = .{};
@@ -94,7 +97,7 @@ pub fn appendHistoryUserTurns(alloc: Allocator, out: *std.ArrayList([]const u8),
         if (t.compacted_summary.verified_root_user_messages) for (t.compacted_summary.root_user_messages) |m| if (m.len > 0) try out.append(alloc, m);
         r.complete = r.complete and t.compacted_summary.verified_root_user_messages and t.compacted_summary.root_user_messages_complete;
         r.first_ok = r.first_ok and ((t.compacted_summary.verified_root_user_messages and t.compacted_summary.root_user_messages_complete) or out.items.len > 0);
-        if (!t.compacted_summary.verified_root_user_messages or !t.compacted_summary.root_user_messages_complete) r.prior_om = if (t.compacted_summary.verified_root_user_messages) r.prior_om + (t.compacted_summary.removed_turn_count -| t.compacted_summary.root_user_messages.len) else @max(r.prior_om, @max(@as(usize, 1), t.compacted_summary.removed_turn_count));
+        if (!t.compacted_summary.verified_root_user_messages or !t.compacted_summary.root_user_messages_complete) r.prior_om += @max(@as(usize, 1), if (t.compacted_summary.verified_root_user_messages) t.compacted_summary.removed_turn_count -| t.compacted_summary.root_user_messages.len else t.compacted_summary.removed_turn_count);
     } else if (t != .compacted_summary) {
         if (cut_turns != null and seen >= cut_turns.?) break else seen += 1;
         if ((if (t == .assistant) t.assistant.user else t.interrupted.user).author == .user and (if (t == .assistant) t.assistant.user else t.interrupted.user).text.len > 0) try out.append(alloc, (if (t == .assistant) t.assistant.user else t.interrupted.user).text);
@@ -129,12 +132,12 @@ pub fn populateCompactedSummary(alloc: Allocator, summary: *types.CompactedSumma
 }
 pub fn packVerifiedUserTurns(alloc: Allocator, dst: *types.CompactedSummaryHistoryTurn, raw: []const []const u8, input_complete: bool, verified: bool) Allocator.Error!void {
     var keep: [64][]const u8 = undefined;
-    var rem: usize = 16384;
+    var rem: usize = 32 * 1024;
     var kept: usize = 0;
     var comp = input_complete;
     for (0..raw.len) |step| {
         const s = raw[if (raw.len > 1 and step == 0) 0 else raw.len - 1 - (step - @intFromBool(raw.len > 1))];
-        const n = text_utils.utf8BackwardBoundary(s, @min(s.len, if (kept >= 64) 0 else @min(@as(usize, if (raw.len > 1 and step == 0) 2048 else if (step == @as(usize, @intFromBool(raw.len > 1))) 4096 else 1024), rem)));
+        const n = text_utils.utf8BackwardBoundary(s, @min(s.len, if (kept >= 64) 0 else @min(@as(usize, if (raw.len > 1 and step == 0) 8 * 1024 else if (step == @as(usize, @intFromBool(raw.len > 1))) 16 * 1024 else 4 * 1024), rem)));
         comp = comp and s.len <= n;
         if (n == 0) continue;
         keep[kept] = s[0..n];
@@ -145,7 +148,7 @@ pub fn packVerifiedUserTurns(alloc: Allocator, dst: *types.CompactedSummaryHisto
     var m: usize = 0;
     errdefer for (out[0..m]) |s| alloc.free(s);
     errdefer alloc.free(out);
-    while (m < kept) : (m += 1) out[m] = try alloc.dupe(u8, keep[if (raw.len > 1 and text_utils.utf8BackwardBoundary(raw[0], @min(raw[0].len, 2048)) > 0 and m == 0) 0 else kept - 1 - (m - @intFromBool(raw.len > 1 and text_utils.utf8BackwardBoundary(raw[0], @min(raw[0].len, 2048)) > 0))]);
+    while (m < kept) : (m += 1) out[m] = try alloc.dupe(u8, keep[if (raw.len > 1 and text_utils.utf8BackwardBoundary(raw[0], @min(raw[0].len, 8 * 1024)) > 0 and m == 0) 0 else kept - 1 - (m - @intFromBool(raw.len > 1 and text_utils.utf8BackwardBoundary(raw[0], @min(raw[0].len, 8 * 1024)) > 0))]);
     types.freeCompletedToolNames(alloc, dst.root_user_messages);
     dst.root_user_messages = out;
     dst.root_user_messages_complete = comp;
@@ -1013,4 +1016,27 @@ test "populateCompactedSummary records verified prior user turns and skips non-u
     try std.testing.expect(summary.root_user_messages_complete);
     try std.testing.expectEqual(@as(usize, 1), summary.root_user_messages.len);
     try std.testing.expectEqualStrings("Start both helpers and tell me what they find.", summary.root_user_messages[0]);
+
+    // Multi-turn packing keeps a 2,500 B first turn complete and marks > 8 KiB incomplete.
+    const ok_first = text_utils.repeat("r", 2500);
+    try packVerifiedUserTurns(alloc, &summary, &.{ ok_first, "second" }, true, true);
+    try std.testing.expect(summary.root_user_messages_complete);
+    try std.testing.expectEqualStrings(ok_first, summary.root_user_messages[0]);
+    const big_first = text_utils.repeat("r", 8 * 1024 + 50);
+    try packVerifiedUserTurns(alloc, &summary, &.{ big_first, "second" }, true, true);
+    try std.testing.expect(!summary.root_user_messages_complete);
+
+    // appendHistoryUserTurns reports prior_om >= 1 when verified-but-incomplete even if counts match.
+    var msgs: std.ArrayList([]const u8) = .empty;
+    defer msgs.deinit(alloc);
+    const inc_hist = [_]types.HistoryTurn{.{ .compacted_summary = .{ .summary = @constCast("s"), .removed_turn_count = 1, .compaction_count = 1, .verified_root_user_messages = true, .root_user_messages_complete = false, .root_user_messages = @constCast(&[_][]u8{@constCast("cut")}) } }};
+    const st = try appendHistoryUserTurns(alloc, &msgs, &inc_hist, null);
+    try std.testing.expect(!st.complete and st.prior_om >= 1);
+
+    // parseCanonicalMessages preserves omitted_proven_root_user_turns count.
+    var arena_st = std.heap.ArenaAllocator.init(alloc);
+    defer arena_st.deinit();
+    const pm = try parseCanonicalMessages(arena_st.allocator(), "current_request: now\nfirst_root_user_request: first\nomitted_proven_root_user_turns: 3\n");
+    try std.testing.expectEqual(@as(usize, 2), pm.msgs.len);
+    try std.testing.expectEqual(@as(usize, 3), pm.omitted);
 }

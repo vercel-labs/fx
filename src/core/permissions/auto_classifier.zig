@@ -495,6 +495,7 @@ pub const ReviewTurnContext = struct {
     workspace_root: []const u8 = "",
     global_agents_md: ?[]const u8 = null,
     project_agents_md: ?[]const u8 = null,
+    agents_md_incomplete: bool = false,
     person_can_answer: bool = false,
     prefetch_capture: ?*PrefetchCapture = null,
     prefetched_review: ?*const PrefetchedReview = null,

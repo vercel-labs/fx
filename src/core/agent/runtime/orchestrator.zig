@@ -20437,7 +20437,7 @@ fn processQueuedPromptLoop(
                     _ = deps.request_tool_permission(deps.ctx, pf.slots[pf.count].arena.allocator(), toolbox_subjects[pi] orelse pc.call(), rc, .auto, local_grants.items, null, null, advertised_dynamic_tool_names, null) catch {};
                     if (pf.slots[pf.count].capture.captured) pf.count += 1 else pf.slots[pf.count].arena.deinit();
                 }
-                if (file_mutation_contract.isToolName((toolbox_subjects[pi] orelse pc.call()).name) or ((std.mem.eql(u8, (toolbox_subjects[pi] orelse pc.call()).name, "shell") or std.mem.eql(u8, (toolbox_subjects[pi] orelse pc.call()).name, "run_command")) and @import("../../permissions/auto_review.zig").shellCallWritesFile((toolbox_subjects[pi] orelse pc.call()).arguments_json))) break;
+                if (file_mutation_contract.isToolName((toolbox_subjects[pi] orelse pc.call()).name) or (toolbox_subjects[pi] orelse pc.call()).mcp_permission != null or @import("../../permissions/auto_review.zig").callMayMutate((toolbox_subjects[pi] orelse pc.call()).name, (toolbox_subjects[pi] orelse pc.call()).arguments_json)) break;
             }
             if (pf.count > 1) pf.runAll(review_wait_line.status(), pf_refresher.asCallback(), config.cancel_flag, config.trace_chat);
         };

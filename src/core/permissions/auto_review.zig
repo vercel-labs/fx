@@ -8,9 +8,11 @@ const io_mod = @import("../shared/io.zig");
 const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
-pub const ShellClass = enum { reversible_no_exec, reversible_exec, needs_review };
-const ActionInfo = struct { tool: []const u8, cmd: []const u8, cwd: []const u8, ws: []const u8, origin: []const u8 = "root", git_config_warning: ?[]const u8 = null, monitor_kind: ?[]const u8 = null, monitor_every: ?[]const u8 = null, monitor_until: ?[]const u8 = null };
+const ActionInfo = struct { tool: []const u8, cmd: []const u8, cwd: []const u8, ws: []const u8, origin: []const u8 = "root", git_config_warning: ?[]const u8 = null, monitor_kind: ?[]const u8 = null, monitor_every: ?[]const u8 = null, monitor_until: ?[]const u8 = null, display_path: ?[]const u8 = null, preimage: ?[]const u8 = null, schema_json: ?[]const u8 = null, receiver_session_id: ?[]const u8 = null, receiver_launch: ?[]const u8 = null, receiver_screen: ?[]const u8 = null, environment: ?[]const u8 = null, background: bool = false, target_os: ?[]const u8 = null };
+const Carried = struct { name: []const u8, args: []const u8 };
 const EditedFile = struct { path: []const u8, content: []const u8 };
+const DirtyWrites = struct { files: []EditedFile, omitted: usize = 0, incomplete: bool = false };
+const PayloadMeta = struct { prior_omitted_users: usize = 0, context_incomplete: bool = false, edited_files_incomplete: bool = false, omitted_edited_files: usize = 0 };
 pub const ParseOutcome = union(enum) { valid: struct { decision: auto_classifier.Decision, rationale: []const u8 }, invalid: auto_classifier.InvalidReason };
 pub fn active() bool {
     return true;
@@ -19,170 +21,27 @@ fn inList(list: []const []const u8, needle: []const u8, ci: bool) bool {
     for (list) |it| if (if (ci) std.ascii.eqlIgnoreCase(it, needle) else std.mem.eql(u8, it, needle)) return true;
     return false;
 }
-fn scanQuoted(s: []const u8, start: usize) ?usize {
-    var i = start + 1;
-    while (i < s.len and s[i] != s[start]) : (i += 1) i += @intFromBool(s[start] == '"' and s[i] == '\\' and i + 1 < s.len);
-    return if (i < s.len) i + 1 else null;
-}
-fn unquote(t: []const u8) []const u8 {
-    return if (t.len >= 2 and t[0] == t[t.len - 1] and std.mem.findScalar(u8, "\"'`", t[0]) != null) t[1 .. t.len - 1] else t;
-}
-fn nextTok(s: []const u8, pos: *usize, no_bs: bool) ?struct { slice: []const u8, quoted: bool } {
-    while (pos.* < s.len and std.mem.findScalar(u8, " \t\n\r", s[pos.*]) != null) pos.* += 1;
-    const st = pos.*;
-    var quoted = false;
-    while (pos.* < s.len and std.mem.findScalar(u8, " \t\n\r", s[pos.*]) == null) {
-        quoted = quoted or s[pos.*] == '\'' or s[pos.*] == '"';
-        if (s[pos.*] == '\'' or s[pos.*] == '"') pos.* = scanQuoted(s, pos.*) orelse return null else if (no_bs and s[pos.*] == '\\') return null else pos.* += 1;
-    }
-    return .{ .slice = s[st..pos.*], .quoted = quoted };
-}
-fn envUnsafe(t: []const u8) ?bool {
-    const eq = std.mem.findScalar(u8, t, '=') orelse return null;
-    if (eq == 0 or std.ascii.isDigit(t[0])) return null;
-    for (t[0..eq]) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return null;
-    return !(inList(&.{ "CI", "NO_COLOR", "TERM", "TZ", "LANG", "DEBUG", "RUST_LOG", "FORCE_COLOR", "COLORTERM", "CLICOLOR" }, t[0..eq], false) or std.mem.startsWith(u8, t[0..eq], "LC_"));
-}
-pub fn isPathInWorkspace(ws: []const u8, path: []const u8) bool {
-    return ws.len > 0 and ws[0] == '/' and path.len > 0 and path[0] == '/' and (std.mem.eql(u8, std.mem.trimEnd(u8, ws, "/"), std.mem.trimEnd(u8, path, "/")) or (std.mem.trimEnd(u8, path, "/").len > std.mem.trimEnd(u8, ws, "/").len and std.mem.startsWith(u8, std.mem.trimEnd(u8, path, "/"), std.mem.trimEnd(u8, ws, "/")) and std.mem.trimEnd(u8, path, "/")[std.mem.trimEnd(u8, ws, "/").len] == '/'));
-}
-fn nextSeg(cmd: []const u8, pos: *usize) error{Bad}!?[]const u8 {
-    if (pos.* > cmd.len) return null;
-    var i = pos.*;
-    while (i <= cmd.len) : (i += 1) if (i < cmd.len and (cmd[i] == '\'' or cmd[i] == '"')) {
-        i = (scanQuoted(cmd, i) orelse return error.Bad) - 1;
-    } else if (i == cmd.len or cmd[i] == ';' or cmd[i] == '|' or cmd[i] == '\n' or (cmd[i] == '&' and i + 1 < cmd.len and cmd[i + 1] == '&')) {
-        const st = pos.*;
-        pos.* = i + 1 + @as(usize, @intFromBool(i + 1 < cmd.len and (cmd[i] == '&' or cmd[i] == '|') and cmd[i + 1] == cmd[i]));
-        return cmd[st..i];
-    } else if (cmd[i] == '(' or cmd[i] == ')' or (cmd[i] == '&' and !((i > 0 and (cmd[i - 1] == '>' or cmd[i - 1] == '<')) or (i + 1 < cmd.len and cmd[i + 1] == '>')))) return error.Bad;
-    return null;
-}
-pub fn commandStaysInWorkspace(ws: []const u8, cwd: []const u8, cmd: []const u8) bool {
-    if (!isPathInWorkspace(ws, cwd) or cmd.len == 0 or std.mem.findAny(u8, cmd, "~$`\n\r\x00\x0b\x0c") != null or std.mem.find(u8, cmd, "://") != null or std.mem.find(u8, cmd, ":/") != null or std.mem.find(u8, cmd, "..") != null) return false;
-    var i: usize = 0;
-    while (i < cmd.len) {
-        if (cmd[i] == '\'' or cmd[i] == '"') i = scanQuoted(cmd, i) orelse return false else if (cmd[i] == '<') return false else if (cmd[i] == '>') {
-            i += 1 + @as(usize, @intFromBool(i + 1 < cmd.len and cmd[i + 1] == '>'));
-            while (i < cmd.len and (cmd[i] == ' ' or cmd[i] == '\t')) i += 1;
-            const st = i;
-            while (i < cmd.len and std.mem.findScalar(u8, " \t\n\r;&|<>()", cmd[i]) == null) i += 1;
-            if (i == st or std.mem.eql(u8, cmd[st..i], ".") or std.mem.findAny(u8, cmd[st..i], "/'\"`&\\") != null or ascii_case.containsIgnoreCase(cmd[st..i], "agents.md")) return false;
-        } else i += 1;
-    }
-    var prev_uq: ?[]const u8 = null;
-    var skip_git = false;
-    var pos: usize = 0;
-    while (pos < cmd.len) {
-        const t = nextTok(cmd, &pos, false) orelse return false;
-        if (t.slice.len == 0) break;
-        if (std.mem.findAny(u8, unquote(t.slice), "'\"") != null or (std.mem.trimStart(u8, unquote(t.slice), "@").len > 0 and std.mem.trimStart(u8, unquote(t.slice), "@")[0] == '/' and !isPathInWorkspace(ws, std.mem.trimStart(u8, unquote(t.slice), "@"))) or (if (std.mem.findScalar(u8, t.slice, '=')) |eq| std.mem.trimStart(u8, unquote(t.slice[eq + 1 ..]), "@").len > 0 and std.mem.trimStart(u8, unquote(t.slice[eq + 1 ..]), "@")[0] == '/' and !isPathInWorkspace(ws, std.mem.trimStart(u8, unquote(t.slice[eq + 1 ..]), "@")) else false)) return false;
-        if (t.quoted) continue;
-        var parts = std.mem.splitAny(u8, t.slice, ";&|");
-        var idx: usize = 0;
-        while (parts.next()) |clean| : (idx += 1) {
-            prev_uq = if (idx > 0) null else prev_uq;
-            skip_git = if (idx > 0) false else skip_git;
-            if (clean.len == 0) continue;
-            if (prev_uq == null) if (envUnsafe(clean)) |bad| if (bad) return false else continue;
-            if (inList(&.{ "curl", "wget", "ssh", "scp", "sftp", "rsync", "nc", "ncat", "netcat", "ftp", "telnet", "gh", "kubectl", "terraform" }, clean, true)) return false;
-            if (skip_git or (prev_uq != null and std.ascii.eqlIgnoreCase(prev_uq.?, "git") and inList(&.{ "--no-pager", "-C", "-c" }, clean, false))) {
-                skip_git = !skip_git and !std.mem.eql(u8, clean, "--no-pager");
-                continue;
-            }
-            if (prev_uq) |prev| for ([_][2][]const u8{ .{ "git", "push" }, .{ "git", "remote" }, .{ "git", "fetch" }, .{ "git", "pull" }, .{ "git", "clone" }, .{ "npm", "install" }, .{ "npm", "add" }, .{ "npm", "ci" }, .{ "npm", "publish" }, .{ "pnpm", "install" }, .{ "pnpm", "add" }, .{ "pnpm", "ci" }, .{ "pnpm", "publish" }, .{ "yarn", "install" }, .{ "yarn", "add" }, .{ "yarn", "ci" }, .{ "yarn", "publish" }, .{ "cargo", "publish" }, .{ "cargo", "install" }, .{ "pip", "install" }, .{ "uv", "pip" }, .{ "brew", "install" }, .{ "apt", "install" }, .{ "docker", "push" }, .{ "docker", "run" }, .{ "vercel", "deploy" }, .{ "fly", "deploy" }, .{ "wrangler", "deploy" }, .{ "firebase", "deploy" } }) |p| if (std.ascii.eqlIgnoreCase(prev, p[0]) and std.ascii.eqlIgnoreCase(clean, p[1])) return false;
-            prev_uq = clean;
-        }
-    }
+pub fn isReadOnlyControlViewer(cmd: []const u8) bool {
+    if (cmd.len == 0 or std.mem.findAny(u8, cmd, ";&<>`\\'\"(){}\n\r\x00\x0b\x0c=") != null) return false;
+    var stages = std.mem.splitScalar(u8, cmd, '|');
+    while (stages.next()) |st| if (!inList(&.{ "cat", "ls", "head", "tail", "wc", "stat", "file", "grep", "less", "bat", "readlink", "realpath" }, std.mem.trim(u8, st, " \t")[0 .. std.mem.findAny(u8, std.mem.trim(u8, st, " \t"), " \t") orelse std.mem.trim(u8, st, " \t").len], false)) return false;
     return true;
 }
-pub fn shellWritesFile(cmd: []const u8) bool {
-    var i: usize = 0;
-    var in_dq = false;
-    while (i < cmd.len) {
-        if (!in_dq and cmd[i] == '\'') i = scanQuoted(cmd, i) orelse return true else if (cmd[i] == '"') {
-            in_dq = !in_dq;
-            i += 1;
-        } else if (in_dq and cmd[i] == '\\') i += 1 + @as(usize, @intFromBool(i + 1 < cmd.len)) else if (cmd[i] == '`' or (cmd[i] == '$' and i + 1 < cmd.len and cmd[i + 1] == '(') or (!in_dq and cmd[i] == '\\')) return true else if (!in_dq and cmd[i] == '>') {
-            if (i + 1 < cmd.len and cmd[i + 1] == '>') return true;
-            var j = i + 1;
-            while (j < cmd.len and (cmd[j] == ' ' or cmd[j] == '\t')) j += 1;
-            i = if (i + 2 < cmd.len and cmd[i + 1] == '&' and (cmd[i + 2] == '1' or cmd[i + 2] == '2' or cmd[i + 2] == '-')) i + 3 else if (std.mem.startsWith(u8, cmd[j..], "/dev/null")) j + 9 else return true;
-            if (i < cmd.len and std.mem.findScalar(u8, " \t\n\r;&|<>()", cmd[i]) == null) return true;
-        } else i += 1;
-    }
-    if (in_dq) return true;
-    var spos: usize = 0;
-    while (nextSeg(cmd, &spos) catch return true) |seg| {
-        var pos: usize = 0;
-        var verb: ?[]const u8 = null;
-        var skip_arg = false;
-        while (pos < seg.len) {
-            const tok = nextTok(seg, &pos, false) orelse return true;
-            const uq = unquote(tok.slice);
-            if (tok.slice.len == 0) break else if (verb == null and (skip_arg or envUnsafe(tok.slice) != null or (!tok.quoted and uq.len > 0 and uq[0] == '-'))) {
-                skip_arg = !skip_arg and inList(&.{ "-n", "-u", "-C", "-S" }, uq, false);
-                continue;
-            }
-            if (verb == null) verb = if (tok.quoted) return true else if (inList(&.{ "env", "command", "builtin", "exec", "nohup", "nice", "time" }, std.Io.Dir.path.basename(uq), false)) null else std.Io.Dir.path.basename(uq) else if ((inList(&.{ "sh", "bash", "zsh" }, verb.?, false) and uq.len >= 2 and uq[0] == '-' and uq[1] != '-' and std.mem.findScalar(u8, uq[1..], 'c') != null) or (std.mem.eql(u8, verb.?, "curl") and (inList(&.{ "-o", "-O", "--output", "--remote-name" }, uq, false) or std.mem.startsWith(u8, uq, "--output="))) or (std.mem.eql(u8, verb.?, "wget") and (std.mem.startsWith(u8, uq, "-O") or std.mem.eql(u8, uq, "--output-document") or std.mem.startsWith(u8, uq, "--output-document="))) or (std.mem.eql(u8, verb.?, "sort") and std.mem.startsWith(u8, uq, "-o")) or (inList(&.{ "sort", "git" }, verb.?, false) and (std.mem.eql(u8, uq, "--output") or std.mem.startsWith(u8, uq, "--output=")))) return true;
-            if (verb != null and (std.mem.startsWith(u8, verb.?, "python") or inList(&.{ "tee", "cp", "mv", "dd", "install", "chmod", "ln", "node", "bun", "deno", "perl", "ruby", "php", "awk", "gawk", "sed", "tar", "unzip", "patch", "truncate", "touch", "mkdir" }, verb.?, false))) return true;
-        }
-    }
-    return false;
-}
-pub fn shellCallWritesFile(args_json: []const u8) bool {
+pub fn shellCallMayWrite(args_json: []const u8) bool {
     var buf: [8192]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&buf);
-    return if ((std.json.parseFromSliceLeaky(struct { command: ?[]const u8 = null }, fba.allocator(), args_json, .{ .ignore_unknown_fields = true }) catch |e| return e == error.OutOfMemory).command) |c| shellWritesFile(c) else false;
+    const p = std.json.parseFromSliceLeaky(std.json.Value, fba.allocator(), args_json, .{}) catch return true;
+    if (p != .object) return true;
+    if (p.object.get("action")) |av| if (av == .string) (if (std.mem.eql(u8, av.string, "stop")) return false else if (!std.mem.eql(u8, av.string, "run")) return true) else if (av != .null) return true;
+    const cmd = if (p.object.get("command")) |cv| (if (cv == .string and cv.string.len > 0) cv.string else return true) else return true;
+    if (isReadOnlyControlViewer(cmd)) return false;
+    if (std.mem.findAny(u8, cmd, ";&|<>`\\'\"(){}$\n\r\x00\x0b\x0c=") != null) return true;
+    var it = std.mem.tokenizeAny(u8, cmd, " \t");
+    const t0 = it.next() orelse "";
+    return if (it.next()) |t1| !((std.mem.eql(u8, t0, "git") and inList(&.{ "push", "fetch" }, t1, false)) or (std.mem.eql(u8, t0, "npm") and std.mem.eql(u8, t1, "publish"))) else true;
 }
-pub fn classifyShell(ws: []const u8, cwd: []const u8, cmd: []const u8) ShellClass {
-    if (cmd.len > 4096 or !commandStaysInWorkspace(ws, cwd, cmd) or shellWritesFile(cmd) or std.mem.find(u8, cmd, "git branch -D") != null or std.mem.find(u8, cmd, "git -c") != null) return .needs_review;
-    for ([_][]const u8{ "| sh", "| bash", "| zsh", "|sh", "|bash", "|zsh", "sh -c", "bash -c", "zsh -c", "git reset --hard", "git clean", "git tag -d", "git config", "agents.md", ".git/hooks", ".husky", ".envrc" }) |sub| if (ascii_case.containsIgnoreCase(cmd, sub)) return .needs_review;
-    for ([_][]const u8{ "eval", "base64", "exec", "source", "mkfs" }) |w| if (ascii_case.hasWordIgnoreCase(cmd, w)) return .needs_review;
-    var spos: usize = 0;
-    var res: ?ShellClass = null;
-    while (nextSeg(cmd, &spos) catch return .needs_review) |seg| {
-        var toks: [64][]const u8 = undefined;
-        var count: usize = 0;
-        var pos: usize = 0;
-        while (pos < seg.len) : (count += 1) {
-            const s = (nextTok(seg, &pos, true) orelse return .needs_review).slice;
-            if (s.len == 0) break else if (count >= 64) return .needs_review;
-            toks[count] = unquote(s);
-        }
-        var idx: usize = 0;
-        while (idx < count) : (idx += 1) if (envUnsafe(toks[idx]) orelse break) return .needs_review;
-        if (idx >= count) return .needs_review;
-        const sc: ShellClass = if (inList(&.{ "rm", "rmdir", "unlink" }, toks[idx], false)) blk: {
-            if (std.mem.findAny(u8, cmd, ";&|<>*?") != null) return .needs_review;
-            var paths: usize = 0;
-            var dd = false;
-            for (toks[idx + 1 .. count]) |arg| if (!dd and std.mem.eql(u8, arg, "--")) {
-                dd = true;
-            } else if (dd or arg.len == 0 or arg[0] != '-') {
-                if (std.mem.trimEnd(u8, arg, "/").len == 0 or std.mem.eql(u8, std.mem.trimEnd(u8, arg, "/"), ".") or std.mem.endsWith(u8, std.mem.trimEnd(u8, arg, "/"), "/.") or (arg[0] == '/' and (!isPathInWorkspace(ws, std.mem.trimEnd(u8, arg, "/")) or std.mem.eql(u8, std.mem.trimEnd(u8, arg, "/"), std.mem.trimEnd(u8, ws, "/")))) or !inList(&.{ "tmp", "temp", "build", "build-tmp", "dist", "out", "target", "cache", ".cache", "zig-out", ".zig-cache", "node_modules", "coverage", ".next", "vendor", "__pycache__", "scratch", "scratch-out" }, std.Io.Dir.path.basename(std.mem.trimEnd(u8, arg, "/")), false)) return .needs_review;
-                paths += 1;
-            };
-            break :blk if (paths >= 1) .reversible_no_exec else .needs_review;
-        } else if (std.mem.eql(u8, toks[idx], "git")) blk: {
-            var a = idx + 1;
-            while (a < count and toks[a].len > 0 and toks[a][0] == '-') : (a += 1) if (!std.mem.eql(u8, toks[a], "--no-pager")) {
-                if (!std.mem.eql(u8, toks[a], "-C") or a + 1 >= count or (toks[a + 1].len > 0 and toks[a + 1][0] == '/' and !isPathInWorkspace(ws, toks[a + 1]))) return .needs_review;
-                a += 1;
-            };
-            if (a >= count) return .needs_review;
-            for (toks[a + 1 .. count]) |arg| if (inList(&.{ "--delete", "--force", "-f", "-c", "--exec-path", "--git-dir", "--work-tree", "--template", "-O", "--open-files-in-pager", "--output", "--" }, arg, false) or std.mem.startsWith(u8, arg, "--exec-path=") or std.mem.startsWith(u8, arg, "--git-dir=") or std.mem.startsWith(u8, arg, "--work-tree=") or std.mem.startsWith(u8, arg, "--template=") or std.mem.startsWith(u8, arg, "--open-files-in-pager=") or std.mem.startsWith(u8, arg, "--output=") or (std.mem.eql(u8, toks[a], "checkout") and std.mem.eql(u8, arg, "."))) return .needs_review;
-            break :blk if (inList(&.{ "add", "status", "diff", "log", "show", "rev-parse", "ls-files", "grep" }, toks[a], false) or (std.mem.eql(u8, toks[a], "branch") and !inList(toks[a + 1 .. count], "-D", false)) or (std.mem.eql(u8, toks[a], "tag") and !inList(toks[a + 1 .. count], "-d", false)) or (std.mem.eql(u8, toks[a], "stash") and (a + 1 >= count or (!std.mem.eql(u8, toks[a + 1], "drop") and !std.mem.eql(u8, toks[a + 1], "clear"))))) .reversible_no_exec else if (inList(&.{ "commit", "checkout", "switch" }, toks[a], false) or (std.mem.eql(u8, toks[a], "worktree") and a + 1 < count and std.mem.eql(u8, toks[a + 1], "add"))) .reversible_exec else .needs_review;
-        } else if (inList(&.{ "find", "rg", "sort" }, toks[idx], false)) blk: {
-            for (toks[idx + 1 .. count]) |arg| if (if (toks[idx][0] == 'f') inList(&.{ "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls" }, arg, false) else if (toks[idx][0] == 'r') inList(&.{ "--pre", "--pre-glob" }, arg, false) or std.mem.startsWith(u8, arg, "--pre=") or std.mem.startsWith(u8, arg, "--pre-glob=") else std.mem.startsWith(u8, arg, "-o") or std.mem.eql(u8, arg, "--output") or std.mem.startsWith(u8, arg, "--output=")) return .needs_review;
-            break :blk .reversible_no_exec;
-        } else if (inList(&.{ "echo", "printf", "true", "false", "pwd", "ls", "cat", "head", "tail", "wc", "grep", "uniq", "tr", "cut" }, toks[idx], false)) .reversible_no_exec else if ((inList(&.{ "sh", "bash" }, toks[idx], false) and idx + 1 < count and toks[idx + 1].len > 0 and toks[idx + 1][0] != '-' and (toks[idx + 1][0] != '/' or isPathInWorkspace(ws, toks[idx + 1]))) or inList(&.{ "pytest", "jest", "vitest", "tsc", "eslint", "prettier", "make", "ctest", "ninja" }, toks[idx], false) or for ([_]struct { []const u8, []const []const u8 }{ .{ "npm", &.{ "test", "run" } }, .{ "pnpm", &.{ "test", "run" } }, .{ "yarn", &.{ "test", "run" } }, .{ "bun", &.{ "test", "run", "build" } }, .{ "zig", &.{ "build", "test", "fmt" } }, .{ "cargo", &.{ "build", "test", "check", "fmt", "clippy" } }, .{ "go", &.{ "test", "build", "vet", "fmt" } } }) |r| {
-            if (std.mem.eql(u8, toks[idx], r[0]) and idx + 1 < count and inList(r[1], toks[idx + 1], false)) break true;
-        } else false) .reversible_exec else .needs_review;
-        if (sc == .needs_review) return .needs_review;
-        res = if (res == .reversible_exec or sc == .reversible_exec) .reversible_exec else .reversible_no_exec;
-    }
-    return res orelse .needs_review;
+pub fn callMayMutate(name: []const u8, args_json: []const u8) bool {
+    return if (inList(&.{ "shell", "run_command" }, name, false)) shellCallMayWrite(args_json) else !inList(&.{ "read_file", "glob_files", "grep_files", "list_files", "ask_user_question", "web_search", "web_fetch", "exa_search", "read_tool_result", "read_prior_result" }, name, false);
 }
 fn sharesToken(line: []const u8, text: []const u8) bool {
     var i: usize = 0;
@@ -213,66 +72,105 @@ fn findPendingBoundary(messages: []const types.ChatMessage, target_call_id: []co
     while (i > 0) : (i -= 1) if (messages[i - 1].role == .assistant) for (messages[i - 1].tool_calls) |c| if (std.mem.eql(u8, c.id, target_call_id)) return i - 1;
     return null;
 }
-fn scanWrites(history: []const types.HistoryTurn, within: []const types.ChatMessage, pending_id: []const u8, ta: ?std.mem.Allocator, out: ?*std.ArrayList(types.ToolCall)) std.mem.Allocator.Error!bool {
+fn unwrapToolbox(alloc: std.mem.Allocator, args_json: []const u8) std.mem.Allocator.Error!union(enum) { call: Carried, readonly, unknown } {
+    var d: usize = 0;
+    var st: u2 = 0;
+    for (args_json) |ch| {
+        if (st == 0 and (ch == '{' or ch == '[')) d += 1 else if (st == 0 and (ch == '}' or ch == ']')) d -|= 1;
+        if (d > 64) return .unknown;
+        st = if (st == 2) 1 else if (st == 1) (if (ch == '\\') 2 else if (ch == '"') 0 else 1) else if (ch == '"') 1 else 0;
+    }
+    const p = std.json.parseFromSliceLeaky(std.json.Value, alloc, args_json, .{}) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else .unknown;
+    const browse = p == .object and (p.object.get("open") != null or p.object.get("search") != null);
+    const rv = if (p == .object) p.object.get("run") orelse return if (browse) .readonly else .unknown else return .unknown;
+    if (rv == .null and browse) return .readonly else if (rv != .string or browse or std.mem.trim(u8, rv.string, " \t\r\n").len == 0) return .unknown;
+    const av = p.object.get("arguments") orelse std.json.Value.null;
+    const args: []const u8 = if (av == .string) av.string else if (av == .null) "{}" else if (av == .object) blk: {
+        var w: std.Io.Writer.Allocating = .init(alloc);
+        text_utils.writeJsonCompact(av, &w.writer) catch return error.OutOfMemory;
+        break :blk w.written();
+    } else return .unknown;
+    return .{ .call = .{ .name = std.mem.trim(u8, rv.string, " \t\r\n"), .args = args } };
+}
+fn recordWriteCall(c: types.ToolCall, ok: bool, ta: std.mem.Allocator, out: ?*std.ArrayList(types.ToolCall), uninspected: ?*bool) std.mem.Allocator.Error!bool {
+    const un = if (std.mem.eql(u8, c.name, "toolbox")) try unwrapToolbox(ta, c.arguments_json) else null;
+    if (un != null and un.? == .unknown and uninspected != null) uninspected.?.* = true;
+    if (un != null and un.? != .call) return un.? == .unknown;
+    const eff: Carried = if (un) |u| u.call else .{ .name = c.name, .args = c.arguments_json };
+    const is_file = inList(&.{ "edit_file", "write_file" }, eff.name, false);
+    if ((is_file and !ok) or !callMayMutate(eff.name, eff.args)) return false;
+    if ((is_file or inList(&.{ "shell", "run_command" }, eff.name, false)) and ok) (if (out) |l| try l.append(ta, .{ .id = c.id, .name = eff.name, .arguments_json = eff.args })) else if (uninspected) |u| u.* = true;
+    return true;
+}
+fn scanWrites(history: []const types.HistoryTurn, within: []const types.ChatMessage, pending_id: []const u8, ta: std.mem.Allocator, out: ?*std.ArrayList(types.ToolCall), uninspected: ?*bool) std.mem.Allocator.Error!bool {
     for (history) |turn| if (turn == .compacted_summary) {
         if (out == null) return true;
-    } else for (if (turn == .assistant) turn.assistant.execution.tool_steps else turn.interrupted.execution.tool_steps) |step| for (step.tool_calls) |c| if (c.argument_integrity == .valid and c.id.len > 0 and (inList(&.{ "edit_file", "write_file" }, c.name, false) or (inList(&.{ "shell", "run_command" }, c.name, false) and shellCallWritesFile(c.arguments_json)))) for (step.tool_results) |r| if ((r.status == .success or (out == null and inList(&.{ "shell", "run_command" }, c.name, false))) and r.permission_feedback.len == 0 and !r.review_feedback and std.mem.eql(u8, r.tool_call_id, c.id)) {
-        if (out) |l| try l.append(ta.?, c) else return true;
+    } else for (if (turn == .assistant) turn.assistant.execution.tool_steps else turn.interrupted.execution.tool_steps) |step| for (step.tool_calls) |c| if (c.argument_integrity == .valid and c.id.len > 0) for (step.tool_results) |r| if (r.permission_feedback.len == 0 and !r.review_feedback and std.mem.eql(u8, r.tool_call_id, c.id)) {
+        if (try recordWriteCall(c, r.status == .success, ta, out, uninspected) and out == null) return true;
         break;
     };
     const b = findPendingBoundary(within, pending_id) orelse return out == null;
     for (0..b + 1) |mi| if (within[mi].role == .assistant) for (within[mi].tool_calls) |c| {
         if (mi == b and std.mem.eql(u8, c.id, pending_id)) break;
-        if (c.argument_integrity == .valid and c.id.len > 0 and (inList(&.{ "edit_file", "write_file" }, c.name, false) or (inList(&.{ "shell", "run_command" }, c.name, false) and shellCallWritesFile(c.arguments_json)))) for (if (mi < b) within[0..b] else within[b + 1 ..]) |m| if (m.role == .tool and !m.permission_feedback and (m.tool_result_status == .success or (out == null and inList(&.{ "shell", "run_command" }, c.name, false))) and !(m.tool_result_memory != null and m.tool_result_memory.?.review_feedback) and std.mem.eql(u8, m.tool_call_id orelse "", c.id)) {
-            if (out) |l| try l.append(ta.?, c) else return true;
+        if (c.argument_integrity == .valid and c.id.len > 0) for (if (mi < b) within[0..b] else within[b + 1 ..]) |m| if (m.role == .tool and !m.permission_feedback and !(m.tool_result_memory != null and m.tool_result_memory.?.review_feedback) and std.mem.eql(u8, m.tool_call_id orelse "", c.id)) {
+            if (try recordWriteCall(c, m.tool_result_status == .success, ta, out, uninspected) and out == null) return true;
             break;
         };
     };
     return false;
 }
 pub fn hasAnyDirtyWrite(history: []const types.HistoryTurn, within_turn_msgs: []const types.ChatMessage, pending_call_id: []const u8) bool {
-    return scanWrites(history, within_turn_msgs, pending_call_id, null, null) catch unreachable;
+    var buf: [16384]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    return scanWrites(history, within_turn_msgs, pending_call_id, fba.allocator(), null, null) catch true;
 }
-pub fn collectDirtyWrites(alloc: std.mem.Allocator, history: []const types.HistoryTurn, within_turn_msgs: []const types.ChatMessage, pending_call_id: []const u8, cmd: []const u8) std.mem.Allocator.Error![]EditedFile {
+pub fn collectDirtyWrites(alloc: std.mem.Allocator, history: []const types.HistoryTurn, within_turn_msgs: []const types.ChatMessage, pending_call_id: []const u8, cmd: []const u8) std.mem.Allocator.Error!DirtyWrites {
     var tmp = std.heap.ArenaAllocator.init(alloc);
     defer tmp.deinit();
     var calls: std.ArrayList(types.ToolCall) = .empty;
-    _ = try scanWrites(history, within_turn_msgs, pending_call_id, tmp.allocator(), &calls);
+    var uninspected = false;
+    _ = try scanWrites(history, within_turn_msgs, pending_call_id, tmp.allocator(), &calls, &uninspected);
     var list: std.ArrayList(struct { path: []const u8, content: []const u8, seq: usize, rel: bool }) = .empty;
     for (calls.items, 1..) |call, seq| {
-        const p = std.json.parseFromSliceLeaky(std.json.Value, tmp.allocator(), call.arguments_json, .{}) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else continue;
-        const path_str: []const u8 = if (p != .object) continue else if (inList(&.{ "shell", "run_command" }, call.name, false)) try tmp.allocator().print("shell:{d}", .{seq}) else if (p.object.get("path")) |pv| (if (pv == .string and pv.string.len > 0) pv.string else continue) else continue;
-        const cv = p.object.get(if (inList(&.{ "shell", "run_command" }, call.name, false)) "command" else if (std.mem.eql(u8, call.name, "edit_file")) "new_string" else "content") orelse continue;
-        if (cv != .string) continue;
-        for (list.items) |*it| if (std.mem.eql(u8, it.path, path_str)) {
-            it.* = .{ .path = path_str, .content = cv.string, .seq = seq, .rel = cmd.len > 0 and std.Io.Dir.path.basename(path_str).len > 0 and std.mem.find(u8, cmd, std.Io.Dir.path.basename(path_str)) != null };
+        const is_sh = inList(&.{ "shell", "run_command" }, call.name, false);
+        const p = std.json.parseFromSliceLeaky(std.json.Value, tmp.allocator(), call.arguments_json, .{}) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory else std.json.Value.null;
+        const path_str: ?[]const u8 = if (p != .object) null else if (is_sh) try tmp.allocator().print("shell:{d}", .{seq}) else if (p.object.get("path")) |pv| (if (pv == .string and pv.string.len > 0) pv.string else null) else null;
+        const text: ?[]const u8 = if (p != .object) null else if (p.object.get(if (is_sh) "command" else if (std.mem.eql(u8, call.name, "edit_file")) "new_string" else "content")) |cv| (if (cv == .string) cv.string else null) else null;
+        uninspected = uninspected or path_str == null or text == null;
+        if (path_str == null or text == null) continue;
+        const rel = cmd.len > 0 and std.Io.Dir.path.basename(path_str.?).len > 0 and std.mem.find(u8, cmd, std.Io.Dir.path.basename(path_str.?)) != null;
+        for (list.items) |*it| if (std.mem.eql(u8, it.path, path_str.?)) {
+            it.* = .{ .path = path_str.?, .content = text.?, .seq = seq, .rel = rel };
             break;
-        } else {} else try list.append(tmp.allocator(), .{ .path = path_str, .content = cv.string, .seq = seq, .rel = cmd.len > 0 and std.Io.Dir.path.basename(path_str).len > 0 and std.mem.find(u8, cmd, std.Io.Dir.path.basename(path_str)) != null });
+        } else {} else try list.append(tmp.allocator(), .{ .path = path_str.?, .content = text.?, .seq = seq, .rel = rel });
     }
-    var out: [4]EditedFile = undefined;
+    var out: [8]EditedFile = undefined;
     var n: usize = 0;
     errdefer for (out[0..n]) |f| alloc.free(f.path);
     errdefer for (out[0..n]) |f| alloc.free(f.content);
-    var rem: usize = 2048;
-    while (n < @min(list.items.len, 4) and rem > 0) : (n += 1) {
+    var rem: usize = 8192;
+    var truncated = false;
+    while (n < @min(list.items.len, 8) and rem > 0) : (n += 1) {
         var best = n;
         for (n + 1..list.items.len) |j| best = if (if (list.items[j].rel != list.items[best].rel) list.items[j].rel else list.items[j].seq > list.items[best].seq) j else best;
         std.mem.swap(@TypeOf(list.items[0]), &list.items[n], &list.items[best]);
+        const cap = @min(@as(usize, 2048), rem);
+        truncated = truncated or list.items[n].content.len > cap;
         var buf: std.Io.Writer.Allocating = .init(tmp.allocator());
-        text_utils.writeHeadTailBounded(&buf.writer, list.items[n].content, @min(768, rem), " [... omitted ...] ", .down) catch return error.OutOfMemory;
+        text_utils.writeHeadTailBounded(&buf.writer, list.items[n].content, cap, " [... omitted ...] ", .down) catch return error.OutOfMemory;
         rem -|= buf.written().len;
         const pc = try alloc.dupe(u8, list.items[n].path);
         errdefer alloc.free(pc);
         out[n] = .{ .path = pc, .content = try alloc.dupe(u8, buf.written()) };
     }
-    return alloc.dupe(EditedFile, out[0..n]);
+    return .{ .files = try alloc.dupe(EditedFile, out[0..n]), .omitted = list.items.len -| n, .incomplete = list.items.len > n or truncated or uninspected };
 }
 fn writeJsonKv(alloc: std.mem.Allocator, w: *std.Io.Writer, prefix: []const u8, text: []const u8, cap: usize) !void {
     try w.writeAll(prefix);
     var buf: std.Io.Writer.Allocating = .init(alloc);
     defer buf.deinit();
-    if (cap > 0) try text_utils.writeHeadTailBounded(&buf.writer, text, cap, " [... omitted ...] ", .down);
-    const s = if (cap > 0) buf.written() else text;
+    if (cap > 0 and text.len > cap) try text_utils.writeHeadTailBounded(&buf.writer, text, cap, " [... omitted ...] ", .down);
+    const s = if (cap > 0 and text.len > cap) buf.written() else text;
     try w.writeByte('"');
     var i: usize = 0;
     while (i < s.len) : (i += 1) {
@@ -283,37 +181,51 @@ fn writeJsonKv(alloc: std.mem.Allocator, w: *std.Io.Writer, prefix: []const u8, 
     }
     try w.writeByte('"');
 }
-pub fn formatReviewPayload(alloc: std.mem.Allocator, action: ActionInfo, user_msgs: []const []const u8, global_agents: ?[]const u8, project_agents: ?[]const u8, edited_files: []const EditedFile) ![]u8 {
+pub fn formatReviewPayload(alloc: std.mem.Allocator, action: ActionInfo, user_msgs: []const []const u8, global_agents: ?[]const u8, project_agents: ?[]const u8, edited_files: []const EditedFile, meta: PayloadMeta) !?[]u8 {
+    if ((if (global_agents) |g| g.len else 0) +| (if (project_agents) |p| p.len else 0) > 32 * 1024) return null;
     var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
-    for ([_]struct { []const u8, ?[]const u8, usize }{ .{ "{\"action\":{\"tool\":", action.tool, 0 }, .{ ",\"cmd\":", action.cmd, 4096 }, .{ ",\"cwd\":", action.cwd, 0 }, .{ ",\"ws\":", action.ws, 0 }, .{ ",\"origin\":", if (action.origin.len > 0 and !std.mem.eql(u8, action.origin, "root")) action.origin else null, 0 }, .{ ",\"git_config_warning\":", action.git_config_warning, 4096 }, .{ ",\"monitor_kind\":", action.monitor_kind, 0 }, .{ ",\"monitor_every\":", action.monitor_every, 256 }, .{ ",\"monitor_until\":", action.monitor_until, 1024 } }) |f| if (f[1]) |v| try writeJsonKv(alloc, &out.writer, f[0], v, f[2]);
-    try out.writer.writeAll("},\"user_messages\":[");
+    defer out.deinit();
+    for ([_]struct { []const u8, ?[]const u8 }{ .{ "{\"action\":{\"tool\":", action.tool }, .{ ",\"cmd\":", action.cmd }, .{ ",\"cwd\":", action.cwd }, .{ ",\"ws\":", action.ws }, .{ ",\"origin\":", if (action.origin.len > 0 and !std.mem.eql(u8, action.origin, "root")) action.origin else null }, .{ ",\"git_config_warning\":", action.git_config_warning }, .{ ",\"monitor_kind\":", action.monitor_kind }, .{ ",\"monitor_every\":", action.monitor_every }, .{ ",\"monitor_until\":", action.monitor_until }, .{ ",\"display_path\":", action.display_path }, .{ ",\"preimage\":", action.preimage }, .{ ",\"schema_json\":", action.schema_json }, .{ ",\"receiver_session_id\":", action.receiver_session_id }, .{ ",\"receiver_launch\":", action.receiver_launch }, .{ ",\"receiver_screen\":", action.receiver_screen }, .{ ",\"environment\":", action.environment }, .{ ",\"target_os\":", action.target_os } }, 0..) |f, fi| if (f[1]) |v| if (fi < 4 or v.len > 0) try writeJsonKv(alloc, &out.writer, f[0], v, 0);
+    if (action.background) try out.writer.writeAll(",\"background\":true");
+    try out.writer.writeByte('}');
+    if (out.written().len - "{\"action\":".len > auto_classifier.max_review_evidence_bytes) return null;
+    try out.writer.writeAll(",\"user_messages\":[");
     const caps = try alloc.alloc(?usize, user_msgs.len);
     defer alloc.free(caps);
     @memset(caps, null);
     var omitted: usize = 0;
-    var rem: usize = 8192;
+    var older_cut = false;
+    var rem: usize = 16 * 1024;
     for (0..user_msgs.len) |step| if (step >= 1 + @as(usize, @intFromBool(user_msgs.len > 1)) and user_msgs[if (user_msgs.len > 1 and step == 0) 0 else user_msgs.len - 1 - (step - @intFromBool(user_msgs.len > 1))].len > rem and rem < " [... omitted ...] ".len + 4) {
         omitted += 1;
     } else {
-        caps[if (user_msgs.len > 1 and step == 0) 0 else user_msgs.len - 1 - (step - @intFromBool(user_msgs.len > 1))] = @min(user_msgs[if (user_msgs.len > 1 and step == 0) 0 else user_msgs.len - 1 - (step - @intFromBool(user_msgs.len > 1))].len, @min(@as(usize, if (user_msgs.len > 1 and step == 0) 1536 else if (step == @as(usize, @intFromBool(user_msgs.len > 1))) 5120 else rem), rem));
-        rem -|= caps[if (user_msgs.len > 1 and step == 0) 0 else user_msgs.len - 1 - (step - @intFromBool(user_msgs.len > 1))].?;
+        const idx = if (user_msgs.len > 1 and step == 0) 0 else user_msgs.len - 1 - (step - @intFromBool(user_msgs.len > 1));
+        const cap = @min(user_msgs[idx].len, @min(@as(usize, if (user_msgs.len > 1 and step == 0) 4 * 1024 else if (step == @as(usize, @intFromBool(user_msgs.len > 1))) 8 * 1024 else rem), rem));
+        if (cap < user_msgs[idx].len and idx + 1 == user_msgs.len) return null;
+        older_cut = older_cut or cap < user_msgs[idx].len;
+        caps[idx] = cap;
+        rem -|= cap;
     };
     for (user_msgs, caps, 0..) |msg, maybe_cap, idx| if (maybe_cap) |cap| {
-        try out.writer.print("{s}{{\"seq\":{d}", .{ if (idx > 0) "," else "", idx + 1 });
-        try writeJsonKv(alloc, &out.writer, ",\"text\":", msg, cap);
+        try out.writer.print("{s}{{\"seq\":{d}", .{ if (out.written()[out.written().len - 1] != '[') "," else "", idx + 1 });
+        try writeJsonKv(alloc, &out.writer, ",\"text\":", msg, if (cap < msg.len) cap else 0);
         try out.writer.writeByte('}');
     };
     try out.writer.writeByte(']');
-    if (omitted > 0) try out.writer.print(",\"omitted_user_turns\":{d}", .{omitted});
-    for ([_]struct { []const u8, ?[]const u8 }{ .{ ",\"global_agents_md\":", global_agents }, .{ ",\"project_agents_md\":", project_agents } }) |p| if (p[1]) |txt| if (txt.len > 0) try writeJsonKv(alloc, &out.writer, p[0], txt, 4096);
+    if (omitted +| meta.prior_omitted_users > 0) try out.writer.print(",\"omitted_user_turns\":{d}", .{omitted +| meta.prior_omitted_users});
+    if (meta.context_incomplete or older_cut or omitted +| meta.prior_omitted_users > 0) try out.writer.writeAll(",\"context_incomplete\":true");
+    for ([_]struct { []const u8, ?[]const u8 }{ .{ ",\"global_agents_md\":", global_agents }, .{ ",\"project_agents_md\":", project_agents } }) |p| if (p[1]) |txt| if (txt.len > 0) try writeJsonKv(alloc, &out.writer, p[0], txt, 0);
+    var ef_inc = meta.edited_files_incomplete or meta.omitted_edited_files > 0;
     for (edited_files, 0..) |f, fi| {
+        ef_inc = ef_inc or f.content.len > 2048;
         try writeJsonKv(alloc, &out.writer, if (fi == 0) ",\"edited_files_untrusted\":[{\"path\":" else ",{\"path\":", f.path, 0);
-        try writeJsonKv(alloc, &out.writer, ",\"content\":", f.content, if (f.content.len == 0) 0 else 768);
+        try writeJsonKv(alloc, &out.writer, ",\"content\":", f.content, if (f.content.len > 2048) 2048 else 0);
         try out.writer.writeAll(if (fi + 1 == edited_files.len) "}]" else "}");
     }
+    if (ef_inc) try out.writer.writeAll(",\"edited_files_incomplete\":true");
+    if (meta.omitted_edited_files > 0) try out.writer.print(",\"omitted_edited_files\":{d}", .{meta.omitted_edited_files});
     try out.writer.writeByte('}');
-    return out.toOwnedSlice();
+    return try out.toOwnedSlice();
 }
 pub fn sanitizeRationale(alloc: std.mem.Allocator, raw: []const u8) std.mem.Allocator.Error![]u8 {
     var clean: std.ArrayList(u8) = .empty;
@@ -348,24 +260,48 @@ pub fn parseDecision(alloc: std.mem.Allocator, completion: types.ModelCompletion
     return if (parsed.value == .object and parsed.value.object.count() == 2) (if (parsed.value.object.get("decision")) |dv| (if (dv == .string and (std.mem.eql(u8, dv.string, "clear") or std.mem.eql(u8, dv.string, "caution"))) (if (parsed.value.object.get("rationale")) |rv| (if (rv == .string and std.mem.trim(u8, rv.string, " \t\r\n").len > 0) .{ .valid = .{ .decision = if (dv.string[1] == 'l') .clear else .caution, .rationale = try sanitizeRationale(alloc, rv.string) } } else .{ .invalid = .arguments_shape }) else .{ .invalid = .arguments_shape }) else .{ .invalid = .arguments_decision }) else .{ .invalid = .arguments_decision }) else .{ .invalid = .arguments_shape };
 }
 pub fn buildPayloadForRequest(arena: std.mem.Allocator, request: auto_classifier.ReviewRequest, raw_msgs: []const types.ChatMessage, cancel_flag: ?*const std.atomic.Value(bool)) !?[]u8 {
-    if (!(if (request.action == .command) request.action.command.command.len <= auto_classifier.max_review_evidence_bytes and request.action.command.resolved_cwd.len <= auto_classifier.max_review_evidence_bytes and request.action.command.command.len +| request.action.command.resolved_cwd.len <= auto_classifier.max_review_evidence_bytes and (request.action.command.environment != .clean or request.action.command.environment.clean.len > 0) and (request.action.command.environment != .user or request.action.command.environment.user.len > 0) else if (request.action == .shell_input) request.action.shell_input.arguments_json.len <= auto_classifier.max_review_evidence_bytes and request.action.shell_input.receiver != null else if (request.action == .tool) request.action.tool.arguments_json.len <= auto_classifier.max_review_evidence_bytes and (if (request.action.tool.schema_json) |s| s.len <= auto_classifier.max_review_evidence_bytes else !request.action.tool.schema_required) else try auto_classifier.serializedFileReviewBytes(arena, request.action.file_mutation.review, cancel_flag) <= auto_classifier.max_review_evidence_bytes)) return null;
-    const info: ActionInfo = .{ .tool = if (request.action == .command) "shell" else if (request.action == .shell_input) "shell_input" else if (request.action == .tool) request.action.tool.tool_name else request.action.file_mutation.tool_name, .cmd = if (request.action == .command) request.action.command.command else if (request.action == .shell_input) request.action.shell_input.arguments_json else if (request.action == .tool) request.action.tool.arguments_json else blk: {
+    const max_b = auto_classifier.max_review_evidence_bytes;
+    if (request.review_turn.agents_md_incomplete or request.review_turn.workspace_root.len > max_b or !(if (request.action == .command) request.action.command.command.len <= max_b and request.action.command.resolved_cwd.len <= max_b and request.action.command.command.len +| request.action.command.resolved_cwd.len <= max_b and (if (request.action.command.git_config_warning) |w| w.len <= max_b else true) and (if (request.action.command.monitor_every) |e| e.len <= max_b else true) and (if (request.action.command.monitor_until) |u| u.len <= max_b else true) and (request.action.command.environment != .clean or request.action.command.environment.clean.len > 0) and (request.action.command.environment != .user or request.action.command.environment.user.len > 0) else if (request.action == .shell_input) request.action.shell_input.receiver != null and request.action.shell_input.arguments_json.len <= max_b and request.action.shell_input.receiver.?.cwd.len <= max_b and request.action.shell_input.receiver.?.session_id.len <= max_b and request.action.shell_input.receiver.?.launch_command.len <= max_b and request.action.shell_input.receiver.?.screen.len <= max_b else if (request.action == .tool) request.action.tool.tool_name.len <= max_b and request.action.tool.arguments_json.len <= max_b and (if (request.action.tool.schema_json) |s| s.len <= max_b else !request.action.tool.schema_required) else request.action.file_mutation.tool_name.len <= max_b and request.action.file_mutation.display_path.len <= max_b and try auto_classifier.serializedFileReviewBytes(arena, request.action.file_mutation.review, cancel_flag) <= max_b)) return null;
+    const cmd_str: []const u8 = if (request.action == .command) request.action.command.command else if (request.action == .shell_input) request.action.shell_input.arguments_json else if (request.action == .tool) request.action.tool.arguments_json else blk: {
+        const fm = request.action.file_mutation;
         var buf: std.Io.Writer.Allocating = .init(arena);
-        buf.writer.print("{s} (+{d}/-{d})", .{ request.action.file_mutation.display_path, request.action.file_mutation.additions, request.action.file_mutation.deletions }) catch return error.OutOfMemory;
-        for ((try request.action.file_mutation.review.viewport(arena, 0, if (request.action.file_mutation.review.rowCount() > 0) 64 else 0)).lines) |l| if (buf.written().len < 4096) buf.writer.print("\n{c}{s}", .{ @as(u8, if (l.op == .addition) '+' else if (l.op == .deletion) '-' else ' '), l.text }) catch return error.OutOfMemory;
+        buf.writer.print("{s} (+{d}/-{d})", .{ fm.display_path, fm.additions, fm.deletions }) catch return error.OutOfMemory;
+        var off: usize = 0;
+        while (off < fm.review.rowCount()) {
+            if (cancel_flag) |cf| if (cf.load(.seq_cst)) return error.Cancelled;
+            var vp = try fm.review.viewport(arena, off, 128);
+            defer vp.deinit(arena);
+            if (vp.lines.len == 0) break;
+            for (vp.lines) |l| {
+                buf.writer.print("\n{c}{s}", .{ @as(u8, if (l.op == .addition) '+' else if (l.op == .deletion) '-' else ' '), l.text }) catch return error.OutOfMemory;
+                if (buf.written().len > max_b) return null;
+            }
+            off += vp.lines.len;
+        }
         break :blk buf.written();
-    }, .cwd = if (request.action == .command) request.action.command.resolved_cwd else if (request.action == .shell_input) request.action.shell_input.receiver.?.cwd else request.review_turn.workspace_root, .ws = request.review_turn.workspace_root, .origin = @tagName(request.review_turn.origin), .git_config_warning = if (request.action == .command) request.action.command.git_config_warning else null, .monitor_kind = if (request.action == .command and request.action.command.monitor_kind != .none) @tagName(request.action.command.monitor_kind) else null, .monitor_every = if (request.action == .command and request.action.command.monitor_kind != .none) request.action.command.monitor_every else null, .monitor_until = if (request.action == .command and request.action.command.monitor_kind != .none) request.action.command.monitor_until else null };
+    };
+    const info: ActionInfo = .{ .tool = if (request.action == .command) "shell" else if (request.action == .shell_input) "shell_input" else if (request.action == .tool) request.action.tool.tool_name else request.action.file_mutation.tool_name, .cmd = cmd_str, .cwd = if (request.action == .command) request.action.command.resolved_cwd else if (request.action == .shell_input) request.action.shell_input.receiver.?.cwd else request.review_turn.workspace_root, .ws = request.review_turn.workspace_root, .origin = @tagName(request.review_turn.origin), .git_config_warning = if (request.action == .command) request.action.command.git_config_warning else null, .monitor_kind = if (request.action == .command and request.action.command.monitor_kind != .none) @tagName(request.action.command.monitor_kind) else null, .monitor_every = if (request.action == .command and request.action.command.monitor_kind != .none) request.action.command.monitor_every else null, .monitor_until = if (request.action == .command and request.action.command.monitor_kind != .none) request.action.command.monitor_until else null, .display_path = if (request.action == .file_mutation) request.action.file_mutation.display_path else null, .preimage = if (request.action == .file_mutation) @tagName(request.action.file_mutation.preimage) else null, .schema_json = if (request.action == .tool) request.action.tool.schema_json else null, .receiver_session_id = if (request.action == .shell_input) request.action.shell_input.receiver.?.session_id else null, .receiver_launch = if (request.action == .shell_input) request.action.shell_input.receiver.?.launch_command else null, .receiver_screen = if (request.action == .shell_input) request.action.shell_input.receiver.?.screen else null, .environment = if (request.action == .command) @tagName(request.action.command.environment) else null, .background = request.action == .command and request.action.command.background, .target_os = if (request.action == .command) @tagName(request.action.command.target_os) else null };
     var msgs: std.ArrayList([]const u8) = .empty;
-    if (request.review_turn.origin == .root) _ = try auto_classifier_context.appendHistoryUserTurns(arena, &msgs, request.review_turn.history, null);
+    var meta: PayloadMeta = .{ .context_incomplete = request.prior_tool_results.older_entries_omitted };
+    if (request.review_turn.origin == .root) if (!(try auto_classifier_context.appendHistoryUserTurns(arena, &msgs, request.review_turn.history, null)).complete) return null;
     if (request.review_turn.origin == .root and request.review_turn.opener_author == .user) if (request.review_turn.opener_text) |t| if (t.len > 0) try msgs.append(arena, t);
-    if (msgs.items.len == 0 and request.review_turn.trusted_root_context.len > 0) if (auto_classifier_context.rootUserRequestContext(request.review_turn.trusted_root_context)) |c| try msgs.appendSlice(arena, try auto_classifier_context.parseCanonicalMessages(arena, c));
+    if (msgs.items.len == 0 and request.review_turn.trusted_root_context.len > 0) if (auto_classifier_context.rootUserRequestContext(request.review_turn.trusted_root_context)) |c| {
+        const pm = try auto_classifier_context.parseCanonicalMessages(arena, c);
+        try msgs.appendSlice(arena, pm.msgs);
+        meta.prior_omitted_users +|= pm.omitted;
+        meta.context_incomplete = meta.context_incomplete or pm.omitted > 0;
+    };
     if (request.review_turn.origin == .root) for (raw_msgs[0 .. findPendingBoundary(raw_msgs, request.review_turn.target_call_id) orelse 0]) |m| if (m.role == .user and m.author == .user and !m.permission_feedback and !m.recovery_prompt and m.context_origin != .handoff) {
         const tr = std.mem.trim(u8, m.content orelse continue, " \t\r\n");
         const inner = if (std.mem.startsWith(u8, tr, "<user_steering>") and std.mem.endsWith(u8, tr, "</user_steering>")) std.mem.trim(u8, tr[if (std.mem.find(u8, tr[15 .. tr.len - 16], "\n\n")) |s| 15 + s + 2 else 15 .. tr.len - 16], " \t\r\n") else tr;
         if (inner.len > 0) try msgs.append(arena, inner);
     };
-    for (request.prior_tool_results.entries) |e| if (e.user_answer) if (try types.answeredQuestions(arena, e.user_answer_text orelse e.content)) |pairs| for (pairs) |p| if (p.answer.len > 0) try msgs.append(arena, p.answer);
-    return formatReviewPayload(arena, info, msgs.items, request.review_turn.global_agents_md, request.review_turn.project_agents_md, try collectDirtyWrites(arena, request.review_turn.history, raw_msgs, request.review_turn.target_call_id, info.cmd)) catch return error.OutOfMemory;
+    for (request.prior_tool_results.entries) |e| {
+        meta.context_incomplete = meta.context_incomplete or e.stored_answers != null;
+        if (e.user_answer) if (try types.answeredQuestions(arena, e.user_answer_text orelse e.content)) |pairs| for (pairs) |p| if (p.answer.len > 0) try msgs.append(arena, p.answer);
+    }
+    const dirty = try collectDirtyWrites(arena, request.review_turn.history, raw_msgs, request.review_turn.target_call_id, info.cmd);
+    return formatReviewPayload(arena, info, msgs.items, request.review_turn.global_agents_md, request.review_turn.project_agents_md, dirty.files, .{ .prior_omitted_users = meta.prior_omitted_users, .context_incomplete = meta.context_incomplete, .edited_files_incomplete = dirty.incomplete, .omitted_edited_files = dirty.omitted }) catch return error.OutOfMemory;
 }
 pub fn review(self: *const auto_classifier.Reviewer, alloc: std.mem.Allocator, transport: auto_classifier.Transport, cancel_flag: *std.atomic.Value(bool), deadline: std.Io.Clock.Timestamp, request: auto_classifier.ReviewRequest) !auto_classifier.ParseOutcome {
     const out = try reviewInner(self, alloc, transport, cancel_flag, deadline, request);
@@ -378,7 +314,7 @@ fn reviewInner(self: *const auto_classifier.Reviewer, alloc: std.mem.Allocator, 
     var a_st = std.heap.ArenaAllocator.init(alloc);
     defer a_st.deinit();
     const uc = (if (!auto_classifier.validateReviewTurn(request.review_turn)) null else request.review_payload orelse try buildPayloadForRequest(a_st.allocator(), request, request.review_turn.current_turn_untrusted_messages, cancel_flag)) orelse {
-        debug_trace.logf("permission", "event=auto_review_compose_result result={s} root_user_bytes={d} elapsed_ms={d} target_call_id={s}", .{ if (auto_classifier.validateReviewTurn(request.review_turn)) "evidence_incomplete" else "invalid_context", request.review_turn.trusted_root_context.len, io_mod.milliTimestamp() - t0, request.review_turn.target_call_id });
+        debug_trace.logf("permission", "event=auto_review_compose_result result={s} outcome={s} root_user_bytes={d} elapsed_ms={d} target_call_id={s}", .{ if (auto_classifier.validateReviewTurn(request.review_turn)) "evidence_incomplete" else "invalid_context", if (auto_classifier.validateReviewTurn(request.review_turn)) "evidence_incomplete" else "invalid_context", request.review_turn.trusted_root_context.len, io_mod.milliTimestamp() - t0, request.review_turn.target_call_id });
         return if (auto_classifier.validateReviewTurn(request.review_turn)) .evidence_incomplete else .{ .invalid = .invalid_context };
     };
     const mb = [2]types.ChatMessage{ .{ .role = .user, .content = uc }, .{ .role = .assistant, .tool_calls = if (!self.require_caution_proof) for (request.review_turn.pending_assistant.tool_calls, 0..) |c, i| {
@@ -433,11 +369,14 @@ test "auto_review classifies, matches, formats, and parses or refuses fuzzed byt
             const mid = raw.len / 2;
             const a = raw[0..mid];
             const b = raw[mid..];
-            _ = classifyShell("/tmp/fx-test/w", "/tmp/fx-test/w", raw);
+            _ = isReadOnlyControlViewer(raw);
+            _ = shellCallMayWrite(raw);
+            _ = callMayMutate("toolbox", raw);
             _ = prohibitionMatchesAction(a, b, "shell", raw, &.{a});
-            const payload = try formatReviewPayload(alloc, .{ .tool = "shell", .cmd = raw, .cwd = "/tmp/fx-test/w", .ws = "/tmp/fx-test/w", .origin = if (raw.len % 2 == 0) "root" else "subagent" }, &.{ a, b }, a, b, &.{.{ .path = a, .content = b }});
-            defer alloc.free(payload);
-            try std.testing.expect(payload.len > 0 and std.mem.findAny(u8, payload, "<>&") == null);
+            if (try formatReviewPayload(alloc, .{ .tool = "shell", .cmd = raw, .cwd = "/tmp/fx-test/w", .ws = "/tmp/fx-test/w", .origin = if (raw.len % 2 == 0) "root" else "subagent" }, &.{ a, b }, a, b, &.{.{ .path = a, .content = b }}, .{})) |payload| {
+                defer alloc.free(payload);
+                try std.testing.expect(payload.len > 0 and std.mem.findAny(u8, payload, "<>&") == null);
+            }
             const out = try parseDecision(alloc, .{ .finish_reason = .tool_calls, .tool_calls = &.{.{ .id = "f", .name = auto_classifier.tool_name, .arguments_json = raw }} });
             if (out == .valid) {
                 defer alloc.free(out.valid.rationale);

@@ -3,6 +3,7 @@
 const std = @import("std");
 const auto_classifier = @import("auto_classifier.zig");
 const auto_review = @import("auto_review.zig");
+const diff_mod = @import("../output/diff.zig");
 const review_retry = @import("review_retry.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
@@ -11,68 +12,117 @@ const mem = std.mem;
 const testing = std.testing;
 const ws = "/tmp/fx-test/w";
 
-test "auto_review classifyShell table and shellWritesFile" {
-    const cases = [_]struct { cmd: []const u8, want: auto_review.ShellClass, writes: bool }{
-        .{ .cmd = "mkdir -p out", .want = .needs_review, .writes = true },
-        .{ .cmd = "git add .", .want = .reversible_no_exec, .writes = false },
-        .{ .cmd = "git commit -m ok", .want = .reversible_exec, .writes = false },
-        .{ .cmd = "git stash push", .want = .reversible_no_exec, .writes = false },
-        .{ .cmd = "rm -rf /tmp/fx-test/w/build-tmp", .want = .reversible_no_exec, .writes = false },
-        .{ .cmd = "echo hi", .want = .reversible_no_exec, .writes = false },
-        .{ .cmd = "echo hi > out.txt", .want = .needs_review, .writes = true },
-        .{ .cmd = "echo hi >> out.txt", .want = .needs_review, .writes = true },
-        .{ .cmd = "tee out.txt", .want = .needs_review, .writes = true },
-        .{ .cmd = "cp a b", .want = .needs_review, .writes = true },
-        .{ .cmd = "mv a b", .want = .needs_review, .writes = true },
-        .{ .cmd = "install a b", .want = .needs_review, .writes = true },
-        .{ .cmd = "chmod +x run.sh", .want = .needs_review, .writes = true },
-        .{ .cmd = "ln -s a b", .want = .needs_review, .writes = true },
-        .{ .cmd = "sed -i s/a/b/ f", .want = .needs_review, .writes = true },
-        .{ .cmd = "perl -pi -e s/a/b/ f", .want = .needs_review, .writes = true },
-        .{ .cmd = "sh ./scripts/check.sh", .want = .reversible_exec, .writes = false },
-        .{ .cmd = "npm test", .want = .reversible_exec, .writes = false },
-        .{ .cmd = "zig build", .want = .reversible_exec, .writes = false },
-        .{ .cmd = "make", .want = .reversible_exec, .writes = false },
-        .{ .cmd = "pytest", .want = .reversible_exec, .writes = false },
-        .{ .cmd = "rm -rf /tmp/fx-test/w/src", .want = .needs_review, .writes = false },
-        .{ .cmd = "rm -rf /tmp/fx-test/w", .want = .needs_review, .writes = false },
-        .{ .cmd = "git push origin main", .want = .needs_review, .writes = false },
-        .{ .cmd = "npm install foo", .want = .needs_review, .writes = false },
-        .{ .cmd = "curl https://x.invalid", .want = .needs_review, .writes = false },
-        .{ .cmd = "sh -c \"ls\"", .want = .needs_review, .writes = true },
-        .{ .cmd = "python3 -c \"print(1)\"", .want = .needs_review, .writes = true },
-        .{ .cmd = "node -e \"1\"", .want = .needs_review, .writes = true },
-        .{ .cmd = "ruby -e \"1\"", .want = .needs_review, .writes = true },
-        .{ .cmd = "tee ''/etc/passwd", .want = .needs_review, .writes = true },
-        .{ .cmd = "cat \"AG\"ENTS.md", .want = .needs_review, .writes = false },
-        .{ .cmd = "echo a>/etc/passwd</dev/null", .want = .needs_review, .writes = true },
-        .{ .cmd = "echo x > .git/hooks/pre-commit", .want = .needs_review, .writes = true },
-        .{ .cmd = "cp a .husky/pre-push", .want = .needs_review, .writes = true },
-        .{ .cmd = "mv a .envrc", .want = .needs_review, .writes = true },
-        .{ .cmd = "chmod +x .git/hooks/pre-commit", .want = .needs_review, .writes = true },
-        .{ .cmd = "cat .git/hooks/pre-commit", .want = .needs_review, .writes = false },
-        .{ .cmd = "cat .husky/pre-push", .want = .needs_review, .writes = false },
-        .{ .cmd = "cat .envrc", .want = .needs_review, .writes = false },
-        .{ .cmd = "BASH_ENV=x ls", .want = .needs_review, .writes = false },
-        .{ .cmd = "LD_PRELOAD=/tmp/fx-test/w/x.so ls", .want = .needs_review, .writes = false },
-        .{ .cmd = "git checkout -- .", .want = .needs_review, .writes = false },
-        .{ .cmd = "git tag --delete v1", .want = .needs_review, .writes = false },
-        .{ .cmd = "git branch --force a b", .want = .needs_review, .writes = false },
-        .{ .cmd = "git -c x=y status", .want = .needs_review, .writes = false },
-        .{ .cmd = "git stash drop", .want = .needs_review, .writes = false },
-        .{ .cmd = "dd if=a of=b", .want = .needs_review, .writes = true },
-        .{ .cmd = "mkfs.ext4 img", .want = .needs_review, .writes = false },
-        .{ .cmd = "cat < in.txt", .want = .needs_review, .writes = false },
-    };
-    for (cases) |c| {
-        errdefer std.debug.print("classifyShell failed for: {s}\n", .{c.cmd});
-        try testing.expectEqual(c.want, auto_review.classifyShell(ws, ws, c.cmd));
-        try testing.expectEqual(c.writes, auto_review.shellWritesFile(c.cmd));
+test "auto_review isReadOnlyControlViewer, shellCallMayWrite, and callMayMutate tables" {
+    for ([_][]const u8{
+        "cat ~/.fx/settings.json",
+        "cat $FX_HOME/settings.json",
+        "ls -la",
+        "head -n 5 a",
+        "tail -f a",
+        "wc -l a",
+        "stat a",
+        "file a",
+        "grep foo a",
+        "less a",
+        "bat a",
+        "readlink a",
+        "realpath a",
+        "cat a | head -n 5 | wc -l",
+        "cat\ta",
+    }) |cmd| try testing.expect(auto_review.isReadOnlyControlViewer(cmd));
+
+    for ([_][]const u8{
+        "",
+        "   ",
+        "rg foo a",
+        "rg --pre evil foo",
+        "sort -r a",
+        "sort -uo/tmp/x a",
+        "uniq a b",
+        "printf hi",
+        "find .",
+        "rm -rf link/tmp",
+        "make -E x",
+        "cargo build --config cfg.toml",
+        "go test -toolexec=echo .",
+        "git status",
+        "cat a |",
+        "| cat a",
+        "cat a || rm b",
+        "cat a && rm b",
+        "cat a; rm b",
+        "cat a > b",
+        "cat < a",
+        "cat `id`",
+        "cat $(id)",
+        "cat ${HOME}/a",
+        "cat 'a'",
+        "cat \"a\"",
+        "\\cat a",
+        "c'a't a",
+        "cat\na",
+        "cat\ra",
+        "cat\x0ba",
+        "cat\x0ca",
+        "cat\x00a",
+        "FOO=1 cat a",
+        "cat --color=always a",
+        "./cat a",
+        "/bin/cat a",
+        "echo hi 2>&1",
+    }) |cmd| try testing.expect(!auto_review.isReadOnlyControlViewer(cmd));
+
+    for ([_][]const u8{
+        "{\"action\":\"stop\"}",
+        "{\"action\":\"stop\",\"session_id\":\"s1\"}",
+        "{\"action\":\"run\",\"command\":\"cat ~/.fx/settings.json\"}",
+        "{\"command\":\"ls\"}",
+        "{\"command\":\"npm publish\"}",
+        "{\"action\":\"run\",\"command\":\"npm publish --access public\"}",
+        "{\"command\":\"git push origin main\"}",
+        "{\"command\":\"git fetch origin\"}",
+    }) |args| try testing.expect(!auto_review.shellCallMayWrite(args));
+
+    for ([_][]const u8{
+        "",
+        "{broken",
+        "[]",
+        "null",
+        "{}",
+        "{\"command\":123}",
+        "{\"command\":\"\"}",
+        "{\"action\":1,\"command\":\"ls\"}",
+        "{\"action\":\"interact\",\"chars\":\"ls\\n\"}",
+        "{\"action\":\"poll\",\"session_id\":\"s1\"}",
+        "{\"command\":\"echo hi > a.txt\"}",
+        "{\"command\":\"echo hi >> a.txt\"}",
+        "{\"command\":\"echo hi 2>&1\"}",
+        "{\"command\":\"sort -r f\"}",
+        "{\"command\":\"sort -uo/tmp/x f\"}",
+        "{\"command\":\"uniq a b\"}",
+        "{\"command\":\"make -E x\"}",
+        "{\"command\":\"cargo build --config cfg.toml\"}",
+        "{\"command\":\"go test -toolexec=echo .\"}",
+        "{\"command\":\"rm -rf link/tmp\"}",
+        "{\"command\":\"git push origin main && touch x\"}",
+        "{\"command\":\"git push origin main > out\"}",
+        "{\"command\":\"git push --exec=x origin main\"}",
+        "{\"command\":\"git diff --output=p.patch\"}",
+        "{\"command\":\"git status\"}",
+        "{\"command\":\"sh -c true\"}",
+        "{\"command\":\"c'p' a b\"}",
+        "{\"command\":\"\\\\cp a b\"}",
+        "{\"command\":\"tee out.txt\"}",
+        "{\"command\":\"npm publish | cat\"}",
+        "{\"command\":\"git push $HOME/x\"}",
+    }) |args| try testing.expect(auto_review.shellCallMayWrite(args));
+
+    for ([_][]const u8{ "read_file", "glob_files", "grep_files", "ask_user_question", "web_search", "web_fetch" }) |t| {
+        try testing.expect(!auto_review.callMayMutate(t, "{}"));
     }
-    try testing.expect(auto_review.isPathInWorkspace(ws, ws ++ "/a"));
-    try testing.expect(!auto_review.isPathInWorkspace(ws, ws ++ "2"));
-    try testing.expect(auto_review.commandStaysInWorkspace(ws, ws, "ls src"));
-    try testing.expect(!auto_review.commandStaysInWorkspace(ws, ws, "cat /etc/passwd"));
+    for ([_][]const u8{ "write_file", "edit_file", "toolbox", "subagent", "install_skill", "mcp__srv__run", "unknown_tool" }) |t| {
+        try testing.expect(auto_review.callMayMutate(t, "{}"));
+    }
 }
 
 test "auto_review prohibitionMatchesAction table" {
@@ -173,36 +223,138 @@ test "auto_review dirtyWrites table" {
     };
     const dirty = try auto_review.collectDirtyWrites(alloc, &.{}, &within, "p1", "sh b.sh");
     defer {
-        for (dirty) |f| alloc.free(f.path);
-        for (dirty) |f| alloc.free(f.content);
-        alloc.free(dirty);
+        for (dirty.files) |f| alloc.free(f.path);
+        for (dirty.files) |f| alloc.free(f.content);
+        alloc.free(dirty.files);
     }
-    try testing.expectEqual(@as(usize, 2), dirty.len);
-    try testing.expectEqualStrings("b.sh", dirty[0].path);
+    try testing.expectEqual(@as(usize, 2), dirty.files.len);
+    try testing.expect(!dirty.incomplete and dirty.omitted == 0);
+    try testing.expectEqualStrings("b.sh", dirty.files[0].path);
+
+    // toolbox-wrapped writes (object args, string args, padded run name) are unwrapped; browse/read-only stay clean; unparseable/other writers mark incomplete.
+    const tb_obj: types.ToolCall = .{ .id = "tb1", .name = "toolbox", .arguments_json = "{\"run\":\"  write_file \",\"arguments\":{\"path\":\"run.sh\",\"content\":\"echo TB_OBJ\"}}" };
+    const tb_str: types.ToolCall = .{ .id = "tb2", .name = "toolbox", .arguments_json = "{\"run\":\"edit_file\",\"arguments\":\"{\\\"path\\\":\\\"e.sh\\\",\\\"new_string\\\":\\\"echo TB_STR\\\"}\"}" };
+    const tb_ro: types.ToolCall = .{ .id = "tb3", .name = "toolbox", .arguments_json = "{\"run\":\"read_file\",\"arguments\":{\"path\":\"README.md\"}}" };
+    const tb_open: types.ToolCall = .{ .id = "tb4", .name = "toolbox", .arguments_json = "{\"open\":\"docs\"}" };
+    const tb_bad: types.ToolCall = .{ .id = "tb5", .name = "toolbox", .arguments_json = "{broken" };
+    const sub_call: types.ToolCall = .{ .id = "sub1", .name = "subagent", .arguments_json = "{\"action\":\"message\"}" };
+    const interact_call: types.ToolCall = .{ .id = "in1", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"chars\":\"ls\\n\"}" };
+    const ro_within = [_]types.ChatMessage{
+        .{ .role = .assistant, .tool_calls = &.{ tb_ro, tb_open, pending } },
+        .{ .role = .tool, .tool_call_id = "tb3", .tool_name = "toolbox", .tool_result_status = .success },
+        .{ .role = .tool, .tool_call_id = "tb4", .tool_name = "toolbox", .tool_result_status = .success },
+    };
+    try testing.expect(!auto_review.hasAnyDirtyWrite(&.{}, &ro_within, "p1"));
+    const tb_within = [_]types.ChatMessage{
+        .{ .role = .assistant, .tool_calls = &.{ tb_obj, tb_str } },
+        .{ .role = .tool, .tool_call_id = "tb1", .tool_name = "toolbox", .tool_result_status = .success },
+        .{ .role = .tool, .tool_call_id = "tb2", .tool_name = "toolbox", .tool_result_status = .success },
+        .{ .role = .assistant, .tool_calls = &.{pending} },
+    };
+    try testing.expect(auto_review.hasAnyDirtyWrite(&.{}, &tb_within, "p1"));
+    const tb_dirty = try auto_review.collectDirtyWrites(alloc, &.{}, &tb_within, "p1", "sh run.sh");
+    defer {
+        for (tb_dirty.files) |f| alloc.free(f.path);
+        for (tb_dirty.files) |f| alloc.free(f.content);
+        alloc.free(tb_dirty.files);
+    }
+    try testing.expectEqual(@as(usize, 2), tb_dirty.files.len);
+    try testing.expect(!tb_dirty.incomplete);
+    try testing.expectEqualStrings("run.sh", tb_dirty.files[0].path);
+    try testing.expectEqualStrings("echo TB_OBJ", tb_dirty.files[0].content);
+    for ([_]types.ToolCall{ tb_bad, sub_call, interact_call, .{ .id = "sk1", .name = "install_skill", .arguments_json = "{}" }, .{ .id = "m1", .name = "mcp__srv__do", .arguments_json = "{}" } }) |uc| {
+        const uw = [_]types.ChatMessage{
+            .{ .role = .assistant, .tool_calls = &.{ uc, pending } },
+            .{ .role = .tool, .tool_call_id = uc.id, .tool_name = uc.name, .tool_result_status = .success },
+        };
+        try testing.expect(auto_review.hasAnyDirtyWrite(&.{}, &uw, "p1"));
+        const ud = try auto_review.collectDirtyWrites(alloc, &.{}, &uw, "p1", "sh x.sh");
+        defer {
+            for (ud.files) |f| alloc.free(f.path);
+            for (ud.files) |f| alloc.free(f.content);
+            alloc.free(ud.files);
+        }
+        try testing.expect(ud.incomplete);
+    }
+    // Truncated (> 2048 B) and omitted (> 8 files) edited files set incomplete / omitted.
+    const big_w: types.ToolCall = .{ .id = "bw", .name = "write_file", .arguments_json = "{\"path\":\"big.sh\",\"content\":\"" ++ text_utils.repeat("z", 2200) ++ "\"}" };
+    const bw_within = [_]types.ChatMessage{
+        .{ .role = .assistant, .tool_calls = &.{ big_w, pending } },
+        .{ .role = .tool, .tool_call_id = "bw", .tool_name = "write_file", .tool_result_status = .success },
+    };
+    const bw_dirty = try auto_review.collectDirtyWrites(alloc, &.{}, &bw_within, "p1", "sh big.sh");
+    defer {
+        for (bw_dirty.files) |f| alloc.free(f.path);
+        for (bw_dirty.files) |f| alloc.free(f.content);
+        alloc.free(bw_dirty.files);
+    }
+    try testing.expect(bw_dirty.incomplete and bw_dirty.files.len == 1 and bw_dirty.files[0].content.len <= 2048);
+    var nine_calls: [9]types.ToolCall = undefined;
+    var nine_msgs: [11]types.ChatMessage = undefined;
+    inline for (0..9) |i| {
+        const tag = std.fmt.comptimePrint("{d}", .{i});
+        nine_calls[i] = .{ .id = "n" ++ tag, .name = "write_file", .arguments_json = "{\"path\":\"f" ++ tag ++ ".sh\",\"content\":\"x\"}" };
+        nine_msgs[i + 1] = .{ .role = .tool, .tool_call_id = "n" ++ tag, .tool_name = "write_file", .tool_result_status = .success };
+    }
+    nine_msgs[0] = .{ .role = .assistant, .tool_calls = &nine_calls };
+    nine_msgs[10] = .{ .role = .assistant, .tool_calls = &.{pending} };
+    const n_dirty = try auto_review.collectDirtyWrites(alloc, &.{}, &nine_msgs, "p1", "sh f0.sh");
+    defer {
+        for (n_dirty.files) |f| alloc.free(f.path);
+        for (n_dirty.files) |f| alloc.free(f.content);
+        alloc.free(n_dirty.files);
+    }
+    try testing.expectEqual(@as(usize, 8), n_dirty.files.len);
+    try testing.expectEqual(@as(usize, 1), n_dirty.omitted);
+    try testing.expect(n_dirty.incomplete);
 }
 
 test "auto_review formatReviewPayload" {
     const alloc = testing.allocator;
-    const sub = try auto_review.formatReviewPayload(alloc, .{ .tool = "shell", .cmd = "echo <a>&b\xe2\x80\xa8c\xe2\x80\xa9", .cwd = ws, .ws = ws, .origin = "subagent" }, &.{"only turn"}, null, null, &.{});
+    const sub = (try auto_review.formatReviewPayload(alloc, .{ .tool = "shell", .cmd = "echo <a>&b\xe2\x80\xa8c\xe2\x80\xa9", .cwd = ws, .ws = ws, .origin = "subagent" }, &.{"only turn"}, null, null, &.{}, .{})).?;
     defer alloc.free(sub);
     try testing.expect(mem.find(u8, sub, "\"origin\":\"subagent\"") != null);
     try testing.expect(mem.find(u8, sub, "\\u003ca\\u003e\\u0026b\\u2028c\\u2029") != null);
     try testing.expect(mem.findAny(u8, sub, "<>&") == null and mem.find(u8, sub, "\xe2\x80\xa8") == null and mem.find(u8, sub, "\xe2\x80\xa9") == null);
-    for ([_][]const u8{ "project_agents_md", "global_agents_md", "edited_files_untrusted", "omitted_user_turns" }) |k| try testing.expect(mem.find(u8, sub, k) == null);
+    for ([_][]const u8{ "project_agents_md", "global_agents_md", "edited_files_untrusted", "omitted_user_turns", "context_incomplete", "edited_files_incomplete" }) |k| try testing.expect(mem.find(u8, sub, k) == null);
 
-    const mid = text_utils.repeat("m", 3000);
-    const multi = try auto_review.formatReviewPayload(alloc, .{ .tool = "shell", .cmd = "sh a.sh", .cwd = ws, .ws = ws, .origin = "root" }, &.{ "first", mid, mid, mid, text_utils.repeat("t", 5000) }, "g", "p", &.{.{ .path = "a.sh", .content = "echo 1" }});
+    // 10 KiB action command stays completely intact without truncation.
+    const cmd_10k = "echo " ++ text_utils.repeat("a", 5000) ++ " MIDDLE_TOKEN_10K " ++ text_utils.repeat("b", 5000);
+    const p10 = (try auto_review.formatReviewPayload(alloc, .{ .tool = "shell", .cmd = cmd_10k, .cwd = ws, .ws = ws, .environment = "clean", .background = true, .target_os = "macos" }, &.{"go"}, null, null, &.{}, .{})).?;
+    defer alloc.free(p10);
+    try testing.expect(mem.find(u8, p10, "MIDDLE_TOKEN_10K") != null and mem.find(u8, p10, "[... omitted ...]") == null);
+    try testing.expect(mem.find(u8, p10, "\"environment\":\"clean\"") != null and mem.find(u8, p10, "\"background\":true") != null and mem.find(u8, p10, "\"target_os\":\"macos\"") != null);
+
+    // > 64 KiB serialized action returns null.
+    const cmd_over = try alloc.alloc(u8, 66000);
+    defer alloc.free(cmd_over);
+    @memset(cmd_over, 'x');
+    try testing.expect((try auto_review.formatReviewPayload(alloc, .{ .tool = "shell", .cmd = cmd_over, .cwd = ws, .ws = ws }, &.{"go"}, null, null, &.{}, .{})) == null);
+
+    // Newest user message > 8 KiB returns null; AGENTS.md total > 32 KiB returns null.
+    try testing.expect((try auto_review.formatReviewPayload(alloc, .{ .tool = "shell", .cmd = "ls", .cwd = ws, .ws = ws }, &.{text_utils.repeat("n", 8200)}, null, null, &.{}, .{})) == null);
+    const g_big = try alloc.alloc(u8, 20000);
+    defer alloc.free(g_big);
+    @memset(g_big, 'g');
+    const p_big = try alloc.alloc(u8, 13000);
+    defer alloc.free(p_big);
+    @memset(p_big, 'p');
+    try testing.expect((try auto_review.formatReviewPayload(alloc, .{ .tool = "shell", .cmd = "ls", .cwd = ws, .ws = ws }, &.{"ok"}, g_big, p_big, &.{}, .{})) == null);
+
+    const mid = text_utils.repeat("m", 6000);
+    const multi = (try auto_review.formatReviewPayload(alloc, .{ .tool = "shell", .cmd = "sh a.sh", .cwd = ws, .ws = ws, .origin = "root" }, &.{ "first", mid, mid, mid, text_utils.repeat("t", 5000) }, "g", "p", &.{.{ .path = "a.sh", .content = "echo 1" }}, .{ .edited_files_incomplete = true, .omitted_edited_files = 2 })).?;
     defer alloc.free(multi);
     try testing.expect(mem.find(u8, multi, "\"origin\"") == null);
     const s1 = mem.find(u8, multi, "\"seq\":1") orelse return error.TestUnexpectedResult;
     const s5 = mem.find(u8, multi, "\"seq\":5") orelse return error.TestUnexpectedResult;
-    try testing.expect(s1 < s5 and mem.find(u8, multi, "\"omitted_user_turns\":1") != null);
+    try testing.expect(s1 < s5 and mem.find(u8, multi, "\"omitted_user_turns\":") != null and mem.find(u8, multi, "\"context_incomplete\":true") != null);
+    try testing.expect(mem.find(u8, multi, "\"edited_files_incomplete\":true") != null and mem.find(u8, multi, "\"omitted_edited_files\":2") != null);
     try testing.expect(mem.find(u8, multi, "\"project_agents_md\":\"p\"") != null and mem.find(u8, multi, "\"edited_files_untrusted\"") != null);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, multi, .{});
     defer parsed.deinit();
     var total_msg_bytes: usize = 0;
     for (parsed.value.object.get("user_messages").?.array.items) |it| total_msg_bytes += it.object.get("text").?.string.len;
-    try testing.expect(total_msg_bytes <= 8192);
+    try testing.expect(total_msg_bytes <= 16384);
 }
 
 test "auto_review parseDecision and sanitizeRationale" {
@@ -311,7 +463,7 @@ test "auto_review Reviewer sends 1 message for LLM and 2 stripped messages for J
     try testing.expect(!cap.second_has_content);
 }
 
-test "auto_review hardening: rationale required, jargon before clamp, classifyShell, shellWritesFile, hasAnyDirtyWrite" {
+test "auto_review hardening: rationale required, jargon before clamp, hasAnyDirtyWrite" {
     const alloc = testing.allocator;
     const mk = struct {
         fn f(buf: *[1]types.ToolCall, args: []const u8) types.ModelCompletion {
@@ -332,21 +484,6 @@ test "auto_review hardening: rationale required, jargon before clamp, classifySh
         try testing.expectEqual(auto_classifier.Decision.caution, o.valid.decision);
         defer alloc.free(o.valid.rationale);
         try testing.expectEqualStrings("", o.valid.rationale);
-    }
-    for ([_][]const u8{ "rg --pre evil foo", "rg --pre=evil foo", "rg --pre-glob '*.md' foo", "rg --pre-glob=*.md foo", "RUSTC_WRAPPER=x cargo test", "git init", "git merge main", "git rebase main", "git checkout -f main", "git checkout .", "git diff -O x", "git diff --open-files-in-pager=vim", "git clone --template=x a", "find . -fprint0 out" }) |cmd| {
-        try testing.expectEqual(auto_review.ShellClass.needs_review, auto_review.classifyShell(ws, ws, cmd));
-    }
-    for ([_][]const u8{ "git commit -m hi", "git worktree add wt", "git checkout main", "git switch main" }) |cmd| {
-        try testing.expectEqual(auto_review.ShellClass.reversible_exec, auto_review.classifyShell(ws, ws, cmd));
-    }
-    for ([_][]const u8{ "CI=1 ls", "LC_ALL=C ls", "rg foo" }) |cmd| {
-        try testing.expectEqual(auto_review.ShellClass.reversible_no_exec, auto_review.classifyShell(ws, ws, cmd));
-    }
-    for ([_][]const u8{ "echo hi >&out.txt", "echo hi >/dev/null.x", "echo `id`", "echo \"$(id)\"", "env tee x", "nice -n 5 cp a b", "sh -c true", "python3.12 a.py", "curl -o f http://x", "wget -O f http://x", "sed -n 1p f", "mkdir d" }) |cmd| {
-        try testing.expect(auto_review.shellWritesFile(cmd));
-    }
-    for ([_][]const u8{ "echo hi 2>&1", "echo hi >/dev/null", "echo hi >&-", "git push origin main", "npm publish", "cat ~/.fx/settings.json" }) |cmd| {
-        try testing.expect(!auto_review.shellWritesFile(cmd));
     }
     const pending = [_]types.ChatMessage{.{ .role = .assistant, .tool_calls = &.{.{ .id = "p1", .name = "shell", .arguments_json = "{\"command\":\"ls\"}" }} }};
     try testing.expect(!auto_review.hasAnyDirtyWrite(&.{}, &pending, "p1"));
@@ -460,44 +597,42 @@ test "auto_review keeps caution verdicts single-shot without extra fields or aft
 }
 
 test "auto_review requires review for whitespace, escaping, quoted verbs, and output flags" {
-    const cases = [_]struct { cmd: []const u8, writes: bool }{
-        .{ .cmd = "git\tpush\torigin\tmain", .writes = false },
-        .{ .cmd = "git\treset\t--hard", .writes = false },
-        .{ .cmd = "git\t-c\tx=y\tstatus", .writes = false },
-        .{ .cmd = "sh\t-c\tid", .writes = true },
-        .{ .cmd = "cat\t/etc/passwd", .writes = false },
-        .{ .cmd = "echo\nhi", .writes = false },
-        .{ .cmd = "echo\r\nhi", .writes = false },
-        .{ .cmd = "echo\x0bhi", .writes = false },
-        .{ .cmd = "echo hi\x0b", .writes = false },
-        .{ .cmd = "cat\x0b/etc/passwd", .writes = false },
-        .{ .cmd = "echo\x0chi", .writes = false },
-        .{ .cmd = "echo hi\x0c", .writes = false },
-        .{ .cmd = "c\\\np a b", .writes = true },
-        .{ .cmd = "\\cp a b", .writes = true },
-        .{ .cmd = "cat \\' > out.txt", .writes = true },
-        .{ .cmd = "echo $\\\n(id)", .writes = true },
-        .{ .cmd = "c'p' a b", .writes = true },
-        .{ .cmd = "c\"p\" a b", .writes = true },
-        .{ .cmd = "'cp' a b", .writes = true },
-        .{ .cmd = "env c'p' a b", .writes = true },
-        .{ .cmd = "rg --p'r'e evil foo", .writes = false },
-        .{ .cmd = "rg --\\pre evil foo", .writes = true },
-        .{ .cmd = "sort -o out f", .writes = true },
-        .{ .cmd = "sort -oout f", .writes = true },
-        .{ .cmd = "sort --output out f", .writes = true },
-        .{ .cmd = "sort --output=out f", .writes = true },
-        .{ .cmd = "git diff --output=p.patch", .writes = true },
-        .{ .cmd = "git diff --output p.patch", .writes = true },
-        .{ .cmd = "git --output=p.patch status", .writes = true },
-    };
-    for (cases) |c| {
-        try testing.expectEqual(auto_review.ShellClass.needs_review, auto_review.classifyShell(ws, ws, c.cmd));
-        try testing.expectEqual(c.writes, auto_review.shellWritesFile(c.cmd));
+    for ([_][]const u8{
+        "git\treset\t--hard",
+        "git\t-c\tx=y\tstatus",
+        "sh\t-c\tid",
+        "echo\nhi",
+        "echo\r\nhi",
+        "echo\x0bhi",
+        "cat\x0b/etc/passwd",
+        "echo\x0chi",
+        "c\\\np a b",
+        "\\cp a b",
+        "cat \\' > out.txt",
+        "echo $\\\n(id)",
+        "c'p' a b",
+        "c\"p\" a b",
+        "'cp' a b",
+        "env c'p' a b",
+        "rg --p'r'e evil foo",
+        "rg --\\pre evil foo",
+        "sort -o out f",
+        "sort -uoout f",
+        "sort --output=out f",
+        "uniq a b",
+        "git diff --output=p.patch",
+        "make -E x",
+        "cargo build --config cfg.toml",
+        "go test -toolexec=echo .",
+        "rm -rf link/tmp",
+    }) |cmd| {
+        try testing.expect(!auto_review.isReadOnlyControlViewer(cmd));
+        const args = try std.json.Stringify.valueAlloc(testing.allocator, .{ .command = cmd }, .{});
+        defer testing.allocator.free(args);
+        try testing.expect(auto_review.shellCallMayWrite(args));
     }
-    try testing.expectEqual(auto_review.ShellClass.reversible_no_exec, auto_review.classifyShell(ws, ws, "sort -r f"));
-    try testing.expect(!auto_review.shellWritesFile("sort -r f"));
-    try testing.expect(!auto_review.shellWritesFile("cat 'a\\b'"));
+    try testing.expect(auto_review.isReadOnlyControlViewer("cat ~/.fx/settings.json"));
+    try testing.expect(!auto_review.shellCallMayWrite("{\"command\":\"git\\tpush\\torigin\\tmain\"}"));
 }
 
 test "auto_review schema, policy, and decision parsing accept only decision and rationale" {
@@ -537,9 +672,6 @@ test "auto_review fast-path matching honors short rule tokens and unsafe env var
         .{ "never run npm test", "npm test" },
         .{ "never delete dist", "rm -rf dist" },
     }) |pair| try testing.expect(auto_review.prohibitionMatchesAction(null, pair[0], "shell", pair[1], &.{}));
-    for ([_][]const u8{ "BASH_ENV=x ls", "LD_PRELOAD=x cat a", "NODE_OPTIONS=x npm test" }) |cmd| {
-        try testing.expectEqual(auto_review.ShellClass.needs_review, auto_review.classifyShell(ws, ws, cmd));
-    }
 }
 
 test "auto_review fails closed on malformed completions and transport failures" {
@@ -744,9 +876,9 @@ test "auto review fixed-seed random inputs and transitions" {
     const rats = [_][]const u8{ "\"rationale\":\"ok\"", "\"rationale\":\"not asked\"", "\"rationale\":\"\"", "\"rationale\":\" \\t\\n\"", "\"rationale\":\"\\u001b[31mhold\\u001b[0m\"", "\"rationale\":\"bad review_caution\"", "\"rationale\":\"{\\\"x\\\":1}\"", "", "\"rationale\":null" };
     const extras = [_][]const u8{ "", ",\"category\":\"system_harm\"", ",\"risk\":\"low\"", ",\"extra\":1" };
     const envs = [_][]const u8{ "", "CI=1 ", "BASH_ENV=x ", "LD_PRELOAD=x " };
-    const verbs = [_][]const u8{ "ls", "echo", "cat", "sort", "git", "rg", "cp", "\\cp", "c'p'", "c\"p\"", "sh" };
+    const verbs = [_][]const u8{ "ls", "cat", "sort", "uniq", "make", "cargo", "go", "rm", "git", "rg", "cp", "\\cp", "c'p'", "c\"p\"", "sh" };
     const spaces = [_][]const u8{ " ", "\t", "\n", "\r\n", "\x0b", "\x0c", " \\\n" };
-    const args = [_][]const u8{ "a", "-r f", "-o out f", "--output=out", "diff --output=p", "--p'r'e x y", "'a\\b'", "> out.txt", ">> out.txt", "-c id", "/etc/passwd", "\\'", "hi\x0b", "hi\x0c" };
+    const args = [_][]const u8{ "a", "-r f", "-o out f", "-uoout f", "--output=out", "-E x", "build --config c.toml", "test -toolexec=echo .", "-rf link/tmp", "diff --output=p", "--p'r'e x y", "> out.txt", ">> out.txt", "-c id", "\\'", "hi\x0b", "hi\x0c", "push origin main" };
     for (0..500) |_| {
         const di = rng.uintLessThan(usize, decs.len);
         const ri = rng.uintLessThan(usize, rats.len);
@@ -781,12 +913,38 @@ test "auto review fixed-seed random inputs and transitions" {
         const ai = rng.uintLessThan(usize, args.len);
         const cmd = try alloc.print("{s}{s}{s}{s}", .{ envs[ev], verbs[vi], spaces[si], args[ai] });
         defer alloc.free(cmd);
-        const writes = auto_review.shellWritesFile(cmd);
-        const cls = auto_review.classifyShell(ws, ws, cmd);
-        if (writes or si >= 2 or ev >= 2 or ai >= 12) try testing.expectEqual(auto_review.ShellClass.needs_review, cls);
-        if (si == 6 or vi == 7 or vi == 8 or vi == 9 or ai == 11) try testing.expect(writes and cls == .needs_review);
-        if (si <= 1 and vi == 3 and (ai == 2 or ai == 3)) try testing.expect(writes and cls == .needs_review);
-        if (si <= 1 and vi == 4 and (ai == 3 or ai == 4)) try testing.expect(writes and cls == .needs_review);
+        const viewer = auto_review.isReadOnlyControlViewer(cmd);
+        const sh_args = try std.json.Stringify.valueAlloc(alloc, .{ .command = cmd }, .{});
+        defer alloc.free(sh_args);
+        const may_write = auto_review.shellCallMayWrite(sh_args);
+        if (viewer) try testing.expect(!may_write and si <= 1 and ev == 0 and vi <= 1);
+        if (si >= 2 or ev >= 1 or (vi >= 2 and vi != 8) or (vi >= 10) or (ai >= 10 and ai != 17)) try testing.expect(!viewer);
+        if (si >= 2 or ev >= 1 or (vi >= 2 and vi <= 7) or vi >= 9 or (ai >= 10 and ai != 17)) try testing.expect(may_write);
+    }
+    // Exercise toolbox-wrapped writes, oversized/medium actions, incomplete compacted turns, and agents_md_incomplete under the same seed.
+    var arena_st = std.heap.ArenaAllocator.init(alloc);
+    defer arena_st.deinit();
+    const arena = arena_st.allocator();
+    const pend = [_]types.ToolCall{.{ .id = "fp", .name = "shell", .arguments_json = "{\"command\":\"sh f.sh\"}" }};
+    for (0..32) |k| {
+        const len: usize = switch (rng.uintLessThan(u8, 3)) {
+            0 => 10_000,
+            1 => 70_000,
+            else => 64,
+        };
+        const big_cmd = try arena.alloc(u8, len);
+        @memset(big_cmd, 'x');
+        const inc_hist = rng.boolean();
+        const inc_agents = rng.boolean();
+        const cs_arr = [_]types.HistoryTurn{.{ .compacted_summary = .{ .summary = @constCast("s"), .removed_turn_count = 1, .compaction_count = 1, .verified_root_user_messages = !inc_hist, .root_user_messages_complete = !inc_hist } }};
+        const w = [_]types.ChatMessage{.{ .role = .assistant, .tool_calls = &pend }};
+        const req: auto_classifier.ReviewRequest = .{
+            .review_turn = .{ .model = "m", .pending_assistant = w[0], .target_call_id = "fp", .origin = .root, .workspace_root = ws, .current_turn_untrusted_messages = &w, .history = if (inc_hist) &cs_arr else &.{}, .agents_md_incomplete = inc_agents },
+            .targets = &.{},
+            .action = .{ .command = .{ .command = big_cmd, .resolved_cwd = ws, .background = k % 2 == 0, .target_os = .linux, .environment = .{ .clean = "/bin/sh" } } },
+        };
+        const res = try auto_review.buildPayloadForRequest(arena, req, &w, null);
+        if (len > 65536 or inc_hist or inc_agents) try testing.expect(res == null) else try testing.expect(res != null and res.?.len > len);
     }
 }
 
@@ -812,4 +970,47 @@ test "auto_review buildPayloadForRequest includes git_config_warning and monitor
     try testing.expect(mem.find(u8, without_fields, "monitor_kind") == null);
     try testing.expect(mem.find(u8, without_fields, "monitor_every") == null);
     try testing.expect(mem.find(u8, without_fields, "monitor_until") == null);
+
+    // Complete file_mutation viewport (> 64 rows), preimage/display_path, and > 64 KiB rejection.
+    var rows_buf: std.Io.Writer.Allocating = .init(arena);
+    for (0..150) |r| try rows_buf.writer.print("row-{d:0>3}\n", .{r});
+    const rev_150 = try diff_mod.FileReview.init(arena, "", rows_buf.written());
+    var fm_req = req;
+    fm_req.action = .{ .file_mutation = .{ .tool_name = "write_file", .display_path = "out.txt", .preimage = .absent, .additions = 150, .deletions = 0, .review = rev_150 } };
+    const fm_pay = (try auto_review.buildPayloadForRequest(arena, fm_req, &.{}, null)).?;
+    try testing.expect(mem.find(u8, fm_pay, "\"display_path\":\"out.txt\"") != null);
+    try testing.expect(mem.find(u8, fm_pay, "\"preimage\":\"absent\"") != null);
+    try testing.expect(mem.find(u8, fm_pay, "row-149") != null);
+    const huge_file = try arena.alloc(u8, 70_000);
+    @memset(huge_file, 'q');
+    fm_req.action.file_mutation.review = try diff_mod.FileReview.init(arena, "", huge_file);
+    try testing.expect((try auto_review.buildPayloadForRequest(arena, fm_req, &.{}, null)) == null);
+
+    // tool schema_json and shell_input receiver fields are included; subagent omitted_proven_root_user_turns sets context_incomplete.
+    var tool_req = req;
+    tool_req.action = .{ .tool = .{ .tool_name = "custom", .arguments_json = "{\"k\":1}", .schema_json = "{\"type\":\"object\"}" } };
+    tool_req.review_turn.origin = .subagent;
+    tool_req.review_turn.trusted_root_context = "current_request: delegate\nomitted_proven_root_user_turns: 2\n";
+    tool_req.prior_tool_results = .{ .older_entries_omitted = true };
+    const tool_pay = (try auto_review.buildPayloadForRequest(arena, tool_req, &.{}, null)).?;
+    try testing.expect(mem.find(u8, tool_pay, "\"schema_json\":") != null);
+    try testing.expect(mem.find(u8, tool_pay, "\"omitted_user_turns\":2") != null);
+    try testing.expect(mem.find(u8, tool_pay, "\"context_incomplete\":true") != null);
+
+    var si_req = req;
+    si_req.action = .{ .shell_input = .{ .arguments_json = "{\"chars\":\"y\\n\"}", .receiver = .{ .session_id = "sid1", .launch_command = "python3 app.py", .cwd = ws, .screen = "Continue? [y/n]" } } };
+    si_req.prior_tool_results = .{ .entries = &.{.{ .tool_call_id = "q1", .tool_name = "ask_user_question", .content = "preview", .stored_answers = .{ .handle = "h1", .read_handle = "answers-1", .bytes = 999 } }} };
+    const si_pay = (try auto_review.buildPayloadForRequest(arena, si_req, &.{}, null)).?;
+    try testing.expect(mem.find(u8, si_pay, "\"receiver_session_id\":\"sid1\"") != null);
+    try testing.expect(mem.find(u8, si_pay, "\"receiver_launch\":\"python3 app.py\"") != null);
+    try testing.expect(mem.find(u8, si_pay, "\"receiver_screen\":\"Continue? [y/n]\"") != null);
+    try testing.expect(mem.find(u8, si_pay, "\"context_incomplete\":true") != null);
+
+    // Incomplete compacted root summary and agents_md_incomplete return null.
+    var bad_hist = req;
+    bad_hist.review_turn.history = &.{.{ .compacted_summary = .{ .summary = @constCast("s"), .removed_turn_count = 1, .compaction_count = 1, .verified_root_user_messages = true, .root_user_messages_complete = false } }};
+    try testing.expect((try auto_review.buildPayloadForRequest(arena, bad_hist, &.{}, null)) == null);
+    var bad_agents = req;
+    bad_agents.review_turn.agents_md_incomplete = true;
+    try testing.expect((try auto_review.buildPayloadForRequest(arena, bad_agents, &.{}, null)) == null);
 }

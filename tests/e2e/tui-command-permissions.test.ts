@@ -4891,10 +4891,11 @@ describe("effect-aware command permissions", () => {
         foregroundFxRow(ttyPath, binary);
 
         expect(gateway.requests).toHaveLength(4);
-        expect(gateway.classifierRequests).toHaveLength(1);
+        expect(gateway.classifierRequests).toHaveLength(2);
         const reviewPayload = parseReviewPayload(gateway.classifierRequests[0]!.body);
         expect(reviewPayload.action.tool).toBe("shell");
         expect(reviewPayload.action.cmd).toContain("terminal-session-fixture.py");
+        expect(parseReviewPayload(gateway.classifierRequests[1]!.body).action.cmd).toBe("pwd");
         const commandResult = toolResultValue(
           gateway.requests[1]!.body,
           "terminal_session_command",
@@ -6679,10 +6680,13 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(existsSync(join(cliRoot.workspace, cliMarker))).toBe(true);
       expect(cliGateway.requests).toHaveLength(2);
       expect(cliGateway.classifierRequests).toHaveLength(1);
+      expect(
+        Buffer.byteLength(cliGateway.classifierRequests[0]!.body),
+      ).toBeGreaterThan(16 * 1024);
       const cliPayload = parseReviewPayload(cliGateway.classifierRequests[0]!.body);
-      expect(Buffer.byteLength(cliPayload.action.cmd)).toBeLessThanOrEqual(4096);
-      expect(cliPayload.action.cmd).toContain("[... omitted ...]");
-      expect(cliPayload.action.cmd).toContain(cliMarker);
+      expect(cliPayload.action.cmd).toBe(cliCommand);
+      expect(cliPayload.action.cmd).not.toContain("[... omitted ...]");
+      expect(Buffer.byteLength(cliPayload.action.cmd)).toBeLessThanOrEqual(64 * 1024);
       await expectSavedShellRun(
         cliRoot,
         cliJson.session_id,
@@ -6712,10 +6716,13 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(existsSync(join(acpRoot.workspace, acpMarker))).toBe(true);
       expect(acpGateway.requests).toHaveLength(2);
       expect(acpGateway.classifierRequests).toHaveLength(1);
+      expect(
+        Buffer.byteLength(acpGateway.classifierRequests[0]!.body),
+      ).toBeGreaterThan(16 * 1024);
       const acpPayload = parseReviewPayload(acpGateway.classifierRequests[0]!.body);
-      expect(Buffer.byteLength(acpPayload.action.cmd)).toBeLessThanOrEqual(4096);
-      expect(acpPayload.action.cmd).toContain("[... omitted ...]");
-      expect(acpPayload.action.cmd).toContain(acpMarker);
+      expect(acpPayload.action.cmd).toBe(acpCommand);
+      expect(acpPayload.action.cmd).not.toContain("[... omitted ...]");
+      expect(Buffer.byteLength(acpPayload.action.cmd)).toBeLessThanOrEqual(64 * 1024);
       await expectSavedShellRun(
         acpRoot,
         sessionIdFromHome(acpRoot),

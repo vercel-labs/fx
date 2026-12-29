@@ -1356,6 +1356,10 @@ pub const SessionSink = union(enum) {
         };
     }
 
+    pub fn fillDeferredVerifiedUserTurns(self: SessionSink, alloc: Allocator, out: *types.CompactedSummaryHistoryTurn) !void {
+        if (self == .v2) try self.v2.fillDeferredVerifiedUserTurns(alloc, out);
+    }
+
     /// The capability that lets the session's children and artifacts reach
     /// its folder.
     pub fn childCapability(self: SessionSink) !*session_child_store.SessionChildCapability {

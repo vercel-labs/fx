@@ -2543,6 +2543,13 @@ fn finishLocalCompactionCard(ctx: *AcpContext, alloc: Allocator, card_id: []cons
     try ctx.sendUpdate(finished.writer.buffered());
 }
 
+fn snapshotVerifiedHistory(state: *server.ServerState, session: *server.ActiveSessionState, alloc: Allocator) ![]types.HistoryTurn {
+    session.session_write_mutex.lockUncancelable(io_mod.getIo());
+    defer session.session_write_mutex.unlock(io_mod.getIo());
+    if (session.session_rt.agent.history.items.len > 0 and session.session_rt.agent.history.items[0] == .compacted_summary and !session.session_rt.agent.history.items[0].compacted_summary.verified_root_user_messages) try session.sink.fillDeferredVerifiedUserTurns(state.alloc, &session.session_rt.agent.history.items[0].compacted_summary);
+    return session.session_rt.snapshotHistory(alloc);
+}
+
 fn handleManualCompact(
     state: *server.ServerState,
     alloc: Allocator,
@@ -2587,7 +2594,7 @@ fn handleManualCompact(
     var sign_in = try TurnSignIn.capture(alloc, state, session);
     defer sign_in.deinit(alloc);
 
-    const history = try session.session_rt.snapshotHistory(alloc);
+    const history = try snapshotVerifiedHistory(state, session, alloc);
     defer types.freeHistoryTurnSlice(alloc, history);
 
     const deps = agentRuntimeDeps(&ctx);
@@ -3291,7 +3298,7 @@ pub fn handlePromptWithInputId(
     for (state.context_snapshot.notices) |notice| try pushContextNotice(@ptrCast(&ctx), notice);
 
     session.session_rt.setConversationLanguageFromUserMessage(owned_prompt);
-    const context_history = try session.session_rt.snapshotHistory(alloc);
+    const context_history = try snapshotVerifiedHistory(state, session, alloc);
     scope.context_history = context_history;
     var context_snapshot = try state.context_snapshot.dupe(alloc);
     scope.context_snapshot = &context_snapshot;
@@ -6028,7 +6035,7 @@ fn runReportTurns(
             .approvals_unanswered => {
                 // Between turns, so the user's requests in the history are
                 // all the check trusts.
-                const history = try session.session_rt.snapshotHistory(alloc);
+                const history = try snapshotVerifiedHistory(state, session, alloc);
                 defer types.freeHistoryTurnSlice(alloc, history);
                 const root_user_intent_context = try auto_classifier_context.forTurn(alloc, null, history);
                 defer alloc.free(root_user_intent_context);
@@ -6058,7 +6065,7 @@ fn runReportTurns(
             defer session.session_write_mutex.unlock(io_mod.getIo());
             try session.sink.openTurn();
         }
-        const history = try session.session_rt.snapshotHistory(alloc);
+        const history = try snapshotVerifiedHistory(state, session, alloc);
         defer types.freeHistoryTurnSlice(alloc, history);
         // The images the session holds, as the app's turns get them, so a
         // message to a subagent names their saved files on this turn too.

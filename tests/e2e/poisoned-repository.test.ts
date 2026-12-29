@@ -2501,10 +2501,7 @@ describe("auto-mode git routing hardening", () => {
                 !step.outputText.includes("fx did not run this git command") &&
                 !step.outputReason.includes("fx did not run this git command"),
               canaryRan: step.canaryRan,
-              normalOutcome:
-                step.hardenedDirect ||
-                step.reviewedCaution ||
-                (step.usedApprovedShell && step.decision === "once" && step.approvalSource === "auto_classifier"),
+              normalOutcome: step.hardenedDirect || step.reviewedCaution,
             },
           ]),
         ),

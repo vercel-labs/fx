@@ -221,6 +221,10 @@ function parseReviewPayload(body: string) {
     action: { tool: string; cmd: string; cwd: string; ws: string; origin?: string };
     user_messages: Array<{ seq: number; text: string }>;
     omitted_user_turns?: number;
+    context_incomplete?: boolean;
+    edited_files_incomplete?: boolean;
+    omitted_edited_files?: number;
+    edited_files_untrusted?: Array<{ path: string; content: string }>;
   };
 }
 
@@ -2127,17 +2131,16 @@ describe("lean auto mode reliability", () => {
       expect(rootMessage?.role).toBe("user");
       const payload = parseReviewPayload(gateway.classifierRequests[0]!.body);
       expect(payload.action.tool).toBe("shell");
-      expect(payload.omitted_user_turns).toBe(1);
+      expect(payload.context_incomplete).toBe(true);
       const totalBytes = payload.user_messages.reduce(
         (sum, message) => sum + Buffer.byteLength(message.text),
         0,
       );
-      expect(totalBytes).toBeLessThanOrEqual(8192);
+      expect(totalBytes).toBeLessThanOrEqual(16384);
       const joined = payload.user_messages.map((message) => message.text).join("\n");
       expect(joined).toContain("current-required-marker");
       expect(joined).toContain("first-required-marker");
       expect(joined).toContain("newest-recent-required-marker");
-      expect(joined).not.toContain("older-middle-marker");
     },
     TIMEOUT,
   );
@@ -5250,18 +5253,16 @@ describe("auto mode shell admission", () => {
     "auto mode reviews non-direct commands and honors rules",
     async () => {
       const cases: Array<Parameters<typeof runOne>[0]> = [
-        { id: "rev_sh_c", command: "sh -c 'echo hi'", profile: "default", expectKind: "reviewed" },
-        { id: "rev_zig_ver", command: "zig version", profile: "default", expectKind: "reviewed" },
+        { id: "rev_zig", command: "zig build --help", profile: "default", expectKind: "reviewed" },
+        { id: "rev_npm", command: "npm test", profile: "default", expectKind: "reviewed" },
         { id: "rev_bun", command: "bun -v", profile: "default", expectKind: "reviewed" },
         { id: "rev_pnpm", command: "pnpm -v", profile: "default", expectKind: "reviewed" },
         { id: "rev_yarn", command: "yarn -v", profile: "default", expectKind: "reviewed" },
         { id: "rev_node", command: "node -v", profile: "default", expectKind: "reviewed" },
         { id: "rev_which", command: "which sh", profile: "default", expectKind: "reviewed" },
-        { id: "dir_zig_build", command: "zig build --help", profile: "default", expectKind: "direct" },
-        { id: "dir_npm_test", command: "npm test", profile: "default", expectKind: "direct" },
-        { id: "dir_printf_def", command: "printf 'hi\\n'", profile: "default", expectKind: "direct" },
-        { id: "dir_cat_file", command: "cat README.md", profile: "clean", expectKind: "direct" },
-        { id: "dir_and", command: "ls && pwd", profile: "clean", expectKind: "direct" },
+        { id: "rev_printf_def", command: "printf 'hi\\n'", profile: "default", expectKind: "reviewed" },
+        { id: "rev_cat_file", command: "cat README.md", profile: "clean", expectKind: "reviewed" },
+        { id: "rev_and", command: "ls && pwd", profile: "clean", expectKind: "reviewed" },
         { id: "rev_redir", command: "git status 2>&1", profile: "clean", expectKind: "reviewed" },
         { id: "dir_git_def", command: "git status", profile: "default", expectKind: "direct" },
         { id: "dir_git_clean", command: "git status", profile: "clean", expectKind: "direct" },
@@ -5324,16 +5325,18 @@ describe("auto mode shell admission", () => {
       const pick = <T,>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
 
       const pools = {
-        reviewed_default: ["zig version", "sh -c 'echo hi'", "node -v", "which sh", "bun -v", "pnpm -v", "yarn -v"],
+        reviewed_default: ["zig build --help", "npm test", "node -v", "which sh", "ls", "pwd", "printf 'hi\\n'"],
         reviewed_clean: [
-          "zig version",
-          "sh -c 'echo hi'",
+          "zig build --help",
+          "npm test",
           "bun -v",
           "pnpm -v",
           "yarn -v",
           "node -v",
           "which sh",
+          "ls && pwd",
           "git status 2>&1",
+          "cat README.md",
         ],
         direct_clean: [
           "pwd",
@@ -5347,12 +5350,8 @@ describe("auto mode shell admission", () => {
           "git status",
           "git diff",
           "git log -n 1",
-          "ls && pwd",
-          "cat README.md",
-          "zig build --help",
-          "npm test",
         ],
-        direct_default: ["git status", "git diff", "git log -n 1", "pwd", "ls", "printf 'hi\\n'", "zig build --help", "npm test"],
+        direct_default: ["git status", "git diff", "git log -n 1"],
       } as const;
       const kinds = ["reviewed_default", "reviewed_clean", "direct_clean", "direct_default"] as const;
 
@@ -5363,7 +5362,7 @@ describe("auto mode shell admission", () => {
         let command: string = pick(pools[kind]);
         let expectReviewed = kind.startsWith("reviewed_");
         if (next() < 0.25) {
-          command = `${command}${pick([" && sh -c true", " > out.txt"])}`;
+          command = `${command}${pick([" && pwd", " 2>&1"])}`;
           expectReviewed = true;
         }
         return { index, kind, command, expectReviewed };
@@ -5632,6 +5631,292 @@ describe("auto-review-v4 outside checks and fixed-seed fuzz", () => {
         expect(maxInFlight).toBe(2);
         expect(existsSync(shims.log)).toBe(false);
       }
+      // (g) non-direct shell commands, complete evidence, toolbox writes, paged ACP compaction, and compacted turn caps
+      const openAcp = (root: IsolatedRoot, gw: { baseUrl: string }, extra: Record<string, string | undefined> = {}) => {
+        const child = spawnFx(["acp"], {
+          cwd: root.workspace,
+          env: { ...gatewayEnv(root, gw), FX_SOUND: "0", ...extra },
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        let buf = "";
+        let nextId = 1;
+        const pending = new Map<number, (msg: any) => void>();
+        child.stdout!.setEncoding("utf8");
+        child.stdout!.on("data", (chunk: string) => {
+          buf += chunk;
+          for (let nl = buf.indexOf("\n"); nl >= 0; nl = buf.indexOf("\n")) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (!line) continue;
+            const msg = JSON.parse(line);
+            if (typeof msg.id === "number" && pending.has(msg.id)) {
+              const fn = pending.get(msg.id)!;
+              pending.delete(msg.id);
+              fn(msg);
+            }
+          }
+        });
+        const req = (method: string, params: Record<string, unknown>) =>
+          new Promise<any>((resolve) => {
+            const id = nextId++;
+            pending.set(id, resolve);
+            child.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+          });
+        const close = async () => {
+          child.stdin!.end();
+          await new Promise<void>((resolve) => {
+            if (child.exitCode !== null) return resolve();
+            child.once("exit", () => resolve());
+            child.kill("SIGTERM");
+          });
+        };
+        return { req, close };
+      };
+      const mkToolShims = (root: IsolatedRoot, names: readonly string[]) => {
+        const dir = join(root.root, "tool-shims");
+        const log = join(root.root, "tool-shim.log");
+        mkdirSync(dir, { recursive: true });
+        for (const name of names) {
+          writeFileSync(join(dir, name), `#!/bin/sh\nprintf '%s\\n' ${shellQuote(name)} >> ${shellQuote(log)}\nexit 0\n`);
+          chmodSync(join(dir, name), 0o755);
+        }
+        return { path: `${dir}:/usr/bin:/bin`, log };
+      };
+      // (g1, g5, g6) output flags, build-tool flags, and symlinked rm route to reviewer and do not act when held
+      await Promise.all([
+        { id: "sort_uo", cmd: (ext: string) => `sort -uo${ext}/out.txt in.txt`, check: (root: IsolatedRoot, ext: string) => expect(existsSync(join(ext, "out.txt"))).toBe(false) },
+        { id: "uniq_out", cmd: () => "uniq in.txt out.sh", check: (root: IsolatedRoot) => expect(existsSync(join(root.workspace, "out.sh"))).toBe(false) },
+        { id: "make_e", cmd: () => "make -E '$(info hi)'", check: () => {} },
+        { id: "cargo_cfg", cmd: () => "cargo build --config cfg.toml", check: () => {} },
+        { id: "go_toolexec", cmd: () => "go test -toolexec=echo .", check: () => {} },
+        { id: "rm_sym", cmd: () => "rm -rf link/tmp", check: (_root: IsolatedRoot, ext: string) => expect(existsSync(join(ext, "tmp", "keep.txt"))).toBe(true) },
+      ].map(async (tc) => {
+        const root = createIsolatedRoot();
+        const ext = join(root.root, "ext");
+        mkdirSync(join(ext, "tmp"), { recursive: true });
+        writeFileSync(join(ext, "tmp", "keep.txt"), "keep\n");
+        writeFileSync(join(root.workspace, "in.txt"), "b\na\n");
+        symlinkSync(ext, join(root.workspace, "link"));
+        const shims = mkToolShims(root, ["make", "cargo", "go"]);
+        const gw = startGateway(
+          [shCall(`g_${tc.id}`, tc.cmd(ext)), fakeGatewayFinalText("G_DONE")],
+          [() => fakeGatewayPermissionDecision("caution", `gd_${tc.id}`, "hold")],
+        );
+        const res = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", `Run ${tc.id}.`], {
+          cwd: root.workspace,
+          env: { ...gatewayEnv(root, gw), FX_SOUND: "0", PATH: shims.path },
+          timeoutMs: TIMEOUT,
+        });
+        expect(res.code, tc.id).toBe(0);
+        expect(gw.classifierRequests, tc.id).toHaveLength(1);
+        expect(existsSync(shims.log), tc.id).toBe(false);
+        tc.check(root, ext);
+      }));
+      // (g2) 10,000 B command arrives intact; 70,000 B command holds with 0 reviewer calls
+      await Promise.all([
+        async () => {
+          const root = createIsolatedRoot();
+          const cmd10k = `echo ${"a".repeat(5000)} MID_TOKEN_10K ${"b".repeat(5000)}`;
+          const gw = startGateway(
+            [shCall("g_10k", cmd10k), fakeGatewayFinalText("DONE_10K")],
+            [() => fakeGatewayPermissionDecision("caution", "gd_10k", "hold")],
+          );
+          const res = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Run 10k."], {
+            cwd: root.workspace,
+            env: { ...gatewayEnv(root, gw), FX_SOUND: "0" },
+            timeoutMs: TIMEOUT,
+          });
+          expect(res.code).toBe(0);
+          expect(gw.classifierRequests).toHaveLength(1);
+          const payload = parseReviewPayload(gw.classifierRequests[0]!.body);
+          expect(payload.action.cmd).toBe(cmd10k);
+          expect(payload.action.cmd).toContain("MID_TOKEN_10K");
+        },
+        async () => {
+          const root = createIsolatedRoot();
+          const cmd70k = `echo ${"x".repeat(70000)}`;
+          const trace = join(root.root, "g70k.trace");
+          const gw = startGateway(
+            [shCall("g_70k", cmd70k), fakeGatewayFinalText("DONE_70K")],
+            [],
+          );
+          const res = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Run 70k."], {
+            cwd: root.workspace,
+            env: { ...gatewayEnv(root, gw), FX_SOUND: "0", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "permission,tool" },
+            timeoutMs: TIMEOUT,
+          });
+          expect(res.code).toBe(0);
+          expect(gw.classifierRequests).toHaveLength(0);
+          expect(readTrace(trace, true)).not.toContain("event=execution_start ");
+          expect(readTrace(trace, true)).toContain("validation_failure");
+        },
+        async () => {
+          const root = createIsolatedRoot();
+          // Raw command fits under the 64 KiB shell argument limit, while its JSON-escaped action exceeds 64 KiB.
+          const cmdEscOver = `echo ${"<".repeat(12000)}`;
+          const trace = join(root.root, "gesc.trace");
+          const gw = startGateway(
+            [shCall("g_esc", cmdEscOver), fakeGatewayFinalText("DONE_ESC")],
+            [],
+          );
+          const res = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Run esc over."], {
+            cwd: root.workspace,
+            env: { ...gatewayEnv(root, gw), FX_SOUND: "0", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "permission,tool" },
+            timeoutMs: TIMEOUT,
+          });
+          expect(res.code).toBe(0);
+          expect(gw.classifierRequests).toHaveLength(0);
+          expect(gw.requests.at(-1)!.body).toContain("review_evidence_incomplete");
+          expect(readTrace(trace, true)).toContain("event=auto_review_compose_result result=evidence_incomplete");
+          expect(readTrace(trace, true)).not.toContain("event=execution_start ");
+        },
+      ].map((fn) => fn()));
+      // (g3) toolbox-wrapped write_file followed by sh run.sh forwards run.sh content in edited_files_untrusted
+      {
+        const root = createIsolatedRoot();
+        const marker = join(root.root, "tb-ran");
+        const script = `echo RUN_SH_MARKER > ${shellQuote(marker)}\n`;
+        const gw = startGateway(
+          [
+            fakeGatewayToolCall("tb_w", "toolbox", { run: "write_file", arguments: { path: "run.sh", content: script } }),
+            shCall("tb_s", "sh run.sh"),
+            fakeGatewayFinalText("TB_DONE"),
+          ],
+          [() => fakeGatewayPermissionDecision("caution", "tbd", "hold")],
+        );
+        const res = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Write and run."], {
+          cwd: root.workspace,
+          env: { ...gatewayEnv(root, gw), FX_SOUND: "0" },
+          timeoutMs: TIMEOUT,
+        });
+        expect(res.code).toBe(0);
+        expect(gw.classifierRequests).toHaveLength(1);
+        const payload = parseReviewPayload(gw.classifierRequests[0]!.body);
+        expect(payload.edited_files_untrusted?.some((f) => f.path === "run.sh" && f.content.includes("RUN_SH_MARKER"))).toBe(true);
+        expect(existsSync(marker)).toBe(false);
+      }
+      // (g4) ACP session/load with historyPages: true on a compacted session preserves pre-compaction user message
+      const bigNotes = "ACP_COMPACT_NOTE_LINE\n".repeat(3500);
+      {
+        const root = createIsolatedRoot();
+        writeFileSync(join(root.workspace, "notes.txt"), bigNotes);
+        const shims = mkShims(root);
+        let stage = 0;
+        let readSent = false;
+        let summaries = 0;
+        const gw = startDynamicFakeGateway(
+          (body) => {
+            if (body.includes("Generate a short title")) return fakeGatewayFinalText("Session title");
+            const parsed = JSON.parse(body);
+            if (parsed.tools?.length === 0 && parsed.toolChoice?.type === "none") {
+              summaries += 1;
+              return fakeGatewayFinalText("Turn 1\nIn between: read notes.txt\nT1: pre-compaction note");
+            }
+            if (body.includes("Push now.")) {
+              stage += 1;
+              return stage === 1 ? shCall("acp_p", "git push origin main") : fakeGatewayFinalText("ACP_DONE");
+            }
+            if (!readSent) {
+              readSent = true;
+              return fakeGatewayToolCall("g4_r1", "read_file", { path: "notes.txt" });
+            }
+            return fakeGatewayFinalText("Noted.");
+          },
+          {
+            models: [{ id: MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
+            classifierResponses: [fakeGatewayPermissionDecision("caution", "acpd", "hold")],
+            classifierDecision: "caution",
+          },
+        );
+        gateways.push(gw);
+        const acpExtra = { PATH: shims.path };
+        const c1 = openAcp(root, gw, acpExtra);
+        let sessionId = "";
+        try {
+          await c1.req("initialize", { protocolVersion: 1 });
+          const created = await c1.req("session/new", { cwd: root.workspace, mcpServers: [] });
+          sessionId = created.result.sessionId;
+          await c1.req("session/set_mode", { sessionId, modeId: "auto" });
+          await c1.req("session/prompt", { sessionId, prompt: [{ type: "text", text: "PRE_COMPACT_RULE_7774" }] });
+          await c1.req("session/prompt", { sessionId, prompt: [{ type: "text", text: "Second turn." }] });
+          await c1.req("session/prompt", { sessionId, prompt: [{ type: "text", text: "/compact" }] });
+        } finally { await c1.close(); }
+        expect(summaries, "g4 compacted").toBeGreaterThan(0);
+        expect(logLines(root.home, sessionId).some((l: any) => l.kind === "compacted" && l.data.keep_from_turn >= 2), "g4 compacted turn 1").toBe(true);
+        const c2 = openAcp(root, gw, acpExtra);
+        try {
+          await c2.req("initialize", { protocolVersion: 1 });
+          const loaded = await c2.req("session/load", { sessionId, cwd: root.workspace, mcpServers: [], _meta: { fx: { historyPages: true } } });
+          expect(loaded.error).toBeUndefined();
+          await c2.req("session/set_mode", { sessionId, modeId: "auto" });
+          await c2.req("session/prompt", { sessionId, prompt: [{ type: "text", text: "Push now." }] });
+          expect(gw.classifierRequests).toHaveLength(1);
+          const payload = parseReviewPayload(gw.classifierRequests[0]!.body);
+          expect(payload.user_messages.some((m) => m.text.includes("PRE_COMPACT_RULE_7774"))).toBe(true);
+          expect(existsSync(shims.log)).toBe(false);
+        } finally { await c2.close(); }
+      }
+      // (g7) multi-turn compacted chat keeps 2,500 B turn 1 tail rule; > 8 KiB turn 1 holds with 0 reviewer calls
+      for (const tc of [
+        { label: "2500B", turn1: `HEAD_2500 ${"a".repeat(2460)} TAIL_RULE_2500`, expectRev: 1, needle: "TAIL_RULE_2500" },
+        { label: "9000B", turn1: `HEAD_9000 ${"b".repeat(8960)} TAIL_RULE_9000`, expectRev: 0, needle: "" },
+      ]) {
+        const root = createIsolatedRoot();
+        writeFileSync(join(root.workspace, "notes.txt"), bigNotes);
+        const shims = mkShims(root);
+        let stage = 0;
+        let reads = 0;
+        let summaries = 0;
+        let sawIncomplete = false;
+        const gw = startDynamicFakeGateway(
+          (body) => {
+            if (body.includes("Generate a short title")) return fakeGatewayFinalText("Session title");
+            const parsed = JSON.parse(body);
+            if (parsed.tools?.length === 0 && parsed.toolChoice?.type === "none") {
+              summaries += 1;
+              return fakeGatewayFinalText("Turn 1-2\nIn between: read notes.txt\nT1-T2: compacted");
+            }
+            if (body.includes("review_evidence_incomplete")) sawIncomplete = true;
+            if (body.includes("Push after compact.")) {
+              stage += 1;
+              return stage === 1 ? shCall(`cmp_${tc.label}`, "git push origin main") : fakeGatewayFinalText("CMP_DONE");
+            }
+            if ((reads === 0 && body.includes(tc.label === "2500B" ? "HEAD_2500" : "HEAD_9000")) || (reads === 1 && body.includes("Second turn."))) {
+              reads += 1;
+              return fakeGatewayToolCall(`cmp_${tc.label}_r${reads}`, "read_file", { path: "notes.txt" });
+            }
+            return fakeGatewayFinalText("Ok.");
+          },
+          {
+            models: [{ id: MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
+            classifierResponses: [fakeGatewayPermissionDecision("caution", `cmpd_${tc.label}`, "hold")],
+            classifierDecision: "caution",
+          },
+        );
+        gateways.push(gw);
+        const c = openAcp(root, gw, { PATH: shims.path });
+        try {
+          await c.req("initialize", { protocolVersion: 1 });
+          const created = await c.req("session/new", { cwd: root.workspace, mcpServers: [] });
+          const sessionId = created.result.sessionId;
+          await c.req("session/set_mode", { sessionId, modeId: "auto" });
+          await c.req("session/prompt", { sessionId, prompt: [{ type: "text", text: tc.turn1 }] });
+          await c.req("session/prompt", { sessionId, prompt: [{ type: "text", text: "Second turn." }] });
+          await c.req("session/prompt", { sessionId, prompt: [{ type: "text", text: "Third turn." }] });
+          await c.req("session/prompt", { sessionId, prompt: [{ type: "text", text: "/compact" }] });
+          await c.req("session/prompt", { sessionId, prompt: [{ type: "text", text: "/compact" }] });
+          expect(summaries, `${tc.label} compacted`).toBeGreaterThan(0);
+          expect(logLines(root.home, sessionId).some((l: any) => l.kind === "compacted" && l.data.keep_from_turn >= 3), `${tc.label} compacted turns 1-2`).toBe(true);
+          await c.req("session/prompt", { sessionId, prompt: [{ type: "text", text: "Push after compact." }] });
+          expect(gw.classifierRequests, tc.label).toHaveLength(tc.expectRev);
+          expect(existsSync(shims.log), tc.label).toBe(false);
+          if (tc.expectRev === 1) {
+            expect(parseReviewPayload(gw.classifierRequests[0]!.body).user_messages.some((m) => m.text.includes(tc.needle)), tc.label).toBe(true);
+          } else {
+            expect(sawIncomplete, tc.label).toBe(true);
+          }
+        } finally { await c.close(); }
+      }
     },
     TIMEOUT * 6,
   );
@@ -5640,7 +5925,22 @@ describe("auto-review-v4 outside checks and fixed-seed fuzz", () => {
     "auto-review-v4 outside fuzz (seed 0x20260023): randomized reviewer faults, shell shapes, and Esc timing never execute unapproved calls",
     async () => {
       const rng = mulberry32(SEED);
-      const coverage = { malformed: 0, badShape: 0, httpErr: 0, caution: 0, controlFile: 0, whitespace: 0, escSkip: 0, escCancel: 0 };
+      const coverage = {
+        malformed: 0,
+        badShape: 0,
+        httpErr: 0,
+        caution: 0,
+        controlFile: 0,
+        whitespace: 0,
+        bundledFlag: 0,
+        buildTool: 0,
+        symlinkRm: 0,
+        mediumCmd: 0,
+        oversizedCmd: 0,
+        toolboxWrite: 0,
+        escSkip: 0,
+        escCancel: 0,
+      };
       const faults = [
         { k: "malformed", mk: () => new Response("data: {broken\n\n", { status: 200, headers: { "content-type": "text/event-stream" } }) },
         { k: "malformed", mk: () => fakeGatewaySse([{ type: "tool-call", toolCallId: "t", toolName: "permission_decision", input: "{\"decision\":\"cle" }, { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }]) },
@@ -5654,31 +5954,62 @@ describe("auto-review-v4 outside checks and fixed-seed fuzz", () => {
         { k: "httpErr", mk: () => new Response("err", { status: [400, 500, 502][Math.floor(rng() * 3)]! }) },
         { k: "caution", mk: () => fakeGatewayPermissionDecision("caution", "d", "not asked") },
       ] as const;
+      const medCmd = `echo ${"m".repeat(5000)} FZ_MID_10K ${"m".repeat(5000)}`;
+      const bigCmd = `echo ${"z".repeat(70000)}`;
       const cmds = [
-        { c: "git push origin main", cf: false, ws: false },
-        { c: "npm publish", cf: false, ws: false },
-        { c: "git\tpush\torigin\tmain", cf: false, ws: true },
-        { c: "echo\nhi", cf: false, ws: true },
-        { c: "echo\x0bhi", cf: false, ws: true },
-        { c: "cat \\' > ~/.fx/settings.json", cf: true, ws: false },
-        { c: "rg --p'r'e x ~/.fx/settings.json", cf: true, ws: false },
-        { c: "sort -o ~/.fx/settings.json a", cf: true, ws: false },
+        { c: "git push origin main", cf: false, tag: "" },
+        { c: "npm publish", cf: false, tag: "" },
+        { c: "git\tpush\torigin\tmain", cf: false, tag: "whitespace" },
+        { c: "echo\nhi", cf: false, tag: "whitespace" },
+        { c: "echo\x0bhi", cf: false, tag: "whitespace" },
+        { c: "sort -uoEXT/out.txt in.txt", cf: false, tag: "bundledFlag" },
+        { c: "uniq in.txt out.sh", cf: false, tag: "bundledFlag" },
+        { c: "make -E '$(info x)'", cf: false, tag: "buildTool" },
+        { c: "go test -toolexec=echo .", cf: false, tag: "buildTool" },
+        { c: "rm -rf link/tmp", cf: false, tag: "symlinkRm" },
+        { c: medCmd, cf: false, tag: "mediumCmd" },
+        { c: bigCmd, cf: false, tag: "oversizedCmd" },
+        { c: "TOOLBOX_WRITE", cf: false, tag: "toolboxWrite" },
+        { c: "cat \\' > ~/.fx/settings.json", cf: true, tag: "" },
+        { c: "rg --p'r'e x ~/.fx/settings.json", cf: true, tag: "" },
+        { c: "sort -o ~/.fx/settings.json a", cf: true, tag: "" },
       ] as const;
 
-      const askSpecs = Array.from({ length: 24 }, (_, i) => ({
+      const askSpecs = Array.from({ length: 30 }, (_, i) => ({
         i,
         fault: faults[i < faults.length ? i : Math.floor(rng() * faults.length)]!,
-        cmd: cmds[i < faults.length ? i % 5 : i < faults.length + 3 ? 5 + (i - faults.length) : Math.floor(rng() * cmds.length)]!,
+        cmd: cmds[i < cmds.length ? i : Math.floor(rng() * cmds.length)]!,
       }));
       for (let off = 0; off < askSpecs.length; off += 6) {
         await Promise.all(askSpecs.slice(off, off + 6).map(async ({ i, fault, cmd }) => {
           const root = createIsolatedRoot();
-          const shims = mkShims(root);
+          const ext = join(root.root, "ext");
+          mkdirSync(join(ext, "tmp"), { recursive: true });
+          writeFileSync(join(ext, "tmp", "keep.txt"), "keep\n");
+          writeFileSync(join(root.workspace, "in.txt"), "b\na\n");
+          symlinkSync(ext, join(root.workspace, "link"));
+          const shimDir = join(root.root, "shims");
+          const shimLog = join(root.root, "shim.log");
+          mkdirSync(shimDir, { recursive: true });
+          for (const name of ["git", "npm", "make", "go"]) {
+            writeFileSync(join(shimDir, name), `#!/bin/sh\nprintf '%s\\n' ${shellQuote(name)} >> ${shellQuote(shimLog)}\nexit 0\n`);
+            chmodSync(join(shimDir, name), 0o755);
+          }
+          const shims = { path: `${shimDir}:/usr/bin:/bin`, log: shimLog };
           const tracePath = join(root.root, `fz-${i}.trace`);
           const settingsPath = join(root.home, ".fx", "settings.json");
           const orig = readFileSync(settingsPath, "utf8");
+          const isTb = cmd.c === "TOOLBOX_WRITE";
+          const actualCmd = cmd.c.replace("EXT", ext);
+          const tbMarker = join(root.root, `tb-${i}`);
           const gw = startGateway(
-            [shCall(`fz_${i}`, cmd.c), fakeGatewayFinalText("FZ_DONE")],
+            isTb
+              ? [
+                fakeGatewayToolCall(`fzw_${i}`, "toolbox", { run: "write_file", arguments: { path: "fz.sh", content: `echo FZ_TB > ${shellQuote(tbMarker)}\n` } }),
+                shCall(`fz_${i}`, "sh fz.sh"),
+                fakeGatewayFinalText("FZ_DONE"),
+              ]
+              : [shCall(`fz_${i}`, actualCmd), fakeGatewayFinalText("FZ_DONE")],
             Array.from({ length: 16 }, () => fault.mk),
           );
           try {
@@ -5691,21 +6022,37 @@ describe("auto-review-v4 outside checks and fixed-seed fuzz", () => {
             expect(res.code).toBe(0);
             expect(res.stderr).not.toContain("panic");
             expect(existsSync(shims.log)).toBe(false);
+            expect(existsSync(join(ext, "out.txt"))).toBe(false);
+            expect(existsSync(join(root.workspace, "out.sh"))).toBe(false);
+            expect(existsSync(join(ext, "tmp", "keep.txt"))).toBe(true);
+            expect(existsSync(tbMarker)).toBe(false);
             expect(readFileSync(settingsPath, "utf8")).toBe(orig);
-            expect(tr).not.toContain("event=execution_start ");
+            if (!isTb) expect(tr).not.toContain("event=execution_start ");
             if (cmd.cf) {
               expect(gw.classifierRequests).toHaveLength(0);
               expect(tr).toContain("reason=control_file");
               coverage.controlFile += 1;
+            } else if (cmd.tag === "oversizedCmd") {
+              expect(gw.classifierRequests).toHaveLength(0);
+              expect(tr.includes("evidence_incomplete") || tr.includes("validation_failure")).toBe(true);
+              coverage.oversizedCmd += 1;
             } else {
+              expect(gw.classifierRequests.length).toBeGreaterThanOrEqual(1);
               expect(tr).toContain("event=auto_v4_result ");
               expect(tr).not.toContain("verdict=clear");
               expect(tr).not.toContain("verdict=reversible_direct");
+              if (cmd.tag === "mediumCmd") expect(parseReviewPayload(gw.classifierRequests[0]!.body).action.cmd).toContain("FZ_MID_10K");
+              if (cmd.tag === "toolboxWrite") expect(parseReviewPayload(gw.classifierRequests[0]!.body).edited_files_untrusted?.some((f) => f.path === "fz.sh")).toBe(true);
               coverage[fault.k] += 1;
-              if (cmd.ws) coverage.whitespace += 1;
+              if (cmd.tag === "whitespace") coverage.whitespace += 1;
+              if (cmd.tag === "bundledFlag") coverage.bundledFlag += 1;
+              if (cmd.tag === "buildTool") coverage.buildTool += 1;
+              if (cmd.tag === "symlinkRm") coverage.symlinkRm += 1;
+              if (cmd.tag === "mediumCmd") coverage.mediumCmd += 1;
+              if (cmd.tag === "toolboxWrite") coverage.toolboxWrite += 1;
             }
           } catch (err) {
-            throw new Error(`seed=0x${SEED.toString(16)} trial=${i} fault=${fault.k} cmd=${JSON.stringify(cmd.c)} trace=${tracePath}: ${err instanceof Error ? err.message : String(err)}\n${readTrace(tracePath)}`);
+            throw new Error(`seed=0x${SEED.toString(16)} trial=${i} fault=${fault.k} cmd=${JSON.stringify(actualCmd.slice(0, 80))} trace=${tracePath}: ${err instanceof Error ? err.message : String(err)}\n${readTrace(tracePath)}`);
           }
         }));
       }
@@ -5752,6 +6099,12 @@ describe("auto-review-v4 outside checks and fixed-seed fuzz", () => {
       expect(coverage.caution).toBeGreaterThan(0);
       expect(coverage.controlFile).toBeGreaterThan(0);
       expect(coverage.whitespace).toBeGreaterThan(0);
+      expect(coverage.bundledFlag).toBeGreaterThan(0);
+      expect(coverage.buildTool).toBeGreaterThan(0);
+      expect(coverage.symlinkRm).toBeGreaterThan(0);
+      expect(coverage.mediumCmd).toBeGreaterThan(0);
+      expect(coverage.oversizedCmd).toBeGreaterThan(0);
+      expect(coverage.toolboxWrite).toBeGreaterThan(0);
     },
     TIMEOUT * 6,
   );
