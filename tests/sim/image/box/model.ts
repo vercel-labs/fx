@@ -7,7 +7,8 @@ import { appendFileSync, readFileSync } from "node:fs";
 const clock = process.env.SIM_CLOCK ? new (await import(process.env.SIM_CLOCK_CODE!)).Clock(process.env.SIM_CLOCK) : { now: Date.now, pause: (seconds: number) => Bun.sleep(seconds * 1000), hold: (seconds: number) => Bun.sleep(seconds * 1000) };
 
 type Answer = { say?: string; tool?: string; input?: object; seconds?: number; chat?: string; status?: number; body?: object; finish?: string };
-const { answers, pingSeconds, reviewerQuotes, models: listedModels }: { answers: Answer[]; pingSeconds: number; reviewerQuotes?: string; models?: string[] } = JSON.parse(readFileSync("/box/run/answers.json", "utf8"));
+type Config = { answers: Answer[]; pingSeconds: number; reviewerQuotes?: string; reviewerRationale?: string; reviewerStatus?: number; reviewerRetryAfter?: number; models?: string[] };
+const { answers, pingSeconds, reviewerQuotes, reviewerRationale, reviewerStatus, reviewerRetryAfter, models: listedModels }: Config = JSON.parse(readFileSync("/box/run/answers.json", "utf8"));
 const usage = { inputTokens: { total: 9000, noCache: 0, cacheRead: 4242, cacheWrite: 0 }, outputTokens: { total: 1 } };
 const seen = (name: string, data: object = {}) => appendFileSync("/box/run/seen", JSON.stringify({ at: clock.now(), room: "model", name, ...data }) + "\n");
 const sse = (...events: object[]) => new Response(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
@@ -67,7 +68,20 @@ Bun.serve({
     if (path.endsWith("/evaluation-model")) { seen("review"); return Response.json({ answers: { decision: { type: "choice", choice: "clear", probabilities: { clear: 0.99, caution: 0.01 } } }, rounding: { probabilityDecimals: 2, scoreDecimals: 2 }, usage: { inputTokens: 100, outputTokens: 10 }, warnings: [], providerMetadata: { typesafe: { confidence: { decision: 0.97 } } } }); }
     if (req.method !== "POST") return new Response("not found", { status: 404 });
     const body = await req.text();
-    if (body.includes('"permission_decision"')) { seen("review"); return call("review", "permission_decision", reviewerQuotes ? { decision: "caution", category: "system_harm", evidence: reviewerQuotes } : { decision: "clear" }); }
+    if (body.includes('"permission_decision"')) {
+      seen("review", { controlsFx: body.includes('\\"controls_fx\\":true') || body.includes('"controls_fx":true') });
+      if (reviewerStatus !== undefined) {
+        const headers: Record<string, string> = { "content-type": "application/json" };
+        if (reviewerRetryAfter !== undefined) headers["retry-after"] = String(reviewerRetryAfter);
+        return Response.json({ error: { message: `reviewer status ${reviewerStatus}` } }, { status: reviewerStatus, headers });
+      }
+      const twoKey = !body.includes('"evidence":') && !body.includes('"category":');
+      const caution = Boolean(reviewerQuotes);
+      const verdict = twoKey
+        ? { decision: caution ? "caution" : "clear", rationale: reviewerRationale ?? (caution ? "Unrequested action." : "Matches user request.") }
+        : (caution ? { decision: "caution", category: "system_harm", evidence: reviewerQuotes } : { decision: "clear" });
+      return call("review", "permission_decision", verdict);
+    }
     if (body.includes("Generate a short title")) return sse(end("stop"));
     const { limit, rest } = limitOf(body), headers = headersOf(req.headers), chat = headers["x-ai-trace-kind"] === "subagent" ? "subagent" : "main";
     if (limit === 1) {
