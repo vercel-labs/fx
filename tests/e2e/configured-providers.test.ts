@@ -2987,6 +2987,139 @@ describe("custom connection behind a private CA", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 120000);
+
+  async function runRsaChainCases(
+    specs: Array<{ name: string; root: 1024 | 2048; inter?: 1024 | 2048; leaf: 1024 | 2048; extraRoot?: 1024 | 2048; accept: boolean }>,
+  ) {
+    const dir = mkdtempSync(join(tmpdir(), "fx-rsa-min-"));
+    const ossl = (args: string[]) => {
+      const res = spawnSync("openssl", args, { cwd: dir, encoding: "utf8" });
+      if (res.status !== 0) throw new Error(`openssl ${args[0]} failed: ${res.stderr}`);
+    };
+    const read = (name: string) => readFileSync(join(dir, name), "utf8");
+    const keys = new Map<string, { path: string; pem: string }>();
+    const certs = new Map<string, { path: string; pem: string }>();
+    const getKey = (role: string, bits: 1024 | 2048) => {
+      const k = `${role}-${bits}`;
+      let v = keys.get(k);
+      if (!v) {
+        ossl(["genpkey", "-algorithm", "RSA", "-pkeyopt", `rsa_keygen_bits:${bits}`, "-out", `${k}.key`]);
+        v = { path: join(dir, `${k}.key`), pem: read(`${k}.key`) };
+        keys.set(k, v);
+      }
+      return v;
+    };
+    writeFileSync(join(dir, "leaf.cnf"), "basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n");
+    writeFileSync(join(dir, "ca.cnf"), "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n");
+    let serial = 0;
+    const issue = (name: string, keyPath: string, isCa: boolean, ca?: { path: string; key: string }) => {
+      let v = certs.get(name);
+      if (!v) {
+        const subj = isCa ? `/CN=fx rsa ${name}` : "/CN=127.0.0.1";
+        if (!ca) {
+          ossl(["req", "-x509", "-new", "-key", keyPath, "-days", "2", "-sha256", "-subj", subj, "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign", "-out", `${name}.pem`]);
+        } else {
+          ossl(["req", "-new", "-key", keyPath, "-subj", subj, "-out", `${name}.csr`]);
+          ossl(["x509", "-req", "-in", `${name}.csr`, "-CA", ca.path, "-CAkey", ca.key, "-set_serial", `${++serial}`, "-days", "2", "-sha256", "-extfile", isCa ? "ca.cnf" : "leaf.cnf", "-out", `${name}.pem`]);
+        }
+        v = { path: join(dir, `${name}.pem`), pem: read(`${name}.pem`) };
+        certs.set(name, v);
+      }
+      return v;
+    };
+    const f = fixture();
+    try {
+      const failures: string[] = [];
+      for (const s of specs) {
+        const rk = getKey("r", s.root);
+        const root = issue(`r-${s.root}`, rk.path, true);
+        let issuer = { path: root.path, key: rk.path, pem: "" };
+        if (s.inter) {
+          const ik = getKey("i", s.inter);
+          const inter = issue(`i-${s.inter}-r-${s.root}`, ik.path, true, { path: root.path, key: rk.path });
+          issuer = { path: inter.path, key: ik.path, pem: inter.pem };
+        }
+        const lk = getKey("l", s.leaf);
+        const leaf = issue(`l-${s.leaf}-${s.inter ?? 0}-${s.root}`, lk.path, false, { path: issuer.path, key: issuer.key });
+        let caPath = root.path;
+        if (s.extraRoot) {
+          const extra = issue(`r-${s.extraRoot}`, getKey("r", s.extraRoot).path, true);
+          caPath = join(dir, `roots-${s.name}.pem`);
+          writeFileSync(caPath, `${extra.pem}\n${root.pem}`);
+        }
+        let hits = 0;
+        const srv = Bun.serve({
+          hostname: "127.0.0.1",
+          port: 0,
+          tls: { cert: leaf.pem + issuer.pem, key: lk.pem },
+          async fetch(req) {
+            if (new URL(req.url).pathname === "/probe") return new Response("ok");
+            hits += 1;
+            const body = await req.json();
+            return completion(body.model, "ok");
+          },
+        });
+        const tracePath = join(dir, `trace-${s.name}.log`);
+        f.settings.providers.local.base_url = `https://127.0.0.1:${srv.port}/v1`;
+        f.save();
+        try {
+          const baseEnv = { ...f.env, SSL_CERT_FILE: caPath, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,net" };
+          const readTrace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+          if (s.accept) {
+            const run = await runFx(["ask", "--json", "--no-save", "hi"], { cwd: f.workspace, env: baseEnv, timeoutMs: 15000 });
+            const trace = readTrace();
+            const ok = run.code === 0 && hits === 1 && run.stdout.includes('"output":"ok"') && !trace.includes("err=TlsInitializationFailed");
+            if (!ok) failures.push(`${s.name}: expected accept code=${run.code} hits=${hits} trace=${tracePath}`);
+          } else {
+            expect((await fetch(`https://127.0.0.1:${srv.port}/probe`, { tls: { rejectUnauthorized: false } })).status).toBe(200);
+            let exited = false;
+            const child = bunSpawnFx(["ask", "--json", "--no-save", "hi"], { cwd: f.workspace, env: fxChildEnv(baseEnv), stdout: "pipe", stderr: "pipe" });
+            child.exited.then(() => { exited = true; });
+            await waitForCondition(() => hits > 0 || exited || readTrace().includes("err=TlsInitializationFailed"), 10000);
+            if (!exited) child.kill("SIGTERM");
+            const code = await child.exited;
+            const stderr = await new Response(child.stderr).text();
+            const trace = readTrace();
+            const ok = hits === 0 && trace.includes("err=TlsInitializationFailed") && trace.includes("event=stream_error") && !stderr.includes("panic");
+            if (!ok) failures.push(`${s.name}: expected reject code=${code} hits=${hits} stderr=${stderr.trim()} trace=${tracePath}`);
+          }
+        } finally {
+          srv.stop(true);
+        }
+      }
+      expect(failures).toEqual([]);
+    } finally {
+      f.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  test("TLS handshakes reject RSA-1024 leaf, intermediate, and root certificates while accepting RSA-2048", async () => {
+    await runRsaChainCases([
+      { name: "rsa2048-control", root: 2048, leaf: 2048, accept: true },
+      { name: "rsa2048-with-unused-rsa1024-root", root: 2048, extraRoot: 1024, leaf: 2048, accept: true },
+      { name: "rsa1024-leaf", root: 2048, leaf: 1024, accept: false },
+      { name: "rsa1024-intermediate", root: 2048, inter: 1024, leaf: 2048, accept: false },
+      { name: "rsa1024-root", root: 1024, leaf: 2048, accept: false },
+    ]);
+  }, 120000);
+
+  test("TLS handshakes obey fixed-seed randomized RSA-1024/2048 chain bit lengths", async () => {
+    let seed = 0x20261228 >>> 0;
+    const pickBits = (): 1024 | 2048 => {
+      seed = (seed + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) & 1 ? 2048 : 1024;
+    };
+    const specs = Array.from({ length: 8 }, (_, i) => {
+      const root = pickBits();
+      const inter = pickBits();
+      const leaf = pickBits();
+      return { name: `rand-${i}-${root}-${inter}-${leaf}`, root, inter, leaf, accept: root === 2048 && inter === 2048 && leaf === 2048 };
+    });
+    await runRsaChainCases(specs);
+  }, 120000);
 });
 
 describe("custom connection command auth", () => {

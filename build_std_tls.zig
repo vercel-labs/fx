@@ -88,7 +88,7 @@ const certificate_replacements = [_]Replacement{
         .new =
         \\    if (comptime builtin.is_test) rsa.emitKeySizeForTest(.rsa_key_size_check, .cert_sig, modulus, null);
         \\    switch (modulus.len) {
-        \\        inline 128, 256, 384, 512 => |modulus_len| {
+        \\        inline 256, 384, 512 => |modulus_len| {
         \\
         ,
     },
@@ -189,7 +189,7 @@ const certificate_replacements = [_]Replacement{
         ,
         .new =
         \\pub const rsa = struct {
-        \\    const min_modulus_bits = 512;
+        \\    const min_modulus_bits = 2048;
         \\    pub const KeySizeTraceEvent = struct {
         \\        pub const Kind = enum { rsa_key_size_check, rsa_key_size_rejected, rsa_key_size_ok };
         \\        pub const Stage = enum { public_key, cert_sig, handshake_sig };
@@ -338,7 +338,7 @@ const tls_client_replacements = [_]Replacement{
         .new =
         \\                if (comptime builtin.is_test) Certificate.rsa.emitKeySizeForTest(.rsa_key_size_check, .handshake_sig, modulus, null);
         \\                switch (modulus.len) {
-        \\                    inline 128, 256, 384, 512 => |modulus_len| {
+        \\                    inline 256, 384, 512 => |modulus_len| {
         \\                        if (encoded_sig.len != modulus_len) return error.InvalidEncoding;
         \\                        const key: PublicKey = try .fromBytes(exponent, modulus);
         \\                        const sig = RsaSignature.fromBytes(modulus_len, encoded_sig);

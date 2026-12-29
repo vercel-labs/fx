@@ -752,3 +752,128 @@ fn exerciseStdDerParsers(bytes: []const u8) void {
         }
     } else |_| {} // Malformed certificate DER is an expected refusal.
 }
+
+const RsaMinBitsTest = struct {
+    const Event = Certificate.rsa.KeySizeTraceEvent;
+    const Want = struct { Event.Stage, Event.Kind, usize };
+
+    // Synthetic test-only self-signed RSA-1024 public certificate (no private key).
+    const rsa1024_cert_b64 =
+        \\MIICCzCCAXSgAwIBAgIUKAy8akKbzZvb9IpAzuUUwliRsOswDQYJKoZIhvcNAQELBQAwHzEdMBsG
+        \\A1UEAwwUZnggcnNhMTAyNCB1bml0IHRlc3QwIBcNMjYxMjI4MjExNDQxWhgPMjEyNjEyMDQyMTE0
+        \\NDFaMB8xHTAbBgNVBAMMFGZ4IHJzYTEwMjQgdW5pdCB0ZXN0MIGfMA0GCSqGSIb3DQEBAQUAA4GN
+        \\ADCBiQKBgQDQgoqfy34rP50+/i6ibZxbVZpavzD5L2k7lhSo0adB9LkS24q+aJ73F43jCm5SebL0
+        \\V/YHuMQAjSqWWdZ9/qEhO8g2pOwJlQSzk2oG2AosQCcuYWViXhEca4b04k7w4ee1Zn5YZoadOzrX
+        \\ERdsUR1U8Cf6JOP0tnfMoc1QfiOVmQIDAQABo0IwQDAdBgNVHQ4EFgQUNHgT1UkMJxjJ9rPwuxeO
+        \\xMhmodMwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAoQwDQYJKoZIhvcNAQELBQADgYEA
+        \\mlN0UsgZOEAl6zyCtNAXoH+DamLYYcgUddKYEDv8TwN1qsvtRActt7KqcUklVdHX93U1XGmLT39q
+        \\NXjuVtDk1XCd7WL2XZT6lvgzfY8JUTaxLm6hvyIHO4DQKOrRnM7wJbtQ0v/ZYC/vAWaYc1bjt01Y
+        \\1ghOeG2dHfArzfVxcx4=
+    ;
+
+    const TraceBuf = struct {
+        items: [8]Event = undefined,
+        len: usize = 0,
+        prev_buf: ?*TraceBuf = null,
+        prev_hook: ?*const fn (Event) void = null,
+        threadlocal var active: ?*TraceBuf = null;
+
+        fn record(ev: Event) void {
+            const buf = active orelse return;
+            if (buf.len < buf.items.len) buf.items[buf.len] = ev;
+            buf.len += 1;
+        }
+
+        fn begin(self: *TraceBuf) void {
+            self.prev_buf = active;
+            active = self;
+            self.prev_hook = Certificate.rsa.setKeySizeTraceHookForTest(&record);
+        }
+
+        fn end(self: *TraceBuf) void {
+            _ = Certificate.rsa.setKeySizeTraceHookForTest(self.prev_hook);
+            active = self.prev_buf;
+        }
+
+        fn expect(self: *const TraceBuf, want: []const Want) !void {
+            try std.testing.expectEqual(want.len, self.len);
+            for (want, self.items[0..self.len]) |w, ev| {
+                try std.testing.expectEqual(@as(u8, 1), ev.v);
+                try std.testing.expectEqual(w[0], ev.stage);
+                try std.testing.expectEqual(w[1], ev.kind);
+                try std.testing.expectEqual(w[2], ev.bits);
+            }
+        }
+    };
+
+    fn makeOddModulus(buf: []u8, bit_len: usize) []u8 {
+        const n = (bit_len + 7) / 8;
+        const top: u8 = @as(u8, 1) << @intCast((bit_len - 1) % 8);
+        buf[0] = (buf[0] & (top - 1)) | top;
+        buf[n - 1] |= 1;
+        return buf[0..n];
+    }
+
+    fn checkModulus(trace: *TraceBuf, modulus: []const u8, bits: usize) !void {
+        const e = [_]u8{ 1, 0, 1 };
+        trace.len = 0;
+        if (bits < 2048) {
+            try std.testing.expectError(error.CertificatePublicKeyInvalid, Certificate.rsa.PublicKey.fromBytes(&e, modulus));
+            try trace.expect(&.{ .{ .public_key, .rsa_key_size_check, bits }, .{ .public_key, .rsa_key_size_rejected, bits } });
+        } else {
+            _ = try Certificate.rsa.PublicKey.fromBytes(&e, modulus);
+            try trace.expect(&.{ .{ .public_key, .rsa_key_size_check, bits }, .{ .public_key, .rsa_key_size_ok, bits } });
+        }
+    }
+};
+
+test "std_rsa_min_bits: rejects RSA moduli below 2048 bits and accepts 2048 to 4096" {
+    const alloc = std.testing.allocator;
+    var trace: RsaMinBitsTest.TraceBuf = .{};
+    trace.begin();
+    defer trace.end();
+
+    var buf: [512]u8 = undefined;
+    for ([_]usize{ 512, 1024, 1536, 2040, 2041, 2047, 2048, 3072, 4096 }) |bits| {
+        @memset(&buf, 0);
+        try RsaMinBitsTest.checkModulus(&trace, RsaMinBitsTest.makeOddModulus(&buf, bits), bits);
+    }
+
+    // Left-zero-padded slices must be judged by bit length, not byte length.
+    var padded: [1024]u8 = @splat(0);
+    padded[1024 - 128] = 0x80;
+    padded[1023] = 0x01;
+    try RsaMinBitsTest.checkModulus(&trace, &padded, 1024);
+    try std.testing.expectEqual(@as(usize, 1024), trace.items[0].modulus_len);
+    padded[1024 - 256] = 0x80;
+    try RsaMinBitsTest.checkModulus(&trace, &padded, 2048);
+
+    // Unused legacy RSA-1024 roots still load into a bundle, but verifying them fails.
+    const der = try decodeBase64(alloc, RsaMinBitsTest.rsa1024_cert_b64);
+    defer alloc.free(der);
+    const parsed = try Certificate.parse(.{ .buffer = der, .index = 0 });
+    const now_sec: i64 = @intCast(parsed.validity.not_before);
+    var bundle: Certificate.Bundle = .empty;
+    defer bundle.deinit(alloc);
+    try bundle.bytes.appendSlice(alloc, der);
+    trace.len = 0;
+    try bundle.parseCert(alloc, 0, now_sec);
+    try trace.expect(&.{});
+    try std.testing.expectError(error.CertificateSignatureUnsupportedBitCount, parsed.verify(parsed, now_sec));
+    try trace.expect(&.{ .{ .cert_sig, .rsa_key_size_check, 1024 }, .{ .cert_sig, .rsa_key_size_rejected, 1024 } });
+}
+
+test "std_rsa_min_bits: fixed-seed modulus bit lengths obey the 2048-bit floor" {
+    var trace: RsaMinBitsTest.TraceBuf = .{};
+    trace.begin();
+    defer trace.end();
+
+    var prng = std.Random.DefaultPrng.init(0x20261228);
+    const rand = prng.random();
+    var buf: [512]u8 = undefined;
+    for (0..500) |_| {
+        const bits = rand.intRangeAtMost(usize, 2, 4096);
+        rand.bytes(buf[0 .. (bits + 7) / 8]);
+        try RsaMinBitsTest.checkModulus(&trace, RsaMinBitsTest.makeOddModulus(&buf, bits), bits);
+    }
+}
