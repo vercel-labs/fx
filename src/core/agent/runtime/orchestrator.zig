@@ -17036,7 +17036,7 @@ fn processQueuedPromptLoop(
                             anchored.provider_options = compactionRequestOptions(request_capabilities, request_data.provider_options, effort_anchor, takes_effort_updates, request_recovery.send.no_effort_updates);
                             break :compaction_request anchored;
                         },
-                        .conversation_source = recovery_source_messages,
+                        .conversation_source = try runtime_execution_memory.projectSavedImagesNotice(arena, recovery_source_messages),
                         .renewal_deps = deps,
                     };
                     defer summary_model.deinit();
