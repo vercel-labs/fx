@@ -2900,6 +2900,149 @@ test "upgrade signature verification and manifest extraction" {
     }
 }
 
+test "verifyFileSha256 checks 16 KiB buffer edges, bit flips, missing file, and invalid hex" {
+    const alloc = std.testing.allocator;
+    const max_len: usize = 65537;
+    const payload = try alloc.alloc(u8, max_len);
+    defer alloc.free(payload);
+    for (payload, 0..) |*b, i| b.* = @truncate(i *% 31 +% 7);
+
+    var tf = try debug_trace.TestTraceFile.start(alloc, "sha256.trace", "upgrade");
+    defer tf.deinit(alloc);
+    const root = try io_mod.dirRealpathAlloc(alloc, tf.tmp.dir, ".");
+    defer alloc.free(root);
+    const path = try std.Io.Dir.path.join(alloc, &.{ root, "payload.bin" });
+    defer alloc.free(path);
+    const missing = try std.Io.Dir.path.join(alloc, &.{ root, "missing.bin" });
+    defer alloc.free(missing);
+
+    const sizes = [_]usize{ 0, 1, 8191, 8192, 8193, 16383, 16384, 16385, 32767, 32768, 32769, 49152, 65535, 65536, 65537 };
+    var ok_count: usize = 0;
+    var fail_count: usize = 0;
+    for (sizes) |size| {
+        const body = payload[0..size];
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(body, &digest, .{});
+        const hex = bytesToHex(&digest);
+        try writeTempFile(tf.tmp.dir, "payload.bin", body);
+        try verifyFileSha256(path, &hex);
+        ok_count += 1;
+
+        if (size == 0) continue;
+        const candidates = [_]usize{ 0, 16383, 16384, size - 1 };
+        for (candidates, 0..) |off, ci| {
+            if (off >= size) continue;
+            var dup = false;
+            for (candidates[0..ci]) |prev| {
+                if (prev == off) dup = true;
+            }
+            if (dup) continue;
+            body[off] ^= 0x01;
+            defer body[off] ^= 0x01;
+            try writeTempFile(tf.tmp.dir, "payload.bin", body);
+            try std.testing.expectError(error.ChecksumMismatch, verifyFileSha256(path, &hex));
+            fail_count += 1;
+        }
+    }
+
+    const sample = payload[0..32];
+    var sample_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(sample, &sample_digest, .{});
+    const sample_hex = bytesToHex(&sample_digest);
+    try writeTempFile(tf.tmp.dir, "payload.bin", sample);
+    try std.testing.expectError(error.ChecksumMismatch, verifyFileSha256(missing, &sample_hex));
+    fail_count += 1;
+
+    var upper = sample_hex;
+    for (&upper) |*c| c.* = std.ascii.toUpper(c.*);
+    try std.testing.expect(!std.mem.eql(u8, &upper, &sample_hex));
+    try std.testing.expectError(error.ChecksumMismatch, verifyFileSha256(path, &upper));
+    fail_count += 1;
+
+    var nul_tail = sample_hex;
+    nul_tail[63] = 0;
+    var space_tail = sample_hex;
+    space_tail[63] = ' ';
+    var non_hex = sample_hex;
+    non_hex[0] = 'g';
+    const all_zero: [64]u8 = @splat('0');
+    var flip_first = sample_hex;
+    flip_first[0] = if (flip_first[0] == '0') '1' else '0';
+    var flip_last = sample_hex;
+    flip_last[63] = if (flip_last[63] == '0') '1' else '0';
+    for ([_][64]u8{ nul_tail, space_tail, non_hex, all_zero, flip_first, flip_last }) |bad| {
+        try std.testing.expectError(error.ChecksumMismatch, verifyFileSha256(path, &bad));
+        fail_count += 1;
+    }
+
+    const log = try tf.finish(alloc, 32_768);
+    defer alloc.free(log);
+    try std.testing.expectEqual(ok_count, std.mem.count(u8, log, "schema=upgrade.verify.v1 event=upgrade.checksum.ok detail=sha256"));
+    try std.testing.expectEqual(fail_count, std.mem.count(u8, log, "schema=upgrade.verify.v1 event=upgrade.checksum.fail detail=mismatch"));
+}
+
+test "fixed-seed fuzz: verifyFileSha256 across 16 KiB boundaries" {
+    const seed: u64 = 0x7c4e2a91;
+    const alloc = std.testing.allocator;
+    const max_len: usize = 96 * 1024;
+    const data = try alloc.alloc(u8, max_len + 1);
+    defer alloc.free(data);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const path = try std.Io.Dir.path.join(alloc, &.{ root, "fuzz.bin" });
+    defer alloc.free(path);
+
+    const anchors = [_]usize{ 0, 8192, 16384, 32768, 49152, 65536 };
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+    var iter: usize = 0;
+    var len: usize = 0;
+    errdefer std.debug.print("verifyFileSha256 fuzz failed: seed=0x{x} iter={d} len={d}\n", .{ seed, iter, len });
+
+    while (iter < 256) : (iter += 1) {
+        if (rng.uintLessThan(u8, 4) < 3) {
+            const center = anchors[rng.uintLessThan(usize, anchors.len)];
+            const delta = rng.intRangeAtMost(isize, -64, 64);
+            const shifted = @as(isize, @intCast(center)) + delta;
+            len = @intCast(std.math.clamp(shifted, 0, @as(isize, @intCast(max_len))));
+        } else {
+            len = rng.uintAtMost(usize, max_len);
+        }
+        const body = data[0..len];
+        rng.bytes(body);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(body, &digest, .{});
+        const hex = bytesToHex(&digest);
+
+        try writeTempFile(tmp.dir, "fuzz.bin", body);
+        try verifyFileSha256(path, &hex);
+
+        if (len > 0) {
+            const off = rng.uintLessThan(usize, len);
+            const bit: u3 = rng.int(u3);
+            body[off] ^= @as(u8, 1) << bit;
+            try writeTempFile(tmp.dir, "fuzz.bin", body);
+            try std.testing.expectError(error.ChecksumMismatch, verifyFileSha256(path, &hex));
+            body[off] ^= @as(u8, 1) << bit;
+
+            try writeTempFile(tmp.dir, "fuzz.bin", body[0 .. len - 1]);
+            try std.testing.expectError(error.ChecksumMismatch, verifyFileSha256(path, &hex));
+        } else {
+            var bad_hex = hex;
+            const pos = rng.uintLessThan(usize, 64);
+            bad_hex[pos] = if (bad_hex[pos] == '0') '1' else '0';
+            try std.testing.expectError(error.ChecksumMismatch, verifyFileSha256(path, &bad_hex));
+        }
+
+        data[len] = rng.int(u8);
+        try writeTempFile(tmp.dir, "fuzz.bin", data[0 .. len + 1]);
+        try std.testing.expectError(error.ChecksumMismatch, verifyFileSha256(path, &hex));
+    }
+}
+
 const sig_fuzz_max_bytes: usize = max_manifest_bytes + sig_bytes;
 
 fn fuzzUpgradeSignature(keys: [2][32]u8, smith: *std.testing.Smith) anyerror!void {
