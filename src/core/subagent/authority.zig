@@ -594,8 +594,7 @@ pub const Resolver = struct {
         // its parent's, and what any profile leaves unset is the parent's.
         const sets_tools = if (current.profile) |profile| profiles.setsTools(profile) else false;
         const sets_mcp = if (current.profile) |profile| profiles.setsMcpServers(profile) else false;
-        const may_widen = if (current.profile) |profile| profile.source == .home else false;
-        var base: ?HostAuthority = if (may_widen and (sets_tools or sets_mcp)) try self.host.resolveBase(alloc, self.root_id) else null;
+        var base: ?HostAuthority = if ((sets_tools or sets_mcp) and current.profile.?.source == .home) try self.host.resolveBase(alloc, self.root_id) else null;
         defer if (base) |*value| value.deinit(alloc);
         const tool_source = if (sets_tools) if (base) |*value| value.tools else host.tools else host.tools;
         const integration_source = if (sets_mcp) if (base) |*value| value.integrations else host.integrations else host.integrations;
