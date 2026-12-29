@@ -14,7 +14,6 @@ const exec = @import("exec.zig");
 const bring_back = @import("bring_back.zig");
 
 pub const Token = credentials.Token;
-pub const AuthResult = credentials.AuthResult;
 pub const Env = credentials.Env;
 pub const Files = credentials.Files;
 pub const Trace = credentials.Trace;
@@ -26,34 +25,18 @@ pub const BaseUrl = transport.BaseUrl;
 pub const resolveBaseUrl = transport.resolveBaseUrl;
 
 pub const Link = api.Link;
-pub const Outcome = api.Outcome;
 pub const Failure = api.Failure;
 pub const Team = api.Team;
 pub const Project = api.Project;
 pub const describe = api.describe;
-pub const max_teams = api.max_teams;
 pub const max_team_hints = api.max_team_hints;
 pub const sandbox_project_name = api.sandbox_project_name;
 pub const getUser = api.getUser;
-pub const listTeams = api.listTeams;
 pub const listTeamsFirstPage = api.listTeamsFirstPage;
 pub const getTeam = api.getTeam;
-pub const getTeamBySlug = api.getTeamBySlug;
 pub const loadCliTeamId = credentials.loadCliTeamId;
-pub const listProjects = api.listProjects;
 pub const getProjectByName = api.getProjectByName;
 pub const createProject = api.createProject;
-
-pub const Stream = stream.Stream;
-pub const StreamLimits = stream.Limits;
-pub const StreamError = stream.StreamError;
-pub const openStream = stream.open;
-pub const callBuffered = stream.callBuffered;
-pub const exec_limits = stream.exec_limits;
-pub const bring_back_limits = stream.bring_back_limits;
-pub const reattach_limits = stream.reattach_limits;
-pub const fsWriteLimits = stream.fsWriteLimits;
-pub const max_log_line_bytes = stream.max_log_line_bytes;
 
 pub const SandboxContext = sandbox.Context;
 pub const SandboxSession = sandbox.Session;
@@ -65,12 +48,9 @@ pub const loginRejected = attempt.loginRejected;
 pub const ExecRequest = exec.Request;
 pub const ExecPair = exec.Pair;
 pub const ExecOutcome = exec.Outcome;
-pub const ExecLimits = exec.Limits;
 pub const runExec = exec.runRecovering;
 pub const writeExtendNote = exec.writeExtendNote;
-pub const extendTime = sandbox.extendTime;
 pub const extendBeforeExec = sandbox.extendBeforeExec;
-pub const session_ended_detail = sandbox.session_ended_detail;
 pub const extend_below_ms = sandbox.extend_below_ms;
 
 pub const bringBack = bring_back.run;

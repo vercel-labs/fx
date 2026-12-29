@@ -46,7 +46,7 @@ const agent_stream_provider = @import("../stream_provider.zig");
 const runtime_deps = @import("deps.zig");
 
 pub const Failure = recovery.Failure;
-pub const Send = recovery.Send;
+const Send = recovery.Send;
 /// The longest `Failure.cause_text` the status line shows.
 pub const max_cause_text_bytes = recovery.max_cause_text_bytes;
 
@@ -157,8 +157,6 @@ pub const RequestRecovery = struct {
     /// `registry_mutex`, not `mutex`.
     registry_node: std.DoublyLinkedList.Node = .{},
     registered: bool = false,
-    /// Set by `start` when the request ends at the crash-loop guard.
-    stopped_by_crash_loop: bool = false,
     /// Set by the host when it asks this turn to yield for a restart (Ctrl+G).
     yield_flag: ?*const std.atomic.Value(bool) = null,
     /// Whether this request may yield while waiting between retries.
@@ -263,7 +261,7 @@ pub const RequestRecovery = struct {
         if (self.resend_wait_flag) |flag| flag.store(false, .seq_cst);
     }
 
-    pub const Resume = types.RecoveryResume;
+    const Resume = types.RecoveryResume;
 
     const BeforeYield = struct { state: recovery.State, record: ?recovery.Record, record_own_resend: ?types.OwnResend };
 
@@ -298,13 +296,6 @@ pub const RequestRecovery = struct {
             .retry_budget_ms = self.retry_budget_ms,
             .seed_salt = if (builtin.is_test) 0 else nextSeedSalt(self),
         } });
-    }
-
-    /// Whether `start` ended the request at the crash-loop guard. Only `start`
-    /// finishes a request that way, on the turn's own thread, so that thread
-    /// reads it after `start` returns.
-    pub fn stoppedByCrashLoop(self: *const RequestRecovery) bool {
-        return self.stopped_by_crash_loop;
     }
 
     /// The record for the write just before a send: the module's save for
@@ -478,7 +469,7 @@ pub const RequestRecovery = struct {
         return true;
     }
 
-    pub const ReopenError = error{ NotYielded, RecordNotSaved };
+    const ReopenError = error{ NotYielded, RecordNotSaved };
 
     /// The restart this request's turn stopped for was cancelled: the request
     /// goes back to how it was before `closeForYield`, and its send's record
@@ -654,7 +645,7 @@ pub const RequestRecovery = struct {
 
     /// Whether the request waits, for time or for the user, with no send on
     /// the wire (`recovery.waitsToResend`).
-    pub fn waitsToResend(self: *RequestRecovery) bool {
+    fn waitsToResend(self: *RequestRecovery) bool {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -984,7 +975,7 @@ pub const RequestRecovery = struct {
 
     /// Reports the transport stage of the in-flight send and publishes an
     /// updated retry status when its formatted text changes.
-    pub fn setStage(self: *RequestRecovery, stage: agent_stream_provider.TransportStage) void {
+    fn setStage(self: *RequestRecovery, stage: agent_stream_provider.TransportStage) void {
         const mapped: recovery.SendStage = switch (stage) {
             .connecting => .connecting,
             .sending => .sending,
@@ -1211,10 +1202,7 @@ pub const RequestRecovery = struct {
             },
             // The turn ends cancelled, which ends its record too.
             .cancelled => self.recovery_shown = false,
-            .crash_loop => {
-                self.recovery_shown = false;
-                self.stopped_by_crash_loop = true;
-            },
+            .crash_loop => self.recovery_shown = false,
             // The retry budget passed (`fx ask`): drop any saved record and
             // keep `recovery_shown` set so `endWithError` emits `failed` even
             // when the first failure exceeded the budget.
@@ -2942,7 +2930,6 @@ test "a resumed start at the crash-loop guard sends nothing and ends the request
     var request = RequestRecovery.init(&deps, &cancel_flag, .{});
     defer request.deinit();
     try std.testing.expectEqual(@as(?Send, null), try request.start(false, .{ .record = record, .crashes = 3 }));
-    try std.testing.expect(request.stoppedByCrashLoop());
 }
 
 test "a request that resumes below the crash-loop guard is not ended as one" {
@@ -2956,7 +2943,6 @@ test "a request that resumes below the crash-loop guard is not ended as one" {
     var request = RequestRecovery.init(&deps, &cancel_flag, .{});
     defer request.deinit();
     try std.testing.expectEqual(Send{}, (try request.start(false, .{ .record = record, .crashes = 2 })).?);
-    try std.testing.expect(!request.stoppedByCrashLoop());
 }
 
 /// A record waiting for the user on a quota question.

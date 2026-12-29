@@ -1031,11 +1031,6 @@ pub fn CompletionRuntime(comptime App: type) type {
             };
         }
 
-        fn autocompleteInlineSkillCompletion(app: *App, agent: *AppAgent, max_input_len: usize) !edit_contract.InsertResult {
-            const completion = visibleInlineSkillCompletion(app, agent) orelse return .inactive;
-            return bindInlineSkillCompletion(app, completion, max_input_len);
-        }
-
         fn bindInlineSkillCompletion(
             app: *App,
             completion: InlineSkillCompletion,
@@ -3373,7 +3368,7 @@ test "inline skill completion stays inactive when its suffix cannot render" {
     );
     try std.testing.expectEqual(
         edit_contract.InsertResult.inactive,
-        try rt.autocompleteInlineSkillCompletion(&app, (&app).agent(), 4096),
+        try rt.autocompleteInlineCompletion(&app, (&app).agent(), 4096),
     );
     try std.testing.expectEqualStrings("x $man", app.input_runtime.edit_state.input.items);
 
@@ -3471,7 +3466,7 @@ test "model picker ownership suppresses inline skill completion" {
     );
     try std.testing.expectEqual(
         edit_contract.InsertResult.inactive,
-        try rt.autocompleteInlineSkillCompletion(&app, (&app).agent(), 4096),
+        try rt.autocompleteInlineCompletion(&app, (&app).agent(), 4096),
     );
     try std.testing.expectEqualStrings("/model anything $man", app.input_runtime.edit_state.input.items);
 }
@@ -3526,7 +3521,7 @@ fn expectInlineSkillCompletionInactive(app: *InlineCompletionTestApp) !void {
     );
     try std.testing.expectEqual(
         edit_contract.InsertResult.inactive,
-        try rt.autocompleteInlineSkillCompletion(app, agents.screenAgentOf(app), 4096),
+        try rt.autocompleteInlineCompletion(app, agents.screenAgentOf(app), 4096),
     );
 }
 
@@ -3784,9 +3779,16 @@ test "an opened @ picker lists mentioned and edited files first and keeps them w
     const alloc = std.testing.allocator;
     var app = FilesystemFilePickerTestApp{ .alloc = alloc, .workspace_root = "/w" };
     defer app.deinit();
-    try app.file_index.buildFromRaw(alloc, "AGENTS.md\na.txt\nb.txt\nc.txt\nd.txt\nsrc/data.txt\n");
+    try app.file_index.buildFromCandidates(alloc, &.{
+        .{ .path = "AGENTS.md", .kind = .file },
+        .{ .path = "a.txt", .kind = .file },
+        .{ .path = "b.txt", .kind = .file },
+        .{ .path = "c.txt", .kind = .file },
+        .{ .path = "d.txt", .kind = .file },
+        .{ .path = "src/data.txt", .kind = .file },
+    });
     try app.input_runtime.composer_history.installTextEntries(alloc, &.{ "old @b.txt", "see @c.txt" });
-    try app.agent().change_tracker.pushOperation(alloc, .{ .kind = .edit, .path = try alloc.dupe(u8, "/w/d.txt"), .previous_content = null, .timestamp_ms = 1 });
+    try app.agent().change_tracker.pushOperation(alloc, .{ .kind = .edit, .path = try alloc.dupe(u8, "/w/d.txt"), .previous_content = null });
 
     try app.input_runtime.textReplacementState().replace(alloc, "fix @");
     try presentFilePickerForTest(&app);
@@ -3795,7 +3797,7 @@ test "an opened @ picker lists mentioned and edited files first and keeps them w
     try std.testing.expectEqual(expected.len, view.items.len);
     for (expected, view.items) |want, got| try std.testing.expectEqualStrings(want, got.path);
 
-    try app.agent().change_tracker.pushOperation(alloc, .{ .kind = .edit, .path = try alloc.dupe(u8, "/w/a.txt"), .previous_content = null, .timestamp_ms = 2 });
+    try app.agent().change_tracker.pushOperation(alloc, .{ .kind = .edit, .path = try alloc.dupe(u8, "/w/a.txt"), .previous_content = null });
     try app.input_runtime.edit_state.insertSlice(alloc, "txt");
     try presentFilePickerForTest(&app);
     const typed = CompletionRuntime(FilesystemFilePickerTestApp).filePickerView(&app);

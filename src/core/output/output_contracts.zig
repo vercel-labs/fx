@@ -98,9 +98,6 @@ fn optI64Null(v: ?i64) OptI64Null {
 fn nzU64(v: u64) NzU64 {
     return .{ .v = v };
 }
-fn boolVal(v: bool) bool {
-    return v;
-}
 fn trueOnly(v: bool) TrueOnly {
     return .{ .v = v };
 }
@@ -223,7 +220,7 @@ fn fieldKindFor(comptime T: type) FieldKind {
     };
 }
 
-fn fieldStream(comptime Row: type) []const u8 {
+pub fn fieldStreamFor(comptime Row: type, comptime kindFor: anytype) []const u8 {
     const info = @typeInfo(Row).@"struct";
     comptime var total: usize = 0;
     inline for (info.field_names) |fname| total += 4 + fname.len;
@@ -231,7 +228,7 @@ fn fieldStream(comptime Row: type) []const u8 {
     comptime var pos: usize = 0;
     inline for (info.field_names, info.field_types) |fname, ftype| {
         const off: u16 = @intCast(@offsetOf(Row, fname));
-        out[pos] = @backingInt(fieldKindFor(ftype));
+        out[pos] = @backingInt(kindFor(ftype));
         out[pos + 1] = @truncate(off);
         out[pos + 2] = @truncate(off >> 8);
         out[pos + 3] = @intCast(fname.len);
@@ -240,6 +237,10 @@ fn fieldStream(comptime Row: type) []const u8 {
     }
     const final = out;
     return &final;
+}
+
+fn fieldStream(comptime Row: type) []const u8 {
+    return fieldStreamFor(Row, fieldKindFor);
 }
 
 const JsonOut = struct {
@@ -6142,7 +6143,6 @@ test "core session list snapshot text and json stay stable" {
             .origin_workspace_root = @constCast("/tmp/origin"),
             .title = @constCast("Session title"),
             .preview = @constCast("Session title\npreview line"),
-            .display_metadata_present = true,
             .created_at_ms = 1,
             .updated_at_ms = 2,
             .conversation_language = types.ConversationLanguage.literal("es"),
@@ -6304,7 +6304,6 @@ test "core session summary snapshot text and json stay stable" {
         .origin_workspace_root = @constCast("/tmp/origin"),
         .title = @constCast("Session title"),
         .preview = @constCast("Session preview"),
-        .display_metadata_present = true,
         .created_at_ms = 1,
         .updated_at_ms = 2,
         .conversation_language = types.ConversationLanguage.literal("es"),
@@ -6343,7 +6342,6 @@ test "core session summary text draws escapes in the saved id and language as te
         .origin_workspace_root = @constCast("/tmp/origin"),
         .title = @constCast("Session title"),
         .preview = @constCast("Session preview"),
-        .display_metadata_present = true,
         .created_at_ms = 1,
         .updated_at_ms = 2,
         .conversation_language = language,
@@ -6403,7 +6401,6 @@ test "core empty session detail snapshot text and json stay stable" {
             .total_input_tokens = 0,
             .total_output_tokens = 0,
         },
-        .storage_format = .schema_v3,
     };
 
     const text = try (SessionDetailSnapshot{ .state = detail.state }).renderText(std.testing.allocator);
@@ -6478,7 +6475,6 @@ test "core session detail snapshot preserves history variant shapes" {
             .total_input_tokens = 0,
             .total_output_tokens = 0,
         },
-        .storage_format = .schema_v3,
     };
 
     const text = try (SessionDetailSnapshot{ .state = detail.state }).renderText(std.testing.allocator);
@@ -6563,7 +6559,6 @@ test "core session detail JSON includes assistant execution memory" {
             .total_input_tokens = 0,
             .total_output_tokens = 0,
         },
-        .storage_format = .schema_v3,
     };
 
     const json = try (SessionDetailSnapshot{ .state = detail.state }).renderJson(std.testing.allocator);
@@ -8610,7 +8605,6 @@ test "golden byte-exact text and JSON for output_contracts snapshots" {
             .preview = @constCast("world"),
             .workspace_root = @constCast("/Users/example/w"),
             .origin_workspace_root = @constCast("/Users/example/w"),
-            .display_metadata_present = true,
             .created_at_ms = 1000,
             .updated_at_ms = 2000,
             .conversation_language = types.ConversationLanguage.literal("en"),

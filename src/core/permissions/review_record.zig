@@ -2,7 +2,6 @@
 
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
-const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const host_target = @import("../hosts/target.zig");
 const io_mod = @import("../shared/io.zig");
@@ -12,7 +11,7 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const testing = std.testing;
 
 /// One review send and its outcome, as `append` saves it.
-pub const Send = struct {
+const Send = struct {
     /// The tool call whose action this review judged.
     target_call_id: []const u8,
     /// Which send this is for the review, starting at 1.
@@ -140,7 +139,6 @@ fn fileNameFor(alloc: std.mem.Allocator, at_ms: i64, pid: i64) ![]u8 {
 }
 
 fn currentProcessId() i64 {
-    if (comptime host_target.is_wasm or builtin.target.os.tag == .windows) return 0;
     return std.c.getpid();
 }
 
@@ -229,7 +227,6 @@ test "a recorded review line holds every field and the exact request" {
 }
 
 test "review records are private to the user" {
-    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

@@ -9,7 +9,7 @@
 
 const std = @import("std");
 
-pub const Error = error{OutOfMemory};
+const Error = error{OutOfMemory};
 
 /// One dispatched event. `id` is valid until the next call.
 pub const Event = struct {

@@ -46,9 +46,6 @@ pub const server = @import("server.zig");
 /// permission before each call, status, and one event stream.
 pub const engine = @import("engine.zig");
 
-/// What the host gives the engine.
-pub const Host = @import("host.zig").Host;
-
 /// Step trace format shared by the I/O layer, the dev tools, and the Bun bridge.
 pub const trace = @import("io/trace.zig");
 
@@ -59,10 +56,10 @@ pub const core = struct {
     pub const stdio_conn = @import("core/stdio_conn.zig");
     pub const era = @import("core/era.zig");
     pub const catalog = @import("core/catalog.zig");
-    pub const http_modern = @import("core/http_modern.zig");
-    pub const http_legacy = @import("core/http_legacy.zig");
-    pub const mrtr = @import("core/mrtr.zig");
-    pub const auth = @import("core/auth.zig");
+    const http_modern = @import("core/http_modern.zig");
+    const http_legacy = @import("core/http_legacy.zig");
+    const mrtr = @import("core/mrtr.zig");
+    const auth = @import("core/auth.zig");
     pub const subscription = @import("core/subscription.zig");
     pub const elicitation = @import("core/elicitation.zig");
     pub const engine = @import("core/engine.zig");

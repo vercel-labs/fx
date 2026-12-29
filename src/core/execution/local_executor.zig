@@ -7,11 +7,6 @@ const command_runner = @import("../execution/command_runner.zig");
 const command_effect = @import("../shell_command/command_effect.zig");
 const launch = @import("../runner/runner.zig");
 
-pub const RouteKind = enum {
-    direct_read_only,
-    approved_shell,
-};
-
 /// An admitted foreground command prepared for local execution.
 ///
 /// The direct plan and a placed command's `run_command` own their allocations.
@@ -20,10 +15,6 @@ pub const PreparedCommand = union(enum) {
     direct_read_only: command_effect.DirectReadOnlyPlan,
     approved_shell: struct {
         command_ctx: command_admission.CommandContext,
-        reason: command_effect.ApprovalReason,
-        /// The shell grant that admitted the command. Null for a direct-only
-        /// grant, which has no shell authority.
-        source: ?command_admission.ShellAuthorizationSource = null,
         grant_epoch: ?u64 = null,
         /// The text the runner executes instead of the user's command, such as
         /// a sandbox provider invocation. The result still names the user's
@@ -43,7 +34,6 @@ pub const PreparedCommand = union(enum) {
 };
 
 pub const CommandResult = struct {
-    route: RouteKind,
     result: command_runner.CommandExecutionResult,
 };
 
@@ -79,7 +69,6 @@ pub fn executePreparedCommand(
 ) !CommandResult {
     return switch (command) {
         .direct_read_only => |plan| .{
-            .route = .direct_read_only,
             .result = try direct_command.executeDirectReadOnly(cfg, alloc, plan),
         },
         .approved_shell => |shell| blk: {
@@ -104,7 +93,7 @@ pub fn executePreparedCommand(
             if (shell.run_command != null) {
                 if (result.command_result) |*foreground| foreground.command = shell.command_ctx.command;
             }
-            break :blk CommandResult{ .route = .approved_shell, .result = result };
+            break :blk CommandResult{ .result = result };
         },
     };
 }
@@ -126,8 +115,6 @@ test "local executor keeps route-specific foreground result limits" {
             .resolved_cwd = "",
             .target_os = @import("builtin").target.os.tag,
         },
-        .reason = .process_or_system,
-        .source = .interactive_once,
     } };
     try std.testing.expectEqual(
         @as(usize, 1024),
@@ -146,14 +133,11 @@ test "local executor runs an approved shell command with its admitted context" {
             .resolved_cwd = "/tmp",
             .target_os = @import("builtin").target.os.tag,
         },
-        .reason = .process_or_system,
-        .source = .interactive_once,
     } };
     const executed = try executePreparedCommand(.{
         .max_command_output_bytes = 1024,
     }, arena, command);
 
-    try std.testing.expectEqual(RouteKind.approved_shell, executed.route);
     try std.testing.expect(std.mem.find(
         u8,
         executed.result.output,
@@ -191,7 +175,6 @@ test "local executor runs a placed command through its provider and names the us
             .placement = .remote,
             .sandbox = &sandbox,
         },
-        .reason = .dynamic_shell,
         .run_command = run_command,
         .termination_grace_ms = 1500,
     } };
@@ -199,7 +182,6 @@ test "local executor runs a placed command through its provider and names the us
         .max_command_output_bytes = 4096,
     }, arena, command);
 
-    try std.testing.expectEqual(RouteKind.approved_shell, executed.route);
     try std.testing.expect(std.mem.find(
         u8,
         executed.result.output,

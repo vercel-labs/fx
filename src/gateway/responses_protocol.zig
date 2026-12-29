@@ -615,19 +615,14 @@ fn writeInputImage(
     image: image_attachments.VerifiedSnapshot,
     budget: image_attachments.CaptureBudget,
 ) !void {
-    try budget.check();
-    try writer.writeAll("{\"type\":\"input_image\",\"detail\":\"auto\",\"image_url\":\"data:");
-    try writer.writeAll(image.media_type);
-    try writer.writeAll(";base64,");
-    var offset: usize = 0;
-    while (offset < image.bytes.len) {
-        try budget.check();
-        const end = @min(offset + 3 * 1024, image.bytes.len);
-        try std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encodeWriter(writer, image.bytes[offset..end]);
-        offset = end;
-    }
-    try writer.writeAll("\"}");
-    try budget.check();
+    return image_attachments.writeVerifiedImageJsonWithBudget(
+        writer,
+        image,
+        budget,
+        "{\"type\":\"input_image\",\"detail\":\"auto\",\"image_url\":\"data:",
+        ";base64,",
+        "\"}",
+    );
 }
 
 fn writeComma(writer: *std.Io.Writer, first: *bool) !void {
@@ -2966,9 +2961,6 @@ test "Responses tools serialize typed static and dynamic functions once" {
         fn readsOnly(_: @import("../core/tooling/tool_dispatch.zig").ToolInput) bool {
             return true;
         }
-        fn irreversible(_: @import("../core/tooling/tool_dispatch.zig").ToolInput) bool {
-            return false;
-        }
     };
     const registered = [_]Tool{.{
         .name = "read_file",
@@ -2984,7 +2976,6 @@ test "Responses tools serialize typed static and dynamic functions once" {
         .decode = Static.decode,
         .call = Static.call,
         .reads_only_fn = Static.readsOnly,
-        .irreversible_fn = Static.irreversible,
     }};
     var dynamic_schema = try std.json.parseFromSlice(
         std.json.Value,

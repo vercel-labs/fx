@@ -1,6 +1,6 @@
 //! The app's side of monitors (`src/core/monitor/`): once a second the main
 //! loop looks at each open TUI instance's monitors, passes new output through
-//! `Registry.ingest`, writes every read to `mon-N.log`, and posts each event
+//! `Registry.ingestRead`, writes every read to `mon-N.log`, and posts each event
 //! directly to that instance's worker queue like a subagent message. An idle
 //! agent starts a turn; a busy one takes waiting messages together at its next
 //! step. A quiet monitor costs a read of one counter, no model call.
@@ -506,8 +506,8 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !has_menu) return false;
             const shown = agents.screenAgentOf(app);
             if (comptime !@hasField(@TypeOf(shown.*), "monitors")) return false;
-            const home = logHomeDir(app);
-            const session_id = logSessionId(app, shown);
+            const home = logHomeDir();
+            const session_id = logSessionId(shown);
             const rows = try shown.monitors.snapshotMenuRows(app.alloc, home, session_id);
             const found_idx: ?usize = for (rows, 0..) |row, idx| {
                 if (std.mem.eql(u8, row.id, id)) break idx;
@@ -550,7 +550,7 @@ pub fn Runtime(comptime App: type) type {
             Agents.returnFromMonitorDetail(app);
         }
 
-        pub fn refreshMenuIfOpen(app: *App) void {
+        fn refreshMenuIfOpen(app: *App) void {
             if (comptime !has_menu) return;
             if (!app.monitor_menu.active) return;
             const shown = agents.screenAgentOf(app);
@@ -561,8 +561,8 @@ pub fn Runtime(comptime App: type) type {
 
         fn refreshMenuRows(app: *App, agent: *AppAgent) !void {
             const now_ms = io_mod.milliTimestamp();
-            const home = logHomeDir(app);
-            const session_id = logSessionId(app, agent);
+            const home = logHomeDir();
+            const session_id = logSessionId(agent);
             const rows = try agent.monitors.snapshotMenuRows(app.alloc, home, session_id);
             app.monitor_menu.replaceRows(app.alloc, rows, menuFilterText(app));
             app.monitor_menu.now_ms = now_ms;
@@ -698,7 +698,7 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        pub fn enterMenuItem(app: *App) !bool {
+        fn enterMenuItem(app: *App) !bool {
             if (comptime !has_menu) return false;
             if (!app.monitor_menu.active or app.monitor_menu.screen != .list) return false;
             var buf: [monitor.max_monitors]monitor.menu.Row = undefined;
@@ -793,13 +793,11 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        fn logHomeDir(app: *App) ?[]const u8 {
-            if (comptime @hasField(App, "test_home")) return app.test_home;
+        fn logHomeDir() ?[]const u8 {
             return io_mod.homeDir();
         }
 
-        fn logSessionId(app: *App, agent: *AppAgent) ?[]const u8 {
-            if (comptime @hasField(App, "test_session_id")) return app.test_session_id;
+        fn logSessionId(agent: *AppAgent) ?[]const u8 {
             if (comptime @hasField(@TypeOf(agent.*), "session_persistence")) return Session.activeSessionId(agent);
             return null;
         }
@@ -943,7 +941,6 @@ pub fn Runtime(comptime App: type) type {
         /// so this path never modifies disk after unlock (RULES D2).
         fn stopDeparted(app: *App, agent: *AppAgent, registry: *monitor.Registry, departed: monitor.Registry.Departed) void {
             debug_trace.logf("monitor", "event=session_changed count={d}", .{departed.exec_ids.len});
-            if (departed.session) |session| mem_utils.free(registry.alloc, session);
             const runtime = &agent.managed_executions;
             startBackgroundStops(runtime, registry.alloc, departed.exec_ids, "session_changed");
             writeNotice(app, agent, .{
@@ -1411,7 +1408,7 @@ pub fn Runtime(comptime App: type) type {
             return null;
         }
 
-        /// Reads new command output, logs it to `mon-N.log`, runs `Registry.ingest`,
+        /// Reads new command output, logs it to `mon-N.log`, runs `Registry.ingestRead`,
         /// and posts any resulting event directly to the worker's mail queue.
         fn read(app: *App, agent: anytype, registry: *monitor.Registry, item: monitor.Seen, now_ms: i64, due: bool) void {
             const runtime = &agent.managed_executions;
@@ -1456,14 +1453,6 @@ pub fn Runtime(comptime App: type) type {
             const home = io_mod.homeDir() orelse return null;
             const session = Session.activeSessionId(agent) orelse return null;
             return output_log.filePath(app.alloc, home, session, id) catch null;
-        }
-
-        fn logOutput(app: *App, agent: *AppAgent, id: []const u8, output: []const u8) void {
-            if (output.len == 0) return;
-            const home = logHomeDir(app) orelse return;
-            const session = logSessionId(app, agent) orelse return;
-            output_log.appendForRegistry(app.alloc, home, session, id, output, &agent.monitors) catch |err|
-                debug_trace.logf("monitor", "event=log_failed id={s} err={s}", .{ monitor.traceId(id), @errorName(err) });
         }
 
         /// Gives a read's output back to the entry, so a later read carries it.
@@ -1533,15 +1522,15 @@ test "monitor final events use report delivery when no message slot is available
     defer app.main_agent.managed_executions.deinit();
     var registry: monitor.Registry = .{ .alloc = app.alloc };
     defer registry.deinit();
-    const id = try registry.add(app.alloc, "shell-1", "build", "echo status", null);
+    const id = try registry.start(app.alloc, .{ .label = "build", .command = "echo status", .until = null }, .{ .stream = "shell-1" }, 0);
     defer app.alloc.free(id);
     var reserved = true;
-    const update = try registry.ingest(app.alloc, id, "first\n", .running, 100, true, reserved);
+    const update = try registry.ingestRead(app.alloc, id, .{ .bytes = "first\n" }, .running, 100, true, reserved);
     defer update.deinit(app.alloc);
     Runtime(App).postOutcome(&app, &app.main_agent, &registry, id, update, true, &reserved);
     try std.testing.expectEqual(Mail.message, app.last);
     try std.testing.expect(!reserved);
-    const done = try registry.ingest(app.alloc, id, "last\n", .{ .completed = .{ .exit_code = 0 } }, 200, true, reserved);
+    const done = try registry.ingestRead(app.alloc, id, .{ .bytes = "last\n" }, .{ .completed = .{ .exit_code = 0 } }, 200, true, reserved);
     defer done.deinit(app.alloc);
     Runtime(App).postOutcome(&app, &app.main_agent, &registry, id, done, true, &reserved);
     try std.testing.expectEqual(Mail.report, app.last);
@@ -1811,9 +1800,10 @@ test "monitor controls: menu enqueues real deferred requests, enforces stopping/
     defer app.deinit();
 
     _ = try app.main_agent.monitors.followSession("sess-1", 1);
-    const sched_id = try app.main_agent.monitors.addScheduledCommand(alloc, "", "ci", "echo ok", "5m", 300_000, 900_000, null, testScheduleConfig());
+    const sched_id = try app.main_agent.monitors.start(alloc, .{ .label = "ci", .command = "echo ok", .every = "5m" }, .{ .scheduled_command = testScheduleConfig() }, 600_000);
     defer alloc.free(sched_id);
-    const stream_id = try app.main_agent.monitors.add(alloc, "shell-2", "logs", "tail -f log", null);
+    app.main_agent.monitors.cancelScheduledInFlight(sched_id);
+    const stream_id = try app.main_agent.monitors.start(alloc, .{ .label = "logs", .command = "tail -f log", .until = null }, .{ .stream = "shell-2" }, 0);
     defer alloc.free(stream_id);
 
     const Rt = Runtime(MenuControlTestApp);
@@ -1834,7 +1824,10 @@ test "monitor controls: menu enqueues real deferred requests, enforces stopping/
     try std.testing.expect(Rt.moveMenu(&app, -1));
     try std.testing.expectEqual(@as(?monitor.menu.Action, .pause), app.monitor_menu.selected_action);
     try std.testing.expect(try Rt.submitMenu(&app));
-    try std.testing.expectEqual(@as(usize, 1), app.main_agent.monitors.count());
+    try std.testing.expectEqual(@as(usize, 1), blk: {
+        const act = app.main_agent.monitors.activity();
+        break :blk act.count + act.reminders;
+    });
     try std.testing.expectEqual(@as(?monitor.menu.Action, .@"resume"), app.monitor_menu.selected_action);
     try std.testing.expect(try Rt.submitMenu(&app));
     try std.testing.expect(!app.monitor_menu.feedback_is_error);
@@ -1890,7 +1883,10 @@ test "monitor controls: menu enqueues real deferred requests, enforces stopping/
     try std.testing.expectEqualStrings(stream_id, queued[0].admission.monitor_id);
     try std.testing.expectEqualStrings(stream_id, queued[0].monitorId());
     const switched = try app.main_agent.monitors.followSession("sess-2", 2);
-    if (switched.departed) |departed| app.main_agent.monitors.freeDeparted(departed);
+    if (switched.departed) |departed| {
+        for (departed.exec_ids) |exec_id| mem_utils.free(app.main_agent.monitors.alloc, exec_id);
+        mem_utils.free(app.main_agent.monitors.alloc, departed.exec_ids);
+    }
     var after_switch = app.main_agent.monitors.drainDeferredActions();
     defer after_switch.deinit();
     try std.testing.expectEqual(@as(usize, 0), after_switch.items().len);
@@ -1949,8 +1945,9 @@ test "short monitor: 80x12 syncs action visibility and until-end goes back to th
     defer app.deinit();
 
     try app.input_runtime.saveDraft(alloc, "original user draft");
-    const id = try app.main_agent.monitors.addScheduledCommand(alloc, "", "ci", "echo ok", "5m", 300_000, 900_000, "DONE", testScheduleConfig());
+    const id = try app.main_agent.monitors.start(alloc, .{ .label = "ci", .command = "echo ok", .every = "5m", .until = "DONE" }, .{ .scheduled_command = testScheduleConfig() }, 600_000);
     defer alloc.free(id);
+    app.main_agent.monitors.cancelScheduledInFlight(id);
 
     const Rt = Runtime(App);
     try Rt.openMenu(&app);
@@ -1975,7 +1972,7 @@ test "short monitor: 80x12 syncs action visibility and until-end goes back to th
     Rt.refreshMenuIfOpen(&app);
     try std.testing.expect(app.monitor_menu.detail_action_visible);
 
-    const res = try app.main_agent.monitors.completeScheduledRun(alloc, id, "DONE\n", 0, false, 100_000, true);
+    const res = try app.main_agent.monitors.completeScheduledRead(alloc, id, .{ .bytes = "DONE\n" }, 0, false, 100_000, true);
     defer res.deinit(alloc);
     try std.testing.expect(res == .post_final);
 
@@ -1986,71 +1983,4 @@ test "short monitor: 80x12 syncs action visibility and until-end goes back to th
     try std.testing.expect(!(try Rt.submitMenu(&app)));
     try std.testing.expectEqual(@as(usize, 0), app.main_agent.monitors.pending_actions.items.len);
     try std.testing.expectEqualStrings("original user draft", app.input_runtime.saved_draft.?);
-}
-
-test "log eviction: logOutput evicts a stopped monitor's log instead of active, paused, or stopping monitors" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(home);
-    const io = io_mod.getIo();
-
-    const Agent = struct { monitors: monitor.Registry };
-    const App = struct { alloc: std.mem.Allocator, main_agent: Agent, test_home: ?[]const u8 = null, test_session_id: ?[]const u8 = null };
-    var app: App = .{ .alloc = alloc, .main_agent = .{ .monitors = .{ .alloc = alloc } }, .test_home = home, .test_session_id = "sess-evict" };
-    defer app.main_agent.monitors.deinit();
-    const Rt = Runtime(App);
-
-    var ids: [output_log.max_session_logs][]u8 = undefined;
-    var started: usize = 0;
-    defer for (ids[0..started]) |id| alloc.free(id);
-    for (0..output_log.max_session_logs) |idx| {
-        ids[idx] = try app.main_agent.monitors.add(alloc, if (idx == 2) "" else "shell-1", "w", "tail -f x", null);
-        started += 1;
-        Rt.logOutput(&app, &app.main_agent, ids[idx], "sample\n");
-    }
-    for ([_][]const u8{ ids[0], ids[1] }) |id| {
-        const p = try output_log.filePath(alloc, home, "sess-evict", id);
-        defer alloc.free(p);
-        const rolled = try alloc.print("{s}.1", .{p});
-        defer alloc.free(rolled);
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = rolled, .data = "old\n" });
-    }
-
-    const p3 = try app.main_agent.monitors.pause(alloc, ids[2]);
-    defer p3.deinit(alloc);
-    const p4 = try app.main_agent.monitors.pause(alloc, ids[3]);
-    defer p4.deinit(alloc);
-    try std.testing.expect(p3 == .paused and p4 == .stopping);
-    try std.testing.expect(app.main_agent.monitors.remove(ids[1]));
-
-    const id17 = try app.main_agent.monitors.add(alloc, "shell-17", "w", "tail -f x", null);
-    defer alloc.free(id17);
-    Rt.logOutput(&app, &app.main_agent, id17, "sample-17\n");
-
-    const p2 = try output_log.filePath(alloc, home, "sess-evict", ids[1]);
-    defer alloc.free(p2);
-    const p2_rolled = try alloc.print("{s}.1", .{p2});
-    defer alloc.free(p2_rolled);
-    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, p2, .{}));
-    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, p2_rolled, .{}));
-
-    // Late write for ended mon-2 when all 16 others are protected must evict mon-2 itself and keep every protected log.
-    Rt.logOutput(&app, &app.main_agent, ids[1], "late-2\n");
-    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, p2, .{}));
-    for ([_][]const u8{ ids[0], ids[2], ids[3], id17 }) |id| {
-        const p = try output_log.filePath(alloc, home, "sess-evict", id);
-        defer alloc.free(p);
-        _ = try std.Io.Dir.cwd().statFile(io, p, .{});
-    }
-    const rows = try app.main_agent.monitors.snapshotMenuRows(alloc, home, "sess-evict");
-    defer {
-        for (rows) |row| row.deinit(alloc);
-        alloc.free(rows);
-    }
-    for (rows) |row| {
-        try std.testing.expect(!std.mem.eql(u8, row.id, ids[1]));
-        try std.testing.expect(row.has_log_file and row.log_path != null);
-    }
 }

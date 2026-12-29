@@ -2896,8 +2896,6 @@ pub fn Runtime(comptime App: type) type {
                 "cli"
             else if (intercom.isUsableTitle(sender_title))
                 sender_title
-            else if (intercom.isUsableTitle(msg.from_name))
-                msg.from_name
             else
                 intercom.formatHandle(msg.from_id, false, &from_name_buf) orelse msg.from_id;
             const framed = agent_frame.peerMessage(a, .{
@@ -3041,7 +3039,7 @@ pub fn Runtime(comptime App: type) type {
             const mode: types.PermissionMode = agent.permission_mode orelse .ask;
             buf[count.*] = .{
                 .id = id,
-                .title = SessionRuntime.cachedSessionTitle(agent) orelse "",
+                .title = SessionRuntime.shareableSessionTitle(agent) orelse "",
                 .mode = mode.label(),
                 .state = if (AgentsRuntime.instanceBusy(app, child)) .working else .idle,
                 .agent = agent,
@@ -3174,10 +3172,11 @@ fn buildPeerSnapshot(alloc: Allocator, found: []const intercom.Contact, self_id:
             }
         }
         const formatted = intercom.formatHandle(entry.id, collides, &handle_buf) orelse continue;
-        const mention = if (intercom.isUsableTitle(entry.title))
-            agent_mentions.formatMentionToken(entry.title, &tok_buf) orelse formatted
-        else
-            formatted;
+        const mention = if (intercom.isUsableTitle(entry.title)) blk: {
+            const candidate = agent_mentions.formatMentionToken(entry.title, &tok_buf) orelse break :blk formatted;
+            if (intercom.titlesMatchNormalized(candidate, entry.title)) break :blk candidate;
+            break :blk formatted;
+        } else formatted;
         // check_alloc_literals: all duplicated slices live in `snap.arena`, freed on `errdefer` or `PeerSnapshot.deinit`.
         list.appendAssumeCapacity(.{
             .id = try arena.dupe(u8, entry.id),
@@ -3270,7 +3269,7 @@ fn formatPeerLabel(from_id: []const u8, title: []const u8, is_cli: bool, buf: *[
         var excerpt_buf: [32]u8 = undefined;
         if (intercom.formatTitleExcerpt(title, excerpt_buf.len, &excerpt_buf)) |excerpt| {
             if (!std.ascii.eqlIgnoreCase(excerpt, handle)) {
-                return std.mem.print(buf, "{s} (@{s})", .{ excerpt, handle }) catch "peer";
+                return std.mem.print(buf, "@{s} ({s})", .{ handle, excerpt }) catch "peer";
             }
         }
     }
@@ -6449,8 +6448,8 @@ test "hold queue coalesces attention, enforces 6 deferrals, preempts safely, and
     try expectAckContains(alloc, io, scope, "recv-hold", m1, "\"reason\":\"denied\"");
     try std.testing.expectEqual(@as(usize, 1), app.notice_count);
     try std.testing.expectEqual(@as(?types.NoticeTone, .cancelled), app.last_notice_tone);
-    try std.testing.expect(std.mem.startsWith(u8, app.last_notice_body.items, "Message denied from peer-full (@"));
-    try std.testing.expect(std.mem.endsWith(u8, app.last_notice_body.items, ")"));
+    try std.testing.expect(std.mem.startsWith(u8, app.last_notice_body.items, "Message denied from @"));
+    try std.testing.expect(std.mem.endsWith(u8, app.last_notice_body.items, " (peer-full)"));
     try std.testing.expectEqual(@as(usize, 1), app.attention_count);
 
     // Present m2 and Allow once -> delivers m2, arms notify_when_idle, leaves m3 held without grant.

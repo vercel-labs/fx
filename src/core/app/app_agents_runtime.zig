@@ -312,12 +312,12 @@ pub const AgentsMenu = struct {
         self.* = .{};
     }
 
-    pub fn clearSelectedMonitor(self: *AgentsMenu, alloc: Allocator) void {
+    fn clearSelectedMonitor(self: *AgentsMenu, alloc: Allocator) void {
         if (self.selected_monitor_id) |id| alloc.free(id);
         self.selected_monitor_id = null;
     }
 
-    pub fn setSelectedMonitor(self: *AgentsMenu, alloc: Allocator, id: []const u8) Allocator.Error!void {
+    fn setSelectedMonitor(self: *AgentsMenu, alloc: Allocator, id: []const u8) Allocator.Error!void {
         if (self.selected_monitor_id) |current| {
             if (std.mem.eql(u8, current, id)) return;
         }
@@ -326,13 +326,13 @@ pub const AgentsMenu = struct {
         self.selected_monitor_id = copy;
     }
 
-    pub fn replaceMonitorRows(self: *AgentsMenu, alloc: Allocator, next: []monitor.menu.Row) void {
+    fn replaceMonitorRows(self: *AgentsMenu, alloc: Allocator, next: []monitor.menu.Row) void {
         for (self.monitor_rows) |row| row.deinit(alloc);
         if (self.monitor_rows.len > 0) alloc.free(self.monitor_rows);
         self.monitor_rows = next;
     }
 
-    pub fn clearMonitorDetailReturn(self: *AgentsMenu, alloc: Allocator) void {
+    fn clearMonitorDetailReturn(self: *AgentsMenu, alloc: Allocator) void {
         if (self.monitor_detail_return) |ret| alloc.free(ret.monitor_id);
         self.monitor_detail_return = null;
     }
@@ -340,13 +340,13 @@ pub const AgentsMenu = struct {
     /// The originating top-level instance whose monitors this menu shows.
     /// Invalidated to `.none` when that instance closes, never rebound to a
     /// different instance.
-    pub const MonitorOwner = union(enum) {
+    const MonitorOwner = union(enum) {
         none,
         first,
         instance: *ChildAgent,
     };
 
-    pub const MonitorDetailReturn = struct {
+    const MonitorDetailReturn = struct {
         origin: Highlight,
         monitor_owner: MonitorOwner,
         monitor_id: []u8,
@@ -357,7 +357,7 @@ pub const AgentsMenu = struct {
     /// `dropHosted` puts the highlight and the origin back on the agent on
     /// screen before it frees the agent, so neither names a freed agent or
     /// one that took its address.
-    pub const Highlight = union(enum) {
+    const Highlight = union(enum) {
         on_screen,
         agent: ?*ChildAgent,
     };
@@ -396,7 +396,7 @@ const InstanceState = enum {
     failed,
     stopped,
 
-    pub fn label(self: InstanceState) []const u8 {
+    fn label(self: InstanceState) []const u8 {
         return switch (self) {
             .needs_approval => "needs approval",
             .has_question => "has a question",
@@ -510,10 +510,6 @@ fn moreUrgent(a: InstanceState, b: InstanceState) InstanceState {
 /// `request_waits` is whether the agent's status row shows a request that
 /// waits for the user. `last_end` is how a subagent's last turn ended, and
 /// `.done` for an instance, whose states it never changes.
-fn instanceState(agent: *agents.Agent, request_waits: bool, last_end: LastEnd, worker: WorkerRead) InstanceState {
-    return instanceStateWithMonitors(agent, request_waits, last_end, worker, true);
-}
-
 fn instanceStateWithMonitors(
     agent: *agents.Agent,
     request_waits: bool,
@@ -715,17 +711,17 @@ test "a failed or stopped row asks no more of the user than an idle one and sort
 
 test "an agent's state says how its last turn ended only when nothing else claims the row" {
     var agent: agents.Agent = .{};
-    try std.testing.expectEqual(InstanceState.idle, instanceState(&agent, false, .done, .live));
-    try std.testing.expectEqual(InstanceState.failed, instanceState(&agent, false, .failed, .live));
-    try std.testing.expectEqual(InstanceState.stopped, instanceState(&agent, false, .stopped, .live));
+    try std.testing.expectEqual(InstanceState.idle, instanceStateWithMonitors(&agent, false, .done, .live, true));
+    try std.testing.expectEqual(InstanceState.failed, instanceStateWithMonitors(&agent, false, .failed, .live, true));
+    try std.testing.expectEqual(InstanceState.stopped, instanceStateWithMonitors(&agent, false, .stopped, .live, true));
     // A request only the user can continue outranks it.
-    try std.testing.expectEqual(InstanceState.needs_you, instanceState(&agent, true, .failed, .live));
+    try std.testing.expectEqual(InstanceState.needs_you, instanceStateWithMonitors(&agent, true, .failed, .live, true));
     // So does a turn going: the next turn starts over.
     agent.worker.worker_processing = true;
-    try std.testing.expectEqual(InstanceState.working, instanceState(&agent, false, .failed, .live));
-    try std.testing.expectEqual(InstanceState.working, instanceState(&agent, false, .stopped, .live));
+    try std.testing.expectEqual(InstanceState.working, instanceStateWithMonitors(&agent, false, .failed, .live, true));
+    try std.testing.expectEqual(InstanceState.working, instanceStateWithMonitors(&agent, false, .stopped, .live, true));
     agent.worker.worker_processing = false;
-    try std.testing.expectEqual(InstanceState.failed, instanceState(&agent, false, .failed, .live));
+    try std.testing.expectEqual(InstanceState.failed, instanceStateWithMonitors(&agent, false, .failed, .live, true));
 }
 
 test "a subagent's footer name says how its last turn ended once no turn is going" {
@@ -784,9 +780,9 @@ pub const Handoffs = struct {
     /// every slot thread waiting for a hand-off is released.
     closed: bool = false,
     posts: std.ArrayList(*Post) = .empty,
-    /// Signaled under `mutex` when a slot thread queues a post or withdraws
-    /// one, for a test that waits for the list to change.
-    changed: std.Io.Condition = .init,
+    /// Test builds only: signaled under `mutex` when a slot thread queues a
+    /// post or withdraws one, for a test that waits for the list to change.
+    changed: if (builtin.is_test) std.Io.Condition else void = if (builtin.is_test) .init else {},
     /// Children's reports for the agents that own their hosts, in the order
     /// they were posted.
     reports: std.ArrayList(*ReportPost) = .empty,
@@ -802,7 +798,7 @@ pub const Handoffs = struct {
         return self.delivery_posted.swap(false, .seq_cst);
     }
 
-    pub fn deinit(self: *Handoffs) void {
+    fn deinit(self: *Handoffs) void {
         self.posts.deinit(handoff_alloc);
         self.reports.deinit(handoff_alloc);
         self.* = .{};
@@ -983,7 +979,7 @@ pub const Post = struct {
     /// Settles the post. Wakes the slot thread before the store: once it
     /// sees the new state it may return and free the post, so nothing
     /// touches the post afterwards.
-    pub fn settle(self: *Post, state: State) void {
+    fn settle(self: *Post, state: State) void {
         self.settled.set(io_mod.getIo());
         self.state.store(state, .release);
     }
@@ -1001,7 +997,7 @@ pub fn postAndWait(handoffs: *Handoffs, post: *Post, cancel: *std.atomic.Value(b
         // A cancel that is already set never queues the post, so the main loop cannot take it.
         if (handoffs.closed or cancel.load(.seq_cst)) return error.Cancelled;
         try handoffs.posts.append(handoff_alloc, post);
-        handoffs.changed.broadcast(io_mod.getIo());
+        if (builtin.is_test) handoffs.changed.broadcast(io_mod.getIo());
         // The mark before the wake, after appending
         // (`tests/tla/loop_wake/LoopWake.tla` EveryEventDrawn).
         handoffs.delivery_posted.store(true, .seq_cst);
@@ -1043,7 +1039,7 @@ fn withdraw(handoffs: *Handoffs, post: *Post) bool {
     defer handoffs.mutex.unlock(io_mod.getIo());
     for (handoffs.posts.items, 0..) |item, index| if (item == post) {
         _ = handoffs.posts.orderedRemove(index);
-        handoffs.changed.broadcast(io_mod.getIo());
+        if (builtin.is_test) handoffs.changed.broadcast(io_mod.getIo());
         return true;
     };
     return false;
@@ -1438,7 +1434,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// True when the hidden `child` has events for the loop to handle or
         /// assistant text left to pace out.
-        pub fn hasPendingWork(child: *ChildAgent) bool {
+        fn hasPendingWork(child: *ChildAgent) bool {
             return child.hasUnapplied(&child.screen.pacer, .live);
         }
 
@@ -2182,7 +2178,7 @@ pub fn Runtime(comptime App: type) type {
         fn cancelInContext(_: void, app: *App, agent: *AppAgent) anyerror!void {
             noteSubagentUserStop(app, agent);
             _ = agent.worker.cancelTurnOnScreen(agent.worker.activeTurnId(), .kept_in_log, input_interrupt_runtime.InterruptRuntime(App).cancelQuestion(app));
-            app_worker_runtime.Runtime(App).clearPacer(app, agent, "wait_card_cancel");
+            app_worker_runtime.Runtime(App).clearPacer(app, "wait_card_cancel");
         }
 
         /// Whether the alternate screen holds the terminal, as the file
@@ -2286,14 +2282,14 @@ pub fn Runtime(comptime App: type) type {
         /// Whether the agent list has an agent to switch to besides the one on
         /// screen. Brings in the subagents main's session started before a
         /// restart first.
-        pub fn hasAnotherAgent(app: *App) bool {
+        fn hasAnotherAgent(app: *App) bool {
             listRestoredSubagents(app);
             return openAgentCount(app) > 1;
         }
 
         /// Whether the originating top-level instance for the current screen
         /// has any running monitors to inspect in the combined picker.
-        pub fn hasActiveMonitors(app: *App) bool {
+        fn hasActiveMonitors(app: *App) bool {
             if (comptime !monitor.supported or !@hasField(AppAgent, "monitors")) return false;
             const owner = monitorOwnerAgent(app, monitorOwnerOf(app, app.agent_on_screen)) orelse return false;
             return owner.monitors.totalCount() > 0;
@@ -2636,7 +2632,7 @@ pub fn Runtime(comptime App: type) type {
         /// How the waiting note names agent `child`, null for the first
         /// instance: an instance by its place, "fx 3", while several are
         /// open, else "main"; a subagent by its own name. May use `buf`.
-        pub fn noteName(app: *App, child: ?*ChildAgent, buf: []u8) []const u8 {
+        fn noteName(app: *App, child: ?*ChildAgent, buf: []u8) []const u8 {
             if (child) |value| if (value.agent.role == .subagent) return value.displayName();
             if (openInstanceCount(app) <= 1) return "main";
             const number = instanceNumber(app, child) orelse return "fx";
@@ -2645,7 +2641,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Instance `child`'s place among the open instances, from 1, as
         /// the footer counts them; null `child` is the first instance.
-        pub fn instanceNumber(app: *App, child: ?*ChildAgent) ?usize {
+        fn instanceNumber(app: *App, child: ?*ChildAgent) ?usize {
             var number: usize = 0;
             if (firstOpen(app)) {
                 number += 1;
@@ -2737,7 +2733,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// The key that opens the agent list from the composer as it is now:
         /// ↓ while it is idle, else Ctrl+X.
-        pub fn switchKey(app: *App) []const u8 {
+        fn switchKey(app: *App) []const u8 {
             return if (composerIdle(app)) "↓" else "ctrl+x";
         }
 
@@ -4236,7 +4232,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// The instance whose tree subagent `child` is in: the one that
         /// started it, or started the subagent that did.
-        pub fn rootInstance(app: *App, child: *const ChildAgent) *AppAgent {
+        fn rootInstance(app: *App, child: *const ChildAgent) *AppAgent {
             var current = child;
             while (true) {
                 const owner = ownerOf(app, hostOf(app, current)) orelse return &app.main_agent;
@@ -4586,7 +4582,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Where `main_agent`'s own draft is now (`mainDraft`).
-        pub const MainDraft = union(enum) {
+        const MainDraft = union(enum) {
             /// The composer, or a draft an input menu set aside in it.
             composer,
             /// The draft the agent list set aside when it opened on main.
@@ -6560,7 +6556,7 @@ fn cancelBesideQuestion(starter: *testing_threads.Starter) !void {
         defer waiter.join();
         opened = RunQuestionSide.questionOpens(&worker);
         // The work's stop names the run's turn (`managed_owner.stopHostedTurn`).
-        _ = worker.stopTurn(11, .kept_in_log);
+        worker.stopTurn(11, .kept_in_log);
         ended = opened and testing_event.setInTime(&returned);
         // A question that stayed open is released, so the test fails instead of hanging.
         if (!ended) worker.requestStop();
@@ -6595,7 +6591,7 @@ test "a stopped run's wait leaves alone the question of a turn the run does not 
         errdefer worker.requestStop();
         opened = RunQuestionSide.questionOpens(&worker);
         // The parent stops the run, whose turn 11 has not begun.
-        try std.testing.expectEqual(worker_runtime.TurnStop.before_start, worker.stopTurn(11, .kept_in_log));
+        worker.stopTurn(11, .kept_in_log);
         const waiter = try starter.spawn(RunQuestionSide.wait, .{ &completion, &outcome });
         defer waiter.join();
         // A wait that cancels the turn ends the question at once.
@@ -7188,32 +7184,32 @@ test "monitor activity: instanceState reports monitoring with lower priority tha
     try std.testing.expectEqual(InstanceState.monitoring, moreUrgent(.monitoring, .idle));
 
     // Reminder alone stays idle.
-    const rem_id = try agent.monitors.addReminder(alloc, "daily", "Check CI", "1d", 86_400_000, 999_000, null);
+    const rem_id = try agent.monitors.start(alloc, .{ .label = "daily", .prompt = "Check CI", .every = "1d" }, .{ .reminder = "" }, 999_000 - 86_400_000);
     defer alloc.free(rem_id);
-    try std.testing.expectEqual(InstanceState.idle, instanceState(&agent, false, .done, .live));
+    try std.testing.expectEqual(InstanceState.idle, instanceStateWithMonitors(&agent, false, .done, .live, true));
 
     // Active stream watch reports monitoring and outranks unseen finished.
-    const mon_id = try agent.monitors.add(alloc, "shell-1", "poll", "sleep 60", null);
+    const mon_id = try agent.monitors.start(alloc, .{ .label = "poll", .command = "sleep 60", .until = null }, .{ .stream = "shell-1" }, 0);
     defer alloc.free(mon_id);
     agent.finished_unseen = true;
-    try std.testing.expectEqual(InstanceState.monitoring, instanceState(&agent, false, .done, .live));
+    try std.testing.expectEqual(InstanceState.monitoring, instanceStateWithMonitors(&agent, false, .done, .live, true));
     // Snapshot reads (crash reports) do not take the monitor lock.
     const snap: worker_runtime.StateSnapshot = .{};
-    try std.testing.expectEqual(InstanceState.finished, instanceState(&agent, false, .done, .{ .snapshot = &snap }));
+    try std.testing.expectEqual(InstanceState.finished, instanceStateWithMonitors(&agent, false, .done, .{ .snapshot = &snap }, true));
 
     // Foreground turn, user recovery wait, and approval all outrank monitoring.
     agent.worker.worker_processing = true;
-    try std.testing.expectEqual(InstanceState.working, instanceState(&agent, false, .done, .live));
+    try std.testing.expectEqual(InstanceState.working, instanceStateWithMonitors(&agent, false, .done, .live, true));
     agent.worker.worker_processing = false;
 
-    try std.testing.expectEqual(InstanceState.needs_you, instanceState(&agent, true, .done, .live));
+    try std.testing.expectEqual(InstanceState.needs_you, instanceStateWithMonitors(&agent, true, .done, .live, true));
     try std.testing.expect(try agent.approval_prompt.syncRequest(alloc, .{ .label = "shell.run echo hi" }));
-    try std.testing.expectEqual(InstanceState.needs_approval, instanceState(&agent, false, .done, .live));
+    try std.testing.expectEqual(InstanceState.needs_approval, instanceStateWithMonitors(&agent, false, .done, .live, true));
     agent.approval_prompt.clear(alloc);
 
     try std.testing.expect(agent.monitors.remove(mon_id));
     agent.finished_unseen = false;
-    try std.testing.expectEqual(InstanceState.idle, instanceState(&agent, false, .done, .live));
+    try std.testing.expectEqual(InstanceState.idle, instanceStateWithMonitors(&agent, false, .done, .live, true));
 }
 
 test "agentWaitsForSignIn sees a hidden worker's sign-in wait before its status event drains" {
@@ -7408,7 +7404,7 @@ test "full transcript screen isolation: attach clears while visitScreen preserve
         .alloc = alloc,
         .shell = .{
             .stdout_file = sink,
-            .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 },
+            .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22 },
         },
     };
     defer app.main_screen.deinit(alloc);

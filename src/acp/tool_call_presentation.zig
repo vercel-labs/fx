@@ -41,7 +41,6 @@ pub fn mapToolKind(name: []const u8) acp_types.ToolCallKind {
     if (std.mem.eql(u8, tool_name, "shell")) return .execute;
     if (std.mem.eql(u8, tool_name, "terminal")) return .execute;
     if (std.mem.eql(u8, tool_name, "run_command")) return .execute;
-    if (std.mem.eql(u8, tool_name, "install_skill")) return .other;
     if (comptime tool_dispatch.session_message_supported) {
         if (std.mem.eql(u8, tool_name, "session_message")) return .other;
     }

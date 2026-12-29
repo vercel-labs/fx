@@ -26,14 +26,6 @@ const PreparedSkillsMenu = struct {
     pub fn rowCount(self: PreparedSkillsMenu) u16 {
         return self.layout.row_count;
     }
-
-    pub fn skillAtVisibleOffset(
-        self: PreparedSkillsMenu,
-        visible_offset: usize,
-    ) ?*const skill_runtime.Skill {
-        if (visible_offset >= self.layout.visible_items) return null;
-        return self.projection.itemAt(self.layout.window_start + visible_offset);
-    }
 };
 
 /// Lays out the skills menu without allocating; rows are drawn later by
@@ -239,7 +231,8 @@ test "prepared skills menu borrows one indexed query without allocating" {
     var prepared = try prepareInlineSkillsMenu(failing.allocator(), projection, 4);
     defer prepared.deinit(failing.allocator());
     try std.testing.expectEqual(@as(u16, 4), prepared.rowCount());
-    try std.testing.expectEqualStrings("selected", prepared.skillAtVisibleOffset(0).?.name);
+    try std.testing.expect(prepared.layout.visible_items > 0);
+    try std.testing.expectEqualStrings("selected", prepared.projection.itemAt(prepared.layout.window_start).?.name);
 }
 
 test "skills menu empty states name the reason and the next step" {

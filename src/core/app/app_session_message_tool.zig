@@ -316,8 +316,9 @@ fn callList(
         }
         var handle_buf: [intercom.max_handle_bytes]u8 = undefined;
         const label = intercom.formatHandle(entry.id, collides, &handle_buf) orelse continue;
-        const title: ?[]const u8 = if (intercom.isUsableTitle(entry.title))
-            try scratch.dupe(u8, std.mem.trim(u8, entry.title, " \t\r\n"))
+        var title_buf: [64]u8 = undefined;
+        const title: ?[]const u8 = if (intercom.formatTitleExcerpt(entry.title, title_buf.len, &title_buf)) |excerpt|
+            try scratch.dupe(u8, excerpt)
         else
             null;
         summaries[written] = .{
@@ -563,14 +564,15 @@ fn resolveSendTarget(
     if (std.mem.startsWith(u8, raw_target, "@")) {
         return resolveByNameOrHandle(scanned, self_id, raw_target, matches_buf);
     }
-    // Never allow bare `self_id` to fall through to another peer whose
-    // title or handle happens to share the caller's session id.
-    if (std.mem.eql(u8, raw_target, self_id)) return .not_found;
-    // Evaluate both title/handle and `.id` for bare inputs rather than falling
-    // back `.id -> .handle`, failing closed on distinct matches or
-    // incomplete scans so a chosen session id cannot shadow a title or handle.
+    const norm = intercom.normalizeTargetQuery(raw_target);
+    if (norm.len == 0) return .not_found;
+    // Never allow bare (even quoted/padded) `self_id` to fall through to another
+    // peer whose title or handle happens to share the caller's session id.
+    if (std.mem.eql(u8, norm, self_id)) return .not_found;
+    // Evaluate both title/handle and `.id` against the same normalized query so
+    // a session id cannot shadow a title or handle (or vice versa).
     const by_name = resolveByNameOrHandle(scanned, self_id, raw_target, matches_buf);
-    const by_id = intercom.resolveTarget(scanned.found, scanned.truncated, scanned.unreadable.len, self_id, .{ .id = raw_target }, &.{});
+    const by_id = intercom.resolveTarget(scanned.found, scanned.truncated, scanned.unreadable.len, self_id, .{ .id = norm }, &.{});
     var combined = by_name;
     switch (by_id) {
         .not_found => {},
@@ -634,7 +636,8 @@ pub fn inspectTarget(
 ) tool_dispatch.SessionMessageTargetInfo {
     if (isCloseLatched()) return .{};
     if (!intercom.validId(handle.self_id) or std.mem.eql(u8, handle.self_id, "cli")) return .{};
-    if (target.len == 0 or std.mem.eql(u8, target, "cli") or std.mem.eql(u8, target, handle.self_id)) return .{};
+    const norm_target = intercom.normalizeTargetQuery(target);
+    if (norm_target.len == 0 or std.mem.eql(u8, norm_target, "cli") or std.mem.eql(u8, norm_target, handle.self_id)) return .{};
 
     var info: intercom.ToolInfo = .{};
     if (!handle.info(io, &info)) return .{};
@@ -1817,8 +1820,15 @@ test "inspectTarget classifies same_workspace_same_class, cross_workspace, cross
     var long_peer = try h.addPeer(&long_id, "/Users/example/repo", "auto", .idle, null);
     defer long_peer.withdraw(io, h.scope);
     const r_long = inspectTarget(io, alloc, host, &long_id, "auto");
-    try std.testing.expectEqual(tool_dispatch.SessionMessageTargetScope.unknown, r_long.scope);
-    try std.testing.expectEqualStrings("", r_long.id());
+    try std.testing.expectEqual(tool_dispatch.SessionMessageTargetScope.same_workspace_same_class, r_long.scope);
+    try std.testing.expectEqualStrings(&long_id, r_long.id());
+
+    const max_id: [128]u8 = @splat('b');
+    var max_peer = try h.addPeer(&max_id, "/Users/example/repo", "auto", .idle, null);
+    defer max_peer.withdraw(io, h.scope);
+    const r_max = inspectTarget(io, alloc, host, &max_id, "auto");
+    try std.testing.expectEqual(tool_dispatch.SessionMessageTargetScope.same_workspace_same_class, r_max.scope);
+    try std.testing.expectEqualStrings(&max_id, r_max.id());
 
     for ([_][]const u8{ "", "cli", "self-1", "missing-peer" }) |bad_target| {
         const r_unk = inspectTarget(io, alloc, host, bad_target, "auto");

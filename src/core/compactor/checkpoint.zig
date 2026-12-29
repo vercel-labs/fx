@@ -223,7 +223,7 @@ pub fn toolboxMenu(arena: Allocator, summary: []const u8) Allocator.Error!?Toolb
 /// A compaction block a provider wrote over the turns a checkpoint replaces
 /// (`tests/tla/compaction/ProviderCompaction.tla` KeepCompaction and
 /// WholeCompaction).
-pub const ProviderBlock = struct {
+const ProviderBlock = struct {
     /// The provider authority that holds it, as `model_provider.ProviderId`
     /// names it.
     provider: []const u8,

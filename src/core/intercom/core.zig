@@ -212,11 +212,7 @@ fn resolveByTitle(
     raw: []const u8,
     out: []*const contact.Contact,
 ) ResolveResult {
-    var trimmed = if (std.mem.startsWith(u8, raw, "@")) raw[1..] else raw;
-    if (trimmed.len >= 2 and trimmed[0] == '"' and trimmed[trimmed.len - 1] == '"') {
-        trimmed = trimmed[1 .. trimmed.len - 1];
-    }
-    trimmed = std.mem.trim(u8, trimmed, " \t\r\n");
+    const trimmed = normalizeTargetQuery(raw);
     if (trimmed.len == 0) return .not_found;
     if (truncated or unreadable_len > 0) return .incomplete;
     var count: usize = 0;
@@ -224,8 +220,7 @@ fn resolveByTitle(
     for (found) |*entry| {
         if (self_id) |own| if (std.mem.eql(u8, own, entry.id)) continue;
         if (!isUsableTitle(entry.title)) continue;
-        const entry_title = std.mem.trim(u8, entry.title, " \t\r\n");
-        if (!std.ascii.eqlIgnoreCase(entry_title, trimmed)) continue;
+        if (!titlesMatchNormalized(entry.title, trimmed)) continue;
         if (count < out.len) out[count] = entry;
         if (first == null) first = entry;
         count += 1;
@@ -250,15 +245,43 @@ fn validUtf8Width(bytes: []const u8) ?u3 {
     return width;
 }
 
-/// Formats a sanitized, single-line excerpt of `title` into `buf` (capped at
-/// `@min(max_bytes, buf.len)`). Collapses ASCII whitespace runs to `' '`, drops
-/// control bytes (`< 0x20` or `0x7f`), `"`, `\`, `<`, `>`, and invalid UTF-8
-/// bytes, and trims surrounding spaces. Truncates on a UTF-8 codepoint boundary
-/// with `"…"` (trimming any trailing space before it) when the cap is at least
-/// 4 bytes, or without `"…"` otherwise. Returns `null` when `title` is unusable
-/// or empty after sanitization.
-/// Evaluates both `resolveByTitle` and `resolveTarget(.handle)` so a mutable
-/// session title can never shadow another session's deterministic handle.
+/// Strips a leading `@`, one matching pair of `"..."` quotes, and surrounding
+/// ASCII whitespace so title, handle, and id lookups share one normalized query.
+pub fn normalizeTargetQuery(raw: []const u8) []const u8 {
+    var q = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.mem.startsWith(u8, q, "@")) q = q[1..];
+    if (q.len >= 2 and q[0] == '"' and q[q.len - 1] == '"') {
+        q = q[1 .. q.len - 1];
+    }
+    return std.mem.trim(u8, q, " \t\r\n");
+}
+
+/// Case-insensitive comparison after `normalizeTargetQuery` and collapsing
+/// interior ASCII whitespace runs to a single `' '`, matching `formatMentionToken`.
+pub fn titlesMatchNormalized(a_raw: []const u8, b_raw: []const u8) bool {
+    const a = normalizeTargetQuery(a_raw);
+    const b = normalizeTargetQuery(b_raw);
+    var i: usize = 0;
+    var j: usize = 0;
+    while (i < a.len and j < b.len) {
+        const a_ws = std.ascii.isWhitespace(a[i]);
+        const b_ws = std.ascii.isWhitespace(b[j]);
+        if (a_ws or b_ws) {
+            if (!a_ws or !b_ws) return false;
+            while (i < a.len and std.ascii.isWhitespace(a[i])) i += 1;
+            while (j < b.len and std.ascii.isWhitespace(b[j])) j += 1;
+            continue;
+        }
+        if (std.ascii.toLower(a[i]) != std.ascii.toLower(b[j])) return false;
+        i += 1;
+        j += 1;
+    }
+    return i == a.len and j == b.len;
+}
+
+/// Evaluates both `resolveByTitle` and `resolveTarget(.handle)` using one
+/// normalized query so a mutable session title can never shadow another
+/// session's deterministic handle (including quoted or whitespace-padded inputs).
 /// Returns `.match` only when a single unique session matches across both
 /// lookups; distinct matches fail closed with `.ambiguous`.
 pub fn resolveByTitleOrHandle(
@@ -269,10 +292,11 @@ pub fn resolveByTitleOrHandle(
     raw: []const u8,
     out: []*const contact.Contact,
 ) ResolveResult {
+    const query = normalizeTargetQuery(raw);
     var title_buf: [16]*const contact.Contact = undefined;
     var handle_buf: [16]*const contact.Contact = undefined;
-    const by_title = resolveByTitle(found, truncated, unreadable_len, self_id, raw, &title_buf);
-    const by_handle = resolveTarget(found, truncated, unreadable_len, self_id, .{ .handle = raw }, &handle_buf);
+    const by_title = resolveByTitle(found, truncated, unreadable_len, self_id, query, &title_buf);
+    const by_handle = resolveTarget(found, truncated, unreadable_len, self_id, .{ .handle = query }, &handle_buf);
     if (by_title == .incomplete or by_handle == .incomplete) return .incomplete;
     if (by_title == .not_found and by_handle == .not_found) return .not_found;
     if (by_title == .not_found) {
@@ -338,6 +362,13 @@ pub fn resolveByTitleOrHandle(
     return .{ .ambiguous = @max(total_distinct, 2) };
 }
 
+/// Formats a sanitized, single-line excerpt of `title` into `buf` (capped at
+/// `@min(max_bytes, buf.len)`). Collapses ASCII whitespace runs to `' '`, drops
+/// control bytes (`< 0x20` or `0x7f`), `"`, `\`, `<`, `>`, and invalid UTF-8
+/// bytes, and trims surrounding spaces. Truncates on a UTF-8 codepoint boundary
+/// with `"…"` (trimming any trailing space before it) when the cap is at least
+/// 4 bytes, or without `"…"` otherwise. Returns `null` when `title` is unusable
+/// or empty after sanitization.
 pub fn formatTitleExcerpt(title: []const u8, max_bytes: usize, buf: []u8) ?[]const u8 {
     if (!isUsableTitle(title)) return null;
     const ellipsis = "…";
@@ -384,7 +415,7 @@ pub fn formatTitleExcerpt(title: []const u8, max_bytes: usize, buf: []u8) ?[]con
         len += width;
         if (len <= prefix_cap) prefix_len = len;
     }
-    if (!seen_any) return null;
+    if (!seen_any or len == 0) return null;
     if (!overflow or !has_ellipsis_room) return buf[0..len];
     var kept = prefix_len;
     while (kept > 0 and buf[kept - 1] == ' ') kept -= 1;
@@ -2237,6 +2268,13 @@ test "resolveByTitleOrHandle fails closed when a title shadows another session h
     };
     var out: [4]*const contact.Contact = undefined;
     try std.testing.expectEqual(ResolveResult{ .ambiguous = 2 }, resolveByTitleOrHandle(&contacts, false, 0, null, "@round-yak", &out));
+    try std.testing.expectEqual(ResolveResult{ .ambiguous = 2 }, resolveByTitleOrHandle(&contacts, false, 0, null, "@\"round-yak\"", &out));
+    try std.testing.expectEqual(ResolveResult{ .ambiguous = 2 }, resolveByTitleOrHandle(&contacts, false, 0, null, "\"round-yak\"", &out));
+    try std.testing.expectEqual(ResolveResult{ .ambiguous = 2 }, resolveByTitleOrHandle(&contacts, false, 0, null, "@round-yak ", &out));
+    const spaced = [_]contact.Contact{
+        .{ .id = "sess-space-1", .title = "Release  Notes", .folder = "/", .mode = "auto", .state = .idle, .activity_ms = 1, .pid = 1, .started_ms = 1, .host = "h" },
+    };
+    try std.testing.expectEqualStrings("sess-space-1", resolveByTitleOrHandle(&spaced, false, 0, null, "@\"Release Notes\"", &out).match.id);
     try std.testing.expectEqualStrings("sess-example-1", resolveByTitleOrHandle(&contacts, false, 0, null, "@real-owner", &out).match.id);
     // Same session matching by both title and handle stays a single match.
     const same = [_]contact.Contact{

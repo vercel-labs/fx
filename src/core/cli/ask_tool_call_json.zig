@@ -34,8 +34,12 @@ pub fn maskArguments(alloc: Allocator, tool_name: []const u8, arguments_json: []
 /// it keeps malformed ones out of its output and traces. The caller owns the
 /// returned text.
 pub fn boundArguments(alloc: Allocator, masked_json: []const u8) Allocator.Error!?[]u8 {
-    if (json_depth.exceeds(masked_json)) return null;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, masked_json, .{}) catch |err| switch (err) {
+    return formatJsonObject(alloc, masked_json, writeBoundObject);
+}
+
+fn formatJsonObject(alloc: Allocator, raw_json: []const u8, comptime write_object: anytype) Allocator.Error!?[]u8 {
+    if (json_depth.exceeds(raw_json)) return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -43,10 +47,14 @@ pub fn boundArguments(alloc: Allocator, masked_json: []const u8) Allocator.Error
     if (parsed.value != .object) return null;
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    writeBoundValue(alloc, &out.writer, parsed.value) catch |err| switch (err) {
+    write_object(alloc, &out.writer, parsed.value.object) catch |err| switch (err) {
         error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
     };
     return try out.toOwnedSlice();
+}
+
+fn writeBoundObject(alloc: Allocator, writer: *std.Io.Writer, object: std.json.ObjectMap) !void {
+    return writeBoundValue(alloc, writer, .{ .object = object });
 }
 
 fn writeBoundValue(alloc: Allocator, writer: *std.Io.Writer, value: std.json.Value) !void {
@@ -113,19 +121,7 @@ const field_mask = "[redacted]";
 /// still shows. Null when it is not a JSON object. The caller owns the
 /// returned text.
 pub fn showCommandResult(alloc: Allocator, command_result_json: []const u8) Allocator.Error!?[]u8 {
-    if (json_depth.exceeds(command_result_json)) return null;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, command_result_json, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
-    defer parsed.deinit();
-    if (parsed.value != .object) return null;
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
-    writeCommandResult(alloc, &out.writer, parsed.value.object) catch |err| switch (err) {
-        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
-    };
-    return try out.toOwnedSlice();
+    return formatJsonObject(alloc, command_result_json, writeCommandResult);
 }
 
 fn writeCommandResult(alloc: Allocator, writer: *std.Io.Writer, object: std.json.ObjectMap) !void {

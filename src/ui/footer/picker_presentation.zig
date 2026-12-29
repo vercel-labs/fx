@@ -958,10 +958,6 @@ pub fn pickerWindow(count: usize, selected: usize, max_rows: u16) PickerWindow {
     return list_window.centered(count, selected, max_rows);
 }
 
-fn edgeScrollPickerWindow(count: usize, selected: usize, max_rows: u16) PickerWindow {
-    return list_window.edgeFromSelection(count, selected, max_rows);
-}
-
 pub fn edgeScrollPickerWindowFromStart(count: usize, start: usize, max_rows: u16) PickerWindow {
     return list_window.edgeFromStart(count, start, max_rows);
 }
@@ -976,36 +972,11 @@ pub const SlashMenuLayout = struct {
     list_rows: u16,
     /// Rows that show items.
     selectable_rows: u16,
-    show_header: bool,
     selected: usize,
     command_count: usize,
     result_count: usize,
     window: PickerWindow,
 };
-
-fn slashMenuLayout(
-    registry: command_specs.SlashRegistry,
-    prefix: []const u8,
-    skills: []const skill_runtime.Skill,
-    selection_index: usize,
-    current_window_start: usize,
-    terminal_rows: u16,
-    input_extra: u16,
-    banner_rows: u16,
-) ?SlashMenuLayout {
-    if (command_specs.argCompletionAnchor(prefix) != 0) return null;
-    const command_count = command_specs.slashCompletionCount(registry, prefix);
-    const result_count = mixedSlashCompletionCount(registry, prefix, skills);
-    return slashMenuLayoutForCounts(
-        command_count,
-        result_count,
-        selection_index,
-        current_window_start,
-        terminal_rows,
-        input_extra,
-        banner_rows,
-    );
-}
 
 pub fn preparedSlashMenuLayout(
     prepared: *const PreparedSlashMenu,
@@ -1058,7 +1029,6 @@ fn slashMenuLayoutForCounts(
         .row_count = frame.row_count,
         .list_rows = frame.list_rows,
         .selectable_rows = frame.visible_items,
-        .show_header = frame.show_header,
         .selected = selected,
         .command_count = command_count,
         .result_count = result_count,
@@ -1225,18 +1195,6 @@ pub fn composeFilePickerOptionRow(
     );
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
-}
-
-fn composePickerStatusRow(
-    alloc: Allocator,
-    kind: input_presentation.PickerKind,
-    model_stage: picker_state.ModelPickerStage,
-    loading: bool,
-    failed: bool,
-    start_col: u16,
-    width: u16,
-) !std.ArrayList(u8) {
-    return composePickerStatusRowWithProvider(alloc, kind, model_stage, .provider, loading, failed, start_col, width);
 }
 
 pub fn composePickerStatusRowWithProvider(
@@ -1417,20 +1375,6 @@ fn appendStyledPathRange(
     if (cursor < source_end) try row.appendSlice(alloc, item.path[cursor..source_end]);
 }
 
-fn slashCompletionCommandColumnWidth(
-    registry: command_specs.SlashRegistry,
-    prefix: []const u8,
-    window: PickerWindow,
-) usize {
-    var width: usize = 0;
-    var match_idx = window.start;
-    while (match_idx < window.end) : (match_idx += 1) {
-        const label = command_specs.nthSlashCompletionLabel(registry, prefix, match_idx) orelse continue;
-        width = @max(width, display_width.visibleWidth(label));
-    }
-    return width + 2;
-}
-
 const MixedSlashCompletionEntry = union(enum) {
     command: usize,
     skill: skill_runtime.Skill,
@@ -1452,7 +1396,7 @@ pub const PreparedSlashMenu = struct {
         self.* = .{};
     }
 
-    pub fn commandCount(self: *const PreparedSlashMenu) usize {
+    fn commandCount(self: *const PreparedSlashMenu) usize {
         return self.command_count;
     }
 
@@ -1815,8 +1759,8 @@ test "footer composes slash completions as vertical described rows" {
     const alloc = std.testing.allocator;
     const prefix = "/mo";
     const selected: usize = 0;
-    const window = edgeScrollPickerWindow(command_specs.slashCompletionCount(picker_test_slash_registry, prefix), selected, 6);
-    const command_width = slashCompletionCommandColumnWidth(picker_test_slash_registry, prefix, window);
+    const window = edgeScrollPickerWindowFromStart(command_specs.slashCompletionCount(picker_test_slash_registry, prefix), selected, 6);
+    const command_width = mixedSlashCompletionCommandColumnWidth(picker_test_slash_registry, prefix, &.{}, window);
 
     var saw_model_row = false;
     var match_idx = window.start;
@@ -1832,15 +1776,16 @@ test "footer composes slash completions as vertical described rows" {
 }
 
 test "slash menu layout reserves a more row under its header" {
-    const first = slashMenuLayout(picker_test_slash_registry, "/", &.{}, 0, 0, 24, 0, 0).?;
-    try std.testing.expect(first.show_header);
+    var prepared = try prepareSlashMenu(std.testing.allocator, picker_test_slash_registry, "/", &.{});
+    defer prepared.deinit(std.testing.allocator);
+    const first = preparedSlashMenuLayout(&prepared, 0, 0, 24, 0, 0).?;
     try std.testing.expectEqual(@as(u16, 8), first.row_count);
     try std.testing.expectEqual(@as(u16, 6), first.list_rows);
     try std.testing.expectEqual(@as(u16, 5), first.selectable_rows);
     try std.testing.expectEqual(@as(usize, 0), first.window.start);
     try std.testing.expectEqual(@as(usize, 5), first.window.end);
 
-    const scrolled = slashMenuLayout(picker_test_slash_registry, "/", &.{}, 6, 0, 24, 0, 0).?;
+    const scrolled = preparedSlashMenuLayout(&prepared, 6, 0, 24, 0, 0).?;
     try std.testing.expectEqual(@as(usize, 2), scrolled.window.start);
     try std.testing.expectEqual(@as(usize, 7), scrolled.window.end);
 }
@@ -1864,28 +1809,33 @@ test "inline picker row budget preserves six roomy choices and shrinks with heig
 }
 
 test "slash menu layout prioritizes selection at short heights and excludes arguments" {
-    const compact = slashMenuLayout(picker_test_slash_registry, "/", &.{}, 5, 0, 16, 0, 0).?;
-    try std.testing.expect(compact.show_header);
+    var prepared = try prepareSlashMenu(std.testing.allocator, picker_test_slash_registry, "/", &.{});
+    defer prepared.deinit(std.testing.allocator);
+    const compact = preparedSlashMenuLayout(&prepared, 5, 0, 16, 0, 0).?;
     try std.testing.expectEqual(@as(u16, 6), compact.row_count);
     try std.testing.expectEqual(@as(u16, 3), compact.selectable_rows);
     try std.testing.expectEqual(@as(usize, 3), compact.window.start);
     try std.testing.expectEqual(@as(usize, 6), compact.window.end);
 
-    const short = slashMenuLayout(picker_test_slash_registry, "/", &.{}, 4, 0, 6, 0, 0).?;
-    try std.testing.expect(!short.show_header);
+    const short = preparedSlashMenuLayout(&prepared, 4, 0, 6, 0, 0).?;
     try std.testing.expectEqual(@as(u16, 1), short.row_count);
     try std.testing.expectEqual(@as(u16, 1), short.selectable_rows);
     try std.testing.expectEqual(@as(usize, 4), short.window.start);
     try std.testing.expectEqual(@as(usize, 5), short.window.end);
-    try std.testing.expect(slashMenuLayout(picker_test_slash_registry, "/permissions ", &.{}, 0, 0, 24, 0, 0) == null);
+    var args_prepared = try prepareSlashMenu(std.testing.allocator, picker_test_slash_registry, "/permissions ", &.{});
+    defer args_prepared.deinit(std.testing.allocator);
+    try std.testing.expect(preparedSlashMenuLayout(&args_prepared, 0, 0, 24, 0, 0) == null);
 }
 
 fn testSlashMenuRow(source: *const SlashMenuFrame, layout: SlashMenuLayout, index: u16, width: u16) !std.ArrayList(u8) {
-    return menu_frame.composeRow(std.testing.allocator, source.spec(layout), index, width, layout.row_count);
+    const spec = source.spec(layout);
+    return menu_frame.composePreparedRow(std.testing.allocator, spec, menu_frame.prepare(spec, width, layout.row_count), index);
 }
 
 test "slash menu shows a plain title and counts hidden commands below" {
-    const layout = slashMenuLayout(picker_test_slash_registry, "/", &.{}, 0, 0, 24, 0, 0).?;
+    var prepared = try prepareSlashMenu(std.testing.allocator, picker_test_slash_registry, "/", &.{});
+    defer prepared.deinit(std.testing.allocator);
+    const layout = preparedSlashMenuLayout(&prepared, 0, 0, 24, 0, 0).?;
     const source: SlashMenuFrame = .{ .registry = picker_test_slash_registry, .prefix = "/", .include_metadata = true };
 
     var title = try testSlashMenuRow(&source, layout, 0, 80);
@@ -1900,7 +1850,9 @@ test "slash menu shows a plain title and counts hidden commands below" {
 }
 
 test "slash menu rows align label, description, and category columns" {
-    const layout = slashMenuLayout(picker_test_slash_registry, "/m", &.{}, 0, 0, 24, 0, 0).?;
+    var prepared = try prepareSlashMenu(std.testing.allocator, picker_test_slash_registry, "/m", &.{});
+    defer prepared.deinit(std.testing.allocator);
+    const layout = preparedSlashMenuLayout(&prepared, 0, 0, 24, 0, 0).?;
     const source: SlashMenuFrame = .{ .registry = picker_test_slash_registry, .prefix = "/m", .include_metadata = true };
 
     var wide = try testSlashMenuRow(&source, layout, 2, 100);
@@ -1933,7 +1885,9 @@ test "slash menu rows align label, description, and category columns" {
 }
 
 test "slash menu hides metadata for commands and skills" {
-    const command_layout = slashMenuLayout(picker_test_slash_registry, "/m", &.{}, 0, 0, 24, 0, 0).?;
+    var command_prepared = try prepareSlashMenu(std.testing.allocator, picker_test_slash_registry, "/m", &.{});
+    defer command_prepared.deinit(std.testing.allocator);
+    const command_layout = preparedSlashMenuLayout(&command_prepared, 0, 0, 24, 0, 0).?;
     const commands: SlashMenuFrame = .{ .registry = picker_test_slash_registry, .prefix = "/m", .include_metadata = false };
     var command = try testSlashMenuRow(&commands, command_layout, 2, 60);
     defer command.deinit(std.testing.allocator);
@@ -1947,7 +1901,9 @@ test "slash menu hides metadata for commands and skills" {
         .path = "/tmp/.agents/skills/fx-test-strategy",
         .source = .global_agents,
     }};
-    const skill_layout = slashMenuLayout(picker_test_slash_registry, "/fx-test", &skills, 0, 0, 24, 0, 0).?;
+    var skill_prepared = try prepareSlashMenu(std.testing.allocator, picker_test_slash_registry, "/fx-test", &skills);
+    defer skill_prepared.deinit(std.testing.allocator);
+    const skill_layout = preparedSlashMenuLayout(&skill_prepared, 0, 0, 24, 0, 0).?;
     const skill_source: SlashMenuFrame = .{ .registry = picker_test_slash_registry, .prefix = "/fx-test", .skills = &skills, .include_metadata = false };
     var skill = try testSlashMenuRow(&skill_source, skill_layout, 2, 64);
     defer skill.deinit(std.testing.allocator);
@@ -1962,7 +1918,9 @@ test "slash menu keeps matching skill source labels" {
         .path = "/tmp/.agents/skills/fx-test-strategy",
         .source = .global_agents,
     }};
-    const layout = slashMenuLayout(picker_test_slash_registry, "/fx-test", &skills, 0, 0, 24, 0, 0).?;
+    var prepared = try prepareSlashMenu(std.testing.allocator, picker_test_slash_registry, "/fx-test", &skills);
+    defer prepared.deinit(std.testing.allocator);
+    const layout = preparedSlashMenuLayout(&prepared, 0, 0, 24, 0, 0).?;
     try std.testing.expectEqual(@as(usize, 0), layout.command_count);
     try std.testing.expectEqual(@as(usize, 1), layout.result_count);
 
@@ -2166,15 +2124,18 @@ test "mixed slash completion keeps skills out of argument completions" {
 }
 
 test "edge-scroll picker window lets selection reach bottom before scrolling" {
-    const first = edgeScrollPickerWindow(20, 0, 6);
+    var start = updateEdgeScrollPickerWindowStart(0, 20, 0, 6);
+    const first = edgeScrollPickerWindowFromStart(20, start, 6);
     try std.testing.expectEqual(@as(usize, 0), first.start);
     try std.testing.expectEqual(@as(usize, 6), first.end);
 
-    const bottom = edgeScrollPickerWindow(20, 5, 6);
+    start = updateEdgeScrollPickerWindowStart(start, 20, 5, 6);
+    const bottom = edgeScrollPickerWindowFromStart(20, start, 6);
     try std.testing.expectEqual(@as(usize, 0), bottom.start);
     try std.testing.expectEqual(@as(usize, 6), bottom.end);
 
-    const scrolled = edgeScrollPickerWindow(20, 6, 6);
+    start = updateEdgeScrollPickerWindowStart(start, 20, 6, 6);
+    const scrolled = edgeScrollPickerWindowFromStart(20, start, 6);
     try std.testing.expectEqual(@as(usize, 1), scrolled.start);
     try std.testing.expectEqual(@as(usize, 7), scrolled.end);
 }
@@ -2444,21 +2405,6 @@ test "typed file picker tiny directory row retains kind identity" {
     try std.testing.expect(std.mem.find(u8, row.items, "/") != null);
 }
 
-fn stripEscapesForTest(alloc: Allocator, text: []const u8) !std.ArrayList(u8) {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(alloc);
-    var i: usize = 0;
-    while (i < text.len) {
-        if (text[i] == 0x1b) {
-            i = display_width.ansiSequenceEnd(text, i);
-            continue;
-        }
-        try out.append(alloc, text[i]);
-        i += 1;
-    }
-    return out;
-}
-
 fn separatorColumnForTest(text: []const u8) ?usize {
     const index = std.mem.find(u8, text, picker_annotation_separator) orelse return null;
     return display_width.visibleWidth(text[0..index]);
@@ -2476,15 +2422,15 @@ test "annotated picker rows align their separators to the widest labeled row" {
     var api_key_row = try composePickerOptionRowAnnotated(alloc, .provider_stage, 1, items[1], annotations[1], label_column, false, 80);
     defer api_key_row.deinit(alloc);
 
-    var plan_text = try stripEscapesForTest(alloc, plan_row.items);
-    defer plan_text.deinit(alloc);
-    var api_key_text = try stripEscapesForTest(alloc, api_key_row.items);
-    defer api_key_text.deinit(alloc);
+    const plan_text = try display_width.stripAnsiForTest(alloc, plan_row.items);
+    defer alloc.free(plan_text);
+    const api_key_text = try display_width.stripAnsiForTest(alloc, api_key_row.items);
+    defer alloc.free(api_key_text);
 
-    try std.testing.expectEqualStrings("plan    · Sign in with Google (AI Ultra)", plan_text.items);
-    try std.testing.expectEqualStrings("api-key · Gemini API key", api_key_text.items);
-    try std.testing.expectEqual(@as(?usize, 7), separatorColumnForTest(plan_text.items));
-    try std.testing.expectEqual(separatorColumnForTest(plan_text.items), separatorColumnForTest(api_key_text.items));
+    try std.testing.expectEqualStrings("plan    · Sign in with Google (AI Ultra)", plan_text);
+    try std.testing.expectEqualStrings("api-key · Gemini API key", api_key_text);
+    try std.testing.expectEqual(@as(?usize, 7), separatorColumnForTest(plan_text));
+    try std.testing.expectEqual(separatorColumnForTest(plan_text), separatorColumnForTest(api_key_text));
 }
 
 test "annotated picker separators align by visible width for wide labels" {
@@ -2499,15 +2445,15 @@ test "annotated picker separators align by visible width for wide labels" {
     var ascii_row = try composePickerOptionRowAnnotated(alloc, .provider_stage, 1, items[1], annotations[1], label_column, false, 80);
     defer ascii_row.deinit(alloc);
 
-    var wide_text = try stripEscapesForTest(alloc, wide_row.items);
-    defer wide_text.deinit(alloc);
-    var ascii_text = try stripEscapesForTest(alloc, ascii_row.items);
-    defer ascii_text.deinit(alloc);
+    const wide_text = try display_width.stripAnsiForTest(alloc, wide_row.items);
+    defer alloc.free(wide_text);
+    const ascii_text = try display_width.stripAnsiForTest(alloc, ascii_row.items);
+    defer alloc.free(ascii_text);
 
-    try std.testing.expectEqualStrings("設定    · Sign in", wide_text.items);
-    try std.testing.expectEqualStrings("api-key · Gemini API key", ascii_text.items);
-    try std.testing.expectEqual(@as(?usize, 7), separatorColumnForTest(wide_text.items));
-    try std.testing.expectEqual(separatorColumnForTest(wide_text.items), separatorColumnForTest(ascii_text.items));
+    try std.testing.expectEqualStrings("設定    · Sign in", wide_text);
+    try std.testing.expectEqualStrings("api-key · Gemini API key", ascii_text);
+    try std.testing.expectEqual(@as(?usize, 7), separatorColumnForTest(wide_text));
+    try std.testing.expectEqual(separatorColumnForTest(wide_text), separatorColumnForTest(ascii_text));
 }
 
 test "annotated picker row clips its label and drops the annotation when narrow" {
@@ -2521,14 +2467,14 @@ test "annotated picker row clips its label and drops the annotation when narrow"
     var api_key_row = try composePickerOptionRowAnnotated(alloc, .provider_stage, 1, items[1], annotations[1], label_column, false, 5);
     defer api_key_row.deinit(alloc);
 
-    var plan_text = try stripEscapesForTest(alloc, plan_row.items);
-    defer plan_text.deinit(alloc);
-    var api_key_text = try stripEscapesForTest(alloc, api_key_row.items);
-    defer api_key_text.deinit(alloc);
+    const plan_text = try display_width.stripAnsiForTest(alloc, plan_row.items);
+    defer alloc.free(plan_text);
+    const api_key_text = try display_width.stripAnsiForTest(alloc, api_key_row.items);
+    defer alloc.free(api_key_text);
 
-    try std.testing.expectEqualStrings("plan", plan_text.items);
-    try std.testing.expectEqualStrings("api-k", api_key_text.items);
-    try std.testing.expectEqual(@as(?usize, null), separatorColumnForTest(api_key_text.items));
+    try std.testing.expectEqualStrings("plan", plan_text);
+    try std.testing.expectEqualStrings("api-k", api_key_text);
+    try std.testing.expectEqual(@as(?usize, null), separatorColumnForTest(api_key_text));
 }
 
 test "annotated picker label column ignores rows without an annotation" {
@@ -2568,7 +2514,7 @@ test "the model picker draws escapes in a catalog model id as text" {
 }
 
 test "compose model picker status row aligns to active token" {
-    var row = try composePickerStatusRow(std.testing.allocator, .model_stage, .fast, false, false, 23, 48);
+    var row = try composePickerStatusRowWithProvider(std.testing.allocator, .model_stage, .fast, .provider, false, false, 23, 48);
     defer row.deinit(std.testing.allocator);
 
     try std.testing.expect(std.mem.find(u8, row.items, "\x1b[23G") != null);
@@ -2576,12 +2522,12 @@ test "compose model picker status row aligns to active token" {
 }
 
 test "model picker status row says loading over a failure while a retry runs" {
-    var loading = try composePickerStatusRow(std.testing.allocator, .model_stage, .model, true, true, 1, 60);
+    var loading = try composePickerStatusRowWithProvider(std.testing.allocator, .model_stage, .model, .provider, true, true, 1, 60);
     defer loading.deinit(std.testing.allocator);
     try std.testing.expect(std.mem.find(u8, loading.items, "Loading models...") != null);
     try std.testing.expect(std.mem.find(u8, loading.items, "Unable to load models") == null);
 
-    var failed = try composePickerStatusRow(std.testing.allocator, .model_stage, .model, false, true, 1, 60);
+    var failed = try composePickerStatusRowWithProvider(std.testing.allocator, .model_stage, .model, .provider, false, true, 1, 60);
     defer failed.deinit(std.testing.allocator);
     try std.testing.expect(std.mem.find(u8, failed.items, "Unable to load models") != null);
 }

@@ -2,7 +2,6 @@ const std = @import("std");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
-const message = @import("../shared/message.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const url_reader = @import("../shared/url_reader.zig");
 const json_depth = @import("../shared/json_depth.zig");
@@ -110,13 +109,6 @@ test "completed tool exchange retains provider replay with its assistant" {
     try std.testing.expectEqualStrings(state.parts_json, stored.parts_json);
     try std.testing.expectEqualStrings(state.source.model, stored.source.model);
     try std.testing.expect(stored.parts_json.ptr != state.parts_json.ptr);
-}
-
-fn buildNormalMessageExecutionMemory(
-    alloc: Allocator,
-    messages: []const message.Message,
-) !types.ExecutionMemory {
-    return buildNormalExecutionMemory(MessageAdapter, alloc, messages);
 }
 
 fn dupeCompletedPersistedToolCalls(
@@ -285,7 +277,7 @@ const ChatMessageAdapter = struct {
     fn standalone(value: Message) bool {
         return value.standalone_response or value.provider_replay != null;
     }
-    pub const Message = types.ChatMessage;
+    const Message = types.ChatMessage;
 
     fn providerReplay(value: Message) ?types.ProviderReplay {
         return value.provider_replay;
@@ -337,66 +329,6 @@ const ChatMessageAdapter = struct {
 
     fn content(value: Message) ?[]const u8 {
         return value.content;
-    }
-};
-
-const MessageAdapter = struct {
-    fn standalone(_: Message) bool {
-        return false;
-    }
-    pub const Message = message.Message;
-
-    fn providerReplay(_: Message) ?types.ProviderReplay {
-        return null;
-    }
-
-    fn isAssistant(value: Message) bool {
-        return value.role == .assistant;
-    }
-
-    fn isTool(value: Message) bool {
-        return value.role == .tool;
-    }
-
-    fn isUser(value: Message) bool {
-        return value.role == .user;
-    }
-
-    fn isPermissionFeedback(value: Message) bool {
-        return value.role == .user and value.permission_feedback;
-    }
-
-    /// This message type carries no context notes.
-    fn isContextNote(_: Message) bool {
-        return false;
-    }
-
-    fn toolCalls(value: Message) []const ToolCall {
-        return value.tool_calls;
-    }
-
-    fn toolCallId(value: Message) ?[]const u8 {
-        return value.tool_call_id;
-    }
-
-    fn toolName(value: Message) ?[]const u8 {
-        return value.tool_name;
-    }
-
-    fn toolResultStatus(value: Message) ?types.PersistedToolStatus {
-        return value.tool_result_status;
-    }
-
-    fn toolResultMemory(value: Message) ?types.ToolResultMemory {
-        return value.tool_result_memory;
-    }
-
-    fn toolResultCreatedAtMs(_: Message) ?i64 {
-        return null;
-    }
-
-    fn content(value: Message) ?[]const u8 {
-        return if (value.content) |content_value| content_value.asText() else null;
     }
 };
 
@@ -2067,7 +1999,7 @@ test "normal execution memory scans the deferred user tail by source call" {
     try std.testing.expectEqualStrings("second command feedback marker", results[1].permission_feedback[0]);
 }
 
-test "normal execution-memory builders produce identical durable projection" {
+test "normal chat execution-memory builder produces durable projection" {
     const alloc = std.testing.allocator;
     var first_calls = [_]ToolCall{
         .{
@@ -2139,65 +2071,10 @@ test "normal execution-memory builders produce identical durable projection" {
             .tool_result_status = .success,
         },
     };
-    const message_messages = [_]message.Message{
-        message.Message.assistantBorrowed(
-            "first assistant sk-abcdefghijklmnop",
-            first_calls[0..],
-        ),
-        .{
-            .role = .tool,
-            .content = .{ .text = "ignored unmatched result" },
-            .tool_call_id = "unmatched",
-        },
-        .{
-            .role = .tool,
-            .content = .{ .text = "sk-abcdefghijklmnop full file" },
-            .tool_call_id = first_calls[0].id,
-            .tool_name = "read_file",
-            .tool_result_status = .success,
-            .tool_result_memory = .{
-                .model_view_covers_full_file = true,
-            },
-        },
-        .{
-            .role = .tool,
-            .content = .{ .text = "search failed" },
-            .tool_call_id = first_calls[1].id,
-            .tool_name = "grep_files",
-            .tool_result_status = .failure,
-            .tool_result_memory = .{
-                .output_handle = "result-call_search-grep_files.txt",
-                .preview = "search preview",
-                .output_bytes = 128,
-                .stored_output_bytes = 64,
-                .truncated = true,
-            },
-        },
-        .{
-            .role = .user,
-            .content = .{ .text = "after reading, summarize the file" },
-            .tool_call_id = first_calls[0].id,
-            .permission_feedback = true,
-        },
-        message.Message.userText("separator"),
-        message.Message.assistantBorrowed(null, second_calls[0..]),
-        .{
-            .role = .tool,
-            .tool_call_id = second_calls[0].id,
-            .tool_name = "write_file",
-            .tool_result_status = .success,
-        },
-    };
 
     const chat_memory = try buildNormalChatExecutionMemory(alloc, &chat_messages);
     defer types.freeExecutionMemory(alloc, chat_memory);
-    const message_memory = try buildNormalMessageExecutionMemory(
-        alloc,
-        &message_messages,
-    );
-    defer types.freeExecutionMemory(alloc, message_memory);
 
-    try expectEquivalentNormalExecutionMemory(chat_memory, message_memory);
     try std.testing.expectEqual(@as(usize, 2), chat_memory.tool_steps.len);
     try std.testing.expectEqual(@as(usize, 3), chat_memory.files.len);
     try std.testing.expectEqualStrings(
@@ -2250,7 +2127,7 @@ test "normal execution-memory builders produce identical durable projection" {
     );
 }
 
-test "normal execution-memory builders reject missing tool result status identically" {
+test "normal chat execution-memory builder rejects missing tool result status" {
     const alloc = std.testing.allocator;
     var calls = [_]ToolCall{.{
         .id = "call_missing_status",
@@ -2271,32 +2148,14 @@ test "normal execution-memory builders reject missing tool result status identic
             .tool_name = calls[0].name,
         },
     };
-    const message_messages = [_]message.Message{
-        message.Message.assistantBorrowed(null, calls[0..]),
-        .{
-            .role = .tool,
-            .content = .{ .text = "ignored unmatched" },
-            .tool_call_id = "unmatched",
-        },
-        .{
-            .role = .tool,
-            .content = .{ .text = "missing status" },
-            .tool_call_id = calls[0].id,
-            .tool_name = calls[0].name,
-        },
-    };
 
     try std.testing.expectError(
         error.MissingToolResultStatus,
         buildNormalChatExecutionMemory(alloc, &chat_messages),
     );
-    try std.testing.expectError(
-        error.MissingToolResultStatus,
-        buildNormalMessageExecutionMemory(alloc, &message_messages),
-    );
 }
 
-test "normal execution-memory builders clean every allocation failure" {
+test "normal chat execution-memory builder cleans every allocation failure" {
     const ChatCheck = struct {
         fn run(alloc: Allocator) !void {
             var calls = [_]ToolCall{
@@ -2352,86 +2211,21 @@ test "normal execution-memory builders clean every allocation failure" {
             try std.testing.expect(memory.files[0].stale);
         }
     };
-    const MessageCheck = struct {
-        fn run(alloc: Allocator) !void {
-            var calls = [_]ToolCall{
-                .{
-                    .id = "call_read",
-                    .name = "read_file",
-                    .arguments_json = "{\"path\":\"notes.txt\"}",
-                },
-                .{
-                    .id = "call_write",
-                    .name = "write_file",
-                    .arguments_json = "{\"path\":\"notes.txt\",\"content\":\"updated\"}",
-                },
-            };
-            const messages = [_]message.Message{
-                message.Message.assistantBorrowed("assistant", calls[0..]),
-                .{
-                    .role = .tool,
-                    .content = .{ .text = "read result" },
-                    .tool_call_id = calls[0].id,
-                    .tool_name = calls[0].name,
-                    .tool_result_status = .success,
-                    .tool_result_memory = .{
-                        .model_view_covers_full_file = true,
-                    },
-                },
-                .{
-                    .role = .tool,
-                    .content = .{ .text = "write result" },
-                    .tool_call_id = calls[1].id,
-                    .tool_name = calls[1].name,
-                    .tool_result_status = .success,
-                    .tool_result_memory = .{
-                        .output_handle = "result-call_write-write_file.txt",
-                        .preview = "write preview",
-                        .output_bytes = 256,
-                        .stored_output_bytes = 128,
-                        .truncated = true,
-                    },
-                },
-            };
-
-            const memory = buildNormalMessageExecutionMemory(alloc, &messages) catch |err|
-                return switch (err) {
-                    else => err,
-                };
-            defer types.freeExecutionMemory(alloc, memory);
-            try std.testing.expectEqual(@as(usize, 2), memory.files.len);
-            try std.testing.expect(memory.files[0].stale);
-        }
-    };
 
     try std.testing.checkAllAllocationFailures(
         testing_allocator.no_resize,
         ChatCheck.run,
         .{},
     );
-    try std.testing.checkAllAllocationFailures(
-        testing_allocator.no_resize,
-        MessageCheck.run,
-        .{},
-    );
 }
 
-test "normal execution-memory builders skip non-tool messages without allocation" {
+test "normal chat execution-memory builder skips non-tool messages without allocation" {
     const chat_messages = [_]types.ChatMessage{
         .{ .role = .system, .content = "ignored" },
         .{ .role = .user, .content = "ignored" },
         .{ .role = .assistant, .content = "ignored" },
     };
-    const message_messages = [_]message.Message{
-        message.Message.systemText("ignored"),
-        message.Message.userText("ignored"),
-        message.Message.assistantBorrowed("ignored", &.{}),
-    };
     var chat_failing = std.testing.FailingAllocator.init(
-        testing_allocator.no_resize,
-        .{ .fail_index = 0 },
-    );
-    var message_failing = std.testing.FailingAllocator.init(
         testing_allocator.no_resize,
         .{ .fail_index = 0 },
     );
@@ -2441,116 +2235,6 @@ test "normal execution-memory builders skip non-tool messages without allocation
         &chat_messages,
     );
     defer types.freeExecutionMemory(chat_failing.allocator(), chat_memory);
-    const message_memory = try buildNormalMessageExecutionMemory(
-        message_failing.allocator(),
-        &message_messages,
-    );
-    defer types.freeExecutionMemory(message_failing.allocator(), message_memory);
 
     try std.testing.expect(chat_memory.isEmpty());
-    try std.testing.expect(message_memory.isEmpty());
-}
-
-fn expectEquivalentNormalExecutionMemory(
-    expected: types.ExecutionMemory,
-    actual: types.ExecutionMemory,
-) !void {
-    try std.testing.expectEqual(expected.tool_steps.len, actual.tool_steps.len);
-    try std.testing.expectEqual(expected.files.len, actual.files.len);
-    for (expected.tool_steps, actual.tool_steps) |expected_step, actual_step| {
-        try expectOptionalStringEqual(expected_step.assistant, actual_step.assistant);
-        try std.testing.expectEqual(expected_step.tool_calls.len, actual_step.tool_calls.len);
-        try std.testing.expectEqual(expected_step.tool_results.len, actual_step.tool_results.len);
-        for (expected_step.tool_calls, actual_step.tool_calls) |expected_call, actual_call| {
-            try std.testing.expectEqualStrings(expected_call.id, actual_call.id);
-            try std.testing.expectEqualStrings(expected_call.name, actual_call.name);
-            try std.testing.expectEqualStrings(
-                expected_call.arguments_json,
-                actual_call.arguments_json,
-            );
-            try expectOptionalStringEqual(
-                expected_call.provisional_id,
-                actual_call.provisional_id,
-            );
-            try expectOptionalStringEqual(
-                expected_call.provider_result,
-                actual_call.provider_result,
-            );
-            try std.testing.expectEqual(
-                expected_call.final_identity,
-                actual_call.final_identity,
-            );
-            try std.testing.expectEqual(
-                expected_call.provenance,
-                actual_call.provenance,
-            );
-        }
-        for (expected_step.tool_results, actual_step.tool_results) |expected_result, actual_result| {
-            try std.testing.expectEqualStrings(
-                expected_result.tool_call_id,
-                actual_result.tool_call_id,
-            );
-            try std.testing.expectEqualStrings(
-                expected_result.tool_name,
-                actual_result.tool_name,
-            );
-            try std.testing.expectEqual(expected_result.status, actual_result.status);
-            try std.testing.expectEqualStrings(expected_result.output, actual_result.output);
-            try expectOptionalStringEqual(
-                expected_result.output_handle,
-                actual_result.output_handle,
-            );
-            try expectOptionalStringEqual(expected_result.preview, actual_result.preview);
-            try std.testing.expectEqual(
-                expected_result.output_bytes,
-                actual_result.output_bytes,
-            );
-            try std.testing.expectEqual(
-                expected_result.stored_output_bytes,
-                actual_result.stored_output_bytes,
-            );
-            try std.testing.expectEqual(expected_result.truncated, actual_result.truncated);
-            try std.testing.expectEqual(
-                expected_result.provider_native,
-                actual_result.provider_native,
-            );
-            try std.testing.expectEqual(
-                expected_result.permission_feedback.len,
-                actual_result.permission_feedback.len,
-            );
-            for (expected_result.permission_feedback, actual_result.permission_feedback) |expected_feedback, actual_feedback| {
-                try std.testing.expectEqualStrings(expected_feedback, actual_feedback);
-            }
-            try std.testing.expect(expected_result.created_at_ms > 0);
-            try std.testing.expect(actual_result.created_at_ms > 0);
-        }
-    }
-    for (expected.files, actual.files) |expected_file, actual_file| {
-        try std.testing.expectEqualStrings(expected_file.path, actual_file.path);
-        try expectOptionalStringEqual(expected_file.new_path, actual_file.new_path);
-        try std.testing.expectEqualStrings(
-            expected_file.tool_call_id,
-            actual_file.tool_call_id,
-        );
-        try std.testing.expectEqualStrings(expected_file.tool_name, actual_file.tool_name);
-        try std.testing.expectEqual(expected_file.action, actual_file.action);
-        try std.testing.expectEqual(expected_file.status, actual_file.status);
-        try std.testing.expectEqual(
-            expected_file.model_view_covers_full_file,
-            actual_file.model_view_covers_full_file,
-        );
-        try std.testing.expectEqual(expected_file.stale, actual_file.stale);
-    }
-}
-
-fn expectOptionalStringEqual(
-    expected: ?[]const u8,
-    actual: ?[]const u8,
-) !void {
-    if (expected) |expected_text| {
-        try std.testing.expect(actual != null);
-        try std.testing.expectEqualStrings(expected_text, actual.?);
-    } else {
-        try std.testing.expect(actual == null);
-    }
 }

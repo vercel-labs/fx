@@ -52,7 +52,7 @@ pub fn checkJson(value: std.json.Value) bool {
     return check(slugs[0..value.array.items.len]);
 }
 
-pub const Parsed = union(enum) {
+const Parsed = union(enum) {
     /// The text is blank, so it names no list.
     unset,
     /// Owned by the caller; free it with `free`.
