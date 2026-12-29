@@ -23192,3 +23192,300 @@ test "stream-guard discard clears recorded searches, preserves attempt-2 prefix 
         try std.testing.expect(turn.assistant == null);
     }
 }
+
+test "processQueuedPrompt places subagent_profile_guidance between BP1 and BP2" {
+    const alloc = std.testing.allocator;
+    const subagent_names = [_][]const u8{"subagent"};
+    const subagent_functions = [_]model_tool_schema.FunctionSchema{builtin_tools.subagent.model_schema};
+    const profile_text = "Agent profiles for the subagent tool's profile:\n- helper: checks code";
+    const cases = [_]struct { model: []const u8, markers: ?[]const u8, single_system: bool }{
+        .{ .model = "anthropic/claude-sonnet-4.6", .markers = "anthropic", .single_system = false },
+        .{ .model = "openai/gpt-5.6-luna", .markers = "openai", .single_system = false },
+        .{ .model = "alibaba/qwen3.8-max", .markers = null, .single_system = true },
+    };
+    for (cases) |case| {
+        const completions = [_]FakeCompletion{.{ .content = "Done" }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.static_context_text = "static project context";
+        hooks.runtime_context_text = "runtime context tail";
+        var fixture = PromptFixture{};
+        var config = fixture.config();
+        config.custom_tool_guidance = "shared custom tool guidance";
+        config.advertised_tool_names = &subagent_names;
+        config.advertised_functions = &subagent_functions;
+        config.subagent_profile_guidance = profile_text;
+        config.host_instructions = "host instructions";
+        var job = fixture.job();
+        job.model = @constCast(case.model);
+        try runFakePrompt(&gateway, &hooks, config, job);
+
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, gateway.request_bodies.items[0], .{});
+        defer parsed.deinit();
+        const prompt = parsed.value.object.get("prompt").?.array.items;
+        if (case.single_system) {
+            var system_content: []const u8 = "";
+            for (prompt) |entry| {
+                if (std.mem.eql(u8, entry.object.get("role").?.string, "system")) {
+                    system_content = entry.object.get("content").?.string;
+                }
+            }
+            var cursor: usize = 0;
+            for ([_][]const u8{ "system", "shared custom tool guidance", profile_text, "host instructions", "static project context", "runtime context tail" }) |needle| {
+                const found = std.mem.findPos(u8, system_content, cursor, needle) orelse return error.TestUnexpectedResult;
+                cursor = found + needle.len;
+            }
+        } else {
+            var marked: [4]usize = undefined;
+            var marked_len: usize = 0;
+            var profile_idx: ?usize = null;
+            for (prompt, 0..) |entry, idx| {
+                if (!std.mem.eql(u8, entry.object.get("role").?.string, "system")) continue;
+                if (entry.object.get("providerOptions")) |opts| {
+                    try std.testing.expect(opts.object.get(case.markers.?) != null);
+                    marked[marked_len] = idx;
+                    marked_len += 1;
+                }
+                if (std.mem.eql(u8, entry.object.get("content").?.string, profile_text)) profile_idx = idx;
+            }
+            try std.testing.expectEqual(@as(usize, 2), marked_len);
+            const bp1 = marked[0];
+            const bp2 = marked[1];
+            try std.testing.expectEqualStrings("shared custom tool guidance", prompt[bp1].object.get("content").?.string);
+            try std.testing.expect(std.mem.find(u8, prompt[bp2].object.get("content").?.string, "static project context") != null);
+            try std.testing.expectEqual(bp1 + 1, profile_idx.?);
+            try std.testing.expect(profile_idx.? <= bp2);
+            try std.testing.expectEqualStrings("host instructions", prompt[profile_idx.? + 1].object.get("content").?.string);
+        }
+    }
+
+    // When profile guidance is the only message after BP1, it receives BP2 itself.
+    {
+        const completions = [_]FakeCompletion{.{ .content = "Done" }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var config = fixture.config();
+        config.custom_tool_guidance = "shared custom tool guidance";
+        config.advertised_tool_names = &subagent_names;
+        config.advertised_functions = &subagent_functions;
+        config.subagent_profile_guidance = profile_text;
+        var job = fixture.job();
+        job.model = @constCast("anthropic/claude-sonnet-4.6");
+        try runFakePrompt(&gateway, &hooks, config, job);
+
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, gateway.request_bodies.items[0], .{});
+        defer parsed.deinit();
+        const prompt = parsed.value.object.get("prompt").?.array.items;
+        var marked: [4]usize = undefined;
+        var marked_len: usize = 0;
+        var profile_idx: ?usize = null;
+        for (prompt, 0..) |entry, idx| {
+            if (!std.mem.eql(u8, entry.object.get("role").?.string, "system")) continue;
+            if (entry.object.get("providerOptions")) |opts| {
+                try std.testing.expect(opts.object.get("anthropic") != null);
+                marked[marked_len] = idx;
+                marked_len += 1;
+            }
+            if (std.mem.eql(u8, entry.object.get("content").?.string, profile_text)) profile_idx = idx;
+        }
+        try std.testing.expectEqual(@as(usize, 2), marked_len);
+        try std.testing.expectEqual(marked[0] + 1, profile_idx.?);
+        try std.testing.expectEqual(marked[1], profile_idx.?);
+    }
+}
+
+test "processQueuedPrompt freezes subagent_profile_guidance, keeps across dropHistory, resets on clear and restore, and traces once per freeze" {
+    const alloc = std.testing.allocator;
+    const subagent_names = [_][]const u8{"subagent"};
+    const Run = struct {
+        fn turn(
+            a: Allocator,
+            agent: *runtime_agent.Agent,
+            gateway: *FakeGateway,
+            hooks: *FakeAgentRuntimeDeps,
+            fixture: *PromptFixture,
+            advertised: []const []const u8,
+            guidance: []const u8,
+        ) !void {
+            var config = fixture.config();
+            const subagent_functions = [_]model_tool_schema.FunctionSchema{builtin_tools.subagent.model_schema};
+            config.custom_tool_guidance = "shared custom guidance";
+            config.advertised_tool_names = advertised;
+            config.advertised_functions = if (advertised.len > 0) &subagent_functions else &.{};
+            config.subagent_profile_guidance = guidance;
+            hooks.workspace_root = config.workspace_root;
+            var deps = hooks.deps();
+            deps.agent_stream_provider = gateway.provider();
+            var job = fixture.job();
+            job.model = @constCast("anthropic/claude-sonnet-4.6");
+            try runtime_orchestrator.processAgentPrompt(
+                agent,
+                &deps,
+                null,
+                test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), a, config.workspace_root),
+                config,
+                job,
+            );
+        }
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    // 1. Freeze v1 (owned copy), keep across turn 2 and dropHistory, reload after clearHistory and restoreHistory.
+    {
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace-freeze.log" });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, trace_path, "context");
+
+        const completions: [5]FakeCompletion = @splat(.{ .content = "ok" });
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.static_context_text = "static context";
+        var fixture = PromptFixture{};
+        var agent: runtime_agent.Agent = .{};
+        defer agent.deinit(alloc);
+
+        {
+            const v1 = try alloc.dupe(u8, "profiles v1");
+            defer alloc.free(v1);
+            try Run.turn(alloc, &agent, &gateway, &hooks, &fixture, &subagent_names, v1);
+        }
+        try std.testing.expectEqualStrings("profiles v1", agent.subagent_profile_guidance.?);
+
+        try Run.turn(alloc, &agent, &gateway, &hooks, &fixture, &subagent_names, "profiles v2");
+        try std.testing.expectEqualStrings("profiles v1", agent.subagent_profile_guidance.?);
+        try expectBodyContains(&gateway, 1, "profiles v1");
+        try expectBodyNotContains(&gateway, 1, "profiles v2");
+
+        agent.dropHistory(alloc);
+        try std.testing.expectEqualStrings("profiles v1", agent.subagent_profile_guidance.?);
+        try Run.turn(alloc, &agent, &gateway, &hooks, &fixture, &subagent_names, "profiles v3 drop");
+        try expectBodyContains(&gateway, 2, "profiles v1");
+        try expectBodyNotContains(&gateway, 2, "profiles v3 drop");
+
+        agent.clearHistory(alloc);
+        try std.testing.expectEqual(@as(?[]u8, null), agent.subagent_profile_guidance);
+        try Run.turn(alloc, &agent, &gateway, &hooks, &fixture, &subagent_names, "profiles v4 clear");
+        try std.testing.expectEqualStrings("profiles v4 clear", agent.subagent_profile_guidance.?);
+        try expectBodyContains(&gateway, 3, "profiles v4 clear");
+        try expectBodyNotContains(&gateway, 3, "profiles v1");
+
+        const restored = [_]HistoryTurn{.{ .assistant = .{
+            .user = .{ .text = @constCast("old user") },
+            .assistant = @constCast("old reply"),
+        } }};
+        try agent.restoreHistory(alloc, &restored);
+        try std.testing.expectEqual(@as(?[]u8, null), agent.subagent_profile_guidance);
+        try Run.turn(alloc, &agent, &gateway, &hooks, &fixture, &subagent_names, "profiles v5 restore");
+        try std.testing.expectEqualStrings("profiles v5 restore", agent.subagent_profile_guidance.?);
+        try expectBodyContains(&gateway, 4, "profiles v5 restore");
+        try expectBodyNotContains(&gateway, 4, "profiles v4 clear");
+
+        debug_trace.shutdown();
+        const trace = try readTraceFile(alloc, trace_path, 65536);
+        defer alloc.free(trace);
+        try std.testing.expectEqual(@as(usize, 3), countNeedle(trace, "profile guidance kept bytes="));
+        try std.testing.expectEqual(@as(usize, 1), countNeedle(trace, "profile guidance kept bytes=11"));
+        try std.testing.expectEqual(@as(usize, 1), countNeedle(trace, "profile guidance kept bytes=17"));
+        try std.testing.expectEqual(@as(usize, 1), countNeedle(trace, "profile guidance kept bytes=19"));
+    }
+
+    // 2. Empty "" freezes without emitting an empty system message, survives dropHistory, reloads after clearHistory.
+    {
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace-empty.log" });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, trace_path, "context");
+
+        const completions: [4]FakeCompletion = @splat(.{ .content = "ok" });
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var agent: runtime_agent.Agent = .{};
+        defer agent.deinit(alloc);
+
+        try Run.turn(alloc, &agent, &gateway, &hooks, &fixture, &subagent_names, "");
+        try std.testing.expectEqualStrings("", agent.subagent_profile_guidance.?);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, gateway.request_bodies.items[0], .{});
+        defer parsed.deinit();
+        for (parsed.value.object.get("prompt").?.array.items) |entry| {
+            if (!std.mem.eql(u8, entry.object.get("role").?.string, "system")) continue;
+            try std.testing.expect(entry.object.get("content").?.string.len > 0);
+        }
+
+        try Run.turn(alloc, &agent, &gateway, &hooks, &fixture, &subagent_names, "late profile");
+        try expectBodyNotContains(&gateway, 1, "late profile");
+
+        agent.dropHistory(alloc);
+        try std.testing.expect(agent.subagent_profile_guidance != null);
+        try Run.turn(alloc, &agent, &gateway, &hooks, &fixture, &subagent_names, "late profile");
+        try expectBodyNotContains(&gateway, 2, "late profile");
+
+        agent.clearHistory(alloc);
+        try Run.turn(alloc, &agent, &gateway, &hooks, &fixture, &subagent_names, "late profile");
+        try expectBodyContains(&gateway, 3, "late profile");
+
+        debug_trace.shutdown();
+        const trace = try readTraceFile(alloc, trace_path, 65536);
+        defer alloc.free(trace);
+        try std.testing.expectEqual(@as(usize, 2), countNeedle(trace, "profile guidance kept bytes="));
+        try std.testing.expectEqual(@as(usize, 1), countNeedle(trace, "profile guidance kept bytes=0"));
+        try std.testing.expectEqual(@as(usize, 1), countNeedle(trace, "profile guidance kept bytes=12"));
+    }
+
+    // 3. Turn 1 with subagent absent leaves slot unfrozen; turn 2 with subagent offered freezes and emits it.
+    {
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace-absent.log" });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, trace_path, "context");
+
+        const completions: [4]FakeCompletion = @splat(.{ .content = "ok" });
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var agent: runtime_agent.Agent = .{};
+        defer agent.deinit(alloc);
+
+        try Run.turn(alloc, &agent, &gateway, &hooks, &fixture, &.{}, "ignored when absent");
+        try std.testing.expectEqual(@as(?[]u8, null), agent.subagent_profile_guidance);
+        try expectBodyNotContains(&gateway, 0, "ignored when absent");
+
+        try Run.turn(alloc, &agent, &gateway, &hooks, &fixture, &subagent_names, "offered on turn 2");
+        try std.testing.expectEqualStrings("offered on turn 2", agent.subagent_profile_guidance.?);
+        try expectBodyContains(&gateway, 1, "offered on turn 2");
+
+        try Run.turn(alloc, &agent, &gateway, &hooks, &fixture, &.{}, "hidden again");
+        try expectBodyNotContains(&gateway, 2, "offered on turn 2");
+        try expectBodyNotContains(&gateway, 2, "hidden again");
+        try std.testing.expectEqualStrings("offered on turn 2", agent.subagent_profile_guidance.?);
+
+        try Run.turn(alloc, &agent, &gateway, &hooks, &fixture, &subagent_names, "hidden again");
+        try expectBodyContains(&gateway, 3, "offered on turn 2");
+        try expectBodyNotContains(&gateway, 3, "hidden again");
+
+        debug_trace.shutdown();
+        const trace = try readTraceFile(alloc, trace_path, 65536);
+        defer alloc.free(trace);
+        try std.testing.expectEqual(@as(usize, 1), countNeedle(trace, "profile guidance kept bytes="));
+        try std.testing.expectEqual(@as(usize, 1), countNeedle(trace, "profile guidance kept bytes=17"));
+    }
+}

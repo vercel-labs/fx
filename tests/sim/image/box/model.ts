@@ -1,13 +1,13 @@
 // The fake outside world, inside the box: the model, and the sign-in service.
 // It answers from /box/run/answers.json and writes each thing it sees to
 // /box/run/seen, one JSON object on each line.
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 
 // On a Mac the clock of the box is a file (mac/clock.ts).
 const clock = process.env.SIM_CLOCK ? new (await import(process.env.SIM_CLOCK_CODE!)).Clock(process.env.SIM_CLOCK) : { now: Date.now, pause: (seconds: number) => Bun.sleep(seconds * 1000), hold: (seconds: number) => Bun.sleep(seconds * 1000) };
 
 type Answer = { say?: string; tool?: string; input?: object; seconds?: number; chat?: string; status?: number; body?: object; finish?: string };
-const { answers, pingSeconds, reviewerQuotes, models: listedModels }: { answers: Answer[]; pingSeconds: number; reviewerQuotes?: string; models?: string[] } = JSON.parse(readFileSync("/box/run/answers.json", "utf8"));
+const { answers, pingSeconds, reviewerQuotes, models: listedModels, saveRequests }: { answers: Answer[]; pingSeconds: number; reviewerQuotes?: string; models?: string[]; saveRequests?: boolean } = JSON.parse(readFileSync("/box/run/answers.json", "utf8"));
 const usage = { inputTokens: { total: 9000, noCache: 0, cacheRead: 4242, cacheWrite: 0 }, outputTokens: { total: 1 } };
 const seen = (name: string, data: object = {}) => appendFileSync("/box/run/seen", JSON.stringify({ at: clock.now(), room: "model", name, ...data }) + "\n");
 const sse = (...events: object[]) => new Response(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
@@ -79,6 +79,7 @@ Bun.serve({
     requests.push({ rest, headers });
     const at = answers.findIndex((a) => (a.chat ?? "main") === chat);
     const answer: Answer = at < 0 ? { say: "NO MORE ANSWERS" } : answers.splice(at, 1)[0]!;
+    if (saveRequests) writeFileSync(`/box/run/req-${requests.length}.json`, body);
     seen("request", { n: requests.length, chat, team: headers["x-vercel-ai-gateway-team"], limit, bytes: body.length, model: headers["ai-language-model-id"] });
     if (answer.seconds) await clock.hold(answer.seconds);
     if (answer.status) {
