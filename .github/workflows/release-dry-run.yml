@@ -42,6 +42,8 @@ on:
 permissions:
   contents: read
 
+cache-mode: none
+
 # A run waits for the one before it instead of cancelling it, so a dispatch on
 # main never turns a running night into a cancelled one.
 concurrency:
