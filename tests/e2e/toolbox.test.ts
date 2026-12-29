@@ -2608,12 +2608,39 @@ test("toolbox auto-paginates large skills in ask and hints once in TUI", async (
   expect(ask.join("\n")).not.toMatch(SKILL_BAD);
   expect(res.stderr + res.stdout).not.toMatch(/Skill file \\?"/);
   if (!tmuxAvailable()) return;
-  step = (req) => paginate(req, "rp", "repo-big") ?? paginate(req, "ua", "user-a") ?? paginate(req, "ub", "user-b") ?? fakeGatewayFinalText("TUI_DONE");
+  mkdirSync(join(r2.workspace, ".fx", "skills", "repo-big", "references"), { recursive: true });
+  writeFileSync(join(r2.workspace, ".fx", "skills", "repo-big", "references", "registry.md"), expected);
+  step = (req) => paginate(req, "rp", "repo-big") ?? paginate(req, "rr", "repo-big", "references/registry.md") ?? paginate(req, "ua", "user-a") ?? paginate(req, "ub", "user-b") ?? fakeGatewayFinalText("TUI_DONE");
   const stderrPath = join(r2.root, "stderr.log");
   const tui = await TmuxSession.create({ cwd: r2.workspace, env: { ...env(r2, gw), FX_DISABLE_KEYCHAIN: "1" }, isolated: true, stderrPath });
   try {
-    const ops = [() => tui.waitForComposer(15_000), () => tui.sendText("Inspect."), () => tui.waitForReplyAndTurnEnd("TUI_DONE", 60_000), () => tui.sendKeys("C-o"), () => tui.waitForPane((t) => t.includes("esc close \u00b7 pgup/pgdn scroll"), 10_000), () => tui.sendKeys("C-o"), () => tui.waitForComposer(10_000), () => tui.sendText("/quit"), () => tui.waitForSessionEnd(15_000)];
-    for (const op of ops) expect(String((await op()) ?? "")).not.toContain('Skill file "');
+    await tui.waitForComposer(15_000);
+    await tui.sendText("Inspect.");
+    const main = await tui.waitForReplyAndTurnEnd("TUI_DONE", 60_000);
+    expect(main).not.toContain('Skill file "');
+    expect(main).toContain("Read skill resource references/registry.md\n");
+    expect(main).toContain("Read skill resource references/registry.md \u00b7 part 2");
+    expect(main).toContain("Read skill resource SKILL.md \u00b7 part 2");
+    expect(main).not.toContain("\u00b7 part 1");
+    expect(main).not.toContain("\u00b7 part 3");
+    await tui.resizeWindow(46, 24);
+    const narrow = await tui.waitForPane((t) => t.includes("references/reg\u2026 \u00b7 part 2"), 10_000);
+    expect(narrow).not.toContain('Skill file "');
+    await tui.resizeWindow(120, 40);
+    await tui.waitForPane((t) => t.includes("references/registry.md \u00b7 part 2"), 10_000);
+    await tui.sendKeys("C-o");
+    let full = await tui.waitForPane((t) => t.includes("esc close \u00b7 pgup/pgdn scroll"), 10_000);
+    expect(full).not.toContain('Skill file "');
+    for (let k = 0; k < 40 && !full.includes("\u00b7 part 2"); k++) {
+      const prev = full;
+      await tui.sendKeys("PPage");
+      full = await tui.waitForPane((t) => t !== prev, 2_000).catch(() => tui.capturePane());
+    }
+    expect(full).toContain("Read skill resource SKILL.md \u00b7 part 2");
+    await tui.sendKeys("C-o");
+    await tui.waitForComposer(10_000);
+    await tui.sendText("/quit");
+    await tui.waitForSessionEnd(15_000);
   } finally { await tui.kill(); }
   const [rp, ua, ub] = ["rp", "ua", "ub"].map((id) => pagesOf(gw, id)) as [string[], string[], string[]];
   expect([rp.length, ua.length, ub.length, readFileSync(stderrPath, "utf8")]).toEqual([2, 2, 2, ""]);

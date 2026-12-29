@@ -10107,7 +10107,7 @@ fn expandedToolHeading(
             .raw_bytes => |raw| if (raw.class != .tool_status) return null,
             else => return null,
         }
-        return try tool_group_projection.formatExpandedChild(alloc, entry, detail);
+        return try tool_group_projection.formatExpandedChild(alloc, entry, detail, &.{});
     }
     return null;
 }

@@ -2175,7 +2175,7 @@ test "skill reads share one row while streaming, on completion and beside a tool
     details[1].toolbox_entry = .skill;
     details[1].outcome = .completed;
     entries[1].raw_bytes.bytes = "● Loaded skill ci\n";
-    const expanded = try formatExpandedChild(alloc, entries[1], &details[1]);
+    const expanded = try formatExpandedChild(alloc, entries[1], &details[1], &.{});
     defer alloc.free(expanded);
     try std.testing.expectEqualStrings("● Read skill ci", expanded);
     const done = try groupTextForTest(alloc, &entries, &details);
@@ -2234,7 +2234,7 @@ test "a failed row in Ctrl+O says what it tried, as its compact row does" {
             .arguments_json = @constCast(case.arguments_json),
             .outcome = .failed,
         };
-        const row = try formatExpandedChild(alloc, entry, &detail);
+        const row = try formatExpandedChild(alloc, entry, &detail, &.{});
         defer alloc.free(row);
         try std.testing.expectEqualStrings(case.row, row);
     }
@@ -3570,6 +3570,7 @@ const StoryRow = struct {
     /// Which try the row's latest call was, when the model repeated a call
     /// that failed and this one completed; 0 otherwise.
     tries: usize = 0,
+    skill_part: []const u8 = "",
     /// Where the row's latest call is in the transcript's entries.
     status_index: usize = 0,
     /// Whether the row's latest call failed as the last call of a turn that
@@ -4709,10 +4710,192 @@ test "skill rows escape C1 in a folder name in compact view and Ctrl+O" {
         };
         const compact = try groupTextForTest(alloc, &.{entry}, &.{detail});
         defer alloc.free(compact);
-        const expanded = try formatExpandedChild(alloc, entry, &detail);
+        const expanded = try formatExpandedChild(alloc, entry, &detail, &.{});
         defer alloc.free(expanded);
         try std.testing.expectEqualStrings("● " ++ case[1] ++ shown, firstLineForTest(compact));
         try std.testing.expectEqualStrings("● " ++ case[1] ++ shown, expanded);
+    }
+}
+
+test "paginated skill resource rows label part 2 onward in chat, narrow clip, and Ctrl+O" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const mk = struct {
+        fn e(id: u32, s: []const u8) TranscriptEntry {
+            return .{ .raw_bytes = .{ .id = id, .bytes = s, .class = .tool_status } };
+        }
+        fn d(id: u32, tool: []const u8, args: []const u8, out: ?types.ToolOutcomeKind) ToolDetailRecord {
+            return .{ .entry_id = id, .tool_name = @constCast(tool), .activity_kind = .read, .arguments_json = @constCast(args), .result = if (out == .completed and std.mem.eql(u8, tool, "toolbox")) @constCast("<skill_content name=\"x\">\n</skill_content>") else null, .outcome = out };
+        }
+    };
+    const r_line = "● Read skill resource references/registry.md\n";
+    const s_line = "● Read skill resource SKILL.md\n";
+    const entries = [_]TranscriptEntry{
+        mk.e(1, r_line),
+        mk.e(2, r_line),
+        mk.e(3, r_line),
+    };
+    const details = [_]ToolDetailRecord{
+        mk.d(1, "toolbox", "{\"open\":\"cli-ux-demo\",\"resource\":\"references/registry.md\"}", .completed),
+        mk.d(2, "toolbox", "{\"open\":\"cli-ux-demo\",\"resource\":\"references/registry.md\",\"offset\":65229}", .completed),
+        mk.d(3, "toolbox", "{\"open\":\"cli-ux-demo\",\"resource\":\"references/registry.md\",\"offset\":130458}", .completed),
+    };
+    const wide = try groupTextForTest(a, &entries, &details);
+    try std.testing.expectEqualStrings(
+        "● Read skills\n├ Read skill resource references/registry.md\n├ Read skill resource references/registry.md · part 2\n└ Read skill resource references/registry.md · part 3",
+        std.mem.trim(u8, wide, "\n"),
+    );
+    try std.testing.expect(std.mem.find(u8, wide, "part 1") == null);
+
+    // Narrow windows keep " · part N" intact and shorten the path with "…".
+    for ([_]struct { cols: u16, n: usize, last: []const u8 }{
+        .{ .cols = 46, .n = 2, .last = "└ Read skill resource references/reg… · part 2" },
+        .{ .cols = 40, .n = 2, .last = "└ Read skill resource referenc… · part 2" },
+        .{ .cols = 46, .n = 3, .last = "└ Read skill resource references/reg… · part 3" },
+        .{ .cols = 40, .n = 3, .last = "└ Read skill resource referenc… · part 3" },
+    }) |tc| {
+        const painted = try paintedGroupForTest(a, entries[0..tc.n], details[0..tc.n], tc.cols);
+        const vis = try visibleLinesForTest(a, painted, tc.cols);
+        const last_nl = std.mem.findScalarLast(u8, std.mem.trimEnd(u8, vis, "\n"), '\n').?;
+        const last_line = std.mem.trimEnd(u8, vis, "\n")[last_nl + 1 ..];
+        try std.testing.expectEqualStrings(tc.last, last_line);
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(last_line) <= tc.cols);
+    }
+
+    // Ctrl+O expanded view carries the part label on parts 2 and 3, not part 1.
+    var exp = try buildExpandedStyledInterruptible(a, &entries, &details, 100, null);
+    defer exp.deinit(a);
+    try std.testing.expectEqualStrings("● Read skill resource references/registry.md", exp.entry_actions.items[0].override.bytes);
+    try std.testing.expectEqualStrings("● Read skill resource references/registry.md · part 2", exp.entry_actions.items[1].override.bytes);
+    try std.testing.expectEqualStrings("● Read skill resource references/registry.md · part 3", exp.entry_actions.items[2].override.bytes);
+
+    // SKILL.md, independent skills/resources, lone offset>0, reset, duplicate, failed, running, legacy skill, and non-skill.
+    const mix_e = [_]TranscriptEntry{
+        mk.e(10, "● Loaded skill user-a\n"),
+        mk.e(11, s_line),
+        mk.e(12, s_line),
+        mk.e(13, s_line),
+        mk.e(14, "● Read skill resource references/other.md\n"),
+        mk.e(15, r_line),
+        mk.e(16, r_line),
+        mk.e(17, r_line),
+        mk.e(18, "● Failed references/registry.md\n"),
+        mk.e(19, "● Reading skill resource references/registry.md\n"),
+        mk.e(20, r_line),
+        mk.e(21, r_line),
+        mk.e(22, "● Read notes.md\n"),
+    };
+    const mix_d = [_]ToolDetailRecord{
+        .{ .entry_id = 10, .tool_name = @constCast("toolbox"), .activity_kind = .read, .arguments_json = @constCast("{\"open\":\"user-a\"}"), .toolbox_entry = .skill, .outcome = .completed },
+        mk.d(11, "toolbox", "{\"open\":\"user-a\",\"offset\":65229}", .completed),
+        mk.d(12, "toolbox", "{\"open\":\"user-a\",\"resource\":\"SKILL.md\",\"offset\":130458}", .completed),
+        mk.d(13, "toolbox", "{\"open\":\"user-b\",\"offset\":65229}", .completed),
+        mk.d(14, "toolbox", "{\"open\":\"user-a\",\"resource\":\"references/other.md\",\"offset\":100}", .completed),
+        mk.d(15, "toolbox", "{\"open\":\"cli-ux-demo\",\"resource\":\"references/registry.md\",\"offset\":0}", .completed),
+        mk.d(16, "toolbox", "{\"open\":\"cli-ux-demo\",\"resource\":\"references/registry.md\",\"offset\":65229}", .completed),
+        mk.d(17, "toolbox", "{\"open\":\"cli-ux-demo\",\"resource\":\"references/registry.md\",\"offset\":65229}", .completed),
+        mk.d(18, "toolbox", "{\"open\":\"cli-ux-demo\",\"resource\":\"references/registry.md\",\"offset\":99999}", .failed),
+        mk.d(19, "toolbox", "{\"open\":\"cli-ux-demo\",\"resource\":\"references/registry.md\",\"offset\":130458}", null),
+        mk.d(20, "skill", "{\"name\":\"legacy\",\"resource\":\"references/registry.md\",\"offset\":0}", .completed),
+        mk.d(21, "skill", "{\"name\":\"legacy\",\"resource\":\"references/registry.md\",\"offset\":500}", .completed),
+        mk.d(22, "read_file", "{\"path\":\"notes.md\",\"offset\":500}", .completed),
+    };
+    var mix_exp = try buildExpandedStyledInterruptible(a, &mix_e, &mix_d, 120, null);
+    defer mix_exp.deinit(a);
+    const want = [_][]const u8{
+        "● Read skill user-a",
+        "● Read skill resource SKILL.md · part 2",
+        "● Read skill resource SKILL.md · part 3",
+        "● Read skill resource SKILL.md · part 2",
+        "● Read skill resource references/other.md · part 2",
+        "● Read skill resource references/registry.md",
+        "● Read skill resource references/registry.md · part 2",
+        "● Read skill resource references/registry.md · part 2",
+        "● Couldn't read references/registry.md",
+        "● Reading skill resource references/registry.md · part 3",
+        "● Read skill resource references/registry.md",
+        "● Read skill resource references/registry.md · part 2",
+        "● Read notes.md",
+    };
+    for (want, 0..) |w, i| try std.testing.expectEqualStrings(w, mix_exp.entry_actions.items[i].override.bytes);
+
+    // Wide UTF-8 resource path stays within cols and preserves " · part 2".
+    const u_e = [_]TranscriptEntry{
+        mk.e(30, "● Read skill resource references/café-日本語-registry.md\n"),
+    };
+    const u_d = [_]ToolDetailRecord{
+        mk.d(30, "toolbox", "{\"open\":\"u\",\"resource\":\"references/café-日本語-registry.md\",\"offset\":4096}", .completed),
+    };
+    for ([_]u16{ 24, 30, 38, 44, 56 }) |cols| {
+        const line = std.mem.trim(u8, try visibleLinesForTest(a, try paintedGroupForTest(a, &u_e, &u_d, cols), cols), "\n");
+        errdefer std.debug.print("utf8 cols={d} line={s}\n", .{ cols, line });
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= cols);
+        try std.testing.expect(std.mem.endsWith(u8, line, " · part 2"));
+    }
+
+    // Fixed-seed fuzz over random pagination streams, outcomes, resets, and narrow widths.
+    var prng = std.Random.DefaultPrng.init(0x5c11_7779);
+    const rng = prng.random();
+    const skills = [_][]const u8{ "alpha", "beta" };
+    const resources = [_][]const u8{ "", "SKILL.md", "references/a.md", "references/long-registry-name.md" };
+    const outcomes = [_]?types.ToolOutcomeKind{ .completed, .completed, .completed, null, .failed, .denied, .cancelled };
+    for (0..32) |_| {
+        const len = rng.intRangeAtMost(usize, 1, 14);
+        var fe = try a.alloc(TranscriptEntry, len);
+        var fd = try a.alloc(ToolDetailRecord, len);
+        var parts = try a.alloc(usize, len);
+        var cur_part: [2][3]usize = @splat(@splat(1));
+        var cur_hi: [2][3]i64 = @splat(@splat(0));
+        for (0..len) |i| {
+            const si = rng.uintLessThan(usize, skills.len);
+            const ri = rng.uintLessThan(usize, resources.len);
+            const rkey: usize = if (ri <= 1) 0 else ri - 1;
+            const off: i64 = switch (rng.uintLessThan(u8, 6)) {
+                0, 1 => 0,
+                2 => cur_hi[si][rkey],
+                else => cur_hi[si][rkey] + rng.intRangeAtMost(i64, 1, 80000),
+            };
+            const out = outcomes[rng.uintLessThan(usize, outcomes.len)];
+            const disp_res = if (resources[ri].len == 0) "SKILL.md" else resources[ri];
+            const verb = if (out == null) "Reading" else switch (out.?) {
+                .completed => "Read",
+                .cancelled => "Cancelled",
+                .denied => "Denied",
+                else => "Failed",
+            };
+            fe[i] = mk.e(@intCast(i + 1), try a.print("● {s} skill resource {s}\n", .{ verb, disp_res }));
+            fd[i] = mk.d(@intCast(i + 1), "toolbox", try a.print("{{\"open\":\"{s}\",\"resource\":\"{s}\",\"offset\":{d}}}", .{ skills[si], resources[ri], off }), out);
+            const ok = (out orelse .completed) == .completed;
+            if (!ok or off <= 0) {
+                parts[i] = 0;
+                if (ok and off <= 0) {
+                    cur_part[si][rkey] = 1;
+                    cur_hi[si][rkey] = 0;
+                }
+            } else {
+                parts[i] = if (off > cur_hi[si][rkey]) cur_part[si][rkey] + 1 else @max(cur_part[si][rkey], 2);
+                if (off > cur_hi[si][rkey]) {
+                    cur_part[si][rkey] = parts[i];
+                    cur_hi[si][rkey] = off;
+                }
+            }
+        }
+        var fexp = try buildExpandedStyledInterruptible(a, fe, fd, 200, null);
+        defer fexp.deinit(a);
+        const cols: u16 = rng.intRangeAtMost(u16, 22, 70);
+        for (0..len) |i| {
+            const suf = if (parts[i] > 1) try a.print(" · part {d}", .{parts[i]}) else "";
+            const line = fexp.entry_actions.items[i].override.bytes;
+            errdefer std.debug.print("fuzz i={d} cols={d} part={d} args={s} out={any} exp={s}\n", .{ i, cols, parts[i], fd[i].arguments_json.?, fd[i].outcome, line });
+            try std.testing.expect(std.mem.find(u8, line, "part 1") == null or (parts[i] >= 10 and std.mem.endsWith(u8, line, suf)));
+            if (parts[i] > 1) try std.testing.expect(std.mem.endsWith(u8, line, suf)) else try std.testing.expect(std.mem.find(u8, line, " · part ") == null);
+            const solo = std.mem.trim(u8, try visibleLinesForTest(a, try paintedGroupForTest(a, fe[i .. i + 1], fd, cols), cols), "\n");
+            errdefer std.debug.print("fuzz solo={s}\n", .{solo});
+            var rows_it = std.mem.splitScalar(u8, solo, '\n');
+            while (rows_it.next()) |row_line| try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row_line) <= cols);
+            if (parts[i] > 1 and cols >= 2 * display_width.visibleWidthIgnoringAnsi(suf)) try std.testing.expect(std.mem.endsWith(u8, firstLineForTest(solo), suf));
+        }
     }
 }
 
@@ -4738,7 +4921,7 @@ test "a row and its Ctrl+O line show a control byte in core's status as its esca
     for (cases) |case| {
         const row = try groupTextForTest(alloc, &.{case.entry}, &.{case.detail});
         defer alloc.free(row);
-        const line = try formatExpandedChild(alloc, case.entry, &case.detail);
+        const line = try formatExpandedChild(alloc, case.entry, &case.detail, &.{});
         defer alloc.free(line);
         errdefer std.debug.print("{s}:\nrow: {f}\nCtrl+O: {f}\n", .{ case.detail.tool_name, text_utils.terminalSafe(row), text_utils.terminalSafe(line) });
         if (case.row) |shown| try std.testing.expectEqualStrings(shown, std.mem.trim(u8, row, "\n"));
@@ -5104,7 +5287,7 @@ test "a web search's Ctrl+O line names its site and all of its words, which core
         .{ .call = webSearchCallForTest(1, "exa_search", "zig 0.17 release notes", "", "", .completed), .line = "● Searched the web for zig 0.17 release notes" },
     };
     for (cases) |case| {
-        const line = try formatExpandedChild(alloc, case.call.entry, &case.call.detail);
+        const line = try formatExpandedChild(alloc, case.call.entry, &case.call.detail, &.{});
         defer alloc.free(line);
         try std.testing.expectEqualStrings(case.line, line);
     }
@@ -7327,6 +7510,7 @@ fn collectStoryRows(
     };
     for (rows.items) |*row| {
         row.launch_command = sessionLaunchCommand(scratch, details, row.detail);
+        row.skill_part = try skillPartNote(scratch, details, row.detail);
         if (row.detail) |record| if (isSessionCheck(scratch, record)) {
             row.turn_ended = turnEndedAfter(entries, row.status_index);
         };
@@ -7337,6 +7521,14 @@ fn collectStoryRows(
 fn skillReadLabel(reading: bool, count: usize) []const u8 {
     if (reading) return if (count == 1) "Reading skill " else "Reading skills ";
     return if (count == 1) "Read skill " else "Read skills ";
+}
+noinline fn skillPartNote(scratch: std.mem.Allocator, details: []const ToolDetailRecord, detail: ?*const ToolDetailRecord) ![]const u8 {
+    const r = detail orelse return "";
+    const off = if ((r.outcome orelse .completed) == .completed and (toolbox.isCall(r.tool_name) or std.mem.eql(u8, r.tool_name, "skill"))) storyArgInt(scratch, r, "offset") orelse 0 else 0;
+    const key = if (off > 0) storyArgString(scratch, r, "open") orelse storyArgString(scratch, r, "location") orelse storyArgString(scratch, r, "name") orelse return "" else return "";
+    var st: struct { usize, i64 } = .{ 2, 0 };
+    for (details) |*p| st = if (p.entry_id < r.entry_id and (p.outcome orelse .completed) == .completed and std.mem.eql(u8, p.tool_name, r.tool_name) and std.mem.eql(u8, storyArgString(scratch, p, "open") orelse storyArgString(scratch, p, "location") orelse storyArgString(scratch, p, "name") orelse "", key) and std.mem.eql(u8, storyArgString(scratch, p, "resource") orelse "SKILL.md", storyArgString(scratch, r, "resource") orelse "SKILL.md")) (if (storyArgInt(scratch, p, "offset")) |po| (if (po <= 0) .{ 2, 0 } else if (po < off and po > st[1]) .{ st[0] + 1, po } else st) else .{ 2, 0 }) else st;
+    return countNote(scratch, " · part ", st[0], "");
 }
 
 /// The skill a toolbox open reads. Like a file name, it needs terminal
@@ -7812,7 +8004,7 @@ fn singleActionText(scratch: std.mem.Allocator, row: *const StoryRow, style: Sum
         .single, .skill, .subagent, .subagent_follow_up, .subagent_wait, .reopened => "",
     };
     const failed_note = if (row.failed_changes > 0) try countNote(scratch, " · ", row.failed_changes, " failed") else "";
-    const tail = if (search_text) |search| try std.mem.concat(scratch, u8, &.{ search.sites, suffix }) else try std.mem.concat(scratch, u8, &.{ suffix, failed_note });
+    const tail = if (search_text) |search| try std.mem.concat(scratch, u8, &.{ search.sites, suffix }) else try std.mem.concat(scratch, u8, &.{ row.skill_part, suffix, failed_note });
     return .{
         .display = if (tail.len == 0) display else try std.mem.concat(scratch, u8, &.{ display, tail }),
         .body = display,
@@ -11077,6 +11269,7 @@ pub fn formatExpandedChild(
     alloc: std.mem.Allocator,
     entry: TranscriptEntry,
     detail: ?*const ToolDetailRecord,
+    details: []const ToolDetailRecord,
 ) ![]u8 {
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
     defer mem_utils.deinit_arena(scratch_state);
@@ -11111,7 +11304,7 @@ pub fn formatExpandedChild(
         ui_render.reset_style
     else
         "";
-    const child = try std.mem.concat(scratch, u8, &.{ marker, marker_reset, " ", display_phrase });
+    const child = try std.mem.concat(scratch, u8, &.{ marker, marker_reset, " ", display_phrase, if (skill == null) try skillPartNote(scratch, details, detail) else "" });
     const accented = if (try entryShowsDiffStats(scratch, detail))
         try accentTrailingDiffStats(scratch, child, "")
     else
@@ -11142,7 +11335,7 @@ test "expanded subagent row preserves status continuation" {
         .tool_name = @constCast("subagent"),
         .activity_kind = .subagent,
     };
-    const row = try formatExpandedChild(alloc, entry, &detail);
+    const row = try formatExpandedChild(alloc, entry, &detail, &.{});
     defer alloc.free(row);
 
     try std.testing.expectEqualStrings(
@@ -11168,7 +11361,7 @@ fn installExpandedGroup(
         const entry_id = toolStatusEntryId(entry) orelse continue;
         const detail = detailForEntry(details, detail_indices, entry_id);
         // The projection owns the line from here, and frees it on failure.
-        try projection.setOwnedOverride(alloc, status_index, .tool_status, try formatExpandedChild(alloc, entry, detail));
+        try projection.setOwnedOverride(alloc, status_index, .tool_status, try formatExpandedChild(alloc, entry, detail, details));
     }
 }
 
