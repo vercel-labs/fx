@@ -987,7 +987,8 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/artifacts"
 
-          if grep -Fq "\"pathname\":\"cli/dev/${RELEASE_SHA}/SHA256SUMS\"" <<< "$(curl -fsS -H "Authorization: Bearer ${BLOB_READ_WRITE_TOKEN}" -H "x-api-version: 7" "https://blob.vercel-storage.com/?prefix=cli/dev/${RELEASE_SHA}/SHA256SUMS&limit=5" || true)"; then echo "Already published for ${RELEASE_SHA}"; exit 0; fi
+          list=$(curl -fsS --connect-timeout 20 --max-time 30 -H "Authorization: Bearer ${BLOB_READ_WRITE_TOKEN}" -H "x-api-version: 7" "https://blob.vercel-storage.com/?prefix=cli/dev/${RELEASE_SHA}/SHA256SUMS&limit=5")
+          printf '%s' "$list" | jq -e '.blobs | type == "array"' >/dev/null; if printf '%s' "$list" | jq -e --arg p "cli/dev/${RELEASE_SHA}/SHA256SUMS" '.blobs[]? | select(.pathname == $p)' >/dev/null; then echo "Already published for ${RELEASE_SHA}"; exit 0; fi
           for p in linux-aarch64 linux-x86_64 macos-aarch64 macos-x86_64; do sha256sum --check "fx-${p}.tar.gz.sha256"; done
           for FILE in fx-linux-aarch64.tar.gz fx-linux-x86_64.tar.gz fx-macos-aarch64.tar.gz fx-macos-x86_64.tar.gz fx-linux-aarch64.tar.gz.sha256 fx-linux-x86_64.tar.gz.sha256 fx-macos-aarch64.tar.gz.sha256 fx-macos-x86_64.tar.gz.sha256 SHA256SUMS.sig SHA256SUMS; do
             [ -f "$FILE" ] || exit 1

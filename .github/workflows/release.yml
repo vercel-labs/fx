@@ -828,6 +828,7 @@ jobs:
       linux-aarch64-artifact-id: ${{ steps.ids.outputs.linux-aarch64-artifact-id }}
       linux-x86_64-artifact-id: ${{ steps.ids.outputs.linux-x86_64-artifact-id }}
       macos-arm64-artifact-id: ${{ steps.ids.outputs.macos-arm64-artifact-id }}
+      archives_sha256: ${{ steps.guard.outputs.archives_sha256 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -880,6 +881,7 @@ jobs:
           path: ${{ runner.temp }}/manifests/aarch64-macos
 
       - name: Verify release archives against qualified PGSO manifests
+        id: guard
         env:
           RELEASE_VERSION: ${{ needs.check-version.outputs.version }}
           INTEL_SHA256: ${{ needs.build-macos-x86_64.outputs.sha256 }}
@@ -893,6 +895,7 @@ jobs:
             --commit "$GITHUB_SHA" \
             --version "$RELEASE_VERSION" \
             --mode "$PGSO_MODE"
+          echo "archives_sha256=$(cd "$RUNNER_TEMP/archives" && sha256sum fx-*.tar.gz | LC_ALL=C sort | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
   sign-release:
     needs: [check-version, verify-release]
@@ -917,7 +920,8 @@ jobs:
         env:
           FX_SIGNING_KEY_BASE64: ${{ secrets.FX_RELEASE_SIGNING_KEY_BASE64 }}
           VERSION: ${{ needs.check-version.outputs.version }}
-        run: ./scripts/sign-release.sh "$RUNNER_TEMP/archives" "$RUNNER_TEMP/sigs" stable "$VERSION" "${VERSION#v}" 0 && printf 'sums_sha256=%s\nsig_sha256=%s\n' "$(sha256sum "$RUNNER_TEMP/sigs/SHA256SUMS" | cut -d' ' -f1)" "$(sha256sum "$RUNNER_TEMP/sigs/SHA256SUMS.sig" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          EXPECTED_ARCHIVES_SHA256: ${{ needs.verify-release.outputs.archives_sha256 }}
+        run: '[[ "$EXPECTED_ARCHIVES_SHA256" =~ ^[0-9a-f]{64}$ ]] && test "$(cd "$RUNNER_TEMP/archives" && sha256sum fx-*.tar.gz | LC_ALL=C sort | sha256sum | cut -d" " -f1)" = "$EXPECTED_ARCHIVES_SHA256" && ./scripts/sign-release.sh "$RUNNER_TEMP/archives" "$RUNNER_TEMP/sigs" stable "$VERSION" "${VERSION#v}" 0 && printf "sums_sha256=%s\nsig_sha256=%s\n" "$(sha256sum < "$RUNNER_TEMP/sigs/SHA256SUMS" | cut -d" " -f1)" "$(sha256sum < "$RUNNER_TEMP/sigs/SHA256SUMS.sig" | cut -d" " -f1)" >> "$GITHUB_OUTPUT"'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-signatures
@@ -990,11 +994,12 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: release-signatures
-          path: ${{ runner.temp }}/archives
+          path: ${{ runner.temp }}/sigs
       - env:
           SUMS: ${{ needs.sign-release.outputs.sums_sha256 }}
           SIG: ${{ needs.sign-release.outputs.sig_sha256 }}
-        run: printf '%s  %s\n' "$SUMS" SHA256SUMS "$SIG" SHA256SUMS.sig | (cd "$RUNNER_TEMP/archives" && sha256sum -c -)
+          VERSION: ${{ needs.check-version.outputs.version }}
+        run: '[[ "$SUMS" =~ ^[0-9a-f]{64}$ && "$SIG" =~ ^[0-9a-f]{64}$ && "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] && printf "%s  %s\n" "$SUMS" SHA256SUMS "$SIG" SHA256SUMS.sig | (cd "$RUNNER_TEMP/sigs" && sha256sum --strict -c -) && test "$(wc -l < "$RUNNER_TEMP/sigs/SHA256SUMS")" -eq 5 && test "$(head -n 1 "$RUNNER_TEMP/sigs/SHA256SUMS")" = "# fx-checksums-v1 channel=stable ref=${VERSION} version=${VERSION#v} build=0" && sed "1d;s|  ${VERSION//./\\.}/|  |" "$RUNNER_TEMP/sigs/SHA256SUMS" | (cd "$RUNNER_TEMP/archives" && sha256sum --strict -c -) && cp -- "$RUNNER_TEMP/sigs/SHA256SUMS" "$RUNNER_TEMP/sigs/SHA256SUMS.sig" "$RUNNER_TEMP/archives/"'
 
       - name: Create git tag
         env:

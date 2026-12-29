@@ -2,21 +2,16 @@
 set -euo pipefail; set +x; export LC_ALL=C; umask 077; shopt -s nullglob
 emit() { [ -z "${FX_SIGN_TRACE_LOG:-}" ] || printf '{"v":"sign.v1","event":"%s"}\n' "$1" 2>/dev/null >> "$FX_SIGN_TRACE_LOG" || true; }
 die() { emit sign.error; printf 'sign-release: %s\n' "$1" >&2; exit 1; }
-[ "$#" -eq 6 ] || die "usage"
-dir=$1 out=$2 ch=$3 ref=$4 ver=$5 build=$6 work=""
-[[ -n "$out" && "$out" != -* && ! -L "$out" ]] || die "bad out"
-trap 'rm -rf -- ${work:+"$work"} "$out/.SHA256SUMS.$$" "$out/.SHA256SUMS.sig.$$"' EXIT
-emit sign.start
-sv='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; dr='^dev/[0-9a-f]{40}$'
+[ "$#" -eq 6 ] || die "usage"; dir=$1 out=$2 ch=$3 ref=$4 ver=$5 build=$6 work=""
+[[ -n "$out" && "$out" != -* && ! -L "$out" ]] || die "bad out"; trap 'rm -rf -- ${work:+"$work"} "$out/.SHA256SUMS.$$" "$out/.SHA256SUMS.sig.$$"' EXIT
+emit sign.start; sv='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; dr='^dev/[0-9a-f]{40}$'
 [[ -d "$dir" && ! -L "$dir" && "$ver" =~ $sv ]] || die "bad args"
 case "$ch" in
   stable) [[ "$ref" == "v$ver" && "$build" == "0" ]] || die "bad stable args" ;;
   dev) [[ "$ref" =~ $dr && "$build" =~ ^[1-9][0-9]*$ && ${#build} -le 10 && $((10#$build)) -le 4294967295 ]] || die "bad dev args" ;;
   *) die "bad channel" ;; esac
-ssl="${FX_SIGNING_OPENSSL_BIN:-openssl}"
-case "$("$ssl" pkeyutl -help 2>&1 || true) " in *[[:space:]]-rawin[[:space:]]*) ;; *) die "openssl lacks -rawin" ;; esac
-tars=("$dir"/fx-*.tar.gz); sums=("$dir"/fx-*.tar.gz.sha256); rows=()
-(( ${#tars[@]} == 4 && ${#sums[@]} == 4 )) || die "expected 4 tarballs and sidecars"
+ssl="${FX_SIGNING_OPENSSL_BIN:-openssl}"; case "$("$ssl" pkeyutl -help 2>&1 || true) " in *[[:space:]]-rawin[[:space:]]*) ;; *) die "openssl lacks -rawin" ;; esac
+tars=("$dir"/fx-*.tar.gz); sums=("$dir"/fx-*.tar.gz.sha256); rows=(); (( ${#tars[@]} == 4 && ${#sums[@]} == 4 )) || die "expected 4 tarballs and sidecars"
 for p in linux-aarch64 linux-x86_64 macos-aarch64 macos-x86_64; do
   name="fx-$p.tar.gz"; f="$dir/$name"; s="$f.sha256"; re="^([0-9a-f]{64})  ${name//./\\.}$"
   [[ ! -L "$f" && -f "$f" && ! -L "$s" && -f "$s" ]] || die "missing $name"
