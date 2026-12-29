@@ -3,6 +3,7 @@
 //! Hook trust keeps its approval rule on top.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const collections = @import("../shared/collections.zig");
 const io_mod = @import("../shared/io.zig");
@@ -346,14 +347,32 @@ const OpenRegularError = error{ FileNotFound, NotRegular, Changed, Unreadable };
 /// fx stats the path and refuses anything that is not a regular file. The shared open
 /// (`io_mod.openExistingReadOnlyRegularFile`) opens with O_NONBLOCK and checks the descriptor's
 /// kind, so a path swapped for a FIFO after the stat opens at once. This adds the identity
-/// check: a file swapped in between is refused, not read. The caller closes the file.
+/// check: a file swapped in between is not read. Another fx that saves replaces the file, so
+/// fx starts again with every check, and refuses a path that changes each time. The caller
+/// closes the file.
 fn openRegular(file_path: []const u8) OpenRegularError!OpenedRegular {
+    var attempt: usize = 1;
+    while (true) : (attempt += 1) {
+        return openRegularOnce(file_path) catch |err| {
+            if (err == error.Changed and attempt < max_open_attempts) continue;
+            return err;
+        };
+    }
+}
+
+const max_open_attempts = 8;
+
+/// Test only: runs between the stat and the open of `openRegularOnce`.
+var before_open_for_test: if (builtin.is_test) ?*const fn (path: []const u8) void else void = if (builtin.is_test) null else {};
+
+fn openRegularOnce(file_path: []const u8) OpenRegularError!OpenedRegular {
     const io = io_mod.getIo();
     const before = pathing.pathIdentity(file_path) catch |err| switch (err) {
         error.FileNotFound => return error.FileNotFound,
         else => return error.Unreadable,
     };
     if (before.kind != .file) return error.NotRegular;
+    if (comptime builtin.is_test) if (before_open_for_test) |swap| swap(file_path);
 
     // A symlink at the path is followed, as this open has always done.
     const file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), file_path, .follow) catch |err| switch (err) {
@@ -394,7 +413,7 @@ fn openRefusal(file_path: []const u8, err: OpenRegularError) ?LoadError {
 
 /// Reads the trust file. A missing file is an empty store. A file that group or others can
 /// write is refused (TrustFileUnsafe), so another account cannot add trust. A file that
-/// changes while fx opens it, or that cannot be read, is unreadable (TrustFileUnreadable).
+/// changes each time fx opens it, or that cannot be read, is unreadable (TrustFileUnreadable).
 /// A path that is not a regular file, such as a FIFO or a folder, is refused
 /// (TrustFileNotRegular) without a read, so it never blocks fx.
 pub fn load(alloc: std.mem.Allocator, file_path: []const u8) LoadError!Store {
@@ -1226,6 +1245,51 @@ test "a trust file that is a FIFO is refused at once, without waiting for a writ
     try std.testing.expectError(error.TrustFileNotRegular, load(alloc, fixture.file_path));
 }
 
+/// Replaces the trust file as a save of another fx does, `left` times.
+const Swap = struct {
+    var left: usize = 0;
+    var ran: usize = 0;
+
+    fn run(file_path: []const u8) void {
+        if (left == 0) return;
+        left -= 1;
+        ran += 1;
+        io_mod.writeFileAtomic(std.testing.allocator, file_path, "{\"version\":1,\"folders\":[\"/new\"]}") catch unreachable;
+        std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), file_path, std.Io.File.Permissions.fromMode(0o600), .{}) catch unreachable;
+    }
+};
+
+test "a save of another fx while fx opens the trust file gives the new file" {
+    const alloc = std.testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    try writeFixture(alloc, fixture.file_path, "{\"version\":1,\"folders\":[\"/old\"]}");
+    Swap.left = 2;
+    Swap.ran = 0;
+    before_open_for_test = &Swap.run;
+    defer before_open_for_test = null;
+
+    var store = try load(alloc, fixture.file_path);
+    defer store.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), Swap.ran);
+    try std.testing.expect(store.isFolderTrusted("/new"));
+    try std.testing.expect(!store.isFolderTrusted("/old"));
+}
+
+test "a trust file that changes at every open is refused" {
+    const alloc = std.testing.allocator;
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    try writeFixture(alloc, fixture.file_path, "{\"version\":1,\"folders\":[\"/old\"]}");
+    Swap.left = std.math.maxInt(usize);
+    Swap.ran = 0;
+    before_open_for_test = &Swap.run;
+    defer before_open_for_test = null;
+
+    try std.testing.expectError(error.TrustFileUnreadable, load(alloc, fixture.file_path));
+    try std.testing.expectEqual(@as(usize, max_open_attempts), Swap.ran);
+}
+
 test "an open that finds the file changed reads as unreadable, not as group-writable" {
     try std.testing.expectEqual(@as(?LoadError, error.TrustFileUnreadable), openRefusal("/hooks-trust.json", error.Changed));
     try std.testing.expectEqual(@as(?LoadError, error.TrustFileNotRegular), openRefusal("/hooks-trust.json", error.NotRegular));
@@ -1352,7 +1416,7 @@ test "a regular lock file is created, taken, and released for the next writer" {
 }
 
 test "a FIFO lock file fails the lock at once, and the lock open never waits for a reader" {
-    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fixture = try Fixture.init(alloc);
     defer fixture.deinit(alloc);
