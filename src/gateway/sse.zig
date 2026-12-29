@@ -52,6 +52,7 @@ pub const Reader = struct {
     line: std.ArrayList(u8) = .empty,
     data: std.ArrayList(u8) = .empty,
     total_bytes: usize = 0,
+    ignored_count: usize = 0,
     first_line: bool = true,
     skip_lf: bool = false,
 
@@ -78,7 +79,7 @@ pub const Reader = struct {
             const line = if (self.first_line and std.mem.startsWith(u8, raw, "\xef\xbb\xbf")) raw[3..] else raw;
             self.first_line = false;
             switch (classify(line)) {
-                .ignored => {},
+                .ignored => self.ignored_count +|= 1,
                 .boundary => if (saw_data) {
                     if (self.progress) |progress| progress.mark_fn(progress.context);
                     return self.data.items;

@@ -1693,6 +1693,8 @@ const ConnectedRequestWatch = struct {
     /// Boot-clock timestamp (ms) of the latest request send or received bytes,
     /// used to size macOS keepalive probes after a route or wake event.
     last_activity_boot_ms: atomic_value.Value(i64) = .init(0),
+    /// Number of stream progress callbacks recorded on the consume thread.
+    progress_marks: usize = 0,
     stage_sink: ?agent_stream_provider.StageSink = null,
     stage: std.atomic.Value(agent_stream_provider.TransportStage) = .init(.sending),
     timing: ResponseHeadTiming,
@@ -1809,6 +1811,21 @@ const ConnectedRequestWatch = struct {
         const now_ns = std.Io.Clock.Timestamp.now(zio, .awake).raw.toNanoseconds();
         self.last_progress_ms.store(@intCast(@divFloor(now_ns, std.time.ns_per_ms)), .seq_cst);
         self.last_activity_boot_ms.store(bootMilliTimestamp(zio), .release);
+    }
+
+    const max_logged_stream_progress: usize = 64;
+
+    fn progress(self: *ConnectedRequestWatch) sse.Progress {
+        return .{ .context = self, .mark_fn = markProgress };
+    }
+
+    fn markProgress(context: *anyopaque) void {
+        const state: *ConnectedRequestWatch = @ptrCast(@alignCast(context));
+        state.markStreamProgress();
+        state.progress_marks +|= 1;
+        if (state.progress_marks <= max_logged_stream_progress) {
+            debug_trace.logf("sse", "event=stream_progress count={d}", .{state.progress_marks});
+        }
     }
 
     /// Positive-evidence stall: the head arrived, then the stream went silent
@@ -4543,12 +4560,7 @@ pub const ConnectionWatch = struct {
 
     /// Progress hook for the body's `sse.Reader`. Borrows `self`.
     pub fn progress(self: *ConnectionWatch) sse.Progress {
-        return .{ .context = &self.state, .mark_fn = markProgress };
-    }
-
-    fn markProgress(context: *anyopaque) void {
-        const state: *ConnectedRequestWatch = @ptrCast(@alignCast(context));
-        state.markStreamProgress();
+        return self.state.progress();
     }
 
     /// The error to report for a failed read: the watch's own cause, such as
