@@ -834,12 +834,13 @@ test "processQueuedPrompt retains cancelled command replay in interrupted histor
         .available => |value| value,
         .unavailable => return error.TestExpectedReplay,
     };
-    const page = try command_replay_store.readAgentPageManaged(
+    const page = try command_replay_store.readAgentPageManagedWithCap(
         alloc,
         &capability,
         descriptor.handle,
         1,
         4096,
+        @import("../../../tooling/tool_result_limits.zig").default_max_tool_result_bytes,
     );
     defer alloc.free(page);
     try std.testing.expect(

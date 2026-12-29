@@ -62,7 +62,6 @@ pub const HandlerResult = struct {
     hook_id: []const u8,
     on_failure: OnFailure = .proceed,
     result: Result,
-    duration_ms: u64 = 0,
 };
 
 /// What a notice tells the user. Message is a hook's system message; failure is a hook

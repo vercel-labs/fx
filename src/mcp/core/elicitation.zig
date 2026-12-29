@@ -76,9 +76,6 @@ pub const Output = struct {
     ignored: bool = false,
     /// The elicitation the step was about, numbered from 1; 0 for none.
     n: u32 = 0,
-    slot: ?u8 = null,
-    /// Form content failed the schema: nothing changed, the host hears why.
-    refused: bool = false,
     sent: Sent = .none,
 
     pub fn effects(out: *const Output) []const Effect {
@@ -132,7 +129,6 @@ pub const Table = struct {
                 if (a.readable and declared and open != null) {
                     const slot: u8 = @intCast(open.?);
                     t.slots[slot] = .{ .used = true, .n = t.last, .origin = a.origin, .mode = a.mode, .eid = a.eid };
-                    out.slot = slot;
                     out.emit(.{ .show = slot });
                 } else if (a.origin == .request) {
                     out.sent = .@"error";
@@ -144,13 +140,9 @@ pub const Table = struct {
                 // The one the host answered, even when it is gone.
                 out.n = a.id.n;
                 const s = t.find(a.id) orelse return ignore(out);
-                out.slot = a.id.slot;
                 if (s.phase != .shown) return ignore(out);
                 const content = a.action == .accept and s.mode == .form;
-                if (content and !a.valid) {
-                    out.refused = true;
-                    return;
-                }
+                if (content and !a.valid) return;
                 if (s.origin == .request) {
                     out.sent = if (content) .content else switch (a.action) {
                         .accept => .accept,
@@ -174,7 +166,6 @@ pub const Table = struct {
                 const slot = maybe orelse return ignore(out);
                 const s = t.held(slot) orelse return ignore(out);
                 out.n = s.n;
-                out.slot = slot;
                 if (s.phase != .shown or s.origin != .request) return ignore(out);
                 out.emit(.{ .withdraw = slot });
                 t.free(slot, out);
@@ -193,7 +184,6 @@ pub const Table = struct {
                 const slot = maybe orelse return ignore(out);
                 const s = t.held(slot) orelse return ignore(out);
                 out.n = s.n;
-                out.slot = slot;
                 if (s.phase == .shown and s.mode == .url and s.eid) {
                     // Kept for the host's acceptance.
                     s.early = true;
@@ -206,7 +196,7 @@ pub const Table = struct {
         }
     }
 
-    pub fn held(t: *Table, slot: u8) ?*Slot {
+    fn held(t: *Table, slot: u8) ?*Slot {
         if (slot >= max_pending or !t.slots[slot].used) return null;
         return &t.slots[slot];
     }
@@ -276,7 +266,7 @@ const World = struct {
     fn check(w: *World, t: *const Table, before: *const Table, event: Event, out: *const Output) !void {
         if (out.n >= max_n) return;
         // The host accepted a url one with an id, answered or not.
-        if (event == .answered and !out.ignored and !out.refused and event.answered.action == .accept) {
+        if (event == .answered and !out.ignored and event.answered.action == .accept) {
             const slot = before.slots[event.answered.id.slot];
             if (slot.mode == .url and slot.eid) w.accepted_url[slot.n] = true;
         }
@@ -318,7 +308,7 @@ const World = struct {
             },
             .release => {},
         };
-        if (event == .completed and !out.ignored and before.slots[out.slot.?].phase == .shown) w.early[out.n] = true;
+        if (event == .completed and !out.ignored and before.slots[event.completed.?].phase == .shown) w.early[out.n] = true;
         // EarlyCompletionTold.
         if (w.early[out.n] and w.accepted_url[out.n]) try testing.expectEqual(@as(u8, 1), w.told[out.n]);
         for (w.sends) |count| try testing.expect(count <= 1); // AnsweredOnce
@@ -331,13 +321,14 @@ const World = struct {
                 var open = false;
                 for (before.slots) |s| open = open or !s.used;
                 const declared = if (a.mode == .form) t.config.form else t.config.url;
-                try testing.expectEqual(a.readable and declared and open, out.slot != null);
-                if (a.origin == .request) try testing.expect(out.slot != null or out.sent == .@"error");
+                const shown = out.effect_count > 0 and out.effect_buffer[0] == .show;
+                try testing.expectEqual(a.readable and declared and open, shown);
+                if (a.origin == .request) try testing.expect(shown or out.sent == .@"error");
             },
             .answered => |a| if (a.id.slot < max_pending and before.slots[a.id.slot].used and before.slots[a.id.slot].n == a.id.n and before.slots[a.id.slot].phase == .shown) {
                 const s = before.slots[a.id.slot];
                 if (a.action == .accept and s.mode == .form and !a.valid) {
-                    try testing.expect(out.refused and out.effect_count == 0);
+                    try testing.expect(!out.ignored and out.effect_count == 0 and t.slots[a.id.slot].used and t.slots[a.id.slot].phase == .shown);
                 } else try testing.expect(!t.slots[a.id.slot].used or t.slots[a.id.slot].phase == .waiting);
             } else try testing.expect(out.ignored and out.effect_count == 0),
             .session_ended => for (t.slots) |s| try testing.expect(!s.used),
@@ -424,7 +415,7 @@ test "a form request is shown, answered once with its content, and freed" {
     try testing.expectEqualSlices(Effect, &.{.{ .show = 0 }}, out.effects());
     out = .{};
     t.step(.{ .answered = .{ .id = .{ .slot = 0, .n = 1 }, .action = .accept, .valid = false } }, &out);
-    try testing.expect(out.refused and out.effect_count == 0 and t.slots[0].used);
+    try testing.expect(!out.ignored and out.effect_count == 0 and t.slots[0].used and t.slots[0].phase == .shown);
     out = .{};
     t.step(.{ .answered = .{ .id = .{ .slot = 0, .n = 1 }, .action = .accept, .valid = true } }, &out);
     try testing.expectEqualSlices(Effect, &.{ .{ .send = .{ .slot = 0, .action = .accept, .content = true } }, .{ .release = 0 } }, out.effects());

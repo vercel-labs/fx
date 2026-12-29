@@ -10,7 +10,7 @@ const io_mod = @import("../shared/io.zig");
 pub const Access = workspace_access.WorkspaceAccess;
 pub const AccessScope = workspace_access.AccessScope;
 pub const Error = workspace_access.Error;
-pub const UpgradeLaunchError = workspace_access.UpgradeLaunchError;
+const UpgradeLaunchError = workspace_access.UpgradeLaunchError;
 pub const FileCompletionError = file_index.SearchError || path_completion.Error;
 
 pub const State = struct {
@@ -219,7 +219,7 @@ test "file picker scope retry uses installed epoch and rejects old served rows" 
     };
     var app: App = .{};
     defer app.file_index.deinit(alloc);
-    try app.file_index.buildFromRaw(alloc, "old.txt\x00");
+    try app.file_index.buildFromCandidates(alloc, &.{.{ .path = "old.txt", .kind = .file }});
     const revision = app.file_index.readableRevision();
     var results: [1]file_index.SearchResult = undefined;
     var spans: [8]file_index.MatchSpan = undefined;
