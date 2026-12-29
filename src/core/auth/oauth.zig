@@ -1,6 +1,7 @@
 const std = @import("std");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const browser_callback = @import("browser_callback.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const secret = @import("secret.zig");
@@ -406,15 +407,25 @@ pub fn revokeToken(
     var writer: std.Io.Writer.Allocating = .init(wiping.allocator());
     defer writer.deinit();
     try writeRevocationForm(&writer.writer, client_id, token, token_type_hint);
-    const bytes = try fetchJson(
-        alloc,
-        transport,
-        .post_form,
-        endpoint,
-        writer.written(),
+    var response = try transport.execute(alloc, .{
+        .method = .post_form,
+        .url = endpoint,
+        .payload = writer.written(),
+    });
+    defer response.deinit(alloc);
+    const redirected = response.redirected();
+    const ok = !redirected and response.disposition == .accepted;
+    debug_trace.eventf(
+        "auth",
+        "oauth_revoke_result",
         .{},
+        "v=1 status={d} ok={}",
+        .{ response.status, ok },
     );
-    secret.zeroAndFree(alloc, bytes);
+    if (redirected) return OAuthError.OAuthRequestFailed;
+    if (ok) return;
+    try mapOAuthHttpError(alloc, response.body);
+    return OAuthError.OAuthRequestFailed;
 }
 
 fn writeRevocationForm(
