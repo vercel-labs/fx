@@ -244,18 +244,6 @@ async function runAcp(t: Root, gw: Gw, host: string) {
     proc.kill("SIGKILL");
   }
 }
-async function expectBlocked(t: Root, gw: Gw, cloudFile: string) {
-  const r = await runFx(["ask", "--auto", "--json", "--no-save", "run tool"], {
-    cwd: t.ws,
-    env: { ...envFor(t, gw, "a12"), FX_CLOUD_FILE: cloudFile },
-    timeoutMs: DEADLINE,
-  });
-  const log = existsSync(t.log) ? readFileSync(t.log, "utf8") : "";
-  expect(r.timedOut).toBe(true);
-  expect(log).toContain("BLOCKED ");
-  expect(log).toContain(`pol=0 path=${cloudFile}`);
-  expect(toolTexts(gw).length).toBe(0);
-}
 describe.skipIf(!DARWIN)("cloud files under the dataless policy", () => {
   test.skipIf(!tmuxAvailable())(
     "app in a pty ends a turn with cloud tools",
@@ -356,12 +344,21 @@ describe.skipIf(!DARWIN)("cloud files under the dataless policy", () => {
     },
     T,
   );
-  const denyShell = {
-    hooks: { PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", command: "echo no >&2; exit 2" }] }] },
-  };
-  async function trustHook(t: Root) {
+  const denyShell = (hookRan: string) => ({
+    hooks: {
+      PreToolUse: [
+        {
+          id: "deny-shell",
+          tool: "shell",
+          command: "/bin/sh",
+          args: ["-c", `: > '${hookRan}'; echo no >&2; exit 2`],
+        },
+      ],
+    },
+  });
+  async function trustHook(t: Root, hookRan: string) {
     mkdirSync(join(t.ws, ".fx"), { recursive: true });
-    writeFileSync(join(t.ws, ".fx", "hooks.json"), JSON.stringify(denyShell));
+    writeFileSync(join(t.ws, ".fx", "hooks.json"), JSON.stringify(denyShell(hookRan)));
     writeFileSync(
       join(t.home, ".fx", "settings.json"),
       JSON.stringify({
@@ -388,12 +385,25 @@ describe.skipIf(!DARWIN)("cloud files under the dataless policy", () => {
     "a turn reads a cloud hook file with the default policy before a tool runs",
     async () => {
       const t = makeRoot("a12-hook"),
-        marker = join(t.ws, "ran.txt");
-      await trustHook(t);
+        marker = join(t.ws, "ran.txt"),
+        hookRan = join(t.ws, "hook-ran.txt");
+      await trustHook(t, hookRan);
       const hooks = join(t.ws, ".fx", "hooks.json"),
         gw = gateway("shell", marker);
-      await expectBlocked(t, gw, hooks);
+      const r = await runFx(["ask", "--auto", "--json", "--no-save", "run tool"], {
+        cwd: t.ws,
+        env: { ...envFor(t, gw, "a12-hook"), FX_CLOUD_FILE: hooks, FX_CLOUD_OK: "1" },
+        timeoutMs: T,
+      });
+      const log = existsSync(t.log) ? readFileSync(t.log, "utf8") : "";
+      expect(r.timedOut).toBe(false);
+      expect(r.code).toBe(0);
+      expect(gw.requests.length).toBeGreaterThan(0);
+      expect(existsSync(hookRan)).toBe(true);
       expect(existsSync(marker)).toBe(false);
+      expect(log).toContain("READ ");
+      expect(log).not.toContain("OFF ");
+      expect(log).toContain(`pol=0 path=${hooks}`);
     },
     T,
   );
@@ -401,13 +411,26 @@ describe.skipIf(!DARWIN)("cloud files under the dataless policy", () => {
     "a turn reads a cloud trust file with the default policy before a hook runs",
     async () => {
       const t = makeRoot("a12-trust"),
-        marker = join(t.ws, "ran.txt");
-      await trustHook(t);
+        marker = join(t.ws, "ran.txt"),
+        hookRan = join(t.ws, "hook-ran.txt");
+      await trustHook(t, hookRan);
       const trust = join(t.home, ".fx", "hooks-trust.json"),
         gw = gateway("shell", marker);
       expect(existsSync(trust)).toBe(true);
-      await expectBlocked(t, gw, trust);
+      const r = await runFx(["ask", "--auto", "--json", "--no-save", "run tool"], {
+        cwd: t.ws,
+        env: { ...envFor(t, gw, "a12-trust"), FX_CLOUD_FILE: trust, FX_CLOUD_OK: "1" },
+        timeoutMs: T,
+      });
+      const log = existsSync(t.log) ? readFileSync(t.log, "utf8") : "";
+      expect(r.timedOut).toBe(false);
+      expect(r.code).toBe(0);
+      expect(gw.requests.length).toBeGreaterThan(0);
+      expect(existsSync(hookRan)).toBe(true);
       expect(existsSync(marker)).toBe(false);
+      expect(log).toContain("READ ");
+      expect(log).not.toContain("OFF ");
+      expect(log).toContain(`pol=0 path=${trust}`);
     },
     T,
   );
