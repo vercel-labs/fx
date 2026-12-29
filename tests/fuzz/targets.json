@@ -1931,6 +1931,12 @@
       "module": "fx",
       "test": "ignore_parse parses and matches without crashing or hanging on fuzzed bytes",
       "iterations": 200000
+    },
+    {
+      "name": "retry_cause_detail",
+      "module": "fx",
+      "test": "retry_cause_detail extracts bounded non-stage prefix without crashing on fuzzed bytes",
+      "iterations": 200000
     }
   ]
 }

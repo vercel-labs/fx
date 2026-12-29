@@ -1114,6 +1114,19 @@ pub fn appOf(comptime App: type, agent: *@FieldType(App, "main_agent")) *App {
     return @alignCast(@fieldParentPtr("main_agent", agent));
 }
 
+fn isRetryingStatus(rr: *const types.RouteRecoveryStatus) bool {
+    return !rr.safety_review and (rr.kind == .waiting or (rr.kind == .retrying and rr.own_resend));
+}
+
+fn retryCauseDetail(text: []const u8) []const u8 {
+    const cut = std.mem.find(u8, text, " \u{b7} ") orelse return "";
+    const head = text[0..cut];
+    if (std.mem.startsWith(u8, head, "Connecting (") or
+        std.mem.startsWith(u8, head, "Sending (") or
+        std.mem.startsWith(u8, head, "Waiting for reply (")) return "";
+    return head;
+}
+
 fn earliestPositive(a: i64, b: i64) i64 {
     if (a > 0 and b > 0) return @min(a, b);
     return if (a > 0) a else b;
@@ -3303,7 +3316,24 @@ pub fn Runtime(comptime App: type) type {
                 .monitors = monitor_act.count,
                 .reminders = monitor_act.reminders,
                 .since_ms = earliestPositive(subagent_since, monitor_since),
+                .problem = if (subagent_count > 0) summarizeSubagentProblem(app, screen) else null,
             };
+        }
+
+        fn summarizeSubagentProblem(app: *App, owner: @TypeOf(agents.screenAgentOf(app))) ?activity_status.SubagentProblem {
+            var count: u16 = 0;
+            var detail: []const u8 = "";
+            for (app.child_agents.items) |child| {
+                if (!ownSubagentWorking(app, owner, child)) continue;
+                const rr = switch (screenOf(app, child).transcript.notebook.worker_status) {
+                    .route_recovery => |*status| &status.status,
+                    else => continue,
+                };
+                if (!isRetryingStatus(rr)) continue;
+                count +|= 1;
+                if (detail.len == 0) detail = retryCauseDetail(rr.text.slice());
+            }
+            return if (count > 0) .{ .kind = .retrying, .count = count, .detail = detail } else null;
         }
 
         /// The footer note for hidden instances whose turns ended since they
@@ -7365,4 +7395,61 @@ test "full transcript screen isolation: attach clears while visitScreen preserve
     try std.testing.expect(app.shell.full_transcript_installed_page_retired);
     try std.testing.expect(task.cancel_requested.load(.acquire));
     try std.testing.expectEqual(reports_before, input_loop_guard.reportCountForTest());
+}
+
+test "retryCauseDetail extracts cause prefix and drops stage labels and bare retries" {
+    try std.testing.expectEqualStrings("Gateway error", retryCauseDetail("Gateway error \u{b7} in 3s (try 2)"));
+    try std.testing.expectEqualStrings("Rate limited", retryCauseDetail("Rate limited \u{b7} retrying (try 3)"));
+    try std.testing.expectEqualStrings("Offline", retryCauseDetail("Offline \u{b7} in 10s (try 1)"));
+    try std.testing.expectEqualStrings("Conversation too long", retryCauseDetail("Conversation too long \u{b7} compacting, then retrying"));
+    try std.testing.expectEqualStrings("", retryCauseDetail("Connecting (3s) \u{b7} try 2"));
+    try std.testing.expectEqualStrings("", retryCauseDetail("Sending (1s) \u{b7} try 2"));
+    try std.testing.expectEqualStrings("", retryCauseDetail("Waiting for reply (4s) \u{b7} try 2"));
+    try std.testing.expectEqualStrings("", retryCauseDetail("Retrying (try 2)"));
+    try std.testing.expectEqualStrings("", retryCauseDetail(""));
+}
+
+test "isRetryingStatus includes waiting and own_resend retrying, excludes safety review and need_user" {
+    try std.testing.expect(isRetryingStatus(&.{ .kind = .waiting }));
+    try std.testing.expect(isRetryingStatus(&.{ .kind = .retrying, .own_resend = true }));
+    try std.testing.expect(!isRetryingStatus(&.{ .kind = .waiting, .safety_review = true }));
+    try std.testing.expect(!isRetryingStatus(&.{ .kind = .retrying, .own_resend = true, .safety_review = true }));
+    try std.testing.expect(!isRetryingStatus(&.{ .kind = .retrying, .own_resend = false }));
+    try std.testing.expect(!isRetryingStatus(&.{ .kind = .need_user }));
+    try std.testing.expect(!isRetryingStatus(&.{ .kind = .failed }));
+}
+
+const retry_cause_detail_buffer_bytes = 512;
+
+fn fuzzRetryCauseDetail(_: void, smith: *std.testing.Smith) !void {
+    var buf: [retry_cause_detail_buffer_bytes]u8 = undefined;
+    const len = smith.slice(&buf);
+    const input = buf[0..len];
+    const out = retryCauseDetail(input);
+    try std.testing.expect(out.len <= input.len);
+    if (out.len > 0) {
+        const base = @intFromPtr(input.ptr);
+        const ptr = @intFromPtr(out.ptr);
+        try std.testing.expect(ptr >= base and ptr + out.len <= base + input.len);
+        try std.testing.expect(std.mem.find(u8, out, " \u{b7} ") == null);
+        try std.testing.expect(!std.mem.startsWith(u8, out, "Connecting ("));
+        try std.testing.expect(!std.mem.startsWith(u8, out, "Sending ("));
+        try std.testing.expect(!std.mem.startsWith(u8, out, "Waiting for reply ("));
+    }
+}
+
+test "retry_cause_detail saved seeds fit buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").retry_cause_detail, retry_cause_detail_buffer_bytes);
+}
+
+test "retry_cause_detail extracts bounded non-stage prefix without crashing on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzRetryCauseDetail, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "Gateway error \u{b7} in 3s (try 2)",
+            "Connecting (3s) \u{b7} try 2",
+            " \u{b7} ",
+            "Rate limited\x1b[31m \u{b7} in 1s",
+        }) ++ @import("fuzz_corpus").retry_cause_detail.*),
+    });
 }
