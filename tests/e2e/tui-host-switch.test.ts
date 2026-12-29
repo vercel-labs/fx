@@ -25,6 +25,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
+import { headerFor, screenOfFrames, type Screen } from "./real-path-corpus/lib/screen";
 import { catalogMenuItemCount } from "./tui-render-assertions";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { waitForCondition } from "./fixtures/shared-helpers";
@@ -661,6 +662,8 @@ async function withFx(
   keepStderr = false,
   // Keeps each pane after fx ends, so a test can read what fx printed last and its status.
   remainOnExit = false,
+  // The terminal fx runs in; the wait card's replay checks use the audit size.
+  size: { width: number; height: number } = { width: 120, height: 40 },
 ) {
   const gateway = startDynamicFakeGateway(respond, gatewayOptions);
   const sessions: TmuxSession[] = [];
@@ -702,8 +705,8 @@ async function withFx(
           ...(record && sessions.length === 0 ? { FX_RECORD: tape } : {}),
           ...env,
         },
-        width: 120,
-        height: 40,
+        width: size.width,
+        height: size.height,
         remainOnExit,
       });
       sessions.push(session);
@@ -1671,8 +1674,11 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await until("the subagent's model request", () => childBodies.length >= 1);
         await session.waitForText("BEHIND_MAIN_DONE", 30_000);
       }, (home) => {
-        // skill is one of the tools toolbox replaced, so the child keeps
-        // toolbox; install_skill, behind toolbox, needs toolbox in the list.
+        // skill is one of the tools toolbox replaced, so with a skill present
+        // the child keeps toolbox; install_skill, behind toolbox, stays out.
+        const skillDir = join(home, ".fx", "skills", "menu-first");
+        mkdirSync(skillDir, { recursive: true });
+        writeFileSync(join(skillDir, "SKILL.md"), "---\nname: menu-first\ndescription: The menu-first steps.\n---\n\n# menu-first\n");
         const folder = join(home, ".fx", "agents", "reader");
         mkdirSync(folder, { recursive: true });
         writeFileSync(join(folder, "profile.json"), JSON.stringify({ description: "Reads files", tools: ["read_file", "skill"] }));
@@ -2737,8 +2743,8 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           // Main waits on nothing of its own. The footer note and the wait
           // row come from the same frame, so a frame that counts the helper
           // working without the row shows main's count is 0.
-          const mainScreen = await session.waitForPane((pane) => pane.includes("1 subagent working") && !pane.includes("waiting on"), 15_000);
-          expect(mainScreen).not.toContain("waiting on");
+          const mainScreen = await session.waitForPane((pane) => pane.includes("1 subagent working") && !pane.includes("Waiting on"), 15_000);
+          expect(mainScreen).not.toContain("Waiting on");
           // The list draws lead's helper under lead, on a branch of its own.
           await session.sendKeys("Down");
           const list = await session.waitForPane((pane) => /^ {4}\u2514 helper /m.test(pane), 10_000);
@@ -2747,11 +2753,11 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           await session.waitForPane((pane) => !pane.includes("esc back"), 10_000);
           // Lead, the helper's parent, waits on it.
           await showAgent(session, "lead");
-          await session.waitForPane((pane) => /\u2022 waiting on 1 subagent \(\d+s\) \u00b7 \u2193 to view/.test(pane), 15_000);
+          await session.waitForPane((pane) => /\u2022 Waiting on 1 subagent \(\d+s\)/.test(pane), 15_000);
           helper.release();
           // The helper's report wakes lead, and lead's row goes once
           // nothing it started still works.
-          await session.waitForPane((pane) => pane.includes("WAIT_LEAD_SAW_HELPER") && !pane.includes("waiting on"), 30_000);
+          await session.waitForPane((pane) => pane.includes("WAIT_LEAD_SAW_HELPER") && !pane.includes("Waiting on"), 30_000);
         });
       } finally {
         helper.release();
@@ -2786,7 +2792,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           await session.waitForReplyAndTurnEnd("NOTE_MAIN_IDLE", 30_000);
           await until("the helper's request", () => helperAsked);
           await session.resizeWindow(80, 40);
-          await session.waitForPane((pane) => statusRow(pane).includes("1 subagent working"), 15_000);
+          await session.waitForPane((pane) => pane.includes("Waiting on 1 subagent") && statusRow(pane).includes("main \u2193"), 15_000);
           // A copy target that does not exist: a warning note, which shows for 8 seconds.
           await session.sendText("/copy missing");
           const shown = await session.waitForPane((pane) => statusRow(pane).includes("Copy target not found"), 5_000);
@@ -4459,9 +4465,16 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           return text("main_done", "ORDER_MAIN_DONE");
         }, async (session) => {
           await session.sendText("SWITCH_USER order them");
-          // stuck1's card shows, so the footer names only the wait it does not
-          // show, and only stuck2 needs a note.
-          await session.waitForPane((pane) => pane.includes("stuck2 needs you \u00b7 main \u2193"), 30_000);
+          // stuck1's card shows its own asker and no status line under it;
+          // stuck2's wait shows in the agent list below.
+          const cardPane = await session.waitForPane(
+            (pane) =>
+              pane.includes("The provider rejected this request. What should fx do?") &&
+              pane.includes("Open stuck1's screen") &&
+              pane.includes("stuck1 asks"),
+            30_000,
+          );
+          expect(cardPane).not.toContain("stuck2 needs you");
           // stuck1's card holds the keys, so Down moves its choice; the list
           // opens with Ctrl+X, as it does on any screen with a prompt.
           await session.sendKeys("C-x");
@@ -4509,17 +4522,18 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.sendText("SWITCH_USER plan it");
         await session.waitForReplyAndTurnEnd("LIST_MAIN_WAITING", 30_000);
         await until("the reviewer's turn", () => childCalls >= 1);
-        // Idle main says it waits on its subagent above the composer, with
-        // a running clock and the list's key, and the footer still counts
-        // the subagents working beside the list's key.
-        const waitRow = /\u2022 waiting on 1 subagent \((\d+)s\) \u00b7 \u2193 to view/;
-        const waiting = await session.waitForPane((pane) => waitRow.test(pane) && pane.includes("1 subagent working \u00b7 main \u2193"), 15_000);
-        expect(waiting).toContain("1 subagent working \u00b7 main \u2193");
+        // Idle main prefixes its turn summary with the wait status and running
+        // clock, and the footer keeps only the list's key (one place only).
+        const waitRow = /\u2022 Waiting on 1 subagent \((\d+)s\)/;
+        const hintRow = (pane: string) => (pane.trimEnd().split("\n").at(-1) ?? "").trimEnd();
+        const waiting = await session.waitForPane((pane) => waitRow.test(pane) && hintRow(pane).endsWith("main \u2193") && !hintRow(pane).includes("1 subagent working"), 15_000);
+        expect(hintRow(waiting)).toContain("main \u2193");
+        expect(hintRow(waiting)).not.toContain("1 subagent working");
         // The clock advances, and the bullet blinks: it turns into a space
         // and back.
         const firstSeconds = Number(waitRow.exec(waiting)![1]);
         await session.waitForPane((pane) => Number(waitRow.exec(pane)?.[1] ?? firstSeconds) > firstSeconds, 5_000);
-        await session.waitForPane((pane) => /^\s*waiting on 1 subagent \(\d+s\) \u00b7 \u2193 to view/m.test(pane), 5_000);
+        await session.waitForPane((pane) => /^\s*Waiting on 1 subagent \(\d+s\)/m.test(pane), 5_000);
         await session.waitForPane((pane) => waitRow.test(pane), 5_000);
         await session.sendKeys("Down");
         // The reviewer's title is the title model's, from its task, as main's is.
@@ -4533,7 +4547,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         expect(list).not.toContain("delete close");
         await session.sendKeys("Escape");
         reviewer.release();
-        await session.waitForPane((pane) => !pane.includes("subagent working") && !pane.includes("waiting on 1 subagent"), 30_000);
+        await session.waitForPane((pane) => !pane.includes("subagent working") && !pane.includes("Waiting on 1 subagent"), 30_000);
       }, () => {}, false, {}, subagentTitles);
     },
     TIMEOUT,
@@ -4542,31 +4556,15 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   test(
     "a prompt sent while main waits on its subagent keeps the activity row's bullet in every frame, whatever the animation phase",
     async () => {
-      // The "waiting on 1 subagent" row animates. The first frame of a prompt
-      // sent then is the wait's grace, which paints with the phase that row
-      // left. Sent in the bullet's off half, the grace once painted a blank
-      // row for a frame (`render_input.frameActivityBlink`).
+      // The inline "Waiting on 1 subagent" row blinks on its 500 ms beat
+      // (no 50 ms animation_phase spin while idle). Sending a prompt during
+      // either half of the blink must show the grace Working row on every
+      // frame until the reply arrives (`render_input.frameActivityBlink`).
       const reviewer = held();
       const folder = mkdtempSync(join(tmpdir(), "fx-grace-bullet-"));
       const tracePath = join(folder, "trace.log");
-      const traceText = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
-      // The bullet shows in the first half of each 20-phase blink, as
-      // `render_request.markerBlinkVisible`.
-      const bulletOff = (phase: number) => (((phase + 8) % 20) + 20) % 20 >= 10;
-      const phases = (trace: string, step: string) =>
-        [...trace.matchAll(new RegExp(`\\[frame_schedule\\] ${step} .*?animation_phase=(-?\\d+)(?: animation_generation=(\\d+))?`, "g"))];
-      // The phase the newest prompt's first frame paints with: the committed
-      // one, or the next when the frame is an animation step.
-      const firstFramePhase = (trace: string) => {
-        const lines = trace.split("\n");
-        const installed = lines.findLastIndex((line) => line.includes("pending_prompt_installed"));
-        if (installed < 0) return null;
-        const begin = phases(lines.slice(installed).join("\n"), "attempt_begin")[0];
-        if (!begin) return null;
-        const committed = Number(begin[1]);
-        return Number(begin[2] ?? 0) === 0 ? committed : committed + 1 > 31 ? -8 : committed + 1;
-      };
-      const waitRow = /\u2022 waiting on 1 subagent \(\d+s\) \u00b7 \u2193 to view/;
+      const waitRow = /\u2022 Waiting on 1 subagent \(\d+s\)/;
+      const darkWaitRow = /^ {2}Waiting on 1 subagent \(\d+s\)/m;
       let childCalls = 0;
       // Each round's reply waits until its turn's row shows, so the frames
       // between the send and the reply are painted.
@@ -4590,27 +4588,17 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           await session.waitForReplyAndTurnEnd("GRACE_MAIN_WAITING", 30_000);
           await until("the reviewer's turn", () => childCalls >= 1);
 
-          // Each round sends a prompt while the wait row animates in the
-          // bullet's off half, until one's first frame paints in it.
-          let offRounds = 0;
-          const sent: number[] = [];
-          for (let round = 1; round <= 4 && offRounds === 0; round += 1) {
-            await session.waitForPane((pane) => waitRow.test(pane) && hasEmptyComposer(pane), 15_000);
-            await until("a wait row frame in the bullet's off half", () => {
-              const last = phases(traceText(), "attempt_end outcome=committed").at(-1);
-              const phase = last ? Number(last[1]) : NaN;
-              return Number.isFinite(phase) && bulletOff(phase) && bulletOff(phase + 5);
-            }, 10_000);
+          // Send once while the bullet is in its dark half and once while lit.
+          const sent = [1, 2];
+          for (const round of sent) {
+            const target = round === 1 ? darkWaitRow : waitRow;
+            await session.waitForPane((pane) => target.test(pane) && hasEmptyComposer(pane), 15_000);
             roundReply = held();
             await session.sendText(`GRACE_PROMPT_${round} hello`);
             await session.waitForPane((pane) => /^\s*\u2022? ?Working\b/m.test(pane), 15_000);
             roundReply.release();
             await session.waitForReplyAndTurnEnd(`GRACE_REPLY_${round}`, 30_000);
-            sent.push(round);
-            const phase = firstFramePhase(traceText());
-            if (phase !== null && bulletOff(phase)) offRounds += 1;
           }
-          expect(offRounds).toBeGreaterThan(0);
           reviewer.release();
           await session.waitForPane((pane) => !pane.includes("subagent working") && !waitRow.test(pane), 30_000);
           await session.sendText("/quit");
@@ -4679,7 +4667,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           await session.sendText("SWITCH_USER plan it");
           await session.waitForReplyAndTurnEnd("HOLD_MAIN_WAITING", 30_000);
           await until("the reviewer's turn", () => childCalls >= 1);
-          await session.waitForPane((pane) => /\u2022 waiting on 1 subagent \(\d+s\) \u00b7 \u2193 to view/.test(pane), 15_000);
+          await session.waitForPane((pane) => /\u2022 Waiting on 1 subagent \(\d+s\)/.test(pane), 15_000);
 
           // Main's turn has ended while the reviewer still works: no turn-end
           // sound has played, and the program status still reads working.
@@ -4694,7 +4682,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           expect(reviewerRecords.at(-1)).toMatchObject({ state: "working", title: "reviewer" });
 
           reviewer.release();
-          await session.waitForPane((pane) => !pane.includes("subagent working") && !pane.includes("waiting on 1 subagent"), TIMEOUT);
+          await session.waitForPane((pane) => !pane.includes("subagent working") && !pane.includes("Waiting on 1 subagent"), TIMEOUT);
           await until("the turn-end sound", () => traceLines(traceText(), "sound play kind=turn_end").length > 0);
           await session.waitForPane((pane) => turnSettled(pane) && !pane.includes("subagent working"), TIMEOUT);
 
@@ -4990,7 +4978,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.sendText("SWITCH_USER plan it");
         await session.waitForReplyAndTurnEnd("PURPOSE_MAIN_WAITING", 30_000);
         await until("the auditor's turn", () => childCalls >= 1);
-        await session.waitForPane((pane) => pane.includes("1 subagent working"), 15_000);
+        await session.waitForPane((pane) => pane.includes("Waiting on 1 subagent"), 15_000);
         // Down opens the list only once main's turn is over and its composer is empty.
         await session.waitForComposer(15_000);
         await session.sendKeys("Down");
@@ -4999,7 +4987,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         // no title; it says what the subagent is for.
         const untitled = await session.waitForPane((pane) => pane.includes(LIST_HINT) && /^ {2}\u2514 auditor {2,}\S/m.test(pane), 15_000);
         expect(untitled).toMatch(/^ {2}\u2514 auditor {2,}You audit the zebra crossing logic\. {2,}working/m);
-        expect(untitled).not.toContain("new session");
+        expect(untitled).not.toContain("New session");
         expect(untitled).toContain("Agents 2");
 
         // A word only that text holds finds the row, in any case.
@@ -5022,7 +5010,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.sendKeys("Escape");
         await session.waitForPane((pane) => !pane.includes(LIST_HINT), 5_000);
         auditor.release();
-        await session.waitForPane((pane) => !pane.includes("subagent working") && !pane.includes("waiting on 1 subagent"), 30_000);
+        await session.waitForPane((pane) => !pane.includes("subagent working") && !pane.includes("Waiting on 1 subagent"), 30_000);
       }, () => {}, false, {}, {
         titleResponses: Array.from({ length: 8 }, () => async (body: string) => {
           if (!body.includes("src/parser.zig")) return fakeGatewayFinalText("Plan the parser work");
@@ -5077,7 +5065,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         const list = await resumed.waitForPane((pane) => pane.includes(LIST_HINT) && /^ {2}\u2514 auditor {2,}\S/m.test(pane), 15_000);
         // The quit cut the auditor's turn short, so its row says stopped.
         expect(list).toMatch(/^ {2}\u2514 auditor {2,}You audit the zebra crossing logic\. {2,}stopped/m);
-        expect(list).not.toContain("new session");
+        expect(list).not.toContain("New session");
 
         await resumed.sendLiteral("zebra");
         const found = await resumed.waitForPane((pane) => composerContains(pane, "zebra") && pane.includes("Agents 1"), 10_000);
@@ -5132,7 +5120,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           await session.sendKeys("Down");
           const list = await session.waitForPane((pane) => /^ {4}\u2514 helper /m.test(pane), 10_000);
           expect(list).toMatch(/^ {4}\u2514 helper {2,}You check the zebra crossing logic\. {2,}working/m);
-          expect(list).not.toContain("new session");
+          expect(list).not.toContain("New session");
 
           // A word only that text holds finds it, listed on its own.
           await session.sendLiteral("zebra");
@@ -5197,7 +5185,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await resumed.sendKeys("C-x");
         const list = await resumed.waitForPane((pane) => pane.includes(LIST_HINT), 15_000);
         expect(list).toMatch(/^ {2}\u2514 reviewer {2,}Review the parser {2,}/m);
-        expect(list).not.toContain("new session");
+        expect(list).not.toContain("New session");
         await resumed.sendKeys("Escape");
         await resumed.waitForPane((pane) => !pane.includes(LIST_HINT), 5_000);
         await showAgent(resumed, "main");
@@ -5249,7 +5237,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           await session.sendText("SWITCH_USER start both workers");
           await session.waitForReplyAndTurnEnd("ORDER_MAIN_IDLE", 30_000);
           await until("both workers' requests", () => started.reviewer && started.tester);
-          await session.waitForPane((pane) => /\u2022 waiting on 2 subagents \(\d+s\) \u00b7 \u2193 to view/.test(pane), 15_000);
+          await session.waitForPane((pane) => /\u2022 Waiting on 2 subagents \(\d+s\)/.test(pane), 15_000);
           await session.sendKeys("Down");
           const initial = await session.waitForPane((pane) =>
             subagentRow("reviewer", "working").test(pane)
@@ -5739,7 +5727,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           await session.sendText("SWITCH_USER plan it");
           await session.waitForReplyAndTurnEnd("PURPOSE_MAIN_WAITING", 30_000);
           await until("the auditor's turn", () => childCalls >= 1);
-          await session.waitForPane((pane) => pane.includes("1 subagent working"), 15_000);
+          await session.waitForPane((pane) => pane.includes("Waiting on 1 subagent"), 15_000);
           await session.waitForComposer(15_000);
           await session.sendKeys("Down");
 
@@ -5773,7 +5761,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           await session.sendKeys("Escape");
           await session.waitForPane((pane) => !pane.includes(LIST_HINT), 5_000);
           auditor.release();
-          await session.waitForPane((pane) => !pane.includes("subagent working") && !pane.includes("waiting on 1 subagent"), 30_000);
+          await session.waitForPane((pane) => !pane.includes("subagent working") && !pane.includes("Waiting on 1 subagent"), 30_000);
         }, (home) => {
           tracePath = join(home, "fx-trace.log");
           env.FX_TRACE_LOG = tracePath;
@@ -7379,7 +7367,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
             (pane) => pane.includes("helper finished") && pane.split("MENU_MAIN_DONE").length === 3 && hasEmptyComposer(pane) && turnSettled(pane),
             30_000,
           );
-          const rows = (pane: string) => catalogMenuItemCount(pane.split("\n"), "models");
+          const rows = (pane: string) => catalogMenuItemCount(pane.split("\n"), "Models");
           await session.sendText("/model");
           await session.waitForPane((pane) => rows(pane) === 3, 15_000);
           await session.sendLiteral("gpt");
@@ -7991,7 +7979,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.waitForPane((pane) => composerContains(pane, "WAIT_S1_DRAFT"), 10_000);
           childWaits.release();
           const card = await session.waitForPane(
-            (pane) => pane.includes("reviewer: The provider rejected this request") && pane.includes("Open reviewer's screen") && pane.includes("Stop reviewer"),
+            (pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Open reviewer's screen") && pane.includes("Stop reviewer"),
             30_000,
           );
           expect(card).not.toContain("reviewer needs you");
@@ -8455,7 +8443,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.sendKeys("Escape");
           const back = await session.waitForPane((pane) => !pane.includes("Open reviewer's screen"), 15_000);
           expect(composerContains(back, "/provider")).toBe(false);
-          expect(back).not.toContain("saving the key");
+          expect(back).not.toContain("Saving the key");
           expect(await session.captureFullScrollback()).not.toContain(newKey);
         },
         undefined,
@@ -8508,7 +8496,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
         await session.waitForText("Paste or type a key", 10_000);
         await session.sendLiteral(key);
         await session.sendKeys("Enter");
-        await session.waitForPane((pane) => checkStarted && pane.includes("saving the key"), 10_000);
+        await session.waitForPane((pane) => checkStarted && pane.includes("Saving the key"), 10_000);
         await run(session, keyCheck, key);
         expect(readFileSync(join(context.home, ".fx", "api-key"), "utf8")).toBe(key);
         expect(await session.captureFullScrollback()).not.toContain(key);
@@ -8542,7 +8530,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
         // save, so the composer below is what that end left.
         const saved = await session.waitForText("Saved the API key to profile file", 15_000);
         expect(composerContains(saved, "/provider")).toBe(false);
-        expect(saved).not.toContain("saving the key");
+        expect(saved).not.toContain("Saving the key");
       });
     },
     TIMEOUT,
@@ -8563,7 +8551,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
         await showAgent(session, "main");
         const back = await session.waitForPane((pane) => pane.includes("WAIT_S1P_MAIN_DONE"), 10_000);
         expect(composerContains(back, "/provider")).toBe(false);
-        expect(back).not.toContain("saving the key");
+        expect(back).not.toContain("Saving the key");
       });
     },
     TIMEOUT,
@@ -8574,7 +8562,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
     async () => {
       await withHeldKeySave("s1q", async (session, keyCheck) => {
         await session.sendKeys("Escape");
-        const closed = await session.waitForPane((pane) => !pane.includes("saving the key"), 10_000);
+        const closed = await session.waitForPane((pane) => !pane.includes("Saving the key"), 10_000);
         expect(composerContains(closed, "/provider")).toBe(false);
         keyCheck.release();
         const saved = await session.waitForText("Saved the API key to profile file", 15_000);
@@ -8608,7 +8596,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           // A quota wait also opens its picker, and a wait with a prompt shows
           // as the prompt: the same choices its own screen offers.
           const picker = await session.waitForPane(
-            (pane) => pane.includes("payer: Out of credits") || (pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model")),
+            (pane) => pane.includes("Out of credits. What should fx do?") && (pane.includes("Switch to another model") || pane.includes("Open payer's screen")),
             30_000,
           );
           expect(picker).not.toContain("payer needs you");
@@ -8697,7 +8685,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !pane.includes(LIST_HINT), 15_000);
           // Esc leaves the picker without a choice: the wait's card comes back.
           await session.sendKeys("Escape");
-          await session.waitForPane((pane) => !pane.includes(secondModel) && pane.includes("payer: Out of credits"), 15_000);
+          await session.waitForPane((pane) => !pane.includes(secondModel) && !pane.includes("Switch to another model") && pane.includes("Out of credits. What should fx do?"), 15_000);
           // Esc on the card ends the subagent's wait, and main's draft is back.
           await session.sendKeys("Escape");
           const after = await session.waitForPane((pane) => !pane.includes("Out of credits") && composerContains(pane, "SWITCH_USER WAIT_S2D_DRAFT"), 15_000);
@@ -8966,7 +8954,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.waitForPane((pane) => /Commands \d+/.test(pane), 10_000);
           childWaits.release();
           const card = await session.waitForPane(
-            (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Change model"),
+            (pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Stop refuser") && pane.includes("Change model"),
             30_000,
           );
           // The card's own picker closes help, as a worker's picker does.
@@ -9183,7 +9171,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.waitForPane((pane) => composerContains(pane, "WAIT_S2K_DRAFT"), 10_000);
           // Ctrl+P sets the draft aside, and its catalog searches "mini".
           await session.sendKeys("C-p");
-          await session.waitForPane((pane) => pane.includes("models") && pane.includes(secondModel), 10_000);
+          await session.waitForPane((pane) => pane.includes("Models") && pane.includes(secondModel), 10_000);
           await session.sendLiteral("mini");
           await session.waitForPane((pane) => composerContains(pane, "mini"), 10_000);
           childWaits.release();
@@ -9193,7 +9181,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           );
           await session.sendKeys(cardDigit(picker, "Switch to another model"));
           // The Ctrl+P catalog gives way to the subagent's own picker.
-          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !pane.includes("models "), 15_000);
+          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !pane.includes("Models "), 15_000);
           await session.sendKeys("Down");
           await session.sendKeys("Enter");
           await session.waitForPane((pane) => pane.includes(`payer continues with ${secondModel}`), 25_000);
@@ -9248,7 +9236,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
             await session.waitForPane((pane) => pane.includes("TEST-CODE"), 15_000);
             childWaits.release();
             const card = await session.waitForPane(
-              (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Change model"),
+              (pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Stop refuser") && pane.includes("Change model"),
               30_000,
             );
             // The card shows over the sign-in, so its keys are the card's.
@@ -9314,7 +9302,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
             await session.waitForPane((pane) => pane.includes("TEST-CODE"), 15_000);
             childWaits.release();
             const card = await session.waitForPane(
-              (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Stop refuser"),
+              (pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Stop refuser"),
               30_000,
             );
             // Typed, this digit and Enter would stop the subagent. Pasted,
@@ -9397,7 +9385,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           // The paste goes on while the card comes up: each byte is paste
           // text, so a slow machine never ends the paste on a stall.
           const cardShows = (pane: string) =>
-            pane.includes("refuser: The provider rejected this request") && pane.includes("Stop refuser");
+            pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Stop refuser");
           let card: string | null = null;
           while (card === null) {
             card = await session.waitForPane(cardShows, 300).catch(() => null);
@@ -9462,7 +9450,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
             traceHas(switchTrace, "sign-in paste late input dropped bytes=0 reason=stalled"), 10_000);
           childWaits.release();
           const card = await session.waitForPane(
-            (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Stop refuser"),
+            (pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Stop refuser"),
             30_000,
           );
           await session.sendKeys(cardDigit(card, "Stop refuser"));
@@ -9514,7 +9502,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.waitForPane((pane) => !pane.includes("Paste or type a key"), 10_000);
           childWaits.release();
           const card = await session.waitForPane(
-            (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Change model"),
+            (pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Stop refuser") && pane.includes("Change model"),
             30_000,
           );
           await session.sendKeys(cardDigit(card, "Change model"));
@@ -9526,7 +9514,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           // Esc on the key field leaves an empty composer; so does the pick.
           const composer = await session.waitForPane((pane) => /^┃ *$/m.test(pane), 10_000);
           expect(composer).not.toContain("/login vercel api-key");
-          expect(composer).not.toContain("no matching providers");
+          expect(composer).not.toContain("No matching providers");
           expect(after + composer).not.toContain("S2MSECRET");
           expect(readFileSync(switchTrace, "utf8")).toContain("auth picker closed reason=card_model_picker stage=api_key");
         },
@@ -9579,7 +9567,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           // A refused wait shows the card, and its "Change model" opens the
           // picker for that subagent.
           const card = await session.waitForPane(
-            (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Change model"),
+            (pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Stop refuser") && pane.includes("Change model"),
             30_000,
           );
           expect(card).not.toContain("refuser needs you");
@@ -9686,7 +9674,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
         }
         childWaits.release();
         const card = await session.waitForPane(
-          (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Change model"),
+          (pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Stop refuser") && pane.includes("Change model"),
           30_000,
         );
         await session.sendKeys(cardDigit(card, "Change model"));
@@ -9747,7 +9735,8 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
 
   // Main and the subagent run different models. The subagent's refused request
   // raises the wait card, and its "Change model" picker marks the subagent's
-  // model, not main's, so Enter at once retries the subagent on its own model.
+  // model, not main's, so Enter after the card's Enter guard window retries the
+  // subagent on its own model.
   async function changeModelAnchorsOnSubagent(
     agent: string,
     childModel: string,
@@ -9773,7 +9762,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
         await session.sendText(`SWITCH_USER ${marker}_TASK`);
         await session.waitForText(`${marker}_MAIN_DONE`, 30_000);
         const card = await session.waitForPane(
-          (pane) => pane.includes(`${agent}: The provider rejected this request`) && pane.includes("Change model"),
+          (pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes(`Open ${agent}'s screen`) && pane.includes("Change model"),
           30_000,
         );
         await session.sendKeys(cardDigit(card, "Change model"));
@@ -9792,6 +9781,11 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           expect(picker.filter(isModelRow).at(-1)).toBe(picker[childIndex]);
           expect(plain(picker[childIndex - 1] ?? "").trim()).toBe(expectation.rowAboveChild);
         }
+        // No event announces the end of the card's Enter guard window (500 ms
+        // from its answer, gesture_state.escape_clear_window_ms), and the
+        // picker stays open meanwhile, so real time must pass before a
+        // deliberate Enter can pick its row.
+        await Bun.sleep(800);
         await session.sendKeys("Enter");
         const childRequests = () => context.requests.filter((request) => request.body.includes(marker) && !isMainRequest(request.body));
         await until(`${agent}'s retry`, () => childRequests().length >= 2, 30_000);
@@ -9814,7 +9808,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
   }
 
   test(
-    "wait card: Change model opens on the subagent's model, and Enter at once retries the subagent on it",
+    "wait card: Change model opens on the subagent's model, and Enter after the guard window retries the subagent on it",
     async () => {
       await changeModelAnchorsOnSubagent(
         "lister",
@@ -9897,7 +9891,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.waitForPane((pane) => composerContains(pane, "WAIT_S2C_DRAFT"), 10_000);
           childWaits.release();
           const first = await session.waitForPane(
-            (pane) => pane.includes("reviewer: The provider rejected this request") && pane.includes("Change model"),
+            (pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Open reviewer's screen") && pane.includes("Change model"),
             30_000,
           );
           expect(first).not.toContain("reviewer needs you");
@@ -9923,7 +9917,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           // refused, and the person presses Retry on main's card.
           await session.sendText("SWITCH_USER WAIT_S2C_SECOND");
           const second = await session.waitForPane(
-            (pane) => pane.includes("reviewer: The provider rejected this request") && pane.includes("Open reviewer's screen"),
+            (pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Open reviewer's screen"),
             30_000,
           );
           await session.sendKeys(cardDigit(second, "Retry"));
@@ -9977,7 +9971,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
             await session.waitForPane((pane) => composerContains(pane, "WAIT_S3_DRAFT"), 10_000);
             childWaits.release();
             const card = await session.waitForPane(
-              (pane) => pane.includes("signer: Sign-in expired") && pane.includes("Sign in") && pane.includes("Open signer's screen"),
+              (pane) => pane.includes("Sign-in expired. What should fx do?") && pane.includes("Sign in") && pane.includes("Open signer's screen"),
               30_000,
             );
             expect(card).not.toContain("signer needs you");
@@ -10034,7 +10028,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
             await session.waitForText("WAIT_S3B_MAIN_DONE", 30_000);
             childWaits.release();
             const card = await session.waitForPane(
-              (pane) => pane.includes("signer: The provider rejected this request") && pane.includes("Sign in") && pane.includes("Open signer's screen"),
+              (pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Sign in") && pane.includes("Open signer's screen"),
               30_000,
             );
             await session.sendKeys(cardDigit(card, "Sign in"));
@@ -10086,12 +10080,12 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
         },
         async (session) => {
           await session.sendText("SWITCH_USER WAIT_S4_TASK");
-          const first = await session.waitForPane((pane) => pane.includes("asker: The provider rejected this request"), 30_000);
-          expect(first).not.toContain("later: The provider rejected this request");
+          const first = await session.waitForPane((pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Open asker's screen"), 30_000);
+          expect(first).not.toContain("Open later's screen");
           laterWaits.release();
           await session.sendKeys("Escape");
-          const second = await session.waitForPane((pane) => pane.includes("later: The provider rejected this request"), 30_000);
-          expect(second).not.toContain("asker: The provider rejected this request");
+          const second = await session.waitForPane((pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Open later's screen"), 30_000);
+          expect(second).not.toContain("Open asker's screen");
         },
       );
     },
@@ -10116,10 +10110,10 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
         async (session) => {
           await session.sendText("SWITCH_USER WAIT_S5_TASK");
           childWaits.release();
-          const card = await session.waitForPane((pane) => pane.includes("reviewer: The provider rejected this request"), 30_000);
+          const card = await session.waitForPane((pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Stop reviewer"), 30_000);
           await session.sendKeys(cardDigit(card, "Stop reviewer"));
           const after = await session.waitForPane(
-            (pane) => !pane.includes("reviewer: The provider rejected this request") && !pane.includes("Open reviewer's screen"),
+            (pane) => !pane.includes("The provider rejected this request. What should fx do?") && !pane.includes("Open reviewer's screen"),
             20_000,
           );
           expect(after).not.toContain("API request failed");
@@ -10150,7 +10144,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.sendText("SWITCH_USER WAIT_S5C_TASK");
           await session.waitForText("WAIT_S5C_MAIN_DONE", 30_000);
           childWaits.release();
-          await session.waitForPane((pane) => pane.includes("paster: The provider rejected this request") && pane.includes("Stop paster"), 30_000);
+          await session.waitForPane((pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Stop paster"), 30_000);
           const mark = traceText().length;
           await session.sendKeys("C-v");
           await until("the dropped Ctrl+V", () => traceText().slice(mark).includes("wait card dropped key reason=card_holds_keys"), 10_000);
@@ -10187,7 +10181,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.sendLiteralText("SWITCH_USER WAIT_S5D_DRAFT");
           await session.waitForPane((pane) => composerContains(pane, "WAIT_S5D_DRAFT"), 15_000);
           childWaits.release();
-          await session.waitForPane((pane) => pane.includes("keeper: The provider rejected this request") && pane.includes("Stop keeper"), 30_000);
+          await session.waitForPane((pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Stop keeper"), 30_000);
           const mark = traceText().length;
           // Raw control bytes, escape-decoded edits, a text paste, and the
           // empty bracketed paste an image-only clipboard sends.
@@ -10238,7 +10232,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.sendLiteralText("/");
           await session.waitForPane((pane) => pane.includes("/help"), 15_000);
           childWaits.release();
-          const card = await session.waitForPane((pane) => pane.includes("mover: The provider rejected this request") && pane.includes("Stop mover"), 30_000);
+          const card = await session.waitForPane((pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Stop mover"), 30_000);
           // Keys are handled in order, so once Stop closes the card, these were handled too.
           for (const key of ["C-k", "C-k", "C-j", "C-k"]) await session.sendKeys(key);
           // Ctrl+J as the Kitty keyboard protocol sends it.
@@ -10285,7 +10279,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.waitForPane((pane) => composerContains(pane, "WAIT_S5B_DRAFT") && pane.includes("[Image 1]"), 15_000);
           childWaits.release();
           const card = await session.waitForPane(
-            (pane) => pane.includes("stopper: The provider rejected this request") && pane.includes("Stop stopper"),
+            (pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Stop stopper"),
             30_000,
           );
           // The card's picker borrows the composer, and Esc gives it back.
@@ -10351,7 +10345,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           childWaits.release();
           const card = await session.waitForPane(
             (pane) =>
-              pane.includes("settingskeeper: The provider rejected this request") &&
+              pane.includes("The provider rejected this request. What should fx do?") &&
               pane.includes("Stop settingskeeper"),
             30_000,
           );
@@ -10424,7 +10418,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           childWaits.release();
           const card = await session.waitForPane(
             (pane) =>
-              pane.includes("statuskeeper: The provider rejected this request") &&
+              pane.includes("The provider rejected this request. What should fx do?") &&
               pane.includes("Stop statuskeeper"),
             30_000,
           );
@@ -10496,12 +10490,19 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
 
           childWaits.release();
           await session.waitForPane(
-            (pane) => pane.includes("choicekeeper: The provider rejected this request") && pane.includes("Stop choicekeeper"),
+            (pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Stop choicekeeper"),
             30_000,
           );
 
           await session.sendKeys("Down");
-          await session.waitForPane((pane) => /▸ 2 Sign in/.test(pane), 2_000);
+          // The selection is style alone: bright and bold on row 2, dim on row 1.
+          const moved = await session.waitForEscapes((escapes) => {
+            const row = escapes.split("\n").find((line) => line.includes("2) Sign in"));
+            return row !== undefined && row.includes("\x1b[1m") && row.includes("38;5;255");
+          }, 2_000);
+          const retryRow = moved.split("\n").find((line) => line.includes("1) Retry"));
+          expect(retryRow).toBeDefined();
+          expect(retryRow).not.toContain("38;5;255");
           await session.sendKeys("Enter");
           await until(
             "the card's answer to be Sign in",
@@ -10543,7 +10544,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
         async (session) => {
           await session.sendText("SWITCH_USER WAIT_S6_TASK");
           childWaits.release();
-          await session.waitForPane((pane) => pane.includes("reviewer: The provider rejected this request"), 30_000);
+          await session.waitForPane((pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Stop reviewer"), 30_000);
           await session.sendKeys("C-o");
           await session.waitForPane((pane) => !pane.includes("Open reviewer's screen") && !pane.includes("Stop reviewer"), 15_000);
           await session.sendKeys("C-o");
@@ -10584,13 +10585,13 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.sendKeys("Up");
           await session.sendKeys("Enter");
           const first = await session.capturePane();
-          expect(first).not.toContain("worker: The provider rejected this request");
+          expect(first).not.toContain("The provider rejected this request. What should fx do?");
           // And fx 2 shows its card.
           await session.sendKeys("C-x");
           await session.waitForText(LIST_HINT, 10_000);
           await session.sendKeys("Down");
           await session.sendKeys("Enter");
-          await session.waitForPane((pane) => pane.includes("worker: The provider rejected this request"), 30_000);
+          await session.waitForPane((pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Stop worker"), 30_000);
         },
         undefined,
         false,
@@ -10739,7 +10740,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
         async (session) => {
           await session.sendText("SWITCH_USER WAIT_S8_TASK");
           childWaits.release();
-          await session.waitForPane((pane) => pane.includes("reviewer: The provider rejected this request"), 30_000);
+          await session.waitForPane((pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Stop reviewer"), 30_000);
           await showAgent(session, "reviewer");
           const own = await session.capturePane();
           expect(own).not.toContain("Open reviewer's screen");
@@ -10782,7 +10783,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.sendLiteral("SWITCH_USER WAIT_S9_DRAFT");
           await session.waitForPane((pane) => composerContains(pane, "WAIT_S9_DRAFT"), 10_000);
           childWaits.release();
-          const card = await session.waitForPane((pane) => pane.includes("reviewer: The provider rejected this request"), 30_000);
+          const card = await session.waitForPane((pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Stop reviewer"), 30_000);
           await session.sendKeys(cardDigit(card, "Retry"));
           // The Enter beside that digit, as a person may press: no main request.
           await session.sendKeys("Enter");
@@ -10846,7 +10847,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
 
           childWaits.release();
           const card = await session.waitForPane(
-            (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Change model"),
+            (pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Stop refuser") && pane.includes("Change model"),
             30_000,
           );
           await session.sendKeys(cardDigit(card, "Change model"));
@@ -10928,7 +10929,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
 
           emptyChildWaits.release();
           const card = await session.waitForPane(
-            (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Stop refuser"),
+            (pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Stop refuser"),
             30_000,
           );
           await session.sendKeys(cardDigit(card, "Change model"));
@@ -11262,5 +11263,1302 @@ describe.skipIf(!tmuxAvailable())("TUI subagent turns that main did not send are
       }
     },
     TIMEOUT,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// The wait card drawn by the question panel: behavior checks read the release
+// build's recorded terminal bytes back through `fx replay`, cell by cell.
+
+const WAIT_CARD_TITLE_SUFFIX = "What should fx do?";
+const MISSING_MODEL = "google/gemini-4-neon-unknown";
+const WAIT_CARD_SUBAGENT = "watch-build-queue";
+const WAIT_CARD_ASKER_SUFFIX = " asks";
+
+type ReplayedFrame = {
+  index: number;
+  kind: string;
+  cols: number;
+  rows: number;
+  /** Every row padded to the terminal width, without the snapshot bars. */
+  raw: string[];
+  /** The same rows with trailing blanks removed. */
+  grid: string[];
+};
+
+function replayFrames(tapePath: string, outDir: string): ReplayedFrame[] {
+  const replay = bunSpawnFxSync(["replay", tapePath, "--frames-dir", outDir]);
+  if (replay.exitCode !== 0) {
+    throw new Error(`fx replay failed (${replay.exitCode}): ${replay.stderr.toString()}`);
+  }
+  const dir = join(outDir, "frames");
+  return readdirSync(dir)
+    .filter((name) => name.endsWith(".json"))
+    .map((name) => {
+      const meta = JSON.parse(readFileSync(join(dir, name), "utf8")) as {
+        index: number;
+        kind: string;
+        size: { cols: number; rows: number };
+      };
+      const raw = readFileSync(join(dir, `${String(meta.index).padStart(4, "0")}.grid.txt`), "utf8")
+        .split("\n")
+        .filter((line) => line.length > 0)
+        .map((line) => line.slice(1, -1));
+      return {
+        index: meta.index,
+        kind: meta.kind,
+        cols: meta.size.cols,
+        rows: meta.size.rows,
+        raw,
+        grid: raw.map((row) => row.replace(/ +$/, "")),
+      };
+    })
+    .sort((a, b) => a.index - b.index);
+}
+
+function cellWidth(cp: number): number {
+  if (cp === 0) return 0;
+  if (cp < 0x20 || (cp >= 0x7f && cp < 0xa0)) return 0;
+  if (
+    (cp >= 0x300 && cp <= 0x36f) ||
+    (cp >= 0x1ab0 && cp <= 0x1aff) ||
+    (cp >= 0x1dc0 && cp <= 0x1dff) ||
+    (cp >= 0x20d0 && cp <= 0x20ff) ||
+    (cp >= 0xfe20 && cp <= 0xfe2f)
+  ) return 0;
+  if (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    (cp >= 0x2e80 && cp <= 0xa4cf) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe30 && cp <= 0xfe6f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1f300 && cp <= 0x1faff) ||
+    (cp >= 0x20000 && cp <= 0x3fffd)
+  ) return 2;
+  return 1;
+}
+
+function textWidth(text: string): number {
+  let width = 0;
+  for (const ch of text) width += cellWidth(ch.codePointAt(0)!);
+  return width;
+}
+
+/** Rule for every frame: no line is wider than the terminal it was drawn in. */
+function assertFramesFitTerminal(frames: ReplayedFrame[], label: string) {
+  const failures: string[] = [];
+  for (const frame of frames) {
+    if (frame.raw.length !== frame.rows) {
+      failures.push(`${label}: frame ${frame.index} has ${frame.raw.length} rows, expected ${frame.rows}`);
+    }
+    for (const [rowIndex, row] of frame.raw.entries()) {
+      const width = textWidth(row);
+      if (width > frame.cols) {
+        failures.push(`${label}: frame ${frame.index} row ${rowIndex + 1} is ${width} cells wide, past ${frame.cols} columns`);
+      }
+    }
+  }
+  expect(failures).toEqual([]);
+}
+
+function dividerRow(cols: number): string {
+  return "─".repeat(cols);
+}
+
+function isDivider(row: string, cols: number): boolean {
+  return row.length === cols && /^─+$/.test(row);
+}
+
+/** The card block around the heading that ends with "What should fx do?". */
+function cardBlockOf(frame: ReplayedFrame): { block: string[]; hintRow: number } | null {
+  const endRow = frame.grid.findIndex((row) => row.includes(WAIT_CARD_TITLE_SUFFIX));
+  if (endRow < 0) return null;
+  let top = endRow;
+  while (top >= 0 && !isDivider(frame.grid[top]!, frame.cols)) top -= 1;
+  if (top < 0) return null;
+  let bottom = endRow;
+  while (bottom < frame.grid.length && !isDivider(frame.grid[bottom]!, frame.cols)) bottom += 1;
+  if (bottom >= frame.grid.length || bottom + 1 >= frame.grid.length) return null;
+  return { block: frame.grid.slice(top, bottom + 2), hintRow: bottom + 1 };
+}
+
+function assertCardBlock(frame: ReplayedFrame, expected: string[], label: string) {
+  const card = cardBlockOf(frame);
+  expect({ label, frame: frame.index, card: card?.block ?? null }).toEqual({
+    label,
+    frame: frame.index,
+    card: expected,
+  });
+  if (card) {
+    const below = frame.grid.slice(card.hintRow + 1);
+    expect({ label, frame: frame.index, below }).toEqual({
+      label,
+      frame: frame.index,
+      below: below.map(() => ""),
+    });
+  }
+}
+
+function hintRow(cols: number, optionCount: number, asker?: string): string {
+  const counter = asker === undefined ? undefined : `${asker}${WAIT_CARD_ASKER_SUFFIX}`;
+  const widest = `1–${optionCount} choose now    ↑↓ options    enter answer    esc cancel`;
+  const short = "↑↓ options · enter answer · esc cancel";
+  const tiny = "enter answer · esc cancel";
+  if (counter !== undefined) {
+    for (const hint of [widest, short, tiny]) {
+      if (textWidth(hint) + textWidth(counter) + 2 <= cols) {
+        return hint + " ".repeat(cols - textWidth(hint) - textWidth(counter)) + counter;
+      }
+    }
+  }
+  for (const hint of [widest, short, tiny]) {
+    if (textWidth(hint) <= cols) return hint;
+  }
+  return tiny;
+}
+
+function optionRowText(cols: number, index: number, label: string, description = ""): string {
+  const prefix = `    ${index + 1}) ${label}`;
+  if (description.length === 0) return prefix;
+  const descriptionCol = cols >= 72 ? 38 : cols >= 52 ? 30 : 0;
+  if (descriptionCol === 0) return prefix;
+  const gap = Math.max(1, descriptionCol - 1 - textWidth(prefix));
+  return prefix + " ".repeat(gap) + description;
+}
+
+type CardOption = { label: string; description?: string };
+
+function cardBlock(
+  cols: number,
+  heading: string[],
+  options: CardOption[],
+  asker?: string,
+): string[] {
+  return [
+    dividerRow(cols),
+    ...heading.map((line) => `  ${line}`),
+    "",
+    ...options.map((option, index) => optionRowText(cols, index, option.label, option.description ?? "")),
+    "",
+    dividerRow(cols),
+    hintRow(cols, options.length, asker),
+  ];
+}
+
+function cardFramesWith(frames: ReplayedFrame[], name: string, title?: string): ReplayedFrame[] {
+  return frames.filter((frame) =>
+    frame.kind === "stdout" &&
+    frame.grid.some((row) => row.includes(WAIT_CARD_TITLE_SUFFIX)) &&
+    frame.grid.some((row) => row.includes(`Open ${name}'s screen`)) &&
+    (title === undefined || frame.grid.join("\n").includes(title))
+  );
+}
+
+/** The last replay frame (of any kind, including input snapshots) that shows `text`. */
+function lastFrameWithText(frames: ReplayedFrame[], text: string): ReplayedFrame {
+  const matches = frames.filter((frame) => frame.grid.join("\n").includes(text));
+  if (matches.length === 0) throw new Error(`no replay frame shows ${JSON.stringify(text)}`);
+  return matches.at(-1)!;
+}
+
+/** Rule for every frame: nothing of a closed card shows again. */
+function assertNoCardLeft(frames: ReplayedFrame[], afterIndex: number, tokens: string[], label: string) {
+  const failures: string[] = [];
+  for (const frame of frames) {
+    if (frame.index <= afterIndex) continue;
+    const text = frame.grid.join("\n");
+    for (const token of tokens) {
+      if (text.includes(token)) failures.push(`${label}: frame ${frame.index} still shows ${JSON.stringify(token)}`);
+    }
+  }
+  expect(failures).toEqual([]);
+}
+
+function cardTokens(name: string, title?: string): string[] {
+  return [
+    ...(title === undefined ? [WAIT_CARD_TITLE_SUFFIX] : [title, WAIT_CARD_TITLE_SUFFIX]),
+    `Open ${name}'s screen`,
+    `Stop ${name}`,
+    `${name}${WAIT_CARD_ASKER_SUFFIX}`,
+  ];
+}
+
+function screenAtFrame(tapePath: string, frameIndex: number): Screen {
+  const bytes = readFileSync(tapePath);
+  if (!bytes.subarray(0, 5).equals(Buffer.from("FXTP\x01", "binary"))) throw new Error("not an fx tape");
+  const cols = bytes.readUInt16LE(5);
+  const rows = bytes.readUInt16LE(7);
+  const frames = readTapeFrames(tapePath);
+  return screenOfFrames(headerFor(cols, rows), frames.slice(0, frameIndex));
+}
+
+/** Whether the option row showing `label` carries the selected style alone. */
+function optionSelected(screen: Screen, label: string): boolean {
+  const line = screen.lines.find((entry) => entry.text.includes(label));
+  if (!line) throw new Error(`option ${JSON.stringify(label)} is not on the screen:\n${screen.lines.map((entry) => entry.text).join("\n")}`);
+  const runs = line.runs.filter((run) => run.text.includes(label));
+  return runs.length > 0 && runs.every((run) => run.bold === true && run.fg === 255);
+}
+
+function modelNotFound(model: string): Response {
+  return new Response(JSON.stringify({
+    error: {
+      message: `Model '${model}' not found`,
+      type: "model_not_found",
+      code: "model_not_found",
+    },
+  }), { status: 404, headers: { "content-type": "application/json" } });
+}
+
+const WAIT_CARD_SIZE = { width: 153, height: 39 };
+
+describe.skipIf(!tmuxAvailable())("the wait card drawn by the question panel", () => {
+  test(
+    "a subagent's missing-model 404 shows the exact card, without Retry or Sign in, in the terminal and the replay",
+    async () => {
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            return modelNotFound(MISSING_MODEL);
+          }
+          if (!body.includes('"main_missing_model"')) {
+            return toolCall("main_missing_model", "subagent", {
+              request: {
+                action: "message",
+                agent: WAIT_CARD_SUBAGENT,
+                model: MISSING_MODEL,
+                message: "WAIT_CARD_MISSING_TASK",
+              },
+            });
+          }
+          return text("main_missing_model_done", "WAIT_CARD_MISSING_MAIN_DONE");
+        },
+        async (session, context) => {
+          await session.sendText("SWITCH_USER WAIT_CARD_MISSING_MODEL");
+          await session.waitForText("WAIT_CARD_MISSING_MAIN_DONE", 30_000);
+          const title = `Model '${MISSING_MODEL}' not found. What should fx do?`;
+          const expected = cardBlock(
+            153,
+            [title],
+            [
+              { label: "Change model" },
+              { label: `Open ${WAIT_CARD_SUBAGENT}'s screen` },
+              { label: `Stop ${WAIT_CARD_SUBAGENT}` },
+            ],
+            WAIT_CARD_SUBAGENT,
+          );
+          const pane = await session.waitForPane(
+            (value) =>
+              value.includes(title) &&
+              value.includes(`Open ${WAIT_CARD_SUBAGENT}'s screen`),
+            30_000,
+          );
+          expect(pane).not.toContain("Retry");
+          expect(pane).not.toContain("Sign in");
+          // The real terminal shows the same card rows as the replay.
+          const paneRows = pane.replace(/\n$/, "").split("\n").map((line) => line.replace(/ +$/, ""));
+          const paneTitleRow = paneRows.findIndex((row) => row.includes(title));
+          expect(paneTitleRow).toBeGreaterThan(0);
+          expect(paneRows.slice(paneTitleRow - 1, paneTitleRow - 1 + expected.length)).toEqual(expected);
+          await session.sendKeys("Escape");
+          await session.waitForPane((value) => !value.includes(WAIT_CARD_TITLE_SUFFIX), 15_000);
+          await session.sendText("/quit");
+          expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+
+          const frames = replayFrames(context.tape, join(context.home, "wait-card-replay"));
+          assertFramesFitTerminal(frames, "missing model card");
+          const cards = cardFramesWith(frames, WAIT_CARD_SUBAGENT, title);
+          expect(cards.length).toBeGreaterThan(0);
+          const settled = cards.at(-1)!;
+          assertCardBlock(settled, expected, "missing model card");
+          const cardText = settled.grid.join("\n");
+          expect(cardText).not.toContain("Retry");
+          expect(cardText).not.toContain("Sign in");
+          expect(cardText).not.toContain("⚠");
+          expect(cardText).not.toContain("▸");
+          const screen = screenAtFrame(context.tape, settled.index);
+          expect(optionSelected(screen, "1) Change model")).toBe(true);
+          expect(optionSelected(screen, `2) Open ${WAIT_CARD_SUBAGENT}'s screen`)).toBe(false);
+          assertNoCardLeft(frames, lastFrameWithText(frames, title).index, cardTokens(WAIT_CARD_SUBAGENT, title), "missing model card");
+
+          const childRequests = context.requests.filter(
+            (request) => !isMainRequest(request.body) && request.body.includes("WAIT_CARD_MISSING_TASK"),
+          );
+          expect(childRequests).toHaveLength(1);
+          expect(childRequests[0]!.headers.get("ai-language-model-id")).toBe(MISSING_MODEL);
+        },
+        undefined,
+        true,
+        { FX_RECORD_INPUT: "1" },
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: MISSING_MODEL, type: "language", tags: ["tool-use"] },
+          ],
+        },
+        "",
+        false,
+        false,
+        WAIT_CARD_SIZE,
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "Enter on the missing-model card opens the subagent's picker, its pick continues the request on the new model, the task finishes, and the gateway gets exactly the expected requests",
+    async () => {
+      const picked = "openai/gpt-5-mini";
+      let mainCalls = 0;
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return modelNotFound(MISSING_MODEL);
+            return text("missing_child_done", "WAIT_CARD_MISSING_CHILD_DONE");
+          }
+          mainCalls += 1;
+          if (mainCalls === 1) {
+            return toolCall("main_missing_pick", "subagent", {
+              request: {
+                action: "message",
+                agent: WAIT_CARD_SUBAGENT,
+                model: MISSING_MODEL,
+                message: "WAIT_CARD_MISSING_PICK",
+              },
+            });
+          }
+          if (mainCalls === 2) return text("missing_main_2", "WAIT_CARD_MAIN_STARTED");
+          if (mainCalls === 3) return text("missing_main_3", "WAIT_CARD_NOTE_REPLY");
+          return text(`missing_main_${mainCalls}`, "WAIT_CARD_MAIN_REPORT");
+        },
+        async (session, context) => {
+          await session.sendText("SWITCH_USER WAIT_CARD_MISSING_PICK_TASK");
+          await session.waitForText("WAIT_CARD_MAIN_STARTED", 30_000);
+          const title = `Model '${MISSING_MODEL}' not found. What should fx do?`;
+          const expected = cardBlock(
+            153,
+            [title],
+            [
+              { label: "Change model" },
+              { label: `Open ${WAIT_CARD_SUBAGENT}'s screen` },
+              { label: `Stop ${WAIT_CARD_SUBAGENT}` },
+            ],
+            WAIT_CARD_SUBAGENT,
+          );
+          const card = await session.waitForPane(
+            (pane) =>
+              pane.includes(title) &&
+              pane.includes(`Open ${WAIT_CARD_SUBAGENT}'s screen`),
+            30_000,
+          );
+          expect(card).not.toContain("Retry");
+          expect(card).not.toContain("Sign in");
+          // Enter answers the first option, Change model, and opens the picker.
+          await session.sendKeys("Enter");
+          await session.waitForPane(
+            (pane) => pane.split("\n").some((line) => line.trim() === "┃ /model"),
+            15_000,
+          );
+          await session.sendLiteral(picked);
+          await session.waitForPane(
+            (pane) => pane.split("\n").some((line) => line.trim() === `┃ /model ${picked}`),
+            15_000,
+          );
+          await session.sendKeys("Enter");
+          await session.waitForText(
+            `${WAIT_CARD_SUBAGENT} continues with ${picked} (effort: default, speed: normal)`,
+            25_000,
+          );
+          await until("the subagent's next request on the picked model", () => childCalls >= 2, 30_000);
+          const done = await session.waitForPane(
+            (pane) =>
+              pane.includes("WAIT_CARD_MAIN_REPORT") &&
+              pane.includes(`${WAIT_CARD_SUBAGENT} finished`) &&
+              hasEmptyComposer(pane) &&
+              turnSettled(pane),
+            30_000,
+          );
+          expect(done).not.toContain(WAIT_CARD_TITLE_SUFFIX);
+          await session.sendText("/quit");
+          expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+
+          const frames = replayFrames(context.tape, join(context.home, "wait-card-replay"));
+          assertFramesFitTerminal(frames, "missing model picker");
+          const cards = cardFramesWith(frames, WAIT_CARD_SUBAGENT, title);
+          expect(cards.length).toBeGreaterThan(0);
+          const settled = cards.at(-1)!;
+          assertCardBlock(settled, expected, "missing model picker card");
+          const screen = screenAtFrame(context.tape, settled.index);
+          expect(optionSelected(screen, "1) Change model")).toBe(true);
+          assertNoCardLeft(frames, lastFrameWithText(frames, title).index, cardTokens(WAIT_CARD_SUBAGENT, title), "missing model picker card");
+          const final = frames.at(-1)!;
+          expect(final.grid.join("\n")).toContain(
+            `${WAIT_CARD_SUBAGENT} continues with ${picked} (effort: default, speed: normal)`,
+          );
+          expect(final.grid.join("\n")).toContain("WAIT_CARD_MAIN_REPORT");
+
+          const childRequests = context.requests.filter(
+            (request) => !isMainRequest(request.body) && request.body.includes("WAIT_CARD_MISSING_PICK"),
+          );
+          expect(childRequests.map((request) => request.headers.get("ai-language-model-id"))).toEqual([
+            MISSING_MODEL,
+            picked,
+          ]);
+          const mainRequests = context.requests.filter((request) => isMainRequest(request.body));
+          expect(mainRequests).toHaveLength(4);
+          expect(context.requests).toHaveLength(6);
+          expect(mainCalls).toBe(4);
+          expect(childCalls).toBe(2);
+        },
+        undefined,
+        true,
+        { FX_RECORD_INPUT: "1" },
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: picked, type: "language", tags: ["tool-use"] },
+            { id: MISSING_MODEL, type: "language", tags: ["tool-use"] },
+          ],
+        },
+        "",
+        false,
+        false,
+        WAIT_CARD_SIZE,
+      );
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "rapid Enters on the missing-model card keep the picker open with no new request, and one later Enter sends once",
+    async () => {
+      const missing = "google/not-in-catalog";
+      const firstPick = FAKE_GATEWAY_MODEL;
+      // EnterGuard.picker_window_ms reuses gesture_state.escape_clear_window_ms.
+      const GUARD_WINDOW_MS = 500;
+      let mainCalls = 0;
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return modelNotFound(missing);
+            return text("rapid_child_done", "WAIT_CARD_RAPID_CHILD_DONE");
+          }
+          mainCalls += 1;
+          if (mainCalls === 1) {
+            return toolCall("main_rapid_card", "subagent", {
+              request: { action: "message", agent: WAIT_CARD_SUBAGENT, message: "WAIT_CARD_RAPID_TASK" },
+            });
+          }
+          if (mainCalls === 2) return text("rapid_main_2", "WAIT_CARD_RAPID_STARTED");
+          if (mainCalls === 3) return text("rapid_main_3", "WAIT_CARD_RAPID_NOTE_REPLY");
+          return text(`rapid_main_${mainCalls}`, "WAIT_CARD_RAPID_REPORT");
+        },
+        async (session, context) => {
+          await session.sendText("SWITCH_USER WAIT_CARD_RAPID");
+          await session.waitForText("WAIT_CARD_RAPID_STARTED", 30_000);
+          const title = `Model '${missing}' not found. What should fx do?`;
+          const expected = cardBlock(
+            153,
+            [title],
+            [
+              { label: "Change model" },
+              { label: `Open ${WAIT_CARD_SUBAGENT}'s screen` },
+              { label: `Stop ${WAIT_CARD_SUBAGENT}` },
+            ],
+            WAIT_CARD_SUBAGENT,
+          );
+          const cardOpen = async (what: string) => {
+            const pane = await session.waitForPane(
+              (value) => value.includes(title) && value.includes(`Open ${WAIT_CARD_SUBAGENT}'s screen`),
+              30_000,
+            );
+            const rows = pane.replace(/\n$/, "").split("\n").map((line) => line.replace(/ +$/, ""));
+            const titleRow = rows.findIndex((row) => row.includes(title));
+            expect(titleRow, what).toBeGreaterThan(0);
+            expect(rows.slice(titleRow - 1, titleRow - 1 + expected.length), what).toEqual(expected);
+            expect(childCalls, `${what}: the child model did not change`).toBe(1);
+          };
+          const pickerStaysOpen = async (what: string) => {
+            const pane = await session.waitForPane(
+              (value) =>
+                value.split("\n").some((line) => line.trim() === "┃ /model") ||
+                value.includes(`${WAIT_CARD_SUBAGENT} continues with`) ||
+                childCalls > 1,
+              15_000,
+            );
+            expect(pane, `${what}: the picker stays open`).toContain("┃ /model");
+            expect(pane, `${what}: the picker shows its first row`).toContain(firstPick);
+            expect(pane, `${what}: no continuation runs`).not.toContain(`${WAIT_CARD_SUBAGENT} continues with`);
+            expect(pane, `${what}: no card covers the picker`).not.toContain(WAIT_CARD_TITLE_SUFFIX);
+            expect(childCalls, `${what}: the gateway got no new request`).toBe(1);
+          };
+
+          await cardOpen("missing-model card");
+          // Two Enters in one instant.
+          session.sendKeysImmediate(["Enter", "Enter"]);
+          await pickerStaysOpen("Enter twice at once");
+          await session.sendKeys("Escape");
+          await cardOpen("card after closing the picker twice at once");
+
+          // Two Enters 120 ms apart: the gap is the input under test.
+          session.sendKeysImmediate(["Enter"]);
+          await Bun.sleep(120);
+          session.sendKeysImmediate(["Enter"]);
+          await pickerStaysOpen("Enter twice 120 ms apart");
+          await session.sendKeys("Escape");
+          await cardOpen("card after closing the picker 120 ms apart");
+
+          // Enter held down: many Enters in one input burst.
+          session.sendKeysImmediate(Array.from({ length: 12 }, () => "Enter"));
+          await pickerStaysOpen("Enter held down in a burst");
+
+          // No event announces that the guard stopped dropping Enters: the
+          // guard window is time alone, so real time must pass here. The
+          // picker was already painted before this measurement.
+          const pickerShownAt = Date.now();
+          const elapsed = Date.now() - pickerShownAt;
+          await Bun.sleep(Math.max(0, GUARD_WINDOW_MS + 300 - elapsed));
+          expect(await session.capturePane()).toContain("┃ /model");
+          await session.sendKeys("Enter");
+          await session.waitForText(
+            `${WAIT_CARD_SUBAGENT} continues with ${firstPick} (effort: default, speed: normal)`,
+            25_000,
+          );
+          await until("the one deliberate request", () => childCalls >= 2, 30_000);
+          const done = await session.waitForPane(
+            (pane) =>
+              pane.includes("WAIT_CARD_RAPID_REPORT") &&
+              pane.includes(`${WAIT_CARD_SUBAGENT} finished`) &&
+              hasEmptyComposer(pane) &&
+              turnSettled(pane),
+            30_000,
+          );
+          expect(done).not.toContain(WAIT_CARD_TITLE_SUFFIX);
+          await session.sendText("/quit");
+          expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+
+          const frames = replayFrames(context.tape, join(context.home, "wait-card-rapid-replay"));
+          assertFramesFitTerminal(frames, "rapid Enter card");
+          const cards = cardFramesWith(frames, WAIT_CARD_SUBAGENT, title);
+          expect(cards.length).toBeGreaterThan(0);
+          for (const frame of cards) assertCardBlock(frame, expected, "rapid Enter card");
+          expect(frames.some((frame) => frame.grid.join("\n").includes("┃ /model"))).toBe(true);
+          assertNoCardLeft(
+            frames,
+            lastFrameWithText(frames, title).index,
+            cardTokens(WAIT_CARD_SUBAGENT, title),
+            "rapid Enter card",
+          );
+          const childRequests = context.requests.filter(
+            (request) => !isMainRequest(request.body) && request.body.includes("WAIT_CARD_RAPID_TASK"),
+          );
+          expect(childRequests.map((request) => request.headers.get("ai-language-model-id"))).toEqual([
+            missing,
+            firstPick,
+          ]);
+          expect(childCalls).toBe(2);
+        },
+        undefined,
+        true,
+        { FX_RECORD_INPUT: "1", FX_MODEL: missing },
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: "openai/gpt-5-mini", type: "language", tags: ["tool-use"] },
+          ],
+        },
+        "",
+        false,
+        false,
+        WAIT_CARD_SIZE,
+      );
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "a 400 that is not a missing model shows the exact five-option card, and Retry sends once",
+    async () => {
+      let mainCalls = 0;
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return refused();
+            return text("retry_child_done", "WAIT_CARD_RETRY_CHILD_DONE");
+          }
+          mainCalls += 1;
+          if (mainCalls === 1) {
+            return toolCall("main_retry_card", "subagent", {
+              request: { action: "message", agent: WAIT_CARD_SUBAGENT, message: "WAIT_CARD_RETRY_TASK" },
+            });
+          }
+          if (mainCalls === 2) return text("retry_main_2", "WAIT_CARD_RETRY_STARTED");
+          if (mainCalls === 3) return text("retry_main_3", "WAIT_CARD_RETRY_NOTE_REPLY");
+          return text(`retry_main_${mainCalls}`, "WAIT_CARD_RETRY_REPORT");
+        },
+        async (session, context) => {
+          await session.sendText("SWITCH_USER WAIT_CARD_RETRY");
+          await session.waitForText("WAIT_CARD_RETRY_STARTED", 30_000);
+          const title = "The provider rejected this request. What should fx do?";
+          const expected = cardBlock(
+            153,
+            [title],
+            [
+              { label: "Retry" },
+              { label: "Sign in" },
+              { label: "Change model" },
+              { label: `Open ${WAIT_CARD_SUBAGENT}'s screen` },
+              { label: `Stop ${WAIT_CARD_SUBAGENT}` },
+            ],
+            WAIT_CARD_SUBAGENT,
+          );
+          await session.waitForPane(
+            (pane) =>
+              pane.includes(title) &&
+              pane.includes(`Open ${WAIT_CARD_SUBAGENT}'s screen`),
+            30_000,
+          );
+          // The first option, Retry, is selected; Enter answers it once.
+          await session.sendKeys("Enter");
+          await until("Retry's single resend", () => childCalls >= 2, 30_000);
+          const done = await session.waitForPane(
+            (pane) =>
+              pane.includes("WAIT_CARD_RETRY_REPORT") &&
+              pane.includes(`${WAIT_CARD_SUBAGENT} finished`) &&
+              hasEmptyComposer(pane) &&
+              turnSettled(pane),
+            30_000,
+          );
+          expect(done).not.toContain(WAIT_CARD_TITLE_SUFFIX);
+          await session.sendText("/quit");
+          expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+
+          const frames = replayFrames(context.tape, join(context.home, "wait-card-replay"));
+          assertFramesFitTerminal(frames, "400 card");
+          const cards = cardFramesWith(frames, WAIT_CARD_SUBAGENT, title);
+          expect(cards.length).toBeGreaterThan(0);
+          const settled = cards.at(-1)!;
+          assertCardBlock(settled, expected, "400 card");
+          const cardText = settled.grid.join("\n");
+          expect(cardText).not.toContain("⚠");
+          expect(cardText).not.toContain("▸");
+          const screen = screenAtFrame(context.tape, settled.index);
+          expect(optionSelected(screen, "1) Retry")).toBe(true);
+          expect(optionSelected(screen, "2) Sign in")).toBe(false);
+          assertNoCardLeft(frames, lastFrameWithText(frames, title).index, cardTokens(WAIT_CARD_SUBAGENT, title), "400 card");
+
+          const childRequests = context.requests.filter(
+            (request) => !isMainRequest(request.body) && request.body.includes("WAIT_CARD_RETRY_TASK"),
+          );
+          expect(childRequests).toHaveLength(2);
+          expect(childCalls).toBe(2);
+          expect(mainCalls).toBe(4);
+          expect(context.requests).toHaveLength(6);
+        },
+        undefined,
+        true,
+        { FX_RECORD_INPUT: "1" },
+        { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] },
+        "",
+        false,
+        false,
+        WAIT_CARD_SIZE,
+      );
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "an expired sign-in puts its countdown in the description column of the Retry option",
+    async () => {
+      const issuer = startFakeIssuer({
+        refresh: () => Response.json({ error: "invalid_grant" }, { status: 400 }),
+      });
+      try {
+        await withFx(
+          async (body) => {
+            if (!isMainRequest(body)) return unauthorized();
+            if (!body.includes('"main_signin_card"')) {
+              return toolCall("main_signin_card", "subagent", {
+                request: {
+                  action: "message",
+                  agent: WAIT_CARD_SUBAGENT,
+                  message: "WAIT_CARD_SIGNIN_TASK",
+                },
+              });
+            }
+            return text("signin_main_done", "WAIT_CARD_SIGNIN_MAIN_DONE");
+          },
+          async (session, context) => {
+            await session.sendText("SWITCH_USER WAIT_CARD_SIGNIN");
+            await session.waitForText("WAIT_CARD_SIGNIN_MAIN_DONE", 30_000);
+            const title = "Sign-in expired. What should fx do?";
+            const pane = await session.waitForPane(
+              (value) =>
+                value.includes(title) &&
+                value.includes(`Open ${WAIT_CARD_SUBAGENT}'s screen`) &&
+                value.includes("waiting "),
+              30_000,
+            );
+            const retryPaneRow = pane.split("\n").find((line) => line.includes("1) Retry")) ?? "";
+            expect(retryPaneRow.trimEnd()).toMatch(
+              /^ {4}1\) Retry {25}waiting \d+s · (?:next try in \d+m \d{2}s|trying again)$/,
+            );
+            await session.sendKeys("Escape");
+            await session.waitForPane((value) => !value.includes(WAIT_CARD_TITLE_SUFFIX), 15_000);
+            await session.sendText("/quit");
+            expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+
+            const frames = replayFrames(context.tape, join(context.home, "wait-card-replay"));
+            assertFramesFitTerminal(frames, "sign-in card");
+            const cards = cardFramesWith(frames, WAIT_CARD_SUBAGENT, title);
+            expect(cards.length).toBeGreaterThan(0);
+            const settled = cards.at(-1)!;
+            const card = cardBlockOf(settled);
+            expect(card).not.toBeNull();
+            const base = cardBlock(
+              153,
+              [title],
+              [
+                { label: "Retry" },
+                { label: "Sign in" },
+                { label: "Change model" },
+                { label: `Open ${WAIT_CARD_SUBAGENT}'s screen` },
+                { label: `Stop ${WAIT_CARD_SUBAGENT}` },
+              ],
+              WAIT_CARD_SUBAGENT,
+            );
+            expect(card!.block.slice(0, 3)).toEqual(base.slice(0, 3));
+            expect(card!.block[3]).toMatch(
+              /^ {4}1\) Retry {25}waiting \d+s · (?:next try in \d+m \d{2}s|trying again)$/,
+            );
+            expect(card!.block.slice(4)).toEqual(base.slice(4));
+            const cardText = settled.grid.join("\n");
+            expect(cardText).not.toContain("⚠");
+            expect(cardText).not.toContain("▸");
+            const screen = screenAtFrame(context.tape, settled.index);
+            expect(optionSelected(screen, "1) Retry")).toBe(true);
+            assertNoCardLeft(frames, lastFrameWithText(frames, title).index, cardTokens(WAIT_CARD_SUBAGENT, title), "sign-in card");
+          },
+          (home) => writeFxLogin(home, issuer.issuerUrl, "seeded-token"),
+          true,
+          {
+            FX_RECORD_INPUT: "1",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+            AI_GATEWAY_API_KEY: undefined,
+          },
+          { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] },
+          "",
+          false,
+          false,
+          WAIT_CARD_SIZE,
+        );
+      } finally {
+        issuer.stop();
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "an expired sign-in with the selection moved down resets to the first option when its own retry gets a 404",
+    async () => {
+      const issuer = startFakeIssuer({
+        refresh: () => Response.json({ error: "invalid_grant" }, { status: 400 }),
+      });
+      try {
+        let mainCalls = 0;
+        let childCalls = 0;
+        await withFx(
+          async (body) => {
+            if (!isMainRequest(body)) {
+              childCalls += 1;
+              if (childCalls === 1) return unauthorized();
+              return modelNotFound(FAKE_GATEWAY_MODEL);
+            }
+            mainCalls += 1;
+            if (mainCalls === 1) {
+              return toolCall("main_reset_card", "subagent", {
+                request: { action: "message", agent: WAIT_CARD_SUBAGENT, message: "WAIT_CARD_RESET_TASK" },
+              });
+            }
+            return text(`reset_main_${mainCalls}`, "WAIT_CARD_RESET_MAIN_DONE");
+          },
+          async (session, context) => {
+            await session.sendText("SWITCH_USER WAIT_CARD_RESET");
+            await session.waitForText("WAIT_CARD_RESET_MAIN_DONE", 30_000);
+            const signInTitle = "Sign-in expired. What should fx do?";
+            const rejectedTitle = `Model '${FAKE_GATEWAY_MODEL}' not found. What should fx do?`;
+            await session.waitForPane(
+              (pane) => pane.includes(signInTitle) && pane.includes(`Open ${WAIT_CARD_SUBAGENT}'s screen`),
+              30_000,
+            );
+            // Move the selection down to Sign in (row 2).
+            await session.sendKeys("Down");
+            const moved = await session.waitForEscapes((escapes) => {
+              const row = escapes.split("\n").find((line) => line.includes("2) Sign in"));
+              return row !== undefined && row.includes("\x1b[1m") && row.includes("38;5;255");
+            }, 10_000);
+            const retryRow = moved.split("\n").find((line) => line.includes("1) Retry"));
+            expect(retryRow).toBeDefined();
+            expect(retryRow!).not.toContain("38;5;255");
+            // The wait's own 3-minute sign-in poll resends without any key;
+            // that retry gets the 404 model_not_found while the card stays open.
+            const newCard = await session.waitForPane(
+              (pane) =>
+                pane.includes(rejectedTitle) &&
+                pane.includes(`Open ${WAIT_CARD_SUBAGENT}'s screen`) &&
+                !pane.includes("1) Retry") &&
+                !pane.includes("2) Sign in"),
+              200_000,
+            );
+            expect(newCard).toContain("1) Change model");
+            // Before Esc the card itself shows the first option selected: the
+            // moved sign-in selection did not stay on the second row.
+            await session.waitForEscapes((escapes) => {
+              const change = escapes.split("\n").find((line) => line.includes("1) Change model"));
+              const open = escapes.split("\n").find((line) => line.includes(`2) Open ${WAIT_CARD_SUBAGENT}'s screen`));
+              return change !== undefined && change.includes("38;5;255") && !change.includes("38;5;245") &&
+                open !== undefined && open.includes("38;5;245") && !open.includes("38;5;255");
+            }, 10_000);
+            await session.sendKeys("Escape");
+            await session.waitForPane((pane) => !pane.includes(WAIT_CARD_TITLE_SUFFIX), 15_000);
+            await session.sendText("/quit");
+            expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+
+            const frames = replayFrames(context.tape, join(context.home, "wait-card-replay"));
+            assertFramesFitTerminal(frames, "sign-in then 404 card");
+            const signInCards = cardFramesWith(frames, WAIT_CARD_SUBAGENT, signInTitle);
+            expect(signInCards.length).toBeGreaterThan(0);
+            const movedFrame = signInCards.at(-1)!;
+            const movedScreen = screenAtFrame(context.tape, movedFrame.index);
+            expect(optionSelected(movedScreen, "2) Sign in")).toBe(true);
+            expect(optionSelected(movedScreen, "1) Retry")).toBe(false);
+
+            const rejectedCards = cardFramesWith(frames, WAIT_CARD_SUBAGENT, rejectedTitle);
+            expect(rejectedCards.length).toBeGreaterThan(0);
+            const settled = rejectedCards.at(-1)!;
+            const expected = cardBlock(
+              153,
+              [rejectedTitle],
+              [
+                { label: "Change model" },
+                { label: `Open ${WAIT_CARD_SUBAGENT}'s screen` },
+                { label: `Stop ${WAIT_CARD_SUBAGENT}` },
+              ],
+              WAIT_CARD_SUBAGENT,
+            );
+            assertCardBlock(settled, expected, "after sign-in retry gets 404");
+            for (const frame of rejectedCards) {
+              const resetScreen = screenAtFrame(context.tape, frame.index);
+              expect(optionSelected(resetScreen, "1) Change model")).toBe(true);
+              expect(optionSelected(resetScreen, `2) Open ${WAIT_CARD_SUBAGENT}'s screen`)).toBe(false);
+            }
+            // The wait's choices changed in place; the old rows are gone.
+            const oldTokens = [signInTitle, "1) Retry", "2) Sign in"];
+            const signInLast = lastFrameWithText(frames, signInTitle).index;
+            const stillOld = frames.filter(
+              (frame) =>
+                frame.index > signInLast &&
+                frame.index <= settled.index &&
+                oldTokens.some((token) => frame.grid.join("\n").includes(token)),
+            );
+            expect(stillOld.map((frame) => frame.index)).toEqual([]);
+            assertNoCardLeft(
+              frames,
+              lastFrameWithText(frames, rejectedTitle).index,
+              cardTokens(WAIT_CARD_SUBAGENT, rejectedTitle),
+              "after 404 card",
+            );
+            expect(childCalls).toBe(2);
+            expect(
+              context.requests.filter(
+                (request) => !isMainRequest(request.body) && request.body.includes("WAIT_CARD_RESET_TASK"),
+              ),
+            ).toHaveLength(2);
+          },
+          (home) => writeFxLogin(home, issuer.issuerUrl, "seeded-token"),
+          true,
+          {
+            FX_RECORD_INPUT: "1",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_NO_OPEN_BROWSER: "1",
+            FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+            FX_TRACE_SCOPES: "input,host,recovery",
+            AI_GATEWAY_API_KEY: undefined,
+          },
+          { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] },
+          "",
+          false,
+          false,
+          WAIT_CARD_SIZE,
+        );
+      } finally {
+        issuer.stop();
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  test(
+    "Esc on the card cancels the subagent's turn, main's turn goes on, and the draft typed before the card comes back",
+    async () => {
+      const childGate = held();
+      const mainGate = held();
+      let mainCalls = 0;
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            await childGate.promise;
+            return refused();
+          }
+          mainCalls += 1;
+          if (mainCalls === 1) {
+            return toolCall("main_esc_card", "subagent", {
+              request: { action: "message", agent: WAIT_CARD_SUBAGENT, message: "WAIT_CARD_ESC_TASK" },
+            });
+          }
+          if (mainCalls === 2) {
+            await mainGate.promise;
+            return text("esc_main_done", "WAIT_CARD_ESC_MAIN_DONE");
+          }
+          return text(`esc_main_${mainCalls}`, "WAIT_CARD_ESC_AFTER_REPORT");
+        },
+        async (session, context) => {
+          await session.sendText("SWITCH_USER WAIT_CARD_ESC");
+          await until("the subagent's held request", () => childCalls >= 1, 30_000);
+          await until("main's running turn", () => mainCalls >= 2, 30_000);
+          await session.sendLiteral("WAIT_CARD_ESC_DRAFT");
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_CARD_ESC_DRAFT"), 15_000);
+          childGate.release();
+          const title = "The provider rejected this request. What should fx do?";
+          await session.waitForPane(
+            (pane) => pane.includes(title) && pane.includes(`Open ${WAIT_CARD_SUBAGENT}'s screen`),
+            30_000,
+          );
+          await session.sendKeys("Escape");
+          const after = await session.waitForPane(
+            (pane) =>
+              !pane.includes(WAIT_CARD_TITLE_SUFFIX) &&
+              composerContains(pane, "WAIT_CARD_ESC_DRAFT"),
+            30_000,
+          );
+          expect(after).not.toContain(`Open ${WAIT_CARD_SUBAGENT}'s screen`);
+          mainGate.release();
+          await session.waitForPane(
+            (pane) =>
+              pane.includes("WAIT_CARD_ESC_MAIN_DONE") &&
+              pane.includes("WAIT_CARD_ESC_DRAFT") &&
+              turnSettled(pane),
+            30_000,
+          );
+          await session.sendKeys("C-u");
+          await session.waitForPane(
+            (pane) => !composerContains(pane, "WAIT_CARD_ESC_DRAFT") && turnSettled(pane),
+            30_000,
+          );
+          await session.sendText("/quit");
+          expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+
+          const frames = replayFrames(context.tape, join(context.home, "wait-card-replay"));
+          assertFramesFitTerminal(frames, "Esc card");
+          const cards = cardFramesWith(frames, WAIT_CARD_SUBAGENT, title);
+          expect(cards.length).toBeGreaterThan(0);
+          const settled = cards.at(-1)!;
+          const expected = cardBlock(
+            153,
+            [title],
+            [
+              { label: "Retry" },
+              { label: "Sign in" },
+              { label: "Change model" },
+              { label: `Open ${WAIT_CARD_SUBAGENT}'s screen` },
+              { label: `Stop ${WAIT_CARD_SUBAGENT}` },
+            ],
+            WAIT_CARD_SUBAGENT,
+          );
+          assertCardBlock(settled, expected, "Esc card");
+          const closedAt = lastFrameWithText(frames, title).index;
+          assertNoCardLeft(frames, closedAt, cardTokens(WAIT_CARD_SUBAGENT, title), "Esc card");
+          const afterFrames = frames.filter((frame) => frame.index > closedAt);
+          expect(afterFrames.some((frame) => frame.grid.join("\n").includes(`${WAIT_CARD_SUBAGENT} was cancelled`))).toBe(true);
+          expect(afterFrames.some((frame) => frame.grid.join("\n").includes("WAIT_CARD_ESC_DRAFT"))).toBe(true);
+          expect(afterFrames.at(-1)!.grid.join("\n")).toContain("WAIT_CARD_ESC_MAIN_DONE");
+          expect(childCalls).toBe(1);
+          expect(
+            context.requests.filter(
+              (request) => !isMainRequest(request.body) && request.body.includes("WAIT_CARD_ESC_TASK"),
+            ),
+          ).toHaveLength(1);
+        },
+        undefined,
+        true,
+        { FX_RECORD_INPUT: "1" },
+        { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] },
+        "",
+        false,
+        false,
+        WAIT_CARD_SIZE,
+      );
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "two waiting subagents show one card after the other, and nothing of the first stays",
+    async () => {
+      const askerGate = held();
+      const laterGate = held();
+      let askerCalls = 0;
+      let laterCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            if (userTexts(body).some((text) => text.includes("WAIT_CARD_TWO_ASKER"))) {
+              askerCalls += 1;
+              await askerGate.promise;
+              return refused();
+            }
+            laterCalls += 1;
+            await laterGate.promise;
+            return refused();
+          }
+          if (!body.includes('"main_two_asker"')) {
+            return messageSteps([
+              { id: "main_two_asker", agent: "asker", message: "WAIT_CARD_TWO_ASKER" },
+              { id: "main_two_later", agent: "later", message: "WAIT_CARD_TWO_LATER" },
+            ]);
+          }
+          return text("two_main_done", "WAIT_CARD_TWO_MAIN_DONE");
+        },
+        async (session, context) => {
+          await session.sendText("SWITCH_USER WAIT_CARD_TWO");
+          await until("both subagents waiting", () => askerCalls >= 1 && laterCalls >= 1, 30_000);
+          await session.waitForText("WAIT_CARD_TWO_MAIN_DONE", 30_000);
+          const title = "The provider rejected this request. What should fx do?";
+          const askerExpected = cardBlock(
+            153,
+            [title],
+            [
+              { label: "Retry" },
+              { label: "Sign in" },
+              { label: "Change model" },
+              { label: "Open asker's screen" },
+              { label: "Stop asker" },
+            ],
+            "asker",
+          );
+          const laterExpected = cardBlock(
+            153,
+            [title],
+            [
+              { label: "Retry" },
+              { label: "Sign in" },
+              { label: "Change model" },
+              { label: "Open later's screen" },
+              { label: "Stop later" },
+            ],
+            "later",
+          );
+          askerGate.release();
+          const first = await session.waitForPane(
+            (pane) =>
+              pane.includes(title) &&
+              pane.includes("Open asker's screen") &&
+              pane.includes("asker asks"),
+            30_000,
+          );
+          expect(first).not.toContain("Open later's screen");
+          expect(first).not.toContain("later asks");
+          laterGate.release();
+          await session.sendKeys("Escape");
+          const second = await session.waitForPane(
+            (pane) =>
+              pane.includes(title) &&
+              pane.includes("Open later's screen") &&
+              pane.includes("later asks"),
+            30_000,
+          );
+          expect(second).not.toContain("Open asker's screen");
+          expect(second).not.toContain("asker asks");
+          await session.sendKeys("Escape");
+          await session.waitForPane(
+            (pane) => !pane.includes(WAIT_CARD_TITLE_SUFFIX) && pane.includes("later was cancelled"),
+            30_000,
+          );
+          await session.sendText("/quit");
+          expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+
+          const frames = replayFrames(context.tape, join(context.home, "wait-card-replay"));
+          assertFramesFitTerminal(frames, "two waiters");
+          const askerCards = cardFramesWith(frames, "asker");
+          const laterCards = cardFramesWith(frames, "later");
+          expect(askerCards.length).toBeGreaterThan(0);
+          expect(laterCards.length).toBeGreaterThan(0);
+          const firstFrame = askerCards.at(-1)!;
+          const secondFrame = laterCards.at(-1)!;
+          assertCardBlock(firstFrame, askerExpected, "first waiter card");
+          assertCardBlock(secondFrame, laterExpected, "second waiter card");
+          expect(firstFrame.grid.join("\n")).not.toContain("later asks");
+          expect(firstFrame.grid.join("\n")).not.toContain("Open later's screen");
+          const secondShown = frames.find((frame) => frame.grid.join("\n").includes("Open later's screen"));
+          expect(secondShown).toBeDefined();
+          assertNoCardLeft(
+            frames,
+            secondShown!.index - 1,
+            ["Open asker's screen", "Stop asker", "asker asks"],
+            "first waiter closed",
+          );
+          assertNoCardLeft(
+            frames,
+            lastFrameWithText(frames, title).index,
+            [...cardTokens("asker", title), ...cardTokens("later", title)],
+            "second waiter closed",
+          );
+          expect(askerCalls).toBe(1);
+          expect(laterCalls).toBe(1);
+        },
+        undefined,
+        true,
+        { FX_RECORD_INPUT: "1" },
+        { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] },
+        "",
+        false,
+        false,
+        WAIT_CARD_SIZE,
+      );
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "a resize while the missing-model card is open redraws it exactly at 153, 80, and 40 columns",
+    async () => {
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) return modelNotFound(MISSING_MODEL);
+          if (!body.includes('"main_resize_card"')) {
+            return toolCall("main_resize_card", "subagent", {
+              request: {
+                action: "message",
+                agent: WAIT_CARD_SUBAGENT,
+                model: MISSING_MODEL,
+                message: "WAIT_CARD_RESIZE_TASK",
+              },
+            });
+          }
+          return text("resize_main_done", "WAIT_CARD_RESIZE_MAIN_DONE");
+        },
+        async (session, context) => {
+          await session.sendText("SWITCH_USER WAIT_CARD_RESIZE");
+          await session.waitForText("WAIT_CARD_RESIZE_MAIN_DONE", 30_000);
+          const title = `Model '${MISSING_MODEL}' not found. What should fx do?`;
+          const options = [
+            { label: "Change model" },
+            { label: `Open ${WAIT_CARD_SUBAGENT}'s screen` },
+            { label: `Stop ${WAIT_CARD_SUBAGENT}` },
+          ];
+          const expected153 = cardBlock(153, [title], options, WAIT_CARD_SUBAGENT);
+          const expected80 = cardBlock(80, [title], options, WAIT_CARD_SUBAGENT);
+          const expected40 = cardBlock(
+            40,
+            [`Model '${MISSING_MODEL}'`, "not found. What should fx do?"],
+            options,
+          );
+          await session.waitForPane(
+            (pane) => pane.includes(title) && pane.includes(`Open ${WAIT_CARD_SUBAGENT}'s screen`),
+            30_000,
+          );
+          await session.resizeWindow(80, 39);
+          const pane80 = await session.waitForPane(
+            (pane) =>
+              pane.split("\n").some((line) => line.trim() === dividerRow(80)) &&
+              pane.includes(WAIT_CARD_TITLE_SUFFIX) &&
+              pane.includes(`Stop ${WAIT_CARD_SUBAGENT}`),
+            30_000,
+          );
+          const paneRows80 = pane80.replace(/\n$/, "").split("\n").map((line) => line.replace(/ +$/, ""));
+          const paneTitle80 = paneRows80.findIndex((row) => row.includes(WAIT_CARD_TITLE_SUFFIX));
+          expect(paneTitle80).toBeGreaterThan(0);
+          expect(paneRows80.slice(paneTitle80 - 1, paneTitle80 - 1 + expected80.length)).toEqual(expected80);
+          await session.resizeWindow(40, 39);
+          const pane40 = await session.waitForPane(
+            (pane) =>
+              pane.split("\n").some((line) => line.trim() === dividerRow(40)) &&
+              pane.includes(WAIT_CARD_TITLE_SUFFIX) &&
+              pane.includes(`Stop ${WAIT_CARD_SUBAGENT}`),
+            30_000,
+          );
+          const paneRows40 = pane40.replace(/\n$/, "").split("\n").map((line) => line.replace(/ +$/, ""));
+          const paneTitle40 = paneRows40.findIndex((row) => row.includes(WAIT_CARD_TITLE_SUFFIX));
+          expect(paneTitle40).toBeGreaterThan(1);
+          expect(paneRows40.slice(paneTitle40 - 2, paneTitle40 - 2 + expected40.length)).toEqual(expected40);
+          await session.sendKeys("Escape");
+          await session.waitForPane((pane) => !pane.includes(WAIT_CARD_TITLE_SUFFIX), 15_000);
+          await session.sendText("/quit");
+          expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+
+          const frames = replayFrames(context.tape, join(context.home, "wait-card-replay"));
+          assertFramesFitTerminal(frames, "resized card");
+          const cardFramesAt = (cols: number) =>
+            frames.filter(
+              (frame) =>
+                frame.kind === "stdout" &&
+                frame.cols === cols &&
+                frame.grid.some((row) => row.includes(WAIT_CARD_TITLE_SUFFIX)),
+            );
+          const at153 = cardFramesAt(153);
+          const at80 = cardFramesAt(80);
+          const at40 = cardFramesAt(40);
+          expect(at153.length).toBeGreaterThan(0);
+          expect(at80.length).toBeGreaterThan(0);
+          expect(at40.length).toBeGreaterThan(0);
+          const f153 = at153.at(-1)!;
+          const f80 = at80.at(-1)!;
+          const f40 = at40.at(-1)!;
+          expect(f153.index).toBeLessThan(f80.index);
+          expect(f80.index).toBeLessThan(f40.index);
+          assertCardBlock(f153, expected153, "card at 153 columns");
+          assertCardBlock(f80, expected80, "card at 80 columns");
+          assertCardBlock(f40, expected40, "card at 40 columns");
+          for (const [width, frame] of [[153, f153], [80, f80], [40, f40]] as const) {
+            const screen = screenAtFrame(context.tape, frame.index);
+            expect(optionSelected(screen, "1) Change model")).toBe(true);
+            expect(optionSelected(screen, `2) Open ${WAIT_CARD_SUBAGENT}'s screen`)).toBe(false);
+          }
+          assertNoCardLeft(
+            frames,
+            lastFrameWithText(frames, WAIT_CARD_TITLE_SUFFIX).index,
+            cardTokens(WAIT_CARD_SUBAGENT, title),
+            "resized card",
+          );
+        },
+        undefined,
+        true,
+        { FX_RECORD_INPUT: "1" },
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: MISSING_MODEL, type: "language", tags: ["tool-use"] },
+          ],
+        },
+        "",
+        false,
+        false,
+        WAIT_CARD_SIZE,
+      );
+    },
+    TIMEOUT * 2,
   );
 });

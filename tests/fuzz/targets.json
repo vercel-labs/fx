@@ -565,6 +565,12 @@
       "iterations": 20000
     },
     {
+      "name": "cli_ask_permission_prompt",
+      "module": "fx",
+      "test": "cli_ask_permission_prompt: prompt formatting stays terminal-safe and bounded on fuzzed bytes",
+      "iterations": 100000
+    },
+    {
       "name": "display_width",
       "module": "fx",
       "test": "fuzz display unit boundaries",
@@ -779,6 +785,12 @@
       "module": "fx",
       "test": "a Gemini API key refusal shows no piece of the key, wherever the key falls in its body",
       "iterations": 100000
+    },
+    {
+      "name": "gemini_tool_images",
+      "module": "fx",
+      "test": "a tool's images reach a Gemini request whole, in order, and only of a type Google takes",
+      "iterations": 20000
     },
     {
       "name": "reply_call_ids",
@@ -1903,9 +1915,27 @@
       "iterations": 200000
     },
     {
+      "name": "authority_check_sequences",
+      "module": "fx",
+      "test": "authority check sequences keep decisions, memory, and lifetimes on fuzzed operations",
+      "iterations": 300
+    },
+    {
       "name": "permission_label_safe",
       "module": "fx",
       "test": "permission_label_safe: formatPermissionLabelWithRiskNote returns terminal-safe idempotent labels on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "wildmatch_match",
+      "module": "fx",
+      "test": "wildmatch_match returns without crashing or hanging on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "ignore_parse",
+      "module": "fx",
+      "test": "ignore_parse parses and matches without crashing or hanging on fuzzed bytes",
       "iterations": 200000
     }
   ]

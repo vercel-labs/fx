@@ -1404,7 +1404,7 @@ describe("modern MCP stdio compatibility", () => {
         const saved = JSON.parse(readFileSync(configPath, "utf8")).mcp.literal;
         expect({ command: saved.command, args: saved.args })
           .toEqual({ command: process.execPath, args: [LEGACY_FIXTURE, packageArg] });
-        expect(await tui.captureFullScrollback()).not.toContain("no matching files");
+        expect(await tui.captureFullScrollback()).not.toContain("No matching files");
         await tui.sendText("/mcp");
         await tui.waitForText(/literal +ready · 1 tool +profile/, 15_000);
         expect(gateway.requests).toHaveLength(0);

@@ -2489,11 +2489,23 @@ describe("filesystem path handling", () => {
             type: "tool-call",
             toolCallId: "make_file_1",
             toolName: "shell",
-            input: { action: "run", command: "printf made-content > made.txt" },
+            input: { action: "run", command: "sleep 0.1 && printf made-content > made.txt" },
           },
           {
             type: "tool-call",
             toolCallId: "read_made_1",
+            toolName: "read_file",
+            input: { path: "made.txt" },
+          },
+          {
+            type: "finish",
+            finishReason: { unified: "tool-calls", raw: "tool-calls" },
+          },
+        ]),
+        sse([
+          {
+            type: "tool-call",
+            toolCallId: "read_made_2",
             toolName: "read_file",
             input: { path: "made.txt" },
           },
@@ -2515,15 +2527,21 @@ describe("filesystem path handling", () => {
         );
         const json = parseFxJson(result);
 
-        expect(gateway.requests).toHaveLength(2);
+        expect(gateway.requests).toHaveLength(3);
         expect(gateway.remainingResponseCount()).toBe(0);
         expect(readFileSync(join(root.workspace, "made.txt"), "utf8")).toBe(
           "made-content",
         );
         const readOutput = toolResultOutput(gateway.requests[1].body, "read_made_1");
-        expect(readOutput).toContain("made-content");
+        expect(readOutput).toContain("Path not found: made.txt");
+        expect(readOutput).toContain(
+          "Calls in the same step start together; if an earlier call in this step creates this path, retry in the next step.",
+        );
         expect(readOutput).not.toContain("Not executed");
+        const retryOutput = toolResultOutput(gateway.requests[2].body, "read_made_2");
+        expect(retryOutput).toContain("made-content");
         expect(json.tool_calls.map(({ name, status }) => ({ name, status }))).toEqual([
+          { name: "read_file", status: "error" },
           { name: "shell", status: "success" },
           { name: "read_file", status: "success" },
         ]);
@@ -2686,6 +2704,215 @@ describe("filesystem path handling", () => {
           { name: "glob_files", status: "error" },
           { name: "edit_file", status: "error" },
         ]);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "glob_files evaluates large-bracket and multi-rule gitignore globs independently",
+    async () => {
+      const root = createIsolatedRoot();
+      const tracePath = join(root.root, "trace.log");
+      const gitEnv = {
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        HOME: root.root,
+        XDG_CONFIG_HOME: root.root,
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+      };
+      const runGit = (args: string[]) => {
+        const res = Bun.spawnSync(["git", ...args], { cwd: root.workspace, env: gitEnv });
+        if (res.exitCode !== 0) {
+          throw new Error(`git ${args.join(" ")} failed (${res.exitCode}): ${res.stderr.toString()}`);
+        }
+      };
+      const writeRel = (rel: string, content: string) => {
+        const slash = rel.lastIndexOf("/");
+        if (slash > 0) mkdirSync(join(root.workspace, rel.slice(0, slash)), { recursive: true });
+        writeFileSync(join(root.workspace, rel), content);
+      };
+      let globOut = "";
+      const gateway = startFakeGateway([
+        toolCall("glob_all", "glob_files", { pattern: "**/*" }),
+        (body) => {
+          globOut = toolResultOutput(body, "glob_all");
+          return finalText("large-bracket gitignore verified");
+        },
+      ]);
+      try {
+        runGit(["init", "-q"]);
+        runGit(["config", "core.ignorecase", "false"]);
+        runGit(["config", "core.precomposeunicode", "false"]);
+        runGit(["config", "core.quotepath", "false"]);
+
+        const fillerRule = `*[${"a".repeat(2000)}]z\n`;
+        const hugeBracketRule = `*[${"a".repeat(70_000)}]b\n`;
+        const hugeMatch = `${"a".repeat(200)}b`;
+        writeRel(".gitignore", `a/*/target[0-9].txt\n${hugeBracketRule}${fillerRule.repeat(200)}`);
+        writeRel("a/x/target1.txt", "x\n");
+        writeRel(hugeMatch, "x\n");
+        writeRel("keep.txt", "x\n");
+
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "List matching workspace files."],
+          {
+            cwd: root.workspace,
+            env: gatewayEnv(root, gateway, root.home, {
+              XDG_CONFIG_HOME: root.root,
+              GIT_CONFIG_NOSYSTEM: "1",
+              GIT_CONFIG_GLOBAL: "/dev/null",
+              FX_TRACE_LOG: tracePath,
+              FX_TRACE_SCOPES: "indexer",
+            }),
+            timeoutMs: TIMEOUT,
+          },
+        );
+        const json = parseFxJson(result);
+        expect(gateway.requests).toHaveLength(2);
+        expect(gateway.classifierRequests).toHaveLength(0);
+        expect(gateway.remainingResponseCount()).toBe(0);
+        expect(json.output).toContain("large-bracket gitignore verified");
+        expect(withoutCallDetails(json.tool_calls)).toEqual([{ name: "glob_files", status: "success" }]);
+
+        const entries = new Set(
+          globOut
+            .split("\n")
+            .filter((line) => line.startsWith(" - "))
+            .map((line) => line.slice(3)),
+        );
+        expect(entries.has("keep.txt"), `expected keep.txt (trace: ${tracePath}) in:\n${globOut}`).toBe(true);
+        expect(entries.has("a/x/target1.txt"), `unexpected a/x/target1.txt (trace: ${tracePath}) in:\n${globOut}`).toBe(
+          false,
+        );
+        expect(entries.has(hugeMatch), `unexpected ${hugeMatch} (trace: ${tracePath}) in:\n${globOut}`).toBe(false);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "glob_files keeps literal-prefixed double-star and nested gitignore parity with git",
+    async () => {
+      const root = createIsolatedRoot();
+      const gitEnv = {
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        HOME: root.root,
+        XDG_CONFIG_HOME: root.root,
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+      };
+      const runGit = (args: string[]) => {
+        const res = Bun.spawnSync(["git", ...args], { cwd: root.workspace, env: gitEnv });
+        if (res.exitCode !== 0) {
+          throw new Error(`git ${args.join(" ")} failed (${res.exitCode}): ${res.stderr.toString()}`);
+        }
+      };
+      const writeRel = (rel: string, content: string) => {
+        const slash = rel.lastIndexOf("/");
+        if (slash > 0) mkdirSync(join(root.workspace, rel.slice(0, slash)), { recursive: true });
+        writeFileSync(join(root.workspace, rel), content);
+      };
+      let globOut = "";
+      const gateway = startFakeGateway([
+        toolCall("glob_all", "glob_files", { pattern: "**/*" }),
+        (body) => {
+          globOut = toolResultOutput(body, "glob_all");
+          return finalText("gitignore parity verified");
+        },
+      ]);
+      try {
+        runGit(["init", "-q"]);
+        runGit(["config", "core.ignorecase", "false"]);
+        runGit(["config", "core.precomposeunicode", "false"]);
+        runGit(["config", "core.quotepath", "false"]);
+
+        writeRel(
+          ".gitignore",
+          "v**/z\na/v**/z\np**/x/*\n?**/z\n[b]**/z\n**//\nignored/\n",
+        );
+        writeRel("sub/.gitignore", "*.tmp\n!keep.tmp\n");
+        for (const rel of [
+          "v/z",
+          "v/x/z",
+          "v1/z",
+          "v1/x/z",
+          "v1/x/y/z",
+          "a/v1/z",
+          "a/v1/x/z",
+          "p/x/1",
+          "p1/y/x/1",
+          "q/z",
+          "q/x/z",
+          "b/z",
+          "b/x/z",
+          "ignored/hidden.txt",
+          "keep.txt",
+          "sub/drop.tmp",
+          "sub/keep.tmp",
+        ]) {
+          writeRel(rel, "x\n");
+        }
+
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "List matching workspace files."],
+          {
+            cwd: root.workspace,
+            env: gatewayEnv(root, gateway, root.home, {
+              GIT_CONFIG_NOSYSTEM: "1",
+              GIT_CONFIG_GLOBAL: "/dev/null",
+              FX_TRACE_LOG: join(root.root, "trace.log"),
+              FX_TRACE_SCOPES: "indexer",
+            }),
+            timeoutMs: TIMEOUT,
+          },
+        );
+        const json = parseFxJson(result);
+        expect(gateway.requests).toHaveLength(2);
+        expect(gateway.classifierRequests).toHaveLength(0);
+        expect(gateway.remainingResponseCount()).toBe(0);
+        expect(json.output).toContain("gitignore parity verified");
+        expect(withoutCallDetails(json.tool_calls)).toEqual([{ name: "glob_files", status: "success" }]);
+
+        const entries = new Set(
+          globOut
+            .split("\n")
+            .filter((line) => line.startsWith(" - "))
+            .map((line) => line.slice(3)),
+        );
+        for (const included of [
+          "v/x/z",
+          "v1/x/z",
+          "v1/x/y/z",
+          "a/v1/x/z",
+          "p1/y/x/1",
+          "q/x/z",
+          "b/x/z",
+          "keep.txt",
+          "sub/keep.tmp",
+          ".gitignore",
+          "sub/.gitignore",
+        ]) {
+          expect(entries.has(included), `expected ${included} in:\n${globOut}`).toBe(true);
+        }
+        for (const excluded of [
+          "v/z",
+          "v1/z",
+          "a/v1/z",
+          "p/x/1",
+          "q/z",
+          "b/z",
+          "ignored/hidden.txt",
+          "sub/drop.tmp",
+        ]) {
+          expect(entries.has(excluded), `unexpected ${excluded} in:\n${globOut}`).toBe(false);
+        }
       } finally {
         gateway.stop();
         rmSync(root.root, { recursive: true, force: true });

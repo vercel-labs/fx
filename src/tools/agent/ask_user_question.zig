@@ -75,7 +75,7 @@ pub const fields = [_][]const u8{"questions"};
 pub const question_fields = [_][]const u8{ "question", "options" };
 pub const option_fields = [_][]const u8{ "label", "description" };
 
-pub const Input = struct {
+const Input = struct {
     args_json: []u8,
 
     pub fn deinit(self: *Input, alloc: Allocator) void {
@@ -751,10 +751,6 @@ fn freeAnswers(alloc: Allocator, answers: [][]u8) void {
 
 pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
     return true;
-}
-
-pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
-    return false;
 }
 
 fn requesterCancel(_: ?*anyopaque, _: Allocator, _: []const core_types.QuestionBatchEntry) anyerror!?[][]u8 {

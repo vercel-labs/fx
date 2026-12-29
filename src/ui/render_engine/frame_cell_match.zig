@@ -9,28 +9,7 @@ pub fn gridCellsEqual(
     right_grid: vt_emulator.Grid,
     right: vt_emulator.Cell,
 ) bool {
-    if (!baseCellsEqual(left.codepoint, left.width, left.style, right.codepoint, right.width, right.style)) {
-        return false;
-    }
-    if (!resourceIdsMatchByBytes(
-        left.combining_suffix_id,
-        right.combining_suffix_id,
-        if (left.combining_suffix_id == 0) null else left_grid.combiningSuffix(left.combining_suffix_id),
-        if (right.combining_suffix_id == 0) null else right_grid.combiningSuffix(right.combining_suffix_id),
-    )) {
-        return false;
-    }
-    return resourceIdsMatchByBytes(
-        left.style.hyperlink_id,
-        right.style.hyperlink_id,
-        if (left.style.hyperlink_id == 0) null else left_grid.hyperlinkUrl(left.style.hyperlink_id),
-        if (right.style.hyperlink_id == 0) null else right_grid.hyperlinkUrl(right.style.hyperlink_id),
-    ) and resourceIdsMatchByBytes(
-        left.style.hyperlink_id,
-        right.style.hyperlink_id,
-        if (left.style.hyperlink_id == 0) null else left_grid.hyperlinkParams(left.style.hyperlink_id),
-        if (right.style.hyperlink_id == 0) null else right_grid.hyperlinkParams(right.style.hyperlink_id),
-    );
+    return cellsEqual(left_grid, left, right_grid, right);
 }
 
 pub fn gridSurfaceCellsEqual(
@@ -39,34 +18,31 @@ pub fn gridSurfaceCellsEqual(
     surface: frame_surface.FrameSurface,
     surface_cell: frame_surface.FrameCell,
 ) bool {
-    if (!baseCellsEqual(
-        grid_cell.codepoint,
-        grid_cell.width,
-        grid_cell.style,
-        surface_cell.codepoint,
-        surface_cell.width,
-        surface_cell.style,
-    )) {
+    return cellsEqual(grid, grid_cell, surface, surface_cell);
+}
+
+fn cellsEqual(left_container: anytype, left: anytype, right_container: anytype, right: anytype) bool {
+    if (!baseCellsEqual(left.codepoint, left.width, left.style, right.codepoint, right.width, right.style)) {
         return false;
     }
     if (!resourceIdsMatchByBytes(
-        grid_cell.combining_suffix_id,
-        surface_cell.combining_suffix_id,
-        if (grid_cell.combining_suffix_id == 0) null else grid.combiningSuffix(grid_cell.combining_suffix_id),
-        if (surface_cell.combining_suffix_id == 0) null else surface.combiningSuffix(surface_cell.combining_suffix_id),
+        left.combining_suffix_id,
+        right.combining_suffix_id,
+        if (left.combining_suffix_id == 0) null else left_container.combiningSuffix(left.combining_suffix_id),
+        if (right.combining_suffix_id == 0) null else right_container.combiningSuffix(right.combining_suffix_id),
     )) {
         return false;
     }
     return resourceIdsMatchByBytes(
-        grid_cell.style.hyperlink_id,
-        surface_cell.style.hyperlink_id,
-        if (grid_cell.style.hyperlink_id == 0) null else grid.hyperlinkUrl(grid_cell.style.hyperlink_id),
-        if (surface_cell.style.hyperlink_id == 0) null else surface.hyperlinkUrl(surface_cell.style.hyperlink_id),
+        left.style.hyperlink_id,
+        right.style.hyperlink_id,
+        if (left.style.hyperlink_id == 0) null else left_container.hyperlinkUrl(left.style.hyperlink_id),
+        if (right.style.hyperlink_id == 0) null else right_container.hyperlinkUrl(right.style.hyperlink_id),
     ) and resourceIdsMatchByBytes(
-        grid_cell.style.hyperlink_id,
-        surface_cell.style.hyperlink_id,
-        if (grid_cell.style.hyperlink_id == 0) null else grid.hyperlinkParams(grid_cell.style.hyperlink_id),
-        if (surface_cell.style.hyperlink_id == 0) null else surface.hyperlinkParams(surface_cell.style.hyperlink_id),
+        left.style.hyperlink_id,
+        right.style.hyperlink_id,
+        if (left.style.hyperlink_id == 0) null else left_container.hyperlinkParams(left.style.hyperlink_id),
+        if (right.style.hyperlink_id == 0) null else right_container.hyperlinkParams(right.style.hyperlink_id),
     );
 }
 
@@ -209,8 +185,6 @@ fn cellMatchTestPlan() paint_plan.PaintPlan {
             .content_bottom = 2,
             .divider_top_row = 3,
             .input_row = 3,
-            .divider_bottom_row = 3,
-            .hint_row = 3,
         },
         .viewport = .{
             .top_row = 2,
@@ -241,7 +215,5 @@ fn cellMatchTestPlan() paint_plan.PaintPlan {
         .footer_clean_allowed = true,
         .synchronized_update = true,
         .cursor_target = .{ .row = 3, .col = 1, .visible = true },
-        .bottom_reserved_rows = 0,
-        .preserve_scrollback = true,
     };
 }

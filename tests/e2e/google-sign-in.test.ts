@@ -656,7 +656,7 @@ test("fx login google on access_denied prints Sign-in was canceled. and keeps an
 
   const result = await second.closePromise;
   expect(result.code).toBe(1);
-  expect(result.stderr).toContain("Sign-in was canceled.");
+  expect(result.stderr).toContain("sign-in was canceled.");
   expect(readFileSync(authPath, "utf8")).toBe(savedBefore);
 }, TIMEOUT);
 
@@ -2300,7 +2300,7 @@ function agentListRows(paneEscapes: string): Array<{ name: string; selected: boo
 
 // Shows main again through the agent list: Ctrl+X opens it, each Up shows
 // the row above, and Enter keeps main, whose row comes first.
-async function showMainFromAgentList(session: TmuxSession) {
+async function showMainFromAgentList(session: TmuxSession, cardOpen = false) {
   await session.sendKeys("C-x");
   await session.waitForPane((value) => value.includes("enter switch"), TIMEOUT);
   const deadline = Date.now() + TIMEOUT;
@@ -2315,7 +2315,18 @@ async function showMainFromAgentList(session: TmuxSession) {
     while (JSON.stringify(agentListRows(await session.capturePaneEscapes())) === before && Date.now() < deadline) await Bun.sleep(25);
   }
   await session.sendKeys("Enter");
-  await session.waitForPane((value) => !value.includes("enter switch") && /main · ctrl\+x\s*$/m.test(value), TIMEOUT);
+  await session.waitForPane(
+    (value) =>
+      !value.includes("enter switch") &&
+      (cardOpen
+        ? // The card's hint row replaces the status row, so the agent label
+          // is hidden while the card waits on main.
+          value.includes("What should fx do?") &&
+          value.includes("Open reviewer's screen") &&
+          /reviewer asks\s*$/m.test(value)
+        : /main · ctrl\+x\s*$/m.test(value)),
+    TIMEOUT,
+  );
 }
 
 // A second subagent's card covers a subagent's Gemini key field that still
@@ -2426,7 +2437,7 @@ for (const choice of ["Open reviewer's screen", "Change model"] as const) {
         (value) => value.includes("Open reviewer's screen") && value.includes("Change model"),
         TIMEOUT,
       );
-      const digit = reviewerCard.match(choice === "Change model" ? /(\d) Change model/ : /(\d) Open reviewer's screen/)?.[1];
+      const digit = reviewerCard.match(choice === "Change model" ? /(\d)\) Change model/ : /(\d)\) Open reviewer's screen/)?.[1];
       expect(digit).toBeDefined();
       await session.sendKeys(digit!);
 
@@ -2443,7 +2454,7 @@ for (const choice of ["Open reviewer's screen", "Change model"] as const) {
         expect(reviewerPane).not.toContain("enter save");
         await session.sendKeys("BSpace");
         await session.waitForPane((value) => composerRow(value) === "┃", TIMEOUT);
-        await showMainFromAgentList(session);
+        await showMainFromAgentList(session, true);
       } else {
         await session.waitForPane((value) => /^┃ \/model\s*$/m.test(value), TIMEOUT);
         expect(traceText()).toContain("auth picker closed reason=card_model_picker stage=api_key");
@@ -2600,8 +2611,8 @@ tmuxTest(
   60_000,
 );
 
-const KEY_FIELD_TYPING_NOTE = "typing not added while a sign-in field is open";
-const KEY_FIELD_PASTE_NOTE = "paste not added while a sign-in field is open; paste again";
+const KEY_FIELD_TYPING_NOTE = "Typing not added while a sign-in field is open";
+const KEY_FIELD_PASTE_NOTE = "Paste not added while a sign-in field is open; paste again";
 
 // The full transcript hides a key field whose line holds the composer, so
 // fx drops what is typed or pasted there and says so on the transcript's

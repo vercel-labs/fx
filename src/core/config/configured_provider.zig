@@ -73,7 +73,7 @@ pub const Protocol = enum {
     /// (`tests/tla/configured_provider/ConfiguredRequest.tla`
     /// OwnedKeysKeepFxValue). The reasoning controls are left out on purpose:
     /// an effort level is how a connection sets them.
-    pub fn owned_request_fields(self: Protocol) []const []const u8 {
+    fn owned_request_fields(self: Protocol) []const []const u8 {
         return switch (self) {
             .@"openai-chat-completions" => &.{ "model", "messages", "stream", "stream_options", "tools", "tool_choice", "parallel_tool_calls", "max_tokens", "max_completion_tokens", "response_format" },
             .@"openai-responses" => &.{ "model", "input", "instructions", "stream", "store", "tools", "tool_choice", "parallel_tool_calls", "max_output_tokens", "include", "text" },
@@ -1720,7 +1720,7 @@ fn fuzzFragments(_: void, smith: *std.testing.Smith) anyerror!void {
 /// A fragment parsed from `bytes`, or null when the settings would refuse it.
 fn fuzzFragment(arena: Allocator, bytes: []const u8, owned: []const []const u8) ?request_fragment.Fragment {
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{ .duplicate_field_behavior = .@"error", .max_value_len = max_url_bytes }) catch return null;
-    return request_fragment.parse(arena, value, owned) catch null;
+    return request_fragment.parseReporting(arena, value, owned, null) catch null;
 }
 
 test "the reserved-name advice names fx's providers in catalog order" {

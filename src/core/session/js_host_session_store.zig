@@ -143,7 +143,7 @@ pub fn commit(
 ) ![]u8 {
     var encoded: std.Io.Writer.Allocating = .init(alloc);
     defer encoded.deinit();
-    _ = try session_codec.encodeState(state, &encoded.writer);
+    try session_codec.encodeState(state, &encoded.writer);
     if (encoded.written().len > max_session_bytes) return error.SessionTooLarge;
 
     const revision_buffer = try alloc.alloc(u8, max_revision_bytes);
@@ -202,7 +202,7 @@ pub fn list(alloc: Allocator) ![]Metadata {
     }
 }
 
-pub fn remove(id: []const u8) !void {
+fn remove(id: []const u8) !void {
     const status = fx_session_remove(id.ptr, id.len);
     if (status < 0) return error.SessionStoreUnavailable;
 }

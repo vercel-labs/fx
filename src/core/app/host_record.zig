@@ -45,7 +45,7 @@ pub const Member = struct {
 /// the resumed session ran in, and the group's other sessions in their saved
 /// order. `others` is allocated by `chooseRestore`; its strings are borrowed
 /// from the records.
-pub const Restore = struct {
+const Restore = struct {
     group_id: []const u8,
     profile: ?[]const u8,
     others: []const Member,
@@ -135,7 +135,7 @@ const Wire = struct {
 };
 
 /// The record's file contents. The caller owns the bytes.
-pub fn encode(alloc: Allocator, record: Record) ![]u8 {
+fn encode(alloc: Allocator, record: Record) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try std.json.Stringify.value(Wire{
@@ -153,7 +153,7 @@ pub fn encode(alloc: Allocator, record: Record) ![]u8 {
 /// and a profile list that doesn't match the sessions. `encode` writes each
 /// id and name as a JSON string, so one saved as an array of numbers is not
 /// fx's.
-pub fn decode(arena: Allocator, group_id: []const u8, bytes: []const u8) !Record {
+fn decode(arena: Allocator, group_id: []const u8, bytes: []const u8) !Record {
     if (!isValidId(group_id)) return error.InvalidHostRecord;
     const wire = json_decode.text_only.parseFromSliceLeaky(Wire, arena, bytes, .{ .ignore_unknown_fields = true }) catch
         return error.InvalidHostRecord;

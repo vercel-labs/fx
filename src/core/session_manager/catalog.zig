@@ -31,9 +31,6 @@ const index_lock_retry_ms: u64 = 5;
 /// sessions are saved, about 3 ms when every entry names the workspace.
 const recent_tail_bytes: u64 = 256 << 10;
 
-/// A `.tmp` entry younger than this may be a publish in progress.
-const sweep_after_ms: i64 = 60 * 60 * 1000;
-
 const host_count = @typeInfo(schema.Host).@"enum".field_names.len;
 
 pub const Summary = struct {
@@ -446,8 +443,6 @@ pub const Target = union(enum) {
     last_opened: schema.Host,
 };
 
-pub const Rebuilt = struct { sessions: u64, swept: u64 };
-
 /// `index.lock`, opened once and kept for the manager's life (it is never
 /// renamed or removed). The flock excludes other processes; `mutex`
 /// excludes this process's threads, which share one open file and so one
@@ -733,67 +728,6 @@ pub const Catalog = struct {
         var index = try cat.load(gpa, &write_allowed);
         defer index.deinit();
         return index.isDeleted(id);
-    }
-
-    /// Re-derives the index from the session folders under `index.lock`,
-    /// keeping tombstones and each host's open times from the old index,
-    /// then sweeps `.trash` and old `.tmp` entries.
-    pub fn rebuild(cat: Catalog, gpa: std.mem.Allocator) Error!Rebuilt {
-        const env = cat.env;
-        const s = env.s;
-        const lock = try cat.acquireIndexLock();
-        defer cat.releaseIndexLock(lock);
-        const old_bytes = (try cat.readIndex(gpa)).bytes;
-        defer gpa.free(old_bytes);
-        var old = try Index.fold(gpa, old_bytes);
-        defer old.deinit();
-
-        var fresh: Index = .{ .arena = .init(gpa) };
-        defer fresh.deinit();
-        const arena = fresh.arena.allocator();
-        var sessions: u64 = 0;
-        var listing = s.list(env.root);
-        while (listing.next() catch |io_err| return storage.ioFault(io_err)) |entry| {
-            if (entry.kind != .directory or !schema.validId(entry.name)) continue;
-            if (old.isDeleted(entry.name)) continue;
-            const id = try arena.dupe(u8, entry.name);
-            var summary = session_mod.readSummary(env, id) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                // Damaged or unreadable: listed by id so it can be recovered.
-                else => {
-                    try fresh.apply(.{ .put = .{ .id = id, .role = .root, .host = .app, .workspace = "", .created_ms = 0, .updated_ms = 0, .turns = 0 } });
-                    sessions += 1;
-                    continue;
-                },
-            };
-            defer summary.deinit(gpa);
-            const derived = try old.recoveredSummary(arena, id, &summary) orelse continue;
-            try fresh.apply(.{ .put = derived });
-            sessions += 1;
-        }
-        if (env.isPlanted(.rebuild_resurrects)) try cat.plantedResurrect(&fresh);
-        var it = old.entries.iterator();
-        while (it.next()) |kv| {
-            if (kv.value_ptr.deleted) try fresh.apply(.{ .del = .{ .id = try arena.dupe(u8, kv.key_ptr.*), .ts_ms = kv.value_ptr.summary.updated_ms } });
-        }
-        _ = try cat.writeFresh(&fresh);
-        const swept = try cat.sweep();
-        if (swept > 0) diag.report(env.diagnostics, .{ .kind = .rebuild_swept, .session_id = "", .count = swept });
-        env.observeCatalog("", .rebuilt);
-        return .{ .sessions = sessions, .swept = swept };
-    }
-
-    /// Hooks only: the planted Catalog bug lists `.trash` entries as live.
-    fn plantedResurrect(cat: Catalog, fresh: *Index) Error!void {
-        const s = cat.env.s;
-        const trash = s.openDir(cat.env.root, ".trash") catch return;
-        defer s.closeDir(trash);
-        var listing = s.list(trash);
-        while (listing.next() catch |io_err| return storage.ioFault(io_err)) |entry| {
-            if (!schema.validId(entry.name)) continue;
-            const id = try fresh.arena.allocator().dupe(u8, entry.name);
-            try fresh.apply(.{ .put = .{ .id = id, .role = .root, .host = .app, .workspace = "/w", .created_ms = 0, .updated_ms = 0, .turns = 0 } });
-        }
     }
 
     // -- internals -----------------------------------------------------------
@@ -1140,42 +1074,6 @@ pub const Catalog = struct {
         }
         sortNewestFirst(out.items);
         return out.items;
-    }
-
-    /// Removes `.trash` entries, and `.tmp` entries old enough that no
-    /// publish can still be writing them. Caller holds `index.lock`.
-    fn sweep(cat: Catalog) Error!u64 {
-        const env = cat.env;
-        const s = env.s;
-        var swept: u64 = 0;
-        const now = std.math.cast(i64, nowMs(env)) orelse std.math.maxInt(i64);
-        for ([_][]const u8{ ".trash", ".tmp" }) |folder| {
-            const dir = s.openDir(env.root, folder) catch |err| switch (err) {
-                error.NotFound => continue,
-                else => |io_err| return storage.ioFault(io_err),
-            };
-            defer s.closeDir(dir);
-            var names: std.ArrayList([]u8) = .empty;
-            defer {
-                for (names.items) |n| env.gpa.free(n);
-                names.deinit(env.gpa);
-            }
-            var listing = s.list(dir);
-            while (listing.next() catch |io_err| return storage.ioFault(io_err)) |entry| {
-                try names.append(env.gpa, try env.gpa.dupe(u8, entry.name));
-            }
-            for (names.items) |name| {
-                if (!schema.validId(name)) continue;
-                if (std.mem.eql(u8, folder, ".tmp")) {
-                    const st = s.stat(dir, name) catch continue;
-                    // A file system can report any time; a far one must not overflow (RULES S6).
-                    if (now -| st.mtime_ms < sweep_after_ms) continue;
-                }
-                s.deleteTree(dir, name) catch |io_err| return storage.ioFault(io_err);
-                swept += 1;
-            }
-        }
-        return swept;
     }
 };
 
@@ -2184,42 +2082,6 @@ const catalog_model_tests = struct {
         try testing.expectEqualStrings(id, page.items[0].id);
     }
 
-    test "a rebuild's sweep takes a .tmp entry's far time without overflow: one far past is old, one far future is young" {
-        // tmpfs keeps any time; a disk file system clamps these, so the test needs it.
-        var shm = std.Io.Dir.openDirAbsolute(io, "/dev/shm", .{}) catch return error.SkipZigTest;
-        defer shm.close(io);
-        var random_bytes: [8]u8 = undefined;
-        io.random(&random_bytes);
-        const hex = std.fmt.bytesToHex(random_bytes, .lower);
-        var name_buf: [48]u8 = undefined;
-        const name = try std.mem.print(&name_buf, "fx-catalog-mtime-{s}", .{&hex});
-        shm.createDir(io, name, .default_dir) catch return error.SkipZigTest;
-        // A defer cannot return the error; a folder left here holds only an empty store.
-        defer shm.deleteTree(io, name) catch {};
-        var base = try shm.openDir(io, name, .{});
-        defer base.close(io);
-        try base.createDirPath(io, "sessions/v2/.tmp/farpast");
-        try base.createDirPath(io, "sessions/v2/.tmp/farfuture");
-        const far_ns: i96 = @as(i96, 10_000_000_000_000_000) * std.time.ns_per_s;
-        for ([_]struct { path: []const u8, ns: i96 }{
-            .{ .path = "sessions/v2/.tmp/farpast", .ns = -far_ns },
-            .{ .path = "sessions/v2/.tmp/farfuture", .ns = far_ns },
-        }) |case| {
-            const at: std.Io.Timestamp = .{ .nanoseconds = case.ns };
-            try base.setTimestamps(io, case.path, .{ .follow_symlinks = false, .access_timestamp = .{ .new = at }, .modify_timestamp = .{ .new = at } });
-            if ((try base.statFile(io, case.path, .{ .follow_symlinks = false })).mtime.nanoseconds != case.ns) return error.SkipZigTest;
-        }
-        const root_path = try std.mem.concat(gpa, u8, &.{ "/dev/shm/", name, "/sessions/v2" });
-        defer gpa.free(root_path);
-        const m = try api.Manager.init(gpa, io, .{ .root = root_path, .lock_wait_ms = 50 });
-        defer m.deinit();
-
-        const rebuilt = try m.rebuild();
-        try testing.expectEqual(@as(u64, 1), rebuilt.swept);
-        try testing.expectError(error.FileNotFound, base.access(io, "sessions/v2/.tmp/farpast", .{}));
-        try base.access(io, "sessions/v2/.tmp/farfuture", .{});
-    }
-
     test "a listing returns its answer when the index cannot be written (D107)" {
         var tmp = testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();
@@ -2583,7 +2445,7 @@ const catalog_model_tests = struct {
         }
     }
 
-    fn runCatalogTrace(case: []const u8, planted: trace.Planted) !void {
+    fn runCatalogTrace(case: []const u8) !void {
         var tmp = testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();
         const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
@@ -2602,7 +2464,7 @@ const catalog_model_tests = struct {
         defer tracer.deinit();
         m.env.observer = tracer.observer();
         m.env.catalog_observer = tracer.catalogObserver();
-        m.env.planted = planted;
+        m.env.planted = .none;
 
         const s1 = try publish(m);
         defer gpa.free(s1);
@@ -2625,24 +2487,14 @@ const catalog_model_tests = struct {
         tracer.kill_after = .{ .what = .trashed, .id = s2 };
         try testing.expectError(error.Io, m.delete(s2));
         tracer.crash();
-        // The list drops s2 but keeps s3. Rebuild purges .trash.
-        // The planted run rebuilds straight away: a tombstone from the heal
-        // would otherwise stop the planted bug (tombstones survive rebuild).
-        if (planted == .none) try testing.expectEqual(@as(usize, 1), try listCount(m));
-        _ = try m.rebuild();
-        if (planted == .none) {
-            try testing.expectEqual(@as(usize, 1), try listCount(m));
-            try testing.expectError(error.NotFound, m.read(gpa, s2, .start, .forward, 1));
-        }
+        // The list drops s2 but keeps s3.
+        try testing.expectEqual(@as(usize, 1), try listCount(m));
+        try testing.expectError(error.NotFound, m.read(gpa, s2, .start, .forward, 1));
         try tracer.trace.finish();
     }
 
-    test "Catalog trace: publish, crash before the index, delete, crash after trash, heal, rebuild" {
-        try runCatalogTrace("crashes-heal-rebuild", .none);
-    }
-
-    test "Catalog trace: planted bug, rebuild resurrects a trashed id" {
-        try runCatalogTrace("planted-rebuild_resurrects", .rebuild_resurrects);
+    test "Catalog trace: publish, crash before the index, delete, crash after trash, heal" {
+        try runCatalogTrace("crashes-heal");
     }
 };
 

@@ -41,6 +41,7 @@ test {
     _ = @import("core/agent/runtime/orchestrator.zig");
     _ = @import("core/agent/runtime/tool_admission.zig");
     _ = @import("core/agent/runtime/parallel_execution.zig");
+    _ = @import("core/agent/runtime/tests/authority_check_fuzz.zig");
     _ = @import("core/agent/runtime/request_image_budget.zig");
     _ = @import("core/agent/runtime/recovery_fuzz.zig");
     _ = @import("core/agent/runtime/response_language.zig");
@@ -60,7 +61,6 @@ test {
     _ = @import("core/shortcuts/shortcut_map.zig");
     _ = @import("core/app/app_agents_runtime.zig");
     _ = @import("core/app/app_entry_runtime.zig");
-    _ = @import("core/app/app_session_runtime.zig");
     _ = @import("core/app/input_submit_runtime.zig");
     _ = @import("core/session/session_display_metadata.zig");
     _ = @import("core/session/session_commands.zig");
@@ -89,6 +89,8 @@ test {
     _ = @import("core/images/image_fit/image_fit.zig");
     _ = @import("core/images/image_route.zig");
     _ = @import("core/indexer/git_config.zig");
+    _ = @import("core/indexer/ignore.zig");
+    _ = @import("core/indexer/wildmatch.zig");
     _ = @import("core/mcp/elicitation.zig");
     _ = @import("core/mcp/features/tools.zig");
     _ = @import("core/tool_repair/tool_repair.zig");
@@ -143,7 +145,6 @@ test {
     _ = @import("core/shell_command/command_effect.zig");
     _ = @import("core/shell_command/command_lex.zig");
     _ = @import("core/skills/skill_contract.zig");
-    _ = @import("core/skills/skill_invocation.zig");
     _ = @import("core/subagent/child_state.zig");
     _ = @import("core/subagent/live_metrics.zig");
     _ = @import("core/subagent/reports.zig");
@@ -194,6 +195,7 @@ test {
     _ = @import("ui/terminal/owed_replies.zig");
     _ = @import("ui/terminal/paste_marks.zig");
     _ = @import("ui/terminal/cooked_typeahead.zig");
+    _ = @import("core/cli/cli_ask.zig");
     _ = @import("core/cli/decision_exit_fuzz.zig");
     _ = @import("ui/terminal/theme_detection.zig");
     _ = @import("ui/transcript/frozen_prefix_tests.zig");
@@ -202,7 +204,6 @@ test {
     _ = @import("core/flight_recorder/reader_fuzz.zig");
     _ = @import("core/flight_recorder/gaps_fuzz.zig");
     _ = @import("ui/transcript/transcript_window_fuzz.zig");
-    _ = @import("core/runner/vercel/vercel.zig");
     _ = @import("core/runner/config.zig");
     _ = @import("core/runner/consent.zig");
     _ = @import("core/runner/vercel/api.zig");

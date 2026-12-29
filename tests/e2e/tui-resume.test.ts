@@ -3002,7 +3002,7 @@ test.skipIf(!tmuxAvailable())(
     const continuedMarker = "ACTIVE_OVERFLOW_LIVE_CONTINUATION";
     const tailMarker = "ACTIVE_OVERFLOW_TAIL";
     const doneMarker = "ACTIVE_OVERFLOW_DONE";
-    const futureMarker = "    … full output available when command finishes";
+    const futureMarker = "    … Full output available when command finishes";
     mkdirSync(join(home, ".fx"), { recursive: true });
     mkdirSync(workspace);
     writeFileSync(
@@ -5002,6 +5002,10 @@ test.skipIf(!tmuxAvailable())(
             },
           },
         },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      // Emit write_file in the next step so Ctrl-O can open while the deferred shell runs.
+      fakeGatewaySse([
         {
           type: "tool-call",
           toolCallId: "ctrl-o-handoff-write",
@@ -5045,8 +5049,8 @@ test.skipIf(!tmuxAvailable())(
 
       await active.sendText("Run the prepared command and then write the file.");
       await active.waitForText("Would you like to run the following command?", TIMEOUT);
+      // Pressing `1` submits immediately; write_file runs in the next step so Ctrl-O can open first.
       await active.sendKeys("1");
-      await active.sendKeys("Enter");
       await active.waitForText("Running", TIMEOUT);
       await active.sendKeys("C-o");
       await writtenBytesHolding(tapePath, "Ctrl-O's alternate screen", (bytes) =>
@@ -5430,6 +5434,10 @@ test.skipIf(!tmuxAvailable())(
             },
           },
         },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      // Emit write_file in the next step so Ctrl-O can open while the deferred shell runs.
+      fakeGatewaySse([
         {
           type: "tool-call",
           toolCallId: "ctrl-o-pressure-write",
@@ -5499,8 +5507,8 @@ test.skipIf(!tmuxAvailable())(
 
       await active.sendText("Run the prepared streaming command and file review.");
       await active.waitForText("Would you like to run the following command?", TIMEOUT);
+      // Pressing `1` submits immediately; write_file runs in the next step so Ctrl-O can open first.
       await active.sendKeys("1");
-      await active.sendKeys("Enter");
       await active.waitForPane(
         (pane) =>
           pane.includes("Running printf, sleep, printf") &&
@@ -5654,7 +5662,7 @@ test.skipIf(!tmuxAvailable())(
       expect(finalPane).not.toContain("Apply this change?");
       expect(finalPane).not.toContain(questionAnswerInstruction);
       expect(finalPane).not.toContain(questionCancelInstruction);
-      expect(gateway.requests).toHaveLength(5);
+      expect(gateway.requests).toHaveLength(6);
 
       await active.sendLiteralText(composerProbe);
       await active.waitForText(composerProbe, TIMEOUT);
@@ -6157,7 +6165,7 @@ test.skipIf(!tmuxAvailable())(
       expect(scrollback).toContain(`Ran ${command}`);
       // The failure control's steps show in short form; `exit` drops out.
       expect(scrollback).toContain("Exited 7 printf");
-      expect(scrollback).not.toContain("│ exit code 7");
+      expect(scrollback).not.toContain("│ Exit code 7");
     }
 
     try {
@@ -7388,7 +7396,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText("FIRST_PROMPT run the command");
       await firstAsked.fired;
@@ -7398,7 +7406,7 @@ test.skipIf(!tmuxAvailable())(
 
       // The queue does not hold the restart: the turn stops at its next step.
       await active.sendHexBytes(["07"]);
-      await active.waitForText("restart pending", TIMEOUT);
+      await active.waitForText("Restart pending", TIMEOUT);
       expect(await active.capturePane()).not.toContain("restarts when idle");
 
       // The command ends, the turn stops before its next request, and fx
@@ -7505,7 +7513,7 @@ for (const blocker of ["queued", "draft", "image"] as const) {
           height: 32,
         });
         await active.waitForComposer(TIMEOUT);
-        await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+        await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
         if (blocker !== "draft") {
           await active.sendText("FIRST_PROMPT run the command");
@@ -7532,7 +7540,7 @@ for (const blocker of ["queued", "draft", "image"] as const) {
         await active.sendHexBytes(["07"]);
         const pressed = await active.waitForPane(
           (pane) =>
-            pane.includes(blocker === "queued" ? "restart pending" : "restarts when idle") ||
+            pane.includes(blocker === "queued" ? "Restart pending" : "restarts when idle") ||
             pane.includes("unavailable") ||
             pane.includes("before updating"),
           TIMEOUT,
@@ -7647,7 +7655,7 @@ for (const sent of ["prompt", "/new", "/launch"] as const) {
           height: 32,
         });
         await active.waitForComposer(TIMEOUT);
-        await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+        await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
         // Main's turn ends while its subagent still works, so Ctrl+G waits.
         await active.sendText("UPGRADE_MAIN start solo");
@@ -7655,7 +7663,7 @@ for (const sent of ["prompt", "/new", "/launch"] as const) {
         await soloAskedModel;
         await active.waitForComposer(TIMEOUT);
         await active.sendHexBytes(["07"]);
-        await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
+        await active.waitForText("Restart pending · ctrl+g to cancel", TIMEOUT);
 
         if (sent !== "/new") {
           // A prompt sent now goes out at once: the pending restart never holds it.
@@ -7670,7 +7678,7 @@ for (const sent of ["prompt", "/new", "/launch"] as const) {
 
           // The footer shows the pending restart, and the subagent still
           // works, so fx does not restart yet.
-          await active.waitForText("update ready · restarts when idle · ctrl+g to cancel", TIMEOUT);
+          await active.waitForText("Update ready · restarts when idle · ctrl+g to cancel", TIMEOUT);
           expect(relaunched()).toBe(false);
 
           if (sent === "/launch") {
@@ -7780,14 +7788,14 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // Main waits on the subagent while its shell loop runs.
       await active.sendText("UPGRADE_MAIN start app");
       await waitForPath(loopStarted, TIMEOUT, 50);
       await active.waitForText("Waiting for app", TIMEOUT);
       await active.sendHexBytes(["07"]);
-      await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
+      await active.waitForText("Restart pending · ctrl+g to cancel", TIMEOUT);
 
       // Each prompt goes out at once while the loop still runs.
       for (const [prompt, answer] of [["LOOP_PROMPT_ONE", "ANSWER_ONE"], ["LOOP_PROMPT_TWO", "ANSWER_TWO"]] as const) {
@@ -7796,7 +7804,7 @@ test.skipIf(!tmuxAvailable())(
         expect(heldPromptNotices(pane)).toEqual([]);
         await active.waitForPane((text) => text.includes(answer) && hasEmptyComposer(text) && turnSettled(text), TIMEOUT);
       }
-      await active.waitForText("update ready · restarts when idle · ctrl+g to cancel", TIMEOUT);
+      await active.waitForText("Update ready · restarts when idle · ctrl+g to cancel", TIMEOUT);
       expect(existsSync(loopDone)).toBe(false);
       expect(relaunched()).toBe(false);
 
@@ -7855,6 +7863,8 @@ test.skipIf(!tmuxAvailable())(
     const counterAskedModel = new Promise<void>((resolve) => { counterAsked = resolve; });
     let releaseCounter = () => {};
     const counterReleased = new Promise<void>((resolve) => { releaseCounter = resolve; });
+    let releaseMain = () => {};
+    const mainReleased = new Promise<void>((resolve) => { releaseMain = resolve; });
     const gateway = startDynamicFakeGateway(async (body) => {
       // The subagent's own request carries its task but not main's call.
       if (body.includes("COUNTER_TASK") && !body.includes('"main_counter"')) {
@@ -7866,13 +7876,14 @@ test.skipIf(!tmuxAvailable())(
       if (!body.includes('"main_counter"')) {
         return fakeGatewayToolCall("main_counter", "subagent", { request: { action: "message", agent: "counter", message: "COUNTER_TASK" } });
       }
+      await mainReleased;
       return fakeGatewayFinalText("MAIN_COUNTER_STARTED");
     });
     const release = startUpgradeServer(root, argvLogPath);
-    const footerRow = (pane: string) => pane.split("\n").find((line) => line.includes("update ready: ctrl+g to reload")) ?? "";
-    const both = "update ready: ctrl+g to reload · 1 subagent working · main ↓";
-    const shortCount = "update ready: ctrl+g to reload · 1 subagent · main ↓";
-    const noticeOnly = "update ready: ctrl+g to reload · main ↓";
+    const footerRow = (pane: string) => pane.split("\n").find((line) => line.includes("Update ready: ctrl+g to reload")) ?? "";
+    const both = "Update ready: ctrl+g to reload · 1 subagent working · main ↓";
+    const shortCount = "Update ready: ctrl+g to reload · 1 subagent · main ↓";
+    const noticeOnly = "Update ready: ctrl+g to reload · main ↓";
 
     try {
       writeFileSync(stderrPath, "");
@@ -7885,11 +7896,10 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
-      // Main's turn ends while its subagent still works.
+      // Main's turn stays active while its subagent works so the footer hosts the count.
       await active.sendText("UPGRADE_MAIN start counter");
-      await active.waitForPane((pane) => pane.includes("MAIN_COUNTER_STARTED") && turnSettled(pane), TIMEOUT);
       await counterAskedModel;
       const wide = await active.waitForPane((pane) => footerRow(pane).endsWith(both), TIMEOUT);
       expect(footerRow(wide)).toContain("gpt-5");
@@ -7910,12 +7920,14 @@ test.skipIf(!tmuxAvailable())(
       await active.resizeWindow(140, 32);
       await active.waitForPane((pane) => footerRow(pane).endsWith(both), TIMEOUT);
 
-      // When the subagent is done, the notice shows alone.
+      // When the subagent and main are done, the notice shows alone.
       releaseCounter();
-      await active.waitForPane((pane) => pane.includes("MAIN_SAW_COUNTER") && footerRow(pane).endsWith(noticeOnly), TIMEOUT);
+      releaseMain();
+      await active.waitForPane((pane) => (pane.includes("MAIN_SAW_COUNTER") || pane.includes("MAIN_COUNTER_STARTED")) && footerRow(pane).endsWith(noticeOnly) && turnSettled(pane), TIMEOUT);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     } finally {
       releaseCounter();
+      releaseMain();
       if (active) await active.kill();
       release.stop();
       gateway.stop();
@@ -7978,7 +7990,7 @@ for (const closed of ["saved /close", "pristine /close", "saved delete", "three 
           height: 32,
         });
         await active.waitForComposer(TIMEOUT);
-        await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+        await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
         if (closed !== "pristine /close") {
           await active.sendText("FIRST_INSTANCE_TURN");
@@ -8006,7 +8018,7 @@ for (const closed of ["saved /close", "pristine /close", "saved delete", "three 
         await active.sendKeys("Enter");
         await active.waitForPane((pane) => !pane.includes("enter switch") && !pane.includes("SECOND_INSTANCE_WORK"), TIMEOUT);
         await active.sendHexBytes(["07"]);
-        await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
+        await active.waitForText("Restart pending · ctrl+g to cancel", TIMEOUT);
 
         if (closed.endsWith("delete")) {
           await active.sendKeys("C-x");
@@ -8022,7 +8034,7 @@ for (const closed of ["saved /close", "pristine /close", "saved delete", "three 
           );
           await active.sendKeys("Escape");
           await active.waitForPane((pane) => !pane.includes("esc back"), TIMEOUT);
-          await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
+          await active.waitForText("Restart pending · ctrl+g to cancel", TIMEOUT);
         } else {
           await active.sendText("/close");
           await active.waitForText("restarts when idle", TIMEOUT);
@@ -8110,7 +8122,7 @@ test.skipIf(!tmuxAvailable())(
         remainOnExit: true,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // fx 2 saves a turn that keeps working; fx 3 stays empty.
       await active.sendText("/launch");
@@ -8122,7 +8134,7 @@ test.skipIf(!tmuxAvailable())(
 
       // Ctrl+G on fx 3 waits for fx 2's turn.
       await active.sendHexBytes(["07"]);
-      await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
+      await active.waitForText("Restart pending · ctrl+g to cancel", TIMEOUT);
 
       // Back on fx 2, /quit skips the update.
       await active.sendKeys("C-x");
@@ -8224,7 +8236,7 @@ test("manual upgrade output links stable notes and dev changes", async () => {
     expect(devStdout).toContain(
       `changes: https://github.com/vercel-labs/fx/compare/${buildRevision}...${revision}`,
     );
-    expect(devStdout.startsWith("Release channel set to dev in ~/.fx/settings.json.\n")).toBe(true);
+    expect(devStdout.startsWith("release channel set to dev in ~/.fx/settings.json.\n")).toBe(true);
     expect(JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8")).update_channel).toBe("dev");
   } finally {
     release.stop();
@@ -8298,7 +8310,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       expect(readFileSync(installedFx, "utf8")).toContain(`# fake fx release ${firstRevision}`);
 
       // A second dev release comes out while the first waits for Ctrl+G. The
@@ -8312,7 +8324,7 @@ test.skipIf(!tmuxAvailable())(
         }
         await Bun.sleep(100);
       }
-      expect(await active.capturePane()).toContain("update ready: ctrl+g to reload");
+      expect(await active.capturePane()).toContain("Update ready: ctrl+g to reload");
 
       await active.sendHexBytes(["07"]);
       await active.waitForText("fx has been updated to", UPGRADE_TIMEOUT);
@@ -8376,7 +8388,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       expect(installed()).toContain(`# fake fx release ${firstRevision}`);
 
       // A stale manifest names an older build with another commit. Three more
@@ -8396,7 +8408,7 @@ test.skipIf(!tmuxAvailable())(
         if (Date.now() > deadline) throw new Error(`the newer dev release was never installed:\n${installed().slice(0, 200)}`);
         await Bun.sleep(100);
       }
-      expect(await active.capturePane()).toContain("update ready: ctrl+g to reload");
+      expect(await active.capturePane()).toContain("Update ready: ctrl+g to reload");
       await active.sendText("/quit");
       expect(await active.waitForSessionEnd()).toBe(true);
       await active.kill();
@@ -8523,7 +8535,7 @@ test.skipIf(!tmuxAvailable())(
       }
 
       await active.waitForText(
-        "update ready: ctrl+g to reload",
+        "Update ready: ctrl+g to reload",
         UPGRADE_TIMEOUT,
       );
       expect(readFileSync(installedFx, "utf8")).toContain(argvLogPath);
@@ -8541,7 +8553,7 @@ test.skipIf(!tmuxAvailable())(
       expect(readFileSync(argvLogPath, "utf8").trim().split("\n")).toEqual([
         installedFx,
       ]);
-      expect(await fresh.capturePane()).not.toContain("update ready: ctrl+g to reload");
+      expect(await fresh.capturePane()).not.toContain("Update ready: ctrl+g to reload");
       await fresh.sendText("/quit");
       expect(await fresh.waitForSessionEnd()).toBe(true);
       await fresh.kill();
@@ -8681,7 +8693,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendText("Save a turn before the open-files check.");
       await active.waitForText("UPGRADE_FDS_DONE", TIMEOUT);
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // The relaunch execs in place, so the fx process keeps its PID.
       const pid = active.processPid();
@@ -8789,7 +8801,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText(prompt);
       await firstAsked.fired;
@@ -8947,7 +8959,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       await active.sendText("Answer at once.");
       await asked.fired;
       await active.sendHexBytes(["07"]);
@@ -9039,7 +9051,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText(prompt);
       await firstAsked.fired;
@@ -9050,7 +9062,7 @@ test.skipIf(!tmuxAvailable())(
         "fx restarts for the update when the turn pauses; Ctrl+G cancels",
         TIMEOUT,
       );
-      await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
+      await active.waitForText("Restart pending · ctrl+g to cancel", TIMEOUT);
       await active.sendLiteralText("HOLD");
       await active.waitForPane((pane) => composerContains(pane, "HOLD"), TIMEOUT);
       releaseFirst();
@@ -9064,7 +9076,7 @@ test.skipIf(!tmuxAvailable())(
       await secondAsked.fired;
       expect(gateway.requests.length).toBe(2);
       expect(relaunched()).toBe(false);
-      await active.waitForText("update ready: ctrl+g to reload", TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", TIMEOUT);
 
       releaseSecond();
       await active.waitForText("CANCEL_CONTINUED_DONE", TIMEOUT);
@@ -9177,7 +9189,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText(prompt);
       await firstAsked.fired;
@@ -9341,7 +9353,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText(prompt);
       await firstAsked.fired;
@@ -9482,7 +9494,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       await active.sendText("Read notes.txt through four steps.");
       await killedAsked.fired;
       expect(gateway.requests.length).toBe(3);
@@ -9589,7 +9601,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       expect(countOccurrences(await active.captureFullScrollback(), welcome)).toBe(1);
 
       const updatedNotice = `✓ fx has been updated to ${expectedBuild().upgrade}`;
@@ -9755,7 +9767,7 @@ async function captureCtrlGRelaunch(options: {
       await active.sendText(prompt);
       await active.waitForPane((pane) => pane.includes(options.reply.split("\n").at(-1)!) && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
     }
-    await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+    await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
     await active.waitForStableComposer(TIMEOUT, 250);
     const beforeLength = await settledCaptureLength(capturePath);
 
@@ -10382,7 +10394,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // Main's turn ends while its subagent still works.
       await active.sendText("UPGRADE_MAIN start solo");
@@ -10544,7 +10556,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // Main's turn ends while its subagent still works.
       await active.sendText("UPGRADE_MAIN start solo");
@@ -10655,7 +10667,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // Main's turn ends while its subagent still works.
       await active.sendText("UPGRADE_MAIN start solo");
@@ -10744,7 +10756,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // A second instance, shown once it starts.
       await active.sendText("/launch");
@@ -10881,7 +10893,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // Main starts the subagent, which answers its task.
       await active.sendText("UPGRADE_MAIN start solo");
@@ -11012,7 +11024,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // Main starts the subagent before Ctrl+G: fx takes no message for a
       // subagent while it waits to restart.
@@ -11126,7 +11138,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText("UPGRADE_MAIN start solo");
       await mainAsked.fired;
@@ -11234,7 +11246,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText("UPGRADE_MAIN start solo");
       await waitForCondition(() => existsSync(`${startHeld}.1`), "solo's held start");
@@ -11349,7 +11361,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText("UPGRADE_MAIN start solo");
       await waitForCondition(() => existsSync(`${startHeld}.1`), "solo's held start");
@@ -11467,7 +11479,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText("UPGRADE_MAIN start solo");
       await soloAsked.fired;
@@ -11577,7 +11589,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText("UPGRADE_MAIN start solo");
       await soloAsked.fired;
@@ -11674,7 +11686,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText("UPGRADE_MAIN start solo");
       await soloAsked.fired;
@@ -11794,7 +11806,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText("UPGRADE_MAIN start solo");
       await soloAsked.fired;
@@ -11898,7 +11910,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText("Read notes.txt and report.");
       await firstAsked.fired;
@@ -12006,19 +12018,19 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // Main waits on the subagent, whose model request is still out.
       await active.sendText("UPGRADE_MAIN start solo");
       await soloAskedModel;
       await active.waitForText("Waiting for solo", TIMEOUT);
       await active.sendHexBytes(["07"]);
-      await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
+      await active.waitForText("Restart pending · ctrl+g to cancel", TIMEOUT);
 
       // The prompt puts the restart off, and main's turn goes on.
       await active.sendText("PUT_OFF_PROMPT");
       await active.waitForPane((pane) => pane.includes("PUT_OFF_ANSWER") && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
-      await active.waitForText("update ready · restarts when idle · ctrl+g to cancel", TIMEOUT);
+      await active.waitForText("Update ready · restarts when idle · ctrl+g to cancel", TIMEOUT);
       expect(afterWait().length).toBeGreaterThan(0);
       for (const request of afterWait()) {
         expect(request.body).not.toContain("fx is restarting for an upgrade");
@@ -12138,13 +12150,13 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // Every turn has a model request out when Ctrl+G asks them to stop.
       await active.sendText("UPGRADE_MAIN start anchor and solo");
       await Promise.all([anchorAsked.fired, soloAsked.fired, mainAsked.fired]);
       await active.sendHexBytes(["07"]);
-      await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
+      await active.waitForText("Restart pending · ctrl+g to cancel", TIMEOUT);
 
       // Main messages solo and solo messages main: both are refused, and
       // both turns then hold at their next step.
@@ -12261,13 +12273,13 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // Solo's message waits in the hand-off while main's request is out.
       await active.sendText("UPGRADE_MAIN start solo");
       await Promise.all([mainAsked.fired, soloPosted.fired, waitForPath(`${deliveryHeld}.1`, TIMEOUT, 50)]);
       await active.sendHexBytes(["07"]);
-      await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
+      await active.waitForText("Restart pending · ctrl+g to cancel", TIMEOUT);
 
       // The message reaches main, which is asked to stop: it is dropped. The
       // release without a number lets solo's later report through too.
@@ -12373,7 +12385,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText("UPGRADE_MAIN start solo");
       await soloAsked.fired;
@@ -12503,9 +12515,9 @@ for (const mode of ["idle", "ctrl+g", "missing executable"] as const) {
         await session.sendText("BEFORE_RESTART");
         if (mode === "ctrl+g") {
           await waitForPath(ran, TIMEOUT, 50);
-          await session.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+          await session.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
           await session.sendHexBytes(["07"]);
-          await session.waitForText("restart pending", TIMEOUT);
+          await session.waitForText("Restart pending", TIMEOUT);
           writeFileSync(done, "");
         } else {
           await session.waitForReplyAndTurnEnd("SAVED_BEFORE_UPDATE", TIMEOUT);
@@ -12715,14 +12727,14 @@ test.skipIf(!tmuxAvailable())(
       await active.sendLiteralText("HOLD_DRAFT");
       await active.waitForPane((pane) => composerContains(pane, "HOLD_DRAFT"), TIMEOUT);
 
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       await active.waitForStableScrollback(
-        (scrollback) => scrollback.includes("update ready: ctrl+g to reload") && composerContains(scrollback, "HOLD_DRAFT"),
+        (scrollback) => scrollback.includes("Update ready: ctrl+g to reload") && composerContains(scrollback, "HOLD_DRAFT"),
         TIMEOUT,
         250,
       );
       expect(relaunched()).toBe(false);
-      expect(await active.capturePane()).toContain("update ready: ctrl+g to reload");
+      expect(await active.capturePane()).toContain("Update ready: ctrl+g to reload");
 
       await active.sendKeys(Array.from({ length: "HOLD_DRAFT".length }, () => "BSpace").join(" "));
       await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, UPGRADE_TIMEOUT);
@@ -12811,9 +12823,9 @@ test.skipIf(!tmuxAvailable())(
       await soloAsked.fired;
       await active.waitForComposer(TIMEOUT);
 
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       await active.waitForStableScrollback(
-        (scrollback) => scrollback.includes("update ready: ctrl+g to reload"),
+        (scrollback) => scrollback.includes("Update ready: ctrl+g to reload"),
         TIMEOUT,
         250,
       );
@@ -12893,14 +12905,14 @@ test.skipIf(!tmuxAvailable())(
       await active.sendText("Start a background shell.");
       await active.waitForPane((pane) => pane.includes("BG_SHELL_STARTED") && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
 
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       await active.waitForStableScrollback(
-        (scrollback) => scrollback.includes("update ready: ctrl+g to reload") && scrollback.includes("BG_SHELL_STARTED"),
+        (scrollback) => scrollback.includes("Update ready: ctrl+g to reload") && scrollback.includes("BG_SHELL_STARTED"),
         TIMEOUT,
         250,
       );
       expect(relaunched()).toBe(false);
-      expect(await active.capturePane()).toContain("update ready: ctrl+g to reload");
+      expect(await active.capturePane()).toContain("Update ready: ctrl+g to reload");
 
       writeFileSync(releaseFifo, "done\n");
       await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, UPGRADE_TIMEOUT);
@@ -12980,9 +12992,9 @@ test.skipIf(!tmuxAvailable())(
       await active.sendText("Hold this running turn until the update is ready.");
       await turnAsked.fired;
 
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       await active.waitForStableScrollback(
-        (scrollback) => scrollback.includes("update ready: ctrl+g to reload"),
+        (scrollback) => scrollback.includes("Update ready: ctrl+g to reload"),
         TIMEOUT,
         250,
       );
@@ -13057,7 +13069,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendLiteralText("PICKER_DRAFT");
       await active.waitForPane((pane) => composerContains(pane, "PICKER_DRAFT"), TIMEOUT);
       await active.sendKeys("C-p");
-      await active.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") !== null && !composerContains(pane, "PICKER_DRAFT"), TIMEOUT);
+      await active.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "Models") !== null && !composerContains(pane, "PICKER_DRAFT"), TIMEOUT);
 
       // Wait until auto-upgrade replaces the installed binary with the release wrapper while the picker stays open.
       await waitForCondition(
@@ -13072,21 +13084,21 @@ test.skipIf(!tmuxAvailable())(
         UPGRADE_TIMEOUT,
       );
       await active.waitForStableScrollback(
-        (scrollback) => catalogMenuItemCount(scrollback.split("\n"), "models") !== null && !composerContains(scrollback, "PICKER_DRAFT"),
+        (scrollback) => catalogMenuItemCount(scrollback.split("\n"), "Models") !== null && !composerContains(scrollback, "PICKER_DRAFT"),
         TIMEOUT,
         300,
       );
       expect(relaunched()).toBe(false);
-      expect(catalogMenuItemCount((await active.capturePane()).split("\n"), "models")).not.toBeNull();
+      expect(catalogMenuItemCount((await active.capturePane()).split("\n"), "Models")).not.toBeNull();
 
       // Closing the picker restores the draft to the composer, which keeps holding the restart.
       await active.sendKeys("Escape");
       await active.waitForPane(
-        (pane) => composerContains(pane, "PICKER_DRAFT") && pane.includes("update ready: ctrl+g to reload"),
+        (pane) => composerContains(pane, "PICKER_DRAFT") && pane.includes("Update ready: ctrl+g to reload"),
         TIMEOUT,
       );
       await active.waitForStableScrollback(
-        (scrollback) => composerContains(scrollback, "PICKER_DRAFT") && scrollback.includes("update ready: ctrl+g to reload"),
+        (scrollback) => composerContains(scrollback, "PICKER_DRAFT") && scrollback.includes("Update ready: ctrl+g to reload"),
         TIMEOUT,
         300,
       );
@@ -13156,7 +13168,7 @@ test.skipIf(!tmuxAvailable())(
       });
       await active.waitForComposer(TIMEOUT);
       await active.sendKeys("C-p");
-      await active.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") !== null, TIMEOUT);
+      await active.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "Models") !== null, TIMEOUT);
 
       // Wait until auto-upgrade replaces the installed binary while the picker stays open.
       await waitForCondition(
@@ -13171,12 +13183,12 @@ test.skipIf(!tmuxAvailable())(
         UPGRADE_TIMEOUT,
       );
       await active.waitForStableScrollback(
-        (scrollback) => catalogMenuItemCount(scrollback.split("\n"), "models") !== null,
+        (scrollback) => catalogMenuItemCount(scrollback.split("\n"), "Models") !== null,
         TIMEOUT,
         1_500,
       );
       expect(relaunched()).toBe(false);
-      expect(catalogMenuItemCount((await active.capturePane()).split("\n"), "models")).not.toBeNull();
+      expect(catalogMenuItemCount((await active.capturePane()).split("\n"), "Models")).not.toBeNull();
 
       // Closing the picker leaves an empty idle composer, so auto-restart happens right away.
       await active.sendKeys("Escape");
@@ -13257,9 +13269,9 @@ test.skipIf(!tmuxAvailable())(
 
       // Update becomes ready and quiet time elapses; off-screen instance 1's pending image must hold auto-restart,
       // and manual Ctrl+G on instance 2 must refuse instead of dropping instance 1's image.
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       await active.waitForStableScrollback(
-        (scrollback) => scrollback.includes("update ready: ctrl+g to reload"),
+        (scrollback) => scrollback.includes("Update ready: ctrl+g to reload"),
         TIMEOUT,
         300,
       );
@@ -13334,7 +13346,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendLiteralText("keep this draft");
       await active.waitForText("keep this draft", TIMEOUT);
@@ -13421,7 +13433,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       await active.sendText("BROWSED_PRIOR_PROMPT");
       await active.waitForText("BROWSED_PRIOR_DONE", TIMEOUT);
       await active.waitForPane((pane) => isEmptyComposerLine(liveComposerLine(pane)), TIMEOUT);
@@ -13520,7 +13532,7 @@ test.skipIf(!tmuxAvailable())(
           await active.sendText("/permissions ask");
           await active.waitForPane((pane) => stripAnsi(pane).includes("ask · "), TIMEOUT);
         }
-        await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+        await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
         await active.sendHexBytes(["07"]);
         await waitForCondition(
           () => existsSync(argvLogPath) && readFileSync(argvLogPath, "utf8").includes("\t--upgrade-relaunch"),
@@ -13672,7 +13684,7 @@ test.skipIf(!tmuxAvailable())(
           height: 32,
         });
         await active.waitForComposer(TIMEOUT);
-        await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+        await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
         await active.sendHexBytes(["07"]);
         await waitForCondition(
           () => existsSync(argvLogPath) && readFileSync(argvLogPath, "utf8").includes("\t--upgrade-relaunch"),
@@ -13746,7 +13758,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       await active.sendText("/permissions ask");
       await active.waitForPane((pane) => stripAnsi(pane).includes("ask · "), TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       await active.sendHexBytes(["07"]);
       await waitForCondition(() => active!.paneStatus().dead, "fx exits instead of relaunching", UPGRADE_TIMEOUT);
       expect(existsSync(argvLogPath)).toBe(false);
@@ -13800,7 +13812,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       await active.sendText(`/workspace remove ${shared}`);
       await active.waitForText("additional directories: (none)", TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       await active.sendHexBytes(["07"]);
       await waitForCondition(() => active!.paneStatus().dead, "fx exits instead of relaunching", UPGRADE_TIMEOUT);
       expect(existsSync(argvLogPath)).toBe(false);
@@ -15342,7 +15354,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText("Generating", TIMEOUT);
 
       await active.sendText("/resume");
-      await active.waitForText("resume is unavailable until the response finishes", TIMEOUT);
+      await active.waitForText("Resume is unavailable until the response finishes", TIMEOUT);
       const duringStream = await active.capturePane();
       expect(duringStream).not.toContain("updated");
 

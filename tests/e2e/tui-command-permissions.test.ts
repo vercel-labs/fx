@@ -1328,22 +1328,22 @@ describe("effect-aware command permissions", () => {
       const runningRow = "├ Running ./tst110-stream.sh";
       await activeSession.waitForText(runningRow, TIMEOUT);
       const running = await activeSession.captureFullScrollback();
-      // While command 2 runs and command 3 awaits serial execution, command 3
-      // is shown once as its pending row (not double-counted as `· preparing 1 call`
-      // in the header, UI-4.1 / UI-4.14).
-      expect(running).toContain([
-        "● Ran commands",
-        "├ Ran ./tst110-fast.sh",
-        runningRow,
-        "└ Writing a command: ./tst110-failed.sh",
-      ].join("\n"));
+      // All 3 commands start concurrently, so none sits as `Writing a command:` or
+      // `· preparing `; the faster siblings may still be running or already finished.
+      expect(running).toMatch(
+        /● (?:Running|Ran) commands(?: ✗ · 1 failed)?\n├ (?:Running|Ran) \.\/tst110-fast\.sh\n├ Running \.\/tst110-stream\.sh\n└ (?:Running \.\/tst110-failed\.sh|Exited 7 \.\/tst110-failed\.sh · TST110_FAILED_STDERR)/,
+      );
+      expect(running).not.toContain("Writing a command:");
       expect(running).not.toContain("· preparing ");
       expectNoOutputRows(running);
 
       // The last command failed, so the group ends in ✗ · 1 failed, and each
       // command keeps its own row in call order while full output stays in Ctrl-O.
       const header = "● Ran commands ✗ · 1 failed";
-      await activeSession.waitForText(header, TIMEOUT);
+      await activeSession.waitForPane(
+        (p) => p.includes(header) && p.includes("├ Ran ./tst110-stream.sh"),
+        TIMEOUT,
+      );
       const completed = await activeSession.captureFullScrollback();
       expect(completed).toContain([
         "├ Ran ./tst110-fast.sh",
@@ -2163,7 +2163,7 @@ describe("effect-aware command permissions", () => {
       // Ship's request failed while main's turn was still taking in reports,
       // so the view shows the card for it instead of the footer's note.
       const card = await activeSession.waitForText("Open ship's screen", TIMEOUT);
-      expect(card).toContain("ship: The provider rejected this request");
+      expect(card).toContain("The provider rejected this request. What should fx do?");
       expect(card).not.toContain("ship needs you");
       // The card holds the keys, so the person opens ship's screen to go on
       // from there; ship's wait and its running turn stay as they were.
@@ -2385,7 +2385,7 @@ describe("effect-aware command permissions", () => {
       activeSession.sendKeysImmediate(["-H", "1b", "5b", "39", "37", "3b", "39", "75"]);
       activeSession.sendKeysImmediate(["-H", "1b", "5b", "31", "32", "30", "3b", "39", "75"]);
       activeSession.sendKeysImmediate(["-H", "1b", "5b", "39", "39", "3b", "39", "75"]);
-      await activeSession.waitForText("already copying to clipboard", TIMEOUT);
+      await activeSession.waitForText("Already copying to clipboard", TIMEOUT);
       expect(starts()).toBe(1);
 
       // Once the copy lands, the cut copies the same text and leaves the composer empty.

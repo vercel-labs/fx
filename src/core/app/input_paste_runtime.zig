@@ -153,7 +153,7 @@ test "pasted image slash removes only a prefix before a captured path" {
 
 /// Decoded text, such as a terminal paste event's, that lands while a
 /// bracketed paste is still arriving: the person's paste keeps every byte.
-pub const paste_arriving_notice = "clipboard paste not added while another paste was arriving; paste again";
+pub const paste_arriving_notice = "Clipboard paste not added while another paste was arriving; paste again";
 
 /// The notice for a paste whose owner takes no text, such as a decision
 /// prompt or a device sign-in. Bracketed pastes and terminal paste events
@@ -161,8 +161,8 @@ pub const paste_arriving_notice = "clipboard paste not added while another paste
 /// The status note for bytes that came after a paste's end marker in the same delivery and were no terminal report.
 pub const suffix_dropped_notice = "Input that arrived right after the paste was ignored.";
 
-const no_text_notice = "this prompt doesn't take pasted text";
-pub const compact_menu_paste_notice = "paste not added while a menu is open; paste again";
+const no_text_notice = "This prompt doesn't take pasted text";
+pub const compact_menu_paste_notice = "Paste not added while a menu is open; paste again";
 
 /// What fx says when a paste for `owner`, which takes no text, is dropped.
 /// The notice for a paste over a decision that stopped before its end marker:
@@ -179,14 +179,14 @@ pub fn droppedPasteNotice(owner: paste_framing.Owner) []const u8 {
 /// never held, so it can neither mix with the key nor land in the draft
 /// after it, and the person pastes again. "Sign-in field" names either
 /// entry, and no notice names the secret (`RULES.md` S3).
-pub const key_field_paste_notice = "paste not added while a sign-in field is open; paste again";
-pub const key_field_typing_notice = "typing not added while a sign-in field is open";
-const key_field_image_notice = "image not attached while a sign-in field is open; paste again";
+pub const key_field_paste_notice = "Paste not added while a sign-in field is open; paste again";
+pub const key_field_typing_notice = "Typing not added while a sign-in field is open";
+const key_field_image_notice = "Image not attached while a sign-in field is open; paste again";
 /// The notices for clipboard text or an image whose paste a secret entry
 /// opened during, which lands once the entry no longer holds the composer:
 /// the clipboard may now hold the key.
-pub const key_field_opened_paste_notice = "paste not added because a sign-in field opened during it; paste again";
-const key_field_opened_image_notice = "image not attached because a sign-in field opened during it; paste again";
+pub const key_field_opened_paste_notice = "Paste not added because a sign-in field opened during it; paste again";
+const key_field_opened_image_notice = "Image not attached because a sign-in field opened during it; paste again";
 
 /// The notice for clipboard text that `late` drops.
 pub fn keyFieldPasteNotice(late: LateComposerWrite) []const u8 {
@@ -255,7 +255,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
         /// - the session picker's folder question and its busy row;
         /// - a subagent's wait card, unless a sign-in code entry covers it;
         /// - `/mcp`'s confirmation: approve, remove, or reject a server.
-        pub fn decisionShows(app: *App, agent: *AppAgent) bool {
+        fn decisionShows(app: *App, agent: *AppAgent) bool {
             // The open agent list covers the prompts of the agent it shows.
             const prompt_shows = !composer_menu.Menus(App).isOpen(app, agent, .agents);
             if (prompt_shows and agent.question_prompt.isActive()) return !agent.question_prompt.isFreeformSelected();

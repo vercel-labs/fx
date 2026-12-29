@@ -20,9 +20,9 @@ const status_note = @import("../output/status_note.zig");
 const InsertImageResult = enum { inserted, rejected, input_full };
 const ImageSourceLifetime = enum { retained, temporary };
 
-const no_clipboard_image_notice = "no image found on clipboard";
-pub const terminal_clipboard_busy_notice = "terminal clipboard is busy; paste again";
-pub const terminal_clipboard_denied_notice = "clipboard access denied; allow it in the terminal and paste again";
+const no_clipboard_image_notice = "No image found on clipboard";
+pub const terminal_clipboard_busy_notice = "Terminal clipboard is busy; paste again";
+pub const terminal_clipboard_denied_notice = "Clipboard access denied; allow it in the terminal and paste again";
 
 /// How a clipboard image request began. `no_image` means neither fx nor the
 /// terminal can give an image here, so Ctrl+V pastes the clipboard text at
@@ -35,7 +35,7 @@ fn writeInputFullNotice(app: anytype) !void {
     try status_note.showOn(app, .{
         .topic = "images",
         .tone = .neutral,
-        .body = "input is full; image not attached",
+        .body = "Input is full; image not attached",
     });
 }
 
@@ -90,12 +90,12 @@ pub fn Commands(comptime App: type) type {
             const trimmed = std.mem.trim(u8, rest, " \t");
             if (std.mem.eql(u8, trimmed, "clear")) {
                 app.clearPendingImages(agent);
-                try status_note.showOn(app, .{ .topic = "images", .tone = .neutral, .body = "cleared pending images" });
+                try status_note.showOn(app, .{ .topic = "images", .tone = .neutral, .body = "Cleared pending images" });
                 return;
             }
 
             if (agent.pending_images.items.len == 0) {
-                try status_note.showOn(app, .{ .topic = "images", .tone = .neutral, .body = "no pending images" });
+                try status_note.showOn(app, .{ .topic = "images", .tone = .neutral, .body = "No pending images" });
                 return;
             }
 
@@ -186,10 +186,10 @@ pub fn Commands(comptime App: type) type {
             };
             switch (started) {
                 .started => switch (on_no_image) {
-                    .notice => try status_note.showOn(app, .{ .topic = "images", .tone = .neutral, .body = "reading clipboard" }),
+                    .notice => try status_note.showOn(app, .{ .topic = "images", .tone = .neutral, .body = "Reading clipboard" }),
                     .paste_text => {},
                 },
-                .busy => try status_note.showOn(app, .{ .topic = "images", .tone = .neutral, .body = "already reading clipboard" }),
+                .busy => try status_note.showOn(app, .{ .topic = "images", .tone = .neutral, .body = "Already reading clipboard" }),
                 .unsupported => return .no_image,
             }
             return .handled;
@@ -210,7 +210,7 @@ pub fn Commands(comptime App: type) type {
                     }
                 },
                 .no_image => try status_note.showOn(app, .{ .topic = "images", .tone = .neutral, .body = no_clipboard_image_notice }),
-                .timed_out => try status_note.showOn(app, .{ .topic = "images", .tone = .@"error", .body = "clipboard read timed out" }),
+                .timed_out => try status_note.showOn(app, .{ .topic = "images", .tone = .@"error", .body = "Clipboard read timed out" }),
                 .failed => |err| switch (err) {
                     error.ImageTooLarge => try writeImageTooLargeNotice(app, .{ .name = null, .size_bytes = null, .is_png = true }),
                     else => try writeClipboardPasteFailure(app, err),
@@ -233,13 +233,13 @@ pub fn Commands(comptime App: type) type {
                     .body = if (io_mod.getenv("TMUX") != null)
                         "tmux can't pass clipboard images to fx; run fx outside tmux, or attach a file with /image <path>"
                     else
-                        "this terminal can't send clipboard images; use kitty or Ghostty 1.4+, or attach a file with /image <path>",
+                        "This terminal can't send clipboard images; use kitty or Ghostty 1.4+, or attach a file with /image <path>",
                 },
                 .denied => .{ .topic = "images", .tone = .@"error", .body = terminal_clipboard_denied_notice },
                 .busy => .{ .topic = "images", .tone = .@"error", .body = terminal_clipboard_busy_notice },
-                .timed_out => .{ .topic = "images", .tone = .@"error", .body = "terminal didn't send the clipboard image; paste again" },
+                .timed_out => .{ .topic = "images", .tone = .@"error", .body = "Terminal didn't send the clipboard image; paste again" },
                 .too_large => return writeImageTooLargeNotice(app, .{ .name = null, .size_bytes = null, .is_png = true }),
-                .malformed => .{ .topic = "images", .tone = .@"error", .body = "terminal sent an unreadable clipboard image; paste again" },
+                .malformed => .{ .topic = "images", .tone = .@"error", .body = "Terminal sent an unreadable clipboard image; paste again" },
             };
             try status_note.showOn(app, notice);
         }
@@ -249,7 +249,7 @@ pub fn Commands(comptime App: type) type {
                 error.UnsupportedImageType => status_note.showOn(app, .{
                     .topic = "images",
                     .tone = .@"error",
-                    .body = "unsupported image type",
+                    .body = "Unsupported image type",
                 }),
                 error.ImageTooLarge => writeImageTooLargeNotice(app, .{ .name = null, .size_bytes = bytes.len, .is_png = image_attachments.isPng(bytes) }),
                 else => writeClipboardPasteFailure(app, err),
@@ -263,7 +263,7 @@ pub fn Commands(comptime App: type) type {
         }
 
         fn writeClipboardPasteFailure(app: *App, err: anyerror) !void {
-            const line = try app.alloc.print("failed to paste clipboard image: {s}", .{@errorName(err)});
+            const line = try app.alloc.print("Failed to paste clipboard image: {s}", .{@errorName(err)});
             defer app.alloc.free(line);
             try status_note.showOn(app, .{ .topic = "images", .tone = .@"error", .body = line });
         }
@@ -286,7 +286,7 @@ pub fn Commands(comptime App: type) type {
             try status_note.showOn(app, .{
                 .topic = "images",
                 .tone = .neutral,
-                .body = "clipboard image not attached: the agent that asked has closed",
+                .body = "Clipboard image not attached: the agent that asked has closed",
             });
         }
 
@@ -637,7 +637,7 @@ test "attachPath resolves relative image paths from the workspace" {
 fn expectBadgeProjection(alloc: std.mem.Allocator, app: *const FakeApp, expected: []const u8) !void {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    _ = try image_attachments.expandPlaceholdersWithBadges(
+    try image_attachments.expandPlaceholdersWithBadges(
         alloc,
         &out.writer,
         app.input_runtime.edit_state.input.items,
@@ -935,7 +935,7 @@ test "attachPath rejects when placeholder is one byte too long without mutating 
     try std.testing.expectEqualStrings(before, app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
     try std.testing.expectEqual(@as(usize, 1), app.next_image_id_counter);
-    try expectTranscriptContains(&app, "input is full");
+    try expectTranscriptContains(&app, "Input is full");
     try tmp.dir.access(std.testing.io, "full.png", .{});
 }
 
@@ -1251,7 +1251,7 @@ test "managePending reports empty lists populated lists and clear" {
     defer app.deinit();
 
     try Commands(FakeApp).managePending(&app, (&app).agent(), "");
-    try expectTranscriptContains(&app, "no pending images");
+    try expectTranscriptContains(&app, "No pending images");
     app.transcript.clearRetainingCapacity();
 
     try app.agent().pending_images.append(alloc, .{
@@ -1272,7 +1272,7 @@ test "managePending reports empty lists populated lists and clear" {
     app.transcript.clearRetainingCapacity();
     try Commands(FakeApp).managePending(&app, (&app).agent(), "clear");
 
-    try expectTranscriptContains(&app, "cleared pending images");
+    try expectTranscriptContains(&app, "Cleared pending images");
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
 }
 
@@ -1410,8 +1410,8 @@ test "terminal clipboard failures leave the draft alone and say what to do" {
     const cases = [_]struct { outcome: clipboard_protocol.Outcome, needle: []const u8, tone: types.NoticeTone }{
         .{ .outcome = .no_image, .needle = no_clipboard_image_notice, .tone = .neutral },
         .{ .outcome = .unsupported, .needle = "attach a file with /image <path>", .tone = .@"error" },
-        .{ .outcome = .denied, .needle = "clipboard access denied", .tone = .@"error" },
-        .{ .outcome = .busy, .needle = "terminal clipboard is busy", .tone = .@"error" },
+        .{ .outcome = .denied, .needle = "Clipboard access denied", .tone = .@"error" },
+        .{ .outcome = .busy, .needle = "Terminal clipboard is busy", .tone = .@"error" },
         .{ .outcome = .timed_out, .needle = "didn't send the clipboard image", .tone = .@"error" },
         .{ .outcome = .too_large, .needle = "The clipboard image is more than the 64 MiB fx reads, so fx did not attach it. Attach a smaller copy.", .tone = .@"error" },
         .{ .outcome = .malformed, .needle = "unreadable clipboard image", .tone = .@"error" },
@@ -1439,7 +1439,7 @@ test "a terminal clipboard reply that is not an image is reported" {
 
     try Commands(FakeApp).attachTerminalClipboardOutcome(&app, outcome);
 
-    try expectTranscriptContains(&app, "unsupported image type");
+    try expectTranscriptContains(&app, "Unsupported image type");
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
 }
 
@@ -1495,12 +1495,12 @@ test "attachClipboard returns while the clipboard export blocks and refuses a se
     app.input_runtime.edit_state.cursor = "typed ".len;
 
     try Commands(FakeApp).attachClipboard(&app);
-    try std.testing.expectEqualStrings("reading clipboard\n", app.text());
+    try std.testing.expectEqualStrings("Reading clipboard\n", app.text());
     try std.testing.expect(app.clipboard_read.take() == null);
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
 
     try Commands(FakeApp).attachClipboard(&app);
-    try std.testing.expectEqualStrings("reading clipboard\nalready reading clipboard\n", app.text());
+    try std.testing.expectEqualStrings("Reading clipboard\nAlready reading clipboard\n", app.text());
 
     held.release.set(io_mod.getIo());
     var finished = try takeClipboardRead(&app);
@@ -1527,7 +1527,7 @@ test "attachClipboardImage starts the read without a notice and still refuses a 
     try std.testing.expect(app.clipboard_read.take() == null);
 
     try std.testing.expectEqual(ClipboardImageResult.handled, try Commands(FakeApp).attachClipboardImage(&app));
-    try std.testing.expectEqualStrings("already reading clipboard\n", app.text());
+    try std.testing.expectEqualStrings("Already reading clipboard\n", app.text());
 
     held.release.set(io_mod.getIo());
     var finished = try takeClipboardRead(&app);
@@ -1543,7 +1543,7 @@ test "attachClipboard reports a worker that failed to start" {
     defer app.deinit();
 
     try Commands(FakeApp).attachClipboard(&app);
-    try std.testing.expectEqualStrings("failed to paste clipboard image: SystemResources\n", app.text());
+    try std.testing.expectEqualStrings("Failed to paste clipboard image: SystemResources\n", app.text());
     try std.testing.expectEqual(types.NoticeTone.@"error", app.last_tone.?);
     try std.testing.expectEqual(@as(u32, 0), held.calls.load(.seq_cst));
 }
@@ -1563,7 +1563,7 @@ test "finishClipboard reports a full composer and removes the clipboard's temp f
     try Commands(FakeApp).finishClipboard(&app, &outcome);
     outcome.deinit(alloc);
 
-    try std.testing.expectEqualStrings("input is full; image not attached\n", app.text());
+    try std.testing.expectEqualStrings("Input is full; image not attached\n", app.text());
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
     try std.testing.expectEqual(FakeApp.input_byte_limit, app.input_runtime.edit_state.input.items.len);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(std.testing.io, source_dir, .{}));
@@ -1583,7 +1583,7 @@ test "finishClipboard shows a missing image, a timeout, and a failure as notices
     try Commands(FakeApp).finishClipboard(&app, &failed);
 
     try std.testing.expectEqualStrings(
-        "no image found on clipboard\nclipboard read timed out\nfailed to paste clipboard image: AccessDenied\n",
+        "No image found on clipboard\nClipboard read timed out\nFailed to paste clipboard image: AccessDenied\n",
         app.text(),
     );
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
@@ -1606,7 +1606,7 @@ test "dropClipboard tells the user an image was not attached and only logs other
     defer alloc.free(source_dir);
     try Commands(FakeApp).dropClipboard(&app, &image);
     image.deinit(alloc);
-    try std.testing.expectEqualStrings("clipboard image not attached: the agent that asked has closed\n", app.text());
+    try std.testing.expectEqualStrings("Clipboard image not attached: the agent that asked has closed\n", app.text());
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(std.testing.io, source_dir, .{}));
 }
@@ -1624,5 +1624,5 @@ test "attachClipboard never reads clipboard text" {
     try Commands(FakeApp).finishClipboard(&app, &finished.outcome);
 
     try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
-    try std.testing.expectEqualStrings("reading clipboard\nno image found on clipboard\n", app.text());
+    try std.testing.expectEqualStrings("Reading clipboard\nNo image found on clipboard\n", app.text());
 }

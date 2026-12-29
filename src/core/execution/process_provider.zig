@@ -94,7 +94,10 @@ fn captureTokenForTest(
     alloc: Allocator,
     pid: []const u8,
 ) ProviderError!process_identity.ProcessInstanceToken {
-    return process_identity.captureProcessInstanceToken(alloc, pid) catch |err| switch (err) {
+    if (comptime !builtin.is_test) @compileError("process identity test provider is test-only");
+    const callback = process_identity.process_token_capture_for_test orelse
+        return error.ProcessIdentityUnsupported;
+    return callback(alloc, pid) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.InvalidPid => error.InvalidPid,
         error.ProcessNotFound => error.ProcessNotFound,
@@ -109,7 +112,17 @@ fn matchTokenForTest(
     pid: []const u8,
     expected: process_identity.ProcessInstanceToken,
 ) process_identity.TokenMatch {
-    return process_identity.matchProcessInstanceToken(alloc, pid, expected);
+    if (comptime !builtin.is_test) @compileError("process identity test provider is test-only");
+    if (process_identity.process_token_match_for_test) |callback| {
+        return callback(pid, expected);
+    }
+    const actual = captureTokenForTest(null, alloc, pid) catch |err| {
+        return switch (err) {
+            error.ProcessNotFound => .missing,
+            else => .unavailable,
+        };
+    };
+    return if (actual.eql(expected)) .matched else .mismatched;
 }
 
 pub const unavailable_provider = Provider{

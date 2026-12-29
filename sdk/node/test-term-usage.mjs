@@ -85,14 +85,14 @@ const activePeriod = (t) => t.grid().match(/Usage \d+[^\n]*\[(today|7d|month)\]/
   const t = await startTerminal();
   try {
     t.runtime.write("/usage\r");
-    await t.waitFor(() => t.grid().includes("test/usage-model") && t.grid().includes("updated"), "usage numbers");
+    await t.waitFor(() => t.grid().includes("test/usage-model") && t.grid().includes("Updated"), "usage numbers");
     assert.ok(t.reports.length >= 1, "opening /usage must read AI Gateway's report");
     t.reports.forEach(assertReportRequest);
-    assert.doesNotMatch(t.grid(), /nothing fetched today/);
+    assert.doesNotMatch(t.grid(), /Nothing fetched today/);
     assert.match(t.grid(), /\$1\.25/);
 
     // Tab lists another period in the header tab row without reading again.
-    assert.match(t.grid(), /API key \(AI_GATEWAY_API_KEY\) · updated/);
+    assert.match(t.grid(), /API key \(AI_GATEWAY_API_KEY\) · Updated/);
     const period = activePeriod(t);
     assert.ok(period, "the header tab row names the active period");
     const reads = t.reports.length;
@@ -123,11 +123,11 @@ const activePeriod = (t) => t.grid().match(/Usage \d+[^\n]*\[(today|7d|month)\]/
   const t = await startTerminal();
   try {
     t.runtime.write("/usage\r");
-    await t.waitFor(() => t.grid().includes("test/usage-model") && t.grid().includes("updated"), "usage numbers");
+    await t.waitFor(() => t.grid().includes("test/usage-model") && t.grid().includes("Updated"), "usage numbers");
     t.holdReads();
     const before = t.reports.length;
     t.runtime.write("\x12");
-    await t.waitFor(() => t.reports.length === before + 1 && t.grid().includes("updating"), "a waiting refresh");
+    await t.waitFor(() => t.reports.length === before + 1 && t.grid().includes("Updating"), "a waiting refresh");
     const waiting = t.reports.at(-1);
 
     const period = activePeriod(t);
@@ -153,7 +153,7 @@ const activePeriod = (t) => t.grid().match(/Usage \d+[^\n]*\[(today|7d|month)\]/
   const t = await startTerminal({ hold: true });
   try {
     t.runtime.write("/usage\r");
-    await t.waitFor(() => t.reports.length === 1 && t.grid().includes("fetching"), "a waiting first read");
+    await t.waitFor(() => t.reports.length === 1 && t.grid().includes("Fetching"), "a waiting first read");
     const started = performance.now();
     t.runtime.abort();
     await Promise.race([

@@ -68,6 +68,7 @@ VERIFICATION_E2E_TESTS = (
     "review-model-override.test.ts",
     "oauth-keychain-migration.test.ts",
     "mcp-subagent-bridge.test.ts",
+    "subagent-authority-memory.test.ts",
     "compaction-policy.test.ts",
     "poisoned-repository.test.ts",
     "agent-profile-escalation.test.ts",
@@ -126,6 +127,8 @@ PR_CI_ONLY_E2E_TESTS = (
     "tui-effort-menu.test.ts",
     "tui-usage.test.ts",
     "tui-decision-prompts.test.ts",
+    "tui-deferred-shell-run.test.ts",
+    "tui-deferred-shell-run-fuzz.test.ts",
     "tui-control-dir.test.ts",
     "tui-file-picker.test.ts",
     "tui-host-instances.test.ts",
@@ -168,6 +171,7 @@ PR_CI_ONLY_E2E_TESTS = (
     "subagent-failure-diagnostics.test.ts",
     "tui-subagent-failure-diagnostics.test.ts",
     "shell-action-repair.test.ts",
+    "cloud-files.test.ts",
 )
 
 EXCLUDED_E2E_TESTS = (

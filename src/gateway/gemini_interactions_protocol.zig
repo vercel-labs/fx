@@ -3,10 +3,11 @@
 //! The transport owns the connection, headers, deadlines, and credentials;
 //! nothing here does I/O beyond the reader it is handed.
 const std = @import("std");
-const collections = @import("../core/shared/collections.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const types = @import("../core/shared/types.zig");
+const anthropic_messages_protocol = @import("anthropic_messages_protocol.zig");
+const chat_completions_protocol = @import("chat_completions_protocol.zig");
 const error_codes = @import("error_codes.zig");
 const gemini_errors = @import("gemini_errors.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
@@ -25,19 +26,18 @@ const Allocator = std.mem.Allocator;
 
 pub const ThinkingLevel = enum { minimal, low, medium, high, xhigh };
 
-pub const Options = struct {
+const Options = struct {
     provider: model_provider.ProviderId,
     thinking_level: ?ThinkingLevel = null,
 };
 
-pub const Error = error{
+const Error = error{
     OutOfMemory,
     InvalidProviderPrompt,
     InvalidModel,
     UnsupportedProviderOption,
     UnsupportedVision,
     UnsupportedResponseFormat,
-    UnsupportedReplay,
     InvalidProviderState,
     ReplayTooLarge,
     UnsupportedToolProvenance,
@@ -73,7 +73,6 @@ pub const Error = error{
     ReadFailed,
 };
 
-const max_history_arguments_bytes: usize = 1024 * 1024;
 const max_error_detail_bytes: usize = 64 * 1024;
 
 fn validate_request(request: stream_provider.RequestData, has_thinking_level: bool) Error!void {
@@ -102,54 +101,13 @@ fn check_json_depth(text: []const u8) Error!void {
     if (json_depth.exceeds(text)) return error.JsonTooDeep;
 }
 
-fn validate_arguments(alloc: Allocator, text: []const u8) Error!void {
-    try check_json_depth(text);
-    if (try types.ToolArgumentIntegrity.classifyFunctionInput(alloc, text) != .valid) return error.InvalidToolArguments;
-}
-
-fn validate_history(alloc: Allocator, messages: []const types.ChatMessage) Error!void {
-    var pending: collections.StringArrayMap([]const u8) = .empty;
-    defer pending.deinit(alloc);
-    for (messages) |message| {
-        if (message.role == .tool) {
-            const id = message.tool_call_id orelse return error.InvalidToolCallId;
-            const name = pending.get(id) orelse return error.InvalidToolHistory;
-            if (message.tool_name) |tool_name| if (!std.mem.eql(u8, tool_name, name)) return error.InvalidToolHistory;
-            _ = pending.remove(id);
-            continue;
-        }
-        if (pending.count() != 0) return error.InvalidToolHistory;
-        if (message.tool_calls.len > function_tools.max_selected_tools) return error.TooManyTools;
-        for (message.tool_calls) |call| {
-            if (call.provenance != .fx_local or call.provider_result != null) return error.UnsupportedToolProvenance;
-            if (call.id.len == 0 or call.final_identity != .valid) return error.InvalidToolCallId;
-            try function_tools.validate_name(call.name);
-            if (call.arguments_json.len > max_history_arguments_bytes) return error.ArgumentsTooLarge;
-            try validate_arguments(alloc, call.arguments_json);
-            const entry = try pending.getOrPut(alloc, call.id);
-            if (entry.found_existing) return error.InvalidToolHistory;
-            entry.value_ptr.* = call.name;
-        }
-    }
-    if (pending.count() != 0) return error.InvalidToolHistory;
-}
-
 /// Parses one assistant message's replay: the JSON array of `thought` steps
 /// `Reducer.provider_state` wrote, in the reply's order.
 fn parse_replay(alloc: Allocator, raw: []const u8) Error!std.json.Parsed(std.json.Value) {
-    if (raw.len > types.ProviderReplay.max_bytes) return error.ReplayTooLarge;
-    try check_json_depth(raw);
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{ .duplicate_field_behavior = .@"error", .parse_numbers = false }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.InvalidProviderState,
-    };
-    errdefer parsed.deinit();
-    if (parsed.value != .array or parsed.value.array.items.len == 0) return error.InvalidProviderState;
-    for (parsed.value.array.items) |step| try validate_replay_step(step);
-    return parsed;
+    return anthropic_messages_protocol.parse_replay_array(alloc, raw, validate_replay_step);
 }
 
-fn validate_replay_step(step: std.json.Value) Error!void {
+fn validate_replay_step(step: std.json.Value) error{InvalidProviderState}!void {
     if (step != .object) return error.InvalidProviderState;
     const fields = step.object;
     const kind = fields.get("type") orelse return error.InvalidProviderState;
@@ -190,7 +148,7 @@ pub fn build_request(alloc: Allocator, input: stream_provider.RequestData, optio
     defer if (projected) |messages| alloc.free(messages);
     var request = input;
     request.messages = projected orelse input.messages;
-    try validate_history(alloc, request.messages);
+    try chat_completions_protocol.validate_history(alloc, request.messages);
     var functions = try function_tools.select_functions(alloc, request.tools, request.tool_choice, request.vision_mode);
     defer functions.deinit(alloc);
     var projection = tool_call_ids.Projection.init(alloc, request.messages) catch |err| switch (err) {
@@ -373,6 +331,12 @@ fn write_assistant(
     }
 }
 
+/// Google's limit for a request with inline images, prompt included
+/// (aistudio.google.com/docs/image-understanding).
+pub const max_request_bytes: usize = 20 * 1000 * 1000;
+
+/// A tool's retained images ride inside its result, after its text, except on
+/// a permission denial.
 fn write_tool_result(
     writer: *std.Io.Writer,
     first: *bool,
@@ -387,8 +351,27 @@ fn write_tool_result(
     try write_comma(writer, first);
     try write_json_string(writer, "{\"type\":\"function_result\",\"call_id\":", projection.resolve(call_id));
     try write_json_string(writer, ",\"name\":", name);
-    try write_json_string(writer, ",\"result\":{\"content\":", message.content.?);
-    try writer.writeAll("},\"is_error\":");
+    const retained: []const types.ToolImage = if (message.tool_result_memory) |memory| memory.tool_images else &.{};
+    const images = if (function_tools.toolResultDenied(message)) &.{} else retained;
+    if (images.len == 0) {
+        try write_json_string(writer, ",\"result\":{\"content\":", message.content.?);
+        try writer.writeByte('}');
+    } else {
+        try writer.writeAll(",\"result\":[");
+        var first_part = true;
+        if (non_empty(message.content)) |text| {
+            try write_comma(writer, &first_part);
+            try write_text_block(writer, text);
+        }
+        for (images) |image| {
+            try write_comma(writer, &first_part);
+            try write_json_string(writer, "{\"type\":\"image\",\"mime_type\":", image.mime_type);
+            try write_json_string(writer, ",\"data\":", image.data);
+            try writer.writeByte('}');
+        }
+        try writer.writeByte(']');
+    }
+    try writer.writeAll(",\"is_error\":");
     try writer.writeAll(if (is_error) "true" else "false");
     try writer.writeByte('}');
 }
@@ -414,7 +397,7 @@ fn write_comma(writer: *std.Io.Writer, first: *bool) !void {
     first.* = false;
 }
 
-fn write_json_string(writer: *std.Io.Writer, prefix: []const u8, value: []const u8) !void {
+noinline fn write_json_string(writer: *std.Io.Writer, prefix: []const u8, value: []const u8) !void {
     try writer.writeAll(prefix);
     try text_utils.writeJsonCompact(value, writer);
 }
@@ -441,9 +424,10 @@ fn non_empty(text: ?[]const u8) ?[]const u8 {
     return if (value.len == 0) null else value;
 }
 
-pub const Limits = struct {
-    /// One event's data, and all wire between two dispatched events.
-    event_bytes: usize = 1024 * 1024,
+const Limits = struct {
+    /// One event's data, and all wire between two dispatched events. An image
+    /// a model makes arrives whole in one event.
+    event_bytes: usize = 24 * 1024 * 1024,
     total_wire_bytes: usize = 32 * 1024 * 1024,
     events: usize = 100_000,
     /// Steps of every type, known or not.
@@ -459,21 +443,7 @@ pub const Limits = struct {
 
 /// What one event adds for presentation. Slices borrow reducer storage until
 /// the next accept, finish, or deinit.
-const Deltas = struct {
-    content: ?[]const u8 = null,
-    reasoning_started: bool = false,
-    reasoning: ?[]const u8 = null,
-    tool_started: ?struct {
-        id: []const u8,
-        name: []const u8,
-        arguments_json: ?[]const u8 = null,
-    } = null,
-    tool_input: ?[]const u8 = null,
-    tool_input_progress: ?struct {
-        id: []const u8,
-        arguments: []const u8,
-    } = null,
-};
+const Deltas = anthropic_messages_protocol.Deltas;
 
 const Step = struct {
     kind: enum { model_output, thought, function_call, ignored },
@@ -524,10 +494,7 @@ const Thought = struct {
     signature: std.ArrayList(u8) = .empty,
 };
 
-const Stop = struct {
-    reason: types.ProviderFinishReason,
-    raw: types.ProviderFinishRaw,
-};
+const Stop = anthropic_messages_protocol.Stop;
 
 const Failure = struct {
     kind: stream_provider.FailureKind,
@@ -561,6 +528,8 @@ const Reducer = struct {
     counts: Counts = .{},
     stop: ?Stop = null,
     failure: ?Failure = null,
+    /// The reply holds an image, sound, or video, which fx drops.
+    dropped_media: bool = false,
     phase: enum { initial, streaming, completed, done, failed, closed } = .initial,
     event_count: usize = 0,
     json_bytes: usize = 0,
@@ -707,7 +676,10 @@ const Reducer = struct {
         for (value.array.items) |item| {
             const fields = try object(item);
             const item_type = try string(fields.get("type") orelse return error.InvalidEvent);
-            if (!std.mem.eql(u8, item_type, "text")) continue;
+            if (!std.mem.eql(u8, item_type, "text")) {
+                if (is_media(item_type)) self.dropped_media = true;
+                continue;
+            }
             const text = try string(fields.get("text") orelse return error.InvalidEvent);
             _ = if (reasoning) try self.append_reasoning(destination, text) else try self.append_text(text);
         }
@@ -768,7 +740,10 @@ const Reducer = struct {
             .{ "thought_signature", .thought_signature },
             .{ "arguments_delta", .arguments_delta },
         });
-        const delta_kind = delta_kinds.get(kind) orelse return .{};
+        const delta_kind = delta_kinds.get(kind) orelse {
+            if (is_media(kind)) self.dropped_media = true;
+            return .{};
+        };
         if (step.kind == .ignored) return .{};
         switch (delta_kind) {
             .text => {
@@ -992,6 +967,7 @@ const Reducer = struct {
                 .generation_id = generation_id,
                 .finish_reason = reason,
                 .finish_reason_raw = stop.raw,
+                .only_media = self.dropped_media and content == null and owned_calls.len == 0,
                 .usage = self.final_usage(),
                 .provider_state_json = state,
             },
@@ -1009,6 +985,13 @@ fn first_error(interaction: std.json.ObjectMap) ?std.json.Value {
     const errors = non_null(interaction, "errors") orelse return null;
     if (errors != .array or errors.array.items.len == 0) return null;
     return errors.array.items[0];
+}
+
+/// Whether a reply part holds an image, sound, or video, which fx has no use
+/// for (aistudio.google.com/docs/streaming).
+fn is_media(kind: []const u8) bool {
+    for ([_][]const u8{ "image", "audio", "video" }) |media| if (std.mem.eql(u8, media, kind)) return true;
+    return false;
 }
 
 /// The text under `key` in an error object of the stream.
@@ -1044,58 +1027,23 @@ fn non_null(fields: std.json.ObjectMap, key: []const u8) ?std.json.Value {
     return if (value == .null) null else value;
 }
 
-fn integer(value: std.json.Value) Error!i64 {
-    return switch (value) {
-        .integer => value.integer,
-        .number_string => std.fmt.parseInt(i64, value.number_string, 10) catch error.InvalidEvent,
-        else => error.InvalidEvent,
-    };
-}
-
 fn index_value(value: std.json.Value) Error!usize {
-    return std.math.cast(usize, try integer(value)) orelse error.InvalidEvent;
+    return std.math.cast(usize, try anthropic_messages_protocol.integer(value)) orelse error.InvalidEvent;
 }
 
 fn token_count(fields: std.json.ObjectMap, key: []const u8) Error!?u64 {
     const value = non_null(fields, key) orelse return null;
-    return std.math.cast(u64, try integer(value)) orelse error.InvalidEvent;
+    return std.math.cast(u64, try anthropic_messages_protocol.integer(value)) orelse error.InvalidEvent;
 }
 
 fn detail_count(fields: std.json.ObjectMap, key: []const u8) ?u64 {
     const value = non_null(fields, key) orelse return null;
-    return std.math.cast(u64, integer(value) catch return null);
+    return std.math.cast(u64, anthropic_messages_protocol.integer(value) catch return null);
 }
 
 fn append_bounded(alloc: Allocator, destination: *std.ArrayList(u8), text: []const u8, limit: usize, failure: Error) Error!void {
     if (text.len > limit - destination.items.len) return failure;
     try destination.appendSlice(alloc, text);
-}
-
-fn emit(sink: stream_provider.EventSink, deltas: Deltas, cancel_flag: *const std.atomic.Value(bool)) Error!void {
-    if (deltas.tool_started) |tool| {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-        sink.emit(.{ .tool_started = .{ .id = tool.id, .name = tool.name, .arguments_json = tool.arguments_json } });
-    }
-    if (deltas.reasoning_started) {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-        sink.emit(.reasoning_started);
-    }
-    if (deltas.reasoning) |text| {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-        sink.emit(.{ .reasoning_delta = text });
-    }
-    if (deltas.content) |text| {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-        sink.emit(.{ .content_delta = text });
-    }
-    if (deltas.tool_input) |text| {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-        sink.emit(.{ .tool_input_delta = text });
-    }
-    if (deltas.tool_input_progress) |progress| {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-        sink.emit(.{ .tool_input_progress = .{ .id = progress.id, .arguments = progress.arguments } });
-    }
 }
 
 /// Thin stream consumer, not a network transport. The source owns blocking-I/O
@@ -1131,7 +1079,7 @@ pub fn consume_stream(
             return error.IncompleteStream;
         };
         const deltas = try reducer.accept(chunk, cancel_flag.load(.seq_cst));
-        if (events) |sink| try emit(sink, deltas, cancel_flag);
+        if (events) |sink| try anthropic_messages_protocol.emit(sink, deltas, cancel_flag);
         if (reducer.phase == .done or reducer.phase == .failed) return reducer.finish(cancel_flag.load(.seq_cst));
     }
 }
@@ -1458,6 +1406,164 @@ test "gemini interactions serializes replay thoughts, model_output, function_cal
     try std.testing.expectEqualStrings("shell", steps[6].object.get("name").?.string);
     try std.testing.expectEqualStrings("boom", steps[6].object.get("result").?.object.get("content").?.string);
     try std.testing.expect(steps[6].object.get("is_error").?.bool);
+}
+
+test "gemini interactions puts a tool's images in its result, after the text, unless the call was denied" {
+    const alloc = std.testing.allocator;
+    const images = [_]types.ToolImage{
+        .{ .data = @constCast("aGVsbG8="), .mime_type = @constCast("image/png") },
+        .{ .data = @constCast("d29ybGQ="), .mime_type = @constCast("image/webp") },
+    };
+    const denial = "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"user_denied\"}}";
+    var request = test_tool_request();
+    request.messages = &.{
+        .{ .role = .user, .content = "read them" },
+        .{ .role = .assistant, .tool_calls = &.{
+            .{ .id = "call_1", .name = "read_file", .arguments_json = "{}" },
+            .{ .id = "call_2", .name = "read_file", .arguments_json = "{}" },
+            .{ .id = "call_3", .name = "read_file", .arguments_json = "{}" },
+        } },
+        .{ .role = .tool, .tool_call_id = "call_1", .tool_name = "read_file", .content = "two images", .tool_result_status = .success, .tool_result_memory = .{ .tool_images = &images } },
+        .{ .role = .tool, .tool_call_id = "call_2", .tool_name = "read_file", .content = "", .tool_result_status = .success, .tool_result_memory = .{ .tool_images = images[0..1] } },
+        .{ .role = .tool, .tool_call_id = "call_3", .tool_name = "read_file", .content = denial, .tool_result_status = .failure, .tool_result_memory = .{ .tool_images = &images } },
+    };
+    var body = try build_parsed(alloc, request, .{ .provider = .google });
+    defer body.deinit();
+    const steps = body.parsed.value.object.get("input").?.array.items;
+    const results = steps[steps.len - 3 ..];
+    const parts = results[0].object.get("result").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), parts.len);
+    try std.testing.expectEqualStrings("two images", parts[0].object.get("text").?.string);
+    for (images, parts[1..]) |image, part| {
+        try expect_keys(part.object, &.{ "type", "mime_type", "data" });
+        try std.testing.expectEqualStrings("image", part.object.get("type").?.string);
+        try std.testing.expectEqualStrings(image.mime_type, part.object.get("mime_type").?.string);
+        try std.testing.expectEqualStrings(image.data, part.object.get("data").?.string);
+    }
+    try std.testing.expectEqual(@as(usize, 1), results[1].object.get("result").?.array.items.len);
+    try std.testing.expectEqualStrings(denial, results[2].object.get("result").?.object.get("content").?.string);
+}
+
+const gemini_tool_images_buffer_bytes = 512;
+
+/// Random results of parallel calls, each with random images, go through the
+/// image check and into a request. Each result keeps its call, its text, and in
+/// order the images Google takes, and a denied call keeps none.
+fn fuzzToolImages(_: void, smith: *std.testing.Smith) !void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var raw_buf: [gemini_tool_images_buffer_bytes]u8 = undefined;
+    const raw = raw_buf[0..smith.slice(&raw_buf)];
+    const denial = "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"user_denied\"}}";
+    const request_image_budget = @import("../core/agent/runtime/request_image_budget.zig");
+    const limits = @import("vercel_model_policy.zig").geminiStudioImageLimits("gemini-4-hydrogen");
+    const image_data = @import("../core/images/image_data.zig");
+    const known = [_][]const u8{ "image/png", "image/jpeg", "image/webp", "image/gif", "IMAGE/PNG", "" };
+    const png = image_data.testPngHeader(2, 3);
+    const headers = [_][]const u8{ &png, "GIF89a\x01\x00\x01\x00", "" };
+
+    const Result = struct { text: []const u8, denied: bool, taken: []const types.ToolImage };
+    var results: [3]Result = undefined;
+    const count = smith.valueRangeAtMost(u8, 1, results.len);
+    var calls: [results.len]types.ToolCall = undefined;
+    var messages: [results.len + 2]types.ChatMessage = undefined;
+    for (results[0..count], calls[0..count], messages[2..][0..count], 0..) |*result, *call, *message, at| {
+        call.* = .{ .id = try arena.print("call_{d}", .{at}), .name = "read_file", .arguments_json = "{}" };
+        const images = try arena.alloc(types.ToolImage, smith.valueRangeAtMost(u8, 0, 3));
+        var taken: std.ArrayList(types.ToolImage) = .empty;
+        for (images) |*image| {
+            const from = smith.valueRangeAtMost(u16, 0, @intCast(raw.len));
+            const pick = smith.valueRangeAtMost(u8, 0, known.len);
+            const header = headers[smith.valueRangeLessThan(u8, 0, headers.len)];
+            const bytes = try std.mem.concat(arena, u8, &.{ header, raw[from..] });
+            const encoder = std.base64.standard.Encoder;
+            const data = try arena.alloc(u8, encoder.calcSize(bytes.len));
+            _ = encoder.encode(data, bytes);
+            image.* = .{
+                .data = data,
+                // Another tool's server names the type, so it can be any text.
+                .mime_type = try arena.dupe(u8, if (pick < known.len) known[pick] else try arena.print("{f}", .{std.unicode.fmtUtf8(raw[from..])})),
+            };
+            const dimensions = image_data.encodedImageDimensions(data) orelse continue;
+            if (dimensions.exceeds(limits.max_dimension_px)) continue;
+            for (known[0..3]) |name| if (std.mem.eql(u8, name, image.mime_type)) try taken.append(arena, image.*);
+        }
+        const failed = smith.boolWeighted(1, 1);
+        // A tool that worked can return a denial's text too.
+        const denial_text = smith.boolWeighted(3, 1);
+        const denied = failed and denial_text;
+        const text = if (denial_text) denial else try arena.print("{f}", .{std.unicode.fmtUtf8(raw)});
+        result.* = .{ .text = text, .denied = denied, .taken = taken.items };
+        message.* = .{
+            .role = .tool,
+            .tool_call_id = call.id,
+            .tool_name = "read_file",
+            .content = text,
+            .tool_result_status = if (failed) .failure else .success,
+            .tool_result_memory = .{ .tool_images = images },
+        };
+    }
+    messages[0] = .{ .role = .user, .content = "read them" };
+    messages[1] = .{ .role = .assistant, .tool_calls = calls[0..count] };
+
+    var request = test_tool_request();
+    var cache: @import("../core/images/image_attachments.zig").AttachmentDimensionCache = .empty;
+    request.messages = (try request_image_budget.projectNativeImages(arena, arena, &cache, messages[0 .. count + 2], limits, null, 4096)).messages;
+    var body = try build_parsed(std.testing.allocator, request, .{ .provider = .google });
+    defer body.deinit();
+    const steps = body.parsed.value.object.get("input").?.array.items;
+    for (results[0..count], calls[0..count], steps[steps.len - count ..]) |result, call, step| {
+        try std.testing.expectEqualStrings(call.id, step.object.get("call_id").?.string);
+        const content = step.object.get("result").?;
+        if (result.denied or result.taken.len == 0) {
+            try std.testing.expect(std.mem.endsWith(u8, content.object.get("content").?.string, result.text));
+            continue;
+        }
+        const parts = content.array.items;
+        const texts = parts.len - result.taken.len;
+        try std.testing.expect(texts <= 1);
+        if (texts == 1) try std.testing.expect(std.mem.endsWith(u8, parts[0].object.get("text").?.string, result.text));
+        for (result.taken, parts[texts..]) |image, part| {
+            try std.testing.expectEqualStrings(image.mime_type, part.object.get("mime_type").?.string);
+            try std.testing.expectEqualStrings(image.data, part.object.get("data").?.string);
+        }
+    }
+}
+
+test "a tool's images reach a Gemini request whole, in order, and only of a type Google takes" {
+    // Two calls: one with a PNG and a GIF, and one that failed with a denial's text, a GIF, and a PNG.
+    const reads: []const []const @import("fuzz_seed").Read = &.{
+        &.{},
+        &.{
+            .{ .int = 2 },
+            // Each image: where its bytes start, its type, and its header.
+            .{ .int = 2 },
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = 3 },
+            .{ .int = 1 },
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = 2 },
+            .{ .int = 0 },
+            .{ .int = 3 },
+            .{ .int = 1 },
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = 1 },
+            .{ .int = 1 },
+        },
+    };
+    const seeds = @import("fuzz_seed").slicesThen(.{ "", "an image", "\xff\"\\\n\x00" }, reads);
+    try std.testing.fuzz({}, fuzzToolImages, .{ .corpus = &(seeds ++ @import("fuzz_corpus").gemini_tool_images.*) });
+}
+
+test "every saved input of the gemini_tool_images fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").gemini_tool_images, gemini_tool_images_buffer_bytes);
 }
 
 test "gemini interactions serializes user images and verified snapshots" {
@@ -1844,7 +1950,7 @@ test "gemini interactions reasoning start: a cancel before a thought step's star
         var recorder: Recorder = .{ .alloc = alloc };
         defer recorder.deinit();
         var cancelled = std.atomic.Value(bool).init(true);
-        try std.testing.expectError(error.Cancelled, emit(recorder.sink(), .{ .reasoning_started = true }, &cancelled));
+        try std.testing.expectError(error.Cancelled, anthropic_messages_protocol.emit(recorder.sink(), .{ .reasoning_started = true }, &cancelled));
         try std.testing.expectEqualStrings("", recorder.kinds.items);
     }
     const Canceller = struct {
@@ -2218,6 +2324,7 @@ fn fuzzConsumeStream(_: void, smith: *std.testing.Smith) !void {
         .completed => |completed| {
             const completion = completed.completion;
             if (completion.content) |text| try std.testing.expect(text.len <= limits.content_bytes);
+            if (completion.only_media) try std.testing.expect(completion.content == null and completion.tool_calls.len == 0);
             if (completion.usage.reasoning_tokens) |reasoning| try std.testing.expect(completion.usage.output_tokens.? >= reasoning);
             if (completion.provider_state_json) |state| {
                 var parsed = try parse_replay(alloc, state);
@@ -2312,4 +2419,29 @@ test "gemini interactions reports complete function_call steps and argument prog
     var empty_source = std.Io.Reader.fixed(empty_wire);
     try std.testing.expectError(error.InvalidToolName, consume_stream(alloc, &empty_source, test_tool_request(), .{}, .{ .context = &empty_sink, .emit_fn = Sink.emit }, &cancelled, null));
     try std.testing.expectEqualStrings("", empty_sink.started.items);
+}
+
+test "a gemini reply of only media says so, and one with text or a call keeps it" {
+    const alloc = std.testing.allocator;
+    const image = "{\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"image\",\"mime_type\":\"image/png\",\"data\":\"aGk=\"}}";
+    const image_start = "{\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\",\"content\":[{\"type\":\"audio\",\"data\":\"aGk=\"}]}}";
+    const unknown = "{\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"something_new\"}}";
+    const Case = struct { events: []const []const u8, only_media: bool };
+    for ([_]Case{
+        .{ .events = &.{ test_created, test_text_start, image, test_stop_0, test_completed, test_done }, .only_media = true },
+        .{ .events = &.{ test_created, image_start, test_stop_0, test_completed, test_done }, .only_media = true },
+        .{ .events = &.{ test_created, test_text_start, image, test_text_delta, test_stop_0, test_completed, test_done }, .only_media = false },
+        .{ .events = &.{ test_created, test_text_start, unknown, test_stop_0, test_completed, test_done }, .only_media = false },
+        .{ .events = &.{ test_created, test_text_start, test_stop_0, test_completed, test_done }, .only_media = false },
+    }) |case| {
+        const wire = try test_wire(alloc, case.events);
+        defer alloc.free(wire);
+        var source = std.Io.Reader.fixed(wire);
+        const cancelled: std.atomic.Value(bool) = .init(false);
+        var result = try consume_stream(alloc, &source, test_request(), .{}, null, &cancelled, null);
+        defer result.deinit(alloc);
+        try std.testing.expectEqual(case.only_media, result.completed.completion.only_media);
+        // The reply is billed, so its token counts stay.
+        try std.testing.expectEqual(@as(?u64, 11), result.completed.completion.usage.input_tokens);
+    }
 }

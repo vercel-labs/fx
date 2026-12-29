@@ -3274,12 +3274,162 @@ test.skipIf(!tmuxAvailable())(
       settings: { collapse_tool_calls: true },
     });
     const lines = paneLines(pane);
-    expect(lines).toContain("● Ran commands ✗ · 1 failed");
-    // With no rows to show them, the header keeps the edit's counts.
-    expect(lines).toContain("● Edited a file +1 -1, ran a command, read a file, and more ✓");
+    expect(lines).toContain("● Ran 3 commands ✗ · 1 failed");
+    // With no rows to show them, the header keeps the edit's counts and lists every kind.
+    expect(lines).toContain("● Edited 1 file +1 -1, ran 1 command, read 1 file, searched ✓");
     expect(lines.filter((line) => line.startsWith("├ ") || line.startsWith("└ "))).toEqual([]);
   },
   TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "the collapsed header updates in place with the active tool and splits on text",
+  async () => {
+    const root = createStoryRoot();
+    roots.push(root);
+    writeFileSync(
+      join(root.home, ".fx", "settings.json"),
+      JSON.stringify({ auto_upgrade: false, collapse_tool_calls: true }),
+    );
+    writeFileSync(join(root.workspace, "main.zig"), "pub fn main() void {}\n");
+    writeFileSync(join(root.workspace, "other.zig"), "pub const x = 1;\n");
+    const gate = join(root.workspace, "gate");
+    const ready = join(root.workspace, "ready.txt");
+    expect(spawnSync("mkfifo", [gate]).status).toBe(0);
+    writeFileSync(join(root.workspace, "step2.sh"), `printf ok > ${shellQuote(ready)}\nexec cat ${shellQuote(gate)}\n`);
+
+    const tracePath = join(root.home, "trace.log");
+    let step = 0;
+    const deferPromise = () => {
+      let resolve = () => {};
+      const promise = new Promise<void>((r) => { resolve = r; });
+      return { promise, resolve };
+    };
+    const allowStep1 = deferPromise();
+    const allowStep2 = deferPromise();
+    const allowStep3 = deferPromise();
+    const gateway = startDynamicFakeGateway(async () => {
+      const current = step++;
+      if (current === 0) return fakeGatewayToolCall("c1", "shell", { action: "run", command: "echo alpha" });
+      if (current === 1) {
+        await allowStep1.promise;
+        return fakeGatewayToolCall("c2", "shell", { action: "run", command: "sh step2.sh" });
+      }
+      if (current === 2) {
+        await allowStep2.promise;
+        return fakeGatewayToolCall("c3", "read_file", { path: "main.zig" });
+      }
+      if (current === 3) {
+        await allowStep3.promise;
+        return storyReply({ text: "Split here.", calls: [{ name: "read_file", input: { path: "other.zig" } }] });
+      }
+      return fakeGatewayFinalText("COLLAPSE_LIVE_DONE");
+    });
+    gateways.push(gateway);
+
+    const session = await TmuxSession.create({
+      cwd: root.workspace,
+      env: { ...storyEnv(root, gateway), FX_PERMISSION_MODE: "yolo", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "tool,render" },
+      width: 100,
+      height: 30,
+    });
+    sessions.push(session);
+    try {
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("run live collapse");
+
+      const afterFirst = await session.waitForText("● Ran echo alpha", TIMEOUT);
+      expect(paneLines(afterFirst).filter((l) => /^[├└] /.test(l)), `trace: ${tracePath}`).toEqual([]);
+      const headerRow = paneLines(afterFirst).findIndex((l) => l === "● Ran echo alpha");
+      expect(headerRow, `trace: ${tracePath}`).toBeGreaterThanOrEqual(0);
+      await session.waitForText("Thinking (", TIMEOUT);
+      allowStep1.resolve();
+
+      const duringSecond = await session.waitForText("● Running sh step2.sh", TIMEOUT);
+      const duringLines = paneLines(duringSecond);
+      expect(duringLines[headerRow], `trace: ${tracePath}`).toBe("● Running sh step2.sh");
+      expect(duringLines[headerRow]!.includes("..."), `trace: ${tracePath}`).toBe(false);
+      expect(duringLines.filter((l) => /^[├└] /.test(l)), `trace: ${tracePath}`).toEqual([]);
+      await session.waitForText("Running (", TIMEOUT);
+      await session.waitForPane(() => existsSync(ready), TIMEOUT);
+      writeFileSync(gate, "go\n");
+
+      const afterSecond = await session.waitForText("● Ran 2 commands", TIMEOUT);
+      expect(paneLines(afterSecond)[headerRow], `trace: ${tracePath}`).toBe("● Ran 2 commands");
+      await session.waitForText("Thinking (", TIMEOUT);
+      allowStep2.resolve();
+
+      const afterThird = await session.waitForText("● Ran 2 commands, read 1 file", TIMEOUT);
+      expect(paneLines(afterThird)[headerRow], `trace: ${tracePath}`).toBe("● Ran 2 commands, read 1 file");
+      allowStep3.resolve();
+
+      const finalPane = await session.waitForReplyAndTurnEnd("COLLAPSE_LIVE_DONE", TIMEOUT);
+      const finalLines = paneLines(finalPane);
+      const firstHeader = finalLines.indexOf("● Ran 2 commands, read 1 file ✓");
+      const splitIdx = finalLines.findIndex((l) => l.includes("Split here."));
+      const secondHeader = finalLines.indexOf("● Read other.zig");
+      expect(firstHeader, `trace: ${tracePath}\n${finalLines.join("\n")}`).toBeGreaterThanOrEqual(0);
+      expect(splitIdx, `trace: ${tracePath}\n${finalLines.join("\n")}`).toBeGreaterThan(firstHeader);
+      expect(secondHeader, `trace: ${tracePath}\n${finalLines.join("\n")}`).toBeGreaterThan(splitIdx);
+      expect(finalLines.filter((l) => /^[├└] /.test(l)), `trace: ${tracePath}`).toEqual([]);
+    } finally {
+      allowStep1.resolve();
+      allowStep2.resolve();
+      allowStep3.resolve();
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "collapsed mode names the subagent when starting or messaging one subagent",
+  async () => {
+    const root = rowsRoot({ collapse_tool_calls: true });
+    const tracePath = join(root.home, "trace.log");
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes("You are the subagent")) return fakeGatewayFinalText("SCOUT_DONE");
+      const prompt = storyPrompt(body);
+      if (latestUserText(prompt).includes("PROMPT_START")) {
+        if (toolResultsAfter(prompt, "PROMPT_START") === 0) {
+          return storyReply({
+            calls: [{ name: "subagent", input: rowsMessage("scout", "Initial task", { report: "never" }) }],
+          });
+        }
+        return fakeGatewayFinalText("REPLY_START");
+      }
+      if (latestUserText(prompt).includes("PROMPT_MSG")) {
+        if (toolResultsAfter(prompt, "PROMPT_MSG") === 0) {
+          return storyReply({
+            calls: [{ name: "subagent", input: rowsMessage("scout", "Follow-up task", { report: "never" }) }],
+          });
+        }
+        return fakeGatewayFinalText("REPLY_MSG");
+      }
+      return fakeGatewayFinalText("UNEXPECTED");
+    });
+    gateways.push(gateway);
+    const env = { ...storyEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "tool,render" };
+    const session = await TmuxSession.create({ cwd: root.workspace, env, width: 100, height: 40 });
+    sessions.push(session);
+    await session.waitForComposer(TIMEOUT);
+
+    await session.sendText("PROMPT_START");
+    const startPane = await session.waitForReplyAndTurnEnd("REPLY_START", TIMEOUT);
+    const startRows = rowsBetweenPromptAndFinal(startPane, "PROMPT_START", "REPLY_START");
+    expect(startRows, `trace: ${tracePath}`).toContain("● Started scout");
+    expect(startRows.filter((l) => /^[├└] /.test(l)), `trace: ${tracePath}`).toEqual([]);
+
+    await session.sendText("PROMPT_MSG");
+    const msgPane = await session.waitForReplyAndTurnEnd("REPLY_MSG", TIMEOUT);
+    const msgRows = rowsBetweenPromptAndFinal(msgPane, "PROMPT_MSG", "REPLY_MSG");
+    expect(
+      msgRows.some((l) => l === "● Messaged scout" || l === "● Sent feedback to scout"),
+      `trace: ${tracePath}\nrows: ${msgRows.join("\n")}`,
+    ).toBe(true);
+    expect(msgRows.some((l) => l.includes("1 subagent")), `trace: ${tracePath}`).toBe(false);
+    expect(msgRows.filter((l) => /^[├└] /.test(l)), `trace: ${tracePath}`).toEqual([]);
+  },
+  TIMEOUT * 3,
 );
 
 test.skipIf(!tmuxAvailable())(
@@ -5226,7 +5376,7 @@ test.skipIf(!tmuxAvailable())(
         paneLines(text).filter((line) => /^[●├└▪] /.test(line));
       const liveRows = groupAndCancelLines(liveScrollback);
       const expectedRows = collapse
-        ? ["● Ran commands ✗ · 1 failed · 1 cancelled", "▪ Cancelled · What can fx do differently?"]
+        ? ["● Ran 2 commands ✗ · 1 failed · 1 cancelled", "▪ Cancelled · What can fx do differently?"]
         : [
             "● Ran commands ✗ · 1 failed · 1 cancelled",
             "├ Ran echo ok",
@@ -5336,7 +5486,7 @@ test.skipIf(!tmuxAvailable())(
         waitFor: "Running",
         cancelBySingleEsc: false,
         expectRows: [
-          "● Ran a command ✓ · 2 cancelled",
+          "● Ran 1 command ✓ · 2 cancelled",
           "▪ Cancelled · What can fx do differently?",
         ],
         expectCtrlO: ["echo ok", "sleep 8", "sleep 9"],

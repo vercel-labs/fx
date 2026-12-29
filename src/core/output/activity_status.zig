@@ -1,7 +1,7 @@
 const std = @import("std");
 const types = @import("../shared/types.zig");
 
-pub const StreamState = types.StreamState;
+const StreamState = types.StreamState;
 const compaction_activity = @import("compaction_activity.zig");
 const turn_clock = @import("turn_clock.zig");
 const ActivityProjection = @import("activity_runtime.zig").ActivityProjection;
@@ -155,9 +155,17 @@ fn streamStatusVerb(stream: StreamState) []const u8 {
 /// writes, or calls again, so a burst of calls never flips Running, Working,
 /// Running (`tests/tla/activity_row/ActivityRow.tla` NoWorkingInBurst).
 pub fn shownTurnPhase(shown: types.TurnPhase, next: types.TurnPhase) types.TurnPhase {
-    const shows_running = shown == .running or shown == .waiting_for_subagent;
-    if (next == .working and shows_running) return shown;
+    if (next == .working and shown == .running) return shown;
     return next;
+}
+
+/// Phase shown on the blinking activity row. When `collapse_tool_calls` is on
+/// and every tool in the burst has settled (`active_tools == 0`), a held
+/// `.running` phase renders as `.thinking` so it does not contradict the
+/// completed `● Ran …` header while waiting on the next model response.
+pub fn displayTurnPhase(phase: types.TurnPhase, collapse_tool_calls: bool, active_tools: usize) types.TurnPhase {
+    if (collapse_tool_calls and phase == .running and active_tools == 0) return .thinking;
+    return phase;
 }
 
 pub fn markedTurnPhaseLabel(phase: types.TurnPhase) []const u8 {
@@ -165,7 +173,7 @@ pub fn markedTurnPhaseLabel(phase: types.TurnPhase) []const u8 {
         .working => "• Working",
         .thinking => "• Thinking",
         .generating => "• Generating",
-        .running, .waiting_for_subagent => "• Running",
+        .running => "• Running",
     };
 }
 
@@ -232,6 +240,9 @@ pub fn nextBeatMs(clock: turn_clock.Marks, now_ms: i64) ?i64 {
     const edges_passed = @divFloor(now_ms - clock.started_ms, activity_blink_half_period_ms);
     return clock.started_ms + (edges_passed + 1) * activity_blink_half_period_ms;
 }
+
+/// Prefix of the idle activity row for running subagents and active monitors.
+pub const wait_status_prefix = "• Waiting on ";
 
 pub const activity_blink_half_period_ms: i64 = 500;
 /// One displayed second of an activity clock spans exactly one on/off blink
@@ -511,20 +522,6 @@ test "compaction terminal feedback is static scoped and publication honest" {
     try std.testing.expect(compactionProjection(&buf, state.snapshot, 11_500) == .none);
 }
 
-test "subagent wait label preserves turn time and token accounting" {
-    var buf: [128]u8 = undefined;
-    const stream: StreamState = .{
-        .active = true,
-        .phase = .waiting_for_subagent,
-        .turn_started_ms = 1_000,
-        .token_progress = .{ .input_tokens = 32, .output_tokens = 253 },
-    };
-    try std.testing.expectEqualStrings("• Running (30s) (↑32 ↓253)", buildTurnLabel(&buf, stream, 31_000).?);
-    var resumed = stream;
-    resumed.phase = .generating;
-    try std.testing.expectEqualStrings("• Generating (31s) (↑32 ↓253)", buildTurnLabel(&buf, resumed, 32_000).?);
-}
-
 test "a turn whose model has not reasoned, written, or called a tool says Working" {
     var buf: [32]u8 = undefined;
     const label = buildTurnLabel(&buf, .{ .active = true }, 0);
@@ -537,7 +534,6 @@ test "each turn phase has its word" {
         .{ .thinking, "• Thinking" },
         .{ .generating, "• Generating" },
         .{ .running, "• Running" },
-        .{ .waiting_for_subagent, "• Running" },
     };
     var buf: [32]u8 = undefined;
     for (cases) |case| {
@@ -838,7 +834,6 @@ test "buildTurnLabel shows held code and table progress during generation" {
 
 test "a step after tools keeps the row's Running until its model shows what it does" {
     try std.testing.expectEqual(types.TurnPhase.running, shownTurnPhase(.running, .working));
-    try std.testing.expectEqual(types.TurnPhase.waiting_for_subagent, shownTurnPhase(.waiting_for_subagent, .working));
     try std.testing.expectEqual(types.TurnPhase.thinking, shownTurnPhase(.running, .thinking));
     try std.testing.expectEqual(types.TurnPhase.generating, shownTurnPhase(.running, .generating));
     try std.testing.expectEqual(types.TurnPhase.running, shownTurnPhase(.working, .running));
