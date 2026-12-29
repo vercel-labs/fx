@@ -3620,6 +3620,25 @@ describe("fx mcp leading-dash and empty server names", () => {
       expect.stringMatching(/^web@[0-9a-f]{16}$/),
     ]);
 
+    const allCase = createIsolatedCase({
+      project: {
+        mcpServers: {
+          docs: { command: "./docs.py", env: { API_KEY: secret, MODE: "read" } },
+          web: { type: "http", url: "https://web.example/mcp", headers: { "X-T": secret }, header_env: { "X-H": "H_ENV" }, bearer_token_env: "B_ENV" },
+        },
+      },
+    });
+    const allRes = await runMcp(allCase, "approve", "--all");
+    expect(allRes.code).toBe(0);
+    expect(allRes.stdout).toBe(
+      "Approved docs, which runs: ./docs.py\n  env: API_KEY, MODE\nApproved web, which connects to: https://web.example/mcp\n  env: H_ENV, B_ENV · headers: X-T, X-H\n",
+    );
+    expect(allRes.stdout + allRes.stderr).not.toContain(secret);
+    expect(readEnabledServers(allCase.settingsPath, allCase.workspace)).toEqual([
+      expect.stringMatching(/^docs@[0-9a-f]{16}$/),
+      expect.stringMatching(/^web@[0-9a-f]{16}$/),
+    ]);
+
     // Refused inside agent shell env.
     const agentTry = await runFx(["mcp", "approve", "docs"], { cwd: c.workspace, env: { ...env, AI_AGENT: "fx" }, timeoutMs: 20_000 });
     expect(agentTry.code).toBe(1);
@@ -3676,55 +3695,63 @@ describe("fx mcp leading-dash and empty server names", () => {
   }, 60_000);
 
   test("seeded randomized approve/edit/reorder/add/reject sequence matches oracle", async () => {
-    const c = createIsolatedCase();
-    let seed = 0x20261228 >>> 0;
-    const next = () => {
-      seed = (seed + 0x6d2b79f5) >>> 0;
-      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
-      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-      return (t ^ (t >>> 14)) >>> 0;
-    };
+    const seeds = [
+      0x20261228, 0x20261229, 0x2026122a, 0x2026122b, 0x2026122c,
+      0x1a2b3c4d, 0x5e6f7081, 0x92a3b4c5, 0xd6e7f809, 0x31415926,
+      0x27182818, 0xcafebabe, 0xdeadbeef, 0xfeedface, 0x8badf00d,
+      0x01020304, 0x7f6e5d4c, 0xa5a55a5a, 0x13579bdf, 0x2468ace0,
+    ] as const;
     const names = ["alpha", "beta", "gamma"];
-    const oracle = new Map<string, { ver: number; state: "pending" | "approved" | "rejected"; approvedVer: number }>();
-    const cfg = new Map<string, number>();
-    const writeCfg = (reverseKeys: boolean) => {
-      const obj: Record<string, unknown> = {};
-      for (const [k, v] of cfg) {
-        obj[k] = reverseKeys ? { args: [`v${v}`], command: "/usr/bin/true" } : { command: "/usr/bin/true", args: [`v${v}`] };
-      }
-      writeFileSync(c.projectPath, JSON.stringify({ mcpServers: obj }));
-    };
-    for (let step = 0; step < 16; step += 1) {
-      const name = names[next() % names.length]!;
-      const op = next() % 5;
-      if (op === 0 || !cfg.has(name)) {
-        const v = (cfg.get(name) ?? 0) + 1;
-        cfg.set(name, v);
-        const cur = oracle.get(name);
-        oracle.set(name, cur ? { ...cur, ver: v } : { ver: v, state: "pending", approvedVer: -1 });
-        writeCfg(false);
-      } else if (op === 1) {
-        writeCfg((step & 1) === 1);
-      } else if (op === 2) {
-        expect((await runMcp(c, "approve", name)).code).toBe(0);
-        const cur = oracle.get(name)!;
-        oracle.set(name, { ...cur, state: "approved", approvedVer: cur.ver });
-      } else if (op === 3) {
-        expect((await runMcp(c, "reject", name)).code).toBe(0);
-        const cur = oracle.get(name)!;
-        oracle.set(name, { ...cur, state: "rejected", approvedVer: -1 });
-      } else {
-        const v = cfg.get(name)! + 1;
-        cfg.set(name, v);
-        oracle.set(name, { ...oracle.get(name)!, ver: v });
-        writeCfg(true);
-      }
-      const listed = JSON.parse((await runMcp(c, "list", "--json")).stdout).servers as { name: string; status: string }[];
-      const got = new Map(listed.map((s) => [s.name, s.status]));
-      for (const [k, st] of oracle) {
-        const want = st.state === "rejected" ? "rejected" : st.state === "approved" && st.approvedVer === st.ver ? "idle" : "waiting_for_approval";
-        expect(got.get(k), `step=${step} name=${k}`).toBe(want);
+    for (const initialSeed of seeds) {
+      const c = createIsolatedCase();
+      let seed = initialSeed >>> 0;
+      const next = () => {
+        seed = (seed + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return (t ^ (t >>> 14)) >>> 0;
+      };
+      const oracle = new Map<string, { ver: number; state: "pending" | "approved" | "rejected"; approvedVer: number }>();
+      const cfg = new Map<string, number>();
+      const writeCfg = (reverseKeys: boolean) => {
+        const obj: Record<string, unknown> = {};
+        for (const [k, v] of cfg) {
+          obj[k] = reverseKeys ? { args: [`v${v}`], command: "/usr/bin/true" } : { command: "/usr/bin/true", args: [`v${v}`] };
+        }
+        writeFileSync(c.projectPath, JSON.stringify({ mcpServers: obj }));
+      };
+      for (let step = 0; step < 12; step += 1) {
+        const name = names[next() % names.length]!;
+        const op = next() % 5;
+        if (op === 0 || !cfg.has(name)) {
+          const v = (cfg.get(name) ?? 0) + 1;
+          cfg.set(name, v);
+          const cur = oracle.get(name);
+          oracle.set(name, cur ? { ...cur, ver: v } : { ver: v, state: "pending", approvedVer: -1 });
+          writeCfg(false);
+        } else if (op === 1) {
+          writeCfg((step & 1) === 1);
+        } else if (op === 2) {
+          expect((await runMcp(c, "approve", name)).code).toBe(0);
+          const cur = oracle.get(name)!;
+          oracle.set(name, { ...cur, state: "approved", approvedVer: cur.ver });
+        } else if (op === 3) {
+          expect((await runMcp(c, "reject", name)).code).toBe(0);
+          const cur = oracle.get(name)!;
+          oracle.set(name, { ...cur, state: "rejected", approvedVer: -1 });
+        } else {
+          const v = cfg.get(name)! + 1;
+          cfg.set(name, v);
+          oracle.set(name, { ...oracle.get(name)!, ver: v });
+          writeCfg(true);
+        }
+        const listed = JSON.parse((await runMcp(c, "list", "--json")).stdout).servers as { name: string; status: string }[];
+        const got = new Map(listed.map((s) => [s.name, s.status]));
+        for (const [k, st] of oracle) {
+          const want = st.state === "rejected" ? "rejected" : st.state === "approved" && st.approvedVer === st.ver ? "idle" : "waiting_for_approval";
+          expect(got.get(k), `seed=0x${initialSeed.toString(16)} step=${step} name=${k}`).toBe(want);
+        }
       }
     }
-  }, 60_000);
+  }, 90_000);
 });
