@@ -278,6 +278,10 @@ describe("deferred shell execution", () => {
       expect(gw.requests[1]!.body).toContain("<user_steering>");
       expect(gw.requests[1]!.body).not.toMatch(/not executed/i);
       expect(p2, "expected shell_2 to start before steer").not.toBeNull();
+      await waitForCondition(
+        () => parseTrace(f.tracePath).some((e) => e.message.includes("steering-detached command stops done")),
+        5_000,
+      );
       const stops = parseTrace(f.tracePath).filter((e) => e.message.includes("steering-detached command stops done"));
       expect(stops.some((e) => e.fields.count === "2"), traceTail(f.tracePath)).toBe(true);
     } finally { releaseGates(f); gw.stop(); if (s) await s.kill(); cleanupFixture(f); }

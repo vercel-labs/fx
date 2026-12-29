@@ -81,6 +81,8 @@
     "verify-tui-decision-prompts": 228,
     "verify-tui-deferred-shell-run": 90,
     "verify-tui-deferred-shell-run-fuzz": 60,
+    "verify-tui-deferred-shell-interact-fuzz": 60,
+    "verify-read-file-zero-size-and-cap-fuzz": 30,
     "verify-tui-effort-menu": 215,
     "verify-tui-file-picker": 98,
     "verify-tui-full-detail": 60,
