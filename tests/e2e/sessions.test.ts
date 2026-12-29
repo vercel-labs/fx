@@ -2402,26 +2402,66 @@ test.skipIf(ignoresFileModes())("save-cause: real fx reports concrete save cause
   const locked = new Set<string>();
   const clients: AcpRpc[] = [];
   const trace = (fixture: Fixture, name: string) => ({ FX_TRACE_LOG: join(fixture.root, `${name}.trace.log`), FX_TRACE_SCOPES: "context_compaction,session" });
+  const listBlobs = (blobsDir: string) => readdirSync(blobsDir).sort().map((name) => [name, statSync(join(blobsDir, name)).size] as const);
+  const snapshot = (fixture: Fixture, id: string) => {
+    const dir = join(storeRoot(fixture.home), id);
+    const logPath = join(dir, "log.jsonl");
+    const blobsDir = join(dir, "blobs");
+    return { logPath, blobsDir, log: Buffer.from(readFileSync(logPath)), blobs: listBlobs(blobsDir) };
+  };
+  const expectUntouched = (snap: ReturnType<typeof snapshot>, label: string, exactLog: boolean) => {
+    const afterLog = Buffer.from(readFileSync(snap.logPath));
+    expect(afterLog.subarray(0, snap.log.length).equals(snap.log), `${label}: log.jsonl prefix modified`).toBe(true);
+    if (exactLog) {
+      expect(afterLog.length, `${label}: log.jsonl grew (${snap.log.length} -> ${afterLog.length} B)`).toBe(snap.log.length);
+    } else {
+      // Auto-compact runs inside a new prompt turn, so the accepted turn's own
+      // lines may append while zero compaction records or `.compacted` lines land.
+      const tail = afterLog.subarray(snap.log.length).toString("utf8");
+      const added = tail.length > 0 ? parseCompleteJsonlLines<any>(tail) : [];
+      for (const line of added) {
+        expect(line.kind, `${label}: unexpected compaction line`).not.toBe("compacted");
+        expect(line.key, `${label}: unexpected compaction_records set`).not.toBe("compaction_records");
+        expect(line.blobs ?? [], `${label}: unexpected blob ref`).toEqual([]);
+      }
+    }
+    expect(listBlobs(snap.blobsDir), `${label}: blobs/ changed`).toEqual(snap.blobs);
+  };
   try {
     // (a) fx ask plain stderr on blobs/ EACCES
     const fPlain = cloneFixtureHome(short.fixture, "plain");
     lockBlobsDir(fPlain, short.id, 0o555, locked);
+    const snapPlain = snapshot(fPlain, short.id);
     const plain = await runFx(["ask", "--auto", "--resume", short.id, "Compaction fault fourth."], {
       cwd: fPlain.workspace,
       env: { ...env(fPlain, short.gateway), ...compactEnv, ...trace(fPlain, "plain") },
       timeoutMs: TIMEOUT,
     });
     expect(plain.code).toBe(1);
-    expect(plain.stderr).toContain("fx: permission denied");
-    expect(plain.stderr).not.toContain("fx: store failed");
+    expect(plain.stderr).toBe("fx: session could not be saved: permission denied\n");
+    expectUntouched(snapPlain, "fx ask plain", false);
+    lockBlobsDir(fPlain, short.id, 0o755, locked);
+    const plainRecover = await runFx(["ask", "--auto", "--resume", short.id, "Compaction fault fourth."], {
+      cwd: fPlain.workspace,
+      env: { ...env(fPlain, short.gateway), ...compactEnv, ...trace(fPlain, "plain-recover") },
+      timeoutMs: TIMEOUT,
+    });
+    expect(plainRecover.code, plainRecover.stderr || plainRecover.stdout).toBe(0);
+    expect(readFileSync(snapPlain.logPath, "utf8")).toContain('"kind":"compacted"');
 
     // (b) fx ask --json on blobs/ EACCES
     const fJson = cloneFixtureHome(short.fixture, "json");
     lockBlobsDir(fJson, short.id, 0o555, locked);
+    const snapJson = snapshot(fJson, short.id);
     const json = await ask(fJson, short.gateway, ["--resume", short.id, "Compaction fault fourth."], { ...compactEnv, ...trace(fJson, "json") });
     expect(json.code).toBe(1);
     expect(JSON.parse(json.stdout).error).toBe("AccessDenied");
     expect(json.stdout).not.toContain("StoreFailed");
+    expectUntouched(snapJson, "fx ask --json", false);
+    lockBlobsDir(fJson, short.id, 0o755, locked);
+    const jsonRecover = await ask(fJson, short.gateway, ["--resume", short.id, "Compaction fault fourth."], { ...compactEnv, ...trace(fJson, "json-recover") });
+    expect(jsonRecover.code, jsonRecover.stderr || jsonRecover.stdout).toBe(0);
+    expect(readFileSync(snapJson.logPath, "utf8")).toContain('"kind":"compacted"');
 
     // (c) fx acp manual /compact on blobs/ EACCES
     const fManual = cloneFixtureHome(short.fixture, "acp-manual");
@@ -2429,9 +2469,16 @@ test.skipIf(ignoresFileModes())("save-cause: real fx reports concrete save cause
     const manualClient = await AcpRpc.start(fManual, short.gateway, { ...short.faultEnv, ...trace(fManual, "acp-manual") });
     clients.push(manualClient);
     await manualClient.ok("session/load", { sessionId: short.id, cwd: fManual.workspace, mcpServers: [] });
+    const snapManual = snapshot(fManual, short.id);
     const manual = await manualClient.request("session/prompt", { sessionId: short.id, ...acpPrompt("/compact") }, TIMEOUT);
-    expect(manual.error?.message).toBe(reopenText);
+    expect(manual.error?.message).toBe("Session could not be saved: permission denied");
+    expect(manual.error?.message).not.toContain("Compaction could not confirm");
     expect(manual.error?.message).not.toContain("Compaction failed. Try /compact again.");
+    expectUntouched(snapManual, "fx acp manual /compact", true);
+    lockBlobsDir(fManual, short.id, 0o755, locked);
+    const manualRecover = await manualClient.request("session/prompt", { sessionId: short.id, ...acpPrompt("/compact") }, TIMEOUT);
+    expect(manualRecover.error).toBeUndefined();
+    expect(readFileSync(snapManual.logPath, "utf8")).toContain('"kind":"compacted"');
 
     // (d) fx acp auto-compact v2 on blobs/ EACCES
     const fAuto = cloneFixtureHome(short.fixture, "acp-auto");
@@ -2439,9 +2486,15 @@ test.skipIf(ignoresFileModes())("save-cause: real fx reports concrete save cause
     const autoClient = await AcpRpc.start(fAuto, short.gateway, { ...compactEnv, ...trace(fAuto, "acp-auto") });
     clients.push(autoClient);
     await autoClient.ok("session/load", { sessionId: short.id, cwd: fAuto.workspace, mcpServers: [] });
+    const snapAuto = snapshot(fAuto, short.id);
     const auto = await autoClient.request("session/prompt", { sessionId: short.id, ...acpPrompt("Compaction fault fourth.") }, TIMEOUT);
-    expect(auto.error?.message).toContain("Session could not be saved: permission denied");
+    expect(auto.error?.message).toBe("Session could not be saved: permission denied");
     expect(auto.error?.message).not.toContain("StoreFailed");
+    expectUntouched(snapAuto, "fx acp auto-compact", false);
+    lockBlobsDir(fAuto, short.id, 0o755, locked);
+    const autoRecover = await autoClient.request("session/prompt", { sessionId: short.id, ...acpPrompt("Compaction fault fourth.") }, TIMEOUT);
+    expect(autoRecover.error).toBeUndefined();
+    expect(readFileSync(snapAuto.logPath, "utf8")).toContain('"kind":"compacted"');
 
     // (e) ulimit -f EFBIG during fx ask plain and --json
     const longArgs = ["--resume", long.id, "Compaction fault fourth."];

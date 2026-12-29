@@ -3228,7 +3228,11 @@ fn runAskTurn(
             if (ctx.output_mode.streamsEvents() and !ctx.processInterruptRequested()) {
                 try flushUnclosedStreamToolEnds(ctx, .failed, @errorName(err));
             }
-            if (!options.output_mode.capturesJson() and !ctx.turn_failure_told) return err;
+            if (!options.output_mode.capturesJson() and !ctx.turn_failure_told) {
+                const msg = if (ctx.v2 != null) types.sessionSaveErrorMessage("session could not be saved", err) else null;
+                try writeStderrLine(ctx, "fx: ", msg orelse return err);
+                ctx.turn_failure_told = true;
+            }
             var failed_result = try takePromptRunResult(ctx, alloc);
             failed_result.exit_code = 1;
             failed_result.error_code = askErrorCode(err);

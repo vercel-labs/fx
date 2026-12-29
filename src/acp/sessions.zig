@@ -1605,14 +1605,7 @@ fn activateSession(state: *server.ServerState, activation: SessionActivation) !v
 /// A v2 storage fault as one sentence after `what`, such as "Session could
 /// not be loaded: the disk is full"; null for any other error.
 pub fn v2StorageFaultMessage(comptime what: []const u8, err: anyerror) ?[]const u8 {
-    return switch (err) {
-        error.AccessDenied => what ++ ": permission denied",
-        error.ReadOnlyFileSystem => what ++ ": the disk is read-only",
-        error.NoSpaceLeft => what ++ ": the disk is full",
-        error.DiskQuota => what ++ ": disk quota reached",
-        error.FileTooBig => what ++ ": a file-size limit was reached",
-        else => null,
-    };
+    return types.sessionSaveErrorMessage(what, err);
 }
 
 test "a v2 storage fault reads as its cause, and other errors have no such message" {
@@ -1620,6 +1613,10 @@ test "a v2 storage fault reads as its cause, and other errors have no such messa
     try std.testing.expectEqualStrings("Session could not be saved: the disk is read-only", v2StorageFaultMessage("Session could not be saved", error.ReadOnlyFileSystem).?);
     try std.testing.expectEqualStrings("Session could not be saved: the disk is full", v2StorageFaultMessage("Session could not be saved", error.NoSpaceLeft).?);
     try std.testing.expectEqualStrings("Session could not be saved: a file-size limit was reached", v2StorageFaultMessage("Session could not be saved", error.FileTooBig).?);
+    try std.testing.expectEqualStrings("Session could not be saved: disk quota reached", v2StorageFaultMessage("Session could not be saved", error.DiskQuota).?);
+    try std.testing.expectEqualStrings("Session could not be saved: a file-size limit was reached", v2StorageFaultMessage("Session could not be saved", error.TooLarge).?);
+    try std.testing.expectEqualStrings("Session could not be saved: a disk read or write failed", v2StorageFaultMessage("Session could not be saved", error.InputOutput).?);
+    try std.testing.expectEqualStrings("Session could not be saved: session was closed", v2StorageFaultMessage("Session could not be saved", error.BlobStoreClosed).?);
     try std.testing.expect(v2StorageFaultMessage("Session could not be loaded", error.SessionBusy) == null);
 }
 

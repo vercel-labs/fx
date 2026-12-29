@@ -5483,7 +5483,7 @@ pub const Session = struct {
             // Some or all of the line may be in the log, and the session
             // refuses every later write (D29, D40): only a reopen reads what
             // the log holds, so every host says to reopen.
-            if (writeMayHaveLanded(err)) {
+            if (writeMayHaveLanded(err) and (err == error.SessionPersistenceUncertain or self.handle.failedCause() != null)) {
                 debug_trace.logf("session", "event=sessions_v2_compaction_uncertain session={s} err={t}", .{ self.id(), err });
                 return error.SessionPersistenceUncertain;
             }
@@ -17460,6 +17460,38 @@ test "a compaction whose write may have landed reports the save as uncertain, an
     defer restored.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), restored.history.len);
     try testing.expectEqualStrings("first", restored.history[0].assistant.user.text);
+}
+
+test "commitCompaction returns the concrete fault when map blob write fails on a healthy session" {
+    try @import("testing_permissions").skipIfWritePermissionsBypassed();
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    try commitPlainTurn(s, "first");
+    const records = result_store.compactorStore(try s.childCapability());
+    try records.write(testing.allocator, "compacted-M1.txt", "M1 first\n");
+    const io = io_mod.getIo();
+    const log_path = try std.Io.Dir.path.join(testing.allocator, &.{ ".fx", "sessions", "v2", s.id(), "log.jsonl" });
+    defer testing.allocator.free(log_path);
+    const blobs_path = try std.Io.Dir.path.join(testing.allocator, &.{ ".fx", "sessions", "v2", s.id(), "blobs" });
+    defer testing.allocator.free(blobs_path);
+    const before_log = try t.tmp.dir.readFileAlloc(io, log_path, testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(before_log);
+    var blobs_dir = try t.tmp.dir.openDir(io, blobs_path, .{});
+    defer blobs_dir.close(io);
+    try blobs_dir.setPermissions(io, .fromMode(0o555));
+    defer blobs_dir.setPermissions(io, .fromMode(0o755)) catch {};
+    var sum = "sum".*;
+    try testing.expectError(error.AccessDenied, s.commitCompaction(.{ .summary = &sum, .removed_turn_count = 1, .compaction_count = 1 }, false, .{ .turns = 1 }));
+    try testing.expect(s.handle.failedCause() == null);
+    const after_log = try t.tmp.dir.readFileAlloc(io, log_path, testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(after_log);
+    try testing.expectEqualStrings(before_log, after_log);
+    try blobs_dir.setPermissions(io, .fromMode(0o755));
+    try s.commitCompaction(.{ .summary = &sum, .removed_turn_count = 1, .compaction_count = 1 }, false, .{ .turns = 1 });
 }
 
 /// Commits a turn with no tool steps, as a session's turn before the one under test.

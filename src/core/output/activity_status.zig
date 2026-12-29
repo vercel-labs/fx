@@ -68,6 +68,7 @@ pub fn compactionFeedbackLabel(feedback: compaction_activity.Feedback) []const u
         return "Compaction saved context, but could not finish. Reopen the session before retrying.";
     if (feedback.outcome == .failed) {
         if (feedback.err) |err| {
+            if (types.sessionSaveErrorMessage("Session could not be saved", err)) |msg| return msg;
             switch (err) {
                 error.CompactionAuthenticationRejected, error.ContextCompactionUnavailable => return "Compaction was not started. Check authentication and try /compact again.",
                 error.ContextCapacityExceeded => return "Context is too large to compact. Choose a model with a larger context window.",
@@ -126,6 +127,27 @@ test "a compaction stopped by a PreCompact hook has no label, and a plain no-op 
 
 test "a /compact the person answered No to says it was cancelled, with no try-again" {
     try std.testing.expectEqualStrings("Compaction cancelled.", compactionFeedbackLabel(.{ .outcome = .no_op, .declined = true }));
+}
+
+test "compactionFeedbackLabel names concrete save errors unless publication is uncertain" {
+    const cases = [_]struct { err: anyerror, text: []const u8 }{
+        .{ .err = error.NoSpaceLeft, .text = "Session could not be saved: the disk is full" },
+        .{ .err = error.DiskQuota, .text = "Session could not be saved: disk quota reached" },
+        .{ .err = error.AccessDenied, .text = "Session could not be saved: permission denied" },
+        .{ .err = error.ReadOnlyFileSystem, .text = "Session could not be saved: the disk is read-only" },
+        .{ .err = error.FileTooBig, .text = "Session could not be saved: a file-size limit was reached" },
+        .{ .err = error.TooLarge, .text = "Session could not be saved: a file-size limit was reached" },
+        .{ .err = error.BlobTooLarge, .text = "Session could not be saved: a file-size limit was reached" },
+        .{ .err = error.InputOutput, .text = "Session could not be saved: a disk read or write failed" },
+        .{ .err = error.BlobStoreClosed, .text = "Session could not be saved: session was closed" },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqualStrings(case.text, compactionFeedbackLabel(compaction_activity.failure(case.err, .summary, false)));
+    }
+    try std.testing.expectEqualStrings(
+        "Compaction could not confirm saved context. Reopen the session before retrying.",
+        compactionFeedbackLabel(.{ .outcome = .failed, .stage = .publication, .publication = .uncertain, .err = error.NoSpaceLeft }),
+    );
 }
 
 const ActivityPart = struct {
