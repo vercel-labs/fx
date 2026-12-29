@@ -1314,7 +1314,7 @@ fn writeMaskedSecrets(
         if (values) |collected| try collected.putSpan(arena, text, span);
         try writer.writeAll(text[written..span.prefix_end]);
         try writer.writeAll(redaction_marker);
-        debug_trace.logf("core", "secret redacted kind={s} bytes={d}", .{ span.kind, span.value_len });
+        debug_trace.eventf("core", "secret_redacted_v1", .{}, "kind={s} bytes={d}", .{ span.kind, span.value_len });
         written = span.prefix_end + span.value_len;
     }
     if (!modified) return false;
@@ -3400,7 +3400,7 @@ fn maskSecretsCutShortWith(arena: std.mem.Allocator, text: []const u8, values: ?
         if (values) |collected| try collected.putSpan(arena, text, span);
         try writer.appendUnmasked(arena, written, span.prefix_end);
         try writer.appendRedaction(arena);
-        debug_trace.logf("core", "secret redacted kind={s} bytes={d}", .{ span.kind, span.value_len });
+        debug_trace.eventf("core", "secret_redacted_v1", .{}, "kind={s} bytes={d}", .{ span.kind, span.value_len });
         written = span.prefix_end + span.value_len;
     }
     if (!modified) return maskCutShortMarkers(arena, text);
