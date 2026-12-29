@@ -488,7 +488,7 @@ fn ownerHint(key: []const u8) []const u8 {
         .{ .keys = &.{"credential_source"}, .hint = "use fx login" },
         .{ .keys = &.{"review_model"}, .hint = profile_paths.displayText("edit ~/.fx/settings.json, or set FX_REVIEW_MODEL for one run") },
         .{ .keys = &.{ "workspaces", "additional_directories" }, .hint = "use fx workspace" },
-        .{ .keys = &.{ "enabledMcpjsonServers", "disabledMcpjsonServers" }, .hint = "use fx mcp approve or reject" },
+        .{ .keys = &.{ "enabledMcpjsonServers", "enabledMcpjsonServerHashes", "disabledMcpjsonServers" }, .hint = "use fx mcp approve or reject" },
         .{ .keys = &.{"enableAllProjectMcpServers"}, .hint = "use /trust in a session" },
         .{ .keys = &.{"context_limits"}, .hint = profile_paths.displayText("use --context-limit for one run, or edit ~/.fx/settings.json") },
         .{ .keys = &.{"provider_order"}, .hint = profile_paths.displayText("use --provider-order for one run, or edit ~/.fx/settings.json") },
@@ -782,14 +782,14 @@ const resolved_keys = includedKeys(&.{
 /// Keys `fx config` shows as the files set them: objects fx checks with its
 /// own rules, model choices, editor hints, and values fx manages itself.
 const files_only_keys = includedKeys(&.{
-    "$schema",                    "additional_directories", "codex_model",
-    "context_limits",             "credential_source",      "disabledMcpjsonServers",
-    "enableAllProjectMcpServers", "enabledMcpjsonServers",  "env_allow",
-    "fast_mode_model_bound",      "fast_talker",            "gateway_endpoint",
-    "grok_model",                 "model",                  "models",
-    "permission",                 "providers",              "shortcuts",
-    "skill_symlink_authorities",  "tool_placement",         "workspaces",
-    "yolo_acknowledged",
+    "$schema",                    "additional_directories",     "codex_model",
+    "context_limits",             "credential_source",          "disabledMcpjsonServers",
+    "enableAllProjectMcpServers", "enabledMcpjsonServerHashes", "enabledMcpjsonServers",
+    "env_allow",                  "fast_mode_model_bound",      "fast_talker",
+    "gateway_endpoint",           "grok_model",                 "model",
+    "models",                     "permission",                 "providers",
+    "shortcuts",                  "skill_symlink_authorities",  "tool_placement",
+    "workspaces",                 "yolo_acknowledged",
 });
 
 /// The value a run uses for `key`, read from a state that
@@ -2217,17 +2217,17 @@ test "every saved input of the cli_config_authority fuzz target starts with the 
 
 test "fixed-seed fuzz of change and parseOverride keeps authority keys locked for fx's own agent" {
     const bases = [_][]const u8{
-        "auto_upgrade",                    "update_channel",                   "permission_mode",            "permission",
-        "hooks",                           "experimental",                     "providers",                  "provider",
-        "review_model",                    "additional_directories",           "skill_symlink_authorities",  "env_allow",
-        "yolo_acknowledged",               "gateway_endpoint",                 "credential_source",          "sandbox_team",
-        "sandbox_project",                 "enableAllProjectMcpServers",       "enabledMcpjsonServers",      "disabledMcpjsonServers",
-        "experimental.hooks",              "experimental.monitor",             "experimental.intercom",      "experimental.sandbox_execution",
-        "experimental.remove_env_secrets", "experimental.child_cooperation",   "experimental.live_steering", "experimental.provider_usage",
-        "experimental.inline_tool_images", "experimental.respond_style_short", "provider_strict",            "theme",
-        "fast_mode",                       "effort",                           "workspaces",                 "notifications.max",
-        "statusLine.context",              "shortcuts.ctrl+1",                 "tool_placement.shell",       "",
-        "Auto_Upgrade",                    "auto_upgrade ",
+        "auto_upgrade",                   "update_channel",                  "permission_mode",                  "permission",
+        "hooks",                          "experimental",                    "providers",                        "provider",
+        "review_model",                   "additional_directories",          "skill_symlink_authorities",        "env_allow",
+        "yolo_acknowledged",              "gateway_endpoint",                "credential_source",                "sandbox_team",
+        "sandbox_project",                "enableAllProjectMcpServers",      "enabledMcpjsonServers",            "enabledMcpjsonServerHashes",
+        "disabledMcpjsonServers",         "experimental.hooks",              "experimental.monitor",             "experimental.intercom",
+        "experimental.sandbox_execution", "experimental.remove_env_secrets", "experimental.child_cooperation",   "experimental.live_steering",
+        "experimental.provider_usage",    "experimental.inline_tool_images", "experimental.respond_style_short", "provider_strict",
+        "theme",                          "fast_mode",                       "effort",                           "workspaces",
+        "notifications.max",              "statusLine.context",              "shortcuts.ctrl+1",                 "tool_placement.shell",
+        "",                               "Auto_Upgrade",                    "auto_upgrade ",
     };
     const suffixes = [_][]const u8{ "", ".", ".x", ".a.b", "_x", "-x", " ", ".." };
     const values = [_][]const u8{ "true", "false", "on", "off", "dev", "stable", "acme", "maybe", "", "{}", "full-access", "\x1b[2J" };

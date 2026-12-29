@@ -257,6 +257,8 @@ pub const Status = struct {
     /// for would fail. Read from the file system after the first frame (`Runtime.checkCommands`); a start says how
     /// it went in its own words instead. The status line names it (`status_words.attention`).
     command_missing: bool = false,
+    approval_changed: bool = false,
+    fingerprint: ?[64]u8 = null,
 };
 
 /// What a server's attempts since fx loaded its config did.
@@ -3197,7 +3199,7 @@ pub const Runtime = struct {
         const a = next_arena.allocator();
         const out = try a.alloc(Status, r.resolved.servers.len);
         for (r.resolved.servers, out, 0..) |s, *o, i| {
-            o.* = .{ .name = s.name, .source = s.source, .transport = s.transport, .target = s.url orelse s.command, .state = .idle, .missing = s.missing };
+            o.* = .{ .name = s.name, .source = s.source, .transport = s.transport, .target = s.url orelse s.command, .state = .idle, .missing = s.missing, .approval_changed = s.approval_changed, .fingerprint = s.fingerprint };
             if (s.held) |h| {
                 o.state = switch (h) {
                     .disabled => .disabled,

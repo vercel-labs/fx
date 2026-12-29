@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { ignoresFileModes } from "./file-modes";
 import { processAlive as isRunning } from "./process-alive";
 import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { type AddressInfo, createServer } from "node:net";
@@ -940,7 +941,7 @@ describe("fx mcp", () => {
     expect(all.stdout).toBe("Approved docs, which runs: node 'docs server.js'\n");
     // `--all` approves the servers it shows, not a server added later.
     const settings = JSON.parse(readFileSync(join(root.home, ".fx", "settings.json"), "utf8"));
-    expect(settings.workspaces[root.workspace]).toEqual({ enabledMcpjsonServers: ["docs"], disabledMcpjsonServers: ["web"] });
+    expect(settings.workspaces[root.workspace]).toEqual({ enabledMcpjsonServers: ["docs"], disabledMcpjsonServers: ["web"], enabledMcpjsonServerHashes: { docs: expect.stringMatching(/^[0-9a-f]{64}$/) } });
 
     const list = JSON.parse((await mcp(root, "list", "--json")).stdout).servers;
     expect(list.map((s: { name: string; status: string }) => [s.name, s.status])).toEqual([
@@ -965,7 +966,8 @@ describe("fx mcp", () => {
     expect(all.code).toBe(0);
     expect(all.stdout).toBe("Approved a, which runs: node a.js\nApproved b, which connects to: https://b.example/mcp\n");
     const settings = JSON.parse(readFileSync(join(root.home, ".fx", "settings.json"), "utf8"));
-    expect(settings.workspaces[root.workspace]).toEqual({ enabledMcpjsonServers: ["a", "b"] });
+    const hex64 = expect.stringMatching(/^[0-9a-f]{64}$/);
+    expect(settings.workspaces[root.workspace]).toEqual({ enabledMcpjsonServers: ["a", "b"], enabledMcpjsonServerHashes: { a: hex64, b: hex64 } });
     writeFileSync(root.projectPath, JSON.stringify({ mcpServers: { a: { command: "node", args: ["a.js"] }, b: { type: "http", url: "https://b.example/mcp" }, c: { command: "node", args: ["c.js"] } } }));
     const list = JSON.parse((await mcp(root, "list", "--json")).stdout).servers;
     expect(list.map((s: { name: string; status: string }) => [s.name, s.status])).toEqual([
@@ -3590,4 +3592,94 @@ describe("fx mcp leading-dash and empty server names", () => {
       expect({ name, code: res.code, stderr: res.stderr }).toEqual({ name, code: 0, stderr: "" });
     }
   }, 30_000);
+
+  test("project server hashes pin config, backfill legacy approvals, and fail closed", async () => {
+    const H = /^[0-9a-f]{64}$/, C = "settings operation=project_mcp_patch path_category=user_settings scope=local mutation_mode=commit_first outcome=committed";
+    const mk = (proj: unknown, ws?: unknown) => {
+      const r = createRoot(undefined, proj), sf = join(r.home, ".fx", "settings.json"), tr = join(r.home, "trace.log");
+      if (ws !== undefined) writeFileSync(sf, JSON.stringify({ workspaces: { [r.workspace]: ws } }));
+      const run = (...a: string[]) => { writeFileSync(tr, ""); return runFx(a, { cwd: r.workspace, env: { ...r.env, AI_AGENT: undefined, FX_SOUND: "0", FX_TRACE_LOG: tr, FX_TRACE_SCOPES: "mcp,config" }, timeoutMs: 20_000 }); };
+      const list = async () => { const res = await run("mcp", "list", "--json"); const rows = res.stdout.trim() ? (JSON.parse(res.stdout).servers as { name: string; status: string }[]) : []; return { res, s: Object.fromEntries(rows.map((x) => [x.name, x.status])), t: readFileSync(tr, "utf8") }; };
+      return { r, sf, run, list, w: () => JSON.parse(readFileSync(sf, "utf8")).workspaces?.[r.workspace] ?? {} };
+    };
+    const base = { docs: { command: "true", args: ["a"], env: { K: "1" } }, web: { type: "http", url: "https://w.example/mcp", headers: { "X-A": "1" }, oauth: { client_metadata_url: "https://w.example/m1.json" } } };
+    const a = mk({ mcpServers: base });
+    expect((await a.run("mcp", "approve", "--all")).code).toBe(0);
+    const h1 = a.w().enabledMcpjsonServerHashes?.docs;
+    expect(h1).toMatch(H); expect(a.w().enabledMcpjsonServerHashes?.web).toMatch(H);
+    for (const [en, want] of [[false, "disabled"], [true, "idle"]] as const) {
+      writeFileSync(a.r.projectPath, JSON.stringify({ mcpServers: { web: base.web, docs: { environment: { K: "1" }, startup_timeout_ms: 9000, args: ["a"], command: "true", enabled: en } } }, null, 2));
+      expect((await a.list()).s).toEqual({ docs: want, web: "idle" });
+    }
+    for (const [n, cfg] of [["docs", { ...base.docs, command: "/bin/true" }], ["docs", { ...base.docs, args: ["${UNSET_MCP_TEST_VAR}"] }], ["docs", { ...base.docs, env: { K: "2" } }], ["web", { ...base.web, url: "https://w.example/v2" }], ["web", { ...base.web, headers: { "X-A": "2" } }], ["web", { ...base.web, oauth: { client_metadata_url: "https://w.example/m2.json" } }]] as const) {
+      writeFileSync(a.r.projectPath, JSON.stringify({ mcpServers: { ...base, [n]: cfg } }));
+      const cur = await a.list();
+      expect(cur.s[n], n).toBe("waiting_for_approval");
+      expect(cur.res.stderr).toContain(`The MCP server "${n}" has changed since you approved it.`);
+      expect(cur.res.stderr).not.toContain("UNSET_MCP_TEST_VAR");
+      expect(cur.t).toContain(`workspace MCP config skipped cause=server_changed server=${n} field=none variable=none`);
+    }
+    writeFileSync(a.r.projectPath, JSON.stringify({ mcpServers: base })); expect((await a.list()).s.web).toBe("idle");
+    writeFileSync(a.r.projectPath, JSON.stringify({ mcpServers: { ...base, docs: { ...base.docs, args: ["b"] } } }));
+    expect((await a.run("mcp", "approve", "docs")).code).toBe(0);
+    expect(a.w().enabledMcpjsonServerHashes?.docs).not.toBe(h1); expect((await a.list()).s.docs).toBe("idle");
+    expect((JSON.parse((await a.run("doctor", "config", "--json")).stdout).checks as { detail: string }[]).some((c) => c.detail.includes("unknown setting"))).toBe(false);
+    expect((await a.run("mcp", "reject", "docs")).code).toBe(0); expect(a.w().enabledMcpjsonServerHashes?.docs).toBeUndefined();
+    for (const ws of [{ enabledMcpjsonServers: ["docs"] }, { enableAllProjectMcpServers: true }]) {
+      const b = mk({ mcpServers: { docs: { command: "true" } } }, ws), f = await b.list();
+      expect(f.s.docs).toBe("idle"); expect(f.t).toContain(C); expect(f.t).toContain("error=none"); expect(b.w().enabledMcpjsonServerHashes?.docs).toMatch(H);
+      expect((await b.list()).t).not.toContain(C);
+      writeFileSync(b.r.projectPath, JSON.stringify({ mcpServers: { docs: { command: "true" }, extra: { command: "true" } } }));
+      const add = await b.list(); expect(add.s.extra).toBe("waiting_for_approval"); expect(add.res.stderr).not.toContain("has changed");
+    }
+    const mp = await mk({ mcpServers: { docs: { command: "true" } } }, { enabledMcpjsonServers: ["docs"], enabledMcpjsonServerHashes: {} }).list();
+    expect(mp.s.docs).toBe("waiting_for_approval"); expect(mp.res.stderr).toContain('The MCP server "docs" has changed since you approved it.');
+    const c = mk({ mcpServers: { docs: { command: "true" } } }, { enableAllProjectMcpServers: true }); await c.list();
+    expect((await c.run("mcp", "reject", "docs")).code).toBe(0); expect(c.w().enabledMcpjsonServerHashes).toEqual({});
+    writeFileSync(c.r.projectPath, JSON.stringify({ mcpServers: { docs: { command: "true" }, extra: { command: "true" } } }));
+    expect((await c.list()).s.extra).toBe("waiting_for_approval");
+    for (const bad of ["nope", { "": "0".repeat(64) }, { docs: 1 }, { docs: "abc" }, { docs: "A".repeat(64) }]) {
+      const d = mk({ mcpServers: { docs: { command: "true" } } }, { enabledMcpjsonServers: ["docs"], enabledMcpjsonServerHashes: bad }), raw = readFileSync(d.sf, "utf8"), res = await d.list();
+      expect(res.s.docs, JSON.stringify(bad)).toBeUndefined(); expect(readFileSync(d.sf, "utf8")).toBe(raw); expect(res.t).toContain("workspace MCP choices unavailable err=InvalidSettingsFormat");
+    }
+    if (!ignoresFileModes()) {
+      const e = mk({ mcpServers: { docs: { command: "true" } } }, { enabledMcpjsonServers: ["docs"] }), fxDir = join(e.r.home, ".fx"), before = readFileSync(e.sf, "utf8");
+      chmodSync(e.sf, 0o444); chmodSync(fxDir, 0o555);
+      try { const res = await e.list(); expect(res.s.docs).toBe("waiting_for_approval"); expect(res.t).toContain("workspace MCP hash backfill failed err="); expect(readFileSync(e.sf, "utf8")).toBe(before); }
+      finally { chmodSync(fxDir, 0o700); chmodSync(e.sf, 0o600); }
+    }
+  }, 45_000);
+
+  test("seeded randomized project MCP approval and edit sequence matches oracle", async () => {
+    let seed = 0x20261228 >>> 0;
+    const next = () => { seed = (seed + 0x6d2b79f5) >>> 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return (t ^ (t >>> 14)) >>> 0; };
+    const r = createRoot(undefined, { mcpServers: {} }), sf = join(r.home, ".fx", "settings.json"), tr = join(r.home, "trace.log");
+    mkdirSync(join(r.workspace, ".fx"), { recursive: true }); writeFileSync(join(r.workspace, ".fx", "hooks.json"), '{"hooks":{}}');
+    const run = (...a: string[]) => { writeFileSync(tr, ""); return runFx(a, { cwd: r.workspace, env: { ...r.env, AI_AGENT: undefined, FX_SOUND: "0", FX_TRACE_LOG: tr, FX_TRACE_SCOPES: "mcp,config" }, timeoutMs: 20_000 }); };
+    const hasHook = (await run("hook", "list")).code === 0, sv: Record<string, { v: number; p: number }> = { a: { v: 1, p: 0 }, b: { v: 1, p: 0 } };
+    const en = new Set<string>(), rej = new Set<string>(), hs = new Map<string, number>(); let all = false;
+    const sync = () => writeFileSync(r.projectPath, JSON.stringify({ mcpServers: Object.fromEntries(Object.entries(sv).map(([k, s]) => [k, s.p % 2 === 0 ? { command: "true", args: [`v${s.v}`], env: { X: "1" }, startup_timeout_ms: 1000 + s.p } : { startup_timeout_ms: 1000 + s.p, environment: { X: "1" }, args: [`v${s.v}`], command: "true" }])) }, null, next() % 3));
+    sync();
+    for (let i = 0; i < 16; i++) {
+      const ks = Object.keys(sv), k = ks[next() % ks.length]!, op = next() % (hasHook ? 7 : 5);
+      if (op === 0) { expect((await run("mcp", "approve", k)).code).toBe(0); en.add(k); rej.delete(k); hs.set(k, sv[k]!.v); }
+      else if (op === 1) { sv[k]!.v += 1; sync(); }
+      else if (op === 2) { sv[k]!.p += 1; sync(); }
+      else if (op === 3) { const add = ["c", "d"].find((n) => !sv[n]); if (add) sv[add] = { v: 1, p: 0 }; else sv[k]!.v += 1; sync(); }
+      else if (op === 4) { expect((await run("mcp", "reject", k)).code).toBe(0); rej.add(k); en.delete(k); hs.delete(k); }
+      else if (op === 5) { expect((await run("hook", "trust")).code).toBe(0); all = true; for (const n of ks) if (!rej.has(n)) hs.set(n, sv[n]!.v); }
+      else { expect((await run("hook", "untrust")).code).toBe(0); all = false; for (const n of [...hs.keys()]) if (!en.has(n)) hs.delete(n); }
+      const res = await run("mcp", "list", "--json"); expect(res.code, `s${i}`).toBe(0);
+      const got = Object.fromEntries((JSON.parse(res.stdout).servers as { name: string; status: string }[]).map((x) => [x.name, x.status])), log = readFileSync(tr, "utf8");
+      for (const n of Object.keys(sv)) {
+        const pin = hs.get(n) === sv[n]!.v, chg = !rej.has(n) && !pin && (en.has(n) || (all && hs.has(n)));
+        expect(got[n], `s${i}:${n}`).toBe(rej.has(n) ? "rejected" : (en.has(n) || all) && pin ? "idle" : "waiting_for_approval");
+        expect(res.stderr.includes(`The MCP server "${n}" has changed since you approved it.`), `e${i}:${n}`).toBe(chg);
+        expect(log.includes(`workspace MCP config skipped cause=server_changed server=${n} field=none variable=none`), `t${i}:${n}`).toBe(chg);
+      }
+      const saved = (JSON.parse(readFileSync(sf, "utf8")).workspaces?.[r.workspace]?.enabledMcpjsonServerHashes ?? {}) as Record<string, string>;
+      expect(Object.keys(saved).sort(), `k${i}`).toEqual([...hs.keys()].sort());
+      for (const h of Object.values(saved)) expect(h).toMatch(/^[0-9a-f]{64}$/);
+    }
+  }, 60_000);
 });

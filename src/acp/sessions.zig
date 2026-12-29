@@ -1173,26 +1173,14 @@ fn loadProjectMcpConfigs(
     alloc: Allocator,
     workspace_root: []const u8,
 ) !project_config.WorkspaceParseResult {
-    var choices = if (state.cfg.home_override) |home|
-        config_runtime.loadProjectMcpChoicesFromHome(alloc, home, workspace_root) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            debug_trace.logf("mcp", "ACP workspace MCP choices unavailable err={s}", .{@errorName(err)});
-            return .{};
-        }
-    else
-        config_runtime.loadProjectMcpChoices(alloc, workspace_root) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            debug_trace.logf("mcp", "ACP workspace MCP choices unavailable err={s}", .{@errorName(err)});
-            return .{};
-        };
+    const home = state.cfg.home_override orelse io_mod.homeDir();
+    var choices = (if (home) |h| config_runtime.loadProjectMcpChoicesFromHome(alloc, h, workspace_root) else config_runtime.ProjectMcpChoiceLoad{}) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        debug_trace.logf("mcp", "ACP workspace MCP choices unavailable err={s}", .{@errorName(err)});
+        return .{};
+    };
     defer choices.deinit(alloc);
-
-    var workspace = try workspace_config.load(
-        alloc,
-        workspace_root,
-        .workspace,
-        choices.choices,
-    );
+    var workspace = try builtin_mcp.loadWorkspace(alloc, home, workspace_root, &choices, null, true);
     errdefer workspace.deinit(alloc);
     builtin_mcp.traceWorkspaceDiagnostics("ACP ", workspace.diagnostics.items);
     // Project servers run in the session's workspace, which a client `cwd`

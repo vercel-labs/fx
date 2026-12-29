@@ -26,6 +26,7 @@ const authority_keys = [_][]const u8{
     "permission",
     "enableAllProjectMcpServers",
     "enabledMcpjsonServers",
+    "enabledMcpjsonServerHashes",
     "disabledMcpjsonServers",
     "hooks",
     "experimental",

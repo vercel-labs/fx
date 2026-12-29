@@ -1037,7 +1037,7 @@ describe("fx config and fx ask --config enforce authority keys for fx's own agen
 
   test("fixed-seed fuzz of the real fx binary never lets fx's own agent alter an authority key", async () => {
     const authority = new Set([
-      "permission_mode", "permission", "enableAllProjectMcpServers", "enabledMcpjsonServers",
+      "permission_mode", "permission", "enableAllProjectMcpServers", "enabledMcpjsonServers", "enabledMcpjsonServerHashes",
       "disabledMcpjsonServers", "hooks", "experimental", "providers", "provider", "review_model",
       "additional_directories", "skill_symlink_authorities", "env_allow", "yolo_acknowledged",
       "gateway_endpoint", "credential_source", "sandbox_team", "sandbox_project",

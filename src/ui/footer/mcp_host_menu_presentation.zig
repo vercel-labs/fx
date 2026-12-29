@@ -775,6 +775,7 @@ const ConfirmLine = struct { text: []const u8, style: enum { question, detail, t
 /// ends in a row that says how many it hides (`confirmRowFrom`). The drawn
 /// question and target are in the allocator `init` got.
 const Confirm = struct {
+    changed: []const u8 = "",
     question: []const u8 = "",
     detail: []const u8 = "",
     target: []const u8 = "",
@@ -797,6 +798,7 @@ const Confirm = struct {
             .login, .logout => std.mem.print(&asked_buf, "{s} {s}?", .{ c.label(), name }),
         } catch "Are you sure?";
         out.question = try drawnText(alloc, asked);
+        if (c == .approve and r.status.approval_changed) out.changed = try verbs.formatChangedServer(alloc, name);
         switch (c) {
             .remove => if (r.status.signed_in) {
                 out.detail = "Its saved login is deleted too.";
@@ -811,6 +813,7 @@ const Confirm = struct {
             c.blank = false;
             return .{ .text = "", .style = .detail };
         }
+        if (c.changed.len > 0) return .{ .text = nextWrapped(&c.changed, c.question_cols), .style = .question };
         if (c.question.len > 0) return .{ .text = nextWrapped(&c.question, c.question_cols), .style = .question };
         if (c.detail.len > 0) {
             defer c.detail = "";
@@ -1665,6 +1668,28 @@ test "a confirmation names its target, and an approval shows everything it trust
         \\
     , text);
     try testing.expectEqualStrings("enter confirm     esc cancel", hintVariants(p)[0]);
+}
+
+test "approve confirm renders changed warning only when approval_changed is true" {
+    for ([_]bool{ true, false }) |changed| {
+        var docs = testStatus("docs", .waiting_for_approval);
+        docs.source = .workspace;
+        docs.transport = .stdio;
+        docs.approval_changed = changed;
+        const rows = [_]menu.Row{.{ .status = docs, .target = "node docs.js" }};
+        var p: Projection = .{ .rows = &rows };
+        menu.open(&p.state);
+        _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+        _ = menu.press(&p.state, .{ .rows = &rows, .open = rows[0], .layout = p.layout(rows[0]) }, .enter);
+        const text = try render(p, 48);
+        defer testing.allocator.free(text);
+        if (changed) {
+            try testing.expectEqualStrings("docs · waiting for approval\n\n  The MCP server \"docs\" has changed since you\n  approved it.\n  Approve docs for this project? It runs:\n    node docs.js\n", text);
+            try testing.expectEqual(@as(usize, 3), try expectLinesAtRowIndent(text[0..std.mem.find(u8, text, "    node").?]));
+        } else {
+            try testing.expect(std.mem.find(u8, text, "has changed") == null);
+        }
+    }
 }
 
 test "an approval target that wraps right on a space keeps the whole word on its line" {

@@ -52,54 +52,54 @@ pub fn load(
 }
 
 /// `load`, which also sets `stamp` to the stamp of the bytes it read (`config_stamp.file`), also when it fails.
-pub fn loadStamped(
-    alloc: std.mem.Allocator,
-    workspace_root: []const u8,
-    scope: mcp_contract.ConfigScope,
-    choices: project_config.ProjectMcpChoices,
-    stamp: *?u64,
-) !project_config.WorkspaceParseResult {
+pub fn loadStamped(alloc: std.mem.Allocator, workspace_root: []const u8, scope: mcp_contract.ConfigScope, choices: project_config.ProjectMcpChoices, stamp: *?u64) !project_config.WorkspaceParseResult {
+    var result = try parseStamped(alloc, workspace_root, scope, choices, stamp, null);
+    errdefer result.deinit(alloc);
+    try expandApproved(alloc, &result);
+    return result;
+}
+pub noinline fn parseStamped(alloc: std.mem.Allocator, workspace_root: []const u8, scope: mcp_contract.ConfigScope, choices: project_config.ProjectMcpChoices, stamp: ?*?u64, out_bytes: ?*?[]u8) !project_config.WorkspaceParseResult {
     const read = readFile(alloc, workspace_root);
-    stamp.* = config_stamp.file(read);
+    if (stamp) |s| s.* = config_stamp.file(read);
     const bytes = (read catch |err| switch (err) {
         error.ConfigNotRegularFile => return invalidResult(alloc, .not_regular_file),
         error.ConfigTooLarge => return invalidResult(alloc, .too_large),
         error.UnreadableConfig => return invalidResult(alloc, .unreadable),
         else => |e| return e,
     }) orelse return .{};
-    defer alloc.free(bytes);
-    return loadBytes(alloc, bytes, scope, choices);
+    errdefer alloc.free(bytes);
+    const result = try project_config.parseWorkspaceJson(alloc, bytes, scope, choices);
+    if (out_bytes) |slot| slot.* = bytes else alloc.free(bytes);
+    return result;
 }
-
 /// Parses and expands already-read `.mcp.json` bytes with `choices`.
-pub fn loadBytes(
-    alloc: std.mem.Allocator,
-    bytes: []const u8,
-    scope: mcp_contract.ConfigScope,
-    choices: project_config.ProjectMcpChoices,
-) !project_config.WorkspaceParseResult {
-    var result = try project_config.parseWorkspaceJson(
-        alloc,
-        bytes,
-        scope,
-        choices,
-    );
+pub fn loadBytes(alloc: std.mem.Allocator, bytes: []const u8, scope: mcp_contract.ConfigScope, choices: project_config.ProjectMcpChoices) !project_config.WorkspaceParseResult {
+    var result = try project_config.parseWorkspaceJson(alloc, bytes, scope, choices);
     errdefer result.deinit(alloc);
-    const has_approved = for (result.configs.items) |config| {
+    try expandApproved(alloc, &result);
+    return result;
+}
+pub noinline fn expandApproved(alloc: std.mem.Allocator, result: *project_config.WorkspaceParseResult) !void {
+    const has_approved = for (result.configs.items) |*config| {
         if (config.workspace_admission == .approved) break true;
     } else false;
-    if (!has_approved) return result;
+    if (!has_approved) return;
     var environment = io_mod.cloneEnvironMap(alloc) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => std.process.Environ.Map.init(alloc),
     };
     defer environment.deinit();
-    try project_config.expandApprovedWorkspaceConfigs(
-        alloc,
-        &result,
-        &environment,
-    );
-    return result;
+    try project_config.expandApprovedWorkspaceConfigs(alloc, result, &environment);
+}
+const HashSnapshot = union(enum) { absent, invalid, valid: []project_config.ServerHash };
+pub noinline fn snapshotHashes(alloc: std.mem.Allocator, workspace_root: []const u8) !HashSnapshot {
+    var bytes: ?[]u8 = null;
+    defer if (bytes) |b| alloc.free(b);
+    var parsed = parseStamped(alloc, workspace_root, .workspace, .{}, null, &bytes) catch |err| return if (err == error.OutOfMemory or err == error.Canceled) err else .invalid;
+    defer parsed.deinit(alloc);
+    for (parsed.diagnostics.items) |*d| if (d.server_name == null) return .invalid;
+    if (bytes == null) return .absent;
+    return .{ .valid = try project_config.collectHashes(alloc, parsed.configs.items, false) };
 }
 
 /// Builds the file-problem diagnostic result for a `.mcp.json` read failure.

@@ -295,9 +295,9 @@ describe("fx hook", () => {
     const settings = () => JSON.parse(readFileSync(settingsFile, "utf8"));
     writeFileSync(join(root.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "true" } } }));
 
-    // No per-server choice first: after trust the folder's entry is the flag alone.
+    // No per-server choice first: after trust the folder's entry holds the flag and pinned hashes.
     expect((await hook(root, ["hook", "trust"])).code).toBe(0);
-    expect(settings().workspaces?.[root.workspace]).toEqual({ enableAllProjectMcpServers: true });
+    expect(settings().workspaces?.[root.workspace]).toEqual({ enableAllProjectMcpServers: true, enabledMcpjsonServerHashes: { docs: expect.stringMatching(/^[0-9a-f]{64}$/) } });
 
     const untrusted = await hook(root, ["hook", "untrust"]);
     expect(untrusted.stderr).toBe("");
@@ -313,7 +313,7 @@ describe("fx hook", () => {
     expect(mcp.code).toBe(0);
     expect(mcp.stdout).toMatch(/docs.*waiting for approval/);
     expect((await hook(root, ["hook", "trust"])).code).toBe(0);
-    expect(settings().workspaces?.[root.workspace]).toEqual({ enableAllProjectMcpServers: true });
+    expect(settings().workspaces?.[root.workspace]).toEqual({ enableAllProjectMcpServers: true, enabledMcpjsonServerHashes: { docs: expect.stringMatching(/^[0-9a-f]{64}$/) } });
   });
 
   test("untrust also takes back the .mcp.json servers that trust turned on, and keeps each server's own choice", async () => {
@@ -345,6 +345,31 @@ describe("fx hook", () => {
     expect(json.code).toBe(0);
     expect(JSON.parse(json.stdout)).toMatchObject({ kind: "hook_untrust", folder: root.workspace, removed: true, mcp: true });
     expect(folderSettings().enableAllProjectMcpServers ?? false).toBe(false);
+  });
+
+  test("hook trust pins MCP hashes, untrust keeps solo pins, and symlink .mcp.json is refused", async () => {
+    const root = createRoot(), sf = join(root.env.FX_HOME!, "settings.json"), ws = () => JSON.parse(readFileSync(sf, "utf8")).workspaces?.[root.workspace] ?? {};
+    let sym: Root | null = null;
+    try {
+      writeFileSync(join(root.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "true" }, solo: { command: "true" } } }));
+      expect((await hook(root, ["mcp", "approve", "solo"])).code).toBe(0);
+      const soloHash = ws().enabledMcpjsonServerHashes?.solo; expect(soloHash).toMatch(/^[0-9a-f]{64}$/);
+      expect((await hook(root, ["hook", "trust"])).code).toBe(0); expect(ws().enabledMcpjsonServerHashes?.docs).toMatch(/^[0-9a-f]{64}$/);
+      writeFileSync(join(root.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "true", args: ["x"] }, solo: { command: "true" } } }));
+      const edited = await hook(root, ["mcp", "list"]);
+      expect(edited.stdout).toMatch(/docs.*waiting for approval/); expect(edited.stderr).toContain('The MCP server "docs" has changed since you approved it.');
+      expect((await hook(root, ["hook", "untrust"])).code).toBe(0); expect(ws().enabledMcpjsonServerHashes).toEqual({ solo: soloHash });
+      sym = createRoot();
+      const target = join(dirname(sym.workspace), "target.mcp.json");
+      writeFileSync(target, JSON.stringify({ mcpServers: { docs: { command: "true" } } })); symlinkSync(target, join(sym.workspace, ".mcp.json"));
+      const res = await hook(sym, ["hook", "trust"]), symWs = JSON.parse(readFileSync(join(sym.env.FX_HOME!, "settings.json"), "utf8")).workspaces?.[sym.workspace];
+      expect(res.code).toBe(1); expect(res.stderr).toContain("could not read .mcp.json");
+      expect(symWs?.enableAllProjectMcpServers).toBeUndefined(); expect(symWs?.enabledMcpjsonServerHashes).toBeUndefined(); expect(res.stdout).not.toContain("Trusted the servers");
+    } finally {
+      cleanupIsolatedTestHome(dirname(root.workspace));
+      if (sym) cleanupIsolatedTestHome(dirname(sym.workspace));
+      cleanup = null;
+    }
   });
 
   test("a hook file of the person's own stops when it changes, and its approval holds in every folder", async () => {

@@ -85,6 +85,8 @@ const Job = struct {
 /// deinit.
 pub const State = struct {
     pending: ?folder_trust.Review = null,
+    pending_mcp_hashes: ?[]app_mcp_runtime.ServerHash = null,
+    pending_mcp_alloc: ?std.mem.Allocator = null,
     /// The running or finished step, or null. Only the UI thread sets it.
     job: ?*Job = null,
 
@@ -113,6 +115,9 @@ pub const State = struct {
     fn drop(self: *State) void {
         if (self.pending) |*listed| listed.deinit();
         self.pending = null;
+        if (self.pending_mcp_hashes) |h| app_mcp_runtime.freeHashes(self.pending_mcp_alloc.?, h);
+        self.pending_mcp_hashes = null;
+        self.pending_mcp_alloc = null;
     }
 
     /// Takes the pending review out of the state. The caller frees it.
@@ -192,10 +197,12 @@ fn confirm(app: anytype, state: *State, job_alloc: std.mem.Allocator) !void {
     var listed = state.take() orelse return notice(app, .neutral, no_list_line);
     const home = io_mod.homeDir() orelse {
         listed.deinit();
+        state.drop();
         return notice(app, .warning, "fx can't find your home folder, so /trust changes nothing.");
     };
     state.start(job_alloc, home, app.workspace_root, .apply, listed) catch |err| {
         listed.deinit();
+        state.drop();
         return err;
     };
 }
@@ -217,7 +224,7 @@ pub fn collect(app: anytype, state: *State) !bool {
             job.result = .none;
             try showReview(app, state, listed);
         },
-        .apply => |applied| try showApply(app, applied),
+        .apply => |applied| try showApply(app, state, applied),
     }
     return true;
 }
@@ -231,14 +238,18 @@ fn showReview(app: anytype, state: *State, listed_value: folder_trust.Review) !v
     if (listed.trust_refused) {
         return notice(app, .warning, "fx can't read its trust file, so /trust changes nothing. Run fx hook list to see why.");
     }
+    const mcp_hashes = app_mcp_runtime.snapshotProjectHashes(app);
+    defer if (!kept) if (mcp_hashes) |h| app_mcp_runtime.freeHashes(app.alloc, h);
     if (!listed.isEmpty()) {
-        try writeListing(app, &listed, app_mcp_runtime.hasProjectServers(app));
+        try writeListing(app, &listed, mcp_hashes != null);
         state.pending = listed;
+        state.pending_mcp_hashes = mcp_hashes;
+        state.pending_mcp_alloc = app.alloc;
         kept = true;
         return;
     }
-    if (!app_mcp_runtime.hasProjectServers(app)) return notice(app, .neutral, nothing_line);
-    try app_mcp_runtime.trustProjectServers(app);
+    const hashes = mcp_hashes orelse return notice(app, .neutral, nothing_line);
+    try app_mcp_runtime.trustProjectServers(app, hashes);
 }
 
 /// Shows what `/trust yes` turns on, one line to a notice, as `/hook` shows its results.
@@ -257,7 +268,8 @@ fn writeListing(app: anytype, listed: *const folder_trust.Review, has_servers: b
 }
 
 /// The end of `/trust yes`: why nothing was recorded, or the .mcp.json servers and the confirmation.
-fn showApply(app: anytype, applied: folder_trust.ApplyError!bool) !void {
+fn showApply(app: anytype, state: *State, applied: folder_trust.ApplyError!bool) !void {
+    defer state.drop();
     _ = applied catch |err| {
         const body = switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -276,7 +288,7 @@ fn showApply(app: anytype, applied: folder_trust.ApplyError!bool) !void {
         };
         return notice(app, .warning, body);
     };
-    if (app_mcp_runtime.hasProjectServers(app)) try app_mcp_runtime.trustProjectServers(app);
+    if (state.pending_mcp_hashes) |h| try app_mcp_runtime.trustProjectServers(app, h);
     try notice(app, .neutral, trusted_line);
 }
 

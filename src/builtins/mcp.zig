@@ -64,7 +64,7 @@ pub fn configuredServerNames(alloc: Allocator, workspace_root: []const u8) anyer
 }
 
 pub fn loadNativeConfigs(alloc: Allocator, workspace_root: []const u8) !NativeConfigs {
-    return loadNativeConfigsStamped(alloc, workspace_root, null);
+    return loadNativeConfigsStamped(alloc, workspace_root, null, false);
 }
 
 /// `loadNativeConfigs`, which also sets `stamp` to the stamp of what it read (`config_stamp.zig`): each input's bytes
@@ -72,10 +72,10 @@ pub fn loadNativeConfigs(alloc: Allocator, workspace_root: []const u8) !NativeCo
 /// reads as a change at the next check (`configStamp`). A load that fails stamps what it read, and the inputs it did
 /// not get to as they are then, so the next check loads again only after a change, and the failure is said once. A
 /// load that a cancel ends stamps nothing and reads nothing more: its caller keeps no stamp of a cancelled reload.
-fn loadNativeConfigsStamped(alloc: Allocator, workspace_root: []const u8, stamp: ?*?u64) !NativeConfigs {
+fn loadNativeConfigsStamped(alloc: Allocator, workspace_root: []const u8, stamp: ?*?u64, allow_backfill: bool) !NativeConfigs {
     var parts: config_stamp.Parts = .{};
     const home = io_mod.homeDir();
-    return loadStampedParts(alloc, workspace_root, home, stamp, &parts) catch |err| {
+    return loadStampedParts(alloc, workspace_root, home, stamp, &parts, allow_backfill) catch |err| {
         if (err != error.Canceled) if (stamp) |out| {
             out.* = partsOnDisk(alloc, home, workspace_root, parts).final();
         };
@@ -84,7 +84,7 @@ fn loadNativeConfigsStamped(alloc: Allocator, workspace_root: []const u8, stamp:
 }
 
 /// The body of `loadNativeConfigsStamped`, which notes in `parts` the stamp of each input it read.
-fn loadStampedParts(alloc: Allocator, workspace_root: []const u8, home: ?[]const u8, stamp: ?*?u64, parts: *config_stamp.Parts) !NativeConfigs {
+fn loadStampedParts(alloc: Allocator, workspace_root: []const u8, home: ?[]const u8, stamp: ?*?u64, parts: *config_stamp.Parts, allow_backfill: bool) !NativeConfigs {
     var profile: std.ArrayList(McpServerConfig) = .empty;
     errdefer freeConfigs(alloc, &profile);
     // A profile entry fx can't read is skipped with a note, ahead of the
@@ -110,16 +110,10 @@ fn loadStampedParts(alloc: Allocator, workspace_root: []const u8, home: ?[]const
     };
     defer choice_load.deinit(alloc);
     traceChoiceDiagnostics(choice_load.diagnostics.items);
-    if (home != null) parts.choices = choicesStamp(choice_load.choices);
-
-    var workspace = try workspace_config.loadStamped(
-        alloc,
-        workspace_root,
-        .workspace,
-        choice_load.choices,
-        &parts.project,
-    );
+    if (home != null) parts.choices = config_stamp.choices(choice_load.choices);
+    var workspace = try loadWorkspace(alloc, home, workspace_root, &choice_load, &parts.project, allow_backfill);
     defer workspace.deinit(alloc);
+    if (home != null) parts.choices = config_stamp.choices(choice_load.choices);
     traceWorkspaceDiagnostics("", workspace.diagnostics.items);
     try mergeNativeConfigs(alloc, &loaded, &profile, &workspace);
     if (stamp) |out| out.* = parts.final();
@@ -163,11 +157,51 @@ fn choicesOnDisk(alloc: Allocator, home: []const u8, workspace_root: []const u8)
         return config_stamp.failure(err);
     };
     defer load.deinit(alloc);
-    return choicesStamp(load.choices);
+    return config_stamp.choices(load.choices);
 }
 
-fn choicesStamp(choices: project_config.ProjectMcpChoices) u64 {
-    return config_stamp.choices(choices.enable_all, choices.approved, choices.rejected);
+pub noinline fn loadWorkspace(alloc: Allocator, home: ?[]const u8, workspace_root: []const u8, choices: *config_runtime.ProjectMcpChoiceLoad, stamp: ?*?u64, allow_backfill: bool) !project_config.WorkspaceParseResult {
+    var bytes: ?[]u8 = null;
+    defer if (bytes) |b| alloc.free(b);
+    var ws = try workspace_config.parseStamped(alloc, workspace_root, .workspace, choices.choices, stamp, &bytes);
+    errdefer ws.deinit(alloc);
+    const c = choices.choices;
+    backfill: {
+        if (!allow_backfill or bytes == null or c.hashes_present or (!c.enable_all and c.approved.len == 0)) break :backfill;
+        for (ws.diagnostics.items) |*d| if (d.server_name == null) break :backfill;
+        const snap = try project_config.collectHashes(alloc, ws.configs.items, true);
+        defer project_config.freeHashes(alloc, snap);
+        const err_name: ?[]const u8 = if (home) |dir| blk: {
+            var att = config_runtime.attemptProjectMcpMutationInHome(alloc, dir, workspace_root, .{ .backfill = snap });
+            defer att.deinit(alloc);
+            if (att == .failure) {
+                if (att.failure.err == error.OutOfMemory) return error.OutOfMemory;
+                keepCancel(att.failure.err);
+                break :blk @errorName(att.failure.err);
+            }
+            var fresh = config_runtime.loadProjectMcpChoicesFromHome(alloc, dir, workspace_root) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                keepCancel(err);
+                break :blk @errorName(err);
+            };
+            if (!fresh.choices.hashes_present) {
+                fresh.deinit(alloc);
+                break :blk "HashesNotPersisted";
+            }
+            choices.deinit(alloc);
+            choices.* = fresh;
+            const next = try project_config.parseWorkspaceJson(alloc, bytes.?, .workspace, choices.choices);
+            ws.deinit(alloc);
+            ws = next;
+            break :blk null;
+        } else "HomeNotSet";
+        if (err_name) |e| debug_trace.logf("mcp", "workspace MCP hash backfill failed err={s}", .{e});
+    }
+    if (!choices.choices.hashes_present) for (ws.configs.items) |*s| if (s.workspace_admission == .approved) {
+        s.workspace_admission = .pending;
+    };
+    try workspace_config.expandApproved(alloc, &ws);
+    return ws;
 }
 
 /// For a catch on the MCP config reload that goes on after an `std.Io` call: a cancel of the reload's task stays
@@ -247,13 +281,8 @@ fn skipUnprintableNames(
 /// The MCP host for the workspace, or null when no server is configured and
 /// there is nothing to report. Its servers start when the model first needs
 /// them.
-pub fn loadHost(
-    alloc: Allocator,
-    workspace_root: []const u8,
-    builtins: tool_dispatch.Registry,
-    extras: mcp_host.Extras,
-) !?*mcp_host.Host {
-    var loaded = try loadNativeConfigsStamped(alloc, workspace_root, extras.read_stamp);
+pub fn loadHost(alloc: Allocator, workspace_root: []const u8, builtins: tool_dispatch.Registry, extras: mcp_host.Extras) !?*mcp_host.Host {
+    var loaded = try loadNativeConfigsStamped(alloc, workspace_root, extras.read_stamp, true);
     defer loaded.deinit(alloc);
     const home = io_mod.homeDir() orelse return null;
     // Read only while the host starts.
@@ -269,11 +298,7 @@ pub fn loadHost(
     if (extras.reuse) |h| {
         // Only the servers whose config changed restart. The host owns the
         // notes either way.
-        if (h.reload(
-            loaded.configs.items,
-            &inherited,
-            try renderNotes(alloc, loaded.diagnostics.items),
-        )) |_| return h else |err| {
+        if (h.reload(loaded.configs.items, &inherited, try renderNotes(alloc, loaded.diagnostics.items))) |_| return h else |err| {
             debug_trace.logf("mcp", "MCP host not reloaded in place, starting a new one err={s}", .{@errorName(err)});
         }
     }
@@ -1579,7 +1604,7 @@ test "a load stamps the bytes it read: the files' stamp while they stay so, not 
 
     // No file yet.
     var empty: ?u64 = null;
-    var none = try loadNativeConfigsStamped(alloc, workspace, &empty);
+    var none = try loadNativeConfigsStamped(alloc, workspace, &empty, false);
     none.deinit(alloc);
     try std.testing.expectEqual(configStamp(alloc, home, workspace), empty.?);
 
@@ -1589,6 +1614,8 @@ test "a load stamps the bytes it read: the files' stamp while they stay so, not 
     const approved = try alloc.print("{{\"workspaces\":{{\"{s}\":{{\"" ++ project_config.enabled_servers_key ++ "\":[\"p\"]}}}}}}", .{workspace});
     defer alloc.free(approved);
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = approved });
+    var seeded = try loadNativeConfigsStamped(alloc, workspace, null, true);
+    seeded.deinit(alloc);
     const before = configStamp(alloc, home, workspace);
 
     // Once the load read the config, before it applies the change, `fx mcp remove b` runs in another session.
@@ -1619,7 +1646,7 @@ test "a load stamps the bytes it read: the files' stamp while they stay so, not 
     // A profile that is not JSON fails the load, which still stamps it: the files' stamp while it stays so.
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{" });
     var failed: ?u64 = null;
-    if (loadNativeConfigsStamped(alloc, workspace, &failed)) |loaded| {
+    if (loadNativeConfigsStamped(alloc, workspace, &failed, false)) |loaded| {
         var unexpected = loaded;
         unexpected.deinit(alloc);
         return error.TestExpectedError;
@@ -1630,7 +1657,7 @@ test "a load stamps the bytes it read: the files' stamp while they stay so, not 
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcpServers\":{\"a\":{\"command\":\"true\"}}}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = "[]" });
     var no_choices: ?u64 = null;
-    var without = try loadNativeConfigsStamped(alloc, workspace, &no_choices);
+    var without = try loadNativeConfigsStamped(alloc, workspace, &no_choices, false);
     without.deinit(alloc);
     try std.testing.expectEqual(configStamp(alloc, home, workspace), no_choices.?);
 }
@@ -1823,7 +1850,7 @@ test "the MCP config reload keeps a cancel at every catch it goes on from, and p
         var read_stamp: ?u64 = null;
         if (case.stamp) {
             _ = configStamp(alloc, home, workspace);
-        } else if (loadNativeConfigsStamped(alloc, workspace, &read_stamp)) |loaded| {
+        } else if (loadNativeConfigsStamped(alloc, workspace, &read_stamp, false)) |loaded| {
             var done = loaded;
             done.deinit(alloc);
             try std.testing.expect(!ends);

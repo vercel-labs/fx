@@ -21,6 +21,7 @@ const folder_trust = hooks_host.folder_trust;
 const config_runtime = @import("../config/config_runtime.zig");
 const hook_engine = @import("../../hooks/hooks.zig");
 const control_names = @import("../tooling/control_names.zig");
+const workspace_config = @import("../mcp/workspace_config.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -809,12 +810,16 @@ fn runHookTrust(alloc: Allocator, ctx: Context, arena: Allocator, json: bool, ho
     // The trust file can turn unreadable after the command's first read; then the step trusts nothing, not even the
     // servers in .mcp.json.
     if (listed.trust_refused) return writeTrustStepFailure(alloc, ctx, json, "hook_trust", error.TrustRefused);
-    const has_mcp = projectMcpExists(arena, ctx.workspace_root);
+    const mcp_hashes = switch (try workspace_config.snapshotHashes(arena, ctx.workspace_root)) {
+        .absent => null,
+        .valid => |h| if (h.len > 0) h else null,
+        .invalid => return writeHookFailure(alloc, ctx, json, "hook_trust", "McpTrustNotSaved", "could not read .mcp.json"),
+    };
     if (!listed.isEmpty()) {
         _ = folder_trust.apply(alloc, home, &listed) catch |err| return writeTrustStepFailure(alloc, ctx, json, "hook_trust", err);
     }
-    if (has_mcp) {
-        var attempt = config_runtime.attemptProjectMcpMutation(arena, ctx.workspace_root, .approve_all);
+    if (mcp_hashes) |h| {
+        var attempt = config_runtime.attemptProjectMcpMutationInHome(arena, home, ctx.workspace_root, .{ .approve_all = h });
         defer attempt.deinit(arena);
         switch (attempt) {
             .failure => |failure| {
@@ -831,7 +836,7 @@ fn runHookTrust(alloc: Allocator, ctx: Context, arena: Allocator, json: bool, ho
         .file = trust_file,
         .folder = ctx.workspace_root,
         .files = listed.files,
-        .mcp = has_mcp,
+        .mcp = mcp_hashes != null,
     };
     return writeRendered(alloc, ctx, snapshot, format);
 }
@@ -846,13 +851,6 @@ fn mcpTrustSaveFailure(arena: Allocator, home: []const u8, failure: config_runti
         .lock => concatText(arena, &.{ "could not lock ", try encodeSafe(arena, try profile_paths.settingsLockPath(arena, home)), " to save the settings: ", words }),
         .file => concatText(arena, &.{ "could not save ", try encodeSafe(arena, try profile_paths.settingsPath(arena, home)), ": ", words }),
     };
-}
-
-/// Whether the folder has a project MCP file. A file fx cannot stat counts as none: the MCP step then has nothing to do.
-fn projectMcpExists(arena: Allocator, workspace_root: []const u8) bool {
-    const file_path = std.Io.Dir.path.join(arena, &.{ workspace_root, project_mcp_file }) catch return false;
-    const stat = io_mod.statFile(std.Io.Dir.cwd(), file_path, .{}) catch return false;
-    return stat.kind == .file;
 }
 
 /// `fx hook untrust`: takes back what `fx hook trust` gave: this folder's trust, the approvals of its own hook files,

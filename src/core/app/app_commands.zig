@@ -4634,7 +4634,7 @@ test "trustFolder reloads host and writes neutral notice on success, and warning
     try std.testing.expectEqualStrings("mcp", app.notice_topic.?);
     try std.testing.expectEqual(types.NoticeTone.neutral, app.notice_tone.?);
     try std.testing.expectEqualStrings(
-        "Trusted this folder. fx starts the servers in its .mcp.json now, and servers added later when fx next starts.",
+        "Trusted this folder. fx starts the servers in its .mcp.json now; servers added or changed later still need approval.",
         app.notice_body.items,
     );
 

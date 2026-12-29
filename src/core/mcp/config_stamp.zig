@@ -7,6 +7,7 @@
 //! (`tests/tla/mcp_host/ConfigEdit.tla` `HostCurrent`). Only hashing: the callers read the files.
 
 const std = @import("std");
+const project_config = @import("project_config.zig");
 
 /// Each input's hash, or null for one fx does not read: the profile and the choices without a home folder.
 pub const Parts = struct {
@@ -43,17 +44,25 @@ pub fn file(read: anyerror!?[]const u8) u64 {
 }
 
 /// The project servers the user approved or rejected, as a read gave them.
-pub fn choices(enable_all: bool, approved: []const []const u8, rejected: []const []const u8) u64 {
+pub noinline fn choices(c: project_config.ProjectMcpChoices) u64 {
     var h: std.hash.Wyhash = .init(0);
-    h.update(&.{ 1, @intFromBool(enable_all) });
-    for ([_][]const []const u8{ approved, rejected }) |names| {
+    h.update(&.{ 1, @intFromBool(c.enable_all), @intFromBool(c.hashes_present) });
+    for ([_][]const []const u8{ c.approved, c.rejected }) |names| {
         h.update(std.mem.asBytes(&names.len));
-        for (names) |name| {
-            h.update(std.mem.asBytes(&name.len));
-            h.update(name);
-        }
+        for (names) |name| feed(&h, name);
+    }
+    h.update(std.mem.asBytes(&c.hashes.len));
+    var prev: ?project_config.SortPrev = null;
+    for (0..c.hashes.len) |_| {
+        const e = &c.hashes[project_config.nextSortedKey(c.hashes, &prev)];
+        feed(&h, e.name);
+        h.update(&e.hash);
     }
     return h.final();
+}
+noinline fn feed(h: *std.hash.Wyhash, s: []const u8) void {
+    h.update(std.mem.asBytes(&s.len));
+    h.update(s);
 }
 
 /// An input fx could not read, by the error's name.
@@ -73,6 +82,12 @@ test "a stamp tells apart a missing file, an empty one, its bytes, and a read er
     const one = file("x");
     try std.testing.expect((Parts{ .profile = one }).final() != (Parts{ .project = one }).final());
     try std.testing.expect((Parts{}).final() != (Parts{ .choices = 0 }).final());
-    try std.testing.expect(choices(false, &.{"a"}, &.{}) != choices(false, &.{}, &.{"a"}));
-    try std.testing.expect(choices(true, &.{}, &.{}) != choices(false, &.{}, &.{}));
+    try std.testing.expect(choices(.{ .approved = @constCast(&[_][]u8{@constCast("a")}) }) != choices(.{ .rejected = @constCast(&[_][]u8{@constCast("a")}) }));
+    try std.testing.expect(choices(.{ .enable_all = true }) != choices(.{}));
+    try std.testing.expect(choices(.{ .hashes_present = true }) != choices(.{}));
+    const h1: [64]u8 = @splat('1');
+    const h2: [64]u8 = @splat('2');
+    const ab = [_]project_config.ServerHash{ .{ .name = "a", .hash = h1 }, .{ .name = "b", .hash = h2 } };
+    const ba = [_]project_config.ServerHash{ .{ .name = "b", .hash = h2 }, .{ .name = "a", .hash = h1 } };
+    try std.testing.expectEqual(choices(.{ .hashes_present = true, .hashes = @constCast(&ab) }), choices(.{ .hashes_present = true, .hashes = @constCast(&ba) }));
 }

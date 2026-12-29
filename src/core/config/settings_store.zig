@@ -1034,15 +1034,10 @@ fn validateMutation(mutation: SettingsMutation) !void {
         .project_mcp => |project_mcp| {
             try validateWorkspaceRoot(project_mcp.workspace_root);
             switch (project_mcp.action) {
-                .approve, .reject => |name| {
-                    if (name.len == 0 or name.len > 1024 or
-                        !std.unicode.utf8ValidateSlice(name) or
-                        std.mem.findScalar(u8, name, 0) != null)
-                    {
-                        return error.InvalidDurableField;
-                    }
-                },
-                .approve_all, .revoke_all, .reset => {},
+                .approve => |e| if (!project_config.isValidServerNameKey(e.name) or !project_config.isValidHash(&e.hash)) return error.InvalidDurableField,
+                .approve_all, .backfill => |es| for (es) |e| if (!project_config.isValidServerNameKey(e.name) or !project_config.isValidHash(&e.hash)) return error.InvalidDurableField,
+                .reject => |name| if (!project_config.isValidServerNameKey(name)) return error.InvalidDurableField,
+                .revoke_all, .reset => {},
             }
         },
     }
@@ -2090,15 +2085,8 @@ fn applyPermissionMutationToRoot(
     return applyPermissionPatch(arena, target, mutation.patch);
 }
 
-fn applyProjectMcpMutationToRoot(
-    arena: Allocator,
-    root: *std.json.Value,
-    mutation: ProjectMcpMutation,
-) !PatchApplication {
-    const existing_workspace = if (root.object.get("workspaces")) |workspaces|
-        if (workspaces == .object) workspaces.object.get(mutation.workspace_root) else null
-    else
-        null;
+noinline fn applyProjectMcpMutationToRoot(arena: Allocator, root: *std.json.Value, mutation: ProjectMcpMutation) !PatchApplication {
+    const existing_workspace = if (root.object.get("workspaces")) |workspaces| (if (workspaces == .object) workspaces.object.get(mutation.workspace_root) else null) else null;
     var diagnostics: std.ArrayList(project_config.WorkspaceDiagnostic) = .empty;
     defer {
         for (diagnostics.items) |*diagnostic| diagnostic.deinit(arena);
@@ -2108,36 +2096,35 @@ fn applyProjectMcpMutationToRoot(
     defer current.deinit(arena);
     var transition = try project_config.applyAction(arena, current, mutation.action);
     defer transition.choices.deinit(arena);
-
     const workspace = try workspaceObject(arena, root, mutation.workspace_root);
-    var changed = false;
-    if (transition.choices.approved.len == 0) {
-        changed = workspace.orderedRemove(project_config.enabled_servers_key) or changed;
-    } else {
-        changed = try putStringArray(
-            arena,
-            workspace,
-            project_config.enabled_servers_key,
-            transition.choices.approved,
-        ) or changed;
-    }
-    if (transition.choices.rejected.len == 0) {
-        changed = workspace.orderedRemove(project_config.disabled_servers_key) or changed;
-    } else {
-        changed = try putStringArray(
-            arena,
-            workspace,
-            project_config.disabled_servers_key,
-            transition.choices.rejected,
-        ) or changed;
-    }
-    if (transition.choices.enable_all) {
-        changed = try putBool(arena, workspace, project_config.enable_all_key, true) or changed;
-    } else {
-        changed = workspace.orderedRemove(project_config.enable_all_key) or changed;
-    }
+    var changed = try putOrRemoveStrings(arena, workspace, project_config.enabled_servers_key, transition.choices.approved);
+    changed = try putOrRemoveStrings(arena, workspace, project_config.disabled_servers_key, transition.choices.rejected) or changed;
+    changed = (if (transition.choices.enable_all) try putBool(arena, workspace, project_config.enable_all_key, true) else workspace.orderedRemove(project_config.enable_all_key)) or changed;
+    changed = (if (transition.choices.hashes_present) try putHashes(arena, workspace, transition.choices.hashes) else workspace.orderedRemove(project_config.enabled_hashes_key)) or changed;
     removeWorkspaceIfEmpty(root, mutation.workspace_root);
     return .{ .changed = changed };
+}
+fn putOrRemoveStrings(arena: Allocator, object: *std.json.ObjectMap, key: []const u8, values: []const []const u8) !bool {
+    return if (values.len == 0) object.orderedRemove(key) else putStringArray(arena, object, key, values);
+}
+noinline fn objectHasHash(obj: *const std.json.ObjectMap, e: *const project_config.ServerHash) bool {
+    const v = obj.get(e.name) orelse return false;
+    return v == .string and std.mem.eql(u8, v.string, &e.hash);
+}
+noinline fn putHashes(arena: Allocator, object: *std.json.ObjectMap, values: []const project_config.ServerHash) !bool {
+    if (object.get(project_config.enabled_hashes_key)) |ex| if (ex == .object and ex.object.count() == values.len) {
+        for (values) |*e| {
+            if (!objectHasHash(&ex.object, e)) break;
+        } else return false;
+    };
+    var map: std.json.ObjectMap = .empty;
+    for (values) |*e| {
+        const key = try arena.dupe(u8, e.name);
+        const val = try arena.dupe(u8, &e.hash);
+        try map.put(arena, key, .{ .string = val });
+    }
+    try object.put(arena, project_config.enabled_hashes_key, .{ .object = map });
+    return true;
 }
 
 fn workspaceObject(
@@ -2171,7 +2158,7 @@ fn putString(arena: Allocator, object: *std.json.ObjectMap, key: []const u8, val
     return true;
 }
 
-fn putStringArray(
+noinline fn putStringArray(
     arena: Allocator,
     object: *std.json.ObjectMap,
     key: []const u8,
@@ -2486,14 +2473,8 @@ test "the settings writer keeps an explicit zero step limit, a result cap, and a
     try std.testing.expectEqualStrings("{\"max_agent_steps\":0,\"max_tool_result_bytes\":131072,\"first_call_tool_choice\":\"none\"}\n", json);
 }
 
-fn validateCandidate(
-    alloc: Allocator,
-    bytes: []const u8,
-    mutation: SettingsMutation,
-) !void {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch {
-        return error.InvalidSettingsFormat;
-    };
+fn validateCandidate(alloc: Allocator, bytes: []const u8, mutation: SettingsMutation) !void {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch return error.InvalidSettingsFormat;
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidSettingsFormat;
     try validateKnownSettingsObject(parsed.value.object, false);
@@ -2511,7 +2492,7 @@ fn validateCandidate(
         // An action that only takes choices away can leave the workspace entry empty, and an empty entry is removed
         // (removeWorkspaceIfEmpty), so its absence is the valid result.
         .project_mcp => |project_mcp| switch (project_mcp.action) {
-            .reset, .revoke_all => true,
+            .reset, .revoke_all, .backfill => true,
             .approve, .reject, .approve_all => false,
         },
         else => false,
@@ -4440,9 +4421,10 @@ test "project MCP mutation writes exact workspace keys and classifies reduction"
     var store = try Store.initFromHome(alloc, home, .writable);
     defer store.deinit(alloc);
 
+    const h: [64]u8 = @splat('a');
     var approved = try store.applyProjectMcpMutation(alloc, .{
         .workspace_root = workspace,
-        .action = .{ .approve = "docs" },
+        .action = .{ .approve = .{ .name = "docs", .hash = h } },
     });
     defer approved.deinit(alloc);
     try std.testing.expect(approved == .committed);
@@ -4457,6 +4439,7 @@ test "project MCP mutation writes exact workspace keys and classifies reduction"
     defer alloc.free(bytes);
     try std.testing.expect(std.mem.find(u8, bytes, project_config.disabled_servers_key) != null);
     try std.testing.expect(std.mem.find(u8, bytes, project_config.enabled_servers_key) == null);
+    try std.testing.expect(std.mem.find(u8, bytes, project_config.enabled_hashes_key) == null);
     try std.testing.expect(std.mem.find(u8, bytes, "projectMcp") == null);
 
     var reset = try store.applyProjectMcpMutation(alloc, .{
@@ -4470,6 +4453,15 @@ test "project MCP mutation writes exact workspace keys and classifies reduction"
     try std.testing.expect(std.mem.find(u8, reset_bytes, project_config.enabled_servers_key) == null);
     try std.testing.expect(std.mem.find(u8, reset_bytes, project_config.disabled_servers_key) == null);
     try std.testing.expect(std.mem.find(u8, reset_bytes, project_config.enable_all_key) == null);
+    try std.testing.expect(std.mem.find(u8, reset_bytes, project_config.enabled_hashes_key) == null);
+
+    var all = try store.applyProjectMcpMutation(alloc, .{ .workspace_root = workspace, .action = .{ .approve_all = &.{.{ .name = "docs", .hash = h }} } });
+    defer all.deinit(alloc);
+    var rej_all = try store.applyProjectMcpMutation(alloc, .{ .workspace_root = workspace, .action = .{ .reject = "docs" } });
+    defer rej_all.deinit(alloc);
+    const all_bytes = try store.readPrimaryForTest(alloc);
+    defer alloc.free(all_bytes);
+    try std.testing.expect(std.mem.find(u8, all_bytes, "\"" ++ project_config.enabled_hashes_key ++ "\":{}") != null);
 }
 
 test "indeterminate project MCP rejection may expose reduced settings" {
@@ -4486,7 +4478,7 @@ test "indeterminate project MCP rejection may expose reduced settings" {
     defer store.deinit(alloc);
     var approved = try store.applyProjectMcpMutation(alloc, .{
         .workspace_root = workspace,
-        .action = .{ .approve = "docs" },
+        .action = .{ .approve = .{ .name = "docs", .hash = @splat('a') } },
     });
     approved.deinit(alloc);
     store.failParentSyncAfterRenameForTest();
