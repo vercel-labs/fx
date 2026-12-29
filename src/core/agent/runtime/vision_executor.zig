@@ -193,6 +193,7 @@ pub fn executeRequest(
                 config,
             );
         }
+        if (attempt == .unavailable) saw_transport_unavailable = true;
         switch (attempt) {
             .parsed => |*parsed| {
                 defer parsed.deinit(alloc);
@@ -213,15 +214,12 @@ pub fn executeRequest(
                 healthy_ids.items,
                 .{ .output_limit_exceeded = limit },
             ),
-            .unavailable => {
-                saw_transport_unavailable = true;
-                try appendBatchFailures(
-                    alloc,
-                    &records,
-                    healthy_ids.items,
-                    .vision_unavailable,
-                );
-            },
+            .unavailable => try appendBatchFailures(
+                alloc,
+                &records,
+                healthy_ids.items,
+                .vision_unavailable,
+            ),
         }
     }
 
