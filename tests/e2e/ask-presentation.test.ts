@@ -782,6 +782,12 @@ describe("fx ask presentation", () => {
       { value: "https://example.com/p?next=https://user:pw&a/b&tok_test_LEAK3#@other.com/x", shown: "https://example.com/p?next=[redacted]#@other.com/x" },
       { value: "https://example.com/p?next=https://user:1234&a@/b&tok_test_LEAK5@other.com/x", shown: "https://example.com/p?next=[redacted]" },
       { value: "https://example.com/p?next=https://user:1234&a@?b&tok_test_LEAK6@other.com/x", shown: "https://example.com/p?next=[redacted]" },
+      // Open nested user info across path, query, and fragment boundaries.
+      { value: "https://example.com/p?next=http://user:1234#tok_test_Q1@other.com/x", shown: "https://example.com/p?next=[redacted]#[redacted]@other.com/x" },
+      { value: "https://example.com/p?token=http://user:pw#tok_test_Q2@other.com/x", shown: "https://example.com/p?token=[redacted]#[redacted]@other.com/x" },
+      { value: "https://example.com/p?next=https://user:pw/x&tok_test_Q3#tok_test_Q4@other.com/x", shown: "https://example.com/p?next=[redacted]#[redacted]@other.com/x" },
+      { value: "https://example.com/r/http://user:pw&a?b&tok_test_P1@other.com/x", shown: "https://example.com/r/[redacted]" },
+      { value: "https://example.com/r/https://user:1234#tok_test_P2@other.com/x", shown: "https://example.com/r/[redacted]" },
     ];
     for (const { value, shown } of cases) {
       const root = createRoot();
@@ -4242,6 +4248,11 @@ describe("fx ask web_fetch URLs", () => {
     // Nested user info that a `&` cuts runs to an `@` in the fragment, or to the last `@`.
     { id: "c_leak_frag_at", url: "https://example.com/p?next=https://user:1234&a/b&tok_test_WF_LEAK1#@other.com/x", shown: "https://example.com/p?next=[redacted]#@other.com/x" },
     { id: "c_leak_two_at", url: "https://example.com/p?next=https://user:1234&a@/b&tok_test_WF_LEAK2@other.com/x", shown: "https://example.com/p?next=[redacted]" },
+    // Open nested user info across path, query, and fragment boundaries.
+    { id: "c_nested_q_frag", url: "https://example.com/p?next=http://user:1234#tok_test_WF_Q1@other.com/x", shown: "https://example.com/p?next=[redacted]#[redacted]@other.com/x" },
+    { id: "c_nested_q_tok", url: "https://example.com/p?token=http://user:pw#tok_test_WF_Q2@other.com/x", shown: "https://example.com/p?token=[redacted]#[redacted]@other.com/x" },
+    { id: "c_nested_p_q", url: "https://example.com/r/http://user:pw&a?b&tok_test_WF_P1@other.com/x", shown: "https://example.com/r/[redacted]" },
+    { id: "c_nested_p_f", url: "https://example.com/r/https://user:1234#tok_test_WF_P2@other.com/x", shown: "https://example.com/r/[redacted]" },
   ];
 
   function fetchGateway() {
@@ -4267,14 +4278,16 @@ describe("fx ask web_fetch URLs", () => {
       const root = fetchRoot();
       const gateway = fetchGateway();
       gateways.push(gateway);
+      const tracePath = join(root.home, `trace-${mode}.log`);
       const result = await runFx(["ask", mode, "--no-save", "--no-color", "Fetch the pages."], {
         cwd: root.workspace,
-        env: gatewayEnv(root.home, gateway),
+        env: { ...gatewayEnv(root.home, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "ask,tool" },
         timeoutMs: TIMEOUT,
       });
       expect(result.code, `${mode}: ${result.stderr}`).toBe(0);
       expect(result.stdout, mode).not.toContain("tok_test_");
       expect(result.stderr, mode).not.toContain("tok_test_");
+      expect(existsSync(tracePath), mode).toBe(true); expect(readFileSync(tracePath, "utf8"), mode).not.toContain("tok_test_");
       if (mode !== "--stream-events") continue;
       const events = result.stdout.split("\n").filter((line) => line.length > 0).map((line) => JSON.parse(line));
       for (const call of calls) {
@@ -4286,6 +4299,45 @@ describe("fx ask web_fetch URLs", () => {
         // The error is free text too, so one whose URL names a secret word, such as `token=`, is cut.
         if (end.error !== undefined && call.errorNamesUrl !== false) expect(end.error, call.id).toContain(namesSecret(call.shown) ? SECRET_CUT_MARKER : call.shown);
       }
+    }
+  }, TIMEOUT * 2);
+
+  test("seeded random nested URLs never leak markers and keep closed benign URLs", async () => {
+    let s = 0x20261228;
+    const rng = () => { s = (s + 0x6d2b79f5) | 0; let t = Math.imul(s ^ (s >>> 15), 1 | s); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+    const pick = <T>(xs: readonly T[]): T => xs[Math.floor(rng() * xs.length)]!;
+    const marked = Array.from({ length: 24 }, (_, i) => {
+      const auth = pick(["user:1234", "user:pw", "u:p", "b.com:443//user:1234", "a.com/x;token=https://user:1234"]);
+      const brk = pick(auth === "user:pw" || auth === "u:p" ? ["&", "?", "#", "/x&", "?a=1&"] : ["&", "?", "#", "?a=1&"]);
+      const sfx = pick(["@other.com/x", `@mid.com&tok_test_M_${i}@other.com/x`, "#@other.com/x", `#tok_test_F_${i}@other.com/x`]);
+      return `https://example.com${pick(["/r/", "/p?next=", "/p?token=", "/p#next="])}${pick(["https://", "http://", "HTTPS://", "hTtP://"])}${auth}${rng() < 0.25 ? " " : ""}${brk}tok_test_FO_${i}${sfx}`;
+    });
+    const benign = Array.from({ length: 6 }, (_, i) => pick([`https://example.com/r/https://a.com/p${i}?email=u${i}@b.com`, `https://example.com/p?next=https://a.com/x${i}#sec${i}@1`, `https://example.com/p?next=https://a.com#sec${i}`, `https://example.com/r/https://a.com/p${i}/d?q=${i}`]));
+    const all = [...marked, ...benign];
+    expect(all.every((u) => u.length <= 160)).toBe(true);
+    const root = fetchRoot();
+    const gw = startFakeGateway([fakeGatewaySse([...all.map((url, i) => ({ type: "tool-call", toolCallId: `fo_${i}`, toolName: "web_fetch", input: { url } })), { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }]), fakeGatewayFinalText("ok\n")]);
+    gateways.push(gw);
+    const tracePath = join(root.home, "fo-trace.log");
+    const res = await runFx(["ask", "--json", "--no-save", "--no-color", "Fetch."], { cwd: root.workspace, env: { ...gatewayEnv(root.home, gw), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "ask,tool" }, timeoutMs: TIMEOUT });
+    expect(res.code, res.stderr).toBe(0);
+    expect(res.stdout + res.stderr).not.toContain("tok_test_");
+    expect(existsSync(tracePath)).toBe(true);
+    const trace = readFileSync(tracePath, "utf8");
+    expect(trace.length > 0 && trace.includes("[tool]") && !trace.includes("tok_test_")).toBe(true);
+    const toolCalls = JSON.parse(res.stdout).tool_calls as Array<{ call_id: string; arguments?: { url?: unknown } }>;
+    expect(toolCalls).toHaveLength(30);
+    benign.forEach((u, i) => expect(toolCalls.find((c) => c.call_id === `fo_${24 + i}`)?.arguments?.url, u).toBe(u));
+    const gwSrv = startFakeGateway(Array.from({ length: 6 }, () => fakeGatewayFinalText("ok\n")));
+    gateways.push(gwSrv);
+    for (const [idx, u] of [...marked.slice(0, 4), ...benign.slice(0, 2)].entries()) {
+      const gwTrace = join(root.home, `fo-gw-trace-${idx}.log`);
+      const r = await runFx(["ask", "--json", "--no-save", "--no-color", "Say hello."], { cwd: root.workspace, env: { ...gatewayEnv(root.home, gwSrv), FX_GATEWAY_BASE_URL: u, FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits", FX_TRACE_LOG: gwTrace, FX_TRACE_SCOPES: "ask,tool" }, timeoutMs: TIMEOUT });
+      expect(r.code, u).toBe(0);
+      expect(existsSync(gwTrace), u).toBe(true); expect(r.stdout + r.stderr + readFileSync(gwTrace, "utf8"), u).not.toContain("tok_test_");
+      const warnings = r.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
+      expect(warnings, u).toHaveLength(1);
+      if (idx >= 4) expect(warnings[0], u).toStartWith(`fx ask: warning: FX_GATEWAY_BASE_URL=${u} is ignored:`);
     }
   }, TIMEOUT * 2);
 
