@@ -6021,7 +6021,7 @@ fn beforeQuoteEscape(text: []const u8, start: usize, end: usize) usize {
 /// rule that `maskSecrets` and `url_reader` share (RULES A4). Compared in any
 /// case: the key is one of `secret_key_names`, or holds one of
 /// `secret_key_parts`.
-pub noinline fn isSecretKey(key: []const u8) bool {
+pub fn isSecretKey(key: []const u8) bool {
     for (secret_key_names) |name| {
         if (eqlIgnoreCase(key, name)) return true;
     }
@@ -6062,7 +6062,6 @@ pub noinline fn hasRawSecretKeyPart(word: []const u8) bool {
 /// `x-api-key` or `privateKey`. Compared in any case. `fx ask --json` cuts
 /// free text before the first line that holds such a word.
 pub noinline fn hasSecretKeyPart(word: []const u8) bool {
-    if (!hasRawSecretKeyPart(word)) return false;
     var i: usize = 0;
     while (i < word.len) : (i += 1) {
         const start = i;
@@ -6266,6 +6265,13 @@ test "benign_secret_words: benign words stay visible and real secrets stay hidde
         "SECRETAry",
         "tOKENIZER",
         "TOkenizer",
+        "tokenizer_OAuth",
+        "OAuthTokenizer",
+        "tokenizerSSHKey",
+        "tokenizerTLSKey",
+        "tokenizerAWSKey",
+        "tokenizerJWTAuth",
+        "tokenizerDBPass",
     };
     for (hidden) |word| {
         std.testing.expect(isSecretKey(word)) catch |err| {

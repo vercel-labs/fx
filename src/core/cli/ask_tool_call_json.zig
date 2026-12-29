@@ -308,27 +308,24 @@ noinline fn secretLineStartRead(text: []const u8, json: JsonReading, url: bool) 
     var reader: Reader = .init(text, json, url);
     var breaks: LineBreaks = .init(text);
     var result: ReadResult = .{ .start = null, .showed_backslash = false, .showed_percent = false };
-    var window: [text_utils.max_benign_key_bytes]u8 = undefined;
+    var window: [text_utils.max_benign_key_bytes - 1]u8 = undefined;
     var window_len: usize = 0;
-    var limit: usize = window.len;
     var overflow = false;
     while (reader.next()) |read| {
         const prev_line = breaks.line_start;
-        const broke = breaks.passTo(read.at);
         const word_byte = isWordByte(read.byte);
-        if (broke or !word_byte) {
+        if (breaks.passTo(read.at) or !word_byte) {
             if (!overflow and window_len > 0 and text_utils.hasSecretKeyPart(window[0..window_len])) {
                 result.start = prev_line;
                 return result;
             }
-            limit = if (broke and word_byte and !overflow and window_len > 0) window.len - 1 else window.len;
             window_len = 0;
             overflow = false;
         }
         result.showed_backslash = result.showed_backslash or read.byte == '\\';
         result.showed_percent = result.showed_percent or read.byte == '%';
         if (!word_byte) continue;
-        if (window_len == if (overflow) text_utils.secret_key_word_max_bytes else limit) {
+        if (window_len == if (overflow) text_utils.secret_key_word_max_bytes else window.len) {
             if (!overflow and text_utils.hasRawSecretKeyPart(window[0..window_len])) break;
             const keep = text_utils.secret_key_word_max_bytes - 1;
             @memmove(window[0..keep], window[window_len - keep .. window_len]);
@@ -1176,7 +1173,10 @@ test "benign_secret_words: secretLineStart keeps detokenizer.py and matches hasS
     const boundary_plain = text_utils.repeat("a", 256) ++ "x";
     const boundary_key = text_utils.repeat("a", 243) ++ "tokenizer_key";
     try std.testing.expect(!holdsSecretWord(boundary_255));
-    try std.testing.expect(!holdsSecretWord(boundary_256));
+    try std.testing.expect(holdsSecretWord(boundary_256));
+    const boundary_256_preview = try previewResult(alloc, boundary_256);
+    defer boundary_256_preview.deinit(alloc);
+    try expectNoSecretWordIn(alloc, boundary_256_preview.text);
     try std.testing.expect(holdsSecretWord(boundary_257));
     try std.testing.expect(holdsSecretWord(boundary_258));
     try std.testing.expect(!holdsSecretWord(boundary_plain));
@@ -1329,7 +1329,7 @@ test "benign_secret_words: seeded streaming scan matches hasSecretKeyPart" {
         if (!has_escape_or_break) {
             const expected = text_utils.hasSecretKeyPart(sample);
             const actual = holdsSecretWord(sample);
-            if (max_word_run <= 256) {
+            if (max_word_run <= 255) {
                 std.testing.expectEqual(expected, actual) catch |err| {
                     std.debug.print("stream fuzz iter={d} mismatch len={d} expected={} actual={} sample={s}\n", .{ iter, sample.len, expected, actual, sample });
                     return err;
