@@ -19133,7 +19133,7 @@ test "consumeSseStream read_failure logs event and ignored counts without commen
         defer tmp.cleanup();
         const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
         defer alloc.free(root);
-        const trace_name = try std.fmt.allocPrint(alloc, "read-failure-{d}.log", .{idx});
+        const trace_name = try alloc.print("read-failure-{d}.log", .{idx});
         defer alloc.free(trace_name);
         const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, trace_name });
         defer alloc.free(trace_path);
@@ -19286,7 +19286,7 @@ test "streamGatewayCompletionCoreWithOptions survives keepalive comments past st
         var server: KeepaliveServer = .{ .send_keepalives = send_keepalives };
         try server.start();
         defer server.stop();
-        const url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/chat", .{server.server.socket.address.getPort()});
+        const url = try alloc.print("http://127.0.0.1:{d}/chat", .{server.server.socket.address.getPort()});
         defer alloc.free(url);
 
         var cancel_flag = std.atomic.Value(bool).init(false);
