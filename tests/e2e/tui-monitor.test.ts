@@ -4708,3 +4708,83 @@ test.skipIf(!tmuxAvailable())("outside fuzz (fixed seed): idle wait keeps transc
     await sh.quit(); passed = true;
   } finally { for (const h of held) h.release("X"); await profile.close(!passed); }
 }, TIMEOUT);
+test.skipIf(!tmuxAvailable())("outside fuzz (fixed seed): unified blink markers stay in column 1 across status rows", async () => {
+  const { profile, env } = waitEnv("blink-marker-fuzz");
+  const rng = new SeededRng(20261229), held: Array<{ release: (text: string) => void }> = [], gates: string[] = [];
+  const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+  const splitRows = (esc: string) => esc.replace(/\n$/, "").split("\n");
+  const lastRowIdx = (rows: string[], re: RegExp) => {
+    for (let i = rows.length - 1; i >= 0; i -= 1) if (re.test(stripAnsi(rows[i]!))) return i;
+    return -1;
+  };
+  const fgBefore = (rows: string[], rowIdx: number, needle: string) => {
+    let fg = "";
+    const apply = (s: string) => {
+      for (const m of s.matchAll(/\x1b\[([0-9;]*)m/g)) {
+        if (m[1] === "" || /(?:^|;)(?:0|39)(?:;|$)/.test(m[1]!)) fg = "";
+        const c = /38;5;\d+/.exec(m[1]!);
+        if (c) fg = `\x1b[${c[0]}m`;
+      }
+    };
+    for (let i = 0; i < rowIdx; i += 1) apply(rows[i]!);
+    const pos = rows[rowIdx]!.indexOf(needle);
+    if (pos >= 0) apply(rows[rowIdx]!.slice(0, pos));
+    return fg;
+  };
+  let passed = false, sawLitWait = false, sawDarkWait = false, sawWork = false, sawTool = false, sawDim = false, activeSgr = "";
+  try {
+    const sh = await profile.launch({ width: 100, height: 28, env });
+    for (let step = 0; step < 5; step += 1) {
+      const width = step === 0 ? 100 : rng.int(60, 140), prompt = `BM_${step}`;
+      await sh.session.resizeWindow(width, 28, 150);
+      if (step === 1 || (step > 1 && rng.chance(0.35))) {
+        const wHold = profile.hold(prompt); held.push(wHold);
+        await sh.session.sendText(prompt);
+        const wRows = splitRows(await sh.session.waitForEscapes((e) => lastRowIdx(splitRows(e), /• Working \(\d+s\)/) >= 0, 10_000));
+        const wi = lastRowIdx(wRows, /• Working \(\d+s\)/);
+        expect(stripAnsi(wRows[wi]!).trimEnd()).toMatch(/^• W/);
+        const sgr = fgBefore(wRows, wi, "•");
+        expect(sgr).toBe("\x1b[38;5;252m"); expect(fgBefore(wRows, wi, "Working")).toBe(sgr);
+        activeSgr = sgr; sawWork = true;
+        wHold.release(`BMW_${step}`); await sh.session.waitForReplyAndTurnEnd(`BMW_${step}`, 15_000);
+        continue;
+      }
+      const gate = join(profile.workspace, `bm-go-${step}`); gates.push(gate);
+      const child = heldFakeGatewayFinalText(); held.push(child);
+      const gated = step === 0 || rng.chance(0.5);
+      const shellCmd = gated ? `while [ ! -e ${JSON.stringify(gate)} ]; do sleep 0.05; done; echo bm-${step}` : `echo bm-${step}`;
+      profile.script(prompt, [() => fakeShellRun(`bms_${step}`, shellCmd), () => subCall(`bmc_${step}`, `bh${step}`, `BMT_${step}`), () => fakeGatewayFinalText(`BMD_${step}`)]);
+      profile.route((b) => subagentRequest(b, `BMT_${step}`, prompt), () => child.response);
+      await sh.session.sendText(prompt);
+      if (gated) {
+        const rRows = splitRows(await sh.session.waitForEscapes((e) => { const r = splitRows(e); return lastRowIdx(r, /• Running \(\d+s\)/) >= 0 && lastRowIdx(r, /[●└] /) >= 0; }, 10_000));
+        const ri = lastRowIdx(rRows, /• Running \(\d+s\)/), rPlain = stripAnsi(rRows[ri]!).trimEnd();
+        expect(rPlain).toMatch(/^• R/);
+        const sgr = fgBefore(rRows, ri, "•");
+        expect(sgr).toBe("\x1b[38;5;252m"); expect(fgBefore(rRows, ri, "Running")).toBe(sgr);
+        activeSgr = sgr;
+        if (rPlain.includes("(↑")) { expect(fgBefore(rRows, ri, "(↑")).toBe("\x1b[38;5;245m"); sawDim = true; }
+        const ti = lastRowIdx(rRows, /[●└] /);
+        expect(stripAnsi(rRows[ti]!).trimEnd()).toMatch(/^[●└] [WRS]/);
+        sawTool = true; writeFileSync(gate, "");
+      }
+      const lRows = splitRows(await sh.session.waitForEscapes((e) => e.includes(`BMD_${step}`) && lastRowIdx(splitRows(e), /• Waiting on 1 subagent/) >= 0, 20_000));
+      const li = lastRowIdx(lRows, /• Waiting on 1 subagent/), lPlain = stripAnsi(lRows[li]!).trimEnd();
+      expect(lPlain).toMatch(/^• W/);
+      const waitSgr = fgBefore(lRows, li, "•");
+      expect(waitSgr).toBe("\x1b[38;5;252m"); expect(fgBefore(lRows, li, "Waiting")).toBe(waitSgr);
+      if (activeSgr) expect(waitSgr).toBe(activeSgr);
+      if (lPlain.includes("· Ran")) { expect(fgBefore(lRows, li, "· Ran")).toBe("\x1b[38;5;245m"); sawDim = true; }
+      sawLitWait = true;
+      if (!sawDarkWait) {
+        const dRows = splitRows(await sh.session.waitForEscapes((e) => { const r = splitRows(e), i = lastRowIdx(r, /Waiting on 1 subagent/); return i >= 0 && !stripAnsi(r[i]!).includes("•"); }, 5_000));
+        expect(stripAnsi(dRows[lastRowIdx(dRows, /Waiting on 1 subagent/)]!).trimEnd()).toMatch(/^  W/);
+        sawDarkWait = true;
+      }
+      child.release(`BMC_${step}`);
+      await sh.session.waitForPane((p) => !p.includes("Waiting on") && !footerRow(p).includes("subagent"), 15_000);
+    }
+    expect({ sawLitWait, sawDarkWait, sawWork, sawTool, sawDim }).toEqual({ sawLitWait: true, sawDarkWait: true, sawWork: true, sawTool: true, sawDim: true });
+    await sh.quit(); passed = true;
+  } finally { for (const g of gates) if (!existsSync(g)) writeFileSync(g, ""); for (const h of held) h.release("X"); await profile.close(!passed); }
+}, TIMEOUT);

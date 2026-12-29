@@ -241,8 +241,10 @@ pub fn nextBeatMs(clock: turn_clock.Marks, now_ms: i64) ?i64 {
     return clock.started_ms + (edges_passed + 1) * activity_blink_half_period_ms;
 }
 
+/// Column-1 bullet shared by blinking activity and inline wait rows.
+pub const blink_marker = "•";
 /// Prefix of the idle activity row for running subagents and active monitors.
-pub const wait_status_prefix = "• Waiting on ";
+pub const wait_status_prefix = blink_marker ++ " Waiting on ";
 
 pub const activity_blink_half_period_ms: i64 = 500;
 /// One displayed second of an activity clock spans exactly one on/off blink

@@ -3443,9 +3443,10 @@ fn formatInlineWaitRow(alloc: std.mem.Allocator, out: *std.ArrayList(u8), label:
         if (summary[trim] == 0x1b) trim = display_width.ansiSequenceEnd(summary, trim) else if (summary[trim] == ' ') trim += 1 else break;
     }
     const lit = activity_status.activityBlinkVisible(.{ .turn_started_ms = since_ms }, now_ms) orelse true;
-    const raw = try std.mem.concat(alloc, u8, &.{ if (lit) ui_render.accent_style else "", if (lit) "•" else " ", if (lit) ui_render.reset_style else "", ui_render.permission_auto_style, if (std.mem.startsWith(u8, label, "•")) label["•".len..] else label, ui_render.dim_style, if (trim < summary.len) " · " else "", summary[trim..], ui_render.reset_style });
-    defer alloc.free(raw);
-    try footer_row_text.appendClippedEllipsized(alloc, out, raw, cols);
+    var raw: std.Io.Writer.Allocating = .init(alloc);
+    defer raw.deinit();
+    shimmer_runtime.writeBlinkLabel(&raw.writer, label, lit, if (trim < summary.len) " · " else "", summary[trim..]) catch return error.OutOfMemory;
+    try footer_row_text.appendClippedEllipsized(alloc, out, raw.written(), cols);
     return true;
 }
 

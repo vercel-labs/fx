@@ -1,6 +1,7 @@
 // Activity rendering is surface-owned.
 
 const std = @import("std");
+const activity_status = @import("../../core/output/activity_status.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const render_request = @import("../render_request.zig");
@@ -571,35 +572,34 @@ fn paintPlannedActivityRow(
     };
 }
 
+fn writeBlinkMarker(writer: *std.Io.Writer, marker: []const u8, visible: bool) !void {
+    if (visible) {
+        try writer.print("{s}{s}{s}", .{ ui_render.accent_style, marker, ui_render.reset_style });
+    } else {
+        try writer.writeByte(' ');
+    }
+}
+
+/// Writes a column-1 blinking `•` marker (or space when dark), `label` with
+/// one leading `•` stripped, an optional dim suffix, and `reset_style`.
+pub fn writeBlinkLabel(writer: *std.Io.Writer, label: []const u8, marker_visible: bool, dim_sep: []const u8, dim_suffix: []const u8) !void {
+    try writeBlinkMarker(writer, activity_status.blink_marker, marker_visible);
+    const body = if (std.mem.startsWith(u8, label, activity_status.blink_marker)) label[activity_status.blink_marker.len..] else label;
+    try writer.print("{s}{s}", .{ ui_render.permission_auto_style, body });
+    if (dim_sep.len > 0 or dim_suffix.len > 0) try writer.print("{s}{s}{s}", .{ ui_render.dim_style, dim_sep, dim_suffix });
+    try writer.writeAll(ui_render.reset_style);
+}
+
 fn writeThinkingBlinkText(out: []u8, label: []const u8, marker_visible: bool) []const u8 {
-    const marker = "•";
-    if (!std.mem.startsWith(u8, label, marker)) {
+    if (!std.mem.startsWith(u8, label, activity_status.blink_marker)) {
         return writeStaticStyledText(out, label, ui_render.dim_style);
     }
-    var w: std.Io.Writer = .fixed(out);
-    if (marker_visible) {
-        w.print("{s}{s}{s}", .{ ui_render.accent_style, marker, ui_render.reset_style }) catch return label;
-    } else {
-        w.writeAll(" ") catch return label;
-    }
-    const rest = label[marker.len..];
+    const rest = label[activity_status.blink_marker.len..];
     // The token suffix recedes into the muted gray; the verb and elapsed
     // counter keep the brighter label gray.
-    if (std.mem.find(u8, rest, " (↑")) |token_suffix| {
-        w.print("{s}{s}{s}{s}{s}", .{
-            ui_render.permission_auto_style,
-            rest[0..token_suffix],
-            ui_render.dim_style,
-            rest[token_suffix..],
-            ui_render.reset_style,
-        }) catch return label;
-    } else {
-        w.print("{s}{s}{s}", .{
-            ui_render.permission_auto_style,
-            rest,
-            ui_render.reset_style,
-        }) catch return label;
-    }
+    const split = activity_status.blink_marker.len + (std.mem.find(u8, rest, " (↑") orelse rest.len);
+    var w: std.Io.Writer = .fixed(out);
+    writeBlinkLabel(&w, label[0..split], marker_visible, "", label[split..]) catch return label;
     return w.buffered();
 }
 
@@ -657,15 +657,7 @@ fn writeToolMarkerBlinkText(out: []u8, label: []const u8, shimmer_pos: i16) []co
 
     var marker_buf: [64]u8 = undefined;
     var marker_writer: std.Io.Writer = .fixed(&marker_buf);
-    if (render_request.markerBlinkVisible(shimmer_pos)) {
-        marker_writer.print("{s}{s}{s}", .{
-            ui_render.accent_style,
-            label[marker_start..marker_end],
-            ui_render.reset_style,
-        }) catch return label;
-    } else {
-        marker_writer.writeAll(" ") catch return label;
-    }
+    writeBlinkMarker(&marker_writer, marker, render_request.markerBlinkVisible(shimmer_pos)) catch return label;
     const animated_marker = marker_writer.buffered();
     const prefix = label[0..marker_start];
     const suffix = label[marker_end..];
@@ -694,6 +686,127 @@ test "tool marker shimmer accepts the minimal final connector" {
 
     const unchanged = writeToolMarkerBlinkText(&out, "├ Read runtime.zig", 0);
     try std.testing.expectEqualStrings("├ Read runtime.zig", unchanged);
+}
+
+test "blink marker helpers preserve exact ANSI output and avoid truncation" {
+    const alloc = std.testing.allocator;
+    const a = ui_render.accent_style;
+    const p = ui_render.permission_auto_style;
+    const d = ui_render.dim_style;
+    const r = ui_render.reset_style;
+    var out: [256]u8 = undefined;
+    var exp_buf: [256]u8 = undefined;
+
+    try std.testing.expectEqualStrings(try std.mem.print(&exp_buf, "{s}•{s}{s} Thinking{s}", .{ a, r, p, r }), writeThinkingBlinkText(&out, "• Thinking", true));
+    try std.testing.expectEqualStrings(try std.mem.print(&exp_buf, " {s} Thinking{s}", .{ p, r }), writeThinkingBlinkText(&out, "• Thinking", false));
+    try std.testing.expectEqualStrings(try std.mem.print(&exp_buf, " {s} Thinking (5s){s} (↑1){s}", .{ p, d, r }), writeThinkingBlinkText(&out, "• Thinking (5s) (↑1)", false));
+    try std.testing.expectEqualStrings(try std.mem.print(&exp_buf, "{s}•{s}{s}• double{s}", .{ a, r, p, r }), writeThinkingBlinkText(&out, "•• double", true));
+    try std.testing.expectEqualStrings(try std.mem.print(&exp_buf, "{s}Waiting{s}", .{ d, r }), writeThinkingBlinkText(&out, "Waiting", true));
+    var tiny: [4]u8 = undefined;
+    try std.testing.expectEqualStrings("• Thinking", writeThinkingBlinkText(&tiny, "• Thinking", true));
+
+    try std.testing.expect(render_request.markerBlinkVisible(0) and !render_request.markerBlinkVisible(2));
+    try std.testing.expectEqualStrings(try std.mem.print(&exp_buf, "{s}●{s} Run{s}", .{ a, r, r }), writeToolMarkerBlinkText(&out, "● Run", 0));
+    try std.testing.expectEqualStrings(try std.mem.print(&exp_buf, "  Run{s}", .{r}), writeToolMarkerBlinkText(&out, "● Run", 2));
+    try std.testing.expectEqualStrings(try std.mem.print(&exp_buf, "\x1b[36m{s}└{s}\x1b[36m Sub{s}", .{ a, r, r }), writeToolMarkerBlinkText(&out, "\x1b[36m└ Sub", 0));
+    try std.testing.expectEqualStrings(try std.mem.print(&exp_buf, "\x1b[36m \x1b[36m Sub{s}", .{r}), writeToolMarkerBlinkText(&out, "\x1b[36m└ Sub", 2));
+
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    defer w.deinit();
+    try writeBlinkLabel(&w.writer, "• Waiting", true, "", "");
+    try std.testing.expectEqualStrings(try std.mem.print(&exp_buf, "{s}•{s}{s} Waiting{s}", .{ a, r, p, r }), w.written());
+    try std.testing.expect(std.mem.find(u8, w.written(), d) == null);
+    w.clearRetainingCapacity();
+    try writeBlinkLabel(&w.writer, "• Waiting", false, "", "");
+    try std.testing.expectEqualStrings(try std.mem.print(&exp_buf, " {s} Waiting{s}", .{ p, r }), w.written());
+    try std.testing.expect(std.mem.find(u8, w.written(), d) == null);
+    w.clearRetainingCapacity();
+    try writeBlinkLabel(&w.writer, "• Waiting", false, " · ", "Ran 1");
+    try std.testing.expectEqualStrings(try std.mem.print(&exp_buf, " {s} Waiting{s} · Ran 1{s}", .{ p, d, r }), w.written());
+    w.clearRetainingCapacity();
+    try writeBlinkLabel(&w.writer, "Waiting", true, " · ", "");
+    try std.testing.expectEqualStrings(try std.mem.print(&exp_buf, "{s}•{s}{s}Waiting{s} · {s}", .{ a, r, p, d, r }), w.written());
+
+    const long_summary: [5000]u8 = @splat('x');
+    w.clearRetainingCapacity();
+    try writeBlinkLabel(&w.writer, activity_status.wait_status_prefix, true, " · ", &long_summary);
+    const expected_long = try std.mem.concat(alloc, u8, &.{ a, "•", r, p, " Waiting on ", d, " · ", &long_summary, r });
+    defer alloc.free(expected_long);
+    try std.testing.expect(w.written().len > 4096);
+    try std.testing.expectEqualStrings(expected_long, w.written());
+}
+
+test "blink label fuzz: fixed seed preserves marker column and closes dim style" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(20261229);
+    const rng = prng.random();
+    const seps = [_][]const u8{ "", " · ", " " };
+    var w: std.Io.Writer.Allocating = .init(alloc);
+    defer w.deinit();
+    var plain: std.ArrayList(u8) = .empty;
+    defer plain.deinit(alloc);
+    var label_buf: [24]u8 = undefined;
+    var suffix_buf: [16]u8 = undefined;
+
+    for (0..100) |_| {
+        const lit = rng.boolean();
+        const starts_with_dot = rng.boolean();
+        const word_len = rng.intRangeAtMost(usize, 1, 16);
+        const prefix = if (starts_with_dot) activity_status.blink_marker ++ " " else " ";
+        @memcpy(label_buf[0..prefix.len], prefix);
+        for (0..word_len) |i| label_buf[prefix.len + i] = rng.intRangeAtMost(u8, 'a', 'z');
+        const label = label_buf[0 .. prefix.len + word_len];
+        const dim_sep = seps[rng.uintLessThan(usize, seps.len)];
+        const suffix_len = rng.intRangeAtMost(usize, 0, suffix_buf.len);
+        for (0..suffix_len) |i| suffix_buf[i] = rng.intRangeAtMost(u8, 'a', 'z');
+        const dim_suffix = suffix_buf[0..suffix_len];
+
+        w.clearRetainingCapacity();
+        try writeBlinkLabel(&w.writer, label, lit, dim_sep, dim_suffix);
+        const raw = w.written();
+        try std.testing.expect(std.mem.endsWith(u8, raw, ui_render.reset_style));
+        if (dim_sep.len > 0 or dim_suffix.len > 0) {
+            const dim_idx = std.mem.find(u8, raw, ui_render.dim_style) orelse return error.TestUnexpectedResult;
+            try std.testing.expect(dim_idx + ui_render.dim_style.len <= raw.len - ui_render.reset_style.len);
+        } else {
+            try std.testing.expect(std.mem.find(u8, raw, ui_render.dim_style) == null);
+        }
+
+        plain.clearRetainingCapacity();
+        try appendWithoutSequences(alloc, &plain, raw);
+        const col1 = if (lit) activity_status.blink_marker else " ";
+        try std.testing.expect(std.mem.startsWith(u8, plain.items, col1));
+        const after_col1 = plain.items[col1.len..];
+        try std.testing.expectEqual(@as(u8, ' '), after_col1[0]);
+        try std.testing.expectEqual(label[prefix.len], after_col1[1]);
+        try std.testing.expectEqualStrings(dim_suffix, plain.items[plain.items.len - dim_suffix.len ..]);
+    }
+
+    var lit_col1_buf: [64]u8 = undefined;
+    var dark_col1_buf: [64]u8 = undefined;
+    const lit_col1 = try std.mem.print(&lit_col1_buf, "{s}{s}{s}", .{ ui_render.accent_style, activity_status.blink_marker, ui_render.reset_style });
+    const dark_col1 = try std.mem.print(&dark_col1_buf, " {s}", .{ui_render.permission_auto_style});
+    var full_buf: [256]u8 = undefined;
+    var short_buf: [256]u8 = undefined;
+    const broken = [_][]const u8{ "", "•", "•••", "• ", "\x1b[31m", "\x1b]", "\xff\xfe", "\x00", "\t\r\n" };
+    var rand_buf: [24]u8 = undefined;
+    for (0..broken.len + 32) |idx| {
+        const sample = if (idx < broken.len) broken[idx] else blk: {
+            const n = rng.intRangeAtMost(usize, 0, rand_buf.len);
+            rng.bytes(rand_buf[0..n]);
+            break :blk rand_buf[0..n];
+        };
+        for ([_]bool{ true, false }) |lit| {
+            w.clearRetainingCapacity();
+            try writeBlinkLabel(&w.writer, sample, lit, "", "");
+            try std.testing.expect(std.mem.startsWith(u8, w.written(), if (lit) lit_col1 else dark_col1));
+            try std.testing.expect(std.mem.endsWith(u8, w.written(), ui_render.reset_style));
+            const full = writeThinkingBlinkText(&full_buf, sample, lit);
+            try std.testing.expect(full.len > sample.len);
+            try std.testing.expectEqualStrings(sample, writeThinkingBlinkText(short_buf[0..0], sample, lit));
+            try std.testing.expectEqualStrings(sample, writeThinkingBlinkText(short_buf[0 .. full.len - 1], sample, lit));
+        }
+    }
 }
 
 fn traceSurfaceShimmerPaint(surface: *const frame_surface.FrameSurface, row: u16, label: []const u8) void {
