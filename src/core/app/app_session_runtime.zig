@@ -22424,32 +22424,3 @@ test "isDuplicatedInterruptedStepAssistant skips legacy duplicate prose on same 
     distinct.assistant = @constCast("Next step prose.");
     try std.testing.expect(!Runtime(TestApp).isDuplicatedInterruptedStepAssistant(distinct, no_calls));
 }
-
-test "provider selection sync: applySessionPreferencePatch swaps child model before free" {
-    const base = std.testing.allocator;
-    const PatchApp = struct { alloc: Allocator, main_agent: agents.Agent = .{}, screen_owner: ?*agents.Agent = null, provider_selection: provider_runtime.Runtime };
-    var st: struct { app: PatchApp, child: agents.Agent = .{}, cap: TraceCapture, ar: std.heap.ArenaAllocator } = .{ .app = .{ .alloc = base, .provider_selection = .init(base) }, .cap = undefined, .ar = .init(base) };
-    defer st.app.provider_selection.deinit();
-    defer st.ar.deinit();
-    try provider_runtime.replaceSelectionFor(&st.app, &st.app.main_agent, .gateway, "main/model");
-    st.child.session_persistence.session_preferences = .{ .provider = .gateway, .model = try base.dupe(u8, "child/old"), .effort = .auto, .fast_mode = false };
-    defer base.free(st.child.session_persistence.session_preferences.?.model);
-    st.cap = try TraceCapture.start(base, "provider");
-    defer st.cap.deinit(base);
-    defer debug_trace.resetForTest();
-    const before = try provider_runtime.selectionCopy(&st.app, &st.child, st.ar.allocator());
-    try std.testing.expect(before.model.ptr != st.child.session_persistence.session_preferences.?.model.ptr);
-    var chk: provider_runtime.TestLockAllocator = .{ .s = .{ .child = base, .mutex = &st.app.provider_selection.mutex, .live_ptr = &st.child.session_persistence.session_preferences.?.model.ptr, .free_unlocked = true } };
-    st.app.alloc = chk.allocator();
-    defer st.app.alloc = base;
-    try Runtime(PatchApp).applySessionPreferencePatch(&st.app, &st.child, .{ .provider = .codex, .model = "child/new-longer-model", .fast_mode = true });
-    try Runtime(PatchApp).applySessionPreferencePatch(&st.app, &st.child, .{ .effort = .literal("low"), .fast_mode = false });
-    chk.s.free_unlocked = false;
-    try std.testing.expect(chk.c.f == 1 and chk.c.lv == 0 and chk.c.fl == 0 and !st.child.session_persistence.session_preferences.?.fast_mode and provider_runtime.providerCopy(&st.app, &st.child).eql(.codex));
-    try std.testing.expect(std.mem.eql(u8, "child/old", before.model) and std.mem.eql(u8, "child/new-longer-model", st.child.session_persistence.session_preferences.?.model) and std.mem.eql(u8, "main/model", provider_runtime.modelOf(&st.app, &st.app.main_agent)));
-    const log = try st.cap.finish(base);
-    defer base.free(log);
-    try provider_runtime.expectTestSelectionTrace(base, log, 1, 1, 2, &.{ "child/", "main/" });
-    try std.testing.expect(std.mem.find(u8, log, " target=preferences ") != null);
-    try provider_runtime.expectMutexBlocks(&st.app.provider_selection.mutex, Runtime(PatchApp).applySessionPreferencePatch, .{ &st.app, &st.child, SessionPreferencePatch{ .model = "child/probe" } });
-}

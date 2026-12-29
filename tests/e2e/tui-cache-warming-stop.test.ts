@@ -1555,23 +1555,219 @@ tmuxTest("seeded sequence of steps, pings, cancels, model changes, compaction, a
   }
 }, 120_000);
 
-tmuxTest("mid-tool /model switch applies to next turn with ordered provider trace", async () => {
-  const subj = makeWorkspaceHome({ provider: "gateway", models: { gateway: WARM_MODEL } }), started = join(subj.workspace, "tool-started"), go = join(subj.workspace, "go"), tracePath = join(subj.home, "provider-sync.trace.log");
-  let issued = false, session: TmuxSession | null = null;
-  const gw = startWarmingGateway({ onSubjectTurn: (rec) => !issued && rec.body.includes("TOOL_TURN_PROMPT") ? ((issued = true), shellTool("hold_1", `: > ${JSON.stringify(started)}; while [ ! -f ${JSON.stringify(go)} ]; do sleep 0.02; done`)) : warmingReply(false, rec.body.includes("SECOND_TURN_PROMPT") ? "SECOND_TURN_DONE" : "TOOL_TURN_DONE") });
-  try {
-    session = await launchTui(subj.home, subj.workspace, gw, { AI_GATEWAY_API_KEY: SUBJECT_KEY, FX_TEST_CACHE_WARMING_TTL_MS: "600000", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "provider" });
-    const traceStart = existsSync(tracePath) ? readFileSync(tracePath, "utf8").length : 0;
-    await session.sendText("TOOL_TURN_PROMPT"); await waitUntil(() => existsSync(started), `shell tool started (trace=${tracePath})`, TIMEOUT); await session.sendText(`/model ${ALT_MODEL}`); await session.waitForText(`Next turn will use ${ALT_MODEL}`, TIMEOUT);
-    writeFileSync(go, "1"); await session.waitForReplyAndTurnEnd("TOOL_TURN_DONE", TIMEOUT); await session.sendText("SECOND_TURN_PROMPT"); await session.waitForReplyAndTurnEnd("SECOND_TURN_DONE", TIMEOUT); await session.sendText("/quit"); await waitUntil(() => session!.paneStatus().dead, `clean exit (trace=${tracePath})`, TIMEOUT);
-    const sliced = (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "").slice(traceStart), diag = `trace=${tracePath}\n${sliced}`, seen = new Set<string>(), counts = { swap: 0, free: 0, snap: 0, lease: 0 };
-    expect(session.paneStatus(), diag).toEqual({ dead: true, status: 0 }); expect(gw.records.filter((r) => !r.isPing).map((r) => r.model), diag).toEqual([WARM_MODEL, WARM_MODEL, ALT_MODEL]);
-    for (const secret of [WARM_MODEL, ALT_MODEL, SUBJECT_KEY]) expect(sliced, diag).not.toContain(secret);
-    for (const line of sliced.split("\n").filter((l) => l.includes("[provider] event=selection."))) {
-      const sw = line.match(/\[provider\] event=selection\.swap v=1 target=(app|preferences) gen=(\d+) synced=true atomic=true$/), fr = line.match(/\[provider\] event=selection\.free v=1 target=(app|preferences) gen=(\d+) synced=true after_swap=true$/);
-      if (sw) { const k = `${sw[1]}:${sw[2]}`; expect(seen.has(k), diag).toBe(false); seen.add(k); counts.swap += 1; } else if (fr) { expect(seen.delete(`${fr[1]}:${fr[2]}`), diag).toBe(true); counts.free += 1; }
-      else if (/\[provider\] event=selection\.snapshot v=1 source=live locked=true owned=true reads=1$/.test(line)) counts.snap += 1; else if (/\[provider\] event=selection\.lease_apply v=1 child=false web_search=true source=snapshot$/.test(line)) counts.lease += 1; else expect(false, `unexpected: ${line}\n${diag}`).toBe(true);
+type ProviderTraceCounts = { swap: number; free: number; snap: number; lease: number };
+
+const PROVIDER_SWAP_RE =
+  /\[provider\] event=selection\.swap v=1 target=(app|preferences) gen=(\d+) synced=true atomic=true$/;
+const PROVIDER_FREE_RE =
+  /\[provider\] event=selection\.free v=1 target=(app|preferences) gen=(\d+) synced=true after_swap=true$/;
+const PROVIDER_SNAP_RE =
+  /\[provider\] event=selection\.snapshot v=1 source=live locked=true owned=true reads=1$/;
+const PROVIDER_LEASE_RE =
+  /\[provider\] event=selection\.lease_apply v=1 child=false web_search=true source=snapshot$/;
+
+function holdShellCommand(started: string, go: string): string {
+  return [
+    `: > ${JSON.stringify(started)}`,
+    "i=0",
+    `while [ ! -f ${JSON.stringify(go)} ] && [ "$i" -lt 600 ]; do sleep 0.05; i=$((i + 1)); done`,
+  ].join("; ");
+}
+
+function readTraceSlice(tracePath: string, start: number): { sliced: string; diag: string } {
+  const sliced = (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "").slice(start);
+  return { sliced, diag: `trace=${tracePath}\n${sliced}` };
+}
+
+function expectOrderedProviderTrace(tracePath: string, start: number, min: ProviderTraceCounts): void {
+  const { sliced, diag } = readTraceSlice(tracePath, start);
+  for (const forbidden of [WARM_MODEL, ALT_MODEL, SUBJECT_KEY]) {
+    expect(sliced, diag).not.toContain(forbidden);
+  }
+  const seen = new Set<string>();
+  const counts: ProviderTraceCounts = { swap: 0, free: 0, snap: 0, lease: 0 };
+  for (const line of sliced.split("\n")) {
+    if (!line.includes("[provider] event=selection.")) continue;
+    const swap = line.match(PROVIDER_SWAP_RE);
+    if (swap) {
+      const key = `${swap[1]}:${swap[2]}`;
+      expect(seen.has(key), diag).toBe(false);
+      seen.add(key);
+      counts.swap += 1;
+      continue;
     }
-    expect(Math.min(...Object.values(counts)), `${JSON.stringify(counts)} ${diag}`).toBeGreaterThanOrEqual(1);
-  } finally { if (existsSync(subj.workspace)) writeFileSync(go, "1"); await session?.kill(); runTeardownSync([["gateway.stop", () => gw.host.stop()], ["cleanup", () => cleanupIsolatedTestHome(subj.home)]]); }
+    const free = line.match(PROVIDER_FREE_RE);
+    if (free) {
+      expect(seen.delete(`${free[1]}:${free[2]}`), diag).toBe(true);
+      counts.free += 1;
+      continue;
+    }
+    if (PROVIDER_SNAP_RE.test(line)) {
+      counts.snap += 1;
+    } else if (PROVIDER_LEASE_RE.test(line)) {
+      counts.lease += 1;
+    } else {
+      expect(false, `unexpected: ${line}\n${diag}`).toBe(true);
+    }
+  }
+  const summary = `${JSON.stringify(counts)} min=${JSON.stringify(min)}\n${diag}`;
+  expect(counts.swap, summary).toBeGreaterThanOrEqual(min.swap);
+  expect(counts.free, summary).toBeGreaterThanOrEqual(min.free);
+  expect(counts.snap, summary).toBeGreaterThanOrEqual(min.snap);
+  expect(counts.lease, summary).toBeGreaterThanOrEqual(min.lease);
+}
+
+tmuxTest("mid-tool /model switch applies to next turn with ordered provider trace", async () => {
+  const subj = makeWorkspaceHome({ provider: "gateway", models: { gateway: WARM_MODEL } });
+  const started = join(subj.workspace, "tool-started");
+  const go = join(subj.workspace, "go");
+  const tracePath = join(subj.home, "provider-sync.trace.log");
+  let issued = false;
+  let session: TmuxSession | null = null;
+  const gw = startWarmingGateway({
+    onSubjectTurn: (rec) => {
+      if (!issued && rec.body.includes("TOOL_TURN_PROMPT")) {
+        issued = true;
+        return shellTool("hold_1", holdShellCommand(started, go));
+      }
+      return warmingReply(false, rec.body.includes("SECOND_TURN_PROMPT") ? "SECOND_TURN_DONE" : "TOOL_TURN_DONE");
+    },
+  });
+  try {
+    session = await launchTui(subj.home, subj.workspace, gw, {
+      AI_GATEWAY_API_KEY: SUBJECT_KEY,
+      FX_TEST_CACHE_WARMING_TTL_MS: "600000",
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "provider",
+    });
+    const traceStart = existsSync(tracePath) ? readFileSync(tracePath, "utf8").length : 0;
+    await session.sendText("TOOL_TURN_PROMPT");
+    await waitUntil(() => existsSync(started), `shell tool started (trace=${tracePath})`, TIMEOUT);
+    await session.sendText(`/model ${ALT_MODEL}`);
+    await session.waitForText(`Next turn will use ${ALT_MODEL}`, TIMEOUT);
+    writeFileSync(go, "1");
+    await session.waitForReplyAndTurnEnd("TOOL_TURN_DONE", TIMEOUT);
+    await session.sendText("SECOND_TURN_PROMPT");
+    await session.waitForReplyAndTurnEnd("SECOND_TURN_DONE", TIMEOUT);
+    await session.sendText("/quit");
+    await waitUntil(() => session!.paneStatus().dead, `clean exit (trace=${tracePath})`, TIMEOUT);
+
+    const { diag } = readTraceSlice(tracePath, traceStart);
+    expect(session.paneStatus(), diag).toEqual({ dead: true, status: 0 });
+    expect(gw.records.filter((r) => !r.isPing).map((r) => r.model), diag).toEqual([
+      WARM_MODEL,
+      WARM_MODEL,
+      ALT_MODEL,
+    ]);
+    expectOrderedProviderTrace(tracePath, traceStart, { swap: 1, free: 1, snap: 1, lease: 1 });
+  } finally {
+    if (existsSync(subj.workspace)) writeFileSync(go, "1");
+    await session?.kill();
+    runTeardownSync([
+      ["gateway.stop", () => gw.host.stop()],
+      ["cleanup", () => cleanupIsolatedTestHome(subj.home)],
+    ]);
+  }
 }, 60_000);
+
+tmuxTest(
+  "provider selection sync: seeded random mid-tool model and setting changes preserve ordered trace",
+  async () => {
+    const seed = 0x7c3e9a11;
+    const nextRand = makeXorshift32(seed);
+    const subj = makeWorkspaceHome({ provider: "gateway", models: { gateway: WARM_MODEL } });
+    const started = join(subj.workspace, "tool-started");
+    const go = join(subj.workspace, "go");
+    const tracePath = join(subj.home, "provider-sync-fuzz.trace.log");
+    let issued = false;
+    let session: TmuxSession | null = null;
+    const gw = startWarmingGateway({
+      onSubjectTurn: (rec) => {
+        if (!issued && rec.body.includes("TOOL_TURN_PROMPT")) {
+          issued = true;
+          return shellTool("fuzz_1", holdShellCommand(started, go));
+        }
+        return warmingReply(false, rec.body.includes("SECOND_TURN_PROMPT") ? "SECOND_TURN_DONE" : "TOOL_TURN_DONE");
+      },
+    });
+    try {
+      session = await launchTui(subj.home, subj.workspace, gw, {
+        AI_GATEWAY_API_KEY: SUBJECT_KEY,
+        FX_TEST_CACHE_WARMING_TTL_MS: "600000",
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "provider",
+      });
+      const traceStart = existsSync(tracePath) ? readFileSync(tracePath, "utf8").length : 0;
+      await session.sendText("TOOL_TURN_PROMPT");
+      await waitUntil(() => existsSync(started), `shell tool started (trace=${tracePath})`, TIMEOUT);
+
+      let expectedModel = WARM_MODEL;
+      const history: string[] = [];
+      for (let step = 0; step < 6; step += 1) {
+        const switchToAlt = {
+          command: `/model ${ALT_MODEL}`,
+          needle: `Next turn will use ${ALT_MODEL}`,
+          model: ALT_MODEL,
+        };
+        // WARM_MODEL has reasoning_options and fast_options in CATALOG, so pass default normal
+        // to apply without opening the inline effort/speed picker columns.
+        const switchToWarm = {
+          command: `/model ${WARM_MODEL} default normal`,
+          needle: `Next turn will use ${WARM_MODEL}`,
+          model: WARM_MODEL,
+        };
+        // Only WARM_MODEL declares reasoning_options in CATALOG; alternate /model so every step switches.
+        const actions =
+          step === 0
+            ? [switchToAlt]
+            : expectedModel === WARM_MODEL
+              ? [
+                  switchToAlt,
+                  {
+                    command: "/effort low",
+                    needle: `Next turn will use reasoning effort low for ${WARM_MODEL}`,
+                    model: WARM_MODEL,
+                  },
+                  {
+                    command: "/effort auto",
+                    needle: `Next turn will use reasoning effort default for ${WARM_MODEL}`,
+                    model: WARM_MODEL,
+                  },
+                ]
+              : [switchToWarm];
+        const chosen = actions.length === 1 ? actions[0]! : actions[nextRand() % actions.length]!;
+        const before = await scrollbackCount(session, chosen.needle);
+        await session.sendText(chosen.command);
+        await waitForScrollbackMatch(session, (plain) => plain.split(chosen.needle).length - 1 > before);
+        await session.waitForComposer(TIMEOUT);
+        expectedModel = chosen.model;
+        history.push(chosen.command);
+      }
+
+      writeFileSync(go, "1");
+      await session.waitForReplyAndTurnEnd("TOOL_TURN_DONE", TIMEOUT);
+      await session.sendText("SECOND_TURN_PROMPT");
+      await session.waitForReplyAndTurnEnd("SECOND_TURN_DONE", TIMEOUT);
+      await session.sendText("/quit");
+      await waitUntil(() => session!.paneStatus().dead, `clean exit (trace=${tracePath})`, TIMEOUT);
+
+      const { diag } = readTraceSlice(tracePath, traceStart);
+      const summary = `seed=0x${seed.toString(16)} history=${history.join(",")} ${diag}`;
+      expect(session.paneStatus(), summary).toEqual({ dead: true, status: 0 });
+      expect(gw.records.filter((r) => !r.isPing).map((r) => r.model), summary).toEqual([
+        WARM_MODEL,
+        WARM_MODEL,
+        expectedModel,
+      ]);
+      expectOrderedProviderTrace(tracePath, traceStart, { swap: 1, free: 1, snap: 1, lease: 1 });
+    } finally {
+      if (existsSync(subj.workspace)) writeFileSync(go, "1");
+      await session?.kill();
+      runTeardownSync([
+        ["gateway.stop", () => gw.host.stop()],
+        ["cleanup", () => cleanupIsolatedTestHome(subj.home)],
+      ]);
+    }
+  },
+  90_000,
+);
