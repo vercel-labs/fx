@@ -205,9 +205,9 @@ fn upgradeWorkerInner(
     const target = result.target_owned.?;
 
     if (!target.shouldInstall(current)) return;
-    var client = net_proxy.newClient(alloc);
+    var client, var expected = .{ net_proxy.newClient(alloc), @as([64]u8, undefined) };
     defer client.deinit();
-    const expected = helpers.fetchVerifiedDigest(&client, cdn_base, &target, .{}) catch |err| {
+    helpers.fetchVerifiedDigest(&client, cdn_base, &target, .{}, &expected) catch |err| {
         result.err = if (err == error.SignatureInvalid) .signature_invalid else if (err == error.OutOfMemory) .out_of_memory else transferFailure(err, .checksum_fetch_failed);
         return;
     };

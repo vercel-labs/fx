@@ -837,14 +837,14 @@ noinline fn emitDlFail(d: ?[]const u8, active: TransferControl) void {
     if (d) |msg| if (!controlCancelled(active)) traceVerify("upgrade.download.fail", msg);
 }
 
-noinline fn failVerify(ev: []const u8, d: []const u8, err: VerifyError) VerifyError {
-    traceVerify(ev, d);
+noinline fn failVerify(d: []const u8, err: VerifyError) VerifyError {
+    traceVerify(if (err == error.SignatureInvalid) "upgrade.sig.fail" else "upgrade.verify.net_err", d);
     return err;
 }
 
-fn keysForChannel(ch: Channel) [2][32]u8 {
-    return (comptime if (@import("build_options").upgrade_test_pubkey) |spec| blk: {
-        var out, var it, var i = .{ pinned_keys, std.mem.splitScalar(u8, spec, ','), @as(usize, 0) };
+fn keysForChannel(ch: Channel) []const [32]u8 {
+    return &(comptime if (@import("build_options").upgrade_test_pubkey) |spec| blk: {
+        var out, var it, var i = .{ @as([2][2][32]u8, @splat(@splat(@splat(0)))), std.mem.splitScalar(u8, spec, ','), @as(usize, 0) };
         while (it.next()) |hex| : (i += 1) {
             if (i >= 2 or hex.len != 64) @compileError("invalid -Dupgrade-test-pubkey");
             _ = std.fmt.hexToBytes(&out[i][0], hex) catch @compileError("invalid -Dupgrade-test-pubkey");
@@ -853,48 +853,46 @@ fn keysForChannel(ch: Channel) [2][32]u8 {
     } else pinned_keys)[@intFromBool(ch == .dev)];
 }
 
-noinline fn verifyManifestSignature(manifest: []const u8, sig_raw: []const u8, keys: [2][32]u8) ?u1 {
-    if (manifest.len == 0 or sig_raw.len != sig_bytes) return null;
+noinline fn verifyManifestSignature(manifest: []const u8, sig_raw: []const u8, keys: []const [32]u8) i8 {
+    if (manifest.len == 0 or sig_raw.len != sig_bytes) return -1;
     const sig = std.crypto.sign.Ed25519.Signature.fromBytes(sig_raw[0..sig_bytes].*);
-    for (keys, 0..) |k, i| if (!std.mem.allEqual(u8, &k, 0)) {
-        const pk = @call(.never_inline, std.crypto.sign.Ed25519.PublicKey.fromBytes, .{k}) catch continue;
+    for (keys, 0..) |*k, i| if (!std.mem.allEqual(u8, k, 0)) {
+        const pk = @call(.never_inline, std.crypto.sign.Ed25519.PublicKey.fromBytes, .{k.*}) catch continue;
         if (@call(.never_inline, std.crypto.sign.Ed25519.Signature.verify, .{ sig, manifest, pk })) |_| return @intCast(i) else |_| {}
     };
-    return null;
+    return -1;
 }
 
-noinline fn extractVerifiedDigest(manifest: []const u8, target: *const Target, plat: []const u8) error{ BadBuild, BadHeader, MissingEntry, DuplicateEntry }![64]u8 {
-    if (target.channel() == .dev and target.build() == 0) return error.BadBuild;
-    var bufs: [2][256]u8 = undefined;
-    const hdr = fmt_rt.bufPrint(&bufs[0], "# fx-checksums-v1 channel={s} ref={s} version={s} build={d}", .{ target.channel().label(), target.artifactRef(), target.version(), target.build() }) catch return error.BadHeader;
-    const sfx = fmt_rt.bufPrint(&bufs[1], "  {s}/fx-{s}.tar.gz", .{ target.artifactRef(), plat }) catch return error.BadHeader;
+noinline fn extractVerifiedDigest(manifest: []const u8, target: *const Target, plat: []const u8, out: *[64]u8) ?[]const u8 {
+    if (target.channel() == .dev and target.build() == 0) return "bad_build";
+    var buf: [192]u8 = undefined;
+    const hdr = fmt_rt.bufPrint(&buf, "# fx-checksums-v1 channel={s} ref={s} version={s} build={d}", .{ target.channel().label(), target.artifactRef(), target.version(), target.build() }) catch return "bad_header";
     var lines, var hits = .{ std.mem.splitScalar(u8, manifest, '\n'), @as(usize, 0) };
-    var found: [64]u8 = undefined;
-    if (!std.mem.eql(u8, lines.next() orelse return error.BadHeader, hdr)) return error.BadHeader;
+    if (!std.mem.eql(u8, lines.next() orelse "", hdr)) return "bad_header";
+    const sfx = fmt_rt.bufPrint(&buf, "  {s}/fx-{s}.tar.gz", .{ target.artifactRef(), plat }) catch return "bad_header";
     while (lines.next()) |line| if (line.len == 64 + sfx.len and std.mem.endsWith(u8, line, sfx)) {
-        for (line[0..64]) |c| if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return error.BadHeader;
-        found = line[0..64].*;
+        for (line[0..64]) |c| if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return "bad_header";
+        out.* = line[0..64].*;
         hits += 1;
     };
-    return if (hits == 1) found else if (hits == 0) error.MissingEntry else error.DuplicateEntry;
+    return if (hits == 1) null else if (hits == 0) "missing_entry" else "duplicate_entry";
 }
 
-noinline fn fetchSignedPart(client: *std.http.Client, base: []const u8, ref: []const u8, name: []const u8, max: usize, ctrl: TransferControl, miss: []const u8, stage: []const u8) VerifyError![]u8 {
-    const url = fmt_rt.allocPrint(client.allocator, "{s}/{s}/{s}", .{ base, ref, name }) catch return error.OutOfMemory;
+noinline fn fetchSignedPart(client: *std.http.Client, base: []const u8, ref: []const u8, is_sig: bool, ctrl: TransferControl) VerifyError![]u8 {
+    const url = fmt_rt.allocPrint(client.allocator, "{s}/{s}/{s}", .{ base, ref, @as([]const u8, if (is_sig) "SHA256SUMS.sig" else "SHA256SUMS") }) catch return error.OutOfMemory;
     defer client.allocator.free(url);
-    return fetchTextWithin(client, client.allocator, url, max, ctrl, idle_timeout_ms) catch |e| if (e == error.Cancelled) error.Cancelled else if (e == error.OutOfMemory) error.OutOfMemory else if (e == error.NotFound) failVerify("upgrade.sig.fail", miss, error.SignatureInvalid) else if (e == error.TooLarge) failVerify("upgrade.sig.fail", "oversize", error.SignatureInvalid) else if (e == error.UnsafeRedirect) failVerify("upgrade.verify.net_err", "unsafe_redirect", error.UnsafeRedirect) else failVerify("upgrade.verify.net_err", stage, error.SignatureFetchFailed);
+    return fetchTextWithin(client, client.allocator, url, if (is_sig) sig_bytes else max_manifest_bytes, ctrl, idle_timeout_ms) catch |e| if (e == error.Cancelled) error.Cancelled else if (e == error.OutOfMemory) error.OutOfMemory else if (e == error.NotFound) failVerify(if (is_sig) "missing_sig" else "missing_manifest", error.SignatureInvalid) else if (e == error.TooLarge) failVerify("oversize", error.SignatureInvalid) else if (e == error.UnsafeRedirect) failVerify("unsafe_redirect", error.UnsafeRedirect) else failVerify(if (is_sig) "sig" else "manifest", error.SignatureFetchFailed);
 }
 
-pub noinline fn fetchVerifiedDigest(client: *std.http.Client, base: []const u8, target: *const Target, control: TransferControl) VerifyError![64]u8 {
+pub noinline fn fetchVerifiedDigest(client: *std.http.Client, base: []const u8, target: *const Target, control: TransferControl, out: *[64]u8) VerifyError!void {
     traceVerify("upgrade.sig.start", target.channel().label());
-    const manifest = try fetchSignedPart(client, base, target.artifactRef(), "SHA256SUMS", max_manifest_bytes, control, "missing_manifest", "manifest");
+    const manifest = try fetchSignedPart(client, base, target.artifactRef(), false, control);
     defer client.allocator.free(manifest);
-    const sig_raw = try fetchSignedPart(client, base, target.artifactRef(), "SHA256SUMS.sig", sig_bytes, control, "missing_sig", "sig");
+    const sig_raw = try fetchSignedPart(client, base, target.artifactRef(), true, control);
     defer client.allocator.free(sig_raw);
-    return if (sig_raw.len != sig_bytes) failVerify("upgrade.sig.fail", "bad_len", error.SignatureInvalid) else if (verifyManifestSignature(manifest, sig_raw, keysForChannel(target.channel()))) |slot| blk: {
-        traceVerify("upgrade.sig.ok", if (slot == 0) "slot0" else "slot1");
-        break :blk extractVerifiedDigest(manifest, target, platform) catch |e| failVerify("upgrade.sig.fail", if (e == error.BadBuild) "bad_build" else if (e == error.BadHeader) "bad_header" else if (e == error.MissingEntry) "missing_entry" else "duplicate_entry", error.SignatureInvalid);
-    } else failVerify("upgrade.sig.fail", "bad_sig", error.SignatureInvalid);
+    const slot: i8 = if (sig_raw.len == sig_bytes) verifyManifestSignature(manifest, sig_raw, keysForChannel(target.channel())) else -2;
+    if (slot >= 0) traceVerify("upgrade.sig.ok", if (slot == 0) "slot0" else "slot1");
+    if (if (slot == -2) @as(?[]const u8, "bad_len") else if (slot < 0) "bad_sig" else extractVerifiedDigest(manifest, target, platform, out)) |r| return failVerify(r, error.SignatureInvalid);
 }
 
 pub noinline fn verifyFileSha256(file_path: []const u8, expected_hex: *const [64]u8) error{ChecksumMismatch}!void {
@@ -2782,16 +2780,16 @@ test "upgrade signature verification and manifest extraction" {
     const sig65 = sig0 ++ [_]u8{0};
 
     for (pinned_keys) |ch| for (ch) |slot| try std.testing.expect(std.mem.allEqual(u8, &slot, 0));
-    try std.testing.expectEqual(@as(?u1, null), verifyManifestSignature(stable_m, &sig0, pinned_keys[0]));
-    try std.testing.expectEqual(@as(?u1, null), verifyManifestSignature(stable_m, &sig0, pinned_keys[1]));
-    try std.testing.expectEqual(@as(?u1, 0), verifyManifestSignature(stable_m, &sig0, keys));
-    try std.testing.expectEqual(@as(?u1, 1), verifyManifestSignature(stable_m, &sig1, keys));
-    try std.testing.expectEqual(@as(?u1, 1), verifyManifestSignature(stable_m, &sig1, .{ zero_pk, kp1.public_key.bytes }));
-    try std.testing.expectEqual(@as(?u1, 0), verifyManifestSignature(dev_m, &dev_sig0, keys));
+    try std.testing.expectEqual(@as(i8, -1), verifyManifestSignature(stable_m, &sig0, &pinned_keys[0]));
+    try std.testing.expectEqual(@as(i8, -1), verifyManifestSignature(stable_m, &sig0, &pinned_keys[1]));
+    try std.testing.expectEqual(@as(i8, 0), verifyManifestSignature(stable_m, &sig0, &keys));
+    try std.testing.expectEqual(@as(i8, 1), verifyManifestSignature(stable_m, &sig1, &keys));
+    try std.testing.expectEqual(@as(i8, 1), verifyManifestSignature(stable_m, &sig1, &.{ zero_pk, kp1.public_key.bytes }));
+    try std.testing.expectEqual(@as(i8, 0), verifyManifestSignature(dev_m, &dev_sig0, &keys));
     for ([_][]const u8{ &sig_bad, &flipped, sig0[0..63], &sig65 }) |s| {
-        try std.testing.expectEqual(@as(?u1, null), verifyManifestSignature(stable_m, s, keys));
+        try std.testing.expectEqual(@as(i8, -1), verifyManifestSignature(stable_m, s, &keys));
     }
-    try std.testing.expectEqual(@as(?u1, null), verifyManifestSignature("", &sig0, keys));
+    try std.testing.expectEqual(@as(i8, -1), verifyManifestSignature("", &sig0, &keys));
 
     var st = try Target.initStable(alloc, "v9.9.9");
     defer st.deinit(alloc);
@@ -2799,9 +2797,12 @@ test "upgrade signature verification and manifest extraction" {
     defer dt.deinit(alloc);
     var dt0 = try Target.parseDevManifest(alloc, "{\"version\":\"9.9.9\",\"commit\":\"" ++ rev ++ "\",\"build\":0}");
     defer dt0.deinit(alloc);
-    try std.testing.expectEqualStrings(d3, &(try extractVerifiedDigest(stable_m, &st, "macos-aarch64")));
-    try std.testing.expectEqualStrings(d2, &(try extractVerifiedDigest(dev_m, &dt, "linux-x86_64")));
-    try std.testing.expectError(error.BadBuild, extractVerifiedDigest(dev_m, &dt0, "linux-x86_64"));
+    var digest: [64]u8 = undefined;
+    try std.testing.expectEqual(@as(?[]const u8, null), extractVerifiedDigest(stable_m, &st, "macos-aarch64", &digest));
+    try std.testing.expectEqualStrings(d3, &digest);
+    try std.testing.expectEqual(@as(?[]const u8, null), extractVerifiedDigest(dev_m, &dt, "linux-x86_64", &digest));
+    try std.testing.expectEqualStrings(d2, &digest);
+    try std.testing.expectEqualStrings("bad_build", extractVerifiedDigest(dev_m, &dt0, "linux-x86_64", &digest).?);
     const bad_hdr = [_][]const u8{
         "# fx-checksums-v1 channel=dev ref=v9.9.9 version=9.9.9 build=0\n" ++ d1 ++ "  v9.9.9/fx-linux-aarch64.tar.gz\n",
         "# fx-checksums-v1 channel=stable ref=v9.9.8 version=9.9.9 build=0\n" ++ d1 ++ "  v9.9.9/fx-linux-aarch64.tar.gz\n",
@@ -2811,18 +2812,18 @@ test "upgrade signature verification and manifest extraction" {
         "# fx-checksums-v1 channel=stable ref=v9.9.9 version=9.9.9 build=0\r\n" ++ d1 ++ "  v9.9.9/fx-linux-aarch64.tar.gz\n",
         "# fx-checksums-v1 channel=stable ref=v9.9.9 version=9.9.9 build=0\n" ++ comptime text_utils.repeat("A", 64) ++ "  v9.9.9/fx-linux-aarch64.tar.gz\n",
     };
-    for (bad_hdr) |m| try std.testing.expectError(error.BadHeader, extractVerifiedDigest(m, &st, "linux-aarch64"));
+    for (bad_hdr) |m| try std.testing.expectEqualStrings("bad_header", extractVerifiedDigest(m, &st, "linux-aarch64", &digest).?);
     const bad_miss = [_][]const u8{
         "# fx-checksums-v1 channel=stable ref=v9.9.9 version=9.9.9 build=0\n" ++ d1 ++ "  v9.9.9/fx-linux-aarch64.tar.gz\r\n",
         "# fx-checksums-v1 channel=stable ref=v9.9.9 version=9.9.9 build=0\n" ++ d1 ++ " v9.9.9/fx-linux-aarch64.tar.gz\n",
         "# fx-checksums-v1 channel=stable ref=v9.9.9 version=9.9.9 build=0\n" ++ d1 ++ " *v9.9.9/fx-linux-aarch64.tar.gz\n",
         "# fx-checksums-v1 channel=stable ref=v9.9.9 version=9.9.9 build=0\n" ++ d2 ++ "  v9.9.9/fx-linux-x86_64.tar.gz\n",
     };
-    for (bad_miss) |m| try std.testing.expectError(error.MissingEntry, extractVerifiedDigest(m, &st, "linux-aarch64"));
+    for (bad_miss) |m| try std.testing.expectEqualStrings("missing_entry", extractVerifiedDigest(m, &st, "linux-aarch64", &digest).?);
     const dup_m = "# fx-checksums-v1 channel=stable ref=v9.9.9 version=9.9.9 build=0\n" ++
         d1 ++ "  v9.9.9/fx-linux-aarch64.tar.gz\n" ++
         d2 ++ "  v9.9.9/fx-linux-aarch64.tar.gz\n";
-    try std.testing.expectError(error.DuplicateEntry, extractVerifiedDigest(dup_m, &st, "linux-aarch64"));
+    try std.testing.expectEqualStrings("duplicate_entry", extractVerifiedDigest(dup_m, &st, "linux-aarch64", &digest).?);
 
     var tf = try debug_trace.TestTraceFile.start(alloc, "sig.trace", "upgrade");
     defer tf.deinit(alloc);
@@ -2841,13 +2842,16 @@ test "upgrade signature verification and manifest extraction" {
         for ([_]struct { []const u8, VerifyError }{
             .{ "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", error.SignatureInvalid },
             .{ "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", error.SignatureFetchFailed },
+            .{ "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope", error.SignatureFetchFailed },
+            .{ "HTTP/1.1 404 Not Found\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope", error.SignatureInvalid },
+            .{ "HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n0123456789", error.SignatureFetchFailed },
         }) |row| {
             var srv: OneAnswerServer = .{};
             try srv.start(row[0]);
             defer srv.deinit();
             const base = try srv.url(alloc);
             defer alloc.free(base);
-            try std.testing.expectError(row[1], fetchVerifiedDigest(&client, base, &st, .{}));
+            try std.testing.expectError(row[1], fetchVerifiedDigest(&client, base, &st, .{}, &digest));
         }
     }
     const log = try tf.finish(alloc, 16_384);
@@ -2869,10 +2873,10 @@ fn fuzzUpgradeSignature(keys: [2][32]u8, smith: *std.testing.Smith) anyerror!voi
     const split = @min(bytes.len, sig_bytes);
     const sig = bytes[0..split];
     const manifest = bytes[split..];
-    try std.testing.expectEqual(@as(?u1, null), verifyManifestSignature(manifest, sig, pinned_keys[0]));
-    const got = verifyManifestSignature(manifest, sig, keys);
-    if (sig.len != sig_bytes or manifest.len == 0) try std.testing.expectEqual(@as(?u1, null), got);
-    if (bytes.len > sig_bytes) try std.testing.expectEqual(@as(?u1, null), verifyManifestSignature(manifest, bytes[0 .. sig_bytes + 1], keys));
+    try std.testing.expectEqual(@as(i8, -1), verifyManifestSignature(manifest, sig, &pinned_keys[0]));
+    const got = verifyManifestSignature(manifest, sig, &keys);
+    if (sig.len != sig_bytes or manifest.len == 0) try std.testing.expectEqual(@as(i8, -1), got);
+    if (bytes.len > sig_bytes) try std.testing.expectEqual(@as(i8, -1), verifyManifestSignature(manifest, bytes[0 .. sig_bytes + 1], &keys));
     var ver = "9.9.9".*;
     var sref = "v9.9.9".*;
     var rev = text_utils.repeat("a", 40).*;
@@ -2881,9 +2885,11 @@ fn fuzzUpgradeSignature(keys: [2][32]u8, smith: *std.testing.Smith) anyerror!voi
         .{ .stable = .{ .version = &ver, .artifact_ref = &sref } },
         .{ .dev = .{ .version = &ver, .revision = &rev, .artifact_ref = &dref, .build = 7 } },
     }) |t| {
-        const digest = extractVerifiedDigest(manifest, &t, "linux-x86_64") catch |err| switch (err) {
-            error.BadBuild, error.BadHeader, error.MissingEntry, error.DuplicateEntry => continue,
-        };
+        var digest: [64]u8 = undefined;
+        if (extractVerifiedDigest(manifest, &t, "linux-x86_64", &digest)) |reason| {
+            try std.testing.expect(std.mem.eql(u8, reason, "bad_build") or std.mem.eql(u8, reason, "bad_header") or std.mem.eql(u8, reason, "missing_entry") or std.mem.eql(u8, reason, "duplicate_entry"));
+            continue;
+        }
         for (digest) |c| try std.testing.expect((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'));
         try std.testing.expect(std.mem.find(u8, manifest, &digest) != null);
     }

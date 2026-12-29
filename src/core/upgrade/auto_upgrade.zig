@@ -373,7 +373,7 @@ pub const AutoUpgrade = struct {
             helpers.fetchTarget(alloc, self.selected_channel, cdn_base, self.transferControl())) catch return;
         defer target.deinit(alloc);
 
-        if (!target.shouldInstall(staged.baseline(current))) return;
+        if (!target.shouldInstall(staged.baseline(current))) return if (!staged.installed) self.setState(.waiting);
 
         var label_buf: [64]u8 = undefined;
         const label = target.writeDisplayLabel(&label_buf) catch return;
@@ -415,9 +415,9 @@ pub const AutoUpgrade = struct {
         cdn_base: []const u8,
         label: ?[]const u8,
     ) InstallError!void {
-        var client = net_proxy.newClient(alloc);
+        var client, var expected = .{ net_proxy.newClient(alloc), @as([64]u8, undefined) };
         defer client.deinit();
-        const expected = helpers.fetchVerifiedDigest(&client, cdn_base, &target, self.transferControl()) catch |err| return if (err == error.Cancelled) error.Cancelled else if (err == error.SignatureInvalid) error.SignatureInvalid else if (err == error.OutOfMemory) error.AllocFailed else error.ChecksumFailed;
+        helpers.fetchVerifiedDigest(&client, cdn_base, &target, self.transferControl(), &expected) catch |err| return if (err == error.Cancelled) error.Cancelled else if (err == error.SignatureInvalid) error.SignatureInvalid else if (err == error.OutOfMemory) error.AllocFailed else error.ChecksumFailed;
         if (label) |l| {
             self.setLatestVersion(l);
             self.setState(.downloading);
@@ -860,4 +860,55 @@ test "signature_failed label and canceled poll preservation stay distinct from f
     au.runOnce(std.testing.allocator, .{ .channel = .dev, .version = "0.0.21", .revision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .build = 1 }, &staged);
     if (!staged.installed and au.getState() == .checking) au.setState(if (prev == .signature_failed) .signature_failed else .waiting);
     try std.testing.expectEqual(State.signature_failed, au.getState());
+
+    const builtin = @import("builtin");
+    if (builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) {
+        const alloc = std.testing.allocator;
+        const testing_listener = @import("../shared/testing_listener.zig");
+        const Srv = struct {
+            server: std.Io.net.Server = undefined,
+            serving: testing_listener.ServerThread = .{},
+            fn run(self: *@This()) void {
+                defer self.serving.done.store(true, .seq_cst);
+                const z = io_mod.getIo();
+                const conn = (self.serving.accept(&self.server, z) catch return) orelse return;
+                defer self.serving.close(z, conn);
+                var rbuf: [256]u8 = undefined;
+                var reader = conn.reader(z, &rbuf);
+                while (true) {
+                    const line = reader.interface.takeDelimiterInclusive('\n') catch return;
+                    if (std.mem.eql(u8, line, "\r\n")) break;
+                }
+                var wbuf: [128]u8 = undefined;
+                var writer = conn.writer(z, &wbuf);
+                writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nv0.0.21\n") catch return;
+                writer.interface.flush() catch return;
+            }
+            fn start(self: *@This()) !void {
+                const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+                self.server = try addr.listen(io_mod.getIo(), .{});
+                errdefer self.server.deinit(io_mod.getIo());
+                self.serving.thread = try std.Thread.spawn(.{}, run, .{self});
+            }
+            fn deinit(self: *@This()) void {
+                self.serving.stop(&self.server, 5_000) catch {};
+                self.server.deinit(io_mod.getIo());
+            }
+        };
+        var srv: Srv = .{};
+        try srv.start();
+        defer srv.deinit();
+        const url = try alloc.print("http://127.0.0.1:{d}", .{srv.server.socket.address.getPort()});
+        defer alloc.free(url);
+        var env = std.process.Environ.Map.init(alloc);
+        defer env.deinit();
+        try env.put("FX_TEST_UPGRADE_BASE_URL", url);
+        io_mod.setEnvironMap(&env);
+        defer io_mod.resetEnvironForTest();
+        au.selected_channel = .stable;
+        au.should_stop.store(false, .release);
+        au.setState(.signature_failed);
+        au.runOnce(alloc, .{ .channel = .stable, .version = "0.0.21", .revision = "" }, &staged);
+        try std.testing.expectEqual(State.waiting, au.getState());
+    }
 }
