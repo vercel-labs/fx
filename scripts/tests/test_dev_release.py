@@ -10,9 +10,9 @@ import textwrap
 import unittest
 
 from scripts.tests.test_ci_modules import ci_runs_module
-from scripts.tests.test_pgso_concurrency import concurrency
 from scripts.tests.workflow_text import (
     comment_out,
+    concurrency,
     has_line,
     key_value,
     permissions_entries,

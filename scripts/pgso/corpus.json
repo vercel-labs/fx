@@ -1526,6 +1526,18 @@
       "requires_tmux": false
     },
     {
+      "name": "verify-tui-deferred-shell-interact-fuzz",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-deferred-shell-interact-fuzz.test.ts"
+      ],
+      "test_file": "tui-deferred-shell-interact-fuzz.test.ts",
+      "requires_tmux": true
+    },
+    {
       "name": "verify-tui-subagent-wait-card-fuzz",
       "argv": [
         "bun",

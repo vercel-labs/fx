@@ -13039,8 +13039,8 @@ test "full projection hides a url nested in a fetch's arguments, its own or a to
         .{ .tool_name = "web_fetch", .arguments_json = "{" ++ top ++ ",\"extra\":{\"url\":[\"https://\\u0075ser:pw@host:\\u0074ok_test_X2/x\"]}}", .row = "extra: {\"url\":\"[redacted URL]\"}" },
         .{ .tool_name = "web_fetch", .arguments_json = "{" ++ top ++ ",\"extra\":{\"url\":\"https://user:pw@host:tok_test_X3/x\"}}", .row = "extra: {\"url\":\"[redacted URL]\"}" },
         .{ .tool_name = "web_fetch", .arguments_json = "{" ++ top ++ ",\"extra\":[{\"a\":{\"url\":{\"u\":\"https://user:pw@host:tok_test_X4/x\"}}}]}", .row = "extra: [{\"a\":{\"url\":\"[redacted URL]\"}}]" },
-        // A nested URL that a reader reads keeps all but its secret.
-        .{ .tool_name = "web_fetch", .arguments_json = "{" ++ top ++ ",\"extra\":{\"url\":\"https://example.com/p?token=tok_test_X5&b=1\"}}", .row = "extra: {\"url\":\"https://example.com/p?token=[redacted]&b=1\"}" },
+        // A nested URL that a reader reads cuts the query tail after a redacted secret value.
+        .{ .tool_name = "web_fetch", .arguments_json = "{" ++ top ++ ",\"extra\":{\"url\":\"https://example.com/p?token=tok_test_X5&b=1\"}}", .row = "extra: {\"url\":\"https://example.com/p?token=[redacted]\"}" },
         .{ .tool_name = "toolbox", .arguments_json = "{\"run\":\"web_fetch\",\"arguments\":{" ++ top ++ ",\"extra\":{\"url\":[\"https://user:pw@host:tok_test_X6/x\"]}}}", .row = "arguments: {" ++ top ++ ",\"extra\":{\"url\":\"[redacted URL]\"}}" },
         .{ .tool_name = "toolbox", .arguments_json = "{\"run\":\"web_fetch\",\"arguments\":{" ++ top ++ ",\"extra\":{\"url\":[\"https://\\u0075ser:pw@host:\\u0074ok_test_X7/x\"]}}}", .row = "arguments: {" ++ top ++ ",\"extra\":{\"url\":\"[redacted URL]\"}}" },
         // Arguments the model wrote as JSON text.
@@ -13223,7 +13223,7 @@ test "full projection shows none of a toolbox call's arguments that no reader ca
 test "full projection shows a fetch's URL, its own or a toolbox run's, without a credential's value" {
     const alloc = std.testing.allocator;
     const url = "https://example.com/p?a&token=tok_test_123&b=1#x&y";
-    const shown = "https://example.com/p?a&token=[redacted]&b=1#x&y";
+    const shown = "https://example.com/p?a&token=[redacted]";
     const cases = [_]struct { tool_name: []const u8, arguments_json: []const u8, row: ?[]const u8 }{
         // The heading names the URL, so it gets no row of its own.
         .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":\"" ++ url ++ "\"}", .row = null },

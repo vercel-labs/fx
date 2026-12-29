@@ -446,6 +446,12 @@ jobs:
             done
           fi
           head_dir="$PWD"
+          # Match scripts/binary-size-ceilings.json: allow raising
+          # scripts/split_opt_artifact_baseline.json only in a standalone PR
+          # that touches solely that file (guarded by CODEOWNERS approval).
+          # Any PR touching another file still enforces the base-commit ratchet,
+          # and scripts/binary_size_hygiene_baseline.json may never grow.
+          standalone_artifact_baseline="$(git diff --name-only -z "$base" "$GITHUB_SHA" | python3 -c 'import sys; items = [p for p in sys.stdin.buffer.read().split(b"\0") if p]; print("true" if items == [b"scripts/split_opt_artifact_baseline.json"] else "false")')"
           (
             CDPATH='' cd -- "$base_dir"
             export PYTHONPATH="$base_dir"
@@ -453,9 +459,16 @@ jobs:
               --baseline "$head_dir/scripts/binary_size_hygiene_baseline.json" \
               --check-baseline-against "$base_dir/scripts/binary_size_hygiene_baseline.json"
             if [ "$has_artifact_base" = true ]; then
-              python3 -B -m scripts.check_split_opt_artifact \
-                --baseline "$head_dir/scripts/split_opt_artifact_baseline.json" \
-                --check-baseline-against "$base_dir/scripts/split_opt_artifact_baseline.json"
+              if [ "$standalone_artifact_baseline" = true ]; then
+                echo "Standalone scripts/split_opt_artifact_baseline.json PR: validating schema (CODEOWNERS approval required for increases)."
+                python3 -B -m scripts.check_split_opt_artifact \
+                  --baseline "$head_dir/scripts/split_opt_artifact_baseline.json" \
+                  --check-baseline-against "$head_dir/scripts/split_opt_artifact_baseline.json"
+              else
+                python3 -B -m scripts.check_split_opt_artifact \
+                  --baseline "$head_dir/scripts/split_opt_artifact_baseline.json" \
+                  --check-baseline-against "$base_dir/scripts/split_opt_artifact_baseline.json"
+              fi
             fi
             python3 -B -m scripts.check_binary_size_hygiene \
               --root "$head_dir" \
@@ -4843,6 +4856,37 @@ jobs:
             ${{ runner.temp }}/fx-pgso-stale/logs
           if-no-files-found: warn
           retention-days: 7
+
+  # Runs the shared split-opt LLVM IR and outliner-suffix pass tests against the
+  # pinned LLVM 22 toolchain (and Zig, which native test_ir_size cases invoke).
+  # Uses ubuntu-24.04 for the pinned LLVM linker's libxml2 (like sdk-napi-pgso)
+  # and to run the native x86_64 Linux runtime test in test_ir_size.py.
+  split-opt-ir-tests:
+    name: Split-opt IR pass tests (LLVM 22)
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'split-opt-ir')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-checks
+
+      - name: Setup LLVM
+        id: llvm
+        uses: ./.github/actions/setup-llvm
+
+      - name: Run split-opt IR and outliner-suffix tests
+        env:
+          FX_PGSO_LLVM_BIN: ${{ steps.llvm.outputs.llvm-bin }}
+          FX_PGSO_TEST_LLVM_BIN: ${{ steps.llvm.outputs.llvm-bin }}
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -B -m unittest -v scripts.split_opt.tests.test_ir_size scripts.split_opt.tests.test_ir_merge_similar scripts.split_opt.tests.test_outliner_suffix
   # ---- area: platform ---- end
 
   # The one check a pull request needs. It passes only when every always-on job
@@ -4948,6 +4992,7 @@ jobs:
       - fuzz-plan
       - fuzz-search
       - pgso-stale-linux-arm64
+      - split-opt-ir-tests
       # ---- area: platform ---- end
     runs-on: ubuntu-latest
     timeout-minutes: 5
