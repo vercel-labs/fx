@@ -28763,34 +28763,36 @@ describe("scoped rules execution gate", () => {
     }
   }, 40_000);
 
+  const mcpCalls = (p: string) => (existsSync(p) ? readFileSync(p, "utf8").split("\n").filter(Boolean) : []);
+  const toolOut = (body: string, id: string) => { const p = (gatewayRequest(body).prompt.flatMap((m) => (Array.isArray(m.content) ? m.content : [])) as Array<Record<string, unknown>>).find((x) => x.type === "tool-result" && x.toolCallId === id); const o = p?.output as Record<string, unknown> | undefined; return o?.type === "execution-denied" && typeof o.reason === "string" ? o.reason : toolResultOutput(body, id); };
+  const expectTrace = (trace: string, id: string, name: string, kind: string, extra?: RegExp) => {
+    const lines = trace.split("\n").filter((l) => l.includes("event=execution_result") && new RegExp(`(?:^| )call_id=${id}(?: |$)`).test(l));
+    expect(lines, `call_id=${id}`).toHaveLength(1);
+    expect(lines[0]).toMatch(new RegExp(`(?:^| )name=${name}(?: |$)`)); expect(lines[0]).toMatch(new RegExp(`(?:^| )result_kind=${kind}(?: |$)`));
+    if (extra) expect(lines[0]).toMatch(extra);
+  };
+  const checkScoped = (outs: string[], dir: string, rule: string, tag: string, failures: string[]) => {
+    const last = outs[outs.length - 1]!;
+    if (outs.slice(0, -1).some((o) => o.includes("<scoped-rules"))) failures.push(`${tag} early scoped`);
+    if (!last.includes(`<scoped-rules from="${dir}/AGENTS.md" scope="${dir}">`) || !last.includes(rule) || occurrenceCount(last, "<scoped-rules") !== 1) failures.push(`${tag} scoped ${dir}`);
+  };
+  const runCase = async (label: string, dirs: ReadonlyArray<readonly [string, string, string]>, decision: "clear" | "caution", respond: (body: string, step: number, root: FixtureRoot, mcp: ReturnType<typeof writeMcpFixture>, failures: string[]) => Response, toolCount = 1) => {
+    const root = createFixtureRoot(label), tracePath = join(root.root, "trace.log"), mcp = writeMcpFixture(root, { toolCount }), failures: string[] = [];
+    for (const [d, rule, body] of dirs) { mkdirSync(join(root.workspace, d), { recursive: true }); writeFileSync(join(root.workspace, d, "AGENTS.md"), rule); writeFileSync(join(root.workspace, d, "a.txt"), body); }
+    let step = 0, primaryOk = false;
+    const gw = startDynamicFakeGateway((body) => respond(body, step++, root, mcp, failures), { classifierDecision: decision, models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    try {
+      const res = await runFx(["ask", "--json", "--auto", "--no-save", `Run ${label}.`], { cwd: root.workspace, env: gateEnv(root, gw, tracePath), timeoutMs: 30_000 });
+      expect(res.code, `trace=${tracePath}\n${res.stderr}`).toBe(0); expect(failures, `trace=${tracePath}`).toEqual([]);
+      primaryOk = true;
+      return { trace: readFileSync(tracePath, "utf8"), gw, mcpCount: mcpCalls(mcp.callLogPath).length };
+    } finally {
+      gw.stop();
+      try { if (existsSync(mcp.pidPath)) { const pid = Number.parseInt(readFileSync(mcp.pidPath, "utf8"), 10); try { await waitForProcessExit(pid); } catch (e) { if (isSingleOtherProcess(pid)) try { process.kill(pid, "SIGKILL"); } catch { /* already exited */ } if (primaryOk) throw e; } } } finally { rmSync(root.root, { recursive: true, force: true }); }
+    }
+  };
+
   test("parallel targetless MCP runs alongside scoped read while write, shell, and denied MCP stay gated", async () => {
-    const mcpCalls = (p: string) => (existsSync(p) ? readFileSync(p, "utf8").split("\n").filter(Boolean) : []);
-    const expectTrace = (trace: string, id: string, name: string, kind: string, extra?: RegExp) => {
-      const lines = trace.split("\n").filter((l) => l.includes("event=execution_result") && new RegExp(`(?:^| )call_id=${id}(?: |$)`).test(l));
-      expect(lines, `call_id=${id}`).toHaveLength(1);
-      expect(lines[0]).toMatch(new RegExp(`(?:^| )name=${name}(?: |$)`)); expect(lines[0]).toMatch(new RegExp(`(?:^| )result_kind=${kind}(?: |$)`));
-      if (extra) expect(lines[0]).toMatch(extra);
-    };
-    const checkScoped = (outs: string[], dir: string, rule: string, tag: string, failures: string[]) => {
-      const last = outs[outs.length - 1]!;
-      if (outs.slice(0, -1).some((o) => o.includes("<scoped-rules"))) failures.push(`${tag} early scoped`);
-      if (!last.includes(`<scoped-rules from="${dir}/AGENTS.md" scope="${dir}">`) || !last.includes(rule) || occurrenceCount(last, "<scoped-rules") !== 1) failures.push(`${tag} scoped ${dir}`);
-    };
-    const runCase = async (label: string, dirs: ReadonlyArray<readonly [string, string, string]>, decision: "clear" | "caution", respond: (body: string, step: number, root: FixtureRoot, mcp: ReturnType<typeof writeMcpFixture>, failures: string[]) => Response) => {
-      const root = createFixtureRoot(label), tracePath = join(root.root, "trace.log"), mcp = writeMcpFixture(root), failures: string[] = [];
-      for (const [d, rule, body] of dirs) { mkdirSync(join(root.workspace, d), { recursive: true }); writeFileSync(join(root.workspace, d, "AGENTS.md"), rule); writeFileSync(join(root.workspace, d, "a.txt"), body); }
-      let step = 0, primaryOk = false;
-      const gw = startDynamicFakeGateway((body) => respond(body, step++, root, mcp, failures), { classifierDecision: decision, models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
-      try {
-        const res = await runFx(["ask", "--json", "--auto", "--no-save", `Run ${label}.`], { cwd: root.workspace, env: gateEnv(root, gw, tracePath), timeoutMs: 30_000 });
-        expect(res.code, `trace=${tracePath}\n${res.stderr}`).toBe(0); expect(failures, `trace=${tracePath}`).toEqual([]);
-        primaryOk = true;
-        return { trace: readFileSync(tracePath, "utf8"), gw };
-      } finally {
-        gw.stop();
-        try { if (existsSync(mcp.pidPath)) { const pid = Number.parseInt(readFileSync(mcp.pidPath, "utf8"), 10); try { await waitForProcessExit(pid); } catch (e) { if (isSingleOtherProcess(pid)) try { process.kill(pid, "SIGKILL"); } catch { /* already exited */ } if (primaryOk) throw e; } } } finally { rmSync(root.root, { recursive: true, force: true }); }
-      }
-    };
     const clear = await runCase("sr-mcp-par", [["sub", "SUB_MCP_RULE\n", "sub-a\n"], ["sub2", "SUB2_MCP_RULE\n", "sub2-a\n"]], "clear", (body, step, root, mcp, f) => {
       if (step === 0) return toolBatch([{ id: "r0", name: "read_file", input: { path: "sub/a.txt" } }, { id: "w0", name: "write_file", input: { path: "sub/b.txt", content: "no\n" } }, { id: "s0", name: "shell", input: { action: "run", cwd: "sub", command: "pwd" } }, { id: "m0", name: "toolbox", input: { run: DYNAMIC_MCP_TOOL_NAME, arguments: { text: "ok" } } }]);
       if (step === 1) {
@@ -28821,4 +28823,41 @@ describe("scoped rules execution gate", () => {
     expectTrace(deny.trace, "cr0", "read_file", "model_output");
     expectTrace(deny.trace, "cm0", DYNAMIC_MCP_TOOL_NAME, "permission_denied", /(?:^| )reason=review_caution(?: |$)/);
   }, 45_000);
+
+  test("seeded outside parallel-batch fuzz verifies targetless MCP and scoped-rules invariants (seed 0x5eed7419)", async () => {
+    let st = 0x5eed7419 >>> 0; const seen = new Set<string>();
+    const nextU32 = () => { st = (st + 0x6d2b79f5) >>> 0; let t = Math.imul(st ^ (st >>> 15), 1 | st); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return (t ^ (t >>> 14)) >>> 0; };
+    for (let trial = 0; trial < 16; trial++) {
+      const dir = `sub${trial}`, rule = `FUZZ_RULE_${trial}`, val = `val-${trial}`, caution = (nextU32() & 1) === 1, decision = caution ? "caution" : "clear", cautionRe = caution ? /(?:^| )reason=review_caution(?: |$)/ : undefined;
+      const sMask = 1 + (nextU32() % 7), dMask = 1 + (nextU32() % 3);
+      const batch = ([
+        { k: "r", on: (sMask & 1) !== 0, call: { id: `r${trial}`, name: "read_file", input: { path: `${dir}/a.txt` } }, name: "read_file", kind: "model_output" },
+        { k: "w", on: (sMask & 2) !== 0, call: { id: `w${trial}`, name: "write_file", input: { path: `${dir}/b.txt`, content: "no\n" } }, name: "write_file", kind: "context_deferred" },
+        { k: "s", on: (sMask & 4) !== 0, call: { id: `s${trial}`, name: "shell", input: { action: "run", cwd: dir, command: "pwd" } }, name: "shell", kind: "context_deferred" },
+        { k: "m", on: (dMask & 1) !== 0, call: { id: `m${trial}`, name: "toolbox", input: { run: DYNAMIC_MCP_TOOL_NAME, arguments: { text: `ok-${trial}` } } }, name: DYNAMIC_MCP_TOOL_NAME, kind: caution ? "permission_denied" : "model_output", extra: cautionRe },
+        { k: "d", on: (dMask & 2) !== 0, call: { id: `d${trial}`, name: "mcp_fixture_network_tool_01", input: { request: "direct" } }, name: "mcp_fixture_network_tool_01", kind: "error" },
+      ] as const).filter((x) => x.on);
+      for (let i = batch.length - 1; i > 0; i--) { const j = nextU32() % (i + 1); [batch[i], batch[j]] = [batch[j]!, batch[i]!]; }
+      const seq = batch.map((x) => x.k).join(""), hasM = (dMask & 1) !== 0, wantMcp = hasM && !caution ? 1 : 0, tag = `t${trial}(${decision}:${seq})`; let checked = false;
+      const res = await runCase(`sr-mcp-fuzz-${trial}`, [[dir, `${rule}\n`, `${val}\n`]], decision, (body, step, root, mcp, f) => {
+        if (step === 0) return toolBatch(batch.map((x) => x.call));
+        checked = true; const outs = batch.map((x) => toolOut(body, x.call.id)), calls = mcpCalls(mcp.callLogPath);
+        if (calls.length !== wantMcp || (wantMcp === 1 && !calls[0]!.includes(`"ok-${trial}"`))) f.push(`${tag} mcp=${calls.length}/${wantMcp}`);
+        batch.forEach((it, i) => {
+          const o = outs[i]!, def = o.includes(DEFERRED_NOTICE);
+          if (it.k === "r" && (!o.includes(val) || def)) f.push(`${tag} r bad`);
+          if (it.k === "w" && (!def || existsSync(join(root.workspace, `${dir}/b.txt`)))) f.push(`${tag} w bad`);
+          if (it.k === "s" && !def) f.push(`${tag} s bad`);
+          if (it.k === "m" && (def || (caution ? !o.includes("tool_review_held") || !o.includes("review_caution") : !o.includes("unexpected MCP call")))) f.push(`${tag} m def=${def}${def ? "" : ` ${o.slice(0, 80)}`}`);
+          if (it.k === "d" && (def || !o.includes("is not one of the tools in this request"))) f.push(`${tag} d def=${def}${def ? "" : ` ${o.slice(0, 80)}`}`);
+        });
+        checkScoped(outs, dir, rule, tag, f);
+        return fakeGatewayFinalText("done");
+      }, 2);
+      expect(checked, tag).toBe(true); expect(res.mcpCount, tag).toBe(wantMcp); expect(res.gw.classifierRequests, tag).toHaveLength(hasM ? 1 : 0);
+      for (const it of batch) { expectTrace(res.trace, it.call.id, it.name, it.kind, "extra" in it ? it.extra : undefined); seen.add(it.k === "m" || it.k === "d" ? `${it.k}-${decision}` : it.k); }
+      if (dMask === 3) seen.add("md"); if (/[md]$/.test(seq)) seen.add("dyn-last"); if (/m.*[ws]/.test(seq)) seen.add("m-before-def"); if (/[ws].*m/.test(seq)) seen.add("def-before-m");
+    }
+    expect(["r", "w", "s", "m-clear", "m-caution", "d-clear", "d-caution", "md", "dyn-last", "def-before-m", "m-before-def"].filter((k) => !seen.has(k))).toEqual([]);
+  }, 90_000);
 });
