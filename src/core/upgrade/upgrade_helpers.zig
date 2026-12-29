@@ -2747,3 +2747,164 @@ test "upgrade_redirect: resolved HTTPS upgrade redirects stay on the same origin
 test "every saved input of the upgrade_redirect fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").upgrade_redirect, redirect_fuzz_max_bytes);
 }
+
+test "upgrade signature verification and manifest extraction" {
+    const Ed = std.crypto.sign.Ed25519;
+    const alloc = std.testing.allocator;
+    const kp0 = try Ed.KeyPair.generateDeterministic(@splat(1));
+    const kp1 = try Ed.KeyPair.generateDeterministic(@splat(3));
+    const kp_bad = try Ed.KeyPair.generateDeterministic(@splat(4));
+    const zero_pk: [32]u8 = @splat(0);
+    const keys: [2][32]u8 = .{ kp0.public_key.bytes, kp1.public_key.bytes };
+    const rev = comptime text_utils.repeat("a", 40);
+    const d1 = comptime text_utils.repeat("1", 64);
+    const d2 = comptime text_utils.repeat("2", 64);
+    const d3 = comptime text_utils.repeat("3", 64);
+    const d4 = comptime text_utils.repeat("4", 64);
+    const stable_m =
+        "# fx-checksums-v1 channel=stable ref=v9.9.9 version=9.9.9 build=0\n" ++
+        d1 ++ "  v9.9.9/fx-linux-aarch64.tar.gz\n" ++
+        d2 ++ "  v9.9.9/fx-linux-x86_64.tar.gz\n" ++
+        d3 ++ "  v9.9.9/fx-macos-aarch64.tar.gz\n" ++
+        d4 ++ "  v9.9.9/fx-macos-x86_64.tar.gz\n";
+    const dev_m =
+        "# fx-checksums-v1 channel=dev ref=dev/" ++ rev ++ " version=9.9.9 build=7\n" ++
+        d1 ++ "  dev/" ++ rev ++ "/fx-linux-aarch64.tar.gz\n" ++
+        d2 ++ "  dev/" ++ rev ++ "/fx-linux-x86_64.tar.gz\n" ++
+        d3 ++ "  dev/" ++ rev ++ "/fx-macos-aarch64.tar.gz\n" ++
+        d4 ++ "  dev/" ++ rev ++ "/fx-macos-x86_64.tar.gz\n";
+    const sig0 = (try kp0.sign(stable_m, null)).toBytes();
+    const sig1 = (try kp1.sign(stable_m, null)).toBytes();
+    const sig_bad = (try kp_bad.sign(stable_m, null)).toBytes();
+    const dev_sig0 = (try kp0.sign(dev_m, null)).toBytes();
+    var flipped = sig0;
+    flipped[63] ^= 1;
+    const sig65 = sig0 ++ [_]u8{0};
+
+    for (pinned_keys) |ch| for (ch) |slot| try std.testing.expect(std.mem.allEqual(u8, &slot, 0));
+    try std.testing.expectEqual(@as(?u1, null), verifyManifestSignature(stable_m, &sig0, pinned_keys[0]));
+    try std.testing.expectEqual(@as(?u1, null), verifyManifestSignature(stable_m, &sig0, pinned_keys[1]));
+    try std.testing.expectEqual(@as(?u1, 0), verifyManifestSignature(stable_m, &sig0, keys));
+    try std.testing.expectEqual(@as(?u1, 1), verifyManifestSignature(stable_m, &sig1, keys));
+    try std.testing.expectEqual(@as(?u1, 1), verifyManifestSignature(stable_m, &sig1, .{ zero_pk, kp1.public_key.bytes }));
+    try std.testing.expectEqual(@as(?u1, 0), verifyManifestSignature(dev_m, &dev_sig0, keys));
+    for ([_][]const u8{ &sig_bad, &flipped, sig0[0..63], &sig65 }) |s| {
+        try std.testing.expectEqual(@as(?u1, null), verifyManifestSignature(stable_m, s, keys));
+    }
+    try std.testing.expectEqual(@as(?u1, null), verifyManifestSignature("", &sig0, keys));
+
+    var st = try Target.initStable(alloc, "v9.9.9");
+    defer st.deinit(alloc);
+    var dt = try Target.parseDevManifest(alloc, "{\"version\":\"9.9.9\",\"commit\":\"" ++ rev ++ "\",\"build\":7}");
+    defer dt.deinit(alloc);
+    var dt0 = try Target.parseDevManifest(alloc, "{\"version\":\"9.9.9\",\"commit\":\"" ++ rev ++ "\",\"build\":0}");
+    defer dt0.deinit(alloc);
+    try std.testing.expectEqualStrings(d3, &(try extractVerifiedDigest(stable_m, &st, "macos-aarch64")));
+    try std.testing.expectEqualStrings(d2, &(try extractVerifiedDigest(dev_m, &dt, "linux-x86_64")));
+    try std.testing.expectError(error.BadBuild, extractVerifiedDigest(dev_m, &dt0, "linux-x86_64"));
+    const bad_hdr = [_][]const u8{
+        "# fx-checksums-v1 channel=dev ref=v9.9.9 version=9.9.9 build=0\n" ++ d1 ++ "  v9.9.9/fx-linux-aarch64.tar.gz\n",
+        "# fx-checksums-v1 channel=stable ref=v9.9.8 version=9.9.9 build=0\n" ++ d1 ++ "  v9.9.9/fx-linux-aarch64.tar.gz\n",
+        "# fx-checksums-v1 channel=stable ref=v9.9.9 version=9.9.8 build=0\n" ++ d1 ++ "  v9.9.9/fx-linux-aarch64.tar.gz\n",
+        "# fx-checksums-v1 channel=stable ref=v9.9.9 version=9.9.9 build=1\n" ++ d1 ++ "  v9.9.9/fx-linux-aarch64.tar.gz\n",
+        "# fx-checksums-v1\n" ++ d1 ++ "  v9.9.9/fx-linux-aarch64.tar.gz\n",
+        "# fx-checksums-v1 channel=stable ref=v9.9.9 version=9.9.9 build=0\r\n" ++ d1 ++ "  v9.9.9/fx-linux-aarch64.tar.gz\n",
+        "# fx-checksums-v1 channel=stable ref=v9.9.9 version=9.9.9 build=0\n" ++ comptime text_utils.repeat("A", 64) ++ "  v9.9.9/fx-linux-aarch64.tar.gz\n",
+    };
+    for (bad_hdr) |m| try std.testing.expectError(error.BadHeader, extractVerifiedDigest(m, &st, "linux-aarch64"));
+    const bad_miss = [_][]const u8{
+        "# fx-checksums-v1 channel=stable ref=v9.9.9 version=9.9.9 build=0\n" ++ d1 ++ "  v9.9.9/fx-linux-aarch64.tar.gz\r\n",
+        "# fx-checksums-v1 channel=stable ref=v9.9.9 version=9.9.9 build=0\n" ++ d1 ++ " v9.9.9/fx-linux-aarch64.tar.gz\n",
+        "# fx-checksums-v1 channel=stable ref=v9.9.9 version=9.9.9 build=0\n" ++ d1 ++ " *v9.9.9/fx-linux-aarch64.tar.gz\n",
+        "# fx-checksums-v1 channel=stable ref=v9.9.9 version=9.9.9 build=0\n" ++ d2 ++ "  v9.9.9/fx-linux-x86_64.tar.gz\n",
+    };
+    for (bad_miss) |m| try std.testing.expectError(error.MissingEntry, extractVerifiedDigest(m, &st, "linux-aarch64"));
+    const dup_m = "# fx-checksums-v1 channel=stable ref=v9.9.9 version=9.9.9 build=0\n" ++
+        d1 ++ "  v9.9.9/fx-linux-aarch64.tar.gz\n" ++
+        d2 ++ "  v9.9.9/fx-linux-aarch64.tar.gz\n";
+    try std.testing.expectError(error.DuplicateEntry, extractVerifiedDigest(dup_m, &st, "linux-aarch64"));
+
+    var tf = try debug_trace.TestTraceFile.start(alloc, "sig.trace", "upgrade");
+    defer tf.deinit(alloc);
+    try writeTempFile(tf.tmp.dir, "a.bin", "x");
+    const root = try io_mod.dirRealpathAlloc(alloc, tf.tmp.dir, ".");
+    defer alloc.free(root);
+    const bin_p = try std.Io.Dir.path.join(alloc, &.{ root, "a.bin" });
+    defer alloc.free(bin_p);
+    const ok_hex: [64]u8 = "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881".*;
+    const bad_hex: [64]u8 = @splat('0');
+    try verifyFileSha256(bin_p, &ok_hex);
+    try std.testing.expectError(error.ChecksumMismatch, verifyFileSha256(bin_p, &bad_hex));
+    if (builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) {
+        var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+        defer client.deinit();
+        for ([_]struct { []const u8, VerifyError }{
+            .{ "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", error.SignatureInvalid },
+            .{ "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", error.SignatureFetchFailed },
+        }) |row| {
+            var srv: OneAnswerServer = .{};
+            try srv.start(row[0]);
+            defer srv.deinit();
+            const base = try srv.url(alloc);
+            defer alloc.free(base);
+            try std.testing.expectError(row[1], fetchVerifiedDigest(&client, base, &st, .{}));
+        }
+    }
+    const log = try tf.finish(alloc, 16_384);
+    defer alloc.free(log);
+    try std.testing.expect(std.mem.find(u8, log, "schema=upgrade.verify.v1 event=upgrade.checksum.ok detail=sha256") != null);
+    try std.testing.expect(std.mem.find(u8, log, "schema=upgrade.verify.v1 event=upgrade.checksum.fail detail=mismatch") != null);
+    try std.testing.expect(std.mem.find(u8, log, "schema=upgrade.verify.v1 event=upgrade.sig.ok") == null);
+    if (builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) {
+        try std.testing.expect(std.mem.find(u8, log, "schema=upgrade.verify.v1 event=upgrade.sig.fail detail=missing_manifest") != null);
+        try std.testing.expect(std.mem.find(u8, log, "schema=upgrade.verify.v1 event=upgrade.verify.net_err detail=manifest") != null);
+    }
+}
+
+const sig_fuzz_max_bytes: usize = max_manifest_bytes + sig_bytes;
+
+fn fuzzUpgradeSignature(keys: [2][32]u8, smith: *std.testing.Smith) anyerror!void {
+    var buf: [sig_fuzz_max_bytes]u8 = undefined;
+    const bytes = buf[0..@intCast(smith.slice(&buf))];
+    const split = @min(bytes.len, sig_bytes);
+    const sig = bytes[0..split];
+    const manifest = bytes[split..];
+    try std.testing.expectEqual(@as(?u1, null), verifyManifestSignature(manifest, sig, pinned_keys[0]));
+    const got = verifyManifestSignature(manifest, sig, keys);
+    if (sig.len != sig_bytes or manifest.len == 0) try std.testing.expectEqual(@as(?u1, null), got);
+    if (bytes.len > sig_bytes) try std.testing.expectEqual(@as(?u1, null), verifyManifestSignature(manifest, bytes[0 .. sig_bytes + 1], keys));
+    var ver = "9.9.9".*;
+    var sref = "v9.9.9".*;
+    var rev = text_utils.repeat("a", 40).*;
+    var dref = ("dev/" ++ text_utils.repeat("a", 40)).*;
+    for ([_]Target{
+        .{ .stable = .{ .version = &ver, .artifact_ref = &sref } },
+        .{ .dev = .{ .version = &ver, .revision = &rev, .artifact_ref = &dref, .build = 7 } },
+    }) |t| {
+        const digest = extractVerifiedDigest(manifest, &t, "linux-x86_64") catch |err| switch (err) {
+            error.BadBuild, error.BadHeader, error.MissingEntry, error.DuplicateEntry => continue,
+        };
+        for (digest) |c| try std.testing.expect((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'));
+        try std.testing.expect(std.mem.find(u8, manifest, &digest) != null);
+    }
+}
+
+test "fuzz upgrade_signature" {
+    const kp = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(1));
+    const keys: [2][32]u8 = .{ kp.public_key.bytes, @splat(0) };
+    const zero_sig = text_utils.repeat("\x00", sig_bytes);
+    try std.testing.fuzz(keys, fuzzUpgradeSignature, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            text_utils.repeat("\x01", 63),
+            zero_sig,
+            zero_sig ++ "# fx-checksums-v1 channel=stable ref=v9.9.9 version=9.9.9 build=0\n" ++ text_utils.repeat("1", 64) ++ "  v9.9.9/fx-linux-x86_64.tar.gz\n",
+            zero_sig ++ "# fx-checksums-v1\n",
+            zero_sig ++ "\xff\x00\r\n",
+        }) ++ @import("fuzz_corpus").upgrade_signature.*),
+    });
+}
+
+test "every saved input of the upgrade_signature fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").upgrade_signature, sig_fuzz_max_bytes);
+}

@@ -7,7 +7,7 @@
  * Requires: tmux installed and available in PATH.
  */
 import { execFileSync, execSync, spawnSync, type ExecFileSyncOptions, type SpawnSyncOptions } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, sign as cryptoSign } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
@@ -1071,21 +1071,47 @@ export function startDynamicFakeGateway(
 // fx, which the fake upgrade installs, runs with `relaunchEnv`'s variables,
 // such as its own FX_RECORD tape. Each dev revision's wrapper names its
 // revision in a comment, and `setRevision` publishes a newer dev build.
+const UPGRADE_PLATFORMS = ["linux-aarch64", "linux-x86_64", "macos-aarch64", "macos-x86_64"] as const;
+const ED25519_PKCS8_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
+
+function makeTestEd25519(byte: number) {
+  const priv = createPrivateKey({ key: Buffer.concat([ED25519_PKCS8_PREFIX, Buffer.alloc(32, byte)]), format: "der", type: "pkcs8" });
+  return { priv, hex: createPublicKey(priv).export({ format: "der", type: "spki" }).subarray(-32).toString("hex") };
+}
+
+export const TEST_UPGRADE_PUBKEYS = `${makeTestEd25519(1).hex},${makeTestEd25519(2).hex}`;
+
+export function signUpgradeManifest(
+  channel: "stable" | "dev",
+  ref: string,
+  version: string,
+  build: number,
+  digests: Record<string, string>,
+  seedByte = channel === "stable" ? 1 : 2,
+): { sums: Buffer; sig: Buffer } {
+  const lines = [`# fx-checksums-v1 channel=${channel} ref=${ref} version=${version} build=${build}`];
+  for (const p of UPGRADE_PLATFORMS) lines.push(`${digests[p] ?? "0".repeat(64)}  ${ref}/fx-${p}.tar.gz`);
+  const sums = Buffer.from(`${lines.join("\n")}\n`, "utf8");
+  return { sums, sig: cryptoSign(null, sums, makeTestEd25519(seedByte).priv) };
+}
+
 export function startUpgradeServer(
   root: string,
   argvLogPath: string,
   options: {
     stableVersion?: string;
     revision?: string;
-    /** The dev release's build number in dev.json; left out when unset. */
-    build?: number;
+    /** The dev release's build number in dev.json; defaults to 10_000_000, null omits it. */
+    build?: number | null;
     relaunchEnv?: Record<string, string>;
+    override?: (req: Request, path: string) => Response | null;
   } = {},
 ): {
   baseUrl: string;
-  setRevision: (revision: string, build?: number) => void;
+  setRevision: (revision: string, build?: number | null) => void;
   /** How many times fx has read dev.json. */
   devChecks: () => number;
+  requests: string[];
   stop: () => void;
 } {
   const relaunchExports = Object.entries(options.relaunchEnv ?? {})
@@ -1124,8 +1150,9 @@ ${relaunchExports}exec ${shellQuote(FX_BIN)} "$@"
 
   const platform = `${process.platform === "darwin" ? "macos" : "linux"}-${process.arch === "arm64" ? "aarch64" : "x86_64"}`;
   let revision = options.revision ?? "abcdef0123456789abcdef0123456789abcdef01";
-  let build = options.build;
+  let build: number | null = options.build === undefined ? 10_000_000 : options.build;
   let devChecks = 0;
+  const requests: string[] = [];
   const stableRevision = revision;
   archiveFor(revision);
   const stableVersion = options.stableVersion ?? "9.9.9";
@@ -1135,11 +1162,22 @@ ${relaunchExports}exec ${shellQuote(FX_BIN)} "$@"
     port: 0,
     fetch(request) {
       const path = new URL(request.url).pathname;
+      requests.push(path);
+      const custom = options.override?.(request, path);
+      if (custom) return custom;
       const devArchiveRoute = `/dev/${revision}/fx-${platform}.tar.gz`;
       if (path === "/latest.txt") return new Response(`v${stableVersion}\n`);
       if (path === "/dev.json") {
         devChecks += 1;
-        return Response.json(build === undefined ? { version: "9.9.9", commit: revision } : { version: "9.9.9", commit: revision, build });
+        return Response.json(build === null ? { version: "9.9.9", commit: revision } : { version: "9.9.9", commit: revision, build });
+      }
+      if (path === `/v${stableVersion}/SHA256SUMS` || path === `/v${stableVersion}/SHA256SUMS.sig`) {
+        const m = signUpgradeManifest("stable", `v${stableVersion}`, stableVersion, 0, { [platform]: archiveFor(stableRevision).checksum });
+        return new Response(path.endsWith(".sig") ? m.sig : m.sums);
+      }
+      if (path === `/dev/${revision}/SHA256SUMS` || path === `/dev/${revision}/SHA256SUMS.sig`) {
+        const m = signUpgradeManifest("dev", `dev/${revision}`, "9.9.9", build ?? 0, { [platform]: archiveFor(revision).checksum });
+        return new Response(path.endsWith(".sig") ? m.sig : m.sums);
       }
       if (path === stableArchiveRoute) return new Response(archiveFor(stableRevision).archive);
       if (path === devArchiveRoute) return new Response(archiveFor(revision).archive);
@@ -1150,12 +1188,13 @@ ${relaunchExports}exec ${shellQuote(FX_BIN)} "$@"
   });
   return {
     baseUrl: `http://127.0.0.1:${server.port}`,
-    setRevision: (next: string, nextBuild?: number) => {
+    setRevision: (next: string, nextBuild?: number | null) => {
       archiveFor(next);
       revision = next;
-      build = nextBuild;
+      build = nextBuild === undefined ? (build === null ? null : build + 1) : nextBuild;
     },
     devChecks: () => devChecks,
+    requests,
     stop: () => server.stop(true),
   };
 }

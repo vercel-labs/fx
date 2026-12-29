@@ -844,3 +844,20 @@ test "setLatestVersion truncates to stored capacity" {
     try std.testing.expectEqual(@as(usize, 32), latest.len);
     try std.testing.expectEqualStrings("12345678901234567890123456789012", latest);
 }
+
+test "signature_failed label and canceled poll preservation stay distinct from failed" {
+    var au = AutoUpgrade{};
+    var buf: [64]u8 = undefined;
+    au.setState(.failed);
+    try std.testing.expectEqualStrings("Update failed", au.statusLabel(&buf));
+    au.setState(.signature_failed);
+    try std.testing.expectEqualStrings("Update signature check failed", au.statusLabel(&buf));
+    try std.testing.expect(AutoUpgrade.failureToShow(error.SignatureInvalid));
+    const prev = au.getState();
+    au.setState(.checking);
+    au.should_stop.store(true, .release);
+    var staged: StagedBuild = .{};
+    au.runOnce(std.testing.allocator, .{ .channel = .dev, .version = "0.0.21", .revision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .build = 1 }, &staged);
+    if (!staged.installed and au.getState() == .checking) au.setState(if (prev == .signature_failed) .signature_failed else .waiting);
+    try std.testing.expectEqual(State.signature_failed, au.getState());
+}

@@ -169,6 +169,12 @@
       "iterations": 1000000
     },
     {
+      "name": "upgrade_signature",
+      "module": "fx",
+      "test": "fuzz upgrade_signature",
+      "iterations": 1500000
+    },
+    {
       "name": "gateway_endpoint_settings",
       "module": "fx",
       "test": "gateway endpoint settings, keys and addresses decode or are refused on fuzzed bytes",

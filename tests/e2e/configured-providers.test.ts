@@ -11,7 +11,7 @@ import * as messagesFake from "./fixtures/anthropic-messages";
 import * as responsesFake from "./fixtures/responses";
 import { makePrivateCa } from "./fixtures/private-ca";
 import { endedLogLines, holdChildAnswerInOrder, rebuildLog, rootSessionIds, savedText } from "./saved-sessions";
-import { TmuxSession, processRuns, reviewedActionEvidence, tmuxAvailable, shellQuote } from "./tmux-helpers";
+import { TmuxSession, processRuns, reviewedActionEvidence, tmuxAvailable, shellQuote, signUpgradeManifest } from "./tmux-helpers";
 import { collectFiles, installCommandHelper, ipv6LoopbackAvailable, waitForCondition } from "./fixtures/shared-helpers";
 import { waitForNewTraceReport } from "./trace-report";
 import { paddedPng, solidPng } from "./fixtures/image-encoding";
@@ -4078,16 +4078,16 @@ describe("outbound proxy", () => {
     }, 60000);
 
     test("refuses cross-origin redirects on archive, checksum, text output, and __upgrade-check", async () => {
-      let mode: "archive" | "checksum" | "check" = "archive";
+      let mode: "archive" | "checksum" | "sig" | "check" = "archive";
+      const signed = signUpgradeManifest("stable", "v99.0.0", "99.0.0", 0, {});
       const h = await startHarness((path, trap) => {
         if (mode === "check") return redirect(`http://127.0.0.1:${trap.httpPort}/latest.txt`);
-        if (path === "/latest.txt") return new Response("99.0.0\n");
+        if (path === "/latest.txt") return new Response("v99.0.0\n");
         if (path.endsWith(".tar.gz")) {
           return mode === "archive" ? redirect("https://other.invalid/fx.tar.gz") : new Response("not-a-tar");
         }
-        if (path.endsWith(".tar.gz.sha256")) {
-          return redirect(`http://127.0.0.1:${trap.httpPort}/fx.tar.gz.sha256`);
-        }
+        if (path === "/v99.0.0/SHA256SUMS") return mode === "checksum" ? redirect(`http://127.0.0.1:${trap.httpPort}/SHA256SUMS`) : new Response(signed.sums);
+        if (path === "/v99.0.0/SHA256SUMS.sig") return mode === "sig" ? redirect(`http://127.0.0.1:${trap.httpPort}/SHA256SUMS.sig`) : new Response(signed.sig);
         return new Response("missing", { status: 404 });
       });
       const f = fixture();
@@ -4106,6 +4106,14 @@ describe("outbound proxy", () => {
         expect(textRes.code).toBe(1);
         expect(textRes.signal).toBeNull();
         expect(textRes.stdout).toContain(`error: ${refusedMessage}`);
+        expectOnlyReleaseOrigin(h, tracePath);
+
+        h.reset();
+        mode = "sig";
+        const sigRes = await runFx(["upgrade", "--channel", "stable", "--json"], { cwd: f.workspace, env, timeoutMs: 30000 });
+        expect(sigRes.code).toBe(1);
+        expect(sigRes.signal).toBeNull();
+        expect(JSON.parse(sigRes.stdout).error).toBe(refusedMessage);
         expectOnlyReleaseOrigin(h, tracePath);
 
         h.reset();
