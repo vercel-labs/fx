@@ -6667,4 +6667,119 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     TIMEOUT,
   );
 
+  async function runAuthorityTrace(
+    run: (session: TmuxSession, waitReady: (ok: (pane: string) => boolean) => Promise<string>) => Promise<void>,
+    extraRequired: string[],
+  ) {
+    const home = createIsolatedTestHome();
+    const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-authority-")));
+    const tracePath = join(home, "authority.trace.log");
+    const crashPath = join(home, ".fx", "diagnostics", "last-crash.jsonl");
+    let failed = false;
+    try {
+      const opts = {
+        instances: 2,
+        env: { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "authority" },
+        remainOnExit: true,
+        reuse: { home, workspace },
+      };
+      await withHost(echoMarker, opts, async ({ session }) => {
+        const waitReady = (ok: (pane: string) => boolean) =>
+          session.waitForPane((pane) => ok(pane) && hasEmptyComposer(pane), 15_000);
+        await waitReady((p) => p.includes("fx 1/2"));
+        await run(session, waitReady);
+        await quitWith(session, "/quit");
+        expect(session.paneStatus()).toEqual({ dead: true, status: 0 });
+      });
+      expect(existsSync(crashPath)).toBe(false);
+      const steps = readFileSync(tracePath, "utf8")
+        .split("\n")
+        .filter((line) => line.includes("contract=authority_visibility"))
+        .map((line) => / step=(\S+)/.exec(line)?.[1] ?? "");
+      expect(steps.every(Boolean)).toBe(true);
+      const prevOf: Record<string, string[]> = {
+        instance_publish: ["instance_init_persistence"],
+        host_publish: ["host_configured"],
+        host_close_begin: ["host_unpublish"],
+        session_close_begin: ["session_unpublish"],
+        agent_free_begin: ["child_unpublish", "first_instance_unpublish"],
+        child_id_free: ["child_id_swap"],
+      };
+      for (let i = 0; i < steps.length; i += 1) {
+        const prev = i > 0 ? steps[i - 1] : "";
+        if (steps[i] === "instance_init_persistence" && prev === "instance_publish") {
+          expect(steps[i + 1] ?? "", `orphan init at ${i}`).toBe("instance_publish");
+        }
+        if (Object.hasOwn(prevOf, steps[i])) {
+          expect(prevOf[steps[i]], `${steps[i]}@${i} after ${prev}`).toContain(prev);
+        }
+      }
+      const inits = steps.filter((s) => s === "instance_init_persistence").length;
+      const pubs = steps.filter((s) => s === "instance_publish").length;
+      expect(inits).toBeGreaterThanOrEqual(pubs);
+      expect(inits).toBeLessThanOrEqual(pubs + 1);
+      for (const req of [...Object.keys(prevOf), ...extraRequired]) expect(steps).toContain(req);
+    } catch (err) {
+      failed = true;
+      throw new Error(`${err instanceof Error ? err.message : String(err)}\ntrace: ${tracePath}`, { cause: err });
+    } finally {
+      if (!failed) cleanupIsolatedTestHome(home);
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  }
+
+  test("instance lifecycle emits ordered authority traces across launch reset and close", async () => {
+    await runAuthorityTrace(async (session, waitReady) => {
+      await promptMarker(session, "AUTH_ONE");
+      await session.sendText("/new");
+      await waitReady((p) => p.includes("fx 1/2") && !p.includes("DONE_AUTH_ONE"));
+      await session.sendText("/launch");
+      await waitReady((p) => p.includes("fx 3/3"));
+      await switchAgent(session, 2);
+      await waitReady((p) => p.includes("fx 2/3"));
+      await session.sendText("/close");
+      await waitReady((p) => p.includes("/2"));
+      await switchAgent(session, 1);
+      await waitReady((p) => p.includes("fx 1/2"));
+      await session.sendText("/close");
+      await waitReady((p) => !/fx \d+\/\d+/.test(p));
+    }, ["session_publish", "child_unpublish", "first_instance_unpublish"]);
+  }, TIMEOUT);
+
+  test("instance lifecycle fuzz emits ordered authority traces for fixed-seed commands", async () => {
+    await runAuthorityTrace(async (session, waitReady) => {
+      let seed = 0x4a7c2e12 >>> 0;
+      const next = (n: number) => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) % n);
+      let count = 2;
+      let active = 1;
+      const hasHeader = (p: string) => (count === 1 ? !/fx \d+\/\d+/.test(p) : p.includes(`fx ${active}/${count}`));
+      const waitHeader = () => waitReady(hasHeader);
+      for (let i = 0; i < 12; i += 1) {
+        const op = next(4);
+        if (op === 0 && count < 4) {
+          count += 1;
+          active = count;
+          await session.sendText("/launch");
+          await waitHeader();
+        } else if (op === 1 && count > 1) {
+          const target = ((active - 1 + 1 + next(count - 1)) % count) + 1;
+          active = target;
+          await switchAgent(session, target);
+          await waitHeader();
+        } else if (op === 2 && count > 1) {
+          count -= 1;
+          await session.sendText("/close");
+          const pane = await waitReady((p) => (count === 1 ? !/fx \d+\/\d+/.test(p) : p.includes(`/${count}`)));
+          active = count === 1 ? 1 : Number(new RegExp(`fx (\\d+)/${count}`).exec(pane)?.[1] ?? "1");
+        } else {
+          const tag = `FZ_${i}`;
+          await promptMarker(session, tag);
+          await session.sendText("/new");
+          await waitReady((p) => !p.includes(`DONE_${tag}`));
+          await waitHeader();
+        }
+      }
+    }, ["session_publish", "child_unpublish"]);
+  }, TIMEOUT);
+
 });

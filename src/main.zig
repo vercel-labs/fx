@@ -34772,3 +34772,218 @@ test "inline idle wait fuzz: fixed seed preserves single-row width, constant hei
         try std.testing.expect(!fx.app.shell.shimmer_is_overlay);
     }
 }
+
+const AuthorityFreeProbe = struct {
+    backing: Allocator,
+    app: ?*App = null,
+    ptr: usize = 0,
+    child: ?*app_agents_runtime.ChildAgent = null,
+    want_id: ?[]const u8 = null,
+    saw: bool = false,
+    ok: bool = false,
+    fn allocator(self: *@This()) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = a, .resize = r, .remap = m, .free = f } };
+    }
+    fn a(p: *anyopaque, n: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+        return @as(*@This(), @ptrCast(@alignCast(p))).backing.rawAlloc(n, al, ra);
+    }
+    fn r(p: *anyopaque, b: []u8, al: std.mem.Alignment, n: usize, ra: usize) bool {
+        return @as(*@This(), @ptrCast(@alignCast(p))).backing.rawResize(b, al, n, ra);
+    }
+    fn m(p: *anyopaque, b: []u8, al: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        return @as(*@This(), @ptrCast(@alignCast(p))).backing.rawRemap(b, al, n, ra);
+    }
+    fn f(p: *anyopaque, b: []u8, al: std.mem.Alignment, ra: usize) void {
+        const s: *@This() = @ptrCast(@alignCast(p));
+        if (s.app) |app| if (s.ptr != 0 and @intFromPtr(b.ptr) == s.ptr) {
+            s.saw = true;
+            const unlocked = app.permission_state.authority_mutex.tryLock();
+            if (unlocked) app.permission_state.authority_mutex.unlock(io_mod.getIo());
+            s.ok = unlocked and if (s.want_id) |id| std.mem.eql(u8, s.child.?.id, id) //
+                else if (s.child) |c| std.mem.findScalar(@TypeOf(c), app.child_agents.items, c) == null //
+                else !app.instances.first_open;
+        };
+        s.backing.rawFree(b, al, ra);
+    }
+};
+
+test "authority visibility: publish, lookup, metadata, and teardown" {
+    const alloc = std.testing.allocator;
+    const A = App.AgentsAppRuntime;
+    const S = App.SessionAppRuntime;
+    app_agents_runtime.test_release_timeout_ms = 0;
+    defer app_agents_runtime.test_release_timeout_ms = null;
+    var cap = try debug_trace.TestTraceFile.start(alloc, "trace.log", "authority");
+    defer cap.deinit(alloc);
+    var tp: @import("core/subagent/child_state.zig").TestParent = undefined;
+    try tp.init(alloc);
+    defer tp.deinit();
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var probe: AuthorityFreeProbe = .{ .backing = alloc };
+    var app = closingAppForTest(probe.allocator(), sink);
+    app.session_title_generation = false;
+    app.workspace_root = try alloc.dupe(u8, tp.home);
+    defer app.deinit();
+    defer probe.app = null;
+    const v2 = try testExitSession(alloc, &tp.store, tp.home, true);
+    var v2_owned = true;
+    errdefer if (v2_owned) v2.close();
+    const fmt = "{{\"agent\":\"{s}\",\"fingerprint\":\"{s}\",\"profile\":\"main\",\"report\":\"final\"}}";
+    var dbuf: [192]u8 = undefined;
+    for ([_][3][]const u8{ .{ "c-1", "w1", "alpha" }, .{ "c-2", "w2", "beta" } }, [_]u8{ 'a', 'b' }) |m, ch| {
+        const fp: [64]u8 = @splat(ch);
+        try v2.appendChildLines(&.{
+            .{ .spawned = .{ .child = m[0], .work_id = m[1], .data = try std.mem.print(&dbuf, fmt, .{ m[2], &fp }) } },
+            .{ .finished = .{ .child = m[0], .work_id = m[1], .outcome = .cancelled, .data = "{\"report\":true}" } },
+        });
+    }
+    v2_owned = false;
+    try S.attachChildV2Session(&app, &app.main_agent, v2);
+    const mhost = S.subagentHost(&app).?;
+    try std.testing.expect(mhost.managed.person_at_root and mhost.report_sink != null);
+    const inst = try A.addInstance(&app);
+    const cv2 = try testExitSession(alloc, &tp.store, tp.home, false);
+    try S.attachChildV2Session(&app, &inst.agent, cv2);
+    for ([_]?[]const u8{ "sess-1", null }) |next| {
+        const want = next orelse "instance";
+        probe = .{ .backing = alloc, .app = &app, .ptr = @intFromPtr(inst.id.ptr), .child = inst, .want_id = want };
+        try A.nameInstance(&app, inst, next);
+        try std.testing.expectEqual(true, probe.saw and probe.ok);
+    }
+    const c2 = try addTestChildAgent(&app, "c-2");
+    const c1 = try addTestChildAgent(&app, "c-1");
+    try c1.agent.session_title.appendSlice(app.alloc, "t1");
+    A.listRestoredSubagents(&app);
+    try std.testing.expectEqualStrings("alpha", c1.name);
+    try std.testing.expectEqualStrings("beta", c2.name);
+    try std.testing.expect(app.child_agents.items[0] == c1 and app.child_agents.items[1] == c2);
+    const res = mhost.authority_resolver.host;
+    const mode = res.parent_permission_mode_fn.?;
+    try std.testing.expect(mode(&app, alloc, v2.id()) != null);
+    app.instances.first_open = false;
+    try std.testing.expect(S.subagentHost(&app) == null and mode(&app, alloc, v2.id()) == null);
+    try std.testing.expectError(error.HostAuthorityUnavailable, res.resolve_fn(&app, alloc, v2.id()));
+    try std.testing.expectError(error.AgentGone, A.reserveMessagePlace(&app, mhost, false));
+    try std.testing.expect(mode(&app, alloc, cv2.id()) != null);
+    app.instances.first_open = true;
+    c1.parent_host = null;
+    c2.parent_host = null;
+    probe = .{ .backing = alloc, .app = &app, .ptr = @intFromPtr(c1.agent.session_title.items.ptr), .child = c1 };
+    _ = A.dropHosted(&app, c1);
+    try std.testing.expect(probe.saw and probe.ok);
+    const held = try addTestChildAgent(&app, "held");
+    held.bound.hold();
+    defer {
+        held.bound.release();
+        if (A.findChild(&app, "held") == null) app.child_agents.appendAssumeCapacity(held);
+    }
+    probe = .{ .backing = alloc, .app = &app, .ptr = @intFromPtr(held.id.ptr), .child = held };
+    _ = A.dropHosted(&app, held);
+    try std.testing.expect(!probe.saw and std.mem.eql(u8, held.id, "held"));
+    try app.main_agent.session_title.appendSlice(app.alloc, "tm");
+    probe = .{ .backing = alloc, .app = &app, .ptr = @intFromPtr(app.main_agent.session_title.items.ptr) };
+    try A.closeFirstInstance(&app);
+    try std.testing.expect(probe.saw and probe.ok);
+    app.instances.first_open = true;
+    S.deinitPersistence(&app, &app.main_agent);
+    app.main_agent.session_persistence = .{};
+    try std.testing.expect(!app.instances.first_open);
+    try inst.agent.session_title.appendSlice(app.alloc, "ti");
+    probe = .{ .backing = alloc, .app = &app, .ptr = @intFromPtr(inst.agent.session_title.items.ptr), .child = inst };
+    A.shutdownChildren(&app);
+    try std.testing.expect(probe.saw and probe.ok);
+    try withLaunchedTestChat(noopLaunchedChat);
+    const raw = try cap.finish(alloc, 1024 * 1024);
+    defer alloc.free(raw);
+    const pairs = [_][2][]const u8{
+        .{ "step=instance_init_persistence\n", "step=instance_publish\n" },
+        .{ "step=host_configured\n", "step=host_publish\n" },
+        .{ "step=host_unpublish\n", "step=host_close_begin\n" },
+        .{ "step=session_unpublish\n", "step=session_close_begin\n" },
+        .{ "step=child_id_swap\n", "step=child_id_free\n" },
+        .{ "step=child_unpublish\n", "step=agent_free_begin\n" },
+    };
+    for (pairs) |p| {
+        const a = std.mem.find(u8, raw, p[0]) orelse return error.MissingAuthorityStep;
+        const b = std.mem.find(u8, raw, p[1]) orelse return error.MissingAuthorityStep;
+        try std.testing.expect(a < b);
+    }
+    const fi = std.mem.find(u8, raw, "step=first_instance_unpublish\n") orelse return error.MissingAuthorityStep;
+    try std.testing.expect(std.mem.find(u8, raw[fi + 1 ..], "step=agent_free_begin\n") != null);
+    const inits = std.mem.count(u8, raw, " step=instance_init_persistence\n");
+    try std.testing.expectEqual(inits, std.mem.count(u8, raw, " step=instance_publish\n"));
+}
+
+fn noopLaunchedChat(_: *App, _: *app_agents_runtime.ChildAgent) !void {}
+
+test "authority visibility: fixed-seed lifecycle stays consistent across reader" {
+    const alloc = std.testing.allocator;
+    const A = App.AgentsAppRuntime;
+    const S = App.SessionAppRuntime;
+    const sentinel: *subagent_tool_host.Runtime = @ptrFromInt(@alignOf(subagent_tool_host.Runtime));
+    var tp: @import("core/subagent/child_state.zig").TestParent = undefined;
+    try tp.init(alloc);
+    defer tp.deinit();
+    var app: App = .{ .alloc = alloc, .session_title_generation = false };
+    app.workspace_root = try alloc.dupe(u8, tp.home);
+    app.main_agent.session_persistence.subagent_host = sentinel;
+    defer app.deinit();
+    defer app.main_agent.session_persistence.subagent_host = null;
+    const Shared = struct {
+        app: *App,
+        ready: std.atomic.Value(bool) = .init(false),
+        done: std.atomic.Value(bool) = .init(false),
+        bad: std.atomic.Value(bool) = .init(false),
+        fn run(s: *@This()) void {
+            s.ready.store(true, .release);
+            var acc: u8 = 0;
+            while (!s.done.load(.acquire)) {
+                s.app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
+                for (s.app.child_agents.items) |c| {
+                    if (c.id.len == 0 or c.agent.role != .instance) s.bad.store(true, .release);
+                    for (c.id) |b| acc ^= b;
+                    if (c.agent.session_persistence.v2) |v2| acc ^= v2.id()[0];
+                    acc ^= @truncate(@intFromPtr(c.agent.session_persistence.subagent_host));
+                }
+                if (!s.app.instances.first_open and S.subagentHost(s.app) != null) s.bad.store(true, .release);
+                s.app.permission_state.authority_mutex.unlock(io_mod.getIo());
+                std.mem.doNotOptimizeAway(&acc);
+            }
+        }
+    };
+    var shared: Shared = .{ .app = &app };
+    {
+        const reader = try std.Thread.spawn(.{}, Shared.run, .{&shared});
+        defer reader.join();
+        defer shared.done.store(true, .release);
+        while (!shared.ready.load(.acquire)) std.atomic.spinLoopHint();
+        var prng = std.Random.DefaultPrng.init(0x4a7c_2e11);
+        var buf: [16]u8 = undefined;
+        for (0..120) |step| {
+            const rng = prng.random();
+            const kids = app.child_agents.items;
+            const op = rng.uintLessThan(u8, 4);
+            if (op == 0 and kids.len < 4) {
+                _ = try A.addInstance(&app);
+            } else if (op == 1 and kids.len > 0) {
+                const next = if (rng.boolean()) try std.mem.print(&buf, "s-{d}", .{step}) else null;
+                try A.nameInstance(&app, kids[rng.uintLessThan(usize, kids.len)], next);
+            } else if (op == 2) {
+                app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
+                app.instances.first_open = rng.boolean();
+                const got = S.subagentHost(&app);
+                app.permission_state.authority_mutex.unlock(io_mod.getIo());
+                try std.testing.expectEqual(if (app.instances.first_open) sentinel else null, got);
+            } else if (kids.len > 0) {
+                const c = kids[rng.uintLessThan(usize, kids.len)];
+                if (step % 16 == 0) {
+                    const s = try testExitSession(alloc, &tp.store, tp.home, false);
+                    try S.attachChildV2Session(&app, &c.agent, s);
+                }
+                _ = A.dropHosted(&app, c);
+            }
+        }
+    }
+    try std.testing.expect(!shared.bad.load(.acquire));
+}
