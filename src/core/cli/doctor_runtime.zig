@@ -1177,7 +1177,7 @@ fn appendHooksCheck(
         return appendCheckOwnedStaticFix(checks, alloc, .hooks, .warn, try alloc.dupe(u8, "could not read the hook files: no home folder"), hook_list_hint);
     };
     const summary = summarize(arena, enabled, home, workspace_root) catch |err| {
-        debug_trace.logf("hooks", "doctor did not read the hooks: {s}", .{@errorName(err)});
+        debug_trace.logf("hooks", "doctor did not read the hooks: {t}", .{err});
         const detail = try alloc.print("could not read the hook files: {f}", .{error_words.of(err)});
         return appendCheckOwnedStaticFix(checks, alloc, .hooks, .warn, detail, hook_list_hint);
     };

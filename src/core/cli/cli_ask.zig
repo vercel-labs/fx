@@ -197,13 +197,29 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
         ask_presentation.stopWaitingForTerminal();
     }
 
-    /// The close's last step: the terminal gets back what the presentation
-    /// set, as at the normal end, then fx ends by the signal. Async-signal-safe,
-    /// as both steps are (`tests/tla/theme/TerminalColors.tla` GivesBack).
-    fn closeFinish(sig: std.posix.SIG) callconv(.c) void {
+    /// The close's last step when `closer.start` succeeds: the terminal gets
+    /// back what the presentation set, then fx ends by the signal. Kept off
+    /// `sigaction` so its traced paste drop does not enter the signal-handler
+    /// call graph; `closer.onCloserThread()` still guards tracing because
+    /// `closer.handler` invokes `Finish` directly if a signal arrives after
+    /// `closer.claimExit()` (`tests/tla/theme/TerminalColors.tla` GivesBack).
+    fn closeFinishOnThread(sig: std.posix.SIG) callconv(.c) void {
         // A close waits for no paste's end (RULES P2); its queued rest is dropped.
         // On the closer thread this is plain code, and the drop is traced.
         ask_presentation.dropOpenPasteAtClose(closer.onCloserThread());
+        ask_presentation.giveBackTerminal();
+        hooks_host.exitBySignal(sig);
+    }
+
+    /// Fallback `sigaction` handler when the closer thread cannot start: drops
+    /// any queued open-paste input directly without tracing, matching
+    /// `ask_presentation.dropOpenPasteAtClose(false)` without creating an IR
+    /// call edge to `dropQueuedInputTraced` (`tests/tla/theme/TerminalColors.tla`
+    /// GivesBack).
+    fn closeFinishInSignal(sig: std.posix.SIG) callconv(.c) void {
+        if (ask_presentation.paste_marks.holdsTerminalAtExit()) {
+            _ = io_mod.dropQueuedInput(std.posix.STDIN_FILENO);
+        }
         ask_presentation.giveBackTerminal();
         hooks_host.exitBySignal(sig);
     }
@@ -229,11 +245,12 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
             };
             // Without the closer thread, fx still stops the hook groups and
             // ends by the signal, but saves nothing marked clean.
-            const finish: closer.Finish = closeFinish;
+            const thread_finish: closer.Finish = closeFinishOnThread;
+            const signal_finish: closer.Finish = closeFinishInSignal;
             // Every close asks the MCP servers to end before it kills them.
             closer.setSignalChildren(mcp_host.signalServersForExit, mcp_host.serversLeftForExit);
             const close_action: std.posix.Sigaction = .{
-                .handler = .{ .handler = if (closer.start(finish)) closer.handler else finish },
+                .handler = .{ .handler = if (closer.start(thread_finish)) closer.handler else signal_finish },
                 .mask = std.posix.sigemptyset(),
                 .flags = 0,
             };
@@ -1074,8 +1091,8 @@ const AskContext = struct {
     recovery_retry_budget_ms: u64 = recovery_policy.retryBudgetFromValue(null),
     retry_budget_exhausted: bool = false,
 
-    fn init(alloc: Allocator, cfg: Config, deps: RunDeps, workspace_root: []const u8) AskContext {
-        var self: AskContext = .{
+    noinline fn initInto(self: *AskContext, alloc: Allocator, cfg: Config, deps: RunDeps, workspace_root: []const u8) void {
+        self.* = .{
             .alloc = alloc,
             .cfg = cfg,
             .deps = deps,
@@ -1098,6 +1115,11 @@ const AskContext = struct {
         self.web_search_runtime.initInto(.{
             .provider = cfg.provider_set.gateway.fx_search.?,
         });
+    }
+
+    fn init(alloc: Allocator, cfg: Config, deps: RunDeps, workspace_root: []const u8) AskContext {
+        var self: AskContext = undefined;
+        self.initInto(alloc, cfg, deps, workspace_root);
         return self;
     }
 
@@ -1287,7 +1309,7 @@ const AskContext = struct {
     fn sessionChildCapability(self: *AskContext) ?*session_child_store.SessionChildCapability {
         const v2 = self.v2 orelse return null;
         return v2.childCapability() catch |err| {
-            debug_trace.logf("session", "event=sessions_v2_side_files_unavailable session={s} err={s}", .{ v2.id(), @errorName(err) });
+            debug_trace.logf("session", "event=sessions_v2_side_files_unavailable session={s} err={t}", .{ v2.id(), err });
             return null;
         };
     }
@@ -1322,8 +1344,8 @@ const AskContext = struct {
         ) catch |err| blk: {
             debug_trace.logf(
                 "session",
-                "event=stale_shell_handle_scan outcome=skipped err={s}",
-                .{@errorName(err)},
+                "event=stale_shell_handle_scan outcome=skipped err={t}",
+                .{err},
             );
             break :blk false;
         };
@@ -1332,7 +1354,7 @@ const AskContext = struct {
     fn initializeSessionStores(self: *AskContext) !void {
         self.v2_store = session_adapter.Store.openFromEnv(self.alloc) catch |err| {
             if (err == error.OutOfMemory or self.requested_resume != null) return err;
-            debug_trace.logf("session", "event=ask_session_store_unavailable backend=v2 error={s}", .{@errorName(err)});
+            debug_trace.logf("session", "event=ask_session_store_unavailable backend=v2 error={t}", .{err});
             var warning_buf: [160]u8 = undefined;
             const warning = std.mem.print(&warning_buf, "session persistence unavailable; error={s}; continuing without saving", .{@errorName(err)}) catch
                 "session persistence unavailable; continuing without saving";
@@ -1442,7 +1464,7 @@ const AskContext = struct {
             .{ .context = self, .run_fn = runAskChild },
         ) catch |err| {
             if (err == error.OutOfMemory) return err;
-            debug_trace.logf("subagent", "ask subagent host unavailable root_id={s} err={s}", .{ v2.id(), @errorName(err) });
+            debug_trace.logf("subagent", "ask subagent host unavailable root_id={s} err={t}", .{ v2.id(), err });
             children.deinit();
             self.alloc.destroy(children);
             return;
@@ -1698,7 +1720,7 @@ const AskContext = struct {
     /// stderr is the only place it could go.
     fn writeSafeLine(self: *AskContext, text: []const u8) void {
         const safe = text_utils.dupeTerminalSafeText(self.alloc, text) catch |err| {
-            debug_trace.logf("convert", "action=NoticeDropped err={s} bytes={d}", .{ @errorName(err), text.len });
+            debug_trace.logf("convert", "action=NoticeDropped err={t} bytes={d}", .{ err, text.len });
             return;
         };
         defer mem_utils.free(self.alloc, safe);
@@ -1752,12 +1774,12 @@ fn interruptStreamResultExitCode(stream_events: bool) u8 {
 
 fn traceDroppedStreamResult(stream_events: bool, err: anyerror) void {
     if (stream_events) {
-        debug_trace.logf("cli_ask", "stream result dropped reason={s}", .{@errorName(err)});
+        debug_trace.logf("cli_ask", "stream result dropped reason={t}", .{err});
     }
 }
 
 fn writeAskPlainErrorMessage(alloc: Allocator, deps: RunDeps, err: anyerror) !void {
-    debug_trace.logf("cli_ask", "ask error err={s}", .{@errorName(err)});
+    debug_trace.logf("cli_ask", "ask error err={t}", .{err});
     if (config_runtime.configuredProviderMessage(alloc, err) catch null) |message| {
         defer mem_utils.free(alloc, message);
         try deps.write_stderr(deps.stderr_ctx, "fx ask: ");
@@ -1972,7 +1994,7 @@ fn enterSessionFolder(alloc: Allocator, id: []const u8, relative_directories: bo
         error.OutOfMemory => return err,
         else => {
             // The resume itself reports a session it cannot read.
-            debug_trace.logf("session", "event=resume_folder_unread err={s}", .{@errorName(err)});
+            debug_trace.logf("session", "event=resume_folder_unread err={t}", .{err});
             return null;
         },
     };
@@ -2000,7 +2022,7 @@ fn enterSessionFolder(alloc: Allocator, id: []const u8, relative_directories: bo
             // session's folder.
             if (here == null and relative_directories) return null;
             std.process.setCurrentPath(io_mod.getIo(), folder) catch |err| {
-                debug_trace.logf("session", "event=resume_folder_enter_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("session", "event=resume_folder_enter_failed err={t}", .{err});
                 if (here) |current| {
                     try resume_folder.writeGone(&line.writer, folder, current);
                     try line.writer.writeByte('\n');
@@ -2407,14 +2429,21 @@ const AskExitScope = struct {
     context_history: ?[]types.HistoryTurn = null,
     title_task: ?*session_title_generation.Task = null,
     toolbox_arena_state: ?*std.heap.ArenaAllocator = null,
+    end_paste_mode: bool = false,
+    settle_open_paste_at_exit: bool = false,
 
     noinline fn release(self: *const AskExitScope) void {
+        // Registered after `defer scope.release()`, so these run first in
+        // reverse LIFO order; settle before turning paste mode off so the shell
+        // gets no rest of a paste fx read part of.
+        if (self.settle_open_paste_at_exit) ask_presentation.settleOpenPasteAtExit();
+        if (self.end_paste_mode) ask_presentation.endPasteMode();
         // Before anything goes: a command's request and a subagent read the
         // run's state.
         if (self.ctx) |c| c.endWorkBesideRun();
         // Next: it reads with the run's startup transport.
         if (self.startup_read) |read| read.deinit();
-        if (self.toolbox_arena_state) |arena| mem_utils.deinit_arena(arena.*);
+        if (self.toolbox_arena_state) |arena| mem_utils.deinit_arena_ref(arena);
         if (self.title_task) |task| completeAskTitleTask(self.ctx.?, task);
         if (self.context_history) |h| types.freeHistoryTurnSlice(self.alloc, h);
         if (self.tool_projection) |proj| proj.deinit(self.alloc);
@@ -2578,7 +2607,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     // The presenter outlives the context, so the context joins every subagent before the presenter is freed.
     var presenter: ?ask_presentation.Runtime = null;
     scope.presenter = &presenter;
-    var ctx = AskContext.init(alloc, cfg, options.deps, startup.workspace_root);
+    var ctx: AskContext = undefined;
+    ctx.initInto(alloc, cfg, options.deps, startup.workspace_root);
     scope.ctx = &ctx;
     ctx.use_process_interrupt_flag = options.deps.install_headless_interrupt;
     try ctx.checkCancellation();
@@ -2617,7 +2647,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             .home = io_mod.homeDir(),
             .workspace_root = ctx.workspace_root,
         }) catch |err| blk: {
-            debug_trace.logf("hooks", "could not start hooks: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "could not start hooks: {t}", .{err});
             break :blk null;
         };
         if (comptime !host_target.is_wasm) {
@@ -2717,10 +2747,10 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     }
     ask_presentation.paste_marks.resetForRun();
     const run_paste_mode = beginRunPasteMode();
-    defer if (run_paste_mode) ask_presentation.endPasteMode();
+    scope.end_paste_mode = run_paste_mode;
     // Before the mode goes off: the shell gets no rest of a paste fx read
     // part of.
-    defer if (run_paste_mode) ask_presentation.settleOpenPasteAtExit();
+    scope.settle_open_paste_at_exit = run_paste_mode;
     if (options.output_mode.isTerminal()) {
         presenter = ask_presentation.Runtime.init(alloc, .{
             .model = ctx.model,
@@ -2862,7 +2892,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             // the team; the turn reuses the catalog this loads.
             if (nothing_chose_model and !token_pass_run.?.has_pass and !token_pass_run.?.answered) {
                 _ = resolveModelCapabilities(&ctx, alloc, ctx.model) catch |err| {
-                    debug_trace.logf("token_pass", "catalog not loaded for the start model err={s}", .{@errorName(err)});
+                    debug_trace.logf("token_pass", "catalog not loaded for the start model err={t}", .{err});
                 };
                 _ = token_pass_run.?.observeCatalog(alloc);
             }
@@ -3256,7 +3286,7 @@ fn maybeStartAskTitleTask(
         } else false;
         if (!availableModelCapabilities(ctx, ctx.model).catalog_listed or needs_live_token_pass) {
             _ = resolveModelCapabilities(ctx, ctx.alloc, ctx.model) catch |err| {
-                debug_trace.logf("token_pass", "catalog not loaded for the title model err={s}", .{@errorName(err)});
+                debug_trace.logf("token_pass", "catalog not loaded for the title model err={t}", .{err});
             };
         }
         break :title token_pass_team.modelForSideCall(.title, ctx.model, provider_title_model);
@@ -3282,7 +3312,7 @@ fn maybeStartAskTitleTask(
             null,
     }) catch return null;
     task.spawn() catch |err| {
-        debug_trace.logf("session", "event=title_generation result=unavailable reason=spawn err={s}", .{@errorName(err)});
+        debug_trace.logf("session", "event=title_generation result=unavailable reason=spawn err={t}", .{err});
         task.destroy();
         return null;
     };
@@ -3313,7 +3343,7 @@ fn completeAskTitleTask(ctx: *AskContext, task: *session_title_generation.Task) 
             return;
         }
         const installed = v2.installGeneratedTitle(ctx.session.agent.history.items, title) catch |err| {
-            debug_trace.logf("session", "event=title_generation_apply result=failed session={s} err={s}", .{ task.session_id, @errorName(err) });
+            debug_trace.logf("session", "event=title_generation_apply result=failed session={s} err={t}", .{ task.session_id, err });
             return;
         };
         if (installed) debug_trace.logf("session", "event=title_generation_apply result=installed session={s}", .{task.session_id});
@@ -3496,7 +3526,7 @@ fn observeToolResult(raw_ctx: *anyopaque, _: usize, event: observation.Event) vo
     };
     appendFinalToolResult(ctx, result.call.id, result.output, result.hook_replaced) catch |err| {
         // The record then has no `result`, never the tool's own output.
-        debug_trace.logf("cli_ask", "tool-call final result dropped name={s} err={s}", .{ result.call.name, @errorName(err) });
+        debug_trace.logf("cli_ask", "tool-call final result dropped name={s} err={t}", .{ result.call.name, err });
     };
 }
 
@@ -4326,7 +4356,7 @@ fn rememberMcpTool(ctx: *AskContext, call: ToolCall) !void {
     const h = ctx.mcp_host orelse return;
     if (!toolbox.isCall(call.name) and !types.isMcpToolName(call.name)) return;
     var scratch = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer mem_utils.deinit_arena(scratch);
+    defer mem_utils.deinit_arena_ref(&scratch);
     const alias = try toolbox.mcpToolTarget(scratch.allocator(), call.name, call.arguments_json) orelse return;
     const identity = try h.catalog.toolIdentity(scratch.allocator(), alias) orelse return;
     try ctx.tool_identities.remember(ctx.alloc, session, alias, identity);
@@ -4349,7 +4379,7 @@ fn executeToolCallAuthorized(
     if (ctx.output_mode.capturesJson()) {
         _ = noteToolCallStarted(ctx, request.call.id) catch |err| {
             // The record still shows the call, with its start at its end.
-            debug_trace.logf("cli_ask", "tool-call start time dropped name={s} err={s}", .{ request.call.name, @errorName(err) });
+            debug_trace.logf("cli_ask", "tool-call start time dropped name={s} err={t}", .{ request.call.name, err });
         };
     }
     var tool_ctx = ctx.toolContext();
@@ -4367,7 +4397,7 @@ fn executeToolCallAuthorized(
     };
     if (result.pending_call != null) return result;
     rememberMcpTool(ctx, request.call) catch |err| {
-        debug_trace.logf("cli_ask", "MCP tool identity not recorded for replay err={s}", .{@errorName(err)});
+        debug_trace.logf("cli_ask", "MCP tool identity not recorded for replay err={t}", .{err});
     };
     captureToolExecutionResult(ctx, request, result);
     return result;
@@ -4380,7 +4410,7 @@ fn executeToolCallAuthorized(
 /// batch, so only this thread writes the break; other calls touch no state.
 fn markQuestionBreak(ctx: *AskContext, call_allocator: Allocator, call: ToolCall) !void {
     var scratch_state = std.heap.ArenaAllocator.init(call_allocator);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const carried = try toolbox.carriedCall(scratch_state.allocator(), call.name, call.arguments_json);
     const ran_name = if (carried) |carried_call| carried_call.name else call.name;
     if (!std.mem.eql(u8, ran_name, types.user_question_tool_name)) return;
@@ -4499,8 +4529,8 @@ fn appendToolCallRecordBestEffort(
     ) catch |err| {
         debug_trace.logf(
             "cli_ask",
-            "tool-call capture dropped name={s} status={s} err={s}",
-            .{ call.name, status, @errorName(err) },
+            "tool-call capture dropped name={s} status={s} err={t}",
+            .{ call.name, status, err },
         );
     };
 }
@@ -4517,7 +4547,7 @@ fn appendToolCallRecord(
     defer ctx.tool_call_records_mutex.unlock(io_mod.getIo());
 
     var scratch_state = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
     // A toolbox run reports the tool that ran, with that tool's arguments, so
     // a script reading the JSON sees mcp_linear_create_issue, or shell and its
@@ -4897,14 +4927,14 @@ fn pushEvent(raw_ctx: *anyopaque, event: WorkerEvent) !void {
         .turn_phase_update => |update| {
             if (ctx.presenter) |presenter| {
                 presenter.showTurnPhase(update.phase) catch |err| {
-                    debug_trace.logf("cli_ask", "ask activity row update failed err={s}", .{@errorName(err)});
+                    debug_trace.logf("cli_ask", "ask activity row update failed err={t}", .{err});
                 };
             }
         },
         .turn_held_block_update => |held| {
             if (ctx.presenter) |presenter| {
                 presenter.showHeldBlock(held.progress) catch |err| {
-                    debug_trace.logf("cli_ask", "ask held block activity row update failed err={s}", .{@errorName(err)});
+                    debug_trace.logf("cli_ask", "ask held block activity row update failed err={t}", .{err});
                 };
             }
         },
@@ -5179,7 +5209,7 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (ctx.output_mode.isTerminal()) {
         var scratch = std.heap.ArenaAllocator.init(ctx.alloc);
-        defer mem_utils.deinit_arena(scratch);
+        defer mem_utils.deinit_arena_ref(&scratch);
         try ctx.presenter.?.pushToolLifecycle(try withMcpEventName(ctx, scratch.allocator(), event));
     }
     switch (event) {
@@ -5310,7 +5340,7 @@ fn formatStreamStartTarget(
     display_target: ?[]const u8,
 ) ![]const u8 {
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const resolved = try resolveStreamTargetInWorkspace(
         scratch_state.allocator(),
         tool_registry,
@@ -5331,7 +5361,7 @@ fn formatStreamStartTarget(
 fn emitToolStartStreamEvent(ctx: *AskContext, started: anytype, started_ms: i64) !void {
     if (!try markPendingToolStreamStarted(ctx, started.id.call_id)) return;
     var target_arena = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer mem_utils.deinit_arena(target_arena);
+    defer mem_utils.deinit_arena_ref(&target_arena);
     // The lifecycle's arguments are already masked (`startToolVisibleLifecycle`),
     // and a call whose arguments did not read shows none, as its record does.
     const arguments_json: ?[]const u8 = if (started.argument_integrity != .valid)
@@ -5780,14 +5810,14 @@ fn pushHttpError(raw_ctx: *anyopaque, status: std.http.Status, detail: []const u
     var breaks_line = false;
     if (ctx.output_mode == .raw) {
         flushRawBlankTail(ctx) catch |err| {
-            debug_trace.logf("cli_ask", "flush raw blank tail before http error failed err={s}", .{@errorName(err)});
+            debug_trace.logf("cli_ask", "flush raw blank tail before http error failed err={t}", .{err});
             if (err == error.TerminalHungUp) ctx.noteTerminalHangUp(.output);
         };
     }
     if (ctx.presenter) |presenter| {
         breaks_line = !presenter.finished;
         presenter.finish() catch |err| {
-            debug_trace.logf("cli_ask", "ask presenter finish before http error failed err={s}", .{@errorName(err)});
+            debug_trace.logf("cli_ask", "ask presenter finish before http error failed err={t}", .{err});
             if (err == error.TerminalHungUp) ctx.noteTerminalHangUp(.output);
         };
     }
@@ -5898,7 +5928,7 @@ fn onMcpProgress(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text:
         .id = lifecycle_id,
         .text = text,
     } }) catch |err| {
-        debug_trace.logf("mcp", "failed to publish ask MCP progress err={s}", .{@errorName(err)});
+        debug_trace.logf("mcp", "failed to publish ask MCP progress err={t}", .{err});
     };
 }
 
@@ -5919,7 +5949,7 @@ fn onCommandStatus(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, tex
         .terminal, .terminal_no_color => showCommandStatusOnRow(ctx, lifecycle_id, text),
         .quiet, .json => return,
     };
-    shown catch |err| debug_trace.logf("cli_ask", "command status not shown err={s} dropped=status bytes={d}", .{ @errorName(err), text.len });
+    shown catch |err| debug_trace.logf("cli_ask", "command status not shown err={t} dropped=status bytes={d}", .{ err, text.len });
 }
 
 /// The terminal view's row of the call shows the status after its own line.
@@ -5984,7 +6014,7 @@ fn emitCommandStatusEvent(ctx: *AskContext, call_id: []const u8, text: []const u
 /// for approval.
 fn reportUnapprovedMcpServers(ctx: *AskContext, h: *mcp_host.Host) !void {
     var arena: std.heap.ArenaAllocator = .init(ctx.alloc);
-    defer mem_utils.deinit_arena(arena);
+    defer mem_utils.deinit_arena_ref(&arena);
     for (try h.notesCopy(arena.allocator())) |note| {
         try ctx.writeStderr("note: ");
         try ctx.writeStderr(note);
@@ -6006,7 +6036,7 @@ fn reportUnapprovedMcpServers(ctx: *AskContext, h: *mcp_host.Host) !void {
 fn tellAskMcpDeclined(raw_ctx: *anyopaque, text: []const u8) void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     const presenter = ctx.presenter orelse return;
-    presenter.pushNotice(.{ .topic = "mcp", .tone = .warning, .body = text }) catch |err| debug_trace.logf("mcp", "MCP declined-question notice not sent err={s}", .{@errorName(err)});
+    presenter.pushNotice(.{ .topic = "mcp", .tone = .warning, .body = text }) catch |err| debug_trace.logf("mcp", "MCP declined-question notice not sent err={t}", .{err});
 }
 
 fn respondToAskMcpInput(
@@ -7101,7 +7131,7 @@ noinline fn formatCliPermissionPrompt(
     review: ?*const diff_mod.FileReview,
 ) !void {
     var mask_arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(mask_arena_state);
+    defer mem_utils.deinit_arena_ref(&mask_arena_state);
     const mask_arena = mask_arena_state.allocator();
 
     try w.writeAll("fx wants to run:\n");
@@ -7341,7 +7371,7 @@ fn classifyRealOutputError(fd: std.posix.fd_t, err: anyerror, fallback: anyerror
 /// run quietly; a hung-up terminal gives `error.TerminalHungUp`.
 fn writeRealStdout(_: ?*anyopaque, text: []const u8) !void {
     std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text) catch |err| {
-        debug_trace.logf("core", "ask output write failed err={s}", .{@errorName(err)});
+        debug_trace.logf("core", "ask output write failed err={t}", .{err});
         return classifyRealOutputError(std.posix.STDOUT_FILENO, err, error.OutputWriteFailed);
     };
 }

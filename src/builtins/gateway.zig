@@ -1237,7 +1237,7 @@ fn fetchCreditsAnswer(
         const err = if (fetch_fn(alloc, api_key, path, cancel_flag)) |result| return result else |fetch_err| fetch_err;
         const wait_ns = catalog_fetch_failure.retryWaitNs(err, tries_made) orelse return err;
         if (cancel_flag.load(.seq_cst)) return err;
-        debug_trace.logf("credits", "retrying cut-off answer err={s}", .{@errorName(err)});
+        debug_trace.logf("credits", "retrying cut-off answer err={t}", .{err});
         retried.* = true;
         try wait_fn(wait_ns, cancel_flag);
     }
@@ -1272,7 +1272,7 @@ fn fetchCreditsWithFetch(
     var result = fetchCreditsAnswer(alloc, api_key, team_path orelse credits_path, cancel_flag, fetch_fn, wait_fn, &retried) catch |err| {
         // An answer over the reader's cap is malformed, as for the catalog.
         const malformed = err == error.GatewayJsonResponseTooLarge or catalog_fetch_failure.classify(err).category == .malformed_response;
-        debug_trace.logf("credits", "fetch failed err={s} retried={}", .{ @errorName(err), retried });
+        debug_trace.logf("credits", "fetch failed err={t} retried={}", .{ err, retried });
         return creditsErrorSnapshot(alloc, if (malformed) "unexpected response from gateway" else "failed to fetch credits from gateway");
     };
     defer result.deinit(alloc);
@@ -1551,7 +1551,7 @@ fn validateApiKey(
     // key is saved unchecked and applies once the setting is removed.
     if (gateway_endpoint.isSet()) return .accepted;
     var result = gateway_client.fetchGatewayGetResult(alloc, api_key, models_path) catch |err| {
-        debug_trace.logf("auth", "api key validation failed err={s}", .{@errorName(err)});
+        debug_trace.logf("auth", "api key validation failed err={t}", .{err});
         sign_in_trace.record(.api_key_validation, true, "outcome=unavailable err={s}", .{@errorName(err)});
         return .{ .unavailable = err };
     };

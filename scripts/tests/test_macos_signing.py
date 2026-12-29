@@ -15,14 +15,18 @@ from scripts.tests.workflow_text import (
     WORKFLOW_SUFFIXES,
     first_code_line,
     has_line,
+    key_value,
+    permissions_entries,
     read_workflow,
     run_script,
     step_end,
     step_index,
     step_start,
     trigger_blocks,
+    workflow_files,
     workflow_job,
     workflow_job_span,
+    workflow_jobs,
     workflow_step,
 )
 
@@ -1091,12 +1095,13 @@ class MacosSigningWorkflowTests(unittest.TestCase):
     @staticmethod
     def _parse_uses_value(line: str) -> str | None:
         """Return the scalar value of a YAML `uses:` line, ignoring comments, or None."""
-        match = re.match(r"^[ \t]*(?:-[ \t]+)?uses:[ \t]+(.*)$", line)
+        match = re.match(r"^[ \t]*(?:-[ \t]+)?uses:(?:[ \t]+(.*))?$", line)
         if match is None:
-            return None
-        raw = match.group(1).strip()
+            code = re.split(r"[ \t]+#", line, maxsplit=1)[0]
+            return line.strip() if not line.lstrip().startswith("#") and re.search(r'(?:[{,\[]\s*["\']?uses["\']?|^[ \t]*(?:-[ \t]+)?["\']uses["\'])[ \t]*:', code) else None
+        raw = (match.group(1) or "").strip()
         if not raw or raw.startswith("#"):
-            return None
+            return "uses:"
         if raw[0] in ("'", '"'):
             end = raw.find(raw[0], 1)
             if end == -1:
@@ -1112,6 +1117,7 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         cls,
         entry_path: pathlib.Path,
         root: pathlib.Path = REPO_ROOT,
+        entry_span: tuple[int, int] | None = None,
     ) -> tuple[set[pathlib.Path], list[str], list[tuple[pathlib.Path, int, str, str]]]:
         """Walk local `./` workflows and actions reachable from `entry_path`.
 
@@ -1120,22 +1126,22 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         """
         mutable_references: list[str] = []
         external_references: list[tuple[pathlib.Path, int, str, str]] = []
-        pending = [entry_path]
+        pending = [(entry_path, entry_span)]
         checked: set[pathlib.Path] = set()
         while pending:
-            path = pending.pop()
+            path, span = pending.pop()
             if path in checked:
                 continue
-            checked.add(path)
-            for line_number, line in enumerate(
-                path.read_text(encoding="utf-8").splitlines(),
-                start=1,
-            ):
+            if span is None:
+                checked.add(path)
+            text = path.read_text(encoding="utf-8")
+            body, first = (text, 1) if span is None else (text[span[0] : span[1]], text.count("\n", 0, span[0]) + 1)
+            for line_number, line in enumerate(body.splitlines(), start=first):
                 value = cls._parse_uses_value(line)
                 if value is None:
                     continue
                 if value.startswith("./") and re.fullmatch(r"\./\S+", value):
-                    pending.append(local_uses_file(root / value[2:]))
+                    pending.append((local_uses_file(root / value[2:]), None))
                     continue
                 action, sep, ref = value.partition("@")
                 if sep:
@@ -1272,6 +1278,130 @@ class MacosSigningWorkflowTests(unittest.TestCase):
                 checked, mutable, _ = self._collect_workflow_uses(workflow, root=root)
                 self.assertEqual({workflow, local_action, local_workflow}, checked)
                 self.assertEqual(sorted(expected_mutable), sorted(mutable))
+
+    @staticmethod
+    def _is_privileged_job(top: dict[str, str] | None, body: str) -> bool:
+        eff = top if (p := permissions_entries(body, "    ")) is None else p
+        sec = r"\bsecrets\s*(?:\.\s*([A-Za-z_][A-Za-z0-9_]*)|\[)|(?:to|from)json\s*\([^)]*\bsecrets\b"
+        return (
+            not eff or any(v not in ("{}", "read-all") if k == "" else v not in ("read", "none") for k, v in eff.items())
+            or key_value(body, "    ", "environment") is not None or key_value(body, "    ", "secrets") is not None
+            or any((m.group(1) or "").upper() != "GITHUB_TOKEN" for line in body.splitlines() if not (line.lstrip().startswith("#") and "${{" not in line) for m in re.finditer(sec, line, re.I))
+        )
+
+    @classmethod
+    def _audit_pinned_uses(cls, root: pathlib.Path = REPO_ROOT, full_files: tuple[pathlib.Path, ...] = ()) -> tuple[set[pathlib.Path], set[str], list[str], dict[str, set[str]]]:
+        """Return `(checked, privileged_jobs, mutable_refs, action_shas)` for `full_files` and privileged jobs."""
+        checked, privileged, mutable, shas = set(), set(), set(), {}
+        def scan(target: pathlib.Path, span: tuple[int, int] | None = None) -> None:
+            if target not in checked:
+                seen, bad, ext = cls._collect_workflow_uses(target, root=root, entry_span=span)
+                checked.update(seen)
+                mutable.update(bad)
+                for _, _, action, ref in ext:
+                    shas.setdefault(action.lower(), set()).add(ref)
+        for path in full_files:
+            scan(path)
+        for wf in workflow_files(root / ".github/workflows"):
+            text = wf.read_text(encoding="utf-8")
+            top = permissions_entries(text, "")
+            for job, body in workflow_jobs(text).items():
+                if cls._is_privileged_job(top, body):
+                    privileged.add(f"{wf.name}:{job}")
+                    scan(wf, workflow_job_span(text, job))
+        return checked, privileged, sorted(mutable), shas
+
+    @staticmethod
+    def _sha_conflicts(action_shas: dict[str, set[str]]) -> dict[str, list[str]]:
+        return {a: sorted(rs) for a, rs in sorted(action_shas.items()) if len(rs) != 1 or not re.fullmatch(r"[0-9a-f]{40}", next(iter(rs)))}
+
+    def test_privileged_files_and_jobs_pin_every_external_action(self) -> None:
+        gh = REPO_ROOT / ".github"
+        full_files = (*(gh / "workflows" / n for n in ("cdn-backfill.yml", "main-ci-rerun.yml", "maintenance.yml", "pr-retrigger-hint.yml")), DEV_RELEASE_WORKFLOW_PATH, gh / "actions/binary-size-report/action.yml", gh / "release-draft/release.yml", RELEASE_WORKFLOW_PATH, PUBLISH_LIBFX_WORKFLOW_PATH, gh / "actions/setup-zig/action.yml")
+        expected_jobs = sorted((
+            "cdn-backfill.yml:backfill dev.yml:build dev.yml:build-green dev.yml:deploy-web dev.yml:publish main-ci-rerun.yml:rerun-once maintenance.yml:macos-build maintenance.yml:prune nightly.yml:acp-live nightly.yml:binary-size-macos-build nightly.yml:dry-run-report nightly.yml:fuzz-1 "
+            "nightly.yml:fuzz-2 nightly.yml:fuzz-3 nightly.yml:macos-e2e-report nightly.yml:pgso-stale-linux-arm64-report nightly.yml:pgso-stale-macos-arm64-report pgso-linux-arm64.yml:seed pgso-linux-x86_64.yml:seed pgso-macos-arm64.yml:seed pgso-weekly-e2e.yml:report pr-retrigger-hint.yml:hint pr.yml:binary-size publish-libfx.yml:publish "
+            "release-dry-run.yml:report release.yml:build-linux-aarch64 release.yml:build-linux-aarch64-fast release.yml:build-linux-x86_64 release.yml:build-linux-x86_64-fast release.yml:build-macos-arm64 release.yml:build-macos-arm64-fast release.yml:build-macos-x86_64 release.yml:release release.yml:sign-macos-arm64 release.yml:sign-macos-x86_64 sign-macos-arm64-from-run.yml:sign-macos-arm64"
+        ).split())
+        checked, privileged, mutable, shas = self._audit_pinned_uses(full_files=full_files)
+        self.assertLessEqual(set(full_files), checked)
+        self.assertEqual(expected_jobs, sorted(privileged))
+        self.assertTrue(shas)
+        with self.subTest("mutable"):
+            self.assertEqual([], mutable, f"{len(mutable)} mutable:\n" + "\n".join(mutable))
+        with self.subTest("conflicts"):
+            self.assertEqual({}, self._sha_conflicts(shas))
+
+    def test_privileged_pin_audit_catches_planted_defects(self) -> None:
+        sha1, sha2 = "a" * 40, "b" * 40
+        triggers = (
+            "    permissions:", "    permissions: {contents: write}", '    permissions:\n      contents: "write"', "    environment: prod", "    environment:\n      name: prod",
+            "    secrets: inherit", '    secrets: "inherit"', "    secrets: { FOO: bar }", "    secrets:\n      K: x", '    run: echo "${{ secrets.API_KEY }}"',
+            '    env: { A: "${{ SECRETS.FOO }}" }', "    run: ${{ secrets['FOO'] }}", "    run: ${{ toJSON(secrets) }}", '    run: echo "x # ${{ secrets.FOO }}"', "    # ${{ secrets.FOO }}",
+        )
+        a_yml = "\n".join((
+            'on: push\npermissions:\n  contents: read\njobs:\n  ro:\n    steps:\n      # secrets.API_KEY\n      - run: |\n          environment: prod\n          echo "${{ secrets.GITHUB_TOKEN }}"\n      - uses: org/ro@v1',
+            '  wr:\n    permissions:\n      actions: write\n    steps:\n      # - uses: org/c@v1\n      - uses: org/a@v1\n      - uses: ./.github/actions/helper\n      - uses:\n        org/m@v1\n      - {uses: org/f@v1}\n      - "uses": org/q@v1',
+            *(f"  t{i}:\n{t}\n    uses: org/t{i}@v1" for i, t in enumerate(triggers)),
+        )) + "\n"
+        fixtures = {
+            ".github/actions/helper/action.yml": "- uses: org/h@v1\n", ".github/workflows/a.yml": a_yml,
+            ".github/workflows/b.yml": "on: push\npermissions: write-all\njobs:\n  all:\n    uses: org/b@v1\n  cleared:\n    permissions: {}\n    uses: org/ok@v1\n",
+            ".github/workflows/c.yml": "on: push\njobs:\n  noperm:\n    uses: org/n@v1\n",
+            "p1.yml": f"- uses: Org/Dup@{sha1}\n- uses: org/same@{sha1}\n", "p2.yml": f"- uses: org/dup@{sha2}\n- uses: org/same@{sha1}\n",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            for rel, content in fixtures.items():
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_text(content, encoding="utf-8")
+            checked, privileged, mutable, shas = self._audit_pinned_uses(root=root, full_files=(root / "p1.yml", root / "p2.yml"))
+            self.assertEqual({root / "p1.yml", root / "p2.yml", root / ".github/actions/helper/action.yml"}, checked)
+            self.assertEqual({"a.yml:wr", "b.yml:all", "c.yml:noperm", *(f"a.yml:t{i}" for i in range(len(triggers)))}, privileged)
+            expected_mut = [
+                ".github/actions/helper/action.yml:1: - uses: org/h@v1", ".github/workflows/b.yml:5: uses: org/b@v1", ".github/workflows/c.yml:4: uses: org/n@v1",
+                ".github/workflows/a.yml:17: - uses: org/a@v1", ".github/workflows/a.yml:19: - uses:", ".github/workflows/a.yml:21: - {uses: org/f@v1}", '.github/workflows/a.yml:22: - "uses": org/q@v1',
+                *(f".github/workflows/a.yml:{ln}: uses: org/t{i}@v1" for i, ln in enumerate((25, 28, 32, 35, 39, 42, 45, 48, 52, 55, 58, 61, 64, 67, 70))),
+            ]
+            self.assertEqual(sorted(expected_mut), mutable)
+            self.assertEqual({"org/dup": [sha1, sha2]}, self._sha_conflicts({k: shas[k] for k in ("org/dup", "org/same")}))
+
+    def test_privileged_pin_audit_fuzz(self) -> None:
+        import random
+        rng, asc, scopes = random.Random(0x20261228), "".join(chr(c) for c in range(32, 127)) + "\t", ("contents", "actions", "packages", "id-token", "issues")
+        rhex, mcase = lambda n: "".join(rng.choices("0123456789abcdef", k=n)), lambda s: "".join(c.upper() if rng.getrandbits(1) else c for c in s)
+        def gperm(ind: str) -> tuple[list[str], bool | None]:
+            k, lv = rng.randrange(7), ("read", "write", "none")
+            if k < 6: return ([], None) if k == 0 else ([f"{ind}permissions:{(' {}', ' read-all', ' write-all', rng.choice(('', ' #')), f' {{{rng.choice(scopes)}: {rng.choice(lv)}}}')[k - 1]}"], k > 2)
+            ps = [(s, rng.choice(lv)) for s in rng.sample(scopes, rng.randint(1, 4))]
+            return [f"{ind}permissions:", *(f"{ind}  {s}: {v}" for s, v in ps)], any(v == "write" for _, v in ps)
+        def guses(act: str | None = None, sha: str | None = None) -> tuple[str, bool, str | None]:
+            pre, q, c, a, s, k = rng.choice(("    ", "      - ", "        ")), rng.choice(("", "'", '"')), rng.choice(("", " # v4", "\t# p")), act or f"org/a{rng.randrange(50)}", sha or rhex(40), 0 if sha else rng.randrange(9)
+            if k < 2: return (f"{pre}uses: {q}{a}@{s}{q}{c}", False, f"{a}@{s}") if k == 0 else (rng.choice((f"      # uses: {a}@v2", f"      - run: echo # {{uses: {a}@v2}}")), False, None)
+            return (f"{pre}uses:" + rng.choice(("", " #")), f"{pre}{{uses: {a}@{rng.choice(('v2', s))}}}", f'{pre}"uses": {a}@v2', f"{pre}uses: '{a}@{s}" + rng.choice(("", '" x')), f"{pre}uses: {q}{a}@{s[:5]}{rng.choice('ABCDEF')}{s[6:]}{q}{c}", f"{pre}uses: {q}{a}@{rhex(rng.choice((7, 39, 41)))}{q}{c}", f"{pre}uses: {q}{a}@v2{q}{c}")[k - 2], True, None
+        def gjob(tp: bool | None, tag: int) -> tuple[list[str], bool]:
+            (jl, jp), je, js = gperm("    "), [] if rng.randrange(5) else rng.choice((["    environment: p"], ["    environment:", "      name: p"])), [] if rng.randrange(5) else rng.choice((["    secrets: inherit"], ["    secrets:", "      K: x"], ["    secrets: {K: x}"]))
+            st = rng.choice((([], False), ([f"      - run: ${{{{ {mcase('secrets')}.{mcase('github_token')} }}}}"], False), (["      # secrets.X"], False), (["      # ${{ secrets.GITHUB_TOKEN }}"], False), (["      - run: |", "          environment: p"], False), (["      # ${{ secrets.X }}"], True), ([f"      - run: ${{{{ {mcase('secrets')}.X{tag} }}}}"], True), (["      - run: ${{ secrets['X'] }}"], True), ([f"      - run: ${{{{ {rng.choice(('toJSON', 'fromJSON'))}(secrets) }}}}"], True), (['      - run: "x # ${{ secrets.X }}"'], True)))
+            return [*jl, *je, *js, "    steps:", *st[0]], ((True if tp is None else tp) if jp is None else jp) or bool(je or js) or st[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            wf = pathlib.Path(tmp) / ".github/workflows/f.yml"
+            wf.parent.mkdir(parents=True)
+            for i in range(800):
+                (tl, tp), (ul, mut, wu), s1, s2 = gperm(""), guses(), rhex(40), rhex(40)
+                (body, want_p), raw = gjob(tp, i), rng.choice(("", "uses: ", "  - uses: ", "  {", '  "uses": ', "  # ")) + "".join(rng.choices(asc, k=rng.randrange(64)))
+                pu, pv = self._parse_uses_value(ul), self._parse_uses_value(raw)
+                self.assertEqual((want_p, True, True), (self._is_privileged_job(permissions_entries("\n".join(tl), ""), "\n".join(body) + "\n"), (pu is not None and re.fullmatch(r"[^\s@'\"#]+@[0-9a-f]{40}", pu) is None) if mut else pu == wu, pv is None if raw.lstrip().startswith("#") else pv is None or isinstance(pv, str)), (i, tl, body, ul, pu, raw, pv))
+                pool = {f"o/x{n}": rng.choices(((s1, True), (s2, True), ("v2", False), (s1[:3] + "A" + s1[4:], False)), k=rng.randrange(4)) for n in range(rng.randrange(5))}
+                self.assertEqual({k: sorted({r for r, _ in v}) for k, v in pool.items() if len({r for r, _ in v}) != 1 or not all(ok for _, ok in v)}, self._sha_conflicts({k: {r for r, _ in v} for k, v in pool.items()}), i)
+                if i < 100:
+                    ls, wp, wm, shs, sh2 = ["on: push", *tl, "jobs:"], set(), [], set(), (s1 if rng.getrandbits(1) else s1[:-1] + ("0" if s1[-1] != "0" else "1"))
+                    for j in range(4):
+                        (jb, priv), (u1, m1, _), sha = gjob(tp, j), guses(), (s1 if j % 2 == 0 else sh2)
+                        ls += [f"  j{j}:", *jb, u1, guses(mcase("org/shared"), sha)[0]]
+                        if priv: wp, wm, shs = wp | {f"f.yml:j{j}"}, wm + ([f".github/workflows/f.yml:{len(ls) - 1}: {u1.strip()}"] if m1 else []), shs | {sha}
+                    wf.write_text("\n".join(ls) + "\n", encoding="utf-8")
+                    gp, gm, gs = self._audit_pinned_uses(root=wf.parents[2])[1:]
+                    self.assertEqual((wp, sorted(wm), shs, {"org/shared": sorted(shs)} if len(shs) > 1 else {}), (gp, gm, gs.get("org/shared", set()), self._sha_conflicts({k: v for k, v in gs.items() if k == "org/shared"})), i)
 
 
 class LinuxReleaseWorkflowTests(unittest.TestCase):

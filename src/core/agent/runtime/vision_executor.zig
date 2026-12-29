@@ -117,8 +117,8 @@ pub fn executeRequest(
                         "tool",
                         "vision_image_unavailable",
                         config.trace_ctx,
-                        "image_id={d} reason={s}",
-                        .{ image_id, @errorName(err) },
+                        "image_id={d} reason={t}",
+                        .{ image_id, err },
                     );
                     try appendBatchFailures(
                         alloc,
@@ -316,8 +316,8 @@ fn runBatchAttempt(
                 "tool",
                 "vision_provider_response_invalid",
                 config.trace_ctx,
-                "reason={s} batch_ids={any}",
-                .{ @errorName(err), healthy_ids },
+                "reason={t} batch_ids={any}",
+                .{ err, healthy_ids },
             );
             return .invalid_response;
         },
@@ -326,8 +326,8 @@ fn runBatchAttempt(
                 "tool",
                 "vision_provider_unavailable",
                 config.trace_ctx,
-                "reason={s} batch_ids={any}",
-                .{ @errorName(err), healthy_ids },
+                "reason={t} batch_ids={any}",
+                .{ err, healthy_ids },
             );
             return .unavailable;
         },
@@ -365,8 +365,8 @@ fn runBatchAttempt(
                 "tool",
                 "vision_provider_response_invalid",
                 config.trace_ctx,
-                "reason={s} batch_ids={any}",
-                .{ @errorName(err), healthy_ids },
+                "reason={t} batch_ids={any}",
+                .{ err, healthy_ids },
             );
             return .invalid_response;
         },

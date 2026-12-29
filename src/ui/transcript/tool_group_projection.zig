@@ -8544,7 +8544,7 @@ pub fn computeTurnRecap(
     details: []const ToolDetailRecord,
 ) !transcript_blocks.TurnRecap {
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
 
     var detail_indices: std.AutoHashMapUnmanaged(u32, usize) = .empty;
@@ -8574,7 +8574,7 @@ fn recapTurnSummary(
         else => return null,
     };
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
 
     const recap = switch (raw.turn_recap) {
@@ -8618,7 +8618,7 @@ fn formatGroupBlock(
     styles: transcript_blocks.Styles,
 ) !GroupBlock {
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     var lines: std.ArrayList(transcript_blocks.LineProvenance) = .empty;
     errdefer lines.deinit(alloc);
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -11079,7 +11079,7 @@ pub fn formatExpandedChild(
     detail: ?*const ToolDetailRecord,
 ) ![]u8 {
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
     const raw_phrase = switch (entry) {
         .raw_bytes => |raw| try normalizeStatusPhrase(scratch, raw.bytes),
@@ -11708,7 +11708,7 @@ fn joinWaitChain(
     messages: *std.ArrayList(usize),
 ) !void {
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
     // The waits it takes go after these, so the group's own calls stay here.
     const member_count = status_indices.items.len;
@@ -20946,7 +20946,7 @@ test "starting a subagent after a batch close shows Starting instead of Messagin
 
 test "shell follow-ups with a null placeholder session_id count as unnamed, never as a session called null" {
     var scratch_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
     var tally: StoryTally = .{};
     for ([_][]const u8{ "{\"action\":\"interact\",\"session_id\":\"null\"}", "{\"action\":\"stop\",\"session_id\":\" NULL \"}" }, 1..) |arguments, id| {
@@ -20961,7 +20961,7 @@ test "shell follow-ups with a null placeholder session_id count as unnamed, neve
 test "a turn with only a batch close tallies every agent name like single closes" {
     const alloc = std.testing.allocator;
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
 
     const batch_entry: TranscriptEntry = .{ .raw_bytes = .{ .id = 1, .bytes = "● closed a, b\n", .class = .tool_status } };
@@ -21064,7 +21064,7 @@ test "B1879 U1: failed conflicting close with agent and agents does not mark lat
     // Targetless `.none` failed subagent calls also have a null retryKey and do not
     // collapse onto later subagent calls or pick up generic fallback fields.
     var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(arena_state);
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const scratch = arena_state.allocator();
     const none_detail = subagentDetailForTest(1, "{\"action\":\"status\",\"path\":\"/tmp/x\"}", .failed);
     try std.testing.expect(subagentTarget(scratch, &none_detail) == .none);
@@ -21087,7 +21087,7 @@ test "B1879 U1: failed conflicting close with agent and agents does not mark lat
 test "B1879 U2: subagentTarget and story rows handle empty, invalid, null, duplicate, request-wrapped, and deep agents" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(arena_state);
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const scratch = arena_state.allocator();
 
     // Empty, empty element, non-string, non-array, null-only, and deeply nested inputs stay unknown/none.
