@@ -445,7 +445,6 @@ class StartDoor:
 # starts below a file's first test too; some are helpers that only tests call.
 THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/acp/server.zig", "startPromptWithInputId"),
-    ("src/builtins/gateway/typesafe_permission_reviewer.zig", "start"),
     ("src/builtins/skills.zig", "copyFileRace"),
     ("src/core/agent/runtime/closer.zig", "start"),
     ("src/core/agent/runtime/parallel_execution.zig", "runParallelCalls"),
@@ -649,7 +648,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             "src/core/compactor",
             "The compactor may import only shared basics; hand anything else in through its API:",
             names=frozenset({"std", "fuzz_seed", "fuzz_corpus"}),
-            paths=tuple(f"src/core/shared/{name}.zig" for name in ("types", "debug_trace", "token_estimate", "text_utils", "io", "history_range", "testing_allocator", "json_decode", "sort_utils", "chat_totals", "agent_frame"))
+            paths=tuple(f"src/core/shared/{name}.zig" for name in ("types", "debug_trace", "token_estimate", "text_utils", "io", "fmt_rt", "history_range", "testing_allocator", "json_decode", "sort_utils", "chat_totals", "agent_frame"))
             + ("src/core/config/model_capabilities.zig", "src/core/config/model_provider.zig", "src/core/config/auto_compact_percent.zig"),
         ),
     ),

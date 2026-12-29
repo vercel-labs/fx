@@ -111,7 +111,7 @@ const Job = struct {
         if (self.cancelled()) return .cancelled;
         const built = self.steps.finish_fn(self.steps.context, self.alloc, &self.snapshot, &self.cancel) catch |err| {
             if (err == error.Canceled) return .cancelled;
-            debug_trace.logf("core", "trace job could not finish the trace err={s}", .{@errorName(err)});
+            debug_trace.logf("core", "trace job could not finish the trace err={t}", .{err});
             return .build_failed;
         };
         defer self.alloc.free(built.bytes);
@@ -125,7 +125,7 @@ const Job = struct {
         var written = self.steps.write_fn(self.steps.context, self.alloc, built.bytes) catch |err| {
             // Shutdown cancelled the job before the write: it wrote nothing.
             if (err == error.Canceled) return .cancelled;
-            debug_trace.logf("core", "trace job could not write the trace err={s}", .{@errorName(err)});
+            debug_trace.logf("core", "trace job could not write the trace err={t}", .{err});
             return .{ .write_failed = .of(err) };
         };
         defer self.alloc.free(written.temp_path);
@@ -143,7 +143,7 @@ const Job = struct {
             self.alloc.free(written.final_path);
             // Shutdown cancelled the job during the rename: it published nothing.
             if (err == error.Canceled) return .cancelled;
-            debug_trace.logf("core", "trace job could not publish the trace err={s}", .{@errorName(err)});
+            debug_trace.logf("core", "trace job could not publish the trace err={t}", .{err});
             return .{ .write_failed = .of(err) };
         };
         const path = written.final_path;

@@ -293,20 +293,20 @@ pub fn readSubagentChildIdentityWithin(
 fn readSessionStarted(alloc: Allocator, file: std.Io.File) !session_event.Envelope {
     const length = try file.length(io_mod.getIo());
     const first = try readLineAt(alloc, file, 0, length) orelse
-        return error.InvalidSessionFormat;
+        return session_event.failEnvelope(error.InvalidSessionFormat);
     defer alloc.free(first.bytes);
     return decodeSessionStarted(alloc, first.bytes);
 }
 
 fn decodeSessionStarted(alloc: Allocator, bytes: []const u8) !session_event.Envelope {
     var envelope = session_event.decodeFrame(alloc, bytes) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.UnsupportedEventSchema => return error.UnsupportedSessionSchema,
-        else => return error.InvalidSessionFormat,
+        error.OutOfMemory => return session_event.failEnvelope(error.OutOfMemory),
+        error.UnsupportedEventSchema => return session_event.failEnvelope(error.UnsupportedSessionSchema),
+        else => return session_event.failEnvelope(error.InvalidSessionFormat),
     };
     errdefer envelope.deinit(alloc);
     if (envelope.seq != 1 or envelope.kind() != .session_started) {
-        return error.InvalidSessionFormat;
+        return session_event.failEnvelope(error.InvalidSessionFormat);
     }
     return envelope;
 }

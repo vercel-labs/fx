@@ -140,7 +140,7 @@ pub fn Runtime(comptime App: type) type {
                     for (loaded.entries) |entry| {
                         batch.restoreOne(app, agent, entry) catch |err| {
                             batch.failed = true;
-                            debug_trace.logf("monitor", "event=restore_failed id={s} err={s}", .{ monitor.traceId(entry.id), @errorName(err) });
+                            debug_trace.logf("monitor", "event=restore_failed id={s} err={t}", .{ monitor.traceId(entry.id), err });
                         };
                     }
                     batch.finish(app, agent, home, id);
@@ -239,7 +239,7 @@ pub fn Runtime(comptime App: type) type {
                     const entry = pending.entry;
                     var exec_id_buf: [64]u8 = undefined;
                     const exec_id = monitor.launchCommand(runtime, app.alloc, &exec_id_buf, entry.command, pending.config.toInput(), .{ .output = .{ .registry = registry, .id = entry.id, .until = entry.until } }) catch |err| {
-                        debug_trace.logf("monitor", "event=stream_restore_launch_failed id={s} err={s}", .{ monitor.traceId(entry.id), @errorName(err) });
+                        debug_trace.logf("monitor", "event=stream_restore_launch_failed id={s} err={t}", .{ monitor.traceId(entry.id), err });
                         registry.pauseItem(entry.id, "command failed to restart");
                         self.notePause("command failed to restart");
                         launch_failed = true;
@@ -295,7 +295,7 @@ pub fn Runtime(comptime App: type) type {
                     syncLog(app, agent, entry.id, &stopped.snapshot);
                     commitRead(runtime, entry.exec_id, stopped.reservation_id);
                 } else |err| {
-                    debug_trace.logf("monitor", "event=close_stop_failed id={s} err={s}", .{ monitor.traceId(entry.id), @errorName(err) });
+                    debug_trace.logf("monitor", "event=close_stop_failed id={s} err={t}", .{ monitor.traceId(entry.id), err });
                 }
                 registry.clearExecForClose(entry.id);
             }
@@ -305,7 +305,7 @@ pub fn Runtime(comptime App: type) type {
                     .saved => |count| debug_trace.logf("monitor", "event=record_flushed count={d}", .{count}),
                     .unsaved_session, .read_only, .skipped => {},
                     .failed => |err| {
-                        debug_trace.logf("monitor", "event=record_flush_failed err={s}", .{@errorName(err)});
+                        debug_trace.logf("monitor", "event=record_flush_failed err={t}", .{err});
                         if (registry.noteSaveFailed()) reportSaveFailure(app, agent, err);
                         return;
                     },
@@ -355,7 +355,7 @@ pub fn Runtime(comptime App: type) type {
                 .failed => |err| err,
             };
             if (failure) |err| {
-                debug_trace.logf("monitor", "event=record_save_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("monitor", "event=record_save_failed err={t}", .{err});
                 _ = registry.noteSaveFailed();
             }
             const msg = if (failure) |err|
@@ -421,14 +421,14 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !has_menu) return;
             if (agent != agents.screenAgentOf(app) or !menuActive(app)) return;
             refreshMenuRows(app, agent) catch |err|
-                debug_trace.logf("monitor", "event=menu_refresh_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("monitor", "event=menu_refresh_failed err={t}", .{err});
             if (app.monitor_menu.open_id) |open_id| {
                 if (std.mem.eql(u8, open_id, mon_id)) {
                     if (sync_action) |preferred| {
                         if (app.monitor_menu.openRow()) |row| app.monitor_menu.syncOpenSelection(row, preferred);
                     }
                     setDetailFeedback(app, msg, is_error) catch |err|
-                        debug_trace.logf("monitor", "event=control_feedback_failed id={s} err={s}", .{ monitor.traceId(mon_id), @errorName(err) });
+                        debug_trace.logf("monitor", "event=control_feedback_failed id={s} err={t}", .{ monitor.traceId(mon_id), err });
                 }
             }
             requestFooter(app);
@@ -456,7 +456,7 @@ pub fn Runtime(comptime App: type) type {
                     if (app.monitor_menu.open_id) |open_id| {
                         if (std.mem.eql(u8, open_id, o.id)) {
                             app.monitor_menu.setFeedback(app.alloc, msg, is_err) catch |err|
-                                debug_trace.logf("monitor", "event=pause_feedback_failed id={s} err={s}", .{ monitor.traceId(o.id), @errorName(err) });
+                                debug_trace.logf("monitor", "event=pause_feedback_failed id={s} err={t}", .{ monitor.traceId(o.id), err });
                         }
                     }
                 }
@@ -480,7 +480,7 @@ pub fn Runtime(comptime App: type) type {
             defer notices.deinit(agent.monitors.alloc);
             for (notices.items()) |notice| {
                 const body = monitor.formatNoticeBody(app.alloc, notice) catch |err| {
-                    debug_trace.logf("monitor", "event=notice_format_failed id={s} err={s}", .{ monitor.traceId(notice.monitor_id), @errorName(err) });
+                    debug_trace.logf("monitor", "event=notice_format_failed id={s} err={t}", .{ monitor.traceId(notice.monitor_id), err });
                     continue;
                 };
                 defer mem_utils.free(app.alloc, body);
@@ -568,7 +568,7 @@ pub fn Runtime(comptime App: type) type {
             const shown = agents.screenAgentOf(app);
             if (comptime !@hasField(@TypeOf(shown.*), "monitors")) return;
             refreshMenuRows(app, shown) catch |err|
-                debug_trace.logf("monitor", "event=menu_refresh_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("monitor", "event=menu_refresh_failed err={t}", .{err});
         }
 
         fn refreshMenuRows(app: *App, agent: *AppAgent) !void {
@@ -910,7 +910,7 @@ pub fn Runtime(comptime App: type) type {
             saveChange(app, agent, registry, now_ms);
             if (!registry.takePoll(now_ms)) return;
             const seen = registry.seen(app.alloc) catch |err| {
-                debug_trace.logf("monitor", "event=poll_dropped reason={s}", .{@errorName(err)});
+                debug_trace.logf("monitor", "event=poll_dropped reason={t}", .{err});
                 return;
             };
             defer {
@@ -939,7 +939,7 @@ pub fn Runtime(comptime App: type) type {
         /// and the newly opened session restores only its own monitors.
         fn followOpenSession(app: *App, agent: *AppAgent, registry: *monitor.Registry) bool {
             const followed = registry.followSession(Session.activeSessionId(agent), agent.session_persistence.conversation) catch |err| {
-                debug_trace.logf("monitor", "event=session_follow_deferred err={s}", .{@errorName(err)});
+                debug_trace.logf("monitor", "event=session_follow_deferred err={t}", .{err});
                 return false;
             };
             if (followed.departed) |departed| stopDeparted(app, agent, registry, departed);
@@ -965,7 +965,7 @@ pub fn Runtime(comptime App: type) type {
         fn startBackgroundStops(runtime: *managed_execution.Runtime, alloc: std.mem.Allocator, exec_ids: [][]u8, reason: []const u8) void {
             runtime.startBackground(stopAll, .{ runtime, alloc, exec_ids, reason }) catch |err| {
                 // No thread to stop them on: stop them here, once.
-                debug_trace.logf("monitor", "event=stop_inline reason={s}", .{@errorName(err)});
+                debug_trace.logf("monitor", "event=stop_inline reason={t}", .{err});
                 stopAll(runtime, alloc, exec_ids, reason);
             };
         }
@@ -982,7 +982,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             runtime.startBackground(stopOneForPauseTask, .{ runtime, registry, alloc, owned_mon, owned_exec }) catch |err| {
-                debug_trace.logf("monitor", "event=pause_stop_inline reason={s}", .{@errorName(err)});
+                debug_trace.logf("monitor", "event=pause_stop_inline reason={t}", .{err});
                 stopOneForPauseTask(runtime, registry, alloc, owned_mon, owned_exec);
             };
         }
@@ -999,7 +999,7 @@ pub fn Runtime(comptime App: type) type {
             var stopped = runtime.stop(alloc, exec_id, false) catch |err| {
                 const still_running = if (runtime.stateFor(exec_id)) |state| state == .running else false;
                 if (still_running) {
-                    debug_trace.logf("monitor", "event=pause_stop_failed id={s} exec_id={s} err={s}", .{ monitor.traceId(mon_id), monitor.traceId(exec_id), @errorName(err) });
+                    debug_trace.logf("monitor", "event=pause_stop_failed id={s} exec_id={s} err={t}", .{ monitor.traceId(mon_id), monitor.traceId(exec_id), err });
                     registry.finishPauseStop(mon_id, exec_id, @errorName(err));
                     return;
                 }
@@ -1026,7 +1026,7 @@ pub fn Runtime(comptime App: type) type {
 
         fn stopOneInline(runtime: *managed_execution.Runtime, alloc: std.mem.Allocator, exec_id: []const u8, reason: []const u8) void {
             var stopped = runtime.stop(alloc, exec_id, false) catch |err| {
-                debug_trace.logf("monitor", "event=stop_failed exec_id={s} reason={s} err={s}", .{ monitor.traceId(exec_id), reason, @errorName(err) });
+                debug_trace.logf("monitor", "event=stop_failed exec_id={s} reason={s} err={t}", .{ monitor.traceId(exec_id), reason, err });
                 return;
             };
             defer stopped.deinit(alloc);
@@ -1041,7 +1041,7 @@ pub fn Runtime(comptime App: type) type {
             }
             for (exec_ids) |exec_id| {
                 var stopped = runtime.stop(alloc, exec_id, false) catch |err| {
-                    debug_trace.logf("monitor", "event=stop_failed exec_id={s} reason={s} err={s}", .{ monitor.traceId(exec_id), reason, @errorName(err) });
+                    debug_trace.logf("monitor", "event=stop_failed exec_id={s} reason={s} err={t}", .{ monitor.traceId(exec_id), reason, err });
                     continue;
                 };
                 defer stopped.deinit(alloc);
@@ -1057,7 +1057,7 @@ pub fn Runtime(comptime App: type) type {
                 .saved => |count| debug_trace.logf("monitor", "event=record_saved count={d}", .{count}),
                 .unsaved_session, .read_only, .skipped => {},
                 .failed => |err| {
-                    debug_trace.logf("monitor", "event=record_save_failed err={s}", .{@errorName(err)});
+                    debug_trace.logf("monitor", "event=record_save_failed err={t}", .{err});
                     if (registry.notePeriodicSaveFailed()) reportSaveFailure(app, agent, err);
                 },
             }
@@ -1088,11 +1088,11 @@ pub fn Runtime(comptime App: type) type {
             switch (noticeTarget(agent == agents.screenAgentOf(app), scrollbackHandoffPending(app))) {
                 .visible_direct => if (comptime @hasDecl(App, "writeDomainNotice")) {
                     app.writeDomainNotice(notice, true) catch |err|
-                        debug_trace.logf("monitor", "event={s} err={s}", .{ err_event, @errorName(err) });
+                        debug_trace.logf("monitor", "event={s} err={t}", .{ err_event, err });
                 },
                 .hidden_visit => if (comptime @hasField(App, "child_agents")) {
                     Agents.writeNoticeForAgent(app, agent, notice, true) catch |err|
-                        debug_trace.logf("monitor", "event={s} err={s}", .{ err_event, @errorName(err) });
+                        debug_trace.logf("monitor", "event={s} err={t}", .{ err_event, err });
                 },
                 .defer_handoff => debug_trace.logf("monitor", "event=notice_deferred reason=scrollback_handoff", .{}),
             }
@@ -1141,7 +1141,7 @@ pub fn Runtime(comptime App: type) type {
                 .timeout_ms = monitor.runTimeoutMs(),
                 .output = .{ .registry = registry, .id = mon_id, .until = until },
             }) catch |err| {
-                debug_trace.logf("monitor", "event=scheduled_launch_failed id={s} err={s}", .{ monitor.traceId(mon_id), @errorName(err) });
+                debug_trace.logf("monitor", "event=scheduled_launch_failed id={s} err={t}", .{ monitor.traceId(mon_id), err });
                 registry.cancelScheduledInFlight(mon_id);
                 return false;
             };
@@ -1163,7 +1163,7 @@ pub fn Runtime(comptime App: type) type {
                 };
                 if (state != .running) {
                     var prepared = runtime.wait(app.alloc, item.exec_id, 0, null) catch |err| {
-                        debug_trace.logf("monitor", "event=scheduled_read_deferred id={s} reason={s}", .{ monitor.traceId(item.id), @errorName(err) });
+                        debug_trace.logf("monitor", "event=scheduled_read_deferred id={s} reason={t}", .{ monitor.traceId(item.id), err });
                         return;
                     };
                     defer prepared.deinit(app.alloc);
@@ -1207,7 +1207,7 @@ pub fn Runtime(comptime App: type) type {
             defer if (reserved) agent.worker.releaseAgentMessage();
 
             var outcome = registry.completeScheduledRead(app.alloc, mon_id, output, exit_code, timed_out, now_ms, reserved) catch |err| {
-                debug_trace.logf("monitor", "event=scheduled_complete_failed id={s} err={s}", .{ monitor.traceId(mon_id), @errorName(err) });
+                debug_trace.logf("monitor", "event=scheduled_complete_failed id={s} err={t}", .{ monitor.traceId(mon_id), err });
                 return;
             };
             defer outcome.deinit(app.alloc);
@@ -1215,7 +1215,7 @@ pub fn Runtime(comptime App: type) type {
             switch (registry.persistNow(app.alloc, io_mod.homeDir(), Session.activeSessionId(agent), 1)) {
                 .saved, .unsaved_session, .read_only, .skipped => {},
                 .failed => |err| {
-                    debug_trace.logf("monitor", "event=record_save_failed err={s}", .{@errorName(err)});
+                    debug_trace.logf("monitor", "event=record_save_failed err={t}", .{err});
                     if (registry.noteSaveFailed()) reportSaveFailure(app, agent, err);
                 },
             }
@@ -1234,7 +1234,7 @@ pub fn Runtime(comptime App: type) type {
             defer if (reserved) agent.worker.releaseAgentMessage();
 
             var outcome = registry.fireReminder(app.alloc, item.id, now_ms, reserved) catch |err| {
-                debug_trace.logf("monitor", "event=reminder_failed id={s} err={s}", .{ monitor.traceId(item.id), @errorName(err) });
+                debug_trace.logf("monitor", "event=reminder_failed id={s} err={t}", .{ monitor.traceId(item.id), err });
                 return;
             };
             defer outcome.deinit(app.alloc);
@@ -1279,7 +1279,7 @@ pub fn Runtime(comptime App: type) type {
             const file = if (with_log) outputFile(app, agent, mon_id) else null;
             defer if (file) |path| mem_utils.free(app.alloc, path);
             const framed = event.frame(app.alloc, post.label, mon_id, post.body, file) catch |err| {
-                debug_trace.logf("monitor", "event=post_failed id={s} reason={s}", .{ monitor.traceId(mon_id), @errorName(err) });
+                debug_trace.logf("monitor", "event=post_failed id={s} reason={t}", .{ monitor.traceId(mon_id), err });
                 return;
             };
             defer mem_utils.free(app.alloc, framed);
@@ -1288,7 +1288,7 @@ pub fn Runtime(comptime App: type) type {
             const ended = post.reason != null;
             if (!ended) reserved.* = false;
             app.postAgentMessage(agent, framed, .child, if (ended) .report else .message) catch |err| {
-                debug_trace.logf("monitor", "event=post_failed id={s} reason={s}", .{ monitor.traceId(mon_id), @errorName(err) });
+                debug_trace.logf("monitor", "event=post_failed id={s} reason={t}", .{ monitor.traceId(mon_id), err });
                 if (!ended) return;
             };
             debug_trace.logf("monitor", "event=event id={s} bytes={d} more_lines={d} ended={}", .{ monitor.traceId(mon_id), post.body.len, post.more_lines, ended });
@@ -1437,7 +1437,7 @@ pub fn Runtime(comptime App: type) type {
         fn read(app: *App, agent: anytype, registry: *monitor.Registry, item: monitor.Seen, now_ms: i64, due: bool) void {
             const runtime = &agent.managed_executions;
             var prepared = runtime.wait(app.alloc, item.exec_id, 0, null) catch |err| {
-                debug_trace.logf("monitor", "event=read_deferred id={s} reason={s}", .{ monitor.traceId(item.id), @errorName(err) });
+                debug_trace.logf("monitor", "event=read_deferred id={s} reason={t}", .{ monitor.traceId(item.id), err });
                 return;
             };
             defer prepared.deinit(app.alloc);
@@ -1460,7 +1460,7 @@ pub fn Runtime(comptime App: type) type {
                 reserved,
             ) catch |err| {
                 cancelRead(runtime, item.exec_id, prepared.reservation_id);
-                debug_trace.logf("monitor", "event=read_deferred id={s} reason={s}", .{ monitor.traceId(item.id), @errorName(err) });
+                debug_trace.logf("monitor", "event=read_deferred id={s} reason={t}", .{ monitor.traceId(item.id), err });
                 return;
             };
             defer outcome.deinit(app.alloc);
@@ -1482,7 +1482,7 @@ pub fn Runtime(comptime App: type) type {
         /// Gives a read's output back to the entry, so a later read carries it.
         fn cancelRead(runtime: *managed_execution.Runtime, exec_id: []const u8, reservation_id: u64) void {
             runtime.cancelDelivery(exec_id, reservation_id) catch |err|
-                debug_trace.logf("monitor", "event=cancel_failed exec_id={s} err={s}", .{ monitor.traceId(exec_id), @errorName(err) });
+                debug_trace.logf("monitor", "event=cancel_failed exec_id={s} err={t}", .{ monitor.traceId(exec_id), err });
         }
 
         // A delivery can be canceled and retried. The worker already wrote the
@@ -1494,7 +1494,7 @@ pub fn Runtime(comptime App: type) type {
                 .written => agent.monitors.noteLogWritten(id),
                 .failed => |err| {
                     if (!agent.monitors.noteLogFailure(id)) return;
-                    debug_trace.logf("monitor", "event=log_failed id={s} err={s}", .{ monitor.traceId(id), @errorName(err) });
+                    debug_trace.logf("monitor", "event=log_failed id={s} err={t}", .{ monitor.traceId(id), err });
                     var buf: [192]u8 = undefined;
                     const msg = std.mem.print(&buf, "Could not write the log for {s} ({s}). Monitoring continues, but the log is incomplete.", .{ id, @errorName(err) }) catch "Could not write the monitor log.";
                     writeNotice(app, agent, .{ .topic = "monitor", .tone = .warning, .body = msg }, "log_notice_failed");
@@ -1505,7 +1505,7 @@ pub fn Runtime(comptime App: type) type {
         /// Takes a read's output off the entry once kept.
         fn commitRead(runtime: *managed_execution.Runtime, exec_id: []const u8, reservation_id: u64) void {
             runtime.commitDelivery(exec_id, reservation_id) catch |err|
-                debug_trace.logf("monitor", "event=commit_failed exec_id={s} err={s}", .{ monitor.traceId(exec_id), @errorName(err) });
+                debug_trace.logf("monitor", "event=commit_failed exec_id={s} err={t}", .{ monitor.traceId(exec_id), err });
         }
     };
 }

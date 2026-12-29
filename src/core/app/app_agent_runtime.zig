@@ -102,7 +102,7 @@ pub fn holdConfigChange(app: anytype, agent: anytype, change: setting_change.Set
         switch (err) {
             error.HookGateBusy => app_permission_runtime.Runtime(@TypeOf(app.*)).writeChangeNotice(app, "A hook check is still running. Press Esc twice to stop it."),
             else => {
-                debug_trace.logf("hooks", "refused the setting change: its hook check could not start: {s}", .{@errorName(err)});
+                debug_trace.logf("hooks", "refused the setting change: its hook check could not start: {t}", .{err});
                 app_permission_runtime.Runtime(@TypeOf(app.*)).writeChangeNotice(app, "The setting change was refused: its hook check could not start.");
             },
         }
@@ -136,7 +136,7 @@ pub fn showHookNotices(app: anytype, notices: []const runtime_user_hooks.HookNot
             },
             .body = notice.text,
         }, true) catch |err| {
-            debug_trace.logf("hooks", "dropped {s} hook notice: tone={s} bytes={d}: {s}", .{ change, @tagName(notice.tone), notice.text.len, @errorName(err) });
+            debug_trace.logf("hooks", "dropped {s} hook notice: tone={s} bytes={d}: {t}", .{ change, @tagName(notice.tone), notice.text.len, err });
         };
     }
 }
@@ -150,7 +150,7 @@ pub fn announceModelSwitch(app: anytype, agent: anytype, old_model: []const u8, 
     const session_id = app_session_runtime.Runtime(@TypeOf(app.*)).activeSessionId(agent);
     const change: app_hook_gate_runtime.Change = .{ .model_switched = .{ .from = old_model, .to = new_model } };
     _ = app.hook_gate.begin(lifecycle, change, @intFromPtr(agent), session_id) catch |err| {
-        debug_trace.logf("hooks", "could not start the PostModelSwitch check: {s}", .{@errorName(err)});
+        debug_trace.logf("hooks", "could not start the PostModelSwitch check: {t}", .{err});
         return;
     };
 }
@@ -269,6 +269,8 @@ pub fn Runtime(comptime App: type) type {
                 .grants = &.{},
                 .rules = try app_permission_runtime.Runtime(App).rulesCopy(app, rules_arena),
             };
+            const selection: model_provider.ProviderSelection = if (childRun(agent)) |run| .{ .provider = run.admission.provider, .model = run.admission.model } else try provider_runtime.selectionCopy(app, agent, rules_arena);
+            if (childRun(agent) != null) debug_trace.eventf("provider", "selection.snapshot", .{}, "v=1 source=admission locked=false owned=false reads=0", .{});
             return toolContextWithAuthority(
                 app,
                 agent,
@@ -280,6 +282,7 @@ pub fn Runtime(comptime App: type) type {
                 gateway_retry_count,
                 gateway_chat_url,
                 authority,
+                selection,
             );
         }
 
@@ -472,6 +475,7 @@ pub fn Runtime(comptime App: type) type {
             gateway_chat_url: []const u8,
             admission: subagent_domain.AdmissionSnapshot,
         ) tool_runtime.Context {
+            debug_trace.eventf("provider", "selection.snapshot", .{}, "v=1 source=admission locked=false owned=false reads=0", .{});
             return toolContextWithAuthority(
                 app,
                 agent,
@@ -487,6 +491,7 @@ pub fn Runtime(comptime App: type) type {
                     .grants = admission.grants,
                     .rules = admission.rules,
                 },
+                .{ .provider = admission.provider, .model = admission.model },
             );
         }
 
@@ -501,6 +506,7 @@ pub fn Runtime(comptime App: type) type {
             gateway_retry_count: usize,
             gateway_chat_url: []const u8,
             authority: ToolAuthorityView,
+            selection: model_provider.ProviderSelection,
         ) tool_runtime.Context {
             const host_workspace = appHostWorkspaceInfo(app);
             const workspace = turnWorkspace(app);
@@ -510,9 +516,10 @@ pub fn Runtime(comptime App: type) type {
                     app_session_runtime.Runtime(App).childCapability(agent)
                 else
                     null;
-            const selected_provider = provider_runtime.providerOf(app, agent);
+            const selected_provider = selection.provider;
+            const provider_bundle = if (comptime @hasDecl(App, "providerSet")) app.providerSet().select(selected_provider) else {};
             const provider_capabilities = if (comptime @hasDecl(App, "providerSet"))
-                app.providerSet().select(selected_provider).capabilities
+                provider_bundle.capabilities
             else if (selected_provider == .gateway)
                 provider_set.Bundle.Capabilities{ .fx_search = true, .vision_fallback = true }
             else
@@ -533,10 +540,7 @@ pub fn Runtime(comptime App: type) type {
                 // "a tool call keeps the sign-in a refresh replaces, and web
                 // search follows the app's").
                 .api_key = "",
-                .agent_stream_provider = if (comptime @hasDecl(App, "agentStreamProvider"))
-                    app.agentStreamProvider(agent)
-                else
-                    agent_stream_provider.unavailable_provider,
+                .agent_stream_provider = if (comptime @hasDecl(App, "providerSet")) provider_bundle.agent_stream_or_unavailable() else if (comptime @hasDecl(App, "agentStreamProvider")) app.agentStreamProvider(agent) else agent_stream_provider.unavailable_provider,
                 .gateway_team = null,
                 .credential_source = app.auth.credentialSource(),
                 .account_id = null,
@@ -547,7 +551,7 @@ pub fn Runtime(comptime App: type) type {
                     app.auth.secretStore()
                 else
                     host.unavailable_secret_store,
-                .model = provider_runtime.modelOf(app, agent),
+                .model = selection.model,
                 .gateway_retry_count = gateway_retry_count,
                 .gateway_chat_url = gateway_chat_url,
                 .agent_step_limit = app.agent_step_limit,
@@ -594,7 +598,7 @@ pub fn Runtime(comptime App: type) type {
                     .allow_sandboxed => .allow_sandboxed,
                     .prompt => .prompt,
                 } else .none,
-                .permission_reviewer_provider = if (comptime @hasDecl(App, "permissionReviewerProvider")) app.permissionReviewerProvider(agent) else null,
+                .permission_reviewer_provider = if (comptime @hasDecl(App, "providerSet")) provider_bundle.permission_reviewer else if (comptime @hasDecl(App, "permissionReviewerProvider")) app.permissionReviewerProvider(agent) else null,
                 .tracker = &agent.change_tracker,
                 .mcp_progress = .{ .context = @ptrCast(agent), .show_fn = app_callbacks.Bindings(App).onMcpProgress },
                 .command_status = if (comptime experiment_build.included) .{ .context = @ptrCast(agent), .show_fn = app_callbacks.Bindings(App).onCommandStatus } else null,
@@ -618,7 +622,7 @@ pub fn Runtime(comptime App: type) type {
                 ctx.web_fetch_progress = .{ .context = @ptrCast(agent), .on_progress = app_callbacks.Bindings(App).onWebFetchProgress };
             }
             if (comptime @hasField(App, "web_search_runtime")) {
-                if (provider_capabilities.fx_search) {
+                if (provider_capabilities.fx_search and !(childRun(agent) != null or (if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else false))) {
                     ctx.web_search_backend = app.web_search_runtime.dispatchBackend();
                 }
                 ctx.web_search_runtime_ready = false;
@@ -838,7 +842,7 @@ pub fn Runtime(comptime App: type) type {
                 return subagent_host.rosterNames(arena, roster == .working) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => blk: {
-                        debug_trace.logf("subagent", "roster unavailable for row call_id={s} err={s}", .{ call.id, @errorName(err) });
+                        debug_trace.logf("subagent", "roster unavailable for row call_id={s} err={t}", .{ call.id, err });
                         break :blk null;
                     },
                 };
@@ -1325,17 +1329,19 @@ pub fn Runtime(comptime App: type) type {
             ctx.account_id = credential.accountId();
             ctx.gateway_team = credential.tenant();
             if (comptime @hasField(App, "web_search_runtime") and agents.hasAgentField(App, "session")) {
-                if (ctx.provider_capabilities.fx_search) {
+                const child = childRun(agent) != null or (if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else false);
+                if (ctx.provider_capabilities.fx_search and !child) {
                     app.web_search_runtime.configure(.{
                         .api_key = credential_secret,
                         .credential_source = credential_source,
                         .gateway_team = credential.tenant(),
-                        .worker_model = provider_runtime.modelOf(app, agent),
+                        .worker_model = ctx.model,
                         .gateway_retry_count = gateway_retry_count,
                         .gateway_chat_url = gateway_chat_url,
                     });
                     ctx.web_search_backend = app.web_search_runtime.dispatchBackend();
-                }
+                } else if (child) ctx.web_search_backend = null;
+                debug_trace.eventf("provider", "selection.lease_apply", .{}, "v=1 child={} web_search={} source={s}", .{ child, ctx.provider_capabilities.fx_search and !child, if (ctx.provider_capabilities.fx_search and !child) @as([]const u8, "snapshot") else "none" });
             }
         }
 
@@ -1407,7 +1413,7 @@ pub fn Runtime(comptime App: type) type {
                 if (owned) |built| {
                     build.result = built;
                 } else |err| {
-                    debug_trace.logf("mcp-call", "agent context not built err={s}; the call is denied", .{@errorName(err)});
+                    debug_trace.logf("mcp-call", "agent context not built err={t}; the call is denied", .{err});
                     build.failure = err;
                 }
                 agent.mcp_call.finish(build);
@@ -1596,7 +1602,7 @@ pub fn Runtime(comptime App: type) type {
                 .read_policy = read_rules.policy(),
                 .context_limits = if (comptime @hasField(App, "context_limits")) app.context_limits else .{},
             }) catch |err| {
-                debug_trace.logf("context", "gather failed err={s}", .{@errorName(err)});
+                debug_trace.logf("context", "gather failed err={t}", .{err});
                 return err;
             };
             if (comptime @hasDecl(App, "writeDomainNotice")) {
@@ -1635,12 +1641,12 @@ pub fn Runtime(comptime App: type) type {
         /// notice names the error and what the person can do.
         pub fn ensureProjectContextForMail(app: *App, agent: *AppAgent) void {
             ensureProjectContext(app, agent) catch |err| {
-                debug_trace.logf("context", "message turn has no project instructions err={s}", .{@errorName(err)});
+                debug_trace.logf("context", "message turn has no project instructions err={t}", .{err});
                 if (comptime !@hasDecl(App, "writeDomainNotice")) return;
                 var buffer: [256]u8 = undefined;
                 const body = std.mem.print(&buffer, "fx could not read the project instructions ({s}); this turn goes out without them. Check the workspace instruction files, then send a message to go on.", .{@errorName(err)}) catch "fx could not read the project instructions; this turn goes out without them. Check the workspace instruction files, then send a message to go on.";
                 app.writeDomainNotice(.{ .topic = "context", .tone = .neutral, .body = body }, true) catch |write_err|
-                    debug_trace.logf("context", "event=missing_instructions_notice_failed err={s}", .{@errorName(write_err)});
+                    debug_trace.logf("context", "event=missing_instructions_notice_failed err={t}", .{write_err});
             };
         }
 
@@ -1835,7 +1841,7 @@ pub fn Runtime(comptime App: type) type {
                 const self: *ManualCompactionUsage = @ptrCast(@alignCast(context));
                 const write = self.deps.record_usage orelse return;
                 write(self.deps.ctx, receipt.reply(self.provider.label(), types.billingOf(self.credential_source))) catch |err| {
-                    debug_trace.logf("session", "event=manual_compact_usage_record_failed surface=tui err={s}", .{@errorName(err)});
+                    debug_trace.logf("session", "event=manual_compact_usage_record_failed surface=tui err={t}", .{err});
                 };
             }
         };
@@ -1844,11 +1850,11 @@ pub fn Runtime(comptime App: type) type {
         /// still cancels it with nothing lost. The note is display only.
         fn showManualCompactionNote(arena: std.mem.Allocator, deps: *const runtime_deps.AgentRuntimeDeps, model: []const u8) void {
             const note = agent_runtime.manualCompactionNote(arena, deps.agent_stream_provider, model, .escape_key) catch |err| {
-                debug_trace.logf("context_compaction", "manual compaction note not built: {s}", .{@errorName(err)});
+                debug_trace.logf("context_compaction", "manual compaction note not built: {t}", .{err});
                 return;
             } orelse return;
             deps.pushContextInformation(note) catch |err| {
-                debug_trace.logf("context_compaction", "manual compaction note not shown: bytes={d} err={s}", .{ note.len, @errorName(err) });
+                debug_trace.logf("context_compaction", "manual compaction note not shown: bytes={d} err={t}", .{ note.len, err });
             };
         }
 
@@ -1961,7 +1967,7 @@ pub fn Runtime(comptime App: type) type {
             if (agent.worker.worker_cancel_requested.load(.seq_cst)) return;
             if (pre_compact.blocked_notice) |notice| {
                 deps.pushHookNotice(.warning, notice) catch |err| {
-                    debug_trace.logf("hooks", "compaction block notice dropped: {s}", .{@errorName(err)});
+                    debug_trace.logf("hooks", "compaction block notice dropped: {t}", .{err});
                 };
                 // The hook's notice above already says why, so the activity shows no row of its own
                 // instead of "No context to compact.", which is false when the history has turns to compact.
@@ -2825,8 +2831,7 @@ const FakeApp = struct {
     agent_stream_provider: agent_stream_provider.Provider = agent_stream_provider.unavailable_provider,
     workspace_root: []const u8 = "/tmp/workspace",
     auth: auth_runtime.Runtime = .{},
-    selected_model: std.ArrayList(u8) = .empty,
-    selected_provider: model_provider.ProviderId = .gateway,
+    provider_selection: provider_runtime.Runtime,
     permission_engine: permissions.PermissionEngine = .{},
     agent_step_limit: usize = 8,
     fast_mode: bool = true,
@@ -2891,6 +2896,7 @@ const FakeApp = struct {
         const lifecycle_view = lifecycle_runtime.freeze();
         var app = FakeApp{
             .alloc = alloc,
+            .provider_selection = .init(alloc),
             .lifecycle_runtime = lifecycle_runtime,
             .lifecycle_view = lifecycle_view,
             .main_agent = .{ .context_snapshot = try makeTestContextSnapshot(alloc, "test.default_context", "project context") },
@@ -2904,7 +2910,7 @@ const FakeApp = struct {
         defer credential.deinit(alloc);
         _ = app.auth.adoptCredential(alloc, &credential);
         errdefer app.auth.deinit(alloc);
-        try app.selected_model.appendSlice(alloc, "test-model");
+        try app.provider_selection.replaceModel("test-model");
         return app;
     }
 
@@ -2974,7 +2980,7 @@ const FakeApp = struct {
 
     fn deinit(self: *FakeApp) void {
         self.auth.deinit(self.alloc);
-        self.selected_model.deinit(self.alloc);
+        self.provider_selection.deinit();
         self.read_rule_patterns.deinit(self.alloc);
         self.menu_servers.deinit(self.alloc);
         if (self.reload_rules) |*rules| rules.deinit(self.alloc);
@@ -3522,7 +3528,7 @@ test "app prompt projection configures web search then blocks native execution" 
     var messages: std.ArrayList(ChatMessage) = .empty;
     defer messages.deinit(arena);
     try Runtime(FakeApp).appendStaticContextMessage(&app, (&app).agent(), arena, &messages);
-    try app.appendRuntimeContextMessage(app.agent(), arena, app.selected_model.items, &messages);
+    try app.appendRuntimeContextMessage(app.agent(), arena, app.provider_selection.selection().model, &messages);
 
     {
         var live = try app.web_search_runtime.inputsSnapshot(alloc);
@@ -3571,7 +3577,7 @@ test "app prompt projection configures web search then blocks native execution" 
         var live = try app.web_search_runtime.inputsSnapshot(alloc);
         defer live.deinit(alloc);
         try std.testing.expectEqualStrings(turn_key, live.api_key);
-        try std.testing.expectEqualStrings(app.selected_model.items, live.worker_model);
+        try std.testing.expectEqualStrings(app.provider_selection.selection().model, live.worker_model);
         try std.testing.expectEqual(@as(usize, 2), live.gateway_retry_count);
         try std.testing.expectEqualStrings(test_gateway_chat_url, live.gateway_chat_url);
     }
@@ -3604,7 +3610,7 @@ test "app ChatGPT route removes Gateway-backed auxiliary capabilities" {
     };
     defer credential.deinit(alloc);
     _ = app.auth.adoptCredential(alloc, &credential);
-    app.selected_provider = .codex;
+    try app.provider_selection.replaceSelection(.codex, "test-model");
 
     const ctx = try Runtime(FakeApp).toolContext(
         &app,
@@ -4150,7 +4156,7 @@ test "app agent runtime appends static and transient context through configured 
     app.permission_engine.mode = .auto;
 
     try Runtime(FakeApp).appendStaticContextMessage(&app, (&app).agent(), arena, &messages);
-    try Runtime(FakeApp).appendTransientRuntimeContextMessage(&app, (&app).agent(), arena, app.selected_model.items, &messages);
+    try Runtime(FakeApp).appendTransientRuntimeContextMessage(&app, (&app).agent(), arena, app.provider_selection.selection().model, &messages);
 
     try std.testing.expectEqual(@as(usize, 2), messages.items.len);
     try std.testing.expectEqual(types.ChatRole.system, messages.items[0].role);
@@ -6814,4 +6820,578 @@ test "subagent openMcpCall resolution rejects ended turn, replaced turn, and can
     bridge = built.bridge;
     hook.mode = .cancel_only;
     try std.testing.expectError(error.AgentEnded, Runtime(FakeApp).resolveChildMcpCall(app.agent(), arena_state.allocator(), &bridge.ctx, built.child.?, &cancel));
+}
+
+const SelLockAllocator = struct {
+    child: Allocator,
+    mutex: *std.Io.Mutex,
+    live_ptr: ?*const [*]u8 = null,
+    check_alloc_locked: bool = false,
+    check_free_unlocked: bool = false,
+    allocs: usize = 0,
+    frees: usize = 0,
+    alloc_while_unlocked: usize = 0,
+    freed_while_locked: usize = 0,
+    freed_while_live: usize = 0,
+
+    fn allocator(self: *SelLockAllocator) Allocator {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .alloc = alloc,
+                .resize = Allocator.noResize,
+                .remap = Allocator.noRemap,
+                .free = free,
+            },
+        };
+    }
+
+    fn isUnlocked(self: *SelLockAllocator) bool {
+        const unlocked = self.mutex.tryLock();
+        if (unlocked) self.mutex.unlock(io_mod.getIo());
+        return unlocked;
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *SelLockAllocator = @ptrCast(@alignCast(ctx));
+        if (self.check_alloc_locked and len > 0) {
+            self.allocs += 1;
+            if (self.isUnlocked()) self.alloc_while_unlocked += 1;
+        }
+        return self.child.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *SelLockAllocator = @ptrCast(@alignCast(ctx));
+        if (self.check_free_unlocked and buf.len > 0) {
+            self.frees += 1;
+            if (!self.isUnlocked()) self.freed_while_locked += 1;
+            if (self.live_ptr) |live| {
+                if (live.* == buf.ptr) self.freed_while_live += 1;
+            }
+        }
+        self.child.rawFree(buf, alignment, ret_addr);
+    }
+};
+
+const SyncSelApp = struct {
+    alloc: Allocator,
+    main_agent: agents.Agent = .{},
+    screen_owner: ?*agents.Agent = null,
+    provider_selection: provider_runtime.Runtime,
+
+    pub fn writeDomainNotice(_: *@This(), _: types.SemanticNotice, _: bool) !void {}
+};
+
+fn expectSelMutexBlocks(mutex: *std.Io.Mutex, comptime run_fn: anytype, args: anytype) !void {
+    const testing_event = @import("../shared/testing_event.zig");
+    const testing_threads = @import("../shared/testing_threads.zig");
+    const State = struct {
+        started: std.Io.Event = .unset,
+        done: std.Io.Event = .unset,
+    };
+    const Worker = struct {
+        fn run(state: *State, a: @TypeOf(args)) void {
+            state.started.set(io_mod.getIo());
+            const Result = @TypeOf(@call(.auto, run_fn, a));
+            if (comptime @typeInfo(Result) == .error_union) {
+                _ = @as(?@typeInfo(Result).error_union.payload, @call(.auto, run_fn, a) catch null);
+            } else if (comptime Result == void) {
+                @call(.auto, run_fn, a);
+            } else {
+                _ = @call(.auto, run_fn, a);
+            }
+            state.done.set(io_mod.getIo());
+        }
+    };
+
+    var state: State = .{};
+    var starter: testing_threads.Starter = .{};
+    var unlocked = false;
+    mutex.lockUncancelable(io_mod.getIo());
+    const t = starter.spawn(Worker.run, .{ &state, args }) catch |err| {
+        mutex.unlock(io_mod.getIo());
+        return err;
+    };
+    // LIFO defer order unlocks the mutex before joining if an assertion fails early.
+    defer t.join();
+    defer if (!unlocked) mutex.unlock(io_mod.getIo());
+
+    try std.testing.expect(testing_event.setInTime(&state.started));
+    const finished_early = testing_event.setWithin(&state.done, 10);
+    mutex.unlock(io_mod.getIo());
+    unlocked = true;
+    try std.testing.expect(!finished_early);
+    try std.testing.expect(testing_event.setInTime(&state.done));
+}
+
+fn expectCoreSelProbes(app: *SyncSelApp, child: *agents.Agent) !void {
+    var arena = std.heap.ArenaAllocator.init(app.alloc);
+    defer arena.deinit();
+    var owned = try app.alloc.dupe(u8, "probe/next");
+    defer if (owned.len > 0) app.alloc.free(owned);
+    const mutex = &app.provider_selection.mutex;
+    try expectSelMutexBlocks(mutex, provider_runtime.Runtime.adoptOwned, .{
+        &app.provider_selection,
+        model_provider.ProviderId.google,
+        &owned,
+    });
+    try expectSelMutexBlocks(mutex, provider_runtime.selectionCopy, .{
+        app,
+        &app.main_agent,
+        arena.allocator(),
+    });
+    try expectSelMutexBlocks(mutex, provider_runtime.providerCopy, .{ app, &app.main_agent });
+    try expectSelMutexBlocks(mutex, provider_runtime.replaceModelFor, .{
+        app,
+        child,
+        @as([]const u8, "probe/child"),
+    });
+}
+
+fn expectSelTrace(
+    alloc: Allocator,
+    log: []const u8,
+    want_swaps: usize,
+    want_frees: usize,
+    min_snaps: usize,
+    forbid: []const []const u8,
+) !void {
+    for (forbid) |needle| {
+        try std.testing.expect(std.mem.find(u8, log, needle) == null);
+    }
+    var seen: std.AutoHashMapUnmanaged(u128, void) = .empty;
+    defer seen.deinit(alloc);
+    var swaps: usize = 0;
+    var frees: usize = 0;
+    var snaps: usize = 0;
+    var lines = std.mem.splitScalar(u8, log, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.find(u8, line, "[provider] event=selection.") == null) continue;
+        const is_swap = std.mem.find(u8, line, "[provider] event=selection.swap v=1 ") != null;
+        const is_free = std.mem.find(u8, line, "[provider] event=selection.free v=1 ") != null;
+        if (is_swap or is_free) {
+            const is_app = std.mem.find(u8, line, " target=app ") != null;
+            const is_prefs = std.mem.find(u8, line, " target=preferences ") != null;
+            try std.testing.expect(is_app or is_prefs);
+            const gen_pos = (std.mem.find(u8, line, " gen=") orelse return error.TestExpectedTraceField) + 5;
+            const gen_len = std.mem.findScalar(u8, line[gen_pos..], ' ') orelse return error.TestExpectedTraceField;
+            const gen = try std.fmt.parseInt(u64, line[gen_pos .. gen_pos + gen_len], 10);
+            const key = (@as(u128, @intFromBool(is_app)) << 64) | gen;
+            if (is_swap) {
+                try std.testing.expect(std.mem.endsWith(u8, line, " synced=true atomic=true"));
+                try std.testing.expect((try seen.fetchPut(alloc, key, {})) == null);
+                swaps += 1;
+            } else {
+                try std.testing.expect(std.mem.endsWith(u8, line, " synced=true after_swap=true"));
+                try std.testing.expect(seen.remove(key));
+                frees += 1;
+            }
+        } else if (std.mem.endsWith(
+            u8,
+            line,
+            "[provider] event=selection.snapshot v=1 source=live locked=true owned=true reads=1",
+        )) {
+            snaps += 1;
+        } else {
+            return error.TestUnexpectedResult;
+        }
+    }
+    try std.testing.expectEqual(want_swaps, swaps);
+    try std.testing.expectEqual(want_frees, frees);
+    try std.testing.expect(snaps >= min_snaps);
+}
+
+test "provider selection sync: replaces, snapshots, patches, and leases safely under lock" {
+    const base = std.testing.allocator;
+    var app: SyncSelApp = .{
+        .alloc = base,
+        .provider_selection = .init(base),
+    };
+    defer app.provider_selection.deinit();
+    var child: agents.Agent = .{};
+    var fake_app = try FakeApp.init(base);
+    defer fake_app.deinit();
+
+    var lock_alloc: SelLockAllocator = .{
+        .child = base,
+        .mutex = &app.provider_selection.mutex,
+    };
+    defer app.provider_selection.alloc = base;
+    defer app.alloc = base;
+
+    child.session_persistence.session_preferences = .{
+        .provider = .gateway,
+        .model = try base.dupe(u8, "gw/child"),
+        .effort = .auto,
+        .fast_mode = false,
+    };
+    defer base.free(child.session_persistence.session_preferences.?.model);
+
+    {
+        var trace = try debug_trace.TestTraceFile.start(base, "provider.log", "provider");
+        defer trace.deinit(base);
+
+        // (a) provider_runtime snapshots and locked/unlocked replacements.
+        try provider_runtime.replaceSelectionFor(&app, &app.main_agent, .gateway, "gw/init");
+        lock_alloc = .{
+            .child = base,
+            .mutex = &app.provider_selection.mutex,
+            .check_alloc_locked = true,
+        };
+        var arenas = [2]std.heap.ArenaAllocator{
+            .init(lock_alloc.allocator()),
+            .init(lock_alloc.allocator()),
+        };
+        defer for (&arenas) |*arena| arena.deinit();
+
+        const root_snap = try provider_runtime.selectionCopy(&app, &app.main_agent, arenas[0].allocator());
+        const child_snap = try provider_runtime.selectionCopy(&app, &child, arenas[1].allocator());
+        // Check non-aliasing before mutating so a borrowed slice fails without reading freed memory.
+        try std.testing.expect(root_snap.model.ptr != app.provider_selection.model.items.ptr);
+        try std.testing.expect(child_snap.model.ptr != child.session_persistence.session_preferences.?.model.ptr);
+        try std.testing.expect(lock_alloc.allocs >= 2);
+        try std.testing.expectEqual(@as(usize, 0), lock_alloc.alloc_while_unlocked);
+
+        lock_alloc = .{
+            .child = base,
+            .mutex = &app.provider_selection.mutex,
+            .live_ptr = &app.provider_selection.model.items.ptr,
+            .check_free_unlocked = true,
+        };
+        app.provider_selection.alloc = lock_alloc.allocator();
+        try provider_runtime.replaceModelFor(&app, &app.main_agent, "gw/root-replacement-longer");
+        try provider_runtime.replaceSelectionFor(&app, &app.main_agent, .codex, "cx/root-final-longer");
+        app.provider_selection.alloc = base;
+
+        lock_alloc.live_ptr = &child.session_persistence.session_preferences.?.model.ptr;
+        app.alloc = lock_alloc.allocator();
+        try provider_runtime.replaceSelectionFor(&app, &child, .grok, "gk/child-replacement-longer");
+        app.alloc = base;
+        lock_alloc.check_free_unlocked = false;
+
+        try std.testing.expectEqual(@as(usize, 3), lock_alloc.frees);
+        try std.testing.expectEqual(@as(usize, 0), lock_alloc.freed_while_live);
+        try std.testing.expectEqual(@as(usize, 0), lock_alloc.freed_while_locked);
+        try std.testing.expectEqualStrings("gw/init", root_snap.model);
+        try std.testing.expectEqualStrings("gw/child", child_snap.model);
+        try std.testing.expect(provider_runtime.providerCopy(&app, &app.main_agent).eql(.codex));
+        try std.testing.expect(provider_runtime.providerCopy(&app, &child).eql(.grok));
+
+        // (b) commitRuntimePreferences on a subagent (skips filesystem settings and workspace_preferences).
+        child.role = .subagent;
+        try std.testing.expect(child.session_persistence.v2 == null);
+        const before_patch = try provider_runtime.selectionCopy(&app, &child, arenas[1].allocator());
+        try std.testing.expect(before_patch.model.ptr != child.session_persistence.session_preferences.?.model.ptr);
+
+        lock_alloc = .{
+            .child = base,
+            .mutex = &app.provider_selection.mutex,
+            .live_ptr = &child.session_persistence.session_preferences.?.model.ptr,
+            .check_free_unlocked = true,
+        };
+        app.alloc = lock_alloc.allocator();
+        // commitRuntimePreferences dupes given.model into a local model_copy and frees it on return.
+        var patch_res = app_session_runtime.Runtime(SyncSelApp).commitRuntimePreferences(&app, &child, .{
+            .provider = .codex,
+            .model = "child/new-longer-model",
+            .fast_mode = true,
+        });
+        defer patch_res.deinit(base);
+        try std.testing.expect(patch_res.session_error == null);
+        try std.testing.expect(patch_res.settings_error == null);
+        try std.testing.expectEqual(@as(usize, 2), lock_alloc.frees);
+
+        var effort_res = app_session_runtime.Runtime(SyncSelApp).commitRuntimePreferences(&app, &child, .{
+            .effort = .literal("low"),
+            .fast_mode = false,
+        });
+        defer effort_res.deinit(base);
+        app.alloc = base;
+        lock_alloc.check_free_unlocked = false;
+
+        try std.testing.expect(effort_res.session_error == null);
+        try std.testing.expect(effort_res.settings_error == null);
+        try std.testing.expectEqual(@as(usize, 2), lock_alloc.frees);
+        try std.testing.expectEqual(@as(usize, 0), lock_alloc.freed_while_live);
+        try std.testing.expectEqual(@as(usize, 0), lock_alloc.freed_while_locked);
+        const prefs = child.session_persistence.session_preferences.?;
+        try std.testing.expect(!prefs.fast_mode);
+        try std.testing.expect(prefs.effort.eql(.literal("low")));
+        try std.testing.expectEqualStrings("gk/child-replacement-longer", before_patch.model);
+        try std.testing.expectEqualStrings("child/new-longer-model", prefs.model);
+        try std.testing.expect(provider_runtime.providerCopy(&app, &child).eql(.codex));
+        try std.testing.expectEqualStrings("cx/root-final-longer", provider_runtime.modelOf(&app, &app.main_agent));
+
+        // (c) Runtime(FakeApp).toolContext copies the model into the caller arena.
+        const live_ptr = fake_app.provider_selection.model.items.ptr;
+        const tool_ctx = try testToolContext(&fake_app);
+        try std.testing.expect(tool_ctx.model.ptr != live_ptr);
+        try provider_runtime.replaceModelFor(
+            &fake_app,
+            fake_app.agent(),
+            "replacement/much-longer-model-name-0123456789",
+        );
+        try std.testing.expectEqualStrings("test-model", tool_ctx.model);
+
+        const log = try trace.finish(base, 64 * 1024);
+        defer base.free(log);
+        try expectSelTrace(base, log, 6, 5, 7, &.{
+            "gw/",
+            "cx/",
+            "gk/",
+            "child/",
+            "test-model",
+            "replacement/",
+        });
+        try std.testing.expect(std.mem.find(u8, log, " target=app ") != null);
+        try std.testing.expect(std.mem.find(u8, log, " target=preferences ") != null);
+    }
+
+    // (d) applyCredentialLease clears child web search and uses the snapshot model for root.
+    fake_app.web_search_runtime.configure(.{
+        .api_key = "root-key",
+        .credential_source = .ai_gateway_api_key,
+        .worker_model = "root/model",
+        .gateway_retry_count = 1,
+        .gateway_chat_url = test_gateway_chat_url,
+    });
+    var lease_ctx = try testToolContext(&fake_app);
+    {
+        var lease_trace = try debug_trace.TestTraceFile.start(base, "provider-lease.log", "provider");
+        defer lease_trace.deinit(base);
+        defer if (fake_app.main_agent.child_run) |*run| run.deinit(base);
+
+        fake_app.main_agent.child_run = blk: {
+            const cid = try base.dupe(u8, "child");
+            errdefer base.free(cid);
+            break :blk .{
+                .child_id = cid,
+                .admission = try subagent_domain.captureAdmission(base, .{
+                    .parent_id = "parent",
+                    .source_id = "parent",
+                    .model = "sub/model",
+                    .effort = .auto,
+                }),
+                .authority_resolver = undefined,
+            };
+        };
+
+        for ([_]bool{ true, false }) |has_run| {
+            fake_app.main_agent.role = if (has_run) .instance else .subagent;
+            const cctx = try testToolContext(&fake_app);
+            try std.testing.expect(cctx.web_search_backend == null);
+            if (has_run) try std.testing.expectEqualStrings("sub/model", cctx.model);
+
+            lease_ctx.web_search_backend = fake_app.web_search_runtime.dispatchBackend();
+            Runtime(FakeApp).applyCredentialLease(
+                &fake_app,
+                fake_app.agent(),
+                &lease_ctx,
+                .{ .direct = .{ .secret_bytes = "child-key", .source = .ai_gateway_api_key } },
+                2,
+                test_gateway_chat_url,
+            );
+            var snap = try fake_app.web_search_runtime.inputsSnapshot(base);
+            defer snap.deinit(base);
+            try std.testing.expect(lease_ctx.web_search_backend == null);
+            try std.testing.expectEqualStrings("child-key", lease_ctx.api_key);
+            try std.testing.expectEqualStrings("root-key", snap.api_key);
+            try std.testing.expectEqualStrings("root/model", snap.worker_model);
+
+            if (fake_app.main_agent.child_run) |*run| run.deinit(base);
+            fake_app.main_agent.child_run = null;
+        }
+
+        fake_app.main_agent.role = .instance;
+        try provider_runtime.replaceModelFor(&fake_app, fake_app.agent(), "live/model");
+        lease_ctx.model = "ctx-snapshot/model";
+        Runtime(FakeApp).applyCredentialLease(
+            &fake_app,
+            fake_app.agent(),
+            &lease_ctx,
+            .{ .direct = .{ .secret_bytes = "next-key", .source = .ai_gateway_api_key } },
+            2,
+            test_gateway_chat_url,
+        );
+        var snap = try fake_app.web_search_runtime.inputsSnapshot(base);
+        defer snap.deinit(base);
+        try std.testing.expectEqualStrings("next-key", snap.api_key);
+        try std.testing.expectEqualStrings("ctx-snapshot/model", snap.worker_model);
+        try std.testing.expect(lease_ctx.web_search_backend != null);
+
+        const log = try lease_trace.finish(base, 16 * 1024);
+        defer base.free(log);
+        const admission_line = "[provider] event=selection.snapshot v=1 source=admission locked=false owned=false reads=0\n";
+        const child_lease = "[provider] event=selection.lease_apply v=1 child=true web_search=false source=none\n";
+        const root_lease = "[provider] event=selection.lease_apply v=1 child=false web_search=true source=snapshot\n";
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, log, admission_line));
+        try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, log, "[provider] event=selection.lease_apply "));
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, log, child_lease));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, log, root_lease));
+        for ([_][]const u8{
+            "web_search=true source=live",
+            "root-key",
+            "child-key",
+            "next-key",
+            "root/model",
+            "sub/model",
+            "ctx-snapshot/model",
+            "live/model",
+        }) |needle| {
+            try std.testing.expect(std.mem.find(u8, log, needle) == null);
+        }
+    }
+
+    // (e) Held-mutex probes across all synchronized selection operations.
+    try expectCoreSelProbes(&app, &child);
+    try expectSelMutexBlocks(
+        &app.provider_selection.mutex,
+        app_session_runtime.Runtime(SyncSelApp).commitRuntimePreferences,
+        .{ &app, &child, app_session_runtime.SessionPreferencePatch{ .model = "probe/commit" } },
+    );
+    try expectSelMutexBlocks(&fake_app.provider_selection.mutex, testToolContext, .{&fake_app});
+}
+
+test "provider selection sync: seeded concurrent updates stay valid and leak-free" {
+    const base = std.testing.allocator;
+    var app: SyncSelApp = .{
+        .alloc = base,
+        .provider_selection = .init(base),
+    };
+    defer app.provider_selection.deinit();
+    var child: agents.Agent = .{};
+
+    var cfg_b: model_provider.ProviderId = .{ .configured = .{
+        .bytes = @splat(0),
+        .len = 37,
+        .binding = @as([32]u8, @splat(0x22)),
+    } };
+    @memset(cfg_b.configured.bytes[0..37], 'b');
+    const cfg_a: model_provider.ProviderId = .{ .configured = .{
+        .bytes = @splat('a'),
+        .len = 64,
+        .binding = @as([32]u8, @splat(0x11)),
+    } };
+    const pairs = [_]model_provider.ProviderSelection{
+        .{ .provider = .gateway, .model = "gw/a" },
+        .{ .provider = .gateway, .model = "gw/long-0123456789" },
+        .{ .provider = .codex, .model = "cx/a" },
+        .{ .provider = .codex, .model = "cx/long-0123456789" },
+        .{ .provider = cfg_a, .model = "ca/alpha-0123456789" },
+        .{ .provider = cfg_b, .model = "cb/beta" },
+    };
+
+    child.session_persistence.session_preferences = .{
+        .provider = .gateway,
+        .model = try base.dupe(u8, pairs[0].model),
+        .effort = .auto,
+        .fast_mode = false,
+    };
+    defer base.free(child.session_persistence.session_preferences.?.model);
+
+    // Gate behind mutex probes so an unsynchronized build fails cleanly instead of racing.
+    try expectCoreSelProbes(&app, &child);
+    try provider_runtime.replaceSelectionFor(&app, &app.main_agent, pairs[0].provider, pairs[0].model);
+    try provider_runtime.replaceSelectionFor(&app, &child, pairs[0].provider, pairs[0].model);
+
+    const Reader = struct {
+        fn run(
+            target_app: *SyncSelApp,
+            target_child: *agents.Agent,
+            table: []const model_provider.ProviderSelection,
+            done: *std.atomic.Value(bool),
+            bad: *std.atomic.Value(bool),
+            cap: usize,
+        ) void {
+            var arena = std.heap.ArenaAllocator.init(target_app.alloc);
+            defer arena.deinit();
+            var step: usize = 0;
+            while (true) : (step += 1) {
+                const agent = if (step & 1 == 0) &target_app.main_agent else target_child;
+                const snap = provider_runtime.selectionCopy(target_app, agent, arena.allocator()) catch {
+                    bad.store(true, .release);
+                    return;
+                };
+                const prov = provider_runtime.providerCopy(target_app, agent);
+                var snap_ok = false;
+                var prov_ok = false;
+                for (table) |pair| {
+                    if (snap.provider.same_authority(pair.provider) and std.mem.eql(u8, snap.model, pair.model)) {
+                        snap_ok = true;
+                    }
+                    if (prov.same_authority(pair.provider)) {
+                        prov_ok = true;
+                    }
+                }
+                if (!snap_ok or !prov_ok) {
+                    bad.store(true, .release);
+                    return;
+                }
+                _ = arena.reset(.retain_capacity);
+                if (done.load(.acquire) or (cap > 0 and step + 1 >= cap)) return;
+            }
+        }
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x4b1d8f23);
+    var current = [2]usize{ 0, 0 };
+    const phases = .{
+        .{ .ops = @as(usize, 64), .traced = true },
+        .{ .ops = @as(usize, 2000), .traced = false },
+    };
+    inline for (phases) |phase| {
+        var trace: ?debug_trace.TestTraceFile = if (phase.traced)
+            try debug_trace.TestTraceFile.start(base, "provider.log", "provider")
+        else
+            null;
+        defer if (trace) |*t| t.deinit(base);
+
+        var done: std.atomic.Value(bool) = .init(false);
+        var bad: std.atomic.Value(bool) = .init(false);
+        {
+            var ts: [2]?std.Thread = .{ null, null };
+            // LIFO defer order sets `done` before joining each reader thread.
+            defer for (ts) |maybe_thread| {
+                if (maybe_thread) |thread| thread.join();
+            };
+            defer done.store(true, .release);
+
+            const reader_cap: usize = if (phase.traced) 64 else 0;
+            for (&ts) |*slot| {
+                slot.* = try std.Thread.spawn(.{}, Reader.run, .{
+                    &app,
+                    &child,
+                    &pairs,
+                    &done,
+                    &bad,
+                    reader_cap,
+                });
+            }
+            for (0..phase.ops) |_| {
+                const slot_idx: usize = @intFromBool(prng.random().boolean());
+                const target = if (slot_idx == 0) &app.main_agent else &child;
+                const next_idx = if (current[slot_idx] < 4 and prng.random().boolean())
+                    current[slot_idx] ^ 1
+                else
+                    prng.random().uintLessThan(usize, pairs.len);
+                const next = pairs[next_idx];
+                if (current[slot_idx] < 4 and next_idx == current[slot_idx] ^ 1) {
+                    try provider_runtime.replaceModelFor(&app, target, next.model);
+                } else if (slot_idx == 0 and next_idx >= 4) {
+                    var owned = try base.dupe(u8, next.model);
+                    app.provider_selection.adoptOwned(next.provider, &owned);
+                } else {
+                    try provider_runtime.replaceSelectionFor(&app, target, next.provider, next.model);
+                }
+                current[slot_idx] = next_idx;
+            }
+        }
+        try std.testing.expect(!bad.load(.acquire));
+        if (trace) |*t| {
+            const log = try t.finish(base, 512 * 1024);
+            defer base.free(log);
+            try expectSelTrace(base, log, phase.ops, phase.ops, 4, &.{ "gw/", "cx/", "ca/", "cb/" });
+        }
+    }
 }
