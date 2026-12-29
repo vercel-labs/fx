@@ -5163,7 +5163,7 @@ test "apply surfaces AccessDenied for read-only 0444 file and 0555 parent direct
         try std.testing.expectEqualStrings("before\n", disk);
     }
 
-    const euid = if (comptime builtin.target.os.tag == .linux) std.os.linux.geteuid() else std.c.geteuid();
+    const euid = std.c.geteuid();
     if (euid != 0) {
         var tmp = std.testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();

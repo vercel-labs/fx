@@ -1295,7 +1295,7 @@ test "execute surfaces AccessDenied and plain words for read-only 0444 file and 
     }};
 
     const TargetKind = enum { readonly_file, readonly_dir };
-    const euid = if (comptime builtin.target.os.tag == .linux) std.os.linux.geteuid() else std.c.geteuid();
+    const euid = std.c.geteuid();
     inline for (.{ TargetKind.readonly_file, TargetKind.readonly_dir }) |target_kind| {
         if (target_kind != .readonly_dir or euid != 0) {
             inline for (.{ "edit_file", "write_file" }) |tool_name| {
