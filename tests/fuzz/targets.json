@@ -1951,6 +1951,12 @@
       "iterations": 200000
     },
     {
+      "name": "deferred_wait_pending",
+      "module": "fx",
+      "test": "deferred_wait_pending preserves active_waiter and ceiling invariants on fuzzed sequences",
+      "iterations": 200000
+    },
+    {
       "name": "read_file_streaming_bounded",
       "module": "fx",
       "test": "read_file_streaming_bounded matches exact prefix and covers_full flag on fuzzed bytes",

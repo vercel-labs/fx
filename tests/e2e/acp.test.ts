@@ -20733,18 +20733,24 @@ describe("acp: model-independent", () => {
     );
   }
 
-  test(
-    "content filter that blocks every resend ends the prompt as refused and leaves the server usable",
-    async () => {
+  test.each([
+    ["no explanation", undefined, false],
+    ["provider explanation", "The provider declined this example request.", false],
+    ["earlier error only", undefined, true],
+  ] as const)(
+    "content filter that blocks every resend ends the prompt as refused and leaves the server usable (%s)",
+    async (_name, explanation, earlierError) => {
       const root = createIsolatedRoot("fx-acp-content-filter-refused-");
       // fx resends a blocked reply three times; the fourth block ends the
       // prompt as refused and asks the user to change the request.
       const gateway = startFakeGateway(
         Array.from({ length: 4 }, () =>
           fakeGatewaySse([
+            ...(earlierError ? [{ type: "error", error: "Earlier fixture error." }] : []),
             {
               type: "finish",
-              finishReason: { unified: "content-filter", raw: "content_filter" },
+              finishReason: { unified: "content-filter", raw: explanation ? "refusal" : "content_filter" },
+              ...(explanation && { providerMetadata: { anthropic: { stopDetails: { type: "refusal", explanation } } } }),
             },
           ])
         ),
@@ -20776,7 +20782,8 @@ describe("acp: model-independent", () => {
             message.params?.update?.sessionUpdate === "agent_message_chunk"
           )
           .map((message) => message.params.update.content.text);
-        expect(texts).toContain("Blocked by the content filter. Change your request and send it again.");
+        if (explanation) expect(texts.join("\n")).toContain(explanation);
+        else expect(texts).toContain("Blocked by the content filter. Change your request and send it again.");
         expect(gateway.requests).toHaveLength(4);
 
         client.send({ jsonrpc: "2.0", id: 98, method: "session/list", params: {} });
@@ -20786,6 +20793,74 @@ describe("acp: model-independent", () => {
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.each([true, false] as const)(
+    "Opus refusal cascade ends on Opus 4.8 or refuses cleanly (succeeds=%s)",
+    async (succeeds) => {
+      const root = createIsolatedRoot("fx-acp-opus-cascade-");
+      const tracePath = join(root.root, "trace.log");
+      const chain = [
+        "anthropic/claude-opus-5.6",
+        "anthropic/claude-opus-5.5",
+        "anthropic/claude-opus-5",
+        "anthropic/claude-opus-4.8",
+      ];
+      const ref = (explanation?: string) => () =>
+        fakeGatewaySse([{
+          type: "finish",
+          finishReason: { unified: "content-filter", raw: "refusal" },
+          providerMetadata: { anthropic: { stopDetails: { type: "refusal", category: "cyber", ...(explanation ? { explanation } : {}) } } },
+        }]);
+      const gateway = startFakeGateway(
+        [ref(), ref(), ref(), ref(), succeeds ? finalText("ACP_48_OK") : ref("All Opus models declined.")],
+        { models: chain.map((id) => ({ id, type: "language", tags: ["tool-use"] })) },
+      );
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: {
+            ...fakeGatewayEnv(root, gateway),
+            FX_MODEL: chain[0],
+            FX_SOUND: "0",
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "agent,recovery,gateway,stream",
+          },
+        });
+        await startAutoSession(client);
+        const { promptResult, messages } = await runPrompt(client, "Trigger Opus cascade.", TIMEOUT);
+        expect(promptResult.error).toBeUndefined();
+        expect(gateway.requests.map((r) => r.headers.get("ai-language-model-id"))).toEqual([chain[0], chain[0], chain[1], chain[2], chain[3]]);
+        const text = messages
+          .filter((m) => m.method === "session/update" && (m.params?.update?.sessionUpdate === "agent_message_chunk" || m.params?.update?.sessionUpdate === "notice"))
+          .map((m) => m.params.update.content?.text ?? m.params.update.title ?? "")
+          .join("\n");
+        const notice = "Opus 5.6 refused this. fx uses Opus 4.8 for this turn.";
+        if (succeeds) {
+          expect(promptResult.result.stopReason).toBe("end_turn");
+          expect(text).toContain("ACP_48_OK");
+          expect(text).toContain(notice);
+        } else {
+          expect(promptResult.result.stopReason).toBe("refusal");
+          expect(text).toContain("All Opus models declined.");
+          expect(text).not.toContain("refused this. fx uses Opus");
+          client.send({ jsonrpc: "2.0", id: 99, method: "session/list", params: {} });
+          const listed = await readResponse(client, 99);
+          expect(listed.error).toBeUndefined();
+        }
+        const trace = readFileSync(tracePath, "utf8");
+        expect(trace.split("event=refusal_fallback ").length - 1).toBe(3);
+        expect(trace.split("event=content_filter_resend ").length - 1).toBe(1);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        client = undefined;
         gateway.stop();
         rmSync(root.root, { recursive: true, force: true });
       }
@@ -32268,19 +32343,19 @@ test(
       // Tokens in the fragment.
       { id: "call_f1", url: "https://example.com/p#access_token=tok_test_F1", shown: "https://example.com/p#access_token=[redacted]" },
       { id: "call_f2", url: "https://example.com/p?a=1#token=tok_test_F2", shown: "https://example.com/p?a=1#token=[redacted]" },
-      { id: "call_f3", url: "https://example.com/p#/cb?sig=tok_test_F3&state=x", shown: "https://example.com/p#/cb?sig=[redacted]&state=x" },
+      { id: "call_f3", url: "https://example.com/p#/cb?sig=tok_test_F3&state=x", shown: "https://example.com/p#[redacted]" },
       // A path segment of a known token shape, such as a webhook's key.
-      { id: "call_path_token", url: `https://example.com/v1/ghp_tok_test_${"A".repeat(27)}/x`, shown: "https://example.com/v1/[redacted]/x" },
-      { id: "call_path_key", url: `https://example.com/hooks/sk-tok_test_${"b".repeat(24)}?q=zig`, shown: "https://example.com/hooks/[redacted]?q=zig" },
-      // The whole tail after a credential value still shows.
-      { id: "call_tail", url: "https://example.com/p?a&token=tok_test_U5&b=1#x&y", shown: "https://example.com/p?a&token=[redacted]&b=1#x&y" },
-      // A URL inside a query or fragment value shows by the same rule.
-      { id: "call_nest_https", url: "https://example.com/p?next=https://user:tok_test_N1@other.com/x", shown: "https://example.com/p?next=https://[redacted]@other.com/x" },
-      { id: "call_nest_frag", url: "https://example.com/p#https://user:tok_test_N2@other.com/x", shown: "https://example.com/p#https://[redacted]@other.com/x" },
-      { id: "call_nest_http", url: "https://example.com/p?cb=http://user:tok_test_N3@other.com/x", shown: "https://example.com/p?cb=http://[redacted]@other.com/x" },
-      { id: "call_nest_upper", url: "https://example.com/p?next=HTTPS://user:tok_test_N4@other.com/x&q=zig", shown: "https://example.com/p?next=HTTPS://[redacted]@other.com/x&q=zig" },
+      { id: "call_path_token", url: `https://example.com/v1/ghp_tok_test_${"A".repeat(27)}/x`, shown: "https://example.com/v1/[redacted]" },
+      { id: "call_path_key", url: `https://example.com/hooks/sk-tok_test_${"b".repeat(24)}?q=zig`, shown: "https://example.com/hooks/[redacted]" },
+      // The rest of the URL after a credential value is cut.
+      { id: "call_tail", url: "https://example.com/p?a&token=tok_test_U5&b=1#x&y", shown: "https://example.com/p?a&token=[redacted]" },
+      // A URL inside a query or fragment value is cut at the authority or parameter.
+      { id: "call_nest_https", url: "https://example.com/p?next=https://user:tok_test_N1@other.com/x", shown: "https://example.com/[redacted]" },
+      { id: "call_nest_frag", url: "https://example.com/p#https://user:tok_test_N2@other.com/x", shown: "https://example.com/[redacted]" },
+      { id: "call_nest_http", url: "https://example.com/p?cb=http://user:tok_test_N3@other.com/x", shown: "https://example.com/[redacted]" },
+      { id: "call_nest_upper", url: "https://example.com/p?next=HTTPS://user:tok_test_N4@other.com/x&q=zig", shown: "https://example.com/[redacted]" },
       { id: "call_nest_token", url: "https://example.com/p?next=https://other.com/cb?token=tok_test_N5", shown: "https://example.com/p?next=https://other.com/cb?token=[redacted]" },
-      { id: "call_nest_db", url: "https://example.com/p?a=1;DATABASE_URL=postgres://user:tok_test_N6@db/prod", shown: "https://example.com/p?a=1;DATABASE_URL=[redacted]" },
+      { id: "call_nest_db", url: "https://example.com/p?a=1;DATABASE_URL=postgres://user:tok_test_N6@db/prod", shown: "https://example.com/[redacted]" },
       { id: "call_nest_plain", url: "https://example.com/p?next=https://other.com/docs?q=zig", shown: "https://example.com/p?next=https://other.com/docs?q=zig" },
       // A url that is not a string shows none of it.
       { id: "call_nonstr_array", url: ["https://user:pw@host:tok_test_NONSTR1/x"], shown: unreadable },
@@ -32288,19 +32363,19 @@ test(
       // A host that holds a `;` or `,`, a credential `;` parameter in a nested path, and nested user info that holds
       // a `&` never show their secret.
       { id: "call_semi_token", url: "https://example.com/p?a=https://a.com;token=tok_test_REG1", shown: "https://example.com/p?a=[redacted]" },
-      { id: "call_semi_path", url: "https://example.com/p?a=https://a.com/x;token=tok_test_REG2", shown: "https://example.com/p?a=https://a.com/x;token=[redacted]" },
-      { id: "call_semi_url", url: "https://example.com/p?a=https://a.com;b=https://user:tok_test_ADV1@b.com/y", shown: "https://example.com/p?a=[redacted]" },
-      { id: "call_comma_url", url: "https://example.com/p?list=https://a.com,https://user:tok_test_ADV2@b.com/y", shown: "https://example.com/p?list=[redacted]" },
-      { id: "call_semi_db", url: "https://example.com/p?a=https://a.com;DATABASE_URL=postgres://user:tok_test_ADV3@db/prod", shown: "https://example.com/p?a=[redacted]" },
-      { id: "call_amp_query", url: "https://example.com/p?next=https://user:1234&tok_test_ADV4@other.com/x", shown: "https://example.com/p?next=https://[redacted]@other.com/x" },
-      { id: "call_amp_frag", url: "https://example.com/p#https://user:pw&tok_test_ADV5@other.com/x", shown: "https://example.com/p#https://[redacted]@other.com/x" },
-      { id: "call_path_comma", url: "https://example.com/r/https://a.com,https://user:tok_test_ADV6@b.com/x", shown: "https://example.com/r/[redacted]" },
+      { id: "call_semi_path", url: "https://example.com/p?a=https://a.com/x;token=tok_test_REG2", shown: "https://example.com/p?a=https://a.com/[redacted]" },
+      { id: "call_semi_url", url: "https://example.com/p?a=https://a.com;b=https://user:tok_test_ADV1@b.com/y", shown: "https://example.com/[redacted]" },
+      { id: "call_comma_url", url: "https://example.com/p?list=https://a.com,https://user:tok_test_ADV2@b.com/y", shown: "https://example.com/[redacted]" },
+      { id: "call_semi_db", url: "https://example.com/p?a=https://a.com;DATABASE_URL=postgres://user:tok_test_ADV3@db/prod", shown: "https://example.com/[redacted]" },
+      { id: "call_amp_query", url: "https://example.com/p?next=https://user:1234&tok_test_ADV4@other.com/x", shown: "https://example.com/[redacted]" },
+      { id: "call_amp_frag", url: "https://example.com/p#https://user:pw&tok_test_ADV5@other.com/x", shown: "https://example.com/[redacted]" },
+      { id: "call_path_comma", url: "https://example.com/r/https://a.com,https://user:tok_test_ADV6@b.com/x", shown: "https://example.com/[redacted]" },
       { id: "call_top_semi", url: "https://a.com;b=https://user:tok_test_ADV7@b.com/y", shown: unreadable },
       // A host that holds a byte no host name holds, and a path that starts with `//` after an empty port, never show
       // their secret.
       { id: "call_byp_brace", url: "https://a.com}https://user:tok_test_ACP1@b.com/y", shown: unreadable },
-      { id: "call_byp_scheme", url: "http://https://user:tok_test_ACP2@b.com/y", shown: "http://https:/[redacted]" },
-      { id: "call_byp_dash", url: "https://example.com/p?a=https://a.com-https://user:tok_test_ACP3@b.com/y", shown: "https://example.com/p?a=https://a.com-https:/[redacted]" },
+      { id: "call_byp_scheme", url: "http://https://user:tok_test_ACP2@b.com/y", shown: unreadable },
+      { id: "call_byp_dash", url: "https://example.com/p?a=https://a.com-https://user:tok_test_ACP3@b.com/y", shown: "https://example.com/[redacted]" },
       // Normal URLs show as written.
       { id: "call_g1", url: "https://example.com/docs", shown: "https://example.com/docs" },
       { id: "call_g2", url: "https://example.com:8443/p", shown: "https://example.com:8443/p" },

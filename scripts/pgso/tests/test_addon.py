@@ -345,7 +345,7 @@ class TrainingTests(unittest.TestCase):
         self.assertFalse([flag for flag in addon.USE_FLAGS if "outliner" in flag])
 
     def test_the_size_passes_are_ones_ir_size_has(self) -> None:
-        source = (addon.REPO_ROOT / "scripts" / "pgso" / "ir_size.py").read_text(encoding="utf-8")
+        source = (addon.REPO_ROOT / "scripts" / "split_opt" / "ir_size.py").read_text(encoding="utf-8")
         for step in addon.SIZE_PASSES:
             self.assertIn(f'"{step}"', source)
 
