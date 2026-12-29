@@ -463,7 +463,7 @@ fn resumeFrom(state: *State, saved: State, start: Start, now_ms: u64) Plan {
     }
     if (saved.phase == .need_user) {
         // decode guarantees a need for need_user; resending is the safe fallback.
-        if (saved.need) |need| return askUser(state, need, null, now_ms);
+        if (saved.need) |need| return askUser(state, need, now_ms);
     }
     if (start.continues) return sendPlanned(state, now_ms);
     state.retry_label = .resuming;
@@ -517,11 +517,11 @@ fn onFailed(state: *State, failure: Failure, now_ms: u64) Plan {
             waitForSignInAgain(state, now_ms)
         else
             waitAfter(state, failure, now_ms),
-        .too_long => if (state.flags.compacted) askUser(state, .too_long, null, now_ms) else compactAndSend(state, now_ms),
+        .too_long => if (state.flags.compacted) askUser(state, .too_long, now_ms) else compactAndSend(state, now_ms),
         .rejected => if (failure.updates_refused and !state.no_effort_updates)
             resendWithoutEffortUpdates(state, now_ms)
         else
-            askUser(state, .rejected, failure.model_missing, now_ms),
+            askUserNaming(state, .rejected, failure.model_missing, now_ms),
         // The user signed in while a resend with the old login was on the
         // wire: resend at once with theirs.
         .sign_in => if (signed_in)
@@ -530,7 +530,7 @@ fn onFailed(state: *State, failure: Failure, now_ms: u64) Plan {
             waitForSignInAgain(state, now_ms)
         else
             askSignIn(state, failure.cause_text, now_ms),
-        .quota => askUser(state, .quota, null, now_ms),
+        .quota => askUser(state, .quota, now_ms),
         .daily_limit => askDailyLimit(state, failure.retry_after_ms, now_ms),
         .content_filter => resendAfterContentFilter(state, now_ms),
         .not_sent => if (polled and !signed_in)
@@ -894,7 +894,13 @@ fn askDailyLimit(state: *State, reset_after_ms: ?u32, now_ms: u64) Plan {
     };
 }
 
-fn askUser(state: *State, need: Status.Need, model_missing: ?[]const u8, now_ms: u64) Plan {
+fn askUser(state: *State, need: Status.Need, now_ms: u64) Plan {
+    return askUserNaming(state, need, null, now_ms);
+}
+
+/// `askUser`, with the ID of the model the provider says is missing, so the
+/// status can name it.
+fn askUserNaming(state: *State, need: Status.Need, model_missing: ?[]const u8, now_ms: u64) Plan {
     if (need == .sign_in) return askSignIn(state, null, now_ms);
     noteCause(state, needCause(need), null);
     state.phase = .need_user;
@@ -997,7 +1003,7 @@ fn poll(state: *State, now_ms: u64) Plan {
 /// again (`tests/tla/recovery/Recovery.tla` FilterBounded).
 fn resendAfterContentFilter(state: *State, now_ms: u64) Plan {
     noteStreak(state, .content_filter);
-    if (state.streak > content_filter_resends) return askUser(state, .content_filter, null, now_ms);
+    if (state.streak > content_filter_resends) return askUser(state, .content_filter, now_ms);
     noteCause(state, .content_filter, null);
     state.retry_label = .after_content_filter;
     return sendNow(state, now_ms, .{});
@@ -1535,7 +1541,7 @@ test "recovery: a rejected wait with a missing model uses the one askUser transi
     var state: State = .{};
     _ = startNew(&state, 0, false);
     const model = "google/gemini-4-neon-unknown";
-    const asked = askUser(&state, .rejected, model, 1_000);
+    const asked = askUserNaming(&state, .rejected, model, 1_000);
     try testing.expect(asked.send == null);
     try testing.expect(asked.save != null);
     try testing.expectEqual(Status.Kind.need_user, asked.status.?.kind);

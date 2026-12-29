@@ -297,7 +297,6 @@ fn checkPanelLaws(
     while (lines.next()) |line| {
         if (count > 0 and count == rows) break;
         count += 1;
-        errdefer std.debug.print("cols={d} rows={d} line {d}: {f}\n", .{ cols, rows, count, std.zig.fmtString(line) });
         try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= cols);
         try std.testing.expect(std.unicode.utf8ValidateSlice(line));
         var grid = try vt_emulator.Grid.init(alloc, cols, 1);
