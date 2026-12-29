@@ -59,6 +59,14 @@ pub const Pattern = struct {
             return matchSegmented(self.segments, candidate_path);
         }
 
+        /// Whether some path inside a root-level folder `dir_name` can match
+        /// this alternative. False means the walker can skip that folder.
+        fn canMatchBelowDir(self: Alternative, dir_name: []const u8) bool {
+            if (!self.has_path_separator or self.segments.len == 0) return true;
+            if (isDoubleStar(self.segments[0])) return true;
+            return matchSegment(self.segments[0], dir_name);
+        }
+
         fn maxDepth(self: Alternative) ?usize {
             return segmentedMaxDepth(self.has_path_separator, self.segments);
         }
@@ -159,6 +167,21 @@ pub const Pattern = struct {
             return matchSegment(self.raw, std.Io.Dir.path.basename(candidate_path));
         }
         return matchSegmented(self.segments, candidate_path);
+    }
+
+    /// Whether a path inside a root-level folder `dir_name` can match. False
+    /// means no candidate at or below `dir_name/` can match, so a walker need
+    /// not enter that folder.
+    pub fn canMatchBelowDir(self: Pattern, dir_name: []const u8) bool {
+        if (self.alternatives.len > 0) {
+            for (self.alternatives) |alt| {
+                if (alt.canMatchBelowDir(dir_name)) return true;
+            }
+            return false;
+        }
+        if (!self.has_path_separator or self.segments.len == 0) return true;
+        if (isDoubleStar(self.segments[0])) return true;
+        return matchSegment(self.segments[0], dir_name);
     }
 
     /// Returns true when a slash-free pattern matches a single basename.
@@ -661,6 +684,46 @@ test "glob pattern expands bounded brace alternatives" {
     try expectMaxDepth("{src,tests}/**/*.zig", null);
     try expectMaxDepth("src/{*,**}/main.zig", null);
     try expectMaxDepth("{/,/}", 1);
+}
+
+test "glob pattern prunes root folders whose first segment cannot match" {
+    const alloc = std.testing.allocator;
+    var circuits = try Pattern.compile(alloc, "*circuits*/**/vercel.json");
+    defer circuits.deinit(alloc);
+    try std.testing.expect(circuits.canMatchBelowDir("circuits-site"));
+    try std.testing.expect(circuits.canMatchBelowDir("my-circuits"));
+    try std.testing.expect(!circuits.canMatchBelowDir("Documents"));
+    try std.testing.expect(!circuits.canMatchBelowDir("Library"));
+    try std.testing.expect(circuits.matchesPath("circuits-site/a/b/vercel.json"));
+    try std.testing.expect(!circuits.matchesPath("Documents/a/b/vercel.json"));
+
+    var delorean = try Pattern.compile(alloc, "*delorean*/**/.vercel/project.json");
+    defer delorean.deinit(alloc);
+    try std.testing.expect(delorean.canMatchBelowDir("delorean-app"));
+    try std.testing.expect(!delorean.canMatchBelowDir("circuits-site"));
+
+    var braces = try Pattern.compile(alloc, "{src,tests}/**/*.zig");
+    defer braces.deinit(alloc);
+    try std.testing.expect(braces.canMatchBelowDir("src"));
+    try std.testing.expect(braces.canMatchBelowDir("tests"));
+    try std.testing.expect(!braces.canMatchBelowDir("lib"));
+
+    var unanchored = try Pattern.compile(alloc, "*.zig");
+    defer unanchored.deinit(alloc);
+    try std.testing.expect(unanchored.canMatchBelowDir("anything"));
+
+    var starstar = try Pattern.compile(alloc, "**/*.zig");
+    defer starstar.deinit(alloc);
+    try std.testing.expect(starstar.canMatchBelowDir("anything"));
+
+    var mixed_braces = try Pattern.compile(alloc, "{src/**,*.md}");
+    defer mixed_braces.deinit(alloc);
+    try std.testing.expect(mixed_braces.canMatchBelowDir("anything"));
+
+    var one_segment = try Pattern.compileAnchored(alloc, "*.zig");
+    defer one_segment.deinit(alloc);
+    try std.testing.expect(one_segment.canMatchBelowDir("foo.zig"));
+    try std.testing.expect(!one_segment.canMatchBelowDir("src"));
 }
 
 test "glob pattern deduplicates identical brace expansions" {

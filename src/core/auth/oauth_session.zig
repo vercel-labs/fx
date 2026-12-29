@@ -993,7 +993,7 @@ fn oldRecordMayServeProcess(session: Session) bool {
     if (!boundKey(&bound)) {
         const key = sessionKey(session) catch return true;
         bindKey(key.slice()) catch |err| {
-            debug_trace.logf("auth", "old login served unbound err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "old login served unbound err={t}", .{err});
         };
         return true;
     }
@@ -1016,7 +1016,7 @@ fn checkOldRecordForProcess(alloc: Allocator, session: Session) CheckedLogin {
             return .none;
         };
         bindKey(key.slice()) catch |err| {
-            debug_trace.logf("auth", "old login served unbound err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "old login served unbound err={t}", .{err});
         };
         bound = key;
     }
@@ -1570,14 +1570,14 @@ const LoginStore = struct {
         // The old record stays old fx's, named by an entry or not.
         if (login_store.namesOldRecord(id)) return;
         var taken = self.lockCredential(id) catch |err| {
-            debug_trace.logf("auth", "unused login credential kept reason=lock err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "unused login credential kept reason=lock err={t}", .{err});
             return;
         };
         defer taken.lock.release();
         const named = self.credentialNamed(alloc, id) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                debug_trace.logf("auth", "unused login credential kept reason=index err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "unused login credential kept reason=index err={t}", .{err});
                 return;
             },
         };
@@ -1585,7 +1585,7 @@ const LoginStore = struct {
         _ = self.deleteCredential(alloc, id) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                debug_trace.logf("auth", "unused login credential kept reason=delete err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "unused login credential kept reason=delete err={t}", .{err});
                 return;
             },
         };
@@ -1778,7 +1778,7 @@ fn dropEmptyOldRecord(alloc: Allocator) void {
         (keychainBackend().presence() catch .unavailable) == .present;
     if (!keychain_item and !oldRecordFileEmpty()) return;
     var legacy = (beginExistingNativeMutation() catch |err| {
-        debug_trace.logf("auth", "empty old login kept step=lock err={s}", .{@errorName(err)});
+        debug_trace.logf("auth", "empty old login kept step=lock err={t}", .{err});
         return;
     }) orelse return;
     defer legacy.deinit();
@@ -1834,7 +1834,7 @@ fn fileNewLogin(alloc: Allocator, store: *LoginStore, session: Session, gate: sa
             // tokens go with the failed sign-in (RULES S3).
             const named = store.credentialNamed(alloc, credential.slice()) catch true;
             if (!named) _ = store.deleteCredential(alloc, credential.slice()) catch |delete_err| {
-                debug_trace.logf("auth", "unfiled login credential kept err={s}", .{@errorName(delete_err)});
+                debug_trace.logf("auth", "unfiled login credential kept err={t}", .{delete_err});
             };
             return err;
         };
@@ -2411,17 +2411,17 @@ const NativeMutation = struct {
         if (authFileEmptyIn(self.fx_dir.dir)) {
             if (deleteAuthFile(&self.fx_dir.dir, .{})) |outcome| {
                 debug_trace.logf("auth", "empty old login removed place=file outcome={t}", .{outcome});
-            } else |err| debug_trace.logf("auth", "empty old login kept place=file err={s}", .{@errorName(err)});
+            } else |err| debug_trace.logf("auth", "empty old login kept place=file err={t}", .{err});
         }
         if (!keychain_item) return;
         const value = (self.stamped().load(alloc) catch |err| {
-            debug_trace.logf("auth", "empty old login kept place=keychain step=load err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "empty old login kept place=keychain step=load err={t}", .{err});
             return;
         }) orelse return;
         defer secret.zeroAndFree(alloc, value);
         if (value.len != 0) return;
         _ = self.stamped().delete(alloc) catch |err| {
-            debug_trace.logf("auth", "empty old login kept place=keychain step=delete err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "empty old login kept place=keychain step=delete err={t}", .{err});
             return;
         };
         debug_trace.logf("auth", "empty old login removed place=keychain", .{});
@@ -2504,7 +2504,7 @@ const NativeMutation = struct {
 
     fn publishAndCleanup(self: *NativeMutation, alloc: Allocator, session: Session) !bool {
         publishAndVerifyKeychain(alloc, self.stamped(), session) catch |err| {
-            debug_trace.logf("auth", "session migration deferred step=publish err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "session migration deferred step=publish err={t}", .{err});
             return false;
         };
 
@@ -2514,7 +2514,7 @@ const NativeMutation = struct {
                 else => return stat_err,
             };
             if (stat.kind != .file) return error.OAuthSessionCleanupUncertain;
-            debug_trace.logf("auth", "session migration deferred step=delete err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "session migration deferred step=delete err={t}", .{err});
             return false;
         };
         return switch (outcome) {
@@ -3152,7 +3152,7 @@ const KeptTeam = struct {
 pub fn loadKeptTeam(alloc: Allocator) ?KeptTeam {
     if (comptime host_target.is_wasm or without_login_store) return null;
     return readKeptTeam(alloc) catch |err| {
-        debug_trace.logf("auth", "kept team ignored reason={s}", .{@errorName(err)});
+        debug_trace.logf("auth", "kept team ignored reason={t}", .{err});
         return null;
     };
 }

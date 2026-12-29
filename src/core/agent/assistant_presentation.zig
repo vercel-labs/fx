@@ -19,7 +19,6 @@ const block_render = @import("presentation/block_render.zig");
 /// Prevents OSC 8 hyperlinks from coalescing across wrapped terminal rows.
 var link_id_counter: u32 = 1;
 
-pub const applyTheme = ansi.applyTheme;
 pub const writeHorizontalRule = ansi.writeHorizontalRule;
 
 pub const TableColumnAlign = payload.TableColumnAlign;
@@ -2674,8 +2673,9 @@ test "inline code backticks wrap with ANSI" {
 
 test "inline code uses the selected light background" {
     const alloc = std.testing.allocator;
-    applyTheme(shared_theme.builtin(true));
-    defer applyTheme(shared_theme.builtin(false));
+    const saved = shared_theme.current();
+    defer shared_theme.activate(saved);
+    shared_theme.activate(shared_theme.builtin(true));
 
     var processor = MarkdownProcessor{};
     defer processor.deinit(alloc);
@@ -5092,12 +5092,13 @@ fn plainOf(alloc: Allocator, events: []const Event, with_code: bool) ![]u8 {
 fn withoutInlineCode(alloc: Allocator, bytes: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
+    const code = ansi.inlineCodeMark();
     var rest = bytes;
-    while (std.mem.find(u8, rest, ansi.inline_code_open)) |start| {
+    while (std.mem.find(u8, rest, code.open)) |start| {
         try out.appendSlice(alloc, rest[0..start]);
-        const after = rest[start + ansi.inline_code_open.len ..];
-        const end = std.mem.find(u8, after, ansi.inline_code_close) orelse after.len;
-        rest = after[@min(end + ansi.inline_code_close.len, after.len)..];
+        const after = rest[start + code.open.len ..];
+        const end = std.mem.find(u8, after, code.close) orelse after.len;
+        rest = after[@min(end + code.close.len, after.len)..];
     }
     try out.appendSlice(alloc, rest);
     return out.toOwnedSlice(alloc);
@@ -6241,7 +6242,7 @@ test "named open lines preview as open text" {
         try std.testing.expectEqualStrings(case.visible, plain);
         if (case.styled.len > 0) try expectPreviewHas(preview.items, case.styled);
         if (case.code.len > 0) {
-            const needle = try alloc.print("{s}{s}", .{ ansi.inline_code_open, case.code });
+            const needle = try alloc.print("{s}{s}", .{ ansi.inlineCodeMark().open, case.code });
             defer alloc.free(needle);
             try expectPreviewHas(preview.items, needle);
         }
@@ -6544,7 +6545,7 @@ test "named open lines preview as live open-end text" {
         try std.testing.expectEqualStrings(case.visible, plain);
         if (case.styled.len > 0) try expectPreviewHas(preview.items, case.styled);
         if (case.code.len > 0) {
-            const needle = try alloc.print("{s}{s}", .{ ansi.inline_code_open, case.code });
+            const needle = try alloc.print("{s}{s}", .{ ansi.inlineCodeMark().open, case.code });
             defer alloc.free(needle);
             try expectPreviewHas(preview.items, needle);
         }

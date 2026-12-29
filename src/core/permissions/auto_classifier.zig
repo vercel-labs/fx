@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const observation = @import("../agent/runtime/observation.zig");
 const auto_classifier_context = @import("auto_classifier_context.zig");
+const command_admission = @import("command_admission.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const cold_blob = @import("../shared/cold_blob.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -97,11 +98,6 @@ pub const InvalidReason = enum {
     /// The review cleared an action, but its reviewer did not read the whole
     /// of the user's stored answers to an earlier question (`StoredReads`).
     stored_answers_unread,
-    /// `provider_strict` keeps AI Gateway requests with the listed providers,
-    /// and the review's request cannot carry the list
-    /// (`GatewayRouting.restricts`), so it is not sent. Only the
-    /// `typesafeai/jev` review on AI Gateway's evaluation endpoint gives it.
-    routing_restricted,
 
     pub fn is_malformed_completion(self: InvalidReason) bool {
         return switch (self) {
@@ -2403,7 +2399,7 @@ fn serializeEvidence(
             try writeBoundedField(&out.writer, alloc, "cwd", command.resolved_cwd, max_action_field_bytes, &action_complete);
             try out.writer.print(
                 "background: {}\ntarget_os: {s}\n",
-                .{ command.background, @tagName(command.target_os) },
+                .{ command.background, command_admission.osTagName(command.target_os) },
             );
             try writeCommandEnvironment(&out.writer, alloc, command.environment, &action_complete);
             if (command.git_config_warning) |warning| {

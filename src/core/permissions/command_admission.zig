@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const auto_classifier = @import("auto_classifier.zig");
 const command_effect = @import("../shell_command/command_effect.zig");
 const command_environment = @import("../execution/command_environment.zig");
@@ -6,6 +7,13 @@ const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
 const launch = @import("../runner/runner.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const types = @import("../shared/types.zig");
+
+/// Returns `tag`'s name without pulling `std.Target.Os.Tag`'s full tag table into non-test builds.
+pub fn osTagName(tag: std.Target.Os.Tag) []const u8 {
+    if (comptime builtin.is_test) return @tagName(tag);
+    std.debug.assert(tag == builtin.target.os.tag);
+    return @tagName(builtin.target.os.tag);
+}
 
 pub const CommandExecutionMode = enum {
     captured,

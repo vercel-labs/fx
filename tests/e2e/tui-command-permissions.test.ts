@@ -2163,7 +2163,7 @@ describe("effect-aware command permissions", () => {
       // Ship's request failed while main's turn was still taking in reports,
       // so the view shows the card for it instead of the footer's note.
       const card = await activeSession.waitForText("Open ship's screen", TIMEOUT);
-      expect(card).toContain("ship: The provider rejected this request");
+      expect(card).toContain("The provider rejected this request. What should fx do?");
       expect(card).not.toContain("ship needs you");
       // The card holds the keys, so the person opens ship's screen to go on
       // from there; ship's wait and its running turn stay as they were.
@@ -5202,60 +5202,6 @@ describe("effect-aware command permissions", () => {
         expect(gateway.requests.map((request) => only(request.body))).toEqual([strict, strict]);
         expect(gateway.titleRequests.map((request) => only(request.body))).toEqual([strict]);
         expect(gateway.classifierRequests.map((request) => only(request.body))).toEqual([strict]);
-
-        await activeSession.sendText("/quit");
-        expect(await activeSession.waitForSessionEnd()).toBe(true);
-        await activeSession.kill();
-        activeSession = null;
-      } finally {
-        gateway.stop();
-      }
-    },
-    TIMEOUT,
-  );
-
-  // AI Gateway's evaluation endpoint takes no provider list, so under
-  // provider_strict the typesafeai/jev review is unavailable, and the
-  // terminal asks the person and says why.
-  test.skipIf(!tmuxAvailable())(
-    "TUI asks the person when provider_strict leaves the typesafeai/jev review unavailable on AI Gateway",
-    async () => {
-      const root = createIsolatedRoot();
-      const marker = join(root.workspace, "jev-strict.txt");
-      const gateway = startFakeGateway([
-        toolCall(`printf jev > ${JSON.stringify(marker)}`, {}, "strict_jev_1"),
-        finalText("TUI strict jev rejected."),
-      ]);
-      try {
-        activeSession = await TmuxSession.create({
-          cmd: shellQuote(FX_BIN),
-          cwd: root.workspace,
-          env: gatewayEnv(root, gateway, {
-            FX_PERMISSION_MODE: "auto",
-            FX_REVIEW_MODEL: "typesafeai/jev",
-            TYPESAFE_API_KEY: undefined,
-            TYPESAFE_BASE_URL: undefined,
-            FX_PROVIDER_ORDER: "azure",
-            FX_PROVIDER_STRICT: "true",
-          }),
-          width: 200,
-          height: 40,
-        });
-        await activeSession.waitForComposer(TIMEOUT);
-        await activeSession.sendText("Run the strict jev fixture.");
-        await activeSession.waitForText(
-          "Safety review unavailable: provider_strict keeps AI Gateway requests with the providers in provider_order",
-          TIMEOUT,
-        );
-        expect(existsSync(marker)).toBe(false);
-        // "3. No" rejects the action, and the turn goes on.
-        await activeSession.sendKeys("3");
-        await activeSession.waitForText("TUI strict jev rejected.", TIMEOUT);
-        expect(existsSync(marker)).toBe(false);
-        // No review went out: this fake takes a Jev review as one more request.
-        expect(gateway.requests).toHaveLength(2);
-        expect(gateway.requests.some((request) => request.body.includes("review_policy"))).toBe(false);
-        expect(gateway.classifierRequests).toHaveLength(0);
 
         await activeSession.sendText("/quit");
         expect(await activeSession.waitForSessionEnd()).toBe(true);

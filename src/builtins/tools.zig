@@ -107,7 +107,7 @@ const shell_properties = [_]model_tool_schema.Property{
     .{ .name = "profile", .json_type = .string, .shape = &.{ .enum_values = &.{ "clean", "user" } }, .description = "For run: clean skips the user's startup files." },
     .{ .name = "shell", .json_type = .object, .shape = &.{ .object = &shell_executable_schema }, .description = "For run with tty=true: use this shell instead of the default." },
     .{ .name = "tty", .json_type = .boolean, .description = "For run: give the command a terminal, for interactive programs." },
-    .{ .name = "yield_time_ms", .json_type = .integer, .description = "For run and interact: how long to wait for output before returning. run waits up to 300000 (default 30000), interact 30000 to 300000 (default 30000; tty default 5000). A solo non-tty run with yield_time_ms > 0 waits at least 10000 ms (use 0 to return right away). For a command you expect to run longer than 30000 ms, set yield_time_ms to a little more than its expected time." },
+    .{ .name = "yield_time_ms", .json_type = .integer, .description = "For run and interact: how long to wait for output before returning. run waits up to 120000 (default 30000), interact 30000 to 120000 (default 30000; tty default 5000). A solo non-tty run with yield_time_ms > 0 waits at least 10000 ms (use 0 to return right away). If still running, check output; call interact to wait, or if stuck or too slow, stop and try a faster way." },
     .{ .name = "timeout_ms", .json_type = .integer, .description = "For run: kill the command after this long. Only when asked for a deadline." },
     .{ .name = "reload", .json_type = .boolean, .description = "For run: reload the user's startup files first, such as after installing a tool." },
     .{ .name = "session_id", .json_type = .string, .description = "For interact and stop." },
@@ -955,9 +955,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "6168d60c624b6290c191dcf94d28e2e146e7c9fe29c8e350996f0132cca96ff8"
+            "90cd8eeef0286b568cae99f34f4fb80b6f449e8c7b698a6afad958b4c353f300"
         else
-            "bcef6a012ba8128f9e0b39b0b206ef9b9165e2d5dc42751560f4909ad5ea42bc",
+            "8cd6f3482c2c401d9f3e0139768a565103791fe9cfacef7952cb872510abe119",
         &actual_hex,
     );
 }
@@ -1124,8 +1124,8 @@ test "shell advertises only run interact and stop" {
         "Only when asked for a deadline",
         "Never rerun it",
         "check it is ready in that call",
-        "run waits up to 300000 (default 30000), interact 30000 to 300000 (default 30000; tty default 5000)",
-        "set yield_time_ms to a little more than its expected time",
+        "run waits up to 120000 (default 30000), interact 30000 to 120000 (default 30000; tty default 5000)",
+        "If still running, check output; call interact to wait, or if stuck or too slow, stop and try a faster way.",
         "run it with tty=true",
         "not ls, find, grep, or cat; use ls only for gitignored or hidden entries, or metadata",
     }) |guidance| {
@@ -2046,4 +2046,51 @@ fn takesCall(arena: std.mem.Allocator, tool: ToolSpec, args_json: []const u8) !b
     const validate = tool.validate orelse return true;
     // ask_user_question reads its fields only where someone can answer it.
     return try validate(.{ .allocator = arena, .ask_question_batch = AskDispatchFixture.request }, input) == null;
+}
+test "a normal file works and every file tool fails under a second when calls answer EDEADLK" {
+    const io_mod = @import("../core/shared/io.zig");
+    const probe = @import("../core/shared/dataless_policy_probe.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "cloud.txt", .data = "needle\n" });
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    var plain = try tool_dispatch.dispatchAuthorizedToolCall(.{ .allocator = alloc, .scratch_allocator = alloc, .workspace_root = root }, registry, .{ .id = "a3", .name = "read_file", .arguments_json = "{\"path\":\"cloud.txt\"}" });
+    defer plain.deinit(alloc);
+    try std.testing.expect(plain.status == .success and std.mem.find(u8, plain.body, "needle") != null);
+    const cases = [_]types.ToolCall{
+        .{ .id = "a4r", .name = "read_file", .arguments_json = "{\"path\":\"cloud.txt\"}" },
+        .{ .id = "a4g", .name = "glob_files", .arguments_json = "{\"pattern\":\"**/*\"}" },
+        .{ .id = "a4s", .name = "grep_files", .arguments_json = "{\"pattern\":\"needle\",\"path\":\"cloud.txt\"}" },
+        .{ .id = "a4w", .name = "write_file", .arguments_json = "{\"path\":\"cloud.txt\",\"content\":\"new\\n\"}" },
+        .{ .id = "a4e", .name = "edit_file", .arguments_json = "{\"path\":\"cloud.txt\",\"old_string\":\"needle\",\"new_string\":\"new\"}" },
+    };
+    for (cases) |call| {
+        io_mod.stat_check_for_test = &probe.failCloudStat;
+        defer io_mod.stat_check_for_test = null;
+        const started = io_mod.milliTimestamp();
+        var result = try tool_dispatch.dispatchAuthorizedToolCall(.{ .allocator = alloc, .scratch_allocator = alloc, .workspace_root = root }, registry, call);
+        defer result.deinit(alloc);
+        try std.testing.expect(io_mod.milliTimestamp() - started < 1000);
+        try std.testing.expectEqual(@as(bool, true), result.status == .failure or std.mem.find(u8, result.body, "could not be read") != null);
+    }
+}
+test "grep shows the incomplete note after a skipped cloud folder and not on a normal search" {
+    const io_mod = @import("../core/shared/io.zig");
+    const probe = @import("../core/shared/dataless_policy_probe.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "needle.txt", .data = "needle\n" });
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    var normal = try tool_dispatch.dispatchAuthorizedToolCall(.{ .allocator = alloc, .scratch_allocator = alloc, .workspace_root = root }, registry, .{ .id = "a10", .name = "grep_files", .arguments_json = "{\"pattern\":\"needle\"}" });
+    defer normal.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, normal.body, "could not be read") == null);
+    io_mod.stat_check_for_test = &probe.failCloudStat;
+    defer io_mod.stat_check_for_test = null;
+    var skipped = try tool_dispatch.dispatchAuthorizedToolCall(.{ .allocator = alloc, .scratch_allocator = alloc, .workspace_root = root }, registry, .{ .id = "a10b", .name = "grep_files", .arguments_json = "{\"pattern\":\"needle\"}" });
+    defer skipped.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, skipped.body, "could not be read") != null);
 }

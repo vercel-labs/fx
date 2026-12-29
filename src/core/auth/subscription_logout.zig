@@ -78,7 +78,7 @@ pub fn Provider(
             if (local.refresh_token) |token| {
                 if (before_revocation) |notice| notice.run(notice.context);
                 revoke(alloc, transport, token) catch |err| {
-                    debug_trace.logf("auth", "{s} logout revocation failed err={s}", .{ trace_label, @errorName(err) });
+                    debug_trace.logf("auth", "{s} logout revocation failed err={t}", .{ trace_label, err });
                     result.revocation_failed = true;
                     result.retry_kept = local.kept != null and pending_revocation.retryable(err);
                     if (local.kept != null and !result.retry_kept) pending_revocation.forgetIn(alloc, place, token);
@@ -101,7 +101,7 @@ pub fn Provider(
             errdefer if (refresh_token) |token| secret.zeroAndFree(alloc, token);
             var kept: ?pending_revocation.Lease = null;
             const loaded_session = mutation.load(alloc) catch |err| blk: {
-                debug_trace.logf("auth", "{s} logout could not load the saved credential err={s}", .{ trace_label, @errorName(err) });
+                debug_trace.logf("auth", "{s} logout could not load the saved credential err={t}", .{ trace_label, err });
                 revocation_failed = true;
                 break :blk null;
             };

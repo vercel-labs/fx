@@ -12,10 +12,12 @@ const Controls = struct {
 // Only tests set these controls, such as `tests/e2e/acp.test.ts`, so the
 // libfx artifacts leave them out.
 pub fn pauseAfterTerminalWrite() void {
+    if (comptime build_options.libfx) return;
     pauseAt(terminalControls(), "terminal_response_written");
 }
 
 pub fn pauseBeforePermissionInsert() void {
+    if (comptime build_options.libfx) return;
     pauseAt(permissionControls(), "permission_ready");
 }
 
@@ -28,7 +30,6 @@ pub fn noteReapBeforeJoin() void {
 }
 
 fn pauseAt(maybe_control: ?Controls, marker: []const u8) void {
-    if (comptime build_options.libfx) return;
     const control = maybe_control orelse return;
     hold_marker.write(control.ready_path, marker) catch return;
     while (!pathExists(control.release_path)) {
