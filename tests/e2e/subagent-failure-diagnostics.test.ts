@@ -1987,4 +1987,571 @@ describe("subagent failure diagnostics and post-failure/post-recovery summary (h
     },
     TIMEOUT * 3,
   );
+
+  type FatalHttpStatus = 401 | 402 | 403;
+
+  function fatalHttpResponse(status: FatalHttpStatus): Response {
+    const body =
+      status === 401
+        ? { error: { message: "Fixture parent token expired" } }
+        : status === 402
+          ? { error: { code: "quota_for_entity_exceeded", message: "Fixture team quota exceeded" } }
+          : { error: { message: "Fixture parent access denied" } };
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+  }
+
+  function spawnSubagentsCall(names: readonly string[], prefix: string): Response {
+    return fakeGatewaySse([
+      ...names.map((name) => ({
+        type: "tool-call",
+        toolCallId: `start_${name}`,
+        toolName: "subagent",
+        input: { request: { action: "message", agent: name, message: `${prefix}_${name}` } },
+      })),
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]);
+  }
+
+  function countSubstring(haystack: string, needle: string): number {
+    if (!needle) return 0;
+    let count = 0;
+    let at = haystack.indexOf(needle);
+    while (at >= 0) {
+      count += 1;
+      at = haystack.indexOf(needle, at + needle.length);
+    }
+    return count;
+  }
+
+  function readTraceText(tracePath: string): string {
+    return existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+  }
+
+  function hasChildFinished(home: string, agentName: string): boolean {
+    if (!existsSync(join(home, ".fx", "sessions", "v2"))) return false;
+    try {
+      for (const id of rootSessionIds(home)) {
+        if (finishesForAgent(home, id, agentName).length > 0) return true;
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  }
+
+  function assertFatalHttpTreeClosed(params: {
+    tag: string;
+    status: FatalHttpStatus;
+    result: Awaited<ReturnType<typeof runFx>>;
+    parentRequestsAfterFatal: number;
+    tracePath: string;
+    expectedAskNextTurns?: number;
+  }): void {
+    const { tag, status, result, parentRequestsAfterFatal, tracePath, expectedAskNextTurns } = params;
+    const trace = readTraceText(tracePath);
+    const diag = `${tag} trace=${tracePath}\nstderr:\n${result.stderr}\nstdout:\n${result.stdout}\ntraceLines:\n${trace}`;
+
+    expect(result.timedOut, diag).toBe(false);
+    expect(result.code, diag).toBe(1);
+    const json = JSON.parse(result.stdout) as { exit_code?: unknown; output?: unknown };
+    expect(json.exit_code, diag).toBe(1);
+    expect(result.stderr, diag).toContain(`HTTP ${status}`);
+    expect(parentRequestsAfterFatal, diag).toBe(0);
+    expect(countSubstring(String(json.output ?? ""), `HTTP ${status}`), diag).toBe(1);
+
+    const cliAskCloseMarker = `[cli_ask] event=tree_closed reason=fatal_http status=${status}`;
+    const mailboxCloseMarker = "[mailbox] event=tree_closed owner=main";
+    const lines = trace.split("\n").filter((line) => line.length > 0);
+    const cliAskCloseIndex = lines.findIndex((line) => line.includes(cliAskCloseMarker));
+    const mailboxCloseIndex = lines.findIndex((line) => line.includes(mailboxCloseMarker));
+    expect(cliAskCloseIndex, `missing ${cliAskCloseMarker}\n${diag}`).toBeGreaterThanOrEqual(0);
+    expect(mailboxCloseIndex, `missing ${mailboxCloseMarker}\n${diag}`).toBeGreaterThanOrEqual(0);
+
+    const nextTurnLines = lines.filter((line) => line.includes("event=ask_next_turn"));
+    if (expectedAskNextTurns !== undefined) {
+      expect(nextTurnLines.length, diag).toBe(expectedAskNextTurns);
+    }
+    const afterCloseLines = lines.slice(Math.min(cliAskCloseIndex, mailboxCloseIndex) + 1);
+    const wakesAfterClose = afterCloseLines.filter((line) => line.includes("event=ask_next_turn"));
+    expect(wakesAfterClose, diag).toEqual([]);
+  }
+
+  async function runIsolatedFatalAsk(
+    handler: (req: GatewayRequest, raw: string) => Response | Promise<Response>,
+    prompt: string,
+    timeoutMs: number,
+  ): Promise<{
+    home: string;
+    tracePath: string;
+    proxy: WatchProxy;
+    callbackErrors: string[];
+    run: Promise<Awaited<ReturnType<typeof runFx>>>;
+    cleanup: () => void;
+  }> {
+    const home = realpathSync(createIsolatedTestHome());
+    const fxHome = join(home, ".fx");
+    const workspace = join(home, "workspace");
+    const tracePath = join(home, "trace.log");
+    mkdirSync(fxHome, { recursive: true, mode: 0o700 });
+    mkdirSync(workspace, { recursive: true, mode: 0o700 });
+    writeFileSync(
+      join(fxHome, "settings.json"),
+      JSON.stringify({ model: MODEL, auto_upgrade: false }) + "\n",
+      { mode: 0o600 },
+    );
+    const proxy = await WatchProxy.start();
+    const callbackErrors: string[] = [];
+    const gateway = startDynamicFakeGateway(
+      async (raw: string) => {
+        try {
+          return await handler(JSON.parse(raw) as GatewayRequest, raw);
+        } catch (err) {
+          callbackErrors.push(String(err));
+          return new Response("fixture callback error", { status: 500 });
+        }
+      },
+      {
+        classifierDecision: "clear",
+        models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+      },
+    );
+    const env: Record<string, string | undefined> = {
+      HOME: home,
+      FX_HOME: fxHome,
+      TMPDIR: home,
+      AI_GATEWAY_API_KEY: GATEWAY_KEY,
+      VERCEL_OIDC_TOKEN: undefined,
+      VERCEL_TOKEN: undefined,
+      FX_SOUND: "0",
+      FX_AUTO_UPGRADE: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_HERDR: "0",
+      FX_E2E_DISABLE_DOTENV: "1",
+      FX_MODEL: MODEL,
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "cli_ask,mailbox,auth",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+      FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+      HTTPS_PROXY: proxy.url,
+      HTTP_PROXY: proxy.url,
+      https_proxy: undefined,
+      http_proxy: undefined,
+      ALL_PROXY: undefined,
+      all_proxy: undefined,
+      NO_PROXY: undefined,
+      no_proxy: undefined,
+    };
+    const run = runFx(["ask", "--json", "--full-access", prompt], {
+      cwd: workspace,
+      env,
+      timeoutMs,
+    });
+    return {
+      home,
+      tracePath,
+      proxy,
+      callbackErrors,
+      run,
+      cleanup: () => {
+        proxy.stop();
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      },
+    };
+  }
+
+  test(
+    "fx ask closes subagent tree on parent fatal HTTP 401, 402, and 403 without waking extra turns",
+    async () => {
+      for (const status of [401, 402, 403] as const) {
+        const abort = new AbortController();
+        const gateA = deferred<void>();
+        const gateB = deferred<void>();
+        let arrivedA = false;
+        let arrivedB = false;
+        let parentFatalSent = false;
+        let parentRequestsAfterFatal = 0;
+
+        const session = await runIsolatedFatalAsk(
+          async (req) => {
+            if (isSubagent(req, "a")) {
+              arrivedA = true;
+              await gateA.promise;
+              return fakeGatewayFinalText(`CHILD_A_DONE_${status}`);
+            }
+            if (isSubagent(req, "b")) {
+              arrivedB = true;
+              await gateB.promise;
+              return fakeGatewayFinalText(`CHILD_B_DONE_${status}`);
+            }
+            if (parentFatalSent) {
+              parentRequestsAfterFatal += 1;
+              return fatalHttpResponse(status);
+            }
+            if (hasToolResult(req, "start_a") && hasToolResult(req, "start_b")) {
+              const bothArrived = await waitForCondition(() => arrivedA && arrivedB, 10_000, 15, abort.signal);
+              expect(bothArrived, `status=${status}: waited for both subagents to arrive`).toBe(true);
+              parentFatalSent = true;
+              return fatalHttpResponse(status);
+            }
+            return spawnSubagentsCall(["a", "b"], `PARENT_FATAL_${status}`);
+          },
+          `Spawn a and b then handle parent HTTP ${status}.`,
+          10_000,
+        );
+
+        const releaseAfterFatal = (async () => {
+          const sent = await waitForCondition(() => parentFatalSent, 10_000, 15, abort.signal).catch(() => false);
+          if (sent) {
+            gateA.resolve();
+            gateB.resolve();
+          }
+        })();
+
+        try {
+          const result = await session.run;
+          abort.abort();
+          gateA.resolve();
+          gateB.resolve();
+          await releaseAfterFatal;
+
+          expect(session.proxy.tried).toEqual([]);
+          expect(session.callbackErrors).toEqual([]);
+          expect(arrivedA && arrivedB, `status=${status}: both subagents arrived`).toBe(true);
+          expect(parentFatalSent, `status=${status}: parent fatal response sent`).toBe(true);
+          assertFatalHttpTreeClosed({
+            tag: `parent-fatal-${status}`,
+            status,
+            result,
+            parentRequestsAfterFatal,
+            tracePath: session.tracePath,
+            expectedAskNextTurns: 0,
+          });
+        } finally {
+          abort.abort();
+          gateA.resolve();
+          gateB.resolve();
+          await releaseAfterFatal;
+          session.cleanup();
+        }
+      }
+
+      // Held in-flight subagents must be cancelled cleanly when parent hits fatal HTTP
+      // without waiting for their gateway replies to be released.
+      {
+        const abort = new AbortController();
+        const gateA = deferred<void>();
+        const gateB = deferred<void>();
+        let arrivedA = false;
+        let arrivedB = false;
+        let parentFatalSent = false;
+        let parentRequestsAfterFatal = 0;
+
+        const session = await runIsolatedFatalAsk(
+          async (req) => {
+            if (isSubagent(req, "a")) {
+              arrivedA = true;
+              await gateA.promise;
+              return fakeGatewayFinalText("HELD_A_LATE");
+            }
+            if (isSubagent(req, "b")) {
+              arrivedB = true;
+              await gateB.promise;
+              return fakeGatewayFinalText("HELD_B_LATE");
+            }
+            if (parentFatalSent) {
+              parentRequestsAfterFatal += 1;
+              return fatalHttpResponse(402);
+            }
+            if (hasToolResult(req, "start_a") && hasToolResult(req, "start_b")) {
+              await waitForCondition(() => arrivedA && arrivedB, 10_000, 15, abort.signal);
+              parentFatalSent = true;
+              return fatalHttpResponse(402);
+            }
+            return spawnSubagentsCall(["a", "b"], "PARENT_FATAL_HELD_402");
+          },
+          "Spawn held a and b then handle parent HTTP 402.",
+          10_000,
+        );
+
+        try {
+          const result = await session.run;
+          expect(session.proxy.tried).toEqual([]);
+          expect(session.callbackErrors).toEqual([]);
+          expect(arrivedA && arrivedB, "held-402: both subagents arrived").toBe(true);
+          expect(parentFatalSent, "held-402: parent fatal response sent").toBe(true);
+          assertFatalHttpTreeClosed({
+            tag: "parent-fatal-held-402",
+            status: 402,
+            result,
+            parentRequestsAfterFatal,
+            tracePath: session.tracePath,
+            expectedAskNextTurns: 0,
+          });
+        } finally {
+          abort.abort();
+          gateA.resolve();
+          gateB.resolve();
+          session.cleanup();
+        }
+      }
+
+      // Two-turn case: child 1 fails with 402 while parent is idle -> parent turn 2
+      // returns 402 -> child 2 finishes after -> zero further ask_next_turn.
+      {
+        const abort = new AbortController();
+        const gateFirst = deferred<void>();
+        const gateSecond = deferred<void>();
+        let arrivedFirst = false;
+        let arrivedSecond = false;
+        let parentTurn2FatalSent = false;
+        let parentRequestsAfterFatal = 0;
+
+        const session = await runIsolatedFatalAsk(
+          async (req) => {
+            if (isSubagent(req, "first")) {
+              arrivedFirst = true;
+              await gateFirst.promise;
+              return fatalHttpResponse(402);
+            }
+            if (isSubagent(req, "second")) {
+              arrivedSecond = true;
+              await gateSecond.promise;
+              return fakeGatewayFinalText("SECOND_DONE_AFTER_PARENT_402");
+            }
+            if (parentTurn2FatalSent) {
+              parentRequestsAfterFatal += 1;
+              return fatalHttpResponse(402);
+            }
+            if (latestReport(req)?.agent === "first") {
+              parentTurn2FatalSent = true;
+              return fatalHttpResponse(402);
+            }
+            if (hasToolResult(req, "start_first") && hasToolResult(req, "start_second")) {
+              return fakeGatewayFinalText("TURN_1_DELEGATED");
+            }
+            return spawnSubagentsCall(["first", "second"], "TWO_TURN_402");
+          },
+          "Spawn first and second, finish turn 1, then fail on turn 2 with HTTP 402.",
+          15_000,
+        );
+
+        const driveOrder = (async () => {
+          const readyForFirst = await waitForCondition(
+            () => {
+              if (!arrivedFirst || !arrivedSecond) return false;
+              if (!existsSync(join(session.home, ".fx", "sessions", "v2"))) return false;
+              try {
+                return committedRootTurns(session.home) >= 1;
+              } catch {
+                return false;
+              }
+            },
+            10_000,
+            15,
+            abort.signal,
+          ).catch(() => false);
+          if (!readyForFirst) return;
+          gateFirst.resolve();
+
+          const parentFailed = await waitForCondition(() => parentTurn2FatalSent, 10_000, 15, abort.signal).catch(
+            () => false,
+          );
+          if (parentFailed) gateSecond.resolve();
+        })();
+
+        try {
+          const result = await session.run;
+          abort.abort();
+          gateFirst.resolve();
+          gateSecond.resolve();
+          await driveOrder;
+
+          expect(session.proxy.tried).toEqual([]);
+          expect(session.callbackErrors).toEqual([]);
+          expect(arrivedFirst && arrivedSecond, "two-turn-402: both subagents arrived").toBe(true);
+          expect(parentTurn2FatalSent, "two-turn-402: parent turn 2 received 402").toBe(true);
+          assertFatalHttpTreeClosed({
+            tag: "parent-fatal-two-turn-402",
+            status: 402,
+            result,
+            parentRequestsAfterFatal,
+            tracePath: session.tracePath,
+            expectedAskNextTurns: 1,
+          });
+        } finally {
+          abort.abort();
+          gateFirst.resolve();
+          gateSecond.resolve();
+          await driveOrder;
+          session.cleanup();
+        }
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "seeded fuzz closes subagent tree across shuffled fatal HTTP completion orders",
+    async () => {
+      const SEED = 0x517cc1b7;
+      let state = SEED >>> 0;
+      const next = (): number => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+      const statuses: readonly FatalHttpStatus[] = [401, 402, 403];
+
+      type FuzzTrial = {
+        index: number;
+        status: FatalHttpStatus;
+        children: string[];
+        childReplies: Record<string, "ok" | "fatal">;
+        order: string[];
+      };
+
+      const trials: FuzzTrial[] = Array.from({ length: 20 }, (_, index) => {
+        const status = statuses[Math.floor(next() * statuses.length)]!;
+        const count = next() < 0.5 ? 2 : 3;
+        const children = Array.from({ length: count }, (__, idx) => `c${idx + 1}`);
+        const childReplies: Record<string, "ok" | "fatal"> = {};
+        for (const child of children) {
+          childReplies[child] = next() < 0.5 ? "ok" : "fatal";
+        }
+        const order = ["parent_fatal", ...children];
+        for (let i = order.length - 1; i > 0; i -= 1) {
+          const j = Math.floor(next() * (i + 1));
+          const tmp = order[i]!;
+          order[i] = order[j]!;
+          order[j] = tmp;
+        }
+        return { index, status, children, childReplies, order };
+      });
+
+      expect(new Set(trials.map((t) => t.status)).size).toBe(3);
+      expect(new Set(trials.map((t) => t.children.length)).size).toBe(2);
+      const replyKinds = new Set(trials.flatMap((t) => Object.values(t.childReplies)));
+      expect(replyKinds.size).toBe(2);
+      expect(trials.some((t) => t.order[0] === "parent_fatal")).toBe(true);
+      expect(trials.some((t) => t.order.at(-1) === "parent_fatal")).toBe(true);
+
+      const runTrial = async (trial: FuzzTrial): Promise<void> => {
+        const tag = `seed=0x${SEED.toString(16)} trial=${trial.index + 1}/20 status=${trial.status} order=${trial.order.join(",")} replies=${JSON.stringify(trial.childReplies)}`;
+        const abort = new AbortController();
+        const gates = new Map<string, Deferred<void>>();
+        for (const actor of trial.order) gates.set(actor, deferred<void>());
+        const arrivedChildren = new Set<string>();
+        const sentChildren = new Set<string>();
+        let parentStep2Arrived = false;
+        let parentFatalSent = false;
+        let parentRequestsAfterFatal = 0;
+        let exited = false;
+
+        const session = await runIsolatedFatalAsk(
+          async (req) => {
+            for (const child of trial.children) {
+              if (isSubagent(req, child)) {
+                arrivedChildren.add(child);
+                await gates.get(child)!.promise;
+                sentChildren.add(child);
+                return trial.childReplies[child] === "fatal"
+                  ? fatalHttpResponse(trial.status)
+                  : fakeGatewayFinalText(`FUZZ_${trial.index}_${child}_OK`);
+              }
+            }
+            if (parentFatalSent) {
+              parentRequestsAfterFatal += 1;
+              return fatalHttpResponse(trial.status);
+            }
+            if (trial.children.every((child) => hasToolResult(req, `start_${child}`))) {
+              parentStep2Arrived = true;
+              await gates.get("parent_fatal")!.promise;
+              parentFatalSent = true;
+              return fatalHttpResponse(trial.status);
+            }
+            return spawnSubagentsCall(trial.children, `FUZZ_FATAL_${trial.index}`);
+          },
+          `Run shuffled fatal HTTP trial ${trial.index}.`,
+          15_000,
+        );
+
+        const releaseAll = () => {
+          for (const gate of gates.values()) gate.resolve();
+        };
+
+        const drive = (async () => {
+          const allArrived = await waitForCondition(
+            () => exited || (parentStep2Arrived && arrivedChildren.size === trial.children.length),
+            10_000,
+            10,
+            abort.signal,
+          ).catch(() => false);
+          if (!allArrived) {
+            releaseAll();
+            return;
+          }
+          for (const actor of trial.order) {
+            if (exited) break;
+            gates.get(actor)!.resolve();
+            if (actor === "parent_fatal") {
+              await waitForCondition(() => exited || parentFatalSent, 5_000, 10, abort.signal).catch(() => false);
+            } else if (!parentFatalSent) {
+              await waitForCondition(
+                () => exited || (sentChildren.has(actor) && hasChildFinished(session.home, actor)),
+                5_000,
+                10,
+                abort.signal,
+              ).catch(() => false);
+            } else {
+              await waitForCondition(() => exited || sentChildren.has(actor), 5_000, 10, abort.signal).catch(
+                () => false,
+              );
+            }
+          }
+        })();
+
+        try {
+          const result = await session.run;
+          exited = true;
+          abort.abort();
+          releaseAll();
+          await drive;
+
+          expect(session.proxy.tried, tag).toEqual([]);
+          expect(session.callbackErrors, tag).toEqual([]);
+          expect(parentFatalSent, `${tag}: parent fatal response sent`).toBe(true);
+          assertFatalHttpTreeClosed({
+            tag,
+            status: trial.status,
+            result,
+            parentRequestsAfterFatal,
+            tracePath: session.tracePath,
+            expectedAskNextTurns: 0,
+          });
+        } finally {
+          exited = true;
+          abort.abort();
+          releaseAll();
+          await drive;
+          session.cleanup();
+        }
+      };
+
+      for (let i = 0; i < trials.length; i += 2) {
+        const batch = await Promise.allSettled(trials.slice(i, i + 2).map((trial) => runTrial(trial)));
+        const failed = batch.find((entry): entry is PromiseRejectedResult => entry.status === "rejected");
+        if (failed) throw failed.reason;
+      }
+    },
+    TIMEOUT * 4,
+  );
 });
