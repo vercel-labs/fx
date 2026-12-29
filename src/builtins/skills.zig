@@ -3060,7 +3060,9 @@ fn parseCloneTraceLine(line: []const u8) ?CloneTraceEvent {
         const err_name = rest[err_idx + 5 ..];
         const valid_stage = std.mem.eql(u8, stage, "entropy") or std.mem.eql(u8, stage, "resolve") or
             std.mem.eql(u8, stage, "open") or std.mem.eql(u8, stage, "create") or std.mem.eql(u8, stage, "cleanup");
-        if (valid_stage and err_name.len > 0) return .{ .failed = .{ .stage = stage, .err = err_name, .path = path } };
+        if (valid_stage and err_name.len > 0 and std.mem.findScalar(u8, err_name, ' ') == null) {
+            return .{ .failed = .{ .stage = stage, .err = err_name, .path = path } };
+        }
     }
     return .{ .malformed = line };
 }
@@ -3220,9 +3222,8 @@ const CloneTempEnv = struct {
         errdefer alloc.free(ext_dir);
         const dangling = try std.Io.Dir.path.join(alloc, &.{ root, "no-such-target" });
         errdefer alloc.free(dangling);
-        const prev_umask = std.c.umask(0o000);
-        errdefer _ = std.c.umask(prev_umask);
         const trace = try debug_trace.TestTraceFile.start(alloc, "skills-clone.log", "skills");
+        const prev_umask = std.c.umask(0o000);
         self.* = .{
             .tmp = tmp,
             .root = root,
@@ -3560,6 +3561,97 @@ test "clone temp dir enforces private dir and source validation" {
         }, false);
     }
 
+    // 8b. CloneTempDir.create does not retry and installFromGitHub does not delete on PathAlreadyExists.
+    {
+        try env.tmp.dir.createDirPath(zio, "no-retry");
+        const nr_abs = try std.Io.Dir.path.join(alloc, &.{ env.root, "no-retry" });
+        defer alloc.free(nr_abs);
+        const nr_real = try io_mod.realpathAlloc(alloc, nr_abs);
+        defer alloc.free(nr_real);
+        const nr_skills = try std.Io.Dir.path.join(alloc, &.{ env.root, "nr-skills" });
+        defer alloc.free(nr_skills);
+        const tok: [16]u8 = @splat(0x5a);
+        const leaf = formatCloneTempLeaf(tok);
+        const target = try std.Io.Dir.path.join(alloc, &.{ nr_real, &leaf });
+        defer alloc.free(target);
+        try plantOccupant(alloc, nr_real, &leaf, env.ext_dir, env.dangling_target, .non_empty_dir);
+        try env.env_map.put("TMPDIR", nr_abs);
+        const spy = struct {
+            var calls: usize = 0;
+            fn randSec(_: ?*anyopaque, buf: []u8) std.Io.RandomSecureError!void {
+                calls += 1;
+                @memset(buf, 0x5a);
+            }
+        };
+        spy.calls = 0;
+        var vt = zio.vtable.*;
+        vt.randomSecure = spy.randSec;
+        const prev_io = io_mod.replaceIoForTest(.{ .userdata = zio.userdata, .vtable = &vt });
+        const res = installFromGitHub(alloc, nr_skills, "owner/ok-repo", null, .{});
+        io_mod.restoreIoForTest(prev_io);
+        try std.testing.expectError(error.PathAlreadyExists, res);
+        try std.testing.expectEqual(@as(usize, 1), spy.calls);
+        try verifyOccupant(alloc, nr_real, &leaf, env.ext_dir, env.dangling_target, .non_empty_dir);
+        try env.expectEvents(alloc, "no-retry-collision", &.{
+            .{ .kind = .failed, .stage = "create", .err = "PathAlreadyExists", .path = target },
+        }, false);
+    }
+
+    // 8c. deinit blocks cancelation across deleteTree and restores prior cancel protection.
+    {
+        var dir = try CloneTempDir.createAt(alloc, sub_abs, @as([16]u8, @splat(0x5b)));
+        const saved = try alloc.dupe(u8, dir.path);
+        defer alloc.free(saved);
+        const probe = try std.Io.Dir.path.join(alloc, &.{ saved, "probe" });
+        defer alloc.free(probe);
+        var pf = try std.Io.Dir.createFileAbsolute(zio, probe, .{});
+        pf.close(zio);
+        const spy = struct {
+            var inner: std.Io = undefined;
+            var cur: std.Io.CancelProtection = .unblocked;
+            var initial: std.Io.CancelProtection = .unblocked;
+            var swaps: usize = 0;
+            var deletes: usize = 0;
+            var all_blocked: bool = true;
+            fn swap(ud: ?*anyopaque, new: std.Io.CancelProtection) std.Io.CancelProtection {
+                const prev = inner.vtable.swapCancelProtection(ud, new);
+                if (swaps == 0) initial = prev;
+                swaps += 1;
+                cur = new;
+                return prev;
+            }
+            fn delFile(ud: ?*anyopaque, d: std.Io.Dir, p: []const u8) std.Io.Dir.DeleteFileError!void {
+                deletes += 1;
+                if (cur != .blocked) all_blocked = false;
+                return inner.vtable.dirDeleteFile(ud, d, p);
+            }
+            fn delDir(ud: ?*anyopaque, d: std.Io.Dir, p: []const u8) std.Io.Dir.DeleteDirError!void {
+                deletes += 1;
+                if (cur != .blocked) all_blocked = false;
+                return inner.vtable.dirDeleteDir(ud, d, p);
+            }
+        };
+        spy.inner = zio;
+        spy.swaps = 0;
+        spy.deletes = 0;
+        spy.all_blocked = true;
+        var vt = zio.vtable.*;
+        vt.swapCancelProtection = spy.swap;
+        vt.dirDeleteFile = spy.delFile;
+        vt.dirDeleteDir = spy.delDir;
+        const prev_io = io_mod.replaceIoForTest(.{ .userdata = zio.userdata, .vtable = &vt });
+        dir.deinit(alloc);
+        io_mod.restoreIoForTest(prev_io);
+        try std.testing.expect(spy.swaps >= 2);
+        try std.testing.expect(spy.deletes >= 2);
+        try std.testing.expect(spy.all_blocked);
+        try std.testing.expectEqual(spy.initial, spy.cur);
+        try env.expectEvents(alloc, "cancel-protection", &.{
+            .{ .kind = .ready, .path = saved },
+            .{ .kind = .removed, .path = saved },
+        }, false);
+    }
+
     // 9. FailingAllocator OOM check (zero leaks, zero leftover dirs).
     {
         try env.tmp.dir.createDirPath(zio, "oom");
@@ -3572,10 +3664,13 @@ test "clone temp dir enforces private dir and source validation" {
             if (CloneTempDir.createAt(failing.allocator(), oom_abs, tok)) |created| {
                 var d = created;
                 d.deinit(failing.allocator());
+                try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
                 try std.testing.expectEqual(@as(usize, 0), try countDirEntries(oom_abs));
                 break;
             } else |err| {
                 try std.testing.expectEqual(@as(anyerror, error.OutOfMemory), @as(anyerror, err));
+                try std.testing.expect(failing.has_induced_failure);
+                try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
                 try std.testing.expectEqual(@as(usize, 0), try countDirEntries(oom_abs));
             }
         }
@@ -3584,8 +3679,9 @@ test "clone temp dir enforces private dir and source validation" {
         try std.testing.expectEqual(@as(usize, 0), env.live.count());
     }
 
-    // 10. deinit cleanup failure on read-only parent (skipped as root).
-    if (std.c.geteuid() != 0) {
+    // 10. deinit cleanup failure on read-only parent (skipped when write mode bits are bypassed).
+    const testing_permissions = @import("testing_permissions");
+    if (!testing_permissions.canBypassWritePermissions()) {
         try env.tmp.dir.createDirPath(zio, "ro");
         const ro_abs = try std.Io.Dir.path.join(alloc, &.{ env.root, "ro" });
         defer alloc.free(ro_abs);
@@ -3802,11 +3898,13 @@ test "clone temp dir seeded fuzz preserves siblings and trace order" {
         made += 1;
         try expectPrivateCloneDir(live_dirs[i].path, uniq_real);
     }
-    _ = try env.drain(alloc, "uniq-create", false);
+    try std.testing.expectEqual(@as(usize, 17), try countDirEntries(uniq_real));
+    try std.testing.expectEqual(@as(usize, 16), try env.drain(alloc, "uniq-create", false));
     try std.testing.expectEqual(@as(usize, 16), env.live.count());
+    for (live_dirs[0..made]) |d| try std.testing.expect(env.live.contains(d.path));
     for (live_dirs[0..made]) |*d| d.deinit(alloc);
     made = 0;
-    _ = try env.drain(alloc, "uniq-deinit", false);
+    try std.testing.expectEqual(@as(usize, 16), try env.drain(alloc, "uniq-deinit", false));
     try std.testing.expectEqual(@as(usize, 0), env.live.count());
     try std.testing.expectEqual(@as(usize, 1), try countDirEntries(uniq_real));
     try verifyOccupant(alloc, uniq_real, "keep.txt", env.ext_dir, env.dangling_target, .file);
