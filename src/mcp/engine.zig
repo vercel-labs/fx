@@ -629,7 +629,6 @@ pub const Engine = struct {
             .progress => |p| for (slot.calls.items) |x| if (x.sent != null and x.sent.? == p.handle) {
                 return e.emit(slot, .{ .progress = .{ .call = x.handle, .progress = p.progress, .total = p.total, .message = p.message } });
             },
-            .timeout => unreachable, // `poll` never says it
             else => e.emit(slot, .{ .server = event }),
         }
     }

@@ -12,12 +12,12 @@ const std = @import("std");
 const request = @import("request.zig");
 const trace = @import("../io/trace.zig");
 
-pub const Id = request.Id;
+const Id = request.Id;
 
 pub const Phase = enum { start, initializing, ready, failed, closed };
 const Listen = enum { off, open, waiting, none };
 pub const State = enum { idle, posted, broken, resuming, queued, done };
-pub const Outcome = enum { none, result, lost, failed, cancelled };
+pub const Outcome = enum { result, lost, failed, cancelled };
 
 pub const Config = struct {
     /// Resumes per request stream.
@@ -43,7 +43,6 @@ pub const Request = struct {
     resumes: u8 = 0,
     /// The stream's `retry`, if the server sent one.
     retry_ms: ?u32 = null,
-    outcome: Outcome = .none,
 };
 
 pub const Event = union(enum) {
@@ -111,7 +110,7 @@ pub const Transition = struct {
     ignored: bool = false,
 };
 
-pub const max_effects = 96;
+const max_effects = 96;
 const max_transitions = 72;
 
 pub const Output = struct {
@@ -126,7 +125,7 @@ pub const Output = struct {
         return out.effect_buffer[0..out.effect_count];
     }
 
-    pub fn transitions(out: *const Output) []const Transition {
+    fn transitions(out: *const Output) []const Transition {
         return out.transition_buffer[0..out.transition_count];
     }
 
@@ -144,7 +143,7 @@ pub const Snapshot = struct {
     request: ?Request,
 };
 
-pub const StepError = error{ TooManyRequests, UnknownRequest, AlreadySent };
+const StepError = error{ TooManyRequests, UnknownRequest, AlreadySent };
 
 pub const Session = struct {
     config: Config,
@@ -377,7 +376,6 @@ pub const Session = struct {
 
     fn end(_: *Session, r: *Request, outcome: Outcome, out: *Output) void {
         r.state = .done;
-        r.outcome = outcome;
         out.push(.{ .deliver = .{ .id = r.id, .outcome = outcome } });
     }
 

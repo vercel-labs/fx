@@ -36,7 +36,7 @@ fn resolveToolSlot(
             } }
         else
             placement,
-        .none, .overlay_entry => placement,
+        .none => placement,
     };
 }
 
@@ -54,10 +54,6 @@ fn resolveTransient(
             } }
         else
             .none,
-        .overlay_entry => |row| if (layout.transcript_area.containsRow(row))
-            .{ .overlay_entry = row }
-        else
-            .none,
         .none => .none,
     };
 }
@@ -70,8 +66,6 @@ fn testLayout() frame_layout.FrameLayout {
             .content_bottom = 8,
             .divider_top_row = 9,
             .input_row = 10,
-            .divider_bottom_row = 11,
-            .hint_row = 12,
         },
         .owned_top = 1,
         .footer = .{ .natural_rows = 4, .min_rows = 1, .max_rows = 4 },
@@ -97,17 +91,8 @@ test "activity placement maps projection only through solved layout" {
             try std.testing.expectEqual(@as(u16, 1), activity.gap_above_rows);
             try std.testing.expectEqual(@as(u16, 1), activity.footer_clearance_rows);
         },
-        .none, .overlay_entry => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
-
-    try std.testing.expectEqual(
-        activity_overlay.ActivityPlacement.none,
-        resolve(
-            .{ .turn_thinking = .{ .label = "thinking" } },
-            .{ .overlay_entry = 99 },
-            layout,
-        ),
-    );
 }
 
 test "active tool slot stays transient when its entry is visible" {
@@ -118,8 +103,6 @@ test "active tool slot stays transient when its entry is visible" {
             .content_bottom = 8,
             .divider_top_row = 9,
             .input_row = 10,
-            .divider_bottom_row = 11,
-            .hint_row = 12,
         },
         .owned_top = 1,
         .footer = .{ .natural_rows = 4, .min_rows = 1, .max_rows = 4 },
@@ -143,7 +126,7 @@ test "active tool slot stays transient when its entry is visible" {
             try std.testing.expectEqual(@as(u16, 1), placement.gap_above_rows);
             try std.testing.expectEqual(@as(u16, 1), placement.footer_clearance_rows);
         },
-        .none, .overlay_entry => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
 
     var terminal = active;

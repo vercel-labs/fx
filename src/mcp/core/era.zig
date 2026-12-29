@@ -31,7 +31,7 @@ pub const Listed = struct {
     preferred: u8 = 0,
     legacy: bool = false,
 
-    pub fn has(listed: Listed, index: usize) bool {
+    fn has(listed: Listed, index: usize) bool {
         return listed.preferred & (@as(u8, 1) << @intCast(index)) != 0;
     }
 };
@@ -577,8 +577,6 @@ const World = struct {
     /// Modern without discovery: the server hasn't listed its versions.
     unlisted: bool = false,
 };
-
-const Move = Event;
 
 fn apply(d: *Detector, w: *World, event: Event) !bool {
     // The environment offers only answers to what is pending.

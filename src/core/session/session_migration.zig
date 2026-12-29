@@ -46,8 +46,6 @@ pub const LegacyStoredSession = struct {
 /// its watermark, checkpoint, or replacement writers run.
 const SchemaV3Import = struct {
     state: session_codec.DurableSessionState,
-    source_bytes: u64,
-    generation: session_event.Identifier,
 
     pub fn deinit(self: *SchemaV3Import, alloc: Allocator) void {
         self.state.deinit(alloc);
@@ -125,8 +123,6 @@ pub fn loadSchemaV3ReadOnly(
     const state = replayed.takeState();
     return .{
         .state = state,
-        .source_bytes = committed_bytes,
-        .generation = generation,
     };
 }
 
