@@ -30,10 +30,7 @@ const DiscoverError = error{ OutOfMemory, InvalidGitFile };
 /// `.git` directory that is not a git directory is skipped.
 pub fn discover(arena: Allocator, start: []const u8) DiscoverError!?Layout {
     std.debug.assert(std.Io.Dir.path.isAbsolute(start));
-    const normalized = io_mod.realpathAlloc(arena, start) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
+    const normalized = try resolveDiskPath(arena, "", start) orelse return null;
     var candidate: []const u8 = normalized;
     while (true) {
         if (try layoutAt(arena, candidate)) |found| {
@@ -94,7 +91,7 @@ fn layoutAt(arena: Allocator, dir: []const u8) DiscoverError!?Layout {
 }
 
 fn resolveDiskPath(arena: Allocator, base: []const u8, raw: []const u8) Allocator.Error!?[]const u8 {
-    const joined = try io_mod.joinWithoutCollapsing(arena, base, raw);
+    const joined = if (std.Io.Dir.path.isAbsolute(raw)) raw else try std.Io.Dir.path.join(arena, &.{ base, raw });
     return io_mod.realpathAlloc(arena, joined) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => null,

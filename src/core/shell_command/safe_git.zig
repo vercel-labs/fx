@@ -465,7 +465,7 @@ fn sameRevParseDir(arena: Allocator, ready: Ready, cwd: []const u8, flag: []cons
     const expected_dir = expected orelse return output == null;
     const reported = std.mem.trimEnd(u8, output orelse return false, "\r\n");
     if (reported.len == 0) return false;
-    const reported_path = try io_mod.joinWithoutCollapsing(arena, cwd, reported);
+    const reported_path = if (std.Io.Dir.path.isAbsolute(reported)) reported else try std.Io.Dir.path.join(arena, &.{ cwd, reported });
     const expected_real = try realpathOrNull(arena, expected_dir) orelse return false;
     const reported_real = try realpathOrNull(arena, reported_path) orelse return false;
     return std.mem.eql(u8, expected_real, reported_real);
@@ -903,11 +903,11 @@ fn resolveIncludePath(arena: Allocator, value: []const u8, declaring_file: []con
         if (home_dir.len == 0 or !std.Io.Dir.path.isAbsolute(home_dir)) return null;
         const suffix = value["~/".len..];
         if (suffix.len == 0) return null;
-        return try io_mod.joinWithoutCollapsing(arena, home_dir, suffix);
+        return try std.Io.Dir.path.join(arena, &.{ home_dir, suffix });
     }
     if (std.Io.Dir.path.isAbsolute(value)) return value;
     const dir = std.Io.Dir.path.dirname(declaring_file) orelse return null;
-    return try io_mod.joinWithoutCollapsing(arena, dir, value);
+    return try std.Io.Dir.path.join(arena, &.{ dir, value });
 }
 
 const IncludeQueueItem = struct {
@@ -1811,7 +1811,7 @@ fn repositoryFactsWith(arena: Allocator, ready: Ready, cwd: []const u8, limits: 
     const git_dir = lines.next() orelse return unexpected;
     const common_raw = lines.next() orelse return unexpected;
     if (lines.next() != null or !std.Io.Dir.path.isAbsolute(work_tree) or !std.Io.Dir.path.isAbsolute(git_dir) or common_raw.len == 0) return unexpected;
-    const common_dir = try io_mod.joinWithoutCollapsing(arena, cwd, common_raw);
+    const common_dir = if (std.Io.Dir.path.isAbsolute(common_raw)) common_raw else try std.Io.Dir.path.join(arena, &.{ cwd, common_raw });
     const object_format: ObjectFormat = if (std.mem.eql(u8, format_output, "sha1"))
         .sha1
     else if (std.mem.eql(u8, format_output, "sha256"))
@@ -4726,20 +4726,31 @@ test "safe git prepare refuses non-regular, nested, cyclic, and tilde includes b
     try std.Io.Dir.cwd().symLink(std.testing.io, try repo.path("home/h.inc"), try repo.path("home/h-sym.inc"), .{});
     const tilde_cases = [_]struct { value: []const u8, home: ?[]const u8, ok: bool }{
         .{ .value = "~/h.inc", .home = repo.home, .ok = true },
+        .{ .value = "~//h.inc", .home = repo.home, .ok = true },
         .{ .value = "~/missing.inc", .home = repo.home, .ok = true },
         .{ .value = "~/h.fifo", .home = repo.home, .ok = false },
+        .{ .value = "~//h.fifo", .home = repo.home, .ok = false },
+        .{ .value = "~///h.fifo", .home = repo.home, .ok = false },
         .{ .value = "~/h-sym.inc", .home = repo.home, .ok = false },
+        .{ .value = "~//h-sym.inc", .home = repo.home, .ok = false },
         .{ .value = "~/h.inc", .home = null, .ok = false },
         .{ .value = "~/h.inc", .home = "", .ok = false },
         .{ .value = "~/h.inc", .home = "relative-home", .ok = false },
         .{ .value = "~user/h.inc", .home = repo.home, .ok = false },
         .{ .value = "~", .home = repo.home, .ok = false },
         .{ .value = "~/", .home = repo.home, .ok = false },
+        .{ .value = "~//", .home = repo.home, .ok = false },
     };
     for (tilde_cases) |tc| {
         try writeCfg(arena, base_cfg, cfg_path, try arena.print("\n# n\x00\n[include]\n\tpath = {s}\n", .{tc.value}));
         try std.testing.expectEqual(tc.ok, try validateIncludeGraph(arena, repo.git, dirs, tc.home, boundedChecks(&init_limits)));
     }
+    try std.testing.expectEqualStrings(try repo.path("home/h.inc"), (try resolveIncludePath(arena, "~//h.inc", cfg_path, repo.home)).?);
+    try std.testing.expectEqualStrings(try repo.path("home/h.fifo"), (try resolveIncludePath(arena, "~//h.fifo", cfg_path, repo.home)).?);
+    try std.testing.expectEqualStrings(try repo.path("home/h-sym.inc"), (try resolveIncludePath(arena, "~//h-sym.inc", cfg_path, repo.home)).?);
+    try std.testing.expectEqualStrings(try arena.print("{s}//h.fifo", .{repo.home}), (try resolveIncludePath(arena, "~///h.fifo", cfg_path, repo.home)).?);
+    try std.testing.expectEqualStrings(try arena.print("{s}/link/../h.fifo", .{repo.home}), (try resolveIncludePath(arena, "~//link/../h.fifo", cfg_path, repo.home)).?);
+    try std.testing.expectEqualStrings(try repo.path("home/h.inc"), (try resolveIncludePath(arena, "~//h.inc", cfg_path, try arena.print("{s}/", .{repo.home}))).?);
 
     // Exit codes and malformed `--get-regexp -z` replies fail closed.
     try writeCfg(arena, base_cfg, cfg_path, "");
