@@ -1127,7 +1127,7 @@ test "slot escapes join their parameters with single semicolons" {
 
 pub const max_theme_bytes: usize = 1024 * 1024;
 
-pub const ParseError = error{ InvalidTheme, OutOfMemory };
+const ParseError = error{ InvalidTheme, OutOfMemory };
 pub const ParseOptions = struct {
     truecolor: bool = true,
     /// Collects every problem of a theme in fx's own format, in place of
@@ -1260,7 +1260,7 @@ pub const Report = struct {
     /// that one load fills for a theme and its sibling says which is which.
     file: []const u8 = "",
 
-    pub const max_findings = 200;
+    const max_findings = 200;
 
     /// Every error found, kept or not.
     pub fn errorCount(self: *const Report) usize {

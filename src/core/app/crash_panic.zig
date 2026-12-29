@@ -237,10 +237,6 @@ fn pcOffsetFromBase(pc: ?usize, range: ?ImageRange) ?usize {
 /// skips the save, and so does one after `noteReportSaved`.
 /// Saves a crash record unless this process has already saved or noted a crash.
 /// Panics and segfaults both save through here, so one gate covers both.
-fn saveOnce(error_name: []const u8, msg: []const u8) void {
-    saveOnceWithPcOffset(error_name, msg, null);
-}
-
 fn saveOnceWithPcOffset(error_name: []const u8, msg: []const u8, pc_offset: ?usize) void {
     if (claimSave()) saveRecordWithPcOffset(error_name, msg, pc_offset);
 }
@@ -393,10 +389,6 @@ pub fn handleSegfault(addr: ?usize, name: []const u8, opt_ctx: ?std.debug.CpuCon
 /// the program counter when the handler has the CPU context. The counter is an
 /// offset from `handleSegfault`, so an unstripped build of the same commit maps
 /// it to a line. Formats into `buf`, so the handler does not allocate.
-fn segfaultMessage(buf: []u8, addr: ?usize, name: []const u8, opt_ctx: ?std.debug.CpuContextPtr) []const u8 {
-    return segfaultMessageForPc(buf, addr, name, contextPc(opt_ctx));
-}
-
 fn segfaultMessageForPc(buf: []u8, addr: ?usize, name: []const u8, pc: ?usize) []const u8 {
     return formatSegfault(buf, addr, name, pc) catch name;
 }
@@ -438,10 +430,6 @@ var segfault_msg_buf: [segfault_msg_bytes]u8 = undefined;
 /// error is ignored, because the panic or segfault must still reach Zig's default
 /// handler, except that a failed save, a folder it refuses, and the saved path are
 /// written to stderr.
-fn saveRecord(error_name: []const u8, msg: []const u8) void {
-    saveRecordWithPcOffset(error_name, msg, null);
-}
-
 fn saveRecordWithPcOffset(error_name: []const u8, msg: []const u8, pc_offset: ?usize) void {
     if (path_len == 0) return;
     // Creates the fx folder, then the diagnostics folder, both private to the user,
@@ -541,14 +529,9 @@ fn writeAll(fd: c_int, bytes: []const u8) bool {
 
 /// Writes the record's two lines into `buf` and returns them. The first line is
 /// the `fx_trace` header that `trace_report.zig` writes, and the second is a
-/// `fatal_error` record whose error is `error_name`. Returns an empty slice when
-/// `buf` is too small, so a partial record is never saved.
-pub fn formatRecord(buf: []u8, fx_version: []const u8, git_commit: []const u8, now_ms: i64, error_name: []const u8, msg: []const u8) []const u8 {
-    return formatRecordWithPcOffset(buf, fx_version, git_commit, now_ms, error_name, msg, null);
-}
-
-/// Like `formatRecord`, and also writes `"pc_offset":"0x..."` on the
-/// `fatal_error` line when `pc_offset` is known.
+/// `fatal_error` record whose error is `error_name`, with `"pc_offset":"0x..."`
+/// when `pc_offset` is known. Returns an empty slice when `buf` is too small,
+/// so a partial record is never saved.
 pub fn formatRecordWithPcOffset(buf: []u8, fx_version: []const u8, git_commit: []const u8, now_ms: i64, error_name: []const u8, msg: []const u8, pc_offset: ?usize) []const u8 {
     var writer: std.Io.Writer = .fixed(buf);
     writeLines(&writer, fx_version, git_commit, now_ms, error_name, msg, pc_offset) catch return buf[0..0];
@@ -612,7 +595,7 @@ fn parseRecordLine(arena: std.mem.Allocator, line: []const u8) !std.json.ObjectM
 
 test "crash panic record is two JSON lines the reader takes" {
     var buf: [record_buf_bytes]u8 = undefined;
-    const record = formatRecord(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", "boom");
+    const record = formatRecordWithPcOffset(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", "boom", null);
     try std.testing.expect(record.len > 0);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -643,7 +626,7 @@ test "crash panic record escapes a long message and cuts it to fit" {
     const head = "say \"hi\"\nline";
     @memcpy(message[0..head.len], head);
     var buf: [4096]u8 = undefined;
-    const record = formatRecord(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", &message);
+    const record = formatRecordWithPcOffset(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", &message, null);
     try std.testing.expect(record.len > 0);
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -660,7 +643,7 @@ test "crash panic record fits a message made of control bytes" {
     // Each control byte escapes to six bytes, so the kept text grows to 3072.
     const controls: [max_message_bytes + 88]u8 = @splat(0x01);
     var buf: [4096]u8 = undefined;
-    const record = formatRecord(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", &controls);
+    const record = formatRecordWithPcOffset(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", &controls, null);
     try std.testing.expect(record.len > 0);
     try std.testing.expect(record.len <= buf.len);
 }
@@ -682,7 +665,7 @@ test "crash panic cut at 512 bytes drops a character that the cut splits" {
     msg[512] = 0xa9;
     msg[513] = 't';
     var buf: [record_buf_bytes]u8 = undefined;
-    const record = formatRecord(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", &msg);
+    const record = formatRecordWithPcOffset(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", &msg, null);
     try std.testing.expectEqualSlices(u8, msg[0..511], try fatalMessage(arena.allocator(), record));
 }
 
@@ -692,14 +675,14 @@ test "crash panic keeps a message of exactly 512 bytes, and a character that end
     var buf: [record_buf_bytes]u8 = undefined;
 
     const ascii: [512]u8 = @splat('x');
-    const kept_ascii = try fatalMessage(arena.allocator(), formatRecord(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", &ascii));
+    const kept_ascii = try fatalMessage(arena.allocator(), formatRecordWithPcOffset(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", &ascii, null));
     try std.testing.expectEqualSlices(u8, &ascii, kept_ascii);
 
     // The two bytes of the character end at 512, so the whole character is kept.
     var ending: [512]u8 = @splat('x');
     ending[510] = 0xc3;
     ending[511] = 0xa9;
-    const kept_ending = try fatalMessage(arena.allocator(), formatRecord(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", &ending));
+    const kept_ending = try fatalMessage(arena.allocator(), formatRecordWithPcOffset(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", &ending, null));
     try std.testing.expectEqualSlices(u8, &ending, kept_ending);
 }
 
@@ -707,7 +690,7 @@ test "crash panic keeps a note instead of a message that is not UTF-8" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var buf: [record_buf_bytes]u8 = undefined;
-    const record = formatRecord(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", "bad \xff byte");
+    const record = formatRecordWithPcOffset(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", "bad \xff byte", null);
     try std.testing.expectEqualStrings(not_utf8_note, try fatalMessage(arena.allocator(), record));
 }
 
@@ -720,7 +703,7 @@ test "crash panic writes the record when only the fx folder exists" {
     defer path_len = 0;
 
     prepare(home);
-    saveRecord("panic", "no folder yet");
+    saveRecordWithPcOffset("panic", "no folder yet", null);
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path_buf[0..path_len], std.testing.allocator, .limited(64 * 1024));
     defer std.testing.allocator.free(bytes);
     try std.testing.expect(std.mem.find(u8, bytes, "no folder yet") != null);
@@ -735,7 +718,7 @@ test "crash panic renames the temporary file over the crash file and leaves none
     defer path_len = 0;
 
     prepare(home);
-    saveRecord("panic", "renamed into place");
+    saveRecordWithPcOffset("panic", "renamed into place", null);
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path_buf[0..path_len], std.testing.allocator, .limited(64 * 1024));
     defer std.testing.allocator.free(bytes);
     try std.testing.expect(std.mem.find(u8, bytes, "renamed into place") != null);
@@ -754,7 +737,7 @@ test "crash panic keeps the last record when the temporary file cannot be writte
     prepare(home);
     // A folder at the temporary file's path makes the open of that path fail.
     try std.Io.Dir.cwd().createDirPath(std.testing.io, std.mem.sliceTo(&tmp_path_buf, 0));
-    saveRecord("panic", "not saved");
+    saveRecordWithPcOffset("panic", "not saved", null);
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path_buf[0..path_len], std.testing.allocator, .limited(64 * 1024));
     defer std.testing.allocator.free(bytes);
     try std.testing.expectEqualStrings("last saved record\n", bytes);
@@ -766,7 +749,7 @@ test "crash panic keeps the last record when the temporary file cannot be writte
 fn signalFatal(arena: std.mem.Allocator, addr: ?usize, name: []const u8) !std.json.ObjectMap {
     const msg_buf = try arena.alloc(u8, segfault_msg_bytes);
     const buf = try arena.alloc(u8, record_buf_bytes);
-    const record = formatRecord(buf, "0.0.17", "abc1234", 1_700_000_000_123, "signal", segfaultMessage(msg_buf, addr, name, null));
+    const record = formatRecordWithPcOffset(buf, "0.0.17", "abc1234", 1_700_000_000_123, "signal", segfaultMessageForPc(msg_buf, addr, name, null), null);
     var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, record, "\n"), '\n');
     _ = try parseRecordLine(arena, lines.next().?);
     return parseRecordLine(arena, lines.next().?);
@@ -793,7 +776,7 @@ test "crash panic segfault message names the program counter when the handler ha
     const Context = @typeInfo(std.debug.CpuContextPtr).pointer.child;
     const ctx: Context = std.mem.zeroes(Context);
     var buf: [segfault_msg_bytes]u8 = undefined;
-    const message = segfaultMessage(&buf, 0x1234, "Segmentation fault", &ctx);
+    const message = segfaultMessageForPc(&buf, 0x1234, "Segmentation fault", contextPc(&ctx));
     var expected_buf: [segfault_msg_bytes]u8 = undefined;
     const expected = try std.mem.print(
         &expected_buf,
@@ -807,7 +790,7 @@ test "crash panic segfault message without a CPU context has no program counter"
     var buf: [segfault_msg_bytes]u8 = undefined;
     try std.testing.expectEqualStrings(
         "Segmentation fault at address 0x1234",
-        segfaultMessage(&buf, 0x1234, "Segmentation fault", null),
+        segfaultMessageForPc(&buf, 0x1234, "Segmentation fault", null),
     );
 }
 
@@ -841,7 +824,7 @@ test "crash panic saves the record when a FIFO sits at the temporary path" {
         extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
     };
     try std.testing.expectEqual(@as(c_int, 0), fifo_c.mkfifo(&tmp_path_buf, 0o600));
-    saveRecord("panic", "saved past a fifo");
+    saveRecordWithPcOffset("panic", "saved past a fifo", null);
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path_buf[0..path_len], std.testing.allocator, .limited(64 * 1024));
     defer std.testing.allocator.free(bytes);
     try std.testing.expect(std.mem.find(u8, bytes, "saved past a fifo") != null);
@@ -866,7 +849,7 @@ test "crash panic saves a private file over a leftover file of another mode" {
     const before = try std.Io.Dir.cwd().statFile(std.testing.io, std.mem.sliceTo(&tmp_path_buf, 0), .{});
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o644), before.permissions.toMode() & 0o777);
 
-    saveRecord("panic", "saved over a leftover file");
+    saveRecordWithPcOffset("panic", "saved over a leftover file", null);
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path_buf[0..path_len], std.testing.allocator, .limited(64 * 1024));
     defer std.testing.allocator.free(bytes);
     try std.testing.expect(std.mem.find(u8, bytes, "saved over a leftover file") != null);
@@ -882,7 +865,7 @@ test "crash panic creates the fx folder and the diagnostics folder when both are
     defer path_len = 0;
 
     prepare(home);
-    saveRecord("panic", "no fx folder at all");
+    saveRecordWithPcOffset("panic", "no fx folder at all", null);
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path_buf[0..path_len], std.testing.allocator, .limited(64 * 1024));
     defer std.testing.allocator.free(bytes);
     try std.testing.expect(std.mem.find(u8, bytes, "no fx folder at all") != null);
@@ -918,7 +901,7 @@ test "crash panic writes the record to the prepared file" {
     defer path_len = 0;
 
     prepare(home);
-    saveRecord("panic", "boom from the file test");
+    saveRecordWithPcOffset("panic", "boom from the file test", null);
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path_buf[0..path_len], std.testing.allocator, .limited(64 * 1024));
     defer std.testing.allocator.free(bytes);
 
@@ -943,7 +926,7 @@ test "crash panic keeps a full report on disk once it is noted as saved" {
 
     prepare(home);
     noteReportSaved();
-    saveOnce("panic", "short panic record");
+    saveOnceWithPcOffset("panic", "short panic record", null);
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path_buf[0..path_len], std.testing.allocator, .limited(64 * 1024));
     defer std.testing.allocator.free(bytes);
     try std.testing.expectEqualStrings("full report\n", bytes);
@@ -962,7 +945,7 @@ test "crash panic does not write through a link at the diagnostics folder" {
     defer path_len = 0;
 
     prepare(home);
-    saveRecord("panic", "through the link");
+    saveRecordWithPcOffset("panic", "through the link", null);
     try std.testing.expectError(
         error.FileNotFound,
         tmp.dir.statFile(std.testing.io, "elsewhere/last-crash.jsonl", .{ .follow_symlinks = false }),
@@ -981,7 +964,7 @@ test "crash panic does not write through a link at the fx folder" {
     defer path_len = 0;
 
     prepare(home);
-    saveRecord("panic", "through the link");
+    saveRecordWithPcOffset("panic", "through the link", null);
     try std.testing.expectError(
         error.FileNotFound,
         tmp.dir.statFile(std.testing.io, "elsewhere/diagnostics", .{ .follow_symlinks = false }),
@@ -1002,16 +985,16 @@ fn stderrWhile(tmp: *std.testing.TmpDir, name: []const u8, run: *const fn () voi
 }
 
 fn saveBlocked() void {
-    saveRecord("panic", "blocked");
+    saveRecordWithPcOffset("panic", "blocked", null);
 }
 
 fn panicAfterFullReport() void {
-    saveOnce("panic", "short panic record");
+    saveOnceWithPcOffset("panic", "short panic record", null);
 }
 
 fn saveWithoutPath() void {
     path_len = 0;
-    saveRecord("panic", "no path");
+    saveRecordWithPcOffset("panic", "no path", null);
 }
 
 test "crash panic says on stderr when its save fails, and says nothing when a save is skipped" {
@@ -1058,7 +1041,7 @@ test "crash panic notices name the saved report and a folder it refuses" {
 test "crash panic record masks each secret shape in the written record" {
     var buf: [record_buf_bytes]u8 = undefined;
     const msg = "env AI_GATEWAY_API_KEY=abcdefghijklmnop; auth Bearer abcdefghijklmnopqrstuvwx; key sk-abcdefghijklmnopqrstuvwxyz123456; gh gho_abcdefghijklmnopqrstuvwxyz1234567890; url https://fxuser:fakepass123@example.com/p";
-    const record = formatRecord(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", msg);
+    const record = formatRecordWithPcOffset(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", msg, null);
     for ([_][]const u8{ "abcdefghijklmnop", "abcdefghijklmnopqrstuvwx", "abcdefghijklmnopqrstuvwxyz123456", "abcdefghijklmnopqrstuvwxyz1234567890", "fakepass123" }) |secret| {
         try std.testing.expect(std.mem.find(u8, record, secret) == null);
     }
@@ -1067,7 +1050,7 @@ test "crash panic record masks each secret shape in the written record" {
 
 test "crash panic record masks a key that a cut marker ends" {
     var buf: [record_buf_bytes]u8 = undefined;
-    const record = formatRecord(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", "label Running ghp_SplitValue123456... and \x1b(0sk-proj-abc\u{2026}");
+    const record = formatRecordWithPcOffset(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", "label Running ghp_SplitValue123456... and \x1b(0sk-proj-abc\u{2026}", null);
     try std.testing.expect(std.mem.find(u8, record, "SplitValue") == null);
     try std.testing.expect(std.mem.find(u8, record, "sk-proj") == null);
     try std.testing.expect(std.mem.find(u8, record, "Running [redacted]...") != null);
@@ -1086,7 +1069,7 @@ test "crash panic record leaves no secret byte when a secret crosses the 512-byt
             @memset(&msg, 'a');
             msg[offset - 1] = ' ';
             @memcpy(msg[offset..][0..shape.token.len], shape.token);
-            const record = formatRecord(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", &msg);
+            const record = formatRecordWithPcOffset(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", &msg, null);
             var window: usize = 0;
             while (window + 6 <= shape.body.len) : (window += 1) {
                 if (std.mem.find(u8, record, shape.body[window..][0..6]) != null) {
@@ -1110,7 +1093,7 @@ test "crash panic record leaves no secret byte when a key that a cut marker ends
             @memcpy(msg[offset..][0..cut_key.len], cut_key);
             @memcpy(msg[offset + cut_key.len ..][0..marker.len], marker);
             msg[offset + cut_key.len + marker.len] = ' ';
-            const record = formatRecord(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", &msg);
+            const record = formatRecordWithPcOffset(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", &msg, null);
             var window: usize = 0;
             while (window + 6 <= body.len) : (window += 1) {
                 if (std.mem.find(u8, record, body[window..][0..6]) != null) {
@@ -1134,7 +1117,7 @@ test "crash panic record leaves no secret byte when keys that cut markers end sh
         while (end + cut_key.len <= msg.len) : (end += cut_key.len) {
             @memcpy(msg[end..][0..cut_key.len], cut_key);
         }
-        const record = formatRecord(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", msg[0..end]);
+        const record = formatRecordWithPcOffset(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", msg[0..end], null);
         try std.testing.expect(std.mem.find(u8, record, "[redacted]...") != null);
         var window: usize = 0;
         while (window + 6 <= body.len) : (window += 1) {
@@ -1150,10 +1133,10 @@ test "crash panic record keeps the not-UTF-8 note and escapes quotes, controls, 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var buf: [record_buf_bytes]u8 = undefined;
-    const bad = formatRecord(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", "bad \xff byte");
+    const bad = formatRecordWithPcOffset(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", "bad \xff byte", null);
     try std.testing.expectEqualStrings(not_utf8_note, try fatalMessage(arena.allocator(), bad));
     const text = "say \"hi\"\n\x01 caf\xc3\xa9 tab\there";
-    const good = formatRecord(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", text);
+    const good = formatRecordWithPcOffset(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", text, null);
     try std.testing.expectEqualStrings(text, try fatalMessage(arena.allocator(), good));
 }
 

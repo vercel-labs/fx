@@ -9,7 +9,7 @@ const fmt_rt = @import("../shared/fmt_rt.zig");
 const recovery = @import("../recovery/recovery.zig");
 const types = @import("../shared/types.zig");
 
-pub const Kind = enum {
+const Kind = enum {
     sign_in,
     quota,
     /// A provider's daily limit. Waiting for its reset is the only retry, so

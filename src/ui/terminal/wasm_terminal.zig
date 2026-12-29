@@ -4,7 +4,7 @@ const terminal = @import("terminal.zig");
 extern "fx" fn fx_term_size(cols: *u16, rows: *u16) void;
 extern "fx" fn fx_term_poll_input(timeout_ms: i32) i32;
 
-pub const Size = struct {
+const Size = struct {
     cols: u16,
     rows: u16,
 };
