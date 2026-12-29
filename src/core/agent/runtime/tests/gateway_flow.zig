@@ -21904,6 +21904,102 @@ test "GPT-6.3 Astra's own block takes everything and no turn stays after it; ano
     }
 }
 
+/// Runs one Claude turn over `history`, whose first request compacts, and
+/// expects the provider's block to replace the older turns.
+fn expectClaudeBlockOver(history: []HistoryTurn) !void {
+    const compactor = @import("../../../compactor/compactor.zig");
+    const alloc = std.testing.allocator;
+    const model = "anthropic/claude-fable-5.2";
+    const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 32_000, .max_output_tokens = 4_000 } }};
+    const completions = [_]FakeCompletion{
+        .{ .content = "BLOCK", .provider_state_json = "[{\"type\":\"text\",\"offset\":0,\"length\":5,\"providerOptions\":{\"anthropic\":{\"type\":\"compaction\",\"signature\":\"sig\"}}}]", .finish_reason = .other },
+        .{ .content = "Done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    gateway.allow_compaction_reply_tail = true;
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &overrides;
+    hooks.capability_overrides = &overrides;
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.model = @constCast(model);
+    job.history = history;
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+    try expectBodyContains(&gateway, 0, "\"compaction\":{\"type\":\"summarize\"}");
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    var arena_state: std.heap.ArenaAllocator = .init(alloc);
+    defer arena_state.deinit();
+    const saved = try savedCompaction(&hooks);
+    try std.testing.expect((try compactor.providerBlock(arena_state.allocator(), saved.summary)) != null);
+}
+
+const SavedOutput = struct { text: []const u8, handle: ?[]const u8 };
+
+/// A finished turn that made one tool call per output; a result with a
+/// handle also returned images the session saved.
+fn turnWithResults(arena: Allocator, index: usize, answer: []const u8, outputs: []const SavedOutput) !HistoryTurn {
+    const calls = try arena.alloc(ToolCall, outputs.len);
+    const results = try arena.alloc(types.PersistedToolResult, outputs.len);
+    for (outputs, calls, results, 0..) |output, *call, *result, position| {
+        const id = try arena.print("call_{d}_{d}", .{ index, position });
+        call.* = toolCall(id, "read_file", "{\"path\":\"shot.png\"}");
+        result.* = .{
+            .tool_call_id = id,
+            .tool_name = @constCast("read_file"),
+            .status = .success,
+            .output = @constCast(output.text),
+            .output_bytes = output.text.len,
+            .stored_output_bytes = output.text.len,
+            .tool_image_handle = if (output.handle) |handle| @constCast(handle) else null,
+        };
+    }
+    const steps = try arena.alloc(types.ToolExecutionStep, 1);
+    steps[0] = .{ .tool_calls = calls, .tool_results = results };
+    return .{ .assistant = .{
+        .user = .{ .text = try arena.print("request {d}", .{index}) },
+        .assistant = @constCast(answer),
+        .execution = if (outputs.len == 0) .{} else .{ .tool_steps = steps },
+    } };
+}
+
+test "a provider compacts older turns whose tool result saved an image" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const pad = text_utils.repeat("a", 120_000);
+    var history: [5]HistoryTurn = undefined;
+    for (&history, 0..) |*turn, index| turn.* = try turnWithResults(arena, index, if (index == 0) pad else "ok", if (index == 0) &.{.{ .text = "shot.png", .handle = "image-result-a.txt" }} else &.{});
+    try expectClaudeBlockOver(&history);
+}
+
+test "a provider compacts any mix of older turns with and without saved tool images" {
+    const pad = text_utils.repeat("a", 120_000);
+    // The last one names its own handle already, as an older fx saved it.
+    const texts = [_][]const u8{ "", "plain output", "Saved images: fake", "Saved images: image-result-a.txt. Use read_tool_result with this handle to load them again.\nshot" };
+    const handles = [_]?[]const u8{ null, "image-result-a.txt", "image-result-b.txt" };
+    for (0..64) |seed| {
+        errdefer std.debug.print("saved image history seed={d}\n", .{seed});
+        var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const random = prng.random();
+        const history = try arena.alloc(HistoryTurn, random.intRangeAtMost(usize, 4, 9));
+        for (history, 0..) |*turn, index| {
+            var outputs: [3]SavedOutput = undefined;
+            const count = random.uintLessThan(usize, outputs.len + 1);
+            for (outputs[0..count]) |*output| output.* = .{
+                .text = texts[random.uintLessThan(usize, texts.len)],
+                .handle = handles[random.uintLessThan(usize, handles.len)],
+            };
+            turn.* = try turnWithResults(arena, index, if (index == 0) pad else "ok", outputs[0..count]);
+        }
+        try expectClaudeBlockOver(history);
+    }
+}
+
 test "provider compaction fit check discards block when active prompt or JSON escaping exceeds usable" {
     const compactor = @import("../../../compactor/compactor.zig");
     const alloc = std.testing.allocator;
