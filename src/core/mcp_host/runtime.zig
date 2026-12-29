@@ -3353,7 +3353,16 @@ pub const Runtime = struct {
     /// A sign-in's end: kept for `/trace` first (`sign_in_events`), so what the shell then
     /// says is already in the report.
     fn signInEnded(r: *Runtime, notice: Notice, reason: sign_in_events.Reason) void {
-        if (signInEvent(notice)) |event| sign_in_events.record(event.server, event.kind, reason);
+        if (signInEvent(notice)) |event| {
+            sign_in_events.record(event.server, event.kind, reason);
+            debug_trace.eventf(
+                "mcp",
+                "mcp_sign_in_ended",
+                .{},
+                "v=1 server={s} kind={s} reason={s}",
+                .{ event.server, @tagName(event.kind), reason.name() },
+            );
+        }
         r.notify(notice);
     }
 
@@ -4479,6 +4488,7 @@ fn describeFailure(why: []const u8) []const u8 {
         .{ "AccessDenied", "its command could not be run (permission denied)" },
         .{ "SslCertFileUnusable", tls_roots.unusable_file_text },
         .{ "CertificateBundleLoadFailure", tls_roots.load_failed_text },
+        .{ "TlsCertificateKeyUsageNotAllowed", tls_roots.cert_key_usage_text },
     };
     for (known) |entry| if (std.mem.eql(u8, entry[0], why)) return entry[1];
     return why;
