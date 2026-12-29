@@ -2319,7 +2319,15 @@ pub fn Runtime(comptime App: type) type {
             context: anytype,
             comptime edit: fn (@TypeOf(context), *App) anyerror!void,
         ) !void {
-            var scratch: HiddenDraftScratch = .{};
+            var scratch: HiddenDraftScratch = undefined;
+            scratch.picker.initInto();
+            scratch.gestures = .{};
+            scratch.input_limit_rejection = .{};
+            scratch.text_scalar = .{};
+            scratch.escape_decoder = .{};
+            scratch.skill_menu = if (HiddenDraftScratch.has_skills) .{} else {};
+            scratch.skill_menu_index = if (HiddenDraftScratch.has_skills) .{} else {};
+            scratch.skill_menu_index_ready = false;
             scratch.swap(app);
             var shown = composer_stash.State.capture(app.input_runtime.composerStashView());
             hidden.restore(app.alloc, app.input_runtime.composerStashView());
@@ -2518,7 +2526,10 @@ pub fn Runtime(comptime App: type) type {
             // paste markers are no key at all (`notAKey`).
             switch (resolved) {
                 .remapped_byte, .ignore => {},
-                .escape => disarmCtrlCExit(app, "semantic_action"),
+                .escape => {
+                    disarmCtrlCExit(app, "semantic_action");
+                    disarmWaitCardEnter(app, "escape");
+                },
                 else => if (!notAKey(resolved)) endArmedPresses(app, "semantic_action"),
             }
 
@@ -3048,19 +3059,51 @@ pub fn Runtime(comptime App: type) type {
             return false;
         }
 
-        /// Drops the one Enter that follows a card's answer, and only while the
-        /// view's own composer would take it. A prompt, the agent list or a
-        /// picker that opened in the meantime owns that Enter: after the card's
-        /// "Sign in", for example, the person's first Enter belongs to the
-        /// sign-in picker, not to the draft the card hid. Any key spends the
-        /// guard, so a later Enter is always the person's own.
+        /// Drops the Enter that follows a card's answer. When the composer
+        /// owns the keys, one Enter is dropped so it cannot submit the draft
+        /// the card hid. When the model picker or sign-in the card opened
+        /// holds the keys, Enter is dropped for the existing double-press
+        /// window from the answer, so a quick second Enter or a held key
+        /// cannot pick an unseen row; a deliberate Enter after the window
+        /// works. Any other key spends the guard, so a later Enter is the
+        /// person's own. A prompt or the agent list that opened meanwhile
+        /// keeps its own Enter, as before.
         pub fn dropEnterAfterCardAnswer(app: *App, agent: *AppAgent, byte: u8) bool {
+            return dropEnterAfterCardAnswerAt(app, agent, byte, io_mod.milliTimestamp());
+        }
+
+        /// `dropEnterAfterCardAnswer` with the caller's clock, for tests of
+        /// the double-press window without sleeping.
+        pub fn dropEnterAfterCardAnswerAt(app: *App, agent: *AppAgent, byte: u8, now_ms: i64) bool {
             if (comptime !@hasField(App, "wait_card_enter_guard")) return false;
-            const held_enter = app.wait_card_enter_guard.dropEnter(byte);
+            const guard = &app.wait_card_enter_guard;
+            if (!guard.armed) return false;
+            if (cardOpenedPickerOwnsKeys(app, agent)) {
+                if (!guard.dropEnterInWindow(byte, now_ms)) return false;
+                debug_trace.logf("input", "wait card enter dropped reason=card_picker_after_answer", .{});
+                return true;
+            }
+            const held_enter = guard.dropEnter(byte);
             if (!held_enter) return false;
             if (!composerOwnsKeys(app, agent)) return false;
             debug_trace.logf("input", "wait card enter dropped reason=draft_after_answer", .{});
             return true;
+        }
+
+        /// Whether the model picker or sign-in the card opened holds Enter.
+        /// The card records its picker target (`model_choice_target`) and its
+        /// sign-in target (`sign_in_target`) when its Change model or Sign in
+        /// opens one, so an unrelated prompt or picker is not this guard's.
+        fn cardOpenedPickerOwnsKeys(app: *App, agent: *AppAgent) bool {
+            if (comptime @hasField(App, "model_choice_target")) {
+                if (app.model_choice_target != null and completion_rt.hasModelQuery(app)) return true;
+            }
+            if (comptime @hasField(App, "sign_in_target")) {
+                if (app.sign_in_target != null and
+                    (composer_menus.signInPlace(app, agent) != .hidden or
+                        provider_picker_runtime.Runtime(App).hasQuery(app))) return true;
+            }
+            return false;
         }
 
         /// Whether an Enter now would be the view's own: no prompt, no agent
@@ -5727,12 +5770,20 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        /// Ends the armed Ctrl+C exit and both double-Esc gestures, as a key
-        /// the person pressed does.
+        /// Ends the armed Ctrl+C exit, both double-Esc gestures, and the
+        /// card's Enter guard, as a key the person pressed does.
         fn endArmedPresses(app: *App, reason: []const u8) void {
             disarmCtrlCExit(app, reason);
             if (disarmEscapeClear(app)) app.shell.render_requests.request(.footer);
             _ = disarmEscapeInterrupt(app, reason);
+            disarmWaitCardEnter(app, reason);
+        }
+
+        fn disarmWaitCardEnter(app: *App, reason: []const u8) void {
+            if (comptime !@hasField(App, "wait_card_enter_guard")) return;
+            if (!app.wait_card_enter_guard.armed) return;
+            app.wait_card_enter_guard.disarm();
+            debug_trace.logf("input", "wait card enter guard disarmed reason={s}", .{reason});
         }
 
         fn disarmEscapeClear(app: *App) bool {

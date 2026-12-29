@@ -184,6 +184,21 @@ pub const State = struct {
     /// that session.
     restore_on_pick: bool = false,
 
+    /// Initializes every field to its declared default in place without
+    /// materializing a full `State` aggregate or copying `agents_menu` or the
+    /// undefined scratch buffers.
+    pub fn initInto(self: *State) void {
+        const state_info = @typeInfo(State).@"struct";
+        inline for (state_info.field_names, state_info.field_types, state_info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "agents_menu") or
+                std.mem.eql(u8, field_name, "label_buf") or
+                std.mem.eql(u8, field_name, "subagent_wait_buf") or
+                std.mem.eql(u8, field_name, "group_id")) continue;
+            @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
+        }
+        self.agents_menu.initInto();
+    }
+
     pub fn deinit(self: *State, alloc: Allocator) void {
         self.seed.deinit(alloc);
         if (self.exit_handoff) |*handoff| handoff.deinit(alloc);

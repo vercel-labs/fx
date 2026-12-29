@@ -316,7 +316,7 @@ pub const Registry = struct {
         return .{ .parent_id = try alloc.dupe(u8, parent_id) };
     }
 
-    pub fn deinit(self: *Registry, alloc: Allocator) void {
+    pub noinline fn deinit(self: *Registry, alloc: Allocator) void {
         alloc.free(self.parent_id);
         for (self.children) |*child| child.deinit(alloc);
         if (self.children.len > 0) alloc.free(self.children);

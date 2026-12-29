@@ -1494,6 +1494,24 @@ pub const WorkerRuntime = struct {
     /// Presentation metadata only; all access is protected by worker_mutex.
     compaction_presentation: compaction_activity.State = .{},
 
+    /// Initializes every field to its declared default in place so callers do
+    /// not materialize a full `WorkerRuntime` aggregate with the large
+    /// `continue_selection` and `missing_model_wait` optional payloads.
+    pub fn initInto(self: *WorkerRuntime) void {
+        const runtime_info = @typeInfo(WorkerRuntime).@"struct";
+        inline for (runtime_info.field_names, runtime_info.field_types, runtime_info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "continue_selection") or
+                std.mem.eql(u8, field_name, "missing_model_wait")) continue;
+            if (comptime field_type == void) {
+                @field(self.*, field_name) = {};
+            } else {
+                @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
+            }
+        }
+        self.continue_selection = null;
+        self.missing_model_wait = null;
+    }
+
     pub fn beginCompactionActivity(self: *WorkerRuntime, origin: compaction_activity.Origin, turn_id: ?u64) compaction_activity.OperationId {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());

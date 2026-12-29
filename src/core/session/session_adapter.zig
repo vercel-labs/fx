@@ -83,6 +83,8 @@ const artifact_digest = @import("artifact_digest.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
 const model_provider = @import("../config/model_provider.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const fmt_rt = @import("../shared/fmt_rt.zig");
+const mem_utils = @import("../shared/mem_utils.zig");
 const history_range = @import("../shared/history_range.zig");
 const json_decode = @import("../shared/json_decode.zig");
 const continuation_rule = @import("../continuation/continuation.zig");
@@ -540,7 +542,7 @@ pub const Store = struct {
         defer peeked.deinit(alloc);
         const raw = peeked.state.title orelse return null;
         var scratch = std.heap.ArenaAllocator.init(alloc);
-        defer scratch.deinit();
+        defer mem_utils.deinit_arena(scratch);
         return try alloc.dupe(u8, try decodeSavedText(scratch.allocator(), raw));
     }
 
@@ -778,7 +780,7 @@ pub fn sessionFolder(store: *Store, alloc: Allocator, id: []const u8) !?[]u8 {
 
 fn sessionFolderIn(manager: *sm.Manager, alloc: Allocator, id: []const u8) !?[]u8 {
     var scratch = std.heap.ArenaAllocator.init(alloc);
-    defer scratch.deinit();
+    defer mem_utils.deinit_arena(scratch);
     const sa = scratch.allocator();
     const peeked = manager.peek(sa, id) catch |err| return switch (err) {
         error.NotFound, error.InvalidArgument => null,
@@ -805,7 +807,7 @@ pub fn readChild(store: *Store, alloc: Allocator, id: []const u8) !Resumed {
 /// Every turn and setting of peeked session `id`, as `fx session` shows it.
 fn detailOf(store: *Store, alloc: Allocator, id: []const u8, peeked: sm.Peeked) !Resumed {
     var scratch = std.heap.ArenaAllocator.init(alloc);
-    defer scratch.deinit();
+    defer mem_utils.deinit_arena(scratch);
     var restored = try settingsFrom(alloc, scratch.allocator(), peeked.state);
     defer restored.deinit(alloc);
     restored.history = try detailHistory(.{ .store = store, .id = id }, alloc);
@@ -944,7 +946,7 @@ fn v2Window(
     out: *std.ArrayList(session_store.SessionSummary),
 ) !void {
     var scratch = std.heap.ArenaAllocator.init(alloc);
-    defer scratch.deinit();
+    defer mem_utils.deinit_arena(scratch);
     const filter: sm.Filter = if (workspace) |root| .{ .workspace = root } else .all;
     // From the continuation's time with its ties: those v1 orders first
     // are dropped below.
@@ -1002,11 +1004,11 @@ const live_scan_page = 4096;
 /// traced. The caller frees the list with `deinit`.
 pub fn listLive(store: *Store, alloc: Allocator, workspace: ?[]const u8) !session_store.LiveSessionList {
     var list: session_store.LiveSessionList = .{ .arena = .init(alloc), .sessions = &.{} };
-    errdefer list.arena.deinit();
+    errdefer mem_utils.deinit_arena(list.arena);
     const arena = list.arena.allocator();
     var sessions: std.ArrayList(session_store.LiveSession) = .empty;
     var scratch = std.heap.ArenaAllocator.init(alloc);
-    defer scratch.deinit();
+    defer mem_utils.deinit_arena(scratch);
     const filter: sm.Filter = if (workspace) |root| .{ .workspace = root } else .all;
     var cursor: ?sm.ListCursor = null;
     while (true) {
@@ -1415,7 +1417,7 @@ pub fn recover(store: *Store, alloc: Allocator, id: []const u8) !Recovered {
     const copy = (try openRecoveryCopy(store, id)) orelse return salvageV1(store, alloc, id);
     defer copy.release();
     var scratch = std.heap.ArenaAllocator.init(alloc);
-    defer scratch.deinit();
+    defer mem_utils.deinit_arena(scratch);
     const sa = scratch.allocator();
     var restored = try restoreFrom(.{ .store = store, .id = copy.id(), .handle = copy }, alloc, sa, try copy.state(sa), null);
     defer restored.deinit(alloc);
@@ -1481,7 +1483,7 @@ const Forked = struct {
 /// the result.
 pub fn forkSession(store: *Store, alloc: Allocator, id: []const u8) !Forked {
     var scratch = std.heap.ArenaAllocator.init(alloc);
-    defer scratch.deinit();
+    defer mem_utils.deinit_arena(scratch);
     const sa = scratch.allocator();
     const peeked = try peekRootForFork(store, sa, id);
     const at: sm.ForkPoint = .{ .turn = latestForkTurn(peeked.state) };
@@ -1816,7 +1818,7 @@ fn doctorV1(store: *Store, alloc: Allocator, report: *Doctor, limit: usize, stop
             var peeked = peeked_value;
             defer peeked.deinit(alloc);
             var scratch = std.heap.ArenaAllocator.init(alloc);
-            defer scratch.deinit();
+            defer mem_utils.deinit_arena(scratch);
             const a = scratch.allocator();
             if (try parseV1Source(a, peeked.state.v1_source)) |source| {
                 if (source.keeps()) report.keeps_left_out += 1;
@@ -2219,7 +2221,7 @@ const BlobHost = struct {
         }
         const folder = movedFolder(kind) orelse return error.BlobNotFound;
         var key_buffer: [movedKeyMax]u8 = undefined;
-        const key = std.mem.print(&key_buffer, "{s}/{s}", .{ folder, name }) catch return error.BlobNotFound;
+        const key = fmt_rt.bufPrint(&key_buffer, "{s}/{s}", .{ folder, name }) catch return error.BlobNotFound;
         return host.moved.get(key) orelse error.BlobNotFound;
     }
 
@@ -2631,7 +2633,7 @@ pub const Session = struct {
     /// The settings a new session holds until its first turn.
     fn appendSeed(self: *Session, seed: Seed) !void {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         const a = arena.allocator();
         _ = try self.write(&.{
             .{ .set = .{ .key = .prefs, .value = try encodePreferences(a, seed.preferences, self.instructions) } },
@@ -2654,7 +2656,7 @@ pub const Session = struct {
             self.root = false;
             try self.openMoved();
             var scratch = std.heap.ArenaAllocator.init(alloc);
-            defer scratch.deinit();
+            defer mem_utils.deinit_arena(scratch);
             const state = try handle.state(scratch.allocator());
             self.last_turn = state.last_turn;
             // Every child starts with its preferences (`appendSeed`).
@@ -2683,7 +2685,7 @@ pub const Session = struct {
     /// The session's current preferences. Caller owns.
     pub fn currentPreferences(self: *Session, alloc: Allocator) !session_codec.DurableSessionPreferences {
         var scratch = std.heap.ArenaAllocator.init(alloc);
-        defer scratch.deinit();
+        defer mem_utils.deinit_arena(scratch);
         const state = try self.handle.state(scratch.allocator());
         return decodePreferences(alloc, state.prefs orelse return error.InvalidSessionFormat);
     }
@@ -2697,7 +2699,7 @@ pub const Session = struct {
         const owned = try self.alloc.dupe(u8, text);
         errdefer self.alloc.free(owned);
         var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         _ = try self.write(&.{.{ .set = .{ .key = .prefs, .value = try encodePreferences(arena.allocator(), preferences, owned) } }});
         if (self.instructions) |old| self.alloc.free(old);
         self.instructions = owned;
@@ -2888,7 +2890,7 @@ pub const Session = struct {
     fn writeHeld(self: *Session, admitted: Admitted, events: []const sm.Event) sm.AppendError!u64 {
         _ = admitted;
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
-        defer scratch.deinit();
+        defer mem_utils.deinit_arena(scratch);
         const a = scratch.allocator();
         // The open turn's cancel mark goes alone, live session or failed, so
         // it fits in its log's reserve on a full disk (D117,
@@ -2921,7 +2923,7 @@ pub const Session = struct {
     /// listed with the records it adds, in chunks as the move's are (D50).
     fn recordLines(self: *Session, a: Allocator, due: BlobHost.RecordsDue) sm.AppendError![]const sm.Event {
         const map_hash = try a.dupe(u8, &(try self.handle.putBlob(due.map_json)));
-        const value = try a.print("{{\"map\":\"{s}\"}}", .{map_hash});
+        const value = try fmt_rt.allocPrint(a, "{{\"map\":\"{s}\"}}", .{map_hash});
         var refs: std.ArrayList([]const u8) = .empty;
         try refs.ensureTotalCapacity(a, due.added.len + 1);
         for (due.added) |*hash| refs.appendAssumeCapacity(hash);
@@ -2955,7 +2957,7 @@ pub const Session = struct {
     pub fn draftFolder(self: *const Session, alloc: Allocator, workspace: []const u8) ![]u8 {
         if (self.saved()) return self.folderPath(alloc);
         var name_buf: [16]u8 = undefined;
-        const name = std.mem.print(&name_buf, "{x:0>16}", .{std.hash.Wyhash.hash(0, workspace)}) catch unreachable;
+        const name = fmt_rt.bufPrint(&name_buf, "{x:0>16}", .{std.hash.Wyhash.hash(0, workspace)}) catch unreachable;
         return profile_paths.rootPath(alloc, self.store.home, &.{ profile_paths.drafts_dir_name, name });
     }
 
@@ -3126,7 +3128,7 @@ pub const Session = struct {
         if (self.turn_open and !self.turn_stale) return;
         if (self.turn_open) try self.supersedeOpenTurn("failed_turn");
         var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         var batch: std.ArrayList(sm.Event) = .empty;
         defer batch.deinit(self.alloc);
         const marked = try self.openingLinesLocked(self.alloc, arena.allocator(), &batch, opener);
@@ -3320,7 +3322,7 @@ pub const Session = struct {
     /// or ended, or 0; `host_turn` is the host turn committed (`commitTurnOf`).
     fn commitTurnLocked(self: *Session, turn: types.HistoryTurn, language: types.ConversationLanguage, owner: u64, host_turn: u64) !void {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         const a = arena.allocator();
 
         const whole = savedExecutionOf(turn);
@@ -3571,7 +3573,7 @@ pub const Session = struct {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         const a = arena.allocator();
         try self.beginWriteLocked(0);
         const whole = saved_execution orelse execution;
@@ -3754,7 +3756,7 @@ pub const Session = struct {
         // the turn the record belongs to: its own first write takes it.
         if (!self.openTurnTakesLocked()) return false;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         const a = arena.allocator();
         var items: std.ArrayList(sm.Event) = .empty;
         try self.appendRecoveryItems(a, &items, record);
@@ -3940,7 +3942,7 @@ pub const Session = struct {
         defer self.mutex.unlock(io_mod.getIo());
         if (!self.openTurnTakesLocked()) return error.NoOpenTurn;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         const a = arena.allocator();
         _ = try self.write(&.{.{ .item = .{ .type = bridge_call_type, .data = try encodeBridgeCall(a, record) } }});
     }
@@ -4266,7 +4268,7 @@ pub const Session = struct {
         defer self.mutex.unlock(io_mod.getIo());
         if (!self.openTurnTakesLocked()) return error.NoOpenTurn;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         const a = arena.allocator();
         var label_buf: [types.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
         var out: std.Io.Writer.Allocating = .init(a);
@@ -4354,7 +4356,7 @@ pub const Session = struct {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         const accepted = try self.acceptedInputLine(arena.allocator(), text, images);
         _ = try self.write(&.{accepted.line});
         self.next_input_id = accepted.id +| 1;
@@ -4424,7 +4426,7 @@ pub const Session = struct {
     /// `giveBackOpenTurn`, with `mutex` held.
     fn giveBackOpenTurnLocked(self: *Session, text: []const u8, taken: ?u64) !u64 {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         const a = arena.allocator();
         const accepted = try self.acceptedInputLine(a, text, &.{});
         var inputs: std.ArrayList(sm.Event) = .empty;
@@ -4482,7 +4484,7 @@ pub const Session = struct {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         const events = try arena.allocator().alloc(sm.Event, ids.len);
         for (ids, events) |input_id, *event| event.* = .{ .input_withdrawn = .{ .id = input_id } };
         _ = try self.write(events);
@@ -4512,7 +4514,7 @@ pub const Session = struct {
     /// null when it keeps none: a snapshot an older fx wrote, or no memory.
     fn foldedOpenInputs(self: *Session) ?PendingInputsReader.Folded {
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
-        defer scratch.deinit();
+        defer mem_utils.deinit_arena(scratch);
         const state = self.handle.state(scratch.allocator()) catch return null;
         if (!state.inputs_known) return null;
         const inputs = self.alloc.alloc(FoldedInput, state.open_inputs.items.len) catch return null;
@@ -5042,9 +5044,9 @@ pub const Session = struct {
     fn continuedItem(a: Allocator, extends: bool, crashes: u8) !sm.Event {
         if (crashes == 0) return .{ .item = .{ .type = continued_type, .data = if (extends) continued_extends_data else "{}" } };
         const data = if (extends)
-            try a.print("{{\"extends\":true,\"crashes\":{d}}}", .{crashes})
+            try fmt_rt.allocPrint(a, "{{\"extends\":true,\"crashes\":{d}}}", .{crashes})
         else
-            try a.print("{{\"crashes\":{d}}}", .{crashes});
+            try fmt_rt.allocPrint(a, "{{\"crashes\":{d}}}", .{crashes});
         return .{ .item = .{ .type = continued_type, .data = data } };
     }
 
@@ -5054,7 +5056,7 @@ pub const Session = struct {
     /// stops the list there, as the progress rebuild does.
     fn baseIdentities(self: *Session, base: types.ExecutionMemory) !std.ArrayList(PieceIdentity) {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         const a = arena.allocator();
         var events: std.ArrayList(Event) = .empty;
         session_event.appendExecutionConversationEvents(a, &events, try self.withResultFiles(a, base)) catch |err| switch (err) {
@@ -5356,7 +5358,7 @@ pub const Session = struct {
         debug_trace.logf("session", "event=sessions_v2_turn_superseded session={s} reason={s}", .{ self.id(), reason });
         const was_continued = self.open_continued;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         const a = arena.allocator();
         const data = if (self.given_up_start) |start| try jsonValue(a, start) else "{}";
         _ = try self.write(try std.mem.concat(a, sm.Event, &.{ before, &.{
@@ -5415,7 +5417,7 @@ pub const Session = struct {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         const cut = retained_from orelse types.ContextHistoryCut{ .turns = self.turn_numbers.items.len };
         const first_kept = turnSlot(self.turn_numbers.items, cut.turns);
         var keep_from: ?u64 = null;
@@ -5513,7 +5515,7 @@ pub const Session = struct {
 
     pub fn setPreferences(self: *Session, preferences: session_codec.DurableSessionPreferences) !void {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         _ = try self.write(&.{.{ .set = .{ .key = .prefs, .value = try encodePreferences(arena.allocator(), preferences, self.instructions) } }});
     }
 
@@ -5523,7 +5525,7 @@ pub const Session = struct {
     /// order. Free with `freeChildren`.
     pub fn children(self: *Session, alloc: Allocator) ![]Child {
         var scratch = std.heap.ArenaAllocator.init(alloc);
-        defer scratch.deinit();
+        defer mem_utils.deinit_arena(scratch);
         const state = try self.handle.state(scratch.allocator());
         return childrenOf(alloc, &state);
     }
@@ -5597,7 +5599,7 @@ pub const Session = struct {
     /// owns it.
     pub fn clientPrompt(self: *Session, alloc: Allocator) !?[]u8 {
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
-        defer scratch.deinit();
+        defer mem_utils.deinit_arena(scratch);
         const sa = scratch.allocator();
         const raw = (try self.handle.state(sa)).client_prompt orelse return null;
         return try alloc.dupe(u8, try decodeSavedText(sa, raw));
@@ -5607,7 +5609,7 @@ pub const Session = struct {
     /// prompt again writes nothing.
     pub fn setClientPrompt(self: *Session, text: []const u8) !void {
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
-        defer scratch.deinit();
+        defer mem_utils.deinit_arena(scratch);
         try self.putSetting(scratch.allocator(), .client_prompt, try jsonString(scratch.allocator(), text));
     }
 
@@ -5615,7 +5617,7 @@ pub const Session = struct {
     /// JSON object, or null. Caller owns it.
     pub fn toolIdentities(self: *Session, alloc: Allocator) !?[]u8 {
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
-        defer scratch.deinit();
+        defer mem_utils.deinit_arena(scratch);
         const raw = (try self.handle.state(scratch.allocator())).tool_identities orelse return null;
         return try alloc.dupe(u8, raw);
     }
@@ -5624,7 +5626,7 @@ pub const Session = struct {
     /// record again writes nothing.
     pub fn setToolIdentities(self: *Session, record_json: []const u8) !void {
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
-        defer scratch.deinit();
+        defer mem_utils.deinit_arena(scratch);
         try self.putSetting(scratch.allocator(), .tool_identities, record_json);
     }
 
@@ -5656,7 +5658,7 @@ pub const Session = struct {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
-        defer scratch.deinit();
+        defer mem_utils.deinit_arena(scratch);
         const sa = scratch.allocator();
         var total = self.usage orelse try self.savedUsage(sa);
         const kept = self.providers orelse try self.savedProviders(sa);
@@ -5681,7 +5683,7 @@ pub const Session = struct {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
-        defer scratch.deinit();
+        defer mem_utils.deinit_arena(scratch);
         const sa = scratch.allocator();
         var total = self.usage orelse try self.savedUsage(sa);
         total.add(reply);
@@ -5743,7 +5745,7 @@ pub const Session = struct {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         const a = arena.allocator();
         var state = try self.handle.state(a);
         defer state.deinit(a);
@@ -5781,7 +5783,7 @@ pub const Session = struct {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         var scratch = std.heap.ArenaAllocator.init(alloc);
-        defer scratch.deinit();
+        defer mem_utils.deinit_arena(scratch);
         const sa = scratch.allocator();
         const state = try self.handle.state(sa);
         self.last_turn = state.last_turn;
@@ -5906,7 +5908,7 @@ pub const Session = struct {
         try replay(self.source(), alloc, .start, null, replay_sink);
         if (!damaged) return false;
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
-        defer scratch.deinit();
+        defer mem_utils.deinit_arena(scratch);
         const numbers = blk: {
             self.mutex.lockUncancelable(io_mod.getIo());
             defer self.mutex.unlock(io_mod.getIo());
@@ -6001,7 +6003,7 @@ pub const Session = struct {
     /// from its cut only (`Source.openCycleCut`).
     pub fn visitHistorySinceCompaction(self: *Session, alloc: Allocator, visitor: anytype) !CycleVisit {
         var scratch = std.heap.ArenaAllocator.init(alloc);
-        defer scratch.deinit();
+        defer mem_utils.deinit_arena(scratch);
         const state = try self.handle.state(scratch.allocator());
         const src = self.source();
         var sink: VisitorSink(@TypeOf(visitor), .skip) = .{ .alloc = alloc, .visitor = visitor };
@@ -6084,7 +6086,7 @@ pub const Session = struct {
     pub fn previousCompactionCursor(self: *Session, before: ?sm.Cursor) !PreviousCompaction {
         const end = before orelse {
             var scratch = std.heap.ArenaAllocator.init(self.alloc);
-            defer scratch.deinit();
+            defer mem_utils.deinit_arena(scratch);
             const state = try self.handle.state(scratch.allocator());
             const offset = state.compaction_offset orelse return .{ .cursor = null };
             return .{ .cursor = .{ .offset = offset, .seq = state.last_compaction_seq orelse return error.InvalidSessionFormat } };
@@ -6174,7 +6176,7 @@ pub const Session = struct {
         // and only the report lines stay in `arena`. A report item's data
         // lives only while its line is read.
         var piece_arena = std.heap.ArenaAllocator.init(src.store.manager.gpa);
-        defer piece_arena.deinit();
+        defer mem_utils.deinit_arena(piece_arena);
         var first_page = true;
         while (true) {
             var page = src.read(src.store.manager.gpa, from, replay_page_lines) catch |err| {
@@ -6342,7 +6344,7 @@ pub const Session = struct {
         errdefer copy.destroyInner();
         try copy.openMoved();
         var arena = std.heap.ArenaAllocator.init(alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         const state = try handle.state(arena.allocator());
         copy.last_turn = state.last_turn;
         copy.opened_last_seq = state.last_seq;
@@ -6373,7 +6375,7 @@ pub const Session = struct {
     /// What a host shows about the open session.
     pub fn info(self: *Session, alloc: Allocator) !Info {
         var scratch = std.heap.ArenaAllocator.init(alloc);
-        defer scratch.deinit();
+        defer mem_utils.deinit_arena(scratch);
         const sa = scratch.allocator();
         const st = try self.handle.state(sa);
         const title = if (st.title) |raw| try alloc.dupe(u8, try decodeSavedText(sa, raw)) else null;
@@ -6421,7 +6423,7 @@ pub const Session = struct {
     /// `tests/tla/session_manager/MoveSideFiles.tla` checks; returns how many bodies moved.
     fn moveOut(self: *Session, side: *io_mod.VerifiedDir) !usize {
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
-        defer scratch.deinit();
+        defer mem_utils.deinit_arena(scratch);
         const lines = try sideFileLines(scratch.allocator(), self.handle, side, &moved_body_folders, &.{}, &.{});
         {
             self.mutex.lockUncancelable(io_mod.getIo());
@@ -6460,7 +6462,7 @@ pub const Session = struct {
     /// Reads the map a moved session's old names resolve through, once.
     fn loadMovedMap(self: *Session) !void {
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
-        defer scratch.deinit();
+        defer mem_utils.deinit_arena(scratch);
         const sa = scratch.allocator();
         const raw = (try self.handle.state(sa)).moved_files orelse return;
         const map_hash = try decodeMapRef(sa, raw);
@@ -6488,7 +6490,7 @@ pub const Session = struct {
     /// the move's.
     fn loadRecords(self: *Session) !void {
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
-        defer scratch.deinit();
+        defer mem_utils.deinit_arena(scratch);
         const sa = scratch.allocator();
         const raw = (try self.handle.state(sa)).compaction_records orelse return;
         const map_hash = try decodeMapRef(sa, raw);
@@ -6568,7 +6570,7 @@ fn sideFileLines(a: Allocator, handle: sm.Session, side: *io_mod.VerifiedDir, fo
     const map_hash = try a.dupe(u8, &(try handle.putBlob(map_json.written())));
 
     var events: std.ArrayList(sm.Event) = .empty;
-    const value = try a.print("{{\"map\":\"{s}\"}}", .{map_hash});
+    const value = try fmt_rt.allocPrint(a, "{{\"map\":\"{s}\"}}", .{map_hash});
     // One line per chunk of blobs keeps each line well under the limit;
     // the last one names the map, so the value is the same on each.
     var refs: std.ArrayList([]const u8) = .empty;
@@ -6620,7 +6622,7 @@ fn listFolder(a: Allocator, handle: sm.Session, side: *io_mod.VerifiedDir, folde
             continue;
         }
         // check_alloc_literals: `a` is an arena: both callers of `sideFileLines`, which passes it here, give one.
-        try bodies.append(a, .{ .dir = dir, .name = try a.dupe(u8, entry.name), .key = try a.print("{s}/{s}", .{ folder, entry.name }) });
+        try bodies.append(a, .{ .dir = dir, .name = try a.dupe(u8, entry.name), .key = try fmt_rt.allocPrint(a, "{s}/{s}", .{ folder, entry.name }) });
     }
 }
 
@@ -6989,7 +6991,7 @@ const Source = struct {
         var next_turn: ?u64 = null;
         var from: sm.From = .{ .at = line };
         var piece_arena = std.heap.ArenaAllocator.init(src.store.manager.gpa);
-        defer piece_arena.deinit();
+        defer mem_utils.deinit_arena(piece_arena);
         while (true) {
             var page = try src.read(src.store.manager.gpa, from, replay_page_lines);
             defer page.deinit();
@@ -7217,7 +7219,7 @@ pub fn writeUndeliveredPromptPrefix(writer: *std.Io.Writer, prompt_count: usize)
     if (prompt_count == 1) {
         try writer.writeAll("1 prompt you sent before fx stopped was not delivered");
     } else {
-        try writer.print("{d} prompts you sent before fx stopped were not delivered", .{prompt_count});
+        try fmt_rt.print(writer, "{d} prompts you sent before fx stopped were not delivered", .{prompt_count});
     }
 }
 
@@ -7225,7 +7227,8 @@ pub fn writeUndeliveredPromptPrefix(writer: *std.Io.Writer, prompt_count: usize)
 pub fn formatPendingRestoreFailedNotice(alloc: Allocator, err: anyerror) Allocator.Error![]u8 {
     if (comptime !durable_sessions_enabled) return alloc.dupe(u8, "");
     var plain_buf: [96]u8 = undefined;
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "Couldn't restore prompts sent before fx stopped: {s}.",
         .{types.plainErrorText(@errorName(err), &plain_buf)},
     );
@@ -7339,14 +7342,14 @@ const LeftOut = struct {
         const why = try entry.reason(alloc);
         defer alloc.free(why);
         if (std.mem.eql(u8, entry.member, root_id))
-            return alloc.print("This session was converted without {s} because {s}. Its earlier folder ~/.fx/sessions/{s} keeps it.", .{ entry.file, why, entry.member });
-        return alloc.print("This session was converted without {s} of its subagent {s} because {s}. Its earlier folder ~/.fx/sessions/{s} keeps it.", .{ entry.file, entry.member, why, entry.member });
+            return fmt_rt.allocPrint(alloc, "This session was converted without {s} because {s}. Its earlier folder ~/.fx/sessions/{s} keeps it.", .{ entry.file, why, entry.member });
+        return fmt_rt.allocPrint(alloc, "This session was converted without {s} of its subagent {s} because {s}. Its earlier folder ~/.fx/sessions/{s} keeps it.", .{ entry.file, entry.member, why, entry.member });
     }
 
     /// Why the copy left it out, as a clause. Caller owns it.
     pub fn reason(entry: LeftOut, alloc: Allocator) ![]u8 {
         return switch (entry.cause) {
-            .too_large => alloc.print("it is {d} bytes, more than the {d} the new store keeps in one file", .{ entry.bytes, sm.max_blob_bytes }),
+            .too_large => fmt_rt.allocPrint(alloc, "it is {d} bytes, more than the {d} the new store keeps in one file", .{ entry.bytes, sm.max_blob_bytes }),
             .not_regular => alloc.dupe(u8, "it is not a file or folder"),
             .unreadable => alloc.dupe(u8, "it can't be read"),
             .too_deep => alloc.dupe(u8, "it is nested deeper than the copy goes"),
@@ -7534,7 +7537,7 @@ const Conversion = struct {
         defer session.dropImport();
         errdefer c.discardStaging(&id);
         var arena = std.heap.ArenaAllocator.init(c.alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         var registry = try child_state.Registry.init(arena.allocator(), &id);
         try c.writeMember(session, &member, locked, .{ .root = .{ .registry = &registry, .has_log = &.{} } }, &.{}, 0);
         try session.handle.publishImport();
@@ -7584,7 +7587,7 @@ const Conversion = struct {
         var it = source.dir.iterate();
         while (it.next(io) catch |err| return c.leaveOut(root_id, member_id, path, .unreadable, err)) |entry| {
             var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            const sub = std.mem.print(&buffer, "{s}/{s}", .{ path, entry.name }) catch return conversionStorageFailed("terminal", error.NameTooLong);
+            const sub = fmt_rt.bufPrint(&buffer, "{s}/{s}", .{ path, entry.name }) catch return conversionStorageFailed("terminal", error.NameTooLong);
             switch (entry.kind) {
                 .directory => {
                     if (depth + 1 == max_copy_depth) {
@@ -7704,7 +7707,7 @@ const Conversion = struct {
                 const stat = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |err|
                     return c.refuse(root_id, locked.id, "{s}/{s} can't be read ({s})", .{ folder, entry.name, @errorName(err) });
                 if (stat.size <= sm.max_blob_bytes) continue;
-                const file = try c.alloc.print("{s}/{s}", .{ folder, entry.name });
+                const file = try fmt_rt.allocPrint(c.alloc, "{s}/{s}", .{ folder, entry.name });
                 try c.addLeftOut(locked.id, file, stat.size, .too_large);
                 debug_trace.logf("convert", "action=LeftOut session={s} member={s} file={s} bytes={d} limit={d}", .{ root_id, locked.id, file, stat.size, sm.max_blob_bytes });
             }
@@ -7770,7 +7773,7 @@ const Conversion = struct {
             if (artifact_digest.handleMatchesContentDigest(name, suffix, hash.finalResult())) return;
             break :why "not the bytes its name records";
         };
-        const file = try c.alloc.print("{s}/{s}", .{ folder, name });
+        const file = try fmt_rt.allocPrint(c.alloc, "{s}/{s}", .{ folder, name });
         try c.addLeftOut(locked.id, file, 0, .unavailable);
         debug_trace.logf("convert", "action=LeftOut session={s} member={s} file={s} reason=\"{s}\"", .{ root_id, locked.id, file, why });
     }
@@ -7837,7 +7840,7 @@ const Conversion = struct {
         };
         defer peeked.deinit(c.alloc);
         var scratch = std.heap.ArenaAllocator.init(c.alloc);
-        defer scratch.deinit();
+        defer mem_utils.deinit_arena(scratch);
         const a = scratch.allocator();
         const source = try parseV1Source(a, peeked.state.v1_source);
         const unchanged = if (source) |known| std.mem.eql(u8, known.fingerprint.text, &(try v1_conversion.fingerprintOf(a, &locked.dir))) else false;
@@ -7860,7 +7863,7 @@ const Conversion = struct {
     /// the first of them named in `records`.
     fn writeMember(c: *Conversion, session: *Session, member: *const v1_conversion.Member, locked: *v1_conversion.Locked, role: Role, records: []const V1Source.Record, left_out_total: usize) !void {
         var arena = std.heap.ArenaAllocator.init(c.alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         const a = arena.allocator();
         var newest = member.created_ms;
         // The v2 turn of each of the member's turns, for `keep_from`.
@@ -7869,7 +7872,7 @@ const Conversion = struct {
         // Each turn is encoded in its own scratch, so a long session never
         // holds every turn's encoding at once (D62).
         var step_arena = std.heap.ArenaAllocator.init(c.alloc);
-        defer step_arena.deinit();
+        defer mem_utils.deinit_arena(step_arena);
         for (member.steps) |step| {
             _ = step_arena.reset(.retain_capacity);
             const sa = step_arena.allocator();
@@ -8008,7 +8011,7 @@ fn parseV1Source(a: Allocator, raw: ?[]const u8) Allocator.Error!?V1Source {
 fn cleanLeftovers(store: *Store, alloc: Allocator, root_id: []const u8, state: *const sm.State) void {
     if (state.v1_source == null) return;
     var scratch = std.heap.ArenaAllocator.init(alloc);
-    defer scratch.deinit();
+    defer mem_utils.deinit_arena(scratch);
     const a = scratch.allocator();
     var ids: std.ArrayList([]const u8) = .empty;
     var sources: std.ArrayList(?[]const u8) = .empty;
@@ -8175,7 +8178,7 @@ pub fn convertAll(store: *Store, alloc: Allocator) !ConvertReport {
         } else |err| switch (err) {
             error.NotFound, error.InvalidArgument => {},
             else => {
-                try report.skip(alloc, id, "InvalidSessionFormat", std.mem.print(&reason, "the new store can't read its copy ({s})", .{@errorName(err)}) catch null);
+                try report.skip(alloc, id, "InvalidSessionFormat", fmt_rt.bufPrint(&reason, "the new store can't read its copy ({s})", .{@errorName(err)}) catch null);
                 continue;
             },
         }
@@ -8197,7 +8200,7 @@ pub fn convertAll(store: *Store, alloc: Allocator) !ConvertReport {
                 continue;
             },
             else => {
-                try report.skip(alloc, id, "InvalidSessionFormat", std.mem.print(&reason, "the conversion failed ({s})", .{@errorName(err)}) catch null);
+                try report.skip(alloc, id, "InvalidSessionFormat", fmt_rt.bufPrint(&reason, "the conversion failed ({s})", .{@errorName(err)}) catch null);
                 continue;
             },
         };
@@ -8297,26 +8300,26 @@ fn strayReason(store: *Store, alloc: Allocator, stray: v1_conversion.Stray) !Str
         var peeked = peeked_value;
         defer peeked.deinit(alloc);
         var scratch = std.heap.ArenaAllocator.init(alloc);
-        defer scratch.deinit();
+        defer mem_utils.deinit_arena(scratch);
         const source = try parseV1Source(scratch.allocator(), peeked.state.v1_source);
         return .{ .reason = try convertedReason(alloc, source), .keeps = if (source) |known| known.keeps() else false };
     } else |err| switch (err) {
         error.NotFound, error.InvalidArgument => {},
         error.OutOfMemory => return err,
-        else => return .{ .reason = try alloc.print("fx can't read its converted copy ({s}), so this folder stays as it is", .{@errorName(err)}) },
+        else => return .{ .reason = try fmt_rt.allocPrint(alloc, "fx can't read its converted copy ({s}), so this folder stays as it is", .{@errorName(err)}) },
     }
     const parent = stray.parent orelse return .{ .reason = try alloc.dupe(u8, "it names no parent session, so no fx opens it") };
     return .{ .reason = try switch (stray.parent_kind) {
-        .child => alloc.print("it is a subagent of the earlier subagent {s}, which no fx opens", .{parent}),
-        .unreadable => alloc.print("its parent session {s} can't be read, so it stays with it", .{parent}),
+        .child => fmt_rt.allocPrint(alloc, "it is a subagent of the earlier subagent {s}, which no fx opens", .{parent}),
+        .unreadable => fmt_rt.allocPrint(alloc, "its parent session {s} can't be read, so it stays with it", .{parent}),
         .absent => if (store.manager.peek(alloc, parent)) |peeked_value| blk: {
             var peeked = peeked_value;
             defer peeked.deinit(alloc);
             break :blk switch (peeked.role) {
-                .child => alloc.print("it is a subagent of the earlier subagent {s}, which no fx opens", .{parent}),
-                .root => alloc.print("its parent {s} does not list it, so no fx opens it", .{parent}),
+                .child => fmt_rt.allocPrint(alloc, "it is a subagent of the earlier subagent {s}, which no fx opens", .{parent}),
+                .root => fmt_rt.allocPrint(alloc, "its parent {s} does not list it, so no fx opens it", .{parent}),
             };
-        } else |_| alloc.print("its parent session {s} is gone, so no fx opens it", .{parent}),
+        } else |_| fmt_rt.allocPrint(alloc, "its parent session {s} is gone, so no fx opens it", .{parent}),
     } };
 }
 
@@ -8325,8 +8328,8 @@ fn strayReason(store: *Store, alloc: Allocator, stray: v1_conversion.Stray) !Str
 fn convertedReason(alloc: Allocator, source: ?V1Source) ![]u8 {
     const known = source orelse V1Source{};
     const count = known.leftOutCount();
-    if (count == 1 and known.left_out.len == 1) return alloc.print("fx converted it already without {s}, so this folder keeps it", .{known.left_out[0].file.text});
-    if (count > 0) return alloc.print("fx converted it already without {d} of its files, so this folder keeps them", .{count});
+    if (count == 1 and known.left_out.len == 1) return fmt_rt.allocPrint(alloc, "fx converted it already without {s}, so this folder keeps it", .{known.left_out[0].file.text});
+    if (count > 0) return fmt_rt.allocPrint(alloc, "fx converted it already without {d} of its files, so this folder keeps them", .{count});
     return alloc.dupe(u8, "fx converted it already, so anything an older fx added since stays only in this folder");
 }
 
@@ -8464,7 +8467,7 @@ fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, nu
             return error.InvalidSessionFormat;
         };
         var line_arena = std.heap.ArenaAllocator.init(src.store.manager.gpa);
-        defer line_arena.deinit();
+        defer mem_utils.deinit_arena(line_arena);
         const compacted = try decodeCompacted(line_arena.allocator(), data);
         const line_turn = page.entries[0].body.?.compacted.turn;
         try history.ensureUnusedCapacity(alloc, 1);
@@ -8651,7 +8654,7 @@ const DetailSink = struct {
 
     fn summary(sink: *DetailSink, data: []const u8) !void {
         var arena = std.heap.ArenaAllocator.init(sink.alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         const compacted = try decodeCompacted(arena.allocator(), data);
         const text = try sink.alloc.dupe(u8, compacted.summary.text);
         errdefer sink.alloc.free(text);
@@ -8663,6 +8666,14 @@ const DetailSink = struct {
         sink.compactions += 1;
     }
 };
+
+inline fn failResumed(err: anytype) @TypeOf(err)!Resumed {
+    return @errorCast(failResumedDynamic(err));
+}
+
+noinline fn failResumedDynamic(err: anyerror) anyerror!Resumed {
+    return err;
+}
 
 /// Moves `restored` into v1's `DurableSessionState` with its stored title;
 /// `restored` keeps only what it still owns. `origin_workspace` is the
@@ -8676,7 +8687,7 @@ fn resumedOf(alloc: Allocator, restored: *Restored, id: []const u8, origin_works
     const workspace_copy = try alloc.dupe(u8, workspace);
     errdefer alloc.free(workspace_copy);
     // Every session starts with its preferences (`create`).
-    const preferences = restored.preferences orelse return error.InvalidSessionFormat;
+    const preferences = restored.preferences orelse return failResumed(error.InvalidSessionFormat);
     restored.preferences = null;
     const resumed: Resumed = .{
         .state = .{
@@ -8849,17 +8860,34 @@ const HeldTurn = struct {
     kept: bool = false,
 };
 
+/// Stack-backed optional `HeldTurn` so `null` initialization and clearing do
+/// not materialize a zeroed `?HeldTurn` constant in rodata.
+const HeldTurnSlot = struct {
+    storage: *HeldTurn,
+    value: ?*HeldTurn = null,
+
+    fn set(self: *HeldTurnSlot, turn: HeldTurn) void {
+        self.storage.* = turn;
+        self.value = self.storage;
+    }
+
+    fn clear(self: *HeldTurnSlot) void {
+        self.value = null;
+    }
+};
+
 /// Hands `held` to `sink`, which takes it even on failure, and clears it.
-fn sinkHeld(sink: ReplaySink, held: *?HeldTurn) !void {
-    const value = held.* orelse return;
-    held.* = null;
+fn sinkHeld(sink: ReplaySink, held: *HeldTurnSlot) !void {
+    const ptr = held.value orelse return;
+    const value = ptr.*;
+    held.clear();
     countKept(sink, value.kept);
     try sink.turn(value.turn, value.number);
 }
 
 /// Ends the wait of the held turn, which nothing continued: hands it to
 /// `sink` as it is, then the summaries read while it waited.
-fn releaseHeld(sink: ReplaySink, held: *?HeldTurn, waiting: *WaitingSummaries) !void {
+fn releaseHeld(sink: ReplaySink, held: *HeldTurnSlot, waiting: *WaitingSummaries) !void {
     try sinkHeld(sink, held);
     try waiting.flush(sink);
 }
@@ -8879,7 +8907,7 @@ const WaitingSummaries = struct {
     }
 
     fn deinit(self: *WaitingSummaries) void {
-        self.arena.deinit();
+        mem_utils.deinit_arena(self.arena);
     }
 
     fn waits(self: *const WaitingSummaries) bool {
@@ -8900,10 +8928,11 @@ const WaitingSummaries = struct {
 
 /// Frees the held turn a continuation in the copy format replaced, once that
 /// continuation ended without a supersede, and clears it.
-fn dropReplaced(alloc: Allocator, replaced: *?HeldTurn) void {
-    const value = replaced.* orelse return;
-    replaced.* = null;
-    types.freeHistoryTurn(alloc, value.turn);
+fn dropReplaced(alloc: Allocator, replaced: *HeldTurnSlot) void {
+    const ptr = replaced.value orelse return;
+    const turn = ptr.turn;
+    replaced.clear();
+    types.freeHistoryTurn(alloc, turn);
 }
 
 /// Whether a continuation's marker says its yielded turn's pieces are in the
@@ -8938,14 +8967,15 @@ const JoinedTurn = struct {
 /// continues one: they merge into one turn, numbered as the held turn is
 /// (RULES A4), and `held` is cleared. Otherwise `turn` and `number` are
 /// returned as they are.
-fn joinHeld(alloc: Allocator, held: *?HeldTurn, continues_held: *bool, turn: types.HistoryTurn, number: ?u64) !JoinedTurn {
+fn joinHeld(alloc: Allocator, held: *HeldTurnSlot, continues_held: *bool, turn: types.HistoryTurn, number: ?u64) !JoinedTurn {
     if (!continues_held.*) return .{ .turn = turn, .number = number };
     continues_held.* = false;
-    const value = held.* orelse {
+    const ptr = held.value orelse {
         types.freeHistoryTurn(alloc, turn);
         return error.InvalidConversationFrame;
     };
-    held.* = null;
+    const value = ptr.*;
+    held.clear();
     return .{ .turn = try mergeContinued(alloc, value.turn, turn), .number = value.number, .held_kept = value.kept };
 }
 
@@ -8969,7 +8999,7 @@ const StayingEnd = union(enum) {
 fn endStayingTurn(
     alloc: Allocator,
     sink: ReplaySink,
-    held: *?HeldTurn,
+    held: *HeldTurnSlot,
     waiting: *WaitingSummaries,
     continues_held: *bool,
     turn: types.HistoryTurn,
@@ -8991,7 +9021,7 @@ fn endStayingTurn(
             countKept(sink, kept or joined.held_kept);
             try sink.turn(joined.turn, joined.number);
         },
-        .held => |fallback| held.* = .{ .turn = joined.turn, .number = joined.number orelse fallback, .kept = kept or joined.held_kept },
+        .held => |fallback| held.set(.{ .turn = joined.turn, .number = joined.number orelse fallback, .kept = kept or joined.held_kept }),
     }
 }
 
@@ -9229,6 +9259,7 @@ noinline fn replay(
     /// and each compaction's stored data where its line sits: `summary(data)`.
     sink: ReplaySink,
 ) !void {
+    @branchHint(.cold);
     if (comptime !durable_sessions_enabled) return;
     var builder = session_log.ConversationTurnBuilder.init(alloc);
     defer builder.deinit();
@@ -9243,15 +9274,17 @@ noinline fn replay(
     // the log before it, and whether its builder continues `held`.
     var extends = false;
     var continues_held = false;
-    var held: ?HeldTurn = null;
-    defer if (held) |value| types.freeHistoryTurn(alloc, value.turn);
+    var held_storage: HeldTurn = undefined;
+    var held: HeldTurnSlot = .{ .storage = &held_storage };
+    defer if (held.value) |value| types.freeHistoryTurn(alloc, value.turn);
     var waiting = WaitingSummaries.init(alloc);
     defer waiting.deinit();
     // The held turn a continuation in the copy format replaces, kept until
     // that continuation ends: one superseded, as a failed continuation is
     // (`Session.endFailedContinuation`), gives it back.
-    var replaced: ?HeldTurn = null;
-    defer if (replaced) |value| types.freeHistoryTurn(alloc, value.turn);
+    var replaced_storage: HeldTurn = undefined;
+    var replaced: HeldTurnSlot = .{ .storage = &replaced_storage };
+    defer if (replaced.value) |value| types.freeHistoryTurn(alloc, value.turn);
     // Whether reading passed the skipped line, the open turn's number, and
     // whether that compaction kept the open turn (`KeptTurns`).
     var passed_skip = false;
@@ -9260,15 +9293,15 @@ noinline fn replay(
     // The superseded kept turn a fresh copy may repeat, and whether the open
     // turn has its prompt, so the calls it saves decide (`KeptCopy`).
     var copy_arena = std.heap.ArenaAllocator.init(alloc);
-    defer copy_arena.deinit();
+    defer mem_utils.deinit_arena(copy_arena);
     var kept_copy: ?KeptCopy = null;
     var copy_prompt = false;
     var piece_arena = std.heap.ArenaAllocator.init(alloc);
-    defer piece_arena.deinit();
+    defer mem_utils.deinit_arena(piece_arena);
     // The open turn's calls saved as running, and the call ids its pieces
     // already answer or hold (D28).
     var turn_arena = std.heap.ArenaAllocator.init(alloc);
-    defer turn_arena.deinit();
+    defer mem_utils.deinit_arena(turn_arena);
     var running: std.ArrayList(session_event.ConversationToolCall) = .empty;
     var represented: std.ArrayList([]const u8) = .empty;
     // Each streamed prefix starts a new batch of calls. A finished step's
@@ -9432,7 +9465,7 @@ noinline fn replay(
                     if (kind == .user) {
                         const user = try src.withMovedImages(pa, try src.decodeUser(pa, data));
                         var continued_kept = false;
-                        if (held) |value| {
+                        if (held.value) |value| {
                             if (continues and std.mem.eql(u8, value.turn.interrupted.user.text, user.text)) {
                                 if (extends) {
                                     // Its pieces are the rest of the held turn: it takes its place at its end.
@@ -9442,8 +9475,8 @@ noinline fn replay(
                                     debug_trace.logf("session", "event=sessions_v2_replay_yielded session={s} turn={d} dropped=yielded_turn reason=continued", .{ src.id, value.number });
                                     continued_kept = value.kept;
                                     dropReplaced(alloc, &replaced);
-                                    replaced = value;
-                                    held = null;
+                                    replaced.set(value.*);
+                                    held.clear();
                                 }
                             }
                         }
@@ -9550,11 +9583,12 @@ noinline fn replay(
                         continues_held = false;
                         superseded = false;
                         // The held turn this copy replaced stands again.
-                        if (replaced) |value| {
-                            replaced = null;
-                            if (held == null) {
+                        if (replaced.value) |ptr| {
+                            const value = ptr.*;
+                            replaced.clear();
+                            if (held.value == null) {
                                 debug_trace.logf("session", "event=sessions_v2_replay_continuation_superseded session={s} turn={d} kept=held_turn", .{ src.id, value.number });
-                                held = value;
+                                held.set(value);
                             } else types.freeHistoryTurn(alloc, value.turn);
                         }
                         continue;
@@ -9592,7 +9626,7 @@ noinline fn replay(
                     // continuation, or while that continuation runs, waits with
                     // it: a later continuation still joins the stopped turn, and
                     // one fx gives up leaves the stopped turn before the summary.
-                    if (waiting.waits() or held != null or replaced != null) {
+                    if (waiting.waits() or held.value != null or replaced.value != null) {
                         try waiting.add(line.data);
                     } else try sink.summary(line.data);
                 },
@@ -9618,6 +9652,14 @@ noinline fn replay(
     if (!builder.isIdle()) debug_trace.logf("session", "event=sessions_v2_replay_open_turn session={s} dropped=unfinished_pieces", .{src.id});
 }
 
+inline fn failHistoryTurn(err: anytype) @TypeOf(err)!types.HistoryTurn {
+    return @errorCast(failHistoryTurnDynamic(err));
+}
+
+noinline fn failHistoryTurnDynamic(err: anyerror) anyerror!types.HistoryTurn {
+    return err;
+}
+
 /// `turn` with each stored result shown as v1 showed it: one the model saw
 /// cut keeps its preview, wrapped with its handle and stored size so the
 /// model knows where the rest is; one it saw whole gets its whole body back
@@ -9639,7 +9681,7 @@ fn presentStoredResults(src: Source, alloc: Allocator, turn: types.HistoryTurn) 
             try restoredTruncatedBody(src, alloc, handle, result.preview orelse "", result.stored_output_bytes, result.view_cap_bytes)
         else
             (storedBody(src, alloc, handle, result.stored_output_bytes) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
+                error.OutOfMemory => return failHistoryTurn(error.OutOfMemory),
                 else => blk: {
                     debug_trace.logf("session", "event=context_result_unavailable session={s} handle={s} err={s}; marking content unavailable", .{ src.id, handle, @errorName(err) });
                     result.truncated = true;
@@ -9806,7 +9848,7 @@ fn reparsedPrefix(alloc: Allocator, streamed: []const []const u8, encoded: []con
 fn samePiece(alloc: Allocator, streamed: []const u8, final: []const u8) bool {
     if (std.mem.eql(u8, streamed, final)) return true;
     var arena = std.heap.ArenaAllocator.init(alloc);
-    defer arena.deinit();
+    defer mem_utils.deinit_arena(arena);
     const a = arena.allocator();
     const x = withoutCreatedAt(a, streamed) catch return false;
     const y = withoutCreatedAt(a, final) catch return false;
@@ -9835,7 +9877,7 @@ fn answerRunning(
 ) !usize {
     if (running.len == 0) return 0;
     var arena = std.heap.ArenaAllocator.init(alloc);
-    defer arena.deinit();
+    defer mem_utils.deinit_arena(arena);
     const entries = try arena.allocator().alloc(session_codec.AnsweredRunning, running.len);
     for (running, entries) |call, *entry| {
         entry.* = .{
@@ -9960,7 +10002,7 @@ pub fn listRecentPage(
     var page = (try store.manager.recentPage(alloc, filter, limit, active_id)) orelse return null;
     defer page.deinit();
     var scratch = std.heap.ArenaAllocator.init(alloc);
-    defer scratch.deinit();
+    defer mem_utils.deinit_arena(scratch);
     var list: std.ArrayList(session_store.SessionSummary) = .empty;
     errdefer {
         for (list.items) |*summary| summary.deinit(alloc);
@@ -9994,7 +10036,7 @@ pub fn listSummariesWith(
         list.deinit(alloc);
     }
     var scratch = std.heap.ArenaAllocator.init(alloc);
-    defer scratch.deinit();
+    defer mem_utils.deinit_arena(scratch);
     if (cancel.load(.acquire)) return error.Cancelled;
     {
         // One read of the index, not one per page of it (D62).
@@ -10427,7 +10469,7 @@ fn takenReportData(a: Allocator, event: Event, author: types.MessageAuthor) !?[]
         else => return null,
     };
     const sender = (try agent_frame.reportSender(a, text)) orelse return null;
-    defer sender.deinit();
+    defer mem_utils.deinitParsed(sender);
     var out: std.Io.Writer.Allocating = .init(a);
     try std.json.Stringify.value(ChildReportData{ .child = sender.value.child_id, .work_id = sender.value.work_id }, .{}, &out.writer);
     return out.written();
@@ -10553,7 +10595,7 @@ fn parseOwnResend(arena: Allocator, data: []const u8) Allocator.Error!?OwnResend
 /// A `recovery` item's data for a saved record, in the form
 /// `parseRecoveryRecord` reads. Owned by `a`.
 fn recoveryRecordData(a: Allocator, record: [32]u8) ![]u8 {
-    return a.print("{{\"record\":\"{x}\"}}", .{&record});
+    return fmt_rt.allocPrint(a, "{{\"record\":\"{x}\"}}", .{&record});
 }
 
 /// The bytes of a `recovery` piece's record; null for a cleared one or one
@@ -10599,7 +10641,7 @@ const bridge_call_type = "mcp_bridge_call";
 fn encodeBridgeCall(a: Allocator, record: types.BridgeCallRecord) ![]u8 {
     if (!types.validBridgeCallRecord(record)) return error.InvalidBridgeCall;
     var out: std.Io.Writer.Allocating = .init(a);
-    errdefer out.deinit();
+    errdefer mem_utils.deinit_writer_allocating(&out);
     try text_utils.writeJsonCompact(record, &out.writer);
     return try out.toOwnedSlice();
 }
@@ -10655,7 +10697,7 @@ fn encodeCancelledCommand(a: Allocator, event: Event) !?[]u8 {
     const call_id = interruption.cancelled_command_call_id orelse return null;
     if (call_id.len == 0 or call_id.len > session_event.max_conversation_identity_bytes) return error.InvalidConversationFrame;
     var out: std.Io.Writer.Allocating = .init(a);
-    errdefer out.deinit();
+    errdefer mem_utils.deinit_writer_allocating(&out);
     try std.json.Stringify.value(CancelledCommandData{ .call_id = call_id }, .{}, &out.writer);
     return try out.toOwnedSlice();
 }
@@ -10753,7 +10795,7 @@ fn encodeCancelledWait(a: Allocator, event: Event) !?[]u8 {
         names = null;
     };
     var out: std.Io.Writer.Allocating = .init(a);
-    errdefer out.deinit();
+    errdefer mem_utils.deinit_writer_allocating(&out);
     try std.json.Stringify.value(CancelledWaitData{ .call_id = call_id, .subagents = names }, .{ .emit_null_optional_fields = false }, &out.writer);
     return try out.toOwnedSlice();
 }
@@ -10806,7 +10848,7 @@ fn encodeSubagentStarted(a: Allocator, event: Event) !?[]u8 {
     if (!result.subagent_started) return null;
     if (result.call_id.len == 0 or result.call_id.len > session_event.max_conversation_identity_bytes) return error.InvalidConversationFrame;
     var out: std.Io.Writer.Allocating = .init(a);
-    errdefer out.deinit();
+    errdefer mem_utils.deinit_writer_allocating(&out);
     try std.json.Stringify.value(SubagentStartedData{ .call_id = result.call_id }, .{}, &out.writer);
     return try out.toOwnedSlice();
 }
@@ -10861,7 +10903,7 @@ fn encodeOpenedRecord(a: Allocator, event: Event) !?[]u8 {
     const record = result.opened_record orelse return null;
     if (result.call_id.len == 0 or result.call_id.len > session_event.max_conversation_identity_bytes) return error.InvalidConversationFrame;
     var out: std.Io.Writer.Allocating = .init(a);
-    errdefer out.deinit();
+    errdefer mem_utils.deinit_writer_allocating(&out);
     try std.json.Stringify.value(OpenedRecordData{ .call_id = result.call_id, .kind = @tagName(record.kind), .target = record.target }, .{}, &out.writer);
     return try out.toOwnedSlice();
 }
@@ -10919,7 +10961,7 @@ fn encodeToolDisplayOutput(a: Allocator, event: Event) !?[]u8 {
     if (result.preview) |preview| if (std.mem.eql(u8, display, preview)) return null;
     if (result.call_id.len == 0 or result.call_id.len > session_event.max_conversation_identity_bytes) return error.InvalidConversationFrame;
     var out: std.Io.Writer.Allocating = .init(a);
-    errdefer out.deinit();
+    errdefer mem_utils.deinit_writer_allocating(&out);
     try std.json.Stringify.value(ToolDisplayOutputData{ .call_id = result.call_id, .display_output = display }, .{}, &out.writer);
     return try out.toOwnedSlice();
 }
@@ -10961,7 +11003,7 @@ const ToolResultViewCapData = struct { call_id: []const u8, cap_bytes: usize };
 
 fn encodeToolResultViewCapData(a: Allocator, data: ToolResultViewCapData) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(a);
-    errdefer out.deinit();
+    errdefer mem_utils.deinit_writer_allocating(&out);
     try std.json.Stringify.value(data, .{}, &out.writer);
     return try out.toOwnedSlice();
 }
@@ -11084,7 +11126,7 @@ fn encodeFileReview(a: Allocator, event: Event) !?[]u8 {
     const lifecycle_id = presentation.lifecycle_id orelse return error.InvalidConversationFrame;
     try session_event.validateCommittedFileReview(result.call_id, lifecycle_id, rows);
     var out: std.Io.Writer.Allocating = .init(a);
-    errdefer out.deinit();
+    errdefer mem_utils.deinit_writer_allocating(&out);
     try std.json.Stringify.value(FileReview{ .call_id = result.call_id, .lifecycle_id = PersistedToolLifecycleId.from(lifecycle_id), .rows = rows }, .{}, &out.writer);
     return try out.toOwnedSlice();
 }
@@ -11140,7 +11182,7 @@ const blob_ref_prefix = "{\"" ++ blob_ref_key ++ "\":\"";
 /// A large piece's data in the log: a reference to the blob that holds its
 /// bytes, in the form `blobRefOf` reads. Owned by `a`.
 fn blobRefData(a: Allocator, hash: []const u8) ![]u8 {
-    return a.print("{{\"{s}\":\"{s}\"}}", .{ blob_ref_key, hash });
+    return fmt_rt.allocPrint(a, "{{\"{s}\":\"{s}\"}}", .{ blob_ref_key, hash });
 }
 
 /// The blob a large piece's data refers to (`itemAs`), or null for a piece
@@ -11293,11 +11335,11 @@ fn listPending(a: Allocator, events: []const sm.Event, pending: []const BlobHost
 fn encodePiece(alloc: Allocator, event: Event) ![]u8 {
     try session_event.validateConversationEventShape(event, session_event.conversation_schema_version);
     var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
+    errdefer mem_utils.deinit_writer_allocating(&out);
     switch (event) {
         .user => |user| {
             var scratch = std.heap.ArenaAllocator.init(alloc);
-            defer scratch.deinit();
+            defer mem_utils.deinit_arena(scratch);
             try std.json.Stringify.value(try WireUser.of(scratch.allocator(), user), .{}, &out.writer);
         },
         .steering => |steering| try std.json.Stringify.value(session_event.ConversationText{ .text = steering.text }, .{}, &out.writer),
@@ -11884,7 +11926,7 @@ const WireUser = struct {
 
 fn jsonValue(alloc: Allocator, value: anytype) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
+    errdefer mem_utils.deinit_writer_allocating(&out);
     try text_utils.writeJsonCompact(value, &out.writer);
     return out.toOwnedSlice();
 }
@@ -11908,7 +11950,7 @@ fn encodePreferences(alloc: Allocator, preferences: session_codec.DurableSession
         instructions: ?[]const u8,
     };
     var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
+    errdefer mem_utils.deinit_writer_allocating(&out);
     try std.json.Stringify.value(Saved{
         .provider = preferences.provider,
         .model = preferences.model,
@@ -11922,7 +11964,7 @@ fn encodePreferences(alloc: Allocator, preferences: session_codec.DurableSession
 
 fn decodePreferences(alloc: Allocator, raw: []const u8) !session_codec.DurableSessionPreferences {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     // v1's codec knows every field but a child's instructions.
     if (parsed.value == .object) _ = parsed.value.object.swapRemove(instructions_key);
     return session_codec.parse_preferences(alloc, parsed.value);
@@ -11930,8 +11972,8 @@ fn decodePreferences(alloc: Allocator, raw: []const u8) !session_codec.DurableSe
 
 /// A child's instructions from its `prefs`, or null. Caller owns.
 fn decodeInstructions(alloc: Allocator, raw: []const u8) !?[]u8 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
-    defer parsed.deinit();
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object) return error.InvalidSessionFormat;
     const value = parsed.value.object.get(instructions_key) orelse return null;
     if (value != .string) return error.InvalidSessionFormat;
@@ -11947,7 +11989,7 @@ fn decodeLanguage(arena: Allocator, raw: []const u8) !types.ConversationLanguage
 fn forkTitle(arena: Allocator, title: []const u8) ![]const u8 {
     const mark = " (fork)";
     if (std.mem.endsWith(u8, title, mark)) return title;
-    return arena.print("{s}" ++ mark, .{title});
+    return fmt_rt.allocPrint(arena, "{s}" ++ mark, .{title});
 }
 
 /// The title v1 derives from the first prompt of `history`, if any.

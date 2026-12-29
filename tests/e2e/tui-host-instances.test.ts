@@ -1796,7 +1796,9 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
           await session.sendText("OWED_MAIN start alpha");
           await session.waitForText("OWED_MAIN_DONE", 30_000);
           const card = await session.waitForPane(
-            (pane) => pane.includes("alpha: The provider rejected this request") && pane.includes("Stop alpha"),
+            (pane) =>
+              pane.includes("The provider rejected this request. What should fx do?") &&
+              pane.includes("Stop alpha"),
             30_000,
           );
           if (stopped) {

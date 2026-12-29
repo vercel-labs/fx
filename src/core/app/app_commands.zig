@@ -444,6 +444,7 @@ pub fn Handlers(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
         pub fn route(app: *App, cmd: []const u8) !void {
+            @branchHint(.cold);
             const handlers = commandHandlers(app);
             try command_router.route(app.slashRegistry(), &handlers, cmd);
         }

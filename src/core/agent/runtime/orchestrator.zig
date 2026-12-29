@@ -2101,7 +2101,7 @@ fn projected_read_tool_result_arguments(
     arguments_json: []const u8,
 ) Allocator.Error!?[]u8 {
     if (json_depth.exceedsDepth(arguments_json, json_depth.stringify_max_depth)) return null;
-    var parsed = std.json.parseFromSlice(
+    const parsed = std.json.parseFromSlice(
         std.json.Value,
         alloc,
         arguments_json,
@@ -2110,13 +2110,13 @@ fn projected_read_tool_result_arguments(
         error.OutOfMemory => error.OutOfMemory,
         else => null,
     };
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object or parsed.value.object.count() != 1) return null;
     if (parsed.value.object.get("request") == null) return null;
     const request = (try tool_args.unwrapRequest(parsed.arena.allocator(), parsed.value.object)) orelse return null;
 
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     text_utils.writeJsonCompact(std.json.Value{ .object = request }, &out.writer) catch
         return error.OutOfMemory;
     return try out.toOwnedSlice();
@@ -2155,13 +2155,13 @@ const LegacyTerminalCall = struct {
 };
 
 fn legacyTerminalAction(arguments_json: []const u8) ?[]const u8 {
-    var parsed = std.json.parseFromSlice(
+    const parsed = std.json.parseFromSlice(
         std.json.Value,
         std.heap.page_allocator,
         arguments_json,
         .{},
     ) catch return null;
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object) return null;
     const action = parsed.value.object.get("action") orelse return null;
     if (action != .string) return null;
@@ -2192,7 +2192,7 @@ fn projectLegacyTerminalExecArguments(
     arguments_json: []const u8,
 ) Allocator.Error!?[]u8 {
     if (json_depth.exceedsDepth(arguments_json, json_depth.stringify_max_depth)) return null;
-    var parsed = std.json.parseFromSlice(
+    const parsed = std.json.parseFromSlice(
         std.json.Value,
         alloc,
         arguments_json,
@@ -2201,7 +2201,7 @@ fn projectLegacyTerminalExecArguments(
         error.OutOfMemory => error.OutOfMemory,
         else => null,
     };
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object) return null;
     const action = parsed.value.object.get("action") orelse return null;
     if (action != .string or !std.mem.eql(u8, action.string, "exec")) return null;
@@ -2217,7 +2217,7 @@ fn projectLegacyTerminalExecArguments(
         }
     }
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     text_utils.writeJsonCompact(run, &out.writer) catch
         return error.OutOfMemory;
     return try out.toOwnedSlice();
@@ -2581,13 +2581,13 @@ const SubagentHistoryCall = struct {
 };
 
 fn legacy_subagent_action(arguments_json: []const u8) ?[]const u8 {
-    var parsed = std.json.parseFromSlice(
+    const parsed = std.json.parseFromSlice(
         std.json.Value,
         std.heap.page_allocator,
         arguments_json,
         .{},
     ) catch return null;
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object) return null;
     const command = parsed.value.object.get("command") orelse return null;
     if (command != .object or command.object.count() != 1) return "unknown";
@@ -2602,11 +2602,11 @@ fn project_subagent_result_content(
     alloc: Allocator,
     content: []const u8,
 ) Allocator.Error!?[]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, content, .{}) catch |err| switch (err) {
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, content, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object) return null;
     const object = parsed.value.object;
     if (object.count() == 3 and object.get("ok") != null and
@@ -2636,7 +2636,7 @@ fn project_subagent_result_content(
             try compact.object.put(arena, "delivery", delivery);
     }
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     text_utils.writeJsonCompact(compact, &out.writer) catch return error.OutOfMemory;
     return try out.toOwnedSlice();
 }
@@ -3117,11 +3117,11 @@ fn normalized_terminal_request_arguments(
     infer_action: ?tool_dispatch.InferActionFn,
 ) Allocator.Error!?[]u8 {
     if (json_depth.exceedsDepth(arguments_json, json_depth.stringify_max_depth)) return null;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object) return null;
     const arena = parsed.arena.allocator();
     var args = parsed.value;
@@ -3146,7 +3146,7 @@ fn normalized_terminal_request_arguments(
     if (!changed) return null;
 
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     text_utils.writeJsonCompact(args, &out.writer) catch return error.OutOfMemory;
     return try out.toOwnedSlice();
 }
@@ -3192,11 +3192,11 @@ fn normalized_subagent_request_arguments(
     any_text_action: bool,
 ) Allocator.Error!?[]u8 {
     if (json_depth.exceedsDepth(arguments_json, json_depth.stringify_max_depth)) return null;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object or parsed.value.object.count() != 1) return null;
     const wrapper = parsed.value.object.get("request") orelse return null;
     const request = (try tool_args.unwrapRequest(parsed.arena.allocator(), parsed.value.object)) orelse return null;
@@ -3206,7 +3206,7 @@ fn normalized_subagent_request_arguments(
     }
 
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     text_utils.writeJsonCompact(std.json.Value{ .object = request }, &out.writer) catch return error.OutOfMemory;
     return try out.toOwnedSlice();
 }
@@ -8754,7 +8754,8 @@ const RouteBinds = struct {
 /// next turn or `/compact` starts it.
 pub fn keptReasoningToRefold(arena: Allocator, provider: agent_stream_provider.Provider, history: []const types.HistoryTurn) !?[]const u8 {
     const model = (try compactor.keptReasoningToRefold(arena, history, RouteBinds{ .provider = provider })) orelse return null;
-    compactor.traceLog(false, "kept turns after fx's summary hold reasoning that model={f} binds; fx compacts them first", .{text_utils.terminalSafe(model)});
+    var safe_buf: [528]u8 = undefined;
+    compactor.traceLog(false, "kept turns after fx's summary hold reasoning that model={s} binds; fx compacts them first", .{text_utils.writeTerminalSafePrefix(&safe_buf, model)});
     return model;
 }
 
@@ -9197,11 +9198,13 @@ fn waitForUser(
     job: QueuedPrompt,
     cause_text: ?[]const u8,
     pick_wait_open: bool,
+    model_missing: ?[]const u8,
 ) !UserAnswer {
     const report: runtime_request_recovery.Failure = .{
         .kind = kind,
         .retry_after_ms = if (kind == .daily_limit) retryAfterMs(failure.retry_after_seconds) else null,
         .cause_text = cause_text,
+        .model_missing = model_missing,
     };
     var send = if (pick_wait_open)
         try request_recovery.failedWithPickWait(report)
@@ -10548,7 +10551,7 @@ fn finishStreamedProviderCall(ctx: *ProviderEventContext, call: ToolCall) void {
     if (types.authoritativeToolAdmission(.{ .tool_calls = &alone }) != .admitted) return;
     const execution = providerExecutedResult(call) orelse return;
     var scratch = std.heap.ArenaAllocator.init(stream.alloc);
-    defer scratch.deinit();
+    defer mem_utils.deinit_arena(scratch);
     const arena = scratch.allocator();
     const prepared = runtime_execution_memory.prepareToolExecutionOutput(arena, ctx.config.*, ctx.max_tool_result_bytes, call, execution, null) catch |err| {
         debug_trace.logf("tool", "streamed provider result kept for the reply's end call_id={s} reason={s}", .{ call.id, @errorName(err) });
@@ -11376,7 +11379,7 @@ fn providerFailureText(alloc: Allocator, raw: []const u8, fallback: []const u8, 
     // A provider can quote a key it cut short, which `maskSecrets` finds
     // only whole; the cut below could also drop its `...` (RULES S3).
     var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
+    defer mem_utils.deinit_arena(arena_state);
     const arena = arena_state.allocator();
     const masked = try text_utils.maskSecretsCutShort(arena, source);
     const kept = text_utils.cutOutsideLinks(try arena.alloc(u8, max_bytes), masked);
@@ -11580,7 +11583,7 @@ pub fn processAgentPrompt(
         if (comptime experiment_build.included and !host_target.is_wasm) {
             if (finalization.ended_by_user) {
                 var interrupt_arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
-                defer interrupt_arena.deinit();
+                defer mem_utils.deinit_arena(interrupt_arena);
                 var interrupt_hooks = runtime_user_hooks.TurnHooks.init(effective_lifecycle, deps, effective_job.turn_id, null, effective_job.permission_mode);
                 interrupt_hooks.interrupt(interrupt_arena.allocator());
             }
@@ -13703,7 +13706,7 @@ fn appendAuthorizedVisionAttemptIds(
         return false;
     }
     var request_arena = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
-    defer request_arena.deinit();
+    defer mem_utils.deinit_arena(request_arena);
     const request = runtime_vision_contracts.parse_vision_request(
         request_arena.allocator(),
         call.arguments_json,
@@ -14362,9 +14365,11 @@ const BeforeSummary = struct {
 pub fn manualCompactionCapabilities(deps: *const AgentRuntimeDeps, arena: Allocator, model: []const u8) model_capabilities.Capabilities {
     const available = deps.available_model_capabilities(deps.ctx, model);
     if (available.context_window != null) return available;
-    compactor.traceLog(false, "manual compaction resolves capabilities model={f} reason=no_context_window", .{text_utils.terminalSafe(model)});
+    var safe_buf: [528]u8 = undefined;
+    const safe_model = text_utils.writeTerminalSafePrefix(&safe_buf, model);
+    compactor.traceLog(false, "manual compaction resolves capabilities model={s} reason=no_context_window", .{safe_model});
     return deps.resolve_model_capabilities(deps.ctx, arena, model) catch |err| {
-        compactor.traceLog(false, "manual compaction capabilities unresolved model={f} error={s}", .{ text_utils.terminalSafe(model), @errorName(err) });
+        compactor.traceLog(false, "manual compaction capabilities unresolved model={s} error={s}", .{ safe_model, @errorName(err) });
         return available;
     };
 }
@@ -16893,27 +16898,38 @@ fn processQueuedPromptLoop(
                 size.request_tokens = request_cost.estimated_input_tokens;
                 size.overflow = overflow_pending;
                 if (just_rebuilt_request) {
-                    compactor.traceLog(false, "request after compaction estimated_tokens={d} fixed_tokens={any} usable_tokens={any} after_tokens={d}", .{ request_cost.estimated_input_tokens, size.fixed_tokens, size.usable_tokens, size.afterTokens() });
+                    {
+                        var fixed_buf: [20]u8 = undefined;
+                        var usable_buf: [20]u8 = undefined;
+                        compactor.traceLog(false, "request after compaction estimated_tokens={d} fixed_tokens={s} usable_tokens={s} after_tokens={d}", .{ request_cost.estimated_input_tokens, compactor.traceOptUsize(&fixed_buf, size.fixed_tokens), compactor.traceOptUsize(&usable_buf, size.usable_tokens), size.afterTokens() });
+                    }
                     // The request before an automatic compaction was measured
                     // the same way, before calibration.
                     const measured_before = compaction_headway.before_tokens;
                     compaction_headway = compaction_headway.measured(measured_request_cost.estimated_input_tokens, size);
-                    if (measured_before) |before| compactor.traceLog(false, "automatic compaction progress before_tokens={d} after_tokens={d} no_progress={d} hold_until_tokens={any}", .{ before, measured_request_cost.estimated_input_tokens, compaction_headway.no_progress, compaction_headway.hold_until_tokens });
+                    if (measured_before) |before| {
+                        var hold_buf: [20]u8 = undefined;
+                        compactor.traceLog(false, "automatic compaction progress before_tokens={d} after_tokens={d} no_progress={d} hold_until_tokens={s}", .{ before, measured_request_cost.estimated_input_tokens, compaction_headway.no_progress, compactor.traceOptUsize(&hold_buf, compaction_headway.hold_until_tokens) });
+                    }
                 }
                 const usable_tokens = size.usable_tokens;
                 const compact_at_tokens = size.compact_at_tokens;
                 const next_compaction = compaction_headway.next(size, measured_request_cost.estimated_input_tokens, overflow_pending or refold_kept != null or drop_block);
                 if (has_new_compactable_context) switch (next_compaction) {
                     .send => {},
-                    .hold => compactor.traceLog(false, "automatic compaction held: the last one made no progress estimated_tokens={d} hold_until_tokens={any} no_progress={d}", .{ measured_request_cost.estimated_input_tokens, compaction_headway.hold_until_tokens, compaction_headway.no_progress }),
+                    .hold => {
+                        var hold_buf: [20]u8 = undefined;
+                        compactor.traceLog(false, "automatic compaction held: the last one made no progress estimated_tokens={d} hold_until_tokens={s} no_progress={d}", .{ measured_request_cost.estimated_input_tokens, compactor.traceOptUsize(&hold_buf, compaction_headway.hold_until_tokens), compaction_headway.no_progress });
+                    },
                     .compact => if (compaction_headway.hold_until_tokens) |until| {
                         if (overflow_pending or refold_kept != null or drop_block)
-                            compactor.traceLog(false, "compaction runs while automatic compaction is held overflow={} refold={} drop_block={} estimated_tokens={d} hold_until_tokens={d}", .{ overflow_pending, refold_kept != null, drop_block, measured_request_cost.estimated_input_tokens, until })
+                            compactor.traceLog(false, "compaction runs while automatic compaction is held overflow={s} refold={s} drop_block={s} estimated_tokens={d} hold_until_tokens={d}", .{ if (overflow_pending) "true" else "false", if (refold_kept != null) "true" else "false", if (drop_block) "true" else "false", measured_request_cost.estimated_input_tokens, until })
                         else
                             compactor.traceLog(false, "automatic compaction hold released estimated_tokens={d} hold_until_tokens={d}", .{ measured_request_cost.estimated_input_tokens, until });
                     },
                     .stop => {
-                        compactor.traceLog(true, "turn stopped: automatic compactions made no progress no_progress={d} estimated_tokens={d} usable_tokens={any}", .{ compaction_headway.no_progress, measured_request_cost.estimated_input_tokens, usable_tokens });
+                        var usable_buf: [20]u8 = undefined;
+                        compactor.traceLog(true, "turn stopped: automatic compactions made no progress no_progress={d} estimated_tokens={d} usable_tokens={s}", .{ compaction_headway.no_progress, measured_request_cost.estimated_input_tokens, compactor.traceOptUsize(&usable_buf, usable_tokens) });
                         deps.pushTurnFailureWarning(no_progress_stop_notice) catch |err| {
                             debug_trace.logf("context_compaction", "no-progress stop notice dropped: {s}", .{@errorName(err)});
                         };
@@ -16922,29 +16938,36 @@ fn processQueuedPromptLoop(
                 };
                 const wants_compaction = has_new_compactable_context and next_compaction == .compact;
                 if (!wants_compaction) compaction_headway = compaction_headway.sent(measured_request_cost.estimated_input_tokens);
-                compactor.traceEventIf(
-                    wants_compaction,
-                    step_ctx,
-                    .decision,
-                    "decision={s} overflow={} request_bytes={d} estimated_tokens={d} text_tokens={d} has_images={} image_baseline={} prior_input_tokens={any} usable_tokens={any} compact_at_tokens={any} compact_at_percent={d} max_output_tokens={any}",
-                    .{
-                        if (wants_compaction) "compact" else "no_op",
-                        overflow_pending,
-                        request_cost.serialized_bytes,
-                        request_cost.estimated_input_tokens,
-                        request_cost.text_tokens,
-                        request_cost.image_identity != null,
-                        request_cost.image_identity != null and applicable_calibration != null,
-                        if (applicable_calibration) |calibration| calibration.exact_input_tokens else null,
-                        usable_tokens,
-                        compact_at_tokens,
-                        job.agent_settings.auto_compact_percent,
-                        request_data.max_output_tokens,
-                    },
-                );
+                {
+                    var prior_input_buf: [20]u8 = undefined;
+                    var usable_buf: [20]u8 = undefined;
+                    var compact_at_buf: [20]u8 = undefined;
+                    var max_output_buf: [20]u8 = undefined;
+                    compactor.traceEventIf(
+                        wants_compaction,
+                        step_ctx,
+                        .decision,
+                        "decision={s} overflow={s} request_bytes={d} estimated_tokens={d} text_tokens={d} has_images={s} image_baseline={s} prior_input_tokens={s} usable_tokens={s} compact_at_tokens={s} compact_at_percent={d} max_output_tokens={s}",
+                        .{
+                            if (wants_compaction) "compact" else "no_op",
+                            if (overflow_pending) "true" else "false",
+                            request_cost.serialized_bytes,
+                            request_cost.estimated_input_tokens,
+                            request_cost.text_tokens,
+                            if (request_cost.image_identity != null) "true" else "false",
+                            if (request_cost.image_identity != null and applicable_calibration != null) "true" else "false",
+                            compactor.traceOptUsize(&prior_input_buf, if (applicable_calibration) |calibration| calibration.exact_input_tokens else null),
+                            compactor.traceOptUsize(&usable_buf, usable_tokens),
+                            compactor.traceOptUsize(&compact_at_buf, compact_at_tokens),
+                            job.agent_settings.auto_compact_percent,
+                            compactor.traceOptU64(&max_output_buf, if (request_data.max_output_tokens) |tokens| @as(u64, tokens) else null),
+                        },
+                    );
+                }
                 if (!wants_compaction) {
                     if (overflow_pending) {
-                        compactor.traceFailure(step_ctx, .overflow_without_compaction, "estimated_tokens={d} usable_tokens={any}", .{ request_cost.estimated_input_tokens, usable_tokens });
+                        var usable_buf: [20]u8 = undefined;
+                        compactor.traceFailure(step_ctx, .overflow_without_compaction, "estimated_tokens={d} usable_tokens={s}", .{ request_cost.estimated_input_tokens, compactor.traceOptUsize(&usable_buf, usable_tokens) });
                         return error.ContextCapacityExceeded;
                     }
                     if (!has_new_compactable_context) if (usable_tokens) |tokens| if (request_cost.estimated_input_tokens > tokens) {
@@ -18396,7 +18419,7 @@ fn processQueuedPromptLoop(
                         request_recovery.sign_in_renewed = .{ .ctx = &stored_sign_in, .check = StoredSignInWatch.renewed };
                     }
                     defer request_recovery.sign_in_renewed = null;
-                    switch (try waitForUser(&request_recovery, deps, kind, failure, job, if (older_fx_changed_login) credentials.older_fx_changed_login_reason else null, wait_gen != 0)) {
+                    switch (try waitForUser(&request_recovery, deps, kind, failure, job, if (older_fx_changed_login) credentials.older_fx_changed_login_reason else null, wait_gen != 0, if (model_rejected) gateway_model else null)) {
                         .resend => {
                             pending_root_model_wait_gen = wait_gen;
                             stream_result.deinit(arena);
@@ -18952,11 +18975,12 @@ fn processQueuedPromptLoop(
                         null;
                     if (refused_here) |refused_tokens| {
                         agent.learnFromRefusal(attempt_route, refused_tokens, taken.estimated_input_tokens);
-                        compactor.traceLog(false, "context window learned model={s} refused_tokens={d} taken_tokens={d} learned={any}", .{
+                        var learned_buf: [20]u8 = undefined;
+                        compactor.traceLog(false, "context window learned model={s} refused_tokens={d} taken_tokens={d} learned={s}", .{
                             gateway_model,
                             refused_tokens,
                             taken.estimated_input_tokens,
-                            agent.learnedContextWindow(job.provider.label(), gateway_model),
+                            compactor.traceOptUsize(&learned_buf, agent.learnedContextWindow(job.provider.label(), gateway_model)),
                         });
                     } else {
                         agent.noteTakenRequest(attempt_route, taken.estimated_input_tokens);
@@ -20444,7 +20468,7 @@ fn processQueuedPromptLoop(
         for (prepared_tool_calls, 0..) |prepared_tool_call, tool_call_index| {
             if (tool_call_index < parallel_skip_until) continue;
             var tool_call_arena_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
-            defer tool_call_arena_state.deinit();
+            defer mem_utils.deinit_arena(tool_call_arena_state);
             const tool_call_arena = tool_call_arena_state.allocator();
             // What the model called, which an interrupted turn saves; the
             // call that runs is what a toolbox run carries, when it is one.
@@ -24020,7 +24044,7 @@ test "waitForUser checks sign_in_renewed immediately after publishing sign-in wa
     var job: QueuedPrompt = undefined;
     job.model = &model;
     job.credential_source = .fx_login;
-    const answer = try waitForUser(&rr, &deps, .sign_in, .{ .kind = .unauthorized, .http_status = .unauthorized }, job, null, false);
+    const answer = try waitForUser(&rr, &deps, .sign_in, .{ .kind = .unauthorized, .http_status = .unauthorized }, job, null, false, null);
 
     try std.testing.expectEqual(UserAnswer.resend, answer);
     // Must check and resume before entering waitForAnswer's sign_in_check_ms sleep.

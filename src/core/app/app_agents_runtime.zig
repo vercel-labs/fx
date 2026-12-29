@@ -74,6 +74,19 @@ pub const ScreenSlot = struct {
     /// always holds the one of the agent in context, as in a second fx.
     fast_mode: bool = false,
 
+    /// Initializes every field to its declared default in place so callers do
+    /// not materialize the full `transcript` or `draft` payloads.
+    pub fn initInto(self: *ScreenSlot) void {
+        const slot_info = @typeInfo(ScreenSlot).@"struct";
+        inline for (slot_info.field_names, slot_info.field_types, slot_info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "transcript") or
+                std.mem.eql(u8, field_name, "draft")) continue;
+            @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
+        }
+        TranscriptRuntime.initSlotInto(&self.transcript);
+        self.draft.initInto();
+    }
+
     pub fn deinit(self: *ScreenSlot, alloc: Allocator) void {
         TranscriptRuntime.deinitSlot(&self.transcript, alloc);
         self.pacer.deinit(alloc);
@@ -142,6 +155,23 @@ pub const ChildAgent = struct {
     status_slot: bool = false,
     /// Backs `footerLabel`.
     label_buf: [160]u8 = undefined,
+
+    /// Initializes every field in place with owned `id`, delegating `agent` and
+    /// `screen` to their `initInto` methods without copying `label_buf`.
+    pub fn initInto(self: *ChildAgent, id: []u8) void {
+        const child_info = @typeInfo(ChildAgent).@"struct";
+        inline for (child_info.field_names, child_info.field_types, child_info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "id") or
+                std.mem.eql(u8, field_name, "agent") or
+                std.mem.eql(u8, field_name, "screen") or
+                std.mem.eql(u8, field_name, "label_buf")) continue;
+            @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
+        }
+        self.id = id;
+        self.label_buf = undefined;
+        self.agent.initInto();
+        self.screen.initInto();
+    }
 
     /// How fx names the agent to the user: its name, or its id without one.
     pub fn displayName(self: *const ChildAgent) []const u8 {
@@ -294,6 +324,17 @@ pub const AgentsMenu = struct {
     /// so Esc returns to this picker and a second Esc restores `origin`. Owned.
     monitor_detail_return: ?MonitorDetailReturn = null,
 
+    /// Initializes every field to its declared default in place without
+    /// materializing the optional `draft` payload.
+    pub fn initInto(self: *AgentsMenu) void {
+        const menu_info = @typeInfo(AgentsMenu).@"struct";
+        inline for (menu_info.field_names, menu_info.field_types, menu_info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "draft")) continue;
+            @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
+        }
+        self.draft = null;
+    }
+
     pub fn deinit(self: *AgentsMenu, alloc: Allocator) void {
         self.rows.deinit(alloc);
         self.names.deinit(alloc);
@@ -303,7 +344,7 @@ pub const AgentsMenu = struct {
         self.monitor_summaries.deinit(alloc);
         self.clearMonitorDetailReturn(alloc);
         if (self.draft) |*draft| draft.deinit(alloc);
-        self.* = .{};
+        self.initInto();
     }
 
     fn clearSelectedMonitor(self: *AgentsMenu, alloc: Allocator) void {
@@ -321,6 +362,7 @@ pub const AgentsMenu = struct {
     }
 
     fn replaceMonitorRows(self: *AgentsMenu, alloc: Allocator, next: []monitor.menu.Row) void {
+        if (comptime !monitor.supported) return;
         for (self.monitor_rows) |row| row.deinit(alloc);
         if (self.monitor_rows.len > 0) alloc.free(self.monitor_rows);
         self.monitor_rows = next;
@@ -2128,7 +2170,7 @@ pub fn Runtime(comptime App: type) type {
         /// when no card shows.
         pub fn answerWaitCard(app: *App, choice: wait_card.Choice) !bool {
             const child = returnWaitCard(app) orelse return false;
-            if (comptime @hasField(App, "wait_card_enter_guard")) app.wait_card_enter_guard.arm();
+            if (comptime @hasField(App, "wait_card_enter_guard")) app.wait_card_enter_guard.arm(io_mod.milliTimestamp());
             debug_trace.eventf("host", "wait_card_answered", .{}, "agent={s} choice={t}", .{ child.id, choice });
             switch (choice) {
                 .retry => try visit(app, child, {}, continueInContext),
@@ -2448,6 +2490,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn freeMonitorRows(alloc: Allocator, rows: []monitor.menu.Row) void {
+            if (comptime !monitor.supported) return;
             for (rows) |row| row.deinit(alloc);
             if (rows.len > 0) alloc.free(rows);
         }
@@ -4411,7 +4454,7 @@ pub fn Runtime(comptime App: type) type {
             // with the list, which shows each agent it highlights by switching
             // to it.
             const searching = menuActive(app);
-            var search: composer_stash.State = if (searching) composer_stash.State.capture(app.input_runtime.composerStashView()) else .{};
+            var search: composer_stash.State = if (searching) composer_stash.State.capture(app.input_runtime.composerStashView()) else undefined;
             if (searching) putDraftBack(app);
             leaving.draft = composer_stash.State.capture(app.input_runtime.composerStashView());
             app.shell.discardFullTranscriptForScreenChange();
@@ -5331,8 +5374,13 @@ pub fn Runtime(comptime App: type) type {
         fn addChild(app: *App, id: []const u8) !*ChildAgent {
             const child = try app.alloc.create(ChildAgent);
             errdefer app.alloc.destroy(child);
-            child.* = .{ .id = try app.alloc.dupe(u8, id), .agent = .{ .app = @ptrCast(app), .role = .subagent, .screen_id = takeScreenId(app) } };
-            errdefer app.alloc.free(child.id);
+            const owned_id = try app.alloc.dupe(u8, id);
+            errdefer app.alloc.free(owned_id);
+            child.* = undefined;
+            child.initInto(owned_id);
+            child.agent.app = @ptrCast(app);
+            child.agent.role = .subagent;
+            child.agent.screen_id = takeScreenId(app);
             shareRestartPhase(app, &child.agent);
             installCooperativePulse(app, &child.agent);
             {
@@ -5355,8 +5403,13 @@ pub fn Runtime(comptime App: type) type {
         pub fn addInstance(app: *App) !*ChildAgent {
             const child = try app.alloc.create(ChildAgent);
             errdefer app.alloc.destroy(child);
-            child.* = .{ .id = try app.alloc.dupe(u8, "instance"), .agent = .{ .app = @ptrCast(app), .role = .instance, .screen_id = takeScreenId(app) } };
-            errdefer app.alloc.free(child.id);
+            const owned_id = try app.alloc.dupe(u8, "instance");
+            errdefer app.alloc.free(owned_id);
+            child.* = undefined;
+            child.initInto(owned_id);
+            child.agent.app = @ptrCast(app);
+            child.agent.role = .instance;
+            child.agent.screen_id = takeScreenId(app);
             shareRestartPhase(app, &child.agent);
             installCooperativePulse(app, &child.agent);
             app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
@@ -5413,7 +5466,7 @@ pub fn Runtime(comptime App: type) type {
                 app_session_runtime.Runtime(App).recordShutdownFailure(&next.agent, err);
             };
             app.main_screen.deinit(app.alloc);
-            app.main_screen = .{};
+            app.main_screen.initInto();
             app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
             app.instances.first_open = false;
             app.permission_state.authority_mutex.unlock(io_mod.getIo());
@@ -6182,7 +6235,7 @@ pub fn Runtime(comptime App: type) type {
             agent.context_snapshot.deinit(app.alloc);
             if (agent.child_run) |*run| run.deinit(app.alloc);
             agent.profile.deinit();
-            agent.* = .{};
+            agent.initInto();
         }
 
         /// Frees every child agent's screen and storage. Call `shutdownChildren`
@@ -6210,7 +6263,7 @@ pub fn Runtime(comptime App: type) type {
             app.child_agents.deinit(app.alloc);
             app.child_agents = .empty;
             app.main_screen.deinit(app.alloc);
-            app.main_screen = .{};
+            app.main_screen.initInto();
             app.child_handoffs.deinit();
         }
     };
