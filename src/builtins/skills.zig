@@ -302,12 +302,23 @@ fn createSkillTemplate(alloc: Allocator, skills_dir: []const u8, name: []const u
     return skill_file_path;
 }
 
+noinline fn logCloneTempDirFailed(stage: []const u8, err: anyerror, path: []const u8) void {
+    debug_trace.logf("skills", "clone temp dir failed stage={s} err={t} path={s}", .{ stage, err, path });
+}
+
 fn installFromGitHub(alloc: Allocator, skills_dir: []const u8, url: []const u8, filter: ?[]const u8, stop: InstallStop) !InstallResult {
     try io_mod.makeDirRecursive(skills_dir);
 
     const tmp_dir = try alloc.print("/tmp/fx-skill-install-{d}", .{io_mod.milliTimestamp()});
     defer alloc.free(tmp_dir);
-    defer std.Io.Dir.cwd().deleteTree(io_mod.getIo(), tmp_dir) catch {};
+    debug_trace.logf("skills", "clone temp dir ready owned=false mode=none path={s}", .{tmp_dir});
+    defer {
+        if (std.Io.Dir.cwd().deleteTree(io_mod.getIo(), tmp_dir)) |_| {
+            debug_trace.logf("skills", "clone temp dir removed owned=false path={s}", .{tmp_dir});
+        } else |err| {
+            logCloneTempDirFailed("cleanup", err, tmp_dir);
+        }
+    }
 
     const git_url = try cloneUrlForSource(alloc, url);
     defer alloc.free(git_url);
