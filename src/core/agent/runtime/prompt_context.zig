@@ -107,6 +107,7 @@ const OpaqueOptions = struct {
     spans: [8]OpaqueSpan = undefined,
     len: u8 = 0,
     thought_mask: u8 = 0,
+    unique_thought_mask: u8 = 0,
     pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !OpaqueOptions {
         var out: OpaqueOptions = .{};
         var depth: u8 = 0;
@@ -122,7 +123,13 @@ const OpaqueOptions = struct {
                 const span = try OpaqueSpan.jsonParse(alloc, source, options);
                 const key = if (k.end > k.start +| 2) source.input[k.start + 1 .. k.end - 1] else "";
                 if (span.end > span.start +| 2 and out.len < out.spans.len and (std.mem.eql(u8, key, "reasoningEncryptedContent") or std.mem.eql(u8, key, "thoughtSignature") or std.mem.eql(u8, key, "signature") or std.mem.eql(u8, key, "redactedData"))) {
-                    if (std.mem.eql(u8, key, "thoughtSignature")) out.thought_mask |= @as(u8, 1) << @intCast(out.len);
+                    if (std.mem.eql(u8, key, "thoughtSignature")) {
+                        const bit = @as(u8, 1) << @intCast(out.len);
+                        out.thought_mask |= bit;
+                        out.unique_thought_mask |= for (out.spans[0..out.len], 0..) |p, j| {
+                            if ((out.thought_mask & (@as(u8, 1) << @intCast(j))) != 0 and std.mem.eql(u8, source.input[p.start..p.end], source.input[span.start..span.end])) break 0;
+                        } else bit;
+                    }
                     out.spans[out.len] = span;
                     out.len += 1;
                 }
@@ -130,12 +137,16 @@ const OpaqueOptions = struct {
         };
     }
 };
-noinline fn skipOpaque(body: []const u8, estimator: *token_estimate.StreamingEstimator, cursor: *usize, start: usize, end: usize, opaque_bytes: ?*usize) void {
+noinline fn skipOpaque(body: []const u8, estimator: *token_estimate.StreamingEstimator, cursor: *usize, start: usize, end: usize, opaque_bytes: ?*usize, price: bool) void {
     const q: usize = @intFromBool(opaque_bytes != null);
     if (opaque_bytes != null and (end <= start +| 2 or start + 1 < cursor.* or end > body.len)) return;
     estimator.consume(body[cursor.* .. start + q]);
     cursor.* = end - q;
-    if (opaque_bytes) |ob| ob.* += end - start - 2;
+    if (opaque_bytes) |ob| {
+        const inner = body[start + 1 .. end - 1];
+        ob.* += inner.len;
+        if (price and !std.mem.eql(u8, inner, "skip_thought_signature_validator")) estimator.settled_tokens +|= (inner.len - 1) / 5 + 1;
+    }
 }
 
 /// AI SDK file parts wrap the payload as `{type,data}`; Gemini Interactions
@@ -263,15 +274,15 @@ pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: strea
     for (messages) |message| {
         if (has_replay and parsed.value.input != null and (std.mem.eql(u8, message.type, "reasoning") or std.mem.eql(u8, message.type, "thought"))) {
             const span = if (message.type[0] == 'r') message.encrypted_content else message.signature;
-            skipOpaque(body, &estimator, &cursor, span.start, span.end, &opaque_bytes);
+            skipOpaque(body, &estimator, &cursor, span.start, span.end, &opaque_bytes, message.type[0] == 't');
         } else if (has_replay and std.mem.eql(u8, message.role, "assistant")) {
             for (message.content.parts) |part| {
                 const single: OpaqueSpan = if (parsed.value.messages == null) .{} else if (std.mem.eql(u8, part.type, "thinking")) part.signature else if (std.mem.eql(u8, part.type, "redacted_thinking") and part.data != null and part.data.? == .bare) part.data.?.bare else .{};
                 const mask: u8 = if (parsed.value.prompt != null and !std.mem.eql(u8, part.type, "reasoning")) part.providerOptions.thought_mask else 0xff;
-                for (if (parsed.value.prompt != null) part.providerOptions.spans[0..part.providerOptions.len] else (&single)[0..1], 0..) |span, i| if ((mask & (@as(u8, 1) << @intCast(i))) != 0) skipOpaque(body, &estimator, &cursor, span.start, span.end, &opaque_bytes);
+                for (if (parsed.value.prompt != null) part.providerOptions.spans[0..part.providerOptions.len] else (&single)[0..1], 0..) |span, i| if ((mask & (@as(u8, 1) << @intCast(i))) != 0) skipOpaque(body, &estimator, &cursor, span.start, span.end, &opaque_bytes, parsed.value.prompt != null and (part.providerOptions.unique_thought_mask & (@as(u8, 1) << @intCast(i))) != 0);
             }
             if (parsed.value.messages != null) for (message.reasoning_details orelse &.{}) |d|
-                for (if (d.data.start <= d.signature.start) [2]OpaqueSpan{ d.data, d.signature } else .{ d.signature, d.data }) |span| if (span.start == d.signature.start or std.mem.eql(u8, d.type, "reasoning.encrypted")) skipOpaque(body, &estimator, &cursor, span.start, span.end, &opaque_bytes);
+                for (if (d.data.start <= d.signature.start) [2]OpaqueSpan{ d.data, d.signature } else .{ d.signature, d.data }) |span| if (span.start == d.signature.start or std.mem.eql(u8, d.type, "reasoning.encrypted")) skipOpaque(body, &estimator, &cursor, span.start, span.end, &opaque_bytes, false);
         }
         // Retained tool images never land in user-message content on
         // input-style bodies: the responses protocol writes them as
@@ -309,7 +320,7 @@ pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: strea
             if (address < @intFromPtr(body.ptr)) return error.InvalidRequestMeasurement;
             const offset = address - @intFromPtr(body.ptr);
             if (offset < cursor or offset > body.len or payload.len > body.len - offset) return error.InvalidRequestMeasurement;
-            skipOpaque(body, &estimator, &cursor, offset, offset + payload.len, null);
+            skipOpaque(body, &estimator, &cursor, offset, offset + payload.len, null, false);
             var digest = std.hash.Wyhash.init(0);
             for ([_][]const u8{ part.type, part.mediaType orelse part.mime_type orelse "", part.detail orelse "", payload }) |value| {
                 identity.update(std.mem.asBytes(&value.len));
@@ -324,7 +335,7 @@ pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: strea
             found_image = true;
         }
     }
-    skipOpaque(body, &estimator, &cursor, body.len, body.len, null);
+    skipOpaque(body, &estimator, &cursor, body.len, body.len, null, false);
     const tokens: usize = @intCast(@min(estimator.estimate(), std.math.maxInt(usize)));
     return .{
         .serialized_bytes = body.len,
@@ -1166,6 +1177,9 @@ test "opaque reasoning: all five wire shapes exclude opaque payloads and keep vi
     const blob = try alloc.alloc(u8, opaque_len);
     defer alloc.free(blob);
     @memset(blob, 'Q');
+    const blob_b = try alloc.alloc(u8, opaque_len);
+    defer alloc.free(blob_b);
+    @memset(blob_b, 'R');
     const plain = try alloc.alloc(u8, visible_len);
     defer alloc.free(plain);
     @memset(plain, 'p');
@@ -1174,7 +1188,10 @@ test "opaque reasoning: all five wire shapes exclude opaque payloads and keep vi
         name: []const u8,
         body: []u8,
         stripped: []u8,
+        extra_tokens: usize = 0,
+        opaque_bytes: ?usize = null,
     };
+    const sig_tokens = (opaque_len - 1) / 5 + 1;
     const cases = [_]Case{
         .{
             .name = "gateway openai.reasoningEncryptedContent",
@@ -1190,11 +1207,32 @@ test "opaque reasoning: all five wire shapes exclude opaque payloads and keep vi
             .name = "gateway google and vertex thoughtSignature on reasoning/text/tool-call",
             .body = try alloc.print("{{\"prompt\":[{{\"role\":\"assistant\",\"content\":[{{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{{\"google\":{{\"thoughtSignature\":\"{s}\"}}}}}},{{\"type\":\"text\",\"text\":\"{s}\",\"providerOptions\":{{\"google\":{{\"thoughtSignature\":\"{s}\"}}}}}},{{\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"t\",\"input\":{{}},\"providerOptions\":{{\"vertex\":{{\"thoughtSignature\":\"{s}\"}}}}}},{{\"type\":\"text\",\"text\":\"x\",\"providerOptions\":{{\"vertex\":{{\"thoughtSignature\":\"{s}\"}}}}}},{{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{{\"vertex\":{{\"thoughtSignature\":\"{s}\"}}}}}}]}}]}}", .{ blob, plain, blob, blob, blob, blob }),
             .stripped = try alloc.print("{{\"prompt\":[{{\"role\":\"assistant\",\"content\":[{{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{{\"google\":{{\"thoughtSignature\":\"\"}}}}}},{{\"type\":\"text\",\"text\":\"{s}\",\"providerOptions\":{{\"google\":{{\"thoughtSignature\":\"\"}}}}}},{{\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"t\",\"input\":{{}},\"providerOptions\":{{\"vertex\":{{\"thoughtSignature\":\"\"}}}}}},{{\"type\":\"text\",\"text\":\"x\",\"providerOptions\":{{\"vertex\":{{\"thoughtSignature\":\"\"}}}}}},{{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{{\"vertex\":{{\"thoughtSignature\":\"\"}}}}}}]}}]}}", .{plain}),
+            .extra_tokens = 5 * sig_tokens,
         },
         .{
-            .name = "gateway duplicate googleVertex and vertex thoughtSignature",
+            .name = "gateway duplicate googleVertex and vertex thoughtSignature priced once",
             .body = try alloc.print("{{\"prompt\":[{{\"role\":\"assistant\",\"content\":[{{\"type\":\"tool-call\",\"toolCallId\":\"c2\",\"toolName\":\"t\",\"input\":{{}},\"providerOptions\":{{\"googleVertex\":{{\"thoughtSignature\":\"{s}\"}},\"vertex\":{{\"thoughtSignature\":\"{s}\"}}}}}}]}}]}}", .{ blob, blob }),
             .stripped = try alloc.dupe(u8, "{\"prompt\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"c2\",\"toolName\":\"t\",\"input\":{},\"providerOptions\":{\"googleVertex\":{\"thoughtSignature\":\"\"},\"vertex\":{\"thoughtSignature\":\"\"}}}]}]}"),
+            .extra_tokens = sig_tokens,
+            .opaque_bytes = 2 * opaque_len,
+        },
+        .{
+            .name = "gateway distinct googleVertex and vertex thoughtSignature in same part",
+            .body = try alloc.print("{{\"prompt\":[{{\"role\":\"assistant\",\"content\":[{{\"type\":\"tool-call\",\"toolCallId\":\"c3\",\"toolName\":\"t\",\"input\":{{}},\"providerOptions\":{{\"googleVertex\":{{\"thoughtSignature\":\"{s}\"}},\"vertex\":{{\"thoughtSignature\":\"{s}\"}}}}}}]}}]}}", .{ blob, blob_b }),
+            .stripped = try alloc.dupe(u8, "{\"prompt\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"c3\",\"toolName\":\"t\",\"input\":{},\"providerOptions\":{\"googleVertex\":{\"thoughtSignature\":\"\"},\"vertex\":{\"thoughtSignature\":\"\"}}}]}]}"),
+            .extra_tokens = 2 * sig_tokens,
+        },
+        .{
+            .name = "gateway distinct thoughtSignature in two parts",
+            .body = try alloc.print("{{\"prompt\":[{{\"role\":\"assistant\",\"content\":[{{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{{\"google\":{{\"thoughtSignature\":\"{s}\"}}}}}},{{\"type\":\"text\",\"text\":\"x\",\"providerOptions\":{{\"google\":{{\"thoughtSignature\":\"{s}\"}}}}}}]}}]}}", .{ blob, blob_b }),
+            .stripped = try alloc.dupe(u8, "{\"prompt\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{\"google\":{\"thoughtSignature\":\"\"}}},{\"type\":\"text\",\"text\":\"x\",\"providerOptions\":{\"google\":{\"thoughtSignature\":\"\"}}}]}]}"),
+            .extra_tokens = 2 * sig_tokens,
+        },
+        .{
+            .name = "gateway thoughtSignature matching openai cipher in same part stays priced",
+            .body = try alloc.print("{{\"prompt\":[{{\"role\":\"assistant\",\"content\":[{{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{{\"openai\":{{\"reasoningEncryptedContent\":\"{s}\"}},\"google\":{{\"thoughtSignature\":\"{s}\"}}}}}}]}}]}}", .{ blob, blob }),
+            .stripped = try alloc.dupe(u8, "{\"prompt\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{\"openai\":{\"reasoningEncryptedContent\":\"\"},\"google\":{\"thoughtSignature\":\"\"}}}]}]}"),
+            .extra_tokens = sig_tokens,
         },
         .{
             .name = "responses input reasoning encrypted_content keeps summary",
@@ -1205,6 +1243,14 @@ test "opaque reasoning: all five wire shapes exclude opaque payloads and keep vi
             .name = "gemini interactions input thought signature keeps summary",
             .body = try alloc.print("{{\"input\":[{{\"type\":\"thought\",\"signature\":\"{s}\",\"summary\":[{{\"type\":\"text\",\"text\":\"{s}\"}}]}}]}}", .{ blob, plain }),
             .stripped = try alloc.print("{{\"input\":[{{\"type\":\"thought\",\"signature\":\"\",\"summary\":[{{\"type\":\"text\",\"text\":\"{s}\"}}]}}]}}", .{plain}),
+            .extra_tokens = sig_tokens,
+        },
+        .{
+            .name = "gemini interactions input placeholder thought signature stays zero",
+            .body = try alloc.dupe(u8, "{\"input\":[{\"type\":\"thought\",\"signature\":\"skip_thought_signature_validator\"}]}"),
+            .stripped = try alloc.dupe(u8, "{\"input\":[{\"type\":\"thought\",\"signature\":\"\"}]}"),
+            .extra_tokens = 0,
+            .opaque_bytes = "skip_thought_signature_validator".len,
         },
         .{
             .name = "anthropic messages thinking signature and redacted_thinking data keep thinking",
@@ -1224,12 +1270,13 @@ test "opaque reasoning: all five wire shapes exclude opaque payloads and keep vi
 
     for (cases) |c| {
         const measured = try measureProviderRequest(alloc, c.body, req);
-        const expected = textTokens(c.stripped);
+        const expected = textTokens(c.stripped) + c.extra_tokens;
         try std.testing.expectEqual(c.body.len, measured.serialized_bytes);
         if (measured.text_tokens != expected) {
             std.debug.print("wire shape '{s}': got text_tokens={d}, expected={d}\n", .{ c.name, measured.text_tokens, expected });
         }
         try std.testing.expectEqual(expected, measured.text_tokens);
+        if (c.opaque_bytes) |ob| try std.testing.expectEqual(@as(?usize, ob), measured.opaque_bytes);
     }
 
     // Escaped JSON string inside reasoningEncryptedContent and reasoning_details: null
@@ -1388,6 +1435,8 @@ test "fuzz opaque reasoning calibration bounds" {
             est: token_estimate.StreamingEstimator = .{},
             vis_bytes: usize = 0,
             opaque_bytes: usize = 0,
+            sig_bytes: usize = 0,
+            sig_tokens: usize = 0,
 
             fn visible(self: *FuzzVisWriter, bytes: []const u8) !void {
                 try self.out.writeAll(bytes);
@@ -1432,6 +1481,12 @@ test "fuzz opaque reasoning calibration bounds" {
                 self.opaque_bytes += bytes.len;
             }
 
+            fn noteSig(self: *FuzzVisWriter, count: usize) void {
+                if (count == 0) return;
+                self.sig_bytes += count;
+                self.sig_tokens += (count - 1) / 5 + 1;
+            }
+
             fn imagePayload(self: *FuzzVisWriter, bytes: []const u8) !void {
                 try self.out.writeAll(bytes);
             }
@@ -1448,6 +1503,7 @@ test "fuzz opaque reasoning calibration bounds" {
             opaque_len: usize,
             opaque_len_2: usize,
             escaped_opaque: bool,
+            dup_vertex: bool,
             gateway_variant: u8,
             reversed_chat_keys: bool,
         };
@@ -1457,7 +1513,7 @@ test "fuzz opaque reasoning calibration bounds" {
             wire_shape: u8,
             image_count: usize,
             steps: []const FuzzStep,
-        ) !struct { body: []u8, vis_tokens: usize, vis_bytes: usize, opaque_bytes: usize } {
+        ) !struct { body: []u8, vis_tokens: usize, vis_bytes: usize, opaque_bytes: usize, sig_bytes: usize, sig_tokens: usize } {
             var alloc_writer: std.Io.Writer.Allocating = .init(alloc);
             defer alloc_writer.deinit();
             var w = FuzzVisWriter{ .out = &alloc_writer.writer };
@@ -1542,14 +1598,22 @@ test "fuzz opaque reasoning calibration bounds" {
                                 else => "\",\"providerOptions\":{\"googleVertex\":{\"thoughtSignature\":\"",
                             };
                             try w.visible(key_open);
+                            const is_thought = s.gateway_variant % 6 >= 3;
                             if (s.escaped_opaque) {
                                 try w.hiddenRaw(esc_sample);
+                                if (is_thought) w.noteSig(esc_sample.len);
                             } else {
                                 try w.hidden('Q', s.opaque_len);
+                                if (is_thought) w.noteSig(s.opaque_len);
                             }
                             if (s.gateway_variant % 6 == 5) {
                                 try w.visible("\"},\"vertex\":{\"thoughtSignature\":\"");
-                                try w.hidden('R', s.opaque_len_2);
+                                if (s.dup_vertex and !s.escaped_opaque) {
+                                    try w.hidden('Q', s.opaque_len);
+                                } else {
+                                    try w.hidden('R', s.opaque_len_2);
+                                    w.noteSig(s.opaque_len_2);
+                                }
                             }
                             try w.visible("\"}}},");
                         } else {
@@ -1582,7 +1646,13 @@ test "fuzz opaque reasoning calibration bounds" {
                             try w.visible("\"}]");
                             if (emit_opaque) {
                                 try w.visible(",\"signature\":\"");
-                                if (s.escaped_opaque) try w.hiddenRaw(esc_sample) else try w.hidden('Q', s.opaque_len);
+                                if (s.escaped_opaque) {
+                                    try w.hiddenRaw(esc_sample);
+                                    w.noteSig(esc_sample.len);
+                                } else {
+                                    try w.hidden('Q', s.opaque_len);
+                                    w.noteSig(s.opaque_len);
+                                }
                                 try w.visible("\"");
                             }
                             try w.visible("},");
@@ -1646,6 +1716,8 @@ test "fuzz opaque reasoning calibration bounds" {
                 .vis_tokens = w.visibleTokens(),
                 .vis_bytes = w.vis_bytes,
                 .opaque_bytes = w.opaque_bytes,
+                .sig_bytes = w.sig_bytes,
+                .sig_tokens = w.sig_tokens,
             };
         }
     };
@@ -1653,12 +1725,16 @@ test "fuzz opaque reasoning calibration bounds" {
     const seed: u64 = 0x5A1E_70CE_0001;
     var prng = std.Random.DefaultPrng.init(seed);
     const rand = prng.random();
-    const Billing = enum(u8) { openai, gemini, dense };
+    const Billing = enum(u8) { openai, gemini, gemini_4676, dense };
     var total_steps: usize = 0;
 
     for (0..512) |trial| {
-        const billing: Billing = @fromBackingInt(@intCast(trial % 3));
-        const wire_shape: u8 = rand.intRangeLessThan(u8, 0, 5);
+        const billing: Billing = @fromBackingInt(@intCast(trial % 4));
+        const wire_shape: u8 = switch (billing) {
+            .openai => ([_]u8{ 0, 1, 3, 4 })[rand.intRangeLessThan(usize, 0, 4)],
+            .gemini, .gemini_4676 => if (rand.boolean()) 0 else 2,
+            .dense => rand.intRangeLessThan(u8, 0, 5),
+        };
         const num_steps = rand.intRangeAtMost(usize, 4, 12);
         const img_costs = [3]usize{
             rand.intRangeAtMost(usize, 0, 2_000),
@@ -1670,7 +1746,8 @@ test "fuzz opaque reasoning calibration bounds" {
         var steps_len: usize = 0;
         var has_any_opaque = false;
         var prev_cal: ?RequestTokenCalibration = null;
-        var prev_opaque_bytes: usize = 0;
+        var prev_sig_bytes: usize = 0;
+        var prev_sig_tokens: usize = 0;
         var prev_vis_bytes: usize = 0;
         var escaped_in_trial: usize = 0;
 
@@ -1701,8 +1778,13 @@ test "fuzz opaque reasoning calibration bounds" {
                 op_len = 16;
                 escaped_in_trial += 1;
             }
-            const gv = rand.intRangeLessThan(u8, 0, 6);
-            const need_second = (wire_shape == 0 and gv == 5) or (wire_shape == 3 and rand.boolean()) or (wire_shape == 4 and rand.boolean());
+            const gv: u8 = switch (billing) {
+                .openai => rand.intRangeLessThan(u8, 0, 3),
+                .gemini, .gemini_4676 => 3 + rand.intRangeLessThan(u8, 0, 3),
+                .dense => rand.intRangeLessThan(u8, 0, 6),
+            };
+            const dup_vertex = wire_shape == 0 and gv == 5 and rand.boolean();
+            const need_second = (wire_shape == 0 and gv == 5 and !dup_vertex) or (wire_shape == 3 and rand.boolean()) or (wire_shape == 4 and rand.boolean());
             const op_len_2: usize = if (op_len > 0 and !esc and need_second) rand.intRangeAtMost(usize, 0, 10_000) else 0;
             const plain_r_len: usize = if (rand.intRangeLessThan(u8, 0, 3) == 0) rand.intRangeAtMost(usize, 0, 1_024) else 0;
             if (op_len > 0 or plain_r_len > 0) has_any_opaque = true;
@@ -1714,6 +1796,7 @@ test "fuzz opaque reasoning calibration bounds" {
                 .opaque_len = op_len,
                 .opaque_len_2 = op_len_2,
                 .escaped_opaque = esc,
+                .dup_vertex = dup_vertex,
                 .gateway_variant = gv,
                 .reversed_chat_keys = rand.boolean(),
             };
@@ -1728,13 +1811,16 @@ test "fuzz opaque reasoning calibration bounds" {
                 return err;
             };
             try std.testing.expectEqual(built.body.len, measured.serialized_bytes);
+            try std.testing.expectEqual(built.vis_tokens + built.sig_tokens, measured.text_tokens);
+            try std.testing.expectEqual(@as(?usize, built.opaque_bytes), measured.opaque_bytes);
 
             var total_img_tokens: usize = 0;
             for (0..image_count) |i| total_img_tokens += img_costs[i];
             const real: usize = @max(1, switch (billing) {
                 .openai => built.vis_tokens + total_img_tokens,
-                .gemini => built.vis_tokens + (built.opaque_bytes + 4) / 5 + total_img_tokens,
-                .dense => (built.vis_bytes + 1) / 2 + total_img_tokens,
+                .gemini => built.vis_tokens + built.sig_tokens + total_img_tokens,
+                .gemini_4676 => built.vis_tokens + (built.sig_bytes * 1_000 + 4_675) / 4_676 + total_img_tokens,
+                .dense => (built.vis_bytes + 1) / 2 + built.sig_tokens + total_img_tokens,
             });
 
             const calibrated = if (prev_cal) |cal| calibrateProviderRequest(measured, cal) else measured;
@@ -1746,23 +1832,26 @@ test "fuzz opaque reasoning calibration bounds" {
                     try std.testing.expectEqual(measured.text_tokens, estimated);
                 }
             } else if (!added_image) {
-                const new_step_opaque_bytes = built.opaque_bytes - prev_opaque_bytes;
                 const new_step_vis_bytes = built.vis_bytes -| prev_vis_bytes;
                 switch (billing) {
-                    .openai => {
+                    .openai, .gemini => {
                         const lo = real -| 128;
                         const hi = real + 256;
                         if (estimated < lo or estimated > hi) {
-                            std.debug.print("fuzz openai bound seed=0x{x} trial={d} step={d} wire={d} estimated={d} real={d} range=[{d},{d}]\n", .{ seed, trial, step, wire_shape, estimated, real, lo, hi });
+                            std.debug.print("fuzz {t} bound seed=0x{x} trial={d} step={d} wire={d} estimated={d} real={d} range=[{d},{d}]\n", .{ billing, seed, trial, step, wire_shape, estimated, real, lo, hi });
                             return error.TestUnexpectedResult;
                         }
                     },
-                    .gemini => {
-                        const max_under = (new_step_opaque_bytes + 4) / 5 + 128;
+                    .gemini_4676 => {
+                        const anchored = if (prev_cal) |cal| cal.applies(measured) else false;
+                        const new_sig_bytes = if (anchored) built.sig_bytes - prev_sig_bytes else built.sig_bytes;
+                        const new_sig_tokens = if (anchored) built.sig_tokens - prev_sig_tokens else built.sig_tokens;
+                        const max_under = (new_sig_bytes * 1_000 + 4_675) / 4_676 -| new_sig_tokens + 128;
                         if (real > estimated and real - estimated > max_under) {
-                            std.debug.print("fuzz gemini bound seed=0x{x} trial={d} step={d} wire={d} estimated={d} real={d} under={d} max_under={d}\n", .{ seed, trial, step, wire_shape, estimated, real, real - estimated, max_under });
+                            std.debug.print("fuzz gemini_4676 bound seed=0x{x} trial={d} step={d} wire={d} estimated={d} real={d} under={d} max_under={d}\n", .{ seed, trial, step, wire_shape, estimated, real, real - estimated, max_under });
                             return error.TestUnexpectedResult;
                         }
+                        try std.testing.expect(estimated <= real + 256);
                     },
                     .dense => {
                         const max_under = new_step_vis_bytes / 2 + 128;
@@ -1775,7 +1864,8 @@ test "fuzz opaque reasoning calibration bounds" {
             }
 
             prev_cal = .{ .request = measured, .exact_input_tokens = real };
-            prev_opaque_bytes = built.opaque_bytes;
+            prev_sig_bytes = built.sig_bytes;
+            prev_sig_tokens = built.sig_tokens;
             prev_vis_bytes = built.vis_bytes;
         }
     }
@@ -2097,4 +2187,47 @@ test "costOfEstimate round-trips opaque_bytes, preserves legacy null, and reject
     const placeholder = "{\"prompt\":[{\"role\":\"user\",\"content\":[{\"type\":\"file\",\"mediaType\":\"image/png\",\"data\":{\"type\":\"data\",\"data\":\"AAAA\"}}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"t\",\"input\":{},\"providerOptions\":{\"google\":{\"thoughtSignature\":\"skip_thought_signature_validator\"}}}]}]}";
     const ph_cost = try measureProviderRequest(std.testing.allocator, placeholder, measurement_test_request(true));
     try std.testing.expectEqual(@as(?usize, 0), ph_cost.opaque_bytes);
+}
+
+test "opaque reasoning: legacy pre-fix resume counts 500 KB thoughtSignature at ceil(bytes/5)" {
+    const alloc = std.testing.allocator;
+    const req = OpaqueTest.requestWith(false, true);
+
+    // Verify ceil(len / 5) rounding across 1..10 bytes (no overflow, no truncation).
+    const base_stripped = "{\"prompt\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{\"google\":{\"thoughtSignature\":\"\"}}}]}]}";
+    const base_tokens = textTokens(base_stripped);
+    for (1..11) |len| {
+        const sig = try alloc.alloc(u8, len);
+        defer alloc.free(sig);
+        @memset(sig, 'A');
+        const body = try alloc.print("{{\"prompt\":[{{\"role\":\"assistant\",\"content\":[{{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{{\"google\":{{\"thoughtSignature\":\"{s}\"}}}}}}]}}]}}", .{sig});
+        defer alloc.free(body);
+        const measured = try measureProviderRequest(alloc, body, req);
+        try std.testing.expectEqual(base_tokens + (len + 4) / 5, measured.text_tokens);
+    }
+
+    // Legacy pre-fix saved estimate (opaque_bytes omitted -> null) must not apply;
+    // 500 KB thoughtSignature adds 100,000 tokens instead of 0.
+    const sig_500k = try alloc.alloc(u8, 500_000);
+    defer alloc.free(sig_500k);
+    @memset(sig_500k, 'G');
+    const body = try alloc.print("{{\"prompt\":[{{\"role\":\"assistant\",\"content\":[{{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{{\"google\":{{\"thoughtSignature\":\"{s}\"}}}}}}]}}]}}", .{sig_500k});
+    defer alloc.free(body);
+    const measured = try measureProviderRequest(alloc, body, req);
+    try std.testing.expectEqual(base_tokens + 100_000, measured.text_tokens);
+    try std.testing.expectEqual(@as(?usize, 500_000), measured.opaque_bytes);
+
+    const legacy_json = "{\"serialized_bytes\":500500,\"text_tokens\":125100,\"estimated_input_tokens\":125100,\"image_identity\":null,\"compaction_count\":0}";
+    const parsed_legacy = try json_decode.parseFromSlice(types.RequestEstimate, alloc, legacy_json, .{ .ignore_unknown_fields = true });
+    defer parsed_legacy.deinit();
+    const restored = costOfEstimate(parsed_legacy.value) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?usize, null), restored.opaque_bytes);
+    const cal: RequestTokenCalibration = .{ .request = restored, .exact_input_tokens = 100_050 };
+    try std.testing.expect(!cal.applies(measured));
+    const out = calibrateProviderRequest(measured, cal);
+    try std.testing.expectEqual(measured.text_tokens, out.estimated_input_tokens);
+    const real_4676 = base_tokens + (500_000 * 1_000 + 4_675) / 4_676;
+    const real_513 = base_tokens + (500_000 * 100 + 512) / 513;
+    try std.testing.expect(real_4676 - out.estimated_input_tokens < 7_000);
+    try std.testing.expect(out.estimated_input_tokens - real_513 < 3_000);
 }

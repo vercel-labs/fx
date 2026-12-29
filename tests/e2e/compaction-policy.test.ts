@@ -2859,3 +2859,204 @@ test("opaque reasoning: outside fixed-seed fuzz stays bounded across billing mod
     else console.error(`opaque-reasoning fuzz evidence retained: ${root}`);
   }
 }, 180_000);
+
+function measureGeminiGatewayBodyOutside(raw: string): {
+  visibleTokens: number;
+  uniqueSigBytes: number;
+  uniqueSigTokens: number;
+  totalSigBytes: number;
+} {
+  let totalSigBytes = 0;
+  let uniqueSigBytes = 0;
+  let uniqueSigTokens = 0;
+  const parsed = JSON.parse(raw) as {
+    prompt?: Array<{ role?: string; content?: Array<{ providerOptions?: Record<string, Record<string, unknown>> }> }>;
+  };
+  for (const msg of parsed.prompt ?? []) {
+    if (msg.role !== "assistant" || !Array.isArray(msg.content)) continue;
+    for (const part of msg.content) {
+      const seen = new Set<string>();
+      for (const ns of Object.values(part.providerOptions ?? {})) {
+        const sig = ns?.thoughtSignature;
+        if (typeof sig !== "string" || sig.length === 0) continue;
+        totalSigBytes += sig.length;
+        if (sig === "skip_thought_signature_validator" || seen.has(sig)) continue;
+        seen.add(sig);
+        uniqueSigBytes += sig.length;
+        uniqueSigTokens += Math.ceil(sig.length / 5);
+      }
+    }
+  }
+  const stripped = raw.replace(/"thoughtSignature":"([^"]*)"/g, '"thoughtSignature":""');
+  return { visibleTokens: estimateTextTokens(stripped), uniqueSigBytes, uniqueSigTokens, totalSigBytes };
+}
+
+function makeGeminiSigSse(opts: {
+  id: string;
+  sig?: string;
+  dupVertex?: boolean;
+  readPath?: string;
+  text?: string;
+  inputTokens?: number;
+}): Response {
+  const events: object[] = [];
+  if (opts.sig !== undefined) {
+    events.push({ type: "reasoning-start", id: `gr_${opts.id}` });
+    events.push({
+      type: "reasoning-end",
+      id: `gr_${opts.id}`,
+      providerMetadata: opts.dupVertex
+        ? { googleVertex: { thoughtSignature: opts.sig }, vertex: { thoughtSignature: opts.sig } }
+        : { google: { thoughtSignature: opts.sig } },
+    });
+  }
+  const usage =
+    opts.inputTokens === undefined
+      ? undefined
+      : { inputTokens: { total: opts.inputTokens }, outputTokens: { total: 20 } };
+  if (opts.readPath !== undefined) {
+    events.push({ type: "tool-call", toolCallId: `gtc_${opts.id}`, toolName: "read_file", input: { path: opts.readPath } });
+    events.push({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, ...(usage ? { usage } : {}) });
+  } else {
+    events.push({ type: "text-delta", id: `gt_${opts.id}`, delta: opts.text ?? "OK" });
+    events.push({ type: "finish", finishReason: { unified: "stop", raw: "stop" }, ...(usage ? { usage } : {}) });
+  }
+  return fakeGatewaySse(events);
+}
+
+test("opaque reasoning: Gemini thoughtSignature priced at bytes/5 and HTTP 400 overflow compacts and continues", async () => {
+  const root = mkdtempSync(join(tmpdir(), "fx-opaque-gemini-"));
+  const cwd = join(root, "workspace");
+  mkdirSync(cwd, { recursive: true, mode: 0o700 });
+  writeFileSync(join(cwd, "tiny.txt"), "tiny content ok\n", { mode: 0o600 });
+  writeFileSync(join(cwd, "dense.txt"), makeTokenAlignedFile("densezz", 32_000), { mode: 0o600 });
+
+  const model = "google/gemini-opaque-test";
+  const windowLimit = 52_000;
+  let summaryCalls = 0;
+  let http400Count = 0;
+  let extraDenseTokens = 0;
+  let handler: (raw: string, real: number) => Response = () => makeGeminiSigSse({ id: "idle", text: "IDLE" });
+  const gateway = startDynamicFakeGateway(
+    (raw: string) => {
+      if (isSummaryRequest(raw)) {
+        summaryCalls += 1;
+        return finalTextWithoutUsage("Turn 1\nIn between: compacted Gemini history.");
+      }
+      const m = measureGeminiGatewayBodyOutside(raw);
+      const dense = raw.includes("densezz") ? extraDenseTokens : 0;
+      const real = m.visibleTokens + m.uniqueSigTokens + dense;
+      if (real > windowLimit) {
+        http400Count += 1;
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: "context_length_exceeded",
+              message: `The input token count (${real}) exceeds the maximum number of tokens allowed (${windowLimit}).`,
+            },
+          }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        );
+      }
+      return handler(raw, real);
+    },
+    {
+      models: [{ id: model, type: "language", tags: ["tool-use", "reasoning"], context_window: 60_000, max_tokens: 8_000 }],
+    },
+  );
+
+  let passed = false;
+  try {
+    // Part A: live 120 KB duplicate googleVertex+vertex thoughtSignature priced once at 24,000 tok
+    // (no early compaction), then legacy --resume (opaque_bytes omitted) with accumulated signatures
+    // compacts cleanly before hitting HTTP 400.
+    {
+      const home = join(root, "home-a");
+      mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+      writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model, auto_upgrade: false }), { mode: 0o600 });
+      const sig120k = "GSIG_A_" + "G".repeat(119_993);
+      const sig150k = "GSIG_B_" + "H".repeat(149_993);
+      let step = 0;
+      const seenBodies: string[] = [];
+      handler = (raw, real) => {
+        step += 1;
+        seenBodies.push(raw);
+        if (step === 1) return makeGeminiSigSse({ id: "a1", sig: sig120k, dupVertex: true, readPath: "tiny.txt", inputTokens: real });
+        if (step === 2) return makeGeminiSigSse({ id: "a2", sig: sig150k, text: "GEM_SEED_DONE", inputTokens: real });
+        return makeGeminiSigSse({ id: "a3", text: "GEM_RESUME_DONE", inputTokens: real });
+      };
+
+      const trace1 = join(root, "trace-a1.log");
+      const r1 = await runOpaqueAsk({ root, home, cwd, model, baseUrl: gateway.baseUrl, chatUrl: gateway.chatUrl, tracePath: trace1, args: ["Read tiny.txt then reply."], label: "gem-a1" });
+      expect(r1.code, `gem-a1 trace=${trace1} err=${r1.errText}`).toBe(0);
+      expect(http400Count, `gem-a1 unexpected 400 trace=${trace1}`).toBe(0);
+      expect(summaryCalls, `gem-a1 compacted early (duplicate sig counted twice?) trace=${trace1}`).toBe(0);
+      expect(seenBodies.length).toBe(2);
+      expect(seenBodies[1]).toContain(`"googleVertex":{"thoughtSignature":"${sig120k}"}`);
+      expect(seenBodies[1]).toContain(`"vertex":{"thoughtSignature":"${sig120k}"}`);
+      const d1 = parseDecisionTraces(trace1);
+      expect(d1.length, `gem-a1 decisions trace=${trace1}`).toBe(2);
+      expect(d1[0]!.compact_at_tokens).toBe(41_600);
+      const deltaStep2 = d1[1]!.text_tokens - d1[0]!.text_tokens;
+      expect(deltaStep2, `gem-a1 step2 delta expected ~24k (once, not 0 or 48k): ${d1[1]!.raw}`).toBeGreaterThanOrEqual(23_500);
+      expect(deltaStep2, `gem-a1 step2 delta expected ~24k (once, not 0 or 48k): ${d1[1]!.raw}`).toBeLessThanOrEqual(26_500);
+
+      let rewritten = 0;
+      rebuildLog(home, r1.json.session_id, (line) => {
+        if (line.kind !== "item" || line.type !== "model_call" || !line.data?.request_estimate) return line;
+        rewritten += 1;
+        const est = { ...line.data.request_estimate, serialized_bytes: 500_000, text_tokens: 125_000, estimated_input_tokens: 125_000 };
+        delete est.opaque_bytes;
+        return { ...line, data: { ...line.data, request_estimate: est } };
+      });
+      expect(rewritten).toBeGreaterThanOrEqual(1);
+
+      const trace2 = join(root, "trace-a2.log");
+      const r2 = await runOpaqueAsk({ root, home, cwd, model, baseUrl: gateway.baseUrl, chatUrl: gateway.chatUrl, tracePath: trace2, args: ["--resume", r1.json.session_id, "Continue after legacy resume."], label: "gem-a2" });
+      expect(r2.code, `gem-a2 trace=${trace2} err=${r2.errText}`).toBe(0);
+      expect(r2.json.final_output ?? r2.json.output).toBe("GEM_RESUME_DONE");
+      const d2 = parseDecisionTraces(trace2);
+      expect(d2.length, `gem-a2 decisions trace=${trace2}`).toBeGreaterThanOrEqual(2);
+      expect(d2[0]!.prior_input_tokens, d2[0]!.raw).toBeNull();
+      expect(d2[0]!.decision, `gem-a2 must compact before sending: ${d2[0]!.raw}`).toBe("compact");
+      expect(d2[0]!.overflow, d2[0]!.raw).toBe(false);
+      expect(d2[0]!.estimated_tokens, d2[0]!.raw).toBeGreaterThanOrEqual(48_000);
+      expect(d2[0]!.estimated_tokens, d2[0]!.raw).toBeLessThanOrEqual(68_000);
+      expect(http400Count, `gem-a2 hit HTTP 400 instead of compacting first trace=${trace2}`).toBe(0);
+      expect(summaryCalls, `gem-a2 expected summary call trace=${trace2}`).toBeGreaterThanOrEqual(1);
+    }
+
+    // Part B: real HTTP 400 overflow recovery when a single step's dense real tokens exceed 52,000
+    // while fx's estimate stays below duePoint.
+    {
+      const home = join(root, "home-b");
+      mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+      writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model, auto_upgrade: false }), { mode: 0o600 });
+      summaryCalls = 0;
+      http400Count = 0;
+      extraDenseTokens = 26_000;
+      const sig100k = "GSIG_OVF_" + "J".repeat(99_991);
+      let okStep = 0;
+      handler = (_raw, real) => {
+        okStep += 1;
+        if (okStep === 1) return makeGeminiSigSse({ id: "b1", sig: sig100k, readPath: "dense.txt", inputTokens: real });
+        return makeGeminiSigSse({ id: "b2", text: "OVERFLOW_RECOVERED", inputTokens: real });
+      };
+
+      const traceB = join(root, "trace-b.log");
+      const rB = await runOpaqueAsk({ root, home, cwd, model, baseUrl: gateway.baseUrl, chatUrl: gateway.chatUrl, tracePath: traceB, args: ["Read dense.txt then reply."], label: "gem-b" });
+      expect(rB.code, `gem-b trace=${traceB} err=${rB.errText}`).toBe(0);
+      expect(rB.json.final_output ?? rB.json.output).toBe("OVERFLOW_RECOVERED");
+      expect(http400Count, `gem-b expected exactly one HTTP 400 trace=${traceB}`).toBe(1);
+      expect(summaryCalls, `gem-b expected overflow compaction summary trace=${traceB}`).toBeGreaterThanOrEqual(1);
+      const dB = parseDecisionTraces(traceB);
+      expect(dB.some((d) => d.decision === "compact" && d.overflow), `gem-b missing overflow compact decision: ${dB.map((d) => d.raw).join("\n")}`).toBe(true);
+    }
+
+    passed = true;
+  } finally {
+    gateway.stop();
+    if (passed) rmSync(root, { recursive: true, force: true });
+    else console.error(`opaque-reasoning gemini e2e evidence retained: ${root}`);
+  }
+}, 120_000);
