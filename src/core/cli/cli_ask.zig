@@ -8030,6 +8030,18 @@ fn requestPermissionForTest(ctx: *AskContext, arena: Allocator, call: ToolCall, 
     return requestToolPermissionOutcomeWithRequest(ctx, arena, call, review_turn.context(), permission_mode, &.{}, null, null, &.{}, null);
 }
 
+/// A snapshot whose startup files define no alias or function, so auto-mode
+/// admission tests do not spawn a login shell or leak a pending fallback notice
+/// into later `fx ask` tests.
+fn testNoNamesSnapshotCapture(request: shell_snapshot.CaptureRequest) shell_snapshot.CaptureOutcome {
+    const generation = shell_snapshot.Generation.create() catch return .{ .failed = .out_of_memory };
+    generation.shell_path = generation.arena.allocator().dupe(u8, request.shell_path) catch {
+        generation.destroy();
+        return .{ .failed = .out_of_memory };
+    };
+    return .{ .ready = generation };
+}
+
 fn testPermissionRuleSet(alloc: Allocator, permission: []const u8, pattern: []const u8, action: types.PermissionAction) !types.PermissionRuleSet {
     var rules = types.PermissionRuleSet{
         .rules = try alloc.alloc(types.PermissionRule, 1),
@@ -9589,6 +9601,8 @@ test "cli ask admits default-safe web_search without a rule" {
 
 test "fx ask default user commands require configured authority or review" {
     const alloc = std.testing.allocator;
+    shell_snapshot.resetProcessOwnerForTest(testNoNamesSnapshotCapture);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -9649,6 +9663,8 @@ test "fx ask automatic review observes worker cancellation" {
     };
 
     const alloc = std.testing.allocator;
+    shell_snapshot.resetProcessOwnerForTest(testNoNamesSnapshotCapture);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     var stdout_capture: TestCapture = .{};
@@ -10381,6 +10397,8 @@ test "fx ask auto mode applies automatic clear and caution without a prompt" {
     const fx_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".fx");
     try profile_paths.useFxHome(fx_home, null);
     defer profile_paths.resetFxHomeForTest();
+    shell_snapshot.resetProcessOwnerForTest(testNoNamesSnapshotCapture);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
     defer ctx.deinit();
     var fake = FakeClassifier{ .decision = .clear };
@@ -11166,6 +11184,8 @@ test "fx ask auto mode uses automatic allow for external prepared file mutation"
 
 test "fx ask preserves CLI headless blocker diagnostics" {
     const alloc = std.testing.allocator;
+    shell_snapshot.resetProcessOwnerForTest(testNoNamesSnapshotCapture);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
