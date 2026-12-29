@@ -46,7 +46,7 @@ class MergeSimilarColdTests(unittest.TestCase):
         max_k: int = 8,
         min_insts: int = 4,
     ) -> tuple[dict[str, object], str, bytes]:
-        from scripts.pgso import ir_merge_similar
+        from scripts.split_opt import ir_merge_similar
 
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -69,7 +69,7 @@ class MergeSimilarColdTests(unittest.TestCase):
             return summary, out_ir, out_bc.read_bytes()
 
     def _run_lli(self, ir_text: str, *, max_k: int = 8, min_insts: int = 4) -> tuple[dict[str, object], str, int]:
-        from scripts.pgso import ir_merge_similar
+        from scripts.split_opt import ir_merge_similar
 
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -949,7 +949,7 @@ define i32 @main() #0 {
 
 attributes #0 = { minsize nounwind }
 """
-        from scripts.pgso import ir_merge_similar
+        from scripts.split_opt import ir_merge_similar
 
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -1075,7 +1075,7 @@ attributes #0 = { minsize nounwind }
         self.assertFalse(any("range(" in ln for ln in merged_defs))
 
     def test_cli_entry_point_outputs_json_summary(self) -> None:
-        from scripts.pgso import ir_merge_similar
+        from scripts.split_opt import ir_merge_similar
 
         ir = """
 define internal i32 @f1(i32 %x) #0 {
@@ -1631,7 +1631,7 @@ attributes #0 = { minsize nounwind }
         self.assertEqual(2, summary["skipped_returnaddress"])
 
     def test_deny_by_default_text_check_blocks_switch_even_without_field_fix_and_header_diffs(self) -> None:
-        from scripts.pgso import ir_merge_similar
+        from scripts.split_opt import ir_merge_similar
 
         ir_switch = """
 define internal i32 @sw_x(i16 %v) #0 {
@@ -1883,7 +1883,7 @@ attributes #0 = { minsize nounwind }
         self.assertEqual(0, summary["skipped_text_mismatch"])
 
     def test_exclude_functions_skips_named_functions_via_api_and_cli(self) -> None:
-        from scripts.pgso import ir_merge_similar
+        from scripts.split_opt import ir_merge_similar
 
         ir = """
 define internal i32 @bench_hot_cold(i32 %x) #0 {
@@ -1994,7 +1994,7 @@ attributes #0 = { minsize nounwind }
             self.assertIn("add i32 %x, 10", m.group(0))
 
     def test_exclude_functions_matches_raw_high_byte_symbol_names(self) -> None:
-        from scripts.pgso import ir_merge_similar
+        from scripts.split_opt import ir_merge_similar
 
         ir = """
 define internal i32 @"hi\\FFexcl"(i32 %x) #0 {
@@ -2100,7 +2100,7 @@ attributes #0 = { minsize nounwind }
             self.assertNotIn("_pgso.merged.", m.group(0))
 
     def test_returnaddress_slice_return_lowers_to_tail_branch_on_all_targets(self) -> None:
-        from scripts.pgso import ir_merge_similar
+        from scripts.split_opt import ir_merge_similar
 
         llc = LLVM_BIN / "llc"
         if not llc.is_file():
@@ -2297,7 +2297,7 @@ attributes #0 = {{ minsize nounwind }}
                                 self.assertNotIn(bad, insn, f"{triple} {fn_sym} touches {bad}: {insns}")
 
     def test_v3b_higher_k_cap_min_insts_profitability_and_k0_addr_taken_retaddr(self) -> None:
-        from scripts.pgso import ir_merge_similar
+        from scripts.split_opt import ir_merge_similar
 
         def _k10_body(base: int) -> str:
             lines = ["  %a0 = add i64 %x, " + str(base)]
@@ -2401,7 +2401,7 @@ attributes #0 = {{ minsize nounwind }}
             subprocess.run([str(LLVM_BIN / "opt"), "-passes=verify", str(out_bc), "-disable-output"], check=True)
 
     def test_runtime_vtable_callback_and_pointer_identity_under_icf_safe(self) -> None:
-        from scripts.pgso import ir_merge_similar
+        from scripts.split_opt import ir_merge_similar
 
         llc = LLVM_BIN / "llc"
         clang = LLVM_BIN / "clang"
@@ -2593,7 +2593,7 @@ attributes #3 = { convergent "no-builtin-memcpy" }
         self.assertNotIn("_pgso.merged.", m_g3.group(0))
 
     def test_mask_operand_value_handles_keyword_globals_opcodes_and_const_exprs(self) -> None:
-        from scripts.pgso import ir_merge_similar
+        from scripts.split_opt import ir_merge_similar
 
         cases = [
             ('ptr @"foo.add"', "ptr $M0"),
@@ -2672,7 +2672,7 @@ attributes #0 = { minsize nounwind }
         self.assertEqual(0, summary["skipped_text_mismatch"], summary)
 
     def test_merges_internal_and_private_local_functions(self) -> None:
-        from scripts.pgso import ir_merge_similar
+        from scripts.split_opt import ir_merge_similar
 
         h_int = ir_merge_similar._normalize_fn_header("define internal i32 @a(i32 %x) #0 {")
         h_priv = ir_merge_similar._normalize_fn_header("define private i32 @b(i32 %y) #0 {")
@@ -2747,7 +2747,7 @@ attributes #0 = { minsize nounwind }
         self.assertIn("define private i32 @k1_priv(", out_ir)
 
     def test_escaped_quote_skip_in_header_and_call_normalization(self) -> None:
-        from scripts.pgso import ir_merge_similar
+        from scripts.split_opt import ir_merge_similar
 
         h1 = ir_merge_similar._normalize_fn_header(r'define internal void @a(ptr sret(%"x\")y") %p) #0 {')
         h2 = ir_merge_similar._normalize_fn_header(r'define internal void @b(ptr sret(%"x\")y") %q) #0 {')
@@ -2793,7 +2793,7 @@ attributes #0 = { minsize nounwind }
         self.assertEqual(0, summary["skipped_text_mismatch"], summary)
 
     def test_k0_rauw_preserves_excluded_function(self) -> None:
-        from scripts.pgso import ir_merge_similar
+        from scripts.split_opt import ir_merge_similar
 
         ir = """
 define internal i32 @excl_k0(i32 %x) #0 {
@@ -3373,7 +3373,7 @@ attributes #0 = {{ minsize nounwind }}
         max_k: int = 8,
         min_insts: int = 4,
     ) -> tuple[dict[str, object], dict[str, object], str, str]:
-        from scripts.pgso import ir_merge_similar, ir_size
+        from scripts.split_opt import ir_merge_similar, ir_size
 
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -4241,7 +4241,7 @@ class IrMergeSimilarErrorTests(unittest.TestCase):
         # path that is not UTF-8.
         from unittest import mock
 
-        from scripts.pgso import ir_merge_similar
+        from scripts.split_opt import ir_merge_similar
 
         seen: list[bytes] = []
 
@@ -4276,7 +4276,7 @@ class IrMergeSimilarJsonOutputTests(unittest.TestCase):
         import io
         from unittest import mock
 
-        from scripts.pgso import ir_merge_similar
+        from scripts.split_opt import ir_merge_similar
 
         summary = {"merged": ["f ##[add-mask]secret", "g\n::error::forged ##[error]x"], "count": 2}
         stdout = io.StringIO()

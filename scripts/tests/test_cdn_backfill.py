@@ -15,7 +15,6 @@ from scripts.tests.workflow_text import has_line, workflow_files, workflow_jobs
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "cdn-backfill.yml"
-RELEASE_DRAFT_PATH = REPO_ROOT / ".github" / "release-draft" / "release.yml"
 STEP = "Backfill versions to CDN"
 RESOLVE_STEP = "Resolve versions"
 CDN_KEY = "BLOB_READ_WRITE_TOKEN"
@@ -184,7 +183,7 @@ class BackfillLoopTests(unittest.TestCase):
     def test_no_backfill_script_holds_a_workflow_expression(self) -> None:
         # GitHub pastes an expression into the script as text, so an input
         # could run as shell beside the CDN key.
-        for path in (WORKFLOW_PATH, RELEASE_DRAFT_PATH):
+        for path in (WORKFLOW_PATH,):
             for name in (RESOLVE_STEP, STEP, "Update latest.txt"):
                 with self.subTest(path=path.name, step=name):
                     step_script(name, path)
@@ -228,7 +227,7 @@ class BackfillLoopTests(unittest.TestCase):
 
     def test_only_a_release_tag_is_backfilled_by_name(self) -> None:
         refused = ('$(touch ran)', '"; touch ran; "', "v1.2.3\nEOF\nlist=v9.9.9", "../v1.2.3", "v1.2", "")
-        for path in (WORKFLOW_PATH, RELEASE_DRAFT_PATH):
+        for path in (WORKFLOW_PATH,):
             with self.subTest(path=path.name), tempfile.TemporaryDirectory() as temp:
                 result, output = self.resolve(pathlib.Path(temp), path, "v0.0.21")
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -254,7 +253,7 @@ class BackfillLoopTests(unittest.TestCase):
             "$(touch ran)",
             "",
         )
-        for path in (WORKFLOW_PATH, RELEASE_DRAFT_PATH):
+        for path in (WORKFLOW_PATH,):
             with self.subTest(path=path.name, case="valid"), tempfile.TemporaryDirectory() as temp:
                 result, output = self.resolve(pathlib.Path(temp), path, "all", listed=["v0.0.10", "v0.0.2", "v0.0.1"])
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -281,7 +280,7 @@ class CdnKeyTests(unittest.TestCase):
 
     def test_every_job_that_uses_the_cdn_key_runs_in_its_environment(self) -> None:
         found = {}
-        for path in (*workflow_files(), RELEASE_DRAFT_PATH):
+        for path in workflow_files():
             for job, body in workflow_jobs(path.read_text(encoding="utf-8")).items():
                 if CDN_KEY not in body:
                     continue
@@ -297,13 +296,11 @@ class CdnKeyTests(unittest.TestCase):
                 "workflows/cdn-backfill.yml:backfill": "release",
                 "workflows/dev.yml:publish": "release-dev",
                 "workflows/release.yml:release": "release",
-                "release-draft/release.yml:release": "release",
-                "release-draft/release.yml:cdn-backfill": "release",
             },
         )
 
     def test_a_workflow_does_not_give_the_cdn_key_to_every_job(self) -> None:
-        for path in (*workflow_files(), RELEASE_DRAFT_PATH):
+        for path in workflow_files():
             workflow = path.read_text(encoding="utf-8")
             in_jobs = sum(body.count(CDN_KEY) for body in workflow_jobs(workflow).values())
             self.assertEqual(workflow.count(CDN_KEY), in_jobs, path.name)
