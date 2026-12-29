@@ -9115,6 +9115,7 @@ const ProjectionComposeContext = struct {
     ) bool {
         const self = fromOpaque(context);
         self.entry_index = entry_index;
+        if (entry == .raw_bytes and transcript_blocks.isTurnEndMark(entry.raw_bytes)) return true;
         if (self.entryAction(entry) == .hide) return true;
         if (self.source_index.diffOwnedByDetail(entry.id())) return true;
         if (self.source_index.renderableCommandBlockIndexForEntry(entry.id())) |block_index| {

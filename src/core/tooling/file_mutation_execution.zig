@@ -2,6 +2,8 @@ const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const error_words = @import("../shared/error_words.zig");
+const mem_utils = @import("../shared/mem_utils.zig");
 const tool_contracts = @import("../agent/runtime/tool_contracts.zig");
 const diff_mod = @import("../output/diff.zig");
 const file_mutation = @import("file_mutation.zig");
@@ -295,28 +297,29 @@ fn mapFileMutationApplyError(
     };
 }
 
-fn fileMutationRejectionResult(
+noinline fn fileMutationRejectionResult(
     alloc: Allocator,
     policy_targets: file_mutation_contract.PolicyEvaluatedFileTargets,
     call: ToolCall,
     rejection: file_mutation.ApplyRejection,
 ) Allocator.Error!ToolExecutionResult {
-    debug_trace.logf(
-        "tool",
-        "typed file mutation apply rejected call_id={s} reason={s} residue_count={d}",
-        .{ call.id, @tagName(rejection.reason), rejection.created_parent_residue.len },
-    );
+    switch (rejection.reason) {
+        .io_failure => |err| debug_trace.logf("tool", "typed file mutation apply rejected call_id={s} reason=io_failure err={t} residue_count={d}", .{ call.id, err, rejection.created_parent_residue.len }),
+        else => debug_trace.logf("tool", "typed file mutation apply rejected call_id={s} reason={s} residue_count={d}", .{ call.id, @tagName(rejection.reason), rejection.created_parent_residue.len }),
+    }
 
+    const io_failure_prefix = "file mutation failed before commit: ";
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     out.writer.writeAll(switch (rejection.reason) {
         .binding_mismatch => "file mutation rejected because the approved call no longer matches",
         .stale_preimage => "file mutation rejected because the file changed after preview; make a new tool call for a fresh preview",
         .cancelled => "file mutation cancelled before commit",
         .traversal_changed => "file mutation rejected because the approved path traversal changed",
         .staged_source_changed => "file mutation rejected because the staged file changed before commit",
-        .io_failure => "file mutation failed before commit",
+        .io_failure => io_failure_prefix,
     }) catch return error.OutOfMemory;
+    if (rejection.reason == .io_failure) out.writer.writeAll(@errorName(rejection.reason.io_failure)) catch return error.OutOfMemory;
     if (rejection.created_parent_residue.len > 0) {
         out.writer.writeAll("; approved parent cleanup residue:") catch
             return error.OutOfMemory;
@@ -335,13 +338,23 @@ fn fileMutationRejectionResult(
             }) catch return error.OutOfMemory;
         }
     }
+    var detail_owned: ?[]u8 = null;
+    errdefer if (detail_owned) |slice| mem_utils.free(alloc, slice);
+    var display_output: ?[]u8 = null;
+    errdefer if (display_output) |slice| mem_utils.free(alloc, slice);
+    if (rejection.reason == .io_failure) {
+        detail_owned = try error_words.text(alloc, rejection.reason.io_failure);
+        display_output = try fmt_rt.allocPrint(alloc, "{s}{s}", .{ io_failure_prefix, detail_owned.? });
+    }
     return .{
         .status = .failure,
         .status_detail = switch (rejection.reason) {
             .stale_preimage => "stale preview",
             .cancelled => "cancelled",
+            .io_failure => detail_owned.?,
             else => "rejected",
         },
+        .display_output = display_output,
         .failure_kind = switch (rejection.reason) {
             // The approved binding was invalidated or the commit was
             // cancelled before its effect landed.
@@ -1176,5 +1189,404 @@ test "handoff_allocator keeps committed file snapshots off result_allocator whil
         try std.testing.expectEqualStrings(after_content, handoff.tracker.previous_content.?);
         try std.testing.expectEqualStrings(before_content, handoff.full_view.?.after_content);
         try std.testing.expectEqualStrings("wrote note.txt (8192 bytes)", result.model_output);
+    }
+}
+
+test "execute surfaces AccessDenied and plain words for read-only 0444 file and 0555 dir" {
+    const expectNoControlOrAnsiBytes = struct {
+        fn check(text: []const u8) !void {
+            for (text) |byte| try std.testing.expect(byte >= 0x20 and byte != 0x7f and byte != 0x9b);
+        }
+    }.check;
+    const builtin = @import("builtin");
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const test_error_words = @import("../shared/error_words.zig");
+    const io_mod = @import("../shared/io.zig");
+    const permissions = @import("../permissions/permissions.zig");
+
+    const alloc = std.testing.allocator;
+    const zio = io_mod.getIo();
+    var allow_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("edit"),
+        .pattern = @constCast("**"),
+        .action = .allow,
+    }};
+
+    const TargetKind = enum { readonly_file, readonly_dir };
+    const euid = std.c.geteuid();
+    inline for (.{ TargetKind.readonly_file, TargetKind.readonly_dir }) |target_kind| {
+        if (target_kind != .readonly_dir or euid != 0) {
+            inline for (.{ "edit_file", "write_file" }) |tool_name| {
+                var tmp = std.testing.tmpDir(.{ .iterate = true });
+                defer tmp.cleanup();
+                try tmp.dir.createDirPath(zio, "workspace");
+                const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+                defer alloc.free(workspace);
+
+                const rel_path = switch (target_kind) {
+                    .readonly_file => "readonly.txt",
+                    .readonly_dir => "locked/target.txt",
+                };
+                const sub_path = switch (target_kind) {
+                    .readonly_file => "workspace/readonly.txt",
+                    .readonly_dir => "workspace/locked/target.txt",
+                };
+                if (target_kind == .readonly_dir) {
+                    try tmp.dir.createDirPath(zio, "workspace/locked");
+                }
+                try tmp.dir.writeFile(zio, .{ .sub_path = sub_path, .data = "before\n" });
+                if (target_kind == .readonly_file) {
+                    try tmp.dir.setFilePermissions(zio, sub_path, .fromMode(0o444), .{});
+                } else {
+                    try tmp.dir.setFilePermissions(zio, "workspace/locked", .fromMode(0o555), .{});
+                }
+                defer {
+                    if (target_kind == .readonly_file) {
+                        tmp.dir.setFilePermissions(zio, sub_path, .fromMode(0o644), .{}) catch {};
+                    } else {
+                        tmp.dir.setFilePermissions(zio, "workspace/locked", .fromMode(0o755), .{}) catch {};
+                    }
+                }
+
+                var call_arena_state = std.heap.ArenaAllocator.init(alloc);
+                defer call_arena_state.deinit();
+                var result_arena_state = std.heap.ArenaAllocator.init(alloc);
+                defer result_arena_state.deinit();
+                const call_alloc = call_arena_state.allocator();
+                const result_alloc = result_arena_state.allocator();
+
+                const call_id = @tagName(target_kind) ++ "-" ++ tool_name;
+                const call: ToolCall = .{
+                    .id = call_id,
+                    .name = tool_name,
+                    .arguments_json = "{}",
+                };
+                const mutation_input: file_mutation_contract.FileMutationInput = if (comptime std.mem.eql(u8, tool_name, "edit_file"))
+                    .{ .edit = .{
+                        .path = try call_alloc.dupe(u8, rel_path),
+                        .old_string = try call_alloc.dupe(u8, "before"),
+                        .new_string = try call_alloc.dupe(u8, "after"),
+                    } }
+                else
+                    .{ .write = .{
+                        .path = try call_alloc.dupe(u8, rel_path),
+                        .content = try call_alloc.dupe(u8, "after\n"),
+                    } };
+                const policy_targets = switch (try permissions.evaluateFileMutationTargets(
+                    call_alloc,
+                    workspace,
+                    mutation_input,
+                    .auto,
+                    .{ .rules = &allow_rules },
+                    &.{},
+                    &.{},
+                )) {
+                    .evaluated => |value| value,
+                    .target_resolution_failure, .policy_denied => return error.TestExpectedAllowed,
+                };
+
+                var trace = try debug_trace.TestTraceFile.start(alloc, "apply-ro.log", "tool");
+                defer trace.deinit(alloc);
+
+                const result = try execute(.{
+                    .call_allocator = call_alloc,
+                    .result_allocator = result_alloc,
+                    .call = call,
+                    .authorization = .{
+                        .input = mutation_input,
+                        .policy_targets = policy_targets,
+                    },
+                });
+
+                try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, result.status);
+                try std.testing.expectEqual(tool_contracts.ToolFailureKind.apply, result.failure_kind);
+                try std.testing.expect(std.mem.find(u8, result.model_output, "file mutation failed before commit: AccessDenied") != null);
+                const display = result.display_output orelse return error.TestExpectedDisplay;
+                const detail = result.status_detail orelse return error.TestExpectedDetail;
+                try std.testing.expectEqualStrings("file mutation failed before commit: access was denied", display);
+                try std.testing.expectEqualStrings("access was denied", detail);
+                try test_error_words.expectNoErrorName(display);
+                try test_error_words.expectNoErrorName(detail);
+                try expectNoControlOrAnsiBytes(display);
+                try expectNoControlOrAnsiBytes(detail);
+
+                const log = try trace.finish(alloc, 64 * 1024);
+                defer alloc.free(log);
+                const expected_trace = try alloc.print(
+                    "typed file mutation apply rejected call_id={s} reason=io_failure err=AccessDenied residue_count=0",
+                    .{call_id},
+                );
+                defer alloc.free(expected_trace);
+                try std.testing.expect(std.mem.find(u8, log, expected_trace) != null);
+
+                var file = try tmp.dir.openFile(zio, sub_path, .{});
+                defer file.close(zio);
+                const disk = try io_mod.readFileToEnd(alloc, &file, 4096);
+                defer alloc.free(disk);
+                try std.testing.expectEqualStrings("before\n", disk);
+            }
+        }
+    }
+}
+
+test "fileMutationRejectionResult formats io_failure with exact name, plain words, trace, and residue safety" {
+    const expectNoControlOrAnsiBytes = struct {
+        fn check(text: []const u8) !void {
+            for (text) |byte| try std.testing.expect(byte >= 0x20 and byte != 0x7f and byte != 0x9b);
+        }
+    }.check;
+    const test_error_words = @import("../shared/error_words.zig");
+    const alloc = std.testing.allocator;
+    const Residue = std.meta.Elem(@FieldType(file_mutation.ApplyRejection, "created_parent_residue"));
+
+    const secret_token = "sk-proj-" ++ "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const canonical = "/tmp/ws/\x1b[31m" ++ secret_token ++ "\x1b[0m/target.txt";
+    const residue_end = "/tmp/ws/\x1b[31m".len + secret_token.len + "\x1b[0m".len;
+    const policy_targets: file_mutation_contract.PolicyEvaluatedFileTargets = .{
+        .canonical_target_path = canonical,
+        .anchor = .{
+            .scope = .workspace,
+            .path_end = 0,
+            .identity = .{ .device = 0, .inode = 0, .kind = .directory },
+            .relative_components = &.{},
+        },
+        .traversal_directories = &.{},
+        .items = &.{},
+        .prompt_required = false,
+    };
+
+    var trace = try debug_trace.TestTraceFile.start(alloc, "reject-format.log", "tool");
+    defer trace.deinit(alloc);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Without residue: exact model_output, display_output, status_detail, and trace across representative errors.
+    for ([_]anyerror{
+        error.AccessDenied,
+        error.NoSpaceLeft,
+        error.ReadOnlyFileSystem,
+        error.InputOutput,
+        error.Canceled,
+    }) |err| {
+        const call_id = try arena.print("rej-clean-{s}", .{@errorName(err)});
+        const res = try fileMutationRejectionResult(
+            arena,
+            policy_targets,
+            .{ .id = call_id, .name = "write_file", .arguments_json = "{}" },
+            .{ .reason = .{ .io_failure = err }, .created_parent_residue = &.{} },
+        );
+        const words = try test_error_words.text(arena, err);
+        const expected_model = try arena.print("file mutation failed before commit: {s}", .{@errorName(err)});
+        const expected_display = try arena.print("file mutation failed before commit: {s}", .{words});
+        try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, res.status);
+        try std.testing.expectEqual(tool_contracts.ToolFailureKind.apply, res.failure_kind);
+        try std.testing.expectEqualStrings(expected_model, res.model_output);
+        const display = res.display_output orelse return error.TestExpectedDisplay;
+        const detail = res.status_detail orelse return error.TestExpectedDetail;
+        try std.testing.expectEqualStrings(expected_display, display);
+        try std.testing.expectEqualStrings(words, detail);
+        try test_error_words.expectNoErrorName(display);
+        try test_error_words.expectNoErrorName(detail);
+        try expectNoControlOrAnsiBytes(display);
+        try expectNoControlOrAnsiBytes(detail);
+    }
+
+    // With residue containing ANSI escapes and a secret-like token: model keeps encoded residue,
+    // display either omits residue or masks and terminal-escapes it with no raw ANSI or secret bytes.
+    const residues = [_]Residue{.{ .path_end = residue_end, .reason = .not_empty }};
+    const with_res = try fileMutationRejectionResult(
+        arena,
+        policy_targets,
+        .{ .id = "rej-residue", .name = "write_file", .arguments_json = "{}" },
+        .{ .reason = .{ .io_failure = error.AccessDenied }, .created_parent_residue = &residues },
+    );
+    try std.testing.expect(std.mem.startsWith(
+        u8,
+        with_res.model_output,
+        "file mutation failed before commit: AccessDenied; approved parent cleanup residue:",
+    ));
+    try std.testing.expect(std.mem.find(u8, with_res.model_output, "(not_empty)") != null);
+    const display_res = with_res.display_output orelse return error.TestExpectedDisplay;
+    const detail_res = with_res.status_detail orelse return error.TestExpectedDetail;
+    try std.testing.expect(std.mem.startsWith(u8, display_res, "file mutation failed before commit: access was denied"));
+    try std.testing.expectEqualStrings("access was denied", detail_res);
+    try std.testing.expect(std.mem.find(u8, display_res, "bbbbbbbbbbbbbbbb") == null);
+    try expectNoControlOrAnsiBytes(display_res);
+    try expectNoControlOrAnsiBytes(detail_res);
+    try test_error_words.expectNoErrorName(display_res);
+    try test_error_words.expectNoErrorName(detail_res);
+
+    const log = try trace.finish(alloc, 128 * 1024);
+    defer alloc.free(log);
+    for ([_]anyerror{
+        error.AccessDenied,
+        error.NoSpaceLeft,
+        error.ReadOnlyFileSystem,
+        error.InputOutput,
+        error.Canceled,
+    }) |err| {
+        const needle = try arena.print(
+            "typed file mutation apply rejected call_id=rej-clean-{s} reason=io_failure err={s} residue_count=0",
+            .{ @errorName(err), @errorName(err) },
+        );
+        try std.testing.expect(std.mem.find(u8, log, needle) != null);
+    }
+    try std.testing.expect(std.mem.find(
+        u8,
+        log,
+        "typed file mutation apply rejected call_id=rej-residue reason=io_failure err=AccessDenied residue_count=1",
+    ) != null);
+}
+
+test "seeded fuzz fileMutationRejectionResult io_failure invariants" {
+    const expectNoControlOrAnsiBytes = struct {
+        fn check(text: []const u8) !void {
+            for (text) |byte| try std.testing.expect(byte >= 0x20 and byte != 0x7f and byte != 0x9b);
+        }
+    }.check;
+    const test_error_words = @import("../shared/error_words.zig");
+    const alloc = std.testing.allocator;
+    const Residue = std.meta.Elem(@FieldType(file_mutation.ApplyRejection, "created_parent_residue"));
+    const ResidueReason = @FieldType(Residue, "reason");
+    const residue_reasons = [_]ResidueReason{ .not_empty, .identity_changed, .remove_failed };
+    const errors = [_]anyerror{
+        error.AccessDenied,
+        error.PermissionDenied,
+        error.ReadOnlyFileSystem,
+        error.NoSpaceLeft,
+        error.DiskQuota,
+        error.FileTooBig,
+        error.NameTooLong,
+        error.FileBusy,
+        error.InputOutput,
+        error.CrossDevice,
+        error.BrokenPipe,
+        error.Unexpected,
+        error.Canceled,
+    };
+    const id_alphabet = "abcdefghijklmnopqrstuvwxyz0123456789-_";
+    const secret_token = "sk-proj-" ++ "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk";
+    const secret_probe = "kkkkkkkkkkkkkkkk";
+
+    var prng = std.Random.DefaultPrng.init(0x51a7_c309);
+    const rng = prng.random();
+
+    var trace = try debug_trace.TestTraceFile.start(alloc, "reject-fuzz.log", "tool");
+    defer trace.deinit(alloc);
+
+    var expected_arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer expected_arena_state.deinit();
+    const expected_alloc = expected_arena_state.allocator();
+    var expected_needles: std.ArrayList([]const u8) = .empty;
+    defer expected_needles.deinit(alloc);
+
+    var iter: usize = 0;
+    while (iter < 500) : (iter += 1) {
+        var iter_arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer iter_arena_state.deinit();
+        const iter_alloc = iter_arena_state.allocator();
+
+        const err = errors[rng.uintLessThan(usize, errors.len)];
+        const suffix_len = rng.intRangeAtMost(usize, 1, 24);
+        var suffix_buf: [24]u8 = undefined;
+        for (suffix_buf[0..suffix_len]) |*ch| {
+            ch.* = id_alphabet[rng.uintLessThan(usize, id_alphabet.len)];
+        }
+        const call_id = try iter_alloc.print("fz-{d}-{s}", .{ iter, suffix_buf[0..suffix_len] });
+
+        const residue_count = rng.intRangeAtMost(usize, 0, 3);
+        var path_buf: std.ArrayList(u8) = .empty;
+        try path_buf.appendSlice(iter_alloc, "/tmp/ws");
+        var residue_buf: [3]Residue = undefined;
+        var has_secret = false;
+        var r_idx: usize = 0;
+        while (r_idx < residue_count) : (r_idx += 1) {
+            try path_buf.append(iter_alloc, '/');
+            switch (rng.uintLessThan(u8, 4)) {
+                0 => try path_buf.appendSlice(iter_alloc, "dir_item"),
+                1 => try path_buf.appendSlice(iter_alloc, "\x1b[31mansi\x1b]0;osc\x07\x1b[0m"),
+                2 => {
+                    try path_buf.appendSlice(iter_alloc, secret_token);
+                    has_secret = true;
+                },
+                else => {
+                    const repeats = rng.intRangeAtMost(usize, 12, 48);
+                    var k: usize = 0;
+                    while (k < repeats) : (k += 1) try path_buf.appendSlice(iter_alloc, "seg-");
+                },
+            }
+            residue_buf[r_idx] = .{
+                .path_end = path_buf.items.len,
+                .reason = residue_reasons[rng.uintLessThan(usize, residue_reasons.len)],
+            };
+        }
+        try path_buf.appendSlice(iter_alloc, "/leaf.txt");
+
+        const policy_targets: file_mutation_contract.PolicyEvaluatedFileTargets = .{
+            .canonical_target_path = path_buf.items,
+            .anchor = .{
+                .scope = .workspace,
+                .path_end = 0,
+                .identity = .{ .device = 0, .inode = 0, .kind = .directory },
+                .relative_components = &.{},
+            },
+            .traversal_directories = &.{},
+            .items = &.{},
+            .prompt_required = false,
+        };
+        const res = try fileMutationRejectionResult(
+            iter_alloc,
+            policy_targets,
+            .{ .id = call_id, .name = "edit_file", .arguments_json = "{}" },
+            .{
+                .reason = .{ .io_failure = err },
+                .created_parent_residue = residue_buf[0..residue_count],
+            },
+        );
+
+        const expected_model_prefix = try iter_alloc.print(
+            "file mutation failed before commit: {s}",
+            .{@errorName(err)},
+        );
+        const expected_words = try test_error_words.text(iter_alloc, err);
+        const expected_display_prefix = try iter_alloc.print(
+            "file mutation failed before commit: {s}",
+            .{expected_words},
+        );
+
+        try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, res.status);
+        try std.testing.expectEqual(tool_contracts.ToolFailureKind.apply, res.failure_kind);
+        try std.testing.expect(std.mem.startsWith(u8, res.model_output, expected_model_prefix));
+        const display = res.display_output orelse return error.TestExpectedDisplay;
+        const detail = res.status_detail orelse return error.TestExpectedDetail;
+        try std.testing.expectEqualStrings(expected_words, detail);
+        if (residue_count == 0) {
+            try std.testing.expectEqualStrings(expected_model_prefix, res.model_output);
+            try std.testing.expectEqualStrings(expected_display_prefix, display);
+        } else {
+            try std.testing.expect(std.mem.find(u8, res.model_output, "; approved parent cleanup residue:") != null);
+            try std.testing.expect(std.mem.startsWith(u8, display, expected_display_prefix));
+        }
+        if (has_secret) {
+            try std.testing.expect(std.mem.find(u8, display, secret_probe) == null);
+        }
+        try expectNoControlOrAnsiBytes(display);
+        try expectNoControlOrAnsiBytes(detail);
+        try test_error_words.expectNoErrorName(display);
+        try test_error_words.expectNoErrorName(detail);
+
+        const needle = try expected_alloc.print(
+            "typed file mutation apply rejected call_id={s} reason=io_failure err={s} residue_count={d}",
+            .{ call_id, @errorName(err), residue_count },
+        );
+        try expected_needles.append(alloc, needle);
+    }
+
+    const log = try trace.finish(alloc, 2 * 1024 * 1024);
+    defer alloc.free(log);
+    for (expected_needles.items) |needle| {
+        try std.testing.expect(std.mem.find(u8, log, needle) != null);
     }
 }
