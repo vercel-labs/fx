@@ -295,7 +295,7 @@ fn sessionGrantToolNameForCall(
     const every_raw = tool_args.nullablePlaceholderStringArg(args, "every");
     const trimmed_every = if (every_raw) |val| std.mem.trim(u8, val, " \t\r\n") else "";
     if (trimmed_every.len > 0) {
-        return arena.print("monitor:scheduled:{s}", .{trimmed_every});
+        return fmt_rt.allocPrint(arena, "monitor:scheduled:{s}", .{trimmed_every});
     }
     return "monitor:stream";
 }
@@ -316,7 +316,7 @@ fn reminderGrantToolName(arena: Allocator, call: ToolCall) ![]const u8 {
     try writeIdentityField(&canonical.writer, prompt);
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(canonical.written(), &digest, .{});
-    return arena.print("{s}{s}", .{ permissions.reminder_grant_prefix, &std.fmt.bytesToHex(digest, .lower) });
+    return fmt_rt.allocPrint(arena, "{s}{s}", .{ permissions.reminder_grant_prefix, &std.fmt.bytesToHex(digest, .lower) });
 }
 
 pub fn suggestedSessionGrantsForCall(
@@ -1663,7 +1663,7 @@ fn unavailableReviewExplanation(
     var cause_buf: [64]u8 = undefined;
     const cause: []const u8 = if (last) |attempt|
         if (attempt.http_status != 0)
-            std.mem.print(&cause_buf, "HTTP {d}", .{attempt.http_status}) catch "HTTP error"
+            fmt_rt.bufPrint(&cause_buf, "HTTP {d}", .{attempt.http_status}) catch "HTTP error"
         else if (attempt.error_name.len > 0)
             text_utils.utf8PrefixByBytes(attempt.error_name, 48)
         else
@@ -1671,27 +1671,30 @@ fn unavailableReviewExplanation(
     else
         @tagName(failure);
     return switch (failure) {
-        .transport_transient, .transport_timed_out => arena.print(
+        .transport_transient, .transport_timed_out => fmt_rt.allocPrint(
+            arena,
             "Safety review unavailable: no answer after {d} tries ({s}). {s}",
             .{ if (log) |value| value.sends() else 1, cause, ask },
         ),
         // The prompt shows this on one row and cuts what does not fit, so the
         // reason comes first.
-        .transport_permanent, .transport_call_failed => if (gateway_reason.len > 0) arena.print(
+        .transport_permanent, .transport_call_failed => if (gateway_reason.len > 0) fmt_rt.allocPrint(
+            arena,
             "Safety review unavailable: {s}. {s}",
             .{ gateway_reason, ask },
-        ) else arena.print(
+        ) else fmt_rt.allocPrint(
+            arena,
             "Safety review unavailable: the reviewer refused the request ({s}). {s}",
             .{ cause, ask },
         ),
-        .turn_review_budget_exhausted => arena.print("Safety review unavailable: this turn used all of its reviews. {s}", .{ask}),
-        .reviewer_unconfigured, .transport_unconfigured => arena.print("Safety review unavailable: no reviewer is set up. {s}", .{ask}),
-        .stored_answers_unread => arena.print("Safety review unavailable: the reviewer could not read all of your earlier answers. {s}", .{ask}),
-        .routing_restricted => arena.print("Safety review unavailable: provider_strict keeps AI Gateway requests with the providers in provider_order, and the typesafeai/jev review cannot be limited to them. {s}", .{ask}),
+        .turn_review_budget_exhausted => fmt_rt.allocPrint(arena, "Safety review unavailable: this turn used all of its reviews. {s}", .{ask}),
+        .reviewer_unconfigured, .transport_unconfigured => fmt_rt.allocPrint(arena, "Safety review unavailable: no reviewer is set up. {s}", .{ask}),
+        .stored_answers_unread => fmt_rt.allocPrint(arena, "Safety review unavailable: the reviewer could not read all of your earlier answers. {s}", .{ask}),
+        .routing_restricted => fmt_rt.allocPrint(arena, "Safety review unavailable: provider_strict keeps AI Gateway requests with the providers in provider_order, and the typesafeai/jev review cannot be limited to them. {s}", .{ask}),
         else => if (failure.is_malformed_completion())
-            arena.print("Safety review unavailable: the reviewer did not return a valid decision. {s}", .{ask})
+            fmt_rt.allocPrint(arena, "Safety review unavailable: the reviewer did not return a valid decision. {s}", .{ask})
         else
-            arena.print("Safety review unavailable ({s}). {s}", .{ @tagName(failure), ask }),
+            fmt_rt.allocPrint(arena, "Safety review unavailable ({s}). {s}", .{ @tagName(failure), ask }),
     };
 }
 
@@ -1722,7 +1725,7 @@ fn promptUnavailableReview(
         .{ call.name, if (hold.auto_review_failure) |failure| @tagName(failure) else "none", call.id },
     );
     const explanation = if (hold.warning) |w|
-        if (hold.review_explanation) |base| try arena.print("{s} {s}", .{ w, base }) else w
+        if (hold.review_explanation) |base| try fmt_rt.allocPrint(arena, "{s} {s}", .{ w, base }) else w
     else
         hold.review_explanation;
     const asked = promptPermissionOutcome(input, arena, call, null, label_override, .approval_required, explanation) catch |err| switch (err) {
@@ -1805,7 +1808,8 @@ fn oversizedWriteFileDiffExplanation(
         cancel_flag,
     );
     if (observed_bytes <= permission_auto_classifier.max_review_evidence_bytes) return null;
-    return try arena.print(
+    return try fmt_rt.allocPrint(
+        arena,
         "Serialized diff is {d} bytes, exceeding the 64 KiB ({d}-byte) automatic-review cap. Apply the change with smaller targeted edit_file calls instead of overwriting the whole file.",
         .{ observed_bytes, permission_auto_classifier.max_review_evidence_bytes },
     );
@@ -2344,7 +2348,7 @@ fn requestPermissionOutcomeWithPrior(
                 // alias: fx refuses it, and the model searches again. Full
                 // access applies no rule, so the open goes on and says why.
                 if (call.toolbox_lookup != null and permission_mode != .yolo) return .{
-                    .tool_failure = why orelse try arena.print("Nothing named {s} is in the toolbox menu. Use toolbox search to find it.", .{alias}),
+                    .tool_failure = why orelse try fmt_rt.allocPrint(arena, "Nothing named {s} is in the toolbox menu. Use toolbox search to find it.", .{alias}),
                 };
                 break :missing try tool_mcp_runtime.fallbackPermission(arena, alias, call.mcp_tool);
             },
@@ -3709,12 +3713,12 @@ fn requestFileMutationPermissionOutcomeFromAdmission(
                     .deny => |reason| .{
                         .decision = .deny,
                         .denial_reason = .user_denied,
-                        .feedback = try arena.print("A hook denied this request: {s}", .{reason}),
+                        .feedback = try fmt_rt.allocPrint(arena, "A hook denied this request: {s}", .{reason}),
                     },
                     .stopped => |reason| .{
                         .decision = .deny,
                         .denial_reason = .user_denied,
-                        .feedback = try arena.print("Request stopped: {s}", .{reason}),
+                        .feedback = try fmt_rt.allocPrint(arena, "Request stopped: {s}", .{reason}),
                     },
                     // A person's cancelled prompt answers deny with no feedback, so the outcome is the same.
                     .cancelled => .{
@@ -4056,7 +4060,7 @@ fn promptPermissionOutcome(
     var request = try interactivePermissionRequest(input, arena, call, label_override);
     if (explanation) |override| {
         request.explanation = if (request.explanation) |base|
-            try arena.print("{s} {s}", .{ override, base })
+            try fmt_rt.allocPrint(arena, "{s} {s}", .{ override, base })
         else
             override;
     }
@@ -4088,7 +4092,7 @@ fn promptPermissionOutcome(
                 const hook_response = permission_request.OwnedPermissionResponse.init(
                     arena,
                     .deny,
-                    try arena.print("A hook denied this request: {s}", .{reason}),
+                    try fmt_rt.allocPrint(arena, "A hook denied this request: {s}", .{reason}),
                 );
                 break :blk try permissionOutcomeForResponse(input, arena, call, &hook_response, .interactive_once, shell_epoch);
             },
@@ -4096,7 +4100,7 @@ fn promptPermissionOutcome(
                 const hook_response = permission_request.OwnedPermissionResponse.init(
                     arena,
                     .deny,
-                    try arena.print("Request stopped: {s}", .{reason}),
+                    try fmt_rt.allocPrint(arena, "Request stopped: {s}", .{reason}),
                 );
                 break :blk try permissionOutcomeForResponse(input, arena, call, &hook_response, .interactive_once, shell_epoch);
             },
@@ -4608,7 +4612,7 @@ fn commandStateMode(
             .tty => "tty",
         },
         .stream => "monitor-stream",
-        .scheduled => arena.print("monitor-scheduled:{s}", .{command.monitor_every orelse ""}),
+        .scheduled => fmt_rt.allocPrint(arena, "monitor-scheduled:{s}", .{command.monitor_every orelse ""}),
     };
 }
 
@@ -5060,7 +5064,8 @@ fn filePermissionStateDisplay(
     std.crypto.hash.sha2.Sha256.hash(prepared.after_content, &after_hash, .{});
     const after_hex = std.fmt.bytesToHex(after_hash[0..8].*, .lower);
     return switch (prepared.preimage) {
-        .absent => try arena.print(
+        .absent => try fmt_rt.allocPrint(
+            arena,
             "{s} {s} preimage=absent after={s}",
             .{ prepared.tool_name, prepared.display_path, &after_hex },
         ),
@@ -5069,7 +5074,8 @@ fn filePermissionStateDisplay(
                 preimage.content_hash[0..8].*,
                 .lower,
             );
-            break :blk try arena.print(
+            break :blk try fmt_rt.allocPrint(
+                arena,
                 "{s} {s} preimage={s} after={s}",
                 .{ prepared.tool_name, prepared.display_path, &before_hex, &after_hex },
             );
@@ -5140,8 +5146,8 @@ fn interactivePermissionRequest(
         if (every.len > 0) {
             const encoded_every = try text_utils.encodeTerminalSafeInline(arena, every, 64);
             const encoded_prompt = try text_utils.encodeTerminalSafeInline(arena, prompt_raw, diff_mod.max_encoded_label_bytes);
-            const label = try arena.print("monitor.reminder {s} {s}", .{ encoded_every.bytes, encoded_prompt.bytes });
-            const explanation = try arena.print("Sends this reminder every {s} until it is stopped or reaches 100 events.", .{encoded_every.bytes});
+            const label = try fmt_rt.allocPrint(arena, "monitor.reminder {s} {s}", .{ encoded_every.bytes, encoded_prompt.bytes });
+            const explanation = try fmt_rt.allocPrint(arena, "Sends this reminder every {s} until it is stopped or reaches 100 events.", .{encoded_every.bytes});
             return .{
                 .label = label,
                 .explanation = explanation,
@@ -5180,7 +5186,7 @@ fn formatMonitorCommandLabel(
     if (every) |cadence| {
         return arena.print("{s} {f} {s}", .{ prefix, text_utils.terminalSafe(cadence), encoded.bytes });
     }
-    return arena.print("{s} {s}", .{ prefix, encoded.bytes });
+    return fmt_rt.allocPrint(arena, "{s} {s}", .{ prefix, encoded.bytes });
 }
 
 fn monitorCommandExplanation(
@@ -5191,7 +5197,8 @@ fn monitorCommandExplanation(
         .none => null,
         .stream => if (context.monitor_until) |until| blk: {
             const encoded = try text_utils.encodeTerminalSafeInline(arena, until, 64);
-            break :blk try arena.print(
+            break :blk try fmt_rt.allocPrint(
+                arena,
                 "Runs in the background as a monitor until a line matches \"{s}\", or until it ends, is stopped, or reaches 100 events.",
                 .{encoded.bytes},
             );
@@ -5268,7 +5275,8 @@ fn shellResolutionFailureMessageTexts(
     const headline = switch (err) {
         error.UnsupportedShell => "Unsupported shell",
         error.RelativeShellPath => "Shell path must be absolute",
-        error.MissingLoginShell => return .{ .model = try arena.print(
+        error.MissingLoginShell => return .{ .model = try fmt_rt.allocPrint(
+            arena,
             "Missing login shell; supported shells: {s}",
             .{supported_shells_text},
         ) },
@@ -5281,7 +5289,8 @@ fn shellResolutionFailureMessageTexts(
             .{ headline, model_context_encoding.scalar(shell_path), supported_shells_text },
         );
     }
-    return .{ .model = try arena.print(
+    return .{ .model = try fmt_rt.allocPrint(
+        arena,
         "{s}; supported shells: {s}",
         .{ headline, supported_shells_text },
     ) };
@@ -5388,7 +5397,7 @@ pub fn permissionTargetResolutionFailureMessageTexts(
     return if (path_arg) |path|
         try model_context_encoding.formatModelAndDisplay(arena, "Cannot resolve path \"{f}\": {s}{s}", .{ model_context_encoding.scalar(path), @errorName(err), hint })
     else
-        .{ .model = try arena.print("Cannot resolve tool target path: {s}{s}", .{ @errorName(err), hint }) };
+        .{ .model = try fmt_rt.allocPrint(arena, "Cannot resolve tool target path: {s}{s}", .{ @errorName(err), hint }) };
 }
 
 fn shellPathForFailureMessage(arena: Allocator, call: ToolCall) !?[]const u8 {

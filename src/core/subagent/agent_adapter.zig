@@ -282,7 +282,7 @@ pub fn run(
 ) execution.ServiceError!execution.RunOutcome {
     @branchHint(.cold);
     var arena_state = std.heap.ArenaAllocator.init(turn.alloc);
-    defer mem_utils.deinit_arena(arena_state);
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const arena = arena_state.allocator();
     var routed_credential: ?credentials.Credential = null;
     defer if (routed_credential) |*credential| credential.deinit(turn.alloc);

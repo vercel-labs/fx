@@ -5,6 +5,7 @@
 //! make the user-initiated trace report useful without requiring tracing.
 
 const builtin = @import("builtin");
+const std = @import("std");
 const debug_trace = @import("../shared/debug_trace.zig");
 const network_metrics = @import("network_metrics.zig");
 const tool_call_metrics = @import("tool_call_metrics.zig");
@@ -152,9 +153,18 @@ pub fn compactionFailureCount() u64 {
     return compactor.traceFailureCount();
 }
 
+const max_render_detail_bytes = @typeInfo(@FieldType(render_metrics.Event, "detail_buf")).array.len;
+
+noinline fn recordRenderRaw(kind: render_metrics.Kind, detail: []const u8) void {
+    render_metrics.record(kind, "{s}", .{detail});
+}
+
 pub fn recordRenderEvent(kind: render_metrics.Kind, comptime fmt: []const u8, args: anytype) void {
     if (!diagnostics_compiled_in) return;
-    render_metrics.record(kind, fmt, args);
+    var buf: [max_render_detail_bytes + 1]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    writer.print(fmt, args) catch {};
+    recordRenderRaw(kind, writer.buffered());
 }
 
 pub fn snapshotRenderEvents(out: []RenderEvent) usize {
