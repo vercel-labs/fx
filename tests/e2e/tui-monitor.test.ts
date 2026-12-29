@@ -4708,3 +4708,110 @@ test.skipIf(!tmuxAvailable())("outside fuzz (fixed seed): idle wait keeps transc
     await sh.quit(); passed = true;
   } finally { for (const h of held) h.release("X"); await profile.close(!passed); }
 }, TIMEOUT);
+
+type ScheduledPrefixCase = {
+  label: string;
+  bashRules: Record<string, "deny">;
+  command: string;
+  wantDenied: boolean;
+};
+
+function tickCmd(head: string, tag: "LEAKED" | "RAN"): string {
+  return `${head} 2>/dev/null; [ -e armed ] && printf 'TICK_%s\\n' ${tag}; printf 'TICK_%s\\n' IDLE`;
+}
+
+async function runScheduledPrefixCase(tc: ScheduledPrefixCase): Promise<void> {
+  const profile = new Profile(`sched-id-${tc.label}`, FX_BIN);
+  let passed = false;
+  try {
+    profile.settings({ ...ON, permission: { bash: tc.bashRules } });
+    profile.script("Watch prefix command.", [
+      () => fakeGatewayToolCall("s1", "monitor", { action: "start", every: "1m", command: tc.command, label: "pfx" }),
+      () => fakeGatewayFinalText("PFX_STARTED"),
+    ]);
+    profile.answer("permission rule now denies this monitor", "SAW_DENIED_STOP");
+    profile.answer("TICK_LEAKED", "SAW_TICK_LEAKED");
+    profile.answer("TICK_RAN", "SAW_TICK_RAN");
+    const shell = await profile.launch({
+      env: {
+        FX_TRACE_SCOPES: "wiring,monitor,permission,tool",
+        FX_PERMISSION_MODE: "full-access",
+        FX_TEST_MONITOR_EVERY_MS: "1200",
+      },
+    });
+    await shell.session.sendText("Watch prefix command.");
+    await shell.session.waitForReplyAndTurnEnd("PFX_STARTED", 30_000);
+    await shell.session.waitForText("1 monitor", 30_000);
+    await shell.command("/permissions auto");
+    await shell.session.waitForText("permissions: mode set to auto", 10_000);
+    writeFileSync(join(profile.workspace, "armed"), "");
+
+    const pane = await shell.session.waitForPane(
+      (p) => p.includes("SAW_DENIED_STOP") || p.includes("SAW_TICK_LEAKED") || p.includes("SAW_TICK_RAN"),
+      25_000,
+    );
+    const checks = existsSync(profile.wiring)
+      ? readFileSync(profile.wiring, "utf8")
+          .split("\n")
+          .filter((l) => l.includes("event=perm_identity.schedule_check v=1"))
+      : [];
+    const ctx = `case=${tc.label} trace=${profile.wiring}\n${checks.join("\n")}`;
+    expect(checks.length, ctx).toBeGreaterThan(0);
+    expect(checks.some((l) => l.includes("framed=false")), ctx).toBe(false);
+    expect(checks.some((l) => l.includes(`decision=${tc.wantDenied ? "deny" : "none"}`)), ctx).toBe(true);
+    expect(pane, ctx).toContain(tc.wantDenied ? "SAW_DENIED_STOP" : "SAW_TICK_RAN");
+    expect(monitorTrace(profile, "event=stop id=mon-1 reason=policy_denied"), ctx).toHaveLength(tc.wantDenied ? 1 : 0);
+    await shell.quit();
+    passed = true;
+  } finally {
+    await profile.close(!passed);
+  }
+}
+
+test.skipIf(!tmuxAvailable())(
+  "permission identity: scheduled monitor recheck enforces deny rules without stripping",
+  async () => {
+    const rows: Array<[string, string, string, boolean]> = [
+      ["benign", "nomatch*", "echo safe", false],
+      ["place", "@fx-*", "@fx-placement:remote:prj_1:x", true],
+      ["env", "@fx-*", "@fx-terminal-env:user:8:/bin/zsh::x", true],
+      ["tty", "@fx-*", "@fx-shell-mode:tty:x", true],
+      ["false", "echo safe*", "@fx-placement:remote:prj_1:echo safe", false],
+    ];
+    for (const [label, pattern, head, wantDenied] of rows) {
+      await runScheduledPrefixCase({
+        label,
+        bashRules: { [pattern]: "deny" },
+        command: tickCmd(head, wantDenied ? "LEAKED" : "RAN"),
+        wantDenied,
+      });
+    }
+  },
+  180_000,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "permission identity: seeded fuzz of scheduled monitor prefix recheck",
+  async () => {
+    const rng = new SeededRng(0x7a314c12);
+    const prefixes = [
+      "@fx-terminal-env:user:8:/bin/zsh::",
+      "@fx-terminal-env:clean:9:/bin/bash::",
+      "@fx-shell-mode:tty:",
+      "@fx-placement:remote:p1:",
+      "@fx-placement:isolated/default:p1:",
+    ] as const;
+    for (let i = 0; i < 4; i += 1) {
+      const p1 = prefixes[rng.int(0, prefixes.length - 1)]!;
+      const p2 = rng.chance(0.5) ? prefixes[rng.int(0, prefixes.length - 1)]! : "";
+      const wantDenied = i % 2 === 0;
+      await runScheduledPrefixCase({
+        label: `fz-${i}`,
+        bashRules: wantDenied ? { [`${p1}${p2}*`]: "deny" } : { "safe_tok*": "deny" },
+        command: tickCmd(`${p1}${p2}safe_tok${i}`, wantDenied ? "LEAKED" : "RAN"),
+        wantDenied,
+      });
+    }
+  },
+  180_000,
+);
