@@ -1955,6 +1955,12 @@
       "module": "fx",
       "test": "deferred_wait_pending preserves active_waiter and ceiling invariants on fuzzed sequences",
       "iterations": 200000
+    },
+    {
+      "name": "step_wait_budget",
+      "module": "fx",
+      "test": "step_wait_budget preserves monotonicity, rollback safety, overflow safety, and yield clamping",
+      "iterations": 200000
     }
   ]
 }

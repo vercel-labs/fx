@@ -15341,6 +15341,13 @@ const PendingCallSlot = struct {
     cancelled: bool = false,
 };
 
+/// Remaining step shell-wait budget after `now_ms - start_ms` elapsed,
+/// saturating at 0 and ignoring backward clock steps.
+pub fn remainingStepWaitMs(budget: u32, start_ms: i64, now_ms: i64) u32 {
+    if (now_ms <= start_ms) return budget;
+    return budget -| @as(u32, @intCast(@min(now_ms -| start_ms, @as(i64, budget))));
+}
+
 const PendingCallScope = struct {
     const max_pending = 16;
     const FlushMode = enum { all, at_least_one, until_index };
@@ -15361,6 +15368,7 @@ const PendingCallScope = struct {
     step_ctx: TraceContext,
     slots: [max_pending]*PendingCallSlot = undefined,
     len: usize = 0,
+    remaining_wait_ms: u32 = tool_dispatch.max_wait_ceiling_ms,
     cancelled_any: bool = false,
     saved_observer: @FieldType(runtime_tool_batch.StepBatchState, "observer") = null,
     observer_emitted: usize = 0,
@@ -15476,7 +15484,13 @@ const PendingCallScope = struct {
         self.flushObserverEvents();
     }
 
+    fn spendWait(self: *PendingCallScope, start_ms: i64) void {
+        self.remaining_wait_ms = remainingStepWaitMs(self.remaining_wait_ms, start_ms, io_mod.awakeMilliTimestamp());
+    }
+
     noinline fn flushPendingCalls(self: *PendingCallScope, mode: FlushMode, target_idx: usize, steering_yielded: *bool) !void {
+        const wait_start_ms = io_mod.awakeMilliTimestamp();
+        defer self.spendWait(wait_start_ms);
         var settled_count: usize = 0;
         while (self.len > 0) {
             if (mode == .at_least_one and settled_count > 0) return;
@@ -22230,6 +22244,7 @@ fn processQueuedPromptLoop(
             } else null;
             const has_trailing = hasTrailingReadyCall(prepared_tool_calls, preparation_batch.preparations, context_deferred_calls, tool_call_index) or pending_scope.len > 0;
             const defer_wait = (comptime !build_options.libfx and !host_target.is_wasm) and (tool_call_index + 1 < prepared_tool_calls.len or pending_scope.len > 0);
+            const wait_start_ms = if (execution_is_command) io_mod.awakeMilliTimestamp() else 0;
             var execution_error: ?anyerror = null;
             var execution = if (expected_mcp_binding != null and
                 expected_mcp_runtime_generation == null and
@@ -22271,6 +22286,7 @@ fn processQueuedPromptLoop(
                 .has_trailing_ready_call = has_trailing,
                 .defer_wait = defer_wait,
                 .steer_yield_immediate = steering_yielded,
+                .max_wait_ms = pending_scope.remaining_wait_ms,
                 .expected_read_identity = permission_result.expected_read_identity,
             }) catch |err| blk: {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -22285,6 +22301,7 @@ fn processQueuedPromptLoop(
                 execution_error = err;
                 break :blk ToolExecutionResult{ .status = .failure, .model_output = try deps.format_tool_execution_error(deps.ctx, arena, tool_call.name, err) };
             };
+            if (execution_is_command) pending_scope.spendWait(wait_start_ms);
             if (execution.pending_call) |pending| {
                 const slot = arena.create(PendingCallSlot) catch |err| {
                     const tmp: PendingCallSlot = .{ .call_index = tool_call_index, .execution_call = execution_call, .status_started = status_started, .pending = pending };
