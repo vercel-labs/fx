@@ -14,6 +14,7 @@ const slack = @import("slack.zig");
 const saved_tool_names = @import("saved_tool_names.zig");
 const share_key = @import("share_key.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const url_reader = @import("../shared/url_reader.zig");
 
 const Allocator = std.mem.Allocator;
 const McpServerConfig = mcp_contract.McpServerConfig;
@@ -48,7 +49,7 @@ pub const Server = struct {
     transport: mcp_contract.McpTransport,
     /// An HTTP server's URL, which also keys its credential; null for stdio.
     url: ?[]const u8,
-    /// What a stdio server runs, to show what is trusted.
+    /// What a stdio server runs, masked for display only (never executed).
     command: ?[]const u8,
     callback_port: ?u16,
     /// Signs in as fx's Slack app, whose redirect says `localhost`.
@@ -126,11 +127,84 @@ pub const Resolved = struct {
     engine_server: []usize,
 };
 
-/// The command and its arguments as one line, quoting what a shell would split.
-pub noinline fn commandLine(arena: Allocator, command: []const u8, args: []const []const u8) Allocator.Error![]const u8 {
+const NextMask = enum { none, value, header };
+
+fn isSecretFlagName(name: []const u8) bool {
+    const stripped = std.mem.trimStart(u8, name, "-");
+    if (stripped.len == 0 or text_utils.isCountKey(stripped)) return false;
+    return text_utils.hasSecretKeyPart(stripped) or
+        text_utils.containsIgnoreCase(stripped, "key") or
+        text_utils.containsIgnoreCase(stripped, "auth") or
+        text_utils.containsIgnoreCase(stripped, "credential");
+}
+
+fn isHttpUrl(text: []const u8) bool {
+    return std.ascii.startsWithIgnoreCase(text, "http://") or std.ascii.startsWithIgnoreCase(text, "https://");
+}
+
+fn maskHeaderArg(arena: Allocator, arg: []const u8) Allocator.Error![]const u8 {
+    if (std.mem.findScalar(u8, arg, ':')) |colon| {
+        const hdr_name = std.mem.trim(u8, arg[0..colon], " \t");
+        if (isSecretFlagName(hdr_name)) {
+            return fmt_rt.allocPrint(arena, "{s}: {s}", .{ hdr_name, text_utils.redaction_marker });
+        }
+    }
+    return url_reader.maskForDisplay(arena, arg);
+}
+
+fn maskArg(arena: Allocator, arg: []const u8, next_mask: *NextMask) Allocator.Error![]const u8 {
+    switch (next_mask.*) {
+        .value => {
+            next_mask.* = .none;
+            if (arg.len > 0 and arg[0] != '-') return text_utils.redaction_marker;
+        },
+        .header => {
+            next_mask.* = .none;
+            return maskHeaderArg(arena, arg);
+        },
+        .none => {},
+    }
+    if (arg.len > 0 and arg[0] == '-') {
+        if (std.mem.eql(u8, arg, "-H") or std.mem.eql(u8, arg, "--header")) {
+            next_mask.* = .header;
+            return arg;
+        }
+        if (std.mem.startsWith(u8, arg, "-H") and arg.len > 2 and arg[2] != '=' and std.mem.findScalar(u8, arg[2..], ':') != null) {
+            return fmt_rt.allocPrint(arena, "-H{s}", .{try maskHeaderArg(arena, arg[2..])});
+        }
+        if (std.mem.findScalar(u8, arg, '=')) |eq| {
+            const flag = arg[0..eq];
+            const val = arg[eq + 1 ..];
+            if (std.mem.eql(u8, flag, "--header") or std.mem.eql(u8, flag, "-H")) {
+                return fmt_rt.allocPrint(arena, "{s}={s}", .{ flag, try maskHeaderArg(arena, val) });
+            }
+            if (isSecretFlagName(flag)) {
+                return fmt_rt.allocPrint(arena, "{s}={s}", .{ flag, text_utils.redaction_marker });
+            }
+            if (isHttpUrl(val)) {
+                return fmt_rt.allocPrint(arena, "{s}={s}", .{ flag, try url_reader.displayAlloc(arena, val) });
+            }
+            return url_reader.maskForDisplay(arena, arg);
+        }
+        if (isSecretFlagName(arg)) {
+            next_mask.* = .value;
+            return arg;
+        }
+        return url_reader.maskForDisplay(arena, arg);
+    }
+    return if (isHttpUrl(arg)) url_reader.displayAlloc(arena, arg) else url_reader.maskForDisplay(arena, arg);
+}
+
+noinline fn formatCommandLine(arena: Allocator, command: []const u8, args: []const []const u8, mask_secrets: bool) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
+    var next_mask: NextMask = .none;
     for (0..args.len + 1) |k| {
-        const word = if (k == 0) command else args[k - 1];
+        const word = if (!mask_secrets)
+            (if (k == 0) command else args[k - 1])
+        else if (k == 0)
+            try url_reader.maskForDisplay(arena, command)
+        else
+            try maskArg(arena, args[k - 1], &next_mask);
         if (k > 0) try out.append(arena, ' ');
         const plain = word.len > 0 and std.mem.findAny(u8, word, command_lex.whitespace ++ "'\"$`\\;|&()<>") == null;
         if (plain) {
@@ -142,6 +216,18 @@ pub noinline fn commandLine(arena: Allocator, command: []const u8, args: []const
         try out.append(arena, '\'');
     }
     return out.items;
+}
+
+/// The command and its arguments as one line, quoting what a shell would split.
+/// Allocates into `arena`.
+pub noinline fn commandLine(arena: Allocator, command: []const u8, args: []const []const u8) Allocator.Error![]const u8 {
+    return formatCommandLine(arena, command, args, false);
+}
+
+/// Like `commandLine`, masking secret flag values, header values, URLs, and
+/// inline tokens before joining and quoting. Allocates into `arena`.
+pub noinline fn maskedCommandLine(arena: Allocator, command: []const u8, args: []const []const u8) Allocator.Error![]const u8 {
+    return formatCommandLine(arena, command, args, true);
 }
 
 /// Allocates everything with `arena`; the engine copies what it keeps. Saved
@@ -168,7 +254,7 @@ pub fn resolve(
             .scope = c.scope,
             .transport = c.transport,
             .url = if (c.url) |u| try arena.dupe(u8, u) else null,
-            .command = if (c.command) |command| try commandLine(arena, command, c.args) else null,
+            .command = if (c.command) |command| try maskedCommandLine(arena, command, c.args) else null,
             .callback_port = if (c.auth) |a| a.callback_port else null,
             .always_loaded = c.always_loaded,
             .workspace = if (c.source == .workspace) try arena.dupe(u8, workspace_root) else null,
@@ -682,4 +768,90 @@ test "a stdio server's command line quotes what a shell would split" {
     defer arena.deinit();
     try std.testing.expectEqualStrings("node server.js --port 3", try commandLine(arena.allocator(), "node", &.{ "server.js", "--port", "3" }));
     try std.testing.expectEqualStrings("npx '' 'a b' 'it'\\''s' '$HOME'", try commandLine(arena.allocator(), "npx", &.{ "", "a b", "it's", "$HOME" }));
+}
+
+test "maskedCommandLine masks secret flags, headers, URLs, and tokens before joining while keeping argv intact" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const fake_gh = "ghp_" ++ "tok_test_" ++ text_utils.repeat("A", 27);
+    const cases = [_]struct { cmd: []const u8, args: []const []const u8, want: []const u8 }{
+        .{ .cmd = "node", .args = &.{ "s.js", "--token", "tok_test_T", "--api-key", "tok_test_K", "--secret", "tok_test_S", "--password", "tok_test_P", "--passwd", "tok_test_W", "--auth", "tok_test_A", "--credential", "tok_test_C" }, .want = "node s.js --token [redacted] --api-key [redacted] --secret [redacted] --password [redacted] --passwd [redacted] --auth [redacted] --credential [redacted]" },
+        .{ .cmd = "node", .args = &.{ "--Token=tok_test_1", "--API-KEY=-tok_test_2", "--Secret=-dash", "--Password=tok_test_3", "--Passwd=tok_test_4", "--Auth=-x", "--Credential=tok_test_5" }, .want = "node --Token=[redacted] --API-KEY=[redacted] --Secret=[redacted] --Password=[redacted] --Passwd=[redacted] --Auth=[redacted] --Credential=[redacted]" },
+        .{ .cmd = "curl", .args = &.{ "-H", "Authorization: Bearer tok_test_H1", "--header", "Proxy-Authorization: Basic tok_test_H2", "--header=X-Api-Key: tok_test_H3", "-HAuthorization:tok_test_H4", "-H=X-Auth-Token: tok_test_H5" }, .want = "curl -H 'Authorization: [redacted]' --header 'Proxy-Authorization: [redacted]' '--header=X-Api-Key: [redacted]' '-HAuthorization: [redacted]' '-H=X-Auth-Token: [redacted]'" },
+        .{ .cmd = "curl", .args = &.{ "-H", "Accept: application/json" }, .want = "curl -H 'Accept: application/json'" },
+        .{ .cmd = "node", .args = &.{ "server.js", "--max-tokens", "100", "--token-count", "5", "--port", "3" }, .want = "node server.js --max-tokens 100 --token-count 5 --port 3" },
+        .{ .cmd = "./docs-v2.py", .args = &.{}, .want = "./docs-v2.py" },
+        .{ .cmd = "${WORKSPACE_MCP_COMMAND}", .args = &.{"${WORKSPACE_MCP_FIXTURE}"}, .want = "'${WORKSPACE_MCP_COMMAND}' '${WORKSPACE_MCP_FIXTURE}'" },
+        .{ .cmd = "npx", .args = &.{ "pkg", "--", "--token", "tok_test_DD" }, .want = "npx pkg -- --token [redacted]" },
+        .{ .cmd = "node", .args = &.{ "--auth", "--port", "3", "--auth", "--token", "tok_test_CHAIN" }, .want = "node --auth --port 3 --auth --token [redacted]" },
+        .{ .cmd = "env", .args = &.{ "API_KEY=tok_test_ENV", fake_gh, "https://api.example/mcp?token=tok_test_U1&api-key=tok_test_U2&q=1", "--url=https://api.example/mcp?api-key=tok_test_U3" }, .want = "env API_KEY=[redacted] [redacted] 'https://api.example/mcp?token=[redacted]&api-key=[redacted]&q=1' --url=https://api.example/mcp?api-key=[redacted]" },
+    };
+    for (cases) |c| {
+        const got = try maskedCommandLine(a, c.cmd, c.args);
+        try testing.expectEqualStrings(c.want, got);
+        try testing.expect(std.mem.find(u8, got, "tok_test") == null);
+    }
+
+    var inherited: std.process.Environ.Map = .init(testing.allocator);
+    defer inherited.deinit();
+    const raw_args = [_][]const u8{ "srv.js", "--token", "tok_test_LIVE", "-H", "X-Api-Key: tok_test_HDR" };
+    const configs = [_]McpServerConfig{.{ .name = "s", .command = "node", .args = &raw_args }};
+    const r = try resolve(a, &configs, &inherited, "/Users/example/repo", "/Users/example");
+    try testing.expectEqualStrings("node srv.js --token [redacted] -H 'X-Api-Key: [redacted]'", r.servers[0].command.?);
+    try testing.expectEqualStrings("tok_test_LIVE", r.engine[0].transport.stdio.argv[3]);
+    try testing.expectEqualStrings("X-Api-Key: tok_test_HDR", r.engine[0].transport.stdio.argv[5]);
+}
+
+test "maskedCommandLine fuzz never leaks seeded secret sentinels across flags and headers" {
+    var prng = std.Random.DefaultPrng.init(0x2026_1228);
+    const rand = prng.random();
+    const stems = [_][]const u8{ "token", "key", "secret", "password", "passwd", "auth", "credential" };
+    const prefixes = [_][]const u8{ "", "api-", "x-", "my_", "proxy-" };
+    const suffixes = [_][]const u8{ "", "-id", "_val", "-header", "" };
+    const hdr_names = [_][]const u8{ "Authorization", "Proxy-Authorization", "X-Api-Key", "X-Auth-Token", "X-Secret-Key", "X-Credential" };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    for (0..300) |iter| {
+        _ = arena_state.reset(.retain_capacity);
+        const a = arena_state.allocator();
+        const sentinel = try fmt_rt.allocPrint(a, "tok_fuzz_{x:0>12}", .{rand.int(u48)});
+        const raw_flag = try fmt_rt.allocPrint(a, "--{s}{s}{s}", .{
+            prefixes[rand.uintLessThan(usize, prefixes.len)],
+            stems[rand.uintLessThan(usize, stems.len)],
+            suffixes[rand.uintLessThan(usize, suffixes.len)],
+        });
+        for (raw_flag[2..]) |*ch| {
+            if (std.ascii.isAlphabetic(ch.*)) ch.* = if (rand.boolean()) std.ascii.toUpper(ch.*) else std.ascii.toLower(ch.*);
+        }
+        var args: std.ArrayList([]const u8) = .empty;
+        if (rand.boolean()) try args.appendSlice(a, &.{ "--port", "3" });
+        if (rand.boolean()) try args.appendSlice(a, &.{ "--max-tokens", "100" });
+        if (rand.boolean()) try args.append(a, "--");
+        switch (iter % 5) {
+            0 => try args.appendSlice(a, &.{ raw_flag, sentinel }),
+            1 => {
+                const dash: []const u8 = if (rand.boolean()) "-" else "";
+                try args.append(a, try fmt_rt.allocPrint(a, "{s}={s}{s}", .{ raw_flag, dash, sentinel }));
+            },
+            2 => {
+                const hdr = try a.dupe(u8, hdr_names[rand.uintLessThan(usize, hdr_names.len)]);
+                for (hdr) |*ch| if (std.ascii.isAlphabetic(ch.*)) {
+                    ch.* = if (rand.boolean()) std.ascii.toUpper(ch.*) else std.ascii.toLower(ch.*);
+                };
+                try args.appendSlice(a, &.{ if (rand.boolean()) "-H" else "--header", try fmt_rt.allocPrint(a, "{s}: Bearer {s}", .{ hdr, sentinel }) });
+            },
+            3 => {
+                const hdr = hdr_names[rand.uintLessThan(usize, hdr_names.len)];
+                try args.append(a, try fmt_rt.allocPrint(a, "{s}={s}: {s}", .{ if (rand.boolean()) "--header" else "-H", hdr, sentinel }));
+            },
+            4 => {
+                const hdr = hdr_names[rand.uintLessThan(usize, hdr_names.len)];
+                try args.append(a, try fmt_rt.allocPrint(a, "-H{s}:{s}", .{ hdr, sentinel }));
+            },
+            else => unreachable,
+        }
+        const got = try maskedCommandLine(a, "node", args.items);
+        try testing.expect(std.mem.find(u8, got, sentinel) == null);
+    }
 }

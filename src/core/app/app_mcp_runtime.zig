@@ -3,6 +3,7 @@ const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
+const mem_utils = @import("../shared/mem_utils.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const types = @import("../shared/types.zig");
@@ -1662,7 +1663,7 @@ noinline fn prepareTrust(arena: Allocator, workspace_root: []const u8) !TrustSna
         try entries.append(arena, try project_config.formatEntry(arena, cfg.name, cfg.fingerprint));
         if (entries.items.len <= 3) {
             if (entries.items.len > 1) try out.appendSlice(arena, ", ");
-            const target = if (cfg.command) |cmd| try mcp_config.commandLine(arena, cmd, cfg.args) else cfg.url orelse "";
+            const target = if (cfg.command) |cmd| try mcp_verbs.maskedCommandLine(arena, cmd, cfg.args) else cfg.url orelse "";
             const name = try text_utils.encodeTerminalSafe(arena, cfg.name, 160);
             const safe_target = try text_utils.encodeTerminalSafe(arena, try mcp_verbs.maskTarget(arena, cfg.command == null, target), 160);
             try out.appendSlice(arena, try fmt_rt.allocPrint(arena, "{s} ({s})", .{ name.bytes, safe_target.bytes }));
@@ -1689,7 +1690,7 @@ pub fn trustFolder(app: anytype) !void {
 /// Trusts every server in the folder's .mcp.json, and says so.
 pub fn trustProjectServers(app: anytype) !void {
     var arena: std.heap.ArenaAllocator = .init(app.alloc);
-    defer arena.deinit();
+    defer mem_utils.deinit_arena_ref(&arena);
     const snap = try prepareTrust(arena.allocator(), app.workspace_root);
     try trustFolderWithAttempt(app, config_runtime.attemptProjectMcpMutation(app.alloc, app.workspace_root, .{ .approve_all = snap.entries }), snap.summary);
 }
@@ -3186,8 +3187,18 @@ test "prepareTrust formats 1, 3, and 5 servers into one line matching pinned ent
             .hidden = &.{"tok_test"},
         },
         .{
+            .json = "{\"mcpServers\":{\"two\":{\"command\":\"node\",\"args\":[\"srv.js\",\"--token\",\"tok_test_TWOARG\",\"-H\",\"Authorization: Bearer tok_test_HDR\",\"-H\",\"X-Api-Key: tok_test_XKEY\",\"--max-tokens\",\"100\"]},\"straddle\":{\"command\":\"./docs.py\",\"args\":[\"--pad\",\"" ++ text_utils.repeat("b", 140) ++ "\",\"--token\",\"tok_test_STRADDLE_TWOARG\"]}}}",
+            .want = null,
+            .hidden = &.{"tok_test"},
+        },
+        .{
             .json = "{\"mcpServers\":{\"docs\":{\"command\":\"./docs-v2.py\"},\"web\":{\"type\":\"http\",\"url\":\"https://web.example/mcp\"},\"tmpl\":{\"command\":\"${WORKSPACE_MCP_COMMAND}\",\"args\":[\"${WORKSPACE_MCP_FIXTURE}\"]}}}",
             .want = "Trusted this folder. Approved its MCP servers: docs (./docs-v2.py), web (https://web.example/mcp), tmpl ('${WORKSPACE_MCP_COMMAND}' '${WORKSPACE_MCP_FIXTURE}')",
+            .hidden = &.{},
+        },
+        .{
+            .json = "{\"mcpServers\":{\"plain\":{\"command\":\"node\",\"args\":[\"server.js\",\"--port\",\"3\",\"--max-tokens\",\"100\"]}}}",
+            .want = "Trusted this folder. Approved its MCP servers: plain (node server.js --port 3 --max-tokens 100)",
             .hidden = &.{},
         },
     };

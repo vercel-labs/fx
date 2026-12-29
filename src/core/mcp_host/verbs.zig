@@ -16,6 +16,7 @@ const project_config = @import("../mcp/project_config.zig");
 const workspace_config = @import("../mcp/workspace_config.zig");
 pub const formatChangedServer = project_config.formatChangedServer;
 pub const commandLine = @import("config.zig").commandLine;
+pub const maskedCommandLine = @import("config.zig").maskedCommandLine;
 const config_file = @import("config_file.zig");
 const credentials = @import("credentials.zig");
 const kept_sign_outs = @import("kept_sign_outs.zig");
@@ -199,7 +200,7 @@ pub fn parse(arena: Allocator, surface: Surface, args: []const []const u8) Alloc
                 break :url n[1];
             };
             if (!std.mem.startsWith(u8, url, "https://") and !std.mem.startsWith(u8, url, "http://"))
-                return usage(arena, verb, "'{s}' isn't a URL. A stdio server's command goes after --.", .{url});
+                return usage(arena, verb, "'{s}' isn't a URL. A stdio server's command goes after --.", .{try maskTarget(arena, false, url)});
             if (pair_flag == .env) return usage(arena, verb, "--env is for stdio servers; use --header for HTTP.", .{});
             return .{ .command = .{ .add = .{ .name = name, .file = file, .entry = .{ .http = .{ .url = url, .headers = pairs.items } }, .login = !no_login } } };
         },
@@ -1082,12 +1083,13 @@ fn show(c: Context, arena: Allocator, name: []const u8, json: bool) !u8 {
     // A reload may have taken it out since: the host takes changes in place.
     const status = findStatus(try host.runtime.statuses(arena), name) orelse return missing(c, arena, name);
     const p = try paths(c, arena);
+    const masked_url = if (server.url) |u| try maskTarget(arena, true, u) else null;
     if (json) {
         var j: JsonOut = .{ .w = c.out };
         try j.beginObj();
         try writeStatusFields(&j, status, p);
         try j.optStr("version", status.version);
-        try j.optStr("url", server.url);
+        try j.optStr("url", masked_url);
         try j.optStr("command", server.command);
         try j.key("tools");
         try c.out.writeByte('[');
@@ -1107,7 +1109,7 @@ fn show(c: Context, arena: Allocator, name: []const u8, json: bool) !u8 {
         if (try droppedText(arena, status)) |left_out| try fmt_rt.print(w, "  left out   {s}\n", .{left_out});
         if (status.version) |v| try fmt_rt.print(w, "  version    {s}\n", .{try safe(arena, v)});
         try fmt_rt.print(w, "  transport  {s}\n", .{@tagName(status.transport)});
-        if (server.url) |u| try fmt_rt.print(w, "  url        {s}\n", .{try safe(arena, u)});
+        if (masked_url) |u| try fmt_rt.print(w, "  url        {s}\n", .{try safe(arena, u)});
         if (server.command) |cmd| try fmt_rt.print(w, "  command    {s}\n", .{try safe(arena, cmd)});
         try fmt_rt.print(w, "  source     {s}\n", .{fileLabel(sourceFile(status))});
         if (status.last_error) |e| try fmt_rt.print(w, "  error      {s}\n", .{try safe(arena, e)});
@@ -2664,4 +2666,8 @@ test "maskTarget masks URL credentials and secret command args without altering 
     for (cases) |c| {
         try testing.expectEqualStrings(c.want, try maskTarget(a, c.is_url, c.raw));
     }
+    const masked_cmd = try maskedCommandLine(a, "./docs.py", &.{ "--token", "tok_test_TWOARG", "-H", "Authorization: Bearer tok_test_HDR" });
+    try testing.expectEqualStrings("./docs.py --token [redacted] -H 'Authorization: [redacted]'", try maskTarget(a, false, masked_cmd));
+    const bad_add = (try parseCli(a, &.{ "add", "web", "w.example?token=tok_test_BADURL" })).usage.message;
+    try testing.expectEqualStrings("'w.example?token=[redacted]' isn't a URL. A stdio server's command goes after --.", bad_add);
 }

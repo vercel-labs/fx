@@ -3799,24 +3799,120 @@ describe("fx mcp leading-dash and empty server names", () => {
           api: { type: "http", url: "https://api.example/mcp?token=tok_test_URL_SECRET&api-key=tok_test_KEY_SECRET&q=1" },
           longurl: { type: "http", url: `https://api.example/mcp?p=${"a".repeat(200)}&token=tok_test_STRADDLE_URL_SECRET` },
           cli: { command: "./docs.py", args: ["--token=tok_test_ARG_SECRET"] },
+          cli2: {
+            command: "./docs.py",
+            args: [
+              "--token",
+              "tok_test_TWOARG",
+              "--api-key",
+              "tok_test_KEY2",
+              "--secret",
+              "tok_test_SEC2",
+              "--auth",
+              "tok_test_AUTH2",
+              "--credential",
+              "tok_test_CRED2",
+              "--api-key=tok_test_EQ",
+              "-H",
+              "Authorization: Bearer tok_test_HDR",
+              "--header",
+              "X-Api-Key: tok_test_XKEY",
+              "--max-tokens",
+              "100",
+            ],
+          },
           longcli: { command: "./docs.py", args: ["--pad", "b".repeat(210), "--token=tok_test_STRADDLE_ARG_SECRET"] },
+          longcli2: { command: "./docs.py", args: ["--pad", "b".repeat(210), "--token", "tok_test_STRADDLE_TWOARG"] },
           plain: { command: "./docs-v2.py" },
           web: { type: "http", url: "https://web.example/mcp" },
         },
       }),
     );
+    const badAdd = await runFx(["mcp", "add", "bad", "w.example?token=tok_test_BADURL"], { cwd: c.workspace, env, timeoutMs: 20_000 });
+    expect(badAdd.code, `trace=${trace}`).toBe(2);
+    expect(badAdd.stdout + badAdd.stderr).not.toContain("tok_test");
+
+    for (const [args, want] of [
+      [["mcp", "show", "cli2"], "--token [redacted]"],
+      [["mcp", "show", "--json", "cli2"], "'X-Api-Key: [redacted]'"],
+      [["mcp", "show", "api"], "https://api.example/mcp?token=[redacted]&api-key=[redacted]&q=1"],
+      [["mcp", "show", "--json", "api"], "https://api.example/mcp?token=[redacted]&api-key=[redacted]&q=1"],
+    ] as const) {
+      const res = await runFx([...args], { cwd: c.workspace, env, timeoutMs: 20_000 });
+      expect(res.code, `args=${args.join(" ")} trace=${trace}`).toBe(1);
+      expect(res.stdout, `args=${args.join(" ")}`).toContain(want);
+      expect(res.stdout + res.stderr, `args=${args.join(" ")}`).not.toContain("tok_test");
+    }
+    const cli2Json = JSON.parse((await runFx(["mcp", "show", "--json", "cli2"], { cwd: c.workspace, env, timeoutMs: 20_000 })).stdout) as { command: string };
+    expect(cli2Json.command).toBe(
+      "./docs.py --token [redacted] --api-key [redacted] --secret [redacted] --auth [redacted] --credential [redacted] --api-key=[redacted] -H 'Authorization: [redacted]' --header 'X-Api-Key: [redacted]' --max-tokens 100",
+    );
+
+    for (const args of [["mcp", "list"], ["mcp", "list", "--json"]] as const) {
+      const res = await runFx([...args], { cwd: c.workspace, env, timeoutMs: 20_000 });
+      expect(res.code, `args=${args.join(" ")} trace=${trace}`).toBe(0);
+      expect(res.stdout + res.stderr, `args=${args.join(" ")}`).not.toContain("tok_test");
+    }
+
     const one = await runFx(["mcp", "approve", "api"], { cwd: c.workspace, env, timeoutMs: 20_000 });
-    expect(one.code).toBe(0);
+    expect(one.code, `trace=${trace}`).toBe(0);
     expect(one.stdout).toBe("Approved api, which connects to: https://api.example/mcp?token=[redacted]&api-key=[redacted]&q=1\n");
     expect(one.stdout + one.stderr).not.toContain("tok_test");
 
     const all = await runFx(["mcp", "approve", "--all"], { cwd: c.workspace, env, timeoutMs: 20_000 });
-    expect(all.code).toBe(0);
+    expect(all.code, `trace=${trace}`).toBe(0);
     expect(all.stdout).toContain("Approved cli, which runs: ./docs.py --token=[redacted]\n");
+    expect(all.stdout).toContain("Approved cli2, which runs: ./docs.py --token [redacted] --api-key [redacted]");
     expect(all.stdout).toContain("Approved plain, which runs: ./docs-v2.py\n");
     expect(all.stdout).toContain("Approved web, which connects to: https://web.example/mcp\n");
-    expect(all.stdout + all.stderr + (bytesOf(trace) ?? "")).not.toContain("tok_test");
+
+    const listedAfter = await runFx(["mcp", "list", "--json"], { cwd: c.workspace, env, timeoutMs: 20_000 });
+    expect(listedAfter.code, `trace=${trace}`).toBe(0);
+    expect(all.stdout + all.stderr + listedAfter.stdout + listedAfter.stderr + (bytesOf(trace) ?? "")).not.toContain("tok_test");
   }, 60_000);
+
+  test("seeded secret MCP args never leak across show, list, and approve", async () => {
+    const c = createIsolatedCase();
+    const trace = join(c.home, "mask-fuzz.log");
+    const env = { ...c.env, FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "mcp" };
+    const stems = ["token", "api-key", "secret", "password", "passwd", "auth", "credential"];
+    const headers = ["Authorization", "Proxy-Authorization", "X-Api-Key", "X-Auth-Token", "X-Credential"];
+    for (let s = 1; s <= 20; s += 1) {
+      let seed = (0x20261228 + s * 0x9e3779b1) >>> 0;
+      const next = () => {
+        seed = (seed + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return (t ^ (t >>> 14)) >>> 0;
+      };
+      const sentinel = `tok_fuzz_${s}_${next().toString(16).padStart(8, "0")}`;
+      const stem = stems[next() % stems.length]!;
+      const hdr = headers[next() % headers.length]!;
+      const casedFlag = Array.from(`--${stem}`, (ch, idx) => (idx >= 2 && (next() & 1) === 1 ? ch.toUpperCase() : ch)).join("");
+      const kind = s % 5;
+      const args: string[] = [];
+      if ((next() & 1) === 1) args.push("--max-tokens", "100");
+      if ((next() & 1) === 1) args.push("--");
+      if (kind === 0) args.push(casedFlag, sentinel);
+      else if (kind === 1) args.push(`${casedFlag}=${(next() & 1) === 1 ? "-" : ""}${sentinel}`);
+      else if (kind === 2) args.push((next() & 1) === 1 ? "-H" : "--header", `${hdr}: Bearer ${sentinel}`);
+      else if (kind === 3) args.push(`${(next() & 1) === 1 ? "--header" : "-H"}=${hdr}: ${sentinel}`);
+      else args.push(`-H${hdr}:${sentinel}`);
+      writeFileSync(c.projectPath, JSON.stringify({ mcpServers: { s: { command: "./docs.py", args } } }));
+      const shown = await runFx(["mcp", "show", "--json", "s"], { cwd: c.workspace, env, timeoutMs: 20_000 });
+      expect(shown.code, `seed=${s} kind=${kind} trace=${trace}`).toBe(1);
+      expect(shown.stdout + shown.stderr, `seed=${s} kind=${kind}`).not.toContain(sentinel);
+      const parsed = JSON.parse(shown.stdout) as { command: string };
+      expect(parsed.command, `seed=${s} kind=${kind}`).not.toContain(sentinel);
+      const listed = await runFx(["mcp", "list", "--json"], { cwd: c.workspace, env, timeoutMs: 20_000 });
+      expect(listed.code, `seed=${s} kind=${kind}`).toBe(0);
+      expect(listed.stdout + listed.stderr, `seed=${s} kind=${kind}`).not.toContain(sentinel);
+      const approved = await runFx(["mcp", "approve", "s"], { cwd: c.workspace, env, timeoutMs: 20_000 });
+      expect(approved.code, `seed=${s} kind=${kind}`).toBe(0);
+      expect(approved.stdout + approved.stderr, `seed=${s} kind=${kind}`).not.toContain(sentinel);
+    }
+    expect(bytesOf(trace) ?? "").not.toContain("tok_fuzz_");
+  }, 90_000);
 
   test("seeded deep and random .mcp.json payloads never crash fx mcp list", async () => {
     const c = createIsolatedCase();

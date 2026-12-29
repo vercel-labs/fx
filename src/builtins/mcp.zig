@@ -150,7 +150,7 @@ pub noinline fn pinLegacyWorkspaceConfigs(alloc: Allocator, home: ?[]const u8, w
             } else |err| keepCancel(err);
         } else {
             keepCancel(attempt.failure.err);
-            debug_trace.logf("mcp", "workspace MCP pin failed err={s}", .{@errorName(attempt.failure.err)});
+            debug_trace.logf("mcp", "workspace MCP pin failed err={t}", .{attempt.failure.err});
         }
     }
     for (configs) |*cfg| if (cfg.needs_pin) {
