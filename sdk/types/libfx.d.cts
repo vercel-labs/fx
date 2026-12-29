@@ -505,7 +505,7 @@ export interface FxSharedOptions<Event> {
   observe?: FxObserve;
   /** @deprecated Use `observe`. It has the same shape and behavior. */
   hooks?: FxObserve;
-  /** The complete host-owned system context, up to 64 KiB of UTF-8. An array is joined with blank lines. */
+  /** The complete host-owned system context, up to 512 KiB (524,288 bytes) of UTF-8. An array is joined with blank lines. */
   instructions?: string | readonly string[];
   tools?: FxTools;
   /** Replaces the global `fetch` for model and catalog requests. It must keep each request's `redirect: "manual"`. */
@@ -895,7 +895,7 @@ export interface FxSessionOptions {
   context?: JsonValue;
   /** The model for those turns instead of the agent's whole model choice: a model ID, or a model object. Spaces around an ID are trimmed, as for the agent's. */
   model?: string | FxModelOptions;
-  /** The system context for those turns instead of the agent's. An array is joined with blank lines. */
+  /** The system context for those turns instead of the agent's, up to 512 KiB (524,288 bytes) of UTF-8. An array is joined with blank lines. */
   instructions?: string | readonly string[];
 }
 

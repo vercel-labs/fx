@@ -20,6 +20,7 @@ export interface SkillRecord {
 
 /** What `createSkillsAdapter()` returns: spread it into the agent options. */
 export interface SkillsAdapter {
+  /** Joined skill sections, up to 512 KiB (524,288 bytes) of UTF-8. */
   instructions: string;
   tools: FxAgentTool[];
 }
