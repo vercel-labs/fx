@@ -108,7 +108,7 @@ fn callWithList(
     // returns its memory when it ends; only the result body comes from
     // `ctx.allocator`.
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
-    defer mem_utils.deinit_arena(arena_state);
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const arena = arena_state.allocator();
 
     const requested_root = resolveSearchRoot(arena, ctx.workspace_root, input.path) catch |err| {

@@ -164,7 +164,7 @@ pub const Check = struct {
             return;
         }
         _ = self.lookup.start(provider, input, null, 0) catch |err| {
-            debug_trace.logf("token_pass", "check start failed err={s}", .{@errorName(err)});
+            debug_trace.logf("token_pass", "check start failed err={t}", .{err});
             return;
         };
         self.started_ms = io_mod.awakeMilliTimestamp();
@@ -389,13 +389,13 @@ pub fn forgetSignedOut(
     const named = name(alloc, source, api_key, account, team) orelse return;
     const id = named.saved_as orelse return;
     token_pass_memory.forget(alloc, home, &id) catch |err| {
-        debug_trace.logf("token_pass", "saved answer not forgotten err={s}", .{@errorName(err)});
+        debug_trace.logf("token_pass", "saved answer not forgotten err={t}", .{err});
     };
 }
 
 fn saveAnswer(alloc: Allocator, home: []const u8, id: []const u8, answer: token_pass.Answer) void {
     token_pass_memory.save(alloc, home, id, answer) catch |err| {
-        debug_trace.logf("token_pass", "saved answer not written err={s}", .{@errorName(err)});
+        debug_trace.logf("token_pass", "saved answer not written err={t}", .{err});
     };
 }
 
@@ -469,14 +469,14 @@ const BackgroundSaver = struct {
                     .save => |s| {
                         token_pass_memory.saveCancellable(alloc, item.home, &item.id, s.answer, &self.cancel) catch |err| {
                             if (err != error.Cancelled) {
-                                debug_trace.logf("token_pass", "saved answer not written err={s}", .{@errorName(err)});
+                                debug_trace.logf("token_pass", "saved answer not written err={t}", .{err});
                             }
                         };
                     },
                     .forget => {
                         token_pass_memory.forgetCancellable(alloc, item.home, &item.id, &self.cancel) catch |err| {
                             if (err != error.Cancelled) {
-                                debug_trace.logf("token_pass", "saved answer not forgotten err={s}", .{@errorName(err)});
+                                debug_trace.logf("token_pass", "saved answer not forgotten err={t}", .{err});
                             }
                         };
                     },
@@ -525,7 +525,7 @@ const BackgroundSaver = struct {
     fn ensureWorker(self: *BackgroundSaver) ?*Worker {
         if (self.worker) |existing| return existing;
         const created = std.heap.c_allocator.create(Worker) catch |err| {
-            debug_trace.logf("token_pass", "saved answer not queued err={s}", .{@errorName(err)});
+            debug_trace.logf("token_pass", "saved answer not queued err={t}", .{err});
             return null;
         };
         created.* = .{};
@@ -536,7 +536,7 @@ const BackgroundSaver = struct {
 
     fn startWorker(worker: *Worker) bool {
         worker.group.concurrent(io_mod.getIo(), Worker.run, .{worker}) catch |err| {
-            debug_trace.logf("token_pass", "saved answer worker start failed err={s}", .{@errorName(err)});
+            debug_trace.logf("token_pass", "saved answer worker start failed err={t}", .{err});
             worker.mutex.lockUncancelable(io_mod.getIo());
             worker.running = false;
             worker.idle.set(io_mod.getIo());
@@ -596,7 +596,7 @@ const BackgroundSaver = struct {
             }
             if (!merged) {
                 const owned_home = alloc.dupe(u8, home) catch |err| {
-                    debug_trace.logf("token_pass", "saved answer not queued err={s}", .{@errorName(err)});
+                    debug_trace.logf("token_pass", "saved answer not queued err={t}", .{err});
                     return false;
                 };
                 worker.queue.append(alloc, .{
@@ -605,7 +605,7 @@ const BackgroundSaver = struct {
                     .kind = .{ .save = .{ .answer = answer, .log_check_answered = log_check_answered } },
                 }) catch |err| {
                     alloc.free(owned_home);
-                    debug_trace.logf("token_pass", "saved answer not queued err={s}", .{@errorName(err)});
+                    debug_trace.logf("token_pass", "saved answer not queued err={t}", .{err});
                     return false;
                 };
             }
@@ -629,7 +629,7 @@ const BackgroundSaver = struct {
         }
         if (comptime builtin.single_threaded) {
             token_pass_memory.forget(std.heap.c_allocator, home, &id) catch |err| {
-                debug_trace.logf("token_pass", "saved answer not forgotten err={s}", .{@errorName(err)});
+                debug_trace.logf("token_pass", "saved answer not forgotten err={t}", .{err});
             };
             return;
         }
@@ -663,7 +663,7 @@ const BackgroundSaver = struct {
             worker.queue.items.len = write_idx;
             if (!has_forget) {
                 const owned_home = alloc.dupe(u8, home) catch |err| {
-                    debug_trace.logf("token_pass", "saved answer not queued err={s}", .{@errorName(err)});
+                    debug_trace.logf("token_pass", "saved answer not queued err={t}", .{err});
                     return;
                 };
                 worker.queue.append(alloc, .{
@@ -672,7 +672,7 @@ const BackgroundSaver = struct {
                     .kind = .forget,
                 }) catch |err| {
                     alloc.free(owned_home);
-                    debug_trace.logf("token_pass", "saved answer not queued err={s}", .{@errorName(err)});
+                    debug_trace.logf("token_pass", "saved answer not queued err={t}", .{err});
                     return;
                 };
             }

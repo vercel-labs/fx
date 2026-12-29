@@ -696,7 +696,17 @@ pub const CompactorCaller = struct {
             return .{ .reply = try providerFailed(alloc, .provider, "kind=no_block expected={s} parts_bytes={d} text_bytes={d}", .{ @tagName(expected), parts.len, text.len }) };
         }
         if (!std.unicode.utf8ValidateSlice(text)) return .{ .reply = try providerFailed(alloc, .truncated, "bytes={d}", .{text.len}) };
-        compactor.traceLog(false, "provider compaction block model={s} text_bytes={d} parts_bytes={d} input_tokens={any} cache_read_tokens={any}", .{ self.model, text.len, parts.len, completion.usage.input_tokens, completion.usage.cache_read_tokens });
+        {
+            var input_buf: [20]u8 = undefined;
+            var cache_read_buf: [20]u8 = undefined;
+            compactor.traceLog(false, "provider compaction block model={s} text_bytes={d} parts_bytes={d} input_tokens={s} cache_read_tokens={s}", .{
+                self.model,
+                text.len,
+                parts.len,
+                compactor.traceOptU64(&input_buf, completion.usage.input_tokens),
+                compactor.traceOptU64(&cache_read_buf, completion.usage.cache_read_tokens),
+            });
+        }
         const provider = try alloc.dupe(u8, self.provider.label());
         errdefer alloc.free(provider);
         const owned_text = try alloc.dupe(u8, text);
@@ -817,10 +827,20 @@ pub const CompactorCaller = struct {
             outcome = try self.completeCall(alloc, call, conversation, options, &receipt, &stopped_receipt);
         }
         const usage: types.Usage = if (receipt) |settled| settled.usage else .{};
-        compactor.traceLog(false, "compaction model call model={s} after_conversation={} input_tokens={any} cache_read_tokens={any} cache_write_tokens={any} output_tokens={any}", .{
-            call.model,               call.after_conversation, usage.input_tokens, usage.cache_read_tokens,
-            usage.cache_write_tokens, usage.output_tokens,
-        });
+        {
+            var input_buf: [20]u8 = undefined;
+            var cache_read_buf: [20]u8 = undefined;
+            var cache_write_buf: [20]u8 = undefined;
+            var output_buf: [20]u8 = undefined;
+            compactor.traceLog(false, "compaction model call model={s} after_conversation={s} input_tokens={s} cache_read_tokens={s} cache_write_tokens={s} output_tokens={s}", .{
+                call.model,
+                if (call.after_conversation) "true" else "false",
+                compactor.traceOptU64(&input_buf, usage.input_tokens),
+                compactor.traceOptU64(&cache_read_buf, usage.cache_read_tokens),
+                compactor.traceOptU64(&cache_write_buf, usage.cache_write_tokens),
+                compactor.traceOptU64(&output_buf, usage.output_tokens),
+            });
+        }
         return switch (outcome) {
             .text => |text| .{ .text = text },
             .failed => |failure| .{ .failed = .{
