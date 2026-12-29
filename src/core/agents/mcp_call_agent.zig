@@ -41,11 +41,13 @@ pub const McpCallAgent = struct {
     /// The agent ended: no build waits, and none starts.
     ended: bool = false,
 
-    /// This agent's id in the bridge, the same for its whole life.
+    /// This agent's id in the bridge, the same for its whole life, or 0 once
+    /// the agent has ended (keeping any assigned `id` so `end` can drain it).
     pub fn agentId(self: *McpCallAgent) u32 {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
+        if (self.ended) return 0;
         if (self.id == 0) self.id = capability_mod.nextAgentId();
         return self.id;
     }
@@ -223,4 +225,169 @@ test "an agent's close on the input loop whose running command is the bridge's l
     // The bridge's own task stops it and removes the socket.
     try std.testing.expect(mcp_call_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + mcp_call_bridge.clean_end_stop_ms));
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, socket_path, .{}));
+}
+
+test "agentId returns zero after end without minting or clearing the stored id" {
+    var unused: McpCallAgent = .{};
+    unused.end();
+    try std.testing.expectEqual(@as(u32, 0), unused.agentId());
+    try std.testing.expectEqual(@as(u32, 0), unused.id);
+
+    var active: McpCallAgent = .{};
+    const id = active.agentId();
+    try std.testing.expect(id != 0);
+    active.end();
+    try std.testing.expectEqual(@as(u32, 0), active.agentId());
+    try std.testing.expectEqual(id, active.id);
+}
+
+test "a late bridge registration after end is drained by a second end" {
+    if (comptime !mcp_call_bridge.supported) return error.SkipZigTest;
+    const NoRequests = struct {
+        fn open(_: *anyopaque, _: Allocator, _: capability_mod.Opening) anyerror!capability_mod.Capability {
+            return error.AgentEnded;
+        }
+    };
+    defer _ = mcp_call_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + mcp_call_bridge.clean_end_stop_ms);
+
+    var agent: McpCallAgent = .{};
+    const cached_id = agent.agentId();
+    try std.testing.expect(cached_id != 0);
+    agent.end();
+    try std.testing.expectEqual(@as(u32, 0), agent.agentId());
+    try std.testing.expectError(error.AgentEnded, mcp_call_bridge.registerForBuild(true, .{ .context = &agent, .id = agent.agentId(), .open_fn = NoRequests.open }, null, "", .{}));
+
+    const late = try mcp_call_bridge.registerForBuild(true, .{ .context = &agent, .id = cached_id, .open_fn = NoRequests.open }, null, "", .{});
+    mcp_call_bridge.unfollow(late);
+    try std.testing.expectEqual(@as(usize, 1), mcp_call_bridge.registrationCountForTest(cached_id));
+
+    agent.end();
+    try std.testing.expectEqual(@as(usize, 0), mcp_call_bridge.registrationCountForTest(cached_id));
+}
+
+test "fuzz interleaved agentId, end, registerForBuild, and commandEnded drain registrations" {
+    if (comptime !mcp_call_bridge.supported) return error.SkipZigTest;
+    const NoRequests = struct {
+        fn open(_: *anyopaque, _: Allocator, _: capability_mod.Opening) anyerror!capability_mod.Capability {
+            return error.AgentEnded;
+        }
+    };
+    // Keep one unrelated registration open so the bridge stays running across iterations.
+    const sentinel_id = capability_mod.nextAgentId();
+    var sentinel_ctx: u8 = 0;
+    const sentinel = try mcp_call_bridge.registerForBuild(true, .{ .context = &sentinel_ctx, .id = sentinel_id, .open_fn = NoRequests.open }, null, "", .{});
+    const sentinel_cmd = mcp_call_bridge.commandId(sentinel);
+    mcp_call_bridge.unfollow(sentinel);
+    defer {
+        mcp_call_bridge.commandEnded(sentinel_cmd);
+        std.debug.assert(mcp_call_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + mcp_call_bridge.clean_end_stop_ms));
+    }
+
+    var prng = std.Random.DefaultPrng.init(0x2026_1229);
+    const random = prng.random();
+    const iterations: usize = 256;
+    for (0..iterations) |_| {
+        var agent: McpCallAgent = .{};
+        var cached_id: u32 = 0;
+        var ended = false;
+        var regs: [4]?*mcp_call_bridge.Registration = .{ null, null, null, null };
+        var cmds: [4]?u64 = .{ null, null, null, null };
+        defer {
+            for (&cmds) |*slot| {
+                if (slot.*) |cmd_id| {
+                    mcp_call_bridge.commandEnded(cmd_id);
+                    slot.* = null;
+                }
+            }
+            for (&regs) |*slot| {
+                if (slot.*) |reg| {
+                    mcp_call_bridge.unfollow(reg);
+                    slot.* = null;
+                }
+            }
+        }
+
+        const steps = 8 + random.uintLessThan(usize, 12);
+        for (0..steps) |_| {
+            switch (random.uintLessThan(u8, 5)) {
+                0 => {
+                    const got = agent.agentId();
+                    if (ended) {
+                        try std.testing.expectEqual(@as(u32, 0), got);
+                    } else {
+                        try std.testing.expect(got != 0);
+                        if (cached_id != 0) try std.testing.expectEqual(cached_id, got);
+                        cached_id = got;
+                    }
+                },
+                1 => {
+                    agent.end();
+                    ended = true;
+                },
+                2 => {
+                    const use_cached = random.boolean();
+                    const id = if (use_cached) cached_id else agent.agentId();
+                    const free_slot: ?usize = for (regs, cmds, 0..) |r, c, i| {
+                        if (r == null and c == null) break i;
+                    } else null;
+                    if (free_slot) |slot| {
+                        if (id == 0) {
+                            if (mcp_call_bridge.registerForBuild(true, .{ .context = &agent, .id = 0, .open_fn = NoRequests.open }, null, "", .{})) |reg| {
+                                mcp_call_bridge.commandEnded(mcp_call_bridge.commandId(reg));
+                                mcp_call_bridge.unfollow(reg);
+                                return error.TestExpectedError;
+                            } else |err| {
+                                try std.testing.expectEqual(error.AgentEnded, err);
+                            }
+                        } else {
+                            if (!use_cached) {
+                                try std.testing.expect(!ended);
+                                if (cached_id != 0) try std.testing.expectEqual(cached_id, id);
+                                cached_id = id;
+                            }
+                            const reg = try mcp_call_bridge.registerForBuild(true, .{ .context = &agent, .id = id, .open_fn = NoRequests.open }, null, "", .{});
+                            cmds[slot] = mcp_call_bridge.commandId(reg);
+                            if (random.boolean()) {
+                                mcp_call_bridge.unfollow(reg);
+                            } else {
+                                regs[slot] = reg;
+                            }
+                        }
+                    }
+                },
+                3 => {
+                    const slot = random.uintLessThan(usize, cmds.len);
+                    if (cmds[slot]) |cmd_id| {
+                        mcp_call_bridge.commandEnded(cmd_id);
+                        cmds[slot] = null;
+                    }
+                },
+                4 => {
+                    const slot = random.uintLessThan(usize, regs.len);
+                    if (regs[slot]) |reg| {
+                        mcp_call_bridge.unfollow(reg);
+                        regs[slot] = null;
+                    }
+                },
+                else => unreachable,
+            }
+        }
+
+        if (ended) try std.testing.expectEqual(@as(u32, 0), agent.agentId());
+        for (&regs) |*slot| {
+            if (slot.*) |reg| {
+                mcp_call_bridge.unfollow(reg);
+                slot.* = null;
+            }
+        }
+        agent.end();
+        try std.testing.expectEqual(@as(u32, 0), agent.agentId());
+        if (cached_id != 0) {
+            try std.testing.expectEqual(cached_id, agent.id);
+            try std.testing.expectEqual(@as(usize, 0), mcp_call_bridge.registrationCountForTest(cached_id));
+        } else {
+            try std.testing.expectEqual(@as(u32, 0), agent.id);
+        }
+        try std.testing.expectEqual(@as(usize, 0), mcp_call_bridge.registrationCountForTest(0));
+    }
 }

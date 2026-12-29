@@ -261,6 +261,7 @@ var bridge_state: mcp_call.State = .{ .capacity = 0, .entry_limit = 0 };
 /// The shell selects the same request set for every command in the build.
 /// Without session commands the bridge serves only MCP calls and lookups.
 pub fn registerForBuild(comptime session_commands: bool, agent: capability_mod.AgentCapability, row: ?capability_mod.RowTarget, root_user_intent_context: []const u8, facts: Facts) !*Registration {
+    if (agent.id == 0) return error.AgentEnded;
     const io = io_mod.getIo();
     bridge.mutex.lockUncancelable(io);
     defer bridge.mutex.unlock(io);
@@ -566,6 +567,19 @@ pub fn closerLeftForTest() bool {
     bridge.mutex.lockUncancelable(io);
     defer bridge.mutex.unlock(io);
     return bridge.closer != null;
+}
+
+/// Tests only: how many registrations currently belong to `agent_id`.
+pub fn registrationCountForTest(agent_id: u32) usize {
+    if (comptime !builtin.is_test) @compileError("registrationCountForTest is for tests");
+    const io = io_mod.getIo();
+    bridge.mutex.lockUncancelable(io);
+    defer bridge.mutex.unlock(io);
+    var count: usize = 0;
+    for (bridge.registrations.items) |item| {
+        if (item.agent.id == agent_id) count += 1;
+    }
+    return count;
 }
 
 /// Whether a request of a command of agent `agent_id` still uses the agent's
@@ -3433,4 +3447,52 @@ test "the bridge holds the lock on its live file while it runs, and removes the 
     endCommandAndUnfollow(registration);
     ended = true;
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, live_path, .{}));
+}
+
+test "registerForBuild rejects agent id zero without starting the bridge" {
+    if (!supported) return error.SkipZigTest;
+    var tool: FakeTool = .{ .agent_id = 0 };
+    if (registerForBuild(true, tool.agentCapability(), null, "", .{})) |reg| {
+        endCommandAndUnfollow(reg);
+        return error.TestExpectedError;
+    } else |err| {
+        try std.testing.expectEqual(error.AgentEnded, err);
+    }
+    const io = io_mod.getIo();
+    bridge.mutex.lockUncancelable(io);
+    const phase = bridge.phase;
+    bridge.mutex.unlock(io);
+    try std.testing.expectEqual(Phase.idle, phase);
+    try std.testing.expectEqual(@as(usize, 0), registrationCountForTest(0));
+}
+
+test "a late registration after agentEnded with an active call waits for and is drained by a second agentEnded" {
+    if (!supported) return error.SkipZigTest;
+    var tool: FakeTool = .{ .agent_id = 13 };
+    tool.hold_open.store(true, .release);
+    tool.ended.store(true, .release);
+    // First end runs before a late registration carrying the previously cached id.
+    agentEnded(tool.agent_id);
+    const registration = try registerForBuild(true, tool.agentCapability(), null, "", .{});
+    var calls: [1]PendingCall = undefined;
+    var threads: [1]std.Thread = undefined;
+    try startCalls(&calls, &threads, registration);
+    defer finishCalls(&calls, &threads);
+    try waitFor(&tool.opening);
+    unfollow(registration);
+    try std.testing.expectEqual(@as(usize, 1), registrationCountForTest(tool.agent_id));
+
+    var ender: AgentEnder = .{ .agent_id = tool.agent_id };
+    const thread = try std.Thread.spawn(.{}, AgentEnder.run, .{&ender});
+    const seen = waitOnBridge(&ender, AgentEnder.returnedOrWaits);
+    const returned_early = ender.returned.load(.acquire);
+    releaseOpen(&tool);
+    const returned = ender.awaitReturn();
+    if (returned) thread.join();
+    try settle();
+    try seen;
+    try std.testing.expect(!returned_early);
+    try std.testing.expect(returned);
+    try std.testing.expectEqual(@as(u32, 1), tool.opens.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), registrationCountForTest(tool.agent_id));
 }

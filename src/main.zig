@@ -1673,6 +1673,8 @@ const App = struct {
         shutdown_trace.begin("worker_join");
         // The worker mutates session state, so it stops before persistence.
         if (!main_agent.waitWorkerEnded(io_mod.getIo(), handover_ms)) return self.cutProcessExit(&shutdown_trace);
+        // Drain any bridge registration opened by the worker before it stopped.
+        main_agent.mcp_call.end();
         const close_trace = shutdown_trace.traceSessionClose();
         defer close_trace.end();
         shutdown_trace.beginCloseStage("finished_prompts_settle", "finish_prompt");
@@ -1822,6 +1824,8 @@ const App = struct {
         AgentsAppRuntime.stopChildren(self, .cooperative);
         shutdown_trace.begin("worker_join");
         if (main_agent.worker_thread) |thread| thread.join();
+        // Drain any bridge registration opened by the worker before it stopped.
+        main_agent.mcp_call.end();
         shutdown_trace.begin("cache_warmer_close");
         // No agent turn can arm the warmer now, and its pings must stop
         // before the providers they use are released below. Each other
