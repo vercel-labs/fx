@@ -234,7 +234,7 @@ pub fn collect(
         alloc,
         secret_store,
         snapshot.provider,
-        detailed.settings.credential_source,
+        config_runtime.resolveCredentialSource(detailed.settings.credential_source),
     );
 
     if (areas.contains(.config)) {

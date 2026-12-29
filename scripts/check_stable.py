@@ -35,6 +35,9 @@ MARKERS = (
     b"\n\nsimple",
     b"event=offered session=",
     b"Record the repository's state at each turn's start",
+    b"FX_CREDENTIAL_SOURCE",
+    b"InvalidCredentialSourceOverride",
+    b"invalid_credential_source_override",
 )
 
 
@@ -57,6 +60,11 @@ def check_commands(binary: Path, home: Path) -> None:
 
     if json.loads(run("status", "--json"))["build_channel"] != "stable":
         raise ValueError("expected a stable binary")
+    trace = home / "cs.log"
+    env_res = child_process.run([binary, "status", "--json"], cwd=home, env={**env, "FX_CREDENTIAL_SOURCE": "bogus", "FX_TRACE_LOG": str(trace), "FX_TRACE_SCOPES": "config,auth"}, text=True, timeout_s=15)
+    trace_text = trace.read_text() if trace.exists() else ""
+    if env_res.returncode != 0 or "FX_CREDENTIAL_SOURCE" in env_res.stderr or json.loads(env_res.stdout)["build_channel"] != "stable" or "credential_source_override" in trace_text or "credential_source_selected" in trace_text:
+        raise ValueError(f"stable did not ignore FX_CREDENTIAL_SOURCE: exit {env_res.returncode}: {env_res.stderr}")
     properties = json.loads(run("config", "schema"))["properties"]
     if properties.keys() & {"experimental", "env_allow", "fast_talker", "sandbox_project", "sandbox_team"}:
         raise ValueError("stable exposes experimental settings")

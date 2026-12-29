@@ -680,6 +680,7 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_PERMISSION_MODE",
   // A developer's provider choice would send a test to a login it did not set up.
   "FX_PROVIDER",
+  "FX_CREDENTIAL_SOURCE",
   // A developer's routing and reviewer model would beat the ones a test's
   // settings file sets.
   "FX_PROVIDER_ORDER",

@@ -1155,6 +1155,12 @@ for (const [name, value, rule] of [
   }, 30000);
 }
 
+test("[dev-experiment:credential-source-env] ACP initialize names a refused FX_CREDENTIAL_SOURCE", async () => {
+  const f = createConfiguredProviderFixture(), trace = join(f.workspace, "cs.log");
+  const c = await AcpClient.create({ cwd: f.workspace, env: { ...f.env, FX_DISABLE_KEYCHAIN: "1", FX_CREDENTIAL_SOURCE: "bogus", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "config,auth" } });
+  try { expect(((await c.request("initialize", { protocolVersion: 1, clientCapabilities: {} })) as any).error).toEqual({ code: -32600, message: "FX_CREDENTIAL_SOURCE accepts vercel_oidc_token, ai_gateway_api_key, fx_login, stored_key, chatgpt_subscription, grok_subscription, gemini_api_key, or google_subscription" }); expect(f.requests).toHaveLength(0); const log = readFileSync(trace, "utf8"); expect(log).toContain("event=credential_source_override v=1 outcome=refused"); expect(log).not.toContain("credential_source_selected"); } finally { await c.close(); f.close(); }
+}, 30000);
+
 test("ACP session/new refuses an MCP server URL with a bracketed host that is no IPv6 literal and a port", async () => {
   const fixture = createConfiguredProviderFixture();
   const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });

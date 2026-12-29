@@ -2130,6 +2130,10 @@ fn activateProviderSelectionFallible(
     out_token_pass: ?*TokenPassLoginNotice,
     out_switch_notice: ?*ProviderSwitchLoginNotice,
 ) !bool {
+    if (comptime experiment_build.native) if (caller == .provider_command and exact_source == null and config_runtime.credentialSourceEnvOverride() == .invalid) {
+        debug_trace.eventf("config", "credential_source_override", .{}, "v=1 outcome=refused", .{});
+        return error.InvalidCredentialSourceOverride;
+    };
     const workspace_root = try io_mod.realpathAlloc(alloc, ".");
     defer mem_utils.free(alloc, workspace_root);
     var settings = config_runtime.loadMergedSettings(alloc, workspace_root) catch |err| {
@@ -2180,7 +2184,7 @@ fn activateProviderSelectionFallible(
     hangup_watch.start();
     defer hangup_watch.stop();
     var sign_in_transport = hangup_watch.signInTransport(cfg.gateway_provider.oauth_transport);
-    const preferred_source = exact_source orelse settings.credential_source;
+    const preferred_source = exact_source orelse config_runtime.resolveCredentialSource(settings.credential_source);
     var prepared_credential = if (cfg.auth_mode == .host_managed)
         null
     else

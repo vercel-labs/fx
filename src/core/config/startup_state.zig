@@ -633,6 +633,7 @@ pub fn loadStartupStatusWithAuthMode(
     const selected_model = try loadStartupStatusModel(alloc, configured_selection.model, null);
     errdefer if (selected_model.owned) |model| alloc.free(model);
 
+    const preferred_credential_source = config_runtime.resolveCredentialSource(settings.credential_source);
     var auth_status = if (auth_mode == .host_managed)
         auth_runtime.StatusSnapshot{
             .active_source = .host_managed,
@@ -646,11 +647,11 @@ pub fn loadStartupStatusWithAuthMode(
             alloc,
             secret_store,
             configured_selection.provider,
-            settings.credential_source,
+            preferred_credential_source,
             .{ .probe_other_providers = configured_selection.provider != .gateway },
         );
     errdefer auth_status.deinit(alloc);
-    traceCredentialSourceSelected("status", auth_mode, configured_selection.provider, settings.credential_source, settings.credential_source, false, auth_status.active_source);
+    traceCredentialSourceSelected("status", auth_mode, configured_selection.provider, settings.credential_source, preferred_credential_source, false, auth_status.active_source);
 
     const definitions: @import("../config/configured_provider.zig").Registry = settings.providers orelse .{};
     const auth_help = try auth_status.missingHelpFor(alloc, .cli);
@@ -860,7 +861,7 @@ fn loadStartupStateWithKeychainRead(
                 break :blk false;
             },
             .malformed_settings, .settings_too_large, .private_state_permissions_unsupported, .invalid_model_id => true,
-            .private_state_permissions_tightened, .ignored_project_user_only_setting, .legacy_workspace_preferences, .manual_backup_available, .retired_skill_match_fuzzy, .invalid_context_limits, .invalid_tool_placement, .older_tool_placement_words, .invalid_shortcuts, .invalid_intercom, .invalid_additional_directories, .invalid_skill_symlink_authorities, .invalid_env_allow, .invalid_ultrafast_mode_override, .invalid_provider_order_override, .invalid_provider_strict_override, .invalid_review_model_override, .invalid_permission_mode_override, .invalid_max_agent_steps_override, .invalid_auto_compact_percent_override, .reserved_provider_id, .unsupported_proxy, .refused_gateway_base_url => false,
+            .private_state_permissions_tightened, .ignored_project_user_only_setting, .legacy_workspace_preferences, .manual_backup_available, .retired_skill_match_fuzzy, .invalid_context_limits, .invalid_tool_placement, .older_tool_placement_words, .invalid_shortcuts, .invalid_intercom, .invalid_additional_directories, .invalid_skill_symlink_authorities, .invalid_env_allow, .invalid_ultrafast_mode_override, .invalid_provider_order_override, .invalid_provider_strict_override, .invalid_review_model_override, .invalid_permission_mode_override, .invalid_max_agent_steps_override, .invalid_auto_compact_percent_override, .reserved_provider_id, .unsupported_proxy, .refused_gateway_base_url, .invalid_credential_source_override => false,
         };
         if (refuse) {
             config_runtime.setProfileRefusal(diagnostic.cause);
@@ -905,7 +906,8 @@ fn loadStartupStateWithKeychainRead(
     state.config_diagnostics = detailed.diagnostics;
     detailed.diagnostics = &.{};
     state.prompt_history_store_allowed = detailed.prompt_history_store_allowed;
-    state.credential_source_preference = settings.credential_source;
+    const preferred_credential_source = config_runtime.resolveCredentialSource(settings.credential_source);
+    state.credential_source_preference = preferred_credential_source;
     if (auth_mode == .local and !state.model_requests_blocked) {
         if (credential_mode) |mode| defer_or_resolve: {
             const rule = keychainRule();
@@ -913,12 +915,12 @@ fn loadStartupStateWithKeychainRead(
                 rule.os_tag,
                 rule.disable_switch,
                 state.provider,
-                settings.credential_source,
+                preferred_credential_source,
                 envCredentialPresence(secret_store),
             )) {
                 state.deferred_credential = .{
                     .provider = state.provider,
-                    .preferred = settings.credential_source,
+                    .preferred = preferred_credential_source,
                     .mode = mode,
                 };
                 break :defer_or_resolve;
@@ -929,7 +931,7 @@ fn loadStartupStateWithKeychainRead(
                 secret_store,
                 mode,
                 state.provider,
-                settings.credential_source,
+                preferred_credential_source,
             );
             state.credential = resolution.credential;
             state.credential_load_failure = resolution.failure;
@@ -937,7 +939,7 @@ fn loadStartupStateWithKeychainRead(
             state.fx_login_status = resolution.fx_login_status;
             state.credential_read = .{
                 .provider = state.provider,
-                .preferred = credentials.effectivePreferred(state.provider, settings.credential_source),
+                .preferred = credentials.effectivePreferred(state.provider, preferred_credential_source),
                 .mode = mode,
             };
         }
@@ -957,7 +959,7 @@ fn loadStartupStateWithKeychainRead(
 fn traceCredentialSourceSelected(mode: []const u8, auth_mode: credentials.AuthMode, provider: model_provider.ProviderId, configured: ?types.CredentialSource, preferred: ?types.CredentialSource, deferred: bool, resolved_source: ?types.CredentialSource) void {
     if (comptime !experiment_build.native) return;
     const is_endpoint = auth_mode != .host_managed and provider == .gateway and gateway_endpoint.isSet();
-    const origin: []const u8 = if (auth_mode == .host_managed) "host_managed" else if (is_endpoint) "gateway_endpoint" else if (configured != null) "settings" else "auto";
+    const origin: []const u8 = if (auth_mode == .host_managed) "host_managed" else if (is_endpoint) "gateway_endpoint" else if (config_runtime.credentialSourceEnvOverride() == .source) "env" else if (configured != null) "settings" else "auto";
     const preferred_name: []const u8 = if (preferred) |s| @tagName(s) else "none";
     const resolved: []const u8 = if (auth_mode == .host_managed) "host_managed" else if (deferred) "deferred" else if (resolved_source) |s| (if (is_endpoint) "gateway_endpoint" else @tagName(s)) else "none";
     debug_trace.eventf("auth", "credential_source_selected", .{}, "v=1 mode={s} provider={t} origin={s} preferred={s} resolved={s}", .{ mode, provider, origin, preferred_name, resolved });

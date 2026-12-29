@@ -8,7 +8,7 @@
 // to leave the machine.
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo, type Server } from "node:net";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, plainEnv, runFx } from "../evals/eval-helpers";
@@ -580,4 +580,78 @@ describe("gateway endpoint setting", () => {
     expect(fixture.proxy.tried).toEqual(["CONNECT ai-gateway.vercel.sh:443"]);
     expect(gateway.routes).toEqual([]);
   }, TIMEOUT);
+});
+
+describe("FX_CREDENTIAL_SOURCE", () => {
+  const RULE = "FX_CREDENTIAL_SOURCE accepts vercel_oidc_token, ai_gateway_api_key, fx_login, stored_key, chatgpt_subscription, grok_subscription, gemini_api_key, or google_subscription", DIAG = RULE.replace(" accepts ", " has a value fx can't use; it accepts ");
+  const TAGS = ["vercel_oidc_token", "ai_gateway_api_key", "fx_login", "stored_key", "chatgpt_subscription", "grok_subscription", "gemini_api_key", "google_subscription"] as const, GW_MISSING = new Set<string>(["ai_gateway_api_key", "vercel_oidc_token", "stored_key"]), trimAscii = (s: string) => s.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "");
+  async function makeCred(settings: Record<string, unknown>) {
+    const gateway = new StrictGateway("127.0.0.1"), home = createIsolatedTestHome(), fixture: Fixture = { home, gateways: [gateway], proxy: await WatchProxy.start() };
+    fixtures.push(fixture); mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 }); chmodSync(join(home, ".fx"), 0o700); writeFxLogin(home, "https://vercel.com", LOGIN_TOKEN);
+    const sp = settingsPath(home), raw = JSON.stringify({ models: { gateway: MODEL }, ...settings }) + "\n"; writeFileSync(sp, raw, { mode: 0o600 }); chmodSync(sp, 0o600);
+    const ino = statSync(sp).ino; let seq = 0;
+    const run = async (args: string[], env: Record<string, string | undefined> = {}) => {
+      const trace = join(home, `t${seq++}.log`), res = await fx(fixture, args, { AI_GATEWAY_API_KEY: undefined, GEMINI_API_KEY: undefined, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: `${gateway.baseUrl}/v4/ai/language-model`, FX_TEST_SKIP_ONBOARDING: "1", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "config,auth", ...env });
+      expect(readFileSync(sp, "utf8")).toBe(raw); expect(statSync(sp).ino).toBe(ino); return { ...res, log: existsSync(trace) ? readFileSync(trace, "utf8") : "" };
+    };
+    return { gateway, fixture, run };
+  }
+  test("[dev-experiment:credential-source-env] FX_CREDENTIAL_SOURCE overrides saved login with precedence", async () => {
+    const c = await makeCred({ credential_source: "fx_login" });
+    for (const [env, auth, yes, no] of [
+      [{ FX_CREDENTIAL_SOURCE: "ai_gateway_api_key", AI_GATEWAY_API_KEY: ENV_KEY }, "AI_GATEWAY_API_KEY", ["outcome=applied source=ai_gateway_api_key", "origin=env"], []],
+      [{ FX_CREDENTIAL_SOURCE: " ai_gateway_api_key \t", AI_GATEWAY_API_KEY: ENV_KEY }, "AI_GATEWAY_API_KEY", ["origin=env"], []],
+      [{ FX_CREDENTIAL_SOURCE: "", AI_GATEWAY_API_KEY: ENV_KEY }, "fx login", ["origin=settings"], ["credential_source_override"]],
+      [{ FX_CREDENTIAL_SOURCE: "   ", AI_GATEWAY_API_KEY: ENV_KEY }, "fx login", ["origin=settings"], ["credential_source_override"]],
+      [{ FX_AUTH_MODE: "host-managed", FX_CREDENTIAL_SOURCE: "ai_gateway_api_key", AI_GATEWAY_API_KEY: ENV_KEY }, "host managed", ["origin=host_managed"], []],
+    ] as const) {
+      const r = await c.run(["status", "--json"], env);
+      expect(r.code, r.stderr).toBe(0); expect(JSON.parse(r.stdout).auth).toBe(auth); yes.forEach((n) => expect(r.log).toContain(n)); no.forEach((n) => expect(r.log).not.toContain(n));
+    }
+    for (const [saved, ov, tok] of [["fx_login", "ai_gateway_api_key", ENV_KEY], ["ai_gateway_api_key", "fx_login", LOGIN_TOKEN]] as const) {
+      const u = saved === "fx_login" ? c : await makeCred({ credential_source: saved }); u.gateway.accepted = tok; u.gateway.plan(MODELS, CHAT, CREDITS);
+      const a = await u.run(["ask", "--json", "--no-save", "hi"], { FX_CREDENTIAL_SOURCE: ov, AI_GATEWAY_API_KEY: ENV_KEY }); expect(a.code, a.stderr).toBe(0);
+      expect(u.gateway.agentChatBearers).toEqual([`Bearer ${tok}`]); expect(u.gateway.unplanned).toEqual([]); expect(u.fixture.proxy.tried).toEqual([]); expect(u.gateway.otherBearers.every((b) => b === `Bearer ${tok}`)).toBe(true); expect(a.log).toContain(`event=credential_source_override v=1 outcome=applied source=${ov}`); expect(a.log).toContain(`origin=env preferred=${ov} resolved=${ov}`);
+    }
+    const ep = await setUp(), epSp = settingsPath(ep.fixture.home), epRaw = readFileSync(epSp, "utf8"), epT1 = join(ep.fixture.home, "ep1.log"), epT2 = join(ep.fixture.home, "ep2.log");
+    const epSt = await fx(ep.fixture, ["status", "--json"], { FX_CREDENTIAL_SOURCE: "ai_gateway_api_key", FX_TRACE_LOG: epT1, FX_TRACE_SCOPES: "config,auth" }), epL1 = readFileSync(epT1, "utf8");
+    expect(epSt.code, epSt.stderr).toBe(0); expect(JSON.parse(epSt.stdout).auth).toBe("gateway endpoint"); expect(epL1).toContain("event=credential_source_override v=1 outcome=applied source=ai_gateway_api_key"); expect(epL1).toContain("origin=gateway_endpoint"); expect(epL1).toContain("resolved=gateway_endpoint");
+    ep.gateway.plan(); const epBad = await fx(ep.fixture, ["ask", "--json", "--no-save", "hi"], { FX_CREDENTIAL_SOURCE: "bogus", FX_TRACE_LOG: epT2, FX_TRACE_SCOPES: "config,auth" }), epL2 = readFileSync(epT2, "utf8");
+    expect(epBad.code).toBe(1); expect(JSON.parse(epBad.stdout).error).toBe("InvalidCredentialSourceOverride"); expect(ep.gateway.routes).toEqual([]); expect(epL2).toContain("outcome=refused"); expect(epL2).not.toContain("credential_source_selected"); expect(readFileSync(epSp, "utf8")).toBe(epRaw);
+  }, TIMEOUT);
+  test("[dev-experiment:credential-source-env] FX_CREDENTIAL_SOURCE fails closed on missing and invalid values", async () => {
+    const c = await makeCred({ credential_source: "fx_login" });
+    const ms = await c.run(["status", "--json"], { FX_CREDENTIAL_SOURCE: "ai_gateway_api_key" });
+    expect(JSON.parse(ms.stdout).auth).toBe("missing"); expect(ms.log).toContain("origin=env preferred=ai_gateway_api_key resolved=none"); expect(ms.log).toContain("explicit source unavailable source=ai_gateway_api_key");
+    c.gateway.plan(); const ma = await c.run(["ask", "hi"], { FX_CREDENTIAL_SOURCE: "ai_gateway_api_key" });
+    expect(c.gateway.routes).toEqual([]); expect(ma.code).toBe(1); expect(ma.stderr).toContain("AI_GATEWAY_API_KEY"); expect(ma.log).toContain("event=credential_source_override v=1 outcome=applied source=ai_gateway_api_key"); expect(ma.log).toContain("origin=env preferred=ai_gateway_api_key resolved=none");
+    for (const bad of ["bogus", "host_managed", "configured", "FX_LOGIN", "vck_test_SECRET_SENTINEL_999"]) {
+      c.gateway.plan(); const r = await c.run(["ask", "hi"], { FX_CREDENTIAL_SOURCE: bad });
+      expect(c.gateway.routes).toEqual([]); expect(r.code).toBe(1); expect(r.stderr).toContain(RULE); expect(r.log).toContain("outcome=refused"); expect(r.log).not.toContain("credential_source_selected"); expect(r.stdout + r.stderr + r.log).not.toContain("SECRET_SENTINEL_999");
+    }
+    const bs = await c.run(["status", "--json"], { FX_CREDENTIAL_SOURCE: "bogus" });
+    expect(bs.code).toBe(0); expect(JSON.parse(bs.stdout).auth).toBe("fx login"); expect(bs.stderr).toContain(DIAG); expect(bs.log).toContain("outcome=refused"); expect(bs.log).toContain("origin=settings");
+    c.gateway.plan(); const hm = await c.run(["ask", "hi"], { FX_AUTH_MODE: "host-managed", FX_CREDENTIAL_SOURCE: "bogus" });
+    expect(hm.code).toBe(1); expect(hm.stderr).toContain(RULE); expect(c.gateway.routes).toEqual([]); expect(hm.log).toContain("event=credential_source_override v=1 outcome=refused"); expect(hm.log).not.toContain("credential_source_selected");
+    c.gateway.plan(); const pv = await c.run(["provider", "gateway"], { FX_CREDENTIAL_SOURCE: "bogus" });
+    expect(pv.code).toBe(1); expect(pv.stderr).toContain(RULE); expect(c.gateway.routes).toEqual([]); expect(pv.log).toContain("event=credential_source_override v=1 outcome=refused");
+  }, TIMEOUT);
+  test("[dev-experiment:credential-source-env] FX_CREDENTIAL_SOURCE outside fuzz across 4 fixed seeds", async () => {
+    const c = await makeCred({ credential_source: "fx_login" });
+    const pool = ["", " \t\r\n", "host_managed", "configured", "FX_LOGIN", "fx_log", "\x0bfx_login", "\x0c", "fx_login,stored_key", "fx login", "fx_login\x07", "\u00a0fx_login", "é", "a".repeat(65536)];
+    const all = [...pool, ...TAGS.map((t, i) => (i % 2 ? ` ${t}\t` : t))];
+    for (const [si, seed] of ([0x1001, 0x2002, 0x3003, 0x4004] as const).entries()) {
+      let s = seed; const next = () => { s ^= s << 13; s ^= s >>> 17; s ^= s << 5; return s >>> 0; };
+      const m = TAGS[next() % 8]!, items = [...all.filter((_, i) => i % 4 === si), `tok_SECRET_${seed}`, m.slice(0, 2) + String.fromCharCode(m.charCodeAt(2) ^ 0x20) + m.slice(3)];
+      for (let i = items.length - 1; i > 0; i--) { const j = next() % (i + 1); [items[i], items[j]] = [items[j]!, items[i]!]; }
+      for (const val of items) {
+        const t = trimAscii(val), sec = `tok_SECRET_${seed}`;
+        if (t === "" || (TAGS as readonly string[]).includes(t)) {
+          const r = await c.run(["status", "--json"], { FX_CREDENTIAL_SOURCE: val }); expect(r.signal).toBeNull(); expect(r.code).toBe(0); expect(JSON.parse(r.stdout).auth).toBe(GW_MISSING.has(t) ? "missing" : "fx login"); expect(r.log.includes("outcome=applied")).toBe(t !== ""); expect(r.log).toContain(t === "" ? "origin=settings" : "origin=env"); expect(r.log).toContain(`preferred=${t || "fx_login"}`); expect(r.stdout + r.stderr + r.log).not.toContain(sec);
+        } else {
+          c.gateway.plan(); const r = await c.run(["ask", "--json", "--no-save", "hi"], { FX_CREDENTIAL_SOURCE: val }); expect(r.signal).toBeNull(); expect(c.gateway.routes).toEqual([]); expect(r.code).toBe(1); expect(JSON.parse(r.stdout).error).toBe("InvalidCredentialSourceOverride"); expect(r.log).toContain("outcome=refused"); expect(r.log).not.toContain("credential_source_selected"); expect(r.stdout + r.stderr + r.log).not.toContain(sec);
+        }
+      }
+    }
+  }, 60_000);
 });
