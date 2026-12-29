@@ -752,3 +752,174 @@ fn exerciseStdDerParsers(bytes: []const u8) void {
         }
     } else |_| {} // Malformed certificate DER is an expected refusal.
 }
+
+const PssTest = struct {
+    const Pss = Certificate.rsa.PSSSignature;
+    const Event = Pss.PssTraceEvent;
+    const Mod = std.crypto.ff.Modulus(2048);
+
+    // Synthetic test-only RSA-2048 parameters (e = 65537), never used outside unit tests.
+    const n_hex =
+        "ada4a89910636ea8b231236e901608ca98e96fb23d1aed0340d91fe90346f1da" ++
+        "18b431a88bf2ca6a87d8916e1ef7d720d972e9775be9d3462206c3442ca214be" ++
+        "c5b7df976b308e74a2c2f3d64e762b5bb57d9942448de3ee2431c6723b9fcd91" ++
+        "00284043f1b9d3ccbcebcf2c68c97d2ab12318ea21854d42ecc6d00e1593da59" ++
+        "74ba5197f476c492f75adf91d2493f2df361b4caac1707141d39821a519140a3" ++
+        "21a4d271cfc4a7e491d0d02b748a0be8d8b5b21c965dcc4ff94a69e5aed86c1b" ++
+        "791d59fda297871a98cfbf365e6592eb7d726ed6b6c654e2d063c32bf852576f" ++
+        "ef66e7b2fb88d90801260808594a8201c51353ec952356eca62ec718261173dd";
+    const d_hex =
+        "5381cbf92c89fd1650f7d3b7e0c050030acdbcc345a2b4d82b30202a01c2f51d" ++
+        "b362b93cfaecccceb5bcff97ab79fa7218512c9913d15c232ecafcce44febfa6" ++
+        "4d54d3c930a9fde076c3f5db1b09b66958db69c096527c8ab2ca634add84c92a" ++
+        "121ec96543936019e6c32af38b035758182f2e54aec13a3a54bf7a2043dd4294" ++
+        "96d49e9b950db92e721823dc022f2a0dade24e67ed0dc225709dc29c39e1c7f7" ++
+        "9c9f6dcc2af94fd3477c6d4a85f29eb563d1ff3ea2f995de44d230b2af925a2e" ++
+        "b0651dd8d4f63008905f512bdececc39a555870e319b12747da7c710efc26ee5" ++
+        "f3220f84bf08c44fd2b52555b8f4189fc154f2a9d211d14c82771aeda03c4deb";
+
+    const TraceBuf = struct {
+        items: [8]Event = undefined,
+        len: usize = 0,
+        prev_buf: ?*TraceBuf = null,
+        prev_hook: ?*const fn (Event) void = null,
+        threadlocal var active: ?*TraceBuf = null;
+
+        fn record(ev: Event) void {
+            const buf = active orelse return;
+            if (buf.len < buf.items.len) buf.items[buf.len] = ev;
+            buf.len += 1;
+        }
+
+        fn begin(self: *TraceBuf) void {
+            self.prev_buf = active;
+            active = self;
+            self.prev_hook = Pss.setPssTraceHookForTest(&record);
+        }
+
+        fn end(self: *TraceBuf) void {
+            _ = Pss.setPssTraceHookForTest(self.prev_hook);
+            active = self.prev_buf;
+        }
+
+        fn expect(self: *const TraceBuf, ps_len: usize, want: []const Event.Kind) !void {
+            try std.testing.expectEqual(want.len, self.len);
+            for (want, self.items[0..self.len]) |kind, ev| {
+                try std.testing.expectEqual(@as(u8, 1), ev.v);
+                try std.testing.expectEqual(ps_len, ev.ps_len);
+                try std.testing.expectEqual(kind, ev.kind);
+            }
+        }
+    };
+
+    const k_ok = [_]Event.Kind{ .pss_padding_check, .pss_padding_ok, .pss_verified };
+    const k_rej = [_]Event.Kind{ .pss_padding_check, .pss_padding_rejected };
+    const k_sep = [_]Event.Kind{ .pss_padding_check, .pss_padding_ok, .pss_separator_rejected };
+    const k_dig = [_]Event.Kind{ .pss_padding_check, .pss_padding_ok, .pss_digest_rejected };
+
+    fn hex256(hex: []const u8) [256]u8 {
+        var out: [256]u8 = undefined;
+        _ = std.fmt.hexToBytes(&out, hex) catch unreachable;
+        return out;
+    }
+
+    fn encode(comptime H: type, msg: []const u8, salt: [H.digest_length]u8) [256]u8 {
+        const hl = H.digest_length;
+        const dl = 256 - hl - 1;
+        var mp: [8 + hl * 2]u8 = @splat(0);
+        H.hash(msg, mp[8..][0..hl], .{});
+        @memcpy(mp[8 + hl ..], &salt);
+        var em: [256]u8 = undefined;
+        H.hash(&mp, em[dl..][0..hl], .{});
+        var mb: [hl + 4]u8 = undefined;
+        @memcpy(mb[0..hl], em[dl..][0..hl]);
+        var dig: [hl]u8 = undefined;
+        var ctr: u32 = 0;
+        var i: usize = 0;
+        while (i < dl) : (ctr += 1) {
+            std.mem.writeInt(u32, mb[hl..][0..4], ctr, .big);
+            H.hash(&mb, &dig, .{});
+            const take = @min(hl, dl - i);
+            @memcpy(em[i..][0..take], dig[0..take]);
+            i += take;
+        }
+        em[dl - hl - 1] ^= 0x01;
+        for (0..hl) |j| em[dl - hl + j] ^= salt[j];
+        em[0] &= 0x7f;
+        em[255] = 0xbc;
+        return em;
+    }
+
+    fn check(comptime H: type, trace: *TraceBuf, mod: Mod, d: []const u8, key: Certificate.rsa.PublicKey, base: [256]u8, flip: ?struct { usize, u8 }, msg: []const u8, ps_len: usize, want: []const Event.Kind) !void {
+        var em = base;
+        if (flip) |f| em[f[0]] ^= f[1];
+        var sig: [256]u8 = undefined;
+        try (try mod.powWithEncodedPublicExponent(try Mod.Fe.fromBytes(mod, &em, .big), d, .big)).toBytes(&sig, .big);
+        trace.len = 0;
+        if (want.len == 3 and want[2] == .pss_verified) {
+            try Pss.verify(256, &sig, msg, key, H);
+        } else {
+            try std.testing.expectError(error.InvalidSignature, Pss.verify(256, &sig, msg, key, H));
+        }
+        try trace.expect(ps_len, want);
+    }
+};
+
+test "std_rsa_pss: PSSSignature verifies valid encodings and rejects non-zero padding bytes" {
+    const n = PssTest.hex256(PssTest.n_hex);
+    const d = PssTest.hex256(PssTest.d_hex);
+    const mod = try PssTest.Mod.fromBytes(&n, .big);
+    const key = try Certificate.rsa.PublicKey.fromBytes(&.{ 1, 0, 1 }, &n);
+    var trace: PssTest.TraceBuf = .{};
+    trace.begin();
+    defer trace.end();
+
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+    const msg = "fx-pss-padding-check";
+    const base_em = PssTest.encode(Sha256, msg, @splat(0x5a));
+    try PssTest.check(Sha256, &trace, mod, &d, key, base_em, null, msg, 190, &PssTest.k_ok);
+    for (0..190) |pos| {
+        try PssTest.check(Sha256, &trace, mod, &d, key, base_em, .{ pos, 0x01 }, msg, 190, &PssTest.k_rej);
+    }
+    const extra = [_]struct { usize, u8, []const PssTest.Event.Kind }{
+        .{ 0, 0x40, &PssTest.k_rej },
+        .{ 188, 0x80, &PssTest.k_rej },
+        .{ 255, 0x01, &.{} },
+        .{ 190, 0x01, &PssTest.k_sep },
+    };
+    for (extra) |c| try PssTest.check(Sha256, &trace, mod, &d, key, base_em, .{ c[0], c[1] }, msg, 190, c[2]);
+    try PssTest.check(Sha256, &trace, mod, &d, key, base_em, null, "other-msg", 190, &PssTest.k_dig);
+
+    inline for (.{ .{ std.crypto.hash.sha2.Sha384, 158 }, .{ std.crypto.hash.sha2.Sha512, 126 } }) |spec| {
+        const em0 = PssTest.encode(spec[0], msg, @splat(0x33));
+        try PssTest.check(spec[0], &trace, mod, &d, key, em0, null, msg, spec[1], &PssTest.k_ok);
+        for ([_]usize{ 0, spec[1] - 2, spec[1] - 1 }) |pos| {
+            try PssTest.check(spec[0], &trace, mod, &d, key, em0, .{ pos, 0x01 }, msg, spec[1], &PssTest.k_rej);
+        }
+    }
+}
+
+test "std_rsa_pss: fixed-seed randomized non-zero padding bytes are rejected" {
+    const n = PssTest.hex256(PssTest.n_hex);
+    const d = PssTest.hex256(PssTest.d_hex);
+    const mod = try PssTest.Mod.fromBytes(&n, .big);
+    const key = try Certificate.rsa.PublicKey.fromBytes(&.{ 1, 0, 1 }, &n);
+    var trace: PssTest.TraceBuf = .{};
+    trace.begin();
+    defer trace.end();
+
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+    const msg = "fx-pss-padding-check";
+    const base_em = PssTest.encode(Sha256, msg, @splat(0x5a));
+    var prng = std.Random.DefaultPrng.init(0x20261228);
+    const rand = prng.random();
+    for (0..32) |_| {
+        var em = base_em;
+        for (0..rand.intRangeAtMost(usize, 1, 4)) |_| {
+            const pos = rand.uintLessThan(usize, 190);
+            em[pos] ^= rand.intRangeAtMost(u8, 1, if (pos == 0) 0x7f else 0xff);
+        }
+        if (std.mem.eql(u8, &em, &base_em)) em[1] ^= 0x01;
+        try PssTest.check(Sha256, &trace, mod, &d, key, em, null, msg, 190, &PssTest.k_rej);
+    }
+}

@@ -903,7 +903,7 @@ pub const Runtime = struct {
                 .ask_url = options.questions.url,
                 .wake = .{ .context = r, .wake = wakeEngine },
             }) catch |err| blk: {
-                debug_trace.logf("mcp", "MCP servers run in this session reason={s}", .{@errorName(err)});
+                debug_trace.logf("mcp", "MCP servers run in this session reason={t}", .{err});
                 break :blk null;
             };
             if (r.shared != null) r.share_home = r.options.share.?.fx_home;
@@ -1452,7 +1452,7 @@ pub const Runtime = struct {
                 .version = pending.version,
                 .url_wait = if (pending.reply == .url_wait) &req.url_signal else null,
             }) catch |err| blk: {
-                debug_trace.logf("mcp", "MCP question not answered server={s} err={s}", .{ pending.name, @errorName(err) });
+                debug_trace.logf("mcp", "MCP question not answered server={s} err={t}", .{ pending.name, err });
                 if (err == error.TerminalHungUp) hung_up = true;
                 break :blk null;
             };
@@ -1493,29 +1493,29 @@ pub const Runtime = struct {
             r.flush();
             if (stopping) break;
             const event = r.engine.next(r.waitMs()) catch |err| {
-                debug_trace.logf("mcp", "MCP engine step failed err={s}", .{@errorName(err)});
+                debug_trace.logf("mcp", "MCP engine step failed err={t}", .{err});
                 std.Io.sleep(r.io, .fromMilliseconds(50), .awake) catch {};
                 continue;
             };
             if (event) |e| r.onEvent(e) catch |err| {
-                debug_trace.logf("mcp", "MCP event handling failed server={s} err={s}", .{ e.server, @errorName(err) });
+                debug_trace.logf("mcp", "MCP event handling failed server={s} err={t}", .{ e.server, err });
             };
             // The shared servers' events come from the owner, in the shape
             // the engine's do, so `onEvent` handles both.
             if (r.shared) |*s| {
                 while (s.take()) |e| {
-                    r.onEvent(e) catch |err| debug_trace.logf("mcp", "MCP shared event handling failed server={s} err={s}", .{ e.server, @errorName(err) });
+                    r.onEvent(e) catch |err| debug_trace.logf("mcp", "MCP shared event handling failed server={s} err={t}", .{ e.server, err });
                 }
                 // A key the owner refused runs in this session from now on,
                 // while every other shared key keeps its owner.
                 while (s.nextRefused()) |refused| {
                     defer r.gpa.free(refused);
                     r.runHere(refused) catch |err| {
-                        debug_trace.logf("mcp", "MCP server not run in this session server={s} reason=owner refused it err={s}", .{ refused, @errorName(err) });
+                        debug_trace.logf("mcp", "MCP server not run in this session server={s} reason=owner refused it err={t}", .{ refused, err });
                         continue;
                     };
                     r.engine.needTools(refused) catch |err| {
-                        debug_trace.logf("mcp", "MCP tool list not started server={s} err={s}", .{ refused, @errorName(err) });
+                        debug_trace.logf("mcp", "MCP tool list not started server={s} err={t}", .{ refused, err });
                     };
                 }
             }
@@ -1532,7 +1532,7 @@ pub const Runtime = struct {
 
     /// Publishes the snapshot, keeps the tool names of new lists, then wakes the requests finished before it.
     fn flush(r: *Runtime) void {
-        r.publish() catch |err| debug_trace.logf("mcp", "MCP status not published err={s}", .{@errorName(err)});
+        r.publish() catch |err| debug_trace.logf("mcp", "MCP status not published err={t}", .{err});
         // Before the wake: a program that exits once it has a list, as `fx mcp show` does, would end the write.
         r.keepToolNames();
         for (r.finished.items) |req| req.done.set(r.io);
@@ -1556,7 +1556,7 @@ pub const Runtime = struct {
             if (flags.names_settled == fingerprint) continue;
             flags.names_settled = fingerprint;
             r.writeToolNames(dir, key, list) catch |err| {
-                debug_trace.logf("mcp", "MCP tool names not kept server={s} err={s}", .{ s.name, @errorName(err) });
+                debug_trace.logf("mcp", "MCP tool names not kept server={s} err={t}", .{ s.name, err });
             };
         }
     }
@@ -1603,7 +1603,7 @@ pub const Runtime = struct {
         var scratch: std.heap.ArenaAllocator = .init(r.gpa);
         defer scratch.deinit();
         const names = saved_tool_names.read(scratch.allocator(), dir, key) catch |err| {
-            debug_trace.logf("mcp", "MCP saved tool names not read server={s} err={s}", .{ r.resolved.servers[i].name, @errorName(err) });
+            debug_trace.logf("mcp", "MCP saved tool names not read server={s} err={t}", .{ r.resolved.servers[i].name, err });
             return false;
         };
         return names != null;
@@ -1618,7 +1618,7 @@ pub const Runtime = struct {
         const dir = r.options.tool_names_dir orelse return;
         const key = r.resolved.servers[i].list_key orelse return;
         saved_tool_names.remove(dir, key) catch |err| {
-            debug_trace.logf("mcp", "MCP saved tool names not removed server={s} err={s}", .{ r.resolved.servers[i].name, @errorName(err) });
+            debug_trace.logf("mcp", "MCP saved tool names not removed server={s} err={t}", .{ r.resolved.servers[i].name, err });
         };
     }
 
@@ -1713,7 +1713,7 @@ pub const Runtime = struct {
                 // cannot overflow the fixed-size `Engine.events` buffer.
                 r.drainEngineEvents();
                 r.handle(req) catch |err| {
-                    debug_trace.logf("mcp", "MCP request failed kind={s} err={s}", .{ @tagName(req.kind), @errorName(err) });
+                    debug_trace.logf("mcp", "MCP request failed kind={s} err={t}", .{ @tagName(req.kind), err });
                     r.finish(req, .{ .failed = switch (err) {
                         error.OutOfMemory => error.OutOfMemory,
                         error.TooManyCalls => error.ServerFull,
@@ -1729,7 +1729,7 @@ pub const Runtime = struct {
     fn drainEngineEvents(r: *Runtime) void {
         while (r.engine.pending()) |event| {
             r.onEvent(event) catch |err| {
-                debug_trace.logf("mcp", "MCP event handling failed server={s} err={s}", .{ event.server, @errorName(err) });
+                debug_trace.logf("mcp", "MCP event handling failed server={s} err={t}", .{ event.server, err });
             };
         }
     }
@@ -1783,7 +1783,7 @@ pub const Runtime = struct {
                     // sending unauthenticated probes (`tests/tla/mcp_host/HostLifecycle.tla` Need).
                     if (r.loginFor(i) != null or r.flags[i].needs_login) return r.finish(req, .ok);
                     r.needToolsOf(name) catch |err| {
-                        debug_trace.logf("mcp", "MCP tool list not started server={s} err={s}", .{ name, @errorName(err) });
+                        debug_trace.logf("mcp", "MCP tool list not started server={s} err={t}", .{ name, err });
                     };
                 }
                 r.finish(req, .ok);
@@ -1795,7 +1795,7 @@ pub const Runtime = struct {
                 for (r.resolved.servers, 0..) |s, i| {
                     if (s.held != null or r.namesHeld(i)) continue;
                     r.prepare(s.name) catch |err| {
-                        debug_trace.logf("mcp", "MCP tool list not started server={s} err={s}", .{ s.name, @errorName(err) });
+                        debug_trace.logf("mcp", "MCP tool list not started server={s} err={t}", .{ s.name, err });
                     };
                 }
                 r.finish(req, .ok);
@@ -1875,14 +1875,14 @@ pub const Runtime = struct {
                     .input => |input| {
                         const values = if (a.json) |json| inputValuesOf(scratch.allocator(), json, input.requests) else null;
                         if (values) |v| r.respondCall(input.call, v) catch |err| {
-                            debug_trace.logf("mcp", "MCP answer not sent server={s} err={s}", .{ name, @errorName(err) });
+                            debug_trace.logf("mcp", "MCP answer not sent server={s} err={t}", .{ name, err });
                         } else {
                             if (r.calls.get(input.call)) |asking| asking.declined = true;
                             // The input request was declined, and this call
                             // should end now; say when the engine didn't take
                             // the cancel, since the call then waits its deadline.
                             r.cancelCall(input.call) catch |err| {
-                                debug_trace.logf("mcp", "MCP declined input cancel not sent server={s} err={s}", .{ name, @errorName(err) });
+                                debug_trace.logf("mcp", "MCP declined input cancel not sent server={s} err={t}", .{ name, err });
                             };
                         }
                     },
@@ -1896,7 +1896,7 @@ pub const Runtime = struct {
                         }
                         const answer = elicitAnswer(scratch.allocator(), a.json) orelse mcp.elicitation.Answer{ .action = .decline };
                         r.answerOn(name, id, answer) catch |err| {
-                            debug_trace.logf("mcp", "MCP elicitation answer not sent server={s} err={s}", .{ name, @errorName(err) });
+                            debug_trace.logf("mcp", "MCP elicitation answer not sent server={s} err={t}", .{ name, err });
                         };
                     },
                     // The call may have ended meanwhile; it is used only while held.
@@ -1910,7 +1910,7 @@ pub const Runtime = struct {
                         // Nothing goes back to the server: accept is consent, and
                         // the engine waits for each completion.
                         for (held.urls.items) |need| if (!need.dropped) r.answerOn(name, need.id, .{ .action = action }) catch |err| {
-                            debug_trace.logf("mcp", "MCP elicitation answer not sent server={s} err={s}", .{ name, @errorName(err) });
+                            debug_trace.logf("mcp", "MCP elicitation answer not sent server={s} err={t}", .{ name, err });
                         };
                         held.url_phase = .none;
                         if (choice != .accepted) return r.endHeld(held, null);
@@ -1944,7 +1944,7 @@ pub const Runtime = struct {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.CredentialStoreUnreadable => return r.finish(req, .{ .failed = error.CredentialStoreUnreadable }),
                     else => blk: {
-                        debug_trace.logf("mcp", "MCP saved login not read server={s} err={s}", .{ s.name, @errorName(err) });
+                        debug_trace.logf("mcp", "MCP saved login not read server={s} err={t}", .{ s.name, err });
                         break :blk null;
                     },
                 };
@@ -1967,7 +1967,7 @@ pub const Runtime = struct {
                         return r.finish(req, .{ .failed = error.CredentialStoreUnreadable });
                     },
                     else => {
-                        debug_trace.logf("mcp", "MCP credential not removed server={s} err={s}", .{ s.name, @errorName(err) });
+                        debug_trace.logf("mcp", "MCP credential not removed server={s} err={t}", .{ s.name, err });
                         req.logout_kept = err;
                     },
                 }
@@ -2032,7 +2032,7 @@ pub const Runtime = struct {
         // A sign-in that couldn't be saved would last only this session.
         r.ensureCredentialStore().check(r.gpa) catch |err| switch (err) {
             error.CredentialStoreUnreadable => return r.finish(req, .{ .failed = error.CredentialStoreUnreadable }),
-            else => debug_trace.logf("mcp", "MCP credential store not checked server={s} err={s}", .{ s.name, @errorName(err) }),
+            else => debug_trace.logf("mcp", "MCP credential store not checked server={s} err={t}", .{ s.name, err }),
         };
         var listener = loopback.Listener.open(r.io, s.callback_port) catch |err| switch (err) {
             // Only a fixed port can be another app's, and the message names it.
@@ -2116,7 +2116,7 @@ pub const Runtime = struct {
                 const words = (login_words.refusal(arena.allocator(), name, reason, .new) catch null) orelse "the server refused the new login";
                 var buffer: [login_words.max_failure_bytes]u8 = undefined;
                 const text = fmt_rt.bufPrint(&buffer, "{s}", .{words}) catch words[0..@min(words.len, buffer.len)];
-                r.engine.discardLogin(name) catch |err| debug_trace.logf("mcp", "MCP new login not forgotten server={s} err={s}", .{ name, @errorName(err) });
+                r.engine.discardLogin(name) catch |err| debug_trace.logf("mcp", "MCP new login not forgotten server={s} err={t}", .{ name, err });
                 // Nothing was saved, so there is nothing to say beyond the sign-in's failure.
                 r.setLoginFlags(i, .{ .needs_login = true, .refused_new_ms = r.nowMs() });
                 r.endLogin(i);
@@ -2146,7 +2146,7 @@ pub const Runtime = struct {
         const url = l.listener.accept(r.io, r.gpa) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => {
-                debug_trace.logf("mcp", "MCP login listener failed server={s} err={s}", .{ l.name, @errorName(err) });
+                debug_trace.logf("mcp", "MCP login listener failed server={s} err={t}", .{ l.name, err });
                 return;
             },
         };
@@ -2211,7 +2211,7 @@ pub const Runtime = struct {
                 // in again.
                 debug_trace.logf("mcp", "MCP login check ended server={s} reason=no answer in time", .{name});
                 r.checkFailed(l.server) catch |err| {
-                    debug_trace.logf("mcp", "MCP login not concluded server={s} err={s}", .{ name, @errorName(err) });
+                    debug_trace.logf("mcp", "MCP login not concluded server={s} err={t}", .{ name, err });
                     r.endLogin(l.server);
                 };
                 continue;
@@ -2430,7 +2430,7 @@ pub const Runtime = struct {
                         r.flags[i].login.set(reasonOf(required, io_mod.milliTimestamp()));
                         r.flags[i].reason_recorded = false;
                         sign_in_events.record(name, .needs_login, .{ .host = .store_unreadable });
-                        debug_trace.logf("mcp", "MCP login not asked for server={s} reason=saved logins not read err={s}", .{ name, @errorName(err) });
+                        debug_trace.logf("mcp", "MCP login not asked for server={s} reason=saved logins not read err={t}", .{ name, err });
                         return r.endToolWaiters(i, .failed);
                     }
                 }
@@ -2489,7 +2489,7 @@ pub const Runtime = struct {
                 l.deadline_ms = r.nowMs() + confirm_wait_ms;
                 // A list kept from an earlier login would answer without asking.
                 r.reconnectOf(name) catch |err| {
-                    debug_trace.logf("mcp", "MCP login check not sent server={s} err={s}", .{ name, @errorName(err) });
+                    debug_trace.logf("mcp", "MCP login check not sent server={s} err={t}", .{ name, err });
                     try r.concludeSignIn(i, .unchecked);
                 };
             },
@@ -2736,7 +2736,7 @@ pub const Runtime = struct {
             // cancel; say when that answer didn't go, since the server keeps
             // the slot until it is.
             r.answerOn(r.resolved.servers[i].name, q.need.id, .{ .action = .cancel }) catch |err| {
-                debug_trace.logf("mcp", "MCP required question cancel not sent server={s} err={s}", .{ r.resolved.servers[i].name, @errorName(err) });
+                debug_trace.logf("mcp", "MCP required question cancel not sent server={s} err={t}", .{ r.resolved.servers[i].name, err });
             };
             r.gpa.free(q.need.params);
         }
@@ -2784,7 +2784,7 @@ pub const Runtime = struct {
                 r.flags[i].tried = credentials.digest(out.written());
                 r.flags[i].not_saved = false;
             } else |err| {
-                debug_trace.logf("mcp", "MCP credential not saved server={s} err={s}", .{ s.name, @errorName(err) });
+                debug_trace.logf("mcp", "MCP credential not saved server={s} err={t}", .{ s.name, err });
                 if (r.flags[i].not_saved) return;
                 r.flags[i].not_saved = true;
                 var buf: [credentials.refusal_text_bytes]u8 = undefined;
@@ -2800,7 +2800,7 @@ pub const Runtime = struct {
             // Only this process's own login goes: one another fx saved since
             // stays, for the next request to take.
             const removed = r.ensureCredentialStore().removeIfSame(r.gpa, s.credentialKey(), own, why) catch |err| {
-                return debug_trace.logf("mcp", "MCP credential not removed server={s} err={s}", .{ s.name, @errorName(err) });
+                return debug_trace.logf("mcp", "MCP credential not removed server={s} err={t}", .{ s.name, err });
             };
             debug_trace.logf("mcp", "MCP login dropped server={s} saved={s}", .{ s.name, if (removed) "removed" else "not removed, another fx saved a newer one or logged out" });
         }
@@ -3086,7 +3086,7 @@ pub const Runtime = struct {
                 r.store_unread = err;
                 r.flags[i].unread = true;
             }
-            return debug_trace.logf("mcp", "MCP saved login not read server={s} err={s}", .{ s.name, @errorName(err) });
+            return debug_trace.logf("mcp", "MCP saved login not read server={s} err={t}", .{ s.name, err });
         };
         r.flags[i].unread = false;
         const saved = found orelse {
@@ -3096,7 +3096,7 @@ pub const Runtime = struct {
         };
         defer secret.zeroAndFree(r.gpa, saved);
         r.engine.restoreCredential(s.name, saved) catch |err| {
-            return debug_trace.logf("mcp", "MCP credential not loaded server={s} err={s}", .{ s.name, @errorName(err) });
+            return debug_trace.logf("mcp", "MCP credential not loaded server={s} err={t}", .{ s.name, err });
         };
         r.flags[i].signed_in = true;
         r.flags[i].tried = credentials.digest(saved);
@@ -3172,7 +3172,7 @@ pub const Runtime = struct {
     /// publish, which is never a server that is gone.
     fn publishLocked(r: *Runtime) void {
         var next = r.snapshotNow() catch |err| {
-            debug_trace.logf("mcp", "MCP status not published err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp", "MCP status not published err={t}", .{err});
             r.snapshot_arena.deinit();
             r.snapshot_arena = .init(r.gpa);
             r.snapshot = &.{};
@@ -3411,7 +3411,7 @@ pub const Runtime = struct {
         const st = r.statusOf(i) orelse return;
         if (st.phase != .idle or st.tools_known) return;
         _ = r.pickUpLogin(i) catch |err| {
-            debug_trace.logf("mcp", "MCP saved login not read before the first start server={s} err={s}", .{ name, @errorName(err) });
+            debug_trace.logf("mcp", "MCP saved login not read before the first start server={s} err={t}", .{ name, err });
         };
     }
 
@@ -3424,7 +3424,7 @@ pub const Runtime = struct {
         const flags = &r.flags[i];
         if (flags.dropped_key == key) return flags.read_here;
         flags.read_here = dropped_tools.reading(r.gpa, list) catch |err| {
-            debug_trace.logf("mcp", "MCP left-out tools not counted server={s} err={s}", .{ name, @errorName(err) });
+            debug_trace.logf("mcp", "MCP left-out tools not counted server={s} err={t}", .{ name, err });
             flags.dropped_key = null;
             return null;
         };
@@ -3641,7 +3641,7 @@ pub const Runtime = struct {
             switch (try dropped_tools.read(scratch.allocator(), tool.raw)) {
                 .tool => {},
                 .left_out => |left_out| {
-                    debug_trace.logf("mcp", "MCP tool left out server={s} tool={s} err={s}", .{ name, tool.name, @errorName(left_out.err) });
+                    debug_trace.logf("mcp", "MCP tool left out server={s} tool={s} err={t}", .{ name, tool.name, left_out.err });
                     continue;
                 },
             }
@@ -3715,13 +3715,13 @@ pub const Runtime = struct {
             } else if (!store.refreshHolderStopped(s.credentialKey(), f.started_ms, refresh_answer_ms)) {
                 return;
             } else debug_trace.logf("mcp", "MCP refresh went ahead server={s} reason=another fx stopped refreshing started={d} at={d}", .{ s.name, f.started_ms, r.nowMs() });
-        } else |err| debug_trace.logf("mcp", "MCP refresh went ahead server={s} reason=no refresh lock err={s}", .{ s.name, @errorName(err) });
+        } else |err| debug_trace.logf("mcp", "MCP refresh went ahead server={s} reason=no refresh lock err={t}", .{ s.name, err });
         f.sent = true;
         const saved = store.lookup(r.gpa, s.credentialKey()) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             // Whether it's still saved can't be told, so it's refreshed as before.
             else => {
-                debug_trace.logf("mcp", "MCP saved login not read server={s} err={s}", .{ s.name, @errorName(err) });
+                debug_trace.logf("mcp", "MCP saved login not read server={s} err={t}", .{ s.name, err });
                 return r.sendRefresh(f);
             },
         };
@@ -3824,7 +3824,7 @@ pub const Runtime = struct {
         var arena: std.heap.ArenaAllocator = .init(wiping.allocator());
         defer arena.deinit();
         const found = kept_sign_outs.tokensOf(arena.allocator(), saved, url) catch |err| {
-            debug_trace.logf("mcp", "MCP sign-out not kept err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp", "MCP sign-out not kept err={t}", .{err});
             return null;
         };
         const tokens = found orelse {
@@ -3854,7 +3854,7 @@ pub const Runtime = struct {
 
     fn retryRefreshes(r: *Runtime) void {
         for (r.refreshes.items) |*f| if (!f.sent) r.tryRefresh(f) catch |err| {
-            debug_trace.logf("mcp", "MCP refresh not started server={s} err={s}", .{ r.resolved.servers[f.server].name, @errorName(err) });
+            debug_trace.logf("mcp", "MCP refresh not started server={s} err={t}", .{ r.resolved.servers[f.server].name, err });
         };
     }
 
@@ -3886,7 +3886,7 @@ pub const Runtime = struct {
         const saved = r.ensureCredentialStore().lookup(r.gpa, s.credentialKey()) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                debug_trace.logf("mcp", "MCP saved login not read server={s} err={s}", .{ s.name, @errorName(err) });
+                debug_trace.logf("mcp", "MCP saved login not read server={s} err={t}", .{ s.name, err });
                 if (r.flags[i].unread) r.store_unread = err;
                 return .unread;
             },
@@ -3964,7 +3964,7 @@ pub const Runtime = struct {
         if (!r.hasHttpServer()) return;
         const store = r.ensureCredentialStore();
         var saved = store.snapshot(r.gpa) catch |err| {
-            debug_trace.logf("mcp", "MCP credentials not loaded err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp", "MCP credentials not loaded err={t}", .{err});
             r.store_unread = err;
             for (r.resolved.engine_server) |i| {
                 if (r.resolved.servers[i].url != null) r.flags[i].unread = true;
@@ -3983,7 +3983,7 @@ pub const Runtime = struct {
             }
             const credential = saved.get(s.credentialKey()) orelse continue;
             r.engine.restoreCredential(s.name, credential) catch |err| {
-                debug_trace.logf("mcp", "MCP credential not loaded server={s} err={s}", .{ s.name, @errorName(err) });
+                debug_trace.logf("mcp", "MCP credential not loaded server={s} err={t}", .{ s.name, err });
                 continue;
             };
             r.flags[i].signed_in = true;
@@ -3991,7 +3991,7 @@ pub const Runtime = struct {
             // its own and a login another fx saves since is taken.
             r.flags[i].tried = credentials.digest(credential);
         }
-        r.publish() catch |err| debug_trace.logf("mcp", "MCP status not published err={s}", .{@errorName(err)});
+        r.publish() catch |err| debug_trace.logf("mcp", "MCP status not published err={t}", .{err});
     }
 
     /// Permission is fx's tool admission, before the call reaches the
@@ -4558,7 +4558,7 @@ fn copyInto(bytes: []u8, at: *usize, from: []const u8) []const u8 {
 
 /// A held call that ended with its -32042 answer because fx failed at `step`.
 fn logUrlCallEnded(server: []const u8, step: []const u8, err: anyerror) void {
-    debug_trace.logf("mcp", "MCP URL call ended server={s} step={s} err={s}", .{ server, step, @errorName(err) });
+    debug_trace.logf("mcp", "MCP URL call ended server={s} step={s} err={t}", .{ server, step, err });
 }
 
 /// The user's choice for a held call's `n` URLs, from fx's `inputResponses`

@@ -160,61 +160,38 @@ pub fn build_provider_response_schema(
     alloc: Allocator,
     image_count: usize,
 ) (Allocator.Error || error{InvalidVisionResponseImageCount})![]u8 {
+    comptime {
+        if (max_provider_images_per_batch > 9) {
+            @compileError("build_provider_response_schema expects a single-digit batch limit");
+        }
+    }
     if (image_count == 0 or image_count > max_provider_images_per_batch) {
         return error.InvalidVisionResponseImageCount;
     }
 
-    const ok_statuses = [_][]const u8{"ok"};
-    const failed_statuses = [_][]const u8{"failed"};
-    const failure_codes = [_][]const u8{"vision_unavailable"};
-    const success_required = [_][]const u8{ "image_id", "status", "summary", "visible_text", "details" };
-    const failure_required = [_][]const u8{ "image_id", "status", "error" };
-    const root_required = [_][]const u8{"images"};
-    const schema = .{
-        .type = "object",
-        .properties = .{
-            .images = .{
-                .type = "array",
-                .minItems = image_count,
-                .maxItems = image_count,
-                .items = .{
-                    .anyOf = .{
-                        .{
-                            .type = "object",
-                            .properties = .{
-                                .image_id = .{ .type = "integer" },
-                                .status = .{ .type = "string", .@"enum" = ok_statuses[0..] },
-                                .summary = .{ .type = "string" },
-                                .visible_text = .{ .type = "array", .items = .{ .type = "string" } },
-                                .details = .{ .type = "array", .items = .{ .type = "string" } },
-                            },
-                            .required = success_required[0..],
-                            .additionalProperties = false,
-                        },
-                        .{
-                            .type = "object",
-                            .properties = .{
-                                .image_id = .{ .type = "integer" },
-                                .status = .{ .type = "string", .@"enum" = failed_statuses[0..] },
-                                .@"error" = .{ .type = "string", .@"enum" = failure_codes[0..] },
-                            },
-                            .required = failure_required[0..],
-                            .additionalProperties = false,
-                        },
-                    },
-                },
-            },
-        },
-        .required = root_required[0..],
-        .additionalProperties = false,
-    };
-
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    text_utils.writeJsonCompact(schema, &out.writer) catch |err| switch (err) {
-        error.WriteFailed => return error.OutOfMemory,
-    };
-    return out.toOwnedSlice();
+    const prefix = "{\"type\":\"object\",\"properties\":{\"images\":{\"type\":\"array\",\"minItems\":";
+    const mid = ",\"maxItems\":";
+    const suffix =
+        ",\"items\":{\"anyOf\":[" ++
+        "{\"type\":\"object\",\"properties\":{" ++
+        "\"image_id\":{\"type\":\"integer\"}," ++
+        "\"status\":{\"type\":\"string\",\"enum\":[\"ok\"]}," ++
+        "\"summary\":{\"type\":\"string\"}," ++
+        "\"visible_text\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}," ++
+        "\"details\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}" ++
+        "},\"required\":[\"image_id\",\"status\",\"summary\",\"visible_text\",\"details\"],\"additionalProperties\":false}," ++
+        "{\"type\":\"object\",\"properties\":{" ++
+        "\"image_id\":{\"type\":\"integer\"}," ++
+        "\"status\":{\"type\":\"string\",\"enum\":[\"failed\"]}," ++
+        "\"error\":{\"type\":\"string\",\"enum\":[\"vision_unavailable\"]}" ++
+        "},\"required\":[\"image_id\",\"status\",\"error\"],\"additionalProperties\":false}" ++
+        "]}}},\"required\":[\"images\"],\"additionalProperties\":false}";
+    const template = prefix ++ "0" ++ mid ++ "0" ++ suffix;
+    const out = try alloc.dupe(u8, template);
+    const digit: u8 = '0' + @as(u8, @intCast(image_count));
+    out[prefix.len] = digit;
+    out[prefix.len + 1 + mid.len] = digit;
+    return out;
 }
 
 pub fn parse_vision_request(
