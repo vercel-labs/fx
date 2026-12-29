@@ -638,7 +638,7 @@ test "/trust lists a single-hook problem with the list and trusts the valid hook
     io_mod.setEnvironMap(&folder.env);
     defer io_mod.resetEnvironForTest();
     try folder.writeHooksText(
-        "{\"hooks\":{\"Stop\":[{\"id\":\"ok\",\"command\":\"/bin/true\"}],\"PreToolUse\":[{\"id\":\"bad\",\"tool\":\"shell\",\"command\":\"/bin/true\",\"foo\":1}]}}",
+        "{\"hooks\":{\"Stop\":[{\"id\":\"ok\",\"command\":\"/usr/bin/true\"}],\"PreToolUse\":[{\"id\":\"bad\",\"tool\":\"shell\",\"command\":\"/usr/bin/true\",\"foo\":1}]}}",
     );
     var app: TestApp = .{ .alloc = alloc, .workspace_root = folder.workspace };
     defer app.deinit();
@@ -648,7 +648,7 @@ test "/trust lists a single-hook problem with the list and trusts the valid hook
     try trustStep(&app, &state, "", true);
     const all = try std.mem.join(alloc, "\n", app.notices.items);
     defer alloc.free(all);
-    try testing.expect(std.mem.find(u8, all, "ok  Stop: /bin/true") != null);
+    try testing.expect(std.mem.find(u8, all, "ok  Stop: /usr/bin/true") != null);
     try testing.expect(std.mem.find(u8, all, "unknown key \"foo\"") != null);
     try testing.expect(std.mem.find(u8, all, listed_last_line) != null);
 

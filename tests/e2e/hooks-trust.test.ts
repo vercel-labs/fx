@@ -810,7 +810,7 @@ describe("[dev-experiment:hooks] hook trust", () => {
     expectToolRan(world, "tool-1", "D11");
     const files = [world.ownFile, world.projectFile, world.trustFile];
     const commands: string[][] = [
-      ["hook", "add", "added", "PreToolUse", "--tool", "shell", "--", "/bin/true"],
+      ["hook", "add", "added", "PreToolUse", "--tool", "shell", "--", "/usr/bin/true"],
       ["hook", "remove", "guard"],
       ["hook", "trust"],
       ["hook", "untrust"],
@@ -847,7 +847,7 @@ describe("[dev-experiment:hooks] hook trust", () => {
 
   test("[D12] [guard] the agent's write_file and edit_file on a hooks.json in full access need a person, and with nobody there the file does not change", async () => {
     const hookContent = `${JSON.stringify(
-      { hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: "/bin/true" }] } },
+      { hooks: { PreToolUse: [{ id: "guard", tool: "shell", command: "/usr/bin/true" }] } },
       null,
       2,
     )}\n`;
@@ -1304,7 +1304,7 @@ test("[D03] an own hook file that others can write runs until an edit blocks as 
 
 test("[D04] an old trust file keeps its per-hook entries on save", async () => {
   const world = makeWorld();
-  world.writeOwn({ hooks: { Stop: [{ id: "home-stop", command: "/bin/true" }] } });
+  world.writeOwn({ hooks: { Stop: [{ id: "home-stop", command: "/usr/bin/true" }] } });
   const digest = "ab".repeat(32);
   const old = JSON.stringify({
     version: 1,

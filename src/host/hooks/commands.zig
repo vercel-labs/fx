@@ -1133,7 +1133,7 @@ test "testHook refuses --input nested past the stringify limit" {
     defer fixture.deinit(alloc);
     const own_path = try trust.ownFilePath(alloc, fixture.home);
     defer alloc.free(own_path);
-    try writeFixtureFile(alloc, own_path, "{\"hooks\":{\"PreToolUse\":[{\"id\":\"guard\",\"tool\":\"shell\",\"command\":\"/bin/true\"}]}}");
+    try writeFixtureFile(alloc, own_path, "{\"hooks\":{\"PreToolUse\":[{\"id\":\"guard\",\"tool\":\"shell\",\"command\":\"/usr/bin/true\"}]}}");
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1167,7 +1167,7 @@ test "commands.add keeps the schema and trusts an own hook, and remove forgets i
     defer fixture.deinit(alloc);
     const own_path = try trust.ownFilePath(alloc, fixture.home);
     defer alloc.free(own_path);
-    try writeFixtureFile(alloc, own_path, "{\"$schema\":\"s\",\"hooks\":{\"PreToolUse\":[{\"id\":\"old\",\"tool\":\"shell\",\"command\":\"/bin/true\"}]}}");
+    try writeFixtureFile(alloc, own_path, "{\"$schema\":\"s\",\"hooks\":{\"PreToolUse\":[{\"id\":\"old\",\"tool\":\"shell\",\"command\":\"/usr/bin/true\"}]}}");
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -1176,7 +1176,7 @@ test "commands.add keeps the schema and trusts an own hook, and remove forgets i
         .id = "new",
         .event_word = "PreToolUse",
         .tool = "shell",
-        .command = "/bin/true",
+        .command = "/usr/bin/true",
     });
     switch (added) {
         .ok => |value| try std.testing.expect(value.trusted),
@@ -1215,7 +1215,7 @@ test "commands.add refuses a duplicate id and keeps the file bytes" {
     defer fixture.deinit(alloc);
     const own_path = try trust.ownFilePath(alloc, fixture.home);
     defer alloc.free(own_path);
-    const original = "{\"hooks\":{\"PreToolUse\":[{\"id\":\"guard\",\"tool\":\"shell\",\"command\":\"/bin/true\"}]}}";
+    const original = "{\"hooks\":{\"PreToolUse\":[{\"id\":\"guard\",\"tool\":\"shell\",\"command\":\"/usr/bin/true\"}]}}";
     try writeFixtureFile(alloc, own_path, original);
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -1223,7 +1223,7 @@ test "commands.add refuses a duplicate id and keeps the file bytes" {
         .id = "guard",
         .event_word = "PreToolUse",
         .tool = "shell",
-        .command = "/bin/true",
+        .command = "/usr/bin/true",
     });
     const failure = switch (outcome) {
         .failed => |value| value,
@@ -1241,7 +1241,7 @@ test "commands.testHook refuses an untrusted hook inside fx's own agent and runs
     defer fixture.deinit(alloc);
     const own_path = try trust.ownFilePath(alloc, fixture.home);
     defer alloc.free(own_path);
-    try writeFixtureFile(alloc, own_path, "{\"hooks\":{\"Stop\":[{\"id\":\"guard\",\"command\":\"/bin/true\"}]}}");
+    try writeFixtureFile(alloc, own_path, "{\"hooks\":{\"Stop\":[{\"id\":\"guard\",\"command\":\"/usr/bin/true\"}]}}");
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1323,7 +1323,7 @@ test "commands.trustAll keeps a damaged trust file as a copy and trusts the list
     defer fixture.deinit(alloc);
     const own_path = try trust.ownFilePath(alloc, fixture.home);
     defer alloc.free(own_path);
-    try writeFixtureFile(alloc, own_path, "{\"hooks\":{\"Stop\":[{\"id\":\"guard\",\"command\":\"/bin/true\"}]}}");
+    try writeFixtureFile(alloc, own_path, "{\"hooks\":{\"Stop\":[{\"id\":\"guard\",\"command\":\"/usr/bin/true\"}]}}");
     const trust_file = try folder_trust.path(alloc, fixture.home);
     defer alloc.free(trust_file);
     try writeFixtureFile(alloc, trust_file, "{broken");

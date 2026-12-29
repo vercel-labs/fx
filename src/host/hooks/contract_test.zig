@@ -158,7 +158,7 @@ test "the six events keep their file names" {
     const hook = hooks_lib.Hook{
         .event = .stop,
         .id = "guard",
-        .command = "/bin/true",
+        .command = "/usr/bin/true",
         .if_broken = .@"continue",
     };
     try std.testing.expectEqual(@as(u32, 60), hook.timeout);

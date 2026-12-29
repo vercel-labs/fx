@@ -704,7 +704,7 @@ test "a project link to the own hook file loads it once as the own file" {
     defer alloc.free(own_file);
     const project_file = try std.Io.Dir.path.join(alloc, &.{ workspace, ".fx/hooks.json" });
     defer alloc.free(project_file);
-    try io_mod.writeFileAtomic(alloc, own_file, "{\"hooks\":{\"Stop\":[{\"id\":\"home-stop\",\"command\":\"/bin/true\"}]}}");
+    try io_mod.writeFileAtomic(alloc, own_file, "{\"hooks\":{\"Stop\":[{\"id\":\"home-stop\",\"command\":\"/usr/bin/true\"}]}}");
     try tmp.dir.symLink(std.testing.io, own_file, project_file, .{});
 
     var store: folder_trust.Store = .{};

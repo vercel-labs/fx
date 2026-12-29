@@ -18,7 +18,7 @@ test "a version 2 hook file parses into hooks, problems, old format, or a refusa
         "{\"hooks\":{\"PreToolUse\":[{\"id\":\"a\",\"command\":\"x\\u0000\"},{\"id\":\"a\",\"command\":\"x\"}]}}",
         "{\"hooks\":\"nope\"}",
         "{\"hooks\":{\"PreToolUse\":[{\"id\":\"a\",\"command\":\"x\",\"tool\":[\"Edit\",\"mcp_demo_*\"]}]}}",
-        "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"(Edit|Write)$\",\"hooks\":[{\"type\":\"command\",\"id\":\"regex\",\"command\":\"/bin/true\"}]}]}}",
+        "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"(Edit|Write)$\",\"hooks\":[{\"type\":\"command\",\"id\":\"regex\",\"command\":\"/usr/bin/true\"}]}]}}",
     });
     try std.testing.fuzz({}, fuzzHookFileParseV2, .{
         .corpus = &(seeds ++ @import("fuzz_corpus").hook_file_parse_v2.*),

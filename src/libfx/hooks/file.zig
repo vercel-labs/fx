@@ -699,7 +699,7 @@ test "a new-format file parses hooks in file order with defaults" {
         \\  "hooks": {
         \\    "PreToolUse": [
         \\      { "id": "no-rm", "tool": "shell", "command": "./guard.sh", "timeout": 10 },
-        \\      { "id": "all-tools", "command": "/bin/true", "args": ["a", "b"], "if_broken": "continue" }
+        \\      { "id": "all-tools", "command": "/usr/bin/true", "args": ["a", "b"], "if_broken": "continue" }
         \\    ],
         \\    "Stop": [
         \\      { "id": "tests", "tool": "ignored", "command": "./tests.sh" }
@@ -844,7 +844,7 @@ fn hooksFileText(arena: Allocator, count: usize) Allocator.Error![]u8 {
     var index: usize = 0;
     while (index < count) : (index += 1) {
         if (index > 0) try out.appendSlice(arena, ",");
-        try out.print(arena, "{{\"id\":\"h{d}\",\"tool\":\"shell\",\"command\":\"/bin/true\"}}", .{index + 1});
+        try out.print(arena, "{{\"id\":\"h{d}\",\"tool\":\"shell\",\"command\":\"/usr/bin/true\"}}", .{index + 1});
     }
     try out.appendSlice(arena, "]}}");
     return out.toOwnedSlice(arena);
@@ -883,8 +883,8 @@ test "the problem texts of C08 name the hook or its place and what is wrong" {
         .{
             .text =
             \\{"hooks":{"PreToolUse":[
-            \\{"id":"keep","tool":"shell","command":"/bin/true"},
-            \\{"id":"guard","tool":"shell","command":"/bin/true","foo":true}
+            \\{"id":"keep","tool":"shell","command":"/usr/bin/true"},
+            \\{"id":"guard","tool":"shell","command":"/usr/bin/true","foo":true}
             \\]}}
             ,
             .expected = "~/.fx/hooks.json: hook \"guard\" has an unknown key \"foo\". This hook does not run.",
@@ -892,8 +892,8 @@ test "the problem texts of C08 name the hook or its place and what is wrong" {
         .{
             .text =
             \\{"hooks":{"PreToolUse":[
-            \\{"id":"keep","tool":"shell","command":"/bin/true"},
-            \\{"tool":"shell","command":"/bin/true"}
+            \\{"id":"keep","tool":"shell","command":"/usr/bin/true"},
+            \\{"tool":"shell","command":"/usr/bin/true"}
             \\]}}
             ,
             .expected = "~/.fx/hooks.json: hook 2 of PreToolUse has no \"id\". This hook does not run.",
@@ -901,7 +901,7 @@ test "the problem texts of C08 name the hook or its place and what is wrong" {
         .{
             .text =
             \\{"hooks":{"PreToolUse":[
-            \\{"id":"keep","tool":"shell","command":"/bin/true"},
+            \\{"id":"keep","tool":"shell","command":"/usr/bin/true"},
             \\{"id":"guard","tool":"shell"}
             \\]}}
             ,
@@ -910,8 +910,8 @@ test "the problem texts of C08 name the hook or its place and what is wrong" {
         .{
             .text =
             \\{"hooks":{"PreToolUse":[
-            \\{"id":"keep","tool":"shell","command":"/bin/true"},
-            \\{"id":"guard","tool":"shell","command":"/bin/true\u0000"}
+            \\{"id":"keep","tool":"shell","command":"/usr/bin/true"},
+            \\{"id":"guard","tool":"shell","command":"/usr/bin/true\u0000"}
             \\]}}
             ,
             .expected = "~/.fx/hooks.json: hook \"guard\" has a NUL byte in \"command\". This hook does not run.",
@@ -919,8 +919,8 @@ test "the problem texts of C08 name the hook or its place and what is wrong" {
         .{
             .text =
             \\{"hooks":{"PreToolUse":[
-            \\{"id":"keep","tool":"shell","command":"/bin/true"},
-            \\{"id":"guard\u0000","tool":"shell","command":"/bin/true"}
+            \\{"id":"keep","tool":"shell","command":"/usr/bin/true"},
+            \\{"id":"guard\u0000","tool":"shell","command":"/usr/bin/true"}
             \\]}}
             ,
             .expected = "~/.fx/hooks.json: hook 2 of PreToolUse has a NUL byte in \"id\". This hook does not run.",
@@ -928,8 +928,8 @@ test "the problem texts of C08 name the hook or its place and what is wrong" {
         .{
             .text =
             \\{"hooks":{"PreToolUse":[
-            \\{"id":"keep","tool":"shell","command":"/bin/true"},
-            \\{"id":"guard","tool":"shell\u0000","command":"/bin/true"}
+            \\{"id":"keep","tool":"shell","command":"/usr/bin/true"},
+            \\{"id":"guard","tool":"shell\u0000","command":"/usr/bin/true"}
             \\]}}
             ,
             .expected = "~/.fx/hooks.json: hook \"guard\" has a NUL byte in \"tool\". This hook does not run.",
@@ -937,8 +937,8 @@ test "the problem texts of C08 name the hook or its place and what is wrong" {
         .{
             .text =
             \\{"hooks":{"PreToolUse":[
-            \\{"id":"keep","tool":"shell","command":"/bin/true"},
-            \\{"id":"guard","tool":"shell","command":"/bin/true","args":["x\u0000y"]}
+            \\{"id":"keep","tool":"shell","command":"/usr/bin/true"},
+            \\{"id":"guard","tool":"shell","command":"/usr/bin/true","args":["x\u0000y"]}
             \\]}}
             ,
             .expected = "~/.fx/hooks.json: hook \"guard\" has a NUL byte in \"args\". This hook does not run.",
@@ -946,8 +946,8 @@ test "the problem texts of C08 name the hook or its place and what is wrong" {
         .{
             .text =
             \\{"hooks":{"PreToolUse":[
-            \\{"id":"keep","tool":"shell","command":"/bin/true"},
-            \\{"id":"my guard","tool":"shell","command":"/bin/true"}
+            \\{"id":"keep","tool":"shell","command":"/usr/bin/true"},
+            \\{"id":"my guard","tool":"shell","command":"/usr/bin/true"}
             \\]}}
             ,
             .expected = "~/.fx/hooks.json: hook 2 of PreToolUse has the id \"my guard\", but an id has only letters, digits, \".\", \"_\", and \"-\". This hook does not run.",
@@ -955,8 +955,8 @@ test "the problem texts of C08 name the hook or its place and what is wrong" {
         .{
             .text =
             \\{"hooks":{"PreToolUse":[
-            \\{"id":"keep","tool":"shell","command":"/bin/true"},
-            \\{"id":"guard","tool":"shell","command":"/bin/true","timeout":0}
+            \\{"id":"keep","tool":"shell","command":"/usr/bin/true"},
+            \\{"id":"guard","tool":"shell","command":"/usr/bin/true","timeout":0}
             \\]}}
             ,
             .expected = "~/.fx/hooks.json: hook \"guard\" has a \"timeout\" of 0, but it must be from 1 to 600. This hook does not run.",
@@ -964,8 +964,8 @@ test "the problem texts of C08 name the hook or its place and what is wrong" {
         .{
             .text =
             \\{"hooks":{"PreToolUse":[
-            \\{"id":"keep","tool":"shell","command":"/bin/true"},
-            \\{"id":"guard","tool":"shell","command":"/bin/true","timeout":601}
+            \\{"id":"keep","tool":"shell","command":"/usr/bin/true"},
+            \\{"id":"guard","tool":"shell","command":"/usr/bin/true","timeout":601}
             \\]}}
             ,
             .expected = "~/.fx/hooks.json: hook \"guard\" has a \"timeout\" of 601, but it must be from 1 to 600. This hook does not run.",
@@ -990,9 +990,9 @@ test "the problem texts of C08 name the hook or its place and what is wrong" {
 
 test "an unknown event gets one problem and its hooks do not run" {
     const text =
-        \\{"hooks":{"PreToolUse":[{"id":"keep","command":"/bin/true"}],
-        \\"PreModelSwitch":[{"id":"one","command":"/bin/true"},{"id":"two","command":"/bin/true"}],
-        \\"Stop":[{"id":"after","command":"/bin/true"}]}}
+        \\{"hooks":{"PreToolUse":[{"id":"keep","command":"/usr/bin/true"}],
+        \\"PreModelSwitch":[{"id":"one","command":"/usr/bin/true"},{"id":"two","command":"/usr/bin/true"}],
+        \\"Stop":[{"id":"after","command":"/usr/bin/true"}]}}
     ;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1098,7 +1098,7 @@ test "C18: a tool name another agent uses is a problem that names the fx tool" {
     for (cases) |case| {
         const text = try std.fmt.allocPrint(
             arena,
-            "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"guard\",\"tool\":\"{s}\",\"command\":\"/bin/true\"}}]}}}}",
+            "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"guard\",\"tool\":\"{s}\",\"command\":\"/usr/bin/true\"}}]}}}}",
             .{case.tool},
         );
         const parsed = try parseFile(arena, text);
@@ -1117,7 +1117,7 @@ test "C18: a tool name another agent uses is a problem that names the fx tool" {
         try std.testing.expectEqualStrings(expected, message);
     }
 
-    const list = try parseFile(arena, "{\"hooks\":{\"PreToolUse\":[{\"id\":\"guard\",\"tool\":[\"shell\",\"Bash\"],\"command\":\"/bin/true\"}]}}");
+    const list = try parseFile(arena, "{\"hooks\":{\"PreToolUse\":[{\"id\":\"guard\",\"tool\":[\"shell\",\"Bash\"],\"command\":\"/usr/bin/true\"}]}}");
     const list_problem = switch (list) {
         .hooks => |value| value.problems,
         else => return error.TestUnexpectedResult,
@@ -1126,7 +1126,7 @@ test "C18: a tool name another agent uses is a problem that names the fx tool" {
     try std.testing.expect(list_problem[0].wrong == .tool_name);
     try std.testing.expectEqualStrings("Bash", list_problem[0].wrong.tool_name.tool);
 
-    const wildcard = try parseFile(arena, "{\"hooks\":{\"PreToolUse\":[{\"id\":\"guard\",\"tool\":\"Bash*\",\"command\":\"/bin/true\"}]}}");
+    const wildcard = try parseFile(arena, "{\"hooks\":{\"PreToolUse\":[{\"id\":\"guard\",\"tool\":\"Bash*\",\"command\":\"/usr/bin/true\"}]}}");
     const wildcard_loaded = switch (wildcard) {
         .hooks => |value| value,
         else => return error.TestUnexpectedResult,
@@ -1134,7 +1134,7 @@ test "C18: a tool name another agent uses is a problem that names the fx tool" {
     try std.testing.expectEqual(@as(usize, 1), wildcard_loaded.hooks.len);
     try std.testing.expectEqual(@as(usize, 0), wildcard_loaded.problems.len);
 
-    const own = try parseFile(arena, "{\"hooks\":{\"PreToolUse\":[{\"id\":\"guard\",\"tool\":\"shell\",\"command\":\"/bin/true\"}]}}");
+    const own = try parseFile(arena, "{\"hooks\":{\"PreToolUse\":[{\"id\":\"guard\",\"tool\":\"shell\",\"command\":\"/usr/bin/true\"}]}}");
     switch (own) {
         .hooks => |value| try std.testing.expectEqual(@as(usize, 0), value.problems.len),
         else => return error.TestUnexpectedResult,
@@ -1174,7 +1174,7 @@ test "an old-format file converts to a valid new file with the same hooks" {
         \\      { "matcher": "shell", "hooks": [ { "type": "command", "id": "keep", "command": "./keep.sh" } ] }
         \\    ],
         \\    "PreCompact": [
-        \\      { "matcher": "manual", "hooks": [ { "type": "command", "id": "gone", "command": "/bin/true" } ] }
+        \\      { "matcher": "manual", "hooks": [ { "type": "command", "id": "gone", "command": "/usr/bin/true" } ] }
         \\    ]
         \\  }
         \\}
@@ -1224,10 +1224,10 @@ test "the old format converts command lists, args, timeout, if_broken, and a mis
         \\      ] }
         \\    ],
         \\    "PostToolUse": [
-        \\      { "matcher": "mcp_demo_.*", "hooks": [ { "type": "command", "id": "mcp", "command": "/bin/true" } ] }
+        \\      { "matcher": "mcp_demo_.*", "hooks": [ { "type": "command", "id": "mcp", "command": "/usr/bin/true" } ] }
         \\    ],
         \\    "Stop": [
-        \\      { "hooks": [ { "type": "command", "id": "stop", "command": "/bin/true", "onFailure": "continue" } ] }
+        \\      { "hooks": [ { "type": "command", "id": "stop", "command": "/usr/bin/true", "onFailure": "continue" } ] }
         \\    ]
         \\  }
         \\}
@@ -1280,8 +1280,8 @@ test "an old matcher fx cannot convert leaves the hook out and names it" {
         \\{
         \\  "hooks": {
         \\    "PreToolUse": [
-        \\      { "matcher": "(Edit|Write)$", "hooks": [ { "type": "command", "id": "regex", "command": "/bin/true" } ] },
-        \\      { "matcher": "shell", "hooks": [ { "type": "command", "id": "keep", "command": "/bin/true" } ] }
+        \\      { "matcher": "(Edit|Write)$", "hooks": [ { "type": "command", "id": "regex", "command": "/usr/bin/true" } ] },
+        \\      { "matcher": "shell", "hooks": [ { "type": "command", "id": "keep", "command": "/usr/bin/true" } ] }
         \\    ]
         \\  }
         \\}
@@ -1431,15 +1431,15 @@ test "L13: a correct file that fx writes reads back as the same hooks in the sam
 }
 
 const bad_hook_items = [_][]const u8{
-    "{\"tool\":\"shell\",\"command\":\"/bin/true\"}",
-    "{\"id\":\"bad-id\",\"tool\":\"shell\",\"command\":\"/bin/true\",\"foo\":true}",
+    "{\"tool\":\"shell\",\"command\":\"/usr/bin/true\"}",
+    "{\"id\":\"bad-id\",\"tool\":\"shell\",\"command\":\"/usr/bin/true\",\"foo\":true}",
     "{\"id\":\"bad-id\",\"tool\":\"shell\"}",
-    "{\"id\":\"bad id\",\"command\":\"/bin/true\"}",
-    "{\"id\":\"bad-id\",\"command\":\"/bin/true\\u0000\"}",
-    "{\"id\":\"bad-id\",\"command\":\"/bin/true\",\"timeout\":0}",
-    "{\"id\":\"bad-id\",\"command\":\"/bin/true\",\"timeout\":601}",
-    "{\"id\":\"bad-id\",\"tool\":\"shell\\u0000\",\"command\":\"/bin/true\"}",
-    "{\"id\":\"bad-id\",\"command\":\"/bin/true\",\"args\":[\"a\\u0000b\"]}",
+    "{\"id\":\"bad id\",\"command\":\"/usr/bin/true\"}",
+    "{\"id\":\"bad-id\",\"command\":\"/usr/bin/true\\u0000\"}",
+    "{\"id\":\"bad-id\",\"command\":\"/usr/bin/true\",\"timeout\":0}",
+    "{\"id\":\"bad-id\",\"command\":\"/usr/bin/true\",\"timeout\":601}",
+    "{\"id\":\"bad-id\",\"tool\":\"shell\\u0000\",\"command\":\"/usr/bin/true\"}",
+    "{\"id\":\"bad-id\",\"command\":\"/usr/bin/true\",\"args\":[\"a\\u0000b\"]}",
 };
 
 fn appendJsonString(out: *std.ArrayList(u8), arena: Allocator, text: []const u8) Allocator.Error!void {
@@ -1691,7 +1691,7 @@ test "L15: an old-format file converts to a correct file with the same event, to
         const has_removed = random.boolean();
         if (has_removed) {
             if (!first_event) try out.appendSlice(arena, ",");
-            try out.appendSlice(arena, "\"PreCompact\":[{\"matcher\":\"auto\",\"hooks\":[{\"type\":\"command\",\"command\":\"/bin/true\"}]}]");
+            try out.appendSlice(arena, "\"PreCompact\":[{\"matcher\":\"auto\",\"hooks\":[{\"type\":\"command\",\"command\":\"/usr/bin/true\"}]}]");
         }
         try out.appendSlice(arena, "}}");
 

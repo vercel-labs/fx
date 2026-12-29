@@ -2047,7 +2047,7 @@ test "the old format stops with its new text and skipped hooks" {
     const arena = arena_state.allocator();
     const script = try world.script(arena, "old.sh", try ownDir(arena, &world), "exit 0");
     try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"shell\",\"hooks\":[{{\"type\":\"command\",\"id\":\"keep\",\"command\":\"{s}\"}}]}}]," ++
-        "\"PreCompact\":[{{\"matcher\":\"auto\",\"hooks\":[{{\"type\":\"command\",\"id\":\"gone\",\"command\":\"/bin/true\"}}]}}]}}}}", .{script}));
+        "\"PreCompact\":[{{\"matcher\":\"auto\",\"hooks\":[{{\"type\":\"command\",\"id\":\"gone\",\"command\":\"/usr/bin/true\"}}]}}]}}}}", .{script}));
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     const checked = try hooks.check(arena, makeScope(&world, "old"), Cancel.none);
@@ -2068,7 +2068,7 @@ test "a damaged trust file stops while a hook file exists, and is ignored when n
     const arena = arena_state.allocator();
     const trust_file = try folder_trust.path(arena, world.home);
     try writeFile(trust_file, "{not valid json", 0o600);
-    try world.writeOwn("{\"hooks\":{\"PreToolUse\":[{\"id\":\"guard\",\"tool\":\"shell\",\"command\":\"/bin/true\"}]}}");
+    try world.writeOwn("{\"hooks\":{\"PreToolUse\":[{\"id\":\"guard\",\"tool\":\"shell\",\"command\":\"/usr/bin/true\"}]}}");
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     const checked = try hooks.check(arena, makeScope(&world, "d09"), Cancel.none);
@@ -2094,8 +2094,8 @@ test "C06 to C18 messages appear once for each session" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const script = try world.script(arena, "ok.sh", try ownDir(arena, &world), "exit 0");
-    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreModelSwitch\":[{{\"id\":\"gone\",\"command\":\"/bin/true\"}}]," ++
-        "\"PreToolUse\":[{{\"id\":\"guard\",\"tool\":\"Bash\",\"command\":\"/bin/true\"}}," ++
+    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreModelSwitch\":[{{\"id\":\"gone\",\"command\":\"/usr/bin/true\"}}]," ++
+        "\"PreToolUse\":[{{\"id\":\"guard\",\"tool\":\"Bash\",\"command\":\"/usr/bin/true\"}}," ++
         "{{\"id\":\"ok\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
     try world.writeProject(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"ok\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{script}));
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
@@ -3479,7 +3479,7 @@ test "notify returns while eight hooks hold every slot on a FIFO" {
         const script = try world.script(arena, try std.fmt.allocPrint(arena, "hold{d}.sh", .{index}), dir, body);
         try hooks_text.appendSlice(arena, try std.fmt.allocPrint(arena, "{{\"id\":\"hold{d}\",\"tool\":\"shell\",\"command\":\"{s}\"}}", .{ index, script }));
     }
-    try hooks_text.appendSlice(arena, "],\"Notification\":[{\"id\":\"ding\",\"command\":\"/bin/true\"}]}}");
+    try hooks_text.appendSlice(arena, "],\"Notification\":[{\"id\":\"ding\",\"command\":\"/usr/bin/true\"}]}}");
     try world.writeOwn(hooks_text.items);
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
@@ -3559,7 +3559,7 @@ test "finished Notification tasks are freed at the next notify" {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try world.writeOwn("{\"hooks\":{\"Notification\":[{\"id\":\"ding\",\"command\":\"/bin/true\"}]}}");
+    try world.writeOwn("{\"hooks\":{\"Notification\":[{\"id\":\"ding\",\"command\":\"/usr/bin/true\"}]}}");
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
     const scope = makeScope(&world, "f4");
@@ -3580,7 +3580,7 @@ test "out of memory in notify frees every allocation" {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try world.writeOwn("{\"hooks\":{\"Notification\":[{\"id\":\"ding\",\"command\":\"/bin/true\"}]}}");
+    try world.writeOwn("{\"hooks\":{\"Notification\":[{\"id\":\"ding\",\"command\":\"/usr/bin/true\"}]}}");
     const scope = makeScope(&world, "f5");
     var fail_index: usize = 0;
     var finished = false;
@@ -3702,7 +3702,7 @@ test "a run with a hook that never got a slot ends cancelled with act none" {
         const script = try world.script(arena, try std.fmt.allocPrint(arena, "slot{d}.sh", .{index}), dir, body);
         try hooks_text.appendSlice(arena, try std.fmt.allocPrint(arena, "{{\"id\":\"slot{d}\",\"tool\":\"hold\",\"command\":\"{s}\"}}", .{ index, script }));
     }
-    try hooks_text.appendSlice(arena, ",{\"id\":\"wait\",\"tool\":\"shell\",\"command\":\"/bin/true\"}]}}");
+    try hooks_text.appendSlice(arena, ",{\"id\":\"wait\",\"tool\":\"shell\",\"command\":\"/usr/bin/true\"}]}}");
     try world.writeOwn(hooks_text.items);
     var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
     defer hooks.deinit();
@@ -3777,9 +3777,9 @@ fn setLoaderFile(alloc: Allocator, path: []const u8, state: LoaderFileState, hoo
             error.FileNotFound => {},
             else => return err,
         },
-        .ok => try writeFile(path, try std.fmt.allocPrint(alloc, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"{s}\",\"tool\":\"shell\",\"command\":\"/bin/true\"}}]}}}}", .{hook_id}), 0o600),
+        .ok => try writeFile(path, try std.fmt.allocPrint(alloc, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"{s}\",\"tool\":\"shell\",\"command\":\"/usr/bin/true\"}}]}}}}", .{hook_id}), 0o600),
         .bad => try writeFile(path, "{not json", 0o600),
-        .old => try writeFile(path, "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"old\",\"command\":\"/bin/true\"}]}]}}", 0o600),
+        .old => try writeFile(path, "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"old\",\"command\":\"/usr/bin/true\"}]}]}}", 0o600),
     }
 }
 
@@ -3844,7 +3844,7 @@ test "failing allocator at every index over init, check, run, notify, and deinit
     const alloc = std.testing.allocator;
     var world = try TestWorld.init(alloc);
     defer world.deinit(alloc);
-    try world.writeOwn("{\"hooks\":{\"PreToolUse\":[{\"id\":\"pre\",\"tool\":\"shell\",\"command\":\"/bin/true\"}],\"Notification\":[{\"id\":\"note\",\"command\":\"/bin/true\"}]}}");
+    try world.writeOwn("{\"hooks\":{\"PreToolUse\":[{\"id\":\"pre\",\"tool\":\"shell\",\"command\":\"/usr/bin/true\"}],\"Notification\":[{\"id\":\"note\",\"command\":\"/usr/bin/true\"}]}}");
     const scope = makeScope(&world, "sweep");
 
     var own_probe = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 1_000_000 });

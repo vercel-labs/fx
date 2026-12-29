@@ -588,7 +588,7 @@ test.skipIf(!tmuxAvailable())(
 
     await session.sendText("/trust");
     await session.waitForText("Run /trust yes to trust this folder.", TIMEOUT);
-    writeProjectHooks(fixture, { hooks: { Stop: [{ id: "other", command: "/bin/true" }] } });
+    writeProjectHooks(fixture, { hooks: { Stop: [{ id: "other", command: "/usr/bin/true" }] } });
     await session.sendText("/trust yes");
     await session.waitForText("The hooks changed since /trust listed them. Run /trust to review them again.", TIMEOUT);
     await session.waitForComposer(TIMEOUT);

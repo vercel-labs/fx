@@ -365,7 +365,7 @@ test "Esc does not cancel a /hook test that already finished, so its result keep
     defer tmp.cleanup();
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
-    try writeProfileHook(alloc, tmp.dir, home, "{\"hooks\":{\"PreToolUse\":[{\"id\":\"quick-hook\",\"tool\":\"shell\",\"command\":\"/bin/true\"}]}}");
+    try writeProfileHook(alloc, tmp.dir, home, "{\"hooks\":{\"PreToolUse\":[{\"id\":\"quick-hook\",\"tool\":\"shell\",\"command\":\"/usr/bin/true\"}]}}");
 
     var state: State = .{};
     defer state.deinit();

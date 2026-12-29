@@ -818,7 +818,7 @@ test "fx's own agent is refused changing verbs before the home or any file is re
         .agent_is_fx = true,
     };
     const test_words = [_][]const [:0]const u8{
-        &.{ "add", "added", "PreToolUse", "--tool", "shell", "--", "/bin/true" },
+        &.{ "add", "added", "PreToolUse", "--tool", "shell", "--", "/usr/bin/true" },
         &.{ "remove", "guard" },
         &.{ "trust", "--json" },
         &.{ "untrust", "--json" },

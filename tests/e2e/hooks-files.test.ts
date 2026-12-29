@@ -422,9 +422,9 @@ describe("[dev-experiment:hooks] the hook file", () => {
       hooks: {
         PreToolUse: [
           { matcher: "shell", hooks: [{ type: "command", id: "keep", command: script }] },
-          { matcher: "Bash", hooks: [{ type: "command", id: "bash-old", command: "/bin/true" }] },
+          { matcher: "Bash", hooks: [{ type: "command", id: "bash-old", command: "/usr/bin/true" }] },
         ],
-        PreCompact: [{ matcher: "manual", hooks: [{ type: "command", id: "gone", command: "/bin/true" }] }],
+        PreCompact: [{ matcher: "manual", hooks: [{ type: "command", id: "gone", command: "/usr/bin/true" }] }],
       },
     }, null, 2);
     world.writeOwn(oldText);
@@ -466,7 +466,7 @@ describe("[dev-experiment:hooks] the hook file", () => {
       expect(converted.matcher, "C09: the printed new file is not the old matcher form").toBeUndefined();
     }
     const convertedKeep = printedHooks.PreToolUse.find((hook) => hook.command === script);
-    const convertedBash = printedHooks.PreToolUse.find((hook) => hook.command === "/bin/true");
+    const convertedBash = printedHooks.PreToolUse.find((hook) => hook.command === "/usr/bin/true");
     expect(convertedKeep, "C09: the printed new file has the shell-matcher hook").toBeDefined();
     expect(convertedBash, "C09: the printed new file has the Bash-matcher hook").toBeDefined();
     expect(convertedBash?.tool, "C09: the old Bash matcher is printed with the tool shell").toBe("shell");
@@ -561,7 +561,7 @@ describe("[dev-experiment:hooks] the hook file", () => {
     const hooks257 = Array.from({ length: 257 }, (_, index) => ({
       id: `h${index + 1}`,
       tool: "shell",
-      command: "/bin/true",
+      command: "/usr/bin/true",
     }));
     tooMany.writeOwn({ hooks: { PreToolUse: hooks257 } });
     const stopped = await tooMany.ask("Make the file.", toolTurn(tooMany.toolRan));
@@ -727,7 +727,7 @@ function extractNewFormatHooks(text: string): { text: string; parsed: { hooks: R
 
 test("[C19] a home reached through a symlink loads the own hook file once", async () => {
   const world = makeWorld();
-  world.writeOwn({ hooks: { Stop: [{ id: "home-stop", command: "/bin/true" }] } });
+  world.writeOwn({ hooks: { Stop: [{ id: "home-stop", command: "/usr/bin/true" }] } });
   const link = join(world.top, "home-link");
   symlinkSync(world.home, link);
   const result = await runFx(["hook", "list", "--json"], {
@@ -744,7 +744,7 @@ test("[C19] a home reached through a symlink loads the own hook file once", asyn
 
 test("[C19] a project hook file that links to the own file loads once and reloads when the link is replaced", async () => {
   const world = makeWorld();
-  world.writeOwn({ hooks: { Stop: [{ id: "home-stop", command: "/bin/true" }] } });
+  world.writeOwn({ hooks: { Stop: [{ id: "home-stop", command: "/usr/bin/true" }] } });
   symlinkSync(world.ownFile, world.projectFile);
   const first = await fxIn(world, world.workspace, ["hook", "list", "--json"]);
   expect(first.code, first.stderr).toBe(0);
@@ -752,7 +752,7 @@ test("[C19] a project hook file that links to the own file loads once and reload
   expect(before.problems, "a link to the own file loads once, not as a duplicate").toEqual([]);
   expect(before.hooks.map((hook) => hook.id)).toEqual(["home-stop"]);
   unlinkSync(world.projectFile);
-  world.writeProject({ hooks: { Stop: [{ id: "project-stop", command: "/bin/true" }] } });
+  world.writeProject({ hooks: { Stop: [{ id: "project-stop", command: "/usr/bin/true" }] } });
   const second = await fxIn(world, world.workspace, ["hook", "list", "--json"]);
   expect(second.code, second.stderr).toBe(0);
   const after = JSON.parse(second.stdout) as { hooks: Array<{ id: string }>; problems: unknown[] };
@@ -762,7 +762,7 @@ test("[C19] a project hook file that links to the own file loads once and reload
 
 test("[C19] fx in the home folder loads its hook file once as the own file", async () => {
   const world = makeWorld();
-  world.writeOwn({ hooks: { Stop: [{ id: "home-stop", command: "/bin/true" }] } });
+  world.writeOwn({ hooks: { Stop: [{ id: "home-stop", command: "/usr/bin/true" }] } });
   const listed = await fxIn(world, world.home, ["hook", "list", "--json"]);
   expect(listed.code, listed.stderr).toBe(0);
   const doc = JSON.parse(listed.stdout) as { hooks: Array<{ id: string; file: string }>; problems: unknown[] };
@@ -799,7 +799,7 @@ test("[C12] a candidate parent that is a regular file is a problem in words", as
 test("[C08] an old-format file with on_failure and onFailure that disagree skips the hook", async () => {
   const world = makeWorld();
   world.writeOwn(JSON.stringify({
-    hooks: { PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id: "bad", command: "/bin/true", on_failure: "block", onFailure: "continue" }] }] },
+    hooks: { PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id: "bad", command: "/usr/bin/true", on_failure: "block", onFailure: "continue" }] }] },
   }));
   const turn = await askIn(world, world.workspace, [fakeGatewayFinalText("never")]);
   expect(turn.code, "conflicting old-format failure keys stop the turn").toBe(1);
@@ -810,7 +810,7 @@ test("[C08] an old-format file with on_failure and onFailure that disagree skips
 test("[C08] an old-format hook with an unknown type is skipped and named", async () => {
   const world = makeWorld();
   world.writeOwn(JSON.stringify({
-    hooks: { PreToolUse: [{ matcher: "shell", hooks: [{ type: "http", id: "bad", command: "/bin/true" }] }] },
+    hooks: { PreToolUse: [{ matcher: "shell", hooks: [{ type: "http", id: "bad", command: "/usr/bin/true" }] }] },
   }));
   const turn = await askIn(world, world.workspace, [fakeGatewayFinalText("never")]);
   expect(turn.code, "an old-format unknown type stops the turn").toBe(1);

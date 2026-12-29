@@ -3240,7 +3240,7 @@ test "a /hook test whose cancel flag lands after its last check shows the cancel
     try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
     const hooks_path = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "hooks.json" });
     defer alloc.free(hooks_path);
-    try io_mod.writeFileAtomic(alloc, hooks_path, "{\"hooks\":{\"PreToolUse\":[{\"id\":\"empty\",\"tool\":\"shell\",\"command\":\"/bin/true\"}]}}");
+    try io_mod.writeFileAtomic(alloc, hooks_path, "{\"hooks\":{\"PreToolUse\":[{\"id\":\"empty\",\"tool\":\"shell\",\"command\":\"/usr/bin/true\"}]}}");
     try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), hooks_path, std.Io.File.Permissions.fromMode(0o600), .{});
 
     var app = HookJobFakeApp{ .alloc = alloc };
