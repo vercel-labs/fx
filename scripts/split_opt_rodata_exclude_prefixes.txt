@@ -88,3 +88,11 @@ core.session.session_authority.loadAuthorityMarkerOptional
 dynamic_library.DlDynLib.open
 core.shared.process_group.spawnListed
 core.output.output_contracts.StatusSnapshot.renderText
+
+# Eighth-wave startup functions (from p5 verify lldb ensure_cold_rodata trace after Tier-C cooling)
+core.session.session_catalog_cache.listActionableCatalog
+core.session.session_catalog_cache.saveRows
+core.session.session_authority.requireAuthorityFenceAbsent
+core.session.session_discovery.classifySchemaV3Candidate
+core.session.session_display_metadata.readSidecarOrFallback
+core.session.session_log.openManagedFile

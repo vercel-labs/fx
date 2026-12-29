@@ -51,15 +51,34 @@ core.config.
 !core.config.config_runtime.loadMergedSettingsDetailedFor
 !core.config.config_runtime.parseProfileOnlyFields
 !core.config.config_runtime.parsePermissionConfig
+# Tier C (Phase 5): cold config merge, providers, placement, preferences, context limits, and teardown
+!core.config.config_runtime.merge
+!core.config.model_provider.
+!core.config.tool_placement.
+!core.config.model_preferences.
+!core.config.context_limits.
+!core.config.config_runtime.ProviderModelSources.
+!core.config.config_runtime.loadMergedSettingsFromPathsFor
+!core.config.config_runtime.writeDiagnosticLine
+!core.config.config_runtime.Settings.deinit
 # Tier A: only runBeforeInteractive stays hot under app_entry_runtime
 !core.app.app_entry_runtime.
 exact:core.app.app_entry_runtime.runBeforeInteractive
 core.session.session_catalog_cache.
+# Tier C (Phase 5): cold session catalog cache listing/worker/save
+!core.session.session_catalog_cache.listActionableCatalog
+!core.session.session_catalog_cache.CatalogWorker.
+!core.session.session_catalog_cache.saveRows
 core.session.session_catalog
 
 # Session storage, replay, and resume hot paths
 catalog.
 !catalog.encodeRecord
+# Tier C (Phase 5): cold catalog write/refresh/prune/lock
+!catalog.Catalog.writeFresh
+!catalog.Catalog.refreshStale
+!catalog.Catalog.keepRecent
+!catalog.Catalog.acquireIndexLock
 recent.
 !recent.write
 api.
@@ -70,6 +89,10 @@ api.
 !api.Session.
 log.
 schema.
+# Tier C (Phase 5): cold schema JSON string/hash/f128-free parse helpers
+!schema.appendJsonString
+!schema.blobHash
+!schema.parseNoF128
 # Tier A: only read/fold/lock hot helpers stay hot under session
 !session.
 exact:session.loadFolded
@@ -80,15 +103,21 @@ exact:session.lockStatus
 storage.
 fold.
 !fold.encodeState
+# Tier C (Phase 5): cold fold.State methods
+!fold.State.
 
 # Indexing & workspace search hot loops
 core.indexer.
 !core.indexer.git_config.
 # Tier B: cold repository rule scan
 !core.indexer.scan.repositoryRulesWithLimit
+# Tier C (Phase 5): cold repo filter builder
+!core.indexer.indexer.repoFilters
 core.workspace.grep_search.
 core.workspace.file_index.
 core.workspace.glob_pattern.
+# Tier C (Phase 5): cold anchored glob compiler
+!core.workspace.glob_pattern.Pattern.compileWithAnchor
 core.workspace.tool_files.
 
 # UI rendering, terminal, approval, and diff hot loops
@@ -106,6 +135,9 @@ ui.render_engine.
 !ui.render_engine.transcript_blocks.wrapTableCell
 !ui.render_engine.transcript_blocks.appendTable
 !ui.render_engine.table_layout.
+# Tier C (Phase 5): cold paint plan validation and shadow clone
+!ui.render_engine.paint_plan.PaintPlan.validate
+!ui.render_engine.terminal_diff.cloneAuthoritativeShadow
 ui.render.
 ui.render_request.
 ui.event_loop.
@@ -135,6 +167,13 @@ exact:ui.transcript.tool_group_projection.buildProjection
 !ui.transcript.store.cloneToolDetailForSnapshot
 !ui.transcript.store.rebaseTranscriptRewriteFor
 !ui.transcript.runtime.TranscriptRuntime.applyTerminalLifecycle
+# Tier C (Phase 5): cold transcript shimmer, io, store mutation commit/compact, and tail freeze/drop
+!ui.transcript.shimmer_runtime.
+!ui.transcript.io.
+!ui.transcript.store.commitAuthoritativeRecordedMutationStateKeepingSource
+!ui.transcript.store.cloneMutationStateCompacting
+!ui.transcript.runtime.TranscriptRuntime.freezeAssistantTail
+!ui.transcript.runtime.TranscriptRuntime.dropPendingEntries
 ui.terminal.
 !ui.terminal.theme_monitor.
 !ui.terminal.clipboard_protocol.
@@ -152,7 +191,13 @@ core.terminal.engine.
 !core.terminal.engine.Grid.restoreCheckpoint
 !core.terminal.engine.Grid.validateCheckpointState
 !core.terminal.engine.Grid.renderSnapshot
+# Tier C (Phase 5): cold grid resize
+!core.terminal.engine.Grid.resize
 core.output.diff.
+# Tier C (Phase 5): cold diff projection/validation/full-diff formatting
+!core.output.diff.materializeProjection
+!core.output.diff.FileChangePreview.validate
+!core.output.diff.formatFileChangeFullDiff
 core.permissions.approval_prompt.
 core.shared.link_rows.
 core.shared.theme.
@@ -177,6 +222,11 @@ core.shared.text_utils.
 !core.shared.text_utils.writeTailMask
 !core.shared.text_utils.sanitize
 !core.shared.text_utils.credentialUrlScheme
+# Tier C (Phase 5): cold shell-word/segment-reader helpers (kept hasSecretTokenCutShort callees hot for approval_review)
+!core.shared.text_utils.valueSpan
+!core.shared.text_utils.openQuoteAt
+!core.shared.text_utils.readShellWord
+!core.shared.text_utils.SegmentReader.
 core.shared.fuzzy_match.
 # Tier B: cold zstd decompression
 !core.shared.zstd_decompress.
