@@ -67,7 +67,6 @@ const Summary = struct {
     origin_workspace_root: ?[]const u8,
     title: ?[]const u8,
     preview: ?[]const u8,
-    display_metadata_present: bool,
     created_at_ms: i64,
     updated_at_ms: i64,
     history_len: u64,
@@ -103,7 +102,6 @@ const Summary = struct {
             .origin_workspace_root = source.origin_workspace_root,
             .title = source.title,
             .preview = source.preview,
-            .display_metadata_present = source.display_metadata_present,
             .created_at_ms = source.created_at_ms,
             .updated_at_ms = source.updated_at_ms,
             .history_len = @intCast(source.history_len),
@@ -120,7 +118,6 @@ const Summary = struct {
             .origin_workspace_root = if (self.origin_workspace_root) |value| @constCast(value) else null,
             .title = if (self.title) |value| @constCast(value) else null,
             .preview = if (self.preview) |value| @constCast(value) else null,
-            .display_metadata_present = self.display_metadata_present,
             .created_at_ms = self.created_at_ms,
             .updated_at_ms = self.updated_at_ms,
             .history_len = std.math.cast(usize, self.history_len) orelse return error.InvalidCatalogCache,
@@ -221,16 +218,6 @@ const Loaded = struct {
     }
 };
 
-/// Encodes what this pass verified, as the file `decodeRows` reads: every row
-/// carries the fingerprint its facts were read at, so the next listing reuses
-/// it only while the folder still matches. Rows in id order, so an unchanged
-/// catalog encodes to the same bytes and is not written again.
-fn encode(alloc: Allocator, entries: []const Entry) ![]u8 {
-    var rows = rowsOf(alloc, entries) orelse return error.OutOfMemory;
-    defer rows.deinit(alloc);
-    return encodeRows(alloc, rows.items);
-}
-
 /// The row an entry carries, or null when its facts were not stamped or the
 /// reader would refuse them.
 fn entryRow(entry: *const Entry) ?Row {
@@ -268,8 +255,8 @@ fn encodeRows(alloc: Allocator, rows_in: []const Row) ![]u8 {
             .excluded => try payload.append(alloc, 0),
             .visible => |summary| {
                 try payload.append(alloc, 1);
-                const flags: u8 = (if (summary.display_metadata_present) @as(u8, 1 << 0) else 0) |
-                    (if (summary.has_checkpoint) @as(u8, 1 << 1) else 0) |
+                // Bit 0 is reserved (unused) in v6 (RULES H2).
+                const flags: u8 = (if (summary.has_checkpoint) @as(u8, 1 << 1) else 0) |
                     (if (summary.has_managed_children) @as(u8, 1 << 2) else 0);
                 try payload.append(alloc, flags);
                 try putInt(alloc, &payload, i64, summary.created_at_ms);
@@ -427,9 +414,9 @@ fn decodeRows(alloc: Allocator, payload: []const u8) ![]Row {
             0 => .excluded,
             1 => visible: {
                 const flags = try cursor.readByte();
+                // Bit 0 is reserved (unused) in v6 so existing cache files stay readable (RULES H2).
                 if (flags & ~@as(u8, 0b111) != 0) return error.InvalidCatalogCache;
                 const summary = Summary{
-                    .display_metadata_present = flags & (1 << 0) != 0,
                     .has_checkpoint = flags & (1 << 1) != 0,
                     .has_managed_children = flags & (1 << 2) != 0,
                     .created_at_ms = try cursor.readInt(i64),
@@ -1247,7 +1234,6 @@ test "catalog rows encode exactly what the reader decodes, and bind their finger
             .origin_workspace_root = null,
             .title = try alloc.dupe(u8, "\"a title\""),
             .preview = try alloc.dupe(u8, "a preview"),
-            .display_metadata_present = true,
             .created_at_ms = 1000,
             .updated_at_ms = 3000,
             .conversation_language = session.ConversationLanguage.literal("en"),
@@ -1264,7 +1250,11 @@ test "catalog rows encode exactly what the reader decodes, and bind their finger
     };
     defer entries[1].deinit(alloc);
 
-    const bytes = try encode(alloc, &entries);
+    const bytes = blk: {
+        var encoded_rows = rowsOf(alloc, &entries) orelse return error.OutOfMemory;
+        defer encoded_rows.deinit(alloc);
+        break :blk try encodeRows(alloc, encoded_rows.items);
+    };
     defer alloc.free(bytes);
     try io_mod.durableReplaceVerified(alloc, &dir, file_name, bytes);
 
@@ -1281,7 +1271,6 @@ test "catalog rows encode exactly what the reader decodes, and bind their finger
     try std.testing.expectEqual(@as(i64, 3000), summary.updated_at_ms);
     try std.testing.expectEqual(@as(u64, 7), summary.history_len);
     try std.testing.expectEqualStrings("en", summary.language);
-    try std.testing.expect(summary.display_metadata_present);
     try std.testing.expect(summary.has_checkpoint);
 
     // A row answers only for the folder state it was read at.
@@ -1302,7 +1291,11 @@ test "catalog save leaves a file that already says the same thing alone" {
         .fingerprint = @as(Fingerprint, @splat(3)),
     };
     defer entry.deinit(alloc);
-    const previous = try encode(alloc, &.{entry});
+    const previous = blk: {
+        var encoded_rows = rowsOf(alloc, &.{entry}) orelse return error.OutOfMemory;
+        defer encoded_rows.deinit(alloc);
+        break :blk try encodeRows(alloc, encoded_rows.items);
+    };
     defer alloc.free(previous);
 
     save(alloc, dir, &.{entry}, previous);
@@ -1376,7 +1369,11 @@ test "a cancelled pass drops the row of a session it visited but could not verif
     defer kept_entries[0].deinit(alloc);
     kept_entries[1] = .{ .value = .{ .excluded = try alloc.dupe(u8, "benchmark-unvisited") }, .fingerprint = @as(Fingerprint, @splat(6)) };
     defer kept_entries[1].deinit(alloc);
-    const bytes = try encode(alloc, &kept_entries);
+    const bytes = blk: {
+        var encoded_rows = rowsOf(alloc, &kept_entries) orelse return error.OutOfMemory;
+        defer encoded_rows.deinit(alloc);
+        break :blk try encodeRows(alloc, encoded_rows.items);
+    };
     defer alloc.free(bytes);
     try io_mod.durableReplaceVerified(alloc, &dir, file_name, bytes);
     var cached = try Loaded.load(alloc, dir);
@@ -1429,7 +1426,11 @@ test "a cancelled pass drops the only row it could not verify" {
 
     var kept: Entry = .{ .value = .{ .excluded = try alloc.dupe(u8, "benchmark-only") }, .fingerprint = @as(Fingerprint, @splat(2)) };
     defer kept.deinit(alloc);
-    const bytes = try encode(alloc, &.{kept});
+    const bytes = blk: {
+        var encoded_rows = rowsOf(alloc, &.{kept}) orelse return error.OutOfMemory;
+        defer encoded_rows.deinit(alloc);
+        break :blk try encodeRows(alloc, encoded_rows.items);
+    };
     defer alloc.free(bytes);
     try io_mod.durableReplaceVerified(alloc, &dir, file_name, bytes);
     var cached = try Loaded.load(alloc, dir);

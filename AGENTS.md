@@ -25,4 +25,5 @@ Use this checkout's `./zig-out/bin/fx`, never an installed fx. Use the Zig versi
 ## Before you finish
 
 - Run the checks that the rules you touched name, and report what ran, what it covers, and what it does not (RULES V8).
+- For user-facing changes (behavior, commands, flags, settings, env vars, or libfx), link `vercel-labs/fx#<N>` in a companion docs PR for fx.sh/docs and mark unreleased items inline with `<DevBadge since="<next>" />` (or `<DevBadge since="dev" />` for gated experiments). If you lack access to the docs repo, add a short `## Docs` section to the PR description so a maintainer can update it (see `docs/reference.md`).
 - Commit, push, or open a PR only when asked.

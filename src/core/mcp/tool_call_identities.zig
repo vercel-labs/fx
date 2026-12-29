@@ -13,14 +13,11 @@ const text_utils = @import("../shared/text_utils.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const catalog_state = @import("catalog_state.zig");
-const session_child_store = @import("../session/session_child_store.zig");
 const session_adapter = @import("../session/session_adapter.zig");
 
 const Allocator = std.mem.Allocator;
 const Identity = catalog_state.ToolIdentity;
 
-/// The side file a v1 session keeps its record in.
-pub const file_name = "mcp-tool-identities.json";
 const max_bytes: usize = 256 * 1024;
 /// Names past this bound replay without MCP identity.
 const max_entries: usize = 1024;
@@ -29,7 +26,6 @@ const max_entries: usize = 1024;
 /// session's `tool_identities` setting (D46).
 pub const Target = union(enum) {
     none,
-    capability: *session_child_store.SessionChildCapability,
     v2: *session_adapter.Session,
 };
 
@@ -74,10 +70,6 @@ pub const Record = struct {
         if (bytes.len > max_bytes) return error.ToolIdentityRecordFull;
         switch (target) {
             .none => {},
-            .capability => |capability| {
-                var entry = try capability.atomicReplace(alloc, .client_context, file_name, bytes);
-                entry.deinit(alloc);
-            },
             .v2 => |session| try session.setToolIdentities(bytes),
         }
         // Memory follows the stored copy, so a failed write changes neither.
@@ -128,20 +120,6 @@ pub const Record = struct {
         }, .{}, w) catch return error.OutOfMemory;
     }
 };
-
-/// Loads the session's record; a session without one gets an empty record.
-pub fn load(alloc: Allocator, capability: *session_child_store.SessionChildCapability) !Record {
-    var file = capability.openFileReadOnly(alloc, .client_context, file_name) catch |err| switch (err) {
-        error.FileNotFound => return .{},
-        else => return err,
-    };
-    defer file.deinit();
-    // The reader rejects a file that reaches its limit, so allow one byte
-    // more to accept a record of exactly `max_bytes`.
-    const bytes = try file.readToEnd(alloc, max_bytes + 1);
-    defer alloc.free(bytes);
-    return parse(alloc, bytes);
-}
 
 /// The record a v2 session keeps in its `tool_identities` setting (D46). A
 /// record that cannot be read is reported in the trace and replaced by an
@@ -265,7 +243,7 @@ test "a session record names the calls of the session fx has open, after a resum
 
 /// A record from its stored JSON; `load` reads a v1 side file through it, and
 /// a v2 session hands it its setting.
-pub fn parse(alloc: Allocator, bytes: []const u8) !Record {
+fn parse(alloc: Allocator, bytes: []const u8) !Record {
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidToolIdentityRecord;

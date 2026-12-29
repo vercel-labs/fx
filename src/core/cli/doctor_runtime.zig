@@ -22,6 +22,7 @@ const settings_messages = @import("settings_messages.zig");
 const host = @import("../hosts/host.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const mcp_health = @import("../mcp/health.zig");
+const permissions = @import("../permissions/permissions.zig");
 const session_adapter = @import("../session/session_adapter.zig");
 const types = @import("../shared/types.zig");
 const control_names = @import("../tooling/control_names.zig");
@@ -636,11 +637,11 @@ fn appendResolvedStartupCheck(
     const checks = checks_or_null orelse return;
 
     const detail = if (snapshot.agent_step_limit == 0)
-        try fmt_rt.allocPrint(alloc, "fx starts with model {s}, permission mode {s}, and no step limit", .{ snapshot.model, permissionModeLabel(snapshot.permission_mode) })
+        try fmt_rt.allocPrint(alloc, "fx starts with model {s}, permission mode {s}, and no step limit", .{ snapshot.model, permissions.permissionModeDisplayLabel(snapshot.permission_mode) })
     else
         try fmt_rt.allocPrint(alloc, "fx starts with model {s}, permission mode {s}, and a limit of {d} step{s}", .{
             snapshot.model,
-            permissionModeLabel(snapshot.permission_mode),
+            permissions.permissionModeDisplayLabel(snapshot.permission_mode),
             snapshot.agent_step_limit,
             if (snapshot.agent_step_limit == 1) "" else "s",
         });
@@ -1279,14 +1280,7 @@ fn formatConfigPresence(alloc: Allocator, user_exists: bool, repo_exists: bool) 
 }
 
 fn fileExists(path: []const u8) !bool {
-    if (comptime @import("builtin").target.os.tag != .windows) {
-        return accessPath(path);
-    }
-    std.Io.Dir.accessAbsolute(io_mod.getIo(), path, .{}) catch |err| switch (err) {
-        error.FileNotFound => return false,
-        else => return err,
-    };
-    return true;
+    return accessPath(path);
 }
 
 fn hasGitMetadata(alloc: Allocator, workspace_root: []const u8) !bool {
@@ -1300,17 +1294,7 @@ fn hasGitMetadata(alloc: Allocator, workspace_root: []const u8) !bool {
 }
 
 fn pathExists(path: []const u8) bool {
-    if (comptime @import("builtin").target.os.tag != .windows) {
-        return accessPath(path) catch false;
-    }
-
-    if (std.Io.Dir.path.isAbsolute(path)) {
-        std.Io.Dir.accessAbsolute(io_mod.getIo(), path, .{}) catch return false;
-        return true;
-    }
-
-    std.Io.Dir.cwd().access(io_mod.getIo(), path, .{}) catch return false;
-    return true;
+    return accessPath(path) catch false;
 }
 
 fn accessPath(path: []const u8) !bool {
@@ -1322,14 +1306,6 @@ fn accessPath(path: []const u8) !bool {
         .NOENT, .NOTDIR => false,
         .ACCES => false,
         else => |err| std.posix.unexpectedErrno(err),
-    };
-}
-
-fn permissionModeLabel(mode: types.PermissionMode) []const u8 {
-    return switch (mode) {
-        .ask => "ask",
-        .auto => "auto",
-        .yolo => "full access",
     };
 }
 

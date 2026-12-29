@@ -696,7 +696,6 @@ fn writeProvenanceJson(
             try writer.writeAll("}");
         },
         .block_separator,
-        .boundary_blank,
         .capped_continuation,
         .unattributed,
         .empty_transcript,

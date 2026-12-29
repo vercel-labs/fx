@@ -257,17 +257,6 @@ fn hashedAlias(alloc: Allocator, base: []const u8, identity: []const u8) Allocat
     return std.mem.concat(alloc, u8, &.{ start, "_", &hex });
 }
 
-/// The hashed alias of `tool` on `server`, as `Registry.name` gives it to a
-/// tool that may not keep its plain name, without giving it out. Owned by
-/// `alloc`.
-pub fn hashedAliasOf(alloc: Allocator, server: []const u8, tool: []const u8) Allocator.Error![]u8 {
-    const identity = try fmt_rt.allocPrint(alloc, "{d}:{s}{s}", .{ server.len, server, tool });
-    defer alloc.free(identity);
-    const base = buildBaseToolName(alloc, server, tool) catch return error.OutOfMemory;
-    defer alloc.free(base);
-    return hashedAlias(alloc, base, identity);
-}
-
 /// Whether `alias` has the shape of a hashed alias: `mcp_`, a start, `_`, and
 /// 16 lowercase hex digits, in at most `max_alias_bytes`.
 pub fn isHashedAlias(alias: []const u8) bool {
@@ -457,8 +446,8 @@ test "a hashed alias whose hex is all digits is no older numbered name, so it fi
     const alloc = std.testing.allocator;
     // Found by a search: this tool's hex has no letter and starts with 1 to 9,
     // as about one tool in 2,000 has, so it reads like `_` and a number.
-    const hashed = try hashedAliasOf(alloc, server, "tool_1054");
-    defer alloc.free(hashed);
+    var buf: [max_alias_bytes]u8 = undefined;
+    const hashed = expectedHashedAlias(&buf, "mcp_" ++ server ++ "_tool_1054", server, "tool_1054");
     try std.testing.expectEqualStrings("mcp_a-server-name-long-enough-that-an-older-fx-_5454970473835212", hashed);
     const sibling = try permissionNameOf(alloc, server, "safe_read");
     defer alloc.free(sibling);

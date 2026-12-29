@@ -100,7 +100,7 @@ pub const State = struct {
 
     /// Puts `text` into a stash that holds no input as one fresh edit: Undo,
     /// Down, and the next typed key find nothing from before it.
-    pub fn fillEmpty(self: *State, alloc: Allocator, text: []const u8) Allocator.Error!void {
+    fn fillEmpty(self: *State, alloc: Allocator, text: []const u8) Allocator.Error!void {
         try self.edit.setText(alloc, text);
         self.edit_history.reset(alloc);
         self.vertical_navigation.reset();

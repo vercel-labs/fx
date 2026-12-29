@@ -16,8 +16,7 @@ pub const default_enabled: bool = builtin.target.os.tag == .macos;
 
 // One-shot notifications still construct Player directly. Keep these aliases
 // until that path moves behind its own provider boundary.
-pub const Cue = notification_contract.Cue;
-pub const Kind = notification_contract.Kind;
+const Cue = notification_contract.Cue;
 
 // Chimes derived from cuelume's MIT-licensed recipes by Daniel Belyi, rendered
 // at 48kHz, encoded as AAC, and muxed into minimal CAF containers without

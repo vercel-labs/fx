@@ -15,7 +15,7 @@ const host = @import("../hosts/host.zig");
 const trace_report = @import("trace_report.zig");
 
 /// The footer's working line while a job runs.
-const status_text = "Preparing trace…";
+pub const status_text = "Preparing trace…";
 
 /// How often the exit's wait for a cancelled job looks again.
 const exit_poll_ms: u64 = 5;

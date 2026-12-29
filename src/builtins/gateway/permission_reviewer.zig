@@ -315,7 +315,6 @@ const FakeOutcome = enum {
     malformed,
     transient_error,
     permanent_error,
-    ambiguous_error,
     timeout,
     cancelled,
     /// A cancel that the proxy tunnel hands on, spelled `Canceled`.
@@ -376,10 +375,6 @@ const FakeStream = struct {
             .malformed => malformedStream(alloc),
             .transient_error => error.ConnectionResetByPeer,
             .permanent_error => error.AccessDenied,
-            .ambiguous_error => {
-                delivery.markPossiblySent();
-                return error.ConnectionResetByPeer;
-            },
             .timeout => error.Timeout,
             .cancelled => error.Cancelled,
             .proxy_canceled => error.Canceled,

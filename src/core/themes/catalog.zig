@@ -274,7 +274,7 @@ pub const Live = struct {
     }
 
     /// Starts a scan of the profile's folders, or one after the scan that runs.
-    pub fn requestScan(self: *Live, gpa: Allocator) void {
+    fn requestScan(self: *Live, gpa: Allocator) void {
         if (self.task != null) {
             self.rescan = true;
             return;

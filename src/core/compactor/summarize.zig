@@ -791,7 +791,6 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
     // entries follow it.
     const shown = try lists.alloc(checkpoint.Turn, earlier.turns.len + complete_end);
     @memcpy(shown[0..earlier.turns.len], earlier.turns);
-    // check_alloc_literals: `kept` is the compaction's kept arena, `kept_state.allocator()` in every caller.
     for (shown[earlier.turns.len..], turns[0..complete_end]) |*slot, turn| slot.* = .{
         .number = turn.number,
         .users = try shownUsers(kept, turn, plan.saved),
@@ -1056,7 +1055,6 @@ const Prepared = struct {
     users: []const []const u8,
     /// The exact final reply, or empty.
     final: []const u8,
-    final_index: ?usize,
     /// There is something to summarize besides the exact messages and reply.
     has_work: bool,
     /// The turn's first message is another agent's (`fromAgent`): not the
@@ -1149,7 +1147,6 @@ fn prepare(arena: Allocator, turn: Turn, continued: ?checkpoint.OpenTurn, is_ope
         .last_tool = if (last_own > 0) last_own else if (continued) |earlier| earlier.last_tool else 0,
         .users = users.items,
         .final = if (final_index) |index| turn.items[index].assistant else "",
-        .final_index = final_index,
         .has_work = has_work,
         .from_agent = from_agent,
         .continued = continued,
@@ -1431,7 +1428,7 @@ fn toolFile(alloc: Allocator, tool: PendingTool) Allocator.Error![]u8 {
 
 /// A tool call as its saved record holds it. Both slices point into the
 /// record's text.
-pub const RecordedToolCall = struct {
+const RecordedToolCall = struct {
     tool: []const u8,
     /// The arguments as the call sent them.
     arguments: []const u8,
@@ -3343,7 +3340,7 @@ test "the request overhead estimate covers the longest request" {
         .{ .id = "S99999", .text = "" }, .{ .id = "O99999", .text = "" },
     } };
     const tools = [_]PendingTool{ .{ .number = 99990, .name = "shell" }, .{ .number = 99999, .name = "shell" } };
-    const turn: Prepared = .{ .source = .{ .user = "" }, .tool_numbers = &.{}, .tools = &tools, .first_tool = 0, .last_tool = 0, .users = &.{}, .final = "", .final_index = null, .has_work = true, .continued = null, .text = "" };
+    const turn: Prepared = .{ .source = .{ .user = "" }, .tool_numbers = &.{}, .tools = &tools, .first_tool = 0, .last_tool = 0, .users = &.{}, .final = "", .has_work = true, .continued = null, .text = "" };
     var first = turn;
     first.number = 99998;
     var last = turn;

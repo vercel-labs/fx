@@ -112,7 +112,7 @@ pub const RpcError = struct {
 
 /// What parseFrame makes of one line: a message to dispatch, or a frame that the
 /// nesting limit refused, with what its answer needs.
-pub const Frame = union(enum) {
+const Frame = union(enum) {
     message: Message,
     too_deep: TooDeep,
 };

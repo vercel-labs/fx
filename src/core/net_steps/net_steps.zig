@@ -11,7 +11,7 @@
 //! `wrap` times every DNS lookup std runs through the process `std.Io`;
 //! `net_connect.zig` times fx's TCP connect, and the gateway client's open
 //! job times each open. The newest `capacity` steps are kept, process-wide
-//! and lock-protected. `diagnostics.resetSession` clears them. Host targets
+//! and lock-protected. `diagnostics.resetForTest` clears them. Host targets
 //! that hold a recognizable API key are replaced with `[redacted]` before
 //! storage (`text_utils.hostHoldsKey`, RULES S3). Imports only `std`, `builtin`,
 //! and `core/shared/text_utils.zig`.
@@ -130,14 +130,6 @@ const Ring = struct {
         }
         return n;
     }
-
-    /// Keeps `next_id`, so a step begun before the reset finds no slot.
-    fn reset(self: *Ring) void {
-        self.head = 0;
-        self.stored = 0;
-        self.total = 0;
-        for (&self.slots) |*slot| slot.* = .{};
-    }
 };
 
 fn elapsedMs(from_ms: i64, to_ms: i64) u64 {
@@ -200,11 +192,16 @@ pub fn count(io: std.Io) u64 {
     return ring.total;
 }
 
-pub fn reset(io: std.Io) void {
+pub fn resetForTest(io: std.Io) void {
+    if (comptime !builtin.is_test) @compileError("resetForTest is test-only");
     if (comptime !supported) return;
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
-    ring.reset();
+    // Keeps `next_id`, so a step begun before the reset finds no slot.
+    ring.head = 0;
+    ring.stored = 0;
+    ring.total = 0;
+    for (&ring.slots) |*slot| slot.* = .{};
 }
 
 /// Whether looking up `name` asks DNS. An IP address, such as a proxy's or
@@ -286,17 +283,20 @@ test "net steps show a running step with its time so far until it finishes" {
 }
 
 test "net steps reset clears the steps and a step begun before it finds no slot" {
-    var steps: Ring = .{};
-    const before = steps.begin(.open, "gateway.example", 1, 1);
-    steps.reset();
-    try std.testing.expectEqual(@as(u64, 0), steps.total);
-    const after = steps.begin(.lookup, "gateway.example", 2, 2);
-    steps.finish(before, .ok, 3);
+    if (comptime !supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    resetForTest(io);
+    defer resetForTest(io);
+    const before = begin(io, .open, "gateway.example");
+    resetForTest(io);
+    try std.testing.expectEqual(@as(u64, 0), count(io));
+    const after = begin(io, .lookup, "gateway.example");
+    finish(io, before, null);
     var out: [capacity]Step = undefined;
-    try std.testing.expectEqual(@as(usize, 1), steps.snapshot(9, &out));
+    try std.testing.expectEqual(@as(usize, 1), snapshot(io, &out));
     try std.testing.expectEqual(Result.running, out[0].result);
-    steps.finish(after, .ok, 4);
-    _ = steps.snapshot(9, &out);
+    finish(io, after, null);
+    _ = snapshot(io, &out);
     try std.testing.expectEqual(Result.ok, out[0].result);
 }
 

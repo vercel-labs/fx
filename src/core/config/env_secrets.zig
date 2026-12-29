@@ -47,13 +47,13 @@ pub fn setAllowed(names: []const []const u8) error{OutOfMemory}!void {
 
 /// Removes from a command's `environment` what the rule removes. With the
 /// experiment off it touches nothing.
-pub fn removeFrom(environment: *std.process.Environ.Map) child_env.Removed {
-    if (comptime !experiment_build.included) return .{};
-    if (!experiments.on(.remove_env_secrets)) return .{};
+pub fn removeFrom(environment: *std.process.Environ.Map) void {
+    if (comptime !experiment_build.included) return;
+    if (!experiments.on(.remove_env_secrets)) return;
     const zio = io_mod.getIo();
     allowed_mutex.lockUncancelable(zio);
     defer allowed_mutex.unlock(zio);
-    return child_env.removeSecrets(environment, .{ .remove = true, .keep = allowed });
+    child_env.removeSecrets(environment, .{ .remove = true, .keep = allowed });
 }
 
 /// What the rule does to one environment, for `fx doctor`. Only names,
@@ -119,7 +119,7 @@ fn removeOften() void {
             _ = reader_failures.fetchAdd(1, .monotonic);
             return;
         };
-        _ = removeFrom(&environment);
+        removeFrom(&environment);
         if (environment.get("NPM_TOKEN") != null) _ = reader_failures.fetchAdd(1, .monotonic);
     }
 }
@@ -152,11 +152,11 @@ test "removeFrom keeps the allowed names, removes the other secrets, and does no
     // Unit tests run with every experiment on; a failed check must not leave this one off.
     defer experiments.forceForTest(.remove_env_secrets, true);
     experiments.forceForTest(.remove_env_secrets, false);
-    try std.testing.expectEqual(child_env.Removed{}, removeFrom(&environment));
+    removeFrom(&environment);
     try std.testing.expectEqual(@as(usize, 3), environment.count());
 
     experiments.forceForTest(.remove_env_secrets, true);
-    try std.testing.expectEqual(child_env.Removed{ .removed = 1, .kept_by_you = 1 }, removeFrom(&environment));
+    removeFrom(&environment);
     try std.testing.expect(environment.get("NPM_TOKEN") == null);
     try std.testing.expectEqualStrings("value", environment.get("ALLOWED_TOKEN").?);
     try std.testing.expectEqualStrings("value", environment.get("PATH").?);

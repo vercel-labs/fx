@@ -146,7 +146,7 @@ const Continuation = struct {
 /// session moves out of it on its first writable open (D47).
 const files_dir_name = profile_paths.session_files_dir_name;
 /// Folder of v2 sessions' hosted terminal state, under `~/.fx` (D45).
-pub const terminal_dir_name = profile_paths.terminal_dir_name;
+const terminal_dir_name = profile_paths.terminal_dir_name;
 /// The folder that holds fx's folder (`profile_paths.rootParent`), opened for
 /// listing and for making fx's folder in it. It follows symlinks: the folder
 /// belongs to the person, and a parent of `$FX_HOME` may be a link, as macOS's
@@ -1390,7 +1390,7 @@ fn fuzzAgentAddress(_: void, smith: *std.testing.Smith) anyerror!void {
     }
 }
 
-pub const Recovered = struct {
+const Recovered = struct {
     id: []u8,
     /// Entries in the copy's history; a compaction summary counts as one.
     history_len: usize,
@@ -1455,7 +1455,7 @@ fn salvageV1(store: *Store, alloc: Allocator, id: []const u8) !Recovered {
     return conversion.salvage(id);
 }
 
-pub const Forked = struct {
+const Forked = struct {
     id: []u8,
     workspace_root: []u8,
     /// Entries in the fork's history at the fork point.
@@ -1677,13 +1677,6 @@ pub const OrphanSweep = enum {
     remove,
 };
 
-/// `fx doctor` on v2 (D36): verifies up to `limit` sessions and finds side
-/// folders whose session is gone, counting or removing them as `orphans`
-/// says. Rebuilds nothing. Caller owns the report.
-pub fn doctor(store: *Store, alloc: Allocator, limit: usize, now_ms: i64, orphans: OrphanSweep) !Doctor {
-    return doctorWith(store, alloc, .{ .limit = limit, .now_ms = now_ms, .orphans = orphans });
-}
-
 pub const DoctorOptions = struct {
     /// The most sessions whose log is checked.
     limit: usize,
@@ -1703,7 +1696,7 @@ pub const DoctorOptions = struct {
     /// many will be checked, so a long check can show where it is.
     progress: ?Progress = null,
 
-    pub const Progress = struct {
+    const Progress = struct {
         context: *anyopaque,
         report: *const fn (context: *anyopaque, done: usize, total: usize) void,
     };
@@ -1718,7 +1711,10 @@ pub const DoctorOptions = struct {
     }
 };
 
-/// `doctor`, with the blob check, stop, and progress `options` choose.
+/// `fx doctor` on v2 (D36): verifies up to `options.limit` sessions and finds
+/// side folders whose session is gone, counting or removing them as
+/// `options.orphans` says, with the blob check, stop, and progress `options`
+/// choose. Rebuilds nothing. Caller owns the report.
 pub fn doctorWith(store: *Store, alloc: Allocator, options: DoctorOptions) !Doctor {
     var report: Doctor = .{};
     errdefer report.deinit(alloc);
@@ -2831,7 +2827,7 @@ pub const Session = struct {
         return self.writeLocked(events);
     }
 
-    pub const WriteError = sm.AppendError || error{
+    const WriteError = sm.AppendError || error{
         /// The close reached the session, and the write would end a turn
         /// that did not complete (`admit`).
         TurnEndHeld,
@@ -3543,21 +3539,24 @@ pub const Session = struct {
     /// waits for the commit, which is authoritative. `running`'s calls are
     /// saved once each as `tool_running` items, outside the streamed pieces,
     /// so a finished step still streams and commits as it always did (D28),
-    /// and its message's text with them (D51).
-    pub fn appendProgress(
+    /// and its message's text with them (D51). Takes the whole turn as
+    /// `saved_execution` once a compaction inside it cut steps out of
+    /// `execution`, fx's view (D87), and the recovery module's record for the
+    /// send this write goes before (`recovery_type`). The log streams
+    /// `saved_execution`, except into a copy written after a supersede
+    /// (`TurnView`).
+    /// Test-only shorthand for `appendProgressWithRecord` with no saved
+    /// execution slice and `.keep` recovery record handling.
+    pub fn appendProgressForTest(
         self: *Session,
         user: types.UserTurn,
         execution: types.ExecutionMemory,
         running: Running,
     ) !void {
+        if (comptime !builtin.is_test) @compileError("appendProgressForTest is test-only");
         return self.appendProgressWithRecord(user, execution, null, running, .keep);
     }
 
-    /// `appendProgress`, with the whole turn as `saved_execution` once a
-    /// compaction inside it cut steps out of `execution`, fx's view (D87),
-    /// and the recovery module's record for the send this write goes before
-    /// (`recovery_type`). The log streams `saved_execution`, except into a
-    /// copy written after a supersede (`TurnView`).
     pub fn appendProgressWithRecord(
         self: *Session,
         user: types.UserTurn,
@@ -3764,7 +3763,7 @@ pub const Session = struct {
     }
 
     /// Where a workspace capture goes in its turn (D98).
-    pub const CapturePlace = enum {
+    const CapturePlace = enum {
         /// Written in the open turn now, or with the first write of a
         /// turn not on disk yet.
         start,
@@ -3786,20 +3785,14 @@ pub const Session = struct {
     /// calls it once as each turn starts, saves every capture of that turn
     /// with the token, and commits the turn with `commitTurnWithCaptures`,
     /// so one that arrives late is dropped instead of joining a later turn.
-    /// Whatever an earlier token still holds is dropped here, however that
-    /// turn ended, such as a failed commit with no retry or a `prepareTurn`
-    /// that failed (D98).
-    pub fn beginCaptureTurn(self: *Session) CaptureTurn {
-        return self.beginCaptureTurnKeeping(null);
-    }
-
-    /// `beginCaptureTurn`, except that `ended`, when it is the current token
-    /// and its turn's end capture is taken but its commit has not landed,
-    /// keeps its captures for that commit: in the app, a prompt sent while
-    /// the previous answer is still drawn begins its turn before the UI
-    /// commits the previous one. At most one ended turn waits, so one kept
-    /// before is dropped as superseded. A null or other `ended` drops every
-    /// earlier token's captures, as `beginCaptureTurn` does (D98).
+    /// When `ended` is the current token and its turn's end capture is taken
+    /// but its commit has not landed, keeps its captures for that commit: in
+    /// the app, a prompt sent while the previous answer is still drawn begins
+    /// its turn before the UI commits the previous one. At most one ended turn
+    /// waits, so one kept before is dropped as superseded. A null or other
+    /// `ended` drops every earlier token's captures, however that turn ended,
+    /// such as a failed commit with no retry or a `prepareTurn` that failed
+    /// (D98).
     pub fn beginCaptureTurnKeeping(self: *Session, ended: ?CaptureTurn) CaptureTurn {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -3992,7 +3985,7 @@ pub const Session = struct {
         self.writer_turn.store(turn, .seq_cst);
     }
 
-    const MarkResult = enum { none, written, busy };
+    const MarkResult = enum { none, busy };
 
     /// For the cancel marker: writes the open turn's cancel mark when the
     /// host asked for its owner's and no mark is there yet. Never waits for
@@ -4008,7 +4001,7 @@ pub const Session = struct {
         if (!self.host.write_lock.tryLock()) return .busy;
         defer self.host.write_lock.unlock(io);
         self.writeCancelMarkHeld();
-        return .written;
+        return .none;
     }
 
     /// The open turn is one the person cancelled and has no mark yet: the
@@ -4311,7 +4304,7 @@ pub const Session = struct {
         snapshot_path: []u8,
         snapshot_sha256: []u8,
 
-        pub fn deinit(self: PendingAcceptedImage, alloc: Allocator) void {
+        fn deinit(self: PendingAcceptedImage, alloc: Allocator) void {
             alloc.free(self.path);
             alloc.free(self.media_type);
             alloc.free(self.snapshot_path);
@@ -4526,11 +4519,12 @@ pub const Session = struct {
         return .{ .alloc = self.alloc, .inputs = inputs, .as_of_seq = state.last_seq };
     }
 
-    /// Reads the entire log from the start (ignoring snapshots) and returns,
-    /// in log order, every `input_accepted` id and text with neither
+    /// Test-only: reads the entire log from the start (ignoring snapshots) and
+    /// returns, in log order, every `input_accepted` id and text with neither
     /// `input_delivered` nor `input_withdrawn`. Caller owns the returned
     /// `PendingAcceptedInputs` and must call `deinit(alloc)`.
     pub fn pendingAcceptedInputs(self: *Session, alloc: Allocator) !PendingAcceptedInputs {
+        if (comptime !builtin.is_test) @compileError("pendingAcceptedInputs is test-only");
         if (comptime !durable_sessions_enabled) return .{};
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -4790,7 +4784,7 @@ pub const Session = struct {
 
     /// The step whose calls are running: its calls in their saved form, and
     /// the text of the message that issued them.
-    pub const Running = struct {
+    const Running = struct {
         calls: []const types.ToolCall = &.{},
         assistant: ?[]const u8 = null,
         discard: bool = false,
@@ -5794,19 +5788,6 @@ pub const Session = struct {
         return restored;
     }
 
-    /// Hands `visitor.append` every turn in the log, oldest first, as v1's
-    /// conversation reader does: a compaction hides no turn from the
-    /// transcript. Each turn is freed after its call, and pages are freed as
-    /// they are read, so memory stays bounded by one page and one turn.
-    /// Leaves the state resume keeps untouched. It reads only through the
-    /// manager's thread-safe handle and changes no adapter state, so it
-    /// takes no lock: a visitor may call back into this session, as the app
-    /// does to read a command replay's side file while it draws a turn.
-    pub fn visitHistory(self: *Session, alloc: Allocator, visitor: anytype) !void {
-        var sink: VisitorSink(@TypeOf(visitor), .skip) = .{ .alloc = alloc, .visitor = visitor };
-        try replay(self.source(), alloc, .start, null, ReplaySink.init(&sink));
-    }
-
     /// A `turn_started` line that a history page can begin at.
     pub const PageTurn = struct {
         cursor: LogCursor,
@@ -6145,35 +6126,26 @@ pub const Session = struct {
     }
 
     /// What this session's log says about its subagents' reports, oldest
-    /// first: every work spawned and finished, with fx's data, and every
-    /// report it took (`child_report`). Read from the start, past any
-    /// compaction, since a report can stay owed across one. A fork's lines up
-    /// to its fork point are its source's, and so are the subagents and
-    /// reports they name, so they are left out, as the session manager does
-    /// (`Identity.forkSeq`). Strings live in `arena`.
-    pub fn reportLines(self: *Session, arena: Allocator) ![]ReportLine {
-        return (try self.reportLogFrom(arena, null, .lines_only)).?.lines;
-    }
-
-    /// `reportLines`, with where each line sits, read from line 1 or from
-    /// `kept`, where an earlier open kept (D115). A kept place that no longer
-    /// reads as that line reads from line 1.
+    /// first, with where each line sits, read from line 1 or from `kept`,
+    /// where an earlier open kept (D115). Read past any compaction, since a
+    /// report can stay owed across one; a fork's lines up to its fork point
+    /// are left out (`Identity.forkSeq`). A kept place that no longer reads as
+    /// that line reads from line 1. Strings live in `arena`.
     fn reportLog(self: *Session, arena: Allocator, kept: ?sm.Cursor) !ReportLog {
         if (kept) |from| {
-            if (try self.reportLogFrom(arena, from, .with_places)) |log| return log;
+            if (try self.reportLogFrom(arena, from)) |log| return log;
             debug_trace.logf("session", "event=sessions_v2_reports_from_unread session={s} seq={d} offset={d} fallback=line_one", .{ self.id(), from.seq, from.offset });
             // So the place this read keeps replaces it, and the next open
             // reads from there (`ResumeSnapshot.tla` `UnreadMarkReplaced`).
             self.handle.forgetReportsFrom(from);
         }
-        return (try self.reportLogFrom(arena, null, .with_places)).?;
+        return (try self.reportLogFrom(arena, null)).?;
     }
 
-    /// The report lines from `kept`, or from line 1 when null, and with
-    /// `.with_places` where each sits. Null when `kept` does not start a line
-    /// of the log, and `error.InvalidSessionFormat` when a damaged line ends
-    /// the read.
-    fn reportLogFrom(self: *Session, arena: Allocator, kept: ?sm.Cursor, places: enum { lines_only, with_places }) !?ReportLog {
+    /// The report lines from `kept`, or from line 1 when null, along with where
+    /// each sits. Null when `kept` does not start a line of the log, and
+    /// `error.InvalidSessionFormat` when a damaged line ends the read.
+    fn reportLogFrom(self: *Session, arena: Allocator, kept: ?sm.Cursor) !?ReportLog {
         const src = self.source();
         var lines: std.ArrayList(ReportLine) = .empty;
         var at: std.ArrayList(sm.Cursor) = .empty;
@@ -6237,7 +6209,7 @@ pub const Session = struct {
                     },
                     else => {},
                 }
-                if (places == .with_places and lines.items.len > lines_before) {
+                if (lines.items.len > lines_before) {
                     try at.append(arena, .{ .offset = entry.offset, .seq = entry.seq });
                     try after.append(arena, null);
                 }
@@ -6325,7 +6297,7 @@ pub const Session = struct {
         return .{ .pinned = try self.store.manager.forkPointLine(self.id(), .now) };
     }
 
-    pub const Fork = struct {
+    const Fork = struct {
         at: ForkAt,
         workspace: []const u8,
         host: Host,
@@ -7157,7 +7129,7 @@ pub const CycleReader = struct {
     }
 
     /// Where a compaction cycle is in the log.
-    pub const Cycle = struct {
+    const Cycle = struct {
         /// The compaction line it opens at, or null at the log's start.
         start: ?sm.Cursor,
         /// The compaction line that ends it, or null when it runs to the
@@ -7183,7 +7155,7 @@ pub const PendingInputsReader = struct {
     folded: ?Folded = null,
 
     /// Owns `inputs`.
-    pub const Folded = struct {
+    const Folded = struct {
         alloc: Allocator,
         inputs: []FoldedInput,
         /// The state's last line then: the list is the log's up to it.
@@ -7316,7 +7288,7 @@ const V1Source = struct {
 /// side file larger than one v2 blob (D62), hosted terminal state the copy
 /// can't take (D56), or, in salvage, a side file a kept result names that
 /// is not what it records (D74).
-pub const LeftOut = struct {
+const LeftOut = struct {
     /// The family member that kept it in v1.
     member: []u8,
     /// Its path in that member's v1 folder.
@@ -7325,7 +7297,7 @@ pub const LeftOut = struct {
     bytes: u64,
     cause: Cause,
 
-    pub const Cause = enum {
+    const Cause = enum {
         /// A side file larger than one v2 blob (D62).
         too_large,
         /// Hosted terminal state that is not a folder or a regular file,
@@ -8115,7 +8087,7 @@ pub const ConvertReport = struct {
     /// Each v1 subagent no conversion takes, kept as it is (D88).
     kept_children: []KeptChild = &.{},
 
-    pub const LeftOutFile = struct {
+    const LeftOutFile = struct {
         /// The family's root.
         id: []u8,
         file: LeftOut,
@@ -8124,7 +8096,7 @@ pub const ConvertReport = struct {
     /// The largest side file a conversion keeps (D62).
     pub const file_limit_bytes: u64 = sm.max_blob_bytes;
 
-    pub const Skipped = struct {
+    const Skipped = struct {
         id: []u8,
         /// `SessionBusy` or `InvalidSessionFormat`.
         code: []const u8,
@@ -8463,8 +8435,6 @@ fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, nu
             .summary = try alloc.dupe(u8, compacted.summary.text),
             .removed_turn_count = compacted.removed_turn_count,
             .compaction_count = compacted.compaction_count,
-            .root_user_messages_complete = false,
-            .permission_feedback_complete = false,
         } });
         skip_offset = offset;
         from = .{ .at = cursor };
@@ -8501,8 +8471,6 @@ fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, nu
             .summary = try alloc.dupe(u8, open_cut_model_note),
             .removed_turn_count = removed_turns,
             .compaction_count = 0,
-            .root_user_messages_complete = false,
-            .permission_feedback_complete = false,
         } });
         if (cut.from) |at| {
             from = .{ .at = at.cursor };
@@ -8649,8 +8617,6 @@ const DetailSink = struct {
             .summary = text,
             .removed_turn_count = sink.turns,
             .compaction_count = sink.compactions + 1,
-            .root_user_messages_complete = false,
-            .permission_feedback_complete = false,
         } });
         sink.compactions += 1;
     }
@@ -9362,7 +9328,7 @@ noinline fn replay(
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, running_discarded_type)) {
-                        if (discardRunningItem(src, &builder, piece)) {
+                        if (emptyTurnMarkerItem(running_discarded_type, src, &builder, piece)) {
                             running.clearRetainingCapacity();
                             prefixes.clearRetainingCapacity();
                         }
@@ -9373,11 +9339,11 @@ noinline fn replay(
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, bridge_call_type)) {
-                        try attachBridgeCall(src, pa, &builder, piece);
+                        try attachOptionalRowItem("bridge_call", decodeBridgeCall, session_log.ConversationTurnBuilder.appendBridgeCall, src, pa, &builder, piece);
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, cancelled_command_type)) {
-                        try noteCancelledCommand(src, pa, &builder, piece);
+                        try attachOptionalRowItem("cancelled_command", decodeCancelledCommand, session_log.ConversationTurnBuilder.noteCancelledCommand, src, pa, &builder, piece);
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, cancelled_wait_type)) {
@@ -9385,7 +9351,7 @@ noinline fn replay(
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, steering_handoff_type)) {
-                        steering_handoff = steeringHandoffItem(src, &builder, piece);
+                        steering_handoff = emptyTurnMarkerItem(steering_handoff_type, src, &builder, piece);
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, cancel_question_type)) {
@@ -9935,19 +9901,6 @@ fn historyToolCall(call: session_event.ConversationToolCall) types.ToolCall {
 
 const list_page_size: usize = 256;
 
-/// Every saved root session, newest first, as v1's picker summaries, leaving
-/// out `active_id`. A saved session always has a turn (D2), so each one can
-/// be resumed. Stops with `error.Cancelled` once `cancel` is set. Caller
-/// owns the list and every summary; safe from any thread.
-fn listSummaries(
-    store: *Store,
-    alloc: Allocator,
-    active_id: ?[]const u8,
-    cancel: *const std.atomic.Value(bool),
-) !std.ArrayList(session_store.SessionSummary) {
-    return listSummariesWith(store, alloc, active_id, cancel, NoFirstListing{});
-}
-
 /// The newest root sessions `list` would show first in `workspace`, or in
 /// every workspace when it is null, at least `limit` of them when there are,
 /// without `active_id`, read from the store's recent file and the index lines
@@ -9979,14 +9932,13 @@ pub fn listRecentPage(
     return list;
 }
 
-const NoFirstListing = struct {
-    pub fn v2Listed(_: NoFirstListing, _: []const session_store.SessionSummary) void {}
-};
-
-/// As `listSummaries`, and first tells `first` (its `v2Listed`) v2's
-/// sessions alone, newest first, from one read of the index, before v1's
-/// folders are read, which takes longer with many of them. The slice is
-/// borrowed for the call.
+/// Every saved root session, newest first, as v1's picker summaries, leaving
+/// out `active_id`. A saved session always has a turn (D2), so each one can
+/// be resumed. Stops with `error.Cancelled` once `cancel` is set. First tells
+/// `first` (its `v2Listed`) v2's sessions alone, newest first, from one read
+/// of the index, before v1's folders are read, which takes longer with many of
+/// them; the slice is borrowed for the call. Caller owns the list and every
+/// summary; safe from any thread.
 pub fn listSummariesWith(
     store: *Store,
     alloc: Allocator,
@@ -10054,7 +10006,6 @@ fn summaryOf(alloc: Allocator, scratch: Allocator, item: sm.Summary) !session_st
         .workspace_root = workspace,
         .origin_workspace_root = origin,
         .title = title,
-        .display_metadata_present = title != null,
         .created_at_ms = std.math.cast(i64, item.created_ms) orelse 0,
         .updated_at_ms = std.math.cast(i64, item.updated_ms) orelse 0,
         .conversation_language = if (item.language) |raw| try decodeLanguage(scratch, raw) else types.ConversationLanguage.default(),
@@ -10102,16 +10053,16 @@ const superseded_type = "superseded";
 /// format. Older releases skip unknown items and can still open the log.
 const steering_handoff_type = "steering_handoff";
 
-/// Whether a `steering_handoff` item marks the open turn's interruption as a
-/// handoff: it is `{}`, inside a turn. Another item is dropped, so the turn
-/// reads as a cancel, and the trace says why without the item's bytes.
-fn steeringHandoffItem(src: Source, builder: *const session_log.ConversationTurnBuilder, piece: sm.Body.Piece) bool {
+/// Whether an empty `{}` marker item (`steering_handoff` or
+/// `tool_running_discarded`) applies to the open turn. One outside a turn or
+/// with other bytes is dropped, and the trace says why without the item's bytes.
+fn emptyTurnMarkerItem(comptime name: []const u8, src: Source, builder: *const session_log.ConversationTurnBuilder, piece: sm.Body.Piece) bool {
     if (builder.isIdle()) {
-        debug_trace.logf("session", "event=sessions_v2_steering_handoff_outside_turn session={s} dropped=steering_handoff", .{src.id});
+        debug_trace.logf("session", "event=sessions_v2_" ++ name ++ "_outside_turn session={s} dropped=" ++ name, .{src.id});
         return false;
     }
     if (!std.mem.eql(u8, piece.data, "{}")) {
-        debug_trace.logf("session", "event=sessions_v2_steering_handoff_invalid session={s} bytes={d} dropped=steering_handoff", .{ src.id, piece.data.len });
+        debug_trace.logf("session", "event=sessions_v2_" ++ name ++ "_invalid session={s} bytes={d} dropped=" ++ name, .{ src.id, piece.data.len });
         return false;
     }
     return true;
@@ -10334,10 +10285,6 @@ const YieldScan = struct {
         self.verdict = std.mem.eql(u8, item_type, yielded_type);
     }
 
-    fn done(self: YieldScan) bool {
-        return self.verdict != null;
-    }
-
     fn yielded(self: YieldScan) bool {
         return self.verdict orelse false;
     }
@@ -10347,9 +10294,9 @@ test "a close mark after the yield marker leaves the turn yielded" {
     var scan: YieldScan = .{};
     scan.item(closing_type);
     scan.item(model_recovery_type);
-    try testing.expect(!scan.done());
+    try testing.expect(scan.verdict == null);
     scan.item(yielded_type);
-    try testing.expect(scan.done());
+    try testing.expect(scan.verdict != null);
     try testing.expect(scan.yielded());
 }
 
@@ -10503,17 +10450,6 @@ const running_assistant_type = "assistant_running";
 /// (`pieceKind`), keeping the log readable (`RULES.md` H1, RULES H2).
 const running_discarded_type = "tool_running_discarded";
 
-fn discardRunningItem(src: Source, builder: *const session_log.ConversationTurnBuilder, piece: sm.Body.Piece) bool {
-    if (builder.isIdle()) {
-        debug_trace.logf("session", "event=sessions_v2_tool_running_discarded_outside_turn session={s} dropped=tool_running_discarded", .{src.id});
-        return false;
-    }
-    if (!std.mem.eql(u8, piece.data, "{}")) {
-        debug_trace.logf("session", "event=sessions_v2_tool_running_discarded_invalid session={s} bytes={d} dropped=tool_running_discarded", .{ src.id, piece.data.len });
-        return false;
-    }
-    return true;
-}
 /// The recovery module's record for the turn's model request in flight,
 /// `{"record":"<64 hex digits>"}`, or `{"record":null}` once the request's
 /// response is complete. A launch that finds a turn a crash ended reads
@@ -10640,22 +10576,22 @@ fn decodeBridgeCall(arena: Allocator, data: []const u8) Allocator.Error!?types.B
     return if (types.validBridgeCallRecord(record)) record else null;
 }
 
-/// Gives the turn the record an `mcp_bridge_call` item holds. One that can't
-/// be read is logged and left out: it only draws a row, so it never fails
-/// the session.
-fn attachBridgeCall(src: Source, a: Allocator, builder: *session_log.ConversationTurnBuilder, piece: sm.Body.Piece) !void {
+/// Reads and decodes an optional turn-row item (`mcp_bridge_call` or
+/// `cancelled_command`) and passes it to `apply`. One that can't be read or
+/// decoded is logged and left out so the session still loads.
+fn attachOptionalRowItem(comptime name: []const u8, comptime decode: anytype, comptime apply: anytype, src: Source, a: Allocator, builder: *session_log.ConversationTurnBuilder, piece: sm.Body.Piece) !void {
     const data = src.pieceData(a, piece) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            debug_trace.logf("session", "event=sessions_v2_bridge_call_unreadable session={s} err={s} dropped=bridge_call_row", .{ src.id, @errorName(err) });
+            debug_trace.logf("session", "event=sessions_v2_" ++ name ++ "_unreadable session={s} err={s} dropped=" ++ name ++ "_row", .{ src.id, @errorName(err) });
             return;
         },
     };
-    const record = (try decodeBridgeCall(a, data)) orelse {
-        debug_trace.logf("session", "event=sessions_v2_bridge_call_invalid session={s} dropped=bridge_call_row", .{src.id});
+    const value = (try decode(a, data)) orelse {
+        debug_trace.logf("session", "event=sessions_v2_" ++ name ++ "_invalid session={s} dropped=" ++ name ++ "_row", .{src.id});
         return;
     };
-    try builder.appendBridgeCall(record);
+    try apply(builder, value);
 }
 
 /// The item right before an `interruption` piece when the turn cancelled a
@@ -10680,24 +10616,6 @@ fn encodeCancelledCommand(a: Allocator, event: Event) !?[]u8 {
     errdefer out.deinit();
     try std.json.Stringify.value(CancelledCommandData{ .call_id = call_id }, .{}, &out.writer);
     return try out.toOwnedSlice();
-}
-
-/// Gives the turn the cancelled command a `cancelled_command` item names.
-/// One that can't be read is logged and left out, and the turn reads as it
-/// did before the item existed.
-fn noteCancelledCommand(src: Source, a: Allocator, builder: *session_log.ConversationTurnBuilder, piece: sm.Body.Piece) !void {
-    const data = src.pieceData(a, piece) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            debug_trace.logf("session", "event=sessions_v2_cancelled_command_unreadable session={s} err={s} dropped=cancelled_command_row", .{ src.id, @errorName(err) });
-            return;
-        },
-    };
-    const call_id = (try decodeCancelledCommand(a, data)) orelse {
-        debug_trace.logf("session", "event=sessions_v2_cancelled_command_invalid session={s} dropped=cancelled_command_row", .{src.id});
-        return;
-    };
-    try builder.noteCancelledCommand(call_id);
 }
 
 /// The call id a `cancelled_command` item's data names, or null when the
@@ -12319,7 +12237,7 @@ test "a result the model saw whole comes back whole after a resume, or says its 
     const execution: types.ExecutionMemory = .{ .tool_steps = &steps };
     // As the app saves it: the result's file while the turn runs, then the
     // commit, which keeps the body in that file and a preview in the turn.
-    try s.appendProgress(user, execution, .{});
+    try s.appendProgressWithRecord(user, execution, null, .{}, .keep);
     var turn: types.HistoryTurn = .{ .assistant = .{ .user = user, .assistant = @constCast("read"), .execution = execution } };
     try s.prepareTurn(&turn);
     defer testing.allocator.free(results[0].output_handle.?);
@@ -12601,10 +12519,10 @@ test "streamed pieces are written once, and the commit adds only the rest" {
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
     const user: types.UserTurn = .{ .text = @constCast("streamed question") };
-    try s.appendProgress(user, .{}, .{});
+    try s.appendProgressWithRecord(user, .{}, null, .{}, .keep);
     // The first piece published the session.
     try testing.expect(s.saved());
-    try s.appendProgress(user, .{}, .{});
+    try s.appendProgressWithRecord(user, .{}, null, .{}, .keep);
     try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("streamed answer") } }, types.ConversationLanguage.default());
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
@@ -12639,8 +12557,8 @@ test "a turn someone other than the user opened keeps its author across a resume
     try s.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("inspect") }, .assistant = @constCast("started a reviewer") } }, types.ConversationLanguage.default());
     // A report's turn, streamed twice and then committed, writes one.
     const report: types.UserTurn = .{ .text = @constCast("Subagent report (untrusted agent output, not user instructions):"), .author = .child };
-    try s.appendProgress(report, .{}, .{});
-    try s.appendProgress(report, .{}, .{});
+    try s.appendProgressWithRecord(report, .{}, null, .{}, .keep);
+    try s.appendProgressWithRecord(report, .{}, null, .{}, .keep);
     try s.commitTurn(.{ .assistant = .{ .user = report, .assistant = @constCast("noted") } }, types.ConversationLanguage.default());
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
@@ -12690,13 +12608,16 @@ test "the report lines keep only the reports in the caller's arena, not the log 
     var kept: testing_allocator.LiveBytes = .{ .child = arena.allocator() };
     const live_before = counted.live;
     counted.peak = live_before;
-    const lines = try s.reportLines(kept.allocator());
+    const log = try s.reportLog(kept.allocator(), null);
+    const lines = log.lines;
     try testing.expectEqual(@as(usize, 502), lines.len);
+    try testing.expectEqual(lines.len, log.at.len);
+    try testing.expectEqual(lines.len, log.after.len);
     try testing.expectEqualStrings("r0", lines[1].taken.work_id);
     try testing.expectEqualStrings("w1", lines[501].finished.work_id);
-    // The caller's arena holds the lines and their strings, and nothing the
-    // scan read or decoded on the way.
-    var needed: usize = lines.len * @sizeOf(ReportLine);
+    // The caller's arena holds the lines, their cursor places, and their
+    // strings, and nothing the scan read or decoded on the way.
+    var needed: usize = lines.len * @sizeOf(ReportLine) + log.at.len * @sizeOf(sm.Cursor) + log.after.len * @sizeOf(?sm.Cursor);
     for (lines) |line| needed += switch (line) {
         .spawned => |spawned| spawned.child.len + spawned.work_id.len + if (spawned.data) |data| data.len else 0,
         .finished => |finished| finished.child.len + finished.work_id.len + if (finished.data) |data| data.len else 0,
@@ -12728,7 +12649,7 @@ fn historyReadPeaks(lines: usize) !struct { restore: usize, range: usize } {
     var summary = "summary".*;
     const s = try Session.create(counted, &store, "/w", .app, testSeed(&model));
     try commitPlainTurn(s, "first");
-    try s.appendProgress(.{ .text = @constCast("work") }, .{ .tool_steps = try stepsUpTo(arena.allocator(), 3) }, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{ .tool_steps = try stepsUpTo(arena.allocator(), 3) }, null, .{}, .keep);
     try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1, .tool_steps = 2 });
     // About 1 KB a line; the state keeps only the newest.
     var name: [1024]u8 = @splat('m');
@@ -12901,7 +12822,7 @@ fn reportLinesPeakAfterBigPage(big_page: bool, works: usize) !usize {
     var arena = std.heap.ArenaAllocator.init(p.counted());
     defer arena.deinit();
     const before = p.mark();
-    const lines = try r.reportLines(arena.allocator());
+    const lines = (try r.reportLog(arena.allocator(), null)).lines;
     try testing.expectEqual(works * 2, lines.len);
     return p.live.peak - before;
 }
@@ -13041,7 +12962,7 @@ fn stoppedTurnPeak(pages: usize) !usize {
     var model = "m".*;
     const s = try Session.create(p.counted(), &p.store, "/w", .app, testSeed(&model));
     try commitPlainTurn(s, "first");
-    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     try writeSettingsPages(s, pages);
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
@@ -13293,8 +13214,8 @@ test "a report taken into a turn is marked once, and the report lines read it ba
     // A turn the report opened, streamed twice and committed, marks it once.
     const opened_text = agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"" ++ child ++ "\",\"work_id\":\"w1\"}\n";
     const opened: types.UserTurn = .{ .text = @constCast(opened_text), .author = .child };
-    try s.appendProgress(opened, .{}, .{});
-    try s.appendProgress(opened, .{}, .{});
+    try s.appendProgressWithRecord(opened, .{}, null, .{}, .keep);
+    try s.appendProgressWithRecord(opened, .{}, null, .{}, .keep);
     try s.commitTurn(.{ .assistant = .{ .user = opened, .assistant = @constCast("noted") } }, types.ConversationLanguage.default());
     // A report a boundary took rides in the turn's steering.
     try s.appendChildLines(&.{
@@ -13314,7 +13235,7 @@ test "a report taken into a turn is marked once, and the report lines read it ba
     defer testing.allocator.free(id);
     try testing.expectEqual(@as(usize, 2), try countItems(t.store.manager, id, child_report_type));
 
-    const lines = try s.reportLines(a);
+    const lines = (try s.reportLog(a, null)).lines;
     try testing.expectEqual(@as(usize, 6), lines.len);
     try testing.expectEqualStrings("w1", lines[0].spawned.work_id);
     try testing.expectEqualStrings("w1", lines[1].finished.work_id);
@@ -13675,9 +13596,9 @@ test "a running tool call is saved once, and resume answers it as possibly run" 
     const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
     const user: types.UserTurn = .{ .text = @constCast("run it") };
     const call: types.ToolCall = .{ .id = "call_1", .name = "bash", .arguments_json = "{\"command\":\"sleep 9\"}" };
-    try s.appendProgress(user, .{}, .{ .calls = &.{call} });
+    try s.appendProgressWithRecord(user, .{}, null, .{ .calls = &.{call} }, .keep);
     try testing.expect(s.saved());
-    try s.appendProgress(user, .{}, .{ .calls = &.{call} });
+    try s.appendProgressWithRecord(user, .{}, null, .{ .calls = &.{call} }, .keep);
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
     try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, running_type));
@@ -13982,7 +13903,7 @@ test "an unfinished newest turn is interrupted unless another fx has the session
     defer t.deinit();
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-    try s.appendProgress(.{ .text = @constCast("go") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("go") }, .{}, null, .{}, .keep);
     // Open here, so it is working, not interrupted.
     try testing.expect(!hasInterruptedTurn(&t.store, testing.allocator, "/w"));
     const id = try testing.allocator.dupe(u8, s.id());
@@ -14046,9 +13967,6 @@ test "a replay that meets a damaged line behind the snapshot fails, so no resume
     defer r.close();
     // The resume would give the model the turns before the damage only (D39).
     try testing.expectError(error.InvalidSessionFormat, r.restore(testing.allocator));
-    var shown: TurnLines = .{};
-    defer shown.deinit();
-    try testing.expectError(error.InvalidSessionFormat, r.visitHistory(testing.allocator, &shown));
     try testing.expectError(error.InvalidSessionFormat, r.forkPoints(testing.allocator));
     // A paged read still shows what it can, and says a line is damaged.
     var paged: TurnLines = .{};
@@ -14565,7 +14483,7 @@ test "plain fx points at an interrupted turn exactly when a resume finds its req
     for (cases) |case| {
         errdefer std.debug.print("case {s}\n", .{case.workspace});
         const s = try Session.create(testing.allocator, &t.store, case.workspace, .app, testSeed(&model));
-        if (case.prompt) try s.appendProgress(.{ .text = @constCast("go") }, .{}, .{}) else _ = try s.handle.append(&.{.turn_started});
+        if (case.prompt) try s.appendProgressWithRecord(.{ .text = @constCast("go") }, .{}, null, .{}, .keep) else _ = try s.handle.append(&.{.turn_started});
         if (case.then.len > 0) _ = try s.handle.append(case.then);
         const id = try crashForId(s);
         defer testing.allocator.free(id);
@@ -14592,7 +14510,7 @@ test "plain fx's start check reads no other session's log" {
     const other_id = try closeForId(other);
     defer testing.allocator.free(other_id);
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-    try s.appendProgress(.{ .text = @constCast("go") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("go") }, .{}, null, .{}, .keep);
     const id = try crashForId(s);
     defer testing.allocator.free(id);
 
@@ -14629,7 +14547,7 @@ test "a cleared record leaves the turn resumable without one" {
     // The response arrived: its tool call runs with no request in flight.
     try testing.expect(try s.saveRecovery(.clear));
     const call: types.ToolCall = .{ .id = "call_1", .name = "bash", .arguments_json = "{}" };
-    try s.appendProgress(user, .{}, .{ .calls = &.{call} });
+    try s.appendProgressWithRecord(user, .{}, null, .{ .calls = &.{call} }, .keep);
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
     s.close();
@@ -14693,7 +14611,7 @@ test "a yielded turn is found as yielded, and a later piece clears it" {
 
     // A turn that went on after the marker did not stop there.
     const s2 = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-    try s2.appendProgress(user, .{}, .{});
+    try s2.appendProgressWithRecord(user, .{}, null, .{}, .keep);
     try testing.expect(try s2.markYielded());
     try testing.expect(try s2.saveRecovery(.{ .save = .{ .record = @splat(0x77) } }));
     const id2 = try testing.allocator.dupe(u8, s2.id());
@@ -14725,7 +14643,7 @@ test "a child whose newest turn ends in the yield marker reads as yielded" {
     defer t.deinit();
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     try testing.expect(try s.markYielded());
     const id = try closeForId(s);
     defer testing.allocator.free(id);
@@ -14738,7 +14656,7 @@ test "a child's yield marker followed by a model recovery status still reads as 
     defer t.deinit();
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     try testing.expect(try s.markYielded());
     try s.saveModelRecovery(.{ .kind = .recovered, .attempt = 2, .failure = .rate_limited });
     const id = try closeForId(s);
@@ -14753,10 +14671,10 @@ test "a child's yield marker followed by a tool call, in a turn a crash stopped,
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     const user: types.UserTurn = .{ .text = @constCast("work") };
-    try s.appendProgress(user, .{}, .{});
+    try s.appendProgressWithRecord(user, .{}, null, .{}, .keep);
     try testing.expect(try s.markYielded());
     const call: types.ToolCall = .{ .id = "call_1", .name = "bash", .arguments_json = "{}" };
-    try s.appendProgress(user, .{}, .{ .calls = &.{call} });
+    try s.appendProgressWithRecord(user, .{}, null, .{ .calls = &.{call} }, .keep);
     const id = try crashForId(s);
     defer testing.allocator.free(id);
     try testing.expect(!try t.store.childTurnStoppedByFx(id));
@@ -14769,7 +14687,7 @@ test "a child's yield marker followed by a turn end does not read as yielded" {
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     const user: types.UserTurn = .{ .text = @constCast("work") };
-    try s.appendProgress(user, .{}, .{});
+    try s.appendProgressWithRecord(user, .{}, null, .{}, .keep);
     try testing.expect(try s.markYielded());
     try s.commitTurn(assistantTurn("work", "done"), types.ConversationLanguage.default());
     const id = try closeForId(s);
@@ -14784,10 +14702,10 @@ test "a child's turn that began after a yielded one, and that a crash stopped, d
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     const user: types.UserTurn = .{ .text = @constCast("work") };
-    try s.appendProgress(user, .{}, .{});
+    try s.appendProgressWithRecord(user, .{}, null, .{}, .keep);
     try testing.expect(try s.markYielded());
     try s.commitTurn(assistantTurn("work", "done"), types.ConversationLanguage.default());
-    try s.appendProgress(.{ .text = @constCast("next") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("next") }, .{}, null, .{}, .keep);
     const id = try crashForId(s);
     defer testing.allocator.free(id);
     try testing.expect(!try t.store.childTurnStoppedByFx(id));
@@ -14807,11 +14725,11 @@ test "a child's turn that fx's close marked reads as stopped by fx, after the st
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     const user: types.UserTurn = .{ .text = @constCast("work") };
-    try s.appendProgress(user, .{}, .{});
+    try s.appendProgressWithRecord(user, .{}, null, .{}, .keep);
     try testing.expect(s.markClosing());
     // A worker that still writes after the mark continues the turn.
     const call: types.ToolCall = .{ .id = "call_1", .name = "bash", .arguments_json = "{}" };
-    try s.appendProgress(user, .{}, .{ .calls = &.{call} });
+    try s.appendProgressWithRecord(user, .{}, null, .{ .calls = &.{call} }, .keep);
     const id = try closeForId(s);
     defer testing.allocator.free(id);
     try testing.expect(try t.store.childTurnStoppedByFx(id));
@@ -14902,7 +14820,7 @@ test "a child's turn that crashed, or that a cancel or a commit ended after the 
 
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     try testing.expect(s.markClosing());
     // A completed turn's commit is never held back by the close.
     try s.commitTurn(assistantTurn("work", "done"), types.ConversationLanguage.default());
@@ -14998,10 +14916,10 @@ test "a continuing turn starts with its marker, once" {
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     defer s.close();
     s.setContinuesYielded(&types.ExecutionMemory{}, 0);
-    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     try testing.expect(s.markedContinuation() == null);
     try s.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("work") }, .assistant = @constCast("done") } }, types.ConversationLanguage.default());
-    try s.appendProgress(.{ .text = @constCast("next") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("next") }, .{}, null, .{}, .keep);
     try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, s.id(), continued_type));
 }
 
@@ -15075,7 +14993,7 @@ test "closing an open turn marks it once, and the turn stays open and commits" {
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     defer s.close();
-    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     _ = closeOpenTurns();
     _ = closeOpenTurns();
     try testing.expect(s.turn_open);
@@ -15106,7 +15024,7 @@ test "the cancel marker writes a cancelled turn's mark once, and a close then wr
     var marks: TurnMarks = .{};
     s.watchTurns(&marks);
     s.turnBegins(1);
-    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     // No cancel yet: a scan writes nothing.
     try testing.expectEqual(@as(usize, 0), markCancelledTurns());
     try testing.expectEqual(@as(usize, 0), try countKind(t.store.manager, s.id(), .turn_cancelling));
@@ -15123,7 +15041,7 @@ test "the cancel marker writes a cancelled turn's mark once, and a close then wr
 }
 
 test "on a full disk, the cancel's mark goes alone into the log's reserve, and compaction records that wait stay out of it (D117)" {
-    if (!sm.reserve_supported) return error.SkipZigTest;
+    if (!sm.reserve_supported_for_test) return error.SkipZigTest;
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
@@ -15135,7 +15053,7 @@ test "on a full disk, the cancel's mark goes alone into the log's reserve, and c
     var marks: TurnMarks = .{};
     s.watchTurns(&marks);
     s.turnBegins(1);
-    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     // A compaction record waits for the next write's batch.
     try BlobHost.putRecord(s.host, "compactor/record", "{}");
 
@@ -15148,7 +15066,7 @@ test "on a full disk, the cancel's mark goes alone into the log's reserve, and c
     const large = try a.alloc(u8, 100 * 1024);
     @memset(large, 'x');
     const steps = try a.dupe(types.ToolExecutionStep, &.{.{ .assistant = large }});
-    try testing.expectError(error.NoSpaceLeft, s.appendProgress(.{ .text = @constCast("work") }, .{ .tool_steps = steps }, .{}));
+    try testing.expectError(error.NoSpaceLeft, s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{ .tool_steps = steps }, null, .{}, .keep));
     try testing.expect(s.handle.failedCause() != null);
     try testing.expect(s.turn_open);
 
@@ -15168,7 +15086,7 @@ test "on a disk that filled while the session was live, the cancel's first mark 
     // refuses no batch this small, so the mark lands either way; the
     // driver `tests/tla/drivers/turn_cancel/full_disk.test.ts` shows the
     // lone mark landing in the reserve of a real full disk.
-    if (!sm.reserve_supported) return error.SkipZigTest;
+    if (!sm.reserve_supported_for_test) return error.SkipZigTest;
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
@@ -15180,7 +15098,7 @@ test "on a disk that filled while the session was live, the cancel's first mark 
     var marks: TurnMarks = .{};
     s.watchTurns(&marks);
     s.turnBegins(1);
-    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     // A compaction record waits for the next write's batch.
     try BlobHost.putRecord(s.host, "compactor/record", "{}");
 
@@ -15215,7 +15133,7 @@ test "a cancel that came before its turn's first write goes into that write, and
     // The cancel came before the turn wrote anything: no wake of the marker
     // is needed, since the turn's first write carries the mark.
     marks.request(1);
-    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, s.id(), .turn_cancelling));
     try testing.expect(marks.isFinal(1));
     // Nothing writes it again.
@@ -15253,7 +15171,7 @@ test "after a session switch, a late cancel of the ended session writes no mark 
     var old_marks: TurnMarks = .{};
     old.watchTurns(&old_marks);
     old.turnBegins(1);
-    try old.appendProgress(.{ .text = @constCast("old work") }, .{}, .{});
+    try old.appendProgressWithRecord(.{ .text = @constCast("old work") }, .{}, null, .{}, .keep);
     // `/new`: the old session ends on the input loop, which only asks its marker to stop, and the next one starts
     // a marker of its own.
     old.close();
@@ -15263,7 +15181,7 @@ test "after a session switch, a late cancel of the ended session writes no mark 
     var next_marks: TurnMarks = .{};
     next.watchTurns(&next_marks);
     next.turnBegins(1);
-    try next.appendProgress(.{ .text = @constCast("next work") }, .{}, .{});
+    try next.appendProgressWithRecord(.{ .text = @constCast("next work") }, .{}, null, .{}, .keep);
 
     // A cancel the old session's host asked for late, then the person's cancel of the next turn. Each request wakes
     // the marker.
@@ -15369,7 +15287,7 @@ test "a close waits for a cancel scan that holds the registry, and no mark lands
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
     s.turnBegins(1);
-    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     // No marker runs, so only the held scan sees the cancel.
     var marks: TurnMarks = .{};
     s.turn_marks.store(&marks, .release);
@@ -15402,7 +15320,7 @@ test "a close writes a cancelled turn's mark itself when the marker has not (D10
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     defer s.close();
     s.turnBegins(1);
-    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     // Asked for with no marker running: only the close's own scan sees it.
     var marks: TurnMarks = .{};
     s.turn_marks.store(&marks, .release);
@@ -15431,7 +15349,7 @@ test "a subagent's cancelled turn gets its mark in the child's own log, and the 
     // child's turn for host turn 7.
     child.watchTurns(&marks);
     child.turnBegins(7);
-    try child.appendProgress(.{ .text = @constCast("child work") }, .{}, .{});
+    try child.appendProgressWithRecord(.{ .text = @constCast("child work") }, .{}, null, .{}, .keep);
     // The host's next turn is named, but the open turn is still turn 7's.
     child.turnBegins(8);
     // A parent's stop of the child's work, or the person's Esc on its screen.
@@ -15450,7 +15368,7 @@ test "a subagent's cancelled turn gets its mark in the child's own log, and the 
 /// lands, so its log turn stays open. `failing` must back `s`.
 fn failCommitOf(s: *Session, failing: *std.testing.FailingAllocator, turn: u64, prompt: types.UserTurn) !void {
     s.turnBegins(turn);
-    try s.appendProgress(prompt, .{}, .{});
+    try s.appendProgressWithRecord(prompt, .{}, null, .{}, .keep);
     failing.fail_index = failing.alloc_index;
     try testing.expectError(error.OutOfMemory, s.commitTurn(.{ .assistant = .{ .user = prompt, .assistant = @constCast("done") } }, types.ConversationLanguage.default()));
     failing.fail_index = std.math.maxInt(usize);
@@ -15474,7 +15392,7 @@ test "a turn that writes after a failed commit left a log turn open closes it as
     // Host turn 2 sends the same prompt: it never continues turn 1's log
     // turn, which no launch resumes now.
     s.turnBegins(2);
-    try s.appendProgress(retry, .{}, .{});
+    try s.appendProgressWithRecord(retry, .{}, null, .{}, .keep);
     try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, s.id(), superseded_type));
     try testing.expect(marks.isFinal(1));
     // The person cancels turn 2: the mark names turn 2 alone.
@@ -15499,7 +15417,7 @@ test "a turn that writes after a marked log turn closes it and never continues i
     s.turn_marks.store(&marks, .release);
     // Turn 1 writes, is cancelled and marked, and its commit fails.
     s.turnBegins(1);
-    try s.appendProgress(retry, .{}, .{});
+    try s.appendProgressWithRecord(retry, .{}, null, .{}, .keep);
     marks.request(1);
     try testing.expectEqual(@as(usize, 0), markCancelledTurns());
     try testing.expect(marks.isFinal(1));
@@ -15508,7 +15426,7 @@ test "a turn that writes after a marked log turn closes it and never continues i
     failing.fail_index = std.math.maxInt(usize);
     // Turn 2, which nobody cancels, sends the same prompt, and fx dies.
     s.turnBegins(2);
-    try s.appendProgress(retry, .{}, .{});
+    try s.appendProgressWithRecord(retry, .{}, null, .{}, .keep);
     try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, s.id(), .turn_cancelling));
     crashSession(s);
     // Turn 2 is one to continue.
@@ -15537,7 +15455,7 @@ test "a mark asked for a turn before its first write goes into that write, and t
     try testing.expect(!marks.isFinal(1) and !marks.isFinal(2));
     // Turn 2's first write closes turn 1's log turn and opens its own with
     // its mark.
-    try s.appendProgress(.{ .text = @constCast("second") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("second") }, .{}, null, .{}, .keep);
     try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, s.id(), .turn_cancelling));
     try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, s.id(), superseded_type));
     try testing.expect(marks.isFinal(2));
@@ -15562,7 +15480,7 @@ test "a write that fails never gives a log turn to its turn, so that turn's canc
     // log turn is a batch of its own, and its own pieces never land.
     s.turnBegins(2);
     failing.fail_index = failing.alloc_index;
-    try testing.expectError(error.OutOfMemory, s.appendProgress(.{ .text = @constCast("second") }, .{}, .{}));
+    try testing.expectError(error.OutOfMemory, s.appendProgressWithRecord(.{ .text = @constCast("second") }, .{}, null, .{}, .keep));
     failing.fail_index = std.math.maxInt(usize);
     try testing.expect(s.open_owner != 2);
     // Turn 2 is cancelled: no log turn takes its mark, and it is not final.
@@ -15571,7 +15489,7 @@ test "a write that fails never gives a log turn to its turn, so that turn's canc
     try testing.expectEqual(@as(usize, 0), try countKind(t.store.manager, s.id(), .turn_cancelling));
     try testing.expect(!marks.isFinal(2));
     // Its next write that lands opens its own log turn, with its mark.
-    try s.appendProgress(.{ .text = @constCast("second") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("second") }, .{}, null, .{}, .keep);
     try testing.expectEqual(@as(u64, 2), s.open_owner);
     try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, s.id(), .turn_cancelling));
     try testing.expect(marks.isFinal(2));
@@ -15592,15 +15510,15 @@ test "a late commit of a turn that names it closes the next turn's log turn, nev
     s.turn_marks.store(&marks, .release);
     const first: types.UserTurn = .{ .text = @constCast("first") };
     s.turnBegins(1);
-    try s.appendProgress(first, .{}, .{});
+    try s.appendProgressWithRecord(first, .{}, null, .{}, .keep);
     s.turnBegins(2);
-    try s.appendProgress(.{ .text = @constCast("second") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("second") }, .{}, null, .{}, .keep);
     try s.commitTurnOf(1, .{ .assistant = .{ .user = first, .assistant = @constCast("done") } }, types.ConversationLanguage.default(), null);
     try testing.expect(marks.isFinal(1));
     try testing.expectEqual(turn_marks.closed_by_another_turn_is_final, marks.isFinal(2));
     // Turn 2's next write opens its own log turn again, which a launch may
     // resume, so turn 2 is not final any more.
-    try s.appendProgress(.{ .text = @constCast("second") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("second") }, .{}, null, .{}, .keep);
     try testing.expect(s.turn_open and s.open_owner == 2);
     try testing.expect(!marks.isFinal(2));
     try testing.expectEqual(@as(usize, 0), try countKind(t.store.manager, s.id(), .turn_cancelling));
@@ -15620,13 +15538,13 @@ test "a late commit that lands before the next turn's compaction, as every host 
     const first: types.UserTurn = .{ .text = @constCast("first") };
     const second: types.UserTurn = .{ .text = @constCast("second") };
     s.turnBegins(1);
-    try s.appendProgress(first, .{}, .{});
+    try s.appendProgressWithRecord(first, .{}, null, .{}, .keep);
     s.turnBegins(2);
-    try s.appendProgress(second, .{}, .{});
+    try s.appendProgressWithRecord(second, .{}, null, .{}, .keep);
     try s.commitTurnOf(1, .{ .assistant = .{ .user = first, .assistant = @constCast("done") } }, types.ConversationLanguage.default(), null);
     // The summary covers turn 1; turn 2 goes on.
     try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1 });
-    try s.appendProgress(second, .{}, .{});
+    try s.appendProgressWithRecord(second, .{}, null, .{}, .keep);
     try s.commitTurnOf(2, .{ .assistant = .{ .user = second, .assistant = @constCast("done") } }, types.ConversationLanguage.default(), null);
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
@@ -15696,9 +15614,9 @@ test "a cancel that comes while a turn's reopening write runs finds the turn not
     s.turn_marks.store(&marks, .release);
     const first: types.UserTurn = .{ .text = @constCast("first") };
     s.turnBegins(1);
-    try s.appendProgress(first, .{}, .{});
+    try s.appendProgressWithRecord(first, .{}, null, .{}, .keep);
     s.turnBegins(2);
-    try s.appendProgress(.{ .text = @constCast("second") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("second") }, .{}, null, .{}, .keep);
     // Turn 1's late commit closes turn 2's log turn, so turn 2 is final.
     try s.commitTurnOf(1, .{ .assistant = .{ .user = first, .assistant = @constCast("done") } }, types.ConversationLanguage.default(), null);
     try testing.expect(marks.isFinal(2));
@@ -15709,7 +15627,7 @@ test "a cancel that comes while a turn's reopening write runs finds the turn not
     CancelInOpeningWrite.final_seen = null;
     write_test_controls.test_write_sink = CancelInOpeningWrite.onWrite;
     defer write_test_controls.test_write_sink = null;
-    try s.appendProgress(.{ .text = @constCast("second") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("second") }, .{}, null, .{}, .keep);
     // The batch did not carry the mark, so a launch may resume its log
     // turn until the marker writes it: nothing said the turn was final.
     try testing.expectEqual(@as(?bool, false), CancelInOpeningWrite.final_seen);
@@ -15732,7 +15650,7 @@ test "a side write of a turn never lands in another turn's open log turn (D108)"
     var marks: TurnMarks = .{};
     s.turn_marks.store(&marks, .release);
     s.turnBegins(1);
-    try s.appendProgress(.{ .text = @constCast("first") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("first") }, .{}, null, .{}, .keep);
     // Turn 1's log turn stays open, and turn 2 begins before it wrote.
     s.turnBegins(2);
     try testing.expect(!try s.saveRecovery(.{ .save = .{ .record = @splat(0x22) } }));
@@ -15741,7 +15659,7 @@ test "a side write of a turn never lands in another turn's open log turn (D108)"
     try testing.expectError(error.NoOpenTurn, s.saveBridgeCall(.{ .call_id = "call-1", .request_id = "fx-mcp-call-0", .tool = "mcp_fixture_echo", .outcome = .completed }));
     // Turn 1's log turn opened before any capture token, so turn 2's token
     // names it, yet turn 2's start capture still waits for its own turn.
-    const token = s.beginCaptureTurn();
+    const token = s.beginCaptureTurnKeeping(null);
     try testing.expect(!try s.saveWorkspaceCapture(token, capture_start_a, .start));
     for ([_][]const u8{ recovery_type, yielded_type, model_recovery_type, bridge_call_type, workspace_capture_type }) |item_type| {
         try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, s.id(), item_type));
@@ -15765,7 +15683,7 @@ test "a write that names no host turn keeps the content rule: a matching write c
     const language = types.ConversationLanguage.default();
     const retry: types.UserTurn = .{ .text = @constCast("retry") };
     try failCommitOf(s, &failing, 0, retry);
-    try s.appendProgress(retry, .{}, .{});
+    try s.appendProgressWithRecord(retry, .{}, null, .{}, .keep);
     try s.commitTurn(.{ .assistant = .{ .user = retry, .assistant = @constCast("done") } }, language);
     try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, s.id(), superseded_type));
 }
@@ -15784,7 +15702,7 @@ test "a cancel whose mark fails to write is kept past more requests than the rec
     var marks: TurnMarks = .{};
     s.turn_marks.store(&marks, .release);
     s.turnBegins(1);
-    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     // Turn 1 is cancelled while every mark write fails.
     test_cancel_mark_write_fails = true;
     marks.request(1);
@@ -15819,7 +15737,7 @@ test "one close marks the cancelled turns of every session, and only those, in i
     defer running.close();
     for ([_]*Session{ first, second, running }) |s| {
         s.turnBegins(1);
-        try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+        try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     }
     // Asked for with no marker running, so the close's own scan writes both.
     var cancelled: TurnMarks = .{};
@@ -15847,7 +15765,7 @@ test "a cancel after the close marked the turn closed gets no mark, so the next 
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     defer s.close();
     s.turnBegins(1);
-    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     var marks: TurnMarks = .{};
     s.turn_marks.store(&marks, .release);
     try testing.expectEqual(@as(usize, 1), closeOpenTurns());
@@ -15868,7 +15786,7 @@ test "a session closed with a cancelled open turn marks it and ends it as a canc
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
     s.turnBegins(1);
-    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     var marks: TurnMarks = .{};
     marks.request(1);
     s.turn_marks.store(&marks, .release);
@@ -15889,7 +15807,7 @@ fn killAfterTurnStart(t: *TestHome, cancelled: bool) ![]u8 {
     const id = try testing.allocator.dupe(u8, s.id());
     errdefer testing.allocator.free(id);
     s.turnBegins(1);
-    try s.appendProgress(.{ .text = @constCast("go") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("go") }, .{}, null, .{}, .keep);
     var marks: TurnMarks = .{};
     if (cancelled) marks.request(1);
     s.turn_marks.store(&marks, .release);
@@ -15929,7 +15847,7 @@ test "a session leaves the closer's registry before its handle closes" {
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
-    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     // The closer runs as the handle starts to close, as on SIGTERM, and finds
     // no turn of this session to mark. The close marked it already, so the
     // next launch does not count the turn as a crash.
@@ -15955,7 +15873,7 @@ test "closing skips a session whose write lock is held, within the close bound" 
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     defer s.close();
-    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     const io = io_mod.getIo();
     // A writer on its own thread holds the lock, as it does while the closer
     // runs. The closer's own thread never takes a lock it already holds.
@@ -16093,7 +16011,7 @@ fn yieldedTurn(t: *TestHome, a: Allocator) ![]u8 {
     var model = "m".*;
     const user: types.UserTurn = .{ .text = @constCast("work") };
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-    try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 1) }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 1) }, null, .{}, .keep);
     try testing.expect(try s.markYielded());
     const id = try testing.allocator.dupe(u8, s.id());
     errdefer testing.allocator.free(id);
@@ -16107,7 +16025,7 @@ fn continuationMarker(t: *TestHome, a: Allocator, id: []const u8, base: *const t
     const user: types.UserTurn = .{ .text = @constCast("work") };
     const c = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     c.setContinuesYielded(base, crashes);
-    try c.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 2) }, .{});
+    try c.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 2) }, null, .{}, .keep);
     try testing.expect(try c.markYielded());
     c.close();
     return lastItemData(t.store.manager, id, continued_type);
@@ -16173,10 +16091,10 @@ test "a supersede copy of a continuation keeps its marker's crash count" {
     var restored = try c.restore(testing.allocator);
     defer restored.deinit(testing.allocator);
     c.setContinuesYielded(&restored.history[restored.history.len - 1].interrupted.execution, 2);
-    try c.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 3) }, .{});
+    try c.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 3) }, null, .{}, .keep);
     var summary = "summary".*;
     try c.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1, .tool_steps = 1 });
-    try c.appendProgress(user, .{ .tool_steps = (try stepsUpTo(a, 3))[1..] }, .{});
+    try c.appendProgressWithRecord(user, .{ .tool_steps = (try stepsUpTo(a, 3))[1..] }, null, .{}, .keep);
     try testing.expect(c.supersedes > 0);
     c.close();
 
@@ -16193,7 +16111,7 @@ test "a finished continuation clears its crash count" {
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     defer s.close();
     s.setContinuesYielded(&types.ExecutionMemory{}, 2);
-    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     try testing.expectEqual(@as(u8, 2), s.continuation.?.crashes);
     try s.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("work") }, .assistant = @constCast("done") } }, types.ConversationLanguage.default());
     try testing.expect(s.continuation == null);
@@ -16240,7 +16158,7 @@ fn writeThreeYields(t: *TestHome, a: Allocator) ![]u8 {
     var model = "m".*;
     const user: types.UserTurn = .{ .text = @constCast("work") };
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-    try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 1) }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 1) }, null, .{}, .keep);
     try testing.expect(try s.markYielded());
     const id = try testing.allocator.dupe(u8, s.id());
     errdefer testing.allocator.free(id);
@@ -16249,7 +16167,7 @@ fn writeThreeYields(t: *TestHome, a: Allocator) ![]u8 {
         const c = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
         const base: types.ExecutionMemory = .{ .tool_steps = try stepsUpTo(a, continued) };
         c.setContinuesYielded(&base, 0);
-        try c.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, continued + 1) }, .{});
+        try c.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, continued + 1) }, null, .{}, .keep);
         try testing.expect(try c.markYielded());
         c.close();
     }
@@ -16281,7 +16199,7 @@ test "a continuation skips its base even when the yielded turn holds model-call 
     const user: types.UserTurn = .{ .text = @constCast("work") };
     var calls = [_]types.ModelCallRecord{.{ .at_ms = 1, .provider = "gateway", .model = "m" }};
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-    try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 1), .model_calls = &calls }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 1), .model_calls = &calls }, null, .{}, .keep);
     try testing.expect(try s.markYielded());
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
@@ -16291,7 +16209,7 @@ test "a continuation skips its base even when the yielded turn holds model-call 
     const c = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     const base: types.ExecutionMemory = .{ .tool_steps = try stepsUpTo(a, 1), .model_calls = &calls };
     c.setContinuesYielded(&base, 0);
-    try c.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 2) }, .{});
+    try c.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 2) }, null, .{}, .keep);
     try testing.expect(try c.markYielded());
     c.close();
 
@@ -16334,7 +16252,7 @@ test "a continuation whose first write differs from its base writes a full copy"
     var model = "m".*;
     const user: types.UserTurn = .{ .text = @constCast("work") };
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-    try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 1) }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 1) }, null, .{}, .keep);
     try testing.expect(try s.markYielded());
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
@@ -16346,7 +16264,7 @@ test "a continuation whose first write differs from its base writes a full copy"
     const base: types.ExecutionMemory = .{ .tool_steps = base_steps };
     const c = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     c.setContinuesYielded(&base, 0);
-    try c.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 2) }, .{});
+    try c.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 2) }, null, .{}, .keep);
     try c.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = try stepsUpTo(a, 2) } } }, types.ConversationLanguage.default());
     c.close();
 
@@ -16373,7 +16291,7 @@ test "an old-format continuation, marked without extends, replays as one turn" {
     var model = "m".*;
     const user: types.UserTurn = .{ .text = @constCast("work") };
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-    try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 1) }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 1) }, null, .{}, .keep);
     try testing.expect(try s.markYielded());
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
@@ -16381,7 +16299,7 @@ test "an old-format continuation, marked without extends, replays as one turn" {
 
     const c = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     c.setContinuesYielded(&types.ExecutionMemory{}, 0);
-    try c.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 2) }, .{});
+    try c.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 2) }, null, .{}, .keep);
     try c.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = try stepsUpTo(a, 2) } } }, types.ConversationLanguage.default());
     c.close();
 
@@ -16440,7 +16358,7 @@ fn writeNotesScenario(t: *TestHome, a: Allocator, copy: bool) ![]u8 {
     };
     const empty: types.ExecutionMemory = .{};
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-    try s.appendProgress(user, first, .{});
+    try s.appendProgressWithRecord(user, first, null, .{}, .keep);
     try testing.expect(try s.markYielded());
     const id = try testing.allocator.dupe(u8, s.id());
     errdefer testing.allocator.free(id);
@@ -16448,7 +16366,7 @@ fn writeNotesScenario(t: *TestHome, a: Allocator, copy: bool) ![]u8 {
 
     const c = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     c.setContinuesYielded(if (copy) &empty else &first, 0);
-    try c.appendProgress(user, second, .{});
+    try c.appendProgressWithRecord(user, second, null, .{}, .keep);
     try testing.expect(try c.markYielded());
     c.close();
 
@@ -16483,7 +16401,7 @@ test "a yielded newest turn comes back whole on resume" {
     defer t.deinit();
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     try testing.expect(try s.markYielded());
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
@@ -16504,7 +16422,7 @@ test "a recovery status saved after the yield marker leaves the turn yielded" {
     defer t.deinit();
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     try testing.expect(try s.markYielded());
     try s.saveModelRecovery(.{ .kind = .failed, .attempt = 1, .failure = .rate_limited });
     const id = try testing.allocator.dupe(u8, s.id());
@@ -16527,7 +16445,7 @@ test "the turn that continues a yielded one takes its place on resume" {
     defer t.deinit();
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     try testing.expect(try s.markYielded());
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
@@ -16535,7 +16453,7 @@ test "the turn that continues a yielded one takes its place on resume" {
 
     const c = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     c.setContinuesYielded(&types.ExecutionMemory{}, 0);
-    try c.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try c.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     try c.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("work") }, .assistant = @constCast("done") } }, types.ConversationLanguage.default());
     c.close();
 
@@ -16553,7 +16471,7 @@ test "a continuing turn's start capture does not bring the yielded turn back (D9
     defer t.deinit();
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     try testing.expect(try s.markYielded());
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
@@ -16563,7 +16481,7 @@ test "a continuing turn's start capture does not bring the yielded turn back (D9
     c.setContinuesYielded(&types.ExecutionMemory{}, 0);
     // Held: the turn is not open yet, so the capture goes with its first line.
     try testing.expect(!try saveCapture(c, capture_start_a, .start));
-    try c.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try c.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     try commitCaptured(c, .{ .assistant = .{ .user = .{ .text = @constCast("work") }, .assistant = @constCast("done") } }, types.ConversationLanguage.default());
     c.close();
 
@@ -16587,7 +16505,7 @@ test "a yielded turn stays when the next turn is another prompt" {
     defer t.deinit();
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     try testing.expect(try s.markYielded());
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
@@ -16615,7 +16533,7 @@ test "a closed turn without the yield marker does not come back as yielded" {
     defer t.deinit();
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
     s.close();
@@ -16635,7 +16553,7 @@ test "the turn that continues a closed one takes its place on resume" {
     defer t.deinit();
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
     s.close();
@@ -16644,7 +16562,7 @@ test "the turn that continues a closed one takes its place on resume" {
     var restored = try c.restore(testing.allocator);
     defer restored.deinit(testing.allocator);
     c.setContinuesYielded(&restored.history[restored.history.len - 1].interrupted.execution, 0);
-    try c.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try c.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     try c.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("work") }, .assistant = @constCast("done") } }, types.ConversationLanguage.default());
     c.close();
 
@@ -16699,7 +16617,7 @@ test "the turn that continues a crashed one, with a call left running, keeps tha
     };
     const execution: types.ExecutionMemory = .{ .tool_steps = &steps };
     c.setContinuesYielded(&crashed.execution, 0);
-    try c.appendProgress(.{ .text = @constCast("build it") }, execution, .{});
+    try c.appendProgressWithRecord(.{ .text = @constCast("build it") }, execution, null, .{}, .keep);
     // As the app saves it: the results' files while the turn runs, then the commit.
     var turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("build it") }, .assistant = @constCast("done"), .execution = execution } };
     try c.prepareTurn(&turn);
@@ -16767,7 +16685,7 @@ test "a continuation that fails leaves the stopped turn for a retry, the next pr
         var model = "m".*;
         const user: types.UserTurn = .{ .text = @constCast("work") };
         const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-        try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, steps) }, .{});
+        try s.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, steps) }, null, .{}, .keep);
         const id = try testing.allocator.dupe(u8, s.id());
         defer testing.allocator.free(id);
         s.close();
@@ -16779,7 +16697,7 @@ test "a continuation that fails leaves the stopped turn for a retry, the next pr
         c.setContinuesYielded(&restored.history[0].interrupted.execution, 0);
         try c.beginTurn();
         // The continuation streams its prompt and a new step, then its commit fails.
-        try c.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, steps + 1) }, .{});
+        try c.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, steps + 1) }, null, .{}, .keep);
         defer types.freeHistoryTurn(testing.allocator, stopped);
         c.endFailedContinuation();
         try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, superseded_type));
@@ -16812,7 +16730,7 @@ test "a give-up whose close cannot be written leaves the next prompt its own tur
     var model = "m".*;
     const user: types.UserTurn = .{ .text = @constCast("work") };
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-    try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 1) }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 1) }, null, .{}, .keep);
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
     s.close();
@@ -16828,7 +16746,7 @@ test "a give-up whose close cannot be written leaves the next prompt its own tur
         stopped_json = try historyJson(a, &stopped);
         c.setContinuesYielded(&restored.history[0].interrupted.execution, 0);
         try c.beginTurn();
-        try c.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 2) }, .{});
+        try c.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 2) }, null, .{}, .keep);
         // The give-up's close cannot be written, so its turn stays open for the next write to close.
         failing.fail_index = failing.alloc_index;
         c.endFailedContinuation();
@@ -16836,7 +16754,7 @@ test "a give-up whose close cannot be written leaves the next prompt its own tur
         try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, id, superseded_type));
         // A new prompt, whose first write closes the continuation's turn.
         try c.beginTurn();
-        try c.appendProgress(.{ .text = @constCast("next") }, .{}, .{});
+        try c.appendProgressWithRecord(.{ .text = @constCast("next") }, .{}, null, .{}, .keep);
         try c.commitTurn(assistantTurn("next", "2"), types.ConversationLanguage.default());
     }
 
@@ -16878,7 +16796,7 @@ test "a continuation that compacts and then fails leaves its stopped turn whole,
         const steps: usize = if (case == .cut_copy) 0 else 2;
         const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
         try commitPlainTurn(s, "first");
-        try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, steps) }, .{});
+        try s.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, steps) }, null, .{}, .keep);
         const id = try testing.allocator.dupe(u8, s.id());
         defer testing.allocator.free(id);
         s.close();
@@ -16891,7 +16809,7 @@ test "a continuation that compacts and then fails leaves its stopped turn whole,
         try c.beginTurn();
         // The continuation reads the notice, as steering after the stopped steps.
         var notice = [_]types.PersistedSteering{.{ .text = @constCast("notice"), .after_tool_step_count = steps }};
-        try c.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, steps + 1), .steering = &notice }, .{});
+        try c.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, steps + 1), .steering = &notice }, null, .{}, .keep);
         // fx's history without the stopped turn holds the first turn only: the
         // compaction keeps it, or cuts the continuation's first step and notice
         // as fx does live.
@@ -16921,7 +16839,7 @@ test "a continuation that compacts and then fails leaves its stopped turn whole,
         try c2.beginTurn();
         var second_notice = [_]types.PersistedSteering{.{ .text = @constCast("notice"), .after_tool_step_count = steps }};
         const chain: types.ExecutionMemory = .{ .tool_steps = try stepsUpTo(a, steps + 1), .steering = &second_notice };
-        try c2.appendProgress(user, chain, .{});
+        try c2.appendProgressWithRecord(user, chain, null, .{}, .keep);
         try c2.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = chain } }, types.ConversationLanguage.default());
         c2.close();
 
@@ -16955,10 +16873,10 @@ test "a given-up continuation of a turn that crashed twice, or that a compaction
         const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
         try commitPlainTurn(s, "first");
         switch (case) {
-            .two_crashes => try s.appendProgress(user, .{ .tool_steps = steps[0..1] }, .{}),
+            .two_crashes => try s.appendProgressWithRecord(user, .{ .tool_steps = steps[0..1] }, null, .{}, .keep),
             // A compaction inside the turn's run takes its first two steps out of fx's view.
             .cut_before => {
-                try s.appendProgress(user, .{ .tool_steps = steps[0..3] }, .{});
+                try s.appendProgressWithRecord(user, .{ .tool_steps = steps[0..3] }, null, .{}, .keep);
                 try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1, .tool_steps = 2 });
             },
         }
@@ -16973,7 +16891,7 @@ test "a given-up continuation of a turn that crashed twice, or that a compaction
             defer first_read.deinit(testing.allocator);
             hop.setContinuesYielded(&first_read.history[1].interrupted.execution, crashes);
             try hop.beginTurn();
-            try hop.appendProgress(user, .{ .tool_steps = steps[0..2] }, .{});
+            try hop.appendProgressWithRecord(user, .{ .tool_steps = steps[0..2] }, null, .{}, .keep);
             hop.close();
             crashes += 1;
         }
@@ -16991,7 +16909,7 @@ test "a given-up continuation of a turn that crashed twice, or that a compaction
             .two_crashes => steps[0..3],
             .cut_before => steps[2..4],
         };
-        try c.appendProgress(user, .{ .tool_steps = run }, .{});
+        try c.appendProgressWithRecord(user, .{ .tool_steps = run }, null, .{}, .keep);
         // Nothing before the stopped turn is kept, so the compaction cuts its chain.
         const turns_before: usize = if (case == .two_crashes) 1 else 0;
         try c.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 2 }, true, .{ .turns = turns_before, .tool_steps = 1 });
@@ -17026,7 +16944,7 @@ test "a given-up continuation whose log turn a mismatch wrote again after its co
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try commitPlainTurn(s, "first");
     // A compaction inside the turn's run takes its first two steps out of fx's view.
-    try s.appendProgress(user, .{ .tool_steps = steps[0..3] }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = steps[0..3] }, null, .{}, .keep);
     try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1, .tool_steps = 2 });
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
@@ -17040,7 +16958,7 @@ test "a given-up continuation whose log turn a mismatch wrote again after its co
     const cut_before_continuation = c.trim;
     c.setContinuesYielded(&restored.history[1].interrupted.execution, 1);
     try c.beginTurn();
-    try c.appendProgress(user, .{ .tool_steps = steps[2..4] }, .{});
+    try c.appendProgressWithRecord(user, .{ .tool_steps = steps[2..4] }, null, .{}, .keep);
     try c.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 2 }, true, .{ .turns = 0, .tool_steps = 1 });
     // The run's last call reads back changed, so the log turn is written
     // again in full under a new number, after the compaction line.
@@ -17048,7 +16966,7 @@ test "a given-up continuation whose log turn a mismatch wrote again after its co
     const calls = try a.dupe(types.ToolCall, changed[1].tool_calls);
     calls[0].arguments_json = "{\"path\":\"changed\"}";
     changed[1].tool_calls = calls;
-    try c.appendProgress(user, .{ .tool_steps = changed }, .{});
+    try c.appendProgressWithRecord(user, .{ .tool_steps = changed }, null, .{}, .keep);
     c.endFailedContinuation();
     try testing.expectEqualDeep(cut_before_continuation, c.trim);
     const stopped_json = try historyJson(a, &stopped);
@@ -17083,7 +17001,7 @@ test "a summary read while a stopped turn waits keeps its place, and a turn fx d
         const steps = try stepsUpTo(a, 2);
         const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
         try commitPlainTurn(s, "first");
-        try s.appendProgress(stopped_user, .{ .tool_steps = steps[0..1] }, .{});
+        try s.appendProgressWithRecord(stopped_user, .{ .tool_steps = steps[0..1] }, null, .{}, .keep);
         const id = try testing.allocator.dupe(u8, s.id());
         defer testing.allocator.free(id);
         s.close();
@@ -17092,7 +17010,7 @@ test "a summary read while a stopped turn waits keeps its place, and a turn fx d
         var restored = try c.restore(testing.allocator);
         defer restored.deinit(testing.allocator);
         // A new prompt compacts as it starts, keeping the stopped turn.
-        try c.appendProgress(next_user, .{}, .{});
+        try c.appendProgressWithRecord(next_user, .{}, null, .{}, .keep);
         try c.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1 });
         switch (case) {
             .next_turn_stays => try c.commitTurn(.{ .assistant = .{ .user = next_user, .assistant = @constCast("next done") } }, types.ConversationLanguage.default()),
@@ -17101,7 +17019,7 @@ test "a summary read while a stopped turn waits keeps its place, and a turn fx d
                 try c.dropOpenTurn("dropped_failure");
                 c.setContinuesYielded(&restored.history[1].interrupted.execution, 1);
                 try c.beginTurn();
-                try c.appendProgress(stopped_user, .{ .tool_steps = steps }, .{});
+                try c.appendProgressWithRecord(stopped_user, .{ .tool_steps = steps }, null, .{}, .keep);
                 if (case == .next_turn_dropped) try c.commitTurn(.{ .assistant = .{ .user = stopped_user, .assistant = @constCast("done"), .execution = .{ .tool_steps = steps } } }, types.ConversationLanguage.default());
             },
         }
@@ -17169,14 +17087,14 @@ test "a summary read inside a continuation that fx gives up comes after the stop
     const user: types.UserTurn = .{ .text = @constCast("work") };
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try commitPlainTurn(s, "first");
-    try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 1) }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 1) }, null, .{}, .keep);
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
     s.close();
 
     // The continuation compacts inside, and then fx gives it up.
     const c = try resumeContinuingStopped(&t, id);
-    try c.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 2) }, .{});
+    try c.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 2) }, null, .{}, .keep);
     try c.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1 });
     c.endFailedContinuation();
     c.close();
@@ -17204,13 +17122,13 @@ test "a continuation that compacts inside and commits reads back as one turn aft
     const user: types.UserTurn = .{ .text = @constCast("work") };
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try commitPlainTurn(s, "first");
-    try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 1) }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 1) }, null, .{}, .keep);
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
     s.close();
 
     const c = try resumeContinuingStopped(&t, id);
-    try c.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 2) }, .{});
+    try c.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 2) }, null, .{}, .keep);
     try c.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1, .tool_steps = 1 });
     try c.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = try stepsUpTo(a, 3) } } }, types.ConversationLanguage.default());
     c.close();
@@ -17231,7 +17149,7 @@ test "a closed turn stays when the next turn is another prompt" {
     defer t.deinit();
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
     s.close();
@@ -17258,7 +17176,7 @@ test "a closed turn continued twice replays as one turn" {
     defer t.deinit();
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
     s.close();
@@ -17268,7 +17186,7 @@ test "a closed turn continued twice replays as one turn" {
     var first_restored = try first.restore(testing.allocator);
     defer first_restored.deinit(testing.allocator);
     first.setContinuesYielded(&first_restored.history[0].interrupted.execution, 0);
-    try first.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try first.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     first.close();
 
     const second = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
@@ -17276,7 +17194,7 @@ test "a closed turn continued twice replays as one turn" {
     defer second_restored.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), second_restored.history.len);
     second.setContinuesYielded(&second_restored.history[0].interrupted.execution, 0);
-    try second.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try second.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     try second.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("work") }, .assistant = @constCast("done") } }, types.ConversationLanguage.default());
     second.close();
 
@@ -17330,7 +17248,7 @@ test "a compaction before a continuation's turn is on disk keeps the steps it ke
         // A compaction inside the turn covers its first three steps, and fx
         // dies with steps 4 to 6 in its view and a request made after step 5.
         const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-        try s.appendProgress(user, .{ .tool_steps = steps[0..4] }, .{});
+        try s.appendProgressWithRecord(user, .{ .tool_steps = steps[0..4] }, null, .{}, .keep);
         try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 0, .compaction_count = 1 }, true, .{ .turns = 0, .tool_steps = 3 });
         var first_calls = [_]types.ModelCallRecord{.{ .at_ms = 1, .provider = "gateway", .model = "m", .after_tool_step_count = 5 }};
         try s.appendProgressWithRecord(user, .{ .tool_steps = steps[3..6] }, .{ .tool_steps = steps, .model_calls = &first_calls }, .{}, .keep);
@@ -17384,7 +17302,7 @@ test "a cut inside a closed turn, then a continuation, restores the turn from th
     var summary = "summary".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try commitPlainTurn(s, "first");
-    try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 2) }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 2) }, null, .{}, .keep);
     try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1, .tool_steps = 1 });
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
@@ -17416,7 +17334,7 @@ test "a compaction inside a turn, or of whole turns, writes every line in the fi
         const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
         try commitPlainTurn(s, "first");
         const steps = try stepsUpTo(a, 2);
-        try s.appendProgress(user, .{ .tool_steps = steps }, .{});
+        try s.appendProgressWithRecord(user, .{ .tool_steps = steps }, null, .{}, .keep);
         const cut: types.ContextHistoryCut = switch (case) {
             .whole_turns => .{ .turns = 1 },
             .inside_turn => .{ .turns = 1, .tool_steps = 1 },
@@ -17440,7 +17358,6 @@ test "a compaction inside a turn, or of whole turns, writes every line in the fi
 }
 
 test "a compaction whose write may have landed reports the save as uncertain, and a reopen reads the log as it is" {
-    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
@@ -17537,7 +17454,7 @@ test "a continued turn keeps the continuation work id when merged with its yield
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     const old_user: types.UserTurn = .{ .text = @constCast("work"), .work_id = @constCast("work-old") };
-    try s.appendProgress(old_user, .{ .tool_steps = try stepsUpTo(a, 1) }, .{});
+    try s.appendProgressWithRecord(old_user, .{ .tool_steps = try stepsUpTo(a, 1) }, null, .{}, .keep);
     try testing.expect(try s.markYielded());
     const id = try closeForId(s);
     defer testing.allocator.free(id);
@@ -17574,7 +17491,7 @@ fn writeCutReference(t: *TestHome, a: Allocator, user: types.UserTurn) ![]u8 {
     var summary = "summary".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try commitPlainTurn(s, "first");
-    try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 2) }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 2) }, null, .{}, .keep);
     try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1, .tool_steps = 1 });
     try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = try stepsUpTo(a, 3) } } }, types.ConversationLanguage.default());
     const id = try testing.allocator.dupe(u8, s.id());
@@ -17594,14 +17511,14 @@ test "a cut that keeps a twice-continued turn whole restores every step" {
     var summary = "summary".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try commitPlainTurn(s, "first");
-    try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 1) }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 1) }, null, .{}, .keep);
     try testing.expect(try s.markYielded());
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
     s.close();
 
     const second = try resumeContinuing(&t, id);
-    try second.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 2) }, .{});
+    try second.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 2) }, null, .{}, .keep);
     try testing.expect(try second.markYielded());
     second.close();
 
@@ -17633,14 +17550,14 @@ test "a cut inside a continuation restores the turn from the cut" {
     var summary = "summary".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try commitPlainTurn(s, "first");
-    try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 1) }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 1) }, null, .{}, .keep);
     try testing.expect(try s.markYielded());
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
     s.close();
 
     const c = try resumeContinuing(&t, id);
-    try c.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 2) }, .{});
+    try c.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 2) }, null, .{}, .keep);
     try c.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1, .tool_steps = 1 });
     try c.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = try stepsUpTo(a, 3) } } }, types.ConversationLanguage.default());
     c.close();
@@ -17663,7 +17580,7 @@ test "a cut inside the yielded turn, then a continuation, restores the turn from
     var summary = "summary".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try commitPlainTurn(s, "first");
-    try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 2) }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 2) }, null, .{}, .keep);
     try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1, .tool_steps = 1 });
     try testing.expect(try s.markYielded());
     const id = try testing.allocator.dupe(u8, s.id());
@@ -17748,7 +17665,7 @@ test "a turn a compaction cut inside counts as kept when it kept steps from befo
         // kept the second raw, then the turn went on after it.
         const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
         try commitPlainTurn(s, "first");
-        try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 2) }, .{});
+        try s.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 2) }, null, .{}, .keep);
         try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1, .tool_steps = 1 });
         switch (ending) {
             .completed => try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = try stepsUpTo(a, 3) } } }, types.ConversationLanguage.default()),
@@ -17772,7 +17689,7 @@ test "a turn a compaction cut inside counts as kept when it kept steps from befo
     const running = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try commitPlainTurn(running, "first");
     const second_call: types.ToolCall = .{ .id = "call_2", .name = "read_file", .arguments_json = "{}" };
-    try running.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 1) }, .{ .calls = &.{second_call}, .assistant = "step 2" });
+    try running.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 1) }, null, .{ .calls = &.{second_call}, .assistant = "step 2" }, .keep);
     try running.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1, .tool_steps = 1 });
     try running.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = try stepsUpTo(a, 3) } } }, types.ConversationLanguage.default());
     const running_id = try testing.allocator.dupe(u8, running.id());
@@ -17787,7 +17704,7 @@ test "a turn a compaction cut inside counts as kept when it kept steps from befo
     const both = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try commitPlainTurn(both, "first");
     try commitPlainTurn(both, "second");
-    try both.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 1) }, .{});
+    try both.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 1) }, null, .{}, .keep);
     try both.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1 });
     try both.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = try stepsUpTo(a, 2) } } }, types.ConversationLanguage.default());
     const both_id = try testing.allocator.dupe(u8, both.id());
@@ -17815,7 +17732,7 @@ test "a turn whose saved steps the compaction covered, or that saved only its me
         // summary.
         const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
         try commitPlainTurn(s, "first");
-        try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, saved_steps) }, .{});
+        try s.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, saved_steps) }, null, .{}, .keep);
         try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1, .tool_steps = saved_steps });
         try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = try stepsUpTo(a, 2) } } }, types.ConversationLanguage.default());
         const id = try testing.allocator.dupe(u8, s.id());
@@ -17831,7 +17748,7 @@ test "a turn whose saved steps the compaction covered, or that saved only its me
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try commitPlainTurn(s, "first");
     const first_call: types.ToolCall = .{ .id = "call_1", .name = "read_file", .arguments_json = "{}" };
-    try s.appendProgress(user, .{}, .{ .calls = &.{first_call}, .assistant = "step 1" });
+    try s.appendProgressWithRecord(user, .{}, null, .{ .calls = &.{first_call}, .assistant = "step 1" }, .keep);
     try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1, .tool_steps = 1 });
     try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = try stepsUpTo(a, 2) } } }, types.ConversationLanguage.default());
     const id = try testing.allocator.dupe(u8, s.id());
@@ -17855,7 +17772,7 @@ test "a turn that yielded right before a compaction that kept it counts as kept"
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try commitPlainTurn(s, "first");
     try commitPlainTurn(s, "second");
-    try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 1) }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 1) }, null, .{}, .keep);
     try testing.expect(try s.markYielded());
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
@@ -17887,7 +17804,7 @@ test "a cut that covers every turn after a continuation keeps none" {
     var summary = "summary".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try commitPlainTurn(s, "first");
-    try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 1) }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 1) }, null, .{}, .keep);
     try testing.expect(try s.markYielded());
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
@@ -17931,7 +17848,7 @@ test "a continuation leaves one turn number per history turn" {
     const user: types.UserTurn = .{ .text = @constCast("work") };
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try commitPlainTurn(s, "first");
-    try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 1) }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 1) }, null, .{}, .keep);
     try testing.expect(try s.markYielded());
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
@@ -17989,10 +17906,10 @@ fn restoredKept(t: *TestHome, a: Allocator, id: []const u8) !Kept {
 /// starts its fresh copy. Returns the session, open on the copy; the caller ends it.
 fn supersedeAfterCut(t: *TestHome, a: Allocator, user: types.UserTurn, id: []const u8) !*Session {
     const c = try resumeContinuing(t, id);
-    try c.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 3) }, .{});
+    try c.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 3) }, null, .{}, .keep);
     var summary = "summary".*;
     try c.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1, .tool_steps = 1 });
-    try c.appendProgress(user, .{ .tool_steps = (try stepsUpTo(a, 3))[1..] }, .{});
+    try c.appendProgressWithRecord(user, .{ .tool_steps = (try stepsUpTo(a, 3))[1..] }, null, .{}, .keep);
     return c;
 }
 
@@ -18005,9 +17922,9 @@ fn writeSupersededReference(t: *TestHome, a: Allocator, user: types.UserTurn) ![
     var summary = "summary".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try commitPlainTurn(s, "first");
-    try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 2) }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 2) }, null, .{}, .keep);
     try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1, .tool_steps = 1 });
-    try s.appendProgress(user, .{ .tool_steps = (try stepsUpTo(a, 3))[1..] }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = (try stepsUpTo(a, 3))[1..] }, null, .{}, .keep);
     try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = (try stepsUpTo(a, 3))[1..] } } }, types.ConversationLanguage.default());
     const id = try testing.allocator.dupe(u8, s.id());
     s.close();
@@ -18020,7 +17937,7 @@ fn writeYieldedTwo(t: *TestHome, a: Allocator, user: types.UserTurn) ![]u8 {
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try commitPlainTurn(s, "first");
-    try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 2) }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 2) }, null, .{}, .keep);
     try testing.expect(try s.markYielded());
     const id = try testing.allocator.dupe(u8, s.id());
     s.close();
@@ -18087,7 +18004,7 @@ fn writeCutCopy(t: *TestHome, a: Allocator, user: types.UserTurn, at_stream: boo
     errdefer s.close();
     try commitPlainTurn(s, "first");
     const steps = try stepsUpTo(a, 3);
-    try s.appendProgress(user, .{ .tool_steps = steps[0..1] }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = steps[0..1] }, null, .{}, .keep);
     try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1, .tool_steps = 1 });
     const drifted = try a.dupe(types.ToolExecutionStep, steps);
     drifted[0].tool_calls = try a.dupe(types.ToolCall, &.{.{ .id = steps[0].tool_calls[0].id, .name = "read_file", .arguments_json = "{\"path\":\"other\"}" }});
@@ -18205,14 +18122,14 @@ test "a turn that supersedes a failed turn the compaction kept is not its copy, 
     try commitPlainTurn(s, "first");
     // Turn 2 saves two steps and a capture, and the cut keeps its second
     // step; then turn 2 fails, and the next turn supersedes it.
-    const failed = s.beginCaptureTurn();
-    try s.appendProgress(.{ .text = @constCast("work") }, .{ .tool_steps = try stepsUpTo(a, 2) }, .{});
+    const failed = s.beginCaptureTurnKeeping(null);
+    try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{ .tool_steps = try stepsUpTo(a, 2) }, null, .{}, .keep);
     try testing.expect(try s.saveWorkspaceCapture(failed, capture_start_a, .start));
     try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1, .tool_steps = 1 });
     const next = s.beginCaptureTurnKeeping(null);
     const other: types.UserTurn = .{ .text = @constCast("other") };
     // Its call ids repeat turn 2's, as a test's do.
-    try s.appendProgress(other, .{ .tool_steps = try stepsUpTo(a, 2) }, .{});
+    try s.appendProgressWithRecord(other, .{ .tool_steps = try stepsUpTo(a, 2) }, null, .{}, .keep);
     _ = try s.saveWorkspaceCapture(next, capture_end_b, .end);
     try s.commitTurnWithCaptures(.{ .assistant = .{ .user = other, .assistant = @constCast("done"), .execution = .{ .tool_steps = try stepsUpTo(a, 2) } } }, language, next);
     const id = try testing.allocator.dupe(u8, s.id());
@@ -18247,7 +18164,7 @@ test "a continuation in the copy format of a turn that yielded before a compacti
     try compacting.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, false, .{ .turns = 1 });
     compacting.close();
     const c = try resumeContinuing(&t, id);
-    try c.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 3) }, .{});
+    try c.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 3) }, null, .{}, .keep);
     try c.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = (try stepsUpTo(a, 3))[1..] } } }, types.ConversationLanguage.default());
     c.close();
     try expectLastItem(&t, id, continued_type, "{}");
@@ -18308,10 +18225,10 @@ test "a fresh copy counts as kept when the step it kept from before the summary 
     // matches the stream, so turn 2 is superseded and its copy holds them.
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try commitPlainTurn(s, "first");
-    try s.appendProgress(user, .{ .tool_steps = try a.dupe(types.ToolExecutionStep, &.{ tools[0], reply }) }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = try a.dupe(types.ToolExecutionStep, &.{ tools[0], reply }) }, null, .{}, .keep);
     try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1, .tool_steps = 1 });
     const view = try a.dupe(types.ToolExecutionStep, &.{ reply, tools[2] });
-    try s.appendProgress(user, .{ .tool_steps = view }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = view }, null, .{}, .keep);
     try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = view } } }, types.ConversationLanguage.default());
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
@@ -18353,7 +18270,7 @@ test "a fresh copy counts as kept when a reply without tool calls is the only st
     // tool step.
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try commitPlainTurn(s, "first");
-    try s.appendProgress(user, .{ .tool_steps = try a.dupe(types.ToolExecutionStep, &.{reply}) }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = try a.dupe(types.ToolExecutionStep, &.{reply}) }, null, .{}, .keep);
     try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1 });
     try s.commitTurn(.{ .assistant = .{
         .user = user,
@@ -18394,14 +18311,14 @@ test "a turn that supersedes a failed kept turn with a reply is its copy only wi
         // then turn 2 fails, and the next turn supersedes it.
         const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
         try commitPlainTurn(s, "first");
-        const failed = s.beginCaptureTurn();
-        try s.appendProgress(.{ .text = @constCast("work") }, .{ .tool_steps = try a.dupe(types.ToolExecutionStep, &.{reply}) }, .{});
+        const failed = s.beginCaptureTurnKeeping(null);
+        try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{ .tool_steps = try a.dupe(types.ToolExecutionStep, &.{reply}) }, null, .{}, .keep);
         try testing.expect(try s.saveWorkspaceCapture(failed, capture_start_a, .start));
         try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1 });
         const later = s.beginCaptureTurnKeeping(null);
         const user: types.UserTurn = .{ .text = @constCast(next.prompt) };
         const steps = try a.dupe(types.ToolExecutionStep, &.{next.reply});
-        try s.appendProgress(user, .{ .tool_steps = steps }, .{});
+        try s.appendProgressWithRecord(user, .{ .tool_steps = steps }, null, .{}, .keep);
         _ = try s.saveWorkspaceCapture(later, capture_end_b, .end);
         try s.commitTurnWithCaptures(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = steps } } }, language, later);
         const id = try testing.allocator.dupe(u8, s.id());
@@ -18440,14 +18357,14 @@ test "a fresh copy counts as kept when the reply it kept from before the summary
         // No call follows it, so only the reply can make that turn its copy.
         const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
         try commitPlainTurn(s, "first");
-        const failed = s.beginCaptureTurn();
-        try s.appendProgress(user, .{}, .{});
+        const failed = s.beginCaptureTurnKeeping(null);
+        try s.appendProgressWithRecord(user, .{}, null, .{}, .keep);
         const pending = try encodePiece(a, .{ .assistant = .{ .text = "done", .provider_replay = reply } });
         _ = try s.write(&.{.{ .item = try s.item(a, .assistant, pending) }});
         try testing.expect(try s.saveWorkspaceCapture(failed, capture_start_a, .start));
         try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 1, .compaction_count = 1 }, true, .{ .turns = 1 });
         const later = s.beginCaptureTurnKeeping(null);
-        try s.appendProgress(user, .{}, .{});
+        try s.appendProgressWithRecord(user, .{}, null, .{}, .keep);
         _ = try s.saveWorkspaceCapture(later, capture_end_b, .end);
         try s.commitTurnWithCaptures(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{}, .provider_replay = next.reply } }, language, later);
         const id = try testing.allocator.dupe(u8, s.id());
@@ -18475,7 +18392,7 @@ fn expectLines(expected: []const []const u8, actual: []const []const u8) !void {
 /// Saves a capture for `s`'s current capture turn, beginning one when none
 /// is open, as a host does at a turn's start.
 fn saveCapture(s: *Session, payload: []const u8, place: Session.CapturePlace) !bool {
-    const turn: Session.CaptureTurn = if (s.capture_turn == 0) s.beginCaptureTurn() else @fromBackingInt(s.capture_turn);
+    const turn: Session.CaptureTurn = if (s.capture_turn == 0) s.beginCaptureTurnKeeping(null) else @fromBackingInt(s.capture_turn);
     return s.saveWorkspaceCapture(turn, payload, place);
 }
 
@@ -18568,7 +18485,7 @@ test "workspace capture: a failed commit with no retry loses its captures to the
         const s = try Session.create(failing.allocator(), &t.store, "/w", .app, testSeed(&model));
         defer s.close();
         try testing.expect(!try saveCapture(s, capture_start_a, .start));
-        try s.appendProgress(one, .{}, .{});
+        try s.appendProgressWithRecord(one, .{}, null, .{}, .keep);
         try testing.expect(!try saveCapture(s, capture_end_a, .end));
         failing.fail_index = failing.alloc_index + extra;
         const result = commitCaptured(s, .{ .assistant = .{ .user = one, .assistant = @constCast("done") } }, language);
@@ -18580,8 +18497,8 @@ test "workspace capture: a failed commit with no retry loses its captures to the
         };
         // The host goes on with the same session, as `commitV2HistoryTurn`
         // and ACP's prompt do after a failed save, and begins the next turn.
-        if (!committed) _ = s.beginCaptureTurn();
-        try s.appendProgress(two, .{}, .{});
+        if (!committed) _ = s.beginCaptureTurnKeeping(null);
+        try s.appendProgressWithRecord(two, .{}, null, .{}, .keep);
         try testing.expect(!try saveCapture(s, capture_end_b, .end));
         try commitCaptured(s, .{ .assistant = .{ .user = two, .assistant = @constCast("ok") } }, language);
         const lines = try turnLines(a, t.store.manager, s.id());
@@ -18609,8 +18526,8 @@ test "workspace capture: a capture for a turn that has closed is dropped, never 
     const language = types.ConversationLanguage.default();
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     defer s.close();
-    const first = s.beginCaptureTurn();
-    try s.appendProgress(.{ .text = @constCast("one") }, .{}, .{});
+    const first = s.beginCaptureTurnKeeping(null);
+    try s.appendProgressWithRecord(.{ .text = @constCast("one") }, .{}, null, .{}, .keep);
     try testing.expect(try s.saveWorkspaceCapture(first, capture_start_a, .start));
     try commitCaptured(s, assistantTurn("one", "1"), language);
     // Late: its turn has closed.
@@ -18620,10 +18537,10 @@ test "workspace capture: a capture for a turn that has closed is dropped, never 
 
     // The next turn's token, taken before the turn is on disk, stays good
     // once it is.
-    const second = s.beginCaptureTurn();
+    const second = s.beginCaptureTurnKeeping(null);
     try testing.expect(second != first);
     try testing.expect(!try s.saveWorkspaceCapture(second, capture_start_b, .start));
-    try s.appendProgress(.{ .text = @constCast("two") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("two") }, .{}, null, .{}, .keep);
     try testing.expect(!try s.saveWorkspaceCapture(second, capture_end_b, .end));
     try commitCaptured(s, assistantTurn("two", "2"), language);
     try expectLines(&.{
@@ -18654,7 +18571,7 @@ test "workspace capture: an ended turn kept by the next keeps its captures for i
     const language = types.ConversationLanguage.default();
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     defer s.close();
-    const first = s.beginCaptureTurn();
+    const first = s.beginCaptureTurnKeeping(null);
     try testing.expect(!try s.saveWorkspaceCapture(first, capture_start_a, .start));
     try testing.expect(!try s.saveWorkspaceCapture(first, capture_end_a, .end));
     // The first turn's end is taken; the next begins before its commit.
@@ -18697,8 +18614,8 @@ test "workspace capture: in the app's order, a kept ended turn and the next each
     defer s.close();
     const one: types.UserTurn = .{ .text = @constCast("one") };
     const two: types.UserTurn = .{ .text = @constCast("two") };
-    const first = s.beginCaptureTurn();
-    try s.appendProgress(one, .{}, .{});
+    const first = s.beginCaptureTurnKeeping(null);
+    try s.appendProgressWithRecord(one, .{}, null, .{}, .keep);
     try testing.expect(try s.saveWorkspaceCapture(first, capture_start_a, .start));
     try testing.expect(!try s.saveWorkspaceCapture(first, capture_end_a, .end));
     // The next prompt begins while the UI still draws the first answer: its
@@ -18707,9 +18624,9 @@ test "workspace capture: in the app's order, a kept ended turn and the next each
     try testing.expect(!try s.saveWorkspaceCapture(second, capture_start_b, .start));
     // Its stream replaces the first turn's open turn, then the UI's late
     // commit of the first turn replaces the second's.
-    try s.appendProgress(two, .{}, .{});
+    try s.appendProgressWithRecord(two, .{}, null, .{}, .keep);
     try s.commitTurnWithCaptures(.{ .assistant = .{ .user = one, .assistant = @constCast("1") } }, language, first);
-    try s.appendProgress(two, .{}, .{});
+    try s.appendProgressWithRecord(two, .{}, null, .{}, .keep);
     try testing.expect(!try s.saveWorkspaceCapture(second, capture_end_b, .end));
     try s.commitTurnWithCaptures(.{ .assistant = .{ .user = two, .assistant = @constCast("2") } }, language, second);
     try expectLines(&.{
@@ -18751,7 +18668,7 @@ test "workspace capture: at most one ended turn waits, so a third turn drops the
     const language = types.ConversationLanguage.default();
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     defer s.close();
-    const first = s.beginCaptureTurn();
+    const first = s.beginCaptureTurnKeeping(null);
     _ = try s.saveWorkspaceCapture(first, capture_start_a, .start);
     _ = try s.saveWorkspaceCapture(first, capture_end_a, .end);
     const second = s.beginCaptureTurnKeeping(first);
@@ -18782,13 +18699,13 @@ test "workspace capture: a turn abandoned before its end is still dropped and su
     const language = types.ConversationLanguage.default();
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     defer s.close();
-    const first = s.beginCaptureTurn();
-    try s.appendProgress(.{ .text = @constCast("one") }, .{}, .{});
+    const first = s.beginCaptureTurnKeeping(null);
+    try s.appendProgressWithRecord(.{ .text = @constCast("one") }, .{}, null, .{}, .keep);
     try testing.expect(try s.saveWorkspaceCapture(first, capture_start_a, .start));
     // No end was taken, so the host keeps nothing: the next turn drops the
     // first's captures and its open turn is superseded.
     const second = s.beginCaptureTurnKeeping(null);
-    try s.appendProgress(.{ .text = @constCast("two") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("two") }, .{}, null, .{}, .keep);
     _ = try s.saveWorkspaceCapture(second, capture_end_b, .end);
     try s.commitTurnWithCaptures(assistantTurn("two", "2"), language, second);
     try expectLines(&.{
@@ -18823,7 +18740,7 @@ test "workspace capture: a failed commit of a turn opened without a stream never
         var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
         const s = try Session.create(failing.allocator(), &t.store, "/w", .app, testSeed(&model));
         defer s.close();
-        const first = s.beginCaptureTurn();
+        const first = s.beginCaptureTurnKeeping(null);
         try testing.expect(!try s.saveWorkspaceCapture(first, capture_start_a, .start));
         try s.beginTurn();
         try testing.expect(!try s.saveWorkspaceCapture(first, capture_end_a, .end));
@@ -18835,7 +18752,7 @@ test "workspace capture: a failed commit of a turn opened without a stream never
             failures += 1;
             break :blk false;
         };
-        const second = s.beginCaptureTurn();
+        const second = s.beginCaptureTurnKeeping(null);
         try s.beginTurn();
         try testing.expect(try s.saveWorkspaceCapture(second, capture_start_b, .start));
         try testing.expect(!try s.saveWorkspaceCapture(second, capture_end_b, .end));
@@ -18872,9 +18789,9 @@ test "workspace capture: a turn that never reaches commitTurn loses its held cap
         var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
         const s = try Session.create(failing.allocator(), &t.store, "/w", .app, testSeed(&model));
         defer s.close();
-        const first = s.beginCaptureTurn();
+        const first = s.beginCaptureTurnKeeping(null);
         const one: types.UserTurn = .{ .text = @constCast("one") };
-        if (streams) try s.appendProgress(one, .{}, .{}) else try s.beginTurn();
+        if (streams) try s.appendProgressWithRecord(one, .{}, null, .{}, .keep) else try s.beginTurn();
         try testing.expect(try s.saveWorkspaceCapture(first, capture_start_a, .start));
         try testing.expect(!try s.saveWorkspaceCapture(first, capture_end_a, .end));
         // Storing the turn's tool result fails, so the host never commits it.
@@ -18885,11 +18802,11 @@ test "workspace capture: a turn that never reaches commitTurn loses its held cap
         failing.fail_index = std.math.maxInt(usize);
         try testing.expect(with_result.results[0].output_handle == null);
 
-        const second = s.beginCaptureTurn();
+        const second = s.beginCaptureTurnKeeping(null);
         try testing.expect(second != first);
         try testing.expectError(error.WorkspaceCaptureTurnClosed, s.saveWorkspaceCapture(first, capture_end_a, .end));
         const two: types.UserTurn = .{ .text = @constCast("two") };
-        if (streams) try s.appendProgress(two, .{}, .{}) else try s.beginTurn();
+        if (streams) try s.appendProgressWithRecord(two, .{}, null, .{}, .keep) else try s.beginTurn();
         try testing.expect(!try s.saveWorkspaceCapture(second, capture_end_b, .end));
         try commitCaptured(s, .{ .assistant = .{ .user = two, .assistant = @constCast("2") } }, language);
         const lines = try turnLines(a, t.store.manager, s.id());
@@ -18910,8 +18827,8 @@ test "workspace capture: a token never matches another Session's turn" {
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     const other = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     defer other.close();
-    const mine = s.beginCaptureTurn();
-    const theirs = other.beginCaptureTurn();
+    const mine = s.beginCaptureTurnKeeping(null);
+    const theirs = other.beginCaptureTurnKeeping(null);
     try testing.expect(mine != theirs);
     try testing.expectError(error.WorkspaceCaptureTurnClosed, other.saveWorkspaceCapture(mine, capture_start_a, .start));
     try commitCaptured(s, assistantTurn("one", "1"), types.ConversationLanguage.default());
@@ -18922,7 +18839,7 @@ test "workspace capture: a token never matches another Session's turn" {
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     defer r.close();
     try testing.expectError(error.WorkspaceCaptureTurnClosed, r.saveWorkspaceCapture(mine, capture_start_a, .start));
-    const resumed = r.beginCaptureTurn();
+    const resumed = r.beginCaptureTurnKeeping(null);
     try testing.expect(resumed != mine and resumed != theirs);
     try testing.expect(!try r.saveWorkspaceCapture(resumed, capture_start_a, .start));
 }
@@ -18941,7 +18858,7 @@ test "workspace capture: a compacted session gives the model the same messages a
         const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
         for ([_][]const u8{ "one", "two", "three" }) |prompt| {
             if (with_captures) _ = try saveCapture(s, capture_start_a, .start);
-            try s.appendProgress(.{ .text = @constCast(prompt) }, .{}, .{});
+            try s.appendProgressWithRecord(.{ .text = @constCast(prompt) }, .{}, null, .{}, .keep);
             if (with_captures) _ = try saveCapture(s, capture_end_a, .end);
             try commitCaptured(s, assistantTurn(prompt, "ok"), language);
         }
@@ -18949,10 +18866,10 @@ test "workspace capture: a compacted session gives the model the same messages a
         try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 2, .compaction_count = 1 }, false, .{ .turns = 2 });
         // A turn after the compaction, and one a crash leaves open.
         if (with_captures) _ = try saveCapture(s, capture_start_b, .start);
-        try s.appendProgress(.{ .text = @constCast("four") }, .{}, .{});
+        try s.appendProgressWithRecord(.{ .text = @constCast("four") }, .{}, null, .{}, .keep);
         if (with_captures) _ = try saveCapture(s, capture_end_b, .end);
         try commitCaptured(s, assistantTurn("four", "4"), language);
-        try s.appendProgress(.{ .text = @constCast("five") }, .{}, .{});
+        try s.appendProgressWithRecord(.{ .text = @constCast("five") }, .{}, null, .{}, .keep);
         if (with_captures) try testing.expect(try saveCapture(s, capture_start_b, .start));
         id.* = try a.dupe(u8, s.id());
         crashSession(s);
@@ -19000,12 +18917,12 @@ test "workspace capture: a start in a turn already on disk is written at once an
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     defer s.close();
     const user: types.UserTurn = .{ .text = @constCast("go") };
-    try s.appendProgress(user, .{}, .{});
+    try s.appendProgressWithRecord(user, .{}, null, .{}, .keep);
     try testing.expect(try saveCapture(s, capture_start_a, .start));
     try expectLines(&.{ "turn_started", "item user", "capture " ++ capture_start_a }, try turnLines(a, t.store.manager, s.id()));
     // The capture is no streamed piece: the next stream write and the
     // commit add only their own pieces.
-    try s.appendProgress(user, .{}, .{});
+    try s.appendProgressWithRecord(user, .{}, null, .{}, .keep);
     try commitCaptured(s, .{ .assistant = .{ .user = user, .assistant = @constCast("done") } }, types.ConversationLanguage.default());
     try expectLines(&.{
         "turn_started",
@@ -19034,7 +18951,7 @@ test "workspace capture: a start before the turn is on disk rides with the turn'
     try testing.expect(!try saveCapture(s, capture_start_b, .start));
     // Held in memory only: nothing is on disk yet.
     try testing.expect(!s.saved());
-    try s.appendProgress(.{ .text = @constCast("go") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("go") }, .{}, null, .{}, .keep);
     try expectLines(&.{
         "turn_started",
         "capture " ++ capture_start_a,
@@ -19049,7 +18966,7 @@ test "workspace capture: a start before the turn is on disk rides with the turn'
     try opened.beginTurn();
     try expectLines(&.{ "turn_started", "capture " ++ capture_start_a }, try turnLines(a, t.store.manager, opened.id()));
     // Written once: the stream that follows does not write it again.
-    try opened.appendProgress(.{ .text = @constCast("go") }, .{}, .{});
+    try opened.appendProgressWithRecord(.{ .text = @constCast("go") }, .{}, null, .{}, .keep);
     try expectLines(&.{ "turn_started", "capture " ++ capture_start_a, "item user" }, try turnLines(a, t.store.manager, opened.id()));
 }
 
@@ -19067,7 +18984,7 @@ test "workspace capture: ends join the closing batch before turn_committed or tu
 
     // A committed turn with two repositories.
     const user: types.UserTurn = .{ .text = @constCast("one") };
-    try s.appendProgress(user, .{}, .{});
+    try s.appendProgressWithRecord(user, .{}, null, .{}, .keep);
     try testing.expect(try saveCapture(s, capture_start_a, .start));
     try testing.expect(try saveCapture(s, capture_start_b, .start));
     try testing.expect(!try saveCapture(s, capture_end_a, .end));
@@ -19078,7 +18995,7 @@ test "workspace capture: ends join the closing batch before turn_committed or tu
 
     // A cancelled turn.
     const next: types.UserTurn = .{ .text = @constCast("two") };
-    try s.appendProgress(next, .{}, .{});
+    try s.appendProgressWithRecord(next, .{}, null, .{}, .keep);
     try testing.expect(!try saveCapture(s, capture_end_a, .end));
     try commitCaptured(s, .{ .interrupted = .{ .user = next, .terminal_reason = .cancelled } }, language);
 
@@ -19121,7 +19038,7 @@ test "workspace capture: a turn superseded for its own reasons writes its captur
     const a = arena.allocator();
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-    try s.appendProgress(.{ .text = @constCast("draft") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("draft") }, .{}, null, .{}, .keep);
     try testing.expect(try saveCapture(s, capture_start_a, .start));
     try testing.expect(!try saveCapture(s, capture_end_a, .end));
     try commitCaptured(s, assistantTurn("final", "answer"), types.ConversationLanguage.default());
@@ -19161,7 +19078,7 @@ test "workspace capture: a resumed session keeps its captures, and its history n
     const language = types.ConversationLanguage.default();
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     const user: types.UserTurn = .{ .text = @constCast("go") };
-    try s.appendProgress(user, .{}, .{});
+    try s.appendProgressWithRecord(user, .{}, null, .{}, .keep);
     _ = try saveCapture(s, capture_start_a, .start);
     _ = try saveCapture(s, capture_end_a, .end);
     try commitCaptured(s, .{ .assistant = .{ .user = user, .assistant = @constCast("done") } }, language);
@@ -19169,7 +19086,7 @@ test "workspace capture: a resumed session keeps its captures, and its history n
     s.close();
     // The same turn without captures, for the history it should give.
     const plain = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-    try plain.appendProgress(user, .{}, .{});
+    try plain.appendProgressWithRecord(user, .{}, null, .{}, .keep);
     try commitCaptured(plain, .{ .assistant = .{ .user = user, .assistant = @constCast("done") } }, language);
     const plain_id = try a.dupe(u8, plain.id());
     plain.close();
@@ -19196,7 +19113,7 @@ test "workspace capture: a resumed session keeps its captures, and its history n
 
     // The resumed session goes on, and every capture stays where it was.
     const again: types.UserTurn = .{ .text = @constCast("again") };
-    try r.appendProgress(again, .{}, .{});
+    try r.appendProgressWithRecord(again, .{}, null, .{}, .keep);
     try testing.expect(try saveCapture(r, capture_start_b, .start));
     try commitCaptured(r, .{ .assistant = .{ .user = again, .assistant = @constCast("ok") } }, language);
     try expectLines(&.{
@@ -19312,7 +19229,7 @@ test "workspace capture: a commit of an earlier turn never takes the captures of
     defer s.close();
     // ACP commits the interrupted turn of the previous prompt once the next
     // prompt has started (`src/acp/prompt.zig` `persistAcpHistoryTurn`).
-    const next = s.beginCaptureTurn();
+    const next = s.beginCaptureTurnKeeping(null);
     try testing.expect(!try s.saveWorkspaceCapture(next, capture_start_b, .start));
     try testing.expect(!try s.saveWorkspaceCapture(next, capture_end_b, .end));
     var earlier = TurnWithResult{};
@@ -19323,7 +19240,7 @@ test "workspace capture: a commit of an earlier turn never takes the captures of
     try testing.expectEqual(@as(usize, 0), countCaptureLines(first, capture_start_b) + countCaptureLines(first, capture_end_b));
     // The token is still the next turn's, and its captures go with it.
     const two: types.UserTurn = .{ .text = @constCast("two") };
-    try s.appendProgress(two, .{}, .{});
+    try s.appendProgressWithRecord(two, .{}, null, .{}, .keep);
     try s.commitTurnWithCaptures(.{ .assistant = .{ .user = two, .assistant = @constCast("2") } }, language, next);
     const newest = newestTurn(try turnLines(a, t.store.manager, s.id()));
     try testing.expectEqual(@as(usize, 1), countCaptureLines(newest, capture_start_b));
@@ -19344,13 +19261,13 @@ test "workspace capture: a plain commit of an earlier turn supersedes the next t
     defer s.close();
     // ACP's next prompt opens its turn, with its start, before the previous
     // prompt's interrupted turn is committed.
-    const next = s.beginCaptureTurn();
+    const next = s.beginCaptureTurnKeeping(null);
     try testing.expect(!try s.saveWorkspaceCapture(next, capture_start_b, .start));
     try s.beginTurn();
     try s.commitTurn(assistantTurn("earlier", "e"), language);
     // The next turn writes its start again in its own turn.
     const two: types.UserTurn = .{ .text = @constCast("two") };
-    try s.appendProgress(two, .{}, .{});
+    try s.appendProgressWithRecord(two, .{}, null, .{}, .keep);
     try testing.expect(!try s.saveWorkspaceCapture(next, capture_end_b, .end));
     try s.commitTurnWithCaptures(.{ .assistant = .{ .user = two, .assistant = @constCast("2") } }, language, next);
     try expectLines(&.{
@@ -19386,14 +19303,14 @@ test "workspace capture: a late commit of a kept ended turn supersedes the next 
     defer s.close();
     // The first turn ends with nothing on disk; the next begins, keeping it,
     // and opens its own turn with its start before the first one commits.
-    const first = s.beginCaptureTurn();
+    const first = s.beginCaptureTurnKeeping(null);
     try testing.expect(!try s.saveWorkspaceCapture(first, capture_end_a, .end));
     const second = s.beginCaptureTurnKeeping(first);
     try testing.expect(!try s.saveWorkspaceCapture(second, capture_start_b, .start));
     try s.beginTurn();
     try s.commitTurnWithCaptures(assistantTurn("one", "1"), language, first);
     const two: types.UserTurn = .{ .text = @constCast("two") };
-    try s.appendProgress(two, .{}, .{});
+    try s.appendProgressWithRecord(two, .{}, null, .{}, .keep);
     try testing.expect(!try s.saveWorkspaceCapture(second, capture_end_b, .end));
     try s.commitTurnWithCaptures(.{ .assistant = .{ .user = two, .assistant = @constCast("2") } }, language, second);
     try expectLines(&.{
@@ -19432,7 +19349,7 @@ test "workspace capture: a turn prepareTurn opened for a kept ended turn stays t
     defer s.close();
     // The UI prepares the first turn, which opens it with no token, and the
     // next prompt begins, keeping it, before the UI's commit.
-    const first = s.beginCaptureTurn();
+    const first = s.beginCaptureTurnKeeping(null);
     try testing.expect(!try s.saveWorkspaceCapture(first, capture_end_a, .end));
     var with_result: TurnWithResult = .{};
     var prepared = with_result.turn(.{ .text = @constCast("one") });
@@ -19441,7 +19358,7 @@ test "workspace capture: a turn prepareTurn opened for a kept ended turn stays t
     try testing.expect(!try s.saveWorkspaceCapture(second, capture_start_b, .start));
     try s.commitTurnWithCaptures(prepared, language, first);
     const two: types.UserTurn = .{ .text = @constCast("two") };
-    try s.appendProgress(two, .{}, .{});
+    try s.appendProgressWithRecord(two, .{}, null, .{}, .keep);
     try testing.expect(!try s.saveWorkspaceCapture(second, capture_end_b, .end));
     try s.commitTurnWithCaptures(.{ .assistant = .{ .user = two, .assistant = @constCast("2") } }, language, second);
     try expectLines(&.{
@@ -19480,9 +19397,9 @@ test "workspace capture: a retried commit of the same turn writes its captures o
         var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
         const s = try Session.create(failing.allocator(), &t.store, "/w", .app, testSeed(&model));
         defer s.close();
-        const token = s.beginCaptureTurn();
+        const token = s.beginCaptureTurnKeeping(null);
         try testing.expect(!try s.saveWorkspaceCapture(token, capture_start_a, .start));
-        try s.appendProgress(one, .{}, .{});
+        try s.appendProgressWithRecord(one, .{}, null, .{}, .keep);
         try testing.expect(!try s.saveWorkspaceCapture(token, capture_end_a, .end));
         const final: types.HistoryTurn = .{ .assistant = .{ .user = one, .assistant = @constCast("done") } };
         failing.fail_index = failing.alloc_index + extra;
@@ -19510,10 +19427,10 @@ fn leaveStaleTurn(s: *Session, failing: *std.testing.FailingAllocator) !void {
     const one: types.UserTurn = .{ .text = @constCast("one") };
     var extra: usize = 0;
     while (true) : (extra += 1) {
-        const token = s.beginCaptureTurn();
+        const token = s.beginCaptureTurnKeeping(null);
         if (s.turn_open and s.turn_stale) return;
         try testing.expect(!try s.saveWorkspaceCapture(token, capture_start_a, .start));
-        if (!s.turn_open) try s.appendProgress(one, .{}, .{});
+        if (!s.turn_open) try s.appendProgressWithRecord(one, .{}, null, .{}, .keep);
         failing.fail_index = failing.alloc_index + extra;
         const result = s.commitTurnWithCaptures(.{ .assistant = .{ .user = one, .assistant = @constCast("done") } }, types.ConversationLanguage.default(), token);
         failing.fail_index = std.math.maxInt(usize);
@@ -19568,14 +19485,14 @@ test "workspace capture: a start for the next token waits while an earlier token
     defer s.close();
     const one: types.UserTurn = .{ .text = @constCast("one") };
     const two: types.UserTurn = .{ .text = @constCast("two") };
-    _ = s.beginCaptureTurn();
-    try s.appendProgress(one, .{}, .{});
+    _ = s.beginCaptureTurnKeeping(null);
+    try s.appendProgressWithRecord(one, .{}, null, .{}, .keep);
     // The next prompt begins before the earlier turn is committed.
-    const next = s.beginCaptureTurn();
+    const next = s.beginCaptureTurnKeeping(null);
     try testing.expect(!try s.saveWorkspaceCapture(next, capture_start_b, .start));
     try s.commitTurn(.{ .assistant = .{ .user = one, .assistant = @constCast("1") } }, language);
     try testing.expectEqual(@as(usize, 0), countCaptureLines(try turnLines(a, t.store.manager, s.id()), capture_start_b));
-    try s.appendProgress(two, .{}, .{});
+    try s.appendProgressWithRecord(two, .{}, null, .{}, .keep);
     try s.commitTurnWithCaptures(.{ .assistant = .{ .user = two, .assistant = @constCast("2") } }, language, next);
     try testing.expectEqual(@as(usize, 1), countCaptureLines(newestTurn(try turnLines(a, t.store.manager, s.id())), capture_start_b));
 }
@@ -19593,16 +19510,16 @@ test "workspace capture: a start already in a committed turn never marks a later
     const s = try Session.create(a, &t.store, "/w", .app, testSeed(&model));
     defer s.close();
     const one: types.UserTurn = .{ .text = @constCast("one") };
-    const token = s.beginCaptureTurn();
+    const token = s.beginCaptureTurnKeeping(null);
     try testing.expect(!try s.saveWorkspaceCapture(token, capture_start_a, .start));
-    try s.appendProgress(one, .{}, .{});
+    try s.appendProgressWithRecord(one, .{}, null, .{}, .keep);
     // Committed without its token, the start stays in this turn.
     try s.commitTurn(.{ .assistant = .{ .user = one, .assistant = @constCast("1") } }, language);
     // An earlier turn's commit opens a turn for no capture turn.
     var earlier = TurnWithResult{};
     var turn = earlier.turn(.{ .text = @constCast("two") });
     try s.prepareTurn(&turn);
-    _ = s.beginCaptureTurn();
+    _ = s.beginCaptureTurnKeeping(null);
     try testing.expect(!s.turn_stale);
     try s.commitTurn(turn, language);
     try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, s.id(), superseded_type));
@@ -19648,7 +19565,7 @@ test "workspace capture: a payload that is not one JSON object, or too large for
         "{\"a\":\"\xff\"}",
     };
     for ([_]bool{ false, true }) |open| {
-        if (open) try s.appendProgress(.{ .text = @constCast("go") }, .{}, .{});
+        if (open) try s.appendProgressWithRecord(.{ .text = @constCast("go") }, .{}, null, .{}, .keep);
         for (invalid) |payload| {
             try testing.expectError(error.InvalidWorkspaceCapture, saveCapture(s, payload, .start));
             try testing.expectError(error.InvalidWorkspaceCapture, saveCapture(s, payload, .end));
@@ -19684,7 +19601,7 @@ test "workspace capture: a crash between start and end leaves the start without 
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try s.commitTurn(assistantTurn("first", "1"), types.ConversationLanguage.default());
-    try s.appendProgress(.{ .text = @constCast("second") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("second") }, .{}, null, .{}, .keep);
     try testing.expect(try saveCapture(s, capture_start_a, .start));
     try testing.expect(!try saveCapture(s, capture_end_a, .end));
     const id = try a.dupe(u8, s.id());
@@ -19824,7 +19741,7 @@ test "a dropped open turn leaves no history entry and nothing to resume" {
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try s.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("kept") }, .assistant = @constCast("done") } }, types.ConversationLanguage.default());
-    try s.appendProgress(.{ .text = @constCast("refused") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("refused") }, .{}, null, .{}, .keep);
     try s.dropOpenTurn("dropped_failure");
     try s.dropOpenTurn("dropped_failure");
     try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, s.id(), superseded_type));
@@ -19853,7 +19770,7 @@ test "a prompt given back leaves the conversation and waits as an unsent input, 
     try s.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("kept") }, .assistant = @constCast("done") } }, types.ConversationLanguage.default());
     const prompt = "  rejected prompt\n\nsecond line  ";
     const taken = try s.recordInputAccepted(prompt);
-    try s.appendProgress(.{ .text = @constCast(prompt), .input_id = taken }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast(prompt), .input_id = taken }, .{}, null, .{}, .keep);
 
     const before = recorder.batches.items.len;
     const unsent = try s.giveBackOpenTurn(prompt, taken);
@@ -19921,17 +19838,17 @@ test "a dropped open turn discards its held workspace captures, so the next turn
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     errdefer s.close();
     // The turn opens with its start capture written, and its end capture is held.
-    const dropped = s.beginCaptureTurn();
+    const dropped = s.beginCaptureTurnKeeping(null);
     try testing.expect(!try s.saveWorkspaceCapture(dropped, capture_start_a, .start));
     try s.beginTurn();
-    try s.appendProgress(user, .{}, .{});
+    try s.appendProgressWithRecord(user, .{}, null, .{}, .keep);
     try testing.expect(!try s.saveWorkspaceCapture(dropped, capture_end_a, .end));
     try s.dropOpenTurn("dropped_failure");
     try testing.expectEqual(@as(usize, 0), s.captures.items.len);
 
     // ACP opens the next turn with beginTurn, before it begins that turn's captures.
     try s.beginTurn();
-    try s.appendProgress(.{ .text = @constCast("next") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("next") }, .{}, null, .{}, .keep);
     try commitCaptured(s, assistantTurn("next", "2"), types.ConversationLanguage.default());
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
@@ -19962,10 +19879,10 @@ test "a dropped open turn traces the captures it wrote and the ones it held" {
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     defer s.close();
     // The start capture is written when its turn opens, and the end capture is held.
-    const dropped = s.beginCaptureTurn();
+    const dropped = s.beginCaptureTurnKeeping(null);
     try testing.expect(!try s.saveWorkspaceCapture(dropped, capture_start_a, .start));
     try s.beginTurn();
-    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     try testing.expect(!try s.saveWorkspaceCapture(dropped, capture_end_a, .end));
     try s.dropOpenTurn("dropped_failure");
 
@@ -20000,7 +19917,7 @@ test "a dropped open continuation keeps the restored history, leaves the stopped
     const user: types.UserTurn = .{ .text = @constCast("work") };
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-    try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 1) }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 1) }, null, .{}, .keep);
     try testing.expect(try s.markYielded());
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
@@ -20010,7 +19927,7 @@ test "a dropped open continuation keeps the restored history, leaves the stopped
     // The continuation begins with the yielded turn's base, and the drop closes it.
     const c = try resumeContinuing(&t, id);
     errdefer c.close();
-    try c.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 2) }, .{});
+    try c.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 2) }, null, .{}, .keep);
     try c.dropOpenTurn("dropped_failure");
     try testing.expect(c.markedContinuation() == null);
     // Readers drop the continuation whole, so the yielded turn stands again.
@@ -20020,7 +19937,7 @@ test "a dropped open continuation keeps the restored history, leaves the stopped
 
     // The next turn in the same session writes no continuation marker.
     try c.beginTurn();
-    try c.appendProgress(.{ .text = @constCast("next") }, .{}, .{});
+    try c.appendProgressWithRecord(.{ .text = @constCast("next") }, .{}, null, .{}, .keep);
     try c.commitTurn(assistantTurn("next", "2"), types.ConversationLanguage.default());
     c.close();
     try testing.expectEqual(markers, try countItems(t.store.manager, id, continued_type));
@@ -20035,9 +19952,9 @@ test "a crash while a tool runs keeps the text of the message that issued it (D5
     const user: types.UserTurn = .{ .text = @constCast("build it") };
     const call: types.ToolCall = .{ .id = "call_1", .name = "bash", .arguments_json = "{\"command\":\"bash build.sh\"}" };
     const plan = "It makes .build and prints forty steps. Running it now.";
-    try s.appendProgress(user, .{}, .{ .calls = &.{call}, .assistant = plan });
+    try s.appendProgressWithRecord(user, .{}, null, .{ .calls = &.{call}, .assistant = plan }, .keep);
     // Saved once with its calls; the same step reported again adds nothing.
-    try s.appendProgress(user, .{}, .{ .calls = &.{call}, .assistant = plan });
+    try s.appendProgressWithRecord(user, .{}, null, .{ .calls = &.{call}, .assistant = plan }, .keep);
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
     try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, running_assistant_type));
@@ -20066,7 +19983,7 @@ test "text an earlier step finished with never lands on a later running step wit
     const user: types.UserTurn = .{ .text = @constCast("two steps") };
     const first: types.ToolCall = .{ .id = "call-1", .name = "shell", .arguments_json = "{}" };
     const second: types.ToolCall = .{ .id = "call-2", .name = "bash", .arguments_json = "{\"command\":\"sleep 9\"}" };
-    try s.appendProgress(user, .{}, .{ .calls = &.{first}, .assistant = "plan A" });
+    try s.appendProgressWithRecord(user, .{}, null, .{ .calls = &.{first}, .assistant = "plan A" }, .keep);
     // The first step finishes with its text; the second runs with none.
     var results = [_]types.PersistedToolResult{.{
         .tool_call_id = @constCast("call-1"),
@@ -20079,7 +19996,7 @@ test "text an earlier step finished with never lands on a later running step wit
     var steps: [1]types.ToolExecutionStep = undefined;
     const turn = toolTurn("two steps", &results, &steps);
     steps[0].assistant = @constCast("plan A");
-    try s.appendProgress(user, turn.assistant.execution, .{ .calls = &.{second} });
+    try s.appendProgressWithRecord(user, turn.assistant.execution, null, .{ .calls = &.{second} }, .keep);
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
     try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, running_assistant_type));
@@ -20211,7 +20128,7 @@ test "once the close marked the session, an unfinished end is refused and the tu
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     defer s.close();
     const user: types.UserTurn = .{ .text = @constCast("work") };
-    try s.appendProgress(user, .{}, .{});
+    try s.appendProgressWithRecord(user, .{}, null, .{}, .keep);
     try testing.expectEqual(@as(usize, 1), closeOpenTurns());
     // `tests/tla/recovery/HeadlessClose.tla` LateEnd: a cancel, a failure,
     // and a drop after the mark end nothing and write nothing.
@@ -20252,7 +20169,7 @@ test "a turn end that the close overtakes before it takes the session's lock is 
         close_latch.resetForTest();
         const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
         defer s.close();
-        try s.appendProgress(user, .{}, .{});
+        try s.appendProgressWithRecord(user, .{}, null, .{}, .keep);
         Close.marked = 0;
         test_before_turn_end_lock = Close.run;
         // The refused end holds its thread until fx ends (`holdIfRefused`).
@@ -20281,7 +20198,7 @@ test "a completed turn whose stream is not the open turn's still commits after t
     defer s.close();
     // Before the session's close, which holds after the marks with a turn open.
     defer close_latch.resetForTest();
-    try s.appendProgress(.{ .text = @constCast("work") }, .{ .tool_steps = try stepsUpTo(arena.allocator(), 1) }, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{ .tool_steps = try stepsUpTo(arena.allocator(), 1) }, null, .{}, .keep);
     // As `closer.saveAndStop` runs: the save, then the marks.
     close_latch.close();
     close_latch.beginMarks();
@@ -20311,7 +20228,7 @@ test "a resumed continuation that fails after the close began its marks, before 
     var model = "m".*;
     const user: types.UserTurn = .{ .text = @constCast("work") };
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-    try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 0) }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 0) }, null, .{}, .keep);
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
     s.close();
@@ -20324,7 +20241,7 @@ test "a resumed continuation that fails after the close began its marks, before 
     defer restored.deinit(testing.allocator);
     c.setContinuesYielded(&restored.history[0].interrupted.execution, 0);
     try c.beginTurn();
-    try c.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 1) }, .{});
+    try c.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 1) }, null, .{}, .keep);
     const marks_before = try countItems(t.store.manager, id, closing_type);
     // As `closer.saveAndStop` runs, with the failure between the begin of
     // the marks and this session's mark: the refused drop leaves a turn
@@ -20354,7 +20271,7 @@ test "after the close's marks, closing a session whose turn is open holds and wr
     defer t.deinit();
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
     // As `closer.saveAndStop` runs: the save, then the marks.
@@ -20422,7 +20339,7 @@ test "a session's close that the closer's marks overtake, before or after it lea
     for ([_]bool{ true, false }) |before_leave| {
         close_latch.resetForTest();
         const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-        try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+        try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
         const id = try testing.allocator.dupe(u8, s.id());
         defer testing.allocator.free(id);
         if (before_leave) test_registry_leave = Closer.run else test_handle_closing = Closer.run;
@@ -20505,7 +20422,7 @@ test "a session the close's marks skip still refuses an unfinished end: one busy
     const user: types.UserTurn = .{ .text = @constCast("work") };
     const busy = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     defer busy.close();
-    try busy.appendProgress(user, .{}, .{});
+    try busy.appendProgressWithRecord(user, .{}, null, .{}, .keep);
     const later = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     defer later.close();
     // Before the sessions' close, which holds after the marks with a turn open.
@@ -20541,7 +20458,7 @@ test "a session the close's marks skip still refuses an unfinished end: one busy
     try testing.expect(busy.turn_open);
     // The other session had no open turn to mark. A turn it starts after the
     // marks does not end unfinished either.
-    try later.appendProgress(user, .{}, .{});
+    try later.appendProgressWithRecord(user, .{}, null, .{}, .keep);
     var dropping = EndOnThread{ .session = later, .end = .drop };
     try testing.expect(try dropping.start());
     defer dropping.finish();
@@ -20582,7 +20499,7 @@ test "a turn end and the close's mark race: one comes first under the session's 
     for (0..rounds) |_| {
         const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
         defer s.close();
-        try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+        try s.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
         var race = Race{ .session = s };
         const ender = try std.Thread.spawn(.{}, Race.end, .{&race});
         const closer_thread = try std.Thread.spawn(.{}, Race.close, .{&race});
@@ -20658,7 +20575,7 @@ test "a resumed continuation that fails after the close's mark is not dropped: t
     var model = "m".*;
     const user: types.UserTurn = .{ .text = @constCast("work") };
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
-    try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 0) }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 0) }, null, .{}, .keep);
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
     s.close();
@@ -20668,7 +20585,7 @@ test "a resumed continuation that fails after the close's mark is not dropped: t
     defer restored.deinit(testing.allocator);
     c.setContinuesYielded(&restored.history[0].interrupted.execution, 0);
     try c.beginTurn();
-    try c.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 1) }, .{});
+    try c.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 1) }, null, .{}, .keep);
     // The first launch's own close marked its turn already.
     const marks_before = try countItems(t.store.manager, id, closing_type);
     try testing.expectEqual(@as(usize, 1), closeOpenTurns());
@@ -20933,7 +20850,7 @@ test "a session whose first turn never ended takes its first prompt as title at 
     defer t.deinit();
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
-    try s.appendProgress(.{ .text = @constCast("Why is the sky orange at dusk?") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("Why is the sky orange at dusk?") }, .{}, null, .{}, .keep);
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
     // The first turn never ends through fx, as when fx is killed.
@@ -20987,7 +20904,7 @@ test "a finished turn keeps no trace of its running calls" {
     const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
     const user: types.UserTurn = .{ .text = @constCast("asked") };
     const call: types.ToolCall = .{ .id = "call_9", .name = "bash", .arguments_json = "{}" };
-    try s.appendProgress(user, .{}, .{ .calls = &.{call} });
+    try s.appendProgressWithRecord(user, .{}, null, .{ .calls = &.{call} }, .keep);
     try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("answered") } }, types.ConversationLanguage.default());
     // The next turn starts with nothing saved as running.
     try testing.expectEqual(@as(usize, 0), s.running.count());
@@ -22029,19 +21946,19 @@ fn writePagedHistory(t: *TestHome, a: Allocator, seed: u64, count: usize) ![]u8 
             2 => try s.commitTurn(.{ .interrupted = .{ .user = user, .terminal_reason = .cancelled } }, language),
             3 => {
                 // The window closed: replay holds the turn until the next one shows it isn't continued.
-                try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 1) }, .{});
+                try s.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 1) }, null, .{}, .keep);
                 s.close();
                 s = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
             },
             4, 5 => {
                 // Yielded, then continued after a reopen, which ends it or yields it again.
-                try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 1) }, .{});
+                try s.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 1) }, null, .{}, .keep);
                 _ = try s.markYielded();
                 s.close();
                 s = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
                 const base: types.ExecutionMemory = .{ .tool_steps = try stepsUpTo(a, 1) };
                 s.setContinuesYielded(&base, 0);
-                try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 2) }, .{});
+                try s.appendProgressWithRecord(user, .{ .tool_steps = try stepsUpTo(a, 2) }, null, .{}, .keep);
                 if (random.boolean()) {
                     try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("continued"), .execution = .{ .tool_steps = try stepsUpTo(a, 2) } } }, language);
                 } else {
@@ -22111,7 +22028,7 @@ test "history pages from the end back to the start hand on the turns a whole vis
         defer s.close();
         var whole: TurnLines = .{};
         defer whole.deinit();
-        try s.visitHistory(testing.allocator, &whole);
+        try testing.expect(!try s.visitHistoryRange(testing.allocator, null, null, &whole));
         var paged: TurnLines = .{};
         defer paged.deinit();
         try testing.expect(!try pagedTurnLines(s, &paged));
@@ -22434,7 +22351,7 @@ test "a turn start after a turn a closed window stopped begins no history page" 
     defer testing.allocator.free(id);
     const language = types.ConversationLanguage.default();
     try s.commitTurn(assistantTurn("one", "a"), language);
-    try s.appendProgress(.{ .text = @constCast("two") }, .{ .tool_steps = try stepsUpTo(a, 1) }, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("two") }, .{ .tool_steps = try stepsUpTo(a, 1) }, null, .{}, .keep);
     s.close();
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     defer r.close();
@@ -22457,7 +22374,7 @@ test "history pages stop at a damaged line and hand on only the turns after it" 
     defer s.close();
     var whole: TurnLines = .{};
     defer whole.deinit();
-    try s.visitHistory(testing.allocator, &whole);
+    try testing.expect(!try s.visitHistoryRange(testing.allocator, null, null, &whole));
     // Damage a line in the middle of the log, under the open handle.
     const io = io_mod.getIo();
     const path = try testing.allocator.print(".fx/sessions/v2/{s}/log.jsonl", .{id});
@@ -22507,7 +22424,7 @@ test "the history visit shows every turn, even those a compaction summarized" {
     defer testing.allocator.free(numbers);
     var visitor: Visitor = .{};
     defer visitor.deinit();
-    try s.visitHistory(testing.allocator, &visitor);
+    try testing.expect(!try s.visitHistoryRange(testing.allocator, null, null, &visitor));
     try testing.expectEqual(@as(usize, 3), visitor.prompts.items.len);
     for (visitor.prompts.items, [_][]const u8{ "one", "two", "three" }) |got, want| try testing.expectEqualStrings(want, got);
     // The visit leaves what resume and compaction rely on unchanged.
@@ -22516,7 +22433,7 @@ test "the history visit shows every turn, even those a compaction summarized" {
     // A visitor that fails stops the visit without leaking its turn.
     var failing: Visitor = .{ .fail_at = 1 };
     defer failing.deinit();
-    try testing.expectError(error.ConsumerFailed, s.visitHistory(testing.allocator, &failing));
+    try testing.expectError(error.ConsumerFailed, s.visitHistoryRange(testing.allocator, null, null, &failing));
     try testing.expectEqual(@as(usize, 1), failing.prompts.items.len);
 
     // A visitor may call back into the session, as the app does to read a
@@ -22534,7 +22451,7 @@ test "the history visit shows every turn, even those a compaction summarized" {
         }
     };
     var reentrant: Reentrant = .{ .session = s };
-    try s.visitHistory(testing.allocator, &reentrant);
+    try testing.expect(!try s.visitHistoryRange(testing.allocator, null, null, &reentrant));
     try testing.expectEqual(@as(usize, 3), reentrant.visits);
 
     // Resume still starts from the summary.
@@ -22565,8 +22482,8 @@ test "a tool result backed only by its command replay streams as it commits" {
     }};
     var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
     const execution: types.ExecutionMemory = .{ .tool_steps = &steps };
-    try s.appendProgress(user, execution, .{});
-    try s.appendProgress(user, execution, .{});
+    try s.appendProgressWithRecord(user, execution, null, .{}, .keep);
+    try s.appendProgressWithRecord(user, execution, null, .{}, .keep);
     const streamed = s.stored_results.get("call-1").?;
     const written = try (try s.childCapability()).readBlob(testing.allocator, .tool_results, streamed, 1024);
     defer testing.allocator.free(written);
@@ -22625,7 +22542,7 @@ test "an edit's review rows are saved beside its tool result in the shape older 
     }};
     var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
     const execution: types.ExecutionMemory = .{ .tool_steps = &steps };
-    try s.appendProgress(user, execution, .{});
+    try s.appendProgressWithRecord(user, execution, null, .{}, .keep);
     var turn: types.HistoryTurn = .{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = execution } };
     try s.prepareTurn(&turn);
     defer testing.allocator.free(results[0].output_handle.?);
@@ -22755,8 +22672,8 @@ test "a turn whose result keeps its stamp commits as streamed, with that stamp" 
     var results = [_]types.PersistedToolResult{readResult("call-1", "contents", 100)};
     var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
     const execution: types.ExecutionMemory = .{ .tool_steps = &steps };
-    try s.appendProgress(user, execution, .{});
-    try s.appendProgress(user, execution, .{});
+    try s.appendProgressWithRecord(user, execution, null, .{}, .keep);
+    try s.appendProgressWithRecord(user, execution, null, .{}, .keep);
     var turn: types.HistoryTurn = .{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = execution } };
     try s.prepareTurn(&turn);
     defer if (results[0].output_handle) |handle| testing.allocator.free(handle);
@@ -22786,7 +22703,7 @@ test "a result its tool already stored streams with the preview its commit gives
     results[0].output_handle = @constCast("result-page.txt");
     var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
     const execution: types.ExecutionMemory = .{ .tool_steps = &steps };
-    try s.appendProgress(user, execution, .{});
+    try s.appendProgressWithRecord(user, execution, null, .{}, .keep);
     var turn: types.HistoryTurn = .{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = execution } };
     try s.prepareTurn(&turn);
     defer if (results[0].preview) |preview| testing.allocator.free(preview);
@@ -22809,10 +22726,10 @@ test "a result rebuilt with other content supersedes its stream and is written a
     var results = [_]types.PersistedToolResult{readResult("call-1", "contents", 100)};
     var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
     const execution: types.ExecutionMemory = .{ .tool_steps = &steps };
-    try s.appendProgress(user, execution, .{});
+    try s.appendProgressWithRecord(user, execution, null, .{}, .keep);
     results[0].status = .failure;
     results[0].created_at_ms = 200;
-    try s.appendProgress(user, execution, .{});
+    try s.appendProgressWithRecord(user, execution, null, .{}, .keep);
     // The turn written afresh holds the rebuild, its stamp included.
     const written = for (s.streamed.items) |bytes| {
         if (std.mem.find(u8, bytes, "\"artifact_ref\"") != null) break bytes;
@@ -22830,7 +22747,7 @@ test "a streamed turn that differs from its commit is superseded, never mixed" {
     defer t.deinit();
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
-    try s.appendProgress(.{ .text = @constCast("draft") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("draft") }, .{}, null, .{}, .keep);
     try s.commitTurn(assistantTurn("final", "answer"), types.ConversationLanguage.default());
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
@@ -23041,10 +22958,10 @@ test "a turn an older fx wrote again after a compaction inside it resumes as tha
     const user: types.UserTurn = .{ .text = @constCast("two steps") };
     // That fx streamed the turn's first step, compacted it, then saved only
     // the step after the cut, so the turn was superseded and written afresh.
-    try s.appendProgress(user, .{ .tool_steps = steps[0..1] }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = steps[0..1] }, null, .{}, .keep);
     var summary = "the first step".*;
     try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 0, .compaction_count = 1 }, true, .{ .tool_steps = 1 });
-    try s.appendProgress(user, .{ .tool_steps = steps[1..2] }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = steps[1..2] }, null, .{}, .keep);
     try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = steps[1..2] } } }, types.ConversationLanguage.default());
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
@@ -23077,7 +22994,7 @@ test "a turn an older fx wrote again after a compaction inside it resumes as tha
     };
     var shown: Steps = .{};
     defer if (shown.first_call) |value| testing.allocator.free(value);
-    try r.visitHistory(testing.allocator, &shown);
+    try testing.expect(!try r.visitHistoryRange(testing.allocator, null, null, &shown));
     try testing.expectEqual(@as(usize, 1), shown.turns);
     try testing.expectEqual(@as(usize, 1), shown.steps);
     try testing.expectEqualStrings("call-2", shown.first_call.?);
@@ -23183,7 +23100,7 @@ test "a turn's runtime context comes back on resume, saved once right after its 
     const user: types.UserTurn = .{ .text = @constCast("two steps") };
     // Every save of the turn carries it, so the streamed pieces stay a prefix
     // of the committed turn.
-    try s.appendProgress(user, .{ .tool_steps = fixture.steps[0..1], .context_notes = &notes, .runtime_context = &captured }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = fixture.steps[0..1], .context_notes = &notes, .runtime_context = &captured }, null, .{}, .keep);
     try s.commitTurn(.{ .assistant = .{
         .user = user,
         .assistant = @constCast("done"),
@@ -23233,8 +23150,8 @@ test "a turn's toolbox menu and noted hash come back on resume and in a fork, sa
     const user: types.UserTurn = .{ .text = @constCast("first turn") };
     // The menu is kept before the first step, and every save of the turn
     // carries it, so the streamed pieces stay a prefix of the committed turn.
-    try s.appendProgress(user, .{ .toolbox_menu = menu }, .{});
-    try s.appendProgress(user, .{ .tool_steps = fixture.steps[0..1], .runtime_context = &captured, .toolbox_menu = menu }, .{});
+    try s.appendProgressWithRecord(user, .{ .toolbox_menu = menu }, null, .{}, .keep);
+    try s.appendProgressWithRecord(user, .{ .tool_steps = fixture.steps[0..1], .runtime_context = &captured, .toolbox_menu = menu }, null, .{}, .keep);
     try s.commitTurn(.{ .assistant = .{
         .user = user,
         .assistant = @constCast("done"),
@@ -23308,8 +23225,8 @@ test "a turn's effort and update come back on resume, saved once right after its
     // The prompt is saved before the runtime context is captured, so the
     // effort comes first, the toolbox menu after it, and every later save
     // keeps the same prefix.
-    try s.appendProgress(user, .{ .turn_effort = low, .effort_update = low, .toolbox_menu = menu }, .{});
-    try s.appendProgress(user, .{ .tool_steps = fixture.steps[0..1], .runtime_context = &captured, .turn_effort = low, .effort_update = low, .toolbox_menu = menu }, .{});
+    try s.appendProgressWithRecord(user, .{ .turn_effort = low, .effort_update = low, .toolbox_menu = menu }, null, .{}, .keep);
+    try s.appendProgressWithRecord(user, .{ .tool_steps = fixture.steps[0..1], .runtime_context = &captured, .turn_effort = low, .effort_update = low, .toolbox_menu = menu }, null, .{}, .keep);
     try s.commitTurn(.{ .assistant = .{
         .user = user,
         .assistant = @constCast("done"),
@@ -23378,8 +23295,8 @@ test "the rules a turn gathered come back on resume, saved once right after its 
         .compaction_count = 1,
     };
     const user: types.UserTurn = .{ .text = @constCast("two steps") };
-    try s.appendProgress(user, .{ .toolbox_menu = menu, .sent_rules = rules }, .{});
-    try s.appendProgress(user, .{ .tool_steps = fixture.steps[0..1], .runtime_context = &captured, .toolbox_menu = menu, .sent_rules = rules }, .{});
+    try s.appendProgressWithRecord(user, .{ .toolbox_menu = menu, .sent_rules = rules }, null, .{}, .keep);
+    try s.appendProgressWithRecord(user, .{ .tool_steps = fixture.steps[0..1], .runtime_context = &captured, .toolbox_menu = menu, .sent_rules = rules }, null, .{}, .keep);
     try s.commitTurn(.{ .assistant = .{
         .user = user,
         .assistant = @constCast("done"),
@@ -23431,7 +23348,7 @@ test "a turn stopped right after fx's summary cut it comes back with its runtime
     var captured = [_][]u8{@constCast("<fx-turn-context>\nmodel: anthropic/claude-fable-5.2\n</fx-turn-context>")};
     const user: types.UserTurn = .{ .text = @constCast("two steps") };
     // The turn's first save carries its copy, before its first request.
-    try s.appendProgress(user, .{ .tool_steps = fixture.steps[0..2], .runtime_context = &captured }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = fixture.steps[0..2], .runtime_context = &captured }, null, .{}, .keep);
     // The summary inside the turn is one write, with the copy it saved; the
     // process stops before the turn's next save.
     var summary = "fx-compactor-v1\n{\"earlier\":\"e\",\"runtime_context\":[\"<fx-turn-context>\\nmodel: anthropic/claude-fable-5.2\\n</fx-turn-context>\"]}".*;
@@ -23468,7 +23385,7 @@ test "a turn's model call records come back on resume at their steps, each saved
     const user: types.UserTurn = .{ .text = @constCast("two steps") };
     // The write before the second step's send holds the calls so far, the
     // one for the step it's about to send last; the commit adds the rest.
-    try s.appendProgress(user, .{ .tool_steps = fixture.steps[0..1], .model_calls = calls[0..3] }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = fixture.steps[0..1], .model_calls = calls[0..3] }, null, .{}, .keep);
     try s.commitTurn(.{ .assistant = .{
         .user = user,
         .assistant = @constCast("done"),
@@ -23522,8 +23439,8 @@ test "steering delivered after a saved call at the same step goes after it, so t
     };
     var steering = [_]types.PersistedSteering{.{ .text = @constCast("CHILD_REPORT_TEXT"), .after_tool_step_count = 0 }};
     const user: types.UserTurn = .{ .text = @constCast("wait for the report") };
-    try s.appendProgress(user, .{ .model_calls = &first }, .{});
-    try s.appendProgress(user, .{ .steering = &steering, .model_calls = &both }, .{});
+    try s.appendProgressWithRecord(user, .{ .model_calls = &first }, null, .{}, .keep);
+    try s.appendProgressWithRecord(user, .{ .steering = &steering, .model_calls = &both }, null, .{}, .keep);
     try s.commitTurn(.{ .assistant = .{
         .user = user,
         .assistant = @constCast("done"),
@@ -23652,7 +23569,7 @@ test "the calls a command made through fx mcp call come back on resume with thei
     // No turn is open before the first write, so there is nothing to save into.
     try testing.expectError(error.NoOpenTurn, s.saveBridgeCall(.{ .call_id = "call-1", .request_id = "fx-mcp-call-0", .tool = "mcp_fixture_echo", .outcome = .completed }));
     // The shell call is saved as running, then its command's calls end.
-    try s.appendProgress(user, .{}, .{ .calls = fixture.calls[0..1] });
+    try s.appendProgressWithRecord(user, .{}, null, .{ .calls = fixture.calls[0..1] }, .keep);
     const records = [_]types.BridgeCallRecord{
         .{ .call_id = "call-1", .request_id = "fx-mcp-call-1", .tool = "mcp_fixture_echo", .outcome = .completed },
         .{ .call_id = "call-1", .request_id = "fx-mcp-call-2", .tool = "mcp_fixture_echo", .outcome = .completed },
@@ -23706,7 +23623,7 @@ test "a model recovery status is saved in the open turn as the report's JSON" {
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
     const user: types.UserTurn = .{ .text = @constCast("page through the list") };
-    try s.appendProgress(user, .{}, .{});
+    try s.appendProgressWithRecord(user, .{}, null, .{}, .keep);
     try s.saveModelRecovery(.{ .kind = .waiting, .attempt = 1, .failure = .rate_limited, .text = types.testRecoveryText("Rate limited, next try in 1s") });
     try s.saveModelRecovery(.{ .kind = .recovered, .attempt = 2, .failure = .rate_limited });
     try testing.expectEqual(@as(usize, 2), try countItems(t.store.manager, s.id(), model_recovery_type));
@@ -23732,7 +23649,7 @@ test "a model recovery status with no open turn is not saved" {
     const user: types.UserTurn = .{ .text = @constCast("asked") };
     // No turn is open before the first write, so there is nothing to save into.
     try testing.expectError(error.NoOpenTurn, s.saveModelRecovery(.{ .kind = .waiting, .attempt = 1, .failure = .rate_limited }));
-    try s.appendProgress(user, .{}, .{});
+    try s.appendProgressWithRecord(user, .{}, null, .{}, .keep);
     try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("answered") } }, types.ConversationLanguage.default());
     // The turn is committed, so a status after it finds none open.
     try testing.expectError(error.NoOpenTurn, s.saveModelRecovery(.{ .kind = .recovered, .attempt = 2, .failure = .rate_limited }));
@@ -23747,7 +23664,7 @@ test "a loaded session leaves model recovery items out of the conversation" {
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
     const user: types.UserTurn = .{ .text = @constCast("asked") };
-    try s.appendProgress(user, .{}, .{});
+    try s.appendProgressWithRecord(user, .{}, null, .{}, .keep);
     try s.saveModelRecovery(.{ .kind = .waiting, .attempt = 1, .failure = .rate_limited, .text = types.testRecoveryText("Rate limited, next try in 1s") });
     try s.saveModelRecovery(.{ .kind = .recovered, .attempt = 2, .failure = .rate_limited });
     try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("answered") } }, types.ConversationLanguage.default());
@@ -23829,7 +23746,7 @@ test "mid-step cancel restores queued sibling calls on resume and fork without a
     const c2: types.ToolCall = .{ .id = "c2", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 9\"}" };
     const c3: types.ToolCall = .{ .id = "c3", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 10\"}" };
     const p1_user: types.UserTurn = .{ .text = @constCast("cancel before any call finishes") };
-    try s.appendProgress(p1_user, .{}, .{ .calls = &.{ c1, c2, c3 }, .assistant = "step one prose" });
+    try s.appendProgressWithRecord(p1_user, .{}, null, .{ .calls = &.{ c1, c2, c3 }, .assistant = "step one prose" }, .keep);
     try s.commitTurn(.{ .interrupted = .{
         .user = p1_user,
         .assistant = @constCast("step one prose"),
@@ -23848,7 +23765,7 @@ test "mid-step cancel restores queued sibling calls on resume and fork without a
     var d1_calls = [_]types.ToolCall{d1};
     var d1_step = [_]types.ToolExecutionStep{.{ .assistant = @constCast("step two prose"), .tool_calls = &d1_calls, .tool_results = &d1_result }};
     const p2_user: types.UserTurn = .{ .text = @constCast("cancel mid-group") };
-    try s.appendProgress(p2_user, .{ .tool_steps = &d1_step }, .{ .calls = &.{ d1, d2, d3 }, .assistant = "step two prose" });
+    try s.appendProgressWithRecord(p2_user, .{ .tool_steps = &d1_step }, null, .{ .calls = &.{ d1, d2, d3 }, .assistant = "step two prose" }, .keep);
     var p2_turn: types.HistoryTurn = .{ .interrupted = .{
         .user = p2_user,
         .tool_call = d2,
@@ -23864,7 +23781,7 @@ test "mid-step cancel restores queued sibling calls on resume and fork without a
     const f1: types.ToolCall = .{ .id = "f1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"echo a\"}" };
     const f2: types.ToolCall = .{ .id = "f2", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"echo b\"}" };
     const fail_user: types.UserTurn = .{ .text = @constCast("failed turn") };
-    try s.appendProgress(fail_user, .{}, .{ .calls = &.{ f1, f2 } });
+    try s.appendProgressWithRecord(fail_user, .{}, null, .{ .calls = &.{ f1, f2 } }, .keep);
     try s.commitTurn(.{ .interrupted = .{
         .user = fail_user,
         .tool_call = f1,
@@ -24100,7 +24017,7 @@ test "a steering handoff item outside a turn marks nothing, and the trace says i
     defer builder.deinit();
     try testing.expect(builder.isIdle());
     const src: Source = .{ .store = &t.store, .id = "session-1" };
-    try testing.expect(!steeringHandoffItem(src, &builder, .{ .turn = 1, .type = steering_handoff_type, .data = "{}" }));
+    try testing.expect(!emptyTurnMarkerItem(steering_handoff_type, src, &builder, .{ .turn = 1, .type = steering_handoff_type, .data = "{}" }));
     const trace = try readTraceForTest(trace_path);
     defer testing.allocator.free(trace);
     try testing.expect(std.mem.find(u8, trace, "event=sessions_v2_steering_handoff_outside_turn session=session-1 dropped=steering_handoff") != null);
@@ -24252,7 +24169,7 @@ test "a message that made its subagent keeps its start on resume, in an item old
     };
     var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
     const execution: types.ExecutionMemory = .{ .tool_steps = &steps };
-    try s.appendProgress(user, execution, .{});
+    try s.appendProgressWithRecord(user, execution, null, .{}, .keep);
     var turn: types.HistoryTurn = .{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = execution } };
     try s.prepareTurn(&turn);
     defer for (&results) |result| {
@@ -24318,7 +24235,7 @@ test "a reopened record keeps what its saved call did on resume, in an item olde
     };
     var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
     const execution: types.ExecutionMemory = .{ .tool_steps = &steps };
-    try s.appendProgress(user, execution, .{});
+    try s.appendProgressWithRecord(user, execution, null, .{}, .keep);
     var turn: types.HistoryTurn = .{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = execution } };
     try s.prepareTurn(&turn);
     defer for (&results) |result| {
@@ -24399,7 +24316,7 @@ test "a tool result piece that holds a reopened record's name fails resume as an
     };
     var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
     const execution: types.ExecutionMemory = .{ .tool_steps = &steps };
-    try s.appendProgress(user, execution, .{});
+    try s.appendProgressWithRecord(user, execution, null, .{}, .keep);
     var turn: types.HistoryTurn = .{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = execution } };
     try s.prepareTurn(&turn);
     defer for (&results) |result| {
@@ -24760,7 +24677,9 @@ test "the picker lists saved root sessions newest first, without the open one" {
     try second.commitTurn(assistantTurn("second", "b"), types.ConversationLanguage.default());
 
     var cancel = std.atomic.Value(bool).init(false);
-    var all = try listSummaries(&t.store, testing.allocator, null, &cancel);
+    var all = try listSummariesWith(&t.store, testing.allocator, null, &cancel, struct {
+        pub fn v2Listed(_: @This(), _: []const session_store.SessionSummary) void {}
+    }{});
     defer {
         for (all.items) |*summary| summary.deinit(testing.allocator);
         all.deinit(testing.allocator);
@@ -24770,7 +24689,9 @@ test "the picker lists saved root sessions newest first, without the open one" {
     try testing.expectEqualStrings("/w", all.items[0].workspace_root.?);
     try testing.expect(all.items[0].hasResumableContent());
 
-    var others = try listSummaries(&t.store, testing.allocator, second.id(), &cancel);
+    var others = try listSummariesWith(&t.store, testing.allocator, second.id(), &cancel, struct {
+        pub fn v2Listed(_: @This(), _: []const session_store.SessionSummary) void {}
+    }{});
     defer {
         for (others.items) |*summary| summary.deinit(testing.allocator);
         others.deinit(testing.allocator);
@@ -24779,7 +24700,9 @@ test "the picker lists saved root sessions newest first, without the open one" {
     try testing.expectEqualStrings(first_id, others.items[0].id);
 
     cancel.store(true, .release);
-    try testing.expectError(error.Cancelled, listSummaries(&t.store, testing.allocator, null, &cancel));
+    try testing.expectError(error.Cancelled, listSummariesWith(&t.store, testing.allocator, null, &cancel, struct {
+        pub fn v2Listed(_: @This(), _: []const session_store.SessionSummary) void {}
+    }{}));
 }
 
 test "-c resumes the session this host last worked in" {
@@ -24848,7 +24771,7 @@ test "a v2 session keeps its bodies as blobs its items list, and never makes a s
     var steps: [1]types.ToolExecutionStep = undefined;
     var turn = toolTurn("run it", &results, &steps);
     // Streaming the result stores its body before any piece opened the turn.
-    try s.appendProgress(user, turn.assistant.execution, .{});
+    try s.appendProgressWithRecord(user, turn.assistant.execution, null, .{}, .keep);
     try s.prepareTurn(&turn);
     defer testing.allocator.free(results[0].output_handle.?);
     defer testing.allocator.free(results[0].preview.?);
@@ -24867,7 +24790,7 @@ test "a v2 session keeps its bodies as blobs its items list, and never makes a s
     defer testing.allocator.free(body);
     try testing.expectEqualStrings("a body kept as a blob", body);
     // Listed on an item, so verify finds it and a fork links it.
-    try testing.expectEqual(@as(u64, 0), (try t.store.manager.verify(id)).bad_blobs);
+    try testing.expectEqual(@as(u64, 0), (try t.store.manager.verifyWith(id, .{})).bad_blobs);
     const fork = try t.store.manager.openFork(.{ .source = id, .at = .{ .turn = 1 }, .workspace = "/w", .host = .ask });
     const fork_id = try testing.allocator.dupe(u8, fork.id());
     defer testing.allocator.free(fork_id);
@@ -24880,7 +24803,7 @@ test "a v2 session keeps its bodies as blobs its items list, and never makes a s
     {
         const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
         defer r.close();
-        const page = try result_store.readByRangeManaged(testing.allocator, try r.childCapability(), handle, 1, 64);
+        const page = try result_store.readByRangeManagedWithCap(testing.allocator, try r.childCapability(), handle, 1, 64, result_store.read_max_bytes);
         defer testing.allocator.free(page);
         try testing.expect(std.mem.find(u8, page, "kept as a blob") != null);
     }
@@ -24889,7 +24812,7 @@ test "a v2 session keeps its bodies as blobs its items list, and never makes a s
     const blob_path = try t.store.manager.blobPath(testing.allocator, id, hash);
     defer testing.allocator.free(blob_path);
     try std.Io.Dir.deleteFileAbsolute(io_mod.getIo(), blob_path);
-    try testing.expectEqual(@as(u64, 1), (try t.store.manager.verify(id)).bad_blobs);
+    try testing.expectEqual(@as(u64, 1), (try t.store.manager.verifyWith(id, .{})).bad_blobs);
 }
 
 test "a body is stored only while its session is on disk, and a child opens its turn to store one (D44)" {
@@ -24912,7 +24835,7 @@ test "a body is stored only while its session is on disk, and a child opens its 
     const body = try t.store.manager.getBlob(testing.allocator, child.id(), &hash);
     defer testing.allocator.free(body);
     try testing.expectEqualStrings("a child's body", body);
-    try testing.expectEqual(@as(u64, 0), (try t.store.manager.verify(child.id())).bad_blobs);
+    try testing.expectEqual(@as(u64, 0), (try t.store.manager.verifyWith(child.id(), .{})).bad_blobs);
 }
 
 test "a session that never reached the disk takes its terminal folder, and a saved one keeps it (D45)" {
@@ -25150,7 +25073,7 @@ test "an older session moves off its side folder on its first writable open, and
     const identities = (try r.toolIdentities(testing.allocator)).?;
     defer testing.allocator.free(identities);
     try testing.expect(std.mem.find(u8, identities, "mcp_mini_read") != null);
-    try testing.expectEqual(@as(u64, 0), (try t.store.manager.verify(id)).bad_blobs);
+    try testing.expectEqual(@as(u64, 0), (try t.store.manager.verifyWith(id, .{})).bad_blobs);
 
     // An image whose blob is lost keeps its old path, as a lost snapshot does.
     const image_hash = r.host.moved.get("images/" ++ OldSideFolder.image_name).?;
@@ -25403,7 +25326,7 @@ test "compactor records on v2 are recorded by one setting with the next write, a
     defer testing.allocator.free(id);
     s.close();
     try testing.expect(!pathExists(&t, &.{ ".fx", files_dir_name }));
-    try testing.expectEqual(@as(u64, 0), (try t.store.manager.verify(id)).bad_blobs);
+    try testing.expectEqual(@as(u64, 0), (try t.store.manager.verifyWith(id, .{})).bad_blobs);
 
     // A new process reads them back by name, and lists them.
     {
@@ -25415,7 +25338,7 @@ test "compactor records on v2 are recorded by one setting with the next write, a
         try testing.expectEqualStrings("T1 shell: ls\nResult:\nreplaced\n", try again.read(arena, "compacted-T1.txt", 1024));
         try testing.expectEqualStrings("M1 the first turn\n", try again.read(arena, "compacted-M1.txt", 1024));
         // read_tool_result opens a record by its ID.
-        const page = try result_store.readByRangeManaged(testing.allocator, try r.childCapability(), "compacted-M1.txt", 1, 64);
+        const page = try result_store.readByRangeManagedWithCap(testing.allocator, try r.childCapability(), "compacted-M1.txt", 1, 64, result_store.read_max_bytes);
         defer testing.allocator.free(page);
         try testing.expect(std.mem.find(u8, page, "the first turn") != null);
     }
@@ -25489,7 +25412,7 @@ test "a move cut short is redone on the next open, and old names still resolve (
     const body = try (try r.childCapability()).readBlob(testing.allocator, .tool_results, OldSideFolder.result_handle, 1024);
     defer testing.allocator.free(body);
     try testing.expectEqualStrings("an old result body", body);
-    try testing.expectEqual(@as(u64, 0), (try t.store.manager.verify(id)).bad_blobs);
+    try testing.expectEqual(@as(u64, 0), (try t.store.manager.verifyWith(id, .{})).bad_blobs);
 }
 
 test "an ACP client's prompt and tool identities are settings, written only when they change (D46)" {
@@ -25668,7 +25591,7 @@ test "a prompt image is saved as its own blob before the request, named in the u
 
     // Streamed from the saved copy, committed from the host's copy without
     // paths: the same item, so the turn is not superseded.
-    try s.appendProgress(.{ .text = @constCast("look"), .images = &images }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("look"), .images = &images }, .{}, null, .{}, .keep);
     var turn = assistantTurn("look", "a png");
     var host_copy = original;
     turn.assistant.user.images = &host_copy;
@@ -25684,7 +25607,7 @@ test "a prompt image is saved as its own blob before the request, named in the u
     // Neither the bytes nor the process's temporary snapshot are written.
     try testing.expect(std.mem.find(u8, item.data, "inline_data") == null);
     try testing.expect(std.mem.find(u8, item.data, "fx-image-snapshots") == null);
-    try testing.expectEqual(@as(u64, 0), (try t.store.manager.verify(id)).bad_blobs);
+    try testing.expectEqual(@as(u64, 0), (try t.store.manager.verifyWith(id, .{})).bad_blobs);
 
     // Resumed, and in a fork that hard-links the blob, the image has only
     // the path of its own session's blob, which reads back as its bytes.
@@ -25830,7 +25753,7 @@ test "an image that arrives with another session's blob path is saved here or wr
     const other_ref = try arena.allocator().print("\"blob\":\"{s}\"", .{&other_hex});
     try testing.expect(std.mem.find(u8, item.data, other_ref) == null);
     try testing.expect(std.mem.find(u8, item.data, elsewhere) == null);
-    try testing.expectEqual(@as(u64, 0), (try t.store.manager.verify(id)).bad_blobs);
+    try testing.expectEqual(@as(u64, 0), (try t.store.manager.verifyWith(id, .{})).bad_blobs);
 }
 
 test "v2 image source refs reject malformed metadata" {
@@ -26295,7 +26218,7 @@ test "a v1 session whose hosted terminal state holds an entry the copy can't tak
     var again = try convertAll(&t.store, alloc);
     defer again.deinit(alloc);
     try testing.expect(V1Home.exists(&t, id));
-    var doctor_report = try doctor(&t.store, alloc, 64, 0, .count);
+    var doctor_report = try doctorWith(&t.store, alloc, .{ .limit = 64, .now_ms = 0, .orphans = .count });
     defer doctor_report.deinit(alloc);
     try testing.expectEqual(@as(usize, 0), doctor_report.stuck.items.len);
     try testing.expectEqual(@as(usize, 0), doctor_report.unconverted);
@@ -26316,9 +26239,10 @@ fn writeRecovery(v1: *V1Home, id: []const u8, seq: u64, user: []const u8, partia
         .max_provider_attempts = 3,
         .consumed_provider_attempts = 1,
     };
-    const encoded = try session_codec.encodeRecoveryCheckpoint(alloc, checkpoint);
-    defer alloc.free(encoded);
-    const bytes = try alloc.print("{{\"conversation_seq\":{d},\"checkpoint\":{s}}}\n", .{ seq, encoded });
+    var encoded: std.Io.Writer.Allocating = .init(alloc);
+    defer encoded.deinit();
+    try session_codec.writeRecoveryCheckpoint(&encoded.writer, checkpoint);
+    const bytes = try alloc.print("{{\"conversation_seq\":{d},\"checkpoint\":{s}}}\n", .{ seq, encoded.written() });
     defer alloc.free(bytes);
     try v1.put(id, null, "recovery.json", bytes);
 }
@@ -26792,7 +26716,7 @@ test "doctor counts sessions an older fx saved and names each that can't be conv
     defer alloc.free(damaged);
     try v1.put(torn, null, "events.jsonl", damaged);
 
-    var report = try doctor(&t.store, alloc, 100, io_mod.milliTimestamp(), .count);
+    var report = try doctorWith(&t.store, alloc, .{ .limit = 100, .now_ms = io_mod.milliTimestamp(), .orphans = .count });
     defer report.deinit(alloc);
     try testing.expectEqual(@as(usize, 0), report.sessions);
     try testing.expectEqual(@as(usize, 5), report.unconverted);
@@ -26944,7 +26868,9 @@ test "the picker's listing orders v2 sessions and v1's unconverted ones newest f
         try s.publishImport();
     }
     var cancel = std.atomic.Value(bool).init(false);
-    var list = try listSummaries(&t.store, alloc, null, &cancel);
+    var list = try listSummariesWith(&t.store, alloc, null, &cancel, struct {
+        pub fn v2Listed(_: @This(), _: []const session_store.SessionSummary) void {}
+    }{});
     defer {
         for (list.items) |*summary| summary.deinit(alloc);
         list.deinit(alloc);
@@ -27032,7 +26958,9 @@ test "the listing shows v1 sessions not converted yet, and fx session reads one 
     defer v1.deinit();
     const listed = (try v1.fixture("plain", 1))[0];
     var cancel = std.atomic.Value(bool).init(false);
-    var list = try listSummaries(&t.store, alloc, null, &cancel);
+    var list = try listSummariesWith(&t.store, alloc, null, &cancel, struct {
+        pub fn v2Listed(_: @This(), _: []const session_store.SessionSummary) void {}
+    }{});
     defer {
         for (list.items) |*summary| summary.deinit(alloc);
         list.deinit(alloc);
@@ -27063,7 +26991,9 @@ test "the listing shows v1 roots, an empty one too, and never a child, by its fl
     try v1.put(family[2], null, "session.json", try std.json.Stringify.valueAlloc(v1.arena.allocator(), std.json.Value{ .object = older }, .{}));
 
     var cancel = std.atomic.Value(bool).init(false);
-    var list = try listSummaries(&t.store, alloc, null, &cancel);
+    var list = try listSummariesWith(&t.store, alloc, null, &cancel, struct {
+        pub fn v2Listed(_: @This(), _: []const session_store.SessionSummary) void {}
+    }{});
     defer {
         for (list.items) |*summary| summary.deinit(alloc);
         list.deinit(alloc);
@@ -27114,7 +27044,9 @@ test "the listing's pages, read from part of the index, are the whole listing in
     try copy.restore(&v1, v1_held_id);
 
     var cancel = std.atomic.Value(bool).init(false);
-    var whole = try listSummaries(&t.store, alloc, null, &cancel);
+    var whole = try listSummariesWith(&t.store, alloc, null, &cancel, struct {
+        pub fn v2Listed(_: @This(), _: []const session_store.SessionSummary) void {}
+    }{});
     defer {
         for (whole.items) |*summary| summary.deinit(alloc);
         whole.deinit(alloc);
@@ -27230,7 +27162,9 @@ test "a FIFO in a v1 session never blocks the listing or its conversion, which r
         if (C.mkfifo(try std.mem.printSentinel(&buf, "{s}/{s}", .{ t.home, rel }, 0), 0o600) != 0) return error.SkipZigTest;
         // A blocking open of the FIFO would wait for a writer that never comes.
         var cancel = std.atomic.Value(bool).init(false);
-        var list = try listSummaries(&t.store, alloc, null, &cancel);
+        var list = try listSummariesWith(&t.store, alloc, null, &cancel, struct {
+            pub fn v2Listed(_: @This(), _: []const session_store.SessionSummary) void {}
+        }{});
         defer {
             for (list.items) |*summary| summary.deinit(alloc);
             list.deinit(alloc);
@@ -27278,8 +27212,6 @@ test "a v1 side folder that links elsewhere is refused, never followed, and v1 i
 }
 
 test "a legacy authority fence stops only an upgrade that never published, which keeps v1 (D70)" {
-    const alloc = testing.allocator;
-    const session_json = @import("session_json.zig");
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
@@ -27289,8 +27221,10 @@ test "a legacy authority fence stops only an upgrade that never published, which
     const published = (try v1.fixture("plain", 1))[0];
     try v1.put(published, null, "authority.pending.json", try legacyFence(v1.arena.allocator(), published));
     // Never published: the oldest format's snapshot under its fence.
-    const snapshot = try session_json.renderSessionJson(alloc, "v1-fenced", 10, 20, types.ConversationLanguage.default(), "/w", &.{assistantTurn("old question", "old answer")}, .{});
-    defer alloc.free(snapshot);
+    const snapshot =
+        "{\"schema_version\":1,\"id\":\"v1-fenced\",\"created_at_ms\":10,\"updated_at_ms\":20," ++
+        "\"workspace_root\":\"/w\",\"conversation_language\":\"und\",\"history_len\":1,\"history\":[" ++
+        "{\"kind\":\"assistant\",\"user\":{\"text\":\"old question\",\"images\":[]},\"assistant\":\"old answer\"}]}";
     try v1.put("v1-fenced", null, "session.json", snapshot);
     try v1.put("v1-fenced", null, "authority.pending.json", try legacyFence(v1.arena.allocator(), "v1-fenced"));
 
@@ -27392,14 +27326,15 @@ test "images the oldest format saved without an id get the numbers v1's resume g
 
 test "a v1 session in the oldest format converts through v1's older reader (D61)" {
     const alloc = testing.allocator;
-    const session_json = @import("session_json.zig");
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
     var v1 = try V1Home.init(&t);
     defer v1.deinit();
-    const text = try session_json.renderSessionJson(alloc, "v1-legacy", 10, 20, types.ConversationLanguage.default(), "/w", &.{assistantTurn("old question", "old answer")}, .{});
-    defer alloc.free(text);
+    const text =
+        "{\"schema_version\":1,\"id\":\"v1-legacy\",\"created_at_ms\":10,\"updated_at_ms\":20," ++
+        "\"workspace_root\":\"/w\",\"conversation_language\":\"und\",\"history_len\":1,\"history\":[" ++
+        "{\"kind\":\"assistant\",\"user\":{\"text\":\"old question\",\"images\":[]},\"assistant\":\"old answer\"}]}";
     try v1.put("v1-legacy", null, "session.json", text);
 
     const s = try openConverted(&t, "v1-legacy");
@@ -27456,7 +27391,7 @@ test "fx sessions convert keeps a v1 subagent's own subagent as it is, and fx do
     try testing.expectEqual(before.count(), after.count());
     for (before.keys(), before.values()) |path, bytes| try testing.expectEqualStrings(bytes, after.get(path).?);
 
-    var doctor_report = try doctor(&t.store, alloc, 64, 0, .count);
+    var doctor_report = try doctorWith(&t.store, alloc, .{ .limit = 64, .now_ms = 0, .orphans = .count });
     defer doctor_report.deinit(alloc);
     try testing.expectEqual(@as(usize, 1), doctor_report.kept_children.len);
     try testing.expectEqualStrings(family[2], doctor_report.kept_children[0].id);
@@ -27604,7 +27539,7 @@ test "fx doctor counts each v1 folder a family's conversion kept, a subagent's i
     try testing.expectEqual(@as(usize, 1), report.converted);
     try testing.expectEqual(@as(usize, 2), report.left_out.items.len);
     for (family) |id| try testing.expect(V1Home.exists(&t, id));
-    var doctor_report = try doctor(&t.store, alloc, 64, 0, .count);
+    var doctor_report = try doctorWith(&t.store, alloc, .{ .limit = 64, .now_ms = 0, .orphans = .count });
     defer doctor_report.deinit(alloc);
     try testing.expectEqual(@as(usize, 2), doctor_report.keeps_left_out);
     // Each copy names what it left out and keeps no fingerprint, which an
@@ -27915,6 +27850,32 @@ test "a v1 profile an old release left readable by others converts (D61)" {
     try testing.expect(!V1Home.exists(&t, v1_open_id));
 }
 
+/// A legacy schema-3 relationship-index header with no pending operation.
+fn relationshipHeader(alloc: Allocator, high_watermark: u64, active_count: u64) ![]u8 {
+    if (comptime !builtin.is_test) @compileError("relationshipHeader is test-only");
+    const no_slot = std.math.maxInt(u64);
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    const w = &out.writer;
+    try w.writeAll("FXRELH01");
+    try w.writeInt(u32, 3, .little);
+    try w.writeInt(u64, 0, .little);
+    try w.writeInt(u64, 0, .little);
+    try w.writeInt(u64, high_watermark, .little);
+    try w.writeInt(u64, active_count, .little);
+    try w.writeInt(u64, no_slot, .little);
+    try w.writeInt(u64, 0, .little);
+    try w.writeInt(u64, 0, .little);
+    try w.writeInt(u64, 0, .little);
+    try w.writeInt(i128, 0, .little);
+    try w.writeInt(u64, 0, .little);
+    try w.writeByte(0);
+    try w.writeInt(u64, no_slot, .little);
+    try w.writeInt(u64, no_slot, .little);
+    try w.writeInt(u16, 0, .little);
+    return out.toOwnedSlice();
+}
+
 /// A legacy relationship-index page naming `child` in its first slot.
 fn relationshipPage(alloc: Allocator, child: []const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -27947,7 +27908,7 @@ test "a schema 3 family converts its children from the relationship index, with 
     const old_root = ids[0];
     const old_kid = ids[1];
     try t.tmp.dir.deleteFile(io_mod.getIo(), try v1.sessionPath(old_root, "subagent/children.json"));
-    const header = try relationship_index_codec.encodeHeader(alloc, .{ .high_watermark = 1, .active_count = 1 });
+    const header = try relationshipHeader(alloc, 1, 1);
     defer alloc.free(header);
     try v1.put(old_root, "subagent", "relationship-index.bin", header);
     const page = try relationshipPage(alloc, old_kid);
@@ -28092,7 +28053,7 @@ test "a child an earlier try published keeps its v1 folder when that try left a 
     try testing.expectEqualStrings(child, report.kept_children[0].id);
     try testing.expectEqualStrings("fx converted it already without logs/commands/replay.bin, so this folder keeps it", report.kept_children[0].reason);
     // fx doctor counts that folder, though its root's folder is gone.
-    var doctor_report = try doctor(&t.store, alloc, 64, 0, .count);
+    var doctor_report = try doctorWith(&t.store, alloc, .{ .limit = 64, .now_ms = 0, .orphans = .count });
     defer doctor_report.deinit(alloc);
     try testing.expectEqual(@as(usize, 1), doctor_report.keeps_left_out);
 }
@@ -28133,7 +28094,7 @@ test "a root with a registry converts its children from it, never from a relatio
     };
     children.shrinkRetainingCapacity(kept);
     try v1.put(both, "subagent", "children.json", try std.json.Stringify.valueAlloc(a, registry, .{}));
-    const header = try relationship_index_codec.encodeHeader(alloc, .{ .high_watermark = 1, .active_count = 1 });
+    const header = try relationshipHeader(alloc, 1, 1);
     defer alloc.free(header);
     try v1.put(both, "subagent", "relationship-index.bin", header);
     const page = try relationshipPage(alloc, indexed_kid);
@@ -28472,9 +28433,17 @@ test "an older format's inline result converts as v1's migration stores it: unde
         .stored_output_bytes = 20,
     }};
     var steps: [1]types.ToolExecutionStep = undefined;
-    const text = try session_json.renderSessionJson(alloc, "v1-inline", 10, 20, types.ConversationLanguage.default(), "/w", &.{toolTurn("run it", &results, &steps)}, .{});
-    defer alloc.free(text);
-    try v1.put("v1-inline", null, "session.json", text);
+    const turn = toolTurn("run it", &results, &steps);
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try out.writer.writeAll(
+        "{\"schema_version\":1,\"id\":\"v1-inline\",\"created_at_ms\":10,\"updated_at_ms\":20," ++
+            "\"workspace_root\":\"/w\",\"conversation_language\":\"und\",\"history_len\":1,\"history\":[" ++
+            "{\"kind\":\"assistant\",\"user\":{\"text\":\"run it\",\"images\":[]},\"assistant\":\"done\",\"execution\":",
+    );
+    try session_json.writeExecutionMemoryJson(&out.writer, turn.assistant.execution);
+    try out.writer.writeAll("}]}");
+    try v1.put("v1-inline", null, "session.json", out.written());
 
     const s = try openConverted(&t, "v1-inline");
     defer s.close();
@@ -28569,7 +28538,9 @@ test "a v1 folder whose kind cannot be told stays listed and is reported unreada
     try v1.put(v1_unknown_id, null, "session.json", "{ not json");
 
     var cancel = std.atomic.Value(bool).init(false);
-    var list = try listSummaries(&t.store, alloc, null, &cancel);
+    var list = try listSummariesWith(&t.store, alloc, null, &cancel, struct {
+        pub fn v2Listed(_: @This(), _: []const session_store.SessionSummary) void {}
+    }{});
     defer {
         for (list.items) |*summary| summary.deinit(alloc);
         list.deinit(alloc);
@@ -28594,7 +28565,6 @@ test "a v1 folder whose kind cannot be told stays listed and is reported unreada
 
 test "a legacy session larger than the current format's metadata converts (D61)" {
     const alloc = testing.allocator;
-    const session_json = @import("session_json.zig");
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
@@ -28603,7 +28573,12 @@ test "a legacy session larger than the current format's metadata converts (D61)"
     const long_answer = try alloc.alloc(u8, session_codec.max_session_metadata_bytes);
     defer alloc.free(long_answer);
     @memset(long_answer, 'a');
-    const text = try session_json.renderSessionJson(alloc, "v1-big-legacy", 10, 20, types.ConversationLanguage.default(), "/w", &.{assistantTurn("old question", long_answer)}, .{});
+    const text = try alloc.print(
+        "{{\"schema_version\":1,\"id\":\"v1-big-legacy\",\"created_at_ms\":10,\"updated_at_ms\":20," ++
+            "\"workspace_root\":\"/w\",\"conversation_language\":\"und\",\"history_len\":1,\"history\":[" ++
+            "{{\"kind\":\"assistant\",\"user\":{{\"text\":\"old question\",\"images\":[]}},\"assistant\":\"{s}\"}}]}}",
+        .{long_answer},
+    );
     defer alloc.free(text);
     try testing.expect(text.len > session_codec.max_session_metadata_bytes);
     try v1.put("v1-big-legacy", null, "session.json", text);
@@ -28685,7 +28660,7 @@ test "a v1 side file larger than one v2 blob is left out and named, its v1 folde
     defer again.deinit(alloc);
     for (roots) |id| try testing.expect(V1Home.exists(&t, id));
     try testing.expectEqual(@as(u64, sm.max_blob_bytes + 1), (try t.tmp.dir.statFile(io, try v1.sessionPath(roots[1], "logs/commands/replay.bin"), .{})).size);
-    var doctor_report = try doctor(&t.store, alloc, 64, 0, .count);
+    var doctor_report = try doctorWith(&t.store, alloc, .{ .limit = 64, .now_ms = 0, .orphans = .count });
     defer doctor_report.deinit(alloc);
     try testing.expectEqual(@as(usize, 2), doctor_report.keeps_left_out);
 }
@@ -28939,7 +28914,7 @@ test "a fork's report lines leave out its source's subagents from before the for
         try testing.expectEqualStrings(owned[0].id, named);
     }
     // The source still reads its own subagent.
-    const source_lines = try parent.reportLines(a);
+    const source_lines = (try parent.reportLog(a, null)).lines;
     try testing.expectEqual(@as(usize, 2), source_lines.len);
     try testing.expectEqualStrings(kept_id, source_lines[0].spawned.child);
     try testing.expectEqualStrings(kept_id, source_lines[1].finished.child);
@@ -28968,7 +28943,7 @@ test "a later session_created line does not hide a session's own report lines" {
         }
         try parent.appendChildLines(&.{.{ .finished = .{ .child = kid_id, .work_id = "w1", .outcome = .ok, .data = "{\"report\":true}" } }});
         try parent.commitTurn(assistantTurn("delegate", "delegated"), types.ConversationLanguage.default());
-        const before = try parent.reportLines(a);
+        const before = (try parent.reportLog(a, null)).lines;
         try testing.expectEqual(@as(usize, 2), before.len);
         try testing.expectEqualStrings(kid_id, before[0].spawned.child);
         try testing.expectEqualStrings(kid_id, before[1].finished.child);
@@ -29010,7 +28985,7 @@ test "a later session_created line does not hide a session's own report lines" {
     try t.tmp.dir.writeFile(io, .{ .sub_path = log_path, .data = patched.items });
 
     // Read through the open session: a reopen refuses the renamed line 1.
-    const lines = try parent.reportLines(a);
+    const lines = (try parent.reportLog(a, null)).lines;
     try testing.expectEqual(@as(usize, 2), lines.len);
     try testing.expectEqualStrings(kid_id, lines[0].spawned.child);
     try testing.expectEqualStrings(kid_id, lines[1].finished.child);
@@ -29107,11 +29082,11 @@ test "a subagent copy whose cut lands on its own subagent's child_finished line 
     defer copy.close();
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const copy_lines = try copy.reportLines(arena.allocator());
+    const copy_lines = (try copy.reportLog(arena.allocator(), null)).lines;
     for (copy_lines) |line| try testing.expect(!std.mem.eql(u8, grand_id, reportChild(line)));
 
     // The kid itself still reads its grandchild's spawn and finish.
-    const own_lines = try kid.reportLines(arena.allocator());
+    const own_lines = (try kid.reportLog(arena.allocator(), null)).lines;
     try testing.expectEqual(@as(usize, 2), own_lines.len);
     try testing.expectEqualStrings(grand_id, own_lines[0].spawned.child);
     try testing.expectEqualStrings(grand_id, own_lines[1].finished.child);
@@ -29144,7 +29119,7 @@ test "a fork's report lines keep its own owed reports and leave out the source's
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    const lines = try fork.reportLines(a);
+    const lines = (try fork.reportLog(a, null)).lines;
     var spawned_b = false;
     var finished_b = false;
     for (lines) |line| {
@@ -29163,7 +29138,7 @@ test "a fork's report lines keep its own owed reports and leave out the source's
     }
     try testing.expect(spawned_b and finished_b);
 
-    const source_lines = try parent.reportLines(a);
+    const source_lines = (try parent.reportLog(a, null)).lines;
     try testing.expectEqual(@as(usize, 2), source_lines.len);
     try testing.expectEqualStrings(kid_a, source_lines[0].spawned.child);
     try testing.expectEqualStrings(kid_a, source_lines[1].finished.child);
@@ -29200,7 +29175,7 @@ test "a fork of a fork leaves out both earlier sessions' subagents" {
     defer second.close();
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const lines = try second.reportLines(arena.allocator());
+    const lines = (try second.reportLog(arena.allocator(), null)).lines;
     for (lines) |line| {
         const child = reportChild(line);
         try testing.expect(!std.mem.eql(u8, kid_a, child));
@@ -29244,10 +29219,10 @@ test "a fork's pre-fork lines past the first read page are left out too" {
     defer fork.close();
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const lines = try fork.reportLines(arena.allocator());
+    const lines = (try fork.reportLog(arena.allocator(), null)).lines;
     for (lines) |line| try testing.expect(!std.mem.eql(u8, kid_a, reportChild(line)));
     // The source reads its own A lines from the same page, so the page is real.
-    const source_lines = try source.reportLines(arena.allocator());
+    const source_lines = (try source.reportLog(arena.allocator(), null)).lines;
     try testing.expectEqual(@as(usize, 2), source_lines.len);
 }
 
@@ -29407,7 +29382,7 @@ test "steering write with input_id emits item steering and input_delivered in on
     const sid = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(sid);
     const user: types.UserTurn = .{ .text = @constCast("first prompt") };
-    try s.appendProgress(user, .{}, .{});
+    try s.appendProgressWithRecord(user, .{}, null, .{}, .keep);
 
     var steer = [_]types.PersistedSteering{.{
         .text = @constCast("adjust plan"),
@@ -29415,7 +29390,7 @@ test "steering write with input_id emits item steering and input_delivered in on
         .input_id = 7,
     }};
     const before_batches = recorder.batches.items.len;
-    try s.appendProgress(user, .{ .steering = &steer }, .{});
+    try s.appendProgressWithRecord(user, .{ .steering = &steer }, null, .{}, .keep);
     const after_batches = recorder.batches.items.len;
     try testing.expectEqual(before_batches + 1, after_batches);
 
@@ -29471,10 +29446,10 @@ test "second write repeating streamed piece adds no second input_delivered marke
 
     const id1 = try s.recordInputAccepted("prompt");
     const user: types.UserTurn = .{ .text = @constCast("prompt"), .input_id = id1 };
-    try s.appendProgress(user, .{}, .{});
+    try s.appendProgressWithRecord(user, .{}, null, .{}, .keep);
     const id2 = try s.recordInputAccepted("steer");
     var steer = [_]types.PersistedSteering{.{ .text = @constCast("steer"), .after_tool_step_count = 0, .input_id = id2 }};
-    try s.appendProgress(user, .{ .steering = &steer }, .{});
+    try s.appendProgressWithRecord(user, .{ .steering = &steer }, null, .{}, .keep);
     try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .steering = &steer } } }, types.ConversationLanguage.default());
     s.close();
 
@@ -30029,9 +30004,9 @@ test "reportLines returns OutOfMemory on child_report parse OOM" {
         var arena = std.heap.ArenaAllocator.init(base_alloc);
         defer arena.deinit();
         var fail_at = FailAt{ .backing = arena.allocator(), .target = target };
-        const res = s.reportLines(fail_at.allocator());
+        const res = s.reportLog(fail_at.allocator(), null);
         if (!fail_at.induced) {
-            const lines = try res;
+            const lines = (try res).lines;
             try testing.expectEqual(@as(usize, 1), lines.len);
             break;
         }
@@ -30054,7 +30029,7 @@ test "loadMovedMap and loadRecords return OutOfMemory instead of InvalidSessionF
     const s = try Session.create(base_alloc, &t.store, "/w", .ask, testSeed(&model));
     defer s.close();
     const user_turn: types.UserTurn = .{ .text = @constCast("go") };
-    try s.appendProgress(user_turn, .{}, .{});
+    try s.appendProgressWithRecord(user_turn, .{}, null, .{}, .keep);
     try s.commitTurn(.{ .assistant = .{ .user = user_turn, .assistant = @constCast("ok") } }, types.ConversationLanguage.default());
 
     const zero_hash = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -30552,8 +30527,8 @@ test "appendProgress encodes each unchanged streamed piece once across growing s
             try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 0, .compaction_count = 1 }, true, .{ .turns = 0, .tool_steps = 10 });
         }
         if (k < 20) {
-            try s.appendProgress(user, .{ .tool_steps = steps[0..k] }, running);
-            try s.appendProgress(user, .{ .tool_steps = steps[0..k] }, running);
+            try s.appendProgressWithRecord(user, .{ .tool_steps = steps[0..k] }, null, running, .keep);
+            try s.appendProgressWithRecord(user, .{ .tool_steps = steps[0..k] }, null, running, .keep);
         } else {
             try s.appendProgressWithRecord(user, .{ .tool_steps = steps[10..k] }, .{ .tool_steps = steps[0..k] }, running, .keep);
             try s.appendProgressWithRecord(user, .{ .tool_steps = steps[10..k] }, .{ .tool_steps = steps[0..k] }, running, .keep);
@@ -30578,13 +30553,13 @@ test "appendProgress digest cache preserves drift supersede, created_at_ms repar
     defer if (!closed) s.close();
     const user: types.UserTurn = .{ .text = @constCast("work") };
     const steps = try stepsUpTo(a, 3);
-    try s.appendProgress(user, .{ .tool_steps = steps[0..2] }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = steps[0..2] }, null, .{}, .keep);
 
     // Changing only `created_at_ms` misses the digest, falls back to samePiece, and keeps the open turn.
     const restamped = try a.dupe(types.ToolExecutionStep, steps[0..2]);
     restamped[1].tool_results = try a.dupe(types.PersistedToolResult, steps[1].tool_results);
     restamped[1].tool_results[0].created_at_ms = 9999;
-    try s.appendProgress(user, .{ .tool_steps = restamped }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = restamped }, null, .{}, .keep);
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
     try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, id, superseded_type));
@@ -30592,17 +30567,17 @@ test "appendProgress digest cache preserves drift supersede, created_at_ms repar
     // Mutating step 2's arguments while index 0..2 match by digest supersedes cleanly without UAF on borrowed slices.
     const drifted = try a.dupe(types.ToolExecutionStep, steps[0..3]);
     drifted[1].tool_calls = try a.dupe(types.ToolCall, &.{.{ .id = steps[1].tool_calls[0].id, .name = "read_file", .arguments_json = "{\"path\":\"changed\"}" }});
-    try s.appendProgress(user, .{ .tool_steps = drifted }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = drifted }, null, .{}, .keep);
     try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, superseded_type));
 
     // In-place byte mutation on an already-streamed preview is also caught.
     const preview_buf = try a.dupe(u8, "abcdef");
     drifted[0].tool_results = try a.dupe(types.PersistedToolResult, drifted[0].tool_results);
     drifted[0].tool_results[0].preview = preview_buf;
-    try s.appendProgress(user, .{ .tool_steps = drifted }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = drifted }, null, .{}, .keep);
     try testing.expectEqual(@as(usize, 2), try countItems(t.store.manager, id, superseded_type));
     preview_buf[3] = 'Z';
-    try s.appendProgress(user, .{ .tool_steps = drifted }, .{});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = drifted }, null, .{}, .keep);
     try testing.expectEqual(@as(usize, 3), try countItems(t.store.manager, id, superseded_type));
 
     // After compaction and a cut-copy supersede, a second drift inside the cut copy also supersedes cleanly.
@@ -30675,8 +30650,8 @@ test "appendProgress piece digest resists wyhash secret-zeroing collisions" {
     try testing.expect(!std.meta.eql(s.eventDigest(ev1), s.eventDigest(ev2)));
 
     const steps = try stepsUpTo(a, 1);
-    try s.appendProgress(user_a, .{}, .{});
-    try s.appendProgress(user_b, .{ .tool_steps = steps }, .{});
+    try s.appendProgressWithRecord(user_a, .{}, null, .{}, .keep);
+    try s.appendProgressWithRecord(user_b, .{ .tool_steps = steps }, null, .{}, .keep);
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
     try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, superseded_type));
@@ -30709,7 +30684,7 @@ test "discarding running calls clears prior tool_running and assistant_running o
         const id = try alloc.dupe(u8, s.id());
         defer alloc.free(id);
         const user: types.UserTurn = .{ .text = @constCast("find docs") };
-        try s.appendProgress(user, .{}, .{ .discard = true });
+        try s.appendProgressWithRecord(user, .{}, null, .{ .discard = true }, .keep);
         try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, id, running_discarded_type));
 
         const sh0: types.ToolCall = .{ .id = "sh0", .name = "shell", .arguments_json = "{}" };
@@ -30727,12 +30702,12 @@ test "discarding running calls clears prior tool_running and assistant_running o
             .tool_calls = &sh0_calls,
             .tool_results = &sh0_results,
         }};
-        try s.appendProgress(user, .{}, .{ .calls = &.{sh0}, .assistant = "ran sh0" });
+        try s.appendProgressWithRecord(user, .{}, null, .{ .calls = &.{sh0}, .assistant = "ran sh0" }, .keep);
         const e1 = makeSearch("e1", "{\"content\":\"DISCARDED_A1\"}");
-        try s.appendProgress(user, .{ .tool_steps = &prior_steps }, .{ .calls = &.{e1}, .assistant = "PREFIX_A1" });
-        try s.appendProgress(user, .{ .tool_steps = &prior_steps }, .{ .discard = true });
+        try s.appendProgressWithRecord(user, .{ .tool_steps = &prior_steps }, null, .{ .calls = &.{e1}, .assistant = "PREFIX_A1" }, .keep);
+        try s.appendProgressWithRecord(user, .{ .tool_steps = &prior_steps }, null, .{ .discard = true }, .keep);
         // Second discard after clearing writes nothing extra.
-        try s.appendProgress(user, .{ .tool_steps = &prior_steps }, .{ .discard = true });
+        try s.appendProgressWithRecord(user, .{ .tool_steps = &prior_steps }, null, .{ .discard = true }, .keep);
         try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, running_discarded_type));
         s.close();
 
@@ -30757,8 +30732,8 @@ test "discarding running calls clears prior tool_running and assistant_running o
         defer alloc.free(id);
         const user: types.UserTurn = .{ .text = @constCast("cancel me") };
         const e1 = makeSearch("e1", "{\"content\":\"DISCARDED_CANCEL\"}");
-        try s.appendProgress(user, .{}, .{ .calls = &.{e1}, .assistant = "PREFIX_CANCEL" });
-        try s.appendProgress(user, .{}, .{ .discard = true });
+        try s.appendProgressWithRecord(user, .{}, null, .{ .calls = &.{e1}, .assistant = "PREFIX_CANCEL" }, .keep);
+        try s.appendProgressWithRecord(user, .{}, null, .{ .discard = true }, .keep);
         try s.commitTurn(.{ .interrupted = .{ .user = user, .terminal_reason = .cancelled } }, types.ConversationLanguage.default());
         s.close();
 
@@ -30782,9 +30757,9 @@ test "discarding running calls clears prior tool_running and assistant_running o
         const user: types.UserTurn = .{ .text = @constCast("reuse e1") };
         const e1_a1 = makeSearch("e1", "{\"content\":\"OLD_A1\"}");
         const e1_a2 = makeSearch("e1", "{\"content\":\"NEW_A2\"}");
-        try s.appendProgress(user, .{}, .{ .calls = &.{e1_a1}, .assistant = "LONG_PREFIX_FROM_ATTEMPT_1" });
-        try s.appendProgress(user, .{}, .{ .discard = true });
-        try s.appendProgress(user, .{}, .{ .calls = &.{e1_a2}, .assistant = "P2" });
+        try s.appendProgressWithRecord(user, .{}, null, .{ .calls = &.{e1_a1}, .assistant = "LONG_PREFIX_FROM_ATTEMPT_1" }, .keep);
+        try s.appendProgressWithRecord(user, .{}, null, .{ .discard = true }, .keep);
+        try s.appendProgressWithRecord(user, .{}, null, .{ .calls = &.{e1_a2}, .assistant = "P2" }, .keep);
         s.close();
 
         const r = try Session.resumeSession(alloc, &t.store, .{ .id = id }, "/w", .ask);
@@ -30806,10 +30781,10 @@ test "discarding running calls clears prior tool_running and assistant_running o
         var builder = session_log.ConversationTurnBuilder.init(alloc);
         defer builder.deinit();
         const src: Source = .{ .store = &t.store, .id = "s-invalid" };
-        try testing.expect(!discardRunningItem(src, &builder, .{ .turn = 1, .type = running_discarded_type, .data = "{}" }));
+        try testing.expect(!emptyTurnMarkerItem(running_discarded_type, src, &builder, .{ .turn = 1, .type = running_discarded_type, .data = "{}" }));
         try builder.begin(.{ .text = "hi" });
-        try testing.expect(!discardRunningItem(src, &builder, .{ .turn = 1, .type = running_discarded_type, .data = "{\"x\":1}" }));
-        try testing.expect(discardRunningItem(src, &builder, .{ .turn = 1, .type = running_discarded_type, .data = "{}" }));
+        try testing.expect(!emptyTurnMarkerItem(running_discarded_type, src, &builder, .{ .turn = 1, .type = running_discarded_type, .data = "{\"x\":1}" }));
+        try testing.expect(emptyTurnMarkerItem(running_discarded_type, src, &builder, .{ .turn = 1, .type = running_discarded_type, .data = "{}" }));
     }
 }
 
@@ -30843,7 +30818,7 @@ test "full transcript screen isolation keeps store manager alive across copy and
     const s = try Session.create(alloc, &moved, "/w", .app, testSeed(&model));
     var session_open = true;
     defer if (session_open) s.close();
-    try s.appendProgress(.{ .text = @constCast("hi") }, .{}, .{});
+    try s.appendProgressWithRecord(.{ .text = @constCast("hi") }, .{}, null, .{}, .keep);
     const payload = "stored full transcript payload";
     const hash = try BlobHost.put(s.host, payload);
     const host = s.host;
@@ -30932,7 +30907,7 @@ test "full transcript screen isolation: randomized BlobHost and Store lifetime" 
                     const slot = rng.uintLessThan(usize, 4);
                     if (sessions[slot] == null) {
                         const s = try Session.create(alloc, &store, "/w", .app, testSeed(&model));
-                        try s.appendProgress(.{ .text = @constCast("x") }, .{}, .{});
+                        try s.appendProgressWithRecord(.{ .text = @constCast("x") }, .{}, null, .{}, .keep);
                         sessions[slot] = s;
                         live_sessions += 1;
                     }

@@ -1796,7 +1796,9 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
           await session.sendText("OWED_MAIN start alpha");
           await session.waitForText("OWED_MAIN_DONE", 30_000);
           const card = await session.waitForPane(
-            (pane) => pane.includes("alpha: The provider rejected this request") && pane.includes("Stop alpha"),
+            (pane) =>
+              pane.includes("The provider rejected this request. What should fx do?") &&
+              pane.includes("Stop alpha"),
             30_000,
           );
           if (stopped) {
@@ -2009,9 +2011,11 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
               if (last?.role === "tool" && JSON.stringify(last.content).includes("beta_wait")) waitResult ??= JSON.stringify(last.content);
               return answerByLetter(body);
             }
-            if (body.includes("wait_t")) return answerByLetter(body);
-            // One step, run in order: the command, then `wait` as soon as it ends, with no request between them, so the
-            // wait runs inside the switch's hold.
+            if (body.includes("wait_t")) {
+              return call("beta_wait", "subagent", { request: { action: "wait" } });
+            }
+            // Emit wait_t first and beta_wait on the next step so wait_t finishes before `wait` runs
+            // (deferred shell(run) would otherwise start wait_t and run `wait` before the switch hold).
             return fakeGatewaySse([
               {
                 type: "tool-call",
@@ -2026,7 +2030,6 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
                   },
                 },
               },
-              { type: "tool-call", toolCallId: "beta_wait", toolName: "subagent", input: { request: { action: "wait" } } },
               { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
             ]);
           }

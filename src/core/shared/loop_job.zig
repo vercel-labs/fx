@@ -1,7 +1,7 @@
 //! One call that can wait on a child process, such as a browser opener or a
 //! clipboard tool, run as an `std.Io` task so the input loop never waits for
 //! it (`RULES.md` H3). The loop starts the call with `begin` and returns at
-//! once, sees it end with `poll`, and takes it with `take`, whose wait on the
+//! once, and takes it with `take` once it ends, whose wait on the
 //! task returns at once because the task has set its done flag. One call runs
 //! at a time. Its owner cancels and awaits a running task on shutdown, so no
 //! task outlives fx (RULES D7). A build with no threads runs the call inside
@@ -64,14 +64,6 @@ pub fn Job(comptime Work: type) type {
         /// Whether a call runs or waits to be taken.
         pub fn running(self: *const Self) bool {
             return self.task != null;
-        }
-
-        /// The finished call, or null while it runs or when none was begun.
-        /// Valid until `take`.
-        pub fn poll(self: *const Self) ?*const Work {
-            const task = self.task orelse return null;
-            if (!task.done.load(.acquire)) return null;
-            return &task.work;
         }
 
         /// The finished call, which the caller then owns and frees with its
@@ -162,13 +154,11 @@ test "a loop job runs its call off the calling thread and hands it over once it 
     gate.entered.waitUncancelable(io);
     // The call waits for the test, and `begin` already returned.
     try testing.expect(job.running());
-    try testing.expectEqual(@as(?*const HeldCall, null), job.poll());
     try testing.expectEqual(@as(?HeldCall, null), job.take());
     try testing.expectError(error.JobBusy, job.begin(testing.allocator, .{ .gate = &gate, .input = 1, .freed = &freed }));
 
     gate.release.set(io);
-    while (job.poll() == null) std.atomic.spinLoopHint();
-    try testing.expectEqual(@as(u32, 42), job.poll().?.result);
+    while (!job.task.?.done.load(.acquire)) std.atomic.spinLoopHint();
     var taken = job.take().?;
     try testing.expect(!job.running());
     try testing.expectEqual(@as(u32, 42), taken.result);
@@ -188,7 +178,7 @@ test "a loop job's take does not count as an input loop wait" {
     const reports = input_loop_guard.reportCountForTest();
     try job.begin(testing.allocator, .{ .gate = &gate, .input = 2, .freed = &freed });
     gate.release.set(io);
-    while (job.poll() == null) std.atomic.spinLoopHint();
+    while (!job.task.?.done.load(.acquire)) std.atomic.spinLoopHint();
     var taken = job.take().?;
     taken.deinit();
     try testing.expectEqual(reports, input_loop_guard.reportCountForTest());

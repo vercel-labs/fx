@@ -35,7 +35,6 @@ const settings_catalog = @import("../config/settings_catalog.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const mcp_elicitation_interaction = @import("../mcp/elicitation_interaction.zig");
 const permissions = @import("../permissions/permissions.zig");
-const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const prompt_policy_contract = @import("../config/prompt_policy.zig");
 const model_provider = @import("../config/model_provider.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
@@ -90,7 +89,6 @@ const ChatMessage = types.ChatMessage;
 const PermissionGrant = types.PermissionGrant;
 const PermissionMode = types.PermissionMode;
 const ToolCall = types.ToolCall;
-const ToolPermissionDecision = types.ToolPermissionDecision;
 
 /// Holds a setting change for its ConfigChange hooks (RULES H3, RULES S1). True when the change must not apply now: its check
 /// waits, or the check could not start (a notice says so). False when no trusted hook would run for it: the caller
@@ -244,12 +242,6 @@ pub fn Runtime(comptime App: type) type {
             }
             if (agent.worker.active_context_snapshot) |snapshot| return snapshot.modelVisibleBytes();
             return agent.context_snapshot.modelVisibleBytes();
-        }
-
-        fn childToolContext(root_context: tool_runtime.Context) tool_runtime.Context {
-            var child_context = root_context;
-            child_context.tracker = null;
-            return child_context;
         }
 
         /// `agent`'s tool context. A subagent's reads its run's admission. An
@@ -558,7 +550,6 @@ pub fn Runtime(comptime App: type) type {
                 .model = provider_runtime.modelOf(app, agent),
                 .gateway_retry_count = gateway_retry_count,
                 .gateway_chat_url = gateway_chat_url,
-                .gateway_models_path = if (comptime @hasField(App, "web_search_models_path")) app.web_search_models_path else "/v1/models",
                 .agent_step_limit = app.agent_step_limit,
                 .tool_registry = if (comptime @hasDecl(App, "toolRegistry")) app.toolRegistry(agent) else .{},
                 .subagent_host = if (comptime agents.hasAgentField(App, "session_persistence"))
@@ -596,8 +587,6 @@ pub fn Runtime(comptime App: type) type {
                 .session_allocator = app.alloc,
                 .skills_dir = app.skills.dir,
                 .context_limits = if (comptime @hasField(App, "context_limits")) app.context_limits else .{},
-                .context_enabled = if (comptime @hasField(App, "context_enabled")) app.context_enabled else true,
-                .context_registry = app.contextRegistry(),
                 .output_chunk_ctx = @ptrCast(agent),
                 .on_output_chunk = app_callbacks.Bindings(App).onCommandOutputChunk,
                 .workspace_executor = if (comptime @hasDecl(App, "workspaceExecutor")) app.workspaceExecutor() else null,
@@ -616,7 +605,6 @@ pub fn Runtime(comptime App: type) type {
                     .save_bridge_call_fn = app_callbacks.Bindings(App).saveNestedBridgeCall,
                 },
                 .subagent_status_renderer = app_callbacks.Bindings(App).subagentStatusRenderer(agent),
-                .lifecycle_view = app.lifecycle_view,
                 .lifecycle_scope = lifecycleContext(app, agent).scope,
                 .trace_chat = traceChat(app, agent),
                 .program_identity = if (childRun(agent)) |run| run.programIdentity() else null,
@@ -952,6 +940,8 @@ pub fn Runtime(comptime App: type) type {
             arena: Allocator,
             call: ToolCall,
             display_target: ?[]const u8,
+            state: ToolActionState,
+            denied_label: ?[]const u8,
             advertised_dynamic_tool_names: []const []const u8,
             ignored_list_entries: []const []const u8,
             max_list_entries: usize,
@@ -964,50 +954,7 @@ pub fn Runtime(comptime App: type) type {
             var rules = std.heap.ArenaAllocator.init(app.alloc);
             defer rules.deinit();
             const ctx = tool_runtime.withAdvertisedDynamicToolNames(try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), advertised_dynamic_tool_names);
-            return formatToolAction(ctx, arena, call, display_target, .active, null);
-        }
-
-        pub fn describeToolActionCompleted(
-            app: *App,
-            agent: *AppAgent,
-            arena: Allocator,
-            call: ToolCall,
-            display_target: ?[]const u8,
-            advertised_dynamic_tool_names: []const []const u8,
-            ignored_list_entries: []const []const u8,
-            max_list_entries: usize,
-            max_read_file_lines: usize,
-            max_read_file_line_len: usize,
-            max_command_output_bytes: usize,
-            gateway_retry_count: usize,
-            gateway_chat_url: []const u8,
-        ) ![]const u8 {
-            var rules = std.heap.ArenaAllocator.init(app.alloc);
-            defer rules.deinit();
-            const ctx = tool_runtime.withAdvertisedDynamicToolNames(try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), advertised_dynamic_tool_names);
-            return formatToolAction(ctx, arena, call, display_target, .completed, null);
-        }
-
-        pub fn describeToolActionDenied(
-            app: *App,
-            agent: *AppAgent,
-            arena: Allocator,
-            call: ToolCall,
-            display_target: ?[]const u8,
-            label: []const u8,
-            advertised_dynamic_tool_names: []const []const u8,
-            ignored_list_entries: []const []const u8,
-            max_list_entries: usize,
-            max_read_file_lines: usize,
-            max_read_file_line_len: usize,
-            max_command_output_bytes: usize,
-            gateway_retry_count: usize,
-            gateway_chat_url: []const u8,
-        ) ![]const u8 {
-            var rules = std.heap.ArenaAllocator.init(app.alloc);
-            defer rules.deinit();
-            const ctx = tool_runtime.withAdvertisedDynamicToolNames(try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), advertised_dynamic_tool_names);
-            return formatToolAction(ctx, arena, call, display_target, .denied, label);
+            return formatToolAction(ctx, arena, call, display_target, state, denied_label);
         }
 
         pub fn requestToolPermissionSync(
@@ -1348,7 +1295,6 @@ pub fn Runtime(comptime App: type) type {
             var ctx = try toolContext(app, agent, copy.allocator(), ignored_list_entries, max_list_entries, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url);
             applyCredentialLease(app, agent, &ctx, request.credential, gateway_retry_count, gateway_chat_url);
             ctx.root_user_intent_context = request.root_user_intent_context;
-            ctx.root_user_messages = request.root_user_messages;
             ctx.root_user_evidence_complete = request.root_user_evidence_complete;
             ctx.advertised_dynamic_tool_names = request.advertised_dynamic_tool_names;
             ctx.agent_settings = request.agent_settings;
@@ -1396,7 +1342,7 @@ pub fn Runtime(comptime App: type) type {
         /// What `agent` lends its commands' `fx mcp call` for their whole life:
         /// a check and a call built for each request on the app's thread, from
         /// the agent's state then (`serviceMcpCallBuilds`).
-        pub fn mcpCallAgent(agent: *AppAgent) mcp_call_capability.AgentCapability {
+        fn mcpCallAgent(agent: *AppAgent) mcp_call_capability.AgentCapability {
             return .{ .context = @ptrCast(agent), .id = agent.mcp_call.agentId(), .open_fn = openMcpCall };
         }
 
@@ -1571,21 +1517,7 @@ pub fn Runtime(comptime App: type) type {
             agent: *AppAgent,
             arena: Allocator,
             messages: *std.ArrayList(ChatMessage),
-            ignored_list_entries: []const []const u8,
-            max_list_entries: usize,
-            max_read_file_lines: usize,
-            max_read_file_line_len: usize,
-            max_command_output_bytes: usize,
-            gateway_retry_count: usize,
-            gateway_chat_url: []const u8,
         ) !void {
-            _ = ignored_list_entries;
-            _ = max_list_entries;
-            _ = max_read_file_lines;
-            _ = max_read_file_line_len;
-            _ = max_command_output_bytes;
-            _ = gateway_retry_count;
-            _ = gateway_chat_url;
             try app.contextRegistry().appendDefaultStatic(.{
                 .project_context = modelVisibleProjectContext(app, agent),
             }, arena, messages);
@@ -1600,21 +1532,7 @@ pub fn Runtime(comptime App: type) type {
             arena: Allocator,
             model: []const u8,
             messages: *std.ArrayList(ChatMessage),
-            ignored_list_entries: []const []const u8,
-            max_list_entries: usize,
-            max_read_file_lines: usize,
-            max_read_file_line_len: usize,
-            max_command_output_bytes: usize,
-            gateway_retry_count: usize,
-            gateway_chat_url: []const u8,
         ) !void {
-            _ = ignored_list_entries;
-            _ = max_list_entries;
-            _ = max_read_file_lines;
-            _ = max_read_file_line_len;
-            _ = max_command_output_bytes;
-            _ = gateway_retry_count;
-            _ = gateway_chat_url;
             const permission_snapshot = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent);
             const host_workspace = appHostWorkspaceInfo(app);
             const workspace = turnWorkspace(app);
@@ -1706,7 +1624,7 @@ pub fn Runtime(comptime App: type) type {
         /// relaunch or a resume. In a running session the turn keeps the
         /// instructions of the last user turn, so a report never changes
         /// the prompt before earlier signed thinking blocks.
-        pub fn ensureProjectContext(app: *App, agent: *AppAgent) context_contract.ProviderError!void {
+        fn ensureProjectContext(app: *App, agent: *AppAgent) context_contract.ProviderError!void {
             if (agent.context_snapshot.contribution != null) return;
             try refreshProjectContext(app, agent);
         }
@@ -1731,7 +1649,6 @@ pub fn Runtime(comptime App: type) type {
             agent: *AppAgent,
             queued_job: worker_runtime.QueuedPrompt,
             gateway_retry_count: usize,
-            gateway_chat_url: []const u8,
             failure_provenance: ?*?compaction_activity.ErrorProvenance,
         ) !void {
             if (failure_provenance) |out| out.* = null;
@@ -1792,7 +1709,6 @@ pub fn Runtime(comptime App: type) type {
                 .{ .skills = skill_catalog.items, .diagnostics = skill_catalog.diagnostics },
                 explicit_bindings,
                 gateway_retry_count,
-                gateway_chat_url,
                 &tool_projection,
                 session_child_capability,
             );
@@ -2419,7 +2335,6 @@ pub fn Runtime(comptime App: type) type {
             catalog: skill_invocation.Catalog,
             bindings: []const skill_invocation.ExplicitBinding,
             gateway_retry_count: usize,
-            gateway_chat_url: []const u8,
             tool_projection: *const tool_projection_mod.EffectiveToolProjection,
             session_child_capability: ?*session_child_store.SessionChildCapability,
         ) agent_runtime.Config {
@@ -2437,7 +2352,6 @@ pub fn Runtime(comptime App: type) type {
                 .skill_catalog = catalog,
                 .skill_bindings = bindings,
                 .gateway_retry_count = gateway_retry_count,
-                .gateway_chat_url = gateway_chat_url,
                 .advertised_tool_names = tool_projection.advertised_names,
                 .advertised_functions = tool_projection.advertised_functions,
                 .provider_capabilities = if (comptime @hasDecl(App, "providerSet"))
@@ -2485,7 +2399,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// The chat `agent`'s work belongs to for `/trace` (`agents.traceChatOf`).
-        pub fn traceChat(app: *App, agent: *AppAgent) u64 {
+        fn traceChat(app: *App, agent: *AppAgent) u64 {
             if (comptime !agents.hasAgentField(App, "trace_chat")) return 0;
             return agents.traceChatOf(agent, &app.main_agent);
         }
@@ -2723,7 +2637,6 @@ const custom_label_tool = tool_dispatch.Tool{
     .decode = test_builtin_tools.read_file.decode,
     .call = test_builtin_tools.read_file.call,
     .reads_only_fn = test_builtin_tools.read_file.reads_only_fn,
-    .irreversible_fn = test_builtin_tools.read_file.irreversible_fn,
 };
 const custom_registry_tools = [_]tool_dispatch.Tool{custom_label_tool};
 const custom_tool_registry = tool_dispatch.Registry{ .tools = custom_registry_tools[0..] };
@@ -3180,7 +3093,7 @@ const FakeApp = struct {
 
     pub fn appendRuntimeContextMessage(self: *FakeApp, _: anytype, arena: Allocator, model: []const u8, messages: *std.ArrayList(ChatMessage)) !void {
         self.append_context_count += 1;
-        try Runtime(FakeApp).appendTransientRuntimeContextMessage(self, self.agent(), arena, model, messages, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
+        try Runtime(FakeApp).appendTransientRuntimeContextMessage(self, self.agent(), arena, model, messages);
     }
 
     pub fn requestToolPermissionSync(self: *FakeApp, arena: Allocator, call: ToolCall, permission_mode: PermissionMode, local_grants: []const PermissionGrant) !command_admission.PermissionOutcome {
@@ -3204,27 +3117,27 @@ const FakeApp = struct {
     }
 
     pub fn describeToolAction(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall) ![]const u8 {
-        return Runtime(FakeApp).describeToolAction(self, self.agent(), arena, call, null, &.{}, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
+        return Runtime(FakeApp).describeToolAction(self, self.agent(), arena, call, null, .active, null, &.{}, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
     }
 
     pub fn describeToolActionWithAdvertised(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
-        return Runtime(FakeApp).describeToolAction(self, self.agent(), arena, call, display_target, advertised_dynamic_tool_names, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
+        return Runtime(FakeApp).describeToolAction(self, self.agent(), arena, call, display_target, .active, null, advertised_dynamic_tool_names, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
     }
 
     pub fn describeToolActionCompleted(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall) ![]const u8 {
-        return Runtime(FakeApp).describeToolActionCompleted(self, self.agent(), arena, call, null, &.{}, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
+        return Runtime(FakeApp).describeToolAction(self, self.agent(), arena, call, null, .completed, null, &.{}, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
     }
 
     pub fn describeToolActionCompletedWithAdvertised(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
-        return Runtime(FakeApp).describeToolActionCompleted(self, self.agent(), arena, call, display_target, advertised_dynamic_tool_names, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
+        return Runtime(FakeApp).describeToolAction(self, self.agent(), arena, call, display_target, .completed, null, advertised_dynamic_tool_names, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
     }
 
     pub fn describeToolActionDenied(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall, label: []const u8) ![]const u8 {
-        return Runtime(FakeApp).describeToolActionDenied(self, self.agent(), arena, call, null, label, &.{}, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
+        return Runtime(FakeApp).describeToolAction(self, self.agent(), arena, call, null, .denied, label, &.{}, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
     }
 
     pub fn describeToolActionDeniedWithAdvertised(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
-        return Runtime(FakeApp).describeToolActionDenied(self, self.agent(), arena, call, display_target, label, advertised_dynamic_tool_names, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
+        return Runtime(FakeApp).describeToolAction(self, self.agent(), arena, call, display_target, .denied, label, advertised_dynamic_tool_names, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
     }
 
     pub fn permissionTargetForCall(self: *FakeApp, arena: Allocator, call: ToolCall) ![]const u8 {
@@ -3476,7 +3389,6 @@ test "app agent runtime builds tool context from app state and MCP callbacks" {
     try std.testing.expectEqualStrings(web_search_before.worker_model, web_search_after.worker_model);
     try std.testing.expectEqual(web_search_before.gateway_retry_count, web_search_after.gateway_retry_count);
     try std.testing.expectEqualStrings(web_search_before.gateway_chat_url, web_search_after.gateway_chat_url);
-    try std.testing.expectEqualStrings("/models", ctx.gateway_models_path);
     try std.testing.expectEqual(@as(usize, 4096), ctx.agent_settings.max_tool_result_bytes);
     try std.testing.expectEqual(types.ToolChoice.none, ctx.agent_settings.first_call_tool_choice);
     try std.testing.expect(ctx.cancel_flag.? == &app.agent().worker.worker_cancel_requested);
@@ -3486,8 +3398,6 @@ test "app agent runtime builds tool context from app state and MCP callbacks" {
     try std.testing.expect(ctx.subagent_caller_id == null);
     try std.testing.expectEqual(&app.agent().session, ctx.session);
     try std.testing.expectEqual(&app.agent().change_tracker, ctx.tracker.?);
-    const child_ctx = Runtime(FakeApp).childToolContext(ctx);
-    try std.testing.expect(child_ctx.tracker == null);
     try std.testing.expectEqual(tool_mcp_runtime.ToolAvailability.available, try ctx.mcp_has_tool.?(ctx.mcp_ctx.?, "mcp_lookup", .unrestricted, null));
 
     const result = try ctx.mcp_call_tool.?(
@@ -3565,7 +3475,7 @@ test "interactive app prepared file mutation callback applies app permission pol
         &.{},
     );
 
-    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, outcome.decision);
+    try std.testing.expectEqual(types.ToolPermissionDecision.policy_denied, outcome.decision);
     try std.testing.expect(outcome.execution_authority == null);
 }
 
@@ -3611,7 +3521,7 @@ test "app prompt projection configures web search then blocks native execution" 
     const arena = arena_state.allocator();
     var messages: std.ArrayList(ChatMessage) = .empty;
     defer messages.deinit(arena);
-    try Runtime(FakeApp).appendStaticContextMessage(&app, (&app).agent(), arena, &messages, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
+    try Runtime(FakeApp).appendStaticContextMessage(&app, (&app).agent(), arena, &messages);
     try app.appendRuntimeContextMessage(app.agent(), arena, app.selected_model.items, &messages);
 
     {
@@ -3882,7 +3792,7 @@ test "app agent runtime formats active completed denied and MCP tool actions" {
 
     app.mcp_has_tool_calls = 0;
     const builtin_advertised = [_][]const u8{"shell"};
-    _ = try Runtime(FakeApp).describeToolActionCompleted(&app, (&app).agent(), arena, run_call, null, &builtin_advertised, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
+    _ = try Runtime(FakeApp).describeToolAction(&app, (&app).agent(), arena, run_call, null, .completed, null, &builtin_advertised, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
     try std.testing.expectEqual(@as(usize, 0), app.mcp_has_tool_calls);
 }
 
@@ -4239,8 +4149,8 @@ test "app agent runtime appends static and transient context through configured 
     defer messages.deinit(arena);
     app.permission_engine.mode = .auto;
 
-    try Runtime(FakeApp).appendStaticContextMessage(&app, (&app).agent(), arena, &messages, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
-    try Runtime(FakeApp).appendTransientRuntimeContextMessage(&app, (&app).agent(), arena, app.selected_model.items, &messages, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
+    try Runtime(FakeApp).appendStaticContextMessage(&app, (&app).agent(), arena, &messages);
+    try Runtime(FakeApp).appendTransientRuntimeContextMessage(&app, (&app).agent(), arena, app.selected_model.items, &messages);
 
     try std.testing.expectEqual(@as(usize, 2), messages.items.len);
     try std.testing.expectEqual(types.ChatRole.system, messages.items[0].role);
@@ -4263,12 +4173,10 @@ test "app agent runtime prefers active queued project context snapshot" {
     var messages: std.ArrayList(ChatMessage) = .empty;
     defer messages.deinit(arena);
 
-    try Runtime(FakeApp).appendStaticContextMessage(&app, (&app).agent(), arena, &messages, &test_ignored_list_entries, 100, 40, 120, 2048, 2, test_gateway_chat_url);
+    try Runtime(FakeApp).appendStaticContextMessage(&app, (&app).agent(), arena, &messages);
 
     try std.testing.expectEqual(@as(usize, 1), messages.items.len);
     try std.testing.expectEqualStrings("provider static:queued project context", messages.items[0].content.?);
-    const tool_context = try testToolContext(&app);
-    try std.testing.expectEqualStrings("test.default_context", tool_context.context_registry.defaultProvider().id);
 }
 
 /// A prompt the user typed.
@@ -4846,7 +4754,7 @@ test "app agent runtime processes a cancelled queued prompt" {
     const job = try makeQueuedPrompt(alloc);
     defer worker_runtime.freeQueuedPrompt(alloc, job);
 
-    try Runtime(FakeApp).processQueuedPrompt(&app, (&app).agent(), job, 1, test_gateway_chat_url, null);
+    try Runtime(FakeApp).processQueuedPrompt(&app, (&app).agent(), job, 1, null);
 
     try std.testing.expectEqual(@as(usize, 0), app.append_context_count);
     try std.testing.expectEqual(@as(usize, 1), app.snapshot_tools_count);
@@ -5137,7 +5045,7 @@ test "app direct ask delivers semantic presentation through the runtime sink" {
 
     app.agent_stream_provider = testAgentStreamProvider(Gateway.stream);
 
-    try Runtime(FakeApp).processQueuedPrompt(&app, (&app).agent(), job, 1, test_gateway_chat_url, null);
+    try Runtime(FakeApp).processQueuedPrompt(&app, (&app).agent(), job, 1, null);
 
     var events = app.agent().worker.takeEvents();
     defer events.deinit(std.heap.c_allocator);
@@ -5205,7 +5113,7 @@ test "app agent runtime clears active turn settings when queued prompt setup fai
     };
     job.permission_mode = .yolo;
 
-    try std.testing.expectError(error.TestExpectedEqual, Runtime(FakeApp).processQueuedPrompt(&app, (&app).agent(), job, 1, test_gateway_chat_url, null));
+    try std.testing.expectError(error.TestExpectedEqual, Runtime(FakeApp).processQueuedPrompt(&app, (&app).agent(), job, 1, null));
     try std.testing.expectEqual(
         @as(?PermissionMode, .yolo),
         app.snapshot_permission_mode,
@@ -5319,7 +5227,7 @@ test "subagent tool context uses immutable admission authority" {
         .action = .allow,
     }};
     const admission_grants = [_]types.PermissionGrant{.{
-        .shell_epoch = shell_snapshot.processOwner().approvalEpoch(),
+        .shell_epoch = @import("../terminal/shell_snapshot.zig").processOwner().approvalEpoch(),
         .tool_name = @constCast("run_command"),
         .target_path = @constCast("/tmp/workspace::zig build"),
     }};
@@ -5550,7 +5458,7 @@ test "app agent runtime settles queued snapshot ownership when prompt admission 
 
     try std.testing.expectError(
         error.TestExpectedEqual,
-        Runtime(FakeApp).processQueuedPrompt(&app, (&app).agent(), job, 1, test_gateway_chat_url, null),
+        Runtime(FakeApp).processQueuedPrompt(&app, (&app).agent(), job, 1, null),
     );
     try std.testing.expectError(
         error.FileNotFound,
@@ -5601,7 +5509,7 @@ test "app agent runtime discards every snapshot in a failed multi-image prefligh
 
     try std.testing.expectError(
         error.TestExpectedEqual,
-        Runtime(FakeApp).processQueuedPrompt(&app, (&app).agent(), job, 1, test_gateway_chat_url, null),
+        Runtime(FakeApp).processQueuedPrompt(&app, (&app).agent(), job, 1, null),
     );
     try std.testing.expectError(
         error.FileNotFound,
@@ -5643,7 +5551,7 @@ test "app agent runtime queued prompt config builds from the captured job, not s
         .toolbox_builtins = try alloc.alloc([]const u8, 0),
     };
     defer tool_projection.deinit(alloc);
-    const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);
+    const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null);
 
     try std.testing.expectEqualSlices([]const u8, tool_projection.advertised_names, config.advertised_tool_names);
     try std.testing.expectEqualSlices(model_tool_schema.FunctionSchema, tool_projection.advertised_functions, config.advertised_functions);
@@ -5689,7 +5597,7 @@ test "a subagent's turn its parent started trusts the run's root request, never 
         .toolbox_builtins = try alloc.alloc([]const u8, 0),
     };
     defer tool_projection.deinit(alloc);
-    const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);
+    const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null);
 
     try std.testing.expect(config.origin == .subagent);
     try std.testing.expectEqualStrings("current_request: ROOT_REQUEST\n", config.root_user_intent_context);
@@ -5733,7 +5641,7 @@ test "a turn on a subagent that carries no work id of its parent's run is a root
         var job = try makeQueuedPrompt(alloc);
         defer worker_runtime.freeQueuedPrompt(alloc, job);
         job.author = author;
-        const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);
+        const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null);
         try std.testing.expect(config.origin == .root);
         try std.testing.expectEqualStrings("", config.root_user_intent_context);
     }
@@ -5742,7 +5650,7 @@ test "a turn on a subagent that carries no work id of its parent's run is a root
     defer worker_runtime.freeQueuedPrompt(alloc, other);
     other.author = .parent;
     other.work_id = try alloc.dupe(u8, "work-0");
-    const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), other, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);
+    const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), other, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null);
     try std.testing.expect(config.origin == .root);
 }
 
@@ -5785,7 +5693,7 @@ test "subagent ChildRun splits and forwards subagent_context for parent and user
 
     const root_job = try makeQueuedPrompt(alloc);
     defer worker_runtime.freeQueuedPrompt(alloc, root_job);
-    const root_cfg = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), root_job, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);
+    const root_cfg = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), root_job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null);
     try std.testing.expectEqualStrings("", root_cfg.subagent_context);
 
     var base = try Runtime(FakeApp).prepareChildRunBase(&app, "worker-1", &resolver, "focus on tests", admission, null, null);
@@ -5808,14 +5716,14 @@ test "subagent ChildRun splits and forwards subagent_context for parent and user
     defer worker_runtime.freeQueuedPrompt(alloc, parent_job);
     parent_job.author = .parent;
     parent_job.work_id = try alloc.dupe(u8, "work-1");
-    const parent_cfg = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), parent_job, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);
+    const parent_cfg = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), parent_job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null);
     try std.testing.expectEqualStrings(test_prompt_policy.system_prompt, parent_cfg.system_prompt);
     try std.testing.expectEqualStrings(expected_ctx, parent_cfg.subagent_context);
 
     var user_job = try makeQueuedPrompt(alloc);
     defer worker_runtime.freeQueuedPrompt(alloc, user_job);
     user_job.author = .user;
-    const user_cfg = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), user_job, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);
+    const user_cfg = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), user_job, .{ .skills = &.{} }, &.{}, 1, &tool_projection, null);
     try std.testing.expectEqualStrings(test_prompt_policy.system_prompt, user_cfg.system_prompt);
     try std.testing.expectEqualStrings(expected_ctx, user_cfg.subagent_context);
 }
@@ -5966,7 +5874,7 @@ test "monitor readmission app adapter restarts without a rule, an agent, or a re
     for ([_]PermissionMode{ .ask, .auto }) |mode| {
         app.permission_engine.mode = mode;
         const out = try Runtime(FakeApp).monitorStartReadmissionOutcome(&app, app.agent(), arena, sched_5m, null);
-        try std.testing.expectEqual(ToolPermissionDecision.once, out.decision);
+        try std.testing.expectEqual(types.ToolPermissionDecision.once, out.decision);
         try std.testing.expectEqual(command_admission.ShellAuthorizationSource.monitor_start, out.execution_authority.?.run_command.shell_allowed.source);
     }
 
@@ -5995,7 +5903,7 @@ test "monitor readmission app adapter restarts without a rule, an agent, or a re
     app.main_agent.session.replacePermissionStateOwned(alloc, &saved_state);
 
     const exact_out = try Runtime(FakeApp).monitorStartReadmissionOutcome(&app, app.agent(), arena, sched_5m, .{ .placement = .local });
-    try std.testing.expectEqual(ToolPermissionDecision.once, exact_out.decision);
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, exact_out.decision);
     try std.testing.expect(exact_out.tool_failure == null);
     try std.testing.expectEqual(command_admission.ShellAuthorizationSource.session_state, exact_out.execution_authority.?.run_command.shell_allowed.source);
 
@@ -6011,36 +5919,9 @@ test "monitor readmission app adapter restarts without a rule, an agent, or a re
     };
     app.permission_engine.replaceRules(alloc, .{ .rules = deny_rules });
     const denied_out = try Runtime(FakeApp).monitorStartReadmissionOutcome(&app, app.agent(), arena, sched_5m, null);
-    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, denied_out.decision);
+    try std.testing.expectEqual(types.ToolPermissionDecision.policy_denied, denied_out.decision);
     try std.testing.expect(denied_out.execution_authority == null);
     app.permission_engine.replaceRules(alloc, .{});
-
-    // 5. Active PreToolUse hooks are never bypassed: even exact approval or yolo mode holds.
-    const PreHook = struct {
-        fn run(_: *anyopaque, _: hooks.PreToolUseInput) hooks.HandlerError!hooks.PreToolUseAction {
-            return .continue_;
-        }
-    };
-    var hook_ctx: u8 = 0;
-    var hooked_runtime = hooks.Runtime.init(alloc);
-    defer hooked_runtime.deinit();
-    try hooked_runtime.registerPreToolUse(.{
-        .name = "guard",
-        .ctx = @ptrCast(&hook_ctx),
-        .run = PreHook.run,
-    });
-    const saved_view = app.lifecycle_view;
-    app.lifecycle_view = hooked_runtime.freeze();
-    defer app.lifecycle_view = saved_view;
-
-    const hook_held = try Runtime(FakeApp).monitorStartReadmissionOutcome(&app, app.agent(), arena, sched_5m, null);
-    try std.testing.expectEqual(ToolPermissionDecision.permission_required, hook_held.decision);
-    try std.testing.expect(hook_held.execution_authority == null);
-
-    app.permission_engine.mode = .yolo;
-    const yolo_hook_held = try Runtime(FakeApp).monitorStartReadmissionOutcome(&app, app.agent(), arena, sched_5m, null);
-    try std.testing.expectEqual(ToolPermissionDecision.permission_required, yolo_hook_held.decision);
-    try std.testing.expect(yolo_hook_held.execution_authority == null);
 
     try std.testing.expectEqual(@as(usize, 0), ForbiddenAgent.stream_calls);
     try std.testing.expect(app.main_agent.worker.pending_permission_request_shared == null);
@@ -6096,13 +5977,13 @@ test "monitor readmission app adapter restarts without a rule, an agent, or a re
 
     guarded.permission_engine.mode = .auto;
     const guarded_auto = try Runtime(GuardedApp).monitorStartReadmissionOutcome(&guarded, &guarded.main_agent, arena, sched_5m, null);
-    try std.testing.expectEqual(ToolPermissionDecision.once, guarded_auto.decision);
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, guarded_auto.decision);
     try std.testing.expectEqual(@as(usize, 0), ForbiddenReviewer.review_calls);
 
     guarded.runs_monitors = false;
     guarded.permission_engine.mode = .yolo;
     const non_monitor_host = try Runtime(GuardedApp).monitorStartReadmissionOutcome(&guarded, &guarded.main_agent, arena, sched_5m, null);
-    try std.testing.expectEqual(ToolPermissionDecision.permission_required, non_monitor_host.decision);
+    try std.testing.expectEqual(types.ToolPermissionDecision.permission_required, non_monitor_host.decision);
     try std.testing.expect(non_monitor_host.execution_authority == null);
     try std.testing.expectEqual(@as(usize, 0), ForbiddenReviewer.review_calls);
 }

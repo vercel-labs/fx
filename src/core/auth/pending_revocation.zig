@@ -169,14 +169,13 @@ fn sendBudgetMs(source: Source) i64 {
 }
 
 fn processId() i64 {
-    if (comptime host_target.is_wasm or builtin.target.os.tag == .windows) return 0;
+    if (comptime host_target.is_wasm) return 0;
     return std.c.getpid();
 }
 
 /// A zombie, an fx that exited before its parent reaped it, counts as gone.
 /// A check that fails counts as alive, so the lease still ends at its time.
 fn processAlive(alloc: Allocator, pid: i64) bool {
-    if (comptime host_target.is_wasm or builtin.target.os.tag == .windows) return false;
     if (pid <= 0 or pid > std.math.maxInt(std.posix.pid_t)) return false;
     return process_tree.processIsAlive(alloc, @intCast(pid)) catch true;
 }
@@ -552,14 +551,6 @@ pub const Place = struct {
     /// by tests.
     parent: ?std.Io.Dir = null,
 
-    pub fn selectUsesKeychain(source: Source, os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) bool {
-        return switch (source) {
-            .fx_login => oauth_session.selectStoresInKeychain(os_tag, disable_switch),
-            .google => google_session.selectStoresInKeychain(os_tag, disable_switch),
-            .codex, .grok, .mcp => false,
-        };
-    }
-
     fn keychainBackendFor(source: Source) ?KeychainBackend {
         return switch (source) {
             .fx_login => native_keychain_backend,
@@ -571,7 +562,7 @@ pub const Place = struct {
 
     /// Resolves a source's store location from whether its login's store uses
     /// the Keychain.
-    pub fn ofWithLoginInKeychain(source: Source, login_in_keychain: bool) Place {
+    fn ofWithLoginInKeychain(source: Source, login_in_keychain: bool) Place {
         if (!login_in_keychain) return .{ .source = source };
         return .{ .source = source, .keychain = keychainBackendFor(source) };
     }
@@ -1884,13 +1875,6 @@ test "an MCP Keychain record has its own marker, apart from the fx login's" {
 }
 
 test "pending revocation backend selection uses profile file when FX_DISABLE_KEYCHAIN is on" {
-    try testing.expect(Place.selectUsesKeychain(.fx_login, .macos, null));
-    try testing.expect(Place.selectUsesKeychain(.fx_login, .macos, "0"));
-    try testing.expect(!Place.selectUsesKeychain(.fx_login, .macos, "1"));
-    try testing.expect(!Place.selectUsesKeychain(.fx_login, .macos, "true"));
-    try testing.expect(!Place.selectUsesKeychain(.fx_login, .linux, null));
-    try testing.expect(!Place.selectUsesKeychain(.codex, .macos, null));
-
     var env = std.process.Environ.Map.init(testing.allocator);
     defer env.deinit();
     try env.put("FX_DISABLE_KEYCHAIN", "1");
@@ -1900,11 +1884,6 @@ test "pending revocation backend selection uses profile file when FX_DISABLE_KEY
 }
 
 test "google kept sign-outs select Keychain on macOS with switch off and profile file with switch on" {
-    try testing.expect(Place.selectUsesKeychain(.google, .macos, null));
-    try testing.expect(Place.selectUsesKeychain(.google, .macos, "0"));
-    try testing.expect(!Place.selectUsesKeychain(.google, .macos, "1"));
-    try testing.expect(!Place.selectUsesKeychain(.google, .macos, "true"));
-    try testing.expect(!Place.selectUsesKeychain(.google, .linux, null));
     try testing.expectEqualStrings("google-revocations.keychain", Source.google.files().keychain_marker);
 
     const kc = Place.ofWithLoginInKeychain(.google, true);

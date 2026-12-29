@@ -342,33 +342,18 @@ fn isKeptByFx(name: []const u8) bool {
     return true;
 }
 
-/// How many variables `removeSecrets` removed and kept.
-pub const Removed = struct {
-    removed: usize = 0,
-    kept_by_fx: usize = 0,
-    kept_by_you: usize = 0,
-};
-
 /// Removes from `environment` each variable that `secrets` removes. The
 /// other variables stay in their order. With the rule off it touches nothing.
-pub fn removeSecrets(environment: *std.process.Environ.Map, secrets: Secrets) Removed {
-    var counts: Removed = .{};
-    if (!secrets.remove) return counts;
+pub fn removeSecrets(environment: *std.process.Environ.Map, secrets: Secrets) void {
+    if (!secrets.remove) return;
     var index = environment.count();
     while (index > 0) {
         index -= 1;
         const name = environment.keys()[index];
-        switch (secretVerdict(secrets, name)) {
-            .pass => {},
-            .kept_by_fx => counts.kept_by_fx += 1,
-            .kept_by_you => counts.kept_by_you += 1,
-            .removed => {
-                _ = environment.orderedRemove(name);
-                counts.removed += 1;
-            },
+        if (secretVerdict(secrets, name) == .removed) {
+            _ = environment.orderedRemove(name);
         }
     }
-    return counts;
 }
 
 /// An empty value names nothing.
@@ -757,11 +742,11 @@ test "removeSecrets removes only what the rule removes, keeps the rest in order,
     const names = [_][]const u8{ "PATH", "OPENAI_API_KEY", "GIT_CONFIG_KEY_0", "HOME", "NPM_TOKEN", "STRIPE_SECRET_KEY", "LANG" };
     for (names) |name| try environment.put(name, "value");
 
-    try std.testing.expectEqual(Removed{}, removeSecrets(&environment, .off));
+    removeSecrets(&environment, .off);
     try std.testing.expectEqual(names.len, environment.count());
 
     const secrets: Secrets = .{ .remove = true, .keep = &.{"STRIPE_SECRET_KEY"} };
-    try std.testing.expectEqual(Removed{ .removed = 2, .kept_by_fx = 1, .kept_by_you = 1 }, removeSecrets(&environment, secrets));
+    removeSecrets(&environment, secrets);
     const left = [_][]const u8{ "PATH", "GIT_CONFIG_KEY_0", "HOME", "STRIPE_SECRET_KEY", "LANG" };
     try std.testing.expectEqual(left.len, environment.count());
     for (left, environment.keys()) |want, got| try std.testing.expectEqualStrings(want, got);
@@ -773,7 +758,7 @@ test "removing secrets before apply leaves fx's own variables in place" {
     try environment.put("AI_GATEWAY_API_KEY", "vck_secret");
     try environment.put("PATH", "/usr/bin");
 
-    _ = removeSecrets(&environment, remove_for_test);
+    removeSecrets(&environment, remove_for_test);
     try apply(&environment, .{ .session_id = "chat-1" }, .{ .identity = true });
     try std.testing.expect(environment.get("AI_GATEWAY_API_KEY") == null);
     try std.testing.expectEqualStrings("chat-1", environment.get(session_id_name).?);

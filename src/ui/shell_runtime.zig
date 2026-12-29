@@ -33,7 +33,7 @@ pub const ResizeHandler = if (builtin.target.os.tag == .wasi)
 else
     std.posix.Sigaction.handler_fn;
 pub const ResizeApprovalInterlock = resize_runtime.ResizeApprovalInterlock;
-pub const RedrawMode = resize_runtime.RedrawMode;
+const RedrawMode = resize_runtime.RedrawMode;
 
 var resize_wake_write_fd: if (supports_resize_signal) std.atomic.Value(std.posix.fd_t) else void =
     if (supports_resize_signal) .init(-1) else {};
@@ -60,15 +60,6 @@ pub fn notifyResizeWakePipe() void {
             .INTR => continue,
             .AGAIN => return,
             else => return,
-        }
-    }
-}
-
-fn closeWakePipe(pipe: *[2]std.posix.fd_t) void {
-    for (pipe) |*fd| {
-        if (fd.* >= 0) {
-            _ = std.c.close(fd.*);
-            fd.* = -1;
         }
     }
 }
@@ -238,8 +229,8 @@ pub const TerminalState = struct {
         raw.lflag.IEXTEN = false;
         raw.lflag.ISIG = false;
 
-        const vmin_idx = vminIndex();
-        const vtime_idx = vtimeIndex();
+        const vmin_idx = io_mod.vminIndex();
+        const vtime_idx = io_mod.vtimeIndex();
         if (vmin_idx < raw.cc.len and vtime_idx < raw.cc.len) {
             raw.cc[vmin_idx] = 1;
             raw.cc[vtime_idx] = 0;
@@ -792,47 +783,10 @@ pub fn detectHistoryResetUsesRis(_: Allocator) bool {
     );
 }
 
-pub fn applyToolLifecycle(
-    alloc: Allocator,
-    shell: anytype,
-    event: types.ToolLifecycleEvent,
-) !?types.ToolActivityKind {
-    return shell.applyToolLifecycle(alloc, event);
-}
-
-pub fn applyToolLifecyclePreservingNormalBufferAnchor(
-    alloc: Allocator,
-    shell: anytype,
-    event: types.ToolLifecycleEvent,
-) !?types.ToolActivityKind {
-    const Shell = @TypeOf(shell.*);
-    if (comptime @hasDecl(Shell, "applyToolLifecyclePreservingNormalBufferAnchor")) {
-        return shell.applyToolLifecyclePreservingNormalBufferAnchor(alloc, event);
-    }
-    return shell.applyToolLifecycle(alloc, event);
-}
-
-pub fn finishLifecycleBatch(
-    alloc: Allocator,
-    shell: anytype,
-) !void {
-    return shell.finishLifecycleBatch(alloc);
-}
-
 pub fn activityProjection(
     shell: anytype,
 ) activity_runtime.ActivityProjection {
     return shell.activityProjection();
-}
-
-pub fn focusedToolEntryId(shell: anytype) ?u32 {
-    return shell.focusedToolEntryId();
-}
-
-pub fn focusedToolActivityKind(
-    shell: anytype,
-) ?types.ToolActivityKind {
-    return shell.focusedToolActivityKind();
 }
 
 pub fn activeToolActivityCount(shell: anytype) usize {
@@ -861,18 +815,6 @@ pub const CancelQuestion = transcript_runtime.CancelQuestion;
 pub fn writeTurnCancelling(alloc: Allocator, shell: anytype, metrics: *Metrics, question: CancelQuestion) !u32 {
     if (comptime !@hasDecl(@TypeOf(shell.*), "writeTurnCancelling")) return 0;
     return shell.writeTurnCancelling(alloc, metrics, question);
-}
-
-pub fn writeTurnCancellation(
-    alloc: Allocator,
-    shell: anytype,
-    metrics: *Metrics,
-    record: bool,
-    question: CancelQuestion,
-) !void {
-    const Shell = @TypeOf(shell.*);
-    if (comptime !@hasDecl(Shell, "writeTurnCancellation")) return;
-    try shell.writeTurnCancellation(alloc, metrics, record, question);
 }
 
 pub fn writeTurnCancellationReturningEntryId(
@@ -971,15 +913,6 @@ pub fn resumeResizeCursorProbeAfterPaste(probe: *cursor_probe.Parser, now_ms: i6
     return resize_runtime.resumeResizeCursorProbeAfterPaste(probe, now_ms);
 }
 
-pub fn applyResizeWithLayout(
-    shell: *TranscriptRuntime,
-    metrics: *Metrics,
-    new_layout: Layout,
-    settled: bool,
-) !void {
-    return resize_runtime.applyResizeWithLayout(shell, metrics, new_layout, settled);
-}
-
 pub fn normalizeStartCursor(layout: Layout, position: CursorPosition) CursorPosition {
     if (layout.rows == 0) return .{ .row = 1, .col = 1 };
     var row = @min(@max(position.row, 1), layout.rows);
@@ -1017,24 +950,6 @@ fn historyResetUsesRisForValues(term_program: ?[]const u8, tmux: ?[]const u8) bo
         std.mem.eql(u8, term_program.?, "Apple_Terminal");
 }
 
-fn vminIndex() usize {
-    return switch (builtin.target.os.tag) {
-        .linux => 6,
-        .macos, .ios, .tvos, .watchos, .visionos => 16,
-        .freebsd, .netbsd, .dragonfly, .openbsd => 16,
-        else => 16,
-    };
-}
-
-fn vtimeIndex() usize {
-    return switch (builtin.target.os.tag) {
-        .linux => 5,
-        .macos, .ios, .tvos, .watchos, .visionos => 17,
-        .freebsd, .netbsd, .dragonfly, .openbsd => 17,
-        else => 17,
-    };
-}
-
 test "sync updates override beats dumb term" {
     try std.testing.expect(syncUpdatesEnabledForValues("on", "dumb"));
     try std.testing.expect(!syncUpdatesEnabledForValues("off", "xterm-256color"));
@@ -1057,8 +972,8 @@ test "enableRawMode preserves already queued input" {
     original.lflag.ECHO = false;
     original.lflag.ICANON = false;
     original.lflag.ISIG = false;
-    const vmin_idx = vminIndex();
-    const vtime_idx = vtimeIndex();
+    const vmin_idx = io_mod.vminIndex();
+    const vtime_idx = io_mod.vtimeIndex();
     if (vmin_idx < original.cc.len and vtime_idx < original.cc.len) {
         original.cc[vmin_idx] = 1;
         original.cc[vtime_idx] = 0;
@@ -1686,7 +1601,7 @@ test "a launch cursor wait whose terminal closes ends the last delivery" {
     var launch: launch_cursor.LaunchCursor = .{};
     launch.noteAsked(io_mod.milliTimestamp());
     // The theme probe handed on keys it read in one burst with its replies.
-    launch.feedBytes("ab");
+    for ("ab") |byte| launch.feed(byte);
     terminal.awaitLaunchCursorAnswer(&launch);
     try std.testing.expectEqual(launch_cursor.Miss.terminal_closed, launch.miss.?);
     var ends: [8]u8 = undefined;
@@ -1725,7 +1640,12 @@ test "the launch cursor wait keeps waiting across SIGWINCH until the answer arri
     terminal.installResizeSignal(test_winch.handler);
     defer {
         terminal.uninstallResizeSignal();
-        closeWakePipe(&terminal.resize_wake_pipe);
+        for (&terminal.resize_wake_pipe) |*fd| {
+            if (fd.* >= 0) {
+                _ = std.c.close(fd.*);
+                fd.* = -1;
+            }
+        }
     }
 
     const Peer = struct {
@@ -1861,7 +1781,12 @@ test "pollInput wakes promptly on SIGWINCH during a long timeout" {
     terminal.installResizeSignal(test_winch.handler);
     defer {
         terminal.uninstallResizeSignal();
-        closeWakePipe(&terminal.resize_wake_pipe);
+        for (&terminal.resize_wake_pipe) |*fd| {
+            if (fd.* >= 0) {
+                _ = std.c.close(fd.*);
+                fd.* = -1;
+            }
+        }
     }
 
     const Sender = struct {
@@ -1891,7 +1816,6 @@ test "pollInput wakes promptly on SIGWINCH during a long timeout" {
     try std.testing.expectEqual(@as(std.posix.fd_t, -1), resize_wake_write_fd.load(.acquire));
     try std.testing.expect(terminal.resize_wake_pipe[0] >= 0 and terminal.resize_wake_pipe[1] >= 0);
     notifyResizeWakePipe();
-    closeWakePipe(&terminal.resize_wake_pipe);
 }
 
 test "pollInputOrWritable wakes when the terminal has room again" {
@@ -1948,7 +1872,12 @@ test "queryCursorPosition keeps waiting across SIGWINCH until reply arrives" {
     terminal.installResizeSignal(test_winch.handler);
     defer {
         terminal.uninstallResizeSignal();
-        closeWakePipe(&terminal.resize_wake_pipe);
+        for (&terminal.resize_wake_pipe) |*fd| {
+            if (fd.* >= 0) {
+                _ = std.c.close(fd.*);
+                fd.* = -1;
+            }
+        }
     }
 
     const Peer = struct {
@@ -2132,8 +2061,6 @@ test "normalizeStartCursor bounds out-of-range terminal replies" {
         .content_bottom = 45,
         .divider_top_row = 46,
         .input_row = 47,
-        .divider_bottom_row = 48,
-        .hint_row = 49,
     };
     try std.testing.expectEqual(CursorPosition{ .row = 1, .col = 1 }, normalizeStartCursor(layout, .{ .row = 0, .col = 1 }));
     try std.testing.expectEqual(CursorPosition{ .row = 1, .col = 1 }, normalizeStartCursor(layout, .{ .row = 1, .col = 1 }));

@@ -46,7 +46,7 @@ const JournalOpened = libfx_journal.Opened;
 /// The most bytes of events a journal opens from.
 pub const max_journal_load_bytes = libfx_journal.max_load_bytes;
 /// A snapshot of a session for its host to store (`SessionSink.snapshot`).
-pub const Snapshot = libfx_journal.Journal.Snapshot;
+const Snapshot = libfx_journal.Journal.Snapshot;
 pub const SnapshotSkip = libfx_journal.Journal.SnapshotSkip;
 /// Runs again, before a resumed turn goes on, the calls a stop left running
 /// that the host asked to run again (`libfx_journal.rerunCalls`).
@@ -66,7 +66,7 @@ pub const Unstored = union(enum) {
 
     /// The later of two marks, the one whose store covers both. Both come
     /// from the same store.
-    pub fn later(a: ?Unstored, b: ?Unstored) ?Unstored {
+    fn later(a: ?Unstored, b: ?Unstored) ?Unstored {
         const first = a orelse return b;
         const second = b orelse return first;
         return switch (first) {
@@ -730,14 +730,6 @@ pub const SessionSink = union(enum) {
             .none, .snapshot_store, .journal => null,
             .v2 => |log| try log.clientPrompt(alloc),
         };
-    }
-
-    /// The session's preferences changed to `preferences`.
-    pub fn preferencesChanged(self: SessionSink, preferences: session_codec.DurableSessionPreferences) !void {
-        switch (self) {
-            .none, .snapshot_store, .journal => {},
-            .v2 => |log| try log.setPreferences(preferences),
-        }
     }
 
     /// The session's preferences as the store keeps them, owned by `alloc`.
@@ -1763,9 +1755,7 @@ test "a journal sink writes each fact as its journal event, and its store waits 
 
     // A fact the journal does not keep writes nothing.
     const before = wire.appended.items.len;
-    var model = "m".*;
     try sink.replyUsage(.{ .usage = .{} });
-    try sink.preferencesChanged(.{ .model = &model, .effort = .auto, .fast_mode = false });
     try std.testing.expectEqual(before, wire.appended.items.len);
 }
 

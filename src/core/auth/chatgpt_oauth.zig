@@ -19,7 +19,6 @@ const terminal_hangup = @import("../shared/terminal_hangup.zig");
 
 const Allocator = std.mem.Allocator;
 const FormBody = oauth.FormBody;
-const isLoopbackHttpUrl = oauth.isLoopbackHttpUrl;
 const pkceChallengeAlloc = oauth.pkceChallengeAlloc;
 const randomUrlSafeSecret = oauth.randomUrlSafeSecret;
 
@@ -412,13 +411,25 @@ pub fn loadAccess(
     transport: oauth_transport.Provider,
     mode: RefreshMode,
 ) !?Access {
+    return loadSessionAccess(Access, chatgpt_session, "Codex", refreshSession, alloc, transport, mode);
+}
+
+pub fn loadSessionAccess(
+    comptime AccessType: type,
+    comptime SessionStore: type,
+    comptime trace_label: []const u8,
+    comptime refresh_session: anytype,
+    alloc: Allocator,
+    transport: oauth_transport.Provider,
+    mode: anytype,
+) !?AccessType {
     if (mode == .stored) {
-        var session = (try chatgpt_session.load(alloc)) orelse return null;
+        var session = (try SessionStore.load(alloc)) orelse return null;
         defer session.deinit(alloc);
-        return takeAccess(&session);
+        return takeSessionAccess(AccessType, SessionStore, &session);
     }
 
-    var mutation = (try chatgpt_session.beginExistingMutation()) orelse return null;
+    var mutation = (try SessionStore.beginExistingMutation()) orelse return null;
     defer mutation.deinit();
     var session = (try mutation.load(alloc)) orelse return null;
     defer session.deinit(alloc);
@@ -430,14 +441,14 @@ pub fn loadAccess(
         .replace_rejected => |rejected| oauth.rejectedLoginRotates(session.access_token, rejected, expired),
     };
     if (rotate) {
-        try refreshSession(alloc, transport, &mutation, &session);
+        try refresh_session(alloc, transport, &mutation, &session);
     } else if (mode == .replace_rejected) {
-        debug_trace.logf("auth", "Codex refresh skipped reason=saved_login_replaced", .{});
+        debug_trace.logf("auth", trace_label ++ " refresh skipped reason=saved_login_replaced", .{});
     }
-    return takeAccess(&session);
+    return takeSessionAccess(AccessType, SessionStore, &session);
 }
 
-fn takeAccess(session: *chatgpt_session.Session) Access {
+fn takeSessionAccess(comptime AccessType: type, comptime SessionStore: type, session: *SessionStore.Session) AccessType {
     const access_token = session.access_token;
     session.access_token = &.{};
     const account_id = session.account_id;
@@ -445,7 +456,7 @@ fn takeAccess(session: *chatgpt_session.Session) Access {
     return .{
         .access_token = access_token,
         .account_id = account_id,
-        .refresh_after_ms = chatgpt_session.refreshDeadlineMs(session.expires_at_ms),
+        .refresh_after_ms = SessionStore.refreshDeadlineMs(session.expires_at_ms),
     };
 }
 
@@ -518,10 +529,23 @@ fn settleFailedRefresh(
     failure: login_plan.RefreshFailure,
     rotated: ?[]u8,
 ) !login_plan.SavedLoginPlan {
+    return settleFailedSessionRefresh(chatgpt_session, "Codex", retireRefreshSession, alloc, mutation, saved, failure, rotated);
+}
+
+pub fn settleFailedSessionRefresh(
+    comptime SessionStore: type,
+    comptime trace_label: []const u8,
+    comptime retire_session: anytype,
+    alloc: Allocator,
+    mutation: *SessionStore.Mutation,
+    saved: SessionStore.Session,
+    failure: login_plan.RefreshFailure,
+    rotated: ?[]u8,
+) !login_plan.SavedLoginPlan {
     const saved_login = login_plan.afterFailedRefresh(failure, rotated != null);
-    debug_trace.logf("auth", "Codex refresh failed reason={t} saved_login={t}", .{ failure, saved_login });
+    debug_trace.logf("auth", trace_label ++ " refresh failed reason={t} saved_login={t}", .{ failure, saved_login });
     switch (saved_login) {
-        .clear => try retireRefreshSession(mutation),
+        .clear => try retire_session(mutation),
         .keep => {},
         // The new access token was not checked, or not saved, so the login
         // keeps the old one and refreshes again when it is due.
@@ -529,7 +553,7 @@ fn settleFailedRefresh(
             var kept = saved;
             kept.refresh_token = rotated.?;
             mutation.save(alloc, kept) catch |err| {
-                debug_trace.logf("auth", "Codex rotated refresh token not saved err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", trace_label ++ " rotated refresh token not saved err={s}", .{@errorName(err)});
                 return error.CredentialRefreshPersistenceUncertain;
             };
         },
@@ -696,16 +720,56 @@ fn exchangeAuthorizationCodeForRedirectWithBounds(
     cancel_flag: ?*std.atomic.Value(bool),
     deadline: ?std.Io.Clock.Timestamp,
 ) !TokenSet {
+    return exchangeAuthCodeWithBounds(
+        alloc,
+        transport,
+        endpoint_url,
+        client_id,
+        authorization_code,
+        code_verifier,
+        redirect_uri,
+        cancel_flag,
+        deadline,
+        "ChatGPT",
+        error.ChatGptOAuthRequestFailed,
+        error.InvalidChatGptOAuthResponse,
+    );
+}
+
+pub fn exchangeAuthCodeWithBounds(
+    alloc: Allocator,
+    transport: oauth_transport.Provider,
+    endpoint_url: []const u8,
+    oauth_client_id: []const u8,
+    authorization_code: []const u8,
+    code_verifier: []const u8,
+    redirect_uri: []const u8,
+    cancel_flag: ?*std.atomic.Value(bool),
+    deadline: ?std.Io.Clock.Timestamp,
+    comptime trace_label: []const u8,
+    comptime request_failed_err: anytype,
+    comptime invalid_response_err: anytype,
+) !TokenSet {
     var form: FormBody = .{};
     var wiping: secret.Wiping = .init(alloc);
     var body: std.Io.Writer.Allocating = .init(wiping.allocator());
     defer body.deinit();
     try form.append(&body.writer, "grant_type", "authorization_code");
-    try form.append(&body.writer, "client_id", client_id);
+    try form.append(&body.writer, "client_id", oauth_client_id);
     try form.append(&body.writer, "code", authorization_code);
     try form.append(&body.writer, "code_verifier", code_verifier);
     try form.append(&body.writer, "redirect_uri", redirect_uri);
-    return requestTokenAtWithBounds(alloc, transport, endpoint_url, body.written(), cancel_flag, deadline);
+    return requestTokenAtWithBounds(
+        alloc,
+        transport,
+        endpoint_url,
+        body.written(),
+        cancel_flag,
+        deadline,
+        trace_label,
+        request_failed_err,
+        invalid_response_err,
+    );
 }
 
 fn requestTokenAtWithBounds(
@@ -715,6 +779,9 @@ fn requestTokenAtWithBounds(
     payload: []const u8,
     cancel_flag: ?*std.atomic.Value(bool),
     deadline: ?std.Io.Clock.Timestamp,
+    comptime trace_label: []const u8,
+    comptime request_failed_err: anytype,
+    comptime invalid_response_err: anytype,
 ) !TokenSet {
     const bytes = try requestAcceptedWithBounds(
         alloc,
@@ -724,10 +791,12 @@ fn requestTokenAtWithBounds(
         payload,
         cancel_flag,
         deadline,
+        trace_label,
+        request_failed_err,
     );
     defer secret.zeroAndFree(alloc, bytes);
     return oauth.parseBrowserTokenSet(alloc, bytes) catch |err| switch (err) {
-        error.InvalidOAuthResponse => return error.InvalidChatGptOAuthResponse,
+        error.InvalidOAuthResponse => return invalid_response_err,
         else => return err,
     };
 }
@@ -747,6 +816,8 @@ fn requestAcceptedWithBounds(
     payload: []const u8,
     cancel_flag: ?*std.atomic.Value(bool),
     deadline: ?std.Io.Clock.Timestamp,
+    comptime trace_label: []const u8,
+    comptime request_failed_err: anytype,
 ) ![]u8 {
     if (cancel_flag) |flag| if (flag.load(.seq_cst)) return error.Cancelled;
     var response = try transport.execute(alloc, .{
@@ -758,8 +829,8 @@ fn requestAcceptedWithBounds(
     });
     defer response.deinit(alloc);
     if (response.disposition != .accepted) {
-        debug_trace.logf("auth", "ChatGPT OAuth request rejected url={s}", .{url});
-        return error.ChatGptOAuthRequestFailed;
+        debug_trace.logf("auth", trace_label ++ " OAuth request rejected url={s}", .{url});
+        return request_failed_err;
     }
     return response.takeBody();
 }
@@ -862,10 +933,10 @@ fn writeStdout(text: []const u8) !void {
 }
 
 test "ChatGPT E2E OAuth endpoint overrides accept only loopback HTTP" {
-    try std.testing.expect(isLoopbackHttpUrl("http://127.0.0.1:1234/token"));
-    try std.testing.expect(isLoopbackHttpUrl("http://localhost:1234/token"));
-    try std.testing.expect(!isLoopbackHttpUrl("https://127.0.0.1:1234/token"));
-    try std.testing.expect(!isLoopbackHttpUrl("http://example.com:1234/token"));
+    try std.testing.expect(oauth.isLoopbackHttpUrl("http://127.0.0.1:1234/token"));
+    try std.testing.expect(oauth.isLoopbackHttpUrl("http://localhost:1234/token"));
+    try std.testing.expect(!oauth.isLoopbackHttpUrl("https://127.0.0.1:1234/token"));
+    try std.testing.expect(!oauth.isLoopbackHttpUrl("http://example.com:1234/token"));
 }
 
 test "ChatGPT account id is extracted from the namespaced JWT claim" {
@@ -1135,12 +1206,12 @@ const ExpiredCodexLogin = struct {
         try self.env.put("FX_DISABLE_KEYCHAIN", "1");
         io_mod.setEnvironMap(&self.env);
         errdefer io_mod.resetEnvironForTest();
-        try chatgpt_session.saveNewSession(alloc, .{
+        try chatgpt_session.saveNewSessionGated(alloc, .{
             .access_token = @constCast(saved_access),
             .refresh_token = @constCast(saved_refresh),
             .expires_at_ms = 0,
             .account_id = @constCast(account),
-        });
+        }, @import("save_gate.zig").open);
     }
 
     /// The saved login, owned by the caller, or null when it was deleted.

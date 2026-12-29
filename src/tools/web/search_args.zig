@@ -80,10 +80,6 @@ pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
     return true;
 }
 
-pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
-    return false;
-}
-
 fn freeOptionalStrings(alloc: Allocator, strings: ?[][]u8) void {
     const values = strings orelse return;
     for (values) |value| alloc.free(value);

@@ -12,8 +12,6 @@ const LexError = error{
 
 const PipeSegment = struct {
     text: []const u8,
-    start: usize,
-    end: usize,
 };
 
 pub const ArgvToken = struct {
@@ -32,13 +30,6 @@ const Argv = struct {
         alloc.free(self.tokens);
         self.* = .{};
     }
-};
-
-const RedirectionKind = enum {
-    read_path,
-    write_path,
-    read_write_path,
-    unsupported,
 };
 
 const ShellScan = struct {
@@ -242,7 +233,7 @@ fn trim_segment(command: []const u8, raw_start: usize, raw_end: usize) PipeSegme
             end = last - 1;
         } else break;
     }
-    return .{ .text = command[start..end], .start = start, .end = end };
+    return .{ .text = command[start..end] };
 }
 
 /// Conservative shell-shape detector for syntax that needs a real shell parser.
@@ -430,21 +421,18 @@ fn redirection_operator(input: []const u8, start: usize) ?RedirectionOperator {
     return null;
 }
 
-pub fn redirection_kind(value: []const u8) ?RedirectionKind {
-    if (std.mem.eql(u8, value, "<")) return .read_path;
-    if (std.mem.eql(u8, value, "<>")) return .read_write_path;
-    if (std.mem.eql(u8, value, "<<") or std.mem.eql(u8, value, "<<<") or std.mem.eql(u8, value, "<&")) return .unsupported;
-
-    if (std.mem.eql(u8, value, ">") or
+pub fn redirection_kind(value: []const u8) bool {
+    return std.mem.eql(u8, value, "<") or
+        std.mem.eql(u8, value, "<>") or
+        std.mem.eql(u8, value, "<<") or
+        std.mem.eql(u8, value, "<<<") or
+        std.mem.eql(u8, value, "<&") or
+        std.mem.eql(u8, value, ">") or
         std.mem.eql(u8, value, ">>") or
         std.mem.eql(u8, value, ">|") or
         std.mem.eql(u8, value, "&>") or
         std.mem.eql(u8, value, "&>>") or
-        std.mem.eql(u8, value, ">&"))
-    {
-        return .write_path;
-    }
-    return null;
+        std.mem.eql(u8, value, ">&");
 }
 
 /// The control operators that end a command in a list or a pipeline.
@@ -1031,14 +1019,14 @@ test "each control operator in the shared list is one token, and no other byte s
 }
 
 test "redirection_kind classifies shell redirects" {
-    try std.testing.expectEqual(RedirectionKind.read_path, redirection_kind("<").?);
-    try std.testing.expectEqual(RedirectionKind.read_write_path, redirection_kind("<>").?);
-    try std.testing.expectEqual(RedirectionKind.write_path, redirection_kind(">").?);
-    try std.testing.expectEqual(RedirectionKind.write_path, redirection_kind("&>>").?);
-    try std.testing.expectEqual(RedirectionKind.unsupported, redirection_kind("<<").?);
-    try std.testing.expectEqual(RedirectionKind.unsupported, redirection_kind("<<<").?);
-    try std.testing.expectEqual(RedirectionKind.unsupported, redirection_kind("<&").?);
-    try std.testing.expect(redirection_kind("|") == null);
+    try std.testing.expect(redirection_kind("<"));
+    try std.testing.expect(redirection_kind("<>"));
+    try std.testing.expect(redirection_kind(">"));
+    try std.testing.expect(redirection_kind("&>>"));
+    try std.testing.expect(redirection_kind("<<"));
+    try std.testing.expect(redirection_kind("<<<"));
+    try std.testing.expect(redirection_kind("<&"));
+    try std.testing.expect(!redirection_kind("|"));
 }
 
 test "tokenize_argv distinguishes empty argv from tokenization failure" {
@@ -1224,13 +1212,18 @@ fn fuzzTokenize(_: void, smith: *std.testing.Smith) !void {
     // and lexes on its own: it never ends in a `\` that escapes nothing.
     const segments = try pipe_segments(alloc, command);
     defer alloc.free(segments);
+    const command_addr = @intFromPtr(command.ptr);
     var segment_end: usize = 0;
     for (segments) |segment| {
-        try std.testing.expect(segment_end <= segment.start and segment.start <= segment.end and segment.end <= command.len);
-        try std.testing.expectEqualStrings(command[segment.start..segment.end], segment.text);
+        const seg_addr = @intFromPtr(segment.text.ptr);
+        try std.testing.expect(seg_addr >= command_addr);
+        const seg_start = seg_addr - command_addr;
+        try std.testing.expect(segment_end <= seg_start and segment.text.len <= command.len - seg_start);
+        const seg_end = seg_start + segment.text.len;
+        try std.testing.expectEqualStrings(command[seg_start..seg_end], segment.text);
         var segment_argv = try tokenize_argv(alloc, segment.text);
         segment_argv.deinit(alloc);
-        segment_end = segment.end;
+        segment_end = seg_end;
     }
 
     var previous_end: usize = 0;

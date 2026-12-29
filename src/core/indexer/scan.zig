@@ -30,7 +30,6 @@ pub const default_skipped_names = [_][]const u8{ ".git", ".zig-cache", "zig-out"
 /// through trees with millions of non-matching files.
 pub const default_max_visited_files: usize = 2_000_000;
 
-pub const Kind = tree_mod.Kind;
 pub const Entry = tree_mod.Entry;
 
 /// Thread-safe, allocation-free predicate deciding whether a discovered
@@ -83,6 +82,12 @@ pub const Options = struct {
     /// Do not pass a filtered `Tree` to `saveSnapshot`; `Tree` has no
     /// `filtered` flag.
     file_filter: ?FileFilter = null,
+    /// Optional predicate applied to each root-level folder name before the
+    /// walk enters it. A false result omits the folder and its subtree from
+    /// the tree, so callers must be sure no file below it can pass
+    /// `file_filter`. The tree is marked `dir_filtered`, and `saveSnapshot`
+    /// refuses it.
+    dir_filter: ?FileFilter = null,
     /// Maximum files inspected when `file_filter` is set. Once reached, workers
     /// stop reading further entries and mark the tree `incomplete` with
     /// `visit_limit_reached`.
@@ -109,7 +114,7 @@ pub const Result = struct {
 
 pub const Error = error{ OutOfMemory, Canceled, RootUnavailable };
 
-pub const ImmediateOptions = struct {
+const ImmediateOptions = struct {
     /// Stop reading entries past this count and report `incomplete`, keeping
     /// immediate-directory work bounded and deterministic.
     max_entries: usize = 2048,
@@ -123,10 +128,9 @@ pub const ImmediateOptions = struct {
     /// Folder and file names skipped outside repositories and below an
     /// ignored root. Never applied inside a repository.
     skipped_names: []const []const u8 = &default_skipped_names,
-    include_hidden: bool = false,
 };
 
-pub const ImmediateFiles = struct {
+const ImmediateFiles = struct {
     /// Immediate regular file basenames in the target directory that pass
     /// ignore, skip, and hidden rules, sorted bytewise. Owned by `arena`.
     names: []const []const u8 = &.{},
@@ -234,7 +238,9 @@ const Shared = struct {
     stop_at_ns: ?i64 = null,
     stop_clock: OptionalStopClock = default_stop_clock,
     file_filter: ?FileFilter = null,
+    dir_filter: ?FileFilter = null,
     max_depth: ?usize = null,
+    caller_policy: ?i32 = null,
     collect_limit: usize,
     max_visited_files: usize,
     scan_started_ns: i64,
@@ -365,6 +371,7 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*const 
                 .repository = false,
                 .incomplete = false,
                 .cap_reached = false,
+                .dir_filtered = options.dir_filter != null,
                 .skipped_overlong = 0,
                 .skipped_names = skipped_names,
                 .skipped = &.{},
@@ -396,7 +403,9 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*const 
         .stop_at_ns = options.stop_at_ns,
         .stop_clock = options.stop_clock,
         .file_filter = options.file_filter,
+        .dir_filter = options.dir_filter,
         .max_depth = options.max_depth,
+        .caller_policy = io_mod.dataless_policy.threadValue(),
         .collect_limit = std.math.mul(usize, options.candidate_cap, collect_factor) catch std.math.maxInt(usize),
         .max_visited_files = options.max_visited_files,
         .scan_started_ns = scan_started_ns,
@@ -489,6 +498,7 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*const 
             .incomplete = incomplete,
             .cap_reached = cap_reached,
             .visit_limit_reached = visit_limit_reached,
+            .dir_filtered = options.dir_filter != null,
             .skipped_overlong = shared.overlong.load(.acquire),
             .skipped_names = skipped_names,
             .skipped = skipped,
@@ -626,6 +636,8 @@ fn runMain(shared: *Shared, workers: []Worker) void {
 }
 
 fn runHelper(shared: *Shared, worker: *Worker) void {
+    const policy = io_mod.dataless_policy.adopt(shared.caller_policy);
+    defer policy.restore();
     while (shared.take()) |job| process(shared, worker, job);
 }
 
@@ -772,6 +784,11 @@ fn listDirectory(shared: *Shared, worker: *Worker, job: Job, children: *std.Arra
                     _ = shared.overlong.fetchAdd(1, .acq_rel);
                     listing.unlisted = true;
                     continue;
+                }
+                if (job.depth == 0) {
+                    if (shared.dir_filter) |filter| {
+                        if (!filter.matches(filter.context, entry.name)) continue;
+                    }
                 }
                 const owned_rel = try arena.dupe(u8, rel);
                 if (gitlink) {
@@ -979,7 +996,7 @@ pub fn listImmediateFiles(
     if (!std.Io.Dir.path.isAbsolute(workspace_root) or !validRelativeDirectory(parent_rel)) {
         return .{ .incomplete = true };
     }
-    if (!options.include_hidden and hasHiddenDirectoryPart(parent_rel)) {
+    if (hasHiddenDirectoryPart(parent_rel)) {
         return .{ .directory_excluded = true };
     }
 
@@ -1085,7 +1102,7 @@ fn listImmediateFilesBudgeted(
         entries_seen += 1;
         if (entries_seen > options.max_entries) return .{ .incomplete = true };
         if (std.mem.eql(u8, entry.name, ".git")) continue;
-        if (!options.include_hidden and entry.name.len > 0 and entry.name[0] == '.') continue;
+        if (entry.name.len > 0 and entry.name[0] == '.') continue;
         if (!rules.repository and rules.skipped(entry.name)) continue;
 
         var kind = entry.kind;
@@ -1237,6 +1254,33 @@ test "folder rows the cap does not count stay within the collection limit" {
         try std.testing.expectEqual(@as(usize, 0), testFileCount(result.tree.entries));
         try std.testing.expect(result.tree.entries.len <= collect_factor * cap + workers * folders_per_listing);
     }
+}
+
+test "root dir filter skips folders whose names cannot start a match" {
+    const KeepOnly = struct {
+        fn matches(_: ?*const anyopaque, name: []const u8) bool {
+            return std.mem.eql(u8, name, "kept");
+        }
+    };
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tree = try TestTree.init(arena);
+    defer tree.tmp.cleanup();
+    try tree.file("kept/a/x.txt", "x");
+    try tree.file("kept/other/c/z.txt", "z");
+    try tree.file("skipped/b/y.txt", "y");
+    var result = try scan(alloc, tree.root, .{ .dir_filter = .{ .matches = KeepOnly.matches } }, null);
+    defer result.deinit();
+    try std.testing.expect(result.tree.dir_filtered);
+    var saw_kept_other = false;
+    for (result.tree.entries) |entry| {
+        try std.testing.expect(!std.mem.startsWith(u8, entry.path, "skipped"));
+        if (std.mem.eql(u8, entry.path, "kept/other/c/z.txt")) saw_kept_other = true;
+    }
+    try std.testing.expect(saw_kept_other);
+    try std.testing.expectEqual(@as(usize, 2), testFileCount(result.tree.entries));
 }
 
 const TestTree = struct {
@@ -1493,7 +1537,7 @@ test "scan caps, skips overlong paths, cancels and is the same with one worker o
     try std.testing.expectEqual(@as(usize, 120), testFileCount(capped.tree.entries));
     const kept = capped.tree.entries.len;
     for (capped.tree.entries, serial.tree.entries[0..kept]) |a, b| try std.testing.expectEqualStrings(b.path, a.path);
-    try std.testing.expectEqual(Kind.file, serial.tree.entries[kept].kind);
+    try std.testing.expectEqual(tree_mod.Kind.file, serial.tree.entries[kept].kind);
     // Past it, reading stops early: still capped, sorted and incomplete.
     var tiny = try scan(std.testing.allocator, root, .{ .candidate_cap = 10 }, null);
     defer tiny.deinit();
@@ -1505,7 +1549,7 @@ test "scan caps, skips overlong paths, cancels and is the same with one worker o
     defer short.deinit();
     // Folders whose only files are over the limit stay listed.
     try std.testing.expectEqual(@as(usize, 60 * 4), short.tree.entries.len);
-    for (short.tree.entries) |entry| try std.testing.expectEqual(Kind.directory, entry.kind);
+    for (short.tree.entries) |entry| try std.testing.expectEqual(tree_mod.Kind.directory, entry.kind);
     try std.testing.expectEqual(@as(usize, 60 * 3), short.tree.skipped_overlong);
 
     var stop: std.atomic.Value(bool) = .init(true);

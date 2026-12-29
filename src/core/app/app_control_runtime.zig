@@ -118,8 +118,8 @@ const AckStatus = enum {
     busy,
 };
 
-pub const key_bytes = 32;
-pub const Key = [key_bytes]u8;
+const key_bytes = 32;
+const Key = [key_bytes]u8;
 const key_hex_bytes = key_bytes * 2;
 /// How long startup waits for the key (RULES.md D10).
 const key_read_timeout_ms: i64 = 2000;

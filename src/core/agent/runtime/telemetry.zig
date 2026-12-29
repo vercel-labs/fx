@@ -294,40 +294,44 @@ pub fn traceStepLimitReached(trace: StepLimitTrace) void {
     );
 }
 
-pub fn formatCompletedToolNamesCompact(alloc: Allocator, names: []const []u8) Allocator.Error![]u8 {
-    if (names.len == 0) return alloc.dupe(u8, "none");
+fn formatCommaSeparatedOrNone(
+    alloc: Allocator,
+    comptime T: type,
+    items: []const T,
+    comptime labelFn: fn (T) []const u8,
+) Allocator.Error![]u8 {
+    if (items.len == 0) return alloc.dupe(u8, "none");
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    writeCompletedToolNames(&out.writer, names) catch |err| switch (err) {
+    writeCommaSeparated(&out.writer, T, items, labelFn) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
     };
     return out.toOwnedSlice();
 }
 
-fn writeCompletedToolNames(writer: *std.Io.Writer, names: []const []u8) std.Io.Writer.Error!void {
-    for (names, 0..) |name, i| {
+fn writeCommaSeparated(
+    writer: *std.Io.Writer,
+    comptime T: type,
+    items: []const T,
+    comptime labelFn: fn (T) []const u8,
+) std.Io.Writer.Error!void {
+    for (items, 0..) |item, i| {
         if (i > 0) try writer.writeByte(',');
-        try writer.writeAll(name);
+        try writer.writeAll(labelFn(item));
     }
+}
+
+pub fn formatCompletedToolNamesCompact(alloc: Allocator, names: []const []u8) Allocator.Error![]u8 {
+    return formatCommaSeparatedOrNone(alloc, []u8, names, sliceIdentity);
+}
+
+fn sliceIdentity(text: []u8) []const u8 {
+    return text;
 }
 
 pub fn formatHistoryTurnKinds(alloc: Allocator, history: []const HistoryTurn) Allocator.Error![]const u8 {
-    if (history.len == 0) return alloc.dupe(u8, "none");
-
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
-    writeHistoryTurnKinds(&out.writer, history) catch |err| switch (err) {
-        error.WriteFailed => return error.OutOfMemory,
-    };
-    return out.toOwnedSlice();
-}
-
-fn writeHistoryTurnKinds(writer: *std.Io.Writer, history: []const HistoryTurn) std.Io.Writer.Error!void {
-    for (history, 0..) |turn, i| {
-        if (i > 0) try writer.writeByte(',');
-        try writer.writeAll(historyTurnKindName(turn));
-    }
+    return formatCommaSeparatedOrNone(alloc, HistoryTurn, history, historyTurnKindName);
 }
 
 fn historyTurnKindName(turn: HistoryTurn) []const u8 {
@@ -339,21 +343,11 @@ fn historyTurnKindName(turn: HistoryTurn) []const u8 {
 }
 
 pub fn formatMessageRoles(alloc: Allocator, messages: []const ChatMessage) Allocator.Error![]const u8 {
-    if (messages.len == 0) return alloc.dupe(u8, "none");
-
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
-    writeMessageRoles(&out.writer, messages) catch |err| switch (err) {
-        error.WriteFailed => return error.OutOfMemory,
-    };
-    return out.toOwnedSlice();
+    return formatCommaSeparatedOrNone(alloc, ChatMessage, messages, messageRoleName);
 }
 
-fn writeMessageRoles(writer: *std.Io.Writer, messages: []const ChatMessage) std.Io.Writer.Error!void {
-    for (messages, 0..) |chat_message, i| {
-        if (i > 0) try writer.writeByte(',');
-        try writer.writeAll(@tagName(chat_message.role));
-    }
+fn messageRoleName(chat_message: ChatMessage) []const u8 {
+    return @tagName(chat_message.role);
 }
 
 pub fn traceReturnedToolCalls(arena: Allocator, ctx: TraceContext, tool_calls: []const ToolCall) !void {
@@ -404,7 +398,6 @@ pub fn traceGatewayProviderOptions(ctx: TraceContext, model: []const u8, fast_mo
 
 pub fn toolExecutionResultKind(result: ToolExecutionResult) []const u8 {
     if (result.status == .failure) return "error";
-    if (result.diff_entry != null) return "diff";
     return "model_output";
 }
 

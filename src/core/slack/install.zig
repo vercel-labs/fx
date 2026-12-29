@@ -55,7 +55,7 @@ const Installation = struct {
 
 // The caller supplies an arena; the returned snapshot borrows its allocations.
 pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, opener: host.UrlOpener) !output.SlackSnapshot {
-    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SlackInstallationUnsupported;
+    if (comptime builtin.target.os.tag == .wasi) return error.SlackInstallationUnsupported;
     const origin = io.getenv("FX_TEST_SLACK_ORIGIN") orelse "https://fx.sh";
     if (!std.mem.eql(u8, origin, "https://fx.sh") and !test_origin(origin)) return error.InvalidSlackTestOrigin;
     const home = io.homeDir() orelse return error.HomeNotSet;
@@ -118,14 +118,13 @@ pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, 
         var context = oauth.FormCallbackContext{
             .expected_state = state,
             .invalid_error = error.InvalidSlackCallback,
-            .require_visible_ascii = true,
             .max_value_bytes = 8192,
         };
         var cancelled: std.atomic.Value(bool) = .init(false);
         while (accepted == null) {
             if (deadline.durationFromNow(io.getIo()).raw.nanoseconds <= 0) return error.SlackAuthorizationExpired;
             try failIfTerminalsHungUp();
-            accepted = try browser.await_form(oauth.FormCallback, oauth.parseFormCallback, alloc, &listener, &context, &cancelled, null, origin);
+            accepted = try browser.await_form(oauth.FormCallback, oauth.parseFormCallback, alloc, &listener, &context, &cancelled, origin);
         }
         if (deadline.durationFromNow(io.getIo()).raw.nanoseconds <= 0) return error.SlackAuthorizationExpired;
         if (accepted.?.callback.denied) return error.SlackAuthorizationDenied;
@@ -413,7 +412,6 @@ test "Slack callback consumes matching state once and rejects ambiguous fields" 
     var context = oauth.FormCallbackContext{
         .expected_state = "expected",
         .invalid_error = error.InvalidSlackCallback,
-        .require_visible_ascii = true,
         .max_value_bytes = 8192,
     };
     try std.testing.expect(oauth.parseFormCallback(&context, alloc, "state=wrong&code=code") == .unrelated);
@@ -429,7 +427,6 @@ test "Slack callback consumes matching state once and rejects ambiguous fields" 
         var invalid_context = oauth.FormCallbackContext{
             .expected_state = "expected",
             .invalid_error = error.InvalidSlackCallback,
-            .require_visible_ascii = true,
             .max_value_bytes = 8192,
         };
         const invalid = oauth.parseFormCallback(&invalid_context, alloc, body);
@@ -439,7 +436,6 @@ test "Slack callback consumes matching state once and rejects ambiguous fields" 
     var missing_state_context = oauth.FormCallbackContext{
         .expected_state = "expected",
         .invalid_error = error.InvalidSlackCallback,
-        .require_visible_ascii = true,
         .max_value_bytes = 8192,
     };
     try std.testing.expect(oauth.parseFormCallback(&missing_state_context, alloc, "code=code") == .unrelated);
@@ -450,7 +446,6 @@ test "Slack callback consumes matching state once and rejects ambiguous fields" 
         var malformed_context = oauth.FormCallbackContext{
             .expected_state = "expected",
             .invalid_error = error.InvalidSlackCallback,
-            .require_visible_ascii = true,
             .max_value_bytes = 8192,
         };
         const malformed = oauth.parseFormCallback(&malformed_context, alloc, scenario.body);
@@ -459,7 +454,6 @@ test "Slack callback consumes matching state once and rejects ambiguous fields" 
     var denied_context = oauth.FormCallbackContext{
         .expected_state = "expected",
         .invalid_error = error.InvalidSlackCallback,
-        .require_visible_ascii = true,
         .max_value_bytes = 8192,
     };
     const denied = oauth.parseFormCallback(&denied_context, alloc, "state=expected&error=access_denied");

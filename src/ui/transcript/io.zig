@@ -225,11 +225,6 @@ pub const OwedBytes = struct {
         held.rest_scrolls -|= stats.scroll_rows;
     }
 
-    fn consumeFrame(self: *OwedBytes, written: usize) void {
-        self.consumeFrameWithoutNoting(written);
-        self.noteState();
-    }
-
     fn consumeFrameWithoutNoting(self: *OwedBytes, written: usize) void {
         self.feedHeld(self.framePending()[0..written]);
         self.frame_offset += written;
@@ -284,7 +279,7 @@ pub const OwedBytes = struct {
     /// Queues the cleanup of a cut frame. A cleanup is owed only when some of
     /// a frame went out since the last one: a frame that took none of its
     /// bytes left the terminal as the queue leaves it.
-    pub fn oweCleanup(self: *OwedBytes, bytes: []const u8) bool {
+    fn oweCleanup(self: *OwedBytes, bytes: []const u8) bool {
         if (!self.frame_cut_open) return true;
         if (!self.append(.event, bytes)) return false;
         self.frame_cut_open = false;
@@ -319,11 +314,6 @@ pub const OwedBytes = struct {
 
     fn pending(self: *const OwedBytes) []const u8 {
         return self.buf[0..self.len];
-    }
-
-    fn consume(self: *OwedBytes, written: usize) void {
-        defer self.noteState();
-        self.consumeWithoutNoting(written);
     }
 
     fn consumeWithoutNoting(self: *OwedBytes, written: usize) void {
@@ -537,13 +527,9 @@ fn logOwedBytesDropped(shell: anytype, reason: []const u8) void {
 }
 
 /// Drains any bytes owed to the terminal (or clears a transient `would_block`
-/// state) by polling for `POLLOUT` until `deadline_ms` on `awakeMilliTimestamp`.
+/// state) by polling for `POLLOUT` until `deadline_ms` on `now_ms_fn`.
 /// Returns `true` once the terminal can accept the next frame, or `false` if
 /// the terminal hung up, failed, or stayed full past `deadline_ms` (RULES P2).
-pub fn drainOwedBytesUntil(shell: anytype, metrics: *Metrics, deadline_ms: i64) bool {
-    return drainOwedBytesUntilWithClock(shell, metrics, deadline_ms, io_mod.awakeMilliTimestamp);
-}
-
 pub fn drainOwedBytesUntilWithClock(
     shell: anytype,
     metrics: *Metrics,
@@ -670,7 +656,7 @@ pub fn owedOutputHandle(shell: anytype) ?std.posix.fd_t {
 }
 
 /// What ended a wait for room (`waitForRoom`).
-pub const Room = enum {
+const Room = enum {
     /// The terminal takes bytes again.
     room,
     /// `wake` became readable: whoever waits decides why.
@@ -966,8 +952,6 @@ test "enableShadowVt matches fx's no-autowrap terminal mode" {
         .content_bottom = 21,
         .divider_top_row = 22,
         .input_row = 23,
-        .divider_bottom_row = 24,
-        .hint_row = 24,
     } };
     defer disableShadowVt(&shell);
 
@@ -1003,7 +987,7 @@ const BusyShell = struct {
 
 fn busyTestPlan() paint_plan.PaintPlan {
     return .{
-        .layout = .{ .rows = 4, .cols = 8, .content_bottom = 2, .divider_top_row = 3, .input_row = 3, .divider_bottom_row = 3, .hint_row = 4 },
+        .layout = .{ .rows = 4, .cols = 8, .content_bottom = 2, .divider_top_row = 3, .input_row = 3 },
         .viewport = .{ .top_row = 2, .bottom_row = 2, .start_line = 0, .partial_skip_rows = 0, .line_count = 1, .last_visible_row = 2 },
         .footer = .{ .top = 3, .top_divider = 3, .banner = 3, .banner_active = false, .input_base = 3, .picker_divider = 3, .picker_start = 4, .bottom_divider = 3, .hint = 4, .total_rows = 2 },
         .activity = .none,
@@ -1015,8 +999,6 @@ fn busyTestPlan() paint_plan.PaintPlan {
         .footer_clean_allowed = true,
         .synchronized_update = true,
         .cursor_target = .{ .row = 3, .col = 1, .visible = true },
-        .bottom_reserved_rows = 0,
-        .preserve_scrollback = true,
     };
 }
 
@@ -1205,7 +1187,7 @@ test "owed bytes go out in the order they were owed, and a new cleanup never rep
     // A frame that took none of its bytes owes no second cleanup.
     try std.testing.expect(owed.oweCleanup("\x18B"));
     try std.testing.expectEqualStrings("\x83\x9d\x18A", owed.pending());
-    owed.consume(1);
+    owed.consumeWithoutNoting(1);
     owed.frame_cut_open = true;
     try std.testing.expect(owed.oweCleanup("\x18B"));
     try std.testing.expectEqualStrings("\x9d\x18A\x18B", owed.pending());
@@ -1224,7 +1206,7 @@ test "a progress report waiting whole gives way to a newer one; events keep ever
     // A report the terminal took part of finishes first; the newer one waits.
     var started: OwedBytes = .{};
     try std.testing.expect(started.append(.terminal_progress, "\x1b]9;4;3\x07"));
-    started.consume(3);
+    started.consumeWithoutNoting(3);
     try std.testing.expect(started.append(.terminal_progress, "\x1b]9;4;0\x07"));
     try std.testing.expect(started.append(.terminal_progress, "\x1b]9;4;1\x07"));
     try std.testing.expectEqualStrings(";4;3\x07\x1b]9;4;1\x07", started.pending());
@@ -1652,17 +1634,21 @@ test "the traced terminal state follows each partial and full drain of the queue
     var owed: OwedBytes = .{};
     defer owed.deinit();
     try std.testing.expect(owed.append(.event, "0123456789"));
-    owed.consume(4);
+    owed.consumeWithoutNoting(4);
+    owed.noteState();
     try expectTracedState(&owed);
     try std.testing.expectEqual(@as(usize, 6), owed.traced_owed);
-    owed.consume(6);
+    owed.consumeWithoutNoting(6);
+    owed.noteState();
     try expectTracedState(&owed);
     try std.testing.expectEqual(@as(usize, 0), owed.traced_owed);
     try std.testing.expect(owed.oweFrameTail(alloc, "abcdef"));
-    owed.consumeFrame(2);
+    owed.consumeFrameWithoutNoting(2);
+    owed.noteState();
     try expectTracedState(&owed);
     try std.testing.expectEqual(@as(usize, 4), owed.traced_owed);
-    owed.consumeFrame(4);
+    owed.consumeFrameWithoutNoting(4);
+    owed.noteState();
     try expectTracedState(&owed);
     try std.testing.expectEqual(@as(usize, 0), owed.traced_owed);
 }
@@ -1684,13 +1670,13 @@ test "the held screen takes each byte of the owed frame tail that goes out, and 
     try std.testing.expectEqual(@as(u21, 'o'), held.grid.cellAt(2, 1).?.codepoint);
 
     // The terminal takes the next row: the held screen scrolls with it.
-    owed.consumeFrame("two\r\n".len);
+    owed.consumeFrameWithoutNoting("two\r\n".len);
     const after = owed.heldScreen() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u16, 1), after.rest_scrolls);
     try std.testing.expectEqual(@as(u21, 't'), after.grid.cellAt(2, 1).?.codepoint);
 
     // The rest goes out: the terminal holds the frame, and the shadow says so.
-    owed.consumeFrame("six\r\n".len);
+    owed.consumeFrameWithoutNoting("six\r\n".len);
     try std.testing.expect(owed.heldScreen() == null);
 }
 
@@ -1737,17 +1723,17 @@ test "drainOwedBytesUntil waits for POLLOUT, drains owed bytes, and stops at dea
     try std.testing.expect(hasOwedBytes(&shell));
     try std.testing.expect(owedOutputHandle(&shell) != null);
 
-    // While the pipe stays full with no reader, drainOwedBytesUntil stops at the deadline.
-    try std.testing.expect(!drainOwedBytesUntil(&shell, &metrics, io_mod.awakeMilliTimestamp() + 5));
+    // While the pipe stays full with no reader, drainOwedBytesUntilWithClock stops at the deadline.
+    try std.testing.expect(!drainOwedBytesUntilWithClock(&shell, &metrics, io_mod.awakeMilliTimestamp() + 5, io_mod.awakeMilliTimestamp));
     try std.testing.expect(hasOwedBytes(&shell));
 
-    // Once the reader frees buffer space, drainOwedBytesUntil drains the owed tail and returns true.
+    // Once the reader frees buffer space, drainOwedBytesUntilWithClock drains the owed tail and returns true.
     var drain_buf: [4096]u8 = undefined;
     while (true) {
         const n = std.c.read(reader.handle, &drain_buf, drain_buf.len);
         if (n <= 0) break;
     }
-    try std.testing.expect(drainOwedBytesUntil(&shell, &metrics, io_mod.awakeMilliTimestamp() + 1_000));
+    try std.testing.expect(drainOwedBytesUntilWithClock(&shell, &metrics, io_mod.awakeMilliTimestamp() + 1_000, io_mod.awakeMilliTimestamp));
     try std.testing.expect(!hasOwedBytes(&shell));
     try std.testing.expect(owedOutputHandle(&shell) == null);
 
@@ -1807,7 +1793,7 @@ test "drainOwedBytesUntil logs dropped owed bytes on deadline and poll_hup_err" 
     // Closed read end: POLLERR/POLLHUP logs reason=poll_hup_err with exact owed count.
     reader.close(std.testing.io);
     reader_open = false;
-    try std.testing.expect(!drainOwedBytesUntil(&shell, &metrics, io_mod.awakeMilliTimestamp() + 1_000));
+    try std.testing.expect(!drainOwedBytesUntilWithClock(&shell, &metrics, io_mod.awakeMilliTimestamp() + 1_000, io_mod.awakeMilliTimestamp));
 
     debug_trace.shutdown();
     var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});

@@ -380,7 +380,7 @@ pub const Gate = struct {
         return false;
     }
 
-    pub fn demand(s: *const Gate) bool {
+    fn demand(s: *const Gate) bool {
         if (s.need) return true;
         for (s.calls) |c| if (c.used and !c.sent) return true;
         return false;
@@ -391,7 +391,7 @@ pub const Gate = struct {
         return null;
     }
 
-    pub fn project(s: *const Gate, n: u32) Projection {
+    fn project(s: *const Gate, n: u32) Projection {
         var p: Projection = .{ .phase = s.phase, .attempts = s.attempts, .need = s.need, .waiting = 0, .sent = 0, .state = if (n == 0) 0 else 3, .retry = s.retry, .listing = s.listing, .lost = s.lost };
         for (s.calls) |c| if (c.used) {
             if (c.sent) p.sent += 1 else p.waiting += 1;

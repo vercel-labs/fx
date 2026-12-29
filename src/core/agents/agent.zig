@@ -86,7 +86,7 @@ test "a notice never names no turn" {
 /// NoticeKept). They are at most as many turns as the turn marks' ring
 /// holds, the ring that tells the screen a turn is final; `park` refuses one
 /// more, which then keeps saying "Cancelling…".
-pub const ClosingCancelNotices = struct {
+const ClosingCancelNotices = struct {
     items: [turn_marks.capacity]CancelNotice = undefined,
     len: usize = 0,
 

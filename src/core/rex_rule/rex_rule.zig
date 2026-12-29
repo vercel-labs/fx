@@ -8,7 +8,6 @@ pub const rex_cli = @import("rex_cli.zig");
 pub const installer = @import("installer.zig");
 
 pub const Installer = installer.Installer;
-pub const Outcome = apply.Outcome;
 
 test {
     _ = plan;

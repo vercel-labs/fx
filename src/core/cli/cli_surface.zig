@@ -236,18 +236,18 @@ pub const LaunchModifiers = struct {
         self.* = .{};
     }
 
-    pub fn hasWorkspaceModifiers(self: LaunchModifiers) bool {
+    fn hasWorkspaceModifiers(self: LaunchModifiers) bool {
         return self.additional_directories.len > 0 or self.saved_directories_suppressed;
     }
 
-    pub fn hasModelOverrides(self: LaunchModifiers) bool {
+    fn hasModelOverrides(self: LaunchModifiers) bool {
         return self.provider_override != null or self.model_override != null or
             self.effort_override != null or self.fast_override != null or
             self.ultrafast_override != null or self.provider_order_override != null or
             self.provider_strict_override != null or self.permission_override != null;
     }
 
-    pub fn hasOnlyUltrafastOverride(self: LaunchModifiers) bool {
+    fn hasOnlyUltrafastOverride(self: LaunchModifiers) bool {
         if (self.ultrafast_override == null) return false;
         var rest = self;
         rest.ultrafast_override = null;
@@ -672,10 +672,6 @@ const LoadStartupStateWithoutCredentialsFn = *const fn (Allocator, []const u8, u
 const LoadStartupStatusFn = *const fn (Allocator, host.SecretStore, []const u8, usize) anyerror!startup_state.StartupStatus;
 const LoadHookSettingsFn = *const fn (Allocator, []const u8) anyerror!config_runtime.DetailedSettings;
 const StatusHooksFn = *const fn (Allocator, bool, ?[]const u8, []const u8) output_contracts.HooksStatus;
-const LoadStartupStateWithAuthModeFn = *const fn (Allocator, oauth_transport.Provider, host.SecretStore, []const u8, usize, credentials.AuthMode) anyerror!startup_state.StartupState;
-const LoadCatalogStartupStateWithAuthModeFn = *const fn (Allocator, host.SecretStore, []const u8, usize, credentials.AuthMode, ?model_provider.ProviderId, ?[]const u8) anyerror!startup_state.StartupState;
-const LoadStartupStatusWithAuthModeFn = *const fn (Allocator, host.SecretStore, []const u8, usize, credentials.AuthMode) anyerror!startup_state.StartupStatus;
-const EnvironMapFn = *const fn (?*anyopaque) ?*const std.process.Environ.Map;
 const ReadMaskedKeyFn = *const fn (?*anyopaque, Allocator, WriteFn, ?*anyopaque) anyerror![]u8;
 const SetupTerminalAvailableFn = *const fn (?*anyopaque) error{TerminalHungUp}!bool;
 const LoginProviderChoice = union(enum) {
@@ -695,25 +691,20 @@ const RunDeps = struct {
     load_startup_state: LoadStartupStateFn = startup_state.loadStartupState,
     load_startup_state_without_credentials: LoadStartupStateWithoutCredentialsFn = startup_state.loadStartupStateWithoutCredentials,
     load_startup_status: LoadStartupStatusFn = startup_state.loadStartupStatus,
-    load_startup_state_with_auth_mode: LoadStartupStateWithAuthModeFn = startup_state.loadStartupStateWithAuthMode,
-    load_catalog_startup_state_with_auth_mode: LoadCatalogStartupStateWithAuthModeFn = startup_state.loadCatalogStartupStateWithAuthMode,
-    load_startup_status_with_auth_mode: LoadStartupStatusWithAuthModeFn = startup_state.loadStartupStatusWithAuthMode,
     load_hook_settings: LoadHookSettingsFn = config_runtime.loadMergedSettingsDetailed,
     /// The hooks `fx status` shows. Tests stand in for it, so no test reads a real profile.
     status_hooks: StatusHooksFn = hook_verbs.statusHooks,
     /// The hooks `fx doctor` checks. Tests stand in for it, so no test reads a real profile.
     summarize_hooks: doctor_runtime.HookSummaryFn = hook_verbs.loadSummary,
-    environ_map: EnvironMapFn = environMapDefault,
     read_masked_key: ReadMaskedKeyFn = readMaskedKeyDefault,
     setup_terminal_available: SetupTerminalAvailableFn = setupTerminalAvailableDefault,
     pick_login_provider: PickLoginProviderFn = pickLoginProviderDefault,
     store_gemini_interactive: StoreGeminiInteractiveFn = storeGeminiInteractiveDefault,
     store_gemini_key: StoreGeminiKeyFn = storeGeminiKeyDefault,
-    stdout_is_tty: ?bool = null,
 };
 
-fn stdoutIsTerminal(deps: RunDeps) bool {
-    return deps.stdout_is_tty orelse (!builtin.is_test and terminal_env.stdoutIsTerminal());
+fn stdoutIsTerminal() bool {
+    return !builtin.is_test and terminal_env.stdoutIsTerminal();
 }
 
 const GlobalLaunchArgs = struct {
@@ -2924,7 +2915,7 @@ fn runNonInteractiveWithDeps(
                 return usage_failure;
             };
             var startup = if (cfg.auth_mode == .host_managed)
-                try deps.load_startup_status_with_auth_mode(
+                try startup_state.loadStartupStatusWithAuthMode(
                     alloc,
                     cfg.secret_store,
                     cfg.default_model,
@@ -3053,7 +3044,7 @@ fn runNonInteractiveWithDeps(
         },
         .hook => |rest| {
             if (comptime !experiment_build.included) return .handled_failure;
-            return runTopLevelHook(alloc, rest, cfg, deps);
+            return runTopLevelHook(alloc, rest, deps);
         },
         .models => |rest| {
             const opts = parseLocalSurfaceArgs(modelsListArgs(rest)) catch |err| {
@@ -3066,7 +3057,7 @@ fn runNonInteractiveWithDeps(
             defer hangup_watch.stop();
             var sign_in_transport = hangup_watch.signInTransport(cfg.gateway_provider.oauth_transport);
             const startup_result = if (cfg.auth_mode == .host_managed)
-                deps.load_catalog_startup_state_with_auth_mode(
+                startup_state.loadCatalogStartupStateWithAuthMode(
                     alloc,
                     cfg.secret_store,
                     cfg.default_model,
@@ -3344,7 +3335,7 @@ fn runNonInteractiveWithDeps(
             defer hangup_watch.stop();
             var sign_in_transport = hangup_watch.signInTransport(cfg.gateway_provider.oauth_transport);
             const startup_result = if (cfg.auth_mode == .host_managed)
-                deps.load_startup_state_with_auth_mode(
+                startup_state.loadStartupStateWithAuthMode(
                     alloc,
                     sign_in_transport.provider(),
                     cfg.secret_store,
@@ -3415,7 +3406,7 @@ fn runNonInteractiveWithDeps(
             defer hangup_watch.stop();
             var sign_in_transport = hangup_watch.signInTransport(cfg.gateway_provider.oauth_transport);
             var startup = (if (cfg.auth_mode == .host_managed)
-                deps.load_startup_state_with_auth_mode(
+                startup_state.loadStartupStateWithAuthMode(
                     alloc,
                     sign_in_transport.provider(),
                     cfg.secret_store,
@@ -3494,7 +3485,7 @@ fn runNonInteractiveWithDeps(
             try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
 
             const channel = opts.channel orelse startup.update_channel;
-            if (opts.format == .text and stdoutIsTerminal(deps)) {
+            if (opts.format == .text and stdoutIsTerminal()) {
                 const header = try output_contracts.oneOffHeaderMessageStyled(alloc, !terminal_env.colorDisabled());
                 defer alloc.free(header);
                 try writeStdout(deps, header);
@@ -3655,14 +3646,14 @@ fn runGithubWorkflow(
     defer opts.deinit(alloc);
 
     const built = switch (workflow) {
-        .pull_request => github_workflows.buildPrompt(alloc, workflow, workflowLanguagePlaceholder(), opts.context) catch |err| switch (err) {
+        .pull_request => github_workflows.buildPrompt(alloc, workflow, opts.context) catch |err| switch (err) {
             error.NotGitRepository => {
                 try writeStderr(deps, "fx pr: requires running inside a git repository\n");
                 return .handled_failure;
             },
             else => return err,
         },
-        .issue => try github_workflows.buildPrompt(alloc, workflow, workflowLanguagePlaceholder(), opts.context),
+        .issue => try github_workflows.buildPrompt(alloc, workflow, opts.context),
     };
     defer built.deinit(alloc);
 
@@ -4152,8 +4143,6 @@ fn runGoogleLogout(
     disconnect: bool,
 ) !RunResult {
     if (disconnect) {
-        const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.google };
-        _ = wait_line;
         const disconnect_res = google_oauth.disconnectAccount(alloc, revocation_transport.provider(), null) catch {
             try writeStderr(deps, "fx logout: failed to durably remove saved Google session\n");
             return .handled_failure;
@@ -4396,14 +4385,6 @@ fn writeStatusJsonLine(alloc: Allocator, deps: RunDeps, snapshot: output_contrac
     try writeRenderedJsonLine(alloc, deps, buf[0..], .{ .status = snapshot });
 }
 
-fn statusSnapshotFromStartup(startup: startup_state.StartupStatus) output_contracts.StatusSnapshot {
-    return statusSnapshotFromStartupWithBuild(startup, .{
-        .channel = .stable,
-        .version = "",
-        .revision = "",
-    }, .clear);
-}
-
 fn statusSnapshotFromStartupWithBuild(
     startup: startup_state.StartupStatus,
     build: update_target.CurrentBuild,
@@ -4460,31 +4441,19 @@ fn isTerminalOrOutputGone(err: anyerror) bool {
 }
 
 fn writeRealStdout(ctx: ?*anyopaque, text: []const u8) !void {
-    const written = if (comptime builtin.target.os.tag != .windows)
-        writeFdAll(std.posix.STDOUT_FILENO, text)
-    else
-        std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text);
-    written catch |err| {
-        if (comptime builtin.target.os.tag != .windows) {
-            if (terminal_hangup.terminalGone(std.posix.STDOUT_FILENO, err)) return error.TerminalHungUp;
-        }
-        OwnOutput.noteFailure(ctx, err);
-        return err;
-    };
+    writeFdAll(std.posix.STDOUT_FILENO, text) catch |err| return mapRealWriteError(ctx, std.posix.STDOUT_FILENO, err);
 }
 
 fn writeRealStderr(ctx: ?*anyopaque, text: []const u8) !void {
-    const written = if (comptime builtin.target.os.tag != .windows)
-        writeFdAll(std.posix.STDERR_FILENO, text)
-    else
-        std.Io.File.stderr().writeStreamingAll(io_mod.getIo(), text);
-    written catch |err| {
-        if (comptime builtin.target.os.tag != .windows) {
-            if (terminal_hangup.terminalGone(std.posix.STDERR_FILENO, err)) return error.TerminalHungUp;
-        }
-        OwnOutput.noteFailure(ctx, err);
-        return err;
-    };
+    writeFdAll(std.posix.STDERR_FILENO, text) catch |err| return mapRealWriteError(ctx, std.posix.STDERR_FILENO, err);
+}
+
+fn mapRealWriteError(ctx: ?*anyopaque, fd: std.posix.fd_t, err: anytype) !void {
+    if (comptime builtin.target.os.tag != .windows) {
+        if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
+    }
+    OwnOutput.noteFailure(ctx, err);
+    return err;
 }
 
 fn writeFdAll(fd: std.posix.fd_t, text: []const u8) !void {
@@ -4513,10 +4482,6 @@ fn writeFdAll(fd: std.posix.fd_t, text: []const u8) !void {
     }
 }
 
-fn environMapDefault(_: ?*anyopaque) ?*const std.process.Environ.Map {
-    return io_mod.environMap();
-}
-
 fn writeTopLevelUsage(command_catalog: CommandCatalog, deps: RunDeps, kind: TopLevelKind) !void {
     try writeStderr(deps, "usage: fx ");
     try writeStderr(deps, command_specs.topLevelUsage(command_catalog, kind));
@@ -4537,8 +4502,7 @@ fn localMcpView(
 /// the workspace are read only when a verb runs. A usage error, and fx's own agent asking for a refused
 /// trust change, read nothing. A settings file that does not parse is ignored with its diagnostic, as
 /// `fx status` ignores it: hooks stay off and the verb still runs.
-fn runTopLevelHook(alloc: Allocator, rest: []const [:0]const u8, cfg: Config, deps: RunDeps) !RunResult {
-    _ = cfg;
+fn runTopLevelHook(alloc: Allocator, rest: []const [:0]const u8, deps: RunDeps) !RunResult {
     const agent_is_fx = hooks_host.trust.refusedForAgent(io_mod.getenv("AI_AGENT"));
     if (!hook_verbs.needsSettings(rest, agent_is_fx)) {
         return printHookRun(alloc, deps, rest, false, "", agent_is_fx);
@@ -4950,19 +4914,7 @@ const DepsWriter = struct {
     }
 
     fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-        const self: *DepsWriter = @alignCast(@fieldParentPtr("interface", w));
-        // A stream that failed drops what it could not write, so the next write starts from an empty buffer.
-        const buffered = w.buffered();
-        w.end = 0;
-        try self.emit(buffered);
-        var n: usize = 0;
-        for (data[0 .. data.len - 1]) |d| {
-            try self.emit(d);
-            n += d.len;
-        }
-        const last = data[data.len - 1];
-        for (0..splat) |_| try self.emit(last);
-        return n + last.len * splat;
+        return cli_ask.drainEmittingWriter(DepsWriter, emit, w, data, splat);
     }
 };
 
@@ -5077,7 +5029,7 @@ test "fx hook says in words why it could not read the settings" {
     defer capture.out.deinit();
     const deps: RunDeps = .{ .stderr_ctx = &capture, .write_stderr = StderrCapture.write, .load_hook_settings = loadHookSettingsDenied };
     const rest = [_][:0]const u8{"list"};
-    const result = try runTopLevelHook(std.testing.allocator, &rest, undefined, deps);
+    const result = try runTopLevelHook(std.testing.allocator, &rest, deps);
     try std.testing.expect(result == .handled_failure);
     try std.testing.expectEqualStrings("fx hook: could not read settings: access was denied\n", capture.out.written());
 }
@@ -5415,10 +5367,6 @@ test "argsContainJson uses cli_flags and skips flag values and operands after --
     try std.testing.expect(!argsContainJson(.config, &.{ "set", "model", "--", "--json" }));
 }
 
-fn workflowLanguagePlaceholder() types.ConversationLanguage {
-    return types.ConversationLanguage.default();
-}
-
 /// The session modes `fx status` reports, so a client can show the mode
 /// choice before an ACP session exists. Null for a registry without modes.
 fn statusModes(registry: mode_registry.Registry, permission_mode: types.PermissionMode) ?output_contracts.StatusSnapshot.SessionModes {
@@ -5446,14 +5394,6 @@ fn permissionModeForSnapshot(mode: anytype) types.PermissionMode {
         .ask => .ask,
         .auto => .auto,
         .yolo => .yolo,
-    };
-}
-
-fn permissionModeLabel(mode: anytype) []const u8 {
-    return switch (mode) {
-        .ask => "ask",
-        .auto => "auto",
-        .yolo => "yolo",
     };
 }
 
@@ -7027,7 +6967,7 @@ const DoctorProbes = struct {
         const startup = try probe_alloc.create(startup_state.StartupState);
         var sign_in_transport = self.hangup_watch.signInTransport(cfg.gateway_provider.oauth_transport);
         startup.* = (if (cfg.auth_mode == .host_managed)
-            deps.load_catalog_startup_state_with_auth_mode(probe_alloc, cfg.secret_store, cfg.default_model, cfg.default_agent_step_limit, cfg.auth_mode, null, null)
+            startup_state.loadCatalogStartupStateWithAuthMode(probe_alloc, cfg.secret_store, cfg.default_model, cfg.default_agent_step_limit, cfg.auth_mode, null, null)
         else
             deps.load_startup_state(probe_alloc, sign_in_transport.provider(), cfg.secret_store, cfg.default_model, cfg.default_agent_step_limit)) catch |err| {
             if (self.hangup_watch.hungUp()) return error.TerminalHungUp;
@@ -7117,7 +7057,6 @@ const LogoutWaitLine = struct {
     const request_s = oauth_transport.default_request_timeout_ms / std.time.ms_per_s;
     const codex = std.fmt.comptimePrint("revoking the Codex login at OpenAI (up to {d} s)...\n", .{request_s});
     const grok = std.fmt.comptimePrint("revoking the Grok login at xAI (up to {d} s)...\n", .{request_s});
-    const google = std.fmt.comptimePrint("disconnecting your Google Account (up to {d} s)...\n", .{request_s});
     /// The fx login asks for its issuer's endpoints, then revokes two tokens
     /// (`login_flow.revokeLoggedOutSession`), each request with its own limit.
     const fx_login = std.fmt.comptimePrint("revoking the fx login at Vercel (up to {d} s)...\n", .{3 * request_s});
@@ -10079,7 +10018,8 @@ fn saveTwoGoogleTestAccounts(a: std.mem.Allocator) !void {
     const seed: [dpop.seed_bytes]u8 = @splat(0x42);
     const encoded_key = try dpop.encodeSecretKeyAlloc(a, try dpop.keyPairFromSeed(seed));
     defer a.free(encoded_key);
-    var mutation = try google_session.beginMutation(a);
+    const never_cancel: std.atomic.Value(bool) = .init(false);
+    var mutation = try google_session.beginCancellableMutation(a, &never_cancel);
     defer mutation.deinit(a);
     var record = google_session.Record{};
     defer record.deinit(a);
@@ -10365,12 +10305,12 @@ test "CLI surface uses the supplied command catalog for parsing usage and help" 
             .{ .kind = .help, .usage = "guide" },
         } },
     };
-    const command_catalog = CommandCatalog.fromSpec(.{
+    const command_catalog = command_specs.packCatalog(.{
         .specs = &specs,
         .description = "Injected command catalog.",
         .interactive_hint = "Injected interactive hint.",
         .help_groups = &help_groups,
-    });
+    }, .{}).registry;
 
     try std.testing.expectEqual(Command.help, parse(command_catalog, &.{@constCast("-?")}));
     switch (parse(command_catalog, &.{@constCast("start")})) {
@@ -11127,7 +11067,11 @@ test "writeRenderedJsonLine falls back to heap and appends exactly one newline" 
         std.testing.allocator,
         capture.deps(),
         tiny_buf[0..],
-        .{ .status = statusSnapshotFromStartup(startup) },
+        .{ .status = statusSnapshotFromStartupWithBuild(startup, .{
+            .channel = .stable,
+            .version = "",
+            .revision = "",
+        }, .clear) },
     );
 
     try std.testing.expectEqualStrings(

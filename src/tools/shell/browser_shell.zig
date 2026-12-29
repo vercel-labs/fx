@@ -78,10 +78,6 @@ pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
     return false;
 }
 
-pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
-    return false;
-}
-
 fn failure(alloc: Allocator, message: []const u8) Allocator.Error!tool_dispatch.DecodeResult {
     return .{ .failure = try alloc.dupe(u8, message) };
 }

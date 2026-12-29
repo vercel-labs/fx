@@ -77,7 +77,7 @@ pub const Store = struct {
     home: []const u8,
     backend: Backend,
 
-    pub fn selectBackend(
+    fn selectBackend(
         os_tag: std.Target.Os.Tag,
         disable_switch: ?[]const u8,
         default_keychain_available: bool,
@@ -768,7 +768,7 @@ fn writeV1(home: []const u8) !void {
         \\"token_endpoint_auth_method":"none","authorization_endpoint":"https://linear.app/oauth/authorize",
         \\"token_endpoint":"https://linear.app/oauth/token","revocation_endpoint":null,"expires_at_ms":null
     ;
-    try io_mod.durableReplaceVerified(testing.allocator, &dir, profile_paths.mcp_credentials_file_name, "{\"version\":1,\"credentials\":[" ++
+    try io_mod.durableReplaceVerified(testing.allocator, &dir, "credentials.json", "{\"version\":1,\"credentials\":[" ++
         "{\"server_identity\":\"linear\",\"token_type\":\"Bearer\"," ++ entry ++ "}," ++
         "{\"server_identity\":\"bound\",\"token_type\":\"DPoP\"," ++ entry ++ "}]}");
 }

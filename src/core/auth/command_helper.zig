@@ -40,7 +40,7 @@ pub const Output = struct {
 pub const DecodeError = error{ OutOfMemory, NotJson, NotAnObject, MissingToken, BadToken, BadExpiry, BadHeaders };
 
 /// Decodes one helper output. The caller owns the result and calls `deinit`.
-pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) DecodeError!Output {
+fn decode(alloc: std.mem.Allocator, bytes: []const u8) DecodeError!Output {
     // The parse's arena holds the token and headers, so every block it gives back is wiped.
     var wiping: secret.Wiping = .init(alloc);
     var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{
@@ -175,7 +175,6 @@ pub fn run(
         .stderr_limit = max_stderr_bytes,
         .timeout_ms = timeout_ms,
         .cancel = cancel_flag,
-        .scrub_abandoned_stdout = true,
     });
     return switch (outcome) {
         .finished => |result| finishRun(alloc, timeout_ms, result),

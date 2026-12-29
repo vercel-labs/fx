@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const debug_trace = @import("debug_trace.zig");
 const display_width = @import("display_width.zig");
 const ascii_case = @import("ascii_case.zig");
@@ -15,6 +16,26 @@ pub noinline fn writeJsonString(writer: *std.Io.Writer, value: []const u8) std.I
 noinline fn writeJsonOptionalString(writer: *std.Io.Writer, value: ?[]const u8) std.Io.Writer.Error!void {
     if (value) |s| return writeJsonString(writer, s);
     return writer.writeAll("null");
+}
+
+/// Appends arbitrary `bytes` as a quoted JSON string, escaping non-printable-ASCII
+/// bytes as `\u00xx` (or standard JSON escapes). Test-only helper for fuzz targets.
+pub fn appendJsonAsciiEscapedForTest(alloc: std.mem.Allocator, out: *std.ArrayList(u8), bytes: []const u8) !void {
+    if (comptime !builtin.is_test) @compileError("appendJsonAsciiEscapedForTest is test-only");
+    try out.append(alloc, '"');
+    const hex = "0123456789abcdef";
+    for (bytes) |byte| switch (byte) {
+        '"' => try out.appendSlice(alloc, "\\\""),
+        '\\' => try out.appendSlice(alloc, "\\\\"),
+        '\x08' => try out.appendSlice(alloc, "\\b"),
+        '\x0c' => try out.appendSlice(alloc, "\\f"),
+        '\n' => try out.appendSlice(alloc, "\\n"),
+        '\r' => try out.appendSlice(alloc, "\\r"),
+        '\t' => try out.appendSlice(alloc, "\\t"),
+        0x20...0x21, 0x23...0x5b, 0x5d...0x7e => try out.append(alloc, byte),
+        else => try out.appendSlice(alloc, &.{ '\\', 'u', '0', '0', hex[byte >> 4], hex[byte & 0x0f] }),
+    };
+    try out.append(alloc, '"');
 }
 
 fn isStringLiteralPtr(comptime T: type) bool {
@@ -1315,32 +1336,6 @@ pub fn secretValueCovers(text: []const u8, index: usize) bool {
 /// The text that replaces each secret span in masked output.
 pub const redaction_marker = "[redacted]";
 
-/// `maskSecrets` for fixed buffers, as `maskSecretsCutShortInto` uses it. It
-/// writes the masked `text` into `out` and returns the part that was written.
-/// It allocates nothing, takes no lock, and logs nothing, so the crash handler
-/// may call it.
-///
-/// The result is always a prefix of what `maskSecrets` returns. A marker is
-/// written whole or not at all, so none is cut, and no secret byte is written.
-/// Only the start of a new secret is limited: one that starts past the room left
-/// in `out` could never be written, so it is not searched for. `findSecretSpan`
-/// still reads all of `text`, so a secret that starts inside `out` and runs past
-/// its end is matched whole.
-fn maskSecretsInto(out: []u8, text: []const u8) []const u8 {
-    return maskSecretsIntoScan(out, text).masked;
-}
-
-/// The end of what `maskSecrets` returns for `text[from..]`, read with
-/// the words before `from` for context: the last `out.len` bytes, or all of
-/// it when it is shorter. A secret that starts before `from` and runs past
-/// it is left out whole. Unlike `maskSecretsInto`, it reads all of `text`,
-/// so a caller bounds `text` for a bounded cost. A result as long as `out`
-/// may start inside a marker or a UTF-8 sequence, and it holds no secret
-/// byte. It allocates nothing, takes no lock, and logs nothing.
-fn maskSecretsTailInto(out: []u8, text: []const u8, from: usize) []const u8 {
-    return maskSecretsTailIntoScan(out, text, from, null).masked;
-}
-
 /// What `maskSecretsTailIntoScan` wrote, how many masked bytes it streamed
 /// before trimming to the ring, whether any `SecretSpan` matched (including
 /// one skipped before `from`), and the recorded unmasked gaps covering the
@@ -1419,17 +1414,17 @@ const TailKeeper = struct {
     }
 };
 
-/// What `maskSecretsIntoScan` wrote, how far its span search read in `text`,
-/// whether what it wrote is all of what `maskSecrets` returns, whether it
-/// emitted at least one `redaction_marker`, and the unmasked gaps recorded.
-const IntoScan = struct { masked: []const u8, searched_to: usize, whole: bool = false, redacted: bool = false, gaps_len: usize = 0 };
-
-/// `maskSecretsInto`, which also reports how far the span search read. A test
-/// uses `searched_to` to pin the bound: the search never reads past the room
-/// left in `out` for a new secret.
-fn maskSecretsIntoScan(out: []u8, text: []const u8) IntoScan {
-    return maskSecretsIntoScanWithGaps(out, text, null);
-}
+/// What `maskSecretsIntoScanWithGaps` wrote, how far its span search read in
+/// `text` (test-only bound probe), whether what it wrote is all of what
+/// `maskSecrets` returns, whether it emitted at least one `redaction_marker`,
+/// and the unmasked gaps recorded.
+const IntoScan = struct {
+    masked: []const u8,
+    searched_to: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+    whole: bool = false,
+    redacted: bool = false,
+    gaps_len: usize = 0,
+};
 
 fn maskSecretsIntoScanWithGaps(out: []u8, text: []const u8, gap_buf: ?[]MaskedGap) IntoScan {
     var spans: SecretSpans = .{ .text = text };
@@ -1450,7 +1445,7 @@ fn maskSecretsIntoScanWithGaps(out: []u8, text: []const u8, gap_buf: ?[]MaskedGa
                 }
             }
             const whole = copyPrefixInto(out, &used, text[written..]);
-            return .{ .masked = out[0..used], .searched_to = spans.at, .whole = whole, .redacted = redacted, .gaps_len = gaps_len };
+            return .{ .masked = out[0..used], .searched_to = if (builtin.is_test) spans.at else {}, .whole = whole, .redacted = redacted, .gaps_len = gaps_len };
         };
         if (span.prefix_end > written) {
             if (gap_buf) |buf| {
@@ -1468,7 +1463,7 @@ fn maskSecretsIntoScanWithGaps(out: []u8, text: []const u8, gap_buf: ?[]MaskedGa
         redacted = true;
         written = span.prefix_end + span.value_len;
     }
-    return .{ .masked = out[0..used], .searched_to = spans.at, .redacted = redacted, .gaps_len = gaps_len };
+    return .{ .masked = out[0..used], .searched_to = if (builtin.is_test) spans.at else {}, .redacted = redacted, .gaps_len = gaps_len };
 }
 
 /// Copies as much of `bytes` as fits in `out` after `used`, and returns whether
@@ -1538,7 +1533,7 @@ test "maskSecretsInto matches maskSecrets for every secret kind when the buffer 
     var masked_count: usize = 0;
     for (inputs) |input| {
         const want = try maskSecrets(arena_state.allocator(), input);
-        const got = maskSecretsInto(&buf, input);
+        const got = maskSecretsIntoScanWithGaps(&buf, input, null).masked;
         try std.testing.expectEqualStrings(want, got);
         if (!std.mem.eql(u8, want, input)) masked_count += 1;
     }
@@ -1556,7 +1551,7 @@ test "maskSecretsInto writes no secret byte for a secret at any offset near the 
             input[offset - 1] = ' ';
             @memcpy(input[offset..][0..secret.token.len], secret.token);
             input[offset + secret.token.len] = ' ';
-            const got = maskSecretsInto(&buf, &input);
+            const got = maskSecretsIntoScanWithGaps(&buf, &input, null).masked;
             const want = try maskSecrets(arena_state.allocator(), &input);
             try std.testing.expect(std.mem.find(u8, want, redaction_marker) != null);
             try std.testing.expect(std.mem.startsWith(u8, want, got));
@@ -1571,7 +1566,7 @@ test "maskSecretsInto stops its secret search at the buffer end, even on a huge 
     const secret = "sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     @memcpy(text[60_000..][0..secret.len], secret);
     var buf: [512]u8 = undefined;
-    const scan = maskSecretsIntoScan(&buf, &text);
+    const scan = maskSecretsIntoScanWithGaps(&buf, &text, null);
     try std.testing.expectEqualSlices(u8, text[0..512], scan.masked);
     // The search stopped at the buffer end and never reached the secret at 60000.
     try std.testing.expectEqual(buf.len, scan.searched_to);
@@ -1581,14 +1576,14 @@ test "maskSecretsInto writes the marker whole or not at all at the buffer end" {
     const token = "sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     const input = "xxxxx " ++ token;
     var buf: [32]u8 = undefined;
-    try std.testing.expectEqualStrings("xxxxx [redacted]", maskSecretsInto(buf[0..16], input));
-    try std.testing.expectEqualStrings("xxxxx ", maskSecretsInto(buf[0..15], input));
-    try std.testing.expectEqualStrings("xxxxx ", maskSecretsInto(buf[0..6], input));
-    try std.testing.expectEqualStrings("xxxxx", maskSecretsInto(buf[0..5], input));
-    try std.testing.expectEqualStrings("xxxx", maskSecretsInto(buf[0..4], input));
-    try std.testing.expectEqualStrings("", maskSecretsInto(buf[0..0], input));
-    try std.testing.expectEqualStrings("[redacted]", maskSecretsInto(buf[0..10], token));
-    try std.testing.expectEqualStrings("", maskSecretsInto(buf[0..9], token));
+    try std.testing.expectEqualStrings("xxxxx [redacted]", maskSecretsIntoScanWithGaps(buf[0..16], input, null).masked);
+    try std.testing.expectEqualStrings("xxxxx ", maskSecretsIntoScanWithGaps(buf[0..15], input, null).masked);
+    try std.testing.expectEqualStrings("xxxxx ", maskSecretsIntoScanWithGaps(buf[0..6], input, null).masked);
+    try std.testing.expectEqualStrings("xxxxx", maskSecretsIntoScanWithGaps(buf[0..5], input, null).masked);
+    try std.testing.expectEqualStrings("xxxx", maskSecretsIntoScanWithGaps(buf[0..4], input, null).masked);
+    try std.testing.expectEqualStrings("", maskSecretsIntoScanWithGaps(buf[0..0], input, null).masked);
+    try std.testing.expectEqualStrings("[redacted]", maskSecretsIntoScanWithGaps(buf[0..10], token, null).masked);
+    try std.testing.expectEqualStrings("", maskSecretsIntoScanWithGaps(buf[0..9], token, null).masked);
 }
 
 test "maskSecretsInto output is a prefix of maskSecrets with no secret body at every buffer size" {
@@ -1607,7 +1602,7 @@ test "maskSecretsInto output is a prefix of maskSecrets with no secret body at e
             const text = input[0 .. token_end + tail.len];
             const want = try maskSecrets(arena_state.allocator(), text);
             for (0..text.len + 1) |size| {
-                const got = maskSecretsInto(buf[0..size], text);
+                const got = maskSecretsIntoScanWithGaps(buf[0..size], text, null).masked;
                 try std.testing.expect(got.len <= size);
                 try std.testing.expect(std.mem.startsWith(u8, want, got));
                 try expectNoSecretBody(got, secret.body);
@@ -1634,7 +1629,7 @@ test "maskSecretsTailInto keeps the end of the masked text at every buffer size"
     for (texts) |text| {
         const want = try maskSecrets(arena_state.allocator(), text);
         for (0..buf.len + 1) |size| {
-            const got = maskSecretsTailInto(buf[0..size], text, 0);
+            const got = maskSecretsTailIntoScan(buf[0..size], text, 0, null).masked;
             try std.testing.expectEqualStrings(want[want.len -| size..], got);
         }
     }
@@ -1644,14 +1639,14 @@ test "maskSecretsTailInto reads the words before its start, and leaves out a sec
     var buf: [64]u8 = undefined;
     const mysql = "mysql -p1 -p2 done";
     const from = std.mem.find(u8, mysql, " -p2").?;
-    try std.testing.expectEqualStrings(" -p[redacted] done", maskSecretsTailInto(&buf, mysql, from));
+    try std.testing.expectEqualStrings(" -p[redacted] done", maskSecretsTailIntoScan(&buf, mysql, from, null).masked);
     const assignment = "token=abcdef0123456789 rest";
     const value_start = std.mem.find(u8, assignment, "=").? + 1;
-    try std.testing.expectEqualStrings("[redacted] rest", maskSecretsTailInto(&buf, assignment, value_start));
+    try std.testing.expectEqualStrings("[redacted] rest", maskSecretsTailIntoScan(&buf, assignment, value_start, null).masked);
     for (value_start + 1..std.mem.find(u8, assignment, " ").?) |inside| {
-        try std.testing.expectEqualStrings(" rest", maskSecretsTailInto(&buf, assignment, inside));
+        try std.testing.expectEqualStrings(" rest", maskSecretsTailIntoScan(&buf, assignment, inside, null).masked);
     }
-    try std.testing.expectEqualStrings("", maskSecretsTailInto(&buf, assignment, assignment.len));
+    try std.testing.expectEqualStrings("", maskSecretsTailIntoScan(&buf, assignment, assignment.len, null).masked);
 }
 
 /// Whether `c` can be part of a run of secret bytes. Keys and tokens are
@@ -1804,8 +1799,8 @@ pub const SecretValues = struct {
 const min_secret_piece_bytes = 4;
 
 /// The fewest bytes of a lone run that `maskSecretPieces` masks as a piece of a
-/// secret. A table column can shrink to the narrowest width, `table_min_column_width`
-/// in transcript_blocks.zig, which is three cells, so one row of a narrow cell can
+/// secret. A table column can shrink to the narrowest width, `min_column_cells`
+/// in table_layout.zig, which is three cells, so one row of a narrow cell can
 /// show three bytes of a token. A lone run wholly inside the value's public prefix
 /// is still common text, whatever its length.
 pub const min_secret_cell_piece_bytes = 3;
@@ -1837,7 +1832,8 @@ pub const max_piece_compare_bytes = 4 * 1024 * 1024;
 /// show in its place.
 /// Returns `row` itself when nothing is masked or `values` is empty; otherwise
 /// the result is allocated in `arena`.
-pub fn maskSecretPieces(arena: std.mem.Allocator, row: []const u8, values: []const []const u8, budget: *usize) ![]const u8 {
+fn maskSecretPieces(arena: std.mem.Allocator, row: []const u8, values: []const []const u8, budget: *usize) ![]const u8 {
+    if (comptime !builtin.is_test) @compileError("maskSecretPieces is test-only");
     if (values.len == 0) return row;
     var marks: ?[]bool = null;
     var segments: RowSegments = .{ .row = row };
@@ -2432,12 +2428,8 @@ test "joinLinesInsideSecrets stops joining past the longest secret it needs whol
 /// The part before the break is left to `maskSecrets`, and a secret whose part
 /// before the break is too short to be found is not masked here. Returns
 /// `text` when it masks nothing; otherwise the result is allocated in `arena`.
-fn maskSecretTailsAfterBreaks(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
-    return secretTails(arena, text, null);
-}
-
-/// `maskSecretTailsAfterBreaks`, which also puts each part it masks in
-/// `ranges` when one is given, as offsets in `text`.
+/// Also puts each part it masks in `ranges` when one is given, as offsets in
+/// `text`.
 fn secretTails(arena: std.mem.Allocator, text: []const u8, ranges: ?*std.ArrayList(MaskRange)) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var copied: usize = 0;
@@ -2984,14 +2976,6 @@ fn lineStartSecretValue(line_ends: *RealLineEnds, at: usize) ?MaskedValue {
     return .{ .start = value.start, .end = extent.end, .closing_quote = extent.closing_quote };
 }
 
-/// Where the tool payload line that holds `at` in `text` ends: at the next
-/// line break, as `lineBreakLen` reads one, or at the end of `text`.
-fn lineEnd(text: []const u8, at: usize) usize {
-    var end = at;
-    while (end < text.len and lineBreakLen(text, end) == 0) end += 1;
-    return end;
-}
-
 test "maskSecretTailsAfterBreaks masks the part of a secret after a line break" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -2999,23 +2983,23 @@ test "maskSecretTailsAfterBreaks masks the part of a secret after a line break" 
     const head = "sk-ant-api03-" ++ repeat("A", 40);
     try std.testing.expectEqualStrings(
         "{\"answer\":\"" ++ head ++ "\\n[redacted] ok\"}",
-        try maskSecretTailsAfterBreaks(arena, "{\"answer\":\"" ++ head ++ "\\nTAIL6677 ok\"}"),
+        try secretTails(arena, "{\"answer\":\"" ++ head ++ "\\nTAIL6677 ok\"}", null),
     );
     try std.testing.expectEqualStrings(
         head ++ "\r\n   [redacted] ok",
-        try maskSecretTailsAfterBreaks(arena, head ++ "\r\n   TAIL6677 ok"),
+        try secretTails(arena, head ++ "\r\n   TAIL6677 ok", null),
     );
     try std.testing.expectEqualStrings(
         "Bearer HEADPART1234567890\\r\\n[redacted]\\n[redacted] end",
-        try maskSecretTailsAfterBreaks(arena, "Bearer HEADPART1234567890\\r\\nTAIL1\\nTAIL2 end"),
+        try secretTails(arena, "Bearer HEADPART1234567890\\r\\nTAIL1\\nTAIL2 end", null),
     );
     try std.testing.expectEqualStrings(
         "{\"answer\":\"" ++ head ++ "\\n\\t[redacted] ok\"}",
-        try maskSecretTailsAfterBreaks(arena, "{\"answer\":\"" ++ head ++ "\\n\\tTAILESCTAB1 ok\"}"),
+        try secretTails(arena, "{\"answer\":\"" ++ head ++ "\\n\\tTAILESCTAB1 ok\"}", null),
     );
     // A break after text that is not a secret, or an escaped backslash, stays.
     const kept = "one line\nnext line\\nmore\\\\nTAIL";
-    try std.testing.expectEqual(kept.ptr, (try maskSecretTailsAfterBreaks(arena, kept)).ptr);
+    try std.testing.expectEqual(kept.ptr, (try secretTails(arena, kept, null)).ptr);
 }
 
 test "a secret whose key starts inside the first run of the next line stays masked" {
@@ -3028,11 +3012,11 @@ test "a secret whose key starts inside the first run of the next line stays mask
     // the first secret's tail too, and it is masked with the second secret.
     try std.testing.expectEqualStrings(
         "{\"command\":\"echo ok # " ++ head ++ "\\n[redacted]'\"}",
-        try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok # " ++ head ++ "\\nCFG.API_KEY='LEAKB1CFGKEY11111'\"}"),
+        try secretTails(arena, "{\"command\":\"echo ok # " ++ head ++ "\\nCFG.API_KEY='LEAKB1CFGKEY11111'\"}", null),
     );
     try std.testing.expectEqualStrings(
         "{\"command\":\"echo ok # " ++ head ++ "\\n[redacted]\"}",
-        try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok # " ++ head ++ "\\nAuthorization:Bearer LEAKB2AUTHBEARER22222\"}"),
+        try secretTails(arena, "{\"command\":\"echo ok # " ++ head ++ "\\nAuthorization:Bearer LEAKB2AUTHBEARER22222\"}", null),
     );
     // The third line of a split secret's chain.
     const chain = try maskToolSecrets(arena, head ++ "\nTAIL1\nCFG.API_KEY='CHAIN3LEAK999'");
@@ -3088,13 +3072,13 @@ test "a quoted value or a URL's credentials stay whole across an escaped break" 
     // opening quote would otherwise close it.
     try std.testing.expectEqualStrings(
         "{\"command\":\"echo ok\\nAPI_KEY='[redacted]'\"}",
-        try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok\\nAPI_KEY='FIRSTOPEN1\\nTOKEN='LEAKSECONDQ22'\"}"),
+        try secretTails(arena, "{\"command\":\"echo ok\\nAPI_KEY='FIRSTOPEN1\\nTOKEN='LEAKSECONDQ22'\"}", null),
     );
     // The shell reads the bytes right after a closing quote as part of the
     // same value.
     try std.testing.expectEqualStrings(
         "{\"command\":\"echo ok\\nAPI_KEY='[redacted]'[redacted] KP\"}",
-        try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok\\nAPI_KEY='FAKEJ1Q'FAKEJ2Q KP\"}"),
+        try secretTails(arena, "{\"command\":\"echo ok\\nAPI_KEY='FAKEJ1Q'FAKEJ2Q KP\"}", null),
     );
     // An escaped backslash before an `n` reads as a break too, so a second
     // quoted value after it is its own secret, at a line's start or not.
@@ -3148,18 +3132,18 @@ test "an unquoted value after an escaped break stops at the next escaped break" 
     const arena = arena_state.allocator();
     try std.testing.expectEqualStrings(
         "{\"command\":\"echo ok\\nDATABASE_URL=[redacted]\\n[redacted]\"}",
-        try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok\\nDATABASE_URL=postgres://u:LEAKB5DBPASS555@h\\nBearer LEAKB5DBBEARER555555\"}"),
+        try secretTails(arena, "{\"command\":\"echo ok\\nDATABASE_URL=postgres://u:LEAKB5DBPASS555@h\\nBearer LEAKB5DBBEARER555555\"}", null),
     );
     try std.testing.expectEqualStrings(
         "{\"command\":\"echo ok\\nAPI_KEY=[redacted]\\nAPI_KEY='[redacted]'\"}",
-        try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok\\nAPI_KEY=FIRST1234\\nAPI_KEY='LEAKB6SECONDKEY66666'\"}"),
+        try secretTails(arena, "{\"command\":\"echo ok\\nAPI_KEY=FIRST1234\\nAPI_KEY='LEAKB6SECONDKEY66666'\"}", null),
     );
     // The break before the next line stays. Its first run reads as the
     // tail of a value that the break splits, as after any secret that ends
     // its line.
     try std.testing.expectEqualStrings(
         "{\"command\":\"echo ok\\nAPI_KEY=[redacted]\\n  [redacted] done\"}",
-        try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok\\nAPI_KEY=SECRET123\\n  echo done\"}"),
+        try secretTails(arena, "{\"command\":\"echo ok\\nAPI_KEY=SECRET123\\n  echo done\"}", null),
     );
 }
 
@@ -3368,7 +3352,7 @@ test "split secret joins keep a secret that starts the next line and reach past 
     // That secret's own split tail is still joined and masked.
     const chain = head ++ "\nBearer HEADPART1234567890\nTAIL1 end";
     try std.testing.expectEqualStrings(head ++ "\nBearer HEADPART1234567890TAIL1 end", try joinLinesInsideSecrets(arena, chain));
-    try std.testing.expectEqualStrings(head ++ "\n[redacted]\n[redacted] end", try maskSecretTailsAfterBreaks(arena, chain));
+    try std.testing.expectEqualStrings(head ++ "\n[redacted]\n[redacted] end", try secretTails(arena, chain, null));
     // A code block or a quote draws a rule before each line.
     try std.testing.expectEqualStrings(
         "\xe2\x94\x82 key " ++ head ++ "TAIL2",
@@ -3377,7 +3361,7 @@ test "split secret joins keep a secret that starts the next line and reach past 
     // A token longer than the end of the line that was read before.
     const long = "Bearer " ++ repeat("J", 1100);
     try std.testing.expectEqualStrings(long ++ "TAIL3 ok", try joinLinesInsideSecrets(arena, long ++ "\nTAIL3 ok"));
-    try std.testing.expectEqualStrings(long ++ "\n[redacted] ok", try maskSecretTailsAfterBreaks(arena, long ++ "\nTAIL3 ok"));
+    try std.testing.expectEqualStrings(long ++ "\n[redacted] ok", try secretTails(arena, long ++ "\nTAIL3 ok", null));
     // A long value whose key starts inside the run, after `?`, `&`, or `.`.
     for ([_][]const u8{
         "https://example.com/cb?access_token=" ++ repeat("V", 1500),
@@ -3388,7 +3372,7 @@ test "split secret joins keep a secret that starts the next line and reach past 
         const joined = try std.mem.concat(arena, u8, &.{ head_line, "TAIL4 ok" });
         const masked = try std.mem.concat(arena, u8, &.{ head_line, "\n[redacted] ok" });
         try std.testing.expectEqualStrings(joined, try joinLinesInsideSecrets(arena, text));
-        try std.testing.expectEqualStrings(masked, try maskSecretTailsAfterBreaks(arena, text));
+        try std.testing.expectEqualStrings(masked, try secretTails(arena, text, null));
     }
 }
 
@@ -3404,12 +3388,6 @@ const max_cut_short_secret_len = 512;
 /// result is allocated in `arena`.
 pub fn maskSecretsCutShort(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
     return maskSecretsCutShortWith(arena, text, null);
-}
-
-/// `maskSecretsCutShort`, and each whole secret value it masks is put in
-/// `values`, for `maskSecretPieces` to find the pieces a wrap leaves of them.
-fn maskSecretsCutShortCollect(arena: std.mem.Allocator, text: []const u8, values: *SecretValues) std.mem.Allocator.Error![]const u8 {
-    return maskSecretsCutShortWith(arena, text, values);
 }
 
 fn maskSecretsCutShortWith(arena: std.mem.Allocator, text: []const u8, values: ?*SecretValues) std.mem.Allocator.Error![]const u8 {
@@ -6476,7 +6454,7 @@ test "maskSecrets masks every Vercel and Google token shape standing alone" {
     for (vercel_and_google_tokens) |token| {
         const input = try arena.print("error echoing {s} in body", .{token});
         try std.testing.expectEqualStrings("error echoing [redacted] in body", try maskSecrets(arena, input));
-        try std.testing.expectEqualStrings("error echoing [redacted] in body", maskSecretsInto(&into_buf, input));
+        try std.testing.expectEqualStrings("error echoing [redacted] in body", maskSecretsIntoScanWithGaps(&into_buf, input, null).masked);
         try std.testing.expect(hasSecretToken(token));
         const quoted = try arena.print("{{\"refresh_token\":\"{s}\"}}", .{token});
         try std.testing.expectEqualStrings("{\"refresh_token\":\"[redacted]\"}", try maskSecrets(arena, quoted));
@@ -6672,8 +6650,8 @@ fn fuzzMaskSecrets(_: void, smith: *std.testing.Smith) !void {
     try std.testing.expect(hasSecretToken(token));
     const masked = try maskSecrets(arena, text);
     var into_buf: [into_size_step_bytes * 255]u8 = undefined;
-    try std.testing.expect(std.mem.startsWith(u8, masked, maskSecretsInto(into_buf[0..into_size], text)));
-    try std.testing.expectEqualStrings(masked[masked.len -| into_size..], maskSecretsTailInto(into_buf[0..into_size], text, 0));
+    try std.testing.expect(std.mem.startsWith(u8, masked, maskSecretsIntoScanWithGaps(into_buf[0..into_size], text, null).masked));
+    try std.testing.expectEqualStrings(masked[masked.len -| into_size..], maskSecretsTailIntoScan(into_buf[0..into_size], text, 0, null).masked);
     try expectCutShortIntoWithin(arena, text);
     if (std.unicode.utf8ValidateSlice(text)) try std.testing.expect(std.unicode.utf8ValidateSlice(masked));
 }
@@ -6973,7 +6951,7 @@ test "cut-short masking inspects original text when an earlier span splits or tr
     for (split_cases) |case| {
         try std.testing.expectEqualStrings(case.want, try maskSecretsCutShort(arena, case.text));
         var collected: SecretValues = .{};
-        try std.testing.expectEqualStrings(case.want, try maskSecretsCutShortCollect(arena, case.text, &collected));
+        try std.testing.expectEqualStrings(case.want, try maskSecretsCutShortWith(arena, case.text, &collected));
         try std.testing.expectEqualStrings(case.want, try maskToolSecrets(arena, case.text));
         var budget: usize = 1024;
         try std.testing.expectEqualStrings(case.want, try maskSecretsAndPieces(arena, case.text, &.{}, &budget, null));
@@ -7019,7 +6997,7 @@ test "cut-short masking inspects original text when an earlier span splits or tr
     // replay with `search_cap = masked_buf.len` (not `searched_to`) to stay synced.
     const json_fallback = "{\"TOKEN=\":\"1\",\"\\u001b[\":\"1\",\"1\":\"Vsk_live_H...\"," ++ repeat("\"TOKEN=\":\"1\",", 28) ++ "\"1\":\"1\"} BAD";
     var probe_buf: [cut_short_into_fuzz_bytes + cut_short_reach_bytes]u8 = undefined;
-    const probe_scan = maskSecretsIntoScan(&probe_buf, json_fallback);
+    const probe_scan = maskSecretsIntoScanWithGaps(&probe_buf, json_fallback, null);
     try std.testing.expect(probe_scan.redacted);
     try std.testing.expect(probe_scan.searched_to < std.mem.find(u8, json_fallback, "BAD").?);
     try expectCutShortIntoWithin(arena, json_fallback);
@@ -7322,7 +7300,7 @@ test "maskSecrets reads a JSON escaped tab before a password key as indentation"
     var buf: [256]u8 = undefined;
     for (cases) |case| {
         try std.testing.expectEqualStrings(case.want, try maskSecrets(arena, case.input));
-        try std.testing.expectEqualStrings(case.want, maskSecretsInto(&buf, case.input));
+        try std.testing.expectEqualStrings(case.want, maskSecretsIntoScanWithGaps(&buf, case.input, null).masked);
     }
 }
 
@@ -7341,7 +7319,7 @@ test "maskSecrets never fails on any short mix of escapes, quotes, and password 
         }
         const text = text_buf[0..len];
         const masked = try maskSecrets(arena_state.allocator(), text);
-        try std.testing.expect(std.mem.startsWith(u8, masked, maskSecretsInto(&out_buf, text)));
+        try std.testing.expect(std.mem.startsWith(u8, masked, maskSecretsIntoScanWithGaps(&out_buf, text, null).masked));
         _ = arena_state.reset(.retain_capacity);
 
         var digit: usize = 0;
@@ -7370,9 +7348,9 @@ test "maskSecrets masks a quoted cookie value and the token assignment inside it
     for (cases) |input| {
         const masked = try maskSecrets(arena, input);
         try std.testing.expect(std.mem.find(u8, masked, token) == null);
-        try std.testing.expectEqualStrings(masked, maskSecretsInto(&buf, input));
+        try std.testing.expectEqualStrings(masked, maskSecretsIntoScanWithGaps(&buf, input, null).masked);
         var values: SecretValues = .{};
-        const collected = try maskSecretsCutShortCollect(arena, input, &values);
+        const collected = try maskSecretsCutShortWith(arena, input, &values);
         try std.testing.expect(std.mem.find(u8, collected, token) == null);
         var holds_token = false;
         for (values.values.items) |value| holds_token = holds_token or std.mem.find(u8, value, token) != null;
@@ -7413,7 +7391,7 @@ test "maskSecrets masks netrc and password fields in shell quotes inside JSON to
         const masked = try maskSecrets(arena, case.input);
         try std.testing.expectEqualStrings(case.want, masked);
         try std.testing.expect(try std.json.validate(arena, masked));
-        try std.testing.expectEqualStrings(case.want, maskSecretsInto(&buf, case.input));
+        try std.testing.expectEqualStrings(case.want, maskSecretsIntoScanWithGaps(&buf, case.input, null).masked);
     }
 }
 
@@ -7436,7 +7414,7 @@ test "maskSecrets masks a quoted cookie value inside a shell-quoted header in JS
         const masked = try maskSecrets(arena, input);
         try std.testing.expect(std.mem.find(u8, masked, "opaqueSid123") == null);
         try std.testing.expect(try std.json.validate(arena, masked));
-        try std.testing.expectEqualStrings(masked, maskSecretsInto(&buf, input));
+        try std.testing.expectEqualStrings(masked, maskSecretsIntoScanWithGaps(&buf, input, null).masked);
     }
 }
 
@@ -7456,7 +7434,7 @@ test "maskSecrets masks an escaped quoted password that has lost its closing quo
     for (inputs) |input| {
         const masked = try maskSecrets(arena, input);
         try std.testing.expect(std.mem.find(u8, masked, "opaqueSid123") == null);
-        try std.testing.expectEqualStrings(masked, maskSecretsInto(&buf, input));
+        try std.testing.expectEqualStrings(masked, maskSecretsIntoScanWithGaps(&buf, input, null).masked);
     }
 }
 
@@ -7537,7 +7515,7 @@ fn expectMaskedEverywhere(arena: std.mem.Allocator, input: []const u8, want: []c
     try std.testing.expectEqualStrings(want, try maskSecrets(arena, input));
     try std.testing.expectEqualStrings(want, try maskToolSecrets(arena, input));
     const out = try arena.alloc(u8, want.len + 64);
-    try std.testing.expectEqualStrings(want, maskSecretsInto(out, input));
+    try std.testing.expectEqualStrings(want, maskSecretsIntoScanWithGaps(out, input, null).masked);
     if (try std.json.validate(arena, input)) try std.testing.expect(try std.json.validate(arena, want));
 }
 
@@ -7639,7 +7617,7 @@ test "every rule's span stays inside its JSON string and on whole escapes" {
     const want = "{\"output\":\"echo ok\\nAPI_KEY='[redacted]\",\"cwd\":\"/tmp\"}";
     try std.testing.expectEqualStrings(want, try maskSecrets(arena, cut));
     var out: [want.len]u8 = undefined;
-    try std.testing.expectEqualStrings(want, maskSecretsInto(&out, cut));
+    try std.testing.expectEqualStrings(want, maskSecretsIntoScanWithGaps(&out, cut, null).masked);
     // The trace's tool text masking also closes the cut quote after the mask.
     const tool_text = try maskToolSecrets(arena, cut);
     try std.testing.expect(try std.json.validate(arena, tool_text));
@@ -8065,7 +8043,7 @@ test "a quoted value that runs into the next line also masks the field that star
         const tool_text = try maskToolSecrets(arena, input);
         try std.testing.expect(std.mem.find(u8, tool_text, "S3cret") == null);
         var out: [256]u8 = undefined;
-        try std.testing.expectEqualStrings(masked, maskSecretsInto(&out, input));
+        try std.testing.expectEqualStrings(masked, maskSecretsIntoScanWithGaps(&out, input, null).masked);
         if (try std.json.validate(arena, input)) try std.testing.expect(try std.json.validate(arena, masked));
     }
 }
@@ -8091,7 +8069,7 @@ test "maskSecretsInto masks each password and cookie form as maskSecrets does" {
     for (inputs) |input| {
         const want = try maskSecrets(arena_state.allocator(), input);
         try std.testing.expect(!std.mem.eql(u8, want, input));
-        try std.testing.expectEqualStrings(want, maskSecretsInto(&buf, input));
+        try std.testing.expectEqualStrings(want, maskSecretsIntoScanWithGaps(&buf, input, null).masked);
     }
 }
 
@@ -8989,7 +8967,7 @@ test "a secret inside a value is read only within its string, and one whose valu
     // value ends in `=` right before a quote, runs on through that quoted
     // part, past the value it is in.
     const tail = "x\nA_TOKEN=C_TOKEN='B_TOKEN=x=\"opaque secret' value\" done";
-    for ([_][]const u8{ try maskSecretTailsAfterBreaks(arena, tail), try maskSecrets(arena, tail), try maskToolSecrets(arena, tail) }) |masked| {
+    for ([_][]const u8{ try secretTails(arena, tail, null), try maskSecrets(arena, tail), try maskToolSecrets(arena, tail) }) |masked| {
         try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
         try std.testing.expect(std.mem.find(u8, masked, " value") == null);
         try std.testing.expect(std.mem.endsWith(u8, masked, "\" done"));
@@ -9095,7 +9073,7 @@ test "maskSecretsCutShortCollect matches maskSecretsCutShort and collects each w
         var values: SecretValues = .{};
         try std.testing.expectEqualStrings(
             try maskSecretsCutShort(arena, case.text),
-            try maskSecretsCutShortCollect(arena, case.text, &values),
+            try maskSecretsCutShortWith(arena, case.text, &values),
         );
     }
 
@@ -9104,7 +9082,7 @@ test "maskSecretsCutShortCollect matches maskSecretsCutShort and collects each w
     const bearer = "Bearer " ++ repeat("B", 20);
     const text = "push " ++ token ++ " then API_KEY=" ++ assignment ++ " and Authorization: " ++ bearer ++ " done";
     var values: SecretValues = .{};
-    const masked = try maskSecretsCutShortCollect(arena, text, &values);
+    const masked = try maskSecretsCutShortWith(arena, text, &values);
     try std.testing.expectEqualStrings(
         "push [redacted] then API_KEY=[redacted] and Authorization: [redacted] done",
         masked,
@@ -9126,7 +9104,7 @@ test "SecretValues notes a quoted value whose closing quote is past the search's
     try far.collect(arena, long);
     try std.testing.expect(far.inexact);
     var masked: SecretValues = .{};
-    _ = try maskSecretsCutShortCollect(arena, long, &masked);
+    _ = try maskSecretsCutShortWith(arena, long, &masked);
     try std.testing.expect(masked.inexact);
     // A closing quote within the bound, and a value that a cut ends within
     // it, leave the set exact.

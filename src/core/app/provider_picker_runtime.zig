@@ -89,7 +89,7 @@ const ColumnStatus = enum {
 
 /// The `/provider` column the composer text is in. Borrows the composer text,
 /// so copy what you need before you replace the text.
-pub const Query = struct {
+const Query = struct {
     stage: ProviderPickerStage,
     /// The `/provider ` or `/login ` the person typed.
     prefix: []const u8,
@@ -999,7 +999,7 @@ pub fn Runtime(comptime App: type) type {
             if (AuthRuntime.teamPickPlan(app, index) != .show_refusal) {
                 app.input_runtime.inputResetState().clearCurrent(app.alloc);
             }
-            if (try AuthRuntime.chooseTeam(app, agent, index) == .switched) {
+            if (try AuthRuntime.chooseTeam(app, agent, index)) {
                 if (!provider_runtime.providerOf(app, agent).eql(provider)) {
                     try AuthRuntime.applyPickerChoice(app, agent, .{ .provider = provider });
                 }
@@ -1399,7 +1399,6 @@ fn fakeTeamsForTest(alloc: std.mem.Allocator) !login_flow.TeamSelection {
 /// with no sign-in, network, or credential store.
 const FakeAuthRuntime = struct {
     pub const TeamColumn = enum { ready, needs_sign_in, unavailable, blocked };
-    pub const TeamPickOutcome = enum { switched, not_switched, refusal_shown };
     const Agent = ColumnTestApp.TestAgent;
 
     pub fn applyPickerChoice(app: *ColumnTestApp, _: *Agent, _: auth_runtime.Choice) !void {
@@ -1478,9 +1477,9 @@ const FakeAuthRuntime = struct {
         return null;
     }
 
-    pub fn chooseTeam(app: *ColumnTestApp, _: *Agent, _: usize) !TeamPickOutcome {
+    pub fn chooseTeam(app: *ColumnTestApp, _: *Agent, _: usize) !bool {
         app.auth.handoffs += 1;
-        return .switched;
+        return true;
     }
 };
 

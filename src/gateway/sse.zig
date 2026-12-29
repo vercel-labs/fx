@@ -204,10 +204,6 @@ pub const RepetitionDetector = struct {
     /// Scans `full[prev_len..]` directly against `full` without copying.
     /// Leaves `last_pos` unallocated below `min_channel_bytes`, priming
     /// `full[0..prev_len]` when the slice first crosses `min_channel_bytes`.
-    pub fn feedSlice(self: *RepetitionDetector, alloc: std.mem.Allocator, full: []const u8, prev_len: usize) std.mem.Allocator.Error!bool {
-        return self.feedSliceWithLimit(alloc, full, prev_len, min_repeat_bytes);
-    }
-
     pub noinline fn feedSliceWithLimit(self: *RepetitionDetector, alloc: std.mem.Allocator, full: []const u8, prev_len: usize, repeat_limit: u32) std.mem.Allocator.Error!bool {
         std.debug.assert(prev_len <= full.len);
         if (full.len < min_channel_bytes) return false;
@@ -693,17 +689,17 @@ test "streaming repetition breaker: stays linear on pathological input and alloc
     }
     try std.testing.expect(pad_ch.detector.comparisons <= pad_total * 10);
 
-    // Lazy allocation: zero allocations in feedSlice below 16_384 B, freed on deinit.
+    // Lazy allocation: zero allocations in feedSliceWithLimit below 16_384 B, freed on deinit.
     var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
     var slice_det = RepetitionDetector{};
     defer slice_det.deinit(alloc);
     const small = text_utils.repeat("a", RepetitionDetector.min_channel_bytes - 1);
-    try std.testing.expect(!(try slice_det.feedSlice(failing.allocator(), small, 0)));
+    try std.testing.expect(!(try slice_det.feedSliceWithLimit(failing.allocator(), small, 0, RepetitionDetector.min_repeat_bytes)));
     try std.testing.expect(slice_det.last_pos == null);
     try std.testing.expectEqual(@as(usize, 0), failing.alloc_index);
 
     const exact = text_utils.repeat("a", RepetitionDetector.min_channel_bytes);
-    try std.testing.expect(try slice_det.feedSlice(alloc, exact, small.len));
+    try std.testing.expect(try slice_det.feedSliceWithLimit(alloc, exact, small.len, RepetitionDetector.min_repeat_bytes));
     try std.testing.expect(slice_det.last_pos != null);
     slice_det.deinit(alloc);
     try std.testing.expect(slice_det.last_pos == null);
@@ -750,7 +746,7 @@ test "streaming repetition breaker: fuzzes chunk-invariant repetition detection"
             while (off < data.len) : (off += step_size) {
                 const end = @min(off + step_size, data.len);
                 if (!got_ch and try chunked.feed(alloc, data[off..end])) got_ch = true;
-                if (!got_sl and try sliced.feedSlice(alloc, data[0..end], off)) got_sl = true;
+                if (!got_sl and try sliced.feedSliceWithLimit(alloc, data[0..end], off, RepetitionDetector.min_repeat_bytes)) got_sl = true;
                 if (got_ch and got_sl) break;
             }
             try std.testing.expectEqual(expected, got_ch);
@@ -773,7 +769,7 @@ test "streaming repetition breaker: extended 64 KiB limit allows 20 KiB zeros an
 
     var strict: RepetitionDetector = .{};
     defer strict.deinit(alloc);
-    try std.testing.expect(try strict.feedSlice(alloc, zeros_20k, 0));
+    try std.testing.expect(try strict.feedSliceWithLimit(alloc, zeros_20k, 0, RepetitionDetector.min_repeat_bytes));
     try std.testing.expectEqual(@as(u64, RepetitionDetector.min_channel_bytes), strict.total_bytes);
 
     var relaxed: RepetitionDetector = .{};
