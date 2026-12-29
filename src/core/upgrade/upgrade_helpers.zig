@@ -21,7 +21,7 @@ const recv_timeout_sec: i64 = 30;
 const max_manifest_bytes: usize = 4096;
 const max_archive_bytes: u64 = 64 * 1024 * 1024;
 const sig_bytes: usize = 64;
-const pinned_keys: [2][2][32]u8 = @splat(@splat(@splat(0)));
+const pinned_keys: [2][2][32]u8 = .{ .{ "\x88\xf8\xd7\x40\x38\x44\x1f\xaa\xeb\xaa\xb7\x13\x2a\xa3\x66\x07\x1b\x2f\x4c\x84\xd4\x5f\x54\x4f\x7a\x80\x8e\xcc\xc9\x91\x0c\x67".*, "\x79\x70\x91\xe8\xeb\x6a\xe8\xf4\x98\xb6\x7c\x6f\x6d\x4c\x28\xdd\x9b\xd3\x99\x22\x3a\x96\x7d\x4c\x2d\x18\xda\xc0\x9c\xf7\x67\x0b".* }, .{ "\x33\xf0\x2f\x54\x81\x90\xd4\x25\x24\x7f\xb9\xc3\x05\x35\x4c\x72\x46\x90\xe6\x06\x8d\xc8\xe7\x54\x74\x02\x45\x67\x8b\x72\x8f\x71".*, "\xb1\xc5\xec\x4e\x9d\x6c\x31\x56\x88\x8e\x16\x5c\xeb\x14\x50\x78\x24\x54\xde\xec\x57\x8a\x83\xf9\x8d\xf9\x07\x87\x50\x1b\xb2\x00".* } };
 
 const Channel = update_target.Channel;
 const Target = update_target.Target;
@@ -2779,9 +2779,45 @@ test "upgrade signature verification and manifest extraction" {
     flipped[63] ^= 1;
     const sig65 = sig0 ++ [_]u8{0};
 
-    for (pinned_keys) |ch| for (ch) |slot| try std.testing.expect(std.mem.allEqual(u8, &slot, 0));
-    try std.testing.expectEqual(@as(i8, -1), verifyManifestSignature(stable_m, &sig0, &pinned_keys[0]));
-    try std.testing.expectEqual(@as(i8, -1), verifyManifestSignature(stable_m, &sig0, &pinned_keys[1]));
+    const want_hex = [4][]const u8{
+        "88f8d74038441faaebaab7132aa366071b2f4c84d45f544f7a808eccc9910c67",
+        "797091e8eb6ae8f498b67c6f6d4c28dd9bd399223a967d4c2d18dac09cf7670b",
+        "33f02f548190d425247fb9c305354c724690e6068dc8e754740245678b728f71",
+        "b1c5ec4e9d6c3156888e165ceb1450782454deec578a83f98df90787501bb200",
+    };
+    const e2e_hex = [2][]const u8{
+        "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+        "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+    };
+    const flat = [4][32]u8{ pinned_keys[0][0], pinned_keys[0][1], pinned_keys[1][0], pinned_keys[1][1] };
+    for (flat, 0..) |k, i| {
+        const hex = std.fmt.bytesToHex(k, .lower);
+        try std.testing.expectEqualStrings(want_hex[i], &hex);
+        try std.testing.expect(!std.mem.allEqual(u8, &k, 0));
+        for (e2e_hex) |eh| try std.testing.expect(!std.mem.eql(u8, &hex, eh));
+        for (flat[i + 1 ..]) |o| try std.testing.expect(!std.mem.eql(u8, &k, &o));
+        _ = try Ed.PublicKey.fromBytes(k);
+        const pt = try Ed.Curve.fromBytes(k);
+        try pt.rejectIdentity();
+        try pt.rejectLowOrder();
+    }
+    for ([2][]const u8{
+        "MCowBQYDK2VwAyEAiPjXQDhEH6rrqrcTKqNmBxsvTITUX1RPeoCOzMmRDGc=",
+        "MCowBQYDK2VwAyEAeXCR6Otq6PSYtnxvbUwo3ZvTmSI6ln1MLRjawJz3Zws=",
+    }, 0..) |b64, i| {
+        var der: [44]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 44), try std.base64.standard.Decoder.calcSizeForSlice(b64));
+        try std.base64.standard.Decoder.decode(&der, b64);
+        const pfx_hex = std.fmt.bytesToHex(der[0..12], .lower);
+        try std.testing.expectEqualStrings("302a300506032b6570032100", &pfx_hex);
+        try std.testing.expectEqualSlices(u8, &pinned_keys[0][i], der[12..44]);
+    }
+    for ([4]u8{ 1, 2, 3, 4 }) |seed| {
+        const tkp = try Ed.KeyPair.generateDeterministic(@splat(seed));
+        const tsig = (try tkp.sign(stable_m, null)).toBytes();
+        try std.testing.expectEqual(@as(i8, -1), verifyManifestSignature(stable_m, &tsig, &pinned_keys[0]));
+        try std.testing.expectEqual(@as(i8, -1), verifyManifestSignature(stable_m, &tsig, &pinned_keys[1]));
+    }
     try std.testing.expectEqual(@as(i8, 0), verifyManifestSignature(stable_m, &sig0, &keys));
     try std.testing.expectEqual(@as(i8, 1), verifyManifestSignature(stable_m, &sig1, &keys));
     try std.testing.expectEqual(@as(i8, 1), verifyManifestSignature(stable_m, &sig1, &.{ zero_pk, kp1.public_key.bytes }));
