@@ -23,7 +23,6 @@
 const std = @import("std");
 const talker = @import("core/talker/talker.zig");
 const live_steering = @import("core/live_steering/live_steering.zig");
-const types = @import("core/shared/types.zig");
 
 const fixtures = talker.fixtures;
 const Allocator = std.mem.Allocator;

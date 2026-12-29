@@ -9,8 +9,6 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 
-const Allocator = std.mem.Allocator;
-
 /// Covers coarse filesystem timestamps (FAT and some network filesystems use
 /// one or two seconds) and small clock differences.
 pub const granularity_margin_ns: i64 = 2 * std.time.ns_per_s;

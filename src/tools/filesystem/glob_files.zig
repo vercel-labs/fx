@@ -22,7 +22,7 @@ const OutputMode = enum {
 };
 
 /// Typed input for the built-in glob_files tool.
-pub const Input = struct {
+const Input = struct {
     pattern: []u8,
     path: []u8,
     mode: OutputMode = .matches,
@@ -508,18 +508,9 @@ fn pathHasAnyHiddenComponent(path: []const u8) bool {
     return tool_files.isHiddenName(path[start..]);
 }
 
-fn shouldIncludeHidden(root_relative: []const u8, pattern: []const u8, compiled: glob_pattern.Pattern) bool {
-    return HiddenPatternFilter.init(&compiled, false, root_relative, extractStaticGlobBase(pattern)).includeHidden();
-}
-
 /// Reports that glob_files only observes filesystem names and metadata.
 pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
     return true;
-}
-
-/// Reports that glob_files has no irreversible side effects.
-pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
-    return false;
 }
 
 fn noopInputDeinit(_: *anyopaque, _: Allocator) void {}
@@ -538,7 +529,6 @@ const glob_files_dispatch_tool = tool_dispatch.Tool{
     .validate = validate,
     .call = call,
     .reads_only_fn = readsOnly,
-    .irreversible_fn = isIrreversible,
 };
 
 fn validateStackInput(alloc: Allocator, input: *Input, workspace_root: []const u8) !?[]u8 {
@@ -591,19 +581,18 @@ fn globArgsJson(alloc: Allocator, pattern: []const u8, maybe_path: ?[]const u8) 
     return try out.toOwnedSlice();
 }
 
-fn dispatchGlobFiles(alloc: Allocator, workspace_root: []const u8, pattern: []const u8, maybe_path: ?[]const u8) !tool_dispatch.DispatchResult {
+fn dispatchGlobFiles(alloc: Allocator, workspace_root: []const u8, pattern: []const u8, maybe_path: ?[]const u8) !tool_dispatch.AuthorizedDispatchResult {
     const args = try globArgsJson(alloc, pattern, maybe_path);
     defer alloc.free(args);
 
     return dispatchGlobFilesRaw(alloc, workspace_root, args);
 }
 
-fn dispatchGlobFilesRaw(alloc: Allocator, workspace_root: []const u8, args_json: []const u8) !tool_dispatch.DispatchResult {
+fn dispatchGlobFilesRaw(alloc: Allocator, workspace_root: []const u8, args_json: []const u8) !tool_dispatch.AuthorizedDispatchResult {
     const registry = tool_dispatch.Registry{ .tools = &.{glob_files_dispatch_tool} };
-    return tool_dispatch.dispatchToolCall(.{
+    return tool_dispatch.dispatchAuthorizedToolCall(.{
         .allocator = alloc,
         .scratch_allocator = alloc,
-        .permission_mode = .auto,
         .workspace_root = workspace_root,
     }, registry, .{
         .id = "call_1",
@@ -804,11 +793,11 @@ test "glob_files includes hidden directories named inside brace alternatives" {
 
     var visible = try glob_pattern.Pattern.compile(alloc, "{src,lib}/*.ts");
     defer visible.deinit(alloc);
-    try std.testing.expect(!shouldIncludeHidden(".", "{src,lib}/*.ts", visible));
+    try std.testing.expect(!HiddenPatternFilter.init(&visible, false, ".", extractStaticGlobBase("{src,lib}/*.ts")).includeHidden());
 
     var hidden_files = try glob_pattern.Pattern.compile(alloc, "{.env,.gitignore}");
     defer hidden_files.deinit(alloc);
-    try std.testing.expect(!shouldIncludeHidden(".", "{.env,.gitignore}", hidden_files));
+    try std.testing.expect(!HiddenPatternFilter.init(&hidden_files, false, ".", extractStaticGlobBase("{.env,.gitignore}")).includeHidden());
 }
 
 test "glob_files returns error.Cancelled when the turn cancel flag is set" {
@@ -934,7 +923,6 @@ fn expectGlobCallSuccess(
     const ctx: tool_dispatch.DispatchContext = .{
         .allocator = alloc,
         .scratch_allocator = alloc,
-        .permission_mode = .auto,
         .workspace_root = workspace_root,
         .max_list_entries = 10,
     };
@@ -1031,15 +1019,15 @@ test "glob_files gates hidden directories per brace alternative" {
 
     var dot_dot = try glob_pattern.Pattern.compile(alloc, "{../x,*.yml}");
     defer dot_dot.deinit(alloc);
-    try std.testing.expect(!shouldIncludeHidden(".", "{../x,*.yml}", dot_dot));
+    try std.testing.expect(!HiddenPatternFilter.init(&dot_dot, false, ".", extractStaticGlobBase("{../x,*.yml}")).includeHidden());
 
     var dot_empty = try glob_pattern.Pattern.compile(alloc, ".{,}/**/*.yml");
     defer dot_empty.deinit(alloc);
-    try std.testing.expect(!shouldIncludeHidden(".", ".{,}/**/*.yml", dot_empty));
+    try std.testing.expect(!HiddenPatternFilter.init(&dot_empty, false, ".", extractStaticGlobBase(".{,}/**/*.yml")).includeHidden());
 
     var triple_dot = try glob_pattern.Pattern.compile(alloc, "{.../triple.yml,*.yml}");
     defer triple_dot.deinit(alloc);
-    try std.testing.expect(shouldIncludeHidden(".", "{.../triple.yml,*.yml}", triple_dot));
+    try std.testing.expect(HiddenPatternFilter.init(&triple_dot, false, ".", extractStaticGlobBase("{.../triple.yml,*.yml}")).includeHidden());
 }
 
 test "glob_files does not widen hidden directories for parent or empty-dot braces and keeps root parity" {
@@ -1774,7 +1762,6 @@ test "glob_files encodes control bytes and quotes in candidate discovery failure
     var result = try callWithList(.{
         .allocator = alloc,
         .scratch_allocator = alloc,
-        .permission_mode = .auto,
         .workspace_root = workspace,
         .max_list_entries = 10,
     }, erased, .{}, failingListFiles);
@@ -1911,10 +1898,9 @@ test "glob_files reports total matches when truncated and guards exact and zero 
     const registry = tool_dispatch.Registry{ .tools = &.{glob_files_dispatch_tool} };
     const txt_args = "{\"pattern\":\"*.txt\"}";
 
-    const truncated = try tool_dispatch.dispatchToolCall(.{
+    const truncated = try tool_dispatch.dispatchAuthorizedToolCall(.{
         .allocator = alloc,
         .scratch_allocator = alloc,
-        .permission_mode = .auto,
         .workspace_root = workspace,
         .max_list_entries = 2,
     }, registry, .{ .id = "call_1", .name = "glob_files", .arguments_json = txt_args });
@@ -1925,10 +1911,9 @@ test "glob_files reports total matches when truncated and guards exact and zero 
         truncated.body,
     );
 
-    const exact = try tool_dispatch.dispatchToolCall(.{
+    const exact = try tool_dispatch.dispatchAuthorizedToolCall(.{
         .allocator = alloc,
         .scratch_allocator = alloc,
-        .permission_mode = .auto,
         .workspace_root = workspace,
         .max_list_entries = 3,
     }, registry, .{ .id = "call_1", .name = "glob_files", .arguments_json = txt_args });
@@ -1939,10 +1924,9 @@ test "glob_files reports total matches when truncated and guards exact and zero 
         exact.body,
     );
 
-    const zero_cap = try tool_dispatch.dispatchToolCall(.{
+    const zero_cap = try tool_dispatch.dispatchAuthorizedToolCall(.{
         .allocator = alloc,
         .scratch_allocator = alloc,
-        .permission_mode = .auto,
         .workspace_root = workspace,
         .max_list_entries = 0,
     }, registry, .{ .id = "call_1", .name = "glob_files", .arguments_json = txt_args });
@@ -1953,10 +1937,9 @@ test "glob_files reports total matches when truncated and guards exact and zero 
         zero_cap.body,
     );
 
-    const zero_cap_empty = try tool_dispatch.dispatchToolCall(.{
+    const zero_cap_empty = try tool_dispatch.dispatchAuthorizedToolCall(.{
         .allocator = alloc,
         .scratch_allocator = alloc,
-        .permission_mode = .auto,
         .workspace_root = workspace,
         .max_list_entries = 0,
     }, registry, .{
@@ -1993,7 +1976,6 @@ test "glob_files pattern filter applies before candidate cap" {
     var result = try callWithWorkspaceOptions(.{
         .allocator = alloc,
         .scratch_allocator = alloc,
-        .permission_mode = .auto,
         .workspace_root = workspace,
         .max_list_entries = 10,
     }, erased, .{
@@ -2013,7 +1995,6 @@ test "glob_files pattern filter applies before candidate cap" {
     const ctx: tool_dispatch.DispatchContext = .{
         .allocator = alloc,
         .scratch_allocator = alloc,
-        .permission_mode = .auto,
         .workspace_root = workspace,
         .max_list_entries = 10,
     };
@@ -2070,7 +2051,6 @@ test "glob_files path narrowing applies before candidate cap" {
     var result = try callWithWorkspaceOptions(.{
         .allocator = alloc,
         .scratch_allocator = alloc,
-        .permission_mode = .auto,
         .workspace_root = workspace,
         .max_list_entries = 10,
     }, erased, .{
@@ -2107,7 +2087,6 @@ test "glob_files extracts static base before candidate cap" {
     var result = try callWithWorkspaceOptions(.{
         .allocator = alloc,
         .scratch_allocator = alloc,
-        .permission_mode = .auto,
         .workspace_root = workspace,
         .max_list_entries = 10,
     }, erased, .{
@@ -2143,7 +2122,6 @@ test "glob_files prunes recursion by pattern depth before candidate cap" {
     const ctx: tool_dispatch.DispatchContext = .{
         .allocator = alloc,
         .scratch_allocator = alloc,
-        .permission_mode = .auto,
         .workspace_root = workspace,
         .max_list_entries = 10,
     };
@@ -2256,7 +2234,6 @@ test "glob_files anchors patterns after static base extraction" {
     const ctx: tool_dispatch.DispatchContext = .{
         .allocator = alloc,
         .scratch_allocator = alloc,
-        .permission_mode = .auto,
         .workspace_root = workspace,
         .max_list_entries = 50,
     };
@@ -2424,7 +2401,6 @@ test "glob_files anchors patterns after static base extraction" {
         const mixed_ctx: tool_dispatch.DispatchContext = .{
             .allocator = alloc,
             .scratch_allocator = alloc,
-            .permission_mode = .auto,
             .workspace_root = mixed_workspace,
             .max_list_entries = 10,
         };
@@ -2524,10 +2500,9 @@ test "glob_files keeps only its result in the turn's allocator" {
     const registry = tool_dispatch.Registry{ .tools = &.{glob_files_dispatch_tool} };
     for (0..2) |_| {
         const before = turn_state.queryCapacity();
-        const result = try tool_dispatch.dispatchToolCall(.{
+        const result = try tool_dispatch.dispatchAuthorizedToolCall(.{
             .allocator = turn_state.allocator(),
             .scratch_allocator = alloc,
-            .permission_mode = .auto,
             .workspace_root = workspace,
         }, registry, .{ .id = "call_1", .name = "glob_files", .arguments_json = args });
         try std.testing.expectEqual(.success, result.status);
@@ -2622,7 +2597,6 @@ test "glob_files classifiers are read-only and reversible" {
     defer erased.deinit(std.testing.allocator);
 
     try std.testing.expect(readsOnly(erased));
-    try std.testing.expect(!isIrreversible(erased));
 }
 
 fn runGitForTest(alloc: Allocator, cwd: []const u8, args: []const []const u8) !void {

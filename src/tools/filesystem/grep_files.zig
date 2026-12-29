@@ -34,7 +34,7 @@ const OutputMode = enum {
 };
 
 /// Typed input for the built-in grep_files tool.
-pub const Input = struct {
+const Input = struct {
     pattern: []u8,
     path: []u8,
     include: ?[]u8,
@@ -208,55 +208,11 @@ const CollectFileFn = *const fn (
     ?glob_pattern.Pattern,
     ?*const std.atomic.Value(bool),
 ) anyerror!grep_search.Result;
-const CollectDirectoryFilesFn = *const fn (
-    Allocator,
-    Allocator,
-    []const u8,
-    []const u8,
-    []const u8,
-    bool,
-    []const []const u8,
-    ?glob_pattern.Pattern,
-    ?*const std.atomic.Value(bool),
-) anyerror!grep_search.FilesResult;
-const CollectFileMatchFn = *const fn (
-    Allocator,
-    []const u8,
-    []const u8,
-    []const u8,
-    bool,
-    ?glob_pattern.Pattern,
-    ?*const std.atomic.Value(bool),
-) anyerror!grep_search.FilesResult;
-const CountDirectoryFn = *const fn (
-    Allocator,
-    Allocator,
-    []const u8,
-    []const u8,
-    []const u8,
-    bool,
-    []const []const u8,
-    ?glob_pattern.Pattern,
-    ?*const std.atomic.Value(bool),
-) anyerror!grep_search.CountResult;
-const CountFileFn = *const fn (
-    Allocator,
-    []const u8,
-    []const u8,
-    []const u8,
-    bool,
-    ?glob_pattern.Pattern,
-    ?*const std.atomic.Value(bool),
-) anyerror!grep_search.CountResult;
 
 const CallOps = struct {
     stat_root: StatRootFn = statRoot,
     collect_directory: CollectDirectoryFn = grep_search.collectDirectoryMatchesWithIgnored,
     collect_file: CollectFileFn = grep_search.collectRegularFileRoot,
-    collect_directory_files: CollectDirectoryFilesFn = grep_search.collectDirectoryFilesWithIgnored,
-    collect_file_match: CollectFileMatchFn = grep_search.collectRegularFileRootMatch,
-    count_directory: CountDirectoryFn = grep_search.countDirectoryMatchesWithIgnored,
-    count_file: CountFileFn = grep_search.countRegularFileRoot,
 };
 
 const SearchOutcome = union(enum) {
@@ -325,10 +281,10 @@ fn searchGrepRoot(
 ) tool_dispatch.DispatchError!SearchOutcome {
     return switch (root_stat.kind) {
         .directory => switch (input.mode) {
-            .count => .{ .count = ops.count_directory(ctx.scratch_allocator, arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, ctx.ignored_list_entries, include_pattern, ctx.cancel_flag) catch |err| {
+            .count => .{ .count = grep_search.countDirectoryMatchesWithIgnored(ctx.scratch_allocator, arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, ctx.ignored_list_entries, include_pattern, ctx.cancel_flag) catch |err| {
                 return searchFailure(ctx, absolute_root, "walk grep search root", err);
             } },
-            .files_with_matches => .{ .files = ops.collect_directory_files(ctx.scratch_allocator, arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, ctx.ignored_list_entries, include_pattern, ctx.cancel_flag) catch |err| {
+            .files_with_matches => .{ .files = grep_search.collectDirectoryFilesWithIgnored(ctx.scratch_allocator, arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, ctx.ignored_list_entries, include_pattern, ctx.cancel_flag) catch |err| {
                 return searchFailure(ctx, absolute_root, "walk grep search root", err);
             } },
             .matches => .{ .matches = ops.collect_directory(ctx.scratch_allocator, arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, ctx.ignored_list_entries, include_pattern, ctx.cancel_flag) catch |err| {
@@ -336,10 +292,10 @@ fn searchGrepRoot(
             } },
         },
         .file => switch (input.mode) {
-            .count => .{ .count = ops.count_file(arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, include_pattern, ctx.cancel_flag) catch |err| {
+            .count => .{ .count = grep_search.countRegularFileRoot(arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, include_pattern, ctx.cancel_flag) catch |err| {
                 return searchFailure(ctx, absolute_root, "scan grep file root", err);
             } },
-            .files_with_matches => .{ .files = ops.collect_file_match(arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, include_pattern, ctx.cancel_flag) catch |err| {
+            .files_with_matches => .{ .files = grep_search.collectRegularFileRootMatch(arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, include_pattern, ctx.cancel_flag) catch |err| {
                 return searchFailure(ctx, absolute_root, "scan grep file root", err);
             } },
             .matches => .{ .matches = ops.collect_file(arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, include_pattern, ctx.cancel_flag) catch |err| {
@@ -1002,11 +958,6 @@ pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
     return true;
 }
 
-/// Reports that grep_files has no irreversible side effects.
-pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
-    return false;
-}
-
 fn noopInputDeinit(_: *anyopaque, _: Allocator) void {}
 
 const grep_files_dispatch_tool = tool_dispatch.Tool{
@@ -1023,7 +974,6 @@ const grep_files_dispatch_tool = tool_dispatch.Tool{
     .validate = validate,
     .call = call,
     .reads_only_fn = readsOnly,
-    .irreversible_fn = isIrreversible,
 };
 
 fn validateStackInput(alloc: Allocator, input: *Input, workspace_root: []const u8) !?[]u8 {
@@ -1123,19 +1073,18 @@ fn dispatchGrepFiles(
     case_insensitive: ?bool,
     head_limit: ?usize,
     offset: ?usize,
-) !tool_dispatch.DispatchResult {
+) !tool_dispatch.AuthorizedDispatchResult {
     const args = try grepArgsJson(alloc, pattern, maybe_path, maybe_include, case_insensitive, head_limit, offset);
     defer alloc.free(args);
 
     return dispatchGrepFilesRaw(alloc, workspace_root, args);
 }
 
-fn dispatchGrepFilesRaw(alloc: Allocator, workspace_root: []const u8, args_json: []const u8) !tool_dispatch.DispatchResult {
+fn dispatchGrepFilesRaw(alloc: Allocator, workspace_root: []const u8, args_json: []const u8) !tool_dispatch.AuthorizedDispatchResult {
     const registry = tool_dispatch.Registry{ .tools = &.{grep_files_dispatch_tool} };
-    return tool_dispatch.dispatchToolCall(.{
+    return tool_dispatch.dispatchAuthorizedToolCall(.{
         .allocator = alloc,
         .scratch_allocator = alloc,
-        .permission_mode = .auto,
         .workspace_root = workspace_root,
     }, registry, .{
         .id = "call_1",
@@ -1179,10 +1128,9 @@ test "grep_files keeps only its result in the turn's allocator" {
     const registry = tool_dispatch.Registry{ .tools = &.{grep_files_dispatch_tool} };
     for (0..2) |_| {
         const before = turn_state.queryCapacity();
-        const result = try tool_dispatch.dispatchToolCall(.{
+        const result = try tool_dispatch.dispatchAuthorizedToolCall(.{
             .allocator = turn_state.allocator(),
             .scratch_allocator = alloc,
-            .permission_mode = .auto,
             .workspace_root = workspace,
         }, registry, .{ .id = "call_1", .name = "grep_files", .arguments_json = args });
         try std.testing.expectEqual(.success, result.status);
@@ -1308,10 +1256,9 @@ test "grep_files clips a long match line at a whole UTF-8 character" {
 
     const registry = tool_dispatch.Registry{ .tools = &.{grep_files_dispatch_tool} };
     // "needle " is 7 bytes and each "é" is 2, so byte 12 splits the third "é".
-    var result = try tool_dispatch.dispatchToolCall(.{
+    var result = try tool_dispatch.dispatchAuthorizedToolCall(.{
         .allocator = alloc,
         .scratch_allocator = alloc,
-        .permission_mode = .auto,
         .workspace_root = workspace,
         .max_read_file_line_len = 12,
     }, registry, .{ .id = "call_1", .name = "grep_files", .arguments_json = args });
@@ -2481,7 +2428,6 @@ test "grep_files classifiers are read-only and reversible" {
     defer erased.deinit(std.testing.allocator);
 
     try std.testing.expect(readsOnly(erased));
-    try std.testing.expect(!isIrreversible(erased));
 }
 
 test "statRoot returns NotDir when parent or ancestor is a regular file" {
@@ -2940,10 +2886,9 @@ test "grep_files budget truncation stops cleanly before dropping a file header a
 
     // Verify `DispatchContext.max_tool_result_bytes` flows through `callWithOps`.
     const registry = tool_dispatch.Registry{ .tools = &.{grep_files_dispatch_tool} };
-    var dispatched = try tool_dispatch.dispatchToolCall(.{
+    var dispatched = try tool_dispatch.dispatchAuthorizedToolCall(.{
         .allocator = alloc,
         .scratch_allocator = alloc,
-        .permission_mode = .auto,
         .workspace_root = workspace,
         .max_tool_result_bytes = single_cap,
     }, registry, .{

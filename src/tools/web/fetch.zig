@@ -7,8 +7,6 @@ const text_utils = @import("../../core/shared/text_utils.zig");
 const url_reader = @import("../../core/shared/url_reader.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
-const session_json = @import("../../core/session/session_json.zig");
-const session_runtime = @import("../../core/session/session.zig");
 const types = @import("../../core/shared/types.zig");
 const web_fetch_runtime = @import("../../core/tooling/web_fetch_runtime.zig");
 const web_search_contract = @import("../../core/tooling/web_search_contract.zig");
@@ -27,7 +25,6 @@ pub const Input = fetch_args.Input;
 pub const decode = fetch_args.decode;
 pub const validate = fetch_args.validate;
 pub const readsOnly = fetch_args.readsOnly;
-pub const isIrreversible = fetch_args.isIrreversible;
 
 pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     return callWithTransport(ctx, erased, http_fetch.defaultTransport());
@@ -61,7 +58,6 @@ fn callWithRuntimeAndTransport(ctx: tool_dispatch.DispatchContext, erased: tool_
             .artifact_ref = if (owned.artifact_ref) |ref| .{
                 .handle = ref.handle,
                 .display_path = ref.display_path,
-                .byte_count = ref.byte_count,
             } else null,
             .binary_byte_count = if (owned.artifact_ref) |ref| ref.byte_count else 0,
             .cache_hit = owned.cache_hit,
@@ -154,7 +150,6 @@ const ConvertedFetch = struct {
             .artifact_ref = if (self.artifact) |artifact| .{
                 .handle = artifact.handle,
                 .display_path = artifact.display_path,
-                .byte_count = artifact.byte_count,
             } else null,
             .cache_hit = cache_hit,
         };
@@ -164,8 +159,6 @@ const ConvertedFetch = struct {
 const ArtifactOutput = struct {
     handle: []const u8,
     display_path: []const u8,
-    byte_count: usize,
-    retention_scope: []const u8 = "session",
 };
 
 const OutputView = struct {
@@ -182,7 +175,13 @@ const OutputView = struct {
 fn fetchConvertedOutcome(ctx: tool_dispatch.DispatchContext, url: []const u8, transport: http_fetch.Transport) tool_dispatch.DispatchError!FetchOutcome {
     var target = url_policy.normalize(ctx.allocator, url) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .failure = try fetchFailureBody(ctx.allocator, err, url) },
+        else => return .{ .failure = try urlFailureBody(
+            ctx.allocator,
+            err,
+            url,
+            "web_fetch failed",
+            "Use web_fetch only for known public HTTP(S) URLs. Use gh for GitHub metadata and web_search for broad web research.",
+        ) },
     };
     defer target.deinit(ctx.allocator);
 
@@ -193,7 +192,13 @@ fn fetchConvertedOutcome(ctx: tool_dispatch.DispatchContext, url: []const u8, tr
     var result = http_fetch.fetch(ctx.allocator, target, .{ .cancel_flag = ctx.cancel_flag }, transport) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         recordTargetHttpDiagnostic(ctx.trace_chat, transport_started_at_ms, 0, 0, @errorName(err));
-        return .{ .failure = try transportFailureBody(ctx.allocator, err, url) };
+        return .{ .failure = try urlFailureBody(
+            ctx.allocator,
+            err,
+            url,
+            "web_fetch transport failed",
+            "Retry after checking the remote server's DNS, network, TLS, or HTTP response behavior. Use web_search when direct retrieval remains unavailable.",
+        ) };
     };
     defer result.deinit(ctx.allocator);
 
@@ -243,7 +248,13 @@ fn clampUsizeToU32(value: usize) u32 {
     return if (value > std.math.maxInt(u32)) std.math.maxInt(u32) else @intCast(value);
 }
 
-fn fetchFailureBody(alloc: Allocator, err: url_policy.Error, url: []const u8) tool_dispatch.DispatchError![]u8 {
+fn urlFailureBody(
+    alloc: Allocator,
+    err: anyerror,
+    url: []const u8,
+    message: []const u8,
+    suggestion: []const u8,
+) tool_dispatch.DispatchError![]u8 {
     const display_url = try url_reader.displayAlloc(alloc, url);
     defer alloc.free(display_url);
     const details = [_]tool_result_errors.Detail{
@@ -253,25 +264,9 @@ fn fetchFailureBody(alloc: Allocator, err: url_policy.Error, url: []const u8) to
     };
     return try tool_result_errors.toolExecutionFailureJson(alloc, .{
         .tool_name = "web_fetch",
-        .message = "web_fetch failed",
+        .message = message,
         .details = &details,
-        .suggestion = "Use web_fetch only for known public HTTP(S) URLs. Use gh for GitHub metadata and web_search for broad web research.",
-    });
-}
-
-fn transportFailureBody(alloc: Allocator, err: anyerror, url: []const u8) tool_dispatch.DispatchError![]u8 {
-    const display_url = try url_reader.displayAlloc(alloc, url);
-    defer alloc.free(display_url);
-    const details = [_]tool_result_errors.Detail{
-        .{ .name = "field", .value = .{ .string = "url" } },
-        .{ .name = "url", .value = .{ .shown_url = display_url } },
-        .{ .name = "error", .value = .{ .string = @errorName(err) } },
-    };
-    return try tool_result_errors.toolExecutionFailureJson(alloc, .{
-        .tool_name = "web_fetch",
-        .message = "web_fetch transport failed",
-        .details = &details,
-        .suggestion = "Retry after checking the remote server's DNS, network, TLS, or HTTP response behavior. Use web_search when direct retrieval remains unavailable.",
+        .suggestion = suggestion,
     });
 }
 
@@ -433,7 +428,7 @@ fn writeOutputMetadata(alloc: Allocator, writer: *std.Io.Writer, success: Output
         try fmt_rt.print(
             writer,
             "<artifact_handle>{s}</artifact_handle>\n<artifact_retention>{s}</artifact_retention>\n<artifact_path>{s}</artifact_path>\n",
-            .{ artifact.handle, artifact.retention_scope, artifact.display_path },
+            .{ artifact.handle, "session", artifact.display_path },
         );
     }
 }
@@ -617,26 +612,6 @@ fn callUrlWithRuntimeArtifacts(
         .web_fetch_artifact_error = artifact_error,
     }, stackInput(&input), runtime, transport.transport());
 }
-
-fn denyWebFetchPermission(_: *const tool_dispatch.Tool, _: tool_dispatch.ToolInput, _: tool_dispatch.DispatchContext) @import("../../core/permissions/permission_gate.zig").Decision {
-    return .{ .action = .deny, .reason = "test deny" };
-}
-
-const web_fetch_dispatch_tool = tool_dispatch.Tool{
-    .name = "web_fetch",
-    .description = "Web fetch dispatch test fixture.",
-    .model_schema = .{
-        .name = "web_fetch",
-        .description = "Web fetch dispatch test fixture.",
-    },
-    .executor_kind = .web_fetch,
-    .requires_approval = true,
-    .decode = decode,
-    .validate = validate,
-    .call = call,
-    .reads_only_fn = readsOnly,
-    .irreversible_fn = isIrreversible,
-};
 
 test "web_fetch rejects invalid arguments" {
     try expectDecodeFailure("{", "web_fetch arguments must be valid JSON");
@@ -874,14 +849,11 @@ test "web_fetch binary artifact metadata omits raw bytes from tool output and se
     try std.testing.expect(std.mem.findScalar(u8, body, 0) == null);
     try std.testing.expect(std.mem.find(u8, body, "<artifact_handle>") != null);
 
-    const history = [_]session_runtime.HistoryTurn{.{ .assistant = .{
-        .user = .{ .text = @constCast("fetch binary") },
-        .assistant = body,
-    } }};
-    const json = try session_json.renderSessionJson(alloc, "binary-json", 1, 2, session_runtime.ConversationLanguage.literal("en"), "/tmp/workspace", &history, .{});
-    defer alloc.free(json);
-    try std.testing.expect(std.mem.findScalar(u8, json, 0) == null);
-    try std.testing.expect(std.mem.find(u8, json, "<artifact_handle>") != null);
+    var json_out: std.Io.Writer.Allocating = .init(alloc);
+    defer json_out.deinit();
+    try text_utils.writeJsonCompact(body, &json_out.writer);
+    try std.testing.expect(std.mem.findScalar(u8, json_out.written(), 0) == null);
+    try std.testing.expect(std.mem.find(u8, json_out.written(), "<artifact_handle>") != null);
 }
 
 test "web_fetch artifact quota fails before cache insertion" {
@@ -904,7 +876,7 @@ test "web_fetch artifact quota fails before cache insertion" {
         .success => return error.TestExpectedEqual,
         .failure => |body| body,
     };
-    try std.testing.expectEqual(@as(usize, 0), runtime.entryCount());
+    try std.testing.expectEqual(@as(usize, 0), runtime.entries.items.len);
     try std.testing.expect(std.mem.find(u8, body, "ArtifactQuotaExceeded") != null);
 }
 
@@ -934,7 +906,7 @@ test "web_fetch binary artifact write completes before cache insertion" {
     try std.testing.expect(try store.contains(hit.artifact_ref.?.handle));
 }
 
-test "web_fetch missing cached artifact refetches only after authorization" {
+test "web_fetch missing cached artifact refetches" {
     const alloc = std.testing.allocator;
     var runtime = web_fetch_runtime.Runtime.init(.{ .allocator = alloc });
     defer runtime.deinit(alloc);
@@ -958,19 +930,6 @@ test "web_fetch missing cached artifact refetches only after authorization" {
         },
     });
 
-    var denied = try tool_dispatch.dispatchToolCall(.{
-        .allocator = alloc,
-        .permission_decider = denyWebFetchPermission,
-        .web_fetch_runtime = &runtime,
-        .web_fetch_artifact_store = &store,
-    }, .{ .tools = &.{web_fetch_dispatch_tool} }, .{
-        .id = "fetch",
-        .name = "web_fetch",
-        .arguments_json = "{\"url\":\"https://example.com/file.pdf\"}",
-    });
-    defer denied.deinit(alloc);
-    try std.testing.expectEqual(tool_dispatch.DispatchResult.Status.failure, denied.status);
-
     var transport = MockTransport{ .body = "new pdf text", .content_type = "application/pdf" };
     defer transport.deinit(alloc);
     var result = try callUrlWithRuntimeArtifacts(alloc, &runtime, "https://example.com/file.pdf", &transport, &store, null);
@@ -992,7 +951,7 @@ test "web_fetch storeless route returns metadata without durable path" {
         .success => |body| body,
         .failure => return error.TestExpectedEqual,
     };
-    try std.testing.expectEqual(@as(usize, 0), runtime.entryCount());
+    try std.testing.expectEqual(@as(usize, 0), runtime.entries.items.len);
     try std.testing.expect(std.mem.find(u8, body, "<mime_type>application/pdf</mime_type>") != null);
     try std.testing.expect(std.mem.find(u8, body, "<artifact_bytes>3</artifact_bytes>") != null);
     try std.testing.expect(std.mem.find(u8, body, "<artifact_path>") == null);
@@ -1036,7 +995,7 @@ test "web_fetch storeless binary response creates no transient artifact" {
         .success => |body| body,
         .failure => return error.TestExpectedEqual,
     };
-    try std.testing.expectEqual(@as(usize, 0), runtime.entryCount());
+    try std.testing.expectEqual(@as(usize, 0), runtime.entries.items.len);
     try std.testing.expect(std.mem.find(u8, body, "<artifact_handle>") == null);
     try std.testing.expect(std.mem.find(u8, body, "<artifact_path>") == null);
 }
@@ -1069,35 +1028,6 @@ test "web_fetch authorized cache hit skips dns and target http" {
     try std.testing.expectEqual(@as(usize, 0), transport.calls);
     try std.testing.expect(std.mem.find(u8, body, "cached page") != null);
     try std.testing.expect(std.mem.find(u8, body, "<cache_hit>true</cache_hit>") != null);
-}
-
-test "web_fetch denied call cannot disclose cached content" {
-    const alloc = std.testing.allocator;
-    var runtime = web_fetch_runtime.Runtime.init(.{ .allocator = alloc });
-    defer runtime.deinit(alloc);
-
-    try runtime.insert(alloc, .{
-        .submitted_url = "https://example.com/docs",
-        .final_url = "https://example.com/docs",
-        .status = .ok,
-        .mime_type = "text/plain",
-        .content_kind = .text,
-        .converted_content = "secret cached content",
-    });
-
-    var result = try tool_dispatch.dispatchToolCall(.{
-        .allocator = alloc,
-        .permission_decider = denyWebFetchPermission,
-        .web_fetch_runtime = &runtime,
-    }, .{ .tools = &.{web_fetch_dispatch_tool} }, .{
-        .id = "fetch",
-        .name = "web_fetch",
-        .arguments_json = "{\"url\":\"https://example.com/docs\"}",
-    });
-    defer result.deinit(alloc);
-
-    try std.testing.expectEqual(tool_dispatch.DispatchResult.Status.failure, result.status);
-    try std.testing.expect(std.mem.find(u8, result.body, "secret cached content") == null);
 }
 
 test "web_fetch progress queue forwards fetching and converting events" {
@@ -1140,41 +1070,6 @@ test "web_fetch target retrieval receives dispatch cancellation flag" {
     defer result.deinit(alloc);
 
     try std.testing.expect(transport.seen_cancel_flag == &cancel_flag);
-}
-
-test "denied web_fetch emits no progress dns http or cache disclosure" {
-    const alloc = std.testing.allocator;
-    var runtime = web_fetch_runtime.Runtime.init(.{ .allocator = alloc });
-    defer runtime.deinit(alloc);
-    try runtime.insert(alloc, .{
-        .submitted_url = "https://example.com/docs",
-        .final_url = "https://example.com/docs",
-        .status = .ok,
-        .mime_type = "text/plain",
-        .content_kind = .text,
-        .converted_content = "cached secret body",
-    });
-    var transport = MockTransport{ .body = "network secret", .content_type = "text/plain" };
-    defer transport.deinit(alloc);
-    var progress = WebFetchProgressCapture{};
-
-    var result = try tool_dispatch.dispatchToolCall(.{
-        .allocator = alloc,
-        .permission_decider = denyWebFetchPermission,
-        .web_fetch_runtime = &runtime,
-        .web_fetch_progress = .{ .context = @ptrCast(&progress), .on_progress = WebFetchProgressCapture.onProgress },
-    }, .{ .tools = &.{web_fetch_dispatch_tool} }, .{
-        .id = "fetch",
-        .name = "web_fetch",
-        .arguments_json = "{\"url\":\"https://example.com/docs\"}",
-    });
-    defer result.deinit(alloc);
-
-    try std.testing.expectEqual(tool_dispatch.DispatchResult.Status.failure, result.status);
-    try std.testing.expectEqual(@as(usize, 0), progress.fetching + progress.converting);
-    try std.testing.expectEqual(@as(usize, 0), transport.calls);
-    try std.testing.expect(std.mem.find(u8, result.body, "cached secret body") == null);
-    try std.testing.expect(std.mem.find(u8, result.body, "network secret") == null);
 }
 
 test "web_fetch completion reports bounded url bytes status duration and cache state" {
@@ -1307,7 +1202,7 @@ test "web_fetch target request diagnostics contain no model usage" {
     var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
     const n = diagnostics.snapshotNetworkCalls(&calls);
     try std.testing.expectEqual(@as(usize, 1), n);
-    try std.testing.expectEqual(diagnostics.NetworkCallKind.web_fetch_target, calls[0].kind);
+    try std.testing.expectEqual(.web_fetch_target, calls[0].kind);
     try std.testing.expectEqual(@as(u32, 4), calls[0].response_bytes);
     try std.testing.expectEqual(@as(?u32, null), calls[0].input_tokens);
     try std.testing.expectEqual(@as(?u32, null), calls[0].output_tokens);
@@ -1331,7 +1226,7 @@ test "web_fetch diagnostics omit credentials arguments and response content" {
     var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
     const n = diagnostics.snapshotNetworkCalls(&calls);
     try std.testing.expectEqual(@as(usize, 1), n);
-    try std.testing.expectEqual(diagnostics.NetworkCallKind.web_fetch_target, calls[0].kind);
+    try std.testing.expectEqual(.web_fetch_target, calls[0].kind);
     try std.testing.expectEqual(@as(usize, 0), calls[0].model().len);
     try std.testing.expect(std.mem.find(u8, calls[0].errorName(), "secret") == null);
     try std.testing.expect(std.mem.find(u8, calls[0].terminalStopReason(), "secret") == null);
