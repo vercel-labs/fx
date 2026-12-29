@@ -1963,6 +1963,24 @@
       "iterations": 200000
     },
     {
+      "name": "question_wait_sync",
+      "module": "fx",
+      "test": "question_wait_sync handles fuzzed wait statuses, names, and countdown ticks without crashing or leaking",
+      "iterations": 200000
+    },
+    {
+      "name": "retry_cause_detail",
+      "module": "fx",
+      "test": "retry_cause_detail extracts bounded non-stage prefix without crashing on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "typing_gate_enter_guard",
+      "module": "fx",
+      "test": "typing_gate_enter_guard enforces single-Enter drop and gesture state invariants on fuzzed events",
+      "iterations": 200000
+    },
+    {
       "name": "tty_output_clean",
       "module": "fx",
       "test": "tty_output_clean preserves control-byte and tail invariants on fuzzed bytes",

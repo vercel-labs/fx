@@ -211,7 +211,7 @@ fn expectLabel(state: *const State, label: []const u8, short: ?[]const u8, tone:
             }
             try std.testing.expectEqual(tone, projection.tone);
         },
-        .none, .tool_slot => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
 }
 
