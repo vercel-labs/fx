@@ -1,15 +1,18 @@
 import { describe, expect, test } from "bun:test";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  cleanupFixture, createFixture, fastCmd, gatedCmd, parseTrace, readCount, readStderr,
-  releaseGates, sseCalls, startTui, TIMEOUT, traceTail, verifyBindings,
+  cleanupFixture, createFixture, fastCmd, gatedCmd, parseTrace, readCount, readPid, readStderr,
+  releaseGates, runAsk, sseCalls, startTui, TIMEOUT, traceTail, verifyBindings, type Fixture,
 } from "./deferred-shell-helpers";
-import { waitForPath } from "./fixtures/shared-helpers";
-import { waitForRootTurnCommitted } from "./saved-sessions";
-import { fakeGatewayFinalText, startFakeGateway, tmuxAvailable, type TmuxSession } from "./tmux-helpers";
+import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
+import { processAlive } from "./process-alive";
+import { endedLogLines, onlySessionId, rootSessionIds, savedSession, savedToolResults, waitForRootTurnCommitted } from "./saved-sessions";
+import { fakeGatewayFinalText, heldFakeGatewayFinalText, startFakeGateway, tmuxAvailable, type TmuxSession } from "./tmux-helpers";
 import { parseToolResultJson } from "./tool-result-json";
 
 const SEED = Number.parseInt(process.env.FX_DEFERRED_SHELL_FUZZ_SEED ?? "", 10) || 0x5a17_f001;
+const COUNT = Number.parseInt(process.env.FX_DEFERRED_SHELL_FUZZ_COUNT ?? "", 10) || 24;
 const tTui = test.skipIf(!tmuxAvailable());
 
 function mulberry32(seed: number): () => number {
@@ -22,51 +25,99 @@ function mulberry32(seed: number): () => number {
   };
 }
 
+type Kind = "early" | "late" | "fail" | "never" | "read" | "edit";
+type Act = "ask" | "steer" | "esc1" | "esc2" | "steer_esc2" | "ask_ok" | "ask_deny" | "mix_steer" | "mix_done";
+type Spec = { id: string; name: string; kind: Kind; sh: number; code?: number; deny?: boolean; file?: string };
+const ASK_N = [1, 2, 3, 4, 8, 16, 17, 18, 20];
+const TUI_N: ReadonlyArray<[Act, number]> = [["steer", 2], ["steer", 4], ["steer", 20], ["esc1", 2], ["esc1", 4], ["esc2", 2], ["esc2", 5], ["steer_esc2", 3], ["ask_ok", 2], ["ask_deny", 3], ["mix_steer", 3], ["mix_done", 17]];
+const alive = (f: Fixture, ids?: readonly string[]) => (ids ? ids.map((id) => join(f.markers, `${id}.pid`)) : f.pids).map(readPid).filter((p): p is number => p !== null && processAlive(p));
+const pick = <T,>(r: () => number, xs: readonly T[]) => xs[Math.floor(r() * xs.length)]!;
+
 describe(`deferred shell execution fixed-seed fuzz (seed=0x${SEED.toString(16)})`, () => {
-  tTui("randomized steer batches (2, 4, 4, 4 shells) yield with 0 Not executed", async () => {
-    const sizes = [2, 4, 4, 4];
-    for (let i = 0; i < sizes.length; i += 1) {
-      const rng = mulberry32((SEED ^ 0x5555_6666) + i * 97);
-      const tag = `stf${i}`;
-      const f = createFixture(`fz-${tag}`);
-      const calls = Array.from({ length: sizes[i]! }, (_, j) => {
-        const id = `${tag}_s${j}`;
-        const cmd = j < 2 || rng() < 0.6 ? gatedCmd(f, id, `rel_${tag}`, `T_${id}`, 400) : fastCmd(f, id, `T_${id}`);
-        return { id, name: "shell", input: { action: "run", command: cmd, yield_time_ms: 30_000 } };
+  tTui(`${COUNT} fixed seeds cover ask/TUI, 1..20 shells, steer, Esc1/Esc2, ask-mode, and file interleaving`, async () => {
+    for (let i = 0; i < COUNT; i += 1) {
+      const seed = ((SEED ^ 0x5555_6666) + i * 97) >>> 0, rng = mulberry32(seed), isTui = i >= 12;
+      const [act, n]: [Act, number] = isTui ? TUI_N[(i - 12) % TUI_N.length]! : ["ask", i < 9 ? ASK_N[i]! : 1 + Math.floor(rng() * 20)];
+      const tag = `s${i}`, rel = `rel_${tag}`, isAsk = act === "ask_ok" || act === "ask_deny", f = createFixture(`fz-${tag}`);
+      const mode = isAsk ? "ask" : act === "steer" && n === 20 ? "full-access" : rng() < 0.5 ? "auto" : "full-access";
+      const specs: Spec[] = Array.from({ length: n }, (_, j) => {
+        const k: Kind = act === "steer" && n === 20 ? (j < 18 ? "late" : pick(rng, ["late", "early"] as const))
+          : isTui && (j === 0 || ((act === "steer" || act === "steer_esc2") && j === 1)) ? "late"
+          : isAsk ? (j === 1 ? "early" : pick(rng, ["early", "fail"] as const))
+          : act === "esc1" || act === "mix_done" ? pick(rng, ["early", "late", "fail"] as const)
+          : act === "mix_steer" && j === 1 ? "fail"
+          : !isTui && i < 3 ? (i === 0 ? "never" : i === 1 ? (j === 0 ? "late" : "fail") : (["early", "late", "never"] as const)[j]!)
+          : pick(rng, ["early", "late", "fail", "never"] as const);
+        return { id: `${tag}_c${j}`, name: "shell", kind: k, sh: j, code: k === "fail" ? (rng() < 0.5 ? 1 : 7) : undefined, deny: act === "ask_deny" && j === 1 };
       });
-      const mode = rng() < 0.5 ? "auto" : "full-access";
-      const gw = startFakeGateway([sseCalls(calls, `Steer fuzz ${tag}.`), fakeGatewayFinalText(`ACK_${tag}`)]);
-      let s: TmuxSession | undefined;
-      try {
-        s = await startTui(f, gw, { FX_PERMISSION_MODE: mode, FX_TEST_STEER_YIELD_GRACE_MS: "150" });
-        await s.sendText(`Start ${tag}.`);
-        await waitForPath(join(f.markers, `${tag}_s0.ready`), TIMEOUT);
-        await s.sendText("status?");
-        await s.waitForReplyAndTurnEnd(`ACK_${tag}`, TIMEOUT);
-        await waitForRootTurnCommitted(f.home, 0, TIMEOUT);
-        releaseGates(f);
-        expect(readStderr(f)).toBe("");
-
-        const req2 = gw.requests[1]!.body;
-        const pane = await s.capturePane();
-        expect(req2, `${tag} missing <user_steering>`).toContain("<user_steering>");
-        expect(pane, `${tag} pane`).not.toMatch(/not executed/i);
-        expect(req2, `${tag} gw`).not.toMatch(/not executed/i);
-
-        const { gwMap } = await verifyBindings({ home: f.home, requestBody: req2, expected: calls.map((c) => ({ id: c.id, toolName: "shell" })), label: tag });
-        for (const c of calls) {
-          const p = parseToolResultJson(gwMap.get(c.id)!.rawOutput);
-          expect(["running", "completed"]).toContain(p.state);
-          if (p.state === "running") {
-            expect(typeof p.session_id).toBe("string");
-            expect(typeof p.steering_notice).toBe("string");
-          }
-          expect(readCount(f, c.id), `${tag}: count ${c.id}`).toBe(1);
+      if ((!isTui && (i === 3 || i === 5 || i === 7 || (i >= 9 && rng() < 0.6))) || act === "mix_steer" || act === "mix_done") {
+        (["read", "edit"] as const).forEach((fk, k) => { writeFileSync(join(f.workspace, `${tag}_${k}.txt`), `OLD_${tag}_${k}\n`); specs.splice(Math.min(specs.length, 1 + Math.floor(rng() * Math.max(1, specs.length))), 0, { id: `${tag}_f${k}`, name: `${fk}_file`, kind: fk, sh: -1, file: `${tag}_${k}.txt` }); });
+      }
+      const calls = specs.map((sp) => sp.kind === "read" ? { id: sp.id, name: sp.name, input: { path: sp.file! } }
+        : sp.kind === "edit" ? { id: sp.id, name: sp.name, input: { path: sp.file!, old_string: "OLD_", new_string: "NEW_" } }
+        : { id: sp.id, name: "shell", input: { action: "run", yield_time_ms: !isTui && sp.kind === "never" ? (n === 1 ? 0 : 80) : 30_000, command: sp.kind === "early" ? fastCmd(f, sp.id, `T_${sp.id}`) : sp.kind === "fail" ? `${fastCmd(f, sp.id, `F_${sp.id}`)}; exit ${sp.code}` : gatedCmd(f, sp.id, sp.kind === "never" ? `nev_${tag}` : rel, `T_${sp.id}`, 800) } });
+      const desc = `seed=0x${seed.toString(16)} i=${i} ${isTui ? "tui" : "ask"} mode=${mode} act=${act} [${specs.map((x) => `${x.id}:${x.kind}${x.deny ? "!" : ""}`).join(",")}]`;
+      const held = act === "steer_esc2" ? heldFakeGatewayFinalText() : null, gw = startFakeGateway([sseCalls(calls, `Fuzz ${tag}.`), held ? () => held.response : fakeGatewayFinalText(`ACK_${tag}`)]);
+      const openRel = () => { if (!existsSync(join(f.markers, rel))) writeFileSync(join(f.markers, rel), "go\n"); };
+      const shells = specs.filter((x) => x.name === "shell"), ids = specs.map((x) => x.id);
+      const checkDone = async (req2: string, sid?: string) => {
+        const b = await verifyBindings({ home: f.home, sessionId: sid, requestBody: req2, expected: specs.map((x) => ({ id: x.id, toolName: x.name, expectSuccess: x.kind === "read" || x.kind === "edit" })), label: desc });
+        expect(b.gwIds, `${desc} gw order`).toEqual(ids); expect(b.savedIds, `${desc} saved order`).toEqual(ids);
+        for (const x of shells) {
+          const g = b.gwMap.get(x.id)!;
+          if (x.deny) { expect(g.outputType, desc).toBe("execution-denied"); expect(readCount(f, x.id), desc).toBe(0); continue; }
+          expect(g.outputType, `${desc} ${x.id}`).not.toBe("execution-denied");
+          const p = parseToolResultJson(g.rawOutput);
+          expect(["running", "completed"], desc).toContain(p.state);
+          if (p.state === "running") { expect(typeof p.session_id, desc).toBe("string"); if (act === "steer" || act === "mix_steer") expect(typeof p.steering_notice, desc).toBe("string"); } else if (x.kind === "fail") expect(p.exit_code, `${desc} ${x.id} exit`).toBe(x.code);
+          if (p.state === "running" && x.kind === "never") expect(readCount(f, x.id), desc).toBeLessThanOrEqual(1); else expect(readCount(f, x.id), `${desc} count ${x.id}`).toBe(1);
         }
-        const events = parseTrace(f.tracePath);
-        expect(events.some((e) => e.event === "steering_tool_yield_requested"), traceTail(f.tracePath)).toBe(true);
-        expect(events.some((e) => e.event === "execution_result" && e.fields.result_kind === "steering_yield_deferred"), traceTail(f.tracePath)).toBe(false);
-      } finally { releaseGates(f); gw.stop(); if (s) await s.kill(); cleanupFixture(f); }
+        const ev = parseTrace(f.tracePath);
+        expect(ev.some((e) => e.raw.includes("invalid_context") || (e.event === "execution_result" && e.fields.result_kind === "steering_yield_deferred")), desc).toBe(false);
+        expect(ev.filter((e) => e.event === "execution_result" && ids.includes(e.fields.call_id ?? "")).length, `${desc} trace results`).toBe(specs.length);
+        if (act === "steer" || act === "mix_steer") expect(ev.some((e) => e.event === "steering_tool_yield_requested"), desc).toBe(true);
+        if (act === "steer" && n === 20) expect(ev.some((e) => e.message.includes("yielded for steering") && e.fields.grace_ms === "0"), desc).toBe(true);
+      };
+      let s: TmuxSession | undefined, pane = "";
+      try {
+        if (!isTui) {
+          const late = shells.filter((x) => x.kind === "late"), fast16 = shells.filter((x) => (x.kind === "early" || x.kind === "fail") && x.sh < 16);
+          const relP = late.length ? waitForCondition(() => late.some((x) => existsSync(join(f.markers, `${x.id}.ready`))) && fast16.every((x) => existsSync(join(f.markers, `${x.id}.end`))), TIMEOUT).then(openRel) : Promise.resolve();
+          const [res] = await Promise.all([runAsk(["--json", `Run ${tag}.`], f, gw, { FX_PERMISSION_MODE: mode }), relP]);
+          expect(res.code, `${desc} stderr=${res.stderr}`).toBe(0); expect(res.stderr, desc).not.toMatch(/panic|SIGSEGV|SIGABRT|fatal/i);
+          await checkDone(gw.requests[1]!.body, JSON.parse(res.stdout).session_id);
+        } else {
+          s = await startTui(f, gw, { FX_PERMISSION_MODE: mode, FX_TEST_STEER_YIELD_GRACE_MS: "150" });
+          await s.sendText(`Start ${tag}.`);
+          const c0 = shells[0]!.id;
+          if (isAsk) {
+            for (const x of shells) { await s.waitForPane((p) => p.includes("Permission needed") && p.includes(`${x.id}.pid`), TIMEOUT); if (x.sh > 0) expect(readPid(join(f.markers, `${c0}.pid`)), `${desc} c0`).not.toBeNull(); await s.sendKeys(x.deny ? "3" : "1"); }
+            await waitForPath(join(f.markers, `${c0}.ready`), TIMEOUT); openRel();
+          } else {
+            await waitForPath(join(f.markers, `${c0}.ready`), TIMEOUT);
+            if (act === "esc1") { await s.sendKeys("Escape"); await s.waitForPane((p) => p.includes("esc again to interrupt") || p.includes("esc esc"), TIMEOUT); expect(alive(f, [c0]), desc).toHaveLength(1); openRel(); } else if (act === "mix_done") openRel(); else if (act === "steer" || act === "mix_steer" || act === "steer_esc2") await s.sendText("status?");
+          }
+          if (act === "esc2" || act === "steer_esc2") {
+            let det = 0;
+            if (act === "steer_esc2") { expect(await waitForCondition(() => gw.requests.length >= 2, TIMEOUT), desc).toBe(true); const r2 = gw.requests[1]!.body; expect(r2, desc).toContain("<user_steering>"); expect(r2, desc).not.toMatch(/not executed/i); det = shells.filter((x) => parseToolResultJson((JSON.parse(r2).prompt ?? []).flatMap((m: any) => m?.role === "tool" ? m.content : []).find((p: any) => p?.toolCallId === x.id)?.output).state === "running").length; }
+            await s.sendInterruptEscapePair(TIMEOUT); await s.waitForPane((p) => p.includes("Cancelled"), TIMEOUT); pane = await s.capturePane();
+            expect(await waitForCondition(() => alive(f).length === 0, 5_000), `${desc} alive=${alive(f)}`).toBe(true);
+            const ev = parseTrace(f.tracePath), sid = rootSessionIds(f.home)[0] ?? onlySessionId(f.home);
+            expect(ev.some((e) => e.event === "cancel_requested"), desc).toBe(true);
+            if (act === "steer_esc2") { expect(ev.some((e) => e.event === "steering_tool_yield_requested"), desc).toBe(true); expect(ev.some((e) => e.message.includes("steering-detached command stops done") && e.fields.count === String(det)), `${desc} det=${det}`).toBe(true); }
+            const sr = savedToolResults((await savedSession(f.home, sid)).history).map((r) => String(r.tool_call_id ?? ""));
+            expect(endedLogLines(f.home, sid).length, desc).toBeGreaterThan(0); expect(sr.length, `${desc} dup`).toBe(new Set(sr).size);
+          } else {
+            await s.waitForReplyAndTurnEnd(`ACK_${tag}`, TIMEOUT); await waitForRootTurnCommitted(f.home, 0, TIMEOUT);
+            pane = n > 10 ? await s.captureFullScrollback() : await s.capturePane(); expect(readStderr(f), `${desc} stderr`).toBe("");
+            const r2 = gw.requests[1]!.body; if (act === "steer" || act === "mix_steer") expect(r2, desc).toContain("<user_steering>");
+            expect(pane, `${desc} pane`).not.toMatch(/not executed/i); await checkDone(r2);
+          }
+          await s.sendKeys("C-d"); expect(await waitForCondition(() => !s!.isPaneAlive(), 5_000), `${desc} exit`).toBe(true);
+        }
+        expect(await waitForCondition(() => alive(f).length === 0, 2_000), `${desc} leaked=${alive(f)}`).toBe(true);
+      } catch (err) { if (s) try { pane = await s.capturePane(); } catch {} const msg = err instanceof Error ? err.message : String(err); throw new Error(`${msg.includes(desc) ? "" : `${desc}\n`}${msg}\n${traceTail(f.tracePath)}\nPANE:\n${pane}`); }
+      finally { releaseGates(f); gw.stop(); if (s) await s.kill(); cleanupFixture(f); }
     }
-  }, 120_000);
+  }, 180_000);
 });
