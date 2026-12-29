@@ -1943,6 +1943,12 @@
       "module": "fx",
       "test": "mcp_discovery_url: refusal enforces canonical host and IP rules on fuzzed URLs",
       "iterations": 400000
+    },
+    {
+      "name": "deferred_wait_pending",
+      "module": "fx",
+      "test": "deferred_wait_pending preserves active_waiter and ceiling invariants on fuzzed sequences",
+      "iterations": 200000
     }
   ]
 }
