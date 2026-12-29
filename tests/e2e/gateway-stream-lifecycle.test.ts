@@ -22212,25 +22212,43 @@ test("parent shell timed yield stays pinned across concurrent subagent stop and 
 }, 45_000);
 
 test("parent shell timed yield fixed-seed randomized trials preserve admission pinning", async () => {
-  let state = 0x5eedc0de >>> 0;
-  const nextU32 = () => {
-    state ^= (state << 13) >>> 0;
-    state ^= state >>> 17;
-    state ^= (state << 5) >>> 0;
-    return state >>> 0;
-  };
+  const isNightly = process.env.GITHUB_EVENT_NAME === "schedule" || process.env.GITHUB_WORKFLOW === "Nightly";
+  const allSeeds = [
+    0x5eedc0de, 0x300bb6e6, 0x5c83dceb, 0x1ea809b1, 0xb41ba3c0, 0x74148114, 0xa5343548, 0xaaa6801d, 0x66534fc5, 0x58efbf49,
+    0x50733b33, 0xfe86e034, 0xc21aaca7, 0xf8ae340a, 0x2d541a0f, 0x50a8a646, 0x68459f38, 0x901d028d, 0x7575866e, 0x31f58409,
+    0x55534d4c, 0xc533dbb2, 0x15873261, 0x8712421b, 0xb22b9cc3, 0x331ab73b, 0xc5a1b562, 0x660c4466, 0x08a48322, 0x4353f681,
+    0x9a9bb847, 0x352d9ee6, 0x3cab9271, 0xf8596d44, 0xc5367e02, 0x7e0405f4, 0x159f4264, 0x22342e25, 0x1b517c46, 0x2465db01,
+    0x74ab3df3, 0x2e4b9cca, 0xc0a30f86, 0x63c66cd0, 0xfa0dd1fd, 0x586c48c9, 0xd4f7a651, 0x4b292e19, 0x081760d0, 0xf20cccd1,
+    0x26e8c934, 0x71666ecb, 0xc9b5d049, 0xce61fef4, 0x0a8a5ba9, 0xe1fc374d, 0x61f15c17, 0x3a8dd77d, 0x59ae3b30, 0x27bf0654,
+  ] as const;
+  const seeds = isNightly ? allSeeds : allSeeds.slice(0, 20);
   const commands = ["exec sleep 60", "exec sleep 45", "printf ready; exec sleep 60"] as const;
   const yields = [1, 5, 15, 25] as const;
-  for (let i = 0; i < 6; i += 1) {
-    await runYieldPinCase({
-      prefix: `yield-stop-pin-rand-${i}`,
+  for (const seed of seeds) {
+    let state = seed >>> 0;
+    const nextU32 = () => {
+      state ^= (state << 13) >>> 0;
+      state ^= state >>> 17;
+      state ^= (state << 5) >>> 0;
+      return state >>> 0;
+    };
+    const hex = seed.toString(16).padStart(8, "0");
+    const step = {
       command: commands[nextU32() % commands.length]!,
       yieldTimeMs: yields[nextU32() % yields.length]!,
       force: (nextU32() & 1) === 1,
       stopWhileHeld: (nextU32() & 1) === 1,
-    });
+    };
+    try {
+      await runYieldPinCase({ prefix: `yield-stop-pin-rand-${hex}`, ...step });
+    } catch (err) {
+      throw new Error(
+        `seed=0x${hex} steps=${JSON.stringify([step])}\n${err instanceof Error ? err.message : String(err)}`,
+        { cause: err },
+      );
+    }
   }
-}, 120_000);
+}, 180_000);
 
 async function runIdleQuietRelayReportCase(report: "never" | "final" | "every_turn") {
   const root = createFixtureRoot(`quiet-relay-${report}`);
