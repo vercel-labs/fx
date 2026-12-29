@@ -12,13 +12,9 @@ inputs:
     description: Whether base-fx is there to measure
     required: true
   event-name:
-    description: GitHub event name (pull_request or push)
+    description: GitHub event name (pull_request, merge_group, or push)
     required: false
     default: push
-  growth-label:
-    description: Whether the pull request carries the ci:size-growth label
-    required: false
-    default: "false"
   changed-files:
     description: Optional path to a git diff --name-status file for standalone ceiling checks
     required: false
@@ -95,16 +91,12 @@ runs:
       shell: bash
       env:
         EVENT_NAME: ${{ inputs.event-name }}
-        GROWTH_LABEL: ${{ inputs.growth-label }}
         CHANGED_FILES: ${{ inputs.changed-files }}
         CEILINGS_PATH: ${{ inputs.ceilings }}
       run: |
         set -euo pipefail
         evidence_dir="$RUNNER_TEMP/fx-binary-size-evidence"
         extra_args=()
-        if [ "$GROWTH_LABEL" = "true" ]; then
-          extra_args+=(--growth-label)
-        fi
         if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$CHANGED_FILES" ]; then
           extra_args+=(--changed-files "$CHANGED_FILES")
         fi

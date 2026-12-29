@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const display_width = @import("../core/shared/display_width.zig");
@@ -5247,13 +5248,13 @@ fn commandResultBodyRanges(
     for ([_]command_output_content.Stream{ .stdout, .stderr }) |stream| {
         const label = @tagName(stream);
         var open_buffer: [16]u8 = undefined;
-        const open = std.mem.print(&open_buffer, "<{s}>\n", .{label}) catch
+        const open = fmt_rt.bufPrint(&open_buffer, "<{s}>\n", .{label}) catch
             unreachable;
         if (!try cursor.startsWithAt(alloc, offset, open)) continue;
         const body_start = offset + open.len;
 
         var close_buffer: [20]u8 = undefined;
-        const close = std.mem.print(&close_buffer, "\n</{s}>\n", .{label}) catch
+        const close = fmt_rt.bufPrint(&close_buffer, "\n</{s}>\n", .{label}) catch
             unreachable;
         const close_start = try cursor.findFrom(alloc, body_start, close) orelse
             return error.InvalidCommandResultEnvelope;
@@ -8588,8 +8589,8 @@ fn activateStoredResultFallback(stored: *StoredResult, err: anyerror) bool {
         if (stored.fallback_artifact_handle) |artifact_handle| {
             debug_trace.logf(
                 "full_transcript",
-                "command_replay_unavailable handle_bytes={d} err={s}; using command artifact fallback",
-                .{ stored.handle.len, @errorName(err) },
+                "command_replay_unavailable handle_bytes={d} err={t}; using command artifact fallback",
+                .{ stored.handle.len, err },
             );
             stored.kind = .command_artifact;
             stored.handle = artifact_handle;
@@ -8599,8 +8600,8 @@ fn activateStoredResultFallback(stored: *StoredResult, err: anyerror) bool {
         if (stored.fallback_handle) |result_handle| {
             debug_trace.logf(
                 "full_transcript",
-                "command_replay_unavailable handle_bytes={d} err={s}; using stored result fallback",
-                .{ stored.handle.len, @errorName(err) },
+                "command_replay_unavailable handle_bytes={d} err={t}; using stored result fallback",
+                .{ stored.handle.len, err },
             );
             stored.kind = .command_result;
             stored.handle = result_handle;
@@ -8613,8 +8614,8 @@ fn activateStoredResultFallback(stored: *StoredResult, err: anyerror) bool {
     const fallback_handle = stored.fallback_handle orelse return false;
     debug_trace.logf(
         "full_transcript",
-        "command_artifact_unavailable handle_bytes={d} err={s}; using stored result fallback",
-        .{ stored.handle.len, @errorName(err) },
+        "command_artifact_unavailable handle_bytes={d} err={t}; using stored result fallback",
+        .{ stored.handle.len, err },
     );
     stored.kind = .command_result;
     stored.handle = fallback_handle;
@@ -8669,8 +8670,8 @@ fn storedResultFallbackBytes(
 fn logStoredResultUnavailable(handle: []const u8, err: anyerror) void {
     debug_trace.logf(
         "full_transcript",
-        "stored_result_unavailable handle_bytes={d} err={s}",
-        .{ handle.len, @errorName(err) },
+        "stored_result_unavailable handle_bytes={d} err={t}",
+        .{ handle.len, err },
     );
 }
 
@@ -9283,14 +9284,14 @@ const ProjectionComposeContext = struct {
         if (notice.tone == .@"error") try head.writer.writeAll("Error · ");
         var clock_buf: [32]u8 = undefined;
         if (full_transcript_metadata.formatLineTime(&clock_buf, notice.created_at_ms, self.previousTimeMs())) |clock| {
-            try head.writer.print("{s} · ", .{clock});
+            try fmt_rt.print(&head.writer, "{s} · ", .{clock});
         }
         try head.writer.writeAll(lines.first());
         try self.appendGrayRows(out, head.written());
         while (lines.next()) |line| {
             var row: std.Io.Writer.Allocating = .init(self.alloc);
             defer row.deinit();
-            try row.writer.print("{s}{s}", .{ detail_indent, line });
+            try fmt_rt.print(&row.writer, "{s}{s}", .{ detail_indent, line });
             try out.writer.writeByte('\n');
             try self.appendGrayRows(out, row.written());
         }
@@ -9314,7 +9315,7 @@ const ProjectionComposeContext = struct {
         try line.writer.writeAll("  Turn · ");
         var clock_buf: [32]u8 = undefined;
         if (full_transcript_metadata.formatLineTime(&clock_buf, raw.created_at_ms, self.previousTimeMs())) |clock| {
-            try line.writer.print("{s} · ", .{clock});
+            try fmt_rt.print(&line.writer, "{s} · ", .{clock});
         }
         try line.writer.writeAll(std.mem.trim(u8, summary.written(), " \n"));
         try self.appendGrayRows(out, std.mem.trimEnd(u8, line.written(), " ·"));
@@ -9347,7 +9348,7 @@ const ProjectionComposeContext = struct {
             try build_checkpoint.consume(self.checkpoint, row.len + 1);
             if (!first) try out.writer.writeByte('\n');
             first = false;
-            try out.writer.print("{s}{s}{s}", .{ styles.dim_style, row, styles.reset_style });
+            try fmt_rt.print(&out.writer, "{s}{s}{s}", .{ styles.dim_style, row, styles.reset_style });
         }
     }
 
@@ -9419,7 +9420,7 @@ const ProjectionComposeContext = struct {
         var time_buf: [32]u8 = undefined;
         const time = full_transcript_metadata.formatDateClock(&time_buf, created_at_ms) orelse return .{};
         const styles = self.builder.styles();
-        try out.writer.print("\n{s}  {s}{s}", .{ styles.dim_style, time, styles.reset_style });
+        try fmt_rt.print(&out.writer, "\n{s}  {s}{s}", .{ styles.dim_style, time, styles.reset_style });
         return .{ .attached = true, .ends_with_newline = false };
     }
 
@@ -10216,7 +10217,7 @@ fn appendFullSemanticArguments(
 
         var line: std.Io.Writer.Allocating = .init(alloc);
         defer line.deinit();
-        try line.writer.print("{s}: ", .{entry.key_ptr.*});
+        try fmt_rt.print(&line.writer, "{s}: ", .{entry.key_ptr.*});
         switch (value) {
             .string => |text| try line.writer.writeAll(text),
             else => try text_utils.writeJsonCompact(value, &line.writer),
@@ -10606,8 +10607,8 @@ fn appendCommandProcessPresentation(
     cols: u16,
 ) !void {
     const text = switch (presentation) {
-        .exit_code => |code| try alloc.print("Exit code {d}", .{code}),
-        .signal => |signal| try alloc.print("Signal {d}", .{signal}),
+        .exit_code => |code| try fmt_rt.allocPrint(alloc, "Exit code {d}", .{code}),
+        .signal => |signal| try fmt_rt.allocPrint(alloc, "Signal {d}", .{signal}),
         .timed_out => try alloc.dupe(u8, "Timed out"),
         .output_capture_failed => try alloc.dupe(u8, "Output capture failed"),
     };

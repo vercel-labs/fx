@@ -72,7 +72,7 @@ pub fn Runtime(comptime App: type) type {
             state.answer = saved;
             app.model_cache.adoptSavedTokenPass(saved);
             applyStartModel(app) catch |err| {
-                debug_trace.logf("token_pass", "start model not applied source=saved err={s}", .{@errorName(err)});
+                debug_trace.logf("token_pass", "start model not applied source=saved err={t}", .{err});
             };
 
             const input: gateway_provider.CreditsLookupInput = .{
@@ -81,7 +81,7 @@ pub fn Runtime(comptime App: type) type {
                 .tenant = credential.gateway_team,
             };
             _ = state.lookup.start(gatewayCredits(app), input, null, 0) catch |err| {
-                debug_trace.logf("token_pass", "check start failed err={s}", .{@errorName(err)});
+                debug_trace.logf("token_pass", "check start failed err={t}", .{err});
                 settleStart(app);
                 return;
             };
@@ -260,10 +260,10 @@ pub fn Runtime(comptime App: type) type {
             if (app.model_cache.tokenPassStatus() == .active or !token_pass_team.catalogAnswers()) return;
             record(app, .has_pass, token_pass_team.catalog_source);
             applyStartModel(app) catch |err| {
-                debug_trace.logf("token_pass", "start model not applied source=catalog err={s}", .{@errorName(err)});
+                debug_trace.logf("token_pass", "start model not applied source=catalog err={t}", .{err});
             };
             noteStartModel(app) catch |err| {
-                debug_trace.logf("token_pass", "start model notice not written source=catalog err={s}", .{@errorName(err)});
+                debug_trace.logf("token_pass", "start model notice not written source=catalog err={t}", .{err});
             };
         }
 

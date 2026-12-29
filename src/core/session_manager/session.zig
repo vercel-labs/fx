@@ -2246,7 +2246,7 @@ pub const Page = struct {
     /// Reading stopped at a damaged line: nothing past it can be trusted.
     damaged: bool,
 
-    pub fn deinit(page: *Page) void {
+    pub noinline fn deinit(page: *Page) void {
         page.arena.deinit();
     }
 };

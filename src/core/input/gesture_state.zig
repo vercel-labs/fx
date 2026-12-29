@@ -1,7 +1,7 @@
 const std = @import("std");
 
 pub const ctrl_c_exit_window_ms: i64 = 3000;
-const escape_clear_window_ms: i64 = 500;
+pub const escape_clear_window_ms: i64 = 500;
 pub const escape_interrupt_window_ms: i64 = 1000;
 
 pub const State = struct {

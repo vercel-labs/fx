@@ -211,12 +211,12 @@ fn deleteFromProfile() host.SecretStoreWriteError!bool {
 }
 
 fn writeFailed(step: []const u8, err: anyerror) host.SecretStoreWriteError {
-    debug_trace.logf("gemini_api_key", "store failed step={s} err={s}", .{ step, @errorName(err) });
+    debug_trace.logf("gemini_api_key", "store failed step={s} err={t}", .{ step, err });
     return error.StoredKeyWriteFailed;
 }
 
 fn writeUnsupported(step: []const u8, err: anyerror) host.SecretStoreWriteError {
-    debug_trace.logf("gemini_api_key", "store refused step={s} err={s}", .{ step, @errorName(err) });
+    debug_trace.logf("gemini_api_key", "store refused step={s} err={t}", .{ step, err });
     return error.StoredKeyUnsupportedForKeychain;
 }
 

@@ -105,7 +105,7 @@ pub const LaunchCompletion = struct {
         var next: std.heap.ArenaAllocator = .init(alloc);
         const entries = build(alloc, next.allocator(), home, workspace_root, defaults) catch |err| {
             next.deinit();
-            debug_trace.logf("profile", "launch listing failed err={s}", .{@errorName(err)});
+            debug_trace.logf("profile", "launch listing failed err={t}", .{err});
             return false;
         };
         if (self.arena) |*old| old.deinit();
