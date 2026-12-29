@@ -511,7 +511,7 @@ test "approval wheel keeps scrolling a committed command review after review syn
     try std.testing.expect(app.shell.render_requests.hasReason(.modal));
 }
 
-test "handlePermissionAction withdraws answered approval before waking worker" {
+test "handlePermissionActionBounded withdraws answered approval before waking worker" {
     const Event = enum { withdraw, submit };
     const OrderLog = struct {
         items: [4]Event = undefined,
@@ -571,7 +571,10 @@ test "handlePermissionAction withdraws answered approval before waking worker" {
         .label = "shell ls",
     }));
 
-    try std.testing.expect(try ApprovalRuntime(OrderApp).handlePermissionAction(&app, &app.main_agent, .deny));
+    try std.testing.expectEqual(
+        edit_contract.ByteResult.consumed,
+        try ApprovalRuntime(OrderApp).handlePermissionActionBounded(&app, &app.main_agent, .deny, 4096),
+    );
     try std.testing.expectEqual(@as(usize, 2), log.len);
     try std.testing.expectEqual(Event.withdraw, log.items[0]);
     try std.testing.expectEqual(Event.submit, log.items[1]);
