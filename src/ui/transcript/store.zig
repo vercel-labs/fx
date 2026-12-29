@@ -80,8 +80,13 @@ fn hasNotebookField(comptime Shell: type, comptime name: []const u8) bool {
 /// no live tail previews, and an invalid commit state.
 pub fn readOnlyPreparationView(self: anytype, include_assistant_tail: bool) @TypeOf(self.*) {
     const Runtime = @TypeOf(self.*);
-    var view: Runtime = .{};
+    var view: Runtime = undefined;
     if (comptime @hasDecl(Runtime, "adoptTranscriptView")) {
+        if (comptime @hasDecl(Runtime, "initInto")) {
+            view.initInto();
+        } else {
+            view = .{};
+        }
         view.adoptTranscriptView(self);
     } else {
         view = self.*;
@@ -2527,19 +2532,31 @@ fn cloneMutationState(self: anytype, alloc: Allocator) !@TypeOf(self.*) {
 
 fn cloneMutationStateCompacting(self: anytype, alloc: Allocator, compaction: ?*TrimmedCompaction) !@TypeOf(self.*) {
     const Runtime = @TypeOf(self.*);
-    var shadow: Runtime = .{ .notebook = .{
-        .entries = .empty,
-        .command_output_blocks = .empty,
-        .tool_details = .empty,
-        .transcript = .empty,
-        .next_entry_id = self.notebook.next_entry_id,
-        .last_rendered_cols = self.notebook.last_rendered_cols,
-        .transcript_cache_origin_untrimmed = self.notebook.transcript_cache_origin_untrimmed,
-        .max_transcript_bytes = self.notebook.max_transcript_bytes,
-        .command_output_display = self.notebook.command_output_display,
-        .replaceable_last_line = self.notebook.replaceable_last_line,
-        .replaceable_start = self.notebook.replaceable_start,
-    } };
+    var shadow: Runtime = undefined;
+    if (comptime @hasDecl(Runtime, "initInto")) {
+        shadow.initInto();
+        shadow.notebook.next_entry_id = self.notebook.next_entry_id;
+        shadow.notebook.last_rendered_cols = self.notebook.last_rendered_cols;
+        shadow.notebook.transcript_cache_origin_untrimmed = self.notebook.transcript_cache_origin_untrimmed;
+        shadow.notebook.max_transcript_bytes = self.notebook.max_transcript_bytes;
+        shadow.notebook.command_output_display = self.notebook.command_output_display;
+        shadow.notebook.replaceable_last_line = self.notebook.replaceable_last_line;
+        shadow.notebook.replaceable_start = self.notebook.replaceable_start;
+    } else {
+        shadow = .{ .notebook = .{
+            .entries = .empty,
+            .command_output_blocks = .empty,
+            .tool_details = .empty,
+            .transcript = .empty,
+            .next_entry_id = self.notebook.next_entry_id,
+            .last_rendered_cols = self.notebook.last_rendered_cols,
+            .transcript_cache_origin_untrimmed = self.notebook.transcript_cache_origin_untrimmed,
+            .max_transcript_bytes = self.notebook.max_transcript_bytes,
+            .command_output_display = self.notebook.command_output_display,
+            .replaceable_last_line = self.notebook.replaceable_last_line,
+            .replaceable_start = self.notebook.replaceable_start,
+        } };
+    }
     shadow.adoptTranscriptView(self);
     errdefer shadow.deinit(alloc);
     if (comptime hasNotebookField(Runtime, "command_output_block_cap")) {

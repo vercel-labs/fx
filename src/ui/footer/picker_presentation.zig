@@ -840,12 +840,18 @@ fn displayMentionName(mention: []const u8) []const u8 {
     return if (mention.len >= 2 and mention[0] == '"' and mention[mention.len - 1] == '"') mention[1 .. mention.len - 1] else mention;
 }
 
+fn agentHandleSuffixWidth(agent: mention_picker.AgentRow) usize {
+    if (!agent.kind.isPeer() or agent.handle.len == 0) return 0;
+    return 2 + row_text.terminalSafeSingleLineWidth(agent.handle);
+}
+
 /// Computes shared column widths for `groups` after terminal-safe single-line
 /// encoding (RULES S8).
 pub fn agentColumns(groups: []const []const mention_picker.AgentRow) AgentColumns {
     var columns: AgentColumns = .{};
     for (groups) |rows| for (rows) |agent| {
-        columns.name = @max(columns.name, @min(row_text.terminalSafeSingleLineWidth(displayMentionName(agent.mention)), max_agent_name_cells));
+        const base_name = @min(row_text.terminalSafeSingleLineWidth(displayMentionName(agent.mention)), max_agent_name_cells);
+        columns.name = @max(columns.name, base_name + agentHandleSuffixWidth(agent));
         columns.folder = @max(columns.folder, @min(row_text.terminalSafeSingleLineWidth(agent.folder), max_agent_folder_cells));
         columns.state = @max(columns.state, row_text.terminalSafeSingleLineWidth(agent.state));
         if (agent.full_access_mismatch) columns.badge = full_access_badge.len;
@@ -894,7 +900,28 @@ pub fn composeAgentPickerOptionRow(alloc: Allocator, start_col: u16, agent: ment
     if (fitted.name > 0) {
         try row_text.appendSpacesToColumn(alloc, &line, name_start);
         try line.appendSlice(alloc, style);
-        try row_text.appendTerminalSafeSingleLine(alloc, &line, displayMentionName(agent.mention), fitted.name);
+        const suffix_w = agentHandleSuffixWidth(agent);
+        if (suffix_w > 0) {
+            const handle_w = suffix_w - 2;
+            const handle_style = if (selected) ui_render.selected_completion_style else ui_render.dim_style;
+            if (fitted.name > suffix_w) {
+                try row_text.appendTerminalSafeSingleLine(alloc, &line, displayMentionName(agent.mention), fitted.name - suffix_w);
+                try line.appendSlice(alloc, ui_render.reset_style);
+                try line.appendSlice(alloc, handle_style);
+                try line.appendSlice(alloc, " @");
+                try row_text.appendTerminalSafeSingleLine(alloc, &line, agent.handle, handle_w);
+            } else {
+                // Keep the stable `@handle` visible when a narrow pane cannot fit both.
+                try line.appendSlice(alloc, ui_render.reset_style);
+                try line.appendSlice(alloc, handle_style);
+                try line.append(alloc, '@');
+                if (fitted.name > 1) {
+                    try row_text.appendTerminalSafeSingleLine(alloc, &line, agent.handle, fitted.name - 1);
+                }
+            }
+        } else {
+            try row_text.appendTerminalSafeSingleLine(alloc, &line, displayMentionName(agent.mention), fitted.name);
+        }
         try line.appendSlice(alloc, ui_render.reset_style);
     }
 
@@ -3586,4 +3613,20 @@ test "agentColumns and composeAgentPickerOptionRow strip surrounding quotes from
     defer row.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, row.items, "release notes") != null);
     try std.testing.expect(std.mem.findScalar(u8, row.items, '"') == null);
+}
+
+test "composeAgentPickerOptionRow keeps deterministic @handle visible beside mutable peer titles" {
+    const alloc = std.testing.allocator;
+    const rows = [_]mention_picker.AgentRow{
+        .{ .id = "p1", .mention = "\"very long mutable peer title here\"", .handle = "round-yak", .kind = .peer, .folder = "", .state = "" },
+    };
+    const cols = agentColumns(&.{&rows});
+    var wide = try composeAgentPickerOptionRow(alloc, 1, rows[0], cols, false, 80);
+    defer wide.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, wide.items, "very long mutable") != null);
+    try std.testing.expect(std.mem.find(u8, wide.items, "@round-yak") != null);
+
+    var narrow = try composeAgentPickerOptionRow(alloc, 1, rows[0], cols, false, 18);
+    defer narrow.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, narrow.items, "@round-yak") != null);
 }

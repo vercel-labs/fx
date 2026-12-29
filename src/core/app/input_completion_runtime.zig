@@ -481,8 +481,8 @@ pub fn CompletionRuntime(comptime App: type) type {
                     => {
                         debug_trace.logf(
                             "prompt_history",
-                            "event=recall_rejected err={s}",
-                            .{@errorName(err)},
+                            "event=recall_rejected err={t}",
+                            .{err},
                         );
                         return;
                     },
@@ -589,7 +589,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (comptime !@hasDecl(@TypeOf(app.mcp), "fitHostMenuWindow")) return;
             if (!app.mcp.hostMenuActive()) return;
             const budget = inlineMenuRowBudget(app, agent, mcp_host_menu_presentation.max_inline_rows) catch |err| {
-                debug_trace.logf("mcp", "MCP menu kept its last window err={s}", .{@errorName(err)});
+                debug_trace.logf("mcp", "MCP menu kept its last window err={t}", .{err});
                 return;
             };
             app.mcp.fitHostMenuWindow(mcp_host_menu_presentation.serverWindow(budget));
@@ -1274,7 +1274,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             else
                 app.fileCompletions(decoded, &results, &spans, &paths);
             const count = lookup catch |err| {
-                debug_trace.logf("input", "file picker preparation failed err={s}", .{@errorName(err)});
+                debug_trace.logf("input", "file picker preparation failed err={t}", .{err});
                 state.stage(app.alloc, source, .unavailable, null);
                 return;
             };
@@ -1284,7 +1284,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                 .idle, .ready => .empty,
             };
             const rows = file_completion_state.Rows.copy(app.alloc, results[0..count]) catch |err| {
-                debug_trace.logf("input", "file picker result copy failed err={s}", .{@errorName(err)});
+                debug_trace.logf("input", "file picker result copy failed err={t}", .{err});
                 state.stage(app.alloc, source, .unavailable, null);
                 return;
             };
@@ -1411,10 +1411,13 @@ pub fn CompletionRuntime(comptime App: type) type {
                 const folder_base = std.Io.Dir.path.basename(peer.folder);
                 const folder_label = if (same_folder) "" else if (folder_base.len > 0) folder_base else peer.folder;
                 const state_label = if (std.mem.eql(u8, peer.state_label, "idle")) "" else peer.state_label;
-                const title = if (intercom.isUsableTitle(peer.title) and !std.mem.eql(u8, mention, peer.handle)) "" else peer.title;
+                const using_title = intercom.isUsableTitle(peer.title) and !std.mem.eql(u8, mention, peer.handle);
+                const title = if (using_title) "" else peer.title;
+                const handle = if (using_title) peer.handle else "";
                 picker.agent_rows.append(app.alloc, .{
                     .id = peer.id,
                     .mention = mention,
+                    .handle = handle,
                     .kind = .peer,
                     .folder = folder_label,
                     .same_folder = same_folder,

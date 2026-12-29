@@ -1730,11 +1730,11 @@ pub const SignInRuntime = struct {
         const state: SignInState = if (self.attempt == attempt) self.state else .cancelled;
         switch (failedSaveEnd(state, attempt.cancelled())) {
             .cancelled => {
-                debug_trace.logf("auth", "sign-in discarded session after cancel err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "sign-in discarded session after cancel err={t}", .{err});
                 attempt.keepDiscardedCompletion(completion);
             },
             .failed => {
-                debug_trace.logf("auth", "sign-in session save failed err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "sign-in session save failed err={t}", .{err});
                 self.failure = signInPersistenceError(err);
                 self.state = .failed;
                 self.state_changed.broadcast(io_mod.getIo());
@@ -1748,8 +1748,8 @@ pub const SignInRuntime = struct {
         if (!self.currentLocked(attempt)) {
             debug_trace.logf(
                 "auth",
-                "sign-in suppressed post-cancel failure err={s} state={t}",
-                .{ @errorName(err), self.state },
+                "sign-in suppressed post-cancel failure err={t} state={t}",
+                .{ err, self.state },
             );
             return;
         }
@@ -1897,7 +1897,7 @@ fn dropUnsavedLogin(
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (cancel_flag.load(.seq_cst)) return;
         const kept = pending_revocation.retryable(err) and pending_revocation.keepUnleased(alloc, .fx_login, keptTokens(selection.session.?));
-        debug_trace.logf("auth", "unsaved new login not revoked err={s} kept={}", .{ @errorName(err), kept });
+        debug_trace.logf("auth", "unsaved new login not revoked err={t} kept={}", .{ err, kept });
         sign_in_trace.record(kind, true, "outcome=revoke_failed", .{});
     };
     var session = selection.session.?;
@@ -2069,6 +2069,7 @@ pub fn runLogin(
     url_opener: host.UrlOpener,
     check: LoginCheck,
 ) !void {
+    @branchHint(.cold);
     // A hung-up terminal ends the sign-in before any request or address (`tests/tla/drivers/cli_hangup/cli_hangup.test.ts` "fx login vercel with stdin hung up and stdout captured prints no address and makes no request").
     try failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
     var prepared = try prepareLogin(alloc, transport);
@@ -2148,7 +2149,7 @@ pub fn runLogin(
     }
 
     oauth_session.saveNewSession(alloc, session) catch |err| {
-        debug_trace.logf("auth", "sign-in session save failed err={s}", .{@errorName(err)});
+        debug_trace.logf("auth", "sign-in session save failed err={t}", .{err});
         return signInPersistenceError(err);
     };
 }
@@ -2201,7 +2202,7 @@ fn checkBeforeReplacing(
 /// (`pending_revocation.keepUnleased`).
 fn keepUnsavedLogin(alloc: Allocator, token: *const oauth.TokenSet, issuer: []const u8, client_id: []const u8, err: anyerror) void {
     const refresh = token.refresh_token orelse {
-        debug_trace.logf("auth", "sign-in stopped before save err={s} kept=false reason=no_refresh_token", .{@errorName(err)});
+        debug_trace.logf("auth", "sign-in stopped before save err={t} kept=false reason=no_refresh_token", .{err});
         return;
     };
     const kept = pending_revocation.keepUnleased(alloc, .fx_login, .{
@@ -2210,13 +2211,13 @@ fn keepUnsavedLogin(alloc: Allocator, token: *const oauth.TokenSet, issuer: []co
         .issuer = issuer,
         .client_id = client_id,
     });
-    debug_trace.logf("auth", "sign-in stopped before save err={s} kept={}", .{ @errorName(err), kept });
+    debug_trace.logf("auth", "sign-in stopped before save err={t} kept={}", .{ err, kept });
 }
 
 /// `keepUnsavedLogin` for a login that is already a session.
 fn keepUnsavedSession(alloc: Allocator, session: oauth_session.Session, err: anyerror) void {
     const kept = pending_revocation.keepUnleased(alloc, .fx_login, keptTokens(session));
-    debug_trace.logf("auth", "sign-in stopped before save err={s} kept={}", .{ @errorName(err), kept });
+    debug_trace.logf("auth", "sign-in stopped before save err={t} kept={}", .{ err, kept });
 }
 
 /// Why fx kept the saved fx login and did not save a new one, with the team
@@ -2265,7 +2266,7 @@ const SavedLogin = struct {
 /// trace says why a login starts on the first team, without naming the team.
 fn savedLogin(alloc: Allocator, teams: []const Team) SavedLogin {
     var saved = oauth_session.load(alloc) catch |err| {
-        debug_trace.logf("auth", "saved login not read for the team choice err={s}", .{@errorName(err)});
+        debug_trace.logf("auth", "saved login not read for the team choice err={t}", .{err});
         return .{ .present = true, .team = keptTeamStart(alloc, teams) };
     };
     defer if (saved) |*session| session.deinit(alloc);
@@ -2518,7 +2519,7 @@ fn logoutLocallyImpl(alloc: Allocator, forget_token_pass: bool) LogoutError!Loca
         if (mutation.forgetTeam()) |forgotten| {
             if (forgotten) debug_trace.logf("auth", "kept team forgotten reason=logout", .{});
         } else |err| {
-            debug_trace.logf("auth", "kept team not forgotten err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "kept team not forgotten err={t}", .{err});
         }
         break :blk deleted;
     };
@@ -2959,7 +2960,7 @@ fn fetchTeamsForSignIn(
         // The wasm host's error set has no `Cancelled`, so compare as `anyerror`.
         const any_err: anyerror = err;
         if (any_err == error.OutOfMemory or any_err == error.Cancelled) return err;
-        debug_trace.logf("auth", "sign-in team list not loaded err={s}", .{@errorName(err)});
+        debug_trace.logf("auth", "sign-in team list not loaded err={t}", .{err});
         return error.TeamRequestFailed;
     };
 }
