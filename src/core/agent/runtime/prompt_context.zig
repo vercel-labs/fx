@@ -77,7 +77,7 @@ pub fn estimateOf(cost: RequestCost) types.RequestEstimate {
         .estimated_input_tokens = cost.estimated_input_tokens,
         .image_identity = cost.image_identity,
         .image_order = cost.image_order,
-        .opaque_bytes = cost.opaque_bytes,
+        .opaque_bytes = if (cost.opaque_bytes) |b| b else null,
     };
 }
 
@@ -268,7 +268,7 @@ pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: strea
             for (message.content.parts) |part| {
                 const single: OpaqueSpan = if (parsed.value.messages == null) .{} else if (std.mem.eql(u8, part.type, "thinking")) part.signature else if (std.mem.eql(u8, part.type, "redacted_thinking") and part.data != null and part.data.? == .bare) part.data.?.bare else .{};
                 const mask: u8 = if (parsed.value.prompt != null and !std.mem.eql(u8, part.type, "reasoning")) part.providerOptions.thought_mask else 0xff;
-                for (if (parsed.value.prompt != null and (std.mem.eql(u8, part.type, "reasoning") or std.mem.eql(u8, part.type, "text") or std.mem.eql(u8, part.type, "tool-call"))) part.providerOptions.spans[0..part.providerOptions.len] else (&single)[0..1], 0..) |span, i| if ((mask & (@as(u8, 1) << @intCast(i))) != 0) skipOpaque(body, &estimator, &cursor, span.start, span.end, &opaque_bytes);
+                for (if (parsed.value.prompt != null) part.providerOptions.spans[0..part.providerOptions.len] else (&single)[0..1], 0..) |span, i| if ((mask & (@as(u8, 1) << @intCast(i))) != 0) skipOpaque(body, &estimator, &cursor, span.start, span.end, &opaque_bytes);
             }
             if (parsed.value.messages != null) for (message.reasoning_details orelse &.{}) |d|
                 for (if (d.data.start <= d.signature.start) [2]OpaqueSpan{ d.data, d.signature } else .{ d.signature, d.data }) |span| if (span.start == d.signature.start or std.mem.eql(u8, d.type, "reasoning.encrypted")) skipOpaque(body, &estimator, &cursor, span.start, span.end, &opaque_bytes);
