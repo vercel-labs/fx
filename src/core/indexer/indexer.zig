@@ -214,21 +214,12 @@ const TrackedFilesReason = enum {
 };
 
 /// Tracked non-gitlink file paths relative to the workspace root, read without
-/// following symlinks. Call `deinit` to release all memory.
+/// following symlinks. Memory belongs to the arena passed to `trackedFiles`.
 const TrackedFiles = struct {
-    alloc: Allocator,
-    arena: std.heap.ArenaAllocator,
-    index_bytes: []const u8 = &.{},
     paths: std.StringHashMapUnmanaged(void) = .empty,
 
     pub fn contains(self: *const TrackedFiles, rel_path: []const u8) bool {
         return self.paths.contains(rel_path);
-    }
-
-    pub fn deinit(self: *TrackedFiles) void {
-        self.alloc.free(self.index_bytes);
-        self.arena.deinit();
-        self.* = undefined;
     }
 };
 
@@ -248,8 +239,8 @@ fn checkDotGitEntry(dir: std.Io.Dir) ?TrackedFilesReason {
 /// Reads tracked non-gitlink file paths for the absolute `workspace_root` without
 /// following symlinks, adjusted by the repository subdirectory prefix when present.
 /// A valid, contained repository with no `.git/index` yet returns `.readable` with an
-/// empty set. On `.readable`, the caller frees the result with `deinit`.
-pub fn trackedFiles(alloc: Allocator, workspace_root: []const u8) Allocator.Error!TrackedFilesOutcome {
+/// empty set. Scratch and result memory (including the index bytes) belong to `arena`.
+pub fn trackedFiles(arena: Allocator, workspace_root: []const u8) Allocator.Error!TrackedFilesOutcome {
     const io = io_mod.getIo();
     if (!std.Io.Dir.path.isAbsolute(workspace_root)) return .{ .unreadable = .root_unavailable };
     var root_dir = io_mod.openDirAbsoluteNoFollow(workspace_root, .{}) catch
@@ -257,10 +248,7 @@ pub fn trackedFiles(alloc: Allocator, workspace_root: []const u8) Allocator.Erro
     defer root_dir.close(io);
     if (checkDotGitEntry(root_dir)) |reason| return .{ .unreadable = reason };
 
-    var scratch_state = std.heap.ArenaAllocator.init(alloc);
-    defer scratch_state.deinit();
-    const scratch = scratch_state.allocator();
-    const found = (layout.discover(scratch, workspace_root) catch |err| switch (err) {
+    const found = (layout.discover(arena, workspace_root) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidGitFile => return .{ .unreadable = .invalid_git_file },
     }) orelse return .{ .unreadable = .no_repo };
@@ -280,27 +268,19 @@ pub fn trackedFiles(alloc: Allocator, workspace_root: []const u8) Allocator.Erro
     };
     defer git_dir.close(io);
 
-    var context = try git_config.Context.fromEnvironment(scratch, found);
+    var context = try git_config.Context.fromEnvironment(arena, found);
     context.no_system = true;
     context.global_override = "/dev/null";
-    const loaded = try git_config.loadAllContained(scratch, &context, found.worktree_root, wt_dir);
-    const settings = try git_config.ignoreSettings(scratch, loaded, &context);
+    const loaded = try git_config.loadAllContained(arena, &context, found.worktree_root, wt_dir);
+    const settings = try git_config.ignoreSettings(arena, loaded, &context);
     const clean_cfg = loaded.unavailable.len == 0 and settings.invalid.len == 0;
     const hash: git_index.HashFormat = if (clean_cfg and settings.object_format == .sha256) .sha256 else .sha1;
 
-    var result_arena = std.heap.ArenaAllocator.init(alloc);
-    var keep = false;
-    defer if (!keep) result_arena.deinit();
-    const arena = result_arena.allocator();
-    const index = switch (try git_index.readContained(arena, alloc, git_dir, hash, git_index.max_index_bytes)) {
-        .missing => {
-            keep = true;
-            return .{ .readable = .{ .alloc = alloc, .arena = result_arena } };
-        },
+    const index = switch (try git_index.readContained(arena, arena, git_dir, hash, git_index.max_index_bytes)) {
+        .missing => return .{ .readable = .{} },
         .unavailable => return .{ .unreadable = .index_unavailable },
         .index => |parsed| parsed,
     };
-    errdefer alloc.free(index.data);
 
     var paths: std.StringHashMapUnmanaged(void) = .empty;
     try paths.ensureTotalCapacity(arena, @intCast(index.entries.len));
@@ -316,8 +296,7 @@ pub fn trackedFiles(alloc: Allocator, workspace_root: []const u8) Allocator.Erro
             continue;
         paths.putAssumeCapacity(rel, {});
     }
-    keep = true;
-    return .{ .readable = .{ .alloc = alloc, .arena = result_arena, .index_bytes = index.data, .paths = paths } };
+    return .{ .readable = .{ .paths = paths } };
 }
 
 const RepoFiltersError = error{ OutOfMemory, RepoConfigUnavailable };
@@ -762,8 +741,7 @@ fn classifyGlobalIgnoreFuzz(a: Allocator, root: []const u8, repo: []const u8, ra
 }
 
 test "trackedFiles reads contained sha1 and sha256 indexes and rejects unsafe repositories" {
-    const alloc = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var tmp = std.testing.tmpDir(.{});
@@ -774,12 +752,8 @@ test "trackedFiles reads contained sha1 and sha256 indexes and rejects unsafe re
 
     // Fresh repo without .git/index is readable with 0 entries.
     try makeTestRepo(d, "fresh");
-    switch (try trackedFiles(alloc, try pjoin(arena, &.{ root, "fresh" }))) {
-        .readable => |val| {
-            var tf = val;
-            defer tf.deinit();
-            try std.testing.expect(!tf.contains("a.txt"));
-        },
+    switch (try trackedFiles(arena, try pjoin(arena, &.{ root, "fresh" }))) {
+        .readable => |tf| try std.testing.expect(!tf.contains("a.txt")),
         .unreadable => return error.TestUnexpectedResult,
     }
 
@@ -794,10 +768,8 @@ test "trackedFiles reads contained sha1 and sha256 indexes and rejects unsafe re
     }, "");
     try writeTestFile(d, "repo/.git/index", idx);
     try d.createDirPath(std.testing.io, "repo/sub");
-    switch (try trackedFiles(alloc, try pjoin(arena, &.{ root, "repo" }))) {
-        .readable => |val| {
-            var tf = val;
-            defer tf.deinit();
+    switch (try trackedFiles(arena, try pjoin(arena, &.{ root, "repo" }))) {
+        .readable => |tf| {
             try std.testing.expect(tf.contains("a.txt"));
             try std.testing.expect(tf.contains("link.txt"));
             try std.testing.expect(tf.contains("sub/b.txt"));
@@ -806,10 +778,8 @@ test "trackedFiles reads contained sha1 and sha256 indexes and rejects unsafe re
         },
         .unreadable => return error.TestUnexpectedResult,
     }
-    switch (try trackedFiles(alloc, try pjoin(arena, &.{ root, "repo/sub" }))) {
-        .readable => |val| {
-            var tf = val;
-            defer tf.deinit();
+    switch (try trackedFiles(arena, try pjoin(arena, &.{ root, "repo/sub" }))) {
+        .readable => |tf| {
             try std.testing.expect(tf.contains("b.txt"));
             try std.testing.expect(!tf.contains("a.txt"));
             try std.testing.expect(!tf.contains("c.txt"));
@@ -821,12 +791,8 @@ test "trackedFiles reads contained sha1 and sha256 indexes and rejects unsafe re
     try makeTestRepo(d, "badcfg");
     try writeTestFile(d, "badcfg/.git/config", "[broken\n");
     try writeTestFile(d, "badcfg/.git/index", idx);
-    switch (try trackedFiles(alloc, try pjoin(arena, &.{ root, "badcfg" }))) {
-        .readable => |val| {
-            var tf = val;
-            defer tf.deinit();
-            try std.testing.expect(tf.contains("a.txt"));
-        },
+    switch (try trackedFiles(arena, try pjoin(arena, &.{ root, "badcfg" }))) {
+        .readable => |tf| try std.testing.expect(tf.contains("a.txt")),
         .unreadable => return error.TestUnexpectedResult,
     }
 
@@ -835,40 +801,36 @@ test "trackedFiles reads contained sha1 and sha256 indexes and rejects unsafe re
     try writeTestFile(d, "sha256/.git/config", "[extensions]\nobjectformat = sha256\n[core]\nexcludesfile = ../out\n");
     const idx256 = try git_index.buildForTest(arena, 2, .sha256, &.{.{ .path = "s256.txt" }}, "");
     try writeTestFile(d, "sha256/.git/index", idx256);
-    switch (try trackedFiles(alloc, try pjoin(arena, &.{ root, "sha256" }))) {
-        .readable => |val| {
-            var tf = val;
-            defer tf.deinit();
-            try std.testing.expect(tf.contains("s256.txt"));
-        },
+    switch (try trackedFiles(arena, try pjoin(arena, &.{ root, "sha256" }))) {
+        .readable => |tf| try std.testing.expect(tf.contains("s256.txt")),
         .unreadable => return error.TestUnexpectedResult,
     }
 
     // Corrupt index, symlinked index, symlinked .git, external gitdir, invalid .git, non-repo.
     try makeTestRepo(d, "corrupt");
     try writeTestFile(d, "corrupt/.git/index", "DIRC bad");
-    try std.testing.expectEqual(TrackedFilesReason.index_unavailable, (try trackedFiles(alloc, try pjoin(arena, &.{ root, "corrupt" }))).unreadable);
+    try std.testing.expectEqual(TrackedFilesReason.index_unavailable, (try trackedFiles(arena, try pjoin(arena, &.{ root, "corrupt" }))).unreadable);
 
     try makeTestRepo(d, "symidx");
     try d.symLink(std.testing.io, "../../repo/.git/index", "symidx/.git/index", .{});
-    try std.testing.expectEqual(TrackedFilesReason.index_unavailable, (try trackedFiles(alloc, try pjoin(arena, &.{ root, "symidx" }))).unreadable);
+    try std.testing.expectEqual(TrackedFilesReason.index_unavailable, (try trackedFiles(arena, try pjoin(arena, &.{ root, "symidx" }))).unreadable);
 
     try d.createDirPath(std.testing.io, "symgit");
     try d.symLink(std.testing.io, "../repo/.git", "symgit/.git", .{});
-    try std.testing.expectEqual(TrackedFilesReason.git_entry_unsafe, (try trackedFiles(alloc, try pjoin(arena, &.{ root, "symgit" }))).unreadable);
+    try std.testing.expectEqual(TrackedFilesReason.git_entry_unsafe, (try trackedFiles(arena, try pjoin(arena, &.{ root, "symgit" }))).unreadable);
 
     try writeTestFile(d, "extgit/.git", "gitdir: ../repo/.git\n");
-    try std.testing.expectEqual(TrackedFilesReason.git_dir_uncontained, (try trackedFiles(alloc, try pjoin(arena, &.{ root, "extgit" }))).unreadable);
+    try std.testing.expectEqual(TrackedFilesReason.git_dir_uncontained, (try trackedFiles(arena, try pjoin(arena, &.{ root, "extgit" }))).unreadable);
 
     try writeTestFile(d, "badgit/.git", "not a gitdir\n");
-    try std.testing.expectEqual(TrackedFilesReason.invalid_git_file, (try trackedFiles(alloc, try pjoin(arena, &.{ root, "badgit" }))).unreadable);
+    try std.testing.expectEqual(TrackedFilesReason.invalid_git_file, (try trackedFiles(arena, try pjoin(arena, &.{ root, "badgit" }))).unreadable);
 
     const real_tmp = try io_mod.realpathAlloc(arena, "/tmp");
     if ((try layout.discover(arena, real_tmp)) == null) {
-        try std.testing.expectEqual(TrackedFilesReason.no_repo, (try trackedFiles(alloc, real_tmp)).unreadable);
+        try std.testing.expectEqual(TrackedFilesReason.no_repo, (try trackedFiles(arena, real_tmp)).unreadable);
     }
 
-    try std.testing.expectEqual(TrackedFilesReason.root_unavailable, (try trackedFiles(alloc, "relative")).unreadable);
+    try std.testing.expectEqual(TrackedFilesReason.root_unavailable, (try trackedFiles(arena, "relative")).unreadable);
 }
 
 fn classifyIgnoreFuzz(raw: []const u8) IgnoreFiles {

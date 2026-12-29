@@ -307,9 +307,7 @@ fn listTree(repo: Repo, options: Options) sandbox.Error!Listing {
         const src = ignoreSourceKind(listing.excludes.unavailable, scanned.tree.ignore_unavailable);
         var omitted_untracked: usize = 0;
         switch (try indexer.trackedFiles(ctx.alloc, ctx.repo_root)) {
-            .readable => |tracked_val| {
-                var tracked = tracked_val;
-                defer tracked.deinit();
+            .readable => |tracked| {
                 index_readable = true;
                 for (scanned.tree.entries) |entry| {
                     if (entry.kind != .file) continue;
