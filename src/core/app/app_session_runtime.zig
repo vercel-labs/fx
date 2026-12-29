@@ -7492,7 +7492,8 @@ pub fn Runtime(comptime App: type) type {
             };
             const visit = try replayResumedHistoryToSink(app, agent, &sink, history, &labels);
             try projection.finalize();
-            var scratch: transcript_runtime.TranscriptRuntime = .{};
+            var scratch: transcript_runtime.TranscriptRuntime = undefined;
+            transcript_runtime.TranscriptRuntime.initInto(&scratch);
             defer scratch.deinit(app.alloc);
             // The install prepares history for the screen's width, so the
             // scratch takes the screen's view before anything reads it.
@@ -7501,7 +7502,8 @@ pub fn Runtime(comptime App: type) type {
             // replay is installed, as main's resume does.
             try scratch.setTranscriptWindowSaved(app.alloc, agent.session_persistence.v2 != null);
             try app.installResumeProjectionInto(agent, &projection, &scratch, visit.holds_previous_cycle);
-            var slot: transcript_runtime.TranscriptSlot = .{};
+            var slot: transcript_runtime.TranscriptSlot = undefined;
+            transcript_runtime.TranscriptRuntime.initSlotInto(&slot);
             scratch.swapSlot(&slot);
             app.shell.swapSlot(&slot);
             transcript_runtime.TranscriptRuntime.deinitSlot(&slot, app.alloc);

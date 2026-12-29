@@ -419,7 +419,7 @@ pub const Credential = struct {
         };
     }
 
-    pub fn deinit(self: *Credential, alloc: std.mem.Allocator) void {
+    pub noinline fn deinit(self: *Credential, alloc: std.mem.Allocator) void {
         secret.zeroAndFree(alloc, self.token);
         if (self.account_id) |account_id| alloc.free(account_id);
         if (self.team_id) |team| alloc.free(team);

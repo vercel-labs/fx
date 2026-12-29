@@ -37,6 +37,7 @@ const token_estimate = @import("../shared/token_estimate.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -624,6 +625,7 @@ fn earlierTokens(earlier: Compacted) usize {
 /// Its lists of turns and entries are allocated with `lists`. The result
 /// borrows the exact texts of the turns from `request` and `request.earlier`.
 fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Request, users: []const []const u8, model: Model, store: ?compacted_records.Store, fold: ?Fold, carried: *Carried) Error!Compacted {
+    @branchHint(.cold);
     const earlier: Compacted = request.earlier orelse .{};
 
     var scratch_state: std.heap.ArenaAllocator = .init(alloc);
@@ -671,7 +673,7 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
             error.SessionPersistenceUncertain => return error.SessionPersistenceUncertain,
             else => return error.StoreFailed,
         }).parts + 1;
-        const content = try scratch.print("P{d} part of the turn in progress; follows P{d}\n{s}", .{ open_part, before, turns[index].text });
+        const content = try fmt_rt.allocPrint(scratch, "P{d} part of the turn in progress; follows P{d}\n{s}", .{ open_part, before, turns[index].text });
         try saveRecord(scratch, saved, .{ .kind = .part, .number = open_part }, content);
     };
 
@@ -749,7 +751,7 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
             for (missing_turns, asked_turns) |*number, turn| number.* = turn.number;
             const prompt: Prompt = .{ .model = request.model, .system = system_text, .user = follow_up };
             if (askNotes(scratch, model, prompt, .{ .turns = missing_turns, .tools = known.tools }, so_far, highest_so_far)) |more| {
-                trace.log(false, "compaction notes follow-up: missing_turns={d} summary_missing={} noted={d} request_tokens={d} reply_bytes={d}", .{ asked_turns.len, summary_missing, more.written.noted.len, tokens(&.{ system_text, follow_up }), more.bytes });
+                trace.log(false, "compaction notes follow-up: missing_turns={d} summary_missing={s} noted={d} request_tokens={d} reply_bytes={d}", .{ asked_turns.len, if (summary_missing) "true" else "false", more.written.noted.len, tokens(&.{ system_text, follow_up }), more.bytes });
                 read = try merged(scratch, read, more.written);
             } else |err| switch (err) {
                 error.OutOfMemory => |fatal| return fatal,
@@ -778,7 +780,7 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
             trace.log(true, "no summary of L{d} was written, so its status and open entries stay in view count={d}", .{ folded.ledger, folded.pending.len });
             written.entries = try std.mem.concat(scratch, checkpoint.Entry, &.{ written.entries, folded.pending });
         };
-        trace.log(false, "compaction notes: turns_noted={d}/{d} tool_notes={d} tools={d} entries={d} earlier_bytes={d} reply_bytes={d} after_conversation={}", .{ written.works.len, known.turns.len + @intFromBool(known.open), written.tools.len, known.tools.len, written.entries.len, written.earlier.len, first.asked.bytes, first.after_conversation });
+        trace.log(false, "compaction notes: turns_noted={d}/{d} tool_notes={d} tools={d} entries={d} earlier_bytes={d} reply_bytes={d} after_conversation={s}", .{ written.works.len, known.turns.len + @intFromBool(known.open), written.tools.len, known.tools.len, written.entries.len, written.earlier.len, first.asked.bytes, if (first.after_conversation) "true" else "false" });
         if (read.unknown > 0 or read.repeated > 0 or counts.marked > 0) {
             trace.log(false, "compaction notes checked: unknown_notes={d} repeated_entries={d} marked={d} no_source={d} missing_ids={d} unfound_values={d} bad_replaces={d} unquoted_rules={d} failed_as_success={d}", .{
                 read.unknown,          read.repeated,       counts.marked,   counts.no_source,         counts.missing_ids,
@@ -1161,7 +1163,7 @@ fn prepare(arena: Allocator, turn: Turn, continued: ?checkpoint.OpenTurn, is_ope
 fn shownUsers(alloc: Allocator, turn: Prepared, saved: bool) Allocator.Error![]const []const u8 {
     const users = try alloc.dupe([]const u8, turn.users);
     if (turn.from_agent and saved and users.len > 0) {
-        users[0] = try alloc.dupe(u8, try clipped(alloc, users[0], max_agent_opener_bytes, try alloc.print("M{d}", .{turn.number})));
+        users[0] = try alloc.dupe(u8, try clipped(alloc, users[0], max_agent_opener_bytes, try fmt_rt.allocPrint(alloc, "M{d}", .{turn.number})));
     }
     return users;
 }
@@ -1382,7 +1384,7 @@ fn heading(alloc: Allocator, turn: Prepared, findable: bool) Allocator.Error!led
     const lines = try alloc.alloc([]const u8, turn.tools.len);
     for (lines, turn.tools) |*line, tool| {
         const index = if (tool.call) |call| try indexLine(alloc, call.arguments) else "";
-        line.* = try alloc.print("T{d} {s}: {s}", .{ tool.number, tool.name, try shortLine(alloc, index, max_findable_tool_bytes) });
+        line.* = try fmt_rt.allocPrint(alloc, "T{d} {s}: {s}", .{ tool.number, tool.name, try shortLine(alloc, index, max_findable_tool_bytes) });
     }
     result.tools = lines;
     return result;
@@ -1399,7 +1401,7 @@ fn shortLine(alloc: Allocator, text: []const u8, max: usize) Allocator.Error![]c
     try appendFlat(alloc, &line, text);
     const flat = std.mem.trim(u8, line.items, " ");
     if (flat.len <= max) return flat;
-    return alloc.print("{s}\u{2026}", .{std.mem.trimEnd(u8, flat[0..text_utils.utf8BackwardBoundary(flat, max)], " ")});
+    return fmt_rt.allocPrint(alloc, "{s}\u{2026}", .{std.mem.trimEnd(u8, flat[0..text_utils.utf8BackwardBoundary(flat, max)], " ")});
 }
 
 /// The saved file for one tool call: an index line, then its arguments and
@@ -1536,7 +1538,7 @@ fn appendFlat(alloc: Allocator, line: *std.ArrayList(u8), text: []const u8) Allo
 }
 
 fn savedOutputNote(alloc: Allocator, handle: []const u8) Allocator.Error![]const u8 {
-    return alloc.print("The whole result is saved as {s}; open it with read_tool_result.", .{handle});
+    return fmt_rt.allocPrint(alloc, "The whole result is saved as {s}; open it with read_tool_result.", .{handle});
 }
 
 /// Texts are clipped no shorter than this, or else only their note stays.
@@ -1696,9 +1698,9 @@ fn clipped(alloc: Allocator, text: []const u8, limit: usize, saved_in: []const u
     const head = text_utils.utf8BackwardBoundary(text, limit / 2);
     const tail = text_utils.utf8ForwardBoundary(text, text.len - limit / 2);
     const note = if (saved_in.len == 0)
-        try alloc.print("[{d} bytes left out here]", .{tail - head})
+        try fmt_rt.allocPrint(alloc, "[{d} bytes left out here]", .{tail - head})
     else
-        try alloc.print("[{d} bytes left out here; the whole text is saved in {s}]", .{ tail - head, saved_in });
+        try fmt_rt.allocPrint(alloc, "[{d} bytes left out here; the whole text is saved in {s}]", .{ tail - head, saved_in });
     if (note.len + 2 >= tail - head) return text;
     return std.mem.concat(alloc, u8, &.{ text[0..head], "\n", note, "\n", text[tail..] });
 }
@@ -1828,7 +1830,7 @@ fn clippedTurns(alloc: Allocator, compacted: Compacted, clip: usize) Allocator.E
 /// `turn` with its texts longer than `clip` bytes clipped, each note naming
 /// the saved turn when the session is `saved`.
 fn clippedTurn(alloc: Allocator, saved: bool, turn: checkpoint.Turn, clip: usize) Allocator.Error!checkpoint.Turn {
-    const saved_in = if (saved and turn.number > 0) try alloc.print("M{d}", .{turn.number}) else "";
+    const saved_in = if (saved and turn.number > 0) try fmt_rt.allocPrint(alloc, "M{d}", .{turn.number}) else "";
     const users = try alloc.alloc([]const u8, turn.users.len);
     for (users, turn.users) |*user, text| user.* = try clipped(alloc, text, clip, saved_in);
     var shown = turn;
@@ -1861,7 +1863,7 @@ fn renderTranscript(alloc: Allocator, plan: Plan, view: View, clip: usize, earli
         }
         try writeLeftOut(alloc, &text, left_out);
         left_out = 0;
-        const turn_id = if (plan.saved and turn.number > 0) try alloc.print("M{d}", .{turn.number}) else "";
+        const turn_id = if (plan.saved and turn.number > 0) try fmt_rt.allocPrint(alloc, "M{d}", .{turn.number}) else "";
         if (shown == .context) {
             const began = try clipped(alloc, turn.source.user, @min(clip, follow_up_context_bytes), turn_id);
             if (turn.number > 0) {
@@ -1884,7 +1886,7 @@ fn renderTranscript(alloc: Allocator, plan: Plan, view: View, clip: usize, earli
             if (part.first_tool > 0) try text.print(alloc, "[Its tools so far: T{d} to T{d}]\n\n", .{ part.first_tool, part.last_tool });
         }
         for (turn.source.items, turn.tool_numbers) |item, number| {
-            const tool_id = if (plan.saved and number > 0) try alloc.print("T{d}", .{number}) else "";
+            const tool_id = if (plan.saved and number > 0) try fmt_rt.allocPrint(alloc, "T{d}", .{number}) else "";
             switch (item) {
                 .user => |added| try text.print(alloc, "[User, added while the assistant worked]\n{s}\n\n", .{try clipped(alloc, added, clip, turn_id)}),
                 .assistant => |assistant| if (assistant.len > 0) try text.print(alloc, "[Assistant]\n{s}\n\n", .{try clipped(alloc, assistant, clip, turn_id)}),

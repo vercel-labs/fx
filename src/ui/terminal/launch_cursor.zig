@@ -116,6 +116,14 @@ pub const LaunchCursor = struct {
     /// launch CPR within the launch deadline (`RULES.md` A4, RULES D9).
     late_cpr_deadline_ms: i64 = 0,
 
+    pub fn initInto(self: *LaunchCursor) void {
+        const cursor_info = @typeInfo(LaunchCursor).@"struct";
+        inline for (cursor_info.field_names, cursor_info.field_types, cursor_info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "held")) continue;
+            @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
+        }
+    }
+
     /// Clears the previous query outcome so the same `LaunchCursor` can ask
     /// again (such as after a job-control resume), keeping any unread held
     /// bytes and their delivery boundaries in order (RULES D9).

@@ -4623,7 +4623,7 @@ pub fn commandStateKeyForContext(
         command_identity,
         command.resolved_cwd,
         mode,
-        @tagName(command.target_os),
+        command_admission.osTagName(command.target_os),
     );
 }
 

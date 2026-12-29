@@ -59,6 +59,14 @@ const SchemaV3Import = struct {
     }
 };
 
+inline fn failSchemaV3Import(err: anytype) @TypeOf(err)!SchemaV3Import {
+    return @errorCast(failSchemaV3ImportDynamic(err));
+}
+
+noinline fn failSchemaV3ImportDynamic(err: anyerror) anyerror!SchemaV3Import {
+    return err;
+}
+
 /// Reads the schema-v3 watermark's committed prefix. The manifest is only a
 /// derived projection and may lag an acknowledged commit or be absent.
 pub fn loadSchemaV3ReadOnly(
@@ -66,6 +74,7 @@ pub fn loadSchemaV3ReadOnly(
     session_dir: *io_mod.VerifiedDir,
     session_id: []const u8,
 ) !SchemaV3Import {
+    @branchHint(.cold);
     var events = try openSessionFile(session_dir, "events.jsonl", .read_only);
     defer events.close(io_mod.getIo());
     const generation = try session_replay.readFirstGeneration(alloc, events);
@@ -78,13 +87,13 @@ pub fn loadSchemaV3ReadOnly(
         session_dir,
         watermark_name,
         16 * 1024,
-    ) orelse return error.InvalidSessionFormat;
+    ) orelse return failSchemaV3Import(error.InvalidSessionFormat);
     defer alloc.free(watermark_bytes);
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, watermark_bytes, .{
         .parse_numbers = false,
     }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.InvalidSessionFormat,
+        error.OutOfMemory => return failSchemaV3Import(error.OutOfMemory),
+        else => return failSchemaV3Import(error.InvalidSessionFormat),
     };
     defer parsed.deinit();
     const object = try authority_module.exactJsonObject(parsed.value, &.{
@@ -98,7 +107,7 @@ pub fn loadSchemaV3ReadOnly(
         !std.mem.eql(u8, try authority_module.objectString(object, "session_id"), session_id) or
         !std.mem.eql(u8, &recorded_generation, &generation))
     {
-        return error.InvalidSessionFormat;
+        return failSchemaV3Import(error.InvalidSessionFormat);
     }
     const event_id = try authority_module.parseIdentifier(
         try authority_module.objectString(object, "through_event_id"),
@@ -115,7 +124,7 @@ pub fn loadSchemaV3ReadOnly(
     if (!std.mem.eql(u8, replayed.state.id, session_id) or
         !std.mem.eql(u8, &replayed.position.through_event_id, &event_id))
     {
-        return error.InvalidSessionFormat;
+        return failSchemaV3Import(error.InvalidSessionFormat);
     }
     if (try replayed.state.archive_legacy_recovery(alloc)) {
         @import("../shared/debug_trace.zig").logf("session", "legacy recovery archived session_id={s} reason=unverifiable_route_authority", .{session_id});
