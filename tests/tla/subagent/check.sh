@@ -471,6 +471,8 @@ TuiParentApproval tui-approval-simulate-nonideal simulate -simulate num=20000 -d
 #                                                   ShownOnlyWhileWaiting
 #     lend-under-picker a view lends the card under the picker it opened
 #                                                    CardYieldsToPicker
+#     lend-before-queued  a view lends the card after the answer and before
+#                       the worker queues the picker  CardYieldsToPicker
 #     lend-under-own    a view lends the card under its own prompt, such as
 #                       the sign-in a card's Sign in opens  OneAtATime
 #     lend-under-hook   a view lends the card while a hook checks its pick
@@ -507,6 +509,7 @@ ViewWaits view-waits-mutant-main-answers MainOnlyTellsOrStops
 ViewWaits view-waits-mutant-view-only OwnScreenActable
 ViewWaits view-waits-mutant-row-as-wait ShownOnlyWhileWaiting
 ViewWaits view-waits-mutant-lend-under-picker CardYieldsToPicker
+ViewWaits view-waits-mutant-lend-before-queued CardYieldsToPicker
 ViewWaits view-waits-mutant-lend-under-own OneAtATime
 ViewWaits view-waits-mutant-lend-under-hook CardYieldsToHeldPick
 ViewWaits view-waits-mutant-lend-beside-hook NothingLentBesideHeldPick

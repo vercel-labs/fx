@@ -2,7 +2,6 @@ const std = @import("std");
 const monitor_supported = @import("../monitor/monitor.zig").supported;
 const agents = @import("../agents/agents.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
-const wait_card = @import("../agent/wait_card.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
 const app_auth_runtime = @import("app_auth_runtime.zig");
 const app_commands = @import("app_commands.zig");
@@ -98,6 +97,8 @@ const FrameAttemptResult = struct {
     /// What this frame showed of an approval, inline or on its own screen,
     /// recorded once it commits (`noteApprovalOnTerminal`).
     approval_receipt: ?interaction_state.ApprovalScreenCommit = null,
+    /// Stamp of the lent question prompt shown on this frame, or 0.
+    question_stamp: u64 = 0,
 
     fn is_committed(self: FrameAttemptResult) bool {
         return self.shadow_state.is_committed();
@@ -1382,7 +1383,6 @@ pub fn Runtime(comptime App: type) type {
                 .esc_clear_armed = app.input_runtime.gestures.escapeClearArmed(),
                 .esc_interrupt_armed = app.input_runtime.gestures.escapeInterruptArmed(),
                 .question = shownQuestion(app, agent),
-                .wait_card = shownWaitCard(app, agent),
                 .statusline = statusline,
                 .activity = app.shell.worker_status_state().projection() orelse .none,
                 .input = &app.input_runtime,
@@ -1690,6 +1690,7 @@ pub fn Runtime(comptime App: type) type {
                 shell_runtime.ResizeFrameCommit.none;
             const attempted = attemptRequestedFrame(app, agent, snapshot) catch |err| {
                 noteApprovalOnTerminal(app, null);
+                noteQuestionOnTerminal(app, 0);
                 attempt.restore();
                 if (comptime @hasField(App, "terminal")) {
                     // Best-effort cleanup while recovering from the failed frame attempt; the original error is returned.
@@ -1738,6 +1739,7 @@ pub fn Runtime(comptime App: type) type {
 
             if (!result.is_committed()) {
                 noteApprovalOnTerminal(app, null);
+                noteQuestionOnTerminal(app, 0);
                 input_completion_runtime.CompletionRuntime(App).distrustFilePicker(app);
                 render_requests.resetInputPendingAbortStreak();
                 attempt.restore();
@@ -1780,6 +1782,7 @@ pub fn Runtime(comptime App: type) type {
                 if (snapshot.reasons.contains(.first_frame)) App.noteFirstFrameForMcp(app);
             }
             noteApprovalOnTerminal(app, result.approval_receipt);
+            noteQuestionOnTerminal(app, result.question_stamp);
             if (comptime @hasDecl(App, "notePendingFrameCommitted")) {
                 if (result.pending_prompt_presented) {
                     App.notePendingFrameCommitted(app, agent);
@@ -1838,6 +1841,10 @@ pub fn Runtime(comptime App: type) type {
             } else {
                 app.approval_screen.invalidateScreenCommit();
             }
+        }
+
+        fn noteQuestionOnTerminal(app: *App, stamp: u64) void {
+            if (comptime @hasField(App, "question_committed_stamp")) app.question_committed_stamp = stamp;
         }
 
         fn attemptRequestedFrame(
@@ -2711,6 +2718,13 @@ pub fn Runtime(comptime App: type) type {
                     )
                 else
                     null,
+                .question_stamp = if (result.is_committed() and
+                    presentation_commits_transcript and !presentation_shell.fullTranscriptActive() and
+                    !render_reconciliation.alternate_screen_owns_rendering and
+                    footer_ctx.question != null)
+                    (if (comptime @hasField(@TypeOf(agent.question_prompt), "stamp")) agent.question_prompt.stamp else 0)
+                else
+                    0,
                 .file_picker_receipt = if (result.is_committed() and presentation_commits_transcript and
                     footer_measurement != null and footer_measurement.?.show_picker and
                     footer_measurement.?.picker_kind == .file and footer_measurement.?.picker_rows > 0)
@@ -3036,15 +3050,10 @@ pub fn Runtime(comptime App: type) type {
 
         fn shownQuestion(app: *const App, agent: *AppAgent) ?question_prompt.Projection {
             if (agentsMenuActive(app)) return null;
+            if (comptime @hasField(App, "terminal") and @hasField(@FieldType(App, "terminal"), "alternate_screen_owner")) {
+                if (agent.question_prompt.isWait() and app.terminal.alternate_screen_owner != .none) return null;
+            }
             return agent.question_prompt.projection();
-        }
-
-        /// The wait card the agent on screen holds. The open agent list takes
-        /// the footer, and `waitCardFor` holds it under the alternate screen,
-        /// so the card returns when either closes.
-        fn shownWaitCard(app: *const App, agent: *const AppAgent) ?*const wait_card.WaitCardPrompt {
-            if (agentsMenuActive(app)) return null;
-            return @import("app_agents_runtime.zig").Runtime(App).waitCardFor(app, agent);
         }
 
         fn forkMenuActive(_: *const App, agent: *const AppAgent) bool {

@@ -1,6 +1,5 @@
 const std = @import("std");
 const question_prompt = @import("../../core/agent/question_prompt.zig");
-const wait_card = @import("../../core/agent/wait_card.zig");
 const approval_prompt = @import("../../core/permissions/approval_prompt.zig");
 const auth_runtime = @import("../../core/auth/auth_runtime.zig");
 const activity_status = @import("../../core/output/activity_status.zig");
@@ -627,10 +626,6 @@ pub const RenderContext = struct {
     esc_clear_armed: bool = false,
     esc_interrupt_armed: bool = false,
     question: ?question_prompt.Projection = null,
-    /// The wait a view shows as a card for a subagent's item that only the
-    /// person can continue. It takes the block the question panel takes, and
-    /// never shows beside one.
-    wait_card: ?*const wait_card.WaitCardPrompt = null,
     statusline: ui_render.StatuslineItems = .{},
     activity: ActivityProjection = .none,
     transcript_depth: transcript_presentation.Depth = .inline_mode,
@@ -1041,7 +1036,7 @@ pub const LiveRow = struct {
 };
 
 pub fn buildLiveRow(buf: []u8, shell: *const TranscriptRuntime, ctx: RenderContext, approval: ?approval_prompt.Projection) ?LiveRow {
-    if (approval != null or ctx.question != null or ctx.wait_card != null or ctx.transcript_depth.active()) return null;
+    if (approval != null or ctx.question != null or ctx.transcript_depth.active()) return null;
     const compaction_op = if (ctx.compaction.operation) |op| (if (op.visible(ctx.now_ms)) op else null) else null;
     if (!ctx.stream.active and compaction_op == null) if (ctx.waiting_clock) |clock| if (clock.started_ms > 0) {
         var shown = clock;
@@ -1818,10 +1813,12 @@ test "buildLiveRow formats waiting_on, sanitizes SubagentProblem, enforces modal
     try std.testing.expectEqual(@as(?usize, null), row.dim_from);
     try std.testing.expectEqualStrings("• Waiting on 2 subagents (2 retrying · Gateway error) and 1 monitor (2m7s)", row.label);
     // Modals and full transcript suppress the live row.
-    var card: wait_card.WaitCardPrompt = .{};
-    ctx.wait_card = &card;
+    var card: question_prompt.QuestionPrompt = .{};
+    defer card.deinit(std.testing.allocator);
+    _ = try card.syncFromWait(std.testing.allocator, 1, .{ .kind = .need_user, .need = .quota }, "worker");
+    ctx.question = card.projection();
     try std.testing.expect(buildLiveRow(&buf, &shell, ctx, null) == null);
-    ctx.wait_card = null;
+    ctx.question = null;
     ctx.transcript_depth = .full;
     try std.testing.expect(buildLiveRow(&buf, &shell, ctx, null) == null);
     ctx.transcript_depth = .inline_mode;
@@ -1860,7 +1857,9 @@ test "buildLiveRow priority chain and subagent problem contract" {
     defer prompt.deinit(alloc);
     _ = try prompt.syncRequest(alloc, .{ .label = "shell.run echo hi" });
     const approval = prompt.projection().?;
-    var card: wait_card.WaitCardPrompt = .{};
+    var card: question_prompt.QuestionPrompt = .{};
+    defer card.deinit(alloc);
+    _ = try card.syncFromWait(alloc, 1, .{ .kind = .need_user, .need = .quota }, "worker");
     var compact_state: CompactionState = .{};
     const cid = compact_state.begin(.manual, null, 10_000);
     compact_state.running(cid, .summary);
@@ -1881,10 +1880,9 @@ test "buildLiveRow priority chain and subagent problem contract" {
     try std.testing.expect(buildLiveRow(&buf, &shell, ctx, approval) == null);
     ctx.question = .{ .current_entry = null, .current_index = 0, .entry_count = 0 };
     try std.testing.expect(buildLiveRow(&buf, &shell, ctx, null) == null);
-    ctx.question = null;
-    ctx.wait_card = &card;
+    ctx.question = card.projection();
     try std.testing.expect(buildLiveRow(&buf, &shell, ctx, null) == null);
-    ctx.wait_card = null;
+    ctx.question = null;
     ctx.transcript_depth = .full;
     try std.testing.expect(buildLiveRow(&buf, &shell, ctx, null) == null);
     ctx.transcript_depth = .inline_mode;
@@ -1982,7 +1980,9 @@ test "buildLiveRow fuzz: random events and malformed subagent problems" {
     defer prompt.deinit(alloc);
     _ = try prompt.syncRequest(alloc, .{ .label = "shell.run true" });
     const approval = prompt.projection().?;
-    var card: wait_card.WaitCardPrompt = .{};
+    var card: question_prompt.QuestionPrompt = .{};
+    defer card.deinit(alloc);
+    _ = try card.syncFromWait(alloc, 1, .{ .kind = .need_user, .need = .quota }, "worker");
     var buf: [512]u8 = undefined;
 
     const checkRow = struct {
@@ -2085,8 +2085,7 @@ test "buildLiveRow fuzz: random events and malformed subagent problems" {
                 .tone = tones[rng.uintLessThan(usize, tones.len)],
             } } else .none,
             .compaction = cs.snapshot,
-            .question = if (has_modal and rng.boolean()) .{ .current_entry = null, .current_index = 0, .entry_count = 0 } else null,
-            .wait_card = if (has_modal and rng.boolean()) &card else null,
+            .question = if (has_modal and rng.boolean()) .{ .current_entry = null, .current_index = 0, .entry_count = 0 } else if (has_modal and rng.boolean()) card.projection() else null,
             .transcript_depth = if (has_modal and rng.boolean()) .full else .inline_mode,
             .idle_wait = .{
                 .subagents = rng.uintLessThan(usize, 5),

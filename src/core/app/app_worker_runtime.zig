@@ -1444,7 +1444,7 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
 
-            const modal_active = agent.approval_prompt.isActive() or agent.question_prompt.isActive();
+            const modal_active = agent.approval_prompt.isActive() or (agent.question_prompt.isActive() and !(if (comptime @hasDecl(@TypeOf(agent.question_prompt), "isWait")) agent.question_prompt.isWait() else false));
             const worker_events_pending = if (comptime @hasField(@TypeOf(snapshot), "pending_event_count"))
                 snapshot.pending_event_count > 0
             else
@@ -1579,7 +1579,7 @@ pub fn Runtime(comptime App: type) type {
                 false;
             const activity: program_status.Activity = if (agent.approval_prompt.isActive())
                 .{ .blocked = .{ .kind = .permission, .message = permissionMessage(agent, &message) } }
-            else if (agent.question_prompt.isActive())
+            else if (agent.question_prompt.isActive() and !(if (comptime @hasDecl(@TypeOf(agent.question_prompt), "isWait")) agent.question_prompt.isWait() else false))
                 .{ .blocked = .{ .kind = .question, .message = questionMessage(agent, &message) } }
             else if (busy or resume_pending or runWorkBesidesScreen(app, agent))
                 .working
@@ -1864,7 +1864,7 @@ pub fn Runtime(comptime App: type) type {
             now_ms: i64,
         ) bool {
             if (agent.approval_prompt.isActive() or
-                agent.question_prompt.isActive() or
+                (agent.question_prompt.isActive() and !(if (comptime @hasDecl(@TypeOf(agent.question_prompt), "isWait")) agent.question_prompt.isWait() else false)) or
                 !app.shell.shimmer_active)
             {
                 return false;
@@ -2256,7 +2256,10 @@ pub fn Runtime(comptime App: type) type {
                                 if (!isSubagent(app, agent)) app.returnLentQuestion();
                             }
                             const was_active = agent.question_prompt.isActive();
-                            agent.question_prompt.syncFrom(app.alloc, question_snapshot.entries) catch |err| {
+                            (if (comptime @hasDecl(@TypeOf(agent.question_prompt), "syncFromOptions"))
+                                agent.question_prompt.syncFromOptions(app.alloc, question_snapshot.entries, question_snapshot.source != .route_recovery)
+                            else
+                                agent.question_prompt.syncFrom(app.alloc, question_snapshot.entries)) catch |err| {
                                 try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
                                 drain_owns_current = false;
                                 return err;
@@ -2296,6 +2299,7 @@ pub fn Runtime(comptime App: type) type {
                             drain_owns_current = false;
                             break :events;
                         }
+                        if (comptime @hasDecl(@TypeOf(agent.worker), "noteRecoveryStatusShown")) agent.worker.noteRecoveryStatusShown();
                         try handlers.open_model_picker(handlers.ctx);
                         app.shell.render_requests.request(.modal);
                     },
@@ -2314,6 +2318,7 @@ pub fn Runtime(comptime App: type) type {
                             drain_owns_current = false;
                             break :events;
                         }
+                        if (comptime @hasDecl(@TypeOf(agent.worker), "noteRecoveryStatusShown")) agent.worker.noteRecoveryStatusShown();
                         try handlers.open_provider_picker(handlers.ctx);
                         app.shell.render_requests.request(.modal);
                     },
