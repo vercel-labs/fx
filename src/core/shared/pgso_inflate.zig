@@ -175,7 +175,7 @@ extern "c" fn mprotect(addr: *anyopaque, len: usize, prot: c_int) c_int;
 /// and leaves the inflated bytes readable rather than aborting.
 fn protectReadOnly(dst_ptr: [*]u8, map_len: usize) bool {
     @branchHint(.cold);
-    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi or builtin.target.os.tag == .freestanding) {
+    if (comptime builtin.target.os.tag == .wasi) {
         return false;
     }
     if (map_len == 0) return false;

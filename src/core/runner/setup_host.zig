@@ -61,7 +61,7 @@ pub const Clock = struct {
         return self.awake_ms(self.context);
     }
 
-    pub fn unixS(self: Clock) i64 {
+    fn unixS(self: Clock) i64 {
         return self.unix_s(self.context);
     }
 };
@@ -83,26 +83,6 @@ fn debugLine(context: ?*anyopaque, text: []const u8) void {
     debug_trace.logf("remote setup", "{s}", .{text});
 }
 
-const UserCheck = struct {
-    slot: *remote_slot.Slot,
-
-    pub fn store(self: *UserCheck, alloc: std.mem.Allocator, hash: TokenHash, user_id: []const u8) std.mem.Allocator.Error!void {
-        _ = alloc;
-        return self.slot.storeChecked(hash, user_id);
-    }
-
-    pub fn storeWithTeam(
-        self: *UserCheck,
-        alloc: std.mem.Allocator,
-        hash: TokenHash,
-        user_id: []const u8,
-        default_team_id: ?[]const u8,
-    ) std.mem.Allocator.Error!void {
-        _ = alloc;
-        return self.slot.storeCheckedUser(hash, user_id, default_team_id);
-    }
-};
-
 pub const Host = struct {
     alloc: std.mem.Allocator,
     slot: *remote_slot.Slot,
@@ -117,7 +97,6 @@ pub const Host = struct {
     files: vercel.Files,
     trace: vercel.Trace,
     clock: Clock = .{},
-    user_check: UserCheck,
     /// Optional running binary path override for tests; null resolves `runningBinaryPath`.
     fx_bin: ?[]const u8 = null,
 };
@@ -1093,7 +1072,6 @@ const TestEnv = struct {
             .files = vercel.disk,
             .trace = self.capture.trace(),
             .clock = fake_clock,
-            .user_check = .{ .slot = self.slot },
         };
         return self;
     }

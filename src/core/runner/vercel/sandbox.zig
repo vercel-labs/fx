@@ -123,7 +123,7 @@ pub const Context = struct {
     manifest_reset: bool = false,
     /// The pending records a reset cleared without a bring-back (V4, N28).
     pending_cleared: usize = 0,
-    /// The last refusal. `Error.Refused` leaves it here for `ensure` and `runCommand`.
+    /// The last refusal. `Error.Refused` leaves it here for `settle`.
     failure: Failure = .{ .step = "", .status = 0, .detail = "" },
     /// Tests only: the generation a new marker gets, in place of a random one.
     generation_override: ?[]const u8 = null,
@@ -151,19 +151,6 @@ pub const Output = struct {
     exit_code: i64,
     stdout: []const u8,
 };
-
-/// Brings the sandbox to a usable session (V3), records its size (V3), and reports
-/// whether the manifest kept its generation (V4). A missing `sandbox.json` creates the
-/// sandbox; an unreadable or malformed one is rebuilt through create or resume.
-pub fn ensure(ctx: *Context) Outcome(Session) {
-    return settle(Session, ctx, establish(ctx));
-}
-
-/// Runs one command as the session step `kind`. The plan in `attempt.zig` decides whether a 404 or
-/// 410 recovers the session and runs the command again.
-fn runCommand(ctx: *Context, session: *Session, command: Command, kind: attempt.Step) Outcome(Output) {
-    return settle(Output, ctx, runCommandInner(ctx, session, command, kind));
-}
 
 pub fn settle(comptime T: type, ctx: *Context, result: Error!T) Outcome(T) {
     const value = result catch |err| return .{ .failed = switch (err) {
@@ -483,7 +470,7 @@ fn extendOnce(ctx: *Context, session: *Session) (stream.StreamError || Error)!u1
 /// The path of one call on a session: `/v2/sandboxes/sessions/{session}/{rest}?{query}teamId={team}`.
 /// `rest` is fixed text or built by `commandIdPath`, and `query` is empty or ends in `&`. Every
 /// session call builds its path here, so the shape is written once (RULES A4).
-pub fn sessionPath(alloc: Allocator, team_id: []const u8, session_id: []const u8, rest: []const u8, query: []const u8) api.PathError![]u8 {
+fn sessionPath(alloc: Allocator, team_id: []const u8, session_id: []const u8, rest: []const u8, query: []const u8) api.PathError![]u8 {
     const session = try api.pathSegment(alloc, session_id);
     defer alloc.free(session);
     const team = try api.escapeComponent(alloc, team_id);
@@ -1743,7 +1730,7 @@ test "a missing sandbox.json creates the sandbox, sets up its first use, and kee
     var capture: credentials.CaptureTrace = .{};
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
 
-    const session = try expectOk(Session, ensure(&ctx));
+    const session = try expectOk(Session, settle(Session, &ctx, establish(&ctx)));
     try std.testing.expectEqualStrings("sess_1", session.state.session_id);
     try std.testing.expectEqual(@as(i64, 2_701_000), session.state.expires_at_ms);
     try std.testing.expectEqual(Generation.kept, session.generation);
@@ -1778,7 +1765,7 @@ test "a 409 on create gives one resume GET, and a marker that is missing is writ
     var capture: credentials.CaptureTrace = .{};
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
 
-    const session = try expectOk(Session, ensure(&ctx));
+    const session = try expectOk(Session, settle(Session, &ctx, establish(&ctx)));
     try std.testing.expectEqualStrings("sess_2", session.state.session_id);
     try std.testing.expectEqual(Generation.reset, session.generation);
     server.close();
@@ -1817,8 +1804,8 @@ fn sessionGoneRecovers(status_line: []const u8) !void {
     var capture: credentials.CaptureTrace = .{};
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
 
-    var session = try expectOk(Session, ensure(&ctx));
-    const output = try expectOk(Output, runCommand(&ctx, &session, .{ .step = "probe", .command = "true", .args = &.{} }, .user));
+    var session = try expectOk(Session, settle(Session, &ctx, establish(&ctx)));
+    const output = try expectOk(Output, settle(Output, &ctx, runCommandInner(&ctx, &session, .{ .step = "probe", .command = "true", .args = &.{} }, .user)));
     try std.testing.expectEqualStrings("ok\n", output.stdout);
     try std.testing.expectEqualStrings("sess_2", session.state.session_id);
     try std.testing.expectEqual(Generation.kept, session.generation);
@@ -1857,7 +1844,7 @@ fn sizePatchRejected(status_line: []const u8, status: u16) !void {
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
     ctx.vcpus = 8;
 
-    const failure = try expectFailed(Session, ensure(&ctx));
+    const failure = try expectFailed(Session, settle(Session, &ctx, establish(&ctx)));
     try std.testing.expectEqual(status, failure.status);
 }
 
@@ -1918,8 +1905,8 @@ test "a record whose expiry has passed resumes before the first session call, th
     var capture: credentials.CaptureTrace = .{};
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
 
-    var session = try expectOk(Session, ensure(&ctx));
-    _ = try expectOk(Output, runCommand(&ctx, &session, .{ .step = "probe", .command = "true", .args = &.{} }, .user));
+    var session = try expectOk(Session, settle(Session, &ctx, establish(&ctx)));
+    _ = try expectOk(Output, settle(Output, &ctx, runCommandInner(&ctx, &session, .{ .step = "probe", .command = "true", .args = &.{} }, .user)));
     try std.testing.expectEqualStrings("sess_2", session.state.session_id);
     server.close();
     try std.testing.expectEqual(@as(usize, 3), server.servedCount());
@@ -1951,8 +1938,8 @@ test "a session call that answers 410 after the run's recovery is spent marks th
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
     ctx.used.recovered = true;
 
-    var session = try expectOk(Session, ensure(&ctx));
-    const failure = try expectFailed(Output, runCommand(&ctx, &session, .{ .step = "probe", .command = "true", .args = &.{} }, .user));
+    var session = try expectOk(Session, settle(Session, &ctx, establish(&ctx)));
+    const failure = try expectFailed(Output, settle(Output, &ctx, runCommandInner(&ctx, &session, .{ .step = "probe", .command = "true", .args = &.{} }, .user)));
     try std.testing.expectEqual(@as(u16, 410), failure.status);
     server.close();
     const marked = (try loadState(&ctx)) orelse return error.TestUnexpectedResult;
@@ -2019,8 +2006,8 @@ test "a resume that answers 404 creates the sandbox once, sets up its first use,
     var capture: credentials.CaptureTrace = .{};
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
 
-    var session = try expectOk(Session, ensure(&ctx));
-    _ = try expectOk(Output, runCommand(&ctx, &session, .{ .step = "probe", .command = "true", .args = &.{} }, .user));
+    var session = try expectOk(Session, settle(Session, &ctx, establish(&ctx)));
+    _ = try expectOk(Output, settle(Output, &ctx, runCommandInner(&ctx, &session, .{ .step = "probe", .command = "true", .args = &.{} }, .user)));
     try std.testing.expectEqualStrings("sess_1", session.state.session_id);
     server.close();
     try std.testing.expectEqual(@as(usize, 8), server.servedCount());
@@ -2050,7 +2037,7 @@ test "a create that answers 409, a resume that answers 404, and a second create 
     var capture: credentials.CaptureTrace = .{};
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
 
-    const failure = try expectFailed(Session, ensure(&ctx));
+    const failure = try expectFailed(Session, settle(Session, &ctx, establish(&ctx)));
     try std.testing.expectEqualStrings("create", failure.step);
     try std.testing.expectEqual(@as(u16, 409), failure.status);
     server.close();
@@ -2082,7 +2069,7 @@ test "a create that answers 400 for a taken name resumes that sandbox, with no f
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
     ctx.name = taken_name;
 
-    const session = try expectOk(Session, ensure(&ctx));
+    const session = try expectOk(Session, settle(Session, &ctx, establish(&ctx)));
     try std.testing.expectEqualStrings("sess_2", session.state.session_id);
     try std.testing.expectEqual(Generation.kept, session.generation);
     server.close();
@@ -2115,7 +2102,7 @@ test "a create that answers 400 for a taken name, and a resume that answers 404,
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
     ctx.name = taken_name;
 
-    const failure = try expectFailed(Session, ensure(&ctx));
+    const failure = try expectFailed(Session, settle(Session, &ctx, establish(&ctx)));
     try std.testing.expectEqual(@as(u16, 400), failure.status);
     try std.testing.expectEqualStrings("create", failure.step);
     try std.testing.expectEqualStrings(
@@ -2155,7 +2142,7 @@ test "an exec command that answers 404 resumes once and runs once more, and a se
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
     var session: Session = .{ .state = existingState(arena), .generation = .kept, .size_note = .none };
 
-    const failure = try expectFailed(Output, runCommand(&ctx, &session, .{ .step = "exec", .command = "true", .args = &.{} }, .exec));
+    const failure = try expectFailed(Output, settle(Output, &ctx, runCommandInner(&ctx, &session, .{ .step = "exec", .command = "true", .args = &.{} }, .exec)));
     try std.testing.expectEqualStrings("sess_2", session.state.session_id);
     try std.testing.expectEqualStrings("exec", failure.step);
     try std.testing.expectEqual(@as(u16, 410), failure.status);
@@ -2187,7 +2174,7 @@ test "a create that names vcpus in a 400 is refused with that detail, and nothin
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
     ctx.vcpus = 3;
 
-    const failure = try expectFailed(Session, ensure(&ctx));
+    const failure = try expectFailed(Session, settle(Session, &ctx, establish(&ctx)));
     try std.testing.expectEqualStrings("create", failure.step);
     try std.testing.expectEqual(@as(u16, 400), failure.status);
     try std.testing.expect(std.mem.startsWith(u8, failure.detail, "vcpus: "));
@@ -2242,7 +2229,7 @@ test "a create answer without a session is refused, and nothing is written (V3)"
     var capture: credentials.CaptureTrace = .{};
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
 
-    const failure = try expectFailed(Session, ensure(&ctx));
+    const failure = try expectFailed(Session, settle(Session, &ctx, establish(&ctx)));
     try std.testing.expectEqualStrings("create", failure.step);
     try std.testing.expectEqualStrings("the answer has no session", failure.detail);
     try std.testing.expect((try readVerified(arena, &state_dir, state_file, max_state_bytes)) == null);
@@ -2274,7 +2261,7 @@ test "a malformed sandbox.json is rebuilt through create, and the rebuilt file i
     var capture: credentials.CaptureTrace = .{};
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
 
-    const session = try expectOk(Session, ensure(&ctx));
+    const session = try expectOk(Session, settle(Session, &ctx, establish(&ctx)));
     try std.testing.expectEqualStrings("sess_1", session.state.session_id);
     const rebuilt = (try readVerified(arena, &state_dir, state_file, max_state_bytes)).?;
     try std.testing.expectEqualStrings("sess_1", (try parseState(arena, rebuilt)).session_id);
@@ -2304,7 +2291,7 @@ test "a create answer whose session id is . or .. is refused by its field, with 
         var capture: credentials.CaptureTrace = .{};
         var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
 
-        const failure = try expectFailed(Session, ensure(&ctx));
+        const failure = try expectFailed(Session, settle(Session, &ctx, establish(&ctx)));
         try std.testing.expectEqualStrings("create", failure.step);
         try std.testing.expectEqualStrings("create: the answer is malformed: session.id is . or ..", failure.detail);
         server.close();
@@ -2342,7 +2329,7 @@ test "a sandbox.json whose session id is . or .. is rebuilt through create, and 
         var capture: credentials.CaptureTrace = .{};
         var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
 
-        const session = try expectOk(Session, ensure(&ctx));
+        const session = try expectOk(Session, settle(Session, &ctx, establish(&ctx)));
         try std.testing.expectEqualStrings("sess_1", session.state.session_id);
         server.close();
         try std.testing.expect(std.mem.find(u8, server.head(0), "POST /v3/sandboxes?teamId=team_fake") != null);
@@ -2413,7 +2400,7 @@ test "a size that differs is patched with memory 2048 MiB per vCPU, and the note
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
     ctx.vcpus = 8;
 
-    const session = try expectOk(Session, ensure(&ctx));
+    const session = try expectOk(Session, settle(Session, &ctx, establish(&ctx)));
     try std.testing.expectEqual(@as(?u32, 8), session.state.vcpus_requested);
     switch (session.size_note) {
         .applies_next_session => |size| {
@@ -2450,7 +2437,7 @@ test "a size already requested is not sent again (V3)" {
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
     ctx.vcpus = 8;
 
-    _ = try expectOk(Session, ensure(&ctx));
+    _ = try expectOk(Session, settle(Session, &ctx, establish(&ctx)));
     server.close();
     try std.testing.expectEqual(@as(usize, 0), server.servedCount());
 }
@@ -2478,7 +2465,7 @@ test "a failed size PATCH is not sent again in this process, and its note names 
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
     ctx.vcpus = 8;
 
-    const first = try expectOk(Session, ensure(&ctx));
+    const first = try expectOk(Session, settle(Session, &ctx, establish(&ctx)));
     switch (first.size_note) {
         .failed => |rejected| {
             try std.testing.expectEqual(@as(u32, 8), rejected.wanted);
@@ -2486,64 +2473,10 @@ test "a failed size PATCH is not sent again in this process, and its note names 
         },
         else => return error.UnexpectedSizeNote,
     }
-    _ = try expectOk(Session, ensure(&ctx));
+    _ = try expectOk(Session, settle(Session, &ctx, establish(&ctx)));
     server.close();
     try std.testing.expectEqual(@as(usize, 1), server.servedCount());
 }
-
-/// Counts the bytes requested from `child`, and the most held at once, so a test can bound the
-/// memory a parse holds (V5).
-const CountingAllocator = struct {
-    child: Allocator,
-    held: usize = 0,
-    peak: usize = 0,
-
-    const vtable: Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
-
-    fn allocator(self: *CountingAllocator) Allocator {
-        return .{ .ptr = self, .vtable = &vtable };
-    }
-
-    fn grew(self: *CountingAllocator, bytes: usize) void {
-        self.held += bytes;
-        if (self.held > self.peak) self.peak = self.held;
-    }
-
-    fn resized(self: *CountingAllocator, old_len: usize, new_len: usize) void {
-        if (new_len >= old_len) {
-            self.grew(new_len - old_len);
-        } else {
-            self.held -= old_len - new_len;
-        }
-    }
-
-    fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
-        const self: *CountingAllocator = @ptrCast(@alignCast(ptr));
-        const memory = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
-        self.grew(len);
-        return memory;
-    }
-
-    fn resize(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
-        const self: *CountingAllocator = @ptrCast(@alignCast(ptr));
-        if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
-        self.resized(memory.len, new_len);
-        return true;
-    }
-
-    fn remap(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
-        const self: *CountingAllocator = @ptrCast(@alignCast(ptr));
-        const moved = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
-        self.resized(memory.len, new_len);
-        return moved;
-    }
-
-    fn free(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
-        const self: *CountingAllocator = @ptrCast(@alignCast(ptr));
-        self.child.rawFree(memory, alignment, ret_addr);
-        self.held -= memory.len;
-    }
-};
 
 test "a sync record at the file and byte limits is written, read back, and bounded in memory (V5)" {
     var build_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -2567,7 +2500,7 @@ test "a sync record at the file and byte limits is written, read back, and bound
     const bytes = try encodeManifest(build, &manifest);
     try std.testing.expect(bytes.len <= max_manifest_bytes);
 
-    var counting: CountingAllocator = .{ .child = std.heap.page_allocator };
+    var counting: stream.CountingAllocator = .{ .inner = std.heap.page_allocator };
     var read_state = std.heap.ArenaAllocator.init(counting.allocator());
     defer read_state.deinit();
     const parsed = try parseManifest(read_state.allocator(), bytes);
@@ -2597,7 +2530,7 @@ test "a sync record near the byte limit, with long paths, parses within the 256 
     const bytes = try encodeManifest(build, &manifest);
     try std.testing.expect(bytes.len <= max_manifest_bytes);
 
-    var counting: CountingAllocator = .{ .child = std.heap.page_allocator };
+    var counting: stream.CountingAllocator = .{ .inner = std.heap.page_allocator };
     var read_state = std.heap.ArenaAllocator.init(counting.allocator());
     defer read_state.deinit();
     const parsed = try parseManifest(read_state.allocator(), bytes);
@@ -3001,7 +2934,7 @@ test "a marker that differs clears the manifest and pending, and writes a fresh 
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
 
     var session: Session = .{ .state = existingState(arena), .generation = .kept, .size_note = .none };
-    _ = try expectOk(Output, runCommand(&ctx, &session, .{ .step = "probe", .command = "true", .args = &.{} }, .user));
+    _ = try expectOk(Output, settle(Output, &ctx, runCommandInner(&ctx, &session, .{ .step = "probe", .command = "true", .args = &.{} }, .user)));
     try std.testing.expectEqual(Generation.reset, session.generation);
     server.close();
     const manifest = (try readVerified(arena, &state_dir, manifest_file, max_manifest_bytes)).?;

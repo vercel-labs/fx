@@ -15,7 +15,7 @@ const vertical_navigation = @import("vertical_navigation.zig");
 const Allocator = std.mem.Allocator;
 
 pub const ImageBlocks = std.ArrayList(types.ImageAttachment);
-pub const InsertResult = composer_insertion.InsertResult;
+const InsertResult = composer_insertion.InsertResult;
 
 pub const Range = struct {
     start: usize,

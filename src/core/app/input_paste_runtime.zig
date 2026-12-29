@@ -255,7 +255,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
         /// - the session picker's folder question and its busy row;
         /// - a subagent's wait card, unless a sign-in code entry covers it;
         /// - `/mcp`'s confirmation: approve, remove, or reject a server.
-        pub fn decisionShows(app: *App, agent: *AppAgent) bool {
+        fn decisionShows(app: *App, agent: *AppAgent) bool {
             // The open agent list covers the prompts of the agent it shows.
             const prompt_shows = !composer_menu.Menus(App).isOpen(app, agent, .agents);
             if (prompt_shows and agent.question_prompt.isActive()) return !agent.question_prompt.isFreeformSelected();

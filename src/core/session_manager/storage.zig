@@ -543,8 +543,8 @@ const reserve_system: enum { linux, darwin, none } = switch (builtin.target.os.t
     else => .none,
 };
 
-/// Whether `Storage.reserve` can hold blocks on this system.
-pub const reserve_supported = reserve_system != .none;
+/// Test-only: whether `Storage.reserve` can hold blocks on this system.
+pub const reserve_supported_for_test = if (builtin.is_test) reserve_system != .none else @compileError("reserve_supported_for_test is test-only");
 
 /// Tests only: a full disk for tests that build the session manager without
 /// its fault hooks, such as fx's own: every reserve fails with `NoSpace`, so
@@ -731,7 +731,7 @@ pub fn heldBytes(file: File) !u64 {
 }
 
 test "a reserve holds blocks past a file's end and keeps its length, and a write into them keeps them (D117)" {
-    if (!reserve_supported) return error.SkipZigTest;
+    if (!reserve_supported_for_test) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const s: Storage = .{ .io = testing.io };
