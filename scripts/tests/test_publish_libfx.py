@@ -21,6 +21,7 @@ from scripts.tests.workflow_text import first_code_line, has_line, header_line, 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "publish-libfx.yml"
+PR_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "pr.yml"
 WAIT_STEP = "Wait for npm to show every published package"
 VERIFY_STEP = "Download and compare the immutable registry versions"
 WAIT_STEP_LINE = f"      - name: {WAIT_STEP}\n"
@@ -586,6 +587,254 @@ class PublishArtifactIsolationTests(unittest.TestCase):
                     log.unlink(missing_ok=True)
                     self.assertNotEqual(self._run(self.publish["run"], checkout, env, shell=bash4).returncode, 0)
                     self.assertFalse(log.exists())
+
+
+EXPECTED_NATIVE_TARGET_FLAGS = {
+    "linux-x64": "-Dtarget=x86_64-linux-gnu.2.34 -Dcpu=baseline",
+    "linux-arm64": "-Dtarget=aarch64-linux-gnu.2.34 -Dcpu=baseline",
+    "darwin-x64": "-Dtarget=x86_64-macos -Dcpu=baseline",
+    "darwin-arm64": "-Dtarget=aarch64-macos -Dcpu=baseline",
+}
+NATIVE_MATRIX_RUNNERS = {
+    "linux-x64": ("ubuntu-24.04", "true"),
+    "linux-arm64": ("ubuntu-24.04-arm", "true"),
+    "darwin-x64": ("macos-15-intel", "false"),
+    "darwin-arm64": ("macos-15", "false"),
+}
+TARGET_FLAG_MUTATIONS = (
+    "omit",
+    "empty",
+    "drop_cpu",
+    "native_cpu",
+    "drop_target",
+    "swap_arch",
+    "extra_flag",
+)
+
+
+def _parse_job(workflow: str, job_name: str) -> dict[str, object]:
+    body = workflow_job(workflow, job_name)
+    if not body.startswith("\n"):
+        body = f"\n{body}"
+    parsed = read_workflow(f"jobs:\n  {job_name}:{body}")
+    job = parsed["jobs"][job_name]
+    if not isinstance(job, dict):
+        raise AssertionError(f"{job_name} is not a mapping")
+    return job
+
+
+def _matrix_include(workflow: str, job_name: str) -> list[dict[str, object]]:
+    job = _parse_job(workflow, job_name)
+    strategy = job.get("strategy")
+    matrix = strategy.get("matrix") if isinstance(strategy, dict) else None
+    include = matrix.get("include") if isinstance(matrix, dict) else None
+    if not isinstance(include, list) or not include or not all(isinstance(row, dict) for row in include):
+        raise AssertionError(f"{job_name} has no non-empty strategy.matrix.include list")
+    return include
+
+
+def sdk_napi_target_flags(pr_workflow: str) -> dict[str, str]:
+    found: dict[str, str] = {}
+    for row in _matrix_include(pr_workflow, "sdk-napi"):
+        platform = row.get("platform")
+        flags = row.get("target_flags")
+        if not isinstance(platform, str) or not isinstance(flags, str):
+            raise AssertionError(f"sdk-napi matrix row lacks platform or target_flags: {row!r}")
+        found[platform] = " ".join(flags.split())
+    return found
+
+
+def native_target_flag_problems(
+    workflow: str,
+    expected: dict[str, str],
+    *,
+    job_name: str = "native",
+    platform_key: str = "package_platform",
+) -> list[str]:
+    """Return every reason `job_name`'s matrix fails to pin each platform's
+    expected `-Dtarget=` and `-Dcpu=baseline` flags."""
+    problems: list[str] = []
+    seen: set[str] = set()
+    for row in _matrix_include(workflow, job_name):
+        platform = row.get(platform_key)
+        if not isinstance(platform, str) or not platform:
+            problems.append(f"matrix row lacks {platform_key}: {row!r}")
+            continue
+        if platform in seen:
+            problems.append(f"{platform}: duplicate matrix row")
+            continue
+        seen.add(platform)
+        if platform not in expected:
+            problems.append(f"{platform}: unexpected matrix platform")
+            continue
+        raw = row.get("target_flags")
+        if not isinstance(raw, str) or not raw.strip():
+            problems.append(f"{platform}: missing target_flags")
+            continue
+        tokens = raw.split()
+        target_tokens = [token for token in tokens if token.startswith("-Dtarget=")]
+        cpu_tokens = [token for token in tokens if token.startswith("-Dcpu=")]
+        expected_tokens = expected[platform].split()
+        if len(target_tokens) != 1:
+            problems.append(f"{platform}: expected one -Dtarget= flag, got {raw!r}")
+            continue
+        if cpu_tokens != ["-Dcpu=baseline"]:
+            problems.append(f"{platform}: expected -Dcpu=baseline, got {raw!r}")
+            continue
+        if tokens != expected_tokens:
+            problems.append(f"{platform}: target_flags {tokens!r} do not match {expected_tokens!r}")
+    for platform in sorted(set(expected) - seen):
+        problems.append(f"{platform}: missing matrix row")
+    return problems
+
+
+def _render_yaml_scalar(rng: random.Random, value: str) -> str:
+    quote = rng.choice(("", "'", '"'))
+    if not value.strip() and not quote:
+        return "''"
+    if quote == '"':
+        rendered = '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    elif quote == "'":
+        rendered = "'" + value.replace("'", "''") + "'"
+    else:
+        rendered = value
+    if rng.random() < 0.45:
+        rendered += " " * rng.randint(1, 3) + rng.choice(("# pinned", "# baseline target", "# macos/linux"))
+    return rendered
+
+
+def _mutate_target_flags(rng: random.Random, valid_flags: str, mutation: str) -> str | None:
+    target_flag, cpu_flag = valid_flags.split()
+    if mutation == "omit":
+        return None
+    if mutation == "empty":
+        return " " * rng.randint(0, 3)
+    if mutation == "drop_cpu":
+        return target_flag
+    if mutation == "native_cpu":
+        return f"{target_flag} -Dcpu=native"
+    if mutation == "drop_target":
+        return cpu_flag
+    if mutation == "swap_arch":
+        swapped = target_flag.replace("x86_64", "aarch64") if "x86_64" in target_flag else target_flag.replace("aarch64", "x86_64")
+        return f"{swapped} {cpu_flag}"
+    if mutation == "extra_flag":
+        return f"{target_flag} {cpu_flag} -Dstrip=false"
+    raise AssertionError(f"unknown mutation: {mutation}")
+
+
+def _build_fuzz_native_workflow(rng: random.Random, mutations: dict[str, str]) -> str:
+    platforms = list(EXPECTED_NATIVE_TARGET_FLAGS)
+    rng.shuffle(platforms)
+    lines = [
+        "jobs:",
+        "  native:",
+        "    strategy:",
+        "      fail-fast: false",
+        "      matrix:",
+        "        include:",
+    ]
+    for platform in platforms:
+        runner, profile = NATIVE_MATRIX_RUNNERS[platform]
+        if rng.random() < 0.35:
+            lines.append("          # row comment")
+        lines.append(f"          - runner: {runner}")
+        lines.append(f"            package_platform: {platform}")
+        valid = EXPECTED_NATIVE_TARGET_FLAGS[platform]
+        if platform in mutations:
+            value = _mutate_target_flags(rng, valid, mutations[platform])
+        else:
+            gap = " " * rng.randint(1, 3)
+            value = gap.join(valid.split())
+            if rng.random() < 0.3:
+                value = f" {value} "
+        if value is not None:
+            key_gap = " " * rng.randint(1, 3)
+            lines.append(f"            target_flags:{key_gap}{_render_yaml_scalar(rng, value)}")
+        lines.append(f"            profile: {profile}")
+    lines.append("    steps:")
+    lines.append("      - run: echo ok")
+    return "\n".join(lines) + "\n"
+
+
+def _fuzz_native_target_cases(seed: int = 0x20261229, iterations: int = 300) -> list[tuple[str, dict[str, str]]]:
+    rng = random.Random(seed)
+    platforms = list(EXPECTED_NATIVE_TARGET_FLAGS)
+    cases: list[tuple[str, dict[str, str]]] = []
+    for _ in range(iterations):
+        mutations: dict[str, str] = {}
+        if rng.random() < 0.7:
+            count = rng.randint(1, len(platforms))
+            for platform in rng.sample(platforms, count):
+                mutations[platform] = rng.choice(TARGET_FLAG_MUTATIONS)
+        cases.append((_build_fuzz_native_workflow(rng, mutations), mutations))
+    return cases
+
+
+class NativeTargetFlagsTests(unittest.TestCase):
+    def test_native_matrix_pins_target_flags_matching_pr_workflow(self) -> None:
+        pr_flags = sdk_napi_target_flags(PR_WORKFLOW_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(pr_flags, EXPECTED_NATIVE_TARGET_FLAGS)
+
+        workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.assertEqual([], native_target_flag_problems(workflow, pr_flags))
+
+        job = _parse_job(workflow, "native")
+        steps = {step.get("name"): step for step in job["steps"] if isinstance(step, dict)}
+        release_safe = str(steps["Build ReleaseSafe addon"]["run"])
+        profiled = str(steps["Train and build the addon"]["run"])
+        self.assertIn("${{ matrix.target_flags }}", release_safe)
+        self.assertIn('--target-flags "${{ matrix.target_flags }}"', profiled)
+
+    def test_fuzz_native_matrix_target_flags(self) -> None:
+        cases = _fuzz_native_target_cases(0x20261229, 300)
+        seen_valid = 0
+        seen_mutations: set[str] = set()
+        for index, (workflow, mutations) in enumerate(cases):
+            problems = native_target_flag_problems(workflow, EXPECTED_NATIVE_TARGET_FLAGS)
+            if mutations:
+                seen_mutations.update(mutations.values())
+                self.assertTrue(problems, f"case {index} accepted invalid mutations {mutations}:\n{workflow}")
+                for platform in mutations:
+                    self.assertTrue(
+                        any(problem.startswith(f"{platform}:") for problem in problems),
+                        f"case {index} missed {platform} ({mutations[platform]}): {problems}",
+                    )
+            else:
+                seen_valid += 1
+                self.assertEqual([], problems, f"case {index} rejected valid workflow:\n{workflow}")
+        self.assertGreater(seen_valid, 0)
+        self.assertEqual(seen_mutations, set(TARGET_FLAG_MUTATIONS))
+
+    def test_planted_checker_mistakes_are_caught_by_fuzz_cases(self) -> None:
+        cases = _fuzz_native_target_cases(0x20261229, 300)
+        skip_darwin_missed = any(
+            mutations and all(p.startswith("darwin-") for p in mutations)
+            and not native_target_flag_problems(
+                workflow, {p: f for p, f in EXPECTED_NATIVE_TARGET_FLAGS.items() if not p.startswith("darwin-")},
+            )
+            for workflow, mutations in cases
+        )
+        # Filter out unexpected-platform errors to model a checker that ignores darwin-* rows entirely.
+        ignore_darwin_missed = any(
+            mutations and not [
+                problem
+                for problem in native_target_flag_problems(workflow, EXPECTED_NATIVE_TARGET_FLAGS)
+                if not problem.startswith("darwin-")
+            ]
+            for workflow, mutations in cases
+        )
+        ignore_cpu_missed = any(
+            mutations and not [
+                problem
+                for problem in native_target_flag_problems(workflow, EXPECTED_NATIVE_TARGET_FLAGS)
+                if "-Dcpu=baseline" not in problem
+            ]
+            for workflow, mutations in cases
+        )
+        self.assertFalse(skip_darwin_missed)
+        self.assertTrue(ignore_darwin_missed)
+        self.assertTrue(ignore_cpu_missed)
 
 
 if __name__ == "__main__":
