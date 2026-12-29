@@ -11,6 +11,7 @@ const types = @import("../core/shared/types.zig");
 const durable_model = @import("../core/shared/durable_model.zig");
 const gateway_client = @import("client.zig");
 const chat_completions_protocol = @import("chat_completions_protocol.zig");
+const openai_codex = @import("openai_codex.zig");
 const responses_protocol = @import("responses_protocol.zig");
 const tool_call_ids = @import("tool_call_ids.zig");
 const sse_stream = @import("sse.zig");
@@ -397,74 +398,7 @@ pub fn completeFromStream(
     reader: *std.Io.Reader,
     progress: ?sse_stream.Progress,
 ) !stream_provider.Result {
-    var events = request.events;
-    var key_slot: [1][]const u8 = undefined;
-    var completion = try consumeSseCallbacks(
-        alloc,
-        reader,
-        .{
-            .context = &events,
-            .on_content = stream_provider.EventSink.onContentChunk,
-            .on_tool_start = stream_provider.EventSink.onToolStart,
-            .on_reasoning = stream_provider.EventSink.onReasoningChunk,
-            .on_reasoning_start = stream_provider.EventSink.onReasoningStart,
-            .on_tool_input = stream_provider.EventSink.onToolInputChunk,
-            .on_tool_input_progress = stream_provider.EventSink.onToolInputProgress,
-        },
-        request.cancel_flag,
-        request.content_capture_limit,
-        progress,
-        .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages },
-        chat_completions_protocol.secretList(&key_slot, request.credential.secret()),
-    );
-    errdefer {
-        var owned = stream_provider.Result{ .completed = .{
-            .completion = completion,
-            .ownership = .owned,
-        } };
-        owned.deinit(alloc);
-    }
-    // An error event can quote the token this request sent, as an error body can.
-    try chat_completions_protocol.redactCompletionFailureDetail(alloc, &completion, request.credential.secret());
-    return .{ .completed = .{
-        .completion = completion,
-        .ownership = .owned,
-    } };
-}
-
-fn consumeSse(
-    alloc: Allocator,
-    reader: *std.Io.Reader,
-    callback_ctx: *anyopaque,
-    on_content_chunk: stream_provider.StreamCallback,
-    on_tool_start: ?stream_provider.ToolStartCallback,
-    on_reasoning_chunk: ?stream_provider.StreamCallback,
-    on_reasoning_start: ?stream_provider.ReasoningStartCallback,
-    on_tool_input_chunk: ?stream_provider.StreamCallback,
-    cancel_flag: *std.atomic.Value(bool),
-    content_capture_limit: ?usize,
-    progress: ?sse_stream.Progress,
-    conversation: tool_call_ids.Conversation,
-    /// The token the request sent, which the failure detail masks.
-    secrets: []const []const u8,
-) !types.ModelCompletion {
-    return consumeSseCallbacks(
-        alloc,
-        reader,
-        .{
-            .context = callback_ctx,
-            .on_content = on_content_chunk,
-            .on_tool_start = on_tool_start,
-            .on_reasoning = on_reasoning_chunk,
-            .on_reasoning_start = on_reasoning_start,
-            .on_tool_input = on_tool_input_chunk,
-        },
-        cancel_flag,
-        content_capture_limit,
-        progress,
-        conversation,
-        secrets,
-    );
+    return openai_codex.completeFromStreamWith(alloc, request, reader, progress, consumeSseCallbacks);
 }
 
 fn consumeSseCallbacks(
@@ -741,15 +675,15 @@ test "xAI Grok SSE maps text reasoning tools and usage" {
     var capture: Capture = .{};
     defer capture.content.deinit(std.testing.allocator);
     defer capture.reasoning.deinit(std.testing.allocator);
-    const completion = try consumeSse(
+    const completion = try consumeSseCallbacks(
         std.testing.allocator,
         &reader,
-        &capture,
-        Capture.contentChunk,
-        Capture.toolStart,
-        Capture.reasoningChunk,
-        null,
-        null,
+        .{
+            .context = &capture,
+            .on_content = Capture.contentChunk,
+            .on_tool_start = Capture.toolStart,
+            .on_reasoning = Capture.reasoningChunk,
+        },
         &cancelled,
         null,
         null,
@@ -1234,15 +1168,13 @@ fn consumeTestSse(bytes: []const u8) !types.ModelCompletion {
     var reader: std.Io.Reader = .fixed(bytes);
     var cancelled = std.atomic.Value(bool).init(false);
     var callback_context: u8 = 0;
-    return consumeSse(
+    return consumeSseCallbacks(
         std.testing.allocator,
         &reader,
-        &callback_context,
-        ignoreTestChunk,
-        null,
-        null,
-        null,
-        null,
+        .{
+            .context = &callback_context,
+            .on_content = ignoreTestChunk,
+        },
         &cancelled,
         null,
         null,

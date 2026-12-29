@@ -18,6 +18,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
+const io_mod = @import("../shared/io.zig");
 const wire = @import("wire.zig");
 
 /// The start of each bridge folder's name; the rest is 16 hex digits.
@@ -78,7 +79,7 @@ fn sweepFolder(io: std.Io, base_dir: std.Io.Dir, name: []const u8) bool {
         return false;
     };
     defer folder.close(io);
-    if (!ownPrivateFolder(folder)) {
+    if (!io_mod.ownPrivateFolder(folder)) {
         debug_trace.logf("mcp-call", "socket sweep left name={s}: not this user's private folder", .{name});
         return false;
     }
@@ -111,20 +112,6 @@ fn sweepFolder(io: std.Io, base_dir: std.Io.Dir, name: []const u8) bool {
 fn leftAfter(name: []const u8, what: []const u8, err: anyerror) bool {
     debug_trace.logf("mcp-call", "socket sweep left name={s}: {s} not removed err={s}", .{ name, what, @errorName(err) });
     return false;
-}
-
-/// Whether the open folder belongs to this user and only this user can use it.
-fn ownPrivateFolder(folder: std.Io.Dir) bool {
-    if (comptime builtin.target.os.tag == .linux) {
-        const linux = std.os.linux;
-        var buf = std.mem.zeroes(linux.Statx);
-        if (linux.errno(linux.statx(folder.handle, "", linux.AT.EMPTY_PATH, linux.STATX.BASIC_STATS, &buf)) != .SUCCESS) return false;
-        return buf.uid == linux.geteuid() and buf.mode & 0o077 == 0;
-    } else {
-        var buf = std.mem.zeroes(std.c.Stat);
-        if (std.c.fstat(folder.handle, &buf) != 0) return false;
-        return buf.uid == std.c.geteuid() and buf.mode & 0o077 == 0;
-    }
 }
 
 const testing = std.testing;

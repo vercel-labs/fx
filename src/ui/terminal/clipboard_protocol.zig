@@ -78,10 +78,7 @@ const ReplyStart = union(enum) {
 /// Exact DECRPM (`CSI ? 5522 ; Ps $ y`) status value for mode 5522.
 const ModeReport = enum {
     unrecognized, // Ps = 0
-    set, // Ps = 1
     reset, // Ps = 2
-    permanently_set, // Ps = 3
-    permanently_reset, // Ps = 4
 
     /// True when the report proves DEC mode 5522 is not active (`Ps = 2` reset
     /// or `Ps = 0` not recognized) so unsolicited OSC 5522 paste events cannot
@@ -98,10 +95,7 @@ pub fn classifyModeReport(candidate: []const u8) ?ModeReport {
     if (rest.len != 3 or rest[1] != '$' or rest[2] != 'y') return null;
     return switch (rest[0]) {
         '0' => .unrecognized,
-        '1' => .set,
         '2' => .reset,
-        '3' => .permanently_set,
-        '4' => .permanently_reset,
         else => null,
     };
 }
@@ -342,18 +336,7 @@ const RequestError = enum {
     too_large,
     malformed,
 
-    fn toImageOutcome(self: RequestError) Outcome {
-        return switch (self) {
-            .unsupported => .unsupported,
-            .denied => .denied,
-            .busy => .busy,
-            .timed_out => .timed_out,
-            .too_large => .too_large,
-            .malformed => .malformed,
-        };
-    }
-
-    fn toTextOutcome(self: RequestError) TextOutcome {
+    fn toOutcome(self: RequestError, comptime T: type) T {
         return switch (self) {
             .unsupported => .unsupported,
             .denied => .denied,
@@ -1155,8 +1138,8 @@ pub const Reader = struct {
         zeroAndFreeList(&self.payload, alloc);
         zeroAndFreeList(&self.packet, alloc);
         switch (self.request_kind) {
-            .image => self.storeImageOutcome(alloc, err.toImageOutcome()),
-            .text => self.storeTextOutcome(alloc, err.toTextOutcome()),
+            .image => self.storeImageOutcome(alloc, err.toOutcome(Outcome)),
+            .text => self.storeTextOutcome(alloc, err.toOutcome(TextOutcome)),
         }
     }
 

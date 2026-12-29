@@ -1,9 +1,9 @@
 const std = @import("std");
 const web_search_contract = @import("web_search_contract.zig");
 
-pub const SearchBackendId = web_search_contract.SearchBackendId;
-pub const BackendFeatureMode = web_search_contract.BackendFeatureMode;
-pub const BackendCapabilities = web_search_contract.BackendCapabilities;
+const SearchBackendId = web_search_contract.SearchBackendId;
+const BackendFeatureMode = web_search_contract.BackendFeatureMode;
+const BackendCapabilities = web_search_contract.BackendCapabilities;
 
 pub const BackendPolicy = struct {
     id: SearchBackendId,
@@ -26,13 +26,6 @@ pub const WebSearchPolicy = struct {
     preferred_backends: []const SearchBackendId = &.{},
     backend_policies: []const BackendPolicy = &.{},
 };
-
-pub fn hasAdmittedBackendPolicy(backends: []const BackendPolicy) bool {
-    for (backends) |backend| {
-        if (backendPolicyIsAdmitted(backend)) return true;
-    }
-    return false;
-}
 
 pub fn selectBackend(policy: WebSearchPolicy, input: InputFeatures) ?BackendPolicy {
     // Relaxed filter behavior needs a separate explicit opt-in contract.

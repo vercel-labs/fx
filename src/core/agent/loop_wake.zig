@@ -13,6 +13,7 @@
 //! timeout ended (`tests/tla/loop_wake/LoopWake.tla` EveryEventDrawn,
 //! OneWakePerArm).
 
+const builtin = @import("builtin");
 const std = @import("std");
 
 const WakeFn = *const fn () void;
@@ -43,8 +44,9 @@ pub fn notify() void {
     wake();
 }
 
-/// The wake an event would call now, or null while the loop is not armed.
+/// Test-only: the wake an event would call now, or null while the loop is not armed.
 pub fn armedWake() ?WakeFn {
+    if (comptime !builtin.is_test) @compileError("armedWake is test-only");
     if (!armed.load(.seq_cst)) return null;
     return wake_fn.load(.acquire);
 }

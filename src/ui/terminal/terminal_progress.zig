@@ -31,7 +31,7 @@ pub const State = enum {
     @"error",
 };
 
-pub const Environment = struct {
+const Environment = struct {
     term: ?[]const u8 = null,
     term_program: ?[]const u8 = null,
     term_program_version: ?[]const u8 = null,
@@ -72,7 +72,7 @@ pub fn supported() bool {
 }
 
 /// Pure terminal capability check against supplied environment values.
-pub fn supportedFor(env: Environment) bool {
+fn supportedFor(env: Environment) bool {
     if (env.term) |term| {
         if (std.mem.eql(u8, term, "dumb")) return false;
         if (std.mem.startsWith(u8, term, "tmux") or std.mem.startsWith(u8, term, "screen")) return false;

@@ -784,7 +784,7 @@ fn testNotice(turn_id: u64, shown_on: @FieldType(CancelNotice, "shown_on")) Canc
 }
 
 test "a cancel takes the slot and every earlier turn's notice waits below the later turns (D108)" {
-    var agent: struct { cancel_notice: ?CancelNotice = null, closing_cancel_notices: agents.ClosingCancelNotices = .{} } = .{};
+    var agent: struct { cancel_notice: ?CancelNotice = null, closing_cancel_notices: @FieldType(agents.Agent, "closing_cancel_notices") = .{} } = .{};
     agent.cancel_notice = testNotice(40, .line);
     takeCancelNotice(&agent, testNotice(41, .line));
     try std.testing.expectEqual(@as(usize, 1), agent.closing_cancel_notices.len);
@@ -806,7 +806,7 @@ test "a cancel takes the slot and every earlier turn's notice waits below the la
 }
 
 test "earlier notices wait below the later turns as many as the turn marks' ring holds" {
-    var agent: struct { cancel_notice: ?CancelNotice = null, closing_cancel_notices: agents.ClosingCancelNotices = .{} } = .{};
+    var agent: struct { cancel_notice: ?CancelNotice = null, closing_cancel_notices: @FieldType(agents.Agent, "closing_cancel_notices") = .{} } = .{};
     for (1..turn_marks.capacity + 2) |turn| takeCancelNotice(&agent, testNotice(turn, .line));
     try std.testing.expectEqual(@as(usize, turn_marks.capacity), agent.closing_cancel_notices.len);
     try std.testing.expectEqual(@as(u64, 1), agent.closing_cancel_notices.slice()[0].turn.id());
@@ -844,33 +844,16 @@ pub fn Runtime(comptime App: type) type {
             return app.shell.insertAssistantTextBeforePinnedLine(app.alloc, line, text);
         }
 
-        fn insertCancelledHeldTable(app: *App, agent: *const AppAgent, table: assistant_presentation.TablePayload) !bool {
+        fn insertCancelledHeldBlock(comptime method_name: []const u8, app: *App, agent: *const AppAgent, payload: anytype) !bool {
             if (!releasingCancelledHeld(agent)) return false;
-            if (comptime !@hasDecl(@TypeOf(app.shell), "insertAssistantTableBeforePinnedLine")) return false;
+            const Shell = @TypeOf(app.shell);
+            if (comptime !@hasDecl(Shell, method_name)) return false;
             const line = cancelledHeldTargetLine(agent);
             if (line == 0) return false;
-            var owned = try table.clone(app.alloc);
+            var owned = try payload.clone(app.alloc);
             var handed_off = false;
             errdefer if (!handed_off) owned.deinit(app.alloc);
-            const inserted = try app.shell.insertAssistantTableBeforePinnedLine(app.alloc, line, owned);
-            if (!inserted) {
-                owned.deinit(app.alloc);
-                handed_off = true;
-                return false;
-            }
-            handed_off = true;
-            return true;
-        }
-
-        fn insertCancelledHeldCodeBlock(app: *App, agent: *const AppAgent, block: assistant_presentation.CodeBlockPayload) !bool {
-            if (!releasingCancelledHeld(agent)) return false;
-            if (comptime !@hasDecl(@TypeOf(app.shell), "insertAssistantCodeBlockBeforePinnedLine")) return false;
-            const line = cancelledHeldTargetLine(agent);
-            if (line == 0) return false;
-            var owned = try block.clone(app.alloc);
-            var handed_off = false;
-            errdefer if (!handed_off) owned.deinit(app.alloc);
-            const inserted = try app.shell.insertAssistantCodeBlockBeforePinnedLine(app.alloc, line, owned);
+            const inserted = try @field(Shell, method_name)(&app.shell, app.alloc, line, owned);
             if (!inserted) {
                 owned.deinit(app.alloc);
                 handed_off = true;
@@ -1005,7 +988,7 @@ pub fn Runtime(comptime App: type) type {
         /// saved, so its commit gate stops waiting for it
         /// (`WorkerRuntime.acknowledgeFinishDropped`), and a cancel of that
         /// turn learns its end is not in the log.
-        pub fn acknowledgeDroppedFinish(agent: *AppAgent, finished: types.FinishedPrompt, reason: []const u8) void {
+        fn acknowledgeDroppedFinish(agent: *AppAgent, finished: types.FinishedPrompt, reason: []const u8) void {
             noteTurnEnd(agent, finished.turn_id, false);
             if (comptime agents.hasAgentField(App, "worker") and
                 @hasDecl(@TypeOf(agent.worker), "acknowledgeFinishDropped"))
@@ -1027,8 +1010,7 @@ pub fn Runtime(comptime App: type) type {
         /// Clears the pacer of `app`: pending presentation text, tail slots, held
         /// call lines, and any deferred presentation. History is already committed
         /// at drain, so clearing the pacer never drops an unsaved turn.
-        pub fn clearPacer(app: *App, agent: *AppAgent, reason: []const u8) void {
-            _ = agent;
+        pub fn clearPacer(app: *App, reason: []const u8) void {
             if (app.pacer.takeDeferredSaveFailure()) |failure| {
                 app_session_runtime.Runtime(App).writeDroppedSaveFailureNotice(app, failure, reason);
             }
@@ -1089,12 +1071,8 @@ pub fn Runtime(comptime App: type) type {
             try agent.worker.syncQueuedPromptPermissionState(std.heap.c_allocator, grants, snapshot);
         }
 
-        pub fn propagateHistoryTurn(app: *App, agent: *AppAgent, turn: types.HistoryTurn, max_history_turns: usize) !void {
-            if (comptime @hasDecl(App, "propagateHistoryTurn")) {
-                try app.propagateHistoryTurn(turn);
-                return;
-            }
-            try agent.worker.propagateHistoryTurn(std.heap.c_allocator, turn, max_history_turns);
+        pub fn propagateHistoryTurn(_: *App, agent: *AppAgent, turn: types.HistoryTurn) !void {
+            try agent.worker.propagateHistoryTurn(std.heap.c_allocator, turn);
         }
 
         pub fn commitContextCompaction(
@@ -1102,7 +1080,6 @@ pub fn Runtime(comptime App: type) type {
             summary: types.CompactedSummaryHistoryTurn,
             active_prefix: ?types.AssistantHistoryTurn,
             retained_from: ?types.ContextHistoryCut,
-            max_history_turns: usize,
         ) !void {
             if (comptime @hasDecl(@TypeOf(agent.worker), "commitContextCompaction")) {
                 try agent.worker.commitContextCompaction(
@@ -1110,7 +1087,6 @@ pub fn Runtime(comptime App: type) type {
                     summary,
                     active_prefix,
                     retained_from,
-                    max_history_turns,
                 );
                 return;
             }
@@ -1118,10 +1094,6 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn propagateGrant(app: *App, agent: *AppAgent, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) !void {
-            if (comptime @hasDecl(App, "propagateGrant")) {
-                try app.propagateGrant(tool_name, target_path, shell_epoch);
-                return;
-            }
             try app_permission_runtime.Runtime(App).allowAtOnce(app, agent, tool_name, target_path, shell_epoch);
             try agent.worker.propagateGrant(std.heap.c_allocator, tool_name, target_path, shell_epoch);
         }
@@ -1169,11 +1141,7 @@ pub fn Runtime(comptime App: type) type {
             try agent.worker.pushEvent(std.heap.c_allocator, event);
         }
 
-        pub fn pushOwnedEvent(app: *App, agent: *AppAgent, event: WorkerEvent) !void {
-            if (comptime @hasDecl(App, "pushWorkerEvent")) {
-                try app.pushWorkerEvent(event);
-                return;
-            }
+        pub fn pushOwnedEvent(_: *App, agent: *AppAgent, event: WorkerEvent) !void {
             try agent.worker.pushOwnedEvent(std.heap.c_allocator, event);
         }
 
@@ -1218,7 +1186,6 @@ pub fn Runtime(comptime App: type) type {
             var staged: assistant_presentation.StagedAssistantTail = .{
                 .mode = update.mode,
                 .queued_ns = queued_ns,
-                .prefix_delta = update.prefix_delta,
                 .events = update.events,
             };
             try pushEvent(app, agent, .{ .assistant_presentation = .{ .staged_assistant_tail = &staged } });
@@ -1236,7 +1203,6 @@ pub fn Runtime(comptime App: type) type {
                 .mode = update.mode,
                 .queued_ns = queued_ns,
                 .committed_text = @constCast(text),
-                .prefix_delta = update.prefix_delta,
                 .events = update.events,
             };
             try pushEvent(app, agent, .{ .assistant_presentation = .{ .staged_assistant_tail = &staged } });
@@ -1260,14 +1226,6 @@ pub fn Runtime(comptime App: type) type {
             chunk: []const u8,
         ) !void {
             if (chunk.len == 0) return;
-            if (comptime @hasDecl(App, "pushCommandOutputWithLifecycle")) {
-                try app.pushCommandOutputWithLifecycle(lifecycle_id, stream, chunk);
-                return;
-            }
-            if (comptime @hasDecl(App, "pushCommandOutput")) {
-                try app.pushCommandOutput(stream, stream.agent(), chunk);
-                return;
-            }
             try pushEvent(app, agent, .{ .command_output = worker_runtime.CommandOutputChunk.init(
                 lifecycle_id,
                 stream,
@@ -1314,16 +1272,23 @@ pub fn Runtime(comptime App: type) type {
             return named;
         }
 
-        pub fn pushWebSearchProgress(app: *App, agent: *AppAgent, call_id: []const u8, progress: types.WebSearchProgress) !void {
+        fn pushWebProgress(
+            comptime kind: []const u8,
+            comptime format_fn: anytype,
+            app: *App,
+            agent: *AppAgent,
+            call_id: []const u8,
+            progress: anytype,
+        ) !void {
             const id = agent.worker.activeToolLifecycleId(call_id) orelse {
                 debug_trace.logf(
                     "ui_activity",
-                    "web search progress missing active lifecycle identity",
+                    "web " ++ kind ++ " progress missing active lifecycle identity",
                     .{},
                 );
                 return;
             };
-            const label = try formatWebSearchProgress(std.heap.c_allocator, progress);
+            const label = try format_fn(std.heap.c_allocator, progress);
             defer std.heap.c_allocator.free(label);
             try pushToolLifecycle(app, agent, .{ .progress = .{
                 .id = id,
@@ -1331,21 +1296,12 @@ pub fn Runtime(comptime App: type) type {
             } });
         }
 
+        pub fn pushWebSearchProgress(app: *App, agent: *AppAgent, call_id: []const u8, progress: types.WebSearchProgress) !void {
+            return pushWebProgress("search", formatWebSearchProgress, app, agent, call_id, progress);
+        }
+
         pub fn pushWebFetchProgress(app: *App, agent: *AppAgent, call_id: []const u8, progress: types.WebFetchProgress) !void {
-            const id = agent.worker.activeToolLifecycleId(call_id) orelse {
-                debug_trace.logf(
-                    "ui_activity",
-                    "web fetch progress missing active lifecycle identity",
-                    .{},
-                );
-                return;
-            };
-            const label = try formatWebFetchProgress(std.heap.c_allocator, progress);
-            defer std.heap.c_allocator.free(label);
-            try pushToolLifecycle(app, agent, .{ .progress = .{
-                .id = id,
-                .text = label,
-            } });
+            return pushWebProgress("fetch", formatWebFetchProgress, app, agent, call_id, progress);
         }
 
         pub fn pushSemanticNotice(app: *App, agent: *AppAgent, notice: types.SemanticNotice) !void {
@@ -1682,20 +1638,11 @@ pub fn Runtime(comptime App: type) type {
             try tickWithDrainBudget(app, agent, event_handlers, null);
         }
 
-        /// `tick` for the interactive loop: once `budget_ns` has passed, the
-        /// drain stops before its next event and puts the rest back, so the
-        /// loop reads keys and paints before applying them.
-        pub fn tickWithinBudget(
-            app: *App,
-            agent: *AppAgent,
-            event_handlers: WorkerEventHandlers,
-            budget_ns: i128,
-        ) !void {
-            try tickWithDrainBudget(app, agent, event_handlers, budget_ns);
-        }
-
-        /// `tickWithinBudget` with a loop pass's allowance: `none` leaves the
-        /// queue for a later pass but still syncs and animates the agent.
+        /// `tick` for the interactive loop with a loop pass's allowance: once a
+        /// budget has passed, the drain stops before its next event and puts the
+        /// rest back, so the loop reads keys and paints before applying them.
+        /// `none` leaves the queue for a later pass but still syncs and animates
+        /// the agent.
         pub fn tickWithinAllowance(
             app: *App,
             agent: *AppAgent,
@@ -2221,7 +2168,7 @@ pub fn Runtime(comptime App: type) type {
                                 );
                             },
                             .table => |table| {
-                                if (try insertCancelledHeldTable(app, agent, table)) {
+                                if (try insertCancelledHeldBlock("insertAssistantTableBeforePinnedLine", app, agent, table)) {
                                     noteStreamedPiece(app, agent);
                                 } else {
                                     drain_owns_current = false;
@@ -2230,7 +2177,7 @@ pub fn Runtime(comptime App: type) type {
                                 }
                             },
                             .code_block => |block| {
-                                if (try insertCancelledHeldCodeBlock(app, agent, block)) {
+                                if (try insertCancelledHeldBlock("insertAssistantCodeBlockBeforePinnedLine", app, agent, block)) {
                                     noteStreamedPiece(app, agent);
                                 } else {
                                     drain_owns_current = false;
@@ -2271,7 +2218,6 @@ pub fn Runtime(comptime App: type) type {
                                     if (committed_text.len > 0) batch.alloc.free(committed_text);
                                     const update: assistant_presentation.AssistantTailUpdate = .{
                                         .mode = staged.mode,
-                                        .prefix_delta = staged.prefix_delta,
                                         .events = staged.events,
                                     };
                                     const queued_ns = staged.queued_ns;
@@ -3543,10 +3489,9 @@ const FakeWorker = struct {
         return self.active_turn_id;
     }
 
-    pub fn propagateHistoryTurn(self: *FakeWorker, alloc: std.mem.Allocator, turn: types.HistoryTurn, max_history_turns: usize) !void {
+    pub fn propagateHistoryTurn(self: *FakeWorker, alloc: std.mem.Allocator, turn: types.HistoryTurn) !void {
         _ = alloc;
         _ = turn;
-        _ = max_history_turns;
         self.propagated_history_turns += 1;
     }
 
@@ -3693,7 +3638,6 @@ const FakeShell = struct {
     command_output_display: FakeCommandOutputDisplay = .{},
     shimmer_active: bool = false,
     loading_marker_active: bool = false,
-    native_history_active: bool = false,
     render_requests: render_request.RenderRequestState = .{},
     lifecycle: transcript_runtime.TranscriptRuntime = .{
         .layout = .{
@@ -3702,52 +3646,12 @@ const FakeShell = struct {
             .content_bottom = 20,
             .divider_top_row = 21,
             .input_row = 22,
-            .divider_bottom_row = 23,
-            .hint_row = 24,
         },
     },
-    raw_entries: std.ArrayList([]u8) = .empty,
-    updated_entries: usize = 0,
-    last_class: transcript_runtime.RawEntryClass = .unknown_raw,
-    trim_calls: usize = 0,
     fail_next_update: bool = false,
 
     fn deinit(self: *FakeShell, alloc: std.mem.Allocator) void {
         self.lifecycle.deinit(alloc);
-        for (self.raw_entries.items) |entry| alloc.free(entry);
-        self.raw_entries.deinit(alloc);
-    }
-
-    fn nativeHistoryActive(self: *const FakeShell) bool {
-        return self.native_history_active;
-    }
-
-    fn trimTrailingBlankLines(self: *FakeShell) void {
-        self.trim_calls += 1;
-    }
-
-    fn appendRawTranscriptEntry(self: *FakeShell, alloc: std.mem.Allocator, line: []const u8) !u32 {
-        try self.raw_entries.append(alloc, try alloc.dupe(u8, line));
-        return @intCast(self.raw_entries.items.len);
-    }
-
-    fn appendRawTranscriptEntryClassified(self: *FakeShell, alloc: std.mem.Allocator, line: []const u8, class: transcript_runtime.RawEntryClass) !u32 {
-        self.last_class = class;
-        return self.appendRawTranscriptEntry(alloc, line);
-    }
-
-    fn updateRawBytesEntry(self: *FakeShell, alloc: std.mem.Allocator, entry_id: u32, line: []const u8) !bool {
-        const index = entry_id - 1;
-        alloc.free(self.raw_entries.items[index]);
-        self.raw_entries.items[index] = try alloc.dupe(u8, line);
-        self.updated_entries += 1;
-        return true;
-    }
-
-    fn setRawEntryClass(self: *FakeShell, entry_id: u32, class: transcript_runtime.RawEntryClass) bool {
-        _ = entry_id;
-        self.last_class = class;
-        return true;
     }
 
     pub fn applyToolLifecycle(
@@ -3810,7 +3714,7 @@ const FakeShell = struct {
     }
 
     fn toolStatusEntryLabel(self: *const FakeShell, entry_id: u32) ?[]const u8 {
-        return self.lifecycle.toolStatusEntryLabel(entry_id);
+        return @import("../../ui/transcript/store.zig").toolStatusEntryLabel(&self.lifecycle, entry_id);
     }
 
     fn finalizedToolTurnWatermark(self: *const FakeShell) u64 {
@@ -3819,11 +3723,6 @@ const FakeShell = struct {
 
     fn lifecyclePinCount(self: *const FakeShell) usize {
         return self.lifecycle.lifecyclePinCount();
-    }
-
-    fn replaceableEntryId(self: *FakeShell) ?u32 {
-        _ = self;
-        return null;
     }
 
     fn resetCommandOutputDisplay(self: *FakeShell, alloc: std.mem.Allocator, reason: []const u8) void {
@@ -3838,10 +3737,8 @@ const FakeShell = struct {
 };
 
 const FakePacer = struct {
-    flushed: usize = 0,
     completed_assistant_presentation_tail: bool = false,
     deferred_presentation: ?assistant_pacer.DeferredPresentation = null,
-    deferred_started_ns: ?i128 = null,
 
     fn hasCompletedAssistantPresentationTail(self: *const FakePacer) bool {
         return self.completed_assistant_presentation_tail;
@@ -3855,25 +3752,6 @@ const FakePacer = struct {
 
     fn takeDeferredSaveFailure(_: *FakePacer) ?anyerror {
         return null;
-    }
-};
-
-const FakeSubagents = struct {
-    view_active: bool = false,
-    child_busy: bool = false,
-    child_shell: FakeShell = .{},
-    child_render_requests: render_request.RenderRequestState = .{},
-
-    fn isViewActive(self: FakeSubagents) bool {
-        return self.view_active;
-    }
-
-    fn activeRenderRequests(self: *FakeSubagents) *render_request.RenderRequestState {
-        return &self.child_render_requests;
-    }
-
-    fn deinit(self: *FakeSubagents, alloc: std.mem.Allocator) void {
-        self.child_shell.deinit(alloc);
     }
 };
 
@@ -3892,16 +3770,10 @@ const FakeApp = struct {
     input_runtime: InputRuntime = .{},
     shell: FakeShell = .{},
     pacer: FakePacer = .{},
-    subagents: FakeSubagents = .{},
     metrics: types.Metrics = .{},
     should_exit: bool = false,
     frame_commits: usize = 0,
     transcript: std.ArrayList(u8) = .empty,
-    replaceable_count: usize = 0,
-    replaceable_silent_count: usize = 0,
-    replace_count: usize = 0,
-    replace_silent_count: usize = 0,
-    last_class: transcript_runtime.RawEntryClass = .unknown_raw,
     attention_count: usize = 0,
     last_attention_turn_id: u64 = 0,
     last_attention_kind: ?@import("../hooks/hooks.zig").AttentionKind = null,
@@ -3940,7 +3812,6 @@ const FakeApp = struct {
         self.agent().session_title.deinit(self.alloc);
         self.input_runtime.deinit(self.alloc);
         self.shell.deinit(self.alloc);
-        self.subagents.deinit(self.alloc);
         self.transcript.deinit(self.alloc);
         self.stored_login_sign_in_closes.deinit(self.alloc);
     }
@@ -3970,54 +3841,10 @@ const FakeApp = struct {
         if (finished.snapshot_file_ownership) |ownership| ownership.transfer();
     }
 
-    fn writeTranscript(self: *FakeApp, text: []const u8, record: bool) !void {
-        _ = record;
-        try self.transcript.appendSlice(self.alloc, text);
-    }
-
     pub fn writeDomainNotice(self: *FakeApp, notice: types.SemanticNotice, _: bool) !void {
         try self.transcript.appendSlice(self.alloc, notice.topic);
         try self.transcript.appendSlice(self.alloc, ":");
         try self.transcript.appendSlice(self.alloc, notice.body);
-    }
-
-    fn writeTranscriptClassified(self: *FakeApp, text: []const u8, record: bool, class: transcript_runtime.RawEntryClass) !void {
-        self.last_class = class;
-        try self.writeTranscript(text, record);
-    }
-
-    fn appendReplaceableTranscriptLine(self: *FakeApp, text: []const u8) !u32 {
-        self.replaceable_count += 1;
-        try self.transcript.appendSlice(self.alloc, text);
-        return @intCast(self.replaceable_count);
-    }
-
-    fn appendReplaceableTranscriptLineClassified(self: *FakeApp, text: []const u8, class: transcript_runtime.RawEntryClass) !u32 {
-        self.last_class = class;
-        return self.appendReplaceableTranscriptLine(text);
-    }
-
-    fn appendReplaceableTranscriptLineSilent(self: *FakeApp, text: []const u8) !u32 {
-        self.replaceable_silent_count += 1;
-        try self.transcript.appendSlice(self.alloc, text);
-        return @intCast(self.replaceable_silent_count);
-    }
-
-    fn appendReplaceableTranscriptLineSilentClassified(self: *FakeApp, text: []const u8, class: transcript_runtime.RawEntryClass) !u32 {
-        self.last_class = class;
-        return self.appendReplaceableTranscriptLineSilent(text);
-    }
-
-    fn replaceTrailingTranscriptLine(self: *FakeApp, text: []const u8) !bool {
-        self.replace_count += 1;
-        try self.transcript.appendSlice(self.alloc, text);
-        return false;
-    }
-
-    fn replaceTrailingTranscriptLineSilent(self: *FakeApp, text: []const u8) !bool {
-        self.replace_silent_count += 1;
-        try self.transcript.appendSlice(self.alloc, text);
-        return false;
     }
 
     pub fn approvalWaitsOnPerson(self: *FakeApp, waiting: anytype) bool {
@@ -4386,7 +4213,7 @@ const PacedTranscriptBridge = struct {
         while (self.pacer.hasPending()) : (ticks += 1) {
             try std.testing.expect(ticks < 1_000);
             try self.tickPacer(now_ns);
-            now_ns += assistant_pacer.reveal_frame_ns;
+            now_ns += 16 * std.time.ns_per_ms;
         }
     }
 
@@ -5084,7 +4911,6 @@ test "core.app_worker_runtime keeps visible animation alive after native history
         .last_activity_kind = .ask,
     };
     app.shell.shimmer_active = true;
-    app.shell.native_history_active = true;
     app.shell.render_requests.animation_visible = true;
     app.shell.render_requests.animation_next_deadline_ms = 1;
 
@@ -5800,7 +5626,6 @@ test "core.app_worker_runtime queued command completion preserves three thousand
             .system_notice_text_style = "",
             .reset_style = "",
             .dim_style = "",
-            .red_style = "",
         };
 
         fn output(
@@ -7588,7 +7413,6 @@ test "core.app_worker_runtime finalizes open command output at the turn boundary
         .system_notice_text_style = "",
         .reset_style = "",
         .dim_style = "",
-        .red_style = "",
     };
     try app.shell.lifecycle.writeCommandOutputChunkForLifecycle(
         app.alloc,
@@ -7627,7 +7451,6 @@ test "core.app_worker_runtime finalizes open command output at the turn boundary
                     .system_notice_text_style = "",
                     .reset_style = "",
                     .dim_style = "",
-                    .red_style = "",
                 },
                 id,
                 true,
@@ -7664,7 +7487,6 @@ test "core.app_worker_runtime idle sync preserves command output pending its tur
             .system_notice_text_style = "",
             .reset_style = "",
             .dim_style = "",
-            .red_style = "",
         },
         lifecycle_id,
         .stdout,
@@ -7971,7 +7793,6 @@ test "one drain that takes a finished turn and the next turn's compaction commit
         .summary = .{ .summary = @constCast("summary"), .removed_turn_count = 1, .compaction_count = 1 },
         .active_prefix = null,
         .retained_from = null,
-        .max_history_turns = 8,
     } });
     try Runtime(FakeApp).tick(&app, (&app).agent(), handlers);
     try std.testing.expectEqualStrings("fc", capture.order[0..capture.len]);
@@ -8150,7 +7971,7 @@ fn expectBudgetMatchesUnbounded(
             var ticks: usize = 0;
             while (app.main_agent.worker.events.pending().len > 0) : (ticks += 1) {
                 try std.testing.expect(ticks < events.len * 2 + 2);
-                try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), 0);
+                try Runtime(FakeApp).tickWithDrainBudget(&app, (&app).agent(), capture.handlers(&app), 0);
             }
         } else {
             try Runtime(FakeApp).tick(&app, (&app).agent(), capture.handlers(&app));
@@ -8169,17 +7990,17 @@ test "a time-bounded drain applies one event per tick at budget 0 in order" {
     defer capture.deinit();
     try queueBudgetEvents(&app, &.{ .{ .text = "a" }, .{ .text = "b" }, .{ .text = "c" } });
 
-    try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), 0);
+    try Runtime(FakeApp).tickWithDrainBudget(&app, (&app).agent(), capture.handlers(&app), 0);
     try std.testing.expectEqual(@as(usize, 1), capture.texts.items.len);
     try std.testing.expectEqual(@as(usize, 2), app.main_agent.worker.events.pending().len);
     try std.testing.expect(app.main_agent.worker.takeDrainContinuationDue());
     try std.testing.expect(!app.main_agent.worker.takeDrainContinuationDue());
 
-    try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), 0);
-    try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), 0);
+    try Runtime(FakeApp).tickWithDrainBudget(&app, (&app).agent(), capture.handlers(&app), 0);
+    try Runtime(FakeApp).tickWithDrainBudget(&app, (&app).agent(), capture.handlers(&app), 0);
     try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.events.pending().len);
     try std.testing.expect(app.main_agent.worker.takeDrainContinuationDue());
-    try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), 0);
+    try Runtime(FakeApp).tickWithDrainBudget(&app, (&app).agent(), capture.handlers(&app), 0);
     try std.testing.expect(!app.main_agent.worker.takeDrainContinuationDue());
     const shown = try capture.joined();
     defer std.testing.allocator.free(shown);
@@ -8197,7 +8018,7 @@ test "a time-bounded drain scans each event of a long turn a fixed number of tim
 
     segment_scan_steps_for_test = 0;
     while (app.main_agent.worker.events.pending().len > 0) {
-        try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), 0);
+        try Runtime(FakeApp).tickWithDrainBudget(&app, (&app).agent(), capture.handlers(&app), 0);
     }
     try std.testing.expectEqual(@as(usize, turn_events - 1), capture.texts.items.len);
     try std.testing.expect(segment_scan_steps_for_test < 3 * turn_events);
@@ -8209,7 +8030,7 @@ test "a time-bounded drain with a large budget applies the whole batch" {
     var capture = BudgetCapture{};
     defer capture.deinit();
     try queueBudgetEvents(&app, &.{ .{ .text = "a" }, .{ .text = "b" }, .{ .text = "c" } });
-    try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), std.time.ns_per_s * 60);
+    try Runtime(FakeApp).tickWithDrainBudget(&app, (&app).agent(), capture.handlers(&app), std.time.ns_per_s * 60);
     try std.testing.expectEqual(@as(usize, 3), capture.texts.items.len);
     try std.testing.expect(!app.main_agent.worker.takeDrainContinuationDue());
 }
@@ -8226,14 +8047,14 @@ test "a drain leaves an event whose cost estimate the budget left cannot cover f
     // still passes the whole budget.
     app.drain_costs.observe(kind, 10 * budget_ns);
 
-    try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), budget_ns);
+    try Runtime(FakeApp).tickWithDrainBudget(&app, (&app).agent(), capture.handlers(&app), budget_ns);
     try std.testing.expectEqual(@as(usize, 1), capture.texts.items.len);
     try std.testing.expectEqual(@as(usize, 2), app.main_agent.worker.events.pending().len);
     try std.testing.expect(app.main_agent.worker.takeDrainContinuationDue());
 
     // The first event of a pass always runs, so the queue still empties.
-    try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), budget_ns);
-    try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), budget_ns);
+    try Runtime(FakeApp).tickWithDrainBudget(&app, (&app).agent(), capture.handlers(&app), budget_ns);
+    try Runtime(FakeApp).tickWithDrainBudget(&app, (&app).agent(), capture.handlers(&app), budget_ns);
     const shown = try capture.joined();
     defer std.testing.allocator.free(shown);
     try std.testing.expectEqualStrings("a,b,c", shown);
@@ -8315,7 +8136,7 @@ test "an event a drain gives back or drops does not lower its kind's cost estima
         }
     }.drain;
     blocked_app.drain_costs.observe(.tool_lifecycle, estimate_ns);
-    for (0..3) |_| try Runtime(FakeApp).tickWithinBudget(&blocked_app, (&blocked_app).agent(), handlers, budget_ns);
+    for (0..3) |_| try Runtime(FakeApp).tickWithDrainBudget(&blocked_app, (&blocked_app).agent(), handlers, budget_ns);
     try std.testing.expectEqual(@as(usize, 1), blocked_app.main_agent.worker.events.pending().len);
     try std.testing.expectEqual(estimate_ns, blocked_app.drain_costs.estimate(.tool_lifecycle));
 
@@ -8327,7 +8148,7 @@ test "an event a drain gives back or drops does not lower its kind's cost estima
     defer capture.deinit();
     try queueBudgetEvents(&cancelled_app, &.{ .{ .phase = 6 }, .{ .text = "c" } });
     cancelled_app.drain_costs.observe(.assistant_presentation, estimate_ns);
-    try Runtime(FakeApp).tickWithinBudget(&cancelled_app, (&cancelled_app).agent(), capture.handlers(&cancelled_app), budget_ns);
+    try Runtime(FakeApp).tickWithDrainBudget(&cancelled_app, (&cancelled_app).agent(), capture.handlers(&cancelled_app), budget_ns);
     try std.testing.expectEqual(@as(usize, 0), capture.texts.items.len);
     try std.testing.expectEqual(estimate_ns, cancelled_app.drain_costs.estimate(.assistant_presentation));
 }
@@ -8359,13 +8180,13 @@ test "a time-bounded split resumes the earlier turn's scan after a cancel betwee
         .{ .phase = 6 },
         .{ .text = "c" },
     });
-    try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), 0);
+    try Runtime(FakeApp).tickWithDrainBudget(&app, (&app).agent(), capture.handlers(&app), 0);
     // Turn 6 is cancelled after the first slice: turn 5's tail still shows,
     // and turn 6's text is dropped as if it had arrived after the cancel.
     app.main_agent.worker.active_turn_id = 6;
     app.main_agent.worker.worker_cancel_requested.store(true, .seq_cst);
     while (app.main_agent.worker.events.pending().len > 0) {
-        try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), 0);
+        try Runtime(FakeApp).tickWithDrainBudget(&app, (&app).agent(), capture.handlers(&app), 0);
     }
     const shown = try capture.joined();
     defer std.testing.allocator.free(shown);
@@ -8393,15 +8214,15 @@ test "a time-bounded split right before a prompt starts that segment's scan fres
         .{ .prompt = "next" },
         .{ .text = "b" },
     });
-    try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), 0);
-    try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), 0);
+    try Runtime(FakeApp).tickWithDrainBudget(&app, (&app).agent(), capture.handlers(&app), 0);
+    try Runtime(FakeApp).tickWithDrainBudget(&app, (&app).agent(), capture.handlers(&app), 0);
     try std.testing.expect(app.main_agent.worker.events.pending()[0] == .begin_prompt);
     try std.testing.expectEqual(@as(?HeadSegmentProgress, null), app.main_agent.worker.head_segment);
     // A cancel now applies to the new prompt's segment, which names no turn.
     app.main_agent.worker.active_turn_id = 6;
     app.main_agent.worker.worker_cancel_requested.store(true, .seq_cst);
     while (app.main_agent.worker.events.pending().len > 0) {
-        try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), 0);
+        try Runtime(FakeApp).tickWithDrainBudget(&app, (&app).agent(), capture.handlers(&app), 0);
     }
     const shown = try capture.joined();
     defer std.testing.allocator.free(shown);
@@ -8420,7 +8241,7 @@ test "a time-bounded drain applies a cancelled take whole" {
     var capture = BudgetCapture{};
     defer capture.deinit();
     try queueBudgetEvents(&app, &.{ .{ .phase = 5 }, .{ .text = "a" }, .{ .text = "b" } });
-    try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), 0);
+    try Runtime(FakeApp).tickWithDrainBudget(&app, (&app).agent(), capture.handlers(&app), 0);
     try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.events.pending().len);
     try std.testing.expectEqual(@as(usize, 0), capture.texts.items.len);
     try std.testing.expect(!app.main_agent.worker.takeDrainContinuationDue());
@@ -8437,8 +8258,8 @@ test "a cancelled turn split by the time budget still ends on the screen when it
         defer capture.deinit();
         try queueBudgetEvents(&app, &.{ .{ .phase = 5 }, .{ .text = "a" } });
         for (0..40) |_| try queueBudgetEvents(&app, &.{.{ .text = "dropped" }});
-        try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), 0);
-        try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), 0);
+        try Runtime(FakeApp).tickWithDrainBudget(&app, (&app).agent(), capture.handlers(&app), 0);
+        try Runtime(FakeApp).tickWithDrainBudget(&app, (&app).agent(), capture.handlers(&app), 0);
         try queueBudgetEvents(&app, &.{
             .{ .text = "late" },
             .{ .finished = .{ .turn_id = 5, .outcome = .interrupted } },
@@ -8448,7 +8269,7 @@ test "a cancelled turn split by the time budget still ends on the screen when it
         var ticks: usize = 0;
         while (app.main_agent.worker.events.pending().len > 0) : (ticks += 1) {
             if (bounded) {
-                try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), 0);
+                try Runtime(FakeApp).tickWithDrainBudget(&app, (&app).agent(), capture.handlers(&app), 0);
             } else {
                 try Runtime(FakeApp).tick(&app, (&app).agent(), capture.handlers(&app));
             }
@@ -8498,7 +8319,7 @@ const NoticeApp = struct {
     main_agent: struct {
         worker: worker_runtime.WorkerRuntime = .{},
         cancel_notice: @FieldType(agents.Agent, "cancel_notice") = null,
-        closing_cancel_notices: agents.ClosingCancelNotices = .{},
+        closing_cancel_notices: @FieldType(agents.Agent, "closing_cancel_notices") = .{},
     } = .{},
     shell: struct {
         cancelled_lines: usize = 0,
@@ -8580,7 +8401,7 @@ test "a later turn's synced mark never says Cancelled for an earlier cancel whos
     // Turn 42 begins, and its own cancel's mark syncs, as a parent's stop
     // of the next work does, before the loop looks at turn 41's notice.
     try std.testing.expect(agent.worker.beginDirectProcessing(42));
-    _ = agent.worker.stopTurn(42, .kept_in_log);
+    agent.worker.stopTurn(42, .kept_in_log);
     noteMarkSyncedForTest(agent, 42);
     try Runtime(NoticeApp).finishCancelNotice(&app, agent);
     try std.testing.expectEqual(@as(usize, 0), app.shell.cancelled_lines);
@@ -8673,7 +8494,7 @@ const TranscriptNoticeApp = struct {
     const NoticeAgent = struct {
         worker: worker_runtime.WorkerRuntime = .{},
         cancel_notice: @FieldType(agents.Agent, "cancel_notice") = null,
-        closing_cancel_notices: agents.ClosingCancelNotices = .{},
+        closing_cancel_notices: @FieldType(agents.Agent, "closing_cancel_notices") = .{},
     };
 
     alloc: std.mem.Allocator,
@@ -8683,7 +8504,7 @@ const TranscriptNoticeApp = struct {
     other_agent: NoticeAgent = .{},
     screen_owner: ?*NoticeAgent = null,
     shell: transcript_runtime.TranscriptRuntime = .{
-        .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 },
+        .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22 },
         .owned_top_row = 1,
     },
 
@@ -9317,8 +9138,6 @@ const RowsNoticeApp = struct {
         .content_bottom = 20,
         .divider_top_row = 21,
         .input_row = 22,
-        .divider_bottom_row = 23,
-        .hint_row = 24,
     } },
 
     const turn_id: u64 = 41;
@@ -9526,7 +9345,7 @@ test "clearing or replacing a deferred presentation in the pacer does not drop o
     try std.testing.expect(app.pacer.deferFinish(.{ .is_assistant = true, .terminal_outcome = .interrupted }));
     try std.testing.expectEqual(@as(u32, 2), agent.worker.unacknowledged_finishes);
 
-    Runtime(GateApp).clearPacer(&app, agent, "cancel");
+    Runtime(GateApp).clearPacer(&app, "cancel");
     try std.testing.expect(app.pacer.deferred_presentation == null);
     try std.testing.expect(!app.pacer.hasPending());
     try std.testing.expectEqual(@as(u32, 2), agent.worker.unacknowledged_finishes);
@@ -10016,7 +9835,7 @@ test "monitor activity: worker runtime keeps program_status working and blinks w
     const RT = Runtime(MonitorFakeApp);
 
     // Reminder alone settles program_status and does not blink the wait row.
-    const rem_id = try app.main_agent.monitors.addReminder(alloc, "daily", "Check CI", "1d", 86_400_000, 999_000, null);
+    const rem_id = try app.main_agent.monitors.start(alloc, .{ .label = "daily", .prompt = "Check CI", .every = "1d" }, .{ .reminder = "" }, 999_000 - 86_400_000);
     defer alloc.free(rem_id);
     RT.reportProgramStatus(&app, &app.main_agent, false, .{}, 10_000);
     try std.testing.expectEqualStrings("\x1b]7501;state=idle:app=fx\x1b\\", app.program_status_reports.items);
@@ -10025,7 +9844,7 @@ test "monitor activity: worker runtime keeps program_status working and blinks w
     try std.testing.expect(!RT.advanceWaitBlink(&app, &app.main_agent, 10_000));
 
     // Adding a live stream monitor switches program_status to working and drives inline wait-row blink on 500ms beats.
-    const mon_id = try app.main_agent.monitors.add(alloc, "shell-1", "poll", "sleep 60", null);
+    const mon_id = try app.main_agent.monitors.start(alloc, .{ .label = "poll", .command = "sleep 60", .until = null }, .{ .stream = "shell-1" }, 0);
     defer alloc.free(mon_id);
     app.main_agent.monitors.items.items[1].started_at_ms = 10_000;
     RT.reportProgramStatus(&app, &app.main_agent, false, .{}, 10_100);

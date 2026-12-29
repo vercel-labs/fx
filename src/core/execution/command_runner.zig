@@ -26,7 +26,7 @@ const testing_pid = @import("../shared/testing_pid.zig");
 const testing_timeout = @import("../shared/testing_timeout.zig");
 
 const Allocator = std.mem.Allocator;
-pub const CommandOutputStream = command_contract.CommandOutputStream;
+const CommandOutputStream = command_contract.CommandOutputStream;
 pub const CommandOutputCallback = command_contract.CommandOutputCallback;
 pub const CommandExecutionResult = command_contract.RunCommandResult;
 
@@ -91,7 +91,7 @@ const SecretsUse = enum {
 /// the ones it sets.
 fn applyCommandEnvironment(environment: *std.process.Environ.Map, cfg: Config) !void {
     switch (cfg.secrets) {
-        .agent_rule => _ = env_secrets.removeFrom(environment),
+        .agent_rule => env_secrets.removeFrom(environment),
         .keep_all => {},
     }
     try child_env.apply(environment, cfg.identity, .{ .identity = experiments.on(.child_cooperation) });
@@ -1016,7 +1016,7 @@ fn exitForegroundSessionSupervisor(term: std.process.Child.Term) noreturn {
 }
 
 /// Executes one command and returns an owned formatted result.
-pub fn executeCommand(
+fn executeCommand(
     cfg: Config,
     arena: Allocator,
     command: []const u8,
@@ -1811,73 +1811,6 @@ fn finishCollectedProcess(
     return result;
 }
 
-fn executeProcess(scratch: Allocator, cfg: Config, argv: []const []const u8, cwd: []const u8) !CollectedProcess {
-    return executeProcessWithInput(scratch, cfg, argv, cwd, false, true);
-}
-
-fn executeProcessWithInput(
-    scratch: Allocator,
-    cfg: Config,
-    argv: []const []const u8,
-    cwd: []const u8,
-    closed_input: bool,
-    isolate_process_group: bool,
-) !CollectedProcess {
-    const started_ms = io_mod.milliTimestamp();
-    var environment = try io_mod.cloneEnvironMap(scratch);
-    defer environment.deinit();
-    try applyCommandEnvironment(&environment, cfg);
-    const spawned = try process_group.spawn(io_mod.getIo(), .{
-        .argv = argv,
-        .stdin = if (closed_input) .pipe else .ignore,
-        .stdout = .pipe,
-        .stderr = .pipe,
-        .cwd = .{ .path = cwd },
-        .environ_map = &environment,
-        .pgid = if (isolate_process_group and builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) 0 else null,
-    }, .{});
-    // Released at the end, after the cleanup below reaped the process.
-    defer process_group.release(spawned.slot);
-    var child = spawned.child;
-    if (child.stdin) |input| {
-        input.close(io_mod.getIo());
-        child.stdin = null;
-    }
-
-    var output = OutputCollector.init(scratch, cfg);
-    defer output.deinit();
-
-    var child_needs_cleanup = true;
-    errdefer if (child_needs_cleanup) cleanupChild(&child);
-
-    const process_group_id = if (isolate_process_group and
-        builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi)
-        child.id
-    else
-        null;
-    child_needs_cleanup = false;
-    const collected = try collectSpawnedProcess(
-        scratch,
-        &child,
-        &output,
-        cfg,
-        null,
-        process_group_id,
-        .process_group,
-        spawned.slot,
-    );
-    const duration_ms = elapsedMs(started_ms, io_mod.milliTimestamp());
-
-    return finishCollectedProcess(
-        &output,
-        collected.status,
-        collected.output_incomplete,
-        duration_ms,
-        collected.source,
-        cfg.force_cancel_flag != null,
-    );
-}
-
 /// `environ_map` replaces the inherited environment for the command when set.
 fn executeProcessWithScript(
     scratch: Allocator,
@@ -1887,23 +1820,14 @@ fn executeProcessWithScript(
     script: []const u8,
     environ_map: ?*const std.process.Environ.Map,
 ) !CollectedProcess {
+    if (comptime !supports_foreground_session) return error.OperationUnsupported;
     var environment = if (environ_map) |map|
         try map.clone(scratch)
     else
         try io_mod.cloneEnvironMap(scratch);
     defer environment.deinit();
     try applyCommandEnvironment(&environment, cfg);
-    if (comptime supports_foreground_session) {
-        return executeProcessWithDetachedSession(
-            scratch,
-            cfg,
-            argv,
-            cwd,
-            script,
-            &environment,
-        );
-    }
-    return executeProcessWithScriptUnisolated(
+    return executeProcessWithDetachedSession(
         scratch,
         cfg,
         argv,
@@ -2238,66 +2162,6 @@ fn foregroundSessionReplacementError(
     return probe.replacement_error orelse error.CommandLaunchFailed;
 }
 
-fn executeProcessWithScriptUnisolated(
-    scratch: Allocator,
-    cfg: Config,
-    argv: []const []const u8,
-    cwd: []const u8,
-    script: []const u8,
-    environ_map: ?*const std.process.Environ.Map,
-) !CollectedProcess {
-    const started_ms = io_mod.milliTimestamp();
-    const spawned = try process_group.spawn(io_mod.getIo(), .{
-        .argv = argv,
-        .stdin = .pipe,
-        .stdout = .pipe,
-        .stderr = .pipe,
-        .cwd = .{ .path = cwd },
-        .pgid = if (builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) 0 else null,
-        .environ_map = environ_map,
-    }, .{});
-    // Released at the end, after the cleanup below reaped the process.
-    defer process_group.release(spawned.slot);
-    var child = spawned.child;
-
-    var output = OutputCollector.init(scratch, cfg);
-    defer output.deinit();
-
-    var child_needs_cleanup = true;
-    errdefer if (child_needs_cleanup) cleanupChild(&child);
-
-    var script_write = child.stdin orelse return error.SpawnFailed;
-    child.stdin = null;
-    var script_write_open = true;
-    errdefer if (script_write_open) script_write.close(io_mod.getIo());
-    try script_write.writeStreamingAll(io_mod.getIo(), script);
-    script_write.close(io_mod.getIo());
-    script_write_open = false;
-
-    const process_group_id = child.id;
-    child_needs_cleanup = false;
-    const collected = try collectSpawnedProcess(
-        scratch,
-        &child,
-        &output,
-        cfg,
-        null,
-        process_group_id,
-        .process_group,
-        spawned.slot,
-    );
-    const duration_ms = elapsedMs(started_ms, io_mod.milliTimestamp());
-
-    return finishCollectedProcess(
-        &output,
-        collected.status,
-        collected.output_incomplete,
-        duration_ms,
-        collected.source,
-        cfg.force_cancel_flag != null,
-    );
-}
-
 fn streamPreviewLimit(max_command_output_bytes: usize) usize {
     if (max_command_output_bytes == 0) return 0;
     return @max(@as(usize, 1), max_command_output_bytes / 2);
@@ -2496,10 +2360,6 @@ fn artifactName(
     return fmt_rt.allocPrint(alloc, "{s}{s}", .{ stem, suffix });
 }
 
-fn fallbackCommandArtifactDir(alloc: Allocator) ![]u8 {
-    return fallbackCommandArtifactDirIn(alloc, io_mod.getenvAbsolutePath("TMPDIR") orelse "/tmp");
-}
-
 fn fallbackCommandArtifactDirIn(alloc: Allocator, temp_root: []const u8) ![]u8 {
     var nonce: [16]u8 = undefined;
     io_mod.getIo().random(&nonce);
@@ -2538,12 +2398,6 @@ fn executeRawBashWithResultCommand(
     result_command: []const u8,
     cwd: []const u8,
 ) !command_contract.RunCommandResult {
-    if (builtin.target.os.tag == .windows) {
-        const argv = [_][]const u8{ "cmd", "/C", execution_command };
-        const result = try executeProcess(scratch, cfg, &argv, cwd);
-        return formatCollectedOutput(alloc, result_command, cwd, result);
-    }
-
     const argv = [_][]const u8{
         "sh",
         "-lc",
@@ -3374,19 +3228,6 @@ test "a startup file's builtin function never runs in place of fx's shell setup"
     }
 }
 
-fn formatOutput(alloc: Allocator, command: []const u8, cwd: []const u8, term: std.process.Child.Term, stdout_raw: []const u8, stderr_raw: []const u8, duration_ms: ?u64) !command_contract.RunCommandResult {
-    return formatOutputWithStatus(
-        alloc,
-        command,
-        cwd,
-        commandStatusFromTerm(term),
-        stdout_raw,
-        stderr_raw,
-        duration_ms,
-        false,
-    );
-}
-
 fn formatOutputWithStatus(
     alloc: Allocator,
     command: []const u8,
@@ -3555,7 +3396,6 @@ fn reconcileForegroundTerminationSource(
 }
 
 const TerminationProtocol = enum {
-    process_group,
     foreground_supervisor,
 };
 
@@ -3590,10 +3430,6 @@ fn terminationSignalPlan(
     intent: TerminationIntent,
 ) TerminationSignalPlan {
     return switch (protocol) {
-        .process_group => .{
-            .scope = .process_group,
-            .signal = if (intent == .force) std.posix.SIG.KILL else std.posix.SIG.TERM,
-        },
         .foreground_supervisor => switch (intent) {
             .cooperative => .{
                 .scope = .process_group,
@@ -4702,17 +4538,17 @@ fn shellQuote(arena: Allocator, input: []const u8) ![]const u8 {
 }
 
 test "format output covers stdout stderr empty signal and unknown statuses" {
-    const result = try formatOutput(std.testing.allocator, "printf hello", "/tmp", .{ .exited = 0 }, " hello\n", "", 3);
+    const result = try formatOutputWithStatus(std.testing.allocator, "printf hello", "/tmp", commandStatusFromTerm(.{ .exited = 0 }), " hello\n", "", 3, false);
     defer std.testing.allocator.free(result.output);
     try std.testing.expectEqualStrings("exit_code=0\n<stdout>\nhello\n</stdout>\n", result.output);
 
-    const both = try formatOutput(std.testing.allocator, "cmd", "/tmp", .{ .exited = 7 }, "out", "err", null);
+    const both = try formatOutputWithStatus(std.testing.allocator, "cmd", "/tmp", commandStatusFromTerm(.{ .exited = 7 }), "out", "err", null, false);
     defer std.testing.allocator.free(both.output);
     try std.testing.expect(std.mem.find(u8, both.output, "exit_code=7\n") != null);
     try std.testing.expect(std.mem.find(u8, both.output, "<stdout>\nout\n</stdout>\n") != null);
     try std.testing.expect(std.mem.find(u8, both.output, "<stderr>\nerr\n</stderr>\n") != null);
 
-    const none = try formatOutput(std.testing.allocator, "cmd", "/tmp", .{ .unknown = 9 }, "", "", null);
+    const none = try formatOutputWithStatus(std.testing.allocator, "cmd", "/tmp", commandStatusFromTerm(.{ .unknown = 9 }), "", "", null, false);
     defer std.testing.allocator.free(none.output);
     try std.testing.expect(std.mem.find(
         u8,
@@ -4720,7 +4556,7 @@ test "format output covers stdout stderr empty signal and unknown statuses" {
         "termination_indeterminate=true\n",
     ) != null);
 
-    const signaled = try formatOutput(std.testing.allocator, "cmd", "/tmp", .{ .signal = .TERM }, "", "", null);
+    const signaled = try formatOutputWithStatus(std.testing.allocator, "cmd", "/tmp", commandStatusFromTerm(.{ .signal = .TERM }), "", "", null, false);
     defer std.testing.allocator.free(signaled.output);
     try std.testing.expectEqualStrings("signal=15\n(no output)\n", signaled.output);
 }
@@ -5520,8 +5356,6 @@ const long_script_filler_line =
     "# long script transport filler ............................................................................................................................\n";
 
 test "raw process execution transports long scripts without exposing stdin" {
-    if (builtin.target.os.tag == .windows) return;
-
     const alloc = std.testing.allocator;
     var script: std.ArrayList(u8) = .empty;
     defer script.deinit(alloc);
@@ -5543,8 +5377,6 @@ test "raw process execution transports long scripts without exposing stdin" {
 }
 
 test "raw process execution transports a script larger than any pipe buffer" {
-    if (builtin.target.os.tag == .windows) return;
-
     // On macOS the target starts suspended, so a helper that writes the script
     // before the target reads it hangs once the script outgrows the pipe. The
     // test above fits an idle 64 KiB pipe whole; this one exceeds every pipe
@@ -5748,7 +5580,7 @@ test "fallback command artifact dir uses absolute TMPDIR, random nonce, and priv
 
     for ([_][]const u8{ "", "relative/tmp" }) |bad| {
         try env.put("TMPDIR", bad);
-        const dir = try fallbackCommandArtifactDir(alloc);
+        const dir = try fallbackCommandArtifactDirIn(alloc, io_mod.getenvAbsolutePath("TMPDIR") orelse "/tmp");
         defer alloc.free(dir);
         try std.testing.expect(std.mem.startsWith(u8, dir, "/tmp/fx-command-output-"));
         try std.testing.expectEqual("/tmp/fx-command-output-".len + 32, dir.len);
@@ -5762,9 +5594,9 @@ test "fallback command artifact dir uses absolute TMPDIR, random nonce, and priv
     defer alloc.free(abs_tmp);
     try env.put("TMPDIR", abs_tmp);
 
-    const first_dir = try fallbackCommandArtifactDir(alloc);
+    const first_dir = try fallbackCommandArtifactDirIn(alloc, io_mod.getenvAbsolutePath("TMPDIR") orelse "/tmp");
     defer alloc.free(first_dir);
-    const second_dir = try fallbackCommandArtifactDir(alloc);
+    const second_dir = try fallbackCommandArtifactDirIn(alloc, io_mod.getenvAbsolutePath("TMPDIR") orelse "/tmp");
     defer alloc.free(second_dir);
     try std.testing.expect(std.mem.startsWith(u8, first_dir, abs_tmp));
     try std.testing.expect(!std.mem.eql(u8, first_dir, second_dir));
@@ -5957,9 +5789,11 @@ test "managed command artifact rejects an unconfirmed rename target" {
         }, alloc, "printf 'managed-command-output'", workspace),
     );
     try std.testing.expectEqual(@as(usize, 2), sync_state.calls);
-    const pending = capability.indeterminateEntryName(
-        .command_artifacts,
-    ) orelse return error.TestExpectedEqual;
+    var entries = try capability.iterate(alloc, .command_artifacts);
+    defer entries.deinit();
+    const pending = for (entries.names) |entry| {
+        if (capability.hasIndeterminateEntry(.command_artifacts, entry)) break entry;
+    } else return error.TestExpectedEqual;
     _ = try capability.stat(.command_artifacts, pending);
 }
 
@@ -6613,7 +6447,7 @@ test "artifact write failure after cancellation remains a bare error" {
         cfg,
         null,
         process_group_id,
-        .process_group,
+        .foreground_supervisor,
         &leader_status,
     ));
     try std.testing.expect(ready_seen.load(.seq_cst));
@@ -6647,10 +6481,6 @@ test "foreground force cleanup preserves the supervisor" {
     const cancellation = terminationSignalPlan(.foreground_supervisor, .cooperative);
     try std.testing.expect(cancellation.scope == .process_group);
     try std.testing.expectEqual(std.posix.SIG.TERM, cancellation.signal);
-
-    const ordinary = terminationSignalPlan(.process_group, .force);
-    try std.testing.expect(ordinary.scope == .process_group);
-    try std.testing.expectEqual(std.posix.SIG.KILL, ordinary.signal);
 }
 
 test "foreground force request dominates graceful termination" {
@@ -6827,10 +6657,6 @@ test "pending termination source makes supervisor fallback timeout dominant" {
     try std.testing.expectEqual(
         TerminationSource.timed_out,
         pending_termination_source(.foreground_supervisor, true, deadline_ms, fallback_deadline_ms),
-    );
-    try std.testing.expectEqual(
-        TerminationSource.cancelled,
-        pending_termination_source(.process_group, true, deadline_ms, fallback_deadline_ms),
     );
 }
 
@@ -8556,7 +8382,7 @@ test "collectSpawnedProcess aborts process group before reporting exit on drain 
         cfg,
         null,
         pgid,
-        .process_group,
+        .foreground_supervisor,
         null,
     );
 
@@ -8618,7 +8444,7 @@ test "collectSpawnedProcess aborts process group before reporting exit on drain 
             unwind_cfg,
             null,
             unwind_pgid,
-            .process_group,
+            .foreground_supervisor,
             null,
         ),
     );
