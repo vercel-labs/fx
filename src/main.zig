@@ -2389,6 +2389,10 @@ const App = struct {
         InputSubmitRuntime.cancelPromptRetryAfterAuthToComposer(self, agent);
     }
 
+    pub fn cancelPendingRefreshToComposer(self: *App, agent: *agents.Agent) bool {
+        return InputSubmitRuntime.cancelPendingRefreshToComposer(self, agent);
+    }
+
     pub fn resumePromptAfterAuth(self: *App, agent: *agents.Agent) !void {
         try InputSubmitRuntime.resumePromptAfterAuth(self, agent, max_prompt_history);
     }

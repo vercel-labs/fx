@@ -37,7 +37,8 @@ CONSTANTS Design, Mutant, MaxTime, Limit, MaxTurns, Class
 ASSUME Design \in {"current", "a", "b"}
 ASSUME Mutant \in {"none", "a_keep_grace", "a_no_copy", "a_no_signin_pause", "b_restart_on_begin",
                    "deadline_from_enter", "origin_oldest_wait", "a_words", "a_pause_on_hook",
-                   "a_switch_bleeds"}
+                   "a_switch_bleeds", "a_working_while_retry", "a_retry_on_other_wait",
+                   "a_retry_before_refresh", "a_pause_on_retry"}
 ASSUME Class \in {"ideal", "nonideal"}
 
 \* The setup waits a prompt can meet, in the order fx checks them.
@@ -47,7 +48,7 @@ Plans == IF Class = "ideal"
 
 VARIABLES
   now,        \* the current second
-  stage,      \* "idle" | "pending" | "auth" | "hook" | "queued" | "taken" | "running"
+  stage,      \* "idle" | "pending" | "auth" | "hook" | "refresh_retry" | "queued" | "taken" | "running"
   turns,      \* prompts entered so far
   startup,    \* the start-up Keychain read runs (before any Enter it holds no prompt)
   startupAt,  \* when it began
@@ -75,11 +76,12 @@ coreVars == <<now, stage, turns, startup, startupAt, enterAt, todo, wname, wat, 
 vars == <<coreVars, swAt>>
 
 None == <<0, 0>>
-Live == stage \in {"pending", "auth", "hook", "queued", "taken", "running"}
+Live == stage \in {"pending", "auth", "hook", "refresh_retry", "queued", "taken", "running"}
 \* A wait on the person: the clock holds still, and the wait shows itself.
 PersonWaits == stage = "auth" \/ approval
 \* fx's own hook check shows its own line, and its time counts.
 OwnLine == stage = "hook"
+Retrying == stage = "refresh_retry"
 Hidden == PersonWaits \/ OwnLine
 Setup == stage \in {"pending", "queued", "taken"}
 
@@ -114,6 +116,7 @@ IdleRow ==
 Row ==
   IF stage = "idle" THEN IdleRow
   ELSE IF Hidden THEN [w |-> "none", s |-> -1]
+  ELSE IF Retrying THEN [w |-> IF Mutant = "a_working_while_retry" THEN "Working" ELSE "retry", s |-> -1]
   ELSE CASE Design = "current" -> CurRow
          [] Design = "a" -> ARow
          [] OTHER -> BRow
@@ -193,7 +196,7 @@ Limited ==
 
 \* The credential needs the person: the sign-in shows itself and the row hides.
 SignInNeeded ==
-  /\ Class = "nonideal" /\ stage = "pending" /\ ~signedIn /\ todo # <<>> /\ Head(todo) \in {"refresh", "provider"}
+  /\ Class = "nonideal" /\ stage \in {"pending", "refresh_retry"} /\ ~signedIn /\ todo # <<>> /\ Head(todo) \in {"refresh", "provider"}
   /\ stage' = "auth" /\ signedIn' = TRUE
   /\ pend' = (IF Mutant = "a_no_signin_pause" THEN pend ELSE Pause(pend))
   /\ clk' = Pause(clk)
@@ -222,6 +225,24 @@ HookDone ==
   /\ stage = "hook"
   /\ stage' = "pending" /\ todo' = Tail(todo) /\ wname' = "none"
   /\ pend' = (IF Mutant = "a_pause_on_hook" THEN Resume(pend) ELSE pend)
+  /\ UNCHANGED <<now, turns, startup, startupAt, enterAt, wat, grace, setupAt, released, relAt, notice,
+                 signedIn, takeAt, settled, stream, clk, approval, counted, swAt>>
+
+\* A temporary refresh failure shows the retry row instead of Working; the prompt stays
+\* adopted, so its clock keeps counting until the refresh succeeds, asks to sign in, or ends.
+RefreshRetryStart ==
+  /\ Design # "current" /\ Class = "nonideal" /\ stage = "pending" /\ todo # <<>>
+  /\ (IF Mutant = "a_retry_on_other_wait" THEN Head(todo) # "hook" ELSE Head(todo) = "refresh")
+  /\ (Mutant = "a_retry_before_refresh" \/ wname = Head(todo))
+  /\ stage' = "refresh_retry"
+  /\ pend' = (IF Mutant = "a_pause_on_retry" THEN Pause(pend) ELSE pend)
+  /\ UNCHANGED <<now, turns, startup, startupAt, enterAt, todo, wname, wat, grace, setupAt, released, relAt,
+                 notice, signedIn, takeAt, settled, stream, clk, approval, counted, swAt>>
+
+RefreshRetryDone ==
+  /\ stage = "refresh_retry"
+  /\ stage' = "pending" /\ todo' = Tail(todo) /\ wname' = "none"
+  /\ pend' = (IF Mutant = "a_pause_on_retry" THEN Resume(pend) ELSE pend)
   /\ UNCHANGED <<now, turns, startup, startupAt, enterAt, wat, grace, setupAt, released, relAt, notice,
                  signedIn, takeAt, settled, stream, clk, approval, counted, swAt>>
 
@@ -295,7 +316,7 @@ SwitchEnd ==
 
 PromptStep ==
   \/ StartupRead \/ StartupDone \/ Enter \/ GraceEnds \/ NextWait \/ WaitDone \/ Limited
-  \/ SignInNeeded \/ SignedIn \/ HookStart \/ HookDone \/ Queue \/ Take \/ Begin \/ Settle
+  \/ SignInNeeded \/ SignedIn \/ HookStart \/ HookDone \/ RefreshRetryStart \/ RefreshRetryDone \/ Queue \/ Take \/ Begin \/ Settle
   \/ ApprovalOpen \/ ApprovalClose \/ End \/ Tick
 
 Next == PromptStep \/ SwitchStart \/ SwitchEnd
@@ -305,16 +326,21 @@ Spec == Init /\ [][Next]_vars
 (* ------------------------------ Rules ---------------------------------- *)
 
 \* Every frame after Enter that shows the row has its seconds.
-FirstFrameHasClock == (Live /\ ~Hidden) => Row.s >= 0
+FirstFrameHasClock == (Live /\ ~Hidden /\ ~Retrying) => Row.s >= 0
 
-\* While the turn sets up and starts, the row says Working.
-WorkingWhileSetup == (Live /\ ~Hidden /\ (Setup \/ ~settled)) => Row.w = "Working"
+\* While the turn sets up and starts, the row says Working, except during a failed
+\* refresh's retry, which shows the retry row.
+WorkingWhileSetup == (Live /\ ~Hidden /\ (Setup \/ ~settled)) => Row.w = IF Retrying THEN "retry" ELSE "Working"
+
+\* The retry row is shown only after an adopted refresh wait has started (never on the
+\* first frame after Enter or on any other setup wait).
+RetryOnlyOnRefresh == Retrying => (todo # <<>> /\ Head(todo) = "refresh" /\ wname = "refresh")
 
 \* One clock from Enter, frozen only while the person is asked (a sign-in, an
 \* approval), never reset inside the turn, and not counting a wait that happened before
 \* Enter, such as the start-up read or a switch that began before it. fx's own work, a hook
 \* check included, counts.
-ClockCountsFromEnter == (Live /\ ~Hidden) => Row.s = counted
+ClockCountsFromEnter == (Live /\ ~Hidden /\ ~Retrying) => Row.s = counted
 
 \* As a step rule: within a turn the shown seconds never go back.
 NeverBack == [][(Live /\ ~Hidden /\ Live' /\ ~Hidden' /\ turns' = turns /\ Row.s >= 0 /\ Row'.s >= 0)
@@ -330,6 +356,6 @@ QuietFallback == ~notice
 DeadlineUnchanged == released => relAt = setupAt + Limit
 
 TypeOK ==
-  /\ now \in 1..MaxTime /\ stage \in {"idle", "pending", "auth", "hook", "queued", "taken", "running"}
+  /\ now \in 1..MaxTime /\ stage \in {"idle", "pending", "auth", "hook", "refresh_retry", "queued", "taken", "running"}
   /\ turns \in 0..MaxTurns /\ counted \in 0..MaxTime /\ swAt \in 0..MaxTime
 =============================================================================

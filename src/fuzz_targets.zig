@@ -20,6 +20,7 @@ test {
     _ = @import("core/agent/presentation/inline_render.zig");
     _ = @import("core/file_links/file_links.zig");
     _ = @import("core/agent/question_form.zig");
+    _ = @import("core/auth/auth_runtime.zig");
     _ = @import("core/auth/credentials.zig");
     _ = @import("core/auth/google_oauth.zig");
     _ = @import("core/auth/google_session.zig");

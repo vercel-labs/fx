@@ -35,6 +35,10 @@
 #   turn-row-mutation-deadline-from-enter   a setup limit counts from Enter                  DeadlineUnchanged
 #   turn-row-mutation-b-restart-on-begin    design b restarts the clock at the begin         ClockCountsFromEnter
 #   turn-row-mutation-b-origin-oldest-wait  design b starts at the start-up read             ClockCountsFromEnter
+#   turn-row-mutation-working-while-retry   the row stays Working during a refresh retry     WorkingWhileSetup
+#   turn-row-mutation-retry-on-other-wait   a retry row shows for another setup wait         RetryOnlyOnRefresh
+#   turn-row-mutation-retry-before-refresh  a retry row shows before the refresh starts      RetryOnlyOnRefresh
+#   turn-row-mutation-pause-on-retry        a refresh retry holds the clock                  ClockCountsFromEnter
 #
 # Then run the drivers, which walk src/core/output/turn_clock.zig along the
 # models' graphs: bun tests/tla/drivers/turn_clock/driver.ts --self-check
@@ -82,4 +86,8 @@ TurnRow turn-row-mutation-switch-bleeds ClockCountsFromEnter
 TurnRow turn-row-mutation-deadline-from-enter DeadlineUnchanged
 TurnRow turn-row-mutation-b-restart-on-begin ClockCountsFromEnter
 TurnRow turn-row-mutation-b-origin-oldest-wait ClockCountsFromEnter
+TurnRow turn-row-mutation-working-while-retry WorkingWhileSetup
+TurnRow turn-row-mutation-retry-on-other-wait RetryOnlyOnRefresh
+TurnRow turn-row-mutation-retry-before-refresh RetryOnlyOnRefresh
+TurnRow turn-row-mutation-pause-on-retry ClockCountsFromEnter
 VERDICTS

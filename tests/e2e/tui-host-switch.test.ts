@@ -3441,7 +3441,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   );
 
   test(
-    "/trace says a prompt went on when Enter retried its sign-in after the issuer recovered",
+    "/trace says a prompt went on when its sign-in retried automatically after the issuer recovered",
     async () => {
       let failing = true;
       const issuer = startFakeIssuer({
@@ -3455,14 +3455,11 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           await session.waitForComposer(15_000);
 
           writeFxLogin(home, issuer.issuerUrl, "seeded-token", { expiresAtMs: Date.now() - 120_000 });
-          const mark = traceText().length;
           await session.sendText("SWITCH_USER RETRIED after the failure");
-          await until("the prompt waits", () => traceText().slice(mark).includes("pending_prompt_awaiting_auth"), 30_000);
-          await session.waitForText("credential refresh failed", 15_000);
+          await session.waitForText("Waiting for the sign-in server · in ", 30_000);
 
-          // The issuer answers again; Enter on the empty composer retries.
+          // The issuer answers again; auto-retry completes without another Enter.
           failing = false;
-          await session.sendKeys("Enter");
           await session.waitForText("SWITCH_RETRY_DONE", 30_000);
           await session.waitForComposer(15_000);
 
@@ -3470,8 +3467,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           await session.sendText("/trace");
           const report = await waitForNewTraceReport(traceDir, before);
           const details = report.all("sign_in_event").map((record) => `${String(record.event)} ${String(record.detail ?? "")}`);
-          expect(details.some((d) => d.startsWith("prompt ") && d.includes("outcome=waits_for_sign_in screen=main"))).toBe(true);
-          expect(details.some((d) => d.startsWith("prompt ") && d.includes("outcome=resumed screen=main") && d.includes("trigger=retry"))).toBe(true);
+          expect(details.some((d) => d.startsWith("refresh ") && d.includes("outcome=failed") && d.includes("step=issuer"))).toBe(true);
           expect(details.some((d) => d.startsWith("refresh ") && d.includes("outcome=rotated"))).toBe(true);
           expect(report.text).not.toContain("seeded-token");
         }, (home) => writeFxLogin(home, issuer.issuerUrl, "seeded-token"), false, {
@@ -3530,7 +3526,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   );
 
   test(
-    "/trace on a subagent's screen shows why its prompt waits for a sign-in: the failed refresh, the issuer step, and the notice each screen showed",
+    "/trace on a subagent's screen shows the failed refresh and issuer step while retrying",
     async () => {
       // The issuer cannot refresh the saved login. Main's screen shows the
       // failure, and the subagent's screen shows it again for its own prompt.
@@ -3550,15 +3546,16 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
 
           writeFxLogin(home, issuer.issuerUrl, "seeded-token", { expiresAtMs: Date.now() - 120_000 });
           await session.sendText("SWITCH_MAIN_AFTER_EXPIRY");
-          await session.waitForText("credential refresh failed", 30_000);
+          await session.waitForText("Waiting for the sign-in server · in ", 30_000);
           await session.sendKeys("C-c");
           await until("main's prompt dropped", () => traceText().includes("reason=ctrl_c_pending_submission"), 15_000);
+          await session.waitForPane((pane) => !pane.includes("Waiting for the sign-in server"), 15_000);
 
           await showAgent(session, "roadmap");
           await session.waitForPane((pane) => pane.includes("roadmap \u00b7 "), 15_000);
           const mark = traceText().length;
           await session.sendText("SWITCH_ROAD_PROMPT after the failure");
-          await until("the roadmap prompt waits", () => traceText().slice(mark).includes("pending_prompt_awaiting_auth"), 30_000);
+          await session.waitForText("Waiting for the sign-in server · in ", 30_000);
           // Ctrl+C drops the waiting prompt, so the composer takes /trace.
           await session.sendKeys("C-c");
           await until("the roadmap prompt dropped", () => traceText().slice(mark).includes("reason=ctrl_c_pending_submission"), 15_000);
@@ -3577,12 +3574,9 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           expect(has("lock_wait", false, "outcome=taken")).toBe(true);
           expect(has("issuer", true, "outcome=failed", "step=token", "login_deleted=false")).toBe(true);
           expect(has("refresh", true, "mode=if_needed", "outcome=failed", "step=issuer")).toBe(true);
-          expect(has("prompt", true, "outcome=credential_failed", "screen=main", "notice=shown")).toBe(true);
-          expect(has("prompt", true, "outcome=credential_failed", "screen=subagent", "notice=shown")).toBe(true);
-          expect(has("prompt", true, "outcome=waits_for_sign_in", "screen=subagent")).toBe(true);
 
           const summary = report.one("sign_in");
-          expect(Number(summary.kept_failures)).toBeGreaterThanOrEqual(5);
+          expect(Number(summary.kept_failures)).toBeGreaterThanOrEqual(4);
           expect(report.all("failed_sign_in_event").length).toBe(Number(summary.kept_failures));
           expect(report.problems("sign_in").length).toBe(3);
           expect(report.text).not.toContain("seeded-token");
@@ -3602,7 +3596,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   );
 
   test(
-    "a prompt on a subagent's screen says its sign-in refresh failed after main's screen showed the same failure, and main's screen does not say it again",
+    "a prompt on a subagent's screen shows the sign-in retry wait after main's screen showed it",
     async () => {
       // A failed refresh of the saved login parks the prompt until the person
       // retries or signs in. Main's screen already told the person once; the
@@ -3628,35 +3622,33 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           // cannot refresh it.
           writeFxLogin(home, issuer.issuerUrl, "seeded-token", { expiresAtMs: Date.now() - 120_000 });
           await session.sendText("SWITCH_MAIN_AFTER_EXPIRY");
-          await session.waitForText("credential refresh failed", 30_000);
-          // Ctrl+C drops that prompt; the failure it reported stays recorded.
+          await session.waitForText("Waiting for the sign-in server · in ", 30_000);
+          // Ctrl+C drops that prompt and clears its retry row.
           await session.sendKeys("C-c");
           await until("main's prompt dropped", () => traceText().includes("reason=ctrl_c_pending_submission"), 15_000);
+          await session.waitForPane((pane) => !pane.includes("Waiting for the sign-in server"), 15_000);
 
           await showAgent(session, "roadmap");
           await session.waitForPane((pane) => pane.includes("roadmap \u00b7 "), 15_000);
           await session.sendText("SWITCH_ROAD_PROMPT after the failure");
           const pane = await session.waitForPane(
-            (shown) => shown.includes("SWITCH_ROAD_PROMPT") && shown.includes("credential refresh failed"),
+            (shown) => shown.includes("SWITCH_ROAD_PROMPT") && shown.includes("Waiting for the sign-in server · in "),
             30_000,
           );
-          expect(pane).toContain("press enter to retry. Your prompt is saved.");
+          expect(pane).not.toContain("press enter to retry");
           expect(subagentAsked.some((asked) => asked.includes("SWITCH_ROAD_PROMPT"))).toBe(false);
 
-          // Back on main, a new prompt meets the same failure: main's screen
-          // already showed it, so it gets no second copy.
+          // Back on main, a new prompt meets the same temporary failure and
+          // shows the retry row without writing duplicate error notices.
           const dropped = () => traceText().split("reason=ctrl_c_pending_submission").length - 1;
-          const waiting = () => traceText().split("pending_prompt_awaiting_auth").length - 1;
           const droppedBefore = dropped();
           await session.sendKeys("C-c");
           await until("the roadmap prompt dropped", () => dropped() > droppedBefore, 15_000);
           await showAgent(session, "main");
-          const waitingBefore = waiting();
           await session.sendText("SWITCH_MAIN_AGAIN");
-          await until("main's new prompt waits", () => waiting() > waitingBefore, 30_000);
-          await session.waitForPane((shown) => shown.includes("SWITCH_MAIN_AGAIN"), 15_000);
+          await session.waitForPane((shown) => shown.includes("SWITCH_MAIN_AGAIN") && shown.includes("Waiting for the sign-in server · in "), 15_000);
           const mainScreen = await session.captureFullScrollback();
-          expect(mainScreen.split("credential refresh failed").length - 1).toBe(1);
+          expect(mainScreen).not.toContain("credential refresh failed");
         }, (home) => writeFxLogin(home, issuer.issuerUrl, "seeded-token"), false, {
           FX_DISABLE_KEYCHAIN: "1",
           FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,

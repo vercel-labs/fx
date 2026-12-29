@@ -40,6 +40,7 @@ const provider_picker_runtime = @import("provider_picker_runtime.zig");
 const types = @import("../shared/types.zig");
 const wait = @import("../wait/wait.zig");
 const status_note = @import("../output/status_note.zig");
+const worker_status = @import("../output/worker_status.zig");
 
 const ProviderSwitchIntent = auth_transition.ProviderSwitchIntent;
 const decideProviderSwitch = auth_transition.decideProviderSwitch;
@@ -626,7 +627,7 @@ pub fn Runtime(comptime App: type) type {
             const provider = provider_runtime.provider(app);
             const provider_changed = !previous_provider.same_authority(provider);
             if (provider_changed) {
-                app.auth.cancelPromptCredentialRefresh();
+                cancelPromptRefresh(app);
                 app.model_cache.resetForProviderChange();
                 app_agents_runtime.Runtime(App).cancelAllCacheWarmers(app, "provider");
             }
@@ -2350,7 +2351,7 @@ pub fn Runtime(comptime App: type) type {
                 },
             }
 
-            if (!previous.same_authority(target)) app.auth.cancelPromptCredentialRefresh();
+            if (!previous.same_authority(target)) cancelPromptRefresh(app);
             try adoptProviderSwitch(app, agent, target, model);
             app.model_cache.resetForProviderChange();
 
@@ -2628,6 +2629,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn beginPreparation(app: *App, input: auth_runtime.ProviderPreparationInput) !void {
+            clearPromptRefreshRetry(app);
             app.auth.beginProviderPreparation(app.alloc, input) catch |err| {
                 debug_trace.logf("provider", "preparation start failed err={s}", .{@errorName(err)});
                 const switches_provider = input.intent.switchesProvider();
@@ -3668,6 +3670,7 @@ pub fn Runtime(comptime App: type) type {
             }
             var owned = try renewed.clone(app.alloc);
             defer owned.deinit(app.alloc);
+            clearPromptRefreshRetry(app);
             applyCredentialRefreshChange(app, app.auth.adoptPreparedCredential(app.alloc, &owned));
         }
 
@@ -3735,6 +3738,29 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
+        fn workerStatusState(app: *App) ?*worker_status.State {
+            if (comptime !@hasField(App, "shell") or !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return null;
+            return if (comptime @TypeOf(app.shell.worker_status_state()) == *worker_status.State) app.shell.worker_status_state() else null;
+        }
+
+        noinline fn setPromptRefreshStatus(app: *App, status: types.RouteRecoveryStatus) void {
+            const state = workerStatusState(app) orelse return;
+            state.set_route_recovery(status);
+            app.shell.render_requests.request(.footer);
+        }
+
+        noinline fn clearPromptRefreshRetry(app: *App) void {
+            if (comptime @hasField(App, "auth") and @hasField(@TypeOf(app.auth), "prompt_refresh_retry")) app.auth.prompt_refresh_retry.reset();
+            const status = workerStatusState(app) orelse return;
+            const owns = if (status.projection()) |p| p == .turn_thinking and std.mem.find(u8, p.turn_thinking.label, auth_runtime.refresh_retry_cause) != null else false;
+            if (owns and status.clear_route_recovery()) if (comptime @hasField(App, "shell") and @hasField(@TypeOf(app.shell), "render_requests")) app.shell.render_requests.request(.footer);
+        }
+
+        pub noinline fn cancelPromptRefresh(app: *App) void {
+            clearPromptRefreshRetry(app);
+            if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "cancelPromptCredentialRefresh")) app.auth.cancelPromptCredentialRefresh();
+        }
+
         pub fn collectPendingPromptCredential(
             app: *App,
             agent: *AppAgent,
@@ -3744,6 +3770,8 @@ pub fn Runtime(comptime App: type) type {
             if (comptime host_target.is_wasm) {
                 return if (try admitPromptCredential(app, agent)) .current else .rejected;
             }
+            var keep_retry = false;
+            defer if (!keep_retry) clearPromptRefreshRetry(app);
             if (!try ensurePromptCredential(app, agent)) return .rejected;
             const source = app.auth.credentialSource() orelse return .rejected;
             if (!credentials.sourceRefreshable(source)) {
@@ -3752,16 +3780,45 @@ pub fn Runtime(comptime App: type) type {
 
             var refresh = app.auth.pollPromptCredentialRefresh();
             defer refresh.deinit();
+            const retrying = if (comptime @hasField(@TypeOf(app.auth), "prompt_refresh_retry")) app.auth.prompt_refresh_retry.active else false;
             switch (refresh) {
                 .idle => {
+                    if (comptime @hasField(@TypeOf(app.auth), "prompt_refresh_retry")) if (retrying) {
+                        const step = app.auth.prompt_refresh_retry.tick(auth_runtime.retryBootNowMs());
+                        if (step.status) |status| setPromptRefreshStatus(app, status);
+                        if (!step.due) {
+                            keep_retry = true;
+                            return .{ .pending = .refreshing_sign_in };
+                        }
+                    };
                     return switch (app.auth.beginPromptCredentialRefresh()) {
-                        .started, .pending => .{ .pending = .refreshing_sign_in },
+                        .started, .pending => {
+                            keep_retry = retrying;
+                            return .{ .pending = .refreshing_sign_in };
+                        },
                         .not_needed => if (app.auth.gatewayCredential() != null) .current else .rejected,
                         .failed => return refreshTaskUnavailable(app, agent),
                     };
                 },
-                .pending => return .{ .pending = .refreshing_sign_in },
+                .pending => {
+                    keep_retry = true;
+                    return .{ .pending = .refreshing_sign_in };
+                },
                 .failed => |failure| {
+                    if (comptime @hasField(@TypeOf(app.auth), "prompt_refresh_retry")) if (failure.err != error.OutOfMemory and failure.err != error.Cancelled and failure.err != error.OAuthTransportUnavailable) {
+                        const classified = auth_runtime.classifyCredentialFailure(failure.source, failure.err);
+                        if (classified.retryable()) {
+                            if (comptime @hasDecl(@TypeOf(app.auth), "recordCredentialFailure")) if (app.auth.credentialSource() == classified.source) {
+                                _ = app.auth.recordCredentialFailure(classified, .{ .notify = false, .screen = noticeScreen(app, agent) });
+                            };
+                            const status = app.auth.prompt_refresh_retry.failed(auth_runtime.retryBootNowMs());
+                            if (app.auth.prompt_refresh_retry.active) {
+                                if (status) |shown| setPromptRefreshStatus(app, shown);
+                                keep_retry = true;
+                                return .{ .pending = .refreshing_sign_in };
+                            }
+                        }
+                    };
                     _ = try recoverCredentialFailure(app, agent, failure.source, failure.err);
                     return .rejected;
                 },
@@ -3798,7 +3855,7 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
             }
-            app.auth.cancelPromptCredentialRefresh();
+            cancelPromptRefresh(app);
             return switch (app.auth.beginPromptCredentialRefresh()) {
                 .started, .pending => .{ .pending = .refreshing_sign_in },
                 .not_needed => if (app.auth.gatewayCredential() != null) .current else .rejected,
@@ -3905,20 +3962,8 @@ pub fn Runtime(comptime App: type) type {
             // The status row may still show a wait the person answered.
             if (agent.worker.recoveryAnswerUnread()) return false;
             if (comptime @hasDecl(App, "agentWaitsForAnswer")) return app.agentWaitsForAnswer(agent);
-            if (comptime !@hasField(App, "shell")) return false;
-            if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
-            const Returned = @TypeOf(app.shell.worker_status_state());
-            const State = switch (@typeInfo(Returned)) {
-                .pointer => |pointer| pointer.child,
-                else => Returned,
-            };
-            // Test apps whose status row keeps no state have no wait to read.
-            const has_state = switch (@typeInfo(State)) {
-                .@"struct", .@"union", .@"enum", .@"opaque" => @hasDecl(State, "waitsForAnswer"),
-                else => false,
-            };
-            if (comptime !has_state) return false;
-            return app.shell.worker_status_state().waitsForAnswer();
+            const status = workerStatusState(app) orelse return false;
+            return status.waitsForAnswer();
         }
 
         /// The sign-in is the profile's, so every request that waits for it
@@ -4269,9 +4314,7 @@ pub fn Runtime(comptime App: type) type {
         fn applyCredentialChange(app: *App, changed: bool) void {
             if (!changed) return;
             app_agents_runtime.Runtime(App).cancelAllCacheWarmers(app, "credential_changed");
-            if (comptime @hasDecl(@TypeOf(app.auth), "cancelPromptCredentialRefresh")) {
-                app.auth.cancelPromptCredentialRefresh();
-            }
+            cancelPromptRefresh(app);
             app.model_cache.reset();
             if (comptime @hasDecl(App, "startModelCacheWarmup")) {
                 app.startModelCacheWarmup();
@@ -5942,6 +5985,8 @@ const TestAuth = struct {
     inventory_refresh_action: ?auth_runtime.InventoryRefreshAction = null,
     inventory_refresh_fails: bool = false,
     prompt_refresh_start: auth_runtime.PromptCredentialRefreshStart = .not_needed,
+    prompt_refresh_poll: auth_runtime.PromptCredentialRefreshPoll = .idle,
+    prompt_refresh_retry: auth_runtime.RefreshRetry = .{},
     prompt_refresh_start_count: usize = 0,
     provider_preparation: ?auth_runtime.ProviderPreparationKind = null,
     preparation_activates_gateway: bool = false,
@@ -6011,11 +6056,15 @@ const TestAuth = struct {
         return self.prompt_refresh_start;
     }
 
-    fn pollPromptCredentialRefresh(_: *TestAuth) auth_runtime.PromptCredentialRefreshPoll {
-        return .idle;
+    fn pollPromptCredentialRefresh(self: *TestAuth) auth_runtime.PromptCredentialRefreshPoll {
+        const result = self.prompt_refresh_poll;
+        self.prompt_refresh_poll = .idle;
+        return result;
     }
 
-    pub fn cancelPromptCredentialRefresh(_: *TestAuth) void {}
+    pub fn cancelPromptCredentialRefresh(self: *TestAuth) void {
+        self.prompt_refresh_retry.reset();
+    }
 
     fn selectSource(self: *TestAuth, _: std.mem.Allocator, source: credentials.Source) !?bool {
         self.selected_source = source;
@@ -9545,4 +9594,66 @@ test "cache warming stop: adoptProviderSwitch and finishProviderSwitch cancel wa
     auto_app.auth.logout_reconcile_error = error.OutOfMemory;
     try std.testing.expectError(error.OutOfMemory, Runtime(TestApp).applyLogoutResult(&auto_app, .{ .session_deleted = true }));
     try std.testing.expectEqual(@as(usize, 2), auto_app.main_agent.session.cancels);
+}
+
+test "prompt credential refresh retries temporary failures, excludes fatal errors, and clears status on exit" {
+    const Rt = Runtime(TestApp);
+    var app: TestApp = .{};
+    defer app.deinit();
+    app.auth.active_source = .fx_login;
+    app.auth.gateway_ready = true;
+    app.auth.prompt_refresh_start = .started;
+
+    app.auth.prompt_refresh_poll = .{ .failed = .{ .source = .fx_login, .err = error.OAuthRequestFailed } };
+    try std.testing.expectEqual(PendingPromptCredentialReadiness{ .pending = .refreshing_sign_in }, try Rt.collectPendingPromptCredential(&app, (&app).agent()));
+    try std.testing.expect(app.auth.prompt_refresh_retry.active);
+    try std.testing.expect(app.shell.worker_status.waitsForRetry());
+    try std.testing.expectEqual(auth_runtime.CredentialFailureReason.temporary_unavailable, app.auth.credential_failure.?.reason);
+    try std.testing.expectEqual(@as(usize, 0), app.notice_write_count);
+
+    app.auth.prompt_refresh_retry.state.wait_until_ms = std.math.maxInt(u64);
+    try std.testing.expectEqual(PendingPromptCredentialReadiness{ .pending = .refreshing_sign_in }, try Rt.collectPendingPromptCredential(&app, (&app).agent()));
+    try std.testing.expectEqual(@as(usize, 0), app.auth.prompt_refresh_start_count);
+
+    app.auth.prompt_refresh_retry.state.wait_until_ms = 0;
+    try std.testing.expectEqual(PendingPromptCredentialReadiness{ .pending = .refreshing_sign_in }, try Rt.collectPendingPromptCredential(&app, (&app).agent()));
+    try std.testing.expectEqual(@as(usize, 1), app.auth.prompt_refresh_start_count);
+    try std.testing.expectEqual(@import("../output/activity_runtime.zig").ActivityProjection.Tone.live, app.shell.worker_status.projection().?.turn_thinking.tone);
+
+    app.auth.prompt_refresh_poll = .{ .ready = .{ .token = try std.heap.c_allocator.dupe(u8, "fresh"), .source = .fx_login } };
+    try std.testing.expectEqual(PendingPromptCredentialReadiness.current, try Rt.collectPendingPromptCredential(&app, (&app).agent()));
+    try std.testing.expect(!app.auth.prompt_refresh_retry.active);
+    try std.testing.expect(app.shell.worker_status == .none);
+
+    for ([_]anyerror{ error.OutOfMemory, error.Cancelled, error.OAuthTransportUnavailable, error.InvalidGrant }) |err| {
+        app.auth.prompt_refresh_poll = .{ .failed = .{ .source = .fx_login, .err = error.OAuthRequestFailed } };
+        _ = try Rt.collectPendingPromptCredential(&app, (&app).agent());
+        app.auth.prompt_refresh_poll = .{ .failed = .{ .source = .fx_login, .err = err } };
+        try std.testing.expectEqual(PendingPromptCredentialReadiness.rejected, try Rt.collectPendingPromptCredential(&app, (&app).agent()));
+        try std.testing.expect(!app.auth.prompt_refresh_retry.active);
+        try std.testing.expect(app.shell.worker_status == .none);
+    }
+
+    _ = app.auth.prompt_refresh_retry.failed(1_000);
+    try std.testing.expect(app.auth.prompt_refresh_retry.active);
+    app.shell.worker_status.set_route_recovery(.{ .kind = .waiting, .text = types.testRecoveryText("Rate limited · in 2s (try 2)"), .attempt = 2 });
+    Rt.clearPromptRefreshRetry(&app);
+    try std.testing.expect(!app.auth.prompt_refresh_retry.active);
+    try std.testing.expect(app.shell.worker_status == .route_recovery);
+
+    const stale: types.RouteRecoveryStatus = .{ .kind = .waiting, .text = types.testRecoveryText(auth_runtime.refresh_retry_cause ++ " · in 4s (try 2)"), .attempt = 2 };
+    app.shell.worker_status.set_route_recovery(stale);
+    Rt.cancelPromptRefresh(&app);
+    try std.testing.expect(app.shell.worker_status == .none);
+
+    app.shell.worker_status.set_route_recovery(stale);
+    try std.testing.expectEqual(PendingPromptCredentialReadiness{ .pending = .refreshing_sign_in }, try Rt.collectPendingPromptCredential(&app, (&app).agent()));
+    try std.testing.expect(app.shell.worker_status == .none);
+
+    _ = app.auth.prompt_refresh_retry.failed(1_000);
+    try std.testing.expect(app.auth.prompt_refresh_retry.active);
+    app.shell.worker_status.set_api("API error", .danger);
+    Rt.clearPromptRefreshRetry(&app);
+    try std.testing.expect(!app.auth.prompt_refresh_retry.active);
+    try std.testing.expect(app.shell.worker_status == .api);
 }

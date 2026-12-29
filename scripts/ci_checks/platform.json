@@ -2739,6 +2739,19 @@
       },
       "why": "Fuzz target recovery_retry_budget covering src/core/recovery/recovery.zig."
     },
+    "fuzz:refresh_retry_step": {
+      "covers": [
+        "src/core/auth/auth_runtime.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/refresh_retry_step/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "refresh_retry_step"
+      },
+      "why": "Fuzz target refresh_retry_step covering src/core/auth/auth_runtime.zig."
+    },
     "fuzz:regex_compile": {
       "covers": [
         "src/core/regex/regex_fuzz.zig"

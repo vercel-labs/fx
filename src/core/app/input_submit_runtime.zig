@@ -16,6 +16,7 @@ const worker_runtime = @import("../agent/worker_runtime.zig");
 const compaction_activity = @import("../output/compaction_activity.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
 const input_limit_feedback = @import("input_limit_feedback.zig");
+const app_auth_runtime = @import("app_auth_runtime.zig");
 const app_upgrade_runtime = @import("app_upgrade_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
@@ -387,9 +388,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             // A sign-in retry set while the compaction waited is its own, so it goes with it.
             agent.submission.retry_after_auth = false;
             debug_trace.logf("input", "manual compaction intent cleared reason={s}", .{reason});
-            if (comptime @hasField(App, "auth")) {
-                if (comptime @hasDecl(@TypeOf(app.auth), "cancelPromptCredentialRefresh")) app.auth.cancelPromptCredentialRefresh();
-            }
+            app_auth_runtime.Runtime(App).cancelPromptRefresh(app);
         }
 
         pub fn requestPromptRetryAfterAuth(agent: *AppAgent) void {
@@ -400,19 +399,28 @@ pub fn SubmitRuntime(comptime App: type) type {
         /// sign-in, so none takes its place, as on Ctrl+C: each would only ask for it again. They all leave, and
         /// fx says how many (`tests/tla/submit_gate/SubmitGate.tla` NoWaitOnCancelledSignIn).
         pub fn cancelPromptRetryAfterAuth(app: *App, agent: *AppAgent) void {
-            cancelPromptRetryAfterAuthImpl(app, agent, false);
+            cancelPromptRetryAfterAuthImpl(app, agent, false, .awaiting_auth);
         }
 
         /// Same as `cancelPromptRetryAfterAuth`, restoring `pending.draft` and held prompts into the composer in order
         /// before discarding them (RULES D9).
         pub fn cancelPromptRetryAfterAuthToComposer(app: *App, agent: *AppAgent) void {
-            cancelPromptRetryAfterAuthImpl(app, agent, true);
+            cancelPromptRetryAfterAuthImpl(app, agent, true, .awaiting_auth);
         }
 
-        noinline fn cancelPromptRetryAfterAuthImpl(app: *App, agent: *AppAgent, restore_to_composer: bool) void {
+        /// Cancels an adopted prompt waiting on credential refresh and restores it and any held prompts to the composer.
+        pub fn cancelPendingRefreshToComposer(app: *App, agent: *AppAgent) bool {
+            if (comptime !agents.hasAgentField(App, "submission")) return false;
+            const pending = agent.submission.pending orelse return false;
+            if (pending.phase != .adopted or pending.credential_admitted) return false;
+            cancelPromptRetryAfterAuthImpl(app, agent, true, .adopted);
+            return true;
+        }
+
+        noinline fn cancelPromptRetryAfterAuthImpl(app: *App, agent: *AppAgent, restore_to_composer: bool, phase: submission_state.PendingPhase) void {
             agent.submission.retry_after_auth = false;
             const pending = if (agent.submission.pending) |*value| value else return;
-            if (pending.phase != .awaiting_auth) return;
+            if (pending.phase != phase) return;
             if (restore_to_composer) if (comptime @hasField(App, "input_runtime")) {
                 const Input = @TypeOf(app.input_runtime);
                 if (comptime @hasDecl(Input, "composerHoldsInput") and @hasDecl(Input, "textReplacementState") and @hasDecl(Input, "insertionState")) {
@@ -422,7 +430,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                     }
                 }
             };
-            const dropped = discardSubmissions(app, agent, "auth_retry_cancelled");
+            const dropped = discardSubmissions(app, agent, if (phase == .adopted) "refresh_retry_cancelled" else "auth_retry_cancelled");
             app_session_runtime.Runtime(App).noteDroppedPrompts(app, .{ .unsent = dropped });
             app.shell.render_requests.request(.transcript);
             app.shell.render_requests.request(.footer);
@@ -1165,6 +1173,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             if (pending.phase != .queued and !agent.submission.compaction_pending) {
                 agent.submission.retry_after_auth = false;
             }
+            if (pending.phase == .adopted and !pending.credential_admitted) app_auth_runtime.Runtime(App).cancelPromptRefresh(app);
             if (snapshot_cleanup == .discard) {
                 image_attachments.discardImageSnapshots(app.alloc, pending.draft.images);
             }

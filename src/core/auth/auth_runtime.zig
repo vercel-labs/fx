@@ -26,6 +26,7 @@ const model_catalog = @import("../gateway/model_catalog.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const provider_catalog = @import("provider_catalog.zig");
 const provider_picker_catalog = @import("provider_picker_catalog.zig");
+const recovery = @import("../recovery/recovery.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const stored_login_testing = @import("stored_login_testing.zig");
 const secret = @import("secret.zig");
@@ -236,6 +237,40 @@ pub fn classifyCredentialFailure(
 pub fn signInFailureReason(source: credentials.Source, err: anyerror) ?[]const u8 {
     if (classifyCredentialFailure(source, err).reason != .temporary_unavailable) return null;
     return types.knownErrorText(@errorName(err));
+}
+
+pub const refresh_retry_cause = "Waiting for the sign-in server";
+
+/// Pure retry-schedule wrapper around `recovery.step` for temporary credential
+/// refresh failures. Takes `now_ms` on `std.Io.Clock.boot`; performs no I/O.
+pub const RefreshRetry = struct {
+    state: recovery.State = .{},
+    budget_ms: ?u64 = null,
+    active: bool = false,
+
+    pub const Tick = struct { due: bool = false, status: ?types.RouteRecoveryStatus = null };
+
+    pub fn reset(self: *RefreshRetry) void {
+        self.* = .{ .budget_ms = self.budget_ms };
+    }
+
+    pub fn failed(self: *RefreshRetry, now_ms: u64) ?types.RouteRecoveryStatus {
+        if (!self.active) _ = recovery.step(&self.state, .{ .start = .{ .retry_budget_ms = self.budget_ms } }, now_ms);
+        const plan = recovery.step(&self.state, .{ .failed = .{ .kind = .server, .cause_text = refresh_retry_cause } }, now_ms);
+        self.active = plan.finish == null and plan.send == null;
+        return if (plan.status) |s| types.RouteRecoveryStatus.fromRecovery(s, recovery.currentTry(&self.state)) else null;
+    }
+
+    pub fn tick(self: *RefreshRetry, now_ms: u64) Tick {
+        if (!self.active) return .{};
+        const plan = recovery.step(&self.state, .tick, now_ms);
+        return .{ .due = plan.send != null, .status = if (plan.status) |s| types.RouteRecoveryStatus.fromRecovery(s, recovery.currentTry(&self.state)) else null };
+    }
+};
+
+pub fn retryBootNowMs() u64 {
+    const ns = std.Io.Clock.Timestamp.now(io_mod.getIo(), .boot).raw.toNanoseconds();
+    return if (ns <= 0) 0 else @intCast(@divTrunc(ns, std.time.ns_per_ms));
 }
 
 test "a sign-in failure names a network reason and nothing for a denial or an unknown error" {
@@ -3367,6 +3402,7 @@ pub const Runtime = struct {
     api_key_save_ticket: ?ApiKeySaveTicket = null,
     inventory_refresh_task: ?*InventoryRefreshTask = null,
     prompt_credential_refresh_task: ?*PromptCredentialRefreshTask = null,
+    prompt_refresh_retry: RefreshRetry = .{},
     /// Optional loop-wake callback copied into each prompt refresh task so the
     /// UI loop wakes when it finishes instead of waiting for its idle poll.
     prompt_refresh_wake: ?*const fn () void = null,
@@ -3429,7 +3465,7 @@ pub const Runtime = struct {
         auth_mode: credentials.AuthMode,
     ) void {
         comptime {
-            if (@typeInfo(Self).@"struct".field_names.len != 52) {
+            if (@typeInfo(Self).@"struct".field_names.len != 53) {
                 @compileError("update Runtime.initIntoWithMode for the changed field set");
             }
         }
@@ -3472,6 +3508,7 @@ pub const Runtime = struct {
         storage.api_key_save_ticket = null;
         storage.inventory_refresh_task = null;
         storage.prompt_credential_refresh_task = null;
+        storage.prompt_refresh_retry = .{};
         storage.prompt_refresh_wake = null;
         storage.abandoned_prompt_refreshes = .empty;
         storage.cancelled_provider_preparations = .empty;
@@ -5167,10 +5204,15 @@ pub const Runtime = struct {
         return task.takeResult();
     }
 
+    pub fn promptRefreshPending(self: *const Self) bool {
+        return self.prompt_credential_refresh_task != null or self.prompt_refresh_retry.active;
+    }
+
     /// The prompt no longer waits for its refresh. A refresh that still runs
     /// is never cut off: the runtime keeps it until it ends and saves the new
     /// login, and nothing waits for it here.
     pub fn cancelPromptCredentialRefresh(self: *Self) void {
+        self.prompt_refresh_retry.reset();
         const task = self.prompt_credential_refresh_task orelse return;
         self.prompt_credential_refresh_task = null;
         self.freeFinishedPromptRefreshes();
@@ -9904,4 +9946,150 @@ test "an issuer outage during an fx login account check is a failure to retry, n
     const again = classifyCredentialFailure(.fx_login, prepared);
     try std.testing.expectEqual(CredentialFailureReason.temporary_unavailable, again.reason);
     try std.testing.expect(again.account_check_unavailable);
+}
+
+test "RefreshRetry tracks backoff, retrying transitions, budget cap, and runtime cancel" {
+    var retry: RefreshRetry = .{};
+    try std.testing.expect(!retry.active);
+    try std.testing.expect(!retry.tick(0).due);
+
+    const first = retry.failed(1_000).?;
+    try std.testing.expect(retry.active);
+    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.waiting, first.kind);
+    try std.testing.expect(std.mem.startsWith(u8, first.text.slice(), refresh_retry_cause ++ " · in "));
+    try std.testing.expect(std.mem.find(u8, first.text.slice(), "(try 2)") != null);
+    const delay = retry.state.wait_until_ms - 1_000;
+    try std.testing.expect(delay >= 800 and delay <= 1_000);
+    try std.testing.expect(!retry.tick(1_100).due);
+
+    const due = retry.tick(retry.state.wait_until_ms);
+    try std.testing.expect(due.due);
+    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.retrying, due.status.?.kind);
+    try std.testing.expectEqualStrings(refresh_retry_cause ++ " · retrying (try 2)", due.status.?.text.slice());
+    try std.testing.expectEqual(@as(u16, 2), recovery.currentTry(&retry.state));
+
+    const second = retry.failed(retry.state.wait_until_ms + 50).?;
+    try std.testing.expect(std.mem.find(u8, second.text.slice(), "(try 3)") != null);
+    retry.reset();
+    try std.testing.expect(!retry.active);
+    try std.testing.expect(retry.tick(9_999).status == null);
+
+    var budgeted: RefreshRetry = .{ .budget_ms = 100 };
+    try std.testing.expect(budgeted.failed(1_000) == null);
+    try std.testing.expect(!budgeted.active);
+
+    var runtime: Runtime = undefined;
+    Runtime.initIntoWithMode(&runtime, api_key_validator.unavailable_provider, oauth_transport.unavailable_provider, host.unavailable_secret_store, .local);
+    defer runtime.deinit(std.testing.allocator);
+    try std.testing.expect(!runtime.promptRefreshPending());
+    _ = runtime.prompt_refresh_retry.failed(1_000);
+    try std.testing.expect(runtime.promptRefreshPending());
+    runtime.cancelPromptCredentialRefresh();
+    try std.testing.expect(!runtime.promptRefreshPending());
+    _ = retryBootNowMs();
+
+    for ([_]struct { err: anyerror, retryable: bool }{
+        .{ .err = error.FxLoginAccountCheckUnavailable, .retryable = true },
+        .{ .err = error.UserInfoUnavailable, .retryable = true },
+        .{ .err = error.InvalidGrant, .retryable = false },
+        .{ .err = error.CredentialRefreshRejected, .retryable = false },
+    }) |case| try std.testing.expectEqual(case.retryable, classifyCredentialFailure(.fx_login, case.err).retryable());
+}
+
+const refresh_retry_step_buffer_bytes = 256;
+
+fn fuzzRefreshRetryStep(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buffer: [refresh_retry_step_buffer_bytes]u8 = undefined;
+    const input = buffer[0..@intCast(smith.slice(&buffer))];
+    if (input.len < 5) return;
+    const budget: ?u64 = switch (input[0] & 0x7f) {
+        0 => null,
+        1 => 0,
+        2 => 100,
+        3 => 5_000,
+        4 => 300_000,
+        else => |v| @as(u64, v) * 1_000,
+    };
+    var now: u64 = if (input[0] & 0x80 != 0) std.math.maxInt(u64) - 500 else std.mem.readInt(u32, input[1..5], .little);
+    var retry: RefreshRetry = .{ .budget_ms = budget };
+    var first_fail: ?u64 = null;
+    var last_try: u16 = 0;
+    const terminals = [_]anyerror{
+        error.InvalidGrant,               error.AccessDenied,
+        error.ExpiredToken,               error.InvalidClient,
+        error.CredentialRefreshRejected,  error.CredentialStorageUnavailable,
+        error.CredentialAuthorityChanged, error.CredentialRefreshPersistenceUncertain,
+    };
+    for (input[5..]) |b| {
+        now +|= @as(u64, b >> 2) * 250;
+        switch (@as(u2, @truncate(b))) {
+            0 => {
+                const was_waiting = recovery.waitsToResend(&retry.state);
+                if (!retry.active) {
+                    first_fail = now;
+                    last_try = 0;
+                }
+                const status = retry.failed(now);
+                if (!was_waiting) if (budget) |cap| if (cap <= 100 or now -| first_fail.? >= cap) {
+                    try std.testing.expect(!retry.active);
+                    continue;
+                };
+                if (retry.active and recovery.waitsToResend(&retry.state)) {
+                    const wait_ms = retry.state.wait_until_ms -| now;
+                    try std.testing.expect(wait_ms <= 30_000);
+                    if (!was_waiting and now <= std.math.maxInt(u64) - 1_000) try std.testing.expect(wait_ms >= 800);
+                }
+                if (status) |shown| {
+                    try std.testing.expect(std.mem.find(u8, shown.text.slice(), refresh_retry_cause ++ " · in ") != null);
+                    try std.testing.expect(std.mem.find(u8, shown.text.slice(), "(try ") != null);
+                }
+                if (retry.active) {
+                    const cur = recovery.currentTry(&retry.state);
+                    try std.testing.expect(cur >= last_try);
+                    last_try = cur;
+                }
+            },
+            1 => {
+                const step = retry.tick(now);
+                if (!retry.active) {
+                    try std.testing.expect(!step.due and step.status == null);
+                } else {
+                    const cur = recovery.currentTry(&retry.state);
+                    try std.testing.expect(cur >= last_try);
+                    last_try = cur;
+                    if (step.status) |shown| {
+                        const needle = if (step.due) refresh_retry_cause ++ " · retrying (try " else refresh_retry_cause ++ " · in ";
+                        try std.testing.expect(std.mem.find(u8, shown.text.slice(), needle) != null);
+                    }
+                }
+            },
+            2 => {
+                retry.reset();
+                first_fail = null;
+                last_try = 0;
+                try std.testing.expect(!retry.active);
+                const after = retry.tick(now);
+                try std.testing.expect(!after.due and after.status == null);
+            },
+            3 => {
+                try std.testing.expect(!classifyCredentialFailure(.fx_login, terminals[(b >> 2) % terminals.len]).retryable());
+                try std.testing.expect(classifyCredentialFailure(.fx_login, error.FxLoginAccountCheckUnavailable).retryable());
+            },
+        }
+    }
+}
+
+test "refresh_retry_step: RefreshRetry stays bounded, monotonic, and stops on budget or cancel on fuzzed scripts" {
+    try std.testing.fuzz({}, fuzzRefreshRetryStep, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "\x02\xe8\x03\x00\x00\x00\x09",
+            "\x00\x00\x00\x00\x00\x00\xfd\xfd\x00\xfd\xfd\x00\xfd\xfd\x00\xfd\xfd\x00\xfd\xfd\x00\xfd\xfd\x00\xfd\xfd\x00\xfd\xfd",
+            "\x04\x88\x13\x00\x00\x00\x05\x02\xa1\x03",
+            "\x80\x00\x00\x00\x00\x00\x00\x01\x09",
+        }) ++ @import("fuzz_corpus").refresh_retry_step.*),
+    });
+}
+
+test "every saved input of the refresh_retry_step fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").refresh_retry_step, refresh_retry_step_buffer_bytes);
 }

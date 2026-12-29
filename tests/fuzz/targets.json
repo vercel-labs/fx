@@ -1789,6 +1789,12 @@
       "iterations": 500000
     },
     {
+      "name": "refresh_retry_step",
+      "module": "fx",
+      "test": "refresh_retry_step: RefreshRetry stays bounded, monotonic, and stops on budget or cancel on fuzzed scripts",
+      "iterations": 200000
+    },
+    {
       "name": "read_file_clip_format",
       "module": "fx",
       "test": "read_file prefix trimming, UTF-8 line clipping, and formatting stay valid and unpadded on fuzzed bytes",

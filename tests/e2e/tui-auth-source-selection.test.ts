@@ -14582,7 +14582,7 @@ tmuxTest(
 );
 
 tmuxTest(
-  "an issuer outage during the account check of a login an older fx renewed says the check failed, not a refresh, and Enter retries",
+  "an issuer outage during the account check of a login an older fx renewed retries automatically without refreshing",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-older-fx-check-outage-"));
     stderrPath = join(home, "stderr.log");
@@ -14625,18 +14625,16 @@ tmuxTest(
     const prompt = "SECOND_PROMPT_DURING_OUTAGE";
     await session.sendText(prompt);
     const failed = await session.waitForPane(
-      (pane) =>
-        pane.includes("fx login could not check the account: the sign-in service did not answer.") &&
-        pane.includes("press enter to retry. Your prompt is saved."),
+      (pane) => pane.includes("Waiting for the sign-in server · in "),
       TIMEOUT,
     );
     expect(failed).not.toContain("credential refresh failed");
     expect(failed).not.toContain("An older fx changed the login");
+    expect(failed).not.toContain("press enter to retry");
     expect(gateway.requests).toHaveLength(1);
     expect(oauth.requests.filter((request) => request.path === "/oauth/token")).toHaveLength(refreshesBefore);
 
     issuerDown = false;
-    await session.sendKeys("Enter");
     await session.waitForReplyAndTurnEnd("CHECK_OUTAGE_RETRIED", TIMEOUT);
     expect(gateway.requests).toHaveLength(2);
     expect(gateway.requests[1]!.headers.get("authorization")).toBe("Bearer older-fx-same-access");
@@ -15196,22 +15194,22 @@ tmuxTest(
     const firstFailure = await session.waitForPane(
       (pane) =>
         pane.includes(firstPrompt) &&
-        pane.includes("fx login credential refresh failed.") &&
-        pane.includes("press enter to retry.") &&
+        pane.includes("Waiting for the sign-in server · in ") &&
         !pane.includes("Model provider"),
       TIMEOUT,
     );
     expect(firstFailure).not.toContain("Choose another source");
     expect(firstFailure).not.toContain("sign in again");
+    expect(firstFailure).not.toContain("press enter to retry");
     expect(gateway.requests).toHaveLength(0);
     expect(gateway.modelRequests).toHaveLength(1);
     const kept = storedFxLogin(home);
     expect(kept?.refresh_token).toBe("acquired-refresh-token");
     expect(kept?.access_token).toBe(LOGIN_TOKEN);
-    expect(oauth.requests.map((request) => `${request.method} ${request.path}`)).toEqual([
-      "GET /.well-known/openid-configuration",
-      "POST /oauth/token",
-    ]);
+    const onlyDiscoveryAndToken = () =>
+      oauth.requests.every((r) => `${r.method} ${r.path}` === "GET /.well-known/openid-configuration" || `${r.method} ${r.path}` === "POST /oauth/token");
+    expect(onlyDiscoveryAndToken()).toBe(true);
+    expect(oauth.requests.filter((r) => r.method === "POST" && r.path === "/oauth/token").length).toBeGreaterThanOrEqual(1);
 
     await session.sendKeys("C-u");
     await session.sendText("/model");
@@ -15227,10 +15225,8 @@ tmuxTest(
     await session.waitForComposer(TIMEOUT);
     expect(gateway.requests).toHaveLength(0);
     expect(gateway.modelRequests).toHaveLength(1);
-    expect(oauth.requests.map((request) => `${request.method} ${request.path}`)).toEqual([
-      "GET /.well-known/openid-configuration",
-      "POST /oauth/token",
-    ]);
+    expect(onlyDiscoveryAndToken()).toBe(true);
+    expect(oauth.requests.filter((r) => r.method === "POST" && r.path === "/oauth/token").length).toBeGreaterThanOrEqual(1);
     expect(oauth.requests.every((request) => request.authorization === null)).toBe(true);
 
     const trace = readFileSync(tracePath, "utf8");
@@ -19178,4 +19174,253 @@ describe("restore parked prompts on logout or Escape", () => {
     }
     await verifyFreshAfterSignIn(fx, gw, caseHome, ctx, "FUZZ_FRESH", "FUZZ_FRESH_REPLY", ["FUZZ_PARKED_"], false, false);
   }, 90_000);
+});
+
+describe("automatic retry for temporary sign-in refresh errors", () => {
+  const WAIT_CAUSE = "Waiting for the sign-in server";
+  const WAIT_MULTI_SEC = /Waiting for the sign-in server · in [3-9]\d*s/;
+  const WAIT_RETRY_MS = 15_000;
+  const NOTICE_ONE = "Your last prompt had not started, so it was not sent.";
+  const NOTICE_TWO = "Your last 2 prompts had not started, so they were not sent.";
+  const TINY_PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC", "base64");
+  const VISION_MODELS = [{ id: FAKE_GATEWAY_MODEL, type: "language" as const, tags: ["vision", "file-input", "tool-use"], context_window: 1_000_000 }];
+  const TEAMS = [{ id: "team_123", slug: "example-team", name: "Example Team" }];
+  const pendingReplies = new Set<() => void>();
+  let retryIssuer: ReturnType<typeof startRetryIssuer> | null = null;
+
+  const mkdir0700 = (d: string) => { mkdirSync(d, { recursive: true, mode: 0o700 }); chmodSync(d, 0o700); };
+  const write0600 = (f: string, data: string | Uint8Array) => { writeFileSync(f, data, { mode: 0o600 }); chmodSync(f, 0o600); };
+  const svcUnavailable = () => new Response("service unavailable", { status: 503 });
+  const invalidGrant = () => Response.json({ error: "invalid_grant" }, { status: 400 });
+  const okToken = (access = ACQUIRED_LOGIN_TOKEN) => Response.json({ access_token: access, refresh_token: "rotated-refresh-token", expires_in: 3600, scope: "openid offline_access", token_type: "Bearer" });
+  const pasteHex = (t: TmuxSession, text: string) => t.sendHexBytes(["1b", "5b", "32", "30", "30", "7e", ...Array.from(new TextEncoder().encode(text), (b) => b.toString(16).padStart(2, "0")), "1b", "5b", "32", "30", "31", "7e"]);
+  const mulberry32 = (seed: number) => { let a = seed | 0; return () => { a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; };
+
+  function composerText(pane: string): string {
+    const rows = pane.split("\n").map((l) => l.trimEnd());
+    let end = rows.length - 1;
+    while (end >= 0 && !rows[end]!.startsWith("┃")) end -= 1;
+    if (end < 0) return "";
+    let start = end;
+    while (start > 0 && rows[start - 1]!.startsWith("┃")) start -= 1;
+    return rows.slice(start, end + 1).map((l) => (l.startsWith("┃ ") ? l.slice(2) : l.slice(1))).join("\n");
+  }
+
+  function startRetryIssuer(handlers: { onToken: (call: number) => Response | Promise<Response>; onUserinfo?: (call: number) => Response | Promise<Response> }) {
+    const counts = { token: 0, device: 0, userinfo: 0 };
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: (request) => untilStopped(pendingReplies, (async () => {
+        const path = new URL(request.url).pathname, issuer = `http://127.0.0.1:${server.port}`;
+        if (path === "/.well-known/openid-configuration") {
+          return Response.json({ issuer, device_authorization_endpoint: `${issuer}/oauth/device`, token_endpoint: `${issuer}/oauth/token`, revocation_endpoint: `${issuer}/oauth/revoke`, ...(handlers.onUserinfo ? { userinfo_endpoint: `${issuer}/userinfo` } : {}) });
+        }
+        if (path === "/oauth/token") return handlers.onToken(++counts.token);
+        if (path === "/userinfo" && handlers.onUserinfo) return handlers.onUserinfo(++counts.userinfo);
+        if (path === "/oauth/device") { counts.device += 1; return Response.json({ device_code: "device-code", user_code: "TEST-CODE", verification_uri: `${issuer}/verify`, expires_in: 60, interval: 1 }); }
+        if (path === "/v2/teams") return Response.json({ teams: TEAMS });
+        if (path === "/oauth/revoke") return Response.json({ revoked: true });
+        return new Response("not found", { status: 404 });
+      })(), "retry issuer stopped"),
+    });
+    return { issuerUrl: `http://127.0.0.1:${server.port}`, counts, stop() { endPending(pendingReplies); server.stop(true); } };
+  }
+
+  async function setupRetry(prefix: string, reply: (body: string) => FakeGatewayResponse, handlers: Parameters<typeof startRetryIssuer>[0], opts: { vision?: boolean; fxAccount?: string } = {}) {
+    const root = mkdtempSync(join(tmpdir(), prefix));
+    chmodSync(root, 0o700);
+    const caseHome = join(root, "home"), ws = join(root, "ws"), errFile = join(root, "stderr.log"), tracePath = join(root, "trace.log");
+    mkdir0700(caseHome);
+    mkdir0700(ws);
+    write0600(errFile, "");
+    const gw = startDynamicFakeGateway(reply, opts.vision ? { models: VISION_MODELS } : undefined);
+    const issuer = startRetryIssuer(handlers);
+    writeSeededFxLogin(caseHome, Date.now() - 60_000, issuer.issuerUrl, "team_123", opts.fxAccount);
+    const fx = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      cwd: realpathSync(ws),
+      env: {
+        HOME: caseHome, AI_GATEWAY_API_KEY: undefined, VERCEL_OIDC_TOKEN: undefined, GEMINI_API_KEY: undefined, FX_HOME: undefined,
+        FX_DISABLE_KEYCHAIN: "1", FX_SOUND: "0", FX_TEST_SKIP_ONBOARDING: "1", FX_E2E_DISABLE_DOTENV: "1",
+        FX_GATEWAY_BASE_URL: gw.baseUrl, FX_GATEWAY_CHAT_URL: gw.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gw.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: FAKE_GATEWAY_MODEL, FX_AUTO_UPGRADE: "0", FX_NO_OPEN_BROWSER: "1", FX_OAUTH_CLIENT_ID: "test-client",
+        FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "auth,input,prompt",
+      },
+      stderrPath: errFile, width: 100, height: 30, isolated: true,
+    });
+    home = root; stderrPath = errFile; gateway = gw; retryIssuer = issuer; session = fx;
+    await fx.waitForComposer(TIMEOUT);
+    const dispose = async () => {
+      endPending(pendingReplies); issuer.stop(); if (retryIssuer === issuer) retryIssuer = null;
+      await fx.kill(); if (session === fx) session = null;
+      gw.stop(); if (gateway === gw) gateway = null;
+      rmSync(root, { recursive: true, force: true }); if (home === root) { home = null; stderrPath = null; }
+    };
+    return { root, caseHome, errFile, tracePath, gw, issuer, fx, ctx: `trace=${tracePath}`, dispose };
+  }
+
+  async function cancelDuringWait(run: Awaited<ReturnType<typeof setupRetry>>, key: "Escape" | "C-c"): Promise<number> {
+    await run.fx.waitForPane((p) => WAIT_MULTI_SEC.test(p), WAIT_RETRY_MS);
+    const at = run.issuer.counts.token;
+    run.fx.sendKeysImmediate([key]);
+    return at;
+  }
+
+  afterEach(() => { endPending(pendingReplies); retryIssuer?.stop(); retryIssuer = null; });
+
+  for (const kind of ["token_503", "account_check_503"] as const) {
+    tmuxTest(`retries temporary ${kind} failures and sends automatically without another Enter`, async () => {
+      let releaseTry2 = () => {}, checkDown = false, outageChecks = 0;
+      const try2Gate = new Promise<void>((resolve) => { releaseTry2 = resolve; });
+      const run = await setupRetry(
+        `fx-tui-retry-${kind}-`,
+        (body) => fakeGatewayFinalText(body.includes("ACCOUNT_CHECK_OK_PROMPT") ? "ACCOUNT_CHECK_OK_REPLY" : body.includes("FIRST_LEARNS_ACCOUNT") ? "ACCOUNT_FIRST_REPLY" : "RETRY_OK_REPLY"),
+        kind === "token_503"
+          ? { onToken: async (call) => { if (call === 1) return svcUnavailable(); if (call === 2) { await try2Gate; return svcUnavailable(); } return okToken(); } }
+          : { onToken: () => okToken(), onUserinfo: () => (checkDown && ++outageChecks === 1 ? svcUnavailable() : Response.json({ sub: "user_x" })) },
+        { fxAccount: kind === "token_503" ? "user_x" : undefined },
+      );
+      try {
+        if (kind === "token_503") {
+          await run.fx.sendText("RETRY_OK_PROMPT");
+          await run.fx.waitForPane((p) => p.includes(`${WAIT_CAUSE} · in `) && p.includes("(try 2)"), WAIT_RETRY_MS);
+          expect(run.gw.requests, run.ctx).toHaveLength(0);
+          await run.fx.waitForPane((p) => p.includes(`${WAIT_CAUSE} · retrying (try 2)`), WAIT_RETRY_MS);
+          releaseTry2();
+          await run.fx.waitForPane((p) => p.includes(`${WAIT_CAUSE} · in `) && p.includes("(try 3)"), WAIT_RETRY_MS);
+          await run.fx.waitForReplyAndTurnEnd("RETRY_OK_REPLY", TIMEOUT);
+          expect(run.issuer.counts.token, run.ctx).toBe(3);
+          expect(run.issuer.counts.device, run.ctx).toBe(0);
+          expect(run.gw.requests, run.ctx).toHaveLength(1);
+          expect(run.gw.requests[0]!.body, run.ctx).toContain("RETRY_OK_PROMPT");
+          expect(run.gw.requests[0]!.headers.get("authorization"), run.ctx).toBe(`Bearer ${ACQUIRED_LOGIN_TOKEN}`);
+        } else {
+          await run.fx.sendText("FIRST_LEARNS_ACCOUNT");
+          await run.fx.waitForReplyAndTurnEnd("ACCOUNT_FIRST_REPLY", TIMEOUT);
+          expect(JSON.parse(readFileSync(join(run.caseHome, ".fx", "auth.json"), "utf8")).fx_account, run.ctx).toBe("user_x");
+          const tokensBefore = run.issuer.counts.token;
+          write0600(join(run.caseHome, ".fx", "auth.json"), `${JSON.stringify({ version: 1, issuer: run.issuer.issuerUrl, client_id: "test-client", access_token: "older-fx-access", refresh_token: "older-fx-refresh", expires_at_ms: Date.now() + 3_600_000, scope: "openid", token_type: "Bearer", team_id: "team_123" })}\n`);
+          checkDown = true;
+          await run.fx.sendText("ACCOUNT_CHECK_OK_PROMPT");
+          await run.fx.waitForPane((p) => p.includes(`${WAIT_CAUSE} · in `) && p.includes("(try 2)"), WAIT_RETRY_MS);
+          expect(run.gw.requests, run.ctx).toHaveLength(1);
+          await run.fx.waitForReplyAndTurnEnd("ACCOUNT_CHECK_OK_REPLY", TIMEOUT);
+          expect(outageChecks, run.ctx).toBe(2);
+          expect(run.issuer.counts.token, run.ctx).toBe(tokensBefore);
+          expect(run.issuer.counts.device, run.ctx).toBe(0);
+          expect(run.gw.requests, run.ctx).toHaveLength(2);
+          expect(run.gw.requests[1]!.body, run.ctx).toContain("ACCOUNT_CHECK_OK_PROMPT");
+          expect(run.gw.requests[1]!.headers.get("authorization"), run.ctx).toBe("Bearer older-fx-access");
+        }
+        expect(readFileSync(run.errFile, "utf8"), run.ctx).toBe("");
+      } finally { releaseTry2(); }
+    }, 60_000);
+  }
+
+  tmuxTest("does not retry terminal invalid_grant refresh refusals", async () => {
+    const run = await setupRetry("fx-tui-retry-invalid-grant-", () => fakeGatewayFinalText("UNEXPECTED"), { onToken: () => invalidGrant() }, { fxAccount: "user_x" });
+    await run.fx.sendText("TERMINAL_REFUSAL_PROMPT");
+    const pane = await run.fx.waitForPane((p) => p.includes("press enter to sign in again") && turnSettled(p), TIMEOUT);
+    expect(pane, run.ctx).not.toContain(WAIT_CAUSE);
+    expect(run.issuer.counts.token, run.ctx).toBe(1);
+    expect(run.issuer.counts.device, run.ctx).toBe(0);
+    expect(run.gw.requests, run.ctx).toHaveLength(0);
+    const trace = existsSync(run.tracePath) ? readFileSync(run.tracePath, "utf8") : "";
+    expect(trace, run.ctx).not.toContain(LOGIN_TOKEN);
+    expect(trace, run.ctx).not.toContain("seeded-refresh-token");
+    expect(readFileSync(run.errFile, "utf8"), run.ctx).toBe("");
+  }, 60_000);
+
+  for (const kind of ["esc_image_held", "esc_slash_paste", "ctrl_c_discards"] as const) {
+    tmuxTest(`cancelling a retry wait handles ${kind} accurately`, async () => {
+      let allowOk = false;
+      const run = await setupRetry(`fx-tui-retry-${kind}-`, () => fakeGatewayFinalText("FRESH_AFTER_CTRL_C_REPLY"), { onToken: () => (allowOk ? okToken() : svcUnavailable()) }, { vision: kind === "esc_image_held", fxAccount: "user_x" });
+      if (kind === "esc_image_held") {
+        const imgPath = join(run.root, "retry-red.png");
+        write0600(imgPath, TINY_PNG);
+        await pasteHex(run.fx, imgPath);
+        const chip = composerText(await run.fx.waitForPane((p) => /^\[Image \d+\]$/.test(composerText(p)), TIMEOUT));
+        await run.fx.sendLiteralText(" ESC_RETRY_PROMPT");
+        await run.fx.waitForPane((p) => composerText(p) === `${chip} ESC_RETRY_PROMPT`, TIMEOUT);
+        await run.fx.sendKeys("Enter");
+        await run.fx.waitForPane((p) => p.includes(WAIT_CAUSE), WAIT_RETRY_MS);
+        await run.fx.sendText("ESC_HELD_2");
+        await run.fx.waitForText("┋ ESC_HELD_2", TIMEOUT);
+        await run.fx.sendLiteralText("DRAFT_KEEP");
+        await run.fx.waitForPane((p) => composerText(p) === "DRAFT_KEEP", TIMEOUT);
+        const at = await cancelDuringWait(run, "Escape");
+        const pane = await run.fx.waitForPane((p) => composerText(p).includes("ESC_HELD_2") && !p.includes(WAIT_CAUSE) && turnSettled(p), TIMEOUT);
+        expect(collapsedText(await run.fx.captureFullScrollback()), run.ctx).toContain(NOTICE_TWO);
+        expect(composerText(pane), run.ctx).toMatch(/^DRAFT_KEEP\n\n\[Image \d+\] ESC_RETRY_PROMPT\n\nESC_HELD_2$/);
+        expect(pane, run.ctx).not.toContain("┋ ESC_HELD_2");
+        expect(run.gw.requests, run.ctx).toHaveLength(0);
+        expect(run.issuer.counts.token, run.ctx).toBe(at);
+      } else if (kind === "esc_slash_paste") {
+        await run.fx.pasteText(`/model RETRY_SLASH_PASTE ${"x".repeat(1024)}`);
+        expect(composerText(await run.fx.waitForPane((p) => composerText(p).includes("[Pasted text #"), TIMEOUT)), run.ctx).not.toContain("/model ");
+        await run.fx.sendKeys("Enter");
+        const at = await cancelDuringWait(run, "Escape");
+        const pane = await run.fx.waitForPane((p) => composerText(p).includes("[Pasted text #") && !p.includes(WAIT_CAUSE) && turnSettled(p), TIMEOUT);
+        expect(collapsedText(await run.fx.captureFullScrollback()), run.ctx).toContain(NOTICE_ONE);
+        expect(composerText(pane), run.ctx).toMatch(/^\[Pasted text #\d+, 1 line\]$/);
+        expect(composerText(pane), run.ctx).not.toContain("/model ");
+        expect(run.gw.requests, run.ctx).toHaveLength(0);
+        expect(run.issuer.counts.token, run.ctx).toBe(at);
+      } else {
+        await run.fx.sendText("CTRL_C_RETRY_PROMPT");
+        const at = await cancelDuringWait(run, "C-c");
+        const pane = await run.fx.waitForPane((p) => !p.includes(WAIT_CAUSE) && turnSettled(p), TIMEOUT);
+        expect(pane.split("\n").map((l) => l.trimEnd()).findLast((l) => l.startsWith("┃")), run.ctx).toBe("┃");
+        expect(pane.split("CTRL_C_RETRY_PROMPT").length - 1, run.ctx).toBe(1);
+        expect(run.gw.requests, run.ctx).toHaveLength(0);
+        expect(run.issuer.counts.token, run.ctx).toBe(at);
+        allowOk = true;
+        await run.fx.sendText("FRESH_AFTER_CTRL_C");
+        await run.fx.waitForReplyAndTurnEnd("FRESH_AFTER_CTRL_C_REPLY", TIMEOUT);
+        expect(run.gw.requests, run.ctx).toHaveLength(1);
+        expect(run.gw.requests[0]!.body, run.ctx).toContain("FRESH_AFTER_CTRL_C");
+        expect(run.gw.requests[0]!.body, run.ctx).not.toContain("CTRL_C_RETRY_PROMPT");
+      }
+      await waitForFileState(run.tracePath, (t) => (t ?? "").includes("pending_prompt_cleared"), { timeoutMs: TIMEOUT, describe: "pending_prompt_cleared" });
+      expect(readFileSync(run.errFile, "utf8"), run.ctx).toBe("");
+    }, 60_000);
+  }
+
+  tmuxTest("seeded outside fuzz covers retry recovery, refusal, and cancel outcomes cleanly", async () => {
+    const SEED = 20261229, rand = mulberry32(SEED);
+    const order = ["503_recover", "invalid_grant", "esc_cancel", "ctrl_c_cancel"] as const;
+    const schedule = [...order];
+    for (let i = schedule.length - 1; i > 0; i -= 1) { const j = Math.floor(rand() * (i + 1)); [schedule[i], schedule[j]] = [schedule[j]!, schedule[i]!]; }
+    for (let i = 0; i < schedule.length; i += 1) {
+      const outcome = schedule[i]!, prompt = `FUZZ_RETRY_${i}`;
+      const run = await setupRetry(`fx-tui-retry-fuzz-${i}-`, () => fakeGatewayFinalText("FUZZ_RETRY_OK_REPLY"), { onToken: (call) => (outcome === "invalid_grant" ? invalidGrant() : outcome === "503_recover" && call >= 2 ? okToken() : svcUnavailable()) }, { fxAccount: "user_x" });
+      const stepCtx = `${run.ctx} seed=${SEED} i=${i} outcome=${outcome}`;
+      try {
+        await run.fx.sendText(prompt);
+        if (outcome === "503_recover") {
+          await run.fx.waitForPane((p) => p.includes(WAIT_CAUSE), WAIT_RETRY_MS);
+          await run.fx.waitForReplyAndTurnEnd("FUZZ_RETRY_OK_REPLY", TIMEOUT);
+          expect(run.issuer.counts.device, stepCtx).toBe(0);
+          expect(run.issuer.counts.token, stepCtx).toBe(2);
+          expect(run.gw.requests, stepCtx).toHaveLength(1);
+          expect(run.gw.requests[0]!.body, stepCtx).toContain(prompt);
+        } else if (outcome === "invalid_grant") {
+          const pane = await run.fx.waitForPane((p) => p.includes("press enter to sign in again") && turnSettled(p), TIMEOUT);
+          expect(pane, stepCtx).not.toContain(WAIT_CAUSE);
+          expect(run.issuer.counts.token, stepCtx).toBe(1);
+          expect(run.gw.requests, stepCtx).toHaveLength(0);
+        } else {
+          const at = await cancelDuringWait(run, outcome === "esc_cancel" ? "Escape" : "C-c");
+          const pane = await run.fx.waitForPane((p) => !p.includes(WAIT_CAUSE) && turnSettled(p) && (outcome === "ctrl_c_cancel" || composerText(p) === prompt), TIMEOUT);
+          if (outcome === "esc_cancel") expect(composerText(pane), stepCtx).toBe(prompt);
+          else { expect(pane.split("\n").map((l) => l.trimEnd()).findLast((l) => l.startsWith("┃")), stepCtx).toBe("┃"); expect(pane.split(prompt).length - 1, stepCtx).toBe(1); }
+          expect(run.gw.requests, stepCtx).toHaveLength(0);
+          expect(run.issuer.counts.token, stepCtx).toBe(at);
+        }
+        expect(run.fx.isAlive(), stepCtx).toBe(true);
+        expect(readFileSync(run.errFile, "utf8"), stepCtx).toBe("");
+      } finally { await run.dispose(); }
+    }
+  }, 120_000);
 });
