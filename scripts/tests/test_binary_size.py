@@ -242,8 +242,8 @@ class BinarySizeCliTests(unittest.TestCase):
             head_binary.write_bytes(b"h" * 90)
             base_sections = root / "base-sections.txt"
             head_sections = root / "head-sections.txt"
-            base_sections.write_text("Segment __TEXT: 100\n", encoding="utf-8")
-            head_sections.write_text("Segment __TEXT: 90\n", encoding="utf-8")
+            base_sections.write_text("Segment __TEXT: 100\n\tSection __text: 100\n", encoding="utf-8")
+            head_sections.write_text("Segment __TEXT: 90\n\tSection __text: 90\n", encoding="utf-8")
 
             report = build_report(
                 base_binary=base_binary,
@@ -917,6 +917,8 @@ class BinarySizeBudgetTests(unittest.TestCase):
             target="aarch64-linux",
             head_bytes=base + 16 * KIB - 1,
             base_bytes=base,
+            head_sections={".text": base + 16 * KIB - 1},
+            base_sections={".text": base},
             ceiling_bytes=ceiling,
             event="pull_request",
         )
@@ -929,6 +931,8 @@ class BinarySizeBudgetTests(unittest.TestCase):
             target="aarch64-linux",
             head_bytes=base + 16 * KIB,
             base_bytes=base,
+            head_sections={".text": base + 16 * KIB},
+            base_sections={".text": base},
             ceiling_bytes=ceiling,
             event="pull_request",
         )
@@ -943,6 +947,8 @@ class BinarySizeBudgetTests(unittest.TestCase):
                     target="aarch64-linux",
                     head_bytes=base + 32 * KIB,
                     base_bytes=base,
+                    head_sections={".text": base + 32 * KIB},
+                    base_sections={".text": base},
                     ceiling_bytes=ceiling,
                     event=event,
                 )
@@ -959,6 +965,8 @@ class BinarySizeBudgetTests(unittest.TestCase):
                 target="aarch64-linux",
                 head_bytes=base + 64 * KIB,
                 base_bytes=base,
+                head_sections={".text": base + 64 * KIB},
+                base_sections={".text": base},
                 ceiling_bytes=ceiling,
                 event="pull_request",
                 growth_label=True,
@@ -971,6 +979,8 @@ class BinarySizeBudgetTests(unittest.TestCase):
                     target="aarch64-linux",
                     head_bytes=base + 64 * KIB,
                     base_bytes=base,
+                    head_sections={".text": base + 64 * KIB},
+                    base_sections={".text": base},
                     ceiling_bytes=ceiling,
                     event=event,
                 )
@@ -990,6 +1000,8 @@ class BinarySizeBudgetTests(unittest.TestCase):
                 target=target,
                 head_bytes=main_bytes + 4 * KIB,
                 base_bytes=main_bytes,
+                head_sections={".text": main_bytes + 4 * KIB},
+                base_sections={".text": main_bytes},
                 ceiling_bytes=ceilings[target],
                 event="pull_request",
             )
@@ -1003,6 +1015,8 @@ class BinarySizeBudgetTests(unittest.TestCase):
             target="aarch64-linux",
             head_bytes=ceiling - 64 * KIB,
             base_bytes=ceiling - 68 * KIB,
+            head_sections={".text": ceiling - 64 * KIB},
+            base_sections={".text": ceiling - 68 * KIB},
             ceiling_bytes=ceiling,
             event="pull_request",
         )
@@ -1017,6 +1031,8 @@ class BinarySizeBudgetTests(unittest.TestCase):
                 target="aarch64-linux",
                 head_bytes=ceiling - 64 * KIB + 1,
                 base_bytes=base_b,
+                head_sections={".text": ceiling - 64 * KIB + 1},
+                base_sections={".text": base_b},
                 ceiling_bytes=ceiling,
                 event=event,
             )
@@ -1032,6 +1048,8 @@ class BinarySizeBudgetTests(unittest.TestCase):
                 target="aarch64-linux",
                 head_bytes=ceiling + 1,
                 base_bytes=ceiling,
+                head_sections={".text": ceiling + 1},
+                base_sections={".text": ceiling},
                 ceiling_bytes=ceiling,
                 event=event,
             )
@@ -1047,6 +1065,8 @@ class BinarySizeBudgetTests(unittest.TestCase):
             target="aarch64-linux",
             head_bytes=base,
             base_bytes=base,
+            head_sections={".text": base},
+            base_sections={".text": base},
             ceiling_bytes=ceiling,
             event="pull_request",
             changed_files=(("M", CEILINGS_FILE),),
@@ -1058,6 +1078,8 @@ class BinarySizeBudgetTests(unittest.TestCase):
             target="aarch64-linux",
             head_bytes=base,
             base_bytes=base,
+            head_sections={".text": base},
+            base_sections={".text": base},
             ceiling_bytes=ceiling,
             event="pull_request",
             changed_files=(("A", CEILINGS_FILE), ("M", "scripts/binary_size.py")),
@@ -1069,6 +1091,8 @@ class BinarySizeBudgetTests(unittest.TestCase):
             target="aarch64-linux",
             head_bytes=base,
             base_bytes=base,
+            head_sections={".text": base},
+            base_sections={".text": base},
             ceiling_bytes=ceiling,
             event="pull_request",
             changed_files=(("M", CEILINGS_FILE), ("M", "src/main.zig")),
@@ -1082,6 +1106,8 @@ class BinarySizeBudgetTests(unittest.TestCase):
             target="aarch64-linux",
             head_bytes=base,
             base_bytes=base,
+            head_sections={".text": base},
+            base_sections={".text": base},
             ceiling_bytes=ceiling,
             event="merge_group",
             changed_files=(("M", CEILINGS_FILE), ("M", "src/main.zig")),
@@ -1094,6 +1120,8 @@ class BinarySizeBudgetTests(unittest.TestCase):
             target="aarch64-linux",
             head_bytes=base,
             base_bytes=base,
+            head_sections={".text": base},
+            base_sections={".text": base},
             ceiling_bytes=ceiling,
             event="pull_request",
             changed_files=parsed,
@@ -1263,6 +1291,8 @@ class BinarySizeBudgetTests(unittest.TestCase):
             target="aarch64-linux",
             head_bytes=16 * MIB,
             base_bytes=16 * MIB,
+            head_sections={".text": 16 * MIB},
+            base_sections={".text": 16 * MIB},
             ceiling_bytes=20 * MIB,
             event="pull_request",
             changed_files=spaced,
@@ -1444,6 +1474,8 @@ class CompareInputTests(unittest.TestCase):
             target="aarch64-linux",
             head_bytes=16 * MIB + 60_000,
             base_bytes=16 * MIB,
+            head_sections={".text": 16 * MIB + 60_000},
+            base_sections={".text": 16 * MIB},
             ceiling_bytes=20 * MIB,
             warn_growth_bytes=1_000,
             fail_growth_bytes=52_429,
@@ -1453,6 +1485,8 @@ class CompareInputTests(unittest.TestCase):
             target="aarch64-linux",
             head_bytes=16 * MIB + 2_000,
             base_bytes=16 * MIB,
+            head_sections={".text": 16 * MIB + 2_000},
+            base_sections={".text": 16 * MIB},
             ceiling_bytes=20 * MIB,
             warn_growth_bytes=1_000,
             fail_growth_bytes=52_429,
@@ -1758,6 +1792,195 @@ class WorkflowFollowUpTests(unittest.TestCase):
         shrunk = self.annotation("-100", "elf")
         self.assertTrue(shrunk.startswith("::warning title=Binary size budget::"), shrunk)
         self.assertNotIn("increase", shrunk)
+
+
+class SectionSumBudgetTests(unittest.TestCase):
+    """Growth budget gates real file-backed loaded section sizes, not page-padded file size."""
+
+    def test_page_padding_file_growth_with_small_real_section_delta_passes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fx-binary-size-section-pass-") as tmp:
+            root = pathlib.Path(tmp)
+            # Case 1: +65,544 file delta with +0 real section sum (and large NOBITS/padding/.comment changes).
+            base_bin = root / "base-zero"
+            head_bin = root / "head-zero"
+            base_bin.write_bytes(b"b" * 100_000)
+            head_bin.write_bytes(b"h" * (100_000 + 65_544))
+            base_sec = root / "base-zero-sections.txt"
+            head_sec = root / "head-zero-sections.txt"
+            base_sec.write_text(
+                "section size addr\n"
+                ".rodata 20000 16777728\n"
+                ".text 70000 18205056\n"
+                ".tbss 65956 32198112\n"
+                ".got 64 32263648\n"
+                ".relro_padding 480 32263712\n"
+                ".data 3784 32329248\n"
+                ".bss 2251407 32333056\n"
+                ".comment 40 0\n"
+                "Total 2411731\n",
+                encoding="utf-8",
+            )
+            head_sec.write_text(
+                "section size addr\n"
+                ".rodata 20000 16777728\n"
+                ".text 70000 18205056\n"
+                ".tbss 131492 32198128\n"
+                ".got 64 32263656\n"
+                ".relro_padding 472 32263720\n"
+                ".data 3784 32329256\n"
+                ".bss 2351407 32333056\n"
+                ".comment 1064 0\n"
+                "Total 2578283\n",
+                encoding="utf-8",
+            )
+            report = build_report(
+                base_binary=base_bin,
+                head_binary=head_bin,
+                base_sections=base_sec,
+                head_sections=head_sec,
+                base_sha="a" * 40,
+                head_sha="b" * 40,
+                target="aarch64-linux",
+                ceiling_bytes=500_000,
+                event="pull_request",
+            )
+            self.assertEqual("ok", report["status"])
+            self.assertEqual([], report["budget"]["failures"])
+            self.assertEqual([], report["budget"]["warnings"])
+            self.assertFalse(report["budget"]["needs_attribution"])
+            self.assertEqual(65_544, report["delta"]["size_bytes"])
+            self.assertEqual(0, report["delta"]["section_bytes"])
+            md = markdown_report(report)
+            self.assertIn("+65,544 bytes", md)
+            self.assertIn("+0 bytes", md)
+
+            # Case 2: aarch64 64 KiB page-step growth (+65,544 file, +8 .rodata, -8 .relro_padding).
+            v7850 = judge_budget(
+                target="aarch64-linux",
+                head_bytes=15_425_504,
+                base_bytes=15_359_960,
+                head_sections={
+                    ".rodata": 1_361_800,
+                    ".text": 13_993_056,
+                    ".tbss": 65_956,
+                    ".got": 64,
+                    ".relro_padding": 472,
+                    ".data": 3_784,
+                    ".bss": 2_251_407,
+                    ".comment": 40,
+                },
+                base_sections={
+                    ".rodata": 1_361_792,
+                    ".text": 13_993_056,
+                    ".tbss": 65_956,
+                    ".got": 64,
+                    ".relro_padding": 480,
+                    ".data": 3_784,
+                    ".bss": 2_251_407,
+                    ".comment": 40,
+                },
+                ceiling_bytes=16_279_552,
+                event="pull_request",
+            )
+            self.assertEqual([], v7850["failures"])
+            self.assertEqual([], v7850["warnings"])
+            self.assertFalse(v7850["needs_attribution"])
+            self.assertEqual(8, v7850["section_delta_bytes"])
+            self.assertEqual(65_544, v7850["file_delta_bytes"])
+
+            # Case 3: small real .text growth crossing a 64 KiB page boundary (+70,392 file, +4,720 .text).
+            v7809 = judge_budget(
+                target="aarch64-linux",
+                head_bytes=15_430_352,
+                base_bytes=15_359_960,
+                head_sections={".rodata": 1_361_792, ".text": 13_997_776, ".got": 64, ".data": 3_784},
+                base_sections={".rodata": 1_361_792, ".text": 13_993_056, ".got": 64, ".data": 3_784},
+                ceiling_bytes=16_279_552,
+                event="pull_request",
+            )
+            self.assertEqual([], v7809["failures"])
+            self.assertEqual([], v7809["warnings"])
+            self.assertFalse(v7809["needs_attribution"])
+            self.assertEqual(4_720, v7809["section_delta_bytes"])
+            self.assertEqual(70_392, v7809["file_delta_bytes"])
+
+    def test_real_section_growth_over_32_kib_fails_even_when_file_size_is_unchanged(self) -> None:
+        for grown_section in (".text", ".rodata"):
+            with self.subTest(section=grown_section), tempfile.TemporaryDirectory(prefix="fx-binary-size-hidden-") as tmp:
+                root = pathlib.Path(tmp)
+                base_bin = root / "base-fx"
+                head_bin = root / "head-fx"
+                # Identical file size (padding hides the real +33 KiB section growth).
+                base_bin.write_bytes(b"b" * 200_000)
+                head_bin.write_bytes(b"h" * 200_000)
+                base_sec = root / "base-sections.txt"
+                head_sec = root / "head-sections.txt"
+                base_text, base_rodata = 70_000, 20_000
+                head_text = base_text + (33 * KIB if grown_section == ".text" else 0)
+                head_rodata = base_rodata + (33 * KIB if grown_section == ".rodata" else 0)
+                base_sec.write_text(
+                    f".text {base_text} 16384\n.rodata {base_rodata} 86016\n.data 1000 106496\n",
+                    encoding="utf-8",
+                )
+                head_sec.write_text(
+                    f".text {head_text} 16384\n.rodata {head_rodata} 86016\n.data 1000 106496\n",
+                    encoding="utf-8",
+                )
+                report = build_report(
+                    base_binary=base_bin,
+                    head_binary=head_bin,
+                    base_sections=base_sec,
+                    head_sections=head_sec,
+                    base_sha="a" * 40,
+                    head_sha="b" * 40,
+                    target="aarch64-linux",
+                    ceiling_bytes=500_000,
+                    event="pull_request",
+                )
+                self.assertEqual("fail", report["status"])
+                self.assertEqual(1, len(report["budget"]["failures"]))
+                failure = report["budget"]["failures"][0]
+                self.assertIn("+33,792 bytes", failure)
+                self.assertIn("+33.00 KiB", failure)
+                self.assertIn("+0 bytes", failure)
+                self.assertIn("+32.00 KiB limit", failure)
+                self.assertTrue(report["budget"]["needs_attribution"])
+
+    def test_missing_or_malformed_section_list_fails_closed(self) -> None:
+        # Missing section dicts in judge_budget fail closed when base_bytes is given.
+        for kwargs in (
+            {"base_sections": None, "head_sections": {".text": 1000}},
+            {"base_sections": {".text": 1000}, "head_sections": None},
+            {"base_sections": {}, "head_sections": {".text": 1000}},
+            {"base_sections": {".bss": 1000}, "head_sections": {".text": 1000}},
+            {"base_sections": {".text": -1}, "head_sections": {".text": 1000}},
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(BinarySizeError):
+                judge_budget(
+                    target="aarch64-linux",
+                    head_bytes=200_000,
+                    base_bytes=200_000,
+                    ceiling_bytes=500_000,
+                    **kwargs,
+                )
+
+        # Malformed ELF section line and sectionless Mach-O report fail closed.
+        with tempfile.TemporaryDirectory(prefix="fx-binary-size-bad-sec-") as tmp:
+            root = pathlib.Path(tmp)
+            bad_elf = root / "bad-elf.txt"
+            bad_elf.write_text(".text 70000 16384\n.rodata not-a-size 86016\n", encoding="utf-8")
+            with self.assertRaises(BinarySizeError):
+                binary_size.parse_elf_sections(bad_elf)
+
+            empty_elf = root / "empty-elf.txt"
+            empty_elf.write_text("section size addr\nTotal 0\n", encoding="utf-8")
+            with self.assertRaises(BinarySizeError):
+                binary_size.parse_elf_sections(empty_elf)
+
+            sectionless_macho = root / "bad-macho.txt"
+            sectionless_macho.write_text("Segment __TEXT: 65536\n", encoding="utf-8")
+            with self.assertRaises(BinarySizeError):
+                parse_macho_sections(sectionless_macho)
 
 
 if __name__ == "__main__":
