@@ -6798,149 +6798,168 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   test(
     "workspace access sync: seeded random workspace commands beside active tool",
     async () => {
-      const home = createIsolatedTestHome();
-      const rawScratch = mkdtempSync(join("/tmp", "fx-ws-fuzz-"));
-      const scratch = realpathSync(rawScratch);
-      const workspace = join(scratch, "ws");
-      const d1 = join(scratch, "d1");
-      const d2 = join(scratch, "d2");
-      const trace = join(home, "trace.log");
-      for (const dir of [workspace, d1, d2, join(home, ".fx")]) {
-        mkdirSync(dir, { recursive: true });
-      }
-      const tail = () => workspaceTraceTail(trace);
-      const cmd = ": > started; i=0; while [ ! -f release ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done";
-      const respond = (body: string) => {
-        const prompt = (JSON.parse(body) as { prompt?: Array<{ role?: string }> }).prompt;
-        if (letterOf(body) === "B" && prompt?.at(-1)?.role !== "tool") {
-          return shellRun("ws_fuzz_hold", cmd);
-        }
-        return answerByLetter(body);
-      };
+      const seeds = [
+        0x57530004, 0x57530019, 0x5753002e, 0x57530043, 0x57530058,
+        0x5753006d, 0x57530082, 0x57530097, 0x575300ac, 0x575300c1,
+        0x575300d6, 0x575300eb, 0x57530100, 0x57530115, 0x5753012a,
+        0x5753013f, 0x57530154, 0x57530169, 0x5753017e, 0x57530193,
+      ] as const;
       const rejectMarker = "Workspace update rejected: directory is not configured as an additional workspace";
-      const snapMarker = `primary=${workspace}`;
-      let state = 0x57530004 >>> 0;
-      const next = () => {
-        state ^= state << 13;
-        state ^= state >>> 17;
-        state ^= state << 5;
-        return state >>> 0;
-      };
       const countOf = (text: string, needle: string) => text.split(needle).length - 1;
-      try {
-        await withHost(
-          respond,
-          {
-            args: "--instances 2",
-            remainOnExit: true,
-            reuse: { home, workspace },
-            env: {
-              FX_PERMISSION_MODE: "full-access",
-              FX_TEST_STEER_YIELD_GRACE_MS: "600000",
-              FX_TRACE_LOG: trace,
-              FX_TRACE_SCOPES: "workspace",
+      const runSeed = async (initialSeed: number) => {
+        const hex = initialSeed.toString(16).padStart(8, "0");
+        const home = createIsolatedTestHome();
+        const rawScratch = mkdtempSync(join("/tmp", "fx-ws-fuzz-"));
+        const scratch = realpathSync(rawScratch);
+        const workspace = join(scratch, "ws");
+        const d1 = join(scratch, "d1");
+        const d2 = join(scratch, "d2");
+        const trace = join(home, "trace.log");
+        for (const dir of [workspace, d1, d2, join(home, ".fx")]) {
+          mkdirSync(dir, { recursive: true });
+        }
+        const tail = () => workspaceTraceTail(trace);
+        const cmd = ": > started; i=0; while [ ! -f release ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done";
+        const respond = (body: string) => {
+          const prompt = (JSON.parse(body) as { prompt?: Array<{ role?: string }> }).prompt;
+          if (letterOf(body) === "B" && prompt?.at(-1)?.role !== "tool") {
+            return shellRun("ws_fuzz_hold", cmd);
+          }
+          return answerByLetter(body);
+        };
+        const snapMarker = `primary=${workspace}`;
+        let state = initialSeed >>> 0;
+        const next = () => {
+          state ^= state << 13;
+          state ^= state >>> 17;
+          state ^= state << 5;
+          return state >>> 0;
+        };
+        const steps: string[] = [];
+        try {
+          await withHost(
+            respond,
+            {
+              args: "--instances 2",
+              remainOnExit: true,
+              reuse: { home, workspace },
+              env: {
+                FX_PERMISSION_MODE: "full-access",
+                FX_TEST_STEER_YIELD_GRACE_MS: "600000",
+                FX_TRACE_LOG: trace,
+                FX_TRACE_SCOPES: "workspace",
+              },
             },
-          },
-          async ({ session }) => {
-            try {
-              await session.waitForPane((p) => p.includes("fx 1/2"), 15_000);
-              const traceStart = existsSync(trace) ? readFileSync(trace, "utf8").length : 0;
-              await session.sendText("HOST_B hold");
-              await waitForPath(join(workspace, "started"), 30_000);
-              await switchAgent(session, 2);
-              await session.waitForPane((p) => p.includes("fx 2/2") && hasEmptyComposer(p), 15_000);
-
-              const active = new Set<string>();
-              let expectedSnaps = 0;
-              let expectedRejects = 0;
-              let didFree = false;
-              const runCmd = async (input: string, expectsReject = false) => {
-                if (expectsReject) expectedRejects += 1;
-                else expectedSnaps += 1;
-                await session.sendText(input);
-                return await session.waitForStableScrollback(
-                  (sb) =>
-                    countOf(sb, snapMarker) >= expectedSnaps &&
-                    countOf(sb, rejectMarker) >= expectedRejects,
-                  15_000,
-                );
-              };
-
-              const table: Array<() => Promise<unknown>> = [
-                async () => {
-                  if (active.size > 0) didFree = true;
-                  active.add(d1);
-                  await runCmd(`/workspace add ${d1}`);
-                },
-                async () => {
-                  if (active.size > 0) didFree = true;
-                  active.add(d2);
-                  await runCmd(`/workspace add ${d2}`);
-                },
-                async () => {
-                  const present = active.delete(d1);
-                  if (present) didFree = true;
-                  await runCmd(`/workspace remove ${d1}`, !present);
-                },
-                async () => {
-                  const present = active.delete(d2);
-                  if (present) didFree = true;
-                  await runCmd(`/workspace remove ${d2}`, !present);
-                },
-                async () => {
-                  await runCmd("/workspace list");
-                },
-                async () => {
-                  if (active.size > 0) didFree = true;
-                  active.clear();
-                  await runCmd("/workspace clear");
-                },
-              ];
-
-              for (let step = 0; step < 6; step += 1) {
-                await table[step === 0 ? 0 : next() % table.length]!();
-              }
-              if (!didFree) {
-                active.delete(d1);
-                await runCmd(`/workspace remove ${d1}`);
-              }
-
-              const finalScrollback = await runCmd("/workspace list");
-              const lastBlock = finalScrollback.slice(finalScrollback.lastIndexOf(snapMarker));
-              const compact = lastBlock.replace(/\s+/g, "");
-              if (active.size === 0) {
-                expect(lastBlock, lastBlock).toContain("additional directories: (none)");
-              } else {
-                expect(lastBlock, lastBlock).not.toContain("additional directories: (none)");
-              }
-              for (const dir of [d1, d2]) {
-                expect(compact.includes(`${dir}saved=true`), `${dir}\n${lastBlock}`).toBe(active.has(dir));
-              }
-
-              writeFileSync(join(workspace, "release"), "");
-              await switchAgent(session, 1);
-              await session.waitForReplyAndTurnEnd("HOST_ANSWER_B", 30_000);
-              await session.sendText("/quit");
-              await waitForCondition(() => session.paneStatus().dead, 15_000);
-              expect(session.paneStatus(), tail()).toMatchObject({ dead: true, status: 0 });
-              assertWorkspaceTrace(trace, traceStart, [rawScratch, scratch, home], {
-                swaps: 2,
-                frees: 1,
-                snapshots: 1,
-                mcpPresent: 0,
-              });
-            } finally {
+            async ({ session }) => {
               try {
+                await session.waitForPane((p) => p.includes("fx 1/2"), 15_000);
+                const traceStart = existsSync(trace) ? readFileSync(trace, "utf8").length : 0;
+                await session.sendText("HOST_B hold");
+                await waitForPath(join(workspace, "started"), 30_000);
+                await switchAgent(session, 2);
+                await session.waitForPane((p) => p.includes("fx 2/2") && hasEmptyComposer(p), 15_000);
+
+                const active = new Set<string>();
+                let expectedSnaps = 0;
+                let expectedRejects = 0;
+                let didFree = false;
+                const runCmd = async (input: string, expectsReject = false) => {
+                  steps.push(input);
+                  if (expectsReject) expectedRejects += 1;
+                  else expectedSnaps += 1;
+                  await session.sendText(input);
+                  return await session.waitForStableScrollback(
+                    (sb) =>
+                      countOf(sb, snapMarker) >= expectedSnaps &&
+                      countOf(sb, rejectMarker) >= expectedRejects,
+                    15_000,
+                  );
+                };
+
+                const table: Array<() => Promise<unknown>> = [
+                  async () => {
+                    if (active.size > 0) didFree = true;
+                    active.add(d1);
+                    await runCmd(`/workspace add ${d1}`);
+                  },
+                  async () => {
+                    if (active.size > 0) didFree = true;
+                    active.add(d2);
+                    await runCmd(`/workspace add ${d2}`);
+                  },
+                  async () => {
+                    const present = active.delete(d1);
+                    if (present) didFree = true;
+                    await runCmd(`/workspace remove ${d1}`, !present);
+                  },
+                  async () => {
+                    const present = active.delete(d2);
+                    if (present) didFree = true;
+                    await runCmd(`/workspace remove ${d2}`, !present);
+                  },
+                  async () => {
+                    await runCmd("/workspace list");
+                  },
+                  async () => {
+                    if (active.size > 0) didFree = true;
+                    active.clear();
+                    await runCmd("/workspace clear");
+                  },
+                ];
+
+                for (let step = 0; step < 6; step += 1) {
+                  await table[step === 0 ? 0 : next() % table.length]!();
+                }
+                if (!didFree) {
+                  active.delete(d1);
+                  await runCmd(`/workspace remove ${d1}`);
+                }
+
+                const finalScrollback = await runCmd("/workspace list");
+                const lastBlock = finalScrollback.slice(finalScrollback.lastIndexOf(snapMarker));
+                const compact = lastBlock.replace(/\s+/g, "");
+                if (active.size === 0) {
+                  expect(lastBlock, `seed=0x${hex}\n${lastBlock}`).toContain("additional directories: (none)");
+                } else {
+                  expect(lastBlock, `seed=0x${hex}\n${lastBlock}`).not.toContain("additional directories: (none)");
+                }
+                for (const dir of [d1, d2]) {
+                  expect(compact.includes(`${dir}saved=true`), `seed=0x${hex} ${dir}\n${lastBlock}`).toBe(active.has(dir));
+                }
+
                 writeFileSync(join(workspace, "release"), "");
-              } catch {}
-            }
-          },
-        );
-      } finally {
-        cleanupIsolatedTestHome(home);
-        rmSync(rawScratch, { recursive: true, force: true });
+                await switchAgent(session, 1);
+                await session.waitForReplyAndTurnEnd("HOST_ANSWER_B", 30_000);
+                await session.sendText("/quit");
+                await waitForCondition(() => session.paneStatus().dead, 15_000);
+                expect(session.paneStatus(), `seed=0x${hex}\n${tail()}`).toMatchObject({ dead: true, status: 0 });
+                assertWorkspaceTrace(trace, traceStart, [rawScratch, scratch, home], {
+                  swaps: 2,
+                  frees: 1,
+                  snapshots: 1,
+                  mcpPresent: 0,
+                });
+              } finally {
+                try {
+                  writeFileSync(join(workspace, "release"), "");
+                } catch {}
+              }
+            },
+          );
+        } catch (err) {
+          throw new Error(
+            `seed=0x${hex} steps=${JSON.stringify(steps)}\n${err instanceof Error ? err.message : String(err)}`,
+            { cause: err },
+          );
+        } finally {
+          cleanupIsolatedTestHome(home);
+          rmSync(rawScratch, { recursive: true, force: true });
+        }
+      };
+      for (let i = 0; i < seeds.length; i += 4) {
+        await Promise.all(seeds.slice(i, i + 4).map(runSeed));
       }
     },
-    TIMEOUT,
+    300_000,
   );
 });
