@@ -142,6 +142,7 @@ export const allowlist: AllowRule[] = [
   rule("src/core/agent/runtime/tests/decision_matrix.zig", "(?:runLabeled|runConfig)", /debug_print/, "tests", "test diagnostics: names the setup and the permission decision that differ, called only from test blocks"),
   rule("src/core/agent/runtime/tests/tool_flow.zig", "(?:expectSentinelsHeldInStep|expectNoSentinelFromEarlierStep|expectBackingFreedBeforeNextStep|request)", /debug_print/, "tests", "test diagnostics: names the step that still holds, or already freed, authority copies, called only from test blocks"),
   rule("src/core/shared/darwin_process_spawn.zig", "expect_spawn_bad_path_name", /debug_print/, "tests", "test diagnostics: names the NUL spawn case that spawned or returned an unexpected error, called only from test blocks"),
+  rule("src/core/execution/managed_execution.zig", "expectSeq", /debug_print/, "tests", "test diagnostics: prints the missing trace marker and trace log when a lifecycle trace assertion fails, called only from test blocks"),
 ];
 
 /**

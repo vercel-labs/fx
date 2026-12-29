@@ -84,7 +84,7 @@ pub fn proveChangedFxLogin(
 ) ?runtime_deps.ChangedFxLoginProof {
     const prove = deps.prove_changed_fx_login orelse return null;
     return prove(deps.ctx, alloc, turn_token) catch |err| {
-        debug_trace.eventf("gateway", "turn_account_unchecked", trace_ctx, "err={s}", .{@errorName(err)});
+        debug_trace.eventf("gateway", "turn_account_unchecked", trace_ctx, "err={t}", .{err});
         return .unproven;
     };
 }
@@ -101,7 +101,7 @@ pub fn turnAccountProof(
 ) credentials.TurnAccountProof {
     const prove = deps.same_fx_login_account orelse return .unproven;
     return prove(deps.ctx, alloc, turn_token, new_token) catch |err| {
-        debug_trace.eventf("gateway", "turn_account_unchecked", trace_ctx, "err={s}", .{@errorName(err)});
+        debug_trace.eventf("gateway", "turn_account_unchecked", trace_ctx, "err={t}", .{err});
         return .unproven;
     };
 }
@@ -153,8 +153,8 @@ fn loadCheckingSignIn(
             "gateway",
             "credential_refresh_failed",
             trace_ctx,
-            "source={s} mode={s} err={s}",
-            .{ @tagName(source), @tagName(mode), @errorName(err) },
+            "source={s} mode={s} err={t}",
+            .{ @tagName(source), @tagName(mode), err },
         );
         return null;
     };

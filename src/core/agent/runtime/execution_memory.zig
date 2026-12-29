@@ -1029,8 +1029,8 @@ pub fn retainCancelledCommandReplay(
                 const descriptor = candidate.retainRequired(arena) catch |err| {
                     debug_trace.logf(
                         "session",
-                        "cancelled command replay retention unavailable err={s}",
-                        .{@errorName(err)},
+                        "cancelled command replay retention unavailable err={t}",
+                        .{err},
                     );
                     break :blk .unavailable;
                 } orelse break :blk null;
@@ -1410,7 +1410,7 @@ pub fn retainToolImages(arena: Allocator, config: Config, call: ToolCall, prepar
     const scratch = tool_dispatch.presentation_scratch_allocator;
     const stored_handle = result_store.storeToolImages(scratch, capability, call.id, call.name, memory.tool_images) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        debug_trace.logf("session", "tool images remain inline because artifact storage failed call_id={s} err={s}", .{ call.id, @errorName(err) });
+        debug_trace.logf("session", "tool images remain inline because artifact storage failed call_id={s} err={t}", .{ call.id, err });
         return;
     };
     defer scratch.free(stored_handle);
@@ -1964,8 +1964,8 @@ pub fn finalizeCommandReplay(
     var captured = candidate.canonicalizeForComparison(arena) catch |err| {
         debug_trace.logf(
             "session",
-            "command replay comparison unavailable call_id_bytes={d} err={s}",
-            .{ tool_call.id.len, @errorName(err) },
+            "command replay comparison unavailable call_id_bytes={d} err={t}",
+            .{ tool_call.id.len, err },
         );
         retainCommandReplay(arena, candidate, &prepared.memory);
         return;
@@ -1983,8 +1983,8 @@ pub fn finalizeCommandReplay(
     ) catch |err| {
         debug_trace.logf(
             "session",
-            "command replay source comparison failed call_id_bytes={d} err={s}",
-            .{ tool_call.id.len, @errorName(err) },
+            "command replay source comparison failed call_id_bytes={d} err={t}",
+            .{ tool_call.id.len, err },
         );
         retainCommandReplay(arena, candidate, &prepared.memory);
         return;
@@ -1999,8 +1999,8 @@ pub fn finalizeCommandReplay(
     ) catch |err| {
         debug_trace.logf(
             "session",
-            "command replay envelope comparison failed call_id_bytes={d} err={s}",
-            .{ tool_call.id.len, @errorName(err) },
+            "command replay envelope comparison failed call_id_bytes={d} err={t}",
+            .{ tool_call.id.len, err },
         );
         retainCommandReplay(arena, candidate, &prepared.memory);
         return;
@@ -2092,8 +2092,8 @@ fn captureReviewLines(
         error.ArithmeticOverflow => {
             debug_trace.logf(
                 "session",
-                "committed file review rows unavailable call_id={s} err={s}; resumed view keeps the preview",
-                .{ full_view.lifecycle_id.call_id, @errorName(err) },
+                "committed file review rows unavailable call_id={s} err={t}; resumed view keeps the preview",
+                .{ full_view.lifecycle_id.call_id, err },
             );
             return null;
         },
