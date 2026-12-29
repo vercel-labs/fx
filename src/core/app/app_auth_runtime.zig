@@ -586,7 +586,7 @@ pub fn Runtime(comptime App: type) type {
                 if (provider == .configured or !model_provider.authorizesCredential(provider, app.auth.credentialSource())) {
                     const selection = selectProviderCredential(app, provider) catch |err| {
                         if (err == error.OutOfMemory) return err;
-                        debug_trace.logf("auth", "prompt credential preference load failed err={s}", .{@errorName(err)});
+                        debug_trace.logf("auth", "prompt credential preference load failed err={t}", .{err});
                         if (compactionOwnsCredentialFeedback(app, agent)) return false;
                         try writeAuthNotice(app, .{
                             .topic = "auth",
@@ -634,7 +634,7 @@ pub fn Runtime(comptime App: type) type {
             if (hostManagesAuth(app)) return;
             const selection = selectProviderCredential(app, provider) catch |err| {
                 if (err == error.OutOfMemory) return err;
-                debug_trace.logf("auth", "resumed credential preference load failed err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "resumed credential preference load failed err={t}", .{err});
                 try app.writeDomainNotice(.{
                     .topic = "auth",
                     .tone = .@"error",
@@ -661,7 +661,7 @@ pub fn Runtime(comptime App: type) type {
                     },
                 }, true),
                 .failed => |failure| {
-                    debug_trace.logf("auth", "resumed credential unavailable source={t} err={s}", .{ failure.source, @errorName(failure.err) });
+                    debug_trace.logf("auth", "resumed credential unavailable source={t} err={t}", .{ failure.source, failure.err });
                     const body = try credentialFailureText(app.alloc, failure);
                     defer app.alloc.free(body);
                     try app.writeDomainNotice(.{ .topic = "auth", .tone = .@"error", .body = body }, true);
@@ -1202,7 +1202,7 @@ pub fn Runtime(comptime App: type) type {
             if (app.shell.render_requests.hasReason(.first_frame)) return;
             if (!app.auth.takeDeferredStartupSourceInventory()) return;
             app.auth.refreshSourceInventory(app.alloc) catch |err| {
-                debug_trace.logf("auth", "startup source inventory refresh failed err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "startup source inventory refresh failed err={t}", .{err});
             };
             app.shell.render_requests.request(.footer);
         }
@@ -1238,7 +1238,7 @@ pub fn Runtime(comptime App: type) type {
                 app.auth.view().onboarding_skipped,
             );
             app.auth.refreshSourceInventory(app.alloc) catch |err| {
-                debug_trace.logf("auth", "startup source inventory refresh failed err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "startup source inventory refresh failed err={t}", .{err});
             };
             const auth_view = app.auth.view();
             if (auth_view.active_source == null and !auth_view.onboarding_skipped and !app.auth.pickerView().active) {
@@ -1516,7 +1516,7 @@ pub fn Runtime(comptime App: type) type {
                 },
                 .failed => |err| {
                     cancelPromptRetryAfterAuth(app, agent);
-                    debug_trace.logf("auth", "login failed source={t} err={s}", .{ sign_in_source, @errorName(err) });
+                    debug_trace.logf("auth", "login failed source={t} err={t}", .{ sign_in_source, err });
                     if (takeTeamSignIn(app)) |taken| {
                         var request = taken;
                         defer request.deinit(app.alloc);
@@ -1934,8 +1934,8 @@ pub fn Runtime(comptime App: type) type {
                 .outcome => debug_trace.logf("auth", "credential choice cleared", .{}),
                 .failure => |failure| debug_trace.logf(
                     "auth",
-                    "credential choice not cleared err={s}",
-                    .{@errorName(failure.err)},
+                    "credential choice not cleared err={t}",
+                    .{failure.err},
                 ),
             }
         }
@@ -2011,8 +2011,8 @@ pub fn Runtime(comptime App: type) type {
                 .outcome => debug_trace.logf("auth", "credential choice persisted source={t}", .{source}),
                 .failure => |failure| debug_trace.logf(
                     "auth",
-                    "credential choice not persisted source={t} err={s}",
-                    .{ source, @errorName(failure.err) },
+                    "credential choice not persisted source={t} err={t}",
+                    .{ source, failure.err },
                 ),
             }
         }
@@ -2024,7 +2024,7 @@ pub fn Runtime(comptime App: type) type {
             try app.flushBeforeBlockingExternalWork();
             const started = app.auth.openChatGptSignInPickerFromRoot(app.alloc) catch |err| {
                 cancelPromptRetryAfterAuth(app, agent);
-                debug_trace.logf("auth", "ChatGPT login failed err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "ChatGPT login failed err={t}", .{err});
                 try writeLoginError(app, .chatgpt_subscription, err);
                 return false;
             };
@@ -2041,7 +2041,7 @@ pub fn Runtime(comptime App: type) type {
             try app.flushBeforeBlockingExternalWork();
             const started = app.auth.openGrokSignInPickerFromRoot(app.alloc) catch |err| {
                 cancelPromptRetryAfterAuth(app, agent);
-                debug_trace.logf("auth", "Grok login failed err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "Grok login failed err={t}", .{err});
                 try writeLoginError(app, .grok_subscription, err);
                 return false;
             };
@@ -2056,7 +2056,7 @@ pub fn Runtime(comptime App: type) type {
             const started = app.auth.openChatGptSignInPickerForProviderSwitch(app.alloc);
             if (started catch |err| {
                 cancelPromptRetryAfterAuth(app, agent);
-                debug_trace.logf("auth", "Codex login failed err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "Codex login failed err={t}", .{err});
                 try writeLoginError(app, .chatgpt_subscription, err);
                 return;
             }) {
@@ -2070,7 +2070,7 @@ pub fn Runtime(comptime App: type) type {
             const started = app.auth.openGrokSignInPickerForProviderSwitch(app.alloc);
             if (started catch |err| {
                 cancelPromptRetryAfterAuth(app, agent);
-                debug_trace.logf("auth", "Grok login failed err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "Grok login failed err={t}", .{err});
                 try writeLoginError(app, .grok_subscription, err);
                 return;
             }) {
@@ -2086,7 +2086,7 @@ pub fn Runtime(comptime App: type) type {
             try app.flushBeforeBlockingExternalWork();
             const started = app.auth.openGoogleSignInPickerFromRoot(app.alloc) catch |err| {
                 cancelPromptRetryAfterAuth(app, agent);
-                debug_trace.logf("auth", "Google login failed err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "Google login failed err={t}", .{err});
                 try writeLoginError(app, .google_subscription, err);
                 return false;
             };
@@ -2103,7 +2103,7 @@ pub fn Runtime(comptime App: type) type {
             const started = app.auth.openGoogleSignInPickerForProviderSwitch(app.alloc);
             if (started catch |err| {
                 cancelPromptRetryAfterAuth(app, agent);
-                debug_trace.logf("auth", "Google login failed err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "Google login failed err={t}", .{err});
                 try writeLoginError(app, .google_subscription, err);
                 return;
             }) {
@@ -2185,7 +2185,7 @@ pub fn Runtime(comptime App: type) type {
                 },
             }
             var settings = config_runtime.loadMergedSettings(app.alloc, app.workspace_root) catch |err| {
-                debug_trace.logf("provider", "settings load failed err={s}", .{@errorName(err)});
+                debug_trace.logf("provider", "settings load failed err={t}", .{err});
                 try writeSwitchFailure(app, agent, .{
                     .topic = "provider",
                     .tone = .@"error",
@@ -2267,7 +2267,7 @@ pub fn Runtime(comptime App: type) type {
                 switch (persistence) {
                     .outcome => try app.writeDomainNotice(.{ .topic = "provider", .tone = .neutral, .body = body }, true),
                     .failure => |failure| {
-                        debug_trace.logf("provider", "runtime switch persistence failed err={s}", .{@errorName(failure.err)});
+                        debug_trace.logf("provider", "runtime switch persistence failed err={t}", .{failure.err});
                         try app.writeDomainNotice(.{
                             .topic = "provider",
                             .tone = .warning,
@@ -2309,7 +2309,7 @@ pub fn Runtime(comptime App: type) type {
             const previous = provider_runtime.providerOf(app, agent);
             const selection = selectProviderCredential(app, target) catch |err| {
                 if (err == error.OutOfMemory) return err;
-                debug_trace.logf("auth", "configured switch credential load failed err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "configured switch credential load failed err={t}", .{err});
                 try writeSwitchFailure(app, agent, .{
                     .topic = "auth",
                     .tone = .@"error",
@@ -2328,7 +2328,7 @@ pub fn Runtime(comptime App: type) type {
                     return;
                 },
                 .failed => |failure| {
-                    debug_trace.logf("auth", "configured switch credential unavailable source={t} err={s}", .{ failure.source, @errorName(failure.err) });
+                    debug_trace.logf("auth", "configured switch credential unavailable source={t} err={t}", .{ failure.source, failure.err });
                     // A connection edited or removed after fx loaded the settings is named as such,
                     // in this switch's words, not a resumed session's.
                     const reason = if (config_runtime.switchConnectionNotice(failure.err)) |notice|
@@ -2622,7 +2622,7 @@ pub fn Runtime(comptime App: type) type {
 
         fn beginPreparation(app: *App, input: auth_runtime.ProviderPreparationInput) !void {
             app.auth.beginProviderPreparation(app.alloc, input) catch |err| {
-                debug_trace.logf("provider", "preparation start failed err={s}", .{@errorName(err)});
+                debug_trace.logf("provider", "preparation start failed err={t}", .{err});
                 const switches_provider = input.intent.switchesProvider();
                 try writeSwitchFailure(app, null, .{
                     .topic = if (switches_provider) "provider" else "auth",
@@ -2692,7 +2692,7 @@ pub fn Runtime(comptime App: type) type {
                 else
                     "Team not changed: you left this chat before the change finished. Open the team list again and choose a team.",
             }, true) catch |err| {
-                debug_trace.logf("provider", "preparation drop notice dropped err={s}", .{@errorName(err)});
+                debug_trace.logf("provider", "preparation drop notice dropped err={t}", .{err});
             };
         }
 
@@ -2815,7 +2815,7 @@ pub fn Runtime(comptime App: type) type {
             const target = request.target;
             const intent = request.origin;
             if (task.failure) |err| {
-                debug_trace.logf("provider", "preparation failed target={t} err={s}", .{ target, @errorName(err) });
+                debug_trace.logf("provider", "preparation failed target={t} err={t}", .{ target, err });
                 if (task.credential == null and !hostManagesAuth(app)) {
                     const body = try auth_runtime.preparationFailureText(app.alloc, target, err);
                     defer app.alloc.free(body);
@@ -3030,7 +3030,7 @@ pub fn Runtime(comptime App: type) type {
 
         pub fn finishTeamsForProviderPicker(app: *App, loaded: anyerror!login_flow.TeamSelection) !TeamColumn {
             var selection = loaded catch |err| {
-                debug_trace.logf("auth", "provider picker team load failed err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "provider picker team load failed err={t}", .{err});
                 // A session file that exists but can no longer be refreshed is
                 // not a listing failure: there is nothing to list until the
                 // user signs in again.
@@ -3118,7 +3118,7 @@ pub fn Runtime(comptime App: type) type {
 
         fn finishTeamPicker(app: *App, loaded: anyerror!login_flow.TeamSelection) !void {
             var selection = loaded catch |err| {
-                debug_trace.logf("auth", "team picker load failed err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "team picker load failed err={t}", .{err});
                 try writeSwitchFailure(app, null, .{
                     .topic = "auth",
                     .tone = .@"error",
@@ -3186,7 +3186,7 @@ pub fn Runtime(comptime App: type) type {
             var request = try auth_runtime.TeamSignInRequest.init(app.alloc, team, selection.teams.items);
             const started = app.auth.openTeamSignIn(app.alloc, &request, teamCheckFor(app)) catch |err| {
                 cancelPromptRetryAfterAuth(app, agent);
-                debug_trace.logf("auth", "team sign-in failed to start err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "team sign-in failed to start err={t}", .{err});
                 try writeLoginError(app, .fx_login, err);
                 return;
             };
@@ -3241,7 +3241,7 @@ pub fn Runtime(comptime App: type) type {
             var candidate = selection.validationCredential(app.alloc, index) catch |err| {
                 cancelPromptRetryAfterAuth(app, agent);
                 if (err == error.OutOfMemory) return err;
-                debug_trace.logf("auth", "team validation credential failed err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "team validation credential failed err={t}", .{err});
                 app.auth.closePicker(app.alloc);
                 try writeSwitchFailure(app, agent, .{
                     .topic = "auth",
@@ -3257,7 +3257,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(@TypeOf(app.auth), "beginProviderPreparation") and @hasDecl(App, "providerCatalog") and !host_target.is_wasm) {
                 const catalog_provider = app.providerCatalog(.gateway) orelse return false;
                 var settings = config_runtime.loadMergedSettings(app.alloc, app.workspace_root) catch |err| {
-                    debug_trace.logf("auth", "team preparation settings failed err={s}", .{@errorName(err)});
+                    debug_trace.logf("auth", "team preparation settings failed err={t}", .{err});
                     try writeSwitchFailure(app, agent, .{ .topic = "auth", .tone = .@"error", .body = "Could not load provider preferences. The current team is unchanged." }, true, .team);
                     return false;
                 };
@@ -3286,7 +3286,7 @@ pub fn Runtime(comptime App: type) type {
         fn finishTeamPreparation(app: *App, agent: *AppAgent, task: *auth_runtime.ProviderPreparation) !bool {
             const request = task.input.intent.team;
             if (try rejectBusyProviderWork(app, teamChoiceBusy(app, agent))) return false;
-            if (task.failure) |err| debug_trace.logf("auth", "team preparation failed err={s}", .{@errorName(err)});
+            if (task.failure) |err| debug_trace.logf("auth", "team preparation failed err={t}", .{err});
             const selection = app.auth.loadedTeamSelection() orelse {
                 debug_trace.logf("auth", "team preparation discarded reason=selection_closed", .{});
                 return false;
@@ -3361,7 +3361,7 @@ pub fn Runtime(comptime App: type) type {
 
             var selected_team = selection.select(app.alloc, index) catch |err| {
                 cancelPromptRetryAfterAuth(app, agent);
-                debug_trace.logf("auth", "team change failed err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "team change failed err={t}", .{err});
                 app.auth.closePicker(app.alloc);
                 try writeSwitchFailure(app, agent, .{
                     .topic = "auth",
@@ -3517,7 +3517,7 @@ pub fn Runtime(comptime App: type) type {
                 .view = .picker,
             }) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
-                debug_trace.logf("auth", "team catalog validation failed err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "team catalog validation failed err={t}", .{err});
                 return .{ .accepted = .{ .unanswered_status = 0 } };
             };
             defer if (fetched == .catalog) {
@@ -3588,7 +3588,7 @@ pub fn Runtime(comptime App: type) type {
                 app.auth.openSignInPicker(app.alloc);
             const started = opened catch |err| {
                 cancelPromptRetryAfterAuth(app, agent);
-                debug_trace.logf("auth", "login failed err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "login failed err={t}", .{err});
                 try writeLoginError(app, .fx_login, err);
                 return false;
             };
@@ -3622,7 +3622,7 @@ pub fn Runtime(comptime App: type) type {
                 var call = try app_host_calls.OpenUrl.init(app.urlOpener(), url);
                 app.host_calls.sign_in_open.begin(app.alloc, call) catch |err| {
                     call.deinit();
-                    debug_trace.logf("auth", "login browser open not started err={s}", .{@errorName(err)});
+                    debug_trace.logf("auth", "login browser open not started err={t}", .{err});
                 };
                 return;
             }
@@ -4176,7 +4176,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn recoverCredentialFailure(app: *App, agent: *AppAgent, source: credentials.Source, err: anyerror) !bool {
-            debug_trace.logf("auth", "prompt credential refresh failed source={t} err={s}", .{ source, @errorName(err) });
+            debug_trace.logf("auth", "prompt credential refresh failed source={t} err={t}", .{ source, err });
             if (config_runtime.sessionConnectionNotice(err)) |notice| {
                 // The session's custom connection changed or was removed in
                 // settings: a retry meets the same settings, so say what to

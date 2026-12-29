@@ -4833,6 +4833,46 @@ class CompressColdRodataTests(LlvmCase):
             self.assertIn(kept, cleaned)
         self.assertNotIn("@s_cold =", cleaned)
 
+    def test_is_fork_callee_ignores_domain_session_fork(self) -> None:
+        from scripts.pgso import ir_size
+
+        for real_fork in (
+            "fork",
+            "vfork",
+            "_fork",
+            "_vfork",
+            "posix_spawn",
+            "posix_spawnp",
+            "clone",
+            "c.fork",
+            "c.vfork",
+            "std.c.fork",
+            "posix.fork",
+            "posix.vfork",
+            "posix.system.fork",
+            "std.posix.fork",
+            "os.linux.fork",
+            "os.linux.fork__func_12",
+            "std.os.linux.fork",
+            "Io.Threaded.forkPosix",
+            "Io.Threaded.forkLinux",
+            "Io.Threaded.processSpawnDarwin",
+            "Io.Threaded.processReplace",
+        ):
+            self.assertTrue(ir_size._is_fork_callee(real_fork), real_fork)
+
+        for non_fork in (
+            "core.session.session_adapter.Session.fork",
+            "core.session.session_adapter.Session.fork__func_7",
+            "api.Manager.fork",
+            "app.session.forkPosix",
+            "app.session.vfork",
+            "my_module.fork",
+            "core.app.app_session_runtime.Runtime(main.App).forkAtSelection",
+            "core.output.diff.DeferredFullDiff.clone",
+        ):
+            self.assertFalse(ir_size._is_fork_callee(non_fork), non_fork)
+
     def test_inflater_indirect_vtable_callee_stays_plain(self) -> None:
         s_vt, _ = self._compressible_str("s_vtable_callee", "vtable_decompress_lut")
         s_cold, _ = self._compressible_str("s_normal_cold", "normal_cold_message")

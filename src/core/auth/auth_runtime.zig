@@ -414,8 +414,8 @@ pub noinline fn refreshCredentialForAccount(
         invalidateRefreshable(source, mode);
         debug_trace.logf(
             "auth",
-            "credential refresh provider failed source={t} mode={t} err={s}",
-            .{ source, mode, @errorName(err) },
+            "credential refresh provider failed source={t} mode={t} err={t}",
+            .{ source, mode, err },
         );
         return err;
     }) orelse {
@@ -545,7 +545,7 @@ fn optionalBytesEqual(left: ?[]const u8, right: ?[]const u8) bool {
 pub fn readStoredCredential(alloc: Allocator, sign_in: SharedSignIn) Allocator.Error!?credentials.Credential {
     var stored = (credentials.loadStoredSource(alloc, sign_in.source) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        debug_trace.logf("auth", "stored credential read failed source={t} err={s}", .{ sign_in.source, @errorName(err) });
+        debug_trace.logf("auth", "stored credential read failed source={t} err={t}", .{ sign_in.source, err });
         return null;
     }) orelse return null;
     if (!sign_in.accepts(stored)) {
@@ -669,16 +669,16 @@ pub fn prepareCredentialRead(
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (err == error.Cancelled) return error.Cancelled;
         if (err == error.ConfiguredProviderChanged or err == error.ConfiguredProviderRemoved) {
-            debug_trace.logf("auth", "credential preparation stopped provider={t} err={s}: the session's connection changed or was removed in settings", .{ provider, @errorName(err) });
+            debug_trace.logf("auth", "credential preparation stopped provider={t} err={t}: the session's connection changed or was removed in settings", .{ provider, err });
             return if (err == error.ConfiguredProviderChanged) error.ConfiguredProviderChanged else error.ConfiguredProviderRemoved;
         }
         debug_trace.logf(
             "auth",
-            "credential preparation failed provider={t} source={s} err={s}",
+            "credential preparation failed provider={t} source={s} err={t}",
             .{
                 provider,
                 if (requestedSource(provider, preferred)) |source| @tagName(source) else "automatic",
-                @errorName(err),
+                err,
             },
         );
         break :failure credentials.Resolution{ .failure = .{
@@ -1157,7 +1157,7 @@ fn performApiKeySave(alloc: Allocator, key: []const u8, deps: ApiKeySaveDeps) Ap
                 .unavailable => |cause| return .{ .gateway_unavailable = cause },
             }
             deps.store(deps.ctx, alloc, key) catch |err| {
-                debug_trace.logf("auth", "api key save failed step=store err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "api key save failed step=store err={t}", .{err});
                 if (err == error.StoredKeyUnsupportedForKeychain) return .store_unsupported_for_keychain;
                 return .store_failed;
             };
@@ -1166,7 +1166,7 @@ fn performApiKeySave(alloc: Allocator, key: []const u8, deps: ApiKeySaveDeps) Ap
             // setting is removed and nothing is read back.
             if (gateway_endpoint.isSet()) return .saved_while_endpoint_set;
             const loaded = deps.loader(deps.ctx, alloc, .stored_key) catch |err| {
-                debug_trace.logf("auth", "api key save failed step=reload err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "api key save failed step=reload err={t}", .{err});
                 return .reload_failed;
             };
             const credential = loaded orelse return .reload_failed;
@@ -1179,12 +1179,12 @@ fn performApiKeySave(alloc: Allocator, key: []const u8, deps: ApiKeySaveDeps) Ap
         },
         .google => {
             deps.store_gemini(deps.ctx, alloc, key) catch |err| {
-                debug_trace.logf("auth", "gemini api key save failed step=store err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "gemini api key save failed step=store err={t}", .{err});
                 if (err == error.StoredKeyUnsupportedForKeychain) return .gemini_store_unsupported_for_keychain;
                 return .gemini_store_failed;
             };
             const loaded = deps.loader(deps.ctx, alloc, .gemini_api_key) catch |err| {
-                debug_trace.logf("auth", "gemini api key save failed step=reload err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "gemini api key save failed step=reload err={t}", .{err});
                 return .gemini_reload_failed;
             };
             const credential = loaded orelse return .gemini_reload_failed;
@@ -1661,7 +1661,7 @@ const RemoteRevocationTask = struct {
             .google => |token| google_oauth.revokeToken(alloc, transport.provider(), token),
         };
         revoked catch |err| {
-            debug_trace.logf("auth", "remote revocation failed source={t} err={s} kept={}", .{ self.target.source(), @errorName(err), self.kept != null });
+            debug_trace.logf("auth", "remote revocation failed source={t} err={t} kept={}", .{ self.target.source(), err, self.kept != null });
             self.failed = true;
             if (self.kept) |lease| self.keepFailed(alloc, err, lease);
         };
@@ -2682,7 +2682,7 @@ const TeamListTask = struct {
         const check = if (self.check) |*value| value else return;
         const selection = if (self.selection) |*value| value else |_| return;
         login_flow.checkTeams(self.alloc, selection, check.checker(), &self.cancel) catch |err| {
-            debug_trace.logf("auth", "team checks stopped err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "team checks stopped err={t}", .{err});
         };
     }
 
@@ -5284,7 +5284,7 @@ pub const Runtime = struct {
             credential.accountId(),
             self.prompt_refresh_wake,
         ) catch |err| {
-            debug_trace.logf("auth", "prompt credential refresh task unavailable err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "prompt credential refresh task unavailable err={t}", .{err});
             return .failed;
         };
         return .started;
@@ -5400,7 +5400,7 @@ pub const Runtime = struct {
             return false;
         };
         const task = RemoteRevocationTask.start(self.oauth_transport, owned, kept, quiet) catch |err| {
-            debug_trace.logf("auth", "remote revocation task unavailable source={t} err={s}", .{ owned.source(), @errorName(err) });
+            debug_trace.logf("auth", "remote revocation task unavailable source={t} err={t}", .{ owned.source(), err });
             owned.abandon(kept);
             return false;
         };
@@ -5415,7 +5415,7 @@ pub const Runtime = struct {
         if (comptime builtin.single_threaded) return;
         if (self.kept_sign_out_retry_task != null or self.authMode() == .host_managed) return;
         self.kept_sign_out_retry_task = KeptSignOutRetryTask.start(self.oauth_transport) catch |err| blk: {
-            debug_trace.logf("auth", "kept sign-out retry unavailable err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "kept sign-out retry unavailable err={t}", .{err});
             break :blk null;
         };
     }
@@ -5446,7 +5446,7 @@ pub const Runtime = struct {
         if (comptime builtin.single_threaded) return false;
         std.debug.assert(self.startup_credential_task == null);
         self.startup_credential_task = StartupCredentialTask.start(self.secret_store, request) catch |err| {
-            debug_trace.logf("auth", "startup credential worker unavailable err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "startup credential worker unavailable err={t}", .{err});
             return false;
         };
         return true;
@@ -5754,7 +5754,7 @@ fn loadRuntimeCredentialSource(raw: ?*anyopaque, alloc: Allocator, source: crede
     return credentials.loadSource(alloc, self.oauth_transport, self.secret_store, source) catch |err| switch (err) {
         error.OutOfMemory => err,
         else => {
-            debug_trace.logf("auth", "credential load failed source={t} err={s}", .{ source, @errorName(err) });
+            debug_trace.logf("auth", "credential load failed source={t} err={t}", .{ source, err });
             return null;
         },
     };

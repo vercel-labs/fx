@@ -702,8 +702,8 @@ pub const Runtime = struct {
         self.projection.observe(self.alloc.?, request, response.value.view()) catch |err| {
             debug_trace.logf(
                 "terminal_client",
-                "ui projection update failed err={s}",
-                .{@errorName(err)},
+                "ui projection update failed err={t}",
+                .{err},
             );
         };
     }
@@ -830,8 +830,8 @@ const RequestWorker = struct {
         const backend = self.runtime.openBackend() catch |err| {
             debug_trace.logf(
                 "terminal_client",
-                "terminal backend unavailable err={s}",
-                .{@errorName(err)},
+                "terminal backend unavailable err={t}",
+                .{err},
             );
             return .{ .kind = .unavailable, .correlation_id = correlation_id };
         };
@@ -842,8 +842,8 @@ const RequestWorker = struct {
         var result = execute(alloc, backend, request, &self.cancelled, &partial_write) catch |err| {
             debug_trace.logf(
                 "terminal_client",
-                "request failed correlation={d} action={s} err={s}",
-                .{ correlation_id.value, @tagName(request.action()), @errorName(err) },
+                "request failed correlation={d} action={s} err={t}",
+                .{ correlation_id.value, @tagName(request.action()), err },
             );
             return .{ .kind = .disconnected, .correlation_id = correlation_id };
         };
@@ -923,8 +923,8 @@ fn closeCancelledStart(
     var closed = execute(alloc, backend, close_request, &not_cancelled, &ignored) catch |err| {
         debug_trace.logf(
             "terminal_client",
-            "cancelled start close failed session={s} err={s}",
-            .{ session_id, @errorName(err) },
+            "cancelled start close failed session={s} err={t}",
+            .{ session_id, err },
         );
         return;
     };
@@ -951,8 +951,8 @@ fn persistCancellation(backend: *Backend, request: contracts.ActionRequest) void
     backend.registry.cancelAuthorized(session_id, claim) catch |err| {
         debug_trace.logf(
             "terminal_client",
-            "cancellation persistence failed session={s} err={s}",
-            .{ session_id, @errorName(err) },
+            "cancellation persistence failed session={s} err={t}",
+            .{ session_id, err },
         );
     };
 }
@@ -1019,8 +1019,8 @@ fn ensureFileDescriptorBudget() void {
     var limits = std.posix.getrlimit(.NOFILE) catch |err| {
         debug_trace.logf(
             "terminal_client",
-            "file descriptor limit unavailable err={s}",
-            .{@errorName(err)},
+            "file descriptor limit unavailable err={t}",
+            .{err},
         );
         return;
     };
@@ -1032,8 +1032,8 @@ fn ensureFileDescriptorBudget() void {
     std.posix.setrlimit(.NOFILE, limits) catch |err| {
         debug_trace.logf(
             "terminal_client",
-            "file descriptor limit unchanged target={d} err={s}",
-            .{ target, @errorName(err) },
+            "file descriptor limit unchanged target={d} err={t}",
+            .{ target, err },
         );
         return;
     };

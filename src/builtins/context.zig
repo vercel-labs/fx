@@ -447,6 +447,7 @@ fn selectApplicableProjectContextWithHome(
 }
 
 fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_contract.ProviderError!ProviderContext {
+    @branchHint(.cold);
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1422,6 +1423,11 @@ fn collectTargetCandidates(
     const logical_endpoint = if (raw_endpoint.len > 0) raw_endpoint else target.path;
     if (containsString(options.evaluated_endpoints, logical_endpoint) or
         containsString(scratch.evaluated_endpoints.items, logical_endpoint)) return;
+
+    // A folder that is not downloaded gives no rules, and no file tool can read or change anything in it. It is not
+    // marked as evaluated, so its rules load once it is there.
+    if (files == .filesystem and std.Io.Dir.path.isAbsolute(logical_endpoint) and
+        io_mod.dataless_policy.pathIsOnlyInCloud(logical_endpoint)) return;
 
     try scratch.addEvaluated(logical_endpoint);
     if (!std.Io.Dir.path.isAbsolute(logical_endpoint)) {

@@ -449,7 +449,7 @@ fn saveRecordWithPcOffset(error_name: []const u8, msg: []const u8, pc_offset: ?u
         &record_buf,
         build_options.app_version,
         build_options.git_commit,
-        io_mod.milliTimestamp(),
+        realtimeMilliTimestamp(),
         error_name,
         msg,
         pc_offset,
@@ -478,6 +478,21 @@ fn saveRecordWithPcOffset(error_name: []const u8, msg: []const u8, pc_offset: ?u
         return noteNotSaved();
     }
     writeNotice("fx: crash report saved to ", std.mem.sliceTo(&path_buf, 0), "\n");
+}
+
+/// Current wall-clock time in milliseconds via `clock_gettime(CLOCK_REALTIME)`,
+/// returning `0` on failure or non-POSIX targets so `writeLines` omits the time.
+/// Async-signal-safe and avoids `io_mod.getIo()` / `fallbackIo()`.
+fn realtimeMilliTimestamp() i64 {
+    switch (comptime builtin.target.os.tag) {
+        .windows, .wasi, .freestanding => return 0,
+        else => {},
+    }
+    if (comptime std.c.timespec == void) return 0;
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.REALTIME, &ts) != 0) return 0;
+    const sec_ms = std.math.mul(i64, @as(i64, ts.sec), 1_000) catch return 0;
+    return std.math.add(i64, sec_ms, @divTrunc(@as(i64, ts.nsec), 1_000_000)) catch return 0;
 }
 
 /// The flags that open a folder without following a link at its end.

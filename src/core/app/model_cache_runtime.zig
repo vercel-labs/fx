@@ -227,7 +227,7 @@ const CatalogSignIn = struct {
     /// (tests/tla/session_title/SessionTitle.tla CatalogFirstSendUsesStore).
     fn storedToken(self: *CatalogSignIn, current: []const u8) ?[]const u8 {
         var credential = (auth_runtime.readStoredCredential(self.alloc, self.sign_in) catch |err| {
-            debug_trace.logf("catalog", "model catalog keeps its credential reason=stored_read_failed err={s}", .{@errorName(err)});
+            debug_trace.logf("catalog", "model catalog keeps its credential reason=stored_read_failed err={t}", .{err});
             return null;
         }) orelse return null;
         if (std.mem.eql(u8, credential.token, current)) {
@@ -247,7 +247,7 @@ const CatalogSignIn = struct {
     fn replace(context: *anyopaque, rejected: []const u8) ?[]const u8 {
         const self: *CatalogSignIn = @ptrCast(@alignCast(context));
         const credential = (auth_runtime.storedReplacement(self.alloc, self.sign_in, rejected) catch |err| {
-            debug_trace.logf("catalog", "model catalog falls back reason=stored_read_failed err={s}", .{@errorName(err)});
+            debug_trace.logf("catalog", "model catalog falls back reason=stored_read_failed err={t}", .{err});
             return null;
         }) orelse return null;
         if (self.replacement) |*old| old.deinit(self.alloc);
@@ -1480,7 +1480,7 @@ pub const Runtime = struct {
         if (!self.completeFetch(fetch.generation, result)) return;
         if (copy) |file| if (copy_bytes) |bytes| {
             model_catalog_cache.writeBytes(self.alloc, file.home, &file.name, bytes) catch |err| {
-                debug_trace.logf("catalog", "model catalog copy not saved err={s}", .{@errorName(err)});
+                debug_trace.logf("catalog", "model catalog copy not saved err={t}", .{err});
             };
         };
     }
@@ -1505,7 +1505,7 @@ pub const Runtime = struct {
     /// The fetch's own result replaces it as any revalidation does.
     fn adoptCopy(self: *Self, generation: u64, file: CopyFile, access: credentials.CatalogAccess) void {
         var copy = (model_catalog_cache.read(self.alloc, file.home, &file.name) catch |err| {
-            debug_trace.logf("catalog", "model catalog copy not read err={s}", .{@errorName(err)});
+            debug_trace.logf("catalog", "model catalog copy not read err={t}", .{err});
             return;
         }) orelse return;
         self.mutex.lockUncancelable(io_mod.getIo());
@@ -1707,7 +1707,7 @@ fn copyBytes(alloc: Allocator, result: *const model_catalog.FetchResult, access:
     if (loaded.provenance.anonymous_fallback_used or loaded.catalog.items.len == 0) return null;
     if (!std.meta.eql(loaded.provenance.access, model_catalog.AccessMetadata.init(access))) return null;
     return model_catalog_cache.encodeAlloc(alloc, loaded.catalog.items) catch |err| {
-        debug_trace.logf("catalog", "model catalog copy not saved err={s}", .{@errorName(err)});
+        debug_trace.logf("catalog", "model catalog copy not saved err={t}", .{err});
         return null;
     };
 }

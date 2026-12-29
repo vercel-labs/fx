@@ -8,6 +8,7 @@ const net_steps = @import("../net_steps/net_steps.zig");
 const input_loop_guard = @import("input_loop_guard.zig");
 const profile_paths = @import("profile_paths.zig");
 
+pub const dataless_policy = @import("dataless_policy.zig");
 pub const RawEnviron = [*:null]const ?[*:0]const u8;
 
 // Process globals are installed before threads start and remain read-only.
@@ -456,6 +457,8 @@ pub fn statFileWithIo(
 /// Test only: answers the cancel check of `linuxStatx` and `posixStat` for `path` first, so a test that plans a
 /// cancel or a failure at a stat reaches it where the stat skips the Io's own `dirStatFile`.
 pub var stat_check_for_test: if (builtin.is_test) ?*const fn (path: []const u8) std.Io.Dir.StatFileError!void else void = if (builtin.is_test) null else {};
+pub var realpath_check_for_test: if (builtin.is_test) ?*const fn (path: []const u8) std.Io.Dir.StatFileError!void else void = if (builtin.is_test) null else {};
+pub var bounded_stat_check_for_test: if (builtin.is_test) ?*const fn (path: []const u8) std.Io.Dir.StatFileError!void else void = if (builtin.is_test) null else {};
 
 /// Linux's own stat of `path` relative to `dir_fd`, with the device that Zig's `File.Stat` leaves out.
 /// Zig 0.17's Linux `statFile` takes ENAMETOOLONG for a programmer bug, a panic in Debug and
@@ -1798,7 +1801,7 @@ test "a file's age holds at the ends of i64 for any time the file system gives" 
 /// Milliseconds on the awake clock, which every process on the machine shares
 /// and which stops while the machine sleeps (mach uptime on macOS). For
 /// timeouts one process sets and another reads.
-pub fn awakeMilliTimestamp() i64 {
+pub noinline fn awakeMilliTimestamp() i64 {
     const ts = std.Io.Timestamp.now(getIo(), .awake);
     return @intCast(@divFloor(ts.nanoseconds, 1_000_000));
 }
@@ -1833,7 +1836,7 @@ const private_file_permissions = std.Io.File.Permissions.fromMode(0o600);
 pub const VerifiedDir = struct {
     dir: std.Io.Dir,
 
-    pub fn close(self: *VerifiedDir) void {
+    pub noinline fn close(self: *VerifiedDir) void {
         self.dir.close(getIo());
         self.* = undefined;
     }
@@ -2760,6 +2763,7 @@ test "realFolderAlloc resolves a link to the folder it names, and names no folde
 }
 
 pub fn realpathAlloc(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    if (comptime builtin.is_test) if (realpath_check_for_test) |fail| try fail(path);
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path_z = std.mem.printSentinel(&buf, "{s}", .{path}, 0) catch return error.NameTooLong;
     var result_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;

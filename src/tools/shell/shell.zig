@@ -17,6 +17,7 @@ const mcp_call_bridge = @import("../../core/tool_bridge/tool_bridge.zig").bridge
 const child_env = @import("../../core/child_env/child_env.zig");
 const experiments = @import("../../core/config/experiments.zig");
 const io_mod = @import("../../core/shared/io.zig");
+const json_decode = @import("../../core/shared/json_decode.zig");
 const testing_event = @import("../../core/shared/testing_event.zig");
 const testing_threads = @import("../../core/shared/testing_threads.zig");
 const testing_pid = @import("../../core/shared/testing_pid.zig");
@@ -134,7 +135,7 @@ pub fn actionFieldContractFor(action: Action, runner_field: bool) ActionFieldCon
 /// (`tests/tla/shell_command/ShellContract.tla` AdmissionConsistency).
 pub noinline fn pendingConflict(alloc: Allocator, arguments_json: []const u8) ?tool_dispatch.PendingConflict {
     const Obj = struct { action: ?[]const u8 = null, session_id: ?[]const u8 = null };
-    const root = std.json.parseFromSliceLeaky(struct { action: ?[]const u8 = null, session_id: ?[]const u8 = null, request: ?Obj = null }, alloc, arguments_json, .{ .ignore_unknown_fields = true }) catch return null;
+    const root = json_decode.parseFromSliceLeaky(struct { action: ?[]const u8 = null, session_id: ?[]const u8 = null, request: ?Obj = null }, alloc, arguments_json, .{ .ignore_unknown_fields = true }) catch return null;
     const obj: Obj = root.request orelse .{ .action = root.action, .session_id = root.session_id };
     const action = obj.action orelse return null;
     const is_stop = std.mem.eql(u8, action, "stop");
@@ -1321,7 +1322,7 @@ fn registerWithBridge(ctx: tool_dispatch.DispatchContext) ?*mcp_call_bridge.Regi
         .fx_version = fx_version,
         .mcp_tools = ctx.mcp_call_capability != null,
     }) catch |err| {
-        debug_trace.logf("mcp-call", "shell call not registered with the bridge err={s}", .{@errorName(err)});
+        debug_trace.logf("mcp-call", "shell call not registered with the bridge err={t}", .{err});
         return null;
     };
 }
@@ -1355,7 +1356,7 @@ fn terminalEndNotice(registration: *const mcp_call_bridge.Registration) terminal
 fn revokeTerminalBridgeAccess(ctx: tool_dispatch.DispatchContext, session_id: []const u8) void {
     var claim = reloadTerminalAuthority(ctx, session_id) catch |err| {
         // The stop's own terminal call reports the refusal; nothing is revoked.
-        debug_trace.logf("mcp-call", "a terminal stop revokes no bridge access: no authority session={s} err={s}", .{ session_id, @errorName(err) });
+        debug_trace.logf("mcp-call", "a terminal stop revokes no bridge access: no authority session={s} err={t}", .{ session_id, err });
         return;
     };
     claim.deinit();
@@ -1544,8 +1545,8 @@ pub fn stopDetachedForTurn(
     // ones that did not start never run, so they give up their share.
     debug_trace.logf(
         "shell",
-        "steering-detached command stops started turn_id={d} tasks={d} of={d} err={s}",
-        .{ turn_id, started, tasks, @errorName(refused) },
+        "steering-detached command stops started turn_id={d} tasks={d} of={d} err={t}",
+        .{ turn_id, started, tasks, refused },
     );
     if (started > 0) {
         if (job.tasks.fetchSub(tasks - started, .acq_rel) == tasks - started) job.finish();
@@ -1568,8 +1569,8 @@ pub fn stopDetachedForTurn(
     for (0..tasks) |_| group.async(io, DetachedStopJob.run, .{job});
     group.await(io) catch |err| debug_trace.logf(
         "shell",
-        "steering-detached command stops awaited on the caller turn_id={d} err={s}",
-        .{ turn_id, @errorName(err) },
+        "steering-detached command stops awaited on the caller turn_id={d} err={t}",
+        .{ turn_id, err },
     );
 }
 
@@ -1639,8 +1640,8 @@ const DetachedStopJob = struct {
                 else => blk: {
                     debug_trace.logf(
                         "shell",
-                        "steering-detached command stops lost the session capability turn_id={d} err={s}",
-                        .{ turn_id, @errorName(err) },
+                        "steering-detached command stops lost the session capability turn_id={d} err={t}",
+                        .{ turn_id, err },
                     );
                     break :blk null;
                 },
@@ -1937,8 +1938,8 @@ const DetachedStopRun = struct {
             else => {
                 debug_trace.logf(
                     "shell",
-                    "steering-detached command stop errored session_id={s} force={s} err={s}",
-                    .{ self.session_id, force_name, @errorName(err) },
+                    "steering-detached command stop errored session_id={s} force={s} err={t}",
+                    .{ self.session_id, force_name, err },
                 );
                 self.cause.set(@errorName(err));
                 return .not_ended;
@@ -2827,11 +2828,15 @@ fn cloneTerminalFailure(
     ctx: tool_dispatch.DispatchContext,
     result: terminal_contracts.Result,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
-    if (result == .success) return runtimeFailure(ctx, error.InvalidTerminalResult);
+    const failure = switch (result) {
+        .success => return runtimeFailure(ctx, error.InvalidTerminalResult),
+        .failure => |value| value,
+    };
     var out: std.Io.Writer.Allocating = .init(ctx.allocator);
     errdefer out.deinit();
-    text_utils.writeJsonCompact(result, &out.writer) catch
-        return error.OutOfMemory;
+    out.writer.writeAll("{\"failure\":") catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(failure, &out.writer) catch return error.OutOfMemory;
+    out.writer.writeByte('}') catch return error.OutOfMemory;
     return .{ .failure = try out.toOwnedSlice() };
 }
 
@@ -2856,8 +2861,8 @@ fn releaseTtyLease(
     } }) catch |err| {
         debug_trace.logf(
             "shell",
-            "TTY write lease release failed session_id={s} err={s}",
-            .{ session_id, @errorName(err) },
+            "TTY write lease release failed session_id={s} err={t}",
+            .{ session_id, err },
         );
         return;
     };
@@ -2960,8 +2965,8 @@ const UnpublishedCloseRun = struct {
         } }) catch |err| {
             debug_trace.logf(
                 "shell",
-                "unpublished TTY cleanup failed session_id={s} err={s} dropped=unpublished_tty_close",
-                .{ self.session_id, @errorName(err) },
+                "unpublished TTY cleanup failed session_id={s} err={t} dropped=unpublished_tty_close",
+                .{ self.session_id, err },
             );
             return {};
         };
@@ -3294,8 +3299,8 @@ fn cancelManagedDelivery(raw: *anyopaque, reservation_id: u64) void {
     runtime.cancelReservation(reservation_id) catch |err| {
         debug_trace.logf(
             "shell",
-            "managed delivery cancellation failed reservation={d} err={s}",
-            .{ reservation_id, @errorName(err) },
+            "managed delivery cancellation failed reservation={d} err={t}",
+            .{ reservation_id, err },
         );
     };
 }

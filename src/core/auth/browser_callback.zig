@@ -452,7 +452,7 @@ fn setSocketTimeouts(socket: std.posix.socket_t) void {
     );
     if (receive_rc != 0) {
         const err = std.posix.errno(receive_rc);
-        debug_trace.logf("auth", "OAuth callback receive timeout setup failed errno={s}", .{@tagName(err)});
+        debug_trace.logf("auth", "OAuth callback receive timeout setup failed errno={s}", .{std.enums.tagName(std.posix.E, err) orelse "UNKNOWN"});
     }
     const send_rc = std.c.setsockopt(
         socket,
@@ -463,7 +463,7 @@ fn setSocketTimeouts(socket: std.posix.socket_t) void {
     );
     if (send_rc != 0) {
         const err = std.posix.errno(send_rc);
-        debug_trace.logf("auth", "OAuth callback send timeout setup failed errno={s}", .{@tagName(err)});
+        debug_trace.logf("auth", "OAuth callback send timeout setup failed errno={s}", .{std.enums.tagName(std.posix.E, err) orelse "UNKNOWN"});
     }
 }
 

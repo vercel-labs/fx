@@ -624,7 +624,7 @@ fn stopLocked(io: std.Io) void {
         return;
     }
     const closer = std.Io.concurrent(io, closeBridge, .{}) catch |err| {
-        debug_trace.logf("mcp-call", "the bridge stays open with no command: its stop could not start err={s}", .{@errorName(err)});
+        debug_trace.logf("mcp-call", "the bridge stays open with no command: its stop could not start err={t}", .{err});
         return;
     };
     std.debug.assert(bridge.closer == null);
@@ -780,7 +780,7 @@ fn writeWakeByte(write_end: posix.fd_t) void {
     const byte = [1]u8{0};
     const rc = std.c.write(write_end, &byte, 1);
     if (rc == 1) return;
-    const reason = if (rc < 0) @tagName(std.posix.errno(rc)) else "short write";
+    const reason = if (rc < 0) std.enums.tagName(std.posix.E, std.posix.errno(rc)) orelse "UNKNOWN" else "short write";
     debug_trace.logf("mcp-call", "bridge wake not written err={s}; the wait ends at its safety poll", .{reason});
 }
 
@@ -795,19 +795,19 @@ fn closeListenerLocked(io: std.Io) void {
     if (bridge.wake) |wake| closeWake(wake);
     bridge.wake = null;
     if (bridge.socket_path) |path| {
-        std.Io.Dir.cwd().deleteFile(io, path) catch |err| debug_trace.logf("mcp-call", "bridge socket not removed err={s}", .{@errorName(err)});
+        std.Io.Dir.cwd().deleteFile(io, path) catch |err| debug_trace.logf("mcp-call", "bridge socket not removed err={t}", .{err});
         gpa.free(path);
     }
     // After the socket, so a refused client that checks the lock meets no socket next.
     if (bridge.live_file) |file| file.close(io);
     bridge.live_file = null;
     if (bridge.live_path) |path| {
-        std.Io.Dir.cwd().deleteFile(io, path) catch |err| debug_trace.logf("mcp-call", "bridge live file not removed err={s}", .{@errorName(err)});
+        std.Io.Dir.cwd().deleteFile(io, path) catch |err| debug_trace.logf("mcp-call", "bridge live file not removed err={t}", .{err});
         gpa.free(path);
     }
     bridge.live_path = null;
     if (bridge.dir_path) |path| {
-        std.Io.Dir.cwd().deleteDir(io, path) catch |err| debug_trace.logf("mcp-call", "bridge directory not removed err={s}", .{@errorName(err)});
+        std.Io.Dir.cwd().deleteDir(io, path) catch |err| debug_trace.logf("mcp-call", "bridge directory not removed err={t}", .{err});
         gpa.free(path);
     }
     bridge.socket_path = null;
@@ -907,7 +907,7 @@ fn acceptLoop(comptime handle: fn (std.Io.net.Stream, posix.fd_t) void) void {
             .{ .fd = wake_read, .events = posix.POLL.IN, .revents = 0 },
         };
         const ready = posix.poll(&fds, wake_safety_poll_ms) catch |err| {
-            debug_trace.logf("mcp-call", "bridge accept loop ended err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp-call", "bridge accept loop ended err={t}", .{err});
             return;
         };
         if (fds[1].revents != 0) {
@@ -916,7 +916,7 @@ fn acceptLoop(comptime handle: fn (std.Io.net.Stream, posix.fd_t) void) void {
         }
         if (ready == 0) continue;
         const stream = listener.accept(io) catch |err| {
-            debug_trace.logf("mcp-call", "bridge accept failed err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp-call", "bridge accept failed err={t}", .{err});
             continue;
         };
         // Only this loop adds a connection, and it waited for room above.
@@ -924,7 +924,7 @@ fn acceptLoop(comptime handle: fn (std.Io.net.Stream, posix.fd_t) void) void {
         bridge.connections += 1;
         bridge.mutex.unlock(io);
         bridge.connection_tasks.concurrent(io, handle, .{ stream, wake_read }) catch |err| {
-            debug_trace.logf("mcp-call", "bridge connection dropped: no task err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp-call", "bridge connection dropped: no task err={t}", .{err});
             finishConnection(io, stream);
             continue;
         };
@@ -1006,7 +1006,7 @@ fn writeReplyAs(stream: std.Io.net.Stream, head: ReplyHead, bytes: []const u8) b
     const fd = stream.socket.handle;
     // macOS can block a large `send` on a Unix socket whose client does not
     // read, even with MSG_DONTWAIT, so the stall limit needs a non-blocking socket.
-    setNonBlocking(fd) catch |err| debug_trace.logf("mcp-call", "reply write may block: the socket could not be made non-blocking err={s}", .{@errorName(err)});
+    setNonBlocking(fd) catch |err| debug_trace.logf("mcp-call", "reply write may block: the socket could not be made non-blocking err={t}", .{err});
     const stall_ms = replyStallMs();
     return sendAll(fd, header.buffered(), stall_ms) and sendAll(fd, bytes, stall_ms);
 }
@@ -1044,7 +1044,7 @@ fn sendAll(fd: posix.socket_t, bytes: []const u8, stall_ms: u32) bool {
         if (rc < 0) switch (posix.errno(rc)) {
             .AGAIN, .INTR => {},
             else => |err| {
-                debug_trace.logf("mcp-call", "reply write ended after {d} of {d} bytes err={s}", .{ sent, bytes.len, @tagName(err) });
+                debug_trace.logf("mcp-call", "reply write ended after {d} of {d} bytes err={s}", .{ sent, bytes.len, std.enums.tagName(std.posix.E, err) orelse "UNKNOWN" });
                 return false;
             },
         };
@@ -1055,7 +1055,7 @@ fn sendAll(fd: posix.socket_t, bytes: []const u8, stall_ms: u32) bool {
         }
         var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
         _ = poll_once.pollOnce(&fds, @min(left, wake_safety_poll_ms)) catch |err| {
-            debug_trace.logf("mcp-call", "reply write ended: poll failed err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp-call", "reply write ended: poll failed err={t}", .{err});
             return false;
         };
     }
@@ -1141,7 +1141,7 @@ const Watch = struct {
                 .{ .fd = self.wake[0], .events = posix.POLL.IN, .revents = 0 },
             };
             const ready = posix.poll(&fds, wake_safety_poll_ms) catch |err| {
-                debug_trace.logf("mcp-call", "request={d} disconnect watch ended: poll failed err={s}", .{ @backingInt(self.id), @errorName(err) });
+                debug_trace.logf("mcp-call", "request={d} disconnect watch ended: poll failed err={t}", .{ @backingInt(self.id), err });
                 return;
             };
             if (fds[1].revents != 0) return;
@@ -1158,13 +1158,13 @@ const Watch = struct {
             if (!self.extra_logged and seen != .quiet) {
                 self.extra_logged = true;
                 switch (seen) {
-                    .failed => |err| debug_trace.logf("mcp-call", "request={d} disconnect watch could not peek the client err={s}; it checks again every 100 ms", .{ @backingInt(self.id), @tagName(err) }),
+                    .failed => |err| debug_trace.logf("mcp-call", "request={d} disconnect watch could not peek the client err={s}; it checks again every 100 ms", .{ @backingInt(self.id), std.enums.tagName(std.posix.E, err) orelse "UNKNOWN" }),
                     else => debug_trace.logf("mcp-call", "request={d} client sent bytes after its request line; the watch leaves them unread", .{@backingInt(self.id)}),
                 }
             }
             var wake_only = [_]posix.pollfd{.{ .fd = self.wake[0], .events = posix.POLL.IN, .revents = 0 }};
             _ = posix.poll(&wake_only, poll_ms) catch |err| {
-                debug_trace.logf("mcp-call", "request={d} disconnect watch ended: poll failed err={s}", .{ @backingInt(self.id), @errorName(err) });
+                debug_trace.logf("mcp-call", "request={d} disconnect watch ended: poll failed err={t}", .{ @backingInt(self.id), err });
                 return;
             };
             if (wake_only[0].revents != 0) return;
@@ -1305,7 +1305,7 @@ fn showStatus(io: std.Io, arena: Allocator, stream: std.Io.net.Stream, registrat
         .row = row,
         .root_user_intent_context = registration.root_user_intent_context,
     }) catch |err| {
-        debug_trace.logf("mcp-call", "status of owner={d} not shown: its agent opened no capability err={s} dropped=status bytes={d}", .{ owner, @errorName(err), text.len });
+        debug_trace.logf("mcp-call", "status of owner={d} not shown: its agent opened no capability err={t} dropped=status bytes={d}", .{ owner, err, text.len });
         _ = writeReply(stream, .failed, null, if (err == error.AgentEnded)
             "The session or run that started this command has ended, so fx can't show its status."
         else
@@ -1379,13 +1379,13 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t, comptime session_comm
     const arena = arena_state.allocator();
 
     const line = readRequestLine(arena, stream.socket.handle, wake_read) catch |err| {
-        debug_trace.logf("mcp-call", "bridge request not read err={s}", .{@errorName(err)});
+        debug_trace.logf("mcp-call", "bridge request not read err={t}", .{err});
         if (err == error.TooLarge) _ = writeReply(stream, .refused, .too_large, refusalMessage(.too_large));
         if (err == error.Silent) _ = writeReply(stream, .refused, .malformed, refusalMessage(.malformed));
         return;
     };
     const request = wire.parseRequestForBuild(arena, line, session_commands) catch |err| {
-        debug_trace.logf("mcp-call", "bridge request malformed err={s}", .{@errorName(err)});
+        debug_trace.logf("mcp-call", "bridge request malformed err={t}", .{err});
         _ = writeReply(stream, .refused, .malformed, refusalMessage(.malformed));
         return;
     };
@@ -1421,12 +1421,12 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t, comptime session_comm
     if (std.Io.Threaded.pipe2(.{ .CLOEXEC = true })) |wake| {
         watch.wake = wake;
         watcher = std.Io.concurrent(io, Watch.run, .{&watch}) catch |err| blk: {
-            debug_trace.logf("mcp-call", "request={d} runs without a disconnect watch err={s}", .{ @backingInt(work.id), @errorName(err) });
+            debug_trace.logf("mcp-call", "request={d} runs without a disconnect watch err={t}", .{ @backingInt(work.id), err });
             closeWake(wake);
             break :blk null;
         };
     } else |err| {
-        debug_trace.logf("mcp-call", "request={d} runs without a disconnect watch: no wake pipe err={s}", .{ @backingInt(work.id), @errorName(err) });
+        debug_trace.logf("mcp-call", "request={d} runs without a disconnect watch: no wake pipe err={t}", .{ @backingInt(work.id), err });
     }
     defer if (watcher) |*task| {
         watch.done.store(true, .release);

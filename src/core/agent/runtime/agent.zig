@@ -135,6 +135,31 @@ pub const Agent = struct {
     /// freed with its allocator in `dropHistory` and `deinit`.
     sent_rules: sent_rules.SentRules = .{},
 
+    /// Initializes every field to its declared default in place so callers do
+    /// not materialize a full `Agent` aggregate or copy `image_refusals`'s
+    /// undefined `route` and `refused` buffers.
+    pub fn initInto(self: *Agent) void {
+        const agent_info = @typeInfo(Agent).@"struct";
+        inline for (agent_info.field_names, agent_info.field_types, agent_info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "request_token_calibration") or
+                std.mem.eql(u8, field_name, "request_fixed_tokens") or
+                std.mem.eql(u8, field_name, "request_byte_limit") or
+                std.mem.eql(u8, field_name, "learned_context_window") or
+                std.mem.eql(u8, field_name, "image_refusals")) continue;
+            @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
+        }
+        self.request_token_calibration = null;
+        self.request_fixed_tokens = null;
+        self.request_byte_limit = null;
+        self.learned_context_window = null;
+        const refusals_info = @typeInfo(request_image_budget.ImageRefusals).@"struct";
+        inline for (refusals_info.field_names, refusals_info.field_types, refusals_info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "route") or
+                std.mem.eql(u8, field_name, "refused")) continue;
+            @field(self.image_refusals, field_name) = field_attrs.defaultValue(field_type).?;
+        }
+    }
+
     pub fn deinit(self: *Agent, alloc: Allocator) void {
         self.clearHistory(alloc);
         self.sent_rules.clear(alloc);

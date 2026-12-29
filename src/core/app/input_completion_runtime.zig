@@ -474,8 +474,8 @@ pub fn CompletionRuntime(comptime App: type) type {
                     => {
                         debug_trace.logf(
                             "prompt_history",
-                            "event=recall_rejected err={s}",
-                            .{@errorName(err)},
+                            "event=recall_rejected err={t}",
+                            .{err},
                         );
                         return;
                     },
@@ -582,7 +582,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (comptime !@hasDecl(@TypeOf(app.mcp), "fitHostMenuWindow")) return;
             if (!app.mcp.hostMenuActive()) return;
             const budget = inlineMenuRowBudget(app, agent, mcp_host_menu_presentation.max_inline_rows) catch |err| {
-                debug_trace.logf("mcp", "MCP menu kept its last window err={s}", .{@errorName(err)});
+                debug_trace.logf("mcp", "MCP menu kept its last window err={t}", .{err});
                 return;
             };
             app.mcp.fitHostMenuWindow(mcp_host_menu_presentation.serverWindow(budget));
@@ -1241,7 +1241,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             else
                 app.fileCompletions(decoded, &results, &spans, &paths);
             const count = lookup catch |err| {
-                debug_trace.logf("input", "file picker preparation failed err={s}", .{@errorName(err)});
+                debug_trace.logf("input", "file picker preparation failed err={t}", .{err});
                 state.stage(app.alloc, source, .unavailable, null);
                 return;
             };
@@ -1251,7 +1251,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                 .idle, .ready => .empty,
             };
             const rows = file_completion_state.Rows.copy(app.alloc, results[0..count]) catch |err| {
-                debug_trace.logf("input", "file picker result copy failed err={s}", .{@errorName(err)});
+                debug_trace.logf("input", "file picker result copy failed err={t}", .{err});
                 state.stage(app.alloc, source, .unavailable, null);
                 return;
             };

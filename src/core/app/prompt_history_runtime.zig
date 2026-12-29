@@ -43,8 +43,8 @@ pub const PromptHistoryRuntime = struct {
             if (err == error.OutOfMemory) return err;
             debug_trace.logf(
                 "prompt_history",
-                "store initialization unavailable err={s}",
-                .{@errorName(err)},
+                "store initialization unavailable err={t}",
+                .{err},
             );
             return .unavailable;
         };
@@ -110,8 +110,8 @@ pub const PromptHistoryRuntime = struct {
             self.last_append_error = err;
             debug_trace.logf(
                 "prompt_history",
-                "append failed bytes={d} err={s}",
-                .{ text.len, @errorName(err) },
+                "append failed bytes={d} err={t}",
+                .{ text.len, err },
             );
             if (err == error.PromptHistoryLockUnsupported) {
                 self.writes_available = false;

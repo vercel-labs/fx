@@ -68,7 +68,7 @@ fn launchUrl(
     };
 
     const result = launcher.launch(launcher.ctx, alloc, argv) catch |err| {
-        debug_trace.logf("core", "url opener launcher failed err={s}", .{@errorName(err)});
+        debug_trace.logf("core", "url opener launcher failed err={t}", .{err});
         return .failed;
     };
     switch (result.term) {

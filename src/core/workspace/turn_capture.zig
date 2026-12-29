@@ -543,7 +543,7 @@ const ForkPlan = struct { profile_root: []const u8, pairs: []const ForkPair };
 /// thread, owned by `arena`; null, traced, when it cannot be read.
 fn forkPlan(arena: Allocator, home: []const u8, source_id: []const u8, fork: *Session, copies: []const Session.ChildCopy) ?ForkPlan {
     const built = buildForkPlan(arena, home, source_id, fork, copies) catch |err| {
-        debug_trace.logf("workspace", "event=workspace_capture_fork_refs_failed from={s} to={s} err={s}", .{ source_id, fork.id(), @errorName(err) });
+        debug_trace.logf("workspace", "event=workspace_capture_fork_refs_failed from={s} to={s} err={t}", .{ source_id, fork.id(), err });
         return null;
     };
     return built;
@@ -607,7 +607,7 @@ pub const ForkCopy = struct {
         if (comptime !supported) return null;
         freeLeftCopiesDone();
         const task = std.heap.c_allocator.create(ForkCopy) catch |err| {
-            debug_trace.logf("workspace", "event=workspace_capture_fork_refs_failed from={s} to={s} err={s}", .{ source_id, fork.id(), @errorName(err) });
+            debug_trace.logf("workspace", "event=workspace_capture_fork_refs_failed from={s} to={s} err={t}", .{ source_id, fork.id(), err });
             return null;
         };
         task.* = .{ .arena = .init(std.heap.c_allocator), .plan = undefined };
@@ -617,7 +617,7 @@ pub const ForkCopy = struct {
             return null;
         };
         task.future = io_mod.getIo().concurrent(run, .{task}) catch |err| {
-            debug_trace.logf("workspace", "event=workspace_capture_fork_refs_failed from={s} to={s} err={s}", .{ source_id, fork.id(), @errorName(err) });
+            debug_trace.logf("workspace", "event=workspace_capture_fork_refs_failed from={s} to={s} err={t}", .{ source_id, fork.id(), err });
             task.arena.deinit();
             std.heap.c_allocator.destroy(task);
             return null;
@@ -778,7 +778,7 @@ fn copyRefs(arena: Allocator, profile_root: []const u8, from: []const u8, to: []
         .to_session_id = to,
         .deadline = .fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(deadline_ms) }),
     }) catch |err| {
-        debug_trace.logf("workspace", "event=workspace_capture_fork_refs_failed from={s} to={s} err={s}", .{ from, to, @errorName(err) });
+        debug_trace.logf("workspace", "event=workspace_capture_fork_refs_failed from={s} to={s} err={t}", .{ from, to, err });
         return;
     };
     debug_trace.logf("workspace", "event=workspace_capture_fork_refs from={s} to={s} copied={d} existing={d} conflicting={d} failed_refs={d} failed_stores={d}", .{ from, to, copied.copied, copied.existing, copied.conflicting, copied.failed_refs, copied.failed_stores });
@@ -794,7 +794,7 @@ fn record(context: Context, turn: Session.CaptureTurn, phase: capture_store.Phas
     const arena = arena_state.allocator();
     const id = context.session.id();
     const profile_root = profile_paths.rootDir(arena, context.home) catch |err| {
-        debug_trace.logf("workspace", "event=workspace_capture_skipped session={s} phase={s} err={s}", .{ id, @tagName(phase), @errorName(err) });
+        debug_trace.logf("workspace", "event=workspace_capture_skipped session={s} phase={s} err={t}", .{ id, @tagName(phase), err });
         return;
     };
     const deadline: std.Io.Clock.Timestamp = .fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(deadline_ms) });
@@ -815,7 +815,7 @@ fn record(context: Context, turn: Session.CaptureTurn, phase: capture_store.Phas
         .deadline = deadline,
         .scan_allocator = context.alloc,
     }, &capture_store.capture) catch |err| {
-        debug_trace.logf("workspace", "event=workspace_capture_skipped session={s} phase={s} err={s}", .{ id, @tagName(phase), @errorName(err) });
+        debug_trace.logf("workspace", "event=workspace_capture_skipped session={s} phase={s} err={t}", .{ id, @tagName(phase), err });
         return;
     };
     debug_trace.logf("workspace", "event=workspace_capture session={s} phase={s} status={s} reason={s} commit={s}", .{
@@ -824,7 +824,7 @@ fn record(context: Context, turn: Session.CaptureTurn, phase: capture_store.Phas
     var triggered = outcome;
     triggered.trigger_tool = trigger_tool;
     const payload = capture_store.encodeRecord(arena, phase, triggered) catch |err| {
-        debug_trace.logf("workspace", "event=workspace_capture_unsaved session={s} phase={s} err={s}", .{ id, @tagName(phase), @errorName(err) });
+        debug_trace.logf("workspace", "event=workspace_capture_unsaved session={s} phase={s} err={t}", .{ id, @tagName(phase), err });
         return;
     };
     lock.lockUncancelable(io);
@@ -833,7 +833,7 @@ fn record(context: Context, turn: Session.CaptureTurn, phase: capture_store.Phas
         .start => .start,
         .end => .end,
     }) catch |err| {
-        debug_trace.logf("workspace", "event=workspace_capture_unsaved session={s} phase={s} err={s}", .{ id, @tagName(phase), @errorName(err) });
+        debug_trace.logf("workspace", "event=workspace_capture_unsaved session={s} phase={s} err={t}", .{ id, @tagName(phase), err });
     };
 }
 
@@ -1108,7 +1108,7 @@ const Maintenance = struct {
         }
         const task = MaintenanceTask.create(self, home, profile_root, key) catch return .failed;
         task.future = io.concurrent(MaintenanceTask.run, .{task}) catch |err| {
-            debug_trace.logf("workspace", "event=workspace_capture_maintenance_failed reason=task err={s}", .{@errorName(err)});
+            debug_trace.logf("workspace", "event=workspace_capture_maintenance_failed reason=task err={t}", .{err});
             task.destroy();
             return .failed;
         };
@@ -1237,7 +1237,7 @@ const MaintenanceTask = struct {
         }
         const arena = task.arena.allocator();
         var store = session_adapter.Store.open(std.heap.c_allocator, task.home) catch |err| {
-            debug_trace.logf("workspace", "event=workspace_capture_maintenance_failed reason=sessions err={s}", .{@errorName(err)});
+            debug_trace.logf("workspace", "event=workspace_capture_maintenance_failed reason=sessions err={t}", .{err});
             return;
         };
         defer store.deinit(std.heap.c_allocator);
@@ -1252,7 +1252,7 @@ const MaintenanceTask = struct {
             .target = task.target,
             .cancel = &task.cancel,
         }) catch |err| {
-            debug_trace.logf("workspace", "event=workspace_capture_maintenance_failed reason=memory err={s}", .{@errorName(err)});
+            debug_trace.logf("workspace", "event=workspace_capture_maintenance_failed reason=memory err={t}", .{err});
             return;
         };
         debug_trace.logf("workspace", "event=workspace_capture_maintenance_done admit={} refusal={s} used={?d} maintained={} evicted={d}", .{

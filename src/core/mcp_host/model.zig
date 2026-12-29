@@ -335,6 +335,7 @@ pub const Catalog = struct {
         access: Access,
         cancel: Cancel,
     ) !tool_mcp_runtime.SearchResult {
+        @branchHint(.cold);
         // As `toolSchema`: a search cancelled before it starts starts no server.
         if (cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
         // A subagent's view from before the servers changed finds none of them, and says why.
@@ -630,7 +631,7 @@ pub const Catalog = struct {
     /// the lists can't be read. The result lives in `arena`.
     pub fn menuTools(c: *Catalog, arena: Allocator, servers: []const []const u8, permission_rules: types.PermissionRuleSet) []const toolbox.ServerTools {
         return c.heldTools(arena, servers, permission_rules) catch |err| {
-            debug_trace.logf("toolbox", "MCP tool names left out of the menu err={s}", .{@errorName(err)});
+            debug_trace.logf("toolbox", "MCP tool names left out of the menu err={t}", .{err});
             return &.{};
         };
     }
@@ -690,7 +691,7 @@ pub const Catalog = struct {
         const saved = saved_tool_names.read(arena, dir, key) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                debug_trace.logf("toolbox", "MCP saved tool names not read server={s} err={s}", .{ name, @errorName(err) });
+                debug_trace.logf("toolbox", "MCP saved tool names not read server={s} err={t}", .{ name, err });
                 return null;
             },
         } orelse return null;
@@ -1128,19 +1129,19 @@ pub const Catalog = struct {
             const parsed = switch (try dropped_tools.read(a, item.raw)) {
                 .tool => |tool| tool,
                 .left_out => |left_out| {
-                    debug_trace.logf("mcp", "MCP tool left out server={s} tool={s} err={s}", .{ server_name, item.name, @errorName(left_out.err) });
+                    debug_trace.logf("mcp", "MCP tool left out server={s} tool={s} err={t}", .{ server_name, item.name, left_out.err });
                     continue;
                 },
             };
             const prefixed = c.names.name(a, c.builtins, server_name, parsed.name) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.McpToolNameLimitExceeded => {
-                    debug_trace.logf("mcp", "MCP tool left out server={s} tool={s} err={s}", .{ server_name, item.name, @errorName(err) });
+                    debug_trace.logf("mcp", "MCP tool left out server={s} tool={s} err={t}", .{ server_name, item.name, err });
                     continue;
                 },
                 // The name it would get is another tool's or a built-in's: it gets none rather than another tool's.
                 error.McpToolNameTaken => {
-                    debug_trace.logf("mcp", "MCP tool left out server={s} tool={s} err={s}", .{ server_name, item.name, @errorName(err) });
+                    debug_trace.logf("mcp", "MCP tool left out server={s} tool={s} err={t}", .{ server_name, item.name, err });
                     if (try c.names.firstRefusal(server_name, parsed.name)) c.runtime.noticeToolLeftOut(server_name, parsed.name);
                     continue;
                 },
@@ -1471,72 +1472,119 @@ fn signIn(slash_commands: bool, source: mcp_contract.ConfigSource) SignIn {
 
 const signInStep = login_words.signInStep;
 
+const CatalogSource = struct {
+    ctx: *anyopaque,
+    acquire: *const fn (*anyopaque) ?*Catalog,
+    release: *const fn (*anyopaque, *Catalog) void,
+};
+
+const OperationsImpl = struct {
+    noinline fn hasTool(source: CatalogSource, name: []const u8, access: Access, cancel: Cancel) tool_mcp_runtime.LookupError!tool_mcp_runtime.ToolAvailability {
+        const c = source.acquire(source.ctx) orelse return .unavailable;
+        defer source.release(source.ctx, c);
+        return c.hasTool(name, access, cancel);
+    }
+
+    noinline fn toolName(source: CatalogSource, alloc: Allocator, name: []const u8) Allocator.Error!?types.McpToolName {
+        const c = source.acquire(source.ctx) orelse return null;
+        defer source.release(source.ctx, c);
+        const identity = try c.toolIdentity(alloc, name) orelse return null;
+        if (identity.title) |title| alloc.free(title);
+        return .{ .server = identity.server, .tool = identity.tool };
+    }
+
+    noinline fn permission(source: CatalogSource, alloc: Allocator, name: []const u8, rules: types.PermissionRuleSet, access: Access, cancel: Cancel) tool_mcp_runtime.LookupError!tool_mcp_runtime.PermissionLookup {
+        const c = source.acquire(source.ctx) orelse return .no_catalog;
+        defer source.release(source.ctx, c);
+        return c.permissionOf(alloc, name, rules, access, cancel);
+    }
+
+    noinline fn accessChanged(source: CatalogSource, access: Access) bool {
+        const c = source.acquire(source.ctx) orelse return false;
+        defer source.release(source.ctx, c);
+        return c.accessChanged(access);
+    }
+
+    noinline fn validateTool(source: CatalogSource, arena: Allocator, name: []const u8, arguments_json: []const u8, access: Access, cancel: Cancel) anyerror!tool_mcp_runtime.ValidationResult {
+        const c = source.acquire(source.ctx) orelse return .not_available;
+        defer source.release(source.ctx, c);
+        return c.validateTool(arena, name, arguments_json, access, cancel);
+    }
+
+    noinline fn callTool(source: CatalogSource, arena: Allocator, name: []const u8, arguments_json: []const u8, max_bytes: usize, options: tool_mcp_runtime.CallOptions) anyerror!?tool_mcp_runtime.CallResult {
+        const c = source.acquire(source.ctx) orelse return null;
+        defer source.release(source.ctx, c);
+        return c.callTool(arena, name, arguments_json, max_bytes, options);
+    }
+
+    noinline fn searchTools(source: CatalogSource, alloc: Allocator, request: tool_mcp_runtime.SearchRequest, rules: types.PermissionRuleSet, limits: context_limits.Values, access: Access, cancel: Cancel) anyerror!tool_mcp_runtime.SearchResult {
+        const c = source.acquire(source.ctx) orelse return .{ .model_output = try alloc.dupe(u8, tool_mcp_runtime.unavailable_search_output) };
+        defer source.release(source.ctx, c);
+        return c.searchTools(alloc, request, rules, limits, access, cancel);
+    }
+
+    noinline fn toolSchema(source: CatalogSource, alloc: Allocator, name: []const u8, rules: types.PermissionRuleSet, limits: context_limits.Values, access: Access, cancel: Cancel) anyerror!?tool_mcp_runtime.ToolSchemaResult {
+        const c = source.acquire(source.ctx) orelse return null;
+        defer source.release(source.ctx, c);
+        return c.toolSchema(alloc, name, rules, limits, access, cancel);
+    }
+
+    noinline fn snapshotTool(source: CatalogSource, alloc: Allocator, name: []const u8, known_binding: Binding, rules: types.PermissionRuleSet, limits: context_limits.Values, access: Access) anyerror!tool_mcp_runtime.DefinitionSnapshot {
+        const c = source.acquire(source.ctx) orelse return .unavailable;
+        defer source.release(source.ctx, c);
+        return c.snapshotToolDefinition(alloc, name, known_binding, rules, limits, access);
+    }
+};
+
 /// The operations `wire` installs, for contexts whose `mcp_ctx` is a `Source`.
 fn Operations(comptime Source: type) type {
     return struct {
         fn hasTool(raw: *anyopaque, name: []const u8, access: Access, cancel: Cancel) tool_mcp_runtime.LookupError!tool_mcp_runtime.ToolAvailability {
-            const source = sourceOf(raw);
-            const c = source.acquireCatalog() orelse return .unavailable;
-            defer source.releaseCatalog(c);
-            return c.hasTool(name, access, cancel);
+            return OperationsImpl.hasTool(catalogSource(raw), name, access, cancel);
         }
 
         fn toolName(raw: *anyopaque, alloc: Allocator, name: []const u8) Allocator.Error!?types.McpToolName {
-            const source = sourceOf(raw);
-            const c = source.acquireCatalog() orelse return null;
-            defer source.releaseCatalog(c);
-            const identity = try c.toolIdentity(alloc, name) orelse return null;
-            if (identity.title) |title| alloc.free(title);
-            return .{ .server = identity.server, .tool = identity.tool };
+            return OperationsImpl.toolName(catalogSource(raw), alloc, name);
         }
 
         fn permission(raw: *anyopaque, alloc: Allocator, name: []const u8, rules: types.PermissionRuleSet, access: Access, cancel: Cancel) tool_mcp_runtime.LookupError!tool_mcp_runtime.PermissionLookup {
-            const source = sourceOf(raw);
-            const c = source.acquireCatalog() orelse return .no_catalog;
-            defer source.releaseCatalog(c);
-            return c.permissionOf(alloc, name, rules, access, cancel);
+            return OperationsImpl.permission(catalogSource(raw), alloc, name, rules, access, cancel);
         }
 
         fn accessChanged(raw: *anyopaque, access: Access) bool {
-            const source = sourceOf(raw);
-            const c = source.acquireCatalog() orelse return false;
-            defer source.releaseCatalog(c);
-            return c.accessChanged(access);
+            return OperationsImpl.accessChanged(catalogSource(raw), access);
         }
 
         fn validateTool(raw: *anyopaque, arena: Allocator, name: []const u8, arguments_json: []const u8, access: Access, cancel: Cancel) anyerror!tool_mcp_runtime.ValidationResult {
-            const source = sourceOf(raw);
-            const c = source.acquireCatalog() orelse return .not_available;
-            defer source.releaseCatalog(c);
-            return c.validateTool(arena, name, arguments_json, access, cancel);
+            return OperationsImpl.validateTool(catalogSource(raw), arena, name, arguments_json, access, cancel);
         }
 
         fn callTool(raw: *anyopaque, arena: Allocator, name: []const u8, arguments_json: []const u8, max_bytes: usize, options: tool_mcp_runtime.CallOptions) anyerror!?tool_mcp_runtime.CallResult {
-            const source = sourceOf(raw);
-            const c = source.acquireCatalog() orelse return null;
-            defer source.releaseCatalog(c);
-            return c.callTool(arena, name, arguments_json, max_bytes, options);
+            return OperationsImpl.callTool(catalogSource(raw), arena, name, arguments_json, max_bytes, options);
         }
 
         fn searchTools(raw: *anyopaque, alloc: Allocator, request: tool_mcp_runtime.SearchRequest, rules: types.PermissionRuleSet, limits: context_limits.Values, access: Access, cancel: Cancel) anyerror!tool_mcp_runtime.SearchResult {
-            const source = sourceOf(raw);
-            const c = source.acquireCatalog() orelse return .{ .model_output = try alloc.dupe(u8, tool_mcp_runtime.unavailable_search_output) };
-            defer source.releaseCatalog(c);
-            return c.searchTools(alloc, request, rules, limits, access, cancel);
+            return OperationsImpl.searchTools(catalogSource(raw), alloc, request, rules, limits, access, cancel);
         }
 
         fn toolSchema(raw: *anyopaque, alloc: Allocator, name: []const u8, rules: types.PermissionRuleSet, limits: context_limits.Values, access: Access, cancel: Cancel) anyerror!?tool_mcp_runtime.ToolSchemaResult {
-            const source = sourceOf(raw);
-            const c = source.acquireCatalog() orelse return null;
-            defer source.releaseCatalog(c);
-            return c.toolSchema(alloc, name, rules, limits, access, cancel);
+            return OperationsImpl.toolSchema(catalogSource(raw), alloc, name, rules, limits, access, cancel);
         }
 
         fn snapshotTool(raw: *anyopaque, alloc: Allocator, name: []const u8, known_binding: Binding, rules: types.PermissionRuleSet, limits: context_limits.Values, access: Access) anyerror!tool_mcp_runtime.DefinitionSnapshot {
-            const source = sourceOf(raw);
-            const c = source.acquireCatalog() orelse return .unavailable;
-            defer source.releaseCatalog(c);
-            return c.snapshotToolDefinition(alloc, name, known_binding, rules, limits, access);
+            return OperationsImpl.snapshotTool(catalogSource(raw), alloc, name, known_binding, rules, limits, access);
+        }
+
+        fn acquireFn(raw: *anyopaque) ?*Catalog {
+            return sourceOf(raw).acquireCatalog();
+        }
+
+        fn releaseFn(raw: *anyopaque, c: *Catalog) void {
+            sourceOf(raw).releaseCatalog(c);
+        }
+
+        inline fn catalogSource(raw: *anyopaque) CatalogSource {
+            return .{ .ctx = raw, .acquire = acquireFn, .release = releaseFn };
         }
 
         fn sourceOf(raw: *anyopaque) *Source {

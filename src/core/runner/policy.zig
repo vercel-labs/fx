@@ -401,7 +401,7 @@ fn realFxHome(alloc: Allocator, fx_home: []const u8) Allocator.Error![]u8 {
 }
 
 fn loadFailed(err: anyerror) ?*Policy {
-    debug_trace.logf("sandbox", "event=policy_load_failed err={s} effect=sandbox_execution_ignored", .{@errorName(err)});
+    debug_trace.logf("sandbox", "event=policy_load_failed err={t} effect=sandbox_execution_ignored", .{err});
     return null;
 }
 
