@@ -4,6 +4,7 @@ const host_target = @import("../../core/hosts/target.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
 const transcript_blocks = @import("../render_engine/transcript_blocks.zig");
+const dataless_policy = @import("../../core/shared/dataless_policy.zig");
 const link_rows = @import("../../core/shared/link_rows.zig");
 const types = @import("../../core/shared/types.zig");
 const display_width = @import("../../core/shared/display_width.zig");
@@ -7764,7 +7765,11 @@ fn singleActionText(scratch: std.mem.Allocator, row: *const StoryRow, style: Sum
         isShellCommandCall(scratch, record) or record.activity_kind == .subagent or row.ends_turn or failed_change
     else
         false;
-    const reason = if (!says_why)
+    // A file that is only in cloud storage says so too, since only the person
+    // can download it.
+    const reason = if (cloudFileReason(row.detail)) |cloud|
+        cloud
+    else if (!says_why)
         ""
     else if (skip_status_reason)
         try storyFailureReason(scratch, row.detail) orelse "request refused"
@@ -8289,9 +8294,38 @@ noinline fn subagentFailureReason(scratch: std.mem.Allocator, record: *const Too
     return if (safe.len == 0) null else safe;
 }
 
+/// Whether the result is fx's own error about such a file. It compares how the
+/// result starts, since a failed edit also quotes text of the person's file.
+fn saysOnlyInCloud(result: []const u8) bool {
+    const read_failure = "{\"error\":{\"type\":\"tool_execution_failed\",\"tool_name\":\"read_file\",\"message\":\"read_file failed: " ++
+        dataless_policy.unavailable_text;
+    if (std.mem.startsWith(u8, result, read_failure)) return true;
+    if (!std.mem.endsWith(u8, result, dataless_policy.lookup_hint)) return false;
+    return std.mem.startsWith(u8, result, "Cannot resolve path \"") or
+        std.mem.startsWith(u8, result, "Unable to scan grep file root: ") or
+        std.mem.startsWith(u8, result, "file mutation target resolution failed: filesystem_unavailable. \"");
+}
+
+/// The reason of a file tool that failed on a file that is, or may be, only in
+/// cloud storage. The result's own words are for the model. A live call drops
+/// its result and keeps this reason (`extractProjectionFlagsFromResult`).
+fn cloudFileReason(detail: ?*const ToolDetailRecord) ?[]const u8 {
+    const record = detail orelse return null;
+    if (!storyCallFailed(detail)) return null;
+    const file_tools = [_][]const u8{ "read_file", "write_file", "edit_file", "glob_files", "grep_files" };
+    const is_file_tool = for (file_tools) |tool| {
+        if (std.mem.eql(u8, record.tool_name, tool)) break true;
+    } else false;
+    if (!is_file_tool) return null;
+    const kept = if (record.failure_reason) |reason| std.mem.eql(u8, reason, dataless_policy.row_reason) else false;
+    const said = if (record.result) |result| saysOnlyInCloud(result) else false;
+    return if (kept or said) dataless_policy.row_reason else null;
+}
+
 noinline fn storyFailureReason(scratch: std.mem.Allocator, detail: ?*const ToolDetailRecord) !?[]const u8 {
     const record = detail orelse return null;
     if (!storyCallFailed(detail)) return null;
+    if (cloudFileReason(detail)) |reason| return try scratch.dupe(u8, reason);
     if (record.failure_reason) |reason| return try scratch.dupe(u8, reason);
     if (try subagentFailureReason(scratch, record)) |reason| return reason;
 
@@ -12871,6 +12905,39 @@ test "a failed write reads the same live and resumed, without its tool's label" 
         defer alloc.free(text);
         errdefer std.debug.print("status {s}group:\n{s}\n", .{ status, text });
         try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, text, "\n"), "\n└ Couldn't write notes.txt · content exceeds the 4 MiB preparation limit"));
+    }
+}
+
+test "a failed file tool says when its file may be only in cloud storage, the same live and resumed" {
+    const alloc = std.testing.allocator;
+    const args = "{\"path\":\"/w/Talk.key/new.txt\"}";
+    const hint = dataless_policy.lookup_hint;
+    const lookup = "Cannot resolve path \"Talk.key/new.txt\": Unexpected. It" ++ hint;
+    const target = "file mutation target resolution failed: filesystem_unavailable. \"Talk.key/new.txt\"" ++ hint;
+    const read = "{\"error\":{\"type\":\"tool_execution_failed\",\"tool_name\":\"read_file\",\"message\":\"read_file failed: " ++ dataless_policy.unavailable_text ++ "\"}}";
+    const missing = "{\"error\":{\"type\":\"tool_execution_failed\",\"tool_name\":\"read_file\",\"message\":\"read_file failed\"}}";
+    const cases = [_]struct { tool: []const u8, kind: types.ToolActivityKind, status: []const u8 = "● Failed Talk.key/new.txt\n", result: []const u8, row: []const u8 }{
+        .{ .tool = "read_file", .kind = .read, .result = read, .row = "● Couldn't read new.txt · " ++ dataless_policy.row_reason },
+        .{ .tool = "read_file", .kind = .read, .result = lookup, .row = "● Couldn't read new.txt · " ++ dataless_policy.row_reason },
+        .{ .tool = "read_file", .kind = .read, .status = "● Failed Talk.key/new.txt: Cannot resolve path \"Talk.key/new.txt\": Unexpected\n", .result = lookup, .row = "● Couldn't read new.txt · " ++ dataless_policy.row_reason },
+        .{ .tool = "write_file", .kind = .write, .result = target, .row = "● Couldn't write new.txt · " ++ dataless_policy.row_reason },
+        .{ .tool = "edit_file", .kind = .edit, .status = "● Failed Talk.key/new.txt: file mutation target resolution failed: filesystem_unavailable\n", .result = target, .row = "● Couldn't edit new.txt · " ++ dataless_policy.row_reason },
+        .{ .tool = "read_file", .kind = .read, .result = missing, .row = "● Couldn't read new.txt" },
+        // A failed edit quotes the file's text, which can hold the same words.
+        .{ .tool = "edit_file", .kind = .edit, .result = "edit_file failed: old_string not found in file\nThe closest text is:\nIt" ++ hint, .row = "● Couldn't edit new.txt · text not found" },
+        .{ .tool = "edit_file", .kind = .edit, .result = "edit_file failed: old_string not found in file\n" ++ read, .row = "● Couldn't edit new.txt · text not found" },
+    };
+    for (cases) |case| {
+        const entries = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = case.status, .class = .tool_status } }};
+        const details = [_]ToolDetailRecord{.{ .entry_id = 1, .tool_name = @constCast(case.tool), .activity_kind = case.kind, .arguments_json = @constCast(args), .result = @constCast(case.result), .outcome = .failed }};
+        errdefer std.debug.print("{s} {s}\n", .{ case.tool, case.result });
+        try expectLiveAndResumedRowsForTest(alloc, &entries, &details, case.row);
+        // A live call's result leaves memory once the row has what it needs.
+        var kept = details;
+        extractProjectionFlagsFromResult(alloc, &kept[0]);
+        defer if (kept[0].failure_reason) |reason| alloc.free(reason);
+        kept[0].result = null;
+        try expectLiveAndResumedRowsForTest(alloc, &entries, &kept, case.row);
     }
 }
 
