@@ -154,7 +154,6 @@ test {
     _ = @import("core/terminal/shell_snapshot.zig");
     _ = @import("core/tooling/command_output_content.zig");
     _ = @import("core/tooling/command_policy.zig");
-    _ = @import("core/tooling/edit_range.zig");
     _ = @import("core/tooling/file_mutation.zig");
     _ = @import("core/tooling/tool_result_limits.zig");
     _ = @import("core/workspace/capture_retention.zig");

@@ -2156,19 +2156,23 @@ describe("filesystem path handling", () => {
         const outputs = await runToolSequence(root, [
           { name: "glob_files", input: { pattern: "*.py", head_limit: 1 }, status: "error" },
           { name: "edit_file", input: { path: "notes.txt", old_string: "old", new_string: "new", replace_all: true }, status: "error" },
+          { name: "edit_file", input: { path: "notes.txt", old_string: "old", new_string: "new", edit_range: "v1:1:1:0000000000000000000000000000000000000000000000000000000000000000" }, status: "error" },
+          { name: "read_file", input: { path: "notes.txt", for_edit: true }, status: "error" },
           { name: "write_file", input: { path: "made.txt", content: "x", mode: "append" }, status: "error" },
           { name: "glob_files", input: { pattern: "*.py", mode: null } },
         ]);
-        expect(outputs.slice(0, 3)).toEqual([
+        expect(outputs.slice(0, 5)).toEqual([
           'glob_files has no field "head_limit"; its fields are pattern, path, mode',
-          'edit_file has no field "replace_all"; its fields are path, old_string, edit_range, new_string',
+          'edit_file has no field "replace_all"; its fields are path, old_string, new_string',
+          'edit_file has no field "edit_range"; its fields are path, old_string, new_string',
+          'read_file has no field "for_edit"; its fields are path, start_line, line_count',
           'write_file has no field "mode"; its fields are path, content',
         ]);
         // Nothing ran: the file keeps both words and no file was made.
         expect(readFileSync(join(root.workspace, "notes.txt"), "utf8")).toBe("old old\n");
         expect(existsSync(join(root.workspace, "made.txt"))).toBe(false);
         // A null asks for nothing, so the search still runs.
-        expect(outputs[3]).toContain("a.py");
+        expect(outputs[5]).toContain("a.py");
       } finally {
         rmSync(root.root, { recursive: true, force: true });
       }
@@ -2187,7 +2191,7 @@ describe("filesystem path handling", () => {
           { name: "edit_file", input: { path: "notes.txt", old_string: "alpha", new_string: "beta" } },
         ]);
         expect(outputs[0]).toBe(
-          'edit_file has no fields "old_text", "new_text"; requires string fields "old_string", "new_string"; its fields are path, old_string, edit_range, new_string',
+          'edit_file has no fields "old_text", "new_text"; requires string fields "old_string", "new_string"; its fields are path, old_string, new_string',
         );
         expect(readFileSync(join(root.workspace, "notes.txt"), "utf8")).toBe("beta\n");
       } finally {
@@ -2212,7 +2216,7 @@ describe("filesystem path handling", () => {
           { name: "read_file", input: { path: "notes.txt" } },
         ]);
         expect(outputs.slice(0, 5)).toEqual([
-          'read_file has no field "file"; requires string field "path"; its fields are path, start_line, line_count, for_edit',
+          'read_file has no field "file"; requires string field "path"; its fields are path, start_line, line_count',
           'glob_files has no field "glob"; requires string field "pattern"; its fields are pattern, path, mode',
           'grep_files has no fields "query", "glob"; requires string field "pattern"; its fields are pattern, path, include, case_insensitive, mode, context_lines, head_limit, offset',
           'web_fetch fields "link", "format" are not allowed; field "url" is required',
