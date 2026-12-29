@@ -207,7 +207,7 @@ pub fn Runtime(comptime App: type) type {
             rules: types.PermissionRuleSet,
         };
 
-        fn appAccessScopeCopy(app: *App, alloc: Allocator) Allocator.Error!?workspace_access.AccessScope {
+        noinline fn appAccessScopeCopy(app: *App, alloc: Allocator) Allocator.Error!?workspace_access.AccessScope {
             return if (comptime @hasDecl(App, "workspaceAccessScopeCopy")) try app.workspaceAccessScopeCopy(alloc) else null;
         }
 
@@ -225,7 +225,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// A host workspace owns the root that tools, turns, and project
         /// context use; otherwise `alloc` owns the copied local `access_scope`.
-        fn turnWorkspace(app: *App, alloc: Allocator) Allocator.Error!TurnWorkspace {
+        noinline fn turnWorkspace(app: *App, alloc: Allocator) Allocator.Error!TurnWorkspace {
             if (appHostWorkspaceInfo(app)) |info| return .{
                 .root = info.root(),
                 .access_scope = workspace_access.AccessScope.primaryOnly(info.root()),
@@ -246,7 +246,7 @@ pub fn Runtime(comptime App: type) type {
         /// `rules_arena`, which must outlive every use of the context: an
         /// `/allowlist` reload frees the live rules on the UI thread while
         /// a worker's call reads them.
-        pub fn toolContext(
+        pub noinline fn toolContext(
             app: *App,
             agent: *AppAgent,
             rules_arena: Allocator,
@@ -490,7 +490,7 @@ pub fn Runtime(comptime App: type) type {
             );
         }
 
-        fn toolContextWithAuthority(
+        noinline fn toolContextWithAuthority(
             app: *App,
             agent: *AppAgent,
             copy_arena: Allocator,

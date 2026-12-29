@@ -51,7 +51,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Returns a deep copy of the live scope. `alloc` owns the returned slices.
-        pub fn scopeCopy(app: *App, alloc: std.mem.Allocator) std.mem.Allocator.Error!AccessScope {
+        pub noinline fn scopeCopy(app: *App, alloc: std.mem.Allocator) std.mem.Allocator.Error!AccessScope {
             const io = io_mod.getIo();
             app.workspace.mutex.lockUncancelable(io);
             const res = app.workspace.access.scope(app.workspace_root).clone(alloc);
