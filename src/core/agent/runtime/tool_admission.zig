@@ -488,6 +488,7 @@ noinline fn failureErrorDigest(alloc: Allocator, tool_name: []const u8, error_ou
 /// Hashes only stable semantic fields of a `shell` JSON error object (omitting
 /// volatile fields such as `duration_ms`, `session_id`, and handles).
 noinline fn hashShellErrorJsonAllowlist(alloc: Allocator, out: *std.Io.Writer, error_output: []const u8) Allocator.Error!bool {
+    if (std.mem.startsWith(u8, error_output, "state=")) return text_utils.shell_result.writeAllowlistDigest(out, error_output) catch false;
     const trimmed = std.mem.trimStart(u8, error_output, " \t\r\n");
     if (trimmed.len == 0 or trimmed[0] != '{') return false;
     var parsed = (try parseShallowJson(alloc, trimmed)) orelse return false;

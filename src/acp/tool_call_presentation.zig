@@ -206,7 +206,8 @@ pub fn shellUpdateContentText(
     output: []const u8,
 ) Allocator.Error!?[]u8 {
     if (!std.mem.eql(u8, tool_name, "shell")) return null;
-    const parsed = json_decode.parseFromSlice(
+    const plain = text_utils.shell_result.parse(output);
+    const parsed = if (plain != null) null else json_decode.parseFromSlice(
         ShellResultView,
         alloc,
         output,
@@ -215,8 +216,10 @@ pub fn shellUpdateContentText(
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    defer parsed.deinit();
-    const view = parsed.value;
+    defer if (parsed) |p| p.deinit();
+    const notice = if (plain) |r| try text_utils.shell_result.joinNotices(alloc, r.prose, "") else null;
+    defer if (notice) |n| alloc.free(n);
+    const view: ShellResultView = if (plain) |r| .{ .state = r.state, .output_delta = r.body, .output_truncated = r.truncated, .notice = notice } else parsed.?.value;
     // The output loses its escapes before the preview is cut, so the cut never
     // splits an escape or a link, and the marker after it is never read as
     // part of one (`prompt_handler.stripAnsiPrefixAlloc`). Output replaced by

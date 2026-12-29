@@ -21,6 +21,7 @@ const served_model = @import("../config/served_model.zig");
 const web_fetch_artifacts = @import("web_fetch_artifacts.zig");
 const command_replay_store = @import("command_replay_store.zig");
 const session_child_store = @import("session_child_store.zig");
+const result_store = @import("result_store.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -1436,9 +1437,7 @@ fn collectShellIdsFromExecution(
                 try collectShellIdsFromText(alloc, result, out);
         }
         for (step.tool_results) |result| {
-            try collectShellIdsFromText(alloc, result.output, out);
-            if (result.preview) |preview|
-                try collectShellIdsFromText(alloc, preview, out);
+            for ([_]?[]const u8{ result.output, result.preview }) |maybe| if (maybe) |t| try collectShellIdsFromResult(alloc, std.mem.eql(u8, result.tool_name, "shell"), t, out);
         }
         if (step.provider_replay) |replay|
             try collectShellIdsFromText(alloc, replay.parts_json, out);
@@ -1469,6 +1468,14 @@ pub fn detectStaleShellHandles(
     return false;
 }
 
+fn collectShellIdsFromResult(alloc: Allocator, is_shell: bool, text: []const u8, out: *std.ArrayList([]const u8)) !void {
+    const inner = result_store.storedPreview(text) orelse text;
+    if (!is_shell or !std.mem.startsWith(u8, inner, "state=")) return collectShellIdsFromText(alloc, inner, out);
+    const id = text_utils.shell_result.leadingSessionId(inner) orelse return;
+    if (!std.mem.startsWith(u8, id, "shell-") or id.len == 6 or std.mem.findScalar(u8, id, '.') != null) return;
+    for (out.items) |existing| if (std.mem.eql(u8, existing, id)) return;
+    return out.append(alloc, id);
+}
 fn collectShellIdsFromText(alloc: Allocator, text: []const u8, out: *std.ArrayList([]const u8)) !void {
     try collectShellIdsWithKey(alloc, text, shell_id_key_raw, out);
     try collectShellIdsWithKey(alloc, text, shell_id_key_escaped, out);

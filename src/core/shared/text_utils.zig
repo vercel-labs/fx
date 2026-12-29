@@ -10,6 +10,7 @@ const url_reader = @import("url_reader.zig");
 pub const containsIgnoreCase = ascii_case.containsIgnoreCase;
 pub const hasMajorVersionAtLeast = ascii_case.hasMajorVersionAtLeast;
 pub const hasWordIgnoreCase = ascii_case.hasWordIgnoreCase;
+pub const shell_result = @import("shell_result_format.zig");
 
 pub noinline fn writeJsonString(writer: *std.Io.Writer, value: []const u8) std.Io.Writer.Error!void {
     return std.json.Stringify.encodeJsonString(value, .{}, writer);
@@ -2964,7 +2965,7 @@ const RealLineEnds = struct {
 fn realLineEnd(text: []const u8, at: usize) usize {
     var end = at;
     while (end < text.len) {
-        if (text[end] == '\n' or (text[end] == '\r' and end + 1 < text.len and text[end + 1] == '\n')) return end;
+        if (text[end] == '\n' or text[end] == '\r') return end;
         if (text[end] == '\\' and end + 1 < text.len) {
             if (text[end + 1] == 'n' or (text[end + 1] == 'r' and std.mem.startsWith(u8, text[end + 2 ..], "\\n"))) return end;
             end += 2;
@@ -2979,6 +2980,7 @@ fn lineBreakLen(text: []const u8, at: usize) usize {
     const rest = text[at..];
     if (std.mem.startsWith(u8, rest, "\n")) return 1;
     if (std.mem.startsWith(u8, rest, "\r\n")) return 2;
+    if (std.mem.startsWith(u8, rest, "\r")) return 1;
     if (std.mem.startsWith(u8, rest, "\\n")) return 2;
     if (std.mem.startsWith(u8, rest, "\\r\\n")) return 4;
     return 0;
@@ -6003,31 +6005,8 @@ fn assignmentValueSpan(
 ) ?AssignmentValueSpan {
     if (value_start >= text.len) return null;
 
-    if (text[value_start] == '"' or text[value_start] == '\'') {
-        const quote = text[value_start];
-        const content_start = value_start + 1;
-        var end = content_start;
-        while (end < text.len and text[end] != '\n' and text[end] != '\r' and text[end] != quote) : (end += 1) {}
-        const value_len = end - content_start;
-        if (value_len >= 1) return .{ .prefix_end = content_start, .value_len = value_len, .quote = quote };
-        return null;
-    }
-
-    if (assignment_start > 0 and text[assignment_start - 1] == '"') {
-        var end = value_start;
-        while (end < text.len and text[end] != '\n' and text[end] != '\r' and
-            text[end] != '"') : (end += 1)
-        {}
-        const value_len = end - value_start;
-        if (value_len >= 1) return .{ .prefix_end = value_start, .value_len = value_len, .quote = '"' };
-        return null;
-    }
-
-    // An escaped quote, as a JSON string writes a shell's `"`, opens a value
-    // that the same escaped quote closes, or the bare `"` that ends that
-    // string (`quotedValueEnd`). The value ends before the closing quote's
-    // backslashes, so masking keeps the escape whole.
-    if (escapedQuoteAt(text, value_start)) |quote| {
+    const open_quote: ?QuoteAt = if (text[value_start] == '"' or text[value_start] == '\'') .{ .char = text[value_start], .escapes = 0, .end = value_start + 1 } else escapedQuoteAt(text, value_start) orelse if (assignment_start >= 1 and text[assignment_start - 1] == '"') .{ .char = '"', .escapes = assignment_start - 1 - std.mem.trimEnd(u8, text[0 .. assignment_start - 1], "\\").len, .end = value_start } else null;
+    if (open_quote) |quote| {
         const end = quotedValueEnd(.plain(text), quote);
         if (end.end == quote.end) return null;
         return .{ .prefix_end = quote.end, .value_len = end.end - quote.end, .quote = quote.char, .inexact = end.inexact };

@@ -7227,9 +7227,12 @@ pub fn Runtime(comptime App: type) type {
         /// `"session_id"` field when a full parse fails.
         fn historicalSessionIdFromOutput(
             alloc: Allocator,
-            output: []const u8,
+            raw: []const u8,
             buffer: *[128]u8,
         ) ?[]const u8 {
+            const output = result_store.storedPreview(raw) orelse raw;
+            if (std.mem.startsWith(u8, output, "state=")) return if (text_utils.shell_result.leadingSessionId(output)) |id| copyHistoricalSessionId(id, buffer) else null;
+            if (output.len == 0 or output[0] != '{') return null;
             if (copyParsedSessionId(alloc, output, buffer)) |session_id| return session_id;
             const key = "\"session_id\":\"";
             const start = (std.mem.find(u8, output, key) orelse return null) + key.len;
@@ -8413,8 +8416,7 @@ pub fn Runtime(comptime App: type) type {
                     result.command_output_replay,
                     result.tool_call_id,
                 ) or
-                try writeStoredCommandOutput(app, agent, sink, result) or
-                try writeSavedCommandOutput(sink, result.output);
+                (!std.mem.eql(u8, result.tool_name, "shell") and (try writeStoredCommandOutput(app, agent, sink, result) or try writeSavedCommandOutput(sink, result.output)));
             // Attach terminal detail after historical command chunks so typed
             // process presentation joins the existing block instead of
             // synthesizing a second, empty command-output block.
@@ -8437,7 +8439,7 @@ pub fn Runtime(comptime App: type) type {
                 "resume command replay fell back to raw result call_id={s}",
                 .{result.tool_call_id},
             );
-            try writeReplayResultFallback(sink, result.output);
+            try writeReplayResultFallback(app.alloc, sink, result.output);
         }
 
         fn writeCommandReplay(
@@ -8790,7 +8792,7 @@ pub fn Runtime(comptime App: type) type {
                 .success => .completed,
                 .failure => .failed,
             }, status);
-            try writeReplayResultFallback(sink, result.output);
+            try writeReplayResultFallback(app.alloc, sink, result.output);
         }
 
         fn writeCompletedToolStatus(
@@ -8860,10 +8862,12 @@ pub fn Runtime(comptime App: type) type {
             return body[0..end];
         }
 
-        fn writeReplayResultFallback(sink: anytype, output: []const u8) !void {
+        fn writeReplayResultFallback(alloc: std.mem.Allocator, sink: anytype, output: []const u8) !void {
             if (output.len == 0) return;
-            try sink.appendRaw(output);
-            if (!std.mem.endsWith(u8, output, "\n")) try sink.appendRaw("\n");
+            var encoded = try text_utils.encodeTerminalSafePreservingWhitespace(alloc, output, std.math.maxInt(usize));
+            defer encoded.deinit(alloc);
+            try sink.appendRaw(encoded.bytes);
+            if (!std.mem.endsWith(u8, encoded.bytes, "\n")) try sink.appendRaw("\n");
         }
 
         fn AssistantHistoryMarkdownReplay(comptime Sink: type) type {

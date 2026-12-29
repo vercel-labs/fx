@@ -634,7 +634,7 @@ test "steer with 3, 17, and 20 shell runs caps at 16, yields all, and sets markS
         for (res, 0..) |r, i| {
             try std.testing.expectEqualStrings(ids[i], r.tool_call_id);
             try std.testing.expect(std.mem.find(u8, r.output, types.deferred_tool_result_output) == null);
-            try std.testing.expectEqualStrings("running", parseJsonString(h.arena(), r.output, "state") orelse "");
+            try std.testing.expectEqualStrings("running", (@import("../../../shared/text_utils.zig").shell_result.parse(r.output) orelse return error.TestUnexpectedResult).state);
         }
         try std.testing.expect(h.obs.max_active <= 16);
         try std.testing.expectEqual(@as(usize, 0), countNeedle(trace, "steering_yield_deferred"));
@@ -1350,9 +1350,10 @@ test "shell steer_yield_immediate skips grace window and logs grace_ms=0" {
     const elapsed = io_mod.awakeMilliTimestamp() - t0;
     defer res.deinit(alloc);
     try std.testing.expect(yielded and elapsed < 800);
-    try std.testing.expectEqualStrings("running", parseJsonString(a, res.body, "state") orelse "");
+    const parsed_res = @import("../../../shared/text_utils.zig").shell_result.parse(res.body) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("running", parsed_res.state);
     try std.testing.expect(std.mem.find(u8, res.body, "steering_notice") != null);
-    const sid = parseJsonString(a, res.body, "session_id") orelse return error.TestUnexpectedResult;
+    const sid = parsed_res.session_id orelse return error.TestUnexpectedResult;
     const detached = try runtime.takeDetached(alloc, 88, false);
     defer {
         for (detached) |id| alloc.free(id);

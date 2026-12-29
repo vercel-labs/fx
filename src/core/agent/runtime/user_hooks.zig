@@ -395,11 +395,14 @@ pub const TurnHooks = struct {
         const mcp = mcpNamesOf(call, call.mcp_permission);
         const tool = hookToolOf(call);
         if (succeeded) {
-            const response_value = toolResponseValue(arena, output) catch |err| {
+            const response_value = (if (call.executionProvenance() == .fx_local and call.carried_by == null and call.toolbox_lookup == null and call.mcp_permission == null and std.mem.eql(u8, call.name, "shell")) blk: {
+                const legacy = text_utils.shell_result.toLegacyJson(arena, output) catch |err| break :blk err;
+                debug_trace.eventf("shell", "shell_hook_response_v1", .{}, "reconstructed={}", .{legacy != null});
+                break :blk if (legacy) |j| hooks_engine.Value{ .json = j } else toolResponseValue(arena, output);
+            } else toolResponseValue(arena, output)) catch |err| {
                 debug_trace.logf("hooks", "dropped post-tool hooks for {s}: {t}; the tool's own output is kept", .{ call.name, err });
                 return null;
             };
-            if (call.executionProvenance() == .fx_local and call.carried_by == null and call.toolbox_lookup == null and call.mcp_permission == null and std.mem.eql(u8, call.name, "shell")) debug_trace.eventf("shell", "shell_hook_response_v1", .{}, "reconstructed=false", .{});
             var buffer = [_]hooks_engine.Field{
                 .{ .key = "tool_name", .value = .{ .string = tool.name } },
                 .{ .key = "tool_input", .value = .{ .json = input_json } },

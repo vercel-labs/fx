@@ -462,6 +462,10 @@ pub fn modelOutputDelta(
     alloc: Allocator,
     encoded: []const u8,
 ) Allocator.Error!?[]u8 {
+    if (text_utils.shell_result.parse(encoded)) |r| {
+        debug_trace.eventf("shell", "shell_result_parse_v1", .{}, "caller=output_delta format=plain bytes={d}", .{r.body.len});
+        return try alloc.dupe(u8, r.body);
+    }
     var parsed = std.json.parseFromSlice(
         std.json.Value,
         alloc,
