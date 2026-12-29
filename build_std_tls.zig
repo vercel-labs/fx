@@ -110,6 +110,32 @@ const certificate_replacements = [_]Replacement{
     },
     .{
         .old =
+        \\    switch (modulus.len) {
+        \\        inline 128, 256, 384, 512 => |modulus_len| {
+        \\
+        ,
+        .new =
+        \\    if (comptime builtin.is_test) rsa.emitKeySizeForTest(.rsa_key_size_check, .cert_sig, modulus, null);
+        \\    switch (modulus.len) {
+        \\        inline 256, 384, 512 => |modulus_len| {
+        \\
+        ,
+    },
+    .{
+        .old =
+        \\        else => return error.CertificateSignatureUnsupportedBitCount,
+        \\
+        ,
+        .new =
+        \\        else => {
+        \\            if (comptime builtin.is_test) rsa.emitKeySizeForTest(.rsa_key_size_rejected, .cert_sig, modulus, null);
+        \\            return error.CertificateSignatureUnsupportedBitCount;
+        \\        },
+        \\
+        ,
+    },
+    .{
+        .old =
         \\        pub fn parse(bytes: []const u8, index: u32) Element.ParseError!Element {
         \\            var i = index;
         \\            const identifier: Identifier = @bitCast(bytes[i]);
@@ -182,6 +208,122 @@ const certificate_replacements = [_]Replacement{
         \\                },
         \\            };
         \\        }
+        \\
+        ,
+    },
+    .{
+        .old =
+        \\    pub const PSSSignature = struct {
+        \\
+        ,
+        .new =
+        \\    pub const PSSSignature = struct {
+        \\        pub const PssTraceEvent = struct {
+        \\            pub const Kind = enum { pss_padding_check, pss_padding_rejected, pss_padding_ok, pss_separator_rejected, pss_digest_rejected, pss_verified };
+        \\            v: u8 = 1,
+        \\            kind: Kind,
+        \\            ps_len: usize = 0,
+        \\        };
+        \\        const PssTraceHook = if (builtin.is_test) ?*const fn (PssTraceEvent) void else void;
+        \\        threadlocal var pss_trace_hook: PssTraceHook = if (builtin.is_test) null else {};
+        \\        pub fn setPssTraceHookForTest(hook: PssTraceHook) PssTraceHook {
+        \\            if (comptime !builtin.is_test) @compileError("setPssTraceHookForTest is test-only");
+        \\            const prev = pss_trace_hook;
+        \\            pss_trace_hook = hook;
+        \\            return prev;
+        \\        }
+        \\        inline fn emitPssTrace(kind: PssTraceEvent.Kind, ps_len: usize) void {
+        \\            if (comptime builtin.is_test) if (pss_trace_hook) |h| h(.{ .kind = kind, .ps_len = ps_len });
+        \\        }
+        \\
+        ,
+    },
+    .{
+        .old =
+        \\            if (dbMask[mgf_len - sLen - 2] != 0x00) {
+        \\                return error.InvalidSignature;
+        \\            }
+        \\
+        \\            if (dbMask[mgf_len - sLen - 1] != 0x01) {
+        \\                return error.InvalidSignature;
+        \\            }
+        \\
+        ,
+        .new =
+        \\            const ps_len = mgf_len - sLen - 1;
+        \\            emitPssTrace(.pss_padding_check, ps_len);
+        \\            if (!std.mem.allEqual(u8, dbMask[0..ps_len], 0x00)) {
+        \\                emitPssTrace(.pss_padding_rejected, ps_len);
+        \\                return error.InvalidSignature;
+        \\            }
+        \\            emitPssTrace(.pss_padding_ok, ps_len);
+        \\            if (dbMask[ps_len] != 0x01) {
+        \\                emitPssTrace(.pss_separator_rejected, ps_len);
+        \\                return error.InvalidSignature;
+        \\            }
+        \\
+        ,
+    },
+    .{
+        .old =
+        \\            if (!std.mem.eql(u8, h, &h_p)) {
+        \\                return error.InvalidSignature;
+        \\            }
+        \\
+        ,
+        .new =
+        \\            if (!std.mem.eql(u8, h, &h_p)) {
+        \\                emitPssTrace(.pss_digest_rejected, ps_len);
+        \\                return error.InvalidSignature;
+        \\            }
+        \\            emitPssTrace(.pss_verified, ps_len);
+        \\
+        ,
+    },
+    .{
+        .old =
+        \\pub const rsa = struct {
+        \\
+        ,
+        .new =
+        \\pub const rsa = struct {
+        \\    const min_modulus_bits = 2048;
+        \\    pub const KeySizeTraceEvent = struct {
+        \\        pub const Kind = enum { rsa_key_size_check, rsa_key_size_rejected, rsa_key_size_ok };
+        \\        pub const Stage = enum { public_key, cert_sig, handshake_sig };
+        \\        v: u8 = 1, kind: Kind, stage: Stage, bits: usize, modulus_len: usize,
+        \\    };
+        \\    const KeySizeTraceHook = if (builtin.is_test) ?*const fn (KeySizeTraceEvent) void else void;
+        \\    threadlocal var key_size_trace_hook: KeySizeTraceHook = if (builtin.is_test) null else {};
+        \\    pub fn setKeySizeTraceHookForTest(hook: KeySizeTraceHook) KeySizeTraceHook {
+        \\        if (comptime !builtin.is_test) @compileError("setKeySizeTraceHookForTest is test-only");
+        \\        const prev = key_size_trace_hook;
+        \\        key_size_trace_hook = hook;
+        \\        return prev;
+        \\    }
+        \\    pub inline fn emitKeySizeForTest(kind: KeySizeTraceEvent.Kind, stage: KeySizeTraceEvent.Stage, m: []const u8, bits: ?usize) void {
+        \\        if (comptime !builtin.is_test) @compileError("emitKeySizeForTest is test-only");
+        \\        if (key_size_trace_hook) |h| {
+        \\            const trimmed = mem.trimStart(u8, m, &.{0});
+        \\            const b: usize = bits orelse if (trimmed.len == 0) 0 else (trimmed.len - 1) *| 8 +| (8 - @as(usize, @clz(trimmed[0])));
+        \\            h(.{ .kind = kind, .stage = stage, .bits = b, .modulus_len = m.len });
+        \\        }
+        \\    }
+        \\
+        ,
+    },
+    .{
+        .old =
+        \\            if (_n.bits() < 512) return error.CertificatePublicKeyInvalid;
+        \\
+        ,
+        .new =
+        \\            if (comptime builtin.is_test) emitKeySizeForTest(.rsa_key_size_check, .public_key, modulus_bytes, _n.bits());
+        \\            if (_n.bits() < min_modulus_bits) {
+        \\                if (comptime builtin.is_test) emitKeySizeForTest(.rsa_key_size_rejected, .public_key, modulus_bytes, _n.bits());
+        \\                return error.CertificatePublicKeyInvalid;
+        \\            }
+        \\            if (comptime builtin.is_test) emitKeySizeForTest(.rsa_key_size_ok, .public_key, modulus_bytes, _n.bits());
         \\
         ,
     },
@@ -331,15 +473,21 @@ const tls_client_replacements = [_]Replacement{
         \\                        const sig = RsaSignature.fromBytes(modulus_len, encoded_sig);
         \\                        try RsaSignature.concatVerify(modulus_len, &sig, msg, key, Hash);
         \\                    },
+        \\                    else => return error.TlsBadRsaSignatureBitCount,
         \\
         ,
         .new =
+        \\                if (comptime builtin.is_test) Certificate.rsa.emitKeySizeForTest(.rsa_key_size_check, .handshake_sig, modulus, null);
         \\                switch (modulus.len) {
-        \\                    inline 128, 256, 384, 512 => |modulus_len| {
+        \\                    inline 256, 384, 512 => |modulus_len| {
         \\                        if (encoded_sig.len != modulus_len) return error.InvalidEncoding;
         \\                        const key: PublicKey = try .fromBytes(exponent, modulus);
         \\                        const sig = RsaSignature.fromBytes(modulus_len, encoded_sig);
         \\                        try RsaSignature.concatVerify(modulus_len, &sig, msg, key, Hash);
+        \\                    },
+        \\                    else => {
+        \\                        if (comptime builtin.is_test) Certificate.rsa.emitKeySizeForTest(.rsa_key_size_rejected, .handshake_sig, modulus, null);
+        \\                        return error.TlsBadRsaSignatureBitCount;
         \\                    },
         \\
         ,

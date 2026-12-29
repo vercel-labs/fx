@@ -44,7 +44,7 @@ REPO_ROOT = SCRIPT_DIR.parent
 if __package__ in (None, "") and str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts import child_process, zig_verbose
+from scripts import check_split_opt_artifact, child_process, zig_verbose
 from scripts.zig_imports import show_error
 from scripts.pgso import outliner_suffix as pgso_outliner_suffix
 from scripts.pgso.ir_cold_pre_minsize import (
@@ -1454,6 +1454,7 @@ def _link_macos(
     output_path: pathlib.Path,
     work_dir: pathlib.Path,
     env: dict[str, str] | None = None,
+    keep_pre_strip: pathlib.Path | None = None,
 ) -> tuple[dict[str, float], dict[str, list[str]], dict[str, int], pathlib.Path]:
     if sys.platform != "darwin":
         raise SplitOptError(
@@ -1487,6 +1488,9 @@ def _link_macos(
     )
     _, ld_s = _run_timed("ld", ld_cmd, cwd=work_dir, env=env)
     pre_strip_size = output_path.stat().st_size
+    if keep_pre_strip is not None:
+        keep_pre_strip.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(output_path, keep_pre_strip)
 
     strip_cmd = [str(strip), "-S", "-x", str(output_path)]
     _, strip_s = _run_timed("strip", strip_cmd, cwd=work_dir, env=env)
@@ -1517,6 +1521,42 @@ def _link_macos(
     )
 
 
+def build_linux_zig_cc_argv(
+    zig: str | pathlib.Path,
+    *,
+    target: str,
+    obj_path: pathlib.Path,
+    output_path: pathlib.Path,
+    link_flags: Sequence[str],
+    strip: bool = True,
+) -> list[str]:
+    """Build Linux `zig cc` link argv matching `scripts.pgso.linux` with optional `-s`."""
+    argv = [
+        str(zig),
+        "cc",
+        "-target",
+        target,
+        "-O2",
+        *link_flags,
+    ]
+    if strip:
+        argv.append("-s")
+    argv.extend([str(obj_path), "-o", str(output_path), "-lc"])
+    return argv
+
+
+def _resolve_linux_strip_tool(llvm_bin: pathlib.Path | None = None) -> pathlib.Path:
+    for candidate_name in ("strip", "llvm-strip"):
+        found = shutil.which(candidate_name)
+        if found is not None:
+            return pathlib.Path(found)
+    if llvm_bin is not None:
+        candidate = llvm_bin / "llvm-strip"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    raise SplitOptError("missing executable on PATH or under --llvm-bin: strip or llvm-strip")
+
+
 def _link_linux(
     zig: pathlib.Path,
     *,
@@ -1524,16 +1564,46 @@ def _link_linux(
     obj_path: pathlib.Path,
     output_path: pathlib.Path,
     work_dir: pathlib.Path,
-) -> float:
+    llvm_bin: pathlib.Path | None = None,
+    env: dict[str, str] | None = None,
+    keep_pre_strip: pathlib.Path | None = None,
+) -> tuple[dict[str, float], dict[str, list[str]], dict[str, int]]:
     if not sys.platform.startswith("linux"):
         raise SplitOptError(
             f"linking {target} requires a Linux host (pass --skip-link to stop after llc)"
         )
     from scripts.pgso import linux as pgso_linux
 
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if keep_pre_strip is not None:
+        if output_path.resolve() == keep_pre_strip.resolve():
+            raise SplitOptError(f"--output must not collide with pre-strip path: {keep_pre_strip}")
+        keep_pre_strip.parent.mkdir(parents=True, exist_ok=True)
+        link_cmd = build_linux_zig_cc_argv(
+            zig,
+            target=target,
+            obj_path=obj_path,
+            output_path=keep_pre_strip,
+            link_flags=pgso_linux.ZIG_CC_LINK_FLAGS,
+            strip=False,
+        )
+        _, link_s = _run_timed("link", link_cmd, cwd=work_dir, env=env, timeout_s=900.0)
+        pre_strip_size = _require_nonempty_file(keep_pre_strip, "pre-strip executable")
+        if output_path.exists():
+            output_path.unlink()
+        shutil.copy2(keep_pre_strip, output_path)
+        strip_tool = _resolve_linux_strip_tool(llvm_bin)
+        strip_cmd = [str(strip_tool), "--strip-all", str(output_path)]
+        _, strip_s = _run_timed("strip", strip_cmd, cwd=work_dir, env=env)
+        _require_nonempty_file(output_path, "stripped executable")
+        return (
+            {"link": link_s, "strip": strip_s},
+            {"link": link_cmd, "strip": strip_cmd},
+            {"pre_strip_binary": pre_strip_size},
+        )
+
     logs_dir = work_dir / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
     # Use a non-"fx" selector so `link_candidate_binary` takes its profile-free
     # `zig cc -O2 -Wl,--gc-sections -s` path rather than `_link_ordered_candidate`
     # (which requires a merged PGO profile, startup order file, and control-link.json).
@@ -1550,7 +1620,7 @@ def _link_linux(
         pgso_linux.link_candidate_binary(toolchain, paths)  # type: ignore[arg-type]
     except PgsoError as error:
         raise SplitOptError(str(error)) from error
-    return round(time.perf_counter() - t0, 4)
+    return ({"link": round(time.perf_counter() - t0, 4)}, {}, {})
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1696,9 +1766,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Copy the compiled object file to this path (e.g. for check_forbidden_symbols.py).",
     )
     parser.add_argument(
+        "--keep-pre-strip",
+        action="store_true",
+        help="Keep the unstripped linked binary at <work-dir>/<artifact>.pre-strip "
+        "(e.g. for --check-startup-inflate, gdb, or check_split_opt_artifact --init --write).",
+    )
+    parser.add_argument(
         "--llvm-bin",
         default=None,
         help=f"Directory containing LLVM tools (default: {HOMEBREW_LLVM_BIN} if present, else PATH).",
+    )
+    parser.add_argument(
+        "--enforce-artifact",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Run check_split_opt_artifact after linking when --artifact=fx, --skip-link is "
+        "unset, and --target is in scripts/split_opt_artifact_baseline.json (default: auto).",
     )
     parser.add_argument(
         "--zig",
@@ -1706,6 +1789,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path or name of the zig executable (default: zig).",
     )
     return parser
+
+
+def _default_enforce_artifact(artifact: str, skip_link: bool, target: str) -> bool:
+    return (
+        artifact == "fx"
+        and not skip_link
+        and check_split_opt_artifact.target_in_baseline(target)
+    )
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -1729,6 +1820,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("--cold-frame-max-alloca must be >= 1")
     if args.cold_frame_max_insns < 1:
         parser.error("--cold-frame-max-insns must be >= 1")
+    if args.enforce_artifact is None:
+        args.enforce_artifact = _default_enforce_artifact(
+            args.artifact, args.skip_link, args.target
+        )
+    elif args.enforce_artifact and args.skip_link:
+        parser.error("--enforce-artifact cannot be used with --skip-link")
+    if args.keep_pre_strip and args.skip_link:
+        parser.error("--keep-pre-strip cannot be used with --skip-link")
     return args
 
 
@@ -2023,6 +2122,49 @@ def run_build(args: argparse.Namespace, *, repo_root: pathlib.Path = REPO_ROOT) 
             if "rodata_exclude_count" in record:
                 rodata_exclude_count = int(record["rodata_exclude_count"])
         timings["data_size_total"] = round(data_size_total, 4)
+    if is_linux_target(args.target):
+        # Promote Zig `private` functions to `internal` linkage on ELF right before
+        # codegen (matching `scripts/pgso/linux.py:prepare_candidate_bitcode`) so
+        # `.symtab` records `STT_FUNC` entries instead of unnamed `.L*` sections.
+        named_bc = work_dir / f"{args.artifact}.name-functions.bc"
+        name_cmd = build_ir_size_argv(
+            "name-functions",
+            codegen_bc,
+            named_bc,
+            libllvm_path=libllvm_path,
+        )
+        try:
+            name_res, name_wall_s = _run_timed(
+                "name-functions",
+                name_cmd,
+                cwd=repo_root,
+                env=scratch_env,
+                timeout_s=DATA_SIZE_PASS_TIMEOUT_SECONDS,
+            )
+            named_size = _require_nonempty_file(named_bc, "name-functions output bitcode")
+        except BaseException:
+            named_bc.unlink(missing_ok=True)
+            raise
+        name_summary: Any = None
+        name_stdout = (name_res.stdout or "").strip()
+        if name_stdout:
+            try:
+                name_summary = json.loads(name_stdout)
+            except json.JSONDecodeError:
+                name_summary = None
+        data_size_passes.append(
+            {
+                "name": "name-functions",
+                "wall_s": name_wall_s,
+                "bc_size_bytes": named_size,
+                "output_bc": str(named_bc),
+                "summary": name_summary,
+            }
+        )
+        commands["data_size.name-functions"] = name_cmd
+        timings["data_size.name-functions"] = name_wall_s
+        sizes["data_size.name-functions_bc"] = named_size
+        codegen_bc = named_bc
     sizes["codegen_bc"] = codegen_bc.stat().st_size
 
     ir_path: pathlib.Path | None = None
@@ -2081,95 +2223,163 @@ def run_build(args: argparse.Namespace, *, repo_root: pathlib.Path = REPO_ROOT) 
         if kept_obj != obj_path.resolve():
             shutil.copy2(obj_path, kept_obj)
 
+    enforce_artifact = getattr(args, "enforce_artifact", None)
+    if enforce_artifact is None:
+        enforce_artifact = _default_enforce_artifact(args.artifact, args.skip_link, args.target)
+    keep_pre_strip = bool(getattr(args, "keep_pre_strip", False))
+    pre_strip_path = (
+        work_dir / f"{args.artifact}.pre-strip"
+        if ((enforce_artifact or keep_pre_strip) and output_path is not None)
+        else None
+    )
+    if (
+        pre_strip_path is not None
+        and output_path is not None
+        and output_path.resolve() == pre_strip_path.resolve()
+    ):
+        raise SplitOptError(f"--output must not collide with pre-strip path: {pre_strip_path}")
+
     link_map: pathlib.Path | None = None
-    if output_path is not None:
-        if is_macos_target(args.target):
-            link_timings, link_cmds, link_sizes, link_map = _link_macos(
-                zig_path,
-                artifact=args.artifact,
-                target=args.target,
-                triple=triple,
-                obj_path=obj_path,
-                output_path=output_path,
-                work_dir=work_dir,
-                env=scratch_env,
-            )
-            timings.update(link_timings)
-            commands.update(link_cmds)
-            sizes.update(link_sizes)
-        else:
-            timings["link"] = _link_linux(
-                zig_path,
-                target=args.target,
-                obj_path=obj_path,
-                output_path=output_path,
-                work_dir=work_dir,
-            )
-        sizes["output_binary"] = output_path.stat().st_size
+    try:
+        if output_path is not None:
+            if is_macos_target(args.target):
+                link_kwargs: dict[str, Any] = {}
+                if pre_strip_path is not None:
+                    link_kwargs["keep_pre_strip"] = pre_strip_path
+                link_timings, link_cmds, link_sizes, link_map = _link_macos(
+                    zig_path,
+                    artifact=args.artifact,
+                    target=args.target,
+                    triple=triple,
+                    obj_path=obj_path,
+                    output_path=output_path,
+                    work_dir=work_dir,
+                    env=scratch_env,
+                    **link_kwargs,
+                )
+                timings.update(link_timings)
+                commands.update(link_cmds)
+                sizes.update(link_sizes)
+            else:
+                linux_link_timings, linux_link_cmds, linux_link_sizes = _link_linux(
+                    zig_path,
+                    target=args.target,
+                    obj_path=obj_path,
+                    output_path=output_path,
+                    work_dir=work_dir,
+                    llvm_bin=llvm_bin,
+                    env=scratch_env,
+                    keep_pre_strip=pre_strip_path,
+                )
+                timings.update(linux_link_timings)
+                commands.update(linux_link_cmds)
+                sizes.update(linux_link_sizes)
+            sizes["output_binary"] = output_path.stat().st_size
 
-    timings["total"] = round(time.perf_counter() - total_t0, 4)
+        timings["total"] = round(time.perf_counter() - total_t0, 4)
 
-    summary: dict[str, Any] = {
-        "artifact": args.artifact,
-        "target": args.target,
-        "triple": triple,
-        "cpu": cpu,
-        "update_channel": args.update_channel,
-        "optimize": OPTIMIZE_MODE,
-        "cold_mode": args.cold_mode,
-        "cold_machine_outliner": args.cold_machine_outliner,
-        "outliner_suffix": bool(args.outliner_suffix),
-        "cold_frame_guard": args.cold_frame_guard,
-        "cold_frame_max_alloca": args.cold_frame_max_alloca,
-        "cold_frame_max_insns": args.cold_frame_max_insns,
-        "cold_frame_guarded": cold_frame_guarded,
-        "cool_cold_std": args.cool_cold_std,
-        "cooled_std_neutral": int(cool_stats.get("cooled_std_neutral", 0)),
-        "pinned_std_neutral": int(cool_stats.get("pinned_std_neutral", 0)),
-        "data_size_passes_enabled": args.data_size_passes,
-        "compact_error_names": bool(
-            args.data_size_passes and args.artifact == "fx" and not args.no_compact_error_names
-        ),
-        "compress_cold_rodata": bool(
-            args.data_size_passes and args.artifact == "fx" and args.compress_cold_rodata
-        ),
-        "rodata_exclude_count": rodata_exclude_count,
-        "skip_link": args.skip_link,
-        "work_dir": str(work_dir),
-        "inputs": {
-            "hot_prefixes": str(args.hot_prefixes),
-            "std_neutral": str(args.std_neutral),
-            "reuse_bc": str(args.reuse_bc) if args.reuse_bc is not None else None,
-            "input_bc": str(in_bc),
-            "rodata_exclude_functions": (
-                str(rodata_exclude) if rodata_exclude is not None else None
+        summary: dict[str, Any] = {
+            "artifact": args.artifact,
+            "target": args.target,
+            "triple": triple,
+            "cpu": cpu,
+            "update_channel": args.update_channel,
+            "optimize": OPTIMIZE_MODE,
+            "cold_mode": args.cold_mode,
+            "cold_machine_outliner": args.cold_machine_outliner,
+            "outliner_suffix": bool(args.outliner_suffix),
+            "cold_frame_guard": args.cold_frame_guard,
+            "cold_frame_max_alloca": args.cold_frame_max_alloca,
+            "cold_frame_max_insns": args.cold_frame_max_insns,
+            "cold_frame_guarded": cold_frame_guarded,
+            "cool_cold_std": args.cool_cold_std,
+            "cooled_std_neutral": int(cool_stats.get("cooled_std_neutral", 0)),
+            "pinned_std_neutral": int(cool_stats.get("pinned_std_neutral", 0)),
+            "data_size_passes_enabled": args.data_size_passes,
+            "compact_error_names": bool(
+                args.data_size_passes and args.artifact == "fx" and not args.no_compact_error_names
             ),
-            "rodata_exclude_prefixes": (
-                str(rodata_exclude_prefixes) if rodata_exclude_prefixes is not None else None
+            "compress_cold_rodata": bool(
+                args.data_size_passes and args.artifact == "fx" and args.compress_cold_rodata
             ),
-        },
-        "outputs": {
-            "annotated_bc": str(annotated_bc),
-            "opt_bc": str(opt_bc),
-            "cooled_bc": str(cooled_bc) if cooled_bc is not None else None,
-            "codegen_bc": str(codegen_bc),
-            "codegen_ll": str(ir_path) if ir_path is not None else None,
-            "asm": str(asm_path) if asm_path is not None else None,
-            "opt_asm": str(opt_asm_path) if opt_asm_path is not None else None,
-            "object": str(obj_path),
-            "kept_object": str(kept_obj) if kept_obj is not None else None,
-            "binary": str(output_path) if output_path is not None else None,
-            "link_map": str(link_map) if link_map is not None else None,
-        },
-        "sizes_bytes": sizes,
-        "timings_s": timings,
-        "data_size_passes": data_size_passes,
-        "outliner_suffix_summary": outliner_suffix_summary,
-        "annotation": annotation,
-        "commands": commands,
-    }
-    summary_path = work_dir / "summary.json"
-    summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+            "rodata_exclude_count": rodata_exclude_count,
+            "skip_link": args.skip_link,
+            "work_dir": str(work_dir),
+            "inputs": {
+                "hot_prefixes": str(args.hot_prefixes),
+                "std_neutral": str(args.std_neutral),
+                "reuse_bc": str(args.reuse_bc) if args.reuse_bc is not None else None,
+                "input_bc": str(in_bc),
+                "rodata_exclude_functions": (
+                    str(rodata_exclude) if rodata_exclude is not None else None
+                ),
+                "rodata_exclude_prefixes": (
+                    str(rodata_exclude_prefixes) if rodata_exclude_prefixes is not None else None
+                ),
+            },
+            "outputs": {
+                "annotated_bc": str(annotated_bc),
+                "opt_bc": str(opt_bc),
+                "cooled_bc": str(cooled_bc) if cooled_bc is not None else None,
+                "codegen_bc": str(codegen_bc),
+                "codegen_ll": str(ir_path) if ir_path is not None else None,
+                "asm": str(asm_path) if asm_path is not None else None,
+                "opt_asm": str(opt_asm_path) if opt_asm_path is not None else None,
+                "object": str(obj_path),
+                "kept_object": str(kept_obj) if kept_obj is not None else None,
+                "binary": str(output_path) if output_path is not None else None,
+                "pre_strip_binary": (
+                    str(pre_strip_path)
+                    if (pre_strip_path is not None and keep_pre_strip and pre_strip_path.is_file())
+                    else None
+                ),
+                "link_map": str(link_map) if link_map is not None else None,
+            },
+            "sizes_bytes": sizes,
+            "timings_s": timings,
+            "data_size_passes": data_size_passes,
+            "outliner_suffix_summary": outliner_suffix_summary,
+            "annotation": annotation,
+            "commands": commands,
+        }
+        summary_path = work_dir / "summary.json"
+        summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+
+        if enforce_artifact and output_path is not None:
+            enforce_t0 = time.perf_counter()
+            unstripped = (
+                pre_strip_path
+                if (pre_strip_path is not None and pre_strip_path.is_file())
+                else None
+            )
+            check_object = (
+                None if (is_linux_target(args.target) and unstripped is not None) else obj_path
+            )
+            try:
+                report = check_split_opt_artifact.check(
+                    target=args.target,
+                    binary=output_path,
+                    object_path=check_object,
+                    summary_path=summary_path,
+                    link_map=link_map,
+                    unstripped_binary=unstripped,
+                    mode="split-opt",
+                )
+            except check_split_opt_artifact.ArtifactError as error:
+                raise SplitOptError(f"artifact enforcement failed: {error}") from error
+            enforce_s = round(time.perf_counter() - enforce_t0, 4)
+            if not report.ok:
+                raise SplitOptError(
+                    "artifact enforcement failed:\n"
+                    + check_split_opt_artifact.format_violations(report.violations)
+                )
+            print(f"[enforce-artifact] ok wall={enforce_s:.3f}s", flush=True)
+    finally:
+        if pre_strip_path is not None and not keep_pre_strip:
+            try:
+                pre_strip_path.unlink()
+            except FileNotFoundError:
+                pass
     return summary
 
 
