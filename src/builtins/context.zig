@@ -1407,6 +1407,16 @@ fn targetWalkTop(
     return .{ .folder = repository, .loads_own_rules = true };
 }
 
+fn emitScopedRulesCollect(added: usize, skipped: usize, path: []const u8) void {
+    if (!debug_trace.isScopeEnabled("context")) return;
+    var buf: [omission_source_prefix_bytes]u8 = undefined;
+    debug_trace.eventf("context", "scoped_rules_collect", .{}, "v=1 added={d} skipped={d} path={s}", .{
+        added,
+        skipped,
+        debug_trace.terminalPreview(&buf, path),
+    });
+}
+
 fn collectTargetCandidates(
     arena: Allocator,
     scratch: *SelectionScratch,
@@ -1445,7 +1455,11 @@ fn collectTargetCandidates(
             containsString(scratch.evaluated_endpoints.items, endpoint)) return;
         try scratch.addEvaluated(endpoint);
     }
-    const top = try targetWalkTop(arena, options, files, home, endpoint) orelse return;
+    const before_candidates = scratch.candidates.items.len;
+    const top = try targetWalkTop(arena, options, files, home, endpoint) orelse {
+        emitScopedRulesCollect(0, 0, endpoint);
+        return;
+    };
 
     try scratch.addRankingEndpoint(endpoint);
     var current: ?[]const u8 = endpoint;
@@ -1456,6 +1470,7 @@ fn collectTargetCandidates(
         try appendRuleCandidate(arena, scratch, scope, .target, options.delivered_sources);
         if (at_top) break;
     }
+    emitScopedRulesCollect(scratch.candidates.items.len - before_candidates, 0, endpoint);
 }
 
 fn appendRuleCandidate(
