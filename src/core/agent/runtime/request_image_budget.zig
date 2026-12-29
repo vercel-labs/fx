@@ -188,18 +188,24 @@ pub noinline fn projectNativeImages(
     learned_request_bytes: ?usize,
     tool_text_limit: usize,
 ) Allocator.Error!NativeProjection {
-    const absolute = try filterImageDimensions(arena, cache_alloc, cache, messages, provider_limits.max_dimension_px, provider_limits.tool_gifs, std.math.maxInt(usize), tool_text_limit);
+    const absolute = try filterImageDimensions(arena, cache_alloc, cache, messages, provider_limits.max_dimension_px, provider_limits.tool_gifs, std.math.maxInt(usize), 0, tool_text_limit);
     const pre_build_sizes = try imageSizes(arena, absolute.messages);
+    const req_bytes = largestRequestBytes(learned_request_bytes);
     const prebuild = try withholdImagesPastLimit(arena, absolute.messages, .{
-        .max_request_bytes = largestRequestBytes(learned_request_bytes),
+        .max_request_bytes = req_bytes,
         .max_images = provider_limits.max_images,
     }, tool_text_limit);
     const remaining = pre_build_sizes.len - prebuild.withheld;
     const cliff = if (provider_limits.cliff) |c|
-        if (remaining > c.max_full_res_images)
-            try filterImageDimensions(arena, cache_alloc, cache, prebuild.messages, c.max_dimension_px, true, remaining - c.max_full_res_images, tool_text_limit)
-        else
-            DimensionProjection{ .messages = prebuild.messages }
+        if (remaining > c.max_full_res_images) cliff: {
+            const minimal = pre_build_sizes.len - c.max_full_res_images;
+            const cut = blockCut(pre_build_sizes, minimal, .{
+                .max_request_bytes = req_bytes,
+                .max_images = c.max_full_res_images,
+            });
+            const prefix_end = cut - prebuild.withheld;
+            break :cliff try filterImageDimensions(arena, cache_alloc, cache, prebuild.messages, c.max_dimension_px, true, remaining - c.max_full_res_images, prefix_end, tool_text_limit);
+        } else DimensionProjection{ .messages = prebuild.messages }
     else
         DimensionProjection{ .messages = prebuild.messages };
     const block_sizes = if (cliff.withheld == 0)
@@ -224,21 +230,24 @@ fn filterImageDimensions(
     max_dimension: u32,
     tool_gifs: bool,
     max_drops: usize,
+    prefix_end: usize,
     tool_text_limit: usize,
 ) Allocator.Error!DimensionProjection {
     const check_encoding = max_drops == std.math.maxInt(usize);
-    var drops_left = max_drops;
+    var withheld: usize = 0;
+    var seen: usize = 0;
     var reasons: [absolute_cap_reason_count]usize = @splat(0);
     var projected: ?[]ChatMessage = null;
     for (messages, 0..) |message, index| {
-        if (drops_left == 0) break;
+        if (withheld >= max_drops and seen >= prefix_end) break;
         var notes: std.Io.Writer.Allocating = .init(arena);
         var kept_attachments: ?std.ArrayList(types.ImageAttachment) = null;
         for (message.images, 0..) |image, image_index| {
-            if (drops_left == 0) {
+            if (withheld >= max_drops and seen >= prefix_end) {
                 if (kept_attachments) |*list| list.appendSliceAssumeCapacity(message.images[image_index..]);
                 break;
             }
+            seen += 1;
             const dimensions = try image_attachments.attachmentDimensions(cache_alloc, cache, image);
             // Match `withholdOversizedAttachments`: do not check `supportedMediaType`
             // on user attachments here (avoids misleading pixel/5 MiB notices).
@@ -261,7 +270,7 @@ fn filterImageDimensions(
             }
             image_attachments.writeWithheldAttachmentNotice(&notes.writer, image, dimensions, max_dimension) catch return error.OutOfMemory;
             reasons[@backingInt(reason)] += 1;
-            drops_left -= 1;
+            withheld += 1;
         }
         if (kept_attachments) |kept| {
             const out = projected orelse try arena.dupe(ChatMessage, messages);
@@ -270,14 +279,15 @@ fn filterImageDimensions(
             out[index].content = try std.mem.concat(arena, u8, &.{ notes.written(), out[index].content orelse "" });
             notes = .init(arena);
         }
-        if (drops_left == 0) break;
+        if (withheld >= max_drops and seen >= prefix_end) break;
         var kept_tool_images: ?std.ArrayList(types.ToolImage) = null;
         if (message.tool_result_memory) |memory| {
             for (memory.tool_images, 0..) |image, image_index| {
-                if (drops_left == 0) {
+                if (withheld >= max_drops and seen >= prefix_end) {
                     if (kept_tool_images) |*list| list.appendSliceAssumeCapacity(memory.tool_images[image_index..]);
                     break;
                 }
+                seen += 1;
                 const drop_reason: ?AbsoluteCapReason = if (image_data.encodedImageDimensions(image.data)) |size|
                     if (size.exceeds(max_dimension))
                         .dimensions_exceed_limit
@@ -302,7 +312,7 @@ fn filterImageDimensions(
                 else
                     execution_memory.writeWithheldToolImageNotice(&notes.writer, image, max_dimension)) catch return error.OutOfMemory;
                 reasons[@backingInt(reason)] += 1;
-                drops_left -= 1;
+                withheld += 1;
             }
         }
         if (kept_tool_images) |kept| {
@@ -315,7 +325,7 @@ fn filterImageDimensions(
             if (!denied) out[index].content = try prependNotice(arena, notes.written(), content, tool_text_limit);
         }
     }
-    return .{ .messages = projected orelse messages, .withheld = max_drops - drops_left, .reasons = reasons };
+    return .{ .messages = projected orelse messages, .withheld = withheld, .reasons = reasons };
 }
 
 /// Each image's serialized size, oldest first, allocated in `arena`.
