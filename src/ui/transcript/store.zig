@@ -1298,14 +1298,10 @@ fn writeRecordedTranscriptAppendInPlace(
     }
 
     const saved_shimmer_active = if (comptime @hasField(Runtime, "shimmer_active")) self.shimmer_active else false;
-    const saved_shimmer_is_overlay = if (comptime @hasField(Runtime, "shimmer_is_overlay")) self.shimmer_is_overlay else false;
+    const saved_beat_clock = if (comptime @hasField(Runtime, "live_row_beat_clock")) self.live_row_beat_clock else null;
     self.writeTranscriptBytes(alloc, metrics, text, true) catch |err| return err;
-    if (comptime @hasField(Runtime, "shimmer_active") and @hasField(Runtime, "shimmer_is_overlay")) {
-        // The shadow append never copied its own forgetShimmer back; keep
-        // the live shimmer state as it was before the write.
-        self.shimmer_active = saved_shimmer_active;
-        self.shimmer_is_overlay = saved_shimmer_is_overlay;
-    }
+    if (comptime @hasField(Runtime, "shimmer_active")) self.shimmer_active = saved_shimmer_active;
+    if (comptime @hasField(Runtime, "live_row_beat_clock")) self.live_row_beat_clock = saved_beat_clock;
     self.notebook.next_entry_id +%= 1;
     if (class == .command_output) {
         derived.noteRowsAt(&self.notebook, old_len);
@@ -3435,6 +3431,10 @@ pub fn appendRawBytesEntryClassifiedAt(
     self.notebook.entries.appendAssumeCapacity(.{ .raw_bytes = .{ .id = entry_id, .created_at_ms = created_at_ms, .bytes = bytes, .class = class } });
     replaceable_line.end(&self.notebook);
     return entry_id;
+}
+
+pub fn setLastTurnRecap(self: anytype, turn_recap: transcript_blocks.TurnRecap) void {
+    self.notebook.entries.items[self.notebook.entries.items.len - 1].raw_bytes.turn_recap = turn_recap;
 }
 
 pub fn insertRawBytesEntryClassifiedAfter(

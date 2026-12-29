@@ -25,7 +25,6 @@ const provider_runtime = @import("provider_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const loop_trace = @import("../shared/loop_trace.zig");
 const diff_mod = @import("../output/diff.zig");
-const display_width = @import("../shared/display_width.zig");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const permission_request = @import("../permissions/permission_request.zig");
@@ -44,7 +43,6 @@ const interaction_state = @import("../../ui/footer/interaction_state.zig");
 const approval_ui = @import("../../ui/footer/approval_ui.zig");
 const approval_prompt = @import("../permissions/approval_prompt.zig");
 const render_input = @import("../../ui/footer/render_input.zig");
-const footer_row_text = @import("../../ui/footer/row_text.zig");
 const turn_clock = @import("../output/turn_clock.zig");
 const picker_presentation = @import("../../ui/footer/picker_presentation.zig");
 const footer_viewport = @import("../../ui/footer/viewport.zig");
@@ -373,12 +371,6 @@ fn hookStatusText(app: anytype) []const u8 {
     }
     if (comptime @hasField(App, "folder_trust")) return app.folder_trust.statusText();
     return "";
-}
-
-fn pendingPromptActivityVisible(app: anytype) bool {
-    if (comptime !agents.hasAgentField(@TypeOf(app.*), "submission")) return false;
-    const pending = agents.screenAgentOf(app).submission.pending orelse return false;
-    return !pending.showsOwnState();
 }
 
 fn buildPendingSteeringCardProjection(
@@ -1204,10 +1196,10 @@ pub fn Runtime(comptime App: type) type {
                 app.hiddenAgentWaitingNote(waiting_note_buf)
             else
                 "";
-            const subagent_wait = if (comptime @hasDecl(App, "subagentWaitStatus"))
-                app.subagentWaitStatus()
+            const idle_wait: activity_status.IdleWait = if (comptime @hasDecl(App, "subagentWaitAt"))
+                app.subagentWaitAt(now_ms)
             else
-                @import("app_agents_runtime.zig").SubagentWait{};
+                .{};
             // A waiting note takes the subagents' count's place, and the
             // monitors stay beside it.
             const background: render_input.BackgroundWork = .{
@@ -1215,14 +1207,13 @@ pub fn Runtime(comptime App: type) type {
                     (if (waiting_note.len == 0) app.hiddenSubagentsWorking() else 0)
                 else
                     0,
-                .monitors = subagent_wait.monitors.count,
-                .reminders = subagent_wait.monitors.reminders,
+                .monitors = idle_wait.monitors,
+                .reminders = idle_wait.reminders,
             };
             return .{
                 .slash_registry = app.slashRegistry(),
                 .stream = visible_stream,
                 .compaction = if (comptime @hasDecl(@TypeOf(agent.worker), "compactionActivitySnapshot")) agent.worker.compactionActivitySnapshot() else .{},
-                .pending_prompt_activity = pendingPromptActivityVisible(app),
                 .waiting_clock = waitingRowClock(app, agent),
                 .completed_assistant_presentation_tail = app.pacer.hasCompletedAssistantPresentationTail(),
                 .writing_response = app.pacer.hasPending(),
@@ -1367,6 +1358,7 @@ pub fn Runtime(comptime App: type) type {
                 .agent_label = if (comptime @hasDecl(App, "footerAgentLabel")) app.footerAgentLabel() else "",
                 .waiting_note = waiting_note,
                 .background = background,
+                .idle_wait = idle_wait,
                 .mcp_status = if (comptime @hasField(App, "mcp")) app.mcp.hostStatusText() else "",
                 .hook_status = hookStatusText(app),
                 .trace_status = if (comptime @hasField(App, "trace_job")) app.trace_job.statusText() else "",
@@ -1522,7 +1514,8 @@ pub fn Runtime(comptime App: type) type {
                 // run before the owed-rows guard so Ctrl+O closes and replays if
                 // held prose or a frozen held block is the only owed primary work.
                 const released_held_language = releaseHeldLanguageTextForExit(app);
-                if (!froze_held_block and !released_held_language and !app.shell.fullTranscriptOwesPrimaryRows()) return;
+                const flushed_pending_summary = app.shell.flushPendingTurnSummary(app.alloc) catch false;
+                if (!froze_held_block and !released_held_language and !flushed_pending_summary and !app.shell.fullTranscriptOwesPrimaryRows()) return;
                 // Best effort: if closing the alternate screen fails on exit,
                 // `shutdownInteractiveShellForProcessExit` still restores modes.
                 app_lifecycle.closeFullTranscript(
@@ -1539,17 +1532,22 @@ pub fn Runtime(comptime App: type) type {
                 // renders and commits once, escaped, before the exit frame replay;
                 // rejected wrong-language text is dropped).
                 const released_held_language = releaseHeldLanguageTextForExit(app);
-                if (app.shell.terminal_reset_pending or
-                    (!froze_held_block and
-                        !released_held_language and
-                        !app.shell.flow_unwritten and
-                        !app.shell.historyCatchupPending() and
-                        app.shell.tail_block_previews.pausedBlock() == null))
+                if (app.shell.terminal_reset_pending) return;
+                const flushed_pending_summary = app.shell.flushPendingTurnSummary(app.alloc) catch false;
+                if (!froze_held_block and
+                    !released_held_language and
+                    !flushed_pending_summary and
+                    !app.shell.flow_unwritten and
+                    !app.shell.historyCatchupPending() and
+                    app.shell.tail_block_previews.pausedBlock() == null)
                 {
                     return;
                 }
             }
 
+            const prev_suppress_idle_wait = app.shell.suppress_idle_wait;
+            app.shell.suppress_idle_wait = true;
+            defer app.shell.suppress_idle_wait = prev_suppress_idle_wait;
             app.shell.releaseHistoryFillHold();
 
             // Process exit ends all live streaming; freeze any already-shown
@@ -2012,6 +2010,7 @@ pub fn Runtime(comptime App: type) type {
             const render_requests = activeRenderRequests(app);
             var upgrade_status_buf: [64]u8 = undefined;
             var waiting_note_buf: [128]u8 = undefined;
+            var pending_summary_buf: [256]u8 = undefined;
             var steering = try buildSteeringProjection(App, app);
             defer steering.deinit(app.alloc);
             const shimmer_pos = if (snapshot.animation_candidate) |candidate|
@@ -2100,6 +2099,17 @@ pub fn Runtime(comptime App: type) type {
             const visible_approval = shownApproval(app, agent);
             {
                 footer_ctx.transcript_depth = presentation_shell.transcriptPresentationDepth();
+                const live_session_pending = if (comptime agents.hasAgentField(App, "session_persistence"))
+                    agent.session_persistence.pending_live_session_policy != null
+                else
+                    false;
+                footer_ctx.suppress_idle_wait = !presentation_commits_transcript or pending_card != null or live_session_pending or presentation_shell.suppress_idle_wait;
+                if (presentation_shell.suppress_idle_wait) footer_ctx.idle_wait = .{};
+                if (footer_ctx.idle_wait.active() and !footer_ctx.suppress_idle_wait) {
+                    if (presentation_shell.pending_turn_summary) |pending| {
+                        footer_ctx.pending_summary = pending.format(&pending_summary_buf);
+                    }
+                }
                 if (presentation_shell.fullTranscriptActive()) {
                     const full_diff_resolver: ?full_transcript_screen.FullDiffResolver =
                         if (comptime @hasDecl(App, "fullTranscriptDiffResolver"))
@@ -2156,9 +2166,6 @@ pub fn Runtime(comptime App: type) type {
             defer if (footer_frame_initialized) footer_frame.deinit(app.alloc);
             var solved_layout: ?render_engine.frame_layout.FrameLayout = null;
             var resolved_transcript_target: ?transcript_runtime.TranscriptRuntime.ResolvedTranscriptTarget = null;
-            var inline_wait_row: u16 = 0;
-            var inline_wait_bytes: std.ArrayList(u8) = .empty;
-            defer inline_wait_bytes.deinit(app.alloc);
             const frame_owned_top: u16 = if (render_reconciliation.alternate_screen_owns_rendering)
                 1
             else
@@ -2326,16 +2333,13 @@ pub fn Runtime(comptime App: type) type {
                         app.shell.terminal_reset_pending,
                     ),
                 });
-                if (comptime @hasDecl(App, "subagentWaitStatus")) {
-                    if (presentation_commits_transcript and !presentation_shell.fullTranscriptActive() and visible_approval == null and footer_ctx.question == null and footer_ctx.wait_card == null and (if (comptime agents.hasAgentField(App, "session_persistence")) agent.session_persistence.pending_live_session_policy == null else true) and !footer_ctx.pending_prompt_activity and pending_card == null and footer_measurement != null and footer_measurement.?.live_row == null and presentation_shell.layout.cols > 0) {
-                        const wait = app.subagentWaitStatus();
-                        const rows = if (resolved_transcript_target) |t| (if (t.target.body_disposition == .paint) prepared_transcript.?.row_provenance.items else if (std.meta.eql(prepared_transcript.?.selection, t.selection())) presentation_shell.committedRowProvenance() else &.{}) else &.{};
-                        if (wait.label.len > 0) if (transcript_source) |source| if (findInlineWaitSummary(rows, solved_plan.transcript_band)) |hit| if (try formatInlineWaitRow(app.alloc, &inline_wait_bytes, wait.label, wait.since_ms, io_mod.milliTimestamp(), source, hit.entry_id, presentation_shell.layout.cols)) {
-                            inline_wait_row = hit.row;
-                            if (wait.subagents > 0) footer_ctx.background.working_subagents = 0;
-                            if (wait.monitors.count > 0) footer_ctx.background.monitors = 0;
-                        };
-                    }
+                const live_row_shows_wait = !solved_plan.activity_band.isEmpty() and
+                    footer_measurement != null and
+                    footer_measurement.?.live_row != null and
+                    footer_measurement.?.live_row.?.kind == .waiting_on;
+                if (live_row_shows_wait) {
+                    footer_ctx.background.working_subagents -|= footer_ctx.idle_wait.subagents;
+                    footer_ctx.background.monitors -|= footer_ctx.idle_wait.monitors;
                 }
                 if (footer_measurement) |*measurement| {
                     footer_frame = try surface_frame.prepareMeasuredSurfaceFooterFrameForPlan(
@@ -2442,8 +2446,6 @@ pub fn Runtime(comptime App: type) type {
                 .prepared_transcript = if (prepared_transcript) |*prepared| prepared else null,
                 .footer_frame = &footer_frame,
                 .activity_result = .{ .painted = false },
-                .inline_wait_row = inline_wait_row,
-                .inline_wait_bytes = inline_wait_bytes.items,
             };
             const document_append = if (transcript_transition) |*transition|
                 transition.document_append
@@ -2454,7 +2456,6 @@ pub fn Runtime(comptime App: type) type {
                     .paint => .paint,
                     .retain_committed => |retained| .{ .retain = retained },
                 } else .paint;
-            if (inline_wait_row != 0 or presentation_shell.shimmer_is_overlay) transcript_body = .paint;
             const pending_preview_overlaps_flow = pending_submission_card and if (prepared_transcript) |prepared|
                 pending_card.?.overlaps_flow_endpoint(prepared.cursor.cursor_col)
             else
@@ -2673,7 +2674,10 @@ pub fn Runtime(comptime App: type) type {
                 );
                 presentation_shell.recordCommittedPrimaryCleanupOffset();
                 presentation_shell.shimmer_active = frame_ctx.activity_result.painted;
-                presentation_shell.shimmer_is_overlay = inline_wait_row != 0;
+                presentation_shell.live_row_beat_clock = if (frame_ctx.activity_result.painted and footer_frame.live_row != null and footer_frame.live_row.?.kind == .waiting_on)
+                    footer_frame.live_row.?.beat_clock
+                else
+                    null;
                 presentation_shell.loading_marker_active = footer_frame.composed.loading_marker_visible;
                 if (scroll_plan.remaining_inline_advance_rows > 0) {
                     presentation_shell.markTranscriptDirty();
@@ -3351,41 +3355,6 @@ fn transcriptAreaBeforePendingTail(
     return .{ .top = area.top, .bottom = area.top + canonical_rows - 1 };
 }
 
-fn findInlineWaitSummary(rows: []const render_engine.transcript_blocks.RowProvenance, band: render_engine.paint_plan.FrameBand) ?struct { row: u16, entry_id: u32 } {
-    var i = rows.len;
-    while (i > 0) : (i -= 1) {
-        const r = rows[i - 1];
-        if (!band.containsRow(r.row) or r.source == .block_separator) continue;
-        if (r.source != .entry) return null;
-        const e = r.source.entry;
-        if (e.entry_class == .system_notice or e.entry_class == .error_notice or e.entry_class == .context_notice) continue;
-        if (e.entry_class != .turn_summary) return null;
-        if ((i > 1 and rows[i - 2].source == .entry and rows[i - 2].source.entry.entry_id == e.entry_id) or (i < rows.len and rows[i].source == .entry and rows[i].source.entry.entry_id == e.entry_id)) return null;
-        return .{ .row = r.row, .entry_id = e.entry_id };
-    }
-    return null;
-}
-
-fn formatInlineWaitRow(alloc: std.mem.Allocator, out: *std.ArrayList(u8), label: []const u8, since_ms: i64, now_ms: i64, source: *const transcript_runtime.TranscriptPreparationSource, entry_id: u32, cols: u16) !bool {
-    var summary: []const u8 = "";
-    var j = @min(source.line_provenance.len, source.hard_line_starts.len);
-    while (j > 0) : (j -= 1) if (source.line_provenance[j - 1] == .entry and source.line_provenance[j - 1].entry.entry_id == entry_id) {
-        const ref = render_engine.viewport_selection.hardLineRefAt(.{ .starts = source.hard_line_starts, .ends_with_newline = source.hard_lines_end_with_newline }, source.bytes.len, j - 1);
-        summary = source.bytes[ref.start .. ref.start + ref.len];
-        break;
-    };
-    if (summary.len == 0) return false;
-    var trim: usize = 0;
-    while (trim < summary.len) {
-        if (summary[trim] == 0x1b) trim = display_width.ansiSequenceEnd(summary, trim) else if (summary[trim] == ' ') trim += 1 else break;
-    }
-    const lit = activity_status.activityBlinkVisible(.{ .turn_started_ms = since_ms }, now_ms) orelse true;
-    const raw = try std.mem.concat(alloc, u8, &.{ if (lit) ui_render.accent_style else "", if (lit) "•" else " ", if (lit) ui_render.reset_style else "", ui_render.permission_auto_style, if (std.mem.startsWith(u8, label, "•")) label["•".len..] else label, ui_render.dim_style, if (trim < summary.len) " · " else "", summary[trim..], ui_render.reset_style });
-    defer alloc.free(raw);
-    try footer_row_text.appendClippedEllipsized(alloc, out, raw, cols);
-    return true;
-}
-
 fn FramePaintContext(comptime App: type) type {
     return struct {
         app: *App,
@@ -3394,8 +3363,6 @@ fn FramePaintContext(comptime App: type) type {
         prepared_transcript: ?*const transcript_painter.PreparedTranscriptSurfacePaint,
         footer_frame: *const surface_frame.SurfaceFooterFrame,
         activity_result: render_engine.paint_plan.ActivityPaintResult,
-        inline_wait_row: u16,
-        inline_wait_bytes: []const u8,
 
         fn paintBody(ctx: *anyopaque, surface: *render_engine.frame_surface.FrameSurface) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
@@ -3405,7 +3372,6 @@ fn FramePaintContext(comptime App: type) type {
                     if (self.prepared_transcript) |prepared| {
                         try self.presentation_shell.paintPreparedTranscriptIntoSurface(self.app.alloc, surface, prepared);
                     }
-                    if (self.inline_wait_row != 0) _ = try surface.writeAnsiBandNoWrap(self.inline_wait_row, 1, self.inline_wait_bytes, .transcript, .same_owner);
                 },
                 .none => {},
             }

@@ -964,10 +964,7 @@ pub const Runtime = struct {
     /// the row of a failure the turn ended on says why (RULES A1). `fx ask`
     /// shows no turn summary, so the mark paints nothing.
     fn markTurnEnd(self: *Runtime) !void {
-        const bytes = try self.alloc.dupe(u8, "\n");
-        errdefer self.alloc.free(bytes);
-        const entry_id = try self.shell.appendRawBytesEntryClassifiedAt(self.alloc, bytes, .turn_summary, io_mod.milliTimestamp());
-        _ = self.shell.hideEntryInline(entry_id);
+        try self.shell.appendTurnEndMark(self.alloc, io_mod.milliTimestamp());
     }
 
     pub fn pushNotice(self: *Runtime, notice: types.SemanticNotice) !void {

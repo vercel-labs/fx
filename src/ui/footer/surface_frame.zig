@@ -1289,7 +1289,6 @@ test "a waiting prompt's first frame paints its bullet whatever animation phase 
     // A prompt sent while "Waiting on 1 subagent" was animating, at a phase
     // in the bullet's off half. Its clock starts at that Enter.
     var ctx = surfaceTestContext(&input);
-    ctx.pending_prompt_activity = true;
     ctx.waiting_clock = .{ .started_ms = 20_000 };
     ctx.now_ms = 20_000;
     ctx.shimmer_pos = 4;

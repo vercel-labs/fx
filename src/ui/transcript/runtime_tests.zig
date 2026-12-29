@@ -8226,14 +8226,14 @@ test "a recorded write that fails an allocation keeps the shimmer and the untrim
     runtime.notebook.transcript.shrinkAndFree(alloc, runtime.notebook.transcript.items.len);
     runtime.notebook.transcript_cache_origin_untrimmed = true;
     runtime.shimmer_active = true;
-    runtime.shimmer_is_overlay = true;
+    runtime.live_row_beat_clock = .{ .started_ms = 500 };
 
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
     try std.testing.expectError(error.OutOfMemory, runtime.writeTranscriptBytes(failing.allocator(), &metrics, "MORE\n", true));
     try std.testing.expectEqualStrings("EARLIER_LINE\n", runtime.notebook.transcript.items);
     try std.testing.expect(runtime.notebook.transcript_cache_origin_untrimmed);
     try std.testing.expect(runtime.shimmer_active);
-    try std.testing.expect(runtime.shimmer_is_overlay);
+    try std.testing.expectEqual(@as(?i64, 500), if (runtime.live_row_beat_clock) |c| c.started_ms else null);
 }
 
 test "a streamed reply chunk that fails an allocation changes nothing" {
@@ -16551,4 +16551,47 @@ test "empty view replay defers settle frame while full transcript open request i
         try std.testing.expect(!transition2.history_catchup_pending);
         try std.testing.expect(!transition2.history_settle_pending);
     }
+}
+
+test "pending turn summary holds hidden mark, survives flush OOM, swaps with slot, and clears on clearTranscript" {
+    const alloc = std.testing.allocator;
+    const tb = @import("../render_engine/transcript_blocks.zig");
+    var runtime: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22 } };
+    defer runtime.deinit(alloc);
+
+    try runtime.holdTurnSummary(alloc, .{ .completed_at_ms = 500, .turn_duration_ms = 2_000 }, false);
+    try std.testing.expectEqual(@as(usize, 1), runtime.notebook.entries.items.len);
+    const mark = runtime.notebook.entries.items[0].raw_bytes;
+    try std.testing.expect(tb.isTurnEndMark(mark));
+    runtime.pending_turn_summary.?.recap = .{ .text = try alloc.dupe(u8, "Ran 1 command · ") };
+
+    // Pre-commit OOM keeps pending_turn_summary intact without leaking or duplicating.
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, runtime.flushPendingTurnSummary(failing.allocator()));
+    try std.testing.expect(runtime.pending_turn_summary != null);
+    try std.testing.expectEqual(@as(usize, 1), runtime.notebook.entries.items.len);
+
+    // Slot swap isolates pending_turn_summary per transcript.
+    var slot: transcript_runtime.TranscriptSlot = undefined;
+    TranscriptRuntime.initSlotInto(&slot);
+    defer TranscriptRuntime.deinitSlot(&slot, alloc);
+    runtime.swapSlot(&slot);
+    try std.testing.expect(runtime.pending_turn_summary == null);
+    try std.testing.expect(slot.pending_turn_summary != null);
+    runtime.swapSlot(&slot);
+
+    // Flushing writes once and leaves pending_turn_summary null.
+    try std.testing.expect(try runtime.flushPendingTurnSummary(alloc));
+    try std.testing.expect(runtime.pending_turn_summary == null);
+    try std.testing.expect(!try runtime.flushPendingTurnSummary(alloc));
+    try std.testing.expectEqual(@as(usize, 2), runtime.notebook.entries.items.len);
+    const visible = runtime.notebook.entries.items[1].raw_bytes;
+    try std.testing.expect(!tb.isTurnEndMark(visible));
+    try std.testing.expectEqualStrings("Ran 1 command · ", visible.turn_recap.text);
+
+    // clearTranscript frees any held summary.
+    try runtime.holdTurnSummary(alloc, .{ .turn_duration_ms = 1_000 }, true);
+    runtime.pending_turn_summary.?.recap = .{ .text = try alloc.dupe(u8, "Old · ") };
+    runtime.clearTranscript(alloc);
+    try std.testing.expect(runtime.pending_turn_summary == null);
 }

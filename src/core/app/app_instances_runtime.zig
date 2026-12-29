@@ -159,8 +159,6 @@ pub const State = struct {
     startup_count: usize = 1,
     /// Backs the footer's agent indicator, which can hold a subagent's label.
     label_buf: [192]u8 = undefined,
-    /// Backs the "Waiting on ..." activity row for subagents and monitors.
-    subagent_wait_buf: [160]u8 = undefined,
     /// Whether the first instance, kept in `App.main_agent`, still runs. It
     /// closes like any other and stays closed.
     first_open: bool = true,
@@ -192,7 +190,6 @@ pub const State = struct {
         inline for (state_info.field_names, state_info.field_types, state_info.field_attrs) |field_name, field_type, field_attrs| {
             if (comptime std.mem.eql(u8, field_name, "agents_menu") or
                 std.mem.eql(u8, field_name, "label_buf") or
-                std.mem.eql(u8, field_name, "subagent_wait_buf") or
                 std.mem.eql(u8, field_name, "group_id")) continue;
             @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
         }

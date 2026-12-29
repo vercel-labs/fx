@@ -2583,7 +2583,7 @@ const App = struct {
             .render_pending = render_pending,
             .animation_visible = self.shell.render_requests.animation_visible,
             .pacer_pending = self.pacer.hasPending(),
-            .agent_active = self.anyAgentLoopActive(),
+            .agent_active = self.anyAgentLoopActive() or AgentsAppRuntime.pendingSummaryAwaitsHost(self),
             .herdr_pending = self.herdr.hasQueuedReports(),
             .input_pending = self.terminal_input_runtime.hasPendingTerminalInput() or
                 self.terminal_input_runtime.native_clear_probe.active() or
@@ -3174,6 +3174,10 @@ const App = struct {
         user_prompt_already_presented: bool,
     ) !bool {
         // The user submitted it: `finalizePendingSubmission` is its only caller.
+        if (!agent.stream.active and agent == self.screenAgent()) {
+            // Best-effort: `begin_*` retries the flush before writing the prompt on OOM.
+            _ = self.shell.flushPendingTurnSummary(self.alloc) catch {};
+        }
         var queued = try self.snapshotPrompt(
             agent,
             prompt,
@@ -5466,6 +5470,7 @@ const App = struct {
         AgentsAppRuntime.noteFinishedTurns(self);
         self.releaseHeldNotifications();
         AgentsAppRuntime.settleChildRuns(self);
+        AgentsAppRuntime.reconcilePendingTurnSummaries(self);
         AgentsAppRuntime.settleLentQuestion(self);
         AgentsAppRuntime.settleModelChoiceTarget(self);
         AgentsAppRuntime.settleSignInTarget(self);
@@ -5778,9 +5783,9 @@ const App = struct {
         return AgentsAppRuntime.workingCount(self);
     }
 
-    /// The activity row while the agent on screen waits on its subagents.
-    pub fn subagentWaitStatus(self: *App) app_agents_runtime.SubagentWait {
-        return AgentsAppRuntime.subagentWaitStatus(self);
+    /// Idle wait snapshot while the agent on screen waits on its subagents or monitors.
+    pub fn subagentWaitAt(self: *App, now_ms: i64) @import("core/output/activity_status.zig").IdleWait {
+        return AgentsAppRuntime.subagentWaitAt(self, now_ms);
     }
 
     fn tickAgentWorkerOnce(
@@ -22058,7 +22063,10 @@ test "main's waiting row holds its place until the turn a subagent's message sta
     try app.shell.initBacking(alloc);
     try app.shell.enableShadowVt(alloc);
     _ = try app.shell.appendRawTranscriptEntryClassified(alloc, text_utils.repeat("previous answer\n", 12), .unknown_raw);
-    _ = try app.shell.appendRawTranscriptEntryClassified(alloc, "  6m 25s (↑14 ↓30k)", .turn_summary);
+    try app.shell.holdTurnSummary(alloc, .{
+        .turn_duration_ms = (6 * 60 + 25) * std.time.ms_per_s,
+        .token_progress = .{ .input_tokens = 14, .output_tokens = 30_000 },
+    }, false);
 
     // Astra is main's own subagent and still works.
     const astra = try addTestChildAgent(&app, "astra");
@@ -33668,10 +33676,12 @@ test "monitor activity: VT grid renders single and mixed wait rows, switchKey fo
     try app.shell.initBacking(alloc);
     try app.shell.enableShadowVt(alloc);
 
-    // 1. Reminder alone produces no waiting row and keeps "1 monitor" on the bottom status line.
+    // 1. Reminder alone produces no waiting row and keeps "1 reminder" on the bottom status line.
     const rem_id = try app.main_agent.monitors.start(alloc, .{ .label = "daily", .prompt = "Check CI", .every = "1d" }, .{ .reminder = "" }, 999_000 - 86_400_000);
     defer alloc.free(rem_id);
-    try std.testing.expectEqualStrings("", app.subagentWaitStatus().label);
+    const rem_wait = app.subagentWaitAt(io_mod.milliTimestamp());
+    try std.testing.expect(!rem_wait.active());
+    try std.testing.expectEqual(@as(usize, 1), rem_wait.reminders);
     try std.testing.expect(!app.runWorkBesidesScreen());
     try std.testing.expect(!app.monitorsRunning());
 
@@ -33695,21 +33705,26 @@ test "monitor activity: VT grid renders single and mixed wait rows, switchKey fo
         .execution = .{ .turn_summary = .{ .completed_at_ms = now_ms - 3 * std.time.ms_per_s } },
     } });
 
-    const single_wait = app.subagentWaitStatus();
-    try std.testing.expectEqual(1, single_wait.monitors.count);
-    try std.testing.expect(std.mem.startsWith(u8, single_wait.label, "• Waiting on 1 monitor (18m4"));
-    try std.testing.expect(std.mem.endsWith(u8, single_wait.label, ")"));
-    try std.testing.expect(std.mem.find(u8, single_wait.label, "to view") == null);
+    const single_wait = app.subagentWaitAt(now_ms);
+    try std.testing.expectEqual(@as(usize, 1), single_wait.monitors);
+    try std.testing.expectEqual(@as(usize, 0), single_wait.subagents);
+    try std.testing.expectEqual(app.main_agent.monitors.items.items[1].started_at_ms, single_wait.since_ms);
 
-    // Without a turn summary row yet, the monitor count falls back to the hint row.
+    // Even without a held turn summary, the live wait row renders in the activity band and clears the duplicate hint count.
     try flushFrameForTest(&app);
-    const fallback_screen = try screenRowsForTest(alloc, &app);
-    defer alloc.free(fallback_screen);
-    try std.testing.expect(std.mem.find(u8, fallback_screen, "Waiting on") == null);
-    try std.testing.expect(std.mem.find(u8, fallback_screen, "1 monitor") != null);
+    const bare_screen = try screenRowsForTest(alloc, &app);
+    defer alloc.free(bare_screen);
+    try std.testing.expect(std.mem.find(u8, bare_screen, "* Waiting on 1 monitor (18m4") != null);
+    const bare_hint_start = std.mem.find(u8, bare_screen, "run /login · ask").?;
+    const bare_hint_end = std.mem.findPos(u8, bare_screen, bare_hint_start, "\n") orelse bare_screen.len;
+    try std.testing.expect(std.mem.find(u8, bare_screen[bare_hint_start..bare_hint_end], "1 monitor") == null);
+    try std.testing.expect(std.mem.find(u8, bare_screen[bare_hint_start..bare_hint_end], "1 reminder") != null);
 
-    // With a turn summary row, the wait prefix is hosted inline and removes duplicate hint counts.
-    _ = try app.shell.appendRawTranscriptEntryClassified(alloc, "  3s (↑1 ↓2)", .turn_summary);
+    // With a held turn summary, the live row appends it dimmed and keeps the hint count cleared.
+    try app.shell.holdTurnSummary(alloc, .{
+        .turn_duration_ms = 3 * std.time.ms_per_s,
+        .token_progress = .{ .input_tokens = 1, .output_tokens = 2 },
+    }, false);
     try flushFrameForTest(&app);
     const mon_screen = try screenRowsForTest(alloc, &app);
     defer alloc.free(mon_screen);
@@ -33722,14 +33737,12 @@ test "monitor activity: VT grid renders single and mixed wait rows, switchKey fo
     try std.testing.expect(std.mem.find(u8, mon_screen[mon_hint_start..mon_hint_end], "1 reminder") != null);
     try std.testing.expect(std.mem.endsWith(u8, mon_screen[mon_hint_start..mon_hint_end], "main ↓"));
 
-    // 3. Typing a draft keeps the wait label free of key hints while the footer shows ctrl+x.
+    // 3. Typing a draft keeps the wait snapshot active.
     try app.input_runtime.edit_state.input.appendSlice(alloc, "hello");
-    const draft_wait = app.subagentWaitStatus();
-    try std.testing.expect(std.mem.endsWith(u8, draft_wait.label, ")"));
-    try std.testing.expect(std.mem.find(u8, draft_wait.label, "to view") == null);
+    try std.testing.expectEqual(@as(usize, 1), app.subagentWaitAt(now_ms).monitors);
     app.input_runtime.edit_state.input.clearRetainingCapacity();
 
-    // 4. Mixed: working subagent + active monitor shows combined inline row and zeroes both hint counts.
+    // 4. Mixed: working subagent + active monitor shows combined live row and subtracts both hint counts.
     const astra = try addTestChildAgent(&app, "astra");
     defer astra.agent.session.agent.history.deinit(alloc);
     var owner_host = quietTestHost();
@@ -33742,11 +33755,9 @@ test "monitor activity: VT grid renders single and mixed wait rows, switchKey fo
     astra.agent.worker.worker_processing = true;
     defer astra.agent.worker.worker_processing = false;
 
-    const mixed_wait = app.subagentWaitStatus();
-    try std.testing.expectEqual(1, mixed_wait.subagents);
-    try std.testing.expectEqual(1, mixed_wait.monitors.count);
-    try std.testing.expect(std.mem.startsWith(u8, mixed_wait.label, "• Waiting on 1 subagent and 1 monitor (18m4"));
-    try std.testing.expect(std.mem.endsWith(u8, mixed_wait.label, ")"));
+    const mixed_wait = app.subagentWaitAt(now_ms);
+    try std.testing.expectEqual(@as(usize, 1), mixed_wait.subagents);
+    try std.testing.expectEqual(@as(usize, 1), mixed_wait.monitors);
 
     try flushFrameForTest(&app);
     const mixed_screen = try screenRowsForTest(alloc, &app);
@@ -33783,7 +33794,7 @@ test "monitor activity: VT grid renders single and mixed wait rows, switchKey fo
     // 6. Clearing the stream monitor leaves only the reminder: wait row clears.
     try std.testing.expect(app.main_agent.monitors.remove(mon_id));
     astra.agent.worker.worker_processing = false;
-    try std.testing.expectEqualStrings("", app.subagentWaitStatus().label);
+    try std.testing.expect(!app.subagentWaitAt(now_ms).active());
     try std.testing.expect(!app.runWorkBesidesScreen());
     try std.testing.expect(!app.monitorsRunning());
 }
@@ -33846,7 +33857,7 @@ test "monitor activity: per-run routing for child view, multi-instance isolation
     try std.testing.expect(app.runWorkBesidesScreen());
     try std.testing.expect(app.runWorkGoing());
     try std.testing.expect(app.monitorsRunning());
-    try std.testing.expectEqualStrings("", app.subagentWaitStatus().label);
+    try std.testing.expect(!app.subagentWaitAt(io_mod.milliTimestamp()).active());
 
     // Switching to second top-level instance does NOT leak main's monitor state,
     // and main does NOT get marked finished_unseen prematurely while monitoring.
@@ -33859,7 +33870,7 @@ test "monitor activity: per-run routing for child view, multi-instance isolation
     try std.testing.expect(!app.runWorkBesidesScreen());
     try std.testing.expect(!app.runWorkGoing());
     try std.testing.expect(!app.monitorsRunning());
-    try std.testing.expectEqualStrings("", app.subagentWaitStatus().label);
+    try std.testing.expect(!app.subagentWaitAt(io_mod.milliTimestamp()).active());
     // Process-wide Herdr busiest still reflects fx 1 monitoring.
     try std.testing.expectEqual(app_agents_runtime.Busiest.working, App.AgentsAppRuntime.busiest(&app));
 
@@ -34564,6 +34575,17 @@ const InlineWaitFx = struct {
         self.app.main_agent.session.agent.history.clearRetainingCapacity();
         try self.app.main_agent.session.agent.history.append(alloc, .{ .assistant = .{ .user = .{ .text = @constCast("run") }, .assistant = @constCast("ok"), .execution = .{ .turn_summary = .{ .completed_at_ms = io_mod.milliTimestamp() - elapsed_s * std.time.ms_per_s } } } });
     }
+    fn holdSummary(self: *InlineWaitFx, alloc: Allocator, summary: types.TurnSummary, recap: ?[]const u8) !void {
+        try self.app.shell.holdTurnSummary(alloc, summary, false);
+        if (recap) |text| {
+            var pending = &self.app.shell.pending_turn_summary.?;
+            if (pending.recap == .text) alloc.free(pending.recap.text);
+            pending.recap = .{ .text = try alloc.dupe(u8, text) };
+        }
+    }
+    fn activityRow(self: *InlineWaitFx) ?u16 {
+        return self.app.shell.committed_frame_layout.activity_row;
+    }
     fn summaryRow(self: *InlineWaitFx) ?u16 {
         const prov = self.app.shell.committedRowProvenance();
         var i = prov.len;
@@ -34572,9 +34594,7 @@ const InlineWaitFx = struct {
             if (r.row == 0 or r.row > self.app.shell.layout.content_bottom or r.source == .block_separator) continue;
             if (r.source != .entry) return null;
             const e = r.source.entry;
-            if (e.entry_class == .system_notice or e.entry_class == .error_notice or e.entry_class == .context_notice) continue;
             if (e.entry_class != .turn_summary) return null;
-            if ((i > 1 and prov[i - 2].source == .entry and prov[i - 2].source.entry.entry_id == e.entry_id) or (i < prov.len and prov[i].source == .entry and prov[i].source.entry.entry_id == e.entry_id)) return null;
             return r.row;
         }
         return null;
@@ -34613,53 +34633,66 @@ const InlineWaitFx = struct {
     }
 };
 
-test "inline idle wait hosts on turn summary across sizes, all approved texts, and zero scrollback clears" {
+test "inline idle wait hosts live row in activity band across sizes, holds summary, and writes zero scrollback clears" {
     const alloc = std.testing.allocator;
-    const summary = "  Ran 4 commands · 42s (↑11 ↓2.5k)";
+    const summary: types.TurnSummary = .{
+        .turn_duration_ms = 42 * std.time.ms_per_s,
+        .token_progress = .{ .input_tokens = 11, .output_tokens = 2_500 },
+    };
+    const recap = "Ran 4 commands · ";
+    const finished = "  Ran 4 commands · 42s (↑11 ↓2.5k)";
     for ([_]bool{ false, true }) |tall| for ([_][2]u16{ .{ 155, 79 }, .{ 80, 24 }, .{ 80, 10 } }) |sz| {
         var fx: InlineWaitFx = .{};
         try fx.init(alloc, sz[0], sz[1]);
         defer fx.deinit(alloc);
         if (tall) _ = try fx.app.shell.appendRawTranscriptEntryClassified(alloc, text_utils.repeat("reply\n", 90), .unknown_raw);
-        _ = try fx.app.shell.appendRawTranscriptEntryClassified(alloc, summary, .turn_summary);
+        const a1 = try fx.addChild("a1", true);
         try fx.seedHistory(alloc, 30);
-        const a1 = try fx.addChild("a1", false);
+        try fx.holdSummary(alloc, summary, recap);
         try flushFrameForTest(&fx.app);
-        const base_row = fx.summaryRow() orelse return error.TestUnexpectedResult;
+        const act_row = fx.activityRow() orelse return error.TestUnexpectedResult;
         const base_footer = fx.app.shell.committed_frame_layout.footer_area;
         try std.testing.expectEqual(@as(u16, 3), base_footer.height());
+        try std.testing.expectEqual(@as(u16, 1), fx.app.shell.committed_frame_layout.activity_rows);
         if (tall) try std.testing.expectEqual(sz[1], base_footer.bottom) else try std.testing.expect(base_footer.bottom < sz[1]);
-        _ = try fx.drain3J();
-
-        a1.agent.worker.worker_processing = true;
-        try flushFrameForTest(&fx.app);
-        try fx.expectRow(base_row, "* Waiting on 1 subagent (30s) · Ran 4 commands · 42s (↑11 ↓2.5k)");
-        try std.testing.expect(std.mem.find(u8, fx.app.subagentWaitStatus().label, "to view") == null);
-        try std.testing.expectEqual(@as(u16, 0), fx.app.shell.committed_frame_layout.activity_rows);
-        try std.testing.expectEqual(base_footer, fx.app.shell.committed_frame_layout.footer_area);
+        try fx.expectRow(act_row, "* Waiting on 1 subagent (30s) · Ran 4 commands · 42s (↑11 ↓2.5k)");
+        if (tall) try std.testing.expectEqualStrings("", try fx.row(act_row - 1));
+        try std.testing.expectEqual(base_footer.top - 2, act_row);
+        try std.testing.expectEqualStrings("", try fx.row(base_footer.top - 1));
+        try std.testing.expect(fx.summaryRow() == null);
+        try std.testing.expect(fx.app.shell.live_row_beat_clock != null);
         const wait_hint = try fx.footerRow();
         try std.testing.expect(std.mem.endsWith(u8, wait_hint, "main ↓") and std.mem.find(u8, wait_hint, "subagent") == null);
-        try std.testing.expectEqualStrings("", try fx.row(base_footer.top - 1));
+        _ = try fx.drain3J();
+
         a1.agent.worker.worker_processing = false;
+        App.AgentsAppRuntime.reconcilePendingTurnSummaries(&fx.app);
         try flushFrameForTest(&fx.app);
-        try std.testing.expectEqualStrings(summary, try fx.row(base_row));
+        try std.testing.expectEqual(@as(u16, 0), fx.app.shell.committed_frame_layout.activity_rows);
+        try std.testing.expectEqual(@as(?u16, act_row), fx.summaryRow());
+        try std.testing.expectEqualStrings(finished, try fx.row(act_row));
         try std.testing.expectEqual(base_footer, fx.app.shell.committed_frame_layout.footer_area);
-        try std.testing.expect(!fx.app.shell.shimmer_is_overlay and std.mem.endsWith(u8, try fx.footerRow(), "main ↓"));
+        try std.testing.expect(fx.app.shell.live_row_beat_clock == null and fx.app.shell.pending_turn_summary == null);
+        try std.testing.expect(std.mem.endsWith(u8, try fx.footerRow(), "main ↓"));
         try std.testing.expectEqual(@as(usize, 0), try fx.drain3J());
+
         a1.agent.worker.worker_processing = true;
         if (sz[0] == 155 and tall) {
+            try fx.holdSummary(alloc, summary, recap);
             const a2 = try fx.addChild("a2", true);
             const mid = try fx.app.main_agent.monitors.start(alloc, .{ .label = "w", .command = "sleep 60", .until = null }, .{ .stream = "m1" }, 0);
             defer alloc.free(mid);
             fx.app.main_agent.monitors.items.items[0].started_at_ms = io_mod.milliTimestamp() - 30 * std.time.ms_per_s;
             try flushFrameForTest(&fx.app);
-            try fx.expectRow(base_row, "* Waiting on 2 subagents and 1 monitor (30s) · Ran 4 commands · 42s (↑11 ↓2.5k)");
+            try fx.expectRow(fx.activityRow() orelse return error.TestUnexpectedResult, "* Waiting on 2 subagents and 1 monitor (30s) · Ran 4 commands · 42s (↑11 ↓2.5k)");
             try std.testing.expectEqual(base_footer, fx.app.shell.committed_frame_layout.footer_area);
             const multi_hint = try fx.footerRow();
             try std.testing.expect(std.mem.endsWith(u8, multi_hint, "main ↓") and std.mem.find(u8, multi_hint, "subagent") == null and std.mem.find(u8, multi_hint, "monitor") == null);
-            try fx.resize(alloc, 40, 5);
+            try fx.resize(alloc, 80, 6);
             try flushFrameForTest(&fx.app);
-            try std.testing.expectEqual(fx.summaryRow() != null, try fx.hasWaiting(alloc));
+            try std.testing.expectEqual(@as(u16, 0), fx.app.shell.committed_frame_layout.activity_rows);
+            try std.testing.expect(!try fx.hasWaiting(alloc));
+            try std.testing.expect(std.mem.find(u8, try fx.footerRow(), "2 subagents working") != null);
             a2.agent.worker.worker_processing = false;
             _ = fx.app.main_agent.monitors.remove(mid);
             try fx.resize(alloc, sz[0], sz[1]);
@@ -34672,14 +34705,14 @@ test "inline idle wait hosts on turn summary across sizes, all approved texts, a
     var fx: InlineWaitFx = .{};
     try fx.init(alloc, 80, 12);
     defer fx.deinit(alloc);
-    _ = try fx.app.shell.appendRawTranscriptEntryClassified(alloc, "  42s (↑11 ↓2.5k)", .turn_summary);
+    try fx.holdSummary(alloc, summary, null);
     try fx.seedHistory(alloc, 30);
     _ = try fx.addChild("a", true);
     try flushFrameForTest(&fx.app);
-    try fx.expectRow(fx.summaryRow() orelse return error.TestUnexpectedResult, "* Waiting on 1 subagent (30s) · 42s (↑11 ↓2.5k)");
+    try fx.expectRow(fx.activityRow() orelse return error.TestUnexpectedResult, "* Waiting on 1 subagent (30s) · 42s (↑11 ↓2.5k)");
 }
 
-test "inline idle wait truncates narrow rows, skips notices, stops at cancel, and yields to wait card" {
+test "inline idle wait truncates narrow rows, keeps live row below notices, yields to wait card, and handles exit flush and multi-instance count" {
     const alloc = std.testing.allocator;
     const act = @import("core/output/activity_status.zig");
     for ([_]struct { i64, []const u8 }{ .{ 0, "0s" }, .{ 9, "9s" }, .{ 10, "10s" }, .{ 59, "59s" }, .{ 60, "1m0s" }, .{ 3723, "1h2m3s" } }) |ec| {
@@ -34688,47 +34721,71 @@ test "inline idle wait truncates narrow rows, skips notices, stops at cancel, an
         try act.writeElapsed(&w, ec[0]);
         try std.testing.expectEqualStrings(ec[1], w.buffered());
     }
-    for ([_]struct { u16, []const u8, ?[]const u8 }{ .{ 60, "  Ran 4 commands · 42s (↑11 ↓2.5k)", "* Waiting on 1 subagent (30s) · Ran 4 commands · 42s (↑11 ↓…" }, .{ 40, "  Ran 4 commands · 42s (↑11 ↓2.5k)", "* Waiting on 1 subagent (30s) · Ran 4 c…" }, .{ 30, "  Ran 4 commands · 42s (↑11 ↓2.5k)", null }, .{ 30, "  42s (↑11 ↓2.5k)", "* Waiting on 1 subagent (30s)…" }, .{ 20, "  42s (↑11 ↓2.5k)", "* Waiting on 1 suba…" }, .{ 10, "  42s", "* Waiting…" } }) |nc| {
+    const summary: types.TurnSummary = .{
+        .turn_duration_ms = 42 * std.time.ms_per_s,
+        .token_progress = .{ .input_tokens = 11, .output_tokens = 2_500 },
+    };
+    const bare_summary: types.TurnSummary = .{ .turn_duration_ms = 42 * std.time.ms_per_s };
+    for ([_]struct { u16, types.TurnSummary, ?[]const u8, []const u8 }{
+        .{ 60, summary, "Ran 4 commands · ", "* Waiting on 1 subagent (30s) · Ran 4 commands · 42s (↑11 ↓…" },
+        .{ 40, summary, "Ran 4 commands · ", "* Waiting on 1 subagent (30s) · Ran 4 c…" },
+        .{ 30, summary, "Ran 4 commands · ", "* Waiting on 1 subagent (30s)…" },
+        .{ 30, summary, null, "* Waiting on 1 subagent (30s)…" },
+        .{ 20, summary, null, "* Waiting on 1 suba…" },
+        .{ 10, bare_summary, null, "* Waiting…" },
+    }) |nc| {
         var fx: InlineWaitFx = .{};
         try fx.init(alloc, nc[0], 12);
         defer fx.deinit(alloc);
-        _ = try fx.app.shell.appendRawTranscriptEntryClassified(alloc, nc[1], .turn_summary);
+        try fx.holdSummary(alloc, nc[1], nc[2]);
         try fx.seedHistory(alloc, 30);
         _ = try fx.addChild("a", true);
         try flushFrameForTest(&fx.app);
-        if (nc[2]) |want| try fx.expectRow(fx.summaryRow() orelse return error.TestUnexpectedResult, want) else try std.testing.expect(!try fx.hasWaiting(alloc));
+        try fx.expectRow(fx.activityRow() orelse return error.TestUnexpectedResult, nc[3]);
     }
     var fx: InlineWaitFx = .{};
     try fx.init(alloc, 100, 14);
     defer fx.deinit(alloc);
     const a1 = try fx.addChild("a1", true);
     _ = try fx.app.shell.appendRawTranscriptEntryClassified(alloc, "hi\n", .unknown_raw);
-    try flushFrameForTest(&fx.app);
-    try std.testing.expectEqual(@as(u16, 3), fx.app.shell.committed_frame_layout.footer_area.height());
-    try std.testing.expect(std.mem.endsWith(u8, try fx.footerRow(), "1 subagent working · main ↓"));
-    a1.agent.worker.worker_processing = false;
-    const mid = try fx.app.main_agent.monitors.start(alloc, .{ .label = "w", .command = "sleep 60", .until = null }, .{ .stream = "m1" }, 0);
-    defer alloc.free(mid);
-    try flushFrameForTest(&fx.app);
-    try std.testing.expect(std.mem.endsWith(u8, try fx.footerRow(), "1 monitor · main ↓") and fx.app.main_agent.monitors.remove(mid));
-    a1.agent.worker.worker_processing = true;
-    _ = try fx.app.shell.appendRawTranscriptEntryClassified(alloc, "  42s", .turn_summary);
+    try fx.holdSummary(alloc, bare_summary, null);
     try fx.app.writeDomainNotice(.{ .topic = "monitor", .tone = .neutral, .body = "paused" }, true);
     try fx.seedHistory(alloc, 30);
     try flushFrameForTest(&fx.app);
-    const srow = fx.summaryRow() orelse return error.TestUnexpectedResult;
-    try fx.expectRow(srow, "* Waiting on 1 subagent (30s) · 42s");
+    const act_row = fx.activityRow() orelse return error.TestUnexpectedResult;
+    try fx.expectRow(act_row, "* Waiting on 1 subagent (30s) · 42s");
+    // The mid-wait notice sits strictly above the live row.
+    const screen = try screenRowsForTest(alloc, &fx.app);
+    defer alloc.free(screen);
+    const notice_pos = std.mem.find(u8, screen, "paused") orelse return error.TestUnexpectedResult;
+    const wait_pos = std.mem.find(u8, screen, "Waiting on 1 subagent") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(notice_pos < wait_pos);
     const notice_hint = try fx.footerRow();
     try std.testing.expect(std.mem.endsWith(u8, notice_hint, "main ↓") and std.mem.find(u8, notice_hint, "subagent") == null);
+
+    // Multi-instance: another instance's working subagent remains in the hint row while main's own is subtracted.
+    const second = try addTestInstanceAgent(&fx.app, "second");
+    var second_host = quietTestHost();
+    second.agent.session_persistence.subagent_host = &second_host;
+    const other_child = try addTestChildAgent(&fx.app, "other");
+    other_child.parent_host = &second_host;
+    other_child.agent.worker.worker_processing = true;
+    defer {
+        other_child.agent.worker.worker_processing = false;
+        other_child.parent_host = null;
+        second.agent.session_persistence.subagent_host = null;
+    }
+    try flushFrameForTest(&fx.app);
+    try std.testing.expect(std.mem.find(u8, try fx.footerRow(), "1 subagent working") != null);
+    other_child.agent.worker.worker_processing = false;
+
     const waiter = try fx.addChild("waiter", false);
     waiter.name = try alloc.dupe(u8, "waiter");
     testLiveWait(&fx.app, waiter, testWaitStatus(.rejected, "rejected"));
     App.AgentsAppRuntime.lendPrompt(&fx.app);
     try flushFrameForTest(&fx.app);
-    try std.testing.expect(std.mem.find(u8, try fx.row(srow), "Waiting on") == null);
+    try std.testing.expectEqual(@as(u16, 0), fx.app.shell.committed_frame_layout.activity_rows);
     const card_hint = try fx.footerRow();
-    // The card draws the question hint row in place of the status line, with
-    // the subagent that waits named on the right.
     try std.testing.expect(std.mem.startsWith(u8, card_hint, "1–5 choose now    ↑↓ options    enter answer    esc cancel"));
     try std.testing.expect(std.mem.endsWith(u8, card_hint, "waiter asks"));
     for (card_hint["1–5 choose now    ↑↓ options    enter answer    esc cancel".len .. card_hint.len - "waiter asks".len]) |byte| {
@@ -34737,9 +34794,14 @@ test "inline idle wait truncates narrow rows, skips notices, stops at cancel, an
     _ = waiter.screen.transcript.notebook.worker_status.clear();
     App.AgentsAppRuntime.settleLentWaitCard(&fx.app);
     waiter.agent.worker.worker_processing = false;
-    _ = try fx.app.shell.appendRawTranscriptEntryClassified(alloc, "  Cancelled", .turn_cancellation);
-    try flushFrameForTest(&fx.app);
-    try std.testing.expect(std.mem.find(u8, try fx.row(srow), "Waiting on") == null and std.mem.endsWith(u8, try fx.footerRow(), "1 subagent working · main ↓"));
+
+    // Exit flush writes the held summary and suppresses the live wait row even while a1 still works.
+    App.RenderAppRuntime.flushOwedTranscriptForExit(&fx.app, flushFrameForTest);
+    try std.testing.expect(fx.app.shell.pending_turn_summary == null);
+    try std.testing.expect(!fx.app.shell.suppress_idle_wait);
+    try std.testing.expect(!try fx.hasWaiting(alloc));
+    try std.testing.expect(fx.summaryRow() != null);
+
     var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
     var run = try testChildRun(alloc, &resolver, false, null);
     var comp: agents.ChildRunCompletion = .{};
@@ -34749,10 +34811,11 @@ test "inline idle wait truncates narrow rows, skips notices, stops at cancel, an
     try App.AgentsAppRuntime.installChildRun(&fx.app, a1, run);
     try flushFrameForTest(&fx.app);
     App.AgentsAppRuntime.settleChildRuns(&fx.app);
+    App.AgentsAppRuntime.reconcilePendingTurnSummaries(&fx.app);
     try std.testing.expect(comp.result() == .completed and fx.app.shell.render_requests.hasReason(.footer));
 }
 
-test "inline idle wait fuzz: fixed seed preserves single-row width, constant height, and one-place hint" {
+test "inline idle wait fuzz: fixed seed preserves single-row width, one-place hint, and zero scrollback clears" {
     const alloc = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(20261228);
     const rand = prng.random();
@@ -34762,33 +34825,22 @@ test "inline idle wait fuzz: fixed seed preserves single-row width, constant hei
         const subs: usize = if (ci == 0) 1 else rand.intRangeAtMost(usize, 0, 10);
         const mons: usize = if (ci == 0) 0 else rand.intRangeAtMost(usize, 0, 5);
         const elapsed_s: i64 = if (ci == 0) 30 else rand.intRangeAtMost(i64, 0, 7200);
-        const slen: usize = if (ci == 0) 3 else rand.intRangeAtMost(usize, 0, 200);
+        const has_summary = ci == 0 or rand.boolean();
         const busy = ci != 0 and rand.boolean();
         const card = ci != 0 and rand.boolean();
         var fx: InlineWaitFx = .{};
         try fx.init(alloc, cols, rows);
         defer fx.deinit(alloc);
-        if (ci == 0 or rand.boolean()) {
-            const body = try alloc.alloc(u8, 2 + slen);
-            defer alloc.free(body);
-            @memcpy(body[0..2], "  ");
-            @memset(body[2..], 'x');
-            _ = try fx.app.shell.appendRawTranscriptEntryClassified(alloc, body, .turn_summary);
+        if (has_summary) {
+            try fx.holdSummary(alloc, .{ .turn_duration_ms = 42 * std.time.ms_per_s }, if (ci == 0) "Ran 1 command · " else null);
         }
         if (rand.boolean()) try fx.app.writeDomainNotice(.{ .topic = "t", .tone = .neutral, .body = "note" }, true);
         try fx.seedHistory(alloc, elapsed_s);
         var children: [10]*app_agents_runtime.ChildAgent = undefined;
         for (0..subs) |i| {
             var ib: [8]u8 = undefined;
-            children[i] = try fx.addChild(try std.mem.print(&ib, "s{d}", .{i}), false);
+            children[i] = try fx.addChild(try std.mem.print(&ib, "s{d}", .{i}), true);
         }
-        try flushFrameForTest(&fx.app);
-        const base_row = fx.summaryRow();
-        const base_footer = fx.app.shell.committed_frame_layout.footer_area;
-        const base_text = if (base_row) |r| try alloc.dupe(u8, try fx.row(r)) else null;
-        defer if (base_text) |t| alloc.free(t);
-        _ = try fx.drain3J();
-        for (0..subs) |i| children[i].agent.worker.worker_processing = true;
         var mids: [5][]u8 = undefined;
         for (0..mons) |i| {
             var ib: [8]u8 = undefined;
@@ -34799,31 +34851,480 @@ test "inline idle wait fuzz: fixed seed preserves single-row width, constant hei
         fx.app.main_agent.stream.active = busy;
         fx.app.main_agent.wait_card_prompt.active = card;
         try flushFrameForTest(&fx.app);
-        const label = fx.app.subagentWaitStatus().label;
+        _ = try fx.drain3J();
         const hint = try alloc.dupe(u8, try fx.footerRow());
         defer alloc.free(hint);
         try std.testing.expect(display_width.visibleWidthIgnoringAnsi(hint) <= cols and std.mem.findScalar(u8, hint, '\n') == null);
         const hint_cnt = std.mem.find(u8, hint, "subagent") != null or std.mem.find(u8, hint, "monitor") != null;
-        if (subs + mons > 0 and !busy and !card and base_row != null) {
-            try std.testing.expectEqual(@as(u16, 0), fx.app.shell.committed_frame_layout.activity_rows);
-            try std.testing.expectEqual(base_footer, fx.app.shell.committed_frame_layout.footer_area);
-            if (ci == 0) try fx.expectRow(base_row.?, "* Waiting on 1 subagent (30s) · xxx");
-            const line = try fx.row(base_row.?);
-            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= cols and !hint_cnt);
-            const full_w = display_width.visibleWidthIgnoringAnsi(label) + (if (slen > 0) 3 + slen else 0);
-            if (cols >= 2 and label.len > 0 and full_w > cols) try std.testing.expect(std.mem.endsWith(u8, line, "…"));
-            if (cols >= 32) try std.testing.expect(std.mem.endsWith(u8, hint, "main ↓"));
-        } else if (subs + mons > 0 and !card and cols >= 64) try std.testing.expect(hint_cnt);
-        try std.testing.expect(std.mem.find(u8, label, "to view") == null);
+        if (subs + mons > 0 and !busy and !card) {
+            if (fx.activityRow()) |ar| {
+                try std.testing.expectEqual(@as(u16, 1), fx.app.shell.committed_frame_layout.activity_rows);
+                try std.testing.expect(!hint_cnt);
+                try std.testing.expect(fx.app.shell.live_row_beat_clock != null);
+                const line = try fx.row(ar);
+                try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= cols);
+                if (ci == 0) try fx.expectRow(ar, "* Waiting on 1 subagent (30s) · Ran 1 command · 42s");
+                if (cols >= 32) try std.testing.expect(std.mem.endsWith(u8, hint, "main ↓"));
+            } else if (cols >= 64) {
+                try std.testing.expect(hint_cnt);
+            }
+        } else if (subs + mons > 0 and !card and cols >= 64) {
+            try std.testing.expect(hint_cnt);
+        }
         for (0..subs) |i| children[i].agent.worker.worker_processing = false;
         for (0..mons) |i| _ = fx.app.main_agent.monitors.remove(mids[i]);
         fx.app.main_agent.stream.active = false;
         fx.app.main_agent.wait_card_prompt.active = false;
+        App.AgentsAppRuntime.reconcilePendingTurnSummaries(&fx.app);
         try flushFrameForTest(&fx.app);
-        if (!busy and !card) {
-            if (base_row) |r| try std.testing.expectEqualStrings(base_text.?, try fx.row(r));
-            try std.testing.expectEqual(@as(usize, 0), try fx.drain3J());
-        }
-        try std.testing.expect(!fx.app.shell.shimmer_is_overlay);
+        try std.testing.expect(fx.app.shell.pending_turn_summary == null);
+        try std.testing.expect(fx.app.shell.live_row_beat_clock == null);
+        if (!busy and !card) try std.testing.expectEqual(@as(usize, 0), try fx.drain3J());
     }
+}
+
+test "inline idle wait holds summary while own subagent host is busy before takePosts and after settle, without stalling another instance" {
+    const alloc = std.testing.allocator;
+    var fx: InlineWaitFx = .{};
+    try fx.init(alloc, 80, 12);
+    defer fx.deinit(alloc);
+    _ = try fx.app.shell.appendRawTranscriptEntryClassified(alloc, text_utils.repeat("reply\n", 40), .unknown_raw);
+    const summary: types.TurnSummary = .{ .turn_duration_ms = 5 * std.time.ms_per_s };
+    const second = try addTestInstanceAgent(&fx.app, "second");
+    var second_host = quietTestHost();
+    second.agent.session_persistence.subagent_host = &second_host;
+    defer second.agent.session_persistence.subagent_host = null;
+
+    // 1. Pre-takePosts: main's host already marked `helper` busy before any ChildAgent exists.
+    defer {
+        for (fx.host.busy.items) |id| alloc.free(id);
+        fx.host.busy.deinit(alloc);
+    }
+    try fx.host.busy.append(alloc, try alloc.dupe(u8, "helper"));
+    try std.testing.expectEqual(@as(usize, 0), App.AgentsAppRuntime.subagentWaitCount(&fx.app));
+    try std.testing.expect(App.AgentsAppRuntime.agentHasActiveWait(&fx.app, &fx.app.main_agent));
+    try std.testing.expect(!App.AgentsAppRuntime.agentHasActiveWait(&fx.app, &second.agent));
+    try std.testing.expect(app_callbacks.Bindings(App).finishPromptPresentation(&fx.app, .{ .summary = summary }) == .committed);
+    try std.testing.expect(fx.app.shell.pending_turn_summary != null);
+    try std.testing.expect(App.AgentsAppRuntime.pendingSummaryAwaitsHost(&fx.app));
+
+    // Reconciling before takePosts keeps the summary held; once the child starts working, the active-poll bridge drops off.
+    App.AgentsAppRuntime.reconcilePendingTurnSummaries(&fx.app);
+    try std.testing.expect(fx.app.shell.pending_turn_summary != null);
+    const helper = try fx.addChild("helper", true);
+    try std.testing.expect(!App.AgentsAppRuntime.pendingSummaryAwaitsHost(&fx.app));
+    // Post-settle, pre-clearBusyLocked gap: child worker stopped while host still marks `helper` busy.
+    helper.agent.worker.worker_processing = false;
+    try std.testing.expect(App.AgentsAppRuntime.pendingSummaryAwaitsHost(&fx.app));
+    App.AgentsAppRuntime.reconcilePendingTurnSummaries(&fx.app);
+    try std.testing.expect(fx.app.shell.pending_turn_summary != null);
+    try flushFrameForTest(&fx.app);
+    _ = try fx.drain3J();
+    try std.testing.expect(fx.summaryRow() == null);
+
+    // 2. Host settles with 0 running children (e.g. failed launch or post-settle teardown): flushes once with exact 1 blank line above composer.
+    alloc.free(fx.host.busy.pop().?);
+    try std.testing.expect(!App.AgentsAppRuntime.agentHasActiveWait(&fx.app, &fx.app.main_agent));
+    try std.testing.expect(!App.AgentsAppRuntime.pendingSummaryAwaitsHost(&fx.app));
+    App.AgentsAppRuntime.reconcilePendingTurnSummaries(&fx.app);
+    try std.testing.expect(fx.app.shell.pending_turn_summary == null);
+    try flushFrameForTest(&fx.app);
+    const srow = fx.summaryRow() orelse return error.TestUnexpectedResult;
+    const footer = fx.app.shell.committed_frame_layout.footer_area;
+    try std.testing.expectEqual(footer.top - 2, srow);
+    try std.testing.expectEqualStrings("", try fx.row(srow - 1));
+    try std.testing.expectEqualStrings("", try fx.row(footer.top - 1));
+    try std.testing.expectEqual(@as(usize, 0), try fx.drain3J());
+
+    // 3. Another instance's busy host does not stall main; scrollback handoff holds main's summary until cleared.
+    defer {
+        for (second_host.busy.items) |id| alloc.free(id);
+        second_host.busy.deinit(alloc);
+    }
+    try second_host.busy.append(alloc, try alloc.dupe(u8, "beta"));
+    try std.testing.expect(!App.AgentsAppRuntime.agentHasActiveWait(&fx.app, &fx.app.main_agent));
+    fx.app.shell.pending_session_scrollback_handoff = .{ .remaining_rows = 1, .total_rows = 1, .terminal_cols = 80, .terminal_rows = 12 };
+    defer fx.app.shell.pending_session_scrollback_handoff = null;
+    try std.testing.expect(app_callbacks.Bindings(App).finishPromptPresentation(&fx.app, .{ .summary = summary }) == .committed);
+    try std.testing.expect(fx.app.shell.pending_turn_summary != null);
+    App.AgentsAppRuntime.reconcilePendingTurnSummaries(&fx.app);
+    try std.testing.expect(fx.app.shell.pending_turn_summary != null);
+    fx.app.shell.pending_session_scrollback_handoff = null;
+    App.AgentsAppRuntime.reconcilePendingTurnSummaries(&fx.app);
+    try std.testing.expect(fx.app.shell.pending_turn_summary == null);
+}
+
+test "two-row live status fuzz: random lifecycle events preserve single live row and exact-once summary" {
+    const alloc = std.testing.allocator;
+    const transcript_blocks = @import("ui/render_engine/transcript_blocks.zig");
+    const resize_rt = @import("ui/resize_runtime.zig");
+    const term_mod = @import("ui/terminal/terminal.zig");
+    var prng = std.Random.DefaultPrng.init(20261229);
+    const rand = prng.random();
+    const rows_pool = [_]u16{ 4, 6, 7, 24 };
+    const cols_pool = [_]u16{ 20, 40, 80 };
+    const base_ms = io_mod.milliTimestamp();
+    var home_tmp = std.testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    const home = try home_tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(home);
+    const mon_entries = [_]monitor_mod.saved.Entry{.{ .id = "mon-1", .kind = .stream, .label = "w", .command = "true" }};
+    const mon_approved = [_]bool{true};
+
+    const Expected = struct {
+        stamps: [64]i64 = undefined,
+        len: usize = 0,
+        fn push(self: *@This(), stamp: i64) void {
+            self.stamps[self.len] = stamp;
+            self.len += 1;
+        }
+        fn reset(self: *@This()) void {
+            self.len = 0;
+        }
+    };
+    const Checks = struct {
+        fn summaries(entries: []const transcript_blocks.TranscriptEntry, pending_stamp: ?i64, exp: *const Expected, settled: bool) !void {
+            var total_visible: usize = 0;
+            for (entries) |entry| {
+                if (entry == .raw_bytes and entry.raw_bytes.class == .turn_summary and !transcript_blocks.isTurnEndMark(entry.raw_bytes)) {
+                    total_visible += 1;
+                }
+            }
+            var matched_visible: usize = 0;
+            for (exp.stamps[0..exp.len]) |stamp| {
+                var in_chat: usize = 0;
+                for (entries) |entry| {
+                    if (entry == .raw_bytes and entry.raw_bytes.class == .turn_summary and !transcript_blocks.isTurnEndMark(entry.raw_bytes) and entry.raw_bytes.created_at_ms == stamp) {
+                        in_chat += 1;
+                    }
+                }
+                const in_pending: usize = if (pending_stamp != null and pending_stamp.? == stamp) 1 else 0;
+                try std.testing.expect(in_chat <= 1);
+                try std.testing.expectEqual(@as(usize, 1), in_chat + in_pending);
+                if (settled) try std.testing.expectEqual(@as(usize, 1), in_chat);
+                matched_visible += in_chat;
+            }
+            try std.testing.expectEqual(matched_visible, total_visible);
+            if (settled) try std.testing.expect(pending_stamp == null);
+        }
+        fn pendingStamp(rt: anytype) ?i64 {
+            return if (rt.pending_turn_summary) |p| p.summary.completed_at_ms else null;
+        }
+        fn setSize(fx_ptr: *InlineWaitFx, cols: u16, rows: u16) !void {
+            const next = try term_mod.layoutFromSize(rows, cols, 4);
+            if (next.cols == fx_ptr.app.shell.layout.cols and next.rows == fx_ptr.app.shell.layout.rows) return;
+            try fx_ptr.app.shell.shadow_vt.?.resize(next.cols, next.rows);
+            try resize_rt.applyResizeWithLayoutResolved(&fx_ptr.app.shell, &fx_ptr.app.metrics, next, true, null);
+            fx_ptr.app.shell.render_requests.request(.resize);
+        }
+    };
+
+    var next_turn: i64 = 1;
+    var saw_resume_rec = false;
+    var saw_ctrl_z = false;
+    var saw_exit_flush = false;
+    var saw_switch = false;
+    var saw_sub_minus = false;
+    var saw_cancel = false;
+    for (0..320) |seq_idx| {
+        var cur_rows: u16 = if (seq_idx == 0) 24 else rows_pool[rand.uintLessThan(usize, rows_pool.len)];
+        var cur_cols: u16 = if (seq_idx == 0) 80 else cols_pool[rand.uintLessThan(usize, cols_pool.len)];
+        var fx: InlineWaitFx = .{};
+        try fx.init(alloc, cur_cols, cur_rows);
+        fx.app.shell.layout = try term_mod.layoutFromSize(cur_rows, cur_cols, 4);
+        defer {
+            if (fx.app.agent_on_screen != null) App.AgentsAppRuntime.show(&fx.app, null) catch {};
+            fx.app.shell.pending_session_scrollback_handoff = null;
+            fx.app.shell.suppress_idle_wait = false;
+            for (fx.host.busy.items) |id| alloc.free(id);
+            fx.host.busy.deinit(alloc);
+            fx.deinit(alloc);
+        }
+        const second = try addTestInstanceAgent(&fx.app, "second");
+        second.session_attached = true;
+        second.view_built = true;
+        second.agent.monitors = .{ .alloc = alloc };
+        var second_host = quietTestHost();
+        second_host.alloc = alloc;
+        second.agent.session_persistence.subagent_host = &second_host;
+        const c_main = try fx.addChild("m-child", false);
+        const c_other = try addTestChildAgent(&fx.app, "s-child");
+        c_other.parent_host = &second_host;
+        defer {
+            c_other.agent.worker.worker_processing = false;
+            c_other.parent_host = null;
+            second.agent.session_persistence.subagent_host = null;
+            for (second_host.busy.items) |id| alloc.free(id);
+            second_host.busy.deinit(alloc);
+        }
+        var mon_id: ?[]u8 = null;
+        defer if (mon_id) |id| {
+            _ = fx.app.main_agent.monitors.remove(id);
+            alloc.free(id);
+        };
+        var exp = [2]Expected{ .{}, .{} };
+        var on_second = false;
+        var has_handoff = false;
+        var expect_reset = false;
+        try flushFrameForTest(&fx.app);
+        _ = try fx.drain3J();
+
+        const steps: usize = 8;
+        for (0..steps) |step| {
+            const cur_idx: usize = if (on_second) 1 else 0;
+            const cur_agent = if (on_second) &second.agent else &fx.app.main_agent;
+            const op: u8 = if (seq_idx == 0 and step == 0) 1 else rand.uintLessThan(u8, 12);
+            errdefer std.debug.print("two-row fuzz seq={d} step={d} op={d} rows={d} cols={d} on_second={} expect_reset={} reset_pend={} act={?d} tb={d}..{d} fb={d}..{d}\n", .{ seq_idx, step, op, cur_rows, cur_cols, on_second, expect_reset, fx.app.shell.terminal_reset_pending, fx.app.shell.committed_frame_layout.activity_row, fx.app.shell.committed_frame_layout.transcript_area.top, fx.app.shell.committed_frame_layout.transcript_area.bottom, fx.app.shell.committed_frame_layout.footer_area.top, fx.app.shell.committed_frame_layout.footer_area.bottom });
+            var resized = false;
+            switch (op) {
+                0 => {
+                    // Start turn (flush any held summary before new turn begins).
+                    _ = try fx.app.shell.flushPendingTurnSummary(alloc);
+                    cur_agent.stream.active = true;
+                },
+                1 => {
+                    // Finish turn with optional active subagent, monitor, or ownHostBusy.
+                    if (exp[cur_idx].len >= 60) continue;
+                    cur_agent.stream.active = false;
+                    if (seq_idx == 0 and step == 0) {
+                        c_main.agent.worker.worker_processing = true;
+                        c_other.agent.worker.worker_processing = true;
+                    } else if (cur_idx == 0) {
+                        if (rand.boolean()) c_main.agent.worker.worker_processing = rand.boolean();
+                        if (rand.boolean()) {
+                            if (fx.host.busy.items.len == 0) try fx.host.busy.append(alloc, try alloc.dupe(u8, "m-child")) else alloc.free(fx.host.busy.pop().?);
+                        }
+                        if (rand.uintLessThan(u8, 4) == 0 and fx.app.main_agent.monitors.activity().count == 0) {
+                            if (mon_id) |old| {
+                                _ = fx.app.main_agent.monitors.remove(old);
+                                alloc.free(old);
+                                mon_id = null;
+                            }
+                            mon_id = try fx.app.main_agent.monitors.start(alloc, .{ .label = "w", .command = "sleep 60", .until = null }, .{ .stream = "ms" }, 0);
+                            const m_items = fx.app.main_agent.monitors.items.items;
+                            m_items[m_items.len - 1].started_at_ms = base_ms - 15 * std.time.ms_per_s;
+                        }
+                    } else if (rand.boolean()) {
+                        c_other.agent.worker.worker_processing = rand.boolean();
+                    }
+                    const stamp = base_ms - 50_000 + next_turn;
+                    next_turn += 1;
+                    const want_hold = has_handoff or App.AgentsAppRuntime.agentHasActiveWait(&fx.app, cur_agent);
+                    if (cur_idx == 0) try fx.seedHistory(alloc, 10);
+                    _ = try fx.app.shell.appendRawTranscriptEntryClassified(alloc, "reply\n", .unknown_raw);
+                    try std.testing.expect(app_callbacks.Bindings(App).finishPromptPresentation(&fx.app, .{
+                        .summary = .{ .completed_at_ms = stamp, .turn_duration_ms = 2 * std.time.ms_per_s },
+                    }) == .committed);
+                    exp[cur_idx].push(stamp);
+                    if (want_hold) {
+                        try std.testing.expectEqual(@as(?i64, stamp), Checks.pendingStamp(&fx.app.shell));
+                    } else {
+                        try std.testing.expect(Checks.pendingStamp(&fx.app.shell) != stamp);
+                    }
+                },
+                2 => {
+                    // Post notice mid-wait or idle.
+                    try fx.app.writeDomainNotice(.{ .topic = "t", .tone = .neutral, .body = "note" }, true);
+                },
+                3 => {
+                    // Switch between main and second instance.
+                    if (has_handoff) continue;
+                    on_second = !on_second;
+                    try App.AgentsAppRuntime.show(&fx.app, if (on_second) second else null);
+                    saw_switch = true;
+                    resized = true;
+                },
+                4 => {
+                    // End subagent (report: "never" quiet reconcile, or "final" triggering follow-up turn) or stop monitor.
+                    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+                    var comp: agents.ChildRunCompletion = .{};
+                    if (c_main.agent.child_run == null and c_main.agent.worker.worker_processing) {
+                        var run = try testChildRun(alloc, &resolver, false, null);
+                        run.completion = &comp;
+                        run.ended_as = .completed;
+                        c_main.agent.worker.worker_processing = false;
+                        try App.AgentsAppRuntime.installChildRun(&fx.app, c_main, run);
+                        App.AgentsAppRuntime.settleChildRuns(&fx.app);
+                        try std.testing.expect(comp.result() == .completed);
+                        if (rand.boolean()) {
+                            // report: "final" follow-up turn starts on main.
+                            if (!on_second) {
+                                _ = try fx.app.shell.flushPendingTurnSummary(alloc);
+                                fx.app.main_agent.stream.active = true;
+                            }
+                        }
+                    } else {
+                        c_main.agent.worker.worker_processing = false;
+                        c_other.agent.worker.worker_processing = false;
+                    }
+                    if (fx.host.busy.items.len > 0) alloc.free(fx.host.busy.pop().?);
+                    if (mon_id) |id| {
+                        if (rand.boolean()) {
+                            _ = fx.app.main_agent.monitors.remove(id);
+                            alloc.free(id);
+                            mon_id = null;
+                        }
+                    }
+                    App.AgentsAppRuntime.reconcilePendingTurnSummaries(&fx.app);
+                },
+                5 => {
+                    // Reconcile pending turn summaries + optional monitor tick.
+                    if (comptime monitor_mod.supported) {
+                        if (!fx.app.shell.render_requests.hasReason(.first_frame)) App.MonitorAppRuntime.tick(&fx.app);
+                    }
+                    App.AgentsAppRuntime.reconcilePendingTurnSummaries(&fx.app);
+                },
+                6 => {
+                    // Clear transcript or toggle scrollback handoff.
+                    if (rand.boolean() and !has_handoff) {
+                        fx.app.shell.clearTranscript(alloc);
+                        exp[cur_idx].reset();
+                    } else {
+                        has_handoff = !has_handoff;
+                        fx.app.shell.pending_session_scrollback_handoff = if (has_handoff)
+                            .{ .remaining_rows = 1, .total_rows = 1, .terminal_cols = cur_cols, .terminal_rows = cur_rows }
+                        else
+                            null;
+                    }
+                },
+                7 => {
+                    // Resume with saved.hasRecord + awaiting_monitor_restore + clearAwaitingMonitorRestore.
+                    if (on_second or has_handoff) continue;
+                    const has_rec = rand.boolean();
+                    if (has_rec) {
+                        try monitor_mod.saved.save(alloc, home, "fuzz-s", 2, &mon_entries, &mon_approved);
+                        saw_resume_rec = true;
+                    } else {
+                        try monitor_mod.saved.save(alloc, home, "fuzz-s", 2, &.{}, &.{});
+                    }
+                    try std.testing.expectEqual(has_rec, monitor_mod.saved.hasRecord(alloc, home, "fuzz-s"));
+                    const stamp = base_ms - 50_000 + next_turn;
+                    next_turn += 1;
+                    var proj = try ResumeProjection.initEmpty(alloc, &fx.app.shell, stamp, 1);
+                    defer proj.deinit();
+                    _ = try proj.appendUserTurn(.{ .text = @constCast("r") });
+                    if (has_rec) {
+                        try proj.holdTurnSummary(.{ .completed_at_ms = stamp, .turn_duration_ms = 1_000 }, true);
+                    } else {
+                        try proj.appendTurnSummary(.{ .completed_at_ms = stamp, .turn_duration_ms = 1_000 });
+                    }
+                    try proj.finalize();
+                    try fx.app.installResumeProjection(&fx.app.main_agent, &proj, false);
+                    try fx.app.shell.requestTerminalReset(&fx.app.metrics);
+                    fx.app.shell.render_requests.request(.first_frame);
+                    exp[0].reset();
+                    exp[0].push(stamp);
+                    resized = true;
+                    if (has_rec and rand.boolean()) {
+                        App.AgentsAppRuntime.clearAwaitingMonitorRestore(&fx.app, &fx.app.main_agent);
+                    }
+                },
+                8 => {
+                    // Esc cancel (null summary) — must never fabricate a summary entry.
+                    cur_agent.stream.active = false;
+                    try std.testing.expect(app_callbacks.Bindings(App).finishPromptPresentation(&fx.app, .{ .summary = null }) == .committed);
+                    saw_cancel = true;
+                },
+                9 => {
+                    // Ctrl+Z suspend + reanchor resume without raising SIGTSTP.
+                    if (has_handoff) continue;
+                    _ = app_lifecycle.suspendTerminalForJobControlWithInput(&fx.app.terminal, &fx.app.shell, &fx.app.metrics, false);
+                    try fx.app.shell.reanchorAfterJobControlResume(&fx.app.metrics, cur_rows);
+                    fx.app.shell.render_requests.request(.first_frame);
+                    saw_ctrl_z = true;
+                    resized = true;
+                },
+                10 => {
+                    // Exit flush (suppress_idle_wait scoped and restored).
+                    if (has_handoff) continue;
+                    try flushFrameForTest(&fx.app);
+                    if (!fx.app.shell.terminal_reset_pending) {
+                        const had_pending = fx.app.shell.pending_turn_summary != null;
+                        App.RenderAppRuntime.flushOwedTranscriptForExit(&fx.app, flushFrameForTest);
+                        try std.testing.expectEqual(@as(?i64, null), Checks.pendingStamp(&fx.app.shell));
+                        try std.testing.expect(!fx.app.shell.suppress_idle_wait);
+                        if (had_pending) {
+                            try std.testing.expect(!try fx.hasWaiting(alloc));
+                            saw_exit_flush = true;
+                        }
+                    }
+                },
+                11 => {
+                    // Resize terminal across {4,6,7,24} x {20,40,80}.
+                    cur_rows = rows_pool[rand.uintLessThan(usize, rows_pool.len)];
+                    cur_cols = cols_pool[rand.uintLessThan(usize, cols_pool.len)];
+                    try Checks.setSize(&fx, cur_cols, cur_rows);
+                    resized = true;
+                },
+                else => unreachable,
+            }
+            if (resized) expect_reset = true;
+            if (!has_handoff) {
+                if (!expect_reset) try std.testing.expect(!fx.app.shell.terminal_reset_pending);
+                try flushFrameForTest(&fx.app);
+                if (!expect_reset) {
+                    try std.testing.expectEqual(@as(usize, 0), try fx.drain3J());
+                } else {
+                    _ = try fx.drain3J();
+                    expect_reset = false;
+                }
+                const lay = fx.app.shell.committed_frame_layout;
+                try std.testing.expect(lay.activity_rows <= 1);
+                if (lay.activity_row) |ar| {
+                    try std.testing.expect(ar >= 1 and ar <= cur_rows);
+                    if (lay.transcript_area.bottom > 0) try std.testing.expect(ar < lay.transcript_area.top or ar > lay.transcript_area.bottom);
+                    if (lay.footer_area.bottom > 0) try std.testing.expect(ar < lay.footer_area.top or ar > lay.footer_area.bottom);
+                }
+                if (cur_rows <= 4 and lay.footer_area.height() >= 3) try std.testing.expect(lay.activity_row == null);
+                if (cur_rows <= 6 and lay.transcript_area.bottom > 0 and lay.footer_area.height() >= 3) try std.testing.expect(lay.activity_row == null);
+                const post_idx: usize = if (on_second) 1 else 0;
+                const post_agent = if (on_second) &second.agent else &fx.app.main_agent;
+                const main_mons = fx.app.main_agent.monitors.activity().count;
+                const own_wait_count: usize = (if (post_idx == 0) (if (c_main.agent.worker.worker_processing) @as(usize, 1) else 0) + main_mons else (if (c_other.agent.worker.worker_processing) @as(usize, 1) else 0));
+                if (cur_rows >= 7 and !post_agent.stream.active and !post_agent.wait_card_prompt.active and own_wait_count > 0 and !fx.app.shell.suppress_idle_wait and lay.footer_area.height() == 3) {
+                    try std.testing.expect(lay.activity_row != null);
+                    const hint = try fx.footerRow();
+                    const other_busy = if (post_idx == 0) c_other.agent.worker.worker_processing else c_main.agent.worker.worker_processing;
+                    if (!other_busy) {
+                        try std.testing.expect(std.mem.find(u8, hint, "subagent") == null and std.mem.find(u8, hint, "monitor") == null);
+                    } else if (cur_cols >= 80) {
+                        try std.testing.expect(std.mem.find(u8, hint, "1 subagent working") != null);
+                        saw_sub_minus = true;
+                    }
+                }
+            }
+            const main_entries = if (!on_second) fx.app.shell.notebook.entries.items else fx.app.main_screen.transcript.notebook.entries.items;
+            const main_pending = if (!on_second) Checks.pendingStamp(&fx.app.shell) else Checks.pendingStamp(&fx.app.main_screen.transcript);
+            const sec_entries = if (on_second) fx.app.shell.notebook.entries.items else second.screen.transcript.notebook.entries.items;
+            const sec_pending = if (on_second) Checks.pendingStamp(&fx.app.shell) else Checks.pendingStamp(&second.screen.transcript);
+            try Checks.summaries(main_entries, main_pending, &exp[0], false);
+            try Checks.summaries(sec_entries, sec_pending, &exp[1], false);
+        }
+        // Settle everything and assert every completed turn summary is written into chat exactly once.
+        has_handoff = false;
+        fx.app.shell.pending_session_scrollback_handoff = null;
+        fx.app.main_agent.stream.active = false;
+        second.agent.stream.active = false;
+        c_main.agent.worker.worker_processing = false;
+        c_other.agent.worker.worker_processing = false;
+        while (fx.host.busy.items.len > 0) alloc.free(fx.host.busy.pop().?);
+        if (mon_id) |id| {
+            _ = fx.app.main_agent.monitors.remove(id);
+            alloc.free(id);
+            mon_id = null;
+        }
+        App.AgentsAppRuntime.clearAwaitingMonitorRestore(&fx.app, &fx.app.main_agent);
+        App.AgentsAppRuntime.clearAwaitingMonitorRestore(&fx.app, &second.agent);
+        App.AgentsAppRuntime.reconcilePendingTurnSummaries(&fx.app);
+        if (!expect_reset) try std.testing.expect(!fx.app.shell.terminal_reset_pending);
+        try flushFrameForTest(&fx.app);
+        if (!expect_reset) try std.testing.expectEqual(@as(usize, 0), try fx.drain3J()) else _ = try fx.drain3J();
+        const main_entries = if (!on_second) fx.app.shell.notebook.entries.items else fx.app.main_screen.transcript.notebook.entries.items;
+        const main_pending = if (!on_second) Checks.pendingStamp(&fx.app.shell) else Checks.pendingStamp(&fx.app.main_screen.transcript);
+        const sec_entries = if (on_second) fx.app.shell.notebook.entries.items else second.screen.transcript.notebook.entries.items;
+        const sec_pending = if (on_second) Checks.pendingStamp(&fx.app.shell) else Checks.pendingStamp(&second.screen.transcript);
+        try Checks.summaries(main_entries, main_pending, &exp[0], true);
+        try Checks.summaries(sec_entries, sec_pending, &exp[1], true);
+    }
+    try std.testing.expect(saw_resume_rec and saw_ctrl_z and saw_exit_flush and saw_switch and saw_sub_minus and saw_cancel);
 }

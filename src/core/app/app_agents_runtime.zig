@@ -1114,16 +1114,6 @@ pub fn appOf(comptime App: type, agent: *@FieldType(App, "main_agent")) *App {
     return @alignCast(@fieldParentPtr("main_agent", agent));
 }
 
-/// The "Waiting on ..." activity row for subagents and monitors and when its
-/// clock started, 0 without one. The label borrows `App.instances` until the
-/// next call.
-pub const SubagentWait = struct {
-    label: []const u8 = "",
-    since_ms: i64 = 0,
-    subagents: usize = 0,
-    monitors: monitor.Registry.Activity = .{},
-};
-
 fn earliestPositive(a: i64, b: i64) i64 {
     if (a > 0 and b > 0) return @min(a, b);
     return if (a > 0) a else b;
@@ -1367,13 +1357,13 @@ pub fn Runtime(comptime App: type) type {
             app.screen_owner = agent;
             app.shell.swapSlot(&screen.transcript);
             std.mem.swap(AssistantPacer, &app.pacer, &screen.pacer);
-            const saved_shimmer = .{ app.shell.shimmer_active, app.shell.shimmer_is_overlay };
+            const saved_shimmer = .{ app.shell.shimmer_active, app.shell.live_row_beat_clock };
             std.mem.swap(bool, &app.fast_mode, &screen.fast_mode);
             defer {
                 std.mem.swap(bool, &app.fast_mode, &screen.fast_mode);
                 std.mem.swap(AssistantPacer, &app.pacer, &screen.pacer);
                 app.shell.swapSlot(&screen.transcript);
-                app.shell.shimmer_active, app.shell.shimmer_is_overlay = saved_shimmer;
+                app.shell.shimmer_active, app.shell.live_row_beat_clock = saved_shimmer;
                 app.screen_owner = previous;
             }
             try body(context, app, agent);
@@ -3102,14 +3092,26 @@ pub fn Runtime(comptime App: type) type {
         /// the waiting row keeps its place until the turn's own row takes it
         /// ("main's waiting row holds its place until the turn a subagent's
         /// message starts shows" in `src/main.zig`).
-        pub fn subagentWaitCount(app: *App) usize {
-            const screen = agents.screenAgentOf(app);
-            if (screen.stream.active) return 0;
+        fn subagentWaitCountFor(app: *App, owner: @TypeOf(agents.screenAgentOf(app))) usize {
+            if (owner.stream.active) return 0;
             var count: usize = 0;
             for (app.child_agents.items) |child| {
-                if (ownSubagentWorking(app, screen, child)) count += 1;
+                if (ownSubagentWorking(app, owner, child)) count += 1;
             }
             return count;
+        }
+
+        pub fn subagentWaitCount(app: *App) usize {
+            return subagentWaitCountFor(app, agents.screenAgentOf(app));
+        }
+
+        fn ownHostBusy(agent: *AppAgent) bool {
+            const host = app_session_runtime.Runtime(App).ownSubagentHost(agent) orelse return false;
+            return !host.quiet();
+        }
+
+        pub fn agentHasActiveWait(app: *App, agent: *AppAgent) bool {
+            return subagentWaitCountFor(app, agent) > 0 or ownHostBusy(agent) or agentMonitorActivity(app, agent).count > 0;
         }
 
         fn ownSubagentWorking(app: *App, owner: @TypeOf(agents.screenAgentOf(app)), child: *ChildAgent) bool {
@@ -3278,22 +3280,16 @@ pub fn Runtime(comptime App: type) type {
             return child.agent.role == .subagent and rootInstance(app, child) == agent;
         }
 
-        /// The activity row for an agent on screen whose turn ended while its
-        /// own subagents or active non-reminder monitors still run, such as
-        /// "• Waiting on 1 monitor (18m42s) · ↓ to view" or "• Waiting on 1
-        /// subagent and 1 monitor (18m42s) · ↓ to view", so an idle parent does
-        /// not look stopped. Monitor clocks count from the earliest live watch
-        /// registration across turns; subagent-only clocks count from when the
-        /// agent's newest turn ended (left out when that turn saved no end
-        /// time). Empty label otherwise.
-        pub fn subagentWaitStatus(app: *App) SubagentWait {
+        /// Idle wait counts and earliest start timestamp for the agent on screen.
+        /// While the agent's own stream is active, only monitor and reminder
+        /// background counts are returned.
+        pub fn subagentWaitAt(app: *App, now_ms: i64) activity_status.IdleWait {
             const screen = agents.screenAgentOf(app);
             const monitor_act = agentMonitorActivity(app, screen);
-            const background: SubagentWait = .{ .monitors = monitor_act };
+            const background: activity_status.IdleWait = .{ .monitors = monitor_act.count, .reminders = monitor_act.reminders };
             if (screen.stream.active) return background;
-            const subagent_count = subagentWaitCount(app);
+            const subagent_count = subagentWaitCountFor(app, screen);
             if (subagent_count == 0 and monitor_act.count == 0) return background;
-            const now_ms = io_mod.milliTimestamp();
             const subagent_since: i64 = if (subagent_count > 0) blk: {
                 const ended_at = newestTurnEndedAt(screen.session.agent.history.items);
                 break :blk if (ended_at > 0 and ended_at <= now_ms) ended_at else 0;
@@ -3302,24 +3298,12 @@ pub fn Runtime(comptime App: type) type {
                 monitor_act.earliest_started_at_ms
             else
                 0;
-            const since_ms = earliestPositive(subagent_since, monitor_since);
-            var out: std.Io.Writer = .fixed(&app.instances.subagent_wait_buf);
-            out.writeAll(activity_status.wait_status_prefix) catch return background;
-            if (subagent_count > 0) {
-                out.print("{d} subagent{s}", .{ subagent_count, if (subagent_count == 1) "" else "s" }) catch return background;
-            }
-            if (subagent_count > 0 and monitor_act.count > 0) {
-                out.writeAll(" and ") catch return background;
-            }
-            if (monitor_act.count > 0) {
-                out.print("{d} monitor{s}", .{ monitor_act.count, if (monitor_act.count == 1) "" else "s" }) catch return background;
-            }
-            if (since_ms > 0) {
-                out.writeAll(" (") catch return background;
-                activity_status.writeElapsed(&out, @divTrunc(now_ms - since_ms, activity_status.activity_clock_ms_per_second)) catch return background;
-                out.writeByte(')') catch return background;
-            }
-            return .{ .label = out.buffered(), .since_ms = since_ms, .subagents = subagent_count, .monitors = monitor_act };
+            return .{
+                .subagents = subagent_count,
+                .monitors = monitor_act.count,
+                .reminders = monitor_act.reminders,
+                .since_ms = earliestPositive(subagent_since, monitor_since),
+            };
         }
 
         /// The footer note for hidden instances whose turns ended since they
@@ -4462,6 +4446,7 @@ pub fn Runtime(comptime App: type) type {
             std.mem.swap(AssistantPacer, &app.pacer, &leaving.pacer);
             std.mem.swap(bool, &app.fast_mode, &leaving.fast_mode);
             app.shell.swapSlot(&arriving.transcript);
+            app.shell.live_row_beat_clock = null;
             std.mem.swap(AssistantPacer, &app.pacer, &arriving.pacer);
             std.mem.swap(bool, &app.fast_mode, &arriving.fast_mode);
             arriving.draft.restore(app.alloc, app.input_runtime.composerStashView());
@@ -5912,6 +5897,68 @@ pub fn Runtime(comptime App: type) type {
                 settled = true;
             }
             if (settled) app.shell.render_requests.request(.footer);
+        }
+
+        fn flushPendingSummaryOnScreen(_: void, app: *App, _: *agents.Agent) anyerror!void {
+            _ = try app.shell.flushPendingTurnSummary(app.alloc);
+        }
+
+        /// Clears the post-resume monitor-restore hold for `agent` and flushes
+        /// any pending turn summary that is no longer waiting.
+        pub fn clearAwaitingMonitorRestore(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasField(App, "shell") or !@hasField(@TypeOf(app.shell), "pending_turn_summary")) return;
+            const on_screen = agent == agents.screenAgentOf(app);
+            const SlotPtr = ?*@TypeOf(app.shell.pending_turn_summary);
+            const pending_ptr: SlotPtr = if (on_screen)
+                &app.shell.pending_turn_summary
+            else if (comptime @hasField(App, "child_agents")) blk: {
+                if (agent == &app.main_agent and firstOpen(app)) break :blk &app.main_screen.transcript.pending_turn_summary;
+                for (app.child_agents.items) |child| {
+                    if (agent == &child.agent) break :blk &child.screen.transcript.pending_turn_summary;
+                }
+                break :blk null;
+            } else null;
+            if (pending_ptr) |ptr| if (ptr.*) |*pending| if (pending.awaiting_monitor_restore) {
+                pending.awaiting_monitor_restore = false;
+                if (on_screen) app.shell.render_requests.request(.footer);
+            };
+            if (comptime @hasField(App, "child_agents") and @hasField(App, "pacer")) {
+                reconcilePendingTurnSummaries(app);
+            } else if (on_screen) if (app.shell.pending_turn_summary) |pending| {
+                const has_monitors = if (comptime monitor.supported and @hasField(AppAgent, "monitors")) agentMonitorActivity(app, agent).count > 0 else false;
+                if (!pending.awaiting_monitor_restore and !agent.stream.active and !has_monitors) {
+                    if (app.shell.flushPendingTurnSummary(app.alloc) catch false) app.shell.render_requests.request(.footer);
+                }
+            };
+        }
+
+        /// Flushes held turn summaries for every live agent whose turn, pacer,
+        /// post-resume monitor restore, and own waits have ended.
+        pub fn reconcilePendingTurnSummaries(app: *App) void {
+            if (app.shell.sessionScrollbackHandoffPending()) return;
+            const screen_agent = agents.screenAgentOf(app);
+            if (app.shell.pending_turn_summary) |pending| {
+                if (!pending.awaiting_monitor_restore and !screen_agent.stream.active and !app.pacer.hasPending() and !app.pacer.hasTail() and !agentHasActiveWait(app, screen_agent)) {
+                    if (app.shell.flushPendingTurnSummary(app.alloc) catch false) app.shell.render_requests.request(.footer);
+                }
+            }
+            if (firstOpen(app) and app.agent_on_screen != null) reconcileHiddenPendingSummary(app, &app.main_agent, &app.main_screen);
+            for (app.child_agents.items) |child| if (child != app.agent_on_screen) reconcileHiddenPendingSummary(app, &child.agent, &child.screen);
+        }
+
+        pub fn pendingSummaryAwaitsHost(app: *App) bool {
+            const screen = agents.screenAgentOf(app);
+            if (app.shell.pending_turn_summary) |p| if (!p.awaiting_monitor_restore and subagentWaitCountFor(app, screen) == 0 and ownHostBusy(screen)) return true;
+            if (firstOpen(app) and app.agent_on_screen != null) if (app.main_screen.transcript.pending_turn_summary) |p| if (!p.awaiting_monitor_restore and subagentWaitCountFor(app, &app.main_agent) == 0 and ownHostBusy(&app.main_agent)) return true;
+            for (app.child_agents.items) |child| if (child != app.agent_on_screen) if (child.screen.transcript.pending_turn_summary) |p| if (!p.awaiting_monitor_restore and subagentWaitCountFor(app, &child.agent) == 0 and ownHostBusy(&child.agent)) return true;
+            return false;
+        }
+
+        fn reconcileHiddenPendingSummary(app: *App, agent: *AppAgent, screen: *ScreenSlot) void {
+            const pending = screen.transcript.pending_turn_summary orelse return;
+            if (pending.awaiting_monitor_restore or agent.stream.active or screen.pacer.hasPending() or screen.pacer.hasTail() or agentHasActiveWait(app, agent)) return;
+            // Best-effort: retried on the next loop pass on OOM.
+            visitScreen(app, agent, screen, {}, flushPendingSummaryOnScreen) catch {};
         }
 
         /// The run of a turn the parent didn't start, while the work it

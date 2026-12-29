@@ -514,7 +514,6 @@ pub const RenderContext = struct {
     slash_registry: command_specs.SlashRegistry = .{},
     stream: StreamState,
     compaction: @import("../../core/output/compaction_activity.zig").Snapshot = .{},
-    pending_prompt_activity: bool = false,
     /// The clock of the waiting row while no turn runs: a waiting prompt's from
     /// its Enter, or a switch's the person started (`PromptRow.clockOr`).
     waiting_clock: ?turn_clock.Marks = null,
@@ -618,6 +617,10 @@ pub const RenderContext = struct {
     /// Idle wait state for the on-screen agent, populated once per frame when the
     /// two-row wait path is active. Defaults to empty (no idle wait, no problem).
     idle_wait: activity_status.IdleWait = .{},
+    /// Formatted held turn summary appended after the idle-wait label.
+    pending_summary: ?[]const u8 = null,
+    /// Suppresses the idle-wait live row (for example, during exit flush or session handoff).
+    suppress_idle_wait: bool = false,
     danger_status: []const u8 = "",
     danger_status_compact: []const u8 = "",
     esc_clear_armed: bool = false,
@@ -1062,7 +1065,7 @@ pub fn buildLiveRow(buf: []u8, shell: *const TranscriptRuntime, ctx: RenderConte
             return .{ .kind = .turn, .label = label, .dim_from = std.mem.find(u8, label, " (↑"), .blink = base_blink };
         }
         if (ctx.writing_response) return .{ .kind = .turn, .label = activity_status.buildCompletedTurnLabel(buf, ctx.stream), .tone = .neutral, .blink = base_blink };
-        return if (ctx.idle_wait.active()) buildWaitingOnRow(buf, ctx.idle_wait, ctx.now_ms) else null;
+        return if (ctx.idle_wait.active() and !ctx.suppress_idle_wait) buildWaitingOnRow(buf, ctx.idle_wait, ctx.pending_summary, ctx.now_ms) else null;
     }
     var visible = ctx.stream;
     visible.phase = activity_status.displayTurnPhase(visible.phase, shell.collapse_tool_calls, shell.activeToolActivityCount());
@@ -1070,7 +1073,7 @@ pub fn buildLiveRow(buf: []u8, shell: *const TranscriptRuntime, ctx: RenderConte
     return .{ .kind = .turn, .label = label, .dim_from = std.mem.find(u8, label, " (↑"), .blink = base_blink };
 }
 
-fn buildWaitingOnRow(buf: []u8, wait: activity_status.IdleWait, now_ms: i64) ?LiveRow {
+fn buildWaitingOnRow(buf: []u8, wait: activity_status.IdleWait, pending_summary: ?[]const u8, now_ms: i64) ?LiveRow {
     var out: std.Io.Writer = .fixed(buf);
     out.writeAll(activity_status.wait_status_prefix) catch return null;
     if (wait.subagents > 0) {
@@ -1090,8 +1093,25 @@ fn buildWaitingOnRow(buf: []u8, wait: activity_status.IdleWait, now_ms: i64) ?Li
     }
     const started = if (wait.since_ms > 0) @min(wait.since_ms, now_ms) else 1;
     if (wait.since_ms > 0) appendElapsed(&out, @divTrunc(now_ms - started, activity_status.activity_clock_ms_per_second)) catch {};
+    var dim_from: ?usize = null;
+    if (pending_summary) |raw_summary| {
+        const summary = std.mem.trimStart(u8, raw_summary, " ");
+        if (summary.len > 0) {
+            const saved = out.end;
+            if (appendSummarySuffix(&out, summary)) {
+                dim_from = saved;
+            } else |_| {
+                out.end = saved;
+            }
+        }
+    }
     const beat_clock: turn_clock.Marks = .{ .started_ms = started };
-    return .{ .kind = .waiting_on, .label = out.buffered(), .tone = .live, .dim_from = null, .blink = clockBlink(activity_status.waitingStream(beat_clock), now_ms), .beat_clock = beat_clock };
+    return .{ .kind = .waiting_on, .label = out.buffered(), .tone = .live, .dim_from = dim_from, .blink = clockBlink(activity_status.waitingStream(beat_clock), now_ms), .beat_clock = beat_clock };
+}
+
+fn appendSummarySuffix(out: *std.Io.Writer, summary: []const u8) std.Io.Writer.Error!void {
+    try out.writeAll(" · ");
+    try out.writeAll(summary);
 }
 
 fn appendElapsed(out: *std.Io.Writer, seconds: i64) std.Io.Writer.Error!void {
@@ -1381,10 +1401,8 @@ test "an idle agent has no standalone wait activity row until a turn starts" {
     try std.testing.expect(buildLiveRow(&buf, &shell, ctx, null) == null);
 
     // A waiting prompt's row takes the activity row, on its clock from Enter.
-    ctx.pending_prompt_activity = true;
     ctx.waiting_clock = .{ .started_ms = 10_000 };
     try std.testing.expectEqualStrings("• Working (1s)", buildLiveRow(&buf, &shell, ctx, null).?.label);
-    ctx.pending_prompt_activity = false;
     ctx.waiting_clock = null;
 
     ctx.question = .{ .current_entry = null, .current_index = 0, .entry_count = 0 };
@@ -1398,7 +1416,6 @@ test "a waiting prompt's first frame says Working with its seconds from Enter, o
     defer shell.deinit(std.testing.allocator);
     const ctx: RenderContext = .{
         .stream = .{},
-        .pending_prompt_activity = true,
         .waiting_clock = .{ .started_ms = 20_000 },
         .has_api_key = true,
         .model = "gpt-5.1",
@@ -1428,7 +1445,6 @@ test "a waiting row counts from Enter and blinks on that one clock" {
     defer shell.deinit(std.testing.allocator);
     var ctx: RenderContext = .{
         .stream = .{},
-        .pending_prompt_activity = true,
         .waiting_clock = .{ .started_ms = 18_000 },
         .has_api_key = true,
         .model = "gpt-5.1",
@@ -1497,12 +1513,10 @@ test "a waiting row never leaves its bullet to the animation phase" {
     const now_ms: i64 = 20_000;
     var rows: [4]RenderContext = @splat(base);
     // A prompt that waits to start after being idle.
-    rows[0].pending_prompt_activity = true;
     rows[0].waiting_clock = .{ .started_ms = now_ms - 100 };
     // A waiting row in the first and the second half of one of its seconds,
     // and one whose clock starts after the frame's.
     for (rows[1..], [_]i64{ now_ms - 2_100, now_ms - 2_600, now_ms + 500 }) |*row, started_ms| {
-        row.pending_prompt_activity = true;
         row.waiting_clock = .{ .started_ms = started_ms };
     }
     var shell = TranscriptRuntime{};
@@ -1542,7 +1556,6 @@ test "a running turn's own status keeps the row, and a waiting prompt's row repl
 
     // No turn runs: the waiting prompt's row takes the row from a status the last turn left.
     ctx.stream = .{};
-    ctx.pending_prompt_activity = true;
     ctx.activity = .{ .turn_thinking = .{ .label = "⚠ Blocked by the content filter", .tone = .danger } };
     try std.testing.expectEqualStrings("• Working (2s)", buildLiveRow(&buf, &shell, ctx, null).?.label);
 }
@@ -2108,4 +2121,40 @@ test "buildLiveRow fuzz: random events and malformed subagent problems" {
             try checkRow(wrow, out_len);
         }
     }
+}
+
+test "buildLiveRow appends pending_summary with exact dim_from, respects suppress_idle_wait, and rolls back on overflow" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var shell = TranscriptRuntime{};
+    defer shell.deinit(std.testing.allocator);
+    var ctx: RenderContext = .{
+        .stream = .{},
+        .idle_wait = .{ .subagents = 1, .since_ms = 1_000 },
+        .pending_summary = "  Ran 1 command · 0s (↑2 ↓5)",
+        .now_ms = 1_000,
+        .has_api_key = true,
+        .model = "gpt-5.1",
+        .input = &input,
+    };
+    var buf: [256]u8 = undefined;
+    const row = buildLiveRow(&buf, &shell, ctx, null).?;
+    try std.testing.expectEqualStrings("• Waiting on 1 subagent (0s) · Ran 1 command · 0s (↑2 ↓5)", row.label);
+    const dim = row.dim_from.?;
+    try std.testing.expectEqualStrings(" · Ran 1 command · 0s (↑2 ↓5)", row.label[dim..]);
+
+    // Rollback on tiny buffer never leaves dangling separator or out-of-range dim_from.
+    for (0..row.label.len) |cap| {
+        if (buildLiveRow(buf[0..cap], &shell, ctx, null)) |small| {
+            try std.testing.expect(small.dim_from == null);
+            try std.testing.expect(!std.mem.endsWith(u8, small.label, " · "));
+            try std.testing.expect(std.unicode.utf8ValidateSlice(small.label));
+        }
+    }
+
+    // Blank summary leaves dim_from null; suppress_idle_wait returns null.
+    ctx.pending_summary = "   ";
+    try std.testing.expectEqual(@as(?usize, null), buildLiveRow(&buf, &shell, ctx, null).?.dim_from);
+    ctx.suppress_idle_wait = true;
+    try std.testing.expect(buildLiveRow(&buf, &shell, ctx, null) == null);
 }

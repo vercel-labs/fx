@@ -740,7 +740,7 @@ fn commitTestFrame(
             surface_frame.commitSurfaceFooterFrame(h.alloc, &h.shell, frame, footer_measurement);
         }
         h.shell.shimmer_active = paint_ctx.activity_result.painted;
-        h.shell.shimmer_is_overlay = false;
+        h.shell.live_row_beat_clock = null;
         h.shell.transcript_band_dirty = false;
         h.shell.footer_viewport.clearExternalInvalidation();
     }
@@ -7751,7 +7751,7 @@ test "resize keeps transcript-owned active command above output and thinking" {
     try std.testing.expect(status_row < thinking_row);
     try expectGridNotContains(&h, "resize-line-2");
     try std.testing.expect(h.shell.shimmer_active);
-    try std.testing.expect(!h.shell.shimmer_is_overlay);
+    try std.testing.expect(h.shell.live_row_beat_clock == null);
 
     try h.driveResize(80, 40, 4, true);
     h.frame_redraw = true;
@@ -7765,7 +7765,7 @@ test "resize keeps transcript-owned active command above output and thinking" {
     try expectGridOccurrenceCount(&h, "Working", 1);
     try expectGridOccurrenceCount(&h, "Resize activity active", 1);
     try std.testing.expect(h.shell.shimmer_active);
-    try std.testing.expect(!h.shell.shimmer_is_overlay);
+    try std.testing.expect(h.shell.live_row_beat_clock == null);
 }
 
 test "resize preserves normalized gaps across mixed block types" {

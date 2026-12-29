@@ -1894,7 +1894,12 @@ pub fn Runtime(comptime App: type) type {
         /// (`app_render_runtime.Runtime.waitingRowClock`).
         fn advanceWaitBlink(app: *App, agent: *AppAgent, now_ms: i64) bool {
             if (offScreen(app, agent)) return false;
-            return app.shell.render_requests.requestWaitRowDue(app_render_runtime.Runtime(App).waitingRowClock(app, agent) orelse inlineWaitClock(app, agent), now_ms);
+            const full_transcript = if (comptime @hasDecl(@TypeOf(app.shell), "fullTranscriptActive")) app.shell.fullTranscriptActive() else false;
+            const beat_clock: ?turn_clock.Marks = if (comptime @hasField(@TypeOf(app.shell), "live_row_beat_clock"))
+                (if (!agent.stream.active and !full_transcript) app.shell.live_row_beat_clock else null)
+            else
+                null;
+            return app.shell.render_requests.requestWaitRowDue(app_render_runtime.Runtime(App).waitingRowClock(app, agent) orelse beat_clock, now_ms);
         }
 
         /// The start of turn `turn_id`'s clock as it begins on screen at
@@ -1907,11 +1912,10 @@ pub fn Runtime(comptime App: type) type {
             return turn_clock.turnStartMs(pending.clock, turn_id, now_ms);
         }
 
-        fn inlineWaitClock(app: *App, agent: *AppAgent) ?turn_clock.Marks {
-            if (comptime !@hasDecl(App, "subagentWaitStatus") or !@hasField(@TypeOf(app.shell), "shimmer_is_overlay") or !@hasDecl(@TypeOf(app.shell), "fullTranscriptActive")) return null;
-            if (agent.stream.active or !app.shell.shimmer_is_overlay or app.shell.fullTranscriptActive()) return null;
-            const wait = app.subagentWaitStatus();
-            return if (wait.label.len > 0) .{ .started_ms = wait.since_ms } else null;
+        fn flushPendingSummaryBeforeTurn(app: *App) void {
+            if (comptime !@hasField(App, "shell") or !@hasDecl(@TypeOf(app.shell), "flushPendingTurnSummary")) return;
+            // Best-effort: `flushPendingTurnSummary` keeps the held summary intact on pre-commit OOM.
+            _ = app.shell.flushPendingTurnSummary(app.alloc) catch {};
         }
 
         /// Logs a `host` trace line for one of main's events. Only a worker
@@ -2037,6 +2041,7 @@ pub fn Runtime(comptime App: type) type {
                             drain_owns_current = false;
                             break :events;
                         }
+                        flushPendingSummaryBeforeTurn(app);
                         resetStream(app, agent, true);
                         noteTurnStarted(app, agent, prompt.author);
                         agent.stream.active = true;
@@ -2050,6 +2055,7 @@ pub fn Runtime(comptime App: type) type {
                             drain_owns_current = false;
                             break :events;
                         }
+                        flushPendingSummaryBeforeTurn(app);
                         resetStream(app, agent, true);
                         noteTurnStarted(app, agent, begin.prompt.author);
                         agent.stream.active = true;
@@ -2067,6 +2073,7 @@ pub fn Runtime(comptime App: type) type {
                             drain_owns_current = false;
                             break :events;
                         }
+                        flushPendingSummaryBeforeTurn(app);
                         resetStream(app, agent, true);
                         noteTurnStarted(app, agent, .user);
                         agent.stream.active = true;
@@ -2085,6 +2092,7 @@ pub fn Runtime(comptime App: type) type {
                             drain_owns_current = false;
                             break :events;
                         }
+                        flushPendingSummaryBeforeTurn(app);
                         resetStream(app, agent, true);
                         // The turn keeps the author of the message that opened
                         // it, so one a subagent's report opened is never the
@@ -9770,12 +9778,6 @@ test "monitor activity: worker runtime keeps program_status working and blinks w
         fn writeProgramStatus(self: *@This(), report: []const u8) void {
             self.program_status_reports.appendSlice(self.alloc, report) catch unreachable;
         }
-
-        pub fn subagentWaitStatus(self: *@This()) @import("app_agents_runtime.zig").SubagentWait {
-            const act = self.main_agent.monitors.activity();
-            if (act.count == 0) return .{ .monitors = act };
-            return .{ .label = "• Waiting on 1 monitor (0s)", .since_ms = act.earliest_started_at_ms, .monitors = act };
-        }
     };
 
     var app: MonitorFakeApp = .{
@@ -9797,38 +9799,38 @@ test "monitor activity: worker runtime keeps program_status working and blinks w
     RT.reportProgramStatus(&app, &app.main_agent, false, .{}, 10_000);
     try std.testing.expectEqualStrings("\x1b]7501;state=idle:app=fx\x1b\\", app.program_status_reports.items);
     app.program_status_reports.clearRetainingCapacity();
-    app.shell.shimmer_is_overlay = true;
+    app.shell.live_row_beat_clock = null;
     try std.testing.expect(!RT.advanceWaitBlink(&app, &app.main_agent, 10_000));
 
-    // Adding a live stream monitor switches program_status to working and drives inline wait-row blink on 500ms beats.
+    // Adding a live stream monitor switches program_status to working and drives wait-row blink on 500ms beats.
     const mon_id = try app.main_agent.monitors.start(alloc, .{ .label = "poll", .command = "sleep 60", .until = null }, .{ .stream = "shell-1" }, 0);
     defer alloc.free(mon_id);
     app.main_agent.monitors.items.items[1].started_at_ms = 10_000;
     RT.reportProgramStatus(&app, &app.main_agent, false, .{}, 10_100);
     try std.testing.expectEqualStrings("\x1b]7501;state=working:app=fx\x1b\\", app.program_status_reports.items);
     app.program_status_reports.clearRetainingCapacity();
-    app.shell.shimmer_is_overlay = false;
+    app.shell.live_row_beat_clock = null;
     try std.testing.expect(!RT.advanceWaitBlink(&app, &app.main_agent, 10_100));
-    app.shell.shimmer_is_overlay = true;
+    app.shell.live_row_beat_clock = .{ .started_ms = 10_000 };
     try std.testing.expect(RT.advanceWaitBlink(&app, &app.main_agent, 10_100));
     try std.testing.expect(!RT.advanceWaitBlink(&app, &app.main_agent, 10_400));
     try std.testing.expect(RT.advanceWaitBlink(&app, &app.main_agent, 10_500));
 
-    // An approval prompt outranks monitoring in program_status, and clearing shimmer_is_overlay stops inline wait blink.
+    // An approval prompt outranks monitoring in program_status, and clearing live_row_beat_clock stops wait blink.
     try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{ .label = "shell.run echo hi" }));
     RT.reportProgramStatus(&app, &app.main_agent, false, .{}, 10_600);
     try std.testing.expect(std.mem.find(u8, app.program_status_reports.items, "state=blocked:kind=permission") != null);
     app.program_status_reports.clearRetainingCapacity();
-    app.shell.shimmer_is_overlay = false;
+    app.shell.live_row_beat_clock = null;
     try std.testing.expect(RT.advanceWaitBlink(&app, &app.main_agent, 10_600));
     try std.testing.expect(!RT.advanceWaitBlink(&app, &app.main_agent, 11_000));
     app.main_agent.approval_prompt.clear(alloc);
 
-    // Stopping the stream monitor clears program_status back to settled and stops inline wait blink.
+    // Stopping the stream monitor clears program_status back to settled and stops wait blink.
     try std.testing.expect(app.main_agent.monitors.remove(mon_id));
     RT.reportProgramStatus(&app, &app.main_agent, false, .{}, 11_100);
     try std.testing.expectEqualStrings("\x1b]7501;state=idle:app=fx\x1b\\", app.program_status_reports.items);
-    app.shell.shimmer_is_overlay = true;
+    app.shell.live_row_beat_clock = null;
     try std.testing.expect(!RT.advanceWaitBlink(&app, &app.main_agent, 11_500));
 }
 

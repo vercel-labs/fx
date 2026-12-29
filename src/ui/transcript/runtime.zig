@@ -16,6 +16,7 @@ const io_mod = @import("../../core/shared/io.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const activity_status = @import("../../core/output/activity_status.zig");
 const activity_runtime = @import("../../core/output/activity_runtime.zig");
+const turn_clock = @import("../../core/output/turn_clock.zig");
 const transcript_release = @import("../../core/output/transcript_release.zig");
 const transcript_presentation = @import("../../core/output/transcript_presentation.zig");
 const full_transcript_page = @import("../../core/output/full_transcript_page.zig");
@@ -68,6 +69,38 @@ pub const AssistantTurnSegments = transcript_blocks.AssistantTurnSegments;
 pub const RawEntryClass = transcript_blocks.RawEntryClass;
 pub const TranscriptEntry = transcript_blocks.TranscriptEntry;
 pub const TranscriptPreparationSource = source_preparation.TranscriptPreparationSource;
+
+const PendingTurnSummary = struct {
+    summary: types.TurnSummary = .{},
+    recap: transcript_blocks.TurnRecap = .empty,
+    awaiting_monitor_restore: bool = false,
+
+    pub fn deinit(self: *PendingTurnSummary, alloc: Allocator) void {
+        switch (self.recap) {
+            .text => |text| alloc.free(text),
+            .uncomputed, .empty => {},
+        }
+        self.* = .{};
+    }
+
+    pub fn format(self: PendingTurnSummary, buf: []u8) []const u8 {
+        var line_buf: [128]u8 = undefined;
+        const line = std.mem.trimStart(u8, formatTurnSummaryLine(&line_buf, self.summary), " ");
+        var out: std.Io.Writer = .fixed(buf);
+        if (self.recap == .text) {
+            out.writeAll(self.recap.text) catch {
+                out.end = 0;
+                out.writeAll(line) catch return "";
+                return out.buffered();
+            };
+        }
+        const saved = out.end;
+        out.writeAll(line) catch {
+            out.end = saved;
+        };
+        return out.buffered();
+    }
+};
 
 pub const ResizeObservationPhase = enum {
     live,
@@ -7199,6 +7232,7 @@ const transcript_slot_fields = [_][:0]const u8{
     "transcript_archive",
     "transcript_archive_generation",
     "transcript_archive_prewarm_spent",
+    "pending_turn_summary",
 };
 
 /// Every other field belongs to the physical screen and stays put when a slot
@@ -7269,7 +7303,8 @@ const transcript_screen_fields = [_][:0]const u8{
     "footer_reserved_base_rows",
     "command_output_render",
     "shimmer_active",
-    "shimmer_is_overlay",
+    "live_row_beat_clock",
+    "suppress_idle_wait",
     "loading_marker_active",
     "paint_trace",
     "last_paint_bottom_reserved_rows",
@@ -7635,7 +7670,9 @@ pub const TranscriptRuntime = struct {
     footer_reserved_base_rows: u16 = 3,
     command_output_render: CommandOutputRenderPolicy = .{},
     shimmer_active: bool = false,
-    shimmer_is_overlay: bool = false,
+    live_row_beat_clock: ?turn_clock.Marks = null,
+    suppress_idle_wait: bool = false,
+    pending_turn_summary: ?PendingTurnSummary = null,
     /// The last committed footer showed a loading marker, which needs frames.
     loading_marker_active: bool = false,
     paint_trace: PaintTraceState = .{},
@@ -7765,6 +7802,8 @@ pub const TranscriptRuntime = struct {
         self.full_transcript_window_load.deinit();
         self.full_transcript_page_load.deinit();
         self.discardInstalledFullTranscriptPage();
+        if (self.pending_turn_summary) |*pending| pending.deinit(alloc);
+        self.pending_turn_summary = null;
         self.notebook.compact_transcript_source_cache.deinit(alloc);
         self.frozen_prefix.deinit();
         self.notebook.derived.deinit();
@@ -8624,7 +8663,7 @@ pub const TranscriptRuntime = struct {
             const previous = self.committed_frame_layout;
             if (self.terminal_dimensions_invalid or self.terminal_reset_pending or
                 self.pending_resize_observation != null or self.render_requests.resizeLifecyclePending() or
-                self.render_requests.blocksFrameCommit() or self.fullTranscriptActive() or self.shimmer_is_overlay or
+                self.render_requests.blocksFrameCommit() or self.fullTranscriptActive() or self.transcript_band_dirty or
                 previous.layout_id == 0 or previous.layout_id != anchor.layout_id or
                 previous.terminal_cols != self.layout.cols or previous.terminal_rows != self.layout.rows or
                 shadow.cols != self.layout.cols or shadow.rows != self.layout.rows or
@@ -8715,6 +8754,8 @@ pub const TranscriptRuntime = struct {
     }
 
     pub fn clearTranscript(self: *TranscriptRuntime, alloc: Allocator) void {
+        if (self.pending_turn_summary) |*pending| pending.deinit(alloc);
+        self.pending_turn_summary = null;
         self.resume_committed_history = null;
         if (self.pending_session_scrollback_handoff) |pending| {
             debug_trace.logf("scroll", "session_scrollback_handoff_discard remaining_rows={d} reason=transcript_clear", .{pending.remaining_rows});
@@ -10628,19 +10669,55 @@ pub const TranscriptRuntime = struct {
     }
 
     pub fn appendTurnSummaryEntry(self: *TranscriptRuntime, alloc: Allocator, summary: types.TurnSummary) !u32 {
+        var turn_recap = try tool_group_projection.computeTurnRecap(alloc, self.notebook.entries.items, self.notebook.tool_details.items);
+        errdefer switch (turn_recap) {
+            .text => |text| alloc.free(text),
+            .uncomputed, .empty => {},
+        };
+        var committed = false;
+        return self.appendTurnSummaryEntryWithRecap(alloc, summary, &turn_recap, &committed);
+    }
+
+    pub fn appendTurnEndMark(self: *TranscriptRuntime, alloc: Allocator, at_ms: i64) !void {
+        const bytes = try alloc.dupe(u8, "\n");
+        errdefer alloc.free(bytes);
+        const entry_id = try transcript_store.appendRawBytesEntryClassifiedAt(self, alloc, bytes, .turn_summary, at_ms);
+        _ = self.hideEntryInline(entry_id);
+        self.markTranscriptContentDirtyFrom(entry_id);
+    }
+
+    pub fn holdTurnSummary(self: *TranscriptRuntime, alloc: Allocator, summary: types.TurnSummary, awaiting_monitor_restore: bool) !void {
+        _ = try self.flushPendingTurnSummary(alloc);
+        const recap = try tool_group_projection.computeTurnRecap(alloc, self.notebook.entries.items, self.notebook.tool_details.items);
+        var stored = false;
+        errdefer if (!stored) switch (recap) {
+            .text => |text| alloc.free(text),
+            .uncomputed, .empty => {},
+        };
+        const at_ms = if (summary.completed_at_ms > 0) summary.completed_at_ms else io_mod.milliTimestamp();
+        try self.appendTurnEndMark(alloc, at_ms);
+        self.pending_turn_summary = .{ .summary = summary, .recap = recap, .awaiting_monitor_restore = awaiting_monitor_restore };
+        stored = true;
+        self.render_requests.request(.footer);
+        try self.syncTranscriptWindow(alloc);
+    }
+
+    pub fn flushPendingTurnSummary(self: *TranscriptRuntime, alloc: Allocator) !bool {
+        var pending = self.pending_turn_summary orelse return false;
+        self.pending_turn_summary = null;
+        var committed = false;
+        errdefer if (!committed) {
+            self.pending_turn_summary = pending;
+        };
+        _ = try self.appendTurnSummaryEntryWithRecap(alloc, pending.summary, &pending.recap, &committed);
+        return true;
+    }
+
+    fn appendTurnSummaryEntryWithRecap(self: *TranscriptRuntime, alloc: Allocator, summary: types.TurnSummary, turn_recap: *transcript_blocks.TurnRecap, committed: *bool) !u32 {
         var line_buf: [128]u8 = undefined;
         const line = formatTurnSummaryLine(&line_buf, summary);
         const entry = try alloc.print("{s}{s}{s}\n", .{ ui_render.dim_style, line, ui_render.reset_style });
-        const turn_recap = tool_group_projection.computeTurnRecap(
-            alloc,
-            self.notebook.entries.items,
-            self.notebook.tool_details.items,
-        ) catch |err| {
-            alloc.free(entry);
-            return err;
-        };
-        // The notebook owns `entry` and `turn_recap` once the append succeeds,
-        // so only a failed append frees them here.
+        // The notebook owns `entry` and `turn_recap` once the append succeeds.
         const entry_id = transcript_store.appendRawBytesEntryClassifiedAt(
             self,
             alloc,
@@ -10648,14 +10725,12 @@ pub const TranscriptRuntime = struct {
             .turn_summary,
             if (summary.completed_at_ms > 0) summary.completed_at_ms else io_mod.milliTimestamp(),
         ) catch |err| {
-            switch (turn_recap) {
-                .text => |text| alloc.free(text),
-                .uncomputed, .empty => {},
-            }
             alloc.free(entry);
             return err;
         };
-        self.notebook.entries.items[self.notebook.entries.items.len - 1].raw_bytes.turn_recap = turn_recap;
+        transcript_store.setLastTurnRecap(self, turn_recap.*);
+        turn_recap.* = .empty;
+        committed.* = true;
         derived.noteAt(&self.notebook, self.notebook.entries.items.len - 1);
         self.shrinkSpareEntriesCapacity(alloc);
         self.markTranscriptContentDirtyFrom(entry_id);
@@ -12279,7 +12354,7 @@ pub const TranscriptRuntime = struct {
 
     pub fn forgetShimmer(self: *TranscriptRuntime) void {
         self.shimmer_active = false;
-        self.shimmer_is_overlay = false;
+        self.live_row_beat_clock = null;
     }
 
     pub fn transcriptCommitDiagnostic(self: *const TranscriptRuntime) TranscriptCommitDiagnostic {

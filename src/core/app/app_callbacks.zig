@@ -434,6 +434,15 @@ pub fn Bindings(comptime App: type) type {
                 };
             }
             if (presentation.summary) |summary| {
+                if (comptime @hasDecl(@TypeOf(app.shell), "holdTurnSummary") and @hasField(App, "child_agents")) {
+                    const agent = agents.screenAgentOf(app);
+                    if (!agent.stream.active and (app.shell.sessionScrollbackHandoffPending() or app_agents_runtime.Runtime(App).agentHasActiveWait(app, agent))) {
+                        app.shell.holdTurnSummary(app.alloc, summary, false) catch |err| {
+                            return .{ .presentation_failed = err };
+                        };
+                        return .committed;
+                    }
+                }
                 _ = app.shell.appendTurnSummaryEntry(app.alloc, summary) catch |err| {
                     return .{ .presentation_failed = err };
                 };

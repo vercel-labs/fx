@@ -930,6 +930,7 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("monitor", "event=session_follow_deferred err={t}", .{err});
                 return false;
             };
+            defer Agents.clearAwaitingMonitorRestore(app, agent);
             if (followed.departed) |departed| stopDeparted(app, agent, registry, departed);
             if (followed.opened) restoreSession(app, agent);
             return true;
