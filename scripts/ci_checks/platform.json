@@ -1901,6 +1901,19 @@
       },
       "why": "Fuzz target login_index covering src/core/auth/login_store.zig."
     },
+    "fuzz:logout_credential_source_clear": {
+      "covers": [
+        "src/core/config/settings_store.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/logout_credential_source_clear/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "logout_credential_source_clear"
+      },
+      "why": "Fuzz target logout_credential_source_clear covering src/core/config/settings_store.zig."
+    },
     "fuzz:markdown_lists": {
       "covers": [
         "src/core/agent/assistant_presentation.zig"

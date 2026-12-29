@@ -1363,12 +1363,17 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn applyLogoutResult(app: *App, result: login_flow.LogoutResult) !void {
-            // Logging out is an explicit rejection of that credential, so a
-            // remembered pointer to it would silently reactivate on next login.
-            // A remembered source always wins resolution, so an active fx login
-            // is the only way one can be remembered; clearing otherwise is a
-            // no-op against a store that holds nothing.
-            if (app.auth.credentialSource() == .fx_login) forgetCredentialSource(app);
+            // Clear matching saved `fx_login` selections (top-level and active workspace)
+            // once local removal is durable, even without a deleted session or active
+            // `fx_login`, so a retired selection cannot stick (RULES D1, RULES S3).
+            if (comptime !host_target.is_wasm) if (!result.local_durability_failed) {
+                const ws_root: ?[]const u8 = if (comptime @hasField(App, "workspace_root")) app.workspace_root else null;
+                if (config_runtime.clearSavedGatewayFxLoginSourceForWorkspace(app.alloc, ws_root)) |cleared| {
+                    if (cleared) debug_trace.logf("auth", "credential choice cleared", .{});
+                } else |err| {
+                    debug_trace.logf("auth", "credential choice not cleared err={s}", .{@errorName(err)});
+                }
+            };
             errdefer if (result.session_deleted) app_agents_runtime.Runtime(App).cancelAllCacheWarmers(app, "logout");
             const changed = try app.auth.reconcileAfterFxLoginLogout(app.alloc);
             applyCredentialChange(app, changed);
@@ -7553,6 +7558,14 @@ test "prompt credential refresh preserves catalog for secret rotation" {
 }
 
 test "logout result reconciles live auth and renders only sanitized notices" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const env = try StartupCredentialTestEnv.install(alloc, &.{ .{ "HOME", home }, .{ "FX_DISABLE_KEYCHAIN", "1" } });
+    defer env.deinit(alloc);
+
     var app: TestApp = .{};
     defer app.deinit();
     app.auth.logout_changed = true;
@@ -7573,6 +7586,14 @@ test "logout result reconciles live auth and renders only sanitized notices" {
 }
 
 test "logout durability failure still reconciles live auth" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const env = try StartupCredentialTestEnv.install(alloc, &.{ .{ "HOME", home }, .{ "FX_DISABLE_KEYCHAIN", "1" } });
+    defer env.deinit(alloc);
+
     var app: TestApp = .{};
     defer app.deinit();
     app.auth.logout_changed = true;
@@ -7588,6 +7609,68 @@ test "logout durability failure still reconciles live auth" {
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "Could not confirm durable fx logout.") != null);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, login_flow.remote_revocation_warning) != null);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "current source is unchanged") == null);
+}
+
+test "applyLogoutResult clears matching workspace fx_login selection when durable" {
+    const alloc = std.testing.allocator;
+    const zio = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(zio, "home/.fx");
+    var fx_dir = try tmp.dir.openDir(zio, "home/.fx", .{ .iterate = true });
+    defer fx_dir.close(zio);
+    fx_dir.setPermissions(zio, std.Io.File.Permissions.fromMode(0o700)) catch {};
+    const initial = "{\"credential_source\":\"stored_key\",\"workspaces\":{\"/a/b\":{\"credential_source\":\"fx_login\"},\"/a/b/\":{\"credential_source\":\"fx_login\"},\"/other\":{\"credential_source\":\"fx_login\"}}}\n";
+    {
+        var f = try fx_dir.createFile(zio, "settings.json", .{ .truncate = true });
+        defer f.close(zio);
+        try f.writeStreamingAll(zio, initial);
+        f.setPermissions(zio, std.Io.File.Permissions.fromMode(0o600)) catch {};
+    }
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const env = try StartupCredentialTestEnv.install(alloc, &.{ .{ "HOME", home }, .{ "FX_DISABLE_KEYCHAIN", "1" } });
+    defer env.deinit(alloc);
+
+    const WorkspaceLogoutApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        workspace_root: []const u8,
+        auth: TestAuth = .{},
+        main_agent: struct { session: FakeWarmingSession = .{} } = .{},
+        model_cache: TestModelCache = .{},
+        shell: struct { render_requests: TestRenderRequests = .{} } = .{},
+        pub fn writeDomainNotice(_: *@This(), _: types.SemanticNotice, _: bool) !void {}
+        fn flushBeforeBlockingExternalWork(_: *@This()) !void {}
+    };
+
+    var app: WorkspaceLogoutApp = .{ .workspace_root = "/a/b" };
+    app.auth.active_source = .chatgpt_subscription;
+
+    // A durability failure leaves saved selections untouched (RULES D1).
+    try Runtime(WorkspaceLogoutApp).applyLogoutResult(&app, .{ .session_deleted = true, .local_durability_failed = true });
+    {
+        var f = try fx_dir.openFile(zio, "settings.json", .{});
+        defer f.close(zio);
+        const bytes = try io_mod.readFileToEnd(alloc, &f, 4096);
+        defer alloc.free(bytes);
+        try std.testing.expectEqualStrings(initial, bytes);
+    }
+
+    // Durable logout clears dangling matching workspace pins even when session_deleted is false and another source is active.
+    try Runtime(WorkspaceLogoutApp).applyLogoutResult(&app, .{ .session_deleted = false, .local_durability_failed = false });
+    {
+        var f = try fx_dir.openFile(zio, "settings.json", .{});
+        defer f.close(zio);
+        const bytes = try io_mod.readFileToEnd(alloc, &f, 4096);
+        defer alloc.free(bytes);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("stored_key", parsed.value.object.get("credential_source").?.string);
+        const ws = parsed.value.object.get("workspaces").?.object;
+        try std.testing.expect(!ws.get("/a/b").?.object.contains("credential_source"));
+        try std.testing.expect(!ws.get("/a/b/").?.object.contains("credential_source"));
+        try std.testing.expectEqualStrings("fx_login", ws.get("/other").?.object.get("credential_source").?.string);
+    }
 }
 
 test "a logout that fails before its revocation starts gives the lease back, so a retry while the TUI stays open sends it" {
@@ -7962,12 +8045,14 @@ const StartupCredentialTestEnv = struct {
         errdefer self.map.deinit();
         try self.map.put("FX_DISABLE_KEYCHAIN", "1");
         for (entries) |entry| try self.map.put(entry[0], entry[1]);
+        profile_paths.resetFxHomeForTest();
         io_mod.setEnvironMap(&self.map);
         return self;
     }
 
     fn deinit(self: *StartupCredentialTestEnv, alloc: std.mem.Allocator) void {
         io_mod.resetEnvironForTest();
+        profile_paths.resetFxHomeForTest();
         self.map.deinit();
         alloc.destroy(self);
     }
@@ -9364,6 +9449,13 @@ test "a configured switch after the connection was removed from settings names t
 }
 
 test "cache warming stop: app auth runtime cancels warming on auth and route changes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(home);
+    const env = try StartupCredentialTestEnv.install(std.testing.allocator, &.{ .{ "HOME", home }, .{ "FX_DISABLE_KEYCHAIN", "1" } });
+    defer env.deinit(std.testing.allocator);
+
     var app: TestApp = .{};
     defer app.deinit();
     const R = Runtime(TestApp);
@@ -9417,12 +9509,6 @@ test "cache warming stop: app auth runtime cancels warming on auth and route cha
     try std.testing.expectEqual(@as(usize, 5), app.main_agent.session.cancels);
 
     // /logout vercel routes to logoutFxLogin and cancels warming when auth changed.
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const home = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
-    defer std.testing.allocator.free(home);
-    const env = try StartupCredentialTestEnv.install(std.testing.allocator, &.{ .{ "HOME", home }, .{ "FX_DISABLE_KEYCHAIN", "1" } });
-    defer env.deinit(std.testing.allocator);
     app.auth.logout_changed = true;
     try R.runLogoutCommand(&app, app.agent(), "vercel");
     try std.testing.expectEqual(@as(usize, 6), app.main_agent.session.cancels);
