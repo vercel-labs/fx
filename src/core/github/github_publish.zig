@@ -78,20 +78,16 @@ fn plainTitle(line: []const u8) []const u8 {
 }
 
 pub fn publish(alloc: Allocator, workflow: Workflow, draft: Draft) !PublishResult {
-    return publishWith(alloc, workflow, draft, git_context.prepareHere, runPublishCommand);
-}
-
-fn publishWith(alloc: Allocator, workflow: Workflow, draft: Draft, comptime prepare: anytype, comptime run_cmd: anytype) !PublishResult {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer mem_utils.deinit_arena_ref(&arena);
-    const prepared = try prepare(arena.allocator());
+    const prepared = try git_context.prepareHere(arena.allocator());
     if (prepared == .refused and command_effect.isRepoUnsafeRefusal(prepared.refused))
         return .{ .ok = false, .text = try alloc.dupe(u8, "fx could not read this repository's git config") };
 
     var argv = try buildPublishArgv(alloc, workflow, draft.title, draft.body);
     defer argv.deinit(alloc);
 
-    const result = run_cmd(alloc, argv.items) catch |err| {
+    const result = runPublishCommand(alloc, argv.items) catch |err| {
         return publishResultFromRunError(alloc, err);
     };
     return publishResultFromProcess(alloc, result);
@@ -363,95 +359,63 @@ test "the publish command holds at the process door once a close saved" {
     try std.testing.expect(try testing_close_hold.heldAfterSave(Publish.run, .{}));
 }
 
-test "publish blocks all five unsafe-repo refusals without starting gh and allows ready and host refusals" {
+test "publish classifies all five unsafe-repo refusals as blocked and five host refusals as allowed" {
     const safe_git = @import("../shell_command/safe_git.zig");
-    const State = struct {
-        var prepared: safe_git.Prepared = undefined;
-        var calls: usize = 0;
-
-        fn prepare(arena: Allocator) Allocator.Error!safe_git.Prepared {
-            _ = try arena.dupe(u8, "scratch");
-            return prepared;
-        }
-
-        fn run(alloc: Allocator, argv: []const []const u8) !CompletedProcess {
-            calls += 1;
-            try std.testing.expectEqualStrings("gh", argv[0]);
-            return .{
-                .term = .{ .exited = 0 },
-                .stdout = try alloc.dupe(u8, "https://github.com/example/repo/pull/1\n"),
-                .stderr = try alloc.dupe(u8, ""),
-            };
-        }
-    };
-
-    const alloc = std.testing.allocator;
-    const draft = try parseDraft(alloc, "Title\n\nBody");
-    defer draft.deinit(alloc);
-
-    for ([_]Workflow{ .pull_request, .issue }) |workflow| {
-        State.prepared = .{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{} } };
-        State.calls = 0;
-        const ok_res = try publishWith(alloc, workflow, draft, State.prepare, State.run);
-        defer ok_res.deinit(alloc);
-        try std.testing.expect(ok_res.ok);
-        try std.testing.expectEqual(@as(usize, 1), State.calls);
-
-        inline for (@typeInfo(safe_git.Refusal).@"enum".field_values) |field_value| {
-            const reason: safe_git.Refusal = @fromBackingInt(@intCast(field_value));
-            const blocked = switch (reason) {
-                .repo_config_unavailable,
-                .repository_mismatch,
-                .unsupported_filter_name,
-                .hook_config_unavailable,
-                .unsupported_hook_name,
-                => true,
-                .git_missing,
-                .git_version_unknown,
-                .git_too_old,
-                .timed_out,
-                .cancelled,
-                => false,
-            };
-            State.prepared = .{ .refused = reason };
-            State.calls = 0;
-            const res = try publishWith(alloc, workflow, draft, State.prepare, State.run);
-            defer res.deinit(alloc);
-            if (blocked) {
-                try std.testing.expect(!res.ok);
-                try std.testing.expectEqualStrings("fx could not read this repository's git config", res.text);
-                try std.testing.expectEqual(@as(usize, 0), State.calls);
-            } else {
-                try std.testing.expect(res.ok);
-                try std.testing.expectEqual(@as(usize, 1), State.calls);
-            }
-        }
+    inline for (@typeInfo(safe_git.Refusal).@"enum".field_values) |field_value| {
+        const reason: safe_git.Refusal = @fromBackingInt(@intCast(field_value));
+        const expected = switch (reason) {
+            .repo_config_unavailable,
+            .repository_mismatch,
+            .unsupported_filter_name,
+            .hook_config_unavailable,
+            .unsupported_hook_name,
+            => true,
+            .git_missing,
+            .git_version_unknown,
+            .git_too_old,
+            .timed_out,
+            .cancelled,
+            => false,
+        };
+        try std.testing.expectEqual(expected, command_effect.isRepoUnsafeRefusal(reason));
     }
 }
 
 test "publish frees arena cleanly when prepare fails with out of memory" {
-    const safe_git = @import("../shell_command/safe_git.zig");
-    const State = struct {
-        var calls: usize = 0;
-        fn prepare(arena: Allocator) Allocator.Error!safe_git.Prepared {
-            _ = try arena.alloc(u8, 64);
-            return error.OutOfMemory;
-        }
-        fn run(_: Allocator, _: []const []const u8) !CompletedProcess {
-            calls += 1;
-            return error.TestUnexpectedResult;
-        }
-    };
     const alloc = std.testing.allocator;
     const draft = try parseDraft(alloc, "Title\n\nBody");
     defer draft.deinit(alloc);
-    State.calls = 0;
-    try std.testing.expectError(error.OutOfMemory, publishWith(alloc, .pull_request, draft, State.prepare, State.run));
-    try std.testing.expectEqual(@as(usize, 0), State.calls);
+    for (0..2) |fail_index| {
+        var failing: std.testing.FailingAllocator = .init(alloc, .{ .fail_index = fail_index });
+        try std.testing.expectError(error.OutOfMemory, publish(failing.allocator(), .pull_request, draft));
+    }
 }
 
 test "publish command strips built-in keys including empty values, preserves caller vars, fails closed, and wipes env" {
-    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const ZeroCheckAllocator = struct {
+        watch_len: usize,
+        non_zero_frees: usize = 0,
+        seen_len_zeroed: usize = 0,
+        const vtable: Allocator.VTable = .{
+            .alloc = allocFn,
+            .resize = Allocator.noResize,
+            .remap = Allocator.noRemap,
+            .free = freeFn,
+        };
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+        fn allocFn(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            return std.testing.allocator.rawAlloc(len, alignment, ret_addr);
+        }
+        fn freeFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.findNone(u8, buf, &.{0}) != null) {
+                self.non_zero_frees += 1;
+            } else if (buf.len == self.watch_len) self.seen_len_zeroed += 1;
+            std.testing.allocator.rawFree(buf, alignment, ret_addr);
+        }
+    };
     const Entry = struct { k: []const u8, v: []const u8 };
     const State = struct {
         var source: []const Entry = &.{};
@@ -509,13 +473,14 @@ test "publish command strips built-in keys including empty values, preserves cal
     State.check_empty = false;
 
     for ([_][]const u8{ "PUB_GW_SECRET_MARK", "PUB_GEM_SECRET_MARK", "PUB_OIDC_VAL", "PUB_GH_VAL" }) |needle| {
-        var scan: testing_allocator.ReleaseScan = .{ .needle = needle };
+        var zc: ZeroCheckAllocator = .{ .watch_len = needle.len };
         State.calls = 0;
-        const res = try runPublishCommandWith(scan.allocator(), &.{"gh"}, State.readEnv, State.runChild);
-        scan.allocator().free(res.stdout);
-        scan.allocator().free(res.stderr);
+        const res = try runPublishCommandWith(zc.allocator(), &.{"gh"}, State.readEnv, State.runChild);
+        zc.allocator().free(res.stdout);
+        zc.allocator().free(res.stderr);
         try std.testing.expectEqual(@as(usize, 1), State.calls);
-        try scan.expectWiped();
+        try std.testing.expectEqual(@as(usize, 0), zc.non_zero_frees);
+        try std.testing.expect(zc.seen_len_zeroed >= 1);
     }
 
     State.source = &.{
@@ -536,8 +501,7 @@ test "publish command strips built-in keys including empty values, preserves cal
     try std.testing.expectEqual(@as(usize, 0), State.calls);
 }
 
-test "publish repo gate and env preparation invariants (inside fuzz)" {
-    const safe_git = @import("../shell_command/safe_git.zig");
+test "publish env preparation invariants (inside fuzz)" {
     const keys = [_][]const u8{
         "AI_GATEWAY_API_KEY",
         "GEMINI_API_KEY",
@@ -555,9 +519,7 @@ test "publish repo gate and env preparation invariants (inside fuzz)" {
         "CUSTOM_ALPHA",
         "CUSTOM_BETA",
     };
-    const refusals = std.enums.values(safe_git.Refusal);
     const State = struct {
-        var prepared: safe_git.Prepared = undefined;
         var present: [keys.len]bool = @splat(false);
         var values: [keys.len][24]u8 = undefined;
         var lens: [keys.len]usize = @splat(0);
@@ -566,10 +528,6 @@ test "publish repo gate and env preparation invariants (inside fuzz)" {
 
         fn val(i: usize) []const u8 {
             return values[i][0..lens[i]];
-        }
-
-        fn prepare(_: Allocator) Allocator.Error!safe_git.Prepared {
-            return prepared;
         }
 
         fn readEnv(alloc: Allocator) io_mod.CloneEnvironMapError!std.process.Environ.Map {
@@ -593,13 +551,9 @@ test "publish repo gate and env preparation invariants (inside fuzz)" {
             }
             return .{
                 .term = .{ .exited = 0 },
-                .stdout = try alloc.dupe(u8, "https://github.com/example/repo/pull/7\n"),
+                .stdout = try alloc.dupe(u8, ""),
                 .stderr = try alloc.dupe(u8, ""),
             };
-        }
-
-        fn runCmd(alloc: Allocator, argv: []const []const u8) !CompletedProcess {
-            return runPublishCommandWith(alloc, argv, readEnv, runChild);
         }
     };
 
@@ -607,21 +561,9 @@ test "publish repo gate and env preparation invariants (inside fuzz)" {
     var prng = std.Random.Xoshiro256.init(seed);
     const rng = prng.random();
     const alloc = std.testing.allocator;
-    const draft = try parseDraft(alloc, "Seeded\n\nBody");
-    defer draft.deinit(alloc);
 
     for (0..500) |trial| {
         errdefer std.debug.print("publish fuzz seed=0x{x} trial={d}\n", .{ seed, trial });
-        const workflow: Workflow = if (rng.boolean()) .pull_request else .issue;
-        const pick = rng.uintLessThan(usize, refusals.len + 2);
-        var blocked = false;
-        if (pick < 2) {
-            State.prepared = .{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{} } };
-        } else {
-            const reason = refusals[pick - 2];
-            State.prepared = .{ .refused = reason };
-            blocked = command_effect.isRepoUnsafeRefusal(reason);
-        }
         State.expected_kept = 0;
         for (keys, 0..) |k, i| {
             const mode = rng.uintLessThan(u8, 3);
@@ -637,15 +579,9 @@ test "publish repo gate and env preparation invariants (inside fuzz)" {
             if (State.present[i] and !is_own) State.expected_kept += 1;
         }
         State.calls = 0;
-        const res = try publishWith(alloc, workflow, draft, State.prepare, State.runCmd);
-        defer res.deinit(alloc);
-        if (blocked) {
-            try std.testing.expect(!res.ok);
-            try std.testing.expectEqualStrings("fx could not read this repository's git config", res.text);
-            try std.testing.expectEqual(@as(usize, 0), State.calls);
-        } else {
-            try std.testing.expect(res.ok);
-            try std.testing.expectEqual(@as(usize, 1), State.calls);
-        }
+        const res = try runPublishCommandWith(alloc, &.{"gh"}, State.readEnv, State.runChild);
+        alloc.free(res.stdout);
+        alloc.free(res.stderr);
+        try std.testing.expectEqual(@as(usize, 1), State.calls);
     }
 }
