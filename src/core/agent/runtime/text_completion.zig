@@ -228,10 +228,7 @@ fn sendAndRead(alloc: Allocator, request: Request) Error!Outcome {
             // finds only whole; the preview's cut could also drop its `...`.
             var mask_arena = std.heap.ArenaAllocator.init(alloc);
             defer mask_arena.deinit();
-            const masked = if (request.prior_api_key) |prior|
-                try runtime_gateway_step.maskedErrorDetail(mask_arena.allocator(), detail, prior)
-            else
-                try text_utils.maskSecretsCutShort(mask_arena.allocator(), detail);
+            const masked = try runtime_gateway_step.maskedErrorDetail(mask_arena.allocator(), detail, request.prior_api_key);
             var detail_buf: [512]u8 = undefined;
             const safe_detail = debug_trace.preview(debug_trace.terminalPreview(&detail_buf, masked), 240);
             var outcome = try failed(alloc, .provider, "kind={s} detail={s}", .{ @tagName(failure.kind), safe_detail });
@@ -491,7 +488,7 @@ pub const CompactorCaller = struct {
         if (self.usage_sink) |sink| sink.recordStopped(receipt);
     }
 
-    pub fn deinit(self: *CompactorCaller) void {
+    pub noinline fn deinit(self: *CompactorCaller) void {
         if (self.renewed) |renewed| credential_renewal.free(std.heap.c_allocator, renewed.credential);
         if (self.prior_api_key) |key| secret.zeroAndFree(std.heap.c_allocator, key);
         self.renewed = null;

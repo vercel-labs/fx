@@ -4505,7 +4505,7 @@ fn matchesInlineKey(text: []const u8, start: usize) ?SecretSpan {
 
 /// Standalone three-segment JWT (`eyJ<b64>.eyJ<b64>.<sig>`). Rejects a fourth
 /// `.`-joined base64url segment and leaves a trailing sentence period alone.
-fn matchesJwt(text: []const u8, start: usize) ?SecretSpan {
+noinline fn matchesJwt(text: []const u8, start: usize) ?SecretSpan {
     var pos = start;
     for (0..2) |_| {
         if (!std.mem.startsWith(u8, text[pos..], "eyJ")) return null;
@@ -4517,8 +4517,7 @@ fn matchesJwt(text: []const u8, start: usize) ?SecretSpan {
     }
     const sig_start = pos;
     while (pos < text.len and isTokenBodyChar(.random, text[pos])) : (pos += 1) {}
-    if (pos - sig_start < 3) return null;
-    if (pos + 1 < text.len and text[pos] == '.' and isTokenBodyChar(.random, text[pos + 1])) return null;
+    if (pos - sig_start < 3 or (pos + 1 < text.len and text[pos] == '.' and isTokenBodyChar(.random, text[pos + 1]))) return null;
     return .{ .prefix_end = start, .value_len = pos - start, .kind = "jwt" };
 }
 
@@ -4527,7 +4526,7 @@ fn matchesJwt(text: []const u8, start: usize) ?SecretSpan {
 /// `Bearer OPENAI_API_KEY=...`: a token stops at `=`, and the scan goes on
 /// past the name, so it would not find the value, which need not look like
 /// a token.
-fn throughAssignment(text: []const u8, token: SecretSpan) SecretSpan {
+noinline fn throughAssignment(text: []const u8, token: SecretSpan) SecretSpan {
     const end = token.prefix_end + token.value_len;
     if (end >= text.len or text[end] != '=') return token;
     var key_start = end;
