@@ -243,14 +243,7 @@ fn buildMcpCallContext(context: *Context, arena: Allocator, cancel: ?*std.atomic
         ctx.api_key = try arena.dupe(u8, ctx.api_key);
         ctx.gateway_team = if (ctx.gateway_team) |team| try arena.dupe(u8, team) else null;
         ctx.account_id = if (ctx.account_id) |id| try arena.dupe(u8, id) else null;
-        ctx.permission_mode = .ask;
-        ctx.permission_rules = .{};
-        ctx.permission_grants = &.{};
-        ctx.session_grants = &.{};
-        ctx.permission_state_override = null;
-        ctx.advertised_dynamic_tool_names = &.{};
     }
-    if (mcpCallStopped(context, cancel)) return error.AgentEnded;
     const snap = context.turn.resolveLiveAuthority(arena) catch |err|
         return if (err == error.ChildNotAttached) error.AgentEnded else err;
     if (mcpCallStopped(context, cancel)) return error.AgentEnded;
