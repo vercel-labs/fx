@@ -39,6 +39,8 @@ CATEGORY_BINARY_MARKER = "binary_marker"
 # and the 15 f128 symbols below already guard `RequestEstimate.jsonParse`.
 FORBIDDEN_DEFINED_SUBSTRINGS: tuple[str, ...] = (
     "Sha1.",
+    "Sha224",
+    "crypto.aegis.",
     "tls.Client.logSecrets",
     "math.big.",
     "heap.SmpAllocator.",

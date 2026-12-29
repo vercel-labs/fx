@@ -992,8 +992,8 @@ const Entry = struct {
             self.state = state_for_worker_error(err, self.state);
             debug_trace.logf(
                 "core",
-                "managed execution worker failed boundary=worker_route execution_id={s} err={s} state={s}",
-                .{ self.execution_id, @errorName(err), @tagName(self.state) },
+                "managed execution worker failed boundary=worker_route execution_id={s} err={t} state={s}",
+                .{ self.execution_id, err, @tagName(self.state) },
             );
             self.barrier.output_drained = true;
             self.mutex.unlock(zio);
@@ -2187,8 +2187,8 @@ pub const Runtime = struct {
         // the read returns at once.
         if (background) |token| zio.vtable.groupAwait(zio.userdata, &self.background, token) catch |err| debug_trace.logf(
             "shell",
-            "background command work awaited at shutdown err={s}",
-            .{@errorName(err)},
+            "background command work awaited at shutdown err={t}",
+            .{err},
         );
         if (live_len > 0) input_loop_guard.noteBlockingWork(.thread_join);
         for (live[0..live_len]) |entry| {

@@ -19,7 +19,7 @@ pub const Command = struct {
         if (!result.cancelled) return null;
         const command_result_json: ?[]const u8 = if (result.command_result) |command_result|
             command_result.toJson(arena) catch |err| blk: {
-                debug_trace.logf("tool", "cancelled command result metadata omitted err={s}", .{@errorName(err)});
+                debug_trace.logf("tool", "cancelled command result metadata omitted err={t}", .{err});
                 break :blk null;
             }
         else
