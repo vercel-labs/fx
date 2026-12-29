@@ -3,9 +3,9 @@ set -euo pipefail; set +x; export LC_ALL=C; umask 077; shopt -s nullglob
 emit() { [ -z "${FX_SIGN_TRACE_LOG:-}" ] || printf '{"v":"sign.v1","event":"%s"}\n' "$1" 2>/dev/null >> "$FX_SIGN_TRACE_LOG" || true; }
 die() { emit sign.error; printf 'sign-release: %s\n' "$1" >&2; exit 1; }
 [ "$#" -eq 6 ] || die "usage"; dir=$1 out=$2 ch=$3 ref=$4 ver=$5 build=$6 work=""
-[[ -n "$out" && "$out" != -* && ! -L "$out" ]] || die "bad out"; trap 'rm -rf -- ${work:+"$work"} "$out/.SHA256SUMS.$$" "$out/.SHA256SUMS.sig.$$"' EXIT
+[[ -n "$out" && "$out" != -* && "$out" != */ && ! -L "$out" ]] || die "bad out"; trap 'rm -rf -- ${work:+"$work"} "$out/.SHA256SUMS.$$" "$out/.SHA256SUMS.sig.$$"' EXIT
 emit sign.start; sv='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; dr='^dev/[0-9a-f]{40}$'
-[[ -d "$dir" && ! -L "$dir" && "$ver" =~ $sv ]] || die "bad args"
+[[ "$dir" != */ && -d "$dir" && ! -L "$dir" && "$ver" =~ $sv ]] || die "bad args"
 case "$ch" in
   stable) [[ "$ref" == "v$ver" && "$build" == "0" ]] || die "bad stable args" ;;
   dev) [[ "$ref" =~ $dr && "$build" =~ ^[1-9][0-9]*$ && ${#build} -le 10 && $((10#$build)) -le 4294967295 ]] || die "bad dev args" ;;
@@ -28,5 +28,5 @@ printf '%s' "$FX_SIGNING_KEY_BASE64" | tr -d '[:space:]' | "$ssl" base64 -d -A >
 [[ "$("$ssl" pkey -pubin -in "$work/pub.pem" -outform DER 2>/dev/null | od -An -tx1 | tr -d '[:space:]')" =~ ^302a300506032b6570032100[0-9a-f]{64}$ ]] || die "bad key"; emit sign.key_loaded
 if ! "$ssl" pkeyutl -sign -inkey "$work/k.pem" -passin pass: -rawin -in "$work/SHA256SUMS" -out "$work/SHA256SUMS.sig" </dev/null >/dev/null 2>&1 || [ "$(wc -c < "$work/SHA256SUMS.sig")" -ne 64 ]; then die "sign failed"; fi; emit sign.signed
 "$ssl" pkeyutl -verify -pubin -inkey "$work/pub.pem" -rawin -in "$work/SHA256SUMS" -sigfile "$work/SHA256SUMS.sig" </dev/null >/dev/null 2>&1 || die "verify failed"; emit sign.self_verified
-mkdir -p -- "$out" 2>/dev/null || die "bad out"; install -m 0644 -- "$work/SHA256SUMS" "$out/.SHA256SUMS.$$" && install -m 0644 -- "$work/SHA256SUMS.sig" "$out/.SHA256SUMS.sig.$$"
-mv -f -- "$out/.SHA256SUMS.$$" "$out/SHA256SUMS" && mv -f -- "$out/.SHA256SUMS.sig.$$" "$out/SHA256SUMS.sig"
+mkdir -p -- "$out" 2>/dev/null || die "bad out"; [[ ! -d "$out/SHA256SUMS" && ! -d "$out/SHA256SUMS.sig" ]] || die "bad out"; install -m 0644 -- "$work/SHA256SUMS" "$out/.SHA256SUMS.$$" 2>/dev/null || die "write failed"; install -m 0644 -- "$work/SHA256SUMS.sig" "$out/.SHA256SUMS.sig.$$" 2>/dev/null || die "write failed"
+mv -f -- "$out/.SHA256SUMS.sig.$$" "$out/SHA256SUMS.sig" 2>/dev/null || die "write failed"; mv -f -- "$out/.SHA256SUMS.$$" "$out/SHA256SUMS" 2>/dev/null || die "write failed"
