@@ -780,7 +780,7 @@ fn writeWakeByte(write_end: posix.fd_t) void {
     const byte = [1]u8{0};
     const rc = std.c.write(write_end, &byte, 1);
     if (rc == 1) return;
-    const reason = if (rc < 0) @tagName(std.posix.errno(rc)) else "short write";
+    const reason = if (rc < 0) std.enums.tagName(std.posix.E, std.posix.errno(rc)) orelse "UNKNOWN" else "short write";
     debug_trace.logf("mcp-call", "bridge wake not written err={s}; the wait ends at its safety poll", .{reason});
 }
 
@@ -1044,7 +1044,7 @@ fn sendAll(fd: posix.socket_t, bytes: []const u8, stall_ms: u32) bool {
         if (rc < 0) switch (posix.errno(rc)) {
             .AGAIN, .INTR => {},
             else => |err| {
-                debug_trace.logf("mcp-call", "reply write ended after {d} of {d} bytes err={s}", .{ sent, bytes.len, @tagName(err) });
+                debug_trace.logf("mcp-call", "reply write ended after {d} of {d} bytes err={s}", .{ sent, bytes.len, std.enums.tagName(std.posix.E, err) orelse "UNKNOWN" });
                 return false;
             },
         };
@@ -1158,7 +1158,7 @@ const Watch = struct {
             if (!self.extra_logged and seen != .quiet) {
                 self.extra_logged = true;
                 switch (seen) {
-                    .failed => |err| debug_trace.logf("mcp-call", "request={d} disconnect watch could not peek the client err={s}; it checks again every 100 ms", .{ @backingInt(self.id), @tagName(err) }),
+                    .failed => |err| debug_trace.logf("mcp-call", "request={d} disconnect watch could not peek the client err={s}; it checks again every 100 ms", .{ @backingInt(self.id), std.enums.tagName(std.posix.E, err) orelse "UNKNOWN" }),
                     else => debug_trace.logf("mcp-call", "request={d} client sent bytes after its request line; the watch leaves them unread", .{@backingInt(self.id)}),
                 }
             }

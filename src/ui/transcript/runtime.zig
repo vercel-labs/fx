@@ -6948,6 +6948,15 @@ const CompactTranscriptSourceCache = struct {
     next_replacement: usize = 0,
     live_rows: ?u16 = null,
 
+    fn initInto(self: *CompactTranscriptSourceCache) void {
+        const info = @typeInfo(CompactTranscriptSourceCache).@"struct";
+        inline for (info.field_names, info.field_types, info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "entries")) continue;
+            @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
+        }
+        for (&self.entries) |*entry| entry.* = null;
+    }
+
     fn setLiveRows(self: *CompactTranscriptSourceCache, alloc: Allocator, rows: ?u16) void {
         if (self.live_rows == rows) return;
         self.deinit(alloc);
@@ -6958,7 +6967,7 @@ const CompactTranscriptSourceCache = struct {
         for (&self.entries) |*entry| {
             if (entry.*) |*cached| cached.source.deinit(alloc);
         }
-        self.* = .{};
+        self.initInto();
     }
 
     fn findEntry(
@@ -7118,6 +7127,18 @@ pub const TranscriptNotebook = struct {
     /// The tool-group projection its preparations keep, and the first entry
     /// a write changed since (`derived/derived.zig`).
     derived: derived.Derived = .{},
+
+    pub fn initInto(self: *TranscriptNotebook) void {
+        @setEvalBranchQuota(10_000);
+        const info = @typeInfo(TranscriptNotebook).@"struct";
+        inline for (info.field_names, info.field_types, info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "compact_transcript_source_cache") or
+                std.mem.eql(u8, field_name, "worker_status")) continue;
+            @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
+        }
+        self.compact_transcript_source_cache.initInto();
+        self.worker_status = .none;
+    }
 };
 
 /// A hash of everything a tool detail holds, its text included.
@@ -7658,15 +7679,29 @@ pub const TranscriptRuntime = struct {
     last_screen_write_accepted_bytes: usize = 0,
     ui_observer: render_engine.ui_observer.UiObserver = .{},
 
-    pub noinline fn init() TranscriptRuntime {
-        var result: TranscriptRuntime = .{
-            .notebook = .{ .compact_transcript_source_cache = undefined },
-        };
-        for (&result.notebook.compact_transcript_source_cache.entries) |*entry| {
-            entry.* = null;
+    pub fn initInto(self: *TranscriptRuntime) void {
+        @setEvalBranchQuota(100_000);
+        const info = @typeInfo(TranscriptRuntime).@"struct";
+        inline for (info.field_names, info.field_types, info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "notebook") or
+                std.mem.eql(u8, field_name, "transcript_window") or
+                std.mem.eql(u8, field_name, "terminal_owed") or
+                std.mem.eql(u8, field_name, "layout")) continue;
+            if (comptime field_type == void) {
+                @field(self.*, field_name) = {};
+                continue;
+            }
+            @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
         }
-        result.notebook.compact_transcript_source_cache.next_replacement = 0;
-        result.notebook.compact_transcript_source_cache.live_rows = null;
+        self.layout = undefined;
+        self.notebook.initInto();
+        self.transcript_window = null;
+        self.terminal_owed.initInto();
+    }
+
+    pub noinline fn init() TranscriptRuntime {
+        var result: TranscriptRuntime = undefined;
+        result.initInto();
         return result;
     }
 
@@ -7689,6 +7724,18 @@ pub const TranscriptRuntime = struct {
         self.discardInstalledFullTranscriptPage();
     }
 
+    pub fn initSlotInto(slot: *TranscriptSlot) void {
+        @setEvalBranchQuota(100_000);
+        const info = @typeInfo(TranscriptSlot).@"struct";
+        inline for (info.field_names, info.field_types, info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "notebook") or
+                std.mem.eql(u8, field_name, "transcript_window")) continue;
+            @field(slot.*, field_name) = field_attrs.defaultValue(field_type).?;
+        }
+        slot.notebook.initInto();
+        slot.transcript_window = null;
+    }
+
     /// Puts `slot`'s transcript on the screen and keeps the one that was
     /// attached in `slot`. Never runs mid-paint or during a scrollback
     /// handoff. A caller that changes which agent is on screen requests a
@@ -7704,7 +7751,8 @@ pub const TranscriptRuntime = struct {
 
     /// Frees a transcript that is not on screen.
     pub fn deinitSlot(slot: *TranscriptSlot, alloc: Allocator) void {
-        var holder: TranscriptRuntime = .{};
+        var holder: TranscriptRuntime = undefined;
+        holder.initInto();
         holder.swapSlot(slot);
         holder.deinit(alloc);
     }

@@ -570,6 +570,7 @@ pub const Family = struct {
 /// `error.InvalidSessionFormat` with `problem` set when the registry or
 /// relationship index cannot be read.
 pub fn lockFamily(alloc: Allocator, store: *session_store.Store, root_id: []const u8, wait_ms: u64, problem: *Problem) !Family {
+    @branchHint(.cold);
     const started = io_mod.milliTimestamp();
     var family: Family = .{ .alloc = alloc, .registry = try child_state.Registry.init(alloc, root_id) };
     errdefer family.release();

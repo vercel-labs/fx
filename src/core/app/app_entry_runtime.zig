@@ -993,7 +993,7 @@ fn replaceProcessDefault(replacement: Replacement, keep_fd: ?i32) std.process.Re
         .prepared => |launch| {
             // The main thread may be blocked in I/O. Use only the prebuilt vectors here.
             const rc = std.c.execve(launch.argv[0].?, launch.argv.ptr, launch.envp.ptr);
-            debug_trace.logf("upgrade", "event=deadline_exec_failed errno={s}", .{@tagName(std.posix.errno(rc))});
+            debug_trace.logf("upgrade", "event=deadline_exec_failed errno={s}", .{std.enums.tagName(std.posix.E, std.posix.errno(rc)) orelse "UNKNOWN"});
             return error.SystemResources;
         },
     }
