@@ -418,12 +418,15 @@ pub const Registry = struct {
         return null;
     }
 
+    /// Test-only: appends a legacy `.one_off` child record for unit tests and
+    /// the registered `authority_check_sequences` fuzz target (`RULES H2`, `RULES H8`).
     pub fn appendOneOff(
         self: *Registry,
         alloc: Allocator,
         child_id: []const u8,
         active: ActiveWork,
     ) !void {
+        if (comptime !builtin.is_test) @compileError("appendOneOff is test-only");
         const owned_id = try alloc.dupe(u8, child_id);
         errdefer alloc.free(owned_id);
         var cloned_active = try active.clone(alloc);
@@ -590,7 +593,7 @@ pub const Registry = struct {
 };
 
 /// Held across a load, a change and its save.
-pub const Lock = struct {
+const Lock = struct {
     mutex: *std.Io.Mutex,
 
     pub fn release(self: *Lock) void {
@@ -867,8 +870,7 @@ pub const V2Children = struct {
     }
 
     /// The children the first load left out, once: a later call gives none.
-    /// Loads the registry when nothing has yet. `alloc` owns the result;
-    /// free it with `freeUnread`.
+    /// Loads the registry when nothing has yet. `alloc` owns the result.
     fn takeUnread(self: *V2Children, alloc: Allocator) ![]Unread {
         self.state.lockUncancelable(io_mod.getIo());
         defer self.state.unlock(io_mod.getIo());
@@ -2573,11 +2575,6 @@ pub const Unread = struct {
     }
 };
 
-fn freeUnread(alloc: Allocator, unread: []const Unread) void {
-    for (unread) |child| child.deinit(alloc);
-    alloc.free(unread);
-}
-
 /// Pure: the registry a v2 parent's folded children describe. The
 /// manager's reopen repair has finished every open item, so an open one
 /// here means another writer and is refused. A child whose saved lines
@@ -3197,19 +3194,7 @@ fn parseFingerprint(raw: []const u8) ![32]u8 {
     return result;
 }
 
-fn cloneStrings(alloc: Allocator, source: []const []u8) ![][]u8 {
-    const result = try alloc.alloc([]u8, source.len);
-    var built: usize = 0;
-    errdefer {
-        for (result[0..built]) |value| alloc.free(value);
-        alloc.free(result);
-    }
-    for (source) |value| {
-        result[built] = try alloc.dupe(u8, value);
-        built += 1;
-    }
-    return result;
-}
+pub const cloneStrings = domain.cloneStrings;
 
 fn freeStrings(alloc: Allocator, values: [][]u8) void {
     for (values) |value| alloc.free(value);
@@ -3862,13 +3847,19 @@ test "a parent's load keeps the children it can read and names the one it left o
     try std.testing.expectEqual(@as(usize, 1), registry.children.len);
     try std.testing.expectEqualStrings("writer", registry.children[0].agentName().?);
     const unread = try store.takeUnread(alloc);
-    defer freeUnread(alloc, unread);
+    defer {
+        for (unread) |child| child.deinit(alloc);
+        alloc.free(unread);
+    }
     try std.testing.expectEqual(@as(usize, 1), unread.len);
     try std.testing.expectEqualStrings("1786460757753-reviewer", unread[0].id);
     try std.testing.expectEqualStrings("reviewer", unread[0].agent.?);
     // Told once: a second take gives none, and the registry keeps the writer.
     const again = try store.takeUnread(alloc);
-    defer freeUnread(alloc, again);
+    defer {
+        for (again) |child| child.deinit(alloc);
+        alloc.free(again);
+    }
     try std.testing.expectEqual(@as(usize, 0), again.len);
     var later = try store.load(alloc);
     defer later.deinit(alloc);

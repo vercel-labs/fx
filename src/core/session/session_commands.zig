@@ -39,7 +39,6 @@ const info_panel = @import("../input/info_panel.zig");
 const status_note = @import("../output/status_note.zig");
 
 const freeStringList = collections.freeStringList;
-const containsIgnoreCase = text_utils.containsIgnoreCase;
 const permissions_usage = "usage: /permissions [ask|auto|full-access|reset]\n       /permissions remember <allow|deny> <tool-name> <arguments-json>\n       /permissions revoke <rule-id>";
 
 /// The Gateway endpoint's address for `/status` while the setting is on.
@@ -873,7 +872,7 @@ pub fn Commands(comptime App: type) type {
             try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .neutral, .body = msg }, true);
         }
 
-        pub fn toggleFast(app: *App, agent: *AppAgent) !void {
+        fn toggleFast(app: *App, agent: *AppAgent) !void {
             try setFastMode(app, agent, !fastModeOf(app, agent));
         }
 
@@ -1433,7 +1432,7 @@ pub fn Commands(comptime App: type) type {
             try continuePickedModel(app, target, stamped_pick, effort, picked);
         }
 
-        /// The speed a picker pick sets, as `finishPickerChoice` applies it: ultrafast wins over fast, and only a model that
+        /// The speed a picker pick sets, as `finishPickerChoiceFrom` applies it: ultrafast wins over fast, and only a model that
         /// offers a speed gets it.
         /// `capabilities` is `model`'s, read once by the caller.
         fn pickedSpeed(app: *App, agent: *AppAgent, model: []const u8, capabilities: model_capabilities.Capabilities, fast_mode: bool, ultrafast_mode: bool) struct { fast: bool, ultrafast: bool } {
@@ -1884,11 +1883,6 @@ pub fn Commands(comptime App: type) type {
             );
         }
 
-        /// The model picker's steps once its model applies, reading `model`'s capabilities once for them.
-        fn finishPickerChoice(app: *App, agent: *AppAgent, model: []const u8, choice: app_hook_gate_runtime.PickerChoice) !void {
-            return finishPickerChoiceFrom(app, agent, model, choice, model_capabilities.resolveForApp(App, app, model), 0);
-        }
-
         /// The model picker's steps once its model applies: the effort it chose, the speed, the announcement, and the saved
         /// choice. `capabilities` is `model`'s, read once by the caller and decides all three.
         fn finishPickerChoiceFrom(app: *App, agent: *AppAgent, model: []const u8, choice: app_hook_gate_runtime.PickerChoice, capabilities: model_capabilities.Capabilities, expected_wait_gen: u64) !void {
@@ -2138,12 +2132,6 @@ const ModelIdMatches = struct {
         return model_cache_runtime.modelIdMatch(self.query, self.ids[position]);
     }
 };
-
-fn startsWithWord(text: []const u8, word: []const u8) bool {
-    if (!std.ascii.startsWithIgnoreCase(text, word)) return false;
-    if (text.len == word.len) return true;
-    return text[word.len] == ' ' or text[word.len] == '\t';
-}
 
 const AllowlistKind = enum {
     command,
@@ -4081,7 +4069,7 @@ test "session_commands picker choice for a hidden subagent warns about Token Pas
     app.hidden_fast_mode = true;
     var hidden: @FieldType(FakeApp, "main_agent") = .{};
 
-    try Commands(FakeApp).finishPickerChoice(&app, &hidden, "zai/glm-5.3", .{ .effort = .auto, .fast_mode = true, .ultrafast_mode = false });
+    try Commands(FakeApp).finishPickerChoiceFrom(&app, &hidden, "zai/glm-5.3", .{ .effort = .auto, .fast_mode = true, .ultrafast_mode = false }, model_capabilities.resolveForApp(FakeApp, &app, "zai/glm-5.3"), 0);
 
     try expectTranscriptContains(&app, "Fast mode bills AI Gateway credits, not Token Pass.");
 }
@@ -4103,7 +4091,7 @@ test "session_commands picker choice for a hidden subagent does not warn from th
     app.hidden_fast_mode = false;
     var hidden: @FieldType(FakeApp, "main_agent") = .{};
 
-    try Commands(FakeApp).finishPickerChoice(&app, &hidden, "zai/glm-5.3", .{ .effort = .auto, .fast_mode = false, .ultrafast_mode = false });
+    try Commands(FakeApp).finishPickerChoiceFrom(&app, &hidden, "zai/glm-5.3", .{ .effort = .auto, .fast_mode = false, .ultrafast_mode = false }, model_capabilities.resolveForApp(FakeApp, &app, "zai/glm-5.3"), 0);
 
     try std.testing.expect(std.mem.find(u8, app.text(), "Fast mode bills AI Gateway credits, not Token Pass.") == null);
 }
@@ -4245,7 +4233,7 @@ test "session_commands picker choice for fast mode and a Token Pass model reads 
     defer app.deinit();
     app.setGatewayControls("zai/glm-5.3", &.{}, true);
 
-    try Commands(FakeApp).finishPickerChoice(&app, (&app).agent(), "zai/glm-5.3", .{ .effort = .auto, .fast_mode = true, .ultrafast_mode = false });
+    try Commands(FakeApp).finishPickerChoiceFrom(&app, (&app).agent(), "zai/glm-5.3", .{ .effort = .auto, .fast_mode = true, .ultrafast_mode = false }, model_capabilities.resolveForApp(FakeApp, &app, "zai/glm-5.3"), 0);
 
     try std.testing.expect(app.fast_mode);
     try expectTranscriptContains(&app, "Fast mode bills AI Gateway credits, not Token Pass.");
@@ -4259,7 +4247,7 @@ test "session_commands picker choice for Ultrafast reads capabilities once" {
     app.setGatewayControls("openai/gpt-6-astra", &.{}, false);
     app.gateway_metadata.supports_ultrafast_mode = true;
 
-    try Commands(FakeApp).finishPickerChoice(&app, (&app).agent(), "openai/gpt-6-astra", .{ .effort = .auto, .fast_mode = false, .ultrafast_mode = true });
+    try Commands(FakeApp).finishPickerChoiceFrom(&app, (&app).agent(), "openai/gpt-6-astra", .{ .effort = .auto, .fast_mode = false, .ultrafast_mode = true }, model_capabilities.resolveForApp(FakeApp, &app, "openai/gpt-6-astra"), 0);
 
     try std.testing.expect(app.agent().worker.ultrafast_mode);
     try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
@@ -5034,16 +5022,6 @@ test "session_commands model controls remain catalog validated and clear unsuppo
     );
     try std.testing.expectEqualStrings("high", supported_options.reasoning.?.label());
     try std.testing.expect(supported_options.fast);
-}
-
-test "session_commands startsWithWord matches word boundary" {
-    try std.testing.expect(startsWithWord("add bash gh", "add"));
-    try std.testing.expect(startsWithWord("remove bash gh", "remove"));
-    try std.testing.expect(startsWithWord("add\tbash", "add"));
-    try std.testing.expect(!startsWithWord("addition", "add"));
-    try std.testing.expect(!startsWithWord("ad", "add"));
-    try std.testing.expect(startsWithWord("add", "add"));
-    try std.testing.expect(startsWithWord("Add bash", "add"));
 }
 
 /// Just what dropping a waiting `/model <name>` reads: the agent on screen.

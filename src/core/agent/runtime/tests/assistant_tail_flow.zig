@@ -13,7 +13,6 @@ const TailCapture = struct {
     calls: usize = 0,
     rules: usize = 0,
     last_events: usize = 0,
-    last_delta_bytes: usize = 0,
     max_call_bytes: usize = 0,
     staged_prefix: std.ArrayList(u8) = .empty,
     last_text: std.ArrayList(u8) = .empty,
@@ -50,16 +49,8 @@ const TailCapture = struct {
     fn capture(raw: *anyopaque, alloc: std.mem.Allocator, update: assistant_presentation.AssistantTailUpdate) !void {
         const self: *TailCapture = @ptrCast(@alignCast(raw));
         self.calls += 1;
-        self.last_delta_bytes = update.prefix_delta.len;
-        var call_bytes: usize = update.prefix_delta.len;
-        switch (update.mode) {
-            .replace => self.staged_prefix.clearRetainingCapacity(),
-            .staged_start => {
-                self.staged_prefix.clearRetainingCapacity();
-                try self.staged_prefix.appendSlice(self.alloc, update.prefix_delta);
-            },
-            .staged_extend => try self.staged_prefix.appendSlice(self.alloc, update.prefix_delta),
-        }
+        var call_bytes: usize = 0;
+        self.staged_prefix.clearRetainingCapacity();
         self.last_events = update.events.len + @intFromBool(self.staged_prefix.items.len > 0);
         self.last_text.clearRetainingCapacity();
         try self.last_text.appendSlice(self.alloc, self.staged_prefix.items);

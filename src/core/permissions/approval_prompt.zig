@@ -217,23 +217,6 @@ pub const ApprovalPrompt = struct {
         return self.decision.isAmending();
     }
 
-    pub fn can_amend_selected_choice(self: ApprovalPrompt) bool {
-        const request = self.request orelse return false;
-        return self.decision.canAmend(request.amendment_allowed);
-    }
-
-    pub fn amendmentChoice(self: ApprovalPrompt) ?u8 {
-        return self.decision.amendmentChoice();
-    }
-
-    pub fn draftForChoice(self: ApprovalPrompt, choice: u8) []const u8 {
-        return self.decision.draftForChoice(choice);
-    }
-
-    pub fn draftCursorForChoice(self: ApprovalPrompt, choice: u8) usize {
-        return self.decision.draftCursorForChoice(choice);
-    }
-
     pub fn clearAfterAcceptedSubmission(self: *ApprovalPrompt, alloc: Allocator) void {
         if (self.request) |*request| request.deinit(alloc);
         if (self.rule_management) |*event| event.deinit(alloc);
