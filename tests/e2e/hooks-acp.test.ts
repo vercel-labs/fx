@@ -1303,6 +1303,8 @@ describe("[dev-experiment:hooks] hooks in ACP and subagents", () => {
         params: { sessionId: oldSession, prompt: [{ type: "text", text: "Old." }] },
       });
       await waitForHookOrPromptDone(world, "hold-close", client, oldPrompt);
+      // The run is recorded before the script's own lines: a stop before this file exists makes the next run wait too.
+      await waitForPath(ranOnce, 10_000, 10);
       hookPid = world.runsOf("hold-close")[0]!.pid;
       expect(processAlive(hookPid)).toBe(true);
       const closed = await client.request("session/close", { sessionId: oldSession }, 41);
@@ -1364,6 +1366,8 @@ describe("[dev-experiment:hooks] hooks in ACP and subagents", () => {
         params: { sessionId: workingSession, prompt: [{ type: "text", text: "Old." }] },
       });
       await waitForHookOrPromptDone(world, "hold-load", client, oldPrompt);
+      // The run is recorded before the script's own lines: a stop before this file exists makes the next run wait too.
+      await waitForPath(ranOnce, 10_000, 10);
       hookPid = world.runsOf("hold-load")[0]!.pid;
       const loaded = await client.request(
         "session/load",
@@ -1453,6 +1457,7 @@ describe("[dev-experiment:hooks] hooks in ACP and subagents", () => {
 
   test("[F03] Notification fires before a blocking permission request is written", async () => {
     world = new HookWorld({ experimental: { hooks: true } });
+    world.traceCheck.killed = true;
     const command = world.script("ding-before", "sleep 5");
     world.writeOwn({ hooks: { Notification: [{ id: "ding-before", command }] } });
     await world.trust();
