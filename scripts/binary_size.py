@@ -11,7 +11,7 @@ import hashlib
 import json
 import pathlib
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from scripts.zig_imports import display
 
@@ -31,6 +31,14 @@ TARGET_PATTERN = re.compile(r"[A-Za-z0-9_.-]+")
 SEGMENT_PATTERN = re.compile(r"^Segment\s+(\S+):\s+(\d+)")
 SECTION_PATTERN = re.compile(r"^Section\s+(\S+):\s+(\d+)")
 ELF_SECTION_PATTERN = re.compile(r"^(\S+)\s+(\d+)\s+(?:0x)?[0-9A-Fa-f]+$")
+ELF_NON_PAYLOAD_SECTIONS = frozenset({".bss", ".tbss", ".relro_padding"})
+ELF_NON_PAYLOAD_PREFIXES = (".bss.", ".tbss.")
+MACHO_NON_PAYLOAD_SECTIONS = frozenset({
+    "__bss",
+    "__common",
+    "__thread_bss",
+    "__pgso_rodata",
+})
 GIT_PATH_ESCAPES = {
     "a": 0x07, "b": 0x08, "f": 0x0C, "n": 0x0A,
     "r": 0x0D, "t": 0x09, "v": 0x0B, "\\": 0x5C, '"': 0x22,
@@ -236,6 +244,29 @@ def parse_sections(
     raise BinarySizeError(f"unsupported target: {target}")
 
 
+def _is_non_payload_section(name: str, target: str) -> bool:
+    if target.endswith("-macos"):
+        leaf = name.rsplit(".", 1)[-1].rsplit(",", 1)[-1]
+        return leaf in MACHO_NON_PAYLOAD_SECTIONS
+    return (
+        name in ELF_NON_PAYLOAD_SECTIONS
+        or name.startswith(ELF_NON_PAYLOAD_PREFIXES)
+        or name.endswith((".bss", ".tbss"))
+    )
+
+
+def _payload_bytes(sections: Mapping[str, int], target: str) -> int:
+    """Total bytes of file-backed sections, excluding zerofill sections and
+    linker alignment padding."""
+    if not target.endswith(("-macos", "-linux")):
+        raise BinarySizeError(f"unsupported target: {target}")
+    return sum(
+        size
+        for name, size in sections.items()
+        if not _is_non_payload_section(name, target)
+    )
+
+
 def _deltas(base: dict[str, int], head: dict[str, int]) -> dict[str, int]:
     return {
         key: head.get(key, 0) - base.get(key, 0)
@@ -286,18 +317,25 @@ def _growth_findings(
     event: str,
     warn_growth_bytes: int,
     fail_growth_bytes: int,
+    file_delta_bytes: int | None = None,
 ) -> tuple[list[str], list[str]]:
     """The warnings and failures for growth over the base commit."""
-    grew = f"{target} ReleaseSafe grew by {_growth_detail(delta_bytes)}"
+    subject = "ReleaseSafe" if file_delta_bytes is None else "ReleaseSafe section payload"
+    grew = f"{target} {subject} grew by {_growth_detail(delta_bytes)}"
+    file_note = (
+        ""
+        if file_delta_bytes is None or file_delta_bytes == delta_bytes
+        else f" File size changed by {_growth_detail(file_delta_bytes)}."
+    )
     fail_limit = format_kib(fail_growth_bytes, signed=True)
     if delta_bytes < warn_growth_bytes:
         return [], []
     if delta_bytes < fail_growth_bytes:
         warn_limit = format_kib(warn_growth_bytes, signed=True)
-        return [f"{grew}, at or above the {warn_limit} warning threshold."], []
+        return [f"{grew}, at or above the {warn_limit} warning threshold.{file_note}"], []
     if event not in ("pull_request", "merge_group"):
-        return [f"{grew} (threshold {fail_limit}; warn-only on {event})."], []
-    return [], [f"{grew}, over the {fail_limit} limit."]
+        return [f"{grew} (threshold {fail_limit}; warn-only on {event}).{file_note}"], []
+    return [], [f"{grew}, over the {fail_limit} limit.{file_note}"]
 
 
 def _ceiling_findings(
@@ -335,6 +373,7 @@ def judge_budget(
     warn_growth_bytes: int = WARN_GROWTH_BYTES,
     fail_growth_bytes: int = FAIL_GROWTH_BYTES,
     near_ceiling_headroom_bytes: int = NEAR_CEILING_HEADROOM_BYTES,
+    growth_delta_bytes: int | None = None,
 ) -> dict[str, object]:
     if head_bytes <= 0:
         raise BinarySizeError("head size must be positive")
@@ -344,22 +383,26 @@ def judge_budget(
         raise BinarySizeError("warning threshold cannot exceed fail threshold")
     if ceiling_bytes is not None and ceiling_bytes <= 0:
         raise BinarySizeError("ceiling must be positive")
+    if base_bytes is None and growth_delta_bytes is not None:
+        raise BinarySizeError("growth delta requires a base size")
 
     warnings: list[str] = []
     failures: list[str] = []
     needs_attribution = False
     if base_bytes is not None:
-        delta_bytes = head_bytes - base_bytes
+        file_delta_bytes = head_bytes - base_bytes
+        growth_delta = file_delta_bytes if growth_delta_bytes is None else growth_delta_bytes
         growth_warnings, growth_failures = _growth_findings(
             target=target,
-            delta_bytes=delta_bytes,
+            delta_bytes=growth_delta,
             event=event,
             warn_growth_bytes=warn_growth_bytes,
             fail_growth_bytes=fail_growth_bytes,
+            file_delta_bytes=None if growth_delta_bytes is None else file_delta_bytes,
         )
         warnings += growth_warnings
         failures += growth_failures
-        needs_attribution = delta_bytes >= warn_growth_bytes
+        needs_attribution = growth_delta >= warn_growth_bytes
 
     headroom_bytes: int | None = None
     if ceiling_bytes is not None:
@@ -423,7 +466,12 @@ def build_report(
     head = _artifact_evidence(head_binary, head_sha)
     base_segments, base_section_values = parse_sections(base_sections, target)
     head_segments, head_section_values = parse_sections(head_sections, target)
+    base_payload_bytes = _payload_bytes(base_section_values, target)
+    head_payload_bytes = _payload_bytes(head_section_values, target)
+    base["payload_bytes"] = base_payload_bytes
+    head["payload_bytes"] = head_payload_bytes
     delta_bytes = int(head["size_bytes"]) - int(base["size_bytes"])
+    payload_delta_bytes = head_payload_bytes - base_payload_bytes
     if delta_bytes > 0:
         direction = "increase"
     elif delta_bytes < 0:
@@ -440,6 +488,7 @@ def build_report(
         changed_files=changed_files,
         warn_growth_bytes=warning_bytes,
         fail_growth_bytes=resolved_fail_bytes,
+        growth_delta_bytes=payload_delta_bytes,
     )
     budget["enforced"] = enforce
     failures = budget["failures"]
@@ -466,6 +515,7 @@ def build_report(
             "size_bytes": delta_bytes,
             "size_kib": delta_bytes / KIB,
             "size_mib": delta_bytes / MIB,
+            "payload_bytes": payload_delta_bytes,
             "percent": (delta_bytes / int(base["size_bytes"])) * 100,
         },
         "budget": budget,
@@ -499,7 +549,8 @@ def _signal_line(report: dict[str, object]) -> str:
     assert isinstance(delta, dict)
     status = str(report["status"])
     direction = str(delta["direction"])
-    delta_bytes = int(delta["size_bytes"])
+    raw_growth = delta.get("payload_bytes", delta["size_bytes"])
+    growth_bytes = int(raw_growth)
     warning_bytes = int(report["warning_threshold_bytes"])
     fail_bytes = int(report.get("fail_threshold_bytes", FAIL_GROWTH_BYTES))
     budget_failures = budget.get("failures", []) if isinstance(budget, dict) else []
@@ -509,7 +560,7 @@ def _signal_line(report: dict[str, object]) -> str:
             f"(warn {format_kib(warning_bytes, signed=True)}, "
             f"limit {format_kib(fail_bytes, signed=True)})."
         )
-    if status == "warning" and delta_bytes >= warning_bytes:
+    if status == "warning" and growth_bytes >= warning_bytes:
         return (
             "Review recommended: the increase meets the warning threshold of "
             f"{warning_bytes:,} bytes ({format_mib(warning_bytes)}, {format_kib(warning_bytes)})."
@@ -558,6 +609,22 @@ def _budget_lines(budget: dict[str, object]) -> list[str]:
     return lines
 
 
+def _payload_lines(delta: dict[str, object]) -> list[str]:
+    """The section-payload summary line, noting any difference from file size."""
+    payload_delta = delta.get("payload_bytes")
+    if not isinstance(payload_delta, int) or isinstance(payload_delta, bool):
+        return []
+    size_delta = int(delta["size_bytes"])
+    summary = f"Section payload change: **{_growth_detail(payload_delta)}**"
+    if payload_delta != size_delta:
+        overhead = size_delta - payload_delta
+        summary += (
+            " (per-PR growth checks judge section payload; "
+            f"the remaining {overhead:+,} bytes on disk are alignment or non-section overhead)"
+        )
+    return ["", f"{summary}."]
+
+
 def markdown_report(report: dict[str, object]) -> str:
     base = report["base"]
     head = report["head"]
@@ -592,6 +659,7 @@ def markdown_report(report: dict[str, object]) -> str:
             f"{float(delta['size_mib']):+.6f} MiB, "
             f"{float(delta['percent']):+.3f}%)."
         ),
+        *_payload_lines(delta),
         "",
         _signal_line(report),
     ]

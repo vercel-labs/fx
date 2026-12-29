@@ -1365,6 +1365,282 @@ class BinarySizeBudgetTests(unittest.TestCase):
             self.assertIn("!cancelled()", step, step_name)
 
 
+class PayloadBudgetTests(unittest.TestCase):
+    """Per-PR growth checks judge file-backed section payload while ceilings
+    and raw size fields stay on on-disk binary bytes."""
+
+    def _run_cli(
+        self,
+        root: pathlib.Path,
+        *,
+        target: str,
+        base_size: int,
+        head_size: int,
+        base_sections: str,
+        head_sections: str,
+        ceiling_bytes: int,
+    ) -> tuple[subprocess.CompletedProcess[str], dict[str, object], str, str]:
+        base_bin = root / "base-fx"
+        head_bin = root / "head-fx"
+        base_bin.write_bytes(b"b" * base_size)
+        head_bin.write_bytes(b"h" * head_size)
+        base_sec = root / "base-sections.txt"
+        head_sec = root / "head-sections.txt"
+        base_sec.write_text(base_sections, encoding="utf-8")
+        head_sec.write_text(head_sections, encoding="utf-8")
+        ceilings = root / "ceilings.json"
+        ceilings.write_text(json.dumps({target: {"bytes": ceiling_bytes}}), encoding="utf-8")
+        json_path = root / "report.json"
+        md_path = root / "report.md"
+        out_path = root / "out.txt"
+        result = subprocess.run(
+            [
+                sys.executable, "-B", "-m", "scripts.binary_size",
+                "--base-binary", str(base_bin),
+                "--head-binary", str(head_bin),
+                "--base-sections", str(base_sec),
+                "--head-sections", str(head_sec),
+                "--base-sha", "a" * 40,
+                "--head-sha", "b" * 40,
+                "--target", target,
+                "--ceilings", str(ceilings),
+                "--event", "pull_request",
+                "--output-json", str(json_path),
+                "--output-markdown", str(md_path),
+                "--github-output", str(out_path),
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        report = json.loads(json_path.read_text(encoding="utf-8"))
+        markdown = md_path.read_text(encoding="utf-8")
+        gh_out = out_path.read_text(encoding="utf-8")
+        return result, report, markdown, gh_out
+
+    def test_page_boundary_alignment_jump_passes_when_payload_delta_is_small(self) -> None:
+        base_sections = (
+            "section              size       addr\n"
+            ".rodata           1361792   16777728\n"
+            ".text            13993056   18205056\n"
+            ".tbss               65956   32198112\n"
+            ".got                   64   32263648\n"
+            ".relro_padding        480   32263712\n"
+            ".data                3784   32329248\n"
+            ".bss              2251407   32333056\n"
+            ".comment               40          0\n"
+            "Total            17676579\n"
+        )
+        head_sections = (
+            "section              size       addr\n"
+            ".rodata           1361800   16777728\n"
+            ".text            13993056   18205064\n"
+            ".tbss               65956   32198128\n"
+            ".got                   64   32263656\n"
+            ".relro_padding        472   32263720\n"
+            ".data                3784   32329256\n"
+            ".bss              2251407   32333056\n"
+            ".comment               40          0\n"
+            "Total            17676579\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="fx-binary-size-align-") as tmp:
+            result, report, markdown, gh_out = self._run_cli(
+                pathlib.Path(tmp),
+                target="aarch64-linux",
+                base_size=200_000,
+                head_size=265_544,
+                base_sections=base_sections,
+                head_sections=head_sections,
+                ceiling_bytes=1_000_000,
+            )
+            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+            self.assertEqual("ok", report["status"])
+            self.assertEqual(1, report["schema_version"])
+            self.assertEqual(65_544, report["delta"]["size_bytes"])
+            self.assertEqual(8, report["delta"]["payload_bytes"])
+            self.assertEqual(15_358_736, report["base"]["payload_bytes"])
+            self.assertEqual(15_358_744, report["head"]["payload_bytes"])
+            self.assertFalse(report["budget"]["needs_attribution"])
+            self.assertEqual([], report["budget"]["failures"])
+            self.assertEqual([], report["budget"]["warnings"])
+            self.assertEqual(
+                "warning=false\nneeds_attribution=false\nwould_fail=false\ndelta_bytes=65544\nstatus=ok\n",
+                gh_out,
+            )
+            self.assertIn("Section payload change: **+8 bytes", markdown)
+            self.assertIn("+65,536 bytes on disk", markdown)
+
+    def test_payload_growth_hidden_by_file_alignment_drop_still_fails(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fx-binary-size-hidden-") as tmp:
+            result, report, markdown, gh_out = self._run_cli(
+                pathlib.Path(tmp),
+                target="aarch64-linux",
+                base_size=300_000,
+                head_size=300_000 - 24 * KIB,
+                base_sections=".text 70000 16384\n",
+                head_sections=f".text {70000 + 40 * KIB} 16384\n",
+                ceiling_bytes=1_000_000,
+            )
+            self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+            self.assertEqual("fail", report["status"])
+            self.assertEqual(-24 * KIB, report["delta"]["size_bytes"])
+            self.assertEqual("decrease", report["delta"]["direction"])
+            self.assertEqual(40 * KIB, report["delta"]["payload_bytes"])
+            self.assertTrue(report["budget"]["needs_attribution"])
+            failures = report["budget"]["failures"]
+            self.assertEqual(1, len(failures))
+            self.assertIn("section payload", failures[0])
+            self.assertIn("+40,960 bytes", failures[0])
+            self.assertIn("-24,576 bytes", failures[0])
+            self.assertIn("needs_attribution=true\n", gh_out)
+            self.assertIn(f"delta_bytes={-24 * KIB}\n", gh_out)
+            self.assertIn("Section payload change: **+40,960 bytes", markdown)
+
+    def test_ceiling_still_checks_raw_file_size_when_payload_delta_is_small(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fx-binary-size-ceil-") as tmp:
+            root = pathlib.Path(tmp)
+            result, report, _markdown, _gh_out = self._run_cli(
+                root,
+                target="aarch64-linux",
+                base_size=200_000,
+                head_size=265_544,
+                base_sections=".text 70000 16384\n.rodata 1000 86016\n",
+                head_sections=".text 70000 16384\n.rodata 1008 86016\n",
+                ceiling_bytes=250_000,
+            )
+            self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+            self.assertEqual("fail", report["status"])
+            self.assertEqual(8, report["delta"]["payload_bytes"])
+            self.assertTrue(report["budget"]["needs_attribution"])
+            failures = report["budget"]["failures"]
+            self.assertEqual(1, len(failures))
+            self.assertIn("ceiling", failures[0])
+            self.assertNotIn("limit", failures[0])
+
+            # Near-ceiling warning with tiny payload delta does not claim growth threshold was met.
+            near_res, near_report, near_md, _ = self._run_cli(
+                root,
+                target="aarch64-linux",
+                base_size=200_000,
+                head_size=265_544,
+                base_sections=".text 70000 16384\n.rodata 1000 86016\n",
+                head_sections=".text 70000 16384\n.rodata 1008 86016\n",
+                ceiling_bytes=280_000,
+            )
+            self.assertEqual(0, near_res.returncode, near_res.stdout + near_res.stderr)
+            self.assertEqual("warning", near_report["status"])
+            self.assertFalse(near_report["budget"]["needs_attribution"])
+            self.assertNotIn("meets the warning threshold", near_md)
+
+    def test_zerofill_and_relro_padding_growth_does_not_fail_growth_budget(self) -> None:
+        cases = (
+            (
+                "aarch64-linux",
+                ".text 70000 16384\n.bss 1000 90000\n.tbss 100 91000\n"
+                ".bss.pgso_rodata 0 92000\n.tbss.extra 0 93000\n"
+                ".custom.bss 0 94000\n.relro_padding 16 95000\n",
+                ".text 70000 16384\n"
+                f".bss {1000 + 100 * KIB} 90000\n"
+                f".tbss {100 + 100 * KIB} 91000\n"
+                f".bss.pgso_rodata {100 * KIB} 92000\n"
+                f".tbss.extra {100 * KIB} 93000\n"
+                f".custom.bss {100 * KIB} 94000\n"
+                f".relro_padding {16 + 100 * KIB} 95000\n",
+            ),
+            (
+                "aarch64-macos",
+                "Segment __TEXT: 65536\n"
+                "\tSection __text: 50000\n"
+                "Segment __DATA: 65536\n"
+                "\tSection __data: 1000\n"
+                "\tSection __bss: 100 (zerofill)\n"
+                "\tSection __pgso_rodata: 0 (zerofill)\n",
+                "Segment __TEXT: 65536\n"
+                "\tSection __text: 50000\n"
+                "Segment __DATA: 262144\n"
+                "\tSection __data: 1000\n"
+                f"\tSection __bss: {100 + 100 * KIB} (zerofill)\n"
+                f"\tSection __pgso_rodata: {100 * KIB} (zerofill)\n",
+            ),
+        )
+        for target, base_sections, head_sections in cases:
+            with self.subTest(target=target), tempfile.TemporaryDirectory(prefix="fx-binary-size-zf-") as tmp:
+                result, report, _markdown, _gh_out = self._run_cli(
+                    pathlib.Path(tmp),
+                    target=target,
+                    base_size=200_000,
+                    head_size=200_000 + 100 * KIB,
+                    base_sections=base_sections,
+                    head_sections=head_sections,
+                    ceiling_bytes=1_000_000,
+                )
+                self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+                self.assertEqual("ok", report["status"])
+                self.assertEqual(0, report["delta"]["payload_bytes"])
+                self.assertFalse(report["budget"]["needs_attribution"])
+
+    def test_macho_payload_bytes_and_judge_budget_edge_cases(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fx-binary-size-macho-") as tmp:
+            sec_file = pathlib.Path(tmp) / "macho.txt"
+            sec_file.write_text(
+                "Segment __PAGEZERO: 4294967296 (zero fill)\n"
+                "Segment __TEXT: 65536\n"
+                "\tSection __text: 50000\n"
+                "\tSection __cstring: 1200\n"
+                "Segment __DATA: 16384\n"
+                "\tSection __data: 300\n"
+                "\tSection __thread_vars: 48\n"
+                "\tSection __common: 400 (zerofill)\n"
+                "\tSection __bss: 8000 (zerofill)\n"
+                "\tSection __thread_bss: 6000 (zerofill)\n"
+                "\tSection __pgso_rodata: 90000 (zerofill)\n"
+                "Segment __LINKEDIT: 16384\n",
+                encoding="utf-8",
+            )
+            _segments, parsed = parse_macho_sections(sec_file)
+            self.assertEqual(51_548, binary_size._payload_bytes(parsed, "aarch64-macos"))
+
+        # Comma-separated and bare Mach-O zerofill keys are also excluded.
+        self.assertEqual(
+            500,
+            binary_size._payload_bytes(
+                {
+                    "__TEXT,__text": 500,
+                    "__DATA,__bss": 1000,
+                    "__DATA,__common": 2000,
+                    "__DATA,__thread_bss": 3000,
+                    "__DATA,__pgso_rodata": 4000,
+                    "__bss": 5000,
+                },
+                "x86_64-macos",
+            ),
+        )
+        with self.assertRaisesRegex(BinarySizeError, "unsupported target"):
+            binary_size._payload_bytes({}, "wasm32-freestanding")
+
+        # Zero growth_delta_bytes must not fall back to raw file delta.
+        zero_payload = judge_budget(
+            target="aarch64-linux",
+            head_bytes=16 * MIB + 64 * KIB,
+            base_bytes=16 * MIB,
+            ceiling_bytes=20 * MIB,
+            growth_delta_bytes=0,
+        )
+        self.assertEqual([], zero_payload["failures"])
+        self.assertEqual([], zero_payload["warnings"])
+        self.assertFalse(zero_payload["needs_attribution"])
+
+        with self.assertRaisesRegex(BinarySizeError, "base size"):
+            judge_budget(
+                target="aarch64-linux",
+                head_bytes=16 * MIB,
+                base_bytes=None,
+                ceiling_bytes=20 * MIB,
+                growth_delta_bytes=1,
+            )
+
+
 def compare_command(root: pathlib.Path, *extra: str) -> list[str]:
     """The compare command on two fake binaries in `root`: base 100,000 bytes
     and head 100,100 bytes, under a ceiling of 150,000 bytes unless `extra`
