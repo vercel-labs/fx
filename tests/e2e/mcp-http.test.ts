@@ -1575,41 +1575,84 @@ describe("modern MCP Streamable HTTP", () => {
     40_000,
   );
 
+  const toolSpec = (name: string, description: string, textDesc?: string) => ({ name, description, inputSchema: { type: "object", properties: { text: { type: "string", ...(textDesc ? { description: textDesc } : {}) } }, required: ["text"] } });
+  const runTool = (id: string, target: string, text: string) => fakeGatewayToolCall(id, "toolbox", { run: target, arguments: { text } });
+  const toolBatch = (calls: ReadonlyArray<readonly [string, string, string]>) => fakeGatewaySse([...calls.map(([toolCallId, target, text]) => ({ type: "tool-call", toolCallId, toolName: "toolbox", input: { run: target, arguments: { text } } })), { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }]);
+  const changedMsg = `${TOOL_NAME}'s definition changed before it ran, so it didn't run. Open it with toolbox to see its current arguments, then call toolbox with run: "${TOOL_NAME}" and those arguments.`;
+  const traceField = (line: string, key: string) => line.match(new RegExp(`(?:^| )${key}=([^\\s]+)`))?.[1];
+  async function runGenAsk(label: string, initial: Record<string, unknown>[], steps: Array<Response | (() => Response)>, check: (last: string, lines: string[]) => void) {
+    fixture = startModernMcpHttpFixture("json"); fixture.setTools(initial);
+    const root = createRoot(label, fixture);
+    gateway = startFakeGateway(steps, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    const res = await runFx(["ask", "--json", "--auto", "--no-save", "Run fixture checks."], { cwd: root.workspace, env: fixtureEnv(root, gateway), timeoutMs: 30_000 });
+    preserveHttpFailure(label, root, res, fixture, gateway); expect(res.code).toBe(0);
+    try { check(gateway.requests.at(-1)!.body, readFileSync(root.traceLogPath, "utf8").split("\n")); } catch (err) { cleanupRoot = null; throw new Error(`${err instanceof Error ? err.message : err} (trace: ${root.traceLogPath})`); }
+  }
+
   test("per-tool catalog_generation preserves unchanged tool and rejects edited or re-added tool", async () => {
-    const spec = (name: string, description: string) => ({ name, description, inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } });
-    const run = (id: string, target: string, text: string) => fakeGatewayToolCall(id, "toolbox", { run: target, arguments: { text } });
-    const changed = `${TOOL_NAME}'s definition changed before it ran, so it didn't run. Open it with toolbox to see its current arguments, then call toolbox with run: "${TOOL_NAME}" and those arguments.`;
-    const field = (line: string, key: string) => line.match(new RegExp(`(?:^| )${key}=([^\\s]+)`))?.[1];
-    const [e1, e2, s1, s2, x1] = [spec("echo", "e1"), spec("echo", "e2"), spec("sibling", "s1"), spec("sibling", "s2"), spec("extra", "x1")];
-    const q = (next: Record<string, unknown>[], id: string, text: string) => () => { fixture!.queueInvalidation(next); return run(id, TOOL_NAME, text); };
-    fixture = startModernMcpHttpFixture("json"); fixture.setTools([e1, s1]);
-    const root = createRoot("per-tool-gen", fixture);
-    gateway = startFakeGateway([
+    const [e1, e2, s1, s2, x1] = [toolSpec("echo", "e1"), toolSpec("echo", "e2"), toolSpec("sibling", "s1"), toolSpec("sibling", "s2"), toolSpec("extra", "x1")];
+    const q = (next: Record<string, unknown>[], id: string, text: string) => () => { fixture!.queueInvalidation(next); return runTool(id, TOOL_NAME, text); };
+    await runGenAsk("per-tool-gen", [e1, s1], [
       fakeGatewayToolCall("open", "toolbox", { open: TOOL_NAME }),
       q([e1, s2, x1], "c_base", "base"), q([s2, e1], "c_sib", "after_edit"),
       q([e1, s2], "c_rm", "after_rm"), q([e2, s2], "c_re", "after_reorder"),
-      run("c_edit", TOOL_NAME, "after_echo_edit"),
-      () => { fixture!.queueInvalidation([s2]); fixture!.queueInvalidation([s2, e2]); return fakeGatewaySse([...([["c_s1", "mcp_fixture_sibling", "s1"], ["c_s2", "mcp_fixture_sibling", "s2"], ["c_aba", TOOL_NAME, "after_aba"]] as const).map(([toolCallId, target, text]) => ({ type: "tool-call", toolCallId, toolName: "toolbox", input: { run: target, arguments: { text } } })), { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }]); },
+      runTool("c_edit", TOOL_NAME, "after_echo_edit"),
+      () => { fixture!.queueInvalidation([s2]); fixture!.queueInvalidation([s2, e2]); return toolBatch([["c_s1", "mcp_fixture_sibling", "s1"], ["c_s2", "mcp_fixture_sibling", "s2"], ["c_aba", TOOL_NAME, "after_aba"]]); },
       fakeGatewayFinalText("done."),
-    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
-    const res = await runFx(["ask", "--json", "--auto", "--no-save", "Run fixture checks."], { cwd: root.workspace, env: fixtureEnv(root, gateway), timeoutMs: 30_000 });
-    preserveHttpFailure("per-tool-gen", root, res, fixture, gateway);
-    expect(res.code).toBe(0);
-    try {
-      const last = gateway.requests.at(-1)!.body, lines = readFileSync(root.traceLogPath, "utf8").split("\n");
+    ], (last, lines) => {
       for (const [id, arg] of [["c_base", "base"], ["c_sib", "after_edit"], ["c_rm", "after_rm"], ["c_re", "after_reorder"], ["c_s1", "s1"], ["c_s2", "s2"]] as const) expect(toolResultText(last, id)).toContain(`${MODERN_HTTP_TOOL_RESULT}:${arg}`);
-      expect([toolResultText(last, "c_edit", "error-text"), toolResultText(last, "c_aba", "error-text")]).toEqual([changed, changed]);
-      expect(fixture.toolsListCalls).toBe(7);
-      expect(fixture.requests.filter((r) => r.message.method === "tools/call").map((r) => r.message.params?.name)).toEqual(["echo", "echo", "echo", "echo", "sibling", "sibling"]);
-      const loads = lines.filter((l) => l.includes("event=mcp_catalog_loaded ")), cg = field(loads[0]!, "connection_generation");
+      expect([toolResultText(last, "c_edit", "error-text"), toolResultText(last, "c_aba", "error-text")]).toEqual([changedMsg, changedMsg]);
+      expect(fixture!.toolsListCalls).toBe(7);
+      expect(fixture!.requests.filter((r) => r.message.method === "tools/call").map((r) => r.message.params?.name)).toEqual(["echo", "echo", "echo", "echo", "sibling", "sibling"]);
+      const loads = lines.filter((l) => l.includes("event=mcp_catalog_loaded ")), cg = traceField(loads[0]!, "connection_generation");
       expect(loads.length).toBe(7); expect(cg).toMatch(/^\d+$/);
-      expect(loads.every((l) => field(l, "connection_generation") === cg)).toBe(true);
+      expect(loads.every((l) => traceField(l, "connection_generation") === cg)).toBe(true);
       for (const [i, needle] of [[0, "mode=fresh"], [1, "mode=updated tools=3 carried=1"], [2, "mode=updated tools=2 carried=2"], [3, "mode=unchanged tools=2 carried=2"]] as const) expect(loads[i]).toContain(needle);
-      const eb = lines.filter((l) => l.includes("event=mcp_tool_binding ") && l.includes(`tool=${TOOL_NAME} `)), cat1 = field(eb[0]!, "catalog_generation");
+      const eb = lines.filter((l) => l.includes("event=mcp_tool_binding ") && l.includes(`tool=${TOOL_NAME} `)), cat1 = traceField(eb[0]!, "catalog_generation");
       expect(eb.length).toBe(6);
       for (const b of eb.slice(0, 4)) expect(b).toContain(`outcome=accepted connection_generation=${cg} catalog_generation=${cat1}`);
       expect(eb[4]).toContain("outcome=rejected phase=post_refresh reason=binding_mismatch digest_match=false"); expect(eb[5]).toContain("outcome=rejected phase=pre_refresh reason=binding_mismatch digest_match=true");
-      expect(field(eb[5]!, "catalog_generation")).not.toBe(field(eb[5]!, "expected_catalog_generation"));
-    } catch (err) { cleanupRoot = null; throw new Error(`${err instanceof Error ? err.message : err} (trace: ${root.traceLogPath})`); }
+      expect(traceField(eb[5]!, "catalog_generation")).not.toBe(traceField(eb[5]!, "expected_catalog_generation"));
+    });
+  }, 40_000);
+
+  test("seeded MCP refresh sequence preserves unchanged per-tool generation", async () => {
+    let seed = 0x5eedb109 >>> 0, ev = 0, es = 0, sv = 0, expectedLists = 1;
+    const next = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0), pick = (n: number) => (next() >>> 16) % n;
+    const PIN = "mcp_fixture_pin", sibs = new Map([["s1", 0], ["s2", 0]]), order = ["echo", "pin", "s1", "s2"], pool = ["s1", "s2", "s3"];
+    const snap = () => order.map((n) => n === "echo" ? toolSpec(n, `e${ev}`, es ? `t${es}` : undefined) : toolSpec(n, n === "pin" ? "p0" : `s${sibs.get(n)}`));
+    const initial = snap(), seen = new Set<string>(), rounds: Array<"ok" | "edit" | "aba"> = [];
+    const steps: Array<Response | (() => Response)> = [fakeGatewayToolCall("open", "toolbox", { open: TOOL_NAME })];
+    for (let i = 0; i < 14; i += 1) {
+      const op = pick(7), live = order.filter((n) => n !== "echo" && n !== "pin"), add = pool.find((n) => !sibs.has(n));
+      let kind: "ok" | "edit" | "aba" = "ok";
+      if ((op === 0 || (op <= 2 && !live.length)) && add) { sibs.set(add, ++sv); order.push(add); seen.add("add"); }
+      else if (op === 2 && live.length) { const d = live[pick(live.length)]!; order.splice(order.indexOf(d), 1); sibs.delete(d); seen.add("rm"); }
+      else if (op <= 2) { sibs.set(live[pick(live.length)]!, ++sv); seen.add("edit_sib"); }
+      else if (op === 3) { for (let j = order.length - 1; j > 0; j -= 1) { const r = pick(j + 1); [order[j], order[r]] = [order[r]!, order[j]!]; } seen.add("shuffle"); }
+      else if (op === 4) { ev += 1; kind = "edit"; seen.add("edit_desc"); }
+      else if (op === 5) { es += 1; kind = "edit"; seen.add("edit_schema"); }
+      else { kind = "aba"; seen.add("aba"); }
+      const tools = snap(); rounds.push(kind); expectedLists += kind === "aba" ? 2 : 1;
+      steps.push(kind === "aba"
+        ? () => { fixture!.queueInvalidation(tools.filter((t) => t.name !== "echo")); fixture!.queueInvalidation(tools); return toolBatch([[`a${i}`, PIN, `a${i}`], [`b${i}`, PIN, `b${i}`], [`e${i}`, TOOL_NAME, `e${i}`]]); }
+        : () => { fixture!.queueInvalidation(tools); return toolBatch([[`p${i}`, PIN, `p${i}`], [`e${i}`, TOOL_NAME, `e${i}`]]); });
+    }
+    steps.push(fakeGatewayFinalText("done.")); expect(seen.size).toBe(7);
+    await runGenAsk("per-tool-gen-fuzz", initial, steps, (last, lines) => {
+      rounds.forEach((kind, i) => kind === "ok" ? expect(toolResultText(last, `e${i}`)).toContain(`${MODERN_HTTP_TOOL_RESULT}:e${i}`) : expect(toolResultText(last, `e${i}`, "error-text")).toBe(changedMsg));
+      expect(fixture!.toolsListCalls).toBe(expectedLists);
+      expect(fixture!.requests.filter((r) => r.message.method === "tools/call" && r.message.params?.name === "echo").length).toBe(rounds.filter((r) => r === "ok").length);
+      const loads = lines.filter((l) => l.includes("event=mcp_catalog_loaded ")), eb = lines.filter((l) => l.includes("event=mcp_tool_binding ") && l.includes(`tool=${TOOL_NAME} `));
+      expect(loads.length).toBe(expectedLists); expect(eb.length).toBe(rounds.length);
+      const cg = traceField(loads[0]!, "connection_generation")!;
+      expect(/^\d+$/.test(cg) && loads.every((l, idx) => traceField(l, "connection_generation") === cg && (idx === 0) === l.includes("mode=fresh"))).toBe(true);
+      let boundCat = traceField(eb[0]!, rounds[0] === "ok" ? "catalog_generation" : "expected_catalog_generation")!; const used = new Set<string>([cg, boundCat]);
+      for (let i = 0; i < rounds.length; i += 1) {
+        const b = eb[i]!, cat = traceField(b, "catalog_generation")!; expect(traceField(b, "connection_generation")).toBe(cg);
+        if (rounds[i] === "ok") expect(b).toContain(`outcome=accepted connection_generation=${cg} catalog_generation=${boundCat}`);
+        else { expect(b).toContain(`outcome=rejected phase=${rounds[i] === "aba" ? "pre_refresh" : "post_refresh"} reason=binding_mismatch digest_match=${rounds[i] === "aba"}`); expect(traceField(b, "expected_catalog_generation")).toBe(boundCat); expect(used.has(cat)).toBe(false); used.add(cat); boundCat = cat; }
+      }
+    });
   }, 40_000);
 });
