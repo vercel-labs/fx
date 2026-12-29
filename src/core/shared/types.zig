@@ -273,6 +273,7 @@ pub const TurnPresentationOutcome = enum {
     paused,
 };
 
+pub const OpusFallback = recovery.OpusFallback;
 pub const TurnFinished = struct {
     turn_id: u64,
     outcome: TurnPresentationOutcome,
@@ -285,6 +286,7 @@ pub const TurnFinished = struct {
     failure: ?ModelFailureDiagnostic = null,
     /// True when a completed turn recovered from at least one automatic retry.
     recovered_from_retry: bool = false,
+    refusal_fallback: OpusFallback = .{},
 };
 
 /// Why a turn failed when its reply was cut off at the output limit, in the
@@ -1022,6 +1024,8 @@ pub const RouteRecoveryStatus = struct {
     failure: ?recovery.Failure.Kind = null,
     cause: ?ModelRecoveryCause = null,
     diagnostic: ?ModelFailureDiagnostic = null,
+    /// A terminal content-filter diagnostic the provider supplied for display.
+    has_refusal_explanation: bool = false,
     /// Set with `retrying` for a send the module made on its own after a
     /// failure (`recovery.nextAutomaticTry`). Not reported.
     own_resend: bool = false,
@@ -3587,6 +3591,7 @@ test "Provider service tier parser recognizes Gateway tiers" {
     }
 }
 
+pub const RefusalFallback = enum { allow, stop, no_fallback };
 pub const ModelCompletion = struct {
     content: ?[]const u8 = null,
     tool_calls: []const ToolCall = &.{},
@@ -3615,6 +3620,9 @@ pub const ModelCompletion = struct {
     /// The provider's own words for the failure, at most
     /// `provider_failure_detail_max_bytes`.
     provider_failure_detail: ?[]const u8 = null,
+    /// The detail is the provider's user-facing refusal explanation, not an earlier error.
+    has_refusal_explanation: bool = false,
+    refusal_fallback: RefusalFallback = .allow,
     /// Provider-owned opaque response items for the next stateless request in this turn.
     provider_state_json: ?[]const u8 = null,
     finish_reason: ?ProviderFinishReason = null,

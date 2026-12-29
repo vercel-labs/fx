@@ -23,6 +23,7 @@ const host_capability = @import("../hosts/host.zig");
 const host_target = @import("../hosts/target.zig");
 const diff = @import("../output/diff.zig");
 const app_lifecycle = @import("app_lifecycle.zig");
+const app_monitor_runtime = @import("app_monitor_runtime.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
@@ -79,6 +80,7 @@ const subagent_authority = @import("../subagent/authority.zig");
 const tool_set_contract = @import("../tooling/tool_set.zig");
 const builtin_tools = @import("../../builtins/tools.zig");
 const types = @import("../shared/types.zig");
+const monitor = @import("../monitor/monitor.zig");
 const entity_spans = @import("../shared/entity_spans.zig");
 const full_transcript_metadata = @import("../output/full_transcript_metadata.zig");
 const history_range = @import("../shared/history_range.zig");
@@ -2176,6 +2178,11 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
                 if (!freshSessionResizeReady(app)) return error.SessionScrollbackHandoffUnavailable;
+                if (comptime @hasField(App, "shell") and @hasDecl(@TypeOf(app.shell), "flushPendingTurnSummary")) {
+                    if (app.shell.has_committed_frame and (try app.shell.flushPendingTurnSummary(app.alloc))) {
+                        return error.SessionScrollbackHandoffUnavailable;
+                    }
+                }
                 // The handoff's frame keeps the terminal's background while a
                 // read of it waits to ask, as every frame does
                 // (`tests/tla/theme/ThemeReads.tla` FrameBg).
@@ -4494,6 +4501,18 @@ pub fn Runtime(comptime App: type) type {
             forgetRoutedModel(agent);
         }
 
+        fn mayRestoreMonitorsOnResume(app: *App, agent: *AppAgent, notice: ResumeNotice) bool {
+            if (comptime !monitor.supported) return false;
+            if (notice == .fork) return false;
+            const enabled = if (comptime @hasField(App, "monitor_enabled")) app.monitor_enabled else false;
+            const role: agents.Role = if (comptime @hasField(AppAgent, "role")) agent.role else return false;
+            const first_open = if (comptime @hasField(App, "instances")) app.instances.first_open else true;
+            if (!app_monitor_runtime.agentRunsMonitors(enabled, role, agent == &app.main_agent, first_open)) return false;
+            const home = io_mod.homeDir() orelse return false;
+            const id = activeSessionId(agent) orelse return false;
+            return monitor.saved.hasRecord(app.alloc, home, id);
+        }
+
         fn hydrateResumedSession(
             app: *App,
             agent: *AppAgent,
@@ -4512,6 +4531,7 @@ pub fn Runtime(comptime App: type) type {
             if (agent.session_persistence.history_ran_here) historical_labels.file_links = &targets;
             defer historical_labels.deinit(app.alloc);
 
+            const hold_last_summary = mayRestoreMonitorsOnResume(app, agent, notice);
             if (comptime @hasDecl(App, "beginResumeProjection")) {
                 const projection_started_ns = io_mod.nanoTimestamp();
                 var projection = try app.beginResumeProjection(agent);
@@ -4522,6 +4542,7 @@ pub fn Runtime(comptime App: type) type {
                     .labels = &historical_labels,
                     .agent = agent,
                     .resumed_edits = resumedEditsOf(agent),
+                    .hold_last_summary = hold_last_summary,
                 };
                 const visit = try replayWithResumeNotice(app, agent, &sink, display, notice, state.history, &historical_labels);
                 const projection_finished_ns = io_mod.nanoTimestamp();
@@ -4541,7 +4562,7 @@ pub fn Runtime(comptime App: type) type {
                     },
                 );
             } else {
-                var sink = LiveHistorySink(App){ .app = app, .agent = agent, .resumed_edits = resumedEditsOf(agent) };
+                var sink = LiveHistorySink(App){ .app = app, .agent = agent, .resumed_edits = resumedEditsOf(agent), .hold_last_summary = hold_last_summary };
                 _ = try replayWithResumeNotice(app, agent, &sink, display, notice, state.history, &historical_labels);
             }
             if (comptime @hasDecl(App, "restoreSessionCredential")) {
@@ -6597,6 +6618,8 @@ pub fn Runtime(comptime App: type) type {
                 /// Keeps the paths of the edits replayed, when this replay
                 /// opens the session (see `recordResumedEdit`).
                 resumed_edits: ?*change_tracker.ChangeTracker = null,
+                hold_last_summary: bool = false,
+                deferred_summary: ?types.TurnSummary = null,
 
                 const Self = @This();
 
@@ -6610,11 +6633,34 @@ pub fn Runtime(comptime App: type) type {
                     return true;
                 }
 
+                fn writeTurnSummary(self: *Self, summary: types.TurnSummary) !void {
+                    if (comptime @hasField(SinkApp, "shell") and @hasDecl(@TypeOf(self.app.shell), "appendTurnSummaryEntry")) {
+                        _ = try self.app.shell.appendTurnSummaryEntry(self.app.alloc, summary);
+                    }
+                }
+
                 fn appendTurnSummary(self: *Self, summary: types.TurnSummary) !void {
-                    if (comptime @hasField(SinkApp, "shell")) {
-                        if (comptime @hasDecl(@TypeOf(self.app.shell), "appendTurnSummaryEntry")) {
-                            _ = try self.app.shell.appendTurnSummaryEntry(self.app.alloc, summary);
-                        }
+                    if (self.hold_last_summary) {
+                        try self.flushDeferredTurnSummary();
+                        self.deferred_summary = summary;
+                        return;
+                    }
+                    try self.writeTurnSummary(summary);
+                }
+
+                fn flushDeferredTurnSummary(self: *Self) !void {
+                    const summary = self.deferred_summary orelse return;
+                    self.deferred_summary = null;
+                    try self.writeTurnSummary(summary);
+                }
+
+                fn finishDeferredTurnSummary(self: *Self) !void {
+                    const summary = self.deferred_summary orelse return;
+                    self.deferred_summary = null;
+                    if (comptime @hasField(SinkApp, "shell") and @hasDecl(@TypeOf(self.app.shell), "holdTurnSummary")) {
+                        try self.app.shell.holdTurnSummary(self.app.alloc, summary, true);
+                    } else {
+                        try self.writeTurnSummary(summary);
                     }
                 }
 
@@ -6815,6 +6861,8 @@ pub fn Runtime(comptime App: type) type {
                 /// Keeps the paths of the edits replayed, when this replay
                 /// opens the session (see `recordResumedEdit`).
                 resumed_edits: ?*change_tracker.ChangeTracker = null,
+                hold_last_summary: bool = false,
+                deferred_summary: ?types.TurnSummary = null,
 
                 const Self = @This();
 
@@ -6893,7 +6941,28 @@ pub fn Runtime(comptime App: type) type {
                 }
 
                 fn appendTurnSummary(self: *Self, summary: types.TurnSummary) !void {
+                    if (self.hold_last_summary) {
+                        try self.flushDeferredTurnSummary();
+                        self.deferred_summary = summary;
+                        return;
+                    }
                     try self.projection.appendTurnSummary(summary);
+                }
+
+                fn flushDeferredTurnSummary(self: *Self) !void {
+                    const summary = self.deferred_summary orelse return;
+                    self.deferred_summary = null;
+                    try self.projection.appendTurnSummary(summary);
+                }
+
+                fn finishDeferredTurnSummary(self: *Self) !void {
+                    const summary = self.deferred_summary orelse return;
+                    self.deferred_summary = null;
+                    if (comptime @hasDecl(Projection, "holdTurnSummary")) {
+                        try self.projection.holdTurnSummary(summary, true);
+                    } else {
+                        try self.projection.appendTurnSummary(summary);
+                    }
                 }
 
                 fn appendUserTurn(self: *Self, user: types.UserTurn, _: bool) !void {
@@ -7575,6 +7644,7 @@ pub fn Runtime(comptime App: type) type {
                 .fork => {},
             }
             const visit = try replayResumedHistoryToSink(app, agent, sink, history, labels);
+            try sink.finishDeferredTurnSummary();
             switch (notice) {
                 .session => {},
                 .upgrade => {
@@ -7663,6 +7733,7 @@ pub fn Runtime(comptime App: type) type {
             labels: *HistoricalSessionLabels,
         ) !void {
             for (history) |turn| {
+                try sink.flushDeferredTurnSummary();
                 switch (turn) {
                     .compacted_summary => {},
                     .assistant => |entry| {

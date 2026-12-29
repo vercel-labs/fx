@@ -3896,21 +3896,17 @@ test.skipIf(!tmuxAvailable())(
       "Denied [redacted] · example.com",
       "Couldn't fetch p · docs.example.org",
       "Couldn't fetch [redacted URL]",
-      "Denied n · example.com",
       "Denied s · example.com",
-      "Denied q · example.com",
     ];
-    // Each Ctrl+O line keeps the rest of its URL, query and fragment included.
+    // Each Ctrl+O line shows the URL cut at the first redacted segment or parameter.
     const fullLines = [
-      "Denied https://example.com/p?a&token=[redacted]&b=1#x&y",
-      "Denied https://example.com/cb#access_token=[redacted]&state=x",
+      "Denied https://example.com/p?a&token=[redacted]",
+      "Denied https://example.com/cb#access_token=[redacted]",
       "Denied https://example.com/v1/[redacted]",
       "Couldn't fetch https://[redacted]@docs.example.org/p",
       "Couldn't fetch [redacted URL]",
-      "Denied https://example.com/n?next=https://[redacted]@other.com/x",
+      "Denied https://example.com/[redacted]",
       "Denied https://example.com/s?a=[redacted]",
-      "Denied https://example.com/q?next=https://[redacted]@other.com/x",
-      "Denied https://example.com/r/[redacted]",
     ];
     const expectNoToken = (screen: string, lines: string[]) => {
       if (screen.includes("tok_test_")) throw new Error(`the screen shows a tok_test_ value:\n${screen}`);

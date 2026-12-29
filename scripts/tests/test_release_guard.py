@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import dataclasses
 import hashlib
@@ -21,9 +22,9 @@ from scripts.tests.workflow_text import WORKFLOWS, read_workflow, workflow_job
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 RELEASE_PATH = WORKFLOWS / "release.yml"
+RELEASE_BUILD_PATH = WORKFLOWS / "_release-build.yml"
 DRY_RUN_PATH = WORKFLOWS / "release-dry-run.yml"
 SIGN_FROM_RUN_PATH = WORKFLOWS / "sign-macos-arm64-from-run.yml"
-RELEASE_DRAFT_PATH = REPO_ROOT / ".github" / "release-draft" / "release.yml"
 
 COMMIT = "a" * 40
 VERSION = "0.0.22"
@@ -903,97 +904,71 @@ class ReleaseGuardTests(unittest.TestCase):
 
 
 class ReleaseGuardWorkflowWiringTests(unittest.TestCase):
-    def _assert_release_workflow_guarded(
-        self,
-        path: pathlib.Path,
-        arm64_linux_job: str,
-        x64_linux_job: str,
-        arm64_macos_job: str,
-    ) -> None:
-        text = path.read_text(encoding="utf-8")
+    def test_release_yml_is_guarded(self) -> None:
+        text = RELEASE_PATH.read_text(encoding="utf-8")
+
+        build = workflow_job(text, "build")
+        self.assertIn("uses: ./.github/workflows/_release-build.yml", build)
+        self.assertIn("require_oauth_secret: true", build)
+        self.assertIn("enforce_artifact: true", build)
 
         pkg = workflow_job(text, "package-linux")
         self.assertIn("python3 -m scripts.release_guard check-candidate", pkg)
+        self.assertIn("--mode split-opt", pkg)
         self.assertLess(pkg.index("scripts.release_guard check-candidate"), pkg.index("tar -czf"))
 
-        if "sign-macos-arm64:" in text and "sign-macos-x86_64:" in text:
-            sign_arm64 = workflow_job(text, "sign-macos-arm64")
-            sign_x64 = workflow_job(text, "sign-macos-x86_64")
-            self.assertIn("python3 -m scripts.release_guard check-candidate", sign_arm64)
-            self.assertLess(
-                sign_arm64.index("scripts.release_guard check-candidate"),
-                sign_arm64.index('scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"'),
-            )
-            self.assertIn("release-proof-macos-x86_64", sign_x64)
-            self.assertIn("release-proof-macos-aarch64", sign_arm64)
-        else:
-            sign = workflow_job(text, "sign-macos")
-            self.assertIn("python3 -m scripts.release_guard check-candidate", sign)
-            self.assertLess(
-                sign.index("scripts.release_guard check-candidate"),
-                sign.index('scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"'),
-            )
-            self.assertIn("release-proof-macos-x86_64", sign)
-            self.assertIn("release-proof-macos-aarch64", sign)
+        sign_arm64 = workflow_job(text, "sign-macos-arm64")
+        sign_x64 = workflow_job(text, "sign-macos-x86_64")
+        self.assertIn("python3 -m scripts.release_guard check-candidate", sign_arm64)
+        self.assertIn("--mode split-opt", sign_arm64)
+        self.assertLess(
+            sign_arm64.index("scripts.release_guard check-candidate"),
+            sign_arm64.index('scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/fx-split-opt/fx"'),
+        )
+        self.assertIn("python3 -m scripts.check_stable --run", sign_arm64)
+        self.assertIn("release-proof-macos-x86_64", sign_x64)
+        self.assertIn("release-proof-macos-aarch64", sign_arm64)
+
+        verify_intel = workflow_job(text, "verify-macos-x86_64")
+        self.assertIn("python3 -m scripts.check_stable --run", verify_intel)
 
         verify_text = workflow_job(text, "verify-release")
         self.assertIn("needs.check-version.outputs.needed == 'true'", verify_text)
         self.assertIn("actions: read", verify_text)
         self.assertIn("contents: read", verify_text)
         self.assertNotIn("contents: write", verify_text)
-        self.assertIn(f"needs.{arm64_linux_job}.outputs.artifact-id", verify_text)
-        self.assertIn(f"needs.{x64_linux_job}.outputs.artifact-id", verify_text)
-        self.assertIn(f"needs.{arm64_macos_job}.outputs.artifact-id", verify_text)
+        for artifact in ("split-opt-aarch64-linux", "split-opt-x86_64-linux", "split-opt-aarch64-macos"):
+            self.assertIn(f"name: {artifact}", verify_text)
         self.assertIn("python3 -m scripts.release_guard check-release", verify_text)
         self.assertIn("--proofs-dir", verify_text)
         self.assertIn("--intel-sha256", verify_text)
+        self.assertIn("--mode split-opt", verify_text)
 
         rel_text = workflow_job(text, "release")
         self.assertIn("verify-release", rel_text.splitlines()[0])
+        self.assertIn("sign-release", rel_text.splitlines()[0])
         self.assertIn("actions: read", rel_text)
         guard_pos = rel_text.index("python3 -m scripts.release_guard check-release")
+        self.assertIn("--mode split-opt", rel_text)
         self.assertLess(guard_pos, rel_text.index("Create git tag"))
         self.assertLess(guard_pos, rel_text.index("Create GitHub Release"))
         self.assertLess(guard_pos, rel_text.index("Publish to CDN"))
 
-    def test_release_yml_is_guarded(self) -> None:
-        self._assert_release_workflow_guarded(
-            RELEASE_PATH,
-            "build-linux-aarch64",
-            "build-linux-x86_64",
-            "build-macos-arm64",
-        )
-        text = RELEASE_PATH.read_text(encoding="utf-8")
-        for fast_job, target in (
-            ("build-linux-aarch64-fast", "aarch64-linux"),
-            ("build-linux-x86_64-fast", "x86_64-linux"),
-            ("build-macos-arm64-fast", "aarch64-macos"),
-        ):
-            with self.subTest(fast_job=fast_job):
-                job = workflow_job(text, fast_job)
-                self.assertIn("python3 -m scripts.pgso train", job)
-                self.assertIn("python3 -m scripts.release_guard fast-verify", job)
-                self.assertIn(f"--target {target}", job)
-                self.assertLess(job.index("scripts.pgso train"), job.index("scripts.release_guard fast-verify"))
-                self.assertLess(job.index("scripts.release_guard fast-verify"), job.index("Upload fast PGSO evidence"))
-        verify_text = workflow_job(text, "verify-release")
-        for fast_job in ("build-linux-aarch64-fast", "build-linux-x86_64-fast", "build-macos-arm64-fast"):
-            self.assertIn(f"needs.{fast_job}.outputs.artifact-id", verify_text)
-        self.assertIn('--mode "$PGSO_MODE"', verify_text)
-        self.assertIn('--mode "$PGSO_MODE"', workflow_job(text, "release"))
-
-    def test_release_draft_is_guarded(self) -> None:
-        self._assert_release_workflow_guarded(
-            RELEASE_DRAFT_PATH,
-            "pgso-linux-arm64-aggregate",
-            "pgso-linux-x86_64-aggregate",
-            "pgso-macos-arm64-aggregate",
-        )
+    def test_release_yml_latest_txt_upload_checks_http_code(self) -> None:
+        rel_text = workflow_job(RELEASE_PATH.read_text(encoding="utf-8"), "release")
+        publish = read_workflow(RELEASE_PATH.read_text(encoding="utf-8"))["jobs"]["release"]["steps"]
+        cdn_step = next(step for step in publish if step.get("name") == "Publish to CDN")
+        script = cdn_step["run"]
+        latest_idx = script.index("latest.txt")
+        tail = script[latest_idx:]
+        self.assertRegex(tail, r"HTTP_CODE=\$\(curl\b[\s\S]*?/latest\.txt")
+        self.assertRegex(tail, r'if\s+\[\s*"\$HTTP_CODE"\s+-lt\s+200\s*\]\s*\|\|\s*\[\s*"\$HTTP_CODE"\s+-ge\s+300\s*\]')
+        self.assertIn("exit 1", tail)
+        self.assertIn("latest.txt", rel_text)
 
     def test_sign_from_run_workflows_guard_arm64_binary_before_signing(self) -> None:
         for path, job_name in (
             (SIGN_FROM_RUN_PATH, "sign-macos-arm64"),
-            (RELEASE_DRAFT_PATH, "sign-macos-arm64-from-run"),
         ):
             with self.subTest(path=path.name):
                 job = workflow_job(path.read_text(encoding="utf-8"), job_name)
@@ -1004,10 +979,21 @@ class ReleaseGuardWorkflowWiringTests(unittest.TestCase):
                 )
 
     def test_dry_run_checks_candidates(self) -> None:
-        text = DRY_RUN_PATH.read_text(encoding="utf-8")
-        for job_name in ("package-linux", "check-macos-arm64"):
-            with self.subTest(job=job_name):
-                self.assertIn("python3 -m scripts.release_guard check-candidate", workflow_job(text, job_name))
+        dry_run_text = DRY_RUN_PATH.read_text(encoding="utf-8")
+        self.assertIn("uses: ./.github/workflows/_release-build.yml", workflow_job(dry_run_text, "build"))
+
+        build_workflow = RELEASE_BUILD_PATH.read_text(encoding="utf-8")
+        split_opt_job = workflow_job(build_workflow, "build-split-opt")
+        self.assertIn('python3 -B -m scripts.release_guard "${guard_args[@]}"', split_opt_job)
+        self.assertIn("check-candidate", split_opt_job)
+        self.assertIn("--mode split-opt", split_opt_job)
+        self.assertLess(split_opt_job.index("check-candidate"), split_opt_job.index("scripts.release_guard"))
+        self.assertLess(split_opt_job.index("scripts.release_guard"), split_opt_job.index("Upload release artifact"))
+
+        guard_job = workflow_job(build_workflow, "release-guard")
+        self.assertIn('python3 -B -m scripts.release_guard "${args[@]}"', guard_job)
+        self.assertIn("check-split-opt-release", guard_job)
+        self.assertLess(guard_job.index("check-split-opt-release"), guard_job.index("scripts.release_guard"))
 
     def test_no_upgrade_test_pubkey_in_release_workflows(self) -> None:
         names = (
@@ -1015,7 +1001,7 @@ class ReleaseGuardWorkflowWiringTests(unittest.TestCase):
             "pgso-linux-x86_64.yml", "pgso-macos-arm64.yml", "publish-libfx.yml",
             "maintenance.yml", "cdn-backfill.yml", "sign-macos-arm64-from-run.yml",
         )
-        for path in (*(WORKFLOWS / n for n in names), RELEASE_DRAFT_PATH):
+        for path in (*(WORKFLOWS / n for n in names), RELEASE_BUILD_PATH):
             self.assertNotIn("upgrade-test-pubkey", path.read_text(encoding="utf-8"), str(path))
         pr_text = (WORKFLOWS / "pr.yml").read_text(encoding="utf-8")
         for job in ("stable", "binary-size"):
@@ -2332,6 +2318,711 @@ class FastReleaseGuardTests(unittest.TestCase):
                         corpus_path=rg.DEFAULT_CORPUS,
                         hyperfine=fake_hyperfine,
                     )
+
+
+def make_split_opt_summary(
+    *,
+    target: str,
+    binary: bytes,
+    commit: str = COMMIT,
+    version: str = VERSION,
+    git_commit: object = COMMIT,
+    include_git_commit: bool = True,
+    artifact: str = "fx",
+    optimize: str = "ReleaseSafe",
+    skip_link: object = False,
+    zig_version: object = "0.17.1",
+    llvm_version: object = "22.1.8",
+) -> dict[str, object]:
+    summary: dict[str, object] = {
+        "artifact": artifact,
+        "target": target,
+        "optimize": optimize,
+        "skip_link": skip_link,
+        "source_sha": commit,
+        "app_version": version,
+        "build_number": 123,
+        "zig_version": zig_version,
+        "llvm_version": llvm_version,
+        "host_arch": "arm64" if target.startswith("aarch64-") else "x86_64",
+        "output_sha256": hashlib.sha256(binary).hexdigest(),
+        "sizes_bytes": {
+            "output_binary": len(binary),
+        },
+    }
+    if include_git_commit:
+        summary["git_commit"] = git_commit
+    return summary
+
+
+def write_fx_sidecar(
+    binary_path: pathlib.Path,
+    *,
+    digest: str | None = None,
+    name: str | None = None,
+    sep: str = "  ",
+    upper: bool = False,
+) -> pathlib.Path:
+    actual = hashlib.sha256(binary_path.read_bytes()).hexdigest() if digest is None else digest
+    shown = actual.upper() if upper else actual
+    label = binary_path.name if name is None else name
+    sha_path = binary_path.with_name(binary_path.name + ".sha256")
+    sha_path.write_text(f"{shown}{sep}{label}\n", encoding="utf-8")
+    return sha_path
+
+
+class _ForbiddenPgsoModule:
+    def __init__(self, name: str) -> None:
+        self._name = name
+
+    def __getattr__(self, attr: str) -> object:
+        raise RuntimeError(f"split-opt unexpectedly accessed scripts.pgso.{self._name}.{attr}")
+
+
+class SplitOptReleaseGuardTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="fx-split-opt-guard-")
+        self.root = pathlib.Path(self.tmp.name)
+        self.version_file = self.root / "version.zig"
+        self.version_file.write_text(f'pub const version = "{VERSION}";\n', encoding="utf-8")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _write_candidate(
+        self,
+        folder: pathlib.Path,
+        target: str,
+        *,
+        size: int = 4096,
+        binary: bytes | None = None,
+        signature: str = "none",
+        extra: bytes = b"",
+        sections: tuple[str, ...] = (),
+        summary_overrides: dict[str, object] | None = None,
+        **summary_kwargs: object,
+    ) -> tuple[pathlib.Path, pathlib.Path, bytes]:
+        folder.mkdir(parents=True, exist_ok=True)
+        data = make_binary(target, size, extra=extra, sections=sections, signature=signature) if binary is None else binary
+        bpath = folder / "fx"
+        bpath.write_bytes(data)
+        summary = make_split_opt_summary(target=target, binary=data, **summary_kwargs)  # type: ignore[arg-type]
+        if summary_overrides:
+            summary.update(summary_overrides)
+        spath = folder / "summary.json"
+        spath.write_text(json.dumps(summary), encoding="utf-8")
+        return spath, bpath, data
+
+    def _stage_raw_release(
+        self,
+        root: pathlib.Path,
+        *,
+        signed_macos: bool = False,
+        arm64_pre_size: int = 4096,
+        arm64_sign_delta: int = 144,
+        intel_size: int = 8192,
+    ) -> tuple[pathlib.Path, pathlib.Path]:
+        artifacts = root / "artifacts"
+        proofs = root / "proofs"
+        artifacts.mkdir(parents=True, exist_ok=True)
+        proofs.mkdir(parents=True, exist_ok=True)
+
+        for target in ("aarch64-linux", "x86_64-linux"):
+            _spath, bpath, _data = self._write_candidate(artifacts / target, target)
+            write_fx_sidecar(bpath)
+
+        mac_pre = make_binary("aarch64-macos", arm64_pre_size, signature="adhoc")
+        mac_dir = artifacts / "aarch64-macos"
+        mac_dir.mkdir(parents=True, exist_ok=True)
+        (mac_dir / "summary.json").write_text(
+            json.dumps(make_split_opt_summary(target="aarch64-macos", binary=mac_pre)),
+            encoding="utf-8",
+        )
+        mac_bin = mac_dir / "fx"
+        if signed_macos:
+            mac_signed = make_binary("aarch64-macos", arm64_pre_size + arm64_sign_delta, signature="developer_id")
+            mac_bin.write_bytes(mac_signed)
+            dummy_archive = root / "mac-arm64.tar.gz"
+            dummy_archive.write_bytes(b"placeholder-archive")
+            rg.write_signing_proof(
+                target="aarch64-macos",
+                pre_sign_sha256=hashlib.sha256(mac_pre).hexdigest(),
+                pre_sign_size=len(mac_pre),
+                binary_path=mac_bin,
+                archive_path=dummy_archive,
+                output_path=proofs / rg.TARGET_TO_PROOF["aarch64-macos"],
+            )
+        else:
+            mac_bin.write_bytes(mac_pre)
+        write_fx_sidecar(mac_bin)
+
+        intel_dir = artifacts / "x86_64-macos"
+        intel_dir.mkdir(parents=True, exist_ok=True)
+        intel_pre = make_binary("x86_64-macos", intel_size, signature="adhoc")
+        intel_bin = intel_dir / "fx"
+        if signed_macos:
+            intel_signed = make_binary("x86_64-macos", intel_size + 256, signature="developer_id")
+            intel_bin.write_bytes(intel_signed)
+            dummy_intel = root / "mac-x64.tar.gz"
+            dummy_intel.write_bytes(b"placeholder-intel-archive")
+            rg.write_signing_proof(
+                target="x86_64-macos",
+                pre_sign_sha256=hashlib.sha256(intel_pre).hexdigest(),
+                pre_sign_size=len(intel_pre),
+                binary_path=intel_bin,
+                archive_path=dummy_intel,
+                output_path=proofs / rg.TARGET_TO_PROOF["x86_64-macos"],
+            )
+        else:
+            intel_bin.write_bytes(intel_pre)
+        write_fx_sidecar(intel_bin)
+        return artifacts, proofs
+
+    def _stage_packaged_release(
+        self,
+        root: pathlib.Path,
+        *,
+        summary_layout: str = "nested",
+        linux_size: int = 4096,
+        arm64_pre_size: int = 4096,
+        arm64_sign_delta: int = 144,
+    ) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, str]:
+        archives = root / "archives"
+        manifests = root / "manifests"
+        proofs = root / "proofs"
+        archives.mkdir(parents=True, exist_ok=True)
+        manifests.mkdir(parents=True, exist_ok=True)
+        proofs.mkdir(parents=True, exist_ok=True)
+
+        def summary_path_for(target: str) -> pathlib.Path:
+            if summary_layout == "nested":
+                path = manifests / target / "summary.json"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                return path
+            if summary_layout == "flat":
+                return manifests / f"{target}.summary.json"
+            if summary_layout == "prefixed":
+                return manifests / f"fx-{target}.summary.json"
+            raise ValueError(summary_layout)
+
+        for target in ("aarch64-linux", "x86_64-linux"):
+            fx = make_binary(target, linux_size)
+            summary_path_for(target).write_text(
+                json.dumps(make_split_opt_summary(target=target, binary=fx)),
+                encoding="utf-8",
+            )
+            write_tarball(archives / rg.TARGET_TO_ARCHIVE[target], fx)
+
+        mac_pre = make_binary("aarch64-macos", arm64_pre_size, signature="adhoc")
+        summary_path_for("aarch64-macos").write_text(
+            json.dumps(make_split_opt_summary(target="aarch64-macos", binary=mac_pre)),
+            encoding="utf-8",
+        )
+        mac_signed = make_binary("aarch64-macos", arm64_pre_size + arm64_sign_delta, signature="developer_id")
+        mac_signed_path = root / "signed-arm64"
+        mac_signed_path.write_bytes(mac_signed)
+        mac_archive = archives / rg.TARGET_TO_ARCHIVE["aarch64-macos"]
+        write_tarball(mac_archive, mac_signed)
+        rg.write_signing_proof(
+            target="aarch64-macos",
+            pre_sign_sha256=hashlib.sha256(mac_pre).hexdigest(),
+            pre_sign_size=len(mac_pre),
+            binary_path=mac_signed_path,
+            archive_path=mac_archive,
+            output_path=proofs / rg.TARGET_TO_PROOF["aarch64-macos"],
+        )
+
+        intel_pre = make_binary("x86_64-macos", 8192, signature="adhoc")
+        intel_pre_sha = hashlib.sha256(intel_pre).hexdigest()
+        intel_signed = make_binary("x86_64-macos", 8192 + 256, signature="developer_id")
+        intel_signed_path = root / "signed-intel"
+        intel_signed_path.write_bytes(intel_signed)
+        intel_archive = archives / rg.TARGET_TO_ARCHIVE["x86_64-macos"]
+        write_tarball(intel_archive, intel_signed)
+        rg.write_signing_proof(
+            target="x86_64-macos",
+            pre_sign_sha256=intel_pre_sha,
+            pre_sign_size=len(intel_pre),
+            binary_path=intel_signed_path,
+            archive_path=intel_archive,
+            output_path=proofs / rg.TARGET_TO_PROOF["x86_64-macos"],
+        )
+        return archives, manifests, proofs, intel_pre_sha
+
+    def _forbidden_pgso_patches(self) -> contextlib.ExitStack:
+        stack = contextlib.ExitStack()
+        for name in (
+            "pgso_corpus",
+            "pgso_differential",
+            "distributed",
+            "model",
+            "platforms",
+            "qualify",
+            "toolchain",
+        ):
+            stack.enter_context(mock.patch.object(rg, name, _ForbiddenPgsoModule(name)))
+        return stack
+
+    def test_valid_split_opt_candidate_and_cli_without_pgo_fields(self) -> None:
+        baseline_doc = json.loads(rg.DEFAULT_SPLIT_OPT_BASELINE.read_text(encoding="utf-8"))
+        for target in rg.SPLIT_OPT_TARGETS:
+            with self.subTest(target=target):
+                spath, bpath, data = self._write_candidate(
+                    self.root / target,
+                    target,
+                    include_git_commit=False,
+                )
+                # Confirm no PGO-only fields are present.
+                summary_text = spath.read_text(encoding="utf-8")
+                self.assertNotIn("merged.profdata", summary_text)
+                self.assertNotIn("corpus", summary_text)
+
+                res = rg.check_split_opt_candidate(spath, bpath, target, COMMIT, f"v{VERSION}")
+                expected_max = baseline_doc[target]["max_binary_bytes"]
+                self.assertEqual(res["status"], "passed")
+                self.assertEqual(res["mode"], "split-opt")
+                self.assertEqual(res["target"], target)
+                self.assertEqual(res["commit_sha"], COMMIT)
+                self.assertEqual(res["version"], VERSION)
+                self.assertEqual(res["size_bytes"], len(data))
+                self.assertEqual(res["sha256"], hashlib.sha256(data).hexdigest())
+                self.assertEqual(res["zig_version"], "0.17.1")
+                self.assertEqual(res["llvm_version"], "22.1.8")
+                self.assertEqual(res["max_binary_bytes"], expected_max)
+                self.assertEqual(res["headroom_bytes"], expected_max - len(data))
+
+        # Verify git_commit null and valid 7-char prefix are accepted.
+        for label, git_val in (("none", None), ("prefix7", COMMIT[:7]), ("prefix12", COMMIT[:12])):
+            with self.subTest(git_commit=label):
+                spath, bpath, _data = self._write_candidate(
+                    self.root / f"gc-{label}",
+                    "aarch64-linux",
+                    git_commit=git_val,
+                )
+                res = rg.check_split_opt_candidate(spath, bpath, "aarch64-linux", f"  {COMMIT}\n", VERSION)
+                self.assertEqual(res["status"], "passed")
+
+        # CLI check-candidate --mode split-opt --json with --version-file.
+        spath, bpath, data = self._write_candidate(self.root / "cli-cand", "aarch64-macos")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = rg.main(
+                [
+                    "check-candidate",
+                    "--mode",
+                    "split-opt",
+                    "--manifest",
+                    str(spath),
+                    "--binary",
+                    str(bpath),
+                    "--target",
+                    "aarch64-macos",
+                    "--commit",
+                    COMMIT,
+                    "--version-file",
+                    str(self.version_file),
+                    "--corpus",
+                    str(self.root / "does-not-exist-corpus.json"),
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        parsed = json.loads(buf.getvalue())
+        self.assertEqual(parsed["status"], "passed")
+        self.assertEqual(parsed["mode"], "split-opt")
+        self.assertEqual(parsed["sha256"], hashlib.sha256(data).hexdigest())
+        self.assertIn("max_binary_bytes", parsed)
+        self.assertIn("headroom_bytes", parsed)
+
+    def test_split_opt_candidate_rejects_invalid_fields_and_headers(self) -> None:
+        cases: list[tuple[str, str, dict[str, object], str]] = [
+            ("wrong output_sha256", "aarch64-linux", {"output_sha256": "0" * 64}, "binary SHA-256"),
+            ("bad output_sha256 format", "aarch64-linux", {"output_sha256": "XYZ"}, "output_sha256 must be 64"),
+            ("wrong source_sha", "aarch64-linux", {"source_sha": "f" * 40}, "source_sha"),
+            ("short source_sha", "aarch64-linux", {"source_sha": "abcd"}, "source_sha must be 40"),
+            ("wrong app_version", "aarch64-linux", {"app_version": "0.0.99"}, "app_version"),
+            ("v-prefixed app_version", "aarch64-linux", {"app_version": f"v{VERSION}"}, "app_version"),
+            ("wrong target", "aarch64-linux", {"target": "x86_64-linux"}, "summary target"),
+            ("wrong artifact", "aarch64-linux", {"artifact": "libfx"}, "summary artifact"),
+            ("wrong optimize", "aarch64-linux", {"optimize": "Debug"}, "summary optimize"),
+            ("skip_link true", "aarch64-linux", {"skip_link": True}, "summary skip_link"),
+            ("skip_link int zero", "aarch64-linux", {"skip_link": 0}, "summary skip_link"),
+            ("size mismatch", "aarch64-linux", {"sizes_bytes": {"output_binary": 9999}}, "sizes_bytes.output_binary"),
+            ("size bool", "aarch64-linux", {"sizes_bytes": {"output_binary": True}}, "positive integer"),
+            ("size zero", "aarch64-linux", {"sizes_bytes": {"output_binary": 0}}, "positive integer"),
+            ("sizes_bytes not dict", "aarch64-linux", {"sizes_bytes": [4096]}, "sizes_bytes must be a JSON object"),
+            ("missing zig_version", "aarch64-linux", {"zig_version": ""}, "zig_version"),
+            ("whitespace zig_version", "aarch64-linux", {"zig_version": "   "}, "zig_version"),
+            ("missing llvm_version", "aarch64-linux", {"llvm_version": None}, "llvm_version"),
+            ("short git_commit", "aarch64-linux", {"git_commit": COMMIT[:6]}, "git_commit"),
+            ("wrong git_commit", "aarch64-linux", {"git_commit": "b" * 7}, "git_commit"),
+            ("uppercase git_commit", "aarch64-linux", {"git_commit": COMMIT.upper()}, "git_commit"),
+        ]
+        for label, target, overrides, pattern in cases:
+            with self.subTest(case=label):
+                spath, bpath, _data = self._write_candidate(
+                    self.root / f"bad-{label.replace(' ', '_')}",
+                    target,
+                    summary_overrides=overrides,
+                )
+                with self.assertRaisesRegex(rg.ReleaseGuardError, pattern):
+                    rg.check_split_opt_candidate(spath, bpath, target, COMMIT, VERSION)
+
+        # Unsupported target.
+        spath, bpath, _data = self._write_candidate(self.root / "bad-target-intel", "x86_64-macos")
+        with self.assertRaisesRegex(rg.ReleaseGuardError, "unsupported split-opt target"):
+            rg.check_split_opt_candidate(spath, bpath, "x86_64-macos", COMMIT, VERSION)
+
+        # Wrong binary header (x86_64 ELF passed as aarch64-linux).
+        wrong_elf = make_binary("x86_64-linux", 4096)
+        spath, bpath, _data = self._write_candidate(
+            self.root / "bad-header-elf",
+            "aarch64-linux",
+            binary=wrong_elf,
+        )
+        with self.assertRaisesRegex(rg.ReleaseGuardError, "ELF machine 62 does not match aarch64-linux"):
+            rg.check_split_opt_candidate(spath, bpath, "aarch64-linux", COMMIT, VERSION)
+
+        # Empty binary.
+        spath, bpath, _data = self._write_candidate(self.root / "empty-bin", "aarch64-linux", binary=b"")
+        with self.assertRaisesRegex(rg.ReleaseGuardError, "binary is empty"):
+            rg.check_split_opt_candidate(spath, bpath, "aarch64-linux", COMMIT, VERSION)
+
+        # expected_sha256 mismatch.
+        spath, bpath, _data = self._write_candidate(self.root / "exp-sha", "aarch64-linux")
+        with self.assertRaisesRegex(rg.ReleaseGuardError, "!= expected"):
+            rg.check_split_opt_candidate(spath, bpath, "aarch64-linux", COMMIT, VERSION, expected_sha256="1" * 64)
+
+        # Experimental markers checked by default and skipped when check_markers=False.
+        spath, bpath, _data = self._write_candidate(
+            self.root / "markers",
+            "aarch64-linux",
+            extra=b"experimental.",
+        )
+        with self.assertRaisesRegex(rg.ReleaseGuardError, "experimental markers"):
+            rg.check_split_opt_candidate(spath, bpath, "aarch64-linux", COMMIT, VERSION)
+        ok_unmarked = rg.check_split_opt_candidate(
+            spath, bpath, "aarch64-linux", COMMIT, VERSION, check_markers=False
+        )
+        self.assertEqual(ok_unmarked["status"], "passed")
+
+        # LLVM profile sections still rejected even when check_markers=False.
+        spath, bpath, _data = self._write_candidate(
+            self.root / "prof-sect",
+            "aarch64-linux",
+            sections=("__llvm_prf_cnts",),
+        )
+        with self.assertRaisesRegex(rg.ReleaseGuardError, "LLVM profile sections"):
+            rg.check_split_opt_candidate(spath, bpath, "aarch64-linux", COMMIT, VERSION, check_markers=False)
+
+        # Error accumulation: invalid summary field + missing binary reported together.
+        spath, bpath, _data = self._write_candidate(
+            self.root / "accum",
+            "aarch64-linux",
+            summary_overrides={"artifact": "wrong", "skip_link": True},
+        )
+        bpath.unlink()
+        with self.assertRaises(rg.ReleaseGuardError) as ctx:
+            rg.check_split_opt_candidate(spath, bpath, "aarch64-linux", COMMIT, VERSION)
+        msg = str(ctx.exception)
+        self.assertIn("summary artifact", msg)
+        self.assertIn("summary skip_link", msg)
+        self.assertIn("binary does not exist", msg)
+
+        # Legacy verify_manifest rejects split-opt mode.
+        _sha, _size, m_errors = rg.verify_manifest(
+            {},
+            target="aarch64-linux",
+            commit_sha=COMMIT,
+            version=VERSION,
+            corpus_sha256=None,
+            label="aarch64-linux",
+            mode="split-opt",
+        )
+        self.assertTrue(any("unsupported release mode" in err for err in m_errors))
+
+    def test_split_opt_candidate_baseline_and_no_check_baseline(self) -> None:
+        spath, bpath, _data = self._write_candidate(self.root / "bl-cand", "aarch64-linux", size=4096)
+        tight = self.root / "tight-baseline.json"
+        tight.write_text(json.dumps({"aarch64-linux": {"max_binary_bytes": 4000}}), encoding="utf-8")
+
+        with self.assertRaisesRegex(rg.ReleaseGuardError, "4096 B exceeds split-opt baseline max_binary_bytes 4000 B"):
+            rg.check_split_opt_candidate(spath, bpath, "aarch64-linux", COMMIT, VERSION, baseline_path=tight)
+
+        res = rg.check_split_opt_candidate(
+            spath, bpath, "aarch64-linux", COMMIT, VERSION, baseline_path=tight, check_baseline=False
+        )
+        self.assertEqual(res["status"], "passed")
+        self.assertNotIn("max_binary_bytes", res)
+        self.assertNotIn("headroom_bytes", res)
+
+        # CLI --no-check-baseline succeeds even with tight baseline.
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = rg.main(
+                [
+                    "check-candidate",
+                    "--mode",
+                    "split-opt",
+                    "--manifest",
+                    str(spath),
+                    "--binary",
+                    str(bpath),
+                    "--target",
+                    "aarch64-linux",
+                    "--commit",
+                    COMMIT,
+                    "--version-file",
+                    str(self.version_file),
+                    "--baseline",
+                    str(tight),
+                    "--no-check-baseline",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        parsed = json.loads(buf.getvalue())
+        self.assertNotIn("max_binary_bytes", parsed)
+
+    def test_check_split_opt_release_unsigned_and_failures(self) -> None:
+        artifacts, _proofs = self._stage_raw_release(self.root / "good-raw", signed_macos=False)
+        # Exercise uppercase binary-mode sidecar line.
+        write_fx_sidecar(artifacts / "x86_64-linux" / "fx", sep=" *", upper=True)
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = rg.main(
+                [
+                    "check-split-opt-release",
+                    "--artifacts-dir",
+                    str(artifacts),
+                    "--commit",
+                    COMMIT,
+                    "--version-file",
+                    str(self.version_file),
+                    "--unsigned-macos",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        res = json.loads(buf.getvalue())
+        self.assertEqual(res["status"], "passed")
+        self.assertEqual(res["mode"], "split-opt")
+        self.assertEqual(res["commit_sha"], COMMIT)
+        self.assertEqual(res["version"], VERSION)
+        self.assertEqual(set(res["targets"].keys()), set(rg.ALL_RELEASE_TARGETS))
+        self.assertIn("ceiling_bytes", res["targets"]["x86_64-macos"])
+
+        # Fails when any 1 of the 4 binaries is missing.
+        for target in rg.ALL_RELEASE_TARGETS:
+            with self.subTest(missing=target):
+                art, _p = self._stage_raw_release(self.root / f"miss-{target}", signed_macos=False)
+                (art / target / "fx").unlink()
+                with self.assertRaisesRegex(rg.ReleaseGuardError, target):
+                    rg.check_split_opt_release(art, COMMIT, VERSION, unsigned_macos=True)
+
+        # Fails when any 1 of the 4 binaries is tampered.
+        for target in rg.ALL_RELEASE_TARGETS:
+            with self.subTest(tampered=target):
+                art, _p = self._stage_raw_release(self.root / f"tamp-{target}", signed_macos=False)
+                fx_path = art / target / "fx"
+                fx_path.write_bytes(make_binary(target, 4096, extra=b"tampered"))
+                with self.assertRaisesRegex(rg.ReleaseGuardError, "SHA-256"):
+                    rg.check_split_opt_release(art, COMMIT, VERSION, unsigned_macos=True)
+
+        # Fails when sidecar is missing, mismatched, malformed, or names the wrong file.
+        for label, sidecar_content in (
+            ("missing", None),
+            ("mismatched", f"{'0' * 64}  fx\n"),
+            ("malformed", "not-a-valid-sha-line\n"),
+            ("wrong_name", f"{hashlib.sha256((artifacts / 'aarch64-linux' / 'fx').read_bytes()).hexdigest()}  other\n"),
+        ):
+            with self.subTest(sidecar=label):
+                art, _p = self._stage_raw_release(self.root / f"sidecar-{label}", signed_macos=False)
+                sha_file = art / "aarch64-linux" / "fx.sha256"
+                if sidecar_content is None:
+                    sha_file.unlink()
+                else:
+                    sha_file.write_text(sidecar_content, encoding="utf-8")
+                with self.assertRaises(rg.ReleaseGuardError):
+                    rg.check_split_opt_release(art, COMMIT, VERSION, unsigned_macos=True)
+
+        # Intel ceiling enforcement and optional missing ceiling file.
+        tight_ceil = self.root / "tight-ceilings.json"
+        tight_ceil.write_text(json.dumps({"x86_64-macos": {"bytes": 4096}}), encoding="utf-8")
+        with self.assertRaisesRegex(rg.ReleaseGuardError, "x86_64-macos: binary size 8192 B exceeds ceiling 4096 B"):
+            rg.check_split_opt_release(
+                artifacts, COMMIT, VERSION, unsigned_macos=True, ceilings_path=tight_ceil
+            )
+        no_ceil = self.root / "missing-ceilings.json"
+        ok_no_ceil = rg.check_split_opt_release(
+            artifacts, COMMIT, VERSION, unsigned_macos=True, ceilings_path=no_ceil
+        )
+        self.assertEqual(ok_no_ceil["status"], "passed")
+        self.assertNotIn("ceiling_bytes", ok_no_ceil["targets"]["x86_64-macos"])
+
+    def test_check_split_opt_release_signed_macos_and_proofs(self) -> None:
+        # Unsigned macOS must be rejected when unsigned_macos=False.
+        unsigned_art, _ = self._stage_raw_release(self.root / "raw-unsigned-fail", signed_macos=False)
+        with self.assertRaises(rg.ReleaseGuardError) as ctx:
+            rg.check_split_opt_release(unsigned_art, COMMIT, VERSION, unsigned_macos=False)
+        self.assertIn("ad-hoc signed", str(ctx.exception))
+
+        # Signed macOS with valid signing proofs passes.
+        signed_art, proofs = self._stage_raw_release(self.root / "raw-signed-ok", signed_macos=True)
+        res = rg.check_split_opt_release(
+            signed_art, COMMIT, VERSION, unsigned_macos=False, proofs_dir=proofs
+        )
+        self.assertEqual(res["status"], "passed")
+        self.assertIn("pre_sign_sha256", res["targets"]["aarch64-macos"])
+
+        # Tampered signing proof fails.
+        proof_path = proofs / rg.TARGET_TO_PROOF["aarch64-macos"]
+        proof_doc = json.loads(proof_path.read_text(encoding="utf-8"))
+        proof_doc["pre_sign_sha256"] = "0" * 64
+        proof_path.write_text(json.dumps(proof_doc), encoding="utf-8")
+        with self.assertRaisesRegex(rg.ReleaseGuardError, "pre_sign_sha256"):
+            rg.check_split_opt_release(
+                signed_art, COMMIT, VERSION, unsigned_macos=False, proofs_dir=proofs
+            )
+
+    def test_check_release_split_opt_mode_and_layouts(self) -> None:
+        for layout in ("nested", "flat", "prefixed"):
+            with self.subTest(layout=layout):
+                archives, manifests, proofs, intel_sha = self._stage_packaged_release(
+                    self.root / f"pkg-{layout}",
+                    summary_layout=layout,
+                )
+                res = rg.check_release(
+                    archives_dir=archives,
+                    manifests_dir=manifests,
+                    proofs_dir=proofs,
+                    intel_sha256=intel_sha,
+                    commit_sha=COMMIT,
+                    version=f"v{VERSION}",
+                    corpus_path=self.root / "missing-corpus.json",
+                    mode="split-opt",
+                )
+                self.assertEqual(res["status"], "passed")
+                self.assertEqual(res["mode"], "split-opt")
+                self.assertEqual(set(res["targets"].keys()), set(rg.ALL_RELEASE_TARGETS))  # type: ignore[union-attr]
+
+        # Ambiguous summary paths fail closed.
+        archives, manifests, proofs, intel_sha = self._stage_packaged_release(
+            self.root / "pkg-ambig",
+            summary_layout="nested",
+        )
+        (manifests / "aarch64-linux.summary.json").write_text(
+            (manifests / "aarch64-linux" / "summary.json").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(rg.ReleaseGuardError, "ambiguous split-opt summary"):
+            rg.check_release(
+                archives_dir=archives,
+                manifests_dir=manifests,
+                proofs_dir=proofs,
+                intel_sha256=intel_sha,
+                commit_sha=COMMIT,
+                version=VERSION,
+                mode="split-opt",
+            )
+
+        # CLI check-release --mode split-opt --baseline / --no-check-baseline.
+        archives_b, manifests_b, proofs_b, intel_sha_b = self._stage_packaged_release(
+            self.root / "pkg-bl",
+            linux_size=8192,
+        )
+        tight = self.root / "pkg-tight.json"
+        tight.write_text(
+            json.dumps(
+                {
+                    "aarch64-linux": {"max_binary_bytes": 4096},
+                    "x86_64-linux": {"max_binary_bytes": 16384},
+                    "aarch64-macos": {"max_binary_bytes": 16384},
+                }
+            ),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(rg.ReleaseGuardError, "aarch64-linux: packaged fx size 8192 B exceeds"):
+            rg.check_release(
+                archives_dir=archives_b,
+                manifests_dir=manifests_b,
+                proofs_dir=proofs_b,
+                intel_sha256=intel_sha_b,
+                commit_sha=COMMIT,
+                version=VERSION,
+                mode="split-opt",
+                baseline_path=tight,
+            )
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = rg.main(
+                [
+                    "check-release",
+                    "--mode",
+                    "split-opt",
+                    "--archives-dir",
+                    str(archives_b),
+                    "--manifests-dir",
+                    str(manifests_b),
+                    "--proofs-dir",
+                    str(proofs_b),
+                    "--intel-sha256",
+                    intel_sha_b,
+                    "--commit",
+                    COMMIT,
+                    "--version-file",
+                    str(self.version_file),
+                    "--baseline",
+                    str(tight),
+                    "--no-check-baseline",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(buf.getvalue())["status"], "passed")
+
+    def test_split_opt_paths_never_call_pgso_modules_or_need_corpus(self) -> None:
+        spath, bpath, _data = self._write_candidate(self.root / "nopgso-cand", "aarch64-linux")
+        unsigned_art, _ = self._stage_raw_release(self.root / "nopgso-unsigned", signed_macos=False)
+        signed_art, signed_proofs = self._stage_raw_release(self.root / "nopgso-signed", signed_macos=True)
+        archives, manifests, proofs, intel_sha = self._stage_packaged_release(self.root / "nopgso-pkg")
+        missing_corpus = self.root / "nonexistent-corpus.json"
+
+        with self._forbidden_pgso_patches():
+            c_res = rg.check_split_opt_candidate(spath, bpath, "aarch64-linux", COMMIT, VERSION)
+            self.assertEqual(c_res["status"], "passed")
+
+            cc_res = rg.check_candidate(
+                manifest_path=spath,
+                binary_path=bpath,
+                target="aarch64-linux",
+                commit_sha=COMMIT,
+                version=VERSION,
+                corpus_path=missing_corpus,
+                mode="split-opt",
+            )
+            self.assertEqual(cc_res["status"], "passed")
+
+            ru_res = rg.check_split_opt_release(unsigned_art, COMMIT, VERSION, unsigned_macos=True)
+            self.assertEqual(ru_res["status"], "passed")
+
+            rs_res = rg.check_split_opt_release(
+                signed_art, COMMIT, VERSION, unsigned_macos=False, proofs_dir=signed_proofs
+            )
+            self.assertEqual(rs_res["status"], "passed")
+
+            cr_res = rg.check_release(
+                archives_dir=archives,
+                manifests_dir=manifests,
+                proofs_dir=proofs,
+                intel_sha256=intel_sha,
+                commit_sha=COMMIT,
+                version=VERSION,
+                corpus_path=missing_corpus,
+                mode="split-opt",
+            )
+            self.assertEqual(cr_res["status"], "passed")
 
 
 if __name__ == "__main__":

@@ -76,7 +76,7 @@ comptime {
 }
 
 const shell_base_description =
-    "Run a shell command. Each call starts a new shell with the user's startup files, so cd and export do not carry over. If the command is still running after yield_time_ms, you get a session_id: call again with action=interact to wait for more output, or action=stop to end it. Never rerun it. Owned sessions end when fx exits; & and nohup jobs end with their command. To keep a service running, use `" ++ detach_command ++ "` and check it is ready in that call. All calls in one step run in parallel; for order, chain with && or use a later step.";
+    "Run a shell command. Each call starts a new shell with the user's startup files, so cd and export do not carry over. If the command is still running after yield_time_ms, you get a session_id: call again with action=interact to wait for more output, or action=stop to end it. Never rerun it. Owned sessions end when fx exits; & and nohup jobs end with their command. To keep a service running, use `" ++ detach_command ++ "` and check it is ready in that call. All calls in one step run in parallel; for order, chain with && or use a later step. A call that needs a wait's result goes in the next step.";
 const shell_file_tools_sentence =
     " To list, find, or read files, use glob_files, grep_files, and read_file, not ls, find, grep, or cat; use ls only for gitignored or hidden entries, or metadata.";
 const shell_process_description = shell_base_description ++ shell_file_tools_sentence;
@@ -955,9 +955,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "90cd8eeef0286b568cae99f34f4fb80b6f449e8c7b698a6afad958b4c353f300"
+            "1666d675d1a837f4afedf54eeb8b8e4b89c56166dfd028b6c2f90505083a5a69"
         else
-            "8cd6f3482c2c401d9f3e0139768a565103791fe9cfacef7952cb872510abe119",
+            "03d6b6f77cb1bb76fada42aa1362bff56431e4f025125f59e0f6c6ce86dad11d",
         &actual_hex,
     );
 }

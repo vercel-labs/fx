@@ -1362,3 +1362,83 @@ test "shell steer_yield_immediate skips grace window and logs grace_ms=0" {
     try std.testing.expect(std.mem.find(u8, trace, "run yielded for steering") != null and hasGraceMsZero(trace));
     try std.testing.expect(std.mem.find(u8, trace, "grace_ms=1000") == null);
 }
+
+test "deferred shell interact overlaps sibling run, keeps same-session order, and handles stop and missing-file hint" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    // Subcase A: interact on gated background shell + missing read_file + sibling run releasing gate.
+    {
+        var h: Harness = undefined;
+        try h.init(alloc, null);
+        defer h.deinit();
+        var g1 = try FifoGate.create(alloc, h.ws, "ig1");
+        defer g1.deinit(alloc);
+        const start_calls = [_]ToolCall{
+            toolCall("s0", "shell", try shellRunArgs(h.arena(), try h.arena().print("read _ < '{s}'; printf RELEASED", .{g1.path_z}), h.ws, 0, 10_000)),
+        };
+        const step_calls = [_]ToolCall{
+            toolCall("int1", "shell", "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"yield_time_ms\":30000}"),
+            toolCall("read1", "read_file", "{\"path\":\"not-created-yet.txt\"}"),
+            toolCall("rel1", "shell", try shellRunArgs(h.arena(), try h.arena().print("printf 'go\\n' > '{s}'", .{g1.path_z}), h.ws, 5_000, 10_000)),
+        };
+        var gw = FakeGateway.init(alloc, &.{ .{ .tool_calls = &start_calls }, .{ .tool_calls = &step_calls }, .{ .content = "done" } });
+        defer gw.deinit();
+        const t0 = io_mod.awakeMilliTimestamp();
+        const trace = try h.run(&.{}, .auto, "tool,managed-execution", null, &gw);
+        const elapsed = io_mod.awakeMilliTimestamp() - t0;
+        defer alloc.free(trace);
+        try std.testing.expect(elapsed < 3_000);
+        const res = h.hooks.history_turns.items[0].assistant.execution.tool_steps[1].tool_results;
+        try std.testing.expectEqual(@as(usize, 3), res.len);
+        if (std.mem.find(u8, res[0].output, "RELEASED") == null) return error.TestMissingReleased;
+        if (std.mem.find(u8, res[1].output, "not-created-yet") == null and std.mem.find(u8, res[1].output, "Path not found") == null and std.mem.find(u8, res[1].output, "not found") == null) return error.TestMissingReadFailure;
+        try h.obs.expectResultOrder(&.{ "s0", "int1", "read1", "rel1" });
+    }
+    // Subcase B: two same-session interacts drain in order without ExecutionBusy.
+    {
+        var h: Harness = undefined;
+        try h.init(alloc, null);
+        defer h.deinit();
+        const start_calls = [_]ToolCall{
+            toolCall("s0", "shell", try shellRunArgs(h.arena(), "sleep 0.1; printf TWO_DONE", h.ws, 0, 10_000)),
+        };
+        const step_calls = [_]ToolCall{
+            toolCall("int_a", "shell", "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"yield_time_ms\":30000}"),
+            toolCall("int_b", "shell", "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"yield_time_ms\":30000}"),
+        };
+        var gw = FakeGateway.init(alloc, &.{ .{ .tool_calls = &start_calls }, .{ .tool_calls = &step_calls }, .{ .content = "done" } });
+        defer gw.deinit();
+        const trace = try h.run(&.{}, .auto, "tool,managed-execution", null, &gw);
+        defer alloc.free(trace);
+        try std.testing.expectEqual(@as(usize, 0), countNeedle(trace, "ExecutionBusy"));
+        const res = h.hooks.history_turns.items[0].assistant.execution.tool_steps[1].tool_results;
+        try std.testing.expect(std.mem.find(u8, res[0].output, "TWO_DONE") != null or std.mem.find(u8, h.results()[0].output, "TWO_DONE") != null);
+        try h.obs.expectResultOrder(&.{ "s0", "int_a", "int_b" });
+    }
+    // Subcase C: same-step stop cancels deferred interact without deleting entry before stop returns stopped.
+    {
+        var h: Harness = undefined;
+        try h.init(alloc, null);
+        defer h.deinit();
+        var g2 = try FifoGate.create(alloc, h.ws, "ig2");
+        defer g2.deinit(alloc);
+        const start_calls = [_]ToolCall{
+            toolCall("s0", "shell", try shellRunArgs(h.arena(), try h.arena().print("read _ < '{s}'", .{g2.path_z}), h.ws, 0, 10_000)),
+        };
+        const step_calls = [_]ToolCall{
+            toolCall("int1", "shell", "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"yield_time_ms\":30000}"),
+            toolCall("stop1", "shell", "{\"action\":\"stop\",\"session_id\":\"shell-1\",\"force\":true}"),
+        };
+        var gw = FakeGateway.init(alloc, &.{ .{ .tool_calls = &start_calls }, .{ .tool_calls = &step_calls }, .{ .content = "done" } });
+        defer gw.deinit();
+        const t0 = io_mod.awakeMilliTimestamp();
+        const trace = try h.run(&.{}, .auto, "tool,managed-execution", null, &gw);
+        const elapsed = io_mod.awakeMilliTimestamp() - t0;
+        defer alloc.free(trace);
+        if (elapsed >= 3_000) return error.TestSubCSlow;
+        const res = h.hooks.history_turns.items[0].assistant.execution.tool_steps[1].tool_results;
+        if (std.mem.find(u8, res[1].output, "ExecutionNotFound") != null) return error.TestSubCNotFound;
+        if (isEntryRunning(&h.runtime, "shell-1")) return error.TestSubCRunning;
+        try h.obs.expectResultOrder(&.{ "s0", "int1", "stop1" });
+    }
+}

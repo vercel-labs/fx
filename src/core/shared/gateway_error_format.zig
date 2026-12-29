@@ -864,15 +864,17 @@ fn formatHttpDiagnostic(
     const message = fields.message;
     const provider = stringField(error_object, "provider") orelse providerFromGatewayMessage(message);
 
-    const raw = try formatParsedHttpMessage(
-        alloc,
-        title,
-        @backingInt(status),
-        provider,
-        code,
-        message,
-    );
+    const status_code = @backingInt(status);
+    const raw = try formatParsedHttpMessage(alloc, title, status_code, provider, code, message);
     defer alloc.free(raw);
+    if (message) |m| if (refusalCause(status_code, m)) |c| {
+        const hint = token_pass.deniedHint(c);
+        if (4 + hint.len < max_bytes) {
+            const base = try sanitizeExternalText(alloc, raw, max_bytes - 4 - hint.len);
+            defer alloc.free(base);
+            return std.mem.concat(alloc, u8, &.{ base, " · ", hint });
+        }
+    };
     return sanitizeExternalText(alloc, raw, max_bytes);
 }
 
@@ -904,11 +906,6 @@ fn formatParsedHttpMessage(
         }
     } else if (message) |message_text| {
         try out.writer.print(" · {s}", .{message_text});
-    }
-    if (message) |message_text| {
-        if (refusalCause(status_code, message_text)) |cause| {
-            try out.writer.print(" · {s}", .{token_pass.deniedHint(cause)});
-        }
     }
     return out.toOwnedSlice();
 }
@@ -1453,4 +1450,23 @@ test "formatSchemaDiagnostic ignores restricted provider body without schema pat
     ;
     const diagnostic = try formatSchemaDiagnostic(std.testing.allocator, detail);
     try std.testing.expect(diagnostic == null);
+}
+
+test "single_url_rule: 403 hint stays intact and fits max_bytes" {
+    const alloc = std.testing.allocator;
+    const detail = "{\"error\":{\"message\":\"Your Vercel Token Pass credits are used up until your next billing cycle. " ++
+        text_utils.repeat("x", 1100) ++ "\",\"type\":\"no_providers_available\"}}";
+    const msg = try formatHttpErrorMessage(alloc, .forbidden, detail);
+    defer alloc.free(msg);
+    try std.testing.expect(msg.len <= max_published_error_bytes);
+    try std.testing.expect(std.mem.find(u8, msg, token_pass.dashboard_url) != null);
+
+    const rec = try formatHttpRecoveryDiagnostic(alloc, .forbidden, detail);
+    defer alloc.free(rec);
+    try std.testing.expect(rec.len <= max_recovery_diagnostic_bytes);
+    try std.testing.expect(std.mem.find(u8, rec, token_pass.dashboard_url) != null);
+
+    const err_msg = try formatHttpErrorMessage(alloc, .bad_request, "{\"error\":{\"message\":\"see https://tok_test_GE1@example.com/y\"}}");
+    defer alloc.free(err_msg);
+    try std.testing.expect(std.mem.find(u8, err_msg, "tok_test_GE1") == null);
 }
