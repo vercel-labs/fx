@@ -5,20 +5,20 @@
 
 const std = @import("std");
 const hooks_lib = @import("libfx_hooks");
-const child_env = @import("../../core/child_env/child_env.zig");
-const experiment_build = @import("../../core/config/experiment_build.zig");
-const folder_trust = @import("../../core/folder_trust/folder_trust.zig");
-const host_target = @import("../../core/hosts/target.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const json_depth = @import("../../core/shared/json_depth.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
+const child_env = @import("../child_env/child_env.zig");
+const experiment_build = @import("../config/experiment_build.zig");
+const folder_trust = @import("../folder_trust/folder_trust.zig");
+const host_target = @import("../hosts/target.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
+const json_depth = @import("../shared/json_depth.zig");
+const io_mod = @import("../shared/io.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const loader = @import("loader.zig");
 const log_mod = @import("log.zig");
 const process = @import("process.zig");
 const steps = @import("steps.zig");
 const trust = @import("trust.zig");
-const testing_fifo = @import("../../core/shared/testing_fifo.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
 
 const Allocator = std.mem.Allocator;
 const Tag = hooks_lib.Tag;
@@ -1283,7 +1283,7 @@ test "S01 a hook denies a tool" {
 }
 
 test "a turn reads hook and trust files with the caller's policy and a deny hook still denies" {
-    const probe = @import("../../core/shared/dataless_policy_probe.zig");
+    const probe = @import("../shared/dataless_policy_probe.zig");
     if (!probe.is_macos) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var world = try TestWorld.init(alloc);

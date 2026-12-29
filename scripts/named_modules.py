@@ -28,7 +28,7 @@ class NamedModule:
 
 NAMED_MODULES = (
     NamedModule("protocol", "src/protocol", "src/protocol/protocol.zig"),
-    NamedModule("libfx_hooks", "src/libfx/hooks", "src/libfx/hooks/hooks.zig"),
+    NamedModule("libfx_hooks", "src/hooks", "src/hooks/hooks.zig"),
 )
 
 

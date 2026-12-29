@@ -13,7 +13,7 @@ const builtin_commands = @import("../../builtins/commands.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const folder_trust = @import("../folder_trust/folder_trust.zig");
-const host_hooks = @import("../../host/hooks/hooks.zig");
+const host_hooks = @import("../../core/hooks_host/hooks.zig");
 const commands = host_hooks.commands;
 
 const Allocator = std.mem.Allocator;

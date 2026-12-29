@@ -137,9 +137,9 @@
         "src/ui/terminal/terminal.zig",
         "src/ui/terminal/theme_monitor.zig",
         "src/ui/transcript/io.zig",
-        "src/host/hooks/exit_signals.zig",
+        "src/core/hooks_host/exit_signals.zig",
         "src/core/shared/testing_signal.zig",
-        "src/host/hooks/process.zig"
+        "src/core/hooks_host/process.zig"
       ],
       "own": [
         "scripts/binary_size.py",
@@ -1567,8 +1567,8 @@
     },
     "fuzz:hook_answer_read": {
       "covers": [
-        "src/libfx/hooks/answer.zig",
-        "src/libfx/hooks_fuzz.zig"
+        "src/hooks/answer.zig",
+        "src/hooks_fuzz.zig"
       ],
       "own": [
         "tests/fuzz/corpus/hook_answer_read/"
@@ -1577,7 +1577,7 @@
       "measure": {
         "zig-test": "hook_answer_read"
       },
-      "why": "Fuzz target hook_answer_read covering src/libfx/hooks/answer.zig."
+      "why": "Fuzz target hook_answer_read covering src/hooks/answer.zig."
     },
     "fuzz:hook_trust_load": {
       "covers": [
@@ -4091,8 +4091,8 @@
     },
     "fuzz:hook_file_parse_v2": {
       "covers": [
-        "src/libfx/hooks/file.zig",
-        "src/libfx/hooks_fuzz.zig"
+        "src/hooks/file.zig",
+        "src/hooks_fuzz.zig"
       ],
       "own": [
         "tests/fuzz/corpus/hook_file_parse_v2/"
@@ -4101,7 +4101,7 @@
       "measure": {
         "zig-test": "hook_file_parse_v2"
       },
-      "why": "Fuzz target hook_file_parse_v2 covering src/libfx/hooks/file.zig."
+      "why": "Fuzz target hook_file_parse_v2 covering src/hooks/file.zig."
     }
   }
 }

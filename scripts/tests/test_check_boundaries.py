@@ -34,7 +34,7 @@ FRONT_DOORS = {
     "compactor": ("src/core/compactor", "compactor.zig"),
     "continuation": ("src/core/continuation", "continuation.zig"),
     "folder-trust": ("src/core/folder_trust", "folder_trust.zig"),
-    "hooks": ("src/host/hooks", "hooks.zig"),
+    "hooks": ("src/core/hooks_host", "hooks.zig"),
     "image-fit": ("src/core/images/image_fit", "image_fit.zig"),
     "indexer": ("src/core/indexer", "indexer.zig"),
     "live-steering": ("src/core/live_steering", "live_steering.zig"),
@@ -197,7 +197,7 @@ class Repo:
             shutil.copy(check, self.path / "scripts" / check.name)
         self.write({name: "" for name in NAMED_FILES})
         self.write({f"{folder}/{door}": "" for folder, door in FRONT_DOORS.values()})
-        self.write({"src/libfx/hooks/hooks.zig": "", "src/host/hooks/hooks.zig": ""})
+        self.write({"src/hooks/hooks.zig": "", "src/core/hooks_host/hooks.zig": ""})
         self.write({place if place.endswith(".zig") else f"{place}/placeholder.zig": "" for place in NO_REACH_PLACES})
         # The toolbox rule's constant, which its module must declare.
         self.write({"src/core/tooling/toolbox.zig": 'pub const tool_name = "toolbox";\n'})
@@ -446,7 +446,7 @@ class BoundaryCheckTests(unittest.TestCase):
         (self.repo.path / "src" / "host" / "hooks" / "hooks.zig").unlink()
         result = self.repo.check("hooks")
         self.assertEqual(2, result.returncode, result.stderr)
-        self.assertIn(b"src/host/hooks/hooks.zig is named in a boundary rule but is not in the tree", result.stderr)
+        self.assertIn(b"src/core/hooks_host/hooks.zig is named in a boundary rule but is not in the tree", result.stderr)
 
     def test_a_place_a_reach_rule_bans_that_is_gone_fails_the_check(self) -> None:
         # A banned file or folder that moved leaves the rule nothing to
@@ -652,16 +652,16 @@ class OwnImportsTests(unittest.TestCase):
         repo = Repo(self)
         repo.write({
             "src/core/shared/other.zig": "",
-            "src/libfx/hooks/merge.zig": 'const other = @import("../../core/shared/other.zig");\n',
+            "src/hooks/merge.zig": 'const other = @import("../core/shared/other.zig");\n',
         })
         result = repo.check("hooks")
         self.assertEqual(1, result.returncode, result.stderr)
-        self.assertIn(b'src/libfx/hooks/merge.zig:1:@import("../../core/shared/other.zig")', result.stderr)
+        self.assertIn(b'src/hooks/merge.zig:1:@import("../core/shared/other.zig")', result.stderr)
 
-        repo.write({"src/libfx/hooks/merge.zig": 'const std = @import("std");\nfn f() void {\n    std.debug.print("x", .{});\n}\n'})
+        repo.write({"src/hooks/merge.zig": 'const std = @import("std");\nfn f() void {\n    std.debug.print("x", .{});\n}\n'})
         result = repo.check("hooks")
         self.assertEqual(1, result.returncode, result.stderr)
-        self.assertIn(b'src/libfx/hooks/merge.zig:3:     std.debug.print("x", .{});', result.stderr)
+        self.assertIn(b'src/hooks/merge.zig:3:     std.debug.print("x", .{});', result.stderr)
 
 
 class NoReachTests(unittest.TestCase):
@@ -890,7 +890,7 @@ class ScanTests(unittest.TestCase):
     def test_code_after_the_first_test_outside_every_test_is_the_module_s(self) -> None:
         # These rules read code after a file's first top-level test too,
         # outside every test.
-        files = [(name, f"{FRONT_DOORS[name][0]}/plan.zig") for name in ACTING] + [("hooks", "src/libfx/hooks/plan.zig")]
+        files = [(name, f"{FRONT_DOORS[name][0]}/plan.zig") for name in ACTING] + [("hooks", "src/hooks/plan.zig")]
         for name, path in files:
             for text, line, shown in (
                 ('const std = @import("std");\ntest "t" {}\nconst io = std.Io;\n', 3, "const io = std.Io;"),
@@ -4296,7 +4296,7 @@ class GitFirstTests(unittest.TestCase):
 
     def test_own_imports_outside_a_repository_shows_git_s_error(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
-            rule = check_boundaries.OwnImports("src/host/hooks", "only its own files", paths=("src/core/shared/io.zig",))
+            rule = check_boundaries.OwnImports("src/core/hooks_host", "only its own files", paths=("src/core/shared/io.zig",))
             with self.assertRaisesRegex(check_boundaries.CheckError, "^git ls-files failed"):
                 check_boundaries.own_imports(check_boundaries.Tree(pathlib.Path(folder)), rule)
 

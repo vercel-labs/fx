@@ -8,15 +8,15 @@
    or a subagent; it loads hooks and starts one when its event fires.
 
    The code it will follow, cited by path and name:
-     src/libfx/hooks/trust.zig, decideHook
+     src/core/hooks_host/trust.zig, state
        a hook runs only while its (path, id, sha256) is approved; a never
        approved id is new (it does not run and does not block); an approved id
        with a different hash is changed (it does not run and blocks its
        action); an approved hook gone from its file gets one session notice
-     src/host/hooks/trust.zig, review and apply
+     src/core/hooks_host/trust.zig, review and apply
        the trust step lists each hook with its hash and approves those exact
        hashes; a hook that changed since the review refuses the step
-     src/host/hooks/runner.zig, the gate directly before the start
+     src/core/hooks_host/runner.zig, the gate directly before the start
        right before a hook starts, fx reads the hook file and the trust file
        again and checks the approval of the exact hook it starts; a hook whose
        file changed after the load does not start

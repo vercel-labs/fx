@@ -4,11 +4,11 @@
 
 const std = @import("std");
 const hooks_lib = @import("libfx_hooks");
-const folder_trust = @import("../../core/folder_trust/folder_trust.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const profile_paths = @import("../../core/shared/profile_paths.zig");
-const input_loop_guard = @import("../../core/shared/input_loop_guard.zig");
-const config_runtime = @import("../../core/config/config_runtime.zig");
+const folder_trust = @import("../folder_trust/folder_trust.zig");
+const io_mod = @import("../shared/io.zig");
+const profile_paths = @import("../shared/profile_paths.zig");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
+const config_runtime = @import("../config/config_runtime.zig");
 
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;

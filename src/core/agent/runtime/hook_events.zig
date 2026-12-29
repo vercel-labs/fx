@@ -3,7 +3,7 @@
 //! trace steps the hook runner does not write itself.
 const std = @import("std");
 const debug_trace = @import("../../shared/debug_trace.zig");
-const host_hooks = @import("../../../host/hooks/hooks.zig");
+const host_hooks = @import("../../../core/hooks_host/hooks.zig");
 const hooks_lib = @import("libfx_hooks");
 const types = @import("../../shared/types.zig");
 const runtime_deps = @import("deps.zig");

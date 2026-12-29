@@ -153,8 +153,8 @@
         "src/ui/ask_presentation.zig",
         "src/core/cli/",
         "src/core/app/app_entry_runtime.zig",
-        "src/host/hooks/",
-        "src/libfx/hooks/",
+        "src/core/hooks_host/",
+        "src/hooks/",
         "src/core/agent/runtime/hook_events.zig"
       ],
       "own": [
@@ -277,8 +277,8 @@
     },
     "tla-hooks": {
       "covers": [
-        "src/host/hooks/",
-        "src/libfx/hooks/",
+        "src/core/hooks_host/",
+        "src/hooks/",
         "src/core/folder_trust/",
         "src/core/agent/runtime/hook_events.zig"
       ],

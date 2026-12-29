@@ -17,7 +17,7 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 const folder_trust = @import("../folder_trust/folder_trust.zig");
-const host_hooks = @import("../../host/hooks/hooks.zig");
+const host_hooks = @import("../../core/hooks_host/hooks.zig");
 const app_mcp_runtime = @import("app_mcp_runtime.zig");
 
 /// The one step a job runs: list what `/trust yes` turns on, or record it.

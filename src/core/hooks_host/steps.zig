@@ -3,8 +3,8 @@
 //! fields in the order of the table in `sequences.md`.
 
 const std = @import("std");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const input_loop_guard = @import("../../core/shared/input_loop_guard.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const hooks_lib = @import("libfx_hooks");
 
 pub const LoadState = enum { ok, missing, invalid, untrusted };

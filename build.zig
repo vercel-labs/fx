@@ -298,7 +298,7 @@ pub fn build(b: *std.Build) void {
     // The libfx hooks module's tests (attachLibfxHooks). Zig runs a test only
     // in the build whose root module holds its file, so fx's own tests skip them.
     const libfx_hooks_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("src/libfx/hooks/hooks.zig"),
+        .root_source_file = b.path("src/hooks/hooks.zig"),
         .target = target,
         .optimize = optimize,
     }) });
@@ -1455,14 +1455,14 @@ fn attachProtocol(b: *std.Build, mod: *std.Build.Module) void {
 
 var cached_libfx_hooks: ?*std.Build.Module = null;
 
-/// Gives `mod` the module `libfx_hooks`, src/libfx/hooks/, which host code
+/// Gives `mod` the module `libfx_hooks`, src/hooks/, which host code
 /// imports by name. A module's files can import only files in its own folder,
-/// so a file in src/libfx/hooks/ that imports one outside it does not build.
+/// so a file in src/hooks/ that imports one outside it does not build.
 /// The module takes its target and options from each root module that imports it.
 fn attachLibfxHooks(b: *std.Build, mod: *std.Build.Module) void {
     const libfx_hooks = cached_libfx_hooks orelse blk: {
         const created = b.createModule(.{
-            .root_source_file = b.path("src/libfx/hooks/hooks.zig"),
+            .root_source_file = b.path("src/hooks/hooks.zig"),
         });
         cached_libfx_hooks = created;
         break :blk created;

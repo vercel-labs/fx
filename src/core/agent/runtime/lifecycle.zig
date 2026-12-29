@@ -3,7 +3,7 @@ const testing_allocator = @import("../../shared/testing_allocator.zig");
 const notification_contract = @import("../../notifications/notification_contract.zig");
 const types = @import("../../shared/types.zig");
 const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
-const host_hooks = @import("../../../host/hooks/hooks.zig");
+const host_hooks = @import("../../../core/hooks_host/hooks.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
 const child_env = @import("../../child_env/child_env.zig");
 

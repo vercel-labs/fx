@@ -5,11 +5,11 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const hooks_lib = @import("libfx_hooks");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const net_connect = @import("../../core/shared/net_connect.zig");
-const poll_once = @import("../../core/shared/poll_once.zig");
-const process_group = @import("../../core/shared/process_group.zig");
-const process_tree = @import("../../core/execution/process_tree.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
+const net_connect = @import("../shared/net_connect.zig");
+const poll_once = @import("../shared/poll_once.zig");
+const process_group = @import("../shared/process_group.zig");
+const process_tree = @import("../execution/process_tree.zig");
 
 const Allocator = std.mem.Allocator;
 const Timestamp = std.Io.Clock.Timestamp;
@@ -636,8 +636,8 @@ fn groupHasMember(pgid: std.posix.pid_t) bool {
     return true;
 }
 
-const testing_fifo = @import("../../core/shared/testing_fifo.zig");
-const testing_pid = @import("../../core/shared/testing_pid.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
+const testing_pid = @import("../shared/testing_pid.zig");
 
 fn testEnv(alloc: Allocator) !std.process.Environ.Map {
     var env = std.process.Environ.Map.init(alloc);
@@ -1474,7 +1474,7 @@ test "one hundred runs in a row leave no file descriptor behind" {
 }
 
 test "a signal storm does not stretch a hook timeout" {
-    const testing_signal_storm = @import("../../core/shared/testing_signal_storm.zig");
+    const testing_signal_storm = @import("../shared/testing_signal_storm.zig");
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

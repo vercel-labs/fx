@@ -692,11 +692,11 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
     ),
     "hooks": (
         OwnImports(
-            "src/libfx/hooks",
+            "src/hooks",
             "The libfx hooks module decides and imports only std and its own files:",
         ),
         Scan(
-            "src/libfx/hooks",
+            "src/hooks",
             (
                 r"std\.Io(?!\.Writer)",
                 r"std\.(?:fs|posix|os|process|Thread|time|net)(?![A-Za-z0-9_])",
@@ -707,9 +707,9 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             "The libfx hooks module does no I/O of its own: no files, processes, threads, clocks, random numbers, printing, or mutable globals outside its tests:",
             globals=True,
         ),
-        FrontDoor("src/host/hooks", "hooks.zig", "Only src/host/hooks/hooks.zig may be imported from outside the host hooks module:"),
+        FrontDoor("src/core/hooks_host", "hooks.zig", "Only src/core/hooks_host/hooks.zig may be imported from outside the host hooks module:"),
         OwnImports(
-            "src/host/hooks",
+            "src/core/hooks_host",
             "The host hooks module may import only std, its own files, the libfx hooks module, and the shared helpers it runs on:",
             names=frozenset({"std", "builtin", "libfx_hooks"}),
             paths=(

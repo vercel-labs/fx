@@ -5,8 +5,8 @@
 //! no lock, and writes no trace.
 
 const std = @import("std");
-const process_group = @import("../../core/shared/process_group.zig");
-const signal_disposition = @import("../../core/shared/signal_disposition.zig");
+const process_group = @import("../shared/process_group.zig");
+const signal_disposition = @import("../shared/signal_disposition.zig");
 
 /// The signals a CLI surface that runs hooks handles: a terminal's Ctrl-C, a `kill`, and a hang-up. Callers
 /// pass a subset of this list to `installExitSignals` and `restoreExitSignals`, so the list is defined once.

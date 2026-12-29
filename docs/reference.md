@@ -40,7 +40,7 @@ Paths in this table are relative to `src/`.
 | Team selection | `core/team_readiness/` decides which teams are available and what a selection means. Callers perform I/O. |
 | Providers | `gateway/` owns transport and provider differences. Ask `CapabilityResolver.answered()` in `core/gateway/gateway_provider.zig` about catalog state. Apply `GatewayRouting` in `core/config/model_capabilities.zig` rather than setting request routing by hand. |
 | MCP | `mcp/` is the engine, dependent only on `std` and itself. Inject services through `mcp/host.zig`. `core/mcp_host/` connects it to fx. Shared types, config, schema checks, search, and naming belong in `core/mcp/`. |
-| Hooks and pure helpers | `src/libfx/hooks/` decides hook file and answer parsing with no I/O; `src/host/hooks/` reads files, checks trust, and runs commands. Keep `core/images/image_fit/` independent of the host. |
+| Hooks and pure helpers | `src/hooks/` decides hook file and answer parsing with no I/O; `src/core/hooks_host/` reads files, checks trust, and runs commands. Keep `core/images/image_fit/` independent of the host. |
 | ACP and SDK | `acp/` owns the JSON-RPC server. `wasm_core_main.zig` and `napi_core_main.zig` must not import `ui/` or `core/app/`, even indirectly. `wasm_term_main.zig` is the terminal app. Put shared engine code under `core/`, outside `core/app/`. |
 
 ### Process and network lifetime

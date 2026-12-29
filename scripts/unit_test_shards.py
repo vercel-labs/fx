@@ -117,10 +117,10 @@ TEST_STEP_BUILDS: dict[str, tuple[str, tuple[str, ...]]] = {
         ),
     ),
     "the libfx hooks module's own tests in zig build test": (
-        "libfx/hooks/hooks.zig",
+        "hooks/hooks.zig",
         (
-            'root_source_file = b.path("src/libfx/hooks/hooks.zig")',
-            'const libfx_hooks_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("src/libfx/hooks/hooks.zig"),',
+            'root_source_file = b.path("src/hooks/hooks.zig")',
+            'const libfx_hooks_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("src/hooks/hooks.zig"),',
             "test_step.dependOn(&runTests(b, libfx_hooks_tests).step);",
         ),
     ),

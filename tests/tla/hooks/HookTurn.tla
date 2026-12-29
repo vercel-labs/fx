@@ -15,10 +15,10 @@
      src/core/agent/runtime/orchestrator.zig, processQueuedPromptLoop
        before prepareToolCallForLifecycle it returns Cancelled when the cancel
        flag is set
-     src/core/host/hooks/hooks.zig, run and Outcome
+     src/core/hooks_host/hooks.zig, run and Outcome
        PreToolUse returns none, allow, or deny; Stop returns none or continue
        with reasons; PermissionDenied is gone in v2
-     src/libfx/hooks/, the merge and limits
+     src/hooks/, the merge and limits
        a broken PreToolUse hook blocks unless if_broken is continue; a broken
        Stop hook never continues; Stop continues at most 3 times for each
        prompt, and the cap is checked before the Stop hook starts
@@ -73,7 +73,7 @@ EXTENDS Naturals
 CONSTANTS MaxSteps, MaxCalls, StopCapOn, StopCapCheckFirst, RespectCancel,
           FailAllows, FailIgnoresBlock, DenyHolds, RunChecksCancel
 
-StopCap == 3   \* src/libfx/hooks/limits.zig: stop_continuations_per_turn
+StopCap == 3   \* src/hooks/limits.zig: stop_continuations_per_turn
 
 VARIABLES phase,      \* the turn's place; see Phases
           steps,      \* model calls so far

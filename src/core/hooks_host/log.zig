@@ -5,10 +5,10 @@
 //! long the hook took: never a prompt, command, or answer text.
 
 const std = @import("std");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const folder_trust = @import("../../core/folder_trust/folder_trust.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const profile_paths = @import("../../core/shared/profile_paths.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
+const folder_trust = @import("../folder_trust/folder_trust.zig");
+const io_mod = @import("../shared/io.zig");
+const profile_paths = @import("../shared/profile_paths.zig");
 
 const Allocator = std.mem.Allocator;
 

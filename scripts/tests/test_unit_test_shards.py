@@ -1896,8 +1896,8 @@ class NamedModuleTestsTest(unittest.TestCase):
     def test_the_real_protocol_files_are_proved_in_the_protocol_build(self) -> None:
         tests = shards.module_tests()
         self.assertEqual("the protocol module's own tests in zig build test", tests.get("protocol/spec/schemas"))
-        self.assertEqual("the libfx hooks module's own tests in zig build test", tests.get("libfx/hooks/answer"))
-        self.assertTrue(all(namespace.startswith(("protocol/", "libfx/hooks/")) for namespace in tests), tests)
+        self.assertEqual("the libfx hooks module's own tests in zig build test", tests.get("hooks/answer"))
+        self.assertTrue(all(namespace.startswith(("protocol/", "hooks/")) for namespace in tests), tests)
         self.assertFalse(set(tests) & set(shards.test_names()))
 
 
