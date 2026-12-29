@@ -168,6 +168,8 @@ pub fn run(
     // back is wiped. They come straight from `alloc`, so `finishRun` frees
     // the output through it.
     var wiping: secret.Wiping = .init(alloc);
+    // v=1 trace contract for helper env preparation (OOM returns directly without it).
+    debug_trace.logf("command_helper", "event=env_prepared v=1 source=inherited outcome=ok stripped=0", .{});
     const outcome = bounded_process.run(wiping.allocator(), io_mod.getIo(), .{
         .argv = argv,
         .cwd = cwd,
@@ -207,6 +209,7 @@ fn decodeStdout(alloc: std.mem.Allocator, stdout: []const u8) std.mem.Allocator.
         error.OutOfMemory => return error.OutOfMemory,
         else => return failedWith(alloc, .unreadable_output, "the helper did not print a valid token: {s}", .{@errorName(err)}),
     };
+    debug_trace.logf("command_helper", "event=run_completed v=1 outcome=ok", .{});
     return .{ .ok = output };
 }
 
