@@ -10977,9 +10977,9 @@ describe("acp: model-independent", () => {
           gateway.requests[1]!.body,
           toolCallId,
         );
-        expect(toolResult).toContain('"state":"completed"');
-        expect(toolResult).toContain('"backend":"tty"');
-        expect(toolResult).toContain('"exit_code":0');
+        expect(toolResult).toContain("state=completed");
+        expect(toolResult).toContain("backend=tty");
+        expect(toolResult).toContain("exit_code=0");
         expect(toolResult).not.toContain("owner_authority");
         expect(toolResult).not.toContain("proof");
         expect(client.stderr).toBe("");
@@ -11031,7 +11031,7 @@ describe("acp: model-independent", () => {
         expect(result.promptResult.result.stopReason).toBe("end_turn");
         expect(gateway.requests).toHaveLength(2);
         const toolResult = acpToolResultText(gateway.requests[1]!.body, toolCallId);
-        expect(toolResult).toContain('"backend":"tty"');
+        expect(toolResult).toContain("backend=tty");
         expect(toolResult).toContain("TTY_AC TTY_lqqk_END");
         expect(toolResult).not.toContain("TTY_ABC");
         expect(client.stderr).toBe("");

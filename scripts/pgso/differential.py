@@ -90,6 +90,7 @@ _WORKLOAD_OK_RE = re.compile(r"^(\[pgso-workload\] [a-z0-9-]+: ok )\(\d+ms\)$", 
 _REPLAY_HANDLE_RE = re.compile(r"\bfx-command-replay-[0-9a-f]{12}-[0-9a-f]{64}\.bin\b")
 _RESULT_ARTIFACT_RE = re.compile(r"\bresult-[0-9a-f]{64}\.txt\b")
 _EMBEDDED_DURATION_RE = re.compile(r'"duration_ms":\d+')
+_PLAIN_SHELL_TIMING_RE = re.compile(r"\b(duration_ms|running_ms|quiet_ms)=\d+\b")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _MAX_DIFF_LINES = 80
 _MAX_MISMATCHES_PER_SCENARIO = 50
@@ -167,6 +168,7 @@ def normalize_text(
     out = _REPLAY_HANDLE_RE.sub("<REPLAY_HANDLE>", out)
     out = _RESULT_ARTIFACT_RE.sub("<ARTIFACT_REF>", out)
     out = _EMBEDDED_DURATION_RE.sub('"duration_ms":<DURATION>', out)
+    out = _PLAIN_SHELL_TIMING_RE.sub(r"\1=<DURATION>", out)
     return out
 
 
@@ -255,7 +257,8 @@ def normalize_json_value(
         if value.get("kind") == "tui_pane":
             return _normalize_tui_pane_event(value, roots=roots, id_map=id_map)
         has_timed_payload = any(
-            isinstance(value.get(field), str) and '"duration_ms"' in str(value.get(field))
+            isinstance(value.get(field), str)
+            and ('"duration_ms"' in str(value.get(field)) or _PLAIN_SHELL_TIMING_RE.search(str(value.get(field))) is not None)
             for field in ("text", "preview")
         )
         normalized_items: list[tuple[str, object]] = []

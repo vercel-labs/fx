@@ -163,3 +163,244 @@ export function stripCarriedContextNotes(text: string): string {
 export function parseToolResultJson<T = any>(output: unknown): T {
   return JSON.parse(stripCarriedContextNotes(contentText(output))) as T;
 }
+
+/// Normalized structured fields of a plain-header shell tool result.
+export type ShellResult = {
+  state: "running" | "completed" | "stopped" | "lost";
+  session_id?: string;
+  backend?: "captured" | "tty";
+  persistence?: "process" | "session";
+  exit_code?: number;
+  signal?: number;
+  termination_indeterminate?: true;
+  duration_ms?: number;
+  running_ms?: number;
+  quiet_ms?: number;
+  accepted_bytes?: number;
+  output_truncated?: true;
+  output_incomplete?: true;
+  output_terminal_safe?: true;
+  full_output_handle?: string;
+  error?: string;
+  quiet_notice?: string;
+  retry_guidance?: string;
+  steering_notice?: string;
+  notice?: string;
+  output_delta: string;
+};
+
+const SHELL_STATES = new Set<ShellResult["state"]>(["running", "completed", "stopped", "lost"]);
+const SHELL_BACKENDS = new Set<NonNullable<ShellResult["backend"]>>(["captured", "tty"]);
+const SHELL_PERSISTENCE = new Set<NonNullable<ShellResult["persistence"]>>(["process", "session"]);
+
+const HEADER_RANK: Record<string, number> = {
+  state: 0,
+  session_id: 1,
+  backend: 2,
+  persistence: 3,
+  exit_code: 4,
+  signal: 5,
+  indeterminate: 6,
+  duration_ms: 7,
+  running_ms: 8,
+  quiet_ms: 9,
+  accepted_bytes: 10,
+  truncated: 11,
+  incomplete: 12,
+  escaped: 13,
+  handle: 14,
+  error: 15,
+};
+
+const BARE_HEADER_FLAGS = new Set<string>(["indeterminate", "truncated", "incomplete", "escaped"]);
+
+const PROSE_PREFIXES: ReadonlyArray<readonly [prefix: string, rank: number, repeatable: boolean, key: "quiet_notice" | "retry_guidance" | "steering_notice" | "notice"]> = [
+  ["quiet_notice: ", 0, false, "quiet_notice"],
+  ["retry_guidance: ", 1, false, "retry_guidance"],
+  ["steering_notice: ", 2, false, "steering_notice"],
+  ["notice: ", 3, true, "notice"],
+];
+
+function parseSignedInt(raw: string, key: string): number {
+  if (!/^-?\d+$/.test(raw)) throw new Error(`Invalid shell header ${key}: ${JSON.stringify(raw)}`);
+  const value = Number.parseInt(raw, 10);
+  if (!Number.isSafeInteger(value)) throw new Error(`Out-of-range shell header ${key}: ${JSON.stringify(raw)}`);
+  return value;
+}
+
+function parseUnsignedInt(raw: string, key: string): number {
+  if (!/^\d+$/.test(raw)) throw new Error(`Invalid shell header ${key}: ${JSON.stringify(raw)}`);
+  const value = Number.parseInt(raw, 10);
+  if (!Number.isSafeInteger(value)) throw new Error(`Out-of-range shell header ${key}: ${JSON.stringify(raw)}`);
+  return value;
+}
+
+/// Parses a plain-header shell tool-result snapshot after stripping trailing
+/// carried context-note blocks. Strictly rejects JSON payloads (`{...}`),
+/// out-of-order or unknown header tokens, invalid prose lines, and empty
+/// trailing bodies.
+export function parseShellResult(output: unknown): ShellResult {
+  const text = stripCarriedContextNotes(contentText(output));
+  if (!text.startsWith("state=")) {
+    throw new Error(`Expected plain-header shell result starting with "state=", got: ${JSON.stringify(text.slice(0, 120))}`);
+  }
+
+  const sep = text.indexOf("\n\n");
+  let head: string;
+  let body: string;
+  if (sep >= 0) {
+    head = text.slice(0, sep);
+    body = text.slice(sep + 2);
+    if (body.length === 0) {
+      throw new Error(`Plain-header shell result has trailing blank-line separator with empty body: ${JSON.stringify(text.slice(0, 120))}`);
+    }
+  } else {
+    head = text;
+    body = "";
+    if (head.endsWith("\n")) {
+      throw new Error(`Plain-header shell result with empty body has trailing newline: ${JSON.stringify(text.slice(0, 120))}`);
+    }
+  }
+
+  const lines = head.split("\n");
+  const line1 = lines[0]!;
+  if (line1.includes("\r")) {
+    throw new Error(`Plain-header shell result line 1 contains CR: ${JSON.stringify(line1)}`);
+  }
+
+  const tokens = line1.split(" ");
+  let lastRank = -1;
+  let parsedState: ShellResult["state"] | undefined;
+  const result: ShellResult = { state: "completed", output_delta: body };
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i]!;
+    if (token.length === 0) {
+      throw new Error(`Empty token in shell result header line: ${JSON.stringify(line1)}`);
+    }
+    const eq = token.indexOf("=");
+    if (eq < 0) {
+      if (!BARE_HEADER_FLAGS.has(token)) {
+        throw new Error(`Unknown shell header flag: ${JSON.stringify(token)}`);
+      }
+      const rank = HEADER_RANK[token]!;
+      if (rank <= lastRank) {
+        throw new Error(`Out-of-order or duplicate shell header token: ${JSON.stringify(token)}`);
+      }
+      lastRank = rank;
+      if (token === "indeterminate") result.termination_indeterminate = true;
+      else if (token === "truncated") result.output_truncated = true;
+      else if (token === "incomplete") result.output_incomplete = true;
+      else if (token === "escaped") result.output_terminal_safe = true;
+      continue;
+    }
+
+    const key = token.slice(0, eq);
+    const value = token.slice(eq + 1);
+    if (value.length === 0) {
+      throw new Error(`Empty value for shell header key ${JSON.stringify(key)}`);
+    }
+    if (BARE_HEADER_FLAGS.has(key)) {
+      throw new Error(`Bare shell header flag must not have a value: ${JSON.stringify(token)}`);
+    }
+    const rank = HEADER_RANK[key];
+    if (rank === undefined) {
+      throw new Error(`Unknown shell header key: ${JSON.stringify(key)}`);
+    }
+    if (rank <= lastRank) {
+      throw new Error(`Out-of-order or duplicate shell header key: ${JSON.stringify(key)}`);
+    }
+    lastRank = rank;
+
+    switch (key) {
+      case "state":
+        if (!SHELL_STATES.has(value as ShellResult["state"])) {
+          throw new Error(`Invalid shell state: ${JSON.stringify(value)}`);
+        }
+        parsedState = value as ShellResult["state"];
+        result.state = parsedState;
+        break;
+      case "session_id":
+        result.session_id = value;
+        break;
+      case "backend":
+        if (!SHELL_BACKENDS.has(value as NonNullable<ShellResult["backend"]>)) {
+          throw new Error(`Invalid shell backend: ${JSON.stringify(value)}`);
+        }
+        result.backend = value as NonNullable<ShellResult["backend"]>;
+        break;
+      case "persistence":
+        if (!SHELL_PERSISTENCE.has(value as NonNullable<ShellResult["persistence"]>)) {
+          throw new Error(`Invalid shell persistence: ${JSON.stringify(value)}`);
+        }
+        result.persistence = value as NonNullable<ShellResult["persistence"]>;
+        break;
+      case "exit_code":
+        result.exit_code = parseSignedInt(value, key);
+        break;
+      case "signal":
+        result.signal = parseUnsignedInt(value, key);
+        break;
+      case "duration_ms":
+        result.duration_ms = parseUnsignedInt(value, key);
+        break;
+      case "running_ms":
+        result.running_ms = parseUnsignedInt(value, key);
+        break;
+      case "quiet_ms":
+        result.quiet_ms = parseUnsignedInt(value, key);
+        break;
+      case "accepted_bytes":
+        result.accepted_bytes = parseUnsignedInt(value, key);
+        break;
+      case "handle":
+        result.full_output_handle = value;
+        break;
+      case "error":
+        result.error = value;
+        break;
+    }
+  }
+
+  if (parsedState === undefined) {
+    throw new Error(`Missing state= in shell header: ${JSON.stringify(line1)}`);
+  }
+
+  let lastProseRank = -1;
+  const notices: string[] = [];
+  for (let i = 1; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (line.includes("\r")) {
+      throw new Error(`Plain-header shell prose line contains CR: ${JSON.stringify(line)}`);
+    }
+    const spec = PROSE_PREFIXES.find(([prefix]) => line.startsWith(prefix));
+    if (!spec) {
+      throw new Error(`Unknown shell prose line: ${JSON.stringify(line)}`);
+    }
+    const [prefix, rank, repeatable, key] = spec;
+    const value = line.slice(prefix.length);
+    if (value.length === 0) {
+      throw new Error(`Empty value for shell prose line: ${JSON.stringify(prefix)}`);
+    }
+    if (repeatable ? rank < lastProseRank : rank <= lastProseRank) {
+      throw new Error(`Out-of-order or duplicate shell prose line: ${JSON.stringify(prefix)}`);
+    }
+    lastProseRank = rank;
+    if (key === "notice") notices.push(value);
+    else result[key] = value;
+  }
+  if (notices.length > 0) result.notice = notices.join("\n");
+
+  return result;
+}
+
+/// Like `parseShellResult`, returning `null` instead of throwing when `output`
+/// is not a valid plain-header shell snapshot (for example, legacy JSON or a
+/// structured JSON request error).
+export function tryParseShellResult(output: unknown): ShellResult | null {
+  try {
+    return parseShellResult(output);
+  } catch {
+    return null;
+  }
+}

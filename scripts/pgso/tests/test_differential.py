@@ -802,6 +802,26 @@ class DifferentialTests(unittest.TestCase):
         cand_det = differential.normalize_json_value({"preview": det_b}, id_map={})
         self.assertEqual(1, len(differential.diff_values(ctrl_det, cand_det)))
 
+        # Plain-header shell timing fields normalize across runs (including timed byte lengths).
+        plain_a = {"text": "state=completed exit_code=0 duration_ms=9\n\nok\n", "output_bytes": 46}
+        plain_b = {"text": "state=completed exit_code=0 duration_ms=123\n\nok\n", "output_bytes": 48}
+        self.assertEqual(
+            [],
+            differential.diff_values(
+                differential.normalize_json_value(plain_a, id_map={}),
+                differential.normalize_json_value(plain_b, id_map={}),
+            ),
+        )
+        run_a = {"preview": "state=running session_id=shell-1 backend=captured persistence=process running_ms=5 quiet_ms=1"}
+        run_b = {"preview": "state=running session_id=shell-1 backend=captured persistence=process running_ms=50 quiet_ms=12"}
+        self.assertEqual(
+            [],
+            differential.diff_values(
+                differential.normalize_json_value(run_a, id_map={}),
+                differential.normalize_json_value(run_b, id_map={}),
+            ),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { tryParseShellResult } from "./tool-result-json";
 import {
   existsSync,
   mkdirSync,
@@ -491,7 +492,8 @@ function parseShellJsonlProbe(text: string): { fsyncs: number; tr: number } | nu
   const trimmed = text.trim();
   if (!trimmed) return null;
   try {
-    const outer = JSON.parse(trimmed) as { output_delta?: string; fsyncs?: number; tr?: number };
+    const plain = tryParseShellResult(trimmed);
+    const outer = plain ?? (JSON.parse(trimmed) as { output_delta?: string; fsyncs?: number; tr?: number });
     const inner = typeof outer.output_delta === "string"
       ? (JSON.parse(outer.output_delta.trim()) as { fsyncs?: number; tr?: number })
       : outer;

@@ -107,6 +107,28 @@ def check_bridge_coverage(coverage, calls):
     )
 
 
+def _parse_plain_shell_result(value):
+    if not value.startswith("state="):
+        return None
+    head, sep, body = value.partition("\n\n")
+    line1 = head.split("\n", 1)[0]
+    parsed = {"output_delta": body if sep else ""}
+    for token in line1.split(" "):
+        if "=" not in token:
+            continue
+        key, raw = token.split("=", 1)
+        if key in ("state", "session_id", "backend", "persistence", "error"):
+            parsed[key] = raw
+        elif key in ("exit_code", "signal", "duration_ms", "running_ms", "quiet_ms", "accepted_bytes"):
+            try:
+                parsed[key] = int(raw, 10)
+            except ValueError:
+                return None
+        elif key == "handle":
+            parsed["full_output_handle"] = raw
+    return parsed if "state" in parsed else None
+
+
 def tool_result(body, call_id):
     """Decode the shell result for call_id from a fixture request body."""
     try:
@@ -117,7 +139,10 @@ def tool_result(body, call_id):
             for part in message.get("content", []):
                 if part.get("type") == "tool-result" and part.get("toolCallId") == call_id:
                     value = part.get("output", {}).get("value")
-                    return json.loads(value) if isinstance(value, str) else value
+                    if isinstance(value, str):
+                        plain = _parse_plain_shell_result(value)
+                        return plain if plain is not None else json.loads(value)
+                    return value
     except (AttributeError, TypeError, ValueError):
         return None
     return None

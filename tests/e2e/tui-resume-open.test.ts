@@ -17,7 +17,7 @@ import { waitForCondition, waitForPath, withoutEscapes as stripAnsi } from "./fi
 import { readWholeStdoutFrames } from "./render-lab/tape";
 import { largeSessionQuestion, saveLargeSession } from "./large-session";
 import { copyV1Fixture, rootSessionIds } from "./saved-sessions";
-import { parseToolResultJson } from "./tool-result-json";
+import { parseShellResult } from "./tool-result-json";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
@@ -1345,7 +1345,7 @@ function pwdFolder(fixture: TwoFolders): string {
   for (const message of JSON.parse(request.body).prompt as Array<{ content: unknown }>) {
     if (!Array.isArray(message.content)) continue;
     for (const part of message.content as Array<{ type?: string; toolCallId?: string; output?: { value: string } }>) {
-      if (part.type === "tool-result" && part.toolCallId === "pwd_1") return parseToolResultJson(part.output).output_delta.trim();
+      if (part.type === "tool-result" && part.toolCallId === "pwd_1") return parseShellResult(part.output).output_delta.trim();
     }
   }
   throw new Error("the request holds no pwd result");

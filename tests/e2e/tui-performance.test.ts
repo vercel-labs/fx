@@ -18,7 +18,7 @@ import { FX_BIN, makeSkillFixtureRoot } from "../evals/eval-helpers";
 import { MAX_TAPE_FRAME_BYTES, readTapeFrames, readWholeStdoutFrames, readWholeTape, type TapeFrame } from "./render-lab/tape";
 import { tapeHoldsText, writtenBytes, writtenBytesHolding } from "./tape-writes";
 import { tapeBytes } from "./render-lab/joined-stdout";
-import { parseToolResultJson } from "./tool-result-json";
+import { parseToolResultJson, tryParseShellResult } from "./tool-result-json";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
@@ -97,7 +97,7 @@ type ResourceSnapshot = {
 function findSessionId(value: unknown): string | undefined {
   if (typeof value === "string") {
     try {
-      return findSessionId(parseToolResultJson(value));
+      return findSessionId(tryParseShellResult(value) ?? parseToolResultJson(value));
     } catch {
       return undefined;
     }

@@ -1151,8 +1151,8 @@ describe("fx ask presentation", () => {
     // quotes arrive escaped.
     const followUp = gateway.requests[1]!.body;
     expect(followUp).toContain("waited-done");
-    expect(followUp).toContain(JSON.stringify('"state":"completed"').slice(1, -1));
-    expect(followUp).not.toContain(JSON.stringify('"state":"running"').slice(1, -1));
+    expect(followUp).toContain("state=completed");
+    expect(followUp).not.toContain("state=running");
   }, 150_000);
 
   test("redirected and JSON stdout preserve raw assistant Markdown", async () => {

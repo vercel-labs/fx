@@ -5,10 +5,12 @@ import { join } from "node:path";
 import {
   binary,
   contentText,
+  parseShellResult,
   parseToolResultJson,
   stripCarriedContextNotes,
   targetHelpers,
   testEnvironment,
+  tryParseShellResult,
   worktree,
 } from "./context";
 import { interpret } from "../shell_command/scenarios";
@@ -193,7 +195,7 @@ describe("parseToolResultJson", () => {
         for (const part of message.content as Array<Record<string, unknown>>) {
           if (part.type === "tool-result" && part.toolCallId === "branch_switch") {
             rawOutput = contentText(part.output);
-            parsed = parseToolResultJson(part.output);
+            parsed = parseShellResult(part.output);
           }
         }
       }
@@ -216,7 +218,7 @@ describe("parseToolResultJson", () => {
       });
       expect(await proc.exited).toBe(0);
       expect(rawOutput).toContain("<fx-context-update>");
-      expect(() => JSON.parse(rawOutput)).toThrow("Unrecognized token '<'");
+      expect(() => JSON.parse(rawOutput)).toThrow();
       expect(parsed).not.toBeNull();
       expect(parsed!.state).toBe("completed");
       expect(parsed!.exit_code).toBe(0);
@@ -265,7 +267,7 @@ describe("parseToolResultJson", () => {
           if (part.type === "tool-result" && part.toolCallId === callId) {
             const raw = contentText(part.output);
             rawByCall.set(callId, raw);
-            parsedByCall.set(callId, parseToolResultJson(part.output));
+            parsedByCall.set(callId, parseShellResult(part.output));
           }
         }
       }
@@ -311,11 +313,37 @@ describe("parseToolResultJson", () => {
 
       const raw2 = rawByCall.get("sh_2") ?? "";
       expect(raw2).toContain("<scoped-rules-reminder ");
-      expect(() => JSON.parse(raw2)).toThrow("Unrecognized token '<'");
+      expect(() => JSON.parse(raw2)).toThrow();
       expect(parsedByCall.get("sh_2")).toMatchObject({ state: "completed", exit_code: 0, output_delta: "ok2" });
     } finally {
       gw.stop();
       rmSync(root, { recursive: true, force: true });
     }
   }, 45_000);
+
+  test("parseShellResult and tryParseShellResult handle plain-header snapshots and reject JSON", () => {
+    const withNotes =
+      "state=completed exit_code=0 duration_ms=12 truncated handle=fx-command-replay-1.bin\n" +
+      "notice: line one\nnotice: line two\n\n" +
+      "state=completed exit_code=99\n\nbody\n\n" +
+      "<fx-context-update>date_utc: 2026-12-29</fx-context-update>";
+    expect(parseShellResult({ type: "text", value: withNotes })).toEqual({
+      state: "completed",
+      exit_code: 0,
+      duration_ms: 12,
+      output_truncated: true,
+      full_output_handle: "fx-command-replay-1.bin",
+      notice: "line one\nline two",
+      output_delta: "state=completed exit_code=99\n\nbody",
+    });
+    expect(parseShellResult("state=completed exit_code=0 duration_ms=1")).toEqual({
+      state: "completed",
+      exit_code: 0,
+      duration_ms: 1,
+      output_delta: "",
+    });
+    expect(tryParseShellResult('{"state":"completed","exit_code":0}')).toBeNull();
+    expect(tryParseShellResult("state=completed\n\n")).toBeNull();
+    expect(tryParseShellResult("exit_code=0 state=completed")).toBeNull();
+  });
 });

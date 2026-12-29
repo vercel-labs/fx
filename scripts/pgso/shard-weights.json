@@ -66,6 +66,8 @@
     "verify-session-usage-sync": 25,
     "verify-sessions": 445,
     "verify-shell-action-repair": 25,
+    "verify-shell-plain-output": 20,
+    "verify-shell-plain-output-fuzz": 45,
     "verify-slack-install": 11,
     "verify-subagent-authority-memory": 5,
     "verify-subagent-failure-diagnostics": 15,

@@ -1620,6 +1620,30 @@
       ],
       "test_file": "tui-mail-yield-shell-wait.test.ts",
       "requires_tmux": true
+    },
+    {
+      "name": "verify-shell-plain-output",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./shell-plain-output.test.ts"
+      ],
+      "test_file": "shell-plain-output.test.ts",
+      "requires_tmux": false
+    },
+    {
+      "name": "verify-shell-plain-output-fuzz",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./shell-plain-output-fuzz.test.ts"
+      ],
+      "test_file": "shell-plain-output-fuzz.test.ts",
+      "requires_tmux": false
     }
   ]
 }

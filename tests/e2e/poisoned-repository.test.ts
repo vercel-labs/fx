@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { parseShellResult } from "./tool-result-json";
 import { execFileSync } from "node:child_process";
 import {
   chmodSync,
@@ -2974,7 +2975,7 @@ describe("auto-mode git routing wrappers and paths", () => {
       }
       const p1 = toolOutputEntry(lastBody, "p1");
       expect(p1.kind).toBe("text");
-      const parsedP1 = JSON.parse(p1.text) as { exit_code?: number; output_delta?: string };
+      const parsedP1 = parseShellResult(p1.text);
       expect(parsedP1.exit_code).toBe(0);
       expect(parsedP1.output_delta).toContain('git commit -m "git"');
     },

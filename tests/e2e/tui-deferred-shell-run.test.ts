@@ -13,7 +13,7 @@ import { bunSpawnFx } from "./fx-spawn";
 import { processAlive } from "./process-alive";
 import { waitForRootTurnCommitted } from "./saved-sessions";
 import { fakeGatewayFinalText, heldFakeGatewayFinalText, shellQuote, startDynamicFakeGateway, startFakeGateway, tmuxAvailable, TmuxSession } from "./tmux-helpers";
-import { contentText, parseToolResultJson } from "./tool-result-json";
+import { contentText, parseShellResult, parseToolResultJson } from "./tool-result-json";
 
 const tTui = test.skipIf(!tmuxAvailable());
 const shellCall = (id: string, command: string) => ({ id, name: "shell", input: { action: "run", command, yield_time_ms: 30_000 } });
@@ -99,7 +99,7 @@ describe("deferred shell execution", () => {
         const { gwMap } = await verifyBindings({ home: f.home, requestBody: req2, expected: calls.map((c) => ({ id: c.id, toolName: "shell" })), label: row.id });
         let running = 0;
         for (const n of names) {
-          const p = parseToolResultJson(gwMap.get(n)!.rawOutput);
+          const p = parseShellResult(gwMap.get(n)!.rawOutput);
           expect(["running", "completed"]).toContain(p.state);
           if (p.state === "running") { running += 1; expect(typeof p.session_id).toBe("string"); expect(typeof p.steering_notice).toBe("string"); }
           expect(readCount(f, n), `count ${n}`).toBe(1);
@@ -214,7 +214,7 @@ describe("deferred shell execution", () => {
         ],
       });
       expect(res.gwIds).toEqual(order);
-      expect(parseToolResultJson(res.gwMap.get("mix_sh")!.rawOutput).state).toBe("running");
+      expect(parseShellResult(res.gwMap.get("mix_sh")!.rawOutput).state).toBe("running");
       verifyTraceOverlap(f.tracePath, order, order, ["mix_sh"], "T_mix_steer");
     } finally { releaseGates(f); gw.stop(); if (s) await s.kill(); cleanupFixture(f); }
   }, TIMEOUT);
@@ -251,7 +251,7 @@ describe("deferred shell execution", () => {
       expect(modal2Open, "expected shell_2 Permission needed modal while shell_1 ran").toBe(true);
       expect(await s.capturePane()).not.toMatch(/not executed/i);
       const { gwMap } = await verifyBindings({ home: f.home, requestBody: gw.requests[1]!.body, expected: [{ id: "ask_1", toolName: "shell" }, { id: "ask_2", toolName: "shell" }], label: "T_ask_overlap" });
-      for (const id of ["ask_1", "ask_2"]) expect(parseToolResultJson(gwMap.get(id)!.rawOutput).state).toBe("running");
+      for (const id of ["ask_1", "ask_2"]) expect(parseShellResult(gwMap.get(id)!.rawOutput).state).toBe("running");
       verifyTraceOverlap(f.tracePath, ["ask_1", "ask_2"], ["ask_1", "ask_2"], ["ask_1", "ask_2"], "T_ask_overlap");
     } finally { releaseGates(f); gw.stop(); if (s) await s.kill(); cleanupFixture(f); }
   }, TIMEOUT);
@@ -361,7 +361,7 @@ describe("deferred shell execution", () => {
               };
             }));
           }
-          st.states = roundResults.map((r) => String(parseToolResultJson(r!.rawOutput).state ?? ""));
+          st.states = roundResults.map((r) => String(parseShellResult(r!.rawOutput).state ?? ""));
           st.yielded = true;
           st.hold?.dispose();
           st.hold = heldFakeGatewayFinalText();

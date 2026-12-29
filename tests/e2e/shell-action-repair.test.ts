@@ -28,7 +28,7 @@ import {
   fakeGatewayToolCall,
   startDynamicFakeGateway,
 } from "./tmux-helpers";
-import { parseToolResultJson } from "./tool-result-json";
+import { parseShellResult, parseToolResultJson, tryParseShellResult } from "./tool-result-json";
 
 const TIMEOUT = 30_000;
 const STOP_NOTICE = "Repeated shell validation failures stopped the tool loop.";
@@ -233,6 +233,8 @@ type ParsedToolResult = {
 };
 
 function parseResult(raw: string): ParsedToolResult {
+  const plain = tryParseShellResult(raw);
+  if (plain !== null) return plain as unknown as ParsedToolResult;
   try {
     return parseToolResultJson<ParsedToolResult>(raw);
   } catch {
@@ -2472,7 +2474,7 @@ describe("shell strict argument type validation", () => {
           const r = findToolResult(body, "start_tty");
           if (r !== null) {
             results.set("start_tty", r);
-            const parsed = parseToolResultJson<{ session_id?: string }>(r);
+            const parsed = parseShellResult(r);
             sessionId = typeof parsed.session_id === "string" ? parsed.session_id : null;
           }
           step = 2;

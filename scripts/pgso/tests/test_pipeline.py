@@ -3763,6 +3763,26 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
             }
         ).encode("utf-8")
         self.assertEqual("fx-command-replay-nested-3.bin", _extract_tool_result_handle(nested_shell))
+
+        plain_shell = json.dumps(
+            {
+                "prompt": [
+                    {
+                        "role": "tool",
+                        "content": [
+                            {
+                                "type": "tool-result",
+                                "output": {
+                                    "type": "text",
+                                    "value": "state=completed exit_code=0 duration_ms=4 truncated handle=fx-command-replay-plain-4.bin\n\nbody\n",
+                                },
+                            }
+                        ],
+                    }
+                ]
+            }
+        ).encode("utf-8")
+        self.assertEqual("fx-command-replay-plain-4.bin", _extract_tool_result_handle(plain_shell))
         self.assertIsNone(_extract_tool_result_handle(b'{"prompt":[{"role":"tool","content":[{"type":"tool-result","output":"no handle"}]}]}'))
 
     def test_cold_rodata_exclude_fails_closed_when_streaming_shell_emits_no_handle(self) -> None:
