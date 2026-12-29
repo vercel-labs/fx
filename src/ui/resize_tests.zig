@@ -8366,7 +8366,7 @@ test "runtime decomposition preserves command output state and replaceable paint
     try h.shell.writeCommandOutputChunk(h.alloc, &h.metrics, commandOutputStyles(), .stdout, "hidden\n", true);
     try h.shell.flushCommandOutputSummary(h.alloc, &h.metrics, commandOutputStyles(), true);
     const status_id = try h.shell.appendReplaceableTranscriptLineClassified(h.alloc, &h.metrics, "Running tests\n", .subagent_status);
-    try std.testing.expect(try transcript_store.replaceTrailingTranscriptLine(&h.shell, h.alloc, &h.metrics, "Tests passed\n"));
+    try std.testing.expect(try h.shell.updateRawBytesEntry(h.alloc, status_id, "Tests passed\n"));
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
@@ -11674,14 +11674,17 @@ test "replaceable line survives a replay_viewport pass" {
 
     try h.shell.initViewport(&h.metrics, 6);
     try h.shell.writeTranscript(h.alloc, &h.metrics, "start\n", true);
-    _ = try transcript_store.appendReplaceableTranscriptLine(&h.shell, h.alloc, &h.metrics, "progress one\n");
+    const line_id = try transcript_store.appendReplaceableTranscriptLine(&h.shell, h.alloc, &h.metrics, "progress one\n");
     try h.flush();
 
     try h.driveResize(40, 10, 4, true);
 
+    try std.testing.expect(h.shell.notebook.replaceable_last_line);
+    try std.testing.expectEqual(line_id, transcript_store.replaceableEntryId(&h.shell).?);
     try std.testing.expect(
-        try transcript_store.replaceTrailingTranscriptLine(&h.shell, h.alloc, &h.metrics, "progress two\n"),
+        try h.shell.updateRawBytesEntry(h.alloc, line_id, "progress two\n"),
     );
+    try std.testing.expect(h.shell.notebook.replaceable_last_line);
     try std.testing.expectEqualStrings(
         "start\n\nprogress two\n",
         h.shell.notebook.transcript.items,
@@ -12013,13 +12016,13 @@ test "multi-row replaceable line clears every old visual row on replace" {
 
     try h.shell.initViewport(&h.metrics, 2);
     try h.shell.writeTranscript(alloc, &h.metrics, "header\n", true);
-    _ = try transcript_store.appendReplaceableTranscriptLine(&h.shell, alloc, &h.metrics, "line-alpha\nline-beta\nline-gamma\n");
+    const line_id = try transcript_store.appendReplaceableTranscriptLine(&h.shell, alloc, &h.metrics, "line-alpha\nline-beta\nline-gamma\n");
     try h.flush();
 
-    _ = try transcript_store.replaceTrailingTranscriptLine(&h.shell, alloc, &h.metrics, "done\n");
+    _ = try h.shell.updateRawBytesEntry(alloc, line_id, "done\n");
     try h.flush();
 
-    try std.testing.expectEqualStrings("header\ndone\n", h.shell.notebook.transcript.items);
+    try std.testing.expectEqualStrings("header\n\ndone\n", h.shell.notebook.transcript.items);
 
     var r: u16 = 1;
     while (r <= h.vt.rows) : (r += 1) {
@@ -12880,7 +12883,6 @@ test "snapshot paint survives direct-backing mutation after snapshot" {
 const CapacityWritePath = enum {
     write_transcript,
     append_replaceable,
-    replace_trailing,
     entries_rebuild,
 };
 
@@ -12907,10 +12909,6 @@ fn assertCapacityInvariantUnderWrites(path: CapacityWritePath) !void {
         switch (path) {
             .write_transcript => try h.shell.writeTranscript(h.alloc, &h.metrics, chunk, true),
             .append_replaceable => _ = try transcript_store.appendReplaceableTranscriptLineSilent(&h.shell, h.alloc, chunk),
-            .replace_trailing => {
-                if (i == 0) _ = try transcript_store.appendReplaceableTranscriptLineSilent(&h.shell, h.alloc, chunk);
-                _ = try transcript_store.replaceTrailingTranscriptLineSilent(&h.shell, h.alloc, chunk);
-            },
             .entries_rebuild => {
                 try h.shell.writeTranscript(h.alloc, &h.metrics, chunk, true);
                 try h.renderTranscriptFrameIfDirty();
@@ -12927,10 +12925,6 @@ test "transcript capacity stable across writeTranscript" {
 
 test "transcript capacity stable across appendReplaceableTranscriptLine" {
     try assertCapacityInvariantUnderWrites(.append_replaceable);
-}
-
-test "transcript capacity stable across replaceTrailingTranscriptLine" {
-    try assertCapacityInvariantUnderWrites(.replace_trailing);
 }
 
 test "transcript capacity stable across entries-rebuild paint path" {
@@ -16759,6 +16753,7 @@ fn expectFillStepsOver(history_rows: usize, steps: []const FillStepAt) !void {
     var frame_due = true;
     var live: usize = 0;
     var cancel_line: u32 = 0;
+    var tail_line: u32 = 0;
     while (frames < 200) : (frames += 1) {
         if (frames > last_step and try fillWritten(&h)) break;
         // What lands before this frame asks for it as it does in fx.
@@ -16788,8 +16783,8 @@ fn expectFillStepsOver(history_rows: usize, steps: []const FillStepAt) !void {
                 .cancelled => try h.shell.finishTurnCancelling(alloc, &h.metrics, cancel_line, .ask),
             }
             if (step.invalidate) h.shell.invalidateTranscriptAnchor("fill_step");
-            if (step.tail_append) |text| _ = try transcript_store.appendReplaceableTranscriptLine(&h.shell, alloc, &h.metrics, text);
-            if (step.tail) |text| try std.testing.expect(try transcript_store.replaceTrailingTranscriptLine(&h.shell, alloc, &h.metrics, text));
+            if (step.tail_append) |text| tail_line = try transcript_store.appendReplaceableTranscriptLine(&h.shell, alloc, &h.metrics, text);
+            if (step.tail) |text| try std.testing.expect(try h.shell.updateRawBytesEntry(alloc, tail_line, text));
             if (step.published) {
                 // A rewrite that a published projection holds defers its
                 // invalidation, and the deferral keeps the rows owed behind

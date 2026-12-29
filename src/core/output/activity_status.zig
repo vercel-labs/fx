@@ -128,27 +128,6 @@ test "a /compact the person answered No to says it was cancelled, with no try-ag
     try std.testing.expectEqualStrings("Compaction cancelled.", compactionFeedbackLabel(.{ .outcome = .no_op, .declined = true }));
 }
 
-const ActivityPart = struct {
-    count: usize,
-    singular: []const u8,
-    plural: []const u8,
-    verb: []const u8,
-};
-
-fn streamStatusVerb(stream: StreamState) []const u8 {
-    return switch (stream.last_activity_kind orelse return "thinking") {
-        .list => "listing",
-        .read => "reading",
-        .write => "writing",
-        .edit => "editing",
-        .command => "running",
-        .subagent => "delegating",
-        .open => "opening",
-        .ask => "asking",
-        .mcp => "calling",
-    };
-}
-
 /// The phase the activity row shows when `next` arrives while it shows
 /// `shown`. Each step after a step that ran tools begins as working, before
 /// its model shows anything; the row keeps Running until the model thinks,
@@ -203,7 +182,6 @@ pub fn formatHeldBlockLabel(buf: []u8, held: types.HeldBlockProgress) []const u8
 }
 
 pub fn buildTurnLabel(buf: []u8, stream: StreamState, now_ms: i64) ?[]const u8 {
-    if (stream.last_activity_kind != null) return null;
     var out: std.Io.Writer = .fixed(buf);
     var held_buf: [64]u8 = undefined;
     const marked_phase = if (stream.phase == .generating and stream.held_block != null)
@@ -324,59 +302,6 @@ pub fn buildCompletedTurnLabel(buf: []u8, stream: StreamState) []const u8 {
     out.writeAll(marker_indent) catch return marker_indent;
     writeTokenProgress(&out, progress) catch return out.buffered();
     return out.buffered();
-}
-
-pub fn buildProgressLabel(buf: []u8, stream: StreamState) ?[]const u8 {
-    if (!stream.active) return null;
-    return buildThinkingLabelFull(buf, stream);
-}
-
-fn buildThinkingLabelFull(buf: []u8, stream: StreamState) []const u8 {
-    var out: std.Io.Writer = .fixed(buf);
-    out.writeAll(streamStatusVerb(stream)) catch return streamStatusVerb(stream);
-
-    const parts = activityParts(stream);
-    if (!hasActivityParts(&parts)) {
-        appendTurnTokenSuffix(&out, stream) catch return out.buffered();
-        return out.buffered();
-    }
-
-    out.writeAll(" | ") catch return out.buffered();
-
-    var first = true;
-    for (parts) |part| {
-        if (part.count == 0) continue;
-        writeActivityPart(&out, &first, part) catch return out.buffered();
-    }
-
-    appendTurnTokenSuffix(&out, stream) catch return out.buffered();
-    return out.buffered();
-}
-
-fn activityParts(stream: StreamState) [8]ActivityPart {
-    return .{
-        .{ .count = stream.read_count, .singular = "file", .plural = "files", .verb = "read" },
-        .{ .count = stream.list_count, .singular = "directory", .plural = "directories", .verb = "listed" },
-        .{ .count = stream.write_count, .singular = "file", .plural = "files", .verb = "wrote" },
-        .{ .count = stream.edit_count, .singular = "file", .plural = "files", .verb = "edited" },
-        .{ .count = stream.command_count, .singular = "command", .plural = "commands", .verb = "started" },
-        .{ .count = stream.subagent_count, .singular = "subagent", .plural = "subagents", .verb = "created" },
-        .{ .count = stream.open_count, .singular = "file", .plural = "files", .verb = "opened" },
-        .{ .count = stream.mcp_count, .singular = "MCP call", .plural = "MCP calls", .verb = "made" },
-    };
-}
-
-fn hasActivityParts(parts: []const ActivityPart) bool {
-    for (parts) |part| {
-        if (part.count > 0) return true;
-    }
-    return false;
-}
-
-fn writeActivityPart(writer: *std.Io.Writer, first: *bool, part: ActivityPart) !void {
-    if (!first.*) try writer.writeAll(", ");
-    first.* = false;
-    try writer.print("{d} {s} {s}", .{ part.count, if (part.count == 1) part.singular else part.plural, part.verb });
 }
 
 fn formatTokenCountCompact(buf: []u8, tokens: u64) []const u8 {
@@ -706,85 +631,6 @@ test "buildCompletedTurnLabel renders token progress without approximation marke
 test "buildCompletedTurnLabel holds the marker column before the first usage report" {
     var buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings("  ", buildCompletedTurnLabel(&buf, .{ .active = true }));
-}
-
-test "buildTurnLabel returns null when tool activity is set" {
-    var buf: [32]u8 = undefined;
-    const label = buildTurnLabel(&buf, .{ .active = true, .last_activity_kind = .write }, 0);
-    try std.testing.expect(label == null);
-}
-
-test "buildThinkingLabelFull renders ordered activity counts" {
-    var buf: [256]u8 = undefined;
-    const label = buildThinkingLabelFull(&buf, .{
-        .active = true,
-        .last_activity_kind = .list,
-        .read_count = 2,
-        .list_count = 3,
-        .write_count = 4,
-        .edit_count = 5,
-        .command_count = 6,
-        .subagent_count = 7,
-        .open_count = 8,
-    });
-
-    try std.testing.expectEqualStrings(
-        "listing | 2 files read, 3 directories listed, 4 files wrote, 5 files edited, 6 commands started, 7 subagents created, 8 files opened",
-        label,
-    );
-}
-
-test "buildProgressLabel surfaces active phase and command count" {
-    var buf: [256]u8 = undefined;
-    const label = buildProgressLabel(&buf, .{
-        .active = true,
-        .last_activity_kind = .command,
-        .command_count = 1,
-    });
-
-    try std.testing.expectEqualStrings("running | 1 command started", label.?);
-}
-
-test "buildProgressLabel keeps ask status semantic" {
-    var buf: [256]u8 = undefined;
-    const label = buildProgressLabel(&buf, .{
-        .active = true,
-        .last_activity_kind = .ask,
-    });
-
-    try std.testing.expectEqualStrings("asking", label.?);
-}
-
-test "buildProgressLabel appends turn token suffix after activity list" {
-    var buf: [256]u8 = undefined;
-    const label = buildProgressLabel(&buf, .{
-        .active = true,
-        .last_activity_kind = .list,
-        .read_count = 2,
-        .list_count = 3,
-        .token_progress = .{ .input_tokens = 10, .output_tokens = 20 },
-    });
-
-    try std.testing.expectEqualStrings("listing | 2 files read, 3 directories listed (↑10 ↓20)", label.?);
-}
-
-test "buildProgressLabel keeps worst case activity and token suffix within buffer" {
-    var buf: [256]u8 = undefined;
-    const label = buildProgressLabel(&buf, .{
-        .active = true,
-        .last_activity_kind = .command,
-        .read_count = 9,
-        .list_count = 9,
-        .write_count = 9,
-        .edit_count = 9,
-        .command_count = 9,
-        .subagent_count = 9,
-        .open_count = 9,
-        .token_progress = .{ .input_tokens = 999_999, .output_tokens = 999_999 },
-    });
-
-    try std.testing.expect(std.mem.find(u8, label.?, "(↑999k ↓999k)") != null);
-    try std.testing.expect(!std.mem.eql(u8, label.?, "running"));
 }
 
 test "token progress suffix abbreviates values without exactness markers" {

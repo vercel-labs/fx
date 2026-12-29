@@ -1169,7 +1169,6 @@ fn turnActivityProjection(
         if (ctx.completed_assistant_presentation_tail) {
             var deferred_stream = ctx.stream;
             deferred_stream.phase = .generating;
-            deferred_stream.last_activity_kind = null;
             if (activity_status.buildTurnLabel(buf, deferred_stream, ctx.now_ms)) |label| {
                 return .{ .turn_thinking = .{ .label = label } };
             }
@@ -1183,7 +1182,6 @@ fn turnActivityProjection(
     }
 
     var visible_stream = ctx.stream;
-    visible_stream.last_activity_kind = null;
     visible_stream.phase = activity_status.displayTurnPhase(
         visible_stream.phase,
         shell.collapse_tool_calls,
