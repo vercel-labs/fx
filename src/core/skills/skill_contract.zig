@@ -1397,12 +1397,10 @@ test "validateManagedSkillName accepts plain names and rejects path shapes" {
     }
 }
 
-test "resolveSkillByName handles cross-folder ambiguity and is permutation invariant" {
-    const mk = struct {
-        fn s(path: []const u8, source: SkillSource, auth: ?[]const u8) Skill {
-            return .{ .name = "deploy", .description = "", .path = path, .source = source, .read_authority = auth };
-        }
-    }.s;
+const test_skills = struct {
+    fn mk(path: []const u8, source: SkillSource, auth: ?[]const u8) Skill {
+        return .{ .name = "deploy", .description = "", .path = path, .source = source, .read_authority = auth };
+    }
     const gfx1 = mk("/h/.fx/skills/deploy", .global_fx, null);
     const gfx2 = mk("/h/.fx/skills/00-alt", .global_fx, null);
     const gag1 = mk("/h/.agents/skills/deploy", .global_agents, null);
@@ -1412,23 +1410,34 @@ test "resolveSkillByName handles cross-folder ambiguity and is permutation invar
     const a_ag = mk("/h/a/.agents/skills/deploy", .workspace_agents, null);
     const b_fx = mk("/h/b/.fx/skills/deploy", .workspace_fx, null);
     const b_ag = mk("/h/b/.agents/skills/deploy", .workspace_agents, null);
-    try std.testing.expectEqual(SkillNameResolution.not_found, resolveSkillByName(&.{}, "deploy", false));
-    try std.testing.expectEqual(SkillNameResolution.ambiguous_name, resolveSkillByName(&.{ a_ag, b_fx, a_fx }, "deploy", false));
-    try std.testing.expectEqual(SkillNameResolution.ambiguous_name, resolveSkillByName(&.{ mk("/h/Downloads/.fx/skills/x", .workspace_fx, null), mk("/h/Downloads/repo/.fx/skills/x", .workspace_fx, null) }, "deploy", false));
-    try std.testing.expectEqual(SkillNameResolution.ambiguous_name, resolveSkillByName(&.{ mk("/h/work/.agents/skills/x", .workspace_agents, null), mk("/h/work/evil/.fx/skills/x", .workspace_fx, null) }, "deploy", false));
-    try std.testing.expectEqual(SkillNameResolution.ambiguous_name, resolveSkillByName(&.{ a_fx2, a_fx }, "deploy", false));
-    try std.testing.expectEqual(SkillNameResolution.ambiguous_name, resolveSkillByName(&.{ gfx1, gfx2 }, "deploy", false));
-    try std.testing.expectEqual(SkillNameResolution.ambiguous_name, resolveSkillByName(&.{ mk("/tmp/a/skills/x", .workspace_fx, "/tmp/a"), mk("/tmp/b/skills/x", .workspace_agents, "/tmp/b") }, "deploy", false));
-    try std.testing.expectEqual(SkillNameResolution{ .found = 2 }, resolveSkillByName(&.{ a_fx, b_fx, gag1 }, "deploy", false));
-    try std.testing.expectEqual(SkillNameResolution{ .found = 1 }, resolveSkillByName(&.{ gag1, gfx1, a_fx }, "deploy", false));
-    try std.testing.expectEqual(SkillNameResolution{ .found = 1 }, resolveSkillByName(&.{ a_ag, a_fx }, "deploy", false));
+};
 
-    const pool = [_]Skill{ gfx1, gfx2, gag1, gag2, a_fx, a_fx2, a_ag, b_fx, b_ag };
+test "resolveSkillByName handles cross-folder ambiguity and is permutation invariant" {
+    const t = test_skills;
+    try std.testing.expectEqual(SkillNameResolution.not_found, resolveSkillByName(&.{}, "deploy", false));
+    try std.testing.expectEqual(SkillNameResolution.ambiguous_name, resolveSkillByName(&.{ t.a_ag, t.b_fx, t.a_fx }, "deploy", false));
+    try std.testing.expectEqual(SkillNameResolution.ambiguous_name, resolveSkillByName(&.{ t.mk("/h/Downloads/.fx/skills/x", .workspace_fx, null), t.mk("/h/Downloads/repo/.fx/skills/x", .workspace_fx, null) }, "deploy", false));
+    try std.testing.expectEqual(SkillNameResolution.ambiguous_name, resolveSkillByName(&.{ t.mk("/h/work/.agents/skills/x", .workspace_agents, null), t.mk("/h/work/evil/.fx/skills/x", .workspace_fx, null) }, "deploy", false));
+    try std.testing.expectEqual(SkillNameResolution.ambiguous_name, resolveSkillByName(&.{ t.a_fx2, t.a_fx }, "deploy", false));
+    try std.testing.expectEqual(SkillNameResolution.ambiguous_name, resolveSkillByName(&.{ t.gfx1, t.gfx2 }, "deploy", false));
+    try std.testing.expectEqual(SkillNameResolution.ambiguous_name, resolveSkillByName(&.{ t.mk("/tmp/a/skills/x", .workspace_fx, "/tmp/a"), t.mk("/tmp/b/skills/x", .workspace_agents, "/tmp/b") }, "deploy", false));
+    try std.testing.expectEqual(SkillNameResolution{ .found = 2 }, resolveSkillByName(&.{ t.a_fx, t.b_fx, t.gag1 }, "deploy", false));
+    try std.testing.expectEqual(SkillNameResolution{ .found = 1 }, resolveSkillByName(&.{ t.gag1, t.gfx1, t.a_fx }, "deploy", false));
+    try std.testing.expectEqual(SkillNameResolution{ .found = 1 }, resolveSkillByName(&.{ t.a_ag, t.a_fx }, "deploy", false));
+}
+
+test "resolveSkillByName fuzz is permutation invariant on random and broken inputs" {
+    const t = test_skills;
+    const broken = [_]Skill{ t.mk("", .workspace_fx, null), t.mk("/", .workspace_fx, null), t.mk("/weird/path", .workspace_agents, null), t.mk(".fx/skills/deploy", .workspace_fx, null), t.mk("/Users/example/a/.fx/skills/deploy", .workspace_agents, null) };
+    const pool = [_]Skill{ t.gfx1, t.gfx2, t.gag1, t.gag2, t.a_fx, t.a_fx2, t.a_ag, t.b_fx, t.b_ag } ++ broken;
+    try std.testing.expectEqual(SkillNameResolution.not_found, resolveSkillByName(&.{}, "deploy-missing", true));
     var prng: std.Random.DefaultPrng = .init(0x9e37_79b9_7f4a_7c15);
     const random = prng.random();
     var buf: [6]Skill = undefined;
     for (0..1024) |_| {
-        const len = random.intRangeAtMost(usize, 1, buf.len);
+        const len = random.intRangeAtMost(usize, 0, buf.len);
+        const ignore_case = random.boolean();
+        const query = if (random.boolean()) "deploy" else "DePlOy";
         var gfx_count: usize = 0;
         var gfx_path: []const u8 = "";
         for (buf[0..len]) |*slot| {
@@ -1439,11 +1448,17 @@ test "resolveSkillByName handles cross-folder ambiguity and is permutation invar
             }
         }
         const slice = buf[0..len];
-        const expected = resolveSkillByName(slice, "deploy", false);
+        for ([_][]const u8{ "", "deploy-missing" }) |miss| try std.testing.expectEqual(SkillNameResolution.not_found, resolveSkillByName(slice, miss, ignore_case));
+        const expected = resolveSkillByName(slice, query, ignore_case);
+        if (len == 0 or (!ignore_case and query[0] == 'D')) {
+            try std.testing.expectEqual(SkillNameResolution.not_found, expected);
+            continue;
+        }
         const expected_path = if (expected == .found) slice[expected.found].path else null;
         if (gfx_count == 1) try std.testing.expectEqualStrings(gfx_path, expected_path.?);
         random.shuffle(Skill, slice);
-        const actual = resolveSkillByName(slice, "deploy", false);
-        if (expected_path) |path| try std.testing.expectEqualStrings(path, slice[actual.found].path) else try std.testing.expectEqual(expected, actual);
+        const actual = resolveSkillByName(slice, query, ignore_case);
+        try std.testing.expectEqual(std.meta.activeTag(expected), std.meta.activeTag(actual));
+        if (expected_path) |path| try std.testing.expectEqualStrings(path, slice[actual.found].path);
     }
 }

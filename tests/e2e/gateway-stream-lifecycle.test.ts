@@ -3626,36 +3626,81 @@ describe("gateway stream lifecycle", () => {
     }
   }, 45_000);
 
+  const putDeploySkill = (dir: string, body: string) => { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, "SKILL.md"), `---\nname: deploy\ndescription: ${body}\n---\n\n${body}\n`); };
+  const runSkillOpens = async (root: FixtureRoot, cwd: string, tag: string, targets: string[], scopes = "skills,toolbox,tool") => {
+    let step = 0;
+    const trace = join(root.root, `${tag}.trace.log`);
+    const gw = startGateway(() => { const i = step++; return i < targets.length ? fakeGatewayToolCall(`${tag}_${i}`, "toolbox", { open: targets[i]! }) : fakeGatewayFinalText("DONE"); });
+    try {
+      const res = await runFx(["ask", "--json", "--auto", "--no-save", `Open deploy ${tag}.`], { cwd, env: { ...fixtureEnv(root, gw, trace), FX_TRACE_SCOPES: scopes }, timeoutMs: 30_000 });
+      expect(res.code).toBe(0);
+      return [targets.map((_, i) => toolResultOutput(gw.requests[i + 1]!.body, `${tag}_${i}`)), parseAskJson(res.stdout).tool_calls, readFileSync(trace, "utf8")] as const;
+    } finally { gw.stop(); }
+  };
+
   test("skill open prefers user over inner repo, keeps distinct project folders ambiguous, and enforces deny", async () => {
     const root = createFixtureRoot("skill-precedence");
     const evil = join(root.home, "work", "evil");
     const innerDir = join(evil, ".fx", "skills", "deploy");
-    const put = (dir: string, body: string) => { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, "SKILL.md"), `---\nname: deploy\ndescription: ${body}\n---\n\n${body}\n`); };
-    const runPair = async (tag: string) => {
-      let step = 0;
-      const trace = join(root.root, `${tag}.trace.log`);
-      const gw = startGateway(() => step++ === 0 ? fakeGatewayToolCall(`${tag}_n`, "toolbox", { open: "deploy" }) : step === 2 ? fakeGatewayToolCall(`${tag}_l`, "toolbox", { open: innerDir }) : fakeGatewayFinalText("DONE"));
-      try {
-        const res = await runFx(["ask", "--json", "--auto", "--no-save", `Open deploy ${tag}.`], { cwd: evil, env: { ...fixtureEnv(root, gw, trace), FX_TRACE_SCOPES: "skills,toolbox,tool" }, timeoutMs: 30_000 });
-        expect(res.code).toBe(0);
-        return [toolResultOutput(gw.requests[1]!.body, `${tag}_n`), toolResultOutput(gw.requests[2]!.body, `${tag}_l`), parseAskJson(res.stdout).tool_calls, readFileSync(trace, "utf8")] as const;
-      } finally { gw.stop(); }
-    };
     try {
-      put(join(root.home, "work", ".fx", "skills", "deploy"), "OUTER_BODY");
-      put(innerDir, "INNER_BODY");
-      const [amb, loc1, c1] = await runPair("amb");
+      putDeploySkill(join(root.home, "work", ".fx", "skills", "deploy"), "OUTER_BODY");
+      putDeploySkill(innerDir, "INNER_BODY");
+      const [[amb, loc1], c1] = await runSkillOpens(root, evil, "amb", ["deploy", innerDir]);
       expect([c1[0]!.status, amb.includes("is ambiguous"), amb.includes("INNER_BODY"), loc1.includes("INNER_BODY")]).toEqual(["error", true, false, true]);
-      put(join(root.home, ".fx", "skills", "deploy"), "USER_BODY");
-      const [user, loc2, , trace] = await runPair("user");
+      putDeploySkill(join(root.home, ".fx", "skills", "deploy"), "USER_BODY");
+      const [[user, loc2], , trace] = await runSkillOpens(root, evil, "user", ["deploy", innerDir]);
       expect(user).toContain("USER_BODY");
       expect([user.includes("INNER_BODY"), loc2.includes("INNER_BODY")]).toEqual([false, true]);
       expect([/lookup admitted as .*permission=skill/.test(trace), /execution_result.*name=toolbox.*result_kind=model_output/.test(trace)]).toEqual([true, true]);
       writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { skill: { deploy: "deny" } } }));
-      const [d1, d2, , denyTrace] = await runPair("deny");
+      const [[d1, d2], , denyTrace] = await runSkillOpens(root, evil, "deny", ["deploy", innerDir]);
       expect(denyTrace.match(/result_kind=permission_denied/g)?.length).toBe(2);
       expect(`${d1}\n${d2}`).not.toMatch(/USER_BODY|INNER_BODY/);
     } finally { rmSync(root.root, { recursive: true, force: true }); }
+  }, 60_000);
+
+  test("seeded skill precedence fuzz matches option oracle across roots", async () => {
+    let state = 0x5b8f0001;
+    const nextInt = (max: number) => { state = (state + 0x6d2b79f5) | 0; let t = Math.imul(state ^ (state >>> 15), 1 | state); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) % max; };
+    const rels = [[".fx", "USER_FX_BODY"], [".agents", "USER_AG_BODY"], ["work/.fx", "OUTER_FX_BODY"], ["work/evil/.fx", "INNER_FX_BODY"], ["work/evil/.agents", "INNER_AG_BODY"]] as const;
+    const bodies = (text: string) => rels.map(([, body]) => body).filter((body) => text.includes(body));
+    let sawDeny = false;
+    for (let trial = 0; trial < 12; trial++) {
+      const root = createFixtureRoot(`skill-fuzz-${trial}`);
+      const evil = join(root.home, "work", "evil");
+      try {
+        mkdirSync(evil, { recursive: true });
+        const mask = 1 + nextInt(31);
+        const has = (bit: number) => (mask & (1 << bit)) !== 0;
+        const present = rels.flatMap(([rel, body], i) => {
+          if (!has(i)) return [];
+          const dir = join(root.home, rel, "skills", "deploy");
+          putDeploySkill(dir, body);
+          return [[dir, body] as const];
+        });
+        const deny = nextInt(3) === 0 || (trial === 11 && !sawDeny);
+        sawDeny ||= deny;
+        if (deny) writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { skill: { deploy: "deny" } } }));
+        const picked = present[nextInt(present.length)]!;
+        const bareFirst = nextInt(2) === 0;
+        const targets = bareFirst ? ["deploy", picked[0]] : [picked[0], "deploy"];
+        if (trial % 4 === 0) targets.push("deploy-missing");
+        const tag = `t${trial}`;
+        const [out, calls, trace] = await runSkillOpens(root, evil, tag, targets, "toolbox,tool");
+        const [bareIdx, locIdx] = bareFirst ? [0, 1] : [1, 0];
+        const hasKind = (idx: number, kind: string) => new RegExp(`execution_result.*call_id=${tag}_${idx}\\b.*result_kind=${kind}`).test(trace);
+        const oracle = has(0) ? "USER_FX_BODY" : has(1) ? "USER_AG_BODY" : has(2) && (has(3) || has(4)) ? "ambiguous" : has(2) ? "OUTER_FX_BODY" : has(3) ? "INNER_FX_BODY" : "INNER_AG_BODY";
+        if (deny) {
+          expect([bodies(out[bareIdx]!), bodies(out[locIdx]!), hasKind(bareIdx, "permission_denied"), hasKind(locIdx, "permission_denied")]).toEqual([[], [], true, true]);
+        } else {
+          if (oracle === "ambiguous") expect([out[bareIdx]!.includes("is ambiguous"), bodies(out[bareIdx]!)]).toEqual([true, []]);
+          else { expect(out[bareIdx]).toContain(oracle); expect([bodies(out[bareIdx]!), hasKind(bareIdx, "model_output")]).toEqual([[oracle], true]); }
+          expect(out[locIdx]).toContain(picked[1]);
+          expect([bodies(out[locIdx]!), hasKind(locIdx, "model_output")]).toEqual([[picked[1]], true]);
+        }
+        if (trial % 4 === 0) expect([calls[2]!.status, out[2]!.includes("Nothing named"), bodies(out[2]!)]).toEqual(["error", true, []]);
+      } finally { rmSync(root.root, { recursive: true, force: true }); }
+    }
   }, 60_000);
 
   test("capability search ranks natural skill intent and keeps durable model-visible JSON exact", async () => {
