@@ -5,9 +5,9 @@
 //! and unit/fuzz tests compile the same source.
 //!
 //! Checks `basicConstraints`, `keyUsage`, `extKeyUsage`, `pathLenConstraint`,
-//! and DNS/IP `nameConstraints` per RFC 5280 for server authentication.
-//! Unrecognized critical extensions are left untouched here and handled in a
-//! separate change.
+//! DNS/IP `nameConstraints`, and unrecognized critical extensions (on leaf and
+//! intermediate certificates; trust anchors exempt) per RFC 5280 for server
+//! authentication.
 const std = @import("std");
 
 /// Upper bound on server-sent certificates inspected before reaching a trust
@@ -26,6 +26,7 @@ pub const Error = error{
     ExtendedKeyUsageNotAllowed,
     NameConstraintNotAllowed,
     NameConstraintLimitExceeded,
+    UnsupportedCriticalExtension,
 };
 
 const tag_boolean: u8 = 0x01;
@@ -70,6 +71,7 @@ const Constraints = struct {
     has_eku: bool = false,
     eku_allows_server_auth: bool = false,
     has_unique_id: bool = false,
+    has_unknown_critical: bool = false,
     subject: []const u8 = "",
     san: ?[]const u8 = null,
     name_constraints: ?[]const u8 = null,
@@ -93,6 +95,7 @@ pub fn outerSlice(bytes: []const u8, index: u32) ?[]const u8 {
 /// `keyEncipherment` alongside `digitalSignature` when `keyUsage` is present.
 pub fn checkLeaf(der: []const u8, allow_key_encipherment: bool) Error!void {
     const c = try parseConstraints(der);
+    if (c.has_unknown_critical) return error.UnsupportedCriticalExtension;
     if (c.key_usage_bits) |bits| {
         const allowed = ku_digital_signature | if (allow_key_encipherment) ku_key_encipherment else @as(u8, 0);
         if ((bits & allowed) == 0) return error.KeyUsageNotAllowed;
@@ -104,6 +107,7 @@ pub fn checkLeaf(der: []const u8, allow_key_encipherment: bool) Error!void {
 /// non-self-issued intermediate CAs strictly below it in the path.
 pub fn checkIntermediate(der: []const u8, subordinate_intermediates: usize) Error!void {
     const c = try parseConstraints(der);
+    if (c.has_unknown_critical) return error.UnsupportedCriticalExtension;
     const bc = c.basic_constraints orelse return error.NotCertificateAuthority;
     if (!bc.is_ca) return error.NotCertificateAuthority;
     if (bc.path_len) |limit| {
@@ -194,9 +198,11 @@ fn parseConstraints(der: []const u8) Error!Constraints {
         const oid = der[oid_elem.start..oid_elem.end];
 
         var val_pos = oid_elem.end;
+        var critical = false;
         const next_elem = try readElement(der, val_pos, ext.end);
         const value_elem = if (next_elem.tag == tag_boolean) blk: {
             if (next_elem.end - next_elem.start != 1) return error.InvalidCertificate;
+            critical = der[next_elem.start] != 0;
             val_pos = next_elem.end;
             break :blk try readTagged(der, val_pos, ext.end, tag_octet_string);
         } else blk: {
@@ -224,6 +230,8 @@ fn parseConstraints(der: []const u8) Error!Constraints {
         } else if (std.mem.eql(u8, oid, &oid_name_constraints)) {
             if (out.name_constraints != null) return error.InvalidCertificate;
             out.name_constraints = value;
+        } else if (critical) {
+            out.has_unknown_critical = true;
         }
     }
     return out;
@@ -782,8 +790,32 @@ test "cert_chain_check: basicConstraints, pathLen, keyUsage, and extKeyUsage rul
     try checkLeaf(try buildSynthCert(a, .{ .extensions = &.{eku_any} }), true);
     try testing.expectError(error.ExtendedKeyUsageNotAllowed, checkIntermediate(try buildSynthCert(a, .{ .extensions = &.{ bc_ca_true, ku_kcs, eku_client } }), 0));
 
-    // Unknown critical extensions are deferred to a follow-up change.
-    try checkLeaf(try buildSynthCert(a, .{ .extensions = &.{ eku_server, ext_unknown_crit } }), true);
+    // Unknown critical extensions are rejected on leaf and intermediate, allowed on anchor.
+    try testing.expectError(error.UnsupportedCriticalExtension, checkLeaf(try buildSynthCert(a, .{ .extensions = &.{ eku_server, ext_unknown_crit } }), true));
+    const crit_san = try buildExtension(a, &oid_san, true, "\x30\x06\x87\x04\x7f\x00\x00\x01");
+    const crit_eku = try buildExtension(a, &oid_ext_key_usage, true, "\x30\x0a\x06\x08\x2b\x06\x01\x05\x05\x07\x03\x01");
+    const crit_nc = try buildExtension(a, &oid_name_constraints, true, "\x30\x07\xa0\x05\x30\x03\x82\x01a");
+    try checkLeaf(try buildSynthCert(a, .{ .extensions = &.{ bc_ca_false, ku_dig_sig, crit_eku, crit_san, crit_nc } }), true);
+    try checkIntermediate(try buildSynthCert(a, .{ .extensions = &.{ bc_ca_true, ku_kcs, crit_eku, crit_san, crit_nc } }), 0);
+    const bad_oids = [_][]const u8{
+        "\x2a\x86\x48\x86\xf7\x0d\x01\x09\x10\x63", // unknown
+        "\x2b\x06\x01\x04\x01\xd6\x79\x02\x04\x03", // CT precertificate poison (1.3.6.1.4.1.11129.2.4.3)
+        "\x2b\x06\x01\x05\x05\x07\x01\x18", // TLS Feature (1.3.6.1.5.5.7.1.24)
+        "\x55\x1d\x20", // certificatePolicies (2.5.29.32)
+    };
+    for (bad_oids) |oid| {
+        const crit = try buildExtension(a, oid, true, "\x05\x00");
+        const noncrit = try buildExtension(a, oid, false, "\x05\x00");
+        try testing.expectError(error.UnsupportedCriticalExtension, checkLeaf(try buildSynthCert(a, .{ .extensions = &.{crit} }), true));
+        try testing.expectError(error.UnsupportedCriticalExtension, checkIntermediate(try buildSynthCert(a, .{ .extensions = &.{ bc_ca_true, ku_kcs, crit } }), 0));
+        try checkLeaf(try buildSynthCert(a, .{ .extensions = &.{noncrit} }), true);
+        try checkIntermediate(try buildSynthCert(a, .{ .extensions = &.{ bc_ca_true, ku_kcs, noncrit } }), 0);
+        try checkTrustAnchor(try buildSynthCert(a, .{ .extensions = &.{ bc_ca_true, ku_kcs, crit } }), 0);
+    }
+    for ([_]struct { u8, bool }{ .{ 0x00, true }, .{ 0x01, false }, .{ 0xff, false } }) |bc| {
+        const raw = try wrapTlv(a, tag_sequence, &.{ tag_oid, 0x03, 0x55, 0x1d, 0x20, tag_boolean, 0x01, bc[0], tag_octet_string, 0x02, 0x05, 0x00 });
+        try testing.expectEqual(bc[1], isOk(checkLeaf(try buildSynthCert(a, .{ .extensions = &.{raw} }), true)));
+    }
 
     // outerSlice returns exact outer element and rejects out-of-bounds.
     try testing.expectEqual(@as(?[]const u8, null), outerSlice("", 0));
@@ -815,6 +847,8 @@ test "cert_chain_check: fixed-seed synthetic certificates satisfy role invariant
         const allow_ke = rand.boolean();
         const sub_count: usize = rand.uintLessThan(usize, 6);
         const include_uid = rand.boolean();
+        const has_unk = rand.boolean();
+        const unk_crit = has_unk and rand.boolean();
 
         var exts: std.ArrayList([]const u8) = .empty;
         if (has_bc) {
@@ -838,6 +872,10 @@ test "cert_chain_check: fixed-seed synthetic certificates satisfy role invariant
             const eku_seq = try wrapTlv(a, tag_sequence, eku_body);
             try exts.append(a, try buildExtension(a, &oid_ext_key_usage, rand.boolean(), eku_seq));
         }
+        if (has_unk) {
+            const unk_oid = [_]u8{ 0x2a, 0x03, 0x04, rand.int(u8) & 0x7f };
+            try exts.append(a, try buildExtension(a, &unk_oid, unk_crit, "\x05\x00"));
+        }
         const der = try buildSynthCert(a, .{ .include_unique_ids = include_uid, .extensions = exts.items });
 
         const eku_ok = !has_eku or eku_mode == 2 or eku_mode == 3;
@@ -845,8 +883,8 @@ test "cert_chain_check: fixed-seed synthetic certificates satisfy role invariant
         const ca_ku_ok = !has_ku or (ku_bits & ku_key_cert_sign) != 0;
         const path_ok = !has_path or sub_count <= path_len;
 
-        const want_leaf = leaf_ku_ok and eku_ok;
-        const want_inter = has_bc and is_ca and path_ok and ca_ku_ok and eku_ok;
+        const want_leaf = leaf_ku_ok and eku_ok and !unk_crit;
+        const want_inter = has_bc and is_ca and path_ok and ca_ku_ok and eku_ok and !unk_crit;
         const want_anchor = (!has_bc or (is_ca and path_ok)) and ca_ku_ok and eku_ok;
 
         try testing.expectEqual(want_leaf, isOk(checkLeaf(der, allow_ke)));

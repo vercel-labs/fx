@@ -2659,7 +2659,7 @@ describe("custom connection behind a private CA", () => {
       { name: "leaf-any-eku", cert: lAnyEku.pem, key: lAnyEku.key, caPath: root.pemPath, accept: true },
       { name: "rsa-leaf-key-encipherment", cert: lRsaKe.pem, key: lRsaKe.key, caPath: root.pemPath, accept: true },
       { name: "ec-leaf-valid", cert: lEcValid.pem, key: lEcValid.key, caPath: root.pemPath, accept: true },
-      { name: "unknown-critical-deferred", cert: lUnkCrit.pem, key: lUnkCrit.key, caPath: root.pemPath, accept: true },
+      { name: "unknown-critical-rejected", cert: lUnkCrit.pem, key: lUnkCrit.key, caPath: root.pemPath, accept: false },
       { name: "issuer-ca-false", cert: lCaFalse.pem + interCaFalse.pem, key: lCaFalse.key, caPath: root.pemPath, accept: false },
       { name: "issuer-missing-basic-constraints", cert: lNoBc.pem + interNoBc.pem, key: lNoBc.key, caPath: root.pemPath, accept: false },
       { name: "issuer-missing-key-cert-sign", cert: lNoKcs.pem + interNoKcs.pem, key: lNoKcs.key, caPath: root.pemPath, accept: false },
@@ -2989,7 +2989,7 @@ describe("custom connection behind a private CA", () => {
   }, 120000);
 
   async function runNameConstraintCases(
-    cases: Array<{ name: string; rootNc?: string; interNc?: string; leafSan: string; accept: boolean }>,
+    cases: Array<{ name: string; rootNc?: string; interNc?: string; rootExt?: string[]; interExt?: string[]; leafExt?: string[]; leafSan: string; accept: boolean }>,
   ) {
     const dir = mkdtempSync(join(tmpdir(), "fx-cert-nc-"));
     const ossl = (args: string[]) => {
@@ -3019,9 +3019,9 @@ describe("custom connection behind a private CA", () => {
     try {
       for (const c of cases) {
         const caBase = ["basicConstraints=critical,CA:TRUE", "keyUsage=critical,keyCertSign"];
-        const root = makeCert(`${c.name}-r`, c.rootNc ? [...caBase, `nameConstraints=${c.rootNc}`] : caBase);
-        const inter = c.interNc ? makeCert(`${c.name}-i`, [...caBase, `nameConstraints=${c.interNc}`], root.path) : null;
-        const leaf = makeCert(`${c.name}-l`, ["basicConstraints=CA:FALSE", "keyUsage=digitalSignature", "extendedKeyUsage=serverAuth", `subjectAltName=${c.leafSan}`], (inter ?? root).path);
+        const root = makeCert(`${c.name}-r`, [...caBase, ...(c.rootNc ? [`nameConstraints=${c.rootNc}`] : []), ...(c.rootExt ?? [])]);
+        const inter = (c.interNc || c.interExt) ? makeCert(`${c.name}-i`, [...caBase, ...(c.interNc ? [`nameConstraints=${c.interNc}`] : []), ...(c.interExt ?? [])], root.path) : null;
+        const leaf = makeCert(`${c.name}-l`, ["basicConstraints=CA:FALSE", "keyUsage=digitalSignature", "extendedKeyUsage=serverAuth", `subjectAltName=${c.leafSan}`, ...(c.leafExt ?? [])], (inter ?? root).path);
         let hits = 0;
         const tls = Bun.serve({
           hostname: "127.0.0.1",
@@ -3100,6 +3100,34 @@ describe("custom connection behind a private CA", () => {
       const matched = strict ? dom.endsWith(".a.test") : dom === "a.test" || dom.endsWith(".a.test");
       const nc = `${crit ? "critical," : ""}${excl ? "excluded" : "permitted"};DNS:${constraint}`;
       return { name: `seed-${i}`, ...(onRoot ? { rootNc: nc } : { interNc: nc }), leafSan: `IP:127.0.0.1,DNS:${dom}`, accept: excl ? !matched : matched };
+    });
+    await runNameConstraintCases(cases);
+  }, 120000);
+
+  test("unknown critical extensions are rejected on leaf and intermediate certs and allowed on anchors", async () => {
+    await runNameConstraintCases([
+      { name: "leaf-unk-crit", leafExt: ["1.2.3.4.5=critical,ASN1:NULL"], leafSan: "IP:127.0.0.1", accept: false },
+      { name: "leaf-unk-noncrit", leafExt: ["1.2.3.4.5=ASN1:NULL"], leafSan: "IP:127.0.0.1", accept: true },
+      { name: "inter-unk-crit", interExt: ["1.2.3.4.5=critical,ASN1:NULL"], leafSan: "IP:127.0.0.1", accept: false },
+      { name: "anchor-unk-crit", rootExt: ["1.2.3.4.5=critical,ASN1:NULL"], leafSan: "IP:127.0.0.1", accept: true },
+      { name: "leaf-crit-san", leafSan: "critical,IP:127.0.0.1", accept: true },
+    ]);
+  }, 120000);
+
+  test("fixed-seed randomized unknown extensions match expected critical verdicts", async () => {
+    let s = 0x2026122a;
+    const next = (n: number) => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s % n; };
+    const oids = ["1.2.3.4.1", "1.2.3.4.2", "1.3.6.1.4.1.11129.2.4.3", "1.3.6.1.5.5.7.1.24"];
+    const cases = Array.from({ length: 8 }, (_, i) => {
+      const crit = next(2) === 1;
+      const pos = next(3); // 0=leaf, 1=inter, 2=anchor
+      const ext = `${oids[next(oids.length)]}=${crit ? "critical," : ""}ASN1:NULL`;
+      return {
+        name: `unk-${i}`,
+        ...(pos === 0 ? { leafExt: [ext] } : pos === 1 ? { interExt: [ext] } : { rootExt: [ext] }),
+        leafSan: "IP:127.0.0.1",
+        accept: !(crit && pos !== 2),
+      };
     });
     await runNameConstraintCases(cases);
   }, 120000);
