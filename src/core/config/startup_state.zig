@@ -650,6 +650,7 @@ pub fn loadStartupStatusWithAuthMode(
             .{ .probe_other_providers = configured_selection.provider != .gateway },
         );
     errdefer auth_status.deinit(alloc);
+    traceCredentialSourceSelected("status", auth_mode, configured_selection.provider, settings.credential_source, settings.credential_source, false, auth_status.active_source);
 
     const definitions: @import("../config/configured_provider.zig").Registry = settings.providers orelse .{};
     const auth_help = try auth_status.missingHelpFor(alloc, .cli);
@@ -941,6 +942,7 @@ fn loadStartupStateWithKeychainRead(
             };
         }
     }
+    traceCredentialSourceSelected("startup", auth_mode, state.provider, settings.credential_source, state.credential_source_preference, state.deferred_credential != null, if (state.credential) |c| c.source else null);
     try resolveSettings(alloc, &state, &detailed);
     state.settings_models = detailed.settings.models;
     detailed.settings.models = .{};
@@ -950,6 +952,15 @@ fn loadStartupStateWithKeychainRead(
     state.seed_ultrafast_mode = seed_speeds.ultrafast_mode;
 
     return state;
+}
+
+fn traceCredentialSourceSelected(mode: []const u8, auth_mode: credentials.AuthMode, provider: model_provider.ProviderId, configured: ?types.CredentialSource, preferred: ?types.CredentialSource, deferred: bool, resolved_source: ?types.CredentialSource) void {
+    if (comptime !experiment_build.native) return;
+    const is_endpoint = auth_mode != .host_managed and provider == .gateway and gateway_endpoint.isSet();
+    const origin: []const u8 = if (auth_mode == .host_managed) "host_managed" else if (is_endpoint) "gateway_endpoint" else if (configured != null) "settings" else "auto";
+    const preferred_name: []const u8 = if (preferred) |s| @tagName(s) else "none";
+    const resolved: []const u8 = if (auth_mode == .host_managed) "host_managed" else if (deferred) "deferred" else if (resolved_source) |s| (if (is_endpoint) "gateway_endpoint" else @tagName(s)) else "none";
+    debug_trace.eventf("auth", "credential_source_selected", .{}, "v=1 mode={s} provider={t} origin={s} preferred={s} resolved={s}", .{ mode, provider, origin, preferred_name, resolved });
 }
 
 /// Turns merged settings into the values a run uses, defaults and `FX_*`
