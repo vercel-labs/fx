@@ -3284,6 +3284,7 @@ pub fn Runtime(comptime App: type) type {
                         null,
                     .models_path = app.model_cache.models_path,
                     .candidate = candidate,
+                    .team_session = if (agent.stream.active) null else selection.session,
                 });
                 return false;
             } else {
@@ -3295,7 +3296,7 @@ pub fn Runtime(comptime App: type) type {
 
         fn finishTeamPreparation(app: *App, agent: *AppAgent, task: *auth_runtime.ProviderPreparation) !bool {
             const request = task.input.intent.team;
-            if (try rejectBusyProviderWork(app, teamChoiceBusy(app, agent))) return false;
+            if (try rejectBusyProviderWork(app, teamChoiceBusy(app, agent) and (if (task.team_selected) |r| if (r) |_| request.activate_gateway else |_| true else true))) return false;
             if (task.failure) |err| debug_trace.logf("auth", "team preparation failed err={t}", .{err});
             const selection = app.auth.loadedTeamSelection() orelse {
                 debug_trace.logf("auth", "team preparation discarded reason=selection_closed", .{});
@@ -3312,7 +3313,7 @@ pub fn Runtime(comptime App: type) type {
             // address, so the team is kept unchecked for when the setting is
             // removed, and the provider stays as it is.
             if (task.failure) |err| if (err == error.GatewayEndpointInUse) {
-                return finishTeamChoice(app, agent, request.index, .{ .accepted = .{} }, null, false, true);
+                return finishTeamChoice(app, agent, request.index, .{ .accepted = .{} }, task, false, true);
             };
             // No catalog means the request never ended with an answer.
             var validation: TeamCatalogValidation = if (task.catalog) |catalog| try validateTeamCatalog(app, catalog) else .{ .accepted = .{ .unanswered_status = 0 } };
@@ -3369,7 +3370,7 @@ pub fn Runtime(comptime App: type) type {
                 null;
             defer if (unanswered_warning) |text| app.alloc.free(text);
 
-            var selected_team = selection.select(app.alloc, index) catch |err| {
+            (if (if (prepared) |task| task.team_selected else null) |done| done else selection.select(app.alloc, index)) catch |err| {
                 cancelPromptRetryAfterAuth(app, agent);
                 debug_trace.logf("auth", "team change failed err={t}", .{err});
                 app.auth.closePicker(app.alloc);
@@ -3383,7 +3384,6 @@ pub fn Runtime(comptime App: type) type {
                 }, true, .team);
                 return false;
             };
-            defer selected_team.deinit(app.alloc);
             if (!same_team) app_agents_runtime.Runtime(App).cancelAllCacheWarmers(app, "team");
 
             const catalog_has_marks = validation.accepted.has_token_pass_marks;
@@ -5778,10 +5778,6 @@ test "a sign-out of the selected provider waits while a prompt that passed its c
     };
 }
 
-const TestSelectedTeam = struct {
-    fn deinit(_: *TestSelectedTeam, _: std.mem.Allocator) void {}
-};
-
 const TestTeamSelection = struct {
     /// The rows `teams.items` shows; `TestAuth.loadedTeamSelection` points
     /// it here, so a test can change a row's state.
@@ -5812,10 +5808,9 @@ const TestTeamSelection = struct {
         self: *TestTeamSelection,
         _: std.mem.Allocator,
         index: usize,
-    ) error{ InvalidTeamSelection, SessionChanged, NoSession }!TestSelectedTeam {
+    ) error{ InvalidTeamSelection, SessionChanged, NoSession }!void {
         if (index >= self.teams.items.len) return error.InvalidTeamSelection;
         self.select_count += 1;
-        return .{};
     }
 };
 
@@ -6984,6 +6979,41 @@ test "a team choice that a preparation finished continues the waiting prompt onc
     app.prompt_resumes = 0;
     try std.testing.expect(try Runtime(TestApp).applyTeamChoice(&app, (&app).agent(), 0));
     try std.testing.expectEqual(@as(usize, 1), app.prompt_resumes);
+}
+
+test "finishTeamPreparation reconciles saved team while busy without activating gateway and avoids double-select" {
+    const alloc = std.testing.allocator;
+    const R = Runtime(TestApp);
+    const Case = struct { busy: bool, activate: bool, failure: ?anyerror = null, selected: ?(anyerror!void), want: bool, needle: []const u8 };
+    const cases = [_]Case{
+        .{ .busy = true, .activate = false, .selected = {}, .want = true, .needle = "Changed Vercel team to Vercel Labs (vercel-labs).\n" },
+        .{ .busy = true, .activate = true, .selected = {}, .want = false, .needle = provider_busy_message },
+        .{ .busy = true, .activate = false, .selected = error.SessionChanged, .want = false, .needle = provider_busy_message },
+        .{ .busy = true, .activate = false, .selected = null, .want = false, .needle = provider_busy_message },
+        .{ .busy = false, .activate = false, .failure = error.GatewayEndpointInUse, .selected = {}, .want = true, .needle = "Changed Vercel team to Vercel Labs (vercel-labs).\n" },
+        .{ .busy = false, .activate = false, .selected = error.SessionChanged, .want = false, .needle = "The fx login session changed before the team could be saved." },
+    };
+    var token = "candidate-token".*;
+    var team_id = "team_labs".*;
+    for (cases) |c| {
+        var app: TestApp = .{};
+        defer app.deinit();
+        app.auth.active_source = .fx_login;
+        app.main_agent.stream.active = c.busy;
+        var task: auth_runtime.ProviderPreparation = .{
+            .alloc = alloc,
+            .input = .{ .intent = .{ .team = .{ .index = 0, .activate_gateway = c.activate } }, .catalog_provider = app.providerCatalog(.gateway).?, .models_path = "/models" },
+            .transport = @import("../auth/oauth_transport.zig").unavailable_provider,
+            .secret_store = host.unavailable_secret_store,
+            .host_managed = false,
+            .credential = .{ .token = &token, .source = .fx_login, .team_id = &team_id },
+            .failure = c.failure,
+            .team_selected = c.selected,
+        };
+        try std.testing.expectEqual(c.want, try R.finishTeamPreparation(&app, (&app).agent(), &task));
+        try std.testing.expectEqual(@as(usize, 0), app.auth.team_selection.select_count);
+        try std.testing.expect(std.mem.find(u8, app.transcript.items, c.needle) != null);
+    }
 }
 
 test "team change on an active fx login reloads and remembers the selected credential" {

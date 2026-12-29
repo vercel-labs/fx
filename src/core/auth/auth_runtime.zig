@@ -1813,6 +1813,7 @@ pub const ProviderPreparationInput = struct {
     primary_model: ?[]const u8 = null,
     preferred_model: ?[]const u8 = null,
     candidate: ?credentials.Credential = null,
+    team_session: ?oauth_session.Session = null,
 
     pub fn target(self: ProviderPreparationInput) model_provider.ProviderId {
         return switch (self.intent) {
@@ -1839,6 +1840,7 @@ pub const ProviderPreparation = struct {
     catalog: ?model_catalog.ProviderResult = null,
     credits: ?output_contracts.CreditsSnapshot = null,
     failure: ?anyerror = null,
+    team_selected: ?(anyerror!void) = null,
     /// When the main thread started it, for the activity row's clock.
     started_ms: i64 = 0,
 
@@ -1854,12 +1856,14 @@ pub const ProviderPreparation = struct {
         self.input.primary_model = null;
         self.input.preferred_model = null;
         self.input.candidate = null;
+        self.input.team_session = null;
         self.input.models_path = "";
         errdefer self.deinit();
         self.input.models_path = try alloc.dupe(u8, input.models_path);
         if (input.primary_model) |value| self.input.primary_model = try alloc.dupe(u8, value);
         if (input.preferred_model) |value| self.input.preferred_model = try alloc.dupe(u8, value);
         if (input.candidate) |candidate| self.input.candidate = try candidate.clone(alloc);
+        if (input.team_session) |session| self.input.team_session = try session.clone(alloc);
         self.thread = try std.Thread.spawn(.{}, run, .{self});
         return self;
     }
@@ -1887,6 +1891,7 @@ pub const ProviderPreparation = struct {
 
     fn run(self: *ProviderPreparation) void {
         defer self.done.store(true, .release);
+        defer self.commitTeamSelection();
         if (self.cancel_requested.load(.seq_cst)) return;
         if (self.input.candidate) |candidate| {
             self.credential = candidate;
@@ -1991,6 +1996,14 @@ pub const ProviderPreparation = struct {
         }
     }
 
+    fn commitTeamSelection(self: *ProviderPreparation) void {
+        if (self.cancel_requested.load(.seq_cst) or self.input.intent != .team) return;
+        const session = self.input.team_session orelse return;
+        const cred = self.credential orelse return;
+        if (!teamCatalogPermitsSelect(self.failure, self.catalog, self.input.intent.team.activate_gateway)) return;
+        self.team_selected = login_flow.TeamSelection.selectSessionTeam(self.alloc, session, cred.team_id orelse return, cred.team_slug orelse return, &self.cancel_requested);
+    }
+
     pub fn deinit(self: *ProviderPreparation) void {
         if (self.thread) |thread| {
             self.requestCancel();
@@ -1998,6 +2011,7 @@ pub const ProviderPreparation = struct {
         }
         if (self.credential) |*credential| credential.deinit(self.alloc);
         if (self.input.candidate) |*credential| credential.deinit(self.alloc);
+        if (self.input.team_session) |*session| session.deinit(self.alloc);
         if (self.catalog) |*result| switch (result.*) {
             .catalog => |*catalog| model_catalog.freeModelCatalog(self.alloc, catalog),
             .failure => {},
@@ -2010,6 +2024,17 @@ pub const ProviderPreparation = struct {
         alloc.destroy(self);
     }
 };
+
+/// Parity with `finishTeamPreparation` and `validateTeamCatalog` (`app_auth_runtime.zig:3547-3554`),
+/// failing closed on errors other than `GatewayEndpointInUse`, `.cancellation`, or `.needs_team_sign_in`
+/// so `team_selected` stays null for the caller's fallback (SAML/SSO is also intercepted in `chooseTeam`).
+fn teamCatalogPermitsSelect(failure: ?anyerror, catalog: ?model_catalog.ProviderResult, activate_gateway: bool) bool {
+    if (failure) |err| return err == error.GatewayEndpointInUse;
+    const fetched = catalog orelse return !activate_gateway;
+    if (fetched == .catalog) return fetched.catalog.items.len > 0;
+    const next = team_readiness.afterAnswer(team_readiness.max_tries_per_team - 1, answerOfCatalogFailure(fetched.failure));
+    return !activate_gateway and fetched.failure.category != .cancellation and (next != .settled or (next.settled != .refused and next.settled != .needs_team_sign_in));
+}
 
 const PreparationTestCatalog = struct {
     entered: std.atomic.Value(bool) = .init(false),
@@ -9904,4 +9929,176 @@ test "an issuer outage during an fx login account check is a failure to retry, n
     const again = classifyCredentialFailure(.fx_login, prepared);
     try std.testing.expectEqual(CredentialFailureReason.temporary_unavailable, again.reason);
     try std.testing.expect(again.account_check_unavailable);
+}
+
+test "teamCatalogPermitsSelect and ProviderPreparation commitTeamSelection gate and run off the input loop" {
+    var entry: [1]model_catalog.ModelCatalogEntry = .{.{ .id = @constCast("m"), .model_type = @constCast("language") }};
+    const empty_cat: model_catalog.ProviderResult = .{ .catalog = .empty };
+    const full_cat: model_catalog.ProviderResult = .{ .catalog = .fromOwnedSlice(&entry) };
+    const f401: model_catalog.ProviderResult = .{ .failure = .{ .category = .authentication, .http_status = .unauthorized } };
+    const f403: model_catalog.ProviderResult = .{ .failure = .{ .category = .authentication, .http_status = .forbidden } };
+    const f503: model_catalog.ProviderResult = .{ .failure = .{ .category = .gateway_unavailable, .http_status = .service_unavailable } };
+    const fcancel: model_catalog.ProviderResult = .{ .failure = .{ .category = .cancellation } };
+    for ([_]bool{ false, true }) |act| {
+        try std.testing.expect(teamCatalogPermitsSelect(error.GatewayEndpointInUse, null, act) and teamCatalogPermitsSelect(error.GatewayEndpointInUse, f403, act) and teamCatalogPermitsSelect(null, full_cat, act));
+        try std.testing.expect(!teamCatalogPermitsSelect(error.OutOfMemory, full_cat, act) and !teamCatalogPermitsSelect(error.Cancelled, full_cat, act) and !teamCatalogPermitsSelect(null, empty_cat, act));
+        try std.testing.expect(!teamCatalogPermitsSelect(null, f401, act) and !teamCatalogPermitsSelect(null, f403, act) and !teamCatalogPermitsSelect(null, fcancel, act));
+        try std.testing.expectEqual(!act, teamCatalogPermitsSelect(null, null, act));
+        try std.testing.expectEqual(!act, teamCatalogPermitsSelect(null, f503, act));
+    }
+    try std.testing.expect(team_readiness.fromList(.{ .limited = true, .saml_enforced = true }) == .needs_team_sign_in);
+    if (builtin.single_threaded) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    const leased_lock = @import("../shared/leased_lock.zig");
+    const testing_event = @import("../shared/testing_event.zig");
+    const Cat = struct {
+        mode: enum { ok, refused, busy, cancelled, oom },
+        fn fetch(raw: ?*anyopaque, a: Allocator, _: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+            return switch (@as(*@This(), @ptrCast(@alignCast(raw.?))).mode) {
+                .ok => blk: {
+                    var list: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
+                    errdefer model_catalog.freeModelCatalog(a, &list);
+                    const id = try a.dupe(u8, "m");
+                    errdefer a.free(id);
+                    const mt = try a.dupe(u8, "language");
+                    errdefer a.free(mt);
+                    try list.append(a, .{ .id = id, .model_type = mt });
+                    break :blk .{ .catalog = list };
+                },
+                .refused => .{ .failure = .{ .category = .authentication, .http_status = .forbidden } },
+                .busy => .{ .failure = .{ .category = .gateway_unavailable, .http_status = .service_unavailable } },
+                .cancelled => .{ .failure = .{ .category = .cancellation } },
+                .oom => error.OutOfMemory,
+            };
+        }
+    };
+    const waitDone = struct {
+        fn run(flag: *const std.atomic.Value(bool)) !void {
+            const until = io_mod.awakeMilliTimestamp() + 5_000;
+            while (!flag.load(.acquire)) {
+                if (io_mod.awakeMilliTimestamp() >= until) return error.TestUnexpectedResult;
+                std.Thread.yield() catch {};
+            }
+        }
+    }.run;
+    const startTeam = struct {
+        fn run(rt: *Runtime, a: Allocator, cat: *Cat, sess: oauth_session.Session, id: []const u8, slug: []const u8, act: bool) !void {
+            try rt.beginProviderPreparation(a, .{ .intent = .{ .team = .{ .index = 0, .activate_gateway = act } }, .catalog_provider = .{ .context = cat, .fetch_fn = Cat.fetch }, .models_path = "/models", .candidate = .{ .source = .fx_login, .token = sess.access_token, .team_id = @constCast(id), .team_slug = @constCast(slug) }, .team_session = sess });
+        }
+    }.run;
+
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.store("tok", "team_a", stored_login_testing.far_future_ms);
+    var rt: Runtime = .{};
+    defer rt.deinit(alloc);
+    var cat: Cat = .{ .mode = .ok };
+
+    // Normal save and cancel while lock is held: neither blocks the input loop; cancel leaves disk unchanged.
+    for ([_]bool{ false, true }) |do_cancel| {
+        var saved = (try oauth_session.load(alloc)).?;
+        defer saved.deinit(alloc);
+        var waits: std.Io.Event = .unset;
+        leased_lock.test_busy_event.store(&waits, .release);
+        defer leased_lock.test_busy_event.store(null, .release);
+        defer rt.stopProviderPreparation();
+        var held = (try oauth_session.beginSessionMutation(alloc, saved)).?;
+        var held_open = true;
+        defer if (held_open) held.deinit();
+        try startTeam(&rt, alloc, &cat, saved, if (do_cancel) "team_c" else "team_b", if (do_cancel) "slug-c" else "slug-b", false);
+        try std.testing.expect(testing_event.setInTime(&waits));
+        {
+            input_loop_guard.enter();
+            defer input_loop_guard.leave();
+            const before = input_loop_guard.reportCountForTest();
+            if (do_cancel) {
+                try std.testing.expect(rt.cancelProviderPreparation() and rt.takeCancelledProviderPreparation());
+            } else {
+                try std.testing.expect(rt.providerPreparationPending() and rt.takeProviderPreparation() == null);
+            }
+            try std.testing.expectEqual(before, input_loop_guard.reportCountForTest());
+        }
+        if (do_cancel) try std.testing.expect(rt.signInRefreshFinishing());
+        held.deinit();
+        held_open = false;
+        if (!do_cancel) {
+            try waitDone(&rt.provider_preparation.?.done);
+            const task = rt.takeProviderPreparation().?;
+            defer task.deinit();
+            try task.team_selected.?;
+        }
+    }
+
+    // Refused, busy+activate_gateway, cancelled, and OOM fetch leave team_selected null; GatewayEndpointInUse still saves.
+    var saved = (try oauth_session.load(alloc)).?;
+    defer saved.deinit(alloc);
+    try std.testing.expectEqualStrings("team_b", saved.team_id.?);
+    for ([_]struct { m: @FieldType(Cat, "mode"), act: bool }{ .{ .m = .refused, .act = false }, .{ .m = .busy, .act = true }, .{ .m = .cancelled, .act = false }, .{ .m = .oom, .act = false } }) |sc| {
+        cat.mode = sc.m;
+        try startTeam(&rt, alloc, &cat, saved, "team_c", "slug-c", sc.act);
+        try waitDone(&rt.provider_preparation.?.done);
+        const task = rt.takeProviderPreparation().?;
+        defer task.deinit();
+        try std.testing.expect(task.team_selected == null);
+    }
+    gateway_endpoint.setForTest("http://127.0.0.1:8787", "a.key");
+    defer gateway_endpoint.resetForTest();
+    cat.mode = .ok;
+    try startTeam(&rt, alloc, &cat, saved, "team_c", "slug-c", true);
+    try waitDone(&rt.provider_preparation.?.done);
+    const gw_task = rt.takeProviderPreparation().?;
+    defer gw_task.deinit();
+    try std.testing.expectEqual(@as(?anyerror, error.GatewayEndpointInUse), gw_task.failure);
+    try gw_task.team_selected.?;
+    var final_sess = (try oauth_session.load(alloc)).?;
+    defer final_sess.deinit(alloc);
+    try std.testing.expectEqualStrings("team_c", final_sess.team_id.?);
+}
+
+const max_team_catalog_permits_fuzz_bytes = 64;
+
+fn fuzzTeamCatalogPermitsSelect(_: void, smith: *std.testing.Smith) anyerror!void {
+    var raw_buf: [max_team_catalog_permits_fuzz_bytes]u8 = undefined;
+    const raw_len: usize = @intCast(smith.slice(&raw_buf));
+    const raw = raw_buf[0..raw_len];
+    if (raw.len < 6) return;
+    const failure: ?anyerror = switch (raw[0] % 4) {
+        0 => null,
+        1 => error.GatewayEndpointInUse,
+        2 => error.OutOfMemory,
+        else => error.Cancelled,
+    };
+    const activate = (raw[1] & 1) != 0;
+    const cats = comptime std.meta.tags(model_catalog.FailureCategory);
+    const code: u10 = @truncate(std.mem.readInt(u16, raw[4..6], .little));
+    const cf: model_catalog.Failure = .{ .category = cats[raw[3] % cats.len], .http_status = if ((raw[1] & 2) != 0) null else @fromBackingInt(code) };
+    var entry: [1]model_catalog.ModelCatalogEntry = .{.{ .id = @constCast("m"), .model_type = @constCast("language") }};
+    const catalog: ?model_catalog.ProviderResult = switch (raw[2] % 4) {
+        0 => null,
+        1 => .{ .catalog = .empty },
+        2 => .{ .catalog = .fromOwnedSlice(&entry) },
+        else => .{ .failure = cf },
+    };
+    const got = teamCatalogPermitsSelect(failure, catalog, activate);
+    if (failure) |err| return std.testing.expectEqual(err == error.GatewayEndpointInUse, got);
+    const fetched = catalog orelse return std.testing.expectEqual(!activate, got);
+    switch (fetched) {
+        .catalog => |c| try std.testing.expectEqual(c.items.len > 0, got),
+        .failure => |f| {
+            const next = team_readiness.afterAnswer(team_readiness.max_tries_per_team - 1, answerOfCatalogFailure(f));
+            try std.testing.expect(next != .settled or next.settled != .needs_team_sign_in);
+            try std.testing.expectEqual(!activate and f.category != .cancellation and (next != .settled or next.settled != .refused), got);
+        },
+    }
+}
+
+test "team_catalog_permits_select: off-loop team select gate matches catalog readiness and fails closed on fuzzed inputs" {
+    const seeds = @import("fuzz_seed").slices(.{ "\x00\x00\x02\x00\x00\x00", "\x01\x01\x00\x00\x00\x00", "\x00\x00\x03\x00\x93\x01", "\x00\x01\x03\x02\xf7\x01" });
+    try std.testing.fuzz({}, fuzzTeamCatalogPermitsSelect, .{ .corpus = &(seeds ++ @import("fuzz_corpus").team_catalog_permits_select.*) });
+}
+
+test "every saved input of the team_catalog_permits_select fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").team_catalog_permits_select, max_team_catalog_permits_fuzz_bytes);
 }

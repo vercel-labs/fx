@@ -406,6 +406,15 @@ pub const Session = struct {
         self.* = undefined;
     }
 
+    /// Returns a deep copy of `self`; the caller frees it with `deinit`.
+    pub fn clone(self: Session, alloc: Allocator) Allocator.Error!Session {
+        var out: Session = .{ .issuer = &.{}, .client_id = &.{}, .access_token = &.{}, .refresh_token = &.{}, .expires_at_ms = self.expires_at_ms, .scope = &.{}, .token_type = &.{} };
+        errdefer out.deinit(alloc);
+        inline for (.{ "issuer", "client_id", "access_token", "refresh_token", "scope", "token_type" }) |f| @field(out, f) = try alloc.dupe(u8, @field(self, f));
+        inline for (.{ "team_slug", "team_id", "account_id", "fx_account" }) |f| @field(out, f) = if (@field(self, f)) |v| try alloc.dupe(u8, v) else null;
+        return out;
+    }
+
     pub fn expired(self: Session, now_ms: i64) bool {
         return refresh_deadline_ms(self.expires_at_ms) <= now_ms;
     }
@@ -5984,4 +5993,28 @@ test "old_login_swap_digest: unlearned legacy auth.json digest and raw team chec
 
 test "every saved input of the old_login_swap_digest fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").old_login_swap_digest, max_old_login_swap_fuzz_bytes);
+}
+
+test "Session.clone deep-copies all fields and cleans up allocation failures" {
+    const check = struct {
+        fn run(alloc: Allocator, src: Session) !void {
+            var copy = try src.clone(alloc);
+            defer copy.deinit(alloc);
+            try std.testing.expectEqual(src.expires_at_ms, copy.expires_at_ms);
+            inline for (.{ "issuer", "client_id", "access_token", "refresh_token", "scope", "token_type" }) |f| {
+                try std.testing.expectEqualStrings(@field(src, f), @field(copy, f));
+                try std.testing.expect(@field(src, f).ptr != @field(copy, f).ptr);
+            }
+            inline for (.{ "team_slug", "team_id", "account_id", "fx_account" }) |f| {
+                try std.testing.expectEqualStrings(@field(src, f).?, @field(copy, f).?);
+                try std.testing.expect(@field(src, f).?.ptr != @field(copy, f).?.ptr);
+            }
+        }
+    }.run;
+    const src: Session = .{ .issuer = @constCast("https://vercel.com"), .client_id = @constCast("cid"), .access_token = @constCast("tok-a"), .refresh_token = @constCast("ref-r"), .expires_at_ms = 1_900_000_000_123, .scope = @constCast("openid"), .token_type = @constCast("Bearer"), .team_slug = @constCast("labs"), .team_id = @constCast("team_1"), .account_id = @constCast("acct_1"), .fx_account = @constCast("fx_1") };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, check, .{src});
+    const minimal: Session = .{ .issuer = @constCast("i"), .client_id = @constCast("c"), .access_token = @constCast("a"), .refresh_token = @constCast("r"), .expires_at_ms = 1, .scope = @constCast("s"), .token_type = @constCast("t") };
+    var min_copy = try minimal.clone(std.testing.allocator);
+    defer min_copy.deinit(std.testing.allocator);
+    try std.testing.expect(min_copy.team_slug == null and min_copy.team_id == null and min_copy.account_id == null and min_copy.fx_account == null);
 }

@@ -1312,3 +1312,212 @@ for (const [label, bytes, why] of [
     TEST_TIMEOUT,
   );
 }
+
+import { describe } from "bun:test";
+
+describe("async team selection while sign-in lock is held", () => {
+  const TEAM_LABS: Team = { id: "team_labs", slug: "vercel-labs", name: "Vercel Labs" };
+  const TEAM_PLAY: Team = { id: "team_play", slug: "internal-playground", name: "Internal Playground" };
+  const CHANGED_TO_PLAY = `Changed Vercel team to ${TEAM_PLAY.name} (${TEAM_PLAY.slug}).`;
+  const RESPONSIVE_MS = 1_500;
+  const PROBE_TIMEOUT_MS = 2_000;
+  const SEED = 20261229;
+
+  type LockHold = { release: () => Promise<void> };
+  type LockedCtx = { world: World; chat: TmuxSession; lock: LockHold; tracePath: string };
+  type FuzzStep = "type_then_release" | "cancel_while_locked" | "double_enter_then_release" | "type_while_locked_2";
+
+  const composerHas = (pane: string, text: string): boolean =>
+    pane.split("\n").some((line) => line.trim() === `┃ ${text}`);
+
+  const countOccurrences = (path: string, needle: string): number =>
+    existsSync(path) ? readFileSync(path, "utf8").split(needle).length - 1 : 0;
+
+  function mulberry32(seed: number): () => number {
+    let state = seed >>> 0;
+    return () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  /** Holds the credential's exclusive advisory lock (`flock` on a 0600 file,
+   * matching `src/core/shared/leased_lock.zig` and `LoginStore.lockCredential`)
+   * in a child process until `release` closes its stdin. */
+  async function holdCredentialLock(world: World): Promise<LockHold> {
+    const credDir = join(world.home, ".fx", "credentials");
+    mkdirSync(credDir, { recursive: true, mode: 0o700 });
+    chmodSync(credDir, 0o700);
+    const credential = storedLogins(world)[0]?.credential;
+    if (!credential) throw new Error("missing seeded credential");
+    const lockPath = join(credDir, `${credential}.lock`);
+    if (!existsSync(lockPath)) writeFileSync(lockPath, "", { mode: 0o600 });
+    chmodSync(lockPath, 0o600);
+    const script = "import fcntl, sys\nh = open(sys.argv[1], 'a+')\nfcntl.flock(h.fileno(), fcntl.LOCK_EX)\nprint('locked', flush=True)\nsys.stdin.read()\n";
+    const holder = Bun.spawn(["python3", "-c", script, lockPath], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    const reader = holder.stdout.getReader();
+    let banner = "";
+    try {
+      const { value } = await reader.read();
+      banner = new TextDecoder().decode(value);
+    } catch (err) {
+      holder.kill();
+      await holder.exited.catch(() => {});
+      throw err;
+    } finally {
+      reader.releaseLock();
+    }
+    if (!banner.includes("locked")) {
+      holder.kill();
+      const stderr = await new Response(holder.stderr).text();
+      await holder.exited.catch(() => {});
+      throw new Error(`lock holder failed: ${stderr}`);
+    }
+    let released = false;
+    return {
+      async release() {
+        if (released) return;
+        released = true;
+        try { holder.stdin.end(); } catch {}
+        await holder.exited.catch(() => { holder.kill(); });
+      },
+    };
+  }
+
+  function expectSavedTeam(world: World, expected: Team, forbidden?: Team): void {
+    const index = JSON.parse(readFileSync(join(world.home, ".fx", "logins.json"), "utf8")) as { last: string | null; keys: string[] };
+    expect(index.last).toBe(expected.id);
+    expect(index.keys).toContain(expected.id);
+    if (forbidden) expect(index.keys).not.toContain(forbidden.id);
+    const logins = storedLogins(world);
+    expect(logins.length).toBeGreaterThan(0);
+    for (const login of logins) {
+      expect(login.access_token).toBe("tok-a1-1");
+      expect(typeof login.team_id).toBe("string");
+      expect(typeof login.team_slug).toBe("string");
+    }
+    expect(logins.find((login) => login.team_id === expected.id)?.team_slug).toBe(expected.slug);
+    if (forbidden) expect(storedTokensFor(world, forbidden)).toEqual([]);
+  }
+
+  async function typeWhileLocked(chat: TmuxSession, text: string): Promise<void> {
+    const startedAt = Date.now();
+    chat.sendLiteralImmediate(text);
+    await chat.waitForPane((pane) => composerHas(pane, text), PROBE_TIMEOUT_MS);
+    expect(Date.now() - startedAt).toBeLessThan(RESPONSIVE_MS);
+  }
+
+  async function finishSwitch({ world, chat, lock }: LockedCtx, typed: string, promptTag: string): Promise<void> {
+    await lock.release();
+    const settled = await chat.waitForText(CHANGED_TO_PLAY, TIMEOUT);
+    expect(composerHas(settled, typed)).toBe(true);
+    expectSavedTeam(world, TEAM_PLAY);
+    expect(await sendAndWait(chat, ` ${promptTag}`)).toBe(true);
+    expect(world.sent).toHaveLength(1);
+    expect(lastSent(world, promptTag)?.team).toBe(TEAM_PLAY.id);
+  }
+
+  async function cancelWhileLocked({ world, chat, lock, tracePath }: LockedCtx, promptTag: string): Promise<void> {
+    await chat.waitForText("Working", PROBE_TIMEOUT_MS);
+    await typeWhileLocked(chat, "x");
+    const takenBefore = countOccurrences(tracePath, "fx login lock taken");
+    const cancelAt = Date.now();
+    chat.sendKeysImmediate(["C-c"]);
+    await chat.waitForPane((pane) => !pane.includes("Working"), PROBE_TIMEOUT_MS);
+    expect(Date.now() - cancelAt).toBeLessThan(RESPONSIVE_MS);
+    await chat.waitForText("Team change cancelled.", PROBE_TIMEOUT_MS);
+    await lock.release();
+    await chat.waitForPane(() => countOccurrences(tracePath, "fx login lock taken") > takenBefore, TIMEOUT);
+    const probe = await holdCredentialLock(world);
+    await probe.release();
+    expectSavedTeam(world, TEAM_LABS, TEAM_PLAY);
+    expect(await sendAndWait(chat, ` ${promptTag}`)).toBe(true);
+    expect(lastSent(world, promptTag)?.team).toBe(TEAM_LABS.id);
+  }
+
+  async function runLockedCase(name: string, body: (ctx: LockedCtx) => Promise<void>): Promise<void> {
+    const world = startWorld([TEAM_LABS, TEAM_PLAY]);
+    let lock: LockHold | undefined;
+    try {
+      await withReport(world, async () => {
+        seedKeyedLogin(world, world.issuer.seed("a1"), TEAM_LABS);
+        world.acceptedLogins.add("a1");
+        const tracePath = join(world.home, `${name}-trace.log`);
+        const stderrPath = join(world.home, `${name}-stderr.log`);
+        const contentionPath = join(world.home, ".fx", "auth-lock-contention");
+        writeFileSync(stderrPath, "", { mode: 0o600 });
+        chmodSync(stderrPath, 0o600);
+        world.stderrPaths.push(stderrPath);
+        const chat = await TmuxSession.create({
+          cmd: shellQuote(FX_BIN),
+          env: {
+            ...fxEnv(world, name),
+            FX_SOUND: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "auth,input,prompt",
+            FX_TEST_AUTH_LOCK_CONTENTION: "1",
+          },
+          stderrPath,
+          width: 100,
+          height: 30,
+          isolated: true,
+        });
+        world.sessions.push(chat);
+        await chat.waitForComposer(TIMEOUT);
+        await chat.sendText("/provider vercel oauth");
+        await chat.waitForText(TEAM_PLAY.slug, TIMEOUT);
+        await Bun.file(contentionPath).unlink().catch(() => {});
+        lock = await holdCredentialLock(world);
+        await chat.sendKeys("Down");
+        await chat.sendKeys("Enter");
+        await chat.waitForPane(() => existsSync(contentionPath) && readFileSync(contentionPath, "utf8").includes("contended"), TIMEOUT);
+        await body({ world, chat, lock, tracePath });
+        expect(chat.isAlive()).toBe(true);
+        expect(world.issuer.requests.filter((request) => request.path === "/oauth/device")).toHaveLength(0);
+      });
+    } finally {
+      await lock?.release();
+      for (const session of world.sessions.splice(0).reverse()) await session.kill();
+      world.gateway.stop();
+      world.issuer.stop();
+      cleanupIsolatedTestHome(world.home);
+      const index = worlds.indexOf(world);
+      if (index >= 0) worlds.splice(index, 1);
+    }
+  }
+
+  tmuxTest("typing stays responsive while the sign-in lock is held during team selection and finishes after release", async () => {
+    await runLockedCase("type-while-locked", async (ctx) => {
+      await typeWhileLocked(ctx.chat, "TYPED_WHILE_LOCKED");
+      await finishSwitch(ctx, "TYPED_WHILE_LOCKED", "Q-c1-1");
+    });
+  }, TEST_TIMEOUT);
+
+  tmuxTest("ctrl-c while the sign-in lock is held cancels team selection without mutating the saved team", async () => {
+    await runLockedCase("cancel-while-locked", async (ctx) => {
+      await cancelWhileLocked(ctx, "Q-c1-1");
+    });
+  }, TEST_TIMEOUT);
+
+  tmuxTest("seeded team selection interactions while the sign-in lock is held keep input responsive and saved state intact", async () => {
+    const rng = mulberry32(SEED);
+    const steps: FuzzStep[] = ["type_then_release", "cancel_while_locked", "double_enter_then_release", "type_while_locked_2"];
+    for (let i = steps.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      [steps[i], steps[j]] = [steps[j]!, steps[i]!];
+    }
+    for (const [index, step] of steps.entries()) {
+      const promptTag = `Q-c1-${index + 1}`;
+      await runLockedCase(`fuzz-${index}-${step}`, async (ctx) => {
+        if (step === "cancel_while_locked") return cancelWhileLocked(ctx, promptTag);
+        if (step === "double_enter_then_release") ctx.chat.sendKeysImmediate(["Enter"]);
+        const typed = step === "type_then_release" ? "FUZZ_TYPED_1" : step === "double_enter_then_release" ? "FUZZ_DOUBLE" : "FUZZ_TYPED_2";
+        await typeWhileLocked(ctx.chat, typed);
+        await finishSwitch(ctx, typed, promptTag);
+      });
+    }
+  }, TEST_TIMEOUT);
+});

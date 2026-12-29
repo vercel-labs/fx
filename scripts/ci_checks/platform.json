@@ -3532,6 +3532,19 @@
       },
       "why": "Fuzz target talker_reply covering src/core/talker/reply.zig."
     },
+    "fuzz:team_catalog_permits_select": {
+      "covers": [
+        "src/core/auth/auth_runtime.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/team_catalog_permits_select/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "team_catalog_permits_select"
+      },
+      "why": "Fuzz target team_catalog_permits_select covering src/core/auth/auth_runtime.zig."
+    },
     "fuzz:teams_page": {
       "covers": [
         "src/core/auth/login_flow.zig"

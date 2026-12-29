@@ -1207,6 +1207,12 @@
       "iterations": 200000
     },
     {
+      "name": "team_catalog_permits_select",
+      "module": "fx",
+      "test": "team_catalog_permits_select: off-loop team select gate matches catalog readiness and fails closed on fuzzed inputs",
+      "iterations": 200000
+    },
+    {
       "name": "teams_page",
       "module": "fx",
       "test": "a teams page gives teams with valid names and a positive cursor, or an error, on fuzzed bytes",
