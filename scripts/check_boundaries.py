@@ -380,7 +380,6 @@ TRANSCRIPT_DETAIL_SETTERS = (
 # lists themselves: they add, remove, or free details and entries, or hand
 # out a pointer to one.
 TRANSCRIPT_DETAIL_DOOR = (
-    "appendTurnSummaryEntry",
     "attachCommandOutputEntryForLifecycle",
     "clearToolDetails",
     "commitCommandProcessPresentationEntry",
