@@ -2407,10 +2407,7 @@ fn noContextToCompactOutcome() TerminalOutcome {
 /// comes after the compactor chose turns to summarize, so it counts as one
 /// in the summary.
 fn manualCompactFailureMessage(err: anyerror) []const u8 {
-    var feedback = compaction_activity.failure(err, .summary, false);
-    // A session write that failed with an I/O fault may still have landed.
-    if (session_adapter.writeMayHaveLanded(err)) feedback.publication = .uncertain;
-    return activity_status.compactionFeedbackLabel(feedback);
+    return activity_status.compactionFeedbackLabel(compaction_activity.failure(err, .summary, false));
 }
 
 /// What `/compact` does once the compactor has found turns to compact, before
@@ -13148,8 +13145,13 @@ test "ACP /compact failure text is the terminal app's for the same failure" {
         .{ .err = error.SummaryUnreachable, .text = "Compaction failed: fx couldn't reach the provider. Check your connection and try /compact again." },
         .{ .err = error.NothingToCompact, .text = "No context to compact." },
         .{ .err = error.SessionPersistenceUncertain, .text = "Compaction could not confirm saved context. Reopen the session before retrying." },
-        // A session write that failed with an I/O fault may still have landed.
-        .{ .err = error.NoSpaceLeft, .text = "Compaction could not confirm saved context. Reopen the session before retrying." },
+        // Concrete save failures name their cause; only SessionPersistenceUncertain asks to reopen.
+        .{ .err = error.NoSpaceLeft, .text = "Session could not be saved: the disk is full" },
+        .{ .err = error.AccessDenied, .text = "Session could not be saved: permission denied" },
+        .{ .err = error.DiskQuota, .text = "Session could not be saved: disk quota reached" },
+        .{ .err = error.TooLarge, .text = "Session could not be saved: a file-size limit was reached" },
+        .{ .err = error.InputOutput, .text = "Session could not be saved: a disk read or write failed" },
+        .{ .err = error.BlobStoreClosed, .text = "Session could not be saved: session was closed" },
         // Stopped without a cancel from the client.
         .{ .err = error.Cancelled, .text = "Compaction cancelled. Try /compact again when ready." },
         .{ .err = error.Aborted, .text = "Compaction failed. Try /compact again." },
