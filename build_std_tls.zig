@@ -197,7 +197,7 @@ const certificate_replacements = [_]Replacement{
         .new =
         \\            const ps_len = mgf_len - sLen - 1;
         \\            emitPssTrace(.pss_padding_check, ps_len);
-        \\            if (dbMask[mgf_len - sLen - 2] != 0x00) {
+        \\            if (!std.mem.allEqual(u8, dbMask[0..ps_len], 0x00)) {
         \\                emitPssTrace(.pss_padding_rejected, ps_len);
         \\                return error.InvalidSignature;
         \\            }

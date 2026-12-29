@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { constants as cryptoConstants, createHash, createPrivateKey, privateEncrypt, sign as cryptoSign } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, connect as netConnect, type AddressInfo, type Socket } from "node:net";
 import { createServer as createTlsServer, type TLSSocket } from "node:tls";
@@ -2986,6 +2987,153 @@ describe("custom connection behind a private CA", () => {
       f.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  }, 120000);
+
+  async function runPssTls12Cases(
+    cases: Array<{ name: string; valid: boolean; mode: "crypto" | "raw"; pos?: number; delta?: number }>,
+  ) {
+    const dir = mkdtempSync(join(tmpdir(), "fx-tls-pss-"));
+    const ossl = (args: string[]) => {
+      const res = spawnSync("openssl", args, { cwd: dir, encoding: "utf8" });
+      if (res.status !== 0) throw new Error(`openssl ${args[0]} failed: ${res.stderr}`);
+    };
+    const u16 = (n: number) => Buffer.from([(n >> 8) & 0xff, n & 0xff]);
+    const u24 = (n: number) => Buffer.from([(n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff]);
+    const rec = (ct: number, t: number, b: Buffer) =>
+      Buffer.concat([Buffer.from([ct, 0x03, 0x03]), u16(b.length + 4), Buffer.from([t]), u24(b.length), b]);
+    const emsaPssSha256 = (msg: Buffer, pos: number | null, delta = 1) => {
+      const salt = Buffer.alloc(32, 0x5a);
+      const mHash = createHash("sha256").update(msg).digest();
+      const h = createHash("sha256").update(Buffer.alloc(8)).update(mHash).update(salt).digest();
+      const parts: Buffer[] = [];
+      for (let c = 0; c < 7; c++) {
+        parts.push(createHash("sha256").update(h).update(Buffer.from([0, 0, 0, c])).digest());
+      }
+      const db = Buffer.concat(parts).subarray(0, 223);
+      db[190] = db[190]! ^ 0x01;
+      for (let i = 0; i < 32; i++) db[191 + i] = db[191 + i]! ^ salt[i]!;
+      if (pos !== null) db[pos] = db[pos]! ^ delta;
+      db[0] = db[0]! & 0x7f;
+      return Buffer.concat([db, h, Buffer.from([0xbc])]);
+    };
+
+    ossl(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-days", "2", "-sha256", "-subj", "/CN=fx pss test ca", "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign", "-out", "ca.pem"]);
+    ossl(["req", "-newkey", "rsa:2048", "-nodes", "-keyout", "leaf.key", "-subj", "/CN=127.0.0.1", "-out", "leaf.csr"]);
+    writeFileSync(join(dir, "ext.cnf"), "basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n");
+    ossl(["x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-set_serial", "1", "-days", "2", "-sha256", "-extfile", "ext.cnf", "-outform", "DER", "-out", "leaf.der"]);
+
+    const leafKey = createPrivateKey(readFileSync(join(dir, "leaf.key"), "utf8"));
+    const leafDer = readFileSync(join(dir, "leaf.der"));
+    const caPath = join(dir, "ca.pem");
+    const serverRand = Buffer.alloc(32, 0x11);
+    const sh = rec(0x16, 0x02, Buffer.concat([Buffer.from([0x03, 0x03]), serverRand, Buffer.from([0x00, 0xc0, 0x2f, 0x00])]));
+    const cert = rec(0x16, 0x0b, Buffer.concat([u24(3 + leafDer.length), u24(leafDer.length), leafDer]));
+    const params = Buffer.concat([Buffer.from([0x03, 0x00, 0x1d, 0x20]), Buffer.alloc(32, 0x22)]);
+    const shd = rec(0x16, 0x0e, Buffer.alloc(0));
+    const f = fixture();
+    try {
+      const failures: string[] = [];
+      for (const c of cases) {
+        let sawCke = false;
+        let sawCcs = false;
+        let clientClosed = false;
+        const sockets = new Set<Socket>();
+        const server = createServer((sock) => {
+          sockets.add(sock);
+          let buf = Buffer.alloc(0);
+          let replied = false;
+          sock.on("data", (chunk) => {
+            buf = Buffer.concat([buf, chunk]);
+            while (buf.length >= 5) {
+              const len = buf.readUInt16BE(3);
+              if (buf.length < 5 + len) break;
+              const frame = buf.subarray(0, 5 + len);
+              const ct = frame[0]!;
+              const body = frame.subarray(5);
+              buf = buf.subarray(5 + len);
+              if (!replied && ct === 0x16 && body[0] === 0x01 && frame.length >= 43) {
+                replied = true;
+                const toSign = Buffer.concat([frame.subarray(11, 43), serverRand, params]);
+                const sig = c.mode === "crypto"
+                  ? cryptoSign("sha256", toSign, { key: leafKey, padding: cryptoConstants.RSA_PKCS1_PSS_PADDING, saltLength: cryptoConstants.RSA_PSS_SALTLEN_DIGEST })
+                  : privateEncrypt({ key: leafKey, padding: cryptoConstants.RSA_NO_PADDING }, emsaPssSha256(toSign, c.pos ?? null, c.delta ?? 1));
+                const ske = rec(0x16, 0x0c, Buffer.concat([params, Buffer.from([0x08, 0x04]), u16(sig.length), sig]));
+                sock.write(Buffer.concat([sh, cert, ske, shd]));
+              } else if (replied) {
+                sawCke ||= ct === 0x16 && body[0] === 0x10;
+                sawCcs ||= ct === 0x14 && body.length === 1 && body[0] === 0x01;
+              }
+            }
+          });
+          const markClosed = () => {
+            clientClosed = true;
+            sockets.delete(sock);
+          };
+          sock.on("end", markClosed);
+          sock.on("close", markClosed);
+          sock.on("error", markClosed);
+        });
+        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+        const tracePath = join(dir, `trace-${c.name}.log`);
+        f.settings.providers.local.base_url = `https://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+        f.save();
+        try {
+          let exited = false;
+          const child = bunSpawnFx(["ask", "--json", "--no-save", "hi"], {
+            cwd: f.workspace,
+            env: fxChildEnv({ ...f.env, SSL_CERT_FILE: caPath, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,net" }),
+            stdout: "pipe",
+            stderr: "pipe",
+          });
+          child.exited.then(() => { exited = true; });
+          const readTrace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+          const sawTlsErr = () => readTrace().includes("err=TlsInitializationFailed");
+          await waitForCondition(() => (c.valid ? (sawCke && sawCcs) || sawTlsErr() || exited : (sawTlsErr() && clientClosed) || sawCke || exited), 10000);
+          const trace = readTrace();
+          const tlsErr = trace.includes("err=TlsInitializationFailed");
+          if (!exited) child.kill("SIGTERM");
+          await child.exited;
+          const stderr = await new Response(child.stderr).text();
+          const ok = c.valid
+            ? sawCke && sawCcs && !tlsErr && !stderr.includes("panic")
+            : !sawCke && !sawCcs && tlsErr && clientClosed && trace.includes("event=stream_error") && !stderr.includes("panic");
+          if (!ok) {
+            failures.push(`${c.name}: valid=${c.valid} sawCke=${sawCke} sawCcs=${sawCcs} closed=${clientClosed} tlsErr=${tlsErr} trace=${tracePath}`);
+          }
+        } finally {
+          for (const s of sockets) s.destroy();
+          server.close();
+        }
+      }
+      expect(failures).toEqual([]);
+    } finally {
+      f.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  test("TLS 1.2 rsa_pss_rsae_sha256 accepts valid signatures and rejects non-zero padding", async () => {
+    await runPssTls12Cases([
+      { name: "valid-crypto-sign", valid: true, mode: "crypto" },
+      { name: "valid-raw", valid: true, mode: "raw" },
+      ...[0, 1, 95, 188, 189].map((pos) => ({ name: `tamper-pos-${pos}`, valid: false, mode: "raw" as const, pos })),
+    ]);
+  }, 120000);
+
+  test("TLS 1.2 rsa_pss_rsae_sha256 rejects fixed-seed randomized non-zero padding", async () => {
+    let seed = 0x20261228 >>> 0;
+    const nextU32 = () => {
+      seed = (seed + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return (t ^ (t >>> 14)) >>> 0;
+    };
+    const cases = Array.from({ length: 8 }, (_, i) => {
+      const pos = nextU32() % 190;
+      const delta = (nextU32() % (pos === 0 ? 0x7f : 0xff)) + 1;
+      return { name: `rand-${i}-p${pos}-d${delta}`, valid: false, mode: "raw" as const, pos, delta };
+    });
+    await runPssTls12Cases(cases);
   }, 120000);
 });
 
