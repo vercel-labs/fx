@@ -17,6 +17,7 @@ const mcp_call_bridge = @import("../../core/tool_bridge/tool_bridge.zig").bridge
 const child_env = @import("../../core/child_env/child_env.zig");
 const experiments = @import("../../core/config/experiments.zig");
 const io_mod = @import("../../core/shared/io.zig");
+const json_decode = @import("../../core/shared/json_decode.zig");
 const testing_event = @import("../../core/shared/testing_event.zig");
 const testing_threads = @import("../../core/shared/testing_threads.zig");
 const testing_pid = @import("../../core/shared/testing_pid.zig");
@@ -134,7 +135,7 @@ pub fn actionFieldContractFor(action: Action, runner_field: bool) ActionFieldCon
 /// (`tests/tla/shell_command/ShellContract.tla` AdmissionConsistency).
 pub noinline fn pendingConflict(alloc: Allocator, arguments_json: []const u8) ?tool_dispatch.PendingConflict {
     const Obj = struct { action: ?[]const u8 = null, session_id: ?[]const u8 = null };
-    const root = std.json.parseFromSliceLeaky(struct { action: ?[]const u8 = null, session_id: ?[]const u8 = null, request: ?Obj = null }, alloc, arguments_json, .{ .ignore_unknown_fields = true }) catch return null;
+    const root = json_decode.parseFromSliceLeaky(struct { action: ?[]const u8 = null, session_id: ?[]const u8 = null, request: ?Obj = null }, alloc, arguments_json, .{ .ignore_unknown_fields = true }) catch return null;
     const obj: Obj = root.request orelse .{ .action = root.action, .session_id = root.session_id };
     const action = obj.action orelse return null;
     const is_stop = std.mem.eql(u8, action, "stop");
