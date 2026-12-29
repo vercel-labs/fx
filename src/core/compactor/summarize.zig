@@ -4636,6 +4636,74 @@ test "without a store nothing is saved and the notes keep tool details" {
     try testing.expect(std.mem.find(u8, result.text, "User 1:\nFix the build.") != null);
 }
 
+test "save-cause fuzz: summarize preserves random list and write causes (fixed seed)" {
+    const StoreError = compacted_records.Store.Error;
+    const FailingStore = struct {
+        fail_list: ?StoreError = null,
+        fail_write: ?StoreError = null,
+        fn from(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn write(ctx: *anyopaque, _: Allocator, _: []const u8, _: []const u8) StoreError!void {
+            if (from(ctx).fail_write) |err| return err;
+        }
+        fn list(ctx: *anyopaque, _: Allocator) StoreError![]const []const u8 {
+            if (from(ctx).fail_list) |err| return err;
+            return &.{};
+        }
+        fn read(_: *anyopaque, _: Allocator, _: []const u8, _: usize) StoreError![]const u8 {
+            return error.FileNotFound;
+        }
+        fn store(self: *@This()) compacted_records.Store {
+            return .{ .context = self, .vtable = &.{ .write = write, .list = list, .read = read } };
+        }
+        fn find(comptime target: []const u8) ?StoreError {
+            inline for (comptime @typeInfo(StoreError).error_set.error_names.?) |name| {
+                if (comptime std.mem.eql(u8, name, target)) return @field(StoreError, name);
+            }
+            return null;
+        }
+    };
+    const cases = .{
+        .{ "NoSpaceLeft", "NoSpaceLeft" },
+        .{ "DiskQuota", "DiskQuota" },
+        .{ "AccessDenied", "AccessDenied" },
+        .{ "ReadOnlyFileSystem", "ReadOnlyFileSystem" },
+        .{ "FileTooBig", "FileTooBig" },
+        .{ "TooLarge", "TooLarge" },
+        .{ "InputOutput", "InputOutput" },
+        .{ "BlobStoreClosed", "BlobStoreClosed" },
+        .{ "SessionPersistenceUncertain", "SessionPersistenceUncertain" },
+        .{ "StoreFailed", "StoreFailed" },
+        .{ "FileNotFound", "StoreFailed" },
+    };
+    inline for (cases) |case| {
+        if (comptime FailingStore.find(case[0]) == null) {
+            try testing.expectEqualStrings(case[0], "missing from Store.Error");
+        }
+    }
+    var prng = std.Random.DefaultPrng.init(0x5A7E_CA05_E3);
+    const random = prng.random();
+    for (0..64) |i| {
+        const pick = random.uintLessThan(usize, cases.len);
+        const open_turn = (i % 2) == 0;
+        inline for (cases, 0..) |case, idx| {
+            if (pick == idx) {
+                const injected = comptime FailingStore.find(case[0]) orelse error.StoreFailed;
+                var failing: FailingStore = if (open_turn) .{ .fail_list = injected } else .{ .fail_write = injected };
+                var unused = FakeModel{};
+                defer unused.deinit();
+                if (compact(testing.allocator, .{ .model = "m", .turns = &sample, .last_turn_open = open_turn }, unused.model(), failing.store())) |res| {
+                    var owned = res;
+                    owned.deinit();
+                    return error.TestUnexpectedResult;
+                } else |err| try testing.expectEqualStrings(case[1], @errorName(err));
+                try testing.expectEqual(@as(usize, 0), unused.calls);
+            }
+        }
+    }
+}
+
 fn workedTurn(comptime user: []const u8, comptime call_id: []const u8, comptime output: []const u8) Turn {
     return .{ .user = user, .items = &.{
         .{ .assistant = "Checking." },

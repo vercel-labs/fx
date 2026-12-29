@@ -852,6 +852,35 @@ test "folders are 0700 and files are 0600" {
     try testing.expectEqual(Kind.directory, (try s.stat(root, "session")).kind);
 }
 
+test "save-cause fuzz: translate and ioFault preserve concrete causes (fixed seed)" {
+    const Case = struct { err: anyerror, translated: []const u8, fault: []const u8 };
+    const cases = [_]Case{
+        .{ .err = error.NoSpaceLeft, .translated = "NoSpace", .fault = "NoSpaceLeft" },
+        .{ .err = error.DiskQuota, .translated = "DiskQuota", .fault = "DiskQuota" },
+        .{ .err = error.AccessDenied, .translated = "Refused", .fault = "AccessDenied" },
+        .{ .err = error.PermissionDenied, .translated = "Refused", .fault = "AccessDenied" },
+        .{ .err = error.ReadOnlyFileSystem, .translated = "ReadOnly", .fault = "ReadOnlyFileSystem" },
+        .{ .err = error.FileTooBig, .translated = "TooBig", .fault = "FileTooBig" },
+        .{ .err = error.InputOutput, .translated = "Io", .fault = "Io" },
+        .{ .err = error.Unexpected, .translated = "Io", .fault = "Io" },
+        .{ .err = error.BrokenPipe, .translated = "Io", .fault = "Io" },
+        .{ .err = error.FileNotFound, .translated = "NotFound", .fault = "Io" },
+        .{ .err = error.PathAlreadyExists, .translated = "AlreadyExists", .fault = "Io" },
+        .{ .err = error.Canceled, .translated = "Canceled", .fault = "Io" },
+    };
+    var prng = std.Random.DefaultPrng.init(0x5A7E_CA05_E1);
+    const random = prng.random();
+    for (0..256) |_| {
+        const case = cases[random.uintLessThan(usize, cases.len)];
+        const translated = translate(case.err);
+        try testing.expectEqualStrings(case.translated, @errorName(translated));
+        const fault = ioFault(translated);
+        try testing.expectEqualStrings(case.fault, @errorName(fault));
+        try testing.expectEqualStrings(case.fault, @errorName(ioFault(fault)));
+    }
+    try testing.expect(!std.mem.eql(u8, @errorName(ioFault(translate(error.DiskQuota))), @errorName(ioFault(translate(error.NoSpaceLeft)))));
+}
+
 test "a FIFO opens as Refused at once, read-only or read-write, and a regular file still reads and writes" {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const fifo_c = struct {

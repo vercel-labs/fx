@@ -1334,6 +1334,100 @@ test "saved preparation externalizes small results" {
     try std.testing.expect(std.mem.find(u8, stored, "\ndone\n") != null);
 }
 
+test "save-cause fuzz: compactorStore preserves concrete causes across random ops (fixed seed)" {
+    const Blobs = session_child_store.Blobs;
+    const BlobError = session_child_store.BlobError;
+    const RecordError = session_child_store.RecordError;
+    const FakeBlobs = struct {
+        fail: RecordError = error.BlobStoreFailed,
+        refs: usize = 0,
+        fn from(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn put(_: *anyopaque, _: []const u8) BlobError!Blobs.Hash {
+            return error.BlobStoreFailed;
+        }
+        fn putFile(_: *anyopaque, _: std.Io.File, _: u64) BlobError!Blobs.Hash {
+            return error.BlobStoreFailed;
+        }
+        fn putRecord(ctx: *anyopaque, _: []const u8, _: []const u8) RecordError!void {
+            return from(ctx).fail;
+        }
+        fn recordNames(_: *anyopaque, _: Allocator) BlobError![]const []const u8 {
+            return error.BlobStoreFailed;
+        }
+        fn resolve(_: *anyopaque, _: session_child_store.ManagedChildKind, _: []const u8) BlobError!Blobs.Hash {
+            return error.BlobStoreFailed;
+        }
+        fn get(_: *anyopaque, _: Allocator, _: []const u8, _: usize) BlobError![]u8 {
+            return error.BlobStoreFailed;
+        }
+        fn path(_: *anyopaque, _: Allocator, _: []const u8) BlobError![]u8 {
+            return error.BlobStoreFailed;
+        }
+        fn retain(ctx: *anyopaque) void {
+            from(ctx).refs += 1;
+        }
+        fn release(ctx: *anyopaque) void {
+            from(ctx).refs -= 1;
+        }
+        const vtable: Blobs.VTable = .{ .put = put, .put_file = putFile, .put_record = putRecord, .record_names = recordNames, .resolve = resolve, .get = get, .path = path, .retain = retain, .release = release };
+        fn find(comptime target: []const u8) ?RecordError {
+            inline for (comptime @typeInfo(RecordError).error_set.error_names.?) |name| {
+                if (comptime std.mem.eql(u8, name, target)) return @field(RecordError, name);
+            }
+            return null;
+        }
+    };
+    const cases = .{
+        .{ "NoSpaceLeft", "NoSpaceLeft" },
+        .{ "DiskQuota", "DiskQuota" },
+        .{ "AccessDenied", "AccessDenied" },
+        .{ "ReadOnlyFileSystem", "ReadOnlyFileSystem" },
+        .{ "FileTooBig", "FileTooBig" },
+        .{ "BlobTooLarge", "TooLarge" },
+        .{ "BlobStoreClosed", "BlobStoreClosed" },
+        .{ "InputOutput", "InputOutput" },
+        .{ "SessionPersistenceUncertain", "SessionPersistenceUncertain" },
+        .{ "SessionChildReadOnly", "StoreFailed" },
+        .{ "BlobStoreFailed", "StoreFailed" },
+    };
+    inline for (.{ "DiskQuota", "InputOutput" }) |required| {
+        if (comptime FakeBlobs.find(required) == null) {
+            try std.testing.expectEqualStrings(required, "missing from RecordError");
+        }
+    }
+    const invalid_names = [_][]const u8{ "../escape", "", "dir/file.txt" };
+    const alloc = std.testing.allocator;
+    var fake: FakeBlobs = .{};
+    {
+        var rw = try session_child_store.SessionChildCapability.initBlobs(alloc, .{ .ctx = &fake, .vtable = &FakeBlobs.vtable }, "", .writable);
+        defer rw.deinit();
+        var ro = try rw.cloneReadOnly(alloc);
+        defer ro.deinit();
+        var prng = std.Random.DefaultPrng.init(0x5A7E_CA05_E2);
+        const random = prng.random();
+        var name_buf: [32]u8 = undefined;
+        for (0..128) |i| {
+            const pick = random.uintLessThan(usize, cases.len);
+            const read_only = random.boolean();
+            const invalid = random.uintLessThan(u8, 4) == 0;
+            const name = if (invalid) invalid_names[random.uintLessThan(usize, invalid_names.len)] else try std.mem.print(&name_buf, "compacted-T{d}.txt", .{i});
+            const store = compactorStore(if (read_only) &ro else &rw);
+            inline for (cases, 0..) |case, idx| {
+                if (pick == idx) {
+                    fake.fail = comptime FakeBlobs.find(case[0]) orelse error.BlobStoreFailed;
+                    const expected = if (invalid or read_only) "StoreFailed" else case[1];
+                    if (store.write(alloc, name, "x")) |_| return error.TestUnexpectedResult else |err| {
+                        try std.testing.expectEqualStrings(expected, @errorName(err));
+                    }
+                }
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), fake.refs);
+}
+
 test "a stored preview keeps complete codepoints" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

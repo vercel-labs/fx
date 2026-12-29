@@ -2345,6 +2345,231 @@ test("a turn whose compaction after a tool step the disk refuses still ends fx a
   }
 }, TIMEOUT * 4);
 
+function cloneFixtureHome(base: Fixture, name: string): Fixture {
+  const home = join(base.root, name);
+  cpSync(base.home, home, { recursive: true });
+  return { root: base.root, home, workspace: base.workspace };
+}
+
+function lockBlobsDir(fixture: Fixture, id: string, mode: number, locked: Set<string>): string {
+  const dir = join(storeRoot(fixture.home), id, "blobs");
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+  chmodSync(dir, mode);
+  if (mode !== 0o755 && mode !== 0o700) locked.add(dir);
+  else locked.delete(dir);
+  return dir;
+}
+
+function askPlainWithSizeLimit(fixture: Fixture, gateway: any, blocks: number, args: string[], extraEnv: Record<string, string | undefined> = {}) {
+  return new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+    const child = spawn(
+      "/bin/sh",
+      ["-c", `trap '' XFSZ; ulimit -f ${blocks}; exec "$0" "$@"`, FX_BIN, "ask", "--auto", ...args],
+      { cwd: fixture.workspace, env: plainEnv(fxChildEnv({ ...env(fixture, gateway), ...extraEnv })) as Record<string, string> },
+    );
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => (stdout += chunk));
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    child.on("exit", (code) => resolve({ code, stdout, stderr }));
+  });
+}
+
+function mulberry32(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function expectValidJsonlLog(path: string) {
+  const text = readFileSync(path, "utf8");
+  expect(text.endsWith("\n")).toBe(true);
+  const lines = parseCompleteJsonlLines<any>(text);
+  expect(lines.length).toBeGreaterThan(0);
+  expect(lines.length).toBe(text.split("\n").length - 1);
+  return text;
+}
+
+test.skipIf(ignoresFileModes())("save-cause: real fx reports concrete save causes across ask, ACP, and ulimit -f", async () => {
+  const short = await seedCompactionFault("fx-v2-save-cause-");
+  const long = await seedCompactionFault("fx-v2-save-cause-long-", true);
+  const compactEnv = { ...short.faultEnv, FX_AUTO_COMPACT_PERCENT: "10" };
+  const longCompactEnv = { ...long.faultEnv, FX_AUTO_COMPACT_PERCENT: "10" };
+  const locked = new Set<string>();
+  const clients: AcpRpc[] = [];
+  const trace = (fixture: Fixture, name: string) => ({ FX_TRACE_LOG: join(fixture.root, `${name}.trace.log`), FX_TRACE_SCOPES: "context_compaction,session" });
+  try {
+    // (a) fx ask plain stderr on blobs/ EACCES
+    const fPlain = cloneFixtureHome(short.fixture, "plain");
+    lockBlobsDir(fPlain, short.id, 0o555, locked);
+    const plain = await runFx(["ask", "--auto", "--resume", short.id, "Compaction fault fourth."], {
+      cwd: fPlain.workspace,
+      env: { ...env(fPlain, short.gateway), ...compactEnv, ...trace(fPlain, "plain") },
+      timeoutMs: TIMEOUT,
+    });
+    expect(plain.code).toBe(1);
+    expect(plain.stderr).toContain("fx: permission denied");
+    expect(plain.stderr).not.toContain("fx: store failed");
+
+    // (b) fx ask --json on blobs/ EACCES
+    const fJson = cloneFixtureHome(short.fixture, "json");
+    lockBlobsDir(fJson, short.id, 0o555, locked);
+    const json = await ask(fJson, short.gateway, ["--resume", short.id, "Compaction fault fourth."], { ...compactEnv, ...trace(fJson, "json") });
+    expect(json.code).toBe(1);
+    expect(JSON.parse(json.stdout).error).toBe("AccessDenied");
+    expect(json.stdout).not.toContain("StoreFailed");
+
+    // (c) fx acp manual /compact on blobs/ EACCES
+    const fManual = cloneFixtureHome(short.fixture, "acp-manual");
+    lockBlobsDir(fManual, short.id, 0o555, locked);
+    const manualClient = await AcpRpc.start(fManual, short.gateway, { ...short.faultEnv, ...trace(fManual, "acp-manual") });
+    clients.push(manualClient);
+    await manualClient.ok("session/load", { sessionId: short.id, cwd: fManual.workspace, mcpServers: [] });
+    const manual = await manualClient.request("session/prompt", { sessionId: short.id, ...acpPrompt("/compact") }, TIMEOUT);
+    expect(manual.error?.message).toBe(reopenText);
+    expect(manual.error?.message).not.toContain("Compaction failed. Try /compact again.");
+
+    // (d) fx acp auto-compact v2 on blobs/ EACCES
+    const fAuto = cloneFixtureHome(short.fixture, "acp-auto");
+    lockBlobsDir(fAuto, short.id, 0o555, locked);
+    const autoClient = await AcpRpc.start(fAuto, short.gateway, { ...compactEnv, ...trace(fAuto, "acp-auto") });
+    clients.push(autoClient);
+    await autoClient.ok("session/load", { sessionId: short.id, cwd: fAuto.workspace, mcpServers: [] });
+    const auto = await autoClient.request("session/prompt", { sessionId: short.id, ...acpPrompt("Compaction fault fourth.") }, TIMEOUT);
+    expect(auto.error?.message).toContain("Session could not be saved: permission denied");
+    expect(auto.error?.message).not.toContain("StoreFailed");
+
+    // (e) ulimit -f EFBIG during fx ask plain and --json
+    const longArgs = ["--resume", long.id, "Compaction fault fourth."];
+    const blocks = await blocksInsideCompaction(long.fixture, long.gateway, long.id, longArgs, longCompactEnv);
+    const fEfbigJson = cloneFixtureHome(long.fixture, "efbig-json");
+    const efbigJson = await askWithSizeLimit(fEfbigJson, long.gateway, blocks, longArgs, { ...longCompactEnv, ...trace(fEfbigJson, "efbig-json") });
+    expect(efbigJson.code).toBe(1);
+    expect(JSON.parse(efbigJson.stdout).error).toBe("SessionPersistenceUncertain");
+    expect(efbigJson.stdout).not.toContain("StoreFailed");
+
+    const fEfbigPlain = cloneFixtureHome(long.fixture, "efbig-plain");
+    const efbigPlain = await askPlainWithSizeLimit(fEfbigPlain, long.gateway, blocks, longArgs, { ...longCompactEnv, ...trace(fEfbigPlain, "efbig-plain") });
+    expect(efbigPlain.code).toBe(1);
+    expect(efbigPlain.stderr).toContain("compaction could not confirm saved context; reopen the session before retrying");
+    expect(efbigPlain.stderr).not.toContain("StoreFailed");
+  } finally {
+    for (const client of clients) await client.close();
+    for (const dir of locked) chmodSync(dir, 0o755);
+    short.gateway.stop();
+    long.gateway.stop();
+    rmSync(short.fixture.root, { recursive: true, force: true });
+    rmSync(long.fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 6);
+
+test.skipIf(ignoresFileModes())("save-cause fuzz: randomized fault and recovery order on real fx (fixed seed 0x5A7E0075)", async () => {
+  const fixture = createFixture("fx-v2-save-cause-fuzz-");
+  const model = compactionFaultModel;
+  const gateway = startDynamicFakeGateway(async (body) => {
+    if (body.includes("You write compaction notes") || body.includes("Write the compaction notes")) {
+      return fakeGatewayFinalText("Fuzz compaction notes.");
+    }
+    const matches = [...body.matchAll(/Save-cause fuzz turn (\d+) \((big|small)\)\./g)];
+    const last = matches.at(-1);
+    if (!last) return fakeGatewayFinalText("UNEXPECTED_FUZZ_REQUEST");
+    const text = last[2] === "big" ? compactionFaultReply(`FUZZ_BIG_${last[1]}`) : `FUZZ_SMALL_${last[1]}`;
+    return fakeGatewaySse([
+      { type: "text-delta", id: "answer_1", delta: text },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+    ]);
+  }, { models: [{ id: model, type: "language", tags: ["tool-use"], context_window: 32_000, max_tokens: 4_096 }] });
+  const faultEnv = { FX_MODEL: model, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models` };
+  const locked = new Set<string>();
+  const rand = mulberry32(0x5A7E0075);
+  let turnSeq = 0;
+  let uncompactedBig = 0;
+  // A failed `ulimit -f` compaction can leave an already-hashed record blob in
+  // `blobs/` (deduped by `storeBlob`), so require one extra uncompacted turn
+  // before `lock_compact` tries to write a brand-new record blob.
+  let orphanBlobs = 0;
+  const nextPrompt = (size: "big" | "small") => `Save-cause fuzz turn ${++turnSeq} (${size}).`;
+  try {
+    const first = await ask(fixture, gateway, [nextPrompt("big")], { ...faultEnv, FX_AUTO_COMPACT_PERCENT: "80" });
+    expect(first.code, first.stderr || first.stdout).toBe(0);
+    const id: string = JSON.parse(first.stdout).session_id;
+    const log = join(storeRoot(fixture.home), id, "log.jsonl");
+    uncompactedBig = 1;
+    const ensureCompactable = async (extra = 0) => {
+      lockBlobsDir(fixture, id, 0o755, locked);
+      while (uncompactedBig < 3 + extra) {
+        const seed = await ask(fixture, gateway, ["--resume", id, nextPrompt("big")], { ...faultEnv, FX_AUTO_COMPACT_PERCENT: "80" });
+        expect(seed.code, seed.stderr || seed.stdout).toBe(0);
+        uncompactedBig += 1;
+      }
+    };
+
+    type Op = "normal" | "lock_compact" | "unlock_compact" | "ulimit_compact";
+    const ops: Op[] = ["normal", "normal", "lock_compact", "lock_compact", "lock_compact", "unlock_compact", "unlock_compact", "ulimit_compact", "ulimit_compact", "normal"];
+    for (let i = ops.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(rand() * (i + 1));
+      [ops[i], ops[j]] = [ops[j]!, ops[i]!];
+    }
+
+    let sawAccessDenied = 0;
+    let sawUnlockedRecovery = 0;
+    let sawUlimit = 0;
+    for (let step = 0; step < ops.length; step += 1) {
+      const op = ops[step]!;
+      const traceEnv = { FX_TRACE_LOG: join(fixture.root, `fuzz-${step}-${op}.trace.log`), FX_TRACE_SCOPES: "context_compaction,session" };
+      if (op === "normal") {
+        lockBlobsDir(fixture, id, 0o755, locked);
+        const res = await ask(fixture, gateway, ["--resume", id, nextPrompt("small")], { ...faultEnv, FX_AUTO_COMPACT_PERCENT: "80", ...traceEnv });
+        expect(res.code, `step ${step} ${op}: ${res.stderr || res.stdout}`).toBe(0);
+      } else if (op === "lock_compact") {
+        await ensureCompactable(orphanBlobs);
+        lockBlobsDir(fixture, id, 0o555, locked);
+        const res = await ask(fixture, gateway, ["--resume", id, nextPrompt("big")], { ...faultEnv, FX_AUTO_COMPACT_PERCENT: "10", ...traceEnv });
+        expect(res.code, `step ${step} ${op} (sawAD=${sawAccessDenied} sawUR=${sawUnlockedRecovery} sawUL=${sawUlimit}): ${readFileSync(traceEnv.FX_TRACE_LOG, "utf8").split("\n").slice(-6).join(" | ")}`).toBe(1);
+        expect(res.stderr.toLowerCase()).not.toContain("store failed");
+        const payload = JSON.parse(res.stdout);
+        expect(payload.error).not.toBe("StoreFailed");
+        expect(["AccessDenied", "SessionPersistenceUncertain"]).toContain(payload.error);
+        if (payload.error === "AccessDenied") sawAccessDenied += 1;
+      } else if (op === "unlock_compact") {
+        await ensureCompactable();
+        lockBlobsDir(fixture, id, 0o755, locked);
+        const res = await ask(fixture, gateway, ["--resume", id, nextPrompt("big")], { ...faultEnv, FX_AUTO_COMPACT_PERCENT: "10", ...traceEnv });
+        expect(res.code, `step ${step} ${op}: ${res.stderr || res.stdout}`).toBe(0);
+        uncompactedBig = 1;
+        orphanBlobs = 0;
+        sawUnlockedRecovery += 1;
+      } else {
+        await ensureCompactable();
+        lockBlobsDir(fixture, id, 0o755, locked);
+        const args = ["--resume", id, nextPrompt("big")];
+        const blocks = blocksJustPast(log);
+        const res = await askWithSizeLimit(fixture, gateway, blocks, args, { ...faultEnv, FX_AUTO_COMPACT_PERCENT: "10", ...traceEnv });
+        expect(res.code, `step ${step} ${op}: ${res.stderr || res.stdout}`).toBe(1);
+        expect(res.stderr.toLowerCase()).not.toContain("store failed");
+        const payload = JSON.parse(res.stdout);
+        expect(payload.error).not.toBe("StoreFailed");
+        expect(["SessionPersistenceUncertain", "FileTooBig"]).toContain(payload.error);
+        orphanBlobs += 1;
+        sawUlimit += 1;
+      }
+      expectValidJsonlLog(log);
+    }
+    expect(sawAccessDenied).toBeGreaterThan(0);
+    expect(sawUnlockedRecovery).toBeGreaterThan(0);
+    expect(sawUlimit).toBeGreaterThan(0);
+    expectWholeLog(fixture, id);
+  } finally {
+    for (const dir of locked) chmodSync(dir, 0o755);
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 8);
+
 // A long turn that two crashes stop: the first while a compaction inside it
 // runs, the second right after the resume's own compaction landed and before
 // the turn's continuation was on disk. Its saved record M1 must still hold
