@@ -35,6 +35,26 @@ const certificate_replacements = [_]Replacement{
     },
     .{
         .old =
+        \\            const mod_bits = public_key.n.bits();
+        \\            const em_dec = try encrypt(modulus_len, sig, public_key);
+        \\
+        \\            try EMSA_PSS_VERIFY(msg, &em_dec, mod_bits - 1, Hash.digest_length, Hash);
+        \\
+        ,
+        .new =
+        \\            const mod_bits = public_key.n.bits();
+        \\            if (mod_bits < 2) return error.InvalidSignature;
+        \\            const em_len = (mod_bits - 2) / 8 + 1;
+        \\            if (em_len > modulus_len) return error.InvalidSignature;
+        \\            const em_dec = try encrypt(modulus_len, sig, public_key);
+        \\            if (!std.mem.allEqual(u8, em_dec[0 .. modulus_len - em_len], 0)) return error.InvalidSignature;
+        \\
+        \\            try EMSA_PSS_VERIFY(msg, em_dec[modulus_len - em_len ..], mod_bits - 1, Hash.digest_length, Hash);
+        \\
+        ,
+    },
+    .{
+        .old =
         \\        switch (parsed_subject.signature_algorithm) {
         \\            inline .sha1WithRSAEncryption,
         \\            .sha224WithRSAEncryption,

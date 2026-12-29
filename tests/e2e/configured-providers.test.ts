@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { createSign } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, connect as netConnect, type AddressInfo, type Socket } from "node:net";
 import { createServer as createTlsServer, type TLSSocket } from "node:tls";
@@ -2986,6 +2987,134 @@ describe("custom connection behind a private CA", () => {
       f.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  }, 120000);
+
+  async function runPssModBitsCases(
+    cases: Array<{ name: string; mod: Buffer; scheme: [number, number]; sig: Buffer }>,
+  ) {
+    const dir = mkdtempSync(join(tmpdir(), "fx-tls-pss-"));
+    const u16 = (n: number) => Buffer.from([(n >> 8) & 0xff, n & 0xff]);
+    const u24 = (n: number) => Buffer.from([(n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff]);
+    const hs = (type: number, body: Buffer) => Buffer.concat([Buffer.from([type]), u24(body.length), body]);
+    const rec = (body: Buffer) => Buffer.concat([Buffer.from([0x16, 0x03, 0x03]), u16(body.length), body]);
+    const tlv = (tag: number, body: Buffer) => {
+      const len = body.length < 0x80
+        ? Buffer.from([body.length])
+        : body.length <= 0xff
+          ? Buffer.from([0x81, body.length])
+          : Buffer.from([0x82, (body.length >> 8) & 0xff, body.length & 0xff]);
+      return Buffer.concat([Buffer.from([tag]), len, body]);
+    };
+    const readTlv = (buf: Buffer, off: number) => {
+      const b = buf[off + 1];
+      const n = b < 0x80 ? 0 : b & 0x7f;
+      let len = b < 0x80 ? b : 0;
+      for (let i = 0; i < n; i++) len = (len << 8) | buf[off + 2 + i];
+      return { start: off + 2 + n, end: off + 2 + n + len };
+    };
+    const { caPath } = makeRsaPrivateCa(dir);
+    const caKey = readFileSync(join(dir, "ca.key"), "utf8");
+    const caDer = Buffer.from(readFileSync(caPath, "utf8").replace(/-----[^-]+-----/g, "").replace(/\s+/g, ""), "base64");
+    let pos = readTlv(caDer, readTlv(caDer, 0).start).start;
+    for (let i = 0; i < 5; i++) pos = readTlv(caDer, pos).end;
+    const issuer = caDer.subarray(pos, readTlv(caDer, pos).end);
+    const sha256Rsa = tlv(0x30, Buffer.from([0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b, 0x05, 0x00]));
+    const rsaAlg = tlv(0x30, Buffer.from([0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00]));
+    const validity = tlv(0x30, Buffer.concat([tlv(0x17, Buffer.from("260101000000Z")), tlv(0x17, Buffer.from("360101000000Z"))]));
+    const subject = tlv(0x30, tlv(0x31, tlv(0x30, Buffer.concat([Buffer.from([0x06, 0x03, 0x55, 0x04, 0x03]), tlv(0x0c, Buffer.from("127.0.0.1"))]))));
+    const exts = tlv(0xa3, tlv(0x30, Buffer.concat([
+      Buffer.from([0x30, 0x09, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x04, 0x02, 0x30, 0x00]),
+      Buffer.from([0x30, 0x0b, 0x06, 0x03, 0x55, 0x1d, 0x0f, 0x04, 0x04, 0x03, 0x02, 0x07, 0x80]),
+      Buffer.from([0x30, 0x13, 0x06, 0x03, 0x55, 0x1d, 0x25, 0x04, 0x0c, 0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]),
+      Buffer.from([0x30, 0x0f, 0x06, 0x03, 0x55, 0x1d, 0x11, 0x04, 0x08, 0x30, 0x06, 0x87, 0x04, 127, 0, 0, 1]),
+    ])));
+    const serverHello = hs(0x02, Buffer.concat([Buffer.from([0x03, 0x03]), Buffer.alloc(32, 0x11), Buffer.from([0x00, 0xc0, 0x2f, 0x00])]));
+    const serverHelloDone = hs(0x0e, Buffer.alloc(0));
+    const f = fixture();
+    const failures: string[] = [];
+    try {
+      for (const [idx, c] of cases.entries()) {
+        const rsaPub = tlv(0x30, Buffer.concat([tlv(0x02, c.mod), tlv(0x02, Buffer.from([0x01, 0x00, 0x01]))]));
+        const spki = tlv(0x30, Buffer.concat([rsaAlg, tlv(0x03, Buffer.concat([Buffer.from([0x00]), rsaPub]))]));
+        const tbs = tlv(0x30, Buffer.concat([Buffer.from([0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x01, idx + 1]), sha256Rsa, issuer, validity, subject, spki, exts]));
+        const leaf = tlv(0x30, Buffer.concat([tbs, sha256Rsa, tlv(0x03, Buffer.concat([Buffer.from([0x00]), createSign("SHA256").update(tbs).sign(caKey)]))]));
+        const entry = Buffer.concat([u24(leaf.length), leaf]);
+        const msgs = [
+          serverHello,
+          hs(0x0b, Buffer.concat([u24(entry.length), entry])),
+          hs(0x0c, Buffer.concat([Buffer.from([0x03, 0x00, 0x1d, 32]), Buffer.alloc(32, 0x22), Buffer.from(c.scheme), u16(c.sig.length), c.sig])),
+          serverHelloDone,
+        ];
+        const server = createServer((sock) => {
+          sock.once("data", () => { for (const m of msgs) sock.write(rec(m)); });
+          sock.on("error", () => {});
+        });
+        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+        const tracePath = join(dir, `trace-${c.name}.log`);
+        f.settings.providers.local.base_url = `https://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+        f.save();
+        try {
+          let exited = false;
+          const child = bunSpawnFx(["ask", "--json", "--no-save", "hi"], {
+            cwd: f.workspace,
+            env: fxChildEnv({ ...f.env, SSL_CERT_FILE: caPath, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,net" }),
+            stdout: "pipe",
+            stderr: "pipe",
+          });
+          child.exited.then(() => { exited = true; });
+          const sawTlsErr = () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("err=TlsInitializationFailed");
+          await waitForCondition(() => exited || sawTlsErr(), 10000);
+          const stoppedByTest = !exited;
+          if (stoppedByTest) child.kill("SIGTERM");
+          const code = await child.exited;
+          const stderr = await new Response(child.stderr).text();
+          if (!sawTlsErr() || (!stoppedByTest && (code !== 0 || child.signalCode !== null)) || stderr.includes("panic")) {
+            failures.push(`${c.name} (${tracePath}): stopped=${stoppedByTest} code=${code} sig=${child.signalCode} saw=${sawTlsErr()} stderr=${stderr.trim()}`);
+          }
+        } finally {
+          server.close();
+        }
+      }
+      expect(failures).toEqual([]);
+    } finally {
+      f.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  test("RSA-PSS leaf with 3065-bit modulus fails TLS cleanly instead of panicking", async () => {
+    const mod = Buffer.alloc(384, 0x00);
+    mod[0] = 0x01;
+    mod[383] = 0x01;
+    const sigOne = Buffer.alloc(384, 0x00);
+    sigOne[383] = 0x01;
+    const sigNegOne = Buffer.from(mod);
+    sigNegOne[383] = 0x00;
+    await runPssModBitsCases([
+      { name: "rsa-3065-sig-one", mod, scheme: [0x08, 0x04], sig: sigOne },
+      { name: "rsa-3065-sig-neg-one", mod, scheme: [0x08, 0x04], sig: sigNegOne },
+    ]);
+  }, 60000);
+
+  test("fixed-seed RSA-PSS handshakes with mod_bits % 8 == 1 fail cleanly without panicking", async () => {
+    let state = 0x20261229;
+    const nextByte = () => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return (state >>> 24) & 0xff;
+    };
+    const sizes = [256, 384, 512];
+    const schemes: Array<[number, number]> = [[0x08, 0x04], [0x08, 0x05], [0x08, 0x06]];
+    const cases = Array.from({ length: 8 }, (_, i) => {
+      const len = sizes[i % sizes.length];
+      const mod = Buffer.from({ length: len }, () => nextByte());
+      mod[0] = 0x01;
+      mod[len - 1] |= 1;
+      const sig = i % 3 === 0 ? Buffer.from(mod) : Buffer.from({ length: len }, () => nextByte());
+      if (i % 3 === 0) sig[len - 1] -= 1;
+      else sig[0] = 0x00;
+      return { name: `seed-${i}-${len}`, mod, scheme: schemes[i % schemes.length], sig };
+    });
+    await runPssModBitsCases(cases);
   }, 120000);
 });
 
