@@ -56,6 +56,18 @@ fn menuTimeRefreshDue(active: bool, row_count: usize, now_ms: i64, last_refresh_
     return monitor.event.pollDue(now_ms, last_refresh_ms, monitor.menu.live_refresh_interval_ms);
 }
 
+noinline fn traceSchedulePermissionCheck(
+    environment: command_environment.Environment,
+    framed: bool,
+    decision: permissions.RuleDecision,
+) void {
+    debug_trace.logf(
+        "permission",
+        "event=perm_identity.schedule_check v=1 env={t} framed={} decision={t}",
+        .{ environment, framed, decision },
+    );
+}
+
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AppAgent = @FieldType(App, "main_agent");
@@ -1347,6 +1359,11 @@ pub fn Runtime(comptime App: type) type {
                         target,
                         .command_cwd,
                     ) catch return "could not check permission rules";
+                    traceSchedulePermissionCheck(
+                        fp.environment,
+                        command_environment.isExplicitPermissionCommandIdentity(command),
+                        decision,
+                    );
                     if (decision == .deny) return "permission rule now denies this monitor";
                     if (comptime @hasDecl(@TypeOf(agent.session), "snapshotPermissionState")) {
                         // Rules fx cannot read may deny this run, so it stops (`RULES.md` S1).

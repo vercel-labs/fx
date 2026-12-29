@@ -4965,7 +4965,16 @@ pub fn preparePermissionStateAction(
         var deny_keys: []const session_permission_state.RuleKey = &.{};
         if (builtin_tools_built and try isRunCommandCall(input, arena, call)) {
             const command = try runCommandContext(input, arena, call);
-            if (unprofiledCommandContext(command)) |unprofiled| deny_key = try commandStateKeyForContext(arena, unprofiled);
+            var deny_key_kind: []const u8 = "exact";
+            if (unprofiledCommandContext(command)) |unprofiled| {
+                deny_key = try commandStateKeyForContext(arena, unprofiled);
+                deny_key_kind = "legacy";
+            }
+            debug_trace.logf(
+                "permission",
+                "event=perm_identity.deny_key v=1 env={t} placement={t} kind={s}",
+                .{ command.environment, command.placement, deny_key_kind },
+            );
             deny_keys = try savedRunDenyKeys(arena, command);
         }
         return .{
@@ -5507,6 +5516,11 @@ fn commandPermissionTarget(
     const identity = try commandStateIdentity(
         arena,
         context,
+    );
+    debug_trace.logf(
+        "permission",
+        "event=perm_identity.target v=1 env={t} explicit={}",
+        .{ context.environment, command_environment.isExplicitPermissionCommandIdentity(identity) },
     );
     return permissions.commandTarget(arena, context.resolved_cwd, identity);
 }
