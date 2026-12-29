@@ -89,6 +89,8 @@ const mcp_health = @import("../mcp/health.zig");
 const mcp_host = @import("../mcp_host/host.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const fmt_rt = @import("../shared/fmt_rt.zig");
+const mem_utils = @import("../shared/mem_utils.zig");
 const display_width = @import("../shared/display_width.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
@@ -153,7 +155,7 @@ const UpgradeRelaunch = struct {
     previous_revision: ?[]u8 = null,
 
     pub fn deinit(self: *UpgradeRelaunch, alloc: Allocator) void {
-        if (self.previous_revision) |revision| alloc.free(revision);
+        if (self.previous_revision) |revision| mem_utils.free(alloc, revision);
         self.* = undefined;
     }
 };
@@ -175,7 +177,7 @@ pub const ResumeTarget = union(enum) {
     pub fn deinit(self: *ResumeTarget, alloc: Allocator) void {
         switch (self.*) {
             .remembered, .pick, .last => {},
-            .id, .folder => |value| alloc.free(value),
+            .id, .folder => |value| mem_utils.free(alloc, value),
         }
         self.* = undefined;
     }
@@ -221,17 +223,17 @@ pub const LaunchModifiers = struct {
 
     pub fn deinit(self: *LaunchModifiers, alloc: Allocator) void {
         freeArgs(alloc, self.relaunch_args);
-        if (self.context_limit_overrides.len > 0) alloc.free(self.context_limit_overrides);
-        if (self.tool_placement_overrides.len > 0) alloc.free(self.tool_placement_overrides);
-        for (self.additional_directories) |path| alloc.free(path);
-        if (self.additional_directories.len > 0) alloc.free(self.additional_directories);
-        if (self.model_override) |model| alloc.free(model);
+        if (self.context_limit_overrides.len > 0) mem_utils.free(alloc, self.context_limit_overrides);
+        if (self.tool_placement_overrides.len > 0) mem_utils.free(alloc, self.tool_placement_overrides);
+        for (self.additional_directories) |path| mem_utils.free(alloc, path);
+        if (self.additional_directories.len > 0) mem_utils.free(alloc, self.additional_directories);
+        if (self.model_override) |model| mem_utils.free(alloc, model);
         if (self.provider_order_override) |order| provider_order.free(alloc, order);
-        if (self.profile_name) |name| alloc.free(name);
-        if (self.control_dir) |dir| alloc.free(dir);
+        if (self.profile_name) |name| mem_utils.free(alloc, name);
+        if (self.control_dir) |dir| mem_utils.free(alloc, dir);
         if (self.control_key_input) |input| {
             std.crypto.secureZero(u8, input);
-            alloc.free(input);
+            mem_utils.free(alloc, input);
         }
         self.* = .{};
     }
@@ -269,8 +271,8 @@ fn parseProviderOrderFlag(alloc: Allocator, raw: []const u8, previous: ?[][]cons
 
 /// Frees argv words that `LaunchModifiers.relaunch_args` owns.
 pub fn freeArgs(alloc: Allocator, args: []const []u8) void {
-    for (args) |arg| alloc.free(arg);
-    if (args.len > 0) alloc.free(args);
+    for (args) |arg| mem_utils.free(alloc, arg);
+    if (args.len > 0) mem_utils.free(alloc, args);
 }
 
 /// A copy of `args` that `freeArgs` frees. Caller owns it.
@@ -279,8 +281,8 @@ pub fn dupeArgs(alloc: Allocator, args: []const []const u8) ![][]u8 {
     const copy = try alloc.alloc([]u8, args.len);
     var filled: usize = 0;
     errdefer {
-        for (copy[0..filled]) |arg| alloc.free(arg);
-        alloc.free(copy);
+        for (copy[0..filled]) |arg| mem_utils.free(alloc, arg);
+        mem_utils.free(alloc, copy);
     }
     for (args) |arg| {
         copy[filled] = try alloc.dupe(u8, arg);
@@ -298,12 +300,12 @@ fn relaunchWord(alloc: Allocator, name: []const u8, value: ?[]const u8, add_dir:
     const text = value orelse return alloc.dupe(u8, name);
     if (add_dir) {
         if (io_mod.realpathAlloc(alloc, text)) |canonical| {
-            defer alloc.free(canonical);
+            defer mem_utils.free(alloc, canonical);
             return std.mem.concat(alloc, u8, &.{ name, "=", canonical });
         } else |err| if (err == error.OutOfMemory) return err;
         if (!std.Io.Dir.path.isAbsolute(text)) if (launch_folder) |folder| {
             const absolute = try std.Io.Dir.path.join(alloc, &.{ folder, text });
-            defer alloc.free(absolute);
+            defer mem_utils.free(alloc, absolute);
             return std.mem.concat(alloc, u8, &.{ name, "=", absolute });
         };
     }
@@ -334,11 +336,11 @@ pub const InteractiveLaunch = struct {
     initial_prompt: ?[]u8 = null,
 
     pub fn deinit(self: *InteractiveLaunch, alloc: Allocator) void {
-        if (self.resume_refusal) |reason| alloc.free(reason);
+        if (self.resume_refusal) |reason| mem_utils.free(alloc, reason);
         if (self.requested_resume) |*target| target.deinit(alloc);
         if (self.upgrade_relaunch) |*relaunch| relaunch.deinit(alloc);
         self.modifiers.deinit(alloc);
-        if (self.initial_prompt) |prompt| alloc.free(prompt);
+        if (self.initial_prompt) |prompt| mem_utils.free(alloc, prompt);
         self.* = undefined;
     }
 };
@@ -557,7 +559,7 @@ const SessionDetailTarget = union(enum) {
     fn deinit(self: *SessionDetailTarget, alloc: Allocator) void {
         switch (self.*) {
             .last, .current => {},
-            .id => |value| alloc.free(value),
+            .id => |value| mem_utils.free(alloc, value),
         }
         self.* = undefined;
     }
@@ -580,7 +582,7 @@ const SessionRecoveryOptions = struct {
     session_id: []u8,
 
     fn deinit(self: *SessionRecoveryOptions, alloc: Allocator) void {
-        alloc.free(self.session_id);
+        mem_utils.free(alloc, self.session_id);
         self.* = undefined;
     }
 };
@@ -593,7 +595,7 @@ const SessionForkTarget = union(enum) {
     fn deinit(self: *SessionForkTarget, alloc: Allocator) void {
         switch (self.*) {
             .last => {},
-            .id => |value| alloc.free(value),
+            .id => |value| mem_utils.free(alloc, value),
         }
         self.* = undefined;
     }
@@ -625,7 +627,7 @@ const WorkflowOptions = struct {
 
     fn deinit(self: *WorkflowOptions, alloc: Allocator) void {
         self.agent.deinit(alloc);
-        alloc.free(self.context);
+        mem_utils.free(alloc, self.context);
     }
 };
 
@@ -659,10 +661,10 @@ fn applyAgentFlag(
 
 fn writeBadAgentValue(alloc: Allocator, deps: RunDeps, command: []const u8, bad: BadAgentValue) !void {
     const message = if (bad.rule) |rule|
-        try alloc.print("fx {s}: {s}\n", .{ command, rule })
+        try fmt_rt.allocPrint(alloc, "fx {s}: {s}\n", .{ command, rule })
     else
         try alloc.print("fx {s}: invalid value for {s}: {f}\n", .{ command, bad.flag, text_utils.terminalSafe(bad.value) });
-    defer alloc.free(message);
+    defer mem_utils.free(alloc, message);
     try writeStderr(deps, message);
 }
 
@@ -963,7 +965,7 @@ fn writeLaunchWordProblem(
     switch (err) {
         error.PrintFlagUseAsk => {
             const flag = if (std.mem.findScalar(u8, word, '=')) |at| word[0..at] else word;
-            try writer.print("fx: {s} isn't an fx flag; to run one request and exit, use fx ask ", .{flag});
+            try fmt_rt.print(writer, "fx: {s} isn't an fx flag; to run one request and exit, use fx ask ", .{flag});
             if (printFlagPrompt(remaining)) |prompt| {
                 try writer.print("\"{f}\"\n", .{text_utils.terminalSafe(prompt)});
             } else {
@@ -973,7 +975,7 @@ fn writeLaunchWordProblem(
         error.UnknownCommandTypo => {
             try writer.print("fx: unknown command {f}", .{text_utils.terminalSafe(word)});
             if (launchWordSuggestion(command_catalog, word)) |suggestion| {
-                try writer.print(" (did you mean {s}?)", .{suggestion});
+                try fmt_rt.print(writer, " (did you mean {s}?)", .{suggestion});
             }
             try writer.writeAll("\n");
         },
@@ -1179,7 +1181,7 @@ pub fn parseInteractiveLaunch(
                 const before = args[0 .. args.len - effective_args.len];
                 const after = resume_line[head_len..];
                 const line = try alloc.alloc([:0]const u8, before.len + after.len);
-                defer alloc.free(line);
+                defer mem_utils.free(alloc, line);
                 @memcpy(line[0..before.len], before);
                 @memcpy(line[before.len..], after);
                 var launch = parseLaunchFlags(alloc, line, .around_prompt) catch |err| {
@@ -1569,7 +1571,7 @@ fn runNoConfigIfRequestedWithDeps(
 
 fn writeCommandHelp(alloc: Allocator, catalog: CommandCatalog, deps: RunDeps, kind: TopLevelKind) !void {
     const text = try command_specs.renderTopLevelCommandHelp(alloc, catalog, kind);
-    defer alloc.free(text);
+    defer mem_utils.free(alloc, text);
     try writeStdout(deps, text);
 }
 
@@ -1593,7 +1595,7 @@ const CliTeamValidationContext = struct {
     hangup_watch: *StdoutHangupWatch,
 
     fn deinit(self: *CliTeamValidationContext) void {
-        if (self.unanswered) |value| self.alloc.free(value.slug);
+        if (self.unanswered) |value| mem_utils.free(self.alloc, value.slug);
         self.unanswered = null;
     }
 };
@@ -1646,7 +1648,7 @@ fn saveTeamsLoginChoice(alloc: Allocator, deps: RunDeps) !bool {
 /// Whether AI Gateway is the saved provider with a model for it.
 fn gatewayReadyForTeams(alloc: Allocator, cfg: Config) bool {
     const workspace_root = io_mod.realpathAlloc(alloc, ".") catch return false;
-    defer alloc.free(workspace_root);
+    defer mem_utils.free(alloc, workspace_root);
     var settings = config_runtime.loadMergedSettings(alloc, workspace_root) catch return false;
     defer settings.deinit(alloc);
     const provider: model_provider.ProviderId = settings.provider orelse .gateway;
@@ -1686,7 +1688,7 @@ fn validateCliTeamCredential(
                 .settled => |state| switch (state) {
                     .busy => |busy| result: {
                         const slug = try context.alloc.dupe(u8, candidate.team_slug orelse candidate.team_id orelse "");
-                        if (context.unanswered) |old| context.alloc.free(old.slug);
+                        if (context.unanswered) |old| mem_utils.free(context.alloc, old.slug);
                         context.unanswered = .{ .status = busy.http_status, .slug = slug };
                         break :result if (context.gateway_ready) .accepted else .unanswered;
                     },
@@ -1717,11 +1719,12 @@ fn writeProviderActivationError(
     caller: ProviderActivationCaller,
     detail: []const u8,
 ) !void {
-    const message = try alloc.print(
+    const message = try fmt_rt.allocPrint(
+        alloc,
         "{s}: {s}\n",
         .{ if (caller == .provider_login) "fx login" else "fx provider", detail },
     );
-    defer alloc.free(message);
+    defer mem_utils.free(alloc, message);
     try writeStderr(deps, message);
 }
 
@@ -1737,7 +1740,7 @@ const TokenPassLoginNotice = struct {
     line: ?[]u8 = null,
 
     fn deinit(self: *TokenPassLoginNotice, alloc: Allocator) void {
-        if (self.line) |line| alloc.free(line);
+        if (self.line) |line| mem_utils.free(alloc, line);
         self.* = .{};
     }
 };
@@ -1746,7 +1749,7 @@ const ProviderSwitchLoginNotice = struct {
     line: ?[]u8 = null,
 
     fn deinit(self: *ProviderSwitchLoginNotice, alloc: Allocator) void {
-        if (self.line) |line| alloc.free(line);
+        if (self.line) |line| mem_utils.free(alloc, line);
         self.* = .{};
     }
 
@@ -1882,7 +1885,7 @@ fn activateProviderSelection(
             else => return err,
         }
         const detail = try auth_runtime.preparationFailureText(alloc, target, err);
-        defer alloc.free(detail);
+        defer mem_utils.free(alloc, detail);
         try writeProviderActivationError(alloc, deps, caller, detail);
         return false;
     };
@@ -1894,7 +1897,7 @@ fn activateProviderSelection(
 /// refuses. Without a working directory the command goes on without one.
 fn configureCommandTrace(alloc: Allocator) void {
     const workspace_root = io_mod.realpathAlloc(alloc, ".") catch return;
-    defer alloc.free(workspace_root);
+    defer mem_utils.free(alloc, workspace_root);
     debug_trace.configureFromEnv(alloc, workspace_root);
 }
 
@@ -1958,7 +1961,7 @@ fn writeProviderLoginFailure(alloc: Allocator, deps: RunDeps, provider: model_pr
     const failure = auth_runtime.classifyCredentialFailure(provider_catalog.find(provider).login_source, err);
     if (failure.reason == .invalid_storage or failure.reason == .persistence_uncertain) {
         const detail = try auth_runtime.preparationFailureText(alloc, provider, err);
-        defer alloc.free(detail);
+        defer mem_utils.free(alloc, detail);
         try writeProviderActivationError(alloc, deps, caller, detail);
         return;
     }
@@ -1972,8 +1975,8 @@ fn writeProviderLoginFailure(alloc: Allocator, deps: RunDeps, provider: model_pr
     if (known) |detail| return writeProviderActivationError(alloc, deps, caller, detail);
     const reason = auth_runtime.signInFailureReason(failure.source, err) orelse
         return writeProviderActivationError(alloc, deps, caller, "failed to sign in");
-    const detail = try alloc.print("failed to sign in: {s}", .{reason});
-    defer alloc.free(detail);
+    const detail = try fmt_rt.allocPrint(alloc, "failed to sign in: {s}", .{reason});
+    defer mem_utils.free(alloc, detail);
     try writeProviderActivationError(alloc, deps, caller, detail);
 }
 
@@ -2128,10 +2131,10 @@ fn activateProviderSelectionFallible(
     out_switch_notice: ?*ProviderSwitchLoginNotice,
 ) !bool {
     const workspace_root = try io_mod.realpathAlloc(alloc, ".");
-    defer alloc.free(workspace_root);
+    defer mem_utils.free(alloc, workspace_root);
     var settings = config_runtime.loadMergedSettings(alloc, workspace_root) catch |err| {
         const message = try config_runtime.configuredProviderMessage(alloc, err);
-        defer if (message) |text| alloc.free(text);
+        defer if (message) |text| mem_utils.free(alloc, text);
         try writeProviderActivationError(alloc, deps, caller, message orelse "could not load settings");
         debug_trace.logf("config", "provider selection settings load failed err={s}", .{@errorName(err)});
         return false;
@@ -2142,7 +2145,7 @@ fn activateProviderSelectionFallible(
         const bound = target.bind(settings.providers orelse .{}) catch |err| switch (err) {
             error.UnknownConfiguredProvider => {
                 const detail = try config_runtime.unknownProviderMessage(alloc, target.label());
-                defer alloc.free(detail);
+                defer mem_utils.free(alloc, detail);
                 try writeProviderActivationError(alloc, deps, caller, detail);
                 // A name fx doesn't know is a bad argument, so the caller
                 // exits as a usage error.
@@ -2166,8 +2169,8 @@ fn activateProviderSelectionFallible(
             },
             .outcome => {},
         }
-        const message = try alloc.print("Provider set to {s}.\n", .{bound.label()});
-        defer alloc.free(message);
+        const message = try fmt_rt.allocPrint(alloc, "Provider set to {s}.\n", .{bound.label()});
+        defer mem_utils.free(alloc, message);
         if (caller == .provider_command) try writeStdout(deps, message);
         return true;
     }
@@ -2321,7 +2324,8 @@ fn activateProviderSelectionFallible(
             debug_trace.logf("catalog", "provider selection catalog failed provider={s} category={s} http_status={d}", .{ @tagName(target), @tagName(failure.failure.category), http_status });
             // A lost connection keeps its own words, which scripts may match.
             const detail = if (failure.failure.category == .transport)
-                try alloc.print(
+                try fmt_rt.allocPrint(
+                    alloc,
                     "couldn't connect to {s} to load the target model catalog; check your network connection or firewall",
                     .{model_catalog.serviceName(target)},
                 )
@@ -2330,7 +2334,7 @@ fn activateProviderSelectionFallible(
                     .surface = .cli,
                     .source = if (cfg.auth_mode == .host_managed) .host_managed else credential.?.source,
                 });
-            defer alloc.free(detail);
+            defer mem_utils.free(alloc, detail);
             try writeProviderActivationError(alloc, deps, caller, detail);
             return false;
         },
@@ -2497,7 +2501,7 @@ fn writeOlderPlacementWarning(alloc: Allocator, deps: RunDeps, overrides: []cons
     const words = config_runtime.tool_placement.olderWordsOf(overrides);
     if (words.count() == 0) return;
     var line: std.Io.Writer.Allocating = .init(alloc);
-    defer line.deinit();
+    defer mem_utils.deinit_writer_allocating(&line);
     try line.writer.writeAll("fx: --tool-placement: ");
     try config_runtime.tool_placement.writeCommandLineWarning(&line.writer, words, command_specs.old_spelling_removal);
     try line.writer.writeByte('\n');
@@ -3755,11 +3759,12 @@ fn runPasteSetup(
         };
     }
 
-    const message = try alloc.print(
+    const message = try fmt_rt.allocPrint(
+        alloc,
         "Saved API key to {s}.\n",
         .{secret_store.backendLabel()},
     );
-    defer alloc.free(message);
+    defer mem_utils.free(alloc, message);
     try writeStdout(deps, message);
     return true;
 }
@@ -3768,14 +3773,14 @@ fn runPasteSetup(
 /// the file in its place, which fx never replaces.
 fn writeKeyNotSaved(alloc: Allocator, deps: RunDeps, command: []const u8, refusal: ?[]const u8) !void {
     const why = refusal orelse return writePasteFailure(alloc, deps, command, "API key was not saved");
-    const detail = try alloc.print("API key was not saved. {s}", .{why});
-    defer alloc.free(detail);
+    const detail = try fmt_rt.allocPrint(alloc, "API key was not saved. {s}", .{why});
+    defer mem_utils.free(alloc, detail);
     try writePasteFailure(alloc, deps, command, detail);
 }
 
 fn writePasteFailure(alloc: Allocator, deps: RunDeps, command: []const u8, problem: []const u8) !void {
-    const message = try alloc.print("{s}: {s}\n", .{ command, problem });
-    defer alloc.free(message);
+    const message = try fmt_rt.allocPrint(alloc, "{s}: {s}\n", .{ command, problem });
+    defer mem_utils.free(alloc, message);
     try writeStderr(deps, message);
 }
 
@@ -3873,14 +3878,14 @@ fn runLoginCommand(alloc: Allocator, cfg: Config, deps: RunDeps, rest: []const [
     }
     // Preserve the original `fx login` behavior for scripts and users.
     var kept_text: ?[]u8 = null;
-    defer if (kept_text) |text| alloc.free(text);
+    defer if (kept_text) |text| mem_utils.free(alloc, text);
     runProviderLoginWatched(alloc, cfg, login_provider, &kept_text) catch |err| {
         if (isTerminalOrOutputGone(err)) return err;
         // A Ctrl+C during the team check kept the saved login.
         if (err == error.Interrupted) return .{ .handled_exit = 130 };
         if (err == error.NewLoginKept) {
-            const line = try alloc.print("fx login: {s}\n", .{kept_text orelse "fx kept your earlier login."});
-            defer alloc.free(line);
+            const line = try fmt_rt.allocPrint(alloc, "fx login: {s}\n", .{kept_text orelse "fx kept your earlier login."});
+            defer mem_utils.free(alloc, line);
             try writeStderr(deps, line);
             return .handled_failure;
         }
@@ -3950,7 +3955,7 @@ fn runGooglePlanLogin(alloc: Allocator, cfg: Config, deps: RunDeps) !RunResult {
         },
         else => return try handleGoogleLoginError(alloc, deps, err),
     };
-    defer alloc.free(email);
+    defer mem_utils.free(alloc, email);
 
     var switch_notice: ProviderSwitchLoginNotice = .{};
     defer switch_notice.deinit(alloc);
@@ -3967,7 +3972,7 @@ fn runGooglePlanLogin(alloc: Allocator, cfg: Config, deps: RunDeps) !RunResult {
     try retryKeptSignOutsWatched(alloc, cfg, deps, .google);
 
     const line = try alloc.print("Google AI Ultra plan connected ({f}).\n", .{text_utils.terminalSafe(email)});
-    defer alloc.free(line);
+    defer mem_utils.free(alloc, line);
     try writeStdout(deps, line);
     try writeStdout(
         deps,
@@ -4113,8 +4118,8 @@ fn runGeminiPasteSetup(alloc: Allocator, deps: RunDeps, command: []const u8) !bo
     }
 
     const label = if (stored_interactively) gemini_api_key.keychain_label else gemini_api_key.backendLabel();
-    const message = try alloc.print("Saved Gemini API key to {s}.\n", .{label});
-    defer alloc.free(message);
+    const message = try fmt_rt.allocPrint(alloc, "Saved Gemini API key to {s}.\n", .{label});
+    defer mem_utils.free(alloc, message);
     try writeStdout(deps, message);
     return true;
 }
@@ -4129,8 +4134,8 @@ fn writeGeminiKeyDeleteFailure(alloc: Allocator, deps: RunDeps) !void {
         try writeStderr(deps, "fx logout: failed to durably remove saved Gemini API key\n");
         return;
     };
-    const line = try alloc.print("fx logout: kept the saved Gemini API key. {s}\n", .{why});
-    defer alloc.free(line);
+    const line = try fmt_rt.allocPrint(alloc, "fx logout: kept the saved Gemini API key. {s}\n", .{why});
+    defer mem_utils.free(alloc, line);
     try writeStderr(deps, line);
 }
 
@@ -4319,18 +4324,18 @@ fn writeConfigDiagnostics(
         const note = diagnostic.note();
         if (note == null and !diagnostic.reportAtStartup()) continue;
         var notice_writer: std.Io.Writer.Allocating = .init(alloc);
-        defer notice_writer.deinit();
+        defer mem_utils.deinit_writer_allocating(&notice_writer);
         if (note) |text| {
             // The same label `fx ask` and the TUI give this diagnostic.
             const label: []const u8 = if (diagnostic.isWarning()) "warning" else "note";
-            try notice_writer.writer.print("fx: {s}: {s}", .{ label, text });
+            try fmt_rt.print(&notice_writer.writer, "fx: {s}: {s}", .{ label, text });
         } else {
             try notice_writer.writer.writeAll("fx: ");
             try config_runtime.writeDiagnosticLine(&notice_writer.writer, diagnostic);
         }
         try notice_writer.writer.writeByte('\n');
         const notice = try notice_writer.toOwnedSlice();
-        defer alloc.free(notice);
+        defer mem_utils.free(alloc, notice);
         try writeStderr(deps, notice);
     }
 }
@@ -4365,7 +4370,7 @@ fn writeRenderedJsonLine(alloc: Allocator, deps: RunDeps, fixed_buffer: []u8, pa
     renderJsonLinePayload(&writer, payload) catch |err| switch (err) {
         error.WriteFailed => {
             var out: std.Io.Writer.Allocating = .init(alloc);
-            defer out.deinit();
+            defer mem_utils.deinit_writer_allocating(&out);
             try renderJsonLinePayload(&out.writer, payload);
             return writeJsonLine(deps, out.writer.buffered());
         },
@@ -4508,13 +4513,13 @@ fn runTopLevelHook(alloc: Allocator, rest: []const [:0]const u8, deps: RunDeps) 
         return printHookRun(alloc, deps, rest, false, "", agent_is_fx);
     }
     const workspace_root = try io_mod.realpathAlloc(alloc, ".");
-    defer alloc.free(workspace_root);
+    defer mem_utils.free(alloc, workspace_root);
     debug_trace.configureFromEnv(alloc, workspace_root);
     // The same loader and the same `experimental.hooks` value `fx status` reads. Unlike the startup state
     // loader, it has no guard for a rejected profile, so a malformed file is a diagnostic, not a failure.
     var detailed = deps.load_hook_settings(alloc, workspace_root) catch |err| {
         const line = try alloc.print("fx hook: could not read settings: {f}\n", .{error_words.of(err)});
-        defer alloc.free(line);
+        defer mem_utils.free(alloc, line);
         try writeStderr(deps, line);
         return .handled_failure;
     };
@@ -4533,9 +4538,9 @@ fn printHookRun(
     agent_is_fx: bool,
 ) !RunResult {
     var stdout_text: std.Io.Writer.Allocating = .init(alloc);
-    defer stdout_text.deinit();
+    defer mem_utils.deinit_writer_allocating(&stdout_text);
     var stderr_text: std.Io.Writer.Allocating = .init(alloc);
-    defer stderr_text.deinit();
+    defer mem_utils.deinit_writer_allocating(&stderr_text);
     // A signal ends the hook group too (RULES D7). Only this command-line path installs the handlers: the TUI runs the same
     // verbs on its job thread, and a handler there would replace the TUI's own signal closer (RULES P2).
     const code = blk: {
@@ -4665,11 +4670,11 @@ fn runMcpVerbs(alloc: Allocator, rest: []const [:0]const u8, cfg: Config, deps: 
         return .handled_failure;
     };
     const workspace_root = try io_mod.realpathAlloc(alloc, ".");
-    defer alloc.free(workspace_root);
+    defer mem_utils.free(alloc, workspace_root);
     // `FX_TRACE` and `FX_TRACE_LOG` keep a trace here, as in the shell.
     debug_trace.configureFromEnv(alloc, workspace_root);
     const args = try alloc.alloc([]const u8, rest.len);
-    defer alloc.free(args);
+    defer mem_utils.free(alloc, args);
     for (rest, args) |r, *a| a.* = r;
     var out_buffer: [1024]u8 = undefined;
     var err_buffer: [512]u8 = undefined;
@@ -5157,17 +5162,19 @@ fn writeMcpProfileWarning(
     warning: mcp_contract.ProfileConfigWarning,
 ) !void {
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try out.writer.print(
+    defer mem_utils.deinit_writer_allocating(&out);
+    try fmt_rt.print(
+        &out.writer,
         "fx: {s}/mcp.json warning: {s}",
         .{ profile_paths.displayRoot(), @tagName(warning.cause) },
     );
     if (warning.key()) |key| {
         var encoded = try text_utils.encodeTerminalSafe(alloc, key, 128);
         defer encoded.deinit(alloc);
-        try out.writer.print(" key={s}", .{encoded.bytes});
+        try fmt_rt.print(&out.writer, " key={s}", .{encoded.bytes});
     }
-    try out.writer.print(
+    try fmt_rt.print(
+        &out.writer,
         " additional_matches={d}\n",
         .{warning.additional_matches},
     );
@@ -5185,7 +5192,7 @@ fn writeUsageOrJsonError(
 ) !void {
     if (argsContainJson(usage_kind, args)) {
         if (try flagProblem(alloc, usage_kind, args)) |problem| {
-            defer alloc.free(problem);
+            defer mem_utils.free(alloc, problem);
             return writeJsonCommandFailure(alloc, deps, output_kind, err, problem);
         }
         try writeCommandFailure(alloc, deps, output_kind, err, .json);
@@ -5221,7 +5228,7 @@ fn parsedOptions(kind: TopLevelKind) ?command_specs.PackedOptionList {
 /// Writes `fx <command>: <problem>` when `flagProblem` finds one.
 fn writeFlagFailure(alloc: Allocator, deps: RunDeps, kind: TopLevelKind, args: anytype) !void {
     const problem = try flagProblem(alloc, kind, args) orelse return;
-    defer alloc.free(problem);
+    defer mem_utils.free(alloc, problem);
     try writeStderrLine(alloc, deps, "fx {s}: ", @tagName(kind));
     try writeStderr(deps, problem);
     try writeStderr(deps, "\n");
@@ -5234,7 +5241,7 @@ fn flagProblem(alloc: Allocator, kind: TopLevelKind, args: anytype) !?[]u8 {
     const docs = parsedOptions(kind) orelse return null;
     const parser = commandParser(kind, docs, args);
     var writer: std.Io.Writer.Allocating = .init(alloc);
-    defer writer.deinit();
+    defer mem_utils.deinit_writer_allocating(&writer);
     if (cli_flags.failureOf(parser)) |failure| {
         try failure.write(&writer.writer);
         switch (kind) {
@@ -5308,7 +5315,7 @@ fn writeWorkspaceCommandError(
 
     const message = output_contracts.workspaceErrorMessage(err) orelse "invalid arguments";
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     try out.writer.writeAll("{\"kind\":\"workspace\",\"error\":");
     try text_utils.writeJsonCompact(message, &out.writer);
     try out.writer.writeAll(",\"code\":");
@@ -5336,7 +5343,7 @@ fn writeWorkspaceIndeterminateError(
     }
 
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     try out.writer.writeAll("{\"kind\":\"workspace\",\"error\":");
     try text_utils.writeJsonCompact(message, &out.writer);
     try out.writer.writeAll(",\"code\":\"SettingsCommitIndeterminate\"}");
@@ -5450,14 +5457,15 @@ fn modelDetails(
 fn modelListFailureMessage(alloc: Allocator, failure: model_catalog.Failure, provider: model_provider.ProviderId) Allocator.Error![]u8 {
     if (failure.category == .transport) {
         if (provider == .gateway) if (gateway_endpoint.baseUrl()) |base| if (gateway_endpoint.unreachableText(base)) |text| {
-            return alloc.print("could not list models: {s}", .{text});
+            return fmt_rt.allocPrint(alloc, "could not list models: {s}", .{text});
         };
-        return alloc.print(
+        return fmt_rt.allocPrint(
+            alloc,
             "could not list models: couldn't connect to {s}; check your network connection or firewall",
             .{model_catalog.serviceName(provider)},
         );
     }
-    return alloc.print("could not list models: {s}", .{catalogFailureDetail(failure)});
+    return fmt_rt.allocPrint(alloc, "could not list models: {s}", .{catalogFailureDetail(failure)});
 }
 
 fn catalogFailureDetail(failure: model_catalog.Failure) []const u8 {
@@ -5510,7 +5518,7 @@ fn writeJsonCommandFailureCode(
         .message = message,
         .code = code,
     }).renderJson(alloc);
-    defer alloc.free(json);
+    defer mem_utils.free(alloc, json);
     try writeJsonLine(deps, json);
 }
 
@@ -5565,7 +5573,7 @@ fn writeSessionSummary(
     format: output_contracts.OutputFormat,
 ) !RunResult {
     const text = try (output_contracts.SessionSummarySnapshot{ .summary = summary }).render(alloc, format);
-    defer alloc.free(text);
+    defer mem_utils.free(alloc, text);
     try writeFormattedOutput(deps, text, format);
     return .handled_success;
 }
@@ -5579,7 +5587,7 @@ fn writeSessionDetail(
     address: ?[]const u8,
 ) !RunResult {
     const text = try (output_contracts.SessionDetailSnapshot{ .state = state, .tail = tail, .address = address }).render(alloc, format);
-    defer alloc.free(text);
+    defer mem_utils.free(alloc, text);
     try writeFormattedOutput(deps, text, format);
     return .handled_success;
 }
@@ -5591,7 +5599,7 @@ fn writeSessionRecovery(
     format: output_contracts.OutputFormat,
 ) !RunResult {
     const text = try (output_contracts.SessionRecoverySnapshot{ .result = result }).render(alloc, format);
-    defer alloc.free(text);
+    defer mem_utils.free(alloc, text);
     try writeFormattedOutput(deps, text, format);
     return if (result.status == .recovered) .handled_success else .handled_failure;
 }
@@ -5603,7 +5611,7 @@ fn writeSessionFork(
     format: output_contracts.OutputFormat,
 ) !RunResult {
     const text = try (output_contracts.SessionForkSnapshot{ .result = result }).render(alloc, format);
-    defer alloc.free(text);
+    defer mem_utils.free(alloc, text);
     try writeFormattedOutput(deps, text, format);
     return .handled_success;
 }
@@ -5668,8 +5676,8 @@ fn writeLivePagingError(
     flag: []const u8,
     format: output_contracts.OutputFormat,
 ) !void {
-    const message = try alloc.print("--live lists every live session, so it takes no {s}", .{flag});
-    defer alloc.free(message);
+    const message = try fmt_rt.allocPrint(alloc, "--live lists every live session, so it takes no {s}", .{flag});
+    defer mem_utils.free(alloc, message);
     if (format == .json) return writeJsonCommandFailure(alloc, deps, "sessions", error.InvalidLocalSurfaceArgs, message);
     try writeStderrLine(alloc, deps, "fx sessions: {s}\n", message);
     try writeTopLevelUsage(command_catalog, deps, .sessions);
@@ -5703,7 +5711,7 @@ test "sessions convert reads its flags through the shared parser" {
 fn runSessionConvert(alloc: Allocator, deps: RunDeps, format: output_contracts.OutputFormat) !RunResult {
     // Each conversion is traced (`[convert]`), as an open's is.
     const workspace_root = try io_mod.realpathAlloc(alloc, ".");
-    defer alloc.free(workspace_root);
+    defer mem_utils.free(alloc, workspace_root);
     debug_trace.configureFromEnv(alloc, workspace_root);
     var store = session_adapter.Store.openFromEnv(alloc) catch |err| {
         try writeLookupFailure(alloc, deps, "sessions", session_adapter.commandError(err), format);
@@ -5716,12 +5724,12 @@ fn runSessionConvert(alloc: Allocator, deps: RunDeps, format: output_contracts.O
     };
     defer report.deinit(alloc);
     const skipped = try alloc.alloc(output_contracts.SessionConvertSnapshot.Skipped, report.skipped.items.len);
-    defer alloc.free(skipped);
+    defer mem_utils.free(alloc, skipped);
     for (report.skipped.items, skipped) |from, *to| to.* = .{ .id = from.id, .code = from.code, .reason = from.reason };
     const left_out = try alloc.alloc(output_contracts.SessionConvertSnapshot.LeftOut, report.left_out.items.len);
-    defer alloc.free(left_out);
+    defer mem_utils.free(alloc, left_out);
     var reasons = std.heap.ArenaAllocator.init(alloc);
-    defer reasons.deinit();
+    defer mem_utils.deinit_arena(reasons);
     for (report.left_out.items, left_out) |from, *to| to.* = .{
         .id = from.id,
         .member = from.file.member,
@@ -5732,7 +5740,7 @@ fn runSessionConvert(alloc: Allocator, deps: RunDeps, format: output_contracts.O
         .limit = session_adapter.ConvertReport.file_limit_bytes,
     };
     const kept = try alloc.alloc(output_contracts.SessionConvertSnapshot.Kept, report.kept_children.len);
-    defer alloc.free(kept);
+    defer mem_utils.free(alloc, kept);
     for (report.kept_children, kept) |from, *to| to.* = .{ .id = from.id, .reason = from.reason };
     const snapshot: output_contracts.SessionConvertSnapshot = .{
         .converted = report.converted,
@@ -5743,7 +5751,7 @@ fn runSessionConvert(alloc: Allocator, deps: RunDeps, format: output_contracts.O
         .kept = kept,
     };
     const text = try snapshot.render(alloc, format);
-    defer alloc.free(text);
+    defer mem_utils.free(alloc, text);
     try writeFormattedOutput(deps, text, format);
     return if (skipped.len == 0) .handled_success else .handled_failure;
 }
@@ -5767,7 +5775,7 @@ fn runSessionDetail(
     switch (target) {
         .last => {
             const workspace_root = try io_mod.realpathAlloc(alloc, ".");
-            defer alloc.free(workspace_root);
+            defer mem_utils.free(alloc, workspace_root);
             var page = session_adapter.listPage(&store, alloc, workspace_root, null, 1) catch |err| {
                 try writeLookupFailure(alloc, deps, "session", session_adapter.commandError(err), format);
                 return .handled_failure;
@@ -5797,7 +5805,7 @@ fn runSessionDetail(
                 try writeLookupFailure(alloc, deps, "session", error.NotInFxSession, format);
                 return .handled_failure;
             };
-            defer alloc.free(id);
+            defer mem_utils.free(alloc, id);
             return writeTargetDetail(alloc, deps, &store, id, format, tail);
         },
         .id => |id| return writeTargetDetail(alloc, deps, &store, id, format, tail),
@@ -5854,7 +5862,7 @@ fn writeAgentDetail(
     tail: ?usize,
 ) !RunResult {
     var arena = std.heap.ArenaAllocator.init(alloc);
-    defer arena.deinit();
+    defer mem_utils.deinit_arena(arena);
     const lookup = session_adapter.resolveAgent(store, arena.allocator(), address) catch |err| {
         try writeSessionDetailFailure(alloc, deps, target, session_adapter.commandError(err), store.problem.text(), format);
         return .handled_failure;
@@ -5884,7 +5892,7 @@ fn writeAgentAddressInvalid(
     format: output_contracts.OutputFormat,
 ) !void {
     var message: std.Io.Writer.Allocating = .init(alloc);
-    defer message.deinit();
+    defer mem_utils.deinit_writer_allocating(&message);
     try problem.describe(&message.writer, text);
     if (format == .json) return writeJsonCommandFailureCode(alloc, deps, "session", "InvalidAgentAddress", message.written());
     try writeStderrLine(alloc, deps, "fx session: {s}\n", message.written());
@@ -5901,8 +5909,8 @@ fn writeAgentMissing(
     format: output_contracts.OutputFormat,
 ) !void {
     var message: std.Io.Writer.Allocating = .init(alloc);
-    defer message.deinit();
-    try message.writer.print("session {s} has no agent named {s}; ", .{ parent, name });
+    defer mem_utils.deinit_writer_allocating(&message);
+    try fmt_rt.print(&message.writer, "session {s} has no agent named {s}; ", .{ parent, name });
     if (names.len == 0) {
         try message.writer.writeAll("it has no agents");
     } else {
@@ -5936,7 +5944,7 @@ fn runSessionRecovery(alloc: Allocator, deps: RunDeps, recovery: SessionRecovery
     defer recovered.deinit(alloc);
     const source_id = try alloc.dupe(u8, recovery.session_id);
     const recovered_id = alloc.dupe(u8, recovered.id) catch |err| {
-        alloc.free(source_id);
+        mem_utils.free(alloc, source_id);
         return err;
     };
     var result: session_store.SessionRecoveryResult = .{
@@ -5958,8 +5966,8 @@ fn writeRecoveryUnsafe(
     reason: []const u8,
     format: output_contracts.OutputFormat,
 ) !void {
-    const message = try alloc.print("session {s} can't be recovered safely: {s}", .{ session_id, reason });
-    defer alloc.free(message);
+    const message = try fmt_rt.allocPrint(alloc, "session {s} can't be recovered safely: {s}", .{ session_id, reason });
+    defer mem_utils.free(alloc, message);
     if (format == .json) return writeJsonCommandFailure(alloc, deps, "session", error.DurablePathUnsafe, message);
     try writeSessionReasonLine(alloc, deps, message);
 }
@@ -5974,7 +5982,7 @@ fn runSessionFork(alloc: Allocator, deps: RunDeps, fork: SessionForkOptions) !Ru
     };
     defer store.deinit(alloc);
     const source_id = (try resolveForkSource(alloc, deps, &store, fork.target, fork.format)) orelse return .handled_failure;
-    defer alloc.free(source_id);
+    defer mem_utils.free(alloc, source_id);
     var forked = session_adapter.forkSession(&store, alloc, source_id) catch |err| {
         try writeSessionDetailFailure(alloc, deps, source_id, session_adapter.commandError(err), store.problem.text(), fork.format);
         return .handled_failure;
@@ -6004,7 +6012,7 @@ fn resolveForkSource(
         .id => |id| return try alloc.dupe(u8, id),
         .last => {
             const workspace_root = try io_mod.realpathAlloc(alloc, ".");
-            defer alloc.free(workspace_root);
+            defer mem_utils.free(alloc, workspace_root);
             var page = session_adapter.listPage(store, alloc, workspace_root, null, 1) catch |err| {
                 try writeLookupFailure(alloc, deps, "session", session_adapter.commandError(err), format);
                 return null;
@@ -6105,19 +6113,23 @@ fn writeSessionDetailFailure(
     format: output_contracts.OutputFormat,
 ) !void {
     const message = switch (err) {
-        error.InvalidSessionFormat => if (reason.len > 0) try alloc.print(
+        error.InvalidSessionFormat => if (reason.len > 0) try fmt_rt.allocPrint(
+            alloc,
             "session {s} can't be read: {s}; run `" ++ doctor_areas.Area.command(.sessions) ++ "`",
             .{ session_id, reason },
-        ) else try alloc.print(
+        ) else try fmt_rt.allocPrint(
+            alloc,
             "session {s} is corrupt; run `fx session recover {s}`",
             .{ session_id, session_id },
         ),
-        error.UnsupportedSessionSchema => try alloc.print(
+        error.UnsupportedSessionSchema => try fmt_rt.allocPrint(
+            alloc,
             "session {s} uses an unsupported session version",
             .{session_id},
         ),
         // A v1 folder others can write: the reason names it and its fix (D61).
-        error.DurablePathUnsafe => if (reason.len > 0) try alloc.print(
+        error.DurablePathUnsafe => if (reason.len > 0) try fmt_rt.allocPrint(
+            alloc,
             "session {s} can't be read safely: {s}",
             .{ session_id, reason },
         ) else return writeLookupFailure(alloc, deps, "session", err, format),
@@ -6129,7 +6141,7 @@ fn writeSessionDetailFailure(
             format,
         ),
     };
-    defer alloc.free(message);
+    defer mem_utils.free(alloc, message);
     if (format == .json) {
         return writeJsonCommandFailure(
             alloc,
@@ -6147,7 +6159,7 @@ fn writeSessionDetailFailure(
 /// is: its encoder escapes the bytes below U+0020, and a reader decodes it.
 fn writeSessionReasonLine(alloc: Allocator, deps: RunDeps, message: []const u8) !void {
     const line = try alloc.print("fx session: {f}\n", .{text_utils.terminalSafeTextLine(message)});
-    defer alloc.free(line);
+    defer mem_utils.free(alloc, line);
     try writeStderr(deps, line);
 }
 
@@ -6422,10 +6434,10 @@ fn writeModelModifierUsage(alloc: Allocator, deps: RunDeps, command: Command, mo
         else => null,
     };
     const message = if (target) |name|
-        try alloc.print("fx: put agent-run flags after the command, as in fx {s} {s}\n", .{ name, example })
+        try fmt_rt.allocPrint(alloc, "fx: put agent-run flags after the command, as in fx {s} {s}\n", .{ name, example })
     else
-        try alloc.print("fx: agent-run flags such as {s} apply to a session and to fx ask, fx pr, fx issue, and fx acp\n", .{example[0 .. std.mem.findScalar(u8, example, ' ') orelse example.len]});
-    defer alloc.free(message);
+        try fmt_rt.allocPrint(alloc, "fx: agent-run flags such as {s} apply to a session and to fx ask, fx pr, fx issue, and fx acp\n", .{example[0 .. std.mem.findScalar(u8, example, ' ') orelse example.len]});
+    defer mem_utils.free(alloc, message);
     try writeStderr(deps, message);
 }
 
@@ -6535,7 +6547,7 @@ test "pr and issue take the agent-run flags before their context" {
 /// key that isn't set prints nothing and fails, as `git config get` does.
 fn runConfigSchema(alloc: Allocator, deps: RunDeps, opts: cli_config.Options) !RunResult {
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     try settings_schema.write(&out.writer, if (opts.project) .project else .profile);
     try writeStdout(deps, out.written());
     return .handled_success;
@@ -6546,7 +6558,7 @@ fn runTheme(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_theme.Option
         // The schema reads no setting, so a profile fx can't read does not
         // stop it, as fx config schema does not.
         var schema_arena: std.heap.ArenaAllocator = .init(alloc);
-        defer schema_arena.deinit();
+        defer mem_utils.deinit_arena(schema_arena);
         const schema = try cli_theme.render(schema_arena.allocator(), opts, null, .global);
         try writeStdout(deps, schema.text);
         return .handled_success;
@@ -6558,7 +6570,7 @@ fn runTheme(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_theme.Option
     defer startup.deinit(alloc);
     try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
     var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
+    defer mem_utils.deinit_arena(arena_state);
     // The merge that picked the value says where it is set.
     const setting_origin: cli_theme.SettingOrigin = if (startup.theme_setting_source == .user_workspace) .workspace else .global;
     const output = try cli_theme.render(arena_state.allocator(), opts, startup.theme, setting_origin);
@@ -6568,15 +6580,15 @@ fn runTheme(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_theme.Option
 
 fn runConfig(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_config.Options) !RunResult {
     const workspace_root = try io_mod.realpathAlloc(alloc, ".");
-    defer alloc.free(workspace_root);
+    defer mem_utils.free(alloc, workspace_root);
     var paths = try config_runtime.discoverPaths(alloc, workspace_root);
     defer paths.deinit(alloc);
 
     var failed_file: ?[]const u8 = null;
     var loaded = cli_config.load(alloc, paths, workspace_root, opts.scope, &failed_file) catch |err| {
         const file = failed_file orelse return err;
-        const message = try alloc.print("{s} {s}", .{ file, cli_config.loadFailureReason(err) });
-        defer alloc.free(message);
+        const message = try fmt_rt.allocPrint(alloc, "{s} {s}", .{ file, cli_config.loadFailureReason(err) });
+        defer mem_utils.free(alloc, message);
         if (opts.format == .json) {
             try writeJsonCommandFailure(alloc, deps, "config", err, message);
         } else {
@@ -6590,7 +6602,7 @@ fn runConfig(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_config.Opti
     // scope reports the value a run uses, defaults included, so it reads the
     // settings the runtime resolves.
     var resolved_arena: std.heap.ArenaAllocator = .init(alloc);
-    defer resolved_arena.deinit();
+    defer mem_utils.deinit_arena(resolved_arena);
     const shown: []const settings_entries.Entry = if (opts.scope == .all and opts.key != null)
         resolvedConfigEntries(alloc, resolved_arena.allocator(), cfg, deps, opts.format, workspace_root, loaded.entries.items) catch |err| blk: {
             debug_trace.logf("config", "resolving settings failed err={s}; showing file values", .{@errorName(err)});
@@ -6603,7 +6615,7 @@ fn runConfig(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_config.Opti
         try cli_config.lookupEntries(alloc, shown, key)
     else
         null;
-    defer if (matches) |found| alloc.free(found);
+    defer if (matches) |found| mem_utils.free(alloc, found);
     const entries = matches orelse shown;
     const snapshot: output_contracts.ConfigSnapshot = .{
         .entries = entries,
@@ -6615,7 +6627,7 @@ fn runConfig(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_config.Opti
     if (opts.format == .text) {
         for (snapshot.unknown) |unknown| {
             const message = try settings_messages.formatUnknownSetting(alloc, unknown.key, unknown.file);
-            defer alloc.free(message);
+            defer mem_utils.free(alloc, message);
             try writeStderrLine(alloc, deps, "fx config: {s}\n", message);
         }
     }
@@ -6623,13 +6635,13 @@ fn runConfig(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_config.Opti
     // Like git config --get, a key with no value prints nothing and exits 1;
     // JSON names the key, so a script can tell why.
     if (opts.format == .json and opts.key != null and entries.len == 0) {
-        const message = try alloc.print("{s} isn't set", .{opts.key.?});
-        defer alloc.free(message);
+        const message = try fmt_rt.allocPrint(alloc, "{s} isn't set", .{opts.key.?});
+        defer mem_utils.free(alloc, message);
         try writeJsonCommandFailureCode(alloc, deps, "config", "ConfigKeyNotSet", message);
         return .handled_failure;
     }
     const text = try snapshot.render(alloc, opts.format);
-    defer alloc.free(text);
+    defer mem_utils.free(alloc, text);
     try writeFormattedOutput(deps, text, opts.format);
     return if (opts.key != null and entries.len == 0) .handled_failure else .handled_success;
 }
@@ -6686,7 +6698,7 @@ fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options, com
     var problem: cli_config.WriteProblem = .none;
     const planned = cli_config.change(opts, agent_is_fx, &problem) catch |err| {
         const message = try cli_config.formatWriteProblem(alloc, opts.key.?, opts.value, problem, "fx " ++ command);
-        defer alloc.free(message);
+        defer mem_utils.free(alloc, message);
         if (opts.format == .json) {
             try writeJsonCommandFailure(alloc, deps, command, err, message);
         } else {
@@ -6695,7 +6707,7 @@ fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options, com
         return usage_failure;
     };
     if (try cli_config.checkThemeValue(alloc, planned.patch)) |message| {
-        defer alloc.free(message);
+        defer mem_utils.free(alloc, message);
         if (opts.format == .json) {
             try writeJsonCommandFailure(alloc, deps, command, error.InvalidConfigValue, message);
         } else {
@@ -6707,8 +6719,8 @@ fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options, com
     var patch = planned.patch;
     patch.from_fx_config = true;
     var outcome = config_runtime.setUserPreferences(alloc, patch) catch |err| {
-        const message = try alloc.print("failed to save {s}/settings.json: {s}", .{ profile_paths.displayRoot(), cli_config.saveFailureReason(err) });
-        defer alloc.free(message);
+        const message = try fmt_rt.allocPrint(alloc, "failed to save {s}/settings.json: {s}", .{ profile_paths.displayRoot(), cli_config.saveFailureReason(err) });
+        defer mem_utils.free(alloc, message);
         if (opts.format == .json) {
             try writeJsonCommandFailure(alloc, deps, command, err, message);
         } else {
@@ -6725,16 +6737,16 @@ fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options, com
         .changed = outcome == .committed,
     };
     const text = try snapshot.render(alloc, opts.format);
-    defer alloc.free(text);
+    defer mem_utils.free(alloc, text);
     try writeFormattedOutput(deps, text, opts.format);
     if (try cli_config.themeWarning(alloc, planned.patch)) |warning| {
-        defer alloc.free(warning);
+        defer mem_utils.free(alloc, warning);
         try writeStderrLine(alloc, deps, message_line, warning);
     }
     const older = cli_config.olderWordOf(opts.key.?, opts.value);
     if (older.count() > 0) {
         var warning: std.Io.Writer.Allocating = .init(alloc);
-        defer warning.deinit();
+        defer mem_utils.deinit_writer_allocating(&warning);
         try config_runtime.tool_placement.writeCommandLineWarning(&warning.writer, older, command_specs.old_spelling_removal);
         try writeStderrLine(alloc, deps, message_line, warning.written());
     }
@@ -6742,8 +6754,8 @@ fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options, com
 }
 
 fn writeStderrLine(alloc: Allocator, deps: RunDeps, comptime format: []const u8, value: []const u8) !void {
-    const line = try alloc.print(format, .{value});
-    defer alloc.free(line);
+    const line = try fmt_rt.allocPrint(alloc, format, .{value});
+    defer mem_utils.free(alloc, line);
     try writeStderr(deps, line);
 }
 
@@ -6802,7 +6814,7 @@ fn nearestAreaFlag(flag: []const u8) ?doctor_areas.Area {
 fn configuredMcpServerCount(alloc: Allocator, cfg: Config) ?usize {
     // The usage error must still print when cwd or MCP config cannot be read.
     const workspace_root = io_mod.realpathAlloc(alloc, ".") catch return null;
-    defer alloc.free(workspace_root);
+    defer mem_utils.free(alloc, workspace_root);
     var inspection = cfg.inspect_mcp_local_config(alloc, workspace_root) catch return null;
     defer inspection.deinit(alloc);
     if (inspection.inspection_error != null or inspection.profile_diagnostic == .failed) return null;
@@ -6830,11 +6842,11 @@ fn writeDoctorAreaProblem(alloc: Allocator, cfg: Config, deps: RunDeps, problem:
     }
     if (json) {
         const text = try usage_error.renderJson(alloc);
-        defer alloc.free(text);
+        defer mem_utils.free(alloc, text);
         return writeJsonLine(deps, text);
     }
     const text = try usage_error.renderText(alloc);
-    defer alloc.free(text);
+    defer mem_utils.free(alloc, text);
     try writeStderr(deps, text);
 }
 
@@ -7027,7 +7039,7 @@ const DoctorProbes = struct {
             .mcp_servers = servers,
             .gh = if (gh_started) .checking else .not_checked,
         }, deadline_ms) orelse return;
-        defer alloc.free(notice);
+        defer mem_utils.free(alloc, notice);
         progress.line(notice);
     }
 
@@ -7149,7 +7161,7 @@ fn writeDroppedKeptSignOuts(alloc: Allocator, deps: RunDeps, hangup_watch: *Stdo
         debug_trace.logf("auth", "dropped kept sign-outs not reported, kept for the next retry provider={s} count={d} err={s}", .{ provider, dropped, @errorName(err) });
         return error.NotTold;
     };
-    defer alloc.free(line);
+    defer mem_utils.free(alloc, line);
     writeStderr(deps, line) catch |err| {
         debug_trace.logf("auth", "dropped kept sign-outs not reported, kept for the next retry provider={s} count={d} err={s}", .{ provider, dropped, @errorName(err) });
         if (err == error.TerminalHungUp) return error.TerminalHungUp;
@@ -7208,7 +7220,7 @@ fn mergeDoctorChecks(
         if (entry.name == .auth and entry.status == .ok) {
             if (verified_auth) continue;
             if (provider_asked) {
-                unconfirmed.* = try alloc.print("{s}; the provider did not confirm it", .{entry.detail});
+                unconfirmed.* = try fmt_rt.allocPrint(alloc, "{s}; the provider did not confirm it", .{entry.detail});
                 try out.append(alloc, .{ .name = entry.name, .status = .warn, .detail = unconfirmed.*.?, .fix = doctor_areas.Area.again(.auth) ++ " once the provider check passes" });
                 continue;
             }
@@ -7255,7 +7267,7 @@ fn appendMcpAreaChecks(
         try checks.append(alloc, .{
             .name = .mcp,
             .status = .warn,
-            .detail = try details.print("{d} MCP server{s} not checked: {s}", .{
+            .detail = try fmt_rt.allocPrint(details, "{d} MCP server{s} not checked: {s}", .{
                 configured,
                 if (configured == 1) " was" else "s were",
                 why.reason,
@@ -7273,8 +7285,9 @@ fn appendMcpAreaChecks(
 /// provider, MCP, and gh checks under one deadline (`doctor_probes.zig`). An
 /// area the person did not name starts nothing. Exits 1 when a check fails.
 fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) !RunResult {
+    @branchHint(.cold);
     const workspace_root = try io_mod.realpathAlloc(alloc, ".");
-    defer alloc.free(workspace_root);
+    defer mem_utils.free(alloc, workspace_root);
     const stderr_tty = !builtin.is_test and stderrIsTerminal();
     var progress: DoctorProgress = .{
         .deps = deps,
@@ -7296,8 +7309,8 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
         break :blk &.{};
     } else &.{};
     defer {
-        for (mcp_servers) |name| alloc.free(name);
-        if (mcp_servers.len > 0) alloc.free(mcp_servers);
+        for (mcp_servers) |name| mem_utils.free(alloc, name);
+        if (mcp_servers.len > 0) mem_utils.free(alloc, mcp_servers);
     }
     var snapshot = try doctor_runtime.collect(
         alloc,
@@ -7378,10 +7391,10 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
     var checks: std.ArrayList(doctor_runtime.Check) = .empty;
     defer checks.deinit(alloc);
     var unconfirmed: ?[]u8 = null;
-    defer if (unconfirmed) |detail| alloc.free(detail);
+    defer if (unconfirmed) |detail| mem_utils.free(alloc, detail);
     try mergeDoctorChecks(alloc, local.items, probe_checks.items, probes.catalog != null, &checks, &unconfirmed);
     var mcp_details = std.heap.ArenaAllocator.init(alloc);
-    defer mcp_details.deinit();
+    defer mem_utils.deinit_arena(mcp_details);
     if (opts.areas.contains(.mcp)) {
         try appendMcpAreaChecks(alloc, mcp_details.allocator(), &checks, &mcp_inspection, probes.mcp_checked);
     }
@@ -7514,14 +7527,14 @@ const DoctorProgress = struct {
         var buf: [96]u8 = undefined;
         const step = @min(done + 1, total);
         if (self.erase) {
-            const text = std.mem.print(&buf, "checking saved sessions ({d} of {d})...", .{ step, total }) catch return;
+            const text = fmt_rt.bufPrint(&buf, "checking saved sessions ({d} of {d})...", .{ step, total }) catch return;
             self.rewrite(text);
             return;
         }
         const now = io_mod.milliTimestamp();
         if (done != 0 and step < total and now - self.last_session_ms < session_interval_ms) return;
         self.last_session_ms = now;
-        const text = std.mem.print(&buf, "checking saved sessions ({d} of {d})...\n", .{ step, total }) catch return;
+        const text = fmt_rt.bufPrint(&buf, "checking saved sessions ({d} of {d})...\n", .{ step, total }) catch return;
         self.line(text);
     }
 
@@ -7556,7 +7569,7 @@ const ProbeProgress = struct {
         const self: *ProbeProgress = @ptrCast(@alignCast(context));
         // Best-effort diagnostic line: skip on OOM so the probe wait still finishes.
         const text = doctor_probes.completionNotice(self.alloc, event, self.provider) catch return;
-        defer self.alloc.free(text);
+        defer mem_utils.free(self.alloc, text);
         self.progress.line(text);
     }
 };
@@ -7610,7 +7623,7 @@ fn writeDoctorReport(alloc: Allocator, deps: RunDeps, snapshot: output_contracts
         .color = terminal and !terminal_env.colorDisabled(),
         .columns = if (terminal) terminal_env.stdoutColumns() else null,
     });
-    defer alloc.free(text);
+    defer mem_utils.free(alloc, text);
     try writeFormattedOutput(deps, text, format);
 }
 
@@ -7643,8 +7656,8 @@ fn channelSavedLine(
     outcome: config_runtime.CommitOutcome,
 ) ![]u8 {
     return switch (outcome) {
-        .unchanged => alloc.print("release channel is already {s}.\n", .{channel.label()}),
-        .committed => alloc.print("release channel set to {s} in {s}/settings.json.\n", .{ channel.label(), profile_paths.displayRoot() }),
+        .unchanged => fmt_rt.allocPrint(alloc, "release channel is already {s}.\n", .{channel.label()}),
+        .committed => fmt_rt.allocPrint(alloc, "release channel set to {s} in {s}/settings.json.\n", .{ channel.label(), profile_paths.displayRoot() }),
     };
 }
 
@@ -7861,7 +7874,7 @@ fn parseSessionInfoArgs(args: []const [:0]const u8) error{InvalidSessionInfoArgs
 /// what it printed, with its exit code.
 fn runSessionInfo(alloc: Allocator, deps: RunDeps, json: bool) !RunResult {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
+    defer mem_utils.deinit_arena(arena_state);
     const arena = arena_state.allocator();
     var out: std.Io.Writer.Allocating = .init(arena);
     var err: std.Io.Writer.Allocating = .init(arena);
@@ -7885,7 +7898,7 @@ fn parseSessionStatusArgs(args: []const [:0]const u8) error{InvalidSessionStatus
 /// writes what it printed, with its exit code.
 fn runSessionStatus(alloc: Allocator, deps: RunDeps, text: []const u8) !RunResult {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
+    defer mem_utils.deinit_arena(arena_state);
     const arena = arena_state.allocator();
     var err: std.Io.Writer.Allocating = .init(arena);
     const code = try mcp_call_client.runSessionStatus(arena, io_mod.getIo(), &err.writer, text);
@@ -7966,7 +7979,7 @@ pub fn resolveResumeFolder(alloc: Allocator, target: *ResumeTarget) !?[]const u8
         error.NotSessionFolder => return folder,
         error.OutOfMemory => return err,
     };
-    alloc.free(folder);
+    mem_utils.free(alloc, folder);
     target.* = .{ .id = id };
     return null;
 }
@@ -8026,7 +8039,7 @@ fn joinArgs(alloc: Allocator, args: []const [:0]const u8) ![]u8 {
     if (args.len == 0) return alloc.dupe(u8, "");
 
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     for (args, 0..) |arg, i| {
         if (i > 0) try out.writer.writeByte(' ');
         try out.writer.writeAll(arg);

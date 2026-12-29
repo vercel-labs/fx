@@ -1,5 +1,6 @@
 const std = @import("std");
 const fmt_rt = @import("fmt_rt.zig");
+const mem_utils = @import("mem_utils.zig");
 const text_utils = @import("text_utils.zig");
 const url_reader = @import("url_reader.zig");
 const types = @import("types.zig");
@@ -13,8 +14,8 @@ const max_recovery_diagnostic_bytes = types.provider_failure_detail_max_bytes;
 pub fn formatSchemaDiagnostic(alloc: Allocator, detail: []const u8) !?[]u8 {
     if (detail.len == 0) return null;
 
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, detail, .{}) catch return null;
-    defer parsed.deinit();
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, detail, .{}) catch return null;
+    defer mem_utils.deinitParsed(parsed);
 
     const root = objectValue(parsed.value) orelse return null;
     const error_value = root.get("error") orelse return null;
@@ -33,7 +34,7 @@ pub fn formatSchemaDiagnostic(alloc: Allocator, detail: []const u8) !?[]u8 {
     if (param_path == null and expected == null and received == null) return null;
 
     var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
+    errdefer mem_utils.deinit_writer_allocating(&out);
     var wrote = false;
     if (param_path) |path| {
         if (path.len > 0) {
@@ -59,7 +60,7 @@ pub fn formatSchemaDiagnostic(alloc: Allocator, detail: []const u8) !?[]u8 {
         }
     }
     if (!wrote) {
-        out.deinit();
+        mem_utils.deinit_writer_allocating(&out);
         return null;
     }
     return try out.toOwnedSlice();
@@ -90,8 +91,8 @@ const HttpErrorNotice = struct {
 /// The provider's message for the transcript and the codes for its full-transcript row. Both are owned by `alloc`.
 pub fn formatHttpErrorNotice(alloc: Allocator, status: std.http.Status, detail: []const u8) !HttpErrorNotice {
     const status_code = @backingInt(status);
-    var parsed: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(std.json.Value, alloc, detail, .{}) catch null;
-    defer if (parsed) |*value| value.deinit();
+    const parsed: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(std.json.Value, alloc, detail, .{}) catch null;
+    defer if (parsed) |value| mem_utils.deinitParsed(value);
 
     const error_object = if (parsed) |value| errorObjectOf(value.value) else null;
     const fields = if (error_object) |object| errorCodeAndMessage(object) else null;
@@ -114,7 +115,7 @@ pub fn formatHttpErrorNotice(alloc: Allocator, status: std.http.Status, detail: 
     }
 
     var codes_out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer codes_out.deinit();
+    errdefer mem_utils.deinit_writer_allocating(&codes_out);
     try fmt_rt.print(&codes_out.writer, "HTTP {d}", .{status_code});
     if (code) |text| try fmt_rt.print(&codes_out.writer, " · {s}", .{text});
     if (provider) |text| try fmt_rt.print(&codes_out.writer, " · Provider: {s}", .{text});
@@ -161,8 +162,8 @@ const out_of_credits_codes = [_][]const u8{ "insufficient_quota", "credit_card_r
 /// Whether an HTTP error body says the account is out of credits or quota,
 /// read from the `error.code` or `error.type` its message shows.
 pub fn namesOutOfCredits(alloc: Allocator, detail: []const u8) bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, detail, .{}) catch return false;
-    defer parsed.deinit();
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, detail, .{}) catch return false;
+    defer mem_utils.deinitParsed(parsed);
     const root = objectValue(parsed.value) orelse return false;
     const error_object = objectValue(root.get("error") orelse return false) orelse return false;
     const code = stringField(error_object, "code") orelse stringField(error_object, "type") orelse return false;
@@ -205,8 +206,8 @@ fn modelNotFound(alloc: Allocator, status: std.http.Status, detail: []const u8, 
         else => return false,
     }
     if (detail.len == 0) return false;
-    var parsed: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(std.json.Value, alloc, detail, .{}) catch null;
-    defer if (parsed) |*value| value.deinit();
+    const parsed: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(std.json.Value, alloc, detail, .{}) catch null;
+    defer if (parsed) |value| mem_utils.deinitParsed(value);
 
     if (parsed) |value| {
         if (errorObjectOf(value.value)) |error_object| {
@@ -415,8 +416,8 @@ test "namesOutOfCredits reads the credits and quota codes only" {
 /// the window's reset, as a daily limit does until its own.
 pub fn namesTokenPassWindowLimit(alloc: Allocator, status: std.http.Status, detail: []const u8) bool {
     if (status != .too_many_requests) return false;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, detail, .{}) catch return false;
-    defer parsed.deinit();
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, detail, .{}) catch return false;
+    defer mem_utils.deinitParsed(parsed);
     const error_object = errorObjectOf(parsed.value) orelse return false;
     const message = errorCodeAndMessage(error_object).message orelse return false;
     return token_pass.namesWindowLimit(message);
@@ -448,8 +449,8 @@ const sdk_error_prefix = "AI_APICallError:";
 /// plain text body that says no more. Some providers refuse a request past
 /// their context window this way.
 pub fn namesNoCause(alloc: Allocator, detail: []const u8) bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, detail, .{}) catch return saysOnlyTheStatus(detail);
-    defer parsed.deinit();
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, detail, .{}) catch return saysOnlyTheStatus(detail);
+    defer mem_utils.deinitParsed(parsed);
     const root = objectValue(parsed.value) orelse return false;
     const error_object = objectValue(root.get("error") orelse return false) orelse return false;
     return saysOnlyTheStatus(stringField(error_object, "message") orelse "");
@@ -511,8 +512,8 @@ const effort_update_refusal_functionality = "Message-level reasoningEffortUpdate
 /// unsupported functionality, and its message or `param.functionality` names
 /// the effort update.
 pub fn refusesEffortUpdates(alloc: Allocator, detail: []const u8) bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, detail, .{}) catch return false;
-    defer parsed.deinit();
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, detail, .{}) catch return false;
+    defer mem_utils.deinitParsed(parsed);
     const root = objectValue(parsed.value) orelse return false;
     const error_object = objectValue(root.get("error") orelse return false) orelse return false;
     const kind = stringField(error_object, "type") orelse return false;
@@ -848,9 +849,9 @@ fn formatHttpDiagnostic(
 ) ![]u8 {
     if (detail.len == 0) return alloc.print("HTTP {d}", .{@backingInt(status)});
 
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, detail, .{}) catch
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, detail, .{}) catch
         return formatFallbackBounded(alloc, status, detail, max_bytes);
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
 
     const root = objectValue(parsed.value) orelse
         return formatFallbackBounded(alloc, status, detail, max_bytes);
@@ -884,7 +885,7 @@ fn formatParsedHttpMessage(
     message: ?[]const u8,
 ) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
+    errdefer mem_utils.deinit_writer_allocating(&out);
 
     if (title) |title_text| {
         try out.writer.print("{s} · ", .{title_text});
@@ -1049,9 +1050,9 @@ const max_param_path_depth = 16;
 
 fn formatParamPath(alloc: Allocator, value: std.json.Value) !?[]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
+    errdefer mem_utils.deinit_writer_allocating(&out);
     if (!try writeParamPath(&out.writer, value, 0)) {
-        out.deinit();
+        mem_utils.deinit_writer_allocating(&out);
         return null;
     }
     return try out.toOwnedSlice();

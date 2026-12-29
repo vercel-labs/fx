@@ -1,6 +1,9 @@
 //! Builds a cached overlay of Zig 0.17.1's `lib/` directory with TLS
 //! certificate chain constraint checks and DER/signature bounds checks wired
-//! into `std.crypto.Certificate` and `std.crypto.tls.Client`.
+//! into `std.crypto.Certificate` and `std.crypto.tls.Client`, TLS
+//! `.rsa_pkcs1_sha1` disabled and `logSecrets` stubbed outside tests, and
+//! `std.http.Client` basic-auth encoding switched off `{b64}` (so
+//! `std.base64.standard` is not pulled into the binary).
 //!
 //! Each upstream file is checked against its exact SHA-256 before patching so
 //! a Zig upgrade fails loudly instead of silently changing or skipping checks.
@@ -11,10 +14,12 @@ const std = @import("std");
 
 const certificate_rel = "std/crypto/Certificate.zig";
 const tls_client_rel = "std/crypto/tls/Client.zig";
+const http_client_rel = "std/http/Client.zig";
 const chain_check_rel = "std/crypto/Certificate/chain_check.zig";
 
 const expected_certificate_sha256 = "df5db175d5194c460bb1465817a046734b0420528c5cb9778442d8df71061918";
 const expected_tls_client_sha256 = "c6fbf80138bcf5cf5e46090294e94159815e2e175df56256679ddec87cf64d2c";
+const expected_http_client_sha256 = "37a0da365f6188f7d3fc0c41a020be3cb71293421a4373c8e14e4c72b6845903";
 
 const Replacement = struct {
     old: []const u8,
@@ -272,6 +277,117 @@ const tls_client_replacements = [_]Replacement{
         \\
         ,
     },
+    .{
+        .old =
+        \\        .rsa_pss_pss_sha384,
+        \\        .rsa_pss_pss_sha512,
+        \\        .rsa_pkcs1_sha1,
+        \\        .ed25519,
+        \\
+        ,
+        .new =
+        \\        .rsa_pss_pss_sha384,
+        \\        .rsa_pss_pss_sha512,
+        \\        .ed25519,
+        \\
+        ,
+    },
+    .{
+        .old =
+        \\fn logSecrets(w: *Writer, context: anytype, secrets: anytype) void {
+        \\    inline for (@typeInfo(@TypeOf(secrets)).@"struct".field_names) |field_name| w.print("{s}" ++
+        \\
+        ,
+        .new =
+        \\fn logSecrets(w: *Writer, context: anytype, secrets: anytype) void {
+        \\    if (comptime !builtin.is_test) {
+        \\        _ = .{ w, context, secrets };
+        \\        return;
+        \\    }
+        \\    inline for (@typeInfo(@TypeOf(secrets)).@"struct".field_names) |field_name| w.print("{s}" ++
+        \\
+        ,
+    },
+    .{
+        .old =
+        \\        .rsa_pkcs1_sha384,
+        \\        .rsa_pkcs1_sha512,
+        \\        .rsa_pkcs1_sha1,
+        \\        => Certificate.rsa.PKCS1v1_5Signature,
+        \\
+        ,
+        .new =
+        \\        .rsa_pkcs1_sha384,
+        \\        .rsa_pkcs1_sha512,
+        \\        => Certificate.rsa.PKCS1v1_5Signature,
+        \\
+        ,
+    },
+    .{
+        .old =
+        \\        => crypto.hash.sha2.Sha512,
+        \\        .rsa_pkcs1_sha1,
+        \\        .ecdsa_sha1,
+        \\        => crypto.hash.Sha1,
+        \\
+        ,
+        .new =
+        \\        => crypto.hash.sha2.Sha512,
+        \\        .ecdsa_sha1,
+        \\        => crypto.hash.Sha1,
+        \\
+        ,
+    },
+    .{
+        .old =
+        \\            .rsa_pss_rsae_sha384,
+        \\            .rsa_pss_rsae_sha512,
+        \\            .rsa_pkcs1_sha1,
+        \\            => .rsaEncryption,
+        \\
+        ,
+        .new =
+        \\            .rsa_pss_rsae_sha384,
+        \\            .rsa_pss_rsae_sha512,
+        \\            => .rsaEncryption,
+        \\
+        ,
+    },
+    .{
+        .old =
+        \\            .rsa_pss_pss_sha384,
+        \\            .rsa_pss_pss_sha512,
+        \\            .rsa_pkcs1_sha1,
+        \\            => |comptime_scheme| {
+        \\
+        ,
+        .new =
+        \\            .rsa_pss_pss_sha384,
+        \\            .rsa_pss_pss_sha512,
+        \\            => |comptime_scheme| {
+        \\
+        ,
+    },
+};
+
+const http_client_replacements = [_]Replacement{
+    .{
+        .old =
+        \\        try out.print("Basic {b64}", .{w.buffered()});
+        \\    }
+        \\};
+        \\
+        ,
+        .new =
+        \\        const encoder = comptime std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=');
+        \\        var enc: [max_value_len]u8 = undefined;
+        \\        try out.writeAll("Basic ");
+        \\        try out.writeAll(encoder.encode(&enc, w.buffered()));
+        \\    }
+        \\};
+        \\
+        ,
+    },
 };
 
 /// Wires the patched `zig_lib_dir` onto every compile step reachable from any
@@ -326,10 +442,11 @@ pub fn main(init: std.process.Init) !void {
     defer out.close(io);
 
     try symlinkExcept(gpa, io, src_lib, src, out, "", &.{"std"});
-    try symlinkExcept(gpa, io, src_lib, src, out, "std", &.{"crypto"});
+    try symlinkExcept(gpa, io, src_lib, src, out, "std", &.{ "crypto", "http" });
     try symlinkExcept(gpa, io, src_lib, src, out, "std/crypto", &.{ "Certificate.zig", "Certificate", "tls" });
     try symlinkExcept(gpa, io, src_lib, src, out, "std/crypto/Certificate", &.{"chain_check.zig"});
     try symlinkExcept(gpa, io, src_lib, src, out, "std/crypto/tls", &.{"Client.zig"});
+    try symlinkExcept(gpa, io, src_lib, src, out, "std/http", &.{"Client.zig"});
 
     const checker_bytes = try std.Io.Dir.cwd().readFileAlloc(io, checker_src, gpa, .limited(2 * 1024 * 1024));
     defer gpa.free(checker_bytes);
@@ -337,6 +454,7 @@ pub fn main(init: std.process.Init) !void {
 
     try patchFile(gpa, io, src, out, certificate_rel, expected_certificate_sha256, &certificate_replacements);
     try patchFile(gpa, io, src, out, tls_client_rel, expected_tls_client_sha256, &tls_client_replacements);
+    try patchFile(gpa, io, src, out, http_client_rel, expected_http_client_sha256, &http_client_replacements);
 }
 
 fn symlinkExcept(

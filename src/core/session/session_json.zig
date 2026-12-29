@@ -170,23 +170,32 @@ fn parseLegacySummaryStreamingImpl(
     return result;
 }
 
+inline fn failLegacySession(comptime LegacySession: type, err: anytype) @TypeOf(err)!LegacySession {
+    return @errorCast(failLegacySessionDynamic(LegacySession, err));
+}
+
+noinline fn failLegacySessionDynamic(comptime LegacySession: type, err: anyerror) anyerror!LegacySession {
+    return err;
+}
+
 /// Parses a full stored session; caller owns returned fields and frees with LegacySession.deinit.
 pub fn parseLegacyExact(
     comptime LegacySession: type,
     alloc: Allocator,
     json_text: []const u8,
 ) !LegacySession {
+    @branchHint(.cold);
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, json_text, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.InvalidSessionFormat,
+        error.OutOfMemory => return failLegacySession(LegacySession, error.OutOfMemory),
+        else => return failLegacySession(LegacySession, error.InvalidSessionFormat),
     };
     defer parsed.deinit();
 
     const root = try requireObject(parsed.value);
     try requireSchemaVersion(root);
 
-    const history_value = root.get("history") orelse return error.InvalidSessionFormat;
-    if (history_value != .array) return error.InvalidSessionFormat;
+    const history_value = root.get("history") orelse return failLegacySession(LegacySession, error.InvalidSessionFormat);
+    if (history_value != .array) return failLegacySession(LegacySession, error.InvalidSessionFormat);
 
     const history: []session.HistoryTurn = if (history_value.array.items.len > 0)
         try alloc.alloc(session.HistoryTurn, history_value.array.items.len)
@@ -204,7 +213,7 @@ pub fn parseLegacyExact(
         parsed_count += 1;
     }
 
-    if (try requireUsize(root, "history_len") != history.len) return error.InvalidSessionFormat;
+    if (try requireUsize(root, "history_len") != history.len) return failLegacySession(LegacySession, error.InvalidSessionFormat);
     const id = try alloc.dupe(u8, try requireString(root, "id"));
     errdefer mem_utils.free(alloc, id);
     const workspace_root = try optionalStringDup(alloc, root.get("workspace_root"));
@@ -237,15 +246,23 @@ pub fn parseLegacyExact(
     };
 }
 
+inline fn failHistoryTurn(err: anytype) @TypeOf(err)!session.HistoryTurn {
+    return @errorCast(failHistoryTurnDynamic(err));
+}
+
+noinline fn failHistoryTurnDynamic(err: anyerror) anyerror!session.HistoryTurn {
+    return err;
+}
+
 fn parseLegacyHistoryTurn(alloc: Allocator, value: std.json.Value) !session.HistoryTurn {
     const object = try requireObject(value);
     const kind = try requireString(object, "kind");
 
     if (std.mem.eql(u8, kind, "compacted_summary")) {
         if (object.get("root_user_messages")) |messages_value| {
-            if (messages_value != .array) return error.InvalidSessionFormat;
+            if (messages_value != .array) return failHistoryTurn(error.InvalidSessionFormat);
             for (messages_value.array.items) |item| {
-                if (item != .string) return error.InvalidSessionFormat;
+                if (item != .string) return failHistoryTurn(error.InvalidSessionFormat);
             }
         }
         const permission_feedback = try parseOptionalStringArray(
@@ -271,7 +288,7 @@ fn parseLegacyHistoryTurn(alloc: Allocator, value: std.json.Value) !session.Hist
         } };
     }
     if (std.mem.eql(u8, kind, "assistant")) {
-        const user = try parseUserTurn(alloc, object.get("user") orelse return error.InvalidSessionFormat);
+        const user = try parseUserTurn(alloc, object.get("user") orelse return failHistoryTurn(error.InvalidSessionFormat));
         errdefer session.freeUserTurn(alloc, user);
         const assistant = try alloc.dupe(u8, try requireString(object, "assistant"));
         errdefer mem_utils.free(alloc, assistant);
@@ -284,7 +301,7 @@ fn parseLegacyHistoryTurn(alloc: Allocator, value: std.json.Value) !session.Hist
         } };
     }
     if (std.mem.eql(u8, kind, "background_command")) {
-        const user = try parseUserTurn(alloc, object.get("user") orelse return error.InvalidSessionFormat);
+        const user = try parseUserTurn(alloc, object.get("user") orelse return failHistoryTurn(error.InvalidSessionFormat));
         errdefer session.freeUserTurn(alloc, user);
         const legacy_assistant = try optionalStringDup(alloc, object.get("assistant"));
         defer if (legacy_assistant) |text| alloc.free(text);
@@ -311,7 +328,7 @@ fn parseLegacyHistoryTurn(alloc: Allocator, value: std.json.Value) !session.Hist
         } };
     }
     if (std.mem.eql(u8, kind, "interrupted")) {
-        const user = try parseUserTurn(alloc, object.get("user") orelse return error.InvalidSessionFormat);
+        const user = try parseUserTurn(alloc, object.get("user") orelse return failHistoryTurn(error.InvalidSessionFormat));
         errdefer session.freeUserTurn(alloc, user);
         const assistant = try optionalStringDup(alloc, object.get("assistant"));
         errdefer if (assistant) |text| mem_utils.free(alloc, text);
@@ -321,9 +338,9 @@ fn parseLegacyHistoryTurn(alloc: Allocator, value: std.json.Value) !session.Hist
         errdefer session.freeCompletedToolNames(alloc, completed_tool_names);
         const terminal_reason = try parseLegacyInterruptedTerminalReason(object.get("terminal_reason"));
         const cancellation_origin: types.CancellationOrigin = if (object.get("cancellation_origin")) |origin| blk: {
-            if (origin != .string) return error.InvalidSessionFormat;
+            if (origin != .string) return failHistoryTurn(error.InvalidSessionFormat);
             break :blk std.meta.stringToEnum(types.CancellationOrigin, origin.string) orelse
-                return error.InvalidSessionFormat;
+                return failHistoryTurn(error.InvalidSessionFormat);
         } else .turn;
         const execution = try parseOptionalExecutionMemory(alloc, object.get("execution"));
         return .{ .interrupted = .{
@@ -337,7 +354,7 @@ fn parseLegacyHistoryTurn(alloc: Allocator, value: std.json.Value) !session.Hist
         } };
     }
 
-    return error.InvalidSessionFormat;
+    return failHistoryTurn(error.InvalidSessionFormat);
 }
 
 fn parseLegacyInterruptedTerminalReason(
