@@ -714,6 +714,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             names=frozenset({"std", "builtin", "libfx_hooks"}),
             paths=(
                 "src/core/shared/debug_trace.zig",
+                "src/core/shared/dataless_policy_probe.zig",
                 "src/core/shared/error_words.zig",
                 "src/core/shared/input_loop_guard.zig",
                 "src/core/shared/json_depth.zig",
