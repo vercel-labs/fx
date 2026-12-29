@@ -1103,11 +1103,12 @@ test(
       writeFileSync(join(world.home, ".fx", "logins.json"), JSON.stringify({ version: 2, last: TEAM_B.id, keys: [TEAM_B.id] }) + "\n", { mode: 0o600 });
       world.acceptedLogins.add("x2");
 
-      const text = await runFx(["ask", "--no-save", "Q-c3-1 answer on team B."], { env: fxEnv(world, "ask"), timeoutMs: TIMEOUT });
+      const shortBudgetEnv = { ...fxEnv(world, "ask"), FX_TEST_RECOVERY_RETRY_BUDGET_MS: "100" };
+      const text = await runFx(["ask", "--no-save", "Q-c3-1 answer on team B."], { env: shortBudgetEnv, timeoutMs: TIMEOUT });
       expect(text.code, `stdout: ${text.stdout}\nstderr: ${text.stderr}`).toBe(1);
       expect(text.stderr).toContain("fx ask: fx login could not check the account: the sign-in service did not answer. Try again.");
       expect(text.stderr).not.toContain("Credential refresh");
-      const json = await runFx(["ask", "--json", "--no-save", "Q-c3-2 answer on team B."], { env: fxEnv(world, "ask"), timeoutMs: TIMEOUT });
+      const json = await runFx(["ask", "--json", "--no-save", "Q-c3-2 answer on team B."], { env: shortBudgetEnv, timeoutMs: TIMEOUT });
       expect(JSON.parse(json.stdout).error, `stdout: ${json.stdout}\nstderr: ${json.stderr}`).toBe("CredentialTemporarilyUnavailable");
       expect(lastSent(world, "Q-c3-1")).toBeUndefined();
       expect(lastSent(world, "Q-c3-2")).toBeUndefined();

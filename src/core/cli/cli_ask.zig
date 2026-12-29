@@ -2557,13 +2557,16 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
 
     if (cfg.auth_mode == .local and
         options.resume_target == null and startup.credential == null and scope.startup_read == null)
-    {
+    missing: {
         if (startup.credential_load_failure) |failure| {
             if (failure.err == error.GoogleSignInRequired) return error.GoogleSignInRequired;
             if (failure.source == .google_subscription and auth_runtime.isGoogleSessionDamagedError(failure.err)) {
                 return error.GoogleSessionDamaged;
             }
-            if (auth_runtime.preparationError(auth_runtime.classifyCredentialFailure(failure.source, failure.err))) |err| return err;
+            if (auth_runtime.preparationError(auth_runtime.classifyCredentialFailure(failure.source, failure.err))) |err| {
+                if (failure.err != error.OAuthTransportUnavailable and failure.err != error.Cancelled and auth_runtime.isTemporaryPreparationError(err)) break :missing;
+                return err;
+            }
         }
         return missingCredentialResult(alloc, options, startup.provider, startup.credential_source_preference, startup.credential_load_failure);
     }
@@ -2758,42 +2761,55 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
                 startup.credential_source_preference
             else
                 null;
-            // The same Ctrl-C rule as the startup refresh above: it ends a
-            // resumed session's refresh that has not sent.
-            var routed_transport: oauth_transport.Cancellable = .{
-                .inner = cfg.gateway_provider.oauth_transport,
-                .cancel_flag = startupCancelFlag(options.deps, &never_interrupted),
-                .cancel_until_sent = true,
-            };
-            // Startup has usually just read this credential; preparing that
-            // read spares a second read of the store, a Keychain helper on macOS.
-            var startup_read = startup.takeCredentialRead(ctx.provider, preferred_source, .refresh_if_needed);
-            // Why the read found no credential, when it knows, for the
-            // message: such as an older fx that changed the shared fx login.
-            var read_failure: ?credentials.LoadFailure = null;
-            routed_credential = if (startup_read) |*read| prepared: {
-                read_failure = read.failure;
-                break :prepared try auth_runtime.prepareReadCredential(alloc, ctx.provider, read);
-            } else if (takeStartupRead(&scope, ctx.provider, preferred_source)) |read| prepared: {
-                const finished = read.finish();
-                if (finished) |resolution| read_failure = resolution.failure else |_| {}
-                break :prepared try auth_runtime.prepareCredentialRead(alloc, ctx.provider, preferred_source, finished);
-            } else prepared: {
-                const resolved = credentials.resolveForProvider(
-                    alloc,
-                    routed_transport.provider(),
-                    cfg.secret_store,
-                    .refresh_if_needed,
-                    ctx.provider,
-                    preferred_source,
-                );
-                if (resolved) |resolution| read_failure = resolution.failure else |_| {}
-                break :prepared try auth_runtime.prepareCredentialRead(alloc, ctx.provider, preferred_source, resolved);
-            };
-            if (routed_credential == null) {
-                return missingCredentialResult(alloc, options, ctx.provider, preferred_source, read_failure);
+            var refresh_retry: auth_runtime.RefreshRetry = .{ .budget_ms = ctx.recovery_retry_budget_ms };
+            while (true) {
+                // Fresh per attempt so each retry gets its own SendGate and
+                // shares the same cancellation flag as the wait loop.
+                var routed_transport: oauth_transport.Cancellable = .{
+                    .inner = cfg.gateway_provider.oauth_transport,
+                    .cancel_flag = ctx.cancelFlag(),
+                    .cancel_until_sent = true,
+                };
+                // Startup has usually just read this credential; preparing that
+                // read spares a second read of the store, a Keychain helper on macOS.
+                var startup_read = startup.takeCredentialRead(ctx.provider, preferred_source, .refresh_if_needed);
+                // Why the read found no credential, when it knows, for the
+                // message: such as an older fx that changed the shared fx login.
+                var read_failure: ?credentials.LoadFailure = null;
+                var no_transport = false;
+                routed_credential = (if (startup_read) |*read| prepared: {
+                    read_failure = read.failure;
+                    break :prepared auth_runtime.prepareReadCredential(alloc, ctx.provider, read);
+                } else if (takeStartupRead(&scope, ctx.provider, preferred_source)) |read| prepared: {
+                    const finished = read.finish();
+                    if (finished) |resolution| read_failure = resolution.failure else |e| no_transport = e == error.OAuthTransportUnavailable;
+                    break :prepared auth_runtime.prepareCredentialRead(alloc, ctx.provider, preferred_source, finished);
+                } else prepared: {
+                    const resolved = credentials.resolveForProvider(
+                        alloc,
+                        routed_transport.provider(),
+                        cfg.secret_store,
+                        .refresh_if_needed,
+                        ctx.provider,
+                        preferred_source,
+                    );
+                    if (resolved) |resolution| read_failure = resolution.failure else |e| no_transport = @as(anyerror, e) == error.OAuthTransportUnavailable;
+                    break :prepared auth_runtime.prepareCredentialRead(alloc, ctx.provider, preferred_source, resolved);
+                }) catch |err| {
+                    if (err == error.Cancelled) try ctx.checkCancellation();
+                    if (no_transport or (read_failure != null and read_failure.?.err == error.OAuthTransportUnavailable) or !auth_runtime.isTemporaryPreparationError(err)) return err;
+                    if (auth_runtime.waitForRefreshRetry(&refresh_retry, ctx.cancelFlag(), &ctx, pushRouteRecoveryStatus) catch |wait_err| {
+                        if (wait_err == error.Cancelled) try ctx.checkCancellation();
+                        return wait_err;
+                    }) continue;
+                    return err;
+                };
+                if (refresh_retry.active) beginRouteRecoveryRequest(&ctx);
+                if (routed_credential == null) {
+                    return missingCredentialResult(alloc, options, ctx.provider, preferred_source, read_failure);
+                }
+                break :routed &routed_credential.?;
             }
-            break :routed &routed_credential.?;
         };
         // A Ctrl-C after the resumed session's refresh sent ends the run here,
         // before the Token Pass check or the image catalog starts.

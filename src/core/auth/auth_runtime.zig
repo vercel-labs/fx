@@ -273,6 +273,34 @@ pub fn retryBootNowMs() u64 {
     return if (ns <= 0) 0 else @intCast(@divTrunc(ns, std.time.ns_per_ms));
 }
 
+pub fn isTemporaryPreparationError(err: anyerror) bool {
+    return err == error.CredentialTemporarilyUnavailable or err == error.FxLoginAccountCheckUnavailable;
+}
+
+/// Waits out the next backoff interval for a temporary refresh failure, polling
+/// `cancel` every 25 ms and publishing status changes via `on_status`. Returns
+/// `true` when due to retry, `false` when the budget is exhausted or the build
+/// is single-threaded, and `error.Cancelled` on cancel (resetting `retry`).
+pub noinline fn waitForRefreshRetry(retry: *RefreshRetry, cancel: *const std.atomic.Value(bool), ctx: *anyopaque, on_status: *const fn (*anyopaque, types.RouteRecoveryStatus) anyerror!void) anyerror!bool {
+    if (comptime builtin.single_threaded) return false;
+    errdefer retry.reset();
+    if (cancel.load(.seq_cst)) return error.Cancelled;
+    const start_ms = retryBootNowMs();
+    if (retry.failed(start_ms)) |status| if (retry.active) try on_status(ctx, status);
+    if (!retry.active) return false;
+    var next_tick_ms = start_ms +| 100;
+    while (!cancel.load(.seq_cst)) {
+        const now_ms = retryBootNowMs();
+        if (now_ms >= next_tick_ms) {
+            next_tick_ms = now_ms +| 100;
+            const step = retry.tick(now_ms);
+            if (step.status) |status| try on_status(ctx, status);
+            if (step.due) return true;
+        } else io_mod.getIo().sleep(.fromNanoseconds(@as(i96, @min(25, next_tick_ms - now_ms)) * std.time.ns_per_ms), .awake) catch {}; // An early wakeup simply rechecks cancel and the clock.
+    }
+    return error.Cancelled;
+}
+
 test "a sign-in failure names a network reason and nothing for a denial or an unknown error" {
     try std.testing.expectEqualStrings("DNS lookup failed", signInFailureReason(.fx_login, error.NameServerFailure).?);
     try std.testing.expectEqualStrings("connection refused", signInFailureReason(.stored_key, error.ConnectionRefused).?);
@@ -9994,6 +10022,54 @@ test "RefreshRetry tracks backoff, retrying transitions, budget cap, and runtime
         .{ .err = error.InvalidGrant, .retryable = false },
         .{ .err = error.CredentialRefreshRejected, .retryable = false },
     }) |case| try std.testing.expectEqual(case.retryable, classifyCredentialFailure(.fx_login, case.err).retryable());
+}
+
+test "isTemporaryPreparationError and waitForRefreshRetry handle budget and cancel" {
+    try std.testing.expect(isTemporaryPreparationError(error.CredentialTemporarilyUnavailable));
+    try std.testing.expect(isTemporaryPreparationError(error.FxLoginAccountCheckUnavailable));
+    for ([_]anyerror{
+        error.CredentialStorageUnavailable,
+        error.CredentialRefreshPersistenceUncertain,
+        error.CredentialAuthorityChanged,
+        error.InvalidGrant,
+        error.CredentialRefreshRejected,
+        error.GoogleSignInRequired,
+        error.OutOfMemory,
+        error.Cancelled,
+        error.OAuthTransportUnavailable,
+    }) |err| try std.testing.expect(!isTemporaryPreparationError(err));
+
+    const Sink = struct {
+        cancel: *std.atomic.Value(bool),
+        cancel_on_emit: bool = false,
+        count: usize = 0,
+        last_kind: ?types.RouteRecoveryStatus.Kind = null,
+        fn emit(raw: *anyopaque, status: types.RouteRecoveryStatus) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.count += 1;
+            self.last_kind = status.kind;
+            if (self.cancel_on_emit) self.cancel.store(true, .seq_cst);
+        }
+    };
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var sink: Sink = .{ .cancel = &cancel };
+    var budgeted: RefreshRetry = .{ .budget_ms = 100 };
+    try std.testing.expect(!try waitForRefreshRetry(&budgeted, &cancel, &sink, Sink.emit));
+    try std.testing.expect(!budgeted.active);
+    try std.testing.expectEqual(@as(usize, 0), sink.count);
+
+    if (comptime !builtin.single_threaded) {
+        var retry: RefreshRetry = .{};
+        sink.cancel_on_emit = true;
+        try std.testing.expectError(error.Cancelled, waitForRefreshRetry(&retry, &cancel, &sink, Sink.emit));
+        try std.testing.expect(!retry.active);
+        try std.testing.expectEqual(@as(usize, 1), sink.count);
+        try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.waiting, sink.last_kind.?);
+
+        _ = retry.failed(1_000);
+        try std.testing.expectError(error.Cancelled, waitForRefreshRetry(&retry, &cancel, &sink, Sink.emit));
+        try std.testing.expect(!retry.active);
+    }
 }
 
 const refresh_retry_step_buffer_bytes = 256;

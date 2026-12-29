@@ -20337,10 +20337,12 @@ test "processQueuedPrompt reports the selected login after refresh failure witho
     hooks.credential_refresh_error = error.OAuthRequestFailed;
     defer hooks.deinit();
     var fixture = PromptFixture{};
+    var cfg = fixture.config();
+    cfg.recovery_retry_budget_ms = 100;
     var job = fixture.job();
     job.credential_source = .fx_login;
 
-    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+    try runFakePrompt(&gateway, &hooks, cfg, job);
 
     try std.testing.expectEqual(@as(usize, 1), gateway.request_api_keys.items.len);
     try std.testing.expectEqualStrings("key", gateway.request_api_keys.items[0]);
@@ -20350,6 +20352,69 @@ test "processQueuedPrompt reports the selected login after refresh failure witho
     try std.testing.expectEqual(std.http.Status.unauthorized, hooks.http_status.?);
     try std.testing.expectEqual(types.CredentialSource.fx_login, hooks.http_credential_source.?);
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+}
+
+test "processQueuedPrompt retries temporary 401 renewal directly and stops on terminal errors" {
+    const alloc = std.testing.allocator;
+    const Refresh = struct {
+        fn run(raw: *anyopaque, a: Allocator, _: types.CredentialSource, mode: runtime_deps.CredentialRefreshMode, _: ?[]const u8, _: ?[]const u8) anyerror!?runtime_deps.RefreshedGatewayCredential {
+            const h: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+            try h.credential_refresh_modes.append(h.alloc, mode);
+            if (mode == .if_needed) return null;
+            const step = h.credential_refresh_index;
+            h.credential_refresh_index += 1;
+            return switch (step) {
+                0, 2 => error.OAuthRequestFailed,
+                1, 3 => .{ .token = try a.dupe(u8, "key") },
+                else => .{ .token = try a.dupe(u8, "fresh-token") },
+            };
+        }
+    };
+    const completions = [_]FakeCompletion{
+        .{ .status = .unauthorized, .err_body = "{\"error\":{\"message\":\"expired\"}}" },
+        .{ .content = "ok" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.credential_source = .fx_login;
+    const cfg = fixture.config();
+    hooks.workspace_root = cfg.workspace_root;
+    var deps = hooks.deps();
+    deps.agent_stream_provider = gateway.provider();
+    deps.refresh_gateway_credential = Refresh.run;
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(alloc);
+    try runtime_orchestrator.processAgentPrompt(&agent, &deps, null, test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, cfg.workspace_root), cfg, job);
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_api_keys.items.len);
+    try std.testing.expectEqualStrings("key", gateway.request_api_keys.items[0]);
+    try std.testing.expectEqualStrings("fresh-token", gateway.request_api_keys.items[1]);
+    try std.testing.expectEqualSlices(runtime_deps.CredentialRefreshMode, &.{ .if_needed, .reload, .reload, .force, .reload, .force, .if_needed }, hooks.credential_refresh_modes.items);
+    var saw_wait = false;
+    for (hooks.route_recovery_statuses.items) |s| {
+        if (s.kind == .waiting and std.mem.startsWith(u8, s.text.slice(), "Waiting for the sign-in server · in ")) saw_wait = true;
+    }
+    try std.testing.expect(saw_wait);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+
+    for ([_]anyerror{ error.InvalidGrant, error.OAuthTransportUnavailable }) |err| {
+        var term_gw = FakeGateway.init(alloc, &completions);
+        defer term_gw.deinit();
+        var term_hooks = FakeAgentRuntimeDeps.init(alloc);
+        term_hooks.credential_refresh_error = err;
+        defer term_hooks.deinit();
+        var term_fixture = PromptFixture{};
+        var term_job = term_fixture.job();
+        term_job.credential_source = .fx_login;
+        try runFakePrompt(&term_gw, &term_hooks, term_fixture.config(), term_job);
+        try std.testing.expectEqual(@as(usize, 1), term_gw.request_api_keys.items.len);
+        try std.testing.expectEqual(@as(usize, 0), term_hooks.route_recovery_statuses.items.len);
+        try std.testing.expectEqual(std.http.Status.unauthorized, term_hooks.http_status.?);
+    }
 }
 
 test "processQueuedPrompt does not refresh or retry non-refreshable credential sources" {

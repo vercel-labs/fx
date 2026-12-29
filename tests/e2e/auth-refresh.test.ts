@@ -1554,7 +1554,7 @@ test(
         if (attempt === 0) await bothSent();
       };
       world.revoke(0);
-      const results = await Promise.all(["p1", "p2"].map((label) => spawnSharedAsk(world, label).done));
+      const results = await Promise.all(["p1", "p2"].map((label) => spawnSharedAsk(world, label, { FX_TEST_RECOVERY_RETRY_BUDGET_MS: "100" }).done));
       expect(results.filter((result) => result.code === 0), results.map(described).join("\n")).toHaveLength(1);
       expect(world.tokenRequests).toEqual([sharedRefresh(0), sharedRefresh(0)]);
       expect(savedGeneration(world.home)).toBe(1);
@@ -2352,6 +2352,7 @@ for (const { provider, lifetime, extra } of unusableLifetimes) {
             FX_AUTO_UPGRADE: "0",
             FX_GATEWAY_BASE_URL: gateway.baseUrl,
             FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_RECOVERY_RETRY_BUDGET_MS: "100",
             ...fake.env,
           },
           timeoutMs: TIMEOUT,
@@ -2441,7 +2442,7 @@ for (const failure of ["answers 503", "is offline"] as const) {
         ? { ...env, FX_TEST_GROK_USERINFO_URL: deadEndpointUrl("/userinfo") }
         : env;
 
-      const first = await runFx(["ask", "--json", "--no-save", "first"], { env: firstEnv, timeoutMs: TIMEOUT });
+      const first = await runFx(["ask", "--json", "--no-save", "first"], { env: { ...firstEnv, FX_TEST_RECOVERY_RETRY_BUDGET_MS: "100" }, timeoutMs: TIMEOUT });
       const described = `stdout: ${first.stdout}\nstderr: ${first.stderr}`;
       expect({ code: first.code, signal: first.signal }, described).toEqual({ code: 1, signal: null });
       expect(JSON.parse(first.stdout).error, described).toBe("CredentialTemporarilyUnavailable");
@@ -2515,6 +2516,7 @@ for (const { provider, status, keeps } of refreshRefusals) {
             FX_GATEWAY_BASE_URL: gateway.baseUrl,
             FX_GATEWAY_CHAT_URL: gateway.chatUrl,
             FX_TRACE_LOG: tracePath,
+            ...(keeps ? { FX_TEST_RECOVERY_RETRY_BUDGET_MS: "100" } : {}),
             ...fake.env,
           },
           timeoutMs: TIMEOUT,
@@ -2574,7 +2576,7 @@ test(
       FX_MODEL: FAKE_GATEWAY_MODEL,
     };
 
-    const first = await runFx(["ask", "--json", "--no-save", "first"], { env, timeoutMs: TIMEOUT });
+    const first = await runFx(["ask", "--json", "--no-save", "first"], { env: { ...env, FX_TEST_RECOVERY_RETRY_BUDGET_MS: "100" }, timeoutMs: TIMEOUT });
     const described = `stdout: ${first.stdout}\nstderr: ${first.stderr}`;
     expect({ code: first.code, signal: first.signal }, described).toEqual({ code: 1, signal: null });
     expect(JSON.parse(first.stdout).error, described).toBe("CredentialTemporarilyUnavailable");
@@ -2641,7 +2643,7 @@ for (const { lifetime, extra } of fxLoginUnusableLifetimes) {
         FX_MODEL: FAKE_GATEWAY_MODEL,
       };
 
-      const first = await runFx(["ask", "--json", "--no-save", "first"], { env, timeoutMs: TIMEOUT });
+      const first = await runFx(["ask", "--json", "--no-save", "first"], { env: { ...env, FX_TEST_RECOVERY_RETRY_BUDGET_MS: "100" }, timeoutMs: TIMEOUT });
       const described = `stdout: ${first.stdout}\nstderr: ${first.stderr}`;
       expect({ code: first.code, signal: first.signal }, described).toEqual({ code: 1, signal: null });
       expect(JSON.parse(first.stdout).error, described).toBe("CredentialTemporarilyUnavailable");
@@ -2719,6 +2721,7 @@ for (const { endpoint, status, keeps } of fxLoginRefusals) {
           FX_GATEWAY_BASE_URL: gateway.baseUrl,
           FX_GATEWAY_CHAT_URL: gateway.chatUrl,
           FX_TRACE_LOG: tracePath,
+          ...(keeps ? { FX_TEST_RECOVERY_RETRY_BUDGET_MS: "100" } : {}),
         },
         timeoutMs: TIMEOUT,
       });
@@ -3643,7 +3646,7 @@ describe("fx login failure never falls back to stored API key", () => {
 
       const jsonResult = await runFx(["ask", "--json", "--no-save", "hello"], {
         cwd: home,
-        env: askEnv(home, gateway, issuer.issuerUrl),
+        env: { ...askEnv(home, gateway, issuer.issuerUrl), FX_TEST_RECOVERY_RETRY_BUDGET_MS: "100" },
         timeoutMs: TIMEOUT,
       });
       const jsonDiag = `code=${jsonResult.code} signal=${jsonResult.signal}\nstdout: ${jsonResult.stdout}\nstderr: ${jsonResult.stderr}`;
@@ -3657,7 +3660,7 @@ describe("fx login failure never falls back to stored API key", () => {
 
       const textResult = await runFx(["ask", "--no-save", "hello"], {
         cwd: home,
-        env: askEnv(home, gateway, issuer.issuerUrl),
+        env: { ...askEnv(home, gateway, issuer.issuerUrl), FX_TEST_RECOVERY_RETRY_BUDGET_MS: "100" },
         timeoutMs: TIMEOUT,
       });
       const textDiag = `code=${textResult.code} signal=${textResult.signal}\nstdout: ${textResult.stdout}\nstderr: ${textResult.stderr}`;
@@ -3816,7 +3819,10 @@ describe("fx login failure never falls back to stored API key", () => {
 
         const result = await runFx(["ask", "--json", "--no-save", "hello"], {
           cwd: home,
-          env: askEnv(home, gateway, issuer.issuerUrl),
+          env: {
+            ...askEnv(home, gateway, issuer.issuerUrl),
+            ...(kind === "expired_500" || kind === "expired_401" ? { FX_TEST_RECOVERY_RETRY_BUDGET_MS: "100" } : {}),
+          },
           timeoutMs: 15_000,
         });
         const diag =
@@ -4280,7 +4286,7 @@ describe("terminal OAuth refresh error classification", () => {
       server.setReply(reply);
 
       const result = await runFx(["ask", "--json", "--no-save", "hello"], {
-        env: providerEnv(provider, home, server.baseUrl, gateway, tracePath),
+        env: { ...providerEnv(provider, home, server.baseUrl, gateway, tracePath), ...(keeps ? { FX_TEST_RECOVERY_RETRY_BUDGET_MS: "100" } : {}) },
         timeoutMs: 15_000,
       });
       const diag = `${label} provider=${provider} status=${reply.status} body=${JSON.stringify(reply.body)} code=${result.code} signal=${result.signal} timedOut=${result.timedOut}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`;
@@ -4379,6 +4385,229 @@ describe("terminal OAuth refresh error classification", () => {
         !terminal,
         `seed=${SEED} iter=${i} kind=${payload.kind}`,
       );
+    }
+  }, 60_000);
+});
+
+describe("automatic retry for temporary fx ask and mid-turn refresh errors", () => {
+  type StopOrRecover = "token_503" | "account_check_503" | "budget_exhausted" | "invalid_grant" | "mid_401_503";
+  type RetryScenario = StopOrRecover | "sigint_backoff";
+  const RETRY_NOTICE = "Waiting for the sign-in server · in ";
+  const REPLY_TEXT = "ASK_RETRY_OK";
+  const SECRETS = [
+    "expired-access-token", "old-access-token", "acct-access-token", "rotated-access-token",
+    "acquired-login-token", "seeded-refresh-token", "acct-refresh-token", "rotated-refresh-token",
+  ] as const;
+  const SPECS: Record<StopOrRecover, {
+    code: number; tokens: number; checks: number; bearers: string[]; budget: string;
+    notice?: string; tryTwo?: boolean; keepAuth?: boolean;
+  }> = {
+    token_503: { code: 0, tokens: 3, checks: 0, bearers: ["rotated-access-token"], budget: "30000", notice: RETRY_NOTICE, tryTwo: true },
+    account_check_503: { code: 0, tokens: 0, checks: 2, bearers: ["acct-access-token"], budget: "30000", notice: RETRY_NOTICE },
+    budget_exhausted: { code: 1, tokens: 2, checks: 0, bearers: [], budget: "1500", notice: RETRY_NOTICE, keepAuth: true },
+    invalid_grant: { code: 1, tokens: 1, checks: 0, bearers: [], budget: "30000" },
+    mid_401_503: { code: 0, tokens: 3, checks: 0, bearers: ["old-access-token", "acquired-login-token"], budget: "30000" },
+  };
+
+  function startRetryIssuer(kind: RetryScenario) {
+    let tokenCalls = 0;
+    let deviceCalls = 0;
+    let outageChecks = 0;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const base = `http://127.0.0.1:${server.port}`;
+        const path = new URL(request.url).pathname;
+        if (path === "/.well-known/openid-configuration") {
+          return Response.json({
+            issuer: base,
+            device_authorization_endpoint: `${base}/oauth/device`,
+            token_endpoint: `${base}/oauth/token`,
+            revocation_endpoint: `${base}/oauth/revoke`,
+            ...(kind === "account_check_503" ? { userinfo_endpoint: `${base}/userinfo` } : {}),
+          });
+        }
+        if (path === "/oauth/device") { deviceCalls += 1; return new Response("unexpected", { status: 500 }); }
+        if (path === "/userinfo") {
+          outageChecks += 1;
+          return outageChecks === 1 ? new Response("unavailable", { status: 503 }) : Response.json({ sub: "acct_fixture" });
+        }
+        if (path === "/oauth/token") {
+          tokenCalls += 1;
+          if (kind === "invalid_grant") return Response.json({ error: "invalid_grant" }, { status: 400 });
+          if (kind === "budget_exhausted" || kind === "sigint_backoff" || tokenCalls <= 2) {
+            return new Response("unavailable", { status: 503 });
+          }
+          return Response.json({
+            access_token: kind === "mid_401_503" ? "acquired-login-token" : "rotated-access-token",
+            refresh_token: "rotated-refresh-token",
+            expires_in: 3600,
+            scope: "openid offline_access use:ai-gateway",
+            token_type: "Bearer",
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    const stop = () => server.stop(true);
+    afterTest.push(stop);
+    return { url: `http://127.0.0.1:${server.port}`, tokenCalls: () => tokenCalls, deviceCalls: () => deviceCalls, outageChecks: () => outageChecks, stop };
+  }
+
+  function seedAccountCheckStore(home: string): void {
+    const fxDir = join(home, ".fx");
+    for (const dir of ["logins", "credentials"]) {
+      mkdirSync(join(fxDir, dir), { recursive: true, mode: 0o700 });
+      chmodSync(join(fxDir, dir), 0o700);
+    }
+    for (const [rel, data] of [
+      ["logins/team_b.json", { version: 2, team_id: "team_b", team_slug: "team-b", old_record_account: "acct_fixture", credential: "_auth" }],
+      ["logins.json", { version: 2, last: "team_b", keys: ["team_b"] }],
+    ] as const) {
+      writeFileSync(join(fxDir, rel), JSON.stringify(data) + "\n", { mode: 0o600 });
+      chmodSync(join(fxDir, rel), 0o600);
+    }
+  }
+
+  function retryEnv(home: string, issuerUrl: string, gateway: ReturnType<typeof startSharedDynamicFakeGateway>, tracePath: string, budgetMs?: string): Record<string, string> {
+    return {
+      HOME: home, NO_COLOR: "1", FX_SOUND: "0", FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_SKIP_ONBOARDING: "1", FX_AUTO_UPGRADE: "0", FX_NO_OPEN_BROWSER: "1",
+      FX_OAUTH_CLIENT_ID: "test-client", FX_TEST_OAUTH_ISSUER_URL: issuerUrl,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      FX_MODEL: FAKE_GATEWAY_MODEL, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "auth,agent,prompt",
+      ...(budgetMs !== undefined ? { FX_TEST_RECOVERY_RETRY_BUDGET_MS: budgetMs } : {}),
+    };
+  }
+
+  async function streamUntil(stream: ReadableStream<Uint8Array>, needle: string, onMatch: () => void) {
+    const reader = stream.getReader();
+    const decoder = new TextDecoder();
+    let text = "";
+    let matched = false;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        text += decoder.decode(value, { stream: true });
+        if (!matched && text.includes(needle)) { matched = true; onMatch(); }
+      }
+      text += decoder.decode();
+    } finally { reader.releaseLock(); }
+    return { text, matched };
+  }
+
+  async function runRetryScenario(kind: RetryScenario, label: string): Promise<void> {
+    const home = createIsolatedTestHome();
+    afterTest.push(() => cleanupIsolatedTestHome(home));
+    chmodSync(home, 0o700);
+    const tracePath = join(home, "trace.log");
+    writeFileSync(tracePath, "", { mode: 0o600 });
+    chmodSync(tracePath, 0o600);
+    const issuer = startRetryIssuer(kind);
+    const accepted = kind === "mid_401_503" ? "acquired-login-token" : kind === "account_check_503" ? "acct-access-token" : "rotated-access-token";
+    const gateway = startDynamicFakeGateway(() =>
+      bearer(gateway.requests.at(-1)!.headers) === accepted ? fakeGatewayFinalText(REPLY_TEXT) : unauthorized(),
+    );
+    const authFile = join(home, ".fx", "auth.json");
+    const assertClean = (texts: readonly string[], diag: string) => {
+      for (const s of SECRETS) for (const t of texts) expect(t, diag).not.toContain(s);
+    };
+    try {
+      const unexpired = kind === "mid_401_503" || kind === "account_check_503";
+      writeSharedFxLogin(
+        home,
+        issuer.url,
+        kind === "mid_401_503" ? "old-access-token" : kind === "account_check_503" ? "acct-access-token" : "expired-access-token",
+        {
+          refreshToken: kind === "account_check_503" ? "acct-refresh-token" : "seeded-refresh-token",
+          expiresAtMs: unexpired ? Date.now() + 3_600_000 : Date.now() - 60_000,
+          ...(kind === "account_check_503" ? { fxAccount: null } : {}),
+        },
+      );
+      if (kind === "account_check_503") seedAccountCheckStore(home);
+
+      if (kind === "sigint_backoff") {
+        const proc = bunSpawnFx(["ask", "--no-save", "hello"], {
+          cwd: home, stdin: "ignore", stdout: "pipe", stderr: "pipe",
+          env: fxChildEnv(retryEnv(home, issuer.url, gateway, tracePath)),
+        });
+        const stopProc = () => { if (proc.exitCode === null) proc.kill("SIGKILL"); };
+        afterTest.push(stopProc);
+        let callsAtCancel = 0;
+        let cancelledAt = 0;
+        try {
+          const [stdout, stderr, exitCode] = await Promise.all([
+            new Response(proc.stdout).text(),
+            streamUntil(proc.stderr, RETRY_NOTICE, () => { callsAtCancel = issuer.tokenCalls(); cancelledAt = Date.now(); proc.kill("SIGINT"); }),
+            proc.exited,
+          ]);
+          const diag = `${label} code=${exitCode} sig=${proc.signalCode} matched=${stderr.matched} calls=${issuer.tokenCalls()} atCancel=${callsAtCancel}\nstdout: ${stdout}\nstderr: ${stderr.text}`;
+          expect(stderr.matched, diag).toBe(true);
+          expect(callsAtCancel, diag).toBeGreaterThanOrEqual(1);
+          expect(exitCode === 130 || proc.signalCode === "SIGINT", diag).toBe(true);
+          expect(Date.now() - cancelledAt, diag).toBeLessThan(5_000);
+          expect(gateway.requests, diag).toHaveLength(0);
+          expect(existsSync(authFile), diag).toBe(true);
+          expect(issuer.tokenCalls(), diag).toBe(callsAtCancel);
+          expect(issuer.deviceCalls(), diag).toBe(0);
+          assertClean([stderr.text, readFileSync(tracePath, "utf8")], diag);
+        } finally { stopProc(); }
+        return;
+      }
+
+      const spec = SPECS[kind];
+      const result = await runFx(["ask", "--no-save", "hello"], {
+        cwd: home,
+        env: { ...retryEnv(home, issuer.url, gateway, tracePath, spec.budget), AI_GATEWAY_API_KEY: undefined, VERCEL_OIDC_TOKEN: undefined },
+        timeoutMs: kind === "budget_exhausted" ? 8_000 : TIMEOUT,
+      });
+      const diag = `${label} code=${result.code} timedOut=${result.timedOut} token=${issuer.tokenCalls()} checks=${issuer.outageChecks()} gw=${gateway.requests.length}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`;
+      expect(result.timedOut, diag).toBe(false);
+      expect(result.code, diag).toBe(spec.code);
+      expect(issuer.tokenCalls(), diag).toBe(spec.tokens);
+      expect(issuer.outageChecks(), diag).toBe(spec.checks);
+      expect(issuer.deviceCalls(), diag).toBe(0);
+      expect(gateway.requests.map((r) => bearer(r.headers)), diag).toEqual(spec.bearers);
+      if (spec.code === 0) expect(result.stdout, diag).toContain(REPLY_TEXT);
+      if (spec.notice) expect(result.stderr, diag).toContain(spec.notice);
+      if (spec.tryTwo) expect(result.stderr, diag).toContain("(try 2)");
+      if (spec.keepAuth) expect(existsSync(authFile), diag).toBe(true);
+      assertClean(kind === "invalid_grant" ? [result.stdout, result.stderr, readFileSync(tracePath, "utf8")] : [result.stderr, readFileSync(tracePath, "utf8")], diag);
+    } finally {
+      gateway.stop();
+      issuer.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }
+
+  for (const kind of ["token_503", "account_check_503"] as const) {
+    test(`before-turn recovery retries ${kind}`, () => runRetryScenario(kind, kind), TIMEOUT);
+  }
+  for (const kind of ["budget_exhausted", "invalid_grant"] as const) {
+    test(`stops cleanly on ${kind}`, () => runRetryScenario(kind, kind), TIMEOUT);
+  }
+  test("SIGINT cancels backoff wait cleanly without extra refreshes", () => runRetryScenario("sigint_backoff", "sigint_backoff"), 15_000);
+  test("mid-turn 401 retries token refresh directly before resending to gateway", () => runRetryScenario("mid_401_503", "mid_401_503"), TIMEOUT);
+
+  test("seeded randomized retry scenarios match exact call counts and exit codes", async () => {
+    const SEED = 20261229;
+    const rng = mulberry32(SEED);
+    const pool = [
+      ["503_recover", "token_503"], ["mid_401_503", "mid_401_503"],
+      ["budget_stop", "budget_exhausted"], ["invalid_grant", "invalid_grant"], ["sigint_backoff", "sigint_backoff"],
+    ] as const;
+    const order = [...pool];
+    for (let i = order.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(rng() * (i + 1));
+      [order[i], order[j]] = [order[j]!, order[i]!];
+    }
+    order.push(pick(rng, pool));
+    for (let i = 0; i < order.length; i += 1) {
+      const [name, kind] = order[i]!;
+      await runRetryScenario(kind, `seed=${SEED} iter=${i} ${name}`);
     }
   }, 60_000);
 });

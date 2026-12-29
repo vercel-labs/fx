@@ -10846,6 +10846,7 @@ fn renewRejectedCredentialForJob(
     active_api_key: *[]const u8,
     owned_api_key: *?[]u8,
     sign_in_detail: *?[]const u8,
+    temporary_failure: ?*bool,
     trace_ctx: TraceContext,
 ) !bool {
     // A host can free the active key while it loads the stored one, such as
@@ -10855,6 +10856,7 @@ fn renewRejectedCredentialForJob(
     defer secret.zeroAndFree(alloc, rejected);
     const renewal = try credential_renewal.renewRejected(deps, alloc, jobSignIn(job.*), rejected, trace_ctx);
     sign_in_detail.* = renewal.sign_in_detail;
+    if (temporary_failure) |out| out.* = renewal.temporary_failure;
     // Adopt the stored one even when it is the rejected token: the job then
     // owns the bytes it holds if the forced refresh gives nothing.
     if (renewal.stored) |stored| adoptJobCredential(alloc, job, job_arena, .reload, stored, active_api_key, owned_api_key, trace_ctx) catch |err| {
@@ -10863,6 +10865,22 @@ fn renewRejectedCredentialForJob(
     };
     if (renewal.forced) |forced| try adoptJobCredential(alloc, job, job_arena, .force, forced, active_api_key, owned_api_key, trace_ctx);
     return renewal.resend;
+}
+
+/// Waits to resend after a 401; when `retry_renewal` is set, retries renewal
+/// directly between waits so the rejected token and body are not re-sent.
+noinline fn waitForAuthResend(request_recovery: *runtime_request_recovery.RequestRecovery, step_cancel: *const StepCancel, stream_ctx: *runtime_assistant_stream.StreamChunkContext, partial_assistant: *[]const u8, checkpoint: SteeredWaitCheckpoint, retry_renewal: bool, job: *QueuedPrompt, active_api_key: *[]const u8, owned_api_key: *?[]u8, sign_in_detail: *?[]const u8) !StepCancel.ResendWait {
+    var steered = false;
+    while (true) {
+        _ = try request_recovery.failed(if (retry_renewal) .{ .kind = .server, .cause_text = credential_renewal.refresh_retry_cause } else .{ .kind = .refused });
+        const wait = try step_cancel.waitForResend(request_recovery, stream_ctx, partial_assistant, checkpoint);
+        if (!retry_renewal or (wait != .resend and wait != .steered_resend)) return wait;
+        if (wait == .steered_resend) steered = true;
+        if (request_recovery.cancel_flag.load(.seq_cst)) return .stopped;
+        var temporary = false;
+        if (try renewRejectedCredentialForJob(step_cancel.deps, std.heap.c_allocator, job, step_cancel.arena, active_api_key, owned_api_key, sign_in_detail, &temporary, step_cancel.step_ctx)) return if (steered) .steered_resend else .resend;
+        if (!temporary) return .stopped;
+    }
 }
 
 const ReviewCredentialRefresher = struct {
@@ -10899,6 +10917,7 @@ const ReviewCredentialRefresher = struct {
             self.active_api_key,
             self.owned_api_key,
             &sign_in_detail,
+            null,
             self.trace_ctx,
         );
         if (!resend) return null;
@@ -16348,6 +16367,7 @@ fn processQueuedPromptLoop(
         attempt: while (true) {
             _ = attempt_arena_state.reset(.retain_capacity);
             const attempt_arena = attempt_arena_state.allocator();
+            var refresh_temporary_failure = false;
             // Every attempt of the request starts here: the first, each
             // resend, and the rebuild after a compaction that finished as
             // the person cancelled. A cancel seen here builds and sends
@@ -17745,6 +17765,7 @@ fn processQueuedPromptLoop(
                         &active_api_key,
                         &owned_refreshed_api_key,
                         &sign_in_detail,
+                        &refresh_temporary_failure,
                         step_ctx,
                     );
                     if (renewed) {
@@ -18193,22 +18214,20 @@ fn processQueuedPromptLoop(
             // The resend reloads the saved login, and its own 401 rotates
             // it. Esc during the wait falls through to the cancel path
             // below. A host that cannot ask ends the turn as before.
-            if (response_failure) |failure| if (failure.kind == .unauthorized and auth_retry_used and
-                gatewayLogin(job.credential_source) and
-                request_recovery.canAskUser() and !config.cancel_flag.load(.seq_cst))
+            if (response_failure) |failure| if (failure.kind == .unauthorized and !config.cancel_flag.load(.seq_cst) and
+                (refresh_temporary_failure or (auth_retry_used and gatewayLogin(job.credential_source) and request_recovery.canAskUser())))
             {
-                if (!auth_reason_shown) {
+                if (!refresh_temporary_failure and !auth_reason_shown) {
                     try pushWaitingHttpFailureReason(deps, arena, failure, job, request_capabilities);
                     try pushRefusedTeamHint(deps, arena, job);
                     auth_reason_shown = true;
                 }
-                _ = try request_recovery.failed(.{ .kind = .refused });
                 var partial_assistant = stream_ctx.interruption_source_or("");
-                const wait = try step_cancel.waitForResend(&request_recovery, &stream_ctx, &partial_assistant, .{
+                const wait = try waitForAuthResend(&request_recovery, &step_cancel, &stream_ctx, &partial_assistant, .{
                     .route_model = gateway_model,
                     .requested_fast_mode = selected_fast_mode,
                     .fast_mode = attempt_fast_mode,
-                });
+                }, refresh_temporary_failure, &job, &active_api_key, &owned_refreshed_api_key, &sign_in_detail);
                 if (wait == .yielded) {
                     stream_result.deinit(arena);
                     stream_result_set = false;
@@ -18228,12 +18247,11 @@ fn processQueuedPromptLoop(
                 if (wait != .stopped) {
                     stream_result.deinit(arena);
                     stream_result_set = false;
-                    // Another fx process may have saved a newer login.
-                    credential_reload_pending = true;
-                    // The resend's own 401 refreshes the login again, so a
-                    // login whose refresh stops working waits for a sign-in
-                    // instead of retrying here forever.
-                    auth_retry_used = false;
+                    // Another fx process may have saved a newer login; after a
+                    // direct credential renewal, keep the fresh token and count
+                    // this replay as the single post-401 auth retry.
+                    credential_reload_pending = !refresh_temporary_failure;
+                    auth_retry_used = refresh_temporary_failure;
                     if (wait == .resend) {
                         // A refused request reached no model.
                         recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
@@ -18268,6 +18286,7 @@ fn processQueuedPromptLoop(
             // another model, ends it on the error.
             var cancelled_model_rejection = false;
             if (response_failure) |failure| if (request_recovery.canAskUser() and
+                !request_recovery.budgetExhausted() and
                 !config.cancel_flag.load(.seq_cst))
             {
                 // A failure the account must fix ends the turn without a wait
