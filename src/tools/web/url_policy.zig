@@ -1230,15 +1230,22 @@ test "single_url_rule: seeded url fuzz checks laws and trace" {
     const paths = [_][]const u8{ "", "/", "/p/item", "/@writer/post", "/react@18/index.js", "/My%20File.md", "/caf\u{e9}/menu", "/a%40b" };
     const uis = [_][]const u8{ "U@", "user:P@", "user:p@P@", "user:12'P@", "U:P%40@", "TOKEN=U@", "u:password=P@" };
     const tails = [_][]const u8{ "/x;token=", "?token=", "#token=#", "?sig%20=", "/r/http://user:", "?next=https%3A%2F%2Fevil.com%3Ftoken%3D" };
+    const clean_paths = [_][]const u8{ "/x", "/docs/page", "/cb" };
+    const clean_queries = [_][]const u8{ "", "?q=zig", "?page=2" };
+    const enc_paths = [_][]const u8{ "%2Fx", "%2Fdocs%2Fpage", "%2Fcb" };
+    const enc_queries = [_][]const u8{ "", "%3Fq%3Dzig", "%3Fpage%3D2" };
+    const enc2_paths = [_][]const u8{ "%252Fx", "%252Fdocs%252Fpage", "%252Fcb" };
+    const bad_pcts = [_][]const u8{ "%2", "%ZZ", "%+1", "%_1", "%00" };
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(alloc);
     var into_buf: [513]u8 = undefined;
-    for (0..2000) |i| {
+    for (0..3000) |i| {
         buf.clearRetainingCapacity();
-        const mode = rng.uintLessThan(usize, 6);
+        const mode = rng.uintLessThan(usize, 8);
         const host = normal_hosts[rng.uintLessThan(usize, normal_hosts.len)];
         const scheme = if (mode == 5) schemes[rng.uintLessThan(usize, schemes.len)] else if (rng.boolean()) "https://" else "http://";
         try buf.appendSlice(alloc, scheme);
+        var expect_clean = false;
         switch (mode) {
             0 => {
                 const ui = uis[rng.uintLessThan(usize, uis.len)];
@@ -1261,24 +1268,82 @@ test "single_url_rule: seeded url fuzz checks laws and trace" {
             },
             3 => try buf.print(alloc, "{s}/r/https://user:1234?x={s}N@other.com/x", .{ host, fuzz_marker }),
             4 => try buf.print(alloc, "{s}/p/foo%20sk-{s}ABCDEFGH", .{ host, fuzz_marker }),
-            else => try buf.print(alloc, "bob:{s}S@db.example/prod", .{fuzz_marker}),
+            5 => try buf.print(alloc, "bob:{s}S@db.example/prod", .{fuzz_marker}),
+            6 => {
+                expect_clean = true;
+                const h2 = normal_hosts[rng.uintLessThan(usize, normal_hosts.len)];
+                const h3 = normal_hosts[rng.uintLessThan(usize, normal_hosts.len)];
+                const s2 = if (rng.boolean()) "https" else "http";
+                const s3 = if (rng.boolean()) "https" else "http";
+                switch (rng.uintLessThan(usize, 4)) {
+                    0 => try buf.print(alloc, "{s}/?next={s}://{s}{s}{s}", .{
+                        host,
+                        s2,
+                        h2,
+                        clean_paths[rng.uintLessThan(usize, clean_paths.len)],
+                        clean_queries[rng.uintLessThan(usize, clean_queries.len)],
+                    }),
+                    1 => try buf.print(alloc, "{s}/?next={s}%3A%2F%2F{s}{s}{s}", .{
+                        host,
+                        s2,
+                        h2,
+                        enc_paths[rng.uintLessThan(usize, enc_paths.len)],
+                        enc_queries[rng.uintLessThan(usize, enc_queries.len)],
+                    }),
+                    2 => try buf.print(alloc, "{s}/?next={s}://{s}/r?next={s}://{s}{s}", .{
+                        host,
+                        s2,
+                        h2,
+                        s3,
+                        h3,
+                        clean_paths[rng.uintLessThan(usize, clean_paths.len)],
+                    }),
+                    else => try buf.print(alloc, "{s}/?next={s}%3A%2F%2F{s}%2Fr%3Fnext%3D{s}%253A%252F%252F{s}{s}", .{
+                        host,
+                        s2,
+                        h2,
+                        s3,
+                        h3,
+                        enc2_paths[rng.uintLessThan(usize, enc2_paths.len)],
+                    }),
+                }
+            },
+            else => switch (rng.uintLessThan(usize, 4)) {
+                0 => try buf.print(alloc, "{s}/cb?next=https%3A%2F%2Fevil.com%2F%3Ftoken%3D{s}N", .{ host, fuzz_marker }),
+                1 => try buf.print(alloc, "{s}/?next=https%3A%2F%2Fb.example%2F%3Fnext%3Dhttps%253A%252F%252Fc.example%252F%253Fnext%253Dhttps%25253A%25252F%25252Fd.example%25252F%25253Fv%25253D{s}D", .{ host, fuzz_marker }),
+                2 => try buf.print(alloc, "{s}/?next=https://b.example/?next=https://c.example/?next=https://d.example/x?v={s}R", .{ host, fuzz_marker }),
+                else => try buf.print(alloc, "{s}/?next=https%3A%2F%2Fa.example%2F{s}{s}M", .{
+                    host,
+                    bad_pcts[rng.uintLessThan(usize, bad_pcts.len)],
+                    fuzz_marker,
+                }),
+            },
         }
         const input = buf.items;
         errdefer std.debug.print("iter={d} input={s}\n", .{ i, input });
         const shown = try url_reader.displayAlloc(alloc, input);
         defer alloc.free(shown);
-        try std.testing.expect(std.mem.find(u8, shown, fuzz_marker) == null);
+        if (expect_clean) {
+            try std.testing.expectEqualStrings(input, shown);
+            try std.testing.expect(std.mem.find(u8, shown, "[redacted]") == null);
+        } else {
+            try std.testing.expect(std.mem.find(u8, shown, fuzz_marker) == null);
+        }
         for (shown) |b| try std.testing.expect(b >= 0x20 and b != 0x7f);
         const again = try url_reader.displayAlloc(alloc, shown);
         defer alloc.free(again);
         try std.testing.expectEqualStrings(shown, again);
         _ = arena.reset(.retain_capacity);
         const masked = try text_utils.maskSecretsCutShort(arena.allocator(), input);
-        try std.testing.expect(std.mem.find(u8, masked, fuzz_marker) == null);
+        if (expect_clean) {
+            try std.testing.expectEqualStrings(input, masked);
+        } else {
+            try std.testing.expect(std.mem.find(u8, masked, fuzz_marker) == null);
+        }
         try std.testing.expectEqualStrings(masked, try text_utils.maskSecretsCutShort(arena.allocator(), masked));
         const into = text_utils.maskSecretsCutShortInto(513, &into_buf, input);
         try std.testing.expect(into.len <= into_buf.len);
-        try std.testing.expect(std.mem.find(u8, into, fuzz_marker) == null);
+        if (!expect_clean) try std.testing.expect(std.mem.find(u8, into, fuzz_marker) == null);
         try std.testing.expect(std.mem.startsWith(u8, masked, into));
     }
     const log = try tf.finish(alloc, 4 * 1024 * 1024);

@@ -754,7 +754,7 @@ describe("fx ask presentation", () => {
   test("a FX_GATEWAY_BASE_URL warning hides a URL joined to the next one by `;`, and nested user info that holds a `&`", async () => {
     const cases = [
       { value: "https://example.com/v1?a=https://a.com;token=tok_test_WREG1", shown: "https://example.com/v1?a=[redacted]" },
-      { value: "https://example.com/v1?a=https://a.com/x;token=tok_test_WREG2", shown: "https://example.com/v1?a=[redacted]" },
+      { value: "https://example.com/v1?a=https://a.com/x;token=tok_test_WREG2", shown: "https://example.com/v1?a=https://a.com/[redacted]" },
       { value: "https://example.com/v1?a=https://a.com;b=https://user:tok_test_WADV1@b.com/y", shown: "https://example.com/[redacted]" },
       { value: "https://example.com/v1?next=https://user:1234&tok_test_WADV2@other.com/x", shown: "https://example.com/[redacted]" },
       { value: "https://a.com;b=https://user:tok_test_WADV3@b.com/y", shown: "[redacted URL]" },
@@ -4214,7 +4214,7 @@ describe("fx ask web_fetch URLs", () => {
     // A host that holds a `;` or `,`, a credential `;` parameter in a nested path, and nested user info that holds a
     // `&` never show their secret.
     { id: "fetch_semi_token", url: "https://example.com/p?a=https://a.com;token=tok_test_REG1", shown: "https://example.com/p?a=[redacted]" },
-    { id: "fetch_semi_path", url: "https://example.com/p?a=https://a.com/x;token=tok_test_REG2", shown: "https://example.com/p?a=[redacted]" },
+    { id: "fetch_semi_path", url: "https://example.com/p?a=https://a.com/x;token=tok_test_REG2", shown: "https://example.com/p?a=https://a.com/[redacted]" },
     { id: "fetch_semi_url", url: "https://example.com/p?a=https://a.com;b=https://user:tok_test_ADV1@b.com/y", shown: "https://example.com/[redacted]" },
     { id: "fetch_comma_url", url: "https://example.com/p?list=https://a.com,https://user:tok_test_ADV2@b.com/y", shown: "https://example.com/[redacted]" },
     { id: "fetch_semi_db", url: "https://example.com/p?a=https://a.com;DATABASE_URL=postgres://user:tok_test_ADV3@db/prod", shown: "https://example.com/[redacted]" },
@@ -6130,10 +6130,10 @@ test("single_url_rule: outside seeded fuzz sends random URLs to real fx", async 
   const rng = mulberry32(0x20261229);
   const hosts = ["example.com", "a.example.test", "api.example.org"];
   const urls: string[] = [];
-  for (let i = 0; i < 32; i++) {
+  for (let i = 0; i < 36; i++) {
     const h = hosts[Math.floor(rng() * hosts.length)]!;
     const tag = `F${i}_${Math.floor(rng() * 0xffff).toString(16)}`;
-    const kind = i < 8 ? i : Math.floor(rng() * 8);
+    const kind = i < 12 ? i : Math.floor(rng() * 12);
     urls.push([
       `https://tok_test_${tag}@${h}/p`,
       `https://user:p@tok_test_${tag}@${h}/path`,
@@ -6143,18 +6143,33 @@ test("single_url_rule: outside seeded fuzz sends random URLs to real fx", async 
       `https:\\\\user:tok_test_${tag}@${h}/x`,
       `https://${h}/x;token=tok_test_${tag}`,
       `https://${h}/#token=#tok_test_${tag}`,
+      `https://${h}/cb?next=https%3A%2F%2Fevil.com%2F%3Ftoken%3Dtok_test_${tag}`,
+      `https://${h}/?next=https://a.com/?next=https://b.com/?next=https://c.com/?v=tok_test_${tag}`,
+      `https://${h}/?next=https%3A%2F%2Fa.com%2F%3Fnext%3Dhttps%253A%252F%252Fb.com%252F%253Fnext%253Dhttps%25253A%25252F%25252Fc.com%25252F%25253Fv%25253Dtok_test_${tag}`,
+      `https://${h}/?next=https%3A%2F%2Fa.com%2F%ZZtok_test_${tag}`,
     ][kind]!);
   }
+  const cleanHost = hosts[Math.floor(rng() * hosts.length)]!;
+  const cleanNested = [
+    `https://${cleanHost}/?next=https://a.com/x`,
+    `https://${cleanHost}/?next=https%3A%2F%2Fa.com%2Fx`,
+    `https://${cleanHost}/?next=https://a.com/?next=https://b.com/x`,
+    `https://${cleanHost}/?next=https%3A%2F%2Fa.com%2F%3Fnext%3Dhttps%253A%252F%252Fb.com%252Fx`,
+  ];
   const batches: string[] = [];
   for (const u of urls) {
     const last = batches[batches.length - 1];
     if (last && last.length + 1 + u.length <= 600) batches[batches.length - 1] = `${last} ${u}`;
     else batches.push(u);
   }
+  const warnBases = [...urls.slice(0, 4), urls[8]!];
+  const cleanWarnBases = cleanNested.slice(0, 2);
   const gateway = startFakeGateway([
     ...batches.map(badRequest),
     badRequest(SINGLE_URL_HARMLESS.join(" ")),
-    ...urls.slice(0, 4).map(() => fakeGatewayFinalText("ok\n")),
+    badRequest(cleanNested.join(" ")),
+    ...warnBases.map(() => fakeGatewayFinalText("ok\n")),
+    ...cleanWarnBases.map(() => fakeGatewayFinalText("ok\n")),
   ]);
   gateways.push(gateway);
   const baseEnv = { ...gatewayEnv(home, gateway), FX_SOUND: "0", FX_TRACE_LOG: tracePath };
@@ -6168,7 +6183,11 @@ test("single_url_rule: outside seeded fuzz sends random URLs to real fx", async 
   expect(safe.code, `trace: ${tracePath}`).toBe(1);
   for (const link of SINGLE_URL_HARMLESS) expect(safe.stderr, `trace: ${tracePath}`).toContain(link);
 
-  for (const base of urls.slice(0, 4)) {
+  const safeNested = await runFx(["ask", "--no-save", "--no-color", "hi"], { cwd: workspace, env: baseEnv, timeoutMs: TIMEOUT });
+  expect(safeNested.code, `trace: ${tracePath}`).toBe(1);
+  for (const link of cleanNested) expect(safeNested.stderr, `trace: ${tracePath}`).toContain(link);
+
+  for (const base of warnBases) {
     const r = await runFx(["ask", "--no-save", "--no-color", "hi"], {
       cwd: workspace,
       env: { ...baseEnv, FX_GATEWAY_BASE_URL: base, FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits" },
@@ -6177,6 +6196,18 @@ test("single_url_rule: outside seeded fuzz sends random URLs to real fx", async 
     expect(r.code, `trace: ${tracePath}`).toBe(0);
     expect(r.stderr, `trace: ${tracePath}`).toContain("FX_GATEWAY_BASE_URL=");
     expect(r.stdout + r.stderr, `trace: ${tracePath}`).not.toContain("tok_test_");
+    if (base === urls[8]) {
+      expect(r.stderr, `trace: ${tracePath}`).toContain(`FX_GATEWAY_BASE_URL=${base.split("?")[0]}?next=[redacted] is ignored:`);
+    }
+  }
+  for (const clean of cleanWarnBases) {
+    const r = await runFx(["ask", "--no-save", "--no-color", "hi"], {
+      cwd: workspace,
+      env: { ...baseEnv, FX_GATEWAY_BASE_URL: clean, FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits" },
+      timeoutMs: TIMEOUT,
+    });
+    expect(r.code, `trace: ${tracePath}`).toBe(0);
+    expect(r.stderr, `trace: ${tracePath}`).toContain(`FX_GATEWAY_BASE_URL=${clean} is ignored:`);
   }
   const trace = readFileSync(tracePath, "utf8");
   expect(trace, `trace: ${tracePath}`).not.toContain("tok_test_");
