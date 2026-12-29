@@ -505,7 +505,6 @@ pub fn run(
             },
             .outcome_allocator = turn.alloc,
             .hooks = config.hooks,
-            .trust_required = true,
             .parent_session_id = admission.parent_id,
             // The same chat and name as the child's programs get (`Context.toolContext`).
             .program_identity = .{

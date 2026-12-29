@@ -118,9 +118,6 @@ pub const LifecycleContext = struct {
     hooks: ?*host_hooks.Hooks = null,
     /// The open session's hook state, when the surface keeps one across turns.
     session_hooks: ?*SessionHooksState = null,
-    /// Whether only hooks a person trusted may run. Every surface keeps it on: a waiting hook never
-    /// runs, and the default is the safe value.
-    trust_required: bool = true,
     /// The turn runs inside the libfx SDK (reported as surface "libfx").
     libfx: bool = false,
     /// A subagent's parent session id, borrowed for the turn. Null for the main agent.

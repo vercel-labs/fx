@@ -3479,7 +3479,6 @@ pub fn handlePromptWithInputId(
         .outcome_allocator = alloc,
         .hooks = state.hooksRuntime(),
         .session_hooks = &session.session_hooks,
-        .trust_required = true,
         .libfx = state.cfg.minimalKernel(),
     }, agent_config, job);
     // The next turn starts the agent's usage over, so this turn's is added to
@@ -6193,7 +6192,6 @@ fn runReportTurns(
             .outcome_allocator = alloc,
             .hooks = state.hooksRuntime(),
             .session_hooks = &session.session_hooks,
-            .trust_required = true,
             .libfx = state.cfg.minimalKernel(),
         }, agent_config, job);
         usage_total.add(session.session_rt.agent.turn_usage);

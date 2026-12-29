@@ -1873,7 +1873,6 @@ pub fn Runtime(comptime App: type) type {
                 .outcome_allocator = app.alloc,
                 .hooks = if (comptime @hasField(App, "hooks")) app_hooks_runtime.Runtime(App).hooksPtr(app) else null,
                 .session_hooks = if (comptime agents.hasAgentField(App, "session_hooks")) &agent.session_hooks else null,
-                .trust_required = true,
                 .parent_session_id = run.admission.parent_id,
                 .program_identity = run.programIdentity(),
             };
@@ -1890,7 +1889,6 @@ pub fn Runtime(comptime App: type) type {
                 .outcome_allocator = app.alloc,
                 .hooks = if (comptime @hasField(App, "hooks")) app_hooks_runtime.Runtime(App).hooksPtr(app) else null,
                 .session_hooks = if (comptime agents.hasAgentField(App, "session_hooks")) &agent.session_hooks else null,
-                .trust_required = true,
             };
         }
 

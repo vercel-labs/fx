@@ -1194,7 +1194,6 @@ const AskContext = struct {
             .outcome_allocator = self.alloc,
             .hooks = if (self.hooks) |*h| h else null,
             .session_hooks = &self.session_hooks,
-            .trust_required = true,
         };
     }
 
