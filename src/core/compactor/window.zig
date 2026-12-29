@@ -177,6 +177,12 @@ pub const Size = struct {
         return request >= point;
     }
 
+    pub fn softDue(self: Size) bool {
+        const at = self.duePoint() orelse return false;
+        const request = self.request_tokens orelse return false;
+        return request >= at / 8 * 7 + at % 8 * 7 / 8;
+    }
+
     /// Compaction must free room: without it the request cannot be sent.
     fn required(self: Size) bool {
         const request = self.request_tokens orelse return self.overflow;
@@ -239,6 +245,17 @@ pub const Headway = struct {
         var after = self;
         after.before_tokens = self.sent_tokens orelse request_tokens;
         return after;
+    }
+
+    pub fn compactedBackground(self: Headway, pre_splice_tokens: usize) Headway {
+        var after = self;
+        after.before_tokens = pre_splice_tokens;
+        return after;
+    }
+
+    pub fn isHeldOrStopped(self: Headway, request_tokens: usize) bool {
+        if (self.hold_until_tokens) |until| if (request_tokens < until) return true;
+        return self.no_progress >= max_no_progress_compactions;
     }
 
     /// After measuring the first request since the compaction, of

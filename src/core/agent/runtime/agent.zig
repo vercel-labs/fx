@@ -13,6 +13,7 @@ const toolbox = @import("../../tooling/toolbox.zig");
 const compactor = @import("../../compactor/compactor.zig");
 const io_mod = @import("../../shared/io.zig");
 const sent_rules = @import("sent_rules.zig");
+const background_compaction = @import("background_compaction.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -134,6 +135,19 @@ pub const Agent = struct {
     /// requests keep and each turn checks for changes. Owned by the agent and
     /// freed with its allocator in `dropHistory` and `deinit`.
     sent_rules: sent_rules.SentRules = .{},
+    rewrite_epoch: if (background_compaction.enabled) std.atomic.Value(u64) else void = if (background_compaction.enabled) .init(0) else {},
+    bg_compaction: background_compaction.Slot = .{},
+
+    pub fn noteHistoryRewrite(self: *Agent) void {
+        if (comptime background_compaction.enabled) _ = self.rewrite_epoch.fetchAdd(1, .seq_cst);
+    }
+    pub fn leaveBgCompaction(self: *Agent, _: Allocator) void {
+        self.bg_compaction.leave();
+    }
+    pub fn resetBgCompaction(self: *Agent) void {
+        self.bg_compaction.reset();
+        self.noteHistoryRewrite();
+    }
 
     /// Initializes every field to its declared default in place so callers do
     /// not materialize a full `Agent` aggregate or copy `image_refusals`'s
@@ -161,6 +175,7 @@ pub const Agent = struct {
     }
 
     pub fn deinit(self: *Agent, alloc: Allocator) void {
+        self.bg_compaction.destroy();
         self.clearHistory(alloc);
         self.sent_rules.clear(alloc);
         self.history.deinit(alloc);
@@ -209,6 +224,7 @@ pub const Agent = struct {
         previous.deinit(alloc);
         self.turn_usage = decoded.usage;
         self.fresh = false;
+        self.noteHistoryRewrite();
         const meta = decoded.meta;
         decoded.meta = .{};
         return meta;
@@ -234,6 +250,7 @@ pub const Agent = struct {
     /// built before compacting still points at them
     /// (`tests/tla/toolbox/Toolbox.tla` MenuFixed).
     pub fn dropHistory(self: *Agent, alloc: Allocator) void {
+        self.noteHistoryRewrite();
         for (self.history.items) |turn| types.freeHistoryTurn(alloc, turn);
         self.history.clearRetainingCapacity();
         // Cleared history no longer resembles the calibrated request.
@@ -610,6 +627,7 @@ pub const Agent = struct {
 
         var previous = self.history;
         self.history = replacement;
+        self.noteHistoryRewrite();
         for (previous.items) |turn| types.freeHistoryTurn(alloc, turn);
         previous.deinit(alloc);
         // Replaced history no longer resembles the calibrated request.

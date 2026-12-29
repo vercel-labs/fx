@@ -81,6 +81,7 @@ const runtime_context_state = @import("runtime_context.zig");
 const effort_anchor_state = @import("effort_anchor.zig");
 const compactor = @import("../../compactor/compactor.zig");
 const runtime_text_completion = @import("text_completion.zig");
+const bg = @import("background_compaction.zig");
 const compaction_activity = @import("../../output/compaction_activity.zig");
 const runtime_telemetry = @import("telemetry.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
@@ -1127,6 +1128,7 @@ const CancelledStepEnd = enum {
 /// a call or the request's status running, drops the text the request
 /// wrote, or keeps the resend it planned.
 const StepCancel = struct {
+    agent: if (bg.enabled) *runtime_agent.Agent else void = if (bg.enabled) undefined else {},
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
     job: *const QueuedPrompt,
@@ -1431,6 +1433,13 @@ const StepCancel = struct {
     /// Saves the turn as interrupted with `partial_assistant`, as a cancel
     /// of what `origin` names.
     fn interrupt(self: *const StepCancel, partial_assistant: []const u8, origin: types.CancellationOrigin) !void {
+        if (comptime bg.enabled) {
+            var rec: types.ModelCallRecord = undefined;
+            if (self.agent.bg_compaction.retire(false, io_mod.milliTimestamp(), &rec)) {
+                defer types.freeModelCallRecordStrings(std.heap.c_allocator, rec);
+                self.finalization.recordModelCall(rec);
+            }
+        }
         try persistCancelledTurn(
             self.deps,
             self.finalization,
@@ -7471,6 +7480,12 @@ fn persistPromptAtStart(
     job: *const QueuedPrompt,
     current_turn_messages: []const ChatMessage,
 ) void {
+    // Keep early-drained bg model_calls out of the prompt save so step 0 context notes precede them.
+    const held = if (comptime bg.enabled) finalization.model_calls.items.len else 0;
+    if (comptime bg.enabled) finalization.model_calls.items.len = 0;
+    defer {
+        if (comptime bg.enabled) finalization.model_calls.items.len = held;
+    }
     persistTurnSoFar(deps, finalization, job, current_turn_messages) catch |err| {
         finalization.prompt_unsaved = true;
         debug_trace.logf("session", "event=prompt_at_start_unsaved err={t}", .{err});
@@ -8599,10 +8614,277 @@ fn streamCompletion(result: runtime_gateway_step.StreamResult) types.ModelComple
 /// Records one request of the turn under the provider and account that
 /// billed it. A failed write is traced and never ends the turn.
 fn recordReply(deps: *const AgentRuntimeDeps, job: *const QueuedPrompt, receipt: *const session_usage.Receipt) void {
+    recordReplyFor(deps, job.provider.label(), types.billingOf(job.credential_source), receipt);
+}
+
+fn recordReplyFor(
+    deps: *const AgentRuntimeDeps,
+    provider: []const u8,
+    billing: ?session_usage.Billing,
+    receipt: *const session_usage.Receipt,
+) void {
     const record = deps.record_usage orelse return;
-    record(deps.ctx, receipt.reply(job.provider.label(), types.billingOf(job.credential_source))) catch |err| {
+    record(deps.ctx, receipt.reply(provider, billing)) catch |err| {
         debug_trace.logf("agent", "event=usage_not_saved err={t}", .{err});
     };
+}
+
+const BgSink = struct { agent: *runtime_agent.Agent, deps: *const AgentRuntimeDeps, finalization: *TurnFinalizationGuard, rows: ?*CallRows, ctx: *const TraceContext };
+
+noinline fn drainBgCallsAndUsage(s: *const BgSink, j: *bg.Job) void {
+    for (j.calls.items, 0..) |rec, i| {
+        s.finalization.recordModelCall(rec);
+        if (i >= j.live_shown_count) {
+            if (s.rows) |r| r.showOther(rec) else publishModelCall(s.deps, rec);
+        }
+    }
+    for (j.usages.items) |u| {
+        if (!u.stopped) s.agent.observeUsage(u.receipt.usage);
+        if (u.stopped and ((comptime !experiment_build.included) or !experiments.on(.provider_usage))) continue;
+        recordReplyFor(s.deps, j.caller.provider.label(), j.billing, &u.receipt);
+    }
+}
+
+noinline fn settleBgJob(s: *const BgSink, j: *bg.Job, cur_cc: usize, ekey: u64, destroy: bool) void {
+    defer if (destroy) j.destroy();
+    if (j.outcome == .ready or j.discarded) {
+        if (j.outcome == .ready) bg.trace("bg_discard", s.ctx.*);
+        j.rewriteCompleted(.cancelled, null, false);
+    } else if (j.outcome == .failed) {
+        bg.emitFailureTrace(s.ctx, &j.failure, j.failure_err);
+        if (j.meta.compaction_count == cur_cc and j.meta.early_key == ekey) {
+            s.agent.bg_compaction.retry.recordFailure(&j.failure, j.finished_at_ms, j.meta.auth_key, cur_cc);
+        }
+    }
+    drainBgCallsAndUsage(s, j);
+}
+
+fn drainBgEarly(agent: *runtime_agent.Agent, deps: *const AgentRuntimeDeps, finalization: *TurnFinalizationGuard, config: *const Config, job: *const QueuedPrompt, ctx: TraceContext) void {
+    if (!agent.bg_compaction.hasJob()) return;
+    const cur_cc = runtime_agent.compactionCount(job.history);
+    const raw = history_range.rawHistoryTurnCount(job.history);
+    const ekey = bg.earlyKey(job, job.model, config.session_child_capability != null, &agent.image_refusals);
+    const epoch = agent.rewrite_epoch.load(.seq_cst);
+    if (agent.bg_compaction.takeDone(&.{ .cur_cc = cur_cc, .raw_turns = raw, .epoch = epoch, .ekey = ekey })) |j| {
+        const s: BgSink = .{ .agent = agent, .deps = deps, .finalization = finalization, .rows = null, .ctx = &ctx };
+        settleBgJob(&s, j, cur_cc, ekey, true);
+    }
+}
+
+const BgCtx = struct {
+    attempt_arena: Allocator,
+    outcome_alloc: Allocator,
+    agent: *runtime_agent.Agent,
+    rows: *CallRows,
+    size: *const compactor.Size,
+    source: *CompactionSource,
+    m: *const RebuiltRequestMeasurer,
+    caller: *const runtime_text_completion.CompactorCaller,
+    fixed_body: ?[]const u8,
+    vision_mode: agent_stream_provider.VisionMode,
+    image_choice: image_route.Decision,
+    is_acp: bool,
+    headway_blocked: bool,
+    force_sync: bool,
+    wants_compaction: bool,
+    has_new: bool,
+    has_hook: bool,
+};
+
+noinline fn failBgSplice(s: *const BgSink, j: *bg.Job, kind: compactor.TraceKind, err_name: []const u8, msg: []const u8, cc: usize) void {
+    j.rewriteCompleted(.failed, msg, true);
+    compactor.traceFailureKind(s.ctx, kind, err_name);
+    drainBgCallsAndUsage(s, j);
+    s.agent.bg_compaction.retry.blockPermanent(cc);
+}
+
+noinline fn spliceBgReady(c: *const BgCtx, s: *const BgSink, vkey: ?u64, ekey: u64, cur_cc: usize, raw_turns: usize, j: *bg.Job) !?compactor.Result {
+    defer j.destroy();
+    const source = c.source;
+    const m = c.m;
+    const ctx = source.trace_ctx;
+    const exp_cut = j.req.expected_cut.?;
+    bg.trace("bg_validate", ctx);
+    const res = j.result.?;
+    const suffix = m.within_turn_suffix[m.compacted_suffix_len..];
+    const basic_ok = !c.has_hook and vkey != null and vkey.? == j.meta.validation_key and
+        j.meta.rewrite_epoch == c.agent.rewrite_epoch.load(.seq_cst) and
+        j.meta.compaction_count == cur_cc and raw_turns >= j.meta.raw_turns and std.meta.eql(res.cut, exp_cut);
+    var retained_list: std.ArrayList(HistoryTurn) = .empty;
+    var is_pb = false;
+    var prep_ok = basic_ok;
+    if (basic_ok) {
+        var raw: usize = 0;
+        for (m.compaction_history) |turn| {
+            if (turn == .compacted_summary) continue;
+            if (raw >= res.cut.turns) retained_list.append(source.arena, turn) catch {
+                prep_ok = false;
+                break;
+            };
+            raw += 1;
+        }
+        if (prep_ok) is_pb = (compactor.providerBlock(c.attempt_arena, res.checkpoint.summary) catch blk: {
+            prep_ok = false;
+            break :blk null;
+        }) != null;
+    }
+    const retained = retained_list.items;
+    const binds: RouteBinds = .{ .provider = source.deps.agent_stream_provider };
+    if (!prep_ok or (!is_pb and compactor.hasBoundReasoning(binds, retained, suffix))) {
+        settleBgJob(s, j, cur_cc, ekey, false);
+        return null;
+    }
+    var cp = res.checkpoint;
+    cp.kept_turns = retained.len;
+    const job = &source.job;
+    var model_text: []u8 = &.{};
+    var active_prefix: types.AssistantHistoryTurn = .{
+        .user = .{ .text = job.prompt, .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
+        .assistant = @constCast(""),
+        .execution = .{},
+    };
+    var too_large = false;
+    const prep_res: anyerror!void = prep: {
+        if (is_pb) {
+            cp.summary = compactor.withKeptTurns(source.arena, c.attempt_arena, cp.summary, retained.len) catch |err| break :prep err;
+            if (c.size.usable_tokens) |usable| {
+                const mi = m.interface();
+                const rebuilt = mi.measure_fn(mi.context, c.attempt_arena, cp.summary, retained, res.cut, false) catch |err| break :prep err;
+                if (rebuilt != null and rebuilt.? > usable) too_large = true;
+            }
+        } else cp.summary = source.arena.dupe(u8, cp.summary) catch |err| break :prep err;
+        if (!too_large) {
+            model_text = source.arena.dupe(u8, res.model_text) catch |err| break :prep err;
+            active_prefix.execution = runtime_execution_memory.buildExecutionMemory(source.arena, suffix) catch |err| break :prep err;
+        }
+    };
+    prep_res catch {
+        settleBgJob(s, j, cur_cc, ekey, false);
+        return null;
+    };
+    if (too_large) {
+        const tag = "provider_block_too_large";
+        failBgSplice(s, j, .provider_block_failed, tag, tag, cur_cc);
+        return null;
+    }
+    const persist_res: anyerror!void = blk: {
+        bg.trace("bg_stage_flush", ctx);
+        if (m.config.session_child_capability) |cap| {
+            const prev = compactor.setDebugOnlyTrace(true);
+            defer _ = compactor.setDebugOnlyTrace(prev);
+            j.flushStaged(result_store.compactorStore(cap), std.heap.c_allocator) catch |err| break :blk err;
+        }
+        bg.trace("bg_persist", ctx);
+        CompactionSource.persist(source) catch |err| break :blk err;
+        commitContextCompaction(source.deps, cp, active_prefix, res.cut) catch |err| break :blk err;
+    };
+    persist_res catch |err| {
+        if (err == error.SessionPersistenceUncertain) {
+            const tag = "SessionPersistenceUncertain";
+            failBgSplice(s, j, .transaction_failed, tag, tag, cur_cc);
+            if (source.deps.compaction_activity) |act| {
+                const op = act.begin(source.deps.ctx, .automatic, ctx.turn_id);
+                act.running(source.deps.ctx, op, .publication);
+                act.settle(source.deps.ctx, op, compaction_activity.failure(err, .publication, false));
+                if (source.deps.compaction_failure) |out| out.* = .{ .operation_id = op, .turn_id = ctx.turn_id, .err = err };
+            }
+            return error.SessionPersistenceUncertain;
+        }
+        var err_buf: [256]u8 = undefined;
+        failBgSplice(s, j, .transaction_failed, @errorName(err), bg.saveFailureText(&err_buf, err), cur_cc);
+        return null;
+    };
+    bg.trace("bg_splice", ctx);
+    compactor.traceFailureKind(&ctx, .committed, null);
+    drainBgCallsAndUsage(s, j);
+    return .{ .arena = undefined, .checkpoint = cp, .model_text = model_text, .retained_history = retained, .cut = res.cut, .tool_count = res.tool_count };
+}
+
+noinline fn stepBgCompaction(c: *const BgCtx) !?compactor.Result {
+    const source = c.source;
+    const m = c.m;
+    const agent = c.agent;
+    const caller_in = c.caller;
+    const ctx = source.trace_ctx;
+    const raw = history_range.rawHistoryTurnCount(m.compaction_history);
+    const cc = runtime_agent.compactionCount(m.compaction_history);
+    const anchor = if (m.effort_anchor) |*a| a.label() else null;
+    const ekey = bg.earlyKey(&source.job, m.gateway_model, m.config.session_child_capability != null, &agent.image_refusals);
+    const vkey: ?u64 = if (c.fixed_body) |fb|
+        bg.validationKey(ekey, fb, anchor, m.no_effort_updates, c.vision_mode, c.image_choice)
+    else
+        null;
+    const s: BgSink = .{ .agent = agent, .deps = source.deps, .finalization = source.finalization, .rows = c.rows, .ctx = &source.trace_ctx };
+    agent.bg_compaction.retry.noteCompaction(cc);
+    if (agent.bg_compaction.takeDone(null)) |done| {
+        if (!c.force_sync and !done.discarded and done.outcome == .ready and done.result != null) {
+            if (try spliceBgReady(c, &s, vkey, ekey, cc, raw, done)) |res| return res;
+        } else settleBgJob(&s, done, cc, ekey, true);
+    } else if (agent.bg_compaction.isActive() and (c.force_sync or c.wants_compaction)) {
+        if (agent.bg_compaction.cancelMidSession(&ctx)) |done| settleBgJob(&s, done, cc, ekey, true);
+    }
+    const job = &source.job;
+    const eligible = !c.wants_compaction and c.has_new and raw >= 2 and c.size.softDue() and c.fixed_body != null and
+        job.credential_source != .host_managed and (job.provider == .configured or caller_in.api_key.len > 0) and
+        !c.has_hook and !(source.deps.observer != null and c.is_acp) and
+        source.deps.agent_stream_provider.keepsTurnsAfterBlock(m.gateway_model) and !c.headway_blocked;
+    if (!eligible or agent.bg_compaction.hasJob()) return null;
+    const akey = bg.authKey(job, m.gateway_model, caller_in.api_key);
+    if (!agent.bg_compaction.retry.canLaunch(io_mod.awakeMilliTimestamp(), akey, cc)) return null;
+    const store = if (m.config.session_child_capability) |cap| result_store.compactorStore(cap) else null;
+    var req: compactor.Request = .{
+        .history = m.compaction_history,
+        .append_messages = runtime_execution_memory.appendCompactionHistoryMessages,
+        .size = c.size.*,
+        .caller = undefined,
+        .records = store,
+        .cancel_flag = m.config.cancel_flag,
+        .trace_ctx = ctx,
+        .toolbox_name = toolbox.call_name,
+        .toolbox_opened = toolbox.resultKind,
+    };
+    const pb_kind = source.deps.agent_stream_provider.providerCompaction(m.gateway_model);
+    const route: model_provider.ProviderSelection = .{ .provider = job.provider, .model = m.gateway_model };
+    const plan = (compactor.planBackground(c.attempt_arena, &req, &route, pb_kind != null) catch null) orelse return null;
+    var caller = caller_in.*;
+    caller.starts_user_turn = false;
+    var prep_ok = pb_kind == null;
+    if (caller_in.conversation) |*anchored| {
+        const sp = source.deps.agent_stream_provider;
+        if (pb_kind) |kind| {
+            const older = plan.older_messages orelse &.{};
+            if (runtime_text_completion.providerCompactionRequest(anchored, caller_in.conversation_source, older, kind)) |pr| {
+                caller.bg.prepared_body = sp.buildRequest(c.attempt_arena, pr) catch null;
+            }
+            prep_ok = caller.bg.prepared_body != null;
+        } else if (plan.after_user) |user_text| if (c.attempt_arena.alloc(ChatMessage, anchored.messages.len + 1)) |msgs| {
+            @memcpy(msgs[0..anchored.messages.len], anchored.messages);
+            msgs[anchored.messages.len] = .{ .role = .user, .content = user_text };
+            var conv = anchored.*;
+            conv.messages = msgs;
+            conv.provider_options.ultrafast = false;
+            if (sp.buildRequest(c.attempt_arena, conv) catch null) |body| {
+                caller.bg.prepared_body = body;
+                caller.bg.prepared_is_after = true;
+            }
+        } else |_| {};
+    }
+    if (!prep_ok) return null;
+    req.runtime_context = runtimeContextTexts(c.attempt_arena, m.runtime_context.messages()) catch return null;
+    req.summary_runtime_context = if (m.runtime_context.captured == null)
+        runtimeContextTexts(c.attempt_arena, m.current_runtime_context) catch return null
+    else
+        &.{};
+    req.toolbox_menu = agent.compactionToolboxMenu(c.outcome_alloc, c.attempt_arena, m.compaction_history) catch return null;
+    req.reasoning_anchor = if (m.takes_effort_updates) anchor else null;
+    req.expected_cut = plan.cut;
+    agent.bg_compaction.launch(&.{
+        .caller = caller,
+        .req = req,
+        .meta = .{ .capabilities = m.request_capabilities, .raw_turns = raw, .compaction_count = cc, .rewrite_epoch = agent.rewrite_epoch.load(.seq_cst), .early_key = ekey, .validation_key = vkey.?, .auth_key = akey },
+        .close_sink = .{ .ctx = source.deps.ctx, .push = source.deps.push_event },
+    });
+    return null;
 }
 
 /// Records a request that a stop ended after its reply confirmed a price
@@ -11600,6 +11882,7 @@ pub fn processAgentPrompt(
             finalization.leaveOpenForResume();
         } else if (finalization.state == .open) {
             finalization.finish(.failed, null, null) catch |finalization_err| {
+                if ((comptime bg.enabled) and err == error.SessionPersistenceUncertain) return err;
                 observed_error = finalization_err;
                 if (deps.compaction_failure) |out| out.* = null;
                 return finalization_err;
@@ -13548,6 +13831,11 @@ fn processQueuedPromptInner(
     // beside the first request, and `executeToolCall` waits for it before
     // any tool acts.
     const fresh = !job.delivery.isSteering();
+    if (comptime bg.enabled) drainBgEarly(agent, deps, finalization, &config, &job, .{
+        .turn_id = turn_id,
+        .chat = config.trace_chat,
+        .subagent_id = if (config.origin == .subagent) config.subagent_id else 0,
+    });
     if (deps.start_workspace_capture) |start| start(deps.ctx, fresh, .begin);
     if (fresh and !resumed_request and job.resumed.checkpoint == null) {
         persistPromptAtStart(deps, finalization, &job, within_turn_suffix.items);
@@ -16070,6 +16358,7 @@ fn processQueuedPromptLoop(
         );
         last_step_ctx = step_ctx;
         const step_cancel: StepCancel = .{
+            .agent = if (comptime bg.enabled) agent else {},
             .deps = deps,
             .finalization = finalization,
             .job = &job,
@@ -16842,10 +17131,11 @@ fn processQueuedPromptLoop(
                 // way: the part compaction cannot shrink.
                 var fixed_request = request_data;
                 fixed_request.messages = &.{};
-                agent.storeRequestFixedTokens(attempt_route, if (deps.agent_stream_provider.buildRequest(attempt_arena, fixed_request) catch |err| {
+                const fixed_body_opt = deps.agent_stream_provider.buildRequest(attempt_arena, fixed_request) catch |err| {
                     if (err == error.Cancelled and config.cancel_flag.load(.seq_cst)) continue;
                     return err;
-                }) |fixed_body| fixed: {
+                };
+                agent.storeRequestFixedTokens(attempt_route, if (fixed_body_opt) |fixed_body| fixed: {
                     const measured = try runtime_prompt_context.measureProviderRequest(std.heap.c_allocator, fixed_body, fixed_request);
                     const fixed = if (applicable_calibration) |calibration| runtime_prompt_context.calibrateProviderRequest(measured, calibration) else measured;
                     break :fixed fixed.estimated_input_tokens;
@@ -16893,7 +17183,8 @@ fn processQueuedPromptLoop(
                     },
                 };
                 const wants_compaction = has_new_compactable_context and next_compaction == .compact;
-                if (!wants_compaction) compaction_headway = compaction_headway.sent(measured_request_cost.estimated_input_tokens);
+                const bg_step = (comptime bg.enabled) and
+                    (agent.bg_compaction.hasJob() or (has_new_compactable_context and size.softDue()));
                 {
                     var prior_input_buf: [20]u8 = undefined;
                     var usable_buf: [20]u8 = undefined;
@@ -16920,25 +17211,7 @@ fn processQueuedPromptLoop(
                         },
                     );
                 }
-                if (!wants_compaction) {
-                    if (overflow_pending) {
-                        var usable_buf: [20]u8 = undefined;
-                        compactor.traceFailure(step_ctx, .overflow_without_compaction, "estimated_tokens={d} usable_tokens={s}", .{ request_cost.estimated_input_tokens, compactor.traceOptUsize(&usable_buf, usable_tokens) });
-                        return error.ContextCapacityExceeded;
-                    }
-                    if (!has_new_compactable_context) if (usable_tokens) |tokens| if (request_cost.estimated_input_tokens > tokens) {
-                        compactor.traceFailure(step_ctx, .no_compactable_context, "estimated_tokens={d} usable_tokens={d}", .{ request_cost.estimated_input_tokens, tokens });
-                        return error.ContextCapacityExceeded;
-                    };
-                } else {
-                    // Only this one counts toward the hold and the stop.
-                    const automatic_compaction = !overflow_pending and refold_kept == null;
-                    // The pending user is source too, even before the first tool.
-                    const active_prefix: types.AssistantHistoryTurn = .{
-                        .user = .{ .text = job.prompt, .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
-                        .assistant = @constCast(""),
-                        .execution = try runtime_execution_memory.buildExecutionMemory(arena, within_turn_suffix.items[compacted_suffix_len..]),
-                    };
+                if (wants_compaction or bg_step) {
                     var source: CompactionSource = .{
                         .deps = deps,
                         .finalization = finalization,
@@ -16953,63 +17226,6 @@ fn processQueuedPromptLoop(
                         .tool_evidence = preserved_tool_evidence,
                         .trace_ctx = step_ctx,
                     };
-                    var turn_model_calls: TurnModelCalls = .{ .finalization = finalization, .rows = &call_rows };
-                    var turn_compaction_usage: TurnCompactionUsage = .{ .agent = agent, .deps = deps, .job = &job };
-                    var summary_model: runtime_text_completion.CompactorCaller = .{
-                        .observer = deps.observer,
-                        .model_calls = turn_model_calls.sink(&job.provider),
-                        .usage_sink = turn_compaction_usage.sink(),
-                        .last_taken_bytes = agent.lastTakenRequestBytes(job.provider.label(), gateway_model),
-                        .stream_provider = deps.agent_stream_provider,
-                        .cooperative_transport_pulse = deps.cooperative_transport_pulse,
-                        .provider = job.provider,
-                        .model = gateway_model,
-                        .api_key = active_api_key,
-                        .credential_source = job.credential_source,
-                        .account_id = job.account_id,
-                        .gateway_team = job.gateway_team,
-                        .session_id = lifecycle.scope.session_id,
-                        .agent_trace = lifecycle.agentTrace(),
-                        .starts_user_turn = step == 0 and config.origin == .root,
-                        .retry_count = config.gateway_retry_count,
-                        .provider_options = request_data.provider_options,
-                        .max_output_tokens = request_data.max_output_tokens,
-                        .capabilities_context = deps.ctx,
-                        .capabilities_fn = deps.available_model_capabilities,
-                        // The request just built starts like the one sent
-                        // before it, so the provider has most of it cached.
-                        // After an overflow the provider still compacts the
-                        // part an earlier request carried (`compactor.compact`).
-                        // Before a refold it holds the reasoning the provider
-                        // refuses.
-                        .conversation = if (refold_kept != null) null else compaction_request: {
-                            var anchored = request_data;
-                            anchored.provider_options = compactionRequestOptions(request_capabilities, request_data.provider_options, effort_anchor, takes_effort_updates, request_recovery.send.no_effort_updates);
-                            break :compaction_request anchored;
-                        },
-                        .conversation_source = recovery_source_messages,
-                        .renewal_deps = deps,
-                    };
-                    defer summary_model.deinit();
-                    var compaction_failure: ?compaction_activity.ErrorProvenance = null;
-                    const pre_compact = user_hooks.preCompact(arena, "auto");
-                    // A cancel stops the PreCompact hooks early, so their answer is not a check: the compaction takes the cancelled path below, with no block notice and no summary, as manual /compact does. Steering sets the same flag, and joins the step there.
-                    const cancelled_in_hooks = config.cancel_flag.load(.seq_cst);
-                    if (!cancelled_in_hooks) if (pre_compact.blocked_notice) |notice| {
-                        deps.pushHookNotice(.warning, notice) catch |err| {
-                            debug_trace.logf("hooks", "compaction block notice dropped: {t}", .{err});
-                        };
-                        if (refold_kept) |model| {
-                            try reportBlockedRefold(deps, arena, model, pre_compact.stopped_by_changed_hook);
-                            return error.CompactionBlockedByHook;
-                        }
-                    };
-                    const compaction_started_ms = io_mod.milliTimestamp();
-                    // A blocked compaction takes the path a null result takes: no summary, then the turn goes on, or fails when the overflow needed it.
-                    // The turn's arena keeps the result; the summary works in
-                    // the allocator under it, which frees as the summary goes,
-                    // so a compaction does not hold its working memory until
-                    // the turn ends.
                     const rebuilt_measurer: RebuiltRequestMeasurer = .{
                         .deps = deps,
                         .config = config,
@@ -17046,206 +17262,311 @@ fn processQueuedPromptLoop(
                         .image_limits = image_limits,
                         .step_ctx = step_ctx,
                     };
-                    const compaction_result: anyerror!?compactor.Result = if (cancelled_in_hooks) @as(anyerror!?compactor.Result, error.Cancelled) else if (pre_compact.blocked_notice != null) @as(?compactor.Result, null) else compactContext(arena, std.heap.c_allocator, deps, .{
-                        .activity_origin = if (overflow_pending) .provider_overflow else .automatic,
-                        .failure_provenance = &compaction_failure,
-                        .before_summary = source.hook(),
-                        .instructions = pre_compact.instructions,
-                        .compactor = .{
-                            .history = compaction_history,
-                            .append_messages = runtime_execution_memory.appendCompactionHistoryMessages,
-                            .active = active_prefix,
-                            .size = size,
-                            .measure_rebuilt = rebuilt_measurer.interface(),
-                            .caller = summary_model.caller(),
-                            .records = if (config.session_child_capability) |capability| result_store.compactorStore(capability) else null,
-                            .cancel_flag = config.cancel_flag,
-                            .trace_ctx = step_ctx,
-                            .runtime_context = try runtimeContextTexts(arena, runtime_context.messages()),
-                            // fx's summary starts a new prefix; a turn that sent
-                            // an earlier turn's copy sends the current one after
-                            // it, saved with the summary, unless a kept turn
-                            // holds its own copy (D94).
-                            .summary_runtime_context = if (runtime_context.captured == null)
-                                try runtimeContextTexts(arena, current_runtime_context.items)
-                            else
-                                &.{},
-                            .toolbox_menu = try agent.compactionToolboxMenu(lifecycle.outcome_allocator, arena, compaction_history),
-                            .toolbox_name = toolbox.call_name,
-                            .toolbox_opened = toolbox.resultKind,
-                            // The effort this compaction's request named.
-                            .reasoning_anchor = if (!takes_effort_updates) null else if (effort_anchor) |*anchor| anchor.label() else null,
-                            .fold_every_turn = refold_kept != null,
-                            .drop_block = drop_block,
+                    var turn_model_calls: TurnModelCalls = .{ .finalization = finalization, .rows = &call_rows };
+                    var turn_compaction_usage: TurnCompactionUsage = .{ .agent = agent, .deps = deps, .job = &job };
+                    var summary_model: runtime_text_completion.CompactorCaller = .{
+                        .observer = deps.observer,
+                        .model_calls = turn_model_calls.sink(&job.provider),
+                        .usage_sink = turn_compaction_usage.sink(),
+                        .last_taken_bytes = agent.lastTakenRequestBytes(job.provider.label(), gateway_model),
+                        .stream_provider = deps.agent_stream_provider,
+                        .cooperative_transport_pulse = deps.cooperative_transport_pulse,
+                        .provider = job.provider,
+                        .model = gateway_model,
+                        .api_key = active_api_key,
+                        .credential_source = job.credential_source,
+                        .account_id = job.account_id,
+                        .gateway_team = job.gateway_team,
+                        .session_id = lifecycle.scope.session_id,
+                        .agent_trace = lifecycle.agentTrace(),
+                        .starts_user_turn = step == 0 and config.origin == .root,
+                        .retry_count = config.gateway_retry_count,
+                        .provider_options = request_data.provider_options,
+                        .max_output_tokens = request_data.max_output_tokens,
+                        .capabilities_context = deps.ctx,
+                        .capabilities_fn = deps.available_model_capabilities,
+                        .conversation = if (refold_kept != null) null else compaction_request: {
+                            var anchored = request_data;
+                            anchored.provider_options = compactionRequestOptions(request_capabilities, request_data.provider_options, effort_anchor, takes_effort_updates, request_recovery.send.no_effort_updates);
+                            break :compaction_request anchored;
                         },
-                    });
-                    // The turn's duration leaves out the compaction, as its
-                    // live clock does.
-                    summary_accumulator.addCompaction(compaction_started_ms, io_mod.milliTimestamp());
-                    // A summary request the provider rejected with 401 renewed
-                    // the sign-in; the rest of the turn sends the renewed one.
-                    // Taken first: renewing can free the credential the turn
-                    // borrowed, such as ACP's.
-                    if (summary_model.takeRenewed()) |renewed| try adoptJobCredential(
-                        std.heap.c_allocator,
-                        &job,
-                        arena,
-                        renewed.mode,
-                        renewed.credential,
-                        &active_api_key,
-                        &owned_refreshed_api_key,
-                        step_ctx,
-                    );
-                    const compacted = compaction_result catch |err| {
-                        if (compaction_activity.failure(err, .summary, config.cancel_flag.load(.seq_cst)).outcome == .cancelled) {
-                            // Steering joins this request in the same step, so
-                            // the next pass compacts again, a refold too, and
-                            // runs the hooks again. A person's cancel, and an
-                            // image or `$skill` steer that the boundary reports
-                            // as `.interrupt`, ends the turn as a cancelled
-                            // compaction.
-                            if (try step_cancel.steerInStep(&stream_ctx)) continue;
-                            try step_cancel.interrupt(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .compaction);
-                            return;
-                        }
-                        if (deps.compaction_failure) |out| out.* = compaction_failure;
-                        return err;
+                        .conversation_source = recovery_source_messages,
+                        .renewal_deps = deps,
                     };
-                    refold_kept = null;
-                    drop_block = false;
-                    if (compacted) |outcome| {
-                        user_hooks.postCompact(arena, "auto", outcome.cut.turns, outcome.model_text.len);
-                        const raw_history_turns = history_range.rawHistoryTurnCount(compaction_history);
-                        const active_cut: runtime_execution_memory.CompactedExecutionBoundary = if (outcome.cut.turns == raw_history_turns) .{
-                            .tool_steps = outcome.cut.tool_steps,
-                            .steering = outcome.cut.steering,
-                        } else .{};
-                        compacted_suffix_len += try runtime_execution_memory.retainedMessageOffset(within_turn_suffix.items[compacted_suffix_len..], active_cut);
-                        // The steps of this turn that fx's own summary kept go
-                        // without their reasoning, as its kept turns do
-                        // (`compactor.withoutReasoning`); the turn's history
-                        // is built from these messages when it ends.
-                        if (outcome.checkpoint.kept_without_reasoning) {
-                            for (within_turn_suffix.items[compacted_suffix_len..]) |*message| message.provider_replay = null;
-                        }
-                        explicit_note_index = try keepExplicitSkillNote(arena, &within_turn_suffix, skills.explicit, explicit_note_index, compacted_suffix_len);
-                        const next_history = try arena.alloc(HistoryTurn, outcome.retained_history.len + 1);
-                        next_history[0] = .{ .compacted_summary = outcome.checkpoint };
-                        @memcpy(next_history[1..], outcome.retained_history);
-                        // The rest of the turn sends the checkpoint as every
-                        // later turn will: a provider's block to the model that
-                        // wrote it, fx's text otherwise, then the kept turns.
-                        var compacted_messages: std.ArrayList(ChatMessage) = .empty;
-                        try session_runtime.appendHistoryChatMessages(arena, &compacted_messages, next_history);
-                        try projectEmptyHistoryReplay(arena, deps.agent_stream_provider, .{ .provider = job.provider, .model = gateway_model }, compacted_messages.items);
-                        active_compaction_handoff = compacted_messages.items[0];
-                        trace_count_after_compaction = true;
-                        active_compaction_history_tail = compacted_messages.items[1..];
-                        compaction_history = next_history;
-                        // The block does not keep the effort the turns it
-                        // replaced had set, so a turn with none of its own
-                        // steps after it decides again against the new
-                        // history (D106). One whose steps the block kept
-                        // keeps the bytes it sent them with, and runs at the
-                        // anchor when its update came from a removed turn,
-                        // which D106 accepts. A changed decision changes the turn's
-                        // saved effort piece, so its next save rewrites the
-                        // open turn whole (`session_adapter.zig`
-                        // streamedPrefix).
-                        if (finalization.turn_effort) |asked| if (!hasAssistantStep(within_turn_suffix.items[compacted_suffix_len..])) {
-                            const decision = try effort_anchor_state.decide(arena, next_history, request_capabilities.reasoning_efforts.slice(), asked);
-                            effort_anchor = decision.anchor;
-                            finalization.effort_update = decision.update;
-                            current_user_effective.effort_update = decision.update;
-                        };
-                        if (try runtime_context.restartAfterSummary(arena, attempt_arena, next_history, within_turn_suffix.items[compacted_suffix_len..], current_runtime_context.items)) |restart| {
-                            ephemeral_overlay.clearRetainingCapacity();
-                            try ephemeral_overlay.appendSlice(overlay_arena, runtime_context.messages());
-                            if (restart.update) |note| {
-                                const update = [_]ChatMessage{.{ .role = .system, .content = note, .context_note = true }};
-                                try insertBoundaryNotes(arena, &within_turn_suffix, compacted_suffix_len, &update);
-                            }
-                            debug_trace.logf("context", "runtime context from summary step={d} messages={d} update={}", .{ current_step_index, runtime_context.messages().len, restart.update != null });
-                        }
-                        // A provider block keeps its original prefix. After fx's own
-                        // summary the update may be gone, so use the rules already
-                        // gathered for this turn. They stay fixed through later cuts.
-                        if (refresh_rules and try compactor.providerBlock(attempt_arena, outcome.checkpoint.summary) == null) {
-                            var fresh: std.ArrayList(ChatMessage) = .empty;
-                            agent.sent_rules.clear(lifecycle.outcome_allocator);
-                            try appendStablePromptContext(lifecycle.outcome_allocator, arena, deps, config, agent, job.context_snapshot.rule_stamps, stable_inputs, &fresh);
-                            stable_prefix = fresh.items;
-                            agent.request_fixed_tokens = null;
-                            refresh_rules = false;
-                            const instructions: []const u8 = agent.sent_rules.instructions orelse "";
-                            if (current_step_index == 1 and next_history.len == 1 and instructions.len > 0) {
-                                if (covered_update) |update| removeCoveredUpdate(&within_turn_suffix, compacted_suffix_len, update);
-                            }
-                        }
-                        if (deps.context_enabled) if (deps.context_registry) |registry| {
-                            // As at the turn's start: a kept same-as note counts
-                            // while the rules fx just gathered after its summary
-                            // hold the root. After a provider block the commit
-                            // dropped them (`Agent.dropHistory`), so none does.
-                            try rebuildRuleDelivery(arena, &context_delivery_state, &replaced_note_sources, &remind_sources, registry.instruction_files, .{
-                                .workspace_root = config.workspace_root,
-                                .read_policy = instruction_read_check.policy(),
-                                .session_start = job.context_snapshot.rule_stamps,
-                                .active_root = agent.sent_rules.activeRoot(),
-                                .in_memory_rules = &agent.sent_rules,
-                            }, job.context_snapshot, next_history, within_turn_suffix.items[compacted_suffix_len..]);
-                        };
-                        finalization.compacted_execution = .{
-                            .tool_steps = finalization.compacted_execution.tool_steps + active_cut.tool_steps,
-                            .steering = finalization.compacted_execution.steering + active_cut.steering,
-                        };
-                        if (overflow_pending) {
-                            context_overflow_recovery = .used;
-                            // The shorter history can fit more images than the
-                            // request last refused for its size carried, so size
-                            // retries count again from the next refusal. This
-                            // happens once per step, so the retries still end.
-                            request_images_last_refused = null;
-                        }
-                        compactor.traceEvent(
-                            step_ctx,
-                            .installed,
-                            "request_bytes_before={d} estimated_tokens_before={d} summary_bytes={d} tools={d}",
-                            .{ request_cost.serialized_bytes, request_cost.estimated_input_tokens, outcome.model_text.len, outcome.tool_count },
-                        );
-                        if (automatic_compaction) compaction_headway = compaction_headway.compacted(measured_request_cost.estimated_input_tokens);
-                        agent.request_token_calibration = null;
-                        skip_next_preflight_refresh = true;
-                        // A message queued while the compaction ran must ride the
-                        // rebuilt request, not wait for the reply after it.
-                        const post_compaction_action = try step_cancel.observeSteeringInStep(&stream_ctx, attempt_arena);
-                        if (post_compaction_action == .handoff) {
-                            // The turn is saved with the text the stream holds,
-                            // such as a resumed turn's earlier text.
-                            try finish_steering_handoff(
-                                deps,
-                                finalization,
+                    defer summary_model.deinit();
+                    const bg_spliced: ?compactor.Result = if (comptime bg.enabled) try stepBgCompaction(&.{
+                        .attempt_arena = attempt_arena,
+                        .outcome_alloc = lifecycle.outcome_allocator,
+                        .agent = agent,
+                        .rows = &call_rows,
+                        .size = &size,
+                        .source = &source,
+                        .m = &rebuilt_measurer,
+                        .caller = &summary_model,
+                        .fixed_body = fixed_body_opt,
+                        .vision_mode = vision_mode,
+                        .image_choice = image_choice,
+                        .is_acp = lifecycle.scope.kind == .acp,
+                        .headway_blocked = compaction_headway.isHeldOrStopped(measured_request_cost.estimated_input_tokens),
+                        .force_sync = overflow_pending or refold_kept != null or drop_block,
+                        .wants_compaction = wants_compaction,
+                        .has_new = has_new_compactable_context,
+                        .has_hook = user_hooks.hasPreCompactAuto(),
+                    }) else null;
+                    const last_compaction_was_background = (comptime bg.enabled) and bg_spliced != null;
+                    if (wants_compaction or bg_spliced != null) {
+                        // Only this one counts toward the hold and the stop.
+                        const automatic_compaction = last_compaction_was_background or (!overflow_pending and refold_kept == null);
+                        const compacted: ?compactor.Result = if (bg_spliced) |spliced| spliced else sync_blk: {
+                            // The pending user is source too, even before the first tool.
+                            const active_prefix: types.AssistantHistoryTurn = .{
+                                .user = .{ .text = job.prompt, .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
+                                .assistant = @constCast(""),
+                                .execution = try runtime_execution_memory.buildExecutionMemory(arena, within_turn_suffix.items[compacted_suffix_len..]),
+                            };
+                            var compaction_failure: ?compaction_activity.ErrorProvenance = null;
+                            const pre_compact = user_hooks.preCompact(arena, "auto");
+                            // A cancel stops the PreCompact hooks early, so their answer is not a check: the compaction takes the cancelled path below, with no block notice and no summary, as manual /compact does. Steering sets the same flag, and joins the step there.
+                            const cancelled_in_hooks = config.cancel_flag.load(.seq_cst);
+                            if (!cancelled_in_hooks) if (pre_compact.blocked_notice) |notice| {
+                                deps.pushHookNotice(.warning, notice) catch |err| {
+                                    debug_trace.logf("hooks", "compaction block notice dropped: {t}", .{err});
+                                };
+                                if (refold_kept) |model| {
+                                    try reportBlockedRefold(deps, arena, model, pre_compact.stopped_by_changed_hook);
+                                    return error.CompactionBlockedByHook;
+                                }
+                            };
+                            const compaction_started_ms = io_mod.milliTimestamp();
+                            // A blocked compaction takes the path a null result takes: no summary, then the turn goes on, or fails when the overflow needed it.
+                            // The turn's arena keeps the result; the summary works in
+                            // the allocator under it, which frees as the summary goes,
+                            // so a compaction does not hold its working memory until
+                            // the turn ends.
+                            const compaction_result: anyerror!?compactor.Result = if (cancelled_in_hooks) @as(anyerror!?compactor.Result, error.Cancelled) else if (pre_compact.blocked_notice != null) @as(?compactor.Result, null) else compactContext(arena, std.heap.c_allocator, deps, .{
+                                .activity_origin = if (overflow_pending) .provider_overflow else .automatic,
+                                .failure_provenance = &compaction_failure,
+                                .before_summary = source.hook(),
+                                .instructions = pre_compact.instructions,
+                                .compactor = .{
+                                    .history = compaction_history,
+                                    .append_messages = runtime_execution_memory.appendCompactionHistoryMessages,
+                                    .active = active_prefix,
+                                    .size = size,
+                                    .measure_rebuilt = rebuilt_measurer.interface(),
+                                    .caller = summary_model.caller(),
+                                    .records = if (config.session_child_capability) |capability| result_store.compactorStore(capability) else null,
+                                    .cancel_flag = config.cancel_flag,
+                                    .trace_ctx = step_ctx,
+                                    .runtime_context = try runtimeContextTexts(arena, runtime_context.messages()),
+                                    // fx's summary starts a new prefix; a turn that sent
+                                    // an earlier turn's copy sends the current one after
+                                    // it, saved with the summary, unless a kept turn
+                                    // holds its own copy (D94).
+                                    .summary_runtime_context = if (runtime_context.captured == null)
+                                        try runtimeContextTexts(arena, current_runtime_context.items)
+                                    else
+                                        &.{},
+                                    .toolbox_menu = try agent.compactionToolboxMenu(lifecycle.outcome_allocator, arena, compaction_history),
+                                    .toolbox_name = toolbox.call_name,
+                                    .toolbox_opened = toolbox.resultKind,
+                                    // The effort this compaction's request named.
+                                    .reasoning_anchor = if (!takes_effort_updates) null else if (effort_anchor) |*anchor| anchor.label() else null,
+                                    .fold_every_turn = refold_kept != null,
+                                    .drop_block = drop_block,
+                                },
+                            });
+                            // The turn's duration leaves out the compaction, as its
+                            // live clock does.
+                            summary_accumulator.addCompaction(compaction_started_ms, io_mod.milliTimestamp());
+                            // A summary request the provider rejected with 401 renewed
+                            // the sign-in; the rest of the turn sends the renewed one.
+                            // Taken first: renewing can free the credential the turn
+                            // borrowed, such as ACP's.
+                            if (summary_model.takeRenewed()) |renewed| try adoptJobCredential(
+                                std.heap.c_allocator,
                                 &job,
-                                stream_ctx.interruption_source_or(""),
-                                completed_tool_names.items,
-                                &interrupted_persisted,
+                                arena,
+                                renewed.mode,
+                                renewed.credential,
+                                &active_api_key,
+                                &owned_refreshed_api_key,
                                 step_ctx,
-                                within_turn_suffix.items,
-                                stop_state,
-                                &finish_trace,
                             );
-                            return;
+                            break :sync_blk compaction_result catch |err| {
+                                if (compaction_activity.failure(err, .summary, config.cancel_flag.load(.seq_cst)).outcome == .cancelled) {
+                                    // Steering joins this request in the same step, so
+                                    // the next pass compacts again, a refold too, and
+                                    // runs the hooks again. A person's cancel, and an
+                                    // image or `$skill` steer that the boundary reports
+                                    // as `.interrupt`, ends the turn as a cancelled
+                                    // compaction.
+                                    if (try step_cancel.steerInStep(&stream_ctx)) continue;
+                                    try step_cancel.interrupt(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .compaction);
+                                    return;
+                                }
+                                if (deps.compaction_failure) |out| out.* = compaction_failure;
+                                return err;
+                            };
+                        };
+                        refold_kept = null;
+                        drop_block = false;
+                        if (compacted) |outcome| {
+                            if (comptime bg.enabled) agent.bg_compaction.retry.noteCompaction(outcome.checkpoint.compaction_count);
+                            user_hooks.postCompact(arena, "auto", outcome.cut.turns, outcome.model_text.len);
+                            const raw_history_turns = history_range.rawHistoryTurnCount(compaction_history);
+                            const active_cut: runtime_execution_memory.CompactedExecutionBoundary = if (outcome.cut.turns == raw_history_turns) .{
+                                .tool_steps = outcome.cut.tool_steps,
+                                .steering = outcome.cut.steering,
+                            } else .{};
+                            compacted_suffix_len += try runtime_execution_memory.retainedMessageOffset(within_turn_suffix.items[compacted_suffix_len..], active_cut);
+                            // The steps of this turn that fx's own summary kept go
+                            // without their reasoning, as its kept turns do
+                            // (`compactor.withoutReasoning`); the turn's history
+                            // is built from these messages when it ends.
+                            if (outcome.checkpoint.kept_without_reasoning) {
+                                for (within_turn_suffix.items[compacted_suffix_len..]) |*message| message.provider_replay = null;
+                            }
+                            explicit_note_index = try keepExplicitSkillNote(arena, &within_turn_suffix, skills.explicit, explicit_note_index, compacted_suffix_len);
+                            const next_history = try arena.alloc(HistoryTurn, outcome.retained_history.len + 1);
+                            next_history[0] = .{ .compacted_summary = outcome.checkpoint };
+                            @memcpy(next_history[1..], outcome.retained_history);
+                            // The rest of the turn sends the checkpoint as every
+                            // later turn will: a provider's block to the model that
+                            // wrote it, fx's text otherwise, then the kept turns.
+                            var compacted_messages: std.ArrayList(ChatMessage) = .empty;
+                            try session_runtime.appendHistoryChatMessages(arena, &compacted_messages, next_history);
+                            try projectEmptyHistoryReplay(arena, deps.agent_stream_provider, .{ .provider = job.provider, .model = gateway_model }, compacted_messages.items);
+                            active_compaction_handoff = compacted_messages.items[0];
+                            trace_count_after_compaction = true;
+                            active_compaction_history_tail = compacted_messages.items[1..];
+                            compaction_history = next_history;
+                            // The block does not keep the effort the turns it
+                            // replaced had set, so a turn with none of its own
+                            // steps after it decides again against the new
+                            // history (D106). One whose steps the block kept
+                            // keeps the bytes it sent them with, and runs at the
+                            // anchor when its update came from a removed turn,
+                            // which D106 accepts. A changed decision changes the turn's
+                            // saved effort piece, so its next save rewrites the
+                            // open turn whole (`session_adapter.zig`
+                            // streamedPrefix).
+                            if (finalization.turn_effort) |asked| if (!hasAssistantStep(within_turn_suffix.items[compacted_suffix_len..])) {
+                                const decision = try effort_anchor_state.decide(arena, next_history, request_capabilities.reasoning_efforts.slice(), asked);
+                                effort_anchor = decision.anchor;
+                                finalization.effort_update = decision.update;
+                                current_user_effective.effort_update = decision.update;
+                            };
+                            if (try runtime_context.restartAfterSummary(arena, attempt_arena, next_history, within_turn_suffix.items[compacted_suffix_len..], current_runtime_context.items)) |restart| {
+                                ephemeral_overlay.clearRetainingCapacity();
+                                try ephemeral_overlay.appendSlice(overlay_arena, runtime_context.messages());
+                                if (restart.update) |note| {
+                                    const update = [_]ChatMessage{.{ .role = .system, .content = note, .context_note = true }};
+                                    try insertBoundaryNotes(arena, &within_turn_suffix, compacted_suffix_len, &update);
+                                }
+                                debug_trace.logf("context", "runtime context from summary step={d} messages={d} update={}", .{ current_step_index, runtime_context.messages().len, restart.update != null });
+                            }
+                            // A provider block keeps its original prefix. After fx's own
+                            // summary the update may be gone, so use the rules already
+                            // gathered for this turn. They stay fixed through later cuts.
+                            if (refresh_rules and try compactor.providerBlock(attempt_arena, outcome.checkpoint.summary) == null) {
+                                var fresh: std.ArrayList(ChatMessage) = .empty;
+                                agent.sent_rules.clear(lifecycle.outcome_allocator);
+                                try appendStablePromptContext(lifecycle.outcome_allocator, arena, deps, config, agent, job.context_snapshot.rule_stamps, stable_inputs, &fresh);
+                                stable_prefix = fresh.items;
+                                agent.request_fixed_tokens = null;
+                                refresh_rules = false;
+                                const instructions: []const u8 = agent.sent_rules.instructions orelse "";
+                                if (current_step_index == 1 and next_history.len == 1 and instructions.len > 0) {
+                                    if (covered_update) |update| removeCoveredUpdate(&within_turn_suffix, compacted_suffix_len, update);
+                                }
+                            }
+                            if (deps.context_enabled) if (deps.context_registry) |registry| {
+                                // As at the turn's start: a kept same-as note counts
+                                // while the rules fx just gathered after its summary
+                                // hold the root. After a provider block the commit
+                                // dropped them (`Agent.dropHistory`), so none does.
+                                try rebuildRuleDelivery(arena, &context_delivery_state, &replaced_note_sources, &remind_sources, registry.instruction_files, .{
+                                    .workspace_root = config.workspace_root,
+                                    .read_policy = instruction_read_check.policy(),
+                                    .session_start = job.context_snapshot.rule_stamps,
+                                    .active_root = agent.sent_rules.activeRoot(),
+                                    .in_memory_rules = &agent.sent_rules,
+                                }, job.context_snapshot, next_history, within_turn_suffix.items[compacted_suffix_len..]);
+                            };
+                            finalization.compacted_execution = .{
+                                .tool_steps = finalization.compacted_execution.tool_steps + active_cut.tool_steps,
+                                .steering = finalization.compacted_execution.steering + active_cut.steering,
+                            };
+                            if (overflow_pending) {
+                                context_overflow_recovery = .used;
+                                // The shorter history can fit more images than the
+                                // request last refused for its size carried, so size
+                                // retries count again from the next refusal. This
+                                // happens once per step, so the retries still end.
+                                request_images_last_refused = null;
+                            }
+                            compactor.traceEvent(
+                                step_ctx,
+                                .installed,
+                                if (comptime bg.enabled)
+                                    "{s}request_bytes_before={d} estimated_tokens_before={d} summary_bytes={d} tools={d}"
+                                else
+                                    "request_bytes_before={d} estimated_tokens_before={d} summary_bytes={d} tools={d}",
+                                if (comptime bg.enabled)
+                                    .{ if (last_compaction_was_background) "origin=background " else "", request_cost.serialized_bytes, request_cost.estimated_input_tokens, outcome.model_text.len, outcome.tool_count }
+                                else
+                                    .{ request_cost.serialized_bytes, request_cost.estimated_input_tokens, outcome.model_text.len, outcome.tool_count },
+                            );
+                            if (automatic_compaction) compaction_headway = if (last_compaction_was_background)
+                                compaction_headway.compactedBackground(measured_request_cost.estimated_input_tokens)
+                            else
+                                compaction_headway.compacted(measured_request_cost.estimated_input_tokens);
+                            agent.request_token_calibration = null;
+                            skip_next_preflight_refresh = true;
+                            // A message queued while the compaction ran must ride the
+                            // rebuilt request, not wait for the reply after it.
+                            const post_compaction_action = try step_cancel.observeSteeringInStep(&stream_ctx, attempt_arena);
+                            if (post_compaction_action == .handoff) {
+                                // The turn is saved with the text the stream holds,
+                                // such as a resumed turn's earlier text.
+                                try finish_steering_handoff(
+                                    deps,
+                                    finalization,
+                                    &job,
+                                    stream_ctx.interruption_source_or(""),
+                                    completed_tool_names.items,
+                                    &interrupted_persisted,
+                                    step_ctx,
+                                    within_turn_suffix.items,
+                                    stop_state,
+                                    &finish_trace,
+                                );
+                                return;
+                            }
+                            // Steering that joined is the person's new request,
+                            // so the step starts again in place, with it: a first
+                            // try with no retries of the cut-off attempt, checked
+                            // again for its size, which the steering adds to.
+                            if (post_compaction_action == .continued) {
+                                steering_joins_step = true;
+                                continue :agent_steps_loop;
+                            }
+                            continue;
                         }
-                        // Steering that joined is the person's new request,
-                        // so the step starts again in place, with it: a first
-                        // try with no retries of the cut-off attempt, checked
-                        // again for its size, which the steering adds to.
-                        if (post_compaction_action == .continued) {
-                            steering_joins_step = true;
-                            continue :agent_steps_loop;
-                        }
-                        continue;
                     }
+                }
+                if (!wants_compaction) {
+                    compaction_headway = compaction_headway.sent(measured_request_cost.estimated_input_tokens);
+                    if (overflow_pending) {
+                        var usable_buf: [20]u8 = undefined;
+                        compactor.traceFailure(step_ctx, .overflow_without_compaction, "estimated_tokens={d} usable_tokens={s}", .{ request_cost.estimated_input_tokens, compactor.traceOptUsize(&usable_buf, usable_tokens) });
+                        return error.ContextCapacityExceeded;
+                    }
+                    if (!has_new_compactable_context) if (usable_tokens) |tokens| if (request_cost.estimated_input_tokens > tokens) {
+                        compactor.traceFailure(step_ctx, .no_compactable_context, "estimated_tokens={d} usable_tokens={d}", .{ request_cost.estimated_input_tokens, tokens });
+                        return error.ContextCapacityExceeded;
+                    };
                 }
             }
             if (context_overflow_recovery == .pending) {
@@ -17855,7 +18176,12 @@ fn processQueuedPromptLoop(
                     break :blk moved;
                 } else {};
                 prepared_request_body = null;
-                armCacheWarming(deps, .{
+                if (agent.bg_compaction.isActive()) {
+                    if (comptime cache_warming_built) if (warming_body) |body| {
+                        var drop = body;
+                        drop.deinit();
+                    };
+                } else armCacheWarming(deps, .{
                     .candidate = .{
                         .gateway_with_direct_credential = job.provider == .gateway and
                             job.credential_source != .host_managed and active_api_key.len > 0,

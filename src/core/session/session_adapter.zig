@@ -722,7 +722,7 @@ pub fn commandError(err: anyerror) CommandError {
         error.DurablePathUnsafe, error.SessionPathUnsafe, error.PrivateStatePermissionsUnsupported => error.DurablePathUnsafe,
         error.HomeNotSet => error.HomeNotSet,
         error.OutOfMemory => error.OutOfMemory,
-        error.Io, error.NoSpaceLeft, error.AccessDenied, error.ReadOnlyFileSystem, error.FileTooBig => blk: {
+        error.Io, error.NoSpaceLeft, error.DiskQuota, error.AccessDenied, error.ReadOnlyFileSystem, error.FileTooBig => blk: {
             debug_trace.logf("session", "event=sessions_v2_command_failed kind=store err={t}", .{err});
             break :blk error.SessionStoreUnavailable;
         },
@@ -2173,10 +2173,12 @@ const BlobHost = struct {
             error.TooLarge => error.BlobTooLarge,
             error.SessionClosed => error.BlobStoreClosed,
             error.NoSpaceLeft => error.NoSpaceLeft,
+            error.DiskQuota => error.DiskQuota,
             error.AccessDenied => error.AccessDenied,
             error.ReadOnlyFileSystem => error.ReadOnlyFileSystem,
             error.FileTooBig => error.FileTooBig,
-            error.InvalidArgument, error.InvalidTransition, error.Io => error.BlobStoreFailed,
+            error.Io => error.InputOutput,
+            error.InvalidArgument, error.InvalidTransition => error.BlobStoreFailed,
         };
     }
 
@@ -2246,6 +2248,7 @@ const BlobHost = struct {
             error.InvalidArgument, error.NotFound => error.BlobNotFound,
             error.Corrupt => error.BlobDamaged,
             error.NoSpaceLeft => error.NoSpaceLeft,
+            error.DiskQuota => error.DiskQuota,
             error.AccessDenied => error.AccessDenied,
             error.ReadOnlyFileSystem => error.ReadOnlyFileSystem,
             error.FileTooBig => error.FileTooBig,
@@ -5480,7 +5483,7 @@ pub const Session = struct {
             // Some or all of the line may be in the log, and the session
             // refuses every later write (D29, D40): only a reopen reads what
             // the log holds, so every host says to reopen.
-            if (writeMayHaveLanded(err)) {
+            if (writeMayHaveLanded(err) and (err == error.SessionPersistenceUncertain or self.handle.failedCause() != null)) {
                 debug_trace.logf("session", "event=sessions_v2_compaction_uncertain session={s} err={t}", .{ self.id(), err });
                 return error.SessionPersistenceUncertain;
             }
@@ -8172,7 +8175,7 @@ pub fn convertAll(store: *Store, alloc: Allocator) !ConvertReport {
         var conversion: Conversion = .{ .store = store, .alloc = alloc, .host = .ask, .started = io_mod.nanoTimestamp(), .notice = store.notice };
         defer conversion.deinit();
         const outcome = conversion.family(id, 0) catch |err| switch (err) {
-            error.OutOfMemory, error.NoSpaceLeft, error.ReadOnlyFileSystem => return err,
+            error.OutOfMemory, error.NoSpaceLeft, error.DiskQuota, error.ReadOnlyFileSystem => return err,
             error.SessionNotFound => continue,
             error.SessionBusy => {
                 try report.skip(alloc, id, "SessionBusy", null);
@@ -8316,7 +8319,7 @@ fn convertedReason(alloc: Allocator, source: ?V1Source) ![]u8 {
     return alloc.dupe(u8, "fx converted it already, so anything an older fx added since stays only in this folder");
 }
 
-const ConversionStorageError = error{ NoSpaceLeft, AccessDenied, ReadOnlyFileSystem, FileTooBig, SessionStoreUnavailable };
+const ConversionStorageError = error{ NoSpaceLeft, DiskQuota, AccessDenied, ReadOnlyFileSystem, FileTooBig, SessionStoreUnavailable };
 
 /// A v2 store step of a conversion that failed: its storage cause when it
 /// has one (D29), else `SessionStoreUnavailable`.
@@ -8324,6 +8327,7 @@ fn conversionStorageFailed(comptime step: []const u8, err: anyerror) ConversionS
     debug_trace.logf("convert", "action=StoreFailed step=" ++ step ++ " err={s}", .{@errorName(err)});
     return switch (err) {
         error.NoSpaceLeft => error.NoSpaceLeft,
+        error.DiskQuota => error.DiskQuota,
         error.AccessDenied, error.PermissionDenied => error.AccessDenied,
         error.ReadOnlyFileSystem => error.ReadOnlyFileSystem,
         error.FileTooBig => error.FileTooBig,
@@ -12583,12 +12587,25 @@ test "streamed pieces are written once, and the commit adds only the rest" {
 }
 
 test "any I/O fault may have left a write in the log" {
-    inline for (.{ error.Io, error.NoSpaceLeft, error.AccessDenied, error.ReadOnlyFileSystem, error.FileTooBig, error.SessionPersistenceUncertain }) |err| {
+    inline for (.{ error.Io, error.NoSpaceLeft, error.DiskQuota, error.AccessDenied, error.ReadOnlyFileSystem, error.FileTooBig, error.SessionPersistenceUncertain }) |err| {
         try testing.expect(writeMayHaveLanded(err));
     }
     try testing.expect(!writeMayHaveLanded(error.Busy));
     try testing.expect(!writeMayHaveLanded(error.InvalidTransition));
     try testing.expect(!writeMayHaveLanded(error.OutOfMemory));
+}
+
+test "BlobHost.storeFailed preserves Io as InputOutput" {
+    var manager_life: ManagerLife = undefined;
+    var host: BlobHost = .{
+        .alloc = testing.allocator,
+        .manager_life = &manager_life,
+        .id = @constCast("test-session"),
+        .session = null,
+    };
+    try testing.expectEqualStrings("BlobStoreFailed", @errorName(host.storeFailed(error.InvalidArgument)));
+    try testing.expectEqualStrings("BlobStoreFailed", @errorName(host.storeFailed(error.InvalidTransition)));
+    try testing.expectEqualStrings("InputOutput", @errorName(host.storeFailed(error.Io)));
 }
 
 test "a turn someone other than the user opened keeps its author across a resume" {
@@ -17445,6 +17462,39 @@ test "a compaction whose write may have landed reports the save as uncertain, an
     defer restored.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), restored.history.len);
     try testing.expectEqualStrings("first", restored.history[0].assistant.user.text);
+}
+
+test "commitCompaction returns the concrete fault when map blob write fails on a healthy session" {
+    try @import("testing_permissions").skipIfWritePermissionsBypassed();
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    try commitPlainTurn(s, "first");
+    const records = result_store.compactorStore(try s.childCapability());
+    try records.write(testing.allocator, "compacted-M1.txt", "M1 first\n");
+    const io = io_mod.getIo();
+    const log_path = try std.Io.Dir.path.join(testing.allocator, &.{ ".fx", "sessions", "v2", s.id(), "log.jsonl" });
+    defer testing.allocator.free(log_path);
+    const blobs_path = try std.Io.Dir.path.join(testing.allocator, &.{ ".fx", "sessions", "v2", s.id(), "blobs" });
+    defer testing.allocator.free(blobs_path);
+    const before_log = try t.tmp.dir.readFileAlloc(io, log_path, testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(before_log);
+    // Opened for iteration so `setPermissions` works on Linux, where a path-only (`O_PATH`) fd rejects `fchmod`.
+    var blobs_dir = try t.tmp.dir.openDir(io, blobs_path, .{ .iterate = true });
+    defer blobs_dir.close(io);
+    try blobs_dir.setPermissions(io, .fromMode(0o555));
+    defer blobs_dir.setPermissions(io, .fromMode(0o755)) catch {};
+    var sum = "sum".*;
+    try testing.expectError(error.AccessDenied, s.commitCompaction(.{ .summary = &sum, .removed_turn_count = 1, .compaction_count = 1 }, false, .{ .turns = 1 }));
+    try testing.expect(s.handle.failedCause() == null);
+    const after_log = try t.tmp.dir.readFileAlloc(io, log_path, testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(after_log);
+    try testing.expectEqualStrings(before_log, after_log);
+    try blobs_dir.setPermissions(io, .fromMode(0o755));
+    try s.commitCompaction(.{ .summary = &sum, .removed_turn_count = 1, .compaction_count = 1 }, false, .{ .turns = 1 });
 }
 
 /// Commits a turn with no tool steps, as a session's turn before the one under test.

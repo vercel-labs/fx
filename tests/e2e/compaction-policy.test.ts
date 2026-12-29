@@ -1,15 +1,33 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { compactionRecordPath, endedLogLines, logLines, rebuildLog, sessionDir } from "./saved-sessions";
 import { createConfiguredProviderFixture, toolCompletion } from "./fixtures/chat-completions";
+import { endPending, untilStopped } from "./fixtures/held-replies";
 
 process.env.FX_E2E_DISABLE_DOTENV = "1";
 const { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall, nonRepeatingText, startDynamicFakeGateway } = await import("./tmux-helpers");
 const { bunSpawnFx } = await import("./fx-spawn");
-const { makeSkillFixtureRoot } = await import("../evals/eval-helpers");
+const { FX_BIN, makeSkillFixtureRoot } = await import("../evals/eval-helpers");
+const { AcpSession } = await import("./acp-helper");
+const {
+  ACP_FUZZ_SEEDS,
+  BROKEN_SUMMARY_KINDS,
+  FuzzTrace,
+  KILL9_FUZZ_SEEDS,
+  assertWholeLog,
+  buildBrokenSummaryResponse,
+  formatSeed,
+  isNightlyFuzz,
+  mulberry32,
+  pickBrokenSummaryKind,
+  shouldRunAsyncCompaction,
+  startRawResetProxy,
+  waitForFileMatch,
+} = await import("./async-compaction-fuzz-helper");
+import type { BrokenSummaryKind } from "./async-compaction-fuzz-helper";
 const checkpointMarker = "fx-compactor-v1\n";
 
 // A final reply with no usage. fakeGatewayFinalText reports 3 input tokens,
@@ -2299,3 +2317,1796 @@ test("small context windows keep shell requests within context_window and honor 
     }
   }
 }, 120_000);
+
+// ---------------------------------------------------------------------------
+// Async compaction T3 (local E2E), T4 (ACP/CLI lifecycle E2E), and outside
+// fixed-seed fuzz tests. Zero sleeps (RULES V6), zero tmux, zero live network.
+// ---------------------------------------------------------------------------
+
+const asyncCompactionBin = FX_BIN;
+const asyncCompactionTest = existsSync(asyncCompactionBin) && !shouldRunAsyncCompaction(asyncCompactionBin) ? test.skip : test;
+
+const ASYNC_MODEL_A = "google/gemini-3-flash";
+const ASYNC_MODEL_B = "openai/gpt-5.6-luna";
+// usable_tokens = 48_000 (52_000 - 4_000), compact_at = 38_400 (80%), duePoint ≈ 39_298 (fixed ≈ 4_491).
+// f1 (40 KB) -> ~14.8k, f2 (36 KB) -> ~24.1k, f3 (48 KB) -> ~36.5k (soft band, < 80%),
+// f4 (30 KB) -> ~44.2k (>= 80% hard limit, < usable).
+const ASYNC_CONTEXT_WINDOW = 52_000;
+const ASYNC_MAX_TOKENS = 4_000;
+const ASYNC_SOFT_ARRIVAL_DEADLINE_MS = 500;
+const ASYNC_TRACE_DEADLINE_MS = 5_000;
+const ASYNC_TEST_TIMEOUT_MS = 30_000;
+
+type AsyncGatewayRequest = {
+  prompt?: PromptMessage[];
+  tools?: unknown[];
+  toolChoice?: { type?: string };
+  providerOptions?: {
+    anthropic?: { compaction?: unknown };
+    openai?: { compactionTrigger?: boolean };
+  };
+};
+
+type CapturedGatewayCall = {
+  index: number;
+  raw: string;
+  request: AsyncGatewayRequest;
+  headers: Headers;
+  model: string;
+  sessionHeader: string;
+  isCompaction: boolean;
+  signal: AbortSignal;
+};
+
+function asyncDeferred<T>() {
+  return Promise.withResolvers<T>();
+}
+
+function raceWithDeadline<T>(promise: Promise<T>, deadlineMs: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise,
+    new Promise<null>((res) => {
+      timer = setTimeout(() => res(null), deadlineMs);
+    }),
+  ]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
+}
+
+function waitForAbortSignal(signal: AbortSignal, deadlineMs: number): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(true);
+  return new Promise<boolean>((res) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      res(true);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      res(signal.aborted);
+    }, deadlineMs);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function readTraceSafe(tracePath: string): string {
+  return existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+}
+
+function waitForTraceMatch(tracePath: string, predicate: (text: string) => boolean, deadlineMs: number): Promise<boolean> {
+  return waitForFileMatch(tracePath, predicate, deadlineMs);
+}
+
+function countOccurrences(haystack: string, needle: string): number {
+  if (needle.length === 0) return 0;
+  let count = 0;
+  let pos = 0;
+  while ((pos = haystack.indexOf(needle, pos)) >= 0) {
+    count += 1;
+    pos += needle.length;
+  }
+  return count;
+}
+
+function isAsyncCompactionRequest(request: AsyncGatewayRequest): boolean {
+  const userText = lastUserText(request);
+  if (
+    userText.includes("Write the compaction notes") ||
+    userText.includes("Your notes on the turns above") ||
+    userText.includes("Your notes left out") ||
+    userText.includes("You write compaction notes")
+  ) {
+    return true;
+  }
+  if (request.tools?.length === 0 && request.toolChoice?.type === "none") return true;
+  if (request.providerOptions?.anthropic?.compaction !== undefined) return true;
+  if (request.providerOptions?.openai?.compactionTrigger === true) return true;
+  return false;
+}
+
+function buildCompactionNotesReply(request: AsyncGatewayRequest, note: string): Response {
+  const userText = lastUserText(request);
+  const headings = turnHeadings(userText);
+  const body =
+    headings.length > 0
+      ? headings.map((h) => `Turn ${h.turn}\nIn between: ${note}\nT${h.tool}: read fixture file`).join("\n\n")
+      : `Turn 1\nIn between: ${note}\nT1: read fixture file`;
+  return finalTextWithoutUsage(body);
+}
+
+function toolCallWithoutUsage(toolCallId: string, toolName: string, input: Record<string, unknown>): Response {
+  return fakeGatewaySse([
+    { type: "tool-call", toolCallId, toolName, input },
+    { type: "finish", finishReason: { unified: "tool-calls", raw: "STOP" } },
+  ]);
+}
+
+function makeNonRepeatingFixture(tag: string, fact: string, bytes: number): string {
+  const header = `${tag}_START ${fact}\n`;
+  let out = header;
+  let lineNo = 0;
+  while (out.length < bytes) {
+    out += `${tag}-L${String(lineNo).padStart(4, "0")}-${"x".repeat(220)}\n`;
+    lineNo += 1;
+  }
+  return out.slice(0, bytes);
+}
+
+function writeAsyncFixtureWorkspace(prefix: string, model = ASYNC_MODEL_A) {
+  const root = mkdtempSync(join(tmpdir(), prefix));
+  const home = join(root, "home");
+  const fxHome = join(home, ".fx");
+  const cwd = join(root, "workspace");
+  const tracePath = join(root, "trace.log");
+  mkdirSync(fxHome, { recursive: true, mode: 0o700 });
+  mkdirSync(cwd, { mode: 0o700 });
+  writeFileSync(join(fxHome, "settings.json"), JSON.stringify({ model, auto_upgrade: false }), { mode: 0o600 });
+  writeFileSync(join(cwd, "f1.txt"), makeNonRepeatingFixture("F1", "PRE_FACT_ALPHA=7391", 40_000), { mode: 0o600 });
+  writeFileSync(join(cwd, "f2.txt"), makeNonRepeatingFixture("F2", "PRE_FACT_BETA=2904", 36_000), { mode: 0o600 });
+  writeFileSync(join(cwd, "f3.txt"), makeNonRepeatingFixture("F3", "POST_FACT_OMEGA=4826", 48_000), { mode: 0o600 });
+  writeFileSync(join(cwd, "f4.txt"), makeNonRepeatingFixture("F4", "HARD_FACT_SIGMA=9153", 30_000), { mode: 0o600 });
+  return { root, home, fxHome, cwd, tracePath };
+}
+
+function makeAsyncEnv(
+  ws: { root: string; home: string; fxHome: string; tracePath: string },
+  gateway: { baseUrl: string; chatUrl: string },
+  opts: { model?: string; traceScopes?: string; autoCompactPercent?: number } = {},
+): Record<string, string> {
+  return {
+    PATH: process.env.PATH ?? "/usr/bin:/bin",
+    HOME: ws.home,
+    FX_HOME: ws.fxHome,
+    TMPDIR: ws.root,
+    AI_GATEWAY_API_KEY: "synthetic-async-compaction",
+    FX_DISABLE_KEYCHAIN: "1",
+    FX_E2E_DISABLE_DOTENV: "1",
+    FX_AUTO_UPGRADE: "0",
+    FX_SOUND: "0",
+    FX_MODEL: opts.model ?? ASYNC_MODEL_A,
+    FX_AUTO_COMPACT_PERCENT: String(opts.autoCompactPercent ?? 80),
+    FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+    FX_TRACE_LOG: ws.tracePath,
+    FX_TRACE_SCOPES: opts.traceScopes ?? "context_compaction",
+  };
+}
+
+// Wraps `startDynamicFakeGateway` behind a loopback-only proxy so callers can
+// observe `req.signal.aborted` without modifying `tmux-helpers.ts`.
+function startAsyncCompactionGateway(
+  onCall: (call: CapturedGatewayCall) => Response | Promise<Response>,
+) {
+  const calls: CapturedGatewayCall[] = [];
+  const compactionCalls: CapturedGatewayCall[] = [];
+  const agentCalls: CapturedGatewayCall[] = [];
+  const signals = new Map<string, AbortSignal>();
+  const proxyPending = new Set<() => void>();
+  let nextReqId = 0;
+
+  const gateway = startDynamicFakeGateway(
+    (raw: string) => {
+      const headers = gateway.requests.at(-1)?.headers ?? new Headers();
+      const reqId = headers.get("x-fx-test-req-id") ?? "";
+      const signal = signals.get(reqId) ?? new AbortController().signal;
+      const request = JSON.parse(raw) as AsyncGatewayRequest;
+      const isCompaction = isAsyncCompactionRequest(request);
+      const call: CapturedGatewayCall = {
+        index: calls.length,
+        raw,
+        request,
+        headers,
+        model: headers.get("ai-language-model-id") ?? "",
+        sessionHeader: headers.get("x-session-id") ?? "",
+        isCompaction,
+        signal,
+      };
+      calls.push(call);
+      if (isCompaction) compactionCalls.push(call);
+      else agentCalls.push(call);
+      return onCall(call);
+    },
+    {
+      models: [
+        { id: ASYNC_MODEL_A, type: "language", tags: ["tool-use"], context_window: ASYNC_CONTEXT_WINDOW, max_tokens: ASYNC_MAX_TOKENS },
+        { id: ASYNC_MODEL_B, type: "language", tags: ["tool-use"], context_window: ASYNC_CONTEXT_WINDOW, max_tokens: ASYNC_MAX_TOKENS },
+      ],
+      usage: (url) => (url.pathname === "/coding-agent/v1/credits" ? Response.json({ balance: 0 }) : null),
+    },
+  );
+
+  const proxy = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    idleTimeout: 0,
+    fetch: (req) =>
+      untilStopped(proxyPending, (async () => {
+          const url = new URL(req.url);
+          const upstream = `${gateway.baseUrl}${url.pathname}${url.search}`;
+          const headers = new Headers(req.headers);
+          const reqId = String(++nextReqId);
+          headers.set("x-fx-test-req-id", reqId);
+          headers.delete("host");
+          signals.set(reqId, req.signal);
+          const body = req.method === "GET" || req.method === "HEAD" ? undefined : await req.arrayBuffer();
+          try {
+            return await fetch(upstream, { method: req.method, headers, body, signal: req.signal });
+          } catch {
+            return new Response("aborted", { status: 499 });
+          } finally {
+            signals.delete(reqId);
+          }
+        })(),
+        "async compaction proxy stopped",
+      ),
+  });
+
+  const baseUrl = `http://127.0.0.1:${proxy.port}`;
+  return {
+    baseUrl,
+    chatUrl: `${baseUrl}/v4/ai/language-model`,
+    calls,
+    compactionCalls,
+    agentCalls,
+    stop() {
+      proxy.stop(true);
+      endPending(proxyPending);
+      gateway.stop();
+    },
+  };
+}
+
+function findAcpNotices(notifications: Array<{ method: string; params: unknown }>): Array<{ severity: string; title: string; raw: string }> {
+  const out: Array<{ severity: string; title: string; raw: string }> = [];
+  for (const note of notifications) {
+    const update = (note.params as { update?: Record<string, unknown> } | undefined)?.update;
+    if (update?.sessionUpdate === "notice") {
+      out.push({
+        severity: String(update.severity ?? ""),
+        title: String(update.title ?? ""),
+        raw: JSON.stringify(update),
+      });
+    }
+  }
+  return out;
+}
+
+function nonSystemPrompt(request: AsyncGatewayRequest): PromptMessage[] {
+  return (request.prompt ?? []).filter((m) => m.role !== "system");
+}
+
+function hasCompactedPrefix(request: AsyncGatewayRequest): boolean {
+  const first = nonSystemPrompt(request)[0];
+  if (!first || first.role !== "user") return false;
+  const text = flattenPromptText(first.content).trimStart();
+  return text.startsWith("<compacted_conversation>") || text.startsWith("[compacted summary]");
+}
+
+function normalizeVolatileMessage(msg: PromptMessage): string {
+  return JSON.stringify(msg).replace(/<fx-context-update>[\s\S]*?<\/fx-context-update>/g, "<fx-context-update/>");
+}
+
+async function runAskJson(
+  cwd: string,
+  env: Record<string, string>,
+  root: string,
+  label: string,
+  args: string[],
+  timeoutMs = 20_000,
+): Promise<{ code: number; stdout: string; stderr: string; json: Record<string, unknown>; exitedAt: number }> {
+  const stdoutPath = join(root, `${label}.stdout`);
+  const stderrPath = join(root, `${label}.stderr`);
+  const child = bunSpawnFx(["ask", "--json", "--full-access", ...args], {
+    bin: asyncCompactionBin,
+    cwd,
+    env,
+    stdin: "ignore",
+    stdout: Bun.file(stdoutPath),
+    stderr: Bun.file(stderrPath),
+  });
+  const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
+  let code: number;
+  try {
+    code = await child.exited;
+  } finally {
+    clearTimeout(timer);
+  }
+  const exitedAt = performance.now();
+  const stdout = existsSync(stdoutPath) ? readFileSync(stdoutPath, "utf8").trim() : "";
+  const stderr = existsSync(stderrPath) ? readFileSync(stderrPath, "utf8") : "";
+  const lastLine = stdout.split("\n").filter(Boolean).at(-1) ?? "{}";
+  return { code, stdout, stderr, json: JSON.parse(lastLine) as Record<string, unknown>, exitedAt };
+}
+
+function cleanupAsyncWorkspace(ws: { root: string; tracePath: string }, passed: boolean, label: string) {
+  if (passed) rmSync(ws.root, { recursive: true, force: true });
+  else console.error(`${label} evidence retained: ${ws.root} (trace=${ws.tracePath})`);
+}
+
+async function openAsyncAcp(cwd: string, env: Record<string, string>) {
+  const acp = new AcpSession({ bin: asyncCompactionBin, cwd, env, args: ["--full-access"] });
+  await acp.initialize();
+  return acp;
+}
+
+asyncCompactionTest(
+  "[dev-experiment:async-compaction] T3 local soft threshold non-blocking, after_conversation cache shape, splice & recall (E1, E2, E3, E4, E11, B2)",
+  async () => {
+    const ws = writeAsyncFixtureWorkspace("fx-ac-t3-local-");
+    const bgArrived = asyncDeferred<CapturedGatewayCall>();
+    const bgRelease = asyncDeferred<Response>();
+    let bgReleased = false;
+    let currentTurn = 0;
+    let turnStep = 0;
+    let turn4Request: CapturedGatewayCall | undefined;
+
+    const gateway = startAsyncCompactionGateway((call) => {
+      if (call.isCompaction) {
+        if (gateway.compactionCalls.length === 1) {
+          bgArrived.resolve(call);
+          return bgRelease.promise;
+        }
+        return buildCompactionNotesReply(call.request, "BG_EXTRA_SUMMARY");
+      }
+      if (currentTurn === 1 && turnStep === 0) {
+        turnStep += 1;
+        return toolCallWithoutUsage("t1_read", "read_file", { path: "f1.txt" });
+      }
+      if (currentTurn === 2 && turnStep === 0) {
+        turnStep += 1;
+        return toolCallWithoutUsage("t2_read", "read_file", { path: "f2.txt" });
+      }
+      if (currentTurn === 3 && turnStep === 0) {
+        turnStep += 1;
+        return toolCallWithoutUsage("t3_read", "read_file", { path: "f3.txt" });
+      }
+      if (currentTurn === 4 && !turn4Request) {
+        turn4Request = call;
+        return finalTextWithoutUsage("TURN_4_RECALLED PRE_FACT_ALPHA=7391 POST_FACT_OMEGA=4826");
+      }
+      return finalTextWithoutUsage(`REPLY_TURN_${currentTurn}`);
+    });
+
+    const env = makeAsyncEnv(ws, gateway);
+    const acp = await openAsyncAcp(ws.cwd, env);
+    let passed = false;
+    try {
+      const { sessionId } = await acp.newSession(ws.cwd);
+      currentTurn = 1;
+      turnStep = 0;
+      expect((await acp.prompt(sessionId, "TURN_1_PROMPT remember PRE_FACT_ALPHA=7391 and read f1.txt")).stopReason).toBe("end_turn");
+      currentTurn = 2;
+      turnStep = 0;
+      expect((await acp.prompt(sessionId, "TURN_2_PROMPT remember PRE_FACT_BETA=2904 and read f2.txt")).stopReason).toBe("end_turn");
+      expect(gateway.compactionCalls.length, `expected 0 compactions before soft threshold (trace=${ws.tracePath})`).toBe(0);
+
+      // E1: Turn 3 (~76% of usable, raw_turns >= 2) must finish BEFORE bg compaction is released.
+      currentTurn = 3;
+      turnStep = 0;
+      const t3 = await acp.prompt(sessionId, "TURN_3_PROMPT remember POST_FACT_OMEGA=4826 and read f3.txt");
+      expect(t3.stopReason).toBe("end_turn");
+      expect(bgReleased).toBe(false);
+
+      const bgCall = await raceWithDeadline(bgArrived.promise, ASYNC_SOFT_ARRIVAL_DEADLINE_MS);
+      expect(
+        gateway.compactionCalls.length,
+        `expected >= 1 bg compaction request at soft threshold (contract E1; trace=${ws.tracePath})`,
+      ).toBeGreaterThanOrEqual(1);
+      expect(bgCall).not.toBeNull();
+      expect(bgReleased).toBe(false);
+
+      // B2: after_conversation = true cache-reusing shape (snapshot conversation + appended .user prompt).
+      const bgPrompt = bgCall!.request.prompt ?? [];
+      const bgNonSystem = nonSystemPrompt(bgCall!.request);
+      expect(bgPrompt.length, `expected full after_conversation prompt, not isolated 2-message transcript (contract B2)`).toBeGreaterThan(2);
+      expect(bgNonSystem.length, `expected snapshot messages + appended user prompt (contract B2)`).toBeGreaterThanOrEqual(3);
+      expect(bgNonSystem.at(-1)?.role).toBe("user");
+      expect(lastUserText(bgCall!.request)).toContain("Write the compaction notes");
+      expect(lastUserText(bgCall!.request)).toContain("turns of the conversation above");
+      expect(bgNonSystem.slice(0, -1).some((m) => m.role === "assistant")).toBe(true);
+      expect(JSON.stringify(bgNonSystem.slice(0, -1))).toContain("PRE_FACT_ALPHA=7391");
+
+      // Release bg compaction and wait (event-driven via trace) for completion before Turn 4.
+      bgReleased = true;
+      bgRelease.resolve(buildCompactionNotesReply(bgCall!.request, "BG_LOCAL_SUMMARY_MARKER"));
+      const completed = await waitForTraceMatch(ws.tracePath, (t) => t.includes("event=provider_completed"), ASYNC_TRACE_DEADLINE_MS);
+      expect(completed, `expected bg compaction provider_completed in trace (trace=${ws.tracePath})`).toBe(true);
+
+      // E3 & E4: Turn 4 starts with compacted summary followed by post-snapshot turns in order, with recall.
+      currentTurn = 4;
+      turnStep = 0;
+      const t4 = await acp.prompt(sessionId, "TURN_4_PROMPT recall PRE_FACT_ALPHA and POST_FACT_OMEGA");
+      expect(t4.stopReason).toBe("end_turn");
+      expect(turn4Request).toBeDefined();
+      expect(hasCompactedPrefix(turn4Request!.request), `expected Turn 4 to start with compacted summary (contract E3)`).toBe(true);
+
+      const t4NonSys = nonSystemPrompt(turn4Request!.request);
+      const t4Full = JSON.stringify(t4NonSys);
+      expect(t4Full).toContain("BG_LOCAL_SUMMARY_MARKER");
+      expect(t4Full, `expected pre-snapshot fact recall (contract E4)`).toContain("PRE_FACT_ALPHA=7391");
+      expect(t4Full, `expected post-snapshot fact recall (contract E4)`).toContain("POST_FACT_OMEGA=4826");
+
+      const t4Outside = stripCompactedBlocks(t4NonSys);
+      expect(countOccurrences(t4Outside, "TURN_4_PROMPT")).toBe(1);
+      const summaryEndIdx = t4Full.indexOf("</compacted_conversation>");
+      const t3Idx = t4Full.indexOf("TURN_3_PROMPT");
+      const t4Idx = t4Full.indexOf("TURN_4_PROMPT");
+      expect(t3Idx).toBeGreaterThan(-1);
+      expect(t4Idx).toBeGreaterThan(t3Idx);
+      if (summaryEndIdx >= 0 && t4Outside.includes("TURN_3_PROMPT")) {
+        expect(t4Full.lastIndexOf("TURN_3_PROMPT")).toBeGreaterThan(summaryEndIdx);
+      }
+
+      // E2: Zero "compacting" notices emitted.
+      const compactingNotices = findAcpNotices(acp.notifications).filter((n) => /compacting/i.test(n.raw));
+      expect(compactingNotices, `expected zero compacting notices (contract E2)`).toEqual([]);
+      const allNotifText = JSON.stringify(acp.notifications);
+      expect(allNotifText.toLowerCase()).not.toContain('"compacting"');
+      passed = true;
+    } finally {
+      if (!bgReleased) bgRelease.resolve(new Response("cleanup", { status: 503 }));
+      await acp.close();
+      gateway.stop();
+      cleanupAsyncWorkspace(ws, passed, "async-compaction-t3-local");
+    }
+  },
+  ASYNC_TEST_TIMEOUT_MS,
+);
+
+asyncCompactionTest(
+  "[dev-experiment:async-compaction] T3 fx ask --json emits no compaction notices and exits immediately while retry is waiting (E2, C7)",
+  async () => {
+    const ws = writeAsyncFixtureWorkspace("fx-ac-t3-ask-");
+    let mode: "ok" | "retry503" = "ok";
+    let readFileNext: string | null = null;
+    let finalReplyText = "OK";
+    let finalAnswerSentAt = 0;
+
+    const gateway = startAsyncCompactionGateway((call) => {
+      if (call.isCompaction) {
+        if (mode === "retry503") return new Response("service unavailable", { status: 503 });
+        return buildCompactionNotesReply(call.request, "ASK_BG_SUMMARY");
+      }
+      if (readFileNext !== null) {
+        const path = readFileNext;
+        readFileNext = null;
+        return toolCallWithoutUsage(`ask_read_${call.index}`, "read_file", { path });
+      }
+      finalAnswerSentAt = performance.now();
+      return finalTextWithoutUsage(finalReplyText);
+    });
+
+    const env = makeAsyncEnv(ws, gateway);
+    let passed = false;
+    try {
+      // Seed session A with 2 finished turns (raw_turns >= 2, below soft threshold).
+      readFileNext = "f1.txt";
+      finalReplyText = "SEED_A1";
+      const a1 = await runAskJson(ws.cwd, env, ws.root, "a1", ["Read f1.txt."]);
+      expect(a1.code, a1.stderr).toBe(0);
+      const sidA = String(a1.json.session_id);
+      readFileNext = "f2.txt";
+      finalReplyText = "SEED_A2";
+      const a2 = await runAskJson(ws.cwd, env, ws.root, "a2", ["--resume", sidA, "Read f2.txt."]);
+      expect(a2.code, a2.stderr).toBe(0);
+
+      // Case A: soft-threshold turn succeeds with valid JSON and zero compaction notices.
+      mode = "ok";
+      const beforeA = gateway.compactionCalls.length;
+      readFileNext = "f3.txt";
+      finalReplyText = "ASK_CASE_A_DONE";
+      const a3 = await runAskJson(ws.cwd, env, ws.root, "a3", ["--resume", sidA, "Read f3.txt."]);
+      expect(a3.code, a3.stderr).toBe(0);
+      expect(a3.json.final_output ?? a3.json.output).toContain("ASK_CASE_A_DONE");
+      const noticesA = Array.isArray(a3.json.notices) ? a3.json.notices : [];
+      expect(JSON.stringify(noticesA).toLowerCase(), `expected zero compaction notices (contract E2)`).not.toContain("compact");
+      expect(a3.stderr.toLowerCase()).not.toContain("compacting");
+      expect(
+        gateway.compactionCalls.length - beforeA,
+        `Case A: expected >= 1 bg compaction request on soft-threshold resume (contract E2; trace=${ws.tracePath})`,
+      ).toBeGreaterThanOrEqual(1);
+
+      // Seed session B with 2 finished turns.
+      readFileNext = "f1.txt";
+      finalReplyText = "SEED_B1";
+      const b1 = await runAskJson(ws.cwd, env, ws.root, "b1", ["Read f1.txt."]);
+      expect(b1.code, b1.stderr).toBe(0);
+      const sidB = String(b1.json.session_id);
+      readFileNext = "f2.txt";
+      finalReplyText = "SEED_B2";
+      const b2 = await runAskJson(ws.cwd, env, ws.root, "b2", ["--resume", sidB, "Read f2.txt."]);
+      expect(b2.code, b2.stderr).toBe(0);
+
+      // Case B: bg compaction gets 503 transient failure; fx ask exits immediately after its answer.
+      mode = "retry503";
+      const beforeB = gateway.compactionCalls.length;
+      readFileNext = "f3.txt";
+      finalReplyText = "ASK_CASE_B_DONE";
+      finalAnswerSentAt = 0;
+      const b3 = await runAskJson(ws.cwd, env, ws.root, "b3", ["--resume", sidB, "Read f3.txt."]);
+      const exitAfterAnswerMs = finalAnswerSentAt > 0 ? Math.round(b3.exitedAt - finalAnswerSentAt) : -1;
+      expect(b3.code, b3.stderr).toBe(0);
+      expect(b3.json.final_output ?? b3.json.output).toContain("ASK_CASE_B_DONE");
+      expect(
+        gateway.compactionCalls.length - beforeB,
+        `Case B: expected >= 1 bg compaction attempt returning 503 (contract C7; trace=${ws.tracePath})`,
+      ).toBeGreaterThanOrEqual(1);
+      expect(
+        exitAfterAnswerMs,
+        `Case B: fx ask waited ${exitAfterAnswerMs} ms after answer for bg retry (contract C7; trace=${ws.tracePath})`,
+      ).toBeLessThan(1_000);
+      const noticesB = Array.isArray(b3.json.notices) ? b3.json.notices : [];
+      expect(JSON.stringify(noticesB).toLowerCase()).not.toContain("compact");
+      passed = true;
+    } finally {
+      gateway.stop();
+      cleanupAsyncWorkspace(ws, passed, "async-compaction-t3-ask");
+    }
+  },
+  ASYNC_TEST_TIMEOUT_MS,
+);
+
+asyncCompactionTest(
+  "[dev-experiment:async-compaction] T4 hard limit cancels held bg job and runs sync compaction (E5)",
+  async () => {
+    const ws = writeAsyncFixtureWorkspace("fx-ac-t4-hard-");
+    const bgArrived = asyncDeferred<CapturedGatewayCall>();
+    const bgRelease = asyncDeferred<Response>();
+    let bgReleased = false;
+    let currentTurn = 0;
+    let turnStep = 0;
+    let syncCompactionCount = 0;
+    let postSyncRequest: CapturedGatewayCall | undefined;
+
+    const gateway = startAsyncCompactionGateway((call) => {
+      if (call.isCompaction) {
+        if (gateway.compactionCalls.length === 1) {
+          bgArrived.resolve(call);
+          return bgRelease.promise;
+        }
+        syncCompactionCount += 1;
+        return buildCompactionNotesReply(call.request, "SYNC_HARD_LIMIT_WINNER");
+      }
+      if (currentTurn >= 1 && currentTurn <= 4 && turnStep === 0) {
+        turnStep += 1;
+        return toolCallWithoutUsage(`h_read_${currentTurn}`, "read_file", { path: `f${currentTurn}.txt` });
+      }
+      if (currentTurn === 4 && call.raw.includes("<compacted_conversation>")) {
+        postSyncRequest = call;
+      }
+      return finalTextWithoutUsage(`HARD_REPLY_${currentTurn}`);
+    });
+
+    const env = makeAsyncEnv(ws, gateway);
+    const acp = await openAsyncAcp(ws.cwd, env);
+    let passed = false;
+    try {
+      const { sessionId } = await acp.newSession(ws.cwd);
+      for (const t of [1, 2, 3]) {
+        currentTurn = t;
+        turnStep = 0;
+        expect((await acp.prompt(sessionId, `TURN_${t} read f${t}.txt`)).stopReason).toBe("end_turn");
+      }
+      const bgCall = await raceWithDeadline(bgArrived.promise, ASYNC_SOFT_ARRIVAL_DEADLINE_MS);
+      expect(
+        gateway.compactionCalls.length,
+        `expected held bg compaction at soft threshold (contract E5; trace=${ws.tracePath})`,
+      ).toBeGreaterThanOrEqual(1);
+      expect(bgCall).not.toBeNull();
+      expect(bgCall!.signal.aborted).toBe(false);
+
+      // Cross >= 80% hard limit while bg compaction is still held.
+      currentTurn = 4;
+      turnStep = 0;
+      const t4 = await acp.prompt(sessionId, "TURN_4 read f4.txt to cross hard limit");
+      expect(t4.stopReason).toBe("end_turn");
+
+      const aborted = await waitForAbortSignal(bgCall!.signal, 1_500);
+      expect(aborted && bgCall!.signal.aborted, `expected held bg request signal.aborted=true (contract E5; trace=${ws.tracePath})`).toBe(true);
+      expect(syncCompactionCount, `expected sync compaction to run at hard limit (contract E5)`).toBeGreaterThanOrEqual(1);
+      expect(postSyncRequest, `expected Turn 4 to send post-sync compacted request (contract E5)`).toBeDefined();
+      expect(postSyncRequest!.raw).toContain("SYNC_HARD_LIMIT_WINNER");
+      expect(postSyncRequest!.raw).not.toContain("STALE_BG_COMPACTION_SHOULD_NOT_WIN");
+      passed = true;
+    } finally {
+      if (!bgReleased) {
+        bgReleased = true;
+        bgRelease.resolve(new Response("STALE_BG_COMPACTION_SHOULD_NOT_WIN", { status: 503 }));
+      }
+      await acp.close();
+      gateway.stop();
+      cleanupAsyncWorkspace(ws, passed, "async-compaction-t4-hard");
+    }
+  },
+  ASYNC_TEST_TIMEOUT_MS,
+);
+
+asyncCompactionTest(
+  "[dev-experiment:async-compaction] T4 bg job failure discards quietly without error or history change (E6)",
+  async () => {
+    const ws = writeAsyncFixtureWorkspace("fx-ac-t4-fail-");
+    const bgArrived = asyncDeferred<CapturedGatewayCall>();
+    let currentTurn = 0;
+    let turnStep = 0;
+    let turn4Call: CapturedGatewayCall | undefined;
+
+    const gateway = startAsyncCompactionGateway((call) => {
+      if (call.isCompaction) {
+        if (gateway.compactionCalls.length === 1) bgArrived.resolve(call);
+        return Response.json({ error: { message: "synthetic bg compaction 400", type: "invalid_request_error" } }, { status: 400 });
+      }
+      if (currentTurn >= 1 && currentTurn <= 3 && turnStep === 0) {
+        turnStep += 1;
+        return toolCallWithoutUsage(`f_read_${currentTurn}`, "read_file", { path: `f${currentTurn}.txt` });
+      }
+      if (currentTurn === 4 && !turn4Call) turn4Call = call;
+      return finalTextWithoutUsage(`FAIL_TEST_REPLY_${currentTurn}`);
+    });
+
+    const env = makeAsyncEnv(ws, gateway);
+    const acp = await openAsyncAcp(ws.cwd, env);
+    let passed = false;
+    try {
+      const { sessionId } = await acp.newSession(ws.cwd);
+      for (const t of [1, 2, 3]) {
+        currentTurn = t;
+        turnStep = 0;
+        expect((await acp.prompt(sessionId, `TURN_${t} read f${t}.txt`)).stopReason).toBe("end_turn");
+      }
+      await raceWithDeadline(bgArrived.promise, ASYNC_SOFT_ARRIVAL_DEADLINE_MS);
+      expect(
+        gateway.compactionCalls.length,
+        `expected bg compaction request at soft threshold (contract E6; trace=${ws.tracePath})`,
+      ).toBeGreaterThanOrEqual(1);
+
+      await waitForTraceMatch(ws.tracePath, (t) => t.includes("compaction model call"), ASYNC_TRACE_DEADLINE_MS);
+
+      // Small follow-up stays below 80% hard limit; must succeed with unchanged history and zero error notices.
+      currentTurn = 4;
+      turnStep = 0;
+      const t4 = await acp.prompt(sessionId, "TURN_4_AFTER_BG_FAIL");
+      expect(t4.stopReason).toBe("end_turn");
+      expect(turn4Call).toBeDefined();
+      expect(turn4Call!.raw).not.toContain("<compacted_conversation>");
+      expect(turn4Call!.raw).toContain("PRE_FACT_ALPHA=7391");
+      expect(turn4Call!.raw).toContain("PRE_FACT_BETA=2904");
+      expect(turn4Call!.raw).toContain("POST_FACT_OMEGA=4826");
+      expect(turn4Call!.raw).toContain("TURN_4_AFTER_BG_FAIL");
+
+      const errorNotices = findAcpNotices(acp.notifications).filter(
+        (n) => n.severity === "error" || /compaction|synthetic bg compaction|400/i.test(n.raw),
+      );
+      expect(errorNotices, `expected zero user-visible errors after bg failure (contract E6)`).toEqual([]);
+      expect(acp.stderr).toBe("");
+      passed = true;
+    } finally {
+      await acp.close();
+      gateway.stop();
+      cleanupAsyncWorkspace(ws, passed, "async-compaction-t4-fail");
+    }
+  },
+  ASYNC_TEST_TIMEOUT_MS,
+);
+
+asyncCompactionTest(
+  "[dev-experiment:async-compaction] T4 model switch mid-job discards stale bg result at splice (E7)",
+  async () => {
+    const ws = writeAsyncFixtureWorkspace("fx-ac-t4-switch-");
+    const bgArrived = asyncDeferred<CapturedGatewayCall>();
+    const bgRelease = asyncDeferred<Response>();
+    let bgReleased = false;
+    let currentTurn = 0;
+    let turnStep = 0;
+    let turn4Call: CapturedGatewayCall | undefined;
+
+    const gateway = startAsyncCompactionGateway((call) => {
+      if (call.isCompaction) {
+        if (gateway.compactionCalls.length === 1) {
+          bgArrived.resolve(call);
+          return bgRelease.promise;
+        }
+        return buildCompactionNotesReply(call.request, "FRESH-BLOCK-B");
+      }
+      if (currentTurn >= 1 && currentTurn <= 3 && turnStep === 0) {
+        turnStep += 1;
+        return toolCallWithoutUsage(`s_read_${currentTurn}`, "read_file", { path: `f${currentTurn}.txt` });
+      }
+      if (currentTurn === 4 && !turn4Call) turn4Call = call;
+      return finalTextWithoutUsage(`SWITCH_REPLY_${currentTurn}`);
+    });
+
+    const env = makeAsyncEnv(ws, gateway);
+    const acp = await openAsyncAcp(ws.cwd, env);
+    let passed = false;
+    try {
+      const { sessionId } = await acp.newSession(ws.cwd);
+      for (const t of [1, 2, 3]) {
+        currentTurn = t;
+        turnStep = 0;
+        expect((await acp.prompt(sessionId, `TURN_${t} read f${t}.txt`)).stopReason).toBe("end_turn");
+      }
+      const bgCall = await raceWithDeadline(bgArrived.promise, ASYNC_SOFT_ARRIVAL_DEADLINE_MS);
+      expect(
+        gateway.compactionCalls.length,
+        `expected held bg compaction on model A (contract E7; trace=${ws.tracePath})`,
+      ).toBeGreaterThanOrEqual(1);
+      expect(bgCall).not.toBeNull();
+      expect(bgCall!.model).toBe(ASYNC_MODEL_A);
+
+      // Switch model mid-job, then release stale bg result.
+      await acp.setConfigOption(sessionId, "model", ASYNC_MODEL_B);
+      bgReleased = true;
+      bgRelease.resolve(buildCompactionNotesReply(bgCall!.request, "STALE-BLOCK-A"));
+      await Promise.race([
+        waitForAbortSignal(bgCall!.signal, 1_500),
+        waitForTraceMatch(ws.tracePath, (t) => t.includes("event=provider_completed"), 1_500),
+      ]);
+
+      currentTurn = 4;
+      turnStep = 0;
+      const t4 = await acp.prompt(sessionId, "TURN_4_ON_MODEL_B");
+      expect(t4.stopReason).toBe("end_turn");
+      expect(turn4Call).toBeDefined();
+      expect(turn4Call!.model).toBe(ASYNC_MODEL_B);
+      expect(turn4Call!.raw, `stale bg result STALE-BLOCK-A leaked after model switch (contract E7)`).not.toContain("STALE-BLOCK-A");
+      passed = true;
+    } finally {
+      if (!bgReleased) bgRelease.resolve(new Response("cleanup", { status: 503 }));
+      await acp.close();
+      gateway.stop();
+      cleanupAsyncWorkspace(ws, passed, "async-compaction-t4-switch");
+    }
+  },
+  ASYNC_TEST_TIMEOUT_MS,
+);
+
+asyncCompactionTest(
+  "[dev-experiment:async-compaction] T4 save and resume after splice matches live history (E8)",
+  async () => {
+    const ws = writeAsyncFixtureWorkspace("fx-ac-t4-resume-");
+    const bgArrived = asyncDeferred<CapturedGatewayCall>();
+    const bgRelease = asyncDeferred<Response>();
+    let bgReleased = false;
+    let currentTurn = 0;
+    let turnStep = 0;
+    let turn4Call: CapturedGatewayCall | undefined;
+    let turn5Call: CapturedGatewayCall | undefined;
+
+    const gateway = startAsyncCompactionGateway((call) => {
+      if (call.isCompaction) {
+        if (gateway.compactionCalls.length === 1) {
+          bgArrived.resolve(call);
+          return bgRelease.promise;
+        }
+        return buildCompactionNotesReply(call.request, "EXTRA_RESUME_SUMMARY");
+      }
+      if (currentTurn >= 1 && currentTurn <= 3 && turnStep === 0) {
+        turnStep += 1;
+        return toolCallWithoutUsage(`r_read_${currentTurn}`, "read_file", { path: `f${currentTurn}.txt` });
+      }
+      if (currentTurn === 4 && !turn4Call) turn4Call = call;
+      if (currentTurn === 5 && !turn5Call) turn5Call = call;
+      return finalTextWithoutUsage(`RESUME_REPLY_${currentTurn}`);
+    });
+
+    const env = makeAsyncEnv(ws, gateway);
+    let acp1: Awaited<ReturnType<typeof openAsyncAcp>> | undefined;
+    let acp2: Awaited<ReturnType<typeof openAsyncAcp>> | undefined;
+    let passed = false;
+    try {
+      acp1 = await openAsyncAcp(ws.cwd, env);
+      const { sessionId } = await acp1.newSession(ws.cwd);
+      for (const t of [1, 2, 3]) {
+        currentTurn = t;
+        turnStep = 0;
+        expect((await acp1.prompt(sessionId, `TURN_${t} read f${t}.txt`)).stopReason).toBe("end_turn");
+      }
+      const bgCall = await raceWithDeadline(bgArrived.promise, ASYNC_SOFT_ARRIVAL_DEADLINE_MS);
+      expect(
+        gateway.compactionCalls.length,
+        `expected held bg compaction at soft threshold (contract E8; trace=${ws.tracePath})`,
+      ).toBeGreaterThanOrEqual(1);
+      expect(bgCall).not.toBeNull();
+
+      bgReleased = true;
+      bgRelease.resolve(buildCompactionNotesReply(bgCall!.request, "SPLICE_PERSIST_MARKER"));
+      const completed = await waitForTraceMatch(ws.tracePath, (t) => t.includes("event=provider_completed"), ASYNC_TRACE_DEADLINE_MS);
+      expect(completed, `expected bg compaction provider_completed (trace=${ws.tracePath})`).toBe(true);
+
+      currentTurn = 4;
+      turnStep = 0;
+      expect((await acp1.prompt(sessionId, "TURN_4_LIVE")).stopReason).toBe("end_turn");
+      expect(turn4Call).toBeDefined();
+      expect(hasCompactedPrefix(turn4Call!.request), `expected live Turn 4 to start with spliced summary (contract E8)`).toBe(true);
+      expect(turn4Call!.raw).toContain("SPLICE_PERSIST_MARKER");
+
+      const closed1 = await acp1.close();
+      acp1 = undefined;
+      expect(closed1.exitCode).toBe(0);
+
+      const savedCompactions = endedLogLines(ws.home, sessionId).filter((line: { kind?: string }) => line.kind === "compacted");
+      expect(savedCompactions.length, `expected compacted entry saved to session log (contract E8)`).toBeGreaterThanOrEqual(1);
+
+      acp2 = await openAsyncAcp(ws.cwd, env);
+      await acp2.loadSession(sessionId, ws.cwd);
+      currentTurn = 5;
+      turnStep = 0;
+      expect((await acp2.prompt(sessionId, "TURN_5_RESUMED")).stopReason).toBe("end_turn");
+      expect(turn5Call).toBeDefined();
+      expect(hasCompactedPrefix(turn5Call!.request), `expected resumed Turn 5 to start with compacted summary (contract E8)`).toBe(true);
+      expect(turn5Call!.raw).toContain("SPLICE_PERSIST_MARKER");
+
+      const livePrefix = nonSystemPrompt(turn4Call!.request).map(normalizeVolatileMessage);
+      const resumedMessages = nonSystemPrompt(turn5Call!.request).map(normalizeVolatileMessage);
+      expect(resumedMessages.slice(0, livePrefix.length), `resumed prefix diverged from live post-splice history (contract E8)`).toEqual(livePrefix);
+      const tailText = JSON.stringify(resumedMessages.slice(livePrefix.length));
+      expect(tailText).toContain("RESUME_REPLY_4");
+      expect(tailText).toContain("TURN_5_RESUMED");
+      passed = true;
+    } finally {
+      if (!bgReleased) bgRelease.resolve(new Response("cleanup", { status: 503 }));
+      if (acp1) await acp1.close();
+      if (acp2) await acp2.close();
+      gateway.stop();
+      cleanupAsyncWorkspace(ws, passed, "async-compaction-t4-resume");
+    }
+  },
+  ASYNC_TEST_TIMEOUT_MS,
+);
+
+asyncCompactionTest(
+  "[dev-experiment:async-compaction] T4 close mid-job returns immediately without waiting on hung provider (E9, A7)",
+  async () => {
+    const ws = writeAsyncFixtureWorkspace("fx-ac-t4-close-");
+    const bgArrived = asyncDeferred<CapturedGatewayCall>();
+    let currentTurn = 0;
+    let turnStep = 0;
+
+    const gateway = startAsyncCompactionGateway((call) => {
+      if (call.isCompaction) {
+        if (gateway.compactionCalls.length === 1) bgArrived.resolve(call);
+        // Never resolves; `gateway.stop()` tears it down via `untilStopped`.
+        return new Promise<Response>(() => {});
+      }
+      if (currentTurn >= 1 && currentTurn <= 3 && turnStep === 0) {
+        turnStep += 1;
+        return toolCallWithoutUsage(`c_read_${currentTurn}`, "read_file", { path: `f${currentTurn}.txt` });
+      }
+      return finalTextWithoutUsage(`CLOSE_REPLY_${currentTurn}`);
+    });
+
+    const env = makeAsyncEnv(ws, gateway);
+    let acp: Awaited<ReturnType<typeof openAsyncAcp>> | undefined;
+    let passed = false;
+    try {
+      acp = await openAsyncAcp(ws.cwd, env);
+      const { sessionId } = await acp.newSession(ws.cwd);
+      for (const t of [1, 2, 3]) {
+        currentTurn = t;
+        turnStep = 0;
+        expect((await acp.prompt(sessionId, `TURN_${t} read f${t}.txt`)).stopReason).toBe("end_turn");
+      }
+      await raceWithDeadline(bgArrived.promise, ASYNC_SOFT_ARRIVAL_DEADLINE_MS);
+      expect(
+        gateway.compactionCalls.length,
+        `expected hung bg compaction request before close (contract E9, behavior A7; trace=${ws.tracePath})`,
+      ).toBeGreaterThanOrEqual(1);
+
+      const closeTimeoutMs = 5_000;
+      const startedAt = performance.now();
+      const closed = await acp.close(closeTimeoutMs);
+      const elapsedMs = Math.round(performance.now() - startedAt);
+      acp = undefined;
+
+      expect(closed.exitCode, `fx acp did not exit cleanly (elapsed=${elapsedMs} ms, stderr=${closed.stderr})`).toBe(0);
+      expect(elapsedMs, `close mid-job hung for ${elapsedMs} ms (target <= 100 ms, CI margin < 1000 ms; contract E9, behavior A7)`).toBeLessThan(1_000);
+      passed = true;
+    } finally {
+      if (acp) await acp.close();
+      gateway.stop();
+      cleanupAsyncWorkspace(ws, passed, "async-compaction-t4-close");
+    }
+  },
+  ASYNC_TEST_TIMEOUT_MS,
+);
+
+asyncCompactionTest(
+  "[dev-experiment:async-compaction] T4 single-turn session keeps sync compaction (E10)",
+  async () => {
+    const ws = writeAsyncFixtureWorkspace("fx-ac-t4-single-");
+    const files = ["f1.txt", "f2.txt", "f3.txt", "f4.txt"];
+    let nextFile = 0;
+    let compactionsAtSoft: number | null = null;
+    let sawCompactedInFinal = false;
+
+    const gateway = startAsyncCompactionGateway((call) => {
+      if (call.isCompaction) {
+        return buildCompactionNotesReply(call.request, "SINGLE_TURN_SYNC_SUMMARY");
+      }
+      // After reading f1 + f2 + f3 (~36.5k tokens, >= 72%, < 80%), raw_turns < 2: 0 bg compactions.
+      if (nextFile === 3 && compactionsAtSoft === null) {
+        compactionsAtSoft = gateway.compactionCalls.length;
+      }
+      if (nextFile < files.length) {
+        const path = files[nextFile]!;
+        nextFile += 1;
+        return toolCallWithoutUsage(`st_read_${nextFile}`, "read_file", { path });
+      }
+      sawCompactedInFinal = call.raw.includes("<compacted_conversation>");
+      return finalTextWithoutUsage("SINGLE_TURN_SYNC_DONE");
+    });
+
+    const env = makeAsyncEnv(ws, gateway);
+    const acp = await openAsyncAcp(ws.cwd, env);
+    let passed = false;
+    try {
+      const { sessionId } = await acp.newSession(ws.cwd);
+      const res = await acp.prompt(sessionId, "SINGLE_TURN read f1.txt, f2.txt, f3.txt, and f4.txt in order.");
+      expect(res.stopReason).toBe("end_turn");
+      expect(compactionsAtSoft, `expected 0 bg compaction calls while raw_turns < 2 at soft threshold (contract E10; trace=${ws.tracePath})`).toBe(0);
+      expect(gateway.compactionCalls.length, `expected sync compaction once >= 80% hard limit (contract E10; trace=${ws.tracePath})`).toBeGreaterThanOrEqual(1);
+      expect(sawCompactedInFinal, `expected compacted summary in final single-turn request (contract E10)`).toBe(true);
+      passed = true;
+    } finally {
+      await acp.close();
+      gateway.stop();
+      cleanupAsyncWorkspace(ws, passed, "async-compaction-t4-single");
+    }
+  },
+  ASYNC_TEST_TIMEOUT_MS,
+);
+
+asyncCompactionTest(
+  "[dev-experiment:async-compaction] T4 child subagent splices cleanly and parent reads final answer and changed files (E12, A9)",
+  async () => {
+    const ws = writeAsyncFixtureWorkspace("fx-ac-t4-child-");
+    const childBgArrived = asyncDeferred<CapturedGatewayCall>();
+    const childBgRelease = asyncDeferred<Response>();
+    let childBgReleased = false;
+    const childSoftStepArrived = asyncDeferred<boolean>();
+    const childSoftStepRelease = asyncDeferred<Response>();
+    let childSoftStepReleased = false;
+    let round3Promise: Promise<void> | undefined;
+    let childSessionId = "";
+    const childCompactionCalls: CapturedGatewayCall[] = [];
+    let childPostSpliceCall: CapturedGatewayCall | undefined;
+    let finalParentReport = "";
+    let currentParentRound = 0;
+    let parentSpawnedThisRound = false;
+    let childStepInRound = 0;
+    const childTasks = [
+      "CHILD_T1 read f1.txt",
+      "CHILD_T2 read f2.txt",
+      "CHILD_T3 read f3.txt and write child-edited.txt",
+      "CHILD_T4 confirm final answer and changed file",
+    ];
+
+    const gateway = startAsyncCompactionGateway((call) => {
+      const isChildCompaction =
+        call.isCompaction &&
+        ((childSessionId !== "" && call.sessionHeader === childSessionId) ||
+          call.raw.includes("CHILD_T1") ||
+          !call.raw.includes('"name":"subagent"'));
+      if (isChildCompaction) {
+        childCompactionCalls.push(call);
+        if (childCompactionCalls.length === 1) {
+          childBgArrived.resolve(call);
+          return childBgRelease.promise;
+        }
+        return buildCompactionNotesReply(call.request, "CHILD_EXTRA_SUMMARY");
+      }
+      if (call.isCompaction) {
+        return buildCompactionNotesReply(call.request, "PARENT_EXTRA_SUMMARY");
+      }
+
+      const isChildAgent = !call.raw.includes('"name":"subagent"');
+      if (isChildAgent) {
+        if (childSessionId === "") childSessionId = call.sessionHeader;
+        if (currentParentRound === 1) {
+          if (childStepInRound === 0) {
+            childStepInRound += 1;
+            return toolCallWithoutUsage("ct1_read", "read_file", { path: "f1.txt" });
+          }
+          return finalTextWithoutUsage("CHILD_T1_DONE");
+        }
+        if (currentParentRound === 2) {
+          if (childStepInRound === 0) {
+            childStepInRound += 1;
+            return toolCallWithoutUsage("ct2_read", "read_file", { path: "f2.txt" });
+          }
+          return finalTextWithoutUsage("CHILD_T2_DONE");
+        }
+        if (currentParentRound === 3) {
+          if (childStepInRound === 0) {
+            childStepInRound += 1;
+            return toolCallWithoutUsage("ct3_read", "read_file", { path: "f3.txt" });
+          }
+          if (childStepInRound === 1) {
+            childStepInRound += 1;
+            childSoftStepArrived.resolve(true);
+            return childSoftStepRelease.promise;
+          }
+          if (!childPostSpliceCall) {
+            childPostSpliceCall = call;
+          }
+          return finalTextWithoutUsage("CHILD_T3_DONE wrote child-edited.txt");
+        }
+        return finalTextWithoutUsage("CHILD_FINAL_ANSWER_E12 changed files: child-edited.txt");
+      }
+
+      const latestUser = lastUserText(call.request);
+      if (latestUser.includes("Subagent report (untrusted agent output")) {
+        if (currentParentRound === 4) finalParentReport = latestUser;
+        return finalTextWithoutUsage(`PARENT_REPORT_ACK_${currentParentRound}`);
+      }
+      if (!parentSpawnedThisRound && currentParentRound >= 1 && currentParentRound <= childTasks.length) {
+        parentSpawnedThisRound = true;
+        return toolCallWithoutUsage(`spawn_r${currentParentRound}`, "subagent", {
+          action: "message",
+          agent: "worker",
+          message: childTasks[currentParentRound - 1]!,
+        });
+      }
+      return finalTextWithoutUsage(`PARENT_SENT_${currentParentRound}`);
+    });
+
+    const env = makeAsyncEnv(ws, gateway, { traceScopes: "context_compaction,subagent" });
+    const acp = await openAsyncAcp(ws.cwd, env);
+    let passed = false;
+    try {
+      const { sessionId } = await acp.newSession(ws.cwd);
+      const runChildRound = async (round: number) => {
+        const fromIndex = acp.notifications.length;
+        currentParentRound = round;
+        parentSpawnedThisRound = false;
+        childStepInRound = 0;
+        const ackMarker = `PARENT_REPORT_ACK_${round}`;
+        const res = await acp.prompt(sessionId, `PARENT_ROUND_${round}`);
+        expect(res.stopReason).toBe("end_turn");
+        await acp.waitForNotification((n) => JSON.stringify(n).includes(ackMarker), { fromIndex, timeoutMs: 10_000 });
+      };
+
+      await runChildRound(1);
+      await runChildRound(2);
+      expect(childCompactionCalls.length, `expected 0 child compactions before soft threshold`).toBe(0);
+
+      // Round 3: child has raw_turns >= 2, reads f3.txt (~75%), edits child-edited.txt.
+      // Hold step 1 (after f3.txt hits the soft band) so the unhosted child's bg
+      // compaction completes and splices on step 2 within the same TurnContext.
+      round3Promise = runChildRound(3);
+      round3Promise.catch(() => {});
+      const softStep = await raceWithDeadline(childSoftStepArrived.promise, 10_000);
+      expect(softStep, `expected child Round 3 step 1 after reading f3.txt (trace=${ws.tracePath})`).toBe(true);
+      const childBg = await raceWithDeadline(childBgArrived.promise, ASYNC_SOFT_ARRIVAL_DEADLINE_MS);
+      expect(
+        childCompactionCalls.length,
+        `expected >= 1 child bg compaction request at soft threshold (contract E12, behavior A9; trace=${ws.tracePath})`,
+      ).toBeGreaterThanOrEqual(1);
+      expect(childBg).not.toBeNull();
+
+      const completedBefore = countOccurrences(readTraceSafe(ws.tracePath), "event=provider_completed");
+      childBgReleased = true;
+      childBgRelease.resolve(buildCompactionNotesReply(childBg!.request, "CHILD_BG_SUMMARY_MARKER"));
+      const completed = await waitForTraceMatch(
+        ws.tracePath,
+        (t) => countOccurrences(t, "event=provider_completed") > completedBefore,
+        ASYNC_TRACE_DEADLINE_MS,
+      );
+      expect(completed, `expected child bg compaction provider_completed (trace=${ws.tracePath})`).toBe(true);
+
+      childSoftStepReleased = true;
+      childSoftStepRelease.resolve(
+        toolCallWithoutUsage("ct3_write", "write_file", { path: "child-edited.txt", content: "EDITED_BY_CHILD_E12\n" }),
+      );
+      await round3Promise;
+
+      // Round 4: child reports final answer + changed file to parent after the Round 3 splice.
+      await runChildRound(4);
+      expect(childPostSpliceCall, `expected child Round 3 post-splice request (contract E12)`).toBeDefined();
+      expect(hasCompactedPrefix(childPostSpliceCall!.request), `expected child Round 3 post-splice request to start with compacted summary (contract E12)`).toBe(true);
+      expect(childPostSpliceCall!.raw).toContain("CHILD_BG_SUMMARY_MARKER");
+
+      expect(finalParentReport, `expected parent to receive child's final answer (contract E12)`).toContain("CHILD_FINAL_ANSWER_E12");
+      expect(finalParentReport, `expected parent report to name changed file (contract E12)`).toContain("child-edited.txt");
+      expect(existsSync(join(ws.cwd, "child-edited.txt"))).toBe(true);
+      expect(readFileSync(join(ws.cwd, "child-edited.txt"), "utf8")).toBe("EDITED_BY_CHILD_E12\n");
+      passed = true;
+    } finally {
+      if (!childSoftStepReleased) {
+        childSoftStepReleased = true;
+        childSoftStepRelease.resolve(finalTextWithoutUsage("CHILD_T3_CLEANUP"));
+      }
+      if (!childBgReleased) childBgRelease.resolve(new Response("cleanup", { status: 503 }));
+      await acp.close();
+      await round3Promise?.catch(() => {});
+      gateway.stop();
+      cleanupAsyncWorkspace(ws, passed, "async-compaction-t4-child");
+    }
+  },
+  ASYNC_TEST_TIMEOUT_MS,
+);
+
+asyncCompactionTest(
+  "[dev-experiment:async-compaction] T4 outside fuzz: multi-seed ACP timing and 9 broken summary responses (S8)",
+  async () => {
+    const OPS = ["small_turn", "soft_turn", "hard_turn", "release_bg", "fail_bg_broken", "model_switch", "resume"] as const;
+    type FuzzOp = (typeof OPS)[number];
+    const OPS_PER_SEED = 14;
+    const PANIC_RE = /panic:|segfault|SIGSEGV|SIGABRT|thread .* panicked|backtrace:/i;
+    const startedAt = performance.now();
+
+    // Verify seeds are unique and deterministic.
+    expect(new Set(ACP_FUZZ_SEEDS).size).toBe(ACP_FUZZ_SEEDS.length);
+    const pickWeighted = (next: () => number, weights: ReadonlyArray<readonly [FuzzOp, number]>): FuzzOp => {
+      const total = weights.reduce((acc, [, w]) => acc + w, 0);
+      let r = next() * total;
+      for (const [op, w] of weights) {
+        r -= w;
+        if (r < 0) return op;
+      }
+      return weights.at(-1)![0];
+    };
+
+    const template = writeAsyncFixtureWorkspace("fx-ac-t4-fuzz-");
+    type HeldBg = {
+      id: number;
+      marker: string;
+      call: CapturedGatewayCall;
+      release: (r: Response) => void;
+    };
+    let heldBg: HeldBg | null = null;
+    let bgSeq = 0;
+    let pendingBgGate = asyncDeferred<HeldBg>();
+    let holdNextCompaction = true;
+    let queuedReads: string[] = [];
+    let currentPromptTag = "";
+    let lastAgentCall: CapturedGatewayCall | undefined;
+    let activeSeedTracePath = "";
+    let traceProcessOffset = 0;
+
+    const isLatestCompactionBackground = (): boolean => {
+      if (!holdNextCompaction || !activeSeedTracePath) return false;
+      const t = readTraceSafe(activeSeedTracePath).slice(traceProcessOffset);
+      const starts = [...t.matchAll(/event=provider_start turn_id=(\d+) step_id=(\d+)/g)];
+      const last = starts.at(-1);
+      if (!last) return false;
+      const [, tid, sid] = last;
+      const launchIdx = t.lastIndexOf(`event=bg_launch turn_id=${tid} step_id=${sid}`);
+      if (launchIdx === -1) return false;
+      if (t.includes(`event=bg_done turn_id=${tid} step_id=${sid}`, launchIdx)) return false;
+      const decisionRe = new RegExp(`event=decision turn_id=${tid} step_id=${sid}\\b[^\\n]*\\bdecision=(\\w+)`, "g");
+      if ([...t.matchAll(decisionRe)].at(-1)?.[1] === "compact") return false;
+      const lastLaunchIdx = t.lastIndexOf("event=bg_launch ");
+      if (/event=decision\b[^\n]*\bdecision=compact\b/.test(t.slice(Math.max(launchIdx, lastLaunchIdx)))) return false;
+      return true;
+    };
+
+    const gateway = startAsyncCompactionGateway((call) => {
+      if (call.isCompaction) {
+        if (heldBg === null && isLatestCompactionBackground()) {
+          bgSeq += 1;
+          const marker = `FUZZ_BG_${bgSeq}`;
+          const gate = asyncDeferred<Response>();
+          const entry: HeldBg = { id: bgSeq, marker, call, release: gate.resolve };
+          heldBg = entry;
+          pendingBgGate.resolve(entry);
+          pendingBgGate = asyncDeferred<HeldBg>();
+          return gate.promise;
+        }
+        return buildCompactionNotesReply(call.request, `FUZZ_SYNC_${call.index}`);
+      }
+      lastAgentCall = call;
+      if (queuedReads.length > 0) {
+        const path = queuedReads.shift()!;
+        return toolCallWithoutUsage(`fz_read_${call.index}`, "read_file", { path });
+      }
+      return finalTextWithoutUsage(`FUZZ_ANS_${currentPromptTag.slice(6, -1)}`);
+    });
+    const rawProxy = await startRawResetProxy(Number(new URL(gateway.baseUrl).port));
+
+    const seenBrokenSet = new Set<BrokenSummaryKind>();
+    const seenBrokenKinds = new Map<BrokenSummaryKind, number>();
+    let totalBgLaunches = 0;
+    let allPassed = false;
+
+    const releaseHeldCleanup = () => {
+      if (heldBg !== null) {
+        heldBg.release(new Response("cleanup", { status: 503 }));
+        heldBg = null;
+      }
+    };
+
+    try {
+      // Seed one reusable session template (2 turns, raw_turns = 2, below soft threshold).
+      const seedEnv = makeAsyncEnv(template, rawProxy);
+      let templateSessionId = "";
+      {
+        const seedAcp = await openAsyncAcp(template.cwd, seedEnv);
+        try {
+          const created = await seedAcp.newSession(template.cwd);
+          templateSessionId = created.sessionId;
+          holdNextCompaction = false;
+          currentPromptTag = "[FUZZ_T1]";
+          queuedReads = ["f1.txt"];
+          expect((await seedAcp.prompt(templateSessionId, "[FUZZ_T1] seed 1")).stopReason).toBe("end_turn");
+          currentPromptTag = "[FUZZ_T2]";
+          queuedReads = ["f2.txt"];
+          expect((await seedAcp.prompt(templateSessionId, "[FUZZ_T2] seed 2")).stopReason).toBe("end_turn");
+          expect(gateway.compactionCalls.length, "template seed must stay below soft threshold").toBe(0);
+        } finally {
+          const closed = await seedAcp.close();
+          expect(closed.exitCode).toBe(0);
+        }
+      }
+
+      for (let seedIdx = 0; seedIdx < ACP_FUZZ_SEEDS.length; seedIdx += 1) {
+        const seed = ACP_FUZZ_SEEDS[seedIdx]!;
+        const seedHex = formatSeed(seed);
+        const next = mulberry32(seed);
+        const trace = new FuzzTrace(
+          seed,
+          "FX_SOUND=0 bun test compaction-policy.test.ts -t 'multi-seed ACP timing and 9 broken summary responses'",
+        );
+        const seedRoot = join(template.root, `seed-${seedIdx}-${seedHex}`);
+        const seedHome = join(seedRoot, "home");
+        const seedFxHome = join(seedHome, ".fx");
+        const seedTracePath = join(seedRoot, "trace.log");
+        mkdirSync(seedRoot, { mode: 0o700 });
+        cpSync(template.home, seedHome, { recursive: true });
+        const env = makeAsyncEnv({ root: seedRoot, home: seedHome, fxHome: seedFxHome, tracePath: seedTracePath }, rawProxy);
+
+        releaseHeldCleanup();
+        const bgSeqStart = bgSeq;
+        pendingBgGate = asyncDeferred<HeldBg>();
+        holdNextCompaction = true;
+        activeSeedTracePath = seedTracePath;
+        traceProcessOffset = 0;
+        queuedReads = [];
+        currentPromptTag = "";
+        lastAgentCall = undefined;
+
+        const staleMarkers = new Set<string>();
+        const sentMarkers = ["[FUZZ_T1]", "[FUZZ_T2]"];
+        let acp: Awaited<ReturnType<typeof openAsyncAcp>> | undefined;
+        let activeModel = ASYNC_MODEL_A;
+        let turnSeq = 2;
+        let rawTurnsSinceCompaction = 2;
+        let checkedInitialSoftBg = false;
+        let seedPassed = false;
+        const sessionId = templateSessionId;
+        const logPath = join(sessionDir(seedHome, sessionId), "log.jsonl");
+
+        const countCompactedInLog = (): number => {
+          if (!existsSync(logPath)) return 0;
+          return logLines(seedHome, sessionId).filter((line: { kind?: string }) => line.kind === "compacted").length;
+        };
+
+        const assertInvariants = (stepLabel: string) => {
+          expect(existsSync(join(seedFxHome, "diagnostics", "last-crash.jsonl")), `${stepLabel}: crash file present`).toBe(false);
+          if (acp) expect(acp.stderr, `${stepLabel}: unexpected panic in stderr`).not.toMatch(PANIC_RE);
+          if (!lastAgentCall) return;
+          const nonSys = nonSystemPrompt(lastAgentCall.request);
+          const fullText = JSON.stringify(nonSys);
+          const outsideText = stripCompactedBlocks(nonSys);
+          for (const stale of staleMarkers) {
+            expect(fullText, `${stepLabel}: stale marker ${stale} appeared (contract S8, E7)`).not.toContain(stale);
+          }
+          const compactedCount = countCompactedInLog();
+          let prevOutsideIdx = -1;
+          for (const marker of sentMarkers) {
+            const outsideCount = countOccurrences(outsideText, marker);
+            expect(outsideCount, `${stepLabel}: duplicate turn ${marker} outside summary (contract S8)`).toBeLessThanOrEqual(1);
+            if (outsideCount === 1) {
+              const idx = outsideText.indexOf(marker);
+              expect(idx, `${stepLabel}: out-of-order turn ${marker} (contract S8)`).toBeGreaterThan(prevOutsideIdx);
+              prevOutsideIdx = idx;
+            } else if (compactedCount <= 1) {
+              expect(fullText, `${stepLabel}: lost turn ${marker} (contract S8)`).toContain(marker);
+            }
+          }
+          const latest = sentMarkers.at(-1)!;
+          expect(fullText, `${stepLabel}: latest turn ${latest} missing`).toContain(latest);
+        };
+
+        const sendTurn = async (reads: string[], note: string) => {
+          turnSeq += 1;
+          currentPromptTag = `[FUZZ_T${turnSeq}]`;
+          sentMarkers.push(currentPromptTag);
+          queuedReads = [...reads];
+          const compactedBefore = countCompactedInLog();
+          const res = await acp!.prompt(sessionId, `${currentPromptTag} ${note}`);
+          expect(res.stopReason, `turn ${currentPromptTag} stopReason`).toBe("end_turn");
+          const compactedAfter = countCompactedInLog();
+          rawTurnsSinceCompaction = compactedAfter > compactedBefore ? 1 : rawTurnsSinceCompaction + 1;
+        };
+
+        try {
+          acp = await openAsyncAcp(template.cwd, env);
+          await acp.loadSession(sessionId, template.cwd);
+          trace.add(`seed_loaded session=${sessionId}`);
+
+          for (let i = 0; i < OPS_PER_SEED; i += 1) {
+            const op: FuzzOp =
+              i === 0
+                ? "soft_turn"
+                : heldBg !== null
+                  ? pickWeighted(next, [
+                      ["fail_bg_broken", seenBrokenKinds.size < BROKEN_SUMMARY_KINDS.length ? 5 : 3],
+                      ["release_bg", 3],
+                      ["small_turn", 2],
+                      ["model_switch", 1],
+                      ["hard_turn", 1],
+                      ["resume", 1],
+                      ["soft_turn", 1],
+                    ])
+                  : pickWeighted(next, [
+                      ["soft_turn", 5],
+                      ["small_turn", 2],
+                      ["hard_turn", 1],
+                      ["model_switch", 1],
+                      ["resume", 1],
+                      ["release_bg", 1],
+                      ["fail_bg_broken", 1],
+                    ]);
+            const stepLabel = `seed=${seedHex} step=${i} op=${op}`;
+
+            if (op === "small_turn") {
+              await sendTurn([], `small ${i}`);
+              trace.add(`step=${i} op=small_turn tag=${currentPromptTag}`);
+            } else if (op === "soft_turn") {
+              holdNextCompaction = true;
+              const gate = pendingBgGate.promise;
+              const compactionsBefore = gateway.compactionCalls.length;
+              const reads = rawTurnsSinceCompaction < 2 ? ["f1.txt", "f2.txt"] : ["f3.txt"];
+              await sendTurn(reads, `soft ${i}`);
+              if (!checkedInitialSoftBg && rawTurnsSinceCompaction >= 2 && gateway.compactionCalls.length === compactionsBefore) {
+                await raceWithDeadline(gate, ASYNC_SOFT_ARRIVAL_DEADLINE_MS);
+                expect(
+                  gateway.compactionCalls.length,
+                  `${stepLabel}: expected bg compaction to fire on initial soft_turn (trace=${seedTracePath})`,
+                ).toBeGreaterThan(compactionsBefore);
+              }
+              checkedInitialSoftBg = true;
+              trace.add(`step=${i} op=soft_turn reads=${reads.join("+")} bg=${heldBg ? heldBg.id : "none"}`);
+            } else if (op === "release_bg") {
+              if (heldBg !== null) {
+                const entry = heldBg;
+                heldBg = null;
+                const beforeDone = countOccurrences(readTraceSafe(seedTracePath), "event=provider_completed");
+                entry.release(buildCompactionNotesReply(entry.call.request, entry.marker));
+                await Promise.race([
+                  waitForAbortSignal(entry.call.signal, 1_500),
+                  waitForTraceMatch(seedTracePath, (t) => countOccurrences(t, "event=provider_completed") > beforeDone, 1_500),
+                ]);
+                trace.add(`step=${i} op=release_bg id=${entry.id}`);
+              } else {
+                trace.add(`step=${i} op=release_bg:idle`);
+              }
+            } else if (op === "fail_bg_broken") {
+              if (heldBg !== null) {
+                const entry = heldBg;
+                heldBg = null;
+                const kind = pickBrokenSummaryKind(next, seenBrokenSet);
+                seenBrokenSet.add(kind);
+                seenBrokenKinds.set(kind, (seenBrokenKinds.get(kind) ?? 0) + 1);
+                staleMarkers.add(entry.marker);
+                const traceBefore = readTraceSafe(seedTracePath);
+                const doneBefore = countOccurrences(traceBefore, "event=bg_done");
+                const failBefore = countOccurrences(traceBefore, "event=summary_transport_failed");
+                const txFailBefore = countOccurrences(traceBefore, "event=transaction_failed");
+                const nextGate = pendingBgGate.promise;
+                entry.release(buildBrokenSummaryResponse(kind, { useRawResetProxy: true }));
+                await Promise.race([
+                  waitForAbortSignal(entry.call.signal, 1_000),
+                  waitForTraceMatch(
+                    seedTracePath,
+                    (t) =>
+                      countOccurrences(t, "event=bg_done") > doneBefore ||
+                      countOccurrences(t, "event=summary_transport_failed") > failBefore ||
+                      countOccurrences(t, "event=transaction_failed") > txFailBefore,
+                    1_000,
+                  ),
+                  nextGate,
+                ]);
+                trace.add(`step=${i} op=fail_bg_broken(${kind}) id=${entry.id}`);
+              } else {
+                trace.add(`step=${i} op=fail_bg_broken:idle`);
+              }
+            } else if (op === "model_switch") {
+              activeModel = activeModel === ASYNC_MODEL_A ? ASYNC_MODEL_B : ASYNC_MODEL_A;
+              if (heldBg !== null) staleMarkers.add(heldBg.marker);
+              await acp.setConfigOption(sessionId, "model", activeModel);
+              trace.add(`step=${i} op=model_switch(${activeModel})`);
+            } else if (op === "hard_turn") {
+              holdNextCompaction = false;
+              const compactionsBeforeHard = gateway.compactionCalls.length;
+              await sendTurn(["f4.txt"], `hard ${i}`);
+              if (heldBg !== null && (heldBg.call.signal.aborted || gateway.compactionCalls.length > compactionsBeforeHard)) {
+                staleMarkers.add(heldBg.marker);
+                if (heldBg.call.signal.aborted) heldBg = null;
+              }
+              holdNextCompaction = true;
+              trace.add(`step=${i} op=hard_turn tag=${currentPromptTag}`);
+            } else if (op === "resume") {
+              if (heldBg !== null) {
+                staleMarkers.add(heldBg.marker);
+                releaseHeldCleanup();
+              }
+              const closed = await acp.close();
+              expect(closed.exitCode, `${stepLabel}: close failed`).toBe(0);
+              expect(closed.stderr, `${stepLabel}: panic on close`).not.toMatch(PANIC_RE);
+              traceProcessOffset = readTraceSafe(seedTracePath).length;
+              assertWholeLog(logPath, stepLabel);
+              acp = await openAsyncAcp(template.cwd, env);
+              await acp.loadSession(sessionId, template.cwd);
+              trace.add(`step=${i} op=resume`);
+            }
+            assertInvariants(stepLabel);
+          }
+
+          releaseHeldCleanup();
+          const closed = await acp.close();
+          acp = undefined;
+          expect(closed.exitCode, `seed=${seedHex}: final close exit`).toBe(0);
+          expect(closed.stderr, `seed=${seedHex}: final close stderr panic`).not.toMatch(PANIC_RE);
+          assertWholeLog(logPath, `seed=${seedHex} final`);
+          totalBgLaunches += bgSeq - bgSeqStart;
+          seedPassed = true;
+        } catch (err) {
+          throw trace.wrap(err, `seedRoot=${seedRoot} trace=${seedTracePath} bgLaunches=${bgSeq - bgSeqStart}`);
+        } finally {
+          releaseHeldCleanup();
+          if (acp) await acp.close().catch(() => {});
+          if (seedPassed) rmSync(seedRoot, { recursive: true, force: true });
+        }
+      }
+
+      const elapsedMs = Math.round(performance.now() - startedAt);
+      const coverage = Object.fromEntries(BROKEN_SUMMARY_KINDS.map((k) => [k, seenBrokenKinds.get(k) ?? 0]));
+      console.log(
+        `[acp-fuzz] seeds=${ACP_FUZZ_SEEDS.length} bgLaunches=${totalBgLaunches} brokenKinds=${seenBrokenKinds.size}/9 elapsedMs=${elapsedMs} counts=${JSON.stringify(coverage)}`,
+      );
+      expect(seenBrokenKinds.size, `missing broken summary kinds: ${JSON.stringify(coverage)}`).toBe(9);
+      expect(totalBgLaunches, "expected non-vacuous bg compaction launches").toBeGreaterThanOrEqual(isNightlyFuzz ? 45 : 15);
+      allPassed = true;
+    } finally {
+      releaseHeldCleanup();
+      rawProxy.stop();
+      gateway.stop();
+      cleanupAsyncWorkspace(template, allPassed, "async-compaction-t4-acp-fuzz");
+    }
+  },
+  isNightlyFuzz ? 300_000 : 120_000,
+);
+
+asyncCompactionTest(
+  "[dev-experiment:async-compaction] T4 outside fuzz: fx ask --resume SIGKILL at random events and reopen (S8)",
+  async () => {
+    const TRIGGERS = [
+      "bg_request_arrived",
+      "bg_headers_sent",
+      "bg_response_done",
+      "main_step0_arrived",
+      "main_tool_call_sent",
+    ] as const;
+    type KillTrigger = (typeof TRIGGERS)[number];
+    const ENCODER = new TextEncoder();
+    const PANIC_RE = /panic:|segfault|SIGSEGV|SIGABRT|thread .* panicked|backtrace:/i;
+    const startedAt = performance.now();
+
+    expect(new Set(KILL9_FUZZ_SEEDS).size).toBe(KILL9_FUZZ_SEEDS.length);
+
+    const template = writeAsyncFixtureWorkspace("fx-ac-t4-kill9-");
+    let phase: "seed" | "kill" | "resume" = "seed";
+    let seedStep = 0;
+    let seedTurn = 0;
+    let activeTrigger: KillTrigger = "bg_request_arrived";
+    let killStep = 0;
+    let killChildFn: (() => void) | null = null;
+    let activeResumeTag = "";
+    let activeTracePath = "";
+    let lastResumeCall: CapturedGatewayCall | undefined;
+    const pendingReleases: Array<() => void> = [];
+    let activeStreamControllers: Array<ReadableStreamDefaultController<Uint8Array>> = [];
+
+    const drainPending = () => {
+      while (pendingReleases.length > 0) pendingReleases.pop()!();
+      while (activeStreamControllers.length > 0) {
+        const c = activeStreamControllers.pop()!;
+        try {
+          c.close();
+        } catch {
+          // Stream already closed.
+        }
+      }
+    };
+
+    const holdResponse = (): Promise<Response> => {
+      const gate = asyncDeferred<Response>();
+      pendingReleases.push(() => gate.resolve(new Response("released-after-kill", { status: 503 })));
+      return gate.promise;
+    };
+
+    const gateway = startAsyncCompactionGateway((call) => {
+      if (phase === "seed") {
+        if (call.isCompaction) return buildCompactionNotesReply(call.request, "KILL_SEED_SYNC");
+        if (seedStep === 0) {
+          seedStep += 1;
+          return toolCallWithoutUsage(`ks_${seedTurn}`, "read_file", { path: seedTurn === 1 ? "f1.txt" : "f2.txt" });
+        }
+        return finalTextWithoutUsage(`KILL_SEED_ANS_${seedTurn}`);
+      }
+      if (phase === "resume") {
+        if (call.isCompaction) return buildCompactionNotesReply(call.request, "KILL_RESUME_SYNC");
+        lastResumeCall = call;
+        return finalTextWithoutUsage(activeResumeTag);
+      }
+      // phase === "kill"
+      if (call.isCompaction) {
+        if (activeTrigger === "bg_request_arrived") {
+          killChildFn?.();
+          return holdResponse();
+        }
+        if (activeTrigger === "bg_headers_sent") {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              activeStreamControllers.push(controller);
+              controller.enqueue(
+                ENCODER.encode('data: {"type":"text-start","id":"k1"}\n\ndata: {"type":"text-delta","id":"k1","delta":"Turn 1\\nIn between: mid"}\n\n'),
+              );
+              queueMicrotask(() => killChildFn?.());
+            },
+          });
+          return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+        }
+        if (activeTrigger === "bg_response_done") {
+          void waitForFileMatch(activeTracePath, (t) => t.includes("event=bg_done"), 10_000).then((matched) => {
+            if (matched) killChildFn?.();
+          });
+          return buildCompactionNotesReply(call.request, "KILL_BG_DONE");
+        }
+        return holdResponse();
+      }
+      const step = killStep;
+      killStep += 1;
+      if (step === 0) {
+        if (activeTrigger === "main_step0_arrived") {
+          killChildFn?.();
+          return holdResponse();
+        }
+        return toolCallWithoutUsage(`kt3_${call.index}`, "read_file", { path: "f3.txt" });
+      }
+      // Step 1+: hold main turn open so bg triggers fire before `fx ask` exits.
+      return holdResponse();
+    });
+
+    const spawnAskAuto = async (
+      cwd: string,
+      env: Record<string, string>,
+      outDir: string,
+      label: string,
+      args: string[],
+      timeoutMs = 20_000,
+    ) => {
+      const stdoutPath = join(outDir, `${label}.stdout`);
+      const stderrPath = join(outDir, `${label}.stderr`);
+      const child = bunSpawnFx(["ask", "--json", "--auto", ...args], {
+        bin: asyncCompactionBin,
+        cwd,
+        env,
+        stdin: "ignore",
+        stdout: Bun.file(stdoutPath),
+        stderr: Bun.file(stderrPath),
+      });
+      const timer = setTimeout(() => {
+        if (child.pid > 1) child.kill("SIGKILL");
+      }, timeoutMs);
+      let code: number;
+      try {
+        code = await child.exited;
+      } finally {
+        clearTimeout(timer);
+      }
+      const stdout = existsSync(stdoutPath) ? readFileSync(stdoutPath, "utf8").trim() : "";
+      const stderr = existsSync(stderrPath) ? readFileSync(stderrPath, "utf8") : "";
+      return { code, stdout, stderr, stdoutPath, stderrPath };
+    };
+
+    const triggerAttempts = new Map<KillTrigger, number>();
+    let totalKills = 0;
+    let allPassed = false;
+
+    try {
+      // Seed one reusable 2-turn template right below the soft threshold.
+      const seedEnv = makeAsyncEnv(template, gateway);
+      phase = "seed";
+      seedTurn = 1;
+      seedStep = 0;
+      const s1 = await spawnAskAuto(template.cwd, seedEnv, template.root, "seed1", ["[KILL_SEED_1] Read f1.txt."]);
+      expect(s1.code, `seed1 failed: ${s1.stderr}`).toBe(0);
+      const templateSessionId = String(JSON.parse(s1.stdout).session_id ?? "");
+      expect(templateSessionId.length).toBeGreaterThan(0);
+
+      seedTurn = 2;
+      seedStep = 0;
+      const s2 = await spawnAskAuto(template.cwd, seedEnv, template.root, "seed2", [
+        "--resume",
+        templateSessionId,
+        "[KILL_SEED_2] Read f2.txt.",
+      ]);
+      expect(s2.code, `seed2 failed: ${s2.stderr}`).toBe(0);
+      expect(gateway.compactionCalls.length, "kill9 template seed must stay below soft threshold").toBe(0);
+
+      for (let i = 0; i < KILL9_FUZZ_SEEDS.length; i += 1) {
+        const seed = KILL9_FUZZ_SEEDS[i]!;
+        const seedHex = formatSeed(seed);
+        const next = mulberry32(seed);
+        const trigger: KillTrigger =
+          i < TRIGGERS.length ? TRIGGERS[i]! : TRIGGERS[Math.floor(next() * TRIGGERS.length)]!;
+        triggerAttempts.set(trigger, (triggerAttempts.get(trigger) ?? 0) + 1);
+        const trace = new FuzzTrace(
+          seed,
+          "FX_SOUND=0 bun test compaction-policy.test.ts -t 'SIGKILL at random events and reopen'",
+        );
+        trace.add(`trigger=${trigger}`);
+
+        const seedRoot = join(template.root, `k9-${i}-${seedHex}`);
+        const seedHome = join(seedRoot, "home");
+        const seedFxHome = join(seedHome, ".fx");
+        const seedTracePath = join(seedRoot, "trace.log");
+        mkdirSync(seedRoot, { mode: 0o700 });
+        cpSync(template.home, seedHome, { recursive: true });
+        const env = makeAsyncEnv({ root: seedRoot, home: seedHome, fxHome: seedFxHome, tracePath: seedTracePath }, gateway);
+        const sessionId = templateSessionId;
+        const logPath = join(sessionDir(seedHome, sessionId), "log.jsonl");
+        let seedPassed = false;
+
+        try {
+          drainPending();
+          phase = "kill";
+          activeTrigger = trigger;
+          killStep = 0;
+          activeTracePath = seedTracePath;
+          const killStdout = join(seedRoot, "kill.stdout");
+          const killStderr = join(seedRoot, "kill.stderr");
+          let sentKill = false;
+          let timedOut = false;
+
+          const proc = bunSpawnFx(
+            ["ask", "--json", "--auto", "--resume", sessionId, `[KILL_T3_${i}] Read f3.txt and report.`],
+            {
+              bin: asyncCompactionBin,
+              cwd: template.cwd,
+              env,
+              stdin: "ignore",
+              stdout: Bun.file(killStdout),
+              stderr: Bun.file(killStderr),
+            },
+          );
+          expect(proc.pid, "spawned child PID must be > 1").toBeGreaterThan(1);
+          trace.add(`spawned pid=${proc.pid}`);
+
+          const killChild = () => {
+            if (sentKill) return;
+            sentKill = true;
+            expect(proc.pid).toBeGreaterThan(1);
+            try {
+              process.kill(proc.pid, "SIGKILL");
+              trace.add(`sent_sigkill pid=${proc.pid} trigger=${trigger}`);
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException).code !== "ESRCH") throw err;
+              trace.add(`sigkill_esrch pid=${proc.pid}`);
+            }
+          };
+          killChildFn = killChild;
+
+          if (trigger === "main_tool_call_sent") {
+            void waitForFileMatch(killStderr, (text) => text.includes("Reading f3.txt"), 10_000).then((matched) => {
+              if (matched) killChild();
+            });
+          }
+
+          const safetyTimer = setTimeout(() => {
+            timedOut = true;
+            trace.add(`safety_timeout trigger=${trigger}`);
+            killChild();
+          }, 15_000);
+          let killExit: number;
+          try {
+            killExit = await proc.exited;
+          } finally {
+            clearTimeout(safetyTimer);
+            killChildFn = null;
+            drainPending();
+          }
+          expect(timedOut, `kill trigger ${trigger} did not fire within 15 s (trace=${seedTracePath})`).toBe(false);
+          const wasKilled = sentKill && (killExit !== 0 || proc.signalCode === "SIGKILL");
+          if (wasKilled) totalKills += 1;
+          trace.add(`exited code=${killExit} signal=${String(proc.signalCode)} wasKilled=${wasKilled}`);
+
+          // Reopen the session and confirm durability and recovery.
+          phase = "resume";
+          activeResumeTag = `RESUME_OK_S${i}`;
+          lastResumeCall = undefined;
+          const resumed = await spawnAskAuto(template.cwd, env, seedRoot, "resume", [
+            "--resume",
+            sessionId,
+            "Verify resume after kill.",
+          ]);
+          trace.add(`resume_exit code=${resumed.code}`);
+          expect(resumed.code, `resume failed stderr=${resumed.stderr}`).toBe(0);
+          expect(resumed.stderr, `resume panic stderr=${resumed.stderr}`).not.toMatch(PANIC_RE);
+          expect(existsSync(join(seedFxHome, "diagnostics", "last-crash.jsonl")), "crash file after resume").toBe(false);
+          const lastLine = resumed.stdout.split("\n").filter(Boolean).at(-1) ?? "";
+          const parsed = JSON.parse(lastLine) as { session_id?: string; output?: string; final_output?: string };
+          expect(parsed.session_id).toBe(sessionId);
+          expect(parsed.output ?? parsed.final_output).toBe(activeResumeTag);
+
+          // Log integrity (trailing newline, CRC32C, contiguous seq, balanced turns).
+          assertWholeLog(logPath, `seed=${seedHex} trigger=${trigger}`);
+          const userItems = logLines(seedHome, sessionId).filter(
+            (line: { kind?: string; type?: string }) => line.kind === "item" && line.type === "user",
+          ) as Array<{ data?: { text?: string } }>;
+          expect(userItems.filter((l) => String(l.data?.text ?? "").includes("[KILL_SEED_1]")).length).toBe(1);
+          expect(userItems.filter((l) => String(l.data?.text ?? "").includes("[KILL_SEED_2]")).length).toBe(1);
+          if (lastResumeCall) {
+            const nonSys = nonSystemPrompt(lastResumeCall.request);
+            const fullText = JSON.stringify(nonSys);
+            const outsideText = stripCompactedBlocks(nonSys);
+            for (const marker of ["[KILL_SEED_1]", "[KILL_SEED_2]"]) {
+              expect(countOccurrences(outsideText, marker), `duplicate ${marker} after resume`).toBeLessThanOrEqual(1);
+              expect(fullText, `lost ${marker} after resume`).toContain(marker);
+            }
+            expect(fullText).toContain("Verify resume after kill.");
+          }
+          seedPassed = true;
+        } catch (err) {
+          throw trace.wrap(err, `trigger=${trigger} seedRoot=${seedRoot} trace=${seedTracePath}`);
+        } finally {
+          killChildFn = null;
+          drainPending();
+          if (seedPassed) rmSync(seedRoot, { recursive: true, force: true });
+        }
+      }
+
+      const elapsedMs = Math.round(performance.now() - startedAt);
+      const summary = Object.fromEntries(TRIGGERS.map((t) => [t, triggerAttempts.get(t) ?? 0]));
+      console.log(
+        `[kill9-fuzz] seeds=${KILL9_FUZZ_SEEDS.length} totalKills=${totalKills} elapsedMs=${elapsedMs} triggers=${JSON.stringify(summary)}`,
+      );
+      for (const t of TRIGGERS) {
+        expect(triggerAttempts.get(t) ?? 0, `trigger ${t} was never attempted`).toBeGreaterThanOrEqual(1);
+      }
+      expect(totalKills, "expected non-vacuous SIGKILL count").toBeGreaterThanOrEqual(isNightlyFuzz ? 20 : 8);
+      allPassed = true;
+    } finally {
+      drainPending();
+      gateway.stop();
+      cleanupAsyncWorkspace(template, allPassed, "async-compaction-t4-kill9-fuzz");
+    }
+  },
+  isNightlyFuzz ? 240_000 : 120_000,
+);

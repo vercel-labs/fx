@@ -4,11 +4,13 @@
 //! fx-compactor as its model caller.
 
 const std = @import("std");
+const build_options = @import("build_options");
 const observation = @import("observation.zig");
 const model_call_record = @import("model_call_record.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
 const runtime_gateway_step = @import("gateway_step.zig");
 const compactor = @import("../../compactor/compactor.zig");
+const config_runtime = @import("../../config/config_runtime.zig");
 const experiment_build = @import("../../config/experiment_build.zig");
 const experiments = @import("../../config/experiments.zig");
 const model_capabilities = @import("../../config/model_capabilities.zig");
@@ -25,6 +27,26 @@ const runtime_deps = @import("deps.zig");
 const credential_renewal = @import("credential_renewal.zig");
 
 const Allocator = std.mem.Allocator;
+const bg_enabled = build_options.async_compaction;
+
+pub const FailureInfo = struct {
+    retryable: bool = false,
+    auth_or_quota: bool = false,
+    retry_after_ms: ?u32 = null,
+    reason: compactor.FailureReason = .provider,
+    is_provider_block: bool = false,
+    unauthorized: bool = false,
+    kind_name: []const u8 = "",
+};
+
+const BgRequest = struct { deadline: ?std.Io.Clock.Timestamp = null, prepared_body: ?[]const u8 = null, out_failure: ?*?FailureInfo = null };
+const BgCaller = struct {
+    deadline: ?std.Io.Clock.Timestamp = null,
+    prepared_body: ?[]const u8 = null,
+    prepared_is_after: bool = false,
+    allow_fallback: bool = true,
+    last_failure: ?FailureInfo = null,
+};
 
 const Request = struct {
     observer: ?*observation.Observer = null,
@@ -67,11 +89,13 @@ const Request = struct {
     /// `window_unknown`, a refusal that names no cause of a larger request
     /// counts as too long (`agent_stream_provider.refusedForLength`).
     last_taken_bytes: ?usize = null,
+    bg: if (bg_enabled) BgRequest else void = if (bg_enabled) .{} else {},
 };
 
 /// The bytes of text `request` sends. Its serialized body is larger, so a
 /// body this measures as larger than another is larger still.
 fn requestTextBytes(request: Request) usize {
+    if (comptime bg_enabled) if (request.bg.prepared_body) |body| return body.len;
     var bytes = request.system.len + request.user.len;
     if (request.conversation) |sent| {
         for (sent.messages) |message| {
@@ -163,6 +187,8 @@ fn sendAndRead(alloc: Allocator, request: Request) Error!Outcome {
             .verified_images = if (conversation) |sent| sent.verified_images else null,
             .provider_options = request.provider_options,
             .max_output_tokens = request.max_output_tokens,
+            .prepared_request_body = if (comptime bg_enabled) request.bg.prepared_body else null,
+            .deadline = if (comptime bg_enabled) request.bg.deadline else null,
             .budget = .{ .cancel_flag = request.cancel_flag },
             .content_capture_limit = request.max_bytes,
             .delivery = &delivery,
@@ -196,6 +222,9 @@ fn sendAndRead(alloc: Allocator, request: Request) Error!Outcome {
             else => {
                 var outcome = try failed(alloc, .transport, "err={s}", .{@errorName(err)});
                 if (attempt_evidence.network_failure) |evidence| outcome.failed.offline = evidence.cause == .connectivity_lost;
+                if (comptime bg_enabled) if (request.bg.out_failure) |out| {
+                    out.* = .{ .retryable = true, .kind_name = @errorName(err) };
+                };
                 return outcome;
             },
         }
@@ -225,13 +254,17 @@ fn sendAndRead(alloc: Allocator, request: Request) Error!Outcome {
             var outcome = try failed(alloc, .provider, "kind={s} detail={s}", .{ @tagName(failure.kind), safe_detail });
             outcome.failed.unauthorized = failure.kind == .unauthorized;
             outcome.failed.renews_credential_on_replay = failure.renews_credential_on_replay;
+            const out_of_credits = if (comptime bg_enabled) gateway_error_format.namesOutOfCredits(mask_arena.allocator(), detail) else false;
+            if (comptime bg_enabled) if (request.bg.out_failure) |out| {
+                out.* = makeFailure(&failure, out_of_credits, .provider, false);
+            };
             outcome.failed.context_overflow = agent_stream_provider.isContextOverflow(failure) or
                 agent_stream_provider.refusedForLength(failure, .{
                     .names_no_cause = gateway_error_format.namesNoCause(mask_arena.allocator(), detail),
                     .window_unknown = request.window_unknown,
                     .request_bytes = requestTextBytes(request),
                     .last_taken_bytes = request.last_taken_bytes,
-                    .out_of_credits = gateway_error_format.namesOutOfCredits(mask_arena.allocator(), detail),
+                    .out_of_credits = if (comptime bg_enabled) out_of_credits else gateway_error_format.namesOutOfCredits(mask_arena.allocator(), detail),
                 });
             return outcome;
         },
@@ -261,6 +294,45 @@ fn stoppedBeforeEnd(streamed: *const agent_stream_provider.Result, cancel_flag: 
     };
     const finish = completed.completion.finish_reason orelse return true;
     return !(finish == .stop or (other_ends and finish == .other));
+}
+
+noinline fn makeFailure(
+    failure: *const agent_stream_provider.Failure,
+    out_of_credits: bool,
+    reason: compactor.FailureReason,
+    is_pb: bool,
+) FailureInfo {
+    const auth_q = failure.daily_limit or failure.needs_account_change or out_of_credits or
+        failure.kind == .unauthorized or failure.kind == .forbidden or failure.kind == .quota_exhausted;
+    const ra: ?u32 = if (failure.retry_after_seconds) |s| std.math.cast(u32, s *| 1_000) orelse std.math.maxInt(u32) else null;
+    return .{
+        .retryable = failure.kind.resendable() and !auth_q,
+        .auth_or_quota = auth_q,
+        .retry_after_ms = ra,
+        .reason = reason,
+        .is_provider_block = is_pb,
+        .unauthorized = failure.kind == .unauthorized,
+        .kind_name = @tagName(failure.kind),
+    };
+}
+
+pub noinline fn providerCompactionRequest(sent: *const agent_stream_provider.RequestData, source: []const types.ChatMessage, older: []const types.ChatMessage, kind: model_capabilities.ProviderCompaction) ?agent_stream_provider.RequestData {
+    if (older.len > source.len) return null;
+    for (older, source[0..older.len]) |projected, message| if (!sameMessage(projected, message)) return null;
+    var conversation = sent.*;
+    conversation.messages = sent.messages[0 .. sentPrefixEnd(sent.messages, older.len) orelse return null];
+    conversation.provider_options.compaction = kind;
+    conversation.provider_options.ultrafast = false;
+    return conversation;
+}
+
+pub noinline fn stillBound(alloc: Allocator, provider: model_provider.ProviderId) Allocator.Error!bool {
+    if (provider != .configured) return true;
+    if (provider.configured.binding == null) return false;
+    var registry = config_runtime.loadConfiguredProviders(alloc) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+    defer registry.deinit(alloc);
+    _ = provider.bind(registry) catch return false;
+    return true;
 }
 
 fn providerFailed(alloc: Allocator, reason: compactor.FailureReason, comptime fmt: []const u8, args: anytype) compactor.CallError!compactor.ProviderReply {
@@ -460,6 +532,7 @@ pub const CompactorCaller = struct {
     /// frees it unless `takeRenewed` took it.
     renewed: ?Renewed = null,
     renewal_tried: bool = false,
+    bg: if (bg_enabled) BgCaller else void = if (bg_enabled) .{} else {},
 
     pub const Renewed = struct {
         credential: runtime_deps.RefreshedGatewayCredential,
@@ -497,10 +570,11 @@ pub const CompactorCaller = struct {
             .model = self.model,
             .provider = self.provider,
             .credential_source = self.credential_source,
-            .sends_after_conversation = self.conversation != null,
+            .sends_after_conversation = self.conversation != null or ((comptime bg_enabled) and self.bg.prepared_body != null),
             // A Token Pass conversation of a team with Token Pass retries its
             // summary on Token Pass.
-            .fallback_model = if (self.provider == .gateway) token_pass_team.compactionFallback(self.model) else null,
+            .fallback_model = if ((!(comptime bg_enabled) or self.bg.allow_fallback) and self.provider == .gateway) token_pass_team.compactionFallback(self.model) else null,
+            .allow_fallback = if (comptime bg_enabled) self.bg.allow_fallback else {},
             // The route's own policy is the one answer: only a route whose
             // provider writes compaction blocks has one
             // (`agent_stream_provider.Provider.providerCompaction`).
@@ -523,40 +597,52 @@ pub const CompactorCaller = struct {
     /// this one can read the block.
     fn compactWithProvider(context: *anyopaque, alloc: Allocator, call: compactor.ProviderCall) compactor.CallError!compactor.ProviderReply {
         const self: *CompactorCaller = @ptrCast(@alignCast(context));
-        const sent = self.conversation orelse return providerFailed(alloc, .provider, "kind=no_conversation", .{});
+        if (comptime bg_enabled) self.bg.last_failure = null;
         const kind = self.stream_provider.providerCompaction(self.model) orelse
             return providerFailed(alloc, .provider, "kind=unsupported model={s}", .{self.model});
-        var conversation = sent;
-        if (call.older) |older| {
-            // The session's projection of the compacted turns must be where
-            // the request starts, or the block would stand for something the
-            // provider never read before the kept turns.
-            const source = self.conversation_source;
-            if (older.len > source.len) return providerFailed(alloc, .provider, "kind=prefix_mismatch older={d} sent={d}", .{ older.len, source.len });
-            for (older, source[0..older.len], 0..) |projected, message, index| {
-                if (!sameMessage(projected, message)) {
-                    const left = projected.content orelse "";
-                    const right = message.content orelse "";
-                    return providerFailed(alloc, .provider, "kind=prefix_mismatch index={d} roles={s}/{s} content_bytes={d}/{d} first_diff={d} replay={}/{}", .{
-                        index,                             @tagName(projected.role),        @tagName(message.role),
-                        left.len,                          right.len,                       std.mem.findDiff(u8, left, right) orelse 0,
-                        projected.provider_replay != null, message.provider_replay != null,
-                    });
+        const is_prepared = (comptime bg_enabled) and !self.bg.prepared_is_after and self.bg.prepared_body != null;
+        var conversation: agent_stream_provider.RequestData = undefined;
+        if (is_prepared) {
+            conversation = .{
+                .model = self.model,
+                .messages = &.{},
+                .tool_choice = .none,
+                .provider_options = self.provider_options,
+            };
+        } else {
+            const sent = self.conversation orelse return providerFailed(alloc, .provider, "kind=no_conversation", .{});
+            conversation = sent;
+            if (call.older) |older| {
+                // The session's projection of the compacted turns must be where
+                // the request starts, or the block would stand for something the
+                // provider never read before the kept turns.
+                const source = self.conversation_source;
+                if (older.len > source.len) return providerFailed(alloc, .provider, "kind=prefix_mismatch older={d} sent={d}", .{ older.len, source.len });
+                for (older, source[0..older.len], 0..) |projected, message, index| {
+                    if (!sameMessage(projected, message)) {
+                        const left = projected.content orelse "";
+                        const right = message.content orelse "";
+                        return providerFailed(alloc, .provider, "kind=prefix_mismatch index={d} roles={s}/{s} content_bytes={d}/{d} first_diff={d} replay={}/{}", .{
+                            index,                             @tagName(projected.role),        @tagName(message.role),
+                            left.len,                          right.len,                       std.mem.findDiff(u8, left, right) orelse 0,
+                            projected.provider_replay != null, message.provider_replay != null,
+                        });
+                    }
                 }
+                // The provider compacts what the request sent for those turns,
+                // with any context note joined to its tool result
+                // (`tests/tla/compaction/ProviderCompaction.tla` KeepCompaction).
+                const end = sentPrefixEnd(sent.messages, older.len) orelse
+                    return providerFailed(alloc, .provider, "kind=cut_unknown older={d} sent={d}", .{ older.len, sent.messages.len });
+                conversation.messages = sent.messages[0..end];
             }
-            // The provider compacts what the request sent for those turns,
-            // with any context note joined to its tool result
-            // (`tests/tla/compaction/ProviderCompaction.tla` KeepCompaction).
-            const end = sentPrefixEnd(sent.messages, older.len) orelse
-                return providerFailed(alloc, .provider, "kind=cut_unknown older={d} sent={d}", .{ older.len, sent.messages.len });
-            conversation.messages = sent.messages[0..end];
         }
         conversation.provider_options.compaction = kind;
         conversation.provider_options.ultrafast = false;
         // Another fx process may have renewed the sign-in since the compaction
         // read it: one more send with the renewed credential, as `send` does.
         var attempt = try self.providerCompactionAttempt(alloc, call, conversation);
-        if (attempt == .unauthorized and try self.renewCredential(call.trace_ctx, attempt.unauthorized.renews_credential_on_replay)) {
+        if (!is_prepared and attempt == .unauthorized and try self.renewCredential(call.trace_ctx, attempt.unauthorized.renews_credential_on_replay)) {
             attempt = try self.providerCompactionAttempt(alloc, call, conversation);
         }
         // When the model's own provider fails, the AI Gateway sends the
@@ -565,7 +651,7 @@ pub const CompactorCaller = struct {
         // `reasoning`, so the block saves the effort its request named and
         // the kept turns follow it unchanged (D106). If that fails too, fx
         // writes its own summary, as for any failed block.
-        if (attempt == .updates_refused) {
+        if (!is_prepared and attempt == .updates_refused) {
             var labels_buffer: [256]u8 = undefined;
             var labels: std.Io.Writer = .fixed(&labels_buffer);
             const dropped = model_capabilities.sentEffortUpdates(conversation.provider_options, conversation.messages, &labels);
@@ -574,8 +660,25 @@ pub const CompactorCaller = struct {
             attempt = try self.providerCompactionAttempt(alloc, call, conversation);
         }
         return switch (attempt) {
-            .reply => |reply| reply,
-            .unauthorized => providerFailed(alloc, .provider, "kind=unauthorized", .{}),
+            .reply => |reply| {
+                if (comptime bg_enabled) if (reply == .failed and self.bg.last_failure == null) {
+                    self.bg.last_failure = .{
+                        .reason = reply.failed.reason,
+                        .is_provider_block = true,
+                        .kind_name = @tagName(reply.failed.reason),
+                    };
+                };
+                return reply;
+            },
+            .unauthorized => {
+                if (comptime bg_enabled) self.bg.last_failure = .{
+                    .auth_or_quota = true,
+                    .unauthorized = true,
+                    .is_provider_block = true,
+                    .kind_name = "unauthorized",
+                };
+                return providerFailed(alloc, .provider, "kind=unauthorized", .{});
+            },
             .updates_refused => providerFailed(alloc, .provider, "kind=invalid_request effort_updates_refused", .{}),
         };
     }
@@ -636,6 +739,8 @@ pub const CompactorCaller = struct {
                 .verified_images = conversation.verified_images,
                 .provider_options = conversation.provider_options,
                 .max_output_tokens = self.max_output_tokens,
+                .prepared_request_body = if (comptime bg_enabled) (if (!self.bg.prepared_is_after) self.bg.prepared_body else null) else null,
+                .deadline = if (comptime bg_enabled) self.bg.deadline else null,
                 .budget = .{ .cancel_flag = call.cancel_flag },
                 // No capture limit: the stream records the reply's provider
                 // replay only without one, and that replay is the block. The
@@ -659,7 +764,10 @@ pub const CompactorCaller = struct {
             return switch (err) {
                 error.Cancelled => error.Cancelled,
                 error.OutOfMemory => error.OutOfMemory,
-                else => ProviderAttempt{ .reply = try providerFailed(alloc, .transport, "err={s}", .{@errorName(err)}) },
+                else => {
+                    if (comptime bg_enabled) self.bg.last_failure = .{ .retryable = true, .reason = .transport, .is_provider_block = true, .kind_name = @errorName(err) };
+                    return .{ .reply = try providerFailed(alloc, .transport, "err={s}", .{@errorName(err)}) };
+                },
             };
         };
         defer streamed.deinit(alloc);
@@ -673,6 +781,7 @@ pub const CompactorCaller = struct {
                     return .updates_refused;
                 }
                 const reason: compactor.FailureReason = if (agent_stream_provider.isContextOverflow(failure)) .overflow else .provider;
+                if (comptime bg_enabled) self.bg.last_failure = makeFailure(&failure, gateway_error_format.namesOutOfCredits(alloc, failure.detail orelse ""), reason, true);
                 return .{ .reply = try providerFailed(alloc, reason, "kind={s}", .{@tagName(failure.kind)}) };
             },
             .completed => |completed| completed.completion,
@@ -725,6 +834,7 @@ pub const CompactorCaller = struct {
         alloc: Allocator,
         call: compactor.Call,
         conversation: ?agent_stream_provider.RequestData,
+        prepared_body: if (bg_enabled) ?[]const u8 else void,
         options: model_capabilities.ResolvedProviderOptions,
         receipt: *?session_usage.Receipt,
         stopped_receipt: *?session_usage.Receipt,
@@ -760,6 +870,7 @@ pub const CompactorCaller = struct {
             .model_calls = self.model_calls,
             .window_unknown = self.capabilities_fn(self.capabilities_context, call.model).context_window == null,
             .last_taken_bytes = if (own) self.last_taken_bytes else null,
+            .bg = if (comptime bg_enabled) .{ .deadline = self.bg.deadline, .prepared_body = prepared_body, .out_failure = &self.bg.last_failure } else {},
         });
     }
 
@@ -795,13 +906,24 @@ pub const CompactorCaller = struct {
 
     fn send(context: *anyopaque, alloc: Allocator, call: compactor.Call) compactor.CallError!compactor.Reply {
         const self: *CompactorCaller = @ptrCast(@alignCast(context));
+        if (comptime bg_enabled) self.bg.last_failure = null;
         const own = std.mem.eql(u8, call.model, self.model);
+        if (comptime bg_enabled) if (!self.bg.allow_fallback and !own) {
+            return .{ .failed = .{ .reason = .provider, .detail = try alloc.dupe(u8, "kind=fallback_disabled") } };
+        };
         // Only the conversation's own model reads it; the request is built
         // for that model.
         var conversation: ?agent_stream_provider.RequestData = null;
+        var prepared: if (bg_enabled) ?[]const u8 else void = if (comptime bg_enabled) null else {};
         if (call.after_conversation) {
-            if (!own or self.conversation == null) return .{ .failed = .{ .reason = .provider, .detail = try alloc.dupe(u8, "kind=no_conversation") } };
-            conversation = self.conversation;
+            if (own and self.conversation != null) {
+                conversation = self.conversation;
+            } else if (comptime bg_enabled) {
+                if (own and self.bg.prepared_is_after and self.bg.prepared_body != null) {
+                    prepared = self.bg.prepared_body;
+                    self.bg.prepared_body = null;
+                } else return .{ .failed = .{ .reason = .provider, .detail = try alloc.dupe(u8, "kind=no_conversation") } };
+            } else return .{ .failed = .{ .reason = .provider, .detail = try alloc.dupe(u8, "kind=no_conversation") } };
         }
         // After the conversation, the agent's own options, reasoning too: the
         // provider reuses its cache only for the same settings. Another model
@@ -812,19 +934,21 @@ pub const CompactorCaller = struct {
             .provider_order = self.provider_options.provider_order,
             .provider_strict = self.provider_options.provider_strict,
         };
-        if (conversation == null) options.reasoning = call.reasoning;
+        const has_prepared = (comptime bg_enabled) and prepared != null;
+        if (conversation == null and !has_prepared) options.reasoning = call.reasoning;
         options.ultrafast = false;
         var receipt: ?session_usage.Receipt = null;
         var stopped_receipt: ?session_usage.Receipt = null;
         defer if (receipt) |*settled| self.noteReceipt(settled) else if (stopped_receipt) |*stopped| self.noteStoppedReceipt(stopped);
-        var outcome = try self.completeCall(alloc, call, conversation, options, &receipt, &stopped_receipt);
+        var outcome = try self.completeCall(alloc, call, conversation, prepared, options, &receipt, &stopped_receipt);
         // Another fx process may have renewed the sign-in since the compaction
         // read it: one more send with the renewed credential.
         if (outcome == .failed and outcome.failed.unauthorized and try self.renewCredential(call.trace_ctx, outcome.failed.renews_credential_on_replay)) {
             alloc.free(outcome.failed.detail);
             receipt = null;
             stopped_receipt = null;
-            outcome = try self.completeCall(alloc, call, conversation, options, &receipt, &stopped_receipt);
+            if (comptime bg_enabled) self.bg.last_failure = null;
+            outcome = try self.completeCall(alloc, call, conversation, prepared, options, &receipt, &stopped_receipt);
         }
         const usage: types.Usage = if (receipt) |settled| settled.usage else .{};
         {
@@ -843,17 +967,19 @@ pub const CompactorCaller = struct {
         }
         return switch (outcome) {
             .text => |text| .{ .text = text },
-            .failed => |failure| .{ .failed = .{
-                .reason = if (failure.context_overflow) .overflow else switch (failure.reason) {
+            .failed => |failure| blk: {
+                const reason: compactor.FailureReason = if (failure.context_overflow) .overflow else switch (failure.reason) {
                     .transport => .transport,
                     .provider => .provider,
                     .tool_call => .tool_call,
                     .incomplete => .incomplete,
                     .truncated => .truncated,
-                },
-                .detail = failure.detail,
-                .offline = failure.offline,
-            } },
+                };
+                if (comptime bg_enabled) {
+                    if (self.bg.last_failure) |*info| info.reason = reason else self.bg.last_failure = .{ .reason = reason };
+                }
+                break :blk .{ .failed = .{ .reason = reason, .detail = failure.detail, .offline = failure.offline } };
+            },
         };
     }
 };

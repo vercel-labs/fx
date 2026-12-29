@@ -33,6 +33,8 @@ const progress = @import("progress.zig");
 const lint = @import("lint.zig");
 const compacted_records = @import("records.zig");
 const trace = @import("trace.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
+const bg_enabled = debug_trace.async_compaction_enabled;
 const token_estimate = @import("../shared/token_estimate.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
@@ -153,6 +155,7 @@ pub const Request = struct {
     /// What an open of that tool opened, by its result, or null where it
     /// can't tell (`compactor.Request.toolbox_opened`).
     toolbox_opened: ?*const fn (result: []const u8) ?types.ToolboxEntryKind = null,
+    background: if (bg_enabled) bool else void = if (bg_enabled) false else {},
 };
 
 /// What the model is asked. A `Model` sends it as one system message and one
@@ -188,9 +191,9 @@ pub const Model = struct {
     summarize_fn: *const fn (context: *anyopaque, alloc: Allocator, prompt: Prompt) ModelError![]u8,
 };
 
-pub const Error = ModelError || error{
-    StoreFailed,
-    SessionPersistenceUncertain,
+const SaveError = error{ StoreFailed, SessionPersistenceUncertain, NoSpaceLeft, DiskQuota, AccessDenied, ReadOnlyFileSystem, FileTooBig, TooLarge, InputOutput, BlobStoreClosed };
+
+pub const Error = ModelError || SaveError || error{
     NothingToCompact,
     EmptySummary,
     /// The compacted conversation code built breaks its own shape, a bug; it
@@ -407,10 +410,14 @@ fn foldable(previous: Compacted) bool {
 /// status and open entries describe the work as it stood then, so they leave
 /// the view with it, and the request asks the model to write again those
 /// still in force. `arena` owns the result.
-fn foldPrevious(arena: Allocator, previous: Compacted, store: compacted_records.Store, toolbox_name: ?[]const u8) error{ StoreFailed, SessionPersistenceUncertain, OutOfMemory }!struct { earlier: Compacted, fold: Fold } {
+const FoldStore = if (bg_enabled) ?compacted_records.Store else compacted_records.Store;
+
+fn foldPrevious(arena: Allocator, previous: Compacted, store: FoldStore, toolbox_name: ?[]const u8) (SaveError || error{OutOfMemory})!struct { earlier: Compacted, fold: Fold } {
     const number = previous.ledger_count + 1;
     const text = try checkpoint.render(arena, previous, toolbox_name);
-    try saveRecord(arena, store, .{ .kind = .ledger, .number = number }, try std.mem.concat(arena, u8, &.{ try ledgerTitle(arena, number, previous), text }));
+    const has_store = if (comptime bg_enabled) store != null else true;
+    const maybe_saved: ?compacted_records.Store = if (comptime bg_enabled) store else store;
+    if (maybe_saved) |saved| try saveRecord(arena, saved, .{ .kind = .ledger, .number = number }, try std.mem.concat(arena, u8, &.{ try ledgerTitle(arena, number, previous), text }));
 
     var replaced: std.ArrayList([]const u8) = .empty;
     for (previous.entries) |entry| try replaced.appendSlice(arena, try checkpoint.replacedIds(arena, entry.text));
@@ -431,9 +438,9 @@ fn foldPrevious(arena: Allocator, previous: Compacted, store: compacted_records.
         if (is_replaced) continue;
         try (if (entry.id[0] == 'R') &kept else &pending).append(arena, entry);
     }
-    if (unreadable > 0) trace.log(true, "earlier compaction entries with unreadable IDs stay only in L{d} count={d}", .{ number, unreadable });
+    if (has_store and unreadable > 0) trace.log(true, "earlier compaction entries with unreadable IDs stay only in L{d} count={d}", .{ number, unreadable });
     const images = try checkpoint.foldedImageNotes(arena, previous);
-    trace.log(false, "earlier compaction saved whole as L{d}; entries kept={d} status_and_open_to_write_again={d} of {d} turns={d} image_notes={d} older_image_notes={d}", .{ number, kept.items.len, pending.items.len, previous.entries.len, previous.turns.len, images.lines.len, images.older });
+    if (has_store) trace.log(false, "earlier compaction saved whole as L{d}; entries kept={d} status_and_open_to_write_again={d} of {d} turns={d} image_notes={d} older_image_notes={d}", .{ number, kept.items.len, pending.items.len, previous.entries.len, previous.turns.len, images.lines.len, images.older });
     return .{
         .earlier = .{
             .entries = kept.items,
@@ -458,7 +465,7 @@ fn foldPrevious(arena: Allocator, previous: Compacted, store: compacted_records.
 /// fold with notes does, keeping the summary it had; no model is asked.
 /// Without a store it cannot be saved, so it stays. `arena` owns what this
 /// adds; the rest is borrowed from `compacted`.
-fn foldWithoutNotes(alloc: Allocator, arena: Allocator, compacted: Compacted, request: Request, store: ?compacted_records.Store) error{ StoreFailed, SessionPersistenceUncertain, OutOfMemory }!Compacted {
+fn foldWithoutNotes(alloc: Allocator, arena: Allocator, compacted: Compacted, request: Request, store: ?compacted_records.Store) (SaveError || error{OutOfMemory})!Compacted {
     const saved = store orelse return compacted;
     const previous = request.earlier orelse return compacted;
     if (!previous.saved or !foldable(previous)) return compacted;
@@ -636,20 +643,11 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
     const complete_end = open_index orelse request.turns.len;
     var next_tool = earlier.tool_count + 1;
     var next_turn = earlier.turn_count + 1;
-    const turns = try scratch.alloc(Prepared, request.turns.len);
-    for (request.turns, turns, 0..) |turn, *slot, index| {
-        const continued = if (index == 0) earlier.open else null;
-        const is_open = open_index == index;
-        slot.* = try prepare(scratch, turn, continued, is_open, &next_tool);
-        if (!is_open) {
-            slot.number = next_turn;
-            next_turn += 1;
-        }
-        // The turn ends here: its saved text is its parts, then this part.
-        if (continued) |part| if (!is_open and part.last_part > 0) if (store) |saved| {
-            slot.text = try std.mem.concat(scratch, u8, &.{ try readParts(scratch, saved, part.last_part), slot.text });
-        };
-    }
+    const turns = try prepareTurns(scratch, request.turns, earlier.open, open_index, &next_tool, &next_turn);
+    // The turn ends here: its saved text is its parts, then this part.
+    if (earlier.open) |part| if (open_index != @as(?usize, 0) and part.last_part > 0) if (store) |saved| {
+        turns[0].text = try std.mem.concat(scratch, u8, &.{ try readParts(scratch, saved, part.last_part), turns[0].text });
+    };
     var images: std.ArrayList(checkpoint.ImageRef) = .empty;
     for (earlier.images) |image| {
         var ref = image;
@@ -669,9 +667,8 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
     if (open_index) |index| if (store) |saved| {
         const before = if (index == 0) if (earlier.open) |part| part.last_part else 0 else 0;
         open_part = (compacted_records.highestSaved(scratch, saved) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.SessionPersistenceUncertain => return error.SessionPersistenceUncertain,
-            else => return error.StoreFailed,
+            error.FileNotFound => return error.StoreFailed,
+            else => |save_err| return save_err,
         }).parts + 1;
         const content = try fmt_rt.allocPrint(scratch, "P{d} part of the turn in progress; follows P{d}\n{s}", .{ open_part, before, turns[index].text });
         try saveRecord(scratch, saved, .{ .kind = .part, .number = open_part }, content);
@@ -847,25 +844,69 @@ const First = struct { asked: Asked, after_conversation: bool };
 /// model can be asked that way and the request fits, so the provider can
 /// reuse what it cached; otherwise, or when that fails, with the turns
 /// written out. Scratch memory is from `scratch`; `out` owns the notes.
+fn prepareTurns(alloc: Allocator, src: []const Turn, earlier_open: @FieldType(Compacted, "open"), open_index: ?usize, next_tool: *usize, next_turn: *usize) Allocator.Error![]Prepared {
+    const turns = try alloc.alloc(Prepared, src.len);
+    for (src, turns, 0..) |turn, *slot, i| {
+        const is_open = open_index == i;
+        slot.* = try prepare(alloc, turn, if (i == 0) earlier_open else null, is_open, next_tool);
+        if (!is_open) {
+            slot.number = next_turn.*;
+            next_turn.* += 1;
+        }
+    }
+    return turns;
+}
+
+fn afterConversationPrompt(alloc: Allocator, plan: Plan, system_text: []const u8) Allocator.Error![]u8 {
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(alloc, system_text);
+    try text.appendSlice(alloc, "\n\n");
+    try writeRequest(alloc, &text, plan, true);
+    return text.items;
+}
+
+/// Builds the call-1 `after_conversation` user prompt without writing records.
+pub noinline fn planAfterConversation(alloc: Allocator, request: *const Request, has_store: bool) Allocator.Error!?[]u8 {
+    if (comptime !bg_enabled) return null;
+    const room = request.conversation_room orelse return null;
+    if (request.turns.len == 0) return null;
+    var earlier = request.earlier;
+    var fold: ?Fold = null;
+    if (has_store) if (request.earlier) |before| if (before.saved and foldable(before)) {
+        const folded = foldPrevious(alloc, before, null, request.toolbox_name) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else unreachable;
+        earlier = folded.earlier;
+        fold = folded.fold;
+    };
+    const system_text = try summarySystem(alloc, request.instructions);
+    if (partEnd(request.*, tokens(&.{system_text}), earlier, fold, 0) < request.turns.len) return null;
+    const base: Compacted = earlier orelse .{};
+    var next_tool = base.tool_count + 1;
+    var next_turn = base.turn_count + 1;
+    const turns = try prepareTurns(alloc, request.turns, base.open, null, &next_tool, &next_turn);
+    const plan: Plan = .{ .earlier = base, .turns = turns, .complete_end = turns.len, .saved = has_store and base.saved, .candidates = try ledger.candidates(alloc, try userMessagesByTurn(alloc, turns), base.entries), .fold = fold, .open_calls_stay = false };
+    if (!plan.needsModel()) return null;
+    const text = try afterConversationPrompt(alloc, plan, system_text);
+    return if (tokens(&.{text}) > room) null else text;
+}
+
 fn askFirstNotes(alloc: Allocator, out: Allocator, scratch: Allocator, plan: Plan, request: Request, model: Model, known: ledger.Known) Error!First {
     // The system text the requests below send and size, with any extra instructions.
     const system_text = try summarySystem(scratch, request.instructions);
     if (request.conversation_room) |room| conversation: {
         // The conversation keeps the agent's own instructions, so the
         // compactor's come first in the request.
-        var text: std.ArrayList(u8) = .empty;
-        try text.appendSlice(scratch, system_text);
-        try text.appendSlice(scratch, "\n\n");
-        try writeRequest(scratch, &text, plan, true);
-        const needed = tokens(&.{text.items});
+        const text = try afterConversationPrompt(scratch, plan, system_text);
+        const needed = tokens(&.{text});
         if (needed > room) {
             trace.log(false, "compaction notes after the conversation do not fit tokens={d} room={d}; writing the turns out", .{ needed, room });
             break :conversation;
         }
-        const prompt: Prompt = .{ .model = request.model, .system = "", .user = text.items, .after_conversation = true };
+        const prompt: Prompt = .{ .model = request.model, .system = "", .user = text, .after_conversation = true };
         const asked = askNotes(out, model, prompt, known, plan.earlier.entries, checkpoint.highestIds(plan.earlier)) catch |err| switch (err) {
             error.Cancelled, error.OutOfMemory => |fatal| return fatal,
             else => {
+                if ((comptime bg_enabled) and request.background and (err == error.ModelFailed or err == error.SummaryTooLong or err == error.SummaryUnreachable)) return err;
                 trace.log(true, "compaction notes after the conversation failed err={s}; writing the turns out", .{@errorName(err)});
                 break :conversation;
             },
@@ -883,7 +924,7 @@ fn askFirstNotes(alloc: Allocator, out: Allocator, scratch: Allocator, plan: Pla
         const asked = askNotes(out, model, prompt, known, plan.earlier.entries, checkpoint.highestIds(plan.earlier)) catch |err| switch (err) {
             error.SummaryTooLong => {
                 const refused = tokens(&.{ system_text, transcript });
-                if (smaller_requests == max_smaller_requests) {
+                if (smaller_requests == max_smaller_requests or ((comptime bg_enabled) and request.background)) {
                     trace.log(true, "compaction request refused as too long tokens={d} after {d} smaller requests", .{ refused, smaller_requests });
                     return error.ModelFailed;
                 }
@@ -1243,14 +1284,15 @@ fn tokens(texts: []const []const u8) usize {
 
 /// Saves one record unchanged. A number is never saved twice with different
 /// content.
-fn saveRecord(alloc: Allocator, store: compacted_records.Store, id: compacted_records.Id, content: []const u8) error{ StoreFailed, SessionPersistenceUncertain, OutOfMemory }!void {
-    compacted_records.save(alloc, store, id, content) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.SessionPersistenceUncertain => return error.SessionPersistenceUncertain,
-        else => {
-            trace.log(true, "saving compacted {s} {d} failed err={s}", .{ @tagName(id.kind), id.number, @errorName(err) });
-            return error.StoreFailed;
-        },
+fn saveRecord(alloc: Allocator, store: compacted_records.Store, id: compacted_records.Id, content: []const u8) (SaveError || error{OutOfMemory})!void {
+    compacted_records.save(alloc, store, id, content) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (err == error.SessionPersistenceUncertain) return error.SessionPersistenceUncertain;
+        trace.log(true, "saving compacted {s} {d} failed err={s}", .{ @tagName(id.kind), id.number, @errorName(err) });
+        return switch (err) {
+            error.FileNotFound => error.StoreFailed,
+            else => |save_err| save_err,
+        };
     };
 }
 
@@ -4501,6 +4543,96 @@ test "model and store failures return errors without leaking" {
     try testing.expectEqual(@as(usize, 0), unused.calls);
 }
 
+test "summarize preserves save error cause from highestSaved and saveRecord" {
+    const StoreError = compacted_records.Store.Error;
+    const FailingStore = struct {
+        fail_list: ?StoreError = null,
+        fail_write: ?StoreError = null,
+        list_calls: usize = 0,
+        write_calls: usize = 0,
+
+        fn from(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn write(ctx: *anyopaque, _: Allocator, _: []const u8, _: []const u8) StoreError!void {
+            const self = from(ctx);
+            self.write_calls += 1;
+            if (self.fail_write) |err| return err;
+        }
+        fn list(ctx: *anyopaque, _: Allocator) StoreError![]const []const u8 {
+            const self = from(ctx);
+            self.list_calls += 1;
+            if (self.fail_list) |err| return err;
+            return &.{};
+        }
+        fn read(_: *anyopaque, _: Allocator, _: []const u8, _: usize) StoreError![]const u8 {
+            return error.FileNotFound;
+        }
+        fn store(self: *@This()) compacted_records.Store {
+            return .{ .context = self, .vtable = &.{ .write = write, .list = list, .read = read } };
+        }
+        fn storeError(comptime target: []const u8) ?StoreError {
+            inline for (comptime @typeInfo(StoreError).error_set.error_names.?) |name| {
+                if (comptime std.mem.eql(u8, name, target)) return @field(StoreError, name);
+            }
+            return null;
+        }
+        fn expectPreserved(injected: StoreError, expected_name: []const u8) !void {
+            // highestSaved() path via last_turn_open = true -> store.list()
+            {
+                var failing: @This() = .{ .fail_list = injected };
+                var unused = FakeModel{};
+                defer unused.deinit();
+                if (compact(testing.allocator, .{ .model = "m", .turns = &sample, .last_turn_open = true }, unused.model(), failing.store())) |res| {
+                    var owned = res;
+                    owned.deinit();
+                    return error.TestUnexpectedResult;
+                } else |err| {
+                    try testing.expectEqualStrings(expected_name, @errorName(err));
+                }
+                try testing.expectEqual(@as(usize, 1), failing.list_calls);
+                try testing.expectEqual(@as(usize, 0), unused.calls);
+            }
+            // saveRecord() path via store.write()
+            {
+                var failing: @This() = .{ .fail_write = injected };
+                var unused = FakeModel{};
+                defer unused.deinit();
+                if (compact(testing.allocator, .{ .model = "m", .turns = &sample }, unused.model(), failing.store())) |res| {
+                    var owned = res;
+                    owned.deinit();
+                    return error.TestUnexpectedResult;
+                } else |err| {
+                    try testing.expectEqualStrings(expected_name, @errorName(err));
+                }
+                try testing.expectEqual(@as(usize, 1), failing.write_calls);
+                try testing.expectEqual(@as(usize, 0), unused.calls);
+            }
+        }
+    };
+
+    // Exercise both paths before the widened-set loop so the harness is checked on base HEAD.
+    try FailingStore.expectPreserved(error.SessionPersistenceUncertain, "SessionPersistenceUncertain");
+
+    const causes = .{
+        "NoSpaceLeft",
+        "DiskQuota",
+        "AccessDenied",
+        "ReadOnlyFileSystem",
+        "FileTooBig",
+        "TooLarge",
+        "InputOutput",
+        "BlobStoreClosed",
+    };
+    inline for (causes) |name| {
+        if (comptime FailingStore.storeError(name)) |injected| {
+            try FailingStore.expectPreserved(injected, name);
+        } else {
+            try testing.expectEqualStrings(name, "missing from Store.Error");
+        }
+    }
+}
+
 test "compaction survives every allocation failure" {
     const Run = struct {
         fn run(alloc: Allocator) !void {
@@ -4544,6 +4676,74 @@ test "without a store nothing is saved and the notes keep tool details" {
     try testing.expect(std.mem.find(u8, model.seen_user.items, "The tool calls will not be available later, so keep in your notes the details from them that the work still needs.") != null);
     try testing.expect(std.mem.find(u8, result.text, "read_tool_result") == null);
     try testing.expect(std.mem.find(u8, result.text, "User 1:\nFix the build.") != null);
+}
+
+test "save-cause fuzz: summarize preserves random list and write causes (fixed seed)" {
+    const StoreError = compacted_records.Store.Error;
+    const FailingStore = struct {
+        fail_list: ?StoreError = null,
+        fail_write: ?StoreError = null,
+        fn from(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        fn write(ctx: *anyopaque, _: Allocator, _: []const u8, _: []const u8) StoreError!void {
+            if (from(ctx).fail_write) |err| return err;
+        }
+        fn list(ctx: *anyopaque, _: Allocator) StoreError![]const []const u8 {
+            if (from(ctx).fail_list) |err| return err;
+            return &.{};
+        }
+        fn read(_: *anyopaque, _: Allocator, _: []const u8, _: usize) StoreError![]const u8 {
+            return error.FileNotFound;
+        }
+        fn store(self: *@This()) compacted_records.Store {
+            return .{ .context = self, .vtable = &.{ .write = write, .list = list, .read = read } };
+        }
+        fn find(comptime target: []const u8) ?StoreError {
+            inline for (comptime @typeInfo(StoreError).error_set.error_names.?) |name| {
+                if (comptime std.mem.eql(u8, name, target)) return @field(StoreError, name);
+            }
+            return null;
+        }
+    };
+    const cases = .{
+        .{ "NoSpaceLeft", "NoSpaceLeft" },
+        .{ "DiskQuota", "DiskQuota" },
+        .{ "AccessDenied", "AccessDenied" },
+        .{ "ReadOnlyFileSystem", "ReadOnlyFileSystem" },
+        .{ "FileTooBig", "FileTooBig" },
+        .{ "TooLarge", "TooLarge" },
+        .{ "InputOutput", "InputOutput" },
+        .{ "BlobStoreClosed", "BlobStoreClosed" },
+        .{ "SessionPersistenceUncertain", "SessionPersistenceUncertain" },
+        .{ "StoreFailed", "StoreFailed" },
+        .{ "FileNotFound", "StoreFailed" },
+    };
+    inline for (cases) |case| {
+        if (comptime FailingStore.find(case[0]) == null) {
+            try testing.expectEqualStrings(case[0], "missing from Store.Error");
+        }
+    }
+    var prng = std.Random.DefaultPrng.init(0x5A7E_CA05_E3);
+    const random = prng.random();
+    for (0..64) |i| {
+        const pick = random.uintLessThan(usize, cases.len);
+        const open_turn = (i % 2) == 0;
+        inline for (cases, 0..) |case, idx| {
+            if (pick == idx) {
+                const injected = comptime FailingStore.find(case[0]) orelse error.StoreFailed;
+                var failing: FailingStore = if (open_turn) .{ .fail_list = injected } else .{ .fail_write = injected };
+                var unused = FakeModel{};
+                defer unused.deinit();
+                if (compact(testing.allocator, .{ .model = "m", .turns = &sample, .last_turn_open = open_turn }, unused.model(), failing.store())) |res| {
+                    var owned = res;
+                    owned.deinit();
+                    return error.TestUnexpectedResult;
+                } else |err| try testing.expectEqualStrings(case[1], @errorName(err));
+                try testing.expectEqual(@as(usize, 0), unused.calls);
+            }
+        }
+    }
 }
 
 fn workedTurn(comptime user: []const u8, comptime call_id: []const u8, comptime output: []const u8) Turn {

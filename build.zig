@@ -71,6 +71,8 @@ pub fn build(b: *std.Build) void {
     const build_number = readBuildNumber(b);
     const app_version = @import("src/version.zig").version;
     const update_channel = b.option(UpdateChannel, "update-channel", "Build update channel (stable or dev)") orelse .stable;
+    const async_compaction = b.option(bool, "async-compaction", "Enable dev-only async background compaction") orelse false;
+    if (async_compaction and update_channel != .dev) std.process.fatal("-Dasync-compaction=true requires -Dupdate-channel=dev", .{});
 
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "git_commit", git_commit);
@@ -78,6 +80,7 @@ pub fn build(b: *std.Build) void {
     build_options.addOption([]const u8, "app_version", app_version);
     build_options.addOption([]const u8, "update_channel", @tagName(update_channel));
     build_options.addOption(bool, "include_experiments", update_channel == .dev);
+    build_options.addOption(bool, "async_compaction", async_compaction);
     // Whether this is a libfx artifact, which leaves out what only the fx
     // binary uses, such as its E2E test controls.
     build_options.addOption(bool, "libfx", false);
@@ -735,6 +738,7 @@ fn addWasmArtifact(
     wasm_options.addOption([]const u8, "git_commit", git_commit);
     wasm_options.addOption([]const u8, "app_version", app_version);
     wasm_options.addOption([]const u8, "update_channel", @tagName(update_channel));
+    wasm_options.addOption(bool, "async_compaction", false);
     wasm_options.addOption(WasmSurface, "wasm_surface", surface);
     wasm_options.addOption(bool, "libfx", true);
     // The core surface starts with `minimal_kernel`, which never reads
@@ -820,6 +824,7 @@ fn addNapiArtifact(
     napi_options.addOption([]const u8, "git_commit", git_commit);
     napi_options.addOption([]const u8, "app_version", app_version);
     napi_options.addOption([]const u8, "update_channel", @tagName(update_channel));
+    napi_options.addOption(bool, "async_compaction", false);
     napi_options.addOption(bool, "libfx", true);
     // The addon starts with `minimal_kernel`, so startup never calls
     // `configureFromEnv` and nothing sets a log file

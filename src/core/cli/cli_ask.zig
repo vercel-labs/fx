@@ -6,6 +6,7 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const std_builtin = @import("builtin");
 const command_admission = @import("../permissions/command_admission.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
+const background_compaction = @import("../agent/runtime/background_compaction.zig");
 const runtime_user_hooks = @import("../agent/runtime/user_hooks.zig");
 const agent_stream_provider = @import("../agent/stream_provider.zig");
 const startup_state = @import("../config/startup_state.zig");
@@ -1136,6 +1137,8 @@ const AskContext = struct {
             if (presenter.freed) debug_trace.logf("ask", "the presentation was freed before the ask's subagents were joined", .{});
         }
         self.endWorkBesideRun();
+        self.session.agent.bg_compaction.clearCloseSink();
+        self.session.agent.leaveBgCompaction(self.alloc);
         if (self.v2_children) |children| {
             children.deinit();
             self.alloc.destroy(children);
@@ -2468,7 +2471,8 @@ const AskExitScope = struct {
             if (pool.deinit() == .destroyed) self.alloc.destroy(pool);
         }
         if (self.shutdown_command_auth) command_auth.shutdown();
-        if (self.startup) |s| s.deinit(self.alloc);
+        if (comptime @import("builtin").is_test) background_compaction.drainLeft(true);
+        if (self.startup) |s| if (!background_compaction.hasLeftJobs()) s.deinit(self.alloc);
         if (self.owned_prompt) |p| mem_utils.free(self.alloc, p);
     }
 };
@@ -3242,7 +3246,11 @@ fn runAskTurn(
             if (ctx.output_mode.streamsEvents() and !ctx.processInterruptRequested()) {
                 try flushUnclosedStreamToolEnds(ctx, .failed, @errorName(err));
             }
-            if (!options.output_mode.capturesJson() and !ctx.turn_failure_told) return err;
+            if (!options.output_mode.capturesJson() and !ctx.turn_failure_told) {
+                const msg = if (ctx.v2 != null) types.sessionSaveErrorMessage("session could not be saved", err) else null;
+                try writeStderrLine(ctx, "fx: ", msg orelse return err);
+                ctx.turn_failure_told = true;
+            }
             var failed_result = try takePromptRunResult(ctx, alloc);
             failed_result.exit_code = 1;
             failed_result.error_code = askErrorCode(err);

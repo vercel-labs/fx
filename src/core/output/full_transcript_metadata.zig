@@ -3,6 +3,7 @@
 //! it. Pure formatting; the screen places the lines.
 
 const std = @import("std");
+const build_options = @import("build_options");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const local_time = @import("../shared/local_time.zig");
 const types = @import("../shared/types.zig");
@@ -97,6 +98,7 @@ pub fn writeModelCallText(writer: *std.Io.Writer, record: types.ModelCallRecord)
         // whether fx sent the request again, and fx waits 30 s at most.
         if (record.retry_after_s) |seconds| try fmt_rt.print(writer, " · server asked to wait {d} s", .{seconds});
         try writeGenerationId(writer, record);
+        if (comptime build_options.async_compaction) if (record.purpose != .turn) try fmt_rt.print(writer, " ({s})", .{purposeLabel(record.purpose)});
         return;
     }
     try writer.writeAll(model);
@@ -118,7 +120,11 @@ pub fn writeModelCallText(writer: *std.Io.Writer, record: types.ModelCallRecord)
     }
     if (record.recovered_on_try) |try_number| try fmt_rt.print(writer, " · recovered on try {d}", .{try_number});
     try writeGenerationId(writer, record);
-    if (record.outcome == .cancelled) try writer.writeAll(" · cancelled");
+    if (record.outcome == .cancelled) {
+        const not_used = comptime build_options.async_compaction;
+        const as_unused = not_used and record.purpose == .compaction and if (record.finish) |f| std.mem.eql(u8, f, "stop") or std.mem.eql(u8, f, "other") else false;
+        try writer.writeAll(if (as_unused) " · not used" else " · cancelled");
+    }
     if (record.purpose != .turn) try fmt_rt.print(writer, " ({s})", .{purposeLabel(record.purpose)});
 }
 

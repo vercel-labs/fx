@@ -3528,6 +3528,90 @@
       "run": "npm test"
     },
     {
+      "job": "async-compaction",
+      "step": "Generate unit test imports",
+      "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'async-compaction')",
+      "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "CI"
+      ],
+      "run": "python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig"
+    },
+    {
+      "job": "async-compaction",
+      "step": "Run background compaction unit tests",
+      "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'async-compaction')",
+      "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "CI"
+      ],
+      "run": "zig build test-fx -Doptimize=ReleaseSafe -Dupdate-channel=dev -Dasync-compaction=true -Dtest-filter='bg_compaction' --summary all --test-timeout 300s"
+    },
+    {
+      "job": "async-compaction",
+      "step": "Build fx (ReleaseSafe, async compaction)",
+      "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'async-compaction')",
+      "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "CI"
+      ],
+      "run": "zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev -Dasync-compaction=true"
+    },
+    {
+      "job": "async-compaction",
+      "step": "Install tmux for async-compaction E2E",
+      "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'async-compaction')",
+      "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "CI"
+      ],
+      "run": "command -v tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }\nprintf 'set-option -g history-limit 100000\\n' > \"$HOME/.tmux.conf\""
+    },
+    {
+      "job": "async-compaction",
+      "step": "Install E2E dependencies",
+      "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'async-compaction')",
+      "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "tests/e2e",
+      "shell": "",
+      "required_by": [
+        "CI"
+      ],
+      "run": "bun install --frozen-lockfile"
+    },
+    {
+      "job": "async-compaction",
+      "step": "Run async-compaction E2E and outside fuzz",
+      "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'async-compaction')",
+      "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "tests/e2e",
+      "shell": "",
+      "required_by": [
+        "CI"
+      ],
+      "run": "bun test provider-compaction.test.ts compaction-policy.test.ts tui-compaction-activity.test.ts -t '\\[dev-experiment:async-compaction\\]'"
+    },
+    {
       "job": "arch-v2",
       "step": "Skip on pushes to main and closed pull requests",
       "job_if": "github.event_name != 'pull_request' || github.event.pull_request.state == 'open'",

@@ -32,8 +32,10 @@ pub const Error = error{
     AlreadyExists,
     /// A symlink, a name of the wrong kind, or a permission denial.
     Refused,
-    /// Disk full or quota exhausted.
+    /// Disk full.
     NoSpace,
+    /// Disk quota exhausted.
+    DiskQuota,
     /// The file system is mounted read-only.
     ReadOnly,
     /// A file-size limit (RLIMIT_FSIZE) was reached.
@@ -47,13 +49,14 @@ pub const Error = error{
 /// I/O failures as the API reports them (D29): the OS cause when it is
 /// known, `Io` otherwise. After a failed write or sync, durability is
 /// unknown whichever it is.
-pub const IoFault = error{ Io, NoSpaceLeft, AccessDenied, ReadOnlyFileSystem, FileTooBig };
+pub const IoFault = error{ Io, NoSpaceLeft, DiskQuota, AccessDenied, ReadOnlyFileSystem, FileTooBig };
 
 /// Keeps the cause of a storage failure, and of one already classified;
 /// anything else is `Io`.
 pub fn ioFault(err: anyerror) IoFault {
     return switch (err) {
         error.NoSpace, error.NoSpaceLeft => error.NoSpaceLeft,
+        error.DiskQuota => error.DiskQuota,
         error.Refused, error.AccessDenied => error.AccessDenied,
         error.ReadOnly, error.ReadOnlyFileSystem => error.ReadOnlyFileSystem,
         error.TooBig, error.FileTooBig => error.FileTooBig,
@@ -564,7 +567,8 @@ fn fallocateKeepSize(fd: std.posix.fd_t, offset: u64, len: u64) Error!Reserve {
         switch (linux.errno(rc)) {
             .SUCCESS => return .reserved,
             .INTR => continue,
-            .NOSPC, .DQUOT => return error.NoSpace,
+            .NOSPC => return error.NoSpace,
+            .DQUOT => return error.DiskQuota,
             else => return .unsupported,
         }
     }
@@ -610,7 +614,8 @@ fn preallocate(fd: std.posix.fd_t, offset: u64, len: u64) Error!Reserve {
         switch (std.c.errno(std.c.fcntl(fd, std.c.F.PREALLOCATE, &store))) {
             .SUCCESS => return .reserved,
             .INTR => continue,
-            .NOSPC, .DQUOT => return error.NoSpace,
+            .NOSPC => return error.NoSpace,
+            .DQUOT => return error.DiskQuota,
             else => return .unsupported,
         }
     }
@@ -660,6 +665,7 @@ fn openErrno(err: anytype) Error {
         .EXIST => error.AlreadyExists,
         .LOOP, .ISDIR, .NOTDIR, .ACCES, .PERM, .INVAL, .ILSEQ, .NXIO, .NODEV => error.Refused,
         .NOSPC => error.NoSpace,
+        .DQUOT => error.DiskQuota,
         .ROFS => error.ReadOnly,
         .FBIG, .OVERFLOW => error.TooBig,
         else => error.Io,
@@ -699,7 +705,8 @@ fn translate(err: anyerror) Error {
         error.PermissionDenied,
         error.BadPathName,
         => error.Refused,
-        error.NoSpaceLeft, error.DiskQuota => error.NoSpace,
+        error.NoSpaceLeft => error.NoSpace,
+        error.DiskQuota => error.DiskQuota,
         error.ReadOnlyFileSystem => error.ReadOnly,
         error.FileTooBig => error.TooBig,
         error.Canceled => error.Canceled,
@@ -813,16 +820,22 @@ test "a file time whose milliseconds do not fit an i64 reads as the end of i64, 
 
 test "an I/O failure keeps its OS cause, and only unknown ones become Io (D29)" {
     try testing.expectEqual(error.NoSpaceLeft, ioFault(translate(error.NoSpaceLeft)));
-    try testing.expectEqual(error.NoSpaceLeft, ioFault(translate(error.DiskQuota)));
+    try testing.expectEqual(error.DiskQuota, ioFault(translate(error.DiskQuota)));
     try testing.expectEqual(error.AccessDenied, ioFault(translate(error.AccessDenied)));
     try testing.expectEqual(error.AccessDenied, ioFault(translate(error.PermissionDenied)));
     try testing.expectEqual(error.ReadOnlyFileSystem, ioFault(translate(error.ReadOnlyFileSystem)));
     try testing.expectEqual(error.FileTooBig, ioFault(translate(error.FileTooBig)));
     try testing.expectEqual(error.Io, ioFault(translate(error.InputOutput)));
     // Classified once, it stays classified through every layer above.
-    inline for (.{ error.NoSpaceLeft, error.AccessDenied, error.ReadOnlyFileSystem, error.FileTooBig, error.Io }) |kind| {
+    inline for (.{ error.NoSpaceLeft, error.DiskQuota, error.AccessDenied, error.ReadOnlyFileSystem, error.FileTooBig, error.Io }) |kind| {
         try testing.expectEqual(kind, ioFault(ioFault(kind)));
     }
+}
+
+test "ioFault and translate keep DiskQuota distinct from NoSpaceLeft" {
+    try testing.expectEqualStrings("DiskQuota", @errorName(translate(error.DiskQuota)));
+    try testing.expectEqualStrings("DiskQuota", @errorName(ioFault(error.DiskQuota)));
+    try testing.expectEqualStrings("DiskQuota", @errorName(ioFault(translate(error.DiskQuota))));
 }
 
 test "folders are 0700 and files are 0600" {
@@ -837,6 +850,35 @@ test "folders are 0700 and files are 0600" {
     try testing.expectEqual(@as(std.posix.mode_t, folder_mode), (try s.stat(root, "session")).mode);
     try testing.expectEqual(@as(std.posix.mode_t, file_mode), (try s.stat(sub, "log.jsonl")).mode);
     try testing.expectEqual(Kind.directory, (try s.stat(root, "session")).kind);
+}
+
+test "save-cause fuzz: translate and ioFault preserve concrete causes (fixed seed)" {
+    const Case = struct { err: anyerror, translated: []const u8, fault: []const u8 };
+    const cases = [_]Case{
+        .{ .err = error.NoSpaceLeft, .translated = "NoSpace", .fault = "NoSpaceLeft" },
+        .{ .err = error.DiskQuota, .translated = "DiskQuota", .fault = "DiskQuota" },
+        .{ .err = error.AccessDenied, .translated = "Refused", .fault = "AccessDenied" },
+        .{ .err = error.PermissionDenied, .translated = "Refused", .fault = "AccessDenied" },
+        .{ .err = error.ReadOnlyFileSystem, .translated = "ReadOnly", .fault = "ReadOnlyFileSystem" },
+        .{ .err = error.FileTooBig, .translated = "TooBig", .fault = "FileTooBig" },
+        .{ .err = error.InputOutput, .translated = "Io", .fault = "Io" },
+        .{ .err = error.Unexpected, .translated = "Io", .fault = "Io" },
+        .{ .err = error.BrokenPipe, .translated = "Io", .fault = "Io" },
+        .{ .err = error.FileNotFound, .translated = "NotFound", .fault = "Io" },
+        .{ .err = error.PathAlreadyExists, .translated = "AlreadyExists", .fault = "Io" },
+        .{ .err = error.Canceled, .translated = "Canceled", .fault = "Io" },
+    };
+    var prng = std.Random.DefaultPrng.init(0x5A7E_CA05_E1);
+    const random = prng.random();
+    for (0..256) |_| {
+        const case = cases[random.uintLessThan(usize, cases.len)];
+        const translated = translate(case.err);
+        try testing.expectEqualStrings(case.translated, @errorName(translated));
+        const fault = ioFault(translated);
+        try testing.expectEqualStrings(case.fault, @errorName(fault));
+        try testing.expectEqualStrings(case.fault, @errorName(ioFault(fault)));
+    }
+    try testing.expect(!std.mem.eql(u8, @errorName(ioFault(translate(error.DiskQuota))), @errorName(ioFault(translate(error.NoSpaceLeft)))));
 }
 
 test "a FIFO opens as Refused at once, read-only or read-write, and a regular file still reads and writes" {

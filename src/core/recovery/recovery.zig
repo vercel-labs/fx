@@ -331,14 +331,14 @@ const PendingAnswer = enum { user_continue, model_picked };
 
 /// Waits after dropped, server, and rate-limit failures without a
 /// Retry-After hint. The last value repeats for every later wait.
-const backoff_ms = [_]u32{ 1_000, 2_000, 4_000, 8_000, 16_000, 30_000 };
+pub const backoff_ms = [_]u32{ 1_000, 2_000, 4_000, 8_000, 16_000, 30_000 };
 /// Waits while offline. Even failed connects consume sockets, DNS lookups, and
 /// CPU across concurrent processes, so offline retries back off up to the same
 /// 30-second cap (`tests/tla/recovery/RecoveryTimed.tla` WaitBounded).
 const offline_ms = [_]u32{ 1_000, 2_000, 5_000, 10_000, 15_000, 30_000 };
 /// Waits keep 80 to 100 percent of their table value, so retries from many
 /// processes spread out without ever passing the 30-second cap.
-const jitter_floor_percent: u32 = 80;
+pub const jitter_floor_percent: u32 = 80;
 /// Minimum interval between `network_up` wakeups so a route handoff burst
 /// cannot repeatedly reset backoff or re-shorten waits.
 const network_up_cooldown_ms: u64 = 2_000;

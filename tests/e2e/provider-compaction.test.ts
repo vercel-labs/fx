@@ -10,6 +10,7 @@ const { FAMILIES, isCompactionRequest, isFxSummaryRequest, lastUserText, leading
 const { TmuxSession, nonRepeatingText, shellQuote, tmuxAvailable } = await import("./tmux-helpers");
 const { bunSpawnFx, bunSpawnFxSync } = await import("./fx-spawn");
 const { FX_BIN, makeSkillFixtureRoot } = await import("../evals/eval-helpers");
+const { shouldRunAsyncCompaction, waitForFileMatch } = await import("./async-compaction-fuzz-helper");
 type Gateway = ReturnType<typeof startProviderGateway>;
 
 // Claude 4.6 and later, and OpenAI GPT-6 and later, bind each reply's
@@ -2906,6 +2907,34 @@ describe("provider compaction", () => {
       },
     );
   }, 240_000);
+
+  // With -Dasync-compaction=true, runCompactionCase spawns 6 one-shot `fx ask --resume` processes:
+  // Turn 5 lands between 70% and 80%, launches background provider compaction #1, and leaves via
+  // leaveBgCompaction on exit; Turn 6 crosses 80% and runs sync compaction #2 (behaviors A12/B8; line 2615 stays provider: 1 off).
+  const runAsyncCompaction = !existsSync(FX_BIN) || shouldRunAsyncCompaction(FX_BIN);
+  for (const model of ["openai/gpt-6.2-astra-fast", "openai/gpt-6.3-astra-mini"]) {
+    test.skipIf(!runAsyncCompaction)(
+      `[dev-experiment:async-compaction] ${model} issues 2 provider compactions across one-shot --resume turns (A12, B8)`,
+      async () => {
+        await runCompactionCase(
+          { model, contextWindow: 40_000, maxTokens: 8_000, turnBytes: astraAutoTurns },
+          ({ gateway: { observed, counts, edits } }) => {
+            expect({ provider: counts.provider, fx: counts.fx }).toEqual({ provider: 2, fx: 0 });
+            const compactions = observed.filter((request) => request.kind === "compaction");
+            expect(compactions).toHaveLength(2);
+            const second = compactions[1]!;
+            const after = observed.slice(second.index + 1).find((request) => request.kind === "agent")!;
+            const conversation = conversationOf(after.body);
+            expect(hasOpenAiCompactionBlock(conversation[0])).toBe(true);
+            expect(blockKeyOf(conversation[0]!)).toBe(second.block!);
+            expect(JSON.stringify(conversation.slice(1))).toContain("BEGIN_TURN_6_USER");
+            expect(edits).toEqual([]);
+          },
+        );
+      },
+      240_000,
+    );
+  }
 });
 
 // A provider block keeps the instructions the conversation was sent with, and
@@ -2987,3 +3016,318 @@ test("a nested folder with the root's AGENTS.md gets a same-as reference in the 
     }
   }
 }, 240_000);
+
+// Tests-first E2E coverage for provider-block async background compaction (E1,
+// E2, E3, E4, E11). Uses event-driven Promise gates and fs.watch on
+// FX_TRACE_LOG with zero fixed sleeps (RULES V6), and fails immediately on
+// b3e6502eb9 because soft-threshold Turn 3 launches no background compaction
+// (RULES V4).
+{
+  const { resolve } = await import("node:path");
+  const { AcpSession } = await import("./acp-helper");
+
+  const asyncFlagInBuildZig = readFileSync(resolve(import.meta.dir, "../../build.zig"), "utf8").includes("async-compaction");
+  const shouldRunAsyncCompaction = (bin: string) => !asyncFlagInBuildZig || readFileSync(bin).includes("bg_snapshot");
+  const runAsyncCompaction = !existsSync(FX_BIN) || shouldRunAsyncCompaction(FX_BIN);
+  let cachedBgSnapshot: boolean | undefined;
+  const binaryHasBgSnapshot = () => (cachedBgSnapshot ??= readFileSync(FX_BIN).includes("bg_snapshot"));
+
+  type Deferred<T> = {
+    promise: Promise<T>;
+    settled: () => boolean;
+    resolve: (value: T) => void;
+  };
+
+  function deferred<T>(): Deferred<T> {
+    let resolveFn!: (value: T) => void;
+    let isSettled = false;
+    const promise = new Promise<T>((res) => {
+      resolveFn = (value: T) => {
+        if (isSettled) return;
+        isSettled = true;
+        res(value);
+      };
+    });
+    return { promise, settled: () => isSettled, resolve: resolveFn };
+  }
+
+  /**
+   * Local loopback proxy in front of `startProviderGateway` that gives us a
+   * releasable hold on provider compaction replies (since the shared helper's
+   * `hold` returns a never-settling Promise) while keeping 100% of its
+   * signature verification, block tracking, and OpenAI output-limit checks.
+   */
+  function startHeldCompactionProxy(started: Gateway) {
+    const compactionStarted = deferred<Observed>();
+    const compactionHold = deferred<void>();
+    const compactionFinished = deferred<Observed>();
+    const stopped = deferred<void>();
+    let compactions = 0;
+
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      idleTimeout: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        const target = `${started.gateway.baseUrl}${url.pathname}${url.search}`;
+        const forwardHeaders = new Headers(req.headers);
+        forwardHeaders.delete("host");
+        forwardHeaders.delete("content-length");
+        if (req.method === "GET" || req.method === "HEAD") {
+          const upstream = await fetch(target, { method: req.method, headers: forwardHeaders });
+          const outHeaders = new Headers(upstream.headers);
+          outHeaders.delete("content-length");
+          outHeaders.delete("transfer-encoding");
+          return new Response(await upstream.arrayBuffer(), { status: upstream.status, headers: outHeaders });
+        }
+        const raw = await req.text();
+        let parsed: Body | null = null;
+        try {
+          parsed = JSON.parse(raw) as Body;
+        } catch {
+          parsed = null;
+        }
+        const isCompaction = parsed !== null && isCompactionRequest(parsed);
+        const upstream = await fetch(target, { method: req.method, headers: forwardHeaders, body: raw });
+        const responseBytes = await upstream.arrayBuffer();
+        const outHeaders = new Headers(upstream.headers);
+        outHeaders.delete("content-length");
+        outHeaders.delete("transfer-encoding");
+        if (!isCompaction) {
+          return new Response(responseBytes, { status: upstream.status, headers: outHeaders });
+        }
+        compactions += 1;
+        const entry = started.observed.filter((item) => item.kind === "compaction").at(-1)!;
+        compactionStarted.resolve(entry);
+        const aborted = deferred<boolean>();
+        const onAbort = () => aborted.resolve(true);
+        if (req.signal.aborted) onAbort();
+        else req.signal.addEventListener("abort", onAbort, { once: true });
+        const wasAborted = await Promise.race([
+          compactionHold.promise.then(() => false),
+          aborted.promise,
+          stopped.promise.then(() => true),
+        ]);
+        req.signal.removeEventListener("abort", onAbort);
+        if (wasAborted) return new Response(null, { status: 499 });
+        compactionFinished.resolve(entry);
+        return new Response(responseBytes, { status: upstream.status, headers: outHeaders });
+      },
+    });
+
+    const baseUrl = `http://127.0.0.1:${server.port}`;
+    return {
+      baseUrl,
+      chatUrl: `${baseUrl}/v4/ai/language-model`,
+      compactionStarted,
+      compactionHold,
+      compactionFinished,
+      compactionCount: () => compactions,
+      stop() {
+        stopped.resolve(undefined);
+        compactionHold.resolve(undefined);
+        server.stop(true);
+        started.gateway.stop();
+      },
+    };
+  }
+
+  // With context_window=400_000, max_tokens=8192, FX_AUTO_COMPACT_PERCENT=10:
+  // usable=391_808, compact_at=39_180, fixed≈4_350, duePoint≈43_095.
+  // - Turn 1 reply (~17k tokens): total ≈ 21.4k (44% of duePoint - fixed).
+  // - Turn 2 reply (~9k tokens):  total ≈ 30.4k (67% of duePoint - fixed),
+  //   strictly below the 7/8 soft threshold (~38.25k, and below 7/8*compact_at).
+  // - Turn 3 user (~10k tokens):  total ≈ 40.5k (93% of duePoint - fixed),
+  //   strictly above the 7/8 soft threshold and strictly below duePoint (~43.1k).
+  const ASYNC_TURN1_PAD = nonRepeatingText(68_000, 1, OLDER_UNIT);
+  const ASYNC_TURN2_PAD = nonRepeatingText(36_000, 2, OLDER_UNIT);
+  const ASYNC_TURN3_PAD = nonRepeatingText(40_000, 3, OLDER_UNIT);
+  const ASYNC_BLOCK_CONTENT = "Snapshot preserving ALPHA-11.";
+
+  const cases = [
+    { id: "T1", family: FAMILIES.anthropic },
+    { id: "T2", family: FAMILIES.openai },
+  ] as const;
+
+  for (const { id, family } of cases) {
+    test.skipIf(!runAsyncCompaction)(
+      `[dev-experiment:async-compaction] ${id} ${family.name} soft threshold launches held bg compaction, unblocks main turn, splices post-snapshot turns (E1, E2, E3, E4, E11)`,
+      async () => {
+        const { root, home, cwd } = fixture(family.model);
+        const started = startProviderGateway({
+          models: [{ id: family.model, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }],
+          defaultModel: family.model,
+          step: (request) => {
+            const latest = lastUserText(request.body);
+            if (latest.includes("TURN 4")) {
+              const conversation = conversationOf(request.body);
+              const hasBlock = conversation.length > 0 && blockKeyOf(conversation[0]!) !== null && JSON.stringify(conversation[0]).includes("ALPHA-11");
+              const hasCharlie = conversation.slice(1).some((msg) => msg.role === "user" && JSON.stringify(msg.content).includes("CHARLIE-33"));
+              return {
+                kind: "final",
+                text: hasBlock && hasCharlie
+                  ? "Recall ok: ALPHA-11 from snapshot block and CHARLIE-33 from kept turn."
+                  : `Missing context: hasBlock=${hasBlock} hasCharlie=${hasCharlie}`,
+              };
+            }
+            if (latest.includes("TURN 3")) return { kind: "final", text: "TURN 3 ACK CHARLIE-33." };
+            if (latest.includes("TURN 2")) return { kind: "final", text: `TURN 2 ACK BRAVO-22. ${ASYNC_TURN2_PAD}` };
+            return { kind: "final", text: `TURN 1 ACK ALPHA-11. ${ASYNC_TURN1_PAD}` };
+          },
+          compaction: () => ({ kind: "block", content: ASYNC_BLOCK_CONTENT }),
+        });
+        const proxy = startHeldCompactionProxy(started);
+        const env: Record<string, string> = {
+          PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
+          AI_GATEWAY_API_KEY: "synthetic-provider-compaction", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1",
+          ...sanitizerOptions(),
+          FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: family.model, FX_AUTO_COMPACT_PERCENT: "10",
+          FX_TRACE_LOG: join(root, "trace.log"), FX_TRACE_SCOPES: "context_compaction",
+          FX_GATEWAY_BASE_URL: proxy.baseUrl, FX_GATEWAY_CHAT_URL: proxy.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: proxy.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${proxy.baseUrl}/coding-agent/v1/models`,
+        };
+        const acp = new AcpSession({ bin: FX_BIN, cwd, env, args: ["--full-access"], timeoutMs: 12_000 });
+        const agentTextSince = (from: number) =>
+          acp.notifications
+            .slice(from)
+            .filter((note) => note.method === "session/update" && (note.params as any)?.update?.sessionUpdate === "agent_message_chunk")
+            .map((note) => String((note.params as any)?.update?.content?.text ?? ""))
+            .join("");
+        const assertNoCompactingUi = (from: number) => {
+          for (const note of acp.notifications.slice(from)) {
+            const raw = JSON.stringify(note);
+            expect(raw.toLowerCase(), `E2: unexpected compacting indicator in ACP notification: ${raw}`).not.toContain("compacting");
+            const update = (note.params as any)?.update;
+            if (update?.sessionUpdate === "notice") {
+              expect(raw.toLowerCase(), `E2: unexpected compaction notice in ACP notification: ${raw}`).not.toContain("compact");
+            }
+          }
+        };
+
+        let passed = false;
+        try {
+          // Request ACP v1 session notices so E2 would catch any emitted notice;
+          // no observer hooks are configured, so bg compaction stays enabled.
+          await acp.initialize({ clientCapabilities: { session: { notices: {} } } });
+          const { sessionId } = await acp.newSession(cwd);
+
+          await acp.prompt(sessionId, "TURN 1 Record token ALPHA-11.");
+          expect(proxy.compactionCount()).toBe(0);
+
+          await acp.prompt(sessionId, "TURN 2 Record token BRAVO-22.");
+          expect(proxy.compactionCount()).toBe(0);
+
+          const turn3Mark = acp.notifications.length;
+          let turn3FinishedBeforeRelease = false;
+          try {
+            await acp.prompt(sessionId, `TURN 3 Record token CHARLIE-33. ${ASYNC_TURN3_PAD}`, { timeoutMs: 10_000 });
+            turn3FinishedBeforeRelease = !proxy.compactionHold.settled();
+          } catch (err) {
+            if (proxy.compactionStarted.settled() && !proxy.compactionHold.settled()) {
+              throw new Error(`E1 violation: Turn 3 blocked while bg compaction was held (${err instanceof Error ? err.message : String(err)})`);
+            }
+            throw err;
+          }
+          expect(turn3FinishedBeforeRelease, "E1: Turn 3 must finish before releasing compactionHold").toBe(true);
+          expect(agentTextSince(turn3Mark)).toContain("TURN 3 ACK CHARLIE-33");
+
+          const turn3Decisions = trace(root).match(/event=decision turn_id=3 [^\n]+/g) ?? [];
+          expect(turn3Decisions.some((line) => line.includes("decision=compact"))).toBe(false);
+          expect(turn3Decisions.some((line) => line.includes("decision=no_op"))).toBe(true);
+
+          // On binaries with bg compaction compiled in (or once bg_launch is
+          // traced), wait for the worker's loopback POST so a fast Turn 3 reply
+          // cannot race ahead of it; on b3e6502eb9, fail immediately (RULES V4, V6).
+          if (proxy.compactionCount() === 0 && (binaryHasBgSnapshot() || /\bbg_launch\b/.test(trace(root)))) {
+            await proxy.compactionStarted.promise;
+          }
+          expect(
+            proxy.compactionCount(),
+            "E1: expected soft-threshold Turn 3 to launch a background provider compaction request",
+          ).toBeGreaterThanOrEqual(1);
+          expect(proxy.compactionHold.settled(), "E1: compactionHold must remain unreleased while checking launch").toBe(false);
+
+          const compactionReq = await proxy.compactionStarted.promise;
+          expect(isCompactionRequest(compactionReq.body)).toBe(true);
+          if (family.name === "anthropic") {
+            expect(compactionReq.body.providerOptions?.anthropic?.compaction).toEqual({ type: "summarize" });
+          } else {
+            expect(compactionReq.body.providerOptions?.openai?.compactionTrigger).toBe(true);
+          }
+          const compactionPromptText = JSON.stringify(compactionReq.body.prompt);
+          expect(compactionPromptText).toContain("ALPHA-11");
+          expect(compactionPromptText).not.toContain("CHARLIE-33");
+          assertNoCompactingUi(turn3Mark);
+
+          proxy.compactionHold.resolve(undefined);
+          const finishedCompaction = await proxy.compactionFinished.promise;
+          const blockKey = finishedCompaction.block ?? compactionReq.block;
+          expect(blockKey).toBeTruthy();
+
+          const terminalPattern = /\b(bg_done|bg_discard|bg_cancel|bg_unavailable|bg_skip_cap)\b/;
+          const tracePath = join(root, "trace.log");
+          const matched = await waitForFileMatch(tracePath, (text) => terminalPattern.test(text), 10_000);
+          expect(matched, `E1: timed out waiting 10s for terminal bg compaction trace event in ${tracePath}`).toBe(true);
+          expect(trace(root).match(terminalPattern)?.[0]).toBe("bg_done");
+
+          const turn4Mark = acp.notifications.length;
+          const beforeTurn4 = started.observed.length;
+          await acp.prompt(sessionId, "TURN 4 Record token DELTA-44 and recall the Turn 1 and Turn 3 tokens.", { timeoutMs: 10_000 });
+          assertNoCompactingUi(turn3Mark);
+
+          const turn4Body = agentRequestFor(started.observed, beforeTurn4, 4)!;
+          expect(turn4Body).toBeDefined();
+          expect(turn4Body.prompt.slice(0, leadingSystem(turn4Body.prompt)).map(withoutCacheMarkers)).toEqual(
+            compactionReq.body.prompt.slice(0, leadingSystem(compactionReq.body.prompt)).map(withoutCacheMarkers),
+          );
+
+          const conversation = conversationOf(turn4Body);
+          expect(conversation[0]?.role).toBe("assistant");
+          expect(blockKeyOf(conversation[0]!)).toBe(blockKey!);
+          expect(JSON.stringify(conversation[0])).toContain("ALPHA-11");
+
+          const afterBlock = conversation.slice(1);
+          const afterBlockText = JSON.stringify(afterBlock);
+          expect(afterBlock.some((msg) => blockKeyOf(msg) !== null)).toBe(false);
+          expect(afterBlockText).not.toContain("ALPHA-11");
+
+          const charlieUser = afterBlock.flatMap((msg, i) => (msg.role === "user" && JSON.stringify(msg.content).includes("CHARLIE-33") ? [i] : []));
+          const charlieReply = afterBlock.flatMap((msg, i) => (msg.role === "assistant" && JSON.stringify(msg.content).includes("TURN 3 ACK CHARLIE-33") ? [i] : []));
+          const deltaUser = afterBlock.flatMap((msg, i) => (msg.role === "user" && JSON.stringify(msg.content).includes("DELTA-44") ? [i] : []));
+          expect(charlieUser).toHaveLength(1);
+          expect(charlieReply).toHaveLength(1);
+          expect(deltaUser).toHaveLength(1);
+          expect(charlieUser[0]!).toBeLessThan(charlieReply[0]!);
+          expect(charlieReply[0]!).toBeLessThan(deltaUser[0]!);
+
+          if (compactionPromptText.includes("BRAVO-22")) {
+            expect(afterBlockText).not.toContain("BRAVO-22");
+          } else {
+            const bravoUser = afterBlock.findIndex((msg) => msg.role === "user" && JSON.stringify(msg.content).includes("BRAVO-22"));
+            expect(bravoUser).toBeGreaterThanOrEqual(0);
+            expect(bravoUser).toBeLessThan(charlieUser[0]!);
+          }
+
+          const turn4Reply = agentTextSince(turn4Mark);
+          expect(turn4Reply).toContain("ALPHA-11");
+          expect(turn4Reply).toContain("CHARLIE-33");
+          expect(trace(root)).toMatch(/\bbg_splice\b/);
+          expect(started.counts).toEqual({ provider: 1, blocks: 1, fx: 0 });
+          expect(started.edits).toEqual([]);
+          passed = true;
+        } finally {
+          proxy.compactionHold.resolve(undefined);
+          await acp.close().catch(() => {});
+          proxy.stop();
+          if (passed) rmSync(root, { recursive: true, force: true });
+          else {
+            writeFileSync(join(root, "requests.json"), JSON.stringify(started.observed.map((request) => request.body), null, 1));
+            console.error(`async compaction evidence retained: ${root} edits=${JSON.stringify(started.edits)} counts=${JSON.stringify(started.counts)}`);
+          }
+        }
+      },
+      30_000,
+    );
+  }
+}

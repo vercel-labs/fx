@@ -340,7 +340,31 @@ pub const StreamSteer = struct {
 pub const FakeGateway = struct {
     alloc: Allocator,
     completions: []const FakeCompletion,
+    /// Guards mutable counters, recorded request slices, cancel triggers, and
+    /// completion selection when turn and background compaction tasks share
+    /// one gateway. Never held across blocking callbacks or streaming emits.
+    mutex: std.Io.Mutex = .init,
     index: usize = 0,
+    /// Scripted replies reserved for `request.purpose == .compaction` when
+    /// non-empty, so concurrent turns and background compaction do not take
+    /// entries from each other's queues.
+    compaction_completions: []const FakeCompletion = &.{},
+    compaction_index: usize = 0,
+    /// When true and `compaction_completions` is non-empty, reuse its last
+    /// entry once `compaction_index` reaches `compaction_completions.len`.
+    /// Distinct from `allow_compaction_reply_tail`, which accepts compaction
+    /// requests whose prompt ends on an assistant reply.
+    repeat_last_compaction_completion: bool = false,
+    /// Optional hook invoked outside `mutex` for each
+    /// `request.purpose == .compaction` request after recording it and choosing
+    /// its completion. Callers setting this must also set `on_compaction_ctx`.
+    on_compaction_request: ?*const fn (
+        ctx: *anyopaque,
+        index: usize,
+        body: []const u8,
+        cancel_flag: ?*const std.atomic.Value(bool),
+    ) void = null,
+    on_compaction_ctx: ?*anyopaque = null,
     request_bodies: std.ArrayList([]u8) = .empty,
     request_models: std.ArrayList([]u8) = .empty,
     request_api_keys: std.ArrayList([]u8) = .empty,
@@ -402,26 +426,44 @@ pub const FakeGateway = struct {
 
     fn buildCancelling(raw: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.RequestData) anyerror![]u8 {
         const self: *FakeGateway = @ptrCast(@alignCast(raw.?));
-        if (self.cancel_build_after_requests) |after| if (self.request_bodies.items.len >= after) {
-            self.cancel_build_after_requests = null;
-            request.budget.?.cancel_flag.?.store(true, .seq_cst);
+        const io = io_mod.getIo();
+        const cancel_after = blk: {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            if (self.cancel_build_after_requests) |after| if (self.request_bodies.items.len >= after) {
+                self.cancel_build_after_requests = null;
+                break :blk true;
+            };
+            break :blk false;
         };
+        if (cancel_after) request.budget.?.cancel_flag.?.store(true, .seq_cst);
         const body = if (self.build_sees_cancel)
             try builtin_gateway.buildAgentRequest(alloc, request)
         else
             try buildIgnoringCancel(raw, alloc, request);
-        if (self.cancel_at_build_with) |text| if (std.mem.find(u8, body, text) != null) {
-            self.cancel_at_build_with = null;
+        const cancel_with = blk: {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            if (self.cancel_at_build_with) |text| if (std.mem.find(u8, body, text) != null) {
+                self.cancel_at_build_with = null;
+                break :blk true;
+            };
+            break :blk false;
+        };
+        if (cancel_with) {
             request.budget.?.cancel_flag.?.store(true, .seq_cst);
             alloc.free(body);
             return error.Cancelled;
-        };
+        }
         return body;
     }
 
     fn buildIgnoringCancel(raw: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.RequestData) anyerror![]u8 {
         const self: *FakeGateway = @ptrCast(@alignCast(raw.?));
         if (request.budget) |budget| if (budget.cancel_flag) |flag| if (flag.load(.seq_cst)) {
+            const io = io_mod.getIo();
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
             self.builds_after_cancel += 1;
         };
         var unchecked = request;
@@ -443,38 +485,78 @@ pub const FakeGateway = struct {
         const payload = request.prepared_request_body orelse
             try builtin_gateway.buildAgentRequest(alloc, request.data());
         defer if (request.prepared_request_body == null) alloc.free(payload);
-        if (!(self.allow_compaction_reply_tail and request.purpose == .compaction)) {
+        const is_compaction = request.purpose == .compaction;
+        if (!(self.allow_compaction_reply_tail and is_compaction)) {
             try expectReplyablePromptTail(alloc, payload, false);
         }
-        try self.request_bodies.append(self.alloc, try self.alloc.dupe(u8, payload));
-        try self.request_models.append(self.alloc, try self.alloc.dupe(u8, request.model));
-        try self.request_api_keys.append(self.alloc, try self.alloc.dupe(u8, request.credential.secret() orelse ""));
-        // Each copy is the list's once it is in it, so a request that then
-        // fails frees it only at `deinit`.
-        {
-            const team = if (request.credential.tenant()) |value| try self.alloc.dupe(u8, value) else null;
-            errdefer if (team) |value| self.alloc.free(value);
-            try self.request_teams.append(self.alloc, team);
+        const io = io_mod.getIo();
+        const selected = blk: {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            try self.request_bodies.append(self.alloc, try self.alloc.dupe(u8, payload));
+            try self.request_models.append(self.alloc, try self.alloc.dupe(u8, request.model));
+            try self.request_api_keys.append(self.alloc, try self.alloc.dupe(u8, request.credential.secret() orelse ""));
+            // Each copy is the list's once it is in it, so a request that then
+            // fails frees it only at `deinit`.
+            {
+                const team = if (request.credential.tenant()) |value| try self.alloc.dupe(u8, value) else null;
+                errdefer if (team) |value| self.alloc.free(value);
+                try self.request_teams.append(self.alloc, team);
+            }
+            {
+                const session_id = if (request.session_id) |id| try self.alloc.dupe(u8, id) else null;
+                errdefer if (session_id) |id| self.alloc.free(id);
+                try self.request_session_ids.append(self.alloc, session_id);
+            }
+            const compaction_call_index = if (is_compaction) idx: {
+                const current = self.compaction_index;
+                self.compaction_index += 1;
+                break :idx current;
+            } else 0;
+            const completion = if (is_compaction and self.compaction_completions.len > 0) comp: {
+                if (compaction_call_index < self.compaction_completions.len) {
+                    break :comp self.compaction_completions[compaction_call_index];
+                }
+                if (self.repeat_last_compaction_completion) {
+                    break :comp self.compaction_completions[self.compaction_completions.len - 1];
+                }
+                return error.TestUnexpectedGatewayRequest;
+            } else main: {
+                if (self.index >= self.completions.len) return error.TestUnexpectedGatewayRequest;
+                const chosen = self.completions[self.index];
+                self.index += 1;
+                break :main chosen;
+            };
+            break :blk .{
+                .completion = completion,
+                .compaction_index = compaction_call_index,
+                .on_compaction = if (is_compaction) self.on_compaction_request else null,
+                .on_compaction_ctx = if (is_compaction) self.on_compaction_ctx else null,
+            };
+        };
+        if (selected.on_compaction) |callback| {
+            callback(selected.on_compaction_ctx.?, selected.compaction_index, payload, request.cancel_flag);
         }
-        {
-            const session_id = if (request.session_id) |id| try self.alloc.dupe(u8, id) else null;
-            errdefer if (session_id) |id| self.alloc.free(id);
-            try self.request_session_ids.append(self.alloc, session_id);
-        }
-        if (self.index >= self.completions.len) return error.TestUnexpectedGatewayRequest;
-        const completion = self.completions[self.index];
-        self.index += 1;
+        const completion = selected.completion;
         if (completion.set_before_answer) |flag| flag.store(true, .seq_cst);
         if (completion.pre_admission_error) |err| return err;
         try request.admission.admit();
-        self.admitted_requests += 1;
+        {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            self.admitted_requests += 1;
+        }
 
         if (completion.pre_send_error) |err| {
             recordNetworkFailureEvidence(request, err);
             return err;
         }
         if (!request.delivery.beginDelivery()) return error.Cancelled;
-        self.delivered_requests += 1;
+        {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            self.delivered_requests += 1;
+        }
 
         if (completion.stream_error) |err| {
             recordNetworkFailureEvidence(request, err);

@@ -31,7 +31,7 @@ pub const Store = struct {
 
     /// `SessionPersistenceUncertain`: the store's session takes no more
     /// writes after an earlier one may have landed; only a reopen helps.
-    pub const Error = error{ FileNotFound, StoreFailed, SessionPersistenceUncertain, OutOfMemory };
+    pub const Error = error{ FileNotFound, StoreFailed, SessionPersistenceUncertain, OutOfMemory, NoSpaceLeft, DiskQuota, AccessDenied, ReadOnlyFileSystem, FileTooBig, TooLarge, InputOutput, BlobStoreClosed };
 
     pub const VTable = struct {
         /// Saves `content` as `name`, replacing any file of that name.

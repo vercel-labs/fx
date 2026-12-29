@@ -450,9 +450,9 @@ pub const Log = struct {
         if (need <= log.reserved_end) return;
         const target = std.mem.alignForward(u64, need, reserve_step);
         const reserved = log.s.reserve(log.file, log.end, target - log.end) catch |err| switch (err) {
-            error.NoSpace => {
+            error.NoSpace, error.DiskQuota => {
                 if (room == .may_use_reserve and batch_end <= log.reserved_end) return;
-                return error.NoSpace;
+                return err;
             },
             else => {
                 log.reserving = false;

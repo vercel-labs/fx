@@ -3912,6 +3912,54 @@ jobs:
         run: npm test
         working-directory: tests/e2e/conformance
 
+  async-compaction:
+    name: Async compaction (dev experiment)
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'async-compaction')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+      FX_REQUIRE_TMUX: "1"
+      FX_E2E_NO_RETRY: "1"
+      FX_SOUND: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Generate unit test imports
+        run: python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
+
+      - name: Run background compaction unit tests
+        run: zig build test-fx -Doptimize=ReleaseSafe -Dupdate-channel=dev -Dasync-compaction=true -Dtest-filter='bg_compaction' --summary all --test-timeout 300s
+
+      - name: Build fx (ReleaseSafe, async compaction)
+        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev -Dasync-compaction=true
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Install tmux for async-compaction E2E
+        run: |
+          command -v tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }
+          printf 'set-option -g history-limit 100000\n' > "$HOME/.tmux.conf"
+
+      - name: Install E2E dependencies
+        run: bun install --frozen-lockfile
+        working-directory: tests/e2e
+
+      - name: Run async-compaction E2E and outside fuzz
+        run: bun test provider-compaction.test.ts compaction-policy.test.ts tui-compaction-activity.test.ts -t '\[dev-experiment:async-compaction\]'
+        working-directory: tests/e2e
+
   arch-v2:
     name: arch-v2
     if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
@@ -4912,6 +4960,7 @@ jobs:
       - session-compat
       - real-path-corpus
       - e2e-conformance
+      - async-compaction
       - arch-v2
       # ---- area: product ---- end
       # ---- area: platform ---- start
