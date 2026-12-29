@@ -17480,7 +17480,8 @@ test "commitCompaction returns the concrete fault when map blob write fails on a
     defer testing.allocator.free(blobs_path);
     const before_log = try t.tmp.dir.readFileAlloc(io, log_path, testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(before_log);
-    var blobs_dir = try t.tmp.dir.openDir(io, blobs_path, .{});
+    // Opened for iteration so `setPermissions` works on Linux, where a path-only (`O_PATH`) fd rejects `fchmod`.
+    var blobs_dir = try t.tmp.dir.openDir(io, blobs_path, .{ .iterate = true });
     defer blobs_dir.close(io);
     try blobs_dir.setPermissions(io, .fromMode(0o555));
     defer blobs_dir.setPermissions(io, .fromMode(0o755)) catch {};
