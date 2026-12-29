@@ -327,7 +327,7 @@ fn sendKill(shared: *Shared, id: []const u8, signal: u8, total_ms: i64) void {
         signal,
         .{ .total_ms = total_ms },
     ) catch |err| {
-        debug_trace.logf("remote run", "event=kill_failed signal={d} reason={s}", .{ signal, @errorName(err) });
+        debug_trace.logf("remote run", "event=kill_failed signal={d} reason={t}", .{ signal, err });
         return;
     };
     if (status < 200 or status > 299) {
@@ -543,8 +543,8 @@ fn emit(sinks: Sinks, seen: *Seen, remaining: *Written, chunk: Chunk) void {
     const data = chunk.data[skipped..];
     if (data.len == 0) return;
     const writer = if (is_stdout) sinks.stdout else sinks.stderr;
-    writer.writeAll(data) catch |err| debug_trace.logf("remote run", "event=output_dropped bytes={d} reason={s}", .{ data.len, @errorName(err) });
-    writer.flush() catch |err| debug_trace.logf("remote run", "event=output_flush_failed reason={s}", .{@errorName(err)});
+    writer.writeAll(data) catch |err| debug_trace.logf("remote run", "event=output_dropped bytes={d} reason={t}", .{ data.len, err });
+    writer.flush() catch |err| debug_trace.logf("remote run", "event=output_flush_failed reason={t}", .{err});
     if (is_stdout) seen.written.stdout += data.len else seen.written.stderr += data.len;
 }
 

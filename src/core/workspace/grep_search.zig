@@ -405,7 +405,7 @@ fn openCandidateFile(
     absolute_match_buf: []u8,
 ) Allocator.Error!?OpenedCandidate {
     const absolute_match = joinAbsolutePathScratch(absolute_match_buf, provider_root, candidate) catch |err| {
-        debug_trace.logf("core", "grep_files scan skipped root={s} path={s} err={s}", .{ provider_root, candidate, @errorName(err) });
+        debug_trace.logf("core", "grep_files scan skipped root={s} path={s} err={t}", .{ provider_root, candidate, err });
         return null;
     };
     const file = (try openCandidateAt(arena, workspace_root, absolute_match)) orelse return null;
@@ -468,7 +468,7 @@ fn openResolvedCandidate(arena: Allocator, workspace_root: []const u8, absolute_
 }
 
 fn logScanSkipped(absolute_path: []const u8, err: anyerror) void {
-    debug_trace.logf("core", "grep_files scan skipped path={s} err={s}", .{ absolute_path, @errorName(err) });
+    debug_trace.logf("core", "grep_files scan skipped path={s} err={t}", .{ absolute_path, err });
 }
 
 /// Files per unit of parallel work. Workers take batches in candidate order.

@@ -190,7 +190,7 @@ def step_script(job: str, step: str) -> str:
 
 def artifact_names(workflow: str, action: str) -> list[str]:
     return re.findall(
-        rf"uses: {re.escape(action)}\n\s+with:\n\s+name: (\S+)",
+        rf"(?m)^[ \t]*(?:-[ \t]+)?uses: {re.escape(action)}@[^\s#]+(?:[ \t]+(?:#.*)?)?\n\s+with:\n(?:[ \t]{{10}}.*\n)*?[ \t]{{10}}name: ['\"]?([^\s'\"#]+)",
         workflow,
     )
 
@@ -512,10 +512,14 @@ class DevReleaseScheduleTests(unittest.TestCase):
                 job_permissions(job)
 
     def test_publish_downloads_only_its_own_artifacts(self) -> None:
-        for name in artifact_names(CI_PATH.read_text(encoding="utf-8"), "actions/upload-artifact@v4"):
+        names = artifact_names(CI_PATH.read_text(encoding="utf-8"), "actions/upload-artifact")
+        self.assertTrue(names)
+        for name in names:
             self.assertFalse(name.startswith("dev-"), f"pr.yml artifact {name} would reach the dev publish")
-        download = re.search(r"uses: actions/download-artifact@v4\n\s+with:\n((?:\s{10}.*\n)+)", self.jobs["publish"])
-        self.assertIsNotNone(download)
+        downloads = list(re.finditer(r"(?m)^[ \t]*(?:-[ \t]+)?uses: actions/download-artifact@[^\s#]+(?:[ \t]+(?:#.*)?)?\n\s+with:\n((?:\s{10}.*\n)+)", self.jobs["publish"]))
+        self.assertEqual(1, len(downloads))
+        download = downloads[0]
+        self.assertRegex(download.group(0), r"@d3f86a106a0bac45b974a628896c90dbdf5c8093(?:[ \t]+#|[ \t]*\n)")
         self.assertTrue(has_line(download.group(1), f"pattern: ${{{{ {HEAD_GATE_PASSED} && 'dev-head' || 'dev-green' }}}}-*"))
         self.assertTrue(has_line(download.group(1), "merge-multiple: true"))
         self.assertTrue(has_line(download.group(1), "path: ${{ runner.temp }}/artifacts"))
