@@ -78,11 +78,14 @@ const NoticeTask = struct {
     prepared: bool = false,
     run_id: u32 = 0,
     matched: []const loader.Entry = &.{},
+    caller_policy: ?i32 = null,
     done: std.Io.Event = .unset,
 
     fn run(self: *NoticeTask) void {
         const io = io_mod.getIo();
         defer self.done.set(io);
+        const policy = io_mod.dataless_policy.adopt(self.caller_policy);
+        defer policy.restore();
         const arena = self.arena.allocator();
         const snapshot = self.snapshot orelse self.hooks.loadSnapshot(self.scope, Cancel.none) catch |err| {
             debug_trace.logf("hooks", "notification hook run ended with {s}", .{@errorName(err)});
@@ -742,6 +745,7 @@ fn buildNoticeTask(hooks: *Hooks, event: hooks_lib.Payload(.notification), at: S
         .event = undefined,
         .scope = undefined,
         .snapshot = snapshot,
+        .caller_policy = io_mod.dataless_policy.threadValue(),
     };
     errdefer task.arena.deinit();
     const arena = task.arena.allocator();
@@ -795,6 +799,7 @@ fn Shared(comptime tag: Tag) type {
         environment: *const std.process.Environ.Map,
         cancel: Cancel,
         run_id: u32,
+        caller_policy: ?i32,
     };
 }
 
@@ -881,6 +886,8 @@ fn TaskSlot(comptime tag: Tag) type {
         }
 
         fn run(self: *Self) Allocator.Error!void {
+            const policy = io_mod.dataless_policy.adopt(self.shared.caller_policy);
+            defer policy.restore();
             const hooks = self.shared.hooks;
             const agent = traceAgent(self.shared.at);
             const hook = self.entry.hook;
@@ -1037,6 +1044,7 @@ fn runMatched(
         .environment = &environment,
         .cancel = cancel,
         .run_id = run_id,
+        .caller_policy = io_mod.dataless_policy.threadValue(),
     };
     const Task = TaskSlot(tag);
     const tasks = try arena.alloc(Task, matched.len);
@@ -1272,6 +1280,59 @@ test "S01 a hook denies a tool" {
         "event=result agent=s1 run=1 value=deny",
         "event=act agent=s1 run=1 do=block",
     });
+}
+
+test "a turn reads hook and trust files with the caller's policy and a deny hook still denies" {
+    const probe = @import("../../core/shared/dataless_policy_probe.zig");
+    if (!probe.is_macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var world = try TestWorld.init(alloc);
+    defer world.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const deny = try world.script(arena, "no-rm.sh", try ownDir(arena, &world), "printf '%s' '{\"decision\":\"deny\",\"reason\":\"no\"}'");
+    try world.writeOwn(try std.fmt.allocPrint(arena, "{{\"hooks\":{{\"PreToolUse\":[{{\"id\":\"no-rm\",\"tool\":\"shell\",\"command\":\"{s}\"}}]}}}}", .{deny}));
+    const scope = makeScope(&world, "policy");
+    {
+        var setup = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
+        defer setup.deinit();
+        _ = try setup.check(arena, scope, Cancel.none);
+        try approveAll(&setup, &world, alloc);
+    }
+    var hooks = try Hooks.init(alloc, .{ .enabled = true, .home = world.home });
+    defer hooks.deinit();
+
+    const old = probe.threadPolicy();
+    defer _ = probe.setThreadPolicy(old);
+    _ = probe.setThreadPolicy(2);
+    const Watch = struct {
+        var hooks_seen = false;
+        var trust_seen = false;
+        var bad = false;
+        fn check(path: []const u8) std.Io.Dir.StatFileError!void {
+            if (std.mem.endsWith(u8, path, "/hooks.json")) {
+                hooks_seen = true;
+                if (probe.threadPolicy() != 2) bad = true;
+            }
+            if (std.mem.endsWith(u8, path, "/hooks-trust.json")) {
+                trust_seen = true;
+                if (probe.threadPolicy() != 2) bad = true;
+            }
+        }
+    };
+    Watch.hooks_seen = false;
+    Watch.trust_seen = false;
+    Watch.bad = false;
+    io_mod.stat_check_for_test = &Watch.check;
+    defer io_mod.stat_check_for_test = null;
+    _ = try hooks.check(arena, scope, Cancel.none);
+    const outcome = try hooks.run(arena, .pre_tool_use, prePayload("shell", "{\"command\":\"rm -rf build\"}"), scope, .none);
+    io_mod.stat_check_for_test = null;
+    try std.testing.expect(Watch.hooks_seen and Watch.trust_seen and !Watch.bad);
+    try std.testing.expect(outcome.deny != null);
+    try std.testing.expectEqualStrings("no", outcome.deny.?.denied.reason);
 }
 
 test "S07 a new hook trusts new and does not start, answer, or result" {
