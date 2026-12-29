@@ -44,7 +44,7 @@ pub fn load(alloc: Allocator, path: []const u8, roots: []const []const u8) Alloc
             return null;
         },
         else => {
-            debug_trace.logf("indexer", "snapshot ignored reason={s}", .{@errorName(err)});
+            debug_trace.logf("indexer", "snapshot ignored reason={t}", .{err});
             arena_state.deinit();
             return null;
         },

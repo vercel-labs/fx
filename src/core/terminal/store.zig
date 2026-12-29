@@ -1632,8 +1632,8 @@ fn cleanup_session_artifacts_in(
             error.FileNotFound => {},
             else => debug_trace.logf(
                 "terminal_store",
-                "partial artifact cleanup failed file={s} err={s}",
-                .{ name, @errorName(err) },
+                "partial artifact cleanup failed file={s} err={t}",
+                .{ name, err },
             ),
         };
     }
@@ -2847,8 +2847,8 @@ pub const DurableSession = struct {
                         const capability = self.state_capability() catch |cleanup_err| blk: {
                             debug_trace.logf(
                                 "terminal_store",
-                                "journal rollback open failed file={s} err={s}",
-                                .{ name, @errorName(cleanup_err) },
+                                "journal rollback open failed file={s} err={t}",
+                                .{ name, cleanup_err },
                             );
                             break :blk null;
                         };
@@ -2856,8 +2856,8 @@ pub const DurableSession = struct {
                             value.delete(.terminal_state, name) catch |cleanup_err| {
                                 debug_trace.logf(
                                     "terminal_store",
-                                    "journal rollback delete failed file={s} err={s}",
-                                    .{ name, @errorName(cleanup_err) },
+                                    "journal rollback delete failed file={s} err={t}",
+                                    .{ name, cleanup_err },
                                 );
                             };
                         }

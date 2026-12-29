@@ -88,13 +88,6 @@ const HeldRow = struct {
     path: [file_index.max_path_len]u8,
     len: usize,
     kind: file_index.CandidateKind,
-
-    /// `Rows.copy` holds every row's path to `file_index.max_path_len`.
-    fn of(row: file_index.SearchResult) HeldRow {
-        var held: HeldRow = .{ .path = undefined, .len = row.path.len, .kind = row.kind };
-        @memcpy(held.path[0..row.path.len], row.path);
-        return held;
-    }
 };
 
 pub const State = struct {
@@ -129,13 +122,15 @@ pub const State = struct {
     /// since show none, such as a folder that lists again, so the highlight
     /// finds the same path among the rows that come next. It belongs to the
     /// episode it was kept in.
-    held: ?HeldRow = null,
+    has_held: bool = false,
+    held: HeldRow = undefined,
 
     pub fn initInto(self: *State) void {
         const state_info = @typeInfo(State).@"struct";
         inline for (state_info.field_names, state_info.field_types, state_info.field_attrs) |field_name, field_type, field_attrs| {
             if (comptime std.mem.eql(u8, field_name, "raw_query") or
-                std.mem.eql(u8, field_name, "lookup_query")) continue;
+                std.mem.eql(u8, field_name, "lookup_query") or
+                std.mem.eql(u8, field_name, "held")) continue;
             @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
         }
     }
@@ -143,15 +138,12 @@ pub const State = struct {
     pub fn deinit(self: *State, alloc: std.mem.Allocator) void {
         if (self.prepared) |*value| value.deinit(alloc);
         if (self.presented) |*value| value.deinit(alloc);
-        const state_info = @typeInfo(State).@"struct";
-        inline for (state_info.field_names, state_info.field_types, state_info.field_attrs) |field_name, field_type, field_attrs| {
-            @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
-        }
+        self.initInto();
     }
 
     pub fn invalidate(self: *State) void {
         self.episode +%= 1;
-        self.held = null;
+        self.has_held = false;
         self.active = false;
         self.trusted = false;
         self.source = null;
@@ -219,7 +211,7 @@ pub const State = struct {
         self.directory_request = null;
         self.refresh_requested = self.refresh_requested or !self.active or self.indexed != indexed or self.scope_epoch != scope_epoch;
         self.episode +%= 1;
-        self.held = null;
+        self.has_held = false;
         self.active = true;
         self.indexed = indexed;
         self.scope_epoch = scope_epoch;
@@ -321,8 +313,8 @@ pub const State = struct {
                 const choice = shown[index];
                 selected_index = rowIndex(value.items(), choice.path, choice.kind);
             }
-        } else if (self.held) |*held| {
-            selected_index = if (self.selection_missing) null else rowIndex(value.items(), held.path[0..held.len], held.kind);
+        } else if (self.has_held) {
+            selected_index = if (self.selection_missing) null else rowIndex(value.items(), self.held.path[0..self.held.len], self.held.kind);
         }
         return .{
             .items = value.items(),
@@ -347,7 +339,7 @@ pub const State = struct {
         }
         const value = self.current() orelse return;
         if (value.id != receipt.revision) return;
-        if (value.items().len > 0) self.held = null;
+        if (value.items().len > 0) self.has_held = false;
         self.selection_missing = self.selection_missing or (receipt.selected == null and value.items().len > 0);
         index.* = receipt.selected orelse 0;
         window.* = receipt.window_start;
@@ -360,7 +352,16 @@ pub const State = struct {
     /// episode's rows. Rows shown since then would have replaced it.
     fn holdHighlight(self: *State, shown: *const Snapshot, index: usize) void {
         if (shown.episode != self.episode or shown.items().len == 0) return;
-        self.held = if (!self.selection_missing and index < shown.items().len) HeldRow.of(shown.items()[index]) else null;
+        if (!self.selection_missing and index < shown.items().len) {
+            const row = shown.items()[index];
+            // `Rows.copy` holds every row's path to `file_index.max_path_len`.
+            @memcpy(self.held.path[0..row.path.len], row.path);
+            self.held.len = row.path.len;
+            self.held.kind = row.kind;
+            self.has_held = true;
+        } else {
+            self.has_held = false;
+        }
     }
 };
 
@@ -382,10 +383,11 @@ test "file completion deinit restores every defined field for reuse" {
     state.trusted = true;
     state.refresh_requested = true;
     state.selection_missing = true;
+    state.has_held = true;
     state.deinit(std.testing.allocator);
     const state_info = @typeInfo(State).@"struct";
     inline for (state_info.field_names, state_info.field_types, state_info.field_attrs) |field_name, field_type, field_attrs| {
-        if (comptime std.mem.eql(u8, field_name, "raw_query") or std.mem.eql(u8, field_name, "lookup_query")) continue;
+        if (comptime std.mem.eql(u8, field_name, "raw_query") or std.mem.eql(u8, field_name, "lookup_query") or std.mem.eql(u8, field_name, "held")) continue;
         try std.testing.expectEqualDeep(field_attrs.defaultValue(field_type).?, @field(state, field_name));
     }
     state.deinit(std.testing.allocator);
@@ -625,8 +627,8 @@ test "file picker keeps its highlighted path through an empty folder" {
     state.stage(alloc, .{}, .empty, null);
     state.acknowledge(alloc, state.view(index, window).receipt.?, &index, &window);
     try std.testing.expectEqual(Status.empty, state.view(index, window).status);
-    const held = state.held orelse return error.TestExpectedHeldRow;
-    try std.testing.expectEqualStrings("./c.txt", held.path[0..held.len]);
+    if (!state.has_held) return error.TestExpectedHeldRow;
+    try std.testing.expectEqualStrings("./c.txt", state.held.path[0..state.held.len]);
     // The folder has its files again.
     state.stage(alloc, .{}, .ready, try Rows.copy(alloc, &rows));
     const view = state.view(index, window);

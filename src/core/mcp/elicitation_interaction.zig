@@ -690,7 +690,7 @@ fn answerCompactField(
     questioner: Questioner,
 ) Error!FieldAnswer {
     var arena: std.heap.ArenaAllocator = .init(alloc);
-    defer mem_utils.deinit_arena(arena);
+    defer mem_utils.deinit_arena_ref(&arena);
     const temp = arena.allocator();
     const display_name = try terminalSafeAlloc(temp, field.displayName());
     const description = try terminalSafeAlloc(temp, field.description orelse "");
