@@ -1004,6 +1004,9 @@ pub const RouteRecoveryStatus = struct {
     text: recovery.Text = .{},
     /// A form of `text` that fits 46 columns; empty when `text` already does.
     short: recovery.Text = .{},
+    /// With `need_user` and a rejected request whose model is missing: the ID
+    /// of the model fx requested. Empty otherwise.
+    model_missing: recovery.Text = .{},
     /// Sends of the request so far, including the first.
     attempt: usize = 0,
     /// The kind of the last failure the recovery module handled for this
@@ -1049,6 +1052,7 @@ pub const RouteRecoveryStatus = struct {
             .need = status.need,
             .text = status.text,
             .short = status.short,
+            .model_missing = status.model_missing,
             .attempt = attempt,
         };
     }
