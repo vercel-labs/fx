@@ -19333,10 +19333,10 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       finishReason: { unified: "content-filter", raw },
       ...(raw === "refusal" ? { providerMetadata: { anthropic: { stopDetails: { type: "refusal", ...(category !== undefined ? { category } : {}), ...(explanation ? { explanation } : {}) } } } } : {}),
     }]);
-  const opusEnv = (root: FixtureRoot, gateway: GatewayFixture, tracePath: string, model: string | undefined = OPUS_56) => ({
+  const opusEnv = (root: FixtureRoot, gateway: GatewayFixture, tracePath: string, model: string | null = OPUS_56) => ({
     ...fixtureEnv(root, gateway, tracePath),
     AI_GATEWAY_API_KEY: "fake-refusal-fallback-key",
-    FX_MODEL: model,
+    FX_MODEL: model ?? undefined,
     FX_SOUND: "0",
     FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
     FX_TRACE_SCOPES: "agent,recovery,gateway,stream",
@@ -19359,14 +19359,17 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     const tracePath = join(root.root, "trace.log");
     const replies = [...queue];
     const save = name === "json fallback + resume";
+    const settingsPath = join(root.home, ".fx", "settings.json");
+    if (save) writeFileSync(settingsPath, JSON.stringify({ model: OPUS_56 }) + "\n");
     const gateway = startDynamicFakeGateway(() => replies.shift() ?? fakeGatewayFinalText("NEXT_OK"), { models: opusModels(with55, model.startsWith("google/") ? model : undefined) });
     try {
       const args = ["ask", ...(mode === "json" ? ["--json"] : []), ...(save ? [] : ["--no-save"]), "Test refusal."];
-      const res = await runFx(args, { cwd: root.workspace, env: opusEnv(root, gateway, tracePath, model), timeoutMs: 15_000 });
+      const res = await runFx(args, { cwd: root.workspace, env: opusEnv(root, gateway, tracePath, save ? null : model), timeoutMs: 15_000 });
       expect(res.code).toBe(wantCode);
       expect(gateway.requests.map((r) => r.headers.get("ai-language-model-id"))).toEqual(wantModels);
       const noticeHits = res.stderr.split(`[notice] ${REFUSAL_NOTICE}`).length - 1;
       expect(noticeHits).toBe(wantFb);
+      expect(res.stderr).not.toContain("Opus 5.6 refused · trying Opus 5.5");
       const trace = readFileSync(tracePath, "utf8");
       expect(countLines(trace, "event=content_filter_resend")).toBe(wantResends);
       expect(countLines(trace, "event=refusal_fallback ")).toBe(wantFb);
@@ -19377,10 +19380,15 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         const json = parseAskJson(res.stdout);
         const fbNotices = (json.notices ?? []).filter((n) => n.text === REFUSAL_NOTICE);
         expect(fbNotices).toHaveLength(wantFb);
+        expect((json.notices ?? []).some((n) => n.text === "Opus 5.6 refused · trying Opus 5.5")).toBe(false);
         if (wantFb) expect(fbNotices[0]!.tone).toBe("neutral");
         if (wantExpl) expect(json.recovery?.message ?? "").toContain(wantExpl);
         if (save) {
-          const next = await runFx(["ask", "--json", "--resume", json.session_id, "Next turn."], { cwd: root.workspace, env: opusEnv(root, gateway, tracePath, undefined), timeoutMs: 15_000 });
+          expect(JSON.parse(readFileSync(settingsPath, "utf8")).model).toBe(OPUS_56);
+          writeFileSync(settingsPath, "{}\n");
+          const resumeEnv = opusEnv(root, gateway, tracePath, null);
+          expect(resumeEnv.FX_MODEL).toBeUndefined();
+          const next = await runFx(["ask", "--json", "--resume", json.session_id, "Next turn."], { cwd: root.workspace, env: resumeEnv, timeoutMs: 15_000 });
           expect(next.code).toBe(0);
           expect(gateway.requests.at(-1)!.headers.get("ai-language-model-id")).toBe(OPUS_56);
         }
@@ -19394,13 +19402,13 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
   test.each([true, false] as const)("headless subagent refusal fallback reports model_fallback before next (succeeds=%s)", async (succeeds) => {
     const root = createFixtureRoot("opus-subagent-refusal");
     const tracePath = join(root.root, "trace.log");
-    let workerReqs = 0;
+    const workerModels: Array<string | null> = [];
     let rawReport = "";
     const gateway = startDynamicFakeGateway((raw) => {
       const user = latestUserText(raw);
       if (user.includes("OPUS_CHILD_TASK")) {
-        workerReqs += 1;
-        if (workerReqs <= 3) return refusalSse("cyber");
+        workerModels.push(gateway.requests.at(-1)!.headers.get("ai-language-model-id"));
+        if (workerModels.length <= 3) return refusalSse("cyber");
         return succeeds ? fakeGatewayFinalText("CHILD_55_OK") : refusalSse("cyber", "Child 5.5 refused.");
       }
       if (latestUserIsReport(raw)) {
@@ -19414,12 +19422,14 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     try {
       const res = await runFx(["ask", "--json", "--full-access", "Delegate to worker."], { cwd: root.workspace, env: opusEnv(root, gateway, tracePath), timeoutMs: 25_000 });
       expect(res.code).toBe(0);
-      expect(workerReqs).toBe(4);
+      expect(workerModels).toEqual([OPUS_56, OPUS_56, OPUS_56, OPUS_55]);
       const parsed = JSON.parse(rawReport);
       expect(parsed.outcome).toBe(succeeds ? "completed" : "failed");
       expect(parsed.model_fallback).toBe(REFUSAL_NOTICE);
       expect(rawReport.indexOf('"model_fallback"')).toBeLessThan(rawReport.indexOf('"next"'));
-      expect(countLines(readFileSync(tracePath, "utf8"), "event=refusal_fallback ")).toBe(1);
+      const trace = readFileSync(tracePath, "utf8");
+      expect(countLines(trace, "event=content_filter_resend")).toBe(2);
+      expect(countLines(trace, "event=refusal_fallback ")).toBe(1);
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
@@ -19430,9 +19440,9 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     let st = 0x5f42c1a9 >>> 0;
     const rng = () => { st = (st + 0x6d2b79f5) >>> 0; let t = Math.imul(st ^ (st >>> 15), 1 | st); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
     const pick = (r: number) => r < 0.5 ? "elig" : r < 0.68 ? "ok" : r < 0.8 ? "block" : r < 0.87 ? "e500" : r < 0.93 ? "e429" : "drop";
-    let switches = 0, cancels = 0;
-    for (let trial = 0; trial < 12; trial++) {
-      const listed = trial % 3 !== 2, cancelAt = (trial === 3 || trial === 7 || trial === 11) ? 1 + (trial % 2) : 0;
+    let switches = 0, cancels = 0, unlistedHits = 0;
+    for (let trial = 0; trial < 18; trial++) {
+      const listed = trial % 3 !== 2, cancelAt = (trial === 3 || trial === 7 || trial === 11 || trial === 15) ? 1 + (trial % 2) : 0;
       const script = Array.from({ length: 7 }, () => pick(rng()));
       const root = createFixtureRoot(`opus-fuzz-${trial}`), tracePath = join(root.root, "trace.log"), held = heldFakeGatewayFinalText();
       let onHold!: () => void, didCancel = false;
@@ -19475,12 +19485,13 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
           if (kind === "block" || (model === OPUS_55 && kind === "elig")) expect(i, tag).toBe(served.length - 1);
           if (kind === "elig" && model === OPUS_56) {
             streak += 1;
-            if (streak <= 2 && i + 1 < served.length && served[i + 1]!.model === OPUS_56) wantResends += 1;
+            if (streak <= 2 && i + 1 < served.length) { expect(served[i + 1]!.model, tag).toBe(OPUS_56); wantResends += 1; }
             if (streak === 3 && listed && !didCancel) { expect(served.length, tag).toBeGreaterThan(i + 1); expect(served[i + 1]!.model, tag).toBe(OPUS_55); }
           } else streak = 0;
         }
         expect(sw, tag).toBeLessThanOrEqual(1);
         switches += sw;
+        if (!listed && served.some((s) => s.kind === "elig")) unlistedHits += 1;
         const trace = readFileSync(tracePath, "utf8");
         const events = trace.split("\n").map((l) => /event=(content_filter_resend|refusal_fallback|route_failure)\b/.exec(l)?.[1]).filter(Boolean);
         expect(events.filter((e) => e === "refusal_fallback").length, tag).toBe(sw);
@@ -19489,7 +19500,10 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
           expect(events.slice(0, fbAt).filter((e) => e === "content_filter_resend").length, tag).toBe(wantResends);
           expect(events.slice(fbAt + 1).filter((e) => e === "content_filter_resend").length, tag).toBe(0);
         }
-        expect(stderr.split(`[notice] ${REFUSAL_NOTICE}`).length - 1, tag).toBeLessThanOrEqual(1);
+        const noticeHits = stderr.split(`[notice] ${REFUSAL_NOTICE}`).length - 1;
+        if (didCancel) expect(noticeHits, tag).toBeLessThanOrEqual(1);
+        else expect(noticeHits, tag).toBe(sw);
+        expect(stderr, tag).not.toContain("Opus 5.6 refused · trying Opus 5.5");
         expect(stderr, tag).not.toContain("panic");
         expect(stdout + stderr + trace, tag).not.toContain("fake-refusal-fallback-key");
         if (!didCancel) expect(code, tag).toBe(served.at(-1)?.kind === "ok" ? 0 : 1);
@@ -19497,6 +19511,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
     expect(switches).toBeGreaterThanOrEqual(1);
     expect(cancels).toBeGreaterThanOrEqual(1);
+    expect(unlistedHits).toBeGreaterThanOrEqual(1);
   }, 60_000);
 
   test("content filter blocks twice, then the resend's answer finishes the turn", async () => {

@@ -8583,8 +8583,8 @@ test "a Gateway error event shows no piece of the held key, wherever the key fal
         fuzz_seed.encode(&.{ .{ .bytes = &@as([40]u8, @splat(0xc0)) }, .{ .int = 2 }, .{ .int = 40 }, .{ .int = 40 }, .{ .int = 1 }, .{ .int = 1 } }),
         // A refusal explanation quotes the key across the display limit.
         fuzz_seed.encode(&.{ .{ .bytes = &@as([700]u8, @splat('x')) }, .{ .int = 1 }, .{ .int = provider_failure_detail_max_bytes - 4 }, .{ .int = 3 }, .{ .int = 7 } }),
-        // A categorized refusal explanation quotes the key across the display limit.
-        fuzz_seed.encode(&.{ .{ .bytes = &@as([700]u8, @splat('x')) }, .{ .int = 1 }, .{ .int = provider_failure_detail_max_bytes - 4 }, .{ .int = 4 }, .{ .int = 1 }, .{ .int = 7 } }),
+        // A categorized refusal explanation quotes the key across the display limit (4 bytes survive before "...").
+        fuzz_seed.encode(&.{ .{ .bytes = &@as([700]u8, @splat('x')) }, .{ .int = 1 }, .{ .int = provider_failure_detail_max_bytes - 7 }, .{ .int = 4 }, .{ .int = 1 }, .{ .int = 7 } }),
     };
     try fuzz_seed.expectSeedsReadWhole({}, fuzzGatewayErrorShowsNoKeyPiece, &seeds);
     try std.testing.fuzz({}, fuzzGatewayErrorShowsNoKeyPiece, .{
@@ -9269,6 +9269,10 @@ test "consumeSseStream keeps only a refused finish's optional human explanation"
         .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\" REASONING_EXTRACTION \"}}}", .fallback = .stop },
         .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"general_harms\"}}}", .fallback = .stop },
         .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"future_cat\"}}}", .fallback = .no_fallback },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"CYBER\"}}}", .fallback = .no_fallback },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\" cyber \"}}}", .fallback = .no_fallback },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"\"}}}", .fallback = .no_fallback },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"cyber\\u0000\"}}}", .fallback = .no_fallback },
         .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"" ++ @as([65]u8, @splat('a')) ++ "\"}}}", .fallback = .no_fallback },
         .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":42}}}", .fallback = .no_fallback },
         .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"explanation\":\"" ++ @as([65_537]u8, @splat('e')) ++ "\"}}}", .previous = prev_err, .detail = "provider_error: earlier error" },

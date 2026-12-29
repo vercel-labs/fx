@@ -5872,6 +5872,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         await session!.waitForPane((p) => p.includes("rephrase") && p.includes(expl) && p.includes(notice), TIMEOUT);
         const lines = (await session!.capturePane()).split("\n").map((l) => l.trimEnd());
         expect(lines.filter((l) => l === notice)).toHaveLength(1);
+        expect((await session!.captureFullScrollback()).split("\n").filter((l) => l.trimEnd() === notice)).toHaveLength(1);
         const noticeIdx = lines.indexOf(notice);
         const waitIdx = lines.findIndex((l) => l.includes("rephrase"));
         const borderIdx = lines.findIndex((l, i) => i > waitIdx && (isComposerLine(l) || /^[╭┌─┃]/.test(l)));

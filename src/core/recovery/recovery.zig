@@ -2866,6 +2866,18 @@ test "refusal fallback counts two resends, switches once, and respects stop and 
     const rec = step(&s, .{ .failed = .{ .kind = .content_filter, .refusal = .retry_only } }, t + 80).save.?;
     var r: State = .{};
     try testing.expect(rec.len == 32 and !step(&r, .{ .start = .{ .resume_from = rec, .fallback_used = true } }, 10).send.?.use_fallback);
+    // Polled model pick + transient failure clears fallback_used, and `.none` after fallback omits fallback status.
+    var pstate: State = .{};
+    _ = step(&pstate, .{ .start = .{ .fallback_used = true } }, 0);
+    _ = fail(&pstate, .sign_in, 1_000);
+    try testing.expect(step(&pstate, .tick, 1_000 + sign_in_poll_ms).send.?.use_fallback);
+    _ = step(&pstate, .model_picked, 1_500 + sign_in_poll_ms);
+    _ = fail(&pstate, .server, 2_000 + sign_in_poll_ms);
+    try testing.expect(!tickUntilSend(&pstate, 2_000 + sign_in_poll_ms).plan.send.?.use_fallback);
+    var nstate: State = .{};
+    _ = step(&nstate, .{ .start = .{ .fallback_used = true } }, 0);
+    const none_plan = step(&nstate, .{ .failed = .{ .kind = .content_filter, .refusal = .none } }, 100);
+    try testing.expect(none_plan.send.?.use_fallback and !std.mem.eql(u8, none_plan.status.?.text.slice(), refusal_fallback_status));
 }
 
 // Simulation: random hosts that follow fx's side of the contract, with
@@ -3140,14 +3152,18 @@ test "simulation: refusal fallback invariants hold across seeded sequences" {
         for (0..32) |_| {
             const was_send = s.phase == .sending;
             const was_need = s.phase == .need_user;
-            now += 1_000;
-            const ev: Event = switch (rng.uintLessThan(u8, 12)) {
+            const was_polled_pick = s.polling and s.pending_answer == .model_picked;
+            const roll = rng.uintLessThan(u8, 14);
+            now += if (was_need and s.need == .sign_in and roll == 9) sign_in_poll_ms else 1_000;
+            const ev: Event = switch (roll) {
                 0...4 => .{ .failed = .{ .kind = .content_filter, .refusal = refs[rng.uintLessThan(usize, 4)] } },
                 5...6 => .{ .failed = .{ .kind = trans[rng.uintLessThan(usize, 3)] } },
-                7 => .tick,
-                8 => .user_continue,
-                9 => .model_picked,
-                10 => .user_cancel,
+                7 => .{ .failed = .{ .kind = .sign_in } },
+                8 => .sign_in_closed,
+                9 => .tick,
+                10 => .user_continue,
+                11 => .model_picked,
+                12 => .user_cancel,
                 else => .closing,
             };
             var p = step(&s, ev, now);
@@ -3167,19 +3183,23 @@ test "simulation: refusal fallback invariants hold across seeded sequences" {
                 }
             }
             if (p.status) |st| try testing.expect(columns(st.short.slice()) <= short_columns and std.mem.findScalar(u8, st.text.slice(), '_') == null);
-            if (ev == .failed and was_send and ev.failed.kind == .content_filter) {
+            if (ev == .failed and was_send and ev.failed.kind == .content_filter and !was_polled_pick) {
+                if (ev.failed.refusal == .none) if (p.status) |st| try testing.expect(!std.mem.eql(u8, st.text.slice(), refusal_fallback_status));
                 if (ev.failed.refusal == .stop or (ev.failed.refusal != .none and fb)) try testing.expect(p.send == null);
                 none_run = if (ev.failed.refusal == .none) none_run + 1 else 0;
                 if (none_run > content_filter_resends) try testing.expect(p.send == null);
             } else if (ev == .failed and was_send and ev.failed.kind != .offline) none_run = 0;
-            if (ev == .model_picked and was_need) {
+            if ((ev == .model_picked and was_need) or (ev == .failed and was_send and was_polled_pick)) {
                 fb = false;
                 sw = 0;
                 none_run = 0;
             } else if (ev == .user_continue and was_need) none_run = 0;
             if (p.send) |send| {
                 try testing.expect(p.save != null and (!fb or send.use_fallback));
-                if (!fb and send.use_fallback) sw += 1;
+                if (!fb and send.use_fallback) {
+                    try testing.expect(ev == .failed and ev.failed.kind == .content_filter and ev.failed.refusal == .fallback);
+                    sw += 1;
+                }
                 fb = fb or send.use_fallback;
                 try testing.expect(sw <= 1);
             }

@@ -19046,7 +19046,7 @@ test "processQueuedPrompt applies Opus 5.6 refusal fallback, fast clamp, reset, 
         const replies: []const FakeCompletion = switch (mode) {
             .step2 => &.{ ref, ref, ref, .{ .tool_calls = &rcall }, ref },
             .pick => &.{ ref, ref, ref, ref, ref, ref, ref, ok },
-            .restore => &.{ref},
+            .restore => &.{ ref, ref, ref, ok },
         };
         var gw = FakeGateway.init(alloc, replies);
         defer gw.deinit();
@@ -19072,16 +19072,17 @@ test "processQueuedPrompt applies Opus 5.6 refusal fallback, fast clamp, reset, 
             .step2 => {
                 try std.testing.expectError(error.ModelError, res);
                 try expectRequestModels(&gw, &.{ o56, o56, o56, o55, o55 });
-                try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+                try std.testing.expect(hooks.executed_names.items.len == 1 and hooks.system_notices.items.len == 1);
             },
             .pick => {
                 try res;
                 try expectRequestModels(&gw, &.{ o56, o56, o56, o55, o56, o56, o56, o55 });
+                try std.testing.expectEqual(@as(usize, 2), hooks.system_notices.items.len);
             },
             .restore => {
-                try std.testing.expectError(error.ModelError, res);
-                try expectRequestModels(&gw, &.{o55});
-                try std.testing.expectEqual(@as(usize, 0), hooks.system_notices.items.len);
+                try res;
+                try expectRequestModels(&gw, &.{ o56, o56, o56, o55 });
+                try std.testing.expectEqual(@as(usize, 1), hooks.system_notices.items.len);
             },
         }
     }
