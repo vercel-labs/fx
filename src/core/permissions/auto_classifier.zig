@@ -102,11 +102,6 @@ pub const InvalidReason = enum {
     /// The review cleared an action, but its reviewer did not read the whole
     /// of the user's stored answers to an earlier question (`StoredReads`).
     stored_answers_unread,
-    /// `provider_strict` keeps AI Gateway requests with the listed providers,
-    /// and the review's request cannot carry the list
-    /// (`GatewayRouting.restricts`), so it is not sent. Only the
-    /// `typesafeai/jev` review on AI Gateway's evaluation endpoint gives it.
-    routing_restricted,
 
     pub fn is_malformed_completion(self: InvalidReason) bool {
         return switch (self) {
@@ -327,6 +322,8 @@ pub fn selectPriorToolResults(
     defer raw_selected.deinit(arena);
     var older_entries_omitted = false;
     var peer_evidence_omitted = false;
+    var tool_count: usize = 0;
+    var peer_count: usize = 0;
     var index = boundary;
     while (index > 0) {
         index -= 1;
@@ -349,19 +346,19 @@ pub fn selectPriorToolResults(
             continue;
         };
         const tool_call_id = if (is_peer_message) "peer" else message.tool_call_id orelse continue;
-        if (raw_selected.items.len == max_prior_tool_result_entries) {
-            older_entries_omitted = true;
-            if (is_peer_message) {
+        if (is_peer_message) {
+            if (peer_count == max_prior_tool_result_entries) {
+                older_entries_omitted = true;
                 peer_evidence_omitted = true;
-            } else {
-                for (current_turn_messages[0..index]) |earlier| {
-                    if (messageHasPeerTaint(earlier)) {
-                        peer_evidence_omitted = true;
-                        break;
-                    }
-                }
+                continue;
             }
-            break;
+            peer_count += 1;
+        } else {
+            if (tool_count == max_prior_tool_result_entries) {
+                older_entries_omitted = true;
+                continue;
+            }
+            tool_count += 1;
         }
         try raw_selected.append(arena, .{
             .message = message,
@@ -3062,10 +3059,11 @@ test "omitted older ordinary tool results do not mark peer evidence incomplete" 
     }
     pushed_out_exact[max_prior_tool_result_entries + 1] = .{ .role = .assistant, .tool_calls = &pending_call };
     const sel_exact = try selectPriorToolResults(arena, &pushed_out_exact, "c1");
-    try std.testing.expect(sel_exact.older_entries_omitted);
-    try std.testing.expect(sel_exact.peer_evidence_omitted);
+    try std.testing.expect(!sel_exact.older_entries_omitted);
+    try std.testing.expect(!sel_exact.peer_evidence_omitted);
+    try std.testing.expectEqual(@as(usize, max_prior_tool_result_entries + 1), sel_exact.entries.len);
     var out_exact: std.Io.Writer.Allocating = .init(arena);
-    try std.testing.expect(!(try writePriorToolResults(&out_exact.writer, arena, sel_exact, deadline, &cancel)));
+    try std.testing.expect(try writePriorToolResults(&out_exact.writer, arena, sel_exact, deadline, &cancel));
 
     var pushed_out_deep: [22]types.ChatMessage = undefined;
     pushed_out_deep[0] = .{ .role = .user, .author = .peer, .content = "early peer" };
@@ -3080,9 +3078,19 @@ test "omitted older ordinary tool results do not mark peer evidence incomplete" 
     pushed_out_deep[21] = .{ .role = .assistant, .tool_calls = &pending_call };
     const sel_deep = try selectPriorToolResults(arena, &pushed_out_deep, "c1");
     try std.testing.expect(sel_deep.older_entries_omitted);
-    try std.testing.expect(sel_deep.peer_evidence_omitted);
+    try std.testing.expect(!sel_deep.peer_evidence_omitted);
     var out_deep: std.Io.Writer.Allocating = .init(arena);
-    try std.testing.expect(!(try writePriorToolResults(&out_deep.writer, arena, sel_deep, deadline, &cancel)));
+    try std.testing.expect(try writePriorToolResults(&out_deep.writer, arena, sel_deep, deadline, &cancel));
+    try std.testing.expect(std.mem.find(u8, out_deep.written(), "early peer") != null);
+
+    var pushed_out_many_peers: [max_prior_tool_result_entries + 2]types.ChatMessage = undefined;
+    for (0..max_prior_tool_result_entries + 1) |i| {
+        pushed_out_many_peers[i] = .{ .role = .user, .author = .peer, .content = try arena.print("p{d}", .{i}) };
+    }
+    pushed_out_many_peers[max_prior_tool_result_entries + 1] = .{ .role = .assistant, .tool_calls = &pending_call };
+    const sel_many_peers = try selectPriorToolResults(arena, &pushed_out_many_peers, "c1");
+    try std.testing.expect(sel_many_peers.older_entries_omitted);
+    try std.testing.expect(sel_many_peers.peer_evidence_omitted);
 
     var pushed_out_child: [23]types.ChatMessage = undefined;
     pushed_out_child[0] = .{ .role = .user, .author = .child, .peer_tainted = true, .content = "tainted child" };
