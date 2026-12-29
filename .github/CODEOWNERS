@@ -12,6 +12,13 @@
 /src/gateway/ @fazxes
 /src/core/recovery/ @fazxes
 
+# Review changes to workflows, scripts, the version file, upgrade code, and the SDK.
+/.github/ @fazxes
+/scripts/ @fazxes
+/src/version.zig @fazxes
+/src/core/upgrade/ @fazxes
+/sdk/ @fazxes
+
 # Review changes to binary-size enforcement, split-opt rules, and the std TLS overlay.
 /build_std_tls.zig @fazxes
 /scripts/binary_size.py @fazxes

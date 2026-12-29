@@ -197,6 +197,7 @@ fn postCommitResolutionError(
             .reserved_provider_id,
             .unsupported_proxy,
             .refused_gateway_base_url,
+            .removed_review_model,
             => {},
         }
     }

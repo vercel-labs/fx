@@ -78,6 +78,7 @@ fn preparedDiffPayloadWithFullAllocator(
     full_alloc: Allocator,
     handoff: file_mutation.CommittedFileHandoff,
 ) !diff_mod.DiffEntryPayload {
+    const styles = ui_render.currentStyles();
     return diff_mod.formatFileChangePayload(
         alloc,
         full_alloc,
@@ -88,13 +89,13 @@ fn preparedDiffPayloadWithFullAllocator(
             .lifecycle_id = snapshot.lifecycle_id,
         } else null,
         .{
-            .added_fg = ui_render.diff_added_style,
-            .removed_fg = ui_render.diff_removed_style,
-            .context_fg = ui_render.dim_style,
-            .added_marker_fg = ui_render.diff_added_marker_style,
-            .removed_marker_fg = ui_render.diff_removed_marker_style,
-            .added_word = ui_render.diff_added_word_style,
-            .removed_word = ui_render.diff_removed_word_style,
+            .added_fg = styles.diff_added_style,
+            .removed_fg = styles.diff_removed_style,
+            .context_fg = styles.dim_style,
+            .added_marker_fg = styles.diff_added_marker_style,
+            .removed_marker_fg = styles.diff_removed_marker_style,
+            .added_word = styles.diff_added_word_style,
+            .removed_word = styles.diff_removed_word_style,
             .reset = ui_render.reset_style,
         },
     );
@@ -444,7 +445,7 @@ pub fn Bindings(comptime App: type) type {
         pub fn agentRuntimeDeps(app: *App, agent: *AppAgent) agent_runtime.AgentRuntimeDeps {
             var deps: agent_runtime.AgentRuntimeDeps = .{
                 .ctx = @ptrCast(agent),
-                .agent_stream_provider = if (comptime @hasDecl(App, "agentStreamProvider"))
+                .agent_stream_provider = if (comptime !@hasDecl(App, "providerSet") and @hasDecl(App, "agentStreamProvider"))
                     app.agentStreamProvider(agent)
                 else
                     agent_stream_provider.unavailable_provider,
@@ -610,9 +611,12 @@ pub fn Bindings(comptime App: type) type {
                 .note_steering_replaced_request = agentNoteSteeringReplacedRequest,
                 .report_usage = agentReportUsage,
                 .report_inner_tool_usage = agentReportInnerToolUsage,
-                .diff_marker_styles = .{
-                    .added = ui_render.diff_added_marker_style,
-                    .removed = ui_render.diff_removed_marker_style,
+                .diff_marker_styles = blk: {
+                    const styles = ui_render.currentStyles();
+                    break :blk .{
+                        .added = styles.diff_added_marker_style,
+                        .removed = styles.diff_removed_marker_style,
+                    };
                 },
             };
             if (comptime @hasDecl(App, "releaseAgentTerminalLease")) {
@@ -1180,7 +1184,7 @@ pub fn Bindings(comptime App: type) type {
             // Checked before any cached list is read, so a provider whose catalog
             // is not authoritative never rejects an override.
             if (comptime !@hasDecl(App, "providerSet")) return .no_catalog;
-            if (!app.providerSet().select(provider_runtime.providerOf(app, agent)).capabilities.authoritative_model_catalog) return .no_catalog;
+            if (!app.providerSet().select(provider_runtime.providerCopy(app, agent)).capabilities.authoritative_model_catalog) return .no_catalog;
             if (comptime @hasDecl(App, "resolveModelCapabilitiesForRequest")) {
                 // Wait a moment for a still-loading catalog so early delegation
                 // does not skip matching. Cancellation, and a catalog still
@@ -1253,7 +1257,7 @@ pub fn Bindings(comptime App: type) type {
                 return app.resolvedModelCapabilities(model);
             }
             if (comptime @hasDecl(App, "providerSet")) {
-                return app.providerSet().select(provider_runtime.providerOf(app, agent)).fallbackModelCapabilities(model);
+                return app.providerSet().select(provider_runtime.providerCopy(app, agent)).fallbackModelCapabilities(model);
             }
             return model_capabilities.capabilitiesForModel(model);
         }
@@ -1297,7 +1301,7 @@ pub fn Bindings(comptime App: type) type {
                 return app.resolvedModelCapabilities(model);
             }
             if (comptime @hasDecl(App, "providerSet")) {
-                return app.providerSet().select(provider_runtime.providerOf(app, agent)).fallbackModelCapabilities(model);
+                return app.providerSet().select(provider_runtime.providerCopy(app, agent)).fallbackModelCapabilities(model);
             }
             return model_capabilities.capabilitiesForModel(model);
         }
