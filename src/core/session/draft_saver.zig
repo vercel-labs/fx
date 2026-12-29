@@ -202,7 +202,7 @@ pub const Task = struct {
             if (old.remove) {
                 var taken: ?io_mod.TimedAdvisoryLock = null;
                 save(self.alloc, old.place, old.lock != null, &taken, .{ .text = "" }, self.max_bytes, self.now_ms, saved_session_lock_wait_ms, &self.cancel_lock) catch |err| {
-                    debug_trace.logf("draft", "event=old_remove_failed err={s}", .{@errorName(err)});
+                    debug_trace.logf("draft", "event=old_remove_failed err={t}", .{err});
                 };
                 if (taken) |*lock| lock.release();
             }
@@ -313,7 +313,7 @@ fn save(
 /// writes the folder's draft, which can be a good one.
 fn load(alloc: Allocator, dir: *io_mod.VerifiedDir, max_bytes: usize, now_ms: i64) !?draft_file.Kept {
     const loaded = draft_file.load(alloc, io_mod.getIo(), dir, max_bytes, now_ms) catch |err| {
-        debug_trace.logf("draft", "event=load_failed err={s}", .{@errorName(err)});
+        debug_trace.logf("draft", "event=load_failed err={t}", .{err});
         return err;
     };
     switch (loaded) {
@@ -583,7 +583,7 @@ pub const DraftSaver = struct {
         }
         const place = self.place orelse return;
         self.startTask(.{ .save = .{ .place = place, .text = text, .pastes = pastes, .inputs = inputs, .locked = self.lock != null } }, max_bytes, now_ms) catch |err| {
-            debug_trace.logf("draft", "event=save_not_started bytes={d} inputs={d} err={s}", .{ text.len, inputs.len, @errorName(err) });
+            debug_trace.logf("draft", "event=save_not_started bytes={d} inputs={d} err={t}", .{ text.len, inputs.len, err });
             self.failed_hash = self.seen_hash;
             return;
         };
@@ -639,7 +639,7 @@ pub const DraftSaver = struct {
         if (!self.ready or hashOf(last, pastes, inputs) == self.kept_hash) return;
         const wait_ms = exitLockWaitMs(handover_ms, io_mod.awakeMilliTimestamp());
         save(self.alloc, place, self.lock != null, &self.lock, .{ .text = last, .pastes = pastes, .inputs = inputs }, max_bytes, now_ms, wait_ms, null) catch |err| {
-            debug_trace.logf("draft", "event=exit_save_failed bytes={d} inputs={d} err={s}", .{ last.len, inputs.len, @errorName(err) });
+            debug_trace.logf("draft", "event=exit_save_failed bytes={d} inputs={d} err={t}", .{ last.len, inputs.len, err });
             self.kept_inputs.clearRetainingCapacity();
             return;
         };
@@ -758,7 +758,7 @@ pub const DraftSaver = struct {
     fn keepInputs(self: *DraftSaver, inputs: []const u64) void {
         self.kept_inputs.clearRetainingCapacity();
         self.kept_inputs.appendSlice(self.alloc, inputs) catch |err| {
-            debug_trace.logf("draft", "event=kept_inputs_unknown count={d} err={s}", .{ inputs.len, @errorName(err) });
+            debug_trace.logf("draft", "event=kept_inputs_unknown count={d} err={t}", .{ inputs.len, err });
             self.kept_inputs.clearRetainingCapacity();
         };
     }
@@ -791,7 +791,7 @@ pub const DraftSaver = struct {
                 if (task.lock) |lock| self.lock = lock;
                 task.lock = null;
                 if (task.failure) |err| {
-                    debug_trace.logf("draft", "event=save_failed bytes={d} inputs={d} err={s}", .{ write.text.len, write.inputs.len, @errorName(err) });
+                    debug_trace.logf("draft", "event=save_failed bytes={d} inputs={d} err={t}", .{ write.text.len, write.inputs.len, err });
                     // Another window made this new session's folder first and
                     // keeps it: this one neither shows nor writes it.
                     if (err == error.LockBusy) self.ready = false;
@@ -807,7 +807,7 @@ pub const DraftSaver = struct {
             .open => if (task.failure) |err| {
                 // Another window keeps this folder's draft, or it cannot be
                 // opened: this one neither shows nor writes it.
-                debug_trace.logf("draft", "event=open_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("draft", "event=open_failed err={t}", .{err});
             } else {
                 self.ready = true;
                 self.lock = task.lock;

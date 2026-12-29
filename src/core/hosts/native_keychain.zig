@@ -214,7 +214,7 @@ fn userDefaultKeychainAvailableForCommand(
         .limited(4096),
     ) catch |err| {
         if (err == error.Cancelled) return error.Cancelled;
-        debug_trace.logf("keychain", "availability failed step=spawn err={s}", .{@errorName(err)});
+        debug_trace.logf("keychain", "availability failed step=spawn err={t}", .{err});
         return error.KeychainReadFailed;
     };
     defer alloc.free(result.stdout);
@@ -306,7 +306,7 @@ fn containsService(service: []const u8) Error!host.SecretStorePresence {
     const account_len = std.math.cast(u32, account.len) orelse
         return error.KeychainReadFailed;
     var security = std.DynLib.open(security_framework_path) catch |err| {
-        debug_trace.logf("keychain", "presence failed step=open err={s}", .{@errorName(err)});
+        debug_trace.logf("keychain", "presence failed step=open err={t}", .{err});
         return error.KeychainReadFailed;
     };
     defer security.close();
@@ -384,13 +384,13 @@ pub fn loadFromChildWithTimeout(alloc: std.mem.Allocator, argv: []const []const 
                 return error.KeychainReplyTooLarge;
             },
             else => {
-                debug_trace.logf("keychain", "load failed step=spawn err={s}", .{@errorName(err)});
+                debug_trace.logf("keychain", "load failed step=spawn err={t}", .{err});
                 return error.KeychainReadFailed;
             },
         },
         .cancelled => return error.Cancelled,
         .unavailable => |err| {
-            debug_trace.logf("keychain", "load failed step=spawn err={s}", .{@errorName(err)});
+            debug_trace.logf("keychain", "load failed step=spawn err={t}", .{err});
             return error.KeychainReadFailed;
         },
     };
@@ -730,7 +730,7 @@ pub fn storeMcpHostCredentials(value: []const u8) Error!void {
 }
 
 fn writeFailed(step: []const u8, err: anyerror) Error {
-    debug_trace.logf("keychain", "store failed step={s} err={s}", .{ step, @errorName(err) });
+    debug_trace.logf("keychain", "store failed step={s} err={t}", .{ step, err });
     return error.KeychainWriteFailed;
 }
 
@@ -812,7 +812,7 @@ fn loadMcpValueMacControlled(
         .limited(max_mcp_credentials_bytes + 1),
     ) catch |err| {
         if (err == error.Cancelled) return error.Cancelled;
-        debug_trace.logf("keychain", "load failed step=native err={s}", .{@errorName(err)});
+        debug_trace.logf("keychain", "load failed step=native err={t}", .{err});
         return error.KeychainReadFailed;
     };
     defer alloc.free(result.stderr);
@@ -957,7 +957,7 @@ fn stopMcpStoreInput(
 ) void {
     watch.stop(select.io);
     std.posix.kill(pid, .KILL) catch |err| {
-        debug_trace.logf("keychain", "store write kill failed err={s}", .{@errorName(err)});
+        debug_trace.logf("keychain", "store write kill failed err={t}", .{err});
     };
     while (select.cancel()) |_| {}
 }
@@ -983,7 +983,7 @@ fn abandonMcpStore(
     };
     if (reaped) return;
     std.posix.kill(pid, .KILL) catch |err| {
-        debug_trace.logf("keychain", "store abandon kill failed err={s}", .{@errorName(err)});
+        debug_trace.logf("keychain", "store abandon kill failed err={t}", .{err});
     };
     while (std.c.waitpid(pid, null, 0) == -1) {
         if (std.posix.errno(-1) != .INTR) break;
@@ -1086,7 +1086,7 @@ fn deleteMcpValueMac(
     });
     keychain.end();
     const result = started catch |err| {
-        debug_trace.logf("keychain", "delete failed step=native err={s}", .{@errorName(err)});
+        debug_trace.logf("keychain", "delete failed step=native err={t}", .{err});
         return error.KeychainDeleteFailed;
     };
     defer alloc.free(result.stdout);
@@ -1122,7 +1122,7 @@ fn deleteServiceItem(
     });
     keychain.end();
     const result = started catch |err| {
-        debug_trace.logf("keychain", "delete failed step=spawn err={s}", .{@errorName(err)});
+        debug_trace.logf("keychain", "delete failed step=spawn err={t}", .{err});
         return error.KeychainDeleteFailed;
     };
     defer alloc.free(result.stdout);

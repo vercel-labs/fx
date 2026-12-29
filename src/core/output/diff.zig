@@ -1276,8 +1276,8 @@ pub fn formatFileChangePayload(
     ) catch |err| blk: {
         debug_trace.logf(
             "tool",
-            "committed file full diff formatting unavailable err={s}",
-            .{@errorName(err)},
+            "committed file full diff formatting unavailable err={t}",
+            .{err},
         );
         break :blk null;
     };
@@ -1335,8 +1335,8 @@ fn capturedFullDiff(
     return formatCapturedFullDiff(alloc, rows, lifecycle_id, styles) catch |err| {
         debug_trace.logf(
             "tool",
-            "persisted file full diff formatting unavailable err={s}",
-            .{@errorName(err)},
+            "persisted file full diff formatting unavailable err={t}",
+            .{err},
         );
         return null;
     };

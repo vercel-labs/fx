@@ -268,7 +268,7 @@ fn decodeSidecarOrFallback(alloc: Allocator, bytes: []const u8) !DisplayMetadata
     return decodeSidecar(alloc, bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            debug_trace.logf("session", "event=display_sidecar_invalid err={s}", .{@errorName(err)});
+            debug_trace.logf("session", "event=display_sidecar_invalid err={t}", .{err});
             return missingFallback(alloc);
         },
     };
@@ -288,7 +288,7 @@ pub fn readSidecarOrFallback(
     const bytes = io_mod.readOpenedRegularFileToEnd(alloc, &opened.file, opened.stat.size, max_sidecar_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            debug_trace.logf("session", "event=display_sidecar_unreadable err={s}", .{@errorName(err)});
+            debug_trace.logf("session", "event=display_sidecar_unreadable err={t}", .{err});
             return missingFallback(alloc);
         },
     };

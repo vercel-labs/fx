@@ -595,7 +595,7 @@ pub const Owner = struct {
         command: []const u8,
     ) NameCheck {
         const acquired = self.acquire(shell_path, cwd, control) catch |err| {
-            debug_trace.logf("core", "shell snapshot name check gave up err={s}", .{@errorName(err)});
+            debug_trace.logf("core", "shell snapshot name check gave up err={t}", .{err});
             return .unknown;
         };
         const lease = switch (acquired) {
@@ -647,7 +647,7 @@ pub const Owner = struct {
             .empty => {},
         }
         self.startCaptureLocked(shell_path, cwd) catch |err| {
-            debug_trace.logf("core", "shell snapshot capture could not start err={s}", .{@errorName(err)});
+            debug_trace.logf("core", "shell snapshot capture could not start err={t}", .{err});
             const fingerprint = currentFingerprint(shell_path, null);
             self.recordFailureLocked(shell_path, &fingerprint, .spawn_failed);
             return .full_startup;
@@ -947,7 +947,7 @@ fn captureWithShellChecked(request: CaptureRequest) !CaptureOutcome {
         request.cwd,
         &environment,
     ) catch |err| {
-        debug_trace.logf("core", "shell snapshot capture spawn failed err={s}", .{@errorName(err)});
+        debug_trace.logf("core", "shell snapshot capture spawn failed err={t}", .{err});
         return .{ .failed = .spawn_failed };
     };
     const child = &session.child;
@@ -957,7 +957,7 @@ fn captureWithShellChecked(request: CaptureRequest) !CaptureOutcome {
     defer if (command_runner.finishDetachedSession(&session)) |term| {
         traceSupervisorExit(supervisor_pid, term);
     } else |err| {
-        debug_trace.logf("core", "shell snapshot capture wait failed err={s}", .{@errorName(err)});
+        debug_trace.logf("core", "shell snapshot capture wait failed err={t}", .{err});
     };
 
     var payload: std.ArrayList(u8) = .empty;
@@ -979,7 +979,7 @@ fn captureWithShellChecked(request: CaptureRequest) !CaptureOutcome {
     parsePayload(generation, payload.items, &nonce) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.MissingSection, error.InvalidEntry => {
-            debug_trace.logf("core", "shell snapshot capture payload rejected err={s}", .{@errorName(err)});
+            debug_trace.logf("core", "shell snapshot capture payload rejected err={t}", .{err});
             generation.destroy();
             return .{ .failed = .incomplete };
         },
@@ -1039,7 +1039,7 @@ fn readPayload(
         if (now >= deadline) return .timed_out;
         const wait_ms: i32 = @intCast(@min(deadline - now, read_poll_ms));
         const outcome = poll_once.pollOnce(&fds, wait_ms) catch |err| {
-            debug_trace.logf("core", "shell snapshot capture poll failed err={s}", .{@errorName(err)});
+            debug_trace.logf("core", "shell snapshot capture poll failed err={t}", .{err});
             return .incomplete;
         };
         if (outcome != .ready) continue;
@@ -1057,8 +1057,8 @@ fn readPayload(
         }
         if (fds[0].revents == 0) continue;
         const read_len = std.posix.read(fd, &chunk) catch |err| {
-            debug_trace.logf("core", "shell snapshot capture stdout read failed err={s} payload_bytes={d}", .{
-                @errorName(err),
+            debug_trace.logf("core", "shell snapshot capture stdout read failed err={t} payload_bytes={d}", .{
+                err,
                 payload.items.len,
             });
             return .incomplete;

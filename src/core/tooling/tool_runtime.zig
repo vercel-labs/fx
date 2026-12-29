@@ -997,7 +997,7 @@ fn emitMcpProgress(raw_context: *anyopaque, progress: tool_mcp_runtime.Progress)
         .stdout,
         text,
     ) catch |err| {
-        debug_trace.logf("mcp", "failed to publish MCP progress err={s}", .{@errorName(err)});
+        debug_trace.logf("mcp", "failed to publish MCP progress err={t}", .{err});
     };
 }
 
@@ -1618,7 +1618,7 @@ const BridgeCallRow = struct {
             .words = words,
         };
         row.begin(ctx, arena, arguments_json) catch |err| {
-            debug_trace.logf("mcp-call", "request={s} row not shown err={s}", .{ request_id, @errorName(err) });
+            debug_trace.logf("mcp-call", "request={s} row not shown err={t}", .{ request_id, err });
             return null;
         };
         return row;
@@ -1648,7 +1648,7 @@ const BridgeCallRow = struct {
             tool_presentation.bridgeCallRowLabel(outcome);
         self.publisher.push(.{ .terminal = .{ .id = self.id, .outcome = .{ .kind = kind, .summary = summary } } }) catch |err| {
             // The worker's turn end closes a row whose end was lost.
-            debug_trace.logf("mcp-call", "request={s} row end not shown err={s}", .{ self.id.call_id, @errorName(err) });
+            debug_trace.logf("mcp-call", "request={s} row end not shown err={t}", .{ self.id.call_id, err });
         };
         self.publisher.saveBridgeCall(.{
             .call_id = self.shell_call_id,
@@ -1656,7 +1656,7 @@ const BridgeCallRow = struct {
             .tool = self.tool,
             .outcome = outcome,
         }) catch |err| {
-            debug_trace.logf("mcp-call", "request={s} row not saved err={s} dropped=saved_bridge_row", .{ self.id.call_id, @errorName(err) });
+            debug_trace.logf("mcp-call", "request={s} row not saved err={t} dropped=saved_bridge_row", .{ self.id.call_id, err });
         };
     }
 };
@@ -3488,8 +3488,8 @@ fn initCommandReplayCapture(
         if (policy == .required) return err;
         debug_trace.logf(
             "session",
-            "command replay capture initialization unavailable err={s}",
-            .{@errorName(err)},
+            "command replay capture initialization unavailable err={t}",
+            .{err},
         );
         return .{ .unavailable = true };
     };
@@ -3830,7 +3830,7 @@ fn executeSubagentProvider(
     }) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (err == error.Cancelled) return error.Cancelled;
-        debug_trace.logf("subagent", "host failure err={s}", .{@errorName(err)});
+        debug_trace.logf("subagent", "host failure err={t}", .{err});
         return subagentProviderRefusal(arena, .{ .host_failure = .internal });
     };
     return .{

@@ -172,8 +172,8 @@ fn traceUnavailable(
         "undo",
         "undo_unavailable",
         .{},
-        "kind={s} path={s} stage={s} error={s}",
-        .{ @tagName(op.kind), path, stage, @errorName(err) },
+        "kind={s} path={s} stage={s} error={t}",
+        .{ @tagName(op.kind), path, stage, err },
     );
 }
 
