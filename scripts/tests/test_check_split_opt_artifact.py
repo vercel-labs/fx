@@ -330,9 +330,11 @@ class CheckedInBaselineTests(unittest.TestCase):
     def test_checked_in_baseline_schema_and_values(self) -> None:
         data = csa.read_baseline(csa.DEFAULT_BASELINE)
         self.assertIn("aarch64-macos", data)
+        self.assertIn("aarch64-linux", data)
+        self.assertIn("x86_64-linux", data)
         entry = data["aarch64-macos"]
-        self.assertEqual(8_463_968, entry["max_binary_bytes"])
-        self.assertEqual(8.5, entry["max_hot_pct"])
+        self.assertEqual(8_398_432, entry["max_binary_bytes"])
+        self.assertEqual(8.43, entry["max_hot_pct"])
         self.assertEqual(["approval_review."], entry["allowed_zero_hot_rules"])
         self.assertIs(True, entry["require_compress_cold_rodata"])
         self.assertEqual(150, entry["max_rodata_excluded_explicit"])
@@ -344,12 +346,12 @@ class CheckedInBaselineTests(unittest.TestCase):
         self.assertEqual(65_536, entry["large_stack_frame_threshold_bytes"])
         self.assertEqual(
             {
-                "core.agent.runtime.orchestrator.processQueuedPromptLoop": 146_880,
-                "main.App.loopCollectFacts": 45_312,
+                "core.agent.runtime.orchestrator.processQueuedPromptLoop": 141_524,
+                "main.App.loopCollectFacts": 45_180,
             },
             entry["large_functions"],
         )
-        self.assertEqual({"pgso.overlaid_constants": 18_480}, entry["allowed_zero_blobs"])
+        self.assertEqual({"pgso.overlaid_constants": 18_288}, entry["allowed_zero_blobs"])
         for name in entry["large_stack_frames"]:
             self.assertNotIn("__func_", name)
         self.assertEqual([], csa.compare_baselines(data, data))
