@@ -9,10 +9,11 @@ import {
   fakeGatewaySse,
   shellQuote,
   startDynamicFakeGateway,
-  stripAnsi,
   tmuxAvailable,
   TmuxSession,
 } from "./tmux-helpers";
+
+const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "");
 
 process.env.FX_E2E_DISABLE_DOTENV = "1";
 
