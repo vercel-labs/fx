@@ -265,6 +265,7 @@ pub const State = struct {
         self.deleteInputRange(alloc, range);
         _ = self.insertion.edit.setCursor(range.start);
         self.insertion.insertSliceAssumeCapacity(alloc, replacement);
+        if (replacement.len == 0) self.insertion.entities.prunePeerMentions(alloc, self.insertion.edit.input.items);
         _ = self.insertion.edit.setCursor(cursor_after);
         self.insertion.input_limit_rejection.* = input_limit_rejection.clear();
     }

@@ -105,6 +105,7 @@ pub const State = struct {
         self.edit_history.reset(alloc);
         self.vertical_navigation.reset();
         self.history_nav.deinit(alloc);
+        self.entities.clearPeerMentions(alloc);
         self.entities.discardPendingAutoSeparator();
     }
 
@@ -138,9 +139,11 @@ pub const State = struct {
         }
         const existing = self.edit.input.items;
         if (existing.len + separator.len + text.len > max_bytes) return false;
+        const prev_len = existing.len;
         const joined = try std.mem.concat(alloc, u8, &.{ existing, separator, text });
         defer alloc.free(joined);
         try self.edit.setText(alloc, joined);
+        self.entities.reconcilePeerMentions(alloc, joined[0..prev_len], self.edit.input.items);
         self.edit_history.reset(alloc);
         self.vertical_navigation.reset();
         self.entities.discardPendingAutoSeparator();

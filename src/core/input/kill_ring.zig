@@ -628,6 +628,7 @@ fn deleteInputRange(
     active.entities.discardPendingAutoSeparator();
     active.entities.adjustForDelete(alloc, start, end);
     std.debug.assert(active.edit.deleteTextRange(start, end));
+    active.entities.prunePeerMentions(alloc, active.edit.input.items);
     active.input_limit_rejection.* = input_limit_rejection.clear();
 }
 
@@ -642,6 +643,7 @@ fn insertInputSliceAssumeCapacity(
     active.entities.convertSkillTokenContaining(alloc, insert_start);
     active.edit.insertSliceAssumeCapacity(bytes);
     active.entities.shiftForInsert(alloc, insert_start, bytes.len);
+    active.entities.prunePeerMentions(alloc, active.edit.input.items);
     active.picker.reconcileInlinePickerAfterEdit(active.edit);
     active.picker.resetActiveCompletionIndex();
 }
@@ -808,4 +810,64 @@ test "delete ranges expand registered entities and reject cross-line spans" {
         .{ .start = 10, .cursor = 11, .end = 20 },
         .{ .start = 11, .end = 12 },
     ) == null);
+}
+
+test "kill ring edits prune peer mentions after trailing yank and trailing delete" {
+    const experiment_build = @import("../config/experiment_build.zig");
+    const host_target = @import("../hosts/target.zig");
+    if (comptime !experiment_build.native or host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var state: State = .{};
+    defer state.deinit(alloc);
+    var edit: editor_state.State = .{};
+    defer edit.deinit(alloc);
+    var entities: registered_entities.State = .{};
+    defer entities.deinit(alloc);
+    var picker: picker_state.State = .{};
+    defer picker.deinit(alloc);
+    var vertical_intent: vertical_navigation.State = .{};
+    var limit_rejection: input_limit_rejection.State = .{ .owner = .composer };
+    const active = ActiveComposer{
+        .edit = &edit,
+        .entities = &entities,
+        .picker = &picker,
+        .vertical_navigation = &vertical_intent,
+        .input_limit_rejection = &limit_rejection,
+        .images = null,
+    };
+
+    // Yanking a handle character right after `@calm-fox` turns it into
+    // `@calm-fox2` and must immediately drop the peer mention binding.
+    try edit.setText(alloc, "@calm-fox");
+    edit.cursor = "@calm-fox".len;
+    try std.testing.expect(try entities.bindPeerMention(alloc, .{
+        .start = 0,
+        .len = "@calm-fox".len,
+        .relation = .peer,
+        .id = "peer-1",
+        .label = "calm-fox",
+    }));
+    try state.text.appendSlice(alloc, "2");
+    try std.testing.expectEqual(YankResult{ .inserted = 0 }, try state.yank(alloc, active, 1, 4096));
+    try std.testing.expectEqualStrings("@calm-fox2", edit.input.items);
+    try std.testing.expectEqual(@as(usize, 0), entities.peerMentionsSlice().len);
+
+    // Deleting the separator between `@calm-fox` and `bar` joins them into
+    // `@calm-foxbar` and must drop the binding too.
+    try edit.setText(alloc, "@calm-fox bar");
+    edit.cursor = "@calm-fox".len;
+    try std.testing.expect(try entities.bindPeerMention(alloc, .{
+        .start = 0,
+        .len = "@calm-fox".len,
+        .relation = .peer,
+        .id = "peer-1",
+        .label = "calm-fox",
+    }));
+    const bounds = lineBounds(edit.input.items, edit.cursor);
+    try std.testing.expect(try state.deleteRange(alloc, active, bounds, .{
+        .start = "@calm-fox".len,
+        .end = "@calm-fox ".len,
+    }));
+    try std.testing.expectEqualStrings("@calm-foxbar", edit.input.items);
+    try std.testing.expectEqual(@as(usize, 0), entities.peerMentionsSlice().len);
 }
