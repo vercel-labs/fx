@@ -689,6 +689,16 @@ test "std_cert_der_bounds: TLS 1.2 handshake rejects malformed peer DER and mism
         try appendTls12Record(&wire, alloc, 0x0e, "");
         try std.testing.expectError(error.InvalidEncoding, runInMemoryTls12(alloc, wire.items, &bundle, .no_verification, now_sec));
     }
+
+    // 5. Duplicate Certificate handshake messages are rejected in both .certificate and .trust_chain_established states.
+    for ([_]bool{ false, true }) |send_valid_first| {
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(alloc);
+        try appendTls12Record(&wire, alloc, 0x02, &server_hello);
+        if (send_valid_first) try appendCert(&wire, alloc, rsa_ca) else try appendTls12Record(&wire, alloc, 0x0b, "\x00\x00\x00");
+        try appendCert(&wire, alloc, rsa_ca);
+        try std.testing.expectError(error.TlsUnexpectedMessage, runInMemoryTls12(alloc, wire.items, &bundle, .no_verification, now_sec));
+    }
 }
 
 test "std_cert_der_bounds: fixed-seed mutations never panic std Certificate parsers" {
@@ -1046,5 +1056,63 @@ test "std_rsa_min_bits: fixed-seed modulus bit lengths obey the 2048-bit floor" 
         const bits = rand.intRangeAtMost(usize, 2, 4096);
         rand.bytes(buf[0 .. (bits + 7) / 8]);
         try RsaMinBitsTest.checkModulus(&trace, RsaMinBitsTest.makeOddModulus(&buf, bits), bits);
+    }
+}
+
+fn checkPssModBitsCase(comptime len: usize, mod: [len]u8, sig: [len]u8, allow_invalid_key: bool) !void {
+    const rsa = Certificate.rsa;
+    const key = rsa.PublicKey.fromBytes(&.{ 0x01, 0x00, 0x01 }, &mod) catch |err| {
+        if (allow_invalid_key and err == error.CertificatePublicKeyInvalid) return;
+        return err;
+    };
+    inline for (.{ std.crypto.hash.sha2.Sha256, std.crypto.hash.sha2.Sha384, std.crypto.hash.sha2.Sha512 }) |Hash| {
+        try std.testing.expectError(
+            error.InvalidSignature,
+            rsa.PSSSignature.concatVerify(len, &sig, &.{"tls-pss"}, key, Hash),
+        );
+    }
+}
+
+test "std_cert_der_bounds: RSA-PSS rejects mod_bits % 8 == 1 keys without panicking" {
+    inline for (.{ .{ 384, false }, .{ 512, false }, .{ 256, true } }) |entry| {
+        const len = entry[0];
+        var mod: [len]u8 = @splat(0);
+        mod[0] = 0x01;
+        mod[len - 1] = 0x01;
+        // sig = 1 decrypts to 1 (em_dec[0] == 0); sig = n - 1 decrypts to n - 1 (em_dec[0] == 1).
+        var sig_one: [len]u8 = @splat(0);
+        sig_one[len - 1] = 1;
+        var sig_neg_one = mod;
+        sig_neg_one[len - 1] -= 1;
+        try checkPssModBitsCase(len, mod, sig_one, entry[1]);
+        try checkPssModBitsCase(len, mod, sig_neg_one, entry[1]);
+    }
+    var mod_3065: [384]u8 = @splat(0x55);
+    mod_3065[0] = 0x01;
+    const key_3065 = try Certificate.rsa.PublicKey.fromBytes(&.{ 0x01, 0x00, 0x01 }, &mod_3065);
+    const short_sig: [256]u8 = @splat(0);
+    try std.testing.expectError(
+        error.InvalidSignature,
+        Certificate.rsa.PSSSignature.concatVerify(256, &short_sig, &.{"x"}, key_3065, std.crypto.hash.sha2.Sha256),
+    );
+}
+
+test "std_cert_der_bounds: fixed-seed RSA-PSS signatures across modulus widths never panic" {
+    var prng = std.Random.DefaultPrng.init(0x20261229);
+    const rand = prng.random();
+    inline for (.{ .{ 256, true }, .{ 384, false }, .{ 512, false } }) |entry| {
+        const len = entry[0];
+        for ([_]u8{ 0x01, 0x02, 0x80, 0xff }) |first| {
+            for (0..4) |_| {
+                var mod: [len]u8 = undefined;
+                var sig: [len]u8 = undefined;
+                rand.bytes(&mod);
+                rand.bytes(&sig);
+                mod[0] = first;
+                mod[len - 1] |= 1;
+                sig[0] = if (first == 0x01) 0x00 else rand.uintLessThan(u8, first);
+                try checkPssModBitsCase(len, mod, sig, entry[1]);
+            }
+        }
     }
 }
