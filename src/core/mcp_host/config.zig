@@ -152,11 +152,21 @@ fn maskHeaderArg(arena: Allocator, arg: []const u8) Allocator.Error![]const u8 {
     return url_reader.maskForDisplay(arena, arg);
 }
 
+fn isHeaderFlag(arg: []const u8) bool {
+    return std.mem.eql(u8, arg, "-H") or std.mem.eql(u8, arg, "--header");
+}
+
 fn maskArg(arena: Allocator, arg: []const u8, next_mask: *NextMask) Allocator.Error![]const u8 {
     switch (next_mask.*) {
         .value => {
-            next_mask.* = .none;
-            if (arg.len > 0 and arg[0] != '-') return text_utils.redaction_marker;
+            if (isHeaderFlag(arg)) {
+                next_mask.* = .header;
+            } else if (arg.len > 0 and arg[0] == '-' and std.mem.findScalar(u8, arg, '=') == null) {
+                next_mask.* = .value;
+            } else {
+                next_mask.* = .none;
+            }
+            return text_utils.redaction_marker;
         },
         .header => {
             next_mask.* = .none;
@@ -165,7 +175,7 @@ fn maskArg(arena: Allocator, arg: []const u8, next_mask: *NextMask) Allocator.Er
         .none => {},
     }
     if (arg.len > 0 and arg[0] == '-') {
-        if (std.mem.eql(u8, arg, "-H") or std.mem.eql(u8, arg, "--header")) {
+        if (isHeaderFlag(arg)) {
             next_mask.* = .header;
             return arg;
         }
@@ -175,7 +185,7 @@ fn maskArg(arena: Allocator, arg: []const u8, next_mask: *NextMask) Allocator.Er
         if (std.mem.findScalar(u8, arg, '=')) |eq| {
             const flag = arg[0..eq];
             const val = arg[eq + 1 ..];
-            if (std.mem.eql(u8, flag, "--header") or std.mem.eql(u8, flag, "-H")) {
+            if (isHeaderFlag(flag)) {
                 return fmt_rt.allocPrint(arena, "{s}={s}", .{ flag, try maskHeaderArg(arena, val) });
             }
             if (isSecretFlagName(flag)) {
@@ -784,7 +794,18 @@ test "maskedCommandLine masks secret flags, headers, URLs, and tokens before joi
         .{ .cmd = "./docs-v2.py", .args = &.{}, .want = "./docs-v2.py" },
         .{ .cmd = "${WORKSPACE_MCP_COMMAND}", .args = &.{"${WORKSPACE_MCP_FIXTURE}"}, .want = "'${WORKSPACE_MCP_COMMAND}' '${WORKSPACE_MCP_FIXTURE}'" },
         .{ .cmd = "npx", .args = &.{ "pkg", "--", "--token", "tok_test_DD" }, .want = "npx pkg -- --token [redacted]" },
-        .{ .cmd = "node", .args = &.{ "--auth", "--port", "3", "--auth", "--token", "tok_test_CHAIN" }, .want = "node --auth --port 3 --auth --token [redacted]" },
+        .{ .cmd = "node", .args = &.{ "--auth", "--port", "3" }, .want = "node --auth [redacted] [redacted]" },
+        .{ .cmd = "node", .args = &.{ "--auth", "--token", "tok_test_CHAIN" }, .want = "node --auth [redacted] [redacted]" },
+        .{ .cmd = "node", .args = &.{ "--token", "-tok_test_D1" }, .want = "node --token [redacted]" },
+        .{ .cmd = "node", .args = &.{ "--token", "--tok_test_D2" }, .want = "node --token [redacted]" },
+        .{ .cmd = "node", .args = &.{ "--token", "=tok_test_EQ", "--port", "3" }, .want = "node --token [redacted] --port 3" },
+        .{ .cmd = "node", .args = &.{ "--token", "", "--port", "3" }, .want = "node --token [redacted] --port 3" },
+        .{ .cmd = "node", .args = &.{ "--token", "--", "-tok_test_DD" }, .want = "node --token [redacted] [redacted]" },
+        .{ .cmd = "node", .args = &.{ "--token", "-H", "Authorization: Bearer tok_test_H" }, .want = "node --token [redacted] 'Authorization: [redacted]'" },
+        .{ .cmd = "node", .args = &.{ "--token", "-HAuthorization:tok_test_HA" }, .want = "node --token [redacted]" },
+        .{ .cmd = "node", .args = &.{ "--token", "--api-key=tok_test_KV", "--port", "3" }, .want = "node --token [redacted] --port 3" },
+        .{ .cmd = "node", .args = &.{ "--token", "-tok_test_D1", "--port", "3" }, .want = "node --token [redacted] [redacted] [redacted]" },
+        .{ .cmd = "node", .args = &.{ "--token", "tok_test_PLAIN", "--port", "3" }, .want = "node --token [redacted] --port 3" },
         .{ .cmd = "env", .args = &.{ "API_KEY=tok_test_ENV", fake_gh, "https://api.example/mcp?token=tok_test_U1&api-key=tok_test_U2&q=1", "--url=https://api.example/mcp?api-key=tok_test_U3" }, .want = "env API_KEY=[redacted] [redacted] 'https://api.example/mcp?token=[redacted]&api-key=[redacted]&q=1' --url=https://api.example/mcp?api-key=[redacted]" },
     };
     for (cases) |c| {
@@ -810,6 +831,7 @@ test "maskedCommandLine fuzz never leaks seeded secret sentinels across flags an
     const prefixes = [_][]const u8{ "", "api-", "x-", "my_", "proxy-" };
     const suffixes = [_][]const u8{ "", "-id", "_val", "-header", "" };
     const hdr_names = [_][]const u8{ "Authorization", "Proxy-Authorization", "X-Api-Key", "X-Auth-Token", "X-Secret-Key", "X-Credential" };
+    const val_prefixes = [_][]const u8{ "", "-", "--", "=" };
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     for (0..300) |iter| {
@@ -828,10 +850,10 @@ test "maskedCommandLine fuzz never leaks seeded secret sentinels across flags an
         if (rand.boolean()) try args.appendSlice(a, &.{ "--port", "3" });
         if (rand.boolean()) try args.appendSlice(a, &.{ "--max-tokens", "100" });
         if (rand.boolean()) try args.append(a, "--");
-        switch (iter % 5) {
-            0 => try args.appendSlice(a, &.{ raw_flag, sentinel }),
+        switch (iter % 6) {
+            0 => try args.appendSlice(a, &.{ raw_flag, try fmt_rt.allocPrint(a, "{s}{s}", .{ val_prefixes[rand.uintLessThan(usize, val_prefixes.len)], sentinel }) }),
             1 => {
-                const dash: []const u8 = if (rand.boolean()) "-" else "";
+                const dash = val_prefixes[rand.uintLessThan(usize, 3)];
                 try args.append(a, try fmt_rt.allocPrint(a, "{s}={s}{s}", .{ raw_flag, dash, sentinel }));
             },
             2 => {
@@ -849,9 +871,15 @@ test "maskedCommandLine fuzz never leaks seeded secret sentinels across flags an
                 const hdr = hdr_names[rand.uintLessThan(usize, hdr_names.len)];
                 try args.append(a, try fmt_rt.allocPrint(a, "-H{s}:{s}", .{ hdr, sentinel }));
             },
+            5 => if (rand.boolean())
+                try args.appendSlice(a, &.{ raw_flag, "", "--port", "3" })
+            else
+                try args.appendSlice(a, &.{ raw_flag, "--secret", try fmt_rt.allocPrint(a, "{s}{s}", .{ val_prefixes[rand.uintLessThan(usize, val_prefixes.len)], sentinel }) }),
             else => unreachable,
         }
         const got = try maskedCommandLine(a, "node", args.items);
         try testing.expect(std.mem.find(u8, got, sentinel) == null);
+        try testing.expect(std.mem.find(u8, got, "tok_fuzz_") == null);
+        try testing.expect(std.mem.find(u8, got, text_utils.redaction_marker) != null);
     }
 }

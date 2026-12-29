@@ -3823,6 +3823,7 @@ describe("fx mcp leading-dash and empty server names", () => {
           },
           longcli: { command: "./docs.py", args: ["--pad", "b".repeat(210), "--token=tok_test_STRADDLE_ARG_SECRET"] },
           longcli2: { command: "./docs.py", args: ["--pad", "b".repeat(210), "--token", "tok_test_STRADDLE_TWOARG"] },
+          dash: { command: "./docs.py", args: ["--token", "-tok_test_DASH", "--secret", "--tok_test_DDASH", "--api-key", "=tok_test_EQ", "--password", ""] },
           plain: { command: "./docs-v2.py" },
           web: { type: "http", url: "https://web.example/mcp" },
         },
@@ -3835,6 +3836,8 @@ describe("fx mcp leading-dash and empty server names", () => {
     for (const [args, want] of [
       [["mcp", "show", "cli2"], "--token [redacted]"],
       [["mcp", "show", "--json", "cli2"], "'X-Api-Key: [redacted]'"],
+      [["mcp", "show", "dash"], "--password [redacted]"],
+      [["mcp", "show", "--json", "dash"], "--password [redacted]"],
       [["mcp", "show", "api"], "https://api.example/mcp?token=[redacted]&api-key=[redacted]&q=1"],
       [["mcp", "show", "--json", "api"], "https://api.example/mcp?token=[redacted]&api-key=[redacted]&q=1"],
     ] as const) {
@@ -3859,6 +3862,11 @@ describe("fx mcp leading-dash and empty server names", () => {
     expect(one.stdout).toBe("Approved api, which connects to: https://api.example/mcp?token=[redacted]&api-key=[redacted]&q=1\n");
     expect(one.stdout + one.stderr).not.toContain("tok_test");
 
+    const oneDash = await runFx(["mcp", "approve", "dash"], { cwd: c.workspace, env, timeoutMs: 20_000 });
+    expect(oneDash.code, `trace=${trace}`).toBe(0);
+    expect(oneDash.stdout).toContain("--password [redacted]");
+    expect(oneDash.stdout + oneDash.stderr).not.toContain("tok_test");
+
     const all = await runFx(["mcp", "approve", "--all"], { cwd: c.workspace, env, timeoutMs: 20_000 });
     expect(all.code, `trace=${trace}`).toBe(0);
     expect(all.stdout).toContain("Approved cli, which runs: ./docs.py --token=[redacted]\n");
@@ -3877,6 +3885,7 @@ describe("fx mcp leading-dash and empty server names", () => {
     const env = { ...c.env, FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "mcp" };
     const stems = ["token", "api-key", "secret", "password", "passwd", "auth", "credential"];
     const headers = ["Authorization", "Proxy-Authorization", "X-Api-Key", "X-Auth-Token", "X-Credential"];
+    const valPrefixes = ["", "-", "--", "="];
     for (let s = 1; s <= 20; s += 1) {
       let seed = (0x20261228 + s * 0x9e3779b1) >>> 0;
       const next = () => {
@@ -3889,21 +3898,29 @@ describe("fx mcp leading-dash and empty server names", () => {
       const stem = stems[next() % stems.length]!;
       const hdr = headers[next() % headers.length]!;
       const casedFlag = Array.from(`--${stem}`, (ch, idx) => (idx >= 2 && (next() & 1) === 1 ? ch.toUpperCase() : ch)).join("");
-      const kind = s % 5;
-      const args: string[] = [];
+      const kind = s % 6;
+      const args: string[] = ["--port", String(s)];
       if ((next() & 1) === 1) args.push("--max-tokens", "100");
       if ((next() & 1) === 1) args.push("--");
-      if (kind === 0) args.push(casedFlag, sentinel);
-      else if (kind === 1) args.push(`${casedFlag}=${(next() & 1) === 1 ? "-" : ""}${sentinel}`);
+      let expectEmptyRedacted = false;
+      if (kind === 0) args.push(casedFlag, `${valPrefixes[Math.floor(s / 6) % valPrefixes.length]}${sentinel}`);
+      else if (kind === 1) args.push(`${casedFlag}=${valPrefixes[next() % 3]}${sentinel}`);
       else if (kind === 2) args.push((next() & 1) === 1 ? "-H" : "--header", `${hdr}: Bearer ${sentinel}`);
       else if (kind === 3) args.push(`${(next() & 1) === 1 ? "--header" : "-H"}=${hdr}: ${sentinel}`);
-      else args.push(`-H${hdr}:${sentinel}`);
+      else if (kind === 4) args.push(`-H${hdr}:${sentinel}`);
+      else if (Math.floor(s / 6) % 2 === 0) args.push(casedFlag, "--secret", `${valPrefixes[next() % valPrefixes.length]}${sentinel}`);
+      else {
+        args.push(casedFlag, "", "--watch");
+        expectEmptyRedacted = true;
+      }
       writeFileSync(c.projectPath, JSON.stringify({ mcpServers: { s: { command: "./docs.py", args } } }));
       const shown = await runFx(["mcp", "show", "--json", "s"], { cwd: c.workspace, env, timeoutMs: 20_000 });
       expect(shown.code, `seed=${s} kind=${kind} trace=${trace}`).toBe(1);
       expect(shown.stdout + shown.stderr, `seed=${s} kind=${kind}`).not.toContain(sentinel);
       const parsed = JSON.parse(shown.stdout) as { command: string };
       expect(parsed.command, `seed=${s} kind=${kind}`).not.toContain(sentinel);
+      expect(parsed.command, `seed=${s} kind=${kind}`).toContain("[redacted]");
+      if (expectEmptyRedacted) expect(parsed.command, `seed=${s} kind=${kind}`).toContain(`${casedFlag} [redacted] --watch`);
       const listed = await runFx(["mcp", "list", "--json"], { cwd: c.workspace, env, timeoutMs: 20_000 });
       expect(listed.code, `seed=${s} kind=${kind}`).toBe(0);
       expect(listed.stdout + listed.stderr, `seed=${s} kind=${kind}`).not.toContain(sentinel);
