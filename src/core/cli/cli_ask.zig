@@ -3296,6 +3296,12 @@ fn maybeStartAskTitleTask(
     const excerpt = session_title_generation.promptExcerpt(prompt) orelse return null;
     // A custom connection may need no key; its adapter checks the one it gets.
     if (ctx.credential_source != .host_managed and ctx.credential_source != .configured and ctx.api_key.len == 0) return null;
+    if (auth_runtime.SharedSignIn.forSource(ctx.credential_source, ctx.account_id, ctx.gateway_team)) |sign_in| {
+        if (!auth_runtime.requestPathCredentialVerifiedRecently(sign_in.source)) {
+            var stored = (auth_runtime.readStoredCredential(ctx.alloc, sign_in) catch return null) orelse return null;
+            stored.deinit(ctx.alloc);
+        }
+    }
     const task = session_title_generation.Task.create(.{
         .session_id = session_id,
         .model = title_model,

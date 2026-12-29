@@ -8975,6 +8975,47 @@ test "request-path fx_login stamp avoids repeated keychain reads until bumpAuthS
     try t.expect(!session_presence.fxLoginSignedOutSinceVerified());
 }
 
+test "request-path fx_login stamp skips keychain read and refresh across unrelated profile writes" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    resetStamps();
+    defer resetStamps();
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    home.tmp.dir.createDir(t.io, ".fx", .fromMode(0o700)) catch {};
+    const login = "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
+        "\"access_token\":\"kc-tok-1\",\"refresh_token\":\"refresh\",\"expires_at_ms\":4102444800000," ++
+        "\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_fixture\"}";
+    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc };
+    defer keychain.deinit();
+    keychain.install();
+    defer oauth_session.FakeOAuthKeychain.uninstall();
+    try oauth_session.seedLoginForTest(alloc, &keychain, login);
+    const base_loads = keychain.load_calls;
+    var tr: RevocationTestTransport = .{ .accept = false };
+    var first = (try refreshRequestPathCredentialAt(tr.provider(), alloc, .fx_login, .if_needed, null, null, 100)).?;
+    defer first.deinit(alloc);
+    try t.expectEqualStrings("kc-tok-1", first.token);
+    try t.expectEqual(base_loads + 1, keychain.load_calls);
+    try t.expectEqual(@as(usize, 0), tr.calls.load(.seq_cst));
+    // Unrelated writes and lock files bump `.fx` mtime/ctime without changing its inode.
+    try home.tmp.dir.writeFile(t.io, .{ .sub_path = ".fx/history.jsonl", .data = "{\"prompt\":\"hi\"}\n" });
+    try home.tmp.dir.createDirPath(t.io, ".fx/model-catalog");
+    try home.tmp.dir.writeFile(t.io, .{ .sub_path = ".fx/model-catalog/catalog.json", .data = "{}" });
+    try home.tmp.dir.writeFile(t.io, .{ .sub_path = ".fx/model-catalog.json", .data = "{}" });
+    try home.tmp.dir.writeFile(t.io, .{ .sub_path = ".fx/auth.lock", .data = "", .flags = .{ .permissions = .fromMode(0o600) } });
+    try t.expect((try refreshRequestPathCredentialAt(tr.provider(), alloc, .fx_login, .if_needed, null, null, 5_100)) == null);
+    try t.expectEqual(base_loads + 1, keychain.load_calls);
+    try t.expectEqual(@as(usize, 0), tr.calls.load(.seq_cst));
+    // An auth stamp bump invalidates immediately and forces one Keychain reload with no refresh.
+    session_presence.bumpAuthStamp(false);
+    var second = (try refreshRequestPathCredentialAt(tr.provider(), alloc, .fx_login, .if_needed, null, null, 5_200)).?;
+    defer second.deinit(alloc);
+    try t.expectEqual(base_loads + 2, keychain.load_calls);
+    try t.expectEqual(@as(usize, 0), tr.calls.load(.seq_cst));
+}
+
 test "fuzz cross-process fx_login stamp, logout, and keychain load count" {
     const t = std.testing;
     const alloc = t.allocator;
