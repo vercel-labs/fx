@@ -10,6 +10,7 @@ import {
   runFx,
 } from "../evals/eval-helpers";
 import { waitForCondition } from "./fixtures/shared-helpers";
+import { runSubagentCancelScenario } from "./deferred-shell-helpers";
 import { bunSpawnFx, spawnFx } from "./fx-spawn";
 import { LineQueue } from "./line-queue";
 import { childLines, committedRootTurns, rebuildLog, rootSessionIds } from "./saved-sessions";
@@ -870,6 +871,50 @@ describe("subagent failure diagnostics and post-failure/post-recovery summary (h
       expect(observedReports.some((r) => r.agent === "cancelme")).toBe(false);
     },
     TIMEOUT,
+  );
+
+  test(
+    "fx ask subagent stop terminates timeout-yielded shell command",
+    () => runSubagentCancelScenario({ tag: "ask-stop", surface: "ask", cancelAction: "stop", childYieldMs: 200, sibling: "none" }),
+    TIMEOUT,
+  );
+
+  test(
+    "subagent cancel timeout-yielded shell command isolation across seeded ask and ACP trials",
+    async () => {
+      const SEED = 0x2f81_b309;
+      let state = SEED >>> 0;
+      const next = () => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+      const siblings = ["none", "parent", "peer"] as const;
+      const trials = Array.from({ length: 8 }, (_, index) => ({
+        tag: `sc-fuzz-${index}`,
+        surface: next() < 0.5 ? ("ask" as const) : ("acp" as const),
+        cancelAction: next() < 0.5 ? ("stop" as const) : ("close" as const),
+        childYieldMs: next() < 0.35 ? 0 : 150 + Math.floor(next() * 101),
+        sibling: siblings[Math.floor(next() * siblings.length)]!,
+      }));
+      expect(new Set(trials.map((t) => t.surface)).size).toBe(2);
+      expect(new Set(trials.map((t) => t.cancelAction)).size).toBe(2);
+      expect(trials.some((t) => t.childYieldMs === 0) && trials.some((t) => t.childYieldMs > 0)).toBe(true);
+      expect(new Set(trials.map((t) => t.sibling)).size).toBe(3);
+      for (let i = 0; i < trials.length; i += 2) {
+        const results = await Promise.allSettled(
+          trials.slice(i, i + 2).map((trial) =>
+            runSubagentCancelScenario(trial).catch((err) => {
+              throw new Error(`seed=0x${SEED.toString(16)} trial=${JSON.stringify(trial)}: ${err instanceof Error ? err.message : String(err)}`);
+            }),
+          ),
+        );
+        const failed = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
+        if (failed) throw failed.reason;
+      }
+    },
+    TIMEOUT * 2,
   );
 
   test("B10e: expectSummaryNext rejects negated phrasing", () => {

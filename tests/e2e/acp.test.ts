@@ -30,6 +30,7 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { FX_BIN, fxChildEnv, HAS_API_KEY, makeSkillFixtureRoot, pinnedClientVersions, REPO_ROOT, runFx, runTeardownSync } from "../evals/eval-helpers";
 import { waitForPath } from "./fixtures/shared-helpers";
+import { runSubagentCancelScenario } from "./deferred-shell-helpers";
 import {
   AUTO_EXA_ACP_WITHOUT_QUESTIONS_SERIALIZED_TOOL_NAMES,
   AUTO_EXA_WITHOUT_QUESTIONS_SERIALIZED_TOOL_NAMES,
@@ -29210,6 +29211,12 @@ describe("acp: model-independent", () => {
       TIMEOUT * 2,
     );
   }
+
+  test(
+    "ACP subagent stop terminates timeout-yielded shell command while server stays alive",
+    () => runSubagentCancelScenario({ tag: "acp-stop", surface: "acp", cancelAction: "stop", childYieldMs: 200, sibling: "none" }),
+    TIMEOUT,
+  );
 
   // Two subagents are inside shell commands when stdin closes. The subagents are joined one after the other, and
   // the first one's slot must stay alive until the second one's thread has ended: that thread reads every slot

@@ -2,10 +2,13 @@ import { expect } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, cleanupIsolatedTestHome, createIsolatedTestHome, runFx } from "../evals/eval-helpers";
+import { FX_BIN, cleanupIsolatedTestHome, createIsolatedTestHome, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { waitForCondition } from "./fixtures/shared-helpers";
+import { spawnFx } from "./fx-spawn";
+import { LineQueue } from "./line-queue";
 import { processAlive } from "./process-alive";
 import { endedLogLines, onlySessionId, rootSessionIds, savedSession, savedToolCallIds, savedToolResults } from "./saved-sessions";
-import { FAKE_GATEWAY_MODEL, TmuxSession, fakeGatewaySse, shellQuote, type startDynamicFakeGateway, type startFakeGateway } from "./tmux-helpers";
+import { FAKE_GATEWAY_MODEL, TmuxSession, fakeGatewayFinalText, fakeGatewaySse, heldFakeGatewayFinalText, shellQuote, startDynamicFakeGateway, type startFakeGateway } from "./tmux-helpers";
 import { contentText, stripCarriedContextNotes } from "./tool-result-json";
 
 export const TIMEOUT = 30_000;
@@ -185,4 +188,135 @@ export async function saveScreen(name: string, s: TmuxSession): Promise<void> {
   if (!dir) return;
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, `${name}.txt`), await s.capturePane());
+}
+
+export type SubagentCancelOptions = { tag: string; surface: "ask" | "acp"; cancelAction: "stop" | "close"; childYieldMs: number; sibling: "none" | "parent" | "peer" };
+
+const isNamedSubagent = (raw: string, name: string): boolean => {
+  try { return (JSON.parse(raw).prompt ?? []).some((m: any) => (m?.role === "system" || m?.role === "user") && contentText(m.content).includes(`You are the subagent "${name}"`)); }
+  catch { return false; }
+};
+
+export async function runSubagentCancelScenario(opts: SubagentCancelOptions): Promise<void> {
+  const f = createFixture(opts.tag);
+  writeFileSync(join(f.home, ".fx", "settings.json"), '{"session_titles":false}\n');
+  const livePids: number[] = [];
+  const held = { worker: heldFakeGatewayFinalText(), peer: heldFakeGatewayFinalText() };
+  let workerPid: number | null = null, siblingPid: number | null = null;
+  let workerReady = false, peerReady = false, verified = false, askDone = false, aborted = false, acpClosed = false;
+  let fail: unknown, acpProc: ReturnType<typeof spawnFx> | null = null, acpExited: Promise<void> = Promise.resolve(), acpStderr = "";
+
+  const pidCmd = (name: string) => { const p = track(f, name); return `echo $$ > ${shellQuote(`${p}.tmp`)} && mv ${shellQuote(`${p}.tmp`)} ${shellQuote(p)}; exec sleep 60`; };
+  const shellCalls = (prefix: string, name: string, yieldMs: number) => sseCalls([
+    { id: `${prefix}_1`, name: "shell", input: { request: { action: "run", yield_time_ms: yieldMs, command: pidCmd(name) } } },
+    ...(yieldMs > 0 ? [{ id: `${prefix}_2`, name: "shell", input: { request: { action: "run", yield_time_ms: 5000, command: "printf ok" } } }] : []),
+  ]);
+  const waitPid = async (name: string): Promise<number> => {
+    const p = join(f.markers, `${name}.pid`);
+    let pid: number | null = null;
+    expect(await waitForCondition(() => (pid = readPid(p)) !== null || aborted, 5_000), `${opts.tag}: missing ${name}.pid`).toBe(true);
+    expect(pid, `${opts.tag}: aborted waiting for ${name}.pid`).not.toBeNull();
+    livePids.push(pid!);
+    expect(processAlive(pid!), `${opts.tag}: ${name} pid ${pid} not alive`).toBe(true);
+    return pid!;
+  };
+  const readTrace = () => (existsSync(f.tracePath) ? readFileSync(f.tracePath, "utf8") : "");
+  const verify = async (hostAlive: () => boolean) => {
+    const want = opts.childYieldMs > 0 ? 1 : 0;
+    const diag = () => `${opts.tag} opts=${JSON.stringify(opts)} workerPid=${workerPid} workerAlive=${workerPid !== null && processAlive(workerPid)} siblingPid=${siblingPid} siblingAlive=${siblingPid !== null && processAlive(siblingPid)} ${traceTail(f.tracePath, 40)}`;
+    const settled = await waitForCondition(() => /steering-detached command stops done turn_id=\d+ count=\d+/.test(readTrace()) && (want === 0 || (workerPid !== null && !processAlive(workerPid))), 5_000);
+    expect(settled, `detached stop did not settle: ${diag()}`).toBe(true);
+    expect(hostAlive(), `host exited during check: ${diag()}`).toBe(true);
+    expect(workerPid !== null && processAlive(workerPid), `unexpected worker alive state: ${diag()}`).toBe(want === 0);
+    if (siblingPid !== null) expect(processAlive(siblingPid), `sibling died: ${diag()}`).toBe(true);
+    const text = readTrace();
+    const done = [...text.matchAll(/steering-detached command stops done turn_id=(\d+) count=(\d+)/g)];
+    expect(done.length, `expected 1 done line: ${diag()}`).toBe(1);
+    const [, tid, count] = done[0]!;
+    expect(Number(count), `unexpected stop count: ${diag()}`).toBe(want);
+    expect([...text.matchAll(new RegExp(`stopping steering-detached command session_id=\\S+ turn_id=${tid} reason=turn_cancelled`, "g"))].length, `unexpected stopping count: ${diag()}`).toBe(want);
+    expect(text, `unexpected dropped stop: ${diag()}`).not.toContain("dropped=background_command_stop");
+  };
+  const handleChild = async (byId: Map<string, GwResult>, name: "worker" | "peer", prefix: string, yieldMs: number) => {
+    if (!byId.has(`${prefix}_1`)) return shellCalls(prefix, name, yieldMs);
+    try {
+      expect(byId.get(`${prefix}_1`)!.outputText, `${opts.tag}: ${name} shell not running`).toContain('"running"');
+      const pid = await waitPid(name);
+      if (name === "worker") workerPid = pid; else siblingPid = pid;
+    } catch (err) { fail ??= err; }
+    if (name === "worker") workerReady = true; else peerReady = true;
+    return held[name].response;
+  };
+
+  const gw = startDynamicFakeGateway(async (raw) => {
+    if (raw.includes("Generate a short title")) return fakeGatewayFinalText("title");
+    const byId = new Map(gwToolResults(raw).map((r) => [r.toolCallId, r]));
+    if (isNamedSubagent(raw, "worker")) return handleChild(byId, "worker", "w", opts.childYieldMs);
+    if (isNamedSubagent(raw, "peer")) return handleChild(byId, "peer", "pr", 200);
+    try {
+      if (opts.sibling === "parent" && !byId.has("p_1")) return shellCalls("p", "parent", 0);
+      if (opts.sibling === "parent" && siblingPid === null) siblingPid = await waitPid("parent");
+      if (opts.sibling === "peer" && !byId.has("start_p")) return sseCalls([{ id: "start_p", name: "subagent", input: { request: { action: "message", agent: "peer", message: "run", report: "never" } } }]);
+      if (!byId.has("start_w")) return sseCalls([{ id: "start_w", name: "subagent", input: { request: { action: "message", agent: "worker", message: "run" } } }]);
+      if (!byId.has("cancel_w")) {
+        expect(await waitForCondition(() => workerReady || fail !== undefined || aborted, 10_000), `${opts.tag}: worker did not yield`).toBe(true);
+        if (opts.sibling === "peer") expect(await waitForCondition(() => peerReady || fail !== undefined || aborted, 10_000), `${opts.tag}: peer did not yield`).toBe(true);
+        if (fail !== undefined || aborted) return fakeGatewayFinalText("ABORT");
+        return sseCalls([{ id: "cancel_w", name: "subagent", input: { request: { action: opts.cancelAction, agent: "worker" } } }]);
+      }
+      if (opts.surface === "ask" && !verified) {
+        verified = true;
+        try { await verify(() => !askDone); } catch (err) { fail ??= err; }
+        held.worker.dispose();
+        held.peer.release("PEER_DONE");
+      }
+    } catch (err) { fail ??= err; }
+    return fakeGatewayFinalText("DONE");
+  }, { classifierDecision: "clear", models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+
+  const envOverrides = { FX_PERMISSION_MODE: "full-access", FX_TRACE: "1", FX_TRACE_LOG: f.tracePath, FX_TRACE_SCOPES: "shell,tool,subagent,interrupt" };
+  try {
+    if (opts.surface === "ask") {
+      const res = await runAsk(["--json", "--full-access", "go"], f, gw, envOverrides);
+      askDone = true;
+      if (fail !== undefined) throw fail;
+      expect(res.code, `${opts.tag}: exit=${res.code} stderr=${res.stderr}`).toBe(0);
+      expect(verified, `${opts.tag}: verification step did not run`).toBe(true);
+    } else {
+      const queue = new LineQueue();
+      let buf = "", rejectExit!: (err: Error) => void;
+      const earlyExit = new Promise<never>((_, rej) => { rejectExit = rej; });
+      earlyExit.catch(() => {});
+      const proc = spawnFx(["acp"], { cwd: f.workspace, env: fxChildEnv({ NO_COLOR: "1", ...fxEnv(f, gw, envOverrides) }), stdio: ["pipe", "pipe", "pipe"] });
+      acpProc = proc;
+      acpExited = new Promise<void>((res) => proc.on("close", (code, sig) => { acpClosed = true; rejectExit(new Error(`${opts.tag}: acp exited (${code}/${sig}): ${acpStderr}`)); res(); }));
+      proc.stderr!.on("data", (c: Buffer) => { acpStderr += c.toString(); });
+      proc.stdout!.on("data", (c: Buffer) => { buf += c.toString(); const lines = buf.split("\n"); buf = lines.pop() ?? ""; for (const l of lines) if (l.trim()) queue.push(l); });
+      const req = async (id: number, method: string, params: object): Promise<any> => {
+        proc.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+        for (;;) { const msg = JSON.parse(await Promise.race([queue.next(TIMEOUT, () => new Error(`${opts.tag}: acp timeout on ${method}: ${acpStderr}`)), earlyExit])); if (msg.id === id) return msg; }
+      };
+      await req(1, "initialize", { protocolVersion: 1 });
+      const created = await req(2, "session/new", { cwd: f.workspace, mcpServers: [] });
+      const sessionId = created.result?.sessionId as string;
+      expect(sessionId, `${opts.tag}: ${JSON.stringify(created)}`).toBeTruthy();
+      await req(3, "session/set_mode", { sessionId, modeId: "full-access" });
+      const promptRes = await req(4, "session/prompt", { sessionId, prompt: [{ type: "text", text: "go" }] });
+      if (fail !== undefined) throw fail;
+      expect(promptRes.result?.stopReason, `${opts.tag}: ${JSON.stringify(promptRes)}`).toBe("end_turn");
+      await verify(() => !acpClosed && proc.pid !== undefined && processAlive(proc.pid));
+    }
+  } finally {
+    aborted = true;
+    held.worker.dispose();
+    held.peer.dispose();
+    if (acpProc) {
+      if (!acpClosed) try { acpProc.stdin!.end(); } catch {}
+      if (!(await waitForCondition(() => acpClosed, 3_000)) && !acpClosed) try { acpProc.kill("SIGKILL"); } catch {}
+      await acpExited;
+    }
+    gw.stop();
+    for (const pid of livePids) if (processAlive(pid)) try { process.kill(pid, "SIGKILL"); } catch {}
+    cleanupFixture(f);
+  }
 }
