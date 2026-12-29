@@ -6,6 +6,73 @@ const compaction_activity = @import("compaction_activity.zig");
 const turn_clock = @import("turn_clock.zig");
 const ActivityProjection = @import("activity_runtime.zig").ActivityProjection;
 
+/// Highest-priority problem currently affecting one or more of the on-screen
+/// agent's own subagents while the on-screen agent is idle-waiting.
+///
+/// Slice fields borrow caller-managed storage (string literals, a hidden
+/// child's `TranscriptSlot.notebook.worker_status`, or a frame-scoped stack
+/// scratch buffer) and remain valid only for the duration of one `buildLiveRow`
+/// call / synchronous frame render. Never store past the frame.
+pub const SubagentProblem = struct {
+    /// Maximum byte length of `detail` emitted by `buildLiveRow`; longer slices
+    /// are cut on a UTF-8 boundary before control stripping.
+    pub const max_detail_bytes: usize = 128;
+
+    /// Problem category, ordered from highest to lowest display priority.
+    /// When several own subagents have problems at once, the producer reports
+    /// the highest-priority kind and the count of own subagents in it.
+    pub const Kind = enum {
+        /// Blocked waiting on the user (approval, question, MCP elicitation, or
+        /// a `worker_status.waitsForUser()` prompt such as sign-in or quota).
+        /// Parent-routed approvals and prompts already lent to the active view
+        /// are not `needs_user`.
+        needs_user,
+        /// Non-retrying failure during the transient in-flight or draining
+        /// window while still counted in `IdleWait.subagents` (such as an API
+        /// status with `.danger` tone, or a terminal `RouteRecoveryStatus.Kind`
+        /// other than `.failed`, which is cleared on arrival). Settled failures
+        /// are outside `IdleWait`.
+        errored,
+        /// No observed progress past the producer's stall threshold.
+        stalled,
+        /// Waiting for retry backoff or actively resending after a failed
+        /// request (`worker_status.waitsForRetry()` or an automatic resend).
+        /// Safety-review waits (`safety_review == true`) remain active work,
+        /// not `retrying`.
+        retrying,
+    };
+
+    kind: Kind,
+    /// Number of own subagents currently in `kind` (`1..=IdleWait.subagents`).
+    /// A value of `0` is treated identically to `null` (ignored, never panics).
+    /// Values above `IdleWait.subagents` are clamped to `IdleWait.subagents`.
+    count: u16,
+    /// Optional short, plain-text, single-line reason (for example,
+    /// `"Gateway error"`, `"Rate limited"`, or `"approval"`). Must contain no
+    /// ANSI escape sequences and no leading or trailing separators;
+    /// `buildLiveRow` defensively stops at line breaks and 7-bit or C1 escape
+    /// introducers and strips C0, DEL, C1, and non-printing/bidi code points.
+    detail: []const u8 = "",
+};
+
+/// Idle wait snapshot for the on-screen agent, produced once per frame on the
+/// main loop thread. All slices share `SubagentProblem`'s single-frame
+/// borrowed lifetime.
+pub const IdleWait = struct {
+    subagents: usize = 0,
+    monitors: usize = 0,
+    reminders: usize = 0,
+    /// Earliest wait start in epoch milliseconds, or `0` when untimed.
+    since_ms: i64 = 0,
+    /// Highest-priority problem among `subagents`, or `null` when healthy.
+    /// Always `null` when `subagents == 0`.
+    problem: ?SubagentProblem = null,
+
+    pub fn active(self: IdleWait) bool {
+        return self.subagents > 0 or self.monitors > 0;
+    }
+};
+
 /// A compaction's own clock, which starts at zero whatever started it. The
 /// turn clock holds still meanwhile (`syncWaitingClock`), so the turn goes on
 /// from the time it showed before compaction began.
@@ -192,15 +259,6 @@ pub fn buildTurnLabel(buf: []u8, stream: StreamState, now_ms: i64) ?[]const u8 {
     appendTurnElapsedSuffix(&out, stream, now_ms) catch return out.buffered();
     appendTurnTokenSuffix(&out, stream) catch return out.buffered();
     return out.buffered();
-}
-
-/// The activity row while a prompt or a switch the person started waits to
-/// start, such as `• Working (2s)`, on `clock` from its Enter: one word for
-/// every setup wait fx does on its own. Borrows `buf`.
-pub fn waitingProjection(buf: []u8, clock: turn_clock.Marks, now_ms: i64) ActivityProjection {
-    const stream = waitingStream(clock);
-    const label = buildTurnLabel(buf, stream, now_ms) orelse markedTurnPhaseLabel(.working);
-    return .{ .turn_thinking = .{ .label = label, .tone = .live } };
 }
 
 /// `clock` as a working turn's stream, which the row and its blink read.
@@ -594,9 +652,8 @@ test "buildTurnLabel shows zero seconds, never a bare word, when the clock runs 
 test "a waiting row says Working on its clock from Enter, and moves only on the blink's beat" {
     var buf: [64]u8 = undefined;
     const clock: turn_clock.Marks = .{ .started_ms = 10_000 };
-    try std.testing.expectEqualStrings("• Working (0s)", waitingProjection(&buf, clock, 10_000).turn_thinking.label);
-    try std.testing.expectEqual(ActivityProjection.Tone.live, waitingProjection(&buf, clock, 10_000).turn_thinking.tone);
-    try std.testing.expectEqualStrings("• Working (1m15s)", waitingProjection(&buf, clock, 85_000).turn_thinking.label);
+    try std.testing.expectEqualStrings("• Working (0s)", buildTurnLabel(&buf, waitingStream(clock), 10_000).?);
+    try std.testing.expectEqualStrings("• Working (1m15s)", buildTurnLabel(&buf, waitingStream(clock), 85_000).?);
     // One blink cycle from Enter: lit for the first half of each second.
     try std.testing.expectEqual(@as(?bool, true), activityBlinkVisible(waitingStream(clock), 10_000));
     try std.testing.expectEqual(@as(?bool, false), activityBlinkVisible(waitingStream(clock), 10_500));
@@ -610,7 +667,7 @@ test "a waiting row says Working on its clock from Enter, and moves only on the 
     try std.testing.expectEqual(@as(?i64, null), nextBeatMs(.{}, 13_000));
     // A held clock keeps its seconds and a steady bullet.
     const held: turn_clock.Marks = .{ .started_ms = 10_000, .waiting_since_ms = 12_400 };
-    try std.testing.expectEqualStrings("• Working (2s)", waitingProjection(&buf, held, 60_000).turn_thinking.label);
+    try std.testing.expectEqualStrings("• Working (2s)", buildTurnLabel(&buf, waitingStream(held), 60_000).?);
     try std.testing.expectEqual(@as(?bool, true), activityBlinkVisible(waitingStream(held), 60_700));
 }
 

@@ -3805,7 +3805,7 @@ fn isC1Control(codepoint: u21) bool {
 /// them, such as in an approval's command; they show as escapes too. The
 /// Arabic letter mark (U+061C) is a bidirectional control like the marks
 /// from U+200E, so it shows as an escape with them.
-fn isNonPrintingCodepoint(codepoint: u21) bool {
+pub fn isNonPrintingCodepoint(codepoint: u21) bool {
     return isC1Control(codepoint) or
         codepoint == 0x061c or
         (codepoint >= 0x200b and codepoint <= 0x200f) or

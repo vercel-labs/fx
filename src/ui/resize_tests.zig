@@ -607,13 +607,11 @@ fn frameActivityState(
     h: *const Harness,
     measurement: *const surface_frame.SurfaceFooterMeasurement,
 ) ?render_engine.paint_plan.LiveBand {
-    return switch (measurement.activity_projection) {
-        .none => null,
-        .turn_thinking => .{
-            .gap_above = h.shell.transientAssistantGapRows(),
-            .row_count = render_input.activityProjectionRows(measurement.activity_projection, h.shell.layout.cols),
-            .gap_below = render_engine.transcript_blocks.footerBoundaryGapRowsForTail(.turn_summary),
-        },
+    const row = measurement.live_row orelse return null;
+    return .{
+        .gap_above = h.shell.transientAssistantGapRows(),
+        .row_count = row.rowCount(h.shell.layout.cols),
+        .gap_below = render_engine.transcript_blocks.footerBoundaryGapRowsForTail(.turn_summary),
     };
 }
 
@@ -641,9 +639,15 @@ const TestFramePaintContext = struct {
     fn paintActivity(ctx: *anyopaque, surface: *render_engine.frame_surface.FrameSurface) anyerror!void {
         const self: *TestFramePaintContext = @ptrCast(@alignCast(ctx));
         const frame = self.footer_frame orelse return;
-        self.activity_result = try shimmer_runtime.paintActivityIntoSurface(surface, .{
+        const row = frame.live_row orelse return;
+        self.activity_result = try shimmer_runtime.paintLiveRow(surface, .{
             .label = frame.label(),
             .shimmer_pos = frame.shimmer_pos,
+            .tone = row.tone,
+            .max_rows = row.max_rows,
+            .dim_from = row.dim_from,
+            .blink = row.blink,
+            .clip_ellipsis = row.kind == .waiting_on,
         });
     }
 };

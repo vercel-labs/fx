@@ -1697,7 +1697,7 @@ test "appendTurnSummaryEntry leaves terminal route status visible" {
         .token_progress = .{ .input_tokens = 10_000, .output_tokens = 5_000 },
     });
 
-    switch (runtime.activityProjection()) {
+    switch (runtime.worker_status_state().projection() orelse .none) {
         .turn_thinking => |thinking| try std.testing.expectEqualStrings("⚠ blocked · content filter", thinking.label),
         .none => return error.TestUnexpectedResult,
     }
@@ -8410,13 +8410,6 @@ pub const TranscriptRuntime = struct {
         };
         self.notebook.lifecycle_state.commitCleanup(alloc, watermark);
         try self.syncTranscriptWindow(alloc);
-    }
-
-    pub fn activityProjection(
-        self: *const TranscriptRuntime,
-    ) activity_runtime.ActivityProjection {
-        if (self.notebook.worker_status.projection()) |projection| return projection;
-        return .none;
     }
 
     pub fn worker_status_state(self: *TranscriptRuntime) *worker_status.State {

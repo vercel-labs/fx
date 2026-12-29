@@ -11720,7 +11720,7 @@ test "transcript lifecycle preserves caller resolved activity metadata" {
     try std.testing.expectEqual(types.ToolActivityKind.open, started_kind);
     try std.testing.expectEqual(types.ToolActivityKind.open, runtime.toolActivityRecord(id).?.activity_kind);
     try std.testing.expectEqual(types.ToolActivityKind.open, runtime.focusedToolActivityKind().?);
-    try std.testing.expect(runtime.activityProjection() == .none);
+    try std.testing.expect(runtime.worker_status_state().projection() == null);
 }
 
 test "transcript lifecycle terminal and finalization transitions stay batch safe" {
@@ -11769,7 +11769,7 @@ test "transcript lifecycle terminal and finalization transitions stay batch safe
             );
         try expectRawEntryBytes(&runtime, entry_id, expected_line);
     }
-    try std.testing.expect(runtime.activityProjection() == .none);
+    try std.testing.expect(runtime.worker_status_state().projection() == null);
 
     _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
         .id = lifecycleId(2, "old"),
@@ -11838,7 +11838,7 @@ test "completed tool status projection keeps lifecycle styling without activity 
         runtime.notebook.entries.items[0].raw_bytes.id,
         shared_theme.fx_dark.system_notice_text_style ++ "●\x1b[0m Ran pwd\x1b[0m \x1b[38;5;245mpwd\x1b[0m\n",
     );
-    try std.testing.expect(runtime.activityProjection() == .none);
+    try std.testing.expect(runtime.worker_status_state().projection() == null);
     try std.testing.expectEqual(@as(usize, 0), runtime.toolActivityRecordCount());
 }
 

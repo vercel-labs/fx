@@ -2580,12 +2580,6 @@ const FakeShell = struct {
         return self.lifecycle.finishLifecycleBatch(alloc);
     }
 
-    pub fn activityProjection(
-        self: *const FakeShell,
-    ) activity_runtime.ActivityProjection {
-        return self.lifecycle.activityProjection();
-    }
-
     pub fn focusedToolEntryId(self: *const FakeShell) ?u32 {
         return self.lifecycle.focusedToolEntryId();
     }

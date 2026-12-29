@@ -9,7 +9,6 @@ const permission_request = @import("../../core/permissions/permission_request.zi
 const approval_prompt = @import("../../core/permissions/approval_prompt.zig");
 const file_index = @import("../../core/workspace/file_index.zig");
 const types = @import("../../core/shared/types.zig");
-const activity_runtime = @import("../../core/output/activity_runtime.zig");
 const footer_viewport = @import("viewport.zig");
 const approval_ui = @import("approval_ui.zig");
 const compact_command_menu_presentation = @import("compact_command_menu_presentation.zig");
@@ -42,8 +41,8 @@ const text_utils = @import("../../core/shared/text_utils.zig");
 const Allocator = std.mem.Allocator;
 const footer_layout = render_engine.footer_layout;
 const paint_plan = render_engine.paint_plan;
-const ActivityProjection = activity_runtime.ActivityProjection;
 const LiveBand = paint_plan.LiveBand;
+const LiveRow = render_input.LiveRow;
 const FooterRows = footer_layout.FooterRows;
 const FrameInvalidationSet = paint_plan.FrameInvalidationSet;
 const PaintPlan = paint_plan.PaintPlan;
@@ -61,7 +60,7 @@ pub const SurfaceFooterFrame = struct {
     composed: footer_viewport.ComposedFooterFrame,
     activity_label: std.ArrayList(u8) = .empty,
     shimmer_pos: i16 = -render_request.animation_padding,
-    thinking_blink: render_request.ActivityBlink = .animation,
+    live_row: ?LiveRow = null,
 
     pub fn deinit(self: *SurfaceFooterFrame, alloc: Allocator) void {
         self.composed.deinit(alloc);
@@ -73,23 +72,7 @@ pub const SurfaceFooterFrame = struct {
     }
 };
 
-const FooterSurfaceActivity = struct {
-    projection: ActivityProjection,
-
-    fn resolve(
-        buf: []u8,
-        shell: *TranscriptRuntime,
-        approval: ?ApprovalProjection,
-        ctx: RenderContext,
-    ) FooterSurfaceActivity {
-        return .{
-            .projection = render_input.frameOwnedActivityProjection(buf, shell, ctx, approval),
-        };
-    }
-};
-
 const FooterSurfaceProjection = struct {
-    activity_projection: ActivityProjection,
     input_summary: visual_layout.Summary,
     input_window: visual_layout.VisibleWindow,
     input_extra: u16,
@@ -200,10 +183,8 @@ fn buildFooterSurfaceProjection(
     shell: *TranscriptRuntime,
     approval: ?ApprovalProjection,
     ctx: RenderContext,
-    activity: FooterSurfaceActivity,
 ) !FooterSurfaceProjection {
     const viewer_active = ctx.transcript_depth.active();
-    const activity_projection: ActivityProjection = if (viewer_active) .none else activity.projection;
     const approval_active = approval != null;
     const question_projection = if (!viewer_active and !approval_active) ctx.question else null;
     // The wait card takes the block the question panel takes, and only when
@@ -546,7 +527,6 @@ fn buildFooterSurfaceProjection(
         0;
     const picker_extra: u16 = footer_layout.pickerBlockRows(input_visible, picker_rows);
     return .{
-        .activity_projection = activity_projection,
         .input_summary = geometry.summary,
         .input_window = geometry.window,
         .input_extra = geometry.input_extra,
@@ -592,19 +572,11 @@ fn buildFooterSurfaceProjection(
     };
 }
 
-fn appendActivityLabels(
-    alloc: Allocator,
-    primary: *std.ArrayList(u8),
-    projection: ActivityProjection,
-) !void {
-    try primary.appendSlice(alloc, render_input.activityFallbackLabel(projection));
-}
-
 const FooterFrameTraceInput = struct {
     rows: FooterRows,
     activity: ?LiveBand,
     footer_clean_allowed: bool,
-    activity_projection: ActivityProjection,
+    live_row: ?LiveRow,
     force_redraw: bool,
 };
 
@@ -635,7 +607,7 @@ fn recordFooterFrameTrace(
 
     if (footer_trace_frame) {
         const activity_kind: []const u8 = if (input.activity != null) "transient" else "none";
-        const label = render_input.activityFallbackLabel(input.activity_projection);
+        const label = if (input.live_row) |row| row.label else "";
         debug_trace.logf(
             "frame_plan",
             "footer_layout top={d} top_divider={d} input_base={d} bottom_divider={d} hint={d} activity_kind={s} activity_row={d} activity_reserved={d} force_redraw={s} external_invalid={s} cursor={d},{d} label_bytes={d} label_hash={x}",
@@ -662,7 +634,7 @@ fn recordFooterFrameTrace(
 const SurfaceFooterFrameAssembly = struct {
     paint: PaintPlan,
     planner_input: FooterPlannerInput,
-    activity_projection: ActivityProjection,
+    live_row: ?LiveRow,
 };
 
 fn assembleSurfaceFooterFrame(
@@ -689,18 +661,18 @@ fn assembleSurfaceFooterFrame(
 
     var activity_label: std.ArrayList(u8) = .empty;
     errdefer activity_label.deinit(alloc);
-    try appendActivityLabels(
-        alloc,
-        &activity_label,
-        assembly.activity_projection,
-    );
+    var live_row = assembly.live_row;
+    if (live_row) |*row| {
+        try activity_label.appendSlice(alloc, row.label);
+        row.label = activity_label.items;
+    }
 
     return .{
         .paint = paint,
         .composed = composed,
         .activity_label = activity_label,
         .shimmer_pos = assembly.planner_input.ctx.shimmer_pos,
-        .thinking_blink = render_input.frameActivityBlink(assembly.planner_input.ctx),
+        .live_row = live_row,
     };
 }
 
@@ -728,7 +700,7 @@ fn retargetFooterRow(row: u16, old_footer: footer_layout.FooterRows, new_footer:
 
 pub const SurfaceFooterMeasurement = struct {
     active_label: std.ArrayList(u8) = .empty,
-    activity_projection: ActivityProjection = .none,
+    live_row: ?LiveRow = null,
     input_summary: visual_layout.Summary = .{
         .total_rows = 1,
         .cursor = .{ .raw_offset = 0, .row_index = 0, .content_column = 0 },
@@ -935,26 +907,20 @@ pub noinline fn measureSurfaceFooter(
     var measurement = SurfaceFooterMeasurement{};
     errdefer measurement.deinit(alloc);
 
-    var active_buf: [256]u8 = undefined;
-    const activity = FooterSurfaceActivity.resolve(&active_buf, shell, approval, ctx);
+    var active_buf: [512]u8 = undefined;
+    if (render_input.buildLiveRow(&active_buf, shell, ctx, approval)) |row| {
+        try measurement.active_label.appendSlice(alloc, row.label);
+        var owned = row;
+        owned.label = measurement.active_label.items;
+        measurement.live_row = owned;
+    }
     var projection = try buildFooterSurfaceProjection(
         alloc,
         shell,
         approval,
         ctx,
-        activity,
     );
     defer projection.deinit(alloc);
-    switch (projection.activity_projection) {
-        .none => {},
-        .turn_thinking => |thinking| {
-            try measurement.active_label.appendSlice(alloc, thinking.label);
-            measurement.activity_projection = .{ .turn_thinking = .{
-                .label = measurement.active_label.items,
-                .tone = thinking.tone,
-            } };
-        },
-    }
 
     measurement.input_summary = projection.input_summary;
     measurement.input_window = projection.input_window;
@@ -1015,14 +981,14 @@ pub noinline fn prepareMeasuredSurfaceFooterFrameForPlan(
         .rows = paint.footer,
         .activity = paint.activity,
         .footer_clean_allowed = paint.footer_clean_allowed,
-        .activity_projection = measurement.activity_projection,
+        .live_row = measurement.live_row,
         .force_redraw = force_redraw.*,
     });
 
     return assembleSurfaceFooterFrame(alloc, shell, .{
         .paint = paint,
         .planner_input = measurement.plannerInput(ctx, approval),
-        .activity_projection = measurement.activity_projection,
+        .live_row = measurement.live_row,
     });
 }
 
@@ -1110,13 +1076,10 @@ fn prepareMeasuredTestFooterFrameFromMeasurement(
     ctx: RenderContext,
     measurement: *const SurfaceFooterMeasurement,
 ) !SurfaceFooterFrame {
-    const frame_activity: ?LiveBand = switch (measurement.activity_projection) {
-        .none => null,
-        .turn_thinking => .{
-            .gap_above = 0,
-            .gap_below = if (measurement.footer_gap_active) 0 else 1,
-        },
-    };
+    const frame_activity: ?LiveBand = if (measurement.live_row != null) .{
+        .gap_above = 0,
+        .gap_below = if (measurement.footer_gap_active) 0 else 1,
+    } else null;
     const solved = render_engine.frame_layout.solve(.{
         .terminal = shell.layout,
         .owned_top = shell.owned_top_row,
@@ -1275,7 +1238,7 @@ test "surface footer frame snapshots manual compaction blink with an inactive st
     ctx.now_ms = 1_500;
     var frame = try prepareMeasuredTestFooterFrame(alloc, &shell, &force_redraw, null, ctx);
     defer frame.deinit(alloc);
-    try std.testing.expectEqual(render_request.ActivityBlink.dark, frame.thinking_blink);
+    try std.testing.expectEqual(render_request.ActivityBlink.dark, frame.live_row.?.blink);
     try std.testing.expect(std.mem.find(u8, frame.activity_label.items, "Compacting 0% (0s)") != null);
     try std.testing.expect(!ctx.stream.active);
 }
@@ -1310,7 +1273,7 @@ test "surface footer frame snapshots the thinking blink from the frame clock" {
         );
         defer frame.deinit(alloc);
 
-        try std.testing.expectEqual(render_request.ActivityBlink.of(case.expected), frame.thinking_blink);
+        try std.testing.expectEqual(render_request.ActivityBlink.of(case.expected), frame.live_row.?.blink);
     }
 }
 
@@ -1340,11 +1303,11 @@ test "a waiting prompt's first frame paints its bullet whatever animation phase 
     defer shadow.deinit();
     var surface = try render_engine.frame_surface.FrameSurface.initFromShadow(alloc, frame.paint, shadow);
     defer surface.deinit();
-    const painted = try shimmer_runtime.paintActivityIntoSurface(&surface, .{
+    const painted = try shimmer_runtime.paintLiveRow(&surface, .{
         .label = frame.label(),
         .shimmer_pos = frame.shimmer_pos,
-        .style = .live,
-        .thinking_blink = frame.thinking_blink,
+        .tone = .live,
+        .blink = frame.live_row.?.blink,
     });
     try std.testing.expect(painted.painted);
     try std.testing.expectEqual(@as(u21, '•'), surface.cellAt(surface.plan.activity.?.row, 1).?.codepoint);
@@ -1410,13 +1373,9 @@ test "surface footer measurement preserves the narrow tool activity projection" 
     var measurement = try measureSurfaceFooter(alloc, &shell, approval.projection(), ctx);
     defer measurement.deinit(alloc);
 
-    switch (measurement.activity_projection) {
-        .turn_thinking => |thinking| {
-            try std.testing.expectEqual(ActivityProjection.Tone.thinking, thinking.tone);
-            try std.testing.expectEqualStrings("• Working", thinking.label);
-        },
-        .none => return error.TestUnexpectedResult,
-    }
+    const row = measurement.live_row orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(@FieldType(LiveRow, "tone"), .thinking), row.tone);
+    try std.testing.expectEqualStrings("• Working", row.label);
 }
 
 test "surface footer measurement preserves route recovery status tone" {
@@ -1442,13 +1401,9 @@ test "surface footer measurement preserves route recovery status tone" {
     var measurement = try measureSurfaceFooter(alloc, &shell, approval.projection(), ctx);
     defer measurement.deinit(alloc);
 
-    switch (measurement.activity_projection) {
-        .turn_thinking => |thinking| {
-            try std.testing.expectEqual(ActivityProjection.Tone.danger, thinking.tone);
-            try std.testing.expectEqualStrings("⚠ blocked · content filter", thinking.label);
-        },
-        .none => return error.TestUnexpectedResult,
-    }
+    const row = measurement.live_row orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(@FieldType(LiveRow, "tone"), .danger), row.tone);
+    try std.testing.expectEqualStrings("⚠ blocked · content filter", row.label);
 }
 
 test "surface footer measurement keeps clipped command status transcript-owned" {
@@ -1496,13 +1451,9 @@ test "surface footer measurement keeps clipped command status transcript-owned" 
     var measurement = try measureSurfaceFooter(alloc, &shell, approval.projection(), ctx);
     defer measurement.deinit(alloc);
 
-    switch (measurement.activity_projection) {
-        .turn_thinking => |thinking| {
-            try std.testing.expectEqual(ActivityProjection.Tone.thinking, thinking.tone);
-            try std.testing.expectEqualStrings("• Working (↑10 ↓20)", thinking.label);
-        },
-        .none => return error.TestUnexpectedResult,
-    }
+    const row = measurement.live_row orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(@FieldType(LiveRow, "tone"), .thinking), row.tone);
+    try std.testing.expectEqualStrings("• Working (↑10 ↓20)", row.label);
 }
 
 test "surface footer measurement reserves rows for vertical slash completions" {
@@ -2852,7 +2803,7 @@ test "command approval footer sizing paths use the complete command" {
 
 test "surface footer measurement rows do not reserve activity space" {
     const measurement = SurfaceFooterMeasurement{
-        .activity_projection = .{ .turn_thinking = .{ .label = "thinking" } },
+        .live_row = .{ .kind = .turn, .label = "thinking" },
         .input_extra = 1,
         .footer_extra = 1,
     };

@@ -4793,3 +4793,128 @@ test.skipIf(!tmuxAvailable())("outside fuzz (20 fixed seeds): live band placemen
     await sh.quit(); passed = true;
   } finally { for (const h of held) h.release("X"); await profile.close(!passed); }
 }, TIMEOUT);
+test.skipIf(!tmuxAvailable())("outside fuzz (20 fixed seeds): live row builder and drawer", async () => {
+  const { profile, obsDir, env } = waitEnv("live-row-fuzz");
+  const held: Array<ReturnType<typeof heldFakeGatewayFinalText>> = [];
+  const gates: string[] = [];
+  const colsPool = [30, 50, 80, 120] as const, rowsPool = [4, 5, 6, 7, 10, 24] as const;
+  const disjoint = (a: [number, number], b: [number, number]) => a[0] === 0 || b[0] === 0 || a[1] < b[0] || b[1] < a[0];
+  const lastObs = () => readObs(obsDir).at(-1);
+  let curCols = 80, curRows = 10, seedsCompleted = 0, passed = false;
+  let seenLit = false, seenDark = false, seenWorking = false, seenRunning = false, seenSuppressed = false, seenNarrow = false;
+  try {
+    const sh = await profile.launch({ width: curCols, height: curRows, env });
+    const waitFrame = async (pred: (p: string, f: ObsFrame) => boolean, ms = 15_000) => {
+      let hit: ObsFrame | undefined;
+      const pane = await sh.session.waitForPane((p) => {
+        const f = lastObs();
+        if (!f || !pred(p, f)) return false;
+        hit = f; return true;
+      }, ms);
+      return { pane, frame: hit! };
+    };
+    const resizeTo = async (cols: number, rows: number) => {
+      if (cols === curCols && rows === curRows) return false;
+      const seq0 = lastObs()?.sequence ?? 0, trR = traceLen(profile.wiring);
+      await sh.session.resizeWindow(cols, rows, 0);
+      await waitFrame((p, f) => paneLines(p).length === rows && (f.sequence ?? 0) > seq0 && f.rows === rows && f.cols === cols && traceSince(profile.wiring, trR).some((l) => l.includes("external_damage") && l.includes("outcome=committed")), 10_000);
+      curCols = cols; curRows = rows; return true;
+    };
+    const checkLive = (pane: string, f: ObsFrame, word: "Working" | "Running", phase?: "lit" | "dark") => {
+      const lines = paneLines(pane);
+      expect(lines).toHaveLength(curRows);
+      expect(processAlive(sh.pid)).toBe(true);
+      const { transcript: tb, activity: ab, footer: fb } = f.bands!;
+      expect(disjoint(ab, tb) && disjoint(ab, fb)).toBe(true);
+      if (ab[0] > 0) expect(ab[0] >= 1 && ab[1] === ab[0] && ab[1] <= curRows).toBe(true);
+      if (curRows <= 6) {
+        expect(ab).toEqual([0, 0]);
+        expect(lines.some((l) => /^[• ] (?:Working|Running)\b/.test(l))).toBe(false);
+        seenSuppressed = true;
+      } else {
+        expect(ab[0]).toBeGreaterThanOrEqual(1);
+        const row = lines[ab[0] - 1] ?? "";
+        expect([...row].length).toBeLessThanOrEqual(curCols);
+        if (phase === "lit") { expect(row).toMatch(new RegExp(`^• ${word}\\b`)); seenLit = true; }
+        else if (phase === "dark") { expect(row).toMatch(new RegExp(`^  ${word}\\b`)); seenDark = true; }
+        else expect(row).toMatch(new RegExp(`^[• ] ${word}\\b`));
+        if (curCols === 30) {
+          seenNarrow = true;
+          if ([...(f.activity?.label ?? "")].length > curCols) expect(row.endsWith("...") || row.endsWith("…")).toBe(true);
+        }
+        if (word === "Working") seenWorking = true; else seenRunning = true;
+      }
+    };
+    for (let s = 0; s < 20; s += 1) {
+      const rng = new SeededRng(20261300 + s), tag = String(s).padStart(2, "0"), prompt = `LR${tag}`;
+      const rows = s === 0 ? 10 : s === 1 ? 10 : rowsPool[rng.int(0, rowsPool.length - 1)]!;
+      const cols = s === 0 ? 80 : s === 1 ? 30 : colsPool[rng.int(0, colsPool.length - 1)]!;
+      const tBefore = tapeLen(sh.tape);
+      const resized = await resizeTo(cols, rows);
+      const t0 = resized ? tapeLen(sh.tape) : tBefore;
+      const seq0 = lastObs()?.sequence ?? 0;
+      const runTool = (s === 1) || (s % 5 === 2 && rows >= 7);
+      if (runTool) {
+        const gate = join(profile.workspace, `lr-gate-${tag}`);
+        gates.push(gate);
+        profile.script(prompt, [
+          () => fakeShellRun(`lrc${tag}`, `while [ ! -e ${JSON.stringify(gate)} ]; do sleep 0.02; done; echo ok-${tag}`),
+          () => fakeGatewayFinalText(`LROK${tag}`),
+        ]);
+        await sh.session.sendText(prompt);
+        const live = await waitFrame((p, f) => {
+          if ((f.sequence ?? 0) <= seq0 || f.rows !== curRows || f.cols !== curCols || f.activity?.kind !== "turn_thinking") return false;
+          if (!(f.activity.label ?? "").includes("Running")) return false;
+          const ab = f.bands?.activity ?? [0, 0];
+          return curRows <= 6 ? ab[0] === 0 : ab[0] >= 1 && (paneLines(p)[ab[0] - 1] ?? "").includes("Running");
+        });
+        checkLive(live.pane, live.frame, "Running");
+        const seqRel = lastObs()?.sequence ?? 0;
+        writeFileSync(gate, "");
+        const idle = await waitFrame((p, f) => paneLines(p).length === curRows && (f.sequence ?? 0) > seqRel && f.rows === curRows && f.cols === curCols && f.activity?.kind === "none" && !f.stream_active);
+        expect(disjoint(idle.frame.bands!.activity, idle.frame.bands!.transcript) && disjoint(idle.frame.bands!.activity, idle.frame.bands!.footer)).toBe(true);
+      } else {
+        const req0 = profile.gateway.requests.length;
+        const h = heldFakeGatewayFinalText(); held.push(h);
+        profile.script(prompt, [() => h.response]);
+        await sh.session.sendText(prompt);
+        if (s === 0) {
+          const lit = await waitFrame((p, f) => {
+            if (profile.gateway.requests.length <= req0 || (f.sequence ?? 0) <= seq0 || f.activity?.kind !== "turn_thinking") return false;
+            const ab = f.bands?.activity ?? [0, 0];
+            const row = ab[0] >= 1 ? (paneLines(p)[ab[0] - 1] ?? "") : "";
+            return row.includes("Working") && row.includes("•");
+          });
+          checkLive(lit.pane, lit.frame, "Working", "lit");
+          const dark = await waitFrame((p, f) => {
+            if (f.activity?.kind !== "turn_thinking") return false;
+            const ab = f.bands?.activity ?? [0, 0];
+            const row = ab[0] >= 1 ? (paneLines(p)[ab[0] - 1] ?? "") : "";
+            return row.includes("Working") && !row.includes("•");
+          });
+          checkLive(dark.pane, dark.frame, "Working", "dark");
+        } else {
+          const live = await waitFrame((p, f) => {
+            if (profile.gateway.requests.length <= req0 || (f.sequence ?? 0) <= seq0 || f.rows !== curRows || f.cols !== curCols || f.activity?.kind !== "turn_thinking") return false;
+            const ab = f.bands?.activity ?? [0, 0];
+            return curRows <= 6 ? ab[0] === 0 : ab[0] >= 1 && (paneLines(p)[ab[0] - 1] ?? "").includes("Working");
+          });
+          checkLive(live.pane, live.frame, "Working");
+        }
+        const seqRel = lastObs()?.sequence ?? 0;
+        h.release(`LROK${tag}`);
+        const idle = await waitFrame((p, f) => paneLines(p).length === curRows && (f.sequence ?? 0) > seqRel && f.rows === curRows && f.cols === curCols && f.activity?.kind === "none" && !f.stream_active);
+        expect(disjoint(idle.frame.bands!.activity, idle.frame.bands!.transcript) && disjoint(idle.frame.bands!.activity, idle.frame.bands!.footer)).toBe(true);
+      }
+      expect(countEsc3J(sh.tape, t0)).toBe(0);
+      seedsCompleted += 1;
+    }
+    expect(seedsCompleted).toBe(20);
+    expect({ seenLit, seenDark, seenWorking, seenRunning, seenSuppressed, seenNarrow }).toEqual({ seenLit: true, seenDark: true, seenWorking: true, seenRunning: true, seenSuppressed: true, seenNarrow: true });
+    await sh.quit(); passed = true;
+  } finally {
+    for (const g of gates) { try { writeFileSync(g, ""); } catch {} }
+    for (const h of held) h.release("X");
+    await profile.close(!passed);
+  }
+}, TIMEOUT);

@@ -1392,7 +1392,7 @@ pub fn Runtime(comptime App: type) type {
                 .question = shownQuestion(app, agent),
                 .wait_card = shownWaitCard(app, agent),
                 .statusline = statusline,
-                .activity = activityProjection(app),
+                .activity = app.shell.worker_status_state().projection() orelse .none,
                 .input = &app.input_runtime,
             };
         }
@@ -2327,7 +2327,7 @@ pub fn Runtime(comptime App: type) type {
                     ),
                 });
                 if (comptime @hasDecl(App, "subagentWaitStatus")) {
-                    if (presentation_commits_transcript and !presentation_shell.fullTranscriptActive() and visible_approval == null and footer_ctx.question == null and footer_ctx.wait_card == null and (if (comptime agents.hasAgentField(App, "session_persistence")) agent.session_persistence.pending_live_session_policy == null else true) and !footer_ctx.pending_prompt_activity and pending_card == null and footer_measurement != null and footer_measurement.?.activity_projection == .none and presentation_shell.layout.cols > 0) {
+                    if (presentation_commits_transcript and !presentation_shell.fullTranscriptActive() and visible_approval == null and footer_ctx.question == null and footer_ctx.wait_card == null and (if (comptime agents.hasAgentField(App, "session_persistence")) agent.session_persistence.pending_live_session_policy == null else true) and !footer_ctx.pending_prompt_activity and pending_card == null and footer_measurement != null and footer_measurement.?.live_row == null and presentation_shell.layout.cols > 0) {
                         const wait = app.subagentWaitStatus();
                         const rows = if (resolved_transcript_target) |t| (if (t.target.body_disposition == .paint) prepared_transcript.?.row_provenance.items else if (std.meta.eql(prepared_transcript.?.selection, t.selection())) presentation_shell.committedRowProvenance() else &.{}) else &.{};
                         if (wait.label.len > 0) if (transcript_source) |source| if (findInlineWaitSummary(rows, solved_plan.transcript_band)) |hit| if (try formatInlineWaitRow(app.alloc, &inline_wait_bytes, wait.label, wait.since_ms, io_mod.milliTimestamp(), source, hit.entry_id, presentation_shell.layout.cols)) {
@@ -2435,28 +2435,12 @@ pub fn Runtime(comptime App: type) type {
                 },
             );
 
-            const observation_activity: activity_runtime.ActivityProjection =
-                if (footer_measurement) |*measurement|
-                    measurement.activity_projection
-                else
-                    .{ .turn_thinking = .{ .label = footer_frame.label() } };
             var frame_ctx = FramePaintContext(App){
                 .app = app,
                 .presentation_shell = presentation_shell,
                 .body = .transcript,
                 .prepared_transcript = if (prepared_transcript) |*prepared| prepared else null,
                 .footer_frame = &footer_frame,
-                .activity_style = switch (observation_activity) {
-                    .turn_thinking => |thinking| switch (thinking.tone) {
-                        .thinking => .thinking,
-                        .live => .live,
-                        .neutral => .neutral,
-                        .warning => .warning,
-                        .success => .success,
-                        .danger => .danger,
-                    },
-                    .none => .thinking,
-                },
                 .activity_result = .{ .painted = false },
                 .inline_wait_row = inline_wait_row,
                 .inline_wait_bytes = inline_wait_bytes.items,
@@ -2590,7 +2574,7 @@ pub fn Runtime(comptime App: type) type {
                     .observation = .{
                         .observer = &presentation_shell.ui_observer,
                         .row_provenance = observation_rows,
-                        .activity = observation_activity,
+                        .activity = if (footer_frame.live_row) |row| .{ .turn_thinking = .{ .label = footer_frame.label(), .tone = row.tone } } else .none,
                         .stream_active = footer_ctx.stream.active,
                         .completed_assistant_presentation_tail = footer_ctx.completed_assistant_presentation_tail,
                     },
@@ -2703,7 +2687,7 @@ pub fn Runtime(comptime App: type) type {
             return .{
                 .shadow_state = result.state(),
                 // A waiting row changes only on its beat, which the event loop wakes for (`requestWaitRowDue`).
-                .animation_visible = (frame_ctx.activity_result.painted and !render_input.waitHoldsRow(footer_ctx)) or
+                .animation_visible = (frame_ctx.activity_result.painted and if (footer_frame.live_row) |row| row.kind != .wait_setup and row.kind != .waiting_on else true) or
                     footer_frame.composed.loading_marker_visible,
                 .yolo_warning_visible = !render_reconciliation.alternate_screen_owns_rendering and
                     footer_frame.composed.danger_status_visible,
@@ -3104,10 +3088,6 @@ pub fn Runtime(comptime App: type) type {
             return false;
         }
 
-        fn activityProjection(app: *const App) activity_runtime.ActivityProjection {
-            return shell_runtime.activityProjection(&app.shell);
-        }
-
         fn activeRenderRequests(app: *App) *render_request.RenderRequestState {
             return &app.shell.render_requests;
         }
@@ -3413,7 +3393,6 @@ fn FramePaintContext(comptime App: type) type {
         body: render_engine.frame_builder.FrameBody,
         prepared_transcript: ?*const transcript_painter.PreparedTranscriptSurfacePaint,
         footer_frame: *const surface_frame.SurfaceFooterFrame,
-        activity_style: shimmer_runtime.ActivityPaintStyle,
         activity_result: render_engine.paint_plan.ActivityPaintResult,
         inline_wait_row: u16,
         inline_wait_bytes: []const u8,
@@ -3439,12 +3418,8 @@ fn FramePaintContext(comptime App: type) type {
 
         fn paintActivity(ctx: *anyopaque, surface: *render_engine.frame_surface.FrameSurface) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.activity_result = try shimmer_runtime.paintActivityIntoSurface(surface, .{
-                .label = self.footer_frame.label(),
-                .shimmer_pos = self.footer_frame.shimmer_pos,
-                .style = self.activity_style,
-                .thinking_blink = self.footer_frame.thinking_blink,
-            });
+            const row = self.footer_frame.live_row orelse return;
+            self.activity_result = try shimmer_runtime.paintLiveRow(surface, .{ .label = self.footer_frame.label(), .shimmer_pos = self.footer_frame.shimmer_pos, .tone = row.tone, .max_rows = row.max_rows, .dim_from = row.dim_from, .blink = row.blink, .clip_ellipsis = row.kind == .waiting_on });
         }
     };
 }
@@ -3541,13 +3516,11 @@ noinline fn liveBandFromMeasurement(
     shell: *const transcript_runtime.TranscriptRuntime,
     measurement: *const surface_frame.SurfaceFooterMeasurement,
 ) ?render_engine.paint_plan.LiveBand {
-    return switch (measurement.activity_projection) {
-        .none => null,
-        .turn_thinking => .{
-            .gap_above = render_input.transientActivityGapRows(shell),
-            .row_count = render_input.activityProjectionRows(measurement.activity_projection, shell.layout.cols),
-            .gap_below = render_engine.transcript_blocks.footerBoundaryGapRowsForTail(.turn_summary),
-        },
+    const row = measurement.live_row orelse return null;
+    return .{
+        .gap_above = shell.transientAssistantGapRows(),
+        .row_count = row.rowCount(shell.layout.cols),
+        .gap_below = render_engine.transcript_blocks.footerBoundaryGapRowsForTail(.turn_summary),
     };
 }
 
@@ -6048,9 +6021,7 @@ test "core.app_render_runtime gives all transient activity the turn-summary foot
     try std.testing.expectEqual(@as(?render_engine.paint_plan.LiveBand, null), liveBandFromMeasurement(&shell, &inactive));
 
     const active = surface_frame.SurfaceFooterMeasurement{
-        .activity_projection = .{ .turn_thinking = .{
-            .label = "thinking",
-        } },
+        .live_row = .{ .kind = .turn, .label = "thinking" },
     };
     const band = liveBandFromMeasurement(&shell, &active) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u16, 1), band.gap_below);
@@ -6066,7 +6037,7 @@ test "core.app_render_runtime liveBandFromMeasurement handles boundary widths an
         const none = surface_frame.SurfaceFooterMeasurement{};
         try std.testing.expectEqual(@as(?render_engine.paint_plan.LiveBand, null), liveBandFromMeasurement(&shell, &none));
         for (tones) |tone| for (labels) |label| {
-            const active = surface_frame.SurfaceFooterMeasurement{ .activity_projection = .{ .turn_thinking = .{ .label = label, .tone = tone } } };
+            const active = surface_frame.SurfaceFooterMeasurement{ .live_row = .{ .kind = if (tone == .thinking) .turn else .status, .label = label, .tone = tone, .max_rows = if (tone == .thinking) 1 else render_input.max_static_status_activity_rows } };
             const band = liveBandFromMeasurement(&shell, &active) orelse return error.TestUnexpectedResult;
             try std.testing.expect(band.row_count >= 1 and band.gap_below == 1);
         };
@@ -7320,18 +7291,9 @@ test "core.app_render_runtime keeps Generating with turn start and tokens during
     const expected_secs = @divTrunc(ctx.now_ms - started_ms, std.time.ms_per_s);
     const expected_label = try std.mem.print(&expected_buf, "• Generating ({d}s) (↑50k ↓20k)", .{expected_secs});
     var activity_buf: [128]u8 = undefined;
-    switch (render_input.frameOwnedActivityProjection(
-        &activity_buf,
-        &app.shell,
-        ctx,
-        null,
-    )) {
-        .turn_thinking => |thinking| {
-            try std.testing.expectEqualStrings(expected_label, thinking.label);
-            try std.testing.expectEqual(activity_runtime.ActivityProjection.Tone.thinking, thinking.tone);
-        },
-        .none => return error.TestUnexpectedResult,
-    }
+    const row = render_input.buildLiveRow(&activity_buf, &app.shell, ctx, null) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(expected_label, row.label);
+    try std.testing.expectEqual(activity_runtime.ActivityProjection.Tone.thinking, row.tone);
 
     app.pacer.pending = false;
     app.pacer.completed_token_progress = null;
@@ -7345,12 +7307,7 @@ test "core.app_render_runtime keeps Generating with turn start and tokens during
         &steering,
     );
     var done_buf: [128]u8 = undefined;
-    try std.testing.expect(render_input.frameOwnedActivityProjection(
-        &done_buf,
-        &app.shell,
-        done_ctx,
-        null,
-    ) == .none);
+    try std.testing.expect(render_input.buildLiveRow(&done_buf, &app.shell, done_ctx, null) == null);
 }
 
 test "core.app_render_runtime switches footer from Generating to done in the same tick the summary row is written" {
@@ -7424,13 +7381,9 @@ test "core.app_render_runtime switches footer from Generating to done in the sam
         const expected_secs = @divTrunc(ctx.now_ms - started_ms, std.time.ms_per_s);
         const expected_label = try std.mem.print(&expected_buf, "• Generating ({d}s) (↑120 ↓45)", .{expected_secs});
         var buf: [128]u8 = undefined;
-        switch (render_input.frameOwnedActivityProjection(&buf, &app.shell, ctx, null)) {
-            .turn_thinking => |thinking| {
-                try std.testing.expectEqualStrings(expected_label, thinking.label);
-                try std.testing.expectEqual(activity_runtime.ActivityProjection.Tone.thinking, thinking.tone);
-            },
-            .none => return error.TestUnexpectedResult,
-        }
+        const row = render_input.buildLiveRow(&buf, &app.shell, ctx, null) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(expected_label, row.label);
+        try std.testing.expectEqual(activity_runtime.ActivityProjection.Tone.thinking, row.tone);
     }
 
     // One tick releases all of "hello world", writes the summary row, and clears
@@ -7441,7 +7394,7 @@ test "core.app_render_runtime switches footer from Generating to done in the sam
     {
         const ctx = Runtime(CoordinatorTestApp).footerContext(&app, (&app).agent(), &upgrade_status_buf, &waiting_note_buf, 0, &steering);
         var buf: [128]u8 = undefined;
-        try std.testing.expect(render_input.frameOwnedActivityProjection(&buf, &app.shell, ctx, null) == .none);
+        try std.testing.expect(render_input.buildLiveRow(&buf, &app.shell, ctx, null) == null);
     }
 }
 
@@ -7476,14 +7429,7 @@ test "core.app_render_runtime hides loading after active tool cancellation" {
 
     try std.testing.expect(!ctx.stream.active);
     var activity_buf: [128]u8 = undefined;
-    try std.testing.expect(
-        render_input.frameOwnedActivityProjection(
-            &activity_buf,
-            &app.shell,
-            ctx,
-            null,
-        ) == .none,
-    );
+    try std.testing.expect(render_input.buildLiveRow(&activity_buf, &app.shell, ctx, null) == null);
 }
 
 test "core.app_render_runtime keeps loading while cancellation continues the turn" {

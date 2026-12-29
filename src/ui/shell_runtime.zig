@@ -1,5 +1,4 @@
 const std = @import("std");
-const activity_runtime = @import("../core/output/activity_runtime.zig");
 const builtin = @import("builtin");
 const clipboard_protocol = @import("terminal/clipboard_protocol.zig");
 const image_protocol = @import("terminal/image_protocol.zig");
@@ -781,12 +780,6 @@ pub fn detectHistoryResetUsesRis(_: Allocator) bool {
         io_mod.getenv("TERM_PROGRAM"),
         io_mod.getenv("TMUX"),
     );
-}
-
-pub fn activityProjection(
-    shell: anytype,
-) activity_runtime.ActivityProjection {
-    return shell.activityProjection();
 }
 
 pub fn activeToolActivityCount(shell: anytype) usize {

@@ -1870,8 +1870,13 @@ pub fn Runtime(comptime App: type) type {
                 return false;
             }
 
-            var label_buf: [256]u8 = undefined;
-            _ = activityShimmerLabel(app, agent, compaction, now_ms, &label_buf) orelse return false;
+            const blinks = if (app.shell.worker_status_state().projection()) |p|
+                p == .turn_thinking and p.turn_thinking.tone.blinks()
+            else if (compaction.operation) |op|
+                (if (op.visible(now_ms)) op.active() else agent.stream.active or app.pacer.hasCompletedAssistantPresentationTail())
+            else
+                agent.stream.active or app.pacer.hasCompletedAssistantPresentationTail();
+            if (!blinks) return false;
             const previous_deadline = app.shell.render_requests.animation_next_deadline_ms;
             if (!app.shell.render_requests.requestAnimationDue(now_ms)) return false;
             debug_trace.logf(
@@ -1907,31 +1912,6 @@ pub fn Runtime(comptime App: type) type {
             if (agent.stream.active or !app.shell.shimmer_is_overlay or app.shell.fullTranscriptActive()) return null;
             const wait = app.subagentWaitStatus();
             return if (wait.label.len > 0) .{ .started_ms = wait.since_ms } else null;
-        }
-
-        fn activityShimmerLabel(
-            app: *App,
-            agent: *AppAgent,
-            compaction: @import("../output/compaction_activity.zig").Snapshot,
-            now_ms: i64,
-            buf: []u8,
-        ) ?[]const u8 {
-            // A worker status, such as a request fx sends again, shows in the
-            // turn's place. Its label holds still, so only frames move its
-            // bullet.
-            switch (app.shell.activityProjection()) {
-                .turn_thinking => |status| return if (status.tone.blinks()) status.label else null,
-                .none => {},
-            }
-            switch (activity_status.compactionProjection(buf, compaction, now_ms)) {
-                .turn_thinking => |thinking| return if (thinking.tone.blinks()) thinking.label else null,
-                .none => {},
-            }
-            // Existence guard only: no frame shows this label, so it reads no clock.
-            if (!agent.stream.active and app.pacer.hasCompletedAssistantPresentationTail()) {
-                return activity_status.buildTurnLabel(buf, .{ .active = true, .phase = .generating }, 0);
-            }
-            return if (agent.stream.active) "" else null;
         }
 
         /// Logs a `host` trace line for one of main's events. Only a worker
@@ -3668,12 +3648,6 @@ const FakeShell = struct {
         return self.lifecycle.finishLifecycleBatch(alloc);
     }
 
-    pub fn activityProjection(
-        self: *const FakeShell,
-    ) activity_runtime.ActivityProjection {
-        return self.lifecycle.activityProjection();
-    }
-
     pub fn worker_status_state(self: *FakeShell) *worker_status.State {
         return self.lifecycle.worker_status_state();
     }
@@ -5032,7 +5006,7 @@ test "core.app_worker_runtime projects route recovery status activity and clears
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = &testWaitingStatus(1) });
     try tickNoop(&app);
 
-    switch (app.shell.activityProjection()) {
+    switch (app.shell.worker_status_state().projection() orelse .none) {
         .turn_thinking => |thinking| {
             try std.testing.expectEqual(activity_runtime.ActivityProjection.Tone.warning, thinking.tone);
             try std.testing.expectEqualStrings("⚠ Connection lost · retrying in 4s (try 2) · 3s", thinking.label);
@@ -5045,7 +5019,7 @@ test "core.app_worker_runtime projects route recovery status activity and clears
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = &.{ .text = @constCast("next"), .images = &.{} } });
     try tickNoop(&app);
 
-    try std.testing.expect(app.shell.activityProjection() == .none);
+    try std.testing.expect(app.shell.worker_status_state().projection() == null);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 }
 
@@ -5055,14 +5029,14 @@ test "core.app_worker_runtime clears route recovery activity on clear event but 
 
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = &testWaitingStatus(2) });
     try tickNoop(&app);
-    switch (app.shell.activityProjection()) {
+    switch (app.shell.worker_status_state().projection() orelse .none) {
         .turn_thinking => {},
         .none => return error.TestUnexpectedResult,
     }
 
     try app.agent().worker.pushEvent(std.heap.c_allocator, .clear_route_recovery_status);
     try tickNoop(&app);
-    try std.testing.expect(app.shell.activityProjection() == .none);
+    try std.testing.expect(app.shell.worker_status_state().projection() == null);
 
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = &.{
         .kind = .terminal_provider_error,
@@ -5074,7 +5048,7 @@ test "core.app_worker_runtime clears route recovery activity on clear event but 
         .body = "request failed",
     } });
     try tickNoop(&app);
-    switch (app.shell.activityProjection()) {
+    switch (app.shell.worker_status_state().projection() orelse .none) {
         .turn_thinking => |thinking| try std.testing.expectEqualStrings("⚠ Provider unavailable · stopped after 3 attempts", thinking.label),
         .none => return error.TestUnexpectedResult,
     }
@@ -5097,7 +5071,7 @@ test "core.app_worker_runtime replaces a waiting status with its terminal attemp
     } });
     try tickNoop(&app);
 
-    switch (app.shell.activityProjection()) {
+    switch (app.shell.worker_status_state().projection() orelse .none) {
         .turn_thinking => |thinking| try std.testing.expectEqualStrings(
             "⚠ Provider unavailable · test provider serialization failed · stopped after 1 attempt",
             thinking.label,
@@ -5142,7 +5116,7 @@ test "core.app_worker_runtime a recovery leaves no status and no recovered summa
     try Runtime(FakeApp).tick(&app, (&app).agent(), handlers);
 
     try std.testing.expect(!app.agent().stream.active);
-    try std.testing.expect(app.shell.activityProjection() == .none);
+    try std.testing.expect(app.shell.worker_status_state().projection() == null);
     try std.testing.expectEqual(@as(usize, 1), app.shell.lifecycle.notebook.entries.items.len);
     try std.testing.expect(std.mem.find(u8, app.shell.lifecycle.notebook.entries.items[0].raw_bytes.bytes, ui_render.dim_style) != null);
     try std.testing.expect(std.mem.find(u8, app.shell.lifecycle.notebook.entries.items[0].raw_bytes.bytes, "  2m 10s (↑10k ↓5k)") != null);
@@ -5342,7 +5316,7 @@ test "core.app_worker_runtime keeps recovery module statuses out of the transcri
     try tickNoop(&app);
 
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "recovery:") == null);
-    try std.testing.expect(app.shell.activityProjection() == .none);
+    try std.testing.expect(app.shell.worker_status_state().projection() == null);
 }
 
 test "core.app_worker_runtime records status render events only when key changes" {
@@ -5427,7 +5401,7 @@ test "core.app_worker_runtime projects API status text as sticky status row" {
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .api_status_text = try std.heap.c_allocator.dupe(u8, "⚠ API access denied · HTTP 403 · Provider: wafer") });
     try tickNoop(&app);
 
-    switch (app.shell.activityProjection()) {
+    switch (app.shell.worker_status_state().projection() orelse .none) {
         .turn_thinking => |thinking| {
             try std.testing.expectEqual(activity_runtime.ActivityProjection.Tone.danger, thinking.tone);
             try std.testing.expectEqualStrings("⚠ API access denied · HTTP 403 · Provider: wafer", thinking.label);
@@ -5437,7 +5411,7 @@ test "core.app_worker_runtime projects API status text as sticky status row" {
 
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = &.{ .text = @constCast("next"), .images = &.{} } });
     try tickNoop(&app);
-    try std.testing.expect(app.shell.activityProjection() == .none);
+    try std.testing.expect(app.shell.worker_status_state().projection() == null);
 }
 
 test "core.app_worker_runtime suppresses route recovery activity while question is active" {
@@ -5461,10 +5435,10 @@ test "core.app_worker_runtime suppresses route recovery activity while question 
             .current_index = 0,
             .entry_count = 0,
         },
-        .activity = app.shell.activityProjection(),
+        .activity = app.shell.worker_status_state().projection() orelse .none,
         .input = &input,
     };
-    try std.testing.expect(render_input.frameOwnedActivityProjection(&active_buf, &app.shell.lifecycle, ctx, null) == .none);
+    try std.testing.expect(render_input.buildLiveRow(&active_buf, &app.shell.lifecycle, ctx, null) == null);
 }
 
 test "core.app_worker_runtime drops turn token updates during cancellation" {
@@ -9403,9 +9377,6 @@ const FlushApp = struct {
         shimmer_active: bool = false,
         render_requests: render_request.RenderRequestState = .{},
         status_state: worker_status.State = .none,
-        pub fn activityProjection(_: *const @This()) activity_runtime.ActivityProjection {
-            return .none;
-        }
         pub fn worker_status_state(self: *@This()) *worker_status.State {
             return &self.status_state;
         }

@@ -1993,11 +1993,11 @@ const PaintContext = struct {
             .thinking => activity_status.markedTurnPhaseLabel(.thinking),
             .held_block => |held| activity_status.formatHeldBlockLabel(&held_buf, held),
         };
-        _ = try shimmer_runtime.paintActivityIntoSurface(surface, .{
+        _ = try shimmer_runtime.paintLiveRow(surface, .{
             .label = label,
             .shimmer_pos = 0,
-            .style = .live,
-            .thinking_blink = .lit,
+            .tone = .live,
+            .blink = .lit,
         });
     }
 };
