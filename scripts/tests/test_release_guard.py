@@ -23,7 +23,6 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 RELEASE_PATH = WORKFLOWS / "release.yml"
 DRY_RUN_PATH = WORKFLOWS / "release-dry-run.yml"
 SIGN_FROM_RUN_PATH = WORKFLOWS / "sign-macos-arm64-from-run.yml"
-RELEASE_DRAFT_PATH = REPO_ROOT / ".github" / "release-draft" / "release.yml"
 
 COMMIT = "a" * 40
 VERSION = "0.0.22"
@@ -982,18 +981,9 @@ class ReleaseGuardWorkflowWiringTests(unittest.TestCase):
         self.assertIn('--mode "$PGSO_MODE"', verify_text)
         self.assertIn('--mode "$PGSO_MODE"', workflow_job(text, "release"))
 
-    def test_release_draft_is_guarded(self) -> None:
-        self._assert_release_workflow_guarded(
-            RELEASE_DRAFT_PATH,
-            "pgso-linux-arm64-aggregate",
-            "pgso-linux-x86_64-aggregate",
-            "pgso-macos-arm64-aggregate",
-        )
-
     def test_sign_from_run_workflows_guard_arm64_binary_before_signing(self) -> None:
         for path, job_name in (
             (SIGN_FROM_RUN_PATH, "sign-macos-arm64"),
-            (RELEASE_DRAFT_PATH, "sign-macos-arm64-from-run"),
         ):
             with self.subTest(path=path.name):
                 job = workflow_job(path.read_text(encoding="utf-8"), job_name)

@@ -36,7 +36,6 @@ from scripts.tests.workflow_text import (
 REPO_ROOT = WORKFLOWS.parent.parent
 DRY_RUN_PATH = WORKFLOWS / "release-dry-run.yml"
 RELEASE_PATH = WORKFLOWS / "release.yml"
-RELEASE_DRAFT_PATH = WORKFLOWS.parent / "release-draft" / "release.yml"
 PGSO_WORKFLOWS = ("pgso-linux-arm64.yml", "pgso-linux-x86_64.yml", "pgso-macos-arm64.yml")
 PICKED = "${{ needs.select.outputs.sha }}"
 CHECKOUT = "uses: actions/checkout@"
@@ -285,7 +284,6 @@ class TriggerAndSafetyTests(unittest.TestCase):
             RELEASE_PATH,
             DRY_RUN_PATH,
             WORKFLOWS / "nightly.yml",
-            RELEASE_DRAFT_PATH,
         ]
         for path in targets:
             rel_path = path.relative_to(REPO_ROOT).as_posix()
@@ -549,7 +547,6 @@ class GreenCommitTests(unittest.TestCase):
 class HostedReleaseWorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.release_text = RELEASE_PATH.read_text(encoding="utf-8")
-        self.draft_text = RELEASE_DRAFT_PATH.read_text(encoding="utf-8")
         self.jobs = read_workflow(self.release_text)["jobs"]
 
     def test_release_workflow_builds_all_targets_on_github_with_no_external_path(self) -> None:
@@ -616,33 +613,6 @@ class HostedReleaseWorkflowTests(unittest.TestCase):
         )
         self.assertEqual(self.jobs["build-macos-x86_64"]["if"], "needs.check-version.outputs.needed == 'true'")
         self.assertEqual(self.jobs["release"]["environment"], "release")
-
-    def test_release_draft_removes_external_release_path_and_sources_only_pgso_or_intel(self) -> None:
-        package_linux = workflow_job(self.draft_text, "package-linux")
-        self.assertIn("needs: [check-version, pgso-linux-arm64-aggregate, pgso-linux-x86_64-aggregate]", package_linux)
-        self.assertIn("artifact-id: ${{ needs.pgso-linux-arm64-aggregate.outputs.artifact-id }}", package_linux)
-        self.assertIn("artifact-id: ${{ needs.pgso-linux-x86_64-aggregate.outputs.artifact-id }}", package_linux)
-
-        sign_macos = workflow_job(self.draft_text, "sign-macos")
-        self.assertIn("needs: [check-version, pgso-macos-arm64-aggregate, build-macos-x86_64, package-linux]", sign_macos)
-        self.assertIn("artifact-ids: ${{ needs.pgso-macos-arm64-aggregate.outputs.artifact-id }}", sign_macos)
-        self.assertIn("name: unsigned-macos-x86_64", sign_macos)
-
-        release_job = workflow_job(self.draft_text, "release")
-        needs_match = re.search(r"(?m)^    needs:\s*\[([^\]]+)\]", release_job)
-        self.assertIsNotNone(needs_match)
-        release_needs = {item.strip() for item in needs_match.group(1).split(",")}
-        self.assertTrue(
-            {"check-version", "package-linux", "pgso-macos-arm64-aggregate", "sign-macos", "verify-macos-x86_64"}
-            <= release_needs,
-            release_needs,
-        )
-        self.assertNotIn("release_inbox discard", release_job)
-
-        for entry_job in ("pgso-linux-x86_64-unit-tests", "pgso-linux-x86_64-seed", "pgso-macos-arm64-seed"):
-            with self.subTest(job=entry_job):
-                body = workflow_job(self.draft_text, entry_job)
-                self.assertIn("(needs.check-version.result == 'success' && needs.check-version.outputs.needed == 'true')", body)
 
 
 class ReleaseArtifactIsolationTests(unittest.TestCase):
