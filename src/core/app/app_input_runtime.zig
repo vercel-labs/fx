@@ -5981,6 +5981,9 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             if (!draftHasState(app, agent)) {
+                if (comptime agents.hasAgentField(App, "submission")) {
+                    if (agent.submission.pending) |p| if (p.phase == .awaiting_auth) if (comptime @hasDecl(App, "cancelPromptRetryAfterAuthToComposer")) app.cancelPromptRetryAfterAuthToComposer(agent);
+                }
                 _ = disarmEscapeClear(app);
                 return;
             }
@@ -6197,6 +6200,8 @@ const FakeApprovalCancelWorker = struct {
     }
 
     pub fn submitQuestionBatchAnswer(_: *FakeApprovalCancelWorker, _: std.mem.Allocator, _: ?[]const []const u8, _: ?worker_runtime.QuestionResumeObserver) !void {}
+
+    pub fn releaseTurnStartHold(_: *FakeApprovalCancelWorker) void {}
 };
 
 const FakeApprovalPacer = struct {
@@ -6264,6 +6269,7 @@ const FakeApprovalCancelApp = struct {
     terminal_input_runtime: test_ui_input.Runtime = .{},
     main_agent: struct {
         pending_images: std.ArrayList(types.ImageAttachment) = .empty,
+        submission: @import("../session/submission_state.zig").State = .{},
         approval_prompt: approval_prompt.ApprovalPrompt = .{},
         question_prompt: question_prompt.QuestionPrompt = .{},
         worker: FakeApprovalCancelWorker = .{},
@@ -6284,6 +6290,9 @@ const FakeApprovalCancelApp = struct {
     fn deinit(self: *FakeApprovalCancelApp) void {
         self.agent().approval_prompt.deinit(self.alloc);
         self.agent().question_prompt.deinit(self.alloc);
+        if (self.agent().submission.pending) |*pending| pending.deinit(self.alloc);
+        self.agent().submission.pending = null;
+        self.agent().submission.freeHeld(self.alloc);
         self.clearPendingImages(&self.main_agent);
         self.agent().pending_images.deinit(self.alloc);
         self.input_runtime.deinit(self.alloc);
@@ -6310,6 +6319,10 @@ const FakeApprovalCancelApp = struct {
 
     pub fn stopStream(self: *FakeApprovalCancelApp, _: anytype) void {
         self.agent().stream = .{};
+    }
+
+    pub fn cancelPromptRetryAfterAuthToComposer(self: *FakeApprovalCancelApp, prompt_agent: anytype) void {
+        input_submit_runtime.SubmitRuntime(FakeApprovalCancelApp).cancelPromptRetryAfterAuthToComposer(self, prompt_agent);
     }
 
     fn appendReplaceableTranscriptLine(self: *FakeApprovalCancelApp, content: []const u8) !u32 {
@@ -23022,6 +23035,34 @@ test "escape on a freeform draft arms then clears before cancelling the batch" {
     try pressFakeApprovalEscape(&app);
 
     try std.testing.expect(!app.agent().question_prompt.isActive());
+}
+
+test "direct escape on empty draft cancels parked awaiting_auth prompt" {
+    const alloc = std.testing.allocator;
+    var app = FakeApprovalCancelApp{ .alloc = alloc };
+    defer app.deinit();
+    const a = (&app).agent();
+    a.stream.active = false;
+    a.submission = .{
+        .pending = .{ .draft = .{ .turn_id = 1, .prompt = try alloc.dupe(u8, "parked prompt"), .images = &.{}, .skill_display_spans = &.{} }, .phase = .awaiting_auth },
+        .retry_after_auth = true,
+    };
+    try app.input_runtime.edit_state.input.appendSlice(alloc, "draft");
+    app.input_runtime.edit_state.cursor = 5;
+    const steps = [_]struct { ts: i64, phase: ?@import("../session/submission_state.zig").PendingPhase = null, input: []const u8, pending: bool, retry: bool, notice: []const u8 }{
+        .{ .ts = 1, .input = "draft", .pending = true, .retry = true, .notice = "" },
+        .{ .ts = 2, .input = "", .pending = true, .retry = true, .notice = "" },
+        .{ .ts = 3, .phase = .adopted, .input = "", .pending = true, .retry = true, .notice = "" },
+        .{ .ts = 4, .phase = .awaiting_auth, .input = "parked prompt", .pending = false, .retry = false, .notice = "Your last prompt had not started, so it was not sent." },
+    };
+    for (steps) |s| {
+        if (s.phase) |p| a.submission.pending.?.phase = p;
+        try Runtime(FakeApprovalCancelApp).resolveEscape(&app, a, false, s.ts);
+        try std.testing.expectEqualStrings(s.input, app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(s.pending, a.submission.pending != null);
+        try std.testing.expectEqual(s.retry, a.submission.retry_after_auth);
+        try std.testing.expectEqualStrings(s.notice, app.notice_body.items);
+    }
 }
 
 test "bare escape during approval uses worker-owned cancellation" {

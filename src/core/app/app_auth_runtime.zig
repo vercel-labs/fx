@@ -767,6 +767,13 @@ pub fn Runtime(comptime App: type) type {
             // A sign-out of the selected provider changes the credential a waiting prompt would use.
             if (logout_provider.eql(selected_provider) and try refuseCredentialChange(app, agent, .sign_out)) return;
             const hold_turn_start = logout_provider.eql(selected_provider) and logout_provider != .gateway;
+            // Release a parked prompt awaiting sign-in before taking the turn-start hold
+            // when idle, and whenever gateway sign-out proceeds without holding (RULES D9).
+            if (logout_provider.eql(selected_provider) and promptAwaitsSignIn(agent) and
+                (!hold_turn_start or (!agent.stream.active and agent.worker.queuedPromptCount() == 0)))
+            {
+                if (comptime @hasDecl(App, "cancelPromptRetryAfterAuthToComposer")) app.cancelPromptRetryAfterAuthToComposer(agent);
+            }
             if (hold_turn_start and (agent.stream.active or !agent.worker.tryHoldTurnStart())) {
                 try writeAuthNotice(app, .{ .topic = "auth", .tone = .warning, .body = sign_out_busy_message });
                 return;
@@ -5761,6 +5768,84 @@ test "a sign-out of the selected provider waits while a prompt that passed its c
         const selected = !std.mem.eql(u8, target, "codex");
         try std.testing.expectEqual(selected and waiting != .awaiting_auth, refused);
     };
+}
+
+test "logout cancels awaiting_auth prompts according to provider hold rules" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    profile_paths.resetFxHomeForTest();
+    defer profile_paths.resetFxHomeForTest();
+    const env = try StartupCredentialTestEnv.install(alloc, &.{ .{ "HOME", home }, .{ "FX_DISABLE_KEYCHAIN", "1" } });
+    defer env.deinit(alloc);
+
+    const App = struct {
+        pub const host_profile = runtime_profile.native;
+        alloc: std.mem.Allocator = std.testing.allocator,
+        selected_provider: model_provider.ProviderId = .gateway,
+        selected_model: std.ArrayList(u8) = .empty,
+        main_agent: struct {
+            session: FakeWarmingSession = .{},
+            submission: submission_state.State = .{},
+            stream: struct { active: bool = false } = .{},
+            worker: struct {
+                queued_prompts: usize = 0,
+                try_hold_turn_start: bool = true,
+                fn queuedPromptCount(self: @This()) usize {
+                    return self.queued_prompts;
+                }
+                fn tryHoldTurnStart(self: @This()) bool {
+                    return self.try_hold_turn_start;
+                }
+                fn releaseTurnStartHold(_: @This()) void {}
+            } = .{},
+        } = .{},
+        auth: TestAuth = .{},
+        model_cache: TestModelCache = .{},
+        shell: struct {
+            render_requests: TestRenderRequests = .{},
+            worker_status: @import("../output/worker_status.zig").State = .none,
+            pub fn worker_status_state(self: *@This()) *@import("../output/worker_status.zig").State {
+                return &self.worker_status;
+            }
+        } = .{},
+        refused: bool = false,
+        cancels: usize = 0,
+        fn agent(self: *@This()) *@TypeOf(self.main_agent) {
+            return &self.main_agent;
+        }
+        pub fn flushBeforeBlockingExternalWork(_: *@This()) !void {}
+        pub fn cancelPromptRetryAfterAuthToComposer(self: *@This(), prompt_agent: anytype) void {
+            self.cancels += 1;
+            prompt_agent.submission.retry_after_auth = false;
+            prompt_agent.submission.pending = null;
+            prompt_agent.worker.try_hold_turn_start = true;
+        }
+        pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+            if (std.mem.find(u8, notice.body, sign_out_busy_message) != null) self.refused = true;
+        }
+    };
+    const cases = [_]struct { p: model_provider.ProviderId, t: []const u8, active: bool = false, q: usize = 0, hold: bool = true, cancel: bool, refused: bool = false }{
+        .{ .p = .gateway, .t = "", .cancel = true },
+        .{ .p = .gateway, .t = "vercel", .active = true, .cancel = true },
+        .{ .p = .gateway, .t = "vercel", .q = 1, .cancel = true },
+        .{ .p = .codex, .t = "codex", .hold = false, .cancel = true },
+        .{ .p = .codex, .t = "codex", .active = true, .hold = false, .cancel = false, .refused = true },
+        .{ .p = .codex, .t = "codex", .q = 1, .hold = false, .cancel = false, .refused = true },
+        .{ .p = .gateway, .t = "codex", .cancel = false },
+    };
+    for (cases) |c| {
+        var app: App = .{ .selected_provider = c.p };
+        defer app.selected_model.deinit(alloc);
+        const a = app.agent();
+        a.stream.active = c.active;
+        a.worker = .{ .queued_prompts = c.q, .try_hold_turn_start = c.hold };
+        a.submission = .{ .pending = .{ .draft = .{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} }, .phase = .awaiting_auth }, .retry_after_auth = true };
+        try Runtime(App).runLogoutCommand(&app, a, c.t);
+        try std.testing.expect(app.refused == c.refused and app.cancels == @intFromBool(c.cancel) and a.submission.retry_after_auth == !c.cancel and (a.submission.pending == null) == c.cancel);
+    }
 }
 
 const TestSelectedTeam = struct {

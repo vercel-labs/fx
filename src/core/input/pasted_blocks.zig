@@ -186,7 +186,7 @@ fn rangesValidForText(text: []const u8, pastes: []const entity_spans.ByteRange) 
 /// `[Pasted text #N, M lines]` placeholder and builds its `PastedBlock` with
 /// spans offset by `base_raw_offset`. If any range is invalid, falls back to
 /// plain `text` with no blocks.
-pub fn collapseRanges(
+pub noinline fn collapseRanges(
     alloc: Allocator,
     text: []const u8,
     pastes: []const entity_spans.ByteRange,

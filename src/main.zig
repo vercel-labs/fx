@@ -2385,6 +2385,10 @@ const App = struct {
         InputSubmitRuntime.cancelPromptRetryAfterAuth(self, agent);
     }
 
+    pub fn cancelPromptRetryAfterAuthToComposer(self: *App, agent: *agents.Agent) void {
+        InputSubmitRuntime.cancelPromptRetryAfterAuthToComposer(self, agent);
+    }
+
     pub fn resumePromptAfterAuth(self: *App, agent: *agents.Agent) !void {
         try InputSubmitRuntime.resumePromptAfterAuth(self, agent, max_prompt_history);
     }

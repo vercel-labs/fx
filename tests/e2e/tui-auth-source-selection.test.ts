@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "./e2e-part";
+import { afterEach, describe, expect, test } from "./e2e-part";
 import {
   chmodSync,
   existsSync,
@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   statSync,
   unlinkSync,
@@ -18885,3 +18886,296 @@ test.skipIf(process.platform !== "darwin" || !tmuxAvailable())(
   },
   60_000,
 );
+
+describe("restore parked prompts on logout or Escape", () => {
+  const NOTICE_ONE = "Your last prompt had not started, so it was not sent.";
+  const NOTICE_TWO = "Your last 2 prompts had not started, so they were not sent.";
+  const RED_PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC", "base64");
+  const BLUE_PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC", "base64");
+  const TEAMS = [{ id: "team_alpha", slug: "alpha-team", name: "Alpha Team" }, { id: "team_beta", slug: "beta-team", name: "Beta Team" }];
+  const VISION_MODELS = [{ id: FAKE_GATEWAY_MODEL, type: "language" as const, tags: ["vision", "file-input", "tool-use"], context_window: 1_000_000 }];
+  const IMG_NOTES_RE = /^(\[Image #\d+ \(image\/[a-z]+\) [^\n]*\]\n)+/;
+  const PARKED_ENV: Record<string, string | undefined> = { AI_GATEWAY_API_KEY: undefined, VERCEL_OIDC_TOKEN: undefined, GEMINI_API_KEY: undefined, FX_HOME: undefined, FX_DISABLE_KEYCHAIN: "1", FX_SOUND: "0", FX_E2E_DISABLE_DOTENV: "1", FX_TRACE_SCOPES: "auth,input,prompt" };
+  type GatewayPart = { type: string; text?: string; mediaType?: string; data?: { type?: string; data?: string } };
+  const mkdir0700 = (d: string) => { mkdirSync(d, { recursive: true, mode: 0o700 }); chmodSync(d, 0o700); };
+  const write0600 = (f: string, data: string | Uint8Array) => { writeFileSync(f, data, { mode: 0o600 }); chmodSync(f, 0o600); };
+  const countSub = (text: string, sub: string) => text.split(sub).length - 1;
+  const countLogout = (text: string) => countSub(text, "Signed out of fx.") + countSub(text, "No fx login session found.");
+  const seedExpiredLogin = (testHome: string, issuerUrl: string) => signInKeyedFxLogin(testHome, { issuer: issuerUrl, client_id: "test-client", access_token: LOGIN_TOKEN, refresh_token: "seeded-refresh-token", expires_at_ms: Date.now() - 60_000, scope: "openid offline_access use:ai-gateway", token_type: "Bearer", account_id: "acct_alpha", team_id: "team_alpha", team_slug: "alpha-team" });
+  const pasteHex = (t: TmuxSession, text: string) => t.sendHexBytes(["1b", "5b", "32", "30", "30", "7e", ...Array.from(new TextEncoder().encode(text), (b) => b.toString(16).padStart(2, "0")), "1b", "5b", "32", "30", "31", "7e"]);
+  const userParts = (raw: string): GatewayPart[] => (JSON.parse(raw) as { prompt: Array<{ role: string; content: GatewayPart[] }> }).prompt.findLast((e) => e.role === "user")?.content ?? [];
+  const mulberry32 = (seed: number) => { let a = seed | 0; return () => { a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; };
+
+  function composerText(pane: string): string {
+    const rows = pane.split("\n").map((l) => l.trimEnd());
+    let end = rows.length - 1;
+    while (end >= 0 && !rows[end]!.startsWith("┃")) end -= 1;
+    if (end < 0) return "";
+    let start = end;
+    while (start > 0 && rows[start - 1]!.startsWith("┃")) start -= 1;
+    return rows.slice(start, end + 1).map((l) => (l.startsWith("┃ ") ? l.slice(2) : l.slice(1))).join("\n");
+  }
+
+  async function setupParked(prefix: string, reply: (body: string) => FakeGatewayResponse, opts: { vision?: boolean; storedKey?: boolean } = {}) {
+    home = mkdtempSync(join(tmpdir(), prefix));
+    stderrPath = join(home, "stderr.log");
+    write0600(stderrPath, "");
+    const caseHome = join(home, "run", "home"), ws = join(home, "run", "ws"), tracePath = join(home, "run", "trace.log");
+    mkdir0700(caseHome);
+    mkdirSync(ws, { recursive: true, mode: 0o755 });
+    gateway = startDynamicFakeGateway(reply, opts.vision ? { models: VISION_MODELS } : undefined);
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, { rejectRefreshGrant: true, teams: TEAMS });
+    seedExpiredLogin(caseHome, oauth.issuerUrl);
+    if (opts.storedKey) {
+      mkdir0700(join(caseHome, ".fx"));
+      write0600(join(caseHome, ".fx", "api-key"), `${STORED_TOKEN}\n`);
+      write0600(join(caseHome, ".fx", "settings.json"), `${JSON.stringify({ credential_source: "fx_login" })}\n`);
+    }
+    session = await startFx(caseHome, stderrPath, gateway, oauth.issuerUrl, tracePath, PARKED_ENV, realpathSync(ws));
+    await session.waitForComposer(TIMEOUT);
+    return { caseHome, ctx: `trace=${tracePath}`, fx: session, gw: gateway, issuerUrl: oauth.issuerUrl };
+  }
+
+  async function clearComposer(fx: TmuxSession): Promise<void> {
+    await fx.sendKeys("Escape");
+    await fx.waitForPane((p) => p.includes("esc again to clear"), TIMEOUT);
+    await fx.sendKeys("Escape");
+    await fx.waitForPane((p) => composerText(p) === "" && !p.includes("esc again to clear"), TIMEOUT);
+  }
+
+  async function attachAndSend(fx: TmuxSession, imagePath: string, promptText: string): Promise<void> {
+    await pasteHex(fx, imagePath);
+    const chip = composerText(await fx.waitForPane((p) => /^\[Image \d+\]$/.test(composerText(p)), TIMEOUT));
+    await fx.sendLiteralText(` ${promptText}`);
+    await fx.waitForPane((p) => composerText(p) === `${chip} ${promptText}`, TIMEOUT);
+    await fx.sendKeys("Enter");
+  }
+
+  function parseChip(line: string, expectedPrompt: string, ctx: string): number {
+    const match = /^\[Image (\d+)\] (.*)$/.exec(line);
+    expect(match, `${ctx}: expected image chip in ${JSON.stringify(line)}`).not.toBeNull();
+    expect(Number(match![1]), ctx).toBeGreaterThanOrEqual(1);
+    expect(match![2], ctx).toBe(expectedPrompt);
+    return Number(match![1]);
+  }
+
+  async function signInBeta(fx: TmuxSession): Promise<void> {
+    await fx.sendText("/login");
+    await fx.waitForPane((p) => p.includes("vercel") && p.includes("codex"), TIMEOUT);
+    await fx.sendKeys("Enter");
+    await fx.waitForPane((p) => p.includes("oauth") && p.includes("api-key"), TIMEOUT);
+    await fx.sendKeys("Enter");
+    await fx.waitForPane((p) => (p.includes("alpha-team") || p.includes("Alpha Team")) && (p.includes("beta-team") || p.includes("Beta Team")), TIMEOUT);
+    await fx.sendKeys("Down");
+    await fx.sendKeys("Enter");
+    await fx.waitForText("Changed Vercel team to Beta Team (beta-team).", TIMEOUT);
+  }
+
+  async function waitParked(fx: TmuxSession, gw: ReturnType<typeof startFakeGateway>, ctx: string): Promise<void> {
+    const pane = await fx.waitForPane((p) => p.includes("Your prompt is saved.") && turnSettled(p), TIMEOUT);
+    expect(composerText(pane), ctx).toBe("");
+    expect(gw.requests, ctx).toHaveLength(0);
+  }
+
+  async function waitRestored(fx: TmuxSession, isLogout: boolean, notice: string, needle: string, ctx: string): Promise<string> {
+    if (isLogout) await fx.waitForPane((p) => p.includes("No fx login session found.") || p.includes("Signed out of fx."), TIMEOUT);
+    const pane = await fx.waitForPane((p) => composerText(p).includes(needle) && (isLogout || collapsedText(p).includes(notice)), TIMEOUT);
+    if (isLogout) expect(collapsedText(await fx.captureFullScrollback()), ctx).toContain(notice);
+    return pane;
+  }
+
+  async function verifyFreshAfterSignIn(fx: TmuxSession, gw: ReturnType<typeof startFakeGateway>, caseHome: string, ctx: string, fresh: string, reply: string, forbidden: string[], noFiles = false, clear = true): Promise<void> {
+    if (clear) await clearComposer(fx);
+    await signInBeta(fx);
+    expect(savedTeamId(caseHome), ctx).toBe("team_beta");
+    expect(gw.requests, ctx).toHaveLength(0);
+    await fx.sendText(fresh);
+    await fx.waitForReplyAndTurnEnd(reply, TIMEOUT);
+    expect(gw.requests, ctx).toHaveLength(1);
+    expect(gw.requests[0]!.headers.get("authorization"), ctx).toBe(`Bearer ${ACQUIRED_LOGIN_TOKEN}`);
+    expect(gw.requests[0]!.body, ctx).toContain(fresh);
+    for (const token of forbidden) expect(gw.requests[0]!.body, ctx).not.toContain(token);
+    if (noFiles) expect(userParts(gw.requests[0]!.body).filter((p) => p.type === "file"), ctx).toHaveLength(0);
+    expect(readFileSync(stderrPath!, "utf8"), ctx).toBe("");
+  }
+
+  for (const trigger of ["Escape", "/logout"] as const) {
+    const tag = trigger === "Escape" ? "ESC" : "LOGOUT";
+    tmuxTest(`${trigger} restores a parked prompt with image and does not auto-replay on sign-in`, async () => {
+      const parked = `PARKED_IMG_${tag}`, fresh = `FRESH_IMG_${tag}`, reply = `FRESH_IMG_REPLY_${tag}`;
+      const { caseHome, ctx, fx, gw } = await setupParked(`fx-tui-${tag.toLowerCase()}-parked-`, (body) => fakeGatewayFinalText(body.includes(parked) ? "UNEXPECTED_PARKED_REPLY" : reply), { vision: true });
+      const imagePath = join(home!, `parked-${tag.toLowerCase()}.png`);
+      write0600(imagePath, RED_PNG);
+      await attachAndSend(fx, imagePath, parked);
+      await waitParked(fx, gw, ctx);
+      if (trigger === "Escape") await fx.sendKeys("Escape");
+      else await fx.sendText("/logout");
+      parseChip(composerText(await waitRestored(fx, trigger === "/logout", NOTICE_ONE, parked, ctx)), parked, ctx);
+      expect(gw.requests, ctx).toHaveLength(0);
+      await verifyFreshAfterSignIn(fx, gw, caseHome, ctx, fresh, reply, [parked], true);
+    }, 60_000);
+
+    tmuxTest(`${trigger} restores two parked prompts in order without auto-replay`, async () => {
+      const first = `FIRST_PARKED_${tag}`, second = `SECOND_HELD_${tag}`, fresh = `FRESH_HELD_${tag}`, reply = `FRESH_HELD_REPLY_${tag}`;
+      const { caseHome, ctx, fx, gw } = await setupParked(`fx-tui-${tag.toLowerCase()}-held-`, (body) => fakeGatewayFinalText(body.includes(first) || body.includes(second) ? "UNEXPECTED_PARKED_REPLY" : reply));
+      await fx.sendText(first);
+      await waitParked(fx, gw, ctx);
+      await fx.sendText(second);
+      await fx.waitForText(`┋ ${second}`, TIMEOUT);
+      if (trigger === "Escape") {
+        await fx.sendLiteralText("DRAFT_KEEP");
+        await fx.waitForPane((p) => composerText(p) === "DRAFT_KEEP", TIMEOUT);
+        await fx.sendKeys("Escape");
+        const armed = await fx.waitForPane((p) => p.includes("esc again to clear"), TIMEOUT);
+        expect(composerText(armed), ctx).toBe("DRAFT_KEEP");
+        expect(armed, ctx).toContain(`┋ ${second}`);
+        expect(collapsedText(await fx.captureFullScrollback()), ctx).not.toContain("had not started, so");
+        await fx.sendKeys("Escape");
+        const cleared = await fx.waitForPane((p) => composerText(p) === "" && !p.includes("esc again to clear"), TIMEOUT);
+        expect(cleared, ctx).toContain(`┋ ${second}`);
+        expect(collapsedText(await fx.captureFullScrollback()), ctx).not.toContain("had not started, so");
+        expect(gw.requests, ctx).toHaveLength(0);
+        await fx.sendKeys("Escape");
+      } else {
+        await fx.sendText("/logout");
+      }
+      const pane = await waitRestored(fx, trigger === "/logout", NOTICE_TWO, second, ctx);
+      expect(composerText(pane), ctx).toBe(`${first}\n\n${second}`);
+      expect(pane, ctx).not.toContain(`┋ ${second}`);
+      expect(gw.requests, ctx).toHaveLength(0);
+      await verifyFreshAfterSignIn(fx, gw, caseHome, ctx, fresh, reply, [first, second]);
+    }, 60_000);
+  }
+
+  for (const mode of ["unlinked", "dual"] as const) {
+    tmuxTest(`/logout resubmit preserves ${mode === "unlinked" ? "unlinked PNG snapshot" : "dual staged and restored images in [blue, red] order"}`, async () => {
+      const parked = mode === "unlinked" ? "PARKED_IMAGE_RESUBMIT" : "FIRST_PARKED_IMAGE_PROMPT";
+      const reply = `RESTORED_${mode.toUpperCase()}_REPLY`;
+      const { caseHome, ctx, fx, gw } = await setupParked(`fx-tui-logout-${mode}-`, () => fakeGatewayFinalText(reply), { vision: true, storedKey: true });
+      const redPath = join(home!, "first-red.png"), bluePath = join(home!, "second-blue.png");
+      write0600(redPath, RED_PNG);
+      if (mode === "dual") write0600(bluePath, BLUE_PNG);
+      await attachAndSend(fx, redPath, parked);
+      await waitParked(fx, gw, ctx);
+      let restoredId: number;
+      if (mode === "unlinked") {
+        unlinkSync(redPath);
+        await fx.sendText("/logout");
+        restoredId = parseChip(composerText(await waitRestored(fx, true, NOTICE_ONE, parked, ctx)), parked, ctx);
+        expect(gw.requests, ctx).toHaveLength(0);
+        await fx.sendLiteralText(" RESUBMITTED");
+        await fx.waitForPane((p) => composerText(p) === `[Image ${restoredId}] ${parked} RESUBMITTED`, TIMEOUT);
+      } else {
+        await pasteHex(fx, bluePath);
+        await fx.waitForPane((p) => composerText(p) === "[Image 2]", TIMEOUT);
+        await fx.sendLiteralText(" /logout");
+        await fx.waitForPane((p) => composerText(p) === "[Image 2] /logout", TIMEOUT);
+        await fx.sendKeys("Enter");
+        const composerLines = composerText(await waitRestored(fx, true, NOTICE_ONE, parked, ctx)).split("\n");
+        expect(composerLines.slice(0, 2), ctx).toEqual(["[Image 2]", ""]);
+        expect(composerLines, ctx).toHaveLength(3);
+        restoredId = parseChip(composerLines[2]!, parked, ctx);
+        expect(restoredId, ctx).not.toBe(2);
+        expect(gw.requests, ctx).toHaveLength(0);
+      }
+      await fx.sendKeys("Enter");
+      await fx.waitForReplyAndTurnEnd(reply, TIMEOUT);
+      expect(gw.requests, ctx).toHaveLength(1);
+      expect(gw.requests[0]!.headers.get("authorization"), ctx).toBe(`Bearer ${STORED_TOKEN}`);
+      const parts = userParts(gw.requests[0]!.body);
+      const files = parts.filter((p) => p.type === "file");
+      const expectedPngs = mode === "unlinked" ? [RED_PNG] : [BLUE_PNG, RED_PNG];
+      expect(files, ctx).toHaveLength(expectedPngs.length);
+      expectedPngs.forEach((bytes, idx) => {
+        expect(files[idx]!.mediaType, ctx).toBe("image/png");
+        expect(Buffer.from(files[idx]!.data?.data ?? "", "base64"), ctx).toEqual(bytes);
+      });
+      const text = parts.find((p) => p.type === "text")?.text ?? "";
+      expect(text, ctx).toContain(`[Image #${restoredId} (image/png)`);
+      expect(text, ctx).not.toContain("not sent");
+      expect(text, ctx).not.toContain(redPath);
+      if (mode === "unlinked") expect(text.replace(IMG_NOTES_RE, ""), ctx).toBe(`[Image #${restoredId}] ${parked} RESUBMITTED`);
+      else {
+        expect(text, ctx).toContain("[Image #2 (image/png)");
+        expect(text, ctx).not.toContain(bluePath);
+        expect(text.replace(IMG_NOTES_RE, ""), ctx).toMatch(new RegExp(`^\\[Image #2\\] ?\\n\\n\\[Image #${restoredId}\\] ${parked}$`));
+      }
+      await signInBeta(fx);
+      expect(savedTeamId(caseHome), ctx).toBe("team_beta");
+      expect(gw.requests, ctx).toHaveLength(1);
+      expect(readFileSync(stderrPath!, "utf8"), ctx).toBe("");
+    }, 60_000);
+  }
+
+  tmuxTest("restoring a parked collapsed slash-prefixed paste keeps it collapsed and sends it as a prompt on Enter", async () => {
+    const marker = "RESTORED_COLLAPSED_MODEL_PASTE", pastedPrompt = `/model ${marker} ${"x".repeat(1024)}`;
+    const { ctx, fx, gw } = await setupParked("fx-tui-logout-collapsed-paste-", () => fakeGatewayFinalText("RESTORED_COLLAPSED_PASTE_REPLY"), { storedKey: true });
+    await fx.pasteText(pastedPrompt);
+    expect(composerText(await fx.waitForPane((p) => composerText(p).includes("[Pasted text #"), TIMEOUT)), ctx).not.toContain("/model ");
+    await fx.sendKeys("Enter");
+    await waitParked(fx, gw, ctx);
+    await fx.sendText("/logout");
+    const restored = composerText(await waitRestored(fx, true, NOTICE_ONE, "[Pasted text #", ctx));
+    expect(restored, ctx).toMatch(/^\[Pasted text #\d+, 1 line\]$/);
+    expect(restored, ctx).not.toContain("/model ");
+    expect(restored, ctx).not.toContain(marker);
+    expect(gw.requests, ctx).toHaveLength(0);
+    await fx.sendKeys("Enter");
+    await fx.waitForReplyAndTurnEnd("RESTORED_COLLAPSED_PASTE_REPLY", TIMEOUT);
+    expect(gw.requests, ctx).toHaveLength(1);
+    expect(gw.requests[0]!.headers.get("authorization"), ctx).toBe(`Bearer ${STORED_TOKEN}`);
+    expect(userParts(gw.requests[0]!.body).find((p) => p.type === "text")?.text ?? "", ctx).toBe(pastedPrompt);
+    expect(collapsedText(await fx.captureFullScrollback()), ctx).not.toContain("Slash commands can't include a collapsed paste.");
+    expect(readFileSync(stderrPath!, "utf8"), ctx).toBe("");
+  }, 60_000);
+
+  tmuxTest("seeded outside fuzz restores parked prompts across Escape and /logout without auto-replay or slash execution", async () => {
+    const SEED = 20261228, rand = mulberry32(SEED);
+    const schedule = (["Escape", "/logout"] as const).flatMap((trigger) => (["plain", "with_image", "slash_paste"] as const).map((kind) => ({ trigger, kind })));
+    for (let i = schedule.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(rand() * (i + 1));
+      [schedule[i], schedule[j]] = [schedule[j]!, schedule[i]!];
+    }
+    const { caseHome, ctx, fx, gw, issuerUrl } = await setupParked("fx-tui-parked-fuzz-", (body) => fakeGatewayFinalText(body.includes("FUZZ_PARKED_") ? "UNEXPECTED_PARKED_REPLY" : "FUZZ_FRESH_REPLY"), { vision: true });
+    const imgPath = join(home!, "fuzz-red.png");
+    write0600(imgPath, RED_PNG);
+    let savedCount = 0, droppedCount = 0, logoutCount = 0;
+    for (let i = 0; i < schedule.length; i += 1) {
+      const { trigger, kind } = schedule[i]!, marker = `FUZZ_PARKED_${i}`, stepCtx = `${ctx} seed=${SEED} i=${i} trigger=${trigger} kind=${kind}`;
+      if (i > 0) seedExpiredLogin(caseHome, issuerUrl);
+      if (kind === "plain") await fx.sendText(marker);
+      else if (kind === "with_image") await attachAndSend(fx, imgPath, marker);
+      else {
+        await fx.pasteText(`/model ${marker} ${"x".repeat(1024)}`);
+        expect(composerText(await fx.waitForPane((p) => composerText(p).includes("[Pasted text #"), TIMEOUT)), stepCtx).not.toContain("/model ");
+        await fx.sendKeys("Enter");
+      }
+      await fx.waitForStableScrollback((s) => countSub(collapsedText(s), "Your prompt is saved.") > savedCount, TIMEOUT);
+      await fx.waitForPane((p) => composerText(p) === "" && turnSettled(p), TIMEOUT);
+      savedCount += 1;
+      expect(gw.requests, stepCtx).toHaveLength(0);
+      if (trigger === "Escape") await fx.sendKeys("Escape");
+      else await fx.sendText("/logout");
+      const sb = collapsedText(await fx.waitForStableScrollback((s) => countSub(collapsedText(s), NOTICE_ONE) > droppedCount && (trigger === "Escape" || countLogout(collapsedText(s)) > logoutCount), TIMEOUT));
+      droppedCount += 1;
+      if (trigger === "/logout") logoutCount += 1;
+      const pane = await fx.waitForPane((p) => composerText(p).includes(kind === "slash_paste" ? "[Pasted text #" : marker), TIMEOUT);
+      if (kind === "plain") expect(composerText(pane), stepCtx).toBe(marker);
+      else if (kind === "with_image") parseChip(composerText(pane), marker, stepCtx);
+      else {
+        expect(composerText(pane), stepCtx).toMatch(/^\[Pasted text #\d+, 1 line\]$/);
+        expect(composerText(pane), stepCtx).not.toContain("/model ");
+        expect(sb, stepCtx).not.toContain("Slash commands can't include a collapsed paste.");
+        expect(sb, stepCtx).not.toContain("Unknown command");
+      }
+      expect(gw.requests, stepCtx).toHaveLength(0);
+      await clearComposer(fx);
+      if (trigger === "Escape" && i < schedule.length - 1) {
+        await fx.sendText("/logout");
+        await fx.waitForStableScrollback((s) => countLogout(collapsedText(s)) > logoutCount, TIMEOUT);
+        logoutCount += 1;
+      }
+    }
+    await verifyFreshAfterSignIn(fx, gw, caseHome, ctx, "FUZZ_FRESH", "FUZZ_FRESH_REPLY", ["FUZZ_PARKED_"], false, false);
+  }, 90_000);
+});

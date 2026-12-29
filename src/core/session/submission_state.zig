@@ -35,6 +35,10 @@ pub const PendingPromptDraft = struct {
     /// (`WorkerRuntime.acceptUserInput`), or null when the session keeps no log. The draft holds it until the
     /// worker takes the prompt with it, and withdraws it if the prompt leaves first.
     input_id: ?u64 = null,
+    /// True when the prompt included a collapsed paste or came from a prompt-only
+    /// channel, so restoring it keeps its text wrapped as collapsed paste blocks
+    /// and never lets Enter run it as a slash command.
+    prompt_only: bool = false,
 
     pub fn deinit(self: PendingPromptDraft, alloc: std.mem.Allocator) void {
         alloc.free(self.prompt);
