@@ -801,7 +801,7 @@ pub fn refusedForAgent(ai_agent: ?[]const u8) bool {
 }
 
 /// Lowercase hex of a hash.
-fn hex(value: Hash) HashHex {
+pub fn hex(value: Hash) HashHex {
     return std.fmt.bytesToHex(value, .lower);
 }
 

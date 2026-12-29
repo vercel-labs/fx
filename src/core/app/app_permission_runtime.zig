@@ -804,7 +804,7 @@ test "app_permission_runtime reset clears grants before syncing permission state
     app.permission_engine.mode = .auto;
     try app.permission_engine.allow(std.testing.allocator, "run_command", "/tmp/workspace::git status", 0);
 
-    _ = try Runtime(TestApp).tryReset(&app, (&app).agent(), .shortcut);
+    try Runtime(TestApp).reset(&app, (&app).agent());
 
     try std.testing.expectEqual(types.PermissionMode.ask, app.permission_engine.mode);
     try std.testing.expectEqual(@as(usize, 0), app.permission_engine.grants.items.len);

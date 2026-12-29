@@ -7719,21 +7719,7 @@ fn streamMainCompletion(
     arena: Allocator,
     request: agent_stream_provider.ModelRequest,
 ) !runtime_gateway_step.StreamResult {
-    var result = try runtime_gateway_step.streamModelCompletion(deps.agent_stream_provider, arena, request);
-    if (result != .completed) return result;
-    const confirm = deps.confirm_session_writer orelse return result;
-    confirm(deps.ctx) catch |err| switch (err) {
-        error.SessionPersistenceUncertain,
-        error.SessionWriterChanged,
-        error.SessionWriterParked,
-        error.SessionCommitFailed,
-        => {
-            result.deinit(arena);
-            return err;
-        },
-        else => debug_trace.logf("agent", "session writer check failed err={s}", .{@errorName(err)}),
-    };
-    return result;
+    return runtime_gateway_step.streamModelCompletion(deps.agent_stream_provider, arena, request);
 }
 
 fn persistRecoveryCheckpoint(
