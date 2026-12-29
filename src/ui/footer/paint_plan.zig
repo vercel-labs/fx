@@ -320,9 +320,16 @@ pub fn composeFooterFrame(
         } else if (question_projection) |projection| {
             try pushQuestionPanelRows(alloc, &frame, plan, rows.picker_start, input.picker_rows, projection, shell.layout.cols);
         } else if (wait_card) |card| {
+            const text = try wait_card_ui.composePanelText(alloc, card, shell.layout.cols, input.picker_rows);
+            defer alloc.free(text);
+            var line_start: usize = 0;
             var card_row_index: u16 = 0;
             while (card_row_index < input.picker_rows) : (card_row_index += 1) {
-                var card_row = try wait_card_ui.composeRow(alloc, card, card_row_index, shell.layout.cols);
+                const line = question_ui.nextPanelLine(text, &line_start);
+                var card_row: std.ArrayList(u8) = .empty;
+                defer card_row.deinit(alloc);
+                try row_text.appendClipped(alloc, &card_row, line, shell.layout.cols);
+                try card_row.appendSlice(alloc, ui_render.reset_style);
                 try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + card_row_index, &card_row);
             }
         } else if (compact_command_menu) |menu| {
@@ -671,7 +678,21 @@ pub fn composeFooterFrame(
         try input_presentation.composeUsageMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, ctx.usage_menu)
     else if (input.show_picker and input.picker_kind == .slash and input.slash_menu_layout != null)
         try input_presentation.composeSlashMenuHintRow(alloc, shell.layout.cols)
-    else blk: {
+    else if (wait_card) |card| blk: {
+        var card_view: wait_card_ui.View = undefined;
+        try wait_card_ui.viewFor(card, &card_view);
+        var hint_ctx = ctx;
+        hint_ctx.question = question_ui.panelProjection(card_view.panel);
+        hint_ctx.wait_card = null;
+        hint_row_is_status_line = true;
+        break :blk try input_presentation.composeHintRow(
+            alloc,
+            approval_active,
+            hint_ctx,
+            signInOnScreen(input),
+            shell.layout.cols,
+        );
+    } else blk: {
         hint_row_is_status_line = true;
         danger_status_visible = input_presentation.dangerStatusText(
             approval_active,
