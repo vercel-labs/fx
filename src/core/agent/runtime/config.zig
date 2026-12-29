@@ -36,7 +36,6 @@ pub const Config = struct {
     toolbox_behind: []const []const u8 = &toolbox.default_behind,
     skill_bindings: []const skill_invocation.ExplicitBinding = &.{},
     gateway_retry_count: usize,
-    gateway_chat_url: []const u8,
     advertised_tool_names: []const []const u8 = &.{},
     advertised_functions: []const model_tool_schema.FunctionSchema = &.{},
     initial_dynamic_tools: []const stream_provider.DynamicFunctionTool = &.{},
@@ -47,7 +46,6 @@ pub const Config = struct {
     },
     custom_tool_guidance: []const u8 = "",
     agent_step_limit: usize,
-    step_limit_notice: []const u8 = default_step_limit_notice,
     cancel_flag: *std.atomic.Value(bool),
     review_cancel_flag: ?*std.atomic.Value(bool) = null,
     /// Set by a host that can ask the user, which only the TUI does: a
@@ -160,7 +158,6 @@ test "a request's provider options keep what its model takes and add the provide
     const config: Config = .{
         .system_prompt = "",
         .gateway_retry_count = 0,
-        .gateway_chat_url = "",
         .agent_step_limit = 1,
         .cancel_flag = &cancel,
         .recovery_retry_budget_ms = null,

@@ -403,12 +403,12 @@ fn reviewInner(self: *const auto_classifier.Reviewer, alloc: std.mem.Allocator, 
         var res = transport.send(alloc, self.model, pay, dl, if (att > 1) (request.review_turn.review_cancel_flag orelse cancel_flag) else cancel_flag) catch |e| {
             if (obs) |c| c.emit(.{ .model_end = .{ .id = c.id, .error_name = @errorName(e), .cancelled = e == error.Cancelled } });
             if (e == error.OutOfMemory or e == error.Cancelled) return if (e == error.Cancelled and att > 1 and !cancel_flag.load(.seq_cst)) .{ .invalid = .transport_permanent } else e;
-            (auto_classifier.SendReport{ .log = request.attempt_log, .review = "first", .target_call_id = request.review_turn.target_call_id, .model = self.model, .payload = pay }).finish(att, .call_failed, ms, "", .{ .kind = .rejected, .error_name = @errorName(e) }, .{});
+            (auto_classifier.SendReport{ .log = request.attempt_log, .review = "first", .target_call_id = request.review_turn.target_call_id, .model = self.model, .payload = pay }).finish(att, .call_failed, ms, "", .{ .kind = .rejected, .error_name = @errorName(e) });
             return .{ .invalid = .transport_call_failed };
         };
         if (obs) |c| c.emit(.{ .model_end = if (res == .completion) .{ .id = c.id, .completion = res.completion.completion, .cancelled = cancel_flag.load(.seq_cst) } else if (res == .failed) .{ .id = c.id, .error_name = if (res.failed.error_name.len > 0) res.failed.error_name else @tagName(res.failed.kind) } else .{ .id = c.id, .error_name = "cancelled", .cancelled = true } });
         if (res != .completion) {
-            (auto_classifier.SendReport{ .log = request.attempt_log, .review = "first", .target_call_id = request.review_turn.target_call_id, .model = self.model, .payload = pay }).finish(att, if (res == .cancelled) .cancelled else if (res.failed.kind == .timed_out) .timed_out else if (res.failed.temporary()) .transient_failure else .permanent_failure, ms, "", if (res == .failed) res.failed else null, .{});
+            (auto_classifier.SendReport{ .log = request.attempt_log, .review = "first", .target_call_id = request.review_turn.target_call_id, .model = self.model, .payload = pay }).finish(att, if (res == .cancelled) .cancelled else if (res.failed.kind == .timed_out) .timed_out else if (res.failed.temporary()) .transient_failure else .permanent_failure, ms, "", if (res == .failed) res.failed else null);
             if (res == .cancelled) return if (att > 1 and !cancel_flag.load(.seq_cst)) .{ .invalid = .transport_permanent } else error.Cancelled else if (retries.plan.failed(res.failed, auto_classifier.retryNowMs()) == .stop) {
                 debug_trace.logf("permission", "event=auto_review_transport_stop kind={s} error={s} http_status={d} sends={d} target_call_id={s}", .{ @tagName(res.failed.kind), res.failed.error_name, res.failed.http_status, att, request.review_turn.target_call_id });
                 return .{ .invalid = if (res.failed.kind == .timed_out) .transport_timed_out else if (res.failed.temporary()) .transport_transient else .transport_permanent };
@@ -422,7 +422,7 @@ fn reviewInner(self: *const auto_classifier.Reviewer, alloc: std.mem.Allocator, 
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
         if (retries.plan.budget_ms != null) auto_classifier.checkBudget(if (retries.overall_deadline.raw.nanoseconds > dl.raw.nanoseconds) retries.overall_deadline else dl, cancel_flag) catch |e| return auto_classifier.constructionFailure(e);
         const p = try parseDecision(alloc, res.completion.completion);
-        (auto_classifier.SendReport{ .log = request.attempt_log, .review = "first", .target_call_id = request.review_turn.target_call_id, .model = self.model, .payload = pay }).finish(att, if (p == .invalid and p.invalid.is_malformed_completion()) .malformed else .answered, ms, if (res.completion.completion.tool_calls.len > 0) res.completion.completion.tool_calls[0].arguments_json else res.completion.completion.content orelse "", null, res.completion.completion.usage);
+        (auto_classifier.SendReport{ .log = request.attempt_log, .review = "first", .target_call_id = request.review_turn.target_call_id, .model = self.model, .payload = pay }).finish(att, if (p == .invalid and p.invalid.is_malformed_completion()) .malformed else .answered, ms, if (res.completion.completion.tool_calls.len > 0) res.completion.completion.tool_calls[0].arguments_json else res.completion.completion.content orelse "", null);
         return if (p == .valid) .{ .valid = .{ .risk = if (p.valid.decision == .clear) .low else .high, .decision = p.valid.decision, .rationale = p.valid.rationale } } else .{ .invalid = p.invalid };
     }
 }

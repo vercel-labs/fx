@@ -263,7 +263,7 @@ test "auto_review timeout schedule 4/8/15s and 5m/uncapped retry" {
     try testing.expectEqual(@as(u32, 15_000), review_retry.attemptTimeoutMs(2, null, 30_000));
     try testing.expectEqual(@as(u32, 15_000), review_retry.attemptTimeoutMs(9, null, 30_000));
     var uncapped: review_retry.Retry = .{ .budget_ms = null };
-    try testing.expectEqual(review_retry.Retry.Next.wait, uncapped.failed(review_retry.Failure.ofHttpStatus(503, null), 0));
+    try testing.expect(uncapped.failed(review_retry.Failure.ofHttpStatus(503, null), 0) == .wait);
     try testing.expectEqual(@as(?u64, null), uncapped.remainingBudgetMs(999_999));
 }
 

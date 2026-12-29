@@ -1,7 +1,7 @@
 const std = @import("std");
 const flate = std.compress.flate;
 
-pub const theme_names = [_][]const u8{
+const theme_names = [_][]const u8{
     "geist",
     "breadbin",
     "dotmatrix",

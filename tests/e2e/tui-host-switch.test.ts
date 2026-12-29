@@ -4554,7 +4554,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       const folder = mkdtempSync(join(tmpdir(), "fx-grace-bullet-"));
       const tracePath = join(folder, "trace.log");
       const waitRow = /\u2022 Waiting on 1 subagent \(\d+s\)/;
-      const darkWaitRow = /^ {4}Waiting on 1 subagent \(\d+s\)/m;
+      const darkWaitRow = /^ {2}Waiting on 1 subagent \(\d+s\)/m;
       let childCalls = 0;
       // Each round's reply waits until its turn's row shows, so the frames
       // between the send and the reply are painted.

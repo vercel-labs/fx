@@ -309,12 +309,7 @@ pub const Ledger = struct {
         unattributed,
     };
 
-    /// Counts one billed request. Pure and allocation-free.
-    pub fn record(self: *Ledger, usage: Usage, source: Source) Outcome {
-        return self.recordCounts(usage, source).outcome;
-    }
-
-    /// What `record` did, and the request's counts before and after it.
+    /// What `recordCounts` did, and the request's counts before and after it.
     const Recorded = struct {
         outcome: Outcome,
         before: Usage = .{},
@@ -619,12 +614,12 @@ fn withId(source: Source, id: []const u8, price: Price) Source {
 test "a later confirmation replaces a pending charge, and the same confirmation twice counts once" {
     var ledger: Ledger = .{};
     const counts: Usage = .{ .input_tokens = 64_000, .output_tokens = 2_600 };
-    try std.testing.expectEqual(Ledger.Outcome.added, ledger.record(counts, withId(gateway, "gen_1", .pending)));
+    try std.testing.expectEqual(Ledger.Outcome.added, ledger.recordCounts(counts, withId(gateway, "gen_1", .pending)).outcome);
     try std.testing.expectEqual(CostStatus.pending, ledger.total(0).costStatus());
     try std.testing.expect(ledger.total(0).usd == null);
 
-    try std.testing.expectEqual(Ledger.Outcome.replaced, ledger.record(counts, withId(gateway, "gen_1", .{ .reported = usd("0.95") })));
-    try std.testing.expectEqual(Ledger.Outcome.replaced, ledger.record(counts, withId(gateway, "gen_1", .{ .reported = usd("0.95") })));
+    try std.testing.expectEqual(Ledger.Outcome.replaced, ledger.recordCounts(counts, withId(gateway, "gen_1", .{ .reported = usd("0.95") })).outcome);
+    try std.testing.expectEqual(Ledger.Outcome.replaced, ledger.recordCounts(counts, withId(gateway, "gen_1", .{ .reported = usd("0.95") })).outcome);
     const sum = ledger.total(0);
     try std.testing.expectEqual(@as(u32, 1), sum.requests);
     try std.testing.expectEqual(@as(?u64, 64_000), sum.usage.input_tokens);
@@ -654,14 +649,14 @@ test "a receipt outlives its reply's id and records the request once" {
 
 test "distinct requests count separately, with or without an id" {
     var ledger: Ledger = .{};
-    _ = ledger.record(.{ .input_tokens = 10 }, withId(gateway, "gen_1", .unavailable));
+    _ = ledger.recordCounts(.{ .input_tokens = 10 }, withId(gateway, "gen_1", .unavailable));
     // A retry the provider charged again is a new request with a new id.
-    _ = ledger.record(.{ .input_tokens = 10 }, withId(gateway, "gen_2", .unavailable));
+    _ = ledger.recordCounts(.{ .input_tokens = 10 }, withId(gateway, "gen_2", .unavailable));
     // Requests with no id can never be told apart, so each counts.
-    try std.testing.expectEqual(Ledger.Outcome.added, ledger.record(.{ .input_tokens = 5 }, gateway));
-    try std.testing.expectEqual(Ledger.Outcome.added, ledger.record(.{ .input_tokens = 5 }, gateway));
+    try std.testing.expectEqual(Ledger.Outcome.added, ledger.recordCounts(.{ .input_tokens = 5 }, gateway).outcome);
+    try std.testing.expectEqual(Ledger.Outcome.added, ledger.recordCounts(.{ .input_tokens = 5 }, gateway).outcome);
     // The same id from another provider is another request.
-    _ = ledger.record(.{ .input_tokens = 1 }, withId(.{ .provider = "codex", .billing = .subscription }, "gen_1", .unavailable));
+    _ = ledger.recordCounts(.{ .input_tokens = 1 }, withId(.{ .provider = "codex", .billing = .subscription }, "gen_1", .unavailable));
     try std.testing.expectEqual(@as(usize, 2), ledger.rows().len);
     try std.testing.expectEqual(@as(u32, 4), ledger.total(0).requests);
     try std.testing.expectEqual(@as(?u64, 30), ledger.total(0).usage.input_tokens);
@@ -670,21 +665,21 @@ test "distinct requests count separately, with or without an id" {
 
 test "two charges of $0.004 sum to $0.008 before rounding" {
     var ledger: Ledger = .{};
-    _ = ledger.record(.{}, withId(gateway, "gen_1", .{ .reported = usd("0.004") }));
-    _ = ledger.record(.{}, withId(gateway, "gen_2", .{ .reported = usd("0.004") }));
+    _ = ledger.recordCounts(.{}, withId(gateway, "gen_1", .{ .reported = usd("0.004") }));
+    _ = ledger.recordCounts(.{}, withId(gateway, "gen_2", .{ .reported = usd("0.004") }));
     try expectAmount("0.008", ledger.total(0).usd);
     // Settled and open requests add the same way.
-    _ = ledger.record(.{}, .{ .provider = "gateway", .billing = .metered, .price = .{ .reported = usd("0.004") } });
+    _ = ledger.recordCounts(.{}, .{ .provider = "gateway", .billing = .metered, .price = .{ .reported = usd("0.004") } });
     try expectAmount("0.012", ledger.total(0).usd);
 }
 
 test "unknown counts stay null, and a count one request reports is kept" {
     var ledger: Ledger = .{};
-    _ = ledger.record(.{}, withId(gateway, "gen_1", .unavailable));
+    _ = ledger.recordCounts(.{}, withId(gateway, "gen_1", .unavailable));
     const empty = ledger.total(0);
     try std.testing.expectEqual(@as(u32, 1), empty.requests);
     inline for (@typeInfo(Usage).@"struct".field_names) |name| try std.testing.expect(@field(empty.usage, name) == null);
-    _ = ledger.record(.{ .output_tokens = 7, .reasoning_tokens = 2 }, withId(gateway, "gen_2", .unavailable));
+    _ = ledger.recordCounts(.{ .output_tokens = 7, .reasoning_tokens = 2 }, withId(gateway, "gen_2", .unavailable));
     const sum = ledger.total(0);
     try std.testing.expectEqual(@as(?u64, 7), sum.usage.output_tokens);
     try std.testing.expectEqual(@as(?u64, 2), sum.usage.reasoning_tokens);
@@ -695,8 +690,8 @@ test "unknown counts stay null, and a count one request reports is kept" {
 test "dollars and credits never add" {
     var ledger: Ledger = .{};
     const router: Source = .{ .provider = "router", .billing = .metered };
-    _ = ledger.record(.{}, withId(router, "a", .{ .reported = usd("1.5") }));
-    _ = ledger.record(.{}, withId(router, "b", .{ .reported = .{ .unit = .credits, .value = try decimal.parse("0.42") } }));
+    _ = ledger.recordCounts(.{}, withId(router, "a", .{ .reported = usd("1.5") }));
+    _ = ledger.recordCounts(.{}, withId(router, "b", .{ .reported = .{ .unit = .credits, .value = try decimal.parse("0.42") } }));
     try expectAmount("1.5", ledger.total(0).usd);
     try expectAmount("0.42", ledger.total(0).credits);
 }
@@ -713,21 +708,21 @@ test "a row's cost is reported, estimated, partial, pending, or unavailable" {
     };
     for (cases) |case| {
         var ledger: Ledger = .{};
-        for (case.prices) |price| _ = ledger.record(.{}, .{ .provider = "gateway", .price = price });
+        for (case.prices) |price| _ = ledger.recordCounts(.{}, .{ .provider = "gateway", .price = price });
         try std.testing.expectEqual(case.status, ledger.total(0).costStatus());
     }
 }
 
 test "each provider and billing mode keeps its own row across switches" {
     var ledger: Ledger = .{};
-    _ = ledger.record(.{ .input_tokens = 64_000 }, withId(gateway, "gen_1", .{ .reported = usd("0.95") }));
-    _ = ledger.record(.{ .input_tokens = 12_000 }, withId(.{ .provider = "codex", .billing = .subscription }, "resp_1", .unavailable));
-    _ = ledger.record(.{ .input_tokens = 20_000 }, withId(gateway, "gen_2", .{ .reported = usd("0.29") }));
+    _ = ledger.recordCounts(.{ .input_tokens = 64_000 }, withId(gateway, "gen_1", .{ .reported = usd("0.95") }));
+    _ = ledger.recordCounts(.{ .input_tokens = 12_000 }, withId(.{ .provider = "codex", .billing = .subscription }, "resp_1", .unavailable));
+    _ = ledger.recordCounts(.{ .input_tokens = 20_000 }, withId(gateway, "gen_2", .{ .reported = usd("0.29") }));
     // Google's plan and a Gemini key bill differently, so they stay apart.
-    _ = ledger.record(.{ .input_tokens = 3 }, .{ .provider = "google", .billing = .subscription });
-    _ = ledger.record(.{ .input_tokens = 4 }, .{ .provider = "google", .billing = .metered });
+    _ = ledger.recordCounts(.{ .input_tokens = 3 }, .{ .provider = "google", .billing = .subscription });
+    _ = ledger.recordCounts(.{ .input_tokens = 4 }, .{ .provider = "google", .billing = .metered });
     // A later confirmation keeps the billing mode the request began with.
-    _ = ledger.record(.{ .input_tokens = 20_000 }, withId(.{ .provider = "gateway" }, "gen_2", .{ .reported = usd("0.29") }));
+    _ = ledger.recordCounts(.{ .input_tokens = 20_000 }, withId(.{ .provider = "gateway" }, "gen_2", .{ .reported = usd("0.29") }));
 
     const rows = ledger.rows();
     try std.testing.expectEqual(@as(usize, 4), rows.len);
@@ -746,7 +741,7 @@ test "the oldest open request settles once the ledger holds its most, and the to
     var id_buffer: [16]u8 = undefined;
     for (0..max_open + 3) |index| {
         const id = std.mem.print(&id_buffer, "gen_{d}", .{index}) catch unreachable;
-        _ = ledger.record(.{ .input_tokens = 1 }, withId(gateway, id, .{ .reported = usd("0.004") }));
+        _ = ledger.recordCounts(.{ .input_tokens = 1 }, withId(gateway, id, .{ .reported = usd("0.004") }));
     }
     try std.testing.expectEqual(@as(u8, max_open), ledger.open_count);
     try std.testing.expectEqual(@as(u32, 3), ledger.rows()[0].settled.requests);
@@ -755,7 +750,7 @@ test "the oldest open request settles once the ledger holds its most, and the to
     try std.testing.expectEqual(@as(?u64, max_open + 3), sum.usage.input_tokens);
     try expectAmount("0.076", sum.usd);
     // A request still open is replaced; the newest one is.
-    try std.testing.expectEqual(Ledger.Outcome.replaced, ledger.record(.{ .input_tokens = 1 }, withId(gateway, "gen_18", .{ .reported = usd("0.004") })));
+    try std.testing.expectEqual(Ledger.Outcome.replaced, ledger.recordCounts(.{ .input_tokens = 1 }, withId(gateway, "gen_18", .{ .reported = usd("0.004") })).outcome);
 }
 
 test "a pair past the row limit, a provider name fx would not save, and an unsafe id" {
@@ -763,19 +758,19 @@ test "a pair past the row limit, a provider name fx would not save, and an unsaf
     var name_buffer: [16]u8 = undefined;
     for (0..max_rows) |index| {
         const name = std.mem.print(&name_buffer, "host{d}", .{index}) catch unreachable;
-        try std.testing.expectEqual(Ledger.Outcome.added, ledger.record(.{ .input_tokens = 1 }, .{ .provider = name }));
+        try std.testing.expectEqual(Ledger.Outcome.added, ledger.recordCounts(.{ .input_tokens = 1 }, .{ .provider = name }).outcome);
     }
-    try std.testing.expectEqual(Ledger.Outcome.unattributed, ledger.record(.{ .input_tokens = 1 }, .{ .provider = "one-too-many" }));
-    try std.testing.expectEqual(Ledger.Outcome.added, ledger.record(.{ .input_tokens = 1 }, .{ .provider = "host0" }));
+    try std.testing.expectEqual(Ledger.Outcome.unattributed, ledger.recordCounts(.{ .input_tokens = 1 }, .{ .provider = "one-too-many" }).outcome);
+    try std.testing.expectEqual(Ledger.Outcome.added, ledger.recordCounts(.{ .input_tokens = 1 }, .{ .provider = "host0" }).outcome);
 
     var other: Ledger = .{};
     const long_name: [max_provider_bytes + 1]u8 = @splat('p');
-    try std.testing.expectEqual(Ledger.Outcome.unattributed, other.record(.{}, .{ .provider = &long_name }));
-    try std.testing.expectEqual(Ledger.Outcome.unattributed, other.record(.{}, .{ .provider = "" }));
-    try std.testing.expectEqual(Ledger.Outcome.unattributed, other.record(.{}, .{ .provider = "gate\x1b[2Jway" }));
+    try std.testing.expectEqual(Ledger.Outcome.unattributed, other.recordCounts(.{}, .{ .provider = &long_name }).outcome);
+    try std.testing.expectEqual(Ledger.Outcome.unattributed, other.recordCounts(.{}, .{ .provider = "" }).outcome);
+    try std.testing.expectEqual(Ledger.Outcome.unattributed, other.recordCounts(.{}, .{ .provider = "gate\x1b[2Jway" }).outcome);
     // An id fx would not save is no id: the request settles at once.
-    _ = other.record(.{ .input_tokens = 1 }, withId(gateway, "gen\nforged", .unavailable));
-    _ = other.record(.{ .input_tokens = 1 }, withId(gateway, "gen\nforged", .unavailable));
+    _ = other.recordCounts(.{ .input_tokens = 1 }, withId(gateway, "gen\nforged", .unavailable));
+    _ = other.recordCounts(.{ .input_tokens = 1 }, withId(gateway, "gen\nforged", .unavailable));
     try std.testing.expectEqual(@as(u8, 0), other.open_count);
     try std.testing.expectEqual(@as(u32, 2), other.total(0).requests);
 }
@@ -826,10 +821,10 @@ test "a full record at every limit saves in a bounded value and reads back" {
 
 fn sampleLedger() Ledger {
     var ledger: Ledger = .{};
-    _ = ledger.record(.{ .input_tokens = 64_000, .output_tokens = 2_600, .cache_read_tokens = 50_000, .reasoning_tokens = 900 }, withId(gateway, "gen_1", .{ .reported = usd("0.95") }));
-    _ = ledger.record(.{ .input_tokens = 12_000, .output_tokens = 800 }, withId(.{ .provider = "codex", .billing = .subscription }, "resp_1", .unavailable));
-    _ = ledger.record(.{ .input_tokens = 1 }, .{ .provider = "local" });
-    _ = ledger.record(.{}, withId(gateway, "gen_2", .pending));
+    _ = ledger.recordCounts(.{ .input_tokens = 64_000, .output_tokens = 2_600, .cache_read_tokens = 50_000, .reasoning_tokens = 900 }, withId(gateway, "gen_1", .{ .reported = usd("0.95") }));
+    _ = ledger.recordCounts(.{ .input_tokens = 12_000, .output_tokens = 800 }, withId(.{ .provider = "codex", .billing = .subscription }, "resp_1", .unavailable));
+    _ = ledger.recordCounts(.{ .input_tokens = 1 }, .{ .provider = "local" });
+    _ = ledger.recordCounts(.{}, withId(gateway, "gen_2", .pending));
     return ledger;
 }
 
@@ -850,7 +845,7 @@ test "a saved record reads back as the ledger that wrote it" {
     const ledger = &read.ledger;
     try std.testing.expectEqual(@as(usize, 3), ledger.rows().len);
     try std.testing.expectEqual(CostStatus.partial, ledger.total(0).costStatus());
-    try std.testing.expectEqual(Ledger.Outcome.replaced, @constCast(ledger).record(.{}, withId(gateway, "gen_2", .{ .reported = usd("0.29") })));
+    try std.testing.expectEqual(Ledger.Outcome.replaced, @constCast(ledger).recordCounts(.{}, withId(gateway, "gen_2", .{ .reported = usd("0.29") })).outcome);
     try expectAmount("1.24", ledger.total(0).usd);
 }
 

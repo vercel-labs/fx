@@ -8,16 +8,6 @@ const Allocator = std.mem.Allocator;
 pub const FailureDiagnostics = struct {
     schema: ?[]u8 = null,
     request_shape: ?[]u8 = null,
-
-    pub fn deinit(self: *FailureDiagnostics, alloc: Allocator) void {
-        if (self.schema) |owned| secret.zeroAndFree(alloc, owned);
-        if (self.request_shape) |owned| secret.zeroAndFree(alloc, owned);
-        self.* = .{};
-    }
-
-    pub fn schemaText(self: FailureDiagnostics) []const u8 {
-        return self.schema orelse "";
-    }
 };
 
 /// Gateway error bodies are small; anything larger is not one.
@@ -95,24 +85,30 @@ test "the size check and the diagnostics wipe their parse of an error body that 
     defer std.testing.allocator.free(body);
     var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
     try std.testing.expect(!providerRejectedRequestSize(scan.allocator(), body));
-    var diagnostics = collect(scan.allocator(), "{}", body);
-    diagnostics.deinit(scan.allocator());
+    const freeDiagnostics = struct {
+        fn run(a: Allocator, d: FailureDiagnostics) void {
+            if (d.schema) |owned| secret.zeroAndFree(a, owned);
+            if (d.request_shape) |owned| secret.zeroAndFree(a, owned);
+        }
+    }.run;
+    const diagnostics = collect(scan.allocator(), "{}", body);
+    freeDiagnostics(scan.allocator(), diagnostics);
     // A raw body that quotes the key in its schema fields gives a schema that
-    // holds it, and `deinit` wipes that too.
+    // holds it; wiping on release clears that too.
     const schema_body =
         \\{"error":{"message":"Invalid input","param":["prompt",0,"SECRET_MARK"],"received":"\u0053ECRET_MARK"}}
     ;
-    var raw = collect(scan.allocator(), "{}", schema_body);
-    try std.testing.expectEqualStrings("path=prompt.0.SECRET_MARK received=SECRET_MARK", raw.schemaText());
-    raw.deinit(scan.allocator());
+    const raw = collect(scan.allocator(), "{}", schema_body);
+    try std.testing.expectEqualStrings("path=prompt.0.SECRET_MARK received=SECRET_MARK", raw.schema orelse "");
+    freeDiagnostics(scan.allocator(), raw);
     try scan.expectWiped();
 }
 
-/// Returned diagnostics are owned by the caller and freed by calling `deinit`.
+/// Returned diagnostics are owned by the caller; free `.schema` and `.request_shape` with `secret.zeroAndFree`.
 /// Pass the masked error body: the schema copies names from it as they are.
 pub fn collect(alloc: Allocator, payload: []const u8, err_body: ?[]const u8) FailureDiagnostics {
     // A caller that passes a raw body still leaves no unwiped copy: the parse
-    // goes back wiped, and `deinit` wipes the schema. `Wiping` hands out
+    // goes back wiped, and the caller wipes the schema on free. `Wiping` hands out
     // `alloc`'s own blocks.
     var wiping: secret.Wiping = .init(alloc);
     return .{

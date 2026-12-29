@@ -6,12 +6,11 @@ const mode_registry = @import("../core/modes/mode_registry.zig");
 const tool_set_contract = @import("../core/tooling/tool_set.zig");
 const tool_projection = @import("../core/tooling/tool_projection.zig");
 
-pub const ModeSpec = mode_contract.ModeSpec;
-pub const ToolPolicy = mode_contract.ToolPolicy;
-pub const default_mode_id = "auto";
+const ModeSpec = mode_contract.ModeSpec;
+const default_mode_id = "auto";
 
 /// The CLI's `/permissions` modes, in the order ACP lists them.
-pub const all = [_]ModeSpec{
+const all = [_]ModeSpec{
     .{ .id = "auto", .name = "Auto", .description = "Check actions with an automatic safety review instead of asking", .permission_mode = .auto },
     .{ .id = "ask", .name = "Ask", .description = "Request permission before making any changes", .permission_mode = .ask },
     .{ .id = "full-access", .name = "Full access", .description = "Run every action without fx permission checks", .permission_mode = .yolo },
@@ -21,10 +20,6 @@ pub const registry = mode_registry.Registry{
     .default_mode_id = default_mode_id,
     .modes = all[0..],
 };
-
-pub fn lookup(id: []const u8) ?*const ModeSpec {
-    return registry.lookup(id);
-}
 
 test "built-in modes register the CLI permission modes in ACP order" {
     const expected = [_]struct { id: []const u8, name: []const u8, permission_mode: @TypeOf(all[0].permission_mode) }{
@@ -37,14 +32,14 @@ test "built-in modes register the CLI permission modes in ACP order" {
         try std.testing.expectEqualStrings(want.id, mode.id);
         try std.testing.expectEqualStrings(want.name, mode.name);
         try std.testing.expectEqual(want.permission_mode, mode.permission_mode);
-        try std.testing.expectEqual(ToolPolicy.full, mode.tool_policy);
+        try std.testing.expectEqual(mode_contract.ToolPolicy.full, mode.tool_policy);
     }
 
     try std.testing.expectEqualStrings("auto", default_mode_id);
     try std.testing.expectEqualStrings(default_mode_id, registry.default_mode_id);
-    try std.testing.expect(lookup("code") == null);
-    try std.testing.expect(lookup("yolo") == null);
-    try std.testing.expect(lookup("unknown") == null);
+    try std.testing.expect(registry.lookup("code") == null);
+    try std.testing.expect(registry.lookup("yolo") == null);
+    try std.testing.expect(registry.lookup("unknown") == null);
 }
 
 test "built-in mode projections carry included custom provider guidance" {
@@ -64,7 +59,7 @@ test "built-in mode projections carry included custom provider guidance" {
 
 test "built-in mode projections use the supplied tool set" {
     const tools = [_]builtin_tools.ToolSpec{
-        builtin_tools.lookup("read_file") orelse return error.TestExpectedEqual,
+        (builtin_tools.registry.lookup("read_file") orelse return error.TestExpectedEqual).*,
     };
     const ordered_names = [_][]const u8{ "write_file", "read_file" };
     const read_only_names = [_][]const u8{ "write_file", "read_file" };

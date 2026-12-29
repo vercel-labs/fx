@@ -294,7 +294,6 @@ test {
     _ = @import("core/github/git_context.zig");
     _ = @import("core/github/github_publish.zig");
     _ = @import("core/github/github_workflows.zig");
-    _ = @import("core/hooks/common.zig");
     _ = @import("core/hooks/definitions.zig");
     _ = @import("core/hooks/prompt.zig");
     _ = @import("core/hooks/runtime.zig");
@@ -468,7 +467,6 @@ test {
     _ = @import("core/permissions/command_admission.zig");
     _ = @import("core/permissions/control_file_targets.zig");
     _ = @import("core/permissions/direct_command.zig");
-    _ = @import("core/permissions/permission_gate.zig");
     _ = @import("core/permissions/permission_prompter.zig");
     _ = @import("core/permissions/permission_request.zig");
     _ = @import("core/permissions/permissions.zig");
@@ -574,6 +572,7 @@ test {
     _ = @import("core/shared/collections.zig");
     _ = @import("core/shared/cond_wait.zig");
     _ = @import("core/shared/darwin_process_spawn.zig");
+    _ = @import("core/shared/dataless_policy.zig");
     _ = @import("core/shared/debug_trace.zig");
     _ = @import("core/shared/display_width.zig");
     _ = @import("core/shared/entity_spans.zig");
@@ -602,7 +601,6 @@ test {
     _ = @import("core/shared/loop_job.zig");
     _ = @import("core/shared/loop_trace.zig");
     _ = @import("core/shared/mem_utils.zig");
-    _ = @import("core/shared/message.zig");
     _ = @import("core/shared/model_context_encoding.zig");
     _ = @import("core/shared/name_fold.zig");
     _ = @import("core/shared/net_connect.zig");
@@ -922,7 +920,6 @@ test {
     _ = @import("ui/input/visual_layout.zig");
     _ = @import("ui/loop_timeout.zig");
     _ = @import("ui/render.zig");
-    _ = @import("ui/render_engine/activity_overlay.zig");
     _ = @import("ui/render_engine/activity_placement.zig");
     _ = @import("ui/render_engine/assistant_wrap.zig");
     _ = @import("ui/render_engine/build_checkpoint.zig");

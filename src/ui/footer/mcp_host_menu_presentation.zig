@@ -72,9 +72,6 @@ pub const Projection = struct {
     notes: usize = 0,
     /// While the open server's sign-in waits for the browser, its address.
     sign_in_url: ?[]const u8 = null,
-    /// The project config file, as shown. The profile file is named by
-    /// `profile_paths.displayText`.
-    project_file: []const u8 = ".mcp.json",
     /// The phase of fx's animation, which blinks the working marker of a
     /// server that loads.
     marker_phase: i16 = 0,
@@ -151,8 +148,8 @@ pub const Projection = struct {
         return rows.items;
     }
 
-    fn fileOf(p: Projection, r: menu.Row) []const u8 {
-        return if (r.status.source == .workspace) p.project_file else profile_paths.displayText("~/.fx/mcp.json");
+    fn fileOf(r: menu.Row) []const u8 {
+        return if (r.status.source == .workspace) ".mcp.json" else profile_paths.displayText("~/.fx/mcp.json");
     }
 };
 
@@ -371,14 +368,6 @@ const ListFrame = struct {
     status_width: usize,
 };
 
-fn composeRow(alloc: Allocator, p: Projection, index: u16, width: u16, row_count: u16) !Row {
-    if (width == 0 or index >= row_count or !p.active()) return .empty;
-    var arena_state: std.heap.ArenaAllocator = .init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    return composeRowFrom(alloc, arena, p, try FrameText.prepare(arena, p, width), index, width, row_count);
-}
-
 /// Row `index` of a frame whose text is `text`, prepared at `width`.
 fn composeRowFrom(alloc: Allocator, arena: Allocator, p: Projection, text: FrameText, index: u16, width: u16, row_count: u16) !Row {
     if (width == 0 or index >= row_count or !p.active()) return .empty;
@@ -390,11 +379,11 @@ fn composeRowFrom(alloc: Allocator, arena: Allocator, p: Projection, text: Frame
     };
 }
 
-/// Every row of the panel for a frame of `row_count` rows, in order, as
-/// `composeRow` draws each. The caller owns the slice and each row. It
-/// prepares the frame's text once (`FrameText`), where `composeRow` does it
-/// again for each row, so a long confirmation target or waiting address costs
-/// one pass a frame, and a frame with no rows or columns costs none.
+/// Every row of the panel for a frame of `row_count` rows, in order. The
+/// caller owns the slice and each row. It prepares the frame's text once
+/// (`FrameText`) instead of once per row, so a long confirmation target or
+/// waiting address costs one pass a frame, and a frame with no rows or columns
+/// costs none.
 pub fn composeRows(alloc: Allocator, p: Projection, width: u16, row_count: u16) ![]Row {
     const rows = try alloc.alloc(Row, row_count);
     var made: u16 = 0;
@@ -601,7 +590,7 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, s: ServerScreen
         const facts = l.lead - 1;
         if (line >= facts) return .empty;
         if (line == 0) return row_text.composeFactRow(alloc, if (r.status.transport == .stdio) "runs" else @tagName(r.status.transport), r.target orelse "", width, fact_col, "", row_indent);
-        if (line == 1) return row_text.composeFactRow(alloc, "file", p.fileOf(r), width, fact_col, "", row_indent);
+        if (line == 1) return row_text.composeFactRow(alloc, "file", Projection.fileOf(r), width, fact_col, "", row_indent);
         if (line == 2) return statusFactRow(alloc, try statusFact(arena, r), loads(r), p.marker_phase, width);
         // Then the facts a server has only sometimes, in the order `fx mcp show` prints them: the tools fx left out, its
         // protocol, its error.
@@ -722,7 +711,7 @@ fn appendInPlaceConfirmation(alloc: Allocator, arena: Allocator, row: *Row, p: P
     try answers.appendSlice(arena, "no");
     try answers.appendSlice(arena, ui_render.reset_style);
     const answers_width = display_width.visibleWidthIgnoringAnsi(answers.items);
-    try row_text.appendTerminalSafeSingleLine(alloc, row, try question(arena, p, r, choice), room -| answers_width);
+    try row_text.appendTerminalSafeSingleLine(alloc, row, try question(arena, r, choice), room -| answers_width);
     try row.appendSlice(alloc, ui_render.reset_style);
     try row_text.appendClipped(alloc, row, answers.items, @intCast(@min(room, answers_width)));
     // A cut inside an answer leaves its style open, so the row closes it as
@@ -802,7 +791,7 @@ const Confirm = struct {
         const name = r.status.name;
         var asked_buf: [512]u8 = undefined;
         const asked = switch (c) {
-            .remove => std.mem.print(&asked_buf, "Remove {s} from {s}?", .{ name, p.fileOf(r) }),
+            .remove => std.mem.print(&asked_buf, "Remove {s} from {s}?", .{ name, Projection.fileOf(r) }),
             .approve => std.mem.print(&asked_buf, "Approve {s} for this project? It {s}:", .{ name, if (r.status.transport == .stdio) "runs" else "connects to" }),
             .reject => std.mem.print(&asked_buf, "Reject {s}? fx won't start it in this project.", .{name}),
             .login, .logout => std.mem.print(&asked_buf, "{s} {s}?", .{ c.label(), name }),
@@ -982,13 +971,13 @@ fn serverHints(p: Projection) []const []const u8 {
 
 /// The question Remove or Reject asks on its row. The row draws it terminal
 /// safe, so a name of any bytes stays inert.
-fn question(arena: Allocator, p: Projection, r: menu.Row, c: menu.Choice) ![]const u8 {
+fn question(arena: Allocator, r: menu.Row, c: menu.Choice) ![]const u8 {
     const name = r.status.name;
     return switch (c) {
         .remove => if (r.status.signed_in)
-            arena.print("Remove {s} and its login from {s}?", .{ name, p.fileOf(r) })
+            arena.print("Remove {s} and its login from {s}?", .{ name, Projection.fileOf(r) })
         else
-            arena.print("Remove {s} from {s}?", .{ name, p.fileOf(r) }),
+            arena.print("Remove {s} from {s}?", .{ name, Projection.fileOf(r) }),
         else => arena.print("Reject {s}? fx won't start it in this project.", .{name}),
     };
 }
@@ -1009,10 +998,12 @@ fn renderIn(p: Projection, width: u16, budget: u16) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     errdefer out.deinit();
     const rows = try menuRowCount(testing.allocator, p, width, budget);
-    var i: u16 = 0;
-    while (i < rows) : (i += 1) {
-        var row = try composeRow(testing.allocator, p, i, width, rows);
-        defer row.deinit(testing.allocator);
+    const drawn = try composeRows(testing.allocator, p, width, rows);
+    defer {
+        for (drawn) |*row| row.deinit(testing.allocator);
+        testing.allocator.free(drawn);
+    }
+    for (drawn) |row| {
         try testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= width);
         try out.writer.print("{s}\n", .{try stripped(row.items)});
     }
@@ -1913,7 +1904,7 @@ test "an approval target too long for the panel ends in a row that says how many
     try testing.expect(std.mem.endsWith(u8, short, "a34 a35 a36 a37 a38 a39 a40 a41 a42\n  ⋯ 2 lines hidden · resize to review\n"));
 }
 
-test "composeRows draws each row as composeRow does, and prepares a confirmation once a frame" {
+test "composeRows prepares a confirmation once a frame" {
     var proj = testStatus("proj", .waiting_for_approval);
     proj.source = .workspace;
     proj.transport = .stdio;
@@ -1964,11 +1955,6 @@ test "composeRows draws each row as composeRow does, and prepares a confirmation
         }
         const builds = test_confirm_builds;
         try testing.expectEqual(@as(usize, case.rows), drawn.len);
-        for (drawn, 0..) |row, index| {
-            var one = try composeRow(testing.allocator, case.p, @intCast(index), case.width, case.rows);
-            defer one.deinit(testing.allocator);
-            try testing.expectEqualStrings(one.items, row.items);
-        }
         try testing.expectEqual(case.builds, builds);
     }
 }
@@ -2060,11 +2046,14 @@ test "Remove asks on its own row, at the same size" {
     try testing.expect(std.mem.find(u8, text, "  Remove github and its login from ~/.fx/mcp.json?   yes  no\n") != null);
     try testing.expect(std.mem.find(u8, text, "  Log out       /mcp logout github\n") != null);
     try testing.expectEqualStrings("←→ choose     enter confirm     esc cancel", hintVariants(p)[0]);
-    var asked = try composeRow(testing.allocator, p, 7, 88, try menuRowCount(testing.allocator, p, 88, 40));
-    defer asked.deinit(testing.allocator);
+    const asked_rows = try composeRows(testing.allocator, p, 88, try menuRowCount(testing.allocator, p, 88, 40));
+    defer {
+        for (asked_rows) |*r| r.deinit(testing.allocator);
+        testing.allocator.free(asked_rows);
+    }
     const answers = try testing.allocator.print("{s}yes{s}  {s}no{s}", .{ ui_render.selected_completion_style, ui_render.reset_style, ui_render.dim_style, ui_render.reset_style });
     defer testing.allocator.free(answers);
-    try testing.expect(std.mem.endsWith(u8, asked.items, answers));
+    try testing.expect(std.mem.endsWith(u8, asked_rows[7].items, answers));
 
     // A name of any bytes stays inert on the row.
     const odd_rows = [_]menu.Row{.{ .status = testStatus("x\x1b[2Jy", .ready) }};
@@ -2072,10 +2061,13 @@ test "Remove asks on its own row, at the same size" {
     menu.open(&odd.state);
     _ = menu.press(&odd.state, .{ .rows = &odd_rows }, .enter);
     _ = menu.press(&odd.state, .{ .rows = &odd_rows, .open = odd_rows[0], .layout = odd.layout(odd_rows[0]) }, .enter);
-    var row = try composeRow(testing.allocator, odd, 6, 88, try menuRowCount(testing.allocator, odd, 88, 40));
-    defer row.deinit(testing.allocator);
-    try testing.expect(std.mem.find(u8, row.items, "Remove x") != null);
-    try testing.expect(std.mem.find(u8, row.items, "\x1b[2J") == null);
+    const odd_drawn = try composeRows(testing.allocator, odd, 88, try menuRowCount(testing.allocator, odd, 88, 40));
+    defer {
+        for (odd_drawn) |*r| r.deinit(testing.allocator);
+        testing.allocator.free(odd_drawn);
+    }
+    try testing.expect(std.mem.find(u8, odd_drawn[6].items, "Remove x") != null);
+    try testing.expect(std.mem.find(u8, odd_drawn[6].items, "\x1b[2J") == null);
 }
 
 test "Remove and Reject asked on their row say their keys at every width: left and right choose, Enter confirms, Esc cancels" {
@@ -2156,8 +2148,12 @@ test "a sign-in that waits links its address in one line, like the transcript" {
     // The label links the whole address; narrower screens drop the lead.
     for ([_]u16{ 80, 48, 24 }) |width| {
         const count = try menuRowCount(testing.allocator, p, width, 40);
-        var row = try composeRow(testing.allocator, p, count - 1, width, count);
-        defer row.deinit(testing.allocator);
+        const drawn = try composeRows(testing.allocator, p, width, count);
+        defer {
+            for (drawn) |*row| row.deinit(testing.allocator);
+            testing.allocator.free(drawn);
+        }
+        const row = drawn[count - 1];
         try testing.expect(std.mem.find(u8, row.items, "\x1b]8;id=fx-mcp-sign-in;" ++ url ++ "\x1b\\\x1b[4mOpen the sign-in page\x1b[24m\x1b]8;;\x1b\\") != null);
         try testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= width);
     }
@@ -2437,12 +2433,15 @@ test "too narrow for the label, the waiting address is one link on every row it 
     _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
     // 18 columns of address a row at width 22, so five rows come last.
     const count = try menuRowCount(testing.allocator, p, 22, 40);
-    var heading = try composeRow(testing.allocator, p, count - 6, 22, count);
-    defer heading.deinit(testing.allocator);
+    const drawn = try composeRows(testing.allocator, p, 22, count);
+    defer {
+        for (drawn) |*r| r.deinit(testing.allocator);
+        testing.allocator.free(drawn);
+    }
+    const heading = drawn[count - 6];
     try testing.expect(std.mem.find(u8, heading.items, "Waiting for the") != null);
     for (0..5) |i| {
-        var row = try composeRow(testing.allocator, p, count - 5 + @as(u16, @intCast(i)), 22, count);
-        defer row.deinit(testing.allocator);
+        const row = drawn[count - 5 + i];
         try testing.expect(std.mem.startsWith(u8, row.items, "    \x1b]8;id=fx-mcp-sign-in;" ++ url ++ "\x1b\\\x1b[4m"));
         const piece = url[i * 18 .. @min(i * 18 + 18, url.len)];
         const close = "\x1b[24m\x1b]8;;\x1b\\";
@@ -2455,9 +2454,12 @@ test "too narrow for the label, the waiting address is one link on every row it 
     for ([_][]const u8{ "https://h/a\x1b\\\x1b]8;;evil", "https://h/a b", "https://h/\xc3\xa9" }) |odd| {
         p.sign_in_url = odd;
         const n = try menuRowCount(testing.allocator, p, 48, 40);
-        var row = try composeRow(testing.allocator, p, n - 1, 48, n);
-        defer row.deinit(testing.allocator);
-        try testing.expect(std.mem.find(u8, row.items, "\x1b]") == null);
+        const odd_drawn = try composeRows(testing.allocator, p, 48, n);
+        defer {
+            for (odd_drawn) |*r| r.deinit(testing.allocator);
+            testing.allocator.free(odd_drawn);
+        }
+        try testing.expect(std.mem.find(u8, odd_drawn[n - 1].items, "\x1b]") == null);
     }
 }
 
@@ -2560,11 +2562,6 @@ test "a frame wraps the waiting address once for all its rows" {
         }
         const builds = test_address_builds;
         try testing.expectEqual(@as(usize, case.rows), drawn.len);
-        for (drawn, 0..) |row, index| {
-            var one = try composeRow(testing.allocator, case.p, @intCast(index), case.width, case.rows);
-            defer one.deinit(testing.allocator);
-            try testing.expectEqualStrings(one.items, row.items);
-        }
         try testing.expectEqual(case.builds, builds);
     }
 }
@@ -2891,9 +2888,12 @@ fn fuzzWaitingAddress(_: void, smith: *testing.Smith) !void {
     const count = try menuRowCount(testing.allocator, p, width, max_inline_rows);
     const open = "\x1b]8;id=fx-mcp-sign-in;";
     const close = "\x1b]8;;\x1b\\";
-    for (0..count) |i| {
-        var row = try composeRow(testing.allocator, p, @intCast(i), width, count);
-        defer row.deinit(testing.allocator);
+    const drawn = try composeRows(testing.allocator, p, width, count);
+    defer {
+        for (drawn) |*row| row.deinit(testing.allocator);
+        testing.allocator.free(drawn);
+    }
+    for (drawn) |row| {
         try testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= width);
         try testing.expect(std.mem.findScalar(u8, row.items, 0x07) == null);
         // Every OSC in a row is the link's, around an address that can't end it.
@@ -3050,15 +3050,21 @@ test "a server that connects, retries, or signs in blinks fx's working marker be
         \\
     , off);
     // It is the `• Thinking` marker, in its color.
-    var row = try composeRow(testing.allocator, p, 3, 88, try menuRowCount(testing.allocator, p, 88, max_inline_rows));
-    defer row.deinit(testing.allocator);
+    const off_drawn = try composeRows(testing.allocator, p, 88, try menuRowCount(testing.allocator, p, 88, max_inline_rows));
+    defer {
+        for (off_drawn) |*r| r.deinit(testing.allocator);
+        testing.allocator.free(off_drawn);
+    }
     p.marker_phase = 0;
-    var lit = try composeRow(testing.allocator, p, 3, 88, try menuRowCount(testing.allocator, p, 88, max_inline_rows));
-    defer lit.deinit(testing.allocator);
+    const lit_drawn = try composeRows(testing.allocator, p, 88, try menuRowCount(testing.allocator, p, 88, max_inline_rows));
+    defer {
+        for (lit_drawn) |*r| r.deinit(testing.allocator);
+        testing.allocator.free(lit_drawn);
+    }
     const marker = try std.mem.concat(testing.allocator, u8, &.{ ui_render.permission_auto_style, "•" });
     defer testing.allocator.free(marker);
-    try testing.expect(std.mem.find(u8, lit.items, marker) != null);
-    try testing.expect(std.mem.find(u8, row.items, "•") == null);
+    try testing.expect(std.mem.find(u8, lit_drawn[3].items, marker) != null);
+    try testing.expect(std.mem.find(u8, off_drawn[3].items, "•") == null);
 }
 
 test "a ready server whose first tools are on their way blinks the marker, with no count, until they come" {

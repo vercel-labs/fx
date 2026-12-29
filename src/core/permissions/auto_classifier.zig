@@ -76,7 +76,6 @@ pub const HostDisposition = enum {
 
 pub const InvalidReason = enum {
     reviewer_unconfigured,
-    override_context_missing,
     override_failed,
     transport_unconfigured,
     invalid_context,
@@ -549,7 +548,7 @@ pub const AttemptLog = struct {
     /// Two minutes of tries can send more than this, so the last slot always
     /// holds the newest send, and `omitted` counts the sends it replaced.
     pub const capacity: usize = 16;
-    pub const Result = enum { answered, malformed, timed_out, transient_failure, permanent_failure, call_failed, cancelled };
+    const Result = enum { answered, malformed, timed_out, transient_failure, permanent_failure, call_failed, cancelled };
     pub const Attempt = struct {
         result: AttemptLog.Result,
         elapsed_ms: u32,
@@ -562,8 +561,6 @@ pub const AttemptLog = struct {
         gateway_reason: review_retry.GatewayReason = .{},
         /// Mirrors `TransportFailure.authentication_rejected`.
         authentication_rejected: bool = false,
-        /// Numeric token counts from the completion, when present (zero prompt/tool text).
-        usage: types.Usage = .{},
     };
 
     items: [capacity]Attempt = undefined,
@@ -615,7 +612,7 @@ pub const SendReport = struct {
     /// reviewer's answer when the send completed, and empty otherwise;
     /// `failure` says what failed when it did not. With no attempt log and
     /// recording off, this returns before it reads the clock or allocates.
-    pub fn finish(self: SendReport, attempt: usize, result: AttemptLog.Result, started_ms: i64, answer: []const u8, failure: ?TransportFailure, usage: types.Usage) void {
+    pub fn finish(self: SendReport, attempt: usize, result: AttemptLog.Result, started_ms: i64, answer: []const u8, failure: ?TransportFailure) void {
         const recording = review_record.enabled();
         if (self.log == null and !recording) return;
         const elapsed_ms = elapsedSince(started_ms);
@@ -627,7 +624,6 @@ pub const SendReport = struct {
             .http_status = if (failure) |value| value.http_status else 0,
             .gateway_reason = if (failure) |value| value.gateway_reason else .{},
             .authentication_rejected = if (failure) |value| value.authentication_rejected else false,
-            .usage = usage,
         });
         if (!recording) return;
         review_record.append(.{
@@ -872,8 +868,6 @@ pub const Provider = struct {
 
 pub const Reviewer = struct {
     transport: ?Transport = null,
-    override_context: ?*anyopaque = null,
-    override_fn: ?OverrideFn = null,
     cancel_flag: ?*std.atomic.Value(bool) = null,
     timeout_ms: u32 = default_timeout_ms,
     model: []const u8 = "",
@@ -886,14 +880,6 @@ pub const Reviewer = struct {
     reads_stored_results: bool = false,
 
     pub const default_timeout_ms: u32 = 30_000;
-
-    pub fn disabled() Reviewer {
-        return .{};
-    }
-
-    pub fn withOverride(context: *anyopaque, override_fn: OverrideFn) Reviewer {
-        return .{ .override_context = context, .override_fn = override_fn };
-    }
 
     fn withTransport(
         transport: Transport,
@@ -927,16 +913,6 @@ pub const Reviewer = struct {
         alloc: std.mem.Allocator,
         request: ReviewRequest,
     ) !ParseOutcome {
-        if (self.override_fn) |override_fn| {
-            return override_fn(
-                self.override_context orelse return .{ .invalid = .override_context_missing },
-                alloc,
-                request,
-            ) catch |err| switch (err) {
-                error.OutOfMemory, error.Cancelled => return err,
-                else => return .{ .invalid = .override_failed },
-            };
-        }
         const transport = self.transport orelse return .{ .invalid = .transport_unconfigured };
         var fallback_cancel = std.atomic.Value(bool).init(false);
         const cancel_flag = self.cancel_flag orelse &fallback_cancel;
@@ -1192,7 +1168,7 @@ pub const Reviewer = struct {
                     // A transport that cannot say how its send failed: the
                     // same send is not expected to pass.
                     else => {
-                        report.finish(attempt, .call_failed, send_started_ms, "", .{ .kind = .rejected, .error_name = @errorName(err) }, .{});
+                        report.finish(attempt, .call_failed, send_started_ms, "", .{ .kind = .rejected, .error_name = @errorName(err) });
                         return .{ .invalid = .transport_call_failed };
                     },
                 };
@@ -1204,11 +1180,11 @@ pub const Reviewer = struct {
             } });
             switch (transport_outcome) {
                 .cancelled => {
-                    report.finish(attempt, .cancelled, send_started_ms, "", null, .{});
+                    report.finish(attempt, .cancelled, send_started_ms, "", null);
                     return error.Cancelled;
                 },
                 .failed => |failure| {
-                    report.finish(attempt, failedResult(failure), send_started_ms, "", failure, .{});
+                    report.finish(attempt, failedResult(failure), send_started_ms, "", failure);
                     // Only a temporary failure is sent again, with a fresh
                     // deadline, until the review's budget ends
                     // (`tests/tla/auto_classifier/ReviewWait.tla`
@@ -1262,7 +1238,7 @@ pub const Reviewer = struct {
                     // Any other reply, including a read call, goes to parseCompletion.
                     if (offer == .read_only and isReadRound(owned.completion)) {
                         checkBudget(send_deadline, cancel_flag) catch |err| return constructionFailure(err);
-                        report.finish(attempt, .answered, send_started_ms, answerText(owned.completion), null, usage);
+                        report.finish(attempt, .answered, send_started_ms, answerText(owned.completion), null);
                         try reads.answer(rounds, owned.completion, &follow_up);
                         // Read on while stored answers are unread and time is left; then decide alone.
                         const remaining_ms = max_review_with_reads_ms - (io_mod.milliTimestamp() - started_ms);
@@ -1292,7 +1268,7 @@ pub const Reviewer = struct {
                         continue;
                     }
                     const parsed = try parseCompletion(alloc, owned.completion);
-                    report.finish(attempt, if (parsed == .invalid and parsed.invalid.is_malformed_completion()) .malformed else .answered, send_started_ms, answerText(owned.completion), null, usage);
+                    report.finish(attempt, if (parsed == .invalid and parsed.invalid.is_malformed_completion()) .malformed else .answered, send_started_ms, answerText(owned.completion), null);
                     if (!recovery_available or parsed != .invalid or !parsed.invalid.is_malformed_completion()) {
                         const decided = switch (quotes) {
                             .checked => try self.requireCautionProof(alloc, parsed, owned.completion, request, prompt.trusted_root_context),
@@ -2099,10 +2075,11 @@ pub const Classifier = struct {
         // rather than depend on the optimizer to drop it (libfx has no reviewer).
         if (builtin.is_test) {
             if (self.override_fn) |review_fn| {
-                return Reviewer.withOverride(
-                    self.override_ctx orelse return .{ .invalid = .override_context_missing },
-                    review_fn,
-                ).review(alloc, request) catch |err| switch (err) {
+                return review_fn(
+                    self.override_ctx.?,
+                    alloc,
+                    request,
+                ) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.Cancelled => return error.Cancelled,
                     else => return .{ .invalid = .override_failed },

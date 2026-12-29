@@ -16,7 +16,7 @@
 //! `tests/tla/drivers/gateway_open/` walks this file along that model.
 const std = @import("std");
 
-pub const State = enum(u8) { running, handed, abandoned };
+const State = enum(u8) { running, handed, abandoned };
 
 /// What the job does once its open returned.
 const JobAfterOpen = enum {
