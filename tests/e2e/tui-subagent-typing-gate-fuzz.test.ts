@@ -261,31 +261,42 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
             expect(afterDigitPlain).not.toContain(want);
             expect(afterDigitPlain).toContain(`${curAgent} asks`);
 
-            // One-key reach: Ctrl+X pulls up the held card directly onto main.
-            await session.sendKeys("C-x");
+            const reveal = group === 0 && i === 0 ? "delete" : group === 0 && i === 1 ? "send" : "ctrl_x";
+            if (reveal === "delete") {
+              for (let k = 0; k < fullDraft.length; k += 1) await session.sendKeys("BSpace");
+            } else if (reveal === "send") {
+              await session.sendKeys("Enter");
+            } else {
+              // One-key reach: Ctrl+X pulls up the held card directly onto main.
+              await session.sendKeys("C-x");
+            }
             const cardPane = await session.waitForPane((p) => stripAnsi(p).includes(want), 15_000);
             const cardPlain = stripAnsi(cardPane);
             expect(cardPlain).not.toContain(SECRET);
             expect(cardPlain).not.toContain("\x1b");
             expect(cardPlain).not.toMatch(/\d\)\s+Other/);
 
-            // Escape cancels the subagent's wait and restores the exact draft untouched.
+            // Escape cancels the subagent's wait; Ctrl+X restores the exact draft untouched.
             await session.sendKeys("Escape");
             const restoredPane = await session.waitForPane((p) => {
               const plain = stripAnsi(p);
-              return !plain.includes(want) && plain.includes(fullDraft);
+              return !plain.includes(want) && (reveal !== "ctrl_x" || plain.includes(fullDraft));
             }, 15_000);
-            expect(stripAnsi(restoredPane)).toContain(fullDraft);
+            if (reveal === "ctrl_x") expect(stripAnsi(restoredPane)).toContain(fullDraft);
 
             if (curStreaming) {
               mainGate.resolve();
               await session.waitForPane((p) => stripAnsi(p).includes(`MAIN_DONE_${hex}`), 20_000);
             }
 
-            // Clear draft (C-u also disarms EnterGuard) and wait for clean composer.
-            await session.sendKeys("C-e");
-            await session.sendKeys("C-u");
-            await session.waitForPane((p) => !stripAnsi(p).includes(fullDraft), 15_000);
+            if (reveal === "ctrl_x") {
+              // Clear draft (C-u also disarms EnterGuard) and wait for clean composer.
+              await session.sendKeys("C-e");
+              await session.sendKeys("C-u");
+              await session.waitForPane((p) => !stripAnsi(p).includes(fullDraft), 15_000);
+            } else {
+              await session.waitForComposer(15_000);
+            }
           }
 
           expect(readFileSync(stderrPath, "utf8")).not.toContain(SECRET);
