@@ -108,8 +108,7 @@ pub const Failure = struct {
     gateway_reason: GatewayReason = .{},
     /// True when the server rejected the session's own credential as
     /// unauthorized (HTTP 401 or provider `.unauthorized` without a status),
-    /// rather than 403 forbidden, quota/account-change refusal, or a separate
-    /// direct API key such as `TYPESAFE_API_KEY`.
+    /// rather than 403 forbidden or a quota/account-change refusal.
     authentication_rejected: bool = false,
     /// True when the send failed because the connection's local address left
     /// the machine (`error.LocalAddressGone`).
