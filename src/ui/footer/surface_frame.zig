@@ -40,11 +40,10 @@ const transcript_runtime = @import("../transcript/runtime.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
-const activity_overlay = render_engine.activity_overlay;
 const footer_layout = render_engine.footer_layout;
 const paint_plan = render_engine.paint_plan;
 const ActivityProjection = activity_runtime.ActivityProjection;
-const ActivityPlacement = activity_overlay.ActivityPlacement;
+const LiveBand = paint_plan.LiveBand;
 const FooterRows = footer_layout.FooterRows;
 const FrameInvalidationSet = paint_plan.FrameInvalidationSet;
 const PaintPlan = paint_plan.PaintPlan;
@@ -603,7 +602,7 @@ fn appendActivityLabels(
 
 const FooterFrameTraceInput = struct {
     rows: FooterRows,
-    activity: ActivityPlacement,
+    activity: ?LiveBand,
     footer_clean_allowed: bool,
     activity_projection: ActivityProjection,
     force_redraw: bool,
@@ -613,33 +612,29 @@ fn recordFooterFrameTrace(
     shell: *TranscriptRuntime,
     input: FooterFrameTraceInput,
 ) void {
-    const activity_kind_id: u8 = switch (input.activity) {
-        .none => 0,
-        .transient_row => 1,
-    };
+    const activity_kind_id: u8 = if (input.activity != null) 1 else 0;
+    const activity_row: ?u16 = if (input.activity) |band| band.row else null;
+    const activity_reserved: u16 = if (input.activity) |band| band.gap_below else 0;
     const trace_external_invalid = !input.footer_clean_allowed and
         shell.paint_trace.transcript_log_frame;
     const footer_trace_frame = !shell.paint_trace.footer_initialized or
         shell.paint_trace.footer_top != input.rows.top or
         shell.paint_trace.footer_input_base != input.rows.input_base or
         shell.paint_trace.footer_hint != input.rows.hint or
-        shell.paint_trace.footer_activity_row != input.activity.row() or
-        shell.paint_trace.footer_activity_reserved != input.activity.reservedFooterRows() or
+        shell.paint_trace.footer_activity_row != activity_row or
+        shell.paint_trace.footer_activity_reserved != activity_reserved or
         shell.paint_trace.footer_activity_kind != activity_kind_id or
         trace_external_invalid;
     shell.paint_trace.footer_initialized = true;
     shell.paint_trace.footer_top = input.rows.top;
     shell.paint_trace.footer_input_base = input.rows.input_base;
     shell.paint_trace.footer_hint = input.rows.hint;
-    shell.paint_trace.footer_activity_row = input.activity.row();
-    shell.paint_trace.footer_activity_reserved = input.activity.reservedFooterRows();
+    shell.paint_trace.footer_activity_row = activity_row;
+    shell.paint_trace.footer_activity_reserved = activity_reserved;
     shell.paint_trace.footer_activity_kind = activity_kind_id;
 
     if (footer_trace_frame) {
-        const activity_kind: []const u8 = switch (input.activity) {
-            .none => "none",
-            .transient_row => "transient",
-        };
+        const activity_kind: []const u8 = if (input.activity != null) "transient" else "none";
         const label = render_input.activityFallbackLabel(input.activity_projection);
         debug_trace.logf(
             "frame_plan",
@@ -651,8 +646,8 @@ fn recordFooterFrameTrace(
                 input.rows.bottom_divider,
                 input.rows.hint,
                 activity_kind,
-                input.activity.row() orelse 0,
-                input.activity.reservedFooterRows(),
+                activity_row orelse 0,
+                activity_reserved,
                 if (input.force_redraw) "true" else "false",
                 if (!input.footer_clean_allowed) "true" else "false",
                 shell.cursor_row,
@@ -1081,13 +1076,13 @@ pub noinline fn currentSurfaceFooterTranscriptState(shell: *const TranscriptRunt
     };
 }
 
-fn footerGeometryForRows(rows: FooterRows, activity: ActivityPlacement) footer_viewport.Geometry {
+fn footerGeometryForRows(rows: FooterRows, activity: ?LiveBand) footer_viewport.Geometry {
     return .{
         .top = rows.top,
         .top_divider = rows.top_divider,
         .input_base = rows.input_base,
         .hint = rows.hint,
-        .activity_row = activity.row(),
+        .activity_row = if (activity) |band| band.row else null,
     };
 }
 
@@ -1115,12 +1110,12 @@ fn prepareMeasuredTestFooterFrameFromMeasurement(
     ctx: RenderContext,
     measurement: *const SurfaceFooterMeasurement,
 ) !SurfaceFooterFrame {
-    const frame_activity: render_engine.frame_layout.ActivityState = switch (measurement.activity_projection) {
-        .none => .none,
-        .turn_thinking => .{ .thinking = .{
-            .gap_above_activity = 0,
-            .footer_gap_after_activity = if (measurement.footer_gap_active) 0 else 1,
-        } },
+    const frame_activity: ?LiveBand = switch (measurement.activity_projection) {
+        .none => null,
+        .turn_thinking => .{
+            .gap_above = 0,
+            .gap_below = if (measurement.footer_gap_active) 0 else 1,
+        },
     };
     const solved = render_engine.frame_layout.solve(.{
         .terminal = shell.layout,
@@ -1130,15 +1125,10 @@ fn prepareMeasuredTestFooterFrameFromMeasurement(
         .activity = frame_activity,
     });
     const footer_rows = measurement.frameLayoutRows(shell.layout.rows, solved.footer_area.top);
-    const activity = render_engine.activity_placement.resolve(
-        measurement.activity_projection,
-        frame_activity,
-        solved,
-    );
     const plan = solved.toPaintPlan(.{
         .footer_rows = footer_rows,
         .viewport = currentSurfaceFooterTranscriptState(shell).selection,
-        .activity = activity,
+        .activity = frame_activity,
         .cursor_target = .{
             .row = @min(footer_rows.input_base, shell.layout.rows),
             .col = 1,
@@ -1357,7 +1347,7 @@ test "a waiting prompt's first frame paints its bullet whatever animation phase 
         .thinking_blink = frame.thinking_blink,
     });
     try std.testing.expect(painted.painted);
-    try std.testing.expectEqual(@as(u21, '•'), surface.cellAt(surface.plan.activity.row().?, 1).?.codepoint);
+    try std.testing.expectEqual(@as(u21, '•'), surface.cellAt(surface.plan.activity.?.row, 1).?.codepoint);
 }
 
 fn surfaceTestShell(rows: u16, cols: u16) TranscriptRuntime {
@@ -2514,7 +2504,7 @@ test "measured footer preparation skips stale off-screen invalidation and stays 
     const plan = solved.toPaintPlan(.{
         .footer_rows = footer_rows,
         .viewport = currentSurfaceFooterTranscriptState(&shell).selection,
-        .activity = .none,
+        .activity = null,
         .cursor_target = .{ .row = footer_rows.input_base, .col = 1, .visible = true },
     });
     try plan.validate();
@@ -2580,7 +2570,7 @@ test "measured footer preparation propagates invalid zero geometry" {
     const plan = solved.toPaintPlan(.{
         .footer_rows = footer_rows,
         .viewport = currentSurfaceFooterTranscriptState(&shell).selection,
-        .activity = .none,
+        .activity = null,
         .cursor_target = .{ .row = footer_rows.input_base, .col = 1, .visible = true },
     });
 
@@ -3067,7 +3057,7 @@ fn surfaceTestRetargetPaintPlan(top: u16) PaintPlan {
             .line_count = 0,
         },
         .footer = rows,
-        .activity = .none,
+        .activity = null,
         .preserved_band = paint_plan.FrameBand.empty(.preserved_shell),
         .transcript_band = .{ .top = 1, .bottom = top - 1, .owner = .transcript },
         .activity_band = paint_plan.FrameBand.empty(.activity),
@@ -3191,7 +3181,7 @@ test "surface footer measurement matches footer layout when an active inline pic
     const plan = solved.toPaintPlan(.{
         .footer_rows = footer_rows,
         .viewport = currentSurfaceFooterTranscriptState(&shell).selection,
-        .activity = .none,
+        .activity = null,
         .cursor_target = .{ .row = footer_rows.input_base, .col = 1, .visible = true },
     });
     try plan.validate();

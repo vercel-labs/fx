@@ -206,7 +206,7 @@ fn cellMatchTestPlan() paint_plan.PaintPlan {
             .hint = 3,
             .total_rows = 1,
         },
-        .activity = .none,
+        .activity = null,
         .preserved_band = .{ .top = 1, .bottom = 1, .owner = .preserved_shell },
         .transcript_band = .{ .top = 2, .bottom = 2, .owner = .transcript },
         .activity_band = paint_plan.FrameBand.empty(.activity),

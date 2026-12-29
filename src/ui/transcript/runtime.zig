@@ -8641,7 +8641,7 @@ pub const TranscriptRuntime = struct {
                 .hint = terminal_rows,
                 .total_rows = 0,
             },
-            .activity = .none,
+            .activity = null,
             .preserved_band = empty(.preserved_shell),
             .transcript_band = empty(.transcript),
             .blank_band = .{ .top = 1, .bottom = terminal_rows, .owner = .gap },
@@ -19882,10 +19882,10 @@ test "history recovery preserves retained geometry and stages painted frames" {
             try alloc.dupe(u8, flow.items),
         );
         defer source.deinit(alloc);
-        const activity = render_engine.frame_layout.ActivityState{ .thinking = .{
-            .gap_above_activity = 0,
-            .footer_gap_after_activity = 1,
-        } };
+        const activity = render_engine.paint_plan.LiveBand{
+            .gap_above = 0,
+            .gap_below = 1,
+        };
         const frame_input = render_engine.frame_layout.SolveInput{
             .terminal = layout,
             .owned_top = 1,
@@ -19981,11 +19981,7 @@ test "history recovery preserves retained geometry and stages painted frames" {
         var plan = candidate.toPaintPlan(.{
             .footer_rows = footer_rows,
             .viewport = resolved.selection(),
-            .activity = render_engine.activity_placement.resolve(
-                .{ .turn_thinking = .{ .label = "Thinking" } },
-                activity,
-                candidate,
-            ),
+            .activity = candidate.placeActivity(activity),
             .cursor_target = .{
                 .row = resolved.cursorRow(),
                 .col = resolved.cursorCol(),
@@ -20464,7 +20460,7 @@ test "terminal reset drops stale mid-scrollback footer clear before reanchor" {
             .hint = 7,
             .total_rows = 4,
         },
-        .activity = .none,
+        .activity = null,
         .preserved_band = render_engine.paint_plan.FrameBand.empty(.preserved_shell),
         .transcript_band = .{ .top = 1, .bottom = 3, .owner = .transcript },
         .blank_band = render_engine.paint_plan.FrameBand.empty(.gap),
@@ -20764,7 +20760,7 @@ fn expectHistoryReplayBoundary(target_flow: []const u8, source_pending_wrap: boo
             .hint = 8,
             .total_rows = 4,
         },
-        .activity = .none,
+        .activity = null,
         .preserved_band = render_engine.paint_plan.FrameBand.empty(.preserved_shell),
         .transcript_band = .{ .top = 1, .bottom = 4, .owner = .transcript },
         .activity_band = render_engine.paint_plan.FrameBand.empty(.activity),
@@ -21098,7 +21094,7 @@ fn paintFlowIntoShadowForTest(
             .hint = rows,
             .total_rows = 0,
         },
-        .activity = .none,
+        .activity = null,
         .preserved_band = empty(.preserved_shell),
         .transcript_band = .{ .top = area.top, .bottom = area.bottom, .owner = .transcript },
         .blank_band = empty(.gap),

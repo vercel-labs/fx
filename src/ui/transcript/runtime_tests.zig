@@ -418,7 +418,7 @@ fn testPaintPlan(
             .hint = runtime.layout.rows,
             .total_rows = runtime.layout.rows - footer_top + 1,
         },
-        .activity = .none,
+        .activity = null,
         .preserved_band = if (runtime.owned_top_row > 1)
             .{ .top = 1, .bottom = runtime.owned_top_row - 1, .owner = .preserved_shell }
         else

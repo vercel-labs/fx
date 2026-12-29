@@ -237,7 +237,7 @@ fn surfaceTestPlan() PaintPlan {
             .hint = 8,
             .total_rows = 4,
         },
-        .activity = .none,
+        .activity = null,
         .preserved_band = .{ .top = 1, .bottom = 1, .owner = .preserved_shell },
         .transcript_band = .{ .top = 2, .bottom = 4, .owner = .transcript },
         .activity_band = paint_plan.FrameBand.empty(.activity),

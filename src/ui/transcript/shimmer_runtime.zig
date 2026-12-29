@@ -479,10 +479,8 @@ pub fn paintActivityIntoSurface(
     surface: *frame_surface.FrameSurface,
     input: ActivityPaintInput,
 ) !paint_plan.ActivityPaintResult {
-    return switch (surface.plan.activity) {
-        .none => .{ .painted = false },
-        .transient_row => |activity| try paintPlannedActivityRow(surface, input, activity.row),
-    };
+    const band = surface.plan.activity orelse return .{ .painted = false };
+    return try paintPlannedActivityRow(surface, input, band.row);
 }
 
 fn paintPlannedActivityRow(
@@ -635,7 +633,7 @@ fn traceSurfaceShimmerPaint(surface: *const frame_surface.FrameSurface, row: u16
 }
 
 fn testPlan(
-    activity: render_engine.activity_overlay.ActivityPlacement,
+    activity: ?paint_plan.LiveBand,
     activity_band: paint_plan.FrameBand,
 ) paint_plan.PaintPlan {
     return .{
@@ -693,7 +691,7 @@ fn testSurface(plan: paint_plan.PaintPlan) !struct {
 
 test "activity surface painter writes transient activity only on planned row" {
     var fixtures = try testSurface(testPlan(
-        .{ .transient_row = .{ .row = 4, .gap_above_rows = 0 } },
+        .{ .row = 4, .gap_above = 0 },
         .{ .top = 4, .bottom = 4, .owner = .activity },
     ));
     defer fixtures.surface.deinit();
@@ -711,7 +709,7 @@ test "activity surface painter writes transient activity only on planned row" {
 
 test "activity surface painter clamps long transient label to one row" {
     var plan = testPlan(
-        .{ .transient_row = .{ .row = 4, .gap_above_rows = 0 } },
+        .{ .row = 4, .gap_above = 0 },
         .{ .top = 4, .bottom = 4, .owner = .activity },
     );
     plan.layout.cols = 8;
@@ -735,7 +733,7 @@ test "activity surface painter clamps long transient label to one row" {
 
 test "activity surface painter wraps static status labels under marker" {
     var plan = testPlan(
-        .{ .transient_row = .{ .row = 3, .row_count = 3, .gap_above_rows = 0 } },
+        .{ .row = 3, .row_count = 3, .gap_above = 0 },
         .{ .top = 3, .bottom = 5, .owner = .activity },
     );
     plan.layout.rows = 7;
@@ -1730,7 +1728,7 @@ test "static status truncation preserves leading context for non-error statuses"
 
 test "activity surface painter breaks static status rows at word boundaries" {
     var plan = testPlan(
-        .{ .transient_row = .{ .row = 3, .row_count = 2, .gap_above_rows = 0 } },
+        .{ .row = 3, .row_count = 2, .gap_above = 0 },
         .{ .top = 3, .bottom = 4, .owner = .activity },
     );
     plan.layout.cols = 12;
@@ -1767,7 +1765,7 @@ test "activity surface painter uses width-fitting omission markers" {
 
     for (cases) |case| {
         var plan = testPlan(
-            .{ .transient_row = .{ .row = 4, .gap_above_rows = 0 } },
+            .{ .row = 4, .gap_above = 0 },
             .{ .top = 4, .bottom = 4, .owner = .activity },
         );
         plan.layout.cols = case.cols;
@@ -1792,7 +1790,7 @@ test "activity surface painter uses width-fitting omission markers" {
 
 test "activity surface painter treats multiline transient label as one row" {
     var plan = testPlan(
-        .{ .transient_row = .{ .row = 4, .gap_above_rows = 0 } },
+        .{ .row = 4, .gap_above = 0 },
         .{ .top = 4, .bottom = 4, .owner = .activity },
     );
     plan.layout.cols = 12;
@@ -1814,7 +1812,7 @@ test "activity surface painter treats multiline transient label as one row" {
 
 test "activity surface painter honors the thinking blink override" {
     const plan = testPlan(
-        .{ .transient_row = .{ .row = 4, .gap_above_rows = 0 } },
+        .{ .row = 4, .gap_above = 0 },
         .{ .top = 4, .bottom = 4, .owner = .activity },
     );
     var hidden = try testSurface(plan);
@@ -1841,7 +1839,7 @@ test "activity surface painter honors the thinking blink override" {
 
 test "activity surface painter blinks the live bullet with the thinking row" {
     const plan = testPlan(
-        .{ .transient_row = .{ .row = 4, .gap_above_rows = 0 } },
+        .{ .row = 4, .gap_above = 0 },
         .{ .top = 4, .bottom = 4, .owner = .activity },
     );
     var hidden = try testSurface(plan);
@@ -1879,7 +1877,7 @@ test "activity surface painter keeps trailing context when a live row truncates"
     };
     for (cases) |case| {
         var plan = testPlan(
-            .{ .transient_row = .{ .row = 3, .row_count = 2, .gap_above_rows = 0 } },
+            .{ .row = 3, .row_count = 2, .gap_above = 0 },
             .{ .top = 3, .bottom = 4, .owner = .activity },
         );
         plan.layout.cols = case.cols;
@@ -1906,7 +1904,7 @@ test "activity surface painter keeps trailing context when a live row truncates"
 
 test "activity surface painter rejects activity over footer" {
     var fixtures = try testSurface(testPlan(
-        .{ .transient_row = .{ .row = 5, .gap_above_rows = 0 } },
+        .{ .row = 5, .gap_above = 0 },
         paint_plan.FrameBand.empty(.activity),
     ));
     defer fixtures.surface.deinit();
@@ -1920,7 +1918,7 @@ test "activity surface painter rejects activity over footer" {
 
 test "activity surface painter skips none placement without writing cells" {
     var fixtures = try testSurface(testPlan(
-        .none,
+        null,
         paint_plan.FrameBand.empty(.activity),
     ));
     defer fixtures.surface.deinit();

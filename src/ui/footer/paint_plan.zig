@@ -1076,7 +1076,7 @@ fn testPaintPlan(
         .layout = shell.layout,
         .viewport = viewport,
         .footer = rows,
-        .activity = .none,
+        .activity = null,
         .preserved_band = preserved_band,
         .transcript_band = transcript_band,
         .blank_band = engine_paint_plan.FrameBand.empty(.gap),

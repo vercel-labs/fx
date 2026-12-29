@@ -1405,12 +1405,10 @@ pub const Runtime = struct {
         var invalidations = attempt.snapshot.invalidations;
         self.shell.normalizeFrameInvalidations(&invalidations);
 
-        const activity_state: render_engine.frame_layout.ActivityState = if (self.activity_row != .hidden)
-            .{ .thinking = .{
-                .gap_above_activity = self.shell.transientAssistantGapRows(),
-            } }
+        const activity_state: ?render_engine.paint_plan.LiveBand = if (self.activity_row != .hidden)
+            .{ .gap_above = self.shell.transientAssistantGapRows() }
         else
-            .none;
+            null;
 
         var solve_context = SolveContext{
             .runtime = self,
@@ -1436,23 +1434,13 @@ pub const Runtime = struct {
         const paint = if (prepared) |*value| value else return error.MissingTranscriptPaint;
         const target = resolved_target orelse return error.MissingResolvedTranscriptTarget;
 
-        const activity_placement: render_engine.activity_overlay.ActivityPlacement = if (self.activity_row != .hidden)
-            if (fixed.layout.activity_row) |row|
-                .{ .transient_row = .{
-                    .row = row,
-                    .row_count = @max(fixed.layout.activity_rows, 1),
-                    .gap_above_rows = activity_state.thinking.gap_above_activity,
-                } }
-            else
-                .none
-        else
-            .none;
+        const live_band = fixed.layout.placeActivity(activity_state);
 
-        const resting = self.restingPlace(paint, target, activity_placement);
+        const resting = self.restingPlace(paint, target, live_band);
         var plan = fixed.layout.toPaintPlan(.{
             .footer_rows = zeroFooterRows(self.shell.layout.rows),
             .viewport = target.selection(),
-            .activity = activity_placement,
+            .activity = live_band,
             .invalidation = invalidations,
             .synchronized_update = self.shell.sync_updates_enabled,
             .cursor_target = .{ .row = resting.at.row, .col = resting.at.col, .visible = false },
@@ -1484,7 +1472,7 @@ pub const Runtime = struct {
                 .document_append = transition.document_append,
                 .proven_clear_floor = transition.clear_floor,
                 .body_painter = .{ .ctx = &paint_context, .paint = PaintContext.paint },
-                .activity_painter = if (activity_placement != .none)
+                .activity_painter = if (live_band != null)
                     .{ .ctx = &paint_context, .paint = PaintContext.paintActivity }
                 else
                     null,
@@ -1574,7 +1562,7 @@ pub const Runtime = struct {
         self: *const Runtime,
         paint: *const transcript_painter.PreparedTranscriptSurfacePaint,
         target: transcript_runtime.TranscriptRuntime.ResolvedTranscriptTarget,
-        activity: render_engine.activity_overlay.ActivityPlacement,
+        activity: ?render_engine.paint_plan.LiveBand,
     ) Resting {
         const end: Cell = .{ .row = target.cursorRow(), .col = target.cursorCol() };
         const top = @max(self.shell.owned_top_row, 1);
@@ -1604,8 +1592,8 @@ pub const Runtime = struct {
             };
         }
         const finished = self.finishedTranscript();
-        if (activity.reservedTopRow()) |row| return .{
-            .at = .{ .row = @max(row, top), .col = 1 },
+        if (activity) |band| return .{
+            .at = .{ .row = @max(band.topRow(), top), .col = 1 },
             .split = .{ .rest = .first_unfinished_row, .kept = finished },
             .end = end,
         };

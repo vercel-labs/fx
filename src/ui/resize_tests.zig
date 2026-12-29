@@ -324,15 +324,8 @@ pub const Harness = struct {
         );
 
         const footer_rows = measurement.frameLayoutRows(self.shell.layout.rows, fixed_point.layout.footer_area.top);
-        const activity_placement = render_engine.activity_placement.resolve(
-            measurement.activity_projection,
-            activity,
-            fixed_point.layout,
-        );
-        const activity_hides_cursor = switch (activity_placement) {
-            .transient_row => true,
-            .none => false,
-        };
+        const live_band = fixed_point.layout.placeActivity(activity);
+        const activity_hides_cursor = live_band != null;
         const viewport = if (resolved_target) |target|
             target.selection()
         else if (prepared) |*paint|
@@ -360,7 +353,7 @@ pub const Harness = struct {
         const plan = fixed_point.layout.toPaintPlan(.{
             .footer_rows = footer_rows,
             .viewport = viewport,
-            .activity = activity_placement,
+            .activity = live_band,
             .cursor_target = cursor_target,
             .reset_terminal = self.shell.terminal_reset_pending,
         });
@@ -470,7 +463,7 @@ const ReservedTranscriptSolveContext = struct {
 fn solveTestFrame(
     h: *Harness,
     measurement: *const surface_frame.SurfaceFooterMeasurement,
-    activity: render_engine.frame_layout.ActivityState,
+    activity: ?render_engine.paint_plan.LiveBand,
     source: *const TranscriptPreparationSource,
     prepared: *?transcript_painter.PreparedTranscriptSurfacePaint,
     resolved_target: *?transcript_runtime.TranscriptRuntime.ResolvedTranscriptTarget,
@@ -516,7 +509,7 @@ const TestFrameSolveContext = struct {
     prepared: *?transcript_painter.PreparedTranscriptSurfacePaint,
     resolved_target: *?transcript_runtime.TranscriptRuntime.ResolvedTranscriptTarget,
     measurement: *const surface_frame.SurfaceFooterMeasurement,
-    activity: render_engine.frame_layout.ActivityState,
+    activity: ?render_engine.paint_plan.LiveBand,
     footer_reservation_changed: bool,
     replay_displaced_footer_history: bool,
     attempt_invalidations: render_engine.paint_plan.FrameInvalidationSet,
@@ -572,18 +565,13 @@ const TestFrameSolveContext = struct {
         }
         const prepared = if (self.prepared.*) |*value| value else return error.MissingTranscriptPaint;
         const scroll_facts = self.scroll_facts orelse return error.MissingTranscriptScrollFacts;
-        const activity = render_engine.activity_placement.resolve(
-            self.measurement.activity_projection,
-            self.activity,
-            candidate,
-        );
         var candidate_plan = candidate.toPaintPlan(.{
             .footer_rows = self.measurement.frameLayoutRows(
                 self.h.shell.layout.rows,
                 candidate.footer_area.top,
             ),
             .viewport = prepared.selection,
-            .activity = activity,
+            .activity = self.activity,
             .cursor_target = .{
                 .row = prepared.cursor.cursor_row,
                 .col = prepared.cursor.cursor_col,
@@ -618,22 +606,15 @@ const TestFrameSolveContext = struct {
 fn frameActivityState(
     h: *const Harness,
     measurement: *const surface_frame.SurfaceFooterMeasurement,
-) render_engine.frame_layout.ActivityState {
+) ?render_engine.paint_plan.LiveBand {
     return switch (measurement.activity_projection) {
-        .none => .none,
-        .turn_thinking => transientActivityState(h, measurement.activity_projection),
+        .none => null,
+        .turn_thinking => .{
+            .gap_above = h.shell.transientAssistantGapRows(),
+            .row_count = render_input.activityProjectionRows(measurement.activity_projection, h.shell.layout.cols),
+            .gap_below = render_engine.transcript_blocks.footerBoundaryGapRowsForTail(.turn_summary),
+        },
     };
-}
-
-fn transientActivityState(
-    h: *const Harness,
-    projection: activity_runtime.ActivityProjection,
-) render_engine.frame_layout.ActivityState {
-    return .{ .thinking = .{
-        .gap_above_activity = h.shell.transientAssistantGapRows(),
-        .activity_rows = render_input.activityProjectionRows(projection, h.shell.layout.cols),
-        .footer_gap_after_activity = render_engine.transcript_blocks.footerBoundaryGapRowsForTail(.turn_summary),
-    } };
 }
 
 const TestFramePaintContext = struct {
@@ -797,7 +778,7 @@ fn transcriptOnlyPlan(
         .layout = shell.layout,
         .viewport = selection,
         .footer = footerRowsForLayout(shell.layout),
-        .activity = .none,
+        .activity = null,
         .preserved_band = preserved_band,
         .transcript_band = .{
             .top = selection.top_row,

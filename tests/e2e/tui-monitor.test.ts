@@ -4528,7 +4528,7 @@ scenario("short monitor: 80x12 detail pins action with feedback, detail consumes
 
 const WAIT_SCOPES = "wiring,worker,frame_layout,frame_plan,frame_commit,frame_diff,frame_schedule";
 const IDLE_WAIT_RE = /^[• ] Waiting on /;
-type ObsFrame = { kind: string; bands?: { transcript: [number, number]; activity: [number, number]; footer: [number, number] }; visible_rows?: Array<{ row: number; text: string; provenance?: { entry_class?: string } }> };
+type ObsFrame = { sequence?: number; kind: string; rows?: number; cols?: number; stream_active?: boolean; activity?: { kind: string; label?: string }; bands?: { transcript: [number, number]; activity: [number, number]; footer: [number, number] }; visible_rows?: Array<{ row: number; text: string; provenance?: { entry_class?: string } }> };
 const paneLines = (p: string) => p.replace(/\n$/, "").split("\n").map((l) => l.trimEnd());
 const blanksAboveComposer = (lines: string[]) => { let c = lines.length - 1; while (c >= 0 && !lines[c]!.startsWith("┃")) c -= 1; let n = 0; for (let i = c - 1; i >= 0 && lines[i] === ""; i -= 1) n += 1; return c < 0 ? -1 : n; };
 const readObs = (dir: string): ObsFrame[] => { const p = join(dir, "frames.jsonl"); if (!existsSync(p)) return []; const raw = readFileSync(p, "utf8"); return raw.slice(0, raw.lastIndexOf("\n") + 1).split("\n").filter(Boolean).map((l) => JSON.parse(l) as ObsFrame).filter((f) => f.kind === "normal_frame"); };
@@ -4705,6 +4705,91 @@ test.skipIf(!tmuxAvailable())("outside fuzz (fixed seed): idle wait keeps transc
       const cleared = await sh.session.waitForPane((p) => !p.includes("Waiting on") && !footerRow(p).includes("subagent"), 20_000);
       if (op === "wait_clear") { expect(paneLines(cleared)[rIdx]!.trim().length).toBeGreaterThan(0); expect(countEsc3J(sh.tape, t0)).toBe(0); }
     }
+    await sh.quit(); passed = true;
+  } finally { for (const h of held) h.release("X"); await profile.close(!passed); }
+}, TIMEOUT);
+test.skipIf(!tmuxAvailable())("outside fuzz (20 fixed seeds): live band placement across sizes", async () => {
+  const { profile, obsDir, env } = waitEnv("live-band-fuzz");
+  const held: Array<ReturnType<typeof heldFakeGatewayFinalText>> = [];
+  const buckets = [[4, 5, 6], [7, 8, 10], [20, 24, 40]] as const, colsPool = [35, 50, 80, 120] as const;
+  const disjoint = (a: [number, number], b: [number, number]) => a[0] === 0 || b[0] === 0 || a[1] < b[0] || b[1] < a[0];
+  const lastObs = () => readObs(obsDir).at(-1);
+  let curCols = 80, curRows = 24, seedsCompleted = 0, passed = false;
+  try {
+    const sh = await profile.launch({ width: curCols, height: curRows, env });
+    const waitFrame = async (pred: (p: string, f: ObsFrame) => boolean, ms = 15_000) => {
+      let hit: ObsFrame | undefined;
+      const pane = await sh.session.waitForPane((p) => {
+        const f = lastObs();
+        if (!f || !pred(p, f)) return false;
+        hit = f; return true;
+      }, ms);
+      return { pane, frame: hit! };
+    };
+    const resizeTo = async (cols: number, rows: number) => {
+      if (cols === curCols && rows === curRows) return false;
+      const seq0 = lastObs()?.sequence ?? 0, trR = traceLen(profile.wiring);
+      await sh.session.resizeWindow(cols, rows, 0);
+      await waitFrame((p, f) => paneLines(p).length === rows && (f.sequence ?? 0) > seq0 && f.rows === rows && f.cols === cols && traceSince(profile.wiring, trR).some((l) => l.includes("external_damage") && l.includes("outcome=committed")), 10_000);
+      curCols = cols; curRows = rows; return true;
+    };
+    const checkFrame = (pane: string, f: ObsFrame, hasTranscript: boolean) => {
+      const lines = paneLines(pane), foot = lines[curRows - 1] ?? "";
+      expect(lines).toHaveLength(curRows);
+      expect(processAlive(sh.pid)).toBe(true);
+      if (curRows >= 3) expect(lines.some((l) => l.startsWith("┃"))).toBe(true);
+      const status = lines.filter((l) => /^(?:• |  )(?:Waiting on|Working|Thinking)\b/.test(l));
+      expect(status.length).toBeLessThanOrEqual(1);
+      expect(/Waiting on|Working|Thinking/.test(foot)).toBe(false);
+      if (status.some((l) => l.includes("Waiting on"))) expect(foot).not.toContain("subagent working");
+      const { transcript: tb, activity: ab, footer: fb } = f.bands!;
+      expect(f.rows === curRows && f.cols === curCols).toBe(true);
+      expect(disjoint(ab, tb) && disjoint(ab, fb)).toBe(true);
+      if (ab[0] > 0) expect(ab[0] >= 1 && ab[1] >= ab[0] && ab[1] <= curRows).toBe(true);
+      const plainFooter = fb[0] > 0 && fb[1] - fb[0] + 1 === 3;
+      if (curRows <= 6 && plainFooter) expect(ab).toEqual([0, 0]);
+      if (curRows >= 7 && plainFooter && f.activity?.kind === "turn_thinking") expect(ab[0]).toBeGreaterThanOrEqual(1);
+      if (curRows >= 4 && plainFooter && hasTranscript) expect(tb[0] >= 1 && tb[1] >= tb[0]).toBe(true);
+    };
+    for (let s = 0; s < 20; s += 1) {
+      const rng = new SeededRng(20261229 + s), tag = String(s).padStart(2, "0"), prompt = `LB${tag}`;
+      const bucket = buckets[s % 3]!, rows = bucket[rng.int(0, bucket.length - 1)]!, cols = colsPool[rng.int(0, colsPool.length - 1)]!;
+      const tBeforeResize = tapeLen(sh.tape);
+      const sizeChanged = await resizeTo(cols, rows);
+      let t0 = sizeChanged ? tapeLen(sh.tape) : tBeforeResize;
+      const req0 = profile.gateway.requests.length, seq0 = lastObs()?.sequence ?? 0;
+      if (s % 7 === 1) {
+        const sub = heldFakeGatewayFinalText(), mainFin = heldFakeGatewayFinalText(), task = `LT${tag}`;
+        let subSeen = false; held.push(sub, mainFin);
+        profile.script(prompt, [() => subCall(`ls${tag}`, `la${tag}`, task), () => mainFin.response]);
+        profile.route((b) => subagentRequest(b, task, prompt), () => { subSeen = true; return sub.response; });
+        await sh.session.sendText(prompt);
+        const live = await waitFrame((p, f) => subSeen && paneLines(p).length === curRows && (f.sequence ?? 0) > seq0 && f.rows === curRows && f.cols === curCols && f.activity?.kind === "turn_thinking");
+        checkFrame(live.pane, live.frame, true);
+        const seq1 = lastObs()?.sequence ?? 0; mainFin.release(`M${tag}`);
+        const waiting = await waitFrame((p, f) => paneLines(p).length === curRows && (f.sequence ?? 0) > seq1 && f.rows === curRows && f.cols === curCols && f.activity?.kind === "none" && !f.stream_active);
+        checkFrame(waiting.pane, waiting.frame, true);
+        const trSub = traceLen(profile.wiring), seq2 = lastObs()?.sequence ?? 0; sub.release(`C${tag}`);
+        const done = await waitFrame((p, f) => paneLines(p).length === curRows && !p.includes("Waiting on") && !footerRow(p).includes("subagent") && (f.sequence ?? 0) > seq2 && f.activity?.kind === "none" && !f.stream_active && traceSince(profile.wiring, trSub).some((l) => l.includes("event=processing_finished")));
+        checkFrame(done.pane, done.frame, true);
+      } else {
+        const h = heldFakeGatewayFinalText(); held.push(h); profile.script(prompt, [() => h.response]);
+        await sh.session.sendText(prompt);
+        const live = await waitFrame((p, f) => profile.gateway.requests.length > req0 && paneLines(p).length === curRows && (f.sequence ?? 0) > seq0 && f.rows === curRows && f.cols === curCols && f.activity?.kind === "turn_thinking");
+        checkFrame(live.pane, live.frame, true);
+        if (s % 6 === 0) {
+          await resizeTo(curCols, curRows <= 6 ? 7 : 5); t0 = tapeLen(sh.tape);
+          const shifted = await waitFrame((p, f) => paneLines(p).length === curRows && f.rows === curRows && f.cols === curCols && f.activity?.kind === "turn_thinking");
+          checkFrame(shifted.pane, shifted.frame, true);
+        }
+        const seqRel = lastObs()?.sequence ?? 0; h.release(`OK${tag}`);
+        const idle = await waitFrame((p, f) => paneLines(p).length === curRows && (f.sequence ?? 0) > seqRel && f.rows === curRows && f.cols === curCols && f.activity?.kind === "none" && !f.stream_active);
+        checkFrame(idle.pane, idle.frame, true);
+      }
+      expect(countEsc3J(sh.tape, t0)).toBe(0);
+      seedsCompleted += 1;
+    }
+    expect(seedsCompleted).toBe(20);
     await sh.quit(); passed = true;
   } finally { for (const h of held) h.release("X"); await profile.close(!passed); }
 }, TIMEOUT);

@@ -918,7 +918,6 @@ test {
     _ = @import("ui/input/visual_layout.zig");
     _ = @import("ui/loop_timeout.zig");
     _ = @import("ui/render.zig");
-    _ = @import("ui/render_engine/activity_placement.zig");
     _ = @import("ui/render_engine/assistant_wrap.zig");
     _ = @import("ui/render_engine/build_checkpoint.zig");
     _ = @import("ui/render_engine/footer_layout.zig");

@@ -2130,7 +2130,7 @@ pub fn Runtime(comptime App: type) type {
                         presentation_shell.tail_preview_max_rows = render_engine.frame_layout.replyAreaCapacity(
                             presentation_shell.layout,
                             measurement.frameLayoutMeasurement(),
-                            frameActivityStateFromMeasurement(presentation_shell, measurement),
+                            liveBandFromMeasurement(presentation_shell, measurement),
                         );
                     }
                     owned_transcript_source = try presentation_shell.cachedTranscriptSourceInterruptible(
@@ -2180,22 +2180,22 @@ pub fn Runtime(comptime App: type) type {
                 else
                     footerMeasurementFromRows(footer_frame.paint.footer);
                 var frame_activity = if (footer_measurement) |*measurement|
-                    frameActivityStateFromMeasurement(presentation_shell, measurement)
+                    liveBandFromMeasurement(presentation_shell, measurement)
                 else
-                    activityStateFromPlacement(footer_frame.paint.activity);
-                if (pending_card != null and frame_activity == .thinking) {
+                    footer_frame.paint.activity;
+                if (pending_card != null) if (frame_activity) |*band| {
                     // The pending tail already includes the transcript cursor's blank row.
-                    frame_activity.thinking.gap_above_activity = render_engine.transcript_blocks.blockGapRowsBetween(
+                    band.gap_above = render_engine.transcript_blocks.blockGapRowsBetween(
                         .user_turn,
                         .assistant_turn,
                     ) -| 1;
-                }
+                };
                 const pending_tail_reserved_rows: u16 = if (pending_card) |card|
                     pendingTailReservedRows(
                         canonical_transcript_preview,
                         card,
                         pending_submission_card,
-                        frame_activity != .none,
+                        frame_activity != null,
                     )
                 else
                     0;
@@ -2204,10 +2204,6 @@ pub fn Runtime(comptime App: type) type {
                     pending_card,
                     pending_tail_reserved_rows,
                 );
-                const target_activity_projection: activity_runtime.ActivityProjection = if (footer_measurement) |*measurement|
-                    measurement.activity_projection
-                else
-                    .{ .turn_thinking = .{ .label = footer_frame.label() } };
                 const prompt_turn_reservation = promptTurnReservation(
                     app,
                     presentation_shell,
@@ -2230,7 +2226,6 @@ pub fn Runtime(comptime App: type) type {
                         footer_frame.paint.footer
                     else
                         null,
-                    .activity_projection = target_activity_projection,
                     .frame_activity = frame_activity,
                     .base_invalidation = if (footer_measurement != null)
                         render_engine.paint_plan.FrameInvalidationSet.empty()
@@ -2291,28 +2286,11 @@ pub fn Runtime(comptime App: type) type {
                     surface_frame.currentSurfaceFooterTranscriptState(presentation_shell).selection
                 else
                     footer_frame.paint.viewport;
-                const solved_projection = if (footer_measurement) |*measurement|
-                    measurement.activity_projection
-                else
-                    .none;
-                const solved_activity = if (footer_measurement != null)
-                    render_engine.activity_placement.resolve(
-                        solved_projection,
-                        frame_activity,
-                        solved,
-                    )
-                else
-                    render_engine.activity_placement.resolve(
-                        .{ .turn_thinking = .{ .label = footer_frame.label() } },
-                        frame_activity,
-                        solved,
-                    );
+                const solved_activity = solved.placeActivity(frame_activity);
                 const solved_cursor_visible = if (footer_measurement) |*measurement|
                     measurement.input_visible
-                else switch (solved_activity) {
-                    .transient_row => false,
-                    .none => true,
-                };
+                else
+                    solved_activity == null;
                 const solved_cursor_target = if (resolved_transcript_target) |target|
                     render_engine.paint_plan.FrameCursorTarget{
                         .row = target.cursorRow(),
@@ -3210,8 +3188,7 @@ fn FixedPointTranscriptContext(comptime App: type) type {
         replay_displaced_footer_history: bool,
         footer_measurement: ?*const surface_frame.SurfaceFooterMeasurement,
         fallback_footer_rows: ?render_engine.footer_layout.FooterRows,
-        activity_projection: activity_runtime.ActivityProjection,
-        frame_activity: render_engine.frame_layout.ActivityState,
+        frame_activity: ?render_engine.paint_plan.LiveBand,
         base_invalidation: render_engine.paint_plan.FrameInvalidationSet,
         attempt_invalidations: render_engine.paint_plan.FrameInvalidationSet,
         pending_tail_rows: u16 = 0,
@@ -3266,7 +3243,7 @@ fn FixedPointTranscriptContext(comptime App: type) type {
                 self.pending_tail_paint_rows,
                 self.pending_submission_card,
                 self.pending_submission_leading_rows,
-                self.frame_activity != .none,
+                self.frame_activity != null,
             );
             return .{
                 .inline_advance_rows = scroll_facts.planned_rows,
@@ -3296,15 +3273,10 @@ fn FixedPointTranscriptContext(comptime App: type) type {
                 )
             else
                 self.fallback_footer_rows orelse return error.MissingFooterRows;
-            const activity = render_engine.activity_placement.resolve(
-                self.activity_projection,
-                self.frame_activity,
-                candidate,
-            );
             var candidate_plan = candidate.toPaintPlan(.{
                 .footer_rows = footer_rows,
                 .viewport = prepared.selection,
-                .activity = activity,
+                .activity = self.frame_activity,
                 .invalidation = self.base_invalidation,
                 .cursor_target = .{
                     .row = prepared.cursor.cursor_row,
@@ -3348,7 +3320,7 @@ fn FixedPointTranscriptContext(comptime App: type) type {
                 self.pending_tail_paint_rows,
                 self.pending_submission_card,
                 self.pending_submission_leading_rows,
-                activity != .none,
+                candidate_plan.activity != null,
             );
             return .{ .occupied_transcript_rows = @min(
                 occupied_rows,
@@ -3512,9 +3484,9 @@ fn promptTurnReservation(
     canonical_preview: render_engine.frame_layout.TranscriptFlowPreview,
     pending_card: ?PendingCardProjection,
     footer_measurement: ?*const surface_frame.SurfaceFooterMeasurement,
-    frame_activity: render_engine.frame_layout.ActivityState,
+    frame_activity: ?render_engine.paint_plan.LiveBand,
 ) render_engine.frame_layout.PromptTurnReservation {
-    if (frame_activity != .none) return .{};
+    if (frame_activity != null) return .{};
     const measurement = footer_measurement orelse return .{};
     if (!measurement.input_visible or
         measurement.show_picker or
@@ -3529,7 +3501,7 @@ fn promptTurnReservation(
         }
     }
 
-    const future_activity = render_engine.frame_layout.ActivityState.thinkingAfterUserTurn();
+    const future_activity = render_engine.frame_layout.liveBandAfterUserTurn();
     const pending_submission_active = if (comptime agents.hasAgentField(@TypeOf(app.*), "submission"))
         agents.screenAgentOf(app).submission.pending != null
     else
@@ -3565,36 +3537,18 @@ fn footerMeasurementFromRows(rows: render_engine.footer_layout.FooterRows) rende
     };
 }
 
-fn activityStateFromPlacement(activity: render_engine.activity_overlay.ActivityPlacement) render_engine.frame_layout.ActivityState {
-    return switch (activity) {
-        .transient_row => |transient| .{ .thinking = .{
-            .gap_above_activity = transient.gap_above_rows,
-            .activity_rows = transient.row_count,
-            .footer_gap_after_activity = transient.footer_clearance_rows,
-        } },
-        .none => .none,
-    };
-}
-
-noinline fn frameActivityStateFromMeasurement(
+noinline fn liveBandFromMeasurement(
     shell: *const transcript_runtime.TranscriptRuntime,
     measurement: *const surface_frame.SurfaceFooterMeasurement,
-) render_engine.frame_layout.ActivityState {
+) ?render_engine.paint_plan.LiveBand {
     return switch (measurement.activity_projection) {
-        .none => .none,
-        .turn_thinking => transientActivityState(shell, measurement.activity_projection),
+        .none => null,
+        .turn_thinking => .{
+            .gap_above = render_input.transientActivityGapRows(shell),
+            .row_count = render_input.activityProjectionRows(measurement.activity_projection, shell.layout.cols),
+            .gap_below = render_engine.transcript_blocks.footerBoundaryGapRowsForTail(.turn_summary),
+        },
     };
-}
-
-fn transientActivityState(
-    shell: *const transcript_runtime.TranscriptRuntime,
-    projection: activity_runtime.ActivityProjection,
-) render_engine.frame_layout.ActivityState {
-    return .{ .thinking = .{
-        .gap_above_activity = render_input.transientActivityGapRows(shell),
-        .activity_rows = render_input.activityProjectionRows(projection, shell.layout.cols),
-        .footer_gap_after_activity = render_engine.transcript_blocks.footerBoundaryGapRowsForTail(.turn_summary),
-    } };
 }
 
 fn framePlanBandsEqual(
@@ -6091,16 +6045,31 @@ test "core.app_render_runtime gives all transient activity the turn-summary foot
     defer shell.deinit(std.testing.allocator);
 
     const inactive = surface_frame.SurfaceFooterMeasurement{};
-    try std.testing.expectEqual(render_engine.frame_layout.ActivityState.none, frameActivityStateFromMeasurement(&shell, &inactive));
+    try std.testing.expectEqual(@as(?render_engine.paint_plan.LiveBand, null), liveBandFromMeasurement(&shell, &inactive));
 
     const active = surface_frame.SurfaceFooterMeasurement{
         .activity_projection = .{ .turn_thinking = .{
             .label = "thinking",
         } },
     };
-    switch (frameActivityStateFromMeasurement(&shell, &active)) {
-        .thinking => |thinking| try std.testing.expectEqual(@as(u16, 1), thinking.footer_gap_after_activity),
-        .none => return error.TestUnexpectedResult,
+    const band = liveBandFromMeasurement(&shell, &active) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 1), band.gap_below);
+}
+
+test "core.app_render_runtime liveBandFromMeasurement handles boundary widths and tones" {
+    var shell = transcript_runtime.TranscriptRuntime{};
+    defer shell.deinit(std.testing.allocator);
+    const tones = [_]activity_runtime.ActivityProjection.Tone{ .thinking, .warning, .danger };
+    const labels = [_][]const u8{ "", "Working", "A very long status label that wraps across narrow terminal columns repeatedly" };
+    for ([_]u16{ 0, 1, 2, 10, 80, std.math.maxInt(u16) }) |cols| {
+        shell.layout = .{ .rows = 24, .cols = cols, .content_bottom = 20, .divider_top_row = 21, .input_row = 22 };
+        const none = surface_frame.SurfaceFooterMeasurement{};
+        try std.testing.expectEqual(@as(?render_engine.paint_plan.LiveBand, null), liveBandFromMeasurement(&shell, &none));
+        for (tones) |tone| for (labels) |label| {
+            const active = surface_frame.SurfaceFooterMeasurement{ .activity_projection = .{ .turn_thinking = .{ .label = label, .tone = tone } } };
+            const band = liveBandFromMeasurement(&shell, &active) orelse return error.TestUnexpectedResult;
+            try std.testing.expect(band.row_count >= 1 and band.gap_below == 1);
+        };
     }
 }
 
@@ -6133,7 +6102,7 @@ test "core.app_render_runtime rejects prepared transcript outside final plan ban
             .hint = 45,
             .total_rows = 4,
         },
-        .activity = .{ .transient_row = .{ .row = 41, .gap_above_rows = 1 } },
+        .activity = .{ .row = 41, .gap_above = 1 },
         .preserved_band = render_engine.paint_plan.FrameBand.empty(.preserved_shell),
         .transcript_band = .{ .top = 1, .bottom = 39, .owner = .transcript },
         .activity_band = .{ .top = 41, .bottom = 41, .owner = .activity },
@@ -11495,7 +11464,7 @@ test "tiny terminal scrollback: flushOwedTranscriptForExit freezes provisional t
                     .hint = self.shell.layout.rows,
                     .total_rows = self.shell.layout.rows - footer_top + 1,
                 },
-                .activity = .none,
+                .activity = null,
                 .preserved_band = render_engine.paint_plan.FrameBand.empty(.preserved_shell),
                 .transcript_band = .{
                     .top = self.shell.owned_top_row,
