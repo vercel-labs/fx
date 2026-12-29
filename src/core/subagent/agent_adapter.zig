@@ -98,6 +98,8 @@ pub const CredentialInUse = struct {
     source: ?types.CredentialSource,
     token: []const u8,
     refresh_after_ms: ?i64,
+    account_id: ?[]const u8 = null,
+    gateway_team: ?[]const u8 = null,
 };
 
 /// The credential for a child's route. ACP gives its main agent's rule
@@ -302,6 +304,8 @@ pub fn run(
             .source = config.tool_context.credential_source,
             .token = config.tool_context.api_key,
             .refresh_after_ms = config.credential_refresh_after_ms,
+            .account_id = config.tool_context.account_id,
+            .gateway_team = config.tool_context.gateway_team,
         };
         routed_credential = rule.prepare_fn(rule.context, turn.alloc, transport.provider(), admission.provider, copy) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -1008,16 +1012,12 @@ fn refreshGatewayCredential(
     rejected_token: ?[]const u8,
 ) !?agent_runtime.RefreshedGatewayCredential {
     const context: *Context = @ptrCast(@alignCast(raw));
-    if (mode == .if_needed and auth_runtime.requestPathCredentialVerifiedRecently(source)) {
-        debug_trace.logf("auth", "credential refresh skipped source={t} reason=verified_recently", .{source});
-        return null;
-    }
     var transport: oauth_transport.Cancellable = .{
         .inner = context.config.tool_context.oauth_transport,
         .cancel_flag = context.cancel,
         .cancel_until_sent = true,
     };
-    var refreshed = (try auth_runtime.refreshCredentialForAccount(
+    var refreshed = (try auth_runtime.refreshRequestPathCredential(
         transport.provider(),
         context.turn.alloc,
         source,
@@ -1036,6 +1036,7 @@ fn refreshGatewayCredential(
             refreshed.gatewayTeam(),
         ))
     {
+        auth_runtime.invalidateRequestPathCredentialVerification(source);
         return error.CredentialAuthorityChanged;
     }
 

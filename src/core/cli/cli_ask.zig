@@ -3298,6 +3298,12 @@ fn maybeStartAskTitleTask(
     const excerpt = session_title_generation.promptExcerpt(prompt) orelse return null;
     // A custom connection may need no key; its adapter checks the one it gets.
     if (ctx.credential_source != .host_managed and ctx.credential_source != .configured and ctx.api_key.len == 0) return null;
+    if (auth_runtime.SharedSignIn.forSource(ctx.credential_source, ctx.account_id, ctx.gateway_team)) |sign_in| {
+        if (!auth_runtime.requestPathCredentialVerifiedRecently(sign_in.source)) {
+            var stored = (auth_runtime.readStoredCredential(ctx.alloc, sign_in) catch return null) orelse return null;
+            stored.deinit(ctx.alloc);
+        }
+    }
     const task = session_title_generation.Task.create(.{
         .session_id = session_id,
         .model = title_model,
@@ -3633,16 +3639,12 @@ fn refreshGatewayCredential(
     rejected_token: ?[]const u8,
 ) !?agent_runtime.RefreshedGatewayCredential {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    if (mode == .if_needed and auth_runtime.requestPathCredentialVerifiedRecently(source)) {
-        debug_trace.logf("auth", "credential refresh skipped source={t} reason=verified_recently", .{source});
-        return null;
-    }
     var transport: oauth_transport.Cancellable = .{
         .inner = ctx.cfg.gateway_provider.oauth_transport,
         .cancel_flag = ctx.cancelFlag(),
         .cancel_until_sent = true,
     };
-    var refreshed = (try auth_runtime.refreshCredentialForAccount(
+    var refreshed = (try auth_runtime.refreshRequestPathCredential(
         transport.provider(),
         ctx.alloc,
         source,
@@ -3652,7 +3654,11 @@ fn refreshGatewayCredential(
     )) orelse return null;
     defer refreshed.deinit(ctx.alloc);
     // A team change is refused above, so the request keeps its team.
-    return .{ .token = try adoptRefreshedAskCredential(ctx, alloc, &refreshed) };
+    const token = adoptRefreshedAskCredential(ctx, alloc, &refreshed) catch |err| {
+        if (err == error.CredentialAuthorityChanged) auth_runtime.invalidateRequestPathCredentialVerification(source);
+        return err;
+    };
+    return .{ .token = token };
 }
 
 fn adoptRefreshedAskCredential(

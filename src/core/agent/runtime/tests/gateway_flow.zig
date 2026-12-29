@@ -20556,6 +20556,7 @@ test "Codex 401 account change makes no second provider request" {
     defer gateway.deinit();
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     hooks.credential_refresh_error = error.ChatGptAccountChanged;
+    hooks.credential_refresh_error_mode = .reload;
     defer hooks.deinit();
     var fixture = PromptFixture{};
     var job = fixture.job();
@@ -21667,28 +21668,121 @@ test "google_subscription 401 refreshes once with account id and replays; a seco
     }
 }
 
-test "processQueuedPrompt sends nothing when the step's credential check finds the turn's Google account signed out with none active" {
-    const alloc = std.testing.allocator;
-    const completions = [_]FakeCompletion{
-        .{ .content = "MUST_NOT_RUN" },
-    };
-    var gateway = FakeGateway.init(alloc, &completions);
-    defer gateway.deinit();
-    var hooks = FakeAgentRuntimeDeps.init(alloc);
+fn expectPreflightStop(p: anytype, s: types.CredentialSource, e: anyerror, want_err: anyerror, out: ?[]const u8) !void {
+    const t = std.testing;
+    var tr = try debug_trace.TestTraceFile.start(t.allocator, "gw.log", "gateway");
+    defer tr.deinit(t.allocator);
+    var gw = FakeGateway.init(t.allocator, &.{.{ .content = "MUST_NOT_RUN" }});
+    defer gw.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(t.allocator);
     defer hooks.deinit();
-    hooks.credential_refresh_error = error.GoogleNoActiveAccount;
-    var fixture = PromptFixture{};
-    var job = fixture.job();
-    job.provider = .google;
-    job.model = @constCast("gemini-4-hydrogen");
-    job.api_key = @constCast("ya29.signed-out");
-    job.credential_source = .google_subscription;
+    var cont: std.atomic.Value(bool) = .init(false);
+    hooks.credential_refresh_error = e;
+    if (out != null) hooks.continue_on_need_user = &cont;
+    var fix = PromptFixture{};
+    var cfg = fix.config();
+    if (out != null) cfg.recovery_continue_flag = &cont;
+    var job = fix.job();
+    job.provider = p;
+    job.credential_source = s;
     job.account_id = @constCast("sub-google-1");
+    const res = runFakePrompt(&gw, &hooks, cfg, job);
+    const bytes = try tr.finish(t.allocator, 16384);
+    defer t.allocator.free(bytes);
+    if (out) |want| {
+        try t.expect(std.mem.find(u8, bytes, "outcome=error_ignored") == null);
+        try t.expect(std.mem.find(u8, bytes, "retry=true") == null and std.mem.find(u8, bytes, want) != null);
+    }
+    try t.expectError(want_err, res);
+    try t.expectEqual(@as(usize, 0), gw.request_models.items.len);
+    try t.expectEqualSlices(runtime_deps.CredentialRefreshMode, &.{.if_needed}, hooks.credential_refresh_modes.items);
+    try t.expectEqualStrings("sub-google-1", hooks.last_credential_refresh_expected_account.?);
+}
 
-    try std.testing.expectError(error.GoogleNoActiveAccount, runFakePrompt(&gateway, &hooks, fixture.config(), job));
-    try std.testing.expectEqual(@as(usize, 0), gateway.request_models.items.len);
-    try std.testing.expectEqualSlices(runtime_deps.CredentialRefreshMode, &.{.if_needed}, hooks.credential_refresh_modes.items);
-    try std.testing.expectEqualStrings("sub-google-1", hooks.last_credential_refresh_expected_account.?);
+test "processQueuedPrompt sends nothing when the step's credential check finds the turn's Google account signed out with none active" {
+    const g = error.GoogleNoActiveAccount;
+    try expectPreflightStop(.google, .google_subscription, g, g, null);
+}
+
+test "processQueuedPrompt refuses preflight unavailable and authority errors without sending or retrying" {
+    const un = error.CredentialRefreshUnavailable;
+    const chg = error.CredentialAuthorityChanged;
+    try expectPreflightStop(.codex, .chatgpt_subscription, un, un, "refused_unavailable");
+    try expectPreflightStop(.codex, .chatgpt_subscription, error.ChatGptAccountChanged, chg, "refused_authority");
+    try expectPreflightStop(.google, .google_subscription, error.GoogleAccountChanged, chg, "refused_authority");
+    try expectPreflightStop(.gateway, .fx_login, un, un, null);
+    try expectPreflightStop(.gateway, .fx_login, error.ChatGptAccountChanged, chg, null);
+}
+
+test "processQueuedPrompt interactive fx_login preflight stops on logout or fresh authority change" {
+    const t = std.testing;
+    const sp = @import("../../../auth/session_presence.zig");
+    const slt = @import("../../../auth/stored_login_testing.zig");
+    var home: slt.StoredLoginHome = undefined;
+    try home.install(t.allocator);
+    defer home.deinit();
+    home.tmp.dir.createDir(t.io, ".fx", .fromMode(0o700)) catch {};
+    sp.noteFxLoginVerified(sp.authStamp(true, true));
+    // 1. Unavailable without explicit logout still reaches interactive recovery.
+    {
+        var gw = FakeGateway.init(t.allocator, &.{.{ .content = "ok" }});
+        defer gw.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(t.allocator);
+        defer hooks.deinit();
+        var cont: std.atomic.Value(bool) = .init(false);
+        hooks.credential_refresh_error = error.CredentialRefreshUnavailable;
+        var fix = PromptFixture{};
+        var cfg = fix.config();
+        cfg.recovery_continue_flag = &cont;
+        var job = fix.job();
+        job.provider = .gateway;
+        job.credential_source = .fx_login;
+        job.api_key = @constCast("held-tok-a");
+        job.account_id = @constCast("acct-a");
+        try runFakePrompt(&gw, &hooks, cfg, job);
+        try t.expectEqual(@as(usize, 1), gw.request_api_keys.items.len);
+        try t.expectEqualStrings("held-tok-a", gw.request_api_keys.items[0]);
+    }
+    // 2. Fresh authority change (before auth_reason_shown) refuses with 0 sends.
+    {
+        var gw = FakeGateway.init(t.allocator, &.{.{ .content = "ok" }});
+        defer gw.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(t.allocator);
+        defer hooks.deinit();
+        var cont: std.atomic.Value(bool) = .init(false);
+        hooks.credential_refresh_error = error.ChatGptAccountChanged;
+        var fix = PromptFixture{};
+        var cfg = fix.config();
+        cfg.recovery_continue_flag = &cont;
+        var job = fix.job();
+        job.provider = .gateway;
+        job.credential_source = .fx_login;
+        job.api_key = @constCast("held-tok-a");
+        job.account_id = @constCast("acct-a");
+        try t.expectError(error.CredentialAuthorityChanged, runFakePrompt(&gw, &hooks, cfg, job));
+        try t.expectEqual(@as(usize, 0), gw.request_api_keys.items.len);
+    }
+    // 3. Explicit logout (bumpAuthStamp(true)) refuses unavailable with 0 sends.
+    sp.bumpAuthStamp(true);
+    {
+        var gw = FakeGateway.init(t.allocator, &.{.{ .content = "ok" }});
+        defer gw.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(t.allocator);
+        defer hooks.deinit();
+        var cont: std.atomic.Value(bool) = .init(false);
+        hooks.credential_refresh_error = error.CredentialRefreshUnavailable;
+        var fix = PromptFixture{};
+        var cfg = fix.config();
+        cfg.recovery_continue_flag = &cont;
+        var job = fix.job();
+        job.provider = .gateway;
+        job.credential_source = .fx_login;
+        job.api_key = @constCast("held-tok-a");
+        job.account_id = @constCast("acct-a");
+        try t.expectError(error.CredentialRefreshUnavailable, runFakePrompt(&gw, &hooks, cfg, job));
+        try t.expectEqual(@as(usize, 0), gw.request_api_keys.items.len);
+    }
+    sp.noteFxLoginVerified(sp.authStamp(true, true));
 }
 
 test "processQueuedPrompt clears sign_in_detail across resend retry so subsequent HTTP error keeps its detail" {
