@@ -35,7 +35,7 @@ pub const Stamp = union(enum) {
 const Watched = struct { path: []u8, stamp: Stamp };
 
 /// One problem fx found while loading. Owns its strings.
-pub const Problem = struct { path: []u8, where: []u8, message: []u8 };
+const Problem = struct { path: []u8, where: []u8, message: []u8 };
 
 /// One hook source: the hooks that one file gives one layer. The profile file can be two sources, its own hooks and
 /// the hooks it keeps for this workspace, so the person approves each one once. `path` is borrowed from the snapshot.

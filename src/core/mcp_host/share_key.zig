@@ -107,8 +107,7 @@ fn feedValue(hasher: *Sha256, value: anytype) void {
         .@"enum" => feedInt(hasher, @backingInt(value)),
         .@"struct" => {
             const info = @typeInfo(@TypeOf(value)).@"struct";
-            inline for (info.field_names, info.field_types) |name, T| {
-                _ = T;
+            inline for (info.field_names) |name| {
                 feedValue(hasher, @field(value, name));
             }
         },

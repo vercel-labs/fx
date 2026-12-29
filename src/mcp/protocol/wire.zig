@@ -18,7 +18,6 @@ pub const max_request_id: RequestId = (1 << 53) - 1;
 
 /// Error codes the client handles or sends.
 pub const code = struct {
-    pub const parse_error: i64 = -32700;
     pub const invalid_request: i64 = -32600;
     pub const method_not_found: i64 = -32601;
     pub const invalid_params: i64 = -32602;
@@ -26,8 +25,6 @@ pub const code = struct {
     pub const header_mismatch: i64 = -32020;
     pub const missing_required_client_capability: i64 = -32021;
     pub const unsupported_protocol_version: i64 = -32022;
-    /// Resource not found from 2025-era servers; still accepted.
-    pub const legacy_resource_not_found: i64 = -32002;
 };
 
 pub const Message = union(enum) {

@@ -1,19 +1,20 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const content_contract = @import("web_fetch_content_contract.zig");
 const web_fetch_artifacts = @import("../session/web_fetch_artifacts.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const ttl_ms: i64 = 15 * 60 * 1000;
+const ttl_ms: i64 = 15 * 60 * 1000;
 const default_max_entries: usize = 1024;
 const default_max_metadata_bytes: usize = 4 * 1024 * 1024;
 
-pub const Clock = struct {
+const Clock = struct {
     ctx: *anyopaque = @ptrCast(&default_clock_context),
     now_fn: *const fn (*anyopaque) i64 = defaultNow,
 
-    pub fn now(self: Clock) i64 {
+    fn now(self: Clock) i64 {
         return self.now_fn(self.ctx);
     }
 };
@@ -42,8 +43,7 @@ const CacheEntryData = struct {
     artifact_ref: ?ArtifactRef = null,
 };
 
-pub const CacheSnapshot = struct {
-    submitted_url: []u8,
+const CacheSnapshot = struct {
     final_url: []u8,
     status: std.http.Status,
     mime_type: []u8,
@@ -52,7 +52,7 @@ pub const CacheSnapshot = struct {
     artifact_ref: ?OwnedArtifactRef = null,
     cache_hit: bool = false,
 
-    pub const OwnedArtifactRef = struct {
+    const OwnedArtifactRef = struct {
         store_id: []u8,
         handle: []u8,
         display_path: []u8,
@@ -60,7 +60,6 @@ pub const CacheSnapshot = struct {
     };
 
     pub fn deinit(self: *CacheSnapshot, alloc: Allocator) void {
-        alloc.free(self.submitted_url);
         alloc.free(self.final_url);
         alloc.free(self.mime_type);
         alloc.free(self.converted_content);
@@ -73,7 +72,7 @@ pub const CacheSnapshot = struct {
     }
 };
 
-pub const Config = struct {
+const Config = struct {
     allocator: Allocator = std.heap.c_allocator,
     clock: Clock = .{},
     max_converted_bytes: usize = 50 * 1024 * 1024,
@@ -88,7 +87,7 @@ pub const Runtime = struct {
     converted_bytes: usize = 0,
     metadata_bytes: usize = 0,
     lru_tick: u64 = 0,
-    lock_depth: usize = 0,
+    lock_depth: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 
     pub fn init(config: Config) Runtime {
         return .{ .config = config };
@@ -175,29 +174,17 @@ pub const Runtime = struct {
         self.evictOverBudgetLocked();
     }
 
-    pub fn entryCount(self: *Runtime) usize {
-        self.lock();
-        defer self.unlock();
-        return self.entries.items.len;
-    }
-
-    pub fn metadataBytes(self: *Runtime) usize {
-        self.lock();
-        defer self.unlock();
-        return self.metadata_bytes;
-    }
-
     pub fn lockHeldForTest(self: *Runtime) bool {
-        return self.lock_depth > 0;
+        return if (builtin.is_test) self.lock_depth > 0 else false;
     }
 
     fn lock(self: *Runtime) void {
         self.mutex.lockUncancelable(io_mod.getIo());
-        self.lock_depth += 1;
+        if (builtin.is_test) self.lock_depth += 1;
     }
 
     fn unlock(self: *Runtime) void {
-        self.lock_depth -= 1;
+        if (builtin.is_test) self.lock_depth -= 1;
         self.mutex.unlock(io_mod.getIo());
     }
 
@@ -308,8 +295,6 @@ const Entry = struct {
     }
 
     fn snapshot(self: Entry, alloc: Allocator) !CacheSnapshot {
-        const submitted_url = try alloc.dupe(u8, self.submitted_url);
-        errdefer alloc.free(submitted_url);
         const final_url = try alloc.dupe(u8, self.final_url);
         errdefer alloc.free(final_url);
         const mime_type = try alloc.dupe(u8, self.mime_type);
@@ -319,7 +304,6 @@ const Entry = struct {
         const artifact_ref = if (self.artifact_ref) |ref| try cloneOwnedArtifactRef(alloc, ref) else null;
 
         return .{
-            .submitted_url = submitted_url,
             .final_url = final_url,
             .status = self.status,
             .mime_type = mime_type,
@@ -418,7 +402,7 @@ test "web_fetch cache expires at fifteen minutes and evicts by converted bytes" 
         .converted_content = "abcde",
     });
 
-    try std.testing.expectEqual(@as(usize, 2), runtime.entryCount());
+    try std.testing.expectEqual(@as(usize, 2), runtime.entries.items.len);
     try std.testing.expect((try runtime.lookup(alloc, "https://example.com/a", null)) == null);
 
     var hit = (try runtime.lookup(alloc, "https://example.com/c", null)) orelse return error.TestExpectedEqual;
@@ -469,8 +453,8 @@ test "web_fetch cache caps entry count and metadata weight" {
     try runtime.insert(alloc, .{ .submitted_url = "https://example.com/b", .final_url = "https://example.com/b", .status = .ok, .mime_type = "text/plain", .content_kind = .text });
     try runtime.insert(alloc, .{ .submitted_url = "https://example.com/c", .final_url = "https://example.com/c", .status = .ok, .mime_type = "text/plain", .content_kind = .text });
 
-    try std.testing.expect(runtime.entryCount() <= 2);
-    try std.testing.expect(runtime.metadataBytes() <= 120);
+    try std.testing.expect(runtime.entries.items.len <= 2);
+    try std.testing.expect(runtime.metadata_bytes <= 120);
 }
 
 test "web_fetch durable artifact cache refs are scoped to artifact store identity" {

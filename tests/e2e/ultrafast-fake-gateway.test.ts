@@ -132,7 +132,6 @@ function fakeGatewayEnv(
     FX_FAST: undefined,
     FX_ULTRAFAST: undefined,
     FX_PERMISSION_MODE: undefined,
-    FX_FIRST_CALL_TOOL_CHOICE: undefined,
     ...extra,
   };
 }
@@ -2183,7 +2182,6 @@ function subscriptionEnv(root: IsolatedRoot, gateway: SubscriptionGateway) {
     FX_FAST: undefined,
     FX_ULTRAFAST: undefined,
     FX_PERMISSION_MODE: undefined,
-    FX_FIRST_CALL_TOOL_CHOICE: undefined,
     ...gateway.env,
   };
 }

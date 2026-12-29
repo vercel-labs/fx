@@ -30,20 +30,20 @@ pub const Error = error{
     OutOfMemory,
 };
 
-pub const max_url_bytes: usize = 2000;
+const max_url_bytes: usize = 2000;
 
 pub const Scheme = enum {
     http,
     https,
 
-    pub fn defaultPort(self: Scheme) u16 {
+    fn defaultPort(self: Scheme) u16 {
         return switch (self) {
             .http => 80,
             .https => 443,
         };
     }
 
-    pub fn text(self: Scheme) []const u8 {
+    fn text(self: Scheme) []const u8 {
         return switch (self) {
             .http => "http",
             .https => "https",
