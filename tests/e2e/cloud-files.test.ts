@@ -244,6 +244,19 @@ async function runAcp(t: Root, gw: Gw, host: string) {
     proc.kill("SIGKILL");
   }
 }
+/// A cloud file that never arrives: fx waits for it, and no tool and no hook runs.
+async function expectBlocked(t: Root, gw: Gw, cloudFile: string) {
+  const r = await runFx(["ask", "--auto", "--json", "--no-save", "run tool"], {
+    cwd: t.ws,
+    env: { ...envFor(t, gw, "a12"), FX_CLOUD_FILE: cloudFile },
+    timeoutMs: DEADLINE,
+  });
+  const log = existsSync(t.log) ? readFileSync(t.log, "utf8") : "";
+  expect(r.timedOut).toBe(true);
+  expect(log).toContain("BLOCKED ");
+  expect(log).toContain(`pol=0 path=${cloudFile}`);
+  expect(toolTexts(gw).length).toBe(0);
+}
 describe.skipIf(!DARWIN)("cloud files under the dataless policy", () => {
   test.skipIf(!tmuxAvailable())(
     "app in a pty ends a turn with cloud tools",
@@ -390,6 +403,10 @@ describe.skipIf(!DARWIN)("cloud files under the dataless policy", () => {
       await trustHook(t, hookRan);
       const hooks = join(t.ws, ".fx", "hooks.json"),
         gw = gateway("shell", marker);
+      await expectBlocked(t, gw, hooks);
+      expect(existsSync(hookRan)).toBe(false);
+      expect(existsSync(marker)).toBe(false);
+      rmSync(t.log, { force: true });
       const r = await runFx(["ask", "--auto", "--json", "--no-save", "run tool"], {
         cwd: t.ws,
         env: { ...envFor(t, gw, "a12-hook"), FX_CLOUD_FILE: hooks, FX_CLOUD_OK: "1" },
@@ -417,6 +434,10 @@ describe.skipIf(!DARWIN)("cloud files under the dataless policy", () => {
       const trust = join(t.home, ".fx", "hooks-trust.json"),
         gw = gateway("shell", marker);
       expect(existsSync(trust)).toBe(true);
+      await expectBlocked(t, gw, trust);
+      expect(existsSync(hookRan)).toBe(false);
+      expect(existsSync(marker)).toBe(false);
+      rmSync(t.log, { force: true });
       const r = await runFx(["ask", "--auto", "--json", "--no-save", "run tool"], {
         cwd: t.ws,
         env: { ...envFor(t, gw, "a12-trust"), FX_CLOUD_FILE: trust, FX_CLOUD_OK: "1" },
