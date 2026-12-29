@@ -860,7 +860,9 @@ pub fn Runtime(comptime App: type) type {
                     defer app.alloc.free(summary);
                     try writeCollapsedStartupNotice(app, "config", summary, detail_writer.written());
                 }
+                const has_reviewer = if (comptime @hasDecl(App, "permissionReviewerProvider")) app.permissionReviewerProvider(agent) != null else true;
                 for (startup.config_diagnostics) |diagnostic| {
+                    if (diagnostic.cause == .removed_review_model and !has_reviewer) continue;
                     const text = diagnostic.note() orelse continue;
                     try app.writeDomainNotice(.{
                         .topic = "note",

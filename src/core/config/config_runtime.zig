@@ -373,6 +373,7 @@ pub const ConfigDiagnosticCause = enum {
     reserved_provider_id,
     unsupported_proxy,
     refused_gateway_base_url,
+    removed_review_model,
 };
 
 pub const ConfigDiagnostic = struct {
@@ -411,6 +412,7 @@ pub const ConfigDiagnostic = struct {
             .reserved_provider_id,
             .unsupported_proxy,
             .refused_gateway_base_url,
+            .removed_review_model,
             .invalid_ultrafast_mode_override,
             .invalid_provider_order_override,
             .invalid_provider_strict_override,
@@ -433,7 +435,7 @@ pub const ConfigDiagnostic = struct {
     /// Whether `note()` is a warning that a setting or variable was ignored, not a plain note.
     pub fn isWarning(self: ConfigDiagnostic) bool {
         return switch (self.cause) {
-            .refused_gateway_base_url, .unsupported_proxy => true,
+            .refused_gateway_base_url, .unsupported_proxy, .removed_review_model => true,
             else => false,
         };
     }
@@ -443,6 +445,7 @@ pub const ConfigDiagnostic = struct {
         return switch (self.cause) {
             .private_state_permissions_tightened => profile_paths.displayText("Other users could write to ~/.fx, so fx took that access away. " ++
                 "If you didn't write ~/.fx/settings.json yourself, check it."),
+            .removed_review_model => removed_review_model_notice,
             else => self.message,
         };
     }
@@ -540,6 +543,7 @@ fn writeDiagnosticProblem(writer: *std.Io.Writer, diagnostic: ConfigDiagnostic) 
         .reserved_provider_id => try writer.print("{f}", .{key}),
         // Their message is the whole problem.
         .unsupported_proxy, .refused_gateway_base_url => return writer.writeAll(diagnostic.message orelse ""),
+        .removed_review_model => return writer.writeAll(removed_review_model_notice),
         .invalid_ultrafast_mode_override,
         .invalid_provider_order_override,
         .invalid_provider_strict_override,
@@ -1871,6 +1875,13 @@ fn diagnosticCauseForUserStoreError(err: anyerror) ConfigDiagnosticCause {
 /// in any case. Null for text it ignores.
 fn readFirstCallToolChoice(text: []const u8) ?types.ToolChoice {
     return types.ToolChoice.parse(trimSettingText(text));
+}
+
+const removed_review_model_notice = "Jev is no longer available. fx uses its default safety check now.";
+pub fn isRemovedReviewerModel(model: []const u8) bool {
+    const trimmed = trimSettingText(model);
+    return std.ascii.startsWithIgnoreCase(trimmed, "typesafeai/") or
+        std.ascii.startsWithIgnoreCase(trimmed, "typesafe-ai/");
 }
 
 /// A `review_model` text as the settings reader keeps it: trimmed.

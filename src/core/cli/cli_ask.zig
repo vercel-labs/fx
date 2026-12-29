@@ -2547,6 +2547,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         try options.deps.write_stderr(options.deps.stderr_ctx, warning.written());
     }
     for (startup.config_diagnostics) |diagnostic| {
+        if (diagnostic.cause == .removed_review_model and cfg.provider_set.select(startup.provider).permission_reviewer == null) continue;
         var notice_writer: std.Io.Writer.Allocating = .init(alloc);
         defer notice_writer.deinit();
         if (diagnostic.note()) |text| {

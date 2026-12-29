@@ -4852,7 +4852,10 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         );
     }
     state.clearStartupNotes();
+    var providers = state.cfg.provider_set;
+    providers.definitions = startup.configured_providers.definitions;
     for (startup.config_diagnostics) |diagnostic| {
+        if (diagnostic.cause == .removed_review_model and providers.select(startup.provider).permission_reviewer == null) continue;
         if (diagnostic.note()) |text| {
             const copy = try state.alloc.dupe(u8, text);
             errdefer state.alloc.free(copy);

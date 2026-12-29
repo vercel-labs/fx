@@ -10,6 +10,7 @@ const model_capabilities = @import("../../core/config/model_capabilities.zig");
 const token_pass = @import("../../core/gateway/token_pass.zig");
 const token_pass_team = @import("../../core/gateway/token_pass_team.zig");
 const refusal_reason = @import("refusal_reason.zig");
+const config_runtime = @import("../../core/config/config_runtime.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -79,11 +80,8 @@ fn reviewGatewayWithStream(
     // Token Pass is reviewed by a Token Pass model, so its reviews stay on
     // Token Pass credit too.
     const team = token_pass_team.snapshot();
-    const selected = selectedReviewerModel(input.reviewer_model, request.review_turn.model, &team);
-    if (isRemovedReviewerModel(selected)) {
-        debug_trace.logf("permission", "event=auto_review_refused reason=reviewer_removed", .{});
-        return .{ .invalid = .reviewer_unconfigured };
-    }
+    const override = if (config_runtime.isRemovedReviewerModel(input.reviewer_model)) "" else input.reviewer_model;
+    const selected = selectedReviewerModel(override, request.review_turn.model, &team);
     return reviewGatewayConfig(.{
         .api_key = if (input.credential_source == .host_managed) null else input.credential,
         .credential_source = input.credential_source,
@@ -101,13 +99,8 @@ fn selectedReviewerModel(override: []const u8, session_model: []const u8, team: 
     return token_pass.modelForSideCall(.review, session_model, reviewer_model, team);
 }
 
-fn isRemovedReviewerModel(model: []const u8) bool {
-    const trimmed = std.mem.trim(u8, model, " \t\r\n");
-    return std.ascii.startsWithIgnoreCase(trimmed, "typesafeai/") or
-        std.ascii.startsWithIgnoreCase(trimmed, "typesafe-ai/");
-}
-
 test "removed TypeSafe reviewer model ids are refused before sending" {
+    const isRemovedReviewerModel = config_runtime.isRemovedReviewerModel;
     try std.testing.expect(isRemovedReviewerModel("typesafeai/jev"));
     try std.testing.expect(isRemovedReviewerModel("typesafe-ai/jev"));
     try std.testing.expect(isRemovedReviewerModel(" TypeSafe-AI/jev-1.16.0 "));

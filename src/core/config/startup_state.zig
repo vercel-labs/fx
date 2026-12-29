@@ -864,7 +864,7 @@ fn loadStartupStateWithKeychainRead(
                 break :blk false;
             },
             .malformed_settings, .settings_too_large, .private_state_permissions_unsupported, .invalid_model_id => true,
-            .private_state_permissions_tightened, .ignored_project_user_only_setting, .legacy_workspace_preferences, .manual_backup_available, .retired_skill_match_fuzzy, .invalid_context_limits, .invalid_tool_placement, .older_tool_placement_words, .invalid_shortcuts, .invalid_intercom, .invalid_additional_directories, .invalid_skill_symlink_authorities, .invalid_env_allow, .invalid_ultrafast_mode_override, .invalid_provider_order_override, .invalid_provider_strict_override, .invalid_review_model_override, .invalid_permission_mode_override, .invalid_max_agent_steps_override, .invalid_auto_compact_percent_override, .reserved_provider_id, .unsupported_proxy, .refused_gateway_base_url => false,
+            .private_state_permissions_tightened, .ignored_project_user_only_setting, .legacy_workspace_preferences, .manual_backup_available, .retired_skill_match_fuzzy, .invalid_context_limits, .invalid_tool_placement, .older_tool_placement_words, .invalid_shortcuts, .invalid_intercom, .invalid_additional_directories, .invalid_skill_symlink_authorities, .invalid_env_allow, .invalid_ultrafast_mode_override, .invalid_provider_order_override, .invalid_provider_strict_override, .invalid_review_model_override, .invalid_permission_mode_override, .invalid_max_agent_steps_override, .invalid_auto_compact_percent_override, .reserved_provider_id, .unsupported_proxy, .refused_gateway_base_url, .removed_review_model => false,
         };
         if (refuse) {
             config_runtime.setProfileRefusal(diagnostic.cause);
@@ -947,6 +947,10 @@ fn loadStartupStateWithKeychainRead(
         }
     }
     try resolveSettings(alloc, &state, &detailed);
+    if (config_runtime.isRemovedReviewerModel(settings.review_model orelse "") and !state.model_requests_blocked) {
+        state.config_diagnostics = try alloc.realloc(state.config_diagnostics, state.config_diagnostics.len + 1);
+        state.config_diagnostics[state.config_diagnostics.len - 1] = .{ .layer = .user, .cause = .removed_review_model };
+    }
     state.settings_models = detailed.settings.models;
     detailed.settings.models = .{};
     state.default_model = default_model;
@@ -1006,7 +1010,8 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     state.theme = if (settings.theme) |value| try alloc.dupe(u8, value) else null;
     state.theme_setting_source = detailed.sources.theme;
     state.effort = settings.effort orelse .auto;
-    state.review_model = try alloc.dupe(u8, settings.review_model orelse "");
+    const review_model = settings.review_model orelse "";
+    state.review_model = try alloc.dupe(u8, if (config_runtime.isRemovedReviewerModel(review_model)) "" else review_model);
     state.first_call_tool_choice = settings.first_call_tool_choice orelse .auto;
     state.provider_strict = settings.provider_strict orelse false;
     if (settings.provider_order) |order| {
@@ -2214,4 +2219,57 @@ test "host-managed startup enforces profile refusal and preserves rules on skipp
     try std.testing.expectEqual(config_runtime.ConfigDiagnosticCause.invalid_tool_placement, ok.config_diagnostics[0].cause);
     try std.testing.expectEqual(@as(usize, 1), ok.permission_rules.rules.len);
     try std.testing.expectEqual(types.PermissionAction.deny, ok.permission_rules.rules[0].action);
+}
+
+test "removed reviewer model falls back, notifies once, and suppresses when blocked" {
+    const a = std.testing.allocator;
+    const notice = "Jev is no longer available. fx uses its default safety check now.";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"review_model\":\"typesafeai/jev\"}\n");
+    const home = try io_mod.dirRealpathAlloc(a, tmp.dir, "home");
+    defer a.free(home);
+    var env = try TestEnv.install(a, &.{.{ .key = "HOME", .value = home }});
+    defer env.deinit();
+    for ([_]struct { ?[]const u8, []const u8, usize }{
+        .{ null, "", 1 }, .{ "typesafe-ai/jev", "", 1 }, .{ "openai/custom", "openai/custom", 0 },
+    }) |c| {
+        if (c[0]) |v| try env.map.put("FX_REVIEW_MODEL", v);
+        var s = try loadStartupStateForWorkspace(a, home, "default-model", 12);
+        defer s.deinit(a);
+        try std.testing.expectEqualStrings(c[1], s.review_model);
+        try std.testing.expectEqual(c[2], s.config_diagnostics.len);
+        if (c[2] == 1) try std.testing.expectEqualStrings(notice, s.config_diagnostics[0].note().?);
+    }
+    try tmp.dir.deleteFile(io_mod.getIo(), "home/.fx/settings.json");
+    try tmp.dir.symLink(io_mod.getIo(), "../../target.json", "home/.fx/settings.json", .{});
+    try env.map.put("FX_REVIEW_MODEL", "typesafeai/jev");
+    var b = try loadCatalogStartupStateWithAuthMode(a, host.unavailable_secret_store, "m", 12, .local, null, null);
+    defer b.deinit(a);
+    try std.testing.expect(b.model_requests_blocked);
+    for (b.config_diagnostics) |d| try std.testing.expect(d.note() == null);
+}
+
+test "removed reviewer model resolution handles random inputs" {
+    const a = std.testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(0x2026_1228);
+    const rand = prng.random();
+    const prefixes = [_][]const u8{ "typesafeai/", "typesafe-ai/", "openai/", "typesafeai" };
+    var buf: [48]u8 = undefined;
+    for (0..256) |i| {
+        const p = prefixes[i % prefixes.len];
+        const lead = rand.uintLessThan(usize, 3);
+        const slen = rand.uintLessThan(usize, 12);
+        const tail = rand.uintLessThan(usize, 3);
+        for (0..lead) |k| buf[k] = " \t\r\n"[rand.uintLessThan(usize, 4)];
+        for (p, 0..) |ch, k| buf[lead + k] = if (rand.boolean()) std.ascii.toUpper(ch) else ch;
+        for (0..slen) |k| buf[lead + p.len + k] = 'a' + rand.uintLessThan(u8, 26);
+        for (0..tail) |k| buf[lead + p.len + slen + k] = " \t\r\n"[rand.uintLessThan(usize, 4)];
+        var state: StartupState = .{ .agent_step_limit = 1 };
+        defer state.deinit(a);
+        const in = buf[0 .. lead + p.len + slen + tail];
+        try resolveSettings(a, &state, &.{ .settings = .{ .review_model = in } });
+        try std.testing.expectEqualStrings(if (i % prefixes.len < 2) "" else in, state.review_model);
+    }
 }
