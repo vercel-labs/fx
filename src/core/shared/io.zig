@@ -3451,6 +3451,56 @@ test "realpathAlloc and storedFolderPathAlloc reject embedded NUL bytes" {
     }
 }
 
+test "realpathAlloc and storedFolderPathAlloc reject random embedded NUL paths" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try dirRealpathAlloc(aa, tmp.dir, ".");
+    var prng = std.Random.DefaultPrng.init(0x4e55_4c50);
+    const rng = prng.random();
+    const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
+    var buf: std.ArrayList(u8) = .empty;
+
+    for (0..128) |_| {
+        var seg: [8]u8 = undefined;
+        const name = seg[0 .. 1 + rng.uintLessThan(usize, seg.len)];
+        for (name) |*c| c.* = alphabet[rng.uintLessThan(usize, alphabet.len)];
+        const use_sub = rng.boolean();
+        if (use_sub) try tmp.dir.createDirPath(getIo(), name);
+        const base = if (use_sub) try aa.print("{s}/{s}", .{ root, name }) else root;
+        buf.clearRetainingCapacity();
+        try buf.appendSlice(aa, base);
+        if (rng.boolean()) {
+            if (rng.boolean()) try buf.appendSlice(aa, "/tail");
+            for (0..1 + rng.uintLessThan(usize, 3)) |j| {
+                const pos = if (j == 0 and rng.boolean()) base.len else rng.uintLessThan(usize, buf.items.len + 1);
+                try buf.insert(aa, pos, 0);
+            }
+        }
+        const path = buf.items;
+        const has_nul = std.mem.findScalar(u8, path, 0) != null;
+        const res = realpathAlloc(alloc, path);
+        defer if (res) |resolved| alloc.free(resolved) else |_| {};
+        if (has_nul) {
+            try std.testing.expectError(error.BadPathName, res);
+        } else {
+            try std.testing.expectEqualStrings(base, try res);
+        }
+        if (comptime builtin.target.os.tag == .macos) {
+            const stored = try storedFolderPathAlloc(alloc, path);
+            defer if (stored) |s| alloc.free(s);
+            if (has_nul) {
+                try std.testing.expect(stored == null);
+            } else {
+                try std.testing.expectEqualStrings(base, stored.?);
+            }
+        }
+    }
+}
+
 const DurableFailureState = struct {
     fail_temp_sync: bool = false,
     fail_parent_sync: bool = false,
