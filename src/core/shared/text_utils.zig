@@ -789,7 +789,7 @@ pub fn terminalSafe(raw: []const u8) TerminalSafe {
 const TerminalSafe = struct {
     raw: []const u8,
 
-    pub fn format(self: TerminalSafe, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    pub noinline fn format(self: TerminalSafe, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         var index: usize = 0;
         while (index < self.raw.len) {
             var token_buf: [12]u8 = undefined;

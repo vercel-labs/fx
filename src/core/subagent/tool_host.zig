@@ -23,12 +23,14 @@ const publish_test_controls = @import("publish_test_controls.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const execution_memory = @import("../agent/execution_memory.zig");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
 const host_target = @import("../hosts/target.zig");
 const testing_event = @import("../shared/testing_event.zig");
 const profiles = @import("../profiles/profiles.zig");
 const started_with_mod = @import("../profiles/started_with.zig");
 const mcp_access = @import("../mcp/access_policy.zig");
+const mem_utils = @import("../shared/mem_utils.zig");
 const mode_registry = @import("../modes/mode_registry.zig");
 const model_provider = @import("../config/model_provider.zig");
 const permissions = @import("../permissions/permissions.zig");
@@ -318,7 +320,7 @@ fn quietNoteText(
     command: []const u8,
     quiet_ms: u64,
 ) std.Io.Writer.Error!void {
-    try writer.print("fx: my command `{s}` has had no output for ", .{command});
+    try fmt_rt.print(writer, "fx: my command `{s}` has had no output for ", .{command});
     try activity_status.writeElapsed(writer, @intCast(quiet_ms / std.time.ms_per_s));
     try writer.writeAll(". It may still be working, or it may be hung. Message me to check on it, or stop me.");
 }
@@ -938,6 +940,7 @@ pub const Runtime = struct {
         request: *model_contract.Request,
         options: ExecuteOptions,
     ) !ManagedExecutionResult {
+        @branchHint(.cold);
         const identity_epoch = if (options.identity_epoch != 0)
             options.identity_epoch
         else
@@ -987,7 +990,7 @@ pub const Runtime = struct {
         // request names them. Loading it here refuses an unknown profile, or
         // one that would nest subagents, before any child exists.
         var profile_arena = std.heap.ArenaAllocator.init(alloc);
-        defer profile_arena.deinit();
+        defer mem_utils.deinit_arena(profile_arena);
         var profiled = options;
         // An open subagent keeps its own settings, so those the message
         // names are neither loaded nor checked.
@@ -1027,7 +1030,7 @@ pub const Runtime = struct {
         var keep_call = false;
         defer if (!keep_call) self.forgetCall(operation_id);
         var admission_arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer admission_arena.deinit();
+        defer mem_utils.deinit_arena(admission_arena);
         const admission_alloc = admission_arena.allocator();
         const agent = request.message.agent;
         // A second pass runs only when the child went idle while this
@@ -1172,7 +1175,7 @@ pub const Runtime = struct {
                     const sent = try std.mem.concat(profile_arena.allocator(), u8, &.{ sentResult(&buf, agent, self.owner_has_parent, self.reportRuleOf(agent)), kept orelse "" });
                     if (!ready.created) return self.encodeManaged(alloc, .{ .ok = true, .result = sent });
                     var scratch = std.heap.ArenaAllocator.init(alloc);
-                    defer scratch.deinit();
+                    defer mem_utils.deinit_arena(scratch);
                     // The list is extra: without it the answer still goes.
                     const idle = self.idleOthers(scratch.allocator(), ready.child_id) catch |err| unread: {
                         debug_trace.eventf("mailbox", "idle_list_unavailable", .{}, "child={s} err={s}", .{ ready.child_id, @errorName(err) });
@@ -1531,7 +1534,7 @@ pub const Runtime = struct {
         defer self.admission_mutex.unlock(io_mod.getIo());
         if (self.pending.items.len > 0 or self.busy.items.len == 0) return false;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         var lock = self.managed.state_store.acquireLock();
         defer lock.release();
         var registry = self.managed.state_store.load(arena.allocator()) catch |err| {
@@ -1574,7 +1577,7 @@ pub const Runtime = struct {
         check: UnansweredApprovalCheck,
     ) usize {
         var snapshot_arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer snapshot_arena.deinit();
+        defer mem_utils.deinit_arena(snapshot_arena);
         const request_ids = self.approvals.notedRequestIds(snapshot_arena.allocator(), self.root_id) catch |err| {
             debug_trace.logf("subagent", "unanswered approval snapshot failed owner={s} err={s}", .{ self.ownerName(), @errorName(err) });
             return 0;
@@ -1592,7 +1595,7 @@ pub const Runtime = struct {
                 break;
             }
             var arena = std.heap.ArenaAllocator.init(self.alloc);
-            defer arena.deinit();
+            defer mem_utils.deinit_arena(arena);
             const a = arena.allocator();
             var pending = (self.approvals.pendingNotedById(a, self.root_id, request_id) catch |err| {
                 debug_trace.logf("subagent", "unanswered approval fetch failed owner={s} request_id={s} err={s}", .{ self.ownerName(), request_id, @errorName(err) });
@@ -1912,7 +1915,7 @@ pub const Runtime = struct {
             return;
         }
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
-        defer scratch.deinit();
+        defer mem_utils.deinit_arena(scratch);
         const name = self.childName(scratch.allocator(), end.child_id) catch |err| {
             var dropped: usize = 0;
             for (end.leftovers, 0..) |work, index| {
@@ -2097,7 +2100,7 @@ pub const Runtime = struct {
     pub fn continueStoppedWorks(self: *Runtime) void {
         if (comptime host_target.is_wasm) return;
         var arena_state = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena_state.deinit();
+        defer mem_utils.deinit_arena(arena_state);
         const a = arena_state.allocator();
 
         self.admission_mutex.lockUncancelable(io_mod.getIo());
@@ -2302,7 +2305,7 @@ pub const Runtime = struct {
     pub fn resumeReports(self: *Runtime, parent: *session_adapter.Session) void {
         self.tellUnread(parent);
         var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         const a = arena.allocator();
         const log = (parent.pendingReportLines(a) catch |err| {
             debug_trace.eventf("mailbox", "resume_reports_failed", .{}, "session={s} err={s}", .{ parent.id(), @errorName(err) });
@@ -2357,7 +2360,7 @@ pub const Runtime = struct {
     /// next turn goes on with every other child.
     fn tellUnread(self: *Runtime, parent: *session_adapter.Session) void {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         const a = arena.allocator();
         const unread = blk: {
             var lock = self.managed.state_store.acquireLock();
@@ -2409,7 +2412,7 @@ pub const Runtime = struct {
             return false;
         };
         var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         const a = arena.allocator();
         const notice = end.work_id.len == 0 and end.startFailure() == null;
         // A report reads the child's facts once, before its text. A work whose
@@ -2419,7 +2422,7 @@ pub const Runtime = struct {
         var reported = end;
         reported.start_held = end.start_held or facts.holds_work;
         const output = if (notice)
-            (a.print("The user {s} it, and {d} of your messages waiting for it were dropped.", .{
+            (fmt_rt.allocPrint(a, "The user {s} it, and {d} of your messages waiting for it were dropped.", .{
                 if (dropped.closed) "closed" else "stopped",
                 dropped.count,
             }) catch "")
@@ -2519,7 +2522,7 @@ pub const Runtime = struct {
             debug_trace.eventf("mailbox", "report_files_unavailable", .{}, "child={s} work_id={s} err={s}", .{ end.child_id, end.work_id, @errorName(err) });
             break :unread null;
         }) orelse return output;
-        return a.print("{s}\n\nFiles it changed before it ended: {s}", .{ output, changed });
+        return fmt_rt.allocPrint(a, "{s}\n\nFiles it changed before it ended: {s}", .{ output, changed });
     }
 
     /// The files work `work_id` changed, from its saved turn
@@ -2724,7 +2727,7 @@ pub const Runtime = struct {
     ) ![]u8 {
         const suffix = try session_store.generateSessionId(self.alloc);
         defer self.alloc.free(suffix);
-        const work_id = try alloc.print("{s}:{s}", .{ if (started_by == .user) "fxuser" else "fxwake", suffix });
+        const work_id = try fmt_rt.allocPrint(alloc, "{s}:{s}", .{ if (started_by == .user) "fxuser" else "fxwake", suffix });
         errdefer alloc.free(work_id);
         var work: TurnWork = .{
             .child_id = try self.alloc.dupe(u8, child_id),
@@ -3046,7 +3049,7 @@ pub const Runtime = struct {
         }
         // The ones it waits for, named in its result for its row.
         var roster_arena = std.heap.ArenaAllocator.init(alloc);
-        defer roster_arena.deinit();
+        defer mem_utils.deinit_arena(roster_arena);
         const waited_for = try self.roster(roster_arena.allocator(), true);
         debug_trace.eventf("mailbox", "wait_begin", .{}, "agent={s}", .{self.ownerName()});
         var wake = switch (self.awaitPost(worker, options.cancel_flag)) {
@@ -3099,7 +3102,7 @@ pub const Runtime = struct {
     /// call it. The caller owns the result.
     pub fn rosterNames(self: *Runtime, alloc: Allocator, working_only: bool) !?[]u8 {
         var arena = std.heap.ArenaAllocator.init(alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         const names = try self.roster(arena.allocator(), working_only);
         if (names.len == 0) return null;
         return try std.mem.join(alloc, ", ", names);
@@ -3138,7 +3141,7 @@ pub const Runtime = struct {
     /// the caller holds neither.
     fn refuseNotOpen(self: *Runtime, alloc: Allocator, agent: []const u8) !ManagedExecutionResult {
         var scratch = std.heap.ArenaAllocator.init(alloc);
-        defer scratch.deinit();
+        defer mem_utils.deinit_arena(scratch);
         const open = try self.roster(scratch.allocator(), false);
         return self.refuse(alloc, .{ .child_unavailable = .{ .not_open = .{ .agent = agent, .open = open } } });
     }
@@ -3283,7 +3286,7 @@ pub const Runtime = struct {
         }
         const started = io_mod.nanoTimestamp();
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
-        defer scratch.deinit();
+        defer mem_utils.deinit_arena(scratch);
         const kind: NoteKind = if (turn_id == 0) .fresh else .kept;
         const built = self.buildTeamNote(scratch.allocator(), kind) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -3337,7 +3340,7 @@ pub const Runtime = struct {
     /// `status`: each subagent, or the one named, with what it is doing.
     fn statusOf(self: *Runtime, alloc: Allocator, agent: ?[]const u8) !ManagedExecutionResult {
         var arena = std.heap.ArenaAllocator.init(alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         const a = arena.allocator();
         var out: std.Io.Writer.Allocating = .init(a);
         var listed: usize = 0;
@@ -3365,26 +3368,26 @@ pub const Runtime = struct {
             }
             if (listed > 0) out.writer.writeByte('\n') catch return error.OutOfMemory;
             const state = self.childStateLocked(child, waits);
-            out.writer.print("{s}: {s}", .{ name, state.label() }) catch return error.OutOfMemory;
+            fmt_rt.print(&out.writer, "{s}: {s}", .{ name, state.label() }) catch return error.OutOfMemory;
             var showed_call = false;
             if (self.isBusyLocked(child.id)) for (calls) |entry| {
                 if (!std.mem.eql(u8, entry.child_id, child.id)) continue;
                 const active_call = entry.call orelse break;
-                out.writer.print(", in {s} for ", .{active_call.label()}) catch return error.OutOfMemory;
+                fmt_rt.print(&out.writer, ", in {s} for ", .{active_call.label()}) catch return error.OutOfMemory;
                 activity_status.writeElapsed(&out.writer, @intCast(active_call.runningMs(now_ms) / std.time.ms_per_s)) catch return error.OutOfMemory;
                 showed_call = true;
                 break;
             };
             if (state == .working) try writeChildActivity(&out.writer, calls, child.id, showed_call, now_ms);
-            if (waiting > 0) out.writer.print(", {d} waiting message{s}", .{ waiting, if (waiting == 1) "" else "s" }) catch return error.OutOfMemory;
+            if (waiting > 0) fmt_rt.print(&out.writer, ", {d} waiting message{s}", .{ waiting, if (waiting == 1) "" else "s" }) catch return error.OutOfMemory;
             if (child.last_outcome) |outcome| {
-                out.writer.print(", last work {s}", .{@tagName(outcome)}) catch return error.OutOfMemory;
+                fmt_rt.print(&out.writer, ", last work {s}", .{@tagName(outcome)}) catch return error.OutOfMemory;
                 if (outcome == .failed) if (try safeFailureText(a, child.last_failure)) |reason| {
-                    out.writer.print(" ({s})", .{reason}) catch return error.OutOfMemory;
+                    fmt_rt.print(&out.writer, " ({s})", .{reason}) catch return error.OutOfMemory;
                 };
             }
-            out.writer.print(", reports {s}", .{@tagName(child.report_rule)}) catch return error.OutOfMemory;
-            if (child.purpose) |purpose| out.writer.print(". For: {s}", .{purpose}) catch return error.OutOfMemory;
+            fmt_rt.print(&out.writer, ", reports {s}", .{@tagName(child.report_rule)}) catch return error.OutOfMemory;
+            if (child.purpose) |purpose| fmt_rt.print(&out.writer, ". For: {s}", .{purpose}) catch return error.OutOfMemory;
             listed += 1;
         }
         for (self.user_closed.items) |name| {
@@ -3392,7 +3395,7 @@ pub const Runtime = struct {
             // A close that couldn't be saved left the child in place.
             if (registry.findPersistent(name) != null) continue;
             if (listed > 0) out.writer.writeByte('\n') catch return error.OutOfMemory;
-            out.writer.print("{s}: closed by the user; a message to it starts a new one with no history", .{name}) catch return error.OutOfMemory;
+            fmt_rt.print(&out.writer, "{s}: closed by the user; a message to it starts a new one with no history", .{name}) catch return error.OutOfMemory;
             listed += 1;
         }
         if (agent) |wanted| if (listed == 0) {
@@ -3407,7 +3410,7 @@ pub const Runtime = struct {
     /// report, and drops the messages waiting for it.
     fn stopChild(self: *Runtime, alloc: Allocator, agent: []const u8) !ManagedExecutionResult {
         var arena = std.heap.ArenaAllocator.init(alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         const a = arena.allocator();
         const child_id = blk: {
             var lock = self.managed.state_store.acquireLock();
@@ -3436,12 +3439,12 @@ pub const Runtime = struct {
         const dropped_text = switch (dropped) {
             0 => "",
             1 => "the message waiting for it was dropped",
-            else => try a.print("the {d} messages waiting for it were dropped", .{dropped}),
+            else => try fmt_rt.allocPrint(a, "the {d} messages waiting for it were dropped", .{dropped}),
         };
         const text = if (stopped)
-            try a.print("Stopped {s}: its turn ended{s}{s}.", .{ agent, if (dropped > 0) ", and " else "", dropped_text })
+            try fmt_rt.allocPrint(a, "Stopped {s}: its turn ended{s}{s}.", .{ agent, if (dropped > 0) ", and " else "", dropped_text })
         else
-            try a.print("{s} was not working{s}{s}.", .{ agent, if (dropped > 0) "; " else "", dropped_text });
+            try fmt_rt.allocPrint(a, "{s} was not working{s}{s}.", .{ agent, if (dropped > 0) "; " else "", dropped_text });
         return self.encodeManaged(alloc, .{ .ok = true, .result = text });
     }
 
@@ -3460,7 +3463,7 @@ pub const Runtime = struct {
         approval_check: ?ApprovalCheck,
     ) !ManagedExecutionResult {
         var arena = std.heap.ArenaAllocator.init(alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         const a = arena.allocator();
         const child_id = blk: {
             var lock = self.managed.state_store.acquireLock();
@@ -3472,7 +3475,7 @@ pub const Runtime = struct {
         var pending = (try self.approvals.firstPendingForChild(a, child_id)) orelse
             return self.encodeManaged(alloc, .{
                 .ok = true,
-                .result = try a.print("{s} has no approval request waiting.", .{agent}),
+                .result = try fmt_rt.allocPrint(a, "{s} has no approval request waiting.", .{agent}),
             });
         defer pending.deinit(a);
         const label = pending.request.view().label;
@@ -3502,7 +3505,7 @@ pub const Runtime = struct {
                 debug_trace.eventf("subagent", "approval_answer_dropped", .{}, "agent={s} reason=reload_interrupt", .{agent});
                 return self.encodeManaged(alloc, .{
                     .ok = true,
-                    .result = try a.print("{s}'s request: {s} is no longer waiting.", .{ agent, label }),
+                    .result = try fmt_rt.allocPrint(a, "{s}'s request: {s} is no longer waiting.", .{ agent, label }),
                 });
             }
             const reason = denial orelse unchecked_approval_feedback;
@@ -3520,7 +3523,7 @@ pub const Runtime = struct {
                     debug_trace.eventf("subagent", "approval_answer_dropped", .{}, "agent={s} reason=request_ended", .{agent});
                     return self.encodeManaged(alloc, .{
                         .ok = true,
-                        .result = try a.print("{s}'s request: {s} is no longer waiting.", .{ agent, label }),
+                        .result = try fmt_rt.allocPrint(a, "{s}'s request: {s} is no longer waiting.", .{ agent, label }),
                     });
                 },
                 else => |other| {
@@ -3528,7 +3531,7 @@ pub const Runtime = struct {
                     return self.encodeManaged(alloc, .{
                         .ok = false,
                         .error_code = "approval_not_answered",
-                        .result = try a.print("fx could not answer {s}'s approval request: {s}. Call status, then try again.", .{ agent, @errorName(other) }),
+                        .result = try fmt_rt.allocPrint(a, "fx could not answer {s}'s approval request: {s}. Call status, then try again.", .{ agent, @errorName(other) }),
                     });
                 },
             };
@@ -3536,13 +3539,13 @@ pub const Runtime = struct {
                 debug_trace.eventf("subagent", "approval_answer_dropped", .{}, "agent={s} reason=worker_gone", .{agent});
                 return self.encodeManaged(alloc, .{
                     .ok = true,
-                    .result = try a.print("{s}'s request: {s} is no longer waiting.", .{ agent, label }),
+                    .result = try fmt_rt.allocPrint(a, "{s}'s request: {s} is no longer waiting.", .{ agent, label }),
                 });
             }
             const text = if (denial) |why|
-                try a.print("Refused {s}'s request: {s}. Your permissions did not allow it: {s}", .{ agent, label, why })
+                try fmt_rt.allocPrint(a, "Refused {s}'s request: {s}. Your permissions did not allow it: {s}", .{ agent, label, why })
             else
-                try a.print("Refused {s}'s request: {s}. fx cannot check it against your permissions here.", .{ agent, label });
+                try fmt_rt.allocPrint(a, "Refused {s}'s request: {s}. fx cannot check it against your permissions here.", .{ agent, label });
             return self.encodeManaged(alloc, .{ .ok = true, .result = text });
         }
         const resolution = self.approvals.resolveWithReason(
@@ -3559,7 +3562,7 @@ pub const Runtime = struct {
                 debug_trace.eventf("subagent", "approval_answer_dropped", .{}, "agent={s} reason=request_ended", .{agent});
                 return self.encodeManaged(alloc, .{
                     .ok = true,
-                    .result = try a.print("{s}'s request: {s} is no longer waiting.", .{ agent, label }),
+                    .result = try fmt_rt.allocPrint(a, "{s}'s request: {s} is no longer waiting.", .{ agent, label }),
                 });
             },
             else => |other| {
@@ -3567,7 +3570,7 @@ pub const Runtime = struct {
                 return self.encodeManaged(alloc, .{
                     .ok = false,
                     .error_code = "approval_not_answered",
-                    .result = try a.print("fx could not answer {s}'s approval request: {s}. Call status, then try again.", .{ agent, @errorName(other) }),
+                    .result = try fmt_rt.allocPrint(a, "fx could not answer {s}'s approval request: {s}. Call status, then try again.", .{ agent, @errorName(other) }),
                 });
             },
         };
@@ -3575,13 +3578,13 @@ pub const Runtime = struct {
             debug_trace.eventf("subagent", "approval_answer_dropped", .{}, "agent={s} reason=worker_gone", .{agent});
             return self.encodeManaged(alloc, .{
                 .ok = true,
-                .result = try a.print("{s}'s request: {s} is no longer waiting.", .{ agent, label }),
+                .result = try fmt_rt.allocPrint(a, "{s}'s request: {s} is no longer waiting.", .{ agent, label }),
             });
         }
         const text = if (decision == .deny)
-            try a.print("Refused {s}'s request: {s}.", .{ agent, label })
+            try fmt_rt.allocPrint(a, "Refused {s}'s request: {s}.", .{ agent, label })
         else
-            try a.print("Allowed {s}'s request: {s}.", .{ agent, label });
+            try fmt_rt.allocPrint(a, "Allowed {s}'s request: {s}.", .{ agent, label });
         return self.encodeManaged(alloc, .{ .ok = true, .result = text });
     }
 
@@ -3703,7 +3706,7 @@ pub const Runtime = struct {
     /// `close`: closes the named child for good (`closeChild`).
     fn closeNamed(self: *Runtime, alloc: Allocator, agent: []const u8) !ManagedExecutionResult {
         var arena = std.heap.ArenaAllocator.init(alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         const a = arena.allocator();
         const child_id = blk: {
             var lock = self.managed.state_store.acquireLock();
@@ -3716,16 +3719,16 @@ pub const Runtime = struct {
             error.CloseNotSaved => return self.encodeManaged(alloc, .{
                 .ok = false,
                 .error_code = "close_not_saved",
-                .result = try a.print("The close of {s} couldn't be saved, so it is still open.", .{agent}),
+                .result = try fmt_rt.allocPrint(a, "The close of {s} couldn't be saved, so it is still open.", .{agent}),
             }),
             else => return err,
         }) orelse return self.refuseNotOpen(alloc, agent);
         const dropped_text = switch (closed.dropped) {
             0 => "",
             1 => " The message waiting for it was dropped.",
-            else => try a.print(" The {d} messages waiting for it were dropped.", .{closed.dropped}),
+            else => try fmt_rt.allocPrint(a, " The {d} messages waiting for it were dropped.", .{closed.dropped}),
         };
-        const text = try a.print("Closed {s}{s}.{s} A later message to {s} starts a new one.", .{
+        const text = try fmt_rt.allocPrint(a, "Closed {s}{s}.{s} A later message to {s} starts a new one.", .{
             agent,
             if (closed.stopped) ", ending its turn" else "",
             dropped_text,
@@ -3762,7 +3765,7 @@ pub const Runtime = struct {
             .{ child_id orelse "unknown", agent, @errorName(err) },
         );
         // An allocating writer fails only when it cannot grow.
-        writer.print("The close of {s} failed, so it is still open.\n", .{agent}) catch return error.OutOfMemory;
+        fmt_rt.print(writer, "The close of {s} failed, so it is still open.\n", .{agent}) catch return error.OutOfMemory;
         state.lines_written += 1;
     }
 
@@ -3771,7 +3774,7 @@ pub const Runtime = struct {
         state: *BatchCloseState,
         agent: []const u8,
     ) !void {
-        writer.print("No open subagent is named \"{s}\".\n", .{agent}) catch return error.OutOfMemory;
+        fmt_rt.print(writer, "No open subagent is named \"{s}\".\n", .{agent}) catch return error.OutOfMemory;
         state.lines_written += 1;
         state.any_not_open = true;
     }
@@ -3797,7 +3800,7 @@ pub const Runtime = struct {
         };
         const closed_opt = close_fn(self, id, .parent) catch |err| switch (err) {
             error.CloseNotSaved => {
-                writer.print("The close of {s} couldn't be saved, so it is still open.\n", .{agent}) catch return error.OutOfMemory;
+                fmt_rt.print(writer, "The close of {s} couldn't be saved, so it is still open.\n", .{agent}) catch return error.OutOfMemory;
                 state.lines_written += 1;
                 state.any_not_saved = true;
                 return;
@@ -3813,10 +3816,10 @@ pub const Runtime = struct {
             0 => "",
             1 => " The message waiting for it was dropped.",
             // Child already closed; keep the closed line without the count suffix on OOM.
-            else => a.print(" The {d} messages waiting for it were dropped.", .{closed.dropped}) catch "",
+            else => fmt_rt.allocPrint(a, " The {d} messages waiting for it were dropped.", .{closed.dropped}) catch "",
         };
         state.closed_count += 1;
-        writer.print("Closed {s}{s}.{s}\n", .{
+        fmt_rt.print(writer, "Closed {s}{s}.{s}\n", .{
             agent,
             if (closed.stopped) ", ending its turn" else "",
             dropped_text,
@@ -3844,7 +3847,7 @@ pub const Runtime = struct {
         close_fn: CloseChildFn,
     ) !ManagedExecutionResult {
         var arena = std.heap.ArenaAllocator.init(alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         const a = arena.allocator();
 
         var out: std.Io.Writer.Allocating = .init(a);
@@ -3987,7 +3990,7 @@ pub const Runtime = struct {
                 return .left;
             }
             if (self.isBusyLocked(child_id) or self.inTurnWorkLocked(child_id)) return .settled;
-            const id = self.alloc.print(close_work_prefix ++ "{s}", .{entry.id}) catch |err| {
+            const id = fmt_rt.allocPrint(self.alloc, close_work_prefix ++ "{s}", .{entry.id}) catch |err| {
                 _ = self.finishCloseLocked(child_id, err);
                 return .failed;
             };
@@ -4053,7 +4056,7 @@ pub const Runtime = struct {
         if (from_root and !self.owner_has_parent) return self.refuse(alloc, .{ .no_parent = .none });
         const sink = self.report_sink orelse return self.refuse(alloc, .{ .no_parent = .unreachable_now });
         var arena = std.heap.ArenaAllocator.init(alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         const agent = if (from_root) "" else self.childName(arena.allocator(), options.caller_id) catch |err| blk: {
             debug_trace.logf("mailbox", "child name unavailable child={s} err={s}", .{ options.caller_id, @errorName(err) });
             break :blk options.caller_id;
@@ -4089,7 +4092,7 @@ pub const Runtime = struct {
     pub fn noteChildWaiting(self: *Runtime, child_id: []const u8, name: []const u8, reason: []const u8, resend: bool) void {
         const sink = self.report_sink orelse return debug_trace.logf("mailbox", "waiting note dropped child={s} reason=no_parent", .{child_id});
         var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         const text = waitingNoteText(arena.allocator(), reason, resend) catch |err|
             return debug_trace.logf("mailbox", "waiting note lost child={s} err={s}", .{ child_id, @errorName(err) });
         postNote(self, sink, child_id, name, text, "waiting");
@@ -4101,7 +4104,7 @@ pub const Runtime = struct {
     pub fn noteChildNeedsUser(self: *Runtime, child_id: []const u8, name: []const u8, reason: []const u8) void {
         const sink = self.report_sink orelse return debug_trace.logf("mailbox", "needs_user note dropped child={s} reason=no_parent", .{child_id});
         var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         const text = needsUserNoteText(arena.allocator(), reason) catch |err|
             return debug_trace.logf("mailbox", "needs_user note lost child={s} err={s}", .{ child_id, @errorName(err) });
         postNote(self, sink, child_id, name, text, "needs_user");
@@ -4140,7 +4143,7 @@ pub const Runtime = struct {
         const action = stored[0..live_metrics.storeLabel(&stored, label)];
         var buffer: [live_metrics.max_label_bytes + 384]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
-        writer.print("fx: I wait for your approval to run: {s}. Answer with the subagent tool, action \"approve\" or \"deny\" and agent \"{s}\"; deny's message tells me why. Ask the user first only when the action is risky or you cannot judge it.", .{ action, name }) catch {
+        fmt_rt.print(&writer, "fx: I wait for your approval to run: {s}. Answer with the subagent tool, action \"approve\" or \"deny\" and agent \"{s}\"; deny's message tells me why. Ask the user first only when the action is risky or you cannot judge it.", .{ action, name }) catch {
             debug_trace.eventf("mailbox", "approval_note_dropped", .{}, "child={s} reason=too_long", .{child_id});
             return false;
         };
@@ -4187,7 +4190,7 @@ pub const Runtime = struct {
     /// settles it.
     fn childListed(self: *Runtime, child_id: []const u8) bool {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         var lock = self.managed.state_store.acquireLock();
         defer lock.release();
         const registry = self.managed.state_store.load(arena.allocator()) catch |err| {
@@ -4210,7 +4213,7 @@ pub const Runtime = struct {
         else
             null;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
+        defer mem_utils.deinit_arena(arena);
         var lock = self.managed.state_store.acquireLock();
         defer lock.release();
         const registry = self.managed.state_store.load(arena.allocator()) catch |err| {
@@ -4446,7 +4449,7 @@ pub const Runtime = struct {
         var lock = self.managed.state_store.acquireLock();
         defer lock.release();
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
-        defer scratch.deinit();
+        defer mem_utils.deinit_arena(scratch);
         var registry = self.managed.state_store.load(scratch.allocator()) catch return .final;
         const child = registry.findPersistent(agent) orelse return .final;
         return child.report_rule;
@@ -4724,13 +4727,13 @@ fn writeChildActivity(writer: *std.Io.Writer, entries: anytype, child_id: []cons
                 activity_status.writeElapsed(writer, @intCast(act.phaseMs(now_ms) / std.time.ms_per_s)) catch return error.OutOfMemory;
             },
             .working, .running => if (act.step_count > 0) {
-                writer.print(", step {d} for ", .{act.step_count}) catch return error.OutOfMemory;
+                fmt_rt.print(writer, ", step {d} for ", .{act.step_count}) catch return error.OutOfMemory;
                 activity_status.writeElapsed(writer, @intCast(act.stepMs(now_ms) / std.time.ms_per_s)) catch return error.OutOfMemory;
                 printed_step = true;
             },
         };
-        if (act.step_count > 0 and !printed_step) writer.print(", step {d}", .{act.step_count}) catch return error.OutOfMemory;
-        if (act.tool_count > 0) writer.print(", {d} tool call{s}", .{ act.tool_count, if (act.tool_count == 1) "" else "s" }) catch return error.OutOfMemory;
+        if (act.step_count > 0 and !printed_step) fmt_rt.print(writer, ", step {d}", .{act.step_count}) catch return error.OutOfMemory;
+        if (act.tool_count > 0) fmt_rt.print(writer, ", {d} tool call{s}", .{ act.tool_count, if (act.tool_count == 1) "" else "s" }) catch return error.OutOfMemory;
         return;
     }
 }
@@ -4743,7 +4746,7 @@ fn operationIdAlloc(
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(invocation_id, &digest, .{});
     const hex = std.fmt.bytesToHex(digest, .lower);
-    return alloc.print("fxop:2:m:{d}:{s}", .{ epoch, &hex });
+    return fmt_rt.allocPrint(alloc, "fxop:2:m:{d}:{s}", .{ epoch, &hex });
 }
 
 test "internal operation identity is deterministic and invocation-bound" {
@@ -13168,7 +13171,7 @@ test "queuing a message after the parent changes model keeps the child's startup
 fn formatFailedResult(alloc: Allocator, failure: ?[]const u8, partial: ?[]const u8) ![]u8 {
     const reason = failure orelse "failure reason unavailable";
     const text = partial orelse "";
-    return alloc.print("Subagent failed: {s}. Earlier tool calls may have completed; their effects are not rolled back.{s}{s}", .{
+    return fmt_rt.allocPrint(alloc, "Subagent failed: {s}. Earlier tool calls may have completed; their effects are not rolled back.{s}{s}", .{
         reason,
         if (text.len > 0) "\n\nPartial result:\n" else "",
         text,
@@ -13234,11 +13237,11 @@ const sent_result_bytes = 256 + domain.max_agent_name_bytes;
 /// the answer promises no report.
 fn sentResult(buf: []u8, agent: []const u8, owner_has_parent: bool, rule: reports.Rule) []const u8 {
     if (rule == .never) {
-        if (owner_has_parent) return std.mem.print(buf, "Sent to {s}, which works on it now. " ++ never_reports ++ "; keep working or end your turn.", .{agent}) catch "Sent.";
-        return std.mem.print(buf, "Sent to {s}, which works on it now. Do not call wait. Do any other work you have, then end your turn with a short status. " ++ never_reports ++ "; call status when you need to know where it stands.", .{agent}) catch "Sent.";
+        if (owner_has_parent) return fmt_rt.bufPrint(buf, "Sent to {s}, which works on it now. " ++ never_reports ++ "; keep working or end your turn.", .{agent}) catch "Sent.";
+        return fmt_rt.bufPrint(buf, "Sent to {s}, which works on it now. Do not call wait. Do any other work you have, then end your turn with a short status. " ++ never_reports ++ "; call status when you need to know where it stands.", .{agent}) catch "Sent.";
     }
-    if (owner_has_parent) return std.mem.print(buf, "Sent to {s}, which works on it now. Its report arrives on its own when the work ends; keep working or end your turn.", .{agent}) catch "Sent.";
-    return std.mem.print(buf, "Sent to {s}, which works on it now. Do not call wait. Do any other work you have, then end your turn with a short status. Its report starts your next turn when the work ends.", .{agent}) catch "Sent.";
+    if (owner_has_parent) return fmt_rt.bufPrint(buf, "Sent to {s}, which works on it now. Its report arrives on its own when the work ends; keep working or end your turn.", .{agent}) catch "Sent.";
+    return fmt_rt.bufPrint(buf, "Sent to {s}, which works on it now. Do not call wait. Do any other work you have, then end your turn with a short status. Its report starts your next turn when the work ends.", .{agent}) catch "Sent.";
 }
 
 /// What a message's answer says of a subagent whose report rule is never
@@ -13305,7 +13308,7 @@ fn endWithUnrun(end: child_state.EndFacts, messages: usize) child_state.EndFacts
 /// `message`'s answer when the subagent's slot could not start the work and
 /// the work was ended, so the subagent is idle (`Owner.endUnstarted`).
 fn startFailedResult(buf: []u8, agent: []const u8, cause: []const u8) []const u8 {
-    return std.mem.print(buf, "{s} did not start: {s}. Your message did not run. {s} is idle, so send the message again if it is still needed.", .{ agent, cause, agent }) catch "The subagent did not start, and your message did not run. It is idle, so send the message again if it is still needed.";
+    return fmt_rt.bufPrint(buf, "{s} did not start: {s}. Your message did not run. {s} is idle, so send the message again if it is still needed.", .{ agent, cause, agent }) catch "The subagent did not start, and your message did not run. It is idle, so send the message again if it is still needed.";
 }
 
 /// What `startFailedStuckResult` says when its buffer is too small for the
@@ -13318,7 +13321,7 @@ const start_failed_stuck_fallback = "The subagent did not start, and your messag
 /// be saved either. It names what main can do: the work goes to a subagent
 /// with another name, and only the user can restart fx.
 fn startFailedStuckResult(buf: []u8, agent: []const u8, cause: []const u8) []const u8 {
-    return std.mem.print(buf, "{s} did not start: {s}. Your message did not run, and fx could not reset {s}: it refuses messages until fx restarts, and a close of it cannot be saved either. Send the work to a subagent with another name, and tell the user that {s} needs an fx restart.", .{ agent, cause, agent, agent }) catch start_failed_stuck_fallback;
+    return fmt_rt.bufPrint(buf, "{s} did not start: {s}. Your message did not run, and fx could not reset {s}: it refuses messages until fx restarts, and a close of it cannot be saved either. Send the work to a subagent with another name, and tell the user that {s} needs an fx restart.", .{ agent, cause, agent, agent }) catch start_failed_stuck_fallback;
 }
 
 /// A report's text for a work whose slot could not start: its messages never
@@ -13365,15 +13368,15 @@ fn namedUnreadCount(count: usize) usize {
 /// Pure: what the user is told of the `count` children an open left out past
 /// the ones it names (`namedUnreadCount`). `alloc` owns the result.
 fn unreadRestNotice(alloc: Allocator, count: usize) Allocator.Error![]u8 {
-    return alloc.print("fx can't read what this session's log saved for {d} more of its subagents, so it left them out too. Their own logs are still saved.", .{count});
+    return fmt_rt.allocPrint(alloc, "fx can't read what this session's log saved for {d} more of its subagents, so it left them out too. Their own logs are still saved.", .{count});
 }
 
 /// Pure: what the user is told of `child`, which the registry left out
 /// (`Runtime.tellUnread`). It names the child, so a later child of the same
 /// name is not the one it speaks of. `alloc` owns the result.
 fn unreadNotice(alloc: Allocator, child: child_state.Unread) Allocator.Error![]u8 {
-    if (child.agent) |name| return alloc.print("fx can't read what this session's log saved for its subagent {s} ({s}), so it left that subagent out. That subagent's own log is still saved.", .{ name, child.id });
-    return alloc.print("fx can't read what this session's log saved for one of its subagents ({s}), so it left that subagent out. That subagent's own log is still saved.", .{child.id});
+    if (child.agent) |name| return fmt_rt.allocPrint(alloc, "fx can't read what this session's log saved for its subagent {s} ({s}), so it left that subagent out. That subagent's own log is still saved.", .{ name, child.id });
+    return fmt_rt.allocPrint(alloc, "fx can't read what this session's log saved for one of its subagents ({s}), so it left that subagent out. That subagent's own log is still saved.", .{child.id});
 }
 
 test "a continuation that cannot start while the subagent's record holds an earlier work says to call status first" {
@@ -13446,7 +13449,7 @@ const manage_guidance =
 fn startedResult(alloc: Allocator, sent: []const u8, agent: []const u8, user_closed: bool, idle: []const IdleEntry) ![]const u8 {
     if (!user_closed and idle.len == 0) return alloc.dupe(u8, sent);
     var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
+    errdefer mem_utils.deinit_writer_allocating(&out);
     // An allocating writer fails only when it cannot grow.
     writeStarted(&out.writer, sent, agent, user_closed, idle) catch return error.OutOfMemory;
     return out.toOwnedSlice();
@@ -13454,19 +13457,19 @@ fn startedResult(alloc: Allocator, sent: []const u8, agent: []const u8, user_clo
 
 fn writeStarted(writer: *std.Io.Writer, sent: []const u8, agent: []const u8, user_closed: bool, idle: []const IdleEntry) std.Io.Writer.Error!void {
     if (user_closed) {
-        try writer.print("{s} The user closed the earlier {s}, so this one starts with no history.", .{ sent, agent });
+        try fmt_rt.print(writer, "{s} The user closed the earlier {s}, so this one starts with no history.", .{ sent, agent });
     } else {
-        try writer.print("{s} {s} is new and starts with no history.", .{ sent, agent });
+        try fmt_rt.print(writer, "{s} {s} is new and starts with no history.", .{ sent, agent });
     }
     if (idle.len == 0) return;
     try writer.writeAll(" Idle subagents, each with its own context:");
     const named = @min(idle.len, Runtime.max_named_idle);
     for (idle[0..named]) |entry| {
-        try writer.print("\n- {s}", .{entry.name});
-        if (entry.purpose) |purpose| try writer.print(": {s}", .{purpose});
+        try fmt_rt.print(writer, "\n- {s}", .{entry.name});
+        if (entry.purpose) |purpose| try fmt_rt.print(writer, ": {s}", .{purpose});
     }
-    if (idle.len > named) try writer.print("\n- and {d} more", .{idle.len - named});
-    try writer.print("\n{s}", .{manage_guidance});
+    if (idle.len > named) try fmt_rt.print(writer, "\n- and {d} more", .{idle.len - named});
+    try fmt_rt.print(writer, "\n{s}", .{manage_guidance});
 }
 
 test "a new subagent's answer names the idle ones with what each is for, up to a limit" {
@@ -13529,7 +13532,7 @@ const team_guidance =
 /// count of the rest, and how to manage them. Caller owns the result.
 fn teamNoteText(alloc: Allocator, rows: []const TeamRow, max_listed: usize) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
+    errdefer mem_utils.deinit_writer_allocating(&out);
     writeTeam(&out.writer, rows, max_listed) catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
@@ -13538,13 +13541,13 @@ fn writeTeam(writer: *std.Io.Writer, rows: []const TeamRow, max_listed: usize) s
     try writer.writeAll(team_head);
     const listed = @min(rows.len, max_listed);
     for (rows[0..listed]) |row| {
-        try writer.print("\n- {s}: {s}", .{ row.name, row.state });
-        if (row.outcome) |outcome| try writer.print(", last work {s}", .{outcome});
+        try fmt_rt.print(writer, "\n- {s}: {s}", .{ row.name, row.state });
+        if (row.outcome) |outcome| try fmt_rt.print(writer, ", last work {s}", .{outcome});
         try writer.writeByte('.');
-        if (row.purpose) |purpose| try writer.print(" For: {s}", .{purpose});
+        if (row.purpose) |purpose| try fmt_rt.print(writer, " For: {s}", .{purpose});
     }
-    if (rows.len > listed) try writer.print("\n- and {d} more; status lists every one.", .{rows.len - listed});
-    try writer.print("\n{s}", .{team_guidance});
+    if (rows.len > listed) try fmt_rt.print(writer, "\n- and {d} more; status lists every one.", .{rows.len - listed});
+    try fmt_rt.print(writer, "\n{s}", .{team_guidance});
 }
 
 test "the owner's list says what each subagent does and is for, up to a limit" {
@@ -13585,14 +13588,14 @@ test "teamNoteText omits failure text while safeFailureText escapes masked inlin
 /// `message`'s refusal when the child's running turn already holds as many
 /// unread messages as it takes.
 fn capacityResult(buf: []u8, agent: []const u8) []const u8 {
-    return std.mem.print(buf, "{s} already has {d} unread messages from you. Its next step reads them; send this one again after that, or wait for its report.", .{ agent, managed_owner.max_unread_feedback }) catch "The subagent already has too many unread messages from you.";
+    return fmt_rt.bufPrint(buf, "{s} already has {d} unread messages from you. Its next step reads them; send this one again after that, or wait for its report.", .{ agent, managed_owner.max_unread_feedback }) catch "The subagent already has too many unread messages from you.";
 }
 
 /// `message`'s answer when the child is busy and the message waits, under
 /// the child's report `rule`.
 fn queuedResult(buf: []u8, agent: []const u8, rule: reports.Rule) []const u8 {
-    if (rule == .never) return std.mem.print(buf, "{s} is busy, so the message waits and starts its next turn. " ++ never_reports ++ ".", .{agent}) catch "Queued.";
-    return std.mem.print(buf, "{s} is busy, so the message waits and starts its next turn. Its report arrives on its own.", .{agent}) catch "Queued.";
+    if (rule == .never) return fmt_rt.bufPrint(buf, "{s} is busy, so the message waits and starts its next turn. " ++ never_reports ++ ".", .{agent}) catch "Queued.";
+    return fmt_rt.bufPrint(buf, "{s} is busy, so the message waits and starts its next turn. Its report arrives on its own.", .{agent}) catch "Queued.";
 }
 
 /// What a cancelled work's report says about its end.
@@ -13608,7 +13611,7 @@ fn cancelledSentence(cause: ?child_state.Cause) []const u8 {
 /// `note`, then the text the subagent had written, when it wrote any.
 fn withPartial(a: Allocator, note: []const u8, partial: ?[]const u8) ![]const u8 {
     const text = partial orelse return note;
-    return a.print("{s}\n\nWhat it had written:\n{s}", .{ note, text });
+    return fmt_rt.allocPrint(a, "{s}\n\nWhat it had written:\n{s}", .{ note, text });
 }
 
 /// A crash lost the work before the child started it (D33).
@@ -13706,7 +13709,7 @@ fn modelOverrideFailureMessage(
     candidates: []const []const u8,
 ) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
+    errdefer mem_utils.deinit_writer_allocating(&out);
     // An allocating writer fails only when it cannot grow.
     writeModelOverrideFailureMessage(&out.writer, kind, raw_model, candidates) catch return error.OutOfMemory;
     return out.toOwnedSlice();
@@ -13720,7 +13723,7 @@ fn writeModelOverrideFailureMessage(
 ) std.Io.Writer.Error!void {
     switch (kind) {
         .ambiguous => {
-            try writer.print("model override '{s}' matches multiple catalog models: ", .{raw_model});
+            try fmt_rt.print(writer, "model override '{s}' matches multiple catalog models: ", .{raw_model});
             for (candidates, 0..) |candidate, index| {
                 if (index > 0) try writer.writeAll(", ");
                 try writer.writeAll(candidate);
@@ -13728,7 +13731,7 @@ fn writeModelOverrideFailureMessage(
             try writer.writeAll(". Retry with an exact catalog model ID from `fx models ls --json`.");
         },
         .unknown => {
-            try writer.print("unknown model override '{s}'", .{raw_model});
+            try fmt_rt.print(writer, "unknown model override '{s}'", .{raw_model});
             if (candidates.len > 0) {
                 try writer.writeAll(". Closest catalog matches: ");
                 for (candidates, 0..) |candidate, index| {
@@ -17134,15 +17137,15 @@ const needs_user_tail = "Only the user can continue it from their view, so tell 
 /// fixed `reason` of the kind. It carries no question, field value or URL.
 fn waitingNoteText(alloc: Allocator, reason: []const u8, resend: bool) ![]u8 {
     if (resend) {
-        return alloc.print("fx: my last request failed and waits for a follow-up ({s}). A message from you sends it again.", .{reason});
+        return fmt_rt.allocPrint(alloc, "fx: my last request failed and waits for a follow-up ({s}). A message from you sends it again.", .{reason});
     }
-    return alloc.print("fx: my last request failed and waits for the user ({s}). {s}", .{ reason, needs_user_tail });
+    return fmt_rt.allocPrint(alloc, "fx: my last request failed and waits for the user ({s}). {s}", .{ reason, needs_user_tail });
 }
 
 /// The note for an item that needs the person without a failed request, such
 /// as an MCP server's question. `reason` names the kind only.
 fn needsUserNoteText(alloc: Allocator, reason: []const u8) ![]u8 {
-    return alloc.print("fx: I wait for you ({s}). {s}", .{ reason, needs_user_tail });
+    return fmt_rt.allocPrint(alloc, "fx: I wait for you ({s}). {s}", .{ reason, needs_user_tail });
 }
 
 test "wait card: the note to main names the reason and nothing else" {

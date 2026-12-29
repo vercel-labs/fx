@@ -846,6 +846,15 @@ pub const Runtime = struct {
     /// frame immediately (`0 ms`) instead of sleeping another `active_ms` tick.
     quiet_input_frame_due: bool = false,
 
+    pub fn initInto(self: *Runtime) void {
+        const runtime_info = @typeInfo(Runtime).@"struct";
+        inline for (runtime_info.field_names, runtime_info.field_types, runtime_info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "terminal_launch_cursor")) continue;
+            @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
+        }
+        self.terminal_launch_cursor.initInto();
+    }
+
     /// True while the terminal has shown paste-event support and fx has not
     /// turned paste events off after a denial.
     pub fn pasteEventsProven(self: *const Runtime) bool {

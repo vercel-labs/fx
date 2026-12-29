@@ -703,6 +703,7 @@ fn runParsed(c: Context, arena: Allocator, args: []const []const u8) !u8 {
 }
 
 fn executeCommand(c: Context, arena: Allocator, command: Command) !u8 {
+    @branchHint(.cold);
     // Trust comes only from the person, so fx's own agent cannot approve a project server, by name or with --all.
     // This is the one check for `fx mcp approve`, `/mcp approve`, and the /mcp menu's Approve, and it comes before any
     // file is read. Rejecting a server only takes trust away, so the agent may.

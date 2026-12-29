@@ -111,6 +111,15 @@ pub const OwedBytes = struct {
     /// owed, and while one is owed that fx could not follow.
     held: ?terminal_diff.HeldScreen = null,
 
+    pub fn initInto(self: *OwedBytes) void {
+        const info = @typeInfo(OwedBytes).@"struct";
+        inline for (info.field_names, info.field_types, info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "buf") or
+                std.mem.eql(u8, field_name, "segments")) continue;
+            @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
+        }
+    }
+
     pub fn deinit(self: *OwedBytes) void {
         const remaining = self.framePending().len;
         if (remaining > 0) {
