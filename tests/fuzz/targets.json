@@ -1943,6 +1943,12 @@
       "module": "fx",
       "test": "mcp_discovery_url: refusal enforces canonical host and IP rules on fuzzed URLs",
       "iterations": 400000
+    },
+    {
+      "name": "command_permission_identity",
+      "module": "fx",
+      "test": "command_permission_identity: fuzz parse and round-trip",
+      "iterations": 200000
     }
   ]
 }
