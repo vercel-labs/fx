@@ -34771,4 +34771,127 @@ test "inline idle wait fuzz: fixed seed preserves single-row width, constant hei
         }
         try std.testing.expect(!fx.app.shell.shimmer_is_overlay);
     }
+    for ([_]u16{ 1, 2, 3, 4, 5, 8, 12 }) |cols| {
+        var fx: InlineWaitFx = .{};
+        try fx.init(alloc, cols, 10);
+        defer fx.deinit(alloc);
+        const body = if (cols < 4) "1" else "  1s";
+        _ = try fx.app.shell.appendRawTranscriptEntryClassified(alloc, body, .turn_summary);
+        try fx.seedHistory(alloc, 30);
+        const c = try fx.addChild("s0", false);
+        try flushFrameForTest(&fx.app);
+        const r = fx.summaryRow().?;
+        const base_footer = fx.app.shell.committed_frame_layout.footer_area;
+        const base_text = try alloc.dupe(u8, try fx.row(r));
+        defer alloc.free(base_text);
+        _ = try fx.drain3J();
+        c.agent.worker.worker_processing = true;
+        try flushFrameForTest(&fx.app);
+        const line = try fx.row(r);
+        try std.testing.expectEqual(@as(u16, 0), fx.app.shell.committed_frame_layout.activity_rows);
+        try std.testing.expectEqual(base_footer, fx.app.shell.committed_frame_layout.footer_area);
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= cols and std.mem.findScalar(u8, line, '\n') == null and std.mem.endsWith(u8, line, "…"));
+        try std.testing.expectEqual(@as(usize, 0), try fx.drain3J());
+        c.agent.worker.worker_processing = false;
+        try flushFrameForTest(&fx.app);
+        try std.testing.expectEqualStrings(base_text, try fx.row(r));
+        try std.testing.expect(!fx.app.shell.shimmer_is_overlay and try fx.drain3J() == 0);
+    }
+    for ([_][]const u8{ "", "\n", "  ", "  \xff\xfe", "  \x1b[31m1s", "  \x1b[" }) |body| {
+        var fx: InlineWaitFx = .{};
+        try fx.init(alloc, 80, 12);
+        defer fx.deinit(alloc);
+        if (body.len > 0) _ = try fx.app.shell.appendRawTranscriptEntryClassified(alloc, body, .turn_summary);
+        try fx.seedHistory(alloc, 30);
+        const c = try fx.addChild("s0", false);
+        try flushFrameForTest(&fx.app);
+        const base_row = fx.summaryRow();
+        _ = try fx.drain3J();
+        c.agent.worker.worker_processing = true;
+        try flushFrameForTest(&fx.app);
+        const hint = try alloc.dupe(u8, try fx.footerRow());
+        defer alloc.free(hint);
+        const hint_cnt = std.mem.find(u8, hint, "subagent") != null;
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(hint) <= 80 and std.mem.findScalar(u8, hint, '\n') == null);
+        if (fx.app.shell.shimmer_is_overlay) {
+            const r = base_row.?;
+            const line = try fx.row(r);
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= 80 and std.mem.findScalar(u8, line, '\n') == null and !hint_cnt);
+            try std.testing.expect(fx.app.shell.shadow_vt.?.cellAt(r, 80).?.style.fg == .default);
+            try std.testing.expect(fx.app.shell.shadow_vt.?.cellAt(r + 1, 1).?.style.fg == .default);
+        } else try std.testing.expect(hint_cnt);
+        c.agent.worker.worker_processing = false;
+        try flushFrameForTest(&fx.app);
+        try std.testing.expect(!fx.app.shell.shimmer_is_overlay and try fx.drain3J() == 0);
+    }
+    {
+        var fx: InlineWaitFx = .{};
+        try fx.init(alloc, 80, 12);
+        defer fx.deinit(alloc);
+        _ = try fx.app.shell.appendRawTranscriptEntryClassified(alloc, "  1s", .turn_summary);
+        const c = try fx.addChild("s0", false);
+        try flushFrameForTest(&fx.app);
+        const r = fx.summaryRow().?;
+        _ = try fx.drain3J();
+        c.agent.worker.worker_processing = true;
+        try flushFrameForTest(&fx.app);
+        const wait_status = fx.app.subagentWaitStatus();
+        try std.testing.expectEqual(@as(i64, 0), wait_status.since_ms);
+        try std.testing.expect(std.mem.findScalar(u8, wait_status.label, '(') == null);
+        try std.testing.expect(std.mem.startsWith(u8, try fx.row(r), "• Waiting on 1 subagent · 1s"));
+        c.agent.worker.worker_processing = false;
+        try flushFrameForTest(&fx.app);
+        try std.testing.expect(!fx.app.shell.shimmer_is_overlay and try fx.drain3J() == 0);
+    }
+    var prng2 = std.Random.DefaultPrng.init(20261229);
+    const r2 = prng2.random();
+    for (0..8) |_| {
+        const cols = r2.intRangeAtMost(u16, 40, 120);
+        const rows = r2.intRangeAtMost(u16, 8, 40);
+        const slen = r2.intRangeAtMost(usize, 1, 15);
+        const subs = r2.intRangeAtMost(usize, 1, 4);
+        const mons = r2.intRangeAtMost(usize, 0, 2);
+        const elapsed_s = r2.intRangeAtMost(i64, 1, 3600);
+        var fx: InlineWaitFx = .{};
+        try fx.init(alloc, cols, rows);
+        defer fx.deinit(alloc);
+        var sbuf: [17]u8 = undefined;
+        @memcpy(sbuf[0..2], "  ");
+        @memset(sbuf[2 .. 2 + slen], 'a');
+        _ = try fx.app.shell.appendRawTranscriptEntryClassified(alloc, sbuf[0 .. 2 + slen], .turn_summary);
+        if (r2.boolean()) try fx.app.writeDomainNotice(.{ .topic = "t", .tone = .neutral, .body = "note" }, true);
+        try fx.seedHistory(alloc, elapsed_s);
+        var children: [4]*app_agents_runtime.ChildAgent = undefined;
+        for (0..subs) |i| {
+            var ib: [8]u8 = undefined;
+            children[i] = try fx.addChild(try std.mem.print(&ib, "h{d}", .{i}), false);
+        }
+        try flushFrameForTest(&fx.app);
+        const r = fx.summaryRow().?;
+        const base_footer = fx.app.shell.committed_frame_layout.footer_area;
+        const base_text = try alloc.dupe(u8, try fx.row(r));
+        defer alloc.free(base_text);
+        _ = try fx.drain3J();
+        for (0..subs) |i| children[i].agent.worker.worker_processing = true;
+        var mids: [2][]u8 = undefined;
+        for (0..mons) |i| {
+            var ib: [8]u8 = undefined;
+            mids[i] = try fx.app.main_agent.monitors.start(alloc, .{ .label = "w", .command = "sleep 60", .until = null }, .{ .stream = try std.mem.print(&ib, "n{d}", .{i}) }, 0);
+            fx.app.main_agent.monitors.items.items[i].started_at_ms = io_mod.milliTimestamp() - elapsed_s * std.time.ms_per_s;
+        }
+        defer for (0..mons) |i| alloc.free(mids[i]);
+        try flushFrameForTest(&fx.app);
+        const line = try fx.row(r);
+        try std.testing.expectEqual(@as(u16, 0), fx.app.shell.committed_frame_layout.activity_rows);
+        try std.testing.expectEqual(base_footer, fx.app.shell.committed_frame_layout.footer_area);
+        try std.testing.expect(std.mem.startsWith(u8, line, "• Waiting on ") or std.mem.startsWith(u8, line, "  Waiting on "));
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= cols);
+        const hint = try fx.footerRow();
+        try std.testing.expect(std.mem.find(u8, hint, "subagent") == null and std.mem.find(u8, hint, "monitor") == null and std.mem.endsWith(u8, hint, "main ↓"));
+        for (0..subs) |i| children[i].agent.worker.worker_processing = false;
+        for (0..mons) |i| _ = fx.app.main_agent.monitors.remove(mids[i]);
+        try flushFrameForTest(&fx.app);
+        try std.testing.expectEqualStrings(base_text, try fx.row(r));
+        try std.testing.expect(!fx.app.shell.shimmer_is_overlay and try fx.drain3J() == 0);
+    }
 }
