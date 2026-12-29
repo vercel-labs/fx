@@ -2180,6 +2180,7 @@ const skipAsyncCompactionTui = !tmuxAvailable() || (existsSync(asyncCompactionBi
 // tokens (~77% of usable): above 72% (`86_261` usable / `87_513` duePoint /
 // `92_160` window) and below 80% so foreground auto-compaction does not run.
 const ASYNC_SEED_LINES = 3_400;
+const ASYNC_SEED_TOOL_MARKER = "SEED_TOOL_OUTPUT_T1_9f4c";
 const ASYNC_TURN3_PROMPT = "Give a short status update.";
 const ASYNC_TURN3_DONE = "TURN3_OK_6a29";
 const ASYNC_TURN4_PROMPT = "Follow up with one short line.";
@@ -2272,6 +2273,7 @@ async function asyncCompactionFixture(options: {
   let phase: "seed" | "live" = "seed";
   let summaries = 0;
   let ordinary = 0;
+  let turn3Body = "";
   const requests: object[] = [];
   let terminal: InstanceType<typeof TmuxSession> | undefined;
   let launchIndex = 0;
@@ -2307,6 +2309,7 @@ async function asyncCompactionFixture(options: {
     }
     ordinary++;
     if (raw.includes(ASYNC_TURN4_PROMPT)) return fakeGatewayFinalText(options.turn4Reply ?? ASYNC_TURN4_DONE);
+    if (turn3Body === "" && raw.includes(ASYNC_TURN3_PROMPT)) turn3Body = raw;
     if (options.holdTurn3 && !turn3HoldUsed) {
       turn3HoldUsed = true;
       return turn3Hold.response;
@@ -2417,6 +2420,7 @@ async function asyncCompactionFixture(options: {
 
   try {
     for (let turn = 1; turn <= 2; turn++) {
+      writeFileSync(join(workspace, "seed-notes.txt"), turn === 1 ? `seed notes\n${ASYNC_SEED_TOOL_MARKER}\n` : "seed notes\n");
       const reply = await seedAsk(["ask", "--json", "--auto", ...(sessionId ? ["--resume", sessionId] : []), `Seed turn ${turn}.`]);
       if (sessionId) expect(reply.session_id).toBe(sessionId);
       else sessionId = reply.session_id;
@@ -2434,6 +2438,7 @@ async function asyncCompactionFixture(options: {
       isSummaryReleased: () => summaryHoldReleased,
       durable: () => checkpoints(readFileSync(eventsPath)),
       counts: () => ({ summaries, ordinary }),
+      turn3Request: () => turn3Body,
       lastRequest: () => gateway.requests.at(-1)!.body,
       traceText: (path = lastTracePath) => (existsSync(path) ? readFileSync(path, "utf8") : ""),
     };
@@ -2455,6 +2460,7 @@ test.skipIf(skipAsyncCompactionTui)(
 
       await terminal.sendText(ASYNC_TURN3_PROMPT);
       await waitForTurnSettled(terminal, ASYNC_TURN3_DONE, assertNoIndicator, 20_000);
+      expect(f.turn3Request()).toContain(ASYNC_SEED_TOOL_MARKER);
       await until(() => f.counts().summaries >= 1, "held background compaction request", 8_000);
       // Turn 3 completed while the background compaction summary was still held.
       expect(f.isSummaryReleased()).toBe(false);
@@ -2473,7 +2479,7 @@ test.skipIf(skipAsyncCompactionTui)(
       const turn4Body = f.lastRequest();
       expect(turn4Body).toContain("INTERNAL_HANDOFF_4e12");
       expect(turn4Body).toContain(ASYNC_TURN3_DONE);
-      expect(turn4Body).not.toContain(HEAD);
+      expect(turn4Body).not.toContain(ASYNC_SEED_TOOL_MARKER);
 
       await f.close();
       expect(tape).toBeTruthy();

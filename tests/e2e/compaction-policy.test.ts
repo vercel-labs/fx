@@ -3300,6 +3300,10 @@ asyncCompactionTest(
     const childBgArrived = asyncDeferred<CapturedGatewayCall>();
     const childBgRelease = asyncDeferred<Response>();
     let childBgReleased = false;
+    const childSoftStepArrived = asyncDeferred<boolean>();
+    const childSoftStepRelease = asyncDeferred<Response>();
+    let childSoftStepReleased = false;
+    let round3Promise: Promise<void> | undefined;
     let childSessionId = "";
     const childCompactionCalls: CapturedGatewayCall[] = [];
     let childPostSpliceCall: CapturedGatewayCall | undefined;
@@ -3356,12 +3360,13 @@ asyncCompactionTest(
           }
           if (childStepInRound === 1) {
             childStepInRound += 1;
-            return toolCallWithoutUsage("ct3_write", "write_file", { path: "child-edited.txt", content: "EDITED_BY_CHILD_E12\n" });
+            childSoftStepArrived.resolve(true);
+            return childSoftStepRelease.promise;
+          }
+          if (!childPostSpliceCall) {
+            childPostSpliceCall = call;
           }
           return finalTextWithoutUsage("CHILD_T3_DONE wrote child-edited.txt");
-        }
-        if (currentParentRound === 4 && !childPostSpliceCall) {
-          childPostSpliceCall = call;
         }
         return finalTextWithoutUsage("CHILD_FINAL_ANSWER_E12 changed files: child-edited.txt");
       }
@@ -3403,7 +3408,12 @@ asyncCompactionTest(
       expect(childCompactionCalls.length, `expected 0 child compactions before soft threshold`).toBe(0);
 
       // Round 3: child has raw_turns >= 2, reads f3.txt (~75%), edits child-edited.txt.
-      await runChildRound(3);
+      // Hold step 1 (after f3.txt hits the soft band) so the unhosted child's bg
+      // compaction completes and splices on step 2 within the same TurnContext.
+      round3Promise = runChildRound(3);
+      round3Promise.catch(() => {});
+      const softStep = await raceWithDeadline(childSoftStepArrived.promise, 10_000);
+      expect(softStep, `expected child Round 3 step 1 after reading f3.txt (trace=${ws.tracePath})`).toBe(true);
       const childBg = await raceWithDeadline(childBgArrived.promise, ASYNC_SOFT_ARRIVAL_DEADLINE_MS);
       expect(
         childCompactionCalls.length,
@@ -3421,10 +3431,16 @@ asyncCompactionTest(
       );
       expect(completed, `expected child bg compaction provider_completed (trace=${ws.tracePath})`).toBe(true);
 
-      // Round 4: child splices cleanly and reports final answer + changed file to parent.
+      childSoftStepReleased = true;
+      childSoftStepRelease.resolve(
+        toolCallWithoutUsage("ct3_write", "write_file", { path: "child-edited.txt", content: "EDITED_BY_CHILD_E12\n" }),
+      );
+      await round3Promise;
+
+      // Round 4: child reports final answer + changed file to parent after the Round 3 splice.
       await runChildRound(4);
-      expect(childPostSpliceCall, `expected child Turn 4 request after splice (contract E12)`).toBeDefined();
-      expect(hasCompactedPrefix(childPostSpliceCall!.request), `expected child Turn 4 to start with compacted summary (contract E12)`).toBe(true);
+      expect(childPostSpliceCall, `expected child Round 3 post-splice request (contract E12)`).toBeDefined();
+      expect(hasCompactedPrefix(childPostSpliceCall!.request), `expected child Round 3 post-splice request to start with compacted summary (contract E12)`).toBe(true);
       expect(childPostSpliceCall!.raw).toContain("CHILD_BG_SUMMARY_MARKER");
 
       expect(finalParentReport, `expected parent to receive child's final answer (contract E12)`).toContain("CHILD_FINAL_ANSWER_E12");
@@ -3433,8 +3449,13 @@ asyncCompactionTest(
       expect(readFileSync(join(ws.cwd, "child-edited.txt"), "utf8")).toBe("EDITED_BY_CHILD_E12\n");
       passed = true;
     } finally {
+      if (!childSoftStepReleased) {
+        childSoftStepReleased = true;
+        childSoftStepRelease.resolve(finalTextWithoutUsage("CHILD_T3_CLEANUP"));
+      }
       if (!childBgReleased) childBgRelease.resolve(new Response("cleanup", { status: 503 }));
       await acp.close();
+      await round3Promise?.catch(() => {});
       gateway.stop();
       cleanupAsyncWorkspace(ws, passed, "async-compaction-t4-child");
     }

@@ -640,7 +640,6 @@ const SpyDeps = struct {
 
     fn latchPersistenceUncertain(self: *SpyDeps) void {
         self.persistence_uncertain.store(true, .seq_cst);
-        self.hooks.session_writer_error = error.SessionPersistenceUncertain;
         self.hooks.history_propagation_error = error.SessionPersistenceUncertain;
     }
 
@@ -894,8 +893,8 @@ fn makeSoftCaps(history_payload_bytes: usize) [1]ModelCapabilityOverride {
 test "bg_compaction: S1 exact lifecycle order from bg_snapshot to splice and next send" {
     try requireAsyncCompaction();
     const alloc = std.testing.allocator;
-    compactor.resetTrace();
-    defer compactor.resetTrace();
+    compactor.resetTraceForTest();
+    defer compactor.resetTraceForTest();
 
     var trace = try TraceSession.init(alloc, false);
     defer trace.deinit();
@@ -989,8 +988,8 @@ test "bg_compaction: S1 exact lifecycle order from bg_snapshot to splice and nex
 test "bg_compaction: S2 no history, record, or checkpoint write outside splice and worker-thread emission" {
     try requireAsyncCompaction();
     const alloc = std.testing.allocator;
-    compactor.resetTrace();
-    defer compactor.resetTrace();
+    compactor.resetTraceForTest();
+    defer compactor.resetTraceForTest();
 
     var trace = try TraceSession.init(alloc, false);
     defer trace.deinit();
@@ -1116,8 +1115,8 @@ const ValidationMutation = enum {
 
 fn expectDiscardOnMutation(alloc: Allocator, mutation: ValidationMutation) !void {
     errdefer std.debug.print("S3 failed mutation: {s}\n", .{@tagName(mutation)});
-    compactor.resetTrace();
-    defer compactor.resetTrace();
+    compactor.resetTraceForTest();
+    defer compactor.resetTraceForTest();
 
     var trace = try TraceSession.init(alloc, false);
     defer trace.deinit();
@@ -1129,14 +1128,20 @@ fn expectDiscardOnMutation(alloc: Allocator, mutation: ValidationMutation) !void
     // For `image_choice`, seed a tiny placeholder image attachment in history so
     // flipping `vision_fallback` alters `image_route.Decision`.
     if (mutation == .image_choice) {
-        const img_path = try std.Io.Dir.path.join(alloc, &.{ trace.root, "tiny.png" });
-        defer alloc.free(img_path);
-        var f = try std.Io.Dir.createFileAbsolute(trace.clock.base_io, img_path, .{});
-        f.close(trace.clock.base_io);
+        const png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        const png_len = try std.base64.standard.Decoder.calcSizeForSlice(png_b64);
+        const png_bytes = try alloc.alloc(u8, png_len);
+        defer alloc.free(png_bytes);
+        try std.base64.standard.Decoder.decode(png_bytes, png_b64);
+        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(png_bytes, &digest, .{});
+        var digest_hex = std.fmt.bytesToHex(digest, .lower);
         var imgs = [_]types.ImageAttachment{.{
             .id = 1,
-            .path = img_path,
+            .path = @constCast("inline://image-1"),
             .media_type = @constCast("image/png"),
+            .snapshot_sha256 = &digest_hex,
+            .inline_data = png_bytes,
         }};
         try history.append(.{ .assistant = .{
             .user = .{ .text = @constCast("look at image"), .images = &imgs },
@@ -1159,7 +1164,8 @@ fn expectDiscardOnMutation(alloc: Allocator, mutation: ValidationMutation) !void
     defer gate.setRelease();
     gate.attach(&gateway);
 
-    const soft = makeSoftCaps(payload_bytes)[0].capabilities;
+    var soft = makeSoftCaps(payload_bytes)[0].capabilities;
+    if (mutation == .image_choice) soft.image_input_support = .non_native;
     var overrides = [_]ModelCapabilityOverride{
         .{ .model = default_model, .capabilities = soft },
         .{ .model = alt_model, .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 16_000 } },
@@ -1167,6 +1173,9 @@ fn expectDiscardOnMutation(alloc: Allocator, mutation: ValidationMutation) !void
     var spy = SpyDeps.init(alloc);
     defer spy.deinit();
     spy.hooks.available_capability_overrides = &overrides;
+    spy.hooks.capability_overrides = &overrides;
+    const vision_test_tools = test_support.test_tools ++ test_support.vision_agent_test_tools;
+    if (mutation == .image_choice) spy.hooks.tool_registry = .{ .tools = &vision_test_tools };
 
     var fixture = PromptFixture{ .workspace_root = trace.root };
     var config = fixture.config();
@@ -1283,8 +1292,8 @@ test "bg_compaction: S4 hard limit while running cancels bg and runs sync; alrea
 
     // Subcase A: hard limit while bg job is running -> bg_cancel + sync compaction.
     {
-        compactor.resetTrace();
-        defer compactor.resetTrace();
+        compactor.resetTraceForTest();
+        defer compactor.resetTraceForTest();
         var trace = try TraceSession.init(alloc, false);
         defer trace.deinit();
         var history = try OwnedHistory.initCompactable(alloc, payload_bytes);
@@ -1344,8 +1353,8 @@ test "bg_compaction: S4 hard limit while running cancels bg and runs sync; alrea
 
     // Subcase B: already-ready bg job at hard limit -> splice without running sync.
     {
-        compactor.resetTrace();
-        defer compactor.resetTrace();
+        compactor.resetTraceForTest();
+        defer compactor.resetTraceForTest();
         var trace = try TraceSession.init(alloc, false);
         defer trace.deinit();
         var history = try OwnedHistory.initCompactable(alloc, payload_bytes);
@@ -1417,8 +1426,8 @@ test "bg_compaction: S5 transient 503 endless retries respect capped backoff and
     // Part A: 13 total transient attempts (past 6!) following exact capped schedule
     // with 80-100% jitter tolerance.
     {
-        compactor.resetTrace();
-        defer compactor.resetTrace();
+        compactor.resetTraceForTest();
+        defer compactor.resetTraceForTest();
         var trace = try TraceSession.init(alloc, true);
         defer trace.deinit();
 
@@ -1480,8 +1489,8 @@ test "bg_compaction: S5 transient 503 endless retries respect capped backoff and
 
     // Part B: Retry-After is honored and capped at 300 s.
     {
-        compactor.resetTrace();
-        defer compactor.resetTrace();
+        compactor.resetTraceForTest();
+        defer compactor.resetTraceForTest();
         var trace = try TraceSession.init(alloc, true);
         defer trace.deinit();
 
@@ -1567,8 +1576,8 @@ test "bg_compaction: S5 2-tier auth/quota and 400/413 blocks, 408 non-retryable,
         errdefer std.debug.print("S5 block case status={d}\n", .{@backingInt(c.status)});
         // (a) Probe after new message + config/key/model/team change.
         {
-            compactor.resetTrace();
-            defer compactor.resetTrace();
+            compactor.resetTraceForTest();
+            defer compactor.resetTraceForTest();
             var trace = try TraceSession.init(alloc, true);
             defer trace.deinit();
             var history = try OwnedHistory.initCompactable(alloc, payload_bytes);
@@ -1632,8 +1641,8 @@ test "bg_compaction: S5 2-tier auth/quota and 400/413 blocks, 408 non-retryable,
 
         // (b) Block lifts without changing credentials when sync compaction succeeds (`compaction_count` advances).
         {
-            compactor.resetTrace();
-            defer compactor.resetTrace();
+            compactor.resetTraceForTest();
+            defer compactor.resetTraceForTest();
             var trace = try TraceSession.init(alloc, true);
             defer trace.deinit();
             var history = try OwnedHistory.initCompactable(alloc, payload_bytes);
@@ -1680,8 +1689,10 @@ test "bg_compaction: S5 2-tier auth/quota and 400/413 blocks, 408 non-retryable,
             try std.testing.expect(spy.commit_count.load(.seq_cst) >= 1);
             _ = try history.syncFromHooks(&spy.hooks, synced1);
 
-            // Grow history back to soft threshold with unchanged credentials -> bg lifts.
-            var refill = try OwnedHistory.initCompactable(alloc, payload_bytes);
+            // Grow history back into the 70%–80% soft band (~8,050 tokens on top of
+            // retained post-compaction Turn 2 history) with unchanged credentials -> bg lifts.
+            const refill_bytes: usize = 20_000;
+            var refill = try OwnedHistory.initCompactable(alloc, refill_bytes);
             defer refill.deinit();
             for (refill.turns.items) |t| try history.append(t);
             const before_count = gatewayCompactionCount(&gateway);
@@ -1696,8 +1707,8 @@ test "bg_compaction: S5 2-tier auth/quota and 400/413 blocks, 408 non-retryable,
 
     // Passive turn end: 503 then end turn -> no live background task remains, no sleeps scheduled.
     {
-        compactor.resetTrace();
-        defer compactor.resetTrace();
+        compactor.resetTraceForTest();
+        defer compactor.resetTraceForTest();
         var trace = try TraceSession.init(alloc, true);
         defer trace.deinit();
         var history = try OwnedHistory.initCompactable(alloc, payload_bytes);
@@ -1744,8 +1755,8 @@ test "bg_compaction: S5 2-tier auth/quota and 400/413 blocks, 408 non-retryable,
 test "bg_compaction: S6 at most one bg job per session at any time" {
     try requireAsyncCompaction();
     const alloc = std.testing.allocator;
-    compactor.resetTrace();
-    defer compactor.resetTrace();
+    compactor.resetTraceForTest();
+    defer compactor.resetTraceForTest();
 
     var trace = try TraceSession.init(alloc, false);
     defer trace.deinit();
@@ -1823,8 +1834,8 @@ test "bg_compaction: S7 trace compaction section, origin=background, cross-chat 
 
     // (a) Swap records .committed / .installed with origin=background and chat=1; no chat=2 leak.
     {
-        compactor.resetTrace();
-        defer compactor.resetTrace();
+        compactor.resetTraceForTest();
+        defer compactor.resetTraceForTest();
         compactor.openTraceChat(1);
         defer compactor.closeTraceChat(1);
         compactor.openTraceChat(2);
@@ -1882,8 +1893,8 @@ test "bg_compaction: S7 trace compaction section, origin=background, cross-chat 
 
     // (b) Failed save records failure with origin=background, exact @errorName, chat=1; chat=2 stays 0.
     {
-        compactor.resetTrace();
-        defer compactor.resetTrace();
+        compactor.resetTraceForTest();
+        defer compactor.resetTraceForTest();
         compactor.openTraceChat(1);
         defer compactor.closeTraceChat(1);
         compactor.openTraceChat(2);
@@ -1948,8 +1959,8 @@ test "bg_compaction: S7 trace compaction section, origin=background, cross-chat 
 
     // (c) Discarded bg job emits no committed/installed/failure entries into trace.
     {
-        compactor.resetTrace();
-        defer compactor.resetTrace();
+        compactor.resetTraceForTest();
+        defer compactor.resetTraceForTest();
         compactor.openTraceChat(1);
         defer compactor.closeTraceChat(1);
         compactor.openTraceChat(2);
@@ -2003,8 +2014,8 @@ test "bg_compaction: S7 trace compaction section, origin=background, cross-chat 
 
     // (d) Cancelled bg job (hit hard limit while held) emits no background failure/log entry and no chat=2 leak.
     {
-        compactor.resetTrace();
-        defer compactor.resetTrace();
+        compactor.resetTraceForTest();
+        defer compactor.resetTraceForTest();
         compactor.openTraceChat(1);
         defer compactor.closeTraceChat(1);
         compactor.openTraceChat(2);
@@ -2075,8 +2086,8 @@ test "bg_compaction: S7 trace compaction section, origin=background, cross-chat 
 test "bg_compaction: E9 zero-wait close records cancelled Ctrl+O row and drains without leaks" {
     try requireAsyncCompaction();
     const alloc = std.testing.allocator;
-    compactor.resetTrace();
-    defer compactor.resetTrace();
+    compactor.resetTraceForTest();
+    defer compactor.resetTraceForTest();
 
     var trace = try TraceSession.init(alloc, false);
     defer trace.deinit();
@@ -2153,8 +2164,8 @@ test "bg_compaction: E9 zero-wait close records cancelled Ctrl+O row and drains 
 test "bg_compaction: E12 child subagent splice preserves work_id, final answer, and changed files" {
     try requireAsyncCompaction();
     const alloc = std.testing.allocator;
-    compactor.resetTrace();
-    defer compactor.resetTrace();
+    compactor.resetTraceForTest();
+    defer compactor.resetTraceForTest();
 
     var trace = try TraceSession.init(alloc, false);
     defer trace.deinit();
@@ -2287,8 +2298,8 @@ test "bg_compaction: E13 non-latching flush save errors surface T-B text and tra
     const payload_bytes: usize = 32_000;
     for (cases) |c| {
         errdefer std.debug.print("E13 save error case: {s}\n", .{c.store_err_name});
-        compactor.resetTrace();
-        defer compactor.resetTrace();
+        compactor.resetTraceForTest();
+        defer compactor.resetTraceForTest();
         compactor.openTraceChat(1);
         defer compactor.closeTraceChat(1);
 
@@ -2374,8 +2385,8 @@ test "bg_compaction: E13 SessionPersistenceUncertain stops loudly and latches se
 
     const payload_bytes: usize = 32_000;
     inline for (.{ true, false }) |fail_at_flush| {
-        compactor.resetTrace();
-        defer compactor.resetTrace();
+        compactor.resetTraceForTest();
+        defer compactor.resetTraceForTest();
 
         var trace = try TraceSession.init(alloc, false);
         defer trace.deinit();
@@ -2525,8 +2536,8 @@ test "bg_compaction: E14 snapshot usage, no empty receipt, between-turn (0,0) dr
     // between-turn drain places record at (0, 0) before Turn N+1's first save,
     // and discarded .cancelled .compaction record does not clear calibration.
     {
-        compactor.resetTrace();
-        defer compactor.resetTrace();
+        compactor.resetTraceForTest();
+        defer compactor.resetTraceForTest();
         var trace = try TraceSession.init(alloc, false);
         defer trace.deinit();
         var history = try OwnedHistory.initCompactable(alloc, payload_bytes);
@@ -2643,8 +2654,8 @@ test "bg_compaction: E14 snapshot usage, no empty receipt, between-turn (0,0) dr
 
     // Part B: Failed bg call with no receipt emits 0 `record_usage` entries (no synthetic Receipt{}).
     {
-        compactor.resetTrace();
-        defer compactor.resetTrace();
+        compactor.resetTraceForTest();
+        defer compactor.resetTraceForTest();
         var trace = try TraceSession.init(alloc, true);
         defer trace.deinit();
         var history = try OwnedHistory.initCompactable(alloc, payload_bytes);
@@ -2705,14 +2716,14 @@ test "bg_compaction: E15 build_options exposes async_compaction flag" {
 }
 
 // ============================================================================
-// E16: Process cap = 4 & 8 MiB per-job staged cap
+// E16: Process cap = 4 & 4 MiB per-job staged cap
 // ============================================================================
 
 test "bg_compaction: E16 process cap 4 skips 5th session and launches after release" {
     try requireAsyncCompaction();
     const alloc = std.testing.allocator;
-    compactor.resetTrace();
-    defer compactor.resetTrace();
+    compactor.resetTraceForTest();
+    defer compactor.resetTraceForTest();
 
     var trace = try TraceSession.init(alloc, false);
     defer trace.deinit();
@@ -2811,16 +2822,16 @@ test "bg_compaction: E16 process cap 4 skips 5th session and launches after rele
     }
 }
 
-test "bg_compaction: E16 per-job 8 MiB staged cap aborts cleanly" {
+test "bg_compaction: E16 per-job 4 MiB staged cap aborts cleanly" {
     try requireAsyncCompaction();
     const alloc = std.testing.allocator;
-    compactor.resetTrace();
-    defer compactor.resetTrace();
+    compactor.resetTraceForTest();
+    defer compactor.resetTraceForTest();
 
     var trace = try TraceSession.init(alloc, false);
     defer trace.deinit();
 
-    const oversized_bytes: usize = 8 * 1024 * 1024 + 4_096;
+    const oversized_bytes: usize = 4 * 1024 * 1024 + 4 * 1024;
     var history = try OwnedHistory.initCompactable(alloc, oversized_bytes);
     defer history.deinit();
 
@@ -2874,8 +2885,8 @@ test "bg_compaction: E17 after_conversation, Token Pass no-switch, Headway like-
 
     // B2: Local bg call 1 sends `after_conversation` messages (not isolated 2-message transcript).
     {
-        compactor.resetTrace();
-        defer compactor.resetTrace();
+        compactor.resetTraceForTest();
+        defer compactor.resetTraceForTest();
         var trace = try TraceSession.init(alloc, false);
         defer trace.deinit();
         var history = try OwnedHistory.initCompactable(alloc, payload_bytes);
@@ -2923,8 +2934,8 @@ test "bg_compaction: E17 after_conversation, Token Pass no-switch, Headway like-
         token_pass_team.publishAnswer(.has_pass, true);
         try std.testing.expect(token_pass_team.compactionFallback("zai/glm-5.3") != null);
 
-        compactor.resetTrace();
-        defer compactor.resetTrace();
+        compactor.resetTraceForTest();
+        defer compactor.resetTraceForTest();
         var trace = try TraceSession.init(alloc, true);
         defer trace.deinit();
         var history = try OwnedHistory.initCompactable(alloc, payload_bytes);
@@ -2967,8 +2978,8 @@ test "bg_compaction: E17 after_conversation, Token Pass no-switch, Headway like-
     // G2: Mid-turn splice after delta appended avoids false no-progress hold when
     // [C, delta, active] < 90% of [H[0..k], delta, active] even if >= 90% of earlier sent_tokens.
     {
-        compactor.resetTrace();
-        defer compactor.resetTrace();
+        compactor.resetTraceForTest();
+        defer compactor.resetTraceForTest();
         var trace = try TraceSession.init(alloc, false);
         defer trace.deinit();
         var history = try OwnedHistory.initCompactable(alloc, payload_bytes);
@@ -3045,8 +3056,8 @@ test "bg_compaction: E17 after_conversation, Token Pass no-switch, Headway like-
 
     // GPT-6.3 Astra skips bg launch (stays sync).
     {
-        compactor.resetTrace();
-        defer compactor.resetTrace();
+        compactor.resetTraceForTest();
+        defer compactor.resetTraceForTest();
         var trace = try TraceSession.init(alloc, false);
         defer trace.deinit();
         var history = try OwnedHistory.initCompactable(alloc, payload_bytes);

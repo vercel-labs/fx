@@ -798,7 +798,7 @@ const Host = struct {
     fn latchPersistenceUncertainLocked(self: *Host) void {
         if (self.persistence_uncertain.load(.acquire)) return;
         self.persistence_uncertain.store(true, .release);
-        self.fake.session_writer_error = error.SessionPersistenceUncertain;
+        self.fake.history_propagation_error = error.SessionPersistenceUncertain;
         self.committed_turns_at_uncertain = self.committed_history_turns;
         self.committed_compactions_at_uncertain = self.committed_compactions;
         self.history_digest_at_uncertain = historyDigest(self.session.agent.history.items);
@@ -1064,7 +1064,7 @@ const Host = struct {
         self.expected_len = 0;
         self.pending_commit_error = null;
         self.persistence_uncertain.store(false, .release);
-        self.fake.session_writer_error = null;
+        self.fake.history_propagation_error = null;
         self.committed_history_turns = 0;
         self.committed_compactions = 0;
         self.rejected_writes_after_uncertain = 0;
@@ -1228,7 +1228,8 @@ fn runOpcodeSequenceWithAllocator(alloc: Allocator, opcodes: []const u8) !RunSta
                     expect_no_mutation = false;
                     allow_shrink = true;
                     host.driver_blocked_in_call.store(true, .seq_cst);
-                    host.session.clearHistory(alloc);
+                    host.session.agent.clearHistory(alloc);
+                    host.session.unversioned_history_len = 0;
                     host.driver_blocked_in_call.store(false, .seq_cst);
                     host.state_mutex.lockUncancelable(io);
                     host.clear_epoch += 1;

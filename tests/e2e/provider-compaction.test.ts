@@ -2906,6 +2906,37 @@ describe("provider compaction", () => {
       },
     );
   }, 240_000);
+
+  // With -Dasync-compaction=true, runCompactionCase spawns 6 one-shot `fx ask --resume` processes:
+  // Turn 5 lands between 70% and 80%, launches background provider compaction #1, and leaves via
+  // leaveBgCompaction on exit; Turn 6 crosses 80% and runs sync compaction #2 (behaviors A12/B8; line 2615 stays provider: 1 off).
+  const runAsyncCompaction =
+    !existsSync(FX_BIN) ||
+    !readFileSync(join(import.meta.dir, "../../build.zig"), "utf8").includes("async-compaction") ||
+    readFileSync(FX_BIN).includes("bg_snapshot");
+  for (const model of ["openai/gpt-6.2-astra-fast", "openai/gpt-6.3-astra-mini"]) {
+    test.skipIf(!runAsyncCompaction)(
+      `[dev-experiment:async-compaction] ${model} issues 2 provider compactions across one-shot --resume turns (A12, B8)`,
+      async () => {
+        await runCompactionCase(
+          { model, contextWindow: 40_000, maxTokens: 8_000, turnBytes: astraAutoTurns },
+          ({ gateway: { observed, counts, edits } }) => {
+            expect({ provider: counts.provider, fx: counts.fx }).toEqual({ provider: 2, fx: 0 });
+            const compactions = observed.filter((request) => request.kind === "compaction");
+            expect(compactions).toHaveLength(2);
+            const second = compactions[1]!;
+            const after = observed.slice(second.index + 1).find((request) => request.kind === "agent")!;
+            const conversation = conversationOf(after.body);
+            expect(hasOpenAiCompactionBlock(conversation[0])).toBe(true);
+            expect(blockKeyOf(conversation[0]!)).toBe(second.block!);
+            expect(JSON.stringify(conversation.slice(1))).toContain("BEGIN_TURN_6_USER");
+            expect(edits).toEqual([]);
+          },
+        );
+      },
+      240_000,
+    );
+  }
 });
 
 // A provider block keeps the instructions the conversation was sent with, and
