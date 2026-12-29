@@ -80,6 +80,10 @@ pub fn resultKind(saved: []const u8) ?Kind {
     return null;
 }
 
+pub fn skillLines(saved: []const u8) ?[2]u64 {
+    return skill_invocation.contentLines(result_store.storedPreview(saved) orelse saved);
+}
+
 pub fn entryKind(call: core_types.ToolCall) ?Kind {
     if (call.toolbox_entry) |kind| return kind;
     const lookup = call.toolbox_lookup orelse return null;

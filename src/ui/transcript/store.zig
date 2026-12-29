@@ -3056,6 +3056,7 @@ pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !T
         .stopped_question = source.stopped_question,
         .toolbox_entry = source.toolbox_entry,
         .invalid_field_count = source.invalid_field_count,
+        .skill_lines = source.skill_lines,
     };
 }
 

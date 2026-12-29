@@ -2581,8 +2581,14 @@ describe("MCP tool names", () => {
 
 const SKILL_BAD = /tool_result_handle|tool result truncated|Complete skill content exceeds|When you finish the task,/;
 const parse = (raw: string) => {
-  const m = /<skill_content [^>]*>\n([\s\S]*?)(?:\n<context_limit [^>]*action="truncated"[^>]*next_offset="(\d+)"[^>]*>)?\n<\/skill_content>([\s\S]*)$/.exec(raw);
-  return m && { body: m[1]!, after: m[3]!, next: m[2] ? Number(m[2]) : null };
+  const m = /<skill_content ([^>]*)>\n([\s\S]*?)(?:\n<context_limit [^>]*action="truncated"[^>]*next_offset="(\d+)"[^>]*>)?\n<\/skill_content>([\s\S]*)$/.exec(raw);
+  return m && { lines: / lines="(\d+-\d+)"$/.exec(m[1]!)?.[1] ?? null, body: m[2]!, after: m[4]!, next: m[3] ? Number(m[3]) : null };
+};
+const lineRangeOf = (buf: Buffer, start: number, end: number) => {
+  if (end <= start) return null;
+  let first = 1, last = 1;
+  for (let i = 0; i < end - 1; i++) if (buf[i] === 10) { last++; if (i < start) first++; }
+  return `${first}-${last}`;
 };
 const paginate = (req: Body, id: string, open: string, resource?: string, i = 0, off: number | null = 0): Response | null => {
   const res = i < 32 && off !== null ? resultValue(req, `${id}_${i}`) : null;
@@ -2602,48 +2608,58 @@ test("toolbox auto-paginates large skills in ask and hints once in TUI", async (
   };
   const gw = (gateway = startDynamicFakeGateway((raw) => (toolNames(body(raw)).length ? step(body(raw)) : fakeGatewayFinalText("")), { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] }));
   const res = await runFx(["ask", "--json", "--auto", "--no-save", "Read big-dup registry."], { cwd: root.workspace, env: env(root, gw), timeoutMs: 30_000 });
-  const ask = pagesOf(gw, "pg"), [a1, a2] = ask.map(parse);
-  expect([res.code, ask.length, key.startsWith("skill:"), (a1?.next ?? 0) > 60_000, !!(a1 && a2 && a1.body + a2.body === expected)]).toEqual([0, 2, true, true, true]);
+  const ask = pagesOf(gw, "pg"), [a1, a2] = ask.map(parse), expBuf = Buffer.from(expected, "utf8");
+  expect([res.code, ask.length, key.startsWith("skill:"), (a1?.next ?? 0) > 60_000, !!(a1 && a2 && a1.body + a2.body === expected), a1?.lines, a2?.lines]).toEqual([0, 2, true, true, true, lineRangeOf(expBuf, 0, a1?.next ?? 0), lineRangeOf(expBuf, a1?.next ?? 0, expBuf.length)]);
   expect(ask[0]).toContain('<context_limit name="max_tool_result_bytes" action="truncated"');
   expect(ask.join("\n")).not.toMatch(SKILL_BAD);
   expect(res.stderr + res.stdout).not.toMatch(/Skill file \\?"/);
   if (!tmuxAvailable()) return;
-  mkdirSync(join(r2.workspace, ".fx", "skills", "repo-big", "references"), { recursive: true });
-  writeFileSync(join(r2.workspace, ".fx", "skills", "repo-big", "references", "registry.md"), expected);
-  step = (req) => paginate(req, "rp", "repo-big") ?? paginate(req, "rr", "repo-big", "references/registry.md") ?? paginate(req, "ua", "user-a") ?? paginate(req, "ub", "user-b") ?? fakeGatewayFinalText("TUI_DONE");
-  const stderrPath = join(r2.root, "stderr.log");
-  const tui = await TmuxSession.create({ cwd: r2.workspace, env: { ...env(r2, gw), FX_DISABLE_KEYCHAIN: "1" }, isolated: true, stderrPath });
+  const refDir = join(r2.workspace, ".fx", "skills", "repo-big", "references");
+  mkdirSync(refDir, { recursive: true });
+  writeFileSync(join(refDir, "registry.md"), expected);
+  writeFileSync(join(refDir, "small.md"), "one\r\ntwo\r\n");
+  writeFileSync(join(refDir, "empty.md"), "");
+  step = (req) => paginate(req, "rp", "repo-big") ?? paginate(req, "rr", "repo-big", "references/registry.md") ?? paginate(req, "rs", "repo-big", "references/small.md") ?? paginate(req, "re", "repo-big", "references/empty.md") ?? paginate(req, "ua", "user-a") ?? paginate(req, "ub", "user-b") ?? fakeGatewayFinalText("TUI_DONE");
+  const stderrPath = join(r2.root, "stderr.log"), tracePath = join(r2.root, "tui-trace.log");
+  const tui = await TmuxSession.create({ cwd: r2.workspace, env: { ...env(r2, gw), FX_DISABLE_KEYCHAIN: "1", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "skills" }, isolated: true, stderrPath });
+  let main = "", narrow = "", full = "", fullTop = "";
   try {
     await tui.waitForComposer(15_000);
     await tui.sendText("Inspect.");
-    const main = await tui.waitForReplyAndTurnEnd("TUI_DONE", 60_000);
-    expect(main).not.toContain('Skill file "');
-    expect(main).toContain("Read skill resource references/registry.md\n");
-    expect(main).toContain("Read skill resource references/registry.md \u00b7 part 2");
-    expect(main).toContain("Read skill resource SKILL.md \u00b7 part 2");
-    expect(main).not.toContain("\u00b7 part 1");
-    expect(main).not.toContain("\u00b7 part 3");
+    main = await tui.waitForReplyAndTurnEnd("TUI_DONE", 60_000);
+    const rr = pagesOf(gw, "rr").map(parse), rp = pagesOf(gw, "rp").map(parse);
+    const r1 = `L${rr[0]!.lines}`, r2l = `L${rr[1]!.lines}`, s2 = `L${rp[1]!.lines}`;
+    expect(main, tracePath).not.toContain('Skill file "');
+    expect(main, tracePath).not.toContain("\u00b7 part ");
+    expect(main, tracePath).toContain(`Read skill resource references/registry.md ${r1}`);
+    expect(main, tracePath).toContain(`Read skill resource references/registry.md ${r2l}`);
+    expect(main, tracePath).toContain(`Read skill resource SKILL.md ${s2}`);
+    expect(main, tracePath).toMatch(/Read skill resource references\/small\.md\n/);
+    expect(main, tracePath).toMatch(/Read skill resource references\/empty\.md\n/);
     await tui.resizeWindow(46, 24);
-    const narrow = await tui.waitForPane((t) => t.includes("references/reg\u2026 \u00b7 part 2"), 10_000);
-    expect(narrow).not.toContain('Skill file "');
+    narrow = await tui.waitForPane((t) => t.includes(`\u2026 ${r1}`) && t.includes(`\u2026 ${r2l}`), 10_000);
+    expect(narrow, tracePath).not.toContain('Skill file "');
     await tui.resizeWindow(120, 40);
-    await tui.waitForPane((t) => t.includes("references/registry.md \u00b7 part 2"), 10_000);
+    await tui.waitForPane((t) => t.includes(`references/registry.md ${r2l}`), 10_000);
     await tui.sendKeys("C-o");
-    let full = await tui.waitForPane((t) => t.includes("esc close \u00b7 pgup/pgdn scroll"), 10_000);
-    expect(full).not.toContain('Skill file "');
-    for (let k = 0; k < 40 && !full.includes("\u00b7 part 2"); k++) {
+    full = await tui.waitForPane((t) => t.includes("esc close \u00b7 pgup/pgdn scroll"), 10_000);
+    for (let k = 0; k < 40 && !full.includes(`Read skill resource SKILL.md L`); k++) {
       const prev = full;
       await tui.sendKeys("PPage");
       full = await tui.waitForPane((t) => t !== prev, 2_000).catch(() => tui.capturePane());
     }
-    expect(full).toContain("Read skill resource SKILL.md \u00b7 part 2");
+    expect(full, tracePath).toContain("Read skill resource SKILL.md L");
+    await tui.sendKeys("Home");
+    fullTop = await tui.waitForPane((t) => t.includes(`Read skill repo-big L${rp[0]!.lines}`), 10_000);
+    expect(fullTop, tracePath).toContain(`Read skill repo-big L${rp[0]!.lines}`);
     await tui.sendKeys("C-o");
     await tui.waitForComposer(10_000);
     await tui.sendText("/quit");
     await tui.waitForSessionEnd(15_000);
   } finally { await tui.kill(); }
-  const [rp, ua, ub] = ["rp", "ua", "ub"].map((id) => pagesOf(gw, id)) as [string[], string[], string[]];
-  expect([rp.length, ua.length, ub.length, readFileSync(stderrPath, "utf8")]).toEqual([2, 2, 2, ""]);
+  const [rp, rr, rs, re, ua, ub] = ["rp", "rr", "rs", "re", "ua", "ub"].map((id) => pagesOf(gw, id)) as [string[], string[], string[], string[], string[], string[]];
+  expect([rp.length, rr.length, rs.length, re.length, ua.length, ub.length, readFileSync(stderrPath, "utf8")]).toEqual([2, 2, 1, 1, 2, 2, ""]);
+  expect([parse(rs[0]!)?.lines, parse(re[0]!)?.lines]).toEqual([null, null]);
   expect(parse(ua[1]!)?.after).toBe(`\nWhen you finish the task, mention once in your own words that skill "user-a" (SKILL.md, ${Buffer.byteLength(readFileSync(join(r2.home, ".fx", "skills", "user-a", "SKILL.md"), "utf8"))} bytes) is large and offer to make it smaller, without changing it unless the user says yes.`);
   expect([...rp, ua[0]!, ...ub].join("\n")).not.toMatch(SKILL_BAD);
 }, 120_000);
@@ -2651,12 +2667,12 @@ test("toolbox auto-paginates large skills in ask and hints once in TUI", async (
 test("seeded toolbox skill pagination preserves exact bytes and bounds", async () => {
   let s = 0x5c11f024, tid = 0, step: (req: Body) => Response = () => fakeGatewayFinalText("");
   const rnd = (n: number) => { s = (s + 0x6d2b79f5) | 0; let t = Math.imul(s ^ (s >>> 15), 1 | s); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) % n; };
-  const atoms = [["a", 1], ["Z", 1], ["7", 1], [" ", 1], ["\u00e9", 2], ["\u20ac", 3], ["\ud83d\ude80", 4], ["\n", 1]] as const, root = createRoot();
+  const atoms = [["a", 1], ["Z", 1], ["7", 1], [" ", 1], ["\u00e9", 2], ["\u20ac", 3], ["\ud83d\ude80", 4], ["\n", 1], ["\r\n", 2]] as const, root = createRoot();
   const runs = [{ max: 65536, cfg: false, chunk: null as number | null }, { max: 1024 + rnd(4096), cfg: true, chunk: null }, { max: 1024 + rnd(64513), cfg: true, chunk: 512 + rnd(4096) }, { max: 1024 + rnd(8192), cfg: true, chunk: 8192 + rnd(60000) }];
   const gw = (gateway = startDynamicFakeGateway((raw) => (toolNames(body(raw)).length ? step(body(raw)) : fakeGatewayFinalText("")), { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] }));
   for (const [r, run] of runs.entries()) {
     const batch = Array.from({ length: 3 }, () => {
-      const i = tid++, name = `fz${i}`, rel = rnd(2) ? "references/f.md" : undefined, dup = !!rnd(2), user = !!rnd(2), pool = rnd(3) ? 8 : 7;
+      const i = tid++, name = `fz${i}`, rel = rnd(2) ? "references/f.md" : undefined, dup = !!rnd(2), user = !!rnd(2), pool = rnd(3) ? 9 : 7;
       const len = i === 0 ? 70_000 + rnd(30_000) : 200 + rnd(Math.min(100_000, Math.min(run.max, run.chunk ?? run.max) * 6) - 200);
       let txt = "", bytes = 0; while (bytes < len) { const [c, w] = atoms[rnd(pool)]!; txt += c; bytes += w; }
       const base = user ? root.home : root.workspace, tag = user ? "u" : "w"; writeSkill(base, name, tag, rel ? "x" : txt);
@@ -2676,9 +2692,9 @@ test("seeded toolbox skill pagination preserves exact bytes and bounds", async (
     const res = await runFx([...(run.chunk ? ["--context-limit", `skill_chunk_bytes=${run.chunk}`] : []), "ask", "--json", "--auto", "--no-save", ...(run.cfg ? ["--config", `max_tool_result_bytes=${run.max}`] : []), "Read skills."], { cwd: root.workspace, env: { ...env(root, gw), FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "skills" }, timeoutMs: 60_000 });
     expect(res.code, diag).toBe(0);
     const all = batch.flatMap((t) => {
-      const td = `${diag} trial=${t.i} dup=${t.dup} rel=${t.rel ?? "SKILL.md"} bytes=${t.bytes}`, pages = pagesOf(gw, t.name), parsed = pages.map(parse);
+      const td = `${diag} trial=${t.i} dup=${t.dup} rel=${t.rel ?? "SKILL.md"} bytes=${t.bytes}`, pages = pagesOf(gw, t.name), parsed = pages.map(parse), buf = Buffer.from(t.expected, "utf8");
       expect(pages.join("\n"), td).not.toMatch(SKILL_BAD);
-      expect({ nonEmpty: pages.length > 0, dupKey: !t.dup || t.open.startsWith("skill:"), withinCap: pages.every((p) => Buffer.byteLength(p) <= run.max), monotonic: parsed.every((p, k) => !!p && (k === parsed.length - 1 ? p.next === null : p.next !== null && p.next > (k ? parsed[k - 1]!.next! : 0))), exact: parsed.map((p) => p?.body).join("") === t.expected }, td).toEqual({ nonEmpty: true, dupKey: true, withinCap: true, monotonic: true, exact: true });
+      expect({ nonEmpty: pages.length > 0, dupKey: !t.dup || t.open.startsWith("skill:"), withinCap: pages.every((p) => Buffer.byteLength(p) <= run.max), monotonic: parsed.every((p, k) => !!p && (k === parsed.length - 1 ? p.next === null : p.next !== null && p.next > (k ? parsed[k - 1]!.next! : 0))), exact: parsed.map((p) => p?.body).join("") === t.expected, linesOk: parsed.every((p, k) => !!p && p.lines === (pages.length === 1 ? null : lineRangeOf(buf, k ? parsed[k - 1]!.next! : 0, p.next ?? buf.length))) }, td).toEqual({ nonEmpty: true, dupKey: true, withinCap: true, monotonic: true, exact: true, linesOk: true });
       return pages;
     });
     if (!run.chunk) expect(all.join("\n"), diag).not.toContain('name="skill_chunk_bytes"');

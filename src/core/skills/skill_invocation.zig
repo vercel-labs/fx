@@ -26,6 +26,15 @@ pub fn isSkillContent(output: []const u8) bool {
     return std.mem.startsWith(u8, content, content_name_prefix);
 }
 
+pub fn contentLines(output: []const u8) ?[2]u64 {
+    const s = if (std.mem.startsWith(u8, output, discovery_model_notice)) output[discovery_model_notice.len..] else output;
+    const nl = if (std.mem.startsWith(u8, s, content_name_prefix)) std.mem.findScalar(u8, s, '\n') orelse return null else return null;
+    const v = s[(if (std.mem.endsWith(u8, s[0..nl], "\">")) std.mem.findLast(u8, s[0 .. nl - 2], " lines=\"") orelse return null else return null) + 8 .. nl - 2];
+    const d = std.mem.findScalar(u8, v, '-') orelse return null;
+    const r: [2]u64 = .{ std.fmt.parseUnsigned(u64, v[0..d], 10) catch return null, std.fmt.parseUnsigned(u64, v[d + 1 ..], 10) catch return null };
+    return if (r[0] > 0 and r[1] >= r[0]) r else null;
+}
+
 const test_workspace_roots = [_]skill_contract.RootSpec{
     .{ .source = .workspace_fx, .path = "skills" },
 };
@@ -81,7 +90,12 @@ const ChunkPage = struct {
         try model_context_encoding.writeScalar(w, self.name);
         try w.writeAll("\" resource=\"");
         try model_context_encoding.writeScalar(w, self.resource);
-        try fmt_rt.print(w, "\" offset=\"{d}\" next_offset=\"{d}\">\n", .{ start, end });
+        try fmt_rt.print(w, "\" offset=\"{d}\" next_offset=\"{d}", .{ start, end });
+        if (end > start and (start > 0 or end < self.read.bytes.len or trailer != .none)) {
+            const first = 1 + std.mem.countScalar(u8, self.read.bytes[0..start], '\n');
+            try fmt_rt.print(w, "\" lines=\"{d}-{d}", .{ first, first + std.mem.countScalar(u8, self.read.bytes[start .. end - 1], '\n') });
+        }
+        try w.writeAll("\">\n");
         try w.writeAll(body);
         switch (trailer) {
             .none => {},
@@ -2686,21 +2700,55 @@ test "large skill auto-paginates to tool result budget without notice" {
         const r = try loadByIdentity(a, cs[0], "big", ps[0], "references/guide.md", 0, .{ .skill_chunk_bytes = .{ .value = .{ .bytes = t.b }, .source = .command_line } }, 4096);
         try std.testing.expect(r == .loaded and (r.contextNotice() != null) == t.n and r.modelOutput().len <= 4096 and std.mem.find(u8, r.modelOutput(), t.tag) != null);
     }
-    const ck = .{ try buildExplicitPromptSection(a, cs[1], "$big", &.{}, .{}, null), try loadWholeByLocation(a, cs[1], ps[1], "SKILL.md" ++ text_utils.repeat(" ", 2000), .{}, 1024, null), try loadByIdentity(a, cs[1], "u", ps[1], "references/u.txt", 6, .{}, 225) };
+    const ck = .{ try buildExplicitPromptSection(a, cs[1], "$big", &.{}, .{}, null), try loadWholeByLocation(a, cs[1], ps[1], "SKILL.md" ++ text_utils.repeat(" ", 2000), .{}, 1024, null), try loadByIdentity(a, cs[1], "u", ps[1], "references/u.txt", 6, .{}, 237) };
     const cu = try parseSkillPage(ck[2].modelOutput());
-    try std.testing.expect(ck[0].notice == null and std.mem.find(u8, ck[0].text, "complete=\"true\"") != null and std.mem.find(u8, ck[0].text, "TAIL_MARK") != null and ck[1] == .failure and ck[1].modelOutput().len <= 1024 and std.mem.find(u8, ck[1].modelOutput(), "Complete skill content exceeds max_tool_result_bytes") != null and ck[2] == .loaded and ck[2].modelOutput().len <= 225 and cu.next >= 9 and std.unicode.utf8ValidateSlice(cu.body));
+    try std.testing.expect(ck[0].notice == null and std.mem.find(u8, ck[0].text, "complete=\"true\"") != null and std.mem.find(u8, ck[0].text, "TAIL_MARK") != null and ck[1] == .failure and ck[1].modelOutput().len <= 1024 and std.mem.find(u8, ck[1].modelOutput(), "Complete skill content exceeds max_tool_result_bytes") != null and ck[2] == .loaded and ck[2].modelOutput().len <= 237 and cu.next >= 9 and std.unicode.utf8ValidateSlice(cu.body));
     var shown = std.atomic.Value(bool).init(false);
     const w1 = try loadByIdentityWithOptions(a, cs[1], "big", ps[0], "references/wide.md", 0, .{ .skill_chunk_bytes = .{ .value = .{ .bytes = 65229 }, .source = .command_line } }, 65536, .{ .mode = .chunk, .large_skill_hint_shown = &shown });
     const s1 = shown.load(.acquire);
     const w2 = try loadByIdentityWithOptions(a, cs[1], "big", ps[0], "references/wide.md", (try parseSkillPage(w1.modelOutput())).next, .{ .skill_chunk_bytes = .{ .value = .{ .bytes = 65229 }, .source = .command_line } }, 65536, .{ .mode = .chunk, .large_skill_hint_shown = &shown });
     try std.testing.expect(w1 == .loaded and !s1 and std.mem.find(u8, w1.modelOutput(), "max_tool_result_bytes") != null and w2 == .loaded and shown.load(.acquire) and w2.modelOutput().len <= 65536 and std.mem.find(u8, w2.modelOutput(), "\nWhen you finish the task,") != null);
+    const oracle = struct {
+        fn lines(bytes: []const u8, start: usize, end: usize) [2]u64 {
+            var line: u64 = 1;
+            var first: u64 = 1;
+            for (bytes[0..end], 0..) |b, i| {
+                if (i == start) first = line;
+                if (i + 1 == end) return .{ first, line };
+                if (b == '\n') line += 1;
+            }
+            unreachable;
+        }
+    };
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "h/s/u/references/empty.md", .data = "" });
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "h/s/u/references/crlf.md", .data = "a\r\nb\r\n" });
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "h/s/u/references/blank.md", .data = "a\n\nb" });
+    for ([_]struct { r: []const u8, off: usize, lim: usize, want: ?[2]u64 }{
+        .{ .r = "references/empty.md", .off = 0, .lim = 0, .want = null },
+        .{ .r = "references/crlf.md", .off = 0, .lim = 0, .want = null },
+        .{ .r = "references/crlf.md", .off = 6, .lim = 0, .want = null },
+        .{ .r = "references/crlf.md", .off = 0, .lim = 2, .want = .{ 1, 1 } },
+        .{ .r = "references/crlf.md", .off = 2, .lim = 1, .want = .{ 1, 1 } },
+        .{ .r = "references/crlf.md", .off = 2, .lim = 0, .want = .{ 1, 2 } },
+        .{ .r = "references/crlf.md", .off = 3, .lim = 0, .want = .{ 2, 2 } },
+        .{ .r = "references/blank.md", .off = 0, .lim = 3, .want = .{ 1, 2 } },
+        .{ .r = "references/blank.md", .off = 2, .lim = 1, .want = .{ 2, 2 } },
+        .{ .r = "references/blank.md", .off = 3, .lim = 0, .want = .{ 3, 3 } },
+        .{ .r = "references/u.txt", .off = 3, .lim = 5, .want = .{ 1, 1 } },
+        .{ .r = "references/u.txt", .off = 6, .lim = 0, .want = .{ 1, 1 } },
+    }) |tc| {
+        const res = try loadByIdentity(a, cs[1], "u", ps[1], tc.r, tc.off, if (tc.lim > 0) .{ .skill_chunk_bytes = .{ .value = .{ .bytes = tc.lim }, .source = .command_line } } else .{}, 4096);
+        try std.testing.expectEqual(tc.want, contentLines(res.modelOutput()));
+    }
+    try std.testing.expectEqual(@as(?[2]u64, .{ 2, 5 }), contentLines(discovery_model_notice ++ "<skill_content name=\"x\" resource=\"a&quot; lines=&quot;9-9\" offset=\"1\" next_offset=\"2\" lines=\"2-5\">\nbody lines=\"99-100\"\n"));
+    for ([_][]const u8{ "", "plain", "<skill_content name=\"x\" lines=\"1-2\">", "<skill_content name=\"x\">\nlines=\"9-9\"\n", "<skill_content name=\"x\" lines=\"0-2\">\n", "<skill_content name=\"x\" lines=\"5-2\">\n", "<skill_content name=\"x\" lines=\"1-2\" extra=\"y\">\n", "<skill_content name=\"x\" lines=\"1-9999999999999999999999\">\n", "<skill_content name=\"x\" lines=\"+1-2\">\n" }) |bad| try std.testing.expectEqual(@as(?[2]u64, null), contentLines(bad));
     var fz = disc.skills[0];
     for (disc.skills) |s| fz = if (std.mem.eql(u8, s.name, "big")) s else fz;
     var prng = std.Random.DefaultPrng.init(0x5c11_f023);
     for (0..48) |iter| {
         const rng = prng.random();
         var data: std.ArrayList(u8) = .empty;
-        for (0..rng.intRangeAtMost(usize, 100, 1200)) |_| try data.appendSlice(a, ([_][]const u8{ "a", "Z", " ", "\xc3\xa9", "\xe2\x82\xac", "\xf0\x9f\x9a\x80", "\n" })[rng.uintLessThan(usize, if (iter % 3 == 0) 6 else 7)]);
+        for (0..rng.intRangeAtMost(usize, 0, 1200)) |_| try data.appendSlice(a, ([_][]const u8{ "a", "Z", " ", "\xc3\xa9", "\xe2\x82\xac", "\xf0\x9f\x9a\x80", "\n", "\r\n" })[rng.uintLessThan(usize, if (iter % 3 == 0) 6 else 8)]);
         try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "h/s/big/references/d.md", .data = data.items });
         fz.source = if (iter % 4 == 0) .global_fx else .workspace_fx;
         const max_b = rng.intRangeAtMost(usize, 1024, 2048);
@@ -2711,11 +2759,19 @@ test "large skill auto-paginates to tool result budget without notice" {
             const res = try loadByIdentityWithOptions(a, .{ .skills = &.{fz}, .diagnostics = if (rng.boolean()) disc.diagnostics else &.{} }, "big", ps[0], "references/d.md", st.off, if (exp_b) |b| .{ .skill_chunk_bytes = .{ .value = .{ .bytes = b }, .source = .command_line } } else .{}, max_b, .{ .mode = if (exp_b == null and st.off == 0) .whole else .chunk, .large_skill_hint_shown = if (iter % 2 == 0 and st.off > 0) &shown else null });
             if (res == .failure) break true;
             const pg = try parseSkillPage(res.modelOutput());
+            const want_lines: ?[2]u64 = if (pg.next > st.off and (st.off > 0 or pg.trunc)) oracle.lines(data.items, st.off, pg.next) else null;
             st.hits += @intFromBool(std.mem.find(u8, res.modelOutput(), "\nWhen you finish the task,") != null);
+            try std.testing.expectEqual(want_lines, contentLines(res.modelOutput()));
             try std.testing.expect(res.modelOutput().len <= max_b and pg.next <= data.items.len and std.unicode.utf8ValidateSlice(data.items[0..pg.next]) and (st.off == data.items.len or pg.next > st.off) and std.mem.eql(u8, data.items[st.off..pg.next], pg.body) and (std.mem.find(u8, res.modelOutput(), "max_tool_result_bytes") == null or res.contextNotice() == null));
             st.off = pg.next;
             if (!pg.trunc) break false;
         };
         try std.testing.expect(st.hits == @intFromBool(shown.load(.acquire)) and (iter % 4 == 0 or st.hits == 0) and (if (blocked) exp_b != null and exp_b.? < (if (st.off < data.items.len) try std.unicode.utf8ByteSequenceLength(data.items[st.off]) else 0) else st.off == data.items.len));
+        var roff = rng.intRangeAtMost(usize, 0, data.items.len);
+        while (roff > 0 and !std.unicode.utf8ValidateSlice(data.items[0..roff])) : (roff -= 1) {}
+        if (loadByIdentity(a, .{ .skills = &.{fz} }, "big", ps[0], "references/d.md", roff, .{ .skill_chunk_bytes = .{ .value = .{ .bytes = rng.intRangeAtMost(usize, 4, 512) }, .source = .command_line } }, 4096) catch null) |rr| if (rr == .loaded) {
+            const rp = try parseSkillPage(rr.modelOutput());
+            try std.testing.expectEqual(if (rp.next > roff and (roff > 0 or rp.trunc)) oracle.lines(data.items, roff, rp.next) else null, contentLines(rr.modelOutput()));
+        };
     }
 }
