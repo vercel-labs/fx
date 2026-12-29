@@ -5,6 +5,7 @@
 //! paints.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const experiment_build = @import("../config/experiment_build.zig");
 const experiments = @import("../config/experiments.zig");
 const host_target = @import("../hosts/target.zig");
@@ -4260,10 +4261,10 @@ pub fn Runtime(comptime App: type) type {
                 var handle_buf: [max_instance_label_bytes]u8 = undefined;
                 if (instanceHandle(app, app.agent_on_screen, &handle_buf)) |handle| {
                     const suffix = if (instancePeerMuted(app, app.agent_on_screen)) " · muted" else "";
-                    return std.mem.print(&app.instances.label_buf, "@{s}{s}{s}", .{ handle, suffix, held_suffix }) catch "";
+                    return fmt_rt.bufPrint(&app.instances.label_buf, "@{s}{s}{s}", .{ handle, suffix, held_suffix }) catch "";
                 }
                 if (held_suffix.len > held_prefix.len) {
-                    return std.mem.print(&app.instances.label_buf, "{s}", .{held_suffix[held_prefix.len..]}) catch "";
+                    return fmt_rt.bufPrint(&app.instances.label_buf, "{s}", .{held_suffix[held_prefix.len..]}) catch "";
                 }
                 return "";
             }
@@ -4277,7 +4278,7 @@ pub fn Runtime(comptime App: type) type {
         fn formatHeldPeerSuffix(count: usize, buf: *[40]u8) []const u8 {
             if (count == 0) return "";
             if (count == 1) return " · 1 held peer message";
-            return std.mem.print(buf, " · {d} held peer messages", .{count}) catch "";
+            return fmt_rt.bufPrint(buf, " · {d} held peer messages", .{count}) catch "";
         }
 
         fn instanceDeferredHeldPeerCount(app: *App, child: ?*ChildAgent) usize {
@@ -4295,9 +4296,9 @@ pub fn Runtime(comptime App: type) type {
             var handle_buf: [intercom.max_handle_bytes]u8 = undefined;
             if (instanceHandle(app, app.agent_on_screen, &handle_buf)) |handle| {
                 const suffix = if (instancePeerMuted(app, app.agent_on_screen)) " · muted" else "";
-                if (total <= 1) return std.mem.print(buf, "{s}{s}", .{ handle, suffix }) catch "fx";
+                if (total <= 1) return fmt_rt.bufPrint(buf, "{s}{s}", .{ handle, suffix }) catch "fx";
                 const position = instanceNumber(app, app.agent_on_screen) orelse 1;
-                return std.mem.print(buf, "{s} {d}/{d}{s}", .{ handle, position, total, suffix }) catch "fx";
+                return fmt_rt.bufPrint(buf, "{s} {d}/{d}{s}", .{ handle, position, total, suffix }) catch "fx";
             }
             if (total <= 1) return "main";
             const position = instanceNumber(app, app.agent_on_screen) orelse 1;

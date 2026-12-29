@@ -443,7 +443,7 @@ pub const Resolver = struct {
         var lock = store.acquireLock();
         defer lock.release();
         return store.markRunningPeerTainted(child_id, expected_work_id) catch |err| {
-            debug_trace.logf("subagent", "peer taint not promoted child_id={s} err={s}", .{ child_id, @errorName(err) });
+            debug_trace.logf("subagent", "peer taint not promoted child_id={s} err={t}", .{ child_id, err });
             return false;
         };
     }

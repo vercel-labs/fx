@@ -9,6 +9,7 @@
 //! MenuFixed and PrefixStable). Changes reach the model as notes at the end
 //! of the conversation instead.
 const std = @import("std");
+const mem_utils = @import("../shared/mem_utils.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const mcp_call_capability = @import("../tool_bridge/tool_bridge.zig").capability;
@@ -835,11 +836,11 @@ fn omitsPeerPayloadWithAlloc(alloc: Allocator, name: []const u8, arguments_json:
         if (std.mem.startsWith(u8, trimmed, "[") or std.mem.startsWith(u8, trimmed, "\"")) return true;
         return commandRunsSessionSend(arguments_json);
     }
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return true,
     };
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     return valueOmitsPeerPayload(parsed.arena.allocator(), name, parsed.value);
 }
 

@@ -11,6 +11,7 @@
 //! with the gateway credential.
 
 const std = @import("std");
+const mem_utils = @import("../../core/shared/mem_utils.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const permission_auto_classifier = @import("../../core/permissions/auto_classifier.zig");
 const types = @import("../../core/shared/types.zig");
@@ -183,7 +184,7 @@ fn requestBodyJson(
         instructions[0].content orelse ""
     else blk: {
         var buf: std.Io.Writer.Allocating = .init(alloc);
-        errdefer buf.deinit();
+        errdefer mem_utils.deinit_writer_allocating(&buf);
         for (instructions) |inst| {
             const part = inst.content orelse continue;
             if (part.len == 0) continue;

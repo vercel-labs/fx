@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
+const mem_utils = @import("../shared/mem_utils.zig");
 const child_state = @import("child_state.zig");
 const session_adapter = @import("../session/session_adapter.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
@@ -601,7 +602,7 @@ fn unreadableFrameRow(alloc: Allocator, text: []const u8, is_report: bool, is_mo
 /// control bytes there).
 fn peerRow(alloc: Allocator, text: []const u8) error{OutOfMemory}!Row {
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
-    defer scratch_state.deinit();
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
     const sender = try agent_frame.peerSender(scratch, text);
     const name = if (sender) |parsed| parsed.value.agent else "another session";
@@ -614,10 +615,10 @@ fn peerRow(alloc: Allocator, text: []const u8) error{OutOfMemory}!Row {
     const status = if (sender != null and !std.mem.eql(u8, shown_name, "another session")) blk: {
         const preview = try tool_presentation.subagentPreview(scratch, body);
         break :blk if (preview.len == 0)
-            try alloc.print("from {s}", .{shown_name})
+            try fmt_rt.allocPrint(alloc, "from {s}", .{shown_name})
         else
-            try alloc.print("from {s}: {s}", .{ shown_name, preview });
-    } else try alloc.print("from {s}", .{shown_name});
+            try fmt_rt.allocPrint(alloc, "from {s}: {s}", .{ shown_name, preview });
+    } else try fmt_rt.allocPrint(alloc, "from {s}", .{shown_name});
     errdefer alloc.free(status);
     return .{ .outcome = .completed, .status = status, .text = try alloc.dupe(u8, body), .source = .peer };
 }

@@ -2156,7 +2156,7 @@ pub const Runtime = struct {
                 continue;
             }
             const log_tainted = childWorkHistoryPeerTainted(self.children.parent.store, a, child.id, child.last_work_id.?) catch |err| {
-                debug_trace.eventf("mailbox", "continue_yielded_skipped", .{}, "child={s} work_id={s} reason=log_read err={s}", .{ child.id, child.last_work_id.?, @errorName(err) });
+                debug_trace.eventf("mailbox", "continue_yielded_skipped", .{}, "child={s} work_id={s} reason=log_read err={t}", .{ child.id, child.last_work_id.?, err });
                 continue;
             };
             if (log_tainted) {
