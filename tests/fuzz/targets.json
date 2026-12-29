@@ -1955,6 +1955,12 @@
       "module": "fx",
       "test": "deferred_wait_pending preserves active_waiter and ceiling invariants on fuzzed sequences",
       "iterations": 200000
+    },
+    {
+      "name": "clean_shell_invocation",
+      "module": "fx",
+      "test": "clean_shell_invocation keeps command out of argv and rejects NUL on fuzzed bytes",
+      "iterations": 200000
     }
   ]
 }

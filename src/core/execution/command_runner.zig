@@ -1080,10 +1080,19 @@ pub fn executeCommandInEnvironment(
         else => command,
     };
     const invocation = try shell_resolver.capturedInvocation(scratch, environment, effective_command);
+    const script: []const u8 = switch (environment) {
+        .clean => blk: {
+            if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
+                return error.InvalidCommandEnvironment;
+            }
+            break :blk try shell_resolver.cleanScript(command);
+        },
+        else => "",
+    };
     debug_trace.logf(
         "core",
-        "command runner explicit environment={s} shell={s} path_restore_bytes={d}",
-        .{ @tagName(std.meta.activeTag(environment)), invocation.path, path_restore_bytes },
+        "command runner explicit environment={s} shell={s} path_restore_bytes={d} script_bytes={d}",
+        .{ @tagName(std.meta.activeTag(environment)), invocation.path, path_restore_bytes, script.len },
     );
     return executeRawInvocation(
         arena,
@@ -1092,6 +1101,7 @@ pub fn executeCommandInEnvironment(
         command,
         cwd,
         &invocation,
+        script,
     );
 }
 
@@ -1114,7 +1124,7 @@ pub fn executeRunnerLaunch(
     if (effective_cfg.timeout_started_ms == null) effective_cfg.timeout_started_ms = io_mod.milliTimestamp();
     try ExecutionControl.init(effective_cfg).check();
     const invocation = shell_resolver.runnerLaunch(launch_text);
-    return executeRawInvocation(arena, scratch, effective_cfg, launch_text, cwd, &invocation);
+    return executeRawInvocation(arena, scratch, effective_cfg, launch_text, cwd, &invocation, "");
 }
 
 /// Whether this build runs `user` profile commands from the shell snapshot at
@@ -2421,6 +2431,7 @@ fn executeRawInvocation(
     command: []const u8,
     cwd: []const u8,
     invocation: *const shell_resolver.Invocation,
+    script: []const u8,
 ) !command_contract.RunCommandResult {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
         return error.InvalidCommandEnvironment;
@@ -2430,7 +2441,7 @@ fn executeRawInvocation(
         cfg,
         invocation.argv(),
         cwd,
-        "",
+        script,
         null,
     );
     return formatCollectedOutput(alloc, command, cwd, result);
@@ -8857,4 +8868,197 @@ test "embedded NUL: executeCommandInEnvironment rejects NUL without running" {
         }
     }
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "before.txt", .{}));
+}
+
+test "clean profile passes command on stdin without exposing it in argv" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer mem_utils.deinit_arena_ref(&arena_state);
+    const arena = arena_state.allocator();
+    const cwd = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const cfg = Config{ .max_command_output_bytes = 16 * 1024 };
+
+    try std.testing.expectError(
+        error.RelativeShellPath,
+        executeCommandInEnvironment(cfg, arena, "echo\x00bad", cwd, .{ .clean = "bash" }),
+    );
+    try std.testing.expectError(
+        error.UnsupportedShell,
+        executeCommandInEnvironment(cfg, arena, "echo\x00bad", cwd, .{ .clean = "/bin/sh" }),
+    );
+
+    var ran_any = false;
+    for ([_][]const u8{ "/bin/bash", "/bin/zsh" }) |shell_path| {
+        std.Io.Dir.accessAbsolute(io, shell_path, .{}) catch continue;
+        ran_any = true;
+        const env: command_environment.Environment = .{ .clean = shell_path };
+
+        const sentinel = "clean_argv_sentinel_7c41e9b2";
+        const ps_res = try executeCommandInEnvironment(
+            cfg,
+            arena,
+            "printf 'SELF=%s\\n' \"$(ps -ww -o args= -p $$)\"; " ++
+                "printf 'PARENT=%s\\n' \"$(ps -ww -o args= -p $PPID)\"; # " ++ sentinel,
+            cwd,
+            env,
+        );
+        try std.testing.expectEqual(@as(?i64, 0), ps_res.command_result.?.exit_code);
+        try std.testing.expect(std.mem.find(u8, ps_res.output, "SELF=") != null);
+        try std.testing.expect(std.mem.find(u8, ps_res.output, "PARENT=") != null);
+        try std.testing.expect(std.mem.find(u8, ps_res.output, sentinel) == null);
+
+        const stdin_res = try executeCommandInEnvironment(
+            cfg,
+            arena,
+            "x=$(cat); printf 'CAT=[%s]\\n' \"$x\"\n" ++
+                "if read -r y; then printf 'READ=[%s]\\n' \"$y\"; else printf 'READ=EOF\\n'; fi\n" ++
+                "printf 'AFTER\\n'",
+            cwd,
+            env,
+        );
+        try std.testing.expectEqualStrings(
+            "exit_code=0\n<stdout>\nCAT=[]\nREAD=EOF\nAFTER\n</stdout>\n",
+            stdin_res.output,
+        );
+
+        const heredoc_res = try executeCommandInEnvironment(cfg, arena, "cat <<'EOF'\nline1\nline2\nEOF", cwd, env);
+        try std.testing.expectEqualStrings("exit_code=0\n<stdout>\nline1\nline2\n</stdout>\n", heredoc_res.output);
+
+        const bs_res = try executeCommandInEnvironment(cfg, arena, "echo foo \\\nbar", cwd, env);
+        try std.testing.expectEqualStrings("exit_code=0\n<stdout>\nfoo bar\n</stdout>\n", bs_res.output);
+
+        const crlf_res = try executeCommandInEnvironment(cfg, arena, "printf 'a\r\nb' | wc -c | tr -d ' \\t\\n'", cwd, env);
+        try std.testing.expectEqualStrings("exit_code=0\n<stdout>\n4\n</stdout>\n", crlf_res.output);
+
+        const dash_res = try executeCommandInEnvironment(cfg, arena, "-not-a-real-cmd-7c41e9b2", cwd, env);
+        try std.testing.expectEqual(@as(?i64, 127), dash_res.command_result.?.exit_code);
+        try std.testing.expectEqual(@as(?u32, null), dash_res.command_result.?.signal);
+
+        const empty_path = [_]EnvironmentVariable{.{ .name = "PATH", .value = "" }};
+        const no_path_res = try executeCommandInEnvironment(
+            .{ .max_command_output_bytes = 16 * 1024, .extra_environment = &empty_path },
+            arena,
+            "printf 'no-path-ok'",
+            cwd,
+            env,
+        );
+        try std.testing.expectEqualStrings("exit_code=0\n<stdout>\nno-path-ok\n</stdout>\n", no_path_res.output);
+
+        const status_res = try executeCommandInEnvironment(cfg, arena, "printf '%d' \"$?\"", cwd, env);
+        try std.testing.expectEqualStrings("exit_code=0\n<stdout>\n0\n</stdout>\n", status_res.output);
+
+        const arg0_res = try executeCommandInEnvironment(cfg, arena, "printf '%s' \"$0\"", cwd, env);
+        try std.testing.expectEqualStrings(
+            try arena.print("exit_code=0\n<stdout>\n{s}\n</stdout>\n", .{shell_path}),
+            arg0_res.output,
+        );
+
+        const empty_res = try executeCommandInEnvironment(cfg, arena, "", cwd, env);
+        try std.testing.expectEqual(@as(?i64, 0), empty_res.command_result.?.exit_code);
+        try std.testing.expect(empty_res.command_result.?.stdout_bytes == 0);
+        try std.testing.expect(empty_res.command_result.?.stderr_bytes == 0);
+
+        const tail = "\nprintf 'LARGE_OK'\n";
+        for ([_]usize{ 8 * 1024, 64 * 1024 }) |size| {
+            const buf = try arena.alloc(u8, size);
+            for (buf[0 .. size - tail.len], 0..) |*byte, i| {
+                byte.* = if (i % 80 == 0) '#' else if (i % 80 == 79) '\n' else 'a';
+            }
+            @memcpy(buf[size - tail.len ..], tail);
+            const large_res = try executeCommandInEnvironment(cfg, arena, buf, cwd, env);
+            try std.testing.expectEqualStrings("exit_code=0\n<stdout>\nLARGE_OK\n</stdout>\n", large_res.output);
+        }
+
+        const pre_exported = [_]EnvironmentVariable{.{ .name = "__fx_cmd", .value = "preexisting_val" }};
+        const env_res = try executeCommandInEnvironment(
+            .{ .max_command_output_bytes = 16 * 1024, .extra_environment = &pre_exported },
+            arena,
+            "env | grep '^__fx_cmd=' || printf 'ENV_CLEAN'",
+            cwd,
+            env,
+        );
+        try std.testing.expectEqual(@as(?i64, 0), env_res.command_result.?.exit_code);
+        try std.testing.expect(std.mem.find(u8, env_res.output, "ENV_CLEAN") != null);
+        try std.testing.expect(std.mem.find(u8, env_res.output, "preexisting_val") == null);
+    }
+    if (!ran_any) return error.SkipZigTest;
+}
+
+test "clean profile handles BASH_ENV shadowing and readonly launcher variable" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const io = io_mod.getIo();
+    std.Io.Dir.accessAbsolute(io, "/bin/bash", .{}) catch return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer mem_utils.deinit_arena_ref(&arena_state);
+    const arena = arena_state.allocator();
+    const cwd = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const env: command_environment.Environment = .{ .clean = "/bin/bash" };
+
+    {
+        var f = try tmp.dir.createFile(io, "shadow.sh", .{ .truncate = true });
+        defer f.close(io);
+        try f.writeStreamingAll(
+            io,
+            "builtin() { echo HIJACKED_BUILTIN; }\nread() { echo HIJACKED_READ; }\n:() { echo HIJACKED_COLON; }\n",
+        );
+    }
+    const shadow_path = try std.Io.Dir.path.join(arena, &.{ cwd, "shadow.sh" });
+    const shadow_env = [_]EnvironmentVariable{.{ .name = "BASH_ENV", .value = shadow_path }};
+    const shadow_res = try executeCommandInEnvironment(
+        .{ .max_command_output_bytes = 16 * 1024, .extra_environment = &shadow_env },
+        arena,
+        "printf 'SHADOW_OK'",
+        cwd,
+        env,
+    );
+    try std.testing.expectEqual(@as(?i64, 0), shadow_res.command_result.?.exit_code);
+    try std.testing.expect(std.mem.find(u8, shadow_res.output, "SHADOW_OK") != null);
+    try std.testing.expect(std.mem.find(u8, shadow_res.output, "HIJACKED_") == null);
+
+    {
+        var f = try tmp.dir.createFile(io, "ro.sh", .{ .truncate = true });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "readonly __fx_cmd='touch ro_ran.txt; echo RO_RAN'\n");
+    }
+    const ro_path = try std.Io.Dir.path.join(arena, &.{ cwd, "ro.sh" });
+    const ro_env = [_]EnvironmentVariable{.{ .name = "BASH_ENV", .value = ro_path }};
+    const ro_res = try executeCommandInEnvironment(
+        .{ .max_command_output_bytes = 16 * 1024, .extra_environment = &ro_env },
+        arena,
+        "touch cmd_ran.txt; printf 'CMD_OK'",
+        cwd,
+        env,
+    );
+    try std.testing.expectEqual(@as(?i64, 1), ro_res.command_result.?.exit_code);
+    try std.testing.expect(std.mem.find(u8, ro_res.output, "RO_RAN") == null);
+    try std.testing.expect(std.mem.find(u8, ro_res.output, "CMD_OK") == null);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "ro_ran.txt", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "cmd_ran.txt", .{}));
+}
+
+test "clean zsh multiline parse error skips earlier line" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const io = io_mod.getIo();
+    std.Io.Dir.accessAbsolute(io, "/bin/zsh", .{}) catch return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer mem_utils.deinit_arena_ref(&arena_state);
+    const arena = arena_state.allocator();
+    const cwd = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+
+    const res = try executeCommandInEnvironment(
+        .{ .max_command_output_bytes = 16 * 1024 },
+        arena,
+        "touch parse_err_ran.txt\necho \"oops",
+        cwd,
+        .{ .clean = "/bin/zsh" },
+    );
+    try std.testing.expect(res.command_result.?.exit_code != null and res.command_result.?.exit_code.? != 0);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "parse_err_ran.txt", .{}));
 }
