@@ -332,28 +332,26 @@ class CheckedInBaselineTests(unittest.TestCase):
         self.assertIn("aarch64-macos", data)
         self.assertIn("aarch64-linux", data)
         self.assertIn("x86_64-linux", data)
-        entry = data["aarch64-macos"]
-        self.assertEqual(8_398_432, entry["max_binary_bytes"])
-        self.assertEqual(8.43, entry["max_hot_pct"])
-        self.assertEqual(["approval_review."], entry["allowed_zero_hot_rules"])
-        self.assertIs(True, entry["require_compress_cold_rodata"])
-        self.assertEqual(150, entry["max_rodata_excluded_explicit"])
-        self.assertEqual(22, entry["min_simple_panic"])
-        self.assertEqual(8_192, entry["max_writable_data_bytes"])
-        self.assertEqual(4_096, entry["zero_blob_min_bytes"])
-        self.assertEqual(0.85, entry["zero_blob_min_ratio"])
-        self.assertEqual(32_768, entry["large_function_threshold_bytes"])
-        self.assertEqual(65_536, entry["large_stack_frame_threshold_bytes"])
-        self.assertEqual(
-            {
-                "core.agent.runtime.orchestrator.processQueuedPromptLoop": 141_524,
-                "main.App.loopCollectFacts": 45_180,
-            },
-            entry["large_functions"],
-        )
-        self.assertEqual({"pgso.overlaid_constants": 18_288}, entry["allowed_zero_blobs"])
-        for name in entry["large_stack_frames"]:
-            self.assertNotIn("__func_", name)
+        # Validate structural invariants across all baselined targets without
+        # pinning exact measured byte values, so standalone baseline-sync PRs
+        # only touch scripts/split_opt_artifact_baseline.json.
+        for target in ("aarch64-macos", "aarch64-linux", "x86_64-linux"):
+            entry = data[target]
+            self.assertGreater(entry["max_binary_bytes"], 0)
+            self.assertLessEqual(entry["max_hot_pct"], 10.0)
+            self.assertEqual(["approval_review."], entry["allowed_zero_hot_rules"])
+            self.assertIs(True, entry["require_compress_cold_rodata"])
+            self.assertGreater(entry["max_rodata_excluded_explicit"], 0)
+            self.assertGreaterEqual(entry["min_simple_panic"], 20)
+            self.assertGreater(entry["max_writable_data_bytes"], 0)
+            self.assertEqual(4_096, entry["zero_blob_min_bytes"])
+            self.assertEqual(0.85, entry["zero_blob_min_ratio"])
+            self.assertEqual(32_768, entry["large_function_threshold_bytes"])
+            self.assertEqual(65_536, entry["large_stack_frame_threshold_bytes"])
+            for name in entry["large_functions"]:
+                self.assertNotIn("__func_", name)
+            for name in entry["large_stack_frames"]:
+                self.assertNotIn("__func_", name)
         self.assertEqual([], csa.compare_baselines(data, data))
 
 

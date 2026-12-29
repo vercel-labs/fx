@@ -445,6 +445,12 @@ jobs:
             done
           fi
           head_dir="$PWD"
+          # Match scripts/binary-size-ceilings.json: allow raising
+          # scripts/split_opt_artifact_baseline.json only in a standalone PR
+          # that touches solely that file (guarded by CODEOWNERS approval).
+          # Any PR touching another file still enforces the base-commit ratchet,
+          # and scripts/binary_size_hygiene_baseline.json may never grow.
+          standalone_artifact_baseline="$(git diff --name-only -z "$base" "$GITHUB_SHA" | python3 -c 'import sys; items = [p for p in sys.stdin.buffer.read().split(b"\0") if p]; print("true" if items == [b"scripts/split_opt_artifact_baseline.json"] else "false")')"
           (
             CDPATH='' cd -- "$base_dir"
             export PYTHONPATH="$base_dir"
@@ -452,9 +458,16 @@ jobs:
               --baseline "$head_dir/scripts/binary_size_hygiene_baseline.json" \
               --check-baseline-against "$base_dir/scripts/binary_size_hygiene_baseline.json"
             if [ "$has_artifact_base" = true ]; then
-              python3 -B -m scripts.check_split_opt_artifact \
-                --baseline "$head_dir/scripts/split_opt_artifact_baseline.json" \
-                --check-baseline-against "$base_dir/scripts/split_opt_artifact_baseline.json"
+              if [ "$standalone_artifact_baseline" = true ]; then
+                echo "Standalone scripts/split_opt_artifact_baseline.json PR: validating schema (CODEOWNERS approval required for increases)."
+                python3 -B -m scripts.check_split_opt_artifact \
+                  --baseline "$head_dir/scripts/split_opt_artifact_baseline.json" \
+                  --check-baseline-against "$head_dir/scripts/split_opt_artifact_baseline.json"
+              else
+                python3 -B -m scripts.check_split_opt_artifact \
+                  --baseline "$head_dir/scripts/split_opt_artifact_baseline.json" \
+                  --check-baseline-against "$base_dir/scripts/split_opt_artifact_baseline.json"
+              fi
             fi
             python3 -B -m scripts.check_binary_size_hygiene \
               --root "$head_dir" \
