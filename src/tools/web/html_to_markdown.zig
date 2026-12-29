@@ -14,9 +14,6 @@ pub fn convert(alloc: Allocator, html: []const u8, options: Options) ![]u8 {
     return parser.out.toOwnedSlice(alloc);
 }
 
-const RawText = struct { tag: []const u8, read_title: bool = false };
-const RawTextSpan = struct { content_end: usize, next: usize };
-
 const Parser = struct {
     alloc: Allocator,
     out: std.ArrayList(u8) = .empty,
@@ -24,8 +21,7 @@ const Parser = struct {
     link_text: std.ArrayList(u8) = .empty,
     max_output_bytes: usize,
     suppress_depth: usize = 0,
-    in_head: bool = false,
-    raw_text: ?RawText = null,
+    raw_text_tag: ?[]const u8 = null,
     pre_depth: usize = 0,
     active_link_href: ?[]u8 = null,
     table_cell_open: bool = false,
@@ -67,11 +63,11 @@ const Parser = struct {
             };
             try self.handleTag(html[index + 1 .. index + tag_end]);
             index += tag_end + 1;
-            if (self.raw_text) |raw| {
-                self.raw_text = null;
-                const span = findRawTextEnd(html, index, raw.tag);
-                if (raw.read_title) try self.appendTitleText(html[index..span.content_end]);
-                index = span.next;
+            if (self.raw_text_tag) |tag| {
+                self.raw_text_tag = null;
+                const end, const next = findRawTextEnd(html, index, tag);
+                if (std.mem.eql(u8, tag, "title") and self.suppress_depth == 0 and self.title.items.len == 0) try self.appendTitleText(html[index..end]);
+                index = next;
             }
         }
         self.trimTrailingWhitespace();
@@ -98,24 +94,8 @@ const Parser = struct {
         const name = lowerTagName(&name_buf, raw_name);
 
         if (rawTextTag(name)) |end_tag| {
-            if (!closing and !self_closing) self.raw_text = .{ .tag = end_tag };
+            if (!closing and !self_closing) self.raw_text_tag = end_tag;
             return;
-        }
-
-        if (std.mem.eql(u8, name, "title")) {
-            if (!closing and !self_closing and self.suppress_depth == 0) {
-                self.raw_text = .{ .tag = "title", .read_title = self.title.items.len == 0 };
-            }
-            return;
-        }
-
-        if (std.mem.eql(u8, name, "head")) {
-            if (self.suppress_depth == 0 and !self_closing) self.in_head = !closing;
-            return;
-        }
-
-        if (self.in_head and self.suppress_depth == 0 and !closing and !isHeadMetadataTag(name)) {
-            self.in_head = false;
         }
 
         if (suppressedTag(name)) {
@@ -230,10 +210,6 @@ const Parser = struct {
 
     fn appendText(self: *Parser, raw: []const u8) !void {
         if (self.suppress_depth > 0) return;
-        if (self.in_head) {
-            if (std.mem.trim(u8, raw, " \t\r\n\x0c").len == 0) return;
-            self.in_head = false;
-        }
 
         var index: usize = 0;
         while (index < raw.len and !self.full()) {
@@ -443,43 +419,25 @@ fn lowerTagName(buf: []u8, raw: []const u8) []const u8 {
 }
 
 fn rawTextTag(name: []const u8) ?[]const u8 {
-    if (std.mem.eql(u8, name, "script")) return "script";
-    if (std.mem.eql(u8, name, "style")) return "style";
-    if (std.mem.eql(u8, name, "noscript")) return "noscript";
+    inline for (.{ "script", "style", "noscript", "title" }) |tag| {
+        if (std.mem.eql(u8, name, tag)) return tag;
+    }
     return null;
 }
 
-fn isHeadMetadataTag(name: []const u8) bool {
-    return std.mem.eql(u8, name, "base") or
-        std.mem.eql(u8, name, "basefont") or
-        std.mem.eql(u8, name, "bgsound") or
-        std.mem.eql(u8, name, "link") or
-        std.mem.eql(u8, name, "meta") or
-        std.mem.eql(u8, name, "noframes") or
-        std.mem.eql(u8, name, "template");
-}
-
-noinline fn findRawTextEnd(html: []const u8, start: usize, name: []const u8) RawTextSpan {
+noinline fn findRawTextEnd(html: []const u8, start: usize, name: []const u8) [2]usize {
     var pos = start;
     while (std.mem.findScalarPos(u8, html, pos, '<')) |lt| {
         if (html.len - lt > name.len + 2 and html[lt + 1] == '/') {
-            const name_start = lt + 2;
-            const name_end = name_start + name.len;
-            if (std.ascii.eqlIgnoreCase(html[name_start..name_end], name) and isRawTextEndDelimiter(html[name_end])) {
-                const gt = std.mem.findScalarPos(u8, html, name_end, '>') orelse return .{ .content_end = lt, .next = html.len };
-                return .{ .content_end = lt, .next = gt + 1 };
+            const end = lt + 2 + name.len;
+            if (std.ascii.eqlIgnoreCase(html[lt + 2 .. end], name) and std.mem.findScalar(u8, ">/ \t\n\r\x0c", html[end]) != null) {
+                const gt = std.mem.findScalarPos(u8, html, end, '>') orelse return .{ lt, html.len };
+                return .{ lt, gt + 1 };
             }
         }
         pos = lt + 1;
     }
-    return .{ .content_end = html.len, .next = html.len };
-}
-
-fn isRawTextEndDelimiter(byte: u8) bool {
-    return switch (byte) {
-        '>', '/', ' ', '\t', '\n', '\r', '\x0c' => true,
-        else => false,
-    };
+    return .{ html.len, html.len };
 }
 
 fn suppressedTag(name: []const u8) bool {
@@ -811,6 +769,21 @@ test "web_fetch html_to_markdown skips raw text inside script style noscript and
                 return err;
             };
         }
+    }
+}
+
+test "web_fetch html_to_markdown handles suppressed title rcdata and stray head whitespace" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { html: []const u8, expected: []const u8 }{
+        .{ .html = "<template><title><script>x</title></template><p>After</p>", .expected = "After\n" },
+        .{ .html = "<template><title></template>LEAK</title></template><p>After</p>", .expected = "After\n" },
+        .{ .html = "<p>a<head>   </head>b</p>", .expected = "a b\n" },
+        .{ .html = "<pre>a<head>   </head>b</pre>", .expected = "```\na   b\n```\n" },
+    };
+    for (cases) |case| {
+        const markdown = try convert(alloc, case.html, .{ .max_output_bytes = 4096 });
+        defer alloc.free(markdown);
+        try std.testing.expectEqualStrings(case.expected, markdown);
     }
 }
 
