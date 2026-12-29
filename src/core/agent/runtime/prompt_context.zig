@@ -1472,7 +1472,7 @@ fn buildFuzzConversationBody(
                         try w.visible("\"},\"vertex\":{\"thoughtSignature\":\"");
                         try w.hidden('R', s.opaque_len_2);
                     }
-                    try w.visible("\"}}}},");
+                    try w.visible("\"}}},");
                 } else {
                     try w.visible("\"},");
                 }
