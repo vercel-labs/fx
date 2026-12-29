@@ -2849,9 +2849,17 @@ test "a URL that std.Uri reads as [::1] but that names more, or that writes the 
     try testing.expectEqual(@as(u32, 1), kept.connections.load(.monotonic));
     try testing.expectEqual(@as(u32, 1), kept.requests.load(.monotonic));
 }
+pub fn pollReadable(fd: std.posix.fd_t, other: ?std.posix.fd_t, timeout_ms: i32) !bool {
+    var fds = [_]std.posix.pollfd{
+        .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 },
+        .{ .fd = other orelse fd, .events = std.posix.POLL.IN, .revents = 0 },
+    };
+    const count: usize = if (other != null) 2 else 1;
+    if (try std.posix.poll(fds[0..count], timeout_ms) == 0) return false;
+    return fds[0].revents != 0;
+}
 pub fn expectPeerFin(fd: std.posix.fd_t, closed: bool) !void {
-    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-    try testing.expectEqual(@as(usize, @intFromBool(closed)), try std.posix.poll(&fds, if (closed) 1_000 else 0));
+    try testing.expectEqual(closed, try pollReadable(fd, null, if (closed) 1_000 else 0));
     if (!closed) return;
     var b: [1]u8 = undefined;
     while (true) {

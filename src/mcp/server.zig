@@ -3150,18 +3150,14 @@ const ResetPeer = struct {
         if (p.tb) |tb| _ = try tb.writer.vtable.drain(&tb.writer, data, splat);
         for (data) |d| if ((p.gate_flags & 1) == 0 and std.mem.find(u8, d, "transport_lost") != null) {
             p.gate_flags |= 1;
-            if (p.r.legacy != null) {
-                var fds = [_]std.posix.pollfd{ .{ .fd = p.s1.?.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }, .{ .fd = p.srv.socket.handle, .events = std.posix.POLL.IN, .revents = 0 } };
-                if (((std.posix.poll(&fds, 1_000) catch 0) > 0) and (fds[0].revents != 0)) p.gate_flags |= 2; // asserted below
-            }
+            if (p.r.legacy != null and (http.pollReadable(p.s1.?.socket.handle, p.srv.socket.handle, 1_000) catch false)) p.gate_flags |= 2; // asserted below
             if (p.late) |lc| p.r.client.http.connection_pool.release(lc, std.testing.io);
             p.late = null;
         };
         return std.Io.Writer.countSplat(data, splat);
     }
     fn accept(p: *ResetPeer, body: []const u8, head: ?*[7]u8) !std.Io.net.Stream {
-        var fds = [_]std.posix.pollfd{.{ .fd = p.srv.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-        try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&fds, 2_000));
+        try std.testing.expect(try http.pollReadable(p.srv.socket.handle, null, 2_000));
         const s = try p.srv.accept(std.testing.io);
         errdefer s.close(std.testing.io);
         var buf: [1024]u8 = undefined;
