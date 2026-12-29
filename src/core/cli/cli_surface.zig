@@ -2050,7 +2050,7 @@ const StdoutHangupWatch = struct {
 
     /// Ends the watch once its request has returned. It does nothing when the
     /// watch never started.
-    fn stop(self: *StdoutHangupWatch) void {
+    noinline fn stop(self: *StdoutHangupWatch) void {
         if (self.task) |*task| {
             self.done.set(io_mod.getIo());
             task.await(io_mod.getIo());
@@ -2674,6 +2674,10 @@ fn runNonInteractiveWithDeps(
     }
 }
 
+noinline fn deinitStartupRef(startup: *startup_state.StartupState, alloc: Allocator) void {
+    startup.deinit(alloc);
+}
+
 /// Kept out of `runNonInteractiveWithDeps` and named without the
 /// `runNonInteractive` prefix so its cold subcommand strings stay eligible for
 /// `compress-cold-rodata` (see `scripts/split_opt_rodata_exclude_prefixes.txt`).
@@ -2958,7 +2962,7 @@ noinline fn runColdNonInteractiveWithDeps(
                 return usage_failure;
             };
             var startup = try deps.load_startup_state_without_credentials(alloc, cfg.default_model, cfg.default_agent_step_limit);
-            defer startup.deinit(alloc);
+            defer deinitStartupRef(&startup, alloc);
             try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
             const rules = try permissionRulesForSnapshot(alloc, startup.permission_rules);
             defer if (rules.rules.len > 0) alloc.free(rules.rules);
@@ -3065,7 +3069,7 @@ noinline fn runColdNonInteractiveWithDeps(
                 if (hangup_watch.hungUp()) return error.TerminalHungUp;
                 return err;
             };
-            defer startup.deinit(alloc);
+            defer deinitStartupRef(&startup, alloc);
             // The terminal hung up while a sign-in refresh waited: fx exits
             // quietly before it asks for the list.
             if (hangup_watch.hungUp()) return error.TerminalHungUp;
@@ -3249,7 +3253,7 @@ noinline fn runColdNonInteractiveWithDeps(
                 try writeWorkspaceCommandError(alloc, cfg.command_catalog, deps, rest, err);
                 return .handled_failure;
             };
-            defer startup.deinit(alloc);
+            defer deinitStartupRef(&startup, alloc);
             try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
 
             if (opts.action == null) {
@@ -3321,7 +3325,7 @@ noinline fn runColdNonInteractiveWithDeps(
                 if (hangup_watch.hungUp()) return error.TerminalHungUp;
                 return err;
             };
-            defer startup.deinit(alloc);
+            defer deinitStartupRef(&startup, alloc);
             // The terminal hung up while a sign-in refresh waited: fx exits
             // quietly before it asks for the credits.
             if (hangup_watch.hungUp()) return error.TerminalHungUp;
@@ -3392,7 +3396,7 @@ noinline fn runColdNonInteractiveWithDeps(
                 try writeUsageCommandFailure(alloc, deps, err, opts.format);
                 return .handled_failure;
             };
-            defer startup.deinit(alloc);
+            defer deinitStartupRef(&startup, alloc);
             // The terminal hung up while a sign-in refresh waited: fx exits
             // quietly before it asks for the usage.
             if (hangup_watch.hungUp()) return error.TerminalHungUp;
@@ -3447,7 +3451,7 @@ noinline fn runColdNonInteractiveWithDeps(
                 }
                 return .handled_failure;
             };
-            defer startup.deinit(alloc);
+            defer deinitStartupRef(&startup, alloc);
             try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
 
             const channel = opts.channel orelse startup.update_channel;
@@ -5761,7 +5765,7 @@ fn runSessionConvert(alloc: Allocator, deps: RunDeps, format: output_contracts.O
     const left_out = try alloc.alloc(output_contracts.SessionConvertSnapshot.LeftOut, report.left_out.items.len);
     defer mem_utils.free(alloc, left_out);
     var reasons = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(reasons);
+    defer mem_utils.deinit_arena_ref(&reasons);
     for (report.left_out.items, left_out) |from, *to| to.* = .{
         .id = from.id,
         .member = from.file.member,
@@ -5894,7 +5898,7 @@ fn writeAgentDetail(
     tail: ?usize,
 ) !RunResult {
     var arena = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(arena);
+    defer mem_utils.deinit_arena_ref(&arena);
     const lookup = session_adapter.resolveAgent(store, arena.allocator(), address) catch |err| {
         try writeSessionDetailFailure(alloc, deps, target, session_adapter.commandError(err), store.problem.text(), format);
         return .handled_failure;
@@ -6590,7 +6594,7 @@ fn runTheme(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_theme.Option
         // The schema reads no setting, so a profile fx can't read does not
         // stop it, as fx config schema does not.
         var schema_arena: std.heap.ArenaAllocator = .init(alloc);
-        defer mem_utils.deinit_arena(schema_arena);
+        defer mem_utils.deinit_arena_ref(&schema_arena);
         const schema = try cli_theme.render(schema_arena.allocator(), opts, null, .global);
         try writeStdout(deps, schema.text);
         return .handled_success;
@@ -6602,7 +6606,7 @@ fn runTheme(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_theme.Option
     defer startup.deinit(alloc);
     try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
     var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(arena_state);
+    defer mem_utils.deinit_arena_ref(&arena_state);
     // The merge that picked the value says where it is set.
     const setting_origin: cli_theme.SettingOrigin = if (startup.theme_setting_source == .user_workspace) .workspace else .global;
     const output = try cli_theme.render(arena_state.allocator(), opts, startup.theme, setting_origin);
@@ -6634,7 +6638,7 @@ fn runConfig(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_config.Opti
     // scope reports the value a run uses, defaults included, so it reads the
     // settings the runtime resolves.
     var resolved_arena: std.heap.ArenaAllocator = .init(alloc);
-    defer mem_utils.deinit_arena(resolved_arena);
+    defer mem_utils.deinit_arena_ref(&resolved_arena);
     const shown: []const settings_entries.Entry = if (opts.scope == .all and opts.key != null)
         resolvedConfigEntries(alloc, resolved_arena.allocator(), cfg, deps, opts.format, workspace_root, loaded.entries.items) catch |err| blk: {
             debug_trace.logf("config", "resolving settings failed err={t}; showing file values", .{err});
@@ -7426,7 +7430,7 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
     defer if (unconfirmed) |detail| mem_utils.free(alloc, detail);
     try mergeDoctorChecks(alloc, local.items, probe_checks.items, probes.catalog != null, &checks, &unconfirmed);
     var mcp_details = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(mcp_details);
+    defer mem_utils.deinit_arena_ref(&mcp_details);
     if (opts.areas.contains(.mcp)) {
         try appendMcpAreaChecks(alloc, mcp_details.allocator(), &checks, &mcp_inspection, probes.mcp_checked);
     }
@@ -7906,7 +7910,7 @@ fn parseSessionInfoArgs(args: []const [:0]const u8) error{InvalidSessionInfoArgs
 /// what it printed, with its exit code.
 fn runSessionInfo(alloc: Allocator, deps: RunDeps, json: bool) !RunResult {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(arena_state);
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const arena = arena_state.allocator();
     var out: std.Io.Writer.Allocating = .init(arena);
     var err: std.Io.Writer.Allocating = .init(arena);
@@ -7930,7 +7934,7 @@ fn parseSessionStatusArgs(args: []const [:0]const u8) error{InvalidSessionStatus
 /// writes what it printed, with its exit code.
 fn runSessionStatus(alloc: Allocator, deps: RunDeps, text: []const u8) !RunResult {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(arena_state);
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const arena = arena_state.allocator();
     var err: std.Io.Writer.Allocating = .init(arena);
     const code = try mcp_call_client.runSessionStatus(arena, io_mod.getIo(), &err.writer, text);

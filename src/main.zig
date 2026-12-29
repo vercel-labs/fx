@@ -947,7 +947,18 @@ const App = struct {
         launch: *cli_surface.InteractiveLaunch,
         auth_mode: credentials.AuthMode,
     ) !Self {
-        var app = Self{
+        var app: Self = undefined;
+        try initInto(&app, alloc, launch, auth_mode);
+        return app;
+    }
+
+    pub fn initInto(
+        app: *Self,
+        alloc: Allocator,
+        launch: *cli_surface.InteractiveLaunch,
+        auth_mode: credentials.AuthMode,
+    ) !void {
+        app.* = .{
             .alloc = alloc,
             .auth = undefined,
             .usage_dashboard = undefined,
@@ -1019,7 +1030,7 @@ const App = struct {
         errdefer cli_surface.freeArgs(alloc, app.launch_args);
         if (comptime !host_target.is_wasm) {
             try app.control.configure(alloc, launch.modifiers.control_dir, launch.modifiers.control_key_input);
-            ControlAppRuntime.adoptHandoffState(&app);
+            ControlAppRuntime.adoptHandoffState(app);
         }
         errdefer app.control.deinit(alloc);
         // The `fx "<prompt>"` prompt is the first instance's.
@@ -1030,7 +1041,7 @@ const App = struct {
 
         if (launch.modifiers.profile_name) |name| {
             if (comptime host_profile.tools) {
-                try ProfileAppRuntime.applyLaunchProfile(&app, name, builtin_context.prompt_policy.system_prompt, builtin_tools.advertisement_set);
+                try ProfileAppRuntime.applyLaunchProfile(app, name, builtin_context.prompt_policy.system_prompt, builtin_tools.advertisement_set);
             }
         }
         const launch_profile = &app.main_agent.profile.profile;
@@ -1040,7 +1051,7 @@ const App = struct {
             config_runtime.modelEnvOverride(),
             launch_profile.model,
         );
-        app.init_address = @intFromPtr(&app);
+        app.init_address = @intFromPtr(app);
         app.terminal_progress.enabled = ui_terminal_progress.supported();
         // Take over the status record that the fx before an update restart
         // left in the terminal before anything paints: a first frame that
@@ -1062,7 +1073,7 @@ const App = struct {
             if (app.tool_image_display) |*display| display.deinit();
         };
         try BootstrapAppRuntime.bootstrap(
-            &app,
+            app,
             &app.main_agent,
             footer_rows,
             builtin_gateway.default_model,
@@ -1089,7 +1100,7 @@ const App = struct {
         );
         errdefer app.deinit();
         app.launch_permission_override = launch.modifiers.permission_override;
-        if (launch.modifiers.profile_name != null) try ProfileAppRuntime.applyLaunchMode(&app);
+        if (launch.modifiers.profile_name != null) try ProfileAppRuntime.applyLaunchMode(app);
         // The first instance is launched; startup opens the rest once the
         // app has its final address.
         try app.instances.seed.captureProfile(alloc, launch.modifiers.profile_name);
@@ -1097,13 +1108,13 @@ const App = struct {
         app.instances.startup_count = launch.modifiers.instances orelse app_instances_runtime.testHookCount();
         if (launch.upgrade_relaunch != null) {
             try WorkspaceAppRuntime.applyUpgradeLaunch(
-                &app,
+                app,
                 launch.modifiers.additional_directories,
                 launch.modifiers.saved_directories_suppressed,
             );
         } else {
             try WorkspaceAppRuntime.applyLaunch(
-                &app,
+                app,
                 launch.modifiers.additional_directories,
                 launch.modifiers.saved_directories_suppressed,
             );
@@ -1123,14 +1134,14 @@ const App = struct {
         // toolbox.
         if (launch.modifiers.profile_name != null) {
             if (comptime host_profile.tools) {
-                try ProfileAppRuntime.narrowProfileTools(&app, &app.main_agent, builtin_tools.advertisement_set);
+                try ProfileAppRuntime.narrowProfileTools(app, &app.main_agent, builtin_tools.advertisement_set);
             }
         }
         if (comptime host_profile.durable_sessions or host_profile.js_host_sessions) {
             if (app.requested_resume != null) {
                 const resumed = if (launch.upgrade_relaunch != null)
                     SessionAppRuntime.resumeRequestedSessionAfterUpgrade(
-                        &app,
+                        app,
                         &app.main_agent,
                         app_version,
                         build_update_channel,
@@ -1138,7 +1149,7 @@ const App = struct {
                         build_revision,
                     )
                 else
-                    SessionAppRuntime.resumeRequestedSession(&app, &app.main_agent);
+                    SessionAppRuntime.resumeRequestedSession(app, &app.main_agent);
                 const group_restore = resumed catch |err| {
                     // Why a v1 session could not be converted, for the exit message (D61).
                     launch.resume_refusal = SessionAppRuntime.conversionRefusal(&app.main_agent, alloc, err);
@@ -1150,12 +1161,12 @@ const App = struct {
                     .at_startup => app.instances.restore_pending = true,
                     .on_pick => app.instances.restore_on_pick = true,
                 }
-                SessionAppRuntime.syncTerminalTitle(&app, &app.main_agent);
+                SessionAppRuntime.syncTerminalTitle(app, &app.main_agent);
             } else if (launch.upgrade_relaunch) |relaunch| {
-                SessionAppRuntime.writeUpgradeNotice(&app, app_version, build_update_channel, relaunch.previous_revision orelse "", build_revision) catch |err|
+                SessionAppRuntime.writeUpgradeNotice(app, app_version, build_update_channel, relaunch.previous_revision orelse "", build_revision) catch |err|
                     debug_trace.logf("session", "event=upgrade_notice_unavailable err={t}", .{err});
             } else {
-                SessionAppRuntime.queueInterruptedTurnHint(&app);
+                SessionAppRuntime.queueInterruptedTurnHint(app);
             }
         }
         const env_disabled = env_settings.autoUpgradeEnvOff();
@@ -1163,9 +1174,8 @@ const App = struct {
             app.auto_upgrade_enabled = false;
         }
         if (comptime !host_profile.auto_upgrade) app.auto_upgrade_enabled = false;
-        try HostConfigAppRuntime.restore(&app, &app.main_agent, builtin_modes.registry);
-        SessionAppRuntime.syncTerminalTitle(&app, &app.main_agent);
-        return app;
+        try HostConfigAppRuntime.restore(app, &app.main_agent, builtin_modes.registry);
+        SessionAppRuntime.syncTerminalTitle(app, &app.main_agent);
     }
 
     pub fn persistAcceptedModel(self: *App, model: []const u8) !void {

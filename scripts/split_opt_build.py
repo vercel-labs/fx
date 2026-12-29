@@ -12,9 +12,11 @@ optimizes with `opt -passes=default<O3>,mergefunc,constmerge`, cools surviving
 strictly cold-only `std_neutral` functions via `cool_cold_only_std_neutral`
 (unless `--no-cool-cold-std`), runs the profile-free post-`opt` `ir_size` /
 `ir_merge_similar` data-size passes (unless `--no-data-size-passes`), compiles
-with `llc -filetype=obj -O=3` (defaulting to the AArch64 cold machine outliner
-and `-aarch64-min-jump-table-entries=10` on `aarch64`), and links/strips/signs
-the output.
+with `llc -filetype=obj -O=3` (defaulting to the AArch64 cold machine outliner,
+`-aarch64-min-jump-table-entries=10`, and `--outliner-suffix` on `aarch64`; when
+`--outliner-suffix` is enabled, emits textual IR via `llvm-dis` and assembly via
+`llc -filetype=asm`, runs `scripts.pgso.outliner_suffix`, and assembles via
+`llvm-mc -filetype=obj`), and links/strips/signs the output.
 """
 
 from __future__ import annotations
@@ -44,6 +46,7 @@ if __package__ in (None, "") and str(REPO_ROOT) not in sys.path:
 
 from scripts import child_process, zig_verbose
 from scripts.zig_imports import show_error
+from scripts.pgso import outliner_suffix as pgso_outliner_suffix
 from scripts.pgso.ir_cold_pre_minsize import (
     ATTR_INDEX_FUNCTION,
     _load_libllvm,
@@ -462,6 +465,14 @@ def plan_data_size_passes(
     return steps
 
 
+def build_llvm_dis_argv(
+    llvm_dis: str | pathlib.Path,
+    in_bc: pathlib.Path,
+    out_ll: pathlib.Path,
+) -> list[str]:
+    return [str(llvm_dis), str(in_bc), "-o", str(out_ll)]
+
+
 def build_llc_argv(
     llc: str | pathlib.Path,
     opt_bc: pathlib.Path,
@@ -471,10 +482,13 @@ def build_llc_argv(
     cpu: str,
     target: str,
     cold_machine_outliner: bool = False,
+    filetype: str = "obj",
 ) -> list[str]:
+    if filetype not in ("obj", "asm"):
+        raise SplitOptError(f"unsupported llc filetype: {filetype!r}")
     argv = [
         str(llc),
-        "-filetype=obj",
+        f"-filetype={filetype}",
         "-O=3",
         f"-mtriple={triple}",
         f"-mcpu={cpu}",
@@ -490,6 +504,21 @@ def build_llc_argv(
     if is_linux_target(target):
         argv.extend(("-function-sections", "-data-sections"))
     argv.extend((str(opt_bc), "-o", str(obj_path)))
+    return argv
+
+
+def build_llvm_mc_argv(
+    llvm_mc: str | pathlib.Path,
+    in_asm: pathlib.Path,
+    obj_path: pathlib.Path,
+    *,
+    triple: str,
+    cpu: str | None = None,
+) -> list[str]:
+    argv = [str(llvm_mc), f"-triple={triple}"]
+    if cpu:
+        argv.append(f"-mcpu={cpu}")
+    argv.extend(("-filetype=obj", str(in_asm), "-o", str(obj_path)))
     return argv
 
 
@@ -1572,6 +1601,14 @@ def build_parser() -> argparse.ArgumentParser:
         "(default: enabled on aarch64, disabled on non-aarch64; aarch64 targets only).",
     )
     parser.add_argument(
+        "--outliner-suffix",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Run AArch64 outliner suffix sharing, cold jump-table outlining, and "
+        "prologue frame fusion on assembly via llvm-dis/llc -filetype=asm/llvm-mc "
+        "(default: enabled on aarch64, disabled on non-aarch64; aarch64 targets only).",
+    )
+    parser.add_argument(
         "--cold-frame-guard",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -1682,6 +1719,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error(
             f"--cold-machine-outliner is only supported on aarch64 targets (got {args.target})"
         )
+    if args.outliner_suffix is None:
+        args.outliner_suffix = is_aarch64_target(args.target)
+    elif args.outliner_suffix and not is_aarch64_target(args.target):
+        parser.error(
+            f"--outliner-suffix is only supported on aarch64 targets (got {args.target})"
+        )
     if args.cold_frame_max_alloca < 1:
         parser.error("--cold-frame-max-alloca must be >= 1")
     if args.cold_frame_max_insns < 1:
@@ -1689,8 +1732,143 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return args
 
 
+def _require_nonempty_file(path: pathlib.Path, label: str) -> int:
+    if not path.is_file():
+        raise SplitOptError(f"{label} is missing: {path}")
+    size = path.stat().st_size
+    if size == 0:
+        raise SplitOptError(f"{label} is empty: {path}")
+    return size
+
+
+def _compile_object_with_outliner_suffix(
+    codegen_bc: pathlib.Path,
+    obj_path: pathlib.Path,
+    work_dir: pathlib.Path,
+    *,
+    artifact: str,
+    target: str,
+    triple: str,
+    cpu: str,
+    cold_machine_outliner: bool,
+    llvm_dis_path: pathlib.Path,
+    llc_path: pathlib.Path,
+    llvm_mc_path: pathlib.Path,
+    env: dict[str, str],
+) -> tuple[
+    dict[str, float],
+    dict[str, list[str]],
+    dict[str, int],
+    dict[str, Any],
+    pathlib.Path,
+    pathlib.Path,
+    pathlib.Path,
+]:
+    """Emit `obj_path` via `llvm-dis`, `llc -filetype=asm`, `outliner_suffix`, and `llvm-mc`.
+
+    Calls `scripts.pgso.outliner_suffix.rewrite_assembly` and (on macOS)
+    `verify_macho_cold_symbols` directly in-process, matching
+    `scripts/pgso/pipeline.py:4383-4408` (`outliner_suffix.py` has no CLI).
+    Passes the same resolved `(triple, cpu)` used for `llc -filetype=asm` to
+    `llvm-mc -filetype=obj`.
+    """
+    is_macos = is_macos_target(target)
+    ir_path = work_dir / f"{artifact}.ll"
+    asm_path = work_dir / f"{artifact}.s"
+    opt_asm_path = work_dir / f"{artifact}.opt.s"
+
+    dis_cmd = build_llvm_dis_argv(llvm_dis_path, codegen_bc, ir_path)
+    _, dis_s = _run_timed("llvm-dis", dis_cmd, cwd=work_dir, env=env)
+    ir_size = _require_nonempty_file(ir_path, "disassembled LLVM IR")
+
+    llc_asm_cmd = build_llc_argv(
+        llc_path,
+        codegen_bc,
+        asm_path,
+        triple=triple,
+        cpu=cpu,
+        target=target,
+        cold_machine_outliner=cold_machine_outliner,
+        filetype="asm",
+    )
+    _, llc_asm_s = _run_timed("llc-asm", llc_asm_cmd, cwd=work_dir, env=env)
+    asm_size = _require_nonempty_file(asm_path, "assembly output")
+
+    osfx_t0 = time.perf_counter()
+    try:
+        raw_summary = pgso_outliner_suffix.rewrite_assembly(
+            asm_path,
+            opt_asm_path,
+            is_macos=is_macos,
+            ir_path=ir_path,
+        )
+    except (pgso_outliner_suffix.OutlinerSuffixError, PgsoError) as error:
+        raise SplitOptError(f"outliner-suffix failed: {error}") from error
+    osfx_s = round(time.perf_counter() - osfx_t0, 4)
+    osfx_summary: dict[str, Any] = dict(raw_summary)
+    if "expected_cold_symbols" not in osfx_summary:
+        raise SplitOptError("outliner-suffix summary missing expected_cold_symbols")
+    expected_cold = {str(sym) for sym in osfx_summary.pop("expected_cold_symbols")}
+    opt_asm_size = _require_nonempty_file(opt_asm_path, "rewritten assembly output")
+    print(
+        f"[outliner-suffix] applied={osfx_summary.get('applied')} "
+        f"rewritten_helpers={osfx_summary.get('rewritten_helpers', 0)} "
+        f"jt_helpers={osfx_summary.get('jt_helpers', 0)} "
+        f"prolog_helpers={osfx_summary.get('prolog_helpers', 0)} "
+        f"saved_bytes_est={osfx_summary.get('saved_text_bytes_estimate', 0)} "
+        f"wall={osfx_s:.3f}s",
+        flush=True,
+    )
+
+    mc_cmd = build_llvm_mc_argv(
+        llvm_mc_path,
+        opt_asm_path,
+        obj_path,
+        triple=triple,
+        cpu=cpu,
+    )
+    _, mc_s = _run_timed("llvm-mc", mc_cmd, cwd=work_dir, env=env)
+    _require_nonempty_file(obj_path, "assembled object file")
+
+    if is_macos:
+        try:
+            pgso_outliner_suffix.verify_macho_cold_symbols(obj_path, expected=expected_cold)
+        except (pgso_outliner_suffix.OutlinerSuffixError, PgsoError) as error:
+            obj_path.unlink(missing_ok=True)
+            raise SplitOptError(
+                f"outliner-suffix Mach-O cold symbol verification failed: {error}"
+            ) from error
+
+    return (
+        {
+            "llvm_dis": dis_s,
+            "llc_asm": llc_asm_s,
+            "outliner_suffix": osfx_s,
+            "llvm_mc": mc_s,
+        },
+        {
+            "llvm_dis": dis_cmd,
+            "llc_asm": llc_asm_cmd,
+            "llvm_mc": mc_cmd,
+        },
+        {
+            "codegen_ll": ir_size,
+            "asm": asm_size,
+            "opt_asm": opt_asm_size,
+        },
+        osfx_summary,
+        ir_path,
+        asm_path,
+        opt_asm_path,
+    )
+
+
 def run_build(args: argparse.Namespace, *, repo_root: pathlib.Path = REPO_ROOT) -> dict[str, Any]:
     total_t0 = time.perf_counter()
+    if args.outliner_suffix and not is_aarch64_target(args.target):
+        raise SplitOptError(
+            f"--outliner-suffix is only supported on aarch64 targets (got {args.target})"
+        )
     work_dir = (
         args.work_dir.expanduser().resolve()
         if args.work_dir is not None
@@ -1724,6 +1902,8 @@ def run_build(args: argparse.Namespace, *, repo_root: pathlib.Path = REPO_ROOT) 
     llvm_bin = resolve_llvm_bin(args.llvm_bin)
     opt_path = resolve_llvm_tool(llvm_bin, "opt")
     llc_path = resolve_llvm_tool(llvm_bin, "llc")
+    llvm_dis_path = resolve_llvm_tool(llvm_bin, "llvm-dis") if args.outliner_suffix else None
+    llvm_mc_path = resolve_llvm_tool(llvm_bin, "llvm-mc") if args.outliner_suffix else None
     libllvm_path = resolve_libllvm(llvm_bin, opt_path, env=scratch_env)
 
     needs_zig = args.reuse_bc is None or not args.skip_link
@@ -1845,18 +2025,53 @@ def run_build(args: argparse.Namespace, *, repo_root: pathlib.Path = REPO_ROOT) 
         timings["data_size_total"] = round(data_size_total, 4)
     sizes["codegen_bc"] = codegen_bc.stat().st_size
 
+    ir_path: pathlib.Path | None = None
+    asm_path: pathlib.Path | None = None
+    opt_asm_path: pathlib.Path | None = None
+    outliner_suffix_summary: dict[str, Any] | None = None
     obj_path = work_dir / f"{args.artifact}.o"
-    llc_cmd = build_llc_argv(
-        llc_path,
-        codegen_bc,
-        obj_path,
-        triple=triple,
-        cpu=cpu,
-        target=args.target,
-        cold_machine_outliner=args.cold_machine_outliner,
-    )
-    _, timings["llc"] = _run_timed("llc", llc_cmd, cwd=work_dir, env=scratch_env)
-    commands["llc"] = llc_cmd
+    if args.outliner_suffix:
+        if llvm_dis_path is None or llvm_mc_path is None:
+            raise SplitOptError(
+                "llvm-dis and llvm-mc must be resolved when --outliner-suffix is enabled"
+            )
+        (
+            osfx_timings,
+            osfx_commands,
+            osfx_sizes,
+            outliner_suffix_summary,
+            ir_path,
+            asm_path,
+            opt_asm_path,
+        ) = _compile_object_with_outliner_suffix(
+            codegen_bc,
+            obj_path,
+            work_dir,
+            artifact=args.artifact,
+            target=args.target,
+            triple=triple,
+            cpu=cpu,
+            cold_machine_outliner=args.cold_machine_outliner,
+            llvm_dis_path=llvm_dis_path,
+            llc_path=llc_path,
+            llvm_mc_path=llvm_mc_path,
+            env=scratch_env,
+        )
+        timings.update(osfx_timings)
+        commands.update(osfx_commands)
+        sizes.update(osfx_sizes)
+    else:
+        llc_cmd = build_llc_argv(
+            llc_path,
+            codegen_bc,
+            obj_path,
+            triple=triple,
+            cpu=cpu,
+            target=args.target,
+            cold_machine_outliner=args.cold_machine_outliner,
+        )
+        _, timings["llc"] = _run_timed("llc", llc_cmd, cwd=work_dir, env=scratch_env)
+        commands["llc"] = llc_cmd
     sizes["object"] = obj_path.stat().st_size
 
     kept_obj: pathlib.Path | None = None
@@ -1903,6 +2118,7 @@ def run_build(args: argparse.Namespace, *, repo_root: pathlib.Path = REPO_ROOT) 
         "optimize": OPTIMIZE_MODE,
         "cold_mode": args.cold_mode,
         "cold_machine_outliner": args.cold_machine_outliner,
+        "outliner_suffix": bool(args.outliner_suffix),
         "cold_frame_guard": args.cold_frame_guard,
         "cold_frame_max_alloca": args.cold_frame_max_alloca,
         "cold_frame_max_insns": args.cold_frame_max_insns,
@@ -1937,6 +2153,9 @@ def run_build(args: argparse.Namespace, *, repo_root: pathlib.Path = REPO_ROOT) 
             "opt_bc": str(opt_bc),
             "cooled_bc": str(cooled_bc) if cooled_bc is not None else None,
             "codegen_bc": str(codegen_bc),
+            "codegen_ll": str(ir_path) if ir_path is not None else None,
+            "asm": str(asm_path) if asm_path is not None else None,
+            "opt_asm": str(opt_asm_path) if opt_asm_path is not None else None,
             "object": str(obj_path),
             "kept_object": str(kept_obj) if kept_obj is not None else None,
             "binary": str(output_path) if output_path is not None else None,
@@ -1945,6 +2164,7 @@ def run_build(args: argparse.Namespace, *, repo_root: pathlib.Path = REPO_ROOT) 
         "sizes_bytes": sizes,
         "timings_s": timings,
         "data_size_passes": data_size_passes,
+        "outliner_suffix_summary": outliner_suffix_summary,
         "annotation": annotation,
         "commands": commands,
     }

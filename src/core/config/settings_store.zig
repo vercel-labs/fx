@@ -651,7 +651,7 @@ pub const Store = struct {
 
             const original_fingerprint = fingerprintOptional(existing);
             var arena_state = std.heap.ArenaAllocator.init(alloc);
-            defer mem_utils.deinit_arena(arena_state);
+            defer mem_utils.deinit_arena_ref(&arena_state);
             const arena = arena_state.allocator();
 
             var root = if (existing) |bytes|

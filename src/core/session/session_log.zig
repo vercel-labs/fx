@@ -916,7 +916,7 @@ fn replayConversationHistory(
     var turn = ConversationTurnBuilder.init(alloc);
     defer turn.deinit();
     var frame_arena = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(frame_arena);
+    defer mem_utils.deinit_arena_ref(&frame_arena);
     if (window.checkpoint_offset) |checkpoint_offset| {
         const frame = (try source.readAtLogOffset(frame_arena.allocator(), checkpoint_offset)) orelse return error.InvalidConversationFrame;
         const summary = try alloc.dupe(u8, frame.envelope.event.context_checkpoint.summary);
@@ -1114,7 +1114,7 @@ fn load_conversation_archive_from_source(
     var raw_turn_count: usize = 0;
     var compaction_count: usize = 0;
     var frame_arena = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(frame_arena);
+    defer mem_utils.deinit_arena_ref(&frame_arena);
     source.reset();
     while (true) {
         const frame = source.next(frame_arena.allocator()) catch |err| switch (err) {
@@ -1231,7 +1231,7 @@ const ConversationReplayScan = struct {
             window.prior_turn_count = 0;
             source.reset();
             var frame_arena = std.heap.ArenaAllocator.init(alloc);
-            defer mem_utils.deinit_arena(frame_arena);
+            defer mem_utils.deinit_arena_ref(&frame_arena);
             while (true) {
                 const frame = (try source.next(frame_arena.allocator())) orelse break;
                 if (frame.envelope.seq > window.coverage) break;
@@ -1258,7 +1258,7 @@ fn findConversationReplayWindow(
     var scan: ConversationReplayScan = .{};
     source.reset();
     var frame_arena = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(frame_arena);
+    defer mem_utils.deinit_arena_ref(&frame_arena);
     while (true) {
         const frame = source.next(frame_arena.allocator()) catch |err| switch (err) {
             error.TruncatedEventFrame => break,
