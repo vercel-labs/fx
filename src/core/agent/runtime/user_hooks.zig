@@ -399,6 +399,7 @@ pub const TurnHooks = struct {
                 debug_trace.logf("hooks", "dropped post-tool hooks for {s}: {t}; the tool's own output is kept", .{ call.name, err });
                 return null;
             };
+            if (call.executionProvenance() == .fx_local and call.carried_by == null and call.toolbox_lookup == null and call.mcp_permission == null and std.mem.eql(u8, call.name, "shell")) debug_trace.eventf("shell", "shell_hook_response_v1", .{}, "reconstructed=false", .{});
             var buffer = [_]hooks_engine.Field{
                 .{ .key = "tool_name", .value = .{ .string = tool.name } },
                 .{ .key = "tool_input", .value = .{ .json = input_json } },

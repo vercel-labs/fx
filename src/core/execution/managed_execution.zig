@@ -480,6 +480,7 @@ pub fn modelOutputDelta(
         .string => |value| value,
         else => return null,
     };
+    debug_trace.eventf("shell", "shell_result_parse_v1", .{}, "caller=output_delta format=json bytes={d}", .{output_delta.len});
     return try alloc.dupe(u8, output_delta);
 }
 

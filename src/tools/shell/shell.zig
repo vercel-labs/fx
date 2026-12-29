@@ -3035,6 +3035,7 @@ fn finishPreparedWithAccepted(
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return runtimeFailure(ctx, err);
     };
+    debug_trace.eventf("shell", "shell_result_format_v1", .{}, "format=json state={s} bytes={d} inexact={}", .{ snapshotStateName(prepared.snapshot.state), formatted.body.len, formatted.inexact });
     var body = formatted.body;
     errdefer ctx.allocator.free(body);
     const steering_yield = try noteSteeringYield(ctx, runtime, prepared, body, false);
@@ -3170,6 +3171,7 @@ fn finishPrepared(
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return .{ .failure = try ctx.allocator.dupe(u8, "shell result is unavailable") };
     };
+    debug_trace.eventf("shell", "shell_result_format_v1", .{}, "format=json state={s} bytes={d} inexact={}", .{ snapshotStateName(prepared.snapshot.state), formatted.body.len, formatted.inexact });
     var body = formatted.body;
     errdefer ctx.allocator.free(body);
     var yielded_for_steering = false;
