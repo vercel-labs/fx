@@ -114,6 +114,7 @@ export const allowlist: AllowRule[] = [
   rule("src/core/shared/self_exe.zig", "requireInstalledForTest", /debug_print/, "tests", "test diagnostics: the build message runs only in test builds"),
   rule("src/main.zig", "expectSignInPickerClosesFooterPanel", /debug_print/, "tests", "test diagnostics: names the panel and opener that failed, called only from test blocks"),
   rule("src/core/auth/google_oauth.zig", "waitSignInTransition", /debug_print/, "tests", "test diagnostics: a test helper names its timeout, called only from test blocks"),
+  rule("src/core/auth/command_helper.zig", "(?:expectHelperTrace|runCase)", /debug_print/, "tests", "test diagnostics: prints the helper probe output and trace slice when a test assertion fails, called only from test blocks"),
   rule("src/core/runner/vercel/stream.zig", "(?:checkConnect|expectOpenJobsDone|setupStep|expectEndedAtTotal)", /debug_print/, "tests", "test diagnostics: a V11 line prints only when a check or setup step fails"),
   rule("src/tools/shell/shell.zig", "(?:traceLineWith|decodeOrFail|expectSuccessText|startSteeredTty|expectState|caseFailsAfterStart|expectInvalidNulDecode)", /debug_print/, "tests", "test diagnostics: test helpers and test fixture methods, called only from test blocks"),
   rule("src/tools/web/url_policy.zig", "(?:expectReaderMatchesFetch|expectReaderLaws)", /debug_print/, "tests", "test diagnostics: names the URL that the reader and normalize disagree on, or that breaks a display law, called only from test blocks"),
