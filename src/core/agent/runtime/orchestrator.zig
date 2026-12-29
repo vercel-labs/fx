@@ -15498,7 +15498,7 @@ noinline fn setOpus55Fallback(fin: *TurnFinalizationGuard, job: *QueuedPrompt, c
     modelChangedForImages(img, fetched.*);
     fast.* = fast.* and fetched.supports_fast_mode;
     debug_trace.eventf("agent", "refusal_fallback", rr.trace_ctx, "attempt={d} from=anthropic/claude-opus-5.6 to=anthropic/claude-opus-5.5", .{rr.attempt()});
-    if (!rr.cancel_flag.load(.seq_cst)) fin.deps.pushWarningNotice(recovery_rules.refusal_fallback_notice) catch |err| debug_trace.logf("agent", "refusal fallback notice not shown err={s}", .{@errorName(err)});
+    if (!rr.cancel_flag.load(.seq_cst)) fin.deps.push_system_notice(fin.deps.ctx, recovery_rules.refusal_fallback_notice) catch |err| debug_trace.logf("agent", "refusal fallback notice not shown err={s}", .{@errorName(err)});
 }
 fn processQueuedPromptLoop(
     deps: *const AgentRuntimeDeps,
