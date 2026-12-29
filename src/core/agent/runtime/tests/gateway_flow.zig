@@ -21828,11 +21828,96 @@ test "processQueuedPrompt interactive fx_login preflight fails closed unless ret
     sp.noteFxLoginVerified(sp.authStamp(true, true));
 }
 
+test "processQueuedPrompt preflight refusal skips auto-compaction and disarms cache warmer" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const sp = @import("../../../auth/session_presence.zig");
+    const slt = @import("../../../auth/stored_login_testing.zig");
+    var home: slt.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    home.tmp.dir.createDir(t.io, ".fx", .fromMode(0o700)) catch {};
+    sp.noteFxLoginVerified(sp.authStamp(true, true));
+    defer sp.bumpAuthStamp(false);
+
+    // 1. Interactive OldFxLoginChanged past auto-compact threshold skips compaction (0 sends) and disarms warmer.
+    {
+        const completions = [_]FakeCompletion{
+            .{ .content = "MUST_NOT_COMPACT" },
+            .{ .content = "MUST_NOT_SEND" },
+        };
+        var gw = FakeGateway.init(alloc, &completions);
+        defer gw.deinit();
+        const model = "provider/automatic-compaction";
+        const overrides = [_]ModelCapabilityOverride{.{
+            .model = model,
+            .capabilities = .{ .context_window = 45_000 },
+        }};
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.available_capability_overrides = &overrides;
+        hooks.credential_refresh_error = error.OldFxLoginChanged;
+        const warmer = try cache_warmer.Warmer.create();
+        defer warmer.destroy();
+        warmer.state.armed = true;
+        hooks.cache_warmer = warmer;
+        var cont: std.atomic.Value(bool) = .init(false);
+        var fix = PromptFixture{};
+        hooks.cancel_on_need_user = &fix.cancel_flag;
+        var cfg = fix.config();
+        cfg.recovery_continue_flag = &cont;
+        var job = fix.job();
+        job.provider = .gateway;
+        job.model = @constCast(model);
+        job.credential_source = .fx_login;
+        job.api_key = @constCast("stale-tok");
+        job.account_id = null;
+        var history = [_]HistoryTurn{
+            .{ .assistant = .{
+                .user = .{ .text = @constCast("OLD_USER") },
+                .assistant = @constCast("OLD_ASSISTANT\n" ++ text_utils.repeat("h", 150_000)),
+            } },
+            .{ .assistant = .{
+                .user = .{ .text = @constCast("RECENT_USER") },
+                .assistant = @constCast("RECENT_ASSISTANT"),
+            } },
+        };
+        job.history = &history;
+        try runFakePrompt(&gw, &hooks, cfg, job);
+        try t.expectEqual(@as(usize, 0), gw.request_api_keys.items.len);
+        try t.expectEqual(@as(usize, 0), hooks.compaction_prefixes.items.len);
+        try t.expectEqualSlices(runtime_deps.CredentialRefreshMode, &.{.if_needed}, hooks.credential_refresh_modes.items);
+        try t.expect(hasSystemNotice(&hooks, credentials.older_fx_changed_login_message));
+        try t.expect(!warmer.state.armed);
+    }
+
+    // 2. Early-return preflight refusal disarms warmer before returning.
+    {
+        var gw = FakeGateway.init(alloc, &.{.{ .content = "MUST_NOT_SEND" }});
+        defer gw.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.credential_refresh_error = error.CredentialRefreshUnavailable;
+        const warmer = try cache_warmer.Warmer.create();
+        defer warmer.destroy();
+        warmer.state.armed = true;
+        hooks.cache_warmer = warmer;
+        var fix = PromptFixture{};
+        var job = fix.job();
+        job.provider = .gateway;
+        job.credential_source = .fx_login;
+        job.api_key = @constCast("stale-tok");
+        try t.expectError(error.CredentialRefreshUnavailable, runFakePrompt(&gw, &hooks, fix.config(), job));
+        try t.expectEqual(@as(usize, 0), gw.request_api_keys.items.len);
+        try t.expect(!warmer.state.armed);
+    }
+}
+
 test "fuzz fx_login preflight refusal transitions across OldFxLoginChanged, refresh_retired, save, logout, and manual delete" {
     const t = std.testing;
     const sp = @import("../../../auth/session_presence.zig");
     const slt = @import("../../../auth/stored_login_testing.zig");
-    const seed: u64 = 0x6047_a11c_e001;
+    const seed: u64 = 0x2026_a11c_e001;
     var prng: std.Random.DefaultPrng = .init(seed);
     const rng = prng.random();
     var home: slt.StoredLoginHome = undefined;

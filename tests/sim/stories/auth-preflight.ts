@@ -14,9 +14,11 @@ export default [{
     fx.model.says("MUST_NOT_SEND_DEL");
     await fx.open();
     await fx.type("Delete the login file.");
-    await fx.shows("Request failed|unavailable|MUST_NOT_SEND_DEL", 60);
+    const shown = await fx.shows("credential refresh unavailable|MUST_NOT_SEND_DEL", 60);
     await fx.look();
     const screen = await fx.screen();
+    check.way("turn reached a visible outcome", shown);
+    check.result("shows credential refresh unavailable", screen.includes("credential refresh unavailable"));
     check.result("step 2 was never sent", fx.count("model.request") === 1);
     check.way("reply from step 2 never appeared", !screen.includes("MUST_NOT_SEND_DEL"));
     check.way("preflight refused unavailable", fx.timeline.some((e) => e.log?.includes("outcome=refused_unavailable")));
@@ -42,11 +44,13 @@ export default [{
     fx.model.says("MUST_NOT_SEND_OLD");
     await fx.open();
     await fx.type("Replace the login file.");
-    await fx.shows("An older fx changed the login|MUST_NOT_SEND_OLD", 60);
+    const shown = await fx.shows("An older fx changed the login|MUST_NOT_SEND_OLD", 60);
     await fx.look();
     const screen = await fx.screen();
+    check.way("turn reached a visible outcome", shown);
     check.result("step 2 was never sent", fx.count("model.request") === 1);
     check.way("waits for account confirmation", screen.includes("An older fx changed the login. Confirm your account to continue."));
     check.way("reply from step 2 never appeared", !screen.includes("MUST_NOT_SEND_OLD"));
+    check.way("preflight refused old login", fx.timeline.some((e) => e.log?.includes("outcome=refused_old_login")));
   },
 }] satisfies Story[];

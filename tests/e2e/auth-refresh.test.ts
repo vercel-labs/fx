@@ -4245,6 +4245,8 @@ describe("fx_login cross-process logout revalidation", () => {
       expect(calls, diag).toBe(1);
       expect(gateway.requests.map((r) => bearer(r.headers)), diag).toEqual(["tok-ask-a1"]);
       expect(res.code, diag).not.toBe(0);
+      expect(res.stderr, diag).toContain("old fx login changed");
+      expect(readFileSync(trace, "utf8"), diag).toContain("outcome=refused_old_login");
       expect(res.stdout, diag).not.toContain("MUST_NOT_SEND_ASK_V1");
     } finally {
       gateway.stop();

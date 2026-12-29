@@ -16561,6 +16561,7 @@ fn processQueuedPromptLoop(
             // failing on preflight when a login was retired or another account
             // signed in.
             const interactive_fx_login = job.credential_source == .fx_login and request_recovery.canAskUser();
+            if (comptime cache_warming_built) if (preflight_refusal != .none) if (deps.cache_warmer) |warmer| warmer.disarm("request");
             switch (preflight_refusal) {
                 .none => {},
                 .google_no_active_account => return error.GoogleNoActiveAccount,
@@ -16951,7 +16952,7 @@ fn processQueuedPromptLoop(
                         return error.ContextCapacityExceeded;
                     },
                 };
-                const wants_compaction = has_new_compactable_context and next_compaction == .compact;
+                const wants_compaction = preflight_refusal == .none and has_new_compactable_context and next_compaction == .compact;
                 if (!wants_compaction) compaction_headway = compaction_headway.sent(measured_request_cost.estimated_input_tokens);
                 {
                     var prior_input_buf: [20]u8 = undefined;

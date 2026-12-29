@@ -183,6 +183,7 @@ pub noinline fn bumpAuthStamp(refresh_retired: bool) void {
     const io = io_mod.getIo();
     var dir = openProfileDir(io_mod.homeDir() orelse return) orelse return;
     defer dir.close(io);
+    // Missing file or read-only dir leaves retirement absent (fails closed).
     if (!refresh_retired) dir.deleteFile(io, "fx-refresh-retired") catch {};
     for ([2]?[]const u8{ "auth-stamp", if (refresh_retired) "fx-refresh-retired" else null }) |maybe| {
         const name = maybe orelse continue;

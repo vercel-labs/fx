@@ -19175,6 +19175,7 @@ tmuxTest(
         (p) => p.includes("Request failed") || p.includes("unavailable") || p.includes("MUST_NOT_SEND_MANUAL_DEL"),
         TIMEOUT,
       );
+      expect(pane, `trace=${tracePath}`).toContain("credential refresh unavailable");
       expect(pane, `trace=${tracePath}`).not.toContain("MUST_NOT_SEND_MANUAL_DEL");
       expect(calls, `trace=${tracePath}`).toBe(1);
       expect(gateway.requests.map((r) => r.headers.get("authorization")), `trace=${tracePath}`).toEqual(["Bearer tok-a-del"]);
@@ -19189,7 +19190,7 @@ tmuxTest(
 tmuxTest(
   "fx_login TUI fixed-seed fuzz across manual delete, v1 replacement, and fx logout",
   async () => {
-    const SEED = 0x6047_0005;
+    const SEED = 0x2026_1001;
     const rng = seededRandom(SEED);
     const ops = ["manual_delete", "v1_replace_other", "fx_logout", "keep"] as const;
     const steps: string[] = [];
