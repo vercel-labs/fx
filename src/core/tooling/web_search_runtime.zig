@@ -82,32 +82,38 @@ const Rejected = enum {
 /// of what it is configured with").
 fn OwnedText(comptime capacity: usize) type {
     return struct {
-        bytes: [capacity]u8 = @splat(0),
+        const Self = @This();
+
+        bytes: [capacity]u8 = undefined,
         len: usize = 0,
 
-        fn slice(self: *const @This()) []const u8 {
+        fn initInto(self: *Self) void {
+            self.len = 0;
+        }
+
+        fn slice(self: *const Self) []const u8 {
             return self.bytes[0..self.len];
         }
 
-        /// Copies `value`, or clears the buffer and returns which value was
-        /// refused when it does not fit, so the runtime can fail the next
-        /// search with a message instead of sending none. Zeroes the whole
-        /// buffer either way, so no earlier secret stays behind a shorter
-        /// value.
-        fn set(self: *@This(), value: []const u8, which: Rejected) ?Rejected {
+        /// Copies `value`, or clears the active prefix and returns which value
+        /// was refused when it does not fit, so the runtime can fail the next
+        /// search with a message instead of sending none. Zeroes the previous
+        /// `0..len` slice with `secureZero` before overwriting `len`, so no
+        /// earlier secret stays behind a shorter value and trailing bytes
+        /// remain untouched.
+        fn set(self: *Self, value: []const u8, which: Rejected) ?Rejected {
+            self.clear();
             if (value.len > capacity) {
-                self.clear();
                 debug_trace.logf("web_search", "configured {s} too long bytes={d} cleared", .{ which.name(), value.len });
                 return which;
             }
-            std.crypto.secureZero(u8, &self.bytes);
-            @memcpy(self.bytes[0..value.len], value);
+            if (value.len > 0) @memcpy(self.bytes[0..value.len], value);
             self.len = value.len;
             return null;
         }
 
-        fn clear(self: *@This()) void {
-            std.crypto.secureZero(u8, &self.bytes);
+        fn clear(self: *Self) void {
+            if (self.len > 0) std.crypto.secureZero(u8, self.bytes[0..self.len]);
             self.len = 0;
         }
     };
@@ -162,23 +168,39 @@ pub const Runtime = struct {
     rejected: ?Rejected = null,
 
     pub fn init(config: Config) Runtime {
-        var runtime = Runtime{
-            .provider = config.provider,
-            .clock = config.clock,
-            .policy = config.policy orelse if (config.provider) |provider| provider.policy else .{},
-            .credential_source = config.credential_source,
-            .gateway_retry_count = config.gateway_retry_count,
-        };
-        // No lock: nothing else can see the runtime before `init` returns.
-        var rejected: ?Rejected = null;
-        if (runtime.api_key_text.set(config.api_key, .api_key)) |which| rejected = which;
-        if (config.gateway_team) |team| {
-            if (runtime.gateway_team_text.set(team, .gateway_team)) |which| rejected = which;
+        var self: Runtime = undefined;
+        self.initInto(config);
+        return self;
+    }
+
+    /// Initializes uninitialized storage in place, avoiding materializing the
+    /// fixed-size `OwnedText` buffers in a static template.
+    pub fn initInto(self: *Runtime, config: Config) void {
+        comptime {
+            if (@typeInfo(Runtime).@"struct".field_names.len != 12) {
+                @compileError("update Runtime.initInto for the changed field set");
+            }
         }
-        if (runtime.worker_model_text.set(config.worker_model, .worker_model)) |which| rejected = which;
-        if (runtime.gateway_chat_url_text.set(config.gateway_chat_url, .gateway_chat_url)) |which| rejected = which;
-        runtime.rejected = rejected;
-        return runtime;
+        self.provider = config.provider;
+        self.clock = config.clock;
+        self.policy = config.policy orelse if (config.provider) |provider| provider.policy else .{};
+        self.credential_source = config.credential_source;
+        self.gateway_retry_count = config.gateway_retry_count;
+        self.config_mutex = .init;
+        self.fallback_cancel_flag = std.atomic.Value(bool).init(false);
+        self.api_key_text.initInto();
+        self.gateway_team_text.initInto();
+        self.worker_model_text.initInto();
+        self.gateway_chat_url_text.initInto();
+        // No lock: nothing else can see the runtime before `initInto` returns.
+        var rejected: ?Rejected = null;
+        if (self.api_key_text.set(config.api_key, .api_key)) |which| rejected = which;
+        if (config.gateway_team) |team| {
+            if (self.gateway_team_text.set(team, .gateway_team)) |which| rejected = which;
+        }
+        if (self.worker_model_text.set(config.worker_model, .worker_model)) |which| rejected = which;
+        if (self.gateway_chat_url_text.set(config.gateway_chat_url, .gateway_chat_url)) |which| rejected = which;
+        self.rejected = rejected;
     }
 
     /// Zeroes what it sent. Called when no other thread uses the runtime.

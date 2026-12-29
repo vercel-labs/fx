@@ -70,7 +70,13 @@ const SpecResult = union(enum) {
 const InvokeMode = enum {
     writer,
     alloc,
+    append,
     buf,
+};
+
+const AppendTarget = struct {
+    list: *std.ArrayList(u8),
+    alloc: Allocator,
 };
 
 pub inline fn print(writer: *std.Io.Writer, comptime fmt: []const u8, args: anytype) std.Io.Writer.Error!void {
@@ -81,6 +87,10 @@ pub inline fn allocPrint(alloc: Allocator, comptime fmt: []const u8, args: anyty
     return invoke(.alloc, alloc, fmt, args);
 }
 
+pub inline fn appendPrint(list: *std.ArrayList(u8), alloc: Allocator, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
+    return invoke(.append, AppendTarget{ .list = list, .alloc = alloc }, fmt, args);
+}
+
 pub inline fn bufPrint(buf: []u8, comptime fmt: []const u8, args: anytype) BufPrintError![]u8 {
     return invoke(.buf, buf, fmt, args);
 }
@@ -89,6 +99,7 @@ fn invokeReturnType(comptime mode: InvokeMode) type {
     return switch (mode) {
         .writer => std.Io.Writer.Error!void,
         .alloc => Allocator.Error![]u8,
+        .append => Allocator.Error!void,
         .buf => BufPrintError![]u8,
     };
 }
@@ -148,6 +159,7 @@ inline fn dispatchFormat(comptime mode: InvokeMode, target: anytype, tmpl: [*:0]
     return switch (mode) {
         .writer => formatInto(target, tmpl, words),
         .alloc => allocFormat(target, tmpl, words),
+        .append => appendFormat(target.list, target.alloc, tmpl, words),
         .buf => bufFormat(target, tmpl, words),
     };
 }
@@ -164,6 +176,14 @@ noinline fn allocFormat(alloc: Allocator, tmpl: [*:0]const u8, words: [*]const u
     errdefer out.deinit();
     formatInto(&out.writer, tmpl, words) catch return error.OutOfMemory;
     return out.toOwnedSlice();
+}
+
+noinline fn appendFormat(list: *std.ArrayList(u8), alloc: Allocator, tmpl: [*:0]const u8, words: [*]const u64) Allocator.Error!void {
+    const start_len = list.items.len;
+    var out: std.Io.Writer.Allocating = .fromArrayList(alloc, list);
+    defer list.* = out.toArrayList();
+    errdefer out.writer.end = start_len;
+    formatInto(&out.writer, tmpl, words) catch return error.OutOfMemory;
 }
 
 noinline fn bufFormat(buf: []u8, tmpl: [*:0]const u8, words: [*]const u64) BufPrintError![]u8 {
@@ -760,6 +780,35 @@ test "fmt_rt propagates allocation failure and fixed-writer overflow" {
     var tiny: [4]u8 = undefined;
     var w: std.Io.Writer = .fixed(&tiny);
     try std.testing.expectError(error.WriteFailed, print(&w, "hello {d}", .{@as(u32, 1)}));
+}
+
+test "fmt_rt.appendPrint appends to existing list and preserves it on allocation failure" {
+    const alloc = std.testing.allocator;
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(alloc);
+
+    try list.appendSlice(alloc, "prefix:");
+    try appendPrint(&list, alloc, "", .{});
+    try appendPrint(&list, alloc, " lit", .{});
+    try appendPrint(&list, alloc, " {s}={d} {c}{x:0>4}", .{ "k", @as(i32, -7), @as(u8, 'x'), @as(u16, 0x2a) });
+    try std.testing.expectEqualStrings("prefix: lit k=-7 x002a", list.items);
+
+    const Check = struct {
+        fn run(a: Allocator) !void {
+            var buf: std.ArrayList(u8) = .empty;
+            defer buf.deinit(a);
+            try buf.appendSlice(a, "prefix:");
+            const chunk = "0123456789abcdef";
+            const tail = chunk ++ chunk ++ chunk ++ chunk ++ chunk ++ chunk ++ chunk ++ chunk;
+            appendPrint(&buf, a, " head {s} {d}", .{ tail, @as(u32, 99) }) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                try std.testing.expectEqualStrings("prefix:", buf.items);
+                return err;
+            };
+            try std.testing.expectEqualStrings("prefix: head " ++ tail ++ " 99", buf.items);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(alloc, Check.run, .{});
 }
 
 test "fmt_rt rejects unsupported specifiers, types, options, and malformed templates at comptime" {
