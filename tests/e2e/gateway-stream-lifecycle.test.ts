@@ -22060,13 +22060,43 @@ function waitForFileCreated(dir: string, name: string, watchers: Set<FSWatcher>,
   });
 }
 
-test("parent shell timed yield stays pinned across concurrent subagent stop and commit", async () => {
-  const root = createFixtureRoot("yield-stop-pin");
+interface YieldPinCase {
+  prefix: string;
+  command: string;
+  yieldTimeMs: number;
+  force: boolean;
+  stopWhileHeld: boolean;
+}
+
+function makeGate(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+function awaitGate(gate: Promise<void>, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const finish = () => {
+      signal.removeEventListener("abort", finish);
+      resolve();
+    };
+    signal.addEventListener("abort", finish, { once: true });
+    gate.then(finish);
+  });
+}
+
+async function runYieldPinCase(opts: YieldPinCase): Promise<void> {
+  const root = createFixtureRoot(opts.prefix);
   const tracePath = join(root.root, "trace.log");
   const heldPath = join(root.root, "yield-held");
   const releasePath = join(root.root, "yield-release");
   const watchers = new Set<FSWatcher>();
   const abort = new AbortController();
+  const returnGate = makeGate();
+  const stopGate = makeGate();
   const ev = "event=execution.entry.";
   let heldObserved = false;
   let childStopState = "";
@@ -22077,19 +22107,36 @@ test("parent shell timed yield stays pinned across concurrent subagent stop and 
       if (isSubagentRequest(body, "worker")) {
         if (hasCurrentToolResult(body, "child-stop")) {
           childStopState = shellResult(body, "child-stop").state ?? "";
-          beforeRelease = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
-          writeFileSync(releasePath, "go");
+          if (opts.stopWhileHeld) {
+            beforeRelease = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+            writeFileSync(releasePath, "go");
+          }
+          stopGate.resolve();
           return fakeGatewayFinalText("WORKER-DONE");
         }
         const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(15_000)]);
         await waitForFileCreated(root.root, "yield-held", watchers, signal);
         heldObserved = existsSync(heldPath);
+        if (!opts.stopWhileHeld) {
+          beforeRelease = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+          writeFileSync(releasePath, "go");
+          await awaitGate(returnGate.promise, signal);
+        }
         return fakeGatewayToolCall("child-stop", "shell", {
-          request: { action: "stop", session_id: "shell-1", force: true },
+          request: { action: "stop", session_id: "shell-1", force: opts.force },
         });
       }
-      if (hasToolResultAnywhere(body, "main-run")) return fakeGatewayFinalText("MAIN-DONE");
-      if (hasToolResultAnywhere(body, "main-spawn")) return pairedShellRun("main-run", "exec sleep 60", 1);
+      if (hasToolResultAnywhere(body, "main-run")) {
+        if (!opts.stopWhileHeld) {
+          returnGate.resolve();
+          const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(15_000)]);
+          await awaitGate(stopGate.promise, signal);
+        }
+        return fakeGatewayFinalText("MAIN-DONE");
+      }
+      if (hasToolResultAnywhere(body, "main-spawn")) {
+        return pairedShellRun("main-run", opts.command, opts.yieldTimeMs);
+      }
       return fakeGatewayToolCall("main-spawn", "subagent", {
         request: { action: "message", agent: "worker", message: "Stop shell-1 once held.", report: "never" },
       });
@@ -22110,26 +22157,40 @@ test("parent shell timed yield stays pinned across concurrent subagent stop and 
       },
     });
     const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
-    const ctx = `code=${result.code} signal=${result.signal} trace=${tracePath}\n` +
+    const ctx =
+      `case=${JSON.stringify(opts)} code=${result.code} signal=${result.signal} trace=${tracePath}\n` +
       `stderr=${result.stderr}\nstdout=${result.stdout}\ntrace=${trace}`;
     expect(heldObserved, ctx).toBe(true);
     expect(childStopState, ctx).toBe("stopped");
     expect(result.timedOut, ctx).toBe(false);
     expect(result.signal, ctx).toBeNull();
-    expect(result.code, ctx).toBe(1);
     expect(/panic|segmentation|reached unreachable/i.test(result.stderr), ctx).toBe(false);
-    expect(parseAskJson(result.stdout), ctx).toMatchObject({ exit_code: 1, error: "UnknownReservation" });
+    if (opts.stopWhileHeld) {
+      expect(result.code, ctx).toBe(1);
+      expect(parseAskJson(result.stdout), ctx).toMatchObject({ exit_code: 1, error: "UnknownReservation" });
+    } else {
+      expect(result.code, ctx).toBe(0);
+    }
     const destroyedBefore = /execution\.entry\.(released v=1 id=shell-1 [^\n]*destroy=true|destroyed v=1 id=shell-1\b)/;
-    expect(destroyedBefore.test(beforeRelease), ctx).toBe(false);
     expect(beforeRelease, ctx).toContain(`${ev}admitted v=1 id=shell-1 created=true active_operations=1`);
     expect(beforeRelease, ctx).toContain(`${ev}released v=1 id=shell-1 active_operations=0 pending_delete=false`);
-    expect(beforeRelease, ctx).toMatch(/execution\.entry\.delete_marked v=1 id=shell-1 active_operations=[1-9]\d*/);
-    expect(beforeRelease, ctx).toMatch(/execution\.entry\.released v=1 id=shell-1 [^\n]*pending_delete=true/);
-    const tail = trace.slice(beforeRelease.length);
-    const finalRel = `${ev}released v=1 id=shell-1 active_operations=0 pending_delete=true destroy=true`;
-    const finalRelease = tail.indexOf(finalRel);
-    expect(finalRelease, ctx).toBeGreaterThanOrEqual(0);
-    expect(tail.indexOf(`${ev}destroyed v=1 id=shell-1`), ctx).toBeGreaterThan(finalRelease);
+    expect(trace, ctx).not.toMatch(/execution\.entry\.admitted [^\n]*active_operations=0\b/);
+    if (opts.stopWhileHeld) {
+      expect(destroyedBefore.test(beforeRelease), ctx).toBe(false);
+      expect(beforeRelease, ctx).toMatch(/execution\.entry\.delete_marked v=1 id=shell-1 active_operations=[1-9]\d*/);
+      expect(beforeRelease, ctx).toMatch(/execution\.entry\.released v=1 id=shell-1 [^\n]*pending_delete=true/);
+      const tail = trace.slice(beforeRelease.length);
+      const finalRel = `${ev}released v=1 id=shell-1 active_operations=0 pending_delete=true destroy=true`;
+      const finalRelease = tail.indexOf(finalRel);
+      expect(finalRelease, ctx).toBeGreaterThanOrEqual(0);
+      expect(destroyedBefore.test(tail.slice(0, finalRelease)), ctx).toBe(false);
+      expect(tail.indexOf(`${ev}destroyed v=1 id=shell-1`), ctx).toBeGreaterThan(finalRelease);
+    } else {
+      // Once main-run commits running, stopping retains a tombstone rather than live-destroying the entry.
+      expect(destroyedBefore.test(trace), ctx).toBe(false);
+      expect(trace, ctx).not.toContain(`${ev}delete_marked v=1 id=shell-1`);
+      expect(trace, ctx).not.toMatch(/execution\.entry\.released v=1 id=shell-1 [^\n]*pending_delete=true/);
+    }
   } finally {
     // Best-effort unblock of timed yield hold before teardown so fx cannot stall.
     try { writeFileSync(releasePath, "go"); } catch {}
@@ -22138,7 +22199,38 @@ test("parent shell timed yield stays pinned across concurrent subagent stop and 
     await gateway.stop();
     rmSync(root.root, { recursive: true, force: true });
   }
+}
+
+test("parent shell timed yield stays pinned across concurrent subagent stop and commit", async () => {
+  await runYieldPinCase({
+    prefix: "yield-stop-pin",
+    command: "exec sleep 60",
+    yieldTimeMs: 1,
+    force: true,
+    stopWhileHeld: true,
+  });
 }, 45_000);
+
+test("parent shell timed yield fixed-seed randomized trials preserve admission pinning", async () => {
+  let state = 0x5eedc0de >>> 0;
+  const nextU32 = () => {
+    state ^= (state << 13) >>> 0;
+    state ^= state >>> 17;
+    state ^= (state << 5) >>> 0;
+    return state >>> 0;
+  };
+  const commands = ["exec sleep 60", "exec sleep 45", "printf ready; exec sleep 60"] as const;
+  const yields = [1, 5, 15, 25] as const;
+  for (let i = 0; i < 6; i += 1) {
+    await runYieldPinCase({
+      prefix: `yield-stop-pin-rand-${i}`,
+      command: commands[nextU32() % commands.length]!,
+      yieldTimeMs: yields[nextU32() % yields.length]!,
+      force: (nextU32() & 1) === 1,
+      stopWhileHeld: (nextU32() & 1) === 1,
+    });
+  }
+}, 120_000);
 
 async function runIdleQuietRelayReportCase(report: "never" | "final" | "every_turn") {
   const root = createFixtureRoot(`quiet-relay-${report}`);
