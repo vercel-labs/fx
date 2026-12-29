@@ -1087,8 +1087,8 @@ const AskContext = struct {
     recovery_retry_budget_ms: u64 = recovery_policy.retryBudgetFromValue(null),
     retry_budget_exhausted: bool = false,
 
-    fn init(alloc: Allocator, cfg: Config, deps: RunDeps, workspace_root: []const u8) AskContext {
-        var self: AskContext = .{
+    noinline fn initInto(self: *AskContext, alloc: Allocator, cfg: Config, deps: RunDeps, workspace_root: []const u8) void {
+        self.* = .{
             .alloc = alloc,
             .cfg = cfg,
             .deps = deps,
@@ -1111,6 +1111,11 @@ const AskContext = struct {
         self.web_search_runtime.initInto(.{
             .provider = cfg.provider_set.gateway.fx_search.?,
         });
+    }
+
+    fn init(alloc: Allocator, cfg: Config, deps: RunDeps, workspace_root: []const u8) AskContext {
+        var self: AskContext = undefined;
+        self.initInto(alloc, cfg, deps, workspace_root);
         return self;
     }
 
@@ -2434,14 +2439,21 @@ const AskExitScope = struct {
     context_history: ?[]types.HistoryTurn = null,
     title_task: ?*session_title_generation.Task = null,
     toolbox_arena_state: ?*std.heap.ArenaAllocator = null,
+    end_paste_mode: bool = false,
+    settle_open_paste_at_exit: bool = false,
 
     noinline fn release(self: *const AskExitScope) void {
+        // Registered after `defer scope.release()`, so these run first in
+        // reverse LIFO order; settle before turning paste mode off so the shell
+        // gets no rest of a paste fx read part of.
+        if (self.settle_open_paste_at_exit) ask_presentation.settleOpenPasteAtExit();
+        if (self.end_paste_mode) ask_presentation.endPasteMode();
         // Before anything goes: a command's request and a subagent read the
         // run's state.
         if (self.ctx) |c| c.endWorkBesideRun();
         // Next: it reads with the run's startup transport.
         if (self.startup_read) |read| read.deinit();
-        if (self.toolbox_arena_state) |arena| mem_utils.deinit_arena(arena.*);
+        if (self.toolbox_arena_state) |arena| mem_utils.deinit_arena_ref(arena);
         if (self.title_task) |task| completeAskTitleTask(self.ctx.?, task);
         if (self.context_history) |h| types.freeHistoryTurnSlice(self.alloc, h);
         if (self.tool_projection) |proj| proj.deinit(self.alloc);
@@ -2655,7 +2667,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     // The presenter outlives the context, so the context joins every subagent before the presenter is freed.
     var presenter: ?ask_presentation.Runtime = null;
     scope.presenter = &presenter;
-    var ctx = AskContext.init(alloc, cfg, options.deps, startup.workspace_root);
+    var ctx: AskContext = undefined;
+    ctx.initInto(alloc, cfg, options.deps, startup.workspace_root);
     scope.ctx = &ctx;
     ctx.use_process_interrupt_flag = options.deps.install_headless_interrupt;
     try ctx.checkCancellation();
@@ -2792,10 +2805,10 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     }
     ask_presentation.paste_marks.resetForRun();
     const run_paste_mode = beginRunPasteMode();
-    defer if (run_paste_mode) ask_presentation.endPasteMode();
+    scope.end_paste_mode = run_paste_mode;
     // Before the mode goes off: the shell gets no rest of a paste fx read
     // part of.
-    defer if (run_paste_mode) ask_presentation.settleOpenPasteAtExit();
+    scope.settle_open_paste_at_exit = run_paste_mode;
     if (options.output_mode.isTerminal()) {
         presenter = ask_presentation.Runtime.init(alloc, .{
             .model = ctx.model,
@@ -4390,7 +4403,7 @@ fn rememberMcpTool(ctx: *AskContext, call: ToolCall) !void {
     const h = ctx.mcp_host orelse return;
     if (!toolbox.isCall(call.name) and !types.isMcpToolName(call.name)) return;
     var scratch = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer mem_utils.deinit_arena(scratch);
+    defer mem_utils.deinit_arena_ref(&scratch);
     const alias = try toolbox.mcpToolTarget(scratch.allocator(), call.name, call.arguments_json) orelse return;
     const identity = try h.catalog.toolIdentity(scratch.allocator(), alias) orelse return;
     try ctx.tool_identities.remember(ctx.alloc, session, alias, identity);
@@ -4444,7 +4457,7 @@ fn executeToolCallAuthorized(
 /// batch, so only this thread writes the break; other calls touch no state.
 fn markQuestionBreak(ctx: *AskContext, call_allocator: Allocator, call: ToolCall) !void {
     var scratch_state = std.heap.ArenaAllocator.init(call_allocator);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const carried = try toolbox.carriedCall(scratch_state.allocator(), call.name, call.arguments_json);
     const ran_name = if (carried) |carried_call| carried_call.name else call.name;
     if (!std.mem.eql(u8, ran_name, types.user_question_tool_name)) return;
@@ -4581,7 +4594,7 @@ fn appendToolCallRecord(
     defer ctx.tool_call_records_mutex.unlock(io_mod.getIo());
 
     var scratch_state = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
     // A toolbox run reports the tool that ran, with that tool's arguments, so
     // a script reading the JSON sees mcp_linear_create_issue, or shell and its
@@ -5243,7 +5256,7 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (ctx.output_mode.isTerminal()) {
         var scratch = std.heap.ArenaAllocator.init(ctx.alloc);
-        defer mem_utils.deinit_arena(scratch);
+        defer mem_utils.deinit_arena_ref(&scratch);
         try ctx.presenter.?.pushToolLifecycle(try withMcpEventName(ctx, scratch.allocator(), event));
     }
     switch (event) {
@@ -5374,7 +5387,7 @@ fn formatStreamStartTarget(
     display_target: ?[]const u8,
 ) ![]const u8 {
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const resolved = try resolveStreamTargetInWorkspace(
         scratch_state.allocator(),
         tool_registry,
@@ -5395,7 +5408,7 @@ fn formatStreamStartTarget(
 fn emitToolStartStreamEvent(ctx: *AskContext, started: anytype, started_ms: i64) !void {
     if (!try markPendingToolStreamStarted(ctx, started.id.call_id)) return;
     var target_arena = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer mem_utils.deinit_arena(target_arena);
+    defer mem_utils.deinit_arena_ref(&target_arena);
     // The lifecycle's arguments are already masked (`startToolVisibleLifecycle`),
     // and a call whose arguments did not read shows none, as its record does.
     const arguments_json: ?[]const u8 = if (started.argument_integrity != .valid)
@@ -6050,7 +6063,7 @@ fn emitCommandStatusEvent(ctx: *AskContext, call_id: []const u8, text: []const u
 /// for approval.
 fn reportUnapprovedMcpServers(ctx: *AskContext, h: *mcp_host.Host) !void {
     var arena: std.heap.ArenaAllocator = .init(ctx.alloc);
-    defer mem_utils.deinit_arena(arena);
+    defer mem_utils.deinit_arena_ref(&arena);
     for (try h.notesCopy(arena.allocator())) |note| {
         try ctx.writeStderr("note: ");
         try ctx.writeStderr(note);
@@ -7167,7 +7180,7 @@ noinline fn formatCliPermissionPrompt(
     review: ?*const diff_mod.FileReview,
 ) !void {
     var mask_arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(mask_arena_state);
+    defer mem_utils.deinit_arena_ref(&mask_arena_state);
     const mask_arena = mask_arena_state.allocator();
 
     try w.writeAll("fx wants to run:\n");
