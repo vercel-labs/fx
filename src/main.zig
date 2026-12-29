@@ -34525,7 +34525,6 @@ const InlineWaitFx = struct {
             if (r.row == 0 or r.row > self.app.shell.layout.content_bottom or r.source == .block_separator) continue;
             if (r.source != .entry) return null;
             const e = r.source.entry;
-            if (e.entry_class == .system_notice or e.entry_class == .error_notice or e.entry_class == .context_notice) continue;
             if (e.entry_class != .turn_summary) return null;
             if ((i > 1 and prov[i - 2].source == .entry and prov[i - 2].source.entry.entry_id == e.entry_id) or (i < prov.len and prov[i].source == .entry and prov[i].source.entry.entry_id == e.entry_id)) return null;
             return r.row;
@@ -34771,4 +34770,73 @@ test "inline idle wait fuzz: fixed seed preserves single-row width, constant hei
         }
         try std.testing.expect(!fx.app.shell.shimmer_is_overlay);
     }
+}
+
+test "inline idle wait floats below post-turn notices with real Ctrl+O order" {
+    const alloc = std.testing.allocator;
+    const summary = "  Ran 2 commands · 1s";
+    var fx: InlineWaitFx = .{};
+    try fx.init(alloc, 120, 24);
+    defer fx.deinit(alloc);
+    defer fx.app.main_agent.approval_prompt.clear(alloc);
+    _ = try fx.app.shell.appendRawTranscriptEntryClassified(alloc, summary, .turn_summary);
+    try fx.app.writeDomainNotice(.{ .topic = "sys", .tone = .neutral, .body = "first\n   \n" }, true);
+    try fx.app.writeDomainNotice(.{ .topic = "err", .tone = .@"error", .body = "err1\nerr2" }, true);
+    try fx.seedHistory(alloc, 0);
+    const a1 = try fx.addChild("a1", true);
+    try flushFrameForTest(&fx.app);
+
+    const f0 = fx.app.shell.committed_frame_layout.footer_area;
+    try std.testing.expectEqualStrings("", try fx.row(f0.top - 1));
+    const w0 = f0.top - 2;
+    const wr0 = try fx.row(w0);
+    try std.testing.expect((std.mem.startsWith(u8, wr0, "• Waiting on 1 subagent (") or std.mem.startsWith(u8, wr0, "  Waiting on 1 subagent (")) and std.mem.endsWith(u8, wr0, ") · Ran 2 commands · 1s"));
+    for ([_]struct { u16, []const u8 }{ .{ w0 - 1, "" }, .{ w0 - 2, "err2" }, .{ w0 - 3, "err1" }, .{ w0 - 4, "" }, .{ w0 - 5, "first" } }) |rc| {
+        const line = try fx.row(rc[0]);
+        if (rc[1].len == 0) try std.testing.expectEqualStrings("", line) else try std.testing.expect(std.mem.find(u8, line, rc[1]) != null);
+    }
+    const ents = fx.app.shell.notebook.entries.items;
+    try std.testing.expect(ents[0] == .raw_bytes and ents[0].raw_bytes.class == .turn_summary and ents[1] == .semantic_notice and ents[2] == .semantic_notice);
+    var src = try fx.app.shell.prepareTranscriptSource(alloc, null);
+    defer src.deinit(alloc);
+    try std.testing.expect(src.tail_kind == .turn_summary);
+
+    _ = try fx.drain3J();
+    try fx.app.writeDomainNotice(.{ .topic = "sys", .tone = .information, .body = "third" }, true);
+    try flushFrameForTest(&fx.app);
+    const w1 = fx.app.shell.committed_frame_layout.footer_area.top - 2;
+    try std.testing.expect(std.mem.find(u8, try fx.row(w1), "Waiting on 1 subagent") != null and (try fx.row(w1 + 1)).len == 0 and (try fx.row(w1 - 1)).len == 0 and std.mem.find(u8, try fx.row(w1 - 2), "third") != null);
+    try std.testing.expectEqual(@as(usize, 0), try fx.drain3J());
+
+    _ = try fx.app.main_agent.approval_prompt.syncRequest(alloc, .{ .label = "shell.run echo hi" });
+    fx.app.shell.render_requests.request(.modal);
+    try flushFrameForTest(&fx.app);
+    try fx.app.writeDomainNotice(.{ .topic = "sys", .tone = .neutral, .body = "during-modal" }, true);
+    try flushFrameForTest(&fx.app);
+    fx.app.main_agent.approval_prompt.clear(alloc);
+    fx.app.shell.render_requests.request(.modal);
+    try flushFrameForTest(&fx.app);
+    try std.testing.expectEqual(@as(usize, 0), try fx.drain3J());
+    const w2 = fx.app.shell.committed_frame_layout.footer_area.top - 2;
+    try std.testing.expect(std.mem.find(u8, try fx.row(w2), "Waiting on 1 subagent") != null and std.mem.find(u8, try fx.row(w2 - 2), "during-modal") != null);
+
+    a1.agent.worker.worker_processing = false;
+    try flushFrameForTest(&fx.app);
+    try std.testing.expectEqualStrings(summary, try fx.row(w2));
+    try std.testing.expect((try fx.row(w2 + 1)).len == 0 and try fx.drain3J() == 0);
+    fx.app.main_agent.stream.active = true;
+    try flushFrameForTest(&fx.app);
+    try std.testing.expectEqualStrings(summary, try fx.row(w2));
+    try std.testing.expect(w2 < fx.app.shell.committed_frame_layout.footer_area.top);
+
+    var tail_fx: InlineWaitFx = .{};
+    try tail_fx.init(alloc, 80, 12);
+    defer tail_fx.deinit(alloc);
+    const tid = try tail_fx.app.shell.appendRawTranscriptEntryClassified(alloc, "● ask_user_question\n", .tool_status);
+    try tail_fx.app.shell.notebook.command_output_blocks.append(alloc, .{ .total_lines = 1 });
+    try tail_fx.app.shell.notebook.command_output_blocks.items[0].lines.append(alloc, .{ .stream = .stdout, .text = try alloc.dupe(u8, "out"), .entry_id = tid, .terminated = true });
+    var ov_src = try tail_fx.app.shell.prepareTranscriptSource(alloc, null);
+    defer ov_src.deinit(alloc);
+    try std.testing.expectEqual(ov_src.tail_kind, .tool_status);
+    try std.testing.expect(std.mem.find(u8, ov_src.bytes, "out") != null);
 }

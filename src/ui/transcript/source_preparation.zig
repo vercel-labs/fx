@@ -1145,7 +1145,7 @@ pub fn renderCompactTranscriptBytesFromResumedPrefix(
         .covered = covered,
         .count = entries.len,
         .kept = memo.ids.items.len,
-        .boundary = boundary,
+        .boundary = frozen_prefix.projectionBoundary(entries),
         .focus = null,
         .kept_focus = if (covered > 0) memo.focus else null,
         .queued = queuedCalls(self),
@@ -1435,6 +1435,7 @@ fn prepareTranscriptSourceInternal(
     var replaceable_entry_start_byte: ?usize = null;
     var rendered_from_entries = false;
     var rendered_tail_kind: ?transcript_blocks.TranscriptBlockKind = null;
+    var rendered_last_kind: ?transcript_blocks.TranscriptBlockKind = null;
     // The frozen prefix this preparation resumed from, and the one it
     // captured. The capture replaces the slot only after the line index is
     // built from the old slot's lines.
@@ -1531,6 +1532,7 @@ fn prepareTranscriptSourceInternal(
             .tail_preview_max_rows = tail_preview_max_rows,
             .tail_block_previews = tail_block_previews,
             .read_only_tail_previews = self_read_only or (prefix_store != null and prefix_store.?.read_only),
+            .float_turn_summary = true,
         };
         var resumable_options = render_options;
         resumable_options.assistant_wrap_cache = if (prefix_store) |store|
@@ -1558,6 +1560,7 @@ fn prepareTranscriptSourceInternal(
         trailing_boundary_blank_rows = rendered.trailing_boundary_blank_rows;
         replaceable_entry_start_byte = rendered.target_entry_start_byte;
         rendered_tail_kind = rendered.tail_emitted_kind;
+        rendered_last_kind = rendered.last_emitted_kind;
         var tool_turn_floors: std.ArrayList(transcript_release.ToolTurnFloor) = .empty;
         errdefer tool_turn_floors.deinit(alloc);
         for (finality_nominations.items, 0..) |nomination, index| {
@@ -1639,11 +1642,14 @@ fn prepareTranscriptSourceInternal(
     }
 
     const tail_kind = if (rendered_from_entries)
-        rendered_tail_kind orelse transcript_blocks.compactTailVisibleBlockKindForProjection(
-            self.notebook.entries.items,
-            omitted_entry_id,
-            entry_actions,
-        )
+        rendered_tail_kind orelse if (rendered_last_kind == .turn_summary)
+            .turn_summary
+        else
+            transcript_blocks.compactTailVisibleBlockKindForProjection(
+                self.notebook.entries.items,
+                omitted_entry_id,
+                entry_actions,
+            )
     else
         transcript_blocks.compactTailVisibleBlockKindWithTail(
             self.notebook.entries.items,
@@ -1666,7 +1672,7 @@ fn prepareTranscriptSourceInternal(
     if (prefix_oracle and reusable_lines != null) {
         if (line_index) |*index| try checkLineIndexAgainstFull(alloc, bytes, self.layout.cols, index);
     }
-    const captured_all = if (captured) |value| value.entry_count == self.notebook.entries.items.len else false;
+    const captured_all = captured != null and frozen_prefix.projectionBoundary(self.notebook.entries.items) == self.notebook.entries.items.len;
     if (prefix_store) |store| {
         if (!store.read_only) {
             if (captured) |value| {
@@ -1880,6 +1886,7 @@ fn checkPreparedAgainstFull(
         full.target_entry_start_byte == rendered.target_entry_start_byte and
         full.tail_start_byte == rendered.tail_start_byte and
         full.tail_emitted_kind == rendered.tail_emitted_kind and
+        full.last_emitted_kind == rendered.last_emitted_kind and
         full.trailing_boundary_blank_rows == rendered.trailing_boundary_blank_rows and
         std.mem.eql(?usize, floors, options.finality_entry_floor_bytes) and
         for (full.line_provenance, rendered.line_provenance) |a, b| {
@@ -2163,7 +2170,7 @@ fn takeProjectionOmittingEntryFromMemo(
         .covered = covered,
         .count = entries.len,
         .kept = memo.ids.items.len,
-        .boundary = frozen_prefix.boundary(entries),
+        .boundary = frozen_prefix.projectionBoundary(entries),
         .focus = focus,
         .kept_focus = if (covered > 0) memo.focus else null,
         .queued = queued,
@@ -2253,7 +2260,7 @@ fn takeProjectionFromMemo(
         .covered = covered,
         .count = entries.len,
         .kept = memo.ids.items.len,
-        .boundary = frozen_prefix.boundary(entries),
+        .boundary = frozen_prefix.projectionBoundary(entries),
         .focus = focus,
         .kept_focus = if (covered > 0) memo.focus else null,
         .queued = queued,

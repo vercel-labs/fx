@@ -330,6 +330,15 @@ pub fn isEntryVisibleInCompactPresentation(entry: TranscriptEntry) bool {
     };
 }
 
+/// Reports whether compact rendering may float a preceding visible turn summary
+/// past `entry`. Keeps `/fork`'s `"session forked"` header attached to its raw
+/// resume line (`app_session_runtime.zig`).
+pub fn skipsSummaryFloat(entry: TranscriptEntry) bool {
+    return !isEntryVisibleInCompactPresentation(entry) or
+        (entry == .semantic_notice and entry.semantic_notice.tone != .cancelled and
+            !std.mem.eql(u8, entry.semantic_notice.topic, "session forked"));
+}
+
 fn entryClassForEntry(entry: TranscriptEntry) TranscriptEntryClass {
     return switch (entry) {
         .user_turn => .user_turn,
@@ -3449,6 +3458,18 @@ fn renderSemanticNoticeForPresentation(
     };
 }
 
+fn trimTrailingBlankLines(text: []const u8) []const u8 {
+    var end = std.mem.trimEnd(u8, text, "\r\n").len;
+    while (end > 0) {
+        var scan = end;
+        while (scan > 0 and (text[scan - 1] == ' ' or text[scan - 1] == '\t' or text[scan - 1] == '\r')) : (scan -= 1) {}
+        if (scan == 0) return "";
+        if (text[scan - 1] != '\n') break;
+        end = std.mem.trimEnd(u8, text[0..scan], "\r\n").len;
+    }
+    return text[0..end];
+}
+
 /// `renderSemanticNoticeForPresentation` that counts its work for
 /// `checkpoint`: the bytes its link pass reads, each row's bytes, and its
 /// pass for the characters no row holds, so a pending key stops a long notice
@@ -3473,14 +3494,14 @@ fn renderSemanticNoticeForPresentationInterruptible(
         try logical.append(alloc, ':');
     }
     const label_end = logical.items.len;
-    const body = std.mem.trimEnd(u8, notice.body, "\r\n");
+    const body = trimTrailingBlankLines(notice.body);
     if (body.len > 0) {
         if (notice.topic.len > 0) try logical.append(alloc, ' ');
         try appendLinkedNoticeText(&logical, alloc, body, presentation, checkpoint);
     }
     // The detail starts on its own row; rows from here on render dim.
     const detail = if (notice.detail_visibility == .compact_and_full or presentation == .full)
-        std.mem.trim(u8, notice.detail, "\r\n")
+        trimTrailingBlankLines(std.mem.trimStart(u8, notice.detail, "\r\n"))
     else
         "";
     const detail_start = if (detail.len > 0) blk: {
@@ -4104,6 +4125,7 @@ const RenderedEntries = struct {
     target_entry_start_byte: ?usize,
     tail_start_byte: ?usize = null,
     tail_emitted_kind: ?TranscriptBlockKind = null,
+    last_emitted_kind: ?TranscriptBlockKind = null,
 };
 
 /// Tracks per-block overflow freezing for provisional tail tables and code
@@ -4535,6 +4557,9 @@ const RenderEntriesOptions = struct {
     /// When true, trims trailing boundary blank rows in place before
     /// `toOwnedSlice` and reports the kept hard-line count in O(1).
     trim_trailing_boundary: bool = false,
+    /// When true, floats each visible turn summary past immediately following
+    /// entries for which `skipsSummaryFloat` returns true.
+    float_turn_summary: bool = false,
 
     fn resetSummaryIndices(self: RenderEntriesOptions) void {
         std.debug.assert(self.summary_entry_ids.len == self.summary_transcript_indices.len);
@@ -4844,6 +4869,7 @@ const RenderEntriesBuilder = struct {
             .target_entry_start_byte = self.target_entry_start_byte,
             .tail_start_byte = self.tail_start_byte,
             .tail_emitted_kind = self.tail_emitted_kind,
+            .last_emitted_kind = self.sequence.previous_kind,
         };
     }
 };
@@ -4888,10 +4914,23 @@ fn renderEntriesInterruptible(
         first = prefix.entry_count;
         try builder.resumeFrom(alloc, prefix, options);
     }
-    for (entries[first..], first..) |entry, entry_index| {
-        if (options.capture_at == entry_index) try builder.capture(alloc, options, entry_index);
-        try build_checkpoint.tick(checkpoint);
-        if (!isEntryVisibleInCompactPresentation(entry) or options.shouldOmit(entry_index, entry)) continue;
+    var deferred: ?usize = null;
+    var i = first;
+    while (i < entries.len or deferred != null) {
+        const flush = deferred != null and (i == entries.len or !skipsSummaryFloat(entries[i]));
+        const entry_index = if (flush) deferred.? else i;
+        const entry = entries[entry_index];
+        if (flush) deferred = null else {
+            i += 1;
+            std.debug.assert(options.capture_at != entry_index or deferred == null);
+            if (options.capture_at == entry_index) try builder.capture(alloc, options, entry_index);
+            try build_checkpoint.tick(checkpoint);
+            if (!isEntryVisibleInCompactPresentation(entry) or options.shouldOmit(entry_index, entry)) continue;
+            if (options.float_turn_summary and blockKindForEntry(entry) == .turn_summary) {
+                deferred = entry_index;
+                continue;
+            }
+        }
         if (options.overrideForEntry(entry_index)) |override| {
             const block = try normalizeRenderedBlockTail(
                 alloc,
@@ -5108,6 +5147,7 @@ pub fn renderEntriesToBytesInterruptible(
     return (try renderEntriesInterruptible(alloc, entries, cols, styles, .{}, checkpoint)).bytes;
 }
 
+/// `capture_at` must not fall inside an open `(visible turn_summary, skipsSummaryFloat*)` run when floating is enabled (matching `frozen_prefix.boundary`).
 pub fn renderEntriesWithProjectionToBytesResumable(
     alloc: Allocator,
     entries: []const TranscriptEntry,
@@ -5123,12 +5163,14 @@ pub fn renderEntriesWithProjectionToBytesResumable(
         .resume_from = resume_from,
         .capture_at = capture_at,
         .captured = captured,
+        .float_turn_summary = true,
     })).bytes;
 }
 
 /// Renders from `resume_from` with actions only for `entries[actions_start..]`,
 /// so a read-only preparation can reuse a kept projection prefix without
 /// copying its actions.
+/// `resume_from` must be captured (`capture_at`) outside an open `(visible turn_summary, skipsSummaryFloat*)` run (matching `frozen_prefix.boundary`).
 pub fn renderEntriesWithProjectionSuffixToBytesResumable(
     alloc: Allocator,
     entries: []const TranscriptEntry,
@@ -5145,6 +5187,7 @@ pub fn renderEntriesWithProjectionSuffixToBytesResumable(
         .entry_actions_start = actions_start,
         .resume_from = resume_from,
         .line_provenance = if (resume_from.has_provenance) &line_provenance else null,
+        .float_turn_summary = true,
     })).bytes;
 }
 
@@ -5179,6 +5222,189 @@ test "compact projection overrides its first entry and hides later entries" {
     try std.testing.expectEqualStrings("SECOND_TOOL", entries[1].raw_bytes.bytes);
 }
 
+fn expectCompactShape(s: []const u8, toks: []const []const u8) !void {
+    try std.testing.expect(std.mem.find(u8, s, "\n\n\n") == null);
+    var prev_blank = false;
+    var it = std.mem.splitScalar(u8, s, '\n');
+    while (it.next()) |line| {
+        const b = isBoundaryBlankLine(line);
+        try std.testing.expect(!(prev_blank and b));
+        prev_blank = b;
+    }
+    var prev: ?usize = null;
+    for (toks) |t| {
+        const p = std.mem.find(u8, s, t) orelse return error.TestUnexpectedResult;
+        if (prev) |q| try std.testing.expect(q < p);
+        prev = p;
+    }
+}
+
+test "compact projection floats turn summary past post-turn notices with one blank line" {
+    const alloc = std.testing.allocator;
+    const Item = union(enum) { a: []const u8, s: []const u8, r: []const u8, u: []const u8, n: types.SemanticNotice };
+    const cases = [_]struct { items: []const Item, want: []const []const u8, plain: []const []const u8 }{
+        .{
+            .items = &.{ .{ .a = "A0" }, .{ .s = "  S0" }, .{ .n = .{ .topic = "info", .tone = .information, .body = "I0" } }, .{ .n = .{ .topic = "err", .tone = .@"error", .body = "E0" } } },
+            .want = &.{ "A0", "I0\n\n", "E0\n\n  S0" },
+            .plain = &.{ "A0", "  S0", "I0", "E0" },
+        },
+        .{
+            .items = &.{ .{ .a = "A1" }, .{ .s = "  S1" }, .{ .n = .{ .topic = "h", .tone = .neutral, .body = "H1", .visibility = .full_only } }, .{ .n = .{ .topic = "w", .tone = .warning, .body = "W1\n   \n" } }, .{ .n = .{ .topic = "m", .tone = .success, .body = "M1\nM2" } }, .{ .s = "  S2" }, .{ .n = .{ .topic = "", .tone = .cancelled, .body = "C2" } }, .{ .s = "  S3" }, .{ .n = .{ .topic = "session forked", .tone = .neutral, .body = "FK3" } }, .{ .r = "Resume:\nfx --resume r\n\n" }, .{ .s = "  S4" }, .{ .u = "U4" }, .{ .s = "  S5" }, .{ .s = "  S6" }, .{ .n = .{ .topic = "info", .tone = .information, .body = "I6" } } },
+            .want = &.{ "A1", "W1", "M1", "M2\n\n  S1", "  S2", "C2", "  S3", "FK3\n\nResume:", "fx --resume r", "  S4", "U4", "  S5", "I6", "  S6" },
+            .plain = &.{},
+        },
+    };
+    for (cases, 0..) |tc, ci| {
+        var e: std.ArrayList(TranscriptEntry) = .empty;
+        defer deinitTestEntries(&e, alloc);
+        for (tc.items, 1..) |it, id| switch (it) {
+            .a => |t| try appendAssistantTestEntry(&e, alloc, @intCast(id), t),
+            .s => |t| try appendRawTestEntry(&e, alloc, @intCast(id), t, .turn_summary),
+            .r => |t| try appendRawTestEntry(&e, alloc, @intCast(id), t, .unknown_raw),
+            .u => |t| try appendUserTestEntry(&e, alloc, @intCast(id), t),
+            .n => |n| try appendSemanticNoticeTestEntry(&e, alloc, @intCast(id), n),
+        };
+        const c = try renderEntriesWithProjectionToBytesResumable(alloc, e.items, 80, .{}, &.{}, null, null, null);
+        defer alloc.free(c);
+        try expectCompactShape(c, tc.want);
+        if (ci == 0) {
+            const p = try renderEntriesToBytes(alloc, e.items, 80, .{});
+            defer alloc.free(p);
+            try expectCompactShape(p, tc.plain);
+        } else {
+            const st = try renderEntriesWithProjectionToBytesResumable(alloc, e.items, 80, .{ .system_notice_text_style = "\x1b[2m", .reset_style = "\x1b[0m" }, &.{}, null, null, null);
+            defer alloc.free(st);
+            try expectCompactShape(st, &.{});
+            try std.testing.expect(std.mem.find(u8, c, "H1") == null);
+        }
+    }
+}
+
+test "compact projection fuzz: fixed seed random notice order keeps summaries below trailing notices" {
+    const alloc = std.testing.allocator;
+    const tones = [_]types.NoticeTone{ .information, .success, .warning, .neutral, .@"error" };
+    var prng = std.Random.DefaultPrng.init(20261229);
+    const rand = prng.random();
+    for (0..80) |iter| {
+        var e: std.ArrayList(TranscriptEntry) = .empty;
+        defer deinitTestEntries(&e, alloc);
+        var tags: [16][5]u8 = undefined;
+        var vis: [16][]const u8 = undefined;
+        var has_tag: [16]bool = @splat(false);
+        var skips: [16]bool = @splat(false);
+        var is_sum: [16]bool = @splat(false);
+        var vc: usize = 0;
+        const n: usize = if (iter < 2) iter else rand.uintLessThan(usize, 16);
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            const id: u32 = @intCast(i + 1);
+            const tag = try std.mem.print(&tags[i], "TK{d:0>2}Z", .{i});
+            const k = rand.uintLessThan(u8, 13);
+            var b: [24]u8 = undefined;
+            switch (k) {
+                0 => {
+                    try appendAssistantTestEntry(&e, alloc, id, tag);
+                    has_tag[i] = true;
+                },
+                1 => {
+                    try appendRawTestEntry(&e, alloc, id, try std.mem.print(&b, "  {s}", .{tag}), .turn_summary);
+                    has_tag[i] = true;
+                    is_sum[i] = true;
+                },
+                2, 3 => {
+                    try appendSemanticNoticeTestEntry(&e, alloc, id, .{ .topic = "n", .tone = tones[rand.uintLessThan(usize, tones.len)], .body = tag });
+                    has_tag[i] = true;
+                    skips[i] = true;
+                },
+                4 => {
+                    try appendSemanticNoticeTestEntry(&e, alloc, id, .{ .topic = "h", .tone = .neutral, .body = tag, .visibility = .full_only });
+                    skips[i] = true;
+                },
+                5 => {
+                    try appendSemanticNoticeTestEntry(&e, alloc, id, .{ .topic = "m", .tone = .information, .body = try std.mem.print(&b, "{s}\nL2", .{tag}) });
+                    has_tag[i] = true;
+                    skips[i] = true;
+                },
+                6 => {
+                    try appendSemanticNoticeTestEntry(&e, alloc, id, .{ .topic = "w", .tone = .warning, .body = try std.mem.print(&b, "{s}\n   \n", .{tag}) });
+                    has_tag[i] = true;
+                    skips[i] = true;
+                },
+                7 => {
+                    try appendSemanticNoticeTestEntry(&e, alloc, id, .{ .topic = "", .tone = .cancelled, .body = tag });
+                    has_tag[i] = true;
+                },
+                8 => if (i + 1 < n) {
+                    try appendSemanticNoticeTestEntry(&e, alloc, id, .{ .topic = "session forked", .tone = .neutral, .body = tag });
+                    has_tag[i] = true;
+                    vis[vc] = tag;
+                    vc += 1;
+                    i += 1;
+                    const rt = try std.mem.print(&tags[i], "TK{d:0>2}Z", .{i});
+                    try appendRawTestEntry(&e, alloc, @intCast(i + 1), try std.mem.print(&b, "fx --resume {s}\n", .{rt}), .unknown_raw);
+                    has_tag[i] = true;
+                } else {
+                    try appendUserTestEntry(&e, alloc, id, tag);
+                    has_tag[i] = true;
+                },
+                9 => {
+                    try appendSemanticNoticeTestEntry(&e, alloc, id, .{ .topic = "", .tone = .warning, .body = if (rand.boolean()) "" else "   \n" });
+                    skips[i] = true;
+                },
+                10 => {
+                    try appendSemanticNoticeTestEntry(&e, alloc, id, .{ .topic = "d", .tone = .information, .body = tag, .detail = "d1\n   \n" });
+                    has_tag[i] = true;
+                    skips[i] = true;
+                },
+                11 => {
+                    try appendRawTestEntry(&e, alloc, id, tag, if (rand.boolean()) .tool_status else .turn_summary);
+                    e.items[i].raw_bytes.inline_hidden = true;
+                    skips[i] = true;
+                },
+                else => {
+                    try appendUserTestEntry(&e, alloc, id, tag);
+                    has_tag[i] = true;
+                },
+            }
+            if (has_tag[i]) {
+                vis[vc] = tags[i][0..];
+                vc += 1;
+            }
+        }
+        const omit: ?usize = if (n > 0 and rand.boolean()) rand.uintLessThan(usize, n) else null;
+        const c = try renderEntriesWithProjectionToBytesResumable(alloc, e.items, 80, .{}, &.{}, null, null, null);
+        defer alloc.free(c);
+        const p = try renderEntriesToBytes(alloc, e.items, 80, .{});
+        defer alloc.free(p);
+        try expectCompactShape(c, &.{});
+        try expectCompactShape(p, vis[0..vc]);
+        for (0..n) |a| {
+            if (!has_tag[a]) {
+                try std.testing.expect(std.mem.find(u8, c, tags[a][0..]) == null);
+                continue;
+            }
+            try std.testing.expect(std.mem.find(u8, c, tags[a][0..]) != null);
+            if (!is_sum[a]) continue;
+            const sp = std.mem.find(u8, c, tags[a][0..]).?;
+            var j = a + 1;
+            while (j < n and skips[j]) : (j += 1) if (has_tag[j]) try std.testing.expect(std.mem.find(u8, c, tags[j][0..]).? < sp);
+            for (j..n) |m| if (has_tag[m]) try std.testing.expect(sp < std.mem.find(u8, c, tags[m][0..]).?);
+        }
+        if (omit) |o| {
+            var prep = try renderEntriesForPreparation(alloc, e.items, 80, .{}, .{ .float_turn_summary = true, .omitted_entry_id = e.items[o].id() });
+            defer prep.deinit(alloc);
+            try expectCompactShape(prep.bytes, &.{});
+            try std.testing.expect(std.mem.find(u8, prep.bytes, tags[o][0..]) == null);
+            for (0..n) |a| if (a != o and is_sum[a]) {
+                const sp = std.mem.find(u8, prep.bytes, tags[a][0..]).?;
+                var j = a + 1;
+                while (j < n and skips[j]) : (j += 1) if (j != o and has_tag[j]) try std.testing.expect(std.mem.find(u8, prep.bytes, tags[j][0..]).? < sp);
+                for (j..n) |m| if (m != o and has_tag[m]) try std.testing.expect(sp < std.mem.find(u8, prep.bytes, tags[m][0..]).?);
+            };
+        }
+    }
+}
+
 pub const TranscriptPreparationBytes = struct {
     bytes: []u8,
     trailing_boundary_blank_rows: u16,
@@ -5186,6 +5412,7 @@ pub const TranscriptPreparationBytes = struct {
     target_entry_start_byte: ?usize = null,
     tail_start_byte: ?usize = null,
     tail_emitted_kind: ?TranscriptBlockKind = null,
+    last_emitted_kind: ?TranscriptBlockKind = null,
     folded_summary_indices: []usize,
     line_provenance: []const LineProvenance = &.{},
 
@@ -5219,6 +5446,7 @@ pub const TranscriptPreparationOptions = struct {
     resume_from: ?*const PreparationResume = null,
     capture_at: ?usize = null,
     captured: ?*?PreparationResume = null,
+    float_turn_summary: bool = false,
 };
 
 pub fn renderEntriesForPreparation(
@@ -5241,6 +5469,7 @@ pub fn renderEntriesForPreparation(
     };
 }
 
+/// When `options.float_turn_summary` is enabled, `options.capture_at` must not fall inside an open `(visible turn_summary, skipsSummaryFloat*)` run (matching `frozen_prefix.boundary`).
 pub fn renderEntriesForPreparationInterruptible(
     alloc: Allocator,
     entries: []const TranscriptEntry,
@@ -5278,6 +5507,7 @@ pub fn renderEntriesForPreparationInterruptible(
             .capture_at = options.capture_at,
             .captured = options.captured,
             .trim_trailing_boundary = true,
+            .float_turn_summary = options.float_turn_summary,
         },
         checkpoint,
     );
@@ -5299,6 +5529,7 @@ pub fn renderEntriesForPreparationInterruptible(
         .target_entry_start_byte = rendered.target_entry_start_byte,
         .tail_start_byte = rendered.tail_start_byte,
         .tail_emitted_kind = rendered.tail_emitted_kind,
+        .last_emitted_kind = rendered.last_emitted_kind,
         .folded_summary_indices = summary_indices,
         .line_provenance = owned_provenance,
     };

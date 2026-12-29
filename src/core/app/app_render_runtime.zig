@@ -3421,7 +3421,6 @@ fn findInlineWaitSummary(rows: []const render_engine.transcript_blocks.RowProven
         if (!band.containsRow(r.row) or r.source == .block_separator) continue;
         if (r.source != .entry) return null;
         const e = r.source.entry;
-        if (e.entry_class == .system_notice or e.entry_class == .error_notice or e.entry_class == .context_notice) continue;
         if (e.entry_class != .turn_summary) return null;
         if ((i > 1 and rows[i - 2].source == .entry and rows[i - 2].source.entry.entry_id == e.entry_id) or (i < rows.len and rows[i].source == .entry and rows[i].source.entry.entry_id == e.entry_id)) return null;
         return .{ .row = r.row, .entry_id = e.entry_id };

@@ -4708,3 +4708,86 @@ test.skipIf(!tmuxAvailable())("outside fuzz (fixed seed): idle wait keeps transc
     await sh.quit(); passed = true;
   } finally { for (const h of held) h.release("X"); await profile.close(!passed); }
 }, TIMEOUT);
+const lastIdx = (xs: string[], p: (s: string) => boolean): number => { for (let i = xs.length - 1; i >= 0; i -= 1) if (p(xs[i]!)) return i; return -1; };
+test.skipIf(!tmuxAvailable())("inline idle wait: post-turn notices stay above waiting row with one blank line", async () => {
+  const { profile, obsDir, env } = waitEnv("inline-wait-order");
+  const one = heldFakeGatewayFinalText();
+  let passed = false;
+  try {
+    profile.answer("FILL_ORD", Array.from({ length: 85 }, (_, i) => `ord-fill-${i + 1}`).join("\n"));
+    profile.script("RUN_ORD", [() => fakeShellRun("o1", "echo 1"), () => subCall("os1", "helper", "ORD_WAIT"), () => fakeGatewayFinalText("MAIN_ORD_DONE")]);
+    profile.route((b) => subagentRequest(b, "ORD_WAIT", "RUN_ORD"), () => one.response);
+    const sh = await profile.launch({ width: 155, height: 79, env });
+    await sh.session.sendText("FILL_ORD"); await sh.session.waitForReplyAndTurnEnd("ord-fill-85", 30_000);
+    await sh.session.sendText("RUN_ORD");
+    await sh.session.waitForPane((p) => p.includes("MAIN_ORD_DONE") && p.includes("Waiting on 1 subagent"), 20_000);
+    await sh.session.sendText("/shell reload");
+    await sh.session.waitForText("shell: The next command reloads", 10_000);
+    await sh.session.sendText("/shell bad");
+    const pane = await sh.session.waitForPane((p) => {
+      if (!p.includes("shell: The next command reloads") || !p.includes("usage: /shell reload") || !p.includes("Waiting on 1 subagent")) return false;
+      const rows = readObs(obsDir).at(-1)?.visible_rows;
+      return rows != null && rows.some((r) => r.text.includes("shell: The next command reloads")) && rows.some((r) => r.text.includes("usage: /shell reload")) && rows.some((r) => r.text.includes("Waiting on 1 subagent"));
+    }, 10_000);
+    const lines = paneLines(pane), comp = lastIdx(lines, (l) => l.startsWith("┃"));
+    const shIdx = lines.findIndex((l) => l.includes("shell: The next command reloads")), usIdx = lines.findIndex((l) => l.includes("usage: /shell reload")), wIdx = lines.findIndex((l) => IDLE_WAIT_RE.test(l));
+    expect(shIdx).toBeGreaterThanOrEqual(0); expect(usIdx).toBe(shIdx + 2); expect(wIdx).toBe(usIdx + 2); expect(comp).toBe(wIdx + 2);
+    expect(lines[shIdx + 1]).toBe(""); expect(lines[usIdx + 1]).toBe(""); expect(blanksAboveComposer(lines)).toBe(1);
+    expect(footerRow(pane).endsWith("main ↓") && !footerRow(pane).includes("subagent working")).toBe(true);
+    const wf = readObs(obsDir).at(-1)!, vr = wf.visible_rows ?? [];
+    expect(wf.bands?.activity).toEqual([0, 0]);
+    const oSh = vr.find((r) => r.text.includes("shell: The next command reloads"))?.row ?? -1, oUs = vr.find((r) => r.text.includes("usage: /shell reload"))?.row ?? -1, oW = vr.find((r) => IDLE_WAIT_RE.test(r.text))?.row ?? -1;
+    expect(oSh).toBeGreaterThan(0); expect(oUs).toBeGreaterThan(oSh); expect(oW).toBeGreaterThan(oUs);
+    await sh.session.sendKeys("C-o");
+    const full = paneLines(await sh.session.waitForPane((p) => p.includes("esc close") && p.includes("shell:") && p.includes("Turn · ") && !p.includes("Waiting on"), 10_000));
+    const fRep = full.findIndex((l) => l.includes("MAIN_ORD_DONE")), fTurn = lastIdx(full, (l) => l.includes("Turn · ")), fSh = full.findIndex((l) => l.includes("shell:"));
+    expect(fRep).toBeGreaterThanOrEqual(0); expect(fTurn).toBeGreaterThan(fRep); expect(fSh).toBeGreaterThan(fTurn);
+    await sh.session.sendKeys("Escape"); await sh.session.waitForPane((p) => !p.includes("esc close") && p.includes("Waiting on 1 subagent"), 10_000);
+    const t3 = tapeLen(sh.tape); await sh.session.sendText("/workspace bad");
+    const p3 = paneLines(await sh.session.waitForPane((p) => p.includes("usage: /workspace") && p.includes("Waiting on 1 subagent"), 10_000));
+    const c3 = lastIdx(p3, (l) => l.startsWith("┃")), ws3 = p3.findIndex((l) => l.includes("usage: /workspace")), waitRow = p3.findIndex((l) => IDLE_WAIT_RE.test(l));
+    expect(ws3).toBe(waitRow - 2); expect(c3).toBe(waitRow + 2); expect(p3[waitRow - 1]).toBe(""); expect(blanksAboveComposer(p3)).toBe(1);
+    expect(countEsc3J(sh.tape, t3)).toBe(0);
+    const plain = p3[waitRow]!.replace(/^[• ] Waiting on 1 subagent \(\d+s\) · /, "  "), tDone = tapeLen(sh.tape);
+    one.release("ORD_CHILD_DONE");
+    const done = paneLines(await sh.session.waitForPane((p) => !p.includes("Waiting on 1 subagent"), 20_000));
+    expect(done[waitRow]).toBe(plain); expect(blanksAboveComposer(done)).toBe(1); expect(countEsc3J(sh.tape, tDone)).toBe(0);
+    const obs0 = readObs(obsDir).length; process.kill(sh.pid, "SIGWINCH");
+    await sh.session.waitForPane(() => readObs(obsDir).length > obs0, 5_000);
+    expect(paneLines(await sh.session.capturePane())).toEqual(done);
+    await sh.quit(); passed = true;
+  } finally { one.release("X"); await profile.close(!passed); }
+}, TIMEOUT);
+test.skipIf(!tmuxAvailable())("outside fuzz (fixed seed): random post-turn notices stay above waiting row", async () => {
+  const { profile, obsDir, env } = waitEnv("inline-wait-order-fuzz");
+  const one = heldFakeGatewayFinalText(), rng = new SeededRng(20261229);
+  const cmds = [["/shell reload", "shell: The next command reloads"], ["/shell bad", "usage: /shell reload"], ["/workspace bad", "usage: /workspace"], ["/permissions bad", "usage: /permissions"]] as const;
+  let passed = false;
+  try {
+    profile.answer("FILL_OFZ", Array.from({ length: 85 }, (_, i) => `ofz-fill-${i + 1}`).join("\n"));
+    profile.script("RUN_OFZ", [() => fakeShellRun("z1", "echo 1"), () => subCall("zs1", "helper", "OFZ_WAIT"), () => fakeGatewayFinalText("MAIN_OFZ_DONE")]);
+    profile.route((b) => subagentRequest(b, "OFZ_WAIT", "RUN_OFZ"), () => one.response);
+    const sh = await profile.launch({ width: 155, height: 79, env });
+    await sh.session.sendText("FILL_OFZ"); await sh.session.waitForReplyAndTurnEnd("ofz-fill-85", 30_000);
+    await sh.session.sendText("RUN_OFZ");
+    let cur = paneLines(await sh.session.waitForPane((p) => p.includes("MAIN_OFZ_DONE") && p.includes("Waiting on 1 subagent"), 20_000));
+    const t0 = tapeLen(sh.tape);
+    for (let i = 0; i < 6; i += 1) {
+      const [cmd, marker] = cmds[rng.int(0, cmds.length - 1)]!;
+      const prev = cur.filter((l) => l.includes(marker)).length, obsPrev = readObs(obsDir).length;
+      await sh.session.sendText(cmd);
+      cur = paneLines(await sh.session.waitForPane((p) => {
+        if (paneLines(p).filter((l) => l.includes(marker)).length <= prev || !p.includes("Waiting on 1 subagent")) return false;
+        const obs = readObs(obsDir), rows = obs.at(-1)?.visible_rows;
+        return obs.length > obsPrev && rows != null && rows.some((r) => r.text.includes("Waiting on 1 subagent"));
+      }, 10_000));
+      const comp = lastIdx(cur, (l) => l.startsWith("┃")), wIdx = cur.findIndex((l) => IDLE_WAIT_RE.test(l));
+      const start = Math.max(0, cur.findIndex((l) => l.includes("MAIN_OFZ_DONE")));
+      expect(wIdx).toBe(comp - 2); expect(blanksAboveComposer(cur)).toBe(1);
+      for (let r = start; r < comp - 1; r += 1) expect(cur[r] === "" && cur[r + 1] === "").toBe(false);
+      expect(readObs(obsDir).at(-1)!.bands?.activity).toEqual([0, 0]);
+      expect(countEsc3J(sh.tape, t0)).toBe(0);
+    }
+    one.release("OFZ_DONE"); await sh.quit(); passed = true;
+  } finally { one.release("X"); await profile.close(!passed); }
+}, TIMEOUT);

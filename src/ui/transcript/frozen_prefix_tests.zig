@@ -2405,3 +2405,60 @@ test "command-output flush allocation is not a transcript copy near the transcri
         return error.FlushCopiesTranscriptBuffer;
     }
 }
+
+test "frozen prefix keeps open turn summary and trailing notices unfrozen until closed" {
+    const alloc = std.testing.allocator;
+    var metrics: types.Metrics = .{};
+    for (0..3) |closer| {
+        var rt = testRuntime();
+        defer rt.deinit(alloc);
+        _ = try transcript_store.appendAssistantTurnEntryForTest(&rt, alloc);
+        _ = try rt.streamAssistantChunk(alloc, &metrics, "done");
+        _ = try rt.appendRawTranscriptEntryClassified(alloc, "  1s", .turn_summary);
+        try std.testing.expectEqual(@as(usize, 1), frozen_prefix.boundary(rt.notebook.entries.items));
+        if (closer == 0) {
+            _ = try rt.appendSemanticNotice(alloc, .{ .topic = "h", .tone = .neutral, .body = "hidden", .visibility = .full_only });
+            try std.testing.expectEqual(@as(usize, 1), frozen_prefix.boundary(rt.notebook.entries.items));
+        }
+        _ = try rt.appendSemanticNotice(alloc, .{ .topic = "info", .tone = .information, .body = "n1" });
+        try std.testing.expectEqual(@as(usize, 1), frozen_prefix.boundary(rt.notebook.entries.items));
+        _ = try rt.appendSemanticNotice(alloc, .{ .topic = "err", .tone = .@"error", .body = "n2" });
+        try std.testing.expectEqual(@as(usize, 1), frozen_prefix.boundary(rt.notebook.entries.items));
+        const closed = rt.notebook.entries.items.len;
+        switch (closer) {
+            0 => _ = try rt.writeUserPromptCard(alloc, &metrics, .{ .text = @constCast("next") }, true, &.{}),
+            1 => _ = try rt.appendSemanticNotice(alloc, .{ .topic = "", .tone = .cancelled, .body = "Cancelled" }),
+            else => _ = try rt.appendSemanticNotice(alloc, .{ .topic = "session forked", .tone = .neutral, .body = "Forked" }),
+        }
+        try std.testing.expectEqual(closed, frozen_prefix.boundary(rt.notebook.entries.items));
+    }
+}
+
+test "frozen prefix rejects stale summary slot after hiding closing tool" {
+    const alloc = std.testing.allocator;
+    var rt = testRuntime();
+    defer rt.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    _ = try rt.appendRawTranscriptEntryClassified(alloc, "  S0", .turn_summary);
+    const tool_id = try rt.appendRawTranscriptEntryClassified(alloc, "● T1\n", .tool_status);
+    try prepare(alloc, &rt);
+    const slot = rt.frozen_prefix.slots[@backingInt(frozen_prefix.Mode.prepared)] orelse return error.NoPrefix;
+    try std.testing.expectEqual(@as(usize, 1), slot.state.entry_count);
+
+    try std.testing.expect(rt.hideEntryInline(tool_id));
+    try prepare(alloc, &rt);
+    _ = try rt.appendSemanticNotice(alloc, .{ .topic = "info", .tone = .information, .body = "N2" });
+    try prepare(alloc, &rt);
+    _ = try rt.writeUserPromptCard(alloc, &metrics, .{ .text = @constCast("U3") }, true, &.{});
+    try std.testing.expectEqual(@as(usize, 3), frozen_prefix.boundary(rt.notebook.entries.items));
+    const entries = rt.notebook.entries.items;
+    const stale_rejected = rt.frozen_prefix.valid(.prepared, entries, &.{}, rt.layout.cols, rt.command_output_render.styles, 3) == null and
+        rt.frozen_prefix.valid(.prepared, entries, &.{.keep}, rt.layout.cols, rt.command_output_render.styles, 3) == null;
+    _ = try expectSameAsFull(alloc, &rt);
+    try std.testing.expect(stale_rejected);
+    var src = try source_preparation.prepareTranscriptSource(&rt, alloc, null);
+    defer src.deinit(alloc);
+    const n2 = std.mem.find(u8, src.bytes, "N2") orelse return error.TestUnexpectedResult;
+    const s0 = std.mem.find(u8, src.bytes, "  S0") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(n2 < s0);
+}

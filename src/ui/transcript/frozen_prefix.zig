@@ -113,6 +113,9 @@ pub const FrozenPrefix = struct {
         const slot = &(self.slots[@backingInt(mode)] orelse return null);
         const count = slot.state.entry_count;
         if (count > limit or count > entries.len) return null;
+        if (mode != .plain and count > 0 and
+            (count == entries.len or transcript_blocks.skipsSummaryFloat(entries[count])) and
+            openSummaryStart(entries, count) != null) return null;
         const prefix_actions = if (actions.len == 0)
             &.{}
         else if (actions.len < count)
@@ -282,12 +285,32 @@ pub const FrozenPrefix = struct {
     }
 };
 
+fn openSummaryStart(entries: []const TranscriptEntry, limit: usize) ?usize {
+    var i = limit;
+    while (i > 0 and transcript_blocks.skipsSummaryFloat(entries[i - 1])) i -= 1;
+    if (i > 0 and entries[i - 1] == .raw_bytes and entries[i - 1].raw_bytes.class == .turn_summary) return i - 1;
+    return null;
+}
+
+/// Prefix boundary for rendered entry slots. Keeps an open run of a visible
+/// turn summary and trailing entries it floats past unfrozen, and freezes the
+/// run once a non-floating entry closes it.
+pub fn boundary(entries: []const TranscriptEntry) usize {
+    const raw = projectionBoundary(entries);
+    if (openSummaryStart(entries, raw)) |start| {
+        var end = raw;
+        while (end < entries.len and transcript_blocks.skipsSummaryFloat(entries[end])) end += 1;
+        return if (end == entries.len) start else end;
+    }
+    return raw;
+}
+
 /// The entries before this index belong to finished turns or to finished
 /// steps of the running turn: it is the start of the running turn's newest
 /// reply, or just after the last turn summary when the turn has none yet. A
 /// tool group can span the reply. Its projection then starts earlier, and
 /// a changed group header invalidates the prefix key.
-pub fn boundary(entries: []const TranscriptEntry) usize {
+pub fn projectionBoundary(entries: []const TranscriptEntry) usize {
     const turn_start = lastTurnEnd(entries);
     var index = entries.len;
     while (index > turn_start) {
