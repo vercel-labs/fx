@@ -601,7 +601,7 @@
     "src/ui/footer/settings_menu_presentation.zig": 1,
     "src/ui/footer/skills_menu_presentation.zig": 1,
     "src/ui/footer/usage_presentation.zig": 35,
-    "src/ui/footer/wait_card_ui.zig": 3,
+    "src/ui/footer/wait_card_ui.zig": 1,
     "src/ui/render.zig": 12,
     "src/ui/render_engine/question_resolution.zig": 1,
     "src/ui/render_engine/terminal_diff.zig": 11,
