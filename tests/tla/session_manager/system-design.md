@@ -3456,7 +3456,7 @@ about 280 ms of CPU at 60,000 sessions and 1 s at 200,000):
     message that joins a busy turn saves the frame as steering, which
     keeps no author, so live and replayed steering both take the peer
     from the frame (`agent_frame.isPeerFrame`).
-  - **Host-authored review intent (`#7749`):** while `agent_frame.peerMessage`
+  - **Host-authored review intent:** while `agent_frame.peerMessage`
     itself holds only what the agent wrote (and is all that is ever persisted
     to `log.jsonl`), `SpoolMessage` may carry optional host-authored
     `user_intent` (single canonical `current_request` line only, no prior

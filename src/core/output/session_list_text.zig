@@ -32,7 +32,6 @@ pub const Style = struct {
 
 /// Intercom metadata attached to one `LiveSession` when `walkie_talkie` is on.
 pub const LiveIntercom = struct {
-    handle: ?[]const u8 = null,
     /// Canonical wire permission mode: `"ask"`, `"auto"`, or `"full-access"`.
     permission_mode: ?[]const u8 = null,
     /// `true` when matched by a live local-host `flock`-held contact, `false`
@@ -326,7 +325,7 @@ pub fn writeLive(writer: *std.Io.Writer, alloc: Allocator, list: Live, style: St
     var columns: std.ArrayList(Column) = .empty;
     try columns.appendSlice(arena, &.{ .{ .head = "TITLE" }, .{ .head = "STATUS" }, .{ .head = "UPDATED" }, .{ .head = "SESSION ID" } });
     if (show_intercom) {
-        try columns.appendSlice(arena, &.{ .{ .head = "HANDLE" }, .{ .head = "PERMISSIONS" } });
+        try columns.append(arena, .{ .head = "PERMISSIONS" });
     }
     if (all_workspaces) try columns.append(arena, .{ .head = "WORKSPACE" });
     if (other_models) try columns.append(arena, .{ .head = "MODEL" });
@@ -344,10 +343,6 @@ pub fn writeLive(writer: *std.Io.Writer, alloc: Allocator, list: Live, style: St
         var next: usize = 4;
         if (show_intercom) {
             const info: LiveIntercom = if (index < list.intercom.len) list.intercom[index] else .{};
-            if (info.handle) |handle| {
-                cells[next] = .{ .text = try safe(arena, handle), .paint = if (info.reachable == true) .plain else .dim };
-            }
-            next += 1;
             const mode_label = permissionDisplayLabel(info.permission_mode);
             if (mode_label.len > 0) {
                 cells[next] = .{ .text = mode_label, .paint = .dim };
@@ -372,7 +367,7 @@ pub fn writeLive(writer: *std.Io.Writer, alloc: Allocator, list: Live, style: St
     try writeHint(writer, arena, style.color, "Read a session", "fx session <session id> --tail 5");
     try writeHint(writer, arena, style.color, "Read a subagent", "fx session <session id>/<name> --tail 5");
     if (show_intercom) {
-        try writeHint(writer, arena, style.color, "Send a message", "fx session send @<handle> \"<message>\"");
+        try writeHint(writer, arena, style.color, "Send a message", "fx session send @\"<title>\" \"<message>\"");
     }
     try writeHint(writer, arena, style.color, "Every field", if (all_workspaces) "fx sessions --live --all --json" else "fx sessions --live --json");
 }
@@ -538,7 +533,7 @@ test "a live list adds the workspace with --all, leaves out MODEL when every ses
     }
 }
 
-test "a live list shows handles, UI permission labels (never yolo), and the send hint only when intercom is enabled" {
+test "a live list shows UI permission labels (never yolo) and the send hint only when intercom is enabled" {
     const sessions = [_]session_store.LiveSession{
         .{ .summary = summaryAt("sess-example-1", "API", 1), .saved_model = "m", .state = .working, .agents = &.{} },
         .{ .summary = summaryAt("sess-example-2", "Web", 2), .saved_model = "m", .state = .idle, .agents = &.{} },
@@ -546,10 +541,10 @@ test "a live list shows handles, UI permission labels (never yolo), and the send
         .{ .summary = summaryAt("sess-example-4", "Legacy", 4), .saved_model = "m", .state = .idle, .agents = &.{} },
     };
     const intercom = [_]LiveIntercom{
-        .{ .handle = "round-yak", .permission_mode = "full-access", .reachable = true },
-        .{ .handle = "calm-cedar", .permission_mode = "ask", .reachable = true },
-        .{ .handle = "bold-otter", .permission_mode = "auto", .reachable = true },
-        .{ .handle = "plain-lark", .permission_mode = "yolo", .reachable = false },
+        .{ .permission_mode = "full-access", .reachable = true },
+        .{ .permission_mode = "ask", .reachable = true },
+        .{ .permission_mode = "auto", .reachable = true },
+        .{ .permission_mode = "yolo", .reachable = false },
     };
 
     var shown_out: std.Io.Writer.Allocating = .init(testing.allocator);
@@ -564,16 +559,16 @@ test "a live list shows handles, UI permission labels (never yolo), and the send
         "4 live sessions  ·  1 working  ·  3 idle\n" ++
             "Model m\n" ++
             "\n" ++
-            "TITLE   STATUS   UPDATED  SESSION ID      HANDLE      PERMISSIONS\n" ++
-            "API     working  1m ago   sess-example-1  round-yak   full access\n" ++
+            "TITLE   STATUS   UPDATED  SESSION ID      PERMISSIONS\n" ++
+            "API     working  1m ago   sess-example-1  full access\n" ++
             "\n" ++
-            "Web     idle     2m ago   sess-example-2  calm-cedar  ask\n" ++
-            "CLI     idle     3m ago   sess-example-3  bold-otter  auto\n" ++
-            "Legacy  idle     4m ago   sess-example-4  plain-lark\n" ++
+            "Web     idle     2m ago   sess-example-2  ask\n" ++
+            "CLI     idle     3m ago   sess-example-3  auto\n" ++
+            "Legacy  idle     4m ago   sess-example-4\n" ++
             "\n" ++
             "Read a session    fx session <session id> --tail 5\n" ++
             "Read a subagent   fx session <session id>/<name> --tail 5\n" ++
-            "Send a message    fx session send @<handle> \"<message>\"\n" ++
+            "Send a message    fx session send @\"<title>\" \"<message>\"\n" ++
             "Every field       fx sessions --live --json\n",
         shown,
     );

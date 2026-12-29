@@ -1864,7 +1864,7 @@ fn promptUnavailableReview(
         if (hold.review_explanation) |base| try fmt_rt.allocPrint(arena, "{s} {s}", .{ w, base }) else w
     else
         hold.review_explanation;
-    const asked = promptPermissionOutcome(input, arena, call, null, label_override, .approval_required, explanation) catch |err| switch (err) {
+    const asked = promptPermissionOutcome(input, arena, call, .auto, null, label_override, .approval_required, explanation) catch |err| switch (err) {
         error.OutOfMemory, error.Cancelled => return err,
         // A subagent whose request has no turn to wait in cannot ask.
         else => {
@@ -3164,6 +3164,7 @@ noinline fn requestPermissionOutcomeResolvedInner(input: Input, arena: Allocator
                 input,
                 arena,
                 call,
+                permission_mode,
                 null,
                 vision_path_label,
                 .configured_rule,
@@ -3258,6 +3259,7 @@ noinline fn requestPermissionOutcomeResolvedInner(input: Input, arena: Allocator
         input,
         arena,
         call,
+        permission_mode,
         resolution.auto_review_result,
         vision_path_label,
         unavailable_requirement,
@@ -4227,6 +4229,7 @@ fn promptPermissionOutcome(
     input: Input,
     arena: Allocator,
     call: ToolCall,
+    permission_mode: PermissionMode,
     auto_review_result: ?permission_auto_classifier.Result,
     label_override: ?[]const u8,
     unavailable_requirement: command_admission.PermissionRequirement,
@@ -4234,6 +4237,20 @@ fn promptPermissionOutcome(
     explanation: ?[]const u8,
 ) !command_admission.PermissionOutcome {
     var request = try interactivePermissionRequest(input, arena, call, label_override);
+    // Pin a session_message recipient before blocking on manual or hook approval
+    // so a title change or session replacement while waiting cannot retarget it.
+    const manual_session_message_pin: if (command_admission.session_message_pin_supported) ?command_admission.SessionMessagePin else void =
+        if (comptime tool_dispatch.session_message_supported) blk: {
+            if (!std.mem.eql(u8, call.name, "session_message")) break :blk null;
+            const info = (try inspectSessionMessageSendTarget(input, arena, call.arguments_json, permission_mode)) orelse break :blk null;
+            if (info.scope != .unknown and info.handle().len > 0) {
+                request.explanation = if (request.explanation) |base|
+                    try fmt_rt.allocPrint(arena, "Target: @{s} ({s}). {s}", .{ info.handle(), @tagName(info.scope), base })
+                else
+                    try fmt_rt.allocPrint(arena, "Target: @{s} ({s}).", .{ info.handle(), @tagName(info.scope) });
+            }
+            break :blk admissionSessionMessagePin(tool_dispatch.SessionMessagePin.fromInfo(info));
+        } else {};
     if (explanation) |override| {
         request.explanation = if (request.explanation) |base|
             try fmt_rt.allocPrint(arena, "{s} {s}", .{ override, base })
@@ -4261,7 +4278,10 @@ fn promptPermissionOutcome(
             .allow => blk: {
                 var outcome = try permissionOutcomeForDecision(input, arena, call, .once, .hook);
                 // A hook approval covers this call once, like a person's once, with the question's epoch.
-                if (outcome.decision == .once) outcome.human_approval = humanApprovalProvenance(.once, shell_epoch);
+                if (outcome.decision == .once) {
+                    outcome.human_approval = humanApprovalProvenance(.once, shell_epoch);
+                    if (comptime command_admission.session_message_pin_supported) outcome.session_message_pin = manual_session_message_pin;
+                }
                 break :blk outcome;
             },
             .deny => |reason| blk: {
@@ -4313,6 +4333,11 @@ fn promptPermissionOutcome(
     // A reload call starts its own startup files, so no earlier epoch binds it.
     if (!try shellCallRequestsReload(arena, call)) {
         outcome = withShellGrantEpoch(outcome, shell_epoch);
+    }
+    if (comptime command_admission.session_message_pin_supported) {
+        if (outcome.decision == .once or outcome.decision == .always) {
+            outcome.session_message_pin = manual_session_message_pin;
+        }
     }
     outcome.auto_review_result = auto_review_result;
     return outcome;

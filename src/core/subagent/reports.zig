@@ -607,7 +607,11 @@ fn peerRow(alloc: Allocator, text: []const u8) error{OutOfMemory}!Row {
     const sender = try agent_frame.peerSender(scratch, text);
     const name = if (sender) |parsed| parsed.value.agent else "another session";
     const body = if (sender) |parsed| parsed.value.message else text;
-    const encoded_name = (try text_utils.encodeTerminalSafeInline(scratch, name, 64)).bytes;
+    const stripped_name = if (std.mem.startsWith(u8, name, "@") and std.mem.findScalar(u8, name, ' ') != null)
+        name[1..]
+    else
+        name;
+    const encoded_name = (try text_utils.encodeTerminalSafeInline(scratch, stripped_name, 64)).bytes;
     const shown_name = if (encoded_name.len == 0 or std.mem.eql(u8, encoded_name, "@"))
         "another session"
     else

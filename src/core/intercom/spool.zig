@@ -19,11 +19,11 @@
 //! Durability matches fx's repository-wide RULES D1 `fsync` contract.
 //!
 //! Wire schemas follow the canonical walkie-talkie contract verbatim:
-//! - `SpoolMessage` (15 fields, `<= 64 KiB` encoded JSON):
+//! - `SpoolMessage` (14 fields, `<= 64 KiB` encoded JSON):
 //!   `version`, `msg_id`, `source` (`"intercom"|"cli"`), `from_id`, `from_name`,
 //!   `from_mode` (`"ask"|"auto"|"full-access"`), `to_id`, `sent_ms`,
 //!   `hop` (`0..=16`), `reply_to?` (`1..=128 B`), `host` (`1..=255 B`), `body`,
-//!   `notify_when_idle?`, `user_intent?` (`<= 4 KiB`), `from_started_ms?` (`>= 0`).
+//!   `user_intent?` (`<= 4 KiB`), `from_started_ms?` (`>= 0`).
 //! - `AckRecord` (7 fields, `<= 1 KiB` encoded JSON):
 //!   `version`, `msg_id`, `status` (`"delivered"|"denied"|"rejected"|"expired"`),
 //!   `reason?` (`1..=32 B [a-z0-9_]`), `seq?`, `at_ms`, `body_hash?` (`64 hex`).
@@ -50,11 +50,9 @@ const drain_lock_name = "drain.lock";
 const tmp_dir_name = "tmp";
 const new_dir_name = "new";
 const ack_dir_name = "ack";
-const watches_file_name = "watches.json";
 
 pub const max_message_bytes = 64 * 1024;
 const max_ack_bytes = 1024;
-const max_watches_bytes = 16_384;
 const max_name_bytes = 128;
 pub const max_reply_to_bytes = 128;
 pub const max_user_intent_bytes = 4 * 1024;
@@ -124,7 +122,6 @@ pub const SpoolMessage = struct {
     reply_to: ?[]const u8 = null,
     host: []const u8,
     body: []const u8,
-    notify_when_idle: bool = false,
     /// Optional host-authored canonical root-user intent from a clean
     /// hop-0, same-workspace, same-class sending turn (`<= 4 KiB`).
     user_intent: ?[]const u8 = null,
@@ -183,7 +180,6 @@ const WireMessage = struct {
     reply_to: ?[]const u8 = null,
     host: []const u8,
     body: []const u8,
-    notify_when_idle: ?bool = null,
     user_intent: ?[]const u8 = null,
     from_started_ms: ?i64 = null,
 };
@@ -211,7 +207,6 @@ const WireMessageDecode = struct {
     reply_to: ?StrictString = null,
     host: StrictString,
     body: StrictString,
-    notify_when_idle: ?bool = null,
     user_intent: ?StrictString = null,
     from_started_ms: ?StrictInt(i64) = null,
 };
@@ -324,7 +319,6 @@ fn encodeMessageFixed(msg: SpoolMessage, buf: *[max_message_bytes]u8) error{ Inv
         .reply_to = msg.reply_to,
         .host = msg.host,
         .body = msg.body,
-        .notify_when_idle = if (msg.notify_when_idle) true else null,
         .user_intent = msg.user_intent,
         .from_started_ms = msg.from_started_ms,
     }, .{ .emit_null_optional_fields = false }, &w) catch |err| switch (err) {
@@ -356,7 +350,6 @@ fn decodeMessageEnvelope(arena: Allocator, bytes: []const u8) DecodeError!SpoolM
         .reply_to = if (wire.reply_to) |rt| rt.value else null,
         .host = wire.host.value,
         .body = wire.body.value,
-        .notify_when_idle = wire.notify_when_idle orelse false,
         .user_intent = if (wire.user_intent) |ui| ui.value else null,
         .from_started_ms = if (wire.from_started_ms) |s| s.value else null,
     };
@@ -1625,234 +1618,6 @@ fn auditGcDir(io: Io, scope_dir: Io.Dir, repair: bool, result: *AuditResult) voi
     }
 }
 
-const WireWatch = struct {
-    watcher_id: []const u8,
-    armed_ms: i64,
-    expires_ms: i64,
-};
-
-/// Atomically persists `watches` to `<scope_dir>/inbox/<hash64>/watches.json`
-/// via `tmp/` + `O_EXCL` + `fsync` + `rename` + `trySyncDir`. Unlinks
-/// `watches.json` when no valid watches remain (without creating a missing inbox).
-pub fn saveWatches(io: Io, scope_dir: Io.Dir, session_id: []const u8, watches: []const core.IdleWatch) !void {
-    if (comptime !sys.supported) return error.Unsupported;
-    if (!validSessionId(session_id)) return error.InvalidId;
-
-    var wire_buf: [core.max_idle_watches]WireWatch = undefined;
-    var count: usize = 0;
-    for (watches) |*entry| {
-        if (count == core.max_idle_watches) break;
-        const id = entry.watcherId();
-        if (!validSessionId(id) or std.mem.eql(u8, id, session_id)) continue;
-        wire_buf[count] = .{
-            .watcher_id = id,
-            .armed_ms = entry.armed_ms,
-            .expires_ms = entry.expires_ms,
-        };
-        count += 1;
-    }
-
-    var hash_buf: [inbox_hash_bytes]u8 = undefined;
-    const hash_name = inboxDirHash(session_id, &hash_buf);
-    if (count == 0) {
-        const inbox_root = sys.openPrivateDirAt(scope_dir, inbox_dir_name) catch |err| switch (err) {
-            error.FileNotFound => return,
-            else => return err,
-        };
-        defer inbox_root.close(io);
-        const inbox = sys.openPrivateDirAt(inbox_root, hash_name) catch |err| switch (err) {
-            error.FileNotFound => return,
-            else => return err,
-        };
-        defer inbox.close(io);
-        sys.unlinkAt(inbox, watches_file_name);
-        try sys.trySyncDir(inbox);
-        return;
-    }
-
-    var payload_buf: [max_watches_bytes]u8 = undefined;
-    var w: Io.Writer = .fixed(&payload_buf);
-    std.json.Stringify.value(wire_buf[0..count], .{}, &w) catch return error.WatchesTooLarge;
-    const payload = w.buffered();
-
-    const inbox_root = try sys.openOrCreatePrivateDirAt(scope_dir, inbox_dir_name);
-    defer inbox_root.close(io);
-    const inbox = try sys.openOrCreatePrivateDirAt(inbox_root, hash_name);
-    defer inbox.close(io);
-    const tmp_dir = try sys.openOrCreatePrivateDirAt(inbox, tmp_dir_name);
-    defer tmp_dir.close(io);
-
-    var rand16: [16]u8 = undefined;
-    sys.randomHex16(io, &rand16);
-    var tmp_buf: ["watches-".len + 16 + ".tmp".len]u8 = undefined;
-    const tmp_name = sys.concatBuf(&tmp_buf, &.{ "watches-", &rand16, ".tmp" }) catch unreachable;
-    var tmp_created = false;
-    errdefer if (tmp_created) sys.unlinkAt(tmp_dir, tmp_name);
-    {
-        const f = try sys.createExclusiveAt(tmp_dir, tmp_name, false, 0o600);
-        tmp_created = true;
-        defer f.close(io);
-        try sys.writeAll(f, payload);
-        try sys.syncFile(f);
-    }
-    try sys.renameAt(tmp_dir, tmp_name, inbox, watches_file_name);
-    tmp_created = false;
-    try sys.trySyncDir(inbox);
-    try sys.trySyncDir(tmp_dir);
-}
-
-/// Safely reads `<scope_dir>/inbox/<hash64>/watches.json` (at most 16,384 bytes
-/// via `openRegularAt` and `readFileLimited`), skipping malformed, duplicate-older,
-/// and expired entries. Returns the number of entries written into `out`.
-pub fn loadWatches(io: Io, scope_dir: Io.Dir, session_id: []const u8, out: *[core.max_idle_watches]core.IdleWatch, now_ms: i64) usize {
-    if (comptime !sys.supported) return 0;
-    if (!validSessionId(session_id)) return 0;
-    var hash_buf: [inbox_hash_bytes]u8 = undefined;
-    const hash_name = inboxDirHash(session_id, &hash_buf);
-    const inbox_root = sys.openPrivateDirAt(scope_dir, inbox_dir_name) catch return 0;
-    defer inbox_root.close(io);
-    const inbox = sys.openPrivateDirAt(inbox_root, hash_name) catch return 0;
-    defer inbox.close(io);
-    const file = sys.openRegularAt(inbox, watches_file_name, false) catch return 0;
-    defer file.close(io);
-    var raw_buf: [max_watches_bytes + 1]u8 = undefined;
-    const raw = sys.readFileLimited(file, &raw_buf, max_watches_bytes) catch return 0;
-    return parseWatchesJson(raw, session_id, out, now_ms);
-}
-
-/// Non-blocking `flock(LOCK_SH | LOCK_NB)` probe on any contact lock matching
-/// `<watcher_id>.<nonce16>.lock` in `scope_dir`. Returns `true` only if a
-/// matching lock is `.busy`; `false` otherwise so crashed watchers are pruned.
-pub fn watcherAlive(io: Io, scope_dir: Io.Dir, watcher_id: []const u8) bool {
-    if (comptime !sys.supported) return false;
-    if (!validSessionId(watcher_id)) return false;
-    return contacts.hasBusyLockForId(io, scope_dir, watcher_id);
-}
-
-fn parseWatchesJson(raw: []const u8, session_id: []const u8, out: *[core.max_idle_watches]core.IdleWatch, now_ms: i64) usize {
-    if (raw.len == 0 or raw.len > max_watches_bytes or !std.unicode.utf8ValidateSlice(raw)) return 0;
-    var scan_buf: [4096]u8 = undefined;
-    var fba: std.heap.FixedBufferAllocator = .init(&scan_buf);
-    var scanner: std.json.Scanner = .initCompleteInput(fba.allocator(), raw);
-    defer scanner.deinit();
-    if ((scanner.next() catch return 0) != .array_begin) return 0;
-
-    var count: usize = 0;
-    while (true) {
-        const peek = scanner.peekNextTokenType() catch return count;
-        if (peek == .array_end) {
-            _ = scanner.next() catch return count;
-            break;
-        }
-        if (peek != .object_begin) {
-            skipJsonValueSafe(&scanner, peek) catch return 0;
-            continue;
-        }
-        const entry = (parseWatchObject(&scanner) catch return count) orelse continue;
-        const id = entry.watcherId();
-        if (!validSessionId(id) or std.mem.eql(u8, id, session_id)) continue;
-        if (entry.armed_ms < 0) continue;
-        const capped_expires = @min(
-            entry.expires_ms,
-            @min(entry.armed_ms +| core.idle_watch_ttl_ms, now_ms +| core.idle_watch_ttl_ms),
-        );
-        if (now_ms >= capped_expires) continue;
-        var normalized = entry;
-        normalized.expires_ms = capped_expires;
-
-        var replaced = false;
-        for (out[0..count]) |*existing| {
-            if (std.mem.eql(u8, existing.watcherId(), id)) {
-                if (normalized.armed_ms >= existing.armed_ms) existing.* = normalized;
-                replaced = true;
-                break;
-            }
-        }
-        if (!replaced and count < core.max_idle_watches) {
-            out[count] = normalized;
-            count += 1;
-        }
-    }
-    if ((scanner.next() catch return 0) != .end_of_document) return 0;
-    return count;
-}
-
-fn parseWatchObject(scanner: *std.json.Scanner) error{Invalid}!?core.IdleWatch {
-    if ((scanner.next() catch return error.Invalid) != .object_begin) return error.Invalid;
-    var id_buf: [contact.max_id_bytes]u8 = undefined;
-    var id_len: usize = 0;
-    var armed_ms: i64 = 0;
-    var expires_ms: i64 = 0;
-    var seen_id = false;
-    var seen_armed = false;
-    var seen_expires = false;
-    var valid = true;
-
-    while (true) {
-        const peek = scanner.peekNextTokenType() catch return error.Invalid;
-        if (peek == .object_end) {
-            _ = scanner.next() catch return error.Invalid;
-            break;
-        }
-        if (peek != .string) return error.Invalid;
-        var key_buf: [16]u8 = undefined;
-        const key = try readJsonStringFixed(scanner, &key_buf);
-        const val_type = scanner.peekNextTokenType() catch return error.Invalid;
-        if (key) |k| {
-            if (std.mem.eql(u8, k, "watcher_id")) {
-                if (seen_id or val_type != .string) {
-                    valid = false;
-                    try skipJsonValueSafe(scanner, val_type);
-                } else {
-                    seen_id = true;
-                    if (try readJsonStringFixed(scanner, &id_buf)) |s| {
-                        id_len = s.len;
-                    } else {
-                        valid = false;
-                    }
-                }
-            } else if (std.mem.eql(u8, k, "armed_ms")) {
-                if (seen_armed or val_type != .number) {
-                    valid = false;
-                    try skipJsonValueSafe(scanner, val_type);
-                } else {
-                    seen_armed = true;
-                    if (try readJsonInt64(scanner)) |v| {
-                        armed_ms = v;
-                    } else {
-                        valid = false;
-                    }
-                }
-            } else if (std.mem.eql(u8, k, "expires_ms")) {
-                if (seen_expires or val_type != .number) {
-                    valid = false;
-                    try skipJsonValueSafe(scanner, val_type);
-                } else {
-                    seen_expires = true;
-                    if (try readJsonInt64(scanner)) |v| {
-                        expires_ms = v;
-                    } else {
-                        valid = false;
-                    }
-                }
-            } else {
-                try skipJsonValueSafe(scanner, val_type);
-            }
-        } else {
-            try skipJsonValueSafe(scanner, val_type);
-        }
-    }
-
-    if (!valid or !seen_id or !seen_armed or !seen_expires or id_len == 0 or id_len > contact.max_id_bytes) return null;
-    var item: core.IdleWatch = .{
-        .watcher_len = @intCast(id_len),
-        .armed_ms = armed_ms,
-        .expires_ms = expires_ms,
-    };
-    @memcpy(item.watcher_id[0..id_len], id_buf[0..id_len]);
-    return item;
-}
-
 fn skipJsonValueSafe(scanner: *std.json.Scanner, tok_type: std.json.TokenType) error{Invalid}!void {
     switch (tok_type) {
         .array_end, .object_end, .end_of_document => return error.Invalid,
@@ -1883,34 +1648,6 @@ fn readJsonStringFixed(scanner: *std.json.Scanner, buf: []u8) error{Invalid}!?[]
             }
         }
         if (tok == .string) return if (overflow) null else buf[0..len];
-    }
-}
-
-fn readJsonInt64(scanner: *std.json.Scanner) error{Invalid}!?i64 {
-    var buf: [32]u8 = undefined;
-    var len: usize = 0;
-    var overflow = false;
-    while (true) {
-        const tok = scanner.next() catch return error.Invalid;
-        const chunk: []const u8 = switch (tok) {
-            .number => |s| s,
-            .partial_number => |s| s,
-            else => return error.Invalid,
-        };
-        if (!overflow) {
-            if (chunk.len <= buf.len - len) {
-                @memcpy(buf[len..][0..chunk.len], chunk);
-                len += chunk.len;
-            } else {
-                overflow = true;
-            }
-        }
-        if (tok == .number) {
-            if (overflow) return null;
-            const slice = buf[0..len];
-            if (!std.json.isNumberFormattedLikeAnInteger(slice)) return null;
-            return std.fmt.parseInt(i64, slice, 10) catch null;
-        }
     }
 }
 
@@ -2020,75 +1757,6 @@ test "spool enqueue dedupes per sender, enforces 8 per sender, and tracks DirSta
     try testing.expect((try readAck(arena, io, tmp.dir, "target-b", m0)) == .read_error);
 
     try testing.expect(DrainSession.open(io, tmp.dir, "missing") == null);
-}
-
-test "saveWatches and loadWatches write atomically, skip expired or malformed, unlink when empty, and watcherAlive probes flock" {
-    if (comptime !sys.supported) return error.SkipZigTest;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-
-    // Saving empty watches on a missing inbox succeeds without creating `inbox/`.
-    try saveWatches(io, tmp.dir, "target-w", &.{});
-    try testing.expectError(error.FileNotFound, sys.statAtNoFollow(tmp.dir.handle, inbox_dir_name));
-
-    var w_expired: core.IdleWatch = .{ .watcher_len = "w-old".len, .armed_ms = 1_000, .expires_ms = 5_000 };
-    @memcpy(w_expired.watcher_id[0.."w-old".len], "w-old");
-    var w_live: core.IdleWatch = .{ .watcher_len = "w-live".len, .armed_ms = 2_000, .expires_ms = 100_000 };
-    @memcpy(w_live.watcher_id[0.."w-live".len], "w-live");
-    try saveWatches(io, tmp.dir, "target-w", &.{ w_expired, w_live });
-
-    var hash_buf: [inbox_hash_bytes]u8 = undefined;
-    const hash_name = inboxDirHash("target-w", &hash_buf);
-    const inbox_root = try sys.openPrivateDirAt(tmp.dir, inbox_dir_name);
-    defer inbox_root.close(io);
-    const inbox = try sys.openPrivateDirAt(inbox_root, hash_name);
-    defer inbox.close(io);
-    _ = try sys.statAtNoFollow(inbox.handle, watches_file_name);
-    const tmp_dir = try sys.openPrivateDirAt(inbox, tmp_dir_name);
-    defer tmp_dir.close(io);
-    var tmp_it = tmp_dir.iterate();
-    try testing.expect((try tmp_it.next(io)) == null);
-
-    var loaded: [core.max_idle_watches]core.IdleWatch = undefined;
-    const n1 = loadWatches(io, tmp.dir, "target-w", &loaded, 10_000);
-    try testing.expectEqual(@as(usize, 1), n1);
-    try testing.expectEqualStrings("w-live", loaded[0].watcherId());
-    try testing.expectEqual(@as(i64, 2_000), loaded[0].armed_ms);
-    try testing.expectEqual(@as(i64, 100_000), loaded[0].expires_ms);
-
-    // Malformed, wrong-type, invalid-id, cli, and self entries are skipped.
-    sys.unlinkAt(inbox, watches_file_name);
-    try writeRawSpoolFile(
-        io,
-        inbox,
-        watches_file_name,
-        "[123,{\"watcher_id\":42,\"armed_ms\":1,\"expires_ms\":99999}," ++
-            "{\"watcher_id\":\"cli\",\"armed_ms\":1,\"expires_ms\":99999}," ++
-            "{\"watcher_id\":\"../x\",\"armed_ms\":1,\"expires_ms\":99999}," ++
-            "{\"watcher_id\":\"target-w\",\"armed_ms\":1,\"expires_ms\":99999}," ++
-            "{\"watcher_id\":\"w-bad-ts\",\"armed_ms\":-1,\"expires_ms\":99999}," ++
-            "{\"watcher_id\":\"w-good\",\"armed_ms\":1,\"expires_ms\":99999,\"extra\":[true]}]",
-    );
-    const n2 = loadWatches(io, tmp.dir, "target-w", &loaded, 10);
-    try testing.expectEqual(@as(usize, 1), n2);
-    try testing.expectEqualStrings("w-good", loaded[0].watcherId());
-
-    // Saving an empty slice unlinks watches.json.
-    try saveWatches(io, tmp.dir, "target-w", &.{});
-    try testing.expectError(error.FileNotFound, sys.statAtNoFollow(inbox.handle, watches_file_name));
-    try testing.expectEqual(@as(usize, 0), loadWatches(io, tmp.dir, "target-w", &loaded, 10));
-
-    // watcherAlive checks LOCK_SH|LOCK_NB on <id>.<nonce16>.lock.
-    var live_offer = try contacts.Offer.take(io, tmp.dir, "watcher-live");
-    defer live_offer.withdraw(io, tmp.dir);
-    try testing.expect(watcherAlive(io, tmp.dir, "watcher-live"));
-    try testing.expect(!watcherAlive(io, tmp.dir, "watcher-absent"));
-    try testing.expect(!watcherAlive(io, tmp.dir, "cli"));
-
-    const dead_offer = try contacts.Offer.take(io, tmp.dir, "watcher-dead");
-    dead_offer.lock.close(io);
-    try testing.expect(!watcherAlive(io, tmp.dir, "watcher-dead"));
 }
 
 fn writeRawSpoolFile(io: Io, dir: Io.Dir, name: []const u8, bytes: []const u8) !void {
@@ -2395,7 +2063,6 @@ test "spool strict codec, encodeMessageFixed cap, filename guards, skew clamp, a
 const spool_fuzz_buffer_bytes = max_message_bytes + 1;
 const ack_fuzz_buffer_bytes = max_ack_bytes + 1;
 const spool_filename_fuzz_buffer_bytes = contact.max_host_bytes + 1;
-const watches_fuzz_buffer_bytes = max_watches_bytes + 1;
 // `{"version":1,"msg_id":"<32>","status":"delivered","reason":"<32>","seq":<20>,"at_ms":<19>,"body_hash":"<64>"}`
 const max_encoded_ack_bytes = 256;
 
@@ -2643,62 +2310,14 @@ fn fuzzSpoolFilename(_: void, smith: *std.testing.Smith) anyerror!void {
     }
 }
 
-fn fuzzWatches(_: void, smith: *std.testing.Smith) anyerror!void {
-    var buffer: [watches_fuzz_buffer_bytes]u8 = undefined;
-    const len: usize = @intCast(smith.slice(&buffer));
-    const bytes = buffer[0..len];
-    const session_id = "self-session";
-    const now_ms: i64 = 1_000_000;
-
-    var out: [core.max_idle_watches]core.IdleWatch = undefined;
-    const count = parseWatchesJson(bytes, session_id, &out, now_ms);
-    try testing.expect(count <= core.max_idle_watches);
-    if (len == 0 or len > max_watches_bytes or !std.unicode.utf8ValidateSlice(bytes)) {
-        try testing.expectEqual(@as(usize, 0), count);
-        return;
-    }
-
-    var wire_buf: [core.max_idle_watches]WireWatch = undefined;
-    for (out[0..count], 0..) |*watch, i| {
-        try testing.expect(watch.watcher_len >= 1 and watch.watcher_len <= contact.max_id_bytes);
-        const id = watch.watcherId();
-        try testing.expect(validSessionId(id));
-        try testing.expect(!std.mem.eql(u8, id, session_id));
-        try testing.expect(watch.armed_ms >= 0);
-        try testing.expect(watch.expires_ms > now_ms);
-        try testing.expect(watch.expires_ms <= watch.armed_ms +| core.idle_watch_ttl_ms);
-        try testing.expect(watch.expires_ms <= now_ms +| core.idle_watch_ttl_ms);
-        for (out[0..i]) |*prev| {
-            try testing.expect(!std.mem.eql(u8, prev.watcherId(), id));
-        }
-        wire_buf[i] = .{
-            .watcher_id = id,
-            .armed_ms = watch.armed_ms,
-            .expires_ms = watch.expires_ms,
-        };
-    }
-
-    var encoded_buf: [max_watches_bytes]u8 = undefined;
-    var w: Io.Writer = .fixed(&encoded_buf);
-    try std.json.Stringify.value(wire_buf[0..count], .{}, &w);
-    var reparsed: [core.max_idle_watches]core.IdleWatch = undefined;
-    const reparsed_count = parseWatchesJson(w.buffered(), session_id, &reparsed, now_ms);
-    try testing.expectEqual(count, reparsed_count);
-    for (out[0..count], reparsed[0..reparsed_count]) |*want, *got| {
-        try testing.expectEqualStrings(want.watcherId(), got.watcherId());
-        try testing.expectEqual(want.armed_ms, got.armed_ms);
-        try testing.expectEqual(want.expires_ms, got.expires_ms);
-    }
-}
-
 test "an Intercom spool message decodes or is refused on fuzzed bytes" {
     comptime @setEvalBranchQuota(2_000_000);
     try std.testing.fuzz({}, fuzzSpool, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             // Canonical valid forms (cli, intercom with optionals, full-access with unknown field).
             "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"cli\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"hi\\n\"}",
-            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"intercom\",\"from_id\":\"sender-1\",\"from_name\":\"round-yak\",\"from_mode\":\"auto\",\"to_id\":\"target-1\",\"sent_ms\":42,\"hop\":3,\"reply_to\":\"req-abc\",\"host\":\"studio\",\"body\":\"ok\",\"notify_when_idle\":true}",
-            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"intercom\",\"from_id\":\"sender-1\",\"from_name\":\"round-yak\",\"from_mode\":\"full-access\",\"to_id\":\"target-1\",\"sent_ms\":0,\"hop\":16,\"host\":\"studio\",\"body\":\"x\",\"notify_when_idle\":false,\"extra\":1}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"intercom\",\"from_id\":\"sender-1\",\"from_name\":\"round-yak\",\"from_mode\":\"auto\",\"to_id\":\"target-1\",\"sent_ms\":42,\"hop\":3,\"reply_to\":\"req-abc\",\"host\":\"studio\",\"body\":\"ok\"}",
+            "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"intercom\",\"from_id\":\"sender-1\",\"from_name\":\"round-yak\",\"from_mode\":\"full-access\",\"to_id\":\"target-1\",\"sent_ms\":0,\"hop\":16,\"host\":\"studio\",\"body\":\"x\",\"extra\":1}",
             // Malformed, non-UTF-8, BOM, trailing bytes, and version boundaries.
             "",
             "{}",
@@ -2729,13 +2348,12 @@ test "an Intercom spool message decodes or is refused on fuzzed bytes" {
             fuzz_msg_base ++ ",\"extra\":" ++ fuzzRepeat("[", 130) ++ fuzzRepeat("]", 130) ++ "}",
             fuzz_msg_base ++ ",\"extra\":" ++ fuzzRepeat("{\"a\":", 64) ++ "1" ++ fuzzRepeat("}", 64) ++ "}",
             // Optional field and reply_to boundaries.
-            fuzz_msg_base ++ ",\"reply_to\":null,\"notify_when_idle\":null}",
+            fuzz_msg_base ++ ",\"reply_to\":null}",
             fuzz_msg_base ++ ",\"reply_to\":\"\"}",
             fuzz_msg_base ++ ",\"reply_to\":\"" ++ fuzzRepeat("r", max_reply_to_bytes) ++ "\"}",
             fuzz_msg_base ++ ",\"reply_to\":\"" ++ fuzzRepeat("r", max_reply_to_bytes + 1) ++ "\"}",
             fuzz_msg_base ++ ",\"reply_to\":\"line\\nbreak\"}",
             fuzz_msg_base ++ ",\"reply_to\":\"r\\u202ex\"}",
-            fuzz_msg_base ++ ",\"notify_when_idle\":\"true\"}",
             fuzz_msg_base ++ "} trailing",
             // CLI invariant, self-send, and session id boundaries.
             "{\"version\":1,\"msg_id\":\"" ++ fuzz_msg_id ++ "\",\"source\":\"cli\",\"from_id\":\"sender-1\",\"from_name\":\"cli\",\"from_mode\":\"ask\",\"to_id\":\"target-1\",\"sent_ms\":1,\"hop\":0,\"host\":\"studio\",\"body\":\"ok\"}",
@@ -2951,55 +2569,6 @@ test "the intercom_spool, intercom_ack, and intercom_spool_filename fuzz targets
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").intercom_spool, spool_fuzz_buffer_bytes);
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").intercom_ack, ack_fuzz_buffer_bytes);
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").intercom_spool_filename, spool_filename_fuzz_buffer_bytes);
-}
-
-test "an Intercom watches.json record parses safely on fuzzed bytes" {
-    try std.testing.fuzz({}, fuzzWatches, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            // Empty, canonical active, and extra-field arrays.
-            "[]",
-            "[{\"watcher_id\":\"peer-1\",\"armed_ms\":999000,\"expires_ms\":2000000}]",
-            "[{\"watcher_id\":\"peer-1\",\"armed_ms\":0,\"expires_ms\":1000001,\"extra\":{\"nested\":[1,true,null]}}]",
-            // Expired, exact now_ms boundary, TTL-capped, and negative armed_ms.
-            "[{\"watcher_id\":\"peer-1\",\"armed_ms\":0,\"expires_ms\":1000000}]",
-            "[{\"watcher_id\":\"peer-1\",\"armed_ms\":0,\"expires_ms\":999999}]",
-            "[{\"watcher_id\":\"peer-1\",\"armed_ms\":999000,\"expires_ms\":9223372036854775807}]",
-            "[{\"watcher_id\":\"peer-1\",\"armed_ms\":-1,\"expires_ms\":2000000}]",
-            // Duplicate watcher deduplication (newer replaces older; older ignored).
-            "[{\"watcher_id\":\"peer-1\",\"armed_ms\":100,\"expires_ms\":2000000},{\"watcher_id\":\"peer-1\",\"armed_ms\":200,\"expires_ms\":3000000},{\"watcher_id\":\"peer-1\",\"armed_ms\":50,\"expires_ms\":4000000}]",
-            // Self-watch, reserved "cli", invalid IDs, and max_id_bytes boundary.
-            "[{\"watcher_id\":\"self-session\",\"armed_ms\":100,\"expires_ms\":2000000}]",
-            "[{\"watcher_id\":\"cli\",\"armed_ms\":100,\"expires_ms\":2000000}]",
-            "[{\"watcher_id\":\"../bad\",\"armed_ms\":100,\"expires_ms\":2000000}]",
-            "[{\"watcher_id\":\".hidden\",\"armed_ms\":100,\"expires_ms\":2000000}]",
-            "[{\"watcher_id\":\"\",\"armed_ms\":100,\"expires_ms\":2000000}]",
-            "[{\"watcher_id\":\"" ++ fuzzRepeat("w", contact.max_id_bytes) ++ "\",\"armed_ms\":100,\"expires_ms\":2000000}]",
-            "[{\"watcher_id\":\"" ++ fuzzRepeat("w", contact.max_id_bytes + 1) ++ "\",\"armed_ms\":100,\"expires_ms\":2000000}]",
-            // Duplicate keys, escaped keys, wrong types, non-integer numbers, and missing fields.
-            "[{\"watcher_id\":\"peer-1\",\"watcher_id\":\"peer-2\",\"armed_ms\":100,\"expires_ms\":2000000}]",
-            "[{\"w\\u0061tcher_id\":\"peer-1\",\"armed_ms\":100,\"expires_ms\":2000000}]",
-            "[{\"watcher_id\":\"peer-1\",\"armed_ms\":100.5,\"expires_ms\":2000000}]",
-            "[{\"watcher_id\":\"peer-1\",\"armed_ms\":\"100\",\"expires_ms\":2000000}]",
-            "[{\"watcher_id\":\"peer-1\",\"armed_ms\":9223372036854775808,\"expires_ms\":2000000}]",
-            "[{\"watcher_id\":\"peer-1\",\"armed_ms\":100}]",
-            "[1,\"x\",null,true,{},{\"watcher_id\":\"peer-2\",\"armed_ms\":100,\"expires_ms\":2000000}]",
-            // Malformed, non-array, truncated, trailing bytes, non-UTF-8, and deep nesting.
-            "",
-            "{}",
-            "null",
-            "[",
-            "[{\"watcher_id\":\"peer-1\",\"armed_ms\":100,\"expires_ms\":2000000}",
-            "[]x",
-            "[{\"watcher_id\":\"peer-1\",\"armed_ms\":100,\"expires_ms\":2000000},{\"watcher_id\":\"peer-1\",\"armed_ms\":200,\"expires_ms\":3000000},{\"watcher_id\":\"peer-1\",\"armed_ms\":50,\"expires_ms\":4000000}}",
-            "[{\"watcher_id\":]",
-            "\xff\xfe[]",
-            fuzzRepeat("[", 130) ++ fuzzRepeat("]", 130),
-        }) ++ @import("fuzz_corpus").intercom_watches.*),
-    });
-}
-
-test "the intercom_watches fuzz target's saved inputs fit its buffer" {
-    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").intercom_watches, watches_fuzz_buffer_bytes);
 }
 
 const spool_state_max_ops: u8 = 32;
@@ -3341,7 +2910,6 @@ fn fuzzSpoolState(ctx: SpoolStateContext, smith: *std.testing.Smith) anyerror!vo
                     .hop = @intCast(step % (max_hop + 1)),
                     .host = "studio",
                     .body = "ping",
-                    .notify_when_idle = (step & 1) == 1,
                 };
                 if (clock_mode == 3) {
                     try testing.expectError(error.Invalid, enqueue(io, scope_dir, msg, -1));

@@ -128,7 +128,7 @@ fn inlineApprovalReceipt(
         .request_id = shown.request.id,
         .rows = layout.rows,
         .cols = layout.cols,
-        .identity_visible = true,
+        .identity_visible = approval_ui.peerMessageIdentityVisible(shown, layout.cols),
         .all_decision_controls_visible = labels_whole[0] and labels_whole[1] and labels_whole[2],
         .changed_or_notice_visible = false,
         .document_scrollable = false,

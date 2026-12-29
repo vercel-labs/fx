@@ -3658,10 +3658,6 @@ pub const LiveSessionListSnapshot = struct {
             if (show_intercom) {
                 if (i < self.intercom.len) {
                     const info = self.intercom[i];
-                    if (info.handle) |handle| {
-                        try out.writer.writeAll(",\"handle\":");
-                        try text_utils.writeJsonCompact(handle, &out.writer);
-                    }
                     if (info.permission_mode) |raw| if (parseWirePermissionMode(raw)) |mode| {
                         try out.writer.writeAll(",\"permission_mode\":");
                         try text_utils.writeJsonCompact(permissionModeLabel(mode), &out.writer);
@@ -3739,19 +3735,20 @@ test "a live listing writes canonical wire permission modes when intercom is ena
         .{ .summary = .{ .id = @constCast("s4"), .title = @constCast("Four"), .workspace_root = @constCast("/Users/example/w"), .created_at_ms = 1, .updated_at_ms = 2, .conversation_language = types.ConversationLanguage.default(), .history_len = 0 }, .saved_model = null, .state = .idle, .agents = &.{}, .pid = 13 },
     };
     const intercom = [_]LiveIntercom{
-        .{ .handle = "round-yak", .permission_mode = "ask", .reachable = true },
-        .{ .handle = "calm-cedar", .permission_mode = "auto", .reachable = true },
-        .{ .handle = "bold-otter", .permission_mode = "full-access", .reachable = true },
-        .{ .handle = "plain-lark", .permission_mode = "yolo", .reachable = false },
+        .{ .permission_mode = "ask", .reachable = true },
+        .{ .permission_mode = "auto", .reachable = true },
+        .{ .permission_mode = "full-access", .reachable = true },
+        .{ .permission_mode = "yolo", .reachable = false },
     };
     const json = try (LiveSessionListSnapshot{ .sessions = &sessions, .intercom = &intercom, .show_intercom = true }).renderJson(alloc);
     defer alloc.free(json);
     try std.testing.expect(std.mem.startsWith(u8, json, "{\"kind\":\"live_sessions\",\"count\":4,\"sessions\":["));
     try std.testing.expect(std.mem.find(u8, json, "schema_version") == null);
-    try std.testing.expect(std.mem.find(u8, json, "\"handle\":\"round-yak\",\"permission_mode\":\"ask\",\"reachable\":true}") != null);
-    try std.testing.expect(std.mem.find(u8, json, "\"handle\":\"calm-cedar\",\"permission_mode\":\"auto\",\"reachable\":true}") != null);
-    try std.testing.expect(std.mem.find(u8, json, "\"handle\":\"bold-otter\",\"permission_mode\":\"full-access\",\"reachable\":true}") != null);
-    try std.testing.expect(std.mem.find(u8, json, "\"handle\":\"plain-lark\",\"reachable\":false}") != null);
+    try std.testing.expect(std.mem.find(u8, json, "\"permission_mode\":\"ask\",\"reachable\":true}") != null);
+    try std.testing.expect(std.mem.find(u8, json, "\"permission_mode\":\"auto\",\"reachable\":true}") != null);
+    try std.testing.expect(std.mem.find(u8, json, "\"permission_mode\":\"full-access\",\"reachable\":true}") != null);
+    try std.testing.expect(std.mem.find(u8, json, "\"reachable\":false}") != null);
+    try std.testing.expect(std.mem.find(u8, json, "\"handle\"") == null);
     try std.testing.expect(std.mem.find(u8, json, "yolo") == null);
 
     const text = try (LiveSessionListSnapshot{ .sessions = &sessions, .intercom = &intercom, .show_intercom = true }).renderText(alloc);

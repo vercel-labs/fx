@@ -88,12 +88,18 @@ pub const SessionMessageTargetInfo = if (session_message_supported) struct {
     scope: SessionMessageTargetScope = .unknown,
     handle_buf: [64]u8 = undefined,
     handle_len: u8 = 0,
+    display_name_buf: [64]u8 = undefined,
+    display_name_len: u8 = 0,
     id_buf: [128]u8 = undefined,
     id_len: u8 = 0,
     started_ms: i64 = 0,
 
     pub fn handle(self: *const @This()) []const u8 {
         return self.handle_buf[0..self.handle_len];
+    }
+
+    pub fn displayName(self: *const @This()) []const u8 {
+        return self.display_name_buf[0..self.display_name_len];
     }
 
     pub fn id(self: *const @This()) []const u8 {

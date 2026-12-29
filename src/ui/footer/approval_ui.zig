@@ -1535,6 +1535,16 @@ const Clip = struct {
     fits: bool,
 };
 
+/// Whether a peer-message approval header can display the stable sender
+/// handle (everything before an optional `" ("` title suffix) without clipping.
+pub fn peerMessageIdentityVisible(approval: ApprovalProjection, width: u16) bool {
+    const pm = approval.peer_message orelse return true;
+    const inner_width = @as(usize, width) -| 4;
+    if (inner_width <= 1) return false;
+    const stable = if (std.mem.find(u8, pm.from_label, " (")) |idx| pm.from_label[0..idx] else pm.from_label;
+    return display_width.visibleWidth(stable) <= inner_width - 1;
+}
+
 /// Fits plain terminal-safe `text` (no raw ANSI escapes; styled text uses
 /// `row_text.appendClippedEllipsized`) into `width` columns: whole when it
 /// fits, otherwise a prefix and `clip_marker`, or nothing in zero columns.
