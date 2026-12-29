@@ -8,6 +8,7 @@ const scripts = [
   "test-core-output-pressure.mjs",
   "test-native-core-ready.mjs",
   "test-native-core-misuse.mjs",
+  "test-native-core-buffer-safety.mjs",
   "test-native-core-workers.mjs",
   "test-native-core-worker-termination.mjs",
   "test-native-core-security.mjs",
