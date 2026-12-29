@@ -1299,7 +1299,7 @@ pub const max_menu_bytes = 32 * 1024;
 /// discovery warning.
 pub const max_lead_bytes = 512;
 
-pub const Bounded = struct {
+const Bounded = struct {
     /// Owned by the caller.
     menu: []u8,
     /// True when the menu had to shorten descriptions or list fewer entries

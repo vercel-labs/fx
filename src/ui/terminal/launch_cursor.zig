@@ -4,7 +4,7 @@
 //! the first frame (`app_lifecycle.finishLaunchViewport`), so the terminal
 //! answers while fx does that work. fx waits until
 //! `cursor_reply_deadline_ms` after the query, or until the terminal answers
-//! the theme probe's later query first (`noteFence`); only then does fx place
+//! the theme probe's later query first (`noteFenceInEventLoop`); only then does fx place
 //! its first row without the answer.
 //!
 //! The query asks twice, at columns 1 and 2 (`cursor_probe.queryBytes`), so
@@ -40,7 +40,7 @@ const std = @import("std");
 const cursor_probe = @import("cursor_probe.zig");
 const owed_replies = @import("owed_replies.zig");
 
-pub const Position = cursor_probe.Position;
+const Position = cursor_probe.Position;
 
 /// How long fx listens for the launch cursor answer, counted from the query.
 pub const cursor_reply_deadline_ms: i64 = 1000;
@@ -53,7 +53,7 @@ const candidate_idle_timeout_ms: i64 = 75;
 const held_capacity = 4096;
 /// The most bytes one byte fed to the parser can release.
 const max_release = @typeInfo(@FieldType(cursor_probe.ForwardBytes, "storage")).array.len;
-/// The most bytes another launch reader hands over (`feedBytes`): as many as
+/// The most bytes another launch reader hands over (`feed`): as many as
 /// always fit, whatever the parser holds. Theme detection, the one that does,
 /// reads this much at most.
 pub const max_handed_bytes = held_capacity - 2 * max_release;
@@ -97,13 +97,6 @@ pub const LaunchCursor = struct {
     delivery_ends: std.bit_set.Static(held_capacity) = .empty,
     /// Whether the held byte the input loop took last ended a delivery.
     taken_ends_delivery: bool = false,
-    /// True when startup's theme probe wrote `theme_background_query_with_fence`
-    /// and returned before consuming its DA1 reply, so the interactive DA1
-    /// ledger starts with 1 outstanding DA1 (RULES A4, RULES S1).
-    startup_da1_outstanding: bool = false,
-    /// True when startup's theme probe failed/partially wrote its DA1 query so
-    /// the interactive DA1 ledger must start in the unknown (fail-closed) state.
-    startup_da1_write_uncertain: bool = false,
     /// The last launch read stopped at the end of its buffer while the
     /// terminal still had bytes ready, so the last held delivery goes on in
     /// the terminal (`continuesInTerminal`). Any byte fed after clears it.
@@ -218,13 +211,6 @@ pub const LaunchCursor = struct {
         }
     }
 
-    /// Bytes another launch reader took from the terminal and does not own,
-    /// in the order they came: at most `max_handed_bytes`, which always fit.
-    pub fn feedBytes(self: *LaunchCursor, bytes: []const u8) void {
-        std.debug.assert(bytes.len + max_release <= held_capacity - self.held_len);
-        for (bytes) |byte| self.feed(byte);
-    }
-
     /// The terminal had no byte ready after the bytes fed so far, so they end
     /// one delivery, as one read of the input loop ends one when no more
     /// bytes wait. Bytes the parser still keeps, which may yet be the
@@ -258,13 +244,6 @@ pub const LaunchCursor = struct {
     /// held byte is in, so the input loop goes on with it.
     pub fn continuesInTerminal(self: *LaunchCursor) void {
         self.continues_in_terminal = true;
-    }
-
-    /// The theme probe's fence came, after every byte before it was fed: an
-    /// answer that has not come by then never will, so the wait ends now
-    /// (`tests/tla/flow_ledger/FlowLedger.tla` `WaitEndsAtFence`).
-    pub fn noteFence(self: *LaunchCursor) void {
-        if (self.waiting()) self.giveUp(.fence_first);
     }
 
     /// Stops waiting without the answer. Bytes that might have begun it are
@@ -470,7 +449,7 @@ test "the theme probe's fence ends a wait the answer did not end, and keeps the 
     var launch: LaunchCursor = .{};
     launch.noteAsked(10_000);
     feedAll(&launch, "ab");
-    launch.noteFence();
+    if (launch.waiting()) launch.giveUp(.fence_first);
     try testing.expect(!launch.waiting());
     try testing.expectEqual(Miss.fence_first, launch.miss.?);
     try testing.expectEqualStrings("ab", launch.heldBytes());
@@ -479,7 +458,7 @@ test "the theme probe's fence ends a wait the answer did not end, and keeps the 
     var answered: LaunchCursor = .{};
     answered.noteAsked(10_000);
     feedAll(&answered, answer_row_3);
-    answered.noteFence();
+    if (answered.waiting()) answered.giveUp(.fence_first);
     try testing.expectEqual(@as(u16, 3), answered.position.?.row);
     try testing.expect(answered.miss == null);
 }

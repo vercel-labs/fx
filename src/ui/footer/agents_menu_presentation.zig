@@ -108,7 +108,7 @@ pub fn windowStartForCount(current_start: usize, row_count: usize, selected: usi
 
 /// The first agent shown: `projection.window_start`, moved only as far as it
 /// takes to show the selected one, so the list scrolls at its edges.
-pub fn windowStart(projection: AgentsMenuProjection, row_budget: u16) usize {
+fn windowStart(projection: AgentsMenuProjection, row_budget: u16) usize {
     return windowStartForCount(projection.window_start, projection.rows.len, projection.selected, row_budget);
 }
 

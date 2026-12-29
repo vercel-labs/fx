@@ -14,7 +14,6 @@ pub const Role = @import("agent.zig").Role;
 pub const TraceRestored = @import("agent.zig").TraceRestored;
 pub const CancelNotice = @import("agent.zig").CancelNotice;
 pub const NoticeTurn = @import("agent.zig").NoticeTurn;
-pub const ClosingCancelNotices = @import("agent.zig").ClosingCancelNotices;
 pub const max_history_turns = @import("agent.zig").max_history_turns;
 /// Maximum interactive instances one fx process may host simultaneously.
 pub const max_instances: usize = 64;
@@ -22,7 +21,6 @@ pub const max_instances: usize = 64;
 pub const max_instance_label_bytes: usize = 48;
 pub const ChildRun = @import("child_run.zig").ChildRun;
 pub const ChildRunCompletion = @import("child_run.zig").Completion;
-pub const RoutedModel = @import("routed_model.zig").RoutedModel;
 
 /// True when `Host` keeps its conversation state in a `main_agent` field that
 /// has `name`. Hosts that carry no agent state answer false. Inline, so the

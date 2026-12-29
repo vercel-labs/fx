@@ -98,7 +98,7 @@ fn canonicalCountLine(line: []const u8, label: []const u8) bool {
 
 /// The message that opened a turn, with who wrote it. A caller names both:
 /// the author decides whether the text is a request of the user's.
-pub const Opener = struct {
+const Opener = struct {
     author: types.MessageAuthor,
     text: []const u8,
 };

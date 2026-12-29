@@ -58,10 +58,6 @@ fn testToolReadsOnly(_: tool_dispatch.ToolInput) bool {
     return true;
 }
 
-fn testToolIsIrreversible(_: tool_dispatch.ToolInput) bool {
-    return false;
-}
-
 const test_tool_seed = tool_dispatch.Tool{
     .name = "test_tool",
     .description = "Test registered tool.",
@@ -72,7 +68,6 @@ const test_tool_seed = tool_dispatch.Tool{
     .decode = decodeTestInput,
     .call = callTestTool,
     .reads_only_fn = testToolReadsOnly,
-    .irreversible_fn = testToolIsIrreversible,
 };
 
 const test_read_file = blk: {

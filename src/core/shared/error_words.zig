@@ -72,7 +72,7 @@ pub fn named(name: []const u8) Words {
     return .{ .name = name };
 }
 
-pub const Words = struct {
+const Words = struct {
     name: []const u8,
 
     pub fn format(self: Words, writer: *std.Io.Writer) std.Io.Writer.Error!void {

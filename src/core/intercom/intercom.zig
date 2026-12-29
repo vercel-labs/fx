@@ -27,28 +27,20 @@ const contact = @import("contact.zig");
 const contacts = @import("contacts.zig");
 const availability = @import("availability.zig");
 
-pub const Contact = contact.Contact;
 pub const State = contact.State;
 pub const validId = contact.validId;
 pub const recordTitle = contact.recordTitle;
-pub const max_id_bytes = contact.max_id_bytes;
 pub const max_title_bytes = contact.max_title_bytes;
 pub const max_folder_bytes = contact.max_folder_bytes;
 pub const max_host_bytes = contact.max_host_bytes;
 
-pub const folder_name = contacts.folder_name;
 pub const openFolder = contacts.openFolder;
 pub const hostName = contacts.hostName;
 pub const Offer = contacts.Offer;
-pub const TakeError = contacts.TakeError;
-pub const WriteError = contacts.WriteError;
 pub const Scan = contacts.Scan;
 pub const ScanOptions = contacts.ScanOptions;
 pub const scan = contacts.scan;
 
-pub const Status = availability.Status;
-pub const Launch = availability.Launch;
-pub const Peer = availability.Peer;
 pub const Peers = availability.Peers;
 
 /// What `Peers.fold` takes from a scan.

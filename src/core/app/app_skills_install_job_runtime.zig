@@ -17,7 +17,7 @@ const skill_commands = @import("../skills/skill_commands.zig");
 const clone_budget_ms: i64 = 120_000;
 
 /// How a job ended: the install's result, or the error that stopped it before it had one.
-pub const Outcome = union(enum) {
+const Outcome = union(enum) {
     running,
     done: skill_commands.CommandResult,
     failed: anyerror,
@@ -135,11 +135,6 @@ pub const State = struct {
         debug_trace.logf("skills", "skill install retired reason=newer_install", .{});
         job.next = self.retired;
         self.retired = job;
-    }
-
-    /// Whether a job runs, or has a result the tick has not shown yet.
-    pub fn running(self: *const State) bool {
-        return self.job != null;
     }
 
     /// The ended job's outcome, or null while it runs. Valid until `finish`.

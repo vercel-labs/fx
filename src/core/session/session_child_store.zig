@@ -57,7 +57,6 @@ const AdvisoryLockError = error{
 
 pub const ManagedStat = struct {
     size: u64,
-    modified_at_ns: i128,
 };
 
 /// What a v2 session's blobs can fail with (D44).
@@ -118,17 +117,6 @@ pub const Blobs = struct {
     };
 };
 
-const ManagedEntry = struct {
-    relative_name: []u8,
-    display_path: ?[]u8,
-
-    pub fn deinit(self: *ManagedEntry, alloc: Allocator) void {
-        alloc.free(self.relative_name);
-        if (self.display_path) |path| alloc.free(path);
-        self.* = undefined;
-    }
-};
-
 const ManagedEntryList = struct {
     alloc: Allocator,
     names: [][]u8,
@@ -143,7 +131,6 @@ const ManagedEntryList = struct {
 const ManagedFileImpl = struct {
     alloc: Allocator,
     file: std.Io.File,
-    relative_name: []u8,
     display_path: ?[]u8,
 };
 
@@ -152,7 +139,6 @@ pub const ManagedFile = struct {
 
     pub fn deinit(self: *ManagedFile) void {
         self.impl.file.close(io_mod.getIo());
-        self.impl.alloc.free(self.impl.relative_name);
         if (self.impl.display_path) |path| self.impl.alloc.free(path);
         const alloc = self.impl.alloc;
         alloc.destroy(self.impl);
@@ -1050,20 +1036,7 @@ pub const SessionChildCapability = struct {
         mode: Mode,
         options: Options,
     ) TerminalInitError!SessionChildCapability {
-        var capability = initWithOptions(
-            alloc,
-            session_dir,
-            display_session_path,
-            mode,
-            options,
-        ) catch |err| return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.SessionPathUnsafe => error.SessionPathUnsafe,
-            error.PrivateStatePermissionsUnsupported => error.PrivateStatePermissionsUnsupported,
-            else => error.SessionChildStoreFailed,
-        };
-        capability.impl.allowed_kind = .terminal_state;
-        return capability;
+        return initTerminal(alloc, session_dir, display_session_path, mode, options, .terminal_state);
     }
 
     /// Opens a capability restricted to holder proofs in the owning durable
@@ -1074,6 +1047,17 @@ pub const SessionChildCapability = struct {
         display_session_path: []const u8,
         mode: Mode,
         options: Options,
+    ) TerminalInitError!SessionChildCapability {
+        return initTerminal(alloc, session_dir, display_session_path, mode, options, .terminal_proofs);
+    }
+
+    fn initTerminal(
+        alloc: Allocator,
+        session_dir: std.Io.Dir,
+        display_session_path: []const u8,
+        mode: Mode,
+        options: Options,
+        allowed_kind: ManagedChildKind,
     ) TerminalInitError!SessionChildCapability {
         var capability = initWithOptions(
             alloc,
@@ -1087,7 +1071,7 @@ pub const SessionChildCapability = struct {
             error.PrivateStatePermissionsUnsupported => error.PrivateStatePermissionsUnsupported,
             else => error.SessionChildStoreFailed,
         };
-        capability.impl.allowed_kind = .terminal_proofs;
+        capability.impl.allowed_kind = allowed_kind;
         return capability;
     }
 
@@ -1167,7 +1151,6 @@ pub const SessionChildCapability = struct {
         const managed = wrapManagedFile(
             alloc,
             file,
-            name,
             try self.impl.displayPath(alloc, kind, name),
         ) catch |err| {
             file.close(io_mod.getIo());
@@ -1197,7 +1180,6 @@ pub const SessionChildCapability = struct {
         return wrapManagedFile(
             alloc,
             file,
-            name,
             try self.impl.displayPath(alloc, kind, name),
         ) catch |err| {
             file.close(io_mod.getIo());
@@ -1306,13 +1288,11 @@ pub const SessionChildCapability = struct {
         kind: ManagedChildKind,
         name: []const u8,
         bytes: []const u8,
-    ) !ManagedEntry {
+    ) !void {
         try validateName(name);
         if (self.impl.mode != .writable) return error.SessionChildReadOnly;
         try self.impl.resolveIndeterminate(kind);
         const route_dir = (try self.impl.route(kind, true)).?;
-        var entry = try makeManagedEntry(self.impl, alloc, kind, name);
-        errdefer entry.deinit(alloc);
 
         io_mod.durableReplaceVerifiedWithOps(
             alloc,
@@ -1331,7 +1311,6 @@ pub const SessionChildCapability = struct {
             else => return error.SessionChildStoreFailed,
         };
         self.impl.clearIndeterminate(kind);
-        return entry;
     }
 
     pub fn acquireTimedAdvisoryLock(
@@ -1448,22 +1427,6 @@ pub const SessionChildCapability = struct {
         return true;
     }
 
-    pub fn indeterminateEntryName(
-        self: SessionChildCapability,
-        kind: ManagedChildKind,
-    ) ?[]const u8 {
-        return self.impl.indeterminate_names[@backingInt(kind)];
-    }
-
-    /// Returns non-authoritative metadata for compatibility rendering only.
-    pub fn displayRoutePath(
-        self: SessionChildCapability,
-        alloc: Allocator,
-        kind: ManagedChildKind,
-    ) ![]u8 {
-        return self.impl.displayRoutePath(alloc, kind);
-    }
-
     pub fn validateManagedName(name: []const u8) !void {
         try validateName(name);
     }
@@ -1557,41 +1520,22 @@ fn managedStat(file: std.Io.File) !ManagedStat {
     try verifyPrivateStat(stat);
     return .{
         .size = stat.size,
-        .modified_at_ns = stat.mtime.nanoseconds,
     };
 }
 
 fn wrapManagedFile(
     alloc: Allocator,
     file: std.Io.File,
-    name: []const u8,
     display_path: []u8,
 ) !ManagedFile {
     errdefer alloc.free(display_path);
-    const relative_name = try alloc.dupe(u8, name);
-    errdefer alloc.free(relative_name);
     const impl = try alloc.create(ManagedFileImpl);
     impl.* = .{
         .alloc = alloc,
         .file = file,
-        .relative_name = relative_name,
         .display_path = display_path,
     };
     return .{ .impl = impl };
-}
-
-fn makeManagedEntry(
-    impl: *CapabilityImpl,
-    alloc: Allocator,
-    kind: ManagedChildKind,
-    name: []const u8,
-) !ManagedEntry {
-    const relative_name = try alloc.dupe(u8, name);
-    errdefer alloc.free(relative_name);
-    return .{
-        .relative_name = relative_name,
-        .display_path = try impl.displayPath(alloc, kind, name),
-    };
 }
 
 fn openTestSession(
@@ -1891,13 +1835,12 @@ test "retained route handle contains pathname swaps" {
         .{ .is_directory = true },
     );
 
-    var second = try capability.atomicReplace(
+    try capability.atomicReplace(
         alloc,
         .tool_results,
         "second.txt",
         "contained",
     );
-    defer second.deinit(alloc);
 
     try std.testing.expectError(
         error.FileNotFound,
@@ -1933,8 +1876,7 @@ test "readRangeInto returns each chunk edge size exactly" {
         const bytes = try alloc.alloc(u8, size);
         defer alloc.free(bytes);
         @memset(bytes, 'r');
-        var written = try capability.atomicReplace(alloc, .tool_results, "edge.json", bytes);
-        written.deinit(alloc);
+        try capability.atomicReplace(alloc, .tool_results, "edge.json", bytes);
         var file = try capability.openFileReadOnly(alloc, .tool_results, "edge.json");
         defer file.deinit();
         const got = try file.readRangeInto(0, &out);
@@ -1995,13 +1937,12 @@ test "terminal capabilities are private route restricted and reject symlinks" {
         .{},
     );
     defer state.deinit();
-    var entry = try state.atomicReplace(
+    try state.atomicReplace(
         alloc,
         .terminal_state,
         "record.json",
         "{}",
     );
-    entry.deinit(alloc);
     try std.testing.expectError(
         error.SessionChildStoreFailed,
         state.atomicReplace(alloc, .terminal_proofs, "proof.bin", "proof"),
@@ -2085,8 +2026,7 @@ test "a v2 capability keeps terminal kinds in the terminal folder, made only by 
     try std.testing.expectError(error.FileNotFound, capability.openFileReadOnly(alloc, .terminal_state, "record.json"));
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io_mod.getIo(), "fx/terminal", .{ .follow_symlinks = false }));
 
-    var entry = try capability.atomicReplace(alloc, .terminal_state, "record.json", "{}");
-    entry.deinit(alloc);
+    try capability.atomicReplace(alloc, .terminal_state, "record.json", "{}");
     for ([_][]const u8{ "fx/terminal", "fx/terminal/kYIGy8ik0H3K" }) |sub_path| {
         const stat = try tmp.dir.statFile(io_mod.getIo(), sub_path, .{ .follow_symlinks = false });
         try std.testing.expectEqual(std.Io.File.Kind.directory, stat.kind);
@@ -2141,13 +2081,12 @@ test "post rename parent sync failure is indeterminate and next write reopens" {
     );
     try std.testing.expect(capability.hasIndeterminateEntry(.tool_results, "1.json"));
 
-    var resolved = try capability.atomicReplace(
+    try capability.atomicReplace(
         alloc,
         .tool_results,
         "1.json",
         "{\"id\":1,\"resolved\":true}",
     );
-    defer resolved.deinit(alloc);
     try std.testing.expect(!capability.hasIndeterminateEntry(.tool_results, "1.json"));
 
     var file = try capability.openFileReadOnly(alloc, .tool_results, "1.json");

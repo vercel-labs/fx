@@ -17,10 +17,8 @@ const session_permission_state = @import("../permissions/session_permission_stat
 const json_decode = @import("../shared/json_decode.zig");
 const json_depth = @import("../shared/json_depth.zig");
 const text_utils = @import("../shared/text_utils.zig");
-const private_file_permissions = std.Io.File.Permissions.fromMode(0o600);
 
 const Allocator = std.mem.Allocator;
-const Identifier = session_event.Identifier;
 const private_dir_permissions = std.Io.File.Permissions.fromMode(0o700);
 /// Real first events stay under 2 KiB; this leaves room for two maximum-length
 /// workspace paths while keeping listing reads independent of log size.
@@ -397,12 +395,6 @@ pub const ConversationRecoveryBoundary = struct {
     turn_open: bool = false,
 };
 
-fn find_conversation_recovery_boundary(alloc: Allocator, dir: *io_mod.VerifiedDir) !ConversationRecoveryBoundary {
-    const scan = try scan_conversation_recovery(alloc, dir);
-    if (scan.complete) return error.SessionRecoveryNotNeeded;
-    return scan.boundary;
-}
-
 const ConversationRecovery = struct {
     boundary: ConversationRecoveryBoundary,
 };
@@ -540,8 +532,8 @@ test "conversation recovery boundary validates prefix and never edits source" {
     for (suffixes) |suffix| {
         const bytes = try std.mem.concat(alloc, u8, &.{ prefix, suffix });
         defer alloc.free(bytes);
-        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = events_file, .data = bytes, .flags = .{ .permissions = private_file_permissions } });
-        const boundary = try find_conversation_recovery_boundary(alloc, &dir);
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = events_file, .data = bytes, .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) } });
+        const boundary = (try classify_conversation_recovery(alloc, &dir, "")).boundary;
         try std.testing.expectEqual(prefix.len, boundary.bytes);
         try std.testing.expectEqual(@as(u64, 3), boundary.seq);
         try std.testing.expect(!boundary.turn_open);
@@ -549,10 +541,10 @@ test "conversation recovery boundary validates prefix and never edits source" {
         defer alloc.free(actual);
         try std.testing.expectEqualStrings(bytes, actual);
     }
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = events_file, .data = prefix, .flags = .{ .permissions = private_file_permissions } });
-    try std.testing.expectError(error.SessionRecoveryNotNeeded, find_conversation_recovery_boundary(alloc, &dir));
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = events_file, .data = "invalid\n", .flags = .{ .permissions = private_file_permissions } });
-    try std.testing.expectError(error.SessionRecoveryBoundaryInvalid, find_conversation_recovery_boundary(alloc, &dir));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = events_file, .data = prefix, .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) } });
+    try std.testing.expectError(error.SessionRecoveryNotNeeded, classify_conversation_recovery(alloc, &dir, ""));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = events_file, .data = "invalid\n", .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) } });
+    try std.testing.expectError(error.SessionRecoveryBoundaryInvalid, classify_conversation_recovery(alloc, &dir, ""));
 }
 
 test "conversation recovery rejects checkpoint cuts inside tool batches" {
@@ -571,15 +563,15 @@ test "conversation recovery rejects checkpoint cuts inside tool batches" {
         for ([_][]const u8{ "", "invalid\n" }) |tail| {
             const bytes = try alloc.print("{s}{{\"schema_version\":1,\"seq\":7,\"timestamp_ms\":1,\"event\":{{\"context_checkpoint\":{{\"covers_through_seq\":{d},\"summary\":\"checkpoint\"}}}}}}\n{s}", .{ prefix, coverage, tail });
             defer alloc.free(bytes);
-            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = events_file, .data = bytes, .flags = .{ .permissions = private_file_permissions } });
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = events_file, .data = bytes, .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) } });
             if (coverage >= 2 and coverage <= 4) {
-                const boundary = try find_conversation_recovery_boundary(alloc, &dir);
+                const boundary = (try classify_conversation_recovery(alloc, &dir, "")).boundary;
                 try std.testing.expectEqual(prefix.len, boundary.bytes);
                 try std.testing.expectEqual(@as(u64, 6), boundary.seq);
             } else if (tail.len == 0) {
-                try std.testing.expectError(error.SessionRecoveryNotNeeded, find_conversation_recovery_boundary(alloc, &dir));
+                try std.testing.expectError(error.SessionRecoveryNotNeeded, classify_conversation_recovery(alloc, &dir, ""));
             } else {
-                const boundary = try find_conversation_recovery_boundary(alloc, &dir);
+                const boundary = (try classify_conversation_recovery(alloc, &dir, "")).boundary;
                 try std.testing.expectEqual(bytes.len - tail.len, boundary.bytes);
             }
         }
@@ -590,7 +582,7 @@ test "conversation recovery allocation failures do not become corruption" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var dir = io_mod.VerifiedDir{ .dir = tmp.dir };
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = events_file, .flags = .{ .permissions = private_file_permissions }, .data = "{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"user\":{\"text\":\"fact\"}}}\n" ++
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = events_file, .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) }, .data = "{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"user\":{\"text\":\"fact\"}}}\n" ++
         "{\"schema_version\":1,\"seq\":2,\"timestamp_ms\":1,\"event\":{\"assistant\":{\"text\":\"saved\"}}}\n" ++
         "{\"schema_version\":1,\"seq\":3,\"timestamp_ms\":1,\"event\":{\"turn_completed\":{}}}\n" ++
         "{\"schema_version\":1,\"seq\":4,\"timestamp_ms\":1,\"event\":{\"context_checkpoint\":{\"covers_through_seq\":1,\"summary\":\"retained fact\"}}}\n" ++
@@ -598,7 +590,7 @@ test "conversation recovery allocation failures do not become corruption" {
         "{\"schema_version\":1,\"seq\":6,\"timestamp_ms\":1,\"event\":{\"tool_call\":{\"call_id\":\"call1\",\"tool_name\":\"shell\",\"arguments_json\":\"{}\"}}}\ninvalid\n" });
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
         fn check(alloc: Allocator, source: *io_mod.VerifiedDir) !void {
-            const boundary = try find_conversation_recovery_boundary(alloc, source);
+            const boundary = (try classify_conversation_recovery(alloc, source, "")).boundary;
             try std.testing.expectEqual(@as(u64, 4), boundary.seq);
         }
     }.check, .{&dir});
@@ -609,13 +601,13 @@ test "conversation recovery state preserves allocation errors and contains inval
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var dir = io_mod.VerifiedDir{ .dir = tmp.dir };
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = manifest_file, .flags = .{ .permissions = private_file_permissions }, .data = "{\"schema_version\":4,\"id\":\"recovery-source\",\"created_at_ms\":1,\"updated_at_ms\":1,\"origin_workspace_root\":\"/tmp\",\"workspace_root\":\"/tmp\",\"conversation_language\":\"en\",\"provider\":\"gateway\",\"model\":\"test/model\",\"effort\":\"auto\",\"fast_mode\":false,\"title\":null,\"subagent_child\":false}" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = manifest_file, .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) }, .data = "{\"schema_version\":4,\"id\":\"recovery-source\",\"created_at_ms\":1,\"updated_at_ms\":1,\"origin_workspace_root\":\"/tmp\",\"workspace_root\":\"/tmp\",\"conversation_language\":\"en\",\"provider\":\"gateway\",\"model\":\"test/model\",\"effort\":\"auto\",\"fast_mode\":false,\"title\":null,\"subagent_child\":false}" });
     const prefix =
         "{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"user\":{\"text\":\"fact\"}}}\n" ++
         "{\"schema_version\":1,\"seq\":2,\"timestamp_ms\":1,\"event\":{\"assistant\":{\"text\":\"saved\"}}}\n" ++
         "{\"schema_version\":1,\"seq\":3,\"timestamp_ms\":1,\"event\":{\"turn_completed\":{}}}\n";
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = events_file, .flags = .{ .permissions = private_file_permissions }, .data = prefix ++ "invalid\n" });
-    const boundary = try find_conversation_recovery_boundary(alloc, &dir);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = events_file, .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) }, .data = prefix ++ "invalid\n" });
+    const boundary = (try classify_conversation_recovery(alloc, &dir, "")).boundary;
     try std.testing.expectError(error.SessionRecoveryBoundaryInvalid, load_conversation_recovery_state(alloc, &dir, "wrong-id", boundary));
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
         fn check(a: Allocator, source: *io_mod.VerifiedDir, cut: ConversationRecoveryBoundary) !void {
@@ -729,7 +721,6 @@ fn isConversationMetadata(alloc: Allocator, bytes: []const u8) !bool {
 const HistoryFrame = struct {
     log_offset: u64,
     log_bytes: u32,
-    line_crc: u32,
     envelope: session_event.ConversationEnvelope,
 
     fn nextOffset(self: HistoryFrame) u64 {
@@ -751,10 +742,6 @@ const HistoryFrameSource = struct {
     buffer: [8192]u8 = undefined,
     reader: ?std.Io.File.Reader = null,
     log_next: u64 = 0,
-    /// Cache-file offset of the last frame served from the snapshot, null when
-    /// the last frame came from the log. The writable scan uses this to mirror
-    /// log truncations into the cache.
-    last_frame_snapshot_file_offset: ?u64 = null,
 
     /// Verifies the snapshot against the already-open log file and prepares a
     /// merged source. Pure log when the cache is absent or invalid.
@@ -790,7 +777,6 @@ const HistoryFrameSource = struct {
         self.cursor = undefined;
         self.reader = null;
         self.log_next = 0;
-        self.last_frame_snapshot_file_offset = null;
     }
 
     fn coveredLogBytes(self: *const HistoryFrameSource) u64 {
@@ -824,7 +810,6 @@ const HistoryFrameSource = struct {
     fn reset(self: *HistoryFrameSource) void {
         if (self.verified != null) self.cursor.reset();
         self.reader = null;
-        self.last_frame_snapshot_file_offset = null;
         self.refresh() catch |err| {
             debug_trace.logf("session", "history source refresh failed err={s}; keeping stale length", .{@errorName(err)});
         };
@@ -838,16 +823,13 @@ const HistoryFrameSource = struct {
             if (self.cursor.index < verified.frames.len) {
                 const meta = verified.frames[self.cursor.index];
                 const envelope = (try self.cursor.next(arena)) orelse return error.InvalidCache;
-                self.last_frame_snapshot_file_offset = meta.file_offset;
                 return .{
                     .log_offset = meta.log_offset,
                     .log_bytes = meta.log_bytes,
-                    .line_crc = meta.line_crc,
                     .envelope = envelope,
                 };
             }
         }
-        self.last_frame_snapshot_file_offset = null;
         return self.nextFromLog(arena);
     }
 
@@ -864,7 +846,6 @@ const HistoryFrameSource = struct {
         return .{
             .log_offset = frame_offset,
             .log_bytes = @intCast(line.bytes.len),
-            .line_crc = std.hash.Crc32.hash(line.bytes),
             .envelope = decoded.value,
         };
     }
@@ -881,7 +862,6 @@ const HistoryFrameSource = struct {
                 return .{
                     .log_offset = meta.log_offset,
                     .log_bytes = meta.log_bytes,
-                    .line_crc = meta.line_crc,
                     .envelope = envelope,
                 };
             }
@@ -891,7 +871,6 @@ const HistoryFrameSource = struct {
         return .{
             .log_offset = log_offset,
             .log_bytes = @intCast(line.bytes.len),
-            .line_crc = std.hash.Crc32.hash(line.bytes),
             .envelope = decoded.value,
         };
     }
@@ -922,8 +901,6 @@ fn replayConversationHistory(
             .summary = summary,
             .removed_turn_count = window.prior_turn_count,
             .compaction_count = window.compaction_count,
-            .root_user_messages_complete = false,
-            .permission_feedback_complete = false,
         } });
     }
     if (window.active_user_offset) |user_offset| {
@@ -1155,8 +1132,6 @@ fn load_conversation_archive_from_source(
                     .summary = try alloc.dupe(u8, value.summary),
                     .removed_turn_count = raw_turn_count,
                     .compaction_count = compaction_count,
-                    .root_user_messages_complete = false,
-                    .permission_feedback_complete = false,
                 } };
             },
         };
@@ -1864,7 +1839,7 @@ pub const ConversationTurnBuilder = struct {
         } };
     }
 
-    pub fn takeExecution(
+    fn takeExecution(
         self: *ConversationTurnBuilder,
         files_source: []const types.FileEvidence,
         turn_summary: ?types.TurnSummary,
@@ -2445,8 +2420,6 @@ pub const OpenMode = enum {
     read_only,
     writable,
 };
-
-pub const CommitPosition = session_replay.CommitPosition;
 
 test {
     _ = history_snapshot;

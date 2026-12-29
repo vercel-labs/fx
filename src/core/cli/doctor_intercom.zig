@@ -117,7 +117,7 @@ fn appendIntercomReport(
     const detail = try out.toOwnedSlice();
     if (report.bad_permissions > 0) {
         const fix = profile_paths.displayText(
-            "remove symlinks and make ~/.fx/intercom private with chmod -R go-rwx ~/.fx/intercom, then " ++ Area.again(.sessions),
+            "remove symlinks and make ~/.fx and ~/.fx/intercom private with chmod go-rwx ~/.fx && chmod -R go-rwx ~/.fx/intercom, then " ++ Area.again(.sessions),
         );
         try doctor_runtime.appendCheckOwnedStaticFix(checks, alloc, .intercom, status, detail, fix);
     } else if (report.stale_contacts > 0 or report.orphan_spool_files > 0) {

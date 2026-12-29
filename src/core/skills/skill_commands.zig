@@ -42,7 +42,7 @@ pub const Command = union(enum) {
     usage,
 };
 
-pub const Notice = struct {
+const Notice = struct {
     text: []u8,
     reload: bool = false,
 };

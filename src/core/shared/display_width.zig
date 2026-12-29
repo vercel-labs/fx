@@ -2,7 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const unicode_data = @import("unicode_display_data.zig");
 
-const PackedRange = packed struct(u32) {
+pub const PackedRange = packed struct(u32) {
     first: u18,
     span: u14,
 };
@@ -176,7 +176,7 @@ const rgi_build = blk: {
 const RgiData = @TypeOf(rgi_build);
 const rgi_data: RgiData = rgi_build;
 
-pub const DecodedRune = struct {
+const DecodedRune = struct {
     len: usize,
     codepoint: u21,
 };
@@ -758,6 +758,24 @@ pub noinline fn ansiSequenceEnd(text: []const u8, index: usize) usize {
     return if (kind < 0x80) @min(index + 2, text.len) else index + 1;
 }
 
+/// Copies `text` without ANSI escape sequences (`ansiSequenceEnd`). Test-only;
+/// the caller frees the returned slice with `alloc.free`.
+pub fn stripAnsiForTest(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
+    if (comptime !builtin.is_test) @compileError("stripAnsiForTest is test-only");
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] == 0x1b) {
+            i = ansiSequenceEnd(text, i);
+            continue;
+        }
+        try out.append(alloc, text[i]);
+        i += 1;
+    }
+    return out.toOwnedSlice(alloc);
+}
+
 /// Whether the escape at `bytes[start..end]`, where `end` is
 /// `ansiSequenceEnd(bytes, start)`, is whole: a later byte cannot make it
 /// longer. One that ends with `bytes` before its final byte or terminator,
@@ -795,13 +813,6 @@ pub fn isEscapeIntermediate(byte: u8) bool {
 
 pub fn isEscapeFinal(byte: u8) bool {
     return byte >= 0x30 and byte <= 0x7e;
-}
-
-noinline fn previousRuneStart(text: []const u8, end: usize) usize {
-    if (end == 0) return 0;
-    var i = end - 1;
-    while (i > 0 and (text[i] & 0b1100_0000) == 0b1000_0000) : (i -= 1) {}
-    return i;
 }
 
 pub noinline fn statusPrefixEnd(label: []const u8) usize {
@@ -1090,7 +1101,7 @@ pub fn isAmbiguousWidth(codepoint: u21) bool {
     return isInRanges(codepoint, &ambiguous_ranges);
 }
 
-fn isInRanges(codepoint: u21, ranges: []const PackedRange) bool {
+pub fn isInRanges(codepoint: u21, ranges: []const PackedRange) bool {
     var low: usize = 0;
     var high = ranges.len;
     while (low < high) {
@@ -1222,29 +1233,16 @@ fn isWordPieceWhitespace(byte: u8) bool {
 /// which is a piece of its own. The bytes of an ANSI escape sequence count
 /// as text.
 pub fn nextWordPieceEnd(bytes: []const u8, start: usize) usize {
-    return wordPieceEnd(bytes, start, .text);
+    return wordPieceEnd(bytes, start);
 }
 
-/// `nextWordPieceEnd` for text with ANSI escape sequences in it: a sequence
-/// takes no cell, and a piece never ends inside one.
-pub fn nextWordPieceEndIgnoringAnsi(bytes: []const u8, start: usize) usize {
-    return wordPieceEnd(bytes, start, .ignored);
-}
-
-const AnsiEscapes = enum { text, ignored };
-
-fn wordPieceEnd(bytes: []const u8, start: usize, escapes: AnsiEscapes) usize {
+fn wordPieceEnd(bytes: []const u8, start: usize) usize {
     if (start >= bytes.len) return bytes.len;
     var i = start;
     var saw_visible = false;
 
     while (i < bytes.len) {
         const byte = bytes[i];
-        if (escapes == .ignored and byte == 0x1b) {
-            const end = ansiSequenceEnd(bytes, i);
-            i = if (end > i) end else i + 1;
-            continue;
-        }
         if (isWordPieceWhitespace(byte)) break;
         if (byte < 0x80) {
             const unit = displayUnitAt(bytes, i);
@@ -1627,13 +1625,6 @@ test "ansiSequenceEnd skips an escape with intermediate bytes through its final 
     try std.testing.expectEqual(@as(usize, 12), visibleWidthIgnoringAnsi("\x1b%G\x1b)0\x1b#8Build failed\x1b(B\x1b[m"));
     try std.testing.expectEqual(@as(usize, 14), visibleWidthIgnoringAnsi("\x1b]8;;file:///x\x07Problems found\x1b]8;;\x07"));
     try std.testing.expectEqual(@as(usize, 14), visibleWidthIgnoringAnsi("\x1b]8;;file:///x\x1b\\Problems found\x1b]8;;\x1b\\"));
-}
-
-test "previousRuneStart preserves byte-boundary behavior" {
-    try std.testing.expectEqual(@as(usize, 4), previousRuneStart("hello", 5));
-    try std.testing.expectEqual(@as(usize, 1), previousRuneStart("a\xf0\x9f\x98\x80b", 5));
-    try std.testing.expectEqual(@as(usize, 0), previousRuneStart("", 0));
-    try std.testing.expectEqual(@as(usize, 0), previousRuneStart("a", 1));
 }
 
 test "prefixByWidth and suffixByWidth preserve boundary behavior" {
@@ -2127,29 +2118,13 @@ fn fuzzNextWordPieceEnd(_: void, smith: *std.testing.Smith) !void {
     const text = buffer[0..len];
 
     try std.testing.expectEqual(text.len, nextWordPieceEnd(text, text.len));
-    try std.testing.expectEqual(text.len, nextWordPieceEndIgnoringAnsi(text, text.len));
 
-    inline for (.{ .{ nextWordPieceEnd, false }, .{ nextWordPieceEndIgnoringAnsi, true } }) |case| {
-        const pieceEnd, const skip_ansi = case;
-        var pos: usize = 0;
-        while (pos < text.len) {
-            const end = pieceEnd(text, pos);
-            try std.testing.expect(end > pos and end <= text.len);
-            try std.testing.expect(isValidUtf8Boundary(text, end));
-            if (skip_ansi) {
-                var j = pos;
-                while (j < end) {
-                    if (text[j] == 0x1b) {
-                        const esc_end = ansiSequenceEnd(text, j);
-                        try std.testing.expect(esc_end <= end);
-                        j = if (esc_end > j) esc_end else j + 1;
-                    } else {
-                        j += 1;
-                    }
-                }
-            }
-            pos = end;
-        }
+    var pos: usize = 0;
+    while (pos < text.len) {
+        const end = nextWordPieceEnd(text, pos);
+        try std.testing.expect(end > pos and end <= text.len);
+        try std.testing.expect(isValidUtf8Boundary(text, end));
+        pos = end;
     }
 }
 
