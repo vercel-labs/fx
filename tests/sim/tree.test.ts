@@ -1,6 +1,5 @@
 // The tree check must fail for each way that a turn can go wrong.
 import { expect, test } from "bun:test";
-import "./run.test";
 import type { Seen } from "./fx";
 import { compare } from "./tree";
 
@@ -87,4 +86,20 @@ test("a content filter resend shows under the step that resends", () => {
           tool starts
       turn ends
   `)).toBeUndefined();
+});
+
+test("a hanging Fx.start ends at SIM_LIMIT_MS, retries once, and reports ERROR", () => {
+  const { mkdtempSync, readFileSync, rmSync, writeFileSync } = require("node:fs"), { tmpdir } = require("node:os"), { join } = require("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "sim-hang-")), log = join(dir, "log"), preload = join(dir, "p.ts");
+  try {
+    writeFileSync(preload, `import { appendFileSync } from "node:fs"; import { Fx } from ${JSON.stringify(join(import.meta.dir, "fx"))};
+      Fx.start = (async (_s: any, id = "") => { appendFileSync(${JSON.stringify(log)}, id + "\\n"); await new Promise(() => {}); }) as any;`);
+    const r = Bun.spawnSync([process.execPath, "--preload", preload, "run.ts", "PERM-1", "--fx", "pr", "--jobs", "1"], { cwd: import.meta.dir, env: { ...process.env, SIM_LIMIT_MS: "60" }, timeout: 2_000 });
+    const out = r.stdout.toString() + r.stderr.toString(), ids = readFileSync(log, "utf8").trim().split("\n");
+    expect(r.exitCode).toBe(2);
+    expect(ids.length).toBe(2);
+    expect(ids[1]).toBe(`${ids[0]}-again`);
+    expect(out).toContain("ERROR");
+    expect(out).not.toContain("BROKEN");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

@@ -45,15 +45,10 @@ export class Box {
     box.tool("tmux", `TMUX_TMPDIR=${root}/box exec ${sh("which", "tmux")} -u -L box "$@"`);
     box.tool("date", `exec /usr/bin/perl -MTime::HiRes=time -e 'open F, "<", "${root}/clock"; read F, $_, 8; printf "%d\\n", time * 1000 + (unpack "q") / 1e6'`);
     box.tool("bun", `exec ${process.execPath} "$@"`);
-    try {
-      await box.must("hdiutil", "create", "-quiet", "-size", `${diskMb}m`, "-fs", "APFS", "-volname", "fx-sim", box.image);
-      await box.powerOn();
-      await box.run("date +%s%3N"); // the first start of perl can take a second
-      return box;
-    } catch (err) {
-      box.stopNow();
-      throw err;
-    }
+    await box.must("hdiutil", "create", "-quiet", "-size", `${diskMb}m`, "-fs", "APFS", "-volname", "fx-sim", box.image);
+    await box.powerOn();
+    await box.run("date +%s%3N"); // the first start of perl can take a second
+    return box;
   }
 
   private tool(name: string, text: string) { writeFileSync(join(this.root, "bin", name), `#!/bin/sh\n${text}\n`); chmodSync(join(this.root, "bin", name), 0o755); }

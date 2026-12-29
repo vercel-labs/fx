@@ -25,19 +25,14 @@ export class Fx {
     // "planted:late-ping" is the build `planted` with that bug switched on.
     const [build, bug] = (setup.fx ?? "release").split(":");
     const fx = new Fx(await ThisBox.start({ ...setup, fx: build }, id), { ...setup, env: { ...setup.env, ...(bug ? { FX_PLANTED: bug } : {}) } });
-    try {
-      await fx.box.run("mkdir -p /data/home /data/fx /data/ws && cd /data/ws && git init -q .; cd /");
-      await fx.box.write("/data/fx/settings.json", JSON.stringify({ sandbox: "none", ...(setup.login ? { provider: "gateway", credential_source: "fx_login" } : {}), ...setup.settings }));
-      if (setup.login) {
-        const expires_at_ms = (await fx.box.now()) + 10 * 3600 * 1000;
-        await fx.box.write("/data/fx/auth.json", JSON.stringify({ version: 1, issuer: "http://127.0.0.1:8080", client_id: "test-client", access_token: "token-one", refresh_token: "refresh-one", expires_at_ms, scope: "openid offline_access use:ai-gateway", token_type: "Bearer", team_id: "team_alpha", team_slug: "alpha-team" }));
-        await fx.box.run("chmod 700 /data/fx; chmod 600 /data/fx/*.json");
-      }
-      return fx;
-    } catch (err) {
-      await fx.stop().catch(() => {});
-      throw err;
+    await fx.box.run("mkdir -p /data/home /data/fx /data/ws && cd /data/ws && git init -q .; cd /");
+    await fx.box.write("/data/fx/settings.json", JSON.stringify({ sandbox: "none", ...(setup.login ? { provider: "gateway", credential_source: "fx_login" } : {}), ...setup.settings }));
+    if (setup.login) {
+      const expires_at_ms = (await fx.box.now()) + 10 * 3600 * 1000;
+      await fx.box.write("/data/fx/auth.json", JSON.stringify({ version: 1, issuer: "http://127.0.0.1:8080", client_id: "test-client", access_token: "token-one", refresh_token: "refresh-one", expires_at_ms, scope: "openid offline_access use:ai-gateway", token_type: "Bearer", team_id: "team_alpha", team_slug: "alpha-team" }));
+      await fx.box.run("chmod 700 /data/fx; chmod 600 /data/fx/*.json");
     }
+    return fx;
   }
 
   readonly model = {
