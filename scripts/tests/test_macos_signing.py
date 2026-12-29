@@ -1321,7 +1321,7 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         expected_jobs = sorted((
             "cdn-backfill.yml:backfill dev.yml:build dev.yml:build-green dev.yml:deploy-web dev.yml:publish main-ci-rerun.yml:rerun-once maintenance.yml:macos-build maintenance.yml:prune nightly.yml:acp-live nightly.yml:binary-size-macos-build nightly.yml:dry-run-report nightly.yml:fuzz-1 "
             "nightly.yml:fuzz-2 nightly.yml:fuzz-3 nightly.yml:macos-e2e-report nightly.yml:pgso-stale-linux-arm64-report nightly.yml:pgso-stale-macos-arm64-report pgso-linux-arm64.yml:seed pgso-linux-x86_64.yml:seed pgso-macos-arm64.yml:seed pgso-weekly-e2e.yml:report pr-retrigger-hint.yml:hint pr.yml:binary-size publish-libfx.yml:publish "
-            "release-dry-run.yml:report release.yml:build-linux-aarch64 release.yml:build-linux-aarch64-fast release.yml:build-linux-x86_64 release.yml:build-linux-x86_64-fast release.yml:build-macos-arm64 release.yml:build-macos-arm64-fast release.yml:build-macos-x86_64 release.yml:release release.yml:sign-macos-arm64 release.yml:sign-macos-x86_64 sign-macos-arm64-from-run.yml:sign-macos-arm64"
+            "release-dry-run.yml:report release.yml:build-linux-aarch64 release.yml:build-linux-aarch64-fast release.yml:build-linux-x86_64 release.yml:build-linux-x86_64-fast release.yml:build-macos-arm64 release.yml:build-macos-arm64-fast release.yml:build-macos-x86_64 release.yml:release release.yml:sign-macos-arm64 release.yml:sign-macos-x86_64 release.yml:sign-release sign-macos-arm64-from-run.yml:sign-macos-arm64"
         ).split())
         checked, privileged, mutable, shas = self._audit_pinned_uses(full_files=full_files)
         self.assertLessEqual(set(full_files), checked)
