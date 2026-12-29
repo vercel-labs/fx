@@ -255,7 +255,7 @@ async function expectBlocked(t: Root, gw: Gw, cloudFile: string) {
   expect(r.timedOut).toBe(true);
   expect(log).toContain("BLOCKED ");
   expect(log).toContain(`pol=0 path=${cloudFile}`);
-  expect(toolTexts(gw).length).toBe(0);
+  expect(gw.requests.length, "fx sends nothing before it has read the hook files").toBe(0);
 }
 describe.skipIf(!DARWIN)("cloud files under the dataless policy", () => {
   test.skipIf(!tmuxAvailable())(
@@ -363,8 +363,9 @@ describe.skipIf(!DARWIN)("cloud files under the dataless policy", () => {
         {
           id: "deny-shell",
           tool: "shell",
-          command: "/bin/sh",
-          args: ["-c", `: > '${hookRan}'; echo no >&2; exit 2`],
+          // Not a program of macOS: with system protection off, it gets the test library and cannot start with it.
+          command: process.execPath,
+          args: ["-e", `require("fs").writeFileSync(${JSON.stringify(hookRan)}, ""); console.log(JSON.stringify({ decision: "deny", reason: "no" }))`],
         },
       ],
     },
@@ -416,7 +417,7 @@ describe.skipIf(!DARWIN)("cloud files under the dataless policy", () => {
       expect(r.timedOut).toBe(false);
       expect(r.code).toBe(0);
       expect(gw.requests.length).toBeGreaterThan(0);
-      expect(existsSync(hookRan)).toBe(true);
+      expect(existsSync(hookRan), `${r.stdout}\n${r.stderr}`).toBe(true);
       expect(existsSync(marker)).toBe(false);
       expect(log).toContain("READ ");
       expect(log).not.toContain("OFF ");
@@ -447,7 +448,7 @@ describe.skipIf(!DARWIN)("cloud files under the dataless policy", () => {
       expect(r.timedOut).toBe(false);
       expect(r.code).toBe(0);
       expect(gw.requests.length).toBeGreaterThan(0);
-      expect(existsSync(hookRan)).toBe(true);
+      expect(existsSync(hookRan), `${r.stdout}\n${r.stderr}`).toBe(true);
       expect(existsSync(marker)).toBe(false);
       expect(log).toContain("READ ");
       expect(log).not.toContain("OFF ");
