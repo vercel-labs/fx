@@ -131,6 +131,69 @@ fn profileFileFromHome(
     return .present;
 }
 
+pub const Stamp = struct { home: u32 = 0, value: u32 = 0 };
+var fx_logout_home: std.atomic.Value(u32) = .init(0);
+var fx_logout_val: std.atomic.Value(u32) = .init(0);
+
+fn openProfileDir(home: []const u8) ?std.Io.Dir {
+    const io = io_mod.getIo();
+    var parent = std.Io.Dir.openDirAbsolute(io, profile_paths.rootParent(home), .{}) catch return null;
+    defer parent.close(io);
+    return parent.openDir(io, profile_paths.rootName(), .{ .follow_symlinks = false }) catch null;
+}
+
+fn mixEntry(h: *std.hash.Wyhash, dir: std.Io.Dir, name: []const u8) bool {
+    const st = dir.statFile(io_mod.getIo(), name, .{ .follow_symlinks = false }) catch return false;
+    h.update(std.mem.asBytes(&[5]u64{ @backingInt(st.kind), @intCast(st.inode), @truncate(@as(u96, @bitCast(st.mtime.nanoseconds))), @truncate(@as(u96, @bitCast(st.ctime.nanoseconds))), st.size }));
+    return true;
+}
+
+/// Cross-process fingerprint of the auth profile (or `fx-logout-stamp` when `logout_only`).
+pub noinline fn authStamp(is_fx: bool, logout_only: bool) Stamp {
+    if (comptime host_target.is_wasm) return .{};
+    const home = io_mod.homeDir() orelse return .{};
+    const home_fp = @as(u32, @truncate(std.hash.Wyhash.hash(std.hash.Wyhash.hash(1, profile_paths.rootParent(home)), profile_paths.rootName()))) | 1;
+    var dir = openProfileDir(home) orelse return .{ .home = home_fp, .value = if (logout_only) 0 else home_fp };
+    defer dir.close(io_mod.getIo());
+    var h = std.hash.Wyhash.init(if (logout_only) 3 else home_fp);
+    if (logout_only) return .{ .home = home_fp, .value = if (mixEntry(&h, dir, "fx-logout-stamp")) @as(u32, @truncate(h.final())) | 1 else 0 };
+    const files: []const []const u8 = if (is_fx) &.{ ".", "auth-stamp", profile_paths.auth_file_name, "logins.json", "logins", "credentials" } else &.{ ".", "auth-stamp", profile_paths.google_auth_file_name };
+    for (files, 1..) |name, i| if (!mixEntry(&h, dir, name)) h.update(&.{@intCast(i)});
+    return .{ .home = home_fp, .value = @truncate(h.final()) };
+}
+
+pub fn noteFxLoginVerified(s: Stamp) void {
+    if (s.home == 0) return;
+    fx_logout_val.store(s.value, .seq_cst);
+    fx_logout_home.store(s.home, .seq_cst);
+}
+
+pub fn fxLoginSignedOutSinceVerified() bool {
+    const home = fx_logout_home.load(.seq_cst);
+    const val = fx_logout_val.load(.seq_cst);
+    if (home == 0) return false;
+    const cur = authStamp(true, true);
+    return cur.home == home and cur.value != 0 and cur.value != val;
+}
+
+/// Best-effort marker update inside an existing profile dir; never creates it.
+pub noinline fn bumpAuthStamp(is_logout: bool) void {
+    if (comptime host_target.is_wasm) return;
+    const io = io_mod.getIo();
+    var dir = openProfileDir(io_mod.homeDir() orelse return) orelse return;
+    defer dir.close(io);
+    for ([2]?[]const u8{ "auth-stamp", if (is_logout) "fx-logout-stamp" else null }) |maybe| {
+        const name = maybe orelse continue;
+        var raw: [8]u8 = undefined;
+        io.random(&raw);
+        var tmp: [23]u8 = undefined;
+        tmp[0..7].* = ".stamp.".*;
+        tmp[7..23].* = std.fmt.bytesToHex(raw, .lower);
+        dir.writeFile(io, .{ .sub_path = &tmp, .data = &raw, .flags = .{ .exclusive = true, .permissions = .fromMode(0o600) } }) catch continue;
+        dir.rename(&tmp, dir, name, io) catch dir.deleteFile(io, &tmp) catch {};
+    }
+}
+
 test "a login file another fx replaces after this one opened it is opened again" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -253,4 +316,35 @@ test "credential write admission accepts missing files and rejects read-only tar
         try file.setPermissions(std.testing.io, std.Io.File.Permissions.fromMode(mode));
         try std.testing.expectError(error.CredentialStorageUnavailable, requireWritableInDir(tmp.dir, "auth.json"));
     }
+}
+
+test "authStamp and bumpAuthStamp detect changes and logout without creating profile dir" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const stored_login_testing = @import("stored_login_testing.zig");
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    defer {
+        fx_logout_home.store(0, .seq_cst);
+        fx_logout_val.store(0, .seq_cst);
+    }
+    home.tmp.dir.deleteTree(t.io, ".fx") catch {};
+    bumpAuthStamp(true);
+    try t.expectError(error.FileNotFound, home.tmp.dir.statFile(t.io, ".fx", .{}));
+    try home.tmp.dir.createDir(t.io, ".fx", .fromMode(0o700));
+    const s0 = authStamp(true, false);
+    const l0 = authStamp(true, true);
+    try t.expectEqual(@as(u32, 0), l0.value);
+    noteFxLoginVerified(l0);
+    try t.expect(!fxLoginSignedOutSinceVerified());
+    bumpAuthStamp(false);
+    try t.expect(authStamp(true, false).value != s0.value);
+    try t.expect(!fxLoginSignedOutSinceVerified());
+    const s1 = authStamp(true, false);
+    bumpAuthStamp(true);
+    try t.expect(authStamp(true, false).value != s1.value);
+    try t.expect(fxLoginSignedOutSinceVerified());
+    noteFxLoginVerified(authStamp(true, true));
+    try t.expect(!fxLoginSignedOutSinceVerified());
 }

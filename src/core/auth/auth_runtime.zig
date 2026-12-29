@@ -29,6 +29,7 @@ const provider_picker_catalog = @import("provider_picker_catalog.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const stored_login_testing = @import("stored_login_testing.zig");
 const secret = @import("secret.zig");
+const session_presence = @import("session_presence.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const configured_provider = @import("../config/configured_provider.zig");
@@ -315,6 +316,7 @@ comptime {
 }
 // u32 keeps each slot atomic on wasm32; 0 means unverified and wrapping subtraction handles the ~49.7 day wrap.
 var request_path_verified_ms: [credential_source_count]std.atomic.Value(u32) = @splat(.init(0));
+var request_path_verified_fp: [credential_source_count]std.atomic.Value(u32) = @splat(.init(0));
 
 fn normalizeStamp(raw: u32) u32 {
     return if (raw == 0) 1 else raw;
@@ -336,10 +338,16 @@ noinline fn traceStamp(action: []const u8, source: credentials.Source, outcome: 
     debug_trace.logf("auth", "event=auth.stamp.v1 action={s} source={s} outcome={s}", .{ action, sourceName(source), outcome });
 }
 
-noinline fn noteRequestPathCredentialVerifiedAt(source: credentials.Source, now_ms: u32) void {
+noinline fn storeVerificationStamp(source: credentials.Source, now_ms: u32, fp: u32) void {
     if (!sourceUsesVerificationStamp(source)) return;
+    request_path_verified_fp[@backingInt(source)].store(fp, .seq_cst);
     request_path_verified_ms[@backingInt(source)].store(normalizeStamp(now_ms), .seq_cst);
     traceStamp("record", source, "stored");
+}
+
+fn noteRequestPathCredentialVerifiedAt(source: credentials.Source, now_ms: u32) void {
+    if (!sourceUsesVerificationStamp(source)) return;
+    storeVerificationStamp(source, now_ms, session_presence.authStamp(source == .fx_login, false).value);
 }
 
 fn noteRequestPathCredentialVerified(source: credentials.Source) void {
@@ -368,7 +376,8 @@ noinline fn requestPathCredentialVerifiedRecentlyAt(source: credentials.Source, 
         .{ "bypassed", false }
     else blk: {
         const verified_ms = request_path_verified_ms[@backingInt(source)].load(.seq_cst);
-        const ok = verified_ms != 0 and normalizeStamp(now_ms) -% verified_ms < request_path_verified_window_ms;
+        const verified_fp = request_path_verified_fp[@backingInt(source)].load(.seq_cst);
+        const ok = verified_ms != 0 and normalizeStamp(now_ms) -% verified_ms < request_path_verified_window_ms and verified_fp == session_presence.authStamp(source == .fx_login, false).value;
         break :blk .{ if (ok) "hit" else "miss", ok };
     };
     traceStamp("check", source, outcome);
@@ -458,6 +467,7 @@ fn refreshRequestPathCredentialAt(
         traceRefresh(source, mode, "skipped_verified");
         return null;
     }
+    const before_fp = if (mode != .stored and sourceUsesVerificationStamp(source)) session_presence.authStamp(source == .fx_login, false).value else 0;
     const credential = refreshCredentialForAccount(
         transport,
         alloc,
@@ -470,7 +480,7 @@ fn refreshRequestPathCredentialAt(
         return err;
     };
     if (credential != null) {
-        if (mode != .stored) noteRequestPathCredentialVerifiedAt(source, now_ms);
+        if (mode != .stored) storeVerificationStamp(source, now_ms, before_fp);
         traceRefresh(source, mode, "loaded");
         return credential;
     }
@@ -8925,6 +8935,113 @@ test "request-path credential verification stamp gates only within the window" {
     try std.testing.expect(!requestPathCredentialVerifiedRecently(.fx_login));
 }
 
+test "request-path fx_login stamp avoids repeated keychain reads until bumpAuthStamp" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    resetStamps();
+    defer resetStamps();
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    home.tmp.dir.createDir(t.io, ".fx", .fromMode(0o700)) catch {};
+    const login = "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
+        "\"access_token\":\"kc-tok-1\",\"refresh_token\":\"refresh\",\"expires_at_ms\":4102444800000," ++
+        "\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_fixture\"}";
+    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc };
+    defer keychain.deinit();
+    keychain.install();
+    defer oauth_session.FakeOAuthKeychain.uninstall();
+    try oauth_session.seedLoginForTest(alloc, &keychain, login);
+    const base_loads = keychain.load_calls;
+    var tr: RevocationTestTransport = .{ .accept = false };
+    var first = (try refreshRequestPathCredentialAt(tr.provider(), alloc, .fx_login, .if_needed, null, null, 100)).?;
+    defer first.deinit(alloc);
+    try t.expectEqualStrings("kc-tok-1", first.token);
+    try t.expectEqual(base_loads + 1, keychain.load_calls);
+    try t.expect((try refreshRequestPathCredentialAt(tr.provider(), alloc, .fx_login, .if_needed, null, null, 200)) == null);
+    try t.expectEqual(base_loads + 1, keychain.load_calls);
+    try t.expect(!session_presence.fxLoginSignedOutSinceVerified());
+    session_presence.bumpAuthStamp(false);
+    var second = (try refreshRequestPathCredentialAt(tr.provider(), alloc, .fx_login, .if_needed, null, null, 250)).?;
+    defer second.deinit(alloc);
+    try t.expectEqual(base_loads + 2, keychain.load_calls);
+    try t.expect(!session_presence.fxLoginSignedOutSinceVerified());
+    session_presence.bumpAuthStamp(true);
+    try t.expect(session_presence.fxLoginSignedOutSinceVerified());
+    try t.expect(!requestPathCredentialVerifiedRecentlyAt(.fx_login, 260));
+    var third = (try refreshRequestPathCredentialAt(tr.provider(), alloc, .fx_login, .if_needed, null, null, 260)).?;
+    defer third.deinit(alloc);
+    try t.expectEqual(base_loads + 3, keychain.load_calls);
+    try t.expect(!session_presence.fxLoginSignedOutSinceVerified());
+}
+
+test "fuzz cross-process fx_login stamp, logout, and keychain load count" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const seed: u64 = 0x2026_c0de_f10c;
+    var prng: std.Random.DefaultPrng = .init(seed);
+    const rng = prng.random();
+    resetStamps();
+    defer resetStamps();
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    home.tmp.dir.createDir(t.io, ".fx", .fromMode(0o700)) catch {};
+    const login = "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
+        "\"access_token\":\"kc-fuzz-1\",\"refresh_token\":\"refresh\",\"expires_at_ms\":4102444800000," ++
+        "\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_fixture\"}";
+    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc };
+    defer keychain.deinit();
+    keychain.install();
+    defer oauth_session.FakeOAuthKeychain.uninstall();
+    try oauth_session.seedLoginForTest(alloc, &keychain, login);
+    session_presence.noteFxLoginVerified(session_presence.authStamp(true, true));
+    var tr: RevocationTestTransport = .{ .accept = false };
+    var now: u32 = 100;
+    var stamped_at: ?u32 = null;
+    var gen: u64 = 0;
+    var stamped_gen: u64 = 0;
+    var logged_out = false;
+    var expected_loads = keychain.load_calls;
+    var step: usize = 0;
+    while (step < 120) : (step += 1) {
+        const op = rng.uintLessThan(u8, 5);
+        errdefer std.debug.print("seed=0x{x} step={d} op={d} gen={d} loads={d}/{d} out={}\n", .{ seed, step, op, gen, keychain.load_calls, expected_loads, logged_out });
+        switch (op) {
+            0 => now +%= if (rng.boolean()) 100 else 30_000,
+            1 => {
+                session_presence.bumpAuthStamp(false);
+                gen += 1;
+            },
+            2 => {
+                session_presence.bumpAuthStamp(true);
+                gen += 1;
+                logged_out = true;
+            },
+            3 => try t.expectEqual(logged_out, session_presence.fxLoginSignedOutSinceVerified()),
+            else => {
+                const norm: u32 = if (now == 0) 1 else now;
+                const fresh = stamped_at != null and norm -% stamped_at.? < request_path_verified_window_ms and stamped_gen == gen;
+                const got = try refreshRequestPathCredentialAt(tr.provider(), alloc, .fx_login, .if_needed, null, null, now);
+                if (got) |c| {
+                    var owned = c;
+                    owned.deinit(alloc);
+                }
+                if (fresh) {
+                    try t.expect(got == null);
+                } else {
+                    try t.expect(got != null);
+                    expected_loads += 1;
+                    stamped_at = norm;
+                    stamped_gen = gen;
+                    logged_out = false;
+                }
+                try t.expectEqual(expected_loads, keychain.load_calls);
+            },
+        }
+    }
+}
+
 const reval_srcs = [_]credentials.Source{ .fx_login, .chatgpt_subscription, .grok_subscription, .google_subscription };
 
 fn resetStamps() void {
@@ -9068,6 +9185,7 @@ test "auth runtime fuzz randomized stamp and refresh transitions" {
     defer trace.deinit(a);
     var st: [4]u8 = @splat(0);
     var ts: [4]?u32 = @splat(null);
+    var fp: [4]u32 = @splat(0);
     var now: u32 = 0xFFFF_FFF8;
     var cur: usize = 0;
     for (0..400) |_| {
@@ -9078,7 +9196,10 @@ test "auth runtime fuzz randomized stamp and refresh transitions" {
         const op = rng.uintLessThan(u8, 7);
         if (op == 0) {
             noteRequestPathCredentialVerifiedAt(s, now);
-            if (kc) ts[i] = norm;
+            if (kc) {
+                ts[i] = norm;
+                fp[i] = session_presence.authStamp(s == .fx_login, false).value;
+            }
         } else if (op == 1) now +%= deltas[rng.uintLessThan(usize, deltas.len)] else if (op == 2 or op == 3) {
             if (op == 2) invalidateRequestPathCredentialVerification(s);
             if (op == 2) ts[i] = null;
@@ -9096,7 +9217,7 @@ test "auth runtime fuzz randomized stamp and refresh transitions" {
             st[i] = @as(u8, b) + 1;
         } else if (op == 6) {
             const m = modes[rng.uintLessThan(usize, 4)];
-            const fresh = kc and ts[i] != null and norm -% ts[i].? < 30_000;
+            const fresh = kc and ts[i] != null and norm -% ts[i].? < 30_000 and fp[i] == session_presence.authStamp(s == .fx_login, false).value;
             const r_in: ?[]const u8 = if (s == .fx_login) null else "acct-a";
             const res = refreshRequestPathCredentialAt(tr.provider(), a, s, m, r_in, null, now);
             const chg = if (s == .google_subscription) error.GoogleAccountChanged else error.ChatGptAccountChanged;
@@ -9115,7 +9236,10 @@ test "auth runtime fuzz randomized stamp and refresh transitions" {
                 const want_tok: []const u8 = if (s == .chatgpt_subscription) codex_tok_a else "secret-tok-a";
                 try t.expectEqualStrings(want_tok, cred.token);
                 if (r_in) |exp_acct| try t.expectEqualStrings(exp_acct, cred.accountId().?);
-                if (m != .stored and kc) ts[i] = norm;
+                if (m != .stored and kc) {
+                    ts[i] = norm;
+                    fp[i] = session_presence.authStamp(s == .fx_login, false).value;
+                }
                 need = &.{ "event=auth.refresh.v1", "outcome=loaded" };
             } else {
                 const we = if (st[i] == 0) error.CredentialRefreshUnavailable else if (f_fail) f_err else chg;

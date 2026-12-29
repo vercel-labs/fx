@@ -21436,15 +21436,23 @@ test "processQueuedPrompt refuses preflight unavailable and authority errors wit
     try expectPreflightStop(.gateway, .fx_login, error.ChatGptAccountChanged, chg, null);
 }
 
-test "processQueuedPrompt lets interactive fx_login reach recovery instead of aborting on preflight refusal" {
+test "processQueuedPrompt interactive fx_login preflight stops on logout or fresh authority change" {
     const t = std.testing;
-    for ([_]anyerror{ error.CredentialRefreshUnavailable, error.ChatGptAccountChanged }) |err| {
+    const sp = @import("../../../auth/session_presence.zig");
+    const slt = @import("../../../auth/stored_login_testing.zig");
+    var home: slt.StoredLoginHome = undefined;
+    try home.install(t.allocator);
+    defer home.deinit();
+    home.tmp.dir.createDir(t.io, ".fx", .fromMode(0o700)) catch {};
+    sp.noteFxLoginVerified(sp.authStamp(true, true));
+    // 1. Unavailable without explicit logout still reaches interactive recovery.
+    {
         var gw = FakeGateway.init(t.allocator, &.{.{ .content = "ok" }});
         defer gw.deinit();
         var hooks = FakeAgentRuntimeDeps.init(t.allocator);
         defer hooks.deinit();
         var cont: std.atomic.Value(bool) = .init(false);
-        hooks.credential_refresh_error = err;
+        hooks.credential_refresh_error = error.CredentialRefreshUnavailable;
         var fix = PromptFixture{};
         var cfg = fix.config();
         cfg.recovery_continue_flag = &cont;
@@ -21457,6 +21465,46 @@ test "processQueuedPrompt lets interactive fx_login reach recovery instead of ab
         try t.expectEqual(@as(usize, 1), gw.request_api_keys.items.len);
         try t.expectEqualStrings("held-tok-a", gw.request_api_keys.items[0]);
     }
+    // 2. Fresh authority change (before auth_reason_shown) refuses with 0 sends.
+    {
+        var gw = FakeGateway.init(t.allocator, &.{.{ .content = "ok" }});
+        defer gw.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(t.allocator);
+        defer hooks.deinit();
+        var cont: std.atomic.Value(bool) = .init(false);
+        hooks.credential_refresh_error = error.ChatGptAccountChanged;
+        var fix = PromptFixture{};
+        var cfg = fix.config();
+        cfg.recovery_continue_flag = &cont;
+        var job = fix.job();
+        job.provider = .gateway;
+        job.credential_source = .fx_login;
+        job.api_key = @constCast("held-tok-a");
+        job.account_id = @constCast("acct-a");
+        try t.expectError(error.CredentialAuthorityChanged, runFakePrompt(&gw, &hooks, cfg, job));
+        try t.expectEqual(@as(usize, 0), gw.request_api_keys.items.len);
+    }
+    // 3. Explicit logout (bumpAuthStamp(true)) refuses unavailable with 0 sends.
+    sp.bumpAuthStamp(true);
+    {
+        var gw = FakeGateway.init(t.allocator, &.{.{ .content = "ok" }});
+        defer gw.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(t.allocator);
+        defer hooks.deinit();
+        var cont: std.atomic.Value(bool) = .init(false);
+        hooks.credential_refresh_error = error.CredentialRefreshUnavailable;
+        var fix = PromptFixture{};
+        var cfg = fix.config();
+        cfg.recovery_continue_flag = &cont;
+        var job = fix.job();
+        job.provider = .gateway;
+        job.credential_source = .fx_login;
+        job.api_key = @constCast("held-tok-a");
+        job.account_id = @constCast("acct-a");
+        try t.expectError(error.CredentialRefreshUnavailable, runFakePrompt(&gw, &hooks, cfg, job));
+        try t.expectEqual(@as(usize, 0), gw.request_api_keys.items.len);
+    }
+    sp.noteFxLoginVerified(sp.authStamp(true, true));
 }
 
 test "processQueuedPrompt clears sign_in_detail across resend retry so subsequent HTTP error keeps its detail" {

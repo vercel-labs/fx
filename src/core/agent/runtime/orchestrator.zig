@@ -16513,8 +16513,8 @@ fn processQueuedPromptLoop(
             switch (preflight_refusal) {
                 .none => {},
                 .google_no_active_account => return error.GoogleNoActiveAccount,
-                .credential_unavailable => if (!interactive_fx_login) return error.CredentialRefreshUnavailable,
-                .authority_changed => if (!interactive_fx_login) return error.CredentialAuthorityChanged,
+                .credential_unavailable => if (!interactive_fx_login or credentials.fxLoginSignedOutSinceVerified()) return error.CredentialRefreshUnavailable,
+                .authority_changed => if (!interactive_fx_login or !auth_reason_shown) return error.CredentialAuthorityChanged,
             }
             provider_prompt = try build_provider_prompt_with_response_language_control(
                 attempt_arena,
@@ -17445,7 +17445,10 @@ fn processQueuedPromptLoop(
                 const recovery_steps = request_recovery.backoffSteps();
                 model_request.trace_ctx.backoff_step = recovery_steps.backoff;
                 model_request.trace_ctx.offline_step = recovery_steps.offline;
-                const streamed = streamMainCompletion(deps, arena, model_request, if (user_hooks.active()) &user_hooks else null);
+                const streamed = if (preflight_refusal == .authority_changed)
+                    runtime_gateway_step.StreamResult{ .failed = .{ .kind = .unauthorized, .http_status = .unauthorized } }
+                else
+                    streamMainCompletion(deps, arena, model_request, if (user_hooks.active()) &user_hooks else null);
                 request_recovery.endSend();
                 // Skip flushing bytes held by `own_reply` when discarding the
                 // attempt for repetition or aggregate size (`discardRepetitiveAttempt`).
@@ -17776,7 +17779,7 @@ fn processQueuedPromptLoop(
                 const first_failure = streamFailure(stream_result);
                 const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
                 const auth_replay = auth_transition.decideAuthReplay(.{
-                    .authentication_rejected = first_failure != null and first_failure.?.kind == .unauthorized,
+                    .authentication_rejected = preflight_refusal != .authority_changed and first_failure != null and first_failure.?.kind == .unauthorized,
                     .refreshable = renews_on_replay or (if (job.credential_source) |source| credentials.sourceRenewsAfterRejection(source) else false),
                     .delivery_safe = stream_ctx.interruption_source_or("").len == 0 and
                         !stream_ctx.saw_tool_start and

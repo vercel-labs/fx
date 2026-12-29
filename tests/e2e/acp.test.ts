@@ -33424,4 +33424,165 @@ describe("ACP auth revalidation across logout and account swap", () => {
       });
     }
   }, 60_000);
+
+  test("fx_login ACP revalidation stops after cross-process logout on prompt, session/new, and mid-turn", async () => {
+    const root = createIsolatedRoot("fx-acp-fxlogin-reval-");
+    const trace = join(root.root, "acp-trace.log");
+    const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
+    let mode: "text" | "shell" = "text";
+    let shellStep = 0;
+    const gateway = startDynamicFakeGateway(() => {
+      if (mode === "shell") {
+        shellStep += 1;
+        if (shellStep === 1) return fakeShellRun("c_acp_lo", "echo hi");
+        return finalText("MUST_NOT_SEND");
+      }
+      return finalText("ACP_FX_OK");
+    });
+    const env: Record<string, string | undefined> = {
+      ...fakeGatewayEnv(root, gateway),
+      AI_GATEWAY_API_KEY: "",
+      VERCEL_OIDC_TOKEN: "",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+      FX_OAUTH_CLIENT_ID: "test-client",
+      FX_TRACE_LOG: trace,
+      FX_TRACE_SCOPES: "auth,gateway",
+    };
+    const logout = async () => {
+      const out = await runFx(["logout"], { cwd: root.workspace, env: { ...env, FX_TRACE_LOG: `${trace}.lo` } });
+      expect(out.code, `logout stderr=${out.stderr}`).toBe(0);
+    };
+    writeFxLogin(root.home, issuer.issuerUrl, "tok-fx-1", { fxAccount: "acct_a" });
+    const c = await AcpClient.create({ cwd: root.workspace, env });
+    try {
+      expect(((await c.request("initialize", { protocolVersion: 1 }, 1)) as any).error).toBeFalsy();
+      expect(((await c.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any).error).toBeFalsy();
+      sendPrompt(c, 10, "p1");
+      const r1 = await readResponse(c, 10, TIMEOUT);
+      expect(r1.result?.stopReason, JSON.stringify(r1)).toBe("end_turn");
+      expect(bearer(gateway.requests[0]!.headers)).toBe("tok-fx-1");
+
+      // Cross-process logout within 30s must stop session/new reuse AND prompt reuse.
+      await logout();
+      const sn = (await c.request("session/new", { cwd: root.workspace, mcpServers: [] }, 11)) as any;
+      expect(sn.error, `trace=${trace} sn=${JSON.stringify(sn)}`).toBeTruthy();
+      sendPrompt(c, 12, "p2");
+      const r2 = await readResponse(c, 12, TIMEOUT);
+      expect(r2.error, `trace=${trace} r2=${JSON.stringify(r2)}`).toBeTruthy();
+      expect(gateway.requests, `trace=${trace}`).toHaveLength(1);
+
+      // Re-login and sign out mid-turn while waiting for permission.
+      writeFxLogin(root.home, issuer.issuerUrl, "tok-fx-2", { fxAccount: "acct_a" });
+      await c.request("session/set_mode", { modeId: "ask" }, 14);
+      c.setHoldPermissionRequests(true);
+      mode = "shell";
+      sendPrompt(c, 15, "run echo");
+      let perm: any;
+      while (true) {
+        perm = await c.readLine(TIMEOUT);
+        if (perm.method === "session/request_permission" || perm.id === 15) break;
+      }
+      expect(perm.method, JSON.stringify(perm)).toBe("session/request_permission");
+      expect(bearer(gateway.requests[1]!.headers)).toBe("tok-fx-2");
+      await logout();
+      c.send({ jsonrpc: "2.0", id: perm.id, result: { outcome: { outcome: "selected", optionId: "allow_once" } } });
+      const r5 = await readResponse(c, 15, TIMEOUT);
+      expect(r5.error, `trace=${trace} r5=${JSON.stringify(r5)}`).toBeTruthy();
+      expect(gateway.requests, `trace=${trace}`).toHaveLength(2);
+    } finally {
+      if (c.isRunning()) await c.close();
+      gateway.stop();
+      issuer.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  test("fx_login ACP fixed-seed fuzz across cross-process logout and account switch", async () => {
+    const SEED = 0x2026_f10b;
+    const rng = seededRandom(SEED);
+    const ops = ["prompt", "prompt", "logout", "swap_b", "login_a", "new_session"] as const;
+    const root = createIsolatedRoot("fx-acp-fxlogin-fuzz-");
+    const trace = join(root.root, "acp-trace.log");
+    const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
+    const gateway = startDynamicFakeGateway(() => finalText("OK"));
+    const env: Record<string, string | undefined> = {
+      ...fakeGatewayEnv(root, gateway),
+      AI_GATEWAY_API_KEY: "",
+      VERCEL_OIDC_TOKEN: "",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+      FX_OAUTH_CLIENT_ID: "test-client",
+      FX_TRACE_LOG: trace,
+      FX_TRACE_SCOPES: "auth,gateway",
+    };
+    let tok = "tok-fx-a0";
+    writeFxLogin(root.home, issuer.issuerUrl, tok, { fxAccount: "acct_a" });
+    const c = await AcpClient.create({ cwd: root.workspace, env });
+    const steps: string[] = [];
+    const revoked = new Set<string>();
+    let state: "a" | "b" | "out" = "a";
+    let id = 20;
+    try {
+      expect(((await c.request("initialize", { protocolVersion: 1 }, 1)) as any).error).toBeFalsy();
+      expect(((await c.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any).error).toBeFalsy();
+      for (let i = 0; i < 16; i += 1) {
+        const op = ops[Math.floor(rng() * ops.length)]!;
+        steps.push(`${i}:${op}`);
+        const ctx = `seed=0x${SEED.toString(16)} steps=${steps.join(",")} trace=${trace}`;
+        if (op === "logout") {
+          if (state !== "out") {
+            revoked.add(tok);
+            const out = await runFx(["logout"], { cwd: root.workspace, env: { ...env, FX_TRACE_LOG: `${trace}.lo` } });
+            expect(out.code, `${ctx} stderr=${out.stderr}`).toBe(0);
+            state = "out";
+          }
+          continue;
+        }
+        if (op === "swap_b") {
+          revoked.add(tok);
+          tok = `tok-fx-b${i}`;
+          writeFxLogin(root.home, issuer.issuerUrl, tok, { fxAccount: "acct_b" });
+          state = "b";
+          continue;
+        }
+        if (op === "login_a") {
+          revoked.add(tok);
+          tok = `tok-fx-a${i}`;
+          writeFxLogin(root.home, issuer.issuerUrl, tok, { fxAccount: "acct_a" });
+          state = "a";
+          continue;
+        }
+        if (op === "new_session") {
+          id += 1;
+          const sn = (await c.request("session/new", { cwd: root.workspace, mcpServers: [] }, id)) as any;
+          if (state === "out") expect(sn.error, `${ctx} sn=${JSON.stringify(sn)}`).toBeTruthy();
+          else expect(sn.error, `${ctx} sn=${JSON.stringify(sn)}`).toBeFalsy();
+          continue;
+        }
+        const before = gateway.requests.length;
+        id += 1;
+        sendPrompt(c, id, `p-${i}`);
+        const r = await readResponse(c, id, TIMEOUT);
+        const after = gateway.requests.slice(before).map((q) => bearer(q.headers));
+        for (const sent of after) expect(revoked.has(sent), `${ctx} sent=${sent}`).toBe(false);
+        if (state === "out") {
+          expect(r.error, `${ctx} r=${JSON.stringify(r)}`).toBeTruthy();
+          expect(after, ctx).toEqual([]);
+        } else if (state === "a") {
+          expect(r.result?.stopReason, `${ctx} r=${JSON.stringify(r)}`).toBe("end_turn");
+          expect(after, ctx).toEqual([tok]);
+        }
+      }
+    } finally {
+      if (c.isRunning()) await c.close();
+      gateway.stop();
+      issuer.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

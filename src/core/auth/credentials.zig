@@ -21,12 +21,14 @@ const oauth_transport = @import("oauth_transport.zig");
 const login_plan = @import("plan.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const secret = @import("secret.zig");
+const session_presence = @import("session_presence.zig");
 const store_file = @import("store.zig");
 const host_target = @import("../hosts/target.zig");
 const sign_in_trace = @import("sign_in_trace.zig");
 const types = @import("../shared/types.zig");
 
 pub const Source = types.CredentialSource;
+pub const fxLoginSignedOutSinceVerified = session_presence.fxLoginSignedOutSinceVerified;
 
 pub const AuthMode = enum {
     local,
