@@ -1979,6 +1979,12 @@
       "module": "fx",
       "test": "tty_output_clean preserves control-byte and tail invariants on fuzzed bytes",
       "iterations": 200000
+    },
+    {
+      "name": "pending_cancel_outcomes",
+      "module": "fx",
+      "test": "pending_cancel_outcomes preserves ordered outcomes, commits, and unstarted suffix on fuzzed sequences",
+      "iterations": 20000
     }
   ]
 }
