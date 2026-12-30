@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createFxEngine as createRawEngine } from "../engine.js";
 import { createFxEngine, createMemoryPersistence } from "../node.js";
 
 const scriptDir = fileURLToPath(new URL(".", import.meta.url));
@@ -232,7 +233,7 @@ async function testWellFormedJsonFuzz() {
   }
 
   const fake = createFakeRuntime();
-  const agent = await createFxEngine({
+  const agent = await createRawEngine({
     runtimeFactory: fake.runtimeFactory,
     apiKey: "fuzz-key",
     model: "test/model",
@@ -313,7 +314,7 @@ async function testWellFormedJsonFuzz() {
     collideProps[key] = { type: "string", default: `v${i}` };
   }
   const collideFake = createFakeRuntime();
-  const collideAgent = await createFxEngine({
+  const collideAgent = await createRawEngine({
     runtimeFactory: collideFake.runtimeFactory,
     apiKey: "fuzz-key",
     model: "test/model",
@@ -713,7 +714,7 @@ async function testFakeRuntimeToolStoreGates() {
       },
     });
     const fake = createFakeRuntime({ deferPrompt: true });
-    const agent = await createFxEngine({
+    const agent = await createRawEngine({
       runtimeFactory: fake.runtimeFactory,
       apiKey: "test-key",
       model: "m/a",
@@ -758,7 +759,7 @@ async function testFakeRuntimeToolStoreGates() {
       },
     });
     const fake = createFakeRuntime({ deferPrompt: true });
-    const agent = await withTimeout(createFxEngine({
+    const agent = await withTimeout(createRawEngine({
       runtimeFactory: fake.runtimeFactory,
       apiKey: "test-key",
       model: "m/a",
