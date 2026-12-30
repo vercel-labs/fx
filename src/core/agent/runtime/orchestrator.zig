@@ -8790,8 +8790,7 @@ noinline fn spliceBgReady(c: *const BgCtx, s: *const BgSink, vkey: ?u64, ekey: u
             }
             return error.SessionPersistenceUncertain;
         }
-        var err_buf: [256]u8 = undefined;
-        failBgSplice(s, j, .transaction_failed, @errorName(err), bg.saveFailureText(&err_buf, err), cur_cc);
+        failBgSplice(s, j, .transaction_failed, @errorName(err), bg.saveFailureText(err), cur_cc);
         return null;
     };
     bg.trace("bg_splice", ctx);

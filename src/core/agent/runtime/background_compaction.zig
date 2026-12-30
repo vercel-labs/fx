@@ -605,19 +605,12 @@ fn hasLeftJobsImpl() bool {
     return Global.first != null or Global.draining > 0;
 }
 
-pub noinline fn saveFailureText(buf: *[256]u8, err: anyerror) []const u8 {
-    const prefix = "compaction not saved: ";
-    const fallback = prefix ++ "could not write to disk";
-    const cause = types.knownErrorText(@errorName(err)) orelse switch (err) {
-        error.TooLarge, error.BlobTooLarge => types.knownErrorText("FileTooBig").?,
-        error.OutOfMemory => "out of memory",
-        error.BlobStoreClosed, error.SessionClosed => "session was closed",
-        else => return fallback,
+pub noinline fn saveFailureText(err: anyerror) []const u8 {
+    return types.sessionSaveErrorMessage("compaction not saved", err) orelse switch (err) {
+        error.OutOfMemory => "compaction not saved: out of memory",
+        error.SessionClosed => "compaction not saved: session was closed",
+        else => "compaction not saved: could not write to disk",
     };
-    if (prefix.len + cause.len > buf.len) return fallback;
-    @memcpy(buf[0..prefix.len], prefix);
-    @memcpy(buf[prefix.len..][0..cause.len], cause);
-    return buf[0 .. prefix.len + cause.len];
 }
 
 noinline fn hashSlice(h: *std.hash.Wyhash, s: []const u8) void {
