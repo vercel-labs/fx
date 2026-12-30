@@ -1,17 +1,39 @@
 // The fake outside world, inside the box: the model, and the sign-in service.
 // It answers from /box/run/answers.json and writes each thing it sees to
 // /box/run/seen, one JSON object on each line.
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 
 // On a Mac the clock of the box is a file (mac/clock.ts).
 const clock = process.env.SIM_CLOCK ? new (await import(process.env.SIM_CLOCK_CODE!)).Clock(process.env.SIM_CLOCK) : { now: Date.now, pause: (seconds: number) => Bun.sleep(seconds * 1000), hold: (seconds: number) => Bun.sleep(seconds * 1000) };
 
 type ToolSpec = { tool: string; input: object; id?: string };
-type Answer = { say?: string; tool?: string; input?: object; calls?: ToolSpec[]; providerMetadata?: Record<string, unknown>; seconds?: number; chat?: string; status?: number; body?: object; finish?: string };
+type StreamStep = { waitFile: string; seconds?: number } | { touch: string } | { seconds: number } | Record<string, unknown>;
+type Answer = { say?: string; tool?: string; input?: object; calls?: ToolSpec[]; providerMetadata?: Record<string, unknown>; seconds?: number; chat?: string; status?: number; body?: object; finish?: string; stream?: StreamStep[] };
 const { answers, pingSeconds, reviewerQuotes, models: listedModels, recordResults, saveRequests }: { answers: Answer[]; pingSeconds: number; reviewerQuotes?: string; models?: string[]; recordResults?: boolean; saveRequests?: boolean } = JSON.parse(readFileSync("/box/run/answers.json", "utf8"));
 const usage = { inputTokens: { total: 9000, noCache: 0, cacheRead: 4242, cacheWrite: 0 }, outputTokens: { total: 1 } };
 const seen = (name: string, data: object = {}) => appendFileSync("/box/run/seen", JSON.stringify({ at: clock.now(), room: "model", name, ...data }) + "\n");
 const sse = (...events: object[]) => new Response(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
+const streamSse = (steps: StreamStep[], signal: AbortSignal) => {
+  let open = true;
+  return new Response(new ReadableStream<Uint8Array>({
+    async start(c) {
+      const enc = new TextEncoder(), send = (s: string) => { try { c.enqueue(enc.encode(s)); } catch { open = false; } };
+      for (const s of steps) {
+        if (!open || signal.aborted) break;
+        if ("waitFile" in s && typeof s.waitFile === "string") {
+          const until = Date.now() + (typeof s.seconds === "number" ? s.seconds : 3) * 1000;
+          while (!existsSync(s.waitFile) && open && !signal.aborted && Date.now() < until) await Bun.sleep(10);
+          seen("stream_wait", { file: s.waitFile, found: existsSync(s.waitFile) });
+        } else if ("touch" in s && typeof s.touch === "string") writeFileSync(s.touch, "");
+        else if ("seconds" in s && typeof s.seconds === "number" && !("type" in s)) await clock.hold(s.seconds);
+        else send(`data: ${JSON.stringify(s)}\n\n`);
+      }
+      if (open && !signal.aborted) send("data: [DONE]\n\n");
+      try { c.close(); } catch {}
+    },
+    cancel() { open = false; },
+  }), { headers: { "content-type": "text/event-stream", "cache-control": "no-cache" } });
+};
 const end = (raw: string) => ({ type: "finish", finishReason: { unified: raw, raw }, usage });
 const call = (toolCallId: string, toolName: string, input: object, providerMetadata?: Record<string, unknown>) => sse({ type: "tool-call", toolCallId, toolName, input, ...(providerMetadata ? { providerMetadata } : {}) }, end("tool-calls"));
 const defaultModels = ["anthropic/claude-opus-5.5", "anthropic/claude-sonnet-5.5"].map((id) => ({
@@ -122,6 +144,7 @@ Bun.serve({
       seen("refused", { status: answer.status, chat });
       return Response.json(answer.body ?? {}, { status: answer.status, headers: { "content-type": "application/json" } });
     }
+    if (answer.stream) return streamSse(answer.stream, req.signal);
     if (answer.finish === "content_filter") return sse({ type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } });
     if (answer.calls) return sse(...answer.calls.map((c) => ({ type: "tool-call", toolCallId: c.id ?? `call_${++calls}`, toolName: c.tool, input: c.input })), end("tool-calls"));
     return answer.tool ? call(`call_${++calls}`, answer.tool, answer.input!, answer.providerMetadata) : sse({ type: "text-delta", id: "a", delta: answer.say }, end("stop"));
