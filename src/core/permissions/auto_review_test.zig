@@ -214,7 +214,13 @@ test "auto_review dirtyWrites table" {
                 break :blk buf[0..2];
             },
         };
-        try testing.expectEqual(c.want, auto_review.hasAnyDirtyWrite(history, within, "p1"));
+        const got = try auto_review.collectDirtyWrites(alloc, history, within, "p1", "sh b.sh");
+        defer {
+            for (got.files) |f| alloc.free(f.path);
+            for (got.files) |f| alloc.free(f.content);
+            alloc.free(got.files);
+        }
+        try testing.expectEqual(c.want, got.files.len > 0 or got.incomplete);
     }
     const within = [_]types.ChatMessage{
         .{ .role = .assistant, .tool_calls = &.{ ok_edit, ok_write } },
@@ -245,14 +251,19 @@ test "auto_review dirtyWrites table" {
         .{ .role = .tool, .tool_call_id = "tb3", .tool_name = "toolbox", .tool_result_status = .success },
         .{ .role = .tool, .tool_call_id = "tb4", .tool_name = "toolbox", .tool_result_status = .success },
     };
-    try testing.expect(!auto_review.hasAnyDirtyWrite(&.{}, &ro_within, "p1"));
+    const ro_dirty = try auto_review.collectDirtyWrites(alloc, &.{}, &ro_within, "p1", "sh b.sh");
+    defer {
+        for (ro_dirty.files) |f| alloc.free(f.path);
+        for (ro_dirty.files) |f| alloc.free(f.content);
+        alloc.free(ro_dirty.files);
+    }
+    try testing.expect(ro_dirty.files.len == 0 and !ro_dirty.incomplete);
     const tb_within = [_]types.ChatMessage{
         .{ .role = .assistant, .tool_calls = &.{ tb_obj, tb_str } },
         .{ .role = .tool, .tool_call_id = "tb1", .tool_name = "toolbox", .tool_result_status = .success },
         .{ .role = .tool, .tool_call_id = "tb2", .tool_name = "toolbox", .tool_result_status = .success },
         .{ .role = .assistant, .tool_calls = &.{pending} },
     };
-    try testing.expect(auto_review.hasAnyDirtyWrite(&.{}, &tb_within, "p1"));
     const tb_dirty = try auto_review.collectDirtyWrites(alloc, &.{}, &tb_within, "p1", "sh run.sh");
     defer {
         for (tb_dirty.files) |f| alloc.free(f.path);
@@ -268,7 +279,6 @@ test "auto_review dirtyWrites table" {
             .{ .role = .assistant, .tool_calls = &.{ uc, pending } },
             .{ .role = .tool, .tool_call_id = uc.id, .tool_name = uc.name, .tool_result_status = .success },
         };
-        try testing.expect(auto_review.hasAnyDirtyWrite(&.{}, &uw, "p1"));
         const ud = try auto_review.collectDirtyWrites(alloc, &.{}, &uw, "p1", "sh x.sh");
         defer {
             for (ud.files) |f| alloc.free(f.path);
@@ -430,16 +440,14 @@ test "auto_review function_schema has only decision and rationale" {
     try testing.expect(mem.find(u8, schema_json, "\"evidence\"") == null);
 }
 
-test "auto_review Reviewer sends 1 message for LLM and 2 stripped messages for Jev" {
+test "auto_review Reviewer sends 1 message" {
     const alloc = testing.allocator;
     const Cap = struct {
         msg_len: usize = 0,
-        second_has_content: bool = false,
         fn build(raw: *anyopaque, a: std.mem.Allocator, _: []const u8, _: []const u8, _: []const types.ChatMessage, msgs: []const types.ChatMessage, follow: []const types.ChatMessage, _: []const u8, _: std.Io.Clock.Timestamp, _: *std.atomic.Value(bool)) anyerror![]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
             try testing.expectEqual(@as(usize, 0), follow.len);
             self.msg_len = msgs.len;
-            self.second_has_content = msgs.len == 2 and (msgs[1].content != null or msgs[1].images.len != 0 or msgs[1].tool_calls.len != 1);
             return a.dupe(u8, "{}");
         }
         fn send(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: std.Io.Clock.Timestamp, _: *std.atomic.Value(bool)) anyerror!auto_classifier.TransportOutcome {
@@ -453,18 +461,13 @@ test "auto_review Reviewer sends 1 message for LLM and 2 stripped messages for J
         .action = .{ .command = .{ .command = "ls", .resolved_cwd = ws, .background = false, .target_os = .linux, .environment = .{ .clean = "/bin/sh" } } },
     };
     var cap: Cap = .{};
-    var rev = auto_classifier.Reviewer.withTransportModel(.{ .context = &cap, .build_fn = Cap.build, .send_fn = Cap.send }, null, 30_000, "m");
+    const rev = auto_classifier.Reviewer.withTransportModel(.{ .context = &cap, .build_fn = Cap.build, .send_fn = Cap.send }, null, 30_000, "m");
     var o1 = try rev.review(alloc, req);
     defer o1.deinit(alloc);
     try testing.expectEqual(@as(usize, 1), cap.msg_len);
-    rev.require_caution_proof = false;
-    var o2 = try rev.review(alloc, req);
-    defer o2.deinit(alloc);
-    try testing.expectEqual(@as(usize, 2), cap.msg_len);
-    try testing.expect(!cap.second_has_content);
 }
 
-test "auto_review hardening: rationale required, jargon before clamp, hasAnyDirtyWrite" {
+test "auto_review hardening: rationale required, jargon before clamp, collectDirtyWrites" {
     const alloc = testing.allocator;
     const mk = struct {
         fn f(buf: *[1]types.ToolCall, args: []const u8) types.ModelCompletion {
@@ -487,13 +490,15 @@ test "auto_review hardening: rationale required, jargon before clamp, hasAnyDirt
         try testing.expectEqualStrings("", o.valid.rationale);
     }
     const pending = [_]types.ChatMessage{.{ .role = .assistant, .tool_calls = &.{.{ .id = "p1", .name = "shell", .arguments_json = "{\"command\":\"ls\"}" }} }};
-    try testing.expect(!auto_review.hasAnyDirtyWrite(&.{}, &pending, "p1"));
-    try testing.expect(auto_review.hasAnyDirtyWrite(&.{}, &pending, "missing"));
-    try testing.expect(auto_review.hasAnyDirtyWrite(&.{.{ .compacted_summary = .{ .summary = @constCast("s"), .removed_turn_count = 1, .compaction_count = 1 } }}, &pending, "p1"));
+    const clean = try auto_review.collectDirtyWrites(alloc, &.{}, &pending, "p1", "ls");
+    defer alloc.free(clean.files);
+    try testing.expect(clean.files.len == 0 and !clean.incomplete);
     var fc = [_]types.ToolCall{.{ .id = "s1", .name = "shell", .arguments_json = "{\"command\":\"cp a b\"}" }};
     var fr = [_]types.PersistedToolResult{.{ .tool_call_id = @constCast("s1"), .tool_name = @constCast("shell"), .status = .failure, .output = @constCast("err"), .output_bytes = 3, .stored_output_bytes = 3 }};
     var fs = [_]types.ToolExecutionStep{.{ .tool_calls = &fc, .tool_results = &fr }};
-    try testing.expect(auto_review.hasAnyDirtyWrite(&.{.{ .assistant = .{ .user = .{ .text = @constCast("hi") }, .assistant = @constCast("ok"), .execution = .{ .tool_steps = &fs } } }}, &pending, "p1"));
+    const failed = try auto_review.collectDirtyWrites(alloc, &.{.{ .assistant = .{ .user = .{ .text = @constCast("hi") }, .assistant = @constCast("ok"), .execution = .{ .tool_steps = &fs } } }}, &pending, "p1", "ls");
+    defer alloc.free(failed.files);
+    try testing.expect(failed.files.len == 0 and failed.incomplete);
 }
 
 test "auto_review emits compose, send, retry, stop, and auto_v4_result permission traces" {
@@ -532,7 +537,7 @@ test "auto_review emits compose, send, retry, stop, and auto_v4_result permissio
     debug_trace.shutdown();
     const log = try tmp.dir.readFileAlloc(testing.io, "trace.log", alloc, .limited(64 * 1024));
     defer alloc.free(log);
-    for ([_][]const u8{ "event=auto_review_compose_start ", "event=auto_review_compose_result result=ready root_user_bytes=", "event=auto_review_send attempt=1 ", "event=auto_review_transport_retry ", "event=auto_review_transport_stop ", "event=auto_v4_result call_id=tc1 verdict=unavailable dirty=0" }) |needle| {
+    for ([_][]const u8{ "event=auto_review_compose_start ", "event=auto_review_compose_result result=ready root_user_bytes=", "event=auto_review_send attempt=1 ", "event=auto_review_transport_retry ", "event=auto_review_transport_stop ", "event=auto_v4_result call_id=tc1 verdict=unavailable" }) |needle| {
         try testing.expect(mem.find(u8, log, needle) != null);
     }
 }
@@ -592,8 +597,8 @@ test "auto_review keeps caution verdicts single-shot without extra fields or aft
     debug_trace.shutdown();
     const log = try tmp.dir.readFileAlloc(testing.io, "trace.log", alloc, .limited(64 * 1024));
     defer alloc.free(log);
-    try testing.expect(mem.find(u8, log, "event=auto_v4_result call_id=c-plain verdict=caution ") != null);
-    try testing.expect(mem.find(u8, log, "event=auto_v4_result call_id=c-strip verdict=caution ") != null);
+    try testing.expect(mem.find(u8, log, "event=auto_v4_result call_id=c-plain verdict=caution") != null);
+    try testing.expect(mem.find(u8, log, "event=auto_v4_result call_id=c-strip verdict=caution") != null);
     try testing.expect(mem.find(u8, log, "auto_review_confirm") == null);
 }
 

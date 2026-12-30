@@ -466,7 +466,6 @@ pub const ReviewRequest = struct {
     /// has no result store; a clear after stored answers then holds.
     stored_results: ?StoredResults = null,
     review_payload: ?[]const u8 = null,
-    dirty_write: bool = false,
     ctrl_target: ?[]const u8 = null,
 };
 
@@ -801,9 +800,6 @@ pub const Reviewer = struct {
     cancel_flag: ?*std.atomic.Value(bool) = null,
     timeout_ms: u32 = default_timeout_ms,
     model: []const u8 = "",
-    /// Clear any model caution that does not name a harm and quote its
-    /// evidence. Off only for reviewers whose answers carry no quote.
-    require_caution_proof: bool = true,
 
     pub const default_timeout_ms: u32 = 30_000;
 
@@ -1393,14 +1389,13 @@ const ProofFixture = struct {
     }
 
     /// Runs one review whose model answers with `arguments_json`.
-    fn review(arguments_json: []const u8, require_proof: bool) !ParseOutcome {
+    fn review(arguments_json: []const u8) !ParseOutcome {
         var fixture = ProofFixture{ .calls = .{.{ .id = "review", .name = tool_name, .arguments_json = arguments_json }} };
-        var reviewer = Reviewer.withTransport(.{
+        const reviewer = Reviewer.withTransport(.{
             .context = &fixture,
             .send_fn = send,
             .build_fn = buildTestReviewPayload,
         }, null, 1000);
-        reviewer.require_caution_proof = require_proof;
         return reviewer.review(std.testing.allocator, request);
     }
 
@@ -1670,7 +1665,7 @@ test "the attempt log keeps the newest send in its last slot" {
 }
 
 test "a reviewer without quotable answers keeps its bare caution" {
-    var outcome = try ProofFixture.review("{\"decision\":\"caution\",\"rationale\":\"not requested\"}", false);
+    var outcome = try ProofFixture.review("{\"decision\":\"caution\",\"rationale\":\"not requested\"}");
     defer outcome.deinit(std.testing.allocator);
     try std.testing.expect(outcome == .valid);
     try std.testing.expectEqual(Decision.caution, outcome.valid.decision);

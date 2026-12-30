@@ -103,11 +103,6 @@ fn scanWrites(history: []const types.HistoryTurn, within: []const types.ChatMess
     };
     return false;
 }
-pub fn hasAnyDirtyWrite(history: []const types.HistoryTurn, within_turn_msgs: []const types.ChatMessage, pending_call_id: []const u8) bool {
-    var buf: [16384]u8 = undefined;
-    var fba = std.heap.FixedBufferAllocator.init(&buf);
-    return scanWrites(history, within_turn_msgs, pending_call_id, fba.allocator(), null, null) catch true;
-}
 pub fn collectDirtyWrites(alloc: std.mem.Allocator, history: []const types.HistoryTurn, within_turn_msgs: []const types.ChatMessage, pending_call_id: []const u8, cmd: []const u8) std.mem.Allocator.Error!struct { files: []EditedFile, omitted: usize = 0, incomplete: bool = false } {
     var tmp = std.heap.ArenaAllocator.init(alloc);
     defer mem_utils.deinit_arena_ref(&tmp);
@@ -301,10 +296,8 @@ pub fn review(self: *const auto_classifier.Reviewer, alloc: std.mem.Allocator, t
             debug_trace.logf("permission", "event=auto_review_compose_result result={s} outcome={s} root_user_bytes={d} elapsed_ms={d} target_call_id={s}", .{ if (auto_classifier.validateReviewTurn(request.review_turn)) "evidence_incomplete" else "invalid_context", if (auto_classifier.validateReviewTurn(request.review_turn)) "evidence_incomplete" else "invalid_context", request.review_turn.trusted_root_context.len, @import("../shared/io.zig").milliTimestamp() - t0, request.review_turn.target_call_id });
             break :inner if (auto_classifier.validateReviewTurn(request.review_turn)) .evidence_incomplete else .{ .invalid = .invalid_context };
         };
-        const mb = [2]types.ChatMessage{ .{ .role = .user, .content = uc }, .{ .role = .assistant, .tool_calls = if (!self.require_caution_proof) for (request.review_turn.pending_assistant.tool_calls, 0..) |c, i| {
-            if (std.mem.eql(u8, c.id, request.review_turn.target_call_id)) break request.review_turn.pending_assistant.tool_calls[i .. i + 1];
-        } else &.{} else &.{} } };
-        const pay = transport.build_fn(transport.context, a_st.allocator(), self.model, fmt_rt.allocPrint(a_st.allocator(), "[{s}]", .{@import("../tooling/model_tool_schema.zig").builtinFunctionSchemaJsonAlloc(a_st.allocator(), auto_classifier.function_schema) catch |e| break :inner try auto_classifier.constructionFailure(e)}) catch |e| break :inner try auto_classifier.constructionFailure(e), &.{.{ .role = .system, .content = @import("../shared/cold_blob.zig").auto_review_policy.get(), .cache_breakpoint = true }}, mb[0..if (self.require_caution_proof) 1 else 2], &.{}, request.review_turn.target_call_id, deadline, cancel_flag) catch |e| break :inner try auto_classifier.constructionFailure(e);
+        const mb = [1]types.ChatMessage{.{ .role = .user, .content = uc }};
+        const pay = transport.build_fn(transport.context, a_st.allocator(), self.model, fmt_rt.allocPrint(a_st.allocator(), "[{s}]", .{@import("../tooling/model_tool_schema.zig").builtinFunctionSchemaJsonAlloc(a_st.allocator(), auto_classifier.function_schema) catch |e| break :inner try auto_classifier.constructionFailure(e)}) catch |e| break :inner try auto_classifier.constructionFailure(e), &.{.{ .role = .system, .content = @import("../shared/cold_blob.zig").auto_review_policy.get(), .cache_breakpoint = true }}, &mb, &.{}, request.review_turn.target_call_id, deadline, cancel_flag) catch |e| break :inner try auto_classifier.constructionFailure(e);
         debug_trace.logf("permission", "event=auto_review_compose_result result=ready root_user_bytes={d} payload_bytes={d} elapsed_ms={d} target_call_id={s}", .{ request.review_turn.trusted_root_context.len, pay.len, @import("../shared/io.zig").milliTimestamp() - t0, request.review_turn.target_call_id });
         var retries = auto_classifier.Retries.init(request.review_turn.wait_status);
         defer retries.clear();
@@ -314,7 +307,7 @@ pub fn review(self: *const auto_classifier.Reviewer, alloc: std.mem.Allocator, t
             auto_classifier.checkBudget(lr.dl, cancel_flag) catch |e| break :inner try auto_classifier.constructionFailure(e);
             debug_trace.logf("permission", "event=auto_review_send attempt={d} target_call_id={s}", .{ lr.att, request.review_turn.target_call_id });
             const ms = @import("../shared/io.zig").milliTimestamp();
-            const obs = if (request.review_turn.observer) |o| o.beginModelWithSchemas(.{ .model = self.model, .instructions = &.{.{ .role = .system, .content = @import("../shared/cold_blob.zig").auto_review_policy.get(), .cache_breakpoint = true }}, .messages = mb[0..if (self.require_caution_proof) 1 else 2], .tool_choice = .required, .provider_options = .{} }, .permission_review, request.review_turn.target_call_id, fmt_rt.allocPrint(a_st.allocator(), "[{s}]", .{@import("../tooling/model_tool_schema.zig").builtinFunctionSchemaJsonAlloc(a_st.allocator(), auto_classifier.function_schema) catch |e| break :inner try auto_classifier.constructionFailure(e)}) catch |e| break :inner try auto_classifier.constructionFailure(e)) else null;
+            const obs = if (request.review_turn.observer) |o| o.beginModelWithSchemas(.{ .model = self.model, .instructions = &.{.{ .role = .system, .content = @import("../shared/cold_blob.zig").auto_review_policy.get(), .cache_breakpoint = true }}, .messages = &mb, .tool_choice = .required, .provider_options = .{} }, .permission_review, request.review_turn.target_call_id, fmt_rt.allocPrint(a_st.allocator(), "[{s}]", .{@import("../tooling/model_tool_schema.zig").builtinFunctionSchemaJsonAlloc(a_st.allocator(), auto_classifier.function_schema) catch |e| break :inner try auto_classifier.constructionFailure(e)}) catch |e| break :inner try auto_classifier.constructionFailure(e)) else null;
             var res = transport.send(alloc, self.model, pay, lr.dl, if (lr.att > 1) (request.review_turn.review_cancel_flag orelse cancel_flag) else cancel_flag) catch |e| {
                 if (obs) |c| c.emit(.{ .model_end = .{ .id = c.id, .error_name = @errorName(e), .cancelled = e == error.Cancelled } });
                 if (e == error.OutOfMemory or e == error.Cancelled) if (e == error.Cancelled and lr.att > 1 and !cancel_flag.load(.seq_cst)) break :inner .{ .invalid = .transport_permanent } else return e;
@@ -341,7 +334,7 @@ pub fn review(self: *const auto_classifier.Reviewer, alloc: std.mem.Allocator, t
             break :inner if (p == .valid) .{ .valid = .{ .risk = if (p.valid.decision == .clear) .low else .high, .decision = p.valid.decision, .rationale = p.valid.rationale } } else .{ .invalid = p.invalid };
         }
     };
-    debug_trace.logf("permission", "event=auto_v4_result call_id={s} verdict={s} dirty={d}", .{ request.review_turn.target_call_id, if (out == .valid) @tagName(out.valid.decision) else "unavailable", @intFromBool(request.dirty_write) });
+    debug_trace.logf("permission", "event=auto_v4_result call_id={s} verdict={s}", .{ request.review_turn.target_call_id, if (out == .valid) @tagName(out.valid.decision) else "unavailable" });
     return out;
 }
 test "auto_review classifies, matches, formats, and parses or refuses fuzzed bytes cleanly" {
