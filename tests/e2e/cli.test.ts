@@ -21402,3 +21402,66 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
     }
   }, 60_000);
 });
+
+describe("fx config nesting depth limit", () => {
+  test("rejects settings and project config nested past 64 levels without crashing, while allowing 64 and startup", async () => {
+    const home = createIsolatedTestHome("config-depth");
+    const ws = mkdtempSync(join(tmpdir(), "fx-config-depth-ws-"));
+    const traceLog = join(home, "trace.log");
+    try {
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      const nested = (key: string, brackets: number) => `{"${key}":${"[".repeat(brackets)}${"]".repeat(brackets)}}\n`;
+      const env = { ...NO_GATEWAY_AUTH, HOME: home, FX_TRACE_LOG: traceLog };
+
+      // 64 total levels (1 object + 63 arrays) is accepted.
+      writeFileSync(join(home, ".fx", "settings.json"), nested("permission", 63));
+      writeFileSync(join(ws, ".fx.json"), nested("context", 63));
+      const ok = await runFx(["config", "list"], { cwd: ws, env });
+      expect(ok.code, `trace=${traceLog}\nstderr=${ok.stderr}`).toBe(0);
+
+      // 65 and 258 total levels are rejected cleanly with exit 1 (no SIGABRT 134).
+      for (const brackets of [64, 257]) {
+        writeFileSync(join(ws, ".fx.json"), nested("context", brackets));
+        const proj = await runFx(["config", "list"], { cwd: ws, env });
+        expect(proj.code, `brackets=${brackets}\ntrace=${traceLog}`).toBe(1);
+        expect(proj.stderr).toContain(".fx.json is nested more than 64 levels deep; flatten it by hand first");
+        const projJson = await runFx(["config", "list", "--json"], { cwd: ws, env });
+        expect(projJson.code).toBe(1);
+        expect(JSON.parse(projJson.stdout)).toMatchObject({ kind: "config", code: "SettingsTooDeep" });
+      }
+      rmSync(join(ws, ".fx.json"));
+
+      for (const brackets of [64, 257]) {
+        const original = nested("permission", brackets);
+        writeFileSync(join(home, ".fx", "settings.json"), original);
+        const list = await runFx(["config", "list"], { cwd: ws, env });
+        expect(list.code, `brackets=${brackets}\ntrace=${traceLog}`).toBe(1);
+        expect(list.stderr).toContain("is nested more than 64 levels deep; flatten it by hand first");
+        const set = await runFx(["config", "set", "fast_mode", "true"], { cwd: ws, env });
+        expect(set.code).toBe(1);
+        expect(set.stderr).toContain("it is nested more than 64 levels deep; flatten it by hand first");
+        expect(readFileSync(join(home, ".fx", "settings.json"), "utf8")).toBe(original);
+        // Startup loading (fx status --json) stays permissive on deeply nested settings.
+        const status = await runFx(["status", "--json"], { cwd: ws, env });
+        expect(status.code, `status stderr=${status.stderr}`).toBe(0);
+      }
+
+      // Fixed-seed check across depths 1..300 for .fx.json.
+      writeFileSync(join(home, ".fx", "settings.json"), "{}\n");
+      let seed = 0x74590022;
+      const next = () => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return seed;
+      };
+      for (let i = 0; i < 25; i++) {
+        const brackets = (next() % 300) + 1;
+        writeFileSync(join(ws, ".fx.json"), nested("context", brackets));
+        const res = await runFx(["config", "list"], { cwd: ws, env });
+        expect(res.code, `iter=${i} brackets=${brackets}`).toBe(brackets >= 64 ? 1 : 0);
+      }
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
+});
