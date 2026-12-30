@@ -422,6 +422,7 @@ fn runAskChild(
         // Hook trust is enforced unconditionally in subagent_agent_adapter (.trust_required = true).
         .user_hooks = if (ctx.user_hooks) |*rt| rt else null,
         .recovery_retry_budget_ms = ctx.recovery_retry_budget_ms,
+        .omit_reasoning_summary = true,
     }, turn, message, admission, cancel);
 }
 
@@ -522,6 +523,7 @@ pub const PromptRunResult = struct {
     error_code: ?[]const u8 = null,
     auth_failure: ?auth_runtime.FailureSnapshot = null,
     recovery: ?types.RouteRecoveryStatus = null,
+    refusal_fallback: types.OpusFallback = .{},
     usage: types.Usage = .{},
     /// Owned. What each subagent that did work in the run used, in the order
     /// each first ran; empty when none did. Not part of `usage`, which is
@@ -819,6 +821,7 @@ const RunOptions = struct {
     command_timeout_ms: ?usize = null,
     save_session: bool = true,
     resume_target: ?ResumeTarget = null,
+    launch_folder: ?[]const u8 = null,
     color_enabled: bool = true,
     provider_override: ?model_provider.ProviderId = null,
     model_override: ?[]const u8 = null,
@@ -1083,6 +1086,7 @@ const AskContext = struct {
     image_snapshot_temp_dir: ?[]u8 = null,
     prompt_snapshot_committed: bool = false,
     last_recovery_status: ?types.RouteRecoveryStatus = null,
+    refusal_fallback: types.OpusFallback = .{},
     /// The recovery status kind and attempt last printed as a notice. fx
     /// ask cannot redraw a line, so it prints a module status only when its
     /// kind or attempt changes, not on every one-second refresh.
@@ -1091,8 +1095,8 @@ const AskContext = struct {
     recovery_retry_budget_ms: u64 = recovery_policy.retryBudgetFromValue(null),
     retry_budget_exhausted: bool = false,
 
-    fn init(alloc: Allocator, cfg: Config, deps: RunDeps, workspace_root: []const u8) AskContext {
-        var self: AskContext = .{
+    noinline fn initInto(self: *AskContext, alloc: Allocator, cfg: Config, deps: RunDeps, workspace_root: []const u8) void {
+        self.* = .{
             .alloc = alloc,
             .cfg = cfg,
             .deps = deps,
@@ -1115,6 +1119,11 @@ const AskContext = struct {
         self.web_search_runtime.initInto(.{
             .provider = cfg.provider_set.gateway.fx_search.?,
         });
+    }
+
+    fn init(alloc: Allocator, cfg: Config, deps: RunDeps, workspace_root: []const u8) AskContext {
+        var self: AskContext = undefined;
+        self.initInto(alloc, cfg, deps, workspace_root);
         return self;
     }
 
@@ -2132,6 +2141,7 @@ fn runWithParsedOptions(
         .command_timeout_ms = options.timeout_ms,
         .save_session = !options.no_save,
         .resume_target = options.resume_target,
+        .launch_folder = launch_folder,
         .color_enabled = !no_color,
         .provider_override = options.agent.provider,
         .model_override = options.agent.model,
@@ -2424,14 +2434,21 @@ const AskExitScope = struct {
     context_history: ?[]types.HistoryTurn = null,
     title_task: ?*session_title_generation.Task = null,
     toolbox_arena_state: ?*std.heap.ArenaAllocator = null,
+    end_paste_mode: bool = false,
+    settle_open_paste_at_exit: bool = false,
 
     noinline fn release(self: *const AskExitScope) void {
+        // Registered after `defer scope.release()`, so these run first in
+        // reverse LIFO order; settle before turning paste mode off so the shell
+        // gets no rest of a paste fx read part of.
+        if (self.settle_open_paste_at_exit) ask_presentation.settleOpenPasteAtExit();
+        if (self.end_paste_mode) ask_presentation.endPasteMode();
         // Before anything goes: a command's request and a subagent read the
         // run's state.
         if (self.ctx) |c| c.endWorkBesideRun();
         // Next: it reads with the run's startup transport.
         if (self.startup_read) |read| read.deinit();
-        if (self.toolbox_arena_state) |arena| mem_utils.deinit_arena(arena.*);
+        if (self.toolbox_arena_state) |arena| mem_utils.deinit_arena_ref(arena);
         if (self.title_task) |task| completeAskTitleTask(self.ctx.?, task);
         if (self.context_history) |h| types.freeHistoryTurnSlice(self.alloc, h);
         if (self.tool_projection) |proj| proj.deinit(self.alloc);
@@ -2556,6 +2573,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         try options.deps.write_stderr(options.deps.stderr_ctx, warning.written());
     }
     for (startup.config_diagnostics) |diagnostic| {
+        if (diagnostic.cause == .removed_review_model and cfg.provider_set.select(startup.provider).permission_reviewer == null) continue;
         var notice_writer: std.Io.Writer.Allocating = .init(alloc);
         defer mem_utils.deinit_writer_allocating(&notice_writer);
         if (diagnostic.note()) |text| {
@@ -2595,7 +2613,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     // The presenter outlives the context, so the context joins every subagent before the presenter is freed.
     var presenter: ?ask_presentation.Runtime = null;
     scope.presenter = &presenter;
-    var ctx = AskContext.init(alloc, cfg, options.deps, startup.workspace_root);
+    var ctx: AskContext = undefined;
+    ctx.initInto(alloc, cfg, options.deps, startup.workspace_root);
     scope.ctx = &ctx;
     ctx.use_process_interrupt_flag = options.deps.install_headless_interrupt;
     try ctx.checkCancellation();
@@ -2734,10 +2753,10 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     }
     ask_presentation.paste_marks.resetForRun();
     const run_paste_mode = beginRunPasteMode();
-    defer if (run_paste_mode) ask_presentation.endPasteMode();
+    scope.end_paste_mode = run_paste_mode;
     // Before the mode goes off: the shell gets no rest of a paste fx read
     // part of.
-    defer if (run_paste_mode) ask_presentation.settleOpenPasteAtExit();
+    scope.settle_open_paste_at_exit = run_paste_mode;
     if (options.output_mode.isTerminal()) {
         presenter = ask_presentation.Runtime.init(alloc, .{
             .model = ctx.model,
@@ -2986,7 +3005,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     try ctx.checkCancellation();
     if (options.deps.load_mcp_host) |load_host| {
         ctx.mcp_host = try load_host(alloc, startup.workspace_root, ctx.toolRegistry(), .{ .questions = ctx.mcp_elicitation_capabilities });
-        if (ctx.mcp_host) |h| try reportUnapprovedMcpServers(&ctx, h);
+        if (ctx.mcp_host) |h| try reportUnapprovedMcpServers(&ctx, h, options.launch_folder);
     }
     try ctx.checkCancellation();
     const session_child_capability = ctx.sessionChildCapability();
@@ -3066,6 +3085,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .cancel_flag = ctx.cancelFlag(),
         .recovery_retry_budget_ms = ctx.recovery_retry_budget_ms,
         .recovery_retry_budget_exhausted = &ctx.retry_budget_exhausted,
+        .omit_reasoning_summary = true,
         .workspace_root = ctx.workspace_root,
         .access_scope = ctx.workspace_access.scope(ctx.workspace_root),
         .context_limits = ctx.context_limits,
@@ -3286,6 +3306,12 @@ fn maybeStartAskTitleTask(
     const excerpt = session_title_generation.promptExcerpt(prompt) orelse return null;
     // A custom connection may need no key; its adapter checks the one it gets.
     if (ctx.credential_source != .host_managed and ctx.credential_source != .configured and ctx.api_key.len == 0) return null;
+    if (auth_runtime.SharedSignIn.forSource(ctx.credential_source, ctx.account_id, ctx.gateway_team)) |sign_in| {
+        if (!auth_runtime.requestPathCredentialVerifiedRecently(sign_in.source)) {
+            var stored = (auth_runtime.readStoredCredential(ctx.alloc, sign_in) catch return null) orelse return null;
+            stored.deinit(ctx.alloc);
+        }
+    }
     const task = session_title_generation.Task.create(.{
         .session_id = session_id,
         .model = title_model,
@@ -3435,6 +3461,7 @@ fn takePromptRunResult(ctx: *AskContext, alloc: Allocator) !PromptRunResult {
         .error_code = ctx.typed_error_code,
         .auth_failure = ctx.auth_failure,
         .recovery = ctx.last_recovery_status,
+        .refusal_fallback = ctx.refusal_fallback,
         .usage = ctx.usage_total,
         .subagents = subagents,
     };
@@ -3620,16 +3647,12 @@ fn refreshGatewayCredential(
     rejected_token: ?[]const u8,
 ) !?agent_runtime.RefreshedGatewayCredential {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    if (mode == .if_needed and auth_runtime.requestPathCredentialVerifiedRecently(source)) {
-        debug_trace.logf("auth", "credential refresh skipped source={t} reason=verified_recently", .{source});
-        return null;
-    }
     var transport: oauth_transport.Cancellable = .{
         .inner = ctx.cfg.gateway_provider.oauth_transport,
         .cancel_flag = ctx.cancelFlag(),
         .cancel_until_sent = true,
     };
-    var refreshed = (try auth_runtime.refreshCredentialForAccount(
+    var refreshed = (try auth_runtime.refreshRequestPathCredential(
         transport.provider(),
         ctx.alloc,
         source,
@@ -3639,7 +3662,11 @@ fn refreshGatewayCredential(
     )) orelse return null;
     defer refreshed.deinit(ctx.alloc);
     // A team change is refused above, so the request keeps its team.
-    return .{ .token = try adoptRefreshedAskCredential(ctx, alloc, &refreshed) };
+    const token = adoptRefreshedAskCredential(ctx, alloc, &refreshed) catch |err| {
+        if (err == error.CredentialAuthorityChanged) auth_runtime.invalidateRequestPathCredentialVerification(source);
+        return err;
+    };
+    return .{ .token = token };
 }
 
 fn adoptRefreshedAskCredential(
@@ -3852,6 +3879,7 @@ fn finalizeTurn(raw_ctx: *anyopaque, finished: types.TurnFinished) !void {
     if (finished.outcome == .failed or finished.outcome == .paused) {
         ctx.failed = true;
     }
+    if (finished.outcome == .completed or finished.refusal_fallback.active) ctx.refusal_fallback = finished.refusal_fallback;
     if (finished.outcome == .completed) discard_restarted_json_preview(ctx);
 }
 
@@ -4347,7 +4375,7 @@ fn rememberMcpTool(ctx: *AskContext, call: ToolCall) !void {
     const h = ctx.mcp_host orelse return;
     if (!toolbox.isCall(call.name) and !types.isMcpToolName(call.name)) return;
     var scratch = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer mem_utils.deinit_arena(scratch);
+    defer mem_utils.deinit_arena_ref(&scratch);
     const alias = try toolbox.mcpToolTarget(scratch.allocator(), call.name, call.arguments_json) orelse return;
     const identity = try h.catalog.toolIdentity(scratch.allocator(), alias) orelse return;
     try ctx.tool_identities.remember(ctx.alloc, session, alias, identity);
@@ -4401,7 +4429,7 @@ fn executeToolCallAuthorized(
 /// batch, so only this thread writes the break; other calls touch no state.
 fn markQuestionBreak(ctx: *AskContext, call_allocator: Allocator, call: ToolCall) !void {
     var scratch_state = std.heap.ArenaAllocator.init(call_allocator);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const carried = try toolbox.carriedCall(scratch_state.allocator(), call.name, call.arguments_json);
     const ran_name = if (carried) |carried_call| carried_call.name else call.name;
     if (!std.mem.eql(u8, ran_name, types.user_question_tool_name)) return;
@@ -4538,7 +4566,7 @@ fn appendToolCallRecord(
     defer ctx.tool_call_records_mutex.unlock(io_mod.getIo());
 
     var scratch_state = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
     // A toolbox run reports the tool that ran, with that tool's arguments, so
     // a script reading the JSON sees mcp_linear_create_issue, or shell and its
@@ -5200,7 +5228,7 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (ctx.output_mode.isTerminal()) {
         var scratch = std.heap.ArenaAllocator.init(ctx.alloc);
-        defer mem_utils.deinit_arena(scratch);
+        defer mem_utils.deinit_arena_ref(&scratch);
         try ctx.presenter.?.pushToolLifecycle(try withMcpEventName(ctx, scratch.allocator(), event));
     }
     switch (event) {
@@ -5331,7 +5359,7 @@ fn formatStreamStartTarget(
     display_target: ?[]const u8,
 ) ![]const u8 {
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const resolved = try resolveStreamTargetInWorkspace(
         scratch_state.allocator(),
         tool_registry,
@@ -5352,7 +5380,7 @@ fn formatStreamStartTarget(
 fn emitToolStartStreamEvent(ctx: *AskContext, started: anytype, started_ms: i64) !void {
     if (!try markPendingToolStreamStarted(ctx, started.id.call_id)) return;
     var target_arena = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer mem_utils.deinit_arena(target_arena);
+    defer mem_utils.deinit_arena_ref(&target_arena);
     // The lifecycle's arguments are already masked (`startToolVisibleLifecycle`),
     // and a call whose arguments did not read shows none, as its record does.
     const arguments_json: ?[]const u8 = if (started.argument_integrity != .valid)
@@ -5766,7 +5794,7 @@ fn pushRouteRecoveryStatus(raw_ctx: *anyopaque, status: types.RouteRecoveryStatu
         .content_filter,
         => !ctx.output_mode.capturesJson() and ctx.output_mode != .quiet,
     };
-    if (!notice) return;
+    if (!notice or (status.kind == .retrying and recovery_policy.isRefusalFallbackStatus(status.text.slice()))) return;
     var label_buf: [types.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
     try pushSystemNotice(raw_ctx, status.label(&label_buf));
 }
@@ -6003,23 +6031,35 @@ fn emitCommandStatusEvent(ctx: *AskContext, call_id: []const u8, text: []const u
 /// Why a configured server isn't there, one `note:` line each, as `fx mcp
 /// list` says it; then one line naming the project servers still waiting
 /// for approval.
-fn reportUnapprovedMcpServers(ctx: *AskContext, h: *mcp_host.Host) !void {
+noinline fn reportUnapprovedMcpServers(ctx: *AskContext, h: *mcp_host.Host, launch_folder: ?[]const u8) !void {
     var arena: std.heap.ArenaAllocator = .init(ctx.alloc);
-    defer mem_utils.deinit_arena(arena);
-    for (try h.notesCopy(arena.allocator())) |note| {
+    defer mem_utils.deinit_arena_ref(&arena);
+    const aa = arena.allocator();
+    for (try h.notesCopy(aa)) |note| {
         try ctx.writeStderr("note: ");
         try ctx.writeStderr(note);
         try ctx.writeStderr("\n");
     }
-    var listed = false;
-    for (h.runtime.servers()) |s| {
+    var count: usize = 0;
+    var first: []const u8 = "";
+    for (h.runtime.servers()) |*s| {
         if (s.held != .waiting_for_approval) continue;
-        try ctx.writeStderr(if (listed) ", " else "fx ask: skipped unapproved project MCP servers: ");
+        try ctx.writeStderr(if (count > 0) ", " else "fx ask: skipped unapproved project MCP servers: ");
         // Printable: `loadHost` skips a server whose name isn't.
         try ctx.writeStderr(s.name);
-        listed = true;
+        if (count == 0) first = s.name;
+        count += 1;
     }
-    if (listed) try ctx.writeStderr(". Approve with fx mcp approve <name> before retrying.\n");
+    if (count == 0) return;
+    const cwd = launch_folder orelse (io_mod.realpathAlloc(aa, ".") catch null);
+    try ctx.writeStderr(". Approve with: ");
+    if (cwd == null or !std.mem.eql(u8, cwd.?, ctx.workspace_root)) {
+        const root = try text_utils.encodeTerminalSafe(aa, ctx.workspace_root, 512);
+        try ctx.writeStderr(try mcp_verbs.commandLine(aa, "cd", &.{root.bytes}));
+        try ctx.writeStderr(" && ");
+    }
+    try ctx.writeStderr(try mcp_verbs.commandLine(aa, "fx", &.{ "mcp", "approve", if (count == 1) first else "--all" }));
+    try ctx.writeStderr("\n");
 }
 
 /// A question fx declined, as a warning in the transcript, where `fx ask` shows its other notices. The responder
@@ -6871,6 +6911,11 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
         }
         try writer.writeByte(']');
     }
+    var fb_buf: [64]u8 = undefined;
+    if (recovery_policy.refusalFallbackNotice(&fb_buf, result.refusal_fallback)) |fb_text| {
+        try writer.writeAll(",\"model_fallback\":");
+        try text_utils.writeJsonCompact(fb_text, writer);
+    }
     if (result.error_code) |error_code| {
         try writer.writeAll(",\"error\":");
         try text_utils.writeJsonCompact(error_code, writer);
@@ -7122,7 +7167,7 @@ noinline fn formatCliPermissionPrompt(
     review: ?*const diff_mod.FileReview,
 ) !void {
     var mask_arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(mask_arena_state);
+    defer mem_utils.deinit_arena_ref(&mask_arena_state);
     const mask_arena = mask_arena_state.allocator();
 
     try w.writeAll("fx wants to run:\n");

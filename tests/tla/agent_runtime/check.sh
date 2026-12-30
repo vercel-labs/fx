@@ -91,6 +91,20 @@
 # OutputLimitTrace.tla checks turns of the built fx binary against that
 # model; tests/tla/drivers/agent_runtime/output_limit.ts runs it.
 #
+# PendingCancel.tla checks PendingCallScope cancel, settle, and immediate-stop
+# conflict outcomes (src/core/agent/runtime/orchestrator.zig).
+# pending-cancel-fixed.cfg is the design and must pass. Each
+# pending-cancel-bug-*.cfg plants one defect, and the rule it names must catch
+# it:
+#
+#   drop-finished         cancelAndPrepend skips buffered finished slots       EveryStartedHasExactlyOneOutcome
+#   drop-tail-cancelled   persistCancelled drops remaining[1..] to pending UI  EveryStartedHasExactlyOneOutcome
+#   skip-poll-terminal    cancelAndPrepend skips polling exited_unpolled slots FinishedPreservedAsCompleted
+#   conflict-overwrite    resolveConflict(.immediate_stop) overwrites finished FinishedPreservedAsCompleted
+#
+# pending-cancel-witness-reordered.cfg checks non-vacuity by reaching a cancel
+# of [running, finished, running] plus an unstarted call (NoReorderedWitness).
+#
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
 # Usage:
@@ -164,5 +178,11 @@ RepetitionBreaker repetition-breaker-mutation-heal-after-provider-tool ToolsOffW
 RepetitionBreaker repetition-breaker-mutation-heal-while-reconciling NoRetryAfterToolViolation
 RepetitionBreaker repetition-breaker-mutation-transport-retry NeverTransportRetry
 RepetitionBreaker repetition-breaker-mutation-raise-max-tokens MaxTokensUnchanged
+PendingCancel pending-cancel-fixed -
+PendingCancel pending-cancel-bug-drop-finished EveryStartedHasExactlyOneOutcome
+PendingCancel pending-cancel-bug-drop-tail-cancelled EveryStartedHasExactlyOneOutcome
+PendingCancel pending-cancel-bug-skip-poll-terminal FinishedPreservedAsCompleted
+PendingCancel pending-cancel-bug-conflict-overwrite FinishedPreservedAsCompleted
+PendingCancel pending-cancel-witness-reordered NoReorderedWitness
 
 VERDICTS

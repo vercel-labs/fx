@@ -1135,8 +1135,9 @@ fn accentTrailingDiffStats(
     text: []const u8,
     ambient_style: []const u8,
 ) ![]u8 {
-    const added_style = ui_render.diff_added_marker_style;
-    const removed_style = ui_render.diff_removed_marker_style;
+    const markers = ui_render.currentStyles();
+    const added_style = markers.diff_added_marker_style;
+    const removed_style = markers.diff_removed_marker_style;
     if (added_style.len == 0 and removed_style.len == 0) return try alloc.dupe(u8, text);
     const reset = "\x1b[0m";
 
@@ -2609,8 +2610,9 @@ fn pluralWord(count: usize, singular: []const u8, plural_form: []const u8) []con
 /// Writes " +N -M" with the same accents the rows' diff counts use, then
 /// returns to the header's own style.
 fn writeDiffTotals(writer: *std.Io.Writer, diff: DiffTotals, style: SummaryStyle) !void {
-    if (diff.added > 0) try writeDiffCount(writer, "+", diff.added, ui_render.diff_added_marker_style, style);
-    if (diff.removed > 0) try writeDiffCount(writer, "-", diff.removed, ui_render.diff_removed_marker_style, style);
+    const markers = ui_render.currentStyles();
+    if (diff.added > 0) try writeDiffCount(writer, "+", diff.added, markers.diff_added_marker_style, style);
+    if (diff.removed > 0) try writeDiffCount(writer, "-", diff.removed, markers.diff_removed_marker_style, style);
 }
 
 /// " +2", or with an accent, " <accent>+2<reset><text style>".
@@ -5934,22 +5936,22 @@ test "a fetch row names its pages from the path the URL reader shows, so a URL i
     const docs = "https://example.com/docs";
     const Case = struct { entries: []const TranscriptEntry, details: []const ToolDetailRecord, rows: []const u8 };
     const cases = [_]Case{
-        // Two pages named "x" add the part of the shown path before it.
+        // Both nested URLs collapse to `[redacted]`, so neither adds a leaking path prefix.
         .{
             .entries = &.{ fetchEntryForTest(1, liveFetchStatusForTest(first)), fetchEntryForTest(2, liveFetchStatusForTest(second)) },
             .details = &.{ fetchDetailForTest(1, first, .completed), fetchDetailForTest(2, second, .completed) },
-            .rows = "● Fetched [redacted]@other.com/x, [redacted]@third.com/x · example.com",
+            .rows = "● Fetched [redacted], [redacted] · example.com",
         },
         .{
             .entries = &.{fetchEntryForTest(1, liveFetchStatusForTest(last_part))},
             .details = &.{fetchDetailForTest(1, last_part, .completed)},
-            .rows = "● Fetched [redacted]@other.com · example.com",
+            .rows = "● Fetched [redacted] · example.com",
         },
         // A shared row names each page from its shown path too.
         .{
             .entries = &.{ fetchEntryForTest(1, liveFetchStatusForTest(last_part)), fetchEntryForTest(2, liveFetchStatusForTest(docs)) },
             .details = &.{ fetchDetailForTest(1, last_part, .completed), fetchDetailForTest(2, docs, .completed) },
-            .rows = "● Fetched [redacted]@other.com, docs · example.com",
+            .rows = "● Fetched [redacted], docs · example.com",
         },
     };
     for (cases) |case| {
@@ -8544,7 +8546,7 @@ pub fn computeTurnRecap(
     details: []const ToolDetailRecord,
 ) !transcript_blocks.TurnRecap {
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
 
     var detail_indices: std.AutoHashMapUnmanaged(u32, usize) = .empty;
@@ -8574,7 +8576,7 @@ fn recapTurnSummary(
         else => return null,
     };
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
 
     const recap = switch (raw.turn_recap) {
@@ -8618,7 +8620,7 @@ fn formatGroupBlock(
     styles: transcript_blocks.Styles,
 ) !GroupBlock {
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     var lines: std.ArrayList(transcript_blocks.LineProvenance) = .empty;
     errdefer lines.deinit(alloc);
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -11079,7 +11081,7 @@ pub fn formatExpandedChild(
     detail: ?*const ToolDetailRecord,
 ) ![]u8 {
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
     const raw_phrase = switch (entry) {
         .raw_bytes => |raw| try normalizeStatusPhrase(scratch, raw.bytes),
@@ -11708,7 +11710,7 @@ fn joinWaitChain(
     messages: *std.ArrayList(usize),
 ) !void {
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
     // The waits it takes go after these, so the group's own calls stay here.
     const member_count = status_indices.items.len;
@@ -20946,7 +20948,7 @@ test "starting a subagent after a batch close shows Starting instead of Messagin
 
 test "shell follow-ups with a null placeholder session_id count as unnamed, never as a session called null" {
     var scratch_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
     var tally: StoryTally = .{};
     for ([_][]const u8{ "{\"action\":\"interact\",\"session_id\":\"null\"}", "{\"action\":\"stop\",\"session_id\":\" NULL \"}" }, 1..) |arguments, id| {
@@ -20961,7 +20963,7 @@ test "shell follow-ups with a null placeholder session_id count as unnamed, neve
 test "a turn with only a batch close tallies every agent name like single closes" {
     const alloc = std.testing.allocator;
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
 
     const batch_entry: TranscriptEntry = .{ .raw_bytes = .{ .id = 1, .bytes = "● closed a, b\n", .class = .tool_status } };
@@ -21064,7 +21066,7 @@ test "B1879 U1: failed conflicting close with agent and agents does not mark lat
     // Targetless `.none` failed subagent calls also have a null retryKey and do not
     // collapse onto later subagent calls or pick up generic fallback fields.
     var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(arena_state);
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const scratch = arena_state.allocator();
     const none_detail = subagentDetailForTest(1, "{\"action\":\"status\",\"path\":\"/tmp/x\"}", .failed);
     try std.testing.expect(subagentTarget(scratch, &none_detail) == .none);
@@ -21087,7 +21089,7 @@ test "B1879 U1: failed conflicting close with agent and agents does not mark lat
 test "B1879 U2: subagentTarget and story rows handle empty, invalid, null, duplicate, request-wrapped, and deep agents" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(arena_state);
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const scratch = arena_state.allocator();
 
     // Empty, empty element, non-string, non-array, null-only, and deeply nested inputs stay unknown/none.

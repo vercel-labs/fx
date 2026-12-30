@@ -87,6 +87,7 @@ pub const TurnFinalizationGuard = struct {
     failure: ?types.ModelFailureDiagnostic = null,
     /// True once any step of this turn succeeded after an automatic retry.
     recovered_from_retry: bool = false,
+    refusal_fallback: types.OpusFallback = .{},
     /// Every message the turn answers is a monitor's event: the prompt that
     /// opened it (`noteOpeningPrompt`) and each message that joined it
     /// (`noteJoined`). One message from the person or another agent makes
@@ -520,6 +521,7 @@ pub const TurnFinalizationGuard = struct {
             .disposition = settled,
             .failure = if (outcome == .failed) self.failure else null,
             .recovered_from_retry = outcome == .completed and self.recovered_from_retry,
+            .refusal_fallback = self.refusal_fallback,
         }) catch |err| {
             self.state = .fatal;
             if (stop_detached) self.stop_steering_detached_commands();
@@ -654,7 +656,7 @@ pub fn stopTerminalText(
 pub fn finishAssistantTerminalWithExecution(
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
-    job: QueuedPrompt,
+    job: *const QueuedPrompt,
     execution: types.ExecutionMemory,
     summary: *TurnSummaryAccumulator,
     assistant_text: []const u8,
@@ -701,7 +703,7 @@ pub fn finishExecutionOnlyFailureIfNeeded(
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
     arena: Allocator,
-    job: QueuedPrompt,
+    job: *const QueuedPrompt,
     current_turn_messages: []const ChatMessage,
     summary: *TurnSummaryAccumulator,
     finish_trace: *PromptFinishTrace,
@@ -725,7 +727,7 @@ pub fn finishFailureKeepingPrompt(
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
     arena: Allocator,
-    job: QueuedPrompt,
+    job: *const QueuedPrompt,
     current_turn_messages: []const ChatMessage,
     summary: *TurnSummaryAccumulator,
     finish_trace: *PromptFinishTrace,
@@ -742,7 +744,7 @@ pub fn finishFailureKeepingPrompt(
 fn finishFailedTurn(
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
-    job: QueuedPrompt,
+    job: *const QueuedPrompt,
     execution: types.ExecutionMemory,
     summary: *TurnSummaryAccumulator,
     finish_trace: *PromptFinishTrace,
@@ -771,7 +773,7 @@ pub fn finalizeRetainedCandidateFailure(
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
     arena: Allocator,
-    job: QueuedPrompt,
+    job: *const QueuedPrompt,
     current_turn_messages: []const ChatMessage,
     summary: *TurnSummaryAccumulator,
     finish_trace: *PromptFinishTrace,
@@ -897,7 +899,7 @@ test "eb03: finishAssistantTerminalWithExecution carries job.input_id to UserTur
     try finishAssistantTerminalWithExecution(
         &runtime_deps,
         &guard,
-        job,
+        &job,
         .{},
         &summary,
         "done",

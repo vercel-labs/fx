@@ -2100,6 +2100,65 @@ describe("provider compaction", () => {
     });
   }, 240_000);
 
+  // A tool image leaves its result with a `Saved images:` line in the request.
+  // The older turns fx hands the provider must still count as the ones it sent.
+  const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
+  const visionModel = (model: string) => ({ models: [{ id: model, type: "language", tags: ["tool-use", "reasoning", "vision"], context_window: 400_000, max_tokens: 8192 }] });
+  const writeReadFiles = (home: string) => {
+    writeFileSync(join(home, "../workspace/shot.png"), PNG);
+    writeFileSync(join(home, "../workspace/notes.txt"), "notes\n");
+  };
+
+  async function expectBlockOnSeventhTurn(session: Session, { observed, counts, edits }: Gateway) {
+    const { root, cwd, env, sessionId, before } = session;
+    const seventh = await ask({ ...env, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t7", ["--resume", sessionId], "TURN 7 Continue.");
+    expect(seventh.code, seventh.stderr).toBe(0);
+    expect(trace(root)).not.toContain("provider_block_failed");
+    expect({ provider: counts.provider, fx: counts.fx }).toEqual({ provider: 1, fx: 0 });
+    const compaction = observed.slice(before).find((request) => request.kind === "compaction")!;
+    expect(blockKeyOf(conversationOf(agentRequestFor(observed, before, 7)!)[0]!)).toBe(compaction.block!);
+    expect(edits).toEqual([]);
+    return compaction;
+  }
+
+  for (const family of Object.values(FAMILIES)) {
+    test(`a ${family.name} compaction after an older turn read an image sends the provider's block`, async () => {
+      const readsImage = (request: Observed) => turnOf(lastUserText(request.body)) === 2 && request.body.prompt.at(-1)?.role !== "tool" ? { kind: "read" as const, path: "shot.png" } : step(request);
+      await withSession(family.model, { ...visionModel(family.model), step: readsImage }, async (session, gateway) => {
+        const compaction = await expectBlockOnSeventhTurn(session, gateway);
+        expect(JSON.stringify(compaction.body.prompt)).toContain("Saved images: ");
+      }, undefined, writeReadFiles);
+    }, 240_000);
+  }
+
+  test("a Claude compaction sends the provider's block after any mix of read images, attached images, read files, and commands", async () => {
+    const model = FAMILIES.anthropic.model;
+    let withImage = 0;
+    for (let seed = 1; seed <= 20; seed += 1) {
+      let state = seed;
+      const pick = (count: number) => (state = (state * 48_271) % 2_147_483_647) % count;
+      const plan = Array.from({ length: 6 }, () => ({ calls: Array.from({ length: pick(3) }, () => (["image", "file", "shell"] as const)[pick(3)]!), attaches: pick(3) === 0 }));
+      if (plan.slice(0, 3).some((turn) => turn.calls.includes("image"))) withImage += 1;
+      const mixed = (request: Observed) => {
+        const { prompt } = request.body;
+        const turn = turnOf(lastUserText(request.body));
+        const done = prompt.length - 1 - prompt.findLastIndex((message) => message.role === "user");
+        const call = plan[turn - 1]?.calls[done / 2];
+        if (call === "shell") return { kind: "tool" as const };
+        if (call !== undefined) return { kind: "read" as const, path: call === "image" ? "shot.png" : "notes.txt" };
+        return { kind: "final" as const, text: turn <= 2 ? `Turn ${turn} done. ${OLDER_TEXT}` : `Turn ${turn} done.` };
+      };
+      try {
+        await withSession(model, { ...visionModel(model), step: mixed }, async (session, gateway) => {
+          await expectBlockOnSeventhTurn(session, gateway);
+        }, (turn) => plan[turn - 1]!.attaches ? ["--image", "shot.png"] : [], writeReadFiles);
+      } catch (error) {
+        throw new Error(`seed ${seed} plan ${JSON.stringify(plan)}`, { cause: error });
+      }
+    }
+    expect(withImage).toBeGreaterThan(5);
+  }, 240_000);
+
   test("on GPT-6, a compaction the provider refuses says so before fx writes its own summary", async () => {
     const gpt = FAMILIES.openai.model;
     await withSession(gpt, { compaction: () => ({ kind: "status", status: 500 }) }, async (session, { observed, counts, edits }) => {

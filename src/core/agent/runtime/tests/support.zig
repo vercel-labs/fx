@@ -234,6 +234,7 @@ pub const FakeCompletion = struct {
     finish_reason: ?types.ProviderFinishReason = null,
     /// The provider's own stop reason, such as Gemini's MALFORMED_FUNCTION_CALL.
     finish_reason_raw: []const u8 = "",
+    refusal_fallback: types.RefusalFallback = .allow,
     omit_finish: bool = false,
     usage: types.Usage = .{},
     initial_input_tokens: ?u64 = null,
@@ -549,6 +550,7 @@ pub const FakeGateway = struct {
                 else
                     completion.finish_reason orelse if (completion.tool_calls.len > 0) .tool_calls else .stop,
                 .finish_reason_raw = types.ProviderFinishRaw.init(completion.finish_reason_raw),
+                .refusal_fallback = completion.refusal_fallback,
                 .usage = completion.usage,
                 .initial_input_tokens = completion.initial_input_tokens,
                 .generation_id = completion.generation_id,
@@ -929,6 +931,7 @@ pub const FakeAgentRuntimeDeps = struct {
     /// The rejected token each refresh carried, in the order of the modes.
     credential_refresh_rejected: std.ArrayList(?[]u8) = .empty,
     credential_refresh_error: ?anyerror = null,
+    credential_refresh_error_mode: ?runtime_deps.CredentialRefreshMode = null,
     /// A forced refresh finds nothing, as when the refresh token is rejected.
     credential_refresh_fail_force: bool = false,
     /// The login a `.stored` read finds, as another fx process saves one;
@@ -1467,7 +1470,9 @@ pub const FakeAgentRuntimeDeps = struct {
             try self.alloc.dupe(u8, account_id)
         else
             null;
-        if (self.credential_refresh_error) |err| return err;
+        if (self.credential_refresh_error) |err| {
+            if ((self.credential_refresh_error_mode orelse mode) == mode) return err;
+        }
         if (self.credential_refresh_fail_force and mode == .force) return null;
         if (mode == .force) if (self.credential_refresh_force_successes) |limit| {
             if (self.credential_refresh_force_count >= limit) return null;

@@ -51,7 +51,7 @@ jobs:
       actions: write
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # BUILD_HASH is the hash that ends setup-zig's keys, computed the same
       # way from main's files, so main's current entries are kept.
@@ -84,7 +84,7 @@ jobs:
       AI_GATEWAY_API_KEY: ""
       VERCEL_OIDC_TOKEN: ""
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Zig
         id: zig
