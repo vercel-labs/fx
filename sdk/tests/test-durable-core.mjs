@@ -14,6 +14,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checkpointEntry, createDurableAgentFactory, extendLogView, foldSessionLog, handoffEntries, memory, messageEntries, wakeHandler } from "../durable.js";
 import { world } from "../durable/world.mjs";
+import { createFxEngine, engineInternals } from "../engine.js";
+import { holdWrites } from "./hold-writes.mjs";
 import { burstHarness, burstWord, slowChunkWrites, watchStreamWrites } from "./ui-order-fixtures.mjs";
 
 const durabilityKind = process.argv[2] || "memory";
@@ -1825,6 +1827,133 @@ if (durabilityKind === "queue") {
     await first.append({ k: "release", a: won, holder: "wkr_first" });
     assert.equal(foldSessionLog(await second.read()).lastLease, null);
     await agent.close();
+  });
+
+  test("checkpoint-fence: in-band World rejects superseded checkpoints and keeps following writes in sync", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-cp-fence-"));
+    dirs.push(dir);
+    const { durability, fence } = await queueWorldAt(dir, { queueLeases: true, maxDurationMs: 600_000, inBandFence: true });
+    const agent = createAgent({ durability });
+    try {
+      const internals = agent[Symbol.for("libfx.durableInternals")];
+      const session = agent.session();
+      assert.equal((await textOf(session.prompt("tau"))).result.stopReason, "end_turn");
+      for (let tries = 0; internals.liveWorkers() > 0; tries += 1) {
+        assert.ok(tries < 200, "the worker never let go");
+        await sleep(10);
+      }
+      const first = await internals.openLog(session.id);
+      const second = await internals.openLog(session.id);
+      const h0 = foldSessionLog(await first.read()).head;
+      const h1 = await first.append({ k: "lease", a: h0, holder: "wkr_a", epoch: 10, expiresAt: Date.now() + 60_000, pid: 1, host: "test" });
+      const h2 = await first.append({ k: "record", a: h1, data: "", marks: [{ start: "t1" }] });
+      await first.append({ k: "checkpoint", a: h2, through: h2, data: "Y3Ax", pending: [], recent: ["t1"], lease: { holder: "wkr_a", epoch: 10 } });
+      // A following record and release continue `h2` without self-fencing.
+      const h3 = await first.append({ k: "record", a: h2, data: "", marks: [{ end: true }] });
+      await first.append({ k: "checkpoint", a: h3, through: h3, data: "Y3Ay", pending: [], recent: ["t1"], lease: { holder: "wkr_a", epoch: 10 } });
+      assert.equal(foldSessionLog(await second.read()).head, h3);
+      await first.append({ k: "release", a: h3, holder: "wkr_a" });
+      const beforeCreates = fence.creates.length;
+      await assert.rejects(
+        second.append({ k: "checkpoint", a: h3, through: h3, data: "c3RhbGU=", pending: [], recent: ["t1"], lease: { holder: "wkr_b", epoch: 9 } }),
+        (error) => error.code === "FX_FENCED",
+      );
+      assert.ok(fence.creates.slice(beforeCreates).some((c) => c.params?.inBand === true), "fenced checkpoint went in-band");
+      const raw = await first.readSince("0");
+      assert.equal(raw.some(({ entry }) => entry.k === "checkpoint" && entry.data === "c3RhbGU="), false, "superseded checkpoint never landed");
+      assert.equal(foldSessionLog(await first.read()).lastLease, null);
+    } finally {
+      await agent.close();
+    }
+  });
+
+  test("checkpoint-fence: fenced saveCheckpoint between read and append suppresses release on yield and turn end", async () => {
+    for (const mode of ["yielded", "end"]) {
+      const dir = await mkdtemp(join(tmpdir(), `libfx-cp-race-${mode}-`));
+      dirs.push(dir);
+      const { durability: base, fence } = await queueWorldAt(dir, { queueLeases: true, maxDurationMs: 600_000, inBandFence: true });
+      const [durability, writes] = holdWrites(base, (entry) => entry.k === "checkpoint");
+      let cpError = null;
+      let settledCalls = 0;
+      let recCursor = null;
+      let storeRef = null;
+      let workerHolder = null;
+      const factory = createDurableAgentFactory({
+        harness: () => ({
+          async open({ store }) {
+            storeRef = store;
+            await store.load();
+            return {
+              prompt(_input, { turnId }) {
+                const result = (async () => {
+                  const marks = mode === "yielded" ? [{ start: turnId }] : [{ start: turnId }, { end: true }];
+                  recCursor = (await store.append({ idempotencyKey: `r:${mode}`, data: encoder.encode("ok"), marks })).cursor;
+                  return { stopReason: mode === "yielded" ? "yielded" : "end_turn", usage: {} };
+                })();
+                return { result, steer: async () => {}, cancel() {}, async *[Symbol.asyncIterator]() {} };
+              },
+              resume() { throw new Error("unexpected resume"); },
+              get openTurn() { return null; },
+              settled: async () => {
+                settledCalls += 1;
+                if (mode === "end" && settledCalls === 2) {
+                  await storeRef.saveCheckpoint({ through: recCursor, data: encoder.encode("late-end") }).catch((e) => { cpError = e; });
+                }
+              },
+              saveCheckpoint: async () => {
+                if (mode === "yielded") {
+                  await storeRef.saveCheckpoint({ through: recCursor, data: encoder.encode("late-yield") }).catch((e) => { cpError = e; });
+                }
+              },
+              exportCheckpoint: async () => encoder.encode("[]"),
+              close: async () => {},
+            };
+          },
+        }),
+        defaultDurability: async () => durability,
+        name: `cpRace_${mode}`,
+      });
+      const events = [];
+      const agent = factory({ durability, onEvent: (e) => events.push(e.type) });
+      try {
+        const internals = agent[Symbol.for("libfx.durableInternals")];
+        const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+        let ts = "";
+        for (let rest = Date.now(), i = 0; i < 10; i += 1, rest = Math.floor(rest / 32)) ts = alphabet[rest % 32] + ts;
+        const sessionId = `wrun_${ts}000000000CPRACE${mode === "yielded" ? "Y" : "E"}`;
+        const rival = await internals.openLog(sessionId);
+        await rival.append({ k: "input", key: "prompt:p1", type: "prompt", messageId: "p1", agent: "default", input: "go" });
+        const delivery = internals.deliver({ sessionId, type: "prompt", messageId: "p1" });
+        await writes.next();
+        // Checkpoint read already passed; rival takes over before append lands.
+        const cur = foldSessionLog(await rival.read());
+        workerHolder = cur.lastLease?.holder;
+        assert.ok(workerHolder, `${mode}: worker holds lease`);
+        assert.equal(cur.head, recCursor, `${mode}: head is worker's record`);
+        const rivalLease = await rival.append({ k: "lease", a: recCursor, holder: "wkr_rival", epoch: cur.lastEpoch + 1, expiresAt: Date.now() + 60_000, pid: 2, host: "rival" });
+        writes.release();
+        await delivery;
+        for (let tries = 0; internals.liveWorkers() > 0; tries += 1) {
+          assert.ok(tries < 200, `${mode}: worker did not exit`);
+          await sleep(10);
+        }
+        assert.equal(cpError?.code, "FX_FENCED", `${mode}: saveCheckpoint got FX_FENCED`);
+        assert.ok(events.includes("session.fenced"), `${mode}: worker reported session.fenced`);
+        const stepCreates = fence.creates
+          .filter((c) => c.runId === sessionId && c.data?.eventType === "step_created")
+          .map((c) => ({ entry: JSON.parse(decoder.decode(c.data.eventData.input)), inBand: c.params?.inBand }));
+        const cpCreates = stepCreates.filter((c) => c.entry.k === "checkpoint");
+        assert.ok(cpCreates.length >= 1 && cpCreates.every((c) => c.inBand === true), `${mode}: checkpoint went in-band`);
+        const workerReleases = stepCreates.filter((c) => c.entry.k === "release" && c.entry.holder === workerHolder);
+        assert.deepEqual(workerReleases, [], `${mode}: fenced worker never sends release (in-band or out-of-band)`);
+        const raw = await rival.readSince("0");
+        assert.equal(raw.some(({ entry }) => entry.k === "checkpoint"), false, `${mode}: rejected checkpoint never landed`);
+        assert.equal(foldSessionLog(raw).head, rivalLease, `${mode}: rival remains head`);
+      } finally {
+        writes.release();
+        await agent.close();
+      }
+    }
   });
 
   test("a worker that read the head while its in-band count was settling still continues it", async () => {
@@ -3707,6 +3836,188 @@ if (durabilityKind === "world" || durabilityKind === "queue") {
     await first.close();
     await second.close();
   });
+
+  test("inline backstop redelivery: a cross-process prompt retry does not steal a live lease, while its queue backstop still takes over", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-inline-retry-"));
+    dirs.push(dir);
+    const internals = (agent) => agent[Symbol.for("libfx.durableInternals")];
+    const holders = globalThis[Symbol.for("libfx.liveHolders")];
+    const secondWaited = [];
+    const { durability: firstDurability, broker } = await queueWorldAt(dir, {
+      queueLeases: true,
+      runInRequest: true,
+      maxDurationMs: 600_000,
+      holderInfo: () => ({ pid: 1001, host: "proc-a" }),
+    });
+    const { durability: secondBase, broker: theirs } = await queueWorldAt(dir, {
+      queueLeases: true,
+      runInRequest: true,
+      maxDurationMs: 600_000,
+      holderInfo: () => ({ pid: 2002, host: "proc-b" }),
+      waitUntil: (work) => secondWaited.push(work),
+    });
+    // Share the idempotent queue send so a cross-process retry gets the same backstop id.
+    const secondDurability = {
+      ...secondBase,
+      world: async () => {
+        const instance = await secondBase.world();
+        return Object.assign(Object.create(instance), { queue: broker.queue });
+      },
+    };
+    const fenced = [];
+    const first = createAgent({ durability: firstDurability, onEvent: (event) => { if (event.type === "session.fenced") fenced.push(event); } });
+    const second = createAgent({ durability: secondDurability });
+    await first.newSessionId();
+    await second.newSessionId();
+    const leasesOf = async (sessionId) => (await logEntries(firstDurability, sessionId)).filter((entry) => entry.k === "lease");
+    const waitUntil = async (done, what) => {
+      for (let tries = 0; !(await done()); tries += 1) {
+        assert.ok(tries < 300, what);
+        await sleep(10);
+      }
+    };
+    let held;
+    let heldTakeover;
+    let savedHolders = [];
+    try {
+      const messageId = "turn-inline-retry";
+      held = holdStep("inlineretry-1");
+      const before = ran.length;
+      const session = first.session();
+      const turn = session.prompt("inlineretry", { messageId });
+      await turn.accepted;
+      await held.holding;
+      const [backstop] = broker.sent.filter((message) => message.payload?.input?.messageId === messageId);
+      assert.ok(backstop, "the inline prompt queued a backstop");
+      assert.deepEqual((await internals(first).lastLease(session.id)).delivery, { messageId: backstop.id, attempt: 0 });
+      // Simulate a second process that cannot see the first worker's live holder set.
+      savedHolders = [...holders];
+      for (const holder of savedHolders) holders.delete(holder);
+      const retry = second.session(session.id).prompt("inlineretry", { messageId });
+      void retry.result.catch(() => {});
+      await retry.accepted;
+      let secondSettled = false;
+      void Promise.all(secondWaited).then(() => { secondSettled = true; });
+      await waitUntil(async () => secondSettled || (await leasesOf(session.id)).length > 1, "the retrying inline worker did not settle");
+      assert.equal((await leasesOf(session.id)).length, 1, "a cross-process inline retry with attempt 0 must not steal a live lease");
+      assert.equal(secondSettled, true, "the retrying inline worker backed off instead of claiming");
+      for (const holder of savedHolders) holders.add(holder);
+      savedHolders = [];
+      held.release();
+      const { text, result } = await textOf(turn);
+      assert.equal(result.stopReason, "end_turn");
+      assert.equal(text, "inlineretry-0 inlineretry-1 inlineretry-2");
+      assert.equal(fenced.length, 0, "the live worker finished without being fenced");
+      assert.equal((await leasesOf(session.id)).length, 1, "only one lease was written for the turn");
+      assert.deepEqual(ran.slice(before).filter((step) => step.startsWith(`${messageId}:`)), [0, 1, 2].map((step) => `${messageId}:${step}`), "each step ran once");
+      const lines = await readLines(session.stream(0), 32);
+      assert.equal(lines.filter((line) => line.type === "turn_end").length, 1, "the turn ended once");
+
+      // An actual queue delivery of the backstop (attempt 1) still takes over once the first process dies.
+      const takeoverId = "turn-inline-takeover";
+      heldTakeover = holdStep("psi-1");
+      const beforeTakeover = ran.length;
+      const takeoverSession = first.session();
+      const takeoverTurn = takeoverSession.prompt("psi", { messageId: takeoverId });
+      void takeoverTurn.result.catch(() => {});
+      await takeoverTurn.accepted;
+      await heldTakeover.holding;
+      const [takeoverBackstop] = broker.sent.filter((message) => message.payload?.input?.messageId === takeoverId);
+      assert.deepEqual((await internals(first).lastLease(takeoverSession.id)).delivery, { messageId: takeoverBackstop.id, attempt: 0 });
+      for (const holder of [...holders]) holders.delete(holder);
+      holds.delete("psi-1");
+      const delivered = theirs.adopt(takeoverBackstop);
+      assert.equal(delivered.attempt, 1);
+      await waitUntil(() => ran.slice(beforeTakeover).filter((step) => step.startsWith(`${takeoverId}:`)).length === 3, "the queue backstop did not take over");
+      assert.deepEqual(ran.slice(beforeTakeover).filter((step) => step.startsWith(`${takeoverId}:`)), [0, 1, 2].map((step) => `${takeoverId}:${step}`), "each step ran once on takeover");
+      heldTakeover.release();
+      await waitUntil(() => fenced.length === 1, "the replaced worker was not fenced at its next write");
+      const takeoverLines = await readLines(second.session(takeoverSession.id).stream(0), 32);
+      assert.equal(takeoverLines.filter((line) => line.type === "turn_end").length, 1, "the taken-over turn ended once");
+    } finally {
+      for (const holder of savedHolders) holders.add(holder);
+      held?.release();
+      heldTakeover?.release();
+      await first.close();
+      await second.close();
+    }
+  });
+
+  test("inline backstop redelivery: non-positive and non-integer delivery attempts never steal a live lease", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-inline-attempts-"));
+    dirs.push(dir);
+    const internals = (agent) => agent[Symbol.for("libfx.durableInternals")];
+    const holders = globalThis[Symbol.for("libfx.liveHolders")];
+    const { durability: firstDurability, broker } = await queueWorldAt(dir, {
+      queueLeases: true,
+      runInRequest: true,
+      maxDurationMs: 600_000,
+      holderInfo: () => ({ pid: 1001, host: "proc-a" }),
+    });
+    const { durability: secondDurability } = await queueWorldAt(dir, {
+      queueLeases: true,
+      runInRequest: true,
+      maxDurationMs: 600_000,
+      holderInfo: () => ({ pid: 2002, host: "proc-b" }),
+    });
+    const fenced = [];
+    const first = createAgent({ durability: firstDurability, onEvent: (event) => { if (event.type === "session.fenced") fenced.push(event); } });
+    const second = createAgent({ durability: secondDurability });
+    await first.newSessionId();
+    await second.newSessionId();
+    const leasesOf = async (sessionId) => (await logEntries(firstDurability, sessionId)).filter((entry) => entry.k === "lease");
+    const attempts = [0, -0, -1, 0.5, 1.5, NaN, Infinity, -Infinity, null, undefined, "1", Number.MAX_SAFE_INTEGER + 1, Number.MIN_SAFE_INTEGER - 1];
+    let seed = 0x12345678;
+    const nextRand = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed / 0x1_0000_0000;
+    };
+    for (let i = 0; i < 20; i += 1) {
+      const r = nextRand();
+      attempts.push(i % 2 === 0 ? -Math.floor(r * 1000) : Math.floor(r * 20) - 5 + 0.25 + (i % 3) * 0.25);
+    }
+    let held;
+    let savedHolders = [];
+    try {
+      const messageId = "turn-invalid-attempts";
+      held = holdStep("xi-1");
+      const session = first.session();
+      const turn = session.prompt("xi", { messageId });
+      await turn.accepted;
+      await held.holding;
+      const [backstop] = broker.sent.filter((message) => message.payload?.input?.messageId === messageId);
+      assert.deepEqual((await internals(first).lastLease(session.id)).delivery, { messageId: backstop.id, attempt: 0 });
+      savedHolders = [...holders];
+      for (const holder of savedHolders) holders.delete(holder);
+      for (const attempt of attempts) {
+        let done = false;
+        let outcome;
+        const delivery = internals(second).deliver(
+          { type: "prompt", sessionId: session.id, messageId, agent: second.name },
+          { messageId: backstop.id, attempt },
+        ).then((value) => { outcome = value; done = true; });
+        for (let tries = 0; !done && (await leasesOf(session.id)).length === 1; tries += 1) {
+          assert.ok(tries < 300, `delivery with attempt ${String(attempt)} stalled`);
+          await sleep(10);
+        }
+        assert.equal((await leasesOf(session.id)).length, 1, `attempt ${String(attempt)} must not steal a live lease`);
+        await delivery;
+        assert.ok(outcome?.timeoutSeconds > 0, `attempt ${String(attempt)} must wait instead of claiming`);
+      }
+      for (const holder of savedHolders) holders.add(holder);
+      savedHolders = [];
+      held.release();
+      const { result } = await textOf(turn);
+      assert.equal(result.stopReason, "end_turn");
+      assert.equal(fenced.length, 0);
+      assert.equal((await leasesOf(session.id)).length, 1);
+    } finally {
+      for (const holder of savedHolders) holders.add(holder);
+      held?.release();
+      await first.close();
+      await second.close();
+    }
+  });
 }
 
 if (durabilityKind === "queue") {
@@ -4097,6 +4408,391 @@ if (durabilityKind === "queue") {
     assert.deepEqual(openersOf(session.id), [], "no agent ran the closed agent's session");
     await theirs.close();
     for (const { stored } of [acme, carl]) await stored.close();
+  });
+
+  const makeRouteWorld = async (store, { onRequest, onResult, register } = {}) => {
+    const { createWorld } = await import(new URL("../durable/node_modules/@workflow/world-local/dist/index.js", import.meta.url).href);
+    const dir = await mkdtemp(join(tmpdir(), "libfx-core-wake-"));
+    dirs.push(dir);
+    const stored = createWorld({ dataDir: dir, recoverActiveRuns: false });
+    await stored.start();
+    const sent = [];
+    let registered = null;
+    const instance = {
+      ...stored,
+      registerHandler: register ? (_prefix, route) => { registered = route; } : undefined,
+      queue: async (queueName, payload) => { sent.push({ queueName, payload }); return { messageId: `msg_${sent.length}` }; },
+      createQueueHandler: (_prefix, handler) => async (request) => {
+        if (onRequest) return onRequest(request, handler);
+        const { payload, meta } = await request.json();
+        try {
+          const result = await handler(payload, meta);
+          onResult?.(result);
+          return Response.json({ ok: true, result: result ?? null });
+        } catch (error) {
+          return Response.json({ code: error?.code, agent: error?.agent }, { status: 500 });
+        }
+      },
+    };
+    return { stored, sent, instance, getRegistered: () => registered, durability: world(instance, { store, queueDurable: true }) };
+  };
+
+  const chunkedStream = (chunkCount, chunkBytes) => {
+    let pulled = 0;
+    let isCancelled = false;
+    let markCancelled;
+    const cancelled = new Promise((resolve) => { markCancelled = resolve; });
+    const stream = new ReadableStream({
+      pull(controller) {
+        if (pulled >= chunkCount) {
+          controller.close();
+          return;
+        }
+        pulled += 1;
+        controller.enqueue(new Uint8Array(chunkBytes).fill(65 + (pulled % 26)));
+      },
+      cancel() {
+        isCancelled = true;
+        markCancelled();
+      },
+    });
+    return { stream, cancelled, stats: () => ({ pulled, cancelled: isCancelled }) };
+  };
+
+  test("wake route rejects non-POST requests with 405 without invoking queueHandler", async () => {
+    let queueCalls = 0;
+    const rw = await makeRouteWorld("wake-method", {
+      onRequest: async () => { queueCalls += 1; return new Response("ok"); },
+    });
+    const agent = createTaggedAgent({ durability: rw.durability, name: "wake-method", tag: "wake-method" });
+    try {
+      await agent.newSessionId();
+      const shared = wakeHandler();
+      const own = agent.wakeHandler();
+      for (const method of ["GET", "PUT"]) {
+        for (const handler of [shared, own]) {
+          const res = await handler(new Request("https://app.example/wake", { method }));
+          assert.equal(res.status, 405, `${method} returns 405`);
+          assert.equal(res.headers.get("allow"), "POST", `${method} sets Allow: POST`);
+        }
+      }
+      assert.equal(queueCalls, 0, "queueHandler was not called for non-POST requests");
+      await agent.close();
+      await assert.rejects(own(new Request("https://app.example/wake", { method: "GET" })), /agent is closed/);
+    } finally {
+      await agent.close();
+      await rw.stored.close();
+    }
+  });
+
+  test("wake route enforces the 64 KiB body limit on content-length and streamed bodies", async () => {
+    const seen = [];
+    const rw = await makeRouteWorld("wake-size", {
+      onRequest: async (request) => {
+        const bytes = new Uint8Array(await request.arrayBuffer());
+        seen.push({
+          length: bytes.byteLength,
+          contentType: request.headers.get("content-type"),
+          ceType: request.headers.get("ce-type"),
+          vqsId: request.headers.get("x-vqs-message-id"),
+          vercelId: request.headers.get("x-vercel-id"),
+          first: bytes[0] ?? null,
+          last: bytes[bytes.byteLength - 1] ?? null,
+        });
+        return new Response("ok");
+      },
+    });
+    const agent = createTaggedAgent({ durability: rw.durability, name: "wake-size", tag: "wake-size" });
+    try {
+      await agent.newSessionId();
+      const shared = wakeHandler();
+      const own = agent.wakeHandler();
+      const limit = 64 * 1024;
+
+      for (const handler of [shared, own]) {
+        // Declared Content-Length over the limit cancels the body without draining it.
+        const declared = chunkedStream(16, 16 * 1024);
+        const resDeclared = await handler(new Request("https://app.example/wake", {
+          method: "POST",
+          headers: { "content-length": String(limit + 1) },
+          body: declared.stream,
+          duplex: "half",
+        }));
+        assert.equal(resDeclared.status, 413, "declared Content-Length > 64 KiB returns 413");
+        await declared.cancelled;
+        assert.equal(declared.stats().cancelled, true, "declared oversize stream was cancelled");
+        assert.ok(declared.stats().pulled <= 1, `declared oversize stream was not drained (pulled=${declared.stats().pulled})`);
+
+        // Streamed chunked body without Content-Length over the limit stops and cancels.
+        const streamed = chunkedStream(12, 16 * 1024);
+        const resStreamed = await handler(new Request("https://app.example/wake", {
+          method: "POST",
+          body: streamed.stream,
+          duplex: "half",
+        }));
+        assert.equal(resStreamed.status, 413, "streamed body > 64 KiB returns 413");
+        await streamed.cancelled;
+        assert.equal(streamed.stats().cancelled, true, "streamed oversize body was cancelled");
+        assert.ok(streamed.stats().pulled < 12, `streamed oversize body was not drained (pulled=${streamed.stats().pulled})`);
+
+        // Mismatched small Content-Length with a streamed body over the limit still returns 413.
+        const mismatched = chunkedStream(12, 16 * 1024);
+        const resMismatched = await handler(new Request("https://app.example/wake", {
+          method: "POST",
+          headers: { "content-length": "10" },
+          body: mismatched.stream,
+          duplex: "half",
+        }));
+        assert.equal(resMismatched.status, 413, "mismatched Content-Length with oversize stream returns 413");
+        await mismatched.cancelled;
+        assert.equal(mismatched.stats().cancelled, true, "mismatched oversize stream was cancelled");
+
+        // Non-Uint8Array chunk (whose byteLength is undefined) returns 400 and cancels.
+        let nonByteCancelled = false;
+        let markNonByteCancelled;
+        const waitNonByteCancelled = new Promise((resolve) => { markNonByteCancelled = resolve; });
+        const nonByteStream = new ReadableStream({
+          start(controller) {
+            controller.enqueue("");
+            controller.enqueue(new Uint8Array(200_000));
+            controller.close();
+          },
+          cancel() {
+            nonByteCancelled = true;
+            markNonByteCancelled();
+          },
+        });
+        const resNonByte = await handler(new Request("https://app.example/wake", {
+          method: "POST",
+          body: nonByteStream,
+          duplex: "half",
+        }));
+        assert.equal(resNonByte.status, 400, "non-Uint8Array chunk returns 400");
+        await waitNonByteCancelled;
+        assert.equal(nonByteCancelled, true, "non-Uint8Array stream was cancelled");
+      }
+      assert.equal(seen.length, 0, "oversize requests did not reach queueHandler");
+
+      // Exact 64 KiB single-chunk and multi-chunk streamed bodies succeed and preserve headers.
+      const exactSingle = new Uint8Array(limit).fill(90);
+      const resSingle = await shared(new Request("https://app.example/wake", {
+        method: "POST",
+        headers: { "content-type": "application/json", "ce-type": "wake", "x-vqs-message-id": "msg_1", "x-vercel-id": "iad1::1" },
+        body: exactSingle,
+      }));
+      assert.equal(resSingle.status, 200, "exact 64 KiB single-chunk body succeeds");
+      const exactStreamed = chunkedStream(4, 16 * 1024);
+      const resMulti = await own(new Request("https://app.example/wake", {
+        method: "POST",
+        headers: { "content-type": "application/json", "ce-type": "wake", "x-vqs-message-id": "msg_2", "x-vercel-id": "iad1::2" },
+        body: exactStreamed.stream,
+        duplex: "half",
+      }));
+      assert.equal(resMulti.status, 200, "exact 64 KiB streamed body succeeds");
+      const resEmpty = await shared(new Request("https://app.example/wake", { method: "POST" }));
+      assert.equal(resEmpty.status, 200, "POST with null body succeeds");
+      assert.deepEqual(seen, [
+        { length: limit, contentType: "application/json", ceType: "wake", vqsId: "msg_1", vercelId: "iad1::1", first: 90, last: 90 },
+        { length: limit, contentType: "application/json", ceType: "wake", vqsId: "msg_2", vercelId: "iad1::2", first: 66, last: 69 },
+        { length: 0, contentType: null, ceType: null, vqsId: null, vercelId: null, first: null, last: null },
+      ]);
+    } finally {
+      await agent.close();
+      await rw.stored.close();
+    }
+  });
+
+  test("wake route ignores prompt deliveries with a wrong queueName or mismatched runId", async () => {
+    const results = [];
+    const rw = await makeRouteWorld("wake-envelope", { onResult: (result) => results.push(result) });
+    const regResults = [];
+    const regWorld = await makeRouteWorld("wake-envelope-reg", { register: true, onResult: (result) => regResults.push(result) });
+    const support = createTaggedAgent({ durability: rw.durability, name: "wake-envelope", tag: "wake-envelope" });
+    const inProc = createTaggedAgent({ durability: regWorld.durability, name: "wake-envelope-reg", tag: "wake-envelope-reg" });
+    try {
+      const session = support.session();
+      const turn = session.prompt("valid-envelope");
+      await turn.accepted;
+      const [queued] = rw.sent.splice(0);
+      const otherSession = await support.newSessionId();
+      const openedBefore = openedBy.length;
+      const sendRaw = (route, payload, meta) => route(new Request("https://app.example/wake", {
+        method: "POST",
+        body: JSON.stringify({ payload, meta }),
+      }));
+
+      // Wrong queueName, missing queueName, mismatched runId, and missing runId/sessionId are all ignored
+      // without running a worker, returning timeoutSeconds, or throwing FX_NO_AGENT.
+      const badCases = [
+        [queued.payload, { queueName: "__libfx_wkf_workflow_other", messageId: "m1", attempt: 1 }],
+        [queued.payload, { queueName: undefined, messageId: "m2", attempt: 1 }],
+        [{ ...queued.payload, runId: otherSession }, { queueName: queued.queueName, messageId: "m3", attempt: 1 }],
+        [{ ...queued.payload, input: { ...queued.payload.input, agent: "ghost" }, runId: otherSession }, { queueName: queued.queueName, messageId: "m4", attempt: 1 }],
+        [{ input: { type: "prompt", messageId: "m5", agent: "ghost" } }, { queueName: queued.queueName, messageId: "m5", attempt: 1 }],
+      ];
+      for (const [payload, meta] of badCases) {
+        const res = await sendRaw(support.wakeHandler(), payload, meta);
+        assert.equal(res.status, 200, "invalid prompt envelope is acknowledged instead of throwing");
+        assert.deepEqual(await res.json(), { ok: true, result: null }, "invalid prompt envelope returns undefined");
+        assert.equal(openedBy.length, openedBefore, "ignored envelope did not open a harness");
+      }
+      // Valid recovery message without input on libfx/session still ACKs.
+      const recovery = await sendRaw(support.wakeHandler(), { runId: session.id }, { queueName: "__libfx_wkf_workflow_libfx/session", messageId: "m_rec", attempt: 1 });
+      assert.equal(recovery.status, 200);
+      assert.deepEqual(await recovery.json(), { ok: true, result: null });
+      assert.equal(openedBy.length, openedBefore, "ignored envelopes did not open a harness");
+      assert.deepEqual(rw.sent, [], "ignored envelopes did not enqueue anything");
+      assert.ok(results.every((value) => value === undefined), "every ignored envelope returned undefined");
+
+      // The valid envelope still executes the real prompt.
+      const ok = await sendRaw(support.wakeHandler(), queued.payload, { queueName: queued.queueName, messageId: "m_ok", attempt: 1 });
+      assert.equal(ok.status, 200);
+      assert.equal((await textOf(turn)).text, "valid-envelope-0 valid-envelope-1 valid-envelope-2");
+
+      // registerHandler enforces the same check for in-process Worlds.
+      await inProc.newSessionId();
+      const registeredRoute = regWorld.getRegistered();
+      assert.equal(typeof registeredRoute, "function");
+      for (const [payload, meta] of badCases) {
+        const res = await sendRaw(registeredRoute, payload, meta);
+        assert.equal(res.status, 200, "in-process handler acknowledges invalid envelope");
+        assert.deepEqual(await res.json(), { ok: true, result: null });
+      }
+      assert.ok(regResults.every((value) => value === undefined));
+    } finally {
+      await support.close();
+      await inProc.close();
+      await rw.stored.close();
+      await regWorld.stored.close();
+    }
+  });
+
+  test("wake route routing keeps visiting remaining live members when a member closes during open", async () => {
+    const rw = await makeRouteWorld("wake-splice");
+    const router = createTaggedAgent({ durability: rw.durability, name: "wake-splice-router", tag: "router" });
+    let enteredFirst;
+    let releaseFirst;
+    const firstEntered = new Promise((resolve) => { enteredFirst = resolve; });
+    const firstGate = new Promise((_resolve, reject) => { releaseFirst = reject; });
+    const slowDurability = world(async () => {
+      enteredFirst();
+      await firstGate;
+      return rw.instance;
+    }, { store: "wake-splice", queueDurable: true });
+    const first = createTaggedAgent({ durability: slowDurability, name: "wake-splice-pool", tag: "pool" });
+    const second = createTaggedAgent({ durability: rw.durability, name: "wake-splice-pool", tag: "pool" });
+    let closingFirst = null;
+    try {
+      await router.newSessionId();
+      await second.newSessionId();
+      const session = second.session();
+      const turn = session.prompt("after-splice");
+      await turn.accepted;
+      const [queued] = rw.sent.splice(0);
+      const pending = post(router.wakeHandler(), queued.payload);
+      await firstEntered;
+      closingFirst = first.close();
+      releaseFirst(new Error("boom"));
+      const res = await pending;
+      assert.equal(res.status, 200, `remaining live member handled delivery: ${await res.clone().text()}`);
+      assert.equal((await textOf(turn)).text, "after-splice-0 after-splice-1 after-splice-2");
+    } finally {
+      releaseFirst?.(new Error("cleanup"));
+      await closingFirst?.catch(() => {});
+      await first.close();
+      await second.close();
+      await router.close();
+      await rw.stored.close();
+    }
+  });
+
+  test("wake route routing skips a member that closes while opening", async () => {
+    const rw = await makeRouteWorld("wake-closing");
+    const makeSlow = (onDelivered) => {
+      let entered;
+      let release;
+      const isEntered = new Promise((resolve) => { entered = resolve; });
+      const gate = new Promise((resolve) => { release = resolve; });
+      const instance = {
+        ...rw.instance,
+        createQueueHandler: (prefix, handler) => {
+          const inner = rw.instance.createQueueHandler(prefix, handler);
+          return async (request) => {
+            onDelivered?.();
+            return inner(request);
+          };
+        },
+      };
+      const dur = world(async () => {
+        entered();
+        await gate;
+        return instance;
+      }, { store: "wake-closing", queueDurable: true });
+      return { dur, isEntered, release };
+    };
+    let firstRouteCalls = 0;
+    let secondRouteCalls = 0;
+    const firstEvents = [];
+    const slow = makeSlow(() => { firstRouteCalls += 1; });
+    const fastInstance = {
+      ...rw.instance,
+      createQueueHandler: (prefix, handler) => {
+        const inner = rw.instance.createQueueHandler(prefix, handler);
+        return async (request) => {
+          secondRouteCalls += 1;
+          return inner(request);
+        };
+      },
+    };
+    // Registered before the fast agent so wakeHandler() itself also encounters
+    // `first` closing while opening.
+    const first = createTaggedAgent({ durability: slow.dur, name: "wake-closing-pool", tag: "pool", onEvent: (event) => firstEvents.push(event) });
+    const second = createTaggedAgent({ durability: world(fastInstance, { store: "wake-closing", queueDurable: true }), name: "wake-closing-pool", tag: "pool" });
+    let closingFirst = null;
+    try {
+      await second.newSessionId();
+      const session = second.session();
+      const turn = session.prompt("skip-closing");
+      await turn.accepted;
+      const [queued] = rw.sent.splice(0);
+      const pending = post(wakeHandler(), queued.payload);
+      await slow.isEntered;
+      closingFirst = first.close();
+      slow.release();
+      const res = await pending;
+      await closingFirst;
+      assert.equal(res.status, 200, "second live member took delivery when first closed while opening");
+      assert.equal(firstRouteCalls, 0, "closing member's queueHandler was not called");
+      assert.equal(secondRouteCalls, 1, "live member's queueHandler served the request");
+      assert.deepEqual(firstEvents, [], "closing member emitted no events");
+      assert.equal((await textOf(turn)).text, "skip-closing-0 skip-closing-1 skip-closing-2");
+
+      // If no live member remains after the only member closes during open, return FX_NO_AGENT.
+      const only = makeSlow();
+      const lone = createTaggedAgent({ durability: only.dur, name: "wake-closing-lone", tag: "lone" });
+      let closingLone = null;
+      try {
+        const lonePayload = { ...queued.payload, input: { ...queued.payload.input, agent: "wake-closing-lone", messageId: "lone-1" } };
+        const lonePending = post(second.wakeHandler(), lonePayload);
+        await only.isEntered;
+        closingLone = lone.close();
+        only.release();
+        const loneRes = await lonePending;
+        await closingLone;
+        assert.equal(loneRes.status, 500, "no live member left yields 500 / FX_NO_AGENT");
+        assert.deepEqual(await loneRes.json(), { code: "FX_NO_AGENT", agent: "wake-closing-lone" });
+      } finally {
+        only.release?.();
+        await closingLone?.catch(() => {});
+        await lone.close();
+      }
+    } finally {
+      slow.release?.();
+      await closingFirst?.catch(() => {});
+      await first.close();
+      await second.close();
+      await rw.stored.close();
+    }
   });
 }
 
@@ -6253,6 +6949,1357 @@ test("two retries of a turn that ended in an error read its message whole", asyn
     await agent.close();
   }
 });
+
+// Terminal entry fencing: stale workers, legacy logs without anchors,
+// in-band sequential writes, and mixed-version head agreement.
+{
+  const internalsOf = (agent) => agent[Symbol.for("libfx.durableInternals")];
+  let runSeq = 0;
+  const newRunId = () => {
+    const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let time = "";
+    for (let rest = Date.now(), i = 0; i < 10; i += 1, rest = Math.floor(rest / 32)) time = alphabet[rest % 32] + time;
+    return `wrun_${time}0000000000${String(++runSeq).padStart(6, "0")}`;
+  };
+  const waitUntil = async (done, what, limitMs = 5000) => {
+    const end = Date.now() + limitMs;
+    while (!(await done())) {
+      assert.ok(Date.now() < end, `timed out waiting for ${what}`);
+      await sleep(5);
+    }
+  };
+  const mulberry32 = (seed) => {
+    let state = seed >>> 0;
+    return () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  };
+  const runStaleTerminalScenario = async (makeDurability, scenario, { rejectsBeforeLanding }) => {
+    let gate = null;
+    let atGate = null;
+    const reached = new Promise((resolve) => { atGate = resolve; });
+    const released = new Promise((resolve) => { gate = resolve; });
+    let holdTarget = false;
+    const targetKind = scenario === "open-fail" ? "failed"
+      : scenario.startsWith("ended-") ? "ended"
+      : scenario === "halted-pending" ? "ended"
+      : "stopped";
+    const [durability, writes] = holdWrites(
+      await makeDurability(),
+      (entry) => holdTarget && entry.k === targetKind,
+    );
+    const factory = createDurableAgentFactory({
+      harness: () => ({
+        async open() {
+          const hasOpen = scenario === "resume-throw" || scenario === "halted-pending";
+          if (scenario === "open-fail") {
+            atGate();
+            await released;
+            throw new Error("cannot open engine");
+          }
+          return {
+            openTurn: hasOpen ? { id: "m1" } : null,
+            resume() {
+              if (scenario === "resume-throw") {
+                throw new Error("resume threw");
+              }
+              return null;
+            },
+            prompt(_input, { turnId }) {
+              if (scenario === "prompt-throw") {
+                throw new Error("prompt threw");
+              }
+              if (scenario === "ended-refused") {
+                return scriptedTurn(async () => ({ stopReason: "refused" }), () => {});
+              }
+              if (scenario === "harness-stopped") {
+                return scriptedTurn(async () => {
+                  atGate();
+                  await released;
+                  throw harnessStopped(`engine died on ${turnId}`);
+                }, () => {});
+              }
+              return scriptedTurn(async () => ({ stopReason: "end_turn" }), () => {});
+            },
+            settled: async () => {},
+            saveCheckpoint: async () => {},
+            exportCheckpoint: async () => new Uint8Array(),
+            close: async () => {},
+          };
+        },
+      }),
+      defaultDurability: async () => memory(),
+      name: "createTerminalFenceAgent",
+    });
+    const events = [];
+    const agent = factory({ durability, onEvent: (event) => events.push(event) });
+    const sessionId = newRunId();
+    try {
+      const other = await internalsOf(agent).openLog(sessionId);
+      const seed = { k: "input", key: "prompt:m1", type: "prompt", messageId: "m1", agent: "default", input: "hello" };
+      await other.append(seed);
+      let trigger = { sessionId, type: "prompt", messageId: "m1" };
+      if (scenario === "ended-cancelled") {
+        await other.append({ k: "input", key: "cancel:c1", type: "cancel", messageId: "c1", target: "m1", agent: "default" });
+        holdTarget = true;
+      } else if (scenario === "ended-refused" || scenario === "prompt-throw" || scenario === "resume-throw") {
+        holdTarget = true;
+      } else if (scenario === "halted-pending") {
+        // Seed an open turn stopped enough times to halt the session, plus a waiting prompt m2.
+        const l0 = await other.append({ k: "lease", a: null, holder: "wkr_0", epoch: 1, expiresAt: 1, pid: 0, host: "old" });
+        const r0 = await other.append({ k: "record", a: l0, key: "r0", data: "e30=", marks: [{ start: "m1" }] });
+        for (let i = 0; i < 6; i += 1) await other.append({ k: "stopped", messageId: "m1" });
+        await other.append({ k: "failed", messageId: "m1", error: { name: "Error", message: "already failed" } });
+        await other.append({ k: "release", a: r0, holder: "wkr_0" });
+        await other.append({ k: "input", key: "prompt:m2", type: "prompt", messageId: "m2", agent: "default", input: "waiting" });
+        trigger = { sessionId, type: "prompt", messageId: "m2" };
+        holdTarget = true;
+      }
+      if (scenario === "resume-throw") {
+        const l0 = await other.append({ k: "lease", a: null, holder: "wkr_0", epoch: 1, expiresAt: 1, pid: 0, host: "old" });
+        const r0 = await other.append({ k: "record", a: l0, key: "r0", data: "e30=", marks: [{ start: "m1" }] });
+        await other.append({ k: "release", a: r0, holder: "wkr_0" });
+      }
+      const delivery = internalsOf(agent).deliver(trigger);
+      // Wait for Worker A's lease to land, then pause it right before its terminal write.
+      await waitUntil(async () => {
+        const lease = await internalsOf(agent).lastLease(sessionId);
+        return lease !== null && lease.holder !== "wkr_0";
+      }, `${scenario}: worker A claim`);
+      if (holdTarget) await writes.next();
+      else await reached;
+      const before = foldSessionLog(await other.read());
+      const aHolder = before.lastLease.holder;
+      assert.ok(aHolder && aHolder !== "wkr_0", `${scenario}: worker A holds lease`);
+      const bLease = await other.append({
+        k: "lease",
+        a: before.head,
+        holder: "wkr_b",
+        epoch: before.lastEpoch + 1,
+        expiresAt: Date.now() + 60_000,
+        pid: 2,
+        host: "other",
+      });
+      if (scenario === "open-fail" || scenario === "prompt-throw" || scenario === "harness-stopped") {
+        await other.append({ k: "record", a: bLease, key: "b:start", data: "e30=", marks: [{ start: "m1" }] });
+      }
+      if (holdTarget) {
+        holdTarget = false;
+        writes.release();
+      } else {
+        gate();
+      }
+      const outcome = await delivery;
+      assert.equal(outcome, undefined, `${scenario}: fenced worker acknowledges and stops`);
+      await untilIdle(agent);
+      const types = events.map((event) => event.type);
+      assert.ok(types.includes("session.fenced"), `${scenario}: expected session.fenced, got ${JSON.stringify(types)}`);
+      assert.ok(!types.includes("session.error"), `${scenario}: stale worker must not emit session.error, got ${JSON.stringify(events)}`);
+      const uiLines = await readLines(agent.session(sessionId).stream(0), 20, 80);
+      assert.equal(uiLines.filter((line) => line.type === "turn_end").length, 0, `${scenario}: stale worker emitted turn_end: ${JSON.stringify(uiLines)}`);
+      const raw = await other.read();
+      const after = foldSessionLog(raw);
+      assert.equal(after.lastLease?.holder, "wkr_b", `${scenario}: stale worker must not release worker B's lease`);
+      if (scenario === "open-fail") {
+        assert.equal(after.openFailed, false, `${scenario}: stale failed must not mark live openTurn failed`);
+        assert.equal(after.failed.has("m1"), false, `${scenario}: stale failed must not populate failed map`);
+      } else if (scenario === "ended-cancelled" || scenario === "ended-refused") {
+        assert.deepEqual(after.pending.map((item) => item.messageId), ["m1"], `${scenario}: stale ended must not consume pending m1`);
+      } else if (scenario === "halted-pending") {
+        assert.deepEqual(after.pending.map((item) => item.messageId), ["m2"], `${scenario}: stale ended must not consume pending m2`);
+      } else {
+        assert.equal(after.stops.get("m1") ?? 0, 0, `${scenario}: stale stopped must not inflate stops`);
+      }
+      if (rejectsBeforeLanding) {
+        const afterB = raw.filter((item) => Number(item.cursor) > Number(bLease)).map((item) => item.entry.k);
+        assert.equal(afterB.includes(targetKind), false, `${scenario}: refused ${targetKind} must not land after worker B's lease (${JSON.stringify(afterB)})`);
+      }
+    } finally {
+      writes.release();
+      gate?.();
+      await agent.close();
+    }
+  };
+
+  if (durabilityKind === "memory") {
+    test("terminal entry fencing: stale worker failed, ended, and stopped writes are rejected on memory without corrupting live state", async () => {
+      for (const scenario of ["open-fail", "ended-cancelled", "ended-refused", "halted-pending", "harness-stopped", "prompt-throw", "resume-throw"]) {
+        await runStaleTerminalScenario(async () => memory(), scenario, { rejectsBeforeLanding: true });
+      }
+    });
+
+    test("terminal entry fencing: memory append checks anchor without advancing head and keeps legacy anchorless entries", async () => {
+      const durability = memory();
+      const agent = createAgent({ durability });
+      try {
+        const log = await internalsOf(agent).openLog("ses-term-mem-direct");
+        const h1 = await log.append({ k: "lease", a: null, holder: "w1", epoch: 1, expiresAt: Date.now() + 60_000 });
+        await log.append({ k: "failed", a: h1, messageId: "m1", error: { name: "Error", message: "boom" } });
+        await log.append({ k: "ended", a: h1, messageId: "m2" });
+        await log.append({ k: "stopped", a: h1, messageId: "m3" });
+        // Legacy anchorless entry still accepted without moving head.
+        await log.append({ k: "stopped", messageId: "m3" });
+        const h2 = await log.append({ k: "lease", a: h1, holder: "w2", epoch: 2, expiresAt: Date.now() + 60_000 });
+        for (const k of ["failed", "ended", "stopped"]) {
+          await assert.rejects(log.append({ k, a: h1, messageId: `stale-${k}` }), (error) => error.code === "FX_FENCED");
+        }
+        const entries = await log.read();
+        assert.equal(entries.some(({ entry }) => entry.messageId?.startsWith("stale-")), false, "rejected entries never land");
+        const folded = foldSessionLog(entries);
+        assert.equal(folded.head, h2);
+        assert.equal(folded.failed.has("m1"), true);
+        assert.equal(folded.taken("m2"), true);
+        assert.equal(folded.stops.get("m3"), 2);
+      } finally {
+        await agent.close();
+      }
+    });
+
+    test("terminal entry fencing: legacy 0.0.21 logs without anchors are preserved and a new prompt continues cleanly", async () => {
+      const saved = [
+        { k: "input", key: "prompt:old-fail", type: "prompt", messageId: "old-fail", agent: "default", input: "a" },
+        { k: "input", key: "prompt:old-end", type: "prompt", messageId: "old-end", agent: "default", input: "b" },
+        { k: "input", key: "prompt:old-stop", type: "prompt", messageId: "old-stop", agent: "default", input: "c" },
+        { k: "input", key: "prompt:old-ok", type: "prompt", messageId: "old-ok", agent: "default", input: "d" },
+        { k: "lease", a: null, holder: "w_old_1", epoch: 1, expiresAt: 1 },
+        // Legacy entries between two leases (no `a` field).
+        { k: "failed", messageId: "old-fail", error: { name: "Error", message: "legacy fail" } },
+        { k: "ended", messageId: "old-end" },
+        { k: "stopped", messageId: "old-stop" },
+        { k: "lease", a: "5", holder: "w_old_2", epoch: 2, expiresAt: 1 },
+        { k: "record", a: "9", key: "rec-ok", data: "e30=", marks: [{ start: "old-ok" }, { end: true }] },
+        // Legacy entries at the tail (no `a` field).
+        { k: "stopped", messageId: "old-stop" },
+        { k: "failed", messageId: "tail-fail", error: { name: "Error", message: "tail" } },
+        { k: "ended", messageId: "tail-end" },
+        // Stale anchored entries after head 10 must be ignored.
+        { k: "failed", a: "5", messageId: "old-ok", error: { name: "Error", message: "stale" } },
+        { k: "ended", a: "9", messageId: "old-stop" },
+        { k: "stopped", a: "5", messageId: "old-stop" },
+      ].map((entry, index) => ({ cursor: String(index + 1), entry }));
+      const state = foldSessionLog(saved);
+      assert.equal(state.head, "10", "legacy entries must not advance head or break subsequent chained lease/record");
+      assert.equal(state.lastLease?.holder, "w_old_2");
+      assert.equal(state.records.length, 1);
+      assert.equal(state.failed.get("old-fail")?.message, "legacy fail");
+      assert.equal(state.failed.get("tail-fail")?.message, "tail");
+      assert.equal(state.failed.has("old-ok"), false, "stale anchored failed is ignored");
+      assert.equal(state.taken("old-fail"), true);
+      assert.equal(state.taken("old-end"), true);
+      assert.equal(state.taken("tail-end"), true);
+      assert.equal(state.taken("old-stop"), false, "stale anchored ended is ignored");
+      assert.equal(state.stops.get("old-stop"), 2, "only legacy stops count; stale anchored stop is ignored");
+
+      // Continue a real session after legacy 0.0.21 entries without `a`.
+      const agent = createAgent({ durability: memory() });
+      const sessionId = "ses-legacy-continue";
+      try {
+        const log = await internalsOf(agent).openLog(sessionId);
+        await log.append({ k: "input", key: "prompt:m-old", type: "prompt", messageId: "m-old", agent: "default", input: "old" });
+        const l1 = await log.append({ k: "lease", a: null, holder: "w_old", epoch: 1, expiresAt: 1 });
+        await log.append({ k: "failed", messageId: "m-old", error: { name: "Error", message: "old err" } });
+        await log.append({ k: "ended", messageId: "m-old-end" });
+        await log.append({ k: "stopped", messageId: "m-old-stop" });
+        await log.append({ k: "release", a: l1, holder: "w_old" });
+        const { text, result } = await textOf(agent.session(sessionId).prompt("gamma", { messageId: "m-new" }));
+        assert.equal(result.stopReason, "end_turn");
+        assert.equal(text, "gamma-0 gamma-1 gamma-2");
+        await untilIdle(agent);
+        const after = foldSessionLog(await log.read());
+        assert.equal(after.failed.get("m-old")?.message, "old err");
+        assert.equal(after.taken("m-old-end"), true);
+        assert.equal(after.stops.get("m-old-stop"), 1);
+        assert.equal(after.taken("m-new"), true);
+      } finally {
+        await agent.close();
+      }
+    });
+
+    test("terminal entry fencing: takeover of an expired lease does not start early before seeing a preceding terminal entry", async () => {
+      let holdLease = true;
+      const [durability, writes] = holdWrites(memory(), (entry) => holdLease && entry.k === "lease" && entry.holder !== "w_expired");
+      let openCount = 0;
+      const factory = createDurableAgentFactory({
+        harness: () => ({
+          async open() {
+            openCount += 1;
+            throw new Error("should not open for already-failed prompt");
+          },
+        }),
+        defaultDurability: async () => memory(),
+        name: "createEarlyTakeoverAgent",
+      });
+      const agent = factory({ durability });
+      const sessionId = "ses-term-early-takeover";
+      try {
+        const log = await internalsOf(agent).openLog(sessionId);
+        await log.append({ k: "input", key: "prompt:m1", type: "prompt", messageId: "m1", agent: "default", input: "hi" });
+        const l1 = await log.append({ k: "lease", a: null, holder: "w_expired", epoch: 1, expiresAt: 1 });
+        const delivery = internalsOf(agent).deliver({ sessionId, type: "prompt", messageId: "m1" });
+        await writes.next();
+        assert.equal(openCount, 0, "takeover must not open harness before its lease lands");
+        // Expired holder writes a valid terminal entry just before takeover's lease lands.
+        await log.append({ k: "failed", a: l1, messageId: "m1", error: { name: "Error", message: "ended first" } });
+        holdLease = false;
+        writes.release();
+        await delivery;
+        await untilIdle(agent);
+        assert.equal(openCount, 0, "takeover reads the log after claiming and sees the preceding failed entry");
+        const after = foldSessionLog(await log.read());
+        assert.equal(after.failed.get("m1")?.message, "ended first");
+        assert.equal(after.lastLease, null, "takeover cleanly released its lease");
+      } finally {
+        writes.release();
+        await agent.close();
+      }
+    });
+
+    test("terminal entry fencing: fixed-seed interleaved stale and live terminal entries match reference fold across 20 seeds", async () => {
+      const workers = ["w1", "w2", "w3"];
+      const terminals = ["failed", "ended", "stopped"];
+      const refFold = (items, legacyReader) => {
+        let head = null;
+        let holder = null;
+        const failed = new Set();
+        const taken = new Set();
+        const stops = new Map();
+        for (const { cursor, entry } of items) {
+          if (entry.k === "lease" || entry.k === "release" || entry.k === "record") {
+            if ((entry.a ?? null) !== head) continue;
+            head = cursor;
+            if (entry.k === "lease") holder = entry.holder;
+            else if (entry.k === "release" && holder === entry.holder) holder = null;
+          } else if (terminals.includes(entry.k)) {
+            if (!legacyReader && entry.a !== undefined && (entry.a ?? null) !== head) continue;
+            if (entry.k === "failed") { failed.add(entry.messageId); taken.add(entry.messageId); }
+            else if (entry.k === "ended") taken.add(entry.messageId);
+            else stops.set(entry.messageId, (stops.get(entry.messageId) ?? 0) + 1);
+          }
+        }
+        return { head, holder, failed, taken, stops };
+      };
+      for (let seed = 1; seed <= 20; seed += 1) {
+        const rand = mulberry32(seed);
+        const pick = (list) => list[Math.floor(rand() * list.length)];
+        const items = [];
+        const localHead = new Map(workers.map((w) => [w, null]));
+        const staleCursors = new Set();
+        let nextId = 0;
+        let epoch = 0;
+        for (let step = 0; step < 40; step += 1) {
+          const w = pick(workers);
+          const cur = refFold(items, false);
+          const cursor = String(items.length + 1);
+          const roll = rand();
+          if (roll < 0.2) {
+            localHead.set(w, cur.head);
+            continue;
+          }
+          if (roll < 0.4) {
+            epoch += 1;
+            const entry = { k: "lease", a: localHead.get(w), holder: w, epoch, expiresAt: 1 };
+            items.push({ cursor, entry });
+            if ((entry.a ?? null) === cur.head) localHead.set(w, cursor);
+          } else if (roll < 0.55) {
+            const entry = { k: "record", a: localHead.get(w), key: `r:${step}`, data: "e30=", marks: [] };
+            items.push({ cursor, entry });
+            if ((entry.a ?? null) === cur.head) localHead.set(w, cursor);
+          } else if (roll < 0.65) {
+            const entry = { k: "release", a: localHead.get(w), holder: w };
+            items.push({ cursor, entry });
+            if ((entry.a ?? null) === cur.head) localHead.set(w, cursor);
+          } else if (roll < 0.9) {
+            const k = pick(terminals);
+            const messageId = `msg-${nextId++}`;
+            const a = localHead.get(w);
+            if (cur.holder !== w && (a ?? null) !== cur.head) staleCursors.add(messageId);
+            items.push({ cursor, entry: { k, a, messageId, ...(k === "failed" ? { error: { name: "Error", message: "e" } } : {}) } });
+          } else {
+            // Legacy anchorless terminal entry.
+            const k = pick(terminals);
+            const messageId = `leg-${nextId++}`;
+            items.push({ cursor, entry: { k, messageId, ...(k === "failed" ? { error: { name: "Error", message: "e" } } : {}) } });
+          }
+          const actual = foldSessionLog(items);
+          const expectedNew = refFold(items, false);
+          const expectedOld = refFold(items, true);
+          assert.equal(actual.head, expectedNew.head, `seed ${seed} step ${step}: head mismatch`);
+          assert.equal(actual.head, expectedOld.head, `seed ${seed} step ${step}: new and legacy head diverged`);
+          assert.equal(actual.lastLease?.holder ?? null, expectedNew.holder, `seed ${seed} step ${step}: holder mismatch`);
+          assert.equal(actual.lastLease?.holder ?? null, expectedOld.holder, `seed ${seed} step ${step}: new and legacy holder diverged`);
+          assert.deepEqual([...actual.failed.keys()].sort(), [...expectedNew.failed].sort(), `seed ${seed} step ${step}: failed mismatch`);
+          assert.deepEqual([...actual.stops.entries()].sort(), [...expectedNew.stops.entries()].sort(), `seed ${seed} step ${step}: stops mismatch`);
+          for (const id of expectedNew.taken) assert.equal(actual.taken(id), true, `seed ${seed} step ${step}: missing taken ${id}`);
+          for (const id of staleCursors) {
+            assert.equal(actual.failed.has(id), false, `seed ${seed} step ${step}: stale failed ${id} applied`);
+            assert.equal(actual.taken(id), false, `seed ${seed} step ${step}: stale ended ${id} applied`);
+            assert.equal(actual.stops.has(id), false, `seed ${seed} step ${step}: stale stopped ${id} applied`);
+          }
+        }
+      }
+    });
+  }
+
+  if (durabilityKind === "world") {
+    test("terminal entry fencing: out-of-band world rejects stale terminal writes and foldSessionLog ignores them", async () => {
+      const dir = await mkdtemp(join(tmpdir(), "libfx-term-oob-"));
+      dirs.push(dir);
+      const durability = await appWorldAt(dir);
+      const agent = createAgent({ durability });
+      try {
+        const sessionId = newRunId();
+        const first = await internalsOf(agent).openLog(sessionId);
+        const second = await internalsOf(agent).openLog(sessionId);
+        await first.append({ k: "input", key: "prompt:m1", type: "prompt", messageId: "m1", agent: "default", input: "hi" });
+        const h1 = await first.append({ k: "lease", a: null, holder: "w1", epoch: 1, expiresAt: Date.now() + 60_000, pid: 1, host: "a" });
+        const h2 = await second.append({ k: "lease", a: h1, holder: "w2", epoch: 2, expiresAt: Date.now() + 60_000, pid: 2, host: "b" });
+        for (const k of ["failed", "ended", "stopped"]) {
+          await assert.rejects(
+            first.append({ k, a: h1, messageId: "m1", ...(k === "failed" ? { error: { name: "Error", message: "stale" } } : {}) }),
+            (error) => error.code === "FX_FENCED",
+            `stale ${k} must throw FX_FENCED`,
+          );
+        }
+        const folded = foldSessionLog(await second.read());
+        assert.equal(folded.head, h2);
+        assert.equal(folded.failed.has("m1"), false);
+        assert.deepEqual(folded.pending.map((item) => item.messageId), ["m1"]);
+        assert.equal(folded.stops.size, 0);
+        // Sequential terminal entries plus release from the current holder succeed without self-fencing.
+        await second.append({ k: "failed", a: h2, messageId: "m-x", error: { name: "Error", message: "ok" } });
+        await second.append({ k: "ended", a: h2, messageId: "m-y" });
+        await second.append({ k: "release", a: h2, holder: "w2" });
+        assert.equal(foldSessionLog(await first.read()).lastLease, null);
+      } finally {
+        await agent.close();
+      }
+      for (const scenario of ["open-fail", "ended-refused", "prompt-throw"]) {
+        await runStaleTerminalScenario(() => durabilityFor(), scenario, { rejectsBeforeLanding: false });
+      }
+    });
+  }
+
+  if (durabilityKind === "queue") {
+    test("terminal entry fencing: in-band world supports sequential failed, ended, stopped, and release without self-fencing and rejects stale writes before landing", async () => {
+      const dir = await mkdtemp(join(tmpdir(), "libfx-term-ib-"));
+      dirs.push(dir);
+      const { durability, fence } = await queueWorldAt(dir, { queueLeases: true, maxDurationMs: 600_000, inBandFence: true });
+      const agent = createAgent({ durability });
+      try {
+        const sessionId = newRunId();
+        const first = await internalsOf(agent).openLog(sessionId);
+        const second = await internalsOf(agent).openLog(sessionId);
+        assert.deepEqual(await first.read(), []);
+        const h1 = await first.append({ k: "lease", a: null, holder: "w1", epoch: 1, expiresAt: Date.now() + 60_000, pid: 1, host: "a" });
+        await first.append({ k: "failed", a: h1, messageId: "m1", error: { name: "Error", message: "f1" } });
+        await first.append({ k: "ended", a: h1, messageId: "m2" });
+        await first.append({ k: "ended", a: h1, messageId: "m3" });
+        await first.append({ k: "stopped", a: h1, messageId: "m4" });
+        const rel = await first.append({ k: "release", a: h1, holder: "w1" });
+        const seqWrites = fence.creates
+          .filter((create) => create.runId === sessionId && create.data?.eventType === "step_created")
+          .map((create) => ({ k: JSON.parse(decoder.decode(create.data.eventData.input)).k, inBand: create.params?.inBand, expected: create.params?.expectedSeqInBand }));
+        assert.deepEqual(
+          seqWrites,
+          [
+            { k: "lease", inBand: true, expected: 1 },
+            { k: "failed", inBand: true, expected: 2 },
+            { k: "ended", inBand: true, expected: 3 },
+            { k: "ended", inBand: true, expected: 4 },
+            { k: "stopped", inBand: true, expected: 5 },
+            { k: "release", inBand: true, expected: 6 },
+          ],
+          "sequential fenced writes advance expectedSeqInBand without 412 self-fencing",
+        );
+        // Each stale handle reads `rel` before `second` claims `h2`, so its
+        // first terminal write carries `expectedSeqInBand` and is refused before landing.
+        const staleHandles = new Map();
+        for (const k of ["failed", "ended", "stopped"]) {
+          const handle = await internalsOf(agent).openLog(sessionId);
+          assert.equal(foldSessionLog(await handle.read()).head, rel);
+          staleHandles.set(k, handle);
+        }
+        assert.equal(foldSessionLog(await second.read()).head, rel);
+        const h2 = await second.append({ k: "lease", a: rel, holder: "w2", epoch: 2, expiresAt: Date.now() + 60_000, pid: 2, host: "b" });
+        for (const k of ["failed", "ended", "stopped"]) {
+          await assert.rejects(
+            staleHandles.get(k).append({ k, a: rel, messageId: `stale-${k}` }),
+            (error) => error.code === "FX_FENCED",
+            `in-band stale ${k} must throw FX_FENCED`,
+          );
+        }
+        const entries = await second.read();
+        assert.equal(entries.some(({ entry }) => entry.messageId?.startsWith("stale-")), false, "in-band stale terminal entries never land");
+        assert.equal(foldSessionLog(entries).head, h2);
+      } finally {
+        await agent.close();
+      }
+      const wrapWorld = (base, { onCreate, onList } = {}) => ({
+        ...base,
+        world: async () => {
+          const w = await base.world();
+          const create = w.events.create.bind(w.events);
+          const list = w.events.list.bind(w.events);
+          const events = Object.assign(Object.create(w.events), {
+            create: (runId, data, params, ...rest) => (onCreate ? onCreate(create, runId, data, params, ...rest) : create(runId, data, params, ...rest)),
+            list: (params, ...rest) => (onList ? onList(list, params, ...rest) : list(params, ...rest)),
+          });
+          return Object.assign(Object.create(w), { events });
+        },
+      });
+      const stepWritesOf = (creates, sid, from = 0) => creates
+        .slice(from)
+        .filter((c) => c.runId === sid && c.data?.eventType === "step_created")
+        .map((c) => ({ k: JSON.parse(decoder.decode(c.data.eventData.input)).k, inBand: c.params?.inBand, expected: c.params?.expectedSeqInBand }));
+      // 1. Omitted `allocated` and `error.seqInBand` on a terminal write clear the
+      //    cached count so the sole live worker falls back to out-of-band.
+      {
+        const d = await mkdtemp(join(tmpdir(), "libfx-term-ib-noalloc-"));
+        dirs.push(d);
+        const { durability: base, fence: f } = await queueWorldAt(d, { queueLeases: true, maxDurationMs: 600_000, inBandFence: true });
+        const a = createAgent({
+          durability: wrapWorld(base, {
+            async onCreate(create, runId, data, params, ...rest) {
+              try {
+                const { allocated: _a, ...res } = await create(runId, data, params, ...rest);
+                return res;
+              } catch (error) {
+                if (error && typeof error === "object") delete error.seqInBand;
+                throw error;
+              }
+            },
+          }),
+        });
+        try {
+          const sid = newRunId();
+          const log = await internalsOf(a).openLog(sid);
+          assert.deepEqual(await log.read(), []);
+          const h1 = await log.append({ k: "lease", a: null, holder: "w1", epoch: 1, expiresAt: Date.now() + 60_000, pid: 1, host: "a" });
+          await log.read();
+          const before = f.creates.length;
+          await log.append({ k: "failed", a: h1, messageId: "m1", error: { name: "Error", message: "f1" } });
+          await log.append({ k: "ended", a: h1, messageId: "m2" });
+          await log.append({ k: "release", a: h1, holder: "w1" });
+          assert.deepEqual(stepWritesOf(f.creates, sid, before), [
+            { k: "failed", inBand: true, expected: 2 },
+            { k: "ended", inBand: undefined, expected: undefined },
+            { k: "release", inBand: undefined, expected: undefined },
+          ], "missing allocated clears inBandAt on terminal writes without self-fencing");
+          assert.equal(foldSessionLog(await log.read()).lease, null);
+        } finally {
+          await a.close();
+        }
+      }
+      // 2. noteSnapshot refreshes a cached head when a higher seqInBand arrives
+      //    after a terminal write, and ignores lower snapshots.
+      {
+        const d = await mkdtemp(join(tmpdir(), "libfx-term-ib-refresh-"));
+        dirs.push(d);
+        const { durability: base, fence: f } = await queueWorldAt(d, { queueLeases: true, maxDurationMs: 600_000, inBandFence: true });
+        let staleSnap = null;
+        const a1 = createAgent({ durability: wrapWorld(base) });
+        const a2 = createAgent({ durability: wrapWorld(base) });
+        const a3 = createAgent({
+          durability: wrapWorld(base, {
+            onList: async (list, params, ...rest) => {
+              const page = await list(params, ...rest);
+              return staleSnap ? { ...page, snapshot: staleSnap } : page;
+            },
+          }),
+        });
+        try {
+          const sid = newRunId();
+          const log1 = await internalsOf(a1).openLog(sid);
+          const log2 = await internalsOf(a2).openLog(sid);
+          const log3 = await internalsOf(a3).openLog(sid);
+          assert.deepEqual(await log1.read(), []);
+          const h1 = await log1.append({ k: "lease", a: null, holder: "w1", epoch: 1, expiresAt: 1, pid: 1, host: "a" });
+          await log2.read();
+          await log1.append({ k: "failed", a: h1, messageId: "m1", error: { name: "Error", message: "f1" } });
+          await log2.read();
+          const before = f.creates.length;
+          const h2 = await log2.append({ k: "lease", a: h1, holder: "w2", epoch: 2, expiresAt: Date.now() + 60_000, pid: 2, host: "b" });
+          assert.deepEqual(stepWritesOf(f.creates, sid, before), [
+            { k: "lease", inBand: true, expected: 3 },
+          ], "repeated read refreshes inBandAt on the same head after a terminal write");
+          await log3.read();
+          staleSnap = { seq: Number(h2), seqInBand: 2 };
+          await log3.read();
+          staleSnap = null;
+          const beforeRel = f.creates.length;
+          await log3.append({ k: "release", a: h2, holder: "w2" });
+          assert.deepEqual(stepWritesOf(f.creates, sid, beforeRel), [
+            { k: "release", inBand: true, expected: 4 },
+          ], "older snapshot does not lower cached inBandAt");
+        } finally {
+          await a1.close();
+          await a2.close();
+          await a3.close();
+        }
+      }
+      // 3. noteSnapshot skips snapshots whose seq predates a later fenced terminal
+      //    entry, on both fresh fullRead and incremental read() via extendLogView.
+      for (const incremental of [false, true]) {
+        const d = await mkdtemp(join(tmpdir(), `libfx-term-ib-cover-${incremental ? "inc" : "full"}-`));
+        dirs.push(d);
+        const { durability: base, fence: f } = await queueWorldAt(d, { queueLeases: true, maxDurationMs: 600_000, inBandFence: true });
+        let snap = null;
+        const writerAgent = createAgent({ durability: wrapWorld(base) });
+        const readerAgent = createAgent({
+          durability: wrapWorld(base, {
+            onList: async (list, params, ...rest) => {
+              const page = await list(params, ...rest);
+              return snap ? { ...page, snapshot: snap } : page;
+            },
+          }),
+        });
+        try {
+          const sid = newRunId();
+          const writer = await internalsOf(writerAgent).openLog(sid);
+          const reader = await internalsOf(readerAgent).openLog(sid);
+          assert.deepEqual(await writer.read(), []);
+          const h1 = await writer.append({ k: "lease", a: null, holder: "w1", epoch: 1, expiresAt: 1, pid: 1, host: "a" });
+          if (incremental) {
+            snap = { seq: Number(h1) - 1, seqInBand: 1 };
+            assert.equal((await reader.read()).length, 1);
+          }
+          await writer.append({ k: "failed", a: h1, messageId: "m1", error: { name: "Error", message: "f1" } });
+          snap = { seq: Number(h1), seqInBand: 2 };
+          assert.equal((await reader.read()).length, 2);
+          if (incremental) assert.equal((await reader.read()).length, 2);
+          snap = null;
+          const before = f.creates.length;
+          await reader.append({ k: "lease", a: h1, holder: "w2", epoch: 2, expiresAt: Date.now() + 60_000, pid: 2, host: "b" });
+          assert.deepEqual(stepWritesOf(f.creates, sid, before), [
+            { k: "lease", inBand: undefined, expected: undefined },
+          ], `snapshot predating terminal entry is ignored (${incremental ? "incremental" : "full"} read)`);
+        } finally {
+          await writerAgent.close();
+          await readerAgent.close();
+        }
+      }
+      for (const scenario of ["open-fail", "ended-refused", "prompt-throw"]) {
+        await runStaleTerminalScenario(async () => {
+          const d = await mkdtemp(join(tmpdir(), "libfx-term-ib-s-"));
+          dirs.push(d);
+          return (await queueWorldAt(d, { queueLeases: true, maxDurationMs: 600_000, inBandFence: true })).durability;
+        }, scenario, { rejectsBeforeLanding: true });
+      }
+    });
+  }
+}
+
+if (durabilityKind === "memory") {
+  test("checkpoint-fence: memory rejects stale checkpoints, keeps head, and preserves legacy and seed", async () => {
+    const dur = memory();
+    const backend = await dur.create();
+    const log = await backend.session("cp-mem");
+    const c1 = await log.append({ k: "lease", a: null, holder: "h1", epoch: 1 });
+    const c2 = await log.append({ k: "record", a: c1, data: "", marks: [{ start: "p1" }] });
+    const state = foldSessionLog(await log.read());
+    const plain = checkpointEntry(state, { through: c2, data: "bGVnYWN5", lease: { holder: "h1", epoch: 1 } });
+    assert.equal("a" in plain, false, "checkpointEntry omits a when not supplied");
+    const fenced = checkpointEntry(state, { through: c2, a: c2, data: "Z29vZA==", lease: { holder: "h1", epoch: 1 } });
+    assert.equal(fenced.a, c2);
+    const c3 = await log.append(fenced);
+    assert.equal(c3, "3");
+    // A checkpoint does not advance the chain head.
+    const c4 = await log.append({ k: "lease", a: c2, holder: "h2", epoch: 2 });
+    assert.equal(c4, "4");
+    await assert.rejects(
+      log.append({ k: "checkpoint", a: c2, through: c2, data: "c3RhbGU=", pending: [], recent: [], lease: { holder: "h1", epoch: 1 } }),
+      (error) => error.code === "FX_FENCED",
+    );
+    // Legacy checkpoint without `a` remains readable and writable.
+    const c5 = await log.append({ k: "checkpoint", through: c4, data: "b2xk", pending: [], recent: ["p1"], lease: { holder: "h2", epoch: 2 } });
+    assert.equal(c5, "5");
+    assert.equal(foldSessionLog(await log.read()).checkpoint?.data, "b2xk");
+    // Seed checkpoint without `a` and with `through: null` remains readable.
+    const seeded = await backend.session("cp-seed");
+    await seeded.append({ k: "checkpoint", through: null, data: "c2VlZA==" });
+    const seedState = foldSessionLog(await seeded.read());
+    assert.equal(seedState.checkpoint?.data, "c2VlZA==");
+    assert.equal(seedState.checkpoint?.through, null);
+  });
+
+  test("checkpoint-fence: foldSessionLog, extendLogView, and out-of-band world ignore stale checkpoints", async () => {
+    // Slots 1 and 2 are non-log run lifecycle events (omitted from entries).
+    const entries = [
+      { cursor: "3", entry: { k: "lease", a: null, holder: "h1", epoch: 1 } },
+      { cursor: "4", entry: { k: "record", a: "3", data: "", marks: [{ start: "p1" }, { end: true }] } },
+      { cursor: "5", entry: { k: "checkpoint", a: "4", through: "4", data: "good1", pending: [], recent: ["p1"], lease: { holder: "h1", epoch: 1 } } },
+      { cursor: "6", entry: { k: "lease", a: "4", holder: "h2", epoch: 2 } },
+      { cursor: "7", entry: { k: "record", a: "6", data: "", marks: [{ start: "p2" }, { end: true }] } },
+      { cursor: "8", entry: { k: "checkpoint", a: "7", through: "7", data: "good2", pending: [], recent: ["p1", "p2"], lease: { holder: "h2", epoch: 2 } } },
+      { cursor: "9", entry: { k: "checkpoint", a: "4", through: "4", data: "stale", pending: [], recent: ["p1"], lease: { holder: "h1", epoch: 1 } } },
+    ];
+    const folded = foldSessionLog(entries);
+    assert.equal(folded.checkpoint?.data, "good2");
+    assert.equal(folded.lastLease?.holder, "h2");
+    const extended = extendLogView({ entries: entries.slice(5, 6), through: 7 }, [entries[6]]);
+    assert.ok(extended);
+    assert.equal(extended.through, 7);
+    assert.equal(foldSessionLog(extended.entries).checkpoint?.data, "good2");
+    // A checkpoint whose `a` lies before the cached view cannot be confirmed without a full read.
+    assert.equal(
+      extendLogView({ entries: [{ cursor: "8", entry: { k: "input", key: "prompt:p", type: "prompt", messageId: "p" } }], through: 7 }, [
+        { cursor: "9", entry: { k: "checkpoint", a: "4", through: "4", data: "unconfirmed" } },
+      ]),
+      null,
+    );
+    // A checkpoint fenced at the empty chain (`a: null`) with run_created/run_started at slots 1-2 is valid.
+    assert.equal(
+      foldSessionLog([{ cursor: "3", entry: { k: "checkpoint", a: null, through: "0", data: "empty" } }]).checkpoint?.data,
+      "empty",
+    );
+    // Out-of-band World: a stale checkpoint lands, and both full and cached reads ignore it.
+    const runs = new Map();
+    const evId = (slot) => `evnt_${String(slot).padStart(26, "0")}`;
+    const fakeWorld = {
+      specVersion: 2,
+      events: {
+        async create(runId, data) {
+          let list = runs.get(runId);
+          if (!list) runs.set(runId, list = []);
+          const slot = list.length + 1;
+          const event = { ...data, eventId: evId(slot), runId, createdAt: new Date() };
+          list.push(event);
+          return { event };
+        },
+        async list({ runId, pagination = {} }) {
+          const list = runs.get(runId);
+          if (!list) throw Object.assign(new Error("not found"), { status: 404 });
+          const desc = [...list].reverse();
+          const start = pagination.cursor ? Number(pagination.cursor) : 0;
+          const limit = pagination.limit ?? 100;
+          const slice = desc.slice(start, start + limit);
+          const next = start + slice.length;
+          return { data: slice, hasMore: next < desc.length, cursor: next < desc.length ? String(next) : undefined };
+        },
+      },
+      streams: { async write() {}, async get() { return new ReadableStream({ start(c) { c.close(); } }); } },
+      queue: async () => ({ messageId: "m" }),
+      createQueueHandler: () => async () => new Response("ok"),
+    };
+    const agent = createAgent({ durability: world(fakeWorld, { name: "oob" }) });
+    try {
+      const internals = agent[Symbol.for("libfx.durableInternals")];
+      const runId = "wrun_checkpointfenceoob01";
+      const logA = await internals.openLog(runId);
+      const logB = await internals.openLog(runId);
+      const l1 = await logA.append({ k: "lease", a: null, holder: "h1", epoch: 1 });
+      const r1 = await logA.append({ k: "record", a: l1, data: "", marks: [{ start: "p1" }, { end: true }] });
+      // Insert a non-log event between `r1` and `good1` so confirmation must step past it.
+      await fakeWorld.events.create(runId, { eventType: "step_started", correlationId: "step_noop" });
+      await logA.append({ k: "checkpoint", a: r1, through: r1, data: "good1", pending: [], recent: ["p1"], lease: { holder: "h1", epoch: 1 } });
+      const l2 = await logB.append({ k: "lease", a: r1, holder: "h2", epoch: 2 });
+      const r2 = await logB.append({ k: "record", a: l2, data: "", marks: [{ start: "p2" }, { end: true }] });
+      await logB.append({ k: "checkpoint", a: r2, through: r2, data: "good2", pending: [], recent: ["p1", "p2"], lease: { holder: "h2", epoch: 2 } });
+      // Warm cached view before the stale checkpoint lands.
+      const before = foldSessionLog(await logB.read());
+      assert.equal(before.checkpoint?.data, "good2");
+      // Stale worker writes a checkpoint referencing `r1`; it lands out-of-band and throws FX_FENCED.
+      await assert.rejects(
+        logA.append({ k: "checkpoint", a: r1, through: r1, data: "stale", pending: [], recent: ["p1"], lease: { holder: "h1", epoch: 1 } }),
+        (error) => error.code === "FX_FENCED",
+      );
+      // Cached incremental read ignores the stale checkpoint.
+      const warm = foldSessionLog(await logB.read());
+      assert.equal(warm.checkpoint?.data, "good2");
+      assert.equal(warm.lastLease?.holder, "h2");
+      // Cold full read (new backend, no cache) also ignores the stale checkpoint.
+      const coldAgent = createAgent({ durability: world(fakeWorld, { name: "oob" }) });
+      try {
+        const coldLog = await coldAgent[Symbol.for("libfx.durableInternals")].openLog(runId);
+        const cold = foldSessionLog(await coldLog.read());
+        assert.equal(cold.checkpoint?.data, "good2");
+        assert.equal(cold.lastLease?.holder, "h2");
+      } finally {
+        await coldAgent.close();
+      }
+    } finally {
+      await agent.close();
+    }
+  });
+
+  test("checkpoint-fence: saveCheckpoint skips rewinds, guards stale claims on a reused worker, and folds through its cursor", async () => {
+    const dur = memory();
+    let backendRef = null;
+    const claims = [];
+    let claim2Started;
+    const waitClaim2 = new Promise((resolve) => { claim2Started = resolve; });
+    let releaseClaim2;
+    const holdClaim2 = new Promise((resolve) => { releaseClaim2 = resolve; });
+    let p2Injected = false;
+    let openCount = 0;
+    const wrapped = {
+      ...dur,
+      async create() {
+        const inner = await dur.create();
+        backendRef = inner;
+        const origSession = inner.session.bind(inner);
+        inner.session = async (id) => {
+          const s = await origSession(id);
+          const origAppend = s.append.bind(s);
+          s.append = async (entry) => {
+            const cursor = await origAppend(entry);
+            // Right when claim 1 releases, enqueue p2 so consume() loops and reuses the same SessionWorker for claim 2.
+            if (entry.k === "release" && claims.length === 1 && !p2Injected) {
+              p2Injected = true;
+              await origAppend({ k: "input", key: "prompt:p2", type: "prompt", messageId: "p2", input: "second" });
+            }
+            return cursor;
+          };
+          return s;
+        };
+        return inner;
+      },
+    };
+    const harness = () => ({
+      async open({ store }) {
+        await store.load();
+        const index = ++openCount;
+        const record = { store, cursors: [] };
+        claims.push(record);
+        return {
+          prompt(input, { turnId }) {
+            const result = (async () => {
+              if (index === 1) {
+                const { cursor: r1 } = await store.append({ idempotencyKey: "k1", data: encoder.encode("1"), marks: [{ start: turnId }] });
+                const { cursor: r2 } = await store.append({ idempotencyKey: "k2", data: encoder.encode("2"), marks: [{ end: true }] });
+                record.cursors.push(r1, r2);
+                await store.saveCheckpoint({ through: r2, data: encoder.encode("at-r2") });
+                // Backward rewind must be skipped.
+                await store.saveCheckpoint({ through: r1, data: encoder.encode("rewind") });
+              } else {
+                const { cursor: r3 } = await store.append({ idempotencyKey: "k3", data: encoder.encode("3"), marks: [{ start: turnId }] });
+                record.cursors.push(r3);
+                claim2Started();
+                await holdClaim2;
+                await store.append({ idempotencyKey: "k4", data: encoder.encode("4"), marks: [{ end: true }] });
+              }
+              return { stopReason: "end_turn", usage: {} };
+            })();
+            return { result, steer: async () => {}, cancel() {}, async *[Symbol.asyncIterator]() {} };
+          },
+          resume() { throw new Error("unexpected resume"); },
+          get openTurn() { return null; },
+          settled: async () => {},
+          saveCheckpoint: async () => {},
+          exportCheckpoint: async () => encoder.encode("[]"),
+          close: async () => {},
+        };
+      },
+    });
+    const createCustom = createDurableAgentFactory({ harness, defaultDurability: async () => wrapped, name: "createCpGuardAgent" });
+    const agent = createCustom({ durability: wrapped });
+    try {
+      const session = agent.session("cp-guard");
+      await session.prompt("first", { messageId: "p1" }).result;
+      await waitClaim2;
+      // Call stale claim 1's saveCheckpoint while claim 2 is active on the same SessionWorker.
+      await claims[0].store.saveCheckpoint({ through: claims[0].cursors[1], data: encoder.encode("stale-c1") });
+      releaseClaim2();
+      for (let tries = 0; agent[Symbol.for("libfx.durableInternals")].liveWorkers() > 0; tries += 1) {
+        assert.ok(tries < 200, "worker did not finish");
+        await sleep(10);
+      }
+      const raw = await (await backendRef.session("cp-guard")).readSince("0");
+      const leases = new Map(raw.filter(({ entry }) => entry.k === "lease").map(({ entry }) => [entry.epoch, entry.holder]));
+      assert.equal(leases.size, 2, "two claims ran");
+      assert.notEqual(leases.get(1), leases.get(2), "each claim got a distinct holder");
+      const cps = raw.filter(({ entry }) => entry.k === "checkpoint");
+      assert.equal(cps.length, 1, "rewind and post-release stale checkpoint were both skipped");
+      assert.equal(decoder.decode(Buffer.from(cps[0].entry.data, "base64")), "at-r2");
+      assert.equal(cps[0].entry.through, claims[0].cursors[1]);
+      assert.equal(cps[0].entry.a, claims[0].cursors[1]);
+      assert.equal(cps[0].entry.lease.epoch, 1);
+      assert.equal(cps[0].entry.lease.holder, leases.get(1));
+    } finally {
+      await agent.close();
+    }
+
+    // Folding only through `through` preserves a pending input that starts after `through`.
+    const dur2 = memory();
+    let rawLog2 = null;
+    let p2Cursor = null;
+    let throughCursor = null;
+    let startCursor = null;
+    const harness2 = () => ({
+      async open({ store }) {
+        await store.load();
+        return {
+          prompt(_input, { turnId }) {
+            const result = (async () => {
+              if (turnId === "p1") {
+                await store.append({ idempotencyKey: "s1", data: encoder.encode("1"), marks: [{ start: "p1" }] });
+                p2Cursor = await rawLog2.append({
+                  k: "input",
+                  key: "prompt:p2",
+                  type: "prompt",
+                  messageId: "p2",
+                  input: "next",
+                  context: { tenant: "t2" },
+                  settings: { mode: "strict" },
+                });
+                throughCursor = (await store.append({ idempotencyKey: "s2", data: encoder.encode("2"), marks: [{ end: true }] })).cursor;
+                startCursor = (await store.append({ idempotencyKey: "s3", data: encoder.encode("3"), marks: [{ start: "p2" }] })).cursor;
+                await store.saveCheckpoint({ through: throughCursor, data: encoder.encode("mid") });
+                await store.append({ idempotencyKey: "s4", data: encoder.encode("4"), marks: [{ end: true }] });
+              }
+              return { stopReason: "end_turn", usage: {} };
+            })();
+            return { result, steer: async () => {}, cancel() {}, async *[Symbol.asyncIterator]() {} };
+          },
+          resume() { throw new Error("unexpected resume"); },
+          get openTurn() { return null; },
+          settled: async () => {},
+          saveCheckpoint: async () => {},
+          exportCheckpoint: async () => encoder.encode("[]"),
+          close: async () => {},
+        };
+      },
+    });
+    const agent2 = createDurableAgentFactory({ harness: harness2, defaultDurability: async () => dur2, name: "createCpScopeAgent" })({ durability: dur2 });
+    try {
+      rawLog2 = await agent2[Symbol.for("libfx.durableInternals")].openLog("cp-scope");
+      await agent2.session("cp-scope").prompt("first", { messageId: "p1" }).result;
+      const all = await rawLog2.readSince("0");
+      const cpItem = all.find(({ entry }) => entry.k === "checkpoint");
+      assert.ok(cpItem);
+      assert.equal(cpItem.entry.through, throughCursor);
+      assert.equal(cpItem.entry.a, startCursor);
+      const kept = cpItem.entry.pending.find((item) => item.messageId === "p2");
+      assert.ok(kept, "p2 stays pending in the checkpoint because it starts after through");
+      assert.deepEqual(kept.context, { tenant: "t2" });
+      assert.deepEqual(kept.settings, { mode: "strict" });
+      // Fold from the checkpoint up through `startCursor` (before s4 ends p2).
+      const prefix = all.filter(({ cursor }) => Number(cursor) > Number(throughCursor) && Number(cursor) <= Number(cpItem.cursor));
+      const folded = foldSessionLog(prefix);
+      assert.equal(folded.openTurn?.id, "p2");
+      assert.equal(folded.openTurn?.from, Number(p2Cursor));
+      assert.deepEqual(folded.openTurn?.context, { tenant: "t2" });
+      assert.deepEqual(folded.openTurn?.settings, { mode: "strict" });
+    } finally {
+      await agent2.close();
+    }
+  });
+
+  test("checkpoint-fence: maybeCheckpoint skips saving on handoff, active turn, journal failure, or close during snapshot", async () => {
+    const runCase = async (mode) => {
+      let lineHandler = null;
+      let resolveExited;
+      const exited = new Promise((resolve) => { resolveExited = resolve; });
+      const attachments = new Map();
+      let snapshotReqId = null;
+      let promptReqId = null;
+      let snapshotRequested;
+      const waitSnapshot = new Promise((resolve) => { snapshotRequested = resolve; });
+      let failAppend = false;
+      let journalErrored;
+      const waitJournalError = new Promise((resolve) => { journalErrored = resolve; });
+      let saved = 0;
+      const initialRecord = encoder.encode(JSON.stringify({ format: "libfx-journal-v1", events: [{ seq: 1, type: "turn_committed", turnId: "t0" }] }));
+      const engine = await createFxEngine({
+        apiKey: "test-key",
+        model: "test/model",
+        onEvent(event) {
+          if (event.type === "journal.error") journalErrored();
+        },
+        persistence: {
+          async load() { return { journal: [{ cursor: "1", data: initialRecord }], head: "1" }; },
+          async append() {
+            if (failAppend) throw Object.assign(new Error("fenced"), { code: "FX_FENCED" });
+            return { cursor: "2" };
+          },
+          async saveCheckpoint() { saved += 1; },
+        },
+        async runtimeFactory() {
+          return {
+            exited,
+            setLineHandler(fn) { lineHandler = fn; },
+            write(raw) {
+              const msg = JSON.parse(raw);
+              if (msg.method === "initialize") queueMicrotask(() => lineHandler({ jsonrpc: "2.0", id: msg.id, result: {} }));
+              else if (msg.method === "libfx/new") queueMicrotask(() => lineHandler({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s1" } }));
+              else if (msg.method === "libfx/journal_open") queueMicrotask(() => lineHandler({ jsonrpc: "2.0", id: msg.id, result: { turns: 1 } }));
+              else if (msg.method === "libfx/snapshot") {
+                snapshotReqId = msg.id;
+                snapshotRequested();
+              } else if (msg.method === "session/prompt") {
+                promptReqId = msg.id;
+              } else if (msg.method === "session/cancel") {
+                const id = promptReqId;
+                promptReqId = null;
+                if (id !== null) queueMicrotask(() => lineHandler({ jsonrpc: "2.0", id, result: { stopReason: "cancelled" } }));
+              }
+            },
+            writeAttachment() {},
+            takeAttachment(id) {
+              const v = attachments.get(id) ?? null;
+              attachments.delete(id);
+              return v;
+            },
+            discardAttachments() {},
+            closeStdin() { resolveExited(0); },
+            abortHostEffects() {},
+            abort() { resolveExited(1); },
+          };
+        },
+      });
+      const cpPromise = engine[engineInternals].checkpoint();
+      await waitSnapshot;
+      attachments.set(7, new Uint8Array([1, 2, 3, 4]));
+      let turn = null;
+      if (mode === "handoff") {
+        turn = engine.prompt("hi");
+        turn.cancel({ reason: "handoff" });
+      } else if (mode === "active") {
+        turn = engine.prompt("hi");
+      } else if (mode === "journalFailure") {
+        failAppend = true;
+        lineHandler({ jsonrpc: "2.0", method: "libfx/journal_append", params: { sessionId: "s1", barrier: true, events: [{ seq: 2, type: "turn_progress" }] } });
+        await waitJournalError;
+      } else if (mode === "closing") {
+        resolveExited(0);
+      }
+      lineHandler({ jsonrpc: "2.0", id: snapshotReqId, result: { snapshotAttachment: 7, atSeq: 1 } });
+      await cpPromise;
+      if (turn) void turn.result.catch(() => {});
+      await engine.close().catch(() => {});
+      return saved;
+    };
+    assert.equal(await runCase("handoff"), 0, "handoff during snapshot skips saveCheckpoint");
+    assert.equal(await runCase("active"), 0, "active turn during snapshot skips saveCheckpoint");
+    assert.equal(await runCase("journalFailure"), 0, "journal failure during snapshot skips saveCheckpoint");
+    assert.equal(await runCase("closing"), 0, "runtime exit during snapshot skips saveCheckpoint");
+    assert.equal(await runCase("control"), 1, "unblocked snapshot still saves");
+  });
+
+  test("checkpoint-fence: legacy and fenced checkpoints interoperate in both directions", () => {
+    const log = [
+      { cursor: "1", entry: { k: "lease", a: null, holder: "h1", epoch: 1 } },
+      { cursor: "2", entry: { k: "record", a: "1", data: "", marks: [{ start: "p1" }, { end: true }] } },
+      { cursor: "3", entry: { k: "checkpoint", through: "2", data: "legacy", pending: [], recent: ["p1"], lease: { holder: "h1", epoch: 1 } } },
+      { cursor: "4", entry: { k: "lease", a: "2", holder: "h2", epoch: 2 } },
+      { cursor: "5", entry: { k: "checkpoint", a: "1", through: "1", data: "stale-new", pending: [], recent: [], lease: { holder: "h1", epoch: 1 } } },
+    ];
+    assert.equal(foldSessionLog(log).checkpoint?.data, "legacy");
+    const withNew = [
+      ...log.slice(0, 4),
+      { cursor: "5", entry: { k: "record", a: "4", data: "", marks: [{ start: "p2" }, { end: true }] } },
+      { cursor: "6", entry: { k: "checkpoint", a: "5", through: "5", data: "new", pending: [], recent: ["p1", "p2"], lease: { holder: "h2", epoch: 2 } } },
+    ];
+    const newFold = foldSessionLog(withNew);
+    assert.equal(newFold.checkpoint?.data, "new");
+    assert.equal(newFold.head, "5");
+    // A reader that strips `a` folds the new checkpoint to the exact same head and state.
+    const stripped = withNew.map(({ cursor, entry }) => {
+      if (entry.k !== "checkpoint") return { cursor, entry };
+      const { a: _a, ...rest } = entry;
+      return { cursor, entry: rest };
+    });
+    assert.equal(foldSessionLog(stripped).head, "5");
+    assert.equal(foldSessionLog(stripped).checkpoint?.data, "new");
+  });
+
+  test("checkpoint-fence: saveCheckpoint skips appending on out-of-band World when rival already took over before read", async () => {
+    const runs = new Map();
+    const createdKinds = [];
+    const evId = (slot) => `evnt_${String(slot).padStart(26, "0")}`;
+    const fakeWorld = {
+      specVersion: 2,
+      events: {
+        async create(runId, data) {
+          let list = runs.get(runId);
+          if (!list) runs.set(runId, list = []);
+          const slot = list.length + 1;
+          const event = { ...data, eventId: evId(slot), runId, createdAt: new Date() };
+          list.push(event);
+          if (data.eventType === "step_created" && data.eventData?.stepName === "fx.log") {
+            createdKinds.push(JSON.parse(decoder.decode(data.eventData.input)).k);
+          }
+          return { event };
+        },
+        async list({ runId, pagination = {} }) {
+          const list = runs.get(runId);
+          if (!list) throw Object.assign(new Error("not found"), { status: 404 });
+          const desc = [...list].reverse();
+          const start = pagination.cursor ? Number(pagination.cursor) : 0;
+          const limit = pagination.limit ?? 100;
+          const slice = desc.slice(start, start + limit);
+          const next = start + slice.length;
+          return { data: slice, hasMore: next < desc.length, cursor: next < desc.length ? String(next) : undefined };
+        },
+      },
+      streams: { async write() {}, async get() { return new ReadableStream({ start(c) { c.close(); } }); } },
+      queue: async () => ({ messageId: "m" }),
+      createQueueHandler: () => async () => new Response("ok"),
+    };
+    let rivalLog = null;
+    const factory = createDurableAgentFactory({
+      harness: () => ({
+        async open({ store }) {
+          await store.load();
+          return {
+            prompt(_input, { turnId }) {
+              const result = (async () => {
+                const { cursor: rec } = await store.append({ idempotencyKey: "k1", data: encoder.encode("1"), marks: [{ start: turnId }, { end: true }] });
+                // Rival takes over before saveCheckpoint calls log.read().
+                const cur = foldSessionLog(await rivalLog.read());
+                await rivalLog.append({ k: "lease", a: rec, holder: "wkr_rival", epoch: cur.lastEpoch + 1, expiresAt: Date.now() + 60_000, pid: 2, host: "rival" });
+                // saveCheckpoint sees fold.head !== head and returns without appending.
+                await store.saveCheckpoint({ through: rec, data: encoder.encode("skipped-stale") });
+                return { stopReason: "end_turn", usage: {} };
+              })();
+              return { result, steer: async () => {}, cancel() {}, async *[Symbol.asyncIterator]() {} };
+            },
+            resume() { throw new Error("unexpected resume"); },
+            get openTurn() { return null; },
+            settled: async () => {},
+            saveCheckpoint: async () => {},
+            exportCheckpoint: async () => encoder.encode("[]"),
+            close: async () => {},
+          };
+        },
+      }),
+      defaultDurability: async () => world(fakeWorld, { name: "oob-skip" }),
+      name: "cpOobSkip",
+    });
+    const agent = factory({ durability: world(fakeWorld, { name: "oob-skip" }) });
+    try {
+      const internals = agent[Symbol.for("libfx.durableInternals")];
+      const sessionId = "wrun_01J000000000000000000BSK1P";
+      rivalLog = await internals.openLog(sessionId);
+      await rivalLog.append({ k: "input", key: "prompt:p1", type: "prompt", messageId: "p1", agent: "default", input: "go" });
+      await internals.deliver({ sessionId, type: "prompt", messageId: "p1" });
+      for (let tries = 0; internals.liveWorkers() > 0; tries += 1) {
+        assert.ok(tries < 200, "worker did not exit");
+        await sleep(10);
+      }
+      assert.equal(createdKinds.includes("checkpoint"), false, `stale checkpoint must not be appended on OOB World (${JSON.stringify(createdKinds)})`);
+    } finally {
+      await agent.close();
+    }
+  });
+
+  test("checkpoint-fence: saveCheckpoint skips non-canonical through values such as 0 and 003", async () => {
+    const dur = memory();
+    let recCursor = null;
+    const factory = createDurableAgentFactory({
+      harness: () => ({
+        async open({ store }) {
+          await store.load();
+          return {
+            prompt(_input, { turnId }) {
+              const result = (async () => {
+                recCursor = (await store.append({ idempotencyKey: "k1", data: encoder.encode("1"), marks: [{ start: turnId }, { end: true }] })).cursor;
+                for (const bad of ["0", "00", `00${recCursor}`, "", "-1", ` ${recCursor} `, `${recCursor}.0`, null, Number(recCursor)]) {
+                  await store.saveCheckpoint({ through: bad, data: encoder.encode(`bad-${String(bad)}`) });
+                }
+                await store.saveCheckpoint({ through: recCursor, data: encoder.encode("good") });
+                return { stopReason: "end_turn", usage: {} };
+              })();
+              return { result, steer: async () => {}, cancel() {}, async *[Symbol.asyncIterator]() {} };
+            },
+            resume() { throw new Error("unexpected resume"); },
+            get openTurn() { return null; },
+            settled: async () => {},
+            saveCheckpoint: async () => {},
+            exportCheckpoint: async () => encoder.encode("[]"),
+            close: async () => {},
+          };
+        },
+      }),
+      defaultDurability: async () => dur,
+      name: "cpCanon",
+    });
+    const agent = factory({ durability: dur });
+    try {
+      const log = await agent[Symbol.for("libfx.durableInternals")].openLog("cp-canon");
+      await agent.session("cp-canon").prompt("first", { messageId: "p1" }).result;
+      const raw = await log.readSince("0");
+      const cps = raw.filter(({ entry }) => entry.k === "checkpoint");
+      assert.equal(cps.length, 1, "only canonical positive cursor checkpoint saved");
+      assert.equal(cps[0].entry.through, recCursor);
+      assert.equal(decoder.decode(Buffer.from(cps[0].entry.data, "base64")), "good");
+    } finally {
+      await agent.close();
+    }
+  });
+
+  test("checkpoint-fence: malformed and future checkpoint anchors are ignored without shadowing valid checkpoints", () => {
+    const base = [
+      { cursor: "1", entry: { k: "lease", a: null, holder: "h1", epoch: 1 } },
+      { cursor: "2", entry: { k: "record", a: "1", data: "", marks: [{ start: "p1" }, { end: true }] } },
+      { cursor: "3", entry: { k: "checkpoint", a: "2", through: "2", data: "valid-early", pending: [], recent: ["p1"], lease: { holder: "h1", epoch: 1 } } },
+    ];
+    for (const badA of ["", "0", 0, true, false, Infinity, -1, -0.5, "-1", "-0.5", "02", "04", " 4 ", NaN, "abc", "4", "99"]) {
+      const log = [...base, { cursor: "4", entry: { k: "checkpoint", a: badA, through: "2", data: "malformed", pending: [], recent: [] } }];
+      assert.equal(foldSessionLog(log).checkpoint?.data, "valid-early", `bad a=${JSON.stringify(badA)} must be ignored`);
+    }
+    // A future `a: "99"` sitting below a newer valid checkpoint cannot kill or shadow it.
+    const withFutureBelow = [
+      ...base,
+      { cursor: "4", entry: { k: "checkpoint", a: "99", through: "2", data: "future-below", pending: [], recent: [] } },
+      { cursor: "5", entry: { k: "input", key: "prompt:p2", type: "prompt", messageId: "p2" } },
+      { cursor: "6", entry: { k: "checkpoint", a: "2", through: "2", data: "valid-newer", pending: [], recent: ["p1"] } },
+    ];
+    assert.equal(foldSessionLog(withFutureBelow).checkpoint?.data, "valid-newer");
+    // Empty chain `a: null` and legacy `a === undefined` remain accepted.
+    assert.equal(foldSessionLog([{ cursor: "3", entry: { k: "checkpoint", a: null, through: "0", data: "empty-ok" } }]).checkpoint?.data, "empty-ok");
+    assert.equal(foldSessionLog([{ cursor: "3", entry: { k: "checkpoint", through: "2", data: "legacy-ok" } }]).checkpoint?.data, "legacy-ok");
+  });
+
+  test("checkpoint-fence: checkpoint with a < through is ignored so memory and world reads match", async () => {
+    const entries = [
+      { k: "lease", a: null, holder: "h1", epoch: 1 },
+      { k: "record", a: "1", data: "", marks: [{ start: "p1" }, { end: true }] },
+      { k: "checkpoint", a: "2", through: "2", data: "valid-2", pending: [], recent: ["p1"], lease: { holder: "h1", epoch: 1 } },
+      { k: "input", key: "prompt:p2", type: "prompt", messageId: "p2" },
+      { k: "input", key: "prompt:p3", type: "prompt", messageId: "p3" },
+      { k: "input", key: "prompt:p4", type: "prompt", messageId: "p4" },
+      { k: "input", key: "prompt:p5", type: "prompt", messageId: "p5" },
+      { k: "input", key: "prompt:p6", type: "prompt", messageId: "p6" },
+      { k: "input", key: "prompt:p7", type: "prompt", messageId: "p7" },
+      { k: "checkpoint", a: "2", through: "8", data: "inverted", pending: [], recent: ["p1"] },
+    ];
+    const items = entries.map((entry, i) => ({ cursor: String(i + 1), entry }));
+    assert.equal(foldSessionLog(items).checkpoint?.data, "valid-2");
+    const ext = extendLogView({ entries: items.slice(2, 9), through: 2 }, [items[9]]);
+    assert.ok(ext);
+    assert.equal(ext.through, 2);
+    // Compare memory().read() and world().read() with identical slot layout (1..10).
+    const memBackend = await memory().create();
+    const memLog = await memBackend.session("cp-inv");
+    const runs = new Map();
+    const runId = "wrun_01J0000000000000000CP1NVRT";
+    const worldEvents = entries.map((entry, i) => ({
+      eventType: "step_created",
+      eventId: `evnt_${String(i + 1).padStart(26, "0")}`,
+      runId,
+      createdAt: new Date(),
+      eventData: { stepName: "fx.log", input: encoder.encode(JSON.stringify(entry)) },
+    }));
+    runs.set(runId, worldEvents);
+    for (const entry of entries) await memLog.append(entry);
+    const fakeWorld = {
+      specVersion: 2,
+      events: {
+        async create() { throw new Error("unexpected create"); },
+        async list({ runId: id, pagination = {} }) {
+          const list = runs.get(id);
+          if (!list) throw Object.assign(new Error("not found"), { status: 404 });
+          const desc = [...list].reverse();
+          const start = pagination.cursor ? Number(pagination.cursor) : 0;
+          const limit = pagination.limit ?? 100;
+          const slice = desc.slice(start, start + limit);
+          const next = start + slice.length;
+          return { data: slice, hasMore: next < desc.length, cursor: next < desc.length ? String(next) : undefined };
+        },
+      },
+      streams: { async write() {}, async get() { return new ReadableStream({ start(c) { c.close(); } }); } },
+      queue: async () => ({ messageId: "m" }),
+      createQueueHandler: () => async () => new Response("ok"),
+    };
+    const worldAgent = createAgent({ durability: world(fakeWorld, { name: "inv" }) });
+    try {
+      const worldLog = await worldAgent[Symbol.for("libfx.durableInternals")].openLog(runId);
+      const memRead = await memLog.read();
+      const worldRead = await worldLog.read();
+      assert.deepEqual(worldRead, memRead, "world.read() matches memory().read() when a checkpoint has a < through");
+      assert.equal(memRead[0].cursor, "3", "both start right after the earlier valid checkpoint through=2");
+      assert.equal(foldSessionLog(worldRead).checkpoint?.data, "valid-2");
+    } finally {
+      await worldAgent.close();
+    }
+  });
+
+  test("checkpoint-fence: selection and extendLogView match the full-chain oracle across 20 seeds", () => {
+    const isChained = (k) => k === "lease" || k === "release" || k === "record";
+    const oracleLatest = (full) => {
+      let head = null;
+      let latest = null;
+      for (const item of full) {
+        if (!item.entry) continue;
+        if (isChained(item.entry.k)) {
+          if ((item.entry.a ?? null) === head) head = item.cursor;
+        } else if (item.entry.k === "checkpoint") {
+          if (item.entry.a === undefined || item.entry.a === head) latest = item;
+        }
+      }
+      return latest;
+    };
+    for (let seed = 1; seed <= 20; seed += 1) {
+      let s = seed * 2654435761;
+      const rand = () => {
+        s = (s * 1664525 + 1013904223) >>> 0;
+        return s / 4294967296;
+      };
+      const full = [];
+      const pastHeads = [null];
+      let head = null;
+      let through = 0;
+      const count = 40;
+      for (let slot = 1; slot <= count; slot += 1) {
+        const cursor = String(slot);
+        if (slot <= 2 || rand() < 0.1) {
+          full.push({ cursor, entry: null });
+          continue;
+        }
+        const r = rand();
+        if (r < 0.18 && pastHeads.length > 0) {
+          if (rand() < 0.25) {
+            // Legacy or seed checkpoint (no `a`).
+            const nextThrough = head === null ? null : String(Math.max(through, Number(head)));
+            through = nextThrough === null ? 0 : Number(nextThrough);
+            full.push({ cursor, entry: { k: "checkpoint", through: nextThrough, data: `c${slot}` } });
+          } else {
+            // Valid or stale fenced checkpoint referencing a previously valid chain head.
+            const a = rand() < 0.5 ? head : pastHeads[Math.floor(rand() * pastHeads.length)];
+            const aNum = a === null ? 0 : Number(a);
+            const floorThrough = a === head ? through : 0;
+            const span = Math.max(0, aNum - floorThrough);
+            const cpThrough = String(floorThrough + Math.floor(rand() * (span + 1)));
+            if (a === head) through = Math.max(through, Number(cpThrough));
+            full.push({ cursor, entry: { k: "checkpoint", a, through: cpThrough, data: `c${slot}` } });
+          }
+        } else if (r < 0.4) {
+          full.push({ cursor, entry: { k: "input", key: `prompt:p${slot}`, type: "prompt", messageId: `p${slot}` } });
+        } else {
+          const kind = ["lease", "record", "release"][Math.floor(rand() * 3)];
+          const a = rand() < 0.7 ? head : pastHeads[Math.floor(rand() * pastHeads.length)];
+          full.push({ cursor, entry: { k: kind, a } });
+          if (a === head) {
+            head = cursor;
+            pastHeads.push(cursor);
+          }
+        }
+      }
+      const log = full.filter((item) => item.entry !== null);
+      const expected = oracleLatest(full);
+      const expectedThrough = expected ? (expected.entry.through === null ? 0 : Number(expected.entry.through)) : 0;
+      const got = foldSessionLog(log).checkpoint;
+      assert.equal(got?.data ?? null, expected?.entry.data ?? null, `seed ${seed} full fold`);
+      const suffix = log.filter(({ cursor }) => Number(cursor) > expectedThrough);
+      assert.equal(foldSessionLog(suffix).checkpoint?.data ?? null, expected?.entry.data ?? null, `seed ${seed} suffix fold`);
+      for (let cut = 0; cut <= log.length; cut += 1) {
+        const prefix = log.slice(0, cut);
+        const prefixFull = full.slice(0, cut === 0 ? 0 : Number(log[cut - 1].cursor));
+        const pCp = oracleLatest(prefixFull);
+        const pThrough = pCp ? (pCp.entry.through === null ? 0 : Number(pCp.entry.through)) : 0;
+        const view = { entries: prefix.filter(({ cursor }) => Number(cursor) > pThrough), through: pThrough };
+        const next = extendLogView(view, log.slice(cut));
+        if (next === null) continue;
+        assert.equal(next.through, expectedThrough, `seed ${seed} cut ${cut} through`);
+        assert.equal(foldSessionLog(next.entries).checkpoint?.data ?? null, expected?.entry.data ?? null, `seed ${seed} cut ${cut} cp`);
+      }
+    }
+  });
+}
 
 // LIBFX_TEST_ONLY runs only the tests whose names contain it.
 const only = process.env.LIBFX_TEST_ONLY;

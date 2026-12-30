@@ -133,6 +133,12 @@
       "iterations": 60000
     },
     {
+      "name": "error_text_light_redaction",
+      "module": "fx",
+      "test": "error text light redaction never panics, leaks, or leaves canary secrets on fuzzed bodies",
+      "iterations": 60000
+    },
+    {
       "name": "vision_json",
       "module": "fx",
       "test": "Vision JSON parsers tolerate arbitrary bounded bytes",
@@ -1205,6 +1211,12 @@
       "module": "fx",
       "test": "a login store credential parses or is refused on fuzzed bytes, and what parses writes back the same",
       "iterations": 400000
+    },
+    {
+      "name": "oauth_terminal_error_classification",
+      "module": "fx",
+      "test": "oauth_terminal_error_classification: OAuth error codes parse strictly or return null on fuzzed bytes",
+      "iterations": 200000
     },
     {
       "name": "old_login_swap_digest",

@@ -888,9 +888,8 @@ fn ensureThreadedIo() void {
             .upper = std.mem.readInt(u64, tag_bytes[8..16], .little),
         };
         io_mod.setIo(io);
-        // Node.js owns the environment and may grow it at any time, which
-        // can move and free libc's array, so it is read at each use.
-        io_mod.setLibcEnviron();
+        // Leave the environment unset: Node.js owns and mutates libc's
+        // environment concurrently, and every addon option crosses `createCore`.
         threaded_io_state.store(2, .release);
         return;
     }

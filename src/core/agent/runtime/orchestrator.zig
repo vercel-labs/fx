@@ -10716,10 +10716,12 @@ fn refreshGatewayCredentialForJobPinned(
                         debug_trace.eventf("recovery", "root_model_pick_aborted", trace_ctx, "reason=gateway_team_changed", .{});
                         return error.IdentityChanged;
                     }
+                    refusal.* = .none;
                     try adoptJobCredential(alloc, job, job_arena, mode, proved, active_api_key, owned_api_key, trace_ctx);
                     return true;
                 },
                 .turn_bound => {
+                    refusal.* = .none;
                     debug_trace.eventf("recovery", "root_model_pick_kept_turn_token", trace_ctx, "reason=fx_login_account_unproved", .{});
                     return false;
                 },
@@ -15310,8 +15312,10 @@ const StepExitScope = struct {
     /// Set when steering joins the step and the loop runs it again: the
     /// host's step goes on, so it does not end here.
     step_continues: ?*const bool = null,
+    prior_api_key: ?[]u8 = null,
 
     noinline fn release(self: *const StepExitScope) void {
+        if (self.prior_api_key) |key| secret.zeroAndFree(std.heap.c_allocator, key);
         if (self.settled_vision_ids) |list| mem_utils.deinitList(self.arena, list);
         if (self.preparation_batch) |batch| batch.deinit(self.arena, self.arena);
         if (self.stream_result_set) |set| {
@@ -16625,11 +16629,13 @@ fn processQueuedPromptLoop(
             // failing on preflight when a login was retired or another account
             // signed in.
             const interactive_fx_login = job.credential_source == .fx_login and request_recovery.canAskUser();
+            if (comptime cache_warming_built) if (preflight_refusal != .none) if (deps.cache_warmer) |warmer| warmer.disarm("request");
             switch (preflight_refusal) {
                 .none => {},
                 .google_no_active_account => return error.GoogleNoActiveAccount,
-                .credential_unavailable => if (!interactive_fx_login or credentials.fxLoginSignedOutSinceVerified()) return error.CredentialRefreshUnavailable,
+                .credential_unavailable => if (!interactive_fx_login or !credentials.fxLoginRetiredByRefresh(active_api_key)) return error.CredentialRefreshUnavailable,
                 .authority_changed => if (!interactive_fx_login or !auth_reason_shown) return error.CredentialAuthorityChanged,
+                .old_fx_login_changed => sign_in_detail = if (interactive_fx_login) credentials.older_fx_changed_login_message else return error.OldFxLoginChanged,
             }
             provider_prompt = try build_provider_prompt_with_response_language_control(
                 attempt_arena,
@@ -17014,7 +17020,7 @@ fn processQueuedPromptLoop(
                         return error.ContextCapacityExceeded;
                     },
                 };
-                const wants_compaction = has_new_compactable_context and next_compaction == .compact;
+                const wants_compaction = preflight_refusal == .none and has_new_compactable_context and next_compaction == .compact;
                 if (!wants_compaction) compaction_headway = compaction_headway.sent(measured_request_cost.estimated_input_tokens);
                 {
                     var prior_input_buf: [20]u8 = undefined;
@@ -17560,7 +17566,7 @@ fn processQueuedPromptLoop(
                 const recovery_steps = request_recovery.backoffSteps();
                 model_request.trace_ctx.backoff_step = recovery_steps.backoff;
                 model_request.trace_ctx.offline_step = recovery_steps.offline;
-                const streamed = if (preflight_refusal == .authority_changed)
+                const streamed = if (preflight_refusal == .authority_changed or preflight_refusal == .old_fx_login_changed)
                     runtime_gateway_step.StreamResult{ .failed = .{ .kind = .unauthorized, .http_status = .unauthorized } }
                 else
                     streamMainCompletion(deps, arena, model_request, if (user_hooks.active()) &user_hooks else null);
@@ -17894,7 +17900,7 @@ fn processQueuedPromptLoop(
                 const first_failure = streamFailure(stream_result);
                 const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
                 const auth_replay = auth_transition.decideAuthReplay(.{
-                    .authentication_rejected = preflight_refusal != .authority_changed and first_failure != null and first_failure.?.kind == .unauthorized,
+                    .authentication_rejected = preflight_refusal != .authority_changed and preflight_refusal != .old_fx_login_changed and first_failure != null and first_failure.?.kind == .unauthorized,
                     .refreshable = renews_on_replay or (if (job.credential_source) |source| credentials.sourceRenewsAfterRejection(source) else false),
                     .delivery_safe = stream_ctx.interruption_source_or("").len == 0 and
                         !stream_ctx.saw_tool_start and
@@ -17902,6 +17908,9 @@ fn processQueuedPromptLoop(
                     .already_replayed = auth_retry_used,
                 });
                 if (auth_replay == .refresh_and_replay) {
+                    // `auth_retry_used` allows at most one refresh replay per `send:` loop.
+                    if (!renews_on_replay and job.credential_source != .host_managed and active_api_key.len > 0)
+                        step_scope.prior_api_key = try std.heap.c_allocator.dupe(u8, active_api_key);
                     const renewed = renews_on_replay or try renewRejectedCredentialForJob(
                         deps,
                         std.heap.c_allocator,
@@ -17922,6 +17931,7 @@ fn processQueuedPromptLoop(
                             },
                             .host_managed => {},
                         }
+                        model_request.prior_api_key = step_scope.prior_api_key;
                         stream_result.deinit(arena);
                         stream_result_set = false;
                         const gate = gateway_delivery.gate;
@@ -17945,6 +17955,8 @@ fn processQueuedPromptLoop(
                 }
                 break :send;
             }
+            if (step_scope.prior_api_key) |key| secret.zeroAndFree(std.heap.c_allocator, key);
+            step_scope.prior_api_key = null;
             if (comptime !build_options.libfx) {
                 if (provider_events.saved_running_search) step_saved_running_search = true;
             }
@@ -18358,7 +18370,7 @@ fn processQueuedPromptLoop(
             // The resend reloads the saved login, and its own 401 rotates
             // it. Esc during the wait falls through to the cancel path
             // below. A host that cannot ask ends the turn as before.
-            if (response_failure) |failure| if (failure.kind == .unauthorized and auth_retry_used and
+            if (response_failure) |failure| if (failure.kind == .unauthorized and auth_retry_used and preflight_refusal != .old_fx_login_changed and
                 gatewayLogin(job.credential_source) and
                 request_recovery.canAskUser() and !config.cancel_flag.load(.seq_cst))
             {

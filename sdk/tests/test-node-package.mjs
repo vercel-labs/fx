@@ -147,6 +147,7 @@ try {
     assert.ok(map.sources.includes(`${name}.mjs`), `durable/${name}.mjs.map must name ${name}.mjs`);
     for (const path of map.sources) assert.ok(!path.startsWith("..") && !path.startsWith("/") && !path.includes("\\"), `durable/${name}.mjs.map names ${path}`);
   }
+  process.stdout.write(run(process.execPath, [resolve(repoRoot, "sdk/tests/test-durable-bundle.mjs"), packageDir]).stdout);
 
   await cp(packageDir, installedPackage, { recursive: true });
   await cp(localNativeDir, join(consumerDir, "node_modules", localNativePackage), { recursive: true });
