@@ -41,26 +41,26 @@ pub fn readFile(alloc: std.mem.Allocator, workspace_root: []const u8) !?[]u8 {
     };
 }
 
-pub noinline fn load(
+pub fn load(
     alloc: std.mem.Allocator,
     workspace_root: []const u8,
     scope: mcp_contract.ConfigScope,
     choices: project_config.ProjectMcpChoices,
 ) !project_config.WorkspaceParseResult {
-    return loadStamped(alloc, workspace_root, scope, choices, null, true);
+    var stamp: ?u64 = null;
+    return loadStamped(alloc, workspace_root, scope, choices, &stamp);
 }
 
 /// `load`, which also sets `stamp` to the stamp of the bytes it read (`config_stamp.file`), also when it fails.
-pub noinline fn loadStamped(
+pub fn loadStamped(
     alloc: std.mem.Allocator,
     workspace_root: []const u8,
     scope: mcp_contract.ConfigScope,
     choices: project_config.ProjectMcpChoices,
-    stamp: ?*?u64,
-    expand_approved: bool,
+    stamp: *?u64,
 ) !project_config.WorkspaceParseResult {
     const read = readFile(alloc, workspace_root);
-    if (stamp) |out| out.* = config_stamp.file(read);
+    stamp.* = config_stamp.file(read);
     const bytes = (read catch |err| switch (err) {
         error.ConfigNotRegularFile => return invalidResult(alloc, .not_regular_file),
         error.ConfigTooLarge => return invalidResult(alloc, .too_large),
@@ -68,8 +68,7 @@ pub noinline fn loadStamped(
         else => |e| return e,
     }) orelse return .{};
     defer alloc.free(bytes);
-    if (expand_approved) return loadBytes(alloc, bytes, scope, choices);
-    return project_config.parseWorkspaceJson(alloc, bytes, scope, choices);
+    return loadBytes(alloc, bytes, scope, choices);
 }
 
 /// Parses and expands already-read `.mcp.json` bytes with `choices`.
@@ -86,16 +85,10 @@ pub fn loadBytes(
         choices,
     );
     errdefer result.deinit(alloc);
-    try expand(alloc, &result);
-    return result;
-}
-
-/// Expands `${VAR}` in the approved workspace servers of `result`.
-pub noinline fn expand(alloc: std.mem.Allocator, result: *project_config.WorkspaceParseResult) !void {
     const has_approved = for (result.configs.items) |config| {
         if (config.workspace_admission == .approved) break true;
     } else false;
-    if (!has_approved) return;
+    if (!has_approved) return result;
     var environment = io_mod.cloneEnvironMap(alloc) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => std.process.Environ.Map.init(alloc),
@@ -103,9 +96,10 @@ pub noinline fn expand(alloc: std.mem.Allocator, result: *project_config.Workspa
     defer environment.deinit();
     try project_config.expandApprovedWorkspaceConfigs(
         alloc,
-        result,
+        &result,
         &environment,
     );
+    return result;
 }
 
 /// Builds the file-problem diagnostic result for a `.mcp.json` read failure.

@@ -19,8 +19,6 @@ const output_contracts = @import("../output/output_contracts.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
 const folder_trust = hooks_host.folder_trust;
 const config_runtime = @import("../config/config_runtime.zig");
-const project_config = @import("../mcp/project_config.zig");
-const workspace_config = @import("../mcp/workspace_config.zig");
 const hook_engine = @import("../../hooks/hooks.zig");
 const control_names = @import("../tooling/control_names.zig");
 
@@ -816,10 +814,7 @@ fn runHookTrust(alloc: Allocator, ctx: Context, arena: Allocator, json: bool, ho
         _ = folder_trust.apply(alloc, home, &listed) catch |err| return writeTrustStepFailure(alloc, ctx, json, "hook_trust", err);
     }
     if (has_mcp) {
-        var attempt: config_runtime.CommitAttempt = blk: {
-            const ws = workspace_config.load(arena, ctx.workspace_root, .workspace, .{}) catch |err| break :blk .{ .failure = .{ .err = err } };
-            break :blk config_runtime.attemptProjectMcpMutation(arena, ctx.workspace_root, .{ .approve_all = try project_config.formatEntries(arena, ws.configs.items, false) });
-        };
+        var attempt = config_runtime.attemptProjectMcpMutation(arena, ctx.workspace_root, .approve_all);
         defer attempt.deinit(arena);
         switch (attempt) {
             .failure => |failure| {
@@ -861,7 +856,8 @@ fn projectMcpExists(arena: Allocator, workspace_root: []const u8) bool {
 }
 
 /// `fx hook untrust`: takes back what `fx hook trust` gave: this folder's trust, the approvals of its own hook files,
-/// and all approved servers in its .mcp.json. Explicitly rejected servers stay rejected.
+/// and the flag that trusts every server in its .mcp.json. A server the person approved or rejected by itself keeps
+/// that choice.
 fn runHookUntrust(alloc: Allocator, ctx: Context, arena: Allocator, json: bool, home: []const u8, trust_file: []const u8, format: output_contracts.OutputFormat) !u8 {
     const removed = folder_trust.untrust(alloc, home, ctx.workspace_root) catch |err| return writeTrustStepFailure(alloc, ctx, json, "hook_untrust", err);
     var attempt = config_runtime.attemptProjectMcpMutation(arena, ctx.workspace_root, .revoke_all);
