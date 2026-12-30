@@ -9506,3 +9506,215 @@ test "cache warming stop: adoptProviderSwitch and finishProviderSwitch cancel wa
     try std.testing.expectError(error.OutOfMemory, Runtime(TestApp).applyLogoutResult(&auto_app, .{ .session_deleted = true }));
     try std.testing.expectEqual(@as(usize, 2), auto_app.main_agent.session.cancels);
 }
+
+fn testMakeTeamSelection(alloc: std.mem.Allocator, rows: []const [3][]const u8) !login_flow.TeamSelection {
+    var selection: login_flow.TeamSelection = .{};
+    errdefer selection.deinit(alloc);
+    for (rows) |row| {
+        const id = try alloc.dupe(u8, row[0]);
+        errdefer alloc.free(id);
+        const slug = try alloc.dupe(u8, row[1]);
+        errdefer alloc.free(slug);
+        const name = try alloc.dupe(u8, row[2]);
+        errdefer alloc.free(name);
+        try selection.teams.append(alloc, .{ .id = id, .slug = slug, .name = name });
+    }
+    return selection;
+}
+
+fn testAdoptTeamPair(alloc: std.mem.Allocator, auth: *auth_runtime.Runtime) !void {
+    const rows = [_][3][]const u8{ .{ "team_a", "team-a", "Team A" }, .{ "team_b", "team-b", "Team B" } };
+    var selection = try testMakeTeamSelection(alloc, &rows);
+    defer selection.deinit(alloc);
+    selection.session = (try @import("../auth/oauth_session.zig").load(alloc)) orelse return error.TestUnexpectedResult;
+    auth.adoptTeamSelection(alloc, &selection);
+}
+
+fn testWaitPreparationDone(task: *const auth_runtime.ProviderPreparation) !void {
+    const until = io_mod.awakeMilliTimestamp() + 5_000;
+    while (!task.done.load(.acquire)) {
+        try std.testing.expect(io_mod.awakeMilliTimestamp() < until);
+        std.Thread.yield() catch {};
+    }
+}
+
+fn testExpectStoredTeam(alloc: std.mem.Allocator, want: []const u8) !void {
+    var loaded = (try @import("../auth/oauth_session.zig").load(alloc)) orelse return error.TestUnexpectedResult;
+    defer loaded.deinit(alloc);
+    try std.testing.expectEqualStrings(want, loaded.team_id orelse return error.TestUnexpectedResult);
+}
+
+test "late cancel mid-commit keeps team selection, guards replacements, and reconciles to saved team" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const leased_lock = @import("../shared/leased_lock.zig");
+    const testing_event = @import("../shared/testing_event.zig");
+    const input_loop_guard = @import("../shared/input_loop_guard.zig");
+    const slt = @import("../auth/stored_login_testing.zig");
+    const R = Runtime(SignInSwitchApp);
+    const extra_rows = [_][3][]const u8{.{ "team_x", "team-x", "Team X" }};
+
+    var home: slt.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.store("tok", "team_a", slt.far_future_ms);
+
+    var save_waits: std.Io.Event = .unset;
+    defer leased_lock.test_busy_event.store(null, .release);
+
+    var app: SignInSwitchApp = .{ .workspace_root = home.home, .provider_selection = .init(alloc) };
+    defer app.deinit();
+    try app.provider_selection.replaceSelection(.gateway, "gpt-5.6-sol");
+    try std.testing.expectEqual(@as(?bool, true), try app.auth.selectSource(alloc, .fx_login));
+    try testAdoptTeamPair(alloc, &app.auth);
+    app.auth.picker_active = true;
+
+    var fx_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(home.tmp.dir, ".fx");
+    defer fx_dir.close();
+    var idx_lock = (try leased_lock.acquire(&fx_dir, "logins.lock", io_mod.awakeMilliTimestamp(), 0, .{}, "test", "index")).lock;
+    var idx_held = true;
+    defer if (idx_held) idx_lock.release();
+
+    leased_lock.test_busy_event.store(&save_waits, .release);
+    try std.testing.expect(!try R.applyTeamChoice(&app, &app.main_agent, 1));
+    try std.testing.expect(testing_event.setInTime(&save_waits));
+    const task = app.auth.provider_preparation.?;
+    try std.testing.expectEqual(login_flow.CommitState.saving, task.team_commit.load(.acquire));
+
+    {
+        input_loop_guard.enter();
+        defer input_loop_guard.leave();
+        const before = input_loop_guard.reportCountForTest();
+        try std.testing.expect(!app.auth.cancelProviderPreparation());
+        try std.testing.expect(!task.cancel_requested.load(.seq_cst));
+        try std.testing.expect(!app.auth.takeCancelledProviderPreparation());
+        try std.testing.expect(app.auth.providerPreparationPending());
+        try std.testing.expect(try R.rejectPendingPreparation(&app));
+        try std.testing.expect(app.auth.takeProviderPreparation() == null);
+        const transcript_len = app.transcript.items.len;
+        try R.collectProviderPreparationFacts(&app, &app.main_agent);
+        try std.testing.expectEqual(transcript_len, app.transcript.items.len);
+        app.auth.closePicker(alloc);
+        try std.testing.expect(app.auth.loadedTeamSelection() != null);
+        app.auth.releaseLoadedTeamSelection(alloc);
+        try std.testing.expect(app.auth.loadedTeamSelection() != null);
+        var extra_adopt = try testMakeTeamSelection(alloc, &extra_rows);
+        defer extra_adopt.deinit(alloc);
+        app.auth.adoptTeamSelection(alloc, &extra_adopt);
+        var extra_open = try testMakeTeamSelection(alloc, &extra_rows);
+        defer extra_open.deinit(alloc);
+        app.auth.openTeamPicker(alloc, &extra_open);
+        try std.testing.expectEqual(@as(usize, 0), extra_adopt.teams.items.len);
+        try std.testing.expectEqual(@as(usize, 0), extra_open.teams.items.len);
+        try std.testing.expectEqualStrings("team_a", app.auth.loadedTeamSelection().?.teams.items[0].id);
+        try std.testing.expectEqual(before, input_loop_guard.reportCountForTest());
+    }
+
+    idx_lock.release();
+    idx_held = false;
+    try app.finishPreparation(&app.main_agent);
+    try std.testing.expect(!app.auth.providerPreparationPending());
+    try std.testing.expect(app.auth.loadedTeamSelection() == null);
+    try std.testing.expectEqualStrings("team_b", app.auth.selected_credential.?.team_id.?);
+    try testExpectStoredTeam(alloc, "team_b");
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Changed Vercel team to Team B (team-b).") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "cancelled") == null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "unchanged") == null);
+}
+
+test "late cancel after team commit completes still reconciles and allows switching back" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const slt = @import("../auth/stored_login_testing.zig");
+    const R = Runtime(SignInSwitchApp);
+
+    var home: slt.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.store("tok", "team_a", slt.far_future_ms);
+
+    var app: SignInSwitchApp = .{ .workspace_root = home.home, .provider_selection = .init(alloc) };
+    defer app.deinit();
+    try app.provider_selection.replaceSelection(.gateway, "gpt-5.6-sol");
+    try std.testing.expectEqual(@as(?bool, true), try app.auth.selectSource(alloc, .fx_login));
+    try testAdoptTeamPair(alloc, &app.auth);
+
+    try std.testing.expect(!try R.applyTeamChoice(&app, &app.main_agent, 1));
+    const task = app.auth.provider_preparation.?;
+    try testWaitPreparationDone(task);
+    try std.testing.expectEqual(login_flow.CommitState.saving, task.team_commit.load(.acquire));
+    try std.testing.expect(!app.auth.cancelProviderPreparation());
+    try std.testing.expect(!task.cancel_requested.load(.seq_cst));
+    try std.testing.expect(!app.auth.takeCancelledProviderPreparation());
+    try R.collectProviderPreparationFacts(&app, &app.main_agent);
+    try std.testing.expect(!app.auth.providerPreparationPending());
+    try std.testing.expect(app.auth.loadedTeamSelection() == null);
+    try std.testing.expectEqualStrings("team_b", app.auth.selected_credential.?.team_id.?);
+    try testExpectStoredTeam(alloc, "team_b");
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Changed Vercel team to Team B (team-b).") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "cancelled") == null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "unchanged") == null);
+
+    app.transcript.clearRetainingCapacity();
+    try testAdoptTeamPair(alloc, &app.auth);
+    try std.testing.expect(!try R.applyTeamChoice(&app, &app.main_agent, 0));
+    try app.finishPreparation(&app.main_agent);
+    try std.testing.expect(app.auth.loadedTeamSelection() == null);
+    try std.testing.expectEqualStrings("team_a", app.auth.selected_credential.?.team_id.?);
+    try testExpectStoredTeam(alloc, "team_a");
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Changed Vercel team to Team A (team-a).") != null);
+}
+
+test "late cancel before post-gate save failure surfaces the save error instead of cancelled" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const leased_lock = @import("../shared/leased_lock.zig");
+    const testing_event = @import("../shared/testing_event.zig");
+    const slt = @import("../auth/stored_login_testing.zig");
+    const R = Runtime(SignInSwitchApp);
+
+    var home: slt.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.store("tok", "team_a", slt.far_future_ms);
+
+    var save_waits: std.Io.Event = .unset;
+    defer leased_lock.test_busy_event.store(null, .release);
+
+    var app: SignInSwitchApp = .{ .workspace_root = home.home, .provider_selection = .init(alloc) };
+    defer app.deinit();
+    try app.provider_selection.replaceSelection(.gateway, "gpt-5.6-sol");
+    try std.testing.expectEqual(@as(?bool, true), try app.auth.selectSource(alloc, .fx_login));
+    try testAdoptTeamPair(alloc, &app.auth);
+
+    var fx_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(home.tmp.dir, ".fx");
+    defer fx_dir.close();
+    var idx_lock = (try leased_lock.acquire(&fx_dir, "logins.lock", io_mod.awakeMilliTimestamp(), 0, .{}, "test", "index")).lock;
+    var idx_held = true;
+    defer if (idx_held) idx_lock.release();
+
+    leased_lock.test_busy_event.store(&save_waits, .release);
+    try std.testing.expect(!try R.applyTeamChoice(&app, &app.main_agent, 1));
+    try std.testing.expect(testing_event.setInTime(&save_waits));
+    const task = app.auth.provider_preparation.?;
+    try std.testing.expectEqual(login_flow.CommitState.saving, task.team_commit.load(.acquire));
+    try std.testing.expect(!app.auth.cancelProviderPreparation());
+    try std.testing.expect(!app.auth.takeCancelledProviderPreparation());
+
+    try home.tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = ".fx/logins.json",
+        .data = "{\"version\":999,\"keys\":[]}",
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+    idx_lock.release();
+    idx_held = false;
+    try testWaitPreparationDone(task);
+    try std.testing.expectError(error.NewerLoginIndex, task.team_selected.?);
+    try R.collectProviderPreparationFacts(&app, &app.main_agent);
+    try std.testing.expect(!app.auth.providerPreparationPending());
+    try std.testing.expect(app.auth.loadedTeamSelection() == null);
+    try std.testing.expectEqualStrings("team_a", app.auth.selected_credential.?.team_id.?);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Could not change the Vercel team") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Changed Vercel team") == null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Team change cancelled") == null);
+}

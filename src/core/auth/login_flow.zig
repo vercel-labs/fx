@@ -102,6 +102,8 @@ pub const Team = struct {
     }
 };
 
+pub const CommitState = enum(u8) { open, cancelled, saving };
+
 pub const TeamSelection = struct {
     session: ?oauth_session.Session = null,
     teams: std.ArrayList(Team) = .empty,
@@ -155,8 +157,8 @@ pub const TeamSelection = struct {
         return selectSessionTeam(alloc, session, selected.id, selected.slug, null);
     }
 
-    pub fn selectSessionTeam(alloc: Allocator, session: oauth_session.Session, team_id: []const u8, team_slug: []const u8, cancel: ?*const std.atomic.Value(bool)) !void {
-        if (cancel) |flag| if (flag.load(.seq_cst)) return error.Cancelled;
+    pub fn selectSessionTeam(alloc: Allocator, session: oauth_session.Session, team_id: []const u8, team_slug: []const u8, commit: ?*std.atomic.Value(CommitState)) !void {
+        if (commit) |s| if (s.load(.acquire) == .cancelled) return error.Cancelled;
         const selected = .{ .id = team_id, .slug = team_slug };
 
         // The pick changes the login this list came from, by its own key.
@@ -176,7 +178,7 @@ pub const TeamSelection = struct {
         current.team_id = selected_team_id;
         current.team_slug = selected_team_slug;
 
-        if (cancel) |flag| if (flag.load(.seq_cst)) return error.Cancelled;
+        if (commit) |s| if (s.cmpxchgStrong(.open, .saving, .acq_rel, .acquire) != null) return error.Cancelled;
         try mutation.save(alloc, current);
     }
 };
@@ -7178,24 +7180,25 @@ test "selectSessionTeam cancels before locking and while waiting on a held lock 
     var held = (try oauth_session.beginSessionMutation(alloc, saved)).?;
     var held_open = true;
     defer if (held_open) held.deinit();
-    var cancel: std.atomic.Value(bool) = .init(true);
-    try std.testing.expectError(error.Cancelled, TeamSelection.selectSessionTeam(alloc, saved, "team_new", "new-slug", &cancel));
+    var commit: std.atomic.Value(CommitState) = .init(.cancelled);
+    try std.testing.expectError(error.Cancelled, TeamSelection.selectSessionTeam(alloc, saved, "team_new", "new-slug", &commit));
+    try std.testing.expectEqual(CommitState.cancelled, commit.load(.acquire));
 
-    cancel.store(false, .seq_cst);
+    commit.store(.open, .release);
     var waits: std.Io.Event = .unset;
     leased_lock.test_busy_event.store(&waits, .release);
     defer leased_lock.test_busy_event.store(null, .release);
     const Worker = struct {
         saved: oauth_session.Session,
-        cancel: *const std.atomic.Value(bool),
+        commit: *std.atomic.Value(CommitState),
         err: ?anyerror = null,
         fn run(self: *@This()) void {
-            TeamSelection.selectSessionTeam(std.testing.allocator, self.saved, "team_new", "new-slug", self.cancel) catch |e| {
+            TeamSelection.selectSessionTeam(std.testing.allocator, self.saved, "team_new", "new-slug", self.commit) catch |e| {
                 self.err = e;
             };
         }
     };
-    var worker: Worker = .{ .saved = saved, .cancel = &cancel };
+    var worker: Worker = .{ .saved = saved, .commit = &commit };
     const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
     {
         defer thread.join();
@@ -7204,15 +7207,18 @@ test "selectSessionTeam cancels before locking and while waiting on a held lock 
             held_open = false;
         };
         try std.testing.expect(testing_event.setInTime(&waits));
-        cancel.store(true, .seq_cst);
+        try std.testing.expectEqual(@as(?CommitState, null), commit.cmpxchgStrong(.open, .cancelled, .acq_rel, .acquire));
     }
     try std.testing.expectEqual(@as(?anyerror, error.Cancelled), worker.err);
+    try std.testing.expectEqual(CommitState.cancelled, commit.load(.acquire));
     var after_cancel = (try oauth_session.load(alloc)).?;
     defer after_cancel.deinit(alloc);
     try std.testing.expectEqualStrings("team_old", after_cancel.team_id.?);
+    try std.testing.expectError(error.FileNotFound, home.tmp.dir.statFile(io_mod.getIo(), ".fx/logins/team_new.json", .{ .follow_symlinks = false }));
 
-    cancel.store(false, .seq_cst);
-    try TeamSelection.selectSessionTeam(alloc, saved, "team_new", "new-slug", &cancel);
+    commit.store(.open, .release);
+    try TeamSelection.selectSessionTeam(alloc, saved, "team_new", "new-slug", &commit);
+    try std.testing.expectEqual(CommitState.saving, commit.load(.acquire));
     var after_save = (try oauth_session.load(alloc)).?;
     defer after_save.deinit(alloc);
     try std.testing.expectEqualStrings("team_new", after_save.team_id.?);

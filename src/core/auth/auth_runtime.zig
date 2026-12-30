@@ -1977,6 +1977,7 @@ pub const ProviderPreparation = struct {
     host_managed: bool,
     thread: ?std.Thread = null,
     cancel_requested: std.atomic.Value(bool) = .init(false),
+    team_commit: std.atomic.Value(login_flow.CommitState) = .init(.open),
     credits_cancel: std.atomic.Value(bool) = .init(false),
     done: std.atomic.Value(bool) = .init(false),
     credential: ?credentials.Credential = null,
@@ -2133,6 +2134,7 @@ pub const ProviderPreparation = struct {
     }
 
     pub fn requestCancel(self: *ProviderPreparation) void {
+        if (self.team_commit.cmpxchgStrong(.open, .cancelled, .acq_rel, .acquire) == .saving) return;
         self.credits_cancel.store(true, .seq_cst);
         if (!self.cancel_requested.swap(true, .seq_cst)) {
             debug_trace.logf("auth", "provider preparation cancelled target={t}", .{self.input.target()});
@@ -2140,11 +2142,11 @@ pub const ProviderPreparation = struct {
     }
 
     fn commitTeamSelection(self: *ProviderPreparation) void {
-        if (self.cancel_requested.load(.seq_cst) or self.input.intent != .team) return;
+        if (self.team_commit.load(.acquire) == .cancelled or self.input.intent != .team) return;
         const session = self.input.team_session orelse return;
         const cred = self.credential orelse return;
         if (!teamCatalogPermitsSelect(self.failure, self.catalog, self.input.intent.team.activate_gateway)) return;
-        self.team_selected = login_flow.TeamSelection.selectSessionTeam(self.alloc, session, cred.team_id orelse return, cred.team_slug orelse return, &self.cancel_requested);
+        self.team_selected = login_flow.TeamSelection.selectSessionTeam(self.alloc, session, cred.team_id orelse return, cred.team_slug orelse return, &self.team_commit);
     }
 
     pub fn deinit(self: *ProviderPreparation) void {
@@ -3985,7 +3987,7 @@ pub const Runtime = struct {
     pub fn cancelProviderPreparation(self: *Self) bool {
         const task = self.provider_preparation orelse return false;
         task.requestCancel();
-        return true;
+        return task.cancel_requested.load(.seq_cst);
     }
 
     /// Ends a cancelled preparation for the app at once and returns whether
@@ -4328,6 +4330,7 @@ pub const Runtime = struct {
     /// band, so the inline `/provider` picker can render the teams as a column.
     pub fn adoptTeamSelection(self: *Self, alloc: Allocator, selection: *login_flow.TeamSelection) void {
         self.clearTeamSelection(alloc);
+        if (self.team_selection != null) return selection.deinit(alloc);
         self.team_selection = selection.take();
     }
 
@@ -4335,6 +4338,7 @@ pub const Runtime = struct {
         self.exitSignInStage(alloc);
         self.exitApiKeyStage(alloc, .screen_replacement);
         self.clearTeamSelection(alloc);
+        if (self.team_selection != null) return selection.deinit(alloc);
         self.team_selection = selection.take();
         self.picker_include_skip = false;
         self.picker_stage = .change_team;
@@ -5694,7 +5698,7 @@ pub const Runtime = struct {
 
     fn clearTeamSelection(self: *Self, alloc: Allocator) void {
         if (self.provider_preparation) |task| {
-            if (task.input.intent == .team) task.requestCancel();
+            if (task.input.intent == .team and !self.cancelProviderPreparation()) return;
         }
         if (self.team_selection) |*selection| selection.deinit(alloc);
         self.team_selection = null;
@@ -10720,19 +10724,27 @@ test "teamCatalogPermitsSelect and ProviderPreparation commitTeamSelection gate 
             defer input_loop_guard.leave();
             const before = input_loop_guard.reportCountForTest();
             if (do_cancel) {
-                try std.testing.expect(rt.cancelProviderPreparation() and rt.takeCancelledProviderPreparation());
+                try std.testing.expect(rt.cancelProviderPreparation() and rt.cancelProviderPreparation() and rt.takeCancelledProviderPreparation());
+                try std.testing.expect(!rt.providerPreparationPending() and rt.signInRefreshFinishing());
             } else {
                 try std.testing.expect(rt.providerPreparationPending() and rt.takeProviderPreparation() == null);
             }
             try std.testing.expectEqual(before, input_loop_guard.reportCountForTest());
         }
-        if (do_cancel) try std.testing.expect(rt.signInRefreshFinishing());
+        const cancelled_task = if (do_cancel) rt.cancelled_provider_preparations.items[0] else null;
         held.deinit();
         held_open = false;
-        if (!do_cancel) {
+        if (cancelled_task) |task| {
+            try waitDone(&task.done);
+            try std.testing.expectEqual(login_flow.CommitState.cancelled, task.team_commit.load(.acquire));
+            try std.testing.expect(task.cancel_requested.load(.seq_cst));
+            try std.testing.expectError(error.Cancelled, task.team_selected.?);
+            try std.testing.expect(!rt.signInRefreshFinishing());
+        } else {
             try waitDone(&rt.provider_preparation.?.done);
             const task = rt.takeProviderPreparation().?;
             defer task.deinit();
+            try std.testing.expectEqual(login_flow.CommitState.saving, task.team_commit.load(.acquire));
             try task.team_selected.?;
         }
     }
@@ -10741,6 +10753,7 @@ test "teamCatalogPermitsSelect and ProviderPreparation commitTeamSelection gate 
     var saved = (try oauth_session.load(alloc)).?;
     defer saved.deinit(alloc);
     try std.testing.expectEqualStrings("team_b", saved.team_id.?);
+    try std.testing.expectError(error.FileNotFound, home.tmp.dir.statFile(io_mod.getIo(), ".fx/logins/team_c.json", .{ .follow_symlinks = false }));
     for ([_]struct { m: @FieldType(Cat, "mode"), act: bool }{ .{ .m = .refused, .act = false }, .{ .m = .busy, .act = true }, .{ .m = .cancelled, .act = false }, .{ .m = .oom, .act = false } }) |sc| {
         cat.mode = sc.m;
         try startTeam(&rt, alloc, &cat, saved, "team_c", "slug-c", sc.act);
@@ -10763,10 +10776,8 @@ test "teamCatalogPermitsSelect and ProviderPreparation commitTeamSelection gate 
     try std.testing.expectEqualStrings("team_c", final_sess.team_id.?);
 }
 
-const max_team_catalog_permits_fuzz_bytes = 64;
-
 fn fuzzTeamCatalogPermitsSelect(_: void, smith: *std.testing.Smith) anyerror!void {
-    var raw_buf: [max_team_catalog_permits_fuzz_bytes]u8 = undefined;
+    var raw_buf: [64]u8 = undefined;
     const raw_len: usize = @intCast(smith.slice(&raw_buf));
     const raw = raw_buf[0..raw_len];
     if (raw.len < 6) return;
@@ -10806,5 +10817,5 @@ test "team_catalog_permits_select: off-loop team select gate matches catalog rea
 }
 
 test "every saved input of the team_catalog_permits_select fuzz target starts with the length of the bytes it holds, within its buffer" {
-    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").team_catalog_permits_select, max_team_catalog_permits_fuzz_bytes);
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").team_catalog_permits_select, 64);
 }
