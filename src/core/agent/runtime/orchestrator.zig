@@ -13323,6 +13323,10 @@ fn processQueuedPromptInner(
 
     // A resumed turn's images must still be the ones its earlier run sent.
     if (job.resumed.checkpoint) |checkpoint| for (checkpoint.user.images) |attachment| {
+        // Host-referenced images without bytes, a file, or a digest have no snapshot to verify.
+        if (attachment.source_ref != null and attachment.inline_data == null and
+            attachment.snapshot_path == null and attachment.blob_path == null and
+            attachment.snapshot_sha256 == null) continue;
         verify: while (true) {
             var verified = image_attachments.loadVerifiedSnapshot(
                 std.heap.c_allocator,

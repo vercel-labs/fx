@@ -38,6 +38,7 @@ const scripts = [
   "test-native-core-cancel-mark.mjs",
   "test-native-core-journal-delta-scale.mjs",
   "test-native-core-journal-reload.mjs",
+  "test-native-core-resume-sourceref.mjs",
   "test-native-core-session-replace.mjs",
   "test-native-core-replay-depth.mjs",
   "test-native-host-tool-late-settle.mjs",
