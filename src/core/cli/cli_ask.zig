@@ -14682,8 +14682,7 @@ test "CLI final output preserves raw trimmed inline Markdown across JSON and str
             synthetic: []const u8,
             source_bytes: usize,
         ) !void {
-            const line = try std.fmt.allocPrint(
-                arena,
+            const line = try arena.print(
                 "[cli_ask] event=final_output_update turn_id={d} outcome=completed reason={s} prev_bytes={d} segment_bytes={d} next_bytes={d} synthetic={s} source_bytes={d}",
                 .{ turn_id, reason, prev_bytes, segment_bytes, next_bytes, synthetic, source_bytes },
             );
@@ -14988,8 +14987,7 @@ test "CLI final output fuzz matches reference model across Markdown and fences" 
 
             if (!try presentation.hasVisibleCompletedPresentation(alloc, raw)) {
                 if (record_trace) {
-                    try expected_traces.append(arena, try std.fmt.allocPrint(
-                        arena,
+                    try expected_traces.append(arena, try arena.print(
                         "[cli_ask] event=final_output_update turn_id={d} outcome=completed reason=skipped_empty prev_bytes={d} segment_bytes=0 next_bytes={d} synthetic=none source_bytes={d}",
                         .{ trace_turn_id, prev_bytes, model_final.items.len, model_source.items.len },
                     ));
@@ -15003,8 +15001,7 @@ test "CLI final output fuzz matches reference model across Markdown and fences" 
                 model_source.clearRetainingCapacity();
                 try model_source.appendSlice(alloc, raw);
                 if (record_trace) {
-                    try expected_traces.append(arena, try std.fmt.allocPrint(
-                        arena,
+                    try expected_traces.append(arena, try arena.print(
                         "[cli_ask] event=final_output_update turn_id={d} outcome=completed reason=appended prev_bytes={d} segment_bytes={d} next_bytes={d} synthetic=none source_bytes={d}",
                         .{ trace_turn_id, prev_bytes, rendered.len, model_final.items.len, model_source.items.len },
                     ));
