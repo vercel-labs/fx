@@ -56,3 +56,93 @@ export class CoreOutput {
     this.bytes = 0;
   }
 }
+
+// Checks the observer given as `observe`, or as `hooks` (its deprecated name), and returns it
+// normalized, or undefined when neither is given. Error texts name the option the caller used.
+// Each property is read once, so an accessor can't show the checks one value and fx another.
+export function normalizeObserve(options) {
+  const { observe, hooks } = options;
+  if (observe !== undefined && hooks !== undefined) {
+    throw new TypeError("pass observe or hooks, not both; hooks is the old name of observe");
+  }
+  const name = observe === undefined ? "hooks" : "observe";
+  const observer = observe === undefined ? hooks : observe;
+  if (observer === undefined) return undefined;
+  if (!observer || typeof observer !== "object" || Array.isArray(observer)) throw new TypeError(`${name} must be an object with onEvent()`);
+  const { onEvent, onError, captureContent, parent } = observer;
+  if (typeof onEvent !== "function") throw new TypeError(`${name} must be an object with onEvent()`);
+  if (onError !== undefined && typeof onError !== "function") throw new TypeError(`${name}.onError must be a function`);
+  if (captureContent !== undefined && typeof captureContent !== "boolean") throw new TypeError(`${name}.captureContent must be a boolean`);
+  const normalized = {
+    captureContent: captureContent === true,
+    onEvent: onEvent.bind(observer),
+    ...(onError === undefined ? {} : { onError: onError.bind(observer) }),
+    ...(parent === undefined ? {} : { parent: { ...parent } }),
+  };
+  if (normalized.parent !== undefined) {
+    for (const field of ["rootSessionId", "sessionId", "turnId", "callId"]) {
+      const id = normalized.parent[field];
+      if (typeof id !== "string" || id.length === 0 || id.length > 1024) throw new TypeError(`${name}.parent.${field} must be a bounded identity`);
+    }
+  }
+  return normalized;
+}
+
+export async function answerPermission(params, sessionId, turn, isCurrent, onPermission, emit, sendResult) {
+  if (!isCurrent(turn) || typeof sessionId !== "string" || params?.sessionId !== sessionId) return;
+  const hasHandler = typeof onPermission === "function";
+  let snapshot = null;
+  if (hasHandler) {
+    const toolCall = params?.toolCall;
+    try {
+      snapshot = {
+        toolName: typeof toolCall?.name === "string" ? toolCall.name : "",
+        input: toolCall?.rawInput === undefined ? undefined : structuredClone(toolCall.rawInput),
+        sessionId,
+        toolCallId: typeof toolCall?.toolCallId === "string" ? toolCall.toolCallId : "",
+        options: ["allow_once", "deny"],
+      };
+    } catch {}
+  }
+  emit("permission.request", { request: params });
+  if (!isCurrent(turn)) return;
+  let decision = hasHandler ? "deny" : null;
+  if (hasHandler && snapshot !== null) {
+    const controller = new AbortController();
+    turn.toolControllers.add(controller);
+    let onAbort;
+    const aborted = new Promise((resolve) => { onAbort = resolve; });
+    controller.signal.addEventListener("abort", onAbort, { once: true });
+    try {
+      const pending = Promise.resolve().then(() =>
+        controller.signal.aborted || !isCurrent(turn) ? undefined : onPermission(snapshot, { signal: controller.signal }));
+      pending.catch(() => {});
+      const raw = await Promise.race([pending, aborted]);
+      if (!controller.signal.aborted && raw === "allow_once") decision = "allow_once";
+    } catch {} finally {
+      controller.signal.removeEventListener("abort", onAbort);
+      turn.toolControllers.delete(controller);
+    }
+    if (controller.signal.aborted || !isCurrent(turn)) return;
+  }
+  emit("permission.resolve", { optionId: decision });
+  if (!isCurrent(turn)) return;
+  sendResult?.({ outcome: hasHandler ? { outcome: "selected", optionId: decision === "allow_once" ? "allow_once" : "reject_once" } : { outcome: "cancelled" } });
+  return decision ?? "deny";
+}
+
+export function askPermission(answerer, isAborted, readText, pendingSet) {
+  if (isAborted()) return -1;
+  if (typeof answerer !== "function") return 0;
+  let params;
+  try { params = JSON.parse(readText()); } catch { return 0; }
+  return new Promise((resolve) => {
+    const finish = (code) => { if (pendingSet.delete(entry)) resolve(code); };
+    const entry = { abort() { finish(-1); } };
+    pendingSet.add(entry);
+    Promise.resolve().then(() => (pendingSet.has(entry) && !isAborted() ? answerer(params) : undefined)).then(
+      (decision) => finish(isAborted() || decision === undefined ? -1 : decision === "allow_once" ? 1 : 0),
+      () => finish(0),
+    );
+  });
+}

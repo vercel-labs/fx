@@ -215,6 +215,7 @@ pub const Context = struct {
     /// prompts: it resolves by rule, automatic review, or fail-closed denial
     /// (e.g. ACP hosts prompt over JSON-RPC by setting this).
     permission_prompter: ?permission_prompter.Prompter = null,
+    ask_host_tools: bool = false,
     cancel_flag: ?*std.atomic.Value(bool) = null,
     session: *SessionRuntime,
     session_allocator: Allocator = std.heap.c_allocator,
@@ -356,6 +357,7 @@ pub const Context = struct {
             .worker = self.worker,
             .mcp_review_schema_json = self.mcp_review_schema_json,
             .permission_prompter = self.permission_prompter,
+            .ask_host_tools = self.ask_host_tools,
             .advertised_dynamic_tool_names = self.advertised_dynamic_tool_names,
             .mcp_runtime = mcpRuntimeCapabilities(self),
             .auto_classifier = self.admissionAutoClassifier(),

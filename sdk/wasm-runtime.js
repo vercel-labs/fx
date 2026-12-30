@@ -1,6 +1,6 @@
 // The WebAssembly host: WASI, fx's host imports, and starting an fx
 // WebAssembly module. Only the WebAssembly backends load it.
-import { CoreOutput, maxCoreMessageBytes } from "./core-output.js";
+import { askPermission, CoreOutput, maxCoreMessageBytes } from "./core-output.js";
 import { retryAfterSeconds } from "./fetch-cleanup.js";
 import {
   cancelResponseBody,
@@ -1026,6 +1026,8 @@ function createRuntime(options) {
     fx_http_stream_retry_after: streamRetryAfter,
     fx_http_request: new WebAssembly.Suspending(httpRequest),
     fx_host_tool_call: new WebAssembly.Suspending(hostToolCall),
+    fx_permission_ask: new WebAssembly.Suspending((p, l) =>
+      askPermission(options.permissionAnswerer, () => aborted, () => text(p, l), workspaceOperations)),
     fx_journal_flush: new WebAssembly.Suspending(journalFlush),
     fx_host_tool_result_read(offset, ptr, cap) {
       if (!pendingHostToolResult || offset < 0 || offset > pendingHostToolResult.length) return -1;

@@ -216,8 +216,10 @@
         },
       }), { status: 200, headers: { "content-type": "text/event-stream" } });
     }
-    async function resolvePermission(request) {
+    async function resolvePermission(request, context) {
+      const signal = context?.signal;
       if (permission !== "prompt") return permission;
+      if (signal?.aborted) return "deny";
       test.pendingPermission = request;
       setState("permission");
       status.textContent = "permission required";
@@ -225,22 +227,34 @@
         const row = document.createElement("section");
         row.className = "row permission";
         row.innerHTML = `<time class="time">${elapsed()}</time><div class="kind">permission</div><div class="permission-card"><strong></strong><pre></pre><div class="permission-actions"></div></div>`;
-        row.querySelector("strong").textContent = request.toolCall.title;
-        row.querySelector("pre").textContent = json(request.toolCall.rawInput);
+        row.querySelector("strong").textContent = request.toolName;
+        row.querySelector("pre").textContent = json(request.input);
         const actions = row.querySelector(".permission-actions");
+        const disable = () => {
+          actions.querySelectorAll("button").forEach((item) => { item.disabled = true; });
+        };
+        const onAbort = () => {
+          disable();
+          if (test.pendingPermission === request) test.pendingPermission = null;
+          resolve("deny");
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
         for (const option of request.options || []) {
+          if (typeof option !== "string") continue;
+          const label = option === "allow_once" ? "Allow once" : option === "deny" ? "Deny" : option;
           const button = document.createElement("button");
           button.type = "button";
-          button.textContent = option.name;
-          button.dataset.optionId = option.optionId;
+          button.textContent = label;
+          button.dataset.optionId = option;
           button.addEventListener("click", () => {
-            actions.querySelectorAll("button").forEach((item) => { item.disabled = true; });
-            append("permission.answer", option.name, { tone: "user", raw: option });
-            test.permissionAnswer = option.optionId;
+            signal?.removeEventListener("abort", onAbort);
+            disable();
+            append("permission.answer", label, { tone: "user", raw: option });
+            test.permissionAnswer = option;
             test.pendingPermission = null;
             setState("running");
             status.textContent = "running";
-            resolve(option.optionId);
+            resolve(option);
           }, { once: true });
           actions.append(button);
         }

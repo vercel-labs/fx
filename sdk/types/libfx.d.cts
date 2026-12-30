@@ -499,6 +499,29 @@ export type FxHookEvent = FxHookEnvelope & (
   | { type: "journal.error"; data: { error: string; fenced: boolean } }
 );
 
+/** Decision returned by an experimental `onPermission` callback. */
+export type FxPermissionDecision = "allow_once" | "deny";
+
+/** Cloned permission request passed to an experimental `onPermission` callback. */
+export interface FxPermissionRequest {
+  readonly toolName: string;
+  readonly input: unknown;
+  readonly sessionId: string;
+  readonly toolCallId: string;
+  readonly options: readonly FxPermissionDecision[];
+}
+
+/** Cancellation context passed to an experimental `onPermission` callback. */
+export interface FxPermissionContext {
+  readonly signal: AbortSignal;
+}
+
+/** Experimental host-tool permission handler (dev preview). */
+export type FxPermissionHandler = (
+  request: FxPermissionRequest,
+  context: FxPermissionContext,
+) => FxPermissionDecision | Promise<FxPermissionDecision>;
+
 /** Options `createFxAgent()` and `createFxEngine()` share. */
 export interface FxSharedOptions<Event> {
   /** Host-owned observation of native and Wasm execution. Disabled by default. */
@@ -518,6 +541,8 @@ export interface FxSharedOptions<Event> {
   gatewayChatUrl?: string;
   /** Receives runtime diagnostics separately from model output. */
   onEvent?: (event: Event) => void;
+  /** Optional host-tool permission gate; defaults to running host tools without asking when omitted. */
+  onPermission?: FxPermissionHandler;
 }
 
 /** Where a Node.js factory's backend comes from. */

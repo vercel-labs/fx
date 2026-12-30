@@ -695,6 +695,11 @@ fn ToolRegistry(comptime Entry: type) type {
             }
             return null;
         }
+
+        pub fn isHostTool(self: Self, name: []const u8) bool {
+            const tool = self.lookup(name) orelse return false;
+            return tool.executor_kind == .host and !tool.provider_executed;
+        }
     };
 }
 

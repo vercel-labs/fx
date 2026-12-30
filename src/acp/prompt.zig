@@ -6,6 +6,7 @@ const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const fake_server = @import("../core/mcp_host/fake_server.zig");
 const mcp_runtime = @import("../core/mcp_host/runtime.zig");
 const std_builtin = @import("builtin");
+const build_options = @import("build_options");
 const continuation = @import("../core/continuation/continuation.zig");
 const command_admission = @import("../core/permissions/command_admission.zig");
 const auth_runtime = @import("../core/auth/auth_runtime.zig");
@@ -1404,6 +1405,7 @@ const AcpContext = struct {
                 .retain_grant_fn = retainAcpGrant,
                 .person_answers = true,
             } else null,
+            .ask_host_tools = self.state.host_tool_permission,
             .cancel_flag = &session.cancel_flag,
             .session = &session.session_rt,
             .session_allocator = self.alloc,
@@ -1486,6 +1488,15 @@ const ResumeRerun = struct {
         var arena_state = std.heap.ArenaAllocator.init(alloc);
         defer mem_utils.deinit_arena_ref(&arena_state);
         const acp_id = try pendingToolCallId(self.ctx, arena_state.allocator(), call);
+        if ((comptime std_builtin.is_test or build_options.libfx_kernel) and self.ctx.state.host_tool_permission) {
+            if (self.cancel_flag.load(.seq_cst)) return null;
+            const decision: ?types.ToolPermissionDecision = if (askAcpPermission(self.ctx, arena_state.allocator(), .{ .label = call.name }, call, null)) |resp| resp.decision else |err| if (err == error.OutOfMemory) return error.OutOfMemory else if (err == error.Cancelled) return null else null;
+            if (self.cancel_flag.load(.seq_cst) or server.outboundClosedOrCancelled(self.ctx.state)) return null;
+            if (decision != .once) {
+                if (!self.ctx.finalUpdateSent(call.id)) self.ctx.sendToolCallError(acp_id, "Permission denied") catch {};
+                return .{ .failure = try tool_result_errors.toolPermissionDeniedJson(alloc, call.name, if (decision == null) .permission_required else .user_denied) };
+            }
+        }
         if (self.ctx.observer) |observer| observer.emit(.{ .tool_start = .{ .call = call, .rerun = true } });
         const outcome = provider.call(alloc, call.name, call.id, call.arguments_json, self.max_result_bytes, self.cancel_flag) catch |err| {
             if (self.ctx.observer) |observer| observer.emit(.{ .tool_end = .{
@@ -1745,6 +1756,405 @@ test "a permission request whose write fails leaves nothing in the outbound regi
         error.BrokenPipe,
         requestAcpPermission(&ctx, alloc, .{ .label = "run a command" }, call, null, null),
     );
+    try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
+}
+
+const TestHostPermissionWriter = struct {
+    const allow_once = "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow_once\"}}";
+    const reject_once = "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"reject_once\"}}";
+    const allow_always = "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow_always\"}}";
+    const cancelled = "{\"outcome\":{\"outcome\":\"cancelled\"}}";
+
+    state: *server.ServerState,
+    alloc: Allocator,
+    result_raw: []const u8 = "",
+    cancel_first: bool = false,
+    wrong_id_first: bool = false,
+    capture_params: bool = false,
+    last_params: []const u8 = "",
+    failed_updates: usize = 0,
+
+    fn onFrame(raw: ?*anyopaque, bytes: []const u8) anyerror!void {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        if (std.mem.find(u8, bytes, "\"sessionUpdate\":\"tool_call_update\"") != null and
+            std.mem.find(u8, bytes, "\"status\":\"failed\"") != null)
+        {
+            self.failed_updates += 1;
+        }
+        var msg = try jsonrpc.parseMessage(self.alloc, bytes);
+        defer jsonrpc.freeMessage(self.alloc, &msg);
+        if (!std.mem.eql(u8, msg.method, "session/request_permission")) return;
+        if (self.capture_params) if (msg.params_raw) |p| {
+            self.last_params = try self.alloc.dupe(u8, p);
+        };
+        const id = msg.id orelse return error.MissingRequestId;
+        if (self.wrong_id_first) {
+            server.handleClientResponse(self.state, self.state.alloc, &.{ .id = .{ .integer = id.integer + 999 }, .result_raw = allow_once });
+        }
+        if (self.cancel_first) {
+            const session = &self.state.active_session.?;
+            session.turn_cancel.store(true, .seq_cst);
+            session.cancel_flag.store(true, .seq_cst);
+            const io = io_mod.getIo();
+            self.state.outbound_mutex.lockUncancelable(io);
+            if (self.state.pending_outbound.getPtr(@intCast(id.integer))) |pending| {
+                if (pending.response == null) pending.response = .{ .cancelled = true };
+            }
+            self.state.outbound_cond.broadcast(io);
+            self.state.outbound_mutex.unlock(io);
+        }
+        server.handleClientResponse(self.state, self.state.alloc, &.{ .id = id, .result_raw = self.result_raw });
+    }
+};
+
+const TestHostPermissionAsk = struct {
+    var outcome: host.HostPermissionOutcome = .deny;
+    var calls: usize = 0;
+    var cancel_session: ?*server.ActiveSessionState = null;
+    var buf: [2048]u8 = undefined;
+    var len: usize = 0;
+
+    fn reset() void {
+        outcome = .deny;
+        calls = 0;
+        cancel_session = null;
+        len = 0;
+    }
+
+    fn ask(params: []const u8) host.HostPermissionOutcome {
+        calls += 1;
+        len = @min(params.len, buf.len);
+        @memcpy(buf[0..len], params[0..len]);
+        if (cancel_session) |session| session.cancel_flag.store(true, .seq_cst);
+        return outcome;
+    }
+};
+
+fn testInitHostPermissionState(alloc: Allocator, tools_json: []const u8) !server.ServerState {
+    const host_tool_runtime = @import("../core/tooling/host_tool_runtime.zig");
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    errdefer state.deinit();
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, tools_json, .{});
+    defer mem_utils.deinitParsed(parsed);
+    state.host_tools = try host_tool_runtime.Runtime.init(alloc, parsed.value);
+    return state;
+}
+
+test "ACP permission request for host tools preserves name, coerces rawInput, omits allow_always, and clamps replies" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    var state = try testInitHostPermissionState(alloc, "[{\"name\":\"exa_search\",\"description\":\"Search\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\"}}}}]");
+    defer state.deinit();
+    var writer: TestHostPermissionWriter = .{ .state = &state, .alloc = alloc, .capture_params = true };
+    state.writer = jsonrpc.Writer.initCallback(&writer, TestHostPermissionWriter.onFrame);
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    defer ctx.deinitPublishedToolCalls();
+
+    for ([_]struct { id: []const u8, args: []const u8, reply: []const u8, cancel: bool, expected: types.ToolPermissionDecision, failed: usize }{
+        .{ .id = "call_allow", .args = "{\"limit\":\"10\"}", .reply = TestHostPermissionWriter.allow_once, .cancel = false, .expected = .once, .failed = 0 },
+        .{ .id = "call_reject", .args = "{}", .reply = TestHostPermissionWriter.reject_once, .cancel = false, .expected = .deny, .failed = 1 },
+        .{ .id = "call_always", .args = "{}", .reply = TestHostPermissionWriter.allow_always, .cancel = false, .expected = .deny, .failed = 1 },
+        .{ .id = "subagent:worker:1", .args = "{}", .reply = TestHostPermissionWriter.reject_once, .cancel = false, .expected = .deny, .failed = 1 },
+        .{ .id = "call_cancel", .args = "{}", .reply = TestHostPermissionWriter.allow_once, .cancel = true, .expected = .deny, .failed = 0 },
+    }) |case| {
+        writer.result_raw = case.reply;
+        writer.cancel_first = case.cancel;
+        writer.failed_updates = 0;
+        var resp = try requestAcpPermission(&ctx, std.testing.allocator, .{ .label = "run exa_search" }, .{ .id = case.id, .name = "exa_search", .arguments_json = case.args }, null, null);
+        defer resp.deinit();
+        try std.testing.expectEqual(case.expected, resp.decision);
+        try std.testing.expectEqual(case.failed, writer.failed_updates);
+        if (std.mem.eql(u8, case.id, "call_allow")) {
+            try std.testing.expect(std.mem.find(u8, writer.last_params, "\"name\":\"exa_search\"") != null);
+            try std.testing.expect(std.mem.find(u8, writer.last_params, "\"name\":\"web_search\"") == null);
+            try std.testing.expect(std.mem.find(u8, writer.last_params, "\"rawInput\":{\"limit\":10}") != null);
+            try std.testing.expect(std.mem.find(u8, writer.last_params, "\"allow_once\"") != null);
+            try std.testing.expect(std.mem.find(u8, writer.last_params, "\"reject_once\"") != null);
+            try std.testing.expect(std.mem.find(u8, writer.last_params, "\"allow_always\"") == null);
+        }
+    }
+    try std.testing.expect(state.active_session.?.cancel_flag.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
+}
+
+test "ACP host_permission_ask handles allow, deny, cancel, and pre-cancelled turns" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    var state = try testInitHostPermissionState(alloc, "[{\"name\":\"lookup\",\"description\":\"Lookup\",\"inputSchema\":{\"type\":\"object\"}}]");
+    defer state.deinit();
+    TestHostPermissionAsk.reset();
+    defer TestHostPermissionAsk.reset();
+
+    var writer: TestHostPermissionWriter = .{ .state = &state, .alloc = alloc };
+    state.writer = jsonrpc.Writer.initCallback(&writer, TestHostPermissionWriter.onFrame);
+    state.cfg.host_permission_ask = TestHostPermissionAsk.ask;
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    defer ctx.deinitPublishedToolCalls();
+
+    TestHostPermissionAsk.outcome = .allow_once;
+    var allowed = try requestAcpPermission(&ctx, std.testing.allocator, .{ .label = "run lookup" }, .{ .id = "wasm_allow", .name = "lookup", .arguments_json = "{}" }, null, null);
+    defer allowed.deinit();
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, allowed.decision);
+    try std.testing.expectEqual(@as(usize, 0), writer.failed_updates);
+    try std.testing.expectEqual(@as(usize, 1), TestHostPermissionAsk.calls);
+    try std.testing.expect(std.mem.find(u8, TestHostPermissionAsk.buf[0..TestHostPermissionAsk.len], "\"sessionId\":\"session_1\"") != null);
+    try std.testing.expect(std.mem.find(u8, TestHostPermissionAsk.buf[0..TestHostPermissionAsk.len], "\"allow_always\"") == null);
+
+    TestHostPermissionAsk.outcome = .deny;
+    var denied = try requestAcpPermission(&ctx, std.testing.allocator, .{ .label = "run lookup" }, .{ .id = "wasm_deny", .name = "lookup", .arguments_json = "{}" }, null, null);
+    defer denied.deinit();
+    try std.testing.expectEqual(types.ToolPermissionDecision.deny, denied.decision);
+    try std.testing.expectEqual(@as(usize, 1), writer.failed_updates);
+    try std.testing.expect(!state.active_session.?.cancel_flag.load(.seq_cst));
+    try std.testing.expect(!state.active_session.?.turn_cancel.load(.seq_cst));
+
+    try std.testing.expectError(error.PermissionPromptUnavailable, requestAcpPermission(&ctx, std.testing.allocator, .{ .label = "run bash" }, .{ .id = "wasm_non_host", .name = "bash", .arguments_json = "{}" }, null, null));
+    try std.testing.expectEqual(@as(usize, 2), TestHostPermissionAsk.calls);
+
+    TestHostPermissionAsk.outcome = .cancelled;
+    try std.testing.expectError(error.Cancelled, requestAcpPermission(&ctx, std.testing.allocator, .{ .label = "run lookup" }, .{ .id = "wasm_cancel", .name = "lookup", .arguments_json = "{}" }, null, null));
+    try std.testing.expect(state.active_session.?.cancel_flag.load(.seq_cst));
+    try std.testing.expect(state.active_session.?.turn_cancel.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 3), TestHostPermissionAsk.calls);
+
+    TestHostPermissionAsk.outcome = .allow_once;
+    try std.testing.expectError(error.Cancelled, requestAcpPermission(&ctx, std.testing.allocator, .{ .label = "run lookup" }, .{ .id = "wasm_precancel", .name = "lookup", .arguments_json = "{}" }, null, null));
+    try std.testing.expectEqual(@as(usize, 3), TestHostPermissionAsk.calls);
+    try std.testing.expectEqual(@as(usize, 1), writer.failed_updates);
+}
+
+test "ACP host tool permission fencing holds across seeded random outcomes and cancels" {
+    const native_replies = [_][]const u8{
+        TestHostPermissionWriter.allow_once,
+        TestHostPermissionWriter.reject_once,
+        TestHostPermissionWriter.allow_always,
+        TestHostPermissionWriter.cancelled,
+    };
+    const ask_outcomes = [_]host.HostPermissionOutcome{ .allow_once, .deny, .cancelled };
+    TestHostPermissionAsk.reset();
+    defer TestHostPermissionAsk.reset();
+
+    for ([_]u64{ 101, 2026, 424242, 999983 }) |seed| {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const alloc = arena_state.allocator();
+        var state = try testInitHostPermissionState(alloc, "[{\"name\":\"lookup\",\"description\":\"Lookup\",\"inputSchema\":{\"type\":\"object\"}}]");
+        defer state.deinit();
+        var writer: TestHostPermissionWriter = .{ .state = &state, .alloc = alloc };
+        state.writer = jsonrpc.Writer.initCallback(&writer, TestHostPermissionWriter.onFrame);
+        var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        defer ctx.deinitPublishedToolCalls();
+
+        var prng = std.Random.DefaultPrng.init(seed);
+        const random = prng.random();
+        for (0..64) |i| {
+            const use_ask_fn = random.boolean();
+            const pre_cancelled = random.boolean();
+            const cancel_first = random.boolean();
+            const session = &state.active_session.?;
+            session.cancel_flag.store(pre_cancelled, .seq_cst);
+            session.turn_cancel.store(pre_cancelled, .seq_cst);
+            TestHostPermissionAsk.cancel_session = null;
+
+            var expect_once = false;
+            var expect_ask_cancel = false;
+            if (use_ask_fn) {
+                const chosen = ask_outcomes[random.uintLessThan(usize, ask_outcomes.len)];
+                TestHostPermissionAsk.outcome = chosen;
+                TestHostPermissionAsk.cancel_session = if (cancel_first) session else null;
+                state.cfg.host_permission_ask = TestHostPermissionAsk.ask;
+                expect_ask_cancel = pre_cancelled or cancel_first or chosen == .cancelled;
+                expect_once = !expect_ask_cancel and chosen == .allow_once;
+            } else {
+                const idx = random.uintLessThan(usize, native_replies.len);
+                writer.result_raw = native_replies[idx];
+                writer.cancel_first = cancel_first;
+                writer.wrong_id_first = random.boolean();
+                state.cfg.host_permission_ask = null;
+                expect_once = !pre_cancelled and !cancel_first and idx == 0;
+            }
+
+            const call_id = try alloc.print("fuzz_{d}_{d}", .{ seed, i });
+            const res = requestAcpPermission(&ctx, alloc, .{ .label = "run lookup" }, .{ .id = call_id, .name = "lookup", .arguments_json = "{}" }, null, null);
+            if (expect_ask_cancel) {
+                try std.testing.expectError(error.Cancelled, res);
+            } else {
+                const got_once = if (res) |resp_val| blk: {
+                    var resp = resp_val;
+                    defer resp.deinit();
+                    break :blk resp.decision == .once;
+                } else |err| blk: {
+                    try std.testing.expectEqual(error.Cancelled, err);
+                    try std.testing.expect(!use_ask_fn);
+                    break :blk false;
+                };
+                try std.testing.expectEqual(expect_once, got_once);
+            }
+            try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
+        }
+    }
+}
+
+test "ResumeRerun enforces host_tool_permission before calling host tool" {
+    const alloc = std.testing.allocator;
+    const Writer = struct {
+        perm: TestHostPermissionWriter,
+        perm_requests: usize = 0,
+        tool_calls: usize = 0,
+
+        fn onFrame(raw: ?*anyopaque, bytes: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (std.mem.find(u8, bytes, "\"method\":\"session/request_permission\"") != null) {
+                self.perm_requests += 1;
+                return TestHostPermissionWriter.onFrame(&self.perm, bytes);
+            }
+            if (std.mem.find(u8, bytes, "\"method\":\"libfx/tool_call\"") != null) {
+                self.tool_calls += 1;
+                const state = self.perm.state;
+                const io = io_mod.getIo();
+                state.outbound_mutex.lockUncancelable(io);
+                defer state.outbound_mutex.unlock(io);
+                if (state.pending_outbound.getPtr(state.next_outbound_request_id - 1)) |pending| {
+                    if (pending.response == null) pending.response = .{ .result_json = try state.alloc.dupe(u8, "{\"content\":\"ok\"}") };
+                }
+                state.outbound_cond.broadcast(io);
+                return;
+            }
+            return TestHostPermissionWriter.onFrame(&self.perm, bytes);
+        }
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var state = try testInitHostPermissionState(arena, "[{\"name\":\"lookup\",\"description\":\"Lookup\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\"}}}}]");
+    defer state.deinit();
+    TestHostPermissionAsk.reset();
+    defer TestHostPermissionAsk.reset();
+
+    var writer: Writer = .{ .perm = .{ .state = &state, .alloc = arena, .capture_params = true } };
+    state.writer = jsonrpc.Writer.initCallback(&writer, Writer.onFrame);
+    var ctx = AcpContext{ .alloc = arena, .state = &state, .session_id = "session_1" };
+    defer ctx.deinitPublishedToolCalls();
+    const session = &state.active_session.?;
+
+    const runCase = struct {
+        fn go(c: *AcpContext, flag: *std.atomic.Value(bool), id: []const u8, name: []const u8, args: []const u8) !?tool_dispatch.ToolResult {
+            const ids = [_][]const u8{id};
+            const rerun: ResumeRerun = .{ .ctx = c, .cancel_flag = flag, .max_result_bytes = 1024, .call_ids = &ids };
+            return rerun.run(std.testing.allocator, .{ .id = id, .name = name, .arguments_json = args });
+        }
+    }.go;
+
+    // 1. allow_once executes once with schema-coerced rawInput and no allow_always.
+    state.host_tool_permission = true;
+    writer.perm.result_raw = TestHostPermissionWriter.allow_once;
+    const allowed = (try runCase(&ctx, &session.cancel_flag, "rr_allow", "lookup", "{\"limit\":\"5\"}")).?;
+    defer allowed.deinit(alloc);
+    try std.testing.expectEqualStrings("ok", allowed.success);
+    try std.testing.expectEqual(@as(usize, 1), writer.perm_requests);
+    try std.testing.expectEqual(@as(usize, 1), writer.tool_calls);
+    try std.testing.expectEqual(@as(usize, 0), writer.perm.failed_updates);
+    try std.testing.expect(std.mem.find(u8, writer.perm.last_params, "\"rawInput\":{\"limit\":5}") != null);
+    try std.testing.expect(std.mem.find(u8, writer.perm.last_params, "\"allow_always\"") == null);
+
+    // 2. reject_once and clamped allow_always skip execution and fail closed with one failed card.
+    for ([_]struct { id: []const u8, reply: []const u8 }{
+        .{ .id = "rr_reject", .reply = TestHostPermissionWriter.reject_once },
+        .{ .id = "rr_always", .reply = TestHostPermissionWriter.allow_always },
+    }) |case| {
+        writer.tool_calls = 0;
+        writer.perm_requests = 0;
+        writer.perm.failed_updates = 0;
+        writer.perm.result_raw = case.reply;
+        const denied = (try runCase(&ctx, &session.cancel_flag, case.id, "lookup", "{}")).?;
+        defer denied.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), writer.perm_requests);
+        try std.testing.expectEqual(@as(usize, 0), writer.tool_calls);
+        try std.testing.expectEqual(@as(usize, 1), writer.perm.failed_updates);
+        try std.testing.expect(std.mem.find(u8, denied.failure, "tool_permission_denied") != null);
+        try std.testing.expect(std.mem.find(u8, denied.failure, "user_denied") != null);
+    }
+
+    // 3. Invalid arguments JSON fails closed without invoking the tool.
+    writer.tool_calls = 0;
+    writer.perm.failed_updates = 0;
+    const bad_args = (try runCase(&ctx, &session.cancel_flag, "rr_bad_json", "lookup", "{bad")).?;
+    defer bad_args.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), writer.tool_calls);
+    try std.testing.expectEqual(@as(usize, 1), writer.perm.failed_updates);
+    try std.testing.expect(std.mem.find(u8, bad_args.failure, "tool_permission_denied") != null);
+    try std.testing.expect(std.mem.find(u8, bad_args.failure, "permission_required") != null);
+
+    // 4. host_permission_ask covers allow_once, deny, cancelled, and PermissionPromptUnavailable.
+    state.cfg.host_permission_ask = TestHostPermissionAsk.ask;
+    writer.tool_calls = 0;
+    writer.perm.failed_updates = 0;
+    TestHostPermissionAsk.outcome = .allow_once;
+    const wasm_ok = (try runCase(&ctx, &session.cancel_flag, "rr_w_allow", "lookup", "{}")).?;
+    defer wasm_ok.deinit(alloc);
+    try std.testing.expectEqualStrings("ok", wasm_ok.success);
+    try std.testing.expectEqual(@as(usize, 1), writer.tool_calls);
+
+    writer.tool_calls = 0;
+    writer.perm.failed_updates = 0;
+    TestHostPermissionAsk.outcome = .deny;
+    const wasm_deny = (try runCase(&ctx, &session.cancel_flag, "rr_w_deny", "lookup", "{}")).?;
+    defer wasm_deny.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), writer.tool_calls);
+    try std.testing.expectEqual(@as(usize, 1), writer.perm.failed_updates);
+    try std.testing.expect(std.mem.find(u8, wasm_deny.failure, "user_denied") != null);
+
+    writer.tool_calls = 0;
+    writer.perm.failed_updates = 0;
+    const unavail = (try runCase(&ctx, &session.cancel_flag, "rr_w_nonhost", "bash", "{}")).?;
+    defer unavail.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), writer.tool_calls);
+    try std.testing.expectEqual(@as(usize, 1), writer.perm.failed_updates);
+    try std.testing.expect(std.mem.find(u8, unavail.failure, "permission_required") != null);
+
+    writer.tool_calls = 0;
+    writer.perm.failed_updates = 0;
+    TestHostPermissionAsk.outcome = .cancelled;
+    try std.testing.expectEqual(@as(?tool_dispatch.ToolResult, null), try runCase(&ctx, &session.cancel_flag, "rr_w_cancel", "lookup", "{}"));
+    try std.testing.expectEqual(@as(usize, 0), writer.tool_calls);
+    try std.testing.expectEqual(@as(usize, 0), writer.perm.failed_updates);
+    try std.testing.expect(session.cancel_flag.load(.seq_cst));
+    state.cfg.host_permission_ask = null;
+
+    // 5. Native cancel while awaiting permission returns null without calling tool or failing card.
+    session.cancel_flag.store(false, .seq_cst);
+    session.turn_cancel.store(false, .seq_cst);
+    writer.tool_calls = 0;
+    writer.perm.failed_updates = 0;
+    writer.perm.cancel_first = true;
+    writer.perm.result_raw = TestHostPermissionWriter.allow_once;
+    try std.testing.expectEqual(@as(?tool_dispatch.ToolResult, null), try runCase(&ctx, &session.cancel_flag, "rr_n_cancel", "lookup", "{}"));
+    try std.testing.expectEqual(@as(usize, 0), writer.tool_calls);
+    try std.testing.expectEqual(@as(usize, 0), writer.perm.failed_updates);
+    writer.perm.cancel_first = false;
+
+    // 6. Pre-cancelled cancel_flag returns null before asking.
+    session.cancel_flag.store(false, .seq_cst);
+    session.turn_cancel.store(false, .seq_cst);
+    writer.perm_requests = 0;
+    writer.tool_calls = 0;
+    var separate_cancel = std.atomic.Value(bool).init(true);
+    try std.testing.expectEqual(@as(?tool_dispatch.ToolResult, null), try runCase(&ctx, &separate_cancel, "rr_pre_cancel", "lookup", "{}"));
+    try std.testing.expectEqual(@as(usize, 0), writer.perm_requests);
+    try std.testing.expectEqual(@as(usize, 0), writer.tool_calls);
+
+    // 7. host_tool_permission = false executes without asking.
+    state.host_tool_permission = false;
+    writer.perm_requests = 0;
+    writer.tool_calls = 0;
+    const unprompted = (try runCase(&ctx, &session.cancel_flag, "rr_off", "lookup", "{}")).?;
+    defer unprompted.deinit(alloc);
+    try std.testing.expectEqualStrings("ok", unprompted.success);
+    try std.testing.expectEqual(@as(usize, 0), writer.perm_requests);
+    try std.testing.expectEqual(@as(usize, 1), writer.tool_calls);
     try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
 }
 
@@ -5294,16 +5704,29 @@ fn askAcpPermission(
     asked_call: ToolCall,
     bridge: ?*BridgeTurnAsker,
 ) anyerror!permission_request.OwnedPermissionResponse {
-    var validated_arguments: std.Io.Writer.Allocating = .init(alloc);
-    defer mem_utils.deinit_writer_allocating(&validated_arguments);
-    try writeValidatedToolArguments(alloc, &validated_arguments.writer, asked_call.arguments_json);
-
     var pending_arena = std.heap.ArenaAllocator.init(alloc);
     defer mem_utils.deinit_arena_ref(&pending_arena);
+    const is_host_tool = (comptime std_builtin.is_test or build_options.libfx_kernel) and
+        ctx.state.host_tools.toolSet().registry.isHostTool(asked_call.name);
+    const raw_arguments = if (is_host_tool)
+        try hostToolArguments(pending_arena.allocator(), ctx.state.host_tools.dynamic_tools, asked_call.name, asked_call.arguments_json)
+    else
+        asked_call.arguments_json;
+
+    var validated_arguments: std.Io.Writer.Allocating = .init(alloc);
+    defer mem_utils.deinit_writer_allocating(&validated_arguments);
+    try writeValidatedToolArguments(alloc, &validated_arguments.writer, raw_arguments);
+
     // A request asks again in each turn until one answers, so each turn's
     // card has its own id.
     var call = asked_call;
     if (bridge) |asker| call.id = try pending_arena.allocator().print("{s}-turn-{d}", .{ asked_call.id, asker.turn });
+
+    const host_ask: ?*const fn ([]const u8) host.HostPermissionOutcome = if (comptime std_builtin.is_test or (host_target.is_wasm and build_options.libfx_kernel))
+        if (bridge == null) ctx.state.cfg.host_permission_ask else null
+    else
+        null;
+    if (host_ask != null and !is_host_tool) return error.PermissionPromptUnavailable;
 
     prompt_test_controls.pauseBeforePermissionInsert();
     if (server.outboundClosedOrCancelled(ctx.state)) return error.Cancelled;
@@ -5311,22 +5734,20 @@ fn askAcpPermission(
     // Until the client has the question, a turn end waits to take it back.
     var question_started = bridge != null;
     defer if (question_started) bridge.?.lease.questionShown();
-    const begun = if (bridge != null) server.beginBridgePermissionRequest(ctx.state) else server.beginPermissionRequest(ctx.state);
-    const request_id = begun orelse
-        return if (server.outboundClosedOrCancelled(ctx.state))
-            error.Cancelled
-        else
-            error.PermissionRequestAlreadyPending;
-    errdefer {
-        server.cancelPermissionRequest(ctx.state, request_id);
-        _ = server.awaitPermissionDecision(ctx.state, request_id);
-    }
+    const request_id: ?u64 = if (host_ask != null) null else blk: {
+        const begun = if (bridge != null) server.beginBridgePermissionRequest(ctx.state) else server.beginPermissionRequest(ctx.state);
+        break :blk begun orelse return if (server.outboundClosedOrCancelled(ctx.state)) error.Cancelled else error.PermissionRequestAlreadyPending;
+    };
+    errdefer if (request_id) |id| {
+        server.cancelPermissionRequest(ctx.state, id);
+        _ = server.awaitPermissionDecision(ctx.state, id);
+    };
 
     // A card the call already has (a shell call's) is finished by that
     // call's own transport; a card this check creates is finished here, with
     // the answer.
     const had_card = ctx.hasPublishedToolCall(call.id);
-    const for_subagent = subagentCardAgent(call.id) != null;
+    const for_subagent = host_ask == null and subagentCardAgent(call.id) != null;
     const tool_call_id = try ctx.sendToolCallPending(pending_arena.allocator(), call);
 
     var params: std.Io.Writer.Allocating = .init(alloc);
@@ -5336,7 +5757,7 @@ fn askAcpPermission(
     try params.writer.writeAll(",\"toolCall\":{\"toolCallId\":");
     try jsonrpc.writeJsonStr(tool_call_id, &params.writer);
     try params.writer.writeAll(",\"name\":");
-    try jsonrpc.writeJsonStr(acpToolName(call.name), &params.writer);
+    try jsonrpc.writeJsonStr(if (is_host_tool) call.name else acpToolName(call.name), &params.writer);
     try params.writer.writeAll(",\"title\":");
     try jsonrpc.writeJsonStr(request.label, &params.writer);
     try params.writer.writeAll(",\"kind\":");
@@ -5352,22 +5773,29 @@ fn askAcpPermission(
     try params.writer.writeAll("},\"options\":[");
     try writePermissionOption(&params.writer, "allow_once", "Allow once", "allow_once");
     try params.writer.writeByte(',');
-    try writePermissionOption(&params.writer, "allow_always", "Allow for this session", "allow_always");
-    try params.writer.writeByte(',');
+    if (!is_host_tool) {
+        try writePermissionOption(&params.writer, "allow_always", "Allow for this session", "allow_always");
+        try params.writer.writeByte(',');
+    }
     try writePermissionOption(&params.writer, "reject_once", "Reject", "reject_once");
     try params.writer.writeAll("]}");
 
-    try ctx.state.writer.writeRequest(
-        alloc,
-        .{ .integer = @intCast(request_id) },
-        "session/request_permission",
-        params.writer.buffered(),
-    );
-    if (question_started) {
-        question_started = false;
-        bridge.?.lease.questionShown();
-    }
-    const decision = server.awaitPermissionDecision(ctx.state, request_id);
+    const decision: types.ToolPermissionDecision = if (host_ask) |ask_fn| blk: {
+        const outcome = ask_fn(params.writer.buffered());
+        if (outcome == .cancelled or server.outboundClosedOrCancelled(ctx.state)) {
+            if (outcome == .cancelled) hearHostUserCancel(ctx.state);
+            return error.Cancelled;
+        }
+        break :blk if (outcome == .allow_once) types.ToolPermissionDecision.once else .deny;
+    } else blk: {
+        try ctx.state.writer.writeRequest(alloc, .{ .integer = @intCast(request_id.?) }, "session/request_permission", params.writer.buffered());
+        if (question_started) {
+            question_started = false;
+            bridge.?.lease.questionShown();
+        }
+        const raw_decision = server.awaitPermissionDecision(ctx.state, request_id.?);
+        break :blk if (is_host_tool and raw_decision == .always) .deny else raw_decision;
+    };
     if (bridge) |asker| if (!had_card) {
         // A failed update costs only the card's status, as below.
         const finished = switch (decision) {
@@ -5388,6 +5816,10 @@ fn askAcpPermission(
             else => ctx.sendToolCallError(tool_call_id, "The parent's check refused this call.") catch |err|
                 debug_trace.logf("acp", "approval check card not failed call_id={s} err={t}", .{ tool_call_id, err }),
         }
+    }
+    if (is_host_tool and decision.isDenied() and (had_card or (bridge == null and !for_subagent)) and !server.outboundClosedOrCancelled(ctx.state)) {
+        ctx.sendToolCallError(tool_call_id, "Permission denied") catch |err|
+            debug_trace.logf("acp", "host tool approval card not failed call_id={s} err={t}", .{ tool_call_id, err });
     }
     return permission_request.OwnedPermissionResponse.init(alloc, decision, null);
 }
@@ -6268,7 +6700,7 @@ fn sessionChildCapability(session: *server.ActiveSessionState) ?*session_child_s
 var test_commit_failures = std.atomic.Value(u32).init(0);
 
 fn testCommitFails() bool {
-    if (comptime host_target.is_wasm or @import("build_options").libfx) return false;
+    if (comptime host_target.is_wasm or build_options.libfx) return false;
     const raw = io_mod.getenv("FX_TEST_ACP_COMMIT_FAIL") orelse return false;
     const limit = std.fmt.parseInt(u32, raw, 10) catch return false;
     return test_commit_failures.fetchAdd(1, .seq_cst) < limit;

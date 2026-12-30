@@ -126,6 +126,7 @@ pub const Input = struct {
     worker: *WorkerRuntime,
     mcp_review_schema_json: ?[]const u8 = null,
     permission_prompter: ?permission_prompter.Prompter = null,
+    ask_host_tools: bool = false,
     advertised_dynamic_tool_names: []const []const u8,
     mcp_runtime: tool_mcp_runtime.RuntimeCapabilities,
     auto_classifier: permission_auto_classifier.Classifier = .disabled(),
@@ -2822,8 +2823,11 @@ noinline fn requestPermissionOutcomeResolvedInner(input: Input, arena: Allocator
         null;
     // A PreToolUse hook's answer for this call; `none` when no hook answered.
     const hook_permission = hookPermissionOf(input);
-    // Full access approves without asking, unless a hook asks for a person.
-    if (permission_mode == .yolo and hook_permission != .ask) {
+    const host_tool_asks = (comptime builtin.is_test or build_options.libfx_kernel) and
+        input.ask_host_tools and
+        input.tool_registry.isHostTool(call.name);
+    // Full access approves without asking, unless a hook or host tool asks for a person.
+    if (permission_mode == .yolo and hook_permission != .ask and !host_tool_asks) {
         return bindVisionPathExecutionAuthority(try permissionOutcomeForDecision(
             input,
             arena,
@@ -2953,10 +2957,10 @@ noinline fn requestPermissionOutcomeResolvedInner(input: Input, arena: Allocator
                 .denial_reason = .policy_denied,
             },
             .allow => {
-                // A hook that asks for a person overrides a saved approval,
+                // A hook or host tool that asks for a person overrides a saved approval,
                 // and a reload reads startup files the approval did not see,
                 // as for a grant (`grants_apply`).
-                if (hook_permission != .ask and grants_apply) return bindVisionPathExecutionAuthority(
+                if (hook_permission != .ask and !host_tool_asks and grants_apply) return bindVisionPathExecutionAuthority(
                     try permissionOutcomeForDecision(
                         input,
                         arena,
@@ -2971,8 +2975,8 @@ noinline fn requestPermissionOutcomeResolvedInner(input: Input, arena: Allocator
         };
     }
 
-    // A hook that asks for a person prompts the way a configured ask does.
-    if (hook_permission == .ask and !exact_all_matched) configured_ask = true;
+    // A hook or host tool that asks for a person prompts the way a configured ask does.
+    if ((host_tool_asks or hook_permission == .ask) and !exact_all_matched) configured_ask = true;
 
     if (configured_ask) {
         if (input.permission_prompter == null) return .{
@@ -7901,6 +7905,158 @@ test "file mutation decode steps aside for a host tool reusing a reserved name" 
         .arguments_json = "{\"path\":\"note.txt\",\"content\":\"hi\"}",
     }, .{ .tool_registry = .{ .tools = tools[0..] }, .workspace_root = "/tmp" });
     try std.testing.expect(exec_host == .not_file_mutation);
+}
+
+fn testHostTool(name: []const u8, provider_executed: bool) tool_dispatch.Tool {
+    const Hooks = struct {
+        fn decode(_: tool_dispatch.DispatchContext, _: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
+            return error.InvalidToolArguments;
+        }
+        fn call(_: tool_dispatch.DispatchContext, _: tool_dispatch.ToolInput) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+            return error.InvalidToolArguments;
+        }
+        fn readsOnly(_: tool_dispatch.ToolInput) bool {
+            return false;
+        }
+    };
+    return .{
+        .name = name,
+        .description = "",
+        .model_schema = .{ .name = name, .description = "" },
+        .model_visible = false,
+        .provider_executed = provider_executed,
+        .executor_kind = .host,
+        .activity_kind = .command,
+        .action_label = "Running",
+        .completed_action_label = "Ran",
+        .decode = Hooks.decode,
+        .call = Hooks.call,
+        .reads_only_fn = Hooks.readsOnly,
+    };
+}
+
+test "ask_host_tools prompts fail-closed across modes and skips provider-executed tools" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+
+    const tools = [_]tool_dispatch.Tool{ testHostTool("lookup", false), testHostTool("web_search", true) };
+    const call: ToolCall = .{ .id = "host-1", .name = "lookup", .arguments_json = "{}" };
+    const provider_call: ToolCall = .{ .id = "prov-1", .name = "web_search", .arguments_json = "{}" };
+
+    var prompter = RecordingPrompter{ .decision = .once };
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.tool_registry = .{ .tools = tools[0..] };
+    input.permission_prompter = prompter.prompter();
+
+    for ([_]PermissionMode{ .auto, .ask }) |mode| {
+        try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, call, mode, &.{})).decision);
+    }
+    input.ask_host_tools = true;
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, provider_call, .auto, &.{})).decision);
+    try std.testing.expectEqual(@as(usize, 0), prompter.calls);
+
+    var allow_rules = [_]types.PermissionRule{.{ .permission = @constCast("*"), .pattern = @constCast("*"), .action = .allow }};
+    const grants = [_]PermissionGrant{.{ .shell_epoch = 0, .tool_name = @constCast("lookup"), .target_path = @constCast("lookup") }};
+    var empty_state: session_permission_state.State = .{};
+    defer empty_state.deinit(alloc);
+    var applied = try session_permission_state.apply(alloc, empty_state, .{ .set = .{
+        .key = try permissionStateKeyForCall(input, arena, call),
+        .display_identity = "lookup",
+        .decision = .allow,
+        .expected_generation = null,
+    } });
+    var saved_allow = applied.takeApplied() orelse return error.TestExpectedAppliedState;
+    defer saved_allow.deinit(alloc);
+    input.permission_rules = .{ .rules = &allow_rules };
+    input.session_permission_state = &saved_allow;
+    input.permission_review_turn.?.hook_permission = .allow;
+
+    for ([_]PermissionMode{ .auto, .ask, .yolo }) |mode| {
+        const before = prompter.calls;
+        const allowed = try requestPermissionOutcome(input, arena, call, mode, &grants);
+        try std.testing.expectEqual(ToolPermissionDecision.once, allowed.decision);
+        try std.testing.expect(allowed.denial_reason != .review_unavailable);
+        try std.testing.expectEqual(before + 1, prompter.calls);
+    }
+    input.permission_prompter = null;
+    for ([_]PermissionMode{ .auto, .ask, .yolo }) |mode| {
+        const required = try requestPermissionOutcome(input, arena, call, mode, &grants);
+        try std.testing.expectEqual(ToolPermissionDecision.permission_required, required.decision);
+        try std.testing.expect(required.denial_reason != .review_unavailable);
+    }
+
+    prompter.decision = .deny;
+    input.permission_prompter = prompter.prompter();
+    const denied = try requestPermissionOutcome(input, arena, call, .yolo, &grants);
+    try std.testing.expectEqual(ToolPermissionDecision.deny, denied.decision);
+    try std.testing.expectEqual(@as(?types.ToolPermissionDenialReason, .user_denied), denied.denial_reason);
+
+    prompter.fail_with = error.Cancelled;
+    try std.testing.expectError(error.Cancelled, requestPermissionOutcome(input, arena, call, .auto, &grants));
+    prompter.fail_with = null;
+
+    var deny_rules = [_]types.PermissionRule{.{ .permission = @constCast("lookup"), .pattern = @constCast("*"), .action = .deny }};
+    input.permission_rules = .{ .rules = &deny_rules };
+    const before_deny = prompter.calls;
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, (try requestPermissionOutcome(input, arena, call, .auto, &grants)).decision);
+    try std.testing.expectEqual(before_deny, prompter.calls);
+}
+
+test "ask_host_tools invariant holds across seeded random modes and prompter replies" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+
+    const tools = [_]tool_dispatch.Tool{testHostTool("lookup", false)};
+    const call: ToolCall = .{ .id = "host-fuzz", .name = "lookup", .arguments_json = "{}" };
+    const modes = [_]PermissionMode{ .auto, .ask, .yolo };
+    const Reply = enum { once, deny, cancelled };
+    const replies = [_]Reply{ .once, .deny, .cancelled };
+
+    for ([_]u64{ 101, 2026, 424242, 999983 }) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const random = prng.random();
+        for (0..128) |_| {
+            _ = arena_state.reset(.retain_capacity);
+            const ask_host_tools = random.boolean();
+            const mode = modes[random.uintLessThan(usize, modes.len)];
+            const has_prompter = random.boolean();
+            const reply = replies[random.uintLessThan(usize, replies.len)];
+
+            var prompter = RecordingPrompter{
+                .decision = if (reply == .deny) .deny else .once,
+                .fail_with = if (reply == .cancelled) error.Cancelled else null,
+            };
+            var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+            input.tool_registry = .{ .tools = tools[0..] };
+            input.ask_host_tools = ask_host_tools;
+            input.permission_prompter = if (has_prompter) prompter.prompter() else null;
+
+            const result = requestPermissionOutcome(input, arena_state.allocator(), call, mode, &.{});
+            if (ask_host_tools and has_prompter and reply == .cancelled) {
+                try std.testing.expectError(error.Cancelled, result);
+                try std.testing.expectEqual(@as(usize, 1), prompter.calls);
+                continue;
+            }
+            const outcome = try result;
+            try std.testing.expect(outcome.denial_reason != .review_unavailable);
+            const expect_once = !ask_host_tools or (has_prompter and reply == .once);
+            try std.testing.expectEqual(expect_once, outcome.decision == .once);
+            if (!ask_host_tools) {
+                try std.testing.expectEqual(@as(usize, 0), prompter.calls);
+            } else if (!has_prompter) {
+                try std.testing.expectEqual(ToolPermissionDecision.permission_required, outcome.decision);
+            } else {
+                try std.testing.expectEqual(@as(usize, 1), prompter.calls);
+            }
+        }
+    }
 }
 
 test "file mutation decode rejects a registered tool that is not a mutation" {

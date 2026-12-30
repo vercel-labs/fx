@@ -1,4 +1,5 @@
 const std = @import("std");
+const host = @import("host.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const tool_content = @import("../tooling/tool_content.zig");
 const image_data = @import("../images/image_data.zig");
@@ -20,6 +21,17 @@ extern "fx" fn fx_host_tool_call(
 
 extern "fx" fn fx_host_tool_result_read(offset: usize, ptr: [*]u8, cap: usize) i32;
 extern "fx" fn fx_host_tool_result_release() void;
+/// Resolves to 1 for allow once, -1 for cancelled, and 0 (or any other value)
+/// for deny.
+extern "fx" fn fx_permission_ask(params_ptr: [*]const u8, params_len: usize) i32;
+
+pub fn askPermission(params_json: []const u8) host.HostPermissionOutcome {
+    return switch (fx_permission_ask(params_json.ptr, params_json.len)) {
+        1 => .allow_once,
+        -1 => .cancelled,
+        else => .deny,
+    };
+}
 
 var provider_context: u8 = 0;
 

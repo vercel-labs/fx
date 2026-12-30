@@ -92,7 +92,7 @@ for (const cancelAt of ["permission.request", "permission.resolve"]) {
   const agent = await createFxEngine({
     apiKey: "callback-fixture", runtimeFactory: () => runtime,
     onEvent(event) { if (event.type === cancelAt) turn.cancel(); },
-    onPermission() { permissionCalls++; return "allow-once"; },
+    onPermission() { permissionCalls++; return "allow_once"; },
   });
   turn = agent.prompt("permission callback");
   assert.equal((await turn.result).stopReason, "cancelled");
