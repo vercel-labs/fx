@@ -1742,7 +1742,7 @@ pub fn Runtime(comptime App: type) type {
         noinline fn beginPendingLiveSessionTarget(app: *App, agent: *AppAgent, policy: BackgroundSessionPolicy, target: session_persistence.PendingLiveSessionTarget) void {
             if (agent.session_persistence.pending_live_session_target != .picked_resume or target != .picked_resume) discardPendingTarget(app, agent, "superseded");
             _ = takeSwitchHolds(app, agent);
-            if (agent.session_persistence.pending_live_session_policy == null) agent.session_persistence.pending_live_session_wait = .{ .worker = operation_control.monotonicMillis(io_mod.getIo()) };
+            if (!isWaitingOnWorker(agent)) agent.session_persistence.pending_live_session_wait = .{ .worker = operation_control.monotonicMillis(io_mod.getIo()) };
             agent.session_persistence.pending_live_session_policy = policy;
             agent.session_persistence.pending_live_session_target = target;
             if (comptime @hasDecl(@TypeOf(agent.worker), "cancelActiveWork")) agent.worker.cancelActiveWork() else agent.worker.requestCancel();
@@ -1945,9 +1945,9 @@ pub fn Runtime(comptime App: type) type {
                         if (target != .fresh) {
                             agent.session_persistence.pending_live_session_wait = null;
                             agent.session_persistence.pending_live_session_target = .fresh;
-                            defer releaseLiveSessionTransitionHold(app, agent);
+                            defer if (agent.session_persistence.pending_live_session_policy == null) releaseLiveSessionTransitionHold(app, agent);
                             if (target == .picked_resume) {
-                                if (agent.session_persistence.session_picker_open.completed()) |task| installDetached(app, agent, if (task.replay) |r| @ptrCast(@alignCast(r.state)) else null);
+                                try pollSessionPickerOpen(app, agent);
                             } else {
                                 agent.session_persistence.fork_menu.close(app.alloc);
                                 agent.session_persistence.fork_menu = target.fork.menu;
@@ -21744,6 +21744,43 @@ test "fork and resume defer while processing, apply on settle, and cancel on Esc
     try std.testing.expect(agent.session_persistence.pending_live_session_policy == null);
     try std.testing.expectEqualStrings(older_id, agent.session_persistence.v2.?.id());
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+
+    // Replacing a deferred picker open with a failed open settles via planDone instead of unwrapping resumed.?.
+    agent.worker.worker_processing = true;
+    const req_ok = try session_persistence.SessionPickerOpen.Request.init(forked_id, paths.workspace);
+    _ = try agent.session_persistence.session_picker_open.enter(v2_store, req_ok);
+    while (agent.session_persistence.session_picker_open.completed() == null) try std.Thread.yield();
+    try rt.pollSessionPickerOpen(&app, agent);
+    try std.testing.expect(agent.session_persistence.pending_live_session_target == .picked_resume);
+    agent.session_persistence.session_picker_open.cancel("picker_closed");
+    const req_bad = try session_persistence.SessionPickerOpen.Request.init("missing-session-id", paths.workspace);
+    _ = try agent.session_persistence.session_picker_open.enter(v2_store, req_bad);
+    while (agent.session_persistence.session_picker_open.completed() == null) try std.Thread.yield();
+    agent.worker.worker_processing = false;
+    try rt.settlePendingLiveSessionTransition(&app, agent);
+    try std.testing.expect(agent.session_persistence.pending_live_session_policy == null);
+    try std.testing.expect(agent.session_persistence.session_picker_open.task == null);
+    try std.testing.expectEqualStrings(older_id, agent.session_persistence.v2.?.id());
+
+    // Deferring over a stale .geometry wait switches to .worker, and /new supersedes a pending fork without leaking.
+    try rt.openForkMenu(&app, agent);
+    agent.session_persistence.pending_live_session_policy = .carry_forward;
+    agent.session_persistence.pending_live_session_wait = .{ .geometry = 1 };
+    agent.worker.worker_processing = true;
+    const out_geo = try rt.submitForkMenu(&app, agent, null);
+    if (out_geo == .before_prompt) alloc.free(out_geo.before_prompt);
+    try std.testing.expect(rt.isWaitingOnWorker(agent));
+    const worker_wait = agent.session_persistence.pending_live_session_wait;
+    rt.beginPendingLiveSessionTarget(&app, agent, .stop_forget, .picked_resume);
+    try std.testing.expectEqual(worker_wait, agent.session_persistence.pending_live_session_wait);
+    try rt.openForkMenu(&app, agent);
+    const out_new = try rt.submitForkMenu(&app, agent, null);
+    if (out_new == .before_prompt) alloc.free(out_new.before_prompt);
+    try std.testing.expect(agent.session_persistence.pending_live_session_target == .fork);
+    try rt.newSession(&app, agent);
+    try std.testing.expect(agent.session_persistence.pending_live_session_target == .fresh);
+    try rt.cancelPendingLiveSessionForEscape(&app, agent);
+    agent.worker.worker_processing = false;
 
     // Leaving a deferred fork pending across Persistence.deinit frees its captured menu.
     try rt.openForkMenu(&app, agent);
