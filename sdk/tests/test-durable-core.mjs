@@ -8769,6 +8769,233 @@ if (durabilityKind === "memory") {
   });
 }
 
+test("post-write fence falls back on hasMore, lazy payloads, and slot gaps", async () => {
+  const ev = (n) => `evnt_${String(n).padStart(26, "0")}`;
+  const logEv = (n, entry) => ({ eventId: ev(n), eventType: "step_created", eventData: { stepName: "fx.log", input: encoder.encode(JSON.stringify(entry)) } });
+  const rival = (a = "3") => ({ k: "lease", a, holder: "wkr_rival", epoch: 1, expiresAt: Date.now() + 60_000 });
+  const note = (n) => ({ k: "note", n });
+  const ours = (a = "3") => ({ k: "lease", a, holder: "wkr_ours", epoch: 1, expiresAt: Date.now() + 60_000 });
+  let caseId = 0;
+  const runCase = async ({ a = "3", createResult, listEvents }) => {
+    let listCalls = 0;
+    let lastParams = null;
+    const fakeWorld = {
+      events: {
+        async create(_runId, event) {
+          if (event.eventType === "run_created") return { event: { eventId: ev(1) } };
+          if (event.eventType === "run_started") return { event: { eventId: ev(2) } };
+          return createResult;
+        },
+        async list(params) {
+          listCalls += 1;
+          lastParams = params;
+          return { data: listEvents, hasMore: false, cursor: null };
+        },
+      },
+      streams: {},
+      createQueueHandler: (_prefix, fn) => fn,
+      registerHandler: () => {},
+    };
+    const agent = createAgent({ durability: world(() => fakeWorld, { name: "fence", store: `fence-case-${++caseId}` }) });
+    try {
+      const log = await agent[Symbol.for("libfx.durableInternals")].openLog("wrun_0123456789");
+      try {
+        return { value: await log.append(ours(a)), error: null, listCalls, lastParams };
+      } catch (error) {
+        return { value: null, error, listCalls, lastParams };
+      }
+    } finally {
+      await agent.close();
+    }
+  };
+
+  // Truncated page (hasMore: true) hides a rival.
+  const truncated = await runCase({
+    createResult: { event: { eventId: ev(5) }, events: [], hasMore: true },
+    listEvents: [logEv(5, ours()), logEv(4, rival())],
+  });
+  assert.equal(truncated.error?.code, "FX_FENCED", "hasMore with empty events must fall back and fence");
+  assert.equal(truncated.listCalls, 1);
+  assert.equal(truncated.lastParams?.resolveData, "all");
+
+  // hasMore: true still falls back even when a slot count matches.
+  const truncatedFull = await runCase({
+    createResult: { event: { eventId: ev(5) }, events: [logEv(4, note(1))], hasMore: true },
+    listEvents: [logEv(5, ours()), logEv(4, rival())],
+  });
+  assert.equal(truncatedFull.error?.code, "FX_FENCED", "hasMore must not trust reported events");
+  assert.equal(truncatedFull.listCalls, 1);
+
+  // Lazy/unresolved fx.log payload hides a rival.
+  const lazy = await runCase({
+    createResult: {
+      event: { eventId: ev(5) },
+      events: [{ eventId: ev(4), eventType: "step_created", eventData: { stepName: "fx.log", input: { $ref: "blob_4" } } }],
+      hasMore: false,
+    },
+    listEvents: [logEv(5, ours()), logEv(4, rival())],
+  });
+  assert.equal(lazy.error?.code, "FX_FENCED", "lazy payload must fall back and fence");
+  assert.equal(lazy.listCalls, 1);
+  assert.equal(lazy.lastParams?.resolveData, "all");
+
+  // Slot gap (missing slot 4 between after=3 and slot=6).
+  const gap = await runCase({
+    createResult: { event: { eventId: ev(6) }, events: [logEv(5, note(1))], hasMore: false },
+    listEvents: [logEv(6, ours()), logEv(5, note(1)), logEv(4, rival())],
+  });
+  assert.equal(gap.error?.code, "FX_FENCED", "missing slot must fall back and fence");
+  assert.equal(gap.listCalls, 1);
+
+  // Duplicate slot cannot mask a missing slot.
+  const dup = await runCase({
+    createResult: { event: { eventId: ev(6) }, events: [logEv(5, note(1)), logEv(5, note(1))], hasMore: false },
+    listEvents: [logEv(6, ours()), logEv(5, note(1)), logEv(4, rival())],
+  });
+  assert.equal(dup.error?.code, "FX_FENCED", "duplicate slot must not mask a gap");
+  assert.equal(dup.listCalls, 1);
+
+  // Out-of-range slots (after and slot itself) cannot mask a missing slot.
+  const edges = await runCase({
+    createResult: { event: { eventId: ev(5) }, events: [logEv(3, note(0)), logEv(5, ours())], hasMore: false },
+    listEvents: [logEv(5, ours()), logEv(4, rival())],
+  });
+  assert.equal(edges.error?.code, "FX_FENCED", "boundary slots must not mask a gap");
+  assert.equal(edges.listCalls, 1);
+
+  // Complete, resolved events avoid an extra events.list call.
+  const complete = await runCase({
+    createResult: { event: { eventId: ev(6) }, events: [{ eventId: ev(4), eventType: "run_started" }, logEv(5, note(1))] },
+    listEvents: [],
+  });
+  assert.equal(complete.error, null);
+  assert.equal(complete.value, "6");
+  assert.equal(complete.listCalls, 0, "complete resolved events must not trigger events.list");
+
+  // Rival already present alongside hasMore: true throws without listing.
+  const rivalFirst = await runCase({
+    createResult: { event: { eventId: ev(5) }, events: [logEv(4, rival())], hasMore: true },
+    listEvents: [],
+  });
+  assert.equal(rivalFirst.error?.code, "FX_FENCED");
+  assert.equal(rivalFirst.listCalls, 0, "visible rival with hasMore must fence immediately");
+});
+
+test("a closed owned World rejects a late delivery when its queue is durable", async () => {
+  for (const queueDurable of [true, false]) {
+    let registered = null;
+    const fakeWorld = {
+      events: { create: async () => ({}), list: async () => ({ data: [], hasMore: false }) },
+      streams: {},
+      createQueueHandler: (_prefix, fn) => fn,
+      registerHandler: (_prefix, fn) => { registered = fn; },
+    };
+    const agent = createAgent({ durability: world(() => fakeWorld, { name: "owned-close", store: `owned-close-${queueDurable}`, queueDurable }) });
+    const sid = await agent.newSessionId();
+    await agent.close();
+    const payload = { runId: sid, input: { type: "prompt", messageId: "m-late", sessionId: sid, agent: "default" } };
+    const meta = { queueName: "__libfx_wkf_workflow_session", messageId: "q-late", attempt: 1 };
+    if (queueDurable) {
+      await assert.rejects(() => registered(payload, meta), /no libfx agent is listening/);
+    } else {
+      assert.equal(await registered(payload, meta), undefined);
+    }
+  }
+});
+
+test("agent.close() unlistens before draining active work and refuses late deliveries", async () => {
+  for (const { queueDurable, owned, rejects } of [
+    { queueDurable: true, owned: true, rejects: true },
+    { queueDurable: false, owned: true, rejects: false },
+    { queueDurable: false, owned: false, rejects: true },
+  ]) {
+    const base = memory();
+    let unlistened = 0;
+    let lateSessionOpens = 0;
+    let savedListener = null;
+    const durability = {
+      ...base,
+      create: () => {
+        const backend = base.create();
+        const origListen = backend.listen.bind(backend);
+        const origSession = backend.session.bind(backend);
+        return {
+          ...backend,
+          queueDurable,
+          durability: { owned },
+          session(id) {
+            if (id === "other-session") lateSessionOpens += 1;
+            return origSession(id);
+          },
+          listen(fn, name) {
+            savedListener = fn;
+            const stop = origListen(fn, name);
+            return () => {
+              unlistened += 1;
+              stop();
+            };
+          },
+        };
+      },
+    };
+    const agent = createAgent({ durability });
+    const held = holdStep("closewait-1");
+    const turn = textOf(agent.session().prompt("closewait", { messageId: "m-active" }));
+    await held.holding;
+    const closing = agent.close();
+    assert.equal(unlistened, 1, `unlisten must run before draining active work (queueDurable=${queueDurable}, owned=${owned})`);
+    const beforePrompted = prompted.length;
+    const late = { type: "prompt", messageId: "m-late", sessionId: "other-session", agent: "default" };
+    if (rejects) {
+      await assert.rejects(() => savedListener(late, { messageId: "q-late", attempt: 1 }), /agent is closed/);
+    } else {
+      assert.equal(await savedListener(late, { messageId: "q-late", attempt: 1 }), undefined);
+    }
+    assert.equal(lateSessionOpens, 0, "late delivery must not open a worker session on a closing agent");
+    assert.equal(prompted.length, beforePrompted, "late delivery must not run against a closing agent");
+    held.release();
+    await closing;
+    assert.equal((await turn).result.stopReason, "end_turn");
+  }
+
+  // Closing while backend.start() is pending skips listen() and still closes.
+  const base = memory();
+  let releaseStart;
+  let startEntered;
+  const started = new Promise((resolve) => { startEntered = resolve; });
+  let listenCalls = 0;
+  let closeCalls = 0;
+  const pendingDurability = {
+    ...base,
+    create: () => {
+      const backend = base.create();
+      return {
+        ...backend,
+        async start() {
+          startEntered();
+          await new Promise((resolve) => { releaseStart = resolve; });
+        },
+        listen(...args) {
+          listenCalls += 1;
+          return backend.listen(...args);
+        },
+        async close() {
+          closeCalls += 1;
+        },
+      };
+    },
+  };
+  const agent = createAgent({ durability: pendingDurability });
+  const init = agent.newSessionId().catch(() => {});
+  await started;
+  const closing = agent.close();
+  releaseStart();
+  await closing;
+  await init;
+  assert.equal(listenCalls, 0, "listen must not attach after close() began");
+  assert.equal(closeCalls, 1, "backend must still close once start() resolves");
+});
+
 // LIBFX_TEST_ONLY runs only the tests whose names contain it.
 const only = process.env.LIBFX_TEST_ONLY;
 const selected = only ? tests.filter(([name]) => name.includes(only)) : tests;
