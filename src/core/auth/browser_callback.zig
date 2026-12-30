@@ -226,10 +226,25 @@ fn readRequest(
     form_origin: ?[]const u8,
     port: u16,
 ) !?Request {
-    const deadline_ms = io_mod.milliTimestamp() + silence_ms;
     var socket_buffer: [4096]u8 = undefined;
-    var reader = stream.reader(io_mod.getIo(), &socket_buffer);
     var request_bytes: [16 * 1024]u8 = undefined;
+    return readRequestInto(alloc, stream, &socket_buffer, &request_bytes, cancel_flag, allowed_cors_origin, form_origin, port);
+}
+
+fn readRequestInto(
+    alloc: Allocator,
+    stream: std.Io.net.Stream,
+    socket_buffer: []u8,
+    request_bytes: []u8,
+    cancel_flag: Cancellation,
+    allowed_cors_origin: ?[]const u8,
+    form_origin: ?[]const u8,
+    port: u16,
+) !?Request {
+    const deadline_ms = io_mod.milliTimestamp() + silence_ms;
+    defer std.crypto.secureZero(u8, socket_buffer);
+    defer std.crypto.secureZero(u8, request_bytes);
+    var reader = stream.reader(io_mod.getIo(), socket_buffer);
     var request_len: usize = 0;
     var found_terminator = false;
     while (request_len < request_bytes.len) {
@@ -265,7 +280,9 @@ fn readRequest(
         return error.InvalidOAuthCallbackRequest;
     const method = request_line[0..method_end];
     const target = request_line[target_start..target_end];
-    const origin = requestHeaderValue(request_bytes[line_end + 2 .. request_len], "origin");
+    const raw_headers = request_bytes[line_end + 2 .. request_len];
+    const origin = unique_header(raw_headers, "origin");
+    if (origin == null and requestHeaderValue(raw_headers, "origin") != null) return error.InvalidOAuthCallbackRequest;
     if (form_origin) |required_origin| {
         var host_buf: [32]u8 = undefined;
         const expected_host = try std.mem.print(&host_buf, "127.0.0.1:{d}", .{port});
@@ -326,6 +343,7 @@ fn unique_header(headers: []const u8, name: []const u8) ?[]const u8 {
     var result: ?[]const u8 = null;
     var lines = std.mem.splitSequence(u8, headers, "\r\n");
     while (lines.next()) |line| {
+        if (line.len == 0) break;
         const colon = std.mem.findScalar(u8, line, ':') orelse continue;
         if (!std.ascii.eqlIgnoreCase(line[0..colon], name)) continue;
         if (result != null) return null;
@@ -965,4 +983,316 @@ test "a form callback gives back no block that still holds the authorization cod
         try std.testing.expectEqualStrings("AUTH_CODE_MARK+plus", accepted.callback.code.?);
     }
     try scan.expectWiped();
+}
+
+fn testReadRawRequest(
+    alloc: Allocator,
+    raw: []const u8,
+    allowed_cors_origin: ?[]const u8,
+    form_origin: ?[]const u8,
+) !?Request {
+    const io = io_mod.getIo();
+    var listener = try bindTestListener();
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+
+    var address = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    var client = try address.connect(io, .{ .mode = .stream });
+    {
+        defer client.close(io);
+        var write_buf: [512]u8 = undefined;
+        var writer = client.writer(io, &write_buf);
+        try writer.interface.writeAll(raw);
+        try writer.interface.flush();
+    }
+
+    var server = try listener.accept(io);
+    defer server.close(io);
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    return readRequest(alloc, server, .{ .caller = &cancel_flag }, allowed_cors_origin, form_origin, port);
+}
+
+test "browser callback rejects duplicate Origin headers and keeps single or omitted" {
+    const alloc = std.testing.allocator;
+    const allowed = "https://accounts.x.ai";
+
+    const rejected_cors = [_][]const u8{
+        "GET /callback?code=ok HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://accounts.x.ai\r\nOrigin: https://other.example\r\n\r\n",
+        "GET /callback?code=ok HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://accounts.x.ai\r\norigin: https://accounts.x.ai\r\n\r\n",
+        "OPTIONS /callback HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://accounts.x.ai\r\nOrigin: https://other.example\r\nAccess-Control-Request-Method: GET\r\n\r\n",
+    };
+    for (rejected_cors) |raw| {
+        const res = testReadRawRequest(alloc, raw, allowed, null);
+        if (res) |maybe| {
+            if (maybe) |req| {
+                var owned = req;
+                owned.deinit(alloc);
+            }
+            return error.TestExpectedError;
+        } else |err| try std.testing.expectEqual(error.InvalidOAuthCallbackRequest, err);
+    }
+    const plain_res = testReadRawRequest(alloc, rejected_cors[0], null, null);
+    if (plain_res) |maybe| {
+        if (maybe) |req| {
+            var owned = req;
+            owned.deinit(alloc);
+        }
+        return error.TestExpectedError;
+    } else |err| try std.testing.expectEqual(error.InvalidOAuthCallbackRequest, err);
+
+    var form_sock: [512]u8 = undefined;
+    var form_req_buf: [512]u8 = undefined;
+    try std.testing.expectError(
+        error.InvalidOAuthCallbackRequest,
+        testReadRawRequestInto(
+            alloc,
+            "POST /slack/oauth/callback HTTP/1.1\r\nHost: 127.0.0.1:@@PORT@@\r\nOrigin: https://fx.sh\r\nOrigin: https://other.example\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 16\r\n\r\nstate=S1&code=ok",
+            &form_sock,
+            &form_req_buf,
+            null,
+            "https://fx.sh",
+        ),
+    );
+
+    var valid_cors = (try testReadRawRequest(
+        alloc,
+        "GET /callback?code=ok HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://accounts.x.ai\r\n\r\n",
+        allowed,
+        null,
+    )).?;
+    defer valid_cors.deinit(alloc);
+    try std.testing.expectEqual(RequestKind.callback, valid_cors.kind);
+    try std.testing.expectEqualStrings(allowed, valid_cors.cors_origin.?);
+
+    var other_cors = (try testReadRawRequest(
+        alloc,
+        "GET /callback?code=ok HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://other.example\r\n\r\n",
+        allowed,
+        null,
+    )).?;
+    defer other_cors.deinit(alloc);
+    try std.testing.expectEqual(RequestKind.unrelated, other_cors.kind);
+    try std.testing.expect(other_cors.cors_origin == null);
+
+    var empty_origin = (try testReadRawRequest(
+        alloc,
+        "GET /callback?code=ok HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin:\r\n\r\n",
+        allowed,
+        null,
+    )).?;
+    defer empty_origin.deinit(alloc);
+    try std.testing.expectEqual(RequestKind.unrelated, empty_origin.kind);
+    try std.testing.expect(empty_origin.cors_origin == null);
+
+    var omitted_cors = (try testReadRawRequest(
+        alloc,
+        "GET /callback?code=ok HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        allowed,
+        null,
+    )).?;
+    defer omitted_cors.deinit(alloc);
+    try std.testing.expectEqual(RequestKind.callback, omitted_cors.kind);
+    try std.testing.expect(omitted_cors.cors_origin == null);
+
+    var omitted_plain = (try testReadRawRequest(
+        alloc,
+        "GET /callback?code=ok HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        null,
+        null,
+    )).?;
+    defer omitted_plain.deinit(alloc);
+    try std.testing.expectEqual(RequestKind.callback, omitted_plain.kind);
+    try std.testing.expect(omitted_plain.cors_origin == null);
+}
+
+test "unique_header ignores header-like lines after the blank line" {
+    try std.testing.expect(unique_header("Host: 127.0.0.1\r\n\r\nOrigin: https://other.example\r\n", "origin") == null);
+    try std.testing.expectEqualStrings(
+        "127.0.0.1",
+        unique_header("Host: 127.0.0.1\r\n\r\nHost: 127.0.0.2\r\n", "host").?,
+    );
+    try std.testing.expectEqualStrings(
+        "https://accounts.x.ai",
+        unique_header("Origin: https://accounts.x.ai\r\n\r\nOrigin: https://other.example\r\n", "origin").?,
+    );
+    try std.testing.expect(unique_header("\r\nOrigin: https://other.example\r\n", "origin") == null);
+    try std.testing.expect(unique_header("Origin: https://a.example\r\norigin: https://b.example\r\n\r\n", "origin") == null);
+}
+
+test "fuzz browser callback unique_header over random headers and bodies" {
+    const names = [_][]const u8{ "Origin", "origin", "ORIGIN", "Host", "host", "Content-Length", "X-Other" };
+    const values = [_][]const u8{ "", " ", "https://a.example", "  https://b.example\t", "127.0.0.1:8080", "42", "a:b:c" };
+    var prng: std.Random.DefaultPrng = .init(0x2026_1230_9a7b_4c11);
+    const rand = prng.random();
+    var buf: [2048]u8 = undefined;
+
+    for (0..2000) |_| {
+        var len: usize = 0;
+        const header_lines = rand.intRangeAtMost(usize, 0, 8);
+        var expected_count: usize = 0;
+        var expected_first: ?[]const u8 = null;
+
+        for (0..header_lines) |_| {
+            if (rand.uintLessThan(u8, 6) == 0) {
+                const raw_line = "malformed-line-without-colon";
+                @memcpy(buf[len..][0..raw_line.len], raw_line);
+                len += raw_line.len;
+            } else {
+                const name = names[rand.uintLessThan(usize, names.len)];
+                const value = values[rand.uintLessThan(usize, values.len)];
+                const written = try std.mem.print(buf[len..], "{s}:{s}", .{ name, value });
+                if (std.ascii.eqlIgnoreCase(name, "origin")) {
+                    expected_count += 1;
+                    if (expected_first == null) expected_first = std.mem.trim(u8, value, " \t");
+                }
+                len += written.len;
+            }
+            @memcpy(buf[len..][0..2], "\r\n");
+            len += 2;
+        }
+        const headers_only_len = len;
+        @memcpy(buf[len..][0..2], "\r\n");
+        len += 2;
+
+        const body_lines = rand.intRangeAtMost(usize, 0, 5);
+        for (0..body_lines) |_| {
+            const name = names[rand.uintLessThan(usize, names.len)];
+            const value = values[rand.uintLessThan(usize, values.len)];
+            const written = try std.mem.print(buf[len..], "{s}: {s}\r\n", .{ name, value });
+            len += written.len;
+        }
+
+        const full = buf[0..len];
+        const head = buf[0..headers_only_len];
+        const got_unique = unique_header(full, "origin");
+        const got_first = requestHeaderValue(full, "origin");
+        const head_unique = unique_header(head, "origin");
+
+        if (expected_count == 0) {
+            try std.testing.expect(got_unique == null);
+            try std.testing.expect(got_first == null);
+        } else if (expected_count == 1) {
+            try std.testing.expect(got_unique != null);
+            try std.testing.expect(got_first != null);
+            try std.testing.expectEqualStrings(expected_first.?, got_unique.?);
+            try std.testing.expectEqualStrings(expected_first.?, got_first.?);
+        } else {
+            try std.testing.expect(got_unique == null);
+            try std.testing.expect(got_first != null);
+            try std.testing.expectEqualStrings(expected_first.?, got_first.?);
+        }
+        if (head_unique) |h| {
+            try std.testing.expect(got_unique != null);
+            try std.testing.expectEqualStrings(h, got_unique.?);
+        } else {
+            try std.testing.expect(got_unique == null);
+        }
+    }
+}
+
+fn testReadRawRequestInto(
+    alloc: Allocator,
+    raw: []const u8,
+    socket_buffer: []u8,
+    request_bytes: []u8,
+    allowed_cors_origin: ?[]const u8,
+    form_origin: ?[]const u8,
+) !?Request {
+    const io = io_mod.getIo();
+    var listener = try bindTestListener();
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+
+    var formatted: [1024]u8 = undefined;
+    const payload = if (std.mem.find(u8, raw, "@@PORT@@")) |at| blk: {
+        break :blk try std.mem.print(&formatted, "{s}{d}{s}", .{ raw[0..at], port, raw[at + "@@PORT@@".len ..] });
+    } else raw;
+
+    var address = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    var client = try address.connect(io, .{ .mode = .stream });
+    {
+        defer client.close(io);
+        var write_buf: [512]u8 = undefined;
+        var writer = client.writer(io, &write_buf);
+        try writer.interface.writeAll(payload);
+        try writer.interface.flush();
+    }
+
+    var server = try listener.accept(io);
+    defer server.close(io);
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    return readRequestInto(alloc, server, socket_buffer, request_bytes, .{ .caller = &cancel_flag }, allowed_cors_origin, form_origin, port);
+}
+
+test "browser callback clears socket and request buffers on return" {
+    const alloc = std.testing.allocator;
+    var socket_buffer: [512]u8 = undefined;
+    var request_bytes: [512]u8 = undefined;
+
+    @memset(&socket_buffer, 0xaa);
+    @memset(&request_bytes, 0xaa);
+    var ok_req = (try testReadRawRequestInto(
+        alloc,
+        "GET /callback?code=CALLBACK_CODE_MARK HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        &socket_buffer,
+        &request_bytes,
+        null,
+        null,
+    )).?;
+    defer ok_req.deinit(alloc);
+    try std.testing.expectEqualStrings("/callback?code=CALLBACK_CODE_MARK", ok_req.target);
+    try std.testing.expect(std.mem.allEqual(u8, &socket_buffer, 0));
+    try std.testing.expect(std.mem.allEqual(u8, &request_bytes, 0));
+
+    @memset(&socket_buffer, 0xaa);
+    @memset(&request_bytes, 0xaa);
+    const bad = testReadRawRequestInto(
+        alloc,
+        "GET /callback?code=CALLBACK_CODE_MARK HTTP/1.1\r\nOrigin: https://a.example\r\nOrigin: https://b.example\r\n\r\n",
+        &socket_buffer,
+        &request_bytes,
+        "https://a.example",
+        null,
+    );
+    if (bad) |maybe| {
+        if (maybe) |req| {
+            var owned = req;
+            owned.deinit(alloc);
+        }
+        return error.TestExpectedError;
+    } else |err| try std.testing.expectEqual(error.InvalidOAuthCallbackRequest, err);
+    try std.testing.expect(std.mem.allEqual(u8, &socket_buffer, 0));
+    try std.testing.expect(std.mem.allEqual(u8, &request_bytes, 0));
+
+    @memset(&socket_buffer, 0xaa);
+    @memset(&request_bytes, 0xaa);
+    var form_req = (try testReadRawRequestInto(
+        alloc,
+        "POST /slack/oauth/callback HTTP/1.1\r\nHost: 127.0.0.1:@@PORT@@\r\nOrigin: https://fx.sh\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 32\r\n\r\nstate=S1&code=CALLBACK_CODE_MARK",
+        &socket_buffer,
+        &request_bytes,
+        null,
+        "https://fx.sh",
+    )).?;
+    defer form_req.deinit(alloc);
+    try std.testing.expectEqualStrings("state=S1&code=CALLBACK_CODE_MARK", form_req.target);
+    try std.testing.expect(std.mem.allEqual(u8, &socket_buffer, 0));
+    try std.testing.expect(std.mem.allEqual(u8, &request_bytes, 0));
+
+    var tiny_request: [32]u8 = undefined;
+    @memset(&socket_buffer, 0xaa);
+    @memset(&tiny_request, 0xaa);
+    try std.testing.expectError(
+        error.OAuthCallbackRequestTooLarge,
+        testReadRawRequestInto(
+            alloc,
+            "GET /callback?code=CALLBACK_CODE_MARK HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            &socket_buffer,
+            &tiny_request,
+            null,
+            null,
+        ),
+    );
+    try std.testing.expect(std.mem.allEqual(u8, &socket_buffer, 0));
+    try std.testing.expect(std.mem.allEqual(u8, &tiny_request, 0));
 }
