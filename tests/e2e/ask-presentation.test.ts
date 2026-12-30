@@ -17,7 +17,8 @@ import { userInfo } from "node:os";
 import { join } from "node:path";
 import { latestTraceReportPath, readTraceReport } from "./trace-report";
 import { NONBLOCKING_TTY, owesTerminal, requireTerminalScope, stopBusyReader } from "./busy-terminal";
-import { FX_BIN, makeSkillFixtureRoot, runFx } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, makeSkillFixtureRoot, runFx } from "../evals/eval-helpers";
+import { bunSpawnFx } from "./fx-spawn";
 import { EVAL_ERROR_PREFIX } from "./shell-eval-error";
 import { waitForCondition, waitForFileState } from "./fixtures/shared-helpers";
 import {
@@ -6430,3 +6431,242 @@ test("single_url_rule: outside seeded fuzz sends random URLs to real fx", async 
   expect(trace, `trace: ${tracePath}`).not.toContain("tok_test_");
   expect(trace, `trace: ${tracePath}`).toContain("event=secret_redacted_v1");
 }, TIMEOUT * 3);
+
+const STDERR_CAP_BYTES = 256 * 1024;
+const STDERR_FRAME_SLACK = 4096;
+
+async function spawnAskRaw(
+  args: string[],
+  opts: {
+    home: string;
+    workspace: string;
+    gateway: ReturnType<typeof startFakeGateway> | ReturnType<typeof startDynamicFakeGateway>;
+    tracePath: string;
+  },
+) {
+  const proc = bunSpawnFx(args, {
+    cwd: opts.workspace,
+    env: fxChildEnv({
+      ...gatewayEnv(opts.home, opts.gateway),
+      FX_HOME: join(opts.home, ".fx"),
+      FX_PERMISSION_MODE: undefined,
+      FX_SOUND: "0",
+      NO_COLOR: "1",
+      FX_TRACE_LOG: opts.tracePath,
+      FX_TRACE_SCOPES: "cli_ask",
+    }),
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdoutBytes, stderrBytes, code] = await Promise.all([
+    new Response(proc.stdout).arrayBuffer().then((buf) => new Uint8Array(buf)),
+    new Response(proc.stderr).arrayBuffer().then((buf) => new Uint8Array(buf)),
+    proc.exited,
+  ]);
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  return {
+    code,
+    stdoutBytes,
+    stderrBytes,
+    stdout: decoder.decode(stdoutBytes),
+    stderr: decoder.decode(stderrBytes),
+  };
+}
+
+function expectValidAskStdout(mode: readonly string[], stdout: string, finalText: string, label: string): void {
+  if (mode.includes("--json")) {
+    const parsed = JSON.parse(stdout) as { output?: string };
+    expect(typeof parsed.output, label).toBe("string");
+  } else if (mode.includes("--stream-events")) {
+    const lines = stdout.trim().split("\n").filter((line) => line.length > 0);
+    expect(lines.length, label).toBeGreaterThan(0);
+    for (const line of lines) expect(() => JSON.parse(line), `${label}: ${line}`).not.toThrow();
+  } else {
+    expect(stdout, label).toContain(finalText);
+  }
+}
+
+test("non-terminal fx ask caps per-command stderr at 256 KiB and escapes NULs", async () => {
+  expect(existsSync(FX_BIN)).toBe(true);
+  const { home, workspace } = createRoot();
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ session_titles: false }));
+  const modes: ReadonlyArray<{ name: string; flags: string[] }> = [
+    { name: "json", flags: ["--json"] },
+    { name: "stream-events", flags: ["--stream-events"] },
+    { name: "plain", flags: [] },
+  ];
+
+  for (const mode of modes) {
+    // 512 KiB printable output followed by a second small command in the same run.
+    {
+      const tracePath = join(home, `trace-${mode.name}-cap.log`);
+      const gateway = startFakeGateway([
+        fakeShellRun("cap_1", 'yes "hello world" | head -c 524288'),
+        fakeShellRun("cap_2", "echo second-ok"),
+        fakeGatewayFinalText("done\n"),
+      ]);
+      gateways.push(gateway);
+      const label = `${mode.name} cap trace=${tracePath}`;
+      const res = await spawnAskRaw(["ask", ...mode.flags, "--yolo", "--no-save", "run commands"], {
+        home,
+        workspace,
+        gateway,
+        tracePath,
+      });
+      expect(res.code, label).toBe(0);
+      expectValidAskStdout(mode.flags, res.stdout, "done", label);
+      expect(res.stderrBytes.byteLength, label).toBeLessThanOrEqual(STDERR_CAP_BYTES + STDERR_FRAME_SLACK);
+      expect(res.stderr, label).toContain("…[");
+      expect(res.stderr, label).toContain("bytes omitted from stderr]");
+      const markers = [...res.stderr.matchAll(/…\[(\d+) bytes omitted from stderr\]/g)];
+      expect(markers.length, label).toBe(1);
+      expect(Number(markers[0]![1]), label).toBeGreaterThan(0);
+      expect(res.stderr, label).toContain("second-ok");
+      expect(res.stderrBytes.includes(0x00), label).toBe(false);
+      expect(res.stderrBytes.includes(0x1b), label).toBe(false);
+
+      const trace = readFileSync(tracePath, "utf8");
+      const capEvents = [...trace.matchAll(/event=ask_command_stderr_capped[^\n]*/g)];
+      expect(capEvents.length, `${label}\ntrace:\n${trace}`).toBe(1);
+      const droppedMatch = capEvents[0]![0].match(/dropped_bytes=(\d+)/);
+      expect(droppedMatch, label).not.toBeNull();
+      expect(Number(droppedMatch![1]), label).toBeGreaterThan(0);
+      expect(trace, label).not.toContain("hello world");
+    }
+
+    // 512 KiB of raw NUL bytes stays bounded and emits zero 0x00 bytes.
+    {
+      const tracePath = join(home, `trace-${mode.name}-nul.log`);
+      const gateway = startFakeGateway([
+        fakeShellRun("nul_1", "dd if=/dev/zero bs=1024 count=512 2>/dev/null"),
+        fakeGatewayFinalText("done\n"),
+      ]);
+      gateways.push(gateway);
+      const label = `${mode.name} nul trace=${tracePath}`;
+      const res = await spawnAskRaw(["ask", ...mode.flags, "--yolo", "--no-save", "run nul"], {
+        home,
+        workspace,
+        gateway,
+        tracePath,
+      });
+      expect(res.code, label).toBe(0);
+      expectValidAskStdout(mode.flags, res.stdout, "done", label);
+      expect(res.stderrBytes.byteLength, label).toBeLessThanOrEqual(STDERR_CAP_BYTES + STDERR_FRAME_SLACK);
+      expect(res.stderrBytes.includes(0x00), label).toBe(false);
+    }
+
+    // Raw ANSI escape sequences are escaped without dropping readable text.
+    {
+      const tracePath = join(home, `trace-${mode.name}-esc.log`);
+      const gateway = startFakeGateway([
+        fakeShellRun("esc_1", "printf '\\033[31mred\\033[0m\\n'"),
+        fakeGatewayFinalText("done\n"),
+      ]);
+      gateways.push(gateway);
+      const label = `${mode.name} esc trace=${tracePath}`;
+      const res = await spawnAskRaw(["ask", ...mode.flags, "--yolo", "--no-save", "run esc"], {
+        home,
+        workspace,
+        gateway,
+        tracePath,
+      });
+      expect(res.code, label).toBe(0);
+      expectValidAskStdout(mode.flags, res.stdout, "done", label);
+      expect(res.stderrBytes.includes(0x1b), label).toBe(false);
+      expect(res.stderr, label).toContain("red");
+    }
+  }
+}, TIMEOUT * 4);
+
+test("seeded fuzz keeps non-terminal fx ask stderr bounded and control-safe", async () => {
+  expect(existsSync(FX_BIN)).toBe(true);
+  const { home, workspace } = createRoot();
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ session_titles: false }));
+  const rng = mulberry32(0x5be0cd19);
+  const modes: ReadonlyArray<string[]> = [["--json"], ["--stream-events"], []];
+  const queue: Array<() => Response> = [];
+  const gateway = startDynamicFakeGateway(() => {
+    const next = queue.shift();
+    if (!next) throw new Error("unexpected extra gateway request in stderr fuzz");
+    return next();
+  });
+  gateways.push(gateway);
+
+  const encoder = new TextEncoder();
+  const utf8Sample = encoder.encode("caf\u00e9-ok");
+  const secretCanary = "synth-e2e-canary";
+  const secretLine = encoder.encode(`\nAPI_KEY=${secretCanary}\n`);
+  const traceCanary = "trace-only-canary-token";
+  const traceLine = encoder.encode(`\n${traceCanary}\n`);
+  const alphabet = [
+    0x61, 0x62, 0x63, 0x20, 0x0a, 0x09, 0x0d, 0x00, 0x1b, 0x07, 0x7f, 0x80, 0xc2, 0x9b, 0xff,
+  ];
+
+  for (let trial = 0; trial < 20; trial++) {
+    const mode = modes[Math.floor(rng() * modes.length)]!;
+    const isJson = mode.includes("--json") || mode.includes("--stream-events");
+    const cmdCount = rng() < 0.5 ? 1 : 2;
+    const payloadPaths: string[] = [];
+    queue.length = 0;
+
+    for (let step = 0; step < cmdCount; step++) {
+      const forceLarge = trial % 5 === 0 && step === 0;
+      const forceControls = trial % 3 === 1 && step === 0;
+      const size = forceLarge
+        ? STDERR_CAP_BYTES + Math.floor(rng() * (393216 - STDERR_CAP_BYTES + 1))
+        : Math.floor(rng() * (393216 + 1));
+      const buf = new Uint8Array(size);
+      const kind = forceControls ? 1 : Math.floor(rng() * 3);
+      for (let i = 0; i < size; i++) {
+        if (i % 64 === 63) {
+          buf[i] = 0x0a;
+        } else if (kind === 0) {
+          buf[i] = 0x61 + (i % 26);
+        } else if (kind === 1) {
+          buf[i] = i % 17 === 0 ? 0x00 : i % 29 === 0 ? 0x1b : alphabet[Math.floor(rng() * alphabet.length)]!;
+        } else {
+          buf[i] = utf8Sample[i % utf8Sample.length]!;
+        }
+      }
+      if (isJson && size >= secretLine.length + 16 && rng() < 0.7) {
+        const at = Math.floor(rng() * Math.min(size - secretLine.length, 4096));
+        buf.set(secretLine, at);
+      } else if (size >= traceLine.length + 32 && rng() < 0.7) {
+        const at = Math.floor(rng() * Math.min(size - traceLine.length, 4096));
+        buf.set(traceLine, at);
+      }
+      const payloadPath = join(workspace, `fuzz-${trial}-${step}.bin`);
+      writeFileSync(payloadPath, buf);
+      payloadPaths.push(payloadPath);
+      queue.push(() => fakeShellRun(`f_${trial}_${step}`, `cat ${shellQuote(payloadPath)}`));
+    }
+    queue.push(() => fakeGatewayFinalText("fuzz-done\n"));
+
+    const tracePath = join(home, `fuzz-stderr-${trial}.log`);
+    const label = `trial=${trial} mode=${mode.join(",") || "plain"} cmds=${cmdCount} trace=${tracePath}`;
+    try {
+      const res = await spawnAskRaw(["ask", ...mode, "--yolo", "--no-save", "fuzz"], {
+        home,
+        workspace,
+        gateway,
+        tracePath,
+      });
+      expect(res.code, label).toBe(0);
+      expectValidAskStdout(mode, res.stdout, "fuzz-done", label);
+      expect(res.stderrBytes.byteLength, label).toBeLessThanOrEqual(cmdCount * STDERR_CAP_BYTES + STDERR_FRAME_SLACK);
+      expect(res.stderrBytes.includes(0x00), label).toBe(false);
+      expect(res.stderrBytes.includes(0x1b), label).toBe(false);
+      if (isJson) expect(res.stderr, label).not.toContain(secretCanary);
+      if (existsSync(tracePath)) {
+        const trace = readFileSync(tracePath, "utf8");
+        expect(trace, label).not.toContain(secretCanary);
+        expect(trace, label).not.toContain(traceCanary);
+      }
+    } finally {
+      for (const p of payloadPaths) rmSync(p, { force: true });
+    }
+  }
+}, TIMEOUT * 4);
