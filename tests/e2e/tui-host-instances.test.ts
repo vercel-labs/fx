@@ -4213,6 +4213,239 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     TIMEOUT,
   );
 
+  test(
+    "a project profile stays within its parent's tools while a user profile widens from base",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-project-profile-")));
+      const trace = join(home, "trace.log");
+      try {
+        writeProfile(home, "restricted", { description: "Reads and delegates", tools: ["read_file", "subagent"] });
+        writeProfile(workspace, "projectwide", { description: "Project profile with wildcard tools", tools: ["*"] });
+        writeProfile(home, "homewide", { description: "User profile with wildcard tools", tools: ["*"] });
+        const marker = join(workspace, "proj-marker");
+        let hold: ReturnType<typeof holdChildAnswerInOrder> | undefined;
+        let projOffered: string[] | null = null;
+        let homeOffered: string[] | null = null;
+        let parentOffered: string[] | null = null;
+        let reports = 0;
+
+        await withHost(
+          async (body) => {
+            const isChild = body.includes("<subagent_role>");
+            const texts = userTexts(body).join("\n");
+            if (isChild && texts.includes("PROJ_SCOPE_TASK")) {
+              if (!answered(body)) {
+                projOffered = toolNames(body);
+                return call("proj_shell", "shell", {
+                  request: { action: "run", yield_time_ms: 30_000, timeout_ms: 600_000, command: `touch '${marker}'` },
+                });
+              }
+              const refused = await hold?.answer();
+              return refused ?? text("proj_done", "PROJ_SCOPE_DONE");
+            }
+            if (isChild && texts.includes("HOME_SCOPE_TASK")) {
+              homeOffered = toolNames(body);
+              const refused = await hold?.answer();
+              return refused ?? text("home_done", "HOME_SCOPE_DONE");
+            }
+            if (!isChild && reportTurn(body)) {
+              reports += 1;
+              return text(`scope_rep_${reports}`, `SCOPE_REPORTED_${reports}`);
+            }
+            const last = userTexts(body).at(-1) ?? "";
+            if (!isChild && last.includes("SCOPE_USER_PROJ")) {
+              parentOffered ??= toolNames(body);
+              if (answered(body)) {
+                await hold?.childAsked();
+                return text("proj_final", "SCOPE_PROJ_FINAL");
+              }
+              hold?.message();
+              return call("proj_sub", "subagent", {
+                request: { action: "message", agent: "proj", profile: "projectwide", message: "PROJ_SCOPE_TASK" },
+              });
+            }
+            if (!isChild && last.includes("SCOPE_USER_HOME")) {
+              if (answered(body)) {
+                await hold?.childAsked();
+                return text("home_final", "SCOPE_HOME_FINAL");
+              }
+              hold?.message();
+              return call("home_sub", "subagent", {
+                request: { action: "message", agent: "user", profile: "homewide", message: "HOME_SCOPE_TASK" },
+              });
+            }
+            return answerByLetter(body);
+          },
+          {
+            args: "--profile restricted",
+            env: { FX_PERMISSION_MODE: "full-access", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "profile,subagent" },
+            reuse: { home, workspace },
+          },
+          async ({ session }) => {
+            hold = holdChildAnswerInOrder(home);
+            const before = committedRootTurns(home);
+            await session.sendText("SCOPE_USER_PROJ start project child");
+            await session.waitForReplyAndTurnEnd("SCOPE_PROJ_FINAL", 45_000);
+            await waitForRootTurnCommitted(home, before + 1, 15_000);
+            await session.waitForComposer(15_000);
+            await session.sendText("SCOPE_USER_HOME start user child");
+            await session.waitForReplyAndTurnEnd("SCOPE_HOME_FINAL", 45_000);
+            await waitForRootTurnCommitted(home, before + 3, 15_000);
+          },
+        ).finally(() => hold?.checkWait());
+        hold!.check(2);
+
+        const traceTail = () => (existsSync(trace) ? readFileSync(trace, "utf8").slice(-2000) : "no trace");
+        expect(parentOffered, traceTail()).not.toBeNull();
+        expect(parentOffered!, traceTail()).not.toContain("shell");
+        expect(projOffered, traceTail()).not.toBeNull();
+        expect(projOffered!, traceTail()).toContain("read_file");
+        expect(projOffered!, traceTail()).not.toContain("shell");
+        expect(projOffered!, traceTail()).not.toContain("write_file");
+        expect(existsSync(marker), traceTail()).toBe(false);
+        expect(homeOffered, traceTail()).not.toBeNull();
+        expect(homeOffered!, traceTail()).toContain("shell");
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "seeded project profiles stay within their parent's tools across 20 combinations",
+    async () => {
+      const managed = ["read_file", "write_file", "glob_files", "grep_files", "shell"] as const;
+      let state = 0x5eede2e1 >>> 0;
+      const next = () => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 0x1_0000_0000;
+      };
+      const allows = (spec: string[] | null, tool: string) => {
+        if (spec === null) return true;
+        if (spec.includes(`!${tool}`)) return false;
+        return spec.includes("*") || spec.includes(tool);
+      };
+
+      const groups = 4;
+      const perGroup = 5;
+      for (let g = 0; g < groups; g += 1) {
+        const home = createIsolatedTestHome();
+        const workspace = realpathSync(mkdtempSync(join(tmpdir(), `fx-host-proj-matrix-${g}-`)));
+        const trace = join(home, "trace.log");
+        try {
+          const parentTools = managed.filter(() => next() < 0.5);
+          if (parentTools.length === 0) parentTools.push("read_file");
+          writeProfile(home, `parent_${g}`, { description: "Seeded parent", tools: [...parentTools, "subagent"] });
+
+          const batch = Array.from({ length: perGroup }, (_, k) => {
+            const seedIndex = g * perGroup + k;
+            const source: "project" | "home" = next() < 0.65 ? "project" : "home";
+            const kind = Math.floor(next() * 4);
+            let spec: string[] | null;
+            if (kind === 0) spec = null;
+            else if (kind === 1) spec = [];
+            else if (kind === 2) {
+              const drop = managed[Math.floor(next() * managed.length)]!;
+              spec = next() < 0.5 ? ["*"] : ["*", `!${drop}`];
+            } else {
+              spec = managed.filter(() => next() < 0.5);
+            }
+            const name = `seed_${seedIndex}`;
+            const profileObj = spec === null ? { description: "Seeded" } : { description: "Seeded", tools: spec };
+            writeProfile(source === "project" ? workspace : home, name, profileObj);
+            return {
+              seedIndex,
+              name,
+              source,
+              spec,
+              marker: `MATRIX_TASK_${seedIndex}_END`,
+              tools: null as string[] | null,
+              released: false,
+            };
+          });
+
+          let hold: ReturnType<typeof holdChildAnswerInOrder> | undefined;
+          let sent = 0;
+          let parentOffered: Set<string> | null = null;
+          let reports = 0;
+          await withHost(
+            async (body) => {
+              const isChild = body.includes("<subagent_role>");
+              if (isChild) {
+                const texts = userTexts(body).join("\n");
+                const entry = batch.find((item) => texts.includes(item.marker));
+                if (entry) {
+                  entry.tools = toolNames(body);
+                  const refused = await hold?.answer();
+                  entry.released = true;
+                  return refused ?? text(`m_done_${entry.seedIndex}`, `M_DONE_${entry.seedIndex}`);
+                }
+              }
+              if (!isChild && reportTurn(body)) {
+                reports += 1;
+                return text(`m_rep_${reports}`, `M_REP_${reports}`);
+              }
+              const last = userTexts(body).at(-1) ?? "";
+              if (!isChild && last.includes("MATRIX_GO")) {
+                parentOffered ??= new Set(toolNames(body));
+                if (sent < batch.length) {
+                  const entry = batch[sent]!;
+                  sent += 1;
+                  hold?.message();
+                  return call(`m_call_${entry.seedIndex}`, "subagent", {
+                    request: { action: "message", agent: entry.name, profile: entry.name, message: entry.marker },
+                  });
+                }
+                await hold?.childAsked();
+                return text("m_final", "MATRIX_BATCH_FINAL");
+              }
+              return answerByLetter(body);
+            },
+            {
+              args: `--profile parent_${g}`,
+              env: { FX_PERMISSION_MODE: "full-access", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "profile,subagent" },
+              reuse: { home, workspace },
+            },
+            async ({ session }) => {
+              hold = holdChildAnswerInOrder(home);
+              const before = committedRootTurns(home);
+              await session.sendText("MATRIX_GO run seeded batch");
+              await session.waitForReplyAndTurnEnd("MATRIX_BATCH_FINAL", 45_000);
+              await waitForRootTurnCommitted(home, before, 15_000);
+              expect(await waitForCondition(() => batch.every((entry) => entry.released), 30_000)).toBe(true);
+            },
+          ).finally(() => hold?.checkWait());
+          hold!.check(batch.length);
+
+          const traceTail = () => (existsSync(trace) ? readFileSync(trace, "utf8").slice(-2000) : "no trace");
+          expect(parentOffered, traceTail()).not.toBeNull();
+          for (const entry of batch) {
+            expect(entry.tools, `seed ${entry.seedIndex}: ${traceTail()}`).not.toBeNull();
+            const gotManaged = managed.filter((tool) => entry.tools!.includes(tool));
+            const widens = entry.source === "home" && entry.spec !== null;
+            const pool = widens ? [...managed] : managed.filter((tool) => parentOffered!.has(tool));
+            const expectedManaged = pool.filter((tool) => allows(entry.spec, tool));
+            expect(gotManaged, `seed ${entry.seedIndex} (${entry.source}, spec=${JSON.stringify(entry.spec)}, parent=${JSON.stringify([...parentOffered!])})`).toEqual(expectedManaged);
+            if (entry.source === "project") {
+              for (const tool of entry.tools!) {
+                expect(parentOffered!.has(tool), `seed ${entry.seedIndex} widened with ${tool}`).toBe(true);
+              }
+            }
+          }
+        } finally {
+          cleanupIsolatedTestHome(home);
+          rmSync(workspace, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT * 2,
+  );
+
 
   test(
     "a subagent whose profile lists a tool placed behind toolbox keeps toolbox to reach it",

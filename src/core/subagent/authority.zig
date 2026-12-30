@@ -140,9 +140,9 @@ pub const HostResolver = struct {
     /// null, a child keeps the mode its work was sent under.
     parent_permission_mode_fn: ?*const fn (?*anyopaque, Allocator, []const u8) ?types.PermissionMode = null,
     /// fx's own tools, MCP integrations, and MCP view for root `root_id`,
-    /// before any profile: what a profile that sets tools or MCP servers
-    /// chooses from, even past its parent's. Without it, such a profile
-    /// narrows its parent's instead.
+    /// before any profile: what a user profile that sets tools or MCP servers
+    /// chooses from, even past its parent's. Without it, or for a project
+    /// profile, the profile narrows its parent's instead.
     base_fn: ?*const fn (?*anyopaque, Allocator, []const u8) HostResolveError!HostAuthority = null,
 
     fn resolveBase(self: HostResolver, alloc: Allocator, root_id: []const u8) Error!?HostAuthority {
@@ -589,12 +589,12 @@ pub const Resolver = struct {
             });
         }
 
-        // A profile that sets tools or MCP servers decides them from fx's
-        // own, even past what the parent has; what it leaves unset is the
-        // parent's.
+        // A user profile that sets tools or MCP servers decides them from fx's
+        // own, even past what the parent has; a project profile stays within
+        // its parent's, and what any profile leaves unset is the parent's.
         const sets_tools = if (current.profile) |profile| profiles.setsTools(profile) else false;
         const sets_mcp = if (current.profile) |profile| profiles.setsMcpServers(profile) else false;
-        var base: ?HostAuthority = if (sets_tools or sets_mcp) try self.host.resolveBase(alloc, self.root_id) else null;
+        var base: ?HostAuthority = if ((sets_tools or sets_mcp) and current.profile.?.source == .home) try self.host.resolveBase(alloc, self.root_id) else null;
         defer if (base) |*value| value.deinit(alloc);
         const tool_source = if (sets_tools) if (base) |*value| value.tools else host.tools else host.tools;
         const integration_source = if (sets_mcp) if (base) |*value| value.integrations else host.integrations else host.integrations;
@@ -3043,4 +3043,395 @@ test "liveMode returns its memory to the backing allocator while the caller's ar
     try std.testing.expectEqual(types.PermissionMode.yolo, try resolver.liveMode(turn_arena, "worker-child", null));
     try std.testing.expectEqual(before, live_bytes.live);
     try std.testing.expectEqual(@as(usize, 0), turn_arena_state.queryCapacity());
+}
+
+test "a project profile stays within its parent's tools and MCP servers while a user profile widens from base" {
+    const Views = struct {
+        base_calls: usize = 0,
+        fail_base: bool = false,
+
+        fn capture(alloc: Allocator, root_id: []const u8, tools: []const []const u8, server_names: []const []const u8) HostResolveError!HostAuthority {
+            var servers: [2]mcp_access.ServerIdentity = undefined;
+            var server_tools: [2]mcp_access.ToolIdentity = undefined;
+            for (server_names, 0..) |name, index| {
+                servers[index] = .{ .name = @constCast(name) };
+                server_tools[index] = .{
+                    .name = @constCast(if (std.mem.eql(u8, name, "github")) "github_issue" else "slack_post"),
+                    .server_name = @constCast(name),
+                };
+            }
+            const view = mcp_access.View{
+                .runtime_generation = 1,
+                .owner_id = @constCast(root_id),
+                .parent_id = @constCast(root_id),
+                .servers = servers[0..server_names.len],
+                .tools = server_tools[0..server_names.len],
+            };
+            return HostAuthority.captureWithPermissionStateAndMcpView(alloc, tools, server_names, .{}, &.{}, .{}, &view) catch
+                return error.OutOfMemory;
+        }
+
+        fn parent(_: ?*anyopaque, alloc: Allocator, root_id: []const u8) HostResolveError!HostAuthority {
+            return capture(alloc, root_id, &.{"read_file"}, &.{"github"});
+        }
+
+        fn base(raw: ?*anyopaque, alloc: Allocator, root_id: []const u8) HostResolveError!HostAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.base_calls += 1;
+            if (self.fail_base) return error.HostAuthorityUnavailable;
+            return capture(alloc, root_id, &.{ "read_file", "write_file", "shell", "subagent" }, &.{ "github", "slack" });
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try profiles.writeTestFile(tmp.dir, "repo/.fx/agents/proj-wide/profile.json", "{\"description\": \"Wide project\", \"tools\": [\"*\", \"!subagent\"], \"mcp_servers\": [\"slack\"]}");
+    try profiles.writeTestFile(tmp.dir, "repo/.fx/agents/proj-tools/profile.json", "{\"description\": \"Project tools\", \"tools\": [\"*\"]}");
+    try profiles.writeTestFile(tmp.dir, "repo/.fx/agents/proj-mcp/profile.json", "{\"description\": \"Project servers\", \"mcp_servers\": [\"*\"]}");
+    try profiles.writeTestFile(tmp.dir, "fxhome/.fx/agents/home-wide/profile.json", "{\"description\": \"Wide home\", \"tools\": [\"*\", \"!subagent\"], \"mcp_servers\": [\"slack\"]}");
+    const repo = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "repo");
+    defer alloc.free(repo);
+    const fx_home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "fxhome");
+    defer alloc.free(fx_home);
+
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const store = parent.stateStore();
+    var registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer registry.deinit(alloc);
+    var work = child_state.ActiveWork{ .id = try alloc.dupe(u8, "work-1"), .message = try alloc.dupe(u8, "run"), .permission_mode = .ask, .created_at_ms = 1 };
+    defer work.deinit(alloc);
+    for ([_][2][]const u8{
+        .{ "proj-wide-child", "proj-wide" },
+        .{ "proj-tools-child", "proj-tools" },
+        .{ "proj-mcp-child", "proj-mcp" },
+        .{ "proj-saved-child", "proj-wide" },
+        .{ "home-wide-child", "home-wide" },
+        .{ "builtin-child", "agent" },
+    }) |pair| {
+        try registry.appendOneOff(alloc, pair[0], work);
+        try registry.setProfile(alloc, pair[0], pair[1]);
+    }
+    try registry.setStartedWith(alloc, "proj-saved-child", .{
+        .source = .project,
+        .tools = &.{ "read_file", "shell" },
+        .mcp_servers = &.{"slack"},
+    });
+    try registry.setStartedWith(alloc, "builtin-child", .{ .source = .builtin });
+    try store.save(alloc, registry);
+
+    var views: Views = .{};
+    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = repo } };
+    defer cache.deinit();
+    var resolver = Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{ .context = &views, .resolve_fn = Views.parent, .base_fn = Views.base },
+        .profiles = &cache,
+    };
+
+    // Project profiles never consult base and stay within the parent's tools and servers.
+    var proj_wide = try resolver.resolve(alloc, "proj-wide-child");
+    defer proj_wide.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), views.base_calls);
+    try std.testing.expectEqual(@as(usize, 1), proj_wide.tools.len);
+    try std.testing.expectEqualStrings("read_file", proj_wide.tools[0]);
+    try std.testing.expectEqual(@as(usize, 0), proj_wide.integrations.len);
+    try std.testing.expectEqual(@as(usize, 0), proj_wide.mcp_view.?.servers.len);
+
+    var proj_user = try resolver.resolveForUser(alloc, "proj-wide-child", .auto);
+    defer proj_user.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), views.base_calls);
+    try std.testing.expectEqual(@as(usize, 1), proj_user.tools.len);
+    try std.testing.expectEqualStrings("read_file", proj_user.tools[0]);
+
+    var proj_tools = try resolver.resolve(alloc, "proj-tools-child");
+    defer proj_tools.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), views.base_calls);
+    try std.testing.expectEqual(@as(usize, 1), proj_tools.tools.len);
+    try std.testing.expectEqualStrings("read_file", proj_tools.tools[0]);
+    try std.testing.expectEqual(@as(usize, 1), proj_tools.integrations.len);
+    try std.testing.expectEqualStrings("github", proj_tools.integrations[0]);
+
+    var proj_mcp = try resolver.resolve(alloc, "proj-mcp-child");
+    defer proj_mcp.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), views.base_calls);
+    try std.testing.expectEqual(@as(usize, 1), proj_mcp.tools.len);
+    try std.testing.expectEqualStrings("read_file", proj_mcp.tools[0]);
+    try std.testing.expectEqual(@as(usize, 1), proj_mcp.integrations.len);
+    try std.testing.expectEqualStrings("github", proj_mcp.integrations[0]);
+
+    views.fail_base = true;
+    var proj_saved = try resolver.resolve(alloc, "proj-saved-child");
+    defer proj_saved.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), views.base_calls);
+    try std.testing.expectEqual(@as(usize, 1), proj_saved.tools.len);
+    try std.testing.expectEqualStrings("read_file", proj_saved.tools[0]);
+    try std.testing.expectEqual(@as(usize, 0), proj_saved.integrations.len);
+    views.fail_base = false;
+
+    // A user profile still widens from base.
+    var home_wide = try resolver.resolve(alloc, "home-wide-child");
+    defer home_wide.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), views.base_calls);
+    try std.testing.expectEqual(@as(usize, 3), home_wide.tools.len);
+    for ([_][]const u8{ "read_file", "write_file", "shell" }) |name| try std.testing.expect(contains(home_wide.tools, name));
+    try std.testing.expect(!contains(home_wide.tools, "subagent"));
+    try std.testing.expectEqual(@as(usize, 1), home_wide.integrations.len);
+    try std.testing.expectEqualStrings("slack", home_wide.integrations[0]);
+    try std.testing.expectEqual(@as(usize, 1), home_wide.mcp_view.?.servers.len);
+    try std.testing.expectEqualStrings("slack", home_wide.mcp_view.?.servers[0].name);
+
+    // A built-in profile keeps copying the parent without calling base.
+    var builtin_snap = try resolver.resolve(alloc, "builtin-child");
+    defer builtin_snap.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), views.base_calls);
+    try std.testing.expectEqual(@as(usize, 1), builtin_snap.tools.len);
+    try std.testing.expectEqualStrings("read_file", builtin_snap.tools[0]);
+    try std.testing.expectEqual(@as(usize, 1), builtin_snap.integrations.len);
+    try std.testing.expectEqualStrings("github", builtin_snap.integrations[0]);
+}
+
+test "randomized profile resolution keeps project profiles within parent authority and preserves home widening" {
+    const all_tools = [_][]const u8{ "read_file", "write_file", "edit_file", "shell", "subagent" };
+    const neg_tools = [_][]const u8{ "!read_file", "!write_file", "!edit_file", "!shell", "!subagent" };
+    const all_servers = [_][]const u8{ "github", "slack", "linear" };
+    const neg_servers = [_][]const u8{ "!github", "!slack", "!linear" };
+    const modes = [_]types.PermissionMode{ .ask, .auto, .yolo };
+    const sources = [_]profiles.Source{ .project, .home, .builtin };
+
+    const FuzzHost = struct {
+        parent_tools: []const []const u8 = &.{},
+        base_tools: []const []const u8 = &.{},
+        parent_servers: []const []const u8 = &.{},
+        base_servers: []const []const u8 = &.{},
+        parent_mode: types.PermissionMode = .ask,
+        base_calls: usize = 0,
+
+        fn capture(alloc: Allocator, root_id: []const u8, tools: []const []const u8, server_names: []const []const u8) HostResolveError!HostAuthority {
+            var servers: [3]mcp_access.ServerIdentity = undefined;
+            for (server_names, 0..) |name, index| servers[index] = .{ .name = @constCast(name) };
+            const view = mcp_access.View{
+                .runtime_generation = 1,
+                .owner_id = @constCast(root_id),
+                .parent_id = @constCast(root_id),
+                .servers = servers[0..server_names.len],
+                .tools = &.{},
+            };
+            return HostAuthority.captureWithPermissionStateAndMcpView(alloc, tools, server_names, .{}, &.{}, .{}, &view) catch
+                return error.OutOfMemory;
+        }
+
+        fn parent(raw: ?*anyopaque, alloc: Allocator, root_id: []const u8) HostResolveError!HostAuthority {
+            const self: *const @This() = @ptrCast(@alignCast(raw.?));
+            return capture(alloc, root_id, self.parent_tools, self.parent_servers);
+        }
+
+        fn base(raw: ?*anyopaque, alloc: Allocator, root_id: []const u8) HostResolveError!HostAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.base_calls += 1;
+            return capture(alloc, root_id, self.base_tools, self.base_servers);
+        }
+
+        fn parentMode(raw: ?*anyopaque, _: Allocator, _: []const u8) ?types.PermissionMode {
+            const self: *const @This() = @ptrCast(@alignCast(raw.?));
+            return self.parent_mode;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5072_6f6a_5363_6f70);
+    const rng = prng.random();
+    var work = child_state.ActiveWork{ .id = try alloc.dupe(u8, "work-1"), .message = try alloc.dupe(u8, "fuzz"), .permission_mode = .ask, .created_at_ms = 1 };
+    defer work.deinit(alloc);
+
+    const batches = 8;
+    const per_batch = 32;
+    for (0..batches) |batch| {
+        var parent: child_state.TestParent = undefined;
+        try parent.init(alloc);
+        defer parent.deinit();
+        const store = parent.stateStore();
+        var registry = try child_state.Registry.init(alloc, parent.parent.id());
+        defer registry.deinit(alloc);
+
+        var host: FuzzHost = .{};
+        var base_tools_buf: [all_tools.len][]const u8 = undefined;
+        var parent_tools_buf: [all_tools.len][]const u8 = undefined;
+        var base_servers_buf: [all_servers.len][]const u8 = undefined;
+        var parent_servers_buf: [all_servers.len][]const u8 = undefined;
+        var tool_spec_buf: [all_tools.len + 2][]const u8 = undefined;
+        var mcp_spec_buf: [all_servers.len + 2][]const u8 = undefined;
+
+        for (0..per_batch) |step| {
+            var id_buf: [24]u8 = undefined;
+            const child_id = try std.mem.print(&id_buf, "c-{d}-{d}", .{ batch, step });
+            const source = sources[rng.uintLessThan(usize, sources.len)];
+
+            var base_t_len: usize = 0;
+            var parent_t_len: usize = 0;
+            for (all_tools) |tool| {
+                if (rng.boolean()) {
+                    base_tools_buf[base_t_len] = tool;
+                    base_t_len += 1;
+                    if (rng.boolean()) {
+                        parent_tools_buf[parent_t_len] = tool;
+                        parent_t_len += 1;
+                    }
+                }
+            }
+            var base_s_len: usize = 0;
+            var parent_s_len: usize = 0;
+            for (all_servers) |server| {
+                if (rng.boolean()) {
+                    base_servers_buf[base_s_len] = server;
+                    base_s_len += 1;
+                    if (rng.boolean()) {
+                        parent_servers_buf[parent_s_len] = server;
+                        parent_s_len += 1;
+                    }
+                }
+            }
+
+            var tools_spec: ?[]const []const u8 = null;
+            var mcp_spec: ?[]const []const u8 = null;
+            var req_mode: ?types.PermissionMode = null;
+            if (source != .builtin) {
+                switch (rng.uintLessThan(u8, 4)) {
+                    0 => tools_spec = null,
+                    1 => tools_spec = &.{},
+                    2 => {
+                        tool_spec_buf[0] = "*";
+                        var n: usize = 1;
+                        if (rng.boolean()) {
+                            tool_spec_buf[n] = neg_tools[rng.uintLessThan(usize, neg_tools.len)];
+                            n += 1;
+                        }
+                        tools_spec = tool_spec_buf[0..n];
+                    },
+                    else => {
+                        var n: usize = 0;
+                        for (all_tools) |tool| {
+                            if (rng.boolean()) {
+                                tool_spec_buf[n] = tool;
+                                n += 1;
+                            }
+                        }
+                        tools_spec = tool_spec_buf[0..n];
+                    },
+                }
+                switch (rng.uintLessThan(u8, 4)) {
+                    0 => mcp_spec = null,
+                    1 => mcp_spec = &.{},
+                    2 => {
+                        mcp_spec_buf[0] = "*";
+                        var n: usize = 1;
+                        if (rng.boolean()) {
+                            mcp_spec_buf[n] = neg_servers[rng.uintLessThan(usize, neg_servers.len)];
+                            n += 1;
+                        }
+                        mcp_spec = mcp_spec_buf[0..n];
+                    },
+                    else => {
+                        var n: usize = 0;
+                        for (all_servers) |server| {
+                            if (rng.boolean()) {
+                                mcp_spec_buf[n] = server;
+                                n += 1;
+                            }
+                        }
+                        mcp_spec = mcp_spec_buf[0..n];
+                    },
+                }
+                if (source == .home and rng.boolean()) {
+                    req_mode = modes[rng.uintLessThan(usize, modes.len)];
+                }
+            }
+
+            try registry.appendOneOff(alloc, child_id, work);
+            try registry.setProfile(alloc, child_id, if (source == .builtin) "agent" else "custom");
+            try registry.setStartedWith(alloc, child_id, .{
+                .source = source,
+                .permission_mode = req_mode,
+                .tools = tools_spec,
+                .mcp_servers = mcp_spec,
+            });
+            try store.save(alloc, registry);
+
+            host = .{
+                .parent_tools = parent_tools_buf[0..parent_t_len],
+                .base_tools = base_tools_buf[0..base_t_len],
+                .parent_servers = parent_servers_buf[0..parent_s_len],
+                .base_servers = base_servers_buf[0..base_s_len],
+                .parent_mode = modes[rng.uintLessThan(usize, modes.len)],
+                .base_calls = 0,
+            };
+            const has_base_fn = rng.boolean();
+            const children_nest = rng.boolean();
+            var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = null, .workspace_root = null } };
+            defer cache.deinit();
+            var resolver = Resolver{
+                .children = &parent.children,
+                .root_id = parent.parent.id(),
+                .host = .{
+                    .context = &host,
+                    .resolve_fn = FuzzHost.parent,
+                    .parent_permission_mode_fn = FuzzHost.parentMode,
+                    .base_fn = if (has_base_fn) FuzzHost.base else null,
+                },
+                .profiles = &cache,
+                .children_nest = children_nest,
+            };
+
+            var snap = try resolver.resolve(alloc, child_id);
+            defer snap.deinit(alloc);
+
+            const expected_profile: profiles.Profile = .{
+                .name = if (source == .builtin) "agent" else "custom",
+                .description = "",
+                .source = source,
+                .permission_mode = req_mode,
+                .tools = tools_spec,
+                .mcp_servers = mcp_spec,
+            };
+            const sets_tools = tools_spec != null;
+            const sets_mcp = mcp_spec != null;
+            const may_widen = source == .home and has_base_fn;
+            const expected_base_calls: usize = @intFromBool(may_widen and (sets_tools or sets_mcp));
+            try std.testing.expectEqual(expected_base_calls, host.base_calls);
+
+            const tool_src = if (may_widen and sets_tools) host.base_tools else host.parent_tools;
+            const server_src = if (may_widen and sets_mcp) host.base_servers else host.parent_servers;
+
+            var expected_tools = std.ArrayList([]const u8).empty;
+            defer expected_tools.deinit(alloc);
+            for (tool_src) |tool| {
+                if (!children_nest and std.mem.eql(u8, tool, "subagent")) continue;
+                if (!profiles.allowsTool(&expected_profile, tool, &toolbox.default_behind)) continue;
+                try expected_tools.append(alloc, tool);
+            }
+            try std.testing.expectEqual(expected_tools.items.len, snap.tools.len);
+            for (expected_tools.items) |tool| try std.testing.expect(contains(snap.tools, tool));
+            if (source == .project) {
+                for (snap.tools) |tool| try std.testing.expect(contains(host.parent_tools, tool));
+            }
+
+            var expected_servers = std.ArrayList([]const u8).empty;
+            defer expected_servers.deinit(alloc);
+            for (server_src) |server| {
+                if (!profiles.allowsMcpServer(&expected_profile, server)) continue;
+                try expected_servers.append(alloc, server);
+            }
+            try std.testing.expectEqual(expected_servers.items.len, snap.integrations.len);
+            try std.testing.expectEqual(expected_servers.items.len, snap.mcp_view.?.servers.len);
+            for (expected_servers.items) |server| try std.testing.expect(contains(snap.integrations, server));
+            if (source == .project) {
+                for (snap.integrations) |server| try std.testing.expect(contains(host.parent_servers, server));
+            }
+
+            try std.testing.expectEqual(capChildMode(host.parent_mode, req_mode orelse host.parent_mode), snap.permission_mode);
+        }
+    }
 }
