@@ -14,7 +14,7 @@ import {
 } from "./deferred-shell-helpers";
 import { waitForPath } from "./fixtures/shared-helpers";
 import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, startDynamicFakeGateway } from "./tmux-helpers";
-import { parseToolResultJson } from "./tool-result-json";
+import { parseShellResult } from "./tool-result-json";
 
 const BIN = process.env.FX_TEST_BIN ?? FX_BIN;
 const TRACE_EVENT = "tty_observe_project_v1";
@@ -339,7 +339,7 @@ describe("tty output preservation fuzz", () => {
         if (sub === "start") return launchNext();
         const byId = new Map(gwToolResults(rawBody).map((r) => [r.toolCallId, r]));
         const raw = byId.get(pendingId)!;
-        const json = parseToolResultJson<ShellJson>(raw.outputText);
+        const json = parseShellResult(raw.outputText);
         activePolls.push(json);
         const c = cases[idx]!;
 

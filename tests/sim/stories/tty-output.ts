@@ -1,5 +1,6 @@
 // Normal-screen TTY output stays intact instead of being truncated to a 24x80
 // viewport or wiped by a single CSI 2J clear.
+import { tryParseShellResult } from "../../e2e/tool-result-json";
 import type { Story } from "../run";
 
 type ShellJson = {
@@ -50,6 +51,8 @@ function collectToolResults(node: unknown, out: Array<{ id: string; output: stri
 }
 
 function parseShellJson(text: string): ShellJson {
+  const plain = tryParseShellResult(text);
+  if (plain) return plain;
   const start = text.indexOf("{");
   const end = text.lastIndexOf("}");
   if (start < 0 || end < start) return {};

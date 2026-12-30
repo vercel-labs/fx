@@ -13,7 +13,7 @@ import { bunSpawnFx } from "./fx-spawn";
 import { processAlive } from "./process-alive";
 import { waitForRootTurnCommitted } from "./saved-sessions";
 import { fakeGatewayFinalText, heldFakeGatewayFinalText, shellQuote, startDynamicFakeGateway, startFakeGateway, tmuxAvailable, TmuxSession } from "./tmux-helpers";
-import { contentText, parseShellResult, parseToolResultJson } from "./tool-result-json";
+import { contentText, parseShellResult } from "./tool-result-json";
 
 const tTui = test.skipIf(!tmuxAvailable());
 const shellCall = (id: string, command: string) => ({ id, name: "shell", input: { action: "run", command, yield_time_ms: 30_000 } });
@@ -677,7 +677,7 @@ describe("deferred shell cancel outcomes", () => {
         expect(res.outputType, `${diag}: call_B outputType`).not.toMatch(/^error|execution-denied/);
         expect(res.outputText, `${diag}: call_B must not be aborted`).not.toContain("aborted by user");
         expect(res.outputText, `${diag}: call_B missing DONE_B`).toContain("DONE_B");
-        expect(parseToolResultJson(res.rawOutput).state, `${diag}: call_B state`).toBe("completed");
+        expect(parseShellResult(res.rawOutput).state, `${diag}: call_B state`).toBe("completed");
       } else {
         expect(res.outputType, `${diag}: call_${l} outputType`).toBe("error-text");
         expect(res.outputText, `${diag}: call_${l} expected aborted by user`).toContain("aborted by user");
