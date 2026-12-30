@@ -1266,9 +1266,10 @@ function createWorldBackend(world, durability) {
     if (!carriesPrompt(message)) return undefined;
     const input = message.input;
     if (!handle) {
-      // A World libfx created closes with its agent. The app's own World
-      // outlives it, so its queue keeps the message for the next agent.
-      if (owned) return undefined;
+      // A World libfx created whose queue is in memory closes with its agent.
+      // An app's World or a durable queue outlives it, so the message stays for
+      // another agent to deliver.
+      if (owned && !queueDurable) return undefined;
       throw new Error("no libfx agent is listening; the queue delivers this again");
     }
     const result = await handle(input, meta);
@@ -1588,18 +1589,24 @@ function createWorldBackend(world, durability) {
           if (expected !== undefined && result.allocated !== undefined) noteInBand(String(slot), expected + result.allocated);
           changed(runId);
           if (!chained || slot === after + 1) return String(slot);
-          const reported = Array.isArray(result.events) ? result.events : (await newestFirst(after, false)).events.map((item) => ({ eventId: `evnt_${String(item.cursor).padStart(26, "0")}`, ...item }));
-          for (const event of reported) {
-            const other = event.entry ?? logEntryOf(event);
-            const otherSlot = event.entry ? Number(event.cursor) : slotOf(event);
-            if (!other || otherSlot <= after || otherSlot >= slot) continue;
-            const otherChained = chainedKind(other.k);
-            if (!otherChained || (other.a ?? null) !== (entry.a ?? null)) continue;
-            // Our own earlier write of this entry landed first.
-            if (other.key !== undefined && other.key === entry.key && other.k === entry.k) return String(otherSlot);
-            throw new FencedError(`another worker continued session ${runId}`);
+          let incomplete = !Array.isArray(result.events) || Boolean(result.hasMore);
+          let reported = Array.isArray(result.events) ? result.events : [];
+          for (let raw = true; ; raw = false) {
+            const seenSlots = new Set();
+            for (const event of reported) {
+              const otherSlot = raw ? slotOf(event) : Number(event.cursor);
+              if (otherSlot <= after || otherSlot >= slot) continue;
+              seenSlots.add(otherSlot);
+              if (raw && event?.eventType === "step_created" && event.eventData?.stepName === logStep && !(event.eventData.input instanceof Uint8Array)) incomplete = true;
+              const other = raw ? logEntryOf(event) : event.entry;
+              if (!other || !chainedKind(other.k) || (other.a ?? null) !== (entry.a ?? null)) continue;
+              // Our own earlier write of this entry landed first.
+              if (other.key !== undefined && other.key === entry.key && other.k === entry.k) return String(otherSlot);
+              throw new FencedError(`another worker continued session ${runId}`);
+            }
+            if (!raw || (!incomplete && seenSlots.size >= slot - after - 1)) return String(slot);
+            reported = (await newestFirst(after, false)).events;
           }
-          return String(slot);
         },
         watch(fn) {
           let set = watchers.get(runId);
@@ -3221,6 +3228,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
         chosenDurability = chosen;
         const created = await createBackend(chosen);
         await created.start?.();
+        if (closed) return created;
         unlisten = created.listen((delivered, meta) => {
           // Only which input a delivery names is read from it: the rest of
           // its body, which a forged delivery would choose, is ignored.
@@ -3265,6 +3273,10 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
     // queue, with `delivery` naming the queue's message and attempt, or with
     // `inRequest` from the request that took the prompt.
     const receive = (created, message, delivery, { inRequest = false, handoff = null, backstop = null } = {}) => {
+      if (closed) {
+        void backstop?.catch(() => {});
+        return created.queueDurable || created.durability?.owned === false ? Promise.reject(new Error(`${label} is closed`)) : Promise.resolve(undefined);
+      }
       const worker = hold(created, message.sessionId);
       // A process handing off takes no new work: the queue delivers the message
       // again, to another process (tests/tla/sdk/DurableHandOff.tla HStart).
@@ -3897,6 +3909,8 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
         if (closed) return;
         closed = true;
         leaveGroup(agentsByName, agentName, registered, member);
+        unlisten?.();
+        unlisten = null;
         while (active.size > 0) await Promise.allSettled([...active]);
         if (backendPromise) {
           const created = await backendPromise.catch(() => null);
