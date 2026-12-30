@@ -24791,6 +24791,100 @@ test("read_tool_result coalesces adjacent stdout lines into a single block on co
   }
 }, 40_000);
 
+test("read_tool_result reads tty shell replay output exceeding 1 MiB across frame boundary", async () => {
+  const root = createFixtureRoot("rtr-tty-over-1mib");
+  const tracePath = join(root.root, "trace.log");
+  writeFileSync(join(root.workspace, "big-tty.txt"), `HEAD_MARK_${"A".repeat(1_200_000)}_TAIL_MARK\n`);
+
+  let phase: "run" | "wait" | "head" | "mid" | "tail" | "done" = "run";
+  let lastShellCallId = "sh_tty_big";
+  let waitCount = 0;
+  let shHandle = "";
+  let headOut = "";
+  let midOut = "";
+  let tailOut = "";
+  const gateway = startDynamicFakeGateway((body) => {
+    if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("Large tty replay test");
+    if (phase === "run") {
+      phase = "wait";
+      return fakeGatewayToolCall("sh_tty_big", "shell", {
+        action: "run",
+        command: "cat big-tty.txt",
+        profile: "clean",
+        tty: true,
+        yield_time_ms: 15_000,
+      });
+    }
+    if (phase === "wait") {
+      const parsed = shellResult(body, lastShellCallId);
+      if (parsed.state === "running" && parsed.session_id && waitCount < 10) {
+        waitCount += 1;
+        lastShellCallId = `sh_tty_wait_${waitCount}`;
+        return fakeGatewayToolCall(lastShellCallId, "shell", {
+          action: "interact",
+          session_id: parsed.session_id,
+          yield_time_ms: 15_000,
+        });
+      }
+      shHandle = parsed.full_output_handle ?? "";
+      if (!shHandle) return fakeGatewayFinalText("MISSING_HANDLE");
+      phase = "head";
+      return fakeGatewayToolCall("rtr_head", "read_tool_result", {
+        handle: shHandle,
+        start_byte: 1,
+        byte_count: 128,
+      });
+    }
+    if (phase === "head") {
+      headOut = toolResultOutput(body, "rtr_head");
+      phase = "mid";
+      return fakeGatewayToolCall("rtr_mid", "read_tool_result", {
+        handle: shHandle,
+        start_byte: 1_048_500,
+        byte_count: 256,
+      });
+    }
+    if (phase === "mid") {
+      midOut = toolResultOutput(body, "rtr_mid");
+      phase = "tail";
+      return fakeGatewayToolCall("rtr_tail", "read_tool_result", {
+        handle: shHandle,
+        start_byte: 1_199_900,
+        byte_count: 512,
+      });
+    }
+    if (phase === "tail") {
+      tailOut = toolResultOutput(body, "rtr_tail");
+      phase = "done";
+      return fakeGatewayFinalText("TTY_REPLAY_1M_OK");
+    }
+    return new Response("unexpected request", { status: 500 });
+  }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+
+  try {
+    const result = await runFx(["ask", "--json", "--full-access", "Read large tty output."], {
+      cwd: root.workspace,
+      env: { ...fixtureEnv(root, gateway, tracePath), FX_TRACE_SCOPES: "shell,session,tool" },
+      timeoutMs: 60_000,
+    });
+    const diag = `trace=${tracePath}\nstderr=${result.stderr}\nhead=${headOut}\nmid=${midOut}\ntail=${tailOut}`;
+    expect(result.code, diag).toBe(0);
+    expect(parseAskJson(result.stdout).output, diag).toContain("TTY_REPLAY_1M_OK");
+    expect(shHandle, diag).toMatch(/^fx-command-replay-[a-f0-9]+-[a-f0-9]{64}\.bin$/);
+    expect(headOut, diag).toContain("[stdout]\nHEAD_MARK_");
+    expect(midOut, diag).toContain("A".repeat(256));
+    expect(midOut, diag).not.toContain("[stdout]");
+    expect(midOut, diag).not.toContain("[/stdout]");
+    expect(tailOut, diag).toContain("_TAIL_MARK");
+    const traceText = readFileSync(tracePath, "utf8");
+    const rawSizes = Array.from(traceText.matchAll(/tty_observe_project_v1[^\n]*raw=(\d+)/g), (m) => Number(m[1]));
+    expect(Math.max(0, ...rawSizes), `${diag}\nrawSizes=${JSON.stringify(rawSizes)}`).toBeGreaterThan(1024 * 1024);
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 60_000);
+
 test("read_tool_result keeps normal 8192-byte and default range reads intact across live calls and resume", async () => {
   const root = createFixtureRoot("rtr-ctrl-8k");
   const tracePath = join(root.root, "trace.log");
