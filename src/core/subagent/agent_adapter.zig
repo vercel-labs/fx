@@ -1565,6 +1565,7 @@ fn pushLiveToolLifecycle(
     event: types.ToolLifecycleEvent,
 ) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
+    context.turn.workerRuntime().noteToolLifecycle(if (context.turn.hosted_worker != null) std.heap.c_allocator else context.turn.alloc, event);
     noteCallActivity(context, event);
 }
 

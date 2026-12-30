@@ -84,7 +84,7 @@ export default [{
   async run(fx, check) {
     spawnWorker(fx);
     toParent(fx, "Halfway through.", "main-idle");
-    fx.model.subagentSays("WORKER_DONE", "finish-worker");
+    fx.model.subagentSays("WORKER_DONE", undefined, "finish-worker");
     fx.model.empty("main");
     fx.model.says("MAIN_SAW_REPORT");
 
@@ -118,7 +118,7 @@ export default [{
   async run(fx, check) {
     spawnWorker(fx, "never");
     toParent(fx, "Final note.", "main-idle");
-    fx.model.subagentSays("WORKER_DONE_SILENTLY", "finish-worker");
+    fx.model.subagentSays("WORKER_DONE_SILENTLY", undefined, "finish-worker");
     fx.model.empty("main", "main-reply");
 
     await fx.open();
@@ -163,7 +163,7 @@ export default [{
   async run(fx, check) {
     spawnWorker(fx);
     toParent(fx, "Halfway through.", "main-idle");
-    fx.model.subagentSays("WORKER_REPORT", "finish-worker");
+    fx.model.subagentSays("WORKER_REPORT", undefined, "finish-worker");
     fx.model.empty("main"); // progress message -> silent
     fx.model.empty("main"); // final report -> Done.
     fx.model.empty("main"); // user follow-up -> Done.

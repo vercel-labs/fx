@@ -1619,6 +1619,18 @@
       ],
       "test_file": "tty-output-preserve-fuzz.test.ts",
       "requires_tmux": false
+    },
+    {
+      "name": "verify-tui-mail-yield-shell-wait",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-mail-yield-shell-wait.test.ts"
+      ],
+      "test_file": "tui-mail-yield-shell-wait.test.ts",
+      "requires_tmux": true
     }
   ]
 }

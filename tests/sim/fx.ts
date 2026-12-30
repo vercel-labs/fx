@@ -44,7 +44,7 @@ export class Fx {
   readonly model = {
     says: (say: string, seconds = 0, opts?: AnswerOptions) => void this.answers.push({ say, seconds, ...opts }),
     empty: (chat: "main" | "subagent" = "main", gate?: string) => void this.answers.push({ finish: "stop", chat, ...(gate ? { gate } : {}) }),
-    subagentSays: (say: string, gate?: string) => void this.answers.push({ say, chat: "subagent", ...(gate ? { gate } : {}) }),
+    subagentSays: (say: string, after?: string, gate?: string) => void this.answers.push({ say, chat: "subagent", ...(after ? { after } : {}), ...(gate ? { gate } : {}) }),
     subagentCalls: (tool: string, input: object, gate?: string) => void this.answers.push({ tool, input, chat: "subagent", ...(gate ? { gate } : {}) }),
     /// Lets any queued answer waiting on `gate` go out.
     release: async (gate: string) => { await this.box.run(`touch ${quote(`/box/run/gate-${gate}`)}`); },
