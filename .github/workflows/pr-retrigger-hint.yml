@@ -12,7 +12,7 @@ on:
     types: [labeled, unlabeled, edited]
 
 concurrency:
-  group: ${{ ((github.event.action == 'edited' && (github.event.changes.base != null || contains(github.event.pull_request.labels.*.name, 'architecture'))) || ((github.event.action == 'labeled' || (github.event.action == 'unlabeled' && (github.event.label.name == 'architecture' || github.event.label.name == 'size-ok'))) && contains(fromJSON('["architecture","ci:fuzz","ci:macos","ci:pgso-stale","ci:sdk","ci:sdk-model","ci:tla-configured-provider","ci:tla-mcp-call","ci:tsan","macos","size-ok"]'), github.event.label.name))) && format('pr-hint-{0}', github.event.pull_request.number) || format('pr-hint-ignore-{0}', github.run_id) }}
+  group: ${{ ((github.event.action == 'edited' && (github.event.changes.base != null || contains(github.event.pull_request.labels.*.name, 'architecture'))) || ((github.event.action == 'labeled' || (github.event.action == 'unlabeled' && (github.event.label.name == 'architecture' || github.event.label.name == 'size-ok'))) && contains(fromJSON('["architecture","ci:fuzz","ci:macos","ci:sdk","ci:sdk-model","ci:tla-configured-provider","ci:tla-mcp-call","ci:tsan","macos","size-ok"]'), github.event.label.name))) && format('pr-hint-{0}', github.event.pull_request.number) || format('pr-hint-ignore-{0}', github.run_id) }}
   cancel-in-progress: true
 
 permissions:
@@ -22,7 +22,7 @@ permissions:
 jobs:
   hint:
     name: PR re-run hint
-    if: github.event.pull_request.state == 'open' && ((github.event.action == 'edited' && (github.event.changes.base != null || contains(github.event.pull_request.labels.*.name, 'architecture'))) || ((github.event.action == 'labeled' || (github.event.action == 'unlabeled' && (github.event.label.name == 'architecture' || github.event.label.name == 'size-ok'))) && contains(fromJSON('["architecture","ci:fuzz","ci:macos","ci:pgso-stale","ci:sdk","ci:sdk-model","ci:tla-configured-provider","ci:tla-mcp-call","ci:tsan","macos","size-ok"]'), github.event.label.name)))
+    if: github.event.pull_request.state == 'open' && ((github.event.action == 'edited' && (github.event.changes.base != null || contains(github.event.pull_request.labels.*.name, 'architecture'))) || ((github.event.action == 'labeled' || (github.event.action == 'unlabeled' && (github.event.label.name == 'architecture' || github.event.label.name == 'size-ok'))) && contains(fromJSON('["architecture","ci:fuzz","ci:macos","ci:sdk","ci:sdk-model","ci:tla-configured-provider","ci:tla-mcp-call","ci:tsan","macos","size-ok"]'), github.event.label.name)))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

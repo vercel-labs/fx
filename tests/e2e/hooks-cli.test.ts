@@ -297,7 +297,7 @@ describe("fx hook", () => {
 
     // No per-server choice first: after trust the folder's entry pins the current servers.
     expect((await hook(root, ["hook", "trust"])).code).toBe(0);
-    expect(settings().workspaces?.[root.workspace]).toEqual({ enabledMcpjsonServers: [expect.stringMatching(/^docs@[0-9a-f]{16}$/)] });
+    expect(settings().workspaces?.[root.workspace]).toEqual({ enabledMcpjsonServers: [expect.stringMatching(/^docs\t[0-9a-f]{16}$/)] });
 
     const untrusted = await hook(root, ["hook", "untrust"]);
     expect(untrusted.stderr).toBe("");
@@ -313,7 +313,7 @@ describe("fx hook", () => {
     expect(mcp.code).toBe(0);
     expect(mcp.stdout).toMatch(/docs.*waiting for approval/);
     expect((await hook(root, ["hook", "trust"])).code).toBe(0);
-    expect(settings().workspaces?.[root.workspace]).toEqual({ enabledMcpjsonServers: [expect.stringMatching(/^docs@[0-9a-f]{16}$/)] });
+    expect(settings().workspaces?.[root.workspace]).toEqual({ enabledMcpjsonServers: [expect.stringMatching(/^docs\t[0-9a-f]{16}$/)] });
   });
 
   test("untrust also takes back the .mcp.json servers that trust turned on, and keeps each server's own choice", async () => {
@@ -331,7 +331,7 @@ describe("fx hook", () => {
     expect(trusted.code).toBe(0);
     expect(trusted.stdout).toContain("Trusted the servers in .mcp.json.");
     expect(folderSettings().enableAllProjectMcpServers).toBeUndefined();
-    expect(folderSettings().enabledMcpjsonServers).toEqual([expect.stringMatching(/^docs@[0-9a-f]{16}$/)]);
+    expect(folderSettings().enabledMcpjsonServers).toEqual([expect.stringMatching(/^docs\t[0-9a-f]{16}$/)]);
 
     const untrusted = await hook(root, ["hook", "untrust"]);
     expect(untrusted.code).toBe(0);

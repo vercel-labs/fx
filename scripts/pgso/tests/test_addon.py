@@ -292,7 +292,22 @@ class TrainingTests(unittest.TestCase):
     def test_a_training_profile_folder_that_cannot_be_listed_is_named(self) -> None:
         # A folder that cannot be listed is named, not skipped: Path.glob would
         # say the scenario wrote no profile, and rglob would leave it out.
-        from scripts.pgso.tests.test_unreadable_paths import mode_holds, unlistable_folder
+        def unlistable_folder(folder: pathlib.Path) -> contextlib.AbstractContextManager:
+            real_scandir = os.scandir
+
+            def fake(path=".", *args, **kwargs):
+                if isinstance(path, (str, os.PathLike)) and pathlib.Path(path) == folder:
+                    raise PermissionError(13, "Permission denied", os.fspath(path))
+                return real_scandir(path, *args, **kwargs)
+
+            return mock.patch.object(os, "scandir", fake)
+
+        def mode_holds(attempt) -> bool:
+            try:
+                attempt()
+            except PermissionError:
+                return True
+            return False
 
         with tempfile.TemporaryDirectory(prefix="fx-pgso-addon-train-") as temporary:
             root = pathlib.Path(temporary).resolve()

@@ -82,7 +82,7 @@ jobs:
       # Every build waits for this job, so a stale pin fails the release in
       # minutes. The release job checks again after the build and only warns.
       - name: Check pinned provider client versions
-        if: steps.check.outputs.publish == 'true'
+        if: steps.check.outputs.needed == 'true'
         run: scripts/check-provider-versions.sh
 
   # Builds all four unsigned release binaries via the shared reusable workflow:

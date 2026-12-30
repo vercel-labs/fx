@@ -398,6 +398,7 @@ done
   responses.push(fakeGatewayFinalText(`${HISTORY_DONE}\n${TAIL_SENTINEL}`));
   responses.push(fakeShellRun("ctrl-o-brutal-live", "./ctrl-o-live.sh", {
     timeout_ms: 600_000,
+    yield_time_ms: 120_000,
   }));
   responses.push(fakeGatewayFinalText(LIVE_DONE));
 
