@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
 import { committedRootTurns, endedLogLines, holdChildAnswer, holdChildAnswerInOrder, parseCompleteJsonlLines, waitForRootTurnCommitted } from "./saved-sessions";
 import { startFakeIssuer, writeFxLogin } from "./fx-login-fakes";
+import { readPermissionsPanel } from "./info-panel";
 import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
 import { pidWrittenTo, processAlive, signalProcess } from "./process-alive";
 import { runTrace, type TraceReport } from "./trace-report";
@@ -7106,4 +7107,306 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       await Promise.all(selected.slice(i, i + 4).map(runSeed));
     }
   }, isNightly ? 480_000 : 180_000);
+
+  type SavedDenyAgent = "main" | "alpha" | "beta";
+
+  function toolResultInPrompt(body: string, callId: string): string | null {
+    const request = JSON.parse(body) as { prompt?: Array<{ role?: string; content?: unknown }> };
+    for (const message of request.prompt ?? []) {
+      if (message.role !== "tool" || !Array.isArray(message.content)) continue;
+      for (const part of message.content as Array<Record<string, unknown>>) {
+        if (part.toolCallId === callId) return JSON.stringify(part.output ?? part.result ?? part);
+      }
+    }
+    return null;
+  }
+
+  function createSavedDenyGateway(commands: readonly string[]) {
+    const readyAgents = new Set<string>();
+    const probeResults = new Map<string, string>();
+    let reportsReceived = 0;
+    const respond = (body: string): Response => {
+      if (reportTurn(body)) {
+        reportsReceived += 1;
+        return text(`sd_rep_${reportsReceived}`, `SD_REPORT_ACK_${reportsReceived}`);
+      }
+      const latest = userTexts(body).at(-1) ?? "";
+      const spawn = /^SD_SPAWN (\w+)$/.exec(latest.trim());
+      if (spawn) {
+        const agent = spawn[1]!;
+        if (toolResultInPrompt(body, `sd_spawn_${agent}`) !== null) return text(`sd_spawn_done_${agent}`, `SD_SPAWNED_${agent}`);
+        return call(`sd_spawn_${agent}`, "subagent", {
+          request: { action: "message", agent, profile: "runner", message: `SD_READY ${agent}` },
+        });
+      }
+      const ready = /^SD_READY (\w+)$/.exec(latest.trim());
+      if (ready) {
+        const agent = ready[1]!;
+        readyAgents.add(agent);
+        return text(`sd_ready_${agent}`, `SD_READY_DONE_${agent}`);
+      }
+      const delegate = /^SD_DELEGATE (\d+) (\w+) (\d+)$/.exec(latest.trim());
+      if (delegate) {
+        const [, id, agent, cmdIdx] = delegate as unknown as [string, string, string, string];
+        if (toolResultInPrompt(body, `sd_del_${id}`) !== null) return text(`sd_del_done_${id}`, `SD_DELEGATED_${id}`);
+        return call(`sd_del_${id}`, "subagent", {
+          request: { action: "message", agent, message: `SD_RUN ${id} ${cmdIdx}` },
+        });
+      }
+      const run = /^SD_RUN (\d+) (\d+)$/.exec(latest.trim());
+      if (run) {
+        const [, id, cmdIdx] = run as unknown as [string, string, string];
+        const callId = `sd_call_${id}`;
+        const existing = toolResultInPrompt(body, callId);
+        if (existing !== null) {
+          probeResults.set(id, existing);
+          return text(`sd_done_${id}`, `SD_DONE_${id}`);
+        }
+        return shellRun(callId, commands[Number(cmdIdx)]!);
+      }
+      return text("sd_ack", "SD_ACK");
+    };
+    return {
+      respond,
+      readyAgents,
+      probeResults,
+      reportCount: () => reportsReceived,
+    };
+  }
+
+  function expectedSavedLabel(count: number): string {
+    return count === 0 ? "none" : String(count);
+  }
+
+  async function rememberShellRuleOnScreen(
+    session: TmuxSession,
+    decision: "deny" | "allow",
+    command: string,
+    marker: string,
+    expectedCount: number,
+  ): Promise<string> {
+    const prompt = `Remember ${decision} for this saved session`;
+    await session.sendText(`/permissions remember ${decision} shell ${JSON.stringify({ action: "run", command })}`);
+    await session.waitForText(prompt, 15_000);
+    await session.sendKeys("1");
+    await session.waitForPane((pane) => !pane.includes(prompt), 15_000);
+    await session.waitForStableComposer(15_000);
+    const panel = await readPermissionsPanel(
+      session,
+      15_000,
+      (value) => value.fields["Saved rules"] === expectedSavedLabel(expectedCount),
+    );
+    const line = (panel.items["Saved rules"] ?? []).find((row) => row.includes(marker));
+    const match = /^(\d+) (deny|allow) /.exec(line ?? "");
+    expect(match, `missing saved rule for ${marker} in ${JSON.stringify(panel.items["Saved rules"])}`).not.toBeNull();
+    return match![1]!;
+  }
+
+  async function revokeShellRuleOnScreen(session: TmuxSession, ruleId: string, expectedCount: number): Promise<void> {
+    const prompt = "Revoke this saved-session permission rule?";
+    await session.sendText(`/permissions revoke ${ruleId}`);
+    await session.waitForText(prompt, 15_000);
+    await session.sendKeys("1");
+    await session.waitForPane((pane) => !pane.includes(prompt), 15_000);
+    await session.waitForStableComposer(15_000);
+    await readPermissionsPanel(
+      session,
+      15_000,
+      (value) => value.fields["Saved rules"] === expectedSavedLabel(expectedCount),
+    );
+  }
+
+  async function withSavedDenyHost(
+    markers: readonly string[],
+    body: (ctx: {
+      workspace: string;
+      tracePath: string;
+      session: TmuxSession;
+      commands: string[];
+      show: (agent: SavedDenyAgent) => Promise<void>;
+      spawn: (agent: "alpha" | "beta") => Promise<void>;
+      probe: (agent: SavedDenyAgent, cmdIdx: number, delegated: boolean) => Promise<string>;
+    }) => Promise<void>,
+  ): Promise<void> {
+    const commands = markers.map((marker) => `touch ${marker}`);
+    const bashAllow: Record<string, string> = {};
+    for (const command of commands) bashAllow[command] = "allow";
+    const home = createIsolatedTestHome();
+    const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-subagent-saved-deny-")));
+    const tracePath = join(home, "saved-deny-trace.log");
+    const gw = createSavedDenyGateway(commands);
+    let failed = false;
+    try {
+      await withHost(
+        gw.respond,
+        {
+          reuse: { home, workspace },
+          settings: { permission: { bash: bashAllow } },
+          env: {
+            FX_PERMISSION_MODE: "auto",
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "permission,subagent,tool",
+          },
+        },
+        async ({ session }) => {
+          writeProfile(home, "runner", { description: "Runs shell commands", tools: ["shell"], permission_mode: "auto" });
+          let current: SavedDenyAgent = "main";
+          let nextSeq = 0;
+          const show = async (agent: SavedDenyAgent) => {
+            if (current === agent) return;
+            await showNamedAgent(session, agent);
+            await session.waitForStableComposer(15_000);
+            current = agent;
+          };
+          const spawn = async (agent: "alpha" | "beta") => {
+            await show("main");
+            const nextReport = gw.reportCount() + 1;
+            await session.sendText(`SD_SPAWN ${agent}`);
+            await waitUntil(`${agent} ready`, () => gw.readyAgents.has(agent), 30_000, session);
+            await waitUntil(`${agent} spawn report`, () => gw.reportCount() >= nextReport, 30_000, session);
+            await session.waitForReplyAndTurnEnd(`SD_REPORT_ACK_${nextReport}`, 30_000);
+          };
+          const probe = async (agent: SavedDenyAgent, cmdIdx: number, delegated: boolean): Promise<string> => {
+            nextSeq += 1;
+            const id = String(nextSeq);
+            rmSync(join(workspace, markers[cmdIdx]!), { force: true });
+            if (delegated && agent !== "main") {
+              await show("main");
+              const nextReport = gw.reportCount() + 1;
+              await session.sendText(`SD_DELEGATE ${id} ${agent} ${cmdIdx}`);
+              await waitUntil(`delegated probe ${id}`, () => gw.probeResults.has(id), 30_000, session);
+              await waitUntil(`delegated report ${id}`, () => gw.reportCount() >= nextReport, 30_000, session);
+              await session.waitForReplyAndTurnEnd(`SD_REPORT_ACK_${nextReport}`, 30_000);
+            } else {
+              await show(agent);
+              await session.sendText(`SD_RUN ${id} ${cmdIdx}`);
+              await session.waitForReplyAndTurnEnd(`SD_DONE_${id}`, 30_000);
+              await waitUntil(`direct probe ${id}`, () => gw.probeResults.has(id), 15_000, session);
+            }
+            return gw.probeResults.get(id)!;
+          };
+          await body({ workspace, tracePath, session, commands, show, spawn, probe });
+        },
+      );
+    } catch (err) {
+      failed = true;
+      throw new Error(`${err instanceof Error ? err.message : String(err)}\ntrace: ${tracePath}`, { cause: err });
+    } finally {
+      if (!failed) cleanupIsolatedTestHome(home);
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  }
+
+  test(
+    "saved-session deny recorded on a subagent screen blocks its direct and delegated turns without mutating main or siblings",
+    async () => {
+      const markers = ["sd-alpha-blocked.flag", "sd-main-blocked.flag"] as const;
+      await withSavedDenyHost(markers, async ({ workspace, session, commands, show, spawn, probe }) => {
+        await spawn("alpha");
+        await spawn("beta");
+
+        await show("alpha");
+        await rememberShellRuleOnScreen(session, "deny", commands[0]!, markers[0], 1);
+
+        await show("main");
+        const mainPanel = await readPermissionsPanel(session, 15_000, (p) => p.fields["Saved rules"] === "none");
+        expect(mainPanel.fields["Saved rules"]).toBe("none");
+
+        await show("beta");
+        const betaPanel = await readPermissionsPanel(session, 15_000, (p) => p.fields["Saved rules"] === "none");
+        expect(betaPanel.fields["Saved rules"]).toBe("none");
+
+        const alphaDirect = await probe("alpha", 0, false);
+        expect(alphaDirect).toContain("policy_denied");
+        expect(existsSync(join(workspace, markers[0]))).toBe(false);
+
+        const alphaDelegated = await probe("alpha", 0, true);
+        expect(alphaDelegated).toContain("policy_denied");
+        expect(existsSync(join(workspace, markers[0]))).toBe(false);
+
+        const betaDirect = await probe("beta", 0, false);
+        expect(betaDirect).not.toContain("policy_denied");
+        expect(existsSync(join(workspace, markers[0]))).toBe(true);
+
+        const mainDirect = await probe("main", 0, false);
+        expect(mainDirect).not.toContain("policy_denied");
+        expect(existsSync(join(workspace, markers[0]))).toBe(true);
+
+        // Control: a saved deny on main still blocks alpha, and a saved allow on alpha cannot bypass it.
+        await show("main");
+        await rememberShellRuleOnScreen(session, "deny", commands[1]!, markers[1], 1);
+        const blockedByMain = await probe("alpha", 1, false);
+        expect(blockedByMain).toContain("policy_denied");
+        expect(existsSync(join(workspace, markers[1]))).toBe(false);
+
+        await show("alpha");
+        await rememberShellRuleOnScreen(session, "allow", commands[1]!, markers[1], 2);
+        const stillBlockedDirect = await probe("alpha", 1, false);
+        expect(stillBlockedDirect).toContain("policy_denied");
+        expect(existsSync(join(workspace, markers[1]))).toBe(false);
+
+        const stillBlockedDelegated = await probe("alpha", 1, true);
+        expect(stillBlockedDelegated).toContain("policy_denied");
+        expect(existsSync(join(workspace, markers[1]))).toBe(false);
+      });
+    },
+    180_000,
+  );
+
+  test(
+    "saved-session deny rules fuzz enforces strictest-wins across fixed-seed multi-command sequences",
+    async () => {
+      const agents: readonly SavedDenyAgent[] = ["main", "alpha", "beta"];
+      const markers = ["sd-fz-0.flag", "sd-fz-1.flag", "sd-fz-2.flag", "sd-fz-3.flag"] as const;
+      await withSavedDenyHost(markers, async ({ workspace, session, commands, show, spawn, probe }) => {
+        await spawn("alpha");
+        await spawn("beta");
+
+        const saved: Record<SavedDenyAgent, Map<number, { decision: "deny" | "allow"; id: string }>> = {
+          main: new Map(),
+          alpha: new Map(),
+          beta: new Map(),
+        };
+        let seed = 0x51a7c309;
+        const next = (n: number) => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) % n);
+        const history: string[] = [];
+
+        for (let step = 0; step < 24; step += 1) {
+          const touchedCmd = next(markers.length);
+          if (step < 4 || next(3) !== 2) {
+            const owner = agents[next(agents.length)]!;
+            const existing = saved[owner].get(touchedCmd);
+            await show(owner);
+            if (existing) {
+              history.push(`${step}:revoke:${owner}:c${touchedCmd}`);
+              await revokeShellRuleOnScreen(session, existing.id, saved[owner].size - 1);
+              saved[owner].delete(touchedCmd);
+            } else {
+              const decision: "deny" | "allow" = next(3) === 0 ? "allow" : "deny";
+              history.push(`${step}:${decision}:${owner}:c${touchedCmd}`);
+              const id = await rememberShellRuleOnScreen(
+                session,
+                decision,
+                commands[touchedCmd]!,
+                markers[touchedCmd]!,
+                saved[owner].size + 1,
+              );
+              saved[owner].set(touchedCmd, { decision, id });
+            }
+          }
+          const target = agents[next(agents.length)]!;
+          const cmdIdx = next(2) === 0 ? touchedCmd : next(markers.length);
+          const delegated = target !== "main" && next(2) === 0;
+          history.push(`${step}:probe:${target}:c${cmdIdx}:${delegated ? "del" : "dir"}`);
+          const result = await probe(target, cmdIdx, delegated);
+          const wantDenied =
+            saved.main.get(cmdIdx)?.decision === "deny" || saved[target].get(cmdIdx)?.decision === "deny";
+          const ctx = `step=${step} target=${target} cmd=c${cmdIdx} delegated=${delegated} wantDenied=${wantDenied} history=${JSON.stringify(history)}`;
+          expect(result.includes("policy_denied"), ctx).toBe(wantDenied);
+          expect(existsSync(join(workspace, markers[cmdIdx]!)), ctx).toBe(!wantDenied);
+        }
+      });
+    },
+    240_000,
+  );
 });

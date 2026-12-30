@@ -9092,6 +9092,7 @@ pub fn Runtime(comptime App: type) type {
                 .context = app,
                 .resolve_fn = resolveSubagentAuthority,
                 .child_permission_mode_fn = subagentOwnPermissionMode,
+                .child_permission_state_fn = subagentOwnPermissionState,
                 .parent_permission_mode_fn = subagentParentPermissionMode,
                 .base_fn = resolveSubagentBase,
             };
@@ -9176,6 +9177,21 @@ pub fn Runtime(comptime App: type) type {
                 if (std.mem.eql(u8, child.id, child_id)) return child.agent.permission_mode;
             }
             return null;
+        }
+
+        /// Saved-session permission rules on subagent `child_id`'s own screen.
+        /// Takes `authority_mutex` before `session.permission_state_lock`,
+        /// matching `resolveSubagentAuthority`. Caller owns returned state.
+        fn subagentOwnPermissionState(raw: ?*anyopaque, alloc: Allocator, child_id: []const u8) subagent_authority.HostResolveError!session_permission_state.State {
+            if (comptime !@hasField(App, "child_agents")) return .{};
+            const app: *App = @ptrCast(@alignCast(raw.?));
+            app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
+            defer app.permission_state.authority_mutex.unlock(io_mod.getIo());
+            for (app.child_agents.items) |child| {
+                if (child.agent.role != .subagent or !std.mem.eql(u8, child.id, child_id)) continue;
+                return child.agent.session.snapshotPermissionState(alloc) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.HostAuthorityUnavailable;
+            }
+            return .{};
         }
 
         /// The resolver of the host that started subagent `root_id`, when
@@ -22611,4 +22627,106 @@ test "isDuplicatedInterruptedStepAssistant skips legacy duplicate prose on same 
     var distinct = base;
     distinct.assistant = @constCast("Next step prose.");
     try std.testing.expect(!Runtime(TestApp).isDuplicatedInterruptedStepAssistant(distinct, no_calls));
+}
+
+test "subagentOwnPermissionState holds authority lock, skips instances, and fails closed" {
+    const alloc = std.testing.allocator;
+    const TrackingMutex = struct {
+        held: bool = false,
+        locks: usize = 0,
+
+        fn lockUncancelable(self: *@This(), _: anytype) void {
+            self.held = true;
+            self.locks += 1;
+        }
+        fn unlock(self: *@This(), _: anytype) void {
+            self.held = false;
+        }
+    };
+    const FakeSession = struct {
+        mutex: *TrackingMutex,
+        state: session_permission_state.State = .{},
+        fail: ?anyerror = null,
+        saw_locked: bool = false,
+
+        pub fn snapshotPermissionState(self: *@This(), a: Allocator) !session_permission_state.State {
+            self.saw_locked = self.mutex.held;
+            if (self.fail) |err| return err;
+            return session_permission_state.dupe(a, self.state);
+        }
+    };
+    const FakeAgent = struct {
+        role: agents.Role,
+        session: FakeSession,
+    };
+    const FakeChild = struct {
+        id: []const u8,
+        agent: FakeAgent,
+    };
+    const FakeApp = struct {
+        permission_state: struct { authority_mutex: TrackingMutex = .{} } = .{},
+        child_agents: std.ArrayList(*FakeChild) = .empty,
+    };
+    const NoChildrenApp = struct {
+        permission_state: struct { authority_mutex: TrackingMutex = .{} } = .{},
+    };
+
+    var app: FakeApp = .{};
+    defer app.child_agents.deinit(alloc);
+
+    var instance_same_id: FakeChild = .{
+        .id = "alpha",
+        .agent = .{ .role = .instance, .session = .{ .mutex = &app.permission_state.authority_mutex, .fail = error.InvalidPermissionState } },
+    };
+    var alpha: FakeChild = .{
+        .id = "alpha",
+        .agent = .{ .role = .subagent, .session = .{ .mutex = &app.permission_state.authority_mutex } },
+    };
+    defer alpha.agent.session.state.deinit(alloc);
+    const key = try session_permission_state.RuleKey.init(.command, "cmd-alpha");
+    var applied = try session_permission_state.apply(alloc, alpha.agent.session.state, .{ .set = .{
+        .key = key,
+        .display_identity = "cmd-alpha",
+        .decision = .deny,
+        .expected_generation = null,
+    } });
+    alpha.agent.session.state = applied.takeApplied() orelse return error.TestExpectedAppliedState;
+
+    var broken: FakeChild = .{
+        .id = "broken",
+        .agent = .{ .role = .subagent, .session = .{ .mutex = &app.permission_state.authority_mutex, .fail = error.InvalidPermissionState } },
+    };
+    var oom: FakeChild = .{
+        .id = "oom",
+        .agent = .{ .role = .subagent, .session = .{ .mutex = &app.permission_state.authority_mutex, .fail = error.OutOfMemory } },
+    };
+    try app.child_agents.append(alloc, &instance_same_id);
+    try app.child_agents.append(alloc, &alpha);
+    try app.child_agents.append(alloc, &broken);
+    try app.child_agents.append(alloc, &oom);
+
+    var got = try Runtime(FakeApp).subagentOwnPermissionState(&app, alloc, "alpha");
+    defer got.deinit(alloc);
+    try std.testing.expect(alpha.agent.session.saw_locked);
+    try std.testing.expect(!instance_same_id.agent.session.saw_locked);
+    try std.testing.expect(!app.permission_state.authority_mutex.held);
+    try std.testing.expectEqual(session_permission_state.StateDecision.deny, session_permission_state.decide(got, key));
+
+    var missing = try Runtime(FakeApp).subagentOwnPermissionState(&app, alloc, "missing");
+    defer missing.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), missing.rules.items.len);
+    try std.testing.expect(!app.permission_state.authority_mutex.held);
+
+    try std.testing.expectError(error.HostAuthorityUnavailable, Runtime(FakeApp).subagentOwnPermissionState(&app, alloc, "broken"));
+    try std.testing.expect(broken.agent.session.saw_locked);
+    try std.testing.expect(!app.permission_state.authority_mutex.held);
+
+    try std.testing.expectError(error.OutOfMemory, Runtime(FakeApp).subagentOwnPermissionState(&app, alloc, "oom"));
+    try std.testing.expect(!app.permission_state.authority_mutex.held);
+
+    var no_children: NoChildrenApp = .{};
+    var empty = try Runtime(NoChildrenApp).subagentOwnPermissionState(&no_children, alloc, "alpha");
+    defer empty.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), empty.rules.items.len);
+    try std.testing.expectEqual(@as(usize, 0), no_children.permission_state.authority_mutex.locks);
 }
