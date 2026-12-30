@@ -480,7 +480,10 @@ function encodeJournalRecord(events) {
 }
 
 function wellFormedJson(value) {
-  return JSON.stringify(value)?.replace(/\\(?:\\|u[dD][89a-fA-F][0-9a-fA-F]{2})/g, (match) => (match === "\\\\" ? match : "\uFFFD"));
+  const raw = JSON.stringify(value);
+  if (raw === undefined) return undefined;
+  const clean = raw.replace(/\\(?:\\|u[dD][89a-fA-F][0-9a-fA-F]{2})/g, (match) => (match === "\\\\" ? match : "\uFFFD"));
+  return clean === raw ? raw : JSON.stringify(JSON.parse(clean));
 }
 
 function persistenceBytes(value, what) {

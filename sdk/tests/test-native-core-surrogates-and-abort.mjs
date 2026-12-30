@@ -45,7 +45,12 @@ function toWellFormedDeep(value) {
     const out = {};
     for (const [key, entry] of Object.entries(value)) {
       if (entry === undefined) continue;
-      out[key.toWellFormed()] = toWellFormedDeep(entry);
+      Object.defineProperty(out, key.toWellFormed(), {
+        value: toWellFormedDeep(entry),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return out;
   }
@@ -66,6 +71,67 @@ function hasUnpairedSurrogateEscape(json) {
     slashes = 0;
   }
   return false;
+}
+
+function hasDuplicateJsonKeys(json) {
+  let i = 0;
+  const skipWs = () => {
+    while (i < json.length && (json[i] === " " || json[i] === "\t" || json[i] === "\n" || json[i] === "\r")) i += 1;
+  };
+  const readString = () => {
+    const start = i;
+    i += 1;
+    while (i < json.length) {
+      if (json[i] === "\\") i += 2;
+      else if (json[i] === "\"") { i += 1; return JSON.parse(json.slice(start, i)); }
+      else i += 1;
+    }
+    throw new SyntaxError("unterminated JSON string");
+  };
+  const checkValue = () => {
+    skipWs();
+    const ch = json[i];
+    if (ch === "{") {
+      i += 1;
+      const keys = new Set();
+      skipWs();
+      if (json[i] === "}") { i += 1; return false; }
+      while (i < json.length) {
+        skipWs();
+        const key = readString();
+        if (keys.has(key)) return true;
+        keys.add(key);
+        skipWs();
+        if (json[i] !== ":") throw new SyntaxError(`expected ':' at ${i}`);
+        i += 1;
+        if (checkValue()) return true;
+        skipWs();
+        if (json[i] === ",") { i += 1; continue; }
+        if (json[i] !== "}") throw new SyntaxError(`expected '}' at ${i}`);
+        i += 1;
+        return false;
+      }
+      throw new SyntaxError("unterminated JSON object");
+    }
+    if (ch === "[") {
+      i += 1;
+      skipWs();
+      if (json[i] === "]") { i += 1; return false; }
+      while (i < json.length) {
+        if (checkValue()) return true;
+        skipWs();
+        if (json[i] === ",") { i += 1; continue; }
+        if (json[i] !== "]") throw new SyntaxError(`expected ']' at ${i}`);
+        i += 1;
+        return false;
+      }
+      throw new SyntaxError("unterminated JSON array");
+    }
+    if (ch === "\"") { readString(); return false; }
+    while (i < json.length && !",}] \t\n\r".includes(json[i])) i += 1;
+    return false;
+  };
+  return checkValue();
 }
 
 function createFakeRuntime({ deferPrompt = false } = {}) {
@@ -182,6 +248,7 @@ async function testWellFormedJsonFuzz() {
     assert.ok(initLine.endsWith("\n"));
     const initJson = initLine.slice(0, -1);
     assert.equal(hasUnpairedSurrogateEscape(initJson), false, "initialize frame must contain no unpaired surrogate escapes");
+    assert.equal(hasDuplicateJsonKeys(initJson), false, "initialize frame must contain no duplicate keys");
     const parsedInit = JSON.parse(initJson);
     const expectedInitObj = {
       jsonrpc: "2.0",
@@ -209,6 +276,7 @@ async function testWellFormedJsonFuzz() {
     const promptLine = fake.writes.find((line) => line.includes('"session/prompt"'));
     const promptJson = promptLine.slice(0, -1);
     assert.equal(hasUnpairedSurrogateEscape(promptJson), false, "prompt frame must contain no unpaired surrogate escapes");
+    assert.equal(hasDuplicateJsonKeys(promptJson), false, "prompt frame must contain no duplicate keys");
     const rawPromptObj = {
       jsonrpc: "2.0",
       id: JSON.parse(promptJson).id,
@@ -221,7 +289,29 @@ async function testWellFormedJsonFuzz() {
     await agent.close();
   }
 
-  // Also check object keys that collide after replacement and toJSON() outputs.
+  // Also check object keys that collide after replacement, __proto__ own property, and toJSON() outputs.
+  const collideProps = {};
+  Object.defineProperty(collideProps, "__proto__", {
+    value: { type: "string", default: "own" },
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+  Object.assign(collideProps, {
+    "\ud800": { type: "string" },
+    "\udc00": { type: "number" },
+    "\ud801": { type: "boolean" },
+    "\uFFFD": { type: "integer" },
+    nested: {
+      type: "object",
+      properties: { "\ud800": { type: "string" }, "\udc00": { type: "number" } },
+    },
+  });
+  const shortTokens = ["\ud800", "\ud801", "\udc00", "\udfff", "\uFFFD", "\\ud800", "a"];
+  for (let i = 0; i < 500; i += 1) {
+    const key = shortTokens[Math.floor(rand() * shortTokens.length)] + shortTokens[Math.floor(rand() * shortTokens.length)];
+    collideProps[key] = { type: "string", default: `v${i}` };
+  }
   const collideFake = createFakeRuntime();
   const collideAgent = await createFxEngine({
     runtimeFactory: collideFake.runtimeFactory,
@@ -232,8 +322,8 @@ async function testWellFormedJsonFuzz() {
       description: "ok",
       inputSchema: {
         type: "object",
-        properties: { "\ud800": { type: "string" }, "\ud801": { type: "number" } },
-        nested: { toJSON: () => ({ ["j\udc00"]: "v\ud800" }) },
+        properties: collideProps,
+        nested: { toJSON: () => ({ ["j\udc00"]: "v\ud800", ["j\ud800"]: "v\udc00" }) },
       },
       execute: () => "ok",
     }],
@@ -241,9 +331,26 @@ async function testWellFormedJsonFuzz() {
   try {
     const initJson = collideFake.writes[0].slice(0, -1);
     assert.equal(hasUnpairedSurrogateEscape(initJson), false);
+    assert.equal(hasDuplicateJsonKeys(initJson), false, "colliding surrogate keys must not emit duplicate JSON keys");
     const parsed = JSON.parse(initJson);
+    const parsedProps = parsed.params.clientCapabilities.libfx.tools[0].inputSchema.properties;
+    assert.equal(Object.hasOwn(parsedProps, "__proto__"), true);
+    assert.deepEqual(parsedProps.__proto__, { type: "string", default: "own" });
+    assert.equal(Object.getPrototypeOf(parsedProps), Object.prototype);
+    assert.equal(Object.prototype.default, undefined);
     assert.deepEqual(parsed.params.clientCapabilities.libfx.tools[0].inputSchema.nested, { "j\uFFFD": "v\uFFFD" });
-    assert.ok(Object.hasOwn(parsed.params.clientCapabilities.libfx.tools[0].inputSchema.properties, "\uFFFD"));
+    assert.deepEqual(parsedProps, toWellFormedDeep(collideProps));
+
+    // Fast path: well-formed frames (including literal \ud800 and valid emoji) must not trigger extra JSON.parse.
+    const origParse = JSON.parse;
+    let parseCalls = 0;
+    JSON.parse = (...args) => { parseCalls += 1; return origParse(...args); };
+    try {
+      await collideAgent.prompt("clean \\ud800 \ud83d\ude00 \uFFFD").result;
+    } finally {
+      JSON.parse = origParse;
+    }
+    assert.equal(parseCalls, 1, "only fake runtime write() should parse a well-formed prompt frame");
   } finally {
     await collideAgent.close();
   }
@@ -331,6 +438,58 @@ async function testNativeSurrogates() {
       await withTimeout(agent.close(), "close instructions/tool agent");
     }
   });
+
+  // 2b. colliding tool inputSchema keys must not emit duplicate keys or hang native initialize
+  for (const [label, properties] of [
+    ["high+low surrogate", { "\ud800": { type: "string" }, "\udc00": { type: "number" } }],
+    ["surrogate+replacement", { "\ud800": { type: "string" }, "\uFFFD": { type: "boolean" } }],
+    ["two high surrogates", { "\ud800": { type: "string" }, "\ud801": { type: "integer" } }],
+    ["nested colliding keys", {
+      outer: {
+        type: "object",
+        properties: {
+          "\ud800": { type: "object", properties: { "\udc00": { type: "string" }, "\udc01": { type: "number" } } },
+          "\ud801": { type: "object", properties: { "\ud802": { type: "string" }, "\uFFFD": { type: "boolean" } } },
+        },
+      },
+      inner: {
+        type: "object",
+        properties: { "\ud800": { type: "string" }, "\udc00": { type: "number" } },
+      },
+    }],
+  ]) {
+    await withTempHome(async (home) => {
+      let rawBody;
+      const agent = await withTimeout(createFxEngine({
+        backend: "native",
+        nativeAddon: addon,
+        home,
+        workspaceRoot: home,
+        apiKey: "test-key",
+        model: "m/a",
+        tools: [{
+          name: "collide_schema_tool",
+          description: "ok",
+          inputSchema: { type: "object", properties },
+          execute: () => "ok",
+        }],
+        fetch(_url, init) {
+          if (init.method === "GET") return catalogResponse();
+          rawBody = Buffer.from(init.body).toString("utf8");
+          return okResponse();
+        },
+      }), `create agent with colliding schema keys (${label})`, 2000);
+      try {
+        const result = await withTimeout(agent.prompt("hello").result, `prompt with colliding schema keys (${label})`, 2000);
+        assert.equal(result.stopReason, "end_turn");
+        assert.equal(hasDuplicateJsonKeys(rawBody), false, `gateway request for ${label} must have no duplicate keys`);
+        const tool = JSON.parse(rawBody).tools.find((entry) => entry.name === "collide_schema_tool");
+        assert.deepEqual(tool.inputSchema.properties, toWellFormedDeep(properties));
+      } finally {
+        await withTimeout(agent.close(), `close colliding schema agent (${label})`, 2000);
+      }
+    });
+  }
 
   // 3. tool returning plain string with lone surrogate, and rich tool result with lone surrogate
   for (const [label, toolReturn, checkOutput] of [
