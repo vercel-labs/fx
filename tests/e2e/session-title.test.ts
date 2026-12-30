@@ -1274,7 +1274,7 @@ test("fx ask never sends the title with another account's login on the same team
   try {
     issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
     const issuerUrl = issuer.issuerUrl;
-    const accountAKey = seedSameTeamAccount(fixture.home, issuerUrl, "tok-acct-a", "acct_a");
+    seedSameTeamAccount(fixture.home, issuerUrl, "tok-acct-a", "acct_a");
     gateway = startReasoningGateway();
     let titlesBeforeRelease = 0;
     const record = gateway.reset({
@@ -1310,7 +1310,8 @@ test("fx ask never sends the title with another account's login on the same team
         earlyExit = gate.early;
       } else {
         titlesBeforeRelease = record.titleCalls.length;
-        replaceSameTeamAccount(fixture.home, issuerUrl, accountAKey, "tok-acct-b", "acct_b");
+        // Keep account A signed in alongside B; adding B must not steer this process to B.
+        seedSameTeamAccount(fixture.home, issuerUrl, "tok-acct-b", "acct_b");
       }
     } finally {
       releaseModels.resolve();
@@ -1356,7 +1357,7 @@ test("fx ask never sends the title with another account's login on the same team
   try {
     issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
     const issuerUrl = issuer.issuerUrl;
-    const accountAKey = seedSameTeamAccount(fixture.home, issuerUrl, "tok-acct-a", "acct_a");
+    seedSameTeamAccount(fixture.home, issuerUrl, "tok-acct-a", "acct_a");
     gateway = startReasoningGateway();
     let titleAttempts = 0;
     const record = gateway.reset({
@@ -1364,7 +1365,8 @@ test("fx ask never sends the title with another account's login on the same team
       onTitle: () => {
         titleAttempts += 1;
         if (titleAttempts === 1) {
-          replaceSameTeamAccount(fixture.home, issuerUrl, accountAKey, "tok-acct-b", "acct_b");
+          // Keep account A signed in alongside B; adding B must not steer retries to B.
+          seedSameTeamAccount(fixture.home, issuerUrl, "tok-acct-b", "acct_b");
           return unauthorized();
         }
         return fakeGatewayFinalText(GENERATED_TITLE);
@@ -1391,6 +1393,139 @@ test("fx ask never sends the title with another account's login on the same team
     expect(issuer.refreshes).toHaveLength(0);
     expect(storedFxLoginToken(fixture.home)).toBe("tok-acct-b");
     expect(lastTitle(root, endedLogLines)).toContain("refactor the renderer loop");
+  } finally {
+    gateway?.stop();
+    issuer?.stop();
+    cleanupIsolatedTestHome(fixture.home);
+  }
+}, 45_000);
+
+test("fx ask refuses to send when account A is deleted on the same team before send", async () => {
+  const fixture = createIsolatedReasoningFixture();
+  const root: FixtureRoot = { root: fixture.home, home: fixture.home, workspace: fixture.workspace };
+  const tracePath = join(fixture.home, "trace.log");
+  const modelsArrived = createDeferred<void>();
+  const releaseModels = createDeferred<void>();
+  const payload = buildReasoningModelsPayload([
+    { id: MAIN_MODEL, efforts: ["medium", "high"] },
+    { id: TITLE_MODEL, efforts: ["high", "medium", "low", "none"] },
+  ]);
+  let issuer: ReturnType<typeof startFakeIssuer> | undefined;
+  let gateway: ReturnType<typeof startReasoningGateway> | undefined;
+  try {
+    issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
+    const issuerUrl = issuer.issuerUrl;
+    const accountAKey = seedSameTeamAccount(fixture.home, issuerUrl, "tok-acct-a", "acct_a");
+    gateway = startReasoningGateway();
+    const record = gateway.reset({
+      modelsResponse: async () => {
+        modelsArrived.resolve();
+        await releaseModels.promise;
+        return Response.json(payload);
+      },
+      onTitle: () => fakeGatewayFinalText(GENERATED_TITLE),
+      onMain: () => fakeGatewayFinalText("MAIN_ANSWER_OK"),
+    });
+    const askPromise = runFx(["ask", FIRST_PROMPT], {
+      cwd: fixture.workspace,
+      env: { ...sameTeamLoginEnv(root, gateway, issuer, tracePath), FX_TRACE_SCOPES: "session,auth,gateway" },
+      timeoutMs: 30_000,
+    });
+    let earlyExit: Awaited<typeof askPromise> | undefined;
+    try {
+      const gate = await Promise.race([
+        modelsArrived.promise.then(() => "models" as const),
+        askPromise.then((early) => ({ early })),
+      ]);
+      if (gate !== "models") {
+        earlyExit = gate.early;
+      } else {
+        replaceSameTeamAccount(fixture.home, issuerUrl, accountAKey, "tok-acct-b", "acct_b");
+      }
+    } finally {
+      releaseModels.resolve();
+    }
+    const result = earlyExit ?? await askPromise;
+    expect(
+      earlyExit,
+      earlyExit ? `fx ask exited before requesting /models (code=${earlyExit.code}): ${earlyExit.stderr}` : undefined,
+    ).toBeUndefined();
+    const diag = `trace=${tracePath} code=${result.code} stderr=${result.stderr} main=${JSON.stringify(record.mainCalls.map((c) => c.authorization))} title=${JSON.stringify(record.titleCalls.map((c) => c.authorization))}`;
+    expect(result.timedOut, diag).toBe(false);
+    expect(result.code, diag).not.toBe(0);
+    expect(result.stderr, diag).toContain("credential refresh unavailable");
+    expect(record.unexpected, diag).toEqual([]);
+    expect(record.mainCalls, diag).toHaveLength(0);
+    expect(record.titleCalls, diag).toHaveLength(0);
+    expect(issuer.refreshes, diag).toHaveLength(0);
+    expect(storedFxLoginToken(fixture.home), diag).toBe("tok-acct-b");
+  } finally {
+    releaseModels.resolve();
+    gateway?.stop();
+    issuer?.stop();
+    cleanupIsolatedTestHome(fixture.home);
+  }
+}, 45_000);
+
+test("fx ask refuses subsequent sends when account A is deleted on the same team after a 401", async () => {
+  const fixture = createIsolatedReasoningFixture();
+  const root: FixtureRoot = { root: fixture.home, home: fixture.home, workspace: fixture.workspace };
+  const tracePath = join(fixture.home, "trace.log");
+  const payload = buildReasoningModelsPayload([
+    { id: MAIN_MODEL, efforts: ["medium", "high"] },
+    { id: TITLE_MODEL, efforts: ["high", "medium", "low", "none"] },
+  ]);
+  let issuer: ReturnType<typeof startFakeIssuer> | undefined;
+  let gateway: ReturnType<typeof startReasoningGateway> | undefined;
+  try {
+    issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
+    const issuerUrl = issuer.issuerUrl;
+    const accountAKey = seedSameTeamAccount(fixture.home, issuerUrl, "tok-acct-a", "acct_a");
+    gateway = startReasoningGateway();
+    let titleAttempts = 0;
+    let deleted = false;
+    const record = gateway.reset({
+      modelsResponse: () => Response.json(payload),
+      onTitle: () => {
+        titleAttempts += 1;
+        if (titleAttempts === 1) {
+          replaceSameTeamAccount(fixture.home, issuerUrl, accountAKey, "tok-acct-b", "acct_b");
+          deleted = true;
+          return unauthorized();
+        }
+        return fakeGatewayFinalText(GENERATED_TITLE);
+      },
+      onMain: async (_call, mainIndex) => {
+        await waitUntil(
+          () => traceHas(tracePath, "event=title_generation_done"),
+          "the title task to finish before the main answer",
+        );
+        // Step 1's preflight runs concurrently with the title thread; if it passed just before
+        // onTitle #1 deleted A (even if its HTTP bytes arrive after), emit a tool call so step 2
+        // runs preflight strictly after the deletion and fails deterministically.
+        return mainIndex === 0
+          ? fakeShellRun("c_after_401", "true", { profile: "clean" })
+          : fakeGatewayFinalText("MAIN_ANSWER_OK");
+      },
+    });
+    const result = await runFx(["ask", FIRST_PROMPT], {
+      cwd: fixture.workspace,
+      env: { ...sameTeamLoginEnv(root, gateway, issuer, tracePath), FX_TRACE_SCOPES: "session,auth,gateway" },
+      timeoutMs: 30_000,
+    });
+    const diag = `trace=${tracePath} code=${result.code} stderr=${result.stderr} main=${JSON.stringify(record.mainCalls.map((c) => ({ seq: c.seq, auth: c.authorization })))} title=${JSON.stringify(record.titleCalls.map((c) => ({ seq: c.seq, auth: c.authorization })))}`;
+    expect(result.timedOut, diag).toBe(false);
+    expect(deleted, diag).toBe(true);
+    expect(result.code, diag).not.toBe(0);
+    expect(result.stderr, diag).toContain("credential refresh unavailable");
+    expect(traceHas(tracePath, "outcome=refused_unavailable"), diag).toBe(true);
+    expect(record.unexpected, diag).toEqual([]);
+    expect(record.titleCalls, diag).toHaveLength(1);
+    expect(record.titleCalls.map((c) => c.authorization), diag).toEqual(["Bearer tok-acct-a"]);
+    expect(record.mainCalls.length, diag).toBeLessThanOrEqual(1);
+    expect(record.mainCalls.every((c) => c.authorization === "Bearer tok-acct-a"), diag).toBe(true);
+    expect(issuer.refreshes, diag).toHaveLength(0);
+    expect(storedFxLoginToken(fixture.home), diag).toBe("tok-acct-b");
   } finally {
     gateway?.stop();
     issuer?.stop();

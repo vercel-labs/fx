@@ -24,8 +24,11 @@ import { gifFrameCount, paddedPng, solidGif, solidPng } from "./fixtures/image-e
 import { sessionDir } from "./saved-sessions";
 import {
   confirmationReplay,
+  FAKE_GATEWAY_MODEL,
+  fakeGatewayFinalText,
   fakeGatewayHeldDecision,
   fakeGatewayTitleDefault,
+  fakeGatewayToolCall,
   startDynamicFakeGateway,
   TITLE_GENERATION_MARKER,
 } from "./tmux-helpers";
@@ -2156,24 +2159,163 @@ describe("filesystem path handling", () => {
         const outputs = await runToolSequence(root, [
           { name: "glob_files", input: { pattern: "*.py", head_limit: 1 }, status: "error" },
           { name: "edit_file", input: { path: "notes.txt", old_string: "old", new_string: "new", replace_all: true }, status: "error" },
+          { name: "edit_file", input: { path: "notes.txt", old_string: "old", new_string: "new", edit_range: "v1:1:1:0000000000000000000000000000000000000000000000000000000000000000" }, status: "error" },
+          { name: "read_file", input: { path: "notes.txt", for_edit: true }, status: "error" },
           { name: "write_file", input: { path: "made.txt", content: "x", mode: "append" }, status: "error" },
           { name: "glob_files", input: { pattern: "*.py", mode: null } },
         ]);
-        expect(outputs.slice(0, 3)).toEqual([
+        expect(outputs.slice(0, 5)).toEqual([
           'glob_files has no field "head_limit"; its fields are pattern, path, mode',
-          'edit_file has no field "replace_all"; its fields are path, old_string, edit_range, new_string',
+          'edit_file has no field "replace_all"; its fields are path, old_string, new_string',
+          'edit_file has no field "edit_range"; its fields are path, old_string, new_string',
+          'read_file has no field "for_edit"; its fields are path, start_line, line_count',
           'write_file has no field "mode"; its fields are path, content',
         ]);
         // Nothing ran: the file keeps both words and no file was made.
         expect(readFileSync(join(root.workspace, "notes.txt"), "utf8")).toBe("old old\n");
         expect(existsSync(join(root.workspace, "made.txt"))).toBe(false);
         // A null asks for nothing, so the search still runs.
-        expect(outputs[3]).toContain("a.py");
+        expect(outputs[5]).toContain("a.py");
       } finally {
         rmSync(root.root, { recursive: true, force: true });
       }
     },
     TIMEOUT,
+  );
+
+  test(
+    "seeded outside fuzz: read_file and edit_file reject non-null for_edit and edit_range and allow null",
+    async () => {
+      const zero = "0".repeat(64);
+      const values: unknown[] = [true, false, "x", "", 1, 0, null, {}, [], `v1:1:1:${zero}`];
+      const expectedFields = {
+        read_file: "path, start_line, line_count",
+        edit_file: "path, old_string, new_string",
+      } as const;
+      const makeRng = (seed: number) => {
+        let a = seed >>> 0;
+        return () => {
+          a = (a + 0x6d2b79f5) >>> 0;
+          let t = a;
+          t = Math.imul(t ^ (t >>> 15), t | 1);
+          t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      };
+      for (let seed = 1; seed <= 25; seed += 1) {
+        const next = makeRng(seed * 7919);
+        const pick = <T,>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
+        const root = createIsolatedRoot();
+        const file = join(root.workspace, "f.txt");
+        const tracePath = join(root.root, "trace.log");
+        const model = Array.from({ length: 10 }, (_, k) => `line${k}`);
+        writeFileSync(file, `${model.join("\n")}\n`);
+        type Call = {
+          name: "read_file" | "edit_file";
+          input: Record<string, unknown>;
+          extra: string | null;
+          expectError: boolean;
+          after: string;
+        };
+        const calls: Call[] = [];
+        for (let i = 0; i < 8; i += 1) {
+          const name = next() < 0.5 ? "read_file" : "edit_file";
+          const input: Record<string, unknown> = { path: "f.txt" };
+          if (name === "read_file" && next() < 0.5) {
+            input.start_line = 1 + Math.floor(next() * 5);
+            input.line_count = 1 + Math.floor(next() * 5);
+          }
+          let target = -1;
+          if (name === "edit_file") {
+            target = Math.floor(next() * model.length);
+            input.old_string = model[target];
+            input.new_string = `${model[target]}_s${seed}_${i}`;
+          }
+          const roll = next();
+          const extra = roll < 0.35
+            ? null
+            : roll < 0.75
+              ? (name === "read_file" ? "for_edit" : "edit_range")
+              : (name === "read_file" ? "edit_range" : "for_edit");
+          let value: unknown;
+          if (extra !== null) {
+            value = pick(values);
+            input[extra] = value;
+          }
+          const keys = Object.keys(input).sort(() => next() - 0.5);
+          const shuffled = Object.fromEntries(keys.map((k) => [k, input[k]]));
+          const expectError = extra !== null && value !== null;
+          if (!expectError && name === "edit_file") model[target] = input.new_string as string;
+          calls.push({ name, input: shuffled, extra: expectError ? extra : null, expectError, after: `${model.join("\n")}\n` });
+        }
+        const snapshots: string[] = [];
+        let index = 0;
+        const gw = startDynamicFakeGateway(() => {
+          if (index > 0) snapshots.push(readFileSync(file, "utf8"));
+          const call = calls[index];
+          index += 1;
+          return call ? fakeGatewayToolCall(`f${index - 1}`, call.name, call.input) : fakeGatewayFinalText("fuzz done");
+        });
+        try {
+          const res = await runFx(
+            ["ask", "--auto", "--json", "--no-save", "Fuzz."],
+            {
+              cwd: root.workspace,
+              env: {
+                HOME: root.home,
+                AI_GATEWAY_API_KEY: "fake-file-paths-key",
+                VERCEL_OIDC_TOKEN: undefined,
+                FX_GATEWAY_BASE_URL: gw.baseUrl,
+                FX_GATEWAY_CHAT_URL: gw.chatUrl,
+                FX_TEST_GATEWAY_CHAT_URL: gw.chatUrl,
+                FX_TEST_GATEWAY_MODELS_URL: `${gw.baseUrl}/coding-agent/v1/models`,
+                FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+                FX_MODEL: FAKE_GATEWAY_MODEL,
+                FX_AUTO_UPGRADE: "0",
+                FX_SOUND: "0",
+                FX_DISABLE_KEYCHAIN: "1",
+                FX_TRACE_LOG: tracePath,
+                FX_TRACE_SCOPES: "tool",
+              },
+              timeoutMs: TIMEOUT,
+            },
+          );
+          const label = `seed=${seed} trace=${tracePath}`;
+          expect(res.timedOut, label).toBe(false);
+          expect(res.code, `${label}\nstderr=${res.stderr}`).toBe(0);
+          expect(res.stderr, label).not.toMatch(/panic|segfault|reached unreachable/i);
+          const statuses = parseFxJson(res).tool_calls.map((c) => c.status);
+          const last = gw.requests.at(-1)!.body;
+          calls.forEach((call, k) => {
+            const out = toolResultOutput(last, `f${k}`);
+            const callLabel = `${label} call=${k} ${JSON.stringify(call.input)}`;
+            if (call.expectError) {
+              expect(statuses[k], callLabel).toBe("error");
+              expect(out, callLabel).toBe(`${call.name} has no field "${call.extra}"; its fields are ${expectedFields[call.name]}`);
+            } else {
+              expect(statuses[k], `${callLabel} out=${out}`).toBe("success");
+            }
+            expect(snapshots[k], callLabel).toBe(call.after);
+          });
+          if (seed === 1) {
+            const req = JSON.parse(gw.requests[0]!.body) as { tools: Array<Record<string, any>> };
+            const byName = Object.fromEntries(req.tools.map((t) => [t.name ?? t.function?.name, t]));
+            const editDesc = String(byName.edit_file?.description ?? byName.edit_file?.function?.description ?? "");
+            expect(editDesc).toContain("Batch independent small edits in one reply");
+            expect(editDesc).not.toContain("make at most a few edits");
+            const props = (t: Record<string, any> | undefined) => (t?.inputSchema ?? t?.parameters ?? t?.function?.parameters)?.properties ?? {};
+            expect(props(byName.read_file)).not.toHaveProperty("for_edit");
+            expect(props(byName.read_file)).not.toHaveProperty("edit_range");
+            expect(props(byName.edit_file)).not.toHaveProperty("for_edit");
+            expect(props(byName.edit_file)).not.toHaveProperty("edit_range");
+          }
+        } finally {
+          gw.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT * 6,
   );
 
   test(
@@ -2187,7 +2329,7 @@ describe("filesystem path handling", () => {
           { name: "edit_file", input: { path: "notes.txt", old_string: "alpha", new_string: "beta" } },
         ]);
         expect(outputs[0]).toBe(
-          'edit_file has no fields "old_text", "new_text"; requires string fields "old_string", "new_string"; its fields are path, old_string, edit_range, new_string',
+          'edit_file has no fields "old_text", "new_text"; requires string fields "old_string", "new_string"; its fields are path, old_string, new_string',
         );
         expect(readFileSync(join(root.workspace, "notes.txt"), "utf8")).toBe("beta\n");
       } finally {
@@ -2212,7 +2354,7 @@ describe("filesystem path handling", () => {
           { name: "read_file", input: { path: "notes.txt" } },
         ]);
         expect(outputs.slice(0, 5)).toEqual([
-          'read_file has no field "file"; requires string field "path"; its fields are path, start_line, line_count, for_edit',
+          'read_file has no field "file"; requires string field "path"; its fields are path, start_line, line_count',
           'glob_files has no field "glob"; requires string field "pattern"; its fields are pattern, path, mode',
           'grep_files has no fields "query", "glob"; requires string field "pattern"; its fields are pattern, path, include, case_insensitive, mode, context_lines, head_limit, offset',
           'web_fetch fields "link", "format" are not allowed; field "url" is required',
@@ -4320,5 +4462,351 @@ describe("edit_file miss hints", () => {
       }
     },
     TIMEOUT,
+  );
+});
+
+describe("apply-phase file mutation OS errors", () => {
+  type JsonToolCall = {
+    call_id?: string;
+    name: string;
+    status: string;
+    result?: { text?: string };
+  };
+  type JsonAskResult = {
+    type?: string;
+    output: string;
+    tool_calls: JsonToolCall[];
+  };
+  type StreamEvent = {
+    type: string;
+    call_id?: string;
+    name?: string;
+    status?: string;
+    error?: string;
+    tool_calls?: JsonToolCall[];
+  };
+
+  function findStageFiles(dir: string): string[] {
+    const found: string[] = [];
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.name.startsWith(".fx-stage-")) found.push(full);
+      if (entry.isDirectory()) found.push(...findStageFiles(full));
+    }
+    return found;
+  }
+
+  function askEnv(
+    home: string,
+    fxHome: string,
+    gateway: { baseUrl: string; chatUrl: string },
+    tracePath: string,
+  ): Record<string, string | undefined> {
+    return {
+      HOME: home,
+      FX_HOME: fxHome,
+      AI_GATEWAY_API_KEY: "fake-apply-error-key",
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+      FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+      FX_MODEL: MODEL,
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "tool",
+    };
+  }
+
+  function restoreModes(list: Array<{ path: string; mode: number }>) {
+    while (list.length > 0) {
+      const item = list.pop()!;
+      try {
+        chmodSync(item.path, item.mode);
+      } catch {}
+    }
+  }
+
+  test(
+    "edit_file and write_file surface apply-phase AccessDenied with plain-word status_detail",
+    async () => {
+      const root = realpathSync(createIsolatedTestHome());
+      const home = join(root, "home");
+      const fxHome = join(home, ".fx");
+      const workspace = join(root, "workspace");
+      mkdirSync(fxHome, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(fxHome, "settings.json"), "{}\n");
+
+      const restoreList: Array<{ path: string; mode: number }> = [];
+      let queue: Array<() => Response> = [];
+      let turnBodies: string[] = [];
+      const gateway = startDynamicFakeGateway((body) => {
+        turnBodies.push(body);
+        const next = queue.shift();
+        return next ? next() : new Response("unexpected gateway request", { status: 500 });
+      });
+
+      try {
+        const roFile = join(workspace, "readonly.txt");
+        writeFileSync(roFile, "old value\n");
+        chmodSync(roFile, 0o444);
+        restoreList.push({ path: roFile, mode: 0o644 });
+
+        const targets: Array<{ kind: string; rel: string; abs: string; initial: string; oldWord: string }> = [
+          { kind: "ro-file", rel: "readonly.txt", abs: roFile, initial: "old value\n", oldWord: "old" },
+        ];
+        if (process.getuid?.() !== 0) {
+          const lockedDir = join(workspace, "locked");
+          const insideFile = join(lockedDir, "inside.txt");
+          mkdirSync(lockedDir, { recursive: true });
+          writeFileSync(insideFile, "keep me\n");
+          chmodSync(lockedDir, 0o555);
+          restoreList.push({ path: lockedDir, mode: 0o755 });
+          targets.push({ kind: "ro-dir", rel: "locked/inside.txt", abs: insideFile, initial: "keep me\n", oldWord: "keep" });
+        }
+
+        const expectedError = "file mutation failed before commit: AccessDenied";
+        for (const mode of ["--json", "--stream-events"] as const) {
+          for (const target of targets) {
+            const editId = `edit-${mode.slice(2)}-${target.kind}`;
+            const writeId = `write-${mode.slice(2)}-${target.kind}`;
+            const tracePath = join(root, `trace-${mode.slice(2)}-${target.kind}.log`);
+            turnBodies = [];
+            queue = [
+              () => toolCall(editId, "edit_file", { path: target.rel, old_string: target.oldWord, new_string: "changed" }),
+              () => toolCall(writeId, "write_file", { path: target.rel, content: "changed\n" }),
+              () => finalText("DONE"),
+            ];
+
+            const res = await runFx(
+              ["ask", mode, "--yolo", "--no-save", "Update the target file."],
+              {
+                cwd: workspace,
+                env: askEnv(home, fxHome, gateway, tracePath),
+                timeoutMs: TIMEOUT,
+              },
+            );
+            expect(res.timedOut, `${mode} ${target.kind} trace=${tracePath}`).toBe(false);
+            expect(res.code, `${mode} ${target.kind} trace=${tracePath}\nstderr=${res.stderr}`).toBe(0);
+            expect(turnBodies.length, `${mode} ${target.kind} trace=${tracePath}`).toBe(3);
+
+            let toolCalls: JsonToolCall[];
+            if (mode === "--json") {
+              const parsed = JSON.parse(res.stdout.trim()) as JsonAskResult;
+              toolCalls = parsed.tool_calls;
+            } else {
+              const events = res.stdout
+                .trim()
+                .split("\n")
+                .filter(Boolean)
+                .map((line) => JSON.parse(line) as StreamEvent);
+              for (const callId of [editId, writeId]) {
+                const toolEnd = events.find((ev) => ev.type === "tool_end" && ev.call_id === callId);
+                expect(toolEnd, `missing tool_end for ${callId} trace=${tracePath}`).toBeDefined();
+                expect(toolEnd!.status, `${callId} trace=${tracePath}`).not.toBe("completed");
+                expect(toolEnd!.error ?? "", `${callId} trace=${tracePath}`).toContain("access was denied");
+                expect(toolEnd!.error ?? "", `${callId} trace=${tracePath}`).not.toContain("AccessDenied");
+                expect(toolEnd!.error ?? "", `${callId} trace=${tracePath}`).not.toContain("rejected");
+              }
+              const resultEvent = events.find((ev) => ev.type === "result");
+              expect(resultEvent, `missing result event trace=${tracePath}`).toBeDefined();
+              toolCalls = resultEvent!.tool_calls ?? [];
+            }
+
+            for (const callId of [editId, writeId]) {
+              const entry = toolCalls.find((tc) => tc.call_id === callId);
+              expect(entry, `missing tool_call ${callId} trace=${tracePath}`).toBeDefined();
+              expect(entry!.result?.text ?? "", `${callId} trace=${tracePath}`).toContain(expectedError);
+            }
+
+            expect(toolResultOutput(turnBodies[1]!, editId), `model edit trace=${tracePath}`).toContain(expectedError);
+            expect(toolResultOutput(turnBodies[2]!, writeId), `model write trace=${tracePath}`).toContain(expectedError);
+
+            const trace = readFileSync(tracePath, "utf8");
+            expect(trace, `trace=${tracePath}`).toContain(`call_id=${editId} reason=io_failure err=AccessDenied`);
+            expect(trace, `trace=${tracePath}`).toContain(`call_id=${writeId} reason=io_failure err=AccessDenied`);
+
+            expect(readFileSync(target.abs, "utf8")).toBe(target.initial);
+            expect(findStageFiles(workspace)).toEqual([]);
+          }
+        }
+      } finally {
+        gateway.stop();
+        restoreModes(restoreList);
+        cleanupIsolatedTestHome(root);
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "seeded fuzz surfaces apply-phase AccessDenied across edit_file and write_file",
+    async () => {
+      const root = realpathSync(createIsolatedTestHome());
+      const home = join(root, "home");
+      const fxHome = join(home, ".fx");
+      const workspace = join(root, "workspace");
+      mkdirSync(fxHome, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(fxHome, "settings.json"), "{}\n");
+
+      let state = 0x7f4a7c15 >>> 0;
+      const nextU32 = () => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return (t ^ (t >>> 14)) >>> 0;
+      };
+      const pick = <T,>(items: readonly T[]): T => items[nextU32() % items.length]!;
+
+      const fileNames = [
+        "note (1).txt",
+        "caf\u00e9 draft.md",
+        "plain.txt",
+        "item (a b) \u65e5\u672c\u8a9e.txt",
+        "na\u00efve file.log",
+      ] as const;
+      const dirNames = [
+        "dir (1)",
+        "caf\u00e9 sub",
+        "nested",
+        "folder (x y)",
+        "sub_\u00f1",
+      ] as const;
+      const nonRoot = process.getuid?.() !== 0;
+      const kinds = nonRoot
+        ? (["ro-file", "ro-dir", "writable"] as const)
+        : (["ro-file", "writable"] as const);
+      const tools = ["edit_file", "write_file"] as const;
+      const expectedError = "file mutation failed before commit: AccessDenied";
+
+      const restoreList: Array<{ path: string; mode: number }> = [];
+      let queue: Array<() => Response> = [];
+      let turnBodies: string[] = [];
+      const gateway = startDynamicFakeGateway((body) => {
+        turnBodies.push(body);
+        const next = queue.shift();
+        return next ? next() : new Response("unexpected gateway request", { status: 500 });
+      });
+
+      try {
+        let failureCount = 0;
+        for (let trial = 0; trial < 20; trial += 1) {
+          const tool = pick(tools);
+          const kind = pick(kinds);
+          const nested = kind === "ro-dir" || (nextU32() & 1) === 1;
+          const fileName = `t${trial}-${pick(fileNames)}`;
+          let relPath = fileName;
+          let parentAbs = workspace;
+          if (nested) {
+            const d1 = `t${trial}-${pick(dirNames)}`;
+            const deep = (nextU32() & 1) === 1;
+            if (deep) {
+              const d2 = pick(dirNames);
+              parentAbs = join(workspace, d1, d2);
+              relPath = `${d1}/${d2}/${fileName}`;
+            } else {
+              parentAbs = join(workspace, d1);
+              relPath = `${d1}/${fileName}`;
+            }
+            mkdirSync(parentAbs, { recursive: true });
+          }
+
+          const absPath = join(parentAbs, fileName);
+          const initial = `line-alpha-${trial}\nline-beta-${trial}\n`;
+          const updated = `line-alpha-${trial}\nline-gamma-${trial}\n`;
+          writeFileSync(absPath, initial);
+
+          const trialRestore: Array<{ path: string; mode: number }> = [];
+          if (kind === "ro-file") {
+            chmodSync(absPath, 0o444);
+            trialRestore.push({ path: absPath, mode: 0o644 });
+            restoreList.push({ path: absPath, mode: 0o644 });
+          } else if (kind === "ro-dir") {
+            chmodSync(parentAbs, 0o555);
+            trialRestore.push({ path: parentAbs, mode: 0o755 });
+            restoreList.push({ path: parentAbs, mode: 0o755 });
+          }
+
+          const callId = `fuzz-apply-${trial}`;
+          const tracePath = join(root, `fuzz-trace-${trial}.log`);
+          const input = tool === "edit_file"
+            ? { path: relPath, old_string: `line-beta-${trial}`, new_string: `line-gamma-${trial}` }
+            : { path: relPath, content: updated };
+          const mode = (trial & 1) === 0 ? "--json" : "--stream-events";
+
+          turnBodies = [];
+          queue = [
+            () => toolCall(callId, tool, input),
+            () => finalText("OK"),
+          ];
+
+          try {
+            const res = await runFx(
+              ["ask", mode, "--yolo", "--no-save", `Trial ${trial}`],
+              {
+                cwd: workspace,
+                env: askEnv(home, fxHome, gateway, tracePath),
+                timeoutMs: TIMEOUT,
+              },
+            );
+            const label = `trial=${trial} tool=${tool} kind=${kind} mode=${mode} trace=${tracePath}`;
+            expect(res.timedOut, label).toBe(false);
+            expect(res.code, `${label}\nstderr=${res.stderr}`).toBe(0);
+            expect(turnBodies.length, label).toBe(2);
+
+            let toolCalls: JsonToolCall[];
+            let toolEnd: StreamEvent | undefined;
+            if (mode === "--json") {
+              toolCalls = (JSON.parse(res.stdout.trim()) as JsonAskResult).tool_calls;
+            } else {
+              const events = res.stdout
+                .trim()
+                .split("\n")
+                .filter(Boolean)
+                .map((line) => JSON.parse(line) as StreamEvent);
+              toolEnd = events.find((ev) => ev.type === "tool_end" && ev.call_id === callId);
+              toolCalls = events.find((ev) => ev.type === "result")?.tool_calls ?? [];
+            }
+            const entry = toolCalls.find((tc) => tc.call_id === callId);
+            expect(entry, label).toBeDefined();
+
+            if (kind === "writable") {
+              expect(entry!.status, label).toBe("success");
+              expect(readFileSync(absPath, "utf8"), label).toBe(updated);
+              if (existsSync(tracePath)) {
+                expect(readFileSync(tracePath, "utf8"), label).not.toContain(`call_id=${callId} reason=io_failure`);
+              }
+            } else {
+              failureCount += 1;
+              expect(entry!.result?.text ?? "", label).toContain(expectedError);
+              expect(toolResultOutput(turnBodies[1]!, callId), label).toContain(expectedError);
+              if (toolEnd) {
+                expect(toolEnd.error ?? "", label).toContain("access was denied");
+                expect(toolEnd.error ?? "", label).not.toContain("AccessDenied");
+              }
+              const trace = readFileSync(tracePath, "utf8");
+              expect(trace, label).toContain(`call_id=${callId} reason=io_failure err=AccessDenied`);
+              expect(readFileSync(absPath, "utf8"), label).toBe(initial);
+            }
+            expect(findStageFiles(parentAbs), label).toEqual([]);
+          } finally {
+            restoreModes(trialRestore);
+          }
+        }
+        expect(failureCount).toBeGreaterThan(0);
+        expect(findStageFiles(workspace)).toEqual([]);
+      } finally {
+        gateway.stop();
+        restoreModes(restoreList);
+        cleanupIsolatedTestHome(root);
+      }
+    },
+    TIMEOUT * 5,
   );
 });
