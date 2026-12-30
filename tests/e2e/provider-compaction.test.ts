@@ -134,7 +134,7 @@ function flat(pane: string): string {
 const LOCAL_COMPACTION_QUESTION = "This compaction will happen locally, not server-side, and the model may lose some saved thinking. Continue?";
 
 function noteCount(pane: string, model: string): number {
-  return flat(pane).split(`Compaction can drop the saved thinking of ${model}, so the next reply may miss some context. Press Esc to cancel.`).length - 1;
+  return flat(pane).split(`Compaction can drop the saved thinking of ${model}, so the next reply may miss some context. Press esc to cancel.`).length - 1;
 }
 
 /** The first agent request whose newest user message names `turn`. */
