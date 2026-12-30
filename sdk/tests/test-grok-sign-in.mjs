@@ -544,6 +544,174 @@ assert.throws(() => normalizeGrokCredentials({ accessToken: "opaque" }), /Grok c
     assert.deepEqual(spent, ["rt-1", "rt-2", "rt-3"]);
   }
 
+  // A stale intermediate read under refreshLock does not downgrade past a newer remembered rotation.
+  {
+    const spent = [];
+    let failSave = false;
+    let reads = 0;
+    const sequence = [
+      { ...initial },
+      { ...initial },
+      { ...initial },
+      { ...initial, refreshToken: "rt-2" },
+      { ...initial },
+      { ...initial, refreshToken: "rt-2" },
+    ];
+    let step = 0;
+    let held = Promise.resolve();
+    const refreshLock = (_info, run) => {
+      const next = held.then(run);
+      held = next.catch(() => {});
+      return next;
+    };
+    const fetch = async (url, init = {}) => {
+      if (url === tokenUrl) {
+        const rt = new URLSearchParams(String(init.body)).get("refresh_token");
+        assert.equal(spent.includes(rt), false, `stale-intermediate-lock: spent ${rt} redeemed twice`);
+        spent.push(rt);
+        step += 1;
+        return Response.json({ access_token: `at-${step + 1}`, refresh_token: `rt-${step + 1}`, expires_in: 21600, token_type: "Bearer" });
+      }
+      if (url === userinfoUrl) {
+        const auth = new Headers(init.headers).get("authorization");
+        if (auth === "Bearer at-2" || auth === "Bearer at-3") return new Response("no", { status: 503 });
+        return Response.json({ sub: accountId });
+      }
+      return new Response("unexpected", { status: 599 });
+    };
+    const auth = createSubscriptionAuthorizer([grokSubscription], {
+      now: () => 0,
+      fetch,
+      refreshLock,
+      credentials: () => sequence[reads++] ?? { ...initial, refreshToken: "rt-2" },
+      onCredentials: async () => {
+        if (failSave) throw new Error("save failed");
+      },
+    });
+    await rejectsWith(auth.fetch(grokSubscription, responsesUrl, async () => new Response("ok"), responsesUrl), "LIBFX_GROK_ACCOUNT_UNAVAILABLE");
+    failSave = true;
+    await rejectsWith(auth.fetch(grokSubscription, responsesUrl, async () => new Response("ok"), responsesUrl), "LIBFX_GROK_ACCOUNT_UNAVAILABLE");
+    failSave = false;
+    const res = await auth.fetch(grokSubscription, responsesUrl, async (_u, init) => new Response(new Headers(init.headers).get("authorization")), responsesUrl);
+    assert.equal(await res.text(), "Bearer at-4");
+    assert.deepEqual(spent, ["rt-1", "rt-2", "rt-3"]);
+  }
+
+  // Swapping to a newer rotated token under refreshLock preserves the edge from the previous current credential.
+  {
+    const spent = [];
+    let reads = 0;
+    const sequence = [
+      { ...initial },
+      { ...initial },
+      { ...initial },
+      { ...initial, refreshToken: "rt-3" },
+      { ...initial, refreshToken: "rt-2" },
+    ];
+    let held = Promise.resolve();
+    const refreshLock = (_info, run) => {
+      const next = held.then(run);
+      held = next.catch(() => {});
+      return next;
+    };
+    const fetch = async (url, init = {}) => {
+      if (url === tokenUrl) {
+        const rt = new URLSearchParams(String(init.body)).get("refresh_token");
+        assert.equal(spent.includes(rt), false, `preserve-orig-cur: spent ${rt} redeemed twice`);
+        spent.push(rt);
+        if (rt === "rt-1") return Response.json({ access_token: "at-2", refresh_token: "rt-2", expires_in: 21600, token_type: "Bearer" });
+        return Response.json({ access_token: "at-4", refresh_token: "rt-4", expires_in: 21600, token_type: "Bearer" });
+      }
+      if (url === userinfoUrl) {
+        if (new Headers(init.headers).get("authorization") === "Bearer at-2") return new Response("no", { status: 503 });
+        return Response.json({ sub: accountId });
+      }
+      return new Response("unexpected", { status: 599 });
+    };
+    const auth = createSubscriptionAuthorizer([grokSubscription], {
+      now: () => 0,
+      fetch,
+      refreshLock,
+      credentials: () => sequence[reads++] ?? { ...initial, refreshToken: "rt-2" },
+    });
+    await rejectsWith(auth.fetch(grokSubscription, responsesUrl, async () => new Response("ok"), responsesUrl), "LIBFX_GROK_ACCOUNT_UNAVAILABLE");
+    const r2 = await auth.fetch(grokSubscription, responsesUrl, async (_u, init) => new Response(new Headers(init.headers).get("authorization")), responsesUrl);
+    assert.equal(await r2.text(), "Bearer at-4");
+    const r3 = await auth.fetch(grokSubscription, responsesUrl, async (_u, init) => new Response(new Headers(init.headers).get("authorization")), responsesUrl);
+    assert.equal(await r3.text(), "Bearer at-4");
+    assert.deepEqual(spent, ["rt-1", "rt-3"]);
+  }
+
+  // Distinct singleflight keys sharing memory under refreshLock: when the lock winner refreshes
+  // rt-2 -> (at-3, rt-3) and fails to save, the waiter on rt-1 re-reads rt-2, follows it to at-3
+  // without re-redeeming rt-2, and retries onCredentials because the walked value was not stored.
+  {
+    const spent = [];
+    const saved = [];
+    let failFirstSave = true;
+    let stored = { ...initial, refreshToken: "rt-2" };
+    let firstRead = true;
+    let secondRead;
+    let releaseFirst;
+    const firstLockReady = new Promise((resolve) => { secondRead = resolve; });
+    const allowFirstLock = new Promise((resolve) => { releaseFirst = resolve; });
+    let lockCalls = 0;
+    const refreshLock = async (_info, run) => {
+      const id = ++lockCalls;
+      if (id === 1) {
+        secondRead();
+        await allowFirstLock;
+      }
+      await run();
+    };
+    const fetch = async (url, init = {}) => {
+      if (url === tokenUrl) {
+        const rt = new URLSearchParams(String(init.body)).get("refresh_token");
+        assert.equal(spent.includes(rt), false, `lock-key-mismatch: spent ${rt} redeemed twice`);
+        spent.push(rt);
+        return Response.json({ access_token: "at-3", refresh_token: "rt-3", expires_in: 21600, token_type: "Bearer" });
+      }
+      if (url === userinfoUrl) return Response.json({ sub: accountId });
+      return new Response("unexpected", { status: 599 });
+    };
+    const auth = createSubscriptionAuthorizer([grokSubscription], {
+      now: () => 0,
+      fetch,
+      refreshLock,
+      credentials: () => {
+        if (firstRead) {
+          firstRead = false;
+          return { ...initial };
+        }
+        return stored;
+      },
+      onCredentials: async (next) => {
+        saved.push({ accessToken: next.accessToken, refreshToken: next.refreshToken });
+        if (failFirstSave) {
+          failFirstSave = false;
+          throw new Error("save failed");
+        }
+        stored = next;
+      },
+    });
+    const p1 = auth.fetch(grokSubscription, responsesUrl, async (_u, init) => new Response(new Headers(init.headers).get("authorization")), responsesUrl, {
+      headers: { "x-grok-conv-id": "s1" },
+    });
+    await firstLockReady;
+    const p2 = auth.fetch(grokSubscription, responsesUrl, async () => new Response("ok"), responsesUrl, {
+      headers: { "x-grok-conv-id": "s1" },
+    });
+    await assert.rejects(p2, /save failed/);
+    releaseFirst();
+    const res1 = await p1;
+    assert.equal(await res1.text(), "Bearer at-3");
+    assert.deepEqual(spent, ["rt-2"]);
+    assert.deepEqual(saved, [
+      { accessToken: "at-3", refreshToken: "rt-3" },
+      { accessToken: "at-3", refreshToken: "rt-3" },
+    ]);
+  }
+
   // Public refreshCredentials() ignores onRotated and keeps secrets out of rejected errors.
   {
     let called = false;

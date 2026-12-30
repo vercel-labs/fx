@@ -156,9 +156,9 @@ export function createSubscriptionAuthorizer(specs, { credentials, onCredentials
   if (refreshLock !== undefined && typeof refreshLock !== "function") {
     throw new TypeError("refreshLock must be a function");
   }
-  // Each access token the host supplied maps to the newest credentials refreshed
-  // from it, so a host that has not saved a rotation yet never spends the old
-  // refresh token twice. Engines that share `memory` share this.
+  // Each (accessToken, refreshToken) pair the host supplied maps to the newest
+  // credentials refreshed from it, so a host that has not saved a rotation yet
+  // never spends the old refresh token twice. Engines that share `memory` share this.
   const { descendants, refreshing, saved } = memory;
   const keyOf = (spec, token) => `${spec.provider}\u0000${token}`;
   const descendantKey = (spec, value) => keyOf(spec, `${value.accessToken}\u0000${value.refreshToken ?? ""}`);
@@ -169,6 +169,14 @@ export function createSubscriptionAuthorizer(specs, { credentials, onCredentials
     descendants.delete(key);
     descendants.set(key, next);
     if (descendants.size > maxRememberedCredentials) descendants.delete(descendants.keys().next().value);
+  };
+
+  const follow = (spec, start) => {
+    let best = start;
+    let key = descendantKey(spec, best);
+    const seen = new Set([key]);
+    for (let next; (next = descendants.get(key)) && !seen.has((key = descendantKey(spec, next))); best = next) seen.add(key);
+    return best;
   };
 
   // A host that keeps credentials per session must also save a rotation that
@@ -192,14 +200,18 @@ export function createSubscriptionAuthorizer(specs, { credentials, onCredentials
   const redeem = async (spec, supplied, current, sessionId, signal) => {
     if (refreshLock) {
       // Another server may have refreshed and saved them while this one waited.
-      const latest = spec.normalize(await credentials({ provider: spec.provider, sessionId }));
+      const rawLatest = spec.normalize(await credentials({ provider: spec.provider, sessionId }));
+      const latest = follow(spec, rawLatest);
       if (latest.accessToken !== current.accessToken && latest.accessToken !== supplied.accessToken && !needsRefresh(latest, now())) {
         remember(spec, supplied, latest);
         remember(spec, current, latest);
-        savedBy(latest).set(sessionId, Promise.resolve());
+        if (latest === rawLatest) savedBy(latest).set(sessionId, Promise.resolve());
         return latest;
       }
-      if (latest.accessToken === current.accessToken && latest.refreshToken && latest.refreshToken !== current.refreshToken && latest.refreshToken !== supplied.refreshToken) current = latest;
+      if (latest.accessToken === current.accessToken && latest.refreshToken !== undefined && latest.refreshToken !== current.refreshToken && latest.refreshToken !== supplied.refreshToken) {
+        remember(spec, current, latest);
+        current = latest;
+      }
     }
     const onRotated = async (refreshToken) => {
       const kept = { ...current, refreshToken };
@@ -259,10 +271,7 @@ export function createSubscriptionAuthorizer(specs, { credentials, onCredentials
 
   const current = async (spec, sessionId, signal) => {
     const supplied = spec.normalize(await credentials({ provider: spec.provider, sessionId }));
-    let best = supplied;
-    let bestKey = descendantKey(spec, best);
-    const seen = new Set([bestKey]);
-    for (let next; (next = descendants.get(bestKey)) && !seen.has((bestKey = descendantKey(spec, next))); best = next) seen.add(bestKey);
+    const best = follow(spec, supplied);
     const used = needsRefresh(best, now()) ? await refresh(spec, supplied, best, sessionId, signal) : best;
     if (used !== supplied) await save(spec, used, sessionId);
     return { supplied, used };

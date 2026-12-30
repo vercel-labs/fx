@@ -9,7 +9,7 @@ import { TLA_ROOT, tlcToolchain } from "../lib/tlc";
 
 const tlaDir = join(TLA_ROOT, "sdk");
 
-export const PROPERTIES = ["TypeOK", "NoRefreshReuse", "AtMostOneResend", "NoForeignToken", "ScopedAuth", "KeyNeverRefreshed"] as const;
+export const PROPERTIES = ["TypeOK", "NoRefreshReuse", "AtMostOneResend", "NoForeignToken", "ScopedAuth", "KeyNeverRefreshed", "NoOrphanWait"] as const;
 export type Property = (typeof PROPERTIES)[number];
 export type Verdict = "HOLDS" | "VIOLATED" | "TOOL_ERROR";
 

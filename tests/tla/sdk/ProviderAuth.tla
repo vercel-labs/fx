@@ -59,7 +59,7 @@ VARIABLES
   reused,  \* the issuer was sent a spent refresh token
   issued,  \* tokens issued so far; token n is "at-n"/"rt-n"
   acctOf,  \* account of each issued access token
-  desc,    \* [Memories -> [Nat -> credential]] by supplied access token
+  desc,    \* [Memories -> [<<at, rt>> -> credential]] by credential key
   tasks,   \* in-flight refreshes
   req,     \* [Requests -> request record]
   ev       \* the event the last step produced
@@ -69,9 +69,10 @@ vars == <<host, spent, reused, issued, acctOf, desc, tasks, req, ev>>
 Req(phase, supplied, used, sends, wait, status) ==
   [phase |-> phase, supplied |-> supplied, used |-> used, sends |-> sends, wait |-> wait, status |-> status]
 
-\* A refresh task: engine, the credential being refreshed, the one supplied for
-\* it, the result once the issuer answers, and its phase.
-Task(e, cur, sup, next, phase) == [e |-> e, cur |-> cur, sup |-> sup, next |-> next, phase |-> phase]
+\* A refresh task: engine, the credential being refreshed, the refresh token key
+\* waiting requests match on, the one supplied for it, the result once the
+\* issuer answers, and its phase.
+Task(e, cur, waitRt, sup, next, phase) == [e |-> e, cur |-> cur, waitRt |-> waitRt, sup |-> sup, next |-> next, phase |-> phase]
 
 Init ==
   /\ host = Supplied0
@@ -105,7 +106,7 @@ Remember(d, froms, next) ==
 
 SuppliedChoices == IF StaleHost THEN {Supplied0, host} ELSE {host}
 
-Running(e, rt) == {t \in tasks : Mem(t.e) = Mem(e) /\ t.cur.rt = rt /\ t.phase \in {"lock", "redeem", "verify", "save"}}
+Running(e, rt) == {t \in tasks : Mem(t.e) = Mem(e) /\ t.waitRt = rt /\ t.phase \in {"lock", "redeem", "verify", "save"}}
 
 \* A task holds the host's lock from acquiring it until it saves or fails.
 Holding == {t \in tasks : t.phase \in {"redeem", "verify", "save", "failed"}}
@@ -114,7 +115,7 @@ Holding == {t \in tasks : t.phase \in {"redeem", "verify", "save", "failed"}}
 StartOrJoin(e, cur, sup) ==
   IF Running(e, cur.rt) # {} /\ ~NoSingleFlight
   THEN tasks' = tasks
-  ELSE tasks' = tasks \cup {Task(e, cur, sup, NoCred, IF Lock THEN "lock" ELSE "redeem")}
+  ELSE tasks' = tasks \cup {Task(e, cur, cur.rt, sup, NoCred, IF Lock THEN "lock" ELSE "redeem")}
 
 (* A request asks the host for credentials: credentials() resolves and the
    authorizer computes what it will use, starting a refresh when needed. A
@@ -146,15 +147,19 @@ Acquire(t) ==
   /\ t \in tasks
   /\ t.phase = "lock"
   /\ Holding = {}
-  /\ LET newer == host.at # t.cur.at /\ host.at # t.sup.at /\ ~NeedsRefresh(host)
-         rotated == host.at = t.cur.at /\ host.rt # NoTok /\ host.rt # t.cur.rt /\ host.rt # t.sup.rt
-     IN tasks' = (tasks \ {t}) \cup {
-          IF newer THEN [t EXCEPT !.next = host, !.phase = "save"]
-          ELSE IF rotated THEN [t EXCEPT !.cur = host, !.phase = "redeem"]
-          ELSE [t EXCEPT !.phase = "redeem"]
-        }
+  /\ LET latest == Follow(desc[Mem(t.e)], host, {Key(host)})
+         newer == latest.at # t.cur.at /\ latest.at # t.sup.at /\ ~NeedsRefresh(latest)
+         rotated == latest.at = t.cur.at /\ latest.rt # NoTok /\ latest.rt # t.cur.rt /\ latest.rt # t.sup.rt
+     IN IF newer
+        THEN /\ tasks' = (tasks \ {t}) \cup {[t EXCEPT !.next = latest, !.phase = "save"]}
+             /\ UNCHANGED desc
+        ELSE IF rotated
+        THEN /\ tasks' = (tasks \ {t}) \cup {[t EXCEPT !.cur = latest, !.phase = "redeem"]}
+             /\ desc' = [desc EXCEPT ![Mem(t.e)] = Remember(desc[Mem(t.e)], {Key(t.cur)}, latest)]
+        ELSE /\ tasks' = (tasks \ {t}) \cup {[t EXCEPT !.phase = "redeem"]}
+             /\ UNCHANGED desc
   /\ ev' = [k |-> "acquire", e |-> t.e]
-  /\ UNCHANGED <<host, spent, reused, issued, acctOf, desc, req>>
+  /\ UNCHANGED <<host, spent, reused, issued, acctOf, req>>
 
 (* The issuer redeems a refresh token: a fresh one rotates into new tokens,
    possibly for another account when ForeignRefresh; a spent one is refused. *)
@@ -187,6 +192,7 @@ Verify(t) ==
      IN \/ /\ tasks' = (tasks \ {t}) \cup {[t EXCEPT !.phase = IF refused THEN "failed" ELSE "save"]}
            /\ ev' = [k |-> "verify", e |-> t.e, at |-> t.next.at, acct |-> t.next.acct]
            /\ UNCHANGED <<host, desc>>
+        \* Models same-account transient failure; a simultaneous cross-account rotation + 503 never uses the foreign access token and rejects on the next successful userinfo.
         \/ /\ VerifyFail /\ ~refused
            /\ LET kept == [t.cur EXCEPT !.rt = t.next.rt]
                   edges == IF DropCurEdge THEN {Key(t.sup)} ELSE {Key(t.sup), Key(t.cur)}
@@ -209,7 +215,7 @@ Save(t) ==
      IN desc' = [desc EXCEPT ![Mem(t.e)] = Remember(desc[Mem(t.e)], edges, t.next)]
   /\ tasks' = tasks \ {t}
   /\ req' = [r \in Requests |->
-              IF Mem(EngineOf[r]) = Mem(t.e) /\ req[r].wait = t.cur.rt /\ req[r].phase \in {"wait", "rewait"}
+              IF Mem(EngineOf[r]) = Mem(t.e) /\ req[r].wait = t.waitRt /\ req[r].phase \in {"wait", "rewait"}
               THEN [req[r] EXCEPT !.phase = "ready", !.used = t.next, !.wait = NoTok]
               ELSE req[r]]
   /\ ev' = [k |-> "save", e |-> t.e, at |-> t.next.at]
@@ -221,7 +227,7 @@ Fail(t) ==
   /\ t.phase = "failed"
   /\ tasks' = tasks \ {t}
   /\ req' = [r \in Requests |->
-              IF Mem(EngineOf[r]) = Mem(t.e) /\ req[r].wait = t.cur.rt /\ req[r].phase \in {"wait", "rewait"}
+              IF Mem(EngineOf[r]) = Mem(t.e) /\ req[r].wait = t.waitRt /\ req[r].phase \in {"wait", "rewait"}
               THEN [req[r] EXCEPT !.phase = "error", !.wait = NoTok]
               ELSE req[r]]
   /\ ev' = [k |-> "fail", e |-> t.e, rt |-> t.cur.rt]
@@ -295,6 +301,9 @@ ScopedAuth == \A r \in Requests : UrlOf[r] = "other" => req[r].used.at = NoTok
 
 \* A custom provider's key is never refreshed.
 KeyNeverRefreshed == Provider = "custom" => issued = 0 /\ spent = {}
+
+\* No request remains waiting once all refresh tasks have settled.
+NoOrphanWait == tasks = {} => \A r \in Requests : req[r].phase \notin {"wait", "rewait"}
 
 TypeOK ==
   /\ issued \in 0..4
