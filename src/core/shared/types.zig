@@ -392,6 +392,10 @@ pub const McpPermission = struct {
     identity: []const u8 = "",
 };
 
+/// Live added and removed line counts streamed from `write_file` or `edit_file`
+/// arguments. In-memory only (RULES H2).
+pub const LiveLineCounts = struct { added: u32 = 0, removed: u32 = 0 };
+
 /// Where an admitted shell command runs: on this machine (`local`), in the
 /// kept remote sandbox (`remote`), or in a fresh isolated sandbox (`isolated`).
 /// Live lifecycle events and in-memory transcript records carry it; saved
