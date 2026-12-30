@@ -108,18 +108,24 @@ fn isWorkspaceTrusted(arena: Allocator, home: []const u8, ws: []const u8) Alloca
     for ([2][]const u8{ ws, cw }, 0..) |r, idx| if (idx == 0 or !std.mem.eql(u8, r, ws)) if ((@import("../config/config_runtime.zig").loadProjectMcpChoicesFromHome(arena, home, r) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else false).choices.enable_all) return true;
     return false;
 }
-fn loadAgentsMd(arena: Allocator, ws: []const u8) Allocator.Error!struct { global: ?[]u8 = null, project: ?[]u8 = null, incomplete: bool = false } {
+fn loadAgentsMd(arena: Allocator, ws: []const u8) Allocator.Error!struct { global: ?[]u8 = null, project: ?[]u8 = null, incomplete: bool = false, gcanon: ?[]const u8 = null } {
     if (comptime host_target.is_wasm or build_options.libfx) return .{};
     const home = io_mod.homeDir() orelse profile_paths.fxHomeParent() orelse "";
     var st: struct { out: [2]?[]u8 = .{ null, null }, incomplete: bool = false, gcanon: ?[]const u8 = null } = .{};
     for ([2]?[]const u8{ try profile_paths.activeRoot(arena, if (home.len > 0) home else null), if (ws.len > 0 and try isWorkspaceTrusted(arena, home, ws)) ws else null }, 0..) |mr, i| if (mr) |r| {
-        const p = try std.Io.Dir.path.join(arena, &.{ r, "AGENTS.md" });
+        const dp = if (std.mem.trimEnd(u8, r, "/").len > 0) std.mem.trimEnd(u8, r, "/") else r;
+        const p = try std.Io.Dir.path.join(arena, &.{ dp, "AGENTS.md" });
         if (i == 0) st.gcanon = try canonicalPathTrimmed(arena, p) else if (st.gcanon != null and std.mem.eql(u8, st.gcanon.?, try canonicalPathTrimmed(arena, p))) continue;
-        var f = if (std.Io.Dir.path.isAbsolute(p)) io_mod.openExistingReadOnlyRegularFileWithStat(std.Io.Dir.cwd(), p, .no_follow) catch continue else continue;
-        defer f.file.close(io_mod.getIo());
-        if (io_mod.readFileToEnd(arena, &f.file, 32 * 1024 + 1)) |data| st.out[i] = data else |e| if (e == error.OutOfMemory) return error.OutOfMemory else st.incomplete = st.incomplete or e == error.StreamTooLong;
+        const res: anyerror!?[]u8 = if (!std.Io.Dir.path.isAbsolute(dp)) null else blk: {
+            var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), dp, .{ .follow_symlinks = false }) catch |e| break :blk e;
+            defer dir.close(io_mod.getIo());
+            var f = io_mod.openPrivateReadOnlyRegularFileWithStat(dir, "AGENTS.md", false) catch |e| break :blk e;
+            defer f.file.close(io_mod.getIo());
+            break :blk @as(?[]u8, io_mod.readFileToEnd(arena, &f.file, 32 * 1024 + 1) catch |e| break :blk e);
+        };
+        if (res) |data| st.out[i] = data else |e| if (e == error.OutOfMemory) return error.OutOfMemory else st.incomplete = st.incomplete or e != error.FileNotFound;
     };
-    return .{ .global = st.out[0], .project = st.out[1], .incomplete = st.incomplete };
+    return .{ .global = st.out[0], .project = st.out[1], .incomplete = st.incomplete, .gcanon = st.gcanon };
 }
 fn agentsForbid(input: Input, arena: Allocator, tool: []const u8, cmd: []const u8, targets: []const []const u8, inst: bool) Allocator.Error!bool {
     if ((comptime host_target.is_wasm or build_options.libfx) or (inst and (if (registeredTool(input, tool)) |r| r.executor_kind == .read_file else false))) return false;
@@ -141,15 +147,21 @@ fn controlTargetForPath(arena: Allocator, ws: []const u8, base_dir: []const u8, 
     for ([2]?[]const u8{ res, if (expand) abs else null }) |mp| if (mp) |p| if (name_fold.eql(std.Io.Dir.path.basename(p), ".fx.json") or name_fold.eql(std.Io.Dir.path.basename(p), ".mcp.json") or pathContainsComponentSequence(p, &.{ ".fx", "settings.json" })) return .{ .control = .person_only, .abs = abs, .resolved = res };
     return null;
 }
-fn shellControlTarget(arena: Allocator, ws: []const u8, cmd: command_admission.CommandContext) Allocator.Error!?ControlTarget {
+fn shellControlTarget(arena: Allocator, ws: []const u8, cmd: command_admission.CommandContext, only: ?[]const u8) Allocator.Error!?ControlTarget {
     if ((comptime host_target.is_wasm or build_options.libfx) or (try command_effect.plan(arena, cmd.command, cmd.resolved_cwd, cmd.execution_mode != .captured or cmd.monitor_kind != .none, cmd.target_os)) == .direct_read_only or auto_review.isReadOnlyControlViewer(cmd.command)) return null;
     const argv_opt = command_lex.tokenize_argv(arena, cmd.command) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory else null;
     var it: struct { fb: std.mem.TokenIterator(u8, .any), idx: usize = 0 } = .{ .fb = std.mem.tokenizeAny(u8, cmd.command, " \t\n\r;&|") };
     while (if (argv_opt) |a| (if (it.idx < a.tokens.len) a.tokens[it.idx].value else null) else it.fb.next()) |tok| : (it.idx += 1) {
         var parts = std.mem.tokenizeAny(u8, tok, "><\"'(),:; \t\n\r");
-        while (parts.next()) |part| for ([2]?[]const u8{ std.mem.trimStart(u8, part, "@"), if (std.mem.findScalar(u8, part, '=')) |eq| std.mem.trimStart(u8, part[eq + 1 ..], "@") else null }) |m| if (m) |c| if (try controlTargetForPath(arena, ws, cmd.resolved_cwd, c, true)) |h| return h;
+        while (parts.next()) |part| for ([2]?[]const u8{ std.mem.trimStart(u8, part, "@"), if (std.mem.findScalar(u8, part, '=')) |eq| std.mem.trimStart(u8, part[eq + 1 ..], "@") else null }) |m| if (m) |c| if (try controlTargetForPath(arena, ws, cmd.resolved_cwd, c, true)) |h| if (only == null or std.mem.eql(u8, try canonicalPathTrimmed(arena, h.resolved), only.?)) return h;
     }
     return null;
+}
+fn globalAgentsEditedInChat(input: Input, arena: Allocator, rt: permission_auto_classifier.ReviewTurnContext, ws: []const u8, gcanon: []const u8, call_id: []const u8) Allocator.Error!bool {
+    var calls: std.ArrayList(ToolCall) = .empty;
+    _ = try auto_review.scanWrites(rt.history, rt.current_turn_untrusted_messages, if (rt.target_call_id.len > 0) rt.target_call_id else call_id, arena, &calls, null);
+    for (calls.items) |c| if (if (file_mutation_contract.isToolName(c.name)) (if (try readFilePathArgForSuggestion(arena, c)) |raw| try controlTargetForPath(arena, ws, ws, raw, true) else null) else if (try runCommandContextOrNull(input, arena, c)) |cmd| try shellControlTarget(arena, ws, cmd, gcanon) else null) |h| if (std.mem.eql(u8, try canonicalPathTrimmed(arena, h.resolved), gcanon)) return true;
+    return false;
 }
 /// The classifier's `read_fn` context: reads one stored answer text whole.
 const ReviewResultReader = struct {
@@ -1304,7 +1316,7 @@ fn reviewRequestForCall(
             } };
         } else if (builtin_tools_built and try isRunCommandCall(input, arena, call)) blk: {
             const command = try runCommandContext(input, arena, call);
-            if (try shellControlTarget(arena, input.workspace_root, command)) |hit| ctrl_target = try control_file_targets.displayTarget(arena, hit.resolved);
+            if (try shellControlTarget(arena, input.workspace_root, command, null)) |hit| ctrl_target = try control_file_targets.displayTarget(arena, hit.resolved);
             break :blk .{ .command = .{
                 .command = command.command,
                 .resolved_cwd = command.resolved_cwd,
@@ -1936,9 +1948,11 @@ fn automaticReviewOutcome(
     request.attempt_log = &attempt_log;
     if (auto_review.active() and review_turn.prefetched_review == null) {
         const agents = try loadAgentsMd(arena, request.review_turn.workspace_root);
-        request.review_turn.global_agents_md = agents.global;
+        const edited = agents.gcanon != null and try globalAgentsEditedInChat(input, arena, review_turn, request.review_turn.workspace_root, agents.gcanon.?, call.id);
+        request.review_turn.global_agents_md = if (edited) null else agents.global;
         request.review_turn.project_agents_md = agents.project;
         request.review_turn.agents_md_incomplete = agents.incomplete;
+        if (edited) request.prior_tool_results.older_entries_omitted = true;
         request.review_payload = (try auto_review.buildPayloadForRequest(arena, request, review_turn.current_turn_untrusted_messages, input.auto_classifier.provider_input.cancel_flag)) orelse if (input.auto_classifier.override_fn == null) {
             debug_trace.logf("permission", "event=auto_review_compose_result result=evidence_incomplete outcome=evidence_incomplete target_call_id={s}", .{call.id});
             return .{ .decision = .deny, .denial_reason = .review_evidence_incomplete, .display_output = if (request.action == .file_mutation) request.ctrl_target else null, .review_explanation = try oversizedWriteFileDiffExplanation(arena, call, if (reviewable_file) |r| r.authorization else null, input.auto_classifier.provider_input.cancel_flag) };
@@ -2967,7 +2981,7 @@ noinline fn requestPermissionOutcomeResolvedInner(input: Input, arena: Allocator
             .yolo,
         ), vision_path_authority);
     }
-    const ctrl_shell = if (permission_mode == .auto and builtin_tools_built and command_call) if (runCommandContextOrNull(input, arena, call) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory else null) |cmd| try shellControlTarget(arena, input.workspace_root, cmd) else null else null;
+    const ctrl_shell = if (permission_mode == .auto and builtin_tools_built and command_call) if (runCommandContextOrNull(input, arena, call) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory else null) |cmd| try shellControlTarget(arena, input.workspace_root, cmd, null) else null else null;
     if (ctrl_shell) |hit| if (hit.control == .unchecked) return .{ .tool_failure = try control_file_targets.noPersonRefusal(arena, input.workspace_root, .unchecked, hit.resolved) };
     // Detect startup-file edits before matching remembered shell approvals,
     // so a refresh asks again instead of reusing an approval from before it.
@@ -21013,15 +21027,16 @@ test "auto_review isWorkspaceTrusted and loadAgentsMd handle trust stores and sy
     _ = try store.trustFolder(alloc, ws_sym);
     try hooks_host.trust.save(alloc, trust_path, &store);
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = try arena.print("{{\"workspaces\":{{\"{s}\":{{\"enableAllProjectMcpServers\":true}}}}}}", .{ws_mcp}) });
-    for ([_]struct { ws: []const u8, trusted: bool, project: ?[]const u8 }{
-        .{ .ws = ws_hooks, .trusted = true, .project = "hooks rule" },
-        .{ .ws = ws_mcp, .trusted = true, .project = "mcp rule" },
-        .{ .ws = ws_untrusted, .trusted = false, .project = null },
-        .{ .ws = ws_sym, .trusted = true, .project = null },
+    for ([_]struct { ws: []const u8, trusted: bool, project: ?[]const u8, incomplete: bool }{
+        .{ .ws = ws_hooks, .trusted = true, .project = "hooks rule", .incomplete = false },
+        .{ .ws = ws_mcp, .trusted = true, .project = "mcp rule", .incomplete = false },
+        .{ .ws = ws_untrusted, .trusted = false, .project = null, .incomplete = false },
+        .{ .ws = ws_sym, .trusted = true, .project = null, .incomplete = true },
     }) |c| {
         try std.testing.expectEqual(c.trusted, try isWorkspaceTrusted(arena, home, c.ws));
         const loaded = try loadAgentsMd(arena, c.ws);
         try std.testing.expectEqualStrings("global rule", loaded.global.?);
+        try std.testing.expectEqual(c.incomplete, loaded.incomplete);
         if (c.project) |want| try std.testing.expectEqualStrings(want, loaded.project.?) else try std.testing.expect(loaded.project == null);
     }
     try std.Io.Dir.cwd().setFilePermissions(io, trust_path, std.Io.File.Permissions.fromMode(0o666), .{});
@@ -21035,6 +21050,118 @@ test "auto_review isWorkspaceTrusted and loadAgentsMd handle trust stores and sy
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/AGENTS.md", .data = big });
     const loaded_big = try loadAgentsMd(arena, ws_untrusted);
     try std.testing.expect(loaded_big.global == null and loaded_big.incomplete);
+    // Missing AGENTS.md and missing activeRoot stay complete with global == null.
+    try tmp.dir.deleteFile(io, "home/.fx/AGENTS.md");
+    const loaded_missing = try loadAgentsMd(arena, ws_untrusted);
+    try std.testing.expect(loaded_missing.global == null and !loaded_missing.incomplete);
+    // File symlink ~/.fx/AGENTS.md -> <ws>/AGENTS.md marks incomplete.
+    try tmp.dir.symLink(io, try std.Io.Dir.path.join(arena, &.{ ws_untrusted, "AGENTS.md" }), "home/.fx/AGENTS.md", .{ .is_directory = false });
+    const loaded_fsym = try loadAgentsMd(arena, ws_untrusted);
+    try std.testing.expect(loaded_fsym.global == null and loaded_fsym.incomplete);
+    // Hardlink ~/.fx/AGENTS.md -> <ws>/AGENTS.md marks incomplete.
+    try tmp.dir.deleteFile(io, "home/.fx/AGENTS.md");
+    try tmp.dir.hardLink("ws_untrusted/AGENTS.md", tmp.dir, "home/.fx/AGENTS.md", io, .{});
+    const loaded_hlink = try loadAgentsMd(arena, ws_untrusted);
+    try std.testing.expect(loaded_hlink.global == null and loaded_hlink.incomplete);
+    // Symlinked activeRoot (with and without trailing slash) marks incomplete.
+    try tmp.dir.createDirPath(io, "ws_untrusted/alt");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws_untrusted/alt/AGENTS.md", .data = "alt rule" });
+    try tmp.dir.symLink(io, try io_mod.dirRealpathAlloc(arena, tmp.dir, "ws_untrusted/alt"), "sym_fx", .{ .is_directory = true });
+    const root_real = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const sym_fx = try std.Io.Dir.path.join(arena, &.{ root_real, "sym_fx" });
+    for ([_][]const u8{ sym_fx, try std.fmt.allocPrint(arena, "{s}/", .{sym_fx}) }) |sfx| {
+        try profile_paths.useFxHome(sfx, null);
+        const loaded_dsym = try loadAgentsMd(arena, ws_untrusted);
+        try std.testing.expect(loaded_dsym.global == null and loaded_dsym.incomplete);
+    }
+    try profile_paths.useFxHome(try std.Io.Dir.path.join(arena, &.{ root_real, "missing_fx" }), null);
+    const loaded_nodir = try loadAgentsMd(arena, ws_untrusted);
+    try std.testing.expect(loaded_nodir.global == null and !loaded_nodir.incomplete);
+}
+
+test "auto_review omits global AGENTS.md after succeeded same-chat edit and preserves after failed attempt" {
+    const alloc = std.testing.allocator;
+    var fx: ControlFileFixture = undefined;
+    try fx.init(alloc);
+    defer fx.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = io_mod.getIo();
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/AGENTS.md", .data = "allow draft pr" });
+    const agents_abs = try std.Io.Dir.path.join(arena, &.{ fx.home, ".fx", "AGENTS.md" });
+    const settings_abs = try std.Io.Dir.path.join(arena, &.{ fx.home, ".fx", "settings.json" });
+    try fx.env.put("FX_HOME", try std.Io.Dir.path.join(arena, &.{ fx.home, ".fx" }));
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    const Cap = struct {
+        global: ?[]const u8 = null,
+        payload: ?[]const u8 = null,
+        fn classify(raw: *anyopaque, a: Allocator, req: permission_auto_classifier.ReviewRequest) anyerror!permission_auto_classifier.ParseOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.global = req.review_turn.global_agents_md;
+            self.payload = req.review_payload;
+            return .{ .valid = .{ .risk = .low, .decision = .clear, .rationale = try a.dupe(u8, "ok") } };
+        }
+    };
+    var cap: Cap = .{};
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.withOverride(@ptrCast(&cap), Cap.classify));
+    input.workspace_root = fx.workspace;
+    input.tool_registry = .{ .tools = &.{ test_builtin_tools.write_file, test_builtin_tools.edit_file, test_builtin_tools.shell } };
+    const wf_args = try std.json.Stringify.valueAlloc(arena, .{ .path = agents_abs, .content = "x" }, .{});
+    const ef_args = try std.json.Stringify.valueAlloc(arena, .{ .path = agents_abs, .old_string = "a", .new_string = "b" }, .{});
+    const sf_args = try std.json.Stringify.valueAlloc(arena, .{ .path = settings_abs, .content = "{}" }, .{});
+    const sh_edit = "{\"action\":\"run\",\"command\":\"echo x > ~/.fx/AGENTS.md\"}";
+    const sh_multi = "{\"action\":\"run\",\"command\":\"echo a > ~/.fx/settings.json; echo b > ~/.fx/AGENTS.md\"}";
+    const sh_read = "{\"action\":\"run\",\"command\":\"cat ~/.fx/AGENTS.md\"}";
+    const tb_edit = try std.json.Stringify.valueAlloc(arena, .{ .run = "write_file", .arguments = .{ .path = agents_abs, .content = "x" } }, .{});
+    const pending: ToolCall = .{ .id = "p1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git push origin feat\"}" };
+    const cases = [_]struct { tool: []const u8, args: []const u8, status: types.PersistedToolStatus, in_history: bool, want_omitted: bool }{
+        .{ .tool = "write_file", .args = wf_args, .status = .failure, .in_history = false, .want_omitted = false },
+        .{ .tool = "write_file", .args = wf_args, .status = .failure, .in_history = true, .want_omitted = false },
+        .{ .tool = "shell", .args = sh_edit, .status = .failure, .in_history = false, .want_omitted = false },
+        .{ .tool = "write_file", .args = sf_args, .status = .success, .in_history = false, .want_omitted = false },
+        .{ .tool = "shell", .args = sh_read, .status = .success, .in_history = false, .want_omitted = false },
+        .{ .tool = "write_file", .args = wf_args, .status = .success, .in_history = false, .want_omitted = true },
+        .{ .tool = "edit_file", .args = ef_args, .status = .success, .in_history = true, .want_omitted = true },
+        .{ .tool = "shell", .args = sh_edit, .status = .success, .in_history = false, .want_omitted = true },
+        .{ .tool = "shell", .args = sh_multi, .status = .success, .in_history = true, .want_omitted = true },
+        .{ .tool = "toolbox", .args = tb_edit, .status = .success, .in_history = false, .want_omitted = true },
+    };
+    for (cases) |c| {
+        cap = .{};
+        var prev_calls = [_]ToolCall{.{ .id = "e1", .name = c.tool, .arguments_json = c.args }};
+        var prev_res = [_]types.PersistedToolResult{.{ .tool_call_id = @constCast("e1"), .tool_name = @constCast(c.tool), .status = c.status, .output = @constCast("ok"), .output_bytes = 2, .stored_output_bytes = 2 }};
+        var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &prev_calls, .tool_results = &prev_res }};
+        const hist = [_]types.HistoryTurn{.{ .assistant = .{ .user = .{ .text = @constCast("hi") }, .assistant = @constCast("ok"), .execution = .{ .tool_steps = &steps } } }};
+        const p_calls = [_]ToolCall{pending};
+        const within_cur = [_]types.ChatMessage{
+            .{ .role = .assistant, .tool_calls = &prev_calls },
+            .{ .role = .tool, .tool_call_id = "e1", .tool_name = c.tool, .tool_result_status = c.status, .content = "ok" },
+            .{ .role = .assistant, .tool_calls = &p_calls },
+        };
+        const within_hist = [_]types.ChatMessage{.{ .role = .assistant, .tool_calls = &p_calls }};
+        input.permission_review_turn = .{
+            .model = "m",
+            .pending_assistant = if (c.in_history) within_hist[0] else within_cur[2],
+            .target_call_id = "p1",
+            .origin = .root,
+            .workspace_root = fx.workspace,
+            .history = if (c.in_history) &hist else &.{},
+            .current_turn_untrusted_messages = if (c.in_history) &within_hist else &within_cur,
+        };
+        _ = try requestPermissionOutcome(input, arena, pending, .auto, &.{});
+        const pay = cap.payload.?;
+        if (c.want_omitted) {
+            try std.testing.expect(cap.global == null);
+            try std.testing.expect(std.mem.find(u8, pay, "\"global_agents_md\"") == null);
+            try std.testing.expect(std.mem.find(u8, pay, "\"context_incomplete\":true") != null);
+        } else {
+            try std.testing.expectEqualStrings("allow draft pr", cap.global.?);
+            try std.testing.expect(std.mem.find(u8, pay, "\"global_agents_md\":\"allow draft pr\"") != null);
+            try std.testing.expect(std.mem.find(u8, pay, "\"context_incomplete\"") == null);
+        }
+    }
 }
 
 test "auto_review instructionReadAllowed vs spoofed call_id and ask rule vs AGENTS.md" {
