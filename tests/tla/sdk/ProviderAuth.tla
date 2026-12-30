@@ -31,7 +31,10 @@ CONSTANTS
   NoSingleFlight, \* planted bug: concurrent refreshes do not share a task
   SharedMemory,   \* design: the engines share one memory (one agent)
   Recheck,        \* design: a 401 retries on newer credentials before refreshing
-  Lock            \* design: the host's refreshLock serializes refreshes across memories
+  Lock,           \* design: the host's refreshLock serializes refreshes across memories
+  StaleHost,      \* scenario: host may keep or return an older token and reject token 1
+  SingleHop,      \* planted bug: Best follows only one edge in desc
+  DropCurEdge     \* planted bug: Save records only sup -> next, omitting cur -> next
 
 \* No token, and no account. Tokens are numbers, so the sentinel is one too.
 NoTok == 999
@@ -79,8 +82,24 @@ Init ==
   /\ req = [r \in Requests |-> Req("new", NoCred, NoCred, 0, NoTok, 0)]
   /\ ev = [k |-> "init"]
 
-\* The credential an engine uses for what the host supplied.
-Best(e, s) == IF s.at \in DOMAIN desc[Mem(e)] THEN desc[Mem(e)][s.at] ELSE s
+RECURSIVE Follow(_, _, _)
+Follow(d, c, seen) ==
+  IF c.at \in DOMAIN d /\ d[c.at].at \notin seen
+  THEN Follow(d, d[c.at], seen \cup {d[c.at].at})
+  ELSE c
+
+\* The credential an engine uses for what the host supplied, following
+\* remembered rotations without looping.
+Best(e, s) ==
+  IF SingleHop
+  THEN IF s.at \in DOMAIN desc[Mem(e)] THEN desc[Mem(e)][s.at] ELSE s
+  ELSE Follow(desc[Mem(e)], s, {s.at})
+
+Remember(d, froms, next) ==
+  LET keys == {k \in froms : k # next.at}
+  IN [x \in DOMAIN d \cup keys |-> IF x \in keys THEN next ELSE d[x]]
+
+SuppliedChoices == IF StaleHost THEN {Supplied0, host} ELSE {host}
 
 Running(e, rt) == {t \in tasks : Mem(t.e) = Mem(e) /\ t.cur.rt = rt /\ t.phase \in {"lock", "redeem", "verify", "save"}}
 
@@ -97,15 +116,16 @@ StartOrJoin(e, cur, sup) ==
    authorizer computes what it will use, starting a refresh when needed. A
    request to a URL the spec does not authorize is sent without asking. *)
 Ask(r) ==
+  \E s \in SuppliedChoices:
   LET e == EngineOf[r]
-      best == Best(e, host)
+      best == Best(e, s)
   IN /\ req[r].phase = "new"
      /\ Authorized(r)
      /\ IF NeedsRefresh(best)
-        THEN /\ StartOrJoin(e, best, host)
-             /\ req' = [req EXCEPT ![r] = Req("wait", host, NoCred, 0, best.rt, 0)]
+        THEN /\ StartOrJoin(e, best, s)
+             /\ req' = [req EXCEPT ![r] = Req("wait", s, NoCred, 0, best.rt, 0)]
         ELSE /\ tasks' = tasks
-             /\ req' = [req EXCEPT ![r] = Req("ready", host, best, 0, NoTok, 0)]
+             /\ req' = [req EXCEPT ![r] = Req("ready", s, best, 0, NoTok, 0)]
      /\ ev' = [k |-> "ask", r |-> r]
      /\ UNCHANGED <<host, spent, reused, issued, acctOf, desc>>
 
@@ -163,8 +183,9 @@ Verify(t) ==
 Save(t) ==
   /\ t \in tasks
   /\ t.phase = "save"
-  /\ host' = t.next
-  /\ desc' = [desc EXCEPT ![Mem(t.e)] = [x \in DOMAIN desc[Mem(t.e)] \cup {t.sup.at} |-> IF x = t.sup.at THEN t.next ELSE desc[Mem(t.e)][x]]]
+  /\ host' \in IF StaleHost THEN {host, t.next} ELSE {t.next}
+  /\ LET edges == IF DropCurEdge THEN {t.sup.at} ELSE {t.sup.at, t.cur.at}
+     IN desc' = [desc EXCEPT ![Mem(t.e)] = Remember(desc[Mem(t.e)], edges, t.next)]
   /\ tasks' = tasks \ {t}
   /\ req' = [r \in Requests |->
               IF Mem(EngineOf[r]) = Mem(t.e) /\ req[r].wait = t.cur.rt /\ req[r].phase \in {"wait", "rewait"}
@@ -190,7 +211,7 @@ Fail(t) ==
    refresh token. *)
 Send(r) ==
   LET q == req[r]
-      status == IF q.used.at = 0 /\ Rejecting THEN 401 ELSE 200
+      status == IF Rejecting /\ (q.used.at = 0 \/ (StaleHost /\ q.used.at = 1)) THEN 401 ELSE 200
       retry == status = 401 /\ q.used.rt # NoTok /\ q.sends = 0
       e == EngineOf[r]
   IN /\ q.phase = "ready"
@@ -209,18 +230,19 @@ Send(r) ==
    credentials, as a new request would. It resends on them when they differ
    from the rejected ones, and refreshes only when they do not. *)
 RecheckAfter401(r) ==
+  \E s \in SuppliedChoices:
   LET q == req[r]
       e == EngineOf[r]
-      latest == Best(e, host)
+      latest == Best(e, s)
   IN /\ q.phase = "recheck"
      /\ IF latest.at # q.used.at /\ NeedsRefresh(latest)
-        THEN /\ StartOrJoin(e, latest, host)
-             /\ req' = [req EXCEPT ![r] = [q EXCEPT !.phase = "rewait", !.supplied = host, !.wait = latest.rt]]
+        THEN /\ StartOrJoin(e, latest, s)
+             /\ req' = [req EXCEPT ![r] = [q EXCEPT !.phase = "rewait", !.supplied = s, !.wait = latest.rt]]
         ELSE IF latest.at # q.used.at
         THEN /\ tasks' = tasks
-             /\ req' = [req EXCEPT ![r] = [q EXCEPT !.phase = "ready", !.supplied = host, !.used = latest]]
-        ELSE /\ StartOrJoin(e, q.used, host)
-             /\ req' = [req EXCEPT ![r] = [q EXCEPT !.phase = "rewait", !.supplied = host, !.wait = q.used.rt]]
+             /\ req' = [req EXCEPT ![r] = [q EXCEPT !.phase = "ready", !.supplied = s, !.used = latest]]
+        ELSE /\ StartOrJoin(e, q.used, s)
+             /\ req' = [req EXCEPT ![r] = [q EXCEPT !.phase = "rewait", !.supplied = s, !.wait = q.used.rt]]
      /\ ev' = [k |-> "ask", r |-> r]
      /\ UNCHANGED <<host, spent, reused, issued, acctOf, desc>>
 

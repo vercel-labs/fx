@@ -2176,7 +2176,7 @@ const StoreMutation = union(enum) {
             .key => |*mutation| try mutation.save(alloc, session),
             .old_record => |*mutation| try saveOldRecordLogin(alloc, mutation, session),
         }
-        session_presence.bumpAuthStamp(false);
+        session_presence.bumpAuthStamp(null);
     }
 
     /// How this process's chats may use `session`, the login this mutation
@@ -2284,7 +2284,7 @@ const StoreMutation = union(enum) {
         const result = switch (self.*) {
             inline else => |*m| try m.delete(alloc),
         };
-        if (result.session_deleted or result.local_cleanup_failed) session_presence.bumpAuthStamp(false);
+        if (result.session_deleted or result.local_cleanup_failed) session_presence.bumpAuthStamp(null);
         return result;
     }
 
@@ -2818,7 +2818,7 @@ fn saveNewLogin(alloc: Allocator, session: Session, gate: save_gate.SaveGate) !v
     const key = try fileNewLogin(alloc, &store, session, gate);
     try bindKey(key.slice());
     forgetProcessOldLogin();
-    session_presence.bumpAuthStamp(false);
+    session_presence.bumpAuthStamp(null);
     session_presence.noteFxLoginVerified(session_presence.authStamp(true, true));
     // The login read back from the store (`writeCredential`).
     dropEmptyOldRecord(alloc);
