@@ -15785,11 +15785,12 @@ const EarlyCalls = struct {
     }
 
     noinline fn advance(self: *EarlyCalls, target: usize) void {
-        while (!self.blocked and self.started < target)
+        while (!self.blocked and self.started < target) {
             if (self.stream.own_reply.cut or !(self.start(self.started) catch |err| blk: {
                 debug_trace.logf("agent", "early_start skipped err={t}", .{err});
                 break :blk false;
             })) self.blocked = true;
+        }
     }
 
     noinline fn start(self: *EarlyCalls, i: usize) !bool {
@@ -15891,8 +15892,7 @@ const EarlyCalls = struct {
         self.started = 0;
         self.sc.finalization.early = null;
         for (self.slots[0..n]) |slot| scope.push(slot);
-        var i: usize = 0;
-        if (steered) |s| while (i < scope.len) if (scope.slots[i].finished != null) try scope.settleSlot(i, s) else i += 1;
+        if (steered) |s| for (self.slots[0..n]) |slot| if (slot.finished != null) try scope.settleSlot(std.mem.findScalar(*PendingCallSlot, scope.slots[0..scope.len], slot).?, s);
         return n;
     }
 
