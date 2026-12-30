@@ -177,6 +177,8 @@ PR_CI_ONLY_E2E_TESTS = (
     "tui-subagent-wait-card-fuzz.test.ts",
     "tui-subagent-typing-gate-fuzz.test.ts",
     "tui-subagent-retry-row-fuzz.test.ts",
+    "tty-output-preserve.test.ts",
+    "tty-output-preserve-fuzz.test.ts",
 )
 
 EXCLUDED_E2E_TESTS = (

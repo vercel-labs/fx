@@ -1747,12 +1747,6 @@
       "iterations": 200000
     },
     {
-      "name": "edit_range",
-      "module": "fx",
-      "test": "an edit_range token decodes or is refused on fuzzed bytes, and what decodes writes back the same",
-      "iterations": 400000
-    },
-    {
       "name": "input_escape_parser",
       "module": "fx",
       "test": "the input escape parser never leaks control strings or long CSI and settles on fuzzed bytes",
@@ -1979,6 +1973,18 @@
       "module": "fx",
       "test": "typing_gate_enter_guard enforces single-Enter drop and gesture state invariants on fuzzed events",
       "iterations": 200000
+    },
+    {
+      "name": "tty_output_clean",
+      "module": "fx",
+      "test": "tty_output_clean preserves control-byte and tail invariants on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "pending_cancel_outcomes",
+      "module": "fx",
+      "test": "pending_cancel_outcomes preserves ordered outcomes, commits, and unstarted suffix on fuzzed sequences",
+      "iterations": 20000
     },
     {
       "name": "auto_review_v4",

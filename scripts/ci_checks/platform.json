@@ -436,7 +436,6 @@
         "src/core/tool_repair/tool_repair.zig",
         "src/core/tooling/command_output_content.zig",
         "src/core/tooling/command_policy.zig",
-        "src/core/tooling/edit_range.zig",
         "src/core/tooling/file_mutation.zig",
         "src/core/tooling/tool_mcp_registry.zig",
         "src/core/tooling/tool_presentation.zig",
@@ -1187,19 +1186,6 @@
         "zig-test": "edit_failure_hints"
       },
       "why": "Fuzz target edit_failure_hints covering src/core/tooling/file_mutation.zig."
-    },
-    "fuzz:edit_range": {
-      "covers": [
-        "src/core/tooling/edit_range.zig"
-      ],
-      "own": [
-        "tests/fuzz/corpus/edit_range/"
-      ],
-      "jobs": [],
-      "measure": {
-        "zig-test": "edit_range"
-      },
-      "why": "Fuzz target edit_range covering src/core/tooling/edit_range.zig."
     },
     "fuzz:effort_update_refusal": {
       "covers": [

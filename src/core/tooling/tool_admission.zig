@@ -527,7 +527,6 @@ pub const PreparedFileMutationCall = struct {
 /// without retaining decoded tool inputs or filesystem proof allocations.
 pub const FileMutationActionIdentity = struct {
     kind: file_mutation_contract.Kind,
-    edit_range_hash: ?types.ContentHash = null,
     target_hash: types.ContentHash,
     first_argument_hash: types.ContentHash,
     second_argument_hash: types.ContentHash,
@@ -551,7 +550,6 @@ pub const FileMutationActionIdentity = struct {
             },
             .edit => |edit| {
                 identity.first_argument_hash = hashIdentityField(edit.old_string);
-                if (edit.edit_range) |range| identity.edit_range_hash = hashIdentityField(range);
                 identity.second_argument_hash = hashIdentityField(edit.new_string);
             },
         }
@@ -7456,24 +7454,6 @@ test "prepared file mutation admission decodes and resolves exactly once without
     try std.testing.expectEqual(@as(usize, 1), file_mutation_decode_count);
     try std.testing.expectEqual(@as(usize, 1), file_mutation_resolution_count);
     try std.testing.expectEqual(@as(usize, 0), file_mutation.targetResolutionCheckCountForTest());
-}
-
-test "edit_range and old_string both bind the external edit identity" {
-    const path = "/outside/file";
-    var input: file_mutation_contract.FileMutationInput = .{ .edit = .{
-        .path = @constCast(path),
-        .old_string = @constCast("old"),
-        .new_string = @constCast("new"),
-    } };
-    const exact = FileMutationActionIdentity.init(path, input);
-    input.edit.edit_range = @constCast("first");
-    const guarded = FileMutationActionIdentity.init(path, input);
-    try std.testing.expect(!exact.eql(guarded));
-    input.edit.edit_range = @constCast("second");
-    try std.testing.expect(!guarded.eql(FileMutationActionIdentity.init(path, input)));
-    input.edit.edit_range = @constCast("first");
-    input.edit.old_string = @constCast("different");
-    try std.testing.expect(!guarded.eql(FileMutationActionIdentity.init(path, input)));
 }
 
 test "external file action identity is canonical across call IDs and distinguishes changed content" {

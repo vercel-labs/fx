@@ -24,8 +24,11 @@ import { gifFrameCount, paddedPng, solidGif, solidPng } from "./fixtures/image-e
 import { sessionDir } from "./saved-sessions";
 import {
   confirmationReplay,
+  FAKE_GATEWAY_MODEL,
+  fakeGatewayFinalText,
   fakeGatewayHeldDecision,
   fakeGatewayTitleDefault,
+  fakeGatewayToolCall,
   startDynamicFakeGateway,
   TITLE_GENERATION_MARKER,
 } from "./tmux-helpers";
@@ -2178,24 +2181,163 @@ describe("filesystem path handling", () => {
         const outputs = await runToolSequence(root, [
           { name: "glob_files", input: { pattern: "*.py", head_limit: 1 }, status: "error" },
           { name: "edit_file", input: { path: "notes.txt", old_string: "old", new_string: "new", replace_all: true }, status: "error" },
+          { name: "edit_file", input: { path: "notes.txt", old_string: "old", new_string: "new", edit_range: "v1:1:1:0000000000000000000000000000000000000000000000000000000000000000" }, status: "error" },
+          { name: "read_file", input: { path: "notes.txt", for_edit: true }, status: "error" },
           { name: "write_file", input: { path: "made.txt", content: "x", mode: "append" }, status: "error" },
           { name: "glob_files", input: { pattern: "*.py", mode: null } },
         ]);
-        expect(outputs.slice(0, 3)).toEqual([
+        expect(outputs.slice(0, 5)).toEqual([
           'glob_files has no field "head_limit"; its fields are pattern, path, mode',
-          'edit_file has no field "replace_all"; its fields are path, old_string, edit_range, new_string',
+          'edit_file has no field "replace_all"; its fields are path, old_string, new_string',
+          'edit_file has no field "edit_range"; its fields are path, old_string, new_string',
+          'read_file has no field "for_edit"; its fields are path, start_line, line_count',
           'write_file has no field "mode"; its fields are path, content',
         ]);
         // Nothing ran: the file keeps both words and no file was made.
         expect(readFileSync(join(root.workspace, "notes.txt"), "utf8")).toBe("old old\n");
         expect(existsSync(join(root.workspace, "made.txt"))).toBe(false);
         // A null asks for nothing, so the search still runs.
-        expect(outputs[3]).toContain("a.py");
+        expect(outputs[5]).toContain("a.py");
       } finally {
         rmSync(root.root, { recursive: true, force: true });
       }
     },
     TIMEOUT,
+  );
+
+  test(
+    "seeded outside fuzz: read_file and edit_file reject non-null for_edit and edit_range and allow null",
+    async () => {
+      const zero = "0".repeat(64);
+      const values: unknown[] = [true, false, "x", "", 1, 0, null, {}, [], `v1:1:1:${zero}`];
+      const expectedFields = {
+        read_file: "path, start_line, line_count",
+        edit_file: "path, old_string, new_string",
+      } as const;
+      const makeRng = (seed: number) => {
+        let a = seed >>> 0;
+        return () => {
+          a = (a + 0x6d2b79f5) >>> 0;
+          let t = a;
+          t = Math.imul(t ^ (t >>> 15), t | 1);
+          t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      };
+      for (let seed = 1; seed <= 25; seed += 1) {
+        const next = makeRng(seed * 7919);
+        const pick = <T,>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
+        const root = createIsolatedRoot();
+        const file = join(root.workspace, "f.txt");
+        const tracePath = join(root.root, "trace.log");
+        const model = Array.from({ length: 10 }, (_, k) => `line${k}`);
+        writeFileSync(file, `${model.join("\n")}\n`);
+        type Call = {
+          name: "read_file" | "edit_file";
+          input: Record<string, unknown>;
+          extra: string | null;
+          expectError: boolean;
+          after: string;
+        };
+        const calls: Call[] = [];
+        for (let i = 0; i < 8; i += 1) {
+          const name = next() < 0.5 ? "read_file" : "edit_file";
+          const input: Record<string, unknown> = { path: "f.txt" };
+          if (name === "read_file" && next() < 0.5) {
+            input.start_line = 1 + Math.floor(next() * 5);
+            input.line_count = 1 + Math.floor(next() * 5);
+          }
+          let target = -1;
+          if (name === "edit_file") {
+            target = Math.floor(next() * model.length);
+            input.old_string = model[target];
+            input.new_string = `${model[target]}_s${seed}_${i}`;
+          }
+          const roll = next();
+          const extra = roll < 0.35
+            ? null
+            : roll < 0.75
+              ? (name === "read_file" ? "for_edit" : "edit_range")
+              : (name === "read_file" ? "edit_range" : "for_edit");
+          let value: unknown;
+          if (extra !== null) {
+            value = pick(values);
+            input[extra] = value;
+          }
+          const keys = Object.keys(input).sort(() => next() - 0.5);
+          const shuffled = Object.fromEntries(keys.map((k) => [k, input[k]]));
+          const expectError = extra !== null && value !== null;
+          if (!expectError && name === "edit_file") model[target] = input.new_string as string;
+          calls.push({ name, input: shuffled, extra: expectError ? extra : null, expectError, after: `${model.join("\n")}\n` });
+        }
+        const snapshots: string[] = [];
+        let index = 0;
+        const gw = startDynamicFakeGateway(() => {
+          if (index > 0) snapshots.push(readFileSync(file, "utf8"));
+          const call = calls[index];
+          index += 1;
+          return call ? fakeGatewayToolCall(`f${index - 1}`, call.name, call.input) : fakeGatewayFinalText("fuzz done");
+        });
+        try {
+          const res = await runFx(
+            ["ask", "--auto", "--json", "--no-save", "Fuzz."],
+            {
+              cwd: root.workspace,
+              env: {
+                HOME: root.home,
+                AI_GATEWAY_API_KEY: "fake-file-paths-key",
+                VERCEL_OIDC_TOKEN: undefined,
+                FX_GATEWAY_BASE_URL: gw.baseUrl,
+                FX_GATEWAY_CHAT_URL: gw.chatUrl,
+                FX_TEST_GATEWAY_CHAT_URL: gw.chatUrl,
+                FX_TEST_GATEWAY_MODELS_URL: `${gw.baseUrl}/coding-agent/v1/models`,
+                FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+                FX_MODEL: FAKE_GATEWAY_MODEL,
+                FX_AUTO_UPGRADE: "0",
+                FX_SOUND: "0",
+                FX_DISABLE_KEYCHAIN: "1",
+                FX_TRACE_LOG: tracePath,
+                FX_TRACE_SCOPES: "tool",
+              },
+              timeoutMs: TIMEOUT,
+            },
+          );
+          const label = `seed=${seed} trace=${tracePath}`;
+          expect(res.timedOut, label).toBe(false);
+          expect(res.code, `${label}\nstderr=${res.stderr}`).toBe(0);
+          expect(res.stderr, label).not.toMatch(/panic|segfault|reached unreachable/i);
+          const statuses = parseFxJson(res).tool_calls.map((c) => c.status);
+          const last = gw.requests.at(-1)!.body;
+          calls.forEach((call, k) => {
+            const out = toolResultOutput(last, `f${k}`);
+            const callLabel = `${label} call=${k} ${JSON.stringify(call.input)}`;
+            if (call.expectError) {
+              expect(statuses[k], callLabel).toBe("error");
+              expect(out, callLabel).toBe(`${call.name} has no field "${call.extra}"; its fields are ${expectedFields[call.name]}`);
+            } else {
+              expect(statuses[k], `${callLabel} out=${out}`).toBe("success");
+            }
+            expect(snapshots[k], callLabel).toBe(call.after);
+          });
+          if (seed === 1) {
+            const req = JSON.parse(gw.requests[0]!.body) as { tools: Array<Record<string, any>> };
+            const byName = Object.fromEntries(req.tools.map((t) => [t.name ?? t.function?.name, t]));
+            const editDesc = String(byName.edit_file?.description ?? byName.edit_file?.function?.description ?? "");
+            expect(editDesc).toContain("Batch independent small edits in one reply");
+            expect(editDesc).not.toContain("make at most a few edits");
+            const props = (t: Record<string, any> | undefined) => (t?.inputSchema ?? t?.parameters ?? t?.function?.parameters)?.properties ?? {};
+            expect(props(byName.read_file)).not.toHaveProperty("for_edit");
+            expect(props(byName.read_file)).not.toHaveProperty("edit_range");
+            expect(props(byName.edit_file)).not.toHaveProperty("for_edit");
+            expect(props(byName.edit_file)).not.toHaveProperty("edit_range");
+          }
+        } finally {
+          gw.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT * 6,
   );
 
   test(
@@ -2209,7 +2351,7 @@ describe("filesystem path handling", () => {
           { name: "edit_file", input: { path: "notes.txt", old_string: "alpha", new_string: "beta" } },
         ]);
         expect(outputs[0]).toBe(
-          'edit_file has no fields "old_text", "new_text"; requires string fields "old_string", "new_string"; its fields are path, old_string, edit_range, new_string',
+          'edit_file has no fields "old_text", "new_text"; requires string fields "old_string", "new_string"; its fields are path, old_string, new_string',
         );
         expect(readFileSync(join(root.workspace, "notes.txt"), "utf8")).toBe("beta\n");
       } finally {
@@ -2234,7 +2376,7 @@ describe("filesystem path handling", () => {
           { name: "read_file", input: { path: "notes.txt" } },
         ]);
         expect(outputs.slice(0, 5)).toEqual([
-          'read_file has no field "file"; requires string field "path"; its fields are path, start_line, line_count, for_edit',
+          'read_file has no field "file"; requires string field "path"; its fields are path, start_line, line_count',
           'glob_files has no field "glob"; requires string field "pattern"; its fields are pattern, path, mode',
           'grep_files has no fields "query", "glob"; requires string field "pattern"; its fields are pattern, path, include, case_insensitive, mode, context_lines, head_limit, offset',
           'web_fetch fields "link", "format" are not allowed; field "url" is required',
