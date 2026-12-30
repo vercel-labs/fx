@@ -27,11 +27,11 @@ const backendOptions = {
 
 const accountId = "acct-fixture";
 const tenDays = 864000;
-function jwt(label, expiresInSeconds) {
+function jwt(label, expiresInSeconds, id = accountId) {
   const part = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
   return `${part({ alg: "none" })}.${part({
     exp: Math.floor(Date.now() / 1000) + expiresInSeconds,
-    "https://api.openai.com/auth": { chatgpt_account_id: accountId, chatgpt_plan_type: "business" },
+    "https://api.openai.com/auth": { chatgpt_account_id: id, chatgpt_plan_type: "business" },
     label,
   })}.signature`;
 }
@@ -48,7 +48,7 @@ const replySse =
   'data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":23,"output_tokens":7}}}\n\n';
 
 /** A host fetch that plays Codex and OpenAI's token endpoint. `refuse(headers)` answers every reply request. */
-function codexWorld({ rejectFirstReply = false, refreshedToken, reply = replySse, refuse }) {
+function codexWorld({ rejectFirstReply = false, rejectToken, refreshedToken, refreshedRefreshToken = "rt-2", reply = replySse, refuse }) {
   const log = [];
   let replies = 0;
   const fetch = async (input, init = {}) => {
@@ -59,11 +59,12 @@ function codexWorld({ rejectFirstReply = false, refreshedToken, reply = replySse
     log.push({ method, url, headers, body });
     if (url === `https://chatgpt.com/backend-api/codex/models?client_version=${codexClientVersion}`) return Response.json(models);
     if (url === "https://auth.openai.com/oauth/token" && method === "POST") {
-      return Response.json({ access_token: refreshedToken, refresh_token: "rt-2", expires_in: tenDays });
+      return Response.json({ access_token: refreshedToken, refresh_token: refreshedRefreshToken, expires_in: tenDays });
     }
     if (url === "https://chatgpt.com/backend-api/codex/responses" && method === "POST") {
       replies += 1;
       if (refuse) return refuse(headers);
+      if (rejectToken && headers.get("authorization") === `Bearer ${rejectToken}`) return Response.json({ detail: "token expired" }, { status: 401 });
       if (rejectFirstReply && replies === 1) return Response.json({ detail: "token expired" }, { status: 401 });
       return new Response(reply, { status: 200, headers: { "content-type": "text/event-stream" } });
     }
@@ -404,6 +405,73 @@ for (const host of ["refused", "opaque", "followed"]) {
   assert.equal(text.includes("redirect target refused"), false, "the target's body must not reach the turn");
   assert.equal(/HTTP 401/.test(text), false, "the target's status must not reach the turn");
   assert.ok(elapsed < 2_000, `the turn must fail at once, took ${Math.round(elapsed)} ms`);
+}
+
+// 11. A refresh that comes back for another account is never used or saved,
+// whether triggered near expiry or after a 401, through both the engine and
+// an agent sharing credential memory across sessions.
+for (const mode of ["expiry", "401"]) {
+  const initial = jwt(`mine-${mode}`, mode === "expiry" ? 60 : tenDays);
+  const other = jwt(`other-${mode}`, tenDays, "acct-other");
+  const rotated = `rt-other-${mode}`;
+  const world = codexWorld({
+    ...(mode === "401" ? { rejectToken: initial } : {}),
+    refreshedToken: other,
+    refreshedRefreshToken: rotated,
+  });
+  const saved = [];
+  const shown = [];
+  const outcome = await runTurn({
+    fetch: world.fetch,
+    onEvent: (event) => shown.push(event),
+    credentials: () => ({ accessToken: initial, refreshToken: "rt-1" }),
+    onCredentials: (credentials) => { saved.push(credentials); },
+  }).catch((error) => ({ error }));
+  assert.ok(outcome.error || outcome.result.stopReason !== "end_turn", `${mode}: the turn does not finish on another account's token`);
+  assert.ok(world.log.some((entry) => entry.url === "https://auth.openai.com/oauth/token"), `${mode}: refresh was attempted`);
+  assert.equal(saved.length, 0, `${mode}: the host never receives another account's credentials`);
+  for (const entry of world.log.filter((entry) => entry.url.startsWith("https://chatgpt.com/"))) {
+    assert.notEqual(entry.headers.get("authorization"), `Bearer ${other}`, `${mode}: no Codex request uses another account's token`);
+    assert.notEqual(entry.headers.get("chatgpt-account-id"), "acct-other", `${mode}: no Codex request carries another account id`);
+  }
+  assertNoSecrets(shown, [initial, other, "rt-1", rotated]);
+}
+for (const mode of ["expiry", "401"]) {
+  const initial = jwt(`agent-mine-${mode}`, mode === "expiry" ? 60 : tenDays);
+  const other = jwt(`agent-other-${mode}`, tenDays, "acct-other");
+  const rotated = `rt-agent-other-${mode}`;
+  const world = codexWorld({
+    ...(mode === "401" ? { rejectToken: initial } : {}),
+    refreshedToken: other,
+    refreshedRefreshToken: rotated,
+  });
+  const saved = [];
+  const agent = createFxAgent({
+    ...backendOptions,
+    durability: memory(),
+    provider: "codex",
+    model: "gpt-6.1-sol",
+    fetch: world.fetch,
+    credentials: () => ({ accessToken: initial, refreshToken: "rt-1" }),
+    onCredentials: (credentials) => { saved.push(credentials); },
+  });
+  try {
+    for (const prompt of ["first", "second"]) {
+      const turn = agent.session().prompt(prompt);
+      const outcome = await (async () => {
+        for await (const _ of turn) {}
+        return { result: await turn.result };
+      })().catch((error) => ({ error }));
+      assert.ok(outcome.error || outcome.result.stopReason !== "end_turn", `agent ${mode} (${prompt}): does not finish on another account's token`);
+    }
+  } finally {
+    await agent.close();
+  }
+  assert.equal(saved.length, 0, `agent ${mode}: onCredentials is never called with another account's credentials`);
+  for (const entry of world.log.filter((entry) => entry.url.startsWith("https://chatgpt.com/"))) {
+    assert.notEqual(entry.headers.get("authorization"), `Bearer ${other}`, `agent ${mode}: no Codex request uses another account's token`);
+    assert.notEqual(entry.headers.get("chatgpt-account-id"), "acct-other", `agent ${mode}: no Codex request carries another account id`);
+  }
 }
 
 console.log(`${process.versions.bun ? "Bun" : "Node"} ${backend} Codex agent passed`);
