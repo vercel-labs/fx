@@ -8838,7 +8838,7 @@ pub const TranscriptRuntime = struct {
     ) !?types.ToolActivityKind {
         if (!admitLifecycleStart(&self.notebook.lifecycle_state, id)) return null;
         if (self.notebook.lifecycle_state.recordPtr(id)) |record| {
-            if (record.showsEnd()) {
+            if (record.showsEnd() or ((comptime experiment_build.early_start_built) and record.phase == .authoritative)) {
                 traceLateLifecycleEvent(id, "provisional");
                 return null;
             }

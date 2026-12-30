@@ -473,8 +473,16 @@ pub const TurnFinalizationGuard = struct {
         self.state = .yielded;
     }
 
-    pub noinline fn carryEarly(self: *TurnFinalizationGuard) !?[]const ChatMessage {
-        return if (comptime experiment_build.early_start_built) if (self.early) |e| try e.carry(e.ctx) else null else null;
+    pub inline fn carryEarly(self: *TurnFinalizationGuard) !?[]const ChatMessage {
+        return if (comptime experiment_build.early_start_built) self.carryEarlySlow() else null;
+    }
+
+    noinline fn carryEarlySlow(self: *TurnFinalizationGuard) !?[]const ChatMessage {
+        return if (self.early) |e| try e.carry(e.ctx) else null;
+    }
+
+    pub inline fn hasEarlyCalls(self: *const TurnFinalizationGuard) bool {
+        return if (comptime experiment_build.early_start_built) self.early != null else false;
     }
 
     pub fn finish(

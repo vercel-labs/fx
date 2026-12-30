@@ -7917,7 +7917,7 @@ pub fn Runtime(comptime App: type) type {
             final_calls: full_transcript_metadata.StepCalls,
         ) bool {
             const assistant = entry.assistant orelse return false;
-            if (assistant.len == 0 or entry.tool_call == null) return false;
+            if (assistant.len == 0 or ((comptime !experiment_build.early_start_built) and entry.tool_call == null)) return false;
             if (entry.execution.tool_steps.len == 0) return false;
             if (final_calls.all.len > 0) return false;
             for (entry.execution.steering) |steering| {

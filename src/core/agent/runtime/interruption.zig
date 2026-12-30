@@ -1,6 +1,5 @@
 const std = @import("std");
 const build_options = @import("build_options");
-const experiment_build = @import("../../config/experiment_build.zig");
 const lifecycle_hooks = @import("../../hooks/hooks.zig");
 const types = @import("../../shared/types.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
@@ -242,9 +241,9 @@ fn persistInterruptedTurnWithPresentation(
     cancellation_origin: types.CancellationOrigin,
 ) !void {
     if (persisted.*) return;
-    const carried = if (comptime experiment_build.early_start_built) try finalization.carryEarly() else null;
+    const carried = try finalization.carryEarly();
     const current_turn_messages = carried orelse given_turn_messages;
-    const active_tool_call: ?ToolCall = if (given_active_call) |call| (if (comptime experiment_build.early_start_built) (if (carried != null and runtime_execution_memory.hasToolResultForCall(current_turn_messages, call.id)) null else call) else call) else null;
+    const active_tool_call: ?ToolCall = if (given_active_call) |call| (if (carried != null and runtime_execution_memory.hasToolResultForCall(current_turn_messages, call.id)) null else call) else null;
 
     const durable_active_tool_call = if (active_tool_call) |call|
         try execution_memory_helpers.dupePersistedToolCall(
@@ -414,7 +413,7 @@ pub fn persistFailedTurnOnce(
 
     const full_execution = try runtime_execution_memory.buildInterruptedExecutionMemory(
         std.heap.c_allocator,
-        (if (comptime experiment_build.early_start_built) try finalization.carryEarly() else null) orelse current_turn_messages,
+        (try finalization.carryEarly()) orelse current_turn_messages,
         null,
     );
     defer types.freeExecutionMemory(std.heap.c_allocator, full_execution);

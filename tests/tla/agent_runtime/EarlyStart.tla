@@ -1,8 +1,7 @@
 ---------------------------- MODULE EarlyStart ----------------------------
 (* Tool calls that start while the model still writes its reply.            *)
 (*                                                                          *)
-(* Note: this model specifies the dev-only early-start design; the code is  *)
-(* not landed yet (see tests/tla/AGENTS.md).                                *)
+(* Note: this model specifies the dev-only early-start design.              *)
 (*                                                                          *)
 (* The model is the worst case: it asks for a call again whenever its next  *)
 (* request shows no trace of it, or shows it as "not run". When a call is   *)
