@@ -2272,8 +2272,12 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       id: rawTurn.id ?? null,
       cancel(cancelOptions) { rawTurn.cancel(cancelOptions); },
       steer(input, id) {
-        if (id !== undefined && !validTurnId(id)) throw new TypeError(`steer id must be ${turnIdRule}`);
-        return rawTurn.steer(normalizeSteeringInput(input), id);
+        try {
+          if (id !== undefined && !validTurnId(id)) throw new TypeError(`steer id must be ${turnIdRule}`);
+          return rawTurn.steer(normalizeSteeringInput(input), id);
+        } catch (error) {
+          return Promise.reject(error);
+        }
       },
       withdraw(id) { return rawTurn.withdraw(id); },
       yield() { return rawTurn.yield(); },
