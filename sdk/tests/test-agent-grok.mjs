@@ -491,4 +491,205 @@ for (const host of ["refused", "opaque", "followed", "account check refused"]) {
   }
 }
 
+// 12. When /oauth2/token rotates the refresh token and /oauth2/userinfo fails
+// transiently, the agent preserves the rotated refresh token with the old
+// access token, never sends the unverified access token, and completes the
+// turn by refreshing the rotated token without re-spending the old one.
+{
+  const spent = [];
+  const saved = [];
+  const sentTokens = [];
+  let userinfoAttempts = 0;
+  let stored = credentialsFor("at-expiring", { expiresAt: Date.now() + 60_000 });
+  const fetch = async (input, init = {}) => {
+    const url = String(input?.url ?? input);
+    const headers = new Headers(init.headers);
+    if (url === tokenUrl) {
+      const rt = new URLSearchParams(String(init.body)).get("refresh_token");
+      if (spent.includes(rt)) return Response.json({ error: "invalid_grant" }, { status: 400 });
+      spent.push(rt);
+      if (rt === "rt-1") {
+        return Response.json({ access_token: "at-unverified", refresh_token: "rt-2", expires_in: 21600, token_type: "Bearer" });
+      }
+      return Response.json({ access_token: "at-recovered", refresh_token: "rt-3", expires_in: 21600, token_type: "Bearer" });
+    }
+    if (url === userinfoUrl) {
+      userinfoAttempts += 1;
+      if (userinfoAttempts === 1) return new Response("unavailable", { status: 503 });
+      return Response.json({ sub: accountId, email: "user@example.com" });
+    }
+    if (url === modelsUrl) {
+      sentTokens.push(headers.get("authorization"));
+      return Response.json(models);
+    }
+    if (url === languageModelsUrl) {
+      sentTokens.push(headers.get("authorization"));
+      return Response.json(languageModels);
+    }
+    if (url === responsesUrl) {
+      sentTokens.push(headers.get("authorization"));
+      return new Response(replySse, { status: 200, headers: { "content-type": "text/event-stream" } });
+    }
+    return new Response(`unexpected ${url}`, { status: 599 });
+  };
+  const agent = createFxAgent({
+    ...backendOptions,
+    durability: memory(),
+    provider: "grok",
+    model: "grok-4.5",
+    fetch,
+    credentials: () => stored,
+    onCredentials: (next) => {
+      saved.push({ accessToken: next.accessToken, refreshToken: next.refreshToken, accountId: next.accountId });
+      stored = next;
+    },
+  });
+  try {
+    const turn = agent.session().prompt("say ok");
+    let text = "";
+    for await (const event of turn) if (event.type === "text_delta") text += event.delta;
+    assert.equal((await turn.result).stopReason, "end_turn");
+    assert.equal(text, "libfx on grok");
+    assert.deepEqual(spent, ["rt-1", "rt-2"], "agent rotates rt-1 -> rt-2 and retries with rt-2, never re-spending rt-1");
+    assert.equal(sentTokens.includes("Bearer at-unverified"), false, "unverified access token is never sent to Grok");
+    assert.equal(sentTokens.includes("Bearer at-expiring"), false, "expiring access token is never sent to Grok");
+    assert.deepEqual(saved[0], { accessToken: "at-expiring", refreshToken: "rt-2", accountId }, "host saves old access token with rotated refresh token");
+    assert.ok(saved.some((entry) => entry.accessToken === "at-recovered" && entry.refreshToken === "rt-3"), "host receives recovered credentials");
+  } finally {
+    await agent.close();
+  }
+}
+
+// 13. Seeded outside fuzz across engine/agent, expiry/401, failure kinds,
+// rotation, and transient onCredentials failure.
+{
+  let seed = 0x670c2026;
+  const pick = (items) => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return items[seed % items.length];
+  };
+  const surfaces = ["engine", "agent"];
+  const modes = ["expiry", "401"];
+  const failKinds = ["503", "502", "missing_sub", "network", "account_changed"];
+  const runOnce = async (surface, handle) => {
+    try {
+      const turn = surface === "engine" ? handle.prompt("say ok") : handle.session().prompt("say ok");
+      let text = "";
+      for await (const event of turn) if (event.type === "text_delta") text += event.delta;
+      return { result: await turn.result, text };
+    } catch (error) {
+      return { error, text: "" };
+    }
+  };
+  for (let i = 0; i < 20; i += 1) {
+    const surface = pick(surfaces);
+    const mode = pick(modes);
+    const failKind = pick(failKinds);
+    const rotated = pick([true, false]);
+    const failSaveOnce = pick([true, false]);
+    const label = `fuzz ${i} (${surface}, ${mode}, ${failKind}, rotated=${rotated}, failSave=${failSaveOnce})`;
+    const spent = [];
+    const reused = [];
+    const saved = [];
+    const sentTokens = [];
+    let failedUserinfo = false;
+    let remainingSaveFailures = failSaveOnce ? 1 : 0;
+    let stored = credentialsFor("at-1", { expiresAt: Date.now() + (mode === "expiry" ? 60_000 : sixHours) });
+    const fetch = async (input, init = {}) => {
+      const url = String(input?.url ?? input);
+      const headers = new Headers(init.headers);
+      if (url === tokenUrl) {
+        const rt = new URLSearchParams(String(init.body)).get("refresh_token");
+        if (rotated && failKind !== "account_changed" && spent.includes(rt)) {
+          reused.push(rt);
+          return Response.json({ error: "invalid_grant" }, { status: 400 });
+        }
+        spent.push(rt);
+        if (failKind === "account_changed") {
+          const body = { access_token: "at-unverified", expires_in: 21600, token_type: "Bearer" };
+          if (rotated) body.refresh_token = "rt-foreign";
+          return Response.json(body);
+        }
+        if (spent.length === 1) {
+          const body = { access_token: "at-unverified", expires_in: 21600, token_type: "Bearer" };
+          if (rotated) body.refresh_token = "rt-2";
+          return Response.json(body);
+        }
+        return Response.json({ access_token: "at-recovered", refresh_token: "rt-3", expires_in: 21600, token_type: "Bearer" });
+      }
+      if (url === userinfoUrl) {
+        if (failKind === "account_changed") return Response.json({ sub: "other-account" });
+        if (!failedUserinfo) {
+          failedUserinfo = true;
+          if (failKind === "503") return new Response("unavailable", { status: 503 });
+          if (failKind === "502") return new Response("bad gateway", { status: 502 });
+          if (failKind === "missing_sub") return Response.json({ email: "user@example.com" });
+          const err = new Error("read ECONNRESET");
+          err.code = "ECONNRESET";
+          throw err;
+        }
+        return Response.json({ sub: accountId, email: "user@example.com" });
+      }
+      if (url === modelsUrl) {
+        sentTokens.push(headers.get("authorization"));
+        return Response.json(models);
+      }
+      if (url === languageModelsUrl) {
+        sentTokens.push(headers.get("authorization"));
+        return Response.json(languageModels);
+      }
+      if (url === responsesUrl) {
+        const auth = headers.get("authorization");
+        sentTokens.push(auth);
+        if (mode === "401" && auth === "Bearer at-1") return Response.json({ error: "token expired" }, { status: 401 });
+        return new Response(replySse, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      return new Response(`unexpected ${url}`, { status: 599 });
+    };
+    const options = {
+      ...backendOptions,
+      ...(surface === "agent" ? { durability: memory() } : {}),
+      provider: "grok",
+      model: "grok-4.5",
+      fetch,
+      credentials: () => stored,
+      onCredentials: (next) => {
+        saved.push({ accessToken: next.accessToken, refreshToken: next.refreshToken });
+        if (remainingSaveFailures > 0) {
+          remainingSaveFailures -= 1;
+          throw new Error("transient save failure");
+        }
+        stored = next;
+      },
+    };
+    const handle = surface === "engine" ? await createFxEngine(options) : createFxAgent(options);
+    try {
+      let outcome = await runOnce(surface, handle);
+      if (failKind !== "account_changed" && (outcome.error || outcome.result.stopReason !== "end_turn")) {
+        outcome = await runOnce(surface, handle);
+      }
+      assert.equal(sentTokens.includes("Bearer at-unverified"), false, `${label}: unverified token is never sent`);
+      if (failKind === "account_changed") {
+        assert.ok(outcome.error || outcome.result.stopReason !== "end_turn", `${label}: foreign account does not finish turn`);
+        assert.deepEqual(saved, [], `${label}: foreign credentials are never saved`);
+        assert.equal(spent.includes("rt-foreign"), false, `${label}: foreign refresh token is never redeemed`);
+      } else {
+        assert.equal(outcome.error, undefined, `${label}: unexpected error ${outcome.error?.message}`);
+        assert.equal(outcome.result.stopReason, "end_turn", `${label}: turn completes after recovery`);
+        assert.equal(outcome.text, "libfx on grok", `${label}: expected reply text`);
+        if (rotated) {
+          assert.deepEqual(reused, [], `${label}: rotated refresh token is not re-redeemed`);
+          assert.deepEqual(spent, ["rt-1", "rt-2"], `${label}: retries with rotated rt-2`);
+          assert.deepEqual(saved[0], { accessToken: "at-1", refreshToken: "rt-2" }, `${label}: keeps old accessToken with rt-2`);
+        } else {
+          assert.deepEqual(spent, ["rt-1", "rt-1"], `${label}: unrotated retries rt-1`);
+        }
+        assert.ok(saved.some((entry) => entry.accessToken === "at-recovered" && entry.refreshToken === "rt-3"), `${label}: recovered token saved`);
+      }
+    } finally {
+      await handle.close();
+    }
+  }
+}
+
 console.log(`${process.versions.bun ? "Bun" : "Node"} ${backend} Grok agent passed`);

@@ -9,7 +9,7 @@ import { TLA_ROOT, tlcToolchain } from "../lib/tlc";
 
 const tlaDir = join(TLA_ROOT, "sdk");
 
-export const PROPERTIES = ["TypeOK", "NoRefreshReuse", "AtMostOneResend", "NoForeignToken", "ScopedAuth", "KeyNeverRefreshed"] as const;
+export const PROPERTIES = ["TypeOK", "NoRefreshReuse", "AtMostOneResend", "NoForeignToken", "ScopedAuth", "KeyNeverRefreshed", "NoOrphanWait"] as const;
 export type Property = (typeof PROPERTIES)[number];
 export type Verdict = "HOLDS" | "VIOLATED" | "TOOL_ERROR";
 
@@ -36,6 +36,10 @@ export interface Setup {
   singleHop?: boolean;
   /** Planted bug: Save records only sup -> next, omitting cur -> next. */
   dropCurEdge?: boolean;
+  /** Scenario: Grok userinfo may fail transiently after rotation. */
+  verifyFail?: boolean;
+  /** Planted bug: transient verifyFail drops the rotated refresh token. */
+  dropRotatedRt?: boolean;
 }
 
 const sha256 = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
@@ -69,6 +73,8 @@ export function constantDefinitions(setup: Setup): string {
     `MCStaleHost == ${bool(setup.staleHost ?? false)}`,
     `MCSingleHop == ${bool(setup.singleHop ?? false)}`,
     `MCDropCurEdge == ${bool(setup.dropCurEdge ?? false)}`,
+    `MCVerifyFail == ${bool(setup.verifyFail ?? false)}`,
+    `MCDropRotatedRt == ${bool(setup.dropRotatedRt ?? false)}`,
   ].join("\n");
 }
 
@@ -78,6 +84,7 @@ export const constantOverrides = [
   "CheckAccount <- MCCheckAccount", "ScopeAll <- MCScopeAll", "NoSingleFlight <- MCNoSingleFlight",
   "SharedMemory <- MCSharedMemory", "Recheck <- MCRecheck", "Lock <- MCLock",
   "StaleHost <- MCStaleHost", "SingleHop <- MCSingleHop", "DropCurEdge <- MCDropCurEdge",
+  "VerifyFail <- MCVerifyFail", "DropRotatedRt <- MCDropRotatedRt",
 ].map((line) => `  ${line}`).join("\n");
 
 export interface TlcRun { exitCode: number; log: string; dir: string; command: string[] }

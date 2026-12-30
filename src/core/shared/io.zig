@@ -27,10 +27,6 @@ var fallback_phase: std.atomic.Value(FallbackPhase) = .init(.empty);
 
 var global_environ: ?*const std.process.Environ.Map = null;
 var global_raw_environ: ?RawEnviron = null;
-// Set when another program owns the process environment and may change it,
-// as Node.js does for the N-API addon: the environment is read from libc at
-// each use and no pointer to it is kept.
-var global_libc_environ: bool = false;
 
 /// The `async_limit` of every process Io: the native binary's and the Node
 /// addon's. std's default, one less than the CPU count, lets only that many
@@ -1400,7 +1396,6 @@ test "openat refuses a path with a NUL byte as BadPathName instead of trapping" 
 pub fn setEnvironMap(m: *const std.process.Environ.Map) void {
     global_environ = m;
     global_raw_environ = null;
-    global_libc_environ = false;
 }
 
 /// Installs the environment `main` received. libc never frees that array,
@@ -1408,17 +1403,6 @@ pub fn setEnvironMap(m: *const std.process.Environ.Map) void {
 pub fn setRawEnviron(raw: RawEnviron) void {
     global_environ = null;
     global_raw_environ = raw;
-    global_libc_environ = false;
-}
-
-/// Reads the environment from libc at each use, for a library loaded into a
-/// process whose host can change the environment at any time. Growing the
-/// environment lets libc move its array and free the old one, so no pointer
-/// to it is kept between uses.
-pub fn setLibcEnviron() void {
-    global_environ = null;
-    global_raw_environ = null;
-    global_libc_environ = true;
 }
 
 /// Test-only: removes the installed environment, returning to the state a
@@ -1430,18 +1414,11 @@ pub fn resetEnvironForTest() void {
     if (comptime !builtin.is_test) @compileError("resetEnvironForTest is test-only");
     global_environ = null;
     global_raw_environ = null;
-    global_libc_environ = false;
 }
 
 pub fn getenv(key: []const u8) ?[]const u8 {
     if (global_environ) |m| return m.get(key);
     if (global_raw_environ) |raw| return getenvFromLibc(key) orelse getenvFromRaw(raw, key);
-    if (global_libc_environ) {
-        if (getenvFromLibc(key)) |value| return value;
-        // getenvFromLibc copies the key into a 128-byte buffer.
-        if (key.len < 128) return null;
-        return getenvFromRaw(liveLibcEnviron() orelse return null, key);
-    }
     return null;
 }
 
@@ -1484,12 +1461,6 @@ pub fn realHomeAlloc(alloc: std.mem.Allocator, home: ?[]const u8) error{OutOfMem
     };
 }
 
-/// The environment array libc holds now, valid only until the process next
-/// changes its environment.
-fn liveLibcEnviron() ?RawEnviron {
-    return @ptrCast(std.c.environ);
-}
-
 /// What fx tells the user when `homeDir` returns null, after a prefix such as
 /// `fx mcp: `.
 pub const no_home_dir_reason = "HOME is not set to an absolute path";
@@ -1525,7 +1496,6 @@ pub fn cloneEnvironMap(
 ) CloneEnvironMapError!std.process.Environ.Map {
     if (global_environ) |map| return map.clone(alloc);
     if (global_raw_environ) |raw| return mapFromRaw(alloc, raw);
-    if (global_libc_environ) return mapFromRaw(alloc, liveLibcEnviron() orelse return error.EnvironmentUnavailable);
     if (comptime builtin.is_test) return std.process.Environ.createMap(std.testing.environ, alloc);
     return error.EnvironmentUnavailable;
 }
@@ -2985,11 +2955,9 @@ test "cloneEnvironMap falls back to the test runner environment" {
 test "resetEnvironForTest gives child processes the test runner environment again" {
     const previous_map = global_environ;
     const previous_raw = global_raw_environ;
-    const previous_libc = global_libc_environ;
     defer {
         global_environ = previous_map;
         global_raw_environ = previous_raw;
-        global_libc_environ = previous_libc;
     }
 
     var empty = std.process.Environ.Map.init(std.testing.allocator);
@@ -3044,44 +3012,6 @@ test "cloneEnvironMap copies installed raw environment state" {
     defer cloned.deinit();
     try std.testing.expectEqualStrings("/raw/bin", cloned.get("PATH").?);
     try std.testing.expectEqualStrings("/raw/home", cloned.get("HOME").?);
-}
-
-test "libc environment lookups follow a host that grows the environment" {
-    if (comptime !builtin.link_libc) return error.SkipZigTest;
-    const libc = struct {
-        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
-    };
-    const previous_map = global_environ;
-    const previous_raw = global_raw_environ;
-    const previous_libc = global_libc_environ;
-    defer {
-        global_environ = previous_map;
-        global_raw_environ = previous_raw;
-        global_libc_environ = previous_libc;
-    }
-    setLibcEnviron();
-
-    const count = 200;
-    var names: [count][32:0]u8 = undefined;
-    var set: usize = 0;
-    defer for (names[0..set]) |*name| {
-        _ = libc.unsetenv(name);
-    };
-    // Enough new names that libc moves its array, as a host's writes do.
-    while (set < count) : (set += 1) {
-        const written = try std.mem.print(names[set][0..31], "FX_IO_LIVE_ENV_{d}", .{set});
-        names[set][written.len] = 0;
-        try std.testing.expectEqual(@as(c_int, 0), libc.setenv(&names[set], "live", 1));
-    }
-
-    try std.testing.expectEqualStrings("live", getenv("FX_IO_LIVE_ENV_0").?);
-    try std.testing.expectEqualStrings("live", getenv("FX_IO_LIVE_ENV_199").?);
-    try std.testing.expect(getenv("FX_IO_LIVE_ENV_MISSING") == null);
-
-    var cloned = try cloneEnvironMap(std.testing.allocator);
-    defer cloned.deinit();
-    try std.testing.expectEqualStrings("live", cloned.get("FX_IO_LIVE_ENV_150").?);
 }
 
 test "only an absolute path counts as a path from the environment" {

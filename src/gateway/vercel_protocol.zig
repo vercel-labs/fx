@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const collections = @import("../core/shared/collections.zig");
 const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
+const json_depth = @import("../core/shared/json_depth.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
@@ -21,6 +22,9 @@ const ToolCall = types.ToolCall;
 pub const StructuredResponseFormat = stream_provider.StructuredResponseFormat;
 
 const pending_tool_review_result_text = "Tool call has not executed; it is pending permission review.";
+
+// GatewayReplayBuilder adds one outer array wrapper over the depth-64 SSE event.
+const max_replay_depth = json_depth.max_depth + 1;
 
 /// Marks a system message as the end of a cacheable prefix. AI Gateway passes
 /// it to the provider alongside its own `caching: "auto"` markers; Anthropic
@@ -1420,6 +1424,7 @@ fn writeReplayMetadata(writer: *std.Io.Writer, metadata: ?std.json.Value, kind: 
 /// reasoning after the search, with offsets relative to its own text.
 pub fn splitTerminalReplay(arena: std.mem.Allocator, replay: types.ProviderReplay, content: []const u8) !?stream_provider.TerminalReplay {
     if (replay.parts_json.len > types.ProviderReplay.max_bytes) return error.ProviderStateTooLarge;
+    if (json_depth.exceedsDepth(replay.parts_json, max_replay_depth)) return error.InvalidProviderState;
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, replay.parts_json, .{});
     if (parsed != .array) return error.InvalidProviderState;
     const parts = parsed.array.items;
@@ -1476,6 +1481,7 @@ pub fn selectReplayParts(
     const source = replay orelse return null;
     if (source.source.provider != .gateway) return error.InvalidProviderState;
     if (source.parts_json.len > types.ProviderReplay.max_bytes) return error.ProviderStateTooLarge;
+    if (json_depth.exceedsDepth(source.parts_json, max_replay_depth)) return error.InvalidProviderState;
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, source.parts_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidProviderState,
@@ -1573,7 +1579,7 @@ test "split provider completion retains metadata with each canonical assistant u
 /// provider's block or a reply that answered instead of compacting, is not
 /// a block.
 pub fn holdsCompactionBlock(alloc: std.mem.Allocator, expected: model_capabilities.ProviderCompaction, parts_json: []const u8, text: []const u8) bool {
-    if (parts_json.len > types.ProviderReplay.max_bytes) return false;
+    if (parts_json.len > types.ProviderReplay.max_bytes or json_depth.exceedsDepth(parts_json, max_replay_depth)) return false;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), parts_json, .{}) catch return false;
@@ -1880,6 +1886,7 @@ fn writeReplayMessages(
 ) !void {
     if (replay.source.provider != .gateway) return error.InvalidProviderState;
     if (replay.parts_json.len > types.ProviderReplay.max_bytes) return error.ProviderStateTooLarge;
+    if (json_depth.exceedsDepth(replay.parts_json, max_replay_depth)) return error.InvalidProviderState;
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, replay.parts_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidProviderState,
@@ -2050,6 +2057,12 @@ pub fn formatGatewayRequestShapeSummary(alloc: std.mem.Allocator, payload: []con
     errdefer out.deinit();
 
     try out.writer.print("bytes={d}", .{payload.len});
+
+    // Request body wraps parts_json in {"prompt":[{"role":"assistant","content":...}]} (+3 levels).
+    if (json_depth.exceedsDepth(payload, max_replay_depth + 3)) {
+        try out.writer.writeAll(" parse_error=JsonTooDeep");
+        return try out.toOwnedSlice();
+    }
 
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, payload, .{}) catch |err| {
         try out.writer.print(" parse_error={s}", .{@errorName(err)});
@@ -3839,5 +3852,178 @@ test "writeReplayMetadataValue preserves pre-saved duplicate googleVertex and ve
         const opts = part.object.get("providerOptions").?.object;
         try std.testing.expectEqualStrings("SIG_SAVED_DUP", opts.get("googleVertex").?.object.get("thoughtSignature").?.string);
         try std.testing.expectEqualStrings("SIG_SAVED_DUP", opts.get("vertex").?.object.get("thoughtSignature").?.string);
+    }
+}
+
+test "gateway provider replay nesting depth rejects deeply nested parts" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const source = types.ProviderReplay{
+        .source = .{ .provider = .gateway, .model = "openai/gpt-5.5" },
+        .parts_json = "",
+    };
+    const nested = text_utils.repeat("[", 300) ++ text_utils.repeat("]", 300);
+
+    var write_replay = source;
+    write_replay.parts_json = "[{\"type\":\"reasoning\",\"text\":\"plan\",\"providerOptions\":{\"openai\":{\"nested\":" ++ nested ++ "}}}]";
+    const messages = [_]ChatMessage{.{ .role = .assistant, .provider_replay = write_replay }};
+    try std.testing.expectError(error.InvalidProviderState, buildGatewayRequestBodyWithOptionsAndOutputLimit(alloc, "[]", &messages, .{}, .auto, null));
+
+    var select_replay = source;
+    select_replay.parts_json = "[{\"type\":\"reasoning\",\"text\":\"plan\",\"providerOptions\":{\"openai\":{\"nested\":" ++ nested ++ "}}},{\"type\":\"text\",\"offset\":0,\"length\":2}]";
+    try std.testing.expectError(error.InvalidProviderState, selectReplayParts(alloc, select_replay, &.{}, false, true));
+
+    var split_replay = source;
+    split_replay.parts_json = "[{\"type\":\"tool-call\",\"toolCallId\":\"c1\"},{\"type\":\"text\",\"offset\":0,\"length\":2,\"providerOptions\":{\"openai\":{\"nested\":" ++ nested ++ "}}}]";
+    try std.testing.expectError(error.InvalidProviderState, splitTerminalReplay(alloc, split_replay, "ok"));
+
+    const anthropic_compaction = "[{\"type\":\"text\",\"offset\":0,\"length\":2,\"providerOptions\":{\"anthropic\":{\"type\":\"compaction\",\"signature\":\"sig\",\"nested\":" ++ nested ++ "}}}]";
+    try std.testing.expect(!holdsCompactionBlock(alloc, .anthropic, anthropic_compaction, "ok"));
+    const openai_compaction = "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"cmp_1\",\"encryptedContent\":\"sealed\",\"nested\":" ++ nested ++ "}}}]";
+    try std.testing.expect(!holdsCompactionBlock(alloc, .openai, openai_compaction, ""));
+
+    const summary = try formatGatewayRequestShapeSummary(alloc, "{\"prompt\":" ++ nested ++ "}");
+    try std.testing.expect(std.mem.find(u8, summary, "parse_error=JsonTooDeep") != null);
+}
+
+test "gateway provider replay nesting depth allows the limit and brackets in strings" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const at_part_limit = text_utils.repeat("[", max_replay_depth - 4) ++ text_utils.repeat("]", max_replay_depth - 4);
+    const over_part_limit = text_utils.repeat("[", max_replay_depth - 3) ++ text_utils.repeat("]", max_replay_depth - 3);
+    const quoted = "\"" ++ text_utils.repeat("[{", 200) ++ "\\\"\"";
+    const base_source: @TypeOf(@as(types.ProviderReplay, undefined).source) = .{ .provider = .gateway, .model = "openai/gpt-5.5" };
+
+    inline for (.{
+        .{ .val = at_part_limit, .ok = true },
+        .{ .val = quoted, .ok = true },
+        .{ .val = over_part_limit, .ok = false },
+    }) |case| {
+        const write_replay = types.ProviderReplay{
+            .source = base_source,
+            .parts_json = "[{\"type\":\"reasoning\",\"text\":\"plan\",\"providerOptions\":{\"openai\":{\"v\":" ++ case.val ++ "}}}]",
+        };
+        const messages = [_]ChatMessage{.{ .role = .assistant, .provider_replay = write_replay }};
+        const body = buildGatewayRequestBodyWithOptionsAndOutputLimit(alloc, "[]", &messages, .{}, .auto, null);
+
+        const select_replay = types.ProviderReplay{
+            .source = base_source,
+            .parts_json = "[{\"type\":\"reasoning\",\"text\":\"plan\",\"providerOptions\":{\"openai\":{\"v\":" ++ case.val ++ "}}},{\"type\":\"text\",\"offset\":0,\"length\":2}]",
+        };
+        const selected = selectReplayParts(alloc, select_replay, &.{}, false, true);
+
+        const split_replay = types.ProviderReplay{
+            .source = base_source,
+            .parts_json = "[{\"type\":\"tool-call\",\"toolCallId\":\"c1\"},{\"type\":\"text\",\"offset\":0,\"length\":2,\"providerOptions\":{\"openai\":{\"v\":" ++ case.val ++ "}}}]",
+        };
+        const split = splitTerminalReplay(alloc, split_replay, "ok");
+
+        const compaction = "[{\"type\":\"text\",\"offset\":0,\"length\":2,\"providerOptions\":{\"anthropic\":{\"type\":\"compaction\",\"signature\":\"sig\",\"v\":" ++ case.val ++ "}}}]";
+        try std.testing.expectEqual(case.ok, holdsCompactionBlock(alloc, .anthropic, compaction, "ok"));
+
+        if (case.ok) {
+            const built_body = try body;
+            try std.testing.expect(std.mem.find(u8, built_body, "\"reasoning\"") != null);
+            const built_summary = try formatGatewayRequestShapeSummary(alloc, built_body);
+            try std.testing.expect(std.mem.find(u8, built_summary, "prompt_count=1") != null);
+            try std.testing.expect((try selected) != null);
+            try std.testing.expect((try split) != null);
+        } else {
+            try std.testing.expectError(error.InvalidProviderState, body);
+            try std.testing.expectError(error.InvalidProviderState, selected);
+            try std.testing.expectError(error.InvalidProviderState, split);
+        }
+    }
+
+    const summary_max_depth = max_replay_depth + 3;
+    const summary_ok = try formatGatewayRequestShapeSummary(alloc, "{\"prompt\":" ++ text_utils.repeat("[", summary_max_depth - 1) ++ text_utils.repeat("]", summary_max_depth - 1) ++ "}");
+    try std.testing.expect(std.mem.find(u8, summary_ok, "prompt_count=1") != null);
+    const summary_quoted = try formatGatewayRequestShapeSummary(alloc, "{\"prompt\":[{\"role\":\"assistant\",\"content\":" ++ quoted ++ "}]}");
+    try std.testing.expect(std.mem.find(u8, summary_quoted, "prompt_count=1") != null);
+    const summary_over = try formatGatewayRequestShapeSummary(alloc, "{\"prompt\":" ++ text_utils.repeat("[", summary_max_depth) ++ text_utils.repeat("]", summary_max_depth) ++ "}");
+    try std.testing.expect(std.mem.find(u8, summary_over, "parse_error=JsonTooDeep") != null);
+}
+
+test "gateway provider replay nesting depth handles fuzzed nested replay JSON" {
+    const Helper = struct {
+        fn appendNested(writer: *std.Io.Writer, random: std.Random, depth: usize) !void {
+            var kinds: [400]u8 = undefined;
+            const count = @min(depth, kinds.len);
+            for (0..count) |i| {
+                if (random.boolean()) {
+                    kinds[i] = ']';
+                    try writer.writeByte('[');
+                } else {
+                    kinds[i] = '}';
+                    try writer.writeAll("{\"a\":");
+                }
+            }
+            try writer.writeAll(if (random.boolean()) "0" else "\"[{[[\\\"\"");
+            var i = count;
+            while (i > 0) {
+                i -= 1;
+                try writer.writeByte(kinds[i]);
+            }
+        }
+    };
+    var prng = std.Random.DefaultPrng.init(0x5e1ec701);
+    const random = prng.random();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    for (0..400) |_| {
+        _ = arena_state.reset(.retain_capacity);
+        const alloc = arena_state.allocator();
+        const depth = random.intRangeAtMost(usize, 1, 400);
+        const shape = random.uintLessThan(u8, 3);
+        var buf: std.Io.Writer.Allocating = .init(alloc);
+        switch (shape) {
+            0 => {
+                try buf.writer.writeAll("[{\"type\":\"reasoning\",\"text\":\"r\",\"providerOptions\":{\"openai\":{\"v\":");
+                try Helper.appendNested(&buf.writer, random, depth);
+                try buf.writer.writeAll("}}},{\"type\":\"text\",\"offset\":0,\"length\":2}]");
+            },
+            1 => {
+                try buf.writer.writeAll("[{\"type\":\"tool-call\",\"toolCallId\":\"c1\"},{\"type\":\"text\",\"offset\":0,\"length\":2,\"providerOptions\":{\"openai\":{\"v\":");
+                try Helper.appendNested(&buf.writer, random, depth);
+                try buf.writer.writeAll("}}}]");
+            },
+            else => try Helper.appendNested(&buf.writer, random, depth),
+        }
+        const parts_json = buf.written();
+        const replay = types.ProviderReplay{
+            .source = .{ .provider = .gateway, .model = "openai/gpt-5.5" },
+            .parts_json = parts_json,
+        };
+        const messages = [_]ChatMessage{.{ .role = .assistant, .content = "ok", .provider_replay = replay }};
+        const too_deep = json_depth.exceedsDepth(parts_json, max_replay_depth);
+        const body = buildGatewayRequestBodyWithOptionsAndOutputLimit(alloc, "[]", &messages, .{}, .auto, null);
+        const selected = selectReplayParts(alloc, replay, &.{}, false, true);
+        const split = splitTerminalReplay(alloc, replay, "ok");
+        const compact = holdsCompactionBlock(alloc, .anthropic, parts_json, "ok");
+        const summary = try formatGatewayRequestShapeSummary(alloc, parts_json);
+        try std.testing.expectEqual(json_depth.exceedsDepth(parts_json, max_replay_depth + 3), std.mem.find(u8, summary, "parse_error=JsonTooDeep") != null);
+        if (too_deep) {
+            try std.testing.expectError(error.InvalidProviderState, body);
+            try std.testing.expectError(error.InvalidProviderState, selected);
+            try std.testing.expectError(error.InvalidProviderState, split);
+            try std.testing.expect(!compact);
+        } else {
+            if (shape == 0) {
+                _ = try body;
+                _ = try selected;
+                if (split) |_| {} else |err| try std.testing.expect(err != error.OutOfMemory);
+            } else if (shape == 1) {
+                if (body) |_| {} else |err| try std.testing.expect(err != error.OutOfMemory);
+                if (selected) |_| {} else |err| try std.testing.expect(err != error.OutOfMemory);
+                _ = try split;
+            } else {
+                if (body) |_| {} else |err| try std.testing.expect(err != error.OutOfMemory);
+                if (selected) |_| {} else |err| try std.testing.expect(err != error.OutOfMemory);
+                if (split) |_| {} else |err| try std.testing.expect(err != error.OutOfMemory);
+            }
+        }
     }
 }
