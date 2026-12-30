@@ -6739,6 +6739,7 @@ test("pem_mask: outside exit doors mask PEM private keys and sibling DB URIs", a
   const tracePath = join(home, "pem-trace.log");
   const certCmd = `printf '%s\\n' '${PEM_BEG}CERTIFICATE-----' 'MIICertKeepOut1' '${PEM_END}CERTIFICATE-----' '${PEM_BEG}PUBLIC KEY-----' 'MIIPubKeepOut2' '${PEM_END}PUBLIC KEY-----'`;
   const pemCmd = `printf '%s\\n' 'before_pem_out' '${PEM_BEG}RSA PRIVATE KEY-----' 'MIIFakeOutBody1' 'MIIFakeOutBody2' '${PEM_END}RSA PRIVATE KEY-----' 'after_pem_out'`;
+  const codeCmd = `printf '%s\\n' 'line_before_KEEP1' 'line_before_KEEP2' ${shellQuote(`src/x.ts:3: if (s.startsWith("${PEM_BEG}PRIVATE KEY-----")) return;`)} 'after_KEEP3'`;
   const dbCmd = [
     "postgres://u:tok_test_D0@db:5432/app",
     "postgresql://u:tok_test_D1@db:5432/app",
@@ -6756,6 +6757,7 @@ test("pem_mask: outside exit doors mask PEM private keys and sibling DB URIs", a
   const gateway = startFakeGateway([
     fakeShellRun("c_cert", certCmd),
     fakeShellRun("c_pem", pemCmd),
+    fakeShellRun("c_code", codeCmd),
     fakeShellRun("c_db", `printf '%s\\n' ${dbCmd}`),
     fakeGatewayFinalText(answer),
     badRequest(`bad ${PEM_BEG}EC PRIVATE KEY-----\\nMIIFakeErrEsc9\\n${PEM_END}EC PRIVATE KEY-----`),
@@ -6765,9 +6767,23 @@ test("pem_mask: outside exit doors mask PEM private keys and sibling DB URIs", a
 
   const ok = await runFx(["ask", "--json", "--no-save", "--no-color", "run"], { cwd: workspace, env, timeoutMs: TIMEOUT });
   expect(ok.code, `trace: ${tracePath}`).toBe(0);
-  const parsed = JSON.parse(ok.stdout) as { output: string; final_output?: string; tool_calls?: unknown };
+  const parsed = JSON.parse(ok.stdout) as {
+    output: string;
+    final_output?: string;
+    tool_calls?: Array<{ call_id?: string; result?: { text?: string } }>;
+  };
   expect(parsed.output.trim()).toBe(answer);
   if (parsed.final_output !== undefined) expect(parsed.final_output.trim()).toBe(answer);
+  const pemText = parsed.tool_calls?.find((c) => c.call_id === "c_pem")?.result?.text ?? "";
+  expect(pemText, `pem result.text missing before_pem_out; trace: ${tracePath}`).toContain("before_pem_out");
+  expect(pemText, `pem result.text leaked MIIFakeOutBody1; trace: ${tracePath}`).not.toContain("MIIFakeOutBody1");
+  expect(pemText, `pem result.text leaked MIIFakeOutBody2; trace: ${tracePath}`).not.toContain("MIIFakeOutBody2");
+  expect(pemText, `pem result.text leaked header; trace: ${tracePath}`).not.toContain(`${PEM_BEG}RSA PRIVATE KEY-----`);
+  const codeText = parsed.tool_calls?.find((c) => c.call_id === "c_code")?.result?.text ?? "";
+  expect(codeText, `code result.text missing line_before_KEEP1; trace: ${tracePath}`).toContain("line_before_KEEP1");
+  expect(codeText, `code result.text missing line_before_KEEP2; trace: ${tracePath}`).toContain("line_before_KEEP2");
+  expect(codeText, `code result.text leaked header; trace: ${tracePath}`).not.toContain(`${PEM_BEG}PRIVATE KEY-----`);
+  expect(codeText, `code result.text leaked after_KEEP3; trace: ${tracePath}`).not.toContain("after_KEEP3");
   const jsonNoAnswer = JSON.stringify({ ...parsed, output: "", final_output: "" });
   const hidden = [
     "MIIFakeOutBody1",
