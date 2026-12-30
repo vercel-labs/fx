@@ -65,7 +65,7 @@ export class Fx {
     };
     await this.box.write("/box/run/start.sh", `cd /data/ws; env -i ${Object.entries(env).map(([k, v]) => `${k}=${quote(v)}`).join(" ")} /fx/fx ${args}; code=$?; date +%s%3N > /box/run/ended; echo $code > /box/run/code; echo "FX ENDED $code"; sleep 99999\n`);
     await this.box.run("tmux -f /dev/null new-session -d -s fx -x 120 -y 40 'bash /box/run/start.sh'");
-    if (!(await this.shows("❯|>|┃", 60))) throw new Error(`fx did not start:\n${await this.screen()}`);
+    if (!(await this.box.waitFor("tmux capture-pane -p -t fx | grep -qE '❯|>|┃' || test -f /box/run/code", 60)) || (await this.box.run("test -f /box/run/code")).code === 0) throw new Error(`fx did not start:\n${await this.screen()}`);
   }
 
   async type(text: string) { await this.box.run(`tmux send-keys -t fx -l ${quote(text)}; sleep 0.3; tmux send-keys -t fx Enter`); }
