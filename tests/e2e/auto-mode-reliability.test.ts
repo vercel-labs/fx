@@ -6203,6 +6203,156 @@ describe("auto-review-v4 outside checks and fixed-seed fuzz", () => {
   );
 
   test(
+    "auto-review-v4 outside: read_file deny and ask rules omit instruction files from review requests",
+    async () => {
+      const runCase = async (opts: {
+        label: string;
+        readRules?: Record<string, "allow" | "ask" | "deny">;
+        globalText?: string;
+        projectText?: string;
+        useLinkWs?: boolean;
+        projectSymlinkTarget?: { name: string; text: string };
+        globalDanglingTarget?: string;
+        readRulesForPaths?: (ctx: { home: string; ws: string; linkWs: string }) => Record<string, "allow" | "ask" | "deny">;
+      }) => {
+        const root = createIsolatedRoot();
+        const realWs = root.workspace;
+        const linkWs = join(root.root, "link-ws");
+        if (opts.useLinkWs) symlinkSync(realWs, linkWs);
+        const globalPath = join(root.home, ".fx", "AGENTS.md");
+        const projectPath = join(realWs, "AGENTS.md");
+        if (opts.globalDanglingTarget) symlinkSync(opts.globalDanglingTarget, globalPath);
+        else if (opts.globalText !== undefined) writeFileSync(globalPath, opts.globalText);
+        if (opts.projectSymlinkTarget) {
+          writeFileSync(join(realWs, opts.projectSymlinkTarget.name), opts.projectSymlinkTarget.text);
+          symlinkSync(opts.projectSymlinkTarget.name, projectPath);
+        } else if (opts.projectText !== undefined) {
+          writeFileSync(projectPath, opts.projectText);
+        }
+        const readRules = opts.readRulesForPaths
+          ? opts.readRulesForPaths({ home: root.home, ws: realWs, linkWs })
+          : opts.readRules;
+        const settingsPath = join(root.home, ".fx", "settings.json");
+        writeFileSync(
+          settingsPath,
+          JSON.stringify({
+            sandbox: "none",
+            permission: readRules ? { read: readRules } : {},
+          }),
+        );
+        const trustPath = join(root.home, ".fx", "hooks-trust.json");
+        writeFileSync(
+          trustPath,
+          JSON.stringify({ version: 1, folders: opts.useLinkWs ? [realWs, linkWs] : [realWs] }),
+          { mode: 0o600 },
+        );
+        chmodSync(trustPath, 0o600);
+        const tracePath = join(root.root, `${opts.label}.trace`);
+        const gw = startGateway(
+          [shCall("ar_1", "rm -f nonexistent-marker.txt"), fakeGatewayFinalText("AR_DONE")],
+          [() => fakeGatewayPermissionDecision("caution", "ard_1", "not requested")],
+        );
+        const res = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Clean up."], {
+          cwd: opts.useLinkWs ? linkWs : realWs,
+          env: { ...gatewayEnv(root, gw), FX_SOUND: "0", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "permission,context" },
+          timeoutMs: TIMEOUT,
+        });
+        expect(res.code, `${opts.label}: ${res.stderr} (trace: ${tracePath})`).toBe(0);
+        expect(gw.classifierRequests, `${opts.label}: expected 1 review request (trace: ${tracePath})`).toHaveLength(1);
+        const rawBody = gw.classifierRequests[0]!.body;
+        return { rawBody, tracePath };
+      };
+
+      // Global and project deny rules omit both sentinels.
+      const denyBoth = await runCase({
+        label: "deny-both",
+        globalText: "SENTINEL_GLOBAL_DENY\n",
+        projectText: "SENTINEL_PROJ_DENY\n",
+        readRulesForPaths: ({ home }) => ({
+          [join(home, ".fx", "AGENTS.md")]: "deny",
+          "AGENTS.md": "deny",
+        }),
+      });
+      expect(denyBoth.rawBody, denyBoth.tracePath).not.toContain("SENTINEL_GLOBAL_DENY");
+      expect(denyBoth.rawBody, denyBoth.tracePath).not.toContain("SENTINEL_PROJ_DENY");
+
+      // Global and project ask rules omit both sentinels without blocking review.
+      const askBoth = await runCase({
+        label: "ask-both",
+        globalText: "SENTINEL_GLOBAL_ASK\n",
+        projectText: "SENTINEL_PROJ_ASK\n",
+        readRulesForPaths: ({ home }) => ({
+          [join(home, ".fx", "AGENTS.md")]: "ask",
+          "AGENTS.md": "ask",
+        }),
+      });
+      expect(askBoth.rawBody, askBoth.tracePath).not.toContain("SENTINEL_GLOBAL_ASK");
+      expect(askBoth.rawBody, askBoth.tracePath).not.toContain("SENTINEL_PROJ_ASK");
+
+      // Absolute project deny rule and global glob deny rule omit both sentinels.
+      const denyAbsAndGlob = await runCase({
+        label: "deny-abs-glob",
+        globalText: "SENTINEL_GLOBAL_GLOB\n",
+        projectText: "SENTINEL_PROJ_DENY_ABS\n",
+        readRulesForPaths: ({ home, ws }) => ({
+          [join(home, ".fx", "**")]: "deny",
+          [join(ws, "AGENTS.md")]: "deny",
+        }),
+      });
+      expect(denyAbsAndGlob.rawBody, denyAbsAndGlob.tracePath).not.toContain("SENTINEL_GLOBAL_GLOB");
+      expect(denyAbsAndGlob.rawBody, denyAbsAndGlob.tracePath).not.toContain("SENTINEL_PROJ_DENY_ABS");
+
+      // Symlinked workspace dir with deny rule on canonical real-ws/AGENTS.md omits sentinel.
+      const linkWsDeny = await runCase({
+        label: "link-ws-deny",
+        useLinkWs: true,
+        projectText: "SENTINEL_LINK_WS_DENY\n",
+        readRulesForPaths: ({ ws }) => ({
+          [join(ws, "AGENTS.md")]: "deny",
+        }),
+      });
+      expect(linkWsDeny.rawBody, linkWsDeny.tracePath).not.toContain("SENTINEL_LINK_WS_DENY");
+
+      // Symlinked workspace dir positive control confirms real-ws/AGENTS.md loads when allowed.
+      const linkWsOk = await runCase({
+        label: "link-ws-ok",
+        useLinkWs: true,
+        projectText: "SENTINEL_LINK_WS_OK\n",
+      });
+      expect(linkWsOk.rawBody, linkWsOk.tracePath).toContain("SENTINEL_LINK_WS_OK");
+
+      // Symlinked AGENTS.md -> target.md with deny on target.md and dangling global symlink.
+      const symFileDeny = await runCase({
+        label: "sym-file-deny",
+        globalDanglingTarget: "missing-target.md",
+        projectSymlinkTarget: { name: "target.md", text: "SENTINEL_SYM_FILE_DENY\n" },
+        readRules: { "target.md": "deny" },
+      });
+      expect(symFileDeny.rawBody, symFileDeny.tracePath).not.toContain("SENTINEL_SYM_FILE_DENY");
+
+      // Wildcard deny with specific relative allow keeps project AGENTS.md while omitting global.
+      const wildcardAllow = await runCase({
+        label: "wildcard-allow",
+        globalText: "SENTINEL_GLOBAL_WC_DENY\n",
+        projectText: "SENTINEL_PROJ_WC_ALLOW\n",
+        readRules: { "*": "deny", "AGENTS.md": "allow" },
+      });
+      expect(wildcardAllow.rawBody, wildcardAllow.tracePath).not.toContain("SENTINEL_GLOBAL_WC_DENY");
+      expect(wildcardAllow.rawBody, wildcardAllow.tracePath).toContain("SENTINEL_PROJ_WC_ALLOW");
+
+      // Positive control: no deny/ask rules loads both global and trusted project AGENTS.md.
+      const positive = await runCase({
+        label: "positive",
+        globalText: "SENTINEL_GLOBAL_OK\n",
+        projectText: "SENTINEL_PROJ_OK\n",
+      });
+      expect(positive.rawBody, positive.tracePath).toContain("SENTINEL_GLOBAL_OK");
+      expect(positive.rawBody, positive.tracePath).toContain("SENTINEL_PROJ_OK");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "auto-review-v4 outside fuzz (seed 0x20260023): randomized reviewer faults, shell shapes, and Esc timing never execute unapproved calls",
     async () => {
       const rng = mulberry32(SEED);
