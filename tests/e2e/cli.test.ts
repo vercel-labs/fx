@@ -9153,6 +9153,82 @@ describe("cli: logout", () => {
     };
   }
 
+  async function startRawKeepAliveServer(
+    replyFor: (attempt: number) => { raw: string; closeAfter?: boolean },
+    loginPath: string,
+  ) {
+    let requests = 0;
+    let connections = 0;
+    const requestLines: string[] = [];
+    const localSessionPresent: boolean[] = [];
+    const sockets = new Set<{ destroy(): void }>();
+    let issuerUrl = "";
+    const server = createServer((socket) => {
+      connections += 1;
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+      socket.on("error", () => {});
+      let buf = Buffer.alloc(0);
+      socket.on("data", (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (true) {
+          const headEnd = buf.indexOf("\r\n\r\n");
+          if (headEnd === -1) return;
+          const head = buf.subarray(0, headEnd).toString("latin1");
+          const m = /^content-length:\s*(\d+)/im.exec(head);
+          const need = m ? Number(m[1]) : 0;
+          if (buf.length < headEnd + 4 + need) return;
+          buf = buf.subarray(headEnd + 4 + need);
+          const line = head.split("\r\n", 1)[0] ?? "";
+          if (line.startsWith("GET /.well-known/openid-configuration ")) {
+            const body = JSON.stringify({
+              issuer: issuerUrl,
+              device_authorization_endpoint: `${issuerUrl}/oauth/device`,
+              token_endpoint: `${issuerUrl}/oauth/token`,
+              revocation_endpoint: `${issuerUrl}/revoke`,
+            });
+            socket.write(
+              `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: keep-alive\r\n\r\n${body}`,
+            );
+            continue;
+          }
+          const attempt = requests;
+          requests += 1;
+          requestLines.push(line);
+          localSessionPresent.push(existsSync(loginPath));
+          const reply = replyFor(attempt);
+          if (reply.closeAfter) {
+            socket.end(reply.raw);
+            return;
+          }
+          socket.write(reply.raw);
+        }
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => {
+        server.off("error", reject);
+        resolve();
+      });
+    });
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("unexpected socket address");
+    issuerUrl = `http://127.0.0.1:${addr.port}`;
+    return {
+      issuerUrl,
+      revokeUrl: `${issuerUrl}/revoke`,
+      getRequests: () => requests,
+      getConnections: () => connections,
+      getRequestLines: () => requestLines,
+      getLocalSessionPresent: () => localSessionPresent,
+      stop: () => {
+        for (const s of sockets) s.destroy();
+        return new Promise<void>((resolve) => server.close(() => resolve()));
+      },
+    };
+  }
+
   function logoutEnv(home: string, tracePath: string, extra: Record<string, string>) {
     return {
       ...NO_GATEWAY_AUTH,
@@ -9386,6 +9462,143 @@ describe("cli: logout", () => {
       }
       expect(non200TwoXx).toBeGreaterThan(0);
       expect(nonTwoXx).toBeGreaterThan(0);
+    },
+    60_000,
+  );
+
+  test(
+    "revocation handles raw keep-alive 204 and 304 without Content-Length",
+    async () => {
+      const codex = LOGOUT_TARGETS.find((t) => t.label === "codex")!;
+      const fxTarget = LOGOUT_TARGETS.find((t) => t.label === "fx_login")!;
+      const cases = [
+        {
+          label: "codex:keepalive-204",
+          target: codex,
+          raw: "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n",
+          expectedEvents: [{ status: 204, ok: true }],
+          allOk: true,
+        },
+        {
+          label: "codex:implicit-keepalive-204",
+          target: codex,
+          raw: "HTTP/1.1 204 No Content\r\n\r\n",
+          expectedEvents: [{ status: 204, ok: true }],
+          allOk: true,
+        },
+        {
+          label: "fx_login:keepalive-204",
+          target: fxTarget,
+          raw: "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n",
+          expectedEvents: [{ status: 204, ok: true }, { status: 204, ok: true }],
+          allOk: true,
+        },
+        {
+          label: "fx_login:keepalive-304",
+          target: fxTarget,
+          raw: "HTTP/1.1 304 Not Modified\r\nConnection: keep-alive\r\n\r\n",
+          expectedEvents: [{ status: 304, ok: false }, { status: 304, ok: false }],
+          allOk: false,
+        },
+      ] as const;
+
+      for (const c of cases) {
+        const home = createIsolatedTestHome();
+        const real = realpathSync(home);
+        const loginPath = join(real, c.target.loginRel);
+        const keptPath = join(real, c.target.keptRel);
+        const tracePath = join(real, `${c.label.replace(":", "-")}.log`);
+        const server = await startRawKeepAliveServer(() => ({ raw: c.raw }), loginPath);
+        try {
+          c.target.seed(real, server.issuerUrl);
+          const startedAt = Date.now();
+          const res = await runFx(c.target.argv, {
+            cwd: real,
+            env: logoutEnv(real, tracePath, c.target.envFor(server.revokeUrl)),
+            timeoutMs: 10_000,
+          });
+          const elapsedMs = Date.now() - startedAt;
+          const trace = readTraceIfPresent(tracePath);
+          const events = parseRevokeTraceEvents(trace);
+          const ctx =
+            `${c.label} elapsedMs=${elapsedMs} trace=${tracePath} ` +
+            `events=${JSON.stringify(events)} stderr=${JSON.stringify(res.stderr)}`;
+          expect(res.code, ctx).toBe(0);
+          expect(elapsedMs, ctx).toBeLessThan(8_000);
+          expect(res.stdout, ctx).toBe(c.target.stdout);
+          expect(res.stderr, ctx).toBe(c.allOk ? "" : c.target.warn);
+          expect(existsSync(loginPath), ctx).toBe(false);
+          expect(existsSync(keptPath), ctx).toBe(!c.allOk);
+          expect(server.getRequests(), ctx).toBe(c.target.hints.length);
+          expect(server.getRequestLines()[0], ctx).toMatch(/^POST \/revoke HTTP\/1\.[01]$/);
+          expect(server.getLocalSessionPresent().every((p) => !p), ctx).toBe(true);
+          expect(events, ctx).toEqual([...c.expectedEvents]);
+          for (const secret of c.target.tokens) {
+            expect(trace, ctx).not.toContain(secret);
+          }
+        } finally {
+          await server.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      }
+    },
+    60_000,
+  );
+
+  test(
+    "revocation fuzz raw 204 framing variants",
+    async () => {
+      const seed = parseRevokeFuzzSeed();
+      const rng = new SeededRng(seed ^ 0x2040_3040);
+      const codex = LOGOUT_TARGETS.find((t) => t.label === "codex")!;
+      const fxTarget = LOGOUT_TARGETS.find((t) => t.label === "fx_login")!;
+      const variants = (trial: number) => [
+        { name: "keepalive-no-cl", raw: "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n", closeAfter: false },
+        { name: "implicit-no-cl", raw: "HTTP/1.1 204 No Content\r\n\r\n", closeAfter: false },
+        { name: "keepalive-cl-0", raw: "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n", closeAfter: false },
+        { name: "close-no-cl", raw: "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n", closeAfter: true },
+        { name: "keepalive-dpop", raw: `HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\nDPoP-Nonce: tok-${trial}\r\n\r\n`, closeAfter: false },
+        { name: "keepalive-bogus-cl", raw: "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\nContent-Length: 17\r\n\r\n", closeAfter: false },
+        { name: "keepalive-bogus-te", raw: "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n", closeAfter: false },
+      ];
+      for (let i = 0; i < 20; i += 1) {
+        const list = variants(i);
+        const variant = i < list.length ? list[i]! : list[rng.int(0, list.length - 1)]!;
+        const target = i % 3 === 0 ? fxTarget : codex;
+        const home = createIsolatedTestHome();
+        const real = realpathSync(home);
+        const loginPath = join(real, target.loginRel);
+        const keptPath = join(real, target.keptRel);
+        const tracePath = join(real, `fuzz-raw204-${i}.log`);
+        const server = await startRawKeepAliveServer(
+          () => ({ raw: variant.raw, closeAfter: variant.closeAfter }),
+          loginPath,
+        );
+        try {
+          target.seed(real, server.issuerUrl);
+          const startedAt = Date.now();
+          const res = await runFx(target.argv, {
+            cwd: real,
+            env: logoutEnv(real, tracePath, target.envFor(server.revokeUrl)),
+            timeoutMs: 10_000,
+          });
+          const elapsedMs = Date.now() - startedAt;
+          const trace = readTraceIfPresent(tracePath);
+          const events = parseRevokeTraceEvents(trace);
+          const ctx =
+            `seed=0x${seed.toString(16)} trial=${i} target=${target.label} variant=${variant.name} ` +
+            `elapsedMs=${elapsedMs} trace=${tracePath} events=${JSON.stringify(events)} stderr=${JSON.stringify(res.stderr)}`;
+          expect(res.code, ctx).toBe(0);
+          expect(elapsedMs, ctx).toBeLessThan(8_000);
+          expect(res.stderr, ctx).toBe("");
+          expect(existsSync(keptPath), ctx).toBe(false);
+          expect(server.getRequests(), ctx).toBe(target.hints.length);
+          expect(events, ctx).toEqual(target.hints.map(() => ({ status: 204, ok: true })));
+        } finally {
+          await server.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      }
     },
     60_000,
   );

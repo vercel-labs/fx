@@ -741,6 +741,25 @@ const http_client_replacements = [_]Replacement{
         \\
         ,
     },
+    .{
+        .old =
+        \\                head.status == .no_content or head.status == .not_modified)
+        \\            {
+        \\                r.response_transfer_encoding = head.transfer_encoding;
+        \\                r.response_content_length = head.content_length;
+        \\                return response;
+        ,
+        .new =
+        \\                head.status == .no_content or head.status == .not_modified)
+        \\            {
+        \\                if (head.status.class() == .informational) connection.closing = true;
+        \\                r.response_transfer_encoding = if (r.method == .HEAD) head.transfer_encoding else .none;
+        \\                r.response_content_length = if (r.method == .HEAD) head.content_length else 0;
+        \\                var h = head.*;
+        \\                if (r.method != .HEAD) { h.transfer_encoding = .none; h.content_length = 0; h.content_encoding = .identity; }
+        \\                return .{ .request = r, .head = h };
+        ,
+    },
 };
 
 const progress_replacements = [_]Replacement{

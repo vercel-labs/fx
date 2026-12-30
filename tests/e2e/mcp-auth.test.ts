@@ -1517,6 +1517,63 @@ describe("MCP login", () => {
     expect(auth.revocations).toBe(2);
   }, 60_000);
 
+  test("fx mcp logout confirms a raw keep-alive 204 without Content-Length", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url);
+    const root = createRoot(auth);
+    const tracePath = join(root.home, "mcp-logout-raw-keepalive-204.log");
+    let requests = 0;
+    const sockets = new Set<Socket>();
+    const rawServer = createServer((socket) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+      socket.on("error", () => {});
+      let buf = Buffer.alloc(0);
+      socket.on("data", (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (true) {
+          const headEnd = buf.indexOf("\r\n\r\n");
+          if (headEnd === -1) return;
+          const head = buf.subarray(0, headEnd).toString("latin1");
+          const m = /^content-length:\s*(\d+)/im.exec(head);
+          const need = m ? Number(m[1]) : 0;
+          if (buf.length < headEnd + 4 + need) return;
+          buf = buf.subarray(headEnd + 4 + need);
+          requests += 1;
+          socket.write("HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n");
+        }
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      rawServer.once("error", reject);
+      rawServer.listen(0, "127.0.0.1", () => {
+        rawServer.off("error", reject);
+        resolve();
+      });
+    });
+    try {
+      const addr = rawServer.address() as AddressInfo;
+      const revokeUrl = `http://127.0.0.1:${addr.port}/revoke`;
+      seedV2Credential(root, auth, { revocation_endpoint: revokeUrl });
+      const env = { ...v2Env(root), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "auth,mcp" };
+      const startedAt = Date.now();
+      const logout = await runFx(["mcp", "logout", "fixture"], { cwd: root.workspace, env, timeoutMs: 15_000 });
+      const elapsedMs = Date.now() - startedAt;
+      const ctx = `elapsedMs=${elapsedMs} trace=${tracePath} stdout=${JSON.stringify(logout.stdout)} stderr=${JSON.stringify(logout.stderr)}`;
+      expect(logout.code, ctx).toBe(0);
+      expect(logout.stdout, ctx).toBe("Signed out of fixture.\n");
+      expect(logout.stdout, ctx).not.toBe(unconfirmedLogout);
+      expect(logout.stderr, ctx).toBe("");
+      expect(elapsedMs, ctx).toBeLessThan(8_000);
+      expect(existsSync(keptSignOuts(root)), ctx).toBe(false);
+      expect(requests, ctx).toBe(1);
+      expect(await statusOf(root), ctx).toEqual(["idle", null]);
+    } finally {
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((resolve) => rawServer.close(() => resolve()));
+    }
+  }, 60_000);
+
   test("a kept MCP sign-out record fx cannot read is reported once, at the next fx mcp logout", async () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url);
