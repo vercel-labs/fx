@@ -226,7 +226,8 @@ pub fn subagentStreamedAgent(json: []const u8) ?[]const u8 {
 /// The `action` a `subagent` call names, read as `subagentStreamedAgent`
 /// reads its `agent`, so a streaming row can say what the call does.
 pub fn subagentStreamedAction(json: []const u8) ?[]const u8 {
-    return streamedStringField(json, "action", 1, 2);
+    return streamedStringField(json, "action", 1, 1) orelse
+        streamedStringFieldIn(json, "request", "action", 2, 2);
 }
 
 /// The `agent` a `subagent` call names in parsed JSON arguments: top-level or
@@ -708,6 +709,9 @@ test "a streaming subagent call names its action once the whole action arrives" 
         .{ .json = "{\"request\":{\"action\":\"wait\"", .action = "wait" },
         .{ .json = "{\"agent\":\"tester\",\"action\":\"close\"", .action = "close" },
         .{ .json = "{\"request\":{\"message\":\"\\\"action\\\":\\\"close\\\"\",\"action\":\"message\"", .action = "message" },
+        .{ .json = "{\"meta\":{\"action\":\"message\"},\"action\":\"wait\",\"agent\":\"scout\"}", .action = "wait" },
+        .{ .json = "{\"meta\":{\"action\":\"message\"},\"act", .action = null },
+        .{ .json = "{\"meta\":{\"request\":{\"action\":\"message\"}}}", .action = null },
     };
     for (cases) |case| {
         const got = subagentStreamedAction(case.json);
