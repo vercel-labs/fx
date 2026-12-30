@@ -1684,6 +1684,7 @@ test "a host tool answer that came before the cancel is kept, and one that came 
     try std.testing.expectEqualStrings("host ok", kept.success);
 
     flag.store(false, .seq_cst);
+    state.active_session.?.turn_cancel.store(false, .seq_cst);
     var cancelled_first = AnswerAndCancel{ .state = &state, .answers_first = false };
     state.writer = jsonrpc.Writer.initCallback(&cancelled_first, AnswerAndCancel.onFrame);
     try std.testing.expectError(error.Cancelled, callHostTool(&state, alloc, "lookup", "call_2", "{}", 1024, flag));
@@ -1763,6 +1764,38 @@ test "a journal flush whose write fails leaves nothing in the outbound registry"
 
     try std.testing.expectError(error.JournalFlushFailed, flushJournal(&state, alloc, "session_1"));
     try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
+}
+
+test "a journal flush succeeds during a steering interrupt and cancels on turn cancel" {
+    const AnswerFlush = struct {
+        state: *server.ServerState,
+        fn write(raw: ?*anyopaque, frame: []const u8) !void {
+            if (std.mem.find(u8, frame, "libfx/journal_flush") == null) return;
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const id = self.state.next_outbound_request_id - 1;
+            self.state.outbound_mutex.lockUncancelable(io_mod.getIo());
+            defer self.state.outbound_mutex.unlock(io_mod.getIo());
+            self.state.pending_outbound.getPtr(id).?.response = .{ .result_json = try self.state.alloc.dupe(u8, "{}") };
+            self.state.outbound_cond.broadcast(io_mod.getIo());
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var responder = AnswerFlush{ .state = &state };
+    state.writer = jsonrpc.Writer.initCallback(&responder, AnswerFlush.write);
+    const session = &state.active_session.?;
+    session.steering.open(alloc);
+    defer session.steering.deinit(alloc);
+    _ = session.steering.noteToolsPhaseEnded(1, &session.cancel_flag);
+    try session.steering.enqueueInput(alloc, "steer", "s1");
+    try std.testing.expect(session.steering.claimInterrupt(&session.cancel_flag));
+
+    try flushJournal(&state, alloc, "session_1");
+    session.turn_cancel.store(true, .seq_cst);
+    try std.testing.expectError(error.Cancelled, flushJournal(&state, alloc, "session_1"));
 }
 
 test "host tool arguments are sent unchanged when the tool's schema nests 257 levels deep" {
@@ -5982,7 +6015,7 @@ fn flushJournal(state: *server.ServerState, alloc: Allocator, session_id: []cons
 /// host may run them next. They are withdrawn before the turn's end, while
 /// they still belong to it. The caller holds `session_write_mutex`.
 /// `backing` owns the queued steering.
-fn handBackUnplacedSteersLocked(alloc: Allocator, backing: Allocator, session: *server.ActiveSessionState) !void {
+pub fn handBackUnplacedSteersLocked(alloc: Allocator, backing: Allocator, session: *server.ActiveSessionState) !void {
     const ids = try session.steering.takeUnplacedInputs(backing, alloc);
     defer {
         for (ids) |id| mem_utils.free(alloc, id);

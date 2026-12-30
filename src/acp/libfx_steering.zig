@@ -11,7 +11,7 @@ const Allocator = std.mem.Allocator;
 const RequestId = jsonrpc.RequestId;
 
 pub const max_message_bytes: usize = 64 * 1024;
-const max_messages: usize = 64;
+pub const max_messages: usize = 64;
 const max_queued_bytes: usize = 1024 * 1024;
 
 const max_input_id_bytes: usize = 128;
@@ -333,6 +333,22 @@ pub const Runtime = struct {
             freeEntry(backing, removed);
         }
         return ids;
+    }
+
+    /// Removes and returns the next queued libfx input as `{ id, text }`,
+    /// owned by the allocator passed to `enqueueInput`, and stops accepting
+    /// steering.
+    pub fn takeUnplacedInput(self: *Runtime) ?[2][]u8 {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        self.accepting = false;
+        for (self.messages.items, 0..) |entry, index| {
+            const id = entry.input_id orelse continue;
+            self.queued_bytes -= entry.text.len;
+            _ = self.messages.orderedRemove(index);
+            return .{ id, entry.text };
+        }
+        return null;
     }
 
     pub fn enqueue(self: *Runtime, alloc: Allocator, text: []const u8) EnqueueError!void {
@@ -994,6 +1010,36 @@ test "eb03: steering runtime carries v2_input_id, peeks ids, and withdraws reque
     try std.testing.expectEqual(@as(usize, 1), drained.texts.len);
     try std.testing.expectEqualStrings("second", drained.texts[0]);
     try std.testing.expectEqual(@as(?u64, 102), drained.v2_input_ids[0]);
+}
+
+test "takeUnplacedInput removes named steers in order, skips unnamed ones, and stops accepting" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    runtime.open(alloc);
+    try runtime.enqueue(alloc, "plain");
+    try runtime.enqueueInput(alloc, "first text", "in_1");
+    try runtime.enqueueInput(alloc, "second text", "in_2");
+
+    const first = runtime.takeUnplacedInput().?;
+    defer alloc.free(first[0]);
+    defer alloc.free(first[1]);
+    try std.testing.expectEqualStrings("in_1", first[0]);
+    try std.testing.expectEqualStrings("first text", first[1]);
+    try std.testing.expectError(error.SteeringNotActive, runtime.enqueueInput(alloc, "late", "in_3"));
+
+    const second = runtime.takeUnplacedInput().?;
+    defer alloc.free(second[0]);
+    defer alloc.free(second[1]);
+    try std.testing.expectEqualStrings("in_2", second[0]);
+    try std.testing.expectEqualStrings("second text", second[1]);
+    try std.testing.expect(runtime.takeUnplacedInput() == null);
+
+    try std.testing.expectEqual(@as(usize, "plain".len), runtime.queued_bytes);
+    const drained = try runtime.takeAll(alloc, alloc, false);
+    defer freeDrained(alloc, drained);
+    try std.testing.expectEqual(@as(usize, 1), drained.texts.len);
+    try std.testing.expectEqualStrings("plain", drained.texts[0]);
 }
 
 /// Test-only helper; production allocates `Drained` in the turn arena.
