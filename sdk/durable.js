@@ -1359,7 +1359,6 @@ function createWorldBackend(world, durability) {
     world,
     newSessionId: () => `wrun_${typeof world.createRunId === "function" ? world.createRunId({}) : ulid()}`,
     validSessionId: (id) => typeof id === "string" && /^wrun_[0-9A-Za-z]{10,64}$/.test(id),
-    deadline: () => null,
     holderInfo: holderInfo ?? (() => ({})),
     // Whether a lease's holder still runs, as `delivery` can tell: a worker
     // of this process runs while it holds it, and the message its delivery
@@ -1380,17 +1379,15 @@ function createWorldBackend(world, durability) {
         if (typeof durability.startTurnKey === "function") await startInTurn(await durability.startTurnKey(), () => world.start());
         else await world.start();
       }
-      if (typeof world.getRuntimeDeadline === "function") {
-        backend.deadline = () => backend.runtimeDeadline ?? null;
-      }
     },
-    async refreshDeadline() {
-      if (typeof world.getRuntimeDeadline !== "function") return;
+    async deadline() {
+      if (typeof world.getRuntimeDeadline !== "function") return null;
       try {
         const deadline = await world.getRuntimeDeadline();
-        backend.runtimeDeadline = deadline instanceof Date ? deadline.getTime() : null;
+        const ts = deadline instanceof Date ? deadline.getTime() : NaN;
+        return Number.isFinite(ts) ? ts : null;
       } catch {
-        backend.runtimeDeadline = null;
+        return null;
       }
     },
     async session(runId) {
@@ -2067,7 +2064,7 @@ const runningBackstopSeconds = 2;
 
 // When a delivery that starts now must stop: its function's deadline, or
 // `maxDurationMs` after now; null when nothing stops it.
-const deliveryDeadline = (backend) => backend.deadline() ?? (backend.maxDurationMs === null ? null : Date.now() + backend.maxDurationMs);
+const deliveryDeadline = async (backend) => (await backend.deadline()) ?? (backend.maxDurationMs === null ? null : Date.now() + backend.maxDurationMs);
 
 // How long past the request's own deadline the queue keeps a prompt that
 // request runs itself, before it delivers it as a backstop.
@@ -2144,9 +2141,8 @@ class SessionWorker {
       state = this.fold(entries, delivery);
       return true;
     };
-    await this.backend.refreshDeadline?.();
     // When this delivery's function stops, if it does.
-    const deadline = this.backend.deadline() ?? (this.backend.maxDurationMs === null ? null : Date.now() + this.backend.maxDurationMs);
+    const deadline = await deliveryDeadline(this.backend);
     // A session runs only on the agent it belongs to, the one its first
     // stored input names. A message that reached another agent, as one sent
     // to another agent's session does, goes on to it.
@@ -3453,8 +3449,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
           const queued = queuedMessage(full, created.store);
           const idempotencyKey = `${sessionId}:${message.type}:${message.messageId}`;
           if (inline) {
-            await created.refreshDeadline?.();
-            const deadline = deliveryDeadline(created);
+            const deadline = await deliveryDeadline(created);
             if (deadline !== null) {
               // This request runs the turn, and the queue keeps the message as
               // a backstop it delivers only after the request's deadline, by
