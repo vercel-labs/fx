@@ -6619,6 +6619,8 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                     .token = try alloc.dupe(u8, state.cfg.credential_override.?),
                     .source = .ai_gateway_api_key,
                 }
+            else if (state.cfg.minimalKernel() and target == .gateway)
+                return state.writer.writeError(alloc, msg.id, missingSignInError(alloc, target))
             else credential: {
                 const prepared = auth_runtime.prepareCredential(
                     alloc,
@@ -6696,7 +6698,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                     .message = "Provider returned no supported models",
                 });
             }
-            var settings = try loadMergedSettings(state, alloc, state.workspace_root);
+            var settings: config_runtime.Settings = if (state.cfg.minimalKernel()) .{} else try loadMergedSettings(state, alloc, state.workspace_root);
             defer settings.deinit(alloc);
             const saved_model = settings.models.get(target);
             var selected_model = if (target == .configured)
@@ -11013,6 +11015,94 @@ test "ACP setConfigOption provider=google reports Google guidance when no creden
     try std.testing.expect(std.mem.find(u8, capture.buf.items, "fx login google --api-key") != null);
     try std.testing.expect(std.mem.find(u8, capture.buf.items, "GEMINI_API_KEY") != null);
     try std.testing.expect(std.mem.find(u8, capture.buf.items, "Vercel AI Gateway") == null);
+}
+
+test "ACP setConfigOption provider=gateway in minimal kernel ignores ambient tokens without credential override" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    try env_map.put("HOME", home);
+    try env_map.put("FX_DISABLE_KEYCHAIN", "1");
+    try env_map.put("VERCEL_OIDC_TOKEN", "ambient-oidc-placeholder");
+    try env_map.put("AI_GATEWAY_API_KEY", "ambient-gateway-placeholder");
+    io_mod.setEnvironMap(&env_map);
+    defer io_mod.resetEnvironForTest();
+
+    const Capture = struct {
+        buf: std.ArrayList(u8) = .empty,
+        alloc: Allocator,
+
+        fn write(raw: ?*anyopaque, frame: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try self.buf.appendSlice(self.alloc, frame);
+        }
+    };
+    const StubCatalog = struct {
+        called: bool = false,
+
+        fn fetch(raw: ?*anyopaque, _: Allocator, _: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.called = true;
+            return .{ .failure = .{ .category = .transport } };
+        }
+    };
+    const StubChatUrl = struct {
+        fn resolve(_: ?*anyopaque, fallback: []const u8) []const u8 {
+            return fallback;
+        }
+    };
+    var capture = Capture{ .alloc = alloc };
+    defer capture.buf.deinit(alloc);
+    var catalog = StubCatalog{};
+
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = undefined,
+        .writer = jsonrpc.Writer.initCallback(&capture, Capture.write),
+    };
+    state.cfg.auth_mode = .local;
+    state.cfg.provider_auth_mode = .host_managed;
+    state.cfg.credential_override = null;
+    state.cfg.minimal_kernel = true;
+    state.cfg.gateway_models_path = "/models";
+    state.cfg.gateway_provider = .{
+        .oauth_transport = @import("../core/auth/oauth_transport.zig").unavailable_provider,
+        .chat_url = .{ .resolve_fn = StubChatUrl.resolve },
+    };
+    state.cfg.provider_set = @import("../core/gateway/provider_set.zig").gateway_only(.{
+        .model_catalog = .{ .context = &catalog, .fetch_fn = StubCatalog.fetch },
+    });
+    state.cfg.secret_store = @import("../core/hosts/host.zig").unavailable_secret_store;
+    state.active_session = .{
+        .session_id = try alloc.dupe(u8, "s-minimal-gw"),
+        .provider = .codex,
+        .model = try alloc.dupe(u8, "gpt-6.1-sol"),
+        .mode = "default",
+        .workspace_root = home,
+        .api_key = &.{},
+        .agent_step_limit = 1,
+        .turn_settings = .{ .max_tool_result_bytes = 1024 },
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = session_runtime.SessionRuntime.init(10),
+        .cancel_flag = std.atomic.Value(bool).init(false),
+    };
+    defer destroyActiveSession(&state);
+
+    var msg = jsonrpc.Message{
+        .id = .{ .integer = 9 },
+        .method = "session/set_config_option",
+        .params_raw = "{\"sessionId\":\"s-minimal-gw\",\"configId\":\"provider\",\"value\":\"gateway\"}",
+    };
+    try handleSetConfigOption(&state, alloc, &msg);
+
+    try std.testing.expect(!catalog.called);
+    try std.testing.expect(std.mem.find(u8, capture.buf.items, "-32000") != null);
 }
 
 test "ACP setConfigOption model on a provider with its own catalog answers cancelled, and changes nothing, when EOF ends its catalog wait" {

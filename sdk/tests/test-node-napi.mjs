@@ -14,6 +14,7 @@ const scripts = [
   "test-native-core-exit-code.mjs",
   "test-native-core.mjs",
   "test-native-core-config-isolation.mjs",
+  "test-native-core-kernel-boundaries.mjs",
   "test-native-core-env-growth.mjs",
   "test-native-core-env-isolation.mjs",
   "test-agent-request-context.mjs",
