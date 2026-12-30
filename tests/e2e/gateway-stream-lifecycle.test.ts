@@ -19425,7 +19425,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       }
       expect(trace.split("event=content_filter_resend").length - 1).toBe(3);
       // fx ask cannot answer a question, so it never shows one.
-      expect(result.stderr).not.toContain("press Esc");
+      expect(result.stderr).not.toContain("press esc");
       expect(trace).toContain("event=route_failure");
       expect(trace).toContain("finish_reason=content-filter");
       expect(trace).not.toContain("event=route_recovery_decision");
@@ -19807,7 +19807,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(json.recovery).toEqual({ state: "recovered", attempt: 3, cause: "content_filter" });
       expect(gateway.requestCount()).toBe(3);
       expect(trace.split("event=content_filter_resend").length - 1).toBe(2);
-      expect(result.stderr).not.toContain("press Esc");
+      expect(result.stderr).not.toContain("press esc");
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
