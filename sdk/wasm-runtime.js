@@ -163,6 +163,7 @@ function createRuntime(options) {
   const stdin = new ByteQueue();
   const streams = new Map();
   const httpRequests = new Set();
+  const pollTimers = new Set();
   const steering = [];
   // A journal takes an input id once per turn (journal.zig input_accepted).
   const steeringIds = new Set();
@@ -294,7 +295,7 @@ function createRuntime(options) {
     for (let index = 0; index < count; index++) {
       const base = subscriptions + index * 48;
       const type = view.getUint8(base + 8);
-      if (type === 1 && stdin.chunks.length) {
+      if (type === 1 && (stdin.chunks.length || stdin.closed)) {
         bytes(events, 32).fill(0);
         bytes(events, 8).set(bytes(base, 8));
         view.setUint8(events + 10, 1);
@@ -307,7 +308,15 @@ function createRuntime(options) {
       const base = subscriptions + index * 48;
       if (view.getUint8(base + 8) === 0) timeout = Number(view.getBigUint64(base + 24, true) / 1000000n);
     }
-    return stdin.wait(timeout === null ? undefined : timeout).then(() => {
+    let timer;
+    const wait = stdin.closed && timeout !== null
+      ? new Promise((resolve) => {
+        timer = setTimeout(resolve, Math.min(timeout, 2 ** 31 - 1));
+        aborted ? timer.unref?.() : pollTimers.add(timer);
+      })
+      : stdin.wait(timeout === null ? undefined : Math.min(timeout, 2 ** 31 - 1));
+    return wait.then(() => {
+      pollTimers.delete(timer);
       bytes(events, 32).fill(0);
       bytes(events, 8).set(bytes(subscriptions, 8));
       writeU32(nevents, 1);
@@ -479,9 +488,13 @@ function createRuntime(options) {
     if (aborted) return -1;
     const controller = new AbortController();
     httpRequests.add(controller);
+    let reader = null;
     let onAbort;
     const cancelled = new Promise((resolve) => {
-      onAbort = () => resolve(-1);
+      onAbort = () => {
+        void cancelReader(reader);
+        resolve(-1);
+      };
       controller.signal.addEventListener("abort", onAbort, { once: true });
     });
     const request = (async () => {
@@ -501,12 +514,25 @@ function createRuntime(options) {
         new DataView(memory().buffer).setUint16(statusOut, 0, true);
         return 0;
       }
-      const body = new Uint8Array(await response.arrayBuffer());
+      const body = response.body?.getReader ? null : new Uint8Array(await response.arrayBuffer());
+      let total = body?.length ?? 0;
+      if (!body) {
+        reader = response.body.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done || controller.signal.aborted) break;
+          if (!value?.length) continue;
+          total += value.length;
+          if (total > responseCap) break;
+          bytes(responsePtr + total - value.length, value.length).set(value);
+        }
+        if (total > responseCap) void cancelReader(reader);
+      }
       if (controller.signal.aborted) return -1;
       new DataView(memory().buffer).setUint16(statusOut, response.status, true);
-      if (body.length > responseCap) return -2;
-      bytes(responsePtr, body.length).set(body);
-      return body.length;
+      if (total > responseCap) return -2;
+      if (body) bytes(responsePtr, total).set(body);
+      return total;
     })().catch(() => -1);
     return Promise.race([request, cancelled]).finally(() => {
       controller.signal.removeEventListener("abort", onAbort);
@@ -1128,6 +1154,8 @@ function createRuntime(options) {
       // off, or yield (`sdk/tests/test-wasm-abort-effects.mjs`).
       closeSteering();
       stdin.close();
+      pollTimers.forEach((timer) => timer.unref?.());
+      pollTimers.clear();
       abortHostEffects();
       markExited(130);
     },
