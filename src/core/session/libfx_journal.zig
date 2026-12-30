@@ -1464,8 +1464,10 @@ test "a journal keepYielded preserves crash counts across repeated yields" {
     defer session.deinit(alloc);
     for (counts) |crashes| {
         capture.frames.clearRetainingCapacity();
-        _ = try session.appendProgress(alloc, alloc, "session", progress, "fake/model");
-        _ = try session.noteResumed(alloc, "session", crashes);
+        const progress_mark = try session.appendProgress(alloc, alloc, "session", progress, "fake/model");
+        if (progress_mark) |mark| try std.testing.expect(mark == .journal);
+        const resumed_mark = try session.noteResumed(alloc, "session", crashes);
+        try std.testing.expect(resumed_mark == .journal);
         const yields = random.intRangeAtMost(usize, 1, 5);
         for (0..yields) |_| {
             if (random.boolean()) session.dropPendingResume(alloc);
