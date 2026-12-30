@@ -203,14 +203,11 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 # The files that build or qualify a release binary. No Zig cache from an
 # earlier run may reach them.
 RELEASE_BUILDS = (
-    ".github/actions/setup-pgso/action.yml",
     ".github/actions/setup-llvm/action.yml",
     ".github/workflows/_release-build.yml",
+    ".github/workflows/publish-libfx.yml",
     ".github/workflows/release.yml",
     ".github/workflows/release-dry-run.yml",
-    ".github/workflows/pgso-linux-arm64.yml",
-    ".github/workflows/pgso-linux-x86_64.yml",
-    ".github/workflows/pgso-macos-arm64.yml",
 )
 RELEASE_WORKFLOWS = tuple(name for name in RELEASE_BUILDS if name.startswith(".github/workflows/"))
 NO_CACHE = "use-cache: false"
@@ -222,35 +219,27 @@ BUN_VERSION_LINE = re.compile(r'bun-version: "[0-9]+\.[0-9]+\.[0-9]+"')
 # its v2 tag named when it was pinned. Another setup-zig action, such as
 # goto-bus-stop/setup-zig, caches by default without a line that names a cache.
 ZIG_USES = "uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2"
-# The local actions these files may use, both read by this check: setup-pgso,
-# which the PGSO workflows use, and setup-llvm, which setup-pgso uses. Another
-# one could wrap the shared setup-zig action or a cache step unseen.
+# The one local action these files may use, read by this check too: setup-llvm,
+# which _release-build.yml uses. Another one could wrap the shared setup-zig
+# action or a cache step unseen.
 RELEASE_ACTIONS = frozenset({
-    "uses: ./.github/actions/setup-pgso",
     "uses: ./.github/actions/setup-llvm",
 })
-# The workflows a release job may call: the reusable release-build workflow and
-# the three PGSO workflows, all of which this check reads too. Another one,
-# such as dev-build.yml, installs Zig through the shared setup-zig action and
-# restores main's cache.
+# The one workflow a release job may call: the reusable release-build workflow,
+# which this check reads too. Another one, such as dev-build.yml, installs Zig
+# through the shared setup-zig action and restores main's cache.
 RELEASE_CALLS = frozenset({
     "uses: ./.github/workflows/_release-build.yml",
-    "uses: ./.github/workflows/pgso-linux-arm64.yml",
-    "uses: ./.github/workflows/pgso-linux-x86_64.yml",
-    "uses: ./.github/workflows/pgso-macos-arm64.yml",
 })
 # Each Zig install there is a mlugg/setup-zig uses: line followed by these
 # lines, with nothing between them.
 ZIG_INSTALL_TAIL = ("with:", 'version: "0.17.1"', NO_CACHE)
 # The other lines in those files that name a cache, each trimmed: two CDN
-# headers in Release's upload and the Zig runtime files the PGSO seed keeps.
-# None of them restores a cache. A new line that names one must be added here.
+# headers in Release's upload. None of them restores a cache. A new line that
+# names one must be added here.
 ALLOWED_CACHE_LINES = frozenset({
     '-H "x-cache-control-max-age: 31536000" \\',
     '-H "x-cache-control-max-age: 60" \\',
-    "${{ runner.temp }}/fx-pgso-seed/cache/global/o/*/crt1.o",
-    "${{ runner.temp }}/fx-pgso-seed/cache/global/o/*/libc.a",
-    "${{ runner.temp }}/fx-pgso-seed/cache/global/o/*/libcompiler_rt.a",
 })
 
 
@@ -262,9 +251,8 @@ def release_cache_problems(files: dict[str, str]) -> list[str]:
     `use-cache: false` or an allowed line; every line that names a setup-zig
     action must be the pinned mlugg/setup-zig uses: line, followed by `with:`,
     the Zig version, and `use-cache: false`; every line that names a workflow
-    must call an allowed release workflow (_release-build.yml or a PGSO
-    workflow); every line that names a local
-    action must use setup-pgso or setup-llvm; and the shared setup-zig action,
+    must call an allowed release workflow (_release-build.yml); every line that
+    names a local action must use setup-llvm; and the shared setup-zig action,
     which restores main's cache, must not appear at all. Each release workflow
     must also set top-level `cache-mode: none`, and every `setup-bun` line must
     be the pinned oven-sh/setup-bun uses: line with `with:`, a pinned semver
@@ -298,7 +286,7 @@ def release_cache_problems(files: dict[str, str]) -> list[str]:
                 found.append(f"{name}:{number} calls a workflow other than the allowed release workflows: {line}")
             lowered = line.lower()
             if ".github/actions/" in lowered and ".github/actions/setup-zig" not in lowered and line not in RELEASE_ACTIONS:
-                found.append(f"{name}:{number} uses a local action other than setup-pgso and setup-llvm: {line}")
+                found.append(f"{name}:{number} uses a local action other than setup-llvm: {line}")
             if "mlugg/setup-zig" in line.lower():
                 tail = tuple(following for _, _, following in code[at + 1 : at + 1 + len(ZIG_INSTALL_TAIL)])
                 if tail != ZIG_INSTALL_TAIL:
@@ -544,22 +532,22 @@ class ZigCacheTests(unittest.TestCase):
         files = release_files()
         self.assertEqual([], release_cache_problems(files))
         # The rule reads every release workflow and tool install, so it cannot pass on none.
-        self.assertEqual(6, len(RELEASE_WORKFLOWS))
-        self.assertEqual(6, sum(name in RELEASE_WORKFLOWS for name in files))
+        self.assertEqual(4, len(RELEASE_WORKFLOWS))
+        self.assertEqual(4, sum(name in RELEASE_WORKFLOWS for name in files))
         self.assertEqual(4, sum(text.lower().count("mlugg/setup-zig@") for text in files.values()))
         self.assertEqual(1, sum(text.lower().count("oven-sh/setup-bun@") for text in files.values()))
         self.assertEqual(1, sum(text.count(f"{BUN_NO_CACHE}\n") for text in files.values()))
 
-    def test_a_cache_key_back_in_setup_pgso_fails(self) -> None:
+    def test_a_cache_key_back_in_release_build_fails(self) -> None:
         files = release_files()
-        name = ".github/actions/setup-pgso/action.yml"
-        self.assertEqual(2, files[name].count(f"        {NO_CACHE}\n"))
-        files[name] = files[name].replace(f"        {NO_CACHE}\n", "        cache-key: pgso-macos-arm64\n", 1)
+        name = ".github/workflows/_release-build.yml"
+        self.assertEqual(2, files[name].count(f"          {NO_CACHE}\n"))
+        files[name] = files[name].replace(f"          {NO_CACHE}\n", "          cache-key: release-macos-arm64\n", 1)
         problems = release_cache_problems(files)
         self.assertEqual(
             [
-                f"{name}:44 installs Zig without with:, its version, and use-cache: false on the next lines",
-                f"{name}:47 names a cache: cache-key: pgso-macos-arm64",
+                f"{name}:85 installs Zig without with:, its version, and use-cache: false on the next lines",
+                f"{name}:88 names a cache: cache-key: release-macos-arm64",
             ],
             problems,
         )
@@ -598,12 +586,12 @@ class ZigCacheTests(unittest.TestCase):
             "an actions/cache step": "- name: Restore Zig\n  uses: actions/cache/restore@v4\n  with:\n    path: .zig-cache\n    key: zig\n",
             "a Zig cache folder in a run script": "- name: Seed\n  run: cp -R \"$HOME/.cache/zig\" .zig-cache\n",
         }
-        names = (".github/actions/setup-pgso/action.yml", ".github/workflows/release.yml", ".github/workflows/_release-build.yml")
+        names = (".github/actions/setup-llvm/action.yml", ".github/workflows/release.yml", ".github/workflows/_release-build.yml")
         for name in names:
             for case, step in cases.items():
                 with self.subTest(file=name, case=case):
                     files = release_files()
-                    inject = before_first if name == ".github/workflows/release.yml" else with_step_before_zig
+                    inject = with_step_before_zig if name == ".github/workflows/_release-build.yml" else before_first
                     files[name] = inject(files[name], step)
                     problems = release_cache_problems(files)
                     self.assertTrue(problems and all(found.startswith(f"{name}:") for found in problems), problems)
@@ -621,10 +609,10 @@ class ZigCacheTests(unittest.TestCase):
             "a flow-style step": "- {name: Zig, uses: goto-bus-stop/setup-zig@v2}\n",
             "the step on the dash line": "- uses: goto-bus-stop/setup-zig@v2\n",
         }
-        for name in (".github/actions/setup-pgso/action.yml", ".github/workflows/release.yml", ".github/workflows/_release-build.yml"):
+        for name in (".github/actions/setup-llvm/action.yml", ".github/workflows/release.yml", ".github/workflows/_release-build.yml"):
             for case, step in cases.items():
                 with self.subTest(file=name, case=case):
-                    inject = before_first if name == ".github/workflows/release.yml" else with_step_before_zig
+                    inject = with_step_before_zig if name == ".github/workflows/_release-build.yml" else before_first
                     changed = {**files, name: inject(files[name], step)}
                     problems = release_cache_problems(changed)
                     self.assertTrue(
@@ -644,7 +632,7 @@ class ZigCacheTests(unittest.TestCase):
         cases = {
             "dev-build.yml, which restores main's Zig cache": "./.github/workflows/dev-build.yml",
             "ci.yml": "./.github/workflows/ci.yml",
-            "a PGSO workflow by another path": "./.github/workflows/../workflows/pgso-linux-arm64.yml",
+            "a release workflow by another path": "./.github/workflows/../workflows/_release-build.yml",
             "this repository's workflow by its full name": "vercel-labs/fx/.github/workflows/dev-build.yml@main",
             "an upper-case path": "./.GITHUB/WORKFLOWS/dev-build.yml",
         }
@@ -665,24 +653,24 @@ class ZigCacheTests(unittest.TestCase):
 
     def test_another_local_action_fails(self) -> None:
         files = release_files()
-        # The PGSO workflows use setup-pgso, and setup-pgso uses setup-llvm, today.
+        # _release-build.yml uses setup-llvm today.
         uses = sum(text.count(f"{action}\n") for text in files.values() for action in RELEASE_ACTIONS)
         self.assertGreater(uses, 0)
         cases = {
             "a composite that wraps the shared setup-zig": "./.github/actions/release-zig",
             "a composite that wraps actions/cache/restore": "./.github/actions/restore-zig",
-            "setup-pgso by another path": "./.github/actions/setup-pgso/../restore-zig",
+            "setup-llvm by another path": "./.github/actions/setup-llvm/../restore-zig",
             "an upper-case path": "./.GITHUB/ACTIONS/release-zig",
             "an action of this repository by its full name": "vercel-labs/fx/.github/actions/release-zig@main",
         }
-        for name in (".github/workflows/release.yml", ".github/workflows/pgso-linux-arm64.yml", ".github/actions/setup-pgso/action.yml"):
+        for name in (".github/workflows/release.yml", ".github/workflows/_release-build.yml", ".github/actions/setup-llvm/action.yml"):
             for case, target in cases.items():
                 with self.subTest(file=name, case=case):
                     step = f"- name: Zig\n  uses: {target}\n"
                     changed = {**files, name: before_first(files[name], step)}
                     problems = release_cache_problems(changed)
                     self.assertEqual(
-                        [f"uses a local action other than setup-pgso and setup-llvm: uses: {target}"],
+                        [f"uses a local action other than setup-llvm: uses: {target}"],
                         [found.split(" ", 1)[1] for found in problems],
                     )
                     self.assertTrue(problems[0].startswith(f"{name}:"), problems)
@@ -702,14 +690,14 @@ class ZigCacheTests(unittest.TestCase):
                 problems = release_cache_problems(changed)
                 self.assertTrue(problems and all(found.startswith(f"{name}:") for found in problems), problems)
 
-    def test_a_cache_in_a_pgso_workflow_fails(self) -> None:
-        for name in (".github/workflows/pgso-linux-arm64.yml", ".github/workflows/pgso-linux-x86_64.yml", ".github/workflows/pgso-macos-arm64.yml"):
+    def test_a_cache_in_a_release_workflow_fails(self) -> None:
+        for name in RELEASE_WORKFLOWS:
             with self.subTest(file=name):
                 files = release_files()
                 self.assertIn("      - uses: actions/checkout@", files[name])
                 files[name] = files[name].replace(
                     "      - uses: actions/checkout@",
-                    "      - uses: actions/cache/restore@v4\n        with:\n          path: .zig-cache\n          key: pgso\n      - uses: actions/checkout@",
+                    "      - uses: actions/cache/restore@v4\n        with:\n          path: .zig-cache\n          key: release\n      - uses: actions/checkout@",
                     1,
                 )
                 problems = release_cache_problems(files)
@@ -747,23 +735,26 @@ class ZigCacheTests(unittest.TestCase):
             with self.subTest(file=name, case="job override"):
                 updated = lines[:at] + ["    cache-mode: write"] + lines[at:]
                 self.assertEqual([f"{name}:{at + 1} names a cache: cache-mode: write"], release_cache_problems({**files, name: "\n".join(updated) + "\n"}))
-        for name in (".github/actions/setup-pgso/action.yml", ".github/actions/setup-llvm/action.yml"):
+        for name in (".github/actions/setup-llvm/action.yml",):
             with self.subTest(file=name, case="action cache-mode"):
                 self.assertEqual([f"{name}:1 names a cache: {NO_WORKFLOW_CACHE}"], release_cache_problems({**files, name: f"{NO_WORKFLOW_CACHE}\n{files[name]}"}))
 
     def test_release_bun_setup_disables_cache(self) -> None:
         files = release_files()
-        name = ".github/actions/setup-pgso/action.yml"
-        lines = files[name].splitlines()
-        self.assertEqual(1, lines.count(f"      {BUN_USES}"))
-        self.assertEqual(1, lines.count(f"        {BUN_NO_CACHE}"))
-        uses_no, nc_no = lines.index(f"      {BUN_USES}") + 1, lines.index(f"        {BUN_NO_CACHE}") + 1
+        name = ".github/workflows/_release-build.yml"
+        bun_step = f'- name: Setup Bun\n  {BUN_USES}\n  with:\n    bun-version: "1.3.14"\n    {BUN_NO_CACHE}\n'
+        base = with_step_before_zig(files[name], bun_step)
+        self.assertEqual([], release_cache_problems({**files, name: base}))
+        lines = base.splitlines()
+        self.assertEqual(1, lines.count(f"        {BUN_USES}"))
+        self.assertEqual(1, lines.count(f"          {BUN_NO_CACHE}"))
+        uses_no, nc_no = lines.index(f"        {BUN_USES}") + 1, lines.index(f"          {BUN_NO_CACHE}") + 1
         tail_msg = f"{name}:{uses_no} installs Bun without with:, bun-version, and {BUN_NO_CACHE} on the next lines"
         cases = {
             "missing": (None, [tail_msg]),
-            "false": ("        no-cache: false", [tail_msg, f"{name}:{nc_no} names a cache: no-cache: false"]),
-            "comment": (f"        {BUN_NO_CACHE} # on", [tail_msg, f"{name}:{nc_no} names a cache: {BUN_NO_CACHE} # on"]),
-            "wrong indent": (f"      {BUN_NO_CACHE}", [tail_msg, f"{name}:{nc_no} names a cache: {BUN_NO_CACHE}"]),
+            "false": ("          no-cache: false", [tail_msg, f"{name}:{nc_no} names a cache: no-cache: false"]),
+            "comment": (f"          {BUN_NO_CACHE} # on", [tail_msg, f"{name}:{nc_no} names a cache: {BUN_NO_CACHE} # on"]),
+            "wrong indent": (f"        {BUN_NO_CACHE}", [tail_msg, f"{name}:{nc_no} names a cache: {BUN_NO_CACHE}"]),
         }
         for case, (repl, expected) in cases.items():
             with self.subTest(case=case):
@@ -771,20 +762,29 @@ class ZigCacheTests(unittest.TestCase):
                 self.assertEqual(expected, release_cache_problems({**files, name: "\n".join(updated) + "\n"}))
         with self.subTest(case="under env"):
             env_step = f"- name: Env\n  env:\n    {BUN_NO_CACHE}\n  run: true\n"
-            self.assertEqual([f"{name}:{lines.index('    - name: Setup Zig') + 3} names a cache: {BUN_NO_CACHE}"], release_cache_problems({**files, name: with_step_before_zig(files[name], env_step)}))
+            self.assertEqual(
+                [f"{name}:{lines.index('      - name: Setup Zig') + 3} names a cache: {BUN_NO_CACHE}"],
+                release_cache_problems({**files, name: with_step_before_zig(base, env_step)}),
+            )
         for bad_uses in ("uses: oven-sh/setup-bun@v2", "uses: other/setup-bun@v2"):
             with self.subTest(uses=bad_uses):
-                updated = lines[: uses_no - 1] + [f"      {bad_uses}"] + lines[uses_no:]
-                expected = [f"{name}:{uses_no} uses a setup-bun action other than the pinned oven-sh/setup-bun: {bad_uses}", f"{name}:{nc_no} names a cache: {BUN_NO_CACHE}"]
+                updated = lines[: uses_no - 1] + [f"        {bad_uses}"] + lines[uses_no:]
+                expected = [
+                    f"{name}:{uses_no} uses a setup-bun action other than the pinned oven-sh/setup-bun: {bad_uses}",
+                    f"{name}:{nc_no} names a cache: {BUN_NO_CACHE}",
+                ]
                 self.assertEqual(expected, release_cache_problems({**files, name: "\n".join(updated) + "\n"}))
         ver_no = uses_no + 2
-        self.assertEqual("      with:", lines[uses_no])
-        for case, target, repl in (("unpinned bun-version", ver_no, '        bun-version: "latest"'), ("bun with as env", uses_no + 1, "      env:")):
+        self.assertEqual("        with:", lines[uses_no])
+        for case, target, repl in (
+            ("unpinned bun-version", ver_no, '          bun-version: "latest"'),
+            ("bun with as env", uses_no + 1, "        env:"),
+        ):
             with self.subTest(case=case):
                 updated = lines[: target - 1] + [repl] + lines[target:]
                 self.assertEqual([tail_msg, f"{name}:{nc_no} names a cache: {BUN_NO_CACHE}"], release_cache_problems({**files, name: "\n".join(updated) + "\n"}))
         with self.subTest(case="bun version bump"):
-            bumped = '        bun-version: "1.4.2"' if lines[ver_no - 1] != '        bun-version: "1.4.2"' else '        bun-version: "1.4.3"'
+            bumped = '          bun-version: "1.4.2"'
             updated = lines[: ver_no - 1] + [bumped] + lines[ver_no:]
             self.assertEqual([], release_cache_problems({**files, name: "\n".join(updated) + "\n"}))
 

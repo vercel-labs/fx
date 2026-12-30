@@ -4206,6 +4206,55 @@ describe("fx_login cross-process logout revalidation", () => {
     }
   }, 30_000);
 
+  test("fx ask stops mid-turn when an older fx writes another account v1 login", async () => {
+    const home = createIsolatedTestHome("fx-ask-old-v1-mid-");
+    const trace = join(home, "trace.log");
+    const done = join(home, "v1-swapped");
+    const staged = join(home, "older-b-auth.json");
+    const issuer = startSharedFakeIssuer({
+      refresh: () => "unexpected-refresh",
+      userinfo: (tok) => (tok === "tok-ask-a1" ? "acct_a" : tok === "tok-ask-b1" ? "acct_b" : null),
+    });
+    writeFileSync(staged, JSON.stringify({
+      version: 1,
+      issuer: issuer.issuerUrl,
+      client_id: "test-client",
+      access_token: "tok-ask-b1",
+      refresh_token: "tok-ask-b1-r",
+      expires_at_ms: Date.now() + 3_600_000,
+      scope: "openid offline_access use:ai-gateway",
+      token_type: "Bearer",
+      team_id: "team_other",
+    }) + "\n", { mode: 0o600 });
+    const swapCmd = `${logoutCmd(home, issuer.issuerUrl, `${done}.1`)} && mv -f ${shellQuote(staged)} ${shellQuote(join(home, ".fx", "auth.json"))} && touch ${shellQuote(done)}`;
+    let calls = 0;
+    const gateway = startSharedDynamicFakeGateway(() => {
+      calls += 1;
+      if (calls === 1) return fakeShellRun("c_ask_v1", swapCmd);
+      return fakeGatewayFinalText("MUST_NOT_SEND_ASK_V1");
+    });
+    try {
+      writeSharedFxLogin(home, issuer.issuerUrl, "tok-ask-a1", { fxAccount: "acct_a" });
+      const res = await runFx(["ask", "--yolo", "--no-save", "swap v1 login"], {
+        cwd: home,
+        env: fxLoginEnv(home, gateway, issuer.issuerUrl, trace),
+        timeoutMs: 20_000,
+      });
+      const diag = `trace=${trace} code=${res.code} calls=${calls} tokens=${JSON.stringify(gateway.requests.map((r) => bearer(r.headers)))} stderr=${res.stderr}`;
+      expect(existsSync(done), diag).toBe(true);
+      expect(calls, diag).toBe(1);
+      expect(gateway.requests.map((r) => bearer(r.headers)), diag).toEqual(["tok-ask-a1"]);
+      expect(res.code, diag).not.toBe(0);
+      expect(res.stderr, diag).toContain("old fx login changed");
+      expect(readFileSync(trace, "utf8"), diag).toContain("outcome=refused_old_login");
+      expect(res.stdout, diag).not.toContain("MUST_NOT_SEND_ASK_V1");
+    } finally {
+      gateway.stop();
+      issuer.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 30_000);
+
   test("fx ask subagent stops after cross-process fx logout", async () => {
     const home = createIsolatedTestHome("fx-subagent-logout-");
     const trace = join(home, "trace.log");
@@ -4356,4 +4405,253 @@ describe("fx_login cross-process logout revalidation", () => {
       }
     }
   }, 90_000);
+});
+
+describe("terminal OAuth refresh error classification", () => {
+  type RefreshProvider = "fx" | Subscription;
+  type TokenReply = { status: number; contentType: string; body: string };
+
+  function startTokenServer() {
+    let reply: TokenReply = {
+      status: 500,
+      contentType: "application/json",
+      body: '{"error":"server_error"}',
+    };
+    let tokenCount = 0;
+    let modelCount = 0;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const base = `http://127.0.0.1:${server.port}`;
+        const path = new URL(request.url).pathname;
+        if (path === "/.well-known/openid-configuration") {
+          return Response.json({
+            issuer: base,
+            device_authorization_endpoint: `${base}/oauth/device`,
+            token_endpoint: `${base}/oauth/token`,
+          });
+        }
+        if (path === "/oauth/token" || path === "/token") {
+          tokenCount += 1;
+          return new Response(reply.body, {
+            status: reply.status,
+            headers: { "content-type": reply.contentType },
+          });
+        }
+        if (path === "/models") {
+          return Response.json({
+            models: [{
+              slug: "gpt-5.4-mini",
+              visibility: "list",
+              supported_in_api: true,
+              supported_reasoning_levels: [{ effort: "low" }],
+              additional_speed_tiers: [],
+              input_modalities: ["text"],
+              context_window: 128000,
+            }],
+            data: [{
+              id: "grok-4.20",
+              model: "grok-4.20",
+              api_backend: "responses",
+              context_window: 1_000_000,
+              supports_reasoning_effort: false,
+              reasoning_efforts: [],
+            }],
+          });
+        }
+        if (path === "/modalities") {
+          return Response.json({ models: [{ id: "grok-4.20", input_modalities: ["text"], output_modalities: ["text"] }] });
+        }
+        if (path === "/userinfo") {
+          return Response.json({ sub: SUBSCRIPTION_ACCOUNT });
+        }
+        modelCount += 1;
+        return new Response("unexpected model request", { status: 500 });
+      },
+    });
+    afterTest.push(() => server.stop(true));
+    return {
+      baseUrl: `http://127.0.0.1:${server.port}`,
+      setReply(next: TokenReply) {
+        reply = next;
+        tokenCount = 0;
+        modelCount = 0;
+      },
+      tokenHits: () => tokenCount,
+      modelHits: () => modelCount,
+      stop: () => server.stop(true),
+    };
+  }
+
+  function providerEnv(
+    provider: RefreshProvider,
+    home: string,
+    baseUrl: string,
+    gateway: ReturnType<typeof startSharedFakeGateway>,
+    tracePath: string,
+  ): Record<string, string | undefined> {
+    const common: Record<string, string | undefined> = {
+      HOME: home,
+      AI_GATEWAY_API_KEY: undefined,
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_SOUND: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_SKIP_ONBOARDING: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TRACE_LOG: tracePath,
+    };
+    if (provider === "fx") {
+      return { ...common, FX_TEST_OAUTH_ISSUER_URL: baseUrl };
+    }
+    if (provider === "codex") {
+      return {
+        ...common,
+        FX_PROVIDER: "codex",
+        FX_MODEL: "gpt-5.4-mini",
+        FX_TEST_OPENAI_CODEX_RESPONSES_URL: `${baseUrl}/responses`,
+        FX_TEST_OPENAI_CODEX_MODELS_URL: `${baseUrl}/models`,
+        FX_TEST_CHATGPT_TOKEN_URL: `${baseUrl}/token`,
+      };
+    }
+    return {
+      ...common,
+      FX_PROVIDER: "grok",
+      FX_MODEL: "grok-4.20",
+      FX_TEST_XAI_GROK_RESPONSES_URL: `${baseUrl}/responses`,
+      FX_TEST_XAI_GROK_MODELS_URL: `${baseUrl}/models`,
+      FX_TEST_XAI_GROK_MODALITIES_URL: `${baseUrl}/modalities`,
+      FX_TEST_GROK_TOKEN_URL: `${baseUrl}/token`,
+      FX_TEST_GROK_USERINFO_URL: `${baseUrl}/userinfo`,
+    };
+  }
+
+  async function runRefreshCase(
+    server: ReturnType<typeof startTokenServer>,
+    gateway: ReturnType<typeof startSharedFakeGateway>,
+    provider: RefreshProvider,
+    reply: TokenReply,
+    keeps: boolean,
+    label: string,
+  ): Promise<void> {
+    const home = createIsolatedTestHome();
+    try {
+      let seeded: string;
+      let subPath = "";
+      if (provider === "fx") {
+        writeKeyedFxLogin(home, server.baseUrl);
+        seeded = JSON.stringify(fxLoginStoreSnapshot(home));
+      } else {
+        writeExpiredSubscriptionLogin(home, provider, subscriptionAccessToken(provider, "stale"));
+        subPath = subscriptionAuthPath(home, provider);
+        seeded = readFileSync(subPath, "utf8");
+      }
+      const tracePath = join(home, "trace.log");
+      writeFileSync(tracePath, "");
+      server.setReply(reply);
+
+      const result = await runFx(["ask", "--json", "--no-save", "hello"], {
+        env: providerEnv(provider, home, server.baseUrl, gateway, tracePath),
+        timeoutMs: 15_000,
+      });
+      const diag = `${label} provider=${provider} status=${reply.status} body=${JSON.stringify(reply.body)} code=${result.code} signal=${result.signal} timedOut=${result.timedOut}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`;
+      expect(result.timedOut, diag).toBe(false);
+      expect(result.signal, diag).toBeNull();
+      expect(result.code, diag).toBe(1);
+      expect(server.tokenHits(), diag).toBe(1);
+      expect(server.modelHits(), diag).toBe(0);
+      expect(gateway.requests, diag).toHaveLength(0);
+
+      const trace = readFileSync(tracePath, "utf8");
+      if (keeps) {
+        if (provider === "fx") {
+          expect(JSON.stringify(fxLoginStoreSnapshot(home)), diag).toBe(seeded);
+        } else {
+          expect(readFileSync(subPath, "utf8"), diag).toBe(seeded);
+        }
+        expect(trace, diag).not.toContain("saved_login=clear");
+        expect(JSON.parse(result.stdout).error, diag).toBe("CredentialTemporarilyUnavailable");
+      } else {
+        if (provider === "fx") {
+          expect(anyFxLoginStored(home), diag).toBe(false);
+        } else {
+          expect(existsSync(subPath), diag).toBe(false);
+        }
+        expect(trace, diag).toContain("saved_login=clear");
+      }
+    } finally {
+      cleanupIsolatedTestHome(home);
+    }
+  }
+
+  test("keeps saved logins on non-terminal statuses and bodies and retires only on terminal JSON errors", async () => {
+    const server = startTokenServer();
+    const gateway = startFakeGateway([]);
+    const json = "application/json";
+    const html = "text/html";
+    const cases: Array<{ provider: RefreshProvider; reply: TokenReply; keeps: boolean }> = [
+      { provider: "fx", reply: { status: 401, contentType: json, body: '{"error":"invalid_grant"}' }, keeps: true },
+      { provider: "fx", reply: { status: 403, contentType: json, body: '{"error":"invalid_grant"}' }, keeps: true },
+      { provider: "fx", reply: { status: 404, contentType: json, body: '{"error":"invalid_grant"}' }, keeps: true },
+      { provider: "fx", reply: { status: 403, contentType: html, body: '<html>blocked "invalid_grant"</html>' }, keeps: true },
+      { provider: "fx", reply: { status: 400, contentType: json, body: '{"error":"temporarily_unavailable","error_description":"invalid_grant"}' }, keeps: true },
+      { provider: "fx", reply: { status: 400, contentType: json, body: '{"error":"access_denied"}' }, keeps: true },
+      { provider: "fx", reply: { status: 400, contentType: json, body: '{"error":{"code":"invalid_grant"}}' }, keeps: true },
+      { provider: "fx", reply: { status: 400, contentType: json, body: '{"error":"invalid_grant","error_description":"token revoked"}' }, keeps: false },
+      { provider: "codex", reply: { status: 403, contentType: json, body: '{"error":"invalid_grant"}' }, keeps: true },
+      { provider: "codex", reply: { status: 404, contentType: json, body: '{"error":"invalid_grant"}' }, keeps: true },
+      { provider: "codex", reply: { status: 403, contentType: html, body: '<html>blocked "invalid_grant"</html>' }, keeps: true },
+      { provider: "codex", reply: { status: 401, contentType: html, body: '<html>blocked "invalid_grant"</html>' }, keeps: true },
+      { provider: "codex", reply: { status: 400, contentType: json, body: '{"error":"temporarily_unavailable","error_description":"invalid_grant"}' }, keeps: true },
+      { provider: "codex", reply: { status: 400, contentType: json, body: '{"error":{"message":"invalid_grant"}}' }, keeps: true },
+      { provider: "codex", reply: { status: 400, contentType: json, body: '{"error":"invalid_grant"}' }, keeps: false },
+      { provider: "codex", reply: { status: 401, contentType: json, body: '{"error":{"code":"refresh_token_reused"}}' }, keeps: false },
+      { provider: "grok", reply: { status: 401, contentType: json, body: '{"error":"invalid_grant"}' }, keeps: true },
+      { provider: "grok", reply: { status: 403, contentType: html, body: '<html>blocked "invalid_grant"</html>' }, keeps: true },
+      { provider: "grok", reply: { status: 404, contentType: json, body: '{"error":"invalid_grant"}' }, keeps: true },
+      { provider: "grok", reply: { status: 400, contentType: json, body: '{"error":"temporarily_unavailable","error_description":"invalid_grant"}' }, keeps: true },
+      { provider: "grok", reply: { status: 400, contentType: json, body: '{"error":"invalid_grant"}' }, keeps: false },
+    ];
+    for (let i = 0; i < cases.length; i += 1) {
+      const c = cases[i]!;
+      await runRefreshCase(server, gateway, c.provider, c.reply, c.keeps, `case=${i}`);
+    }
+  }, 60_000);
+
+  test("fixed-seed randomized refresh error replies match terminal deletion rules", async () => {
+    const SEED = 20261225;
+    const ITERATIONS = 18;
+    const rng = mulberry32(SEED);
+    const server = startTokenServer();
+    const gateway = startFakeGateway([]);
+    const providers: readonly RefreshProvider[] = ["fx", "codex", "grok"];
+    const statuses = [400, 401, 403, 404, 429, 502] as const;
+    const payloads = [
+      { kind: "top_invalid_grant", contentType: "application/json", body: '{"error":"invalid_grant"}' },
+      { kind: "nested_reused", contentType: "application/json", body: '{"error":{"code":"refresh_token_reused"}}' },
+      { kind: "desc_only", contentType: "application/json", body: '{"error":"temporarily_unavailable","error_description":"invalid_grant"}' },
+      { kind: "html_quoted", contentType: "text/html", body: '<html>"invalid_grant"</html>' },
+      { kind: "access_denied", contentType: "application/json", body: '{"error":"access_denied"}' },
+      { kind: "non_json", contentType: "text/plain", body: "invalid_grant" },
+    ] as const;
+
+    for (let i = 0; i < ITERATIONS; i += 1) {
+      const provider = pick(rng, providers);
+      const status = pick(rng, statuses);
+      const payload = pick(rng, payloads);
+      const terminal = provider === "codex"
+        ? (status === 400 || status === 401) && (payload.kind === "top_invalid_grant" || payload.kind === "nested_reused")
+        : status === 400 && payload.kind === "top_invalid_grant";
+      await runRefreshCase(
+        server,
+        gateway,
+        provider,
+        { status, contentType: payload.contentType, body: payload.body },
+        !terminal,
+        `seed=${SEED} iter=${i} kind=${payload.kind}`,
+      );
+    }
+  }, 60_000);
 });

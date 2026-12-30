@@ -39,17 +39,7 @@ SETUP_LLVM_ACTION_PATH = REPO_ROOT / ".github" / "actions" / "setup-llvm" / "act
 PUBLISH_LIBFX_WORKFLOW_PATH = (
     REPO_ROOT / ".github" / "workflows" / "publish-libfx.yml"
 )
-PGSO_WORKFLOW_PATH = (
-    REPO_ROOT / ".github" / "workflows" / "pgso-macos-arm64.yml"
-)
-PGSO_LINUX_WORKFLOW_PATH = (
-    REPO_ROOT / ".github" / "workflows" / "pgso-linux-arm64.yml"
-)
-PGSO_LINUX_X86_64_WORKFLOW_PATH = (
-    REPO_ROOT / ".github" / "workflows" / "pgso-linux-x86_64.yml"
-)
 DEV_RELEASE_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "dev.yml"
-PGSO_SETUP_ACTION_PATH = REPO_ROOT / ".github" / "actions" / "setup-pgso" / "action.yml"
 SIGNING_IDENTITY = "Developer ID Application: Vercel, Inc (JW6Y669B67)"
 TEST_CDHASH = "0123456789abcdef0123456789abcdef01234567"
 SECRET_NAMES = (
@@ -102,8 +92,8 @@ def local_uses_file(target: pathlib.Path) -> pathlib.Path:
     return target if target.suffix in WORKFLOW_SUFFIXES else target / "action.yml"
 
 
-def assert_pgso_caller_passes_only_google_client_secret(test: unittest.TestCase, caller: str) -> None:
-    """A PGSO caller may pass fx's Google OAuth client secret, which the
+def assert_release_build_caller_passes_only_google_client_secret(test: unittest.TestCase, caller: str) -> None:
+    """A release-build caller may pass fx's Google OAuth client secret, which the
     release binaries are built with, and no other secret: signing secrets
     stay in the signing jobs."""
     test.assertEqual(1, caller.count("secrets:"))
@@ -1008,10 +998,6 @@ class MacosSigningWorkflowTests(unittest.TestCase):
     def test_stable_release_is_the_only_workflow_with_signing_secrets(self) -> None:
         release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
         release_build = RELEASE_BUILD_WORKFLOW_PATH.read_text(encoding="utf-8")
-        pgso = PGSO_WORKFLOW_PATH.read_text(encoding="utf-8")
-        pgso_linux = PGSO_LINUX_WORKFLOW_PATH.read_text(
-            encoding="utf-8"
-        ) + PGSO_LINUX_X86_64_WORKFLOW_PATH.read_text(encoding="utf-8")
         dev_release = DEV_RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
 
         self.assertIn("build:", release)
@@ -1024,16 +1010,13 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         intel_build = workflow_job(release_build, "build-macos-x86_64")
         self.assertNotIn("environment:", intel_build)
         self.assertNotIn("secrets.APPLE_", intel_build)
-        self.assertNotIn("sign-stable-release:", pgso)
-        self.assertNotIn("package_release", pgso)
-        self.assertNotIn("environment: apple-signing", pgso)
         self.assertIn(
             "scripts/sign-and-notarize-macos.sh "
             '"$RUNNER_TEMP/fx-split-opt/fx"',
             release,
         )
         build_caller = workflow_job(release, "build")
-        assert_pgso_caller_passes_only_google_client_secret(self, build_caller)
+        assert_release_build_caller_passes_only_google_client_secret(self, build_caller)
         self.assertIn("uses: ./.github/workflows/_release-build.yml", build_caller)
         self.assertIn("require_oauth_secret: true", build_caller)
         self.assertNotIn("package_release", build_caller)
@@ -1062,8 +1045,6 @@ class MacosSigningWorkflowTests(unittest.TestCase):
             "build-macos-x86_64",
         ):
             self.assertNotIn(f"\n  {removed_job}:\n", release)
-        workflow_call = trigger_blocks(pgso)["workflow_call"]
-        aggregate = workflow_job(pgso, "aggregate")
         self.assertIn(
             "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
             sign_release,
@@ -1084,21 +1065,16 @@ class MacosSigningWorkflowTests(unittest.TestCase):
             self.assertIn(secret_reference, sign_arm64)
             self.assertIn(secret_reference, sign_x64)
             self.assertNotIn(secret_name, release_build)
-            self.assertNotIn(secret_name, workflow_call)
-            self.assertNotIn(secret_name, aggregate)
-            self.assertNotIn(secret_name, pgso)
-            self.assertNotIn(secret_name, pgso_linux)
             self.assertNotIn(secret_name, dev_release)
         self.assertNotIn("sign-and-notarize-macos", release_build)
-        self.assertNotIn("sign-and-notarize-macos", pgso)
         self.assertNotIn("sign-and-notarize-macos", dev_release)
 
     def test_a_local_uses_reads_a_yml_or_yaml_workflow_or_an_action_folder(self) -> None:
         workflows = REPO_ROOT / ".github" / "workflows"
-        for name in ("pgso.yml", "pgso.yaml"):
+        for name in ("release.yml", "release.yaml"):
             with self.subTest(name):
                 self.assertEqual(workflows / name, local_uses_file(workflows / name))
-        action = REPO_ROOT / ".github" / "actions" / "setup-pgso"
+        action = REPO_ROOT / ".github" / "actions" / "setup-llvm"
         self.assertEqual(action / "action.yml", local_uses_file(action))
 
     @staticmethod
@@ -1161,7 +1137,7 @@ class MacosSigningWorkflowTests(unittest.TestCase):
                     )
         return checked, mutable_references, external_references
 
-    def test_pgso_release_chain_pins_every_external_action(self) -> None:
+    def test_release_chain_pins_every_external_action(self) -> None:
         checked, mutable_references, _ = self._collect_workflow_uses(RELEASE_WORKFLOW_PATH)
         for path in (
             RELEASE_BUILD_WORKFLOW_PATH,
@@ -1169,14 +1145,6 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         ):
             self.assertIn(path, checked)
         self.assertEqual([], mutable_references)
-        for pgso_path in (
-            PGSO_WORKFLOW_PATH,
-            PGSO_LINUX_WORKFLOW_PATH,
-            PGSO_LINUX_X86_64_WORKFLOW_PATH,
-        ):
-            pgso_checked, pgso_mutable, _ = self._collect_workflow_uses(pgso_path)
-            self.assertIn(PGSO_SETUP_ACTION_PATH, pgso_checked)
-            self.assertEqual([], pgso_mutable)
 
     def test_release_dry_run_chain_pins_every_external_action(self) -> None:
         dry_run_path = REPO_ROOT / ".github" / "workflows" / "release-dry-run.yml"
@@ -1194,7 +1162,7 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         checked, mutable_references, external_references = self._collect_workflow_uses(
             PUBLISH_LIBFX_WORKFLOW_PATH
         )
-        for action_name in ("setup-zig", "setup-llvm", "save-zig-cache"):
+        for action_name in ("setup-llvm",):
             self.assertIn(
                 REPO_ROOT / ".github" / "actions" / action_name / "action.yml",
                 checked,
@@ -1206,14 +1174,18 @@ class MacosSigningWorkflowTests(unittest.TestCase):
             for path, _, action, ref in external_references
             if path == PUBLISH_LIBFX_WORKFLOW_PATH and action == "oven-sh/setup-bun"
         }
-        _, _, pgso_external_references = self._collect_workflow_uses(PGSO_SETUP_ACTION_PATH)
-        pgso_bun_refs = {
-            ref for _, _, action, ref in pgso_external_references if action == "oven-sh/setup-bun"
+        self.assertEqual(1, len(publish_bun_refs))
+        publish_bun_sha = next(iter(publish_bun_refs))
+        self.assertIsNotNone(re.fullmatch(r"[0-9a-f]{40}", publish_bun_sha))
+
+        nightly_path = REPO_ROOT / ".github" / "workflows" / "nightly.yml"
+        _, _, nightly_external_references = self._collect_workflow_uses(nightly_path)
+        nightly_pinned_bun_refs = {
+            ref
+            for _, _, action, ref in nightly_external_references
+            if action == "oven-sh/setup-bun" and re.fullmatch(r"[0-9a-f]{40}", ref) is not None
         }
-        self.assertEqual(1, len(pgso_bun_refs))
-        pgso_bun_sha = next(iter(pgso_bun_refs))
-        self.assertIsNotNone(re.fullmatch(r"[0-9a-f]{40}", pgso_bun_sha))
-        self.assertEqual({pgso_bun_sha}, publish_bun_refs)
+        self.assertEqual({publish_bun_sha}, nightly_pinned_bun_refs)
 
     def test_workflow_uses_pin_checker_accepts_only_40_hex_shas(self) -> None:
         import random
@@ -1346,8 +1318,8 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         gh = REPO_ROOT / ".github"
         full_files = (*(gh / "workflows" / n for n in ("_release-build.yml", "cdn-backfill.yml", "main-ci-rerun.yml", "maintenance.yml", "pr-retrigger-hint.yml")), DEV_RELEASE_WORKFLOW_PATH, gh / "actions/binary-size-report/action.yml", RELEASE_WORKFLOW_PATH, PUBLISH_LIBFX_WORKFLOW_PATH, gh / "actions/setup-zig/action.yml")
         expected_jobs = sorted((
-            "_release-build.yml:build-macos-x86_64 _release-build.yml:build-split-opt cdn-backfill.yml:backfill dev.yml:build dev.yml:build-green dev.yml:deploy-web dev.yml:publish main-ci-rerun.yml:rerun-once maintenance.yml:macos-build maintenance.yml:prune nightly.yml:acp-live nightly.yml:binary-size-macos-build nightly.yml:dry-run-report nightly.yml:fuzz-1 "
-            "nightly.yml:fuzz-2 nightly.yml:fuzz-3 nightly.yml:macos-e2e-report nightly.yml:pgso-stale-linux-arm64-report nightly.yml:pgso-stale-macos-arm64-report pgso-linux-arm64.yml:seed pgso-linux-x86_64.yml:seed pgso-macos-arm64.yml:seed pgso-weekly-e2e.yml:report pr-retrigger-hint.yml:hint pr.yml:binary-size publish-libfx.yml:publish "
+            "_release-build.yml:build-macos-x86_64 _release-build.yml:build-split-opt cdn-backfill.yml:backfill dev.yml:build dev.yml:build-green dev.yml:deploy-web dev.yml:publish main-ci-rerun.yml:rerun-once maintenance.yml:macos-build maintenance.yml:prune nightly.yml:acp-live nightly.yml:binary-size-macos-build nightly.yml:fuzz-1 "
+            "nightly.yml:fuzz-2 nightly.yml:fuzz-3 nightly.yml:macos-e2e-report pr-retrigger-hint.yml:hint pr.yml:binary-size publish-libfx.yml:publish "
             "release-dry-run.yml:report release.yml:build release.yml:release release.yml:sign-macos-arm64 release.yml:sign-macos-x86_64 release.yml:sign-release sign-macos-arm64-from-run.yml:sign-macos-arm64"
         ).split())
         checked, privileged, mutable, shas = self._audit_pinned_uses(full_files=full_files)
@@ -1436,7 +1408,7 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
         release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
         return workflow_job(release, name)
 
-    def test_release_ships_the_qualified_pgso_candidate_for_each_linux_target(self) -> None:
+    def test_release_ships_the_qualified_candidate_for_each_linux_target(self) -> None:
         release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
         self.assertNotIn("\n  build-linux:\n", release)
         self.assertNotIn("zig build -Doptimize=ReleaseSafe -Dtarget=${{ matrix.target }}", release)
@@ -1445,7 +1417,7 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("uses: ./.github/workflows/_release-build.yml", caller)
         self.assertIn("require_oauth_secret: true", caller)
         self.assertIn("enforce_artifact: true", caller)
-        assert_pgso_caller_passes_only_google_client_secret(self, caller)
+        assert_release_build_caller_passes_only_google_client_secret(self, caller)
         build_workflow = RELEASE_BUILD_WORKFLOW_PATH.read_text(encoding="utf-8")
         triggers = trigger_blocks(build_workflow)
         self.assertIn("workflow_call", triggers)
@@ -1472,25 +1444,6 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
         self.assertTrue(in_code_order(package, PACKAGE_LINUX_ORDER))
         self.assertIn("ARCHIVE: fx-${{ matrix.name }}.tar.gz", package)
         self.assertIn("          name: fx-${{ matrix.name }}\n", package)
-
-    def test_the_evidence_artifact_keeps_the_candidate_at_its_root(self) -> None:
-        # package-linux reads candidate/fx and manifest.json from the root of
-        # the evidence artifact, which is the folder `distributed aggregate`
-        # writes them to.
-        for workflow_path in (PGSO_LINUX_WORKFLOW_PATH, PGSO_LINUX_X86_64_WORKFLOW_PATH):
-            with self.subTest(workflow=workflow_path.name):
-                workflow = workflow_path.read_text(encoding="utf-8")
-                aggregate = workflow_job(workflow, "aggregate")
-                self.assertIn('--output-dir "$RUNNER_TEMP/fx-pgso-aggregate"', aggregate)
-                evidence = workflow_step(aggregate, "      - name: Upload evidence\n")
-                self.assertIn("        id: upload\n", evidence)
-                self.assertIn("          path: ${{ runner.temp }}/fx-pgso-aggregate\n", evidence)
-                logs = workflow_step(workflow, "      - name: Upload unit test logs\n")
-                self.assertTrue(has_line(logs, "if: always()"))
-                self.assertIn("${{ runner.temp }}/fx-pgso-unit-tests/logs\n", logs)
-                self.assertIn("${{ runner.temp }}/fx-pgso-unit-tests/manifest.json\n", logs)
-                self.assertNotIn("id: upload", logs)
-                self.assertIn("needs: [driver-tests, unit-tests, candidate, benchmark-relink, differential, measure]", aggregate)
 
     def test_release_rejects_a_candidate_that_is_not_the_qualified_binary(self) -> None:
         package = self.release_job("package-linux")
