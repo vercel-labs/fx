@@ -632,7 +632,7 @@ for (let seed = 1; seed <= 24; seed += 1) {
   const trackers = [];
 
   const spec = makeSpec(async (current, { signal }) => {
-    if (signal.aborted) throw signal.reason;
+    if (signal?.aborted) throw signal.reason;
     return new Promise((resolve, reject) => {
       const entry = { current, signal, resolve, reject, done: false };
       const onAbort = () => {
@@ -640,11 +640,11 @@ for (let seed = 1; seed <= 24; seed += 1) {
         entry.done = true;
         reject(signal.reason);
       };
-      signal.addEventListener("abort", onAbort, { once: true });
+      signal?.addEventListener("abort", onAbort, { once: true });
       entry.complete = () => {
         if (entry.done) return;
         entry.done = true;
-        signal.removeEventListener("abort", onAbort);
+        signal?.removeEventListener("abort", onAbort);
         assert.equal(spent.has(current.refreshToken), false, `seed ${seed}: spent refresh token ${current.refreshToken} redeemed twice`);
         spent.add(current.refreshToken);
         latest += 1;
@@ -854,6 +854,144 @@ for (let seed = 1; seed <= 24; seed += 1) {
     assert.equal(attempts.get(sessionId), 2, "outside: named session onCredentials called twice (fail then succeed)");
   } finally {
     await agent.close();
+  }
+
+  // 14. Outside fuzz: 20 deterministic iterations on the real libfx agent mixing
+  // first-attempt onCredentials failures (none, session-less, named, or both),
+  // stale vs updated host credentials() supplies, and cancelling either the
+  // refresh initiator or a concurrent joining chat mid-refresh.
+  const seed = 0x80312026;
+  let lcg = seed >>> 0;
+  const nextInt = (limit) => {
+    lcg = (Math.imul(lcg, 1664525) + 1013904223) >>> 0;
+    return (lcg >>> 16) % limit;
+  };
+  const failModes = ["none", "sessionless", "named", "both"];
+  const cancelModes = ["none", "cancel-first", "cancel-second", "single"];
+  for (let i = 0; i < 20; i += 1) {
+    const failMode = failModes[nextInt(failModes.length)];
+    const staleHost = nextInt(2) === 1;
+    const cancelMode = cancelModes[nextInt(cancelModes.length)];
+    const label = `outside fuzz seed 0x${seed.toString(16)} iter ${i} (${failMode}, stale=${staleHost}, ${cancelMode})`;
+    const initial = { accessToken: "at-1", refreshToken: "rt-1", accountId: "acct-1", expiresAt: Date.now() + 60_000 };
+    const tokenStarted = deferred();
+    const tokenGate = deferred();
+    const secondWaiting = deferred();
+    const seedSpent = new Set();
+    const seedFailed = new Set();
+    const seedAttempts = new Map();
+    const savedCreds = new Map();
+    let seedRefreshes = 0;
+    let credCalls = 0;
+    let tokenAborted = false;
+    const shouldFailOnce = (sessionId) =>
+      failMode === "both" ||
+      (failMode === "sessionless" && sessionId === undefined) ||
+      (failMode === "named" && sessionId !== undefined);
+    const seedFetch = async (input, init = {}) => {
+      const url = String(input?.url ?? input);
+      if (url === modelsUrl) return Response.json(models);
+      if (url === languageModelsUrl) return Response.json(languageModels);
+      if (url === tokenUrl) {
+        const rt = new URLSearchParams(String(init.body)).get("refresh_token");
+        assert.equal(seedSpent.has(rt), false, `${label}: spent refresh token ${rt} redeemed twice`);
+        seedSpent.add(rt);
+        seedRefreshes += 1;
+        tokenStarted.resolve();
+        await new Promise((resolveWait, rejectWait) => {
+          const onAbort = () => {
+            tokenAborted = true;
+            rejectWait(init.signal?.reason ?? new DOMException("Aborted", "AbortError"));
+          };
+          if (init.signal?.aborted) return onAbort();
+          init.signal?.addEventListener("abort", onAbort, { once: true });
+          tokenGate.promise.then(() => {
+            init.signal?.removeEventListener("abort", onAbort);
+            resolveWait();
+          });
+        });
+        return Response.json({ access_token: `at-${seedRefreshes + 1}`, refresh_token: `rt-${seedRefreshes + 1}`, expires_in: 864000, token_type: "Bearer" });
+      }
+      if (url === userinfoUrl) return Response.json({ sub: "acct-1", email: "user@example.com" });
+      if (url === responsesUrl) {
+        assert.equal(new Headers(init.headers).get("authorization"), "Bearer at-2", `${label}: responses carried rotated token`);
+        return new Response(replySse, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      return new Response(`unexpected ${url}`, { status: 599 });
+    };
+    const seedAgent = createFxAgent({
+      ...backendOptions,
+      durability: durableMemory(),
+      provider: "grok",
+      model: "grok-4.5",
+      fetch: seedFetch,
+      credentials: ({ sessionId }) => {
+        credCalls += 1;
+        if (credCalls === 2) secondWaiting.resolve();
+        return staleHost ? { ...initial } : (savedCreds.get(sessionId) ?? { ...initial });
+      },
+      onCredentials: (next, { sessionId }) => {
+        seedAttempts.set(sessionId, (seedAttempts.get(sessionId) ?? 0) + 1);
+        if (shouldFailOnce(sessionId) && !seedFailed.has(sessionId)) {
+          seedFailed.add(sessionId);
+          throw new Error("transient save failure");
+        }
+        savedCreds.set(sessionId, next);
+      },
+    });
+    try {
+      const s1 = seedAgent.session();
+      const t1 = s1.prompt("one");
+      const { sessionId: id1 } = await t1.accepted;
+      await tokenStarted.promise;
+      const survivors = [];
+      let cancelled = null;
+      if (cancelMode === "single") {
+        tokenGate.resolve();
+        survivors.push([id1, t1]);
+      } else {
+        assert.equal(credCalls, 1, `${label}: only initiator read credentials before peer started`);
+        const s2 = seedAgent.session();
+        const t2 = s2.prompt("two");
+        const { sessionId: id2 } = await t2.accepted;
+        await secondWaiting.promise;
+        await flush();
+        if (cancelMode === "cancel-first") {
+          await s1.cancel();
+          cancelled = t1;
+          survivors.push([id2, t2]);
+        } else if (cancelMode === "cancel-second") {
+          await s2.cancel();
+          cancelled = t2;
+          survivors.push([id1, t1]);
+        } else {
+          survivors.push([id1, t1], [id2, t2]);
+        }
+        if (cancelled) {
+          assert.equal((await cancelled.result).stopReason, "cancelled", `${label}: cancelled turn stopReason`);
+        }
+        tokenGate.resolve();
+      }
+      for (const [sid, turn] of survivors) {
+        let reply = "";
+        for await (const event of turn) if (event.type === "text_delta") reply += event.delta;
+        assert.equal((await turn.result).stopReason, "end_turn", `${label}: survivor ${sid} stopReason`);
+        assert.equal(reply, "ok", `${label}: survivor ${sid} reply`);
+      }
+      assert.equal(tokenAborted, false, `${label}: shared refresh aborted while a survivor waited`);
+      assert.equal(seedRefreshes, 1, `${label}: refresh token redeemed once while a survivor stays alive`);
+      for (const sid of [undefined, ...survivors.map(([id]) => id)]) {
+        assert.equal(seedFailed.has(sid), shouldFailOnce(sid), `${label}: expected failure injection for ${sid}`);
+        assert.equal(savedCreds.get(sid)?.accessToken, "at-2", `${label}: session ${sid} persisted at-2`);
+        assert.equal(seedAttempts.get(sid), shouldFailOnce(sid) ? 2 : 1, `${label}: session ${sid} save attempts`);
+      }
+      for (const sid of seedFailed) {
+        assert.equal(savedCreds.get(sid)?.accessToken, "at-2", `${label}: failed session ${sid} retried and persisted at-2`);
+      }
+    } finally {
+      tokenGate.resolve();
+      await seedAgent.close();
+    }
   }
 }
 
