@@ -863,9 +863,12 @@ function darwinUnjoinedStackDelta(pid: number): number | null {
     stdio: ["ignore", "pipe", "ignore"],
     timeout: 10_000,
   });
-  const stack = out.match(/^Stack\s+(?!Guard)\d[^\n]*?\s(\d+)\s*$/m);
-  const guard = out.match(/^Stack Guard\s+[^\n]*?\s(\d+)\s*$/m);
-  if (!stack || !guard) throw new Error(`unexpected vmmap summary:\n${out.slice(0, 1200)}`);
+  const stack = out.match(/^Stack\s+(?!Guard)\d[^\n]*?\s(\d+)\s*$/im);
+  const guard = out.match(/^Stack Guard\s+[^\n]*?\s(\d+)\s*$/im);
+  if (!stack || !guard) {
+    const stackLines = out.split("\n").filter((line) => /stack/i.test(line)).join("\n");
+    throw new Error(`unexpected vmmap summary (stack lines:\n${stackLines}\n):\n${out.slice(0, 1200)}`);
+  }
   return Number(stack[1]) - Number(guard[1]);
 }
 
