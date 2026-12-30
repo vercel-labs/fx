@@ -2901,7 +2901,46 @@ describe.skipIf(typeof Bun.Terminal !== "function")("tui: session transition sta
     }, TRANSITION_TEST_TIMEOUT_MS);
   }
 
-  test("session transition stays responsive: fixed-seed fuzz (seed=70092027) /fork and /resume during compaction follow-up", async () => {
+  test("session transition stays responsive: /fork during compaction keeps chosen target across arrows and typing", async () => {
+    const h = await withCompactionTransitionHarness({ holdSecondSummary: true });
+    try {
+      await startHeldCompaction(h);
+      const forkOff = h.pty.output().length;
+      h.pty.write("/fork\r");
+      expect(await waitForPredicate(() => h.pty.plain(forkOff).includes("enter fork"), 3_000, 5)).toBe(true);
+      // Select the newest prompt row (topic 4), then submit and immediately send
+      // two Up arrows + typing while waiting so the fork neither shifts to topic 2 nor drops.
+      h.pty.write("\x1b[A");
+      const cmdOffset = h.pty.output().length;
+      const isSettled = (_plain: string) => savedSessionIds(h.home).length >= 2;
+      h.pty.write("\r\x1b[A\x1b[AMIDWAIT_NO_DROP");
+      await verifyResponsiveAndReleaseIfDeferred(h, {
+        label: "/fork (mid-wait arrows+typing)",
+        cmdOffset,
+        settledPredicate: isSettled,
+        allowResizeProbe: true,
+      });
+
+      const forked = await waitForPredicate(() => savedSessionIds(h.home).length >= 2, TRANSITION_POST_SAVE_TIMEOUT_MS, 5);
+      expect(forked, `/fork dropped by mid-wait arrows/typing; ${compactionDiag(h, cmdOffset)}`).toBe(true);
+      expect(await waitForPredicate(() => h.pty.plain(cmdOffset).includes("topic 4"), TRANSITION_POST_SAVE_TIMEOUT_MS, 5), `/fork shifted away from topic 4; ${compactionDiag(h, cmdOffset)}`).toBe(true);
+
+      h.pty.write("\x15");
+      await verifyComposerEchoes(h, "ALIVE_FORK_TARGET", "/fork target");
+      const pingOff = h.pty.output().length;
+      h.pty.write("PING_TRANSITION_FORK_TARGET\r");
+      expect(await waitForPredicate(() => h.pty.plain(pingOff).includes("PONG_TRANSITION_FORK_TARGET"), 10_000, 10)).toBe(true);
+      const forkId = assertDistinctSessionHasMarker(h.home, h.sessionId, "PING_TRANSITION_FORK_TARGET", "/fork target");
+      const forkLog = readFileSync(join(sessionDir(h.home, forkId), "log.jsonl"), "utf8");
+      expect(forkLog, "/fork shifted before topic 3").toContain("topic 3");
+      expect(forkLog, "/fork did not fork before topic 4").not.toContain("topic 4");
+      await h.quitCleanly();
+    } finally {
+      await h.cleanup();
+    }
+  }, TRANSITION_TEST_TIMEOUT_MS);
+
+  test("session transition stays responsive: fixed-seed fuzz (seed=70092027, 20 rounds) /fork and /resume during compaction follow-up", async () => {
     let state = 70092027 >>> 0;
     const nextU32 = () => {
       state = (state + 0x6d2b79f5) >>> 0;
@@ -2909,9 +2948,19 @@ describe.skipIf(typeof Bun.Terminal !== "function")("tui: session transition sta
       t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
       return (t ^ (t >>> 14)) >>> 0;
     };
-    for (let round = 0; round < 3; round += 1) {
+    const compactionRounds = 20;
+    let completedRounds = 0;
+
+    // 20 randomized compaction follow-up rounds covering /fork (as-it-stands & before-prompt),
+    // /resume, arrows+typing during deferred fork, coalescing, Esc, single/double Ctrl+C,
+    // and resize-before-vs-after action (both pickers require !stream.active, so compaction is
+    // the active-worker state that admits /fork and /resume).
+    for (let round = 0; round < compactionRounds; round += 1) {
       const kind = round === 0 ? "fork" : round === 1 ? "resume" : (nextU32() % 2 === 0 ? "fork" : "resume");
-      const action = nextU32() % 3; // 0: settle, 1: Esc, 2: Ctrl+C
+      const action = round === 0 ? 3 : round === compactionRounds - 1 ? 2 : nextU32() % 5; // 0: settle, 1: Esc, 2: Ctrl+C exit, 3: arrows+typing/coalesce, 4: single Ctrl+C
+      const beforePrompt = kind === "fork" && (action === 3 || (nextU32() % 2) === 0);
+      const upCount = 1 + (nextU32() % 2);
+      const resizeFirst = (nextU32() % 3) === 0;
       const h = await withCompactionTransitionHarness({ holdSecondSummary: true, seedOlderSession: kind === "resume" });
       try {
         await startHeldCompaction(h);
@@ -2921,24 +2970,35 @@ describe.skipIf(typeof Bun.Terminal !== "function")("tui: session transition sta
           () => h.pty.plain(menuOff).includes(kind === "fork" ? "enter fork" : TRANSITION_OLDER_PROMPT),
           3_000,
           5,
-        ), `fuzz round=${round} /${kind}: menu did not open`).toBe(true);
+        ), `fuzz comp round=${round} /${kind}: menu did not open`).toBe(true);
+        if (beforePrompt) h.pty.write("\x1b[A".repeat(upCount));
         const cmdOff = h.pty.output().length;
-        const settledRe = kind === "fork" ? /Forked|Run \/help for commands|TRANSITION_SEED_5/ : new RegExp(TRANSITION_OLDER_REPLY);
-        h.pty.write("\r");
-        if (action === 1) h.pty.write("\x1b");
-        else if (action === 2) h.pty.write("\x03\x03");
+        const settledRe = kind === "fork" ? /Forked|Run \/help for commands|TRANSITION_SEED_5|session with:\s*fx --resume/ : new RegExp(TRANSITION_OLDER_REPLY);
         const resizeOff = h.pty.output().length;
-        h.pty.resize(124, 32, h.proc.pid);
         const wideRule = "─".repeat(124);
+        if (resizeFirst) {
+          h.pty.write("\r");
+          h.pty.resize(124, 32, h.proc.pid);
+        }
+        const prefix = resizeFirst ? "" : "\r";
+        if (action === 1) h.pty.write(`${prefix}\x1b`);
+        else if (action === 2) h.pty.write(`${prefix}\x03\x03`);
+        else if (action === 3) h.pty.write(kind === "fork" ? `${prefix}\x1b[A\x1b[AMW${round}` : `${prefix}/new\r`);
+        else if (action === 4) h.pty.write(`${prefix}\x03`);
+        else if (!resizeFirst) h.pty.write("\r");
+        if (!resizeFirst) h.pty.resize(124, 32, h.proc.pid);
         const alive = await waitForPredicate(
           () => !h.isAlive() || h.pty.plain(resizeOff).includes(wideRule) || settledRe.test(h.pty.plain(cmdOff)),
           TRANSITION_RESIZE_TIMEOUT_MS,
           1,
         );
-        expect(alive, `fuzz round=${round} /${kind} action=${action}: UI froze > ${TRANSITION_RESIZE_TIMEOUT_MS}ms; ${compactionDiag(h, cmdOff)}`).toBe(true);
+        expect(alive, `fuzz comp round=${round} /${kind} action=${action}: UI froze > ${TRANSITION_RESIZE_TIMEOUT_MS}ms; ${compactionDiag(h, cmdOff)}`).toBe(true);
         expect(h.pty.plain()).not.toMatch(/panic:|Segmentation fault/);
         expect(existsSync(crashReportPath(h.home))).toBe(false);
         if (!h.summary2.isCancelled()) h.summary2.release(HANDOFF);
+        if (kind === "fork" && action === 3) {
+          expect(await waitForPredicate(() => savedSessionIds(h.home).length >= 2, TRANSITION_POST_SAVE_TIMEOUT_MS, 5), `fuzz comp round=${round} /fork: dropped by mid-wait arrows/typing`).toBe(true);
+        }
         if (h.isAlive()) {
           h.pty.write("\x1b");
           const t0 = performance.now();
@@ -2947,11 +3007,13 @@ describe.skipIf(typeof Bun.Terminal !== "function")("tui: session transition sta
         } else {
           expect(h.proc.exitCode).toBe(0);
         }
+        completedRounds += 1;
       } finally {
         await h.cleanup();
       }
     }
-  }, TRANSITION_TEST_TIMEOUT_MS);
+    expect(completedRounds, `expected all ${compactionRounds} fuzz rounds to complete`).toBe(compactionRounds);
+  }, 90_000);
 
   test("session transition stays responsive: /new cancels 30s summary follow-up, keeps saved summary, and opens new chat", async () => {
     const h = await withCompactionTransitionHarness({ holdSecondSummary: true });

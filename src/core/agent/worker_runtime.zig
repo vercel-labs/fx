@@ -14934,7 +14934,7 @@ test "compaction question stays open after Esc leaves cancel flag set" {
     try std.testing.expectEqualStrings("Yes", mcp_state.answers.?[0]);
 }
 
-test "b9b: waitUntilIdle removed and waitForChange reports condition_wait on input loop" {
+test "waitUntilIdle removed and waitForChange reports condition_wait on input loop" {
     try std.testing.expect(!@hasDecl(WorkerRuntime, "waitUntilIdle"));
     const guard = @import("../shared/input_loop_guard.zig");
     var runtime = WorkerRuntime{};

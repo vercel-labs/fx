@@ -77,7 +77,7 @@ pub const LiveSessionWait = union(enum) {
     worker: u64,
     geometry: u64,
 };
-pub const PendingLiveSessionTarget = union(enum) { fresh, picked_resume, fork: ?bool };
+pub const PendingLiveSessionTarget = union(enum) { fresh, picked_resume, fork: struct { menu: ForkMenu, bring: ?bool } };
 
 /// Where the picker's next page starts: an owned copy of the listing's
 /// continuation.
@@ -3199,6 +3199,7 @@ pub const Persistence = struct {
         self.session_picker_open.deinit();
         if (catalog == .free) self.session_picker_cache.deinit();
         self.fork_menu.close(alloc);
+        if (self.pending_live_session_target == .fork) self.pending_live_session_target.fork.menu.close(alloc);
         self.title_generation.deinit();
         // Before the store, which the readers read through: a read that
         // still runs takes the store with it (`handed_off`).

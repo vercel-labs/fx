@@ -453,23 +453,92 @@ test "every saved input of the live_session_transition_decision fuzz target star
 
 test "pending live session targets keep defer, coalesce, and cancel invariants on fuzzed sequences" {
     const Fuzz = struct {
-        fn run(_: void, smith: *std.testing.Smith) !void {
-            var buf: [256]u8 = undefined;
-            const len: usize = @intCast(smith.slice(&buf));
-            const Target = session_persistence.PendingLiveSessionTarget;
-            var p: Persistence = undefined;
-            Persistence.initInto(&p);
-            for (buf[0..len]) |b| {
+        const PickerOpen = struct {
+            active: bool = false,
+            cancels: usize = 0,
+            pub fn cancel(self: *@This(), _: []const u8) void {
+                if (self.active) {
+                    self.active = false;
+                    self.cancels += 1;
+                }
+            }
+        };
+        const FuzzWorker = struct {
+            held: bool = false,
+            cancels: usize = 0,
+            pub fn takeSessionTransitionHold(self: *@This()) bool {
+                const was = self.held;
+                self.held = true;
+                return !was;
+            }
+            pub fn cancelActiveWork(self: *@This()) void {
+                self.cancels += 1;
+            }
+        };
+        const FallbackWorker = struct {
+            cancels: usize = 0,
+            pub fn requestCancel(self: *@This()) void {
+                self.cancels += 1;
+            }
+        };
+        fn MakeApp(comptime Worker: type) type {
+            return struct {
+                alloc: Allocator,
+                main_agent: struct {
+                    session_persistence: struct {
+                        pending_live_session_policy: ?BackgroundSessionPolicy = null,
+                        pending_live_session_wait: ?session_persistence.LiveSessionWait = null,
+                        pending_live_session_target: session_persistence.PendingLiveSessionTarget = .fresh,
+                        session_picker_open: PickerOpen = .{},
+                    } = .{},
+                    worker: Worker = .{},
+                } = .{},
+            };
+        }
+        fn makeMenu(alloc: Allocator, selected: usize) !session_persistence.ForkMenu {
+            const pts = try alloc.alloc(session_adapter.Session.ForkPoint, 2);
+            pts[0] = .{ .turn = 1, .prompt = &.{} };
+            pts[1] = .{ .turn = 2, .prompt = &.{} };
+            return .{ .points = pts, .selected = selected };
+        }
+        fn runBytes(bytes: []const u8) !void {
+            const alloc = std.testing.allocator;
+            const AppT = MakeApp(FuzzWorker);
+            const rt = Runtime(AppT);
+            var app: AppT = .{ .alloc = alloc };
+            const agent = &app.main_agent;
+            const p = &agent.session_persistence;
+            defer rt.discardPendingTarget(&app, agent, "eof");
+            for (bytes) |b| {
                 const processing = (b & 16) != 0;
+                const prev_policy = p.pending_live_session_policy;
+                const prev_wait = p.pending_live_session_wait;
+                const was_picker = p.pending_live_session_target == .picked_resume;
+                const prev_picker_cancels = p.session_picker_open.cancels;
+                const prev_worker_cancels = agent.worker.cancels;
                 switch (b & 7) {
                     0 => {
-                        const d = decideLiveSessionTransition(false, processing, p.pending_live_session_policy, .{ .request = .carry_forward });
+                        const d = decideLiveSessionTransition(false, processing, prev_policy, .{ .request = .carry_forward });
+                        if (prev_policy != null) rt.discardPendingTarget(&app, agent, "superseded");
                         p.pending_live_session_policy = d.pending_policy;
-                        p.pending_live_session_target = .fresh;
+                        if (d.pending_policy == null) {
+                            p.pending_live_session_wait = null;
+                            rt.discardPendingTarget(&app, agent, "applied");
+                        } else if (prev_policy == null) {
+                            p.pending_live_session_wait = if (processing) .{ .worker = 1 } else .{ .geometry = 1 };
+                        }
+                        try std.testing.expect(!p.session_picker_open.active);
+                        if (was_picker) try std.testing.expectEqual(prev_picker_cancels + 1, p.session_picker_open.cancels);
                     },
                     1 => {
-                        p.pending_live_session_policy = .stop_forget;
-                        p.pending_live_session_target = .picked_resume;
+                        p.session_picker_open.active = true;
+                        rt.beginPendingLiveSessionTarget(&app, agent, .stop_forget, .picked_resume);
+                        try std.testing.expect(agent.worker.held);
+                        try std.testing.expectEqual(prev_worker_cancels + 1, agent.worker.cancels);
+                        try std.testing.expect(p.session_picker_open.active);
+                        try std.testing.expectEqual(prev_picker_cancels, p.session_picker_open.cancels);
+                        try std.testing.expect(p.pending_live_session_target == .picked_resume);
+                        if (prev_policy != null) try std.testing.expectEqual(prev_wait, p.pending_live_session_wait);
                     },
                     2, 3, 4 => |k| {
                         const bring: ?bool = switch (k) {
@@ -477,29 +546,64 @@ test "pending live session targets keep defer, coalesce, and cancel invariants o
                             3 => false,
                             else => true,
                         };
-                        p.pending_live_session_policy = .stop_forget;
-                        p.pending_live_session_target = Target{ .fork = bring };
+                        const selected: usize = (b >> 5) % 3;
+                        const menu = try makeMenu(alloc, selected);
+                        rt.beginPendingLiveSessionTarget(&app, agent, .stop_forget, .{ .fork = .{ .menu = menu, .bring = bring } });
+                        try std.testing.expect(agent.worker.held);
+                        try std.testing.expectEqual(prev_worker_cancels + 1, agent.worker.cancels);
+                        try std.testing.expect(!p.session_picker_open.active);
+                        if (was_picker) try std.testing.expectEqual(prev_picker_cancels + 1, p.session_picker_open.cancels);
+                        try std.testing.expectEqual(selected, p.pending_live_session_target.fork.menu.selected);
+                        try std.testing.expectEqual(bring, p.pending_live_session_target.fork.bring);
+                        if (prev_policy != null) try std.testing.expectEqual(prev_wait, p.pending_live_session_wait);
                     },
                     5 => {
                         p.pending_live_session_policy = null;
-                        p.pending_live_session_target = .fresh;
+                        p.pending_live_session_wait = null;
+                        rt.discardPendingTarget(&app, agent, "escape");
+                        try std.testing.expect(!p.session_picker_open.active);
+                        if (was_picker) try std.testing.expectEqual(prev_picker_cancels + 1, p.session_picker_open.cancels);
                     },
                     else => {
-                        const d = decideLiveSessionTransition(false, processing, p.pending_live_session_policy, .settle);
+                        const d = decideLiveSessionTransition(false, processing, prev_policy, .settle);
                         p.pending_live_session_policy = d.pending_policy;
-                        if (d.pending_policy == null) p.pending_live_session_target = .fresh;
+                        if (d.pending_policy == null) {
+                            p.pending_live_session_wait = null;
+                            rt.discardPendingTarget(&app, agent, "settled");
+                        }
                     },
                 }
                 if (p.pending_live_session_policy == null) {
                     try std.testing.expect(p.pending_live_session_target == .fresh);
+                    try std.testing.expect(!p.session_picker_open.active);
                 } else if (p.pending_live_session_target != .fresh) {
                     try std.testing.expectEqual(@as(?BackgroundSessionPolicy, .stop_forget), p.pending_live_session_policy);
+                    try std.testing.expect(p.pending_live_session_wait != null);
                 }
             }
         }
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var buf: [256]u8 = undefined;
+            const len: usize = @intCast(smith.slice(&buf));
+            try runBytes(buf[0..len]);
+        }
     };
+    const FallbackApp = Fuzz.MakeApp(Fuzz.FallbackWorker);
+    var fb: FallbackApp = .{ .alloc = std.testing.allocator };
+    Runtime(FallbackApp).beginPendingLiveSessionTarget(&fb, &fb.main_agent, .stop_forget, .picked_resume);
+    try std.testing.expectEqual(@as(usize, 1), fb.main_agent.worker.cancels);
+    Runtime(FallbackApp).discardPendingTarget(&fb, &fb.main_agent, "done");
+
+    var prng = std.Random.DefaultPrng.init(70092027);
+    const rand = prng.random();
+    for (0..128) |_| {
+        var seq: [64]u8 = undefined;
+        const n = rand.uintLessThan(usize, seq.len + 1);
+        rand.bytes(seq[0..n]);
+        try Fuzz.runBytes(seq[0..n]);
+    }
     try std.testing.fuzz({}, Fuzz.run, .{
-        .corpus = &(@import("fuzz_seed").slices(.{ "", "\x01", "\x01\x02\x05\x06", "\x03\x00\x16\x06" }) ++ @import("fuzz_corpus").pending_live_session_target.*),
+        .corpus = &(@import("fuzz_seed").slices(.{ "", "\x01", "\x01\x02\x05\x06", "\x03\x00\x16\x06", "\x01\x01\x22\x43\x64\x01\x05", "\x02\x03\x00\x05" }) ++ @import("fuzz_corpus").pending_live_session_target.*),
     });
 }
 
@@ -1627,20 +1731,21 @@ pub fn Runtime(comptime App: type) type {
             return agent.session_persistence.pending_live_session_policy != null and (agent.session_persistence.pending_live_session_wait orelse return false) == .worker;
         }
 
-        fn discardPendingTarget(app: *App, agent: *AppAgent, reason: []const u8) void {
+        noinline fn discardPendingTarget(app: *App, agent: *AppAgent, reason: []const u8) void {
             switch (agent.session_persistence.pending_live_session_target) {
                 .fresh => {},
                 .picked_resume => agent.session_persistence.session_picker_open.cancel(reason),
-                .fork => agent.session_persistence.fork_menu.close(app.alloc),
+                .fork => |*pending| pending.menu.close(app.alloc),
             }
             agent.session_persistence.pending_live_session_target = .fresh;
         }
-        fn beginPendingLiveSessionTarget(app: *App, agent: *AppAgent, policy: BackgroundSessionPolicy, target: session_persistence.PendingLiveSessionTarget) void {
+        noinline fn beginPendingLiveSessionTarget(app: *App, agent: *AppAgent, policy: BackgroundSessionPolicy, target: session_persistence.PendingLiveSessionTarget) void {
+            if (agent.session_persistence.pending_live_session_target != .picked_resume or target != .picked_resume) discardPendingTarget(app, agent, "superseded");
             _ = takeSwitchHolds(app, agent);
             if (agent.session_persistence.pending_live_session_policy == null) agent.session_persistence.pending_live_session_wait = .{ .worker = operation_control.monotonicMillis(io_mod.getIo()) };
             agent.session_persistence.pending_live_session_policy = policy;
             agent.session_persistence.pending_live_session_target = target;
-            agent.worker.requestTurnCancel();
+            if (comptime @hasDecl(@TypeOf(agent.worker), "cancelActiveWork")) agent.worker.cancelActiveWork() else agent.worker.requestCancel();
         }
         fn resetSessionWithBackgroundPolicy(
             app: *App,
@@ -1843,7 +1948,11 @@ pub fn Runtime(comptime App: type) type {
                             defer releaseLiveSessionTransitionHold(app, agent);
                             if (target == .picked_resume) {
                                 if (agent.session_persistence.session_picker_open.completed()) |task| installDetached(app, agent, if (task.replay) |r| @ptrCast(@alignCast(r.state)) else null);
-                            } else if (agent.session_persistence.fork_menu.active()) try finishDeferredFork(app, agent, target.fork);
+                            } else {
+                                agent.session_persistence.fork_menu.close(app.alloc);
+                                agent.session_persistence.fork_menu = target.fork.menu;
+                                try finishDeferredFork(app, agent, target.fork.bring);
+                            }
                             return;
                         }
                     }
@@ -3553,8 +3662,11 @@ pub fn Runtime(comptime App: type) type {
         /// source and that turn (`opensForksInInstances`). A fork before a
         /// prompt gives back that prompt's text for the composer, which the
         /// caller owns.
-        fn finishDeferredFork(app: *App, agent: *AppAgent, bring: ?bool) !void {
-            const outcome = submitForkMenu(app, agent, bring) catch |err| return app.writeDomainNotice(.{ .topic = "session", .tone = .@"error", .body = config_runtime.modelNotSelectedMessage(err) orelse "Unable to fork the session." }, true);
+        noinline fn finishDeferredFork(app: *App, agent: *AppAgent, bring: ?bool) !void {
+            const outcome = submitForkMenu(app, agent, bring) catch |err| {
+                agent.session_persistence.fork_menu.close(app.alloc);
+                return app.writeDomainNotice(.{ .topic = "session", .tone = .@"error", .body = config_runtime.modelNotSelectedMessage(err) orelse "Unable to fork the session." }, true);
+            };
             if (outcome != .before_prompt) return;
             defer app.alloc.free(outcome.before_prompt);
             if (comptime @hasDecl(@TypeOf(app.input_runtime), "textReplacementState")) if (outcome.before_prompt.len <= (if (comptime @hasDecl(App, "input_limits")) App.input_limits.composer_bytes else std.math.maxInt(usize))) {
@@ -3596,9 +3708,8 @@ pub fn Runtime(comptime App: type) type {
             defer if (took_hold and agent.session_persistence.pending_live_session_policy == null) releaseSwitchHolds(app, agent);
             if (in_place_fork and agent.worker.isProcessing()) {
                 if (outcome == .before_prompt) app.alloc.free(outcome.before_prompt);
-                menu.* = saved_menu;
                 keep_menu = true;
-                beginPendingLiveSessionTarget(app, agent, .stop_forget, .{ .fork = if (question != null) copies.len > 0 else null });
+                beginPendingLiveSessionTarget(app, agent, .stop_forget, .{ .fork = .{ .menu = saved_menu, .bring = if (question != null) copies.len > 0 else null } });
                 return .menu_open;
             }
             const fork = try source.fork(app.alloc, .{
@@ -21483,7 +21594,7 @@ test "session switch keeps deferred save-failure notice on screen once after cle
     try std.testing.expectEqual(@as(usize, 1), countTranscriptSaveFailureNotices(&app.shell));
 }
 
-test "b9b: fork and resume defer while processing, apply on settle, and cancel on Esc" {
+test "fork and resume defer while processing, apply on settle, and cancel on Esc" {
     const alloc = std.testing.allocator;
     const testing_event = @import("../shared/testing_event.zig");
     var tmp = std.testing.tmpDir(.{});
@@ -21509,6 +21620,7 @@ test "b9b: fork and resume defer while processing, apply on settle, and cancel o
     try rt.beginFresh(&app, agent, .later, null);
     rt.enableSessionStores(&app, agent);
     const turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("q1") }, .assistant = @constCast("a1") } };
+    const turn2: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("q2") }, .assistant = @constCast("a2") } };
     try agent.session_persistence.v2.?.commitTurn(turn, types.ConversationLanguage.default());
     const older_id = try alloc.dupe(u8, agent.session_persistence.v2.?.id());
     defer alloc.free(older_id);
@@ -21516,6 +21628,7 @@ test "b9b: fork and resume defer while processing, apply on settle, and cancel o
     try rt.beginFresh(&app, agent, .later, null);
     rt.enableSessionStores(&app, agent);
     try agent.session_persistence.v2.?.commitTurn(turn, types.ConversationLanguage.default());
+    try agent.session_persistence.v2.?.commitTurn(turn2, types.ConversationLanguage.default());
     const active_id = try alloc.dupe(u8, agent.session_persistence.v2.?.id());
     defer alloc.free(active_id);
 
@@ -21535,7 +21648,7 @@ test "b9b: fork and resume defer while processing, apply on settle, and cancel o
         }
     };
 
-    // 1. /fork defers while processing, cancels on Esc keeping active_id, then settles when idle.
+    // 1. /fork defers while processing, closes live fork_menu, cancels on Esc keeping active_id, then settles when idle.
     try rt.openForkMenu(&app, agent);
     agent.worker.worker_processing = true;
     var entered: std.Io.Event = .unset;
@@ -21550,6 +21663,7 @@ test "b9b: fork and resume defer while processing, apply on settle, and cancel o
     if (out1 == .before_prompt) alloc.free(out1.before_prompt);
     try std.testing.expect(!blocked.load(.acquire));
     try std.testing.expectEqual(rt.ForkMenuOutcome.menu_open, out1);
+    try std.testing.expect(!agent.session_persistence.fork_menu.active());
     try std.testing.expect(agent.session_persistence.pending_live_session_policy != null);
     try std.testing.expectEqualStrings(active_id, agent.session_persistence.v2.?.id());
 
@@ -21558,22 +21672,54 @@ test "b9b: fork and resume defer while processing, apply on settle, and cancel o
     try std.testing.expect(!agent.session_persistence.fork_menu.active());
     try std.testing.expectEqualStrings(active_id, agent.session_persistence.v2.?.id());
 
+    // Moving or closing fork_menu while deferred neither shifts the target prompt nor drops the fork.
+    try rt.openForkMenu(&app, agent);
+    agent.session_persistence.fork_menu.move(-1); // select "q2"
+    agent.worker.worker_processing = true;
+    const out_mid = try rt.submitForkMenu(&app, agent, null);
+    if (out_mid == .before_prompt) alloc.free(out_mid.before_prompt);
+    try std.testing.expectEqual(rt.ForkMenuOutcome.menu_open, out_mid);
+    try std.testing.expect(!agent.session_persistence.fork_menu.active());
+    agent.session_persistence.fork_menu.move(-1);
+    agent.session_persistence.fork_menu.close(alloc);
+    try app.input_runtime.edit_state.setText(alloc, "mid_wait_typing");
+    agent.worker.worker_processing = false;
+    try rt.settlePendingLiveSessionTransition(&app, agent);
+    try std.testing.expect(agent.session_persistence.pending_live_session_policy == null);
+    try std.testing.expect(!std.mem.eql(u8, active_id, agent.session_persistence.v2.?.id()));
+    try std.testing.expectEqualStrings("q2", app.input_runtime.edit_state.input.items);
+
     try rt.openForkMenu(&app, agent);
     agent.worker.worker_processing = true;
     try app.input_runtime.edit_state.setText(alloc, "do_not_keep_across_fork");
     const out2 = try rt.submitForkMenu(&app, agent, null);
     if (out2 == .before_prompt) alloc.free(out2.before_prompt);
     try std.testing.expectEqual(rt.ForkMenuOutcome.menu_open, out2);
+    try std.testing.expect(!agent.session_persistence.fork_menu.active());
     agent.worker.worker_processing = false;
     try rt.settlePendingLiveSessionTransition(&app, agent);
     try std.testing.expect(agent.session_persistence.pending_live_session_policy == null);
     try std.testing.expect(!std.mem.eql(u8, active_id, agent.session_persistence.v2.?.id()));
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 
-    // 2. /resume (picker open -> installDetached) defers while processing, cancels on Esc, then settles.
+    // 2. /resume (picker open -> installDetached) defers while processing, cancels on supersede and Esc, then settles.
     const forked_id = try alloc.dupe(u8, agent.session_persistence.v2.?.id());
     defer alloc.free(forked_id);
     const v2_store = agent.session_persistence.v2_store.?;
+    const req0 = try session_persistence.SessionPickerOpen.Request.init(older_id, paths.workspace);
+    _ = try agent.session_persistence.session_picker_open.enter(v2_store, req0);
+    while (agent.session_persistence.session_picker_open.completed() == null) try std.Thread.yield();
+    agent.worker.worker_processing = true;
+    try rt.pollSessionPickerOpen(&app, agent);
+    try std.testing.expect(agent.session_persistence.pending_live_session_target == .picked_resume);
+    try rt.openForkMenu(&app, agent);
+    const out_sup = try rt.submitForkMenu(&app, agent, null);
+    if (out_sup == .before_prompt) alloc.free(out_sup.before_prompt);
+    try std.testing.expect(agent.session_persistence.pending_live_session_target == .fork);
+    try std.testing.expect(agent.session_persistence.session_picker_open.openingId() == null);
+    try rt.cancelPendingLiveSessionForEscape(&app, agent);
+    try std.testing.expect(agent.session_persistence.pending_live_session_policy == null);
+
     const req1 = try session_persistence.SessionPickerOpen.Request.init(older_id, paths.workspace);
     _ = try agent.session_persistence.session_picker_open.enter(v2_store, req1);
     while (agent.session_persistence.session_picker_open.completed() == null) try std.Thread.yield();
@@ -21598,6 +21744,14 @@ test "b9b: fork and resume defer while processing, apply on settle, and cancel o
     try std.testing.expect(agent.session_persistence.pending_live_session_policy == null);
     try std.testing.expectEqualStrings(older_id, agent.session_persistence.v2.?.id());
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+
+    // Leaving a deferred fork pending across Persistence.deinit frees its captured menu.
+    try rt.openForkMenu(&app, agent);
+    agent.worker.worker_processing = true;
+    const out_exit = try rt.submitForkMenu(&app, agent, null);
+    if (out_exit == .before_prompt) alloc.free(out_exit.before_prompt);
+    try std.testing.expect(agent.session_persistence.pending_live_session_target == .fork);
+    agent.worker.worker_processing = false;
 }
 
 test "a save failure that finishes while a session switch waits shows once after the switch, or in the old session if it is cancelled" {
