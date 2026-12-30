@@ -212,6 +212,7 @@ pub const ToolExecutionRequest = struct {
     has_trailing_ready_call: bool = false,
     defer_wait: bool = false,
     steer_yield_immediate: bool = false,
+    max_wait_ms: ?u32 = null,
     await_call: ?*const AwaitCall = null,
     expected_read_identity: @FieldType(command_admission.PermissionOutcome, "expected_read_identity") = null,
 };

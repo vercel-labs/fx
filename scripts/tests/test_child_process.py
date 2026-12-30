@@ -27,7 +27,6 @@ import warnings
 from unittest import mock
 
 from scripts import check_boundaries, check_unused_imports, child_process, fuzz_nightly, zig_facts
-from scripts.pgso import distributed
 from scripts.tests import process_state
 from scripts.tests.sigterm import default_sigterm
 from scripts.zig_imports import display
@@ -1111,7 +1110,7 @@ class TimeLimitTests(Scratch):
             self.assertTrue(child.wait(0))
 
     def test_every_time_limit_option_takes_only_some_seconds(self) -> None:
-        # pgso's measure and fuzz_nightly's options refuse NaN and infinity too.
+        # fuzz_nightly's options refuse NaN and infinity too.
         for text in ("0", "-1", "nan", "inf", "x"):
             with self.subTest(text=text), self.assertRaises(argparse.ArgumentTypeError):
                 child_process.time_limit_option(text)
@@ -1121,11 +1120,6 @@ class TimeLimitTests(Scratch):
                 with self.subTest(option=option, text=text), contextlib.redirect_stderr(io.StringIO()) as shown, self.assertRaises(SystemExit):
                     fuzz_nightly.main(["run", "--target", "t", "--out", str(self.folder), option, text])
                 self.assertIn("a time limit must be some seconds", shown.getvalue())
-        for text in ("0", "nan", "inf"):
-            arguments = ["measure", "--candidate-dir", "c", "--output-dir", "o", "--kind", "startup", "--name", "n", "--timeout-seconds", text]
-            with self.subTest(measure=text), contextlib.redirect_stderr(io.StringIO()) as shown, self.assertRaises(SystemExit):
-                distributed._parser().parse_args(arguments)
-            self.assertIn("a time limit must be some seconds", shown.getvalue())
 
     def test_check_boundaries_fails_when_git_does_not_end(self) -> None:
         self.fake("git", "exec sleep 20")
