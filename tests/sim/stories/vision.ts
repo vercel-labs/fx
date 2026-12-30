@@ -10,7 +10,7 @@ export default [
       await fx.box.run("bun /box/images.ts 2 16");
       fx.model.models([TEXT_MODEL]);
       fx.model.vision(2);
-      fx.model.callsAll([
+      fx.model.callsBatch([
         { tool: "vision", input: { paths: ["p0.png"], focus: "inspect first" } },
         { tool: "vision", input: { paths: ["p1.png"], focus: "inspect second" } },
       ]);
