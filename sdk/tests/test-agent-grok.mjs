@@ -491,4 +491,73 @@ for (const host of ["refused", "opaque", "followed", "account check refused"]) {
   }
 }
 
+// 12. When /oauth2/token rotates the refresh token and /oauth2/userinfo fails
+// transiently, the agent preserves the rotated refresh token with the old
+// access token, never sends the unverified access token, and completes the
+// next turn by refreshing the rotated token without re-spending the old one.
+{
+  const spent = [];
+  const saved = [];
+  const sentTokens = [];
+  let userinfoAttempts = 0;
+  let stored = credentialsFor("at-expiring", { expiresAt: Date.now() + 60_000 });
+  const fetch = async (input, init = {}) => {
+    const url = String(input?.url ?? input);
+    const headers = new Headers(init.headers);
+    if (url === tokenUrl) {
+      const rt = new URLSearchParams(String(init.body)).get("refresh_token");
+      if (spent.includes(rt)) return Response.json({ error: "invalid_grant" }, { status: 400 });
+      spent.push(rt);
+      if (rt === "rt-1") {
+        return Response.json({ access_token: "at-unverified", refresh_token: "rt-2", expires_in: 21600, token_type: "Bearer" });
+      }
+      return Response.json({ access_token: "at-recovered", refresh_token: "rt-3", expires_in: 21600, token_type: "Bearer" });
+    }
+    if (url === userinfoUrl) {
+      userinfoAttempts += 1;
+      if (userinfoAttempts === 1) return new Response("unavailable", { status: 503 });
+      return Response.json({ sub: accountId, email: "user@example.com" });
+    }
+    if (url === modelsUrl) {
+      sentTokens.push(headers.get("authorization"));
+      return Response.json(models);
+    }
+    if (url === languageModelsUrl) {
+      sentTokens.push(headers.get("authorization"));
+      return Response.json(languageModels);
+    }
+    if (url === responsesUrl) {
+      sentTokens.push(headers.get("authorization"));
+      return new Response(replySse, { status: 200, headers: { "content-type": "text/event-stream" } });
+    }
+    return new Response(`unexpected ${url}`, { status: 599 });
+  };
+  const agent = createFxAgent({
+    ...backendOptions,
+    durability: memory(),
+    provider: "grok",
+    model: "grok-4.5",
+    fetch,
+    credentials: () => stored,
+    onCredentials: (next) => {
+      saved.push({ accessToken: next.accessToken, refreshToken: next.refreshToken, accountId: next.accountId });
+      stored = next;
+    },
+  });
+  try {
+    const turn = agent.session().prompt("say ok");
+    let text = "";
+    for await (const event of turn) if (event.type === "text_delta") text += event.delta;
+    assert.equal((await turn.result).stopReason, "end_turn");
+    assert.equal(text, "libfx on grok");
+    assert.deepEqual(spent, ["rt-1", "rt-2"], "agent rotates rt-1 -> rt-2 and retries with rt-2, never re-spending rt-1");
+    assert.equal(sentTokens.includes("Bearer at-unverified"), false, "unverified access token is never sent to Grok");
+    assert.equal(sentTokens.includes("Bearer at-expiring"), false, "expiring access token is never sent to Grok");
+    assert.deepEqual(saved[0], { accessToken: "at-expiring", refreshToken: "rt-2", accountId }, "host saves old access token with rotated refresh token");
+    assert.ok(saved.some((entry) => entry.accessToken === "at-recovered" && entry.refreshToken === "rt-3"), "host receives recovered credentials");
+  } finally {
+    await agent.close();
+  }
+}
+
 console.log(`${process.versions.bun ? "Bun" : "Node"} ${backend} Grok agent passed`);

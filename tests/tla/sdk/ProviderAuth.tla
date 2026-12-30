@@ -34,7 +34,9 @@ CONSTANTS
   Lock,           \* design: the host's refreshLock serializes refreshes across memories
   StaleHost,      \* scenario: host may keep or return an older token and reject token 1
   SingleHop,      \* planted bug: Best follows only one edge in desc
-  DropCurEdge     \* planted bug: Save records only sup -> next, omitting cur -> next
+  DropCurEdge,    \* planted bug: Save records only sup -> next, omitting cur -> next
+  VerifyFail,     \* scenario: Grok userinfo may fail transiently after rotation
+  DropRotatedRt   \* planted bug: transient VerifyFail drops the rotated refresh token
 
 \* No token, and no account. Tokens are numbers, so the sentinel is one too.
 NoTok == 999
@@ -82,21 +84,23 @@ Init ==
   /\ req = [r \in Requests |-> Req("new", NoCred, NoCred, 0, NoTok, 0)]
   /\ ev = [k |-> "init"]
 
+Key(c) == <<c.at, c.rt>>
+
 RECURSIVE Follow(_, _, _)
 Follow(d, c, seen) ==
-  IF c.at \in DOMAIN d /\ d[c.at].at \notin seen
-  THEN Follow(d, d[c.at], seen \cup {d[c.at].at})
+  IF Key(c) \in DOMAIN d /\ Key(d[Key(c)]) \notin seen
+  THEN Follow(d, d[Key(c)], seen \cup {Key(d[Key(c)])})
   ELSE c
 
 \* The credential an engine uses for what the host supplied, following
 \* remembered rotations without looping.
 Best(e, s) ==
   IF SingleHop
-  THEN IF s.at \in DOMAIN desc[Mem(e)] THEN desc[Mem(e)][s.at] ELSE s
-  ELSE Follow(desc[Mem(e)], s, {s.at})
+  THEN IF Key(s) \in DOMAIN desc[Mem(e)] THEN desc[Mem(e)][Key(s)] ELSE s
+  ELSE Follow(desc[Mem(e)], s, {Key(s)})
 
 Remember(d, froms, next) ==
-  LET keys == {k \in froms : k # next.at}
+  LET keys == {k \in froms : k # Key(next)}
   IN [x \in DOMAIN d \cup keys |-> IF x \in keys THEN next ELSE d[x]]
 
 SuppliedChoices == IF StaleHost THEN {Supplied0, host} ELSE {host}
@@ -143,7 +147,12 @@ Acquire(t) ==
   /\ t.phase = "lock"
   /\ Holding = {}
   /\ LET newer == host.at # t.cur.at /\ host.at # t.sup.at /\ ~NeedsRefresh(host)
-     IN tasks' = (tasks \ {t}) \cup {IF newer THEN [t EXCEPT !.next = host, !.phase = "save"] ELSE [t EXCEPT !.phase = "redeem"]}
+         rotated == host.at = t.cur.at /\ host.rt # NoTok /\ host.rt # t.cur.rt /\ host.rt # t.sup.rt
+     IN tasks' = (tasks \ {t}) \cup {
+          IF newer THEN [t EXCEPT !.next = host, !.phase = "save"]
+          ELSE IF rotated THEN [t EXCEPT !.cur = host, !.phase = "redeem"]
+          ELSE [t EXCEPT !.phase = "redeem"]
+        }
   /\ ev' = [k |-> "acquire", e |-> t.e]
   /\ UNCHANGED <<host, spent, reused, issued, acctOf, desc, req>>
 
@@ -169,13 +178,25 @@ Redeem(t) ==
   /\ UNCHANGED <<host, desc, req>>
 
 \* Grok: the refreshed token's account, from userinfo, must be the one refreshed.
+\* On a transient userinfo failure for the same account, keep the old access
+\* token with the rotated refresh token so it is not lost.
 Verify(t) ==
   /\ t \in tasks
   /\ t.phase = "verify"
   /\ LET refused == CheckAccount /\ t.next.acct # t.cur.acct
-     IN tasks' = (tasks \ {t}) \cup {[t EXCEPT !.phase = IF refused THEN "failed" ELSE "save"]}
-  /\ ev' = [k |-> "verify", e |-> t.e, at |-> t.next.at, acct |-> t.next.acct]
-  /\ UNCHANGED <<host, spent, reused, issued, acctOf, desc, req>>
+     IN \/ /\ tasks' = (tasks \ {t}) \cup {[t EXCEPT !.phase = IF refused THEN "failed" ELSE "save"]}
+           /\ ev' = [k |-> "verify", e |-> t.e, at |-> t.next.at, acct |-> t.next.acct]
+           /\ UNCHANGED <<host, desc>>
+        \/ /\ VerifyFail /\ ~refused
+           /\ LET kept == [t.cur EXCEPT !.rt = t.next.rt]
+                  edges == IF DropCurEdge THEN {Key(t.sup)} ELSE {Key(t.sup), Key(t.cur)}
+              IN IF DropRotatedRt
+                 THEN UNCHANGED <<host, desc>>
+                 ELSE /\ host' \in IF StaleHost THEN {host, kept} ELSE {kept}
+                      /\ desc' = [desc EXCEPT ![Mem(t.e)] = Remember(desc[Mem(t.e)], edges, kept)]
+           /\ tasks' = (tasks \ {t}) \cup {[t EXCEPT !.phase = "failed"]}
+           /\ ev' = [k |-> "verify_fail", e |-> t.e, at |-> t.next.at]
+  /\ UNCHANGED <<spent, reused, issued, acctOf, req>>
 
 (* The authorizer remembers the refreshed credentials for the supplied ones and
    hands them to onCredentials, which saves them to the host. Waiting requests
@@ -184,7 +205,7 @@ Save(t) ==
   /\ t \in tasks
   /\ t.phase = "save"
   /\ host' \in IF StaleHost THEN {host, t.next} ELSE {t.next}
-  /\ LET edges == IF DropCurEdge THEN {t.sup.at} ELSE {t.sup.at, t.cur.at}
+  /\ LET edges == IF DropCurEdge THEN {Key(t.sup)} ELSE {Key(t.sup), Key(t.cur)}
      IN desc' = [desc EXCEPT ![Mem(t.e)] = Remember(desc[Mem(t.e)], edges, t.next)]
   /\ tasks' = tasks \ {t}
   /\ req' = [r \in Requests |->
@@ -241,8 +262,9 @@ RecheckAfter401(r) ==
         ELSE IF latest.at # q.used.at
         THEN /\ tasks' = tasks
              /\ req' = [req EXCEPT ![r] = [q EXCEPT !.phase = "ready", !.supplied = s, !.used = latest]]
-        ELSE /\ StartOrJoin(e, q.used, s)
-             /\ req' = [req EXCEPT ![r] = [q EXCEPT !.phase = "rewait", !.supplied = s, !.wait = q.used.rt]]
+        ELSE LET retryCur == IF latest.rt = NoTok THEN q.used ELSE latest
+             IN /\ StartOrJoin(e, retryCur, s)
+                /\ req' = [req EXCEPT ![r] = [q EXCEPT !.phase = "rewait", !.supplied = s, !.wait = retryCur.rt]]
      /\ ev' = [k |-> "ask", r |-> r]
      /\ UNCHANGED <<host, spent, reused, issued, acctOf, desc>>
 

@@ -161,10 +161,11 @@ export function createSubscriptionAuthorizer(specs, { credentials, onCredentials
   // refresh token twice. Engines that share `memory` share this.
   const { descendants, refreshing, saved } = memory;
   const keyOf = (spec, token) => `${spec.provider}\u0000${token}`;
+  const descendantKey = (spec, value) => keyOf(spec, `${value.accessToken}\u0000${value.refreshToken ?? ""}`);
 
   const remember = (spec, supplied, next) => {
-    if (supplied.accessToken === next.accessToken) return;
-    const key = keyOf(spec, supplied.accessToken);
+    const key = descendantKey(spec, supplied);
+    if (key === descendantKey(spec, next)) return;
     descendants.delete(key);
     descendants.set(key, next);
     if (descendants.size > maxRememberedCredentials) descendants.delete(descendants.keys().next().value);
@@ -194,14 +195,21 @@ export function createSubscriptionAuthorizer(specs, { credentials, onCredentials
       const latest = spec.normalize(await credentials({ provider: spec.provider, sessionId }));
       if (latest.accessToken !== current.accessToken && latest.accessToken !== supplied.accessToken && !needsRefresh(latest, now())) {
         remember(spec, supplied, latest);
-        if (current.accessToken !== supplied.accessToken) remember(spec, current, latest);
+        remember(spec, current, latest);
         savedBy(latest).set(sessionId, Promise.resolve());
         return latest;
       }
+      if (latest.accessToken === current.accessToken && latest.refreshToken && latest.refreshToken !== current.refreshToken && latest.refreshToken !== supplied.refreshToken) current = latest;
     }
-    const next = await spec.refresh(current, { fetch, signal });
+    const onRotated = async (refreshToken) => {
+      const kept = { ...current, refreshToken };
+      remember(spec, supplied, kept);
+      remember(spec, current, kept);
+      await save(spec, kept, sessionId);
+    };
+    const next = await spec.refresh(current, { fetch, signal, onRotated });
     remember(spec, supplied, next);
-    if (current.accessToken !== supplied.accessToken) remember(spec, current, next);
+    remember(spec, current, next);
     await save(spec, next, sessionId);
     return next;
   };
@@ -252,8 +260,9 @@ export function createSubscriptionAuthorizer(specs, { credentials, onCredentials
   const current = async (spec, sessionId, signal) => {
     const supplied = spec.normalize(await credentials({ provider: spec.provider, sessionId }));
     let best = supplied;
-    const seen = new Set([best.accessToken]);
-    for (let next; (next = descendants.get(keyOf(spec, best.accessToken))) && !seen.has(next.accessToken); best = next) seen.add(next.accessToken);
+    let bestKey = descendantKey(spec, best);
+    const seen = new Set([bestKey]);
+    for (let next; (next = descendants.get(bestKey)) && !seen.has((bestKey = descendantKey(spec, next))); best = next) seen.add(bestKey);
     const used = needsRefresh(best, now()) ? await refresh(spec, supplied, best, sessionId, signal) : best;
     if (used !== supplied) await save(spec, used, sessionId);
     return { supplied, used };
@@ -288,7 +297,7 @@ export function createSubscriptionAuthorizer(specs, { credentials, onCredentials
       const latest = await current(spec, sessionId, init.signal);
       const next = latest.used.accessToken !== used.accessToken
         ? latest.used
-        : await refresh(spec, latest.supplied, used, sessionId, init.signal);
+        : await refresh(spec, latest.supplied, latest.used.refreshToken === undefined ? used : latest.used, sessionId, init.signal);
       const resent = await hostFetch(input, withCredentials(spec, endpoint, init, next));
       if (redirectStatus(resent) === 0) return resent;
       return withoutCredentials(resent, next);
