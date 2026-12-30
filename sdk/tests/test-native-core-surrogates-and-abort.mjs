@@ -225,24 +225,33 @@ async function testWellFormedJsonFuzz() {
     "\ud83d\ude00", "\udc00\ud800", "\ud800\ud800\udc00", "\ud800\udc00\udc00",
     "\ud800\ud83d\ude00\udfff", "\ud7ff", "\ue000", "\ufffd",
   ];
-  const properties = {};
-  for (let i = 0; i < 10_000; i += 1) {
-    const suffix = i < edgeValues.length ? edgeValues[i] : randomString();
-    const val = i < edgeValues.length ? edgeValues[(i + 7) % edgeValues.length] : randomString();
-    properties[`k${i}:${suffix}`] = { type: "string", default: val };
-  }
+  const toolCount = 50;
+  const propsPerTool = 200;
+  const toolSpecs = Array.from({ length: toolCount }, (_, t) => {
+    const properties = {};
+    for (let j = 0; j < propsPerTool; j += 1) {
+      const i = t * propsPerTool + j;
+      const suffix = i < edgeValues.length ? edgeValues[i] : randomString();
+      const val = i < edgeValues.length ? edgeValues[(i + 7) % edgeValues.length] : randomString();
+      properties[`k${i}:${suffix}`] = { type: "string", default: val };
+    }
+    return {
+      name: `fuzz_tool_${t}`,
+      description: "bad\udc00 \\udc00",
+      inputSchema: { type: "object", properties },
+    };
+  });
 
   const fake = createFakeRuntime();
   const agent = await createRawEngine({
     runtimeFactory: fake.runtimeFactory,
     apiKey: "fuzz-key",
     model: "test/model",
-    tools: [{
-      name: "fuzz_tool",
-      description: "bad\udc00 \\udc00",
-      inputSchema: { type: "object", properties, toJSON: undefined },
+    tools: toolSpecs.map((spec) => ({
+      ...spec,
+      inputSchema: { ...spec.inputSchema, toJSON: undefined },
       execute: () => "ok",
-    }],
+    })),
   });
   try {
     const initLine = fake.writes[0];
@@ -259,11 +268,7 @@ async function testWellFormedJsonFuzz() {
         protocolVersion: 1,
         clientCapabilities: {
           libfx: {
-            tools: [{
-              name: "fuzz_tool",
-              description: "bad\udc00 \\udc00",
-              inputSchema: { type: "object", properties },
-            }],
+            tools: toolSpecs,
             instructions: "",
           },
         },
