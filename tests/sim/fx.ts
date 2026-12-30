@@ -69,7 +69,7 @@ export class Fx {
       FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_DISABLE_KEYCHAIN: "1", FX_NO_OPEN_BROWSER: "1", FX_TEST_SKIP_ONBOARDING: "1", ...this.setup.env,
     };
     await this.box.write("/box/run/start.sh", `cd /data/ws; env -i ${Object.entries(env).map(([k, v]) => `${k}=${quote(v)}`).join(" ")} /fx/fx ${args}; code=$?; date +%s%3N > /box/run/ended; echo $code > /box/run/code; echo "FX ENDED $code"; sleep 99999\n`);
-    await this.box.run("tmux -f /dev/null new-session -d -s fx -x 120 -y 40 'bash /box/run/start.sh'");
+    await this.box.run("tmux kill-session -t fx 2>/dev/null || true; tmux -f /dev/null new-session -d -s fx -x 120 -y 40 'bash /box/run/start.sh'");
     if (!(await this.shows("❯|>|┃", 60))) throw new Error(`fx did not start:\n${await this.screen()}`);
   }
 

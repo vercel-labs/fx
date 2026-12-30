@@ -131,11 +131,10 @@ export default [
       // Quit and reopen with --resume last to verify replay presentation.
       await fx.type("/quit");
       await fx.box.waitFor("test -e /box/run/ended", 30);
-      await fx.box.run("tmux kill-session -t fx 2>/dev/null || true");
       await fx.open("--resume last");
       await fx.shows("All done.", 30);
 
-      const resumed = (await fx.box.run("tmux capture-pane -p -S - -t fx")).out;
+      const resumed = await fx.screen();
       const lines = resumed.split("\n");
       const bRows = lines.filter((line) => line.includes("run.sh B"));
       const aRows = lines.filter((line) => line.includes("run.sh A"));
