@@ -18638,6 +18638,118 @@ describe("fx ask --json recovery", () => {
   );
 });
 
+describe("fx session --id bidi escaping", () => {
+  test("escapes bidi formatting controls while keeping directional marks and emoji joiners across fixed-seed messages", async () => {
+    const home = createIsolatedTestHome("session-bidi");
+    const ws = mkdtempSync(join(tmpdir(), "fx-session-bidi-ws-"));
+    const traceLog = join(home, "trace.log");
+    const forbidden = ["\u202a", "\u202b", "\u202c", "\u202d", "\u202e", "\u2066", "\u2067", "\u2068", "\u2069"];
+    const replies: string[] = [
+      "safe \u202etxet\u202c \u2066iso\u2069 mark\u200f emoji\u{1f469}\u200d\u{1f4bb} \u0645\u0631\u062d\u0628\u0627 \u05e9\u05dc\u05d5\u05dd",
+    ];
+    let seed = 0x74600022;
+    const next = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed;
+    };
+    const parts = [...forbidden, "\u061c", "\u200e", "\u200f", "\u{1f469}\u200d\u{1f4bb}", "ok", "123"];
+    for (let i = 0; i < 19; i++) {
+      let s = `m${i}_`;
+      for (let j = 0; j < 8; j++) s += parts[next() % parts.length]!;
+      s += forbidden[i % forbidden.length]!;
+      replies.push(s);
+    }
+    const gateway = startFakeGateway(replies.map((r) => fakeGatewayFinalText(r)));
+    try {
+      const env = {
+        HOME: home,
+        FX_SOUND: "0",
+        FX_TRACE_LOG: traceLog,
+        AI_GATEWAY_API_KEY: "test-bidi-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_MODEL: gateway.model,
+      };
+      for (let i = 0; i < replies.length; i++) {
+        const ask = await runFx(["ask", "--json", `p${i} \u202ex`], { cwd: ws, env });
+        expect(ask.code, `i=${i} stderr=${ask.stderr} trace=${traceLog}`).toBe(0);
+        const sid = JSON.parse(ask.stdout).session_id as string;
+        const sess = await runFx(["session", "--id", sid], { cwd: ws, env });
+        expect(sess.code, `i=${i} stderr=${sess.stderr}`).toBe(0);
+        for (const ch of forbidden) {
+          expect(sess.stdout.includes(ch), `i=${i} leaked U+${ch.codePointAt(0)!.toString(16)}`).toBe(false);
+        }
+        expect(sess.stdout, `i=${i}`).toContain("\\u{202e}");
+        if (i === 0) {
+          expect(sess.stdout).toContain("safe \\u{202e}txet\\u{202c} \\u{2066}iso\\u{2069} mark\u200f emoji\u{1f469}\u200d\u{1f4bb}");
+        }
+      }
+    } finally {
+      gateway.stop();
+      rmSync(ws, { recursive: true, force: true });
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
+
+  test("fx ask on a PTY keeps directional-mark entities decoded while leaving &#x202e; literal", async () => {
+    const home = createIsolatedTestHome("ask-bidi-entities");
+    const ws = mkdtempSync(join(tmpdir(), "fx-ask-bidi-entities-ws-"));
+    const ptyDir = join(home, "pty");
+    mkdirSync(ptyDir);
+    const traceLog = join(home, "trace.log");
+    const reply = "safe \u202etxet\u202c html&#x202e;h ent&#x200f;m dec&#8207;k lrm&#x200e;a alm&#x061c;b";
+    const gateway = startFakeGateway([fakeGatewayFinalText(reply)]);
+    let pty: PtySession | null = null;
+    try {
+      pty = await PtySession.launch({
+        bin: FX_BIN,
+        args: ["ask", "--no-save", "--no-color", "hi"],
+        cwd: ws,
+        dir: ptyDir,
+        cols: 120,
+        rows: 30,
+        env: {
+          HOME: home,
+          PATH: "/usr/bin:/bin",
+          TERM: "xterm-256color",
+          FX_SOUND: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_NO_OPEN_BROWSER: "1",
+          FX_TRACE_LOG: traceLog,
+          AI_GATEWAY_API_KEY: "test-bidi-key",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+        },
+      });
+      const exit = await pty.waitForExit(15_000);
+      expect(exit, `trace: ${traceLog} stderr: ${pty.stderr()}`).toEqual({ code: 0, signal: null });
+      await pty.waitForOutput((o) => o.includes("alm"), 5_000);
+      // Strip ANSI CSI/OSC sequences so cursor positioning never splits a token.
+      const shown = pty.output().replace(/\x1b(?:\[[0-9;?]*[A-Za-z]|\][^\x1b\x07]*(?:\x1b\\|\x07))/g, "");
+      const ctx = `trace: ${traceLog} shown: ${JSON.stringify(shown)}`;
+      expect(shown, ctx).toContain("safe \\u{202e}txet\\u{202c}");
+      expect(shown, ctx).toContain("html&#x202e;h");
+      expect(shown, ctx).toContain("ent\u200fm");
+      expect(shown, ctx).toContain("dec\u200fk");
+      expect(shown, ctx).toContain("lrm\u200ea");
+      expect(shown, ctx).toContain("alm\u061cb");
+      expect(shown, ctx).not.toContain("\u202e");
+      expect(shown, ctx).not.toContain("\u202c");
+      for (const literal of ["&#x200f;", "&#8207;", "&#x200e;", "&#x061c;"]) {
+        expect(shown, ctx).not.toContain(literal);
+      }
+    } finally {
+      if (pty) await pty.dispose();
+      gateway.stop();
+      rmSync(ws, { recursive: true, force: true });
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
+});
+
 describe("cli: ask stream events", () => {
   test(
     "fx ask --stream-events emits turn_start, tool_start, tool_end, result in order and keeps --json the same apart from tool call times",

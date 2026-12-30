@@ -1010,7 +1010,7 @@ pub fn isTerminalSafe(raw: []const u8) bool {
 
 /// Returns true when `raw` draws as it is under `appendTerminalSafeText`:
 /// line breaks and tabs are its only control bytes, and the rest is valid
-/// UTF-8 with no C1 control.
+/// UTF-8 with no C1 or bidirectional formatting control.
 pub fn isTerminalSafeText(raw: []const u8) bool {
     var index: usize = 0;
     while (index < raw.len) {
@@ -1029,11 +1029,12 @@ pub fn isTerminalSafeText(raw: []const u8) bool {
 
 /// Appends prose of any number of lines, such as a prompt or a model's reply,
 /// ready to draw: line breaks and tabs stay, a carriage return before a line
-/// break is dropped, and every other control byte, C1 control, and invalid
-/// UTF-8 byte becomes the visible escape `encodeTerminalSafe` writes. Unlike
-/// `appendTerminalSafeLine`, it keeps zero-width joiners, direction marks,
-/// and other invisible format characters, which emoji sequences and some
-/// scripts need.
+/// break is dropped, and every other control byte, C1 control, bidirectional
+/// formatting control (U+202A to U+202E, U+2066 to U+2069), and invalid UTF-8
+/// byte becomes the visible escape `encodeTerminalSafe` writes. Unlike
+/// `appendTerminalSafeLine`, it keeps zero-width joiners, direction marks
+/// (U+061C, U+200E, U+200F), and other invisible format characters that emoji
+/// sequences and some scripts need.
 pub fn appendTerminalSafeText(
     alloc: std.mem.Allocator,
     out: *std.ArrayList(u8),
@@ -1224,14 +1225,86 @@ test "terminal-safe text keeps its lines and tabs and shows every other control 
 
     try std.testing.expect(isTerminalSafeText("one\ttwo\nthree caf\xc3\xa9"));
 
-    // A joined emoji, a zero-width non-joiner, and a right-to-left mark stay.
-    const joined = "team \u{1f469}\u{200d}\u{1f4bb} \u{200c}\u{200f}";
+    // A joined emoji, a zero-width non-joiner, directional marks, and RTL/CJK text stay.
+    const joined = "team \u{1f469}\u{200d}\u{1f4bb} \u{200c}\u{061c}\u{200e}\u{200f} \u{0645}\u{0631}\u{062d}\u{0628}\u{0627} \u{05e9}\u{05dc}\u{05d5}\u{05dd} \u{65e5}\u{672c}\u{8a9e}";
     try std.testing.expect(isTerminalSafeText(joined));
     out.clearRetainingCapacity();
     try appendTerminalSafeText(alloc, &out, joined);
     try std.testing.expectEqualStrings(joined, out.items);
-    for ([_][]const u8{ "a\x1bb", "a\xc2\x9bb", "a\r\nb", "a\x7fb", "a\xffb" }) |raw| {
+    for ([_][]const u8{ "a\x1bb", "a\xc2\x9bb", "a\r\nb", "a\x7fb", "a\xffb", "a\u{202e}b", "a\u{2066}b" }) |raw| {
         try std.testing.expect(!isTerminalSafeText(raw));
+    }
+}
+
+test "terminal-safe text escapes bidirectional formatting controls and keeps directional marks" {
+    const alloc = std.testing.allocator;
+    const raw = "a\u{061c}b\u{200e}\u{200f}c\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}d\u{2066}\u{2067}\u{2068}\u{2069}e";
+    const escaped = "a\u{061c}b\u{200e}\u{200f}c\\u{202a}\\u{202b}\\u{202c}\\u{202d}\\u{202e}d\\u{2066}\\u{2067}\\u{2068}\\u{2069}e";
+    try std.testing.expect(!isTerminalSafeText(raw));
+    for ([_][]const u8{ "\u{202a}", "\u{202b}", "\u{202c}", "\u{202d}", "\u{202e}", "\u{2066}", "\u{2067}", "\u{2068}", "\u{2069}" }) |ctrl| {
+        try std.testing.expect(!isTerminalSafeText(ctrl));
+        try std.testing.expect(!isTerminalSafe(ctrl));
+    }
+    for ([_][]const u8{ "\u{061c}", "\u{200e}", "\u{200f}" }) |mark| {
+        try std.testing.expect(isTerminalSafeText(mark));
+        try std.testing.expect(!isTerminalSafe(mark));
+    }
+    const text = try dupeTerminalSafeText(alloc, raw);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings(escaped, text);
+    try std.testing.expect(isTerminalSafeText(text));
+
+    const line = try alloc.print("{f}", .{terminalSafeTextLine(raw)});
+    defer alloc.free(line);
+    try std.testing.expectEqualStrings(escaped, line);
+
+    const kept = "\u{061b}\u{061c}\u{061d}\u{200b}\u{200c}\u{200d}\u{200e}\u{200f}\u{2010}\u{2029}\u{202f}\u{2065}\u{206a} \u{1f469}\u{200d}\u{1f4bb} \u{0645}\u{0631}\u{062d}\u{0628}\u{0627} \u{05e9}\u{05dc}\u{05d5}\u{05dd}";
+    try std.testing.expect(isTerminalSafeText(kept));
+    const kept_text = try dupeTerminalSafeText(alloc, kept);
+    defer alloc.free(kept_text);
+    try std.testing.expectEqualStrings(kept, kept_text);
+}
+
+test "seeded fuzz appendTerminalSafeText escapes all bidi formatting controls and preserves directional marks" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x7460_f022);
+    const rng = prng.random();
+    const tokens = [_][]const u8{
+        "a",        "Z",        "0",        " ",        "\t",        "\n",
+        "\r\n",     "\r",       "\x1b",     "\u{009b}", "\u{061c}",  "\u{200b}",
+        "\u{200c}", "\u{200d}", "\u{200e}", "\u{200f}", "\u{202a}",  "\u{202b}",
+        "\u{202c}", "\u{202d}", "\u{202e}", "\u{2066}", "\u{2067}",  "\u{2068}",
+        "\u{2069}", "\u{0645}", "\u{05e9}", "\u{65e5}", "\u{1f469}", "&#x202e;",
+        "\xff",
+    };
+    const forbidden = [_][]const u8{
+        "\u{202a}", "\u{202b}", "\u{202c}", "\u{202d}", "\u{202e}",
+        "\u{2066}", "\u{2067}", "\u{2068}", "\u{2069}",
+    };
+
+    for (0..1000) |_| {
+        var raw: std.ArrayList(u8) = .empty;
+        defer raw.deinit(alloc);
+        var has_forbidden = false;
+        const n = rng.intRangeAtMost(usize, 0, 24);
+        for (0..n) |_| {
+            const tok = tokens[rng.uintLessThan(usize, tokens.len)];
+            try raw.appendSlice(alloc, tok);
+            for (forbidden) |f| {
+                if (std.mem.eql(u8, tok, f)) has_forbidden = true;
+            }
+        }
+        if (has_forbidden) try std.testing.expect(!isTerminalSafeText(raw.items));
+        const safe = try dupeTerminalSafeText(alloc, raw.items);
+        defer alloc.free(safe);
+        try std.testing.expect(isTerminalSafeText(safe));
+        for (forbidden) |f| {
+            try std.testing.expect(std.mem.find(u8, safe, f) == null);
+        }
+        // Idempotent: encoding an already terminal-safe string returns it unchanged.
+        const again = try dupeTerminalSafeText(alloc, safe);
+        defer alloc.free(again);
+        try std.testing.expectEqualStrings(safe, again);
     }
 }
 
@@ -3820,7 +3893,7 @@ const TerminalSafeToken = struct {
 };
 
 /// The code points a token writes as an escape: every non-printing one, or
-/// only the C1 controls a terminal acts on.
+/// only the C1 and bidirectional formatting controls a terminal acts on.
 const EscapedCodepoints = enum { non_printing, controls };
 
 fn terminalSafeToken(raw: []const u8, index: usize, buf: *[12]u8) TerminalSafeToken {
@@ -3854,7 +3927,7 @@ fn escapedToken(
     };
     const escape = switch (codepoints) {
         .non_printing => isNonPrintingCodepoint(codepoint),
-        .controls => isC1Control(codepoint),
+        .controls => isC1Control(codepoint) or isBidiFormattingControl(codepoint),
     };
     if (escape) {
         return .{ .source_len = sequence_len, .bytes = writeCodepointEscape(buf, codepoint) };
@@ -3902,6 +3975,15 @@ fn writeCodepointEscape(buf: *[12]u8, codepoint: u21) []const u8 {
 /// controls drops them (`drawnCodepoint`).
 fn isC1Control(codepoint: u21) bool {
     return codepoint >= 0x80 and codepoint <= 0x9f;
+}
+
+/// Unicode bidirectional formatting controls that embed, override, or isolate
+/// text: U+202A to U+202E and U+2066 to U+2069. Ordinary directional marks
+/// (U+061C, U+200E, U+200F) stay outside this set so prose in scripts such as
+/// Arabic and Hebrew keeps them intact.
+pub fn isBidiFormattingControl(codepoint: u21) bool {
+    return (codepoint >= 0x202a and codepoint <= 0x202e) or
+        (codepoint >= 0x2066 and codepoint <= 0x2069);
 }
 
 /// The tags block (U+E0000 to U+E007F) and the supplementary variation
