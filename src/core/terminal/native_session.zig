@@ -2796,7 +2796,9 @@ const Session = struct {
         authorization: terminal_store.Authorization,
     ) contracts.SessionFacts {
         _ = authorization;
-        return self.durable.facts();
+        var facts = self.durable.facts();
+        facts.alternate_screen = self.screen_available and self.engine.saved_normal_screen != null;
+        return facts;
     }
 
     fn signalProcess(self: *Session, signal: contracts.Signal) bool {

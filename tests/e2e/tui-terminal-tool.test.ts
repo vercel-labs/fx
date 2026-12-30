@@ -3183,7 +3183,7 @@ describe("terminal checkpoint combining suffix bounds", () => {
   async function createExitedTtyTemplate() {
     const fixture = createFixture("fx-term-cp-tpl-");
     let ttyId = "";
-    const command = "printf '\\033[0ma\\314\\201\\314\\201\\314\\201\\314\\201\\314\\201\\314\\201\\314\\201\\314\\201'";
+    const command = "printf '\\033[?1049ha\\314\\201\\314\\201\\314\\201\\314\\201\\314\\201\\314\\201\\314\\201\\314\\201'";
     const gateway = startFakeGateway([
       () => ttyRun("cp_tpl_run", command, { yield_time_ms: 0 }),
       async (body) => {

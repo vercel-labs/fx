@@ -2,6 +2,7 @@ const std = @import("std");
 const vercel_protocol = @import("vercel_protocol.zig");
 const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
 const secret = @import("../core/auth/secret.zig");
+const types = @import("../core/shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -37,6 +38,17 @@ pub fn providerRejectedRequestSize(alloc: Allocator, err_body: []const u8) bool 
         }
     }
     return false;
+}
+
+pub noinline fn anthropicRefusal(root: std.json.Value, fallback: *types.RefusalFallback) ?[]const u8 {
+    fallback.* = .allow;
+    const obj = (objectPath(root, &.{ "providerMetadata", "anthropic", "stopDetails" }) orelse return null).object;
+    if (obj.get("category")) |cat| fallback.* = if (cat == .null) .allow else if (cat != .string or cat.string.len > 64) .no_fallback else blk: {
+        for (@as([]const []const u8, &.{ "reasoning_extraction", "general_harms" })) |b| if (@call(.never_inline, std.ascii.eqlIgnoreCase, .{ std.mem.trim(u8, cat.string, " \t\r\n"), b })) break :blk .stop;
+        for (@as([]const []const u8, &.{ "cyber", "bio", "frontier_llm", "cryptanalysis" })) |ok| if (std.mem.eql(u8, cat.string, ok)) break :blk .allow;
+        break :blk .no_fallback;
+    };
+    return if (obj.get("explanation")) |t| if (t == .string and t.string.len <= max_error_body_bytes and std.mem.trim(u8, t.string, " \t\r\n").len > 0) t.string else null else null;
 }
 
 fn objectPath(root: std.json.Value, keys: []const []const u8) ?std.json.Value {
