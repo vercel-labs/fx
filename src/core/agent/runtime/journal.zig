@@ -1493,13 +1493,13 @@ test "a progress that carries only what is new folds into the same turn as one t
 }
 
 fn testDeltaStep(alloc: Allocator, index: usize) !types.ToolExecutionStep {
-    return .{ .assistant = try std.fmt.allocPrint(alloc, "s{d}", .{index}) };
+    return .{ .assistant = try alloc.print("s{d}", .{index}) };
 }
 
 fn testDeltaFile(alloc: Allocator, index: usize) !types.FileEvidence {
     return .{
-        .path = try std.fmt.allocPrint(alloc, "f{d}.txt", .{index}),
-        .tool_call_id = try std.fmt.allocPrint(alloc, "c{d}", .{index}),
+        .path = try alloc.print("f{d}.txt", .{index}),
+        .tool_call_id = try alloc.print("c{d}", .{index}),
         .tool_name = try alloc.dupe(u8, "read_file"),
         .action = .read,
     };
@@ -1507,7 +1507,7 @@ fn testDeltaFile(alloc: Allocator, index: usize) !types.FileEvidence {
 
 fn testDeltaSteering(alloc: Allocator, index: usize, after_steps: usize) !types.PersistedSteering {
     return .{
-        .text = try std.fmt.allocPrint(alloc, "g{d}", .{index}),
+        .text = try alloc.print("g{d}", .{index}),
         .after_tool_step_count = after_steps,
     };
 }
@@ -1623,7 +1623,7 @@ test "random journal progress delta chains fold like one full progress" {
         var files: std.ArrayList(types.FileEvidence) = .empty;
         var steering: std.ArrayList(types.PersistedSteering) = .empty;
 
-        var progress = try testProgress(arena, try std.fmt.allocPrint(arena, "trial-{d}", .{trial}));
+        var progress = try testProgress(arena, try arena.print("trial-{d}", .{trial}));
         var chained_out: std.Io.Writer.Allocating = .init(gpa);
         defer chained_out.deinit();
         try chained_out.writer.writeByte('[');
@@ -1642,7 +1642,7 @@ test "random journal progress delta chains fold like one full progress" {
             progress.execution.tool_steps = steps.items;
             progress.execution.files = files.items;
             progress.execution.steering = steering.items;
-            progress.assistant_source = try std.fmt.allocPrint(arena, "draft-{d}-{d}", .{ trial, idx });
+            progress.assistant_source = try arena.print("draft-{d}-{d}", .{ trial, idx });
             progress.consumed_provider_attempts = @intCast(idx % 4);
 
             if (idx > 0) try chained_out.writer.writeByte(',');
