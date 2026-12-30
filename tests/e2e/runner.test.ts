@@ -4707,7 +4707,7 @@ describe("a placed run's result through the host: the runner's lines pass throug
 
   // The id of the last session a request names: the session the most recent shell result began.
   const lastSessionId = (body: string): string => {
-    const matches = [...body.matchAll(/\\?"session_id\\?"\s*:\s*\\?"([^"\\]+)/g)];
+    const matches = [...body.matchAll(/(?:\\?"session_id\\?"\s*:\s*\\?"|\bsession_id=)([^"\\\s]+)/g)];
     const last = matches.at(-1);
     if (!last) throw new Error("the request names no session");
     return last[1]!;

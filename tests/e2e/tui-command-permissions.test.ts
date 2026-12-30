@@ -6694,10 +6694,13 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
 
       expect(result.code).toBe(0);
       expect(gateway.requests).toHaveLength(2);
-      const encoded = toolResultText(gateway.requests[1].body, "command_1");
-      expect(encoded).toContain("\\u001bname");
-      expect(encoded).toContain("line\\nname");
-      expect(encoded).not.toContain("\x1b");
+      const wire = gateway.requests[1].body;
+      expect(wire).toContain("\\u001bname");
+      expect(wire).toContain("line\\nname");
+      expect(wire).not.toContain("\x1b");
+      const encoded = toolResultText(wire, "command_1");
+      expect(encoded).toContain("\x1bname");
+      expect(encoded).toContain("line\nname");
       expect(encoded).not.toContain("\\x1b");
       expectUserProfileTrace(tracePath);
       expect(existsSync(root.profileMarker)).toBe(true);

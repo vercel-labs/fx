@@ -2568,8 +2568,8 @@ describe("MCP login", () => {
       timeoutMs: 60_000,
     });
     expect(result.code).toBe(0);
-    // What the shell printed comes back inside the tool result's JSON, which writes a quote as \".
-    expect(seen).toContain(`MCP server 'fixture' needs a login: ${REFUSED_SAVED.replaceAll('"', '\\"')}`);
+    // Plain-header shell output returns the printed text verbatim without JSON quote escaping.
+    expect(seen).toContain(`MCP server 'fixture' needs a login: ${REFUSED_SAVED}`);
     expect(seen).not.toContain(ACCESS_INITIAL);
   }, 90_000);
 
