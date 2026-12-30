@@ -2036,7 +2036,7 @@ pub fn attemptProjectMcpMutation(
 }
 
 /// Like attemptProjectMcpMutation, for callers and tests with an explicit home.
-fn attemptProjectMcpMutationInHome(
+pub noinline fn attemptProjectMcpMutationInHome(
     alloc: Allocator,
     home: []const u8,
     workspace_root: []const u8,
@@ -7185,13 +7185,15 @@ test "attemptProjectMcpMutationInHome approve_all saves enableAllProjectMcpServe
     defer rejected.deinit(alloc);
     try std.testing.expect(rejected == .outcome);
 
-    var approved = attemptProjectMcpMutationInHome(alloc, home, workspace, .approve_all);
+    var approved = attemptProjectMcpMutationInHome(alloc, home, workspace, .{ .approve_all = &.{ "docs\t0123456789abcdef", "blocked\tfedcba9876543211" } });
     defer approved.deinit(alloc);
     try std.testing.expect(approved == .outcome);
 
     var loaded = try loadProjectMcpChoicesFromHome(alloc, home, workspace);
     defer loaded.deinit(alloc);
-    try std.testing.expect(loaded.choices.enable_all);
+    try std.testing.expect(!loaded.choices.enable_all);
+    try std.testing.expectEqual(@as(usize, 1), loaded.choices.approved.len);
+    try std.testing.expectEqualStrings("docs\t0123456789abcdef", loaded.choices.approved[0]);
     try std.testing.expectEqual(@as(usize, 1), loaded.choices.rejected.len);
     try std.testing.expectEqualStrings("blocked", loaded.choices.rejected[0]);
 
@@ -7205,7 +7207,7 @@ test "attemptProjectMcpMutationInHome approve_all saves enableAllProjectMcpServe
     defer parsed.deinit();
     const workspaces = parsed.value.object.get("workspaces").?.object;
     const entry = workspaces.get(workspace).?.object;
-    try std.testing.expectEqual(true, entry.get(project_config.enable_all_key).?.bool);
+    try std.testing.expect(entry.get(project_config.enable_all_key) == null);
 }
 
 test "a failed project MCP save says which path failed: fx's folder, the save's lock, or the settings file" {
@@ -7231,7 +7233,7 @@ test "a failed project MCP save says which path failed: fx's folder, the save's 
 fn expectProjectMcpSaveFails(alloc: Allocator, dir: std.Io.Dir, home_name: []const u8, workspace: []const u8, path: settings_store.SavePath) !void {
     const home = try io_mod.dirRealpathAlloc(alloc, dir, home_name);
     defer alloc.free(home);
-    var attempt = attemptProjectMcpMutationInHome(alloc, home, workspace, .approve_all);
+    var attempt = attemptProjectMcpMutationInHome(alloc, home, workspace, .{ .approve_all = &.{"docs\t0123456789abcdef"} });
     defer attempt.deinit(alloc);
     try std.testing.expect(attempt == .failure);
     try std.testing.expectEqual(@as(?settings_store.SavePath, path), attempt.failure.path);
@@ -7249,7 +7251,7 @@ test "attemptProjectMcpMutationInHome revoke_all takes back approve_all, and an 
     defer alloc.free(workspace);
 
     // `fx hook trust` with no per-server choice leaves the folder's entry as the flag alone.
-    var approved = attemptProjectMcpMutationInHome(alloc, home, workspace, .approve_all);
+    var approved = attemptProjectMcpMutationInHome(alloc, home, workspace, .{ .approve_all = &.{"docs\t0123456789abcdef"} });
     defer approved.deinit(alloc);
     try std.testing.expect(approved == .outcome);
 
@@ -7277,7 +7279,7 @@ test "attemptProjectMcpMutationInHome revoke_all takes back approve_all, and an 
     defer again.deinit(alloc);
     try std.testing.expect(again == .outcome);
     try std.testing.expect(again.outcome == .unchanged);
-    var trusted_again = attemptProjectMcpMutationInHome(alloc, home, workspace, .approve_all);
+    var trusted_again = attemptProjectMcpMutationInHome(alloc, home, workspace, .{ .approve_all = &.{"docs\t0123456789abcdef"} });
     defer trusted_again.deinit(alloc);
     try std.testing.expect(trusted_again == .outcome);
 }

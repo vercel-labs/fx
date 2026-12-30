@@ -12,7 +12,7 @@ export default [{
     await fx.open();
     await fx.type("Start the check.");
     check.way("the slow command started", await fx.box.waitFor("test -e /data/ws/ready", 30));
-    await fx.box.run("tmux send-keys -t fx -l '/new'; sleep 0.3; tmux send-keys -t fx Enter Escape");
+    await fx.typeThen("/new", "Escape");
     // Wait without stepping the box clock so Esc fires inside the SIGTERM grace window.
     check.way("the first turn ended", await fx.box.waitFor("grep -qF 'event=prompt_finish ' /box/run/trace", 15));
     await fx.type("Are you still there?");

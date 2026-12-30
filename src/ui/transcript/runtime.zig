@@ -16,6 +16,7 @@ const io_mod = @import("../../core/shared/io.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const activity_status = @import("../../core/output/activity_status.zig");
 const activity_runtime = @import("../../core/output/activity_runtime.zig");
+const turn_clock = @import("../../core/output/turn_clock.zig");
 const transcript_release = @import("../../core/output/transcript_release.zig");
 const transcript_presentation = @import("../../core/output/transcript_presentation.zig");
 const full_transcript_page = @import("../../core/output/full_transcript_page.zig");
@@ -68,6 +69,38 @@ pub const AssistantTurnSegments = transcript_blocks.AssistantTurnSegments;
 pub const RawEntryClass = transcript_blocks.RawEntryClass;
 pub const TranscriptEntry = transcript_blocks.TranscriptEntry;
 pub const TranscriptPreparationSource = source_preparation.TranscriptPreparationSource;
+
+const PendingTurnSummary = struct {
+    summary: types.TurnSummary = .{},
+    recap: transcript_blocks.TurnRecap = .empty,
+    awaiting_monitor_restore: bool = false,
+
+    pub fn deinit(self: *PendingTurnSummary, alloc: Allocator) void {
+        switch (self.recap) {
+            .text => |text| alloc.free(text),
+            .uncomputed, .empty => {},
+        }
+        self.* = .{};
+    }
+
+    pub fn format(self: PendingTurnSummary, buf: []u8) []const u8 {
+        var line_buf: [128]u8 = undefined;
+        const line = std.mem.trimStart(u8, formatTurnSummaryLine(&line_buf, self.summary), " ");
+        var out: std.Io.Writer = .fixed(buf);
+        if (self.recap == .text) {
+            out.writeAll(self.recap.text) catch {
+                out.end = 0;
+                out.writeAll(line) catch return "";
+                return out.buffered();
+            };
+        }
+        const saved = out.end;
+        out.writeAll(line) catch {
+            out.end = saved;
+        };
+        return out.buffered();
+    }
+};
 
 pub const ResizeObservationPhase = enum {
     live,
@@ -1697,9 +1730,9 @@ test "appendTurnSummaryEntry leaves terminal route status visible" {
         .token_progress = .{ .input_tokens = 10_000, .output_tokens = 5_000 },
     });
 
-    switch (runtime.activityProjection()) {
+    switch (runtime.worker_status_state().projection() orelse .none) {
         .turn_thinking => |thinking| try std.testing.expectEqualStrings("⚠ blocked · content filter", thinking.label),
-        .none, .tool_slot => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
     try std.testing.expect(std.mem.find(u8, runtime.notebook.entries.items[0].raw_bytes.bytes, "  2m 10s (↑10k ↓5k)") != null);
 }
@@ -7199,6 +7232,7 @@ const transcript_slot_fields = [_][:0]const u8{
     "transcript_archive",
     "transcript_archive_generation",
     "transcript_archive_prewarm_spent",
+    "pending_turn_summary",
 };
 
 /// Every other field belongs to the physical screen and stays put when a slot
@@ -7269,7 +7303,8 @@ const transcript_screen_fields = [_][:0]const u8{
     "footer_reserved_base_rows",
     "command_output_render",
     "shimmer_active",
-    "shimmer_is_overlay",
+    "live_row_beat_clock",
+    "suppress_idle_wait",
     "loading_marker_active",
     "paint_trace",
     "last_paint_bottom_reserved_rows",
@@ -7476,7 +7511,7 @@ pub const TranscriptRuntime = struct {
     has_committed_frame: bool = false,
     committed_frame_layout: render_engine.frame_layout.CommittedLayoutSnapshot = .{},
     /// Number of rows from the last committed primary frame's cursor row up to
-    /// its earliest transient row (`activity_row`, `tool_activity_row`, or
+    /// its earliest transient row (`activity_row` or
     /// footer top). Retained across resize invalidation (`footer_viewport.has_frame
     /// = false`) so unanchored exit cleanup erases stale activity rows without
     /// touching completed conversation lines above (UI-7.1, RULES A4).
@@ -7635,7 +7670,9 @@ pub const TranscriptRuntime = struct {
     footer_reserved_base_rows: u16 = 3,
     command_output_render: CommandOutputRenderPolicy = .{},
     shimmer_active: bool = false,
-    shimmer_is_overlay: bool = false,
+    live_row_beat_clock: ?turn_clock.Marks = null,
+    suppress_idle_wait: bool = false,
+    pending_turn_summary: ?PendingTurnSummary = null,
     /// The last committed footer showed a loading marker, which needs frames.
     loading_marker_active: bool = false,
     paint_trace: PaintTraceState = .{},
@@ -7765,6 +7802,8 @@ pub const TranscriptRuntime = struct {
         self.full_transcript_window_load.deinit();
         self.full_transcript_page_load.deinit();
         self.discardInstalledFullTranscriptPage();
+        if (self.pending_turn_summary) |*pending| pending.deinit(alloc);
+        self.pending_turn_summary = null;
         self.notebook.compact_transcript_source_cache.deinit(alloc);
         self.frozen_prefix.deinit();
         self.notebook.derived.deinit();
@@ -8412,29 +8451,6 @@ pub const TranscriptRuntime = struct {
         try self.syncTranscriptWindow(alloc);
     }
 
-    pub fn activityProjection(
-        self: *const TranscriptRuntime,
-    ) activity_runtime.ActivityProjection {
-        if (self.notebook.worker_status.projection()) |projection| return projection;
-        const record = self.notebook.lifecycle_state.focusedRecord() orelse {
-            return .none;
-        };
-        const label = transcript_store.toolStatusEntryLabel(self, record.entry_id) orelse {
-            debug_trace.logf(
-                "ui_activity",
-                "focused lifecycle missing transcript entry turn_id={d} entry_id={d}",
-                .{ record.id.turn_id, record.entry_id },
-            );
-            return .none;
-        };
-        return .{ .tool_slot = .{
-            .entry_id = record.entry_id,
-            .fallback_label = label,
-            .active = record.phase != .terminal,
-            .kind = record.activity_kind,
-        } };
-    }
-
     pub fn worker_status_state(self: *TranscriptRuntime) *worker_status.State {
         return &self.notebook.worker_status;
     }
@@ -8647,7 +8663,7 @@ pub const TranscriptRuntime = struct {
             const previous = self.committed_frame_layout;
             if (self.terminal_dimensions_invalid or self.terminal_reset_pending or
                 self.pending_resize_observation != null or self.render_requests.resizeLifecyclePending() or
-                self.render_requests.blocksFrameCommit() or self.fullTranscriptActive() or self.shimmer_is_overlay or
+                self.render_requests.blocksFrameCommit() or self.fullTranscriptActive() or self.transcript_band_dirty or
                 previous.layout_id == 0 or previous.layout_id != anchor.layout_id or
                 previous.terminal_cols != self.layout.cols or previous.terminal_rows != self.layout.rows or
                 shadow.cols != self.layout.cols or shadow.rows != self.layout.rows or
@@ -8705,7 +8721,7 @@ pub const TranscriptRuntime = struct {
                 .hint = terminal_rows,
                 .total_rows = 0,
             },
-            .activity = .none,
+            .activity = null,
             .preserved_band = empty(.preserved_shell),
             .transcript_band = empty(.transcript),
             .blank_band = .{ .top = 1, .bottom = terminal_rows, .owner = .gap },
@@ -8738,6 +8754,8 @@ pub const TranscriptRuntime = struct {
     }
 
     pub fn clearTranscript(self: *TranscriptRuntime, alloc: Allocator) void {
+        if (self.pending_turn_summary) |*pending| pending.deinit(alloc);
+        self.pending_turn_summary = null;
         self.resume_committed_history = null;
         if (self.pending_session_scrollback_handoff) |pending| {
             debug_trace.logf("scroll", "session_scrollback_handoff_discard remaining_rows={d} reason=transcript_clear", .{pending.remaining_rows});
@@ -10651,19 +10669,55 @@ pub const TranscriptRuntime = struct {
     }
 
     pub fn appendTurnSummaryEntry(self: *TranscriptRuntime, alloc: Allocator, summary: types.TurnSummary) !u32 {
+        var turn_recap = try tool_group_projection.computeTurnRecap(alloc, self.notebook.entries.items, self.notebook.tool_details.items);
+        errdefer switch (turn_recap) {
+            .text => |text| alloc.free(text),
+            .uncomputed, .empty => {},
+        };
+        var committed = false;
+        return self.appendTurnSummaryEntryWithRecap(alloc, summary, &turn_recap, &committed);
+    }
+
+    pub fn appendTurnEndMark(self: *TranscriptRuntime, alloc: Allocator, at_ms: i64) !void {
+        const bytes = try alloc.dupe(u8, "\n");
+        errdefer alloc.free(bytes);
+        const entry_id = try transcript_store.appendRawBytesEntryClassifiedAt(self, alloc, bytes, .turn_summary, at_ms);
+        _ = self.hideEntryInline(entry_id);
+        self.markTranscriptContentDirtyFrom(entry_id);
+    }
+
+    pub fn holdTurnSummary(self: *TranscriptRuntime, alloc: Allocator, summary: types.TurnSummary, awaiting_monitor_restore: bool) !void {
+        _ = try self.flushPendingTurnSummary(alloc);
+        const recap = try tool_group_projection.computeTurnRecap(alloc, self.notebook.entries.items, self.notebook.tool_details.items);
+        var stored = false;
+        errdefer if (!stored) switch (recap) {
+            .text => |text| alloc.free(text),
+            .uncomputed, .empty => {},
+        };
+        const at_ms = if (summary.completed_at_ms > 0) summary.completed_at_ms else io_mod.milliTimestamp();
+        try self.appendTurnEndMark(alloc, at_ms);
+        self.pending_turn_summary = .{ .summary = summary, .recap = recap, .awaiting_monitor_restore = awaiting_monitor_restore };
+        stored = true;
+        self.render_requests.request(.footer);
+        try self.syncTranscriptWindow(alloc);
+    }
+
+    pub fn flushPendingTurnSummary(self: *TranscriptRuntime, alloc: Allocator) !bool {
+        var pending = self.pending_turn_summary orelse return false;
+        self.pending_turn_summary = null;
+        var committed = false;
+        errdefer if (!committed) {
+            self.pending_turn_summary = pending;
+        };
+        _ = try self.appendTurnSummaryEntryWithRecap(alloc, pending.summary, &pending.recap, &committed);
+        return true;
+    }
+
+    fn appendTurnSummaryEntryWithRecap(self: *TranscriptRuntime, alloc: Allocator, summary: types.TurnSummary, turn_recap: *transcript_blocks.TurnRecap, committed: *bool) !u32 {
         var line_buf: [128]u8 = undefined;
         const line = formatTurnSummaryLine(&line_buf, summary);
         const entry = try alloc.print("{s}{s}{s}\n", .{ ui_render.dim_style, line, ui_render.reset_style });
-        const turn_recap = tool_group_projection.computeTurnRecap(
-            alloc,
-            self.notebook.entries.items,
-            self.notebook.tool_details.items,
-        ) catch |err| {
-            alloc.free(entry);
-            return err;
-        };
-        // The notebook owns `entry` and `turn_recap` once the append succeeds,
-        // so only a failed append frees them here.
+        // The notebook owns `entry` and `turn_recap` once the append succeeds.
         const entry_id = transcript_store.appendRawBytesEntryClassifiedAt(
             self,
             alloc,
@@ -10671,14 +10725,12 @@ pub const TranscriptRuntime = struct {
             .turn_summary,
             if (summary.completed_at_ms > 0) summary.completed_at_ms else io_mod.milliTimestamp(),
         ) catch |err| {
-            switch (turn_recap) {
-                .text => |text| alloc.free(text),
-                .uncomputed, .empty => {},
-            }
             alloc.free(entry);
             return err;
         };
-        self.notebook.entries.items[self.notebook.entries.items.len - 1].raw_bytes.turn_recap = turn_recap;
+        transcript_store.setLastTurnRecap(self, turn_recap.*);
+        turn_recap.* = .empty;
+        committed.* = true;
         derived.noteAt(&self.notebook, self.notebook.entries.items.len - 1);
         self.shrinkSpareEntriesCapacity(alloc);
         self.markTranscriptContentDirtyFrom(entry_id);
@@ -12302,7 +12354,7 @@ pub const TranscriptRuntime = struct {
 
     pub fn forgetShimmer(self: *TranscriptRuntime) void {
         self.shimmer_active = false;
-        self.shimmer_is_overlay = false;
+        self.live_row_beat_clock = null;
     }
 
     pub fn transcriptCommitDiagnostic(self: *const TranscriptRuntime) TranscriptCommitDiagnostic {
@@ -14801,7 +14853,7 @@ pub const TranscriptRuntime = struct {
         first_row: u32 = 0,
         run: u16 = 0,
         area_top: u16 = 0,
-        /// The run covers the whole view the stable anchor committed.
+        /// The target flow extends the stable anchor and the run covers its whole view.
         view_shown: bool = false,
 
         /// The first row a clear before the frame's scroll may erase: the
@@ -14832,10 +14884,10 @@ pub const TranscriptRuntime = struct {
             .invalid => return .{},
             .stable => |anchor| {
                 const committed = self.committed_frame_layout.transcript_area;
-                // An empty area shows a view of no rows.
-                if (committed.isEmpty()) return .{ .view_shown = true };
-                const first = committedProjectionVisualOffset(anchor);
                 const extends = flowStartsWith(target_flow, prepared.flow_prefix, anchor.flow, anchor.flow_prefix);
+                // An empty area shows a view of no rows, so `view_shown` holds only when extending the anchor.
+                if (committed.isEmpty()) return .{ .view_shown = extends };
+                const first = committedProjectionVisualOffset(anchor);
                 const flow = if (extends) anchor.flow else target_flow;
                 const flow_prefix = if (extends) anchor.flow_prefix else prepared.flow_prefix;
                 const total = if (extends) anchor.total_visual_rows else prepared.sourceTotalVisualRows();
@@ -14844,7 +14896,7 @@ pub const TranscriptRuntime = struct {
                     .first_row = first,
                     .run = run,
                     .area_top = committed.top,
-                    .view_shown = run >= projectionVisualRowsInArea(total, first, committed),
+                    .view_shown = extends and run >= projectionVisualRowsInArea(total, first, committed),
                 };
             },
             .recovering => |receipt| {
@@ -15563,13 +15615,16 @@ pub const TranscriptRuntime = struct {
         return endpoint;
     }
 
-    /// `view_shown` is the frame's `FrameProof.view_shown`: whether the
-    /// shadow shows the stable anchor's whole view when the frame starts.
+    /// `view_shown` is the frame's `FrameProof.view_shown`: whether the target
+    /// flow extended the stable anchor and the shadow showed its whole view.
+    /// Keeps `.flow_len` only while final `target_flow` matches those bytes.
     fn materializedEndpointWithoutAppend(
         self: *const TranscriptRuntime,
         view_shown: bool,
         document_append: render_engine.frame_scroll_plan.FrameDocumentAppend,
         planned: MaterializedEndpoint,
+        target_flow: []const u8,
+        target_flow_prefix: source_preparation.FlowPrefixIdentity,
     ) MaterializedEndpoint {
         return switch (self.transcript_commit_state) {
             .stable => |anchor| .{
@@ -15579,12 +15634,22 @@ pub const TranscriptRuntime = struct {
                     committedProjectionVisualOffset(anchor),
                     self.committed_frame_layout.transcript_area,
                 ),
-                .flow_len = if (view_shown) anchor.flow.len else null,
+                .flow_len = if (view_shown and flowStartsWith(target_flow, target_flow_prefix, anchor.flow, anchor.flow_prefix))
+                    anchor.flow.len
+                else
+                    null,
             },
             .recovering => |receipt| .{
                 .visual_offset = receipt.materialized_visual_offset,
                 .visual_rows = receipt.materialized_visual_rows,
-                .flow_len = receipt.materialized_flow_len,
+                .flow_len = if (receipt.materialized_flow_len) |len|
+                    if (len <= target_flow.len and len <= receipt.flow.len and
+                        flowBytesEqlPrefix(target_flow, target_flow_prefix, receipt.flow, receipt.flow_prefix, len))
+                        len
+                    else
+                        null
+                else
+                    null,
             },
             .invalid => if (document_append.isEmpty()) planned else .{
                 .visual_offset = 0,
@@ -15660,7 +15725,6 @@ pub const TranscriptRuntime = struct {
             scroll_plan,
             scroll_facts,
             destructive_invalidation,
-            false,
         );
     }
 
@@ -15674,7 +15738,6 @@ pub const TranscriptRuntime = struct {
         scroll_plan: render_engine.frame_scroll_plan.FrameScrollPlan,
         scroll_facts: TranscriptScrollFacts,
         destructive_invalidation: bool,
-        _: bool,
     ) !ResolvedTranscriptTarget {
         const target_area = target_layout.transcript_area;
         if (target_area.isEmpty() != projection_area.isEmpty() or
@@ -16318,6 +16381,8 @@ pub const TranscriptRuntime = struct {
                 proof.view_shown,
                 document_append,
                 materialized,
+                target_flow,
+                target_flow_prefix,
             ),
             .cursor_row = target.cursor_row,
             .cursor_col = target.cursor_col,
@@ -16606,6 +16671,7 @@ pub const TranscriptRuntime = struct {
                 },
                 .invalid, .stable => 0,
             };
+            if (comptime @import("builtin").optimize == .debug) if (recovery.materialized_flow_len) |len| std.debug.assert(len <= transition.target_flow.len);
             self.transcript_commit_state = .{
                 .recovering = .{
                     .accepted_visual_offset = recovery.accepted_visual_offset,
@@ -16930,6 +16996,12 @@ pub const TranscriptRuntime = struct {
     }
 
     pub const cancelling_label = "Cancelling\u{2026}";
+
+    /// Whether the transcript already shows that turn `turn_id` was cancelled
+    /// (`ToolActivityState.cancelShown`).
+    pub fn cancelShown(self: *const TranscriptRuntime, turn_id: u64) bool {
+        return self.notebook.lifecycle_state.cancelShown(turn_id);
+    }
 
     /// Says "Cancelled" for a cancel whose turn's running rows said
     /// "Cancelling…", once the cancel is kept: on each row that still runs,
@@ -17259,9 +17331,6 @@ pub const TranscriptRuntime = struct {
         }
         if (self.committed_frame_layout.activity_row) |act_row| {
             if (act_row > 0) row = @min(row, act_row);
-        }
-        if (self.committed_frame_layout.tool_activity_row) |tool_row| {
-            if (tool_row > 0) row = @min(row, tool_row);
         }
         self.last_primary_cursor_to_cleanup_rows = anchor_cursor -| @max(@as(u16, 1), row);
     }
@@ -19418,6 +19487,8 @@ test "resume recovery selects a safe materialized endpoint for every outcome" {
             false,
             document_append,
             planned,
+            &target_flow,
+            .{},
         ),
         .cursor_row = 3,
         .cursor_col = 1,
@@ -19484,6 +19555,8 @@ test "resume recovery selects a safe materialized endpoint for every outcome" {
         false,
         .{},
         planned,
+        &target_flow,
+        .{},
     );
     const absent = resolveTranscriptRecoveryCommit(&runtime, &transition, result, commit);
     try std.testing.expectEqual(@as(u32, 1), absent.materialized_visual_offset);
@@ -19495,7 +19568,7 @@ test "resume recovery selects a safe materialized endpoint for every outcome" {
     // append with no end known. One cut inside its document resumes from
     // before its append with the end it started from.
     transition.document_append = .{ .bytes = "first\n", .start_row = 2, .start_col = 3, .clear = .{ .rows = 4 } };
-    transition.materialized_without_append = runtime.materializedEndpointWithoutAppend(false, transition.document_append, planned);
+    transition.materialized_without_append = runtime.materializedEndpointWithoutAppend(false, transition.document_append, planned, &target_flow, .{});
     try std.testing.expect(transition.materialized_without_append.flow_len != null);
     var clear_cut = result;
     clear_cut.cut = .document_clear;
@@ -19513,9 +19586,999 @@ test "resume recovery selects a safe materialized endpoint for every outcome" {
     // An append with no band clear cut in its leading move erased no row
     // either, so it keeps that end too.
     transition.document_append = .{ .bytes = "first\n", .start_row = 2, .start_col = 3 };
-    transition.materialized_without_append = runtime.materializedEndpointWithoutAppend(false, transition.document_append, planned);
+    transition.materialized_without_append = runtime.materializedEndpointWithoutAppend(false, transition.document_append, planned, &target_flow, .{});
     try std.testing.expect(transition.materialized_without_append.flow_len != null);
     try std.testing.expectEqualDeep(transition.materialized_without_append, resolveRecoveryMaterializedEndpoint(&transition, clear_cut, commit));
+}
+
+const FrameProofShrinkTest = struct {
+    const shrink_repro_anchor_flow = "row-0\nrow-1\n" ++
+        "preview-line\npreview-line\npreview-line\npreview-line\npreview-line\n" ++
+        "preview-line\npreview-line\npreview-line\npreview-line\npreview-line\n";
+    const shrink_repro_target_flow = "row-0\nrow-1\n";
+
+    fn prepareIndexedSourceWithEntryForTest(
+        alloc: Allocator,
+        bytes: []const u8,
+        cols: u16,
+        entry_id: u32,
+    ) !TranscriptPreparationSource {
+        var source = try source_preparation.prepareIndexedFullTranscriptWindowSourceInterruptible(
+            alloc,
+            try alloc.dupe(u8, bytes),
+            cols,
+            null,
+        );
+        errdefer source.deinit(alloc);
+        const lines = try alloc.alloc(transcript_blocks.LineProvenance, source.hard_line_starts.len);
+        @memset(lines, .{ .entry = .{ .entry_id = entry_id, .entry_class = .unknown_raw } });
+        source.line_provenance = lines;
+        return source;
+    }
+
+    fn solveFrameLayoutForTest(
+        layout: Layout,
+        footer_rows_count: u16,
+        preview: render_engine.frame_layout.TranscriptFlowPreview,
+    ) render_engine.frame_layout.FrameLayout {
+        const activity = render_engine.paint_plan.LiveBand{
+            .gap_above = 0,
+            .gap_below = 0,
+        };
+        return render_engine.frame_layout.solve(.{
+            .terminal = layout,
+            .owned_top = 1,
+            .footer = .{
+                .natural_rows = footer_rows_count,
+                .min_rows = footer_rows_count,
+                .max_rows = footer_rows_count,
+            },
+            .transcript = preview,
+            .activity = activity,
+        });
+    }
+
+    fn paintPlanForSolvedLayoutForTest(
+        layout: Layout,
+        candidate: render_engine.frame_layout.FrameLayout,
+        resolved: TranscriptRuntime.ResolvedTranscriptTarget,
+    ) render_engine.paint_plan.PaintPlan {
+        const activity = render_engine.paint_plan.LiveBand{
+            .gap_above = 0,
+            .gap_below = 0,
+        };
+        const footer_rows = render_engine.footer_layout.resolve(.{
+            .footer_top_for_extra = candidate.footer_area.top,
+            .terminal_rows = layout.rows,
+            .activity_offset = 0,
+            .extra_input_rows = 0,
+            .input_extra = 0,
+            .composer_top_chrome_rows = 0,
+            .picker_rows = 0,
+            .banner_active = false,
+        });
+        return candidate.toPaintPlan(.{
+            .footer_rows = footer_rows,
+            .viewport = resolved.selection(),
+            .activity = candidate.placeActivity(activity),
+            .cursor_target = .{
+                .row = resolved.cursorRow(),
+                .col = resolved.cursorCol(),
+                .visible = true,
+            },
+        });
+    }
+
+    fn rebaseRecoveringWithRewriteForTest(
+        runtime: *TranscriptRuntime,
+        alloc: Allocator,
+        cols: u16,
+        rewritten: []const u8,
+    ) !void {
+        if (runtime.transcript_commit_state != .recovering) return;
+        var before = (try runtime.prepareCommittedRetentionSource(alloc)) orelse return;
+        defer before.deinit(alloc);
+        var after = try prepareIndexedSourceWithEntryForTest(alloc, rewritten, cols, 1);
+        defer after.deinit(alloc);
+        var mapping = try source_preparation.RetentionRebase.init(alloc, &before, &after);
+        defer mapping.deinit(alloc);
+        try runtime.rebaseRetainedTranscript(alloc, mapping, .{});
+    }
+
+    fn installStableAnchorForTest(
+        runtime: *TranscriptRuntime,
+        alloc: Allocator,
+        committed: render_engine.frame_layout.CommittedLayoutSnapshot,
+        anchor_flow: []const u8,
+        first_row: u32,
+    ) !void {
+        var anchor_source = try prepareIndexedSourceWithEntryForTest(alloc, anchor_flow, runtime.layout.cols, 1);
+        defer anchor_source.deinit(alloc);
+        const total_rows: u32 = if (anchor_source.transcript_visual_row_offsets.len > 0)
+            anchor_source.transcript_visual_row_offsets[anchor_source.transcript_visual_row_offsets.len - 1]
+        else
+            0;
+        const min_first: u32 = if (committed.transcript_area.isEmpty())
+            0
+        else
+            total_rows -| committed.transcript_area.height();
+        const clamped_first = @max(min_first, @min(first_row, total_rows));
+        var metrics: Metrics = .{};
+        const area = if (committed.transcript_area.isEmpty())
+            render_engine.frame_layout.FrameRect{ .top = 1, .bottom = 1 }
+        else
+            committed.transcript_area;
+        var prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForArea(alloc, &metrics, &anchor_source, area);
+        defer prepared.deinit(alloc);
+        if (!committed.transcript_area.isEmpty()) {
+            var projection_layout = runtime.layout;
+            projection_layout.content_bottom = committed.transcript_area.bottom;
+            try transcript_painter.reprojectPreparedTranscriptForVisualOffset(
+                alloc,
+                projection_layout,
+                &prepared,
+                committed.transcript_area,
+                clamped_first,
+            );
+        }
+        var selection = prepared.selection;
+        if (committed.transcript_area.isEmpty()) {
+            selection = .{
+                .top_row = 1,
+                .bottom_row = 0,
+                .start_line = 0,
+                .partial_skip_rows = 0,
+                .line_count = 0,
+                .last_visible_row = 0,
+            };
+        }
+        runtime.committed_frame_layout = committed;
+        runtime.transcript_commit_state.deinit(alloc);
+        runtime.transcript_commit_state = .{ .stable = .{
+            .normal_buffer_recovery_pending = false,
+            .history_catchup_pending = false,
+            .selection = selection,
+            .visual_offset = clamped_first,
+            .history_visual_offset = clamped_first,
+            .total_visual_rows = total_rows,
+            .flow = try alloc.dupe(u8, anchor_flow),
+            .cursor_row = @min(runtime.layout.rows, @max(@as(u16, 1), prepared.cursor.cursor_row)),
+            .cursor_col = @min(runtime.layout.cols, @max(@as(u16, 1), prepared.cursor.cursor_col)),
+            .occupied_last_row = if (committed.transcript_area.isEmpty()) 0 else selection.last_visible_row,
+            .occupied_last_row_blank = false,
+            .layout_id = committed.layout_id,
+        } };
+        runtime.transcript_commit_state.stable.retention_identity.lines = try alloc.dupe(
+            transcript_blocks.LineProvenance,
+            anchor_source.line_provenance,
+        );
+        if (!committed.transcript_area.isEmpty()) {
+            try paintFlowRowsIntoShadowForTest(runtime, anchor_flow, clamped_first, committed.transcript_area);
+        } else {
+            try runtime.enableShadowVt(alloc);
+        }
+    }
+};
+
+test "frame proof shrink and truncation recovery endpoints" {
+    const H = struct {
+        const GeometryShrinkCaseForTest = struct {
+            name: []const u8,
+            empty_committed: bool,
+            first_row: u32,
+            target_flow: []const u8,
+            rewritten_flow: []const u8,
+            check_run: ?u16,
+        };
+
+        fn checkGeometryRebaseShrinkCaseForTest(tc: GeometryShrinkCaseForTest) !void {
+            const alloc = std.testing.allocator;
+            const layout: Layout = .{
+                .rows = 20,
+                .cols = 80,
+                .content_bottom = 16,
+                .divider_top_row = 17,
+                .input_row = 18,
+            };
+            errdefer std.debug.print("case={s}\n", .{tc.name});
+            var runtime = TranscriptRuntime{ .layout = layout, .owned_top_row = 1, .viewport_top_row = 1 };
+            defer runtime.deinit(alloc);
+            var committed = render_engine.frame_layout.CommittedLayoutSnapshot.fromLayout(
+                FrameProofShrinkTest.solveFrameLayoutForTest(layout, if (tc.empty_committed) layout.rows else if (tc.first_row > 0) 12 else 4, .{ .natural_visual_rows = 12 }),
+            );
+            if (tc.empty_committed) committed.transcript_area = render_engine.frame_layout.FrameRect.empty();
+            try FrameProofShrinkTest.installStableAnchorForTest(&runtime, alloc, committed, FrameProofShrinkTest.shrink_repro_anchor_flow, tc.first_row);
+
+            var source = try FrameProofShrinkTest.prepareIndexedSourceWithEntryForTest(alloc, tc.target_flow, layout.cols, 1);
+            defer source.deinit(alloc);
+            const candidate = FrameProofShrinkTest.solveFrameLayoutForTest(layout, 12, source.preview);
+            const target_layout = render_engine.frame_layout.CommittedLayoutSnapshot.fromLayout(candidate);
+            var metrics: Metrics = .{};
+            var prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForFrame(
+                alloc,
+                &metrics,
+                &source,
+                candidate.transcript_area,
+                true,
+            );
+            defer prepared.deinit(alloc);
+            if (tc.check_run) |expected_run| {
+                var save: ?FlowBoundary = null;
+                defer if (save) |*boundary| boundary.deinit(alloc);
+                const proof = try runtime.frameProof(alloc, &prepared, source.bytes, candidate.transcript_area, &save);
+                try std.testing.expectEqual(expected_run, proof.run);
+            }
+            const facts = try runtime.prepareTranscriptScrollFactsForFrame(alloc, &prepared, true, true);
+            try std.testing.expect(!facts.source_compatible);
+            try std.testing.expect(facts.geometry_rebase);
+            try std.testing.expect(!facts.recovery_rebase);
+            try std.testing.expect(facts.recovery_progress_compatible);
+            try std.testing.expect(facts.recovery_tracks_semantic_progress);
+            try std.testing.expectEqual(@as(u32, 0), facts.semantic_rows);
+            try std.testing.expectEqual(@as(u16, 0), facts.planned_rows);
+
+            const scroll_plan = render_engine.frame_scroll_plan.FrameScrollPlan.none(layout.rows, 1);
+            const resolved = try runtime.resolveTranscriptTransitionTargetForFrame(
+                alloc,
+                &source,
+                &prepared,
+                target_layout,
+                scroll_plan,
+                facts,
+                false,
+                false,
+            );
+            var plan = FrameProofShrinkTest.paintPlanForSolvedLayoutForTest(layout, candidate, resolved);
+            var transition = try runtime.sealTranscriptTransition(alloc, &source, &prepared, &plan, resolved);
+            defer transition.deinit(alloc);
+            try std.testing.expect(transition.document_append.isEmpty());
+            try std.testing.expect(!isBandReplay(&transition));
+            const mwa = transition.materialized_without_append.flow_len;
+            const tf_len = transition.target_flow.len;
+
+            const partial = testFrameCommitResult(0, .terminal_partial_write);
+            runtime.consumeFrameScrollCommit(alloc, scroll_plan, partial, &transition);
+            try std.testing.expectEqual(.recovering, std.meta.activeTag(runtime.transcript_commit_state));
+            const receipt = runtime.transcript_commit_state.recovering;
+            {
+                errdefer std.debug.print(
+                    "materialized_without_append={any} target_flow.len={d} receipt.materialized_flow_len={any} receipt.flow.len={d}\n",
+                    .{ mwa, tf_len, receipt.materialized_flow_len, receipt.flow.len },
+                );
+                try std.testing.expectEqual(tc.target_flow.len, receipt.flow.len);
+                if (receipt.materialized_flow_len) |len| {
+                    try std.testing.expect(len <= receipt.flow.len);
+                }
+                try std.testing.expectEqual(@as(?usize, null), mwa);
+                try std.testing.expectEqual(@as(?usize, null), receipt.materialized_flow_len);
+            }
+            try FrameProofShrinkTest.rebaseRecoveringWithRewriteForTest(&runtime, alloc, layout.cols, tc.rewritten_flow);
+        }
+    };
+
+    // frame proof clears view_shown on primary shrink of stable anchor
+    {
+        const alloc = std.testing.allocator;
+        const layout: Layout = .{
+            .rows = 20,
+            .cols = 80,
+            .content_bottom = 16,
+            .divider_top_row = 17,
+            .input_row = 18,
+        };
+        var runtime = TranscriptRuntime{ .layout = layout, .owned_top_row = 1, .viewport_top_row = 1 };
+        defer runtime.deinit(alloc);
+        const committed = render_engine.frame_layout.CommittedLayoutSnapshot.fromLayout(
+            FrameProofShrinkTest.solveFrameLayoutForTest(layout, 4, .{ .natural_visual_rows = 12 }),
+        );
+        try FrameProofShrinkTest.installStableAnchorForTest(&runtime, alloc, committed, FrameProofShrinkTest.shrink_repro_anchor_flow, 0);
+        var source = try FrameProofShrinkTest.prepareIndexedSourceWithEntryForTest(alloc, FrameProofShrinkTest.shrink_repro_target_flow, layout.cols, 1);
+        defer source.deinit(alloc);
+        var metrics: Metrics = .{};
+        var prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForArea(alloc, &metrics, &source, .{ .top = 1, .bottom = 8 });
+        defer prepared.deinit(alloc);
+        const anchor = runtime.transcript_commit_state.stable;
+        try std.testing.expect(!flowStartsWith(source.bytes, prepared.flow_prefix, anchor.flow, anchor.flow_prefix));
+        var save: ?FlowBoundary = null;
+        defer if (save) |*boundary| boundary.deinit(alloc);
+        const proof = try runtime.frameProof(alloc, &prepared, source.bytes, .{ .top = 1, .bottom = 8 }, &save);
+        errdefer std.debug.print("primary shrink proof: run={d} view_shown={}\n", .{ proof.run, proof.view_shown });
+        try std.testing.expectEqual(@as(u16, 2), proof.run);
+        try std.testing.expect(!proof.view_shown);
+    }
+
+    // frame proof clears view_shown when shrunk target has total visual rows at or below first row
+    {
+        const alloc = std.testing.allocator;
+        const layout: Layout = .{
+            .rows = 20,
+            .cols = 80,
+            .content_bottom = 16,
+            .divider_top_row = 17,
+            .input_row = 18,
+        };
+        var runtime = TranscriptRuntime{ .layout = layout, .owned_top_row = 1, .viewport_top_row = 1 };
+        defer runtime.deinit(alloc);
+        const committed = render_engine.frame_layout.CommittedLayoutSnapshot.fromLayout(
+            FrameProofShrinkTest.solveFrameLayoutForTest(layout, 12, .{ .natural_visual_rows = 12 }),
+        );
+        try FrameProofShrinkTest.installStableAnchorForTest(&runtime, alloc, committed, FrameProofShrinkTest.shrink_repro_anchor_flow, 2);
+        var source = try FrameProofShrinkTest.prepareIndexedSourceWithEntryForTest(alloc, "row-0\n", layout.cols, 1);
+        defer source.deinit(alloc);
+        var metrics: Metrics = .{};
+        var prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForArea(alloc, &metrics, &source, .{ .top = 1, .bottom = 8 });
+        defer prepared.deinit(alloc);
+        const anchor = runtime.transcript_commit_state.stable;
+        try std.testing.expect(!flowStartsWith(source.bytes, prepared.flow_prefix, anchor.flow, anchor.flow_prefix));
+        var save: ?FlowBoundary = null;
+        defer if (save) |*boundary| boundary.deinit(alloc);
+        const proof = try runtime.frameProof(alloc, &prepared, source.bytes, .{ .top = 1, .bottom = 8 }, &save);
+        errdefer std.debug.print("total<=first proof: run={d} first={d} total={d} view_shown={}\n", .{ proof.run, proof.first_row, prepared.sourceTotalVisualRows(), proof.view_shown });
+        try std.testing.expect(prepared.sourceTotalVisualRows() <= proof.first_row);
+        try std.testing.expect(!proof.view_shown);
+    }
+
+    // frame proof on empty committed area tracks whether target flow extends anchor
+    {
+        const alloc = std.testing.allocator;
+        const layout: Layout = .{
+            .rows = 20,
+            .cols = 80,
+            .content_bottom = 16,
+            .divider_top_row = 17,
+            .input_row = 18,
+        };
+        var runtime = TranscriptRuntime{ .layout = layout, .owned_top_row = 1, .viewport_top_row = 1 };
+        defer runtime.deinit(alloc);
+        var committed = render_engine.frame_layout.CommittedLayoutSnapshot.fromLayout(
+            FrameProofShrinkTest.solveFrameLayoutForTest(layout, layout.rows, .{ .natural_visual_rows = 12 }),
+        );
+        committed.transcript_area = render_engine.frame_layout.FrameRect.empty();
+        try FrameProofShrinkTest.installStableAnchorForTest(&runtime, alloc, committed, FrameProofShrinkTest.shrink_repro_anchor_flow, 0);
+        var metrics: Metrics = .{};
+
+        var extended = try FrameProofShrinkTest.prepareIndexedSourceWithEntryForTest(alloc, FrameProofShrinkTest.shrink_repro_anchor_flow ++ "extra\n", layout.cols, 1);
+        defer extended.deinit(alloc);
+        var extended_prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForArea(alloc, &metrics, &extended, .{ .top = 1, .bottom = 8 });
+        defer extended_prepared.deinit(alloc);
+        var save_ext: ?FlowBoundary = null;
+        defer if (save_ext) |*boundary| boundary.deinit(alloc);
+        const extended_proof = try runtime.frameProof(alloc, &extended_prepared, extended.bytes, .{ .top = 1, .bottom = 8 }, &save_ext);
+        try std.testing.expect(extended_proof.view_shown);
+
+        var shrunk = try FrameProofShrinkTest.prepareIndexedSourceWithEntryForTest(alloc, FrameProofShrinkTest.shrink_repro_target_flow, layout.cols, 1);
+        defer shrunk.deinit(alloc);
+        var shrunk_prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForArea(alloc, &metrics, &shrunk, .{ .top = 1, .bottom = 8 });
+        defer shrunk_prepared.deinit(alloc);
+        var save_shrunk: ?FlowBoundary = null;
+        defer if (save_shrunk) |*boundary| boundary.deinit(alloc);
+        const shrunk_proof = try runtime.frameProof(alloc, &shrunk_prepared, shrunk.bytes, .{ .top = 1, .bottom = 8 }, &save_shrunk);
+        errdefer std.debug.print("empty committed shrink proof: view_shown={}\n", .{shrunk_proof.view_shown});
+        try std.testing.expect(!shrunk_proof.view_shown);
+    }
+
+    // geometry rebase shrink partial write keeps recovery materialized endpoint within target flow
+    {
+        try H.checkGeometryRebaseShrinkCaseForTest(.{
+            .name = "primary_shrink",
+            .empty_committed = false,
+            .first_row = 0,
+            .target_flow = FrameProofShrinkTest.shrink_repro_target_flow,
+            .rewritten_flow = "row-0-done\nrow-1\n",
+            .check_run = 2,
+        });
+    }
+
+    // geometry rebase shrink with total visual rows at or below first keeps recovery materialized endpoint within flow
+    {
+        try H.checkGeometryRebaseShrinkCaseForTest(.{
+            .name = "total_le_first",
+            .empty_committed = false,
+            .first_row = 2,
+            .target_flow = "row-0\n",
+            .rewritten_flow = "row-0-done\n",
+            .check_run = null,
+        });
+    }
+
+    // geometry rebase shrink with empty committed area keeps recovery materialized endpoint within target flow
+    {
+        try H.checkGeometryRebaseShrinkCaseForTest(.{
+            .name = "empty_committed",
+            .empty_committed = true,
+            .first_row = 0,
+            .target_flow = FrameProofShrinkTest.shrink_repro_target_flow,
+            .rewritten_flow = "row-0-done\nrow-1\n",
+            .check_run = null,
+        });
+    }
+
+    // staged projection truncation on stable anchor keeps materialized endpoint without append within target flow
+    {
+        const alloc = std.testing.allocator;
+        const layout: Layout = .{
+            .rows = 20,
+            .cols = 80,
+            .content_bottom = 16,
+            .divider_top_row = 17,
+            .input_row = 18,
+        };
+
+        // Stable anchor with extends == true at frameProof, truncated below anchor.flow.len.
+        {
+            var runtime = TranscriptRuntime{ .layout = layout, .owned_top_row = 1, .viewport_top_row = 1 };
+            defer runtime.deinit(alloc);
+            const committed = render_engine.frame_layout.CommittedLayoutSnapshot.fromLayout(
+                FrameProofShrinkTest.solveFrameLayoutForTest(layout, 4, .{ .natural_visual_rows = 12 }),
+            );
+            try FrameProofShrinkTest.installStableAnchorForTest(&runtime, alloc, committed, FrameProofShrinkTest.shrink_repro_anchor_flow, 0);
+            runtime.transcript_commit_state.stable.retention_identity.publication_entries = try alloc.dupe(u32, &.{1});
+            runtime.publication_projection_invalid = true;
+
+            var source = try FrameProofShrinkTest.prepareIndexedSourceWithEntryForTest(alloc, FrameProofShrinkTest.shrink_repro_anchor_flow, layout.cols, 1);
+            defer source.deinit(alloc);
+            source.publication_entries = try alloc.dupe(u32, &.{1});
+            source.publication_owned_end = 0;
+
+            const candidate = FrameProofShrinkTest.solveFrameLayoutForTest(layout, 14, source.preview);
+            const target_layout = render_engine.frame_layout.CommittedLayoutSnapshot.fromLayout(candidate);
+            var metrics: Metrics = .{};
+            var prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForFrame(
+                alloc,
+                &metrics,
+                &source,
+                candidate.transcript_area,
+                false,
+            );
+            defer prepared.deinit(alloc);
+            const facts = try runtime.prepareTranscriptScrollFactsForFrame(alloc, &prepared, false, false);
+            try std.testing.expectEqual(.restore, facts.publication_hold);
+            const scroll_plan = render_engine.frame_scroll_plan.FrameScrollPlan.none(layout.rows, 1);
+            const resolved = try runtime.resolveTranscriptTransitionTargetForFrame(
+                alloc,
+                &source,
+                &prepared,
+                target_layout,
+                scroll_plan,
+                facts,
+                false,
+                false,
+            );
+            {
+                errdefer std.debug.print(
+                    "stable truncation setup: area={d}..{d} hold={s} staged={} catchup={} staged_end={any} src_len={d}\n",
+                    .{ candidate.transcript_area.top, candidate.transcript_area.bottom, @tagName(facts.publication_hold), resolved.target.projection_staged, resolved.target.history_catchup_pending, resolved.target.staged_flow_end, source.bytes.len },
+                );
+                try std.testing.expect(resolved.target.projection_staged);
+            }
+            var plan = FrameProofShrinkTest.paintPlanForSolvedLayoutForTest(layout, candidate, resolved);
+            var transition = try runtime.sealTranscriptTransition(alloc, &source, &prepared, &plan, resolved);
+            defer transition.deinit(alloc);
+            {
+                errdefer std.debug.print(
+                    "stable truncation: target_flow.len={d} anchor_len={d} staged_end={any}\n",
+                    .{ transition.target_flow.len, FrameProofShrinkTest.shrink_repro_anchor_flow.len, resolved.target.staged_flow_end },
+                );
+                try std.testing.expect(transition.target_flow.len < FrameProofShrinkTest.shrink_repro_anchor_flow.len);
+            }
+            const mwa = transition.materialized_without_append.flow_len;
+            const tf_len = transition.target_flow.len;
+            const partial = testFrameCommitResult(0, .terminal_partial_write);
+            runtime.consumeFrameScrollCommit(alloc, scroll_plan, partial, &transition);
+            try std.testing.expectEqual(.recovering, std.meta.activeTag(runtime.transcript_commit_state));
+            const receipt = runtime.transcript_commit_state.recovering;
+            {
+                errdefer std.debug.print(
+                    "stable truncation: materialized_without_append={any} target_flow.len={d} receipt.materialized_flow_len={any} receipt.flow.len={d}\n",
+                    .{ mwa, tf_len, receipt.materialized_flow_len, receipt.flow.len },
+                );
+                if (receipt.materialized_flow_len) |len| {
+                    try std.testing.expect(len <= receipt.flow.len);
+                }
+                try std.testing.expectEqual(@as(?usize, null), mwa);
+                try std.testing.expectEqual(@as(?usize, null), receipt.materialized_flow_len);
+            }
+            try FrameProofShrinkTest.rebaseRecoveringWithRewriteForTest(&runtime, alloc, layout.cols, "rewritten\n");
+        }
+    }
+
+    // staged projection truncation on recovering receipt keeps materialized endpoint without append within target flow
+    {
+        const alloc = std.testing.allocator;
+        const layout: Layout = .{
+            .rows = 20,
+            .cols = 80,
+            .content_bottom = 16,
+            .divider_top_row = 17,
+            .input_row = 18,
+        };
+
+        // Recovering receipt truncated below receipt.materialized_flow_len.
+        {
+            var runtime = TranscriptRuntime{
+                .layout = layout,
+                .owned_top_row = 1,
+                .viewport_top_row = 1,
+                .committed_frame_layout = render_engine.frame_layout.CommittedLayoutSnapshot.fromLayout(
+                    FrameProofShrinkTest.solveFrameLayoutForTest(layout, 4, .{ .natural_visual_rows = 12 }),
+                ),
+                .transcript_commit_state = .{ .recovering = .{
+                    .accepted_visual_offset = 0,
+                    .accepted_history_visual_offset = 0,
+                    .attempt_visual_offset = 0,
+                    .attempt_total_visual_rows = 12,
+                    .materialized_visual_offset = 0,
+                    .materialized_visual_rows = 12,
+                    .materialized_flow_len = FrameProofShrinkTest.shrink_repro_anchor_flow.len,
+                    .remaining_resize_reflow_rows = 0,
+                    .remaining_semantic_rows = 7,
+                    .remaining_semantic_progress_rows = 7,
+                    .dropped_semantic_rows = 0,
+                    .attempt_cols = layout.cols,
+                    .projection_rebase_pending = false,
+                    .tracks_semantic_progress = true,
+                    .flow = try alloc.dupe(u8, FrameProofShrinkTest.shrink_repro_anchor_flow),
+                    .normal_buffer_recovery_pending = false,
+                    .history_catchup_pending = false,
+                    .history_behind_live_view = false,
+                } },
+            };
+            defer runtime.deinit(alloc);
+            runtime.transcript_commit_state.recovering.retention_identity.publication_entries = try alloc.dupe(u32, &.{1});
+            try paintFlowRowsIntoShadowForTest(&runtime, FrameProofShrinkTest.shrink_repro_anchor_flow, 0, runtime.committed_frame_layout.transcript_area);
+
+            var source = try FrameProofShrinkTest.prepareIndexedSourceWithEntryForTest(alloc, FrameProofShrinkTest.shrink_repro_anchor_flow, layout.cols, 1);
+            defer source.deinit(alloc);
+            source.publication_entries = try alloc.dupe(u32, &.{1});
+            source.publication_owned_end = 0;
+
+            const candidate = FrameProofShrinkTest.solveFrameLayoutForTest(layout, 14, source.preview);
+            const target_layout = render_engine.frame_layout.CommittedLayoutSnapshot.fromLayout(candidate);
+            var metrics: Metrics = .{};
+            var prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForFrame(
+                alloc,
+                &metrics,
+                &source,
+                candidate.transcript_area,
+                false,
+            );
+            defer prepared.deinit(alloc);
+            const facts = try runtime.prepareTranscriptScrollFactsForFrame(alloc, &prepared, false, false);
+            {
+                errdefer std.debug.print(
+                    "recovering truncation facts: sem={d} prog={d} hold={s} deferred={} rebase={}\n",
+                    .{ facts.semantic_rows, facts.semantic_progress_rows, @tagName(facts.publication_hold), facts.recovery_projection_deferred, facts.recovery_rebase },
+                );
+                try std.testing.expect(facts.semantic_progress_rows >= 1);
+            }
+            const scroll_plan = render_engine.frame_scroll_plan.merge(layout.rows, 8, 0, facts.planned_rows);
+            const resolved = try runtime.resolveTranscriptTransitionTargetForFrame(
+                alloc,
+                &source,
+                &prepared,
+                target_layout,
+                scroll_plan,
+                facts,
+                false,
+                false,
+            );
+            {
+                errdefer std.debug.print(
+                    "recovering truncation setup: area={d}..{d} hold={s} staged={} catchup={} staged_end={any} src_len={d}\n",
+                    .{ candidate.transcript_area.top, candidate.transcript_area.bottom, @tagName(facts.publication_hold), resolved.target.projection_staged, resolved.target.history_catchup_pending, resolved.target.staged_flow_end, source.bytes.len },
+                );
+                try std.testing.expect(resolved.target.projection_staged);
+            }
+            var plan = FrameProofShrinkTest.paintPlanForSolvedLayoutForTest(layout, candidate, resolved);
+            var transition = try runtime.sealTranscriptTransition(alloc, &source, &prepared, &plan, resolved);
+            defer transition.deinit(alloc);
+            {
+                errdefer std.debug.print(
+                    "recovering truncation: target_flow.len={d} anchor_len={d} staged_end={any}\n",
+                    .{ transition.target_flow.len, FrameProofShrinkTest.shrink_repro_anchor_flow.len, resolved.target.staged_flow_end },
+                );
+                try std.testing.expect(transition.target_flow.len < FrameProofShrinkTest.shrink_repro_anchor_flow.len);
+            }
+            const mwa = transition.materialized_without_append.flow_len;
+            const tf_len = transition.target_flow.len;
+            const partial = testFrameCommitResult(0, .terminal_partial_write);
+            runtime.consumeFrameScrollCommit(alloc, scroll_plan, partial, &transition);
+            try std.testing.expectEqual(.recovering, std.meta.activeTag(runtime.transcript_commit_state));
+            const receipt = runtime.transcript_commit_state.recovering;
+            {
+                errdefer std.debug.print(
+                    "recovering truncation: materialized_without_append={any} target_flow.len={d} receipt.materialized_flow_len={any} receipt.flow.len={d}\n",
+                    .{ mwa, tf_len, receipt.materialized_flow_len, receipt.flow.len },
+                );
+                if (receipt.materialized_flow_len) |len| {
+                    try std.testing.expect(len <= receipt.flow.len);
+                }
+                try std.testing.expectEqual(@as(?usize, null), mwa);
+                try std.testing.expectEqual(@as(?usize, null), receipt.materialized_flow_len);
+            }
+            try FrameProofShrinkTest.rebaseRecoveringWithRewriteForTest(&runtime, alloc, layout.cols, "rewritten\n");
+        }
+    }
+
+    // recovering transition with same-length rewritten target clears materialized endpoint without append
+    {
+        const alloc = std.testing.allocator;
+        const layout: Layout = .{
+            .rows = 20,
+            .cols = 80,
+            .content_bottom = 16,
+            .divider_top_row = 17,
+            .input_row = 18,
+        };
+
+        for ([_]struct { target: []const u8, expected: ?usize }{
+            .{ .target = "aaaa\nbbbb\ncccc\n", .expected = 10 },
+            .{ .target = "xxxx\nbbbb\n", .expected = null },
+        }) |tc| {
+            errdefer std.debug.print("recovering rewrite target={s} expected={any}\n", .{ tc.target, tc.expected });
+            const receipt_flow = "aaaa\nbbbb\n";
+            var runtime = TranscriptRuntime{
+                .layout = layout,
+                .owned_top_row = 1,
+                .viewport_top_row = 1,
+                .committed_frame_layout = render_engine.frame_layout.CommittedLayoutSnapshot.fromLayout(
+                    FrameProofShrinkTest.solveFrameLayoutForTest(layout, 4, .{ .natural_visual_rows = 2 }),
+                ),
+                .transcript_commit_state = .{ .recovering = .{
+                    .accepted_visual_offset = 0,
+                    .accepted_history_visual_offset = 0,
+                    .attempt_visual_offset = 0,
+                    .attempt_total_visual_rows = 2,
+                    .materialized_visual_offset = 0,
+                    .materialized_visual_rows = 2,
+                    .materialized_flow_len = receipt_flow.len,
+                    .remaining_resize_reflow_rows = 0,
+                    .remaining_semantic_rows = 0,
+                    .remaining_semantic_progress_rows = 0,
+                    .dropped_semantic_rows = 0,
+                    .attempt_cols = layout.cols,
+                    .projection_rebase_pending = false,
+                    .tracks_semantic_progress = true,
+                    .flow = try alloc.dupe(u8, receipt_flow),
+                    .normal_buffer_recovery_pending = false,
+                    .history_catchup_pending = false,
+                    .history_behind_live_view = false,
+                } },
+            };
+            defer runtime.deinit(alloc);
+            try runtime.enableShadowVt(alloc);
+
+            var source = try FrameProofShrinkTest.prepareIndexedSourceWithEntryForTest(alloc, tc.target, layout.cols, 1);
+            defer source.deinit(alloc);
+            const candidate = FrameProofShrinkTest.solveFrameLayoutForTest(layout, 4, source.preview);
+            const target_layout = render_engine.frame_layout.CommittedLayoutSnapshot.fromLayout(candidate);
+            var metrics: Metrics = .{};
+            var prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForFrame(
+                alloc,
+                &metrics,
+                &source,
+                candidate.transcript_area,
+                false,
+            );
+            defer prepared.deinit(alloc);
+            const facts = try runtime.prepareTranscriptScrollFactsForFrame(alloc, &prepared, false, false);
+            const scroll_plan = render_engine.frame_scroll_plan.merge(layout.rows, 1, 0, facts.planned_rows);
+            const resolved = try runtime.resolveTranscriptTransitionTargetForFrame(
+                alloc,
+                &source,
+                &prepared,
+                target_layout,
+                scroll_plan,
+                facts,
+                false,
+                false,
+            );
+            var plan = FrameProofShrinkTest.paintPlanForSolvedLayoutForTest(layout, candidate, resolved);
+            var transition = try runtime.sealTranscriptTransition(alloc, &source, &prepared, &plan, resolved);
+            defer transition.deinit(alloc);
+            try std.testing.expectEqual(tc.expected, transition.materialized_without_append.flow_len);
+        }
+    }
+}
+
+test "seeded shrink and truncation transitions keep recovery materialized endpoint within flow" {
+    const H = struct {
+        fn fillSeededFlowForTest(rng: std.Random, buf: []u8, len: usize) []const u8 {
+            for (buf[0..len], 0..) |*byte, idx| {
+                if ((idx + 1) % 7 == 0 and rng.boolean()) {
+                    byte.* = '\n';
+                } else {
+                    byte.* = 'a' + rng.uintLessThan(u8, 6);
+                }
+            }
+            return buf[0..len];
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const layout: Layout = .{
+        .rows = 20,
+        .cols = 40,
+        .content_bottom = 16,
+        .divider_top_row = 17,
+        .input_row = 18,
+    };
+    const cuts = [_]?render_engine.terminal_diff.FrameCut{
+        null,
+        .before_document_append,
+        .document_clear,
+        .document_append,
+        .after_document_append,
+        .paint,
+    };
+    const StateKind = enum { stable, recovering, invalid };
+    const Boundary = struct {
+        kind: StateKind,
+        anchor: []const u8,
+        target: []const u8,
+        empty_committed: bool,
+        first_row: u32,
+        truncate: bool,
+        footer_changed: bool,
+    };
+    const boundaries = [_]Boundary{
+        .{ .kind = .stable, .anchor = FrameProofShrinkTest.shrink_repro_anchor_flow, .target = FrameProofShrinkTest.shrink_repro_target_flow, .empty_committed = false, .first_row = 0, .truncate = false, .footer_changed = true },
+        .{ .kind = .stable, .anchor = FrameProofShrinkTest.shrink_repro_anchor_flow, .target = "row-0\n", .empty_committed = false, .first_row = 3, .truncate = false, .footer_changed = true },
+        .{ .kind = .stable, .anchor = FrameProofShrinkTest.shrink_repro_anchor_flow, .target = "", .empty_committed = true, .first_row = 0, .truncate = false, .footer_changed = true },
+        .{ .kind = .stable, .anchor = "", .target = "", .empty_committed = true, .first_row = 0, .truncate = false, .footer_changed = false },
+        .{ .kind = .stable, .anchor = "a", .target = "", .empty_committed = false, .first_row = 0, .truncate = false, .footer_changed = true },
+        .{ .kind = .stable, .anchor = FrameProofShrinkTest.shrink_repro_anchor_flow, .target = FrameProofShrinkTest.shrink_repro_anchor_flow, .empty_committed = false, .first_row = 0, .truncate = true, .footer_changed = false },
+        .{ .kind = .recovering, .anchor = FrameProofShrinkTest.shrink_repro_anchor_flow, .target = FrameProofShrinkTest.shrink_repro_anchor_flow, .empty_committed = false, .first_row = 0, .truncate = true, .footer_changed = false },
+        .{ .kind = .recovering, .anchor = "aaaa\nbbbb\n", .target = "zzzz\nbbbb\n", .empty_committed = false, .first_row = 0, .truncate = false, .footer_changed = false },
+        .{ .kind = .invalid, .anchor = "", .target = "row-0\nrow-1\n", .empty_committed = false, .first_row = 0, .truncate = false, .footer_changed = false },
+    };
+
+    var prng = std.Random.DefaultPrng.init(20261229);
+    const rng = prng.random();
+    var anchor_buf: [200]u8 = undefined;
+    var target_buf: [200]u8 = undefined;
+    var executed: usize = 0;
+    var proof_violations: usize = 0;
+    var mwa_oob: usize = 0;
+    var mwa_mismatch: usize = 0;
+    var ep_oob: usize = 0;
+    var receipt_oob: usize = 0;
+    var truncated_rounds: usize = 0;
+
+    const total_rounds = boundaries.len + 700;
+    for (0..total_rounds) |round| {
+        const is_boundary = round < boundaries.len;
+        const kind: StateKind = if (is_boundary)
+            boundaries[round].kind
+        else
+            rng.enumValue(StateKind);
+        const anchor_flow: []const u8 = if (is_boundary)
+            boundaries[round].anchor
+        else
+            H.fillSeededFlowForTest(rng, &anchor_buf, rng.uintAtMost(usize, 200));
+        const target_flow: []const u8 = if (is_boundary)
+            boundaries[round].target
+        else blk: {
+            const mode = rng.uintLessThan(u8, 4);
+            const target_len = rng.uintAtMost(usize, 200);
+            if (mode == 0 and anchor_flow.len > 0) {
+                const shrink_len = rng.uintAtMost(usize, anchor_flow.len);
+                @memcpy(target_buf[0..shrink_len], anchor_flow[0..shrink_len]);
+                break :blk target_buf[0..shrink_len];
+            } else if (mode == 1) {
+                const grow_len = @max(anchor_flow.len, target_len);
+                @memcpy(target_buf[0..anchor_flow.len], anchor_flow);
+                _ = H.fillSeededFlowForTest(rng, target_buf[anchor_flow.len..], grow_len - anchor_flow.len);
+                break :blk target_buf[0..grow_len];
+            } else if (mode == 2) {
+                @memcpy(target_buf[0..anchor_flow.len], anchor_flow);
+                if (anchor_flow.len > 0 and rng.boolean()) {
+                    const pos = rng.uintLessThan(usize, anchor_flow.len);
+                    target_buf[pos] = if (target_buf[pos] == 'x') 'y' else 'x';
+                }
+                break :blk target_buf[0..anchor_flow.len];
+            }
+            break :blk H.fillSeededFlowForTest(rng, &target_buf, target_len);
+        };
+        const empty_committed = if (is_boundary) boundaries[round].empty_committed else rng.boolean();
+        const first_row: u32 = if (is_boundary) boundaries[round].first_row else rng.uintAtMost(u32, 12);
+        const truncate = if (is_boundary) boundaries[round].truncate else rng.boolean();
+        const footer_changed = if (is_boundary) boundaries[round].footer_changed else (!truncate and rng.boolean());
+        const replay_displaced = if (is_boundary) true else rng.boolean();
+        const target_footer: u16 = if (truncate)
+            14
+        else if (footer_changed)
+            (if (is_boundary) 12 else 8 + rng.uintAtMost(u16, 4))
+        else
+            4;
+
+        errdefer std.debug.print(
+            "round={d} kind={s} anchor_len={d} target_len={d} empty={} first={d} truncate={} footer_changed={}\n",
+            .{ round, @tagName(kind), anchor_flow.len, target_flow.len, empty_committed, first_row, truncate, footer_changed },
+        );
+
+        var runtime = TranscriptRuntime{ .layout = layout, .owned_top_row = 1, .viewport_top_row = 1 };
+        defer runtime.deinit(alloc);
+        var committed = render_engine.frame_layout.CommittedLayoutSnapshot.fromLayout(
+            FrameProofShrinkTest.solveFrameLayoutForTest(layout, if (empty_committed) layout.rows else 4, .{ .natural_visual_rows = 12 }),
+        );
+        if (empty_committed) committed.transcript_area = render_engine.frame_layout.FrameRect.empty();
+
+        switch (kind) {
+            .stable => {
+                try FrameProofShrinkTest.installStableAnchorForTest(&runtime, alloc, committed, anchor_flow, first_row);
+                if (truncate) {
+                    runtime.transcript_commit_state.stable.retention_identity.publication_entries = try alloc.dupe(u32, &.{1});
+                    runtime.publication_projection_invalid = true;
+                }
+            },
+            .recovering => {
+                var r_src = try FrameProofShrinkTest.prepareIndexedSourceWithEntryForTest(alloc, anchor_flow, layout.cols, 1);
+                defer r_src.deinit(alloc);
+                const total_rows: u32 = if (r_src.transcript_visual_row_offsets.len > 0)
+                    r_src.transcript_visual_row_offsets[r_src.transcript_visual_row_offsets.len - 1]
+                else
+                    0;
+                const clamped_first = @min(first_row, total_rows);
+                const truncate_debt: u32 = if (truncate and !empty_committed) total_rows -| (clamped_first + 5) else 0;
+                runtime.committed_frame_layout = committed;
+                runtime.transcript_commit_state = .{ .recovering = .{
+                    .accepted_visual_offset = clamped_first,
+                    .accepted_history_visual_offset = clamped_first,
+                    .attempt_visual_offset = clamped_first,
+                    .attempt_total_visual_rows = total_rows,
+                    .materialized_visual_offset = clamped_first,
+                    .materialized_visual_rows = @intCast(@min(total_rows -| clamped_first, std.math.maxInt(u16))),
+                    .materialized_flow_len = if (is_boundary or rng.boolean()) anchor_flow.len else rng.uintAtMost(usize, anchor_flow.len),
+                    .remaining_resize_reflow_rows = 0,
+                    .remaining_semantic_rows = truncate_debt,
+                    .remaining_semantic_progress_rows = truncate_debt,
+                    .dropped_semantic_rows = 0,
+                    .attempt_cols = layout.cols,
+                    .projection_rebase_pending = false,
+                    .tracks_semantic_progress = true,
+                    .flow = try alloc.dupe(u8, anchor_flow),
+                    .normal_buffer_recovery_pending = false,
+                    .history_catchup_pending = false,
+                    .history_behind_live_view = false,
+                } };
+                runtime.transcript_commit_state.recovering.retention_identity.lines = try alloc.dupe(
+                    transcript_blocks.LineProvenance,
+                    r_src.line_provenance,
+                );
+                if (truncate) {
+                    runtime.transcript_commit_state.recovering.retention_identity.publication_entries = try alloc.dupe(u32, &.{1});
+                }
+                if (!committed.transcript_area.isEmpty()) {
+                    try paintFlowRowsIntoShadowForTest(&runtime, anchor_flow, clamped_first, committed.transcript_area);
+                } else {
+                    try runtime.enableShadowVt(alloc);
+                }
+            },
+            .invalid => {
+                try runtime.enableShadowVt(alloc);
+            },
+        }
+
+        var source = try FrameProofShrinkTest.prepareIndexedSourceWithEntryForTest(alloc, target_flow, layout.cols, 1);
+        defer source.deinit(alloc);
+        if (truncate) {
+            source.publication_entries = try alloc.dupe(u32, &.{1});
+            source.publication_owned_end = 0;
+        }
+        const candidate = FrameProofShrinkTest.solveFrameLayoutForTest(layout, target_footer, source.preview);
+        const target_layout = render_engine.frame_layout.CommittedLayoutSnapshot.fromLayout(candidate);
+        var metrics: Metrics = .{};
+        var prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForFrame(
+            alloc,
+            &metrics,
+            &source,
+            candidate.transcript_area,
+            footer_changed,
+        );
+        defer prepared.deinit(alloc);
+
+        if (kind == .stable) {
+            const anchor = runtime.transcript_commit_state.stable;
+            const extends = flowStartsWith(source.bytes, prepared.flow_prefix, anchor.flow, anchor.flow_prefix);
+            var save: ?FlowBoundary = null;
+            defer if (save) |*boundary| boundary.deinit(alloc);
+            const proof = try runtime.frameProof(alloc, &prepared, source.bytes, candidate.transcript_area, &save);
+            if (!extends and proof.view_shown) {
+                proof_violations += 1;
+            }
+        }
+
+        const facts = try runtime.prepareTranscriptScrollFactsForFrame(alloc, &prepared, footer_changed, replay_displaced);
+        const scroll_owned_top: u16 = if (kind == .recovering and truncate and !empty_committed) 8 else 1;
+        const scroll_plan = render_engine.frame_scroll_plan.merge(layout.rows, scroll_owned_top, 0, facts.planned_rows);
+        const resolved = runtime.resolveTranscriptTransitionTargetForFrame(
+            alloc,
+            &source,
+            &prepared,
+            target_layout,
+            scroll_plan,
+            facts,
+            false,
+            false,
+        ) catch |err| switch (err) {
+            error.InvalidTranscriptTransition => {
+                if (is_boundary) std.debug.print("fuzz resolve failed on boundary\n", .{});
+                try std.testing.expect(!is_boundary);
+                continue;
+            },
+            else => return err,
+        };
+        executed += 1;
+
+        var plan = FrameProofShrinkTest.paintPlanForSolvedLayoutForTest(layout, candidate, resolved);
+        var transition = runtime.sealTranscriptTransition(alloc, &source, &prepared, &plan, resolved) catch |err| {
+            std.debug.print("fuzz seal failed: err={s} target_footer={d} area={d}..{d} committed_area={d}..{d}\n", .{ @errorName(err), target_footer, candidate.transcript_area.top, candidate.transcript_area.bottom, committed.transcript_area.top, committed.transcript_area.bottom });
+            return err;
+        };
+        defer transition.deinit(alloc);
+
+        if (truncate and transition.target_flow.len < target_flow.len) truncated_rounds += 1;
+        if (transition.materialized.flow_len) |len| {
+            try std.testing.expect(len <= transition.target_flow.len);
+        }
+        if (transition.materialized_without_append.flow_len) |len| {
+            if (len > transition.target_flow.len) {
+                mwa_oob += 1;
+            } else if (kind != .invalid and (len > anchor_flow.len or !std.mem.eql(u8, anchor_flow[0..len], transition.target_flow[0..len]))) {
+                mwa_mismatch += 1;
+            }
+        }
+
+        const saved_append = transition.document_append;
+        for ([_]u8{ 0, 1, 2 }) |append_mode| {
+            transition.document_append = switch (append_mode) {
+                0 => .{},
+                1 => .{ .bytes = "x\n", .start_row = 1, .start_col = 1, .clear = .{ .rows = 1 } },
+                else => saved_append,
+            };
+            for ([_]bool{ false, true }) |append_applied| {
+                for (cuts) |cut| {
+                    var res = testFrameCommitResult(0, .terminal_partial_write);
+                    res.document_append_committed = append_applied;
+                    res.cut = cut;
+                    const commit = resolveTranscriptTransitionCommit(&transition, res, res.scrollCommit(scroll_plan));
+                    const ep = resolveRecoveryMaterializedEndpoint(&transition, res, commit);
+                    if (ep.flow_len) |len| {
+                        if (len > transition.target_flow.len) ep_oob += 1;
+                    }
+                }
+            }
+        }
+        transition.document_append = saved_append;
+
+        var chosen = testFrameCommitResult(0, .terminal_partial_write);
+        if (!is_boundary) {
+            chosen.document_append_committed = rng.boolean();
+            chosen.cut = cuts[rng.uintLessThan(usize, cuts.len)];
+        }
+        runtime.consumeFrameScrollCommit(alloc, scroll_plan, chosen, &transition);
+        if (runtime.transcript_commit_state == .recovering) {
+            const receipt = runtime.transcript_commit_state.recovering;
+            const out_of_bounds = if (receipt.materialized_flow_len) |len| len > receipt.flow.len else false;
+            if (out_of_bounds) {
+                receipt_oob += 1;
+            } else {
+                try FrameProofShrinkTest.rebaseRecoveringWithRewriteForTest(&runtime, alloc, layout.cols, "rewritten-0\nrewritten-1\n");
+            }
+        }
+    }
+    errdefer std.debug.print(
+        "fuzz summary: executed={d} truncated={d} proof_violations={d} mwa_oob={d} mwa_mismatch={d} ep_oob={d} receipt_oob={d}\n",
+        .{ executed, truncated_rounds, proof_violations, mwa_oob, mwa_mismatch, ep_oob, receipt_oob },
+    );
+    try std.testing.expect(executed >= 500);
+    try std.testing.expect(truncated_rounds > 0);
+    try std.testing.expectEqual(@as(usize, 0), proof_violations);
+    try std.testing.expectEqual(@as(usize, 0), mwa_oob);
+    try std.testing.expectEqual(@as(usize, 0), mwa_mismatch);
+    try std.testing.expectEqual(@as(usize, 0), ep_oob);
+    try std.testing.expectEqual(@as(usize, 0), receipt_oob);
 }
 
 test "a partial publication keeps its flow and debt and requests the next frame" {
@@ -19898,7 +20961,6 @@ test "pending tail projection seals against the complete frame layout" {
             scroll_plan,
             facts,
             false,
-            false,
         ),
     );
     const resolved = try runtime.resolveTranscriptTransitionTargetForFrameInArea(
@@ -19909,7 +20971,6 @@ test "pending tail projection seals against the complete frame layout" {
         projection_area,
         scroll_plan,
         facts,
-        false,
         false,
     );
     try std.testing.expectEqual(projection_area.bottom, resolved.selection().bottom_row);
@@ -19953,10 +21014,10 @@ test "history recovery preserves retained geometry and stages painted frames" {
             try alloc.dupe(u8, flow.items),
         );
         defer source.deinit(alloc);
-        const activity = render_engine.frame_layout.ActivityState{ .thinking = .{
-            .gap_above_activity = 0,
-            .footer_gap_after_activity = 1,
-        } };
+        const activity = render_engine.paint_plan.LiveBand{
+            .gap_above = 0,
+            .gap_below = 1,
+        };
         const frame_input = render_engine.frame_layout.SolveInput{
             .terminal = layout,
             .owned_top = 1,
@@ -20026,7 +21087,6 @@ test "history recovery preserves retained geometry and stages painted frames" {
             scroll,
             facts,
             repaint,
-            false,
         );
         if (repaint) {
             try std.testing.expect(resolved.target.body_disposition == .paint);
@@ -20053,11 +21113,7 @@ test "history recovery preserves retained geometry and stages painted frames" {
         var plan = candidate.toPaintPlan(.{
             .footer_rows = footer_rows,
             .viewport = resolved.selection(),
-            .activity = render_engine.activity_placement.resolve(
-                .{ .turn_thinking = .{ .label = "Thinking" } },
-                activity,
-                candidate,
-            ),
+            .activity = candidate.placeActivity(activity),
             .cursor_target = .{
                 .row = resolved.cursorRow(),
                 .col = resolved.cursorCol(),
@@ -20536,7 +21592,7 @@ test "terminal reset drops stale mid-scrollback footer clear before reanchor" {
             .hint = 7,
             .total_rows = 4,
         },
-        .activity = .none,
+        .activity = null,
         .preserved_band = render_engine.paint_plan.FrameBand.empty(.preserved_shell),
         .transcript_band = .{ .top = 1, .bottom = 3, .owner = .transcript },
         .blank_band = render_engine.paint_plan.FrameBand.empty(.gap),
@@ -20836,7 +21892,7 @@ fn expectHistoryReplayBoundary(target_flow: []const u8, source_pending_wrap: boo
             .hint = 8,
             .total_rows = 4,
         },
-        .activity = .none,
+        .activity = null,
         .preserved_band = render_engine.paint_plan.FrameBand.empty(.preserved_shell),
         .transcript_band = .{ .top = 1, .bottom = 4, .owner = .transcript },
         .activity_band = render_engine.paint_plan.FrameBand.empty(.activity),
@@ -21170,7 +22226,7 @@ fn paintFlowIntoShadowForTest(
             .hint = rows,
             .total_rows = 0,
         },
-        .activity = .none,
+        .activity = null,
         .preserved_band = empty(.preserved_shell),
         .transcript_band = .{ .top = area.top, .bottom = area.bottom, .owner = .transcript },
         .blank_band = empty(.gap),

@@ -203,7 +203,7 @@ test "frame fixed point compacts a same-owner prepared projection" {
 
 test "frame fixed point keeps a filled frame on the bottom row when rows above the projection are in scrollback" {
     var filled = fixedPointTestInput(24, 1, 40, 3, .transcript);
-    filled.activity = .{ .thinking = .{ .gap_above_activity = 1, .footer_gap_after_activity = 1 } };
+    filled.activity = .{ .gap_above = 1, .gap_below = 1 };
     const full = frame_layout.solve(filled);
     try std.testing.expectEqual(@as(u16, 24), full.footer_area.bottom);
 
