@@ -6428,7 +6428,7 @@ describe("cli: status", () => {
       };
       const homeErr = "fx: FX_HOME can't be your home folder or a folder above it; fx keeps its folder private\n";
       const rootErr = "fx: FX_HOME can't be the root folder\n";
-      const unresolvableErr = "fx: FX_HOME could not be resolved\n";
+      const unresolvableErr = "fx: can't find the folder in FX_HOME; check the path\n";
       const homeEntriesBefore = readdirSync(home).sort();
 
       const loopLink = join(root, "loop");

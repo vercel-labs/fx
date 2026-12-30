@@ -6515,7 +6515,7 @@ fn useFxHomeFromEnv(raw_env: RawEnviron) !void {
             error.FxHomeNotAbsolute => "fx: FX_HOME must be an absolute path\n",
             error.FxHomeIsRoot => "fx: FX_HOME can't be the root folder\n",
             error.FxHomeIsHome => "fx: FX_HOME can't be your home folder or a folder above it; fx keeps its folder private\n",
-            error.FxHomeUnresolvable => "fx: FX_HOME could not be resolved\n",
+            error.FxHomeUnresolvable => "fx: can't find the folder in FX_HOME; check the path\n",
         });
         exitFast(1);
     };
