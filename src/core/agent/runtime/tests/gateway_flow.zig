@@ -15039,7 +15039,7 @@ test "a request fx itself could not send keeps the turn, says why, and goes out 
     try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
     try std.testing.expectEqual(@as(usize, 1), gateway.admitted_requests);
     try std.testing.expectEqualStrings("SENT_AFTER_ANSWER", hooks.finish_assistant_text.?);
-    try expectModuleStatus(&hooks, 0, .need_user, "Not sent: test provider serialization failed · Enter to send again, ↑ to edit, Esc to stop");
+    try expectModuleStatus(&hooks, 0, .need_user, "Not sent: test provider serialization failed · enter to send again, ↑ to edit, esc to stop");
 }
 
 test "a request fx itself could not send still ends the turn where nobody can answer" {
@@ -15184,7 +15184,7 @@ test "a request fx could not send writes its whole reason in the transcript, pas
     }
     try std.testing.expect(noted);
     // The status line keeps its cut form, so it fits.
-    try std.testing.expect(std.mem.endsWith(u8, needUserText(&hooks).?, "... · Enter to send again, ↑ to edit, Esc to stop"));
+    try std.testing.expect(std.mem.endsWith(u8, needUserText(&hooks).?, "... · enter to send again, ↑ to edit, esc to stop"));
 }
 
 test "processQueuedPrompt clears the waiting status when the retrying status cannot be published" {
@@ -16012,7 +16012,7 @@ test "processQueuedPrompt resends a content-filtered request three times, then w
     try expectModuleStatus(&hooks, 0, .retrying, "Blocked by the content filter · retrying (1/3)");
     try expectModuleStatus(&hooks, 1, .retrying, "Blocked by the content filter · retrying (2/3)");
     try expectModuleStatus(&hooks, 2, .retrying, "Blocked by the content filter · retrying (3/3)");
-    try expectModuleStatus(&hooks, 3, .need_user, "Blocked by the content filter · press Esc and rephrase");
+    try expectModuleStatus(&hooks, 3, .need_user, "Blocked by the content filter · press esc and rephrase");
     try expectRecovered(&hooks, 5);
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
 }
@@ -16036,7 +16036,7 @@ test "processQueuedPrompt waits for the user after a rejected request and resend
     try runFakePrompt(&gateway, &hooks, config, fixture.job());
 
     try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
-    try std.testing.expectEqualStrings("The provider rejected this request · press Esc", needUserText(&hooks).?);
+    try std.testing.expectEqualStrings("The provider rejected this request · press esc", needUserText(&hooks).?);
     try expectWaitingReason(&hooks, "unsupported parameter");
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
 }
@@ -16066,7 +16066,7 @@ test "processQueuedPrompt ends a rejected request's wait on a provider switch an
 
     // The request was built for the provider the person left: no resend.
     try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
-    try std.testing.expectEqualStrings("The provider rejected this request · press Esc", needUserText(&hooks).?);
+    try std.testing.expectEqualStrings("The provider rejected this request · press esc", needUserText(&hooks).?);
     try expectPromptRestored(&hooks, job);
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
 }
@@ -17223,7 +17223,7 @@ test "processQueuedPrompt hands the prompt back when a provider switch ends a co
     // The block and its three resends, then the wait the switch ended.
     try std.testing.expectEqual(@as(usize, 4), gateway.request_models.items.len);
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
-    try expectModuleStatus(&hooks, 3, .need_user, "Blocked by the content filter · press Esc and rephrase");
+    try expectModuleStatus(&hooks, 3, .need_user, "Blocked by the content filter · press esc and rephrase");
     try expectPromptRestored(&hooks, job);
 }
 
@@ -17278,7 +17278,7 @@ test "processQueuedPrompt hands the prompt back when a provider switch ends a st
 
     try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
     try std.testing.expectEqualStrings(
-        "Still too long after compacting · press Esc and shorten your message",
+        "Still too long after compacting · press esc and shorten your message",
         needUserText(&hooks).?,
     );
     try expectPromptRestored(&hooks, job);
@@ -17371,7 +17371,7 @@ test "processQueuedPrompt ends a rejected request on Esc like any other interrup
     try runFakePrompt(&gateway, &hooks, config, fixture.job());
 
     try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
-    try std.testing.expectEqualStrings("The provider rejected this request · press Esc", needUserText(&hooks).?);
+    try std.testing.expectEqualStrings("The provider rejected this request · press esc", needUserText(&hooks).?);
     try expectWaitingReason(&hooks, "unsupported parameter");
     try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
 }
@@ -18143,7 +18143,7 @@ test "processQueuedPrompt sends a refused request again with the team a reload r
     try std.testing.expectEqual(@as(usize, 2), hooks.system_notices.items.len);
     try std.testing.expect(std.mem.find(u8, hooks.system_notices.items[0], "not allowed for this team") != null);
     try std.testing.expectEqualStrings(
-        "fx sent this request for the Vercel team team-a.\n└ Wrong team? Press Esc twice, run /login, choose another team, and send it again.",
+        "fx sent this request for the Vercel team team-a.\n└ Wrong team? Press esc twice, run /login, choose another team, and send it again.",
         hooks.system_notices.items[1],
     );
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
@@ -18229,7 +18229,7 @@ test "processQueuedPrompt names a refused login's team by its id when its slug i
 
     try std.testing.expectEqual(@as(usize, 2), hooks.system_notices.items.len);
     try std.testing.expectEqualStrings(
-        "fx sent this request for the Vercel team team_a.\n└ Wrong team? Press Esc twice, run /login, choose another team, and send it again.",
+        "fx sent this request for the Vercel team team_a.\n└ Wrong team? Press esc twice, run /login, choose another team, and send it again.",
         hooks.system_notices.items[1],
     );
 }
@@ -18262,7 +18262,7 @@ test "processQueuedPrompt names no team for a refused login whose slug and id ar
 
     try std.testing.expectEqual(@as(usize, 2), hooks.system_notices.items.len);
     try std.testing.expectEqualStrings(
-        "fx sent this request for this login's Vercel team.\n└ Wrong team? Press Esc twice, run /login, choose another team, and send it again.",
+        "fx sent this request for this login's Vercel team.\n└ Wrong team? Press esc twice, run /login, choose another team, and send it again.",
         hooks.system_notices.items[1],
     );
 }
@@ -19375,7 +19375,7 @@ test "processQueuedPrompt waits for the user when a request is still too long af
     // fx compacts once on its own and sends no extra request before asking.
     try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
     try std.testing.expectEqualStrings(
-        "Still too long after compacting · press Esc and shorten your message",
+        "Still too long after compacting · press esc and shorten your message",
         needUserText(&hooks).?,
     );
     try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
