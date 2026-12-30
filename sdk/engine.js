@@ -479,6 +479,10 @@ function encodeJournalRecord(events) {
   return encoder.encode(JSON.stringify({ format: journalRecordFormat, events }));
 }
 
+function wellFormedJson(value) {
+  return JSON.stringify(value)?.replace(/\\(?:\\|u[dD][89a-fA-F][0-9a-fA-F]{2})/g, (match) => (match === "\\\\" ? match : "\uFFFD"));
+}
+
 function persistenceBytes(value, what) {
   if (value instanceof Uint8Array) return value;
   if (value instanceof ArrayBuffer) return new Uint8Array(value);
@@ -1194,10 +1198,10 @@ function typedToolContent({ text, images: given, isError }) {
   let images = given;
   if (promptImageDataBytes(images) > maxPromptImagesDataBytes) images = omitReferencedImageData(images);
   if (promptImageDataBytes(images) > maxPromptImagesDataBytes) throw new RangeError("tool images exceed the result limit");
-  let content = JSON.stringify({ text, images });
+  let content = wellFormedJson({ text, images });
   if (encoder.encode(content).length > maxPromptImagesDataBytes) {
     images = omitReferencedImageData(images);
-    content = JSON.stringify({ text, images });
+    content = wellFormedJson({ text, images });
   }
   if (encoder.encode(content).length > maxPromptImagesDataBytes) throw new RangeError("typed tool result exceeds the result limit");
   return { content, rich: true, isError, images };
@@ -1655,7 +1659,8 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   // result reaches the core, as a prompt's do, so the session's records name
   // them. The tool has already run, so an image the store refuses is not
   // lost: it stays in the result, and the records hold it inline.
-  const storedToolContent = async (value) => {
+  const storedToolContent = async (value, stopped) => {
+    if (stopped()) return null;
     const normalized = hostToolContent(value);
     if (!imageStore || !normalized.images?.some((image) => image.data !== undefined)) return normalized;
     const stored = new Map();
@@ -1665,6 +1670,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       // Data that is not base64 is the core's to refuse.
       try { bytes = base64ToBytes(image.data); } catch { continue; }
       const name = await imageName(bytes);
+      if (stopped()) return null;
       try {
         await imageStorage.put(name, bytes);
         stored.set(image.data, name);
@@ -1672,6 +1678,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         // Not stored: the result keeps the image, and the records hold it
         // inline.
       }
+      if (stopped()) return null;
     }
     if (!stored.size) return normalized;
     // Stored images carry their names, so the core names them too.
@@ -1693,6 +1700,12 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     let onAbort;
     const aborted = new Promise((resolve) => { onAbort = () => resolve(); });
     controller.signal.addEventListener("abort", onAbort, { once: true });
+    const stopped = () => controller.signal.aborted || !isCurrentTurn(turn);
+    const storeResult = (result) => {
+      const storing = storedToolContent(result, stopped);
+      storing.catch(() => {});
+      return Promise.race([storing, aborted]);
+    };
     let content = "";
     let rich = false;
     let isError = false;
@@ -1711,17 +1724,19 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         });
       });
       const value = await Promise.race([execution, aborted]);
-      if (!controller.signal.aborted) {
-        const normalized = await storedToolContent(value);
+      if (!stopped()) {
+        const normalized = await storeResult(value);
+        if (!normalized || stopped()) return { content: "", isError: false, rich: false, cancelled: true };
         content = normalized.content;
         rich = normalized.rich;
         isError = normalized.isError === true;
       }
     } catch (error) {
       isError = true;
-      if (error?.toolResult?.type === "libfx.tool-result") {
+      if (!stopped() && error?.toolResult?.type === "libfx.tool-result") {
         try {
-          const normalized = await storedToolContent(error.toolResult);
+          const normalized = await storeResult(error.toolResult);
+          if (!normalized || stopped()) return { content: "", isError: true, rich: false, cancelled: true };
           content = normalized.content;
           rich = normalized.rich;
         } catch {
@@ -1768,7 +1783,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     // A cancelled turn sends no prompt, except the resume that ends it as
     // cancelled, which asks the model nothing.
     if (message.method === "session/prompt" && activeTurn?.cancelled && message.params?._meta?.fx?.cancelled !== true) throw new Error("Cancelled");
-    runtime.write(`${JSON.stringify(message)}\n`);
+    runtime.write(`${wellFormedJson(message)}\n`);
     if (message.method === "session/prompt") activeTurn?.promptWritten();
   };
   const request = (method, params = {}) => new Promise((resolve, reject) => {
