@@ -121,8 +121,6 @@ const ImageRange = struct {
     extent: usize,
 };
 
-extern const __ehdr_start: u8;
-
 var cached_image_base: std.atomic.Value(usize) = .init(0);
 var cached_image_extent: std.atomic.Value(usize) = .init(0);
 
@@ -173,7 +171,8 @@ fn computeMachoImageRange() ?ImageRange {
 }
 
 fn computeElfImageRange() ?ImageRange {
-    const base = @intFromPtr(&__ehdr_start);
+    // From auxv, because Zig's incremental ELF linker defines no header symbol.
+    const base = std.process.getBaseAddress();
     const base_bytes: [*]const u8 = @ptrFromInt(base);
     const ehdr = std.mem.bytesToValue(std.elf.ElfN.Ehdr, base_bytes[0..@sizeOf(std.elf.ElfN.Ehdr)]);
     if (!std.mem.eql(u8, &ehdr.ident.magic, std.elf.MAGIC)) return null;
@@ -1184,6 +1183,22 @@ test "crash panic record writes pc_offset as lowercase hex when known and omits 
     try std.testing.expect(no_pc_fatal.get("pc_offset") == null);
 }
 
+/// The executable's load address as libc reports it, to check
+/// `computeElfImageRange` against a source it does not use.
+fn libcImageBase() ?usize {
+    var base: ?usize = null;
+    _ = std.c.dl_iterate_phdr(struct {
+        fn first(info: *std.c.dl_phdr_info, _: usize, data: ?*anyopaque) callconv(.c) c_int {
+            const out: *?usize = @ptrCast(@alignCast(data));
+            for (info.phdr[0..info.phnum]) |phdr| {
+                if (phdr.type == .LOAD and phdr.offset == 0) out.* = info.addr + phdr.vaddr;
+            }
+            return 1; // libc lists the executable first, so stop here.
+        }
+    }.first, @ptrCast(&base));
+    return base;
+}
+
 test "crash panic pcOffsetFromBase subtracts image base and rejects out-of-range addresses" {
     const sample: ImageRange = .{ .base = 0x1000_0000, .extent = 0x1000 };
     try std.testing.expectEqual(@as(?usize, 0x200), pcOffsetFromBase(0x1000_0200, sample));
@@ -1196,10 +1211,10 @@ test "crash panic pcOffsetFromBase subtracts image base and rejects out-of-range
     try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(null, sample));
     try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(0x1000_0200, null));
 
+    if (comptime builtin.target.os.tag == .linux) {
+        try std.testing.expectEqual(libcImageBase(), computeImageRange().?.base);
+    }
     if (computeImageRange()) |range| {
-        if (comptime builtin.target.ofmt == .elf) {
-            try std.testing.expectEqual(std.process.getBaseAddress(), range.base);
-        }
         try std.testing.expect(range.extent > 0);
         try std.testing.expect(range.extent < 512 * 1024 * 1024);
 
