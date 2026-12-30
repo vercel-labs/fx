@@ -1298,14 +1298,10 @@ fn writeRecordedTranscriptAppendInPlace(
     }
 
     const saved_shimmer_active = if (comptime @hasField(Runtime, "shimmer_active")) self.shimmer_active else false;
-    const saved_shimmer_is_overlay = if (comptime @hasField(Runtime, "shimmer_is_overlay")) self.shimmer_is_overlay else false;
+    const saved_beat_clock = if (comptime @hasField(Runtime, "live_row_beat_clock")) self.live_row_beat_clock else null;
     self.writeTranscriptBytes(alloc, metrics, text, true) catch |err| return err;
-    if (comptime @hasField(Runtime, "shimmer_active") and @hasField(Runtime, "shimmer_is_overlay")) {
-        // The shadow append never copied its own forgetShimmer back; keep
-        // the live shimmer state as it was before the write.
-        self.shimmer_active = saved_shimmer_active;
-        self.shimmer_is_overlay = saved_shimmer_is_overlay;
-    }
+    if (comptime @hasField(Runtime, "shimmer_active")) self.shimmer_active = saved_shimmer_active;
+    if (comptime @hasField(Runtime, "live_row_beat_clock")) self.live_row_beat_clock = saved_beat_clock;
     self.notebook.next_entry_id +%= 1;
     if (class == .command_output) {
         derived.noteRowsAt(&self.notebook, old_len);
@@ -3437,6 +3433,10 @@ pub fn appendRawBytesEntryClassifiedAt(
     return entry_id;
 }
 
+pub fn setLastTurnRecap(self: anytype, turn_recap: transcript_blocks.TurnRecap) void {
+    self.notebook.entries.items[self.notebook.entries.items.len - 1].raw_bytes.turn_recap = turn_recap;
+}
+
 pub fn insertRawBytesEntryClassifiedAfter(
     self: anytype,
     alloc: Allocator,
@@ -5141,21 +5141,6 @@ pub fn appendReplaceableTranscriptLineClassified(
     return entry_id;
 }
 
-pub fn replaceTrailingTranscriptLine(self: anytype, alloc: Allocator, metrics: *Metrics, text: []const u8) !bool {
-    _ = metrics;
-    if (!self.notebook.replaceable_last_line or text.len == 0) return false;
-    if (self.notebook.replaceable_start > self.notebook.transcript.items.len) return false;
-
-    debug_trace.logf("replace", "enter replaceable_row={d} replaceable_start={d} old_bytes={d} new_bytes={d} cols={d}", .{ self.replaceable_row, self.notebook.replaceable_start, self.notebook.transcript.items.len - self.notebook.replaceable_start, text.len, self.transcriptWrapCols() });
-
-    if (!try replaceTrailingTranscriptLineSilent(self, alloc, text)) return false;
-    self.recomputeCursorFromTranscript();
-    requestTranscriptPaint(self);
-
-    debug_trace.logf("replace", "exit new_cursor={d},{d}", .{ self.transcriptCursorRow(), self.cursor_col });
-    return true;
-}
-
 pub fn appendReplaceableTranscriptLineSilent(self: anytype, alloc: Allocator, text: []const u8) !u32 {
     if (text.len == 0) return 0;
     try self.assertCanMutateTranscript();
@@ -5177,11 +5162,10 @@ pub fn appendReplaceableTranscriptLineSilent(self: anytype, alloc: Allocator, te
     const start = self.notebook.transcript.items.len - appended;
 
     // Mirror the replaceable line into the entries list as its own
-    // raw_bytes entry. Subsequent replaces target this trailing
-    // entry via `replaceTrailingTranscriptLineSilent` so spinners
-    // stay a single entry rather than accumulating historical
-    // ticks in the entries list. The append ends any earlier line, so
-    // this line is set after it.
+    // raw_bytes entry. Subsequent updates target this trailing entry
+    // via `updateRawBytesEntry` so it stays a single entry rather than
+    // accumulating historical ticks in the entries list. The append
+    // ends any earlier line, so this line is set after it.
     const entry_id = try appendRawBytesEntry(self, alloc, dup);
     handed_off = true;
     self.notebook.replaceable_start = start;
@@ -5194,60 +5178,6 @@ pub fn appendReplaceableTranscriptLineSilentClassified(self: anytype, alloc: All
     const entry_id = try appendReplaceableTranscriptLineSilent(self, alloc, text);
     _ = setRawEntryClass(self, entry_id, class);
     return entry_id;
-}
-
-pub fn replaceTrailingTranscriptLineSilent(self: anytype, alloc: Allocator, text: []const u8) !bool {
-    if (!self.notebook.replaceable_last_line or text.len == 0) return false;
-
-    if (self.notebook.replaceable_start > self.notebook.transcript.items.len) return false;
-    try self.assertCanMutateTranscript();
-    // The steps that can fail come first: the tail entry's new bytes, and
-    // the transcript's room for the line, so the cut and the write after
-    // them cannot fail.
-    const tail: ?*TranscriptEntry = if (self.notebook.entries.items.len > 0 and
-        self.notebook.entries.items[self.notebook.entries.items.len - 1] == .raw_bytes)
-        &self.notebook.entries.items[self.notebook.entries.items.len - 1]
-    else
-        null;
-    const new_bytes: ?[]u8 = if (tail != null) try alloc.dupe(u8, text) else null;
-    var entry_owns_bytes = false;
-    errdefer if (!entry_owns_bytes) if (new_bytes) |bytes| alloc.free(bytes);
-    // The capped write keeps no more than the cap, so the room it needs
-    // stops there too.
-    const transcript_capacity = @min(
-        self.notebook.max_transcript_bytes,
-        self.notebook.replaceable_start +| text.len,
-    );
-    try self.notebook.transcript.ensureTotalCapacity(alloc, transcript_capacity);
-    self.notebook.transcript_cache_origin_untrimmed = false;
-    self.notebook.transcript.items.len = self.notebook.replaceable_start;
-    _ = try appendCappedWithinCapacity(
-        &self.notebook.transcript,
-        alloc,
-        text,
-        self.notebook.max_transcript_bytes,
-        &self.notebook.replaceable_last_line,
-        &self.notebook.replaceable_start,
-    );
-
-    // Mirror: while replaceable is active, the trailing raw_bytes
-    // entry represents the replaceable content. Swap its bytes in
-    // place so the entry count stays stable across ticks and the
-    // spinner remains a single logical entry.
-    if (tail) |entry| {
-        noteRawChange(&self.notebook, self.notebook.entries.items.len - 1, text, entry.raw_bytes.class);
-        alloc.free(entry.raw_bytes.bytes);
-        entry.raw_bytes.bytes = new_bytes.?;
-        entry_owns_bytes = true;
-        try pruneOrphanedCommandState(self, alloc);
-    }
-    reconcileTranscriptAnchorAfterSourceChange(
-        self,
-        true,
-        "replaceable_tail_replacement",
-        .strict,
-    );
-    return true;
 }
 
 pub fn writeNotice(

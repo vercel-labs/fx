@@ -199,7 +199,8 @@ test "a libfx prompt holds at most its limit of images and image bytes" {
     try std.testing.expect(!fitsLibfxPrompt(&over));
 }
 
-fn promptExecutionFailure(err: anyerror) anyerror!TerminalOutcome {
+fn promptExecutionFailure(alloc: Allocator, err: anyerror, provider: model_provider.ProviderId) anyerror!TerminalOutcome {
+    if (server.signInRequiredError(alloc, err, provider)) |rpc_error| return .{ .rpc_error = rpc_error };
     return switch (err) {
         error.ModelImageCapabilityUnavailable,
         error.SubscriptionNativeImageUnavailable,
@@ -220,33 +221,33 @@ fn promptExecutionFailure(err: anyerror) anyerror!TerminalOutcome {
             .code = ErrorCode.internal_error,
             .message = manualCompactFailureMessage(err),
         } },
-        // The turn's Google account signed out and no account is active.
-        // Choosing one is a sign-in, so the client can offer it, as every
-        // missing sign-in is answered (`server.missingSignInError`).
-        error.GoogleNoActiveAccount => .{ .rpc_error = .{
-            .code = ErrorCode.authentication_required,
-            .message = credentials.no_active_google_account_message,
-        } },
-        // An older fx changed the shared fx login and fx could not check the
-        // account: the turn stops before it sends, and a sign-in confirms it.
-        error.OldFxLoginChanged => .{ .rpc_error = .{
-            .code = ErrorCode.authentication_required,
-            .message = credentials.older_fx_changed_login_message,
-        } },
         else => err,
     };
 }
 
+fn expectAuthRpc(err: anyerror, provider: model_provider.ProviderId, msg: []const u8) !void {
+    const out = try promptExecutionFailure(std.testing.allocator, err, provider);
+    try std.testing.expectEqual(ErrorCode.authentication_required, out.rpc_error.code);
+    try std.testing.expectEqualStrings(msg, out.rpc_error.message);
+}
+
 test "a turn whose shared fx login an older fx changed ends asking the person to confirm their account" {
-    const outcome = try promptExecutionFailure(error.OldFxLoginChanged);
-    try std.testing.expectEqual(ErrorCode.authentication_required, outcome.rpc_error.code);
-    try std.testing.expectEqualStrings(credentials.older_fx_changed_login_message, outcome.rpc_error.message);
+    try expectAuthRpc(error.OldFxLoginChanged, .gateway, credentials.older_fx_changed_login_message);
 }
 
 test "a turn whose Google account signed out with no account active ends with that message" {
-    const outcome = try promptExecutionFailure(error.GoogleNoActiveAccount);
-    try std.testing.expectEqual(ErrorCode.authentication_required, outcome.rpc_error.code);
-    try std.testing.expectEqualStrings(credentials.no_active_google_account_message, outcome.rpc_error.message);
+    try expectAuthRpc(error.GoogleNoActiveAccount, .google, credentials.no_active_google_account_message);
+}
+
+test "promptExecutionFailure maps credential refresh and authority errors to auth_required" {
+    const chg = auth_runtime.preparationFailureNotice(error.CredentialAuthorityChanged).?;
+    try expectAuthRpc(error.CredentialRefreshUnavailable, .codex, credentials.missing_chatgpt_credential_message);
+    for ([_]anyerror{
+        error.CredentialAuthorityChanged, error.ChatGptAccountChanged,
+        error.GoogleAccountChanged,       error.GrokAccountChanged,
+    }) |e| try expectAuthRpc(e, .codex, chg);
+    const t_err = promptExecutionFailure(std.testing.allocator, error.OAuthRequestFailed, .codex);
+    try std.testing.expectError(error.OAuthRequestFailed, t_err);
 }
 
 /// A yielded turn stays open in the journal for its host to resume; ending
@@ -611,9 +612,9 @@ const AcpContext = struct {
     /// so the text after it starts a new paragraph.
     after_notice: bool = false,
     stop_reason: acp_types.StopReason = .end_turn,
-    /// The request ended on fx's content-filter status: the filter blocked
-    /// the reply and every resend of it.
-    content_filter_blocked: bool = false,
+    /// Set when the request ends on a content-filter status. The diagnostic
+    /// owns the bounded, terminal-safe text from that status.
+    content_filter_diagnostic: ?types.ModelFailureDiagnostic = null,
     /// finalizeTurn saw fx keep this failed turn in its history. A stop after
     /// that, such as a content-filter block, keeps end_turn instead of refusal
     /// (`applyRefusalStopReason`).
@@ -889,7 +890,9 @@ const AcpContext = struct {
     /// stopped; only the stop reason differs.
     fn refuseAfterContentFilter(self: *AcpContext) void {
         self.applyRefusalStopReason();
-        self.sendOwnText(self.operationalMessageId(), content_filter_refusal_text) catch |err| {
+        const detail = if (self.content_filter_diagnostic) |*diagnostic| diagnostic.view() else "";
+        const text = if (detail.len == 0) content_filter_refusal_text else detail;
+        self.sendOwnText(self.operationalMessageId(), text) catch |err| {
             debug_trace.logf("acp", "content filter refusal text not sent err={t}", .{err});
         };
     }
@@ -3434,7 +3437,7 @@ fn endPrompt(
             commitCancelledJournalTurn(alloc, state.alloc, session, prompt_input) catch |commit_err| {
                 debug_trace.logf("session", "event=libfx_journal_interrupted_commit_failed err={t}", .{commit_err});
             };
-        } else if (refusesAfterContentFilter(err, ctx.content_filter_blocked, state.cfg.minimalKernel())) {
+        } else if (refusesAfterContentFilter(err, ctx.content_filter_diagnostic != null, state.cfg.minimalKernel())) {
             // The turn ends as a failed one does, but the client gets a
             // refusal it can show instead of an error. A turn fx kept ends
             // with end_turn, so ACP keeps it in the next prompt.
@@ -3450,7 +3453,7 @@ fn endPrompt(
                 debug_trace.logf("session", "event=libfx_journal_turn_end_failed err={t} turn_err={t}", .{ end_err, err });
             };
             dropFailedV2Turn(state, session, err);
-            return promptExecutionFailure(err);
+            return promptExecutionFailure(alloc, err, session.provider);
         }
     };
     dropRefusedV2Turn(state, session, ctx.stop_reason);
@@ -6117,14 +6120,14 @@ fn runReportTurns(
                 dropRefusedV2Turn(state, session, ctx.stop_reason);
                 return null;
             }
-            if (refusesAfterContentFilter(err, ctx.content_filter_blocked, state.cfg.minimalKernel())) {
+            if (refusesAfterContentFilter(err, ctx.content_filter_diagnostic != null, state.cfg.minimalKernel())) {
                 ctx.refuseAfterContentFilter();
                 dropRefusedV2Turn(state, session, ctx.stop_reason);
                 return null;
             }
             if (err == error.Cancelled and session.cancel_flag.load(.seq_cst)) return null;
             dropFailedV2Turn(state, session, err);
-            return try promptExecutionFailure(err);
+            return try promptExecutionFailure(alloc, err, session.provider);
         };
         dropRefusedV2Turn(state, session, ctx.stop_reason);
         try endJournalTurn(alloc, state.alloc, session);
@@ -6409,7 +6412,9 @@ fn pushRouteRecoveryStatus(
     status: types.RouteRecoveryStatus,
 ) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    if (status.kind == .content_filter) ctx.content_filter_blocked = true;
+    if (status.kind == .content_filter) {
+        ctx.content_filter_diagnostic = if (status.has_refusal_explanation) status.diagnostic orelse .{} else .{};
+    }
     try ctx.sendModelRecoveryStatus(status);
 }
 
@@ -7750,7 +7755,7 @@ test "mapToolKind maps common tools" {
 }
 
 test "ACP ends a turn stopped at the crash-loop guard with the notice and its code" {
-    const outcome = try promptExecutionFailure(error.CrashLoop);
+    const outcome = try promptExecutionFailure(std.testing.allocator, error.CrashLoop, .gateway);
     switch (outcome) {
         .rpc_error => |rpc_error| {
             try std.testing.expectEqual(ErrorCode.crash_loop, rpc_error.code);
@@ -7764,7 +7769,7 @@ test "ACP ends a turn stopped at the crash-loop guard with the notice and its co
 }
 
 test "ACP ends a turn whose compaction could not confirm its save by telling the client to reopen the session" {
-    const outcome = try promptExecutionFailure(error.SessionPersistenceUncertain);
+    const outcome = try promptExecutionFailure(std.testing.allocator, error.SessionPersistenceUncertain, .gateway);
     switch (outcome) {
         .rpc_error => |rpc_error| {
             try std.testing.expectEqual(ErrorCode.internal_error, rpc_error.code);
@@ -7780,7 +7785,7 @@ test "ACP maps selected-model image capability failures to one stable error" {
         error.SubscriptionNativeImageUnavailable,
     };
     for (failures) |failure| {
-        const outcome = try promptExecutionFailure(failure);
+        const outcome = try promptExecutionFailure(std.testing.allocator, failure, .gateway);
         switch (outcome) {
             .rpc_error => |rpc_error| {
                 try std.testing.expectEqual(ErrorCode.invalid_params, rpc_error.code);
@@ -7792,7 +7797,7 @@ test "ACP maps selected-model image capability failures to one stable error" {
             .stop_reason => return error.UnexpectedStopReason,
         }
     }
-    try std.testing.expectError(error.OutOfMemory, promptExecutionFailure(error.OutOfMemory));
+    try std.testing.expectError(error.OutOfMemory, promptExecutionFailure(std.testing.allocator, error.OutOfMemory, .gateway));
 }
 
 test "provider terminal status maps only terminal outcomes" {
@@ -10733,9 +10738,12 @@ fn runAcpRoutedChildForTest(case: AcpRoutedChildCase) !AcpRoutedChildForTest {
         // The client switched the session to Grok, which signed in.
         secret.zeroAndFree(alloc, state.api_key);
         state.api_key = try alloc.dupe(u8, "live-grok-token");
+        if (state.account_id) |prev| alloc.free(prev);
+        state.account_id = try alloc.dupe(u8, "acct_fixture");
         state.credential_source = .grok_subscription;
         state.credential_refresh_after_ms = case.live_refresh_after_ms;
         active.api_key = state.api_key;
+        active.account_id = state.account_id;
         active.credential_source = .grok_subscription;
         active.credential_refresh_after_ms = case.live_refresh_after_ms;
     } else if (parent_provider != .gateway) {
@@ -10848,7 +10856,7 @@ test "a subagent never sends its copy of the Gateway key on a Grok route that th
     try std.testing.expectEqualStrings("stored-access", grok.secret());
 }
 
-test "a subagent signs in again when its copy of the Grok login is due for a refresh, and keeps the copy before then" {
+test "a subagent signs in again when its copy of the Grok login is due for a refresh, and revalidates before then" {
     // A refresh time long past: the copy is due, so the child reads the stored login.
     const refreshed = try runAcpRoutedChildForTest(.{
         .parent_provider = .grok,
@@ -10862,7 +10870,7 @@ test "a subagent signs in again when its copy of the Grok login is due for a ref
     try std.testing.expectEqual(types.CredentialSource.grok_subscription, refreshed.source.?);
     try std.testing.expectEqualStrings("stored-access", refreshed.secret());
 
-    // A refresh time in 2100: the copy is not due, so the child sends it and reads nothing.
+    // A refresh time in 2100: file-only Grok still revalidates against the store without calling the issuer.
     const kept = try runAcpRoutedChildForTest(.{
         .parent_provider = .grok,
         .child_provider = .grok,
@@ -10873,7 +10881,7 @@ test "a subagent signs in again when its copy of the Grok login is due for a ref
     });
     try std.testing.expectEqual(@as(usize, 1), kept.requests);
     try std.testing.expectEqual(types.CredentialSource.grok_subscription, kept.source.?);
-    try std.testing.expectEqualStrings("live-grok-token", kept.secret());
+    try std.testing.expectEqualStrings("stored-access", kept.secret());
     try std.testing.expectEqual(@as(usize, 0), kept.transport_calls);
     try std.testing.expectEqual(@as(usize, 0), kept.store_calls);
 }
@@ -13469,6 +13477,12 @@ test "ACP title paths keep the captured TurnSignIn when live state switches acco
         .user = .{ .text = @constCast("fix title auth isolation") },
         .assistant = @constCast("done"),
     } });
+    const acct_a_json =
+        "{\"version\":2,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
+        "\"access_token\":\"tok-acct-a\",\"refresh_token\":\"refresh\"," ++
+        "\"expires_at_ms\":4102444800000,\"scope\":\"openid offline_access\"," ++
+        "\"token_type\":\"Bearer\",\"team_id\":\"team-shared\",\"account_id\":\"acct-a\"}";
+    try oauth_session.seedLoginForTest(alloc, null, acct_a_json);
     try Helpers.adopt(&state, alloc, "tok-acct-a", "acct-a", "team-shared", .fx_login, stored_login_testing.far_future_ms);
 
     var hook: Hook = .{ .state = &state, .alloc = alloc };

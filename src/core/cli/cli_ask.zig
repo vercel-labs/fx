@@ -422,6 +422,7 @@ fn runAskChild(
         // Hook trust is enforced unconditionally in subagent_agent_adapter (.trust_required = true).
         .user_hooks = if (ctx.user_hooks) |*rt| rt else null,
         .recovery_retry_budget_ms = ctx.recovery_retry_budget_ms,
+        .omit_reasoning_summary = true,
     }, turn, message, admission, cancel);
 }
 
@@ -522,6 +523,7 @@ pub const PromptRunResult = struct {
     error_code: ?[]const u8 = null,
     auth_failure: ?auth_runtime.FailureSnapshot = null,
     recovery: ?types.RouteRecoveryStatus = null,
+    refusal_fallback: types.OpusFallback = .{},
     usage: types.Usage = .{},
     /// Owned. What each subagent that did work in the run used, in the order
     /// each first ran; empty when none did. Not part of `usage`, which is
@@ -819,6 +821,7 @@ const RunOptions = struct {
     command_timeout_ms: ?usize = null,
     save_session: bool = true,
     resume_target: ?ResumeTarget = null,
+    launch_folder: ?[]const u8 = null,
     color_enabled: bool = true,
     provider_override: ?model_provider.ProviderId = null,
     model_override: ?[]const u8 = null,
@@ -1083,6 +1086,7 @@ const AskContext = struct {
     image_snapshot_temp_dir: ?[]u8 = null,
     prompt_snapshot_committed: bool = false,
     last_recovery_status: ?types.RouteRecoveryStatus = null,
+    refusal_fallback: types.OpusFallback = .{},
     /// The recovery status kind and attempt last printed as a notice. fx
     /// ask cannot redraw a line, so it prints a module status only when its
     /// kind or attempt changes, not on every one-second refresh.
@@ -2137,6 +2141,7 @@ fn runWithParsedOptions(
         .command_timeout_ms = options.timeout_ms,
         .save_session = !options.no_save,
         .resume_target = options.resume_target,
+        .launch_folder = launch_folder,
         .color_enabled = !no_color,
         .provider_override = options.agent.provider,
         .model_override = options.agent.model,
@@ -3000,7 +3005,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     try ctx.checkCancellation();
     if (options.deps.load_mcp_host) |load_host| {
         ctx.mcp_host = try load_host(alloc, startup.workspace_root, ctx.toolRegistry(), .{ .questions = ctx.mcp_elicitation_capabilities });
-        if (ctx.mcp_host) |h| try reportUnapprovedMcpServers(&ctx, h);
+        if (ctx.mcp_host) |h| try reportUnapprovedMcpServers(&ctx, h, options.launch_folder);
     }
     try ctx.checkCancellation();
     const session_child_capability = ctx.sessionChildCapability();
@@ -3080,6 +3085,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .cancel_flag = ctx.cancelFlag(),
         .recovery_retry_budget_ms = ctx.recovery_retry_budget_ms,
         .recovery_retry_budget_exhausted = &ctx.retry_budget_exhausted,
+        .omit_reasoning_summary = true,
         .workspace_root = ctx.workspace_root,
         .access_scope = ctx.workspace_access.scope(ctx.workspace_root),
         .context_limits = ctx.context_limits,
@@ -3296,6 +3302,12 @@ fn maybeStartAskTitleTask(
     const excerpt = session_title_generation.promptExcerpt(prompt) orelse return null;
     // A custom connection may need no key; its adapter checks the one it gets.
     if (ctx.credential_source != .host_managed and ctx.credential_source != .configured and ctx.api_key.len == 0) return null;
+    if (auth_runtime.SharedSignIn.forSource(ctx.credential_source, ctx.account_id, ctx.gateway_team)) |sign_in| {
+        if (!auth_runtime.requestPathCredentialVerifiedRecently(sign_in.source)) {
+            var stored = (auth_runtime.readStoredCredential(ctx.alloc, sign_in) catch return null) orelse return null;
+            stored.deinit(ctx.alloc);
+        }
+    }
     const task = session_title_generation.Task.create(.{
         .session_id = session_id,
         .model = title_model,
@@ -3445,6 +3457,7 @@ fn takePromptRunResult(ctx: *AskContext, alloc: Allocator) !PromptRunResult {
         .error_code = ctx.typed_error_code,
         .auth_failure = ctx.auth_failure,
         .recovery = ctx.last_recovery_status,
+        .refusal_fallback = ctx.refusal_fallback,
         .usage = ctx.usage_total,
         .subagents = subagents,
     };
@@ -3630,16 +3643,12 @@ fn refreshGatewayCredential(
     rejected_token: ?[]const u8,
 ) !?agent_runtime.RefreshedGatewayCredential {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    if (mode == .if_needed and auth_runtime.requestPathCredentialVerifiedRecently(source)) {
-        debug_trace.logf("auth", "credential refresh skipped source={t} reason=verified_recently", .{source});
-        return null;
-    }
     var transport: oauth_transport.Cancellable = .{
         .inner = ctx.cfg.gateway_provider.oauth_transport,
         .cancel_flag = ctx.cancelFlag(),
         .cancel_until_sent = true,
     };
-    var refreshed = (try auth_runtime.refreshCredentialForAccount(
+    var refreshed = (try auth_runtime.refreshRequestPathCredential(
         transport.provider(),
         ctx.alloc,
         source,
@@ -3649,7 +3658,11 @@ fn refreshGatewayCredential(
     )) orelse return null;
     defer refreshed.deinit(ctx.alloc);
     // A team change is refused above, so the request keeps its team.
-    return .{ .token = try adoptRefreshedAskCredential(ctx, alloc, &refreshed) };
+    const token = adoptRefreshedAskCredential(ctx, alloc, &refreshed) catch |err| {
+        if (err == error.CredentialAuthorityChanged) auth_runtime.invalidateRequestPathCredentialVerification(source);
+        return err;
+    };
+    return .{ .token = token };
 }
 
 fn adoptRefreshedAskCredential(
@@ -3862,6 +3875,7 @@ fn finalizeTurn(raw_ctx: *anyopaque, finished: types.TurnFinished) !void {
     if (finished.outcome == .failed or finished.outcome == .paused) {
         ctx.failed = true;
     }
+    if (finished.outcome == .completed or finished.refusal_fallback.active) ctx.refusal_fallback = finished.refusal_fallback;
     if (finished.outcome == .completed) discard_restarted_json_preview(ctx);
 }
 
@@ -5208,6 +5222,7 @@ fn writeRawAssistantBytes(ctx: *AskContext, text: []const u8) !void {
 
 fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    ctx.worker.noteToolLifecycle(std.heap.c_allocator, event);
     if (ctx.output_mode.isTerminal()) {
         var scratch = std.heap.ArenaAllocator.init(ctx.alloc);
         defer mem_utils.deinit_arena_ref(&scratch);
@@ -5776,7 +5791,7 @@ fn pushRouteRecoveryStatus(raw_ctx: *anyopaque, status: types.RouteRecoveryStatu
         .content_filter,
         => !ctx.output_mode.capturesJson() and ctx.output_mode != .quiet,
     };
-    if (!notice) return;
+    if (!notice or (status.kind == .retrying and recovery_policy.isRefusalFallbackStatus(status.text.slice()))) return;
     var label_buf: [types.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
     try pushSystemNotice(raw_ctx, status.label(&label_buf));
 }
@@ -6013,23 +6028,35 @@ fn emitCommandStatusEvent(ctx: *AskContext, call_id: []const u8, text: []const u
 /// Why a configured server isn't there, one `note:` line each, as `fx mcp
 /// list` says it; then one line naming the project servers still waiting
 /// for approval.
-fn reportUnapprovedMcpServers(ctx: *AskContext, h: *mcp_host.Host) !void {
+noinline fn reportUnapprovedMcpServers(ctx: *AskContext, h: *mcp_host.Host, launch_folder: ?[]const u8) !void {
     var arena: std.heap.ArenaAllocator = .init(ctx.alloc);
     defer mem_utils.deinit_arena_ref(&arena);
-    for (try h.notesCopy(arena.allocator())) |note| {
+    const aa = arena.allocator();
+    for (try h.notesCopy(aa)) |note| {
         try ctx.writeStderr("note: ");
         try ctx.writeStderr(note);
         try ctx.writeStderr("\n");
     }
-    var listed = false;
-    for (h.runtime.servers()) |s| {
+    var count: usize = 0;
+    var first: []const u8 = "";
+    for (h.runtime.servers()) |*s| {
         if (s.held != .waiting_for_approval) continue;
-        try ctx.writeStderr(if (listed) ", " else "fx ask: skipped unapproved project MCP servers: ");
+        try ctx.writeStderr(if (count > 0) ", " else "fx ask: skipped unapproved project MCP servers: ");
         // Printable: `loadHost` skips a server whose name isn't.
         try ctx.writeStderr(s.name);
-        listed = true;
+        if (count == 0) first = s.name;
+        count += 1;
     }
-    if (listed) try ctx.writeStderr(". Approve with fx mcp approve <name> before retrying.\n");
+    if (count == 0) return;
+    const cwd = launch_folder orelse (io_mod.realpathAlloc(aa, ".") catch null);
+    try ctx.writeStderr(". Approve with: ");
+    if (cwd == null or !std.mem.eql(u8, cwd.?, ctx.workspace_root)) {
+        const root = try text_utils.encodeTerminalSafe(aa, ctx.workspace_root, 512);
+        try ctx.writeStderr(try mcp_verbs.commandLine(aa, "cd", &.{root.bytes}));
+        try ctx.writeStderr(" && ");
+    }
+    try ctx.writeStderr(try mcp_verbs.commandLine(aa, "fx", &.{ "mcp", "approve", if (count == 1) first else "--all" }));
+    try ctx.writeStderr("\n");
 }
 
 /// A question fx declined, as a warning in the transcript, where `fx ask` shows its other notices. The responder
@@ -6880,6 +6907,11 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
             try writer.writeByte('}');
         }
         try writer.writeByte(']');
+    }
+    var fb_buf: [64]u8 = undefined;
+    if (recovery_policy.refusalFallbackNotice(&fb_buf, result.refusal_fallback)) |fb_text| {
+        try writer.writeAll(",\"model_fallback\":");
+        try text_utils.writeJsonCompact(fb_text, writer);
     }
     if (result.error_code) |error_code| {
         try writer.writeAll(",\"error\":");

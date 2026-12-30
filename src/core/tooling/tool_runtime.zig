@@ -2588,6 +2588,7 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .lifecycle_allocator = ctx.session_allocator,
         .cancel_flag = runtimeCancelFlag(ctx),
         .tool_yield_flag = &ctx.worker.tool_yield_requested,
+        .mail_yield_since_ms = &ctx.worker.mail_yield_since_ms,
         .has_trailing_ready_call = ctx.has_trailing_ready_call,
         .defer_wait = ctx.defer_wait,
         .steer_yield_immediate = ctx.steer_yield_immediate,
@@ -2627,6 +2628,7 @@ fn terminal_lease_cleanup_dispatch_context(
     var dispatch = typedDispatchContext(ctx, arena);
     dispatch.cancel_flag = null;
     dispatch.tool_yield_flag = null;
+    dispatch.mail_yield_since_ms = null;
     return dispatch;
 }
 
