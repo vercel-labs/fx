@@ -1067,7 +1067,7 @@ function normalizeHostTools(value) {
   // return anything, and a keyed tool's fields once.
   let entries;
   if (Array.isArray(value)) {
-    const length = value.length;
+    const length = Number(value.length);
     if (length > maxHostTools) throw new RangeError(`tools exceed the ${maxHostTools} tool libfx limit`);
     entries = Array.from({ length }, (_, index) => value[index]);
   } else if (value && typeof value === "object") {

@@ -338,6 +338,29 @@ try {
     assert.equal(spawns, shouldReject ? 0 : 1, `fuzz trial ${trial} spawn count`);
   }
 
+  // Proxy array whose length coerces differently on repeated reads must coerce once.
+  let lenCalls = 0;
+  let proxyReads = 0;
+  const shiftingLength = new Proxy([], {
+    get(target, prop, receiver) {
+      if (prop === "length") return { valueOf() { lenCalls += 1; return lenCalls === 1 ? 1 : 1025; } };
+      if (typeof prop === "string" && /^\d+$/.test(prop)) {
+        proxyReads += 1;
+        return { name: `p${prop}`, description: "ok", inputSchema: { type: "object" }, execute: () => "ok" };
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  let proxySpawns = 0;
+  const proxySentinel = new Error("stop-after-normalize");
+  await assert.rejects(
+    createSharedEngine({ apiKey: "bounds-test-key", tools: shiftingLength, runtimeFactory() { proxySpawns += 1; throw proxySentinel; } }),
+    (error) => error === proxySentinel,
+  );
+  assert.equal(lenCalls, 1, "Proxy array length must be coerced only once");
+  assert.equal(proxyReads, 1, "Proxy array must not read past coerced length");
+  assert.equal(proxySpawns, 1);
+
   console.log("native host tools bounds passed");
 } finally {
   await rm(home, { recursive: true, force: true });
