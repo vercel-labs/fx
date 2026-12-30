@@ -3,7 +3,7 @@
 // and cross-model / loopback-endpoint replay boundaries.
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import {
@@ -19,7 +19,7 @@ import {
   startDynamicFakeGateway,
   TITLE_GENERATION_MARKER,
 } from "./tmux-helpers";
-import { endedLogLines, rebuildLog } from "./saved-sessions";
+import { endedLogLines, rebuildLog, sessionDir } from "./saved-sessions";
 
 const TIMEOUT_MS = 30_000;
 const OPENAI_MODEL = "openai/gpt-5.5";
@@ -2001,5 +2001,339 @@ describe("AI Gateway provider replay metadata scope", () => {
 
     expect(serverErrors).toEqual([]);
     expect(proxy.tried).toEqual([]);
+  }, TIMEOUT_MS * 2);
+
+  test("gateway replay deduplicates identical vertex thoughtSignature on capture and preserves resumed history", async () => {
+    const GOOGLE_MODEL = "google/gemini-2.5-flash";
+    const googleCatalog = [toolModel(GOOGLE_MODEL, { owned_by: "google", tags: ["tool-use", "reasoning"] })];
+
+    const h = await createHarness(googleCatalog);
+    const trace1 = join(h.home, "trace-capture.log");
+    const trace2 = join(h.home, "trace-resume.log");
+    writeFileSync(join(h.workspace, "note.txt"), "NOTE_BODY\n");
+    h.setReplies([
+      fakeGatewaySse([
+        { type: "reasoning-start", id: "r_dup" },
+        { type: "reasoning-delta", id: "r_dup", delta: "dup" },
+        {
+          type: "reasoning-end",
+          id: "r_dup",
+          providerMetadata: {
+            googleVertex: { thoughtSignature: "SIG_IDENTICAL" },
+            vertex: { thoughtSignature: "SIG_IDENTICAL" },
+          },
+        },
+        { type: "reasoning-start", id: "r_sib" },
+        {
+          type: "reasoning-end",
+          id: "r_sib",
+          providerMetadata: {
+            googleVertex: { thoughtSignature: "SIG_SIB" },
+            vertex: { thoughtSignature: "SIG_SIB", serverToolCallId: "srv_1" },
+          },
+        },
+        { type: "reasoning-start", id: "r_diff" },
+        {
+          type: "reasoning-end",
+          id: "r_diff",
+          providerMetadata: {
+            googleVertex: { thoughtSignature: "SIG_A" },
+            vertex: { thoughtSignature: "SIG_B" },
+          },
+        },
+        {
+          type: "tool-call",
+          toolCallId: "call_dup",
+          toolName: "read_file",
+          input: { path: "note.txt" },
+          providerMetadata: {
+            googleVertex: { thoughtSignature: "SIG_IDENTICAL" },
+            vertex: { thoughtSignature: "SIG_IDENTICAL" },
+          },
+        },
+        finishEvent("tool-calls"),
+      ]),
+      fakeGatewayFinalText("CAPTURED_OK"),
+      fakeGatewayFinalText("RESUMED_OK"),
+    ]);
+
+    const first = await h.ask(["Read note.txt"], { FX_MODEL: GOOGLE_MODEL, FX_TRACE_LOG: trace1 });
+    const sid = first.json.session_id as string;
+    expect(h.gateway.requests, `trace: ${trace1}`).toHaveLength(2);
+    const req2Parts = assistantParts(parseBody(h.gateway.requests[1]!.body));
+    const reasoningParts = req2Parts.filter((p) => p.type === "reasoning");
+    expect(reasoningParts, `trace: ${trace1}`).toHaveLength(3);
+    expect(reasoningParts[0]?.providerOptions, `trace: ${trace1}`).toEqual({
+      googleVertex: { thoughtSignature: "SIG_IDENTICAL" },
+    });
+    expect(Object.prototype.hasOwnProperty.call(reasoningParts[0]!.providerOptions, "vertex")).toBe(false);
+    expect(reasoningParts[1]?.providerOptions, `trace: ${trace1}`).toEqual({
+      googleVertex: { thoughtSignature: "SIG_SIB" },
+      vertex: { serverToolCallId: "srv_1" },
+    });
+    expect(Object.prototype.hasOwnProperty.call(reasoningParts[1]!.providerOptions.vertex, "thoughtSignature")).toBe(false);
+    expect(reasoningParts[2]?.providerOptions, `trace: ${trace1}`).toEqual({
+      googleVertex: { thoughtSignature: "SIG_A" },
+      vertex: { thoughtSignature: "SIG_B" },
+    });
+    const callPart = req2Parts.find((p) => p.type === "tool-call" && p.toolCallId === "call_dup");
+    expect(callPart?.providerOptions, `trace: ${trace1}`).toEqual({
+      googleVertex: { thoughtSignature: "SIG_IDENTICAL" },
+    });
+    expect(Object.prototype.hasOwnProperty.call(callPart!.providerOptions, "vertex")).toBe(false);
+
+    // Check saved v2 session log for the identical-only session has googleVertex and no vertex.
+    const hIdentical = await createHarness(googleCatalog);
+    const traceIdentical = join(hIdentical.home, "trace-identical.log");
+    writeFileSync(join(hIdentical.workspace, "note.txt"), "NOTE_BODY\n");
+    hIdentical.setReplies([
+      fakeGatewaySse([
+        { type: "reasoning-start", id: "r_only" },
+        {
+          type: "reasoning-end",
+          id: "r_only",
+          providerMetadata: {
+            googleVertex: { thoughtSignature: "SIG_DISK_ONLY" },
+            vertex: { thoughtSignature: "SIG_DISK_ONLY" },
+          },
+        },
+        {
+          type: "tool-call",
+          toolCallId: "call_only",
+          toolName: "read_file",
+          input: { path: "note.txt" },
+          providerMetadata: {
+            googleVertex: { thoughtSignature: "SIG_DISK_ONLY" },
+            vertex: { thoughtSignature: "SIG_DISK_ONLY" },
+          },
+        },
+        finishEvent("tool-calls"),
+      ]),
+      fakeGatewayFinalText("DISK_OK"),
+    ]);
+    const identicalRun = await hIdentical.ask(["Read note.txt"], {
+      FX_MODEL: GOOGLE_MODEL,
+      FX_TRACE_LOG: traceIdentical,
+    });
+    const identicalSid = identicalRun.json.session_id as string;
+    const diskLog = readFileSync(join(sessionDir(hIdentical.home, identicalSid), "log.jsonl"), "utf8");
+    const savedPartsJson = assistantLogLines(hIdentical.home, identicalSid)[0]!.data.provider_replay.parts_json as string;
+    expect(diskLog, `trace: ${traceIdentical}`).toContain("googleVertex");
+    expect(diskLog, `trace: ${traceIdentical}`).not.toContain('"vertex"');
+    expect(diskLog, `trace: ${traceIdentical}`).not.toContain('\\"vertex\\"');
+    expect(savedPartsJson, `trace: ${traceIdentical}`).toContain('"googleVertex"');
+    expect(savedPartsJson, `trace: ${traceIdentical}`).not.toContain('"vertex"');
+    const savedParts = JSON.parse(savedPartsJson);
+    expect(savedParts[0].providerOptions).toEqual({ googleVertex: { thoughtSignature: "SIG_DISK_ONLY" } });
+    expect(savedParts[1].providerOptions).toEqual({ googleVertex: { thoughtSignature: "SIG_DISK_ONLY" } });
+    hIdentical.close();
+
+    // Resuming a pre-saved v2 session containing both namespaces sends both verbatim.
+    const legacyOpts = {
+      googleVertex: { thoughtSignature: "SIG_LEGACY_DUP" },
+      vertex: { thoughtSignature: "SIG_LEGACY_DUP" },
+    };
+    const legacyParts = JSON.stringify([
+      { type: "reasoning", text: "legacy", providerOptions: legacyOpts },
+      { type: "tool-call", toolCallId: "call_dup", providerOptions: legacyOpts },
+    ]);
+    let patched = false;
+    rebuildLog(h.home, sid, (line) => {
+      if (!patched && line.kind === "item" && line.type === "assistant") {
+        patched = true;
+        return {
+          ...line,
+          data: {
+            ...line.data,
+            provider_replay: {
+              source: { provider: "gateway", model: GOOGLE_MODEL },
+              parts_json: legacyParts,
+            },
+          },
+        };
+      }
+      return line;
+    });
+    expect(patched).toBe(true);
+
+    await h.ask(["--resume", sid, "Continue"], { FX_MODEL: GOOGLE_MODEL, FX_TRACE_LOG: trace2 });
+    expect(h.gateway.requests, `trace: ${trace2}`).toHaveLength(3);
+    const req3Parts = assistantParts(parseBody(h.gateway.requests[2]!.body));
+    const resumedReasoning = req3Parts.find((p) => p.type === "reasoning" && p.text === "legacy");
+    const resumedCall = req3Parts.find((p) => p.type === "tool-call" && p.toolCallId === "call_dup");
+    expect(resumedReasoning?.providerOptions, `trace: ${trace2}`).toEqual(legacyOpts);
+    expect(resumedCall?.providerOptions, `trace: ${trace2}`).toEqual(legacyOpts);
+    expect(h.proxy.tried).toEqual([]);
+  }, TIMEOUT_MS);
+
+  test("gateway replay vertex thoughtSignature fuzz with fixed seed", async () => {
+    const GOOGLE_MODEL = "google/gemini-2.5-flash";
+    const CASES = [
+      "identical",
+      "identical_with_sibling",
+      "differing",
+      "vertex_only",
+      "googleVertex_only",
+      "cross_event_gv_then_v",
+      "cross_event_v_then_gv",
+      "non_string_null",
+    ] as const;
+    type CaseKind = (typeof CASES)[number];
+
+    const mulberry32 = (seed: number) => {
+      let state = seed >>> 0;
+      return () => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    };
+    const rng = mulberry32(0x20261234);
+    const randBool = () => rng() < 0.5;
+    const pick = <T,>(items: readonly T[]): T => items[Math.floor(rng() * items.length)]!;
+    const shuffle = <T,>(items: readonly T[]): T[] => {
+      const out = [...items];
+      for (let i = out.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(rng() * (i + 1));
+        [out[i], out[j]] = [out[j]!, out[i]!];
+      }
+      return out;
+    };
+
+    const orderedObj = (entries: Array<[string, unknown]>, reverse: boolean): Record<string, unknown> => {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of reverse ? [...entries].reverse() : entries) out[k] = v;
+      return out;
+    };
+
+    const buildCase = (kind: CaseKind, tag: string, revNs: boolean, revVertex: boolean) => {
+      const sig = `SIG_${tag}`;
+      const sigB = `SIG_${tag}_OTHER`;
+      const sib = `srv_${tag}`;
+      switch (kind) {
+        case "identical":
+          return {
+            events: [orderedObj([["googleVertex", { thoughtSignature: sig }], ["vertex", { thoughtSignature: sig }]], revNs)],
+            expected: { googleVertex: { thoughtSignature: sig } },
+          };
+        case "identical_with_sibling":
+          return {
+            events: [
+              orderedObj(
+                [
+                  ["googleVertex", { thoughtSignature: sig }],
+                  ["vertex", orderedObj([["thoughtSignature", sig], ["serverToolCallId", sib]], revVertex)],
+                ],
+                revNs,
+              ),
+            ],
+            expected: { googleVertex: { thoughtSignature: sig }, vertex: { serverToolCallId: sib } },
+          };
+        case "differing":
+          return {
+            events: [orderedObj([["googleVertex", { thoughtSignature: sig }], ["vertex", { thoughtSignature: sigB }]], revNs)],
+            expected: { googleVertex: { thoughtSignature: sig }, vertex: { thoughtSignature: sigB } },
+          };
+        case "vertex_only":
+          return {
+            events: [{ vertex: { thoughtSignature: sig } }],
+            expected: { vertex: { thoughtSignature: sig } },
+          };
+        case "googleVertex_only":
+          return {
+            events: [{ googleVertex: { thoughtSignature: sig } }],
+            expected: { googleVertex: { thoughtSignature: sig } },
+          };
+        case "cross_event_gv_then_v":
+          return {
+            events: [{ googleVertex: { thoughtSignature: sig } }, { vertex: { thoughtSignature: sig } }],
+            expected: { googleVertex: { thoughtSignature: sig } },
+          };
+        case "cross_event_v_then_gv":
+          return {
+            events: [{ vertex: { thoughtSignature: sig } }, { googleVertex: { thoughtSignature: sig } }],
+            expected: { googleVertex: { thoughtSignature: sig } },
+          };
+        case "non_string_null":
+          return {
+            events: [orderedObj([["googleVertex", { thoughtSignature: null }], ["vertex", { thoughtSignature: null }]], revNs)],
+            expected: { googleVertex: { thoughtSignature: null }, vertex: { thoughtSignature: null } },
+          };
+      }
+    };
+
+    const guaranteed = shuffle(CASES);
+    const trials = Array.from({ length: 20 }, (_, i) => ({
+      index: i,
+      reasoning: buildCase(i < guaranteed.length ? guaranteed[i]! : pick(CASES), `r_${i}`, randBool(), randBool()),
+      toolCall: buildCase(pick(CASES), `c_${i}`, randBool(), randBool()),
+      reasoningOnStart: randBool(),
+      toolOnStart: randBool(),
+    }));
+
+    const runTrial = async (t: (typeof trials)[number]) => {
+      const h = await createHarness([toolModel(GOOGLE_MODEL, { owned_by: "google", tags: ["tool-use", "reasoning"] })]);
+      try {
+        writeFileSync(join(h.workspace, "note.txt"), `trial-${t.index}\n`);
+        const sseEvents: unknown[] = [];
+        const rId = `r_${t.index}`;
+        const cId = `c_${t.index}`;
+
+        if (t.reasoning.events.length === 2) {
+          sseEvents.push({ type: "reasoning-start", id: rId, providerMetadata: t.reasoning.events[0] });
+          sseEvents.push({ type: "reasoning-delta", id: rId, delta: "plan" });
+          sseEvents.push({ type: "reasoning-end", id: rId, providerMetadata: t.reasoning.events[1] });
+        } else if (t.reasoningOnStart) {
+          sseEvents.push({ type: "reasoning-start", id: rId, providerMetadata: t.reasoning.events[0] });
+          sseEvents.push({ type: "reasoning-delta", id: rId, delta: "plan" });
+          sseEvents.push({ type: "reasoning-end", id: rId });
+        } else {
+          sseEvents.push({ type: "reasoning-start", id: rId });
+          sseEvents.push({ type: "reasoning-delta", id: rId, delta: "plan" });
+          sseEvents.push({ type: "reasoning-end", id: rId, providerMetadata: t.reasoning.events[0] });
+        }
+
+        if (t.toolCall.events.length === 2) {
+          sseEvents.push({ type: "tool-input-start", id: cId, toolName: "read_file", providerMetadata: t.toolCall.events[0] });
+          sseEvents.push({ type: "tool-input-delta", id: cId, delta: '{"path":"note.txt"}' });
+          sseEvents.push({
+            type: "tool-call",
+            toolCallId: cId,
+            toolName: "read_file",
+            input: { path: "note.txt" },
+            providerMetadata: t.toolCall.events[1],
+          });
+        } else if (t.toolOnStart) {
+          sseEvents.push({ type: "tool-input-start", id: cId, toolName: "read_file", providerMetadata: t.toolCall.events[0] });
+          sseEvents.push({ type: "tool-input-delta", id: cId, delta: '{"path":"note.txt"}' });
+          sseEvents.push({ type: "tool-call", toolCallId: cId, toolName: "read_file", input: { path: "note.txt" } });
+        } else {
+          sseEvents.push({
+            type: "tool-call",
+            toolCallId: cId,
+            toolName: "read_file",
+            input: { path: "note.txt" },
+            providerMetadata: t.toolCall.events[0],
+          });
+        }
+        sseEvents.push(finishEvent("tool-calls"));
+
+        h.setReplies([fakeGatewaySse(sseEvents), fakeGatewayFinalText("OK")]);
+        await h.ask(["--no-save", "Read note.txt"], { FX_MODEL: GOOGLE_MODEL });
+        expect(h.gateway.requests, `trial ${t.index} requests`).toHaveLength(2);
+        const parts = assistantParts(parseBody(h.gateway.requests[1]!.body));
+        const rPart = parts.find((p) => p.type === "reasoning");
+        const cPart = parts.find((p) => p.type === "tool-call" && p.toolCallId === cId);
+        expect(rPart?.providerOptions, `trial ${t.index} reasoning`).toEqual(t.reasoning.expected);
+        expect(cPart?.providerOptions, `trial ${t.index} tool-call`).toEqual(t.toolCall.expected);
+      } finally {
+        h.close();
+      }
+    };
+
+    for (let i = 0; i < trials.length; i += 4) {
+      await Promise.all(trials.slice(i, i + 4).map(runTrial));
+    }
   }, TIMEOUT_MS * 2);
 });

@@ -1628,6 +1628,7 @@ pub const SessionFacts = struct {
     attention: AttentionState,
     backend: Backend,
     timed_out: bool = false,
+    alternate_screen: bool = false,
     output_cursor: RawCursor,
     unread_range: ?RawRange = null,
     raw_gap: ?RawGap = null,
