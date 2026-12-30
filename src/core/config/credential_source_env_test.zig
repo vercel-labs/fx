@@ -36,7 +36,7 @@ fn fuzzRaw(rng: std.Random, buf: *[128]u8, pool: []const []const u8, i: usize, s
 fn openHome(h: *slt.StoredLoginHome, json: []const u8) !void {
     try h.install(T.allocator);
     errdefer h.deinit();
-    var d = try h.tmp.dir.openDir(io_mod.getIo(), ".fx", .{});
+    var d = try h.tmp.dir.openDir(io_mod.getIo(), ".fx", .{ .iterate = true });
     defer d.close(io_mod.getIo());
     try d.setPermissions(io_mod.getIo(), .fromMode(0o700));
     try h.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = ".fx/settings.json", .data = json, .flags = .{ .permissions = .fromMode(0o600) } });
