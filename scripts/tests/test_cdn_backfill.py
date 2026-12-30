@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import re
@@ -25,6 +26,7 @@ PLATFORMS = ("linux-x86_64", "linux-aarch64", "macos-x86_64", "macos-aarch64")
 # backfill loop that shares the loop's input would then take the versions
 # still to come.
 FAKE_GH = r'''#!/usr/bin/env python3
+import fnmatch
 import os
 import pathlib
 import sys
@@ -35,10 +37,25 @@ if args[:2] != ["release", "download"]:
     raise SystemExit(f"unexpected gh arguments: {args}")
 if args[2] == os.environ.get("FAKE_GH_MISSING_VERSION"):
     raise SystemExit(1)
+patterns = [args[i + 1] for i, a in enumerate(args) if a == "--pattern"]
 folder = pathlib.Path(args[args.index("--dir") + 1])
+omit = set(os.environ.get("FAKE_GH_OMIT", "").split())
+available = {}
 for platform in os.environ["PLATFORMS"].split():
-    (folder / f"fx-{platform}.tar.gz").write_text(args[2])
-    (folder / f"fx-{platform}.tar.gz.sha256").write_text(args[2])
+    available[f"fx-{platform}.tar.gz"] = args[2].encode()
+    available[f"fx-{platform}.tar.gz.sha256"] = args[2].encode()
+available["SHA256SUMS"] = f"# {args[2]}\n".encode()
+available["SHA256SUMS.sig"] = bytes(range(128, 192))
+matched = 0
+for name, data in available.items():
+    if name in omit:
+        continue
+    if patterns and not any(fnmatch.fnmatchcase(name, p) for p in patterns):
+        continue
+    (folder / name).write_bytes(data)
+    matched += 1
+if matched == 0:
+    raise SystemExit(1)
 '''
 
 # mktemp as GNU coreutils makes it, the one Linux runners have: -d makes a
@@ -55,6 +72,7 @@ print(tempfile.mkdtemp(prefix="tmp.", dir=os.environ.get("TMPDIR") or "/tmp"))
 '''
 
 FAKE_CURL = r'''#!/usr/bin/env python3
+import json
 import os
 import pathlib
 import signal
@@ -68,9 +86,19 @@ if os.environ.get("FAKE_CURL_CANCEL"):
     raise SystemExit(1)
 args = sys.argv[1:]
 url = args[args.index("-X") + 2]
+headers = {
+    k.lower(): v
+    for i, x in enumerate(args)
+    if i and args[i - 1] == "-H"
+    for k, v in [x.split(": ", 1)]
+}
 with pathlib.Path(os.environ["FAKE_CURL_LOG"]).open("a") as log:
     log.write(url + "\n")
-print("200", end="")
+if detail := os.environ.get("FAKE_CURL_DETAIL_LOG"):
+    with pathlib.Path(detail).open("a") as log:
+        log.write(json.dumps({"url": url, "headers": headers}) + "\n")
+fail_suffix = os.environ.get("FAKE_CURL_FAIL_SUFFIX", "")
+print("500" if fail_suffix and url.endswith(fail_suffix) else "200", end="")
 '''
 
 
@@ -124,10 +152,15 @@ class BackfillLoopTests(unittest.TestCase):
     def assert_every_version_uploaded(self, result: subprocess.CompletedProcess[str], uploaded: list[str]) -> None:
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         for version in VERSIONS:
+            base = f"https://blob.vercel-storage.com/cli/{version}"
             for platform in PLATFORMS:
-                self.assertIn(f"https://blob.vercel-storage.com/cli/{version}/fx-{platform}.tar.gz", uploaded)
-                self.assertIn(f"https://blob.vercel-storage.com/cli/{version}/fx-{platform}.tar.gz.sha256", uploaded)
-        self.assertIn(f"Uploaded: {len(VERSIONS) * len(PLATFORMS) * 2}", result.stdout)
+                self.assertIn(f"{base}/fx-{platform}.tar.gz", uploaded)
+                self.assertIn(f"{base}/fx-{platform}.tar.gz.sha256", uploaded)
+            sig_url, sums_url = f"{base}/SHA256SUMS.sig", f"{base}/SHA256SUMS"
+            self.assertIn(sig_url, uploaded)
+            self.assertIn(sums_url, uploaded)
+            self.assertLess(uploaded.index(sig_url), uploaded.index(sums_url))
+        self.assertIn(f"Uploaded: {len(VERSIONS) * (len(PLATFORMS) * 2 + 2)}", result.stdout)
 
     def test_every_version_is_uploaded_when_commands_read_stdin(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -159,9 +192,60 @@ class BackfillLoopTests(unittest.TestCase):
             result, uploaded = self.run_backfill(root, TMPDIR=str(tmp), FAKE_GH_MISSING_VERSION=VERSIONS[-1])
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("Skipped:  1", result.stdout)
-            self.assertEqual(len(uploaded), (len(VERSIONS) - 1) * len(PLATFORMS) * 2)
+            self.assertEqual(len(uploaded), (len(VERSIONS) - 1) * (len(PLATFORMS) * 2 + 2))
             self.assertTrue((sibling / "keep").exists(), "the cleanup removed a folder the step does not own")
             self.assertEqual(list(tmp.iterdir()), [], "the step left a version folder behind")
+
+    def test_signed_manifest_order_headers_and_failure_modes(self) -> None:
+        version = "v0.0.22"
+        base = f"https://blob.vercel-storage.com/cli/{version}"
+        with self.subTest("signed release uploads sig before sums with release content-types"), tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            detail = root / "detail.jsonl"
+            result, uploaded = self.run_backfill(root, VERSIONS=version, FAKE_CURL_DETAIL_LOG=str(detail))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            rows = [json.loads(line) for line in detail.read_text(encoding="utf-8").splitlines()]
+            by_url = {row["url"]: row["headers"] for row in rows}
+            sig_url, sums_url = f"{base}/SHA256SUMS.sig", f"{base}/SHA256SUMS"
+            self.assertEqual(len(uploaded), 10)
+            self.assertEqual(uploaded[8:], [sig_url, sums_url])
+            self.assertEqual(by_url[sig_url]["x-content-type"], "application/octet-stream")
+            self.assertEqual(by_url[sums_url]["x-content-type"], "text/plain")
+            self.assertEqual(by_url[sig_url]["x-cache-control-max-age"], "31536000")
+            self.assertEqual(by_url[sums_url]["x-cache-control-max-age"], "31536000")
+            self.assertIn("Uploaded: 10", result.stdout)
+            self.assertIn("Skipped:  0", result.stdout)
+            self.assertIn("Failed:   0", result.stdout)
+
+        with self.subTest("sig upload failure skips SHA256SUMS and fails"), tempfile.TemporaryDirectory() as temp:
+            result, uploaded = self.run_backfill(
+                pathlib.Path(temp), VERSIONS=version, FAKE_CURL_FAIL_SUFFIX="/SHA256SUMS.sig"
+            )
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(f"{base}/SHA256SUMS.sig", uploaded)
+            self.assertNotIn(f"{base}/SHA256SUMS", uploaded)
+            self.assertIn("Uploaded: 8", result.stdout)
+            self.assertIn("Failed:   1", result.stdout)
+
+        for omit in ("SHA256SUMS", "SHA256SUMS.sig"):
+            with self.subTest(partial_pair_omit=omit), tempfile.TemporaryDirectory() as temp:
+                result, uploaded = self.run_backfill(pathlib.Path(temp), VERSIONS=version, FAKE_GH_OMIT=omit)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertNotIn(f"{base}/SHA256SUMS.sig", uploaded)
+                self.assertNotIn(f"{base}/SHA256SUMS", uploaded)
+                self.assertIn("Uploaded: 8", result.stdout)
+                self.assertIn("Failed:   1", result.stdout)
+
+        with self.subTest("legacy release without either manifest file skips cleanly"), tempfile.TemporaryDirectory() as temp:
+            result, uploaded = self.run_backfill(
+                pathlib.Path(temp), VERSIONS="v0.0.21", FAKE_GH_OMIT="SHA256SUMS SHA256SUMS.sig"
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(len(uploaded), 8)
+            self.assertIn("missing SHA256SUMS and SHA256SUMS.sig", result.stdout)
+            self.assertIn("Uploaded: 8", result.stdout)
+            self.assertIn("Skipped:  1", result.stdout)
+            self.assertIn("Failed:   0", result.stdout)
 
     def test_cancel_removes_only_the_version_folder(self) -> None:
         # A run cancelled in the middle of a version runs the EXIT trap. A trap

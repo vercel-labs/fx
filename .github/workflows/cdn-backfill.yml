@@ -122,7 +122,9 @@ jobs:
               --repo "$GITHUB_REPOSITORY" \
               --dir "$WORK_DIR" \
               --pattern "fx-*.tar.gz" \
-              --pattern "fx-*.tar.gz.sha256" 2>/dev/null || {
+              --pattern "fx-*.tar.gz.sha256" \
+              --pattern "SHA256SUMS" \
+              --pattern "SHA256SUMS.sig" 2>/dev/null || {
               echo "  no assets found, skipping"
               SKIPPED=$((SKIPPED + 1))
               rm -rf "$WORK_DIR"
@@ -146,6 +148,25 @@ jobs:
                   UPLOADED=$((UPLOADED + 1)) || FAILED=$((FAILED + 1))
               fi
             done
+
+            # Upload SHA256SUMS.sig before SHA256SUMS (matching release.yml and
+            # dev.yml) so SHA256SUMS never appears without its signature.
+            if [ -f "$WORK_DIR/SHA256SUMS.sig" ] && [ -f "$WORK_DIR/SHA256SUMS" ]; then
+              if upload_blob "$WORK_DIR/SHA256SUMS.sig" "${CDN_BASE}/${VERSION}/SHA256SUMS.sig" "application/octet-stream"; then
+                UPLOADED=$((UPLOADED + 1))
+                upload_blob "$WORK_DIR/SHA256SUMS" "${CDN_BASE}/${VERSION}/SHA256SUMS" "text/plain" && \
+                  UPLOADED=$((UPLOADED + 1)) || FAILED=$((FAILED + 1))
+              else
+                echo "  skipping SHA256SUMS (SHA256SUMS.sig upload failed)"
+                FAILED=$((FAILED + 1))
+              fi
+            elif [ -f "$WORK_DIR/SHA256SUMS.sig" ] || [ -f "$WORK_DIR/SHA256SUMS" ]; then
+              echo "  missing SHA256SUMS or SHA256SUMS.sig"
+              FAILED=$((FAILED + 1))
+            else
+              echo "  missing SHA256SUMS and SHA256SUMS.sig"
+              SKIPPED=$((SKIPPED + 1))
+            fi
 
             rm -rf "$WORK_DIR"
             trap - EXIT

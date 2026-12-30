@@ -6,7 +6,8 @@ name: Release dry run
 # a GitHub release, or the CDN.
 #
 # A run on main opens, updates, or closes the issue "Nightly release dry run
-# failed" via scripts/release_dry_run.py. A dispatch on a branch reports nothing.
+# failed" via scripts/release_dry_run.py. A dispatch on a branch, or with
+# enforce_artifact false, reports nothing.
 
 on:
   schedule:
@@ -86,7 +87,7 @@ jobs:
       - select
       - build
     name: Report the result
-    if: always() && github.ref == 'refs/heads/main'
+    if: always() && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_dispatch' || inputs.enforce_artifact)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

@@ -481,9 +481,47 @@ class ReleaseParityTests(unittest.TestCase):
         listed = {line.strip()[2:] for line in needs.group(1).splitlines()}
         self.assertEqual({"select", "build"}, listed)
         self.assertEqual(set(jobs) - {"report"}, listed)
-        self.assertTrue(has_line(body, "if: always() && github.ref == 'refs/heads/main'", "    "))
+        enforce_expr = "github.event_name != 'workflow_dispatch' || inputs.enforce_artifact"
+        self.assertTrue(has_line(jobs["build"], f"enforce_artifact: ${{{{ {enforce_expr} }}}}", "      "))
+        self.assertTrue(
+            has_line(body, f"if: always() && github.ref == 'refs/heads/main' && ({enforce_expr})", "    ")
+        )
         self.assertIn("NEEDS: ${{ toJSON(needs) }}", body)
         self.assertIn("python3 -m scripts.release_dry_run report", body)
+
+    def test_report_if_skips_unenforced_dispatch_and_non_main_refs(self) -> None:
+        parsed = read_workflow(dry_run())
+        cond = parsed["jobs"]["report"]["if"]
+        self.assertIn("always()", cond)
+        py_expr = cond.replace("&&", "and").replace("||", "or")
+
+        def eval_if(event_name: str, ref: str, enforce_artifact: bool | None) -> bool:
+            class Ctx:
+                def __init__(self, **kw: object) -> None:
+                    self.__dict__.update(kw)
+
+            return bool(
+                eval(
+                    py_expr,
+                    {"__builtins__": {}},
+                    {
+                        "always": lambda: True,
+                        "github": Ctx(event_name=event_name, ref=ref),
+                        "inputs": Ctx(enforce_artifact=enforce_artifact),
+                    },
+                )
+            )
+
+        for event_name, ref, enforce_artifact, want in (
+            ("schedule", "refs/heads/main", None, True),
+            ("schedule", "refs/heads/other", None, False),
+            ("workflow_dispatch", "refs/heads/main", True, True),
+            ("workflow_dispatch", "refs/heads/main", False, False),
+            ("workflow_dispatch", "refs/heads/other", True, False),
+            ("workflow_dispatch", "refs/heads/other", False, False),
+        ):
+            with self.subTest(event_name=event_name, ref=ref, enforce_artifact=enforce_artifact):
+                self.assertEqual(want, eval_if(event_name, ref, enforce_artifact))
 
 
 BENCH_PATH = WORKFLOWS / "nightly.yml"
@@ -757,6 +795,28 @@ class ReleaseArtifactIsolationTests(unittest.TestCase):
             res = self._run(self.steps["Extract changelog entry"]["run"], checkout, {**os.environ, "RUNNER_TEMP": str(runner_temp)})
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertEqual((runner_temp / "release-notes.md").read_text(encoding="utf-8"), "## v1.2.3\n- Checkout note\n")
+
+    def test_extract_changelog_runs_before_create_git_tag_and_rejects_short_notes(self) -> None:
+        names = [step.get("name") for step in self.job["steps"]]
+        guard_i = names.index("Guard release archives before publishing")
+        extract_i = names.index("Extract changelog entry")
+        tag_i = names.index("Create git tag")
+        gh_i = names.index("Create GitHub Release")
+        self.assertTrue(guard_i < extract_i < tag_i < gh_i, (guard_i, extract_i, tag_i, gh_i))
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            checkout, runner_temp = root / "checkout", root / "runner temp"
+            checkout.mkdir()
+            runner_temp.mkdir()
+            for label, content in (
+                ("missing markers", "## v1.2.3\n- Note\n"),
+                ("empty block", "<!-- release:start -->\n<!-- release:end -->\n"),
+                ("single line", "<!-- release:start -->\n## v1.2.3\n<!-- release:end -->\n"),
+            ):
+                with self.subTest(label=label):
+                    (checkout / "CHANGELOG.md").write_text(content, encoding="utf-8")
+                    res = self._run(self.steps["Extract changelog entry"]["run"], checkout, {**os.environ, "RUNNER_TEMP": str(runner_temp)})
+                    self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
 
     def test_publish_to_cdn_reads_only_runner_temp_archives(self) -> None:
         script = self.steps["Publish to CDN"]["run"]
