@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import pathlib
+import select
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 
 from scripts import ci_unit_bundle, zig_text
+from scripts.tests.sigterm import default_sigterm, default_sigterm_in_child
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 BUILD_ZIG = REPO_ROOT / "build.zig"
@@ -401,6 +407,82 @@ class ShardedBinaryProofTests(unittest.TestCase):
             probe.chmod(0o755)
             summary = ci_unit_bundle._run_binary([str(probe)], env=ci_unit_bundle.clean_tmux_env(), cwd=root)
             self.assertEqual(summary.passed, 1)
+
+    def test_run_binary_preserves_and_escapes_stderr_on_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            probe = root / "hang"
+            probe.write_text(
+                "#!/bin/sh\n"
+                "printf 'failing.test.alpha \\033[31mred\\npartial-before-timeout' >&2\n"
+                "exec sleep 30\n",
+                encoding="utf-8",
+            )
+            probe.chmod(0o755)
+            buf = io.StringIO()
+            with default_sigterm(), contextlib.redirect_stderr(buf):
+                with self.assertRaisesRegex(ci_unit_bundle.BundleError, "timed out"):
+                    ci_unit_bundle._run_binary(
+                        [str(probe)],
+                        env=ci_unit_bundle.clean_tmux_env(),
+                        cwd=root,
+                        timeout_s=1.0,
+                    )
+            shown = buf.getvalue()
+            self.assertIn("failing.test.alpha \\x1b[31mred", shown)
+            self.assertNotIn("\x1b", shown)
+            self.assertIn("partial-before-timeout", shown)
+
+    def test_run_binary_streams_stderr_live_and_preserves_on_sigterm(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            probe = root / "hang"
+            probe.write_text(
+                f"#!{sys.executable}\n"
+                "import os, time\n"
+                "os.write(2, b'live-line-1\\npartial-before-term')\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            probe.chmod(0o755)
+            code = (
+                "import pathlib; from scripts import ci_unit_bundle; "
+                f"ci_unit_bundle._run_binary([{str(probe)!r}], env=ci_unit_bundle.clean_tmux_env(), cwd=pathlib.Path({str(root)!r}))"
+            )
+            with subprocess.Popen(
+                [sys.executable, "-B", "-c", code],
+                cwd=REPO_ROOT,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                bufsize=0,
+                preexec_fn=default_sigterm_in_child,
+            ) as proc:
+                try:
+                    assert proc.stderr is not None
+                    live = b""
+                    deadline = time.monotonic() + 5.0
+                    while b"live-line-1\n" not in live:
+                        left = deadline - time.monotonic()
+                        if left <= 0:
+                            break
+                        rlist, _, _ = select.select([proc.stderr], [], [], left)
+                        if not rlist:
+                            break
+                        chunk = proc.stderr.read1(4096) if hasattr(proc.stderr, "read1") else os.read(proc.stderr.fileno(), 4096)
+                        if not chunk:
+                            break
+                        live += chunk
+                    proc.send_signal(signal.SIGTERM)
+                    rest = proc.stderr.read()
+                    proc.wait(timeout=5.0)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5.0)
+                rc = proc.returncode
+            self.assertIn(b"live-line-1\n", live, "stderr was not streamed before SIGTERM")
+            self.assertEqual(rc, -signal.SIGTERM)
+            self.assertIn(b"partial-before-term", live + rest)
 
     def test_build_filters_and_pack_run_shards_cover_every_build_shard(self) -> None:
         all_flags: list[str] = []
