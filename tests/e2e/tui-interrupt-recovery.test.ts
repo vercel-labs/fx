@@ -731,8 +731,14 @@ while :; do sleep 1; done
         readTrace(tracePath),
         "file index generation started",
       );
+      // fx word-wraps the row at the pane width, and the temp path's length
+      // moves the break, so match the row with whitespace removed.
+      const observedRowShows = (pane: string, available: boolean) =>
+        pane.replace(/\s+/g, "").includes(
+          `${observedRoot}saved=truecommand_line=falseavailable=${available}active=${available}`,
+        );
       await session.sendText("/workspace list");
-      await session.waitForText("available=true active=true", TIMEOUT);
+      await session.waitForPane((pane) => observedRowShows(pane, true), TIMEOUT);
       expect(countOccurrences(readTrace(tracePath), "file index generation started")).toBe(
         generationStartsBeforeList,
       );
@@ -775,7 +781,7 @@ while :; do sleep 1; done
       // under the row names no command.
       await session.waitForText("● Cancelled ./hold-workspace-cancel.sh", TIMEOUT);
       await session.sendText("/workspace list");
-      await session.waitForText("available=false active=false", TIMEOUT);
+      await session.waitForPane((pane) => observedRowShows(pane, false), TIMEOUT);
       expect(countOccurrences(readTrace(tracePath), "file index generation started")).toBe(
         generationStartsBeforeList + 1,
       );
