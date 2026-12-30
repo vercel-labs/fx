@@ -20,6 +20,7 @@ const debug_trace = @import("../../shared/debug_trace.zig");
 const mcp_tool_result = @import("../../mcp/tool_result.zig");
 const mcp_tool_words = @import("../../mcp/tool_words.zig");
 const result_store = @import("../../session/result_store.zig");
+const activity_status = @import("../../output/activity_status.zig");
 const diff = @import("../../output/diff.zig");
 const file_mutation_contract = @import("../../tooling/file_mutation_contract.zig");
 const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
@@ -43,6 +44,7 @@ const ToolCall = types.ToolCall;
 const AgentRuntimeDeps = runtime_deps.AgentRuntimeDeps;
 const DiffEntryPayload = runtime_tool_contracts.DiffEntryPayload;
 const ToolExecutionResult = runtime_tool_contracts.ToolExecutionResult;
+const live_line_interval_ms: i64 = @divExact(activity_status.activity_blink_half_period_ms, 2);
 
 pub fn isProviderSearchAlias(tool_name: []const u8) bool {
     return tooling_presentation.isProviderSearchAlias(tool_name);
@@ -73,8 +75,8 @@ pub fn providerToolOnlyReads(
 /// valid text can follow a complete object. Null otherwise.
 fn wholeArguments(scratch: Allocator, arguments_json: ?[]const u8) Allocator.Error!?[]const u8 {
     const json = arguments_json orelse return null;
-    const start = std.mem.trimStart(u8, json, " \t\r\n");
-    if (start.len == 0 or start[0] != '{') return null;
+    const trimmed = std.mem.trim(u8, json, " \t\r\n");
+    if (trimmed.len < 2 or trimmed[0] != '{' or trimmed[trimmed.len - 1] != '}') return null;
     return if (try std.json.validate(scratch, json)) json else null;
 }
 
@@ -119,12 +121,16 @@ pub const ProvisionalToolStatuses = struct {
         arguments_sent: bool = false,
         /// Preserved fail-closed steering flag so argument-progress updates do not drop or weaken it.
         blocks_steering: bool = true,
+        line_scanner: tooling_presentation.StreamedLineScanner = .{},
+        sent_lines: types.LiveLineCounts = .{},
+        last_lines_ms: ?i64 = null,
 
         fn deinit(self: *TrackedStatus, alloc: Allocator) void {
             alloc.free(self.id);
             alloc.free(self.tool_name);
             if (self.label_value) |value| alloc.free(value);
             if (self.last_progress_label) |label| alloc.free(label);
+            self.line_scanner.deinit();
             self.* = undefined;
         }
     };
@@ -322,6 +328,9 @@ pub const ProvisionalToolStatuses = struct {
                 // `arguments_json` via `shortCommandSteps`/`collectShortSteps`.
                 if (is_shell) break :resolve null;
                 if (arguments_json) |json| {
+                    if (parsed_args == null) if (self.trackedLabel(tool_id)) |tracked| {
+                        if (tracked.len < provisional_target_max_bytes) break :resolve tracked;
+                    };
                     const value = if (parsed_args) |args| blk: {
                         const presentation = tool_dispatch.presentationForArgs(spec.*, args);
                         is_url_target = presentation.label_arg_kind == .url;
@@ -365,7 +374,7 @@ pub const ProvisionalToolStatuses = struct {
                 text_utils.utf8PrefixByBytes(masked, max_target_bytes)
             else
                 null;
-            fact_target = masked_target;
+            fact_target = if (masked_target) |masked| try scratch.allocator().dupe(u8, masked) else null;
         }
         const shown_label = if (masked_target) |masked|
             (try text_utils.encodeTerminalSafe(scratch.allocator(), masked, max_target_bytes)).bytes
@@ -390,7 +399,12 @@ pub const ProvisionalToolStatuses = struct {
             try execution_memory.redactToolArgumentsJson(scratch.allocator(), shown_tool_name, whole)
         else
             null;
-        if (!recorded and provisional_arguments == null) {
+        if (file_mutation_contract.isToolName(shown_tool_name)) if (shown_arguments_json) |args| {
+            _ = self.tracked.items[index].line_scanner.feed(alloc, std.mem.eql(u8, shown_tool_name, "edit_file"), args);
+        };
+        const lines = self.tracked.items[index].line_scanner.counts;
+        const lines_changed = !std.meta.eql(lines, self.tracked.items[index].sent_lines);
+        if (!recorded and provisional_arguments == null and !lines_changed) {
             if (self.tracked.items[index].last_progress_label) |previous| {
                 if (std.mem.eql(u8, previous, label)) return;
             }
@@ -417,6 +431,7 @@ pub const ProvisionalToolStatuses = struct {
                 .blocks_steering = tracked.blocks_steering,
                 .step_order = tracked.step_order,
                 .cancelled_summary = try trackedCancelledSummary(scratch.allocator(), hooks.tool_registry, tracked),
+                .live_lines = lines,
                 .target = fact_target,
                 .toolbox_entry = fact_entry,
             },
@@ -424,6 +439,7 @@ pub const ProvisionalToolStatuses = struct {
             if (recorded) self.forget(alloc, tool_id);
             return err;
         };
+        self.tracked.items[index].sent_lines = lines;
         hooks.push_tool_lifecycle(hooks.ctx, .{
             .progress = .{
                 .id = lifecycle_id,
@@ -460,10 +476,24 @@ pub const ProvisionalToolStatuses = struct {
         turn_id: u64,
         tool_id: []const u8,
         arguments: []const u8,
+        now_ms: i64,
     ) !void {
         const index = self.findTracked(tool_id) orelse return;
-        const status = self.tracked.items[index];
+        const status = &self.tracked.items[index];
         const is_shell = std.mem.eql(u8, status.tool_name, "shell") or std.mem.eql(u8, status.tool_name, "run_command");
+        var record_lines_ms = false;
+        if (file_mutation_contract.isToolName(status.tool_name)) {
+            const counts = status.line_scanner.feed(alloc, std.mem.eql(u8, status.tool_name, "edit_file"), arguments);
+            record_lines_ms = !std.meta.eql(counts, status.sent_lines);
+            if (status.label_value != null) {
+                const due = if (status.last_lines_ms) |last| now_ms -| last >= live_line_interval_ms else true;
+                if (!record_lines_ms or (!due and status.line_scanner.state != .done)) return;
+                if (try self.publishObserved(hooks, alloc, turn_id, status, arguments)) {
+                    if (self.findTracked(tool_id)) |i| self.tracked.items[i].last_lines_ms = now_ms;
+                }
+                return;
+            }
+        }
         if (status.label_value != null) return;
         if (std.mem.eql(u8, status.tool_name, "subagent")) {
             if (tooling_presentation.subagentStreamedAgent(arguments) == null) return;
@@ -475,9 +505,23 @@ pub const ProvisionalToolStatuses = struct {
             const spec = hooks.tool_registry.lookup(status.tool_name) orelse return;
             if (tooling_presentation.streamedLabelValue(spec.label_arg_kind, arguments) == null) return;
         }
-        const metadata = preflight(hooks.tool_registry, status.tool_name, hooks.pending_tool_headers) orelse return;
-        if (!metadata.emit_provisional) return;
+        if (try self.publishObserved(hooks, alloc, turn_id, status, arguments) and record_lines_ms) {
+            if (self.findTracked(tool_id)) |i| self.tracked.items[i].last_lines_ms = now_ms;
+        }
+    }
+
+    fn publishObserved(
+        self: *ProvisionalToolStatuses,
+        hooks: *const AgentRuntimeDeps,
+        alloc: Allocator,
+        turn_id: u64,
+        status: *const TrackedStatus,
+        arguments: []const u8,
+    ) !bool {
+        const metadata = preflight(hooks.tool_registry, status.tool_name, hooks.pending_tool_headers) orelse return false;
+        if (!metadata.emit_provisional) return false;
         try self.publishWithOrder(hooks, alloc, turn_id, status.id, status.tool_name, metadata.activity_kind, metadata.action_label, null, arguments, null, status.blocks_steering);
+        return true;
     }
 
     /// Whether a toolbox call's arguments so far say what it does: a run or
@@ -3422,10 +3466,10 @@ test "a streaming builtin call's row names its target once that value arrives, a
         var bare_buf: [512]u8 = undefined;
         try std.testing.expectEqualStrings(try formatProvisionalProgressLabel(&bare_buf, action, null), capture.events.items[1].progress.text);
         // Part of the value is not yet a value.
-        try statuses.observeArguments(&hooks, alloc, 7, "call_1", case.partial);
+        try statuses.observeArguments(&hooks, alloc, 7, "call_1", case.partial, 0);
         try std.testing.expectEqual(@as(usize, 2), capture.events.items.len);
         const named = case.named orelse continue;
-        try statuses.observeArguments(&hooks, alloc, 7, "call_1", named);
+        try statuses.observeArguments(&hooks, alloc, 7, "call_1", named, 0);
         try std.testing.expectEqual(@as(usize, 4), capture.events.items.len);
         try std.testing.expectEqualStrings("call_1", capture.events.items[2].provisional.id.call_id);
         var named_buf: [512]u8 = undefined;
@@ -3433,7 +3477,7 @@ test "a streaming builtin call's row names its target once that value arrives, a
         // The rest of the arguments stream in without another publication.
         const more = try std.mem.concat(alloc, u8, &.{ named, "\"" });
         defer alloc.free(more);
-        try statuses.observeArguments(&hooks, alloc, 7, "call_1", more);
+        try statuses.observeArguments(&hooks, alloc, 7, "call_1", more, 0);
         try std.testing.expectEqual(@as(usize, 4), capture.events.items.len);
     }
 }
@@ -3456,7 +3500,7 @@ test "a streaming fetch's row names its URL as url_reader.writeDisplay shows it,
         defer statuses.deinit(alloc);
         const action = (ProvisionalToolStatuses.preflight(hooks.tool_registry, "web_fetch", true) orelse return error.TestExpectedEligible).action_label;
         try statuses.publishWithOrder(&hooks, alloc, 7, "call_1", "web_fetch", ProvisionalToolStatuses.preflight(hooks.tool_registry, "web_fetch", true).?.activity_kind, action, null, null, null, true);
-        try statuses.observeArguments(&hooks, alloc, 7, "call_1", case.arguments);
+        try statuses.observeArguments(&hooks, alloc, 7, "call_1", case.arguments, 0);
         var named_buf: [512]u8 = undefined;
         const expected = try formatProvisionalProgressLabel(&named_buf, action, case.shown);
         var found = false;
@@ -3524,11 +3568,11 @@ test "a streaming toolbox run's row shows immediately and refines to its tool an
     try std.testing.expect(statuses.has("toolbox_1"));
 
     // Part of the name is not yet a name, so nothing republishes.
-    try statuses.observeArguments(&hooks, alloc, 7, "toolbox_1", "{\"run\":\"glob");
+    try statuses.observeArguments(&hooks, alloc, 7, "toolbox_1", "{\"run\":\"glob", 0);
     try std.testing.expectEqual(@as(usize, 2), capture.events.items.len);
 
     // Once the inner tool name arrives, the row refines in place once.
-    try statuses.observeArguments(&hooks, alloc, 7, "toolbox_1", "{\"run\":\"glob_files\",");
+    try statuses.observeArguments(&hooks, alloc, 7, "toolbox_1", "{\"run\":\"glob_files\",", 0);
     try std.testing.expectEqual(@as(usize, 4), capture.events.items.len);
     try std.testing.expectEqualStrings("glob_files", capture.events.items[2].provisional.tool_name.?);
     try std.testing.expectEqualStrings(pending_match, capture.events.items[3].progress.text);
@@ -3538,25 +3582,25 @@ test "a streaming toolbox run's row shows immediately and refines to its tool an
         "{\"run\":\"glob_files\",\"arguments\":{\"pat",
         "{\"run\":\"glob_files\",\"arguments\":{\"pattern\":\"*.m",
     }) |arguments| {
-        try statuses.observeArguments(&hooks, alloc, 7, "toolbox_1", arguments);
+        try statuses.observeArguments(&hooks, alloc, 7, "toolbox_1", arguments, 0);
         try std.testing.expectEqual(@as(usize, 4), capture.events.items.len);
     }
 
-    try statuses.observeArguments(&hooks, alloc, 7, "toolbox_1", "{\"run\":\"glob_files\",\"arguments\":{\"pattern\":\"*.md\"");
+    try statuses.observeArguments(&hooks, alloc, 7, "toolbox_1", "{\"run\":\"glob_files\",\"arguments\":{\"pattern\":\"*.md\"", 0);
     try std.testing.expectEqual(@as(usize, 6), capture.events.items.len);
     try std.testing.expectEqualStrings("toolbox_1", capture.events.items[4].provisional.id.call_id);
     try std.testing.expectEqualStrings("glob_files", capture.events.items[4].provisional.tool_name.?);
     try std.testing.expectEqual(types.ToolActivityKind.list, capture.events.items[4].provisional.activity_kind);
     try std.testing.expectEqualStrings(named, capture.events.items[5].progress.text);
     // The rest of the call streams in without another publication.
-    try statuses.observeArguments(&hooks, alloc, 7, "toolbox_1", "{\"run\":\"glob_files\",\"arguments\":{\"pattern\":\"*.md\",\"pa");
-    try statuses.observeArguments(&hooks, alloc, 7, "toolbox_1", "{\"run\":\"glob_files\",\"arguments\":{\"pattern\":\"*.md\"}}");
+    try statuses.observeArguments(&hooks, alloc, 7, "toolbox_1", "{\"run\":\"glob_files\",\"arguments\":{\"pattern\":\"*.md\",\"pa", 0);
+    try statuses.observeArguments(&hooks, alloc, 7, "toolbox_1", "{\"run\":\"glob_files\",\"arguments\":{\"pattern\":\"*.md\"}}", 0);
     try std.testing.expectEqual(@as(usize, 6), capture.events.items.len);
 
     // A search with no words yet keeps its initial pending row until whole.
     try statuses.publishWithOrder(&hooks, alloc, 7, "toolbox_2", toolbox.tool_name, kind, action, null, null, null, true);
     const before = capture.events.items.len;
-    try statuses.observeArguments(&hooks, alloc, 7, "toolbox_2", "{\"search\":\"\",\"server\":\"sl");
+    try statuses.observeArguments(&hooks, alloc, 7, "toolbox_2", "{\"search\":\"\",\"server\":\"sl", 0);
     try std.testing.expectEqual(before, capture.events.items.len);
 }
 
@@ -3586,7 +3630,7 @@ test "a toolbox run streamed byte by byte transitions through pending milestones
         const named = try formatProvisionalProgressLabel(&named_buf, case.target_label, case.value);
         // Every prefix emits only valid pending milestones, never duplicates.
         for (1..case.call.len + 1) |end| {
-            try statuses.observeArguments(&hooks, alloc, 7, "toolbox_1", case.call[0..end]);
+            try statuses.observeArguments(&hooks, alloc, 7, "toolbox_1", case.call[0..end], 0);
             for (capture.events.items) |event| switch (event) {
                 .progress => |progress| try std.testing.expect(
                     std.mem.eql(u8, progress.text, pending_toolbox) or
@@ -3626,14 +3670,14 @@ test "a streaming subagent call's row names its subagent once the name arrives, 
     try std.testing.expectEqual(@as(usize, 2), capture.events.items.len);
     try std.testing.expectEqualStrings("● Preparing a subagent request\x1b[0m", capture.events.items[1].progress.text);
     // Part of the name is not yet a name.
-    try statuses.observeArguments(&hooks, alloc, 7, "sub_1", "{\"request\":{\"action\":\"message\",\"agent\":\"revi");
+    try statuses.observeArguments(&hooks, alloc, 7, "sub_1", "{\"request\":{\"action\":\"message\",\"agent\":\"revi", 0);
     try std.testing.expectEqual(@as(usize, 2), capture.events.items.len);
-    try statuses.observeArguments(&hooks, alloc, 7, "sub_1", "{\"request\":{\"action\":\"message\",\"agent\":\"reviewer\"");
+    try statuses.observeArguments(&hooks, alloc, 7, "sub_1", "{\"request\":{\"action\":\"message\",\"agent\":\"reviewer\"", 0);
     try std.testing.expectEqual(@as(usize, 4), capture.events.items.len);
     try std.testing.expectEqualStrings("sub_1", capture.events.items[2].provisional.id.call_id);
     try std.testing.expectEqualStrings(named, capture.events.items[3].progress.text);
     // The rest of the call streams in without another publication.
-    try statuses.observeArguments(&hooks, alloc, 7, "sub_1", "{\"request\":{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Review");
+    try statuses.observeArguments(&hooks, alloc, 7, "sub_1", "{\"request\":{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Review", 0);
     try std.testing.expectEqual(@as(usize, 4), capture.events.items.len);
     // The stream's final start keeps the name.
     try statuses.publishWithOrder(&hooks, alloc, 7, "sub_1", "subagent", kind, action, null, "{\"request\":{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Review it\"}}", null, true);
@@ -3648,8 +3692,8 @@ test "a streaming subagent call's row names its subagent once the name arrives, 
     // Other tools and unknown calls are left alone.
     try statuses.publishWithOrder(&hooks, alloc, 7, "read_1", "read_file", ProvisionalToolStatuses.preflight(hooks.tool_registry, "read_file", true).?.activity_kind, eligibleActionLabel("read_file"), null, null, null, true);
     const before = capture.events.items.len;
-    try statuses.observeArguments(&hooks, alloc, 7, "read_1", "{\"agent\":\"reviewer\"");
-    try statuses.observeArguments(&hooks, alloc, 7, "missing", "{\"agent\":\"reviewer\"");
+    try statuses.observeArguments(&hooks, alloc, 7, "read_1", "{\"agent\":\"reviewer\"", 0);
+    try statuses.observeArguments(&hooks, alloc, 7, "missing", "{\"agent\":\"reviewer\"", 0);
     try std.testing.expectEqual(before, capture.events.items.len);
 }
 
@@ -5519,9 +5563,9 @@ test "provisional publish updates write, edit, command, and toolbox rows in plac
     try std.testing.expectEqual(@as(usize, 4), capture.events.items.len);
 
     // Streamed target with terminal controls is sanitized in place.
-    try statuses.observeArguments(&hooks, alloc, 12, "w1", "{\"path\":\"out\\x1b[31m.txt\"");
+    try statuses.observeArguments(&hooks, alloc, 12, "w1", "{\"path\":\"out\\x1b[31m.txt\"", 0);
     // Escaped strings wait for complete arguments; plain target updates immediately.
-    try statuses.observeArguments(&hooks, alloc, 12, "w1", "{\"path\":\"notes/safe\x1b[31m.txt\"");
+    try statuses.observeArguments(&hooks, alloc, 12, "w1", "{\"path\":\"notes/safe\x1b[31m.txt\"", 0);
     try std.testing.expectEqual(@as(usize, 6), capture.events.items.len);
     try std.testing.expectEqualStrings("w1", capture.events.items[4].provisional.id.call_id);
     try std.testing.expect(std.mem.find(u8, capture.events.items[5].progress.text, "● Writing\x1b[0m ") != null);
@@ -5531,8 +5575,8 @@ test "provisional publish updates write, edit, command, and toolbox rows in plac
     // Shell pending progress stays bare `Writing a command` without exposing raw arguments or secrets.
     const shell_meta = ProvisionalToolStatuses.preflight(hooks.tool_registry, "shell", true) orelse return error.TestExpectedEqual;
     try statuses.publishWithOrder(&hooks, alloc, 12, "s1", "shell", shell_meta.activity_kind, shell_meta.action_label, null, null, null, true);
-    try statuses.observeArguments(&hooks, alloc, 12, "s1", "{\"action\":\"run\",\"command\":\"API_KEY=sk-test-1234567890abcdef123456 echo ok\"");
-    try statuses.observeArguments(&hooks, alloc, 12, "s1", "{\"action\":\"run\",\"command\":\"API_KEY=sk-test-1234567890abcdef123456 echo ok\"}");
+    try statuses.observeArguments(&hooks, alloc, 12, "s1", "{\"action\":\"run\",\"command\":\"API_KEY=sk-test-1234567890abcdef123456 echo ok\"", 0);
+    try statuses.observeArguments(&hooks, alloc, 12, "s1", "{\"action\":\"run\",\"command\":\"API_KEY=sk-test-1234567890abcdef123456 echo ok\"}", 0);
     const last_prov = capture.events.items[capture.events.items.len - 2].provisional;
     const last_progress = capture.events.items[capture.events.items.len - 1].progress;
     try std.testing.expectEqualStrings("s1", last_progress.id.call_id);
@@ -5756,9 +5800,9 @@ test "pending command labels never leak raw arguments or secrets across shell, r
     // 2. Streaming partial JSON stays bare until whole JSON completes, then publishes redacted arguments_json once.
     try statuses.publishWithOrder(&hooks, alloc, 30, "sh_partial", "shell", shell_meta.activity_kind, shell_meta.action_label, null, null, null, true);
     const events_after_start = capture.events.items.len;
-    try statuses.observeArguments(&hooks, alloc, 30, "sh_partial", "{\"action\":\"run\",\"command\":\"API_KEY=sk-test-1234567890abcdef123456 sleep 2; cd ~/.fx/sessions/v2; grep -l -i \\\"Chief");
+    try statuses.observeArguments(&hooks, alloc, 30, "sh_partial", "{\"action\":\"run\",\"command\":\"API_KEY=sk-test-1234567890abcdef123456 sleep 2; cd ~/.fx/sessions/v2; grep -l -i \\\"Chief", 0);
     try std.testing.expectEqual(events_after_start, capture.events.items.len);
-    try statuses.observeArguments(&hooks, alloc, 30, "sh_partial", "{\"action\":\"run\",\"command\":\"API_KEY=sk-test-1234567890abcdef123456 sleep 2; cd ~/.fx/sessions/v2; grep -l -i \\\"Chief Of Staff\\\" */log.jsonl 2>/dev/null | head; \",\"yield_time_ms\":500}");
+    try statuses.observeArguments(&hooks, alloc, 30, "sh_partial", "{\"action\":\"run\",\"command\":\"API_KEY=sk-test-1234567890abcdef123456 sleep 2; cd ~/.fx/sessions/v2; grep -l -i \\\"Chief Of Staff\\\" */log.jsonl 2>/dev/null | head; \",\"yield_time_ms\":500}", 0);
     try std.testing.expectEqual(events_after_start + 2, capture.events.items.len);
     const partial_prov = capture.events.items[capture.events.items.len - 2].provisional;
     const partial_prog = capture.events.items[capture.events.items.len - 1].progress.text;
@@ -5793,6 +5837,7 @@ test "pending command labels never leak raw arguments or secrets across shell, r
         30,
         "tb_sh",
         "{\"run\":\"shell\",\"arguments\":{\"action\":\"run\",\"command\":\"cd /tmp/secret; grep -i \\\"PRIVATE_NEEDLE\\\"",
+        0,
     );
     const tb_partial = capture.events.items[capture.events.items.len - 1].progress.text;
     try std.testing.expectEqualStrings("● Writing a command\x1b[0m", tb_partial);
@@ -5937,10 +5982,211 @@ test "provisional streaming transitions bare to named preparing labels for edit,
         const meta = ProvisionalToolStatuses.preflight(registry, case.tool, true) orelse return error.TestExpectedEqual;
         try statuses.publishWithOrder(&hooks, alloc, 1, case.id, case.tool, meta.activity_kind, meta.action_label, null, null, null, true);
         try std.testing.expectEqualStrings(case.bare, capture.events.items[1].progress.text);
-        try statuses.observeArguments(&hooks, alloc, 1, case.id, case.args);
+        try statuses.observeArguments(&hooks, alloc, 1, case.id, case.args, 0);
         try std.testing.expectEqualStrings(case.named, capture.events.items[3].progress.text);
         try std.testing.expectEqualStrings(case.id, capture.events.items[2].provisional.id.call_id);
         try std.testing.expect(std.mem.find(u8, capture.events.items[1].progress.text, "Pending") == null);
         try std.testing.expect(std.mem.find(u8, capture.events.items[3].progress.text, "Pending") == null);
     }
+}
+
+test "observeArguments throttles live line counts to 250 ms and flushes on done" {
+    const alloc = std.testing.allocator;
+    const registry = test_builtin_tools.advertisement_set.registry;
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc, .tool_registry = registry };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    var statuses: ProvisionalToolStatuses = .{};
+    defer statuses.deinit(alloc);
+
+    const meta = ProvisionalToolStatuses.preflight(registry, "write_file", true) orelse return error.TestExpectedEqual;
+    try statuses.publishWithOrder(&hooks, alloc, 1, "w1", "write_file", meta.activity_kind, meta.action_label, null, null, null, true);
+    try std.testing.expectEqual(@as(usize, 2), capture.events.items.len);
+
+    // 0 ms: path + first line emits immediately.
+    try statuses.observeArguments(&hooks, alloc, 1, "w1", "{\"path\":\"out.txt\",\"content\":\"a\\n", 0);
+    try std.testing.expectEqual(@as(usize, 4), capture.events.items.len);
+    try std.testing.expectEqualStrings("out.txt", capture.events.items[2].provisional.target.?);
+    try std.testing.expectEqual(types.LiveLineCounts{ .added = 1, .removed = 0 }, capture.events.items[2].provisional.live_lines);
+
+    // 100 ms and 249 ms: suppressed within the 250 ms window.
+    try statuses.observeArguments(&hooks, alloc, 1, "w1", "{\"path\":\"out.txt\",\"content\":\"a\\nb\\n", 100);
+    try statuses.observeArguments(&hooks, alloc, 1, "w1", "{\"path\":\"out.txt\",\"content\":\"a\\nb\\nc\\n", 249);
+    try std.testing.expectEqual(@as(usize, 4), capture.events.items.len);
+
+    // 250 ms: due -> emits accumulated 4 lines.
+    try statuses.observeArguments(&hooks, alloc, 1, "w1", "{\"path\":\"out.txt\",\"content\":\"a\\nb\\nc\\nd\\n", 250);
+    try std.testing.expectEqual(@as(usize, 6), capture.events.items.len);
+    try std.testing.expectEqualStrings("out.txt", capture.events.items[4].provisional.target.?);
+    try std.testing.expectEqual(types.LiveLineCounts{ .added = 4, .removed = 0 }, capture.events.items[4].provisional.live_lines);
+
+    // 260 ms: state == .done flushes immediately bypassing throttle.
+    try statuses.observeArguments(&hooks, alloc, 1, "w1", "{\"path\":\"out.txt\",\"content\":\"a\\nb\\nc\\nd\\ne\"}", 260);
+    try std.testing.expectEqual(@as(usize, 8), capture.events.items.len);
+    try std.testing.expectEqualStrings("out.txt", capture.events.items[6].provisional.target.?);
+    try std.testing.expectEqual(types.LiveLineCounts{ .added = 5, .removed = 0 }, capture.events.items[6].provisional.live_lines);
+
+    // Repeated identical complete payload does not re-emit.
+    try statuses.observeArguments(&hooks, alloc, 1, "w1", "{\"path\":\"out.txt\",\"content\":\"a\\nb\\nc\\nd\\ne\"}", 600);
+    try std.testing.expectEqual(@as(usize, 8), capture.events.items.len);
+}
+
+test "observeArguments hides live counts until path arrives and ships them on reverse key order" {
+    const alloc = std.testing.allocator;
+    const registry = test_builtin_tools.advertisement_set.registry;
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc, .tool_registry = registry };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    var statuses: ProvisionalToolStatuses = .{};
+    defer statuses.deinit(alloc);
+
+    const meta = ProvisionalToolStatuses.preflight(registry, "write_file", true) orelse return error.TestExpectedEqual;
+    try statuses.publishWithOrder(&hooks, alloc, 2, "w_rev", "write_file", meta.activity_kind, meta.action_label, null, null, null, true);
+
+    try statuses.observeArguments(&hooks, alloc, 2, "w_rev", "{\"content\":\"one\\ntwo\\nthree\\n\"", 0);
+    try statuses.observeArguments(&hooks, alloc, 2, "w_rev", "{\"content\":\"one\\ntwo\\nthree\\n\",\"pa", 300);
+    try std.testing.expectEqual(@as(usize, 2), capture.events.items.len);
+
+    try statuses.observeArguments(&hooks, alloc, 2, "w_rev", "{\"content\":\"one\\ntwo\\nthree\\n\",\"path\":\"rev.txt\"", 350);
+    try std.testing.expectEqual(@as(usize, 4), capture.events.items.len);
+    try std.testing.expectEqualStrings("rev.txt", capture.events.items[2].provisional.target.?);
+    try std.testing.expectEqual(types.LiveLineCounts{ .added = 3, .removed = 0 }, capture.events.items[2].provisional.live_lines);
+}
+
+test "publishWithOrder flushes final live line counts bypassing throttle and wholeArguments skips partial JSON" {
+    const alloc = std.testing.allocator;
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try std.testing.expectEqual(@as(?[]const u8, null), try wholeArguments(failing.allocator(), "{\"path\":\"out.txt\",\"content\":\"a\\n"));
+    try std.testing.expectEqual(@as(?[]const u8, null), try wholeArguments(failing.allocator(), "{"));
+
+    const registry = test_builtin_tools.advertisement_set.registry;
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc, .tool_registry = registry };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    var statuses: ProvisionalToolStatuses = .{};
+    defer statuses.deinit(alloc);
+
+    const meta = ProvisionalToolStatuses.preflight(registry, "edit_file", true) orelse return error.TestExpectedEqual;
+    try statuses.publishWithOrder(&hooks, alloc, 3, "e1", "edit_file", meta.activity_kind, meta.action_label, null, null, null, true);
+    try statuses.observeArguments(&hooks, alloc, 3, "e1", "{\"path\":\"main.zig\",\"old_string\":\"a\\nb\\n\"", 100);
+    try std.testing.expectEqual(types.LiveLineCounts{ .added = 0, .removed = 2 }, capture.events.items[2].provisional.live_lines);
+
+    // Within throttle window (120 ms), final tool-call via publishWithOrder flushes immediately.
+    const full = "{\"path\":\"main.zig\",\"old_string\":\"a\\nb\\n\",\"new_string\":\"x\\ny\\nz\\n\"}";
+    try statuses.publishWithOrder(&hooks, alloc, 3, "e1", "edit_file", meta.activity_kind, meta.action_label, null, full, null, true);
+    const last = capture.events.items[capture.events.items.len - 2].provisional;
+    try std.testing.expectEqual(types.LiveLineCounts{ .added = 3, .removed = 2 }, last.live_lines);
+}
+
+test "fuzz observeArguments live line throttle and final flush across 200 seeded schedules" {
+    const alloc = std.testing.allocator;
+    const registry = test_builtin_tools.advertisement_set.registry;
+    var prng = std.Random.DefaultPrng.init(0x524f5733);
+    const rand = prng.random();
+
+    for (0..200) |seed_i| {
+        const is_edit = rand.boolean();
+        const tool_name = if (is_edit) "edit_file" else "write_file";
+        const meta = ProvisionalToolStatuses.preflight(registry, tool_name, true) orelse return error.TestExpectedEqual;
+
+        var old_buf: std.ArrayList(u8) = .empty;
+        defer old_buf.deinit(alloc);
+        var new_buf: std.ArrayList(u8) = .empty;
+        defer new_buf.deinit(alloc);
+        const old_len = if (is_edit) rand.uintLessThan(usize, 24) else 0;
+        const new_len = rand.uintLessThan(usize, 32);
+        const alphabet = "abc\n\r\t\\\"xyz";
+        for (0..old_len) |_| try old_buf.append(alloc, alphabet[rand.uintLessThan(usize, alphabet.len)]);
+        for (0..new_len) |_| try new_buf.append(alloc, alphabet[rand.uintLessThan(usize, alphabet.len)]);
+
+        var json_buf: std.Io.Writer.Allocating = .init(alloc);
+        defer json_buf.deinit();
+        const w = &json_buf.writer;
+        const path_first = rand.boolean();
+        try w.writeAll("{");
+        if (path_first) try w.writeAll("\"path\":\"f.txt\",");
+        if (is_edit) {
+            try w.writeAll("\"old_string\":");
+            try std.json.Stringify.encodeJsonString(old_buf.items, .{}, w);
+            try w.writeAll(",\"new_string\":");
+            try std.json.Stringify.encodeJsonString(new_buf.items, .{}, w);
+        } else {
+            try w.writeAll("\"content\":");
+            try std.json.Stringify.encodeJsonString(new_buf.items, .{}, w);
+        }
+        if (!path_first) try w.writeAll(",\"path\":\"f.txt\"");
+        try w.writeAll("}");
+        const full = json_buf.written();
+
+        var capture = ProvisionalStatusTestCapture{ .alloc = alloc, .tool_registry = registry };
+        defer capture.deinit();
+        const hooks = capture.hooks();
+        var statuses: ProvisionalToolStatuses = .{};
+        defer statuses.deinit(alloc);
+        try statuses.publishWithOrder(&hooks, alloc, seed_i + 1, "c", tool_name, meta.activity_kind, meta.action_label, null, null, null, true);
+
+        var pos: usize = 0;
+        var now_ms: i64 = 0;
+        var last_non_done_ms: ?i64 = null;
+        var last_counts: types.LiveLineCounts = .{};
+        var saw_target = false;
+        while (pos < full.len) {
+            const step = 1 + rand.uintLessThan(usize, @min(full.len - pos, 16));
+            pos += step;
+            now_ms += @intCast(rand.uintLessThan(u32, 401));
+            const before = capture.events.items.len;
+            try statuses.observeArguments(&hooks, alloc, seed_i + 1, "c", full[0..pos], now_ms);
+            if (capture.events.items.len > before) {
+                const prov = capture.events.items[before].provisional;
+                const done = pos == full.len;
+                const counts_changed = !std.meta.eql(prov.live_lines, last_counts);
+                const first_target = !saw_target and prov.target != null;
+                if (prov.target != null) saw_target = true;
+                try std.testing.expect(saw_target);
+                try std.testing.expectEqualStrings("f.txt", prov.target.?);
+                if (!done and counts_changed and !first_target) {
+                    if (last_non_done_ms) |prev| {
+                        try std.testing.expect(now_ms - prev >= live_line_interval_ms);
+                    }
+                }
+                if (!done and counts_changed) last_non_done_ms = now_ms;
+                last_counts = prov.live_lines;
+            }
+        }
+        const expected: types.LiveLineCounts = .{
+            .added = @intCast(diff.countTextLines(new_buf.items)),
+            .removed = @intCast(diff.countTextLines(old_buf.items)),
+        };
+        try std.testing.expectEqual(expected, last_counts);
+    }
+}
+
+test "provisional target stays valid after tracked label replacement on updates" {
+    const alloc = std.testing.allocator;
+    const registry = test_builtin_tools.advertisement_set.registry;
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc, .tool_registry = registry };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    var statuses: ProvisionalToolStatuses = .{};
+    defer statuses.deinit(alloc);
+
+    const write_meta = ProvisionalToolStatuses.preflight(registry, "write_file", true) orelse return error.TestExpectedEqual;
+    try statuses.publishWithOrder(&hooks, alloc, 1, "w1", "write_file", write_meta.activity_kind, write_meta.action_label, null, null, null, true);
+    try statuses.observeArguments(&hooks, alloc, 1, "w1", "{\"path\":\"src/notes.txt\",\"content\":\"a\\n", 0);
+    try statuses.observeArguments(&hooks, alloc, 1, "w1", "{\"path\":\"src/notes.txt\",\"content\":\"a\\nb\\nc\\n", 300);
+    try std.testing.expectEqualStrings("src/notes.txt", capture.events.items[4].provisional.target.?);
+
+    const edit_meta = ProvisionalToolStatuses.preflight(registry, "edit_file", true) orelse return error.TestExpectedEqual;
+    try statuses.publishWithOrder(&hooks, alloc, 1, "e1", "edit_file", edit_meta.activity_kind, edit_meta.action_label, null, null, null, true);
+    try statuses.observeArguments(&hooks, alloc, 1, "e1", "{\"path\":\"src/main.zig\",\"old_string\":\"x\\n", 0);
+    const before_edit = capture.events.items.len;
+    try statuses.observeArguments(&hooks, alloc, 1, "e1", "{\"path\":\"src/main.zig\",\"old_string\":\"x\\ny\\n\",\"new_string\":\"z\\n", 300);
+    try std.testing.expectEqualStrings("src/main.zig", capture.events.items[before_edit].provisional.target.?);
+
+    // Also cover the fallback trackedLabel path when a later call omits the target field.
+    const sub_meta = ProvisionalToolStatuses.preflight(registry, "subagent", true) orelse return error.TestExpectedEqual;
+    try statuses.publishWithOrder(&hooks, alloc, 1, "s1", "subagent", sub_meta.activity_kind, sub_meta.action_label, null, "{\"agent\":\"scout\"}", null, true);
+    const before_sub = capture.events.items.len;
+    try statuses.publishWithOrder(&hooks, alloc, 1, "s1", "subagent", sub_meta.activity_kind, sub_meta.action_label, null, "{}", null, true);
+    try std.testing.expectEqualStrings("scout", capture.events.items[before_sub].provisional.target.?);
 }

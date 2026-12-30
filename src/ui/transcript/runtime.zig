@@ -6870,6 +6870,7 @@ const PendingToolDetailStart = struct {
     command_placement: ?types.CommandPlacement = null,
     toolbox_entry: ?types.ToolboxEntryKind = null,
     live_target: ?[]u8 = null,
+    live_lines: types.LiveLineCounts = .{},
 
     /// Takes what core says the call's arguments name, so the record gets it
     /// in the same commit as the arguments.
@@ -8353,6 +8354,7 @@ pub const TranscriptRuntime = struct {
                 provisional.step_order,
                 provisional.target,
                 provisional.toolbox_entry,
+                provisional.live_lines,
             ),
             .authoritative_started => |started| self.applyAuthoritativeLifecycle(
                 alloc,
@@ -8835,6 +8837,7 @@ pub const TranscriptRuntime = struct {
         step_order: ?types.ToolStepOrder,
         target: ?[]const u8,
         toolbox_entry: ?types.ToolboxEntryKind,
+        live_lines: types.LiveLineCounts,
     ) !?types.ToolActivityKind {
         if (!admitLifecycleStart(&self.notebook.lifecycle_state, id)) return null;
         if (self.notebook.lifecycle_state.recordPtr(id)) |record| {
@@ -8856,6 +8859,7 @@ pub const TranscriptRuntime = struct {
             detail_start.provider_executed = provider_executed;
             detail_start.step_order = step_order;
             try detail_start.takeFacts(alloc, target, toolbox_entry);
+            detail_start.live_lines = live_lines;
             const owned_name = try alloc.dupe(u8, name);
             errdefer alloc.free(owned_name);
             const line = try self.nextLifecycleStartLine(alloc, record.*, name, mcp_tool);
@@ -8891,6 +8895,7 @@ pub const TranscriptRuntime = struct {
         detail_start.provider_executed = provider_executed;
         detail_start.step_order = step_order;
         try detail_start.takeFacts(alloc, target, toolbox_entry);
+        detail_start.live_lines = live_lines;
         const entry_id = try self.createToolActivity(
             alloc,
             id,
@@ -10203,6 +10208,7 @@ pub const TranscriptRuntime = struct {
                 detail.live_target = target;
                 pending.live_target = null;
             }
+            if (pending.live_lines.added != 0 or pending.live_lines.removed != 0) detail.live_lines = pending.live_lines;
             if (pending.arguments_json) |arguments_json| {
                 if (detail.arguments_json) |old| alloc.free(old);
                 detail.arguments_json = arguments_json;
@@ -10230,6 +10236,7 @@ pub const TranscriptRuntime = struct {
             .command_placement = pending.command_placement,
             .toolbox_entry = pending.toolbox_entry,
             .live_target = pending.live_target,
+            .live_lines = pending.live_lines,
         };
         derived.noteEntryId(&self.notebook, entry_id);
         if (search.index == self.notebook.tool_details.items.len) {
