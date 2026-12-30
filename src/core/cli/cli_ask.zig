@@ -7522,6 +7522,9 @@ fn testModelPromptOverlay(model: []const u8) ?[]const u8 {
 }
 
 fn testConfig() Config {
+    // Keep model_catalog null alongside gateway_chat_url = "https://example.invalid/chat" so unit tests never dial the live catalog endpoint; tests that exercise catalog loading install a fake provider explicitly.
+    var bundle = test_builtin_gateway.provider_bundle;
+    bundle.model_catalog = null;
     return .{
         .command_usage = "ask [--auto|--full-access] [--image PATH] [--json] [--quiet] [--prompt-permissions] [--no-save] [--no-color] [--resume <last|<id>>] [--] <prompt>",
         .default_model = "model",
@@ -7530,7 +7533,7 @@ fn testConfig() Config {
         .gateway_chat_url = "https://example.invalid/chat",
         .gateway_models_path = "/models",
         .gateway_provider = test_builtin_gateway.provider,
-        .provider_set = provider_set.gateway_only(test_builtin_gateway.provider_bundle),
+        .provider_set = provider_set.gateway_only(bundle),
         .secret_store = host.unavailable_secret_store,
         .prompt_policy = .{
             .system_prompt = "system",
@@ -11502,6 +11505,10 @@ test "an fx ask turn takes the startup's settings and the run's flags from one v
 
     try std.testing.expectEqual(@as(u8, 0), exit_code);
     try std.testing.expectEqualStrings("assistant text", stdout_capture.bytes.items);
+}
+
+test "testConfig leaves the gateway model catalog null" {
+    try std.testing.expect(testConfig().provider_set.select(.gateway).model_catalog == null);
 }
 
 test "runWithDeps retains full terminal projection with saved capability" {
