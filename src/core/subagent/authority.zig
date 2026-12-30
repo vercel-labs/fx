@@ -10,6 +10,7 @@ const profiles = @import("../profiles/profiles.zig");
 const started_with_mod = @import("../profiles/started_with.zig");
 const tool_placement = @import("../config/tool_placement.zig");
 const tool_admission = @import("../tooling/tool_admission.zig");
+const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -75,9 +76,9 @@ pub const HostAuthority = struct {
         permission_state: session_permission_state.State,
         mcp_view: ?*const mcp_access.View,
     ) !HostAuthority {
-        const owned_tools = try cloneStrings(alloc, tools);
+        const owned_tools = try child_state.cloneStrings(alloc, tools);
         errdefer freeStrings(alloc, owned_tools);
-        const owned_integrations = try cloneStrings(alloc, integrations);
+        const owned_integrations = try child_state.cloneStrings(alloc, integrations);
         errdefer freeStrings(alloc, owned_integrations);
         var owned_rules = try types.dupePermissionRuleSet(alloc, rules);
         errdefer owned_rules.deinit(alloc);
@@ -451,17 +452,22 @@ pub const Resolver = struct {
 
     /// `currentMode`, but a turn the user typed (`user_mode`) stands in for
     /// the mode its work was sent under, as `resolveForUser` decides it. It
-    /// reads only the registry and the hosts' modes and keeps nothing in
-    /// `alloc`, so its hooks can ask it at every event.
+    /// reads only the registry and the hosts' modes and frees its own copies
+    /// in a short-lived arena before returning, so its hooks can ask it at
+    /// every event. The allocator argument is kept for callers and is unused.
     pub fn liveMode(
         self: *Resolver,
-        alloc: Allocator,
+        _: Allocator,
         child_id: []const u8,
         user_mode: ?types.PermissionMode,
     ) Error!types.PermissionMode {
         domain.validateId(child_id) catch return error.ChildNotAttached;
         domain.validateId(self.root_id) catch return error.ChildNotAttached;
-        const parent_mode = self.host.parentPermissionMode(alloc, self.root_id);
+        var scratch = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+        defer scratch.deinit();
+        const alloc = scratch.allocator();
+        const own_mode = self.host.childPermissionMode(child_id);
+        const parent_mode = if (own_mode == null) self.host.parentPermissionMode(alloc, self.root_id) else null;
         const store = child_state.Store{ .children = self.children, .parent_id = self.root_id };
         var registry = store.load(alloc) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
@@ -474,7 +480,7 @@ pub const Resolver = struct {
         const sent: types.PermissionMode = user_mode orelse if (child.active) |work| work.permission_mode else .ask;
         // A read for the screen and the tool checks: it traces nothing (`RULES.md` A4), so a frame that asks for
         // the mode writes no line; the resolve that works the mode out does (`resolveWith`).
-        return self.modeFor(child_id, try self.profileOf(child_id, child.*), parent_mode orelse sent).mode;
+        return modeFor(own_mode, try self.profileOf(child_id, child.*), parent_mode orelse sent).mode;
     }
 
     /// The profile child `child` runs in, from what it saved or else loaded by
@@ -501,17 +507,17 @@ pub const Resolver = struct {
         capped_from: ?types.PermissionMode = null,
     };
 
-    /// Child `child_id`'s mode, given `inherited`, the mode of the session
-    /// it works for: the mode chosen on its own screen, else the stricter of
-    /// its profile's and `inherited`, else `inherited`. It writes nothing, so
-    /// every read of the mode may call it.
+    /// A child's mode, given `own_mode` (the mode chosen on its own screen,
+    /// read before the parent's) and `inherited`, the mode of the session it
+    /// works for: `own_mode` if set, else the stricter of its profile's and
+    /// `inherited`, else `inherited`. It writes nothing, so every read of the
+    /// mode may call it.
     fn modeFor(
-        self: *Resolver,
-        child_id: []const u8,
+        own_mode: ?types.PermissionMode,
         profile: ?*const profiles.Profile,
         inherited: types.PermissionMode,
     ) ModeDecision {
-        if (self.host.childPermissionMode(child_id)) |own| return .{ .mode = own };
+        if (own_mode) |own| return .{ .mode = own };
         const value = profile orelse return .{ .mode = inherited };
         const requested = profiles.permissionMode(value, inherited);
         const mode = capChildMode(inherited, requested);
@@ -543,10 +549,11 @@ pub const Resolver = struct {
         // Host resolution may connect MCP servers; parent state observation must remain available.
         var host = try self.host.resolve(alloc, self.root_id);
         defer host.deinit(alloc);
-        // The parent's current mode, resolved outside the store lock: the
-        // host's hook takes the authority lock, and a subagent parent's
-        // reads its own parent's registry.
-        const parent_mode = self.host.parentPermissionMode(alloc, self.root_id);
+        // Read the child's own screen mode before its parent's, both outside
+        // the store lock, so an atomic reset clearing the child and lowering
+        // the parent cannot pair an old looser parent with a cleared child.
+        const own_mode = self.host.childPermissionMode(child_id);
+        const parent_mode = if (own_mode == null) self.host.parentPermissionMode(alloc, self.root_id) else null;
 
         const current = blk: {
             var lock = store.acquireLock();
@@ -570,7 +577,7 @@ pub const Resolver = struct {
             const inherited = parent_mode orelse sent;
             break :blk .{
                 .inherited = inherited,
-                .decision = self.modeFor(child_id, profile, inherited),
+                .decision = modeFor(own_mode, profile, inherited),
                 .profile = profile,
             };
         };
@@ -853,20 +860,6 @@ fn contains(values: []const []const u8, value: []const u8) bool {
     return false;
 }
 
-fn cloneStrings(alloc: Allocator, values: []const []const u8) ![][]u8 {
-    const out = try alloc.alloc([]u8, values.len);
-    var copied: usize = 0;
-    errdefer {
-        for (out[0..copied]) |value| alloc.free(value);
-        alloc.free(out);
-    }
-    for (values) |value| {
-        out[copied] = try alloc.dupe(u8, value);
-        copied += 1;
-    }
-    return out;
-}
-
 /// The host's tools a child may use: all of them, or with a profile only
 /// those it allows, `behind` naming the ones the run keeps behind toolbox.
 /// `subagent` is among them only when the child `nests`.
@@ -884,7 +877,7 @@ fn cloneKeptTools(
         if (profile) |value| if (!profiles.allowsTool(value, name, behind)) continue;
         try kept.append(alloc, name);
     }
-    return cloneStrings(alloc, kept.items);
+    return child_state.cloneStrings(alloc, kept.items);
 }
 
 /// The host's MCP integrations a child may use: with a profile, only the
@@ -947,15 +940,15 @@ fn cloneIntegrations(
     profile: ?*const profiles.Profile,
     view: ?*const mcp_access.View,
 ) ![][]u8 {
-    const value = profile orelse return cloneStrings(alloc, values);
-    if (!profiles.setsMcpServers(value)) return cloneStrings(alloc, values);
+    const value = profile orelse return child_state.cloneStrings(alloc, values);
+    if (!profiles.setsMcpServers(value)) return child_state.cloneStrings(alloc, values);
     var kept: std.ArrayList([]const u8) = .empty;
     defer kept.deinit(alloc);
     for (values) |name| {
         const server = if (view) |known| if (known.tool(name)) |tool| tool.server_name else name else name;
         if (profiles.allowsMcpServer(value, server)) try kept.append(alloc, name);
     }
-    return cloneStrings(alloc, kept.items);
+    return child_state.cloneStrings(alloc, kept.items);
 }
 
 /// `values`, MCP tool names, without the ones a deny rule names by the
@@ -977,7 +970,7 @@ fn cloneWithoutDeniedMcp(
         if (permissions.mcpRulesHide(used, .{ .alias = name, .permission = permission_name })) continue;
         try kept.append(alloc, name);
     }
-    return cloneStrings(alloc, kept.items);
+    return child_state.cloneStrings(alloc, kept.items);
 }
 
 fn freeStrings(alloc: Allocator, values: [][]u8) void {
@@ -3006,4 +2999,167 @@ test "authorityGeneration hashes every effective child authority field and track
         try decideToolAuthority(alloc, changed_id_live.view(), "/workspace", "mcp_srv_act", "", .none),
     );
     try std.testing.expect(grant_allow_live.generation != changed_id_live.generation);
+}
+
+fn finishLiveModeAllocator(saved: std.heap.SafeAllocator) void {
+    const leaks = std.testing.allocator_instance.deinit();
+    std.testing.allocator_instance = saved;
+    if (leaks != 0) std.debug.panic("liveMode test allocator leaked {d} allocation(s)", .{leaks});
+}
+
+test "liveMode returns its memory to the backing allocator while the caller's arena stays alive" {
+    var live_bytes = testing_allocator.LiveBytes{ .child = std.heap.page_allocator };
+    const saved = std.testing.allocator_instance;
+    std.testing.allocator_instance = std.heap.SafeAllocator.init(live_bytes.allocator(), .{ .bucket_size_log2 = 8, .stack_trace_frames = 0 });
+    defer finishLiveModeAllocator(saved);
+
+    const alloc = std.testing.allocator;
+    var turn_arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer turn_arena_state.deinit();
+    const turn_arena = turn_arena_state.allocator();
+
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const store = parent.stateStore();
+    var registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer registry.deinit(alloc);
+    var work = child_state.ActiveWork{ .id = try alloc.dupe(u8, "work-1"), .message = try alloc.dupe(u8, "work"), .permission_mode = .auto, .created_at_ms = 1 };
+    defer work.deinit(alloc);
+    for (0..12) |index| {
+        var id_buf: [32]u8 = undefined;
+        try registry.appendOneOff(alloc, try std.mem.print(&id_buf, "filler-child-{d}", .{index}), work);
+    }
+    try registry.appendOneOff(alloc, "worker-child", work);
+    try store.save(alloc, registry);
+
+    var host: LiveHost = .{ .parent_mode = .yolo };
+    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = null, .workspace_root = null } };
+    defer cache.deinit();
+    var resolver = host.resolver(&parent.children, parent.parent.id(), &cache);
+
+    var warm_arena_state = std.heap.ArenaAllocator.init(alloc);
+    _ = try resolver.liveMode(warm_arena_state.allocator(), "worker-child", null);
+    warm_arena_state.deinit();
+    const before = live_bytes.live;
+    try std.testing.expectEqual(types.PermissionMode.yolo, try resolver.liveMode(turn_arena, "worker-child", null));
+    try std.testing.expectEqual(before, live_bytes.live);
+    try std.testing.expectEqual(@as(usize, 0), turn_arena_state.queryCapacity());
+}
+
+test "liveMode and resolveWith read child screen mode before parent and skip parent when set" {
+    const OrderHost = struct {
+        parent_mode: ?types.PermissionMode = .yolo,
+        child_mode: ?types.PermissionMode = .ask,
+        reset_on_first_read: bool = false,
+        child_calls: usize = 0,
+        parent_calls: usize = 0,
+        order: [4]u8 = undefined,
+        order_len: usize = 0,
+
+        fn record(self: *@This(), tag: u8) void {
+            if (self.order_len < self.order.len) {
+                self.order[self.order_len] = tag;
+                self.order_len += 1;
+            }
+        }
+
+        fn maybeReset(self: *@This()) void {
+            if (!self.reset_on_first_read) return;
+            self.reset_on_first_read = false;
+            self.parent_mode = .ask;
+            self.child_mode = null;
+        }
+
+        fn childMode(raw: ?*anyopaque, _: []const u8) ?types.PermissionMode {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.child_calls += 1;
+            self.record('c');
+            const mode = self.child_mode;
+            self.maybeReset();
+            return mode;
+        }
+
+        fn parentMode(raw: ?*anyopaque, _: Allocator, _: []const u8) ?types.PermissionMode {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.parent_calls += 1;
+            self.record('p');
+            const mode = self.parent_mode;
+            self.maybeReset();
+            return mode;
+        }
+
+        fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) HostResolveError!HostAuthority {
+            return HostAuthority.capture(alloc, &.{"read_file"}, &.{}, .{}, &.{}) catch
+                return error.OutOfMemory;
+        }
+
+        fn resolver(self: *@This(), children: *child_state.V2Children, root_id: []const u8) Resolver {
+            return .{
+                .children = children,
+                .root_id = root_id,
+                .host = .{
+                    .context = self,
+                    .resolve_fn = resolve,
+                    .child_permission_mode_fn = childMode,
+                    .parent_permission_mode_fn = parentMode,
+                },
+            };
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const store = parent.stateStore();
+    var registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer registry.deinit(alloc);
+    var work = child_state.ActiveWork{
+        .id = try alloc.dupe(u8, "work-1"),
+        .message = try alloc.dupe(u8, "work"),
+        .permission_mode = .yolo,
+        .created_at_ms = 1,
+    };
+    defer work.deinit(alloc);
+    try registry.appendOneOff(alloc, "worker-child", work);
+    try store.save(alloc, registry);
+
+    // Concurrent reset between child and parent reads must not yield stale parent yolo in liveMode.
+    var host_live: OrderHost = .{ .parent_mode = .yolo, .child_mode = .ask, .reset_on_first_read = true };
+    var resolver_live = host_live.resolver(&parent.children, parent.parent.id());
+    try std.testing.expectEqual(types.PermissionMode.ask, try resolver_live.liveMode(alloc, "worker-child", null));
+    try std.testing.expectEqual(@as(usize, 1), host_live.child_calls);
+    try std.testing.expectEqual(@as(usize, 0), host_live.parent_calls);
+    try std.testing.expectEqualStrings("c", host_live.order[0..host_live.order_len]);
+
+    // Same interleaving in resolveWith (via resolve) must also stay ask and skip parent.
+    var host_res: OrderHost = .{ .parent_mode = .yolo, .child_mode = .ask, .reset_on_first_read = true };
+    var resolver_res = host_res.resolver(&parent.children, parent.parent.id());
+    var snap = try resolver_res.resolve(alloc, "worker-child");
+    defer snap.deinit(alloc);
+    try std.testing.expectEqual(types.PermissionMode.ask, snap.permission_mode);
+    try std.testing.expectEqual(@as(usize, 1), host_res.child_calls);
+    try std.testing.expectEqual(@as(usize, 0), host_res.parent_calls);
+    try std.testing.expectEqualStrings("c", host_res.order[0..host_res.order_len]);
+
+    // When child override is absent, both liveMode and resolve read child strictly before parent.
+    var host_inherit_live: OrderHost = .{ .parent_mode = .auto, .child_mode = null };
+    var resolver_inherit_live = host_inherit_live.resolver(&parent.children, parent.parent.id());
+    try std.testing.expectEqual(types.PermissionMode.auto, try resolver_inherit_live.liveMode(alloc, "worker-child", null));
+    try std.testing.expectEqualStrings("cp", host_inherit_live.order[0..host_inherit_live.order_len]);
+
+    var host_inherit_res: OrderHost = .{ .parent_mode = .auto, .child_mode = null };
+    var resolver_inherit_res = host_inherit_res.resolver(&parent.children, parent.parent.id());
+    var snap_inherit = try resolver_inherit_res.resolve(alloc, "worker-child");
+    defer snap_inherit.deinit(alloc);
+    try std.testing.expectEqual(types.PermissionMode.auto, snap_inherit.permission_mode);
+    try std.testing.expectEqualStrings("cp", host_inherit_res.order[0..host_inherit_res.order_len]);
+
+    // Explicit looser child override still wins without reading parent.
+    var host_yolo: OrderHost = .{ .parent_mode = .ask, .child_mode = .yolo };
+    var resolver_yolo = host_yolo.resolver(&parent.children, parent.parent.id());
+    try std.testing.expectEqual(types.PermissionMode.yolo, try resolver_yolo.liveMode(alloc, "worker-child", null));
+    try std.testing.expectEqual(@as(usize, 1), host_yolo.child_calls);
+    try std.testing.expectEqual(@as(usize, 0), host_yolo.parent_calls);
 }

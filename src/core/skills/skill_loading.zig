@@ -166,8 +166,6 @@ test "loadSkills loads managed skills under HOME" {
 }
 
 test "the managed skills directory under FX_HOME resolves a symlinked parent" {
-    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
-
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -200,8 +198,6 @@ test "the managed skills directory under FX_HOME resolves a symlinked parent" {
 }
 
 test "loadSkills canonicalizes a symlinked HOME before discovering optional roots" {
-    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
-
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

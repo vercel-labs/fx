@@ -38,8 +38,6 @@ const max_inputs = 2;
 const max_requests = 4;
 const Route = enum { key, plan };
 
-const LabError = error{ LabFailed, OutOfMemory };
-
 /// One request the server read, with the input its message names.
 const Request = struct {
     input: u64,

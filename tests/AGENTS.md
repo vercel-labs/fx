@@ -1,5 +1,7 @@
 # tests
 
+Before you fix a bug or build a feature, load the `testing` skill (`.fx/skills/testing/SKILL.md`): both workflows, step by step, with a worked example of each.
+
 ## How fx is tested
 
 fx is tested from the outside, the way a person or an app uses it.
@@ -230,6 +232,7 @@ Enforced by: a static check that every listed law has a test with its ID; a nigh
 | 13 | Static | `scripts/check*` |
 | 14 | Laws | next to the code in `src/<module>/` |
 | 15 | Bug fixes | no own folder: regression test in the folder of its kind; exact report replay in `e2e/real-path-corpus/` |
+| 16 | Simulator: whole stories with a lost disk, a power cut, or hours of waiting, compared with `main` | `tests/sim/` |
 
 Each folder gets a short `AGENTS.md` with how to run its checks. New folders appear as each suite is built.
 

@@ -15,13 +15,12 @@ const request_fragment = @import("../core/config/request_fragment.zig");
 const model_provider = @import("../core/config/model_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
-const url_reader = @import("../core/shared/url_reader.zig");
 const secret_wipe = @import("../core/auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const ToolChoiceMode = configured_provider.ToolChoiceMode;
-pub const Options = struct {
+const ToolChoiceMode = configured_provider.ToolChoiceMode;
+const Options = struct {
     tool_choice_mode: ToolChoiceMode = .omit,
     /// Borrowed only during serialization; includes the configured authority binding.
     provider: ?*const model_provider.ProviderId = null,
@@ -37,7 +36,7 @@ pub const Options = struct {
     effort_fields: ?request_fragment.Fragment = null,
 };
 
-pub const Error = error{
+const Error = error{
     OutOfMemory,
     InvalidProviderPrompt,
     InvalidModel,
@@ -83,7 +82,6 @@ pub const Error = error{
 const max_selected_tools = function_tools.max_selected_tools;
 const max_name_bytes = function_tools.max_name_bytes;
 const max_history_arguments_bytes = 1024 * 1024;
-const max_json_depth = json_depth.max_depth;
 
 fn validate_request(request: stream_provider.RequestData, effort_declared: bool) Error!void {
     try request.validatePrompt();
@@ -112,7 +110,7 @@ fn validate_request(request: stream_provider.RequestData, effort_declared: bool)
     }
 }
 
-fn check_json_depth(text: []const u8) Error!void {
+fn check_json_depth(text: []const u8) error{JsonTooDeep}!void {
     if (json_depth.exceeds(text)) return error.JsonTooDeep;
 }
 
@@ -261,15 +259,14 @@ fn isSecretField(key: []const u8, value: std.json.Value) bool {
 
 /// `text` with each held secret, given by its `forms`, masked first, with
 /// asterisks of its length, then every secret `text_utils.maskSecretsCutShort`
-/// knows, whole or ended by a cut marker, after each URL with a key in a host
-/// (`url_reader.hideUrlsWithKeyHosts`). `alloc` owns the result. The work is
+/// knows, whole or ended by a cut marker. `alloc` owns the result. The work is
 /// done in `scratch`, which is reset before this returns.
 fn maskSecretText(alloc: Allocator, scratch: *std.heap.ArenaAllocator, text: []const u8, forms: []const []const u8) Allocator.Error![]u8 {
     defer _ = scratch.reset(.retain_capacity);
     const work = scratch.allocator();
     const copy = try work.dupe(u8, text);
     try maskHeldForms(work, copy, forms);
-    return alloc.dupe(u8, try text_utils.maskSecretsCutShort(work, try url_reader.hideUrlsWithKeyHosts(work, copy)));
+    return alloc.dupe(u8, try text_utils.maskSecretsCutShort(work, copy));
 }
 
 /// Each held secret in both forms a server can quote one: as sent and
@@ -481,7 +478,7 @@ test "redact_error_detail masks a key that a cut marker ends, in JSON strings an
     defer alloc.free(host);
     try std.testing.expect(std.mem.find(u8, host, "sk-proj") == null);
     try std.testing.expect(std.mem.find(u8, host, "IOSFODNN7") == null);
-    try std.testing.expect(std.mem.find(u8, host, "no route to [redacted URL] or [redacted URL]") != null);
+    try std.testing.expect(std.mem.find(u8, host, "no route to [redacted] or [redacted]") != null);
 }
 
 test "redact_error_detail holds a bounded amount of memory for many strings and large held secrets" {
@@ -571,12 +568,25 @@ test "chat completions error masking releases partial allocations" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Probe.run, .{});
 }
 
-fn validate_arguments(alloc: Allocator, text: []const u8) Error!void {
+fn validate_arguments(alloc: Allocator, text: []const u8) error{ OutOfMemory, JsonTooDeep, InvalidToolArguments }!void {
     try check_json_depth(text);
     if (try types.ToolArgumentIntegrity.classifyFunctionInput(alloc, text) != .valid) return error.InvalidToolArguments;
 }
 
-fn validate_history(alloc: Allocator, messages: []const types.ChatMessage) Error!void {
+pub fn validate_history(
+    alloc: Allocator,
+    messages: []const types.ChatMessage,
+) error{
+    OutOfMemory,
+    InvalidToolCallId,
+    InvalidToolHistory,
+    TooManyTools,
+    UnsupportedToolProvenance,
+    InvalidToolName,
+    ArgumentsTooLarge,
+    JsonTooDeep,
+    InvalidToolArguments,
+}!void {
     var pending: collections.StringArrayMap([]const u8) = .empty;
     defer pending.deinit(alloc);
     for (messages) |message| {
@@ -969,7 +979,7 @@ const Tool = struct {
 /// borrows the request's model. Any accept/finish failure poisons the reducer;
 /// deinit remains mandatory. A successful finish transfers independent owned
 /// results.
-pub const Reducer = struct {
+const Reducer = struct {
     alloc: Allocator,
     limits: Limits,
     choice: types.ToolChoice,

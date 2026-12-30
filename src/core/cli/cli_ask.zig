@@ -1,4 +1,5 @@
 const std = @import("std");
+const mem_utils = @import("../shared/mem_utils.zig");
 const experiment_build = @import("../config/experiment_build.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -20,6 +21,7 @@ const credentials = @import("../auth/credentials.zig");
 const secret = @import("../auth/secret.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const terminal_client_runtime = @import("../terminal/client.zig");
+const command_environment = @import("../execution/command_environment.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const context_contract = @import("../workspace/context_contract.zig");
 const workspace_diagnostics = @import("../workspace/diagnostics.zig");
@@ -92,6 +94,8 @@ const subagent_child_state = @import("../subagent/child_state.zig");
 const subagent_model_contract = @import("../subagent/model_contract.zig");
 const subagent_usage = @import("../subagent/usage_ledger.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const url_reader = @import("../shared/url_reader.zig");
+const execution_memory = @import("../agent/execution_memory.zig");
 const local_time = @import("../shared/local_time.zig");
 const ask_tool_call_json = @import("ask_tool_call_json.zig");
 const observation = @import("../agent/runtime/observation.zig");
@@ -134,7 +138,6 @@ const PermissionMode = types.PermissionMode;
 const SessionRuntime = session_runtime.SessionRuntime;
 const ToolCall = types.ToolCall;
 const ToolExecutionResult = agent_runtime.ToolExecutionResult;
-const ToolPermissionDecision = types.ToolPermissionDecision;
 const WorkerEvent = worker_runtime.WorkerEvent;
 const WorkerRuntime = worker_runtime.WorkerRuntime;
 
@@ -194,13 +197,29 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
         ask_presentation.stopWaitingForTerminal();
     }
 
-    /// The close's last step: the terminal gets back what the presentation
-    /// set, as at the normal end, then fx ends by the signal. Async-signal-safe,
-    /// as both steps are (`tests/tla/theme/TerminalColors.tla` GivesBack).
-    fn closeFinish(sig: std.posix.SIG) callconv(.c) void {
+    /// The close's last step when `closer.start` succeeds: the terminal gets
+    /// back what the presentation set, then fx ends by the signal. Kept off
+    /// `sigaction` so its traced paste drop does not enter the signal-handler
+    /// call graph; `closer.onCloserThread()` still guards tracing because
+    /// `closer.handler` invokes `Finish` directly if a signal arrives after
+    /// `closer.claimExit()` (`tests/tla/theme/TerminalColors.tla` GivesBack).
+    fn closeFinishOnThread(sig: std.posix.SIG) callconv(.c) void {
         // A close waits for no paste's end (RULES P2); its queued rest is dropped.
         // On the closer thread this is plain code, and the drop is traced.
         ask_presentation.dropOpenPasteAtClose(closer.onCloserThread());
+        ask_presentation.giveBackTerminal();
+        hooks_host.exitBySignal(sig);
+    }
+
+    /// Fallback `sigaction` handler when the closer thread cannot start: drops
+    /// any queued open-paste input directly without tracing, matching
+    /// `ask_presentation.dropOpenPasteAtClose(false)` without creating an IR
+    /// call edge to `dropQueuedInputTraced` (`tests/tla/theme/TerminalColors.tla`
+    /// GivesBack).
+    fn closeFinishInSignal(sig: std.posix.SIG) callconv(.c) void {
+        if (ask_presentation.paste_marks.holdsTerminalAtExit()) {
+            _ = io_mod.dropQueuedInput(std.posix.STDIN_FILENO);
+        }
         ask_presentation.giveBackTerminal();
         hooks_host.exitBySignal(sig);
     }
@@ -226,11 +245,12 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
             };
             // Without the closer thread, fx still stops the hook groups and
             // ends by the signal, but saves nothing marked clean.
-            const finish: closer.Finish = closeFinish;
+            const thread_finish: closer.Finish = closeFinishOnThread;
+            const signal_finish: closer.Finish = closeFinishInSignal;
             // Every close asks the MCP servers to end before it kills them.
             closer.setSignalChildren(mcp_host.signalServersForExit, mcp_host.serversLeftForExit);
             const close_action: std.posix.Sigaction = .{
-                .handler = .{ .handler = if (closer.start(finish)) closer.handler else finish },
+                .handler = .{ .handler = if (closer.start(thread_finish)) closer.handler else signal_finish },
                 .mask = std.posix.sigemptyset(),
                 .flags = 0,
             };
@@ -331,7 +351,6 @@ pub const Config = struct {
     skill_root_policy: skill_contract.RootPolicy,
     ignored_list_entries: []const []const u8,
     max_list_entries: usize,
-    max_read_file_bytes: usize,
     max_read_file_lines: usize,
     max_read_file_line_len: usize,
     max_command_output_bytes: usize,
@@ -400,9 +419,10 @@ fn runAskChild(
         .project_context = ctx.modelVisibleProjectContext(),
         .lifecycle_view = ctx.lifecycle_view,
         .workspace_capture = if (ctx.workspaceCaptureContext()) |context| .{ .home = context.home, .path = context.path } else null,
+        // Hook trust is enforced unconditionally in subagent_agent_adapter (.trust_required = true).
         .user_hooks = if (ctx.user_hooks) |*rt| rt else null,
-        .hooks_trust_required = true,
         .recovery_retry_budget_ms = ctx.recovery_retry_budget_ms,
+        .omit_reasoning_summary = true,
     }, turn, message, admission, cancel);
 }
 
@@ -440,7 +460,7 @@ const JsonNoticeLog = struct {
             return;
         };
         self.items.append(alloc, .{ .topic = topic, .tone = tone, .text = owned }) catch {
-            alloc.free(owned);
+            mem_utils.free(alloc, owned);
             self.dropped += 1;
             debug_trace.logf("ask", "dropped {s} notice from fx ask --json: its list could not grow", .{topic});
         };
@@ -453,7 +473,7 @@ const JsonNoticeLog = struct {
 };
 
 fn freeJsonNoticeTexts(alloc: Allocator, notices: []const JsonNotice) void {
-    for (notices) |notice| alloc.free(notice.text);
+    for (notices) |notice| mem_utils.free(alloc, notice.text);
 }
 
 /// Copies notices into a result, which then owns the copies.
@@ -463,7 +483,7 @@ fn dupeJsonNotices(alloc: Allocator, notices: []const JsonNotice) ![]JsonNotice 
     var copied: usize = 0;
     errdefer {
         freeJsonNoticeTexts(alloc, out[0..copied]);
-        alloc.free(out);
+        mem_utils.free(alloc, out);
     }
     for (notices, 0..) |notice, i| {
         out[i] = .{ .topic = notice.topic, .tone = notice.tone, .text = try alloc.dupe(u8, notice.text) };
@@ -503,6 +523,7 @@ pub const PromptRunResult = struct {
     error_code: ?[]const u8 = null,
     auth_failure: ?auth_runtime.FailureSnapshot = null,
     recovery: ?types.RouteRecoveryStatus = null,
+    refusal_fallback: types.OpusFallback = .{},
     usage: types.Usage = .{},
     /// Owned. What each subagent that did work in the run used, in the order
     /// each first ran; empty when none did. Not part of `usage`, which is
@@ -519,15 +540,15 @@ pub const PromptRunResult = struct {
 
     pub fn deinit(self: PromptRunResult, alloc: Allocator) void {
         subagent_usage.freeEntries(alloc, self.subagents);
-        alloc.free(self.assistant_output);
-        if (self.final_output.len > 0) alloc.free(self.final_output);
-        if (self.final_source.len > 0) alloc.free(self.final_source);
-        if (self.model.len > 0) alloc.free(self.model);
-        if (self.resolved_provider.len > 0) alloc.free(self.resolved_provider);
-        if (self.served_model.len > 0) alloc.free(self.served_model);
-        if (self.session_id.len > 0) alloc.free(self.session_id);
+        mem_utils.free(alloc, self.assistant_output);
+        if (self.final_output.len > 0) mem_utils.free(alloc, self.final_output);
+        if (self.final_source.len > 0) mem_utils.free(alloc, self.final_source);
+        if (self.model.len > 0) mem_utils.free(alloc, self.model);
+        if (self.resolved_provider.len > 0) mem_utils.free(alloc, self.resolved_provider);
+        if (self.served_model.len > 0) mem_utils.free(alloc, self.served_model);
+        if (self.session_id.len > 0) mem_utils.free(alloc, self.session_id);
         freeJsonNoticeTexts(alloc, self.notices);
-        if (self.notices.len > 0) alloc.free(self.notices);
+        if (self.notices.len > 0) mem_utils.free(alloc, self.notices);
         freeToolCallRecords(alloc, self.tool_calls);
     }
 };
@@ -575,12 +596,12 @@ const AskOptions = struct {
     fn deinit(self: *AskOptions, alloc: Allocator) void {
         self.settings_overrides.deinit(alloc);
         if (self.resume_target) |*target| freeAskResumeTarget(alloc, target);
-        alloc.free(self.prompt);
-        for (self.image_paths.items) |p| alloc.free(p);
+        mem_utils.free(alloc, self.prompt);
+        for (self.image_paths.items) |p| mem_utils.free(alloc, p);
         self.image_paths.deinit(alloc);
         for (self.images.items) |image| types.freeImageAttachment(alloc, image);
         self.images.deinit(alloc);
-        if (self.system_prompt_override) |s| alloc.free(s);
+        if (self.system_prompt_override) |s| mem_utils.free(alloc, s);
         self.agent.deinit(alloc);
     }
 };
@@ -625,7 +646,7 @@ const FinalToolResult = struct {
     preview: ?ask_tool_call_json.ResultPreview,
 
     fn deinit(self: FinalToolResult, alloc: Allocator) void {
-        alloc.free(self.call_id);
+        mem_utils.free(alloc, self.call_id);
         if (self.preview) |preview| preview.deinit(alloc);
     }
 };
@@ -642,9 +663,9 @@ const PendingToolProgress = struct {
     status_shown_ms: i64 = 0,
 
     fn deinit(self: PendingToolProgress, alloc: Allocator) void {
-        alloc.free(self.call_id);
-        alloc.free(self.tool_name);
-        if (self.text) |text| alloc.free(text);
+        mem_utils.free(alloc, self.call_id);
+        mem_utils.free(alloc, self.tool_name);
+        if (self.text) |text| mem_utils.free(alloc, text);
     }
 };
 
@@ -674,7 +695,7 @@ fn postAskReport(
         .author = .child,
         .mail = if (delivery == .report) .report else .message,
     }) catch |err| {
-        alloc.free(text);
+        mem_utils.free(alloc, text);
         return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.QueueFull => error.QueueFull,
@@ -684,20 +705,20 @@ fn postAskReport(
 }
 
 fn freeToolCallRecord(alloc: Allocator, record: ToolCallRecord) void {
-    alloc.free(record.name);
-    alloc.free(record.status);
-    alloc.free(record.call_id);
-    if (record.arguments_json) |json| alloc.free(json);
+    mem_utils.free(alloc, record.name);
+    mem_utils.free(alloc, record.status);
+    mem_utils.free(alloc, record.call_id);
+    if (record.arguments_json) |json| mem_utils.free(alloc, json);
     if (record.result_preview) |preview| preview.deinit(alloc);
     if (record.own_result_preview) |preview| preview.deinit(alloc);
-    if (record.error_code) |code| alloc.free(code);
-    if (record.command_result_json) |json| alloc.free(json);
-    if (record.ask_question_text) |text| alloc.free(text);
+    if (record.error_code) |code| mem_utils.free(alloc, code);
+    if (record.command_result_json) |json| mem_utils.free(alloc, json);
+    if (record.ask_question_text) |text| mem_utils.free(alloc, text);
 }
 
 fn freeToolCallRecords(alloc: Allocator, records: []ToolCallRecord) void {
     for (records) |record| freeToolCallRecord(alloc, record);
-    if (records.len > 0) alloc.free(records);
+    if (records.len > 0) mem_utils.free(alloc, records);
 }
 
 const WriteFn = *const fn (?*anyopaque, []const u8) anyerror!void;
@@ -709,7 +730,17 @@ const PermissionApprovalPromptResult = enum {
 const NotifyAttentionFn = *const fn (?*anyopaque) void;
 /// The terminal's approval prompt. Its last argument, when given, ends the
 /// prompt with `error.Cancelled`, its answer unread.
-const PermissionApprovalPromptFn = *const fn (?*anyopaque, ?*anyopaque, WriteFn, []const u8, ?*anyopaque, NotifyAttentionFn, ?PromptCancel) anyerror!PermissionApprovalPromptResult;
+const PermissionApprovalPromptFn = *const fn (
+    ?*anyopaque,
+    Allocator,
+    ?*anyopaque,
+    WriteFn,
+    permission_request.PermissionRequest,
+    ?*const diff_mod.FileReview,
+    ?*anyopaque,
+    NotifyAttentionFn,
+    ?PromptCancel,
+) anyerror!PermissionApprovalPromptResult;
 /// What ends an approval prompt before the person answers: the run's
 /// cancel, which Ctrl+C sets, and for a command's `fx mcp call` request
 /// also the request's own cancel, which the run's end sets.
@@ -728,7 +759,6 @@ const HungUpFn = *const fn (?*anyopaque) bool;
 const ReadStdinLineFn = *const fn (?*anyopaque, Allocator) anyerror![]u8;
 /// The final `?[]const u8` is the run's --model, which stands in for a provider without a saved model.
 const LoadStartupStateFn = *const fn (Allocator, oauth_transport.Provider, host.SecretStore, []const u8, usize, ?model_provider.ProviderId, ?[]const u8, []const config_runtime.SettingOverride) anyerror!startup_state.StartupState;
-const LoadStartupStateWithAuthModeFn = *const fn (Allocator, oauth_transport.Provider, host.SecretStore, []const u8, usize, credentials.AuthMode, ?model_provider.ProviderId, ?[]const u8, []const config_runtime.SettingOverride) anyerror!startup_state.StartupState;
 const InitializeSessionStoresFn = *const fn (*AskContext) anyerror!void;
 const LoadSkillsFn = *const fn (
     Allocator,
@@ -753,7 +783,6 @@ const RunDeps = struct {
     stdout_is_tty: IsTtyFn = realStdoutIsTty,
     stderr_is_tty: IsTtyFn = realStderrIsTty,
     load_startup_state: LoadStartupStateFn = loadStartupStateDefault,
-    load_startup_state_with_auth_mode: LoadStartupStateWithAuthModeFn = startup_state.loadStartupStateForRunWithOverrides,
     initialize_session_stores: InitializeSessionStoresFn = initializeSessionStoresDefault,
     load_skills: LoadSkillsFn = skill_loading.loadSkills,
     context_registry: context_contract.Registry,
@@ -762,7 +791,6 @@ const RunDeps = struct {
     process_queued_prompt: ProcessQueuedPromptFn = processQueuedPromptDefault,
     persist_yolo_acknowledgment: PersistYoloAcknowledgmentFn = persistYoloAcknowledgmentDefault,
     install_headless_interrupt: bool = false,
-    stdin_source: StdinSource = .real,
 };
 
 const OutputMode = enum {
@@ -793,6 +821,7 @@ const RunOptions = struct {
     command_timeout_ms: ?usize = null,
     save_session: bool = true,
     resume_target: ?ResumeTarget = null,
+    launch_folder: ?[]const u8 = null,
     color_enabled: bool = true,
     provider_override: ?model_provider.ProviderId = null,
     model_override: ?[]const u8 = null,
@@ -808,6 +837,7 @@ const RunOptions = struct {
     /// Set to the index in `images` of the image that capture refused as
     /// too large, so the caller can name it.
     refused_image: ?*?usize = null,
+    untrusted_context: ?[]const u8 = null,
     deps: RunDeps,
 };
 
@@ -825,13 +855,6 @@ fn buildAskGatewayToolProjection(
         .runner = sandbox_on,
     });
 }
-
-const StdinSource = union(enum) {
-    real,
-    tty,
-    bytes: []const u8,
-    read_error,
-};
 
 const stdin_prompt_resource_byte_limit: usize = 8 * 1024 * 1024;
 
@@ -860,7 +883,7 @@ const ChildSignIn = struct {
         const api_key = try alloc.dupe(u8, ctx.api_key);
         errdefer secret.zeroAndFree(alloc, api_key);
         const account_id = if (ctx.account_id) |value| try alloc.dupe(u8, value) else null;
-        errdefer if (account_id) |value| alloc.free(value);
+        errdefer if (account_id) |value| mem_utils.free(alloc, value);
         const gateway_team = if (ctx.gateway_team) |value| try alloc.dupe(u8, value) else null;
         return .{
             .api_key = api_key,
@@ -880,8 +903,8 @@ const ChildSignIn = struct {
 
     fn deinit(self: *ChildSignIn, alloc: Allocator) void {
         secret.zeroAndFree(alloc, self.api_key);
-        if (self.account_id) |value| alloc.free(value);
-        if (self.gateway_team) |value| alloc.free(value);
+        if (self.account_id) |value| mem_utils.free(alloc, value);
+        if (self.gateway_team) |value| mem_utils.free(alloc, value);
     }
 };
 
@@ -1053,7 +1076,6 @@ const AskContext = struct {
     web_fetch_runtime: web_fetch_runtime.Runtime = web_fetch_runtime.Runtime.init(.{}),
     web_search_runtime: web_search_runtime.Runtime,
     capability_resolver: gateway_provider.CapabilityResolver = .{},
-    lifecycle_runtime: hooks.Runtime,
     lifecycle_view: hooks.RuntimeView,
     /// The user's hooks runtime for this run, or null when hooks are off.
     user_hooks: ?hooks_host.Runtime = null,
@@ -1064,6 +1086,7 @@ const AskContext = struct {
     image_snapshot_temp_dir: ?[]u8 = null,
     prompt_snapshot_committed: bool = false,
     last_recovery_status: ?types.RouteRecoveryStatus = null,
+    refusal_fallback: types.OpusFallback = .{},
     /// The recovery status kind and attempt last printed as a notice. fx
     /// ask cannot redraw a line, so it prints a module status only when its
     /// kind or attempt changes, not on every one-second refresh.
@@ -1072,9 +1095,8 @@ const AskContext = struct {
     recovery_retry_budget_ms: u64 = recovery_policy.retryBudgetFromValue(null),
     retry_budget_exhausted: bool = false,
 
-    fn init(alloc: Allocator, cfg: Config, deps: RunDeps, workspace_root: []const u8) AskContext {
-        const lifecycle_runtime = hooks.Runtime.init(alloc);
-        return .{
+    noinline fn initInto(self: *AskContext, alloc: Allocator, cfg: Config, deps: RunDeps, workspace_root: []const u8) void {
+        self.* = .{
             .alloc = alloc,
             .cfg = cfg,
             .deps = deps,
@@ -1082,18 +1104,27 @@ const AskContext = struct {
             .model = cfg.default_model,
             .seed_model = cfg.default_model,
             .mode_id = cfg.mode_registry.default_mode_id,
-            .session = session_runtime.SessionRuntime.init(cfg.max_history_turns),
-            .web_search_runtime = web_search_runtime.Runtime.init(.{
-                .provider = cfg.provider_set.gateway.fx_search.?,
-            }),
+            .worker = undefined,
+            .session = undefined,
+            .web_search_runtime = undefined,
             .terminal_client = terminal_client_runtime.Runtime.init(
                 cfg.process_provider,
             ),
             .managed_executions = managed_execution.Runtime.init(alloc),
             .ephemeral_command_replay = command_replay_store.EphemeralStore.init(alloc),
-            .lifecycle_runtime = lifecycle_runtime,
             .lifecycle_view = hooks.RuntimeView.empty(),
         };
+        self.worker.initInto();
+        self.session.initInto(cfg.max_history_turns);
+        self.web_search_runtime.initInto(.{
+            .provider = cfg.provider_set.gateway.fx_search.?,
+        });
+    }
+
+    fn init(alloc: Allocator, cfg: Config, deps: RunDeps, workspace_root: []const u8) AskContext {
+        var self: AskContext = undefined;
+        self.initInto(alloc, cfg, deps, workspace_root);
+        return self;
     }
 
     fn dispatchAttentionRequired(self: *AskContext, kind: hooks.AttentionKind) void {
@@ -1134,7 +1165,6 @@ const AskContext = struct {
         self.web_search_runtime.deinit();
         if (self.refreshed_credential) |*credential| credential.deinit(self.alloc);
         self.capability_resolver.discardForExit(self.alloc);
-        self.lifecycle_runtime.deinit();
         if (comptime experiment_build.included) {
             if (self.user_hooks) |*rt| rt.deinit();
         }
@@ -1148,13 +1178,13 @@ const AskContext = struct {
         self.ephemeral_command_replay.deinit();
         self.permission_rules.deinit(self.alloc);
         self.session.deinit(self.alloc);
-        if (self.skills_dir.len > 0) self.alloc.free(self.skills_dir);
+        if (self.skills_dir.len > 0) mem_utils.free(self.alloc, self.skills_dir);
         self.context_snapshot.deinit(self.alloc);
         // `fx ask` exits next, so nothing waits for its servers.
         if (self.mcp_host != null) mcp_host.signalServersForExit();
         if (self.image_snapshot_temp_dir) |path| {
             image_attachments.cleanupSnapshotDir(path);
-            self.alloc.free(path);
+            mem_utils.free(self.alloc, path);
         }
         self.assistant_output.deinit(self.alloc);
         self.raw_pending_blank_tail.deinit(self.alloc);
@@ -1166,18 +1196,18 @@ const AskContext = struct {
         self.notice_log.deinit(self.alloc);
         for (self.pending_tool_progress.items) |progress| progress.deinit(self.alloc);
         self.pending_tool_progress.deinit(self.alloc);
-        for (self.deferred_tool_progress.items) |progress| self.alloc.free(progress);
+        for (self.deferred_tool_progress.items) |progress| mem_utils.free(self.alloc, progress);
         self.deferred_tool_progress.deinit(self.alloc);
         for (self.tool_call_records.items) |record| {
             freeToolCallRecord(self.alloc, record);
         }
         self.tool_call_records.deinit(self.alloc);
-        for (self.tool_call_clocks.items) |clock| self.alloc.free(clock.call_id);
+        for (self.tool_call_clocks.items) |clock| mem_utils.free(self.alloc, clock.call_id);
         self.tool_call_clocks.deinit(self.alloc);
         for (self.final_tool_results.items) |final| final.deinit(self.alloc);
         self.final_tool_results.deinit(self.alloc);
-        if (self.resolved_provider) |provider| self.alloc.free(provider);
-        if (self.served_model) |model| self.alloc.free(model);
+        if (self.resolved_provider) |provider| mem_utils.free(self.alloc, provider);
+        if (self.served_model) |model| mem_utils.free(self.alloc, model);
         self.loaded_skills.deinit(self.alloc);
     }
 
@@ -1283,7 +1313,7 @@ const AskContext = struct {
     fn sessionChildCapability(self: *AskContext) ?*session_child_store.SessionChildCapability {
         const v2 = self.v2 orelse return null;
         return v2.childCapability() catch |err| {
-            debug_trace.logf("session", "event=sessions_v2_side_files_unavailable session={s} err={s}", .{ v2.id(), @errorName(err) });
+            debug_trace.logf("session", "event=sessions_v2_side_files_unavailable session={s} err={t}", .{ v2.id(), err });
             return null;
         };
     }
@@ -1296,7 +1326,7 @@ const AskContext = struct {
 
     fn captureImageAttachments(self: *AskContext, attachments: []ImageAttachment, refused: ?*?usize) !void {
         const snapshot_dir = try self.imageSnapshotStorageDir();
-        defer self.alloc.free(snapshot_dir);
+        defer mem_utils.free(self.alloc, snapshot_dir);
         try image_attachments.captureImageSnapshots(
             self.alloc,
             attachments,
@@ -1318,8 +1348,8 @@ const AskContext = struct {
         ) catch |err| blk: {
             debug_trace.logf(
                 "session",
-                "event=stale_shell_handle_scan outcome=skipped err={s}",
-                .{@errorName(err)},
+                "event=stale_shell_handle_scan outcome=skipped err={t}",
+                .{err},
             );
             break :blk false;
         };
@@ -1328,7 +1358,7 @@ const AskContext = struct {
     fn initializeSessionStores(self: *AskContext) !void {
         self.v2_store = session_adapter.Store.openFromEnv(self.alloc) catch |err| {
             if (err == error.OutOfMemory or self.requested_resume != null) return err;
-            debug_trace.logf("session", "event=ask_session_store_unavailable backend=v2 error={s}", .{@errorName(err)});
+            debug_trace.logf("session", "event=ask_session_store_unavailable backend=v2 error={t}", .{err});
             var warning_buf: [160]u8 = undefined;
             const warning = std.mem.print(&warning_buf, "session persistence unavailable; error={s}; continuing without saving", .{@errorName(err)}) catch
                 "session persistence unavailable; continuing without saving";
@@ -1438,7 +1468,7 @@ const AskContext = struct {
             .{ .context = self, .run_fn = runAskChild },
         ) catch |err| {
             if (err == error.OutOfMemory) return err;
-            debug_trace.logf("subagent", "ask subagent host unavailable root_id={s} err={s}", .{ v2.id(), @errorName(err) });
+            debug_trace.logf("subagent", "ask subagent host unavailable root_id={s} err={t}", .{ v2.id(), err });
             children.deinit();
             self.alloc.destroy(children);
             return;
@@ -1453,9 +1483,13 @@ const AskContext = struct {
         self.subagent_host.?.resumeReports(v2);
     }
 
-    fn toolContext(self: *AskContext) tool_runtime.Context {
+    noinline fn toolContext(self: *AskContext) tool_runtime.Context {
+        return self.toolContextWithSearch(true);
+    }
+
+    noinline fn toolContextWithSearch(self: *AskContext, configure_search: bool) tool_runtime.Context {
         const provider_capabilities = self.cfg.provider_set.select(self.provider).capabilities;
-        if (provider_capabilities.fx_search) {
+        if (configure_search and provider_capabilities.fx_search) {
             self.web_search_runtime.configure(.{
                 .api_key = self.api_key,
                 .credential_source = self.credential_source,
@@ -1471,7 +1505,6 @@ const AskContext = struct {
             .access_scope = self.workspace_access.scope(self.workspace_root),
             .ignored_list_entries = self.cfg.ignored_list_entries,
             .max_list_entries = self.cfg.max_list_entries,
-            .max_read_file_bytes = self.cfg.max_read_file_bytes,
             .max_read_file_lines = self.cfg.max_read_file_lines,
             .max_read_file_line_len = self.cfg.max_read_file_line_len,
             .max_command_output_bytes = self.cfg.max_command_output_bytes,
@@ -1488,7 +1521,6 @@ const AskContext = struct {
             .model = self.model,
             .gateway_retry_count = self.cfg.gateway_retry_count,
             .gateway_chat_url = self.cfg.gateway_chat_url,
-            .gateway_models_path = self.cfg.gateway_models_path,
             .agent_step_limit = self.agent_step_limit,
             .permission_mode = self.permission_mode,
             .permission_grants = &.{},
@@ -1503,8 +1535,6 @@ const AskContext = struct {
             .session_allocator = self.alloc,
             .skills_dir = self.skills_dir,
             .context_limits = self.context_limits,
-            .context_enabled = self.context_enabled,
-            .context_registry = self.deps.context_registry,
             .output_chunk_ctx = @ptrCast(self),
             .on_output_chunk = onCommandOutputChunk,
             .mcp_progress = .{ .context = @ptrCast(self), .show_fn = onMcpProgress },
@@ -1530,7 +1560,6 @@ const AskContext = struct {
                 .resolve_fn = resolveModelOverride,
             },
             .interactive = false,
-            .lifecycle_view = self.lifecycle_view,
             .lifecycle_scope = self.lifecycleContext().scope,
             .agent_trace = self.lifecycleContext().agentTrace(),
             .user_turn_id = self.user_turn_id,
@@ -1695,10 +1724,10 @@ const AskContext = struct {
     /// stderr is the only place it could go.
     fn writeSafeLine(self: *AskContext, text: []const u8) void {
         const safe = text_utils.dupeTerminalSafeText(self.alloc, text) catch |err| {
-            debug_trace.logf("convert", "action=NoticeDropped err={s} bytes={d}", .{ @errorName(err), text.len });
+            debug_trace.logf("convert", "action=NoticeDropped err={t} bytes={d}", .{ err, text.len });
             return;
         };
-        defer self.alloc.free(safe);
+        defer mem_utils.free(self.alloc, safe);
         // A failed write to stderr has nowhere else to go.
         self.writeLine(safe) catch {};
     }
@@ -1749,14 +1778,14 @@ fn interruptStreamResultExitCode(stream_events: bool) u8 {
 
 fn traceDroppedStreamResult(stream_events: bool, err: anyerror) void {
     if (stream_events) {
-        debug_trace.logf("cli_ask", "stream result dropped reason={s}", .{@errorName(err)});
+        debug_trace.logf("cli_ask", "stream result dropped reason={t}", .{err});
     }
 }
 
 fn writeAskPlainErrorMessage(alloc: Allocator, deps: RunDeps, err: anyerror) !void {
-    debug_trace.logf("cli_ask", "ask error err={s}", .{@errorName(err)});
+    debug_trace.logf("cli_ask", "ask error err={t}", .{err});
     if (config_runtime.configuredProviderMessage(alloc, err) catch null) |message| {
-        defer alloc.free(message);
+        defer mem_utils.free(alloc, message);
         try deps.write_stderr(deps.stderr_ctx, "fx ask: ");
         try deps.write_stderr(deps.stderr_ctx, message);
         try deps.write_stderr(deps.stderr_ctx, "\n");
@@ -1860,7 +1889,7 @@ fn writeErrorResultOutput(
         .assistant_output = &.{},
         .error_code = err_name,
     }, stream_events);
-    defer alloc.free(encoded);
+    defer mem_utils.free(alloc, encoded);
     try deps.write_stdout(deps.stdout_ctx, encoded);
 }
 
@@ -1944,7 +1973,7 @@ fn runWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Config, deps: 
 
     var problem: AskUsageProblem = .none;
     const agent_is_fx = hooks_host.trust.refusedForAgent(io_mod.getenv("AI_AGENT"));
-    var options = parseAskOptions(alloc, args, deps.stdin_source, agent_is_fx, &problem) catch |err| {
+    var options = parseAskOptions(alloc, args, std.Io.File.stdin(), agent_is_fx, &problem) catch |err| {
         return handleParseAskError(alloc, args, cfg, deps, problem, err);
     };
     defer options.deinit(alloc);
@@ -1969,26 +1998,26 @@ fn enterSessionFolder(alloc: Allocator, id: []const u8, relative_directories: bo
         error.OutOfMemory => return err,
         else => {
             // The resume itself reports a session it cannot read.
-            debug_trace.logf("session", "event=resume_folder_unread err={s}", .{@errorName(err)});
+            debug_trace.logf("session", "event=resume_folder_unread err={t}", .{err});
             return null;
         },
     };
-    defer if (saved) |folder| alloc.free(folder);
+    defer if (saved) |folder| mem_utils.free(alloc, folder);
     // A folder that is gone has no real path; the run reports it unless the
     // session's own folder still exists.
     const here: ?[]u8 = io_mod.realpathAlloc(alloc, ".") catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => null,
     };
-    errdefer if (here) |folder| alloc.free(folder);
+    errdefer if (here) |folder| mem_utils.free(alloc, folder);
     const saved_real = if (saved) |folder| try io_mod.realFolderAlloc(alloc, folder) else null;
-    defer if (saved_real) |folder| alloc.free(folder);
+    defer if (saved_real) |folder| mem_utils.free(alloc, folder);
     var line: std.Io.Writer.Allocating = .init(alloc);
-    defer line.deinit();
+    defer mem_utils.deinit_writer_allocating(&line);
     try line.writer.writeAll("fx ask: ");
     switch (resume_folder.choose(saved, saved_real, here)) {
         .here => {
-            if (here) |folder| alloc.free(folder);
+            if (here) |folder| mem_utils.free(alloc, folder);
             return null;
         },
         .elsewhere => |folder| {
@@ -1997,12 +2026,12 @@ fn enterSessionFolder(alloc: Allocator, id: []const u8, relative_directories: bo
             // session's folder.
             if (here == null and relative_directories) return null;
             std.process.setCurrentPath(io_mod.getIo(), folder) catch |err| {
-                debug_trace.logf("session", "event=resume_folder_enter_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("session", "event=resume_folder_enter_failed err={t}", .{err});
                 if (here) |current| {
                     try resume_folder.writeGone(&line.writer, folder, current);
                     try line.writer.writeByte('\n');
                     try deps.write_stderr(deps.stderr_ctx, line.written());
-                    alloc.free(current);
+                    mem_utils.free(alloc, current);
                 }
                 return null;
             };
@@ -2013,7 +2042,7 @@ fn enterSessionFolder(alloc: Allocator, id: []const u8, relative_directories: bo
             try resume_folder.writeGone(&line.writer, folder, here.?);
             try line.writer.writeByte('\n');
             try deps.write_stderr(deps.stderr_ctx, line.written());
-            alloc.free(here.?);
+            mem_utils.free(alloc, here.?);
             return null;
         },
     }
@@ -2029,8 +2058,8 @@ fn directoriesFrom(alloc: Allocator, launch_folder: []const u8, directories: []c
     const resolved = try alloc.alloc([]const u8, directories.len);
     var filled: usize = 0;
     errdefer {
-        for (resolved[0..filled]) |path| alloc.free(path);
-        alloc.free(resolved);
+        for (resolved[0..filled]) |path| mem_utils.free(alloc, path);
+        mem_utils.free(alloc, resolved);
     }
     for (directories) |path| {
         resolved[filled] = if (std.Io.Dir.path.isAbsolute(path))
@@ -2050,8 +2079,8 @@ fn hasRelativePath(paths: []const []const u8) bool {
 }
 
 fn freeDirectories(alloc: Allocator, directories: [][]const u8) void {
-    for (directories) |path| alloc.free(path);
-    alloc.free(directories);
+    for (directories) |path| mem_utils.free(alloc, path);
+    mem_utils.free(alloc, directories);
 }
 
 test "a relative --add-dir names the folder under the one the run started in" {
@@ -2073,7 +2102,7 @@ fn runWithParsedOptions(
     if (interrupt_scope.requested()) return interruptStreamResultExitCode(options.stream_events);
     if (options.image_paths.items.len > 0) {
         const workspace_root = try io_mod.realpathAlloc(alloc, ".");
-        defer alloc.free(workspace_root);
+        defer mem_utils.free(alloc, workspace_root);
         if (!try preflightAskImages(alloc, workspace_root, options, deps)) return 1;
     }
     const launch_folder: ?[]u8 = if (options.resume_target) |target| switch (target) {
@@ -2081,7 +2110,7 @@ fn runWithParsedOptions(
         // The newest session of this folder already works here.
         .last => null,
     } else null;
-    defer if (launch_folder) |folder| alloc.free(folder);
+    defer if (launch_folder) |folder| mem_utils.free(alloc, folder);
     const directories: ?[][]const u8 = if (launch_folder) |folder|
         try directoriesFrom(alloc, folder, cfg.additional_directories)
     else
@@ -2112,6 +2141,7 @@ fn runWithParsedOptions(
         .command_timeout_ms = options.timeout_ms,
         .save_session = !options.no_save,
         .resume_target = options.resume_target,
+        .launch_folder = launch_folder,
         .color_enabled = !no_color,
         .provider_override = options.agent.provider,
         .model_override = options.agent.model,
@@ -2132,7 +2162,7 @@ fn runWithParsedOptions(
         if (err == error.ImageTooLarge) if (refused_image) |index| {
             // The preflight passes a PNG that fx may fail to read only when it makes the copy.
             const reason = try image_attachments.tooLargeNotice(alloc, .ofPath(null, options.images.items[index].path));
-            defer alloc.free(reason);
+            defer mem_utils.free(alloc, reason);
             try reportAskImageRefusal(alloc, options, deps, options.image_paths.items[index], err, reason);
             return 1;
         };
@@ -2177,7 +2207,7 @@ fn runWithParsedOptions(
             const name = if (options.agent.provider) |provider| provider.label() else config_runtime.providerEnvOverride() orelse "";
             if (!options.json_output) {
                 const message = try config_runtime.unknownProviderMessage(alloc, name);
-                defer alloc.free(message);
+                defer mem_utils.free(alloc, message);
                 try deps.write_stderr(deps.stderr_ctx, "fx ask: ");
                 try deps.write_stderr(deps.stderr_ctx, message);
                 try deps.write_stderr(deps.stderr_ctx, "\n");
@@ -2217,7 +2247,7 @@ fn runWithParsedOptions(
 
     if (options.json_output or options.stream_events) {
         const encoded = try renderResultObject(alloc, result, options.stream_events);
-        defer alloc.free(encoded);
+        defer mem_utils.free(alloc, encoded);
         if (interrupt_scope.requested()) return interruptStreamResultExitCode(options.stream_events);
         try deps.write_stdout(deps.stdout_ctx, encoded);
     }
@@ -2253,7 +2283,7 @@ fn preflightAskImages(
         errdefer if (attachment_owned) types.freeImageAttachment(alloc, attachment);
         if (image_attachments.refusedBySize(attachment.path)) |too_large| {
             const reason = try image_attachments.tooLargeNotice(alloc, too_large);
-            defer alloc.free(reason);
+            defer mem_utils.free(alloc, reason);
             try reportAskImageRefusal(alloc, options, deps, image_path, error.ImageTooLarge, reason);
             types.freeImageAttachment(alloc, attachment);
             attachment_owned = false;
@@ -2275,19 +2305,19 @@ fn reportAskImageRefusal(
 ) !void {
     if (!options.json_output) {
         var message: std.Io.Writer.Allocating = .init(alloc);
-        defer message.deinit();
+        defer mem_utils.deinit_writer_allocating(&message);
         try message.writer.print("fx ask: failed to attach image \"{f}\": {s}\n", .{ text_utils.terminalSafe(image_path), reason });
         try deps.write_stderr(deps.stderr_ctx, message.written());
     }
     if (options.json_output or options.stream_events) {
         const detail = try alloc.print("{s}: {s}", .{ @errorName(err), image_path });
-        defer alloc.free(detail);
+        defer mem_utils.free(alloc, detail);
         try writeErrorResultOutput(alloc, deps, options.stream_events, detail, 1);
     }
 }
 
-pub fn runPrompt(alloc: Allocator, prompt: []const u8, agent: agent_run_flags.Overrides, cfg: Config, context_registry: context_contract.Registry, tool_set: tool_set_contract.ToolSet) !u8 {
-    const result = try runPromptWithRunFlags(alloc, prompt, agent, cfg, context_registry, tool_set, .raw);
+pub fn runPrompt(alloc: Allocator, prompt: []const u8, untrusted_context: ?[]const u8, agent: agent_run_flags.Overrides, cfg: Config, context_registry: context_contract.Registry, tool_set: tool_set_contract.ToolSet) !u8 {
+    const result = try runPromptWithRunFlags(alloc, prompt, untrusted_context, agent, cfg, context_registry, tool_set, .raw);
     defer result.deinit(alloc);
     if (result.output_reader_gone) return error.OutputReaderGone;
     if (result.mcp_terminal_hung_up or result.output_terminal_hung_up) return error.TerminalHungUp;
@@ -2295,8 +2325,8 @@ pub fn runPrompt(alloc: Allocator, prompt: []const u8, agent: agent_run_flags.Ov
     return result.exit_code;
 }
 
-pub fn runPromptCapture(alloc: Allocator, prompt: []const u8, agent: agent_run_flags.Overrides, cfg: Config, context_registry: context_contract.Registry, tool_set: tool_set_contract.ToolSet) !PromptRunResult {
-    return runPromptWithRunFlags(alloc, prompt, agent, cfg, context_registry, tool_set, .json);
+pub fn runPromptCapture(alloc: Allocator, prompt: []const u8, untrusted_context: ?[]const u8, agent: agent_run_flags.Overrides, cfg: Config, context_registry: context_contract.Registry, tool_set: tool_set_contract.ToolSet) !PromptRunResult {
+    return runPromptWithRunFlags(alloc, prompt, untrusted_context, agent, cfg, context_registry, tool_set, .json);
 }
 
 /// Runs `prompt` with the run flags a caller parsed, such as `fx pr` or
@@ -2304,6 +2334,7 @@ pub fn runPromptCapture(alloc: Allocator, prompt: []const u8, agent: agent_run_f
 fn runPromptWithRunFlags(
     alloc: Allocator,
     prompt: []const u8,
+    untrusted_context: ?[]const u8,
     agent: agent_run_flags.Overrides,
     cfg: Config,
     context_registry: context_contract.Registry,
@@ -2320,6 +2351,7 @@ fn runPromptWithRunFlags(
         .ultrafast_override = agent.ultrafast,
         .provider_order_override = agent.provider_order,
         .provider_strict_override = agent.provider_strict,
+        .untrusted_context = untrusted_context,
         .deps = .{
             .context_registry = context_registry,
             .tool_set = tool_set,
@@ -2344,7 +2376,7 @@ fn missingCredentialResult(
         .failure = failure,
     };
     const message = (try status.missingHelpFor(alloc, .cli)).?;
-    defer alloc.free(message);
+    defer mem_utils.free(alloc, message);
     try options.deps.write_stderr(options.deps.stderr_ctx, "fx ask: ");
     try options.deps.write_stderr(options.deps.stderr_ctx, message);
     try options.deps.write_stderr(options.deps.stderr_ctx, "\n");
@@ -2352,14 +2384,14 @@ fn missingCredentialResult(
     // shared login from a missing one, and what to do about it.
     const notices: []JsonNotice = if (failure != null and failure.?.older_fx_changed_login) blk: {
         const text = try alloc.dupe(u8, message);
-        errdefer alloc.free(text);
+        errdefer mem_utils.free(alloc, text);
         const list = try alloc.alloc(JsonNotice, 1);
         list[0] = .{ .topic = "auth", .tone = "error", .text = text };
         break :blk list;
     } else &.{};
     errdefer {
         freeJsonNoticeTexts(alloc, notices);
-        if (notices.len > 0) alloc.free(notices);
+        if (notices.len > 0) mem_utils.free(alloc, notices);
     }
     return .{
         .exit_code = 1,
@@ -2402,14 +2434,21 @@ const AskExitScope = struct {
     context_history: ?[]types.HistoryTurn = null,
     title_task: ?*session_title_generation.Task = null,
     toolbox_arena_state: ?*std.heap.ArenaAllocator = null,
+    end_paste_mode: bool = false,
+    settle_open_paste_at_exit: bool = false,
 
     noinline fn release(self: *const AskExitScope) void {
+        // Registered after `defer scope.release()`, so these run first in
+        // reverse LIFO order; settle before turning paste mode off so the shell
+        // gets no rest of a paste fx read part of.
+        if (self.settle_open_paste_at_exit) ask_presentation.settleOpenPasteAtExit();
+        if (self.end_paste_mode) ask_presentation.endPasteMode();
         // Before anything goes: a command's request and a subagent read the
         // run's state.
         if (self.ctx) |c| c.endWorkBesideRun();
         // Next: it reads with the run's startup transport.
         if (self.startup_read) |read| read.deinit();
-        if (self.toolbox_arena_state) |arena| arena.deinit();
+        if (self.toolbox_arena_state) |arena| mem_utils.deinit_arena_ref(arena);
         if (self.title_task) |task| completeAskTitleTask(self.ctx.?, task);
         if (self.context_history) |h| types.freeHistoryTurnSlice(self.alloc, h);
         if (self.tool_projection) |proj| proj.deinit(self.alloc);
@@ -2429,13 +2468,13 @@ const AskExitScope = struct {
         if (self.presenter) |p_ptr| {
             if (p_ptr.*) |*value| value.deinit();
         }
-        if (self.owned_resumed_model) |m| self.alloc.free(m);
+        if (self.owned_resumed_model) |m| mem_utils.free(self.alloc, m);
         if (self.gateway_pool) |pool| {
             if (pool.deinit() == .destroyed) self.alloc.destroy(pool);
         }
         if (self.shutdown_command_auth) command_auth.shutdown();
         if (self.startup) |s| s.deinit(self.alloc);
-        if (self.owned_prompt) |p| self.alloc.free(p);
+        if (self.owned_prompt) |p| mem_utils.free(self.alloc, p);
     }
 };
 
@@ -2450,6 +2489,7 @@ fn takeStartupRead(scope: *AskExitScope, provider: model_provider.ProviderId, pr
 }
 
 fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: ?PermissionMode, initial_cfg: Config, options: RunOptions) !PromptRunResult {
+    @branchHint(.cold);
     var cfg = initial_cfg;
     var scope: AskExitScope = .{ .alloc = alloc };
     defer scope.release();
@@ -2467,7 +2507,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .cancel_until_sent = true,
     };
     var startup = if (cfg.auth_mode == .host_managed)
-        try options.deps.load_startup_state_with_auth_mode(
+        try startup_state.loadStartupStateForRunWithOverrides(
             alloc,
             startup_transport.provider(),
             cfg.secret_store,
@@ -2526,15 +2566,16 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
 
     if (options.older_config_words.count() > 0) {
         var warning: std.Io.Writer.Allocating = .init(alloc);
-        defer warning.deinit();
+        defer mem_utils.deinit_writer_allocating(&warning);
         try warning.writer.writeAll("fx ask: --config: ");
         try config_runtime.tool_placement.writeCommandLineWarning(&warning.writer, options.older_config_words, command_specs.old_spelling_removal);
         try warning.writer.writeByte('\n');
         try options.deps.write_stderr(options.deps.stderr_ctx, warning.written());
     }
     for (startup.config_diagnostics) |diagnostic| {
+        if (diagnostic.cause == .removed_review_model and cfg.provider_set.select(startup.provider).permission_reviewer == null) continue;
         var notice_writer: std.Io.Writer.Allocating = .init(alloc);
-        defer notice_writer.deinit();
+        defer mem_utils.deinit_writer_allocating(&notice_writer);
         if (diagnostic.note()) |text| {
             const label: []const u8 = if (diagnostic.isWarning()) "warning" else "note";
             try notice_writer.writer.print("fx ask: {s}: {s}", .{ label, text });
@@ -2544,7 +2585,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         }
         try notice_writer.writer.writeByte('\n');
         const notice = try notice_writer.toOwnedSlice();
-        defer alloc.free(notice);
+        defer mem_utils.free(alloc, notice);
         try options.deps.write_stderr(options.deps.stderr_ctx, notice);
     }
 
@@ -2572,7 +2613,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     // The presenter outlives the context, so the context joins every subagent before the presenter is freed.
     var presenter: ?ask_presentation.Runtime = null;
     scope.presenter = &presenter;
-    var ctx = AskContext.init(alloc, cfg, options.deps, startup.workspace_root);
+    var ctx: AskContext = undefined;
+    ctx.initInto(alloc, cfg, options.deps, startup.workspace_root);
     scope.ctx = &ctx;
     ctx.use_process_interrupt_flag = options.deps.install_headless_interrupt;
     try ctx.checkCancellation();
@@ -2611,7 +2653,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             .home = io_mod.homeDir(),
             .workspace_root = ctx.workspace_root,
         }) catch |err| blk: {
-            debug_trace.logf("hooks", "could not start hooks: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "could not start hooks: {t}", .{err});
             break :blk null;
         };
         if (comptime !host_target.is_wasm) {
@@ -2711,10 +2753,10 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     }
     ask_presentation.paste_marks.resetForRun();
     const run_paste_mode = beginRunPasteMode();
-    defer if (run_paste_mode) ask_presentation.endPasteMode();
+    scope.end_paste_mode = run_paste_mode;
     // Before the mode goes off: the shell gets no rest of a paste fx read
     // part of.
-    defer if (run_paste_mode) ask_presentation.settleOpenPasteAtExit();
+    scope.settle_open_paste_at_exit = run_paste_mode;
     if (options.output_mode.isTerminal()) {
         presenter = ask_presentation.Runtime.init(alloc, .{
             .model = ctx.model,
@@ -2725,6 +2767,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             error.TerminalTooLarge => return terminalTooLargeResult(alloc, options),
             else => |other| return other,
         };
+        presenter.?.setCollapseToolCalls(startup.collapse_tool_calls);
         presenter.?.command_rows = .{
             .registry = ctx.toolRegistry(),
             .workspace_root = ctx.workspace_root,
@@ -2855,7 +2898,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             // the team; the turn reuses the catalog this loads.
             if (nothing_chose_model and !token_pass_run.?.has_pass and !token_pass_run.?.answered) {
                 _ = resolveModelCapabilities(&ctx, alloc, ctx.model) catch |err| {
-                    debug_trace.logf("token_pass", "catalog not loaded for the start model err={s}", .{@errorName(err)});
+                    debug_trace.logf("token_pass", "catalog not loaded for the start model err={t}", .{err});
                 };
                 _ = token_pass_run.?.observeCatalog(alloc);
             }
@@ -2876,7 +2919,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     // saved only once the run goes ahead.
     if (options.effort_override) |effort| {
         if (try chosenEffortRejection(&ctx, alloc, effort)) |message| {
-            defer alloc.free(message);
+            defer mem_utils.free(alloc, message);
             if (options.output_mode != .json) try writeStderrLine(&ctx, "fx ask: ", message);
             return error.UnavailableReasoningEffort;
         }
@@ -2897,12 +2940,12 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         }
         if (run_choices.provider_not_kept) |not_kept| {
             const line = try not_kept.text(alloc);
-            defer alloc.free(line);
+            defer mem_utils.free(alloc, line);
             try writeStderrLine(&ctx, "fx ask: note: ", line);
         }
         if (run_choices.model_not_kept) |not_kept| {
             const line = try not_kept.text(alloc);
-            defer alloc.free(line);
+            defer mem_utils.free(alloc, line);
             try writeStderrLine(&ctx, "fx ask: note: ", line);
         }
     }
@@ -2962,7 +3005,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     try ctx.checkCancellation();
     if (options.deps.load_mcp_host) |load_host| {
         ctx.mcp_host = try load_host(alloc, startup.workspace_root, ctx.toolRegistry(), .{ .questions = ctx.mcp_elicitation_capabilities });
-        if (ctx.mcp_host) |h| try reportUnapprovedMcpServers(&ctx, h);
+        if (ctx.mcp_host) |h| try reportUnapprovedMcpServers(&ctx, h, options.launch_folder);
     }
     try ctx.checkCancellation();
     const session_child_capability = ctx.sessionChildCapability();
@@ -2998,11 +3041,11 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .provider = ctx.provider,
         .permission_mode = ctx.permission_mode,
         .history = context_history,
-        .unversioned_history_count = ctx.session.unversionedHistoryEnd(),
         .grants = &.{},
         // process_queued_prompt is synchronous here; AskContext keeps the
         // immutable snapshot allocations alive for the whole call.
         .context_snapshot = ctx.context_snapshot,
+        .untrusted_context = options.untrusted_context,
         .stale_shell_handles = ctx.session.takeStaleShellHandles(),
         // The loop reads the turn's settings from the job, as it does for
         // the terminal's and ACP's turns.
@@ -3034,7 +3077,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .toolbox_mcp_tools = toolbox_mcp_tools,
         .toolbox_behind = tool_projection.toolbox_builtins,
         .gateway_retry_count = cfg.gateway_retry_count,
-        .gateway_chat_url = cfg.gateway_chat_url,
         .advertised_tool_names = tool_projection.advertised_names,
         .advertised_functions = tool_projection.advertised_functions,
         .provider_capabilities = cfg.provider_set.select(ctx.provider).capabilities,
@@ -3043,6 +3085,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .cancel_flag = ctx.cancelFlag(),
         .recovery_retry_budget_ms = ctx.recovery_retry_budget_ms,
         .recovery_retry_budget_exhausted = &ctx.retry_budget_exhausted,
+        .omit_reasoning_summary = true,
         .workspace_root = ctx.workspace_root,
         .access_scope = ctx.workspace_access.scope(ctx.workspace_root),
         .context_limits = ctx.context_limits,
@@ -3059,7 +3102,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             ctx.model,
             ctx.provider.label(),
         );
-        defer alloc.free(line);
+        defer mem_utils.free(alloc, line);
         try ctx.emitStreamEventLine(line);
     }
     if (try runAskTurn(&ctx, alloc, options, &deps, semantic_presentation, turn_config, job, false)) |early| return early;
@@ -3112,9 +3155,9 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         follow.author = next.author;
         follow.delivery = .continuation;
         follow.images = &.{};
+        follow.untrusted_context = null;
         follow.authorized_image_catalog = image_catalog;
         follow.history = history;
-        follow.unversioned_history_count = ctx.session.unversionedHistoryEnd();
         try stopTreeOnTerminalHangUp(&ctx, tree, .dropped);
         debug_trace.eventf("mailbox", "ask_next_turn", .{ .turn_id = ctx.active_turn_id }, "author={s}", .{@tagName(next.author)});
         // runAskTurn ends the turn the take marked.
@@ -3250,7 +3293,7 @@ fn maybeStartAskTitleTask(
         } else false;
         if (!availableModelCapabilities(ctx, ctx.model).catalog_listed or needs_live_token_pass) {
             _ = resolveModelCapabilities(ctx, ctx.alloc, ctx.model) catch |err| {
-                debug_trace.logf("token_pass", "catalog not loaded for the title model err={s}", .{@errorName(err)});
+                debug_trace.logf("token_pass", "catalog not loaded for the title model err={t}", .{err});
             };
         }
         break :title token_pass_team.modelForSideCall(.title, ctx.model, provider_title_model);
@@ -3259,6 +3302,12 @@ fn maybeStartAskTitleTask(
     const excerpt = session_title_generation.promptExcerpt(prompt) orelse return null;
     // A custom connection may need no key; its adapter checks the one it gets.
     if (ctx.credential_source != .host_managed and ctx.credential_source != .configured and ctx.api_key.len == 0) return null;
+    if (auth_runtime.SharedSignIn.forSource(ctx.credential_source, ctx.account_id, ctx.gateway_team)) |sign_in| {
+        if (!auth_runtime.requestPathCredentialVerifiedRecently(sign_in.source)) {
+            var stored = (auth_runtime.readStoredCredential(ctx.alloc, sign_in) catch return null) orelse return null;
+            stored.deinit(ctx.alloc);
+        }
+    }
     const task = session_title_generation.Task.create(.{
         .session_id = session_id,
         .model = title_model,
@@ -3276,7 +3325,7 @@ fn maybeStartAskTitleTask(
             null,
     }) catch return null;
     task.spawn() catch |err| {
-        debug_trace.logf("session", "event=title_generation result=unavailable reason=spawn err={s}", .{@errorName(err)});
+        debug_trace.logf("session", "event=title_generation result=unavailable reason=spawn err={t}", .{err});
         task.destroy();
         return null;
     };
@@ -3298,7 +3347,7 @@ fn completeAskTitleTask(ctx: *AskContext, task: *session_title_generation.Task) 
         return;
     }
     const title = task.takeTitle() orelse return;
-    defer std.heap.c_allocator.free(title);
+    defer mem_utils.free(std.heap.c_allocator, title);
     ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.session_write_mutex.unlock(io_mod.getIo());
     if (ctx.v2) |v2| {
@@ -3307,7 +3356,7 @@ fn completeAskTitleTask(ctx: *AskContext, task: *session_title_generation.Task) 
             return;
         }
         const installed = v2.installGeneratedTitle(ctx.session.agent.history.items, title) catch |err| {
-            debug_trace.logf("session", "event=title_generation_apply result=failed session={s} err={s}", .{ task.session_id, @errorName(err) });
+            debug_trace.logf("session", "event=title_generation_apply result=failed session={s} err={t}", .{ task.session_id, err });
             return;
         };
         if (installed) debug_trace.logf("session", "event=title_generation_apply result=installed session={s}", .{task.session_id});
@@ -3337,7 +3386,7 @@ fn writeShellRunNotice(ctx: *AskContext, memory: types.ToolResultMemory) void {
     while (lines.next()) |line| {
         // A line that cannot be written leaves nothing else to report, so the rest is dropped.
         const safe_line = ctx.alloc.print("{f}", .{text_utils.terminalSafe(line)}) catch return;
-        defer ctx.alloc.free(safe_line);
+        defer mem_utils.free(ctx.alloc, safe_line);
         ctx.writeStderr(safe_line) catch return;
         ctx.writeStderr("\n") catch return;
     }
@@ -3346,42 +3395,42 @@ fn writeShellRunNotice(ctx: *AskContext, memory: types.ToolResultMemory) void {
 fn takePromptRunResult(ctx: *AskContext, alloc: Allocator) !PromptRunResult {
     writeShellSnapshotNotice(ctx);
     const assistant_output = try alloc.dupe(u8, ctx.assistant_output.items);
-    errdefer alloc.free(assistant_output);
+    errdefer mem_utils.free(alloc, assistant_output);
     const final_output: []u8 = if (ctx.final_output.items.len > 0)
         try alloc.dupe(u8, ctx.final_output.items)
     else
         @constCast(&.{});
-    errdefer if (final_output.len > 0) alloc.free(final_output);
+    errdefer if (final_output.len > 0) mem_utils.free(alloc, final_output);
     const final_source: []u8 = if (ctx.final_source.items.len > 0)
         try alloc.dupe(u8, ctx.final_source.items)
     else
         @constCast(&.{});
-    errdefer if (final_source.len > 0) alloc.free(final_source);
+    errdefer if (final_source.len > 0) mem_utils.free(alloc, final_source);
     const model = try alloc.dupe(u8, ctx.model);
-    errdefer alloc.free(model);
+    errdefer mem_utils.free(alloc, model);
     const resolved_provider: []u8 = if (ctx.resolved_provider) |provider|
         try alloc.dupe(u8, provider)
     else
         @constCast(&.{});
-    errdefer if (resolved_provider.len > 0) alloc.free(resolved_provider);
+    errdefer if (resolved_provider.len > 0) mem_utils.free(alloc, resolved_provider);
     const served_name: []u8 = if (ctx.served_model) |kept|
         try alloc.dupe(u8, kept)
     else
         @constCast(&.{});
-    errdefer if (served_name.len > 0) alloc.free(served_name);
+    errdefer if (served_name.len > 0) mem_utils.free(alloc, served_name);
     const session_id = if (ctx.v2) |v2|
         // A session exists once its log is on disk (D90).
         try alloc.dupe(u8, if (v2.saved()) v2.id() else "")
     else
         try alloc.dupe(u8, "");
-    errdefer if (session_id.len > 0) alloc.free(session_id);
+    errdefer if (session_id.len > 0) mem_utils.free(alloc, session_id);
     const subagents = try takeSubagentUsage(ctx, alloc);
     errdefer subagent_usage.freeEntries(alloc, subagents);
 
     const notices = try dupeJsonNotices(alloc, ctx.notice_log.items.items);
     errdefer {
         freeJsonNoticeTexts(alloc, notices);
-        if (notices.len > 0) alloc.free(notices);
+        if (notices.len > 0) mem_utils.free(alloc, notices);
     }
 
     const tool_calls = try takeToolCallRecords(ctx, alloc);
@@ -3408,6 +3457,7 @@ fn takePromptRunResult(ctx: *AskContext, alloc: Allocator) !PromptRunResult {
         .error_code = ctx.typed_error_code,
         .auth_failure = ctx.auth_failure,
         .recovery = ctx.last_recovery_status,
+        .refusal_fallback = ctx.refusal_fallback,
         .usage = ctx.usage_total,
         .subagents = subagents,
     };
@@ -3490,7 +3540,7 @@ fn observeToolResult(raw_ctx: *anyopaque, _: usize, event: observation.Event) vo
     };
     appendFinalToolResult(ctx, result.call.id, result.output, result.hook_replaced) catch |err| {
         // The record then has no `result`, never the tool's own output.
-        debug_trace.logf("cli_ask", "tool-call final result dropped name={s} err={s}", .{ result.call.name, @errorName(err) });
+        debug_trace.logf("cli_ask", "tool-call final result dropped name={s} err={t}", .{ result.call.name, err });
     };
 }
 
@@ -3501,7 +3551,7 @@ fn appendFinalToolResult(ctx: *AskContext, call_id: []const u8, output: []const 
     const preview = if (hook_replaced) try ask_tool_call_json.previewResult(ctx.alloc, output) else null;
     errdefer if (preview) |value| value.deinit(ctx.alloc);
     const owned_id = try ctx.alloc.dupe(u8, call_id);
-    errdefer ctx.alloc.free(owned_id);
+    errdefer mem_utils.free(ctx.alloc, owned_id);
     ctx.tool_call_records_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.tool_call_records_mutex.unlock(io_mod.getIo());
     try ctx.final_tool_results.append(ctx.alloc, .{ .call_id = owned_id, .hook_replaced = hook_replaced, .preview = preview });
@@ -3554,7 +3604,6 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .push_event = pushEvent,
         .push_text = pushText,
         .push_tool_lifecycle = pushToolLifecycle,
-        .push_diff_block = pushDiffBlock,
         .push_system_notice = pushSystemNotice,
         .push_turn_failure_notice = pushTurnFailureNotice,
         .turn_failure_told = &ctx.turn_failure_told,
@@ -3594,16 +3643,12 @@ fn refreshGatewayCredential(
     rejected_token: ?[]const u8,
 ) !?agent_runtime.RefreshedGatewayCredential {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    if (mode == .if_needed and auth_runtime.requestPathCredentialVerifiedRecently(source)) {
-        debug_trace.logf("auth", "credential refresh skipped source={t} reason=verified_recently", .{source});
-        return null;
-    }
     var transport: oauth_transport.Cancellable = .{
         .inner = ctx.cfg.gateway_provider.oauth_transport,
         .cancel_flag = ctx.cancelFlag(),
         .cancel_until_sent = true,
     };
-    var refreshed = (try auth_runtime.refreshCredentialForAccount(
+    var refreshed = (try auth_runtime.refreshRequestPathCredential(
         transport.provider(),
         ctx.alloc,
         source,
@@ -3613,7 +3658,11 @@ fn refreshGatewayCredential(
     )) orelse return null;
     defer refreshed.deinit(ctx.alloc);
     // A team change is refused above, so the request keeps its team.
-    return .{ .token = try adoptRefreshedAskCredential(ctx, alloc, &refreshed) };
+    const token = adoptRefreshedAskCredential(ctx, alloc, &refreshed) catch |err| {
+        if (err == error.CredentialAuthorityChanged) auth_runtime.invalidateRequestPathCredentialVerification(source);
+        return err;
+    };
+    return .{ .token = token };
 }
 
 fn adoptRefreshedAskCredential(
@@ -3814,7 +3863,7 @@ fn resolveModelOverride(raw_ctx: ?*anyopaque, alloc: Allocator, raw_model: []con
         break :blk try model_catalog.projectModelIds(alloc, entries);
     };
     defer {
-        for (ids.items) |id| alloc.free(id);
+        for (ids.items) |id| mem_utils.free(alloc, id);
         ids.deinit(alloc);
     }
     return subagent_model_contract.matchCatalogModel(alloc, ids.items, raw_model);
@@ -3826,6 +3875,7 @@ fn finalizeTurn(raw_ctx: *anyopaque, finished: types.TurnFinished) !void {
     if (finished.outcome == .failed or finished.outcome == .paused) {
         ctx.failed = true;
     }
+    if (finished.outcome == .completed or finished.refusal_fallback.active) ctx.refusal_fallback = finished.refusal_fallback;
     if (finished.outcome == .completed) discard_restarted_json_preview(ctx);
 }
 
@@ -3938,25 +3988,6 @@ fn requestPreparedFileMutationPermissionOutcomeForRuntime(raw_ctx: *anyopaque, a
             arena,
             call,
             prepared,
-            permission_mode,
-            local_grants,
-        ),
-    );
-}
-
-fn requestToolPermissionOutcome(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, permission_mode: PermissionMode, local_grants: []const PermissionGrant, advertised_dynamic_tool_names: []const []const u8) !command_admission.PermissionOutcome {
-    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    const tool_ctx = cliAdmissionContext(ctx, advertised_dynamic_tool_names, null);
-    return finishCliPermissionOutcome(
-        ctx,
-        tool_ctx,
-        arena,
-        call,
-        permission_mode,
-        try tool_admission.requestPermissionOutcome(
-            tool_ctx.admissionInput(),
-            arena,
-            call,
             permission_mode,
             local_grants,
         ),
@@ -4091,7 +4122,7 @@ fn writeBlockedActionGuidance(
     // Writing it at the presentation's cursor would run it into the tool header above.
     if (ctx.presenter) |presenter| {
         const body = try ctx.alloc.print("{s}\nfx ask: blocked action: {s}\n{s}", .{ headline, label, std.mem.trimEnd(u8, hint, "\n") });
-        defer ctx.alloc.free(body);
+        defer mem_utils.free(ctx.alloc, body);
         return presenter.pushNotice(.{ .topic = "permission", .tone = .warning, .body = body });
     }
     try ctx.writeLine(headline);
@@ -4099,7 +4130,7 @@ fn writeBlockedActionGuidance(
     if (ctx.output_mode.capturesJson()) {
         // The label names the call's command, which is free text.
         const shown = try ask_tool_call_json.maskFreeText(ctx.alloc, label);
-        defer ctx.alloc.free(shown);
+        defer mem_utils.free(ctx.alloc, shown);
         try ctx.writeStderr(shown);
     } else {
         try ctx.writeStderr(label);
@@ -4113,16 +4144,11 @@ fn requestCliPermission(
     alloc: Allocator,
     request: permission_request.PermissionRequest,
     _: ToolCall,
-    _: ?*const diff_mod.FileReview,
+    review: ?*const diff_mod.FileReview,
     _: ?[]const PermissionGrant,
 ) anyerror!permission_request.OwnedPermissionResponse {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    if (request.explanation) |explanation| {
-        if (cliContextPermissionPromptAllowed(ctx) and !cliPermissionPromptHungUp(ctx.output_mode, ctx.prompt_permissions, std.Io.File.stdin().handle)) {
-            try pushSystemNotice(raw_ctx, explanation);
-        }
-    }
-    return cliPermissionResponse(alloc, try promptCliPermissionApproval(ctx, request.label, null));
+    return cliPermissionResponse(alloc, try promptCliPermissionApproval(ctx, request, review, null));
 }
 
 fn cliPermissionResponse(alloc: Allocator, result: PermissionApprovalPromptResult) anyerror!permission_request.OwnedPermissionResponse {
@@ -4146,17 +4172,18 @@ const BridgeAsker = struct {
         alloc: Allocator,
         request_value: permission_request.PermissionRequest,
         _: ToolCall,
-        _: ?*const diff_mod.FileReview,
+        review: ?*const diff_mod.FileReview,
         _: ?[]const PermissionGrant,
     ) anyerror!permission_request.OwnedPermissionResponse {
         const self: *BridgeAsker = @ptrCast(@alignCast(raw));
-        return cliPermissionResponse(alloc, try promptCliPermissionApproval(self.ctx, request_value.label, self.cancel));
+        return cliPermissionResponse(alloc, try promptCliPermissionApproval(self.ctx, request_value, review, self.cancel));
     }
 };
 
 fn promptCliPermissionApproval(
     ctx: *AskContext,
-    label: []const u8,
+    request: permission_request.PermissionRequest,
+    review: ?*const diff_mod.FileReview,
     cancel: ?*const std.atomic.Value(bool),
 ) !PermissionApprovalPromptResult {
     if (ctx.terminalHungUp()) return error.TerminalHungUp;
@@ -4188,9 +4215,11 @@ fn promptCliPermissionApproval(
     // after an answer line left open on stdout, as every stderr line does.
     return ctx.deps.permission_approval_prompt(
         ctx.deps.permission_approval_prompt_ctx,
+        ctx.alloc,
         ctx,
         writeAskStderr,
-        label,
+        request,
+        review,
         ctx,
         notifyAskPermissionAttention,
         ends,
@@ -4342,7 +4371,7 @@ fn rememberMcpTool(ctx: *AskContext, call: ToolCall) !void {
     const h = ctx.mcp_host orelse return;
     if (!toolbox.isCall(call.name) and !types.isMcpToolName(call.name)) return;
     var scratch = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer scratch.deinit();
+    defer mem_utils.deinit_arena_ref(&scratch);
     const alias = try toolbox.mcpToolTarget(scratch.allocator(), call.name, call.arguments_json) orelse return;
     const identity = try h.catalog.toolIdentity(scratch.allocator(), alias) orelse return;
     try ctx.tool_identities.remember(ctx.alloc, session, alias, identity);
@@ -4353,16 +4382,23 @@ fn executeToolCallAuthorized(
     request: agent_runtime.ToolExecutionRequest,
 ) !ToolExecutionResult {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    if (request.await_call != null) {
+        const result = tool_runtime.executeToolCallAuthorized(ctx.toolContextWithSearch(false), request) catch |err| {
+            captureToolExecutionError(ctx, request, err);
+            return err;
+        };
+        if (result.pending_call == null) captureToolExecutionResult(ctx, request, result);
+        return result;
+    }
     try markQuestionBreak(ctx, request.call_allocator, request.call);
     if (ctx.output_mode.capturesJson()) {
         _ = noteToolCallStarted(ctx, request.call.id) catch |err| {
             // The record still shows the call, with its start at its end.
-            debug_trace.logf("cli_ask", "tool-call start time dropped name={s} err={s}", .{ request.call.name, @errorName(err) });
+            debug_trace.logf("cli_ask", "tool-call start time dropped name={s} err={t}", .{ request.call.name, err });
         };
     }
     var tool_ctx = ctx.toolContext();
     tool_ctx.root_user_intent_context = request.root_user_intent_context;
-    tool_ctx.root_user_messages = request.root_user_messages;
     tool_ctx.root_user_evidence_complete = request.root_user_evidence_complete;
     tool_ctx.session_grants = request.session_grants;
     tool_ctx.advertised_dynamic_tool_names = request.advertised_dynamic_tool_names;
@@ -4374,8 +4410,9 @@ fn executeToolCallAuthorized(
         captureToolExecutionError(ctx, request, err);
         return err;
     };
+    if (result.pending_call != null) return result;
     rememberMcpTool(ctx, request.call) catch |err| {
-        debug_trace.logf("cli_ask", "MCP tool identity not recorded for replay err={s}", .{@errorName(err)});
+        debug_trace.logf("cli_ask", "MCP tool identity not recorded for replay err={t}", .{err});
     };
     captureToolExecutionResult(ctx, request, result);
     return result;
@@ -4388,7 +4425,7 @@ fn executeToolCallAuthorized(
 /// batch, so only this thread writes the break; other calls touch no state.
 fn markQuestionBreak(ctx: *AskContext, call_allocator: Allocator, call: ToolCall) !void {
     var scratch_state = std.heap.ArenaAllocator.init(call_allocator);
-    defer scratch_state.deinit();
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const carried = try toolbox.carriedCall(scratch_state.allocator(), call.name, call.arguments_json);
     const ran_name = if (carried) |carried_call| carried_call.name else call.name;
     if (!std.mem.eql(u8, ran_name, types.user_question_tool_name)) return;
@@ -4429,10 +4466,6 @@ fn captureToolExecutionResult(
                 null,
             null,
         );
-    }
-    if (result.status == .failure and result.finish_turn) {
-        ctx.failed = true;
-        ctx.typed_error_code = result.status_detail;
     }
 }
 
@@ -4511,8 +4544,8 @@ fn appendToolCallRecordBestEffort(
     ) catch |err| {
         debug_trace.logf(
             "cli_ask",
-            "tool-call capture dropped name={s} status={s} err={s}",
-            .{ call.name, status, @errorName(err) },
+            "tool-call capture dropped name={s} status={s} err={t}",
+            .{ call.name, status, err },
         );
     };
 }
@@ -4529,7 +4562,7 @@ fn appendToolCallRecord(
     defer ctx.tool_call_records_mutex.unlock(io_mod.getIo());
 
     var scratch_state = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer scratch_state.deinit();
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
     // A toolbox run reports the tool that ran, with that tool's arguments, so
     // a script reading the JSON sees mcp_linear_create_issue, or shell and its
@@ -4541,9 +4574,9 @@ fn appendToolCallRecord(
         break :ran effective;
     } else call;
     const name = try ctx.alloc.dupe(u8, ran.name);
-    errdefer ctx.alloc.free(name);
+    errdefer mem_utils.free(ctx.alloc, name);
     const owned_status = try ctx.alloc.dupe(u8, status);
-    errdefer ctx.alloc.free(owned_status);
+    errdefer mem_utils.free(ctx.alloc, owned_status);
     const is_shell = std.mem.eql(u8, ran.name, "shell");
     const action = if (is_shell and error_category != null)
         shell_action_for_call(scratch, ran)
@@ -4560,7 +4593,7 @@ fn appendToolCallRecord(
         )
     else
         null;
-    errdefer if (error_code) |code| ctx.alloc.free(code);
+    errdefer if (error_code) |code| mem_utils.free(ctx.alloc, code);
     // The command is free text: it can name a secret, as in
     // `export API_TOKEN=...`, so it is cut as every other free text is.
     const command_result_json = if (result) |execution|
@@ -4570,11 +4603,11 @@ fn appendToolCallRecord(
             null
     else
         null;
-    errdefer if (command_result_json) |json| ctx.alloc.free(json);
+    errdefer if (command_result_json) |json| mem_utils.free(ctx.alloc, json);
     const ask_question_text = try questionTextForAskCall(ctx.alloc, ran);
-    errdefer if (ask_question_text) |text| ctx.alloc.free(text);
+    errdefer if (ask_question_text) |text| mem_utils.free(ctx.alloc, text);
     const call_id = try ctx.alloc.dupe(u8, call.id);
-    errdefer ctx.alloc.free(call_id);
+    errdefer mem_utils.free(ctx.alloc, call_id);
     const own_result_preview = if (result) |execution|
         try ask_tool_call_json.previewResult(ctx.alloc, execution.model_output)
     else
@@ -4584,7 +4617,7 @@ fn appendToolCallRecord(
         try ask_tool_call_json.maskArguments(ctx.alloc, ran.name, ran.arguments_json)
     else
         null;
-    errdefer if (arguments_json) |json| ctx.alloc.free(json);
+    errdefer if (arguments_json) |json| mem_utils.free(ctx.alloc, json);
     const times = try toolCallEnded(ctx, call.id);
 
     try ctx.tool_call_records.append(ctx.alloc, .{
@@ -4655,7 +4688,7 @@ fn appendToolCallClockLocked(ctx: *AskContext, call_id: []const u8, started_ms: 
 fn clearToolCallClocks(ctx: *AskContext) void {
     ctx.tool_call_clocks_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.tool_call_clocks_mutex.unlock(io_mod.getIo());
-    for (ctx.tool_call_clocks.items) |clock| ctx.alloc.free(clock.call_id);
+    for (ctx.tool_call_clocks.items) |clock| mem_utils.free(ctx.alloc, clock.call_id);
     ctx.tool_call_clocks.clearRetainingCapacity();
 }
 
@@ -4772,7 +4805,7 @@ fn json_nonzero_int(object: std.json.ObjectMap, name: []const u8) bool {
 
 fn questionTextForAskCall(alloc: Allocator, call: ToolCall) !?[]u8 {
     if (!std.mem.eql(u8, call.name, "ask_user_question")) return null;
-    var parsed = std.json.parseFromSlice(
+    const parsed = std.json.parseFromSlice(
         std.json.Value,
         alloc,
         call.arguments_json,
@@ -4781,7 +4814,7 @@ fn questionTextForAskCall(alloc: Allocator, call: ToolCall) !?[]u8 {
         error.OutOfMemory => return err,
         else => return null,
     };
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object) return null;
     var questions_value = parsed.value.object.get("questions") orelse return null;
     // The tool reads the batch from JSON text too, so the record names the
@@ -4799,7 +4832,7 @@ fn questionTextForAskCall(alloc: Allocator, call: ToolCall) !?[]u8 {
     if (text.len == 0) return null;
     // The question is the model's free text, so it is cut as `arguments` is.
     const shown = try ask_tool_call_json.maskFreeText(alloc, text);
-    defer alloc.free(shown);
+    defer mem_utils.free(alloc, shown);
     const max_question_text_bytes: usize = 256;
     return try alloc.dupe(
         u8,
@@ -4902,21 +4935,21 @@ fn pushEvent(raw_ctx: *anyopaque, event: WorkerEvent) !void {
             ctx.last_recovery_notice_kind = null;
         },
         .provider_resolved => |slug| {
-            if (ctx.resolved_provider) |old| ctx.alloc.free(old);
+            if (ctx.resolved_provider) |old| mem_utils.free(ctx.alloc, old);
             ctx.resolved_provider = try ctx.alloc.dupe(u8, slug);
         },
         .model_call => |record| try noteServedModel(ctx, record.served_model),
         .turn_phase_update => |update| {
             if (ctx.presenter) |presenter| {
                 presenter.showTurnPhase(update.phase) catch |err| {
-                    debug_trace.logf("cli_ask", "ask activity row update failed err={s}", .{@errorName(err)});
+                    debug_trace.logf("cli_ask", "ask activity row update failed err={t}", .{err});
                 };
             }
         },
         .turn_held_block_update => |held| {
             if (ctx.presenter) |presenter| {
                 presenter.showHeldBlock(held.progress) catch |err| {
-                    debug_trace.logf("cli_ask", "ask held block activity row update failed err={s}", .{@errorName(err)});
+                    debug_trace.logf("cli_ask", "ask held block activity row update failed err={t}", .{err});
                 };
             }
         },
@@ -4966,13 +4999,11 @@ fn updateFinalOutput(ctx: *AskContext, finished: *const types.FinishedPrompt) !v
 
     const presentation = @import("../agent/runtime/assistant_stream.zig");
     const text = finished.presentation_text orelse turn.assistant;
-    const normalized = try presentation.normalizeAssistantTextForDisplay(ctx.alloc, text);
-    defer ctx.alloc.free(normalized);
-    const rendered = presentation.textForCompletedPresentation(text, normalized);
-    if (!hasNonWhitespaceByte(rendered)) {
+    if (!try presentation.hasVisibleCompletedPresentation(ctx.alloc, text)) {
         traceFinalOutputUpdate(ctx, finished, "skipped_empty", prev_bytes, 0);
         return;
     }
+    const rendered = presentation.textForCompletedPresentation(text, text_utils.sanitizeAssistantText(text));
 
     const is_synthetic_all = finished.synthetic_empty == .all;
     if (is_synthetic_all and prev_bytes > 0) {
@@ -5005,9 +5036,7 @@ fn updateFinalOutput(ctx: *AskContext, finished: *const types.FinishedPrompt) !v
         errdefer next_raw.deinit(ctx.alloc);
         try next_raw.appendSlice(ctx.alloc, ctx.final_output_raw.items);
         try presentation.appendParagraphSegment(ctx.alloc, &next_raw, text);
-        const combined_normalized = try presentation.normalizeAssistantTextForDisplay(ctx.alloc, next_raw.items);
-        defer ctx.alloc.free(combined_normalized);
-        const combined_rendered = presentation.textForCompletedPresentation(next_raw.items, combined_normalized);
+        const combined_rendered = presentation.textForCompletedPresentation(next_raw.items, text_utils.sanitizeAssistantText(next_raw.items));
         try ctx.final_output.ensureTotalCapacity(ctx.alloc, combined_rendered.len);
         if (next_source) |src| try ctx.final_source.ensureTotalCapacity(ctx.alloc, src.len);
         ctx.final_output.clearRetainingCapacity();
@@ -5072,20 +5101,6 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
 /// end open answer text end no line here. A leading run of them is dropped,
 /// and only one is written when it ends fx's own open line on stderr. A text
 /// ends its own line with at most one, so no blank line follows it either.
-/// `text` on stderr as `writeSeparateStderr` writes it, cut as free text
-/// (`ask_tool_call_json.maskFreeText`); a cut keeps the text's own last line
-/// break.
-fn writeFreeTextStderr(ctx: *AskContext, text: []const u8) !void {
-    const shown = try ask_tool_call_json.maskFreeText(ctx.alloc, text);
-    defer ctx.alloc.free(shown);
-    if (std.mem.endsWith(u8, text, "\n") and !std.mem.endsWith(u8, shown, "\n")) {
-        const ended = try ctx.alloc.print("{s}\n", .{shown});
-        defer ctx.alloc.free(ended);
-        return writeSeparateStderr(ctx, ended);
-    }
-    try writeSeparateStderr(ctx, shown);
-}
-
 fn writeSeparateStderr(ctx: *AskContext, text: []const u8) !void {
     const rest = std.mem.trimStart(u8, text, "\n");
     if (rest.len < text.len and ctx.stderr_line_open.load(.acquire)) try ctx.writeStderr("\n");
@@ -5118,7 +5133,7 @@ fn trailingLineBreaks(text: []const u8) struct { count: u8, only: bool } {
 fn flushRawBlankTail(ctx: *AskContext) !void {
     if (ctx.raw_pending_blank_tail.items.len == 0) return;
     const pending = try ctx.raw_pending_blank_tail.toOwnedSlice(ctx.alloc);
-    defer ctx.alloc.free(pending);
+    defer mem_utils.free(ctx.alloc, pending);
     try writeRawAssistantBytes(ctx, pending);
 }
 
@@ -5203,9 +5218,10 @@ fn writeRawAssistantBytes(ctx: *AskContext, text: []const u8) !void {
 
 fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    ctx.worker.noteToolLifecycle(std.heap.c_allocator, event);
     if (ctx.output_mode.isTerminal()) {
         var scratch = std.heap.ArenaAllocator.init(ctx.alloc);
-        defer scratch.deinit();
+        defer mem_utils.deinit_arena_ref(&scratch);
         try ctx.presenter.?.pushToolLifecycle(try withMcpEventName(ctx, scratch.allocator(), event));
     }
     switch (event) {
@@ -5282,14 +5298,14 @@ fn resolvePathOrParent(alloc: Allocator, path: []const u8) Allocator.Error!?[]u8
         if (base.len == 0 or std.mem.eql(u8, base, ".") or std.mem.eql(u8, base, "..")) return null;
         try suffix_parts.append(alloc, base);
         if (io_mod.realpathAlloc(alloc, dir)) |resolved_ancestor| {
-            defer alloc.free(resolved_ancestor);
+            defer mem_utils.free(alloc, resolved_ancestor);
             var joined = try alloc.dupe(u8, resolved_ancestor);
-            errdefer alloc.free(joined);
+            errdefer mem_utils.free(alloc, joined);
             var idx = suffix_parts.items.len;
             while (idx > 0) {
                 idx -= 1;
                 const next = try std.Io.Dir.path.join(alloc, &.{ joined, suffix_parts.items[idx] });
-                alloc.free(joined);
+                mem_utils.free(alloc, joined);
                 joined = next;
             }
             return joined;
@@ -5336,7 +5352,7 @@ fn formatStreamStartTarget(
     display_target: ?[]const u8,
 ) ![]const u8 {
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
-    defer scratch_state.deinit();
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const resolved = try resolveStreamTargetInWorkspace(
         scratch_state.allocator(),
         tool_registry,
@@ -5357,7 +5373,7 @@ fn formatStreamStartTarget(
 fn emitToolStartStreamEvent(ctx: *AskContext, started: anytype, started_ms: i64) !void {
     if (!try markPendingToolStreamStarted(ctx, started.id.call_id)) return;
     var target_arena = std.heap.ArenaAllocator.init(ctx.alloc);
-    defer target_arena.deinit();
+    defer mem_utils.deinit_arena_ref(&target_arena);
     // The lifecycle's arguments are already masked (`startToolVisibleLifecycle`),
     // and a call whose arguments did not read shows none, as its record does.
     const arguments_json: ?[]const u8 = if (started.argument_integrity != .valid)
@@ -5387,13 +5403,13 @@ fn emitToolStartStreamEvent(ctx: *AskContext, started: anytype, started_ms: i64)
         .arguments_json = arguments_json,
         .started_ms = started_ms,
     });
-    defer ctx.alloc.free(line);
+    defer mem_utils.free(ctx.alloc, line);
     try ctx.emitStreamEventLine(line);
 }
 
 fn emitToolEndStreamEvent(ctx: *AskContext, value: anytype) !void {
     const claimed = try claimPendingToolStreamEnd(ctx, value.id.call_id);
-    defer if (claimed.tool_name) |name| ctx.alloc.free(name);
+    defer if (claimed.tool_name) |name| mem_utils.free(ctx.alloc, name);
     const tool_name = claimed.tool_name orelse "";
     const err_text: ?[]const u8 = if (value.outcome.kind != .completed and value.outcome.summary.len > 0)
         value.outcome.summary
@@ -5407,7 +5423,7 @@ fn emitToolEndStreamEvent(ctx: *AskContext, value: anytype) !void {
         .err_text = err_text,
         .times = times,
     });
-    defer ctx.alloc.free(end_line);
+    defer mem_utils.free(ctx.alloc, end_line);
     if (claimed.needs_start) {
         const start_line = try renderToolStartEventJson(ctx.alloc, .{
             .call_id = value.id.call_id,
@@ -5416,9 +5432,9 @@ fn emitToolEndStreamEvent(ctx: *AskContext, value: anytype) !void {
             .arguments_json = null,
             .started_ms = times.started_ms,
         });
-        defer ctx.alloc.free(start_line);
+        defer mem_utils.free(ctx.alloc, start_line);
         const combined = try ctx.alloc.print("{s}{s}", .{ start_line, end_line });
-        defer ctx.alloc.free(combined);
+        defer mem_utils.free(ctx.alloc, combined);
         try ctx.emitStreamEventLine(combined);
         return;
     }
@@ -5489,7 +5505,7 @@ fn flushUnclosedStreamToolEnds(
             .err_text = err_text,
             .times = try toolCallEnded(ctx, entry.call_id),
         });
-        defer ctx.alloc.free(line);
+        defer mem_utils.free(ctx.alloc, line);
         try ctx.emitStreamEventLine(line);
     }
 }
@@ -5504,9 +5520,9 @@ fn beginPendingToolProgress(ctx: *AskContext, call_id: []const u8, tool_name: []
     discardPendingToolProgressLocked(ctx, call_id);
 
     const owned_id = try ctx.alloc.dupe(u8, call_id);
-    errdefer ctx.alloc.free(owned_id);
+    errdefer mem_utils.free(ctx.alloc, owned_id);
     const owned_name = try ctx.alloc.dupe(u8, tool_name);
-    errdefer ctx.alloc.free(owned_name);
+    errdefer mem_utils.free(ctx.alloc, owned_name);
     try ctx.pending_tool_progress.append(ctx.alloc, .{
         .call_id = owned_id,
         .tool_name = owned_name,
@@ -5526,7 +5542,7 @@ fn publishPendingToolProgress(ctx: *AskContext, call_id: []const u8, text: []con
         ctx.output_mode == .quiet or
         std.mem.findScalar(u8, text, 0x1b) != null)) return;
     const owned_text = try ctx.alloc.dupe(u8, text);
-    if (pending.text) |previous| ctx.alloc.free(previous);
+    if (pending.text) |previous| mem_utils.free(ctx.alloc, previous);
     pending.text = owned_text;
     pending.visible = false;
     if (ctx.toolRegistry().lookup(pending.tool_name)) |tool| {
@@ -5541,7 +5557,7 @@ fn publishPendingToolProgress(ctx: *AskContext, call_id: []const u8, text: []con
         // <command>`, so the JSON modes, whose stderr scripts and CI logs
         // keep, cut it as free text.
         const shown = try ask_tool_call_json.maskFreeText(ctx.alloc, text);
-        defer ctx.alloc.free(shown);
+        defer mem_utils.free(ctx.alloc, shown);
         try ctx.writeStderr(shown);
     } else {
         try ctx.writeStderr(text);
@@ -5594,7 +5610,7 @@ fn findPendingToolProgressLocked(ctx: *AskContext, call_id: []const u8) ?*Pendin
 fn consumeDeferredToolProgressLocked(ctx: *AskContext, text: []const u8) bool {
     for (ctx.deferred_tool_progress.items, 0..) |progress, index| {
         if (!std.mem.eql(u8, progress, text)) continue;
-        ctx.alloc.free(ctx.deferred_tool_progress.swapRemove(index));
+        mem_utils.free(ctx.alloc, ctx.deferred_tool_progress.swapRemove(index));
         return true;
     }
     return false;
@@ -5605,27 +5621,24 @@ fn clearPendingToolProgress(ctx: *AskContext) void {
     defer ctx.pending_tool_progress_mutex.unlock(io_mod.getIo());
     for (ctx.pending_tool_progress.items) |progress| progress.deinit(ctx.alloc);
     ctx.pending_tool_progress.clearRetainingCapacity();
-    for (ctx.deferred_tool_progress.items) |progress| ctx.alloc.free(progress);
+    for (ctx.deferred_tool_progress.items) |progress| mem_utils.free(ctx.alloc, progress);
     ctx.deferred_tool_progress.clearRetainingCapacity();
 }
 
 fn onWebSearchProgress(raw_ctx: *anyopaque, _: []const u8, progress: types.WebSearchProgress) void {
-    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    if (ctx.output_mode.isTerminal()) return;
-    const alloc = std.heap.c_allocator;
-    const line = tool_presentation.formatWebSearchProgressPlain(alloc, progress) catch return;
-    defer alloc.free(line);
-    ctx.web_search_progress_mutex.lockUncancelable(io_mod.getIo());
-    defer ctx.web_search_progress_mutex.unlock(io_mod.getIo());
-    ctx.writeLine(line) catch {};
+    writeWebProgress(raw_ctx, progress, tool_presentation.formatWebSearchProgressPlain);
 }
 
 fn onWebFetchProgress(raw_ctx: *anyopaque, _: []const u8, progress: types.WebFetchProgress) void {
+    writeWebProgress(raw_ctx, progress, tool_presentation.formatWebFetchProgressPlain);
+}
+
+fn writeWebProgress(raw_ctx: *anyopaque, progress: anytype, comptime format_fn: anytype) void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (ctx.output_mode.isTerminal()) return;
     const alloc = std.heap.c_allocator;
-    const line = tool_presentation.formatWebFetchProgressPlain(alloc, progress) catch return;
-    defer alloc.free(line);
+    const line = format_fn(alloc, progress) catch return;
+    defer mem_utils.free(alloc, line);
     ctx.web_search_progress_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.web_search_progress_mutex.unlock(io_mod.getIo());
     ctx.writeLine(line) catch {};
@@ -5679,9 +5692,35 @@ fn recordNotice(ctx: *AskContext, topic: []const u8, tone: []const u8, text: []c
     ctx.notice_log.record(ctx.alloc, topic, tone, text);
 }
 
+/// Writes `raw` to `write_fn` via `text_utils.terminalSafe` using a stack
+/// buffer so callers without an allocator stay allocation-free (RULES S8,
+/// RULES A8), preserving the exact error returned by `write_fn`.
+fn writeTerminalSafe(ctx: ?*anyopaque, write_fn: WriteFn, raw: []const u8) !void {
+    if (text_utils.isTerminalSafe(raw)) return write_fn(ctx, raw);
+    var buf: [256]u8 = undefined;
+    var sink: WriteFnWriter = .{
+        .ctx = ctx,
+        .write_fn = write_fn,
+        .cancel = null,
+        .interface = .{ .vtable = &.{ .drain = WriteFnWriter.drain }, .buffer = &buf },
+    };
+    text_utils.terminalSafe(raw).format(&sink.interface) catch return sink.err orelse error.WriteFailed;
+    sink.interface.flush() catch return sink.err orelse error.WriteFailed;
+}
+
 fn writeNoticeLine(ctx: *AskContext, text: []const u8) !void {
     try ctx.writeStderr("[notice] ");
-    try ctx.writeStderr(text);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var index: usize = 0;
+    while (lines.next()) |line| : (index += 1) {
+        if (index > 0) {
+            try ctx.writeStderr("\n");
+            // Indent continuation lines so an embedded newline cannot start a
+            // column-0 prompt line, while keeping refusal-detail `└ ` lines verbatim.
+            if (line.len > 0 and !std.mem.startsWith(u8, line, "└ ")) try ctx.writeStderr("  ");
+        }
+        try writeTerminalSafe(ctx, writeAskStderr, line);
+    }
     try ctx.writeStderr("\n");
 }
 
@@ -5691,7 +5730,7 @@ fn writeNoticeLine(ctx: *AskContext, text: []const u8) !void {
 /// person's notice comes from the agent's session notice path.
 fn noteServedModel(ctx: *AskContext, served: ?[]const u8) !void {
     const kept: ?[]u8 = if (served) |name| try ctx.alloc.dupe(u8, name) else null;
-    if (ctx.served_model) |old| ctx.alloc.free(old);
+    if (ctx.served_model) |old| mem_utils.free(ctx.alloc, old);
     ctx.served_model = kept;
 }
 
@@ -5706,7 +5745,7 @@ fn pushContextNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     if (!try ctx.session.claimContextNotice(ctx.alloc, text)) return;
     if (ctx.presenter) |presenter| {
         const body = try types.renderContextNoticeBody(ctx.alloc, text);
-        defer ctx.alloc.free(body);
+        defer mem_utils.free(ctx.alloc, body);
         const inline_skill_warning = skill_runtime.isDiagnosticSummary(text) and
             skill_runtime.hasUnreadableDiagnostic(ctx.loaded_skills.diagnostics);
         return presenter.pushNotice(.{
@@ -5748,18 +5787,9 @@ fn pushRouteRecoveryStatus(raw_ctx: *anyopaque, status: types.RouteRecoveryStatu
         .content_filter,
         => !ctx.output_mode.capturesJson() and ctx.output_mode != .quiet,
     };
-    if (!notice) return;
+    if (!notice or (status.kind == .retrying and recovery_policy.isRefusalFallbackStatus(status.text.slice()))) return;
     var label_buf: [types.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
     try pushSystemNotice(raw_ctx, status.label(&label_buf));
-}
-
-fn pushDiffBlock(raw_ctx: *anyopaque, payload: agent_runtime.DiffEntryPayload) !void {
-    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    if (ctx.presenter) |presenter| return presenter.pushDiffBlock(payload);
-    defer diff_mod.freeDiffEntryPayload(std.heap.c_allocator, payload);
-    // A diff shows a file's lines, which are free text.
-    if (ctx.output_mode.capturesJson()) return writeFreeTextStderr(ctx, payload.preview);
-    try ctx.writeStderr(payload.preview);
 }
 
 fn pushCommandOutputComplete(raw_ctx: *anyopaque, id: ?types.ToolLifecycleId) !void {
@@ -5788,18 +5818,18 @@ fn pushHttpError(raw_ctx: *anyopaque, status: std.http.Status, detail: []const u
         try failure.renderText(ctx.alloc)
     else
         try gateway_error_format.formatHttpErrorMessage(ctx.alloc, status, detail);
-    defer ctx.alloc.free(message);
+    defer mem_utils.free(ctx.alloc, message);
     var breaks_line = false;
     if (ctx.output_mode == .raw) {
         flushRawBlankTail(ctx) catch |err| {
-            debug_trace.logf("cli_ask", "flush raw blank tail before http error failed err={s}", .{@errorName(err)});
+            debug_trace.logf("cli_ask", "flush raw blank tail before http error failed err={t}", .{err});
             if (err == error.TerminalHungUp) ctx.noteTerminalHangUp(.output);
         };
     }
     if (ctx.presenter) |presenter| {
         breaks_line = !presenter.finished;
         presenter.finish() catch |err| {
-            debug_trace.logf("cli_ask", "ask presenter finish before http error failed err={s}", .{@errorName(err)});
+            debug_trace.logf("cli_ask", "ask presenter finish before http error failed err={t}", .{err});
             if (err == error.TerminalHungUp) ctx.noteTerminalHangUp(.output);
         };
     }
@@ -5847,7 +5877,7 @@ const HeldCommandOutput = struct {
     cut: bool = false,
 
     fn deinit(self: *HeldCommandOutput, alloc: Allocator) void {
-        alloc.free(self.call_id);
+        mem_utils.free(alloc, self.call_id);
         self.pending.deinit(alloc);
     }
 };
@@ -5872,7 +5902,7 @@ fn heldCommandOutputIndex(ctx: *AskContext, call_id: []const u8) ?usize {
 fn writeHeldCommandOutput(ctx: *AskContext, call_id: []const u8, chunk: []const u8) !void {
     const index = heldCommandOutputIndex(ctx, call_id) orelse blk: {
         const owned_id = try ctx.alloc.dupe(u8, call_id);
-        errdefer ctx.alloc.free(owned_id);
+        errdefer mem_utils.free(ctx.alloc, owned_id);
         try ctx.held_command_output.append(ctx.alloc, .{ .call_id = owned_id });
         break :blk ctx.held_command_output.items.len - 1;
     };
@@ -5900,7 +5930,7 @@ fn writeHeldCommandOutputLine(ctx: *AskContext, held: *HeldCommandOutput, line: 
         return;
     }
     const shown = try ask_tool_call_json.maskFreeText(ctx.alloc, line);
-    defer ctx.alloc.free(shown);
+    defer mem_utils.free(ctx.alloc, shown);
     try ctx.writeStderr(shown);
     if (shown.len > 0) ctx.command_output_line_open = shown[shown.len - 1] != '\n';
 }
@@ -5910,7 +5940,7 @@ fn onMcpProgress(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text:
         .id = lifecycle_id,
         .text = text,
     } }) catch |err| {
-        debug_trace.logf("mcp", "failed to publish ask MCP progress err={s}", .{@errorName(err)});
+        debug_trace.logf("mcp", "failed to publish ask MCP progress err={t}", .{err});
     };
 }
 
@@ -5931,7 +5961,7 @@ fn onCommandStatus(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, tex
         .terminal, .terminal_no_color => showCommandStatusOnRow(ctx, lifecycle_id, text),
         .quiet, .json => return,
     };
-    shown catch |err| debug_trace.logf("cli_ask", "command status not shown err={s} dropped=status bytes={d}", .{ @errorName(err), text.len });
+    shown catch |err| debug_trace.logf("cli_ask", "command status not shown err={t} dropped=status bytes={d}", .{ err, text.len });
 }
 
 /// The terminal view's row of the call shows the status after its own line.
@@ -5958,7 +5988,7 @@ fn writeCommandStatusLine(ctx: *AskContext, call_id: []const u8, text: []const u
         else
             try std.mem.concat(ctx.alloc, u8, &.{ "  ", text, "\n" });
     };
-    defer ctx.alloc.free(line);
+    defer mem_utils.free(ctx.alloc, line);
     const io = io_mod.getIo();
     ctx.command_output_mutex.lockUncancelable(io);
     defer ctx.command_output_mutex.unlock(io);
@@ -5980,9 +6010,9 @@ fn emitCommandStatusEvent(ctx: *AskContext, call_id: []const u8, text: []const u
         if (!pending.stream_started) return error.UnknownCall;
     }
     const shown = try ask_tool_call_json.maskFreeText(ctx.alloc, text);
-    defer ctx.alloc.free(shown);
+    defer mem_utils.free(ctx.alloc, shown);
     var out: std.Io.Writer.Allocating = .init(ctx.alloc);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     try out.writer.writeAll("{\"type\":\"command_status\",\"call_id\":");
     try text_utils.writeJsonCompact(call_id, &out.writer);
     try out.writer.writeAll(",\"text\":");
@@ -5994,23 +6024,37 @@ fn emitCommandStatusEvent(ctx: *AskContext, call_id: []const u8, text: []const u
 /// Why a configured server isn't there, one `note:` line each, as `fx mcp
 /// list` says it; then one line naming the project servers still waiting
 /// for approval.
-fn reportUnapprovedMcpServers(ctx: *AskContext, h: *mcp_host.Host) !void {
+noinline fn reportUnapprovedMcpServers(ctx: *AskContext, h: *mcp_host.Host, launch_folder: ?[]const u8) !void {
     var arena: std.heap.ArenaAllocator = .init(ctx.alloc);
-    defer arena.deinit();
-    for (try h.notesCopy(arena.allocator())) |note| {
+    defer mem_utils.deinit_arena_ref(&arena);
+    const aa = arena.allocator();
+    for (try h.notesCopy(aa)) |note| {
         try ctx.writeStderr("note: ");
         try ctx.writeStderr(note);
         try ctx.writeStderr("\n");
     }
-    var listed = false;
-    for (h.runtime.servers()) |s| {
+    var count: usize = 0;
+    var first: []const u8 = "";
+    for (h.runtime.servers()) |*s| {
         if (s.held != .waiting_for_approval) continue;
-        try ctx.writeStderr(if (listed) ", " else "fx ask: skipped unapproved project MCP servers: ");
+        try ctx.writeStderr(if (count > 0) ", " else "fx ask: skipped unapproved project MCP servers: ");
         // Printable: `loadHost` skips a server whose name isn't.
         try ctx.writeStderr(s.name);
-        listed = true;
+        if (count == 0) first = s.name;
+        count += 1;
     }
-    if (listed) try ctx.writeStderr(". Approve with fx mcp approve <name> before retrying.\n");
+    if (count == 0) return;
+    const cwd = launch_folder orelse (io_mod.realpathAlloc(aa, ".") catch null);
+    const need_cd = cwd == null or !std.mem.eql(u8, cwd.?, ctx.workspace_root);
+    if (need_cd and (!text_utils.isTerminalSafe(ctx.workspace_root) or ctx.workspace_root.len > 512)) return ctx.writeStderr(".\n");
+    if (count == 1 and (!text_utils.isTerminalSafe(first) or first.len > 240)) return ctx.writeStderr(".\n");
+    try ctx.writeStderr(". Approve with: ");
+    if (need_cd) {
+        try ctx.writeStderr(try mcp_verbs.commandLine(aa, "cd", &.{ctx.workspace_root}));
+        try ctx.writeStderr(" && ");
+    }
+    try ctx.writeStderr(try mcp_verbs.commandLine(aa, "fx", &.{ "mcp", "approve", if (count == 1) first else "--all" }));
+    try ctx.writeStderr("\n");
 }
 
 /// A question fx declined, as a warning in the transcript, where `fx ask` shows its other notices. The responder
@@ -6018,7 +6062,7 @@ fn reportUnapprovedMcpServers(ctx: *AskContext, h: *mcp_host.Host) !void {
 fn tellAskMcpDeclined(raw_ctx: *anyopaque, text: []const u8) void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     const presenter = ctx.presenter orelse return;
-    presenter.pushNotice(.{ .topic = "mcp", .tone = .warning, .body = text }) catch |err| debug_trace.logf("mcp", "MCP declined-question notice not sent err={s}", .{@errorName(err)});
+    presenter.pushNotice(.{ .topic = "mcp", .tone = .warning, .body = text }) catch |err| debug_trace.logf("mcp", "MCP declined-question notice not sent err={t}", .{err});
 }
 
 fn respondToAskMcpInput(
@@ -6071,8 +6115,8 @@ fn askTerminalMcpQuestionAnswers(
     defer if (!keep) {
         // Answers the user typed are dropped, so the trace names how many and why, never what (RULES.md D9).
         if (answered > 0) debug_trace.logf("cli_ask", "dropped mcp question answers count={d} reason={s}", .{ answered, drop_reason });
-        for (answers[0..answered]) |answer| alloc.free(answer);
-        alloc.free(answers);
+        for (answers[0..answered]) |answer| mem_utils.free(alloc, answer);
+        mem_utils.free(alloc, answers);
     };
     // The person answers one prompt at a time, and stdin has one reader: a
     // command's approval prompt lets the presentation go while it waits, so
@@ -6158,7 +6202,7 @@ fn readAskMcpAnswers(
             if (askAwakeMillis() >= deadline_ms) return error.McpInputTimedOut;
             return false;
         };
-        defer alloc.free(line);
+        defer mem_utils.free(alloc, line);
         const pasted = decision_line.feedTakenLine(&ask_presentation.paste_marks.fx_ask_stdin, line);
         // The rest of a paste, such as its end marker after the line's end,
         // is read now, so the tracker sees it before anything else reads
@@ -6191,7 +6235,7 @@ fn writeServerText(ctx: *AskContext, alloc: Allocator, raw: []const u8, shape: e
         .lines => try alloc.print("{f}", .{text_utils.terminalSafeText(raw)}),
         .one_line => try alloc.print("{f}", .{text_utils.terminalSafeTextLine(raw)}),
     };
-    defer alloc.free(text);
+    defer mem_utils.free(alloc, text);
     try ctx.writeStderr(text);
 }
 
@@ -6205,7 +6249,7 @@ fn mapTerminalAnswer(
     const ordinal = std.fmt.parseInt(usize, trimmed, 10) catch 0;
     if (submission == .choice) {
         var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
+        defer mem_utils.deinit_writer_allocating(&out);
         if (ordinal > 0 and ordinal <= options.len) {
             try out.writer.print("{{\"option\":{d}}}", .{ordinal - 1});
         } else {
@@ -6262,7 +6306,7 @@ fn readAskTerminalLine(
             while (select.cancel()) |item| switch (item) {
                 .line => |line_result| {
                     const line = line_result catch continue;
-                    result_alloc.free(line);
+                    mem_utils.free(result_alloc, line);
                 },
                 .watch => {},
             };
@@ -6350,8 +6394,8 @@ fn resolveAskSubagentAuthority(
         alloc.alloc([]u8, 0);
     const owned_integrations = integrations catch return error.OutOfMemory;
     defer {
-        for (owned_integrations) |name| alloc.free(name);
-        alloc.free(owned_integrations);
+        for (owned_integrations) |name| mem_utils.free(alloc, name);
+        mem_utils.free(alloc, owned_integrations);
     }
     var mcp_view = if (ctx.mcp_host) |h|
         try h.catalog.snapshotAccessView(alloc, root_id, root_id)
@@ -6428,15 +6472,10 @@ const AskFlag = enum {
 
 const ask_flag_ids = cli_flags.idTable(AskFlag, builtin_commands.ask_options);
 
-fn parseOptionsWithStdin(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSource) !AskOptions {
-    var problem: AskUsageProblem = .none;
-    return parseAskOptions(alloc, args, stdin, false, &problem);
-}
-
 /// Parses `fx ask` arguments. On `error.InvalidAskArgs`, `problem` says why;
 /// its slices borrow from `args`. When a flag repeats or conflicts with
 /// another, the last one wins.
-fn parseAskOptions(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSource, agent_is_fx: bool, problem: *AskUsageProblem) !AskOptions {
+fn parseAskOptions(alloc: Allocator, args: []const [:0]const u8, stdin: std.Io.File, agent_is_fx: bool, problem: *AskUsageProblem) !AskOptions {
     var opts: AskOptions = .{ .prompt = &.{} };
     errdefer opts.deinit(alloc);
 
@@ -6469,7 +6508,7 @@ fn parseAskOptions(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSou
             .image => try opts.image_paths.append(alloc, try alloc.dupe(u8, value)),
             .system => {
                 const owned_prompt = try alloc.dupe(u8, value);
-                if (opts.system_prompt_override) |old| alloc.free(old);
+                if (opts.system_prompt_override) |old| mem_utils.free(alloc, old);
                 opts.system_prompt_override = owned_prompt;
             },
             .json => {
@@ -6520,7 +6559,7 @@ fn parseAskOptions(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSou
 
 fn writeAskUsageProblem(alloc: Allocator, deps: RunDeps, problem: AskUsageProblem) !void {
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     switch (problem) {
         .none => return,
         .flag => |failure| {
@@ -6534,7 +6573,7 @@ fn writeAskUsageProblem(alloc: Allocator, deps: RunDeps, problem: AskUsageProble
             try out.writer.print("fx ask: invalid value for {s}: {f}", .{ bad.flag, text_utils.terminalSafe(bad.value) }),
         .config => |bad| {
             const message = try cli_config.formatOverrideProblem(alloc, bad);
-            defer alloc.free(message);
+            defer mem_utils.free(alloc, message);
             try out.writer.print("fx ask: {s}", .{message});
         },
         .resume_folder => |folder| try out.writer.print("fx ask: {f} is not a session folder in this profile", .{text_utils.terminalSafe(folder)}),
@@ -6561,7 +6600,7 @@ fn parseAskResumeTarget(alloc: Allocator, problem: *AskUsageProblem, target: []c
 fn freeAskResumeTarget(alloc: Allocator, target: *ResumeTarget) void {
     switch (target.*) {
         .last => {},
-        .id => |id| alloc.free(@constCast(id)),
+        .id => |id| mem_utils.free(alloc, id),
     }
 }
 
@@ -6590,7 +6629,7 @@ fn emitHeadlessYoloWarning(alloc: Allocator, options: RunOptions) !void {
         .outcome => {},
         .failure => |failure| {
             var message: std.Io.Writer.Allocating = .init(alloc);
-            defer message.deinit();
+            defer mem_utils.deinit_writer_allocating(&message);
             try message.writer.print(
                 "fx ask: failed to save full access acknowledgment: {s}\n",
                 .{@errorName(failure.err)},
@@ -6635,7 +6674,7 @@ fn parseTimeoutMs(raw: []const u8) ?usize {
 
 fn joinPromptSlices(alloc: Allocator, args: []const []const u8) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     for (args, 0..) |arg, idx| {
         if (idx > 0) try out.writer.writeByte(' ');
         try out.writer.writeAll(arg);
@@ -6643,41 +6682,27 @@ fn joinPromptSlices(alloc: Allocator, args: []const []const u8) ![]u8 {
     return try out.toOwnedSlice();
 }
 
-fn readPromptFromStdinSource(alloc: Allocator, stdin: StdinSource) ![]u8 {
+fn readPromptFromStdinSource(alloc: Allocator, stdin: std.Io.File) ![]u8 {
     return readPromptFromStdinSourceWithLimit(alloc, stdin, stdin_prompt_resource_byte_limit);
 }
 
 fn readPromptFromStdinSourceWithLimit(
     alloc: Allocator,
-    stdin: StdinSource,
+    stdin: std.Io.File,
     resource_byte_limit: usize,
 ) ![]u8 {
-    const input = switch (stdin) {
-        .real => blk: {
-            if (terminal_hangup.terminalHungUp(std.Io.File.stdin().handle)) return error.TerminalHungUp;
-            if (try std.Io.File.stdin().isTty(io_mod.getIo())) return error.MissingPrompt;
-            break :blk try readPromptFromStdin(alloc, resource_byte_limit);
-        },
-        .tty => return error.MissingPrompt,
-        .bytes => |bytes| blk: {
-            if (bytes.len > resource_byte_limit) return error.PromptResourceLimitExceeded;
-            break :blk try alloc.dupe(u8, bytes);
-        },
-        .read_error => return error.PromptInputReadFailed,
-    };
-    errdefer alloc.free(input);
+    if (terminal_hangup.terminalHungUp(stdin.handle)) return error.TerminalHungUp;
+    if (try stdin.isTty(io_mod.getIo())) return error.MissingPrompt;
+    const input = try readPromptFromFile(alloc, stdin, resource_byte_limit);
+    errdefer mem_utils.free(alloc, input);
 
     const trimmed = std.mem.trim(u8, input, " \t\r\n");
     if (trimmed.len == 0) return error.MissingPrompt;
     if (trimmed.len == input.len) return input;
 
     const owned = try alloc.dupe(u8, trimmed);
-    alloc.free(input);
+    mem_utils.free(alloc, input);
     return owned;
-}
-
-fn readPromptFromStdin(alloc: Allocator, resource_byte_limit: usize) ![]u8 {
-    return readPromptFromFile(alloc, std.Io.File.stdin(), resource_byte_limit);
 }
 
 fn readPromptFromFile(alloc: Allocator, file: std.Io.File, resource_byte_limit: usize) ![]u8 {
@@ -6694,7 +6719,7 @@ fn readPromptFromFile(alloc: Allocator, file: std.Io.File, resource_byte_limit: 
         },
     };
     if (input.len == 0 and terminal_hangup.terminalInputGone(file.handle)) {
-        alloc.free(input);
+        mem_utils.free(alloc, input);
         return error.TerminalHungUp;
     }
     return input;
@@ -6707,7 +6732,7 @@ fn renderTurnStartEventJson(
     provider: []const u8,
 ) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
+    errdefer mem_utils.deinit_writer_allocating(&out);
     try out.writer.writeAll("{\"type\":\"turn_start\",\"session_id\":");
     try text_utils.writeJsonCompact(session_id, &out.writer);
     try out.writer.writeAll(",\"model\":");
@@ -6729,7 +6754,7 @@ const ToolStartEvent = struct {
 
 fn renderToolStartEventJson(alloc: Allocator, event: ToolStartEvent) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
+    errdefer mem_utils.deinit_writer_allocating(&out);
     try out.writer.writeAll("{\"type\":\"tool_start\",\"call_id\":");
     try text_utils.writeJsonCompact(event.call_id, &out.writer);
     try out.writer.writeAll(",\"name\":");
@@ -6753,7 +6778,7 @@ const ToolEndEvent = struct {
 
 fn renderToolEndEventJson(alloc: Allocator, event: ToolEndEvent) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
+    errdefer mem_utils.deinit_writer_allocating(&out);
     try out.writer.writeAll("{\"type\":\"tool_end\",\"call_id\":");
     try text_utils.writeJsonCompact(event.call_id, &out.writer);
     try out.writer.writeAll(",\"name\":");
@@ -6763,7 +6788,7 @@ fn renderToolEndEventJson(alloc: Allocator, event: ToolEndEvent) ![]u8 {
     if (event.err_text) |text| {
         // An error can name the call's command, which is free text.
         const shown = try ask_tool_call_json.maskFreeText(alloc, text);
-        defer alloc.free(shown);
+        defer mem_utils.free(alloc, shown);
         try out.writer.writeAll(",\"error\":");
         try text_utils.writeJsonCompact(shown, &out.writer);
     }
@@ -6775,16 +6800,12 @@ fn renderToolEndEventJson(alloc: Allocator, event: ToolEndEvent) ![]u8 {
 
 fn renderResultObject(alloc: Allocator, result: PromptRunResult, stream_events: bool) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
+    errdefer mem_utils.deinit_writer_allocating(&out);
 
     try out.writer.writeAll(if (stream_events) "{\"type\":\"result\"," else "{");
     try writeFinalJsonFields(&out.writer, result);
     try out.writer.writeAll("}\n");
     return try out.toOwnedSlice();
-}
-
-fn renderFinalJsonResult(alloc: Allocator, result: PromptRunResult) ![]u8 {
-    return renderResultObject(alloc, result, false);
 }
 
 fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
@@ -6884,6 +6905,11 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
             try writer.writeByte('}');
         }
         try writer.writeByte(']');
+    }
+    var fb_buf: [64]u8 = undefined;
+    if (recovery_policy.refusalFallbackNotice(&fb_buf, result.refusal_fallback)) |fb_text| {
+        try writer.writeAll(",\"model_fallback\":");
+        try text_utils.writeJsonCompact(fb_text, writer);
     }
     if (result.error_code) |error_code| {
         try writer.writeAll(",\"error\":");
@@ -7003,9 +7029,11 @@ fn processQueuedPromptDefault(agent: *agent_runtime.Agent, deps: *const agent_ru
 
 fn promptRealPermissionApproval(
     _: ?*anyopaque,
+    alloc: Allocator,
     stderr_ctx: ?*anyopaque,
     write_stderr: WriteFn,
-    label: []const u8,
+    request: permission_request.PermissionRequest,
+    review: ?*const diff_mod.FileReview,
     attention_ctx: ?*anyopaque,
     notify_attention: NotifyAttentionFn,
     cancel: ?PromptCancel,
@@ -7024,9 +7052,7 @@ fn promptRealPermissionApproval(
     // Only keys typed after the prompt showed approve: what waits now came
     // before it.
     const before = dropWaitingDecisionInput("before the approval prompt");
-    try write_stderr(stderr_ctx, "fx wants to run:\n  ");
-    try write_stderr(stderr_ctx, label);
-    try write_stderr(stderr_ctx, "\n\nApprove? [y/N] ");
+    try writeCliPermissionPrompt(alloc, stderr_ctx, write_stderr, &request, review, stop);
     if (before.tainted) {
         debug_trace.logf("cli_ask", "approval counts as no: input from a paste was still arriving", .{});
         try write_stderr(stderr_ctx, "\n" ++ tainted_decision_notice);
@@ -7048,6 +7074,179 @@ fn promptRealPermissionApproval(
     const answer = std.mem.trim(u8, line orelse "", " \t\r\n");
     if (answer.len == 1 and (answer[0] == 'y' or answer[0] == 'Y')) return .approve;
     return .deny;
+}
+
+const max_prompt_diff_rows: usize = 100;
+
+const WriteFnWriter = struct {
+    ctx: ?*anyopaque,
+    write_fn: WriteFn,
+    cancel: ?PromptCancel = null,
+    err: ?anyerror = null,
+    interface: std.Io.Writer,
+
+    noinline fn emit(self: *WriteFnWriter, bytes: []const u8) std.Io.Writer.Error!void {
+        if (self.cancel) |s| if (s.isSet()) {
+            self.err = error.Cancelled;
+            return error.WriteFailed;
+        };
+        if (bytes.len == 0) return;
+        self.write_fn(self.ctx, bytes) catch |e| {
+            self.err = e;
+            return error.WriteFailed;
+        };
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        return drainEmittingWriter(WriteFnWriter, emit, w, data, splat);
+    }
+};
+
+pub fn drainEmittingWriter(
+    comptime WriterType: type,
+    comptime emit_fn: anytype,
+    w: *std.Io.Writer,
+    data: []const []const u8,
+    splat: usize,
+) std.Io.Writer.Error!usize {
+    const self: *WriterType = @alignCast(@fieldParentPtr("interface", w));
+    // A stream that failed drops what it could not write, so the next write starts from an empty buffer.
+    const buffered = w.buffered();
+    w.end = 0;
+    try emit_fn(self, buffered);
+    var n: usize = 0;
+    for (data[0 .. data.len - 1]) |d| {
+        try emit_fn(self, d);
+        n += d.len;
+    }
+    const last = data[data.len - 1];
+    if (last.len > 0) for (0..splat) |_| try emit_fn(self, last);
+    return n + last.len * splat;
+}
+
+noinline fn writeSafeField(w: *std.Io.Writer, pre: []const u8, raw: []const u8, nl: bool) std.Io.Writer.Error!void {
+    try w.writeAll(pre);
+    try text_utils.terminalSafe(raw).format(w);
+    if (nl) try w.writeByte('\n');
+}
+
+noinline fn writeCount(w: *std.Io.Writer, pre: []const u8, n: usize, post: []const u8) std.Io.Writer.Error!void {
+    try w.writeAll(pre);
+    try w.printInt(n, 10, .lower, .{});
+    try w.writeAll(post);
+}
+
+noinline fn writeCliPermissionPrompt(
+    alloc: Allocator,
+    stderr_ctx: ?*anyopaque,
+    write_stderr: WriteFn,
+    request: *const permission_request.PermissionRequest,
+    review: ?*const diff_mod.FileReview,
+    cancel: ?PromptCancel,
+) !void {
+    var buf: [512]u8 = undefined;
+    var sink: WriteFnWriter = .{
+        .ctx = stderr_ctx,
+        .write_fn = write_stderr,
+        .cancel = cancel,
+        .interface = .{ .vtable = &.{ .drain = WriteFnWriter.drain }, .buffer = &buf },
+    };
+    formatCliPermissionPrompt(alloc, &sink.interface, request, review) catch |e| return sink.err orelse e;
+    sink.interface.flush() catch return sink.err orelse error.WriteFailed;
+}
+
+noinline fn formatCliPermissionPrompt(
+    alloc: Allocator,
+    w: *std.Io.Writer,
+    request: *const permission_request.PermissionRequest,
+    review: ?*const diff_mod.FileReview,
+) !void {
+    var mask_arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer mem_utils.deinit_arena_ref(&mask_arena_state);
+    const mask_arena = mask_arena_state.allocator();
+
+    try w.writeAll("fx wants to run:\n");
+    const base_label = permission_request.labelWithoutRiskNote(request.label, request.risk_note);
+    if (request.file) |file| {
+        try writeSafeField(w, switch (file.kind) {
+            .write => "  write_file ",
+            .edit => "  edit_file ",
+        }, file.preview.path, false);
+        switch (file.intent) {
+            .equality_disclosure => try w.writeAll(" (reveals whether file matches)\n"),
+            .mutation => {
+                try writeCount(w, " (+", if (review) |r| r.additions else file.preview.additions, " -");
+                try writeCount(w, "", if (review) |r| r.deletions else file.preview.deletions, ")\n");
+            },
+        }
+        switch (file.scope) {
+            .workspace_files => try w.writeAll("  scope: workspace\n"),
+            .external_tree => |root| try writeSafeField(w, "  scope: outside workspace: ", root, true),
+        }
+        const vp = if (review) |r| try r.viewport(alloc, 0, max_prompt_diff_rows) else null;
+        defer if (vp) |v| v.deinit(alloc);
+        var rem: usize = diff_mod.max_encoded_preview_bytes;
+        var cut = false;
+        var shown_rows: usize = 0;
+        const total_rows = if (vp) |v| v.total_rows else file.preview.lines.len;
+        const line_count = if (vp) |v| v.lines.len else file.preview.lines.len;
+        for (0..line_count) |i| {
+            if (rem <= 5) break;
+            const row: diff_mod.ReviewLine = if (vp) |v|
+                v.lines[i]
+            else
+                .{ .op = file.preview.lines[i].op, .text = file.preview.lines[i].text };
+            var elision_buf: [48]u8 = undefined;
+            const body = if (row.op == .elision and row.elision_count > 0) blk: {
+                var fb = std.Io.Writer.fixed(&elision_buf);
+                writeCount(&fb, "... ", row.elision_count, " unchanged lines") catch break :blk "...";
+                break :blk fb.buffered();
+            } else try url_reader.maskForDisplay(mask_arena, row.text);
+            var enc = try text_utils.encodeTerminalSafe(alloc, body, @min(diff_mod.max_encoded_line_bytes, rem - 5));
+            defer enc.deinit(alloc);
+            const prefix: []const u8 = switch (row.op) {
+                .addition => "  + ",
+                .deletion => "  - ",
+                .context, .elision, .notice => "    ",
+            };
+            try w.writeAll(prefix);
+            try w.writeAll(enc.bytes);
+            try w.writeByte('\n');
+            rem -= 5 + enc.bytes.len;
+            shown_rows += 1;
+            if (enc.truncated) cut = true;
+        }
+        if (total_rows > shown_rows and (review != null or !file.preview.truncated)) {
+            try writeCount(w, "  ... (", total_rows - shown_rows, " more diff lines omitted)\n");
+        }
+        if (cut or (review == null and file.preview.truncated)) {
+            try w.writeAll("  ... (diff truncated)\n");
+        }
+    } else if (request.command) |command| {
+        if (!std.mem.startsWith(u8, base_label, "shell.run ") and !std.mem.eql(u8, base_label, command)) {
+            try writeSafeField(w, "  ", base_label, true);
+        }
+        var rest = command;
+        if (command_environment.hasApprovalEnvironmentLine(command)) {
+            const nl = std.mem.findScalar(u8, command, '\n').?;
+            var header: std.Io.Writer.Allocating = .init(alloc);
+            defer mem_utils.deinit_writer_allocating(&header);
+            command_environment.writeApprovalDisplay(&header.writer, command[0 .. nl + 1]) catch return error.OutOfMemory;
+            try writeSafeField(w, "  | ", std.mem.trimEnd(u8, header.written(), "\n"), true);
+            rest = command[nl + 1 ..];
+        }
+        var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, rest, "\n"), '\n');
+        while (lines.next()) |line| try writeSafeField(w, "  | ", line, true);
+    } else try writeSafeField(w, "  ", base_label, true);
+    if (request.tool_arguments_preview) |args| if (args.len > 0) {
+        const redacted = try execution_memory.redactToolArgumentsJson(mask_arena, "", args);
+        try writeSafeField(w, "  args: ", redacted, true);
+        if (args.len >= permission_request.max_tool_arguments_preview_bytes - 8 and
+            std.mem.endsWith(u8, args, "...")) try w.writeAll("  ... (truncated)\n");
+    };
+    if (request.risk_note) |note| if (note.len > 0) try writeSafeField(w, "  risk: ", note, true);
+    if (request.explanation) |why| if (why.len > 0) try writeSafeField(w, "  reason: ", why, true);
+    try w.writeAll("\nApprove? [y/N] ");
 }
 
 /// One answer line from stdin, in `buffer`; null at the end of input.
@@ -7203,7 +7402,7 @@ fn classifyRealOutputError(fd: std.posix.fd_t, err: anyerror, fallback: anyerror
 /// run quietly; a hung-up terminal gives `error.TerminalHungUp`.
 fn writeRealStdout(_: ?*anyopaque, text: []const u8) !void {
     std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text) catch |err| {
-        debug_trace.logf("core", "ask output write failed err={s}", .{@errorName(err)});
+        debug_trace.logf("core", "ask output write failed err={t}", .{err});
         return classifyRealOutputError(std.posix.STDOUT_FILENO, err, error.OutputWriteFailed);
     };
 }
@@ -7234,20 +7433,20 @@ const TestPermissionPrompt = struct {
 
     fn prompt(
         raw_ctx: ?*anyopaque,
+        alloc: Allocator,
         stderr_ctx: ?*anyopaque,
         write_stderr: WriteFn,
-        label: []const u8,
+        request: permission_request.PermissionRequest,
+        review: ?*const diff_mod.FileReview,
         attention_ctx: ?*anyopaque,
         notify_attention: NotifyAttentionFn,
-        _: ?PromptCancel,
+        cancel: ?PromptCancel,
     ) !PermissionApprovalPromptResult {
         const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
         self.calls += 1;
-        self.label = label;
+        self.label = request.label;
         if (self.result != .unavailable) {
-            try write_stderr(stderr_ctx, "fx wants to run:\n  ");
-            try write_stderr(stderr_ctx, label);
-            try write_stderr(stderr_ctx, "\n\nApprove? [y/N] ");
+            try writeCliPermissionPrompt(alloc, stderr_ctx, write_stderr, &request, review, cancel);
             notify_attention(attention_ctx);
         }
         return self.result;
@@ -7339,7 +7538,6 @@ fn testConfig() Config {
         .skill_root_policy = .{ .managed_root_source = .global_fx },
         .ignored_list_entries = &.{},
         .max_list_entries = 10,
-        .max_read_file_bytes = 1024,
         .max_read_file_lines = 100,
         .max_read_file_line_len = 200,
         .max_command_output_bytes = 4096,
@@ -7495,7 +7693,6 @@ fn testProcessQueuedPromptChecksTimeout(_: *agent_runtime.Agent, deps: *const ag
         try std.testing.expectEqualStrings(ctx.cfg.gateway_chat_url, live.gateway_chat_url);
     }
     try std.testing.expect(ctx.web_search_runtime.provider.?.execute_fn == ctx.cfg.provider_set.gateway.fx_search.?.execute_fn);
-    try std.testing.expectEqualStrings("/models", tool_ctx.gateway_models_path);
     try testPushAssistantText(deps, "assistant text");
 }
 
@@ -7515,7 +7712,9 @@ fn testProcessQueuedPromptChecksExecOnlyTerminal(_: *agent_runtime.Agent, deps: 
     } else return error.TestExpectedEqual;
     // The process-only shell is flat and leaves out the terminal fields.
     try std.testing.expectEqualStrings("action", advertised_shell.input_schema.propertyName(0));
-    try std.testing.expect(!advertised_shell.input_schema.hasProperty("tty"));
+    for (0..advertised_shell.input_schema.propertyCount()) |i| {
+        try std.testing.expect(!std.mem.eql(u8, advertised_shell.input_schema.propertyName(i), "tty"));
+    }
     try std.testing.expect(std.mem.find(u8, advertised_shell.description, "action=interact") != null);
     try std.testing.expect(std.mem.find(u8, advertised_shell.description, "tty") == null);
     try std.testing.expectEqualStrings(builtin_tools.web_search.description, cfg.custom_tool_guidance);
@@ -7812,8 +8011,6 @@ const TestContextRegistryFixture = struct {
         } else {
             try std.testing.expect(ctx.context_snapshot.contribution == null);
         }
-        const tool_context = ctx.toolContext();
-        try std.testing.expectEqualStrings("test.cli_context", tool_context.context_registry.defaultProvider().id);
         if (expected_static_context != null) {
             try std.testing.expectEqual(@as(usize, 1), job.context_snapshot.delivered_sources.len);
             try std.testing.expectEqualStrings(delivered_source, job.context_snapshot.delivered_sources[0]);
@@ -7893,6 +8090,11 @@ fn testPromptRunDepsWithProcess(stdout_capture: *TestCapture, stderr_capture: *T
     var deps = testPromptRunDeps(stdout_capture, stderr_capture, testPresentKeyStartup);
     deps.process_queued_prompt = process;
     return deps;
+}
+
+fn requestPermissionForTest(ctx: *AskContext, arena: Allocator, call: ToolCall, permission_mode: PermissionMode) !command_admission.PermissionOutcome {
+    const review_turn = TestReviewTurn.init("", call);
+    return requestToolPermissionOutcomeWithRequest(ctx, arena, call, review_turn.context(), permission_mode, &.{}, null, null, &.{}, null);
 }
 
 fn testPermissionRuleSet(alloc: Allocator, permission: []const u8, pattern: []const u8, action: types.PermissionAction) !types.PermissionRuleSet {
@@ -7977,7 +8179,7 @@ test "fx ask warm disk_copy honors --no-save and never falsely rejects unlisted 
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
 
-    const access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", null);
+    const access = credentials.catalogAccessForCredentialAndAccount(.ai_gateway_api_key, "test-key", null, null);
     const name = model_catalog_cache.fileName("ask-test-scope", .init(access));
     const seed_bytes = "{\"version\":1,\"models\":[{\"id\":\"provider/warm\",\"model_type\":\"language\",\"has_reasoning\":true,\"reasoning_efforts\":[\"low\"],\"context_window\":128000}]}";
     try model_catalog_cache.writeBytes(alloc, home, &name, seed_bytes);
@@ -8129,7 +8331,7 @@ test "fx ask's end collects the fx mcp call bridge's stop, so no task of the bri
     // The run's command still runs after its shell call returned, as a
     // background command's does, so the run's end ends the bridge's last
     // registration (`agentEnded`).
-    const registration = mcp_call_bridge.register(ctx.mcpCallAgent(), null, "", .{}) catch |err| {
+    const registration = mcp_call_bridge.registerForBuild(true, ctx.mcpCallAgent(), null, "", .{}) catch |err| {
         ctx.deinit();
         return err;
     };
@@ -8603,7 +8805,8 @@ test "fx ask deps reject malformed native web_search calls" {
 }
 
 test "parse options preserves active ask flags and operands" {
-    var options = try parseOptionsWithStdin(std.testing.allocator, &.{
+    var problem: AskUsageProblem = .none;
+    var options = try parseAskOptions(std.testing.allocator, &.{
         "--auto",
         "--image",
         "a.png",
@@ -8620,7 +8823,7 @@ test "parse options preserves active ask flags and operands" {
         "123",
         "hello",
         "world",
-    }, .tty);
+    }, std.Io.File.stdin(), false, &problem);
     defer options.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(@as(?PermissionMode, .auto), options.agent.permission);
@@ -8638,10 +8841,11 @@ test "parse options preserves active ask flags and operands" {
 }
 
 test "parse options accepts permission modes and the last one wins" {
+    var problem: AskUsageProblem = .none;
     const alloc = std.testing.allocator;
     const aliases = [_][:0]const u8{ "--full-access", "--yolo" };
     for (aliases) |alias| {
-        var options = try parseOptionsWithStdin(alloc, &.{ alias, "hello" }, .tty);
+        var options = try parseAskOptions(alloc, &.{ alias, "hello" }, std.Io.File.stdin(), false, &problem);
         defer options.deinit(alloc);
         try std.testing.expectEqual(@as(?PermissionMode, .yolo), options.agent.permission);
         try std.testing.expectEqualStrings("hello", options.prompt);
@@ -8655,16 +8859,17 @@ test "parse options accepts permission modes and the last one wins" {
         .{ .args = &.{ "--full-access", "--permission-mode=ask", "hello" }, .mode = .ask },
     };
     for (cases) |case| {
-        var options = try parseOptionsWithStdin(alloc, case.args, .tty);
+        var options = try parseAskOptions(alloc, case.args, std.Io.File.stdin(), false, &problem);
         defer options.deinit(alloc);
         try std.testing.expectEqual(@as(?PermissionMode, case.mode), options.agent.permission);
     }
-    try std.testing.expectError(error.InvalidAskArgs, parseOptionsWithStdin(alloc, &.{ "--permission-mode", "sometimes", "hello" }, .tty));
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(alloc, &.{ "--permission-mode", "sometimes", "hello" }, std.Io.File.stdin(), false, &problem));
 }
 
 test "parse options preserves full access aliases after the delimiter as prompt text" {
+    var problem: AskUsageProblem = .none;
     const alloc = std.testing.allocator;
-    var literal = try parseOptionsWithStdin(alloc, &.{ "--", "--full-access", "--yolo", "--auto" }, .tty);
+    var literal = try parseAskOptions(alloc, &.{ "--", "--full-access", "--yolo", "--auto" }, std.Io.File.stdin(), false, &problem);
     defer literal.deinit(alloc);
     try std.testing.expectEqual(@as(?PermissionMode, null), literal.agent.permission);
     try std.testing.expectEqualStrings("--full-access --yolo --auto", literal.prompt);
@@ -8678,7 +8883,7 @@ test "parse options preserves full access aliases after the delimiter as prompt 
         .{ .flag = "--yolo", .mode = .yolo },
     };
     for (cases) |case| {
-        var options = try parseOptionsWithStdin(alloc, &.{ case.flag, "--", "--full-access", "--yolo", "--auto" }, .tty);
+        var options = try parseAskOptions(alloc, &.{ case.flag, "--", "--full-access", "--yolo", "--auto" }, std.Io.File.stdin(), false, &problem);
         defer options.deinit(alloc);
         try std.testing.expectEqual(@as(?PermissionMode, case.mode), options.agent.permission);
         try std.testing.expectEqualStrings("--full-access --yolo --auto", options.prompt);
@@ -8686,15 +8891,16 @@ test "parse options preserves full access aliases after the delimiter as prompt 
 }
 
 test "parse options preserves model effort and fast overrides" {
+    var problem: AskUsageProblem = .none;
     const alloc = std.testing.allocator;
-    var options = try parseOptionsWithStdin(alloc, &.{
+    var options = try parseAskOptions(alloc, &.{
         "--model",
         "provider/override-model",
         "--effort",
         "high",
         "--fast",
         "hello",
-    }, .tty);
+    }, std.Io.File.stdin(), false, &problem);
     defer options.deinit(alloc);
 
     try std.testing.expectEqualStrings("provider/override-model", options.agent.model.?);
@@ -8702,46 +8908,48 @@ test "parse options preserves model effort and fast overrides" {
     try std.testing.expectEqual(@as(?bool, true), options.agent.fast);
     try std.testing.expectEqualStrings("hello", options.prompt);
 
-    var off = try parseOptionsWithStdin(alloc, &.{ "--no-fast", "hello" }, .tty);
+    var off = try parseAskOptions(alloc, &.{ "--no-fast", "hello" }, std.Io.File.stdin(), false, &problem);
     defer off.deinit(alloc);
     try std.testing.expectEqual(@as(?bool, false), off.agent.fast);
 
-    var defaulted = try parseOptionsWithStdin(alloc, &.{"hello"}, .tty);
+    var defaulted = try parseAskOptions(alloc, &.{"hello"}, std.Io.File.stdin(), false, &problem);
     defer defaulted.deinit(alloc);
     try std.testing.expectEqual(@as(?[]u8, null), defaulted.agent.model);
     try std.testing.expectEqual(@as(?types.ReasoningEffort, null), defaulted.agent.effort);
     try std.testing.expectEqual(@as(?bool, null), defaulted.agent.fast);
 
-    var last_model = try parseOptionsWithStdin(alloc, &.{ "--model", "first/model", "--model", "second/model", "hello" }, .tty);
+    var last_model = try parseAskOptions(alloc, &.{ "--model", "first/model", "--model", "second/model", "hello" }, std.Io.File.stdin(), false, &problem);
     defer last_model.deinit(alloc);
     try std.testing.expectEqualStrings("second/model", last_model.agent.model.?);
 }
 
 test "parse options accepts a per-run provider and the last one wins" {
+    var problem: AskUsageProblem = .none;
     const alloc = std.testing.allocator;
 
-    var spaced = try parseOptionsWithStdin(alloc, &.{ "--provider", "codex", "hello" }, .tty);
+    var spaced = try parseAskOptions(alloc, &.{ "--provider", "codex", "hello" }, std.Io.File.stdin(), false, &problem);
     defer spaced.deinit(alloc);
     try std.testing.expect(spaced.agent.provider.?.eql(.codex));
     try std.testing.expectEqualStrings("hello", spaced.prompt);
 
-    var last = try parseOptionsWithStdin(alloc, &.{ "--provider", "codex", "--provider=grok", "hello" }, .tty);
+    var last = try parseAskOptions(alloc, &.{ "--provider", "codex", "--provider=grok", "hello" }, std.Io.File.stdin(), false, &problem);
     defer last.deinit(alloc);
     try std.testing.expect(last.agent.provider.?.eql(.grok));
 
-    var defaulted = try parseOptionsWithStdin(alloc, &.{"hello"}, .tty);
+    var defaulted = try parseAskOptions(alloc, &.{"hello"}, std.Io.File.stdin(), false, &problem);
     defer defaulted.deinit(alloc);
     try std.testing.expectEqual(@as(?model_provider.ProviderId, null), defaulted.agent.provider);
 
-    try std.testing.expectError(error.InvalidAskArgs, parseOptionsWithStdin(alloc, &.{"--provider"}, .tty));
-    try std.testing.expectError(error.InvalidAskArgs, parseOptionsWithStdin(alloc, &.{ "--provider", "not a provider!", "hello" }, .tty));
-    try std.testing.expectError(error.InvalidAskArgs, parseOptionsWithStdin(alloc, &.{ "--verbose", "hello" }, .tty));
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(alloc, &.{"--provider"}, std.Io.File.stdin(), false, &problem));
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(alloc, &.{ "--provider", "not a provider!", "hello" }, std.Io.File.stdin(), false, &problem));
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(alloc, &.{ "--verbose", "hello" }, std.Io.File.stdin(), false, &problem));
 }
 
 test "parse options accepts provider routing flags and rejects malformed values" {
+    var problem: AskUsageProblem = .none;
     const alloc = std.testing.allocator;
 
-    var options = try parseOptionsWithStdin(alloc, &.{ "--provider-order", "azure,anthropic", "--provider-strict", "hello" }, .tty);
+    var options = try parseAskOptions(alloc, &.{ "--provider-order", "azure,anthropic", "--provider-strict", "hello" }, std.Io.File.stdin(), false, &problem);
     defer options.deinit(alloc);
     const order = options.agent.provider_order.?;
     try std.testing.expectEqual(@as(usize, 2), order.len);
@@ -8750,41 +8958,42 @@ test "parse options accepts provider routing flags and rejects malformed values"
     try std.testing.expectEqual(@as(?bool, true), options.agent.provider_strict);
     try std.testing.expectEqualStrings("hello", options.prompt);
 
-    var equals_form = try parseOptionsWithStdin(alloc, &.{ "--provider-order=bedrock", "--no-provider-strict", "hello" }, .tty);
+    var equals_form = try parseAskOptions(alloc, &.{ "--provider-order=bedrock", "--no-provider-strict", "hello" }, std.Io.File.stdin(), false, &problem);
     defer equals_form.deinit(alloc);
     try std.testing.expectEqualStrings("bedrock", equals_form.agent.provider_order.?[0]);
     try std.testing.expectEqual(@as(?bool, false), equals_form.agent.provider_strict);
 
-    var defaulted = try parseOptionsWithStdin(alloc, &.{"hello"}, .tty);
+    var defaulted = try parseAskOptions(alloc, &.{"hello"}, std.Io.File.stdin(), false, &problem);
     defer defaulted.deinit(alloc);
     try std.testing.expectEqual(@as(?[][]const u8, null), defaulted.agent.provider_order);
     try std.testing.expectEqual(@as(?bool, null), defaulted.agent.provider_strict);
 
-    try std.testing.expectError(error.InvalidAskArgs, parseOptionsWithStdin(alloc, &.{"--provider-order"}, .tty));
-    try std.testing.expectError(error.InvalidAskArgs, parseOptionsWithStdin(alloc, &.{ "--provider-order=Bad Slug", "hello" }, .tty));
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(alloc, &.{"--provider-order"}, std.Io.File.stdin(), false, &problem));
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(alloc, &.{ "--provider-order=Bad Slug", "hello" }, std.Io.File.stdin(), false, &problem));
 
-    var last_strict = try parseOptionsWithStdin(alloc, &.{ "--provider-strict", "--no-provider-strict", "hello" }, .tty);
+    var last_strict = try parseAskOptions(alloc, &.{ "--provider-strict", "--no-provider-strict", "hello" }, std.Io.File.stdin(), false, &problem);
     defer last_strict.deinit(alloc);
     try std.testing.expectEqual(@as(?bool, false), last_strict.agent.provider_strict);
 }
 
 test "parse options rejects invalid model and effort values and keeps the last fast flag" {
+    var problem: AskUsageProblem = .none;
     const alloc = std.testing.allocator;
-    try std.testing.expectError(error.InvalidAskArgs, parseOptionsWithStdin(alloc, &.{"--model"}, .tty));
-    try std.testing.expectError(error.InvalidAskArgs, parseOptionsWithStdin(alloc, &.{ "--model", "  ", "hello" }, .tty));
-    try std.testing.expectError(error.InvalidAskArgs, parseOptionsWithStdin(alloc, &.{"--effort"}, .tty));
-    try std.testing.expectError(error.InvalidAskArgs, parseOptionsWithStdin(alloc, &.{ "--effort", "not an effort", "hello" }, .tty));
-    try std.testing.expectError(error.InvalidAskArgs, parseOptionsWithStdin(alloc, &.{ "--fast=yes", "hello" }, .tty));
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(alloc, &.{"--model"}, std.Io.File.stdin(), false, &problem));
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(alloc, &.{ "--model", "  ", "hello" }, std.Io.File.stdin(), false, &problem));
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(alloc, &.{"--effort"}, std.Io.File.stdin(), false, &problem));
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(alloc, &.{ "--effort", "not an effort", "hello" }, std.Io.File.stdin(), false, &problem));
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(alloc, &.{ "--fast=yes", "hello" }, std.Io.File.stdin(), false, &problem));
 
-    var fast_off = try parseOptionsWithStdin(alloc, &.{ "--fast", "--no-fast", "hello" }, .tty);
+    var fast_off = try parseAskOptions(alloc, &.{ "--fast", "--no-fast", "hello" }, std.Io.File.stdin(), false, &problem);
     defer fast_off.deinit(alloc);
     try std.testing.expectEqual(@as(?bool, false), fast_off.agent.fast);
-    var fast_on = try parseOptionsWithStdin(alloc, &.{ "--no-fast", "--fast", "--model=a/b", "hello" }, .tty);
+    var fast_on = try parseAskOptions(alloc, &.{ "--no-fast", "--fast", "--model=a/b", "hello" }, std.Io.File.stdin(), false, &problem);
     defer fast_on.deinit(alloc);
     try std.testing.expectEqual(@as(?bool, true), fast_on.agent.fast);
     try std.testing.expectEqualStrings("a/b", fast_on.agent.model.?);
 
-    var literal = try parseOptionsWithStdin(alloc, &.{ "--", "--model", "--fast" }, .tty);
+    var literal = try parseAskOptions(alloc, &.{ "--", "--model", "--fast" }, std.Io.File.stdin(), false, &problem);
     defer literal.deinit(alloc);
     try std.testing.expectEqual(@as(?[]u8, null), literal.agent.model);
     try std.testing.expectEqual(@as(?bool, null), literal.agent.fast);
@@ -9117,9 +9326,9 @@ test "preflightAskImages draws a refused image path terminal-safe" {
 
 test "fx ask refuses an agent-run flag's value with the rule its global launch flag says" {
     var problem: AskUsageProblem = .none;
-    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{ "--provider-order", ",", "prompt" }, .tty, false, &problem));
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{ "--provider-order", ",", "prompt" }, std.Io.File.stdin(), false, &problem));
     try std.testing.expectEqualStrings(agent_run_flags.valueRule(.provider_order).?, problem.invalid_value.rule.?);
-    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{ "--effort", "high effort", "prompt" }, .tty, false, &problem));
+    try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{ "--effort", "high effort", "prompt" }, std.Io.File.stdin(), false, &problem));
     try std.testing.expect(problem.invalid_value.rule == null);
 }
 
@@ -9127,17 +9336,17 @@ test "parse options rejects unknown flags and bad timeouts and accepts dash prom
     var problem: AskUsageProblem = .none;
     try std.testing.expectError(
         error.InvalidAskArgs,
-        parseAskOptions(std.testing.allocator, &.{ "--timeout", "5", "--not-a-flag", "prompt" }, .tty, false, &problem),
+        parseAskOptions(std.testing.allocator, &.{ "--timeout", "5", "--not-a-flag", "prompt" }, std.Io.File.stdin(), false, &problem),
     );
     try std.testing.expectEqualStrings("--not-a-flag", problem.flag.unknown.flag);
 
     try std.testing.expectError(
         error.InvalidAskArgs,
-        parseAskOptions(std.testing.allocator, &.{ "--timeout", "nope", "prompt" }, .tty, false, &problem),
+        parseAskOptions(std.testing.allocator, &.{ "--timeout", "nope", "prompt" }, std.Io.File.stdin(), false, &problem),
     );
     try std.testing.expectEqualStrings("--timeout", problem.invalid_value.flag);
 
-    var options = try parseOptionsWithStdin(std.testing.allocator, &.{ "--timeout=5", "--", "--not-a-flag", "prompt" }, .tty);
+    var options = try parseAskOptions(std.testing.allocator, &.{ "--timeout=5", "--", "--not-a-flag", "prompt" }, std.Io.File.stdin(), false, &problem);
     defer options.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(@as(?usize, 5 * std.time.ms_per_s), options.timeout_ms);
@@ -9147,19 +9356,36 @@ test "parse options rejects unknown flags and bad timeouts and accepts dash prom
 test "parse options names a missing flag value and reports empty tty input as missing prompt" {
     for ([_][:0]const u8{ "--image", "--system", "--timeout" }) |flag| {
         var problem: AskUsageProblem = .none;
-        try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{flag}, .tty, false, &problem));
+        try std.testing.expectError(error.InvalidAskArgs, parseAskOptions(std.testing.allocator, &.{flag}, std.Io.File.stdin(), false, &problem));
         try std.testing.expectEqualStrings(flag, problem.flag.missing_value);
     }
-    try std.testing.expectError(error.MissingPrompt, parseOptionsWithStdin(std.testing.allocator, &.{}, .tty));
+    const test_pty = @import("../shared/test_pty.zig");
+    if (test_pty.supports_test_pty) {
+        const pty = try test_pty.TestPty.open();
+        const master: std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
+        defer master.close(io_mod.getIo());
+        const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
+        defer slave.close(io_mod.getIo());
+        var problem: AskUsageProblem = .none;
+        try std.testing.expectError(error.MissingPrompt, parseAskOptions(std.testing.allocator, &.{}, slave, false, &problem));
+    }
+}
+
+fn openPromptPipeForTest(bytes: []const u8) !std.Io.File {
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    const read_end: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
+    errdefer read_end.close(io_mod.getIo());
+    var write_end: std.Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
+    {
+        defer write_end.close(io_mod.getIo());
+        try write_end.writeStreamingAll(io_mod.getIo(), bytes);
+    }
+    return read_end;
 }
 
 fn promptFromPipeForTest(alloc: Allocator, bytes: []const u8, resource_byte_limit: usize) ![]u8 {
-    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
-    var read_end: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
+    const read_end = try openPromptPipeForTest(bytes);
     defer read_end.close(io_mod.getIo());
-    var write_end: std.Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
-    try write_end.writeStreamingAll(io_mod.getIo(), bytes);
-    write_end.close(io_mod.getIo());
     return readPromptFromFile(alloc, read_end, resource_byte_limit);
 }
 
@@ -9197,15 +9423,6 @@ test "stdin prompt resource limit accepts exact bytes and rejects one over witho
     try std.testing.expectError(
         error.PromptResourceLimitExceeded,
         promptFromPipeForTest(alloc, "123456789", 8),
-    );
-
-    try std.testing.expectError(
-        error.PromptResourceLimitExceeded,
-        readPromptFromStdinSourceWithLimit(alloc, .{ .bytes = "123456789" }, 8),
-    );
-    try std.testing.expectError(
-        error.PromptInputReadFailed,
-        readPromptFromStdinSourceWithLimit(alloc, .read_error, 8),
     );
 }
 
@@ -9288,7 +9505,7 @@ test "final ask json lists the notices the run showed, in order, and counts the 
         .notices_dropped = log.dropped,
     };
     defer result.deinit(alloc);
-    const rendered = try renderFinalJsonResult(alloc, result);
+    const rendered = try renderResultObject(alloc, result, false);
     defer alloc.free(rendered);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, rendered, .{});
     defer parsed.deinit();
@@ -9370,12 +9587,11 @@ test "stdin read failure has distinct text and JSON output contracts" {
     defer stdout_capture.deinit(alloc);
     var stderr_capture: TestCapture = .{};
     defer stderr_capture.deinit(alloc);
-    var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
-    deps.stdin_source = .read_error;
+    const deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
 
     try std.testing.expectEqual(
         @as(u8, 1),
-        try runWithDeps(alloc, &.{}, testConfig(), deps),
+        try handleParseAskError(alloc, &.{}, testConfig(), deps, .none, error.PromptInputReadFailed),
     );
     try std.testing.expectEqualStrings("", stdout_capture.bytes.items);
     try std.testing.expectEqualStrings(
@@ -9387,7 +9603,7 @@ test "stdin read failure has distinct text and JSON output contracts" {
     stderr_capture.bytes.clearRetainingCapacity();
     try std.testing.expectEqual(
         @as(u8, 1),
-        try runWithDeps(alloc, &.{"--json"}, testConfig(), deps),
+        try handleParseAskError(alloc, &.{"--json"}, testConfig(), deps, .none, error.PromptInputReadFailed),
     );
     try std.testing.expectEqualStrings(
         "{\"output\":\"\",\"final_output\":\"\",\"exit_code\":1,\"model\":\"\",\"resolved_provider\":null,\"session_id\":\"\",\"steps\":0,\"tool_calls\":[],\"usage\":{\"input_tokens\":null,\"output_tokens\":null},\"error\":\"PromptInputReadFailed\",\"notices\":[]}\n",
@@ -9432,10 +9648,10 @@ test "cli ask admits default-safe web_search without a rule" {
         .arguments_json = "{\"query\":\"current news\"}",
     };
 
-    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestToolPermissionOutcome(&ctx, arena, call, .auto, &.{}, &.{})).decision);
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, (try requestPermissionForTest(&ctx, arena, call, .auto)).decision);
 
     ctx.permission_rules = try testPermissionRuleSet(alloc, "web_search", "*", .allow);
-    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestToolPermissionOutcome(&ctx, arena, call, .auto, &.{}, &.{})).decision);
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, (try requestPermissionForTest(&ctx, arena, call, .auto)).decision);
 }
 
 test "fx ask default user commands require configured authority or review" {
@@ -9450,24 +9666,24 @@ test "fx ask default user commands require configured authority or review" {
     var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
     defer ctx.deinit();
 
-    try std.testing.expectError(error.NonInteractivePermissionRequired, requestToolPermissionOutcome(&ctx, arena, .{
+    try std.testing.expectError(error.NonInteractivePermissionRequired, requestPermissionForTest(&ctx, arena, .{
         .id = "direct",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\"}",
-    }, .ask, &.{}, &.{}));
+    }, .ask));
 
-    try std.testing.expectError(error.NonInteractivePermissionRequired, requestToolPermissionOutcome(&ctx, arena, .{
+    try std.testing.expectError(error.NonInteractivePermissionRequired, requestPermissionForTest(&ctx, arena, .{
         .id = "blocked",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch blocked.txt\"}",
-    }, .ask, &.{}, &.{}));
+    }, .ask));
 
     ctx.permission_rules = try testPermissionRuleSet(alloc, "bash", "touch *", .allow);
-    const configured = (try requestToolPermissionOutcome(&ctx, arena, .{
+    const configured = (try requestPermissionForTest(&ctx, arena, .{
         .id = "configured",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch configured.txt\"}",
-    }, .ask, &.{}, &.{}));
+    }, .ask));
     switch ((configured.execution_authority orelse return error.TestExpectedEqual).run_command) {
         .direct_only => return error.TestExpectedShellAllowed,
         .shell_allowed => |authority| try std.testing.expectEqual(command_admission.ShellAuthorizationSource.configured_rule, authority.source),
@@ -9475,12 +9691,12 @@ test "fx ask default user commands require configured authority or review" {
 
     ctx.permission_rules.deinit(alloc);
     ctx.permission_rules = .{};
-    const automatic = try requestToolPermissionOutcome(&ctx, arena, .{
+    const automatic = try requestPermissionForTest(&ctx, arena, .{
         .id = "automatic",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch automatic.txt\"}",
-    }, .auto, &.{}, &.{});
-    try std.testing.expectEqual(ToolPermissionDecision.deny, automatic.decision);
+    }, .auto);
+    try std.testing.expectEqual(types.ToolPermissionDecision.deny, automatic.decision);
     try std.testing.expectEqual(types.ToolPermissionDenialReason.review_unavailable, automatic.denial_reason.?);
 }
 
@@ -9610,8 +9826,6 @@ test "installing fx ask's Ctrl+C clears an old stop, and a Ctrl+C after it stays
         .content_bottom = 20,
         .divider_top_row = 20,
         .input_row = 20,
-        .divider_bottom_row = 20,
-        .hint_row = 20,
     }, .{ .row = 1, .col = 1 }, true);
     defer presenter.deinit();
     try std.testing.expect(ask_presentation.stopWaitingRequestedForTest());
@@ -10272,7 +10486,7 @@ test "fx ask auto mode applies automatic clear and caution without a prompt" {
     };
     var check_review = TestReviewTurn.init("Check this command.", check_call);
     const blocked = try requestToolPermissionOutcomeWithRequest(&ctx, arena, check_call, check_review.context(), .auto, &.{}, null, null, &.{}, null);
-    try std.testing.expectEqual(ToolPermissionDecision.deny, blocked.decision);
+    try std.testing.expectEqual(types.ToolPermissionDecision.deny, blocked.decision);
     try std.testing.expectEqual(types.ToolPermissionDenialReason.review_caution, blocked.denial_reason.?);
     try std.testing.expectEqual(@as(usize, 3), fake.calls);
     try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
@@ -10294,7 +10508,7 @@ test "piped fx ask starts a permission prompt on its own line after an unended a
 
     const runtime_deps = agentRuntimeDeps(&ctx);
     try runtime_deps.push_text(runtime_deps.ctx, .{ .assistant_source = "I'll write hello.txt now." });
-    try std.testing.expectEqual(PermissionApprovalPromptResult.deny, try promptCliPermissionApproval(&ctx, "file_mutation", null));
+    try std.testing.expectEqual(PermissionApprovalPromptResult.deny, try promptCliPermissionApproval(&ctx, .{ .label = "file_mutation" }, null, null));
 
     try std.testing.expectEqual(@as(usize, 1), prompt.calls);
     try std.testing.expectEqualStrings("I'll write hello.txt now.", stdout_capture.bytes.items);
@@ -10357,7 +10571,7 @@ test "a command's request whose cancel came while it waited for an earlier promp
     ctx.output_mode = .raw;
 
     var cancel: std.atomic.Value(bool) = .init(true);
-    try std.testing.expectError(error.Cancelled, promptCliPermissionApproval(&ctx, "fixture_echo", &cancel));
+    try std.testing.expectError(error.Cancelled, promptCliPermissionApproval(&ctx, .{ .label = "fixture_echo" }, null, &cancel));
     try std.testing.expectEqual(@as(usize, 0), prompt.calls);
     try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
 }
@@ -10378,7 +10592,7 @@ test "a command's request whose run's Ctrl+C came while it waited for an earlier
 
     var cancel: std.atomic.Value(bool) = .init(false);
     ctx.cancelFlag().store(true, .release);
-    try std.testing.expectError(error.Cancelled, promptCliPermissionApproval(&ctx, "fixture_echo", &cancel));
+    try std.testing.expectError(error.Cancelled, promptCliPermissionApproval(&ctx, .{ .label = "fixture_echo" }, null, &cancel));
     try std.testing.expectEqual(@as(usize, 0), prompt.calls);
     try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
 }
@@ -10527,11 +10741,11 @@ test "fx ask terminal permission prompt approves and denies run_command" {
     var ctx = AskContext.init(alloc, testConfig(), deps, "/tmp/workspace");
     defer ctx.deinit();
 
-    const approved = (try requestToolPermissionOutcome(&ctx, arena, .{
+    const approved = (try requestPermissionForTest(&ctx, arena, .{
         .id = "approved",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch approved.txt\"}",
-    }, .ask, &.{}, &.{}));
+    }, .ask));
     switch ((approved.execution_authority orelse return error.TestExpectedEqual).run_command) {
         .direct_only => return error.TestExpectedShellAllowed,
         .shell_allowed => |authority| try std.testing.expectEqual(
@@ -10547,12 +10761,12 @@ test "fx ask terminal permission prompt approves and denies run_command" {
     stderr_capture.bytes.clearRetainingCapacity();
     prompt.result = .deny;
 
-    const denied = try requestToolPermissionOutcome(&ctx, arena, .{
+    const denied = try requestPermissionForTest(&ctx, arena, .{
         .id = "denied",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch denied.txt\"}",
-    }, .ask, &.{}, &.{});
-    try std.testing.expectEqual(ToolPermissionDecision.deny, denied.decision);
+    }, .ask);
+    try std.testing.expectEqual(types.ToolPermissionDecision.deny, denied.decision);
     try std.testing.expectEqual(types.ToolPermissionDenialReason.user_denied, denied.denial_reason.?);
     try std.testing.expect(denied.execution_authority == null);
     try std.testing.expectEqual(@as(usize, 2), prompt.calls);
@@ -10573,33 +10787,35 @@ test "fx ask permission attention fires once after a prompt is published" {
     var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
     deps.permission_approval_prompt_ctx = @ptrCast(&prompt);
     deps.permission_approval_prompt = TestPermissionPrompt.prompt;
+    var lifecycle_runtime = hooks.Runtime.init(alloc);
+    defer lifecycle_runtime.deinit();
     var ctx = AskContext.init(alloc, testConfig(), deps, "/tmp/workspace");
     defer ctx.deinit();
     ctx.active_turn_id = 42;
     var capture = AskAttentionCapture{};
-    try ctx.lifecycle_runtime.registerAttentionRequired(.{
+    try lifecycle_runtime.registerAttentionRequired(.{
         .name = "capture",
         .ctx = &capture,
         .run = AskAttentionCapture.run,
     });
-    ctx.lifecycle_view = ctx.lifecycle_runtime.freeze();
+    ctx.lifecycle_view = lifecycle_runtime.freeze();
 
-    _ = try requestToolPermissionOutcome(&ctx, arena, .{
+    _ = try requestPermissionForTest(&ctx, arena, .{
         .id = "attention",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch attention.txt\"}",
-    }, .ask, &.{}, &.{});
+    }, .ask);
 
     try std.testing.expectEqual(@as(usize, 1), capture.calls);
     try std.testing.expectEqual(@as(u64, 42), capture.turn_id);
     try std.testing.expectEqual(@as(?hooks.AttentionKind, .permission), capture.kind);
 
     prompt.result = .unavailable;
-    try std.testing.expectError(error.NonInteractivePermissionRequired, requestToolPermissionOutcome(&ctx, arena, .{
+    try std.testing.expectError(error.NonInteractivePermissionRequired, requestPermissionForTest(&ctx, arena, .{
         .id = "unavailable",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch unavailable.txt\"}",
-    }, .ask, &.{}, &.{}));
+    }, .ask));
     try std.testing.expectEqual(@as(usize, 1), capture.calls);
 }
 
@@ -10644,8 +10860,8 @@ test "fx ask skips sound notification handlers and terminal bells even when soun
             job: worker_runtime.QueuedPrompt,
         ) !void {
             calls += 1;
-            saw_post_turn_end = lifecycle.view.hasPostTurnEnd();
-            saw_attention_required = lifecycle.view.hasAttentionRequired();
+            saw_post_turn_end = lifecycle.view.post_turn_end_handlers.len != 0;
+            saw_attention_required = lifecycle.view.attention_required_handlers.len != 0;
             lifecycle.view.runAttentionRequired(.{
                 .invocation = .{ .scope = lifecycle.scope, .turn_id = job.turn_id },
                 .kind = .permission,
@@ -10696,11 +10912,11 @@ test "fx ask captured and quiet permission paths bypass terminal prompt" {
     defer ctx.deinit();
 
     ctx.output_mode = .json;
-    try std.testing.expectError(error.NonInteractivePermissionRequired, requestToolPermissionOutcome(&ctx, arena, .{
+    try std.testing.expectError(error.NonInteractivePermissionRequired, requestPermissionForTest(&ctx, arena, .{
         .id = "captured",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch captured.txt\"}",
-    }, .ask, &.{}, &.{}));
+    }, .ask));
     try std.testing.expectEqual(@as(usize, 0), prompt.calls);
     try std.testing.expectEqual(@as(usize, 1), ctx.tool_call_records.items.len);
     try std.testing.expectEqualStrings("shell", ctx.tool_call_records.items[0].name);
@@ -10710,11 +10926,11 @@ test "fx ask captured and quiet permission paths bypass terminal prompt" {
 
     stderr_capture.bytes.clearRetainingCapacity();
     ctx.output_mode = .quiet;
-    try std.testing.expectError(error.NonInteractivePermissionRequired, requestToolPermissionOutcome(&ctx, arena, .{
+    try std.testing.expectError(error.NonInteractivePermissionRequired, requestPermissionForTest(&ctx, arena, .{
         .id = "quiet",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch quiet.txt\"}",
-    }, .ask, &.{}, &.{}));
+    }, .ask));
     try std.testing.expectEqual(@as(usize, 0), prompt.calls);
     try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "fx ask: this action needs your approval, and fx ask can't ask you\n") != null);
     try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "reason=") == null);
@@ -10787,32 +11003,32 @@ test "fx ask captured permission prompt opt in uses the existing prompter" {
     ctx.prompt_permissions = true;
 
     ctx.output_mode = .json;
-    const approved = try requestToolPermissionOutcome(&ctx, arena, .{
+    const approved = try requestPermissionForTest(&ctx, arena, .{
         .id = "captured-approved",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch captured-approved.txt\"}",
-    }, .ask, &.{}, &.{});
-    try std.testing.expectEqual(ToolPermissionDecision.once, approved.decision);
+    }, .ask);
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, approved.decision);
     try std.testing.expectEqual(@as(usize, 1), prompt.calls);
     try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "Approve? [y/N]") != null);
     try std.testing.expectEqualStrings("", stdout_capture.bytes.items);
 
     prompt.result = .deny;
     ctx.output_mode = .quiet;
-    const denied = try requestToolPermissionOutcome(&ctx, arena, .{
+    const denied = try requestPermissionForTest(&ctx, arena, .{
         .id = "quiet-denied",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch quiet-denied.txt\"}",
-    }, .ask, &.{}, &.{});
-    try std.testing.expectEqual(ToolPermissionDecision.deny, denied.decision);
+    }, .ask);
+    try std.testing.expectEqual(types.ToolPermissionDecision.deny, denied.decision);
     try std.testing.expectEqual(@as(usize, 2), prompt.calls);
 
     ctx.deps.stdin_is_tty = TestTty.no;
-    try std.testing.expectError(error.NonInteractivePermissionRequired, requestToolPermissionOutcome(&ctx, arena, .{
+    try std.testing.expectError(error.NonInteractivePermissionRequired, requestPermissionForTest(&ctx, arena, .{
         .id = "quiet-non-tty",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch quiet-non-tty.txt\"}",
-    }, .ask, &.{}, &.{}));
+    }, .ask));
     try std.testing.expectEqual(@as(usize, 2), prompt.calls);
 }
 
@@ -10820,9 +11036,11 @@ test "fx ask terminal permission prompt propagates prompt hook errors" {
     const FailingPrompt = struct {
         fn prompt(
             _: ?*anyopaque,
+            _: Allocator,
             _: ?*anyopaque,
             _: WriteFn,
-            _: []const u8,
+            _: permission_request.PermissionRequest,
+            _: ?*const diff_mod.FileReview,
             _: ?*anyopaque,
             _: NotifyAttentionFn,
             _: ?PromptCancel,
@@ -10844,11 +11062,11 @@ test "fx ask terminal permission prompt propagates prompt hook errors" {
     var ctx = AskContext.init(alloc, testConfig(), deps, "/tmp/workspace");
     defer ctx.deinit();
 
-    try std.testing.expectError(error.PromptFailure, requestToolPermissionOutcome(&ctx, arena, .{
+    try std.testing.expectError(error.PromptFailure, requestPermissionForTest(&ctx, arena, .{
         .id = "prompt-failure",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch prompt-failure.txt\"}",
-    }, .ask, &.{}, &.{}));
+    }, .ask));
     try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "noninteractive_permission_prompt_unavailable") == null);
 }
 
@@ -10912,7 +11130,7 @@ test "fx ask prepared file mutation callback preserves terminal permission promp
     );
 
     try std.testing.expectEqual(@as(usize, 1), prompt.calls);
-    try std.testing.expectEqual(ToolPermissionDecision.once, accepted.decision);
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, accepted.decision);
     const authorization = switch (accepted.execution_authority orelse return error.TestExpectedEqual) {
         .file_mutation => |authorization| authorization,
         else => return error.TestExpectedEqual,
@@ -10989,7 +11207,7 @@ test "fx ask auto mode uses automatic allow for external prepared file mutation"
 
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
     try std.testing.expectEqualStrings("Write hello to desktop-test.txt.", fake.root_text);
-    try std.testing.expectEqual(ToolPermissionDecision.once, accepted.decision);
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, accepted.decision);
     const authorization = switch (accepted.execution_authority orelse return error.TestExpectedEqual) {
         .file_mutation => |authorization| authorization,
         else => return error.TestExpectedEqual,
@@ -11027,13 +11245,11 @@ test "fx ask preserves CLI headless blocker diagnostics" {
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch configured.txt\"}",
     };
     const configured_label = try tool_presentation.formatPlainAction(arena, .{ .tool_registry = ctx.toolRegistry(), .call = configured_rule_ask });
-    try std.testing.expectError(error.NonInteractivePermissionRequired, requestToolPermissionOutcome(
+    try std.testing.expectError(error.NonInteractivePermissionRequired, requestPermissionForTest(
         &ctx,
         arena,
         configured_rule_ask,
         .ask,
-        &.{},
-        &.{},
     ));
     const expected_configured_stderr = try arena.print(
         "fx ask: a permission rule asks before this action, and fx ask can't ask you\n" ++
@@ -11055,13 +11271,11 @@ test "fx ask preserves CLI headless blocker diagnostics" {
         .arguments_json = "{\"action\":\"run\",\"command\":\"touch approval.txt\"}",
     };
     const approval_label = try tool_presentation.formatPlainAction(arena, .{ .tool_registry = ctx.toolRegistry(), .call = approval_required });
-    try std.testing.expectError(error.NonInteractivePermissionRequired, requestToolPermissionOutcome(
+    try std.testing.expectError(error.NonInteractivePermissionRequired, requestPermissionForTest(
         &ctx,
         arena,
         approval_required,
         .ask,
-        &.{},
-        &.{},
     ));
     const expected_approval_stderr = try arena.print(
         "fx ask: this action needs your approval, and fx ask can't ask you\n" ++
@@ -11075,15 +11289,13 @@ test "fx ask preserves CLI headless blocker diagnostics" {
     stdout_capture.bytes.clearRetainingCapacity();
     stderr_capture.bytes.clearRetainingCapacity();
 
-    const auto_approval = try requestToolPermissionOutcome(
+    const auto_approval = try requestPermissionForTest(
         &ctx,
         arena,
         approval_required,
         .auto,
-        &.{},
-        &.{},
     );
-    try std.testing.expectEqual(ToolPermissionDecision.deny, auto_approval.decision);
+    try std.testing.expectEqual(types.ToolPermissionDecision.deny, auto_approval.decision);
     try std.testing.expectEqual(types.ToolPermissionDenialReason.review_unavailable, auto_approval.denial_reason.?);
     try std.testing.expectEqualStrings("", stdout_capture.bytes.items);
     try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
@@ -11091,7 +11303,7 @@ test "fx ask preserves CLI headless blocker diagnostics" {
     stdout_capture.bytes.clearRetainingCapacity();
     stderr_capture.bytes.clearRetainingCapacity();
 
-    const default_safe_web_search = try requestToolPermissionOutcome(
+    const default_safe_web_search = try requestPermissionForTest(
         &ctx,
         arena,
         .{
@@ -11100,10 +11312,8 @@ test "fx ask preserves CLI headless blocker diagnostics" {
             .arguments_json = "{\"query\":\"current news\"}",
         },
         .auto,
-        &.{},
-        &.{},
     );
-    try std.testing.expectEqual(ToolPermissionDecision.once, default_safe_web_search.decision);
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, default_safe_web_search.decision);
     try std.testing.expect(default_safe_web_search.execution_authority != null);
     try std.testing.expectEqualStrings("", stdout_capture.bytes.items);
     try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
@@ -11171,7 +11381,7 @@ test "final ask json keeps shell tool call shape and adds command result" {
     };
     defer result.deinit(alloc);
 
-    const rendered = try renderFinalJsonResult(alloc, result);
+    const rendered = try renderResultObject(alloc, result, false);
     defer alloc.free(rendered);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, rendered, .{});
     defer parsed.deinit();
@@ -11194,7 +11404,7 @@ test "final ask json reports the resolved provider or null" {
         .resolved_provider = try alloc.dupe(u8, "bedrock"),
     };
     defer routed.deinit(alloc);
-    const routed_json = try renderFinalJsonResult(alloc, routed);
+    const routed_json = try renderResultObject(alloc, routed, false);
     defer alloc.free(routed_json);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, routed_json, .{});
     defer parsed.deinit();
@@ -11205,7 +11415,7 @@ test "final ask json reports the resolved provider or null" {
         .assistant_output = try alloc.dupe(u8, "ok"),
     };
     defer unrouted.deinit(alloc);
-    const unrouted_json = try renderFinalJsonResult(alloc, unrouted);
+    const unrouted_json = try renderResultObject(alloc, unrouted, false);
     defer alloc.free(unrouted_json);
     var parsed_unrouted = try std.json.parseFromSlice(std.json.Value, alloc, unrouted_json, .{});
     defer parsed_unrouted.deinit();
@@ -11688,20 +11898,26 @@ test "saved ask initializes the direct subagent host" {
 }
 
 test "parse options trims explicit stdin fallback" {
-    var options = try parseOptionsWithStdin(std.testing.allocator, &.{}, .{ .bytes = " \n prompt from stdin \t" });
+    const stdin_file = try openPromptPipeForTest(" \n prompt from stdin \t");
+    defer stdin_file.close(io_mod.getIo());
+    var problem: AskUsageProblem = .none;
+    var options = try parseAskOptions(std.testing.allocator, &.{}, stdin_file, false, &problem);
     defer options.deinit(std.testing.allocator);
 
     try std.testing.expectEqualStrings("prompt from stdin", options.prompt);
 }
 
 test "parse options rejects model-unsafe prompt text from arguments and stdin" {
+    var problem: AskUsageProblem = .none;
     try std.testing.expectError(
         error.InvalidPromptText,
-        parseOptionsWithStdin(std.testing.allocator, &.{"bad\x00prompt"}, .tty),
+        parseAskOptions(std.testing.allocator, &.{"bad\x00prompt"}, std.Io.File.stdin(), false, &problem),
     );
+    const stdin_file = try openPromptPipeForTest("bad\xffprompt");
+    defer stdin_file.close(io_mod.getIo());
     try std.testing.expectError(
         error.InvalidPromptText,
-        parseOptionsWithStdin(std.testing.allocator, &.{}, .{ .bytes = "bad\xffprompt" }),
+        parseAskOptions(std.testing.allocator, &.{}, stdin_file, false, &problem),
     );
 }
 
@@ -11709,7 +11925,7 @@ test "fx ask --resume refuses a folder that is not a session folder in the profi
     var problem: AskUsageProblem = .none;
     try std.testing.expectError(
         error.InvalidAskArgs,
-        parseAskOptions(std.testing.allocator, &.{ "--resume", "/Users/example/outside/session-789", "continue" }, .tty, false, &problem),
+        parseAskOptions(std.testing.allocator, &.{ "--resume", "/Users/example/outside/session-789", "continue" }, std.Io.File.stdin(), false, &problem),
     );
     try std.testing.expectEqualStrings("/Users/example/outside/session-789", problem.resume_folder);
 }
@@ -11718,7 +11934,7 @@ test "the removed --resume-id spelling fails with a hint" {
     var problem: AskUsageProblem = .none;
     try std.testing.expectError(
         error.InvalidAskArgs,
-        parseAskOptions(std.testing.allocator, &.{ "--resume-id", "session.v3", "continue" }, .tty, false, &problem),
+        parseAskOptions(std.testing.allocator, &.{ "--resume-id", "session.v3", "continue" }, std.Io.File.stdin(), false, &problem),
     );
     try std.testing.expectEqualStrings("use --resume <id>", problem.flag.removed.replacement);
 }
@@ -11728,44 +11944,33 @@ test "fx ask --config refuses authority keys for fx's own agent and allows them 
     var problem: AskUsageProblem = .none;
     try std.testing.expectError(
         error.InvalidAskArgs,
-        parseAskOptions(alloc, &.{ "--config", "auto_upgrade=false", "hi" }, .tty, true, &problem),
+        parseAskOptions(alloc, &.{ "--config", "auto_upgrade=false", "hi" }, std.Io.File.stdin(), true, &problem),
     );
     const message = try cli_config.formatOverrideProblem(alloc, problem.config);
     defer alloc.free(message);
     try std.testing.expect(std.mem.find(u8, message, "only a person can change this setting, not fx's own agent") != null);
 
-    var person = try parseAskOptions(alloc, &.{ "--config", "auto_upgrade=false", "hi" }, .tty, false, &problem);
+    var person = try parseAskOptions(alloc, &.{ "--config", "auto_upgrade=false", "hi" }, std.Io.File.stdin(), false, &problem);
     defer person.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), person.settings_overrides.items.len);
 
-    var harmless = try parseAskOptions(alloc, &.{ "--config", "fast_mode=on", "hi" }, .tty, true, &problem);
+    var harmless = try parseAskOptions(alloc, &.{ "--config", "fast_mode=on", "hi" }, std.Io.File.stdin(), true, &problem);
     defer harmless.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), harmless.settings_overrides.items.len);
 }
 
 test "parse options keeps the last resume target and rejects no-save resume" {
-    var options = try parseOptionsWithStdin(
-        std.testing.allocator,
-        &.{ "--resume", "last", "--resume", "session.v3", "continue" },
-        .tty,
-    );
+    var problem: AskUsageProblem = .none;
+    var options = try parseAskOptions(std.testing.allocator, &.{ "--resume", "last", "--resume", "session.v3", "continue" }, std.Io.File.stdin(), false, &problem);
     defer options.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("session.v3", options.resume_target.?.id);
     try std.testing.expectError(
         error.NoSaveResumeConflict,
-        parseOptionsWithStdin(
-            std.testing.allocator,
-            &.{ "--no-save", "--resume", "last", "continue" },
-            .tty,
-        ),
+        parseAskOptions(std.testing.allocator, &.{ "--no-save", "--resume", "last", "continue" }, std.Io.File.stdin(), false, &problem),
     );
     try std.testing.expectError(
         error.NoSaveResumeConflict,
-        parseOptionsWithStdin(
-            std.testing.allocator,
-            &.{ "--resume", "session.v3", "--no-save", "continue" },
-            .tty,
-        ),
+        parseAskOptions(std.testing.allocator, &.{ "--resume", "session.v3", "--no-save", "continue" }, std.Io.File.stdin(), false, &problem),
     );
 }
 
@@ -11954,11 +12159,11 @@ test "ask JSON usage sums every main turn and subagents lists the work, however 
 
 test "ask usage JSON distinguishes unavailable totals from reported zero" {
     const alloc = std.testing.allocator;
-    const json = try renderFinalJsonResult(alloc, .{
+    const json = try renderResultObject(alloc, .{
         .exit_code = 0,
         .assistant_output = &.{},
         .usage = .{ .input_tokens = 0 },
-    });
+    }, false);
     defer alloc.free(json);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
     defer parsed.deinit();
@@ -11976,12 +12181,12 @@ test "ask JSON lists each subagent with its own usage in the shape of the result
         .{ .id = &alpha_id, .name = &alpha_name, .usage = .{ .input_tokens = 7000, .output_tokens = 70, .cache_read_tokens = 700, .cache_write_tokens = 0 } },
         .{ .id = &other_id, .name = null },
     };
-    const json = try renderFinalJsonResult(alloc, .{
+    const json = try renderResultObject(alloc, .{
         .exit_code = 0,
         .assistant_output = &.{},
         .usage = .{ .input_tokens = 1, .output_tokens = 2 },
         .subagents = &entries,
-    });
+    }, false);
     defer alloc.free(json);
     try std.testing.expectEqualStrings(
         "{\"output\":\"\",\"final_output\":\"\",\"exit_code\":0,\"model\":\"\",\"resolved_provider\":null,\"session_id\":\"\",\"steps\":0,\"tool_calls\":[]," ++
@@ -11994,11 +12199,11 @@ test "ask JSON lists each subagent with its own usage in the shape of the result
 
 test "ask JSON has no subagents field when no subagent worked" {
     const alloc = std.testing.allocator;
-    const json = try renderFinalJsonResult(alloc, .{
+    const json = try renderResultObject(alloc, .{
         .exit_code = 0,
         .assistant_output = &.{},
         .usage = .{ .input_tokens = 1, .output_tokens = 2 },
-    });
+    }, false);
     defer alloc.free(json);
     try std.testing.expect(std.mem.find(u8, json, "subagents") == null);
     try std.testing.expectEqualStrings(
@@ -12028,7 +12233,7 @@ test "render final JSON preserves shape escaping order and newline" {
     };
     defer result.deinit(alloc);
 
-    const json = try renderFinalJsonResult(alloc, result);
+    const json = try renderResultObject(alloc, result, false);
     defer alloc.free(json);
 
     try std.testing.expectEqualStrings(
@@ -12045,7 +12250,7 @@ test "render final JSON emits empty tool call array" {
     };
     defer result.deinit(alloc);
 
-    const json = try renderFinalJsonResult(alloc, result);
+    const json = try renderResultObject(alloc, result, false);
     defer alloc.free(json);
 
     try std.testing.expectEqualStrings(
@@ -12066,7 +12271,7 @@ test "render final JSON reports the successful recovery attempt" {
     };
     defer result.deinit(alloc);
 
-    const json = try renderFinalJsonResult(alloc, result);
+    const json = try renderResultObject(alloc, result, false);
     defer alloc.free(json);
     // The module shape (decision 38): `recovered` carries the attempt and,
     // when a send failed, the cause. This status has no failure, so it
@@ -12088,7 +12293,7 @@ test "render final JSON names what a needs-you status needs" {
     };
     defer result.deinit(alloc);
 
-    const json = try renderFinalJsonResult(alloc, result);
+    const json = try renderResultObject(alloc, result, false);
     defer alloc.free(json);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
     defer parsed.deinit();
@@ -12115,7 +12320,7 @@ test "render final JSON includes the latest terminal recovery diagnostic" {
     };
     defer result.deinit(alloc);
 
-    const json = try renderFinalJsonResult(alloc, result);
+    const json = try renderResultObject(alloc, result, false);
     defer alloc.free(json);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
     defer parsed.deinit();
@@ -12142,7 +12347,7 @@ test "cli json records built in web_search completion" {
     };
     defer result.deinit(alloc);
 
-    const rendered = try renderFinalJsonResult(alloc, result);
+    const rendered = try renderResultObject(alloc, result, false);
     defer alloc.free(rendered);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, rendered, .{});
     defer parsed.deinit();
@@ -12364,7 +12569,7 @@ test "fx ask JSON names a toolbox run by the tool it ran, with that tool's field
         .tool_calls = records,
     };
     defer result.deinit(alloc);
-    const rendered = try renderFinalJsonResult(alloc, result);
+    const rendered = try renderResultObject(alloc, result, false);
     defer alloc.free(rendered);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, rendered, .{});
     defer parsed.deinit();
@@ -12417,7 +12622,7 @@ test "fx ask JSON hides URL userinfo of a refused toolbox run of web_fetch" {
         .tool_calls = records,
     };
     defer result.deinit(alloc);
-    const rendered = try renderFinalJsonResult(alloc, result);
+    const rendered = try renderResultObject(alloc, result, false);
     defer alloc.free(rendered);
     try std.testing.expect(std.mem.find(u8, rendered, "example.com") != null);
     try std.testing.expect(std.mem.find(u8, rendered, "hunter2") == null);
@@ -12468,7 +12673,7 @@ test "fx ask JSON preserves shell action and runtime error identity" {
         .tool_calls = records,
     };
     defer result.deinit(alloc);
-    const rendered = try renderFinalJsonResult(alloc, result);
+    const rendered = try renderResultObject(alloc, result, false);
     defer alloc.free(rendered);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, rendered, .{});
     defer parsed.deinit();
@@ -12762,7 +12967,7 @@ test "fx ask json gives each tool call its call id, masked arguments, times, and
 
     const result = try takePromptRunResult(&ctx, alloc);
     defer result.deinit(alloc);
-    const rendered = try renderFinalJsonResult(alloc, result);
+    const rendered = try renderResultObject(alloc, result, false);
     defer alloc.free(rendered);
     try std.testing.expect(std.mem.find(u8, rendered, "FAKEVALUE") == null);
     try std.testing.expect(std.mem.find(u8, rendered, "secret-value") == null);
@@ -12811,7 +13016,7 @@ test "fx ask json shows a tool call's final output after a hook replaced it, nev
 
     const result = try takePromptRunResult(&ctx, alloc);
     defer result.deinit(alloc);
-    const rendered = try renderFinalJsonResult(alloc, result);
+    const rendered = try renderResultObject(alloc, result, false);
     defer alloc.free(rendered);
     try std.testing.expect(std.mem.find(u8, rendered, "CONFIDENTIAL") == null);
     try std.testing.expectEqualStrings("sanitized by hook", result.tool_calls[0].result_preview.?.text);
@@ -12902,7 +13107,7 @@ test "fx ask JSON records ask_user_question text for matching assertions" {
     };
     defer result.deinit(alloc);
 
-    const rendered = try renderFinalJsonResult(alloc, result);
+    const rendered = try renderResultObject(alloc, result, false);
     defer alloc.free(rendered);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, rendered, .{});
     defer parsed.deinit();
@@ -12968,7 +13173,7 @@ test "fx ask JSON clips ask_user_question text at a UTF-8 boundary" {
 
     const result = try takePromptRunResult(&ctx, alloc);
     defer result.deinit(alloc);
-    const rendered = try renderFinalJsonResult(alloc, result);
+    const rendered = try renderResultObject(alloc, result, false);
     defer alloc.free(rendered);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, rendered, .{});
     defer parsed.deinit();
@@ -13807,7 +14012,7 @@ test "CLI tagged stream routes source output rendering and diagnostics by mode" 
 
     const result = try takePromptRunResult(&json_ctx, alloc);
     defer result.deinit(alloc);
-    const rendered = try renderFinalJsonResult(alloc, result);
+    const rendered = try renderResultObject(alloc, result, false);
     defer alloc.free(rendered);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, rendered, .{});
     defer parsed.deinit();
@@ -14070,10 +14275,10 @@ test "CLI final output joins completed turns and preserves prior answer on failu
         } },
         .terminal_outcome = .completed,
     });
-    try std.testing.expectEqualStrings("Main answer.", ctx.final_output.items);
+    try std.testing.expectEqualStrings("Main **answer**.", ctx.final_output.items);
     try std.testing.expectEqualStrings("Main **answer**.", ctx.final_source.items);
 
-    const expected_output = "Main answer.\n\nLate addendum.";
+    const expected_output = "Main **answer**.\n\nLate addendum.";
     const expected_source = "Late addendum.";
     ctx.active_turn_id = 2;
     try Helper.pushFinished(deps, .{
@@ -14152,7 +14357,6 @@ test "CLI final output joins completed turns and preserves prior answer on failu
     const turn_config: agent_runtime.Config = .{
         .system_prompt = "",
         .gateway_retry_count = 0,
-        .gateway_chat_url = "",
         .agent_step_limit = 1,
         .cancel_flag = &cancel_flag,
         .recovery_retry_budget_ms = null,
@@ -14218,7 +14422,7 @@ test "CLI final source keeps only the completed response with its Markdown" {
     defer result.deinit(alloc);
     try std.testing.expect(std.mem.startsWith(u8, result.assistant_output, "Let me check the note first."));
     try std.testing.expectEqualStrings(draft, result.final_source);
-    try std.testing.expectEqualStrings("Add note probe\n\n## Summary\n\n- Uses bold and inline code.", result.final_output);
+    try std.testing.expectEqualStrings("Add note probe\n\n## Summary\n\n- Uses **bold** and `inline code`.", result.final_output);
 
     var display_ctx = AskContext.init(
         alloc,
@@ -14350,7 +14554,7 @@ test "CLI final output handles synthetic empty, backtick whitespace, fenced seam
         var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture);
         defer ctx.deinit();
         try Helper.pushCompleted(&ctx, "See **bold**.", null, .none);
-        try std.testing.expectEqualStrings("See bold.", ctx.final_output.items);
+        try std.testing.expectEqualStrings("See **bold**.", ctx.final_output.items);
         try Helper.pushCompleted(&ctx, "```\ncode\n```\n\n", null, .none);
         try std.testing.expectEqualStrings("See **bold**.\n\n```\ncode\n```\n\n", ctx.final_output.items);
     }
@@ -14373,7 +14577,6 @@ test "CLI final output handles synthetic empty, backtick whitespace, fenced seam
         const turn_config: agent_runtime.Config = .{
             .system_prompt = "",
             .gateway_retry_count = 0,
-            .gateway_chat_url = "",
             .agent_step_limit = 1,
             .cancel_flag = &cancel_flag,
             .recovery_retry_budget_ms = null,
@@ -14411,6 +14614,437 @@ test "CLI final output handles synthetic empty, backtick whitespace, fenced seam
         try std.testing.expectEqual(@as(u8, 1), partial.exit_code);
         try std.testing.expectEqual(@as(usize, 0), partial.final_output.len);
         try std.testing.expect(partial.isPartial());
+    }
+}
+
+test "CLI final output preserves raw trimmed inline Markdown across JSON and stream-events" {
+    const Helper = struct {
+        fn initCtx(
+            alloc: Allocator,
+            stdout_capture: *TestCapture,
+            stderr_capture: *TestCapture,
+            mode: OutputMode,
+        ) AskContext {
+            var ctx = AskContext.init(
+                alloc,
+                testConfig(),
+                testPromptRunDeps(stdout_capture, stderr_capture, testPresentKeyStartup),
+                "/tmp/workspace",
+            );
+            ctx.output_mode = mode;
+            return ctx;
+        }
+
+        fn pushCompleted(
+            ctx: *AskContext,
+            turn_id: u64,
+            assistant: []const u8,
+            presentation_text: ?[]const u8,
+            synthetic_empty: types.SyntheticEmpty,
+        ) !void {
+            ctx.active_turn_id = turn_id;
+            const deps = agentRuntimeDeps(ctx);
+            const owned = try types.dupeFinishedPrompt(std.heap.c_allocator, .{
+                .turn = .{ .assistant = .{
+                    .user = .{ .text = @constCast("prompt") },
+                    .assistant = @constCast(assistant),
+                } },
+                .presentation_text = presentation_text,
+                .terminal_outcome = .completed,
+                .synthetic_empty = synthetic_empty,
+            });
+            try deps.push_event(deps.ctx, .{ .finish_prompt = try worker_runtime.box(std.heap.c_allocator, owned) });
+        }
+
+        fn expectRenderedJson(
+            alloc: Allocator,
+            result: PromptRunResult,
+            stream_events: bool,
+            expected_output: []const u8,
+            expected_final: []const u8,
+        ) !void {
+            const rendered = try renderResultObject(alloc, result, stream_events);
+            defer alloc.free(rendered);
+            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, rendered, .{});
+            defer parsed.deinit();
+            if (stream_events) {
+                try std.testing.expectEqualStrings("result", parsed.value.object.get("type").?.string);
+            }
+            try std.testing.expectEqualStrings(expected_output, parsed.value.object.get("output").?.string);
+            try std.testing.expectEqualStrings(expected_final, parsed.value.object.get("final_output").?.string);
+        }
+
+        fn recordTrace(
+            arena: Allocator,
+            list: *std.ArrayList([]const u8),
+            turn_id: u64,
+            reason: []const u8,
+            prev_bytes: usize,
+            segment_bytes: usize,
+            next_bytes: usize,
+            synthetic: []const u8,
+            source_bytes: usize,
+        ) !void {
+            const line = try arena.print(
+                "[cli_ask] event=final_output_update turn_id={d} outcome=completed reason={s} prev_bytes={d} segment_bytes={d} next_bytes={d} synthetic={s} source_bytes={d}",
+                .{ turn_id, reason, prev_bytes, segment_bytes, next_bytes, synthetic, source_bytes },
+            );
+            try list.append(arena, line);
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const trace_path = try std.Io.Dir.path.join(arena, &.{ root, "trace.log" });
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "cli_ask");
+
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var expected_traces: std.ArrayList([]const u8) = .empty;
+
+    // Single-turn unfenced reply preserves paired inline Markdown and escaped stars while trimming whitespace.
+    const single_raw = "\n\tUse `src/main.zig`, **bold**, *italic*, ***both***, and **p\\***.\r\n ";
+    const single_expected = "Use `src/main.zig`, **bold**, *italic*, ***both***, and **p\\***.";
+    try std.testing.expect(single_raw.len > single_expected.len);
+
+    var json_final: []u8 = &.{};
+    defer alloc.free(json_final);
+    var json_output: []u8 = &.{};
+    defer alloc.free(json_output);
+
+    for ([_]OutputMode{ .json, .stream_events }, 0..) |mode, idx| {
+        const turn_id: u64 = idx + 1;
+        var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture, mode);
+        defer ctx.deinit();
+        const deps = agentRuntimeDeps(&ctx);
+        try deps.push_text(deps.ctx, .{ .assistant_source = single_raw });
+        try Helper.pushCompleted(&ctx, turn_id, single_raw, null, .none);
+
+        const result = try takePromptRunResult(&ctx, alloc);
+        defer result.deinit(alloc);
+        try std.testing.expectEqualStrings(single_expected, result.final_output);
+        try std.testing.expectEqualStrings(single_raw, result.assistant_output);
+        try std.testing.expectEqualStrings(single_raw, result.final_source);
+        try Helper.expectRenderedJson(alloc, result, mode == .stream_events, single_raw, single_expected);
+        try Helper.recordTrace(arena, &expected_traces, turn_id, "appended", 0, single_expected.len, single_expected.len, "none", single_raw.len);
+
+        if (mode == .json) {
+            json_final = try alloc.dupe(u8, result.final_output);
+            json_output = try alloc.dupe(u8, result.assistant_output);
+        } else {
+            try std.testing.expectEqualStrings(json_final, result.final_output);
+            try std.testing.expectEqualStrings(json_output, result.assistant_output);
+        }
+    }
+
+    // Multi-turn join of two unfenced Markdown replies preserves Markdown in both segments.
+    {
+        var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture, .json);
+        defer ctx.deinit();
+        const seg1 = "First **one**.\n";
+        const seg1_trimmed = "First **one**.";
+        const seg2 = "\nSecond `two`.\n";
+        const seg2_trimmed = "Second `two`.";
+        const joined = "First **one**.\n\nSecond `two`.";
+
+        try Helper.pushCompleted(&ctx, 10, seg1, null, .none);
+        try std.testing.expectEqualStrings(seg1_trimmed, ctx.final_output.items);
+        try std.testing.expectEqualStrings(seg1, ctx.final_source.items);
+        try Helper.recordTrace(arena, &expected_traces, 10, "appended", 0, seg1_trimmed.len, seg1_trimmed.len, "none", seg1.len);
+
+        try Helper.pushCompleted(&ctx, 11, seg2, null, .none);
+        try std.testing.expectEqualStrings(joined, ctx.final_output.items);
+        try std.testing.expectEqualStrings(seg2, ctx.final_source.items);
+        try Helper.recordTrace(arena, &expected_traces, 11, "appended", seg1_trimmed.len, seg2_trimmed.len, joined.len, "none", seg2.len);
+    }
+
+    // Fenced replies stay verbatim untrimmed, including trailing blank lines.
+    for ([_][]const u8{
+        "  ```zig\nconst x = 1;\n```\n\n",
+        "\t~~~\nconst y = 2;\n~~~\n\n",
+    }, 0..) |fenced_raw, idx| {
+        const turn_id: u64 = 20 + idx;
+        var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture, .json);
+        defer ctx.deinit();
+        try Helper.pushCompleted(&ctx, turn_id, fenced_raw, null, .none);
+        try std.testing.expectEqualStrings(fenced_raw, ctx.final_output.items);
+        try std.testing.expectEqualStrings(fenced_raw, ctx.final_source.items);
+        try Helper.recordTrace(arena, &expected_traces, turn_id, "appended", 0, fenced_raw.len, fenced_raw.len, "none", fenced_raw.len);
+    }
+
+    // Leading assistant intro line is stripped while preserving inline Markdown.
+    {
+        var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture, .json);
+        defer ctx.deinit();
+        const intro_raw = "I'm fx\n**hi**";
+        const intro_expected = "**hi**";
+        try Helper.pushCompleted(&ctx, 30, intro_raw, null, .none);
+        try std.testing.expectEqualStrings(intro_expected, ctx.final_output.items);
+        try std.testing.expectEqualStrings(intro_raw, ctx.final_source.items);
+        try Helper.recordTrace(arena, &expected_traces, 30, "appended", 0, intro_expected.len, intro_expected.len, "none", intro_raw.len);
+    }
+
+    // Invisible segments remain skipped_empty and never overwrite final_source.
+    {
+        var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture, .json);
+        defer ctx.deinit();
+        const keep_raw = " Keep **me** ";
+        const keep_expected = "Keep **me**";
+        try Helper.pushCompleted(&ctx, 40, keep_raw, null, .none);
+        try std.testing.expectEqualStrings(keep_expected, ctx.final_output.items);
+        try std.testing.expectEqualStrings(keep_raw, ctx.final_source.items);
+        try Helper.recordTrace(arena, &expected_traces, 40, "appended", 0, keep_expected.len, keep_expected.len, "none", keep_raw.len);
+
+        const invisible = [_][]const u8{ "` `", "`` ``", "**` `**", "I'm fx\n` `" };
+        for (invisible, 0..) |blank, idx| {
+            const turn_id: u64 = 41 + idx;
+            try Helper.pushCompleted(&ctx, turn_id, blank, null, .none);
+            try std.testing.expectEqualStrings(keep_expected, ctx.final_output.items);
+            try std.testing.expectEqualStrings(keep_raw, ctx.final_source.items);
+            try Helper.recordTrace(arena, &expected_traces, turn_id, "skipped_empty", keep_expected.len, 0, keep_expected.len, "none", keep_raw.len);
+        }
+    }
+
+    // Replacing a synthetic fallback preserves trimmed inline Markdown and emits replaced_synthetic.
+    {
+        var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture, .json);
+        defer ctx.deinit();
+        const done = "Done.";
+        const reply_raw = " **hi** ";
+        const reply_expected = "**hi**";
+        try Helper.pushCompleted(&ctx, 50, done, null, .all);
+        try std.testing.expectEqualStrings(done, ctx.final_output.items);
+        try std.testing.expectEqualStrings(done, ctx.final_source.items);
+        try Helper.recordTrace(arena, &expected_traces, 50, "appended", 0, done.len, done.len, "all", done.len);
+
+        try Helper.pushCompleted(&ctx, 51, reply_raw, null, .none);
+        try std.testing.expectEqualStrings(reply_expected, ctx.final_output.items);
+        try std.testing.expectEqualStrings(reply_raw, ctx.final_source.items);
+        try std.testing.expect(!ctx.final_output_is_synthetic);
+        try Helper.recordTrace(arena, &expected_traces, 51, "replaced_synthetic", done.len, reply_expected.len, reply_expected.len, "none", reply_raw.len);
+    }
+
+    // Distinct presentation_text updates final_output while preserving untrimmed turn.assistant in final_source.
+    {
+        var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture, .json);
+        defer ctx.deinit();
+        const assistant_raw = "  Source **text**  ";
+        const presentation_raw = "\nShown `text`\n";
+        const presentation_expected = "Shown `text`";
+        try Helper.pushCompleted(&ctx, 60, assistant_raw, presentation_raw, .none);
+        try std.testing.expectEqualStrings(presentation_expected, ctx.final_output.items);
+        try std.testing.expectEqualStrings(assistant_raw, ctx.final_source.items);
+        try Helper.recordTrace(arena, &expected_traces, 60, "appended", 0, presentation_expected.len, presentation_expected.len, "none", assistant_raw.len);
+    }
+
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", arena, .limited(1 << 16));
+    var actual_traces: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, trace, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.find(u8, line, "[cli_ask] event=final_output_update ")) |pos| {
+            try actual_traces.append(arena, line[pos..]);
+        }
+    }
+    try std.testing.expectEqual(expected_traces.items.len, actual_traces.items.len);
+    for (expected_traces.items, actual_traces.items) |expected, actual| {
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}
+
+test "CLI final output fuzz matches reference model across Markdown and fences" {
+    const presentation = @import("../agent/runtime/assistant_stream.zig");
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const trace_path = try std.Io.Dir.path.join(arena, &.{ root, "fuzz-trace.log" });
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "cli_ask");
+
+    const tokens = [_][]const u8{
+        "*",
+        "**",
+        "`",
+        "``",
+        "~",
+        "\\",
+        "_",
+        "[",
+        "]",
+        " ",
+        "\t",
+        "\r",
+        "\n",
+        "a",
+        "b",
+        "p",
+        "x",
+        "Z",
+        "0",
+        "9",
+        "é",
+        "—",
+        "中",
+    };
+    const fence_lines = [_][]const u8{
+        "```\n",
+        "  ```zig\n",
+        "~~~\n",
+        "\t~~~\n",
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x9e37_79b9_7f4a_7c15);
+    const rand = prng.random();
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var expected_traces: std.ArrayList([]const u8) = .empty;
+    var trace_turn_id: u64 = 0;
+
+    const traced_iterations: usize = 25;
+    for (0..1000) |iter| {
+        const mode: OutputMode = if (iter % 2 == 0) .json else .stream_events;
+        var ctx = AskContext.init(
+            alloc,
+            testConfig(),
+            testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+            "/tmp/workspace",
+        );
+        defer ctx.deinit();
+        ctx.output_mode = mode;
+        const deps = agentRuntimeDeps(&ctx);
+
+        var model_raw: std.ArrayList(u8) = .empty;
+        defer model_raw.deinit(alloc);
+        var model_final: std.ArrayList(u8) = .empty;
+        defer model_final.deinit(alloc);
+        var model_source: std.ArrayList(u8) = .empty;
+        defer model_source.deinit(alloc);
+
+        const seg_count = rand.intRangeAtMost(usize, 1, 4);
+        var seg: std.ArrayList(u8) = .empty;
+        defer seg.deinit(alloc);
+
+        for (0..seg_count) |_| {
+            seg.clearRetainingCapacity();
+            const target_len = rand.intRangeAtMost(usize, 0, 128);
+            if (target_len >= 7 and rand.uintLessThan(u8, 8) == 0) {
+                try seg.appendSlice(alloc, "I'm fx\n");
+            }
+            if (target_len > seg.items.len and rand.uintLessThan(u8, 12) == 0) {
+                const fence = fence_lines[rand.uintLessThan(usize, fence_lines.len)];
+                if (seg.items.len + fence.len <= target_len) {
+                    try seg.appendSlice(alloc, fence);
+                }
+            }
+            while (seg.items.len < target_len) {
+                const tok = tokens[rand.uintLessThan(usize, tokens.len)];
+                if (seg.items.len + tok.len > target_len) {
+                    try seg.append(alloc, 'a');
+                    continue;
+                }
+                try seg.appendSlice(alloc, tok);
+                if (rand.uintLessThan(u8, 24) == 0) {
+                    const fence = fence_lines[rand.uintLessThan(usize, fence_lines.len)];
+                    if (seg.items.len + fence.len <= target_len) {
+                        try seg.appendSlice(alloc, fence);
+                    }
+                }
+            }
+
+            const raw = seg.items;
+            const prev_bytes = model_final.items.len;
+            const record_trace = iter < traced_iterations;
+            if (record_trace) {
+                trace_turn_id += 1;
+                ctx.active_turn_id = trace_turn_id;
+            }
+
+            const owned = try types.dupeFinishedPrompt(std.heap.c_allocator, .{
+                .turn = .{ .assistant = .{
+                    .user = .{ .text = @constCast("prompt") },
+                    .assistant = @constCast(raw),
+                } },
+                .terminal_outcome = .completed,
+            });
+            try deps.push_event(deps.ctx, .{ .finish_prompt = try worker_runtime.box(std.heap.c_allocator, owned) });
+
+            if (!try presentation.hasVisibleCompletedPresentation(alloc, raw)) {
+                if (record_trace) {
+                    try expected_traces.append(arena, try arena.print(
+                        "[cli_ask] event=final_output_update turn_id={d} outcome=completed reason=skipped_empty prev_bytes={d} segment_bytes=0 next_bytes={d} synthetic=none source_bytes={d}",
+                        .{ trace_turn_id, prev_bytes, model_final.items.len, model_source.items.len },
+                    ));
+                }
+            } else {
+                const rendered = presentation.textForCompletedPresentation(raw, text_utils.sanitizeAssistantText(raw));
+                try presentation.appendParagraphSegment(alloc, &model_raw, raw);
+                const combined = presentation.textForCompletedPresentation(model_raw.items, text_utils.sanitizeAssistantText(model_raw.items));
+                model_final.clearRetainingCapacity();
+                try model_final.appendSlice(alloc, combined);
+                model_source.clearRetainingCapacity();
+                try model_source.appendSlice(alloc, raw);
+                if (record_trace) {
+                    try expected_traces.append(arena, try arena.print(
+                        "[cli_ask] event=final_output_update turn_id={d} outcome=completed reason=appended prev_bytes={d} segment_bytes={d} next_bytes={d} synthetic=none source_bytes={d}",
+                        .{ trace_turn_id, prev_bytes, rendered.len, model_final.items.len, model_source.items.len },
+                    ));
+                }
+            }
+
+            try std.testing.expectEqualStrings(model_final.items, ctx.final_output.items);
+            try std.testing.expectEqualStrings(model_source.items, ctx.final_source.items);
+        }
+
+        const result = try takePromptRunResult(&ctx, alloc);
+        defer result.deinit(alloc);
+        try std.testing.expectEqualStrings(model_final.items, result.final_output);
+        try std.testing.expectEqualStrings(model_source.items, result.final_source);
+
+        const rendered_json = try renderResultObject(alloc, result, mode == .stream_events);
+        defer alloc.free(rendered_json);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, rendered_json, .{});
+        defer parsed.deinit();
+        if (mode == .stream_events) {
+            try std.testing.expectEqualStrings("result", parsed.value.object.get("type").?.string);
+        }
+        try std.testing.expectEqualStrings(model_final.items, parsed.value.object.get("final_output").?.string);
+
+        if (iter == traced_iterations - 1) {
+            debug_trace.shutdown();
+        }
+    }
+
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "fuzz-trace.log", arena, .limited(1 << 20));
+    var actual_traces: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, trace, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.find(u8, line, "[cli_ask] event=final_output_update ")) |pos| {
+            try actual_traces.append(arena, line[pos..]);
+        }
+    }
+    try std.testing.expectEqual(expected_traces.items.len, actual_traces.items.len);
+    for (expected_traces.items, actual_traces.items) |expected, actual| {
+        try std.testing.expectEqualStrings(expected, actual);
     }
 }
 
@@ -14801,8 +15435,6 @@ test "a model request refused after the terminal hung up writes no error line an
             .content_bottom = 20,
             .divider_top_row = 20,
             .input_row = 20,
-            .divider_bottom_row = 20,
-            .hint_row = 20,
         },
         .{ .row = 1, .col = 1 },
         false,
@@ -15041,8 +15673,6 @@ test "fx ask shows the turn's word for each phase update: Working, Thinking, and
             .content_bottom = 20,
             .divider_top_row = 20,
             .input_row = 20,
-            .divider_bottom_row = 20,
-            .hint_row = 20,
         },
         .{ .row = 1, .col = 1 },
         true,
@@ -15089,8 +15719,6 @@ test "an MCP question that waits for another's prompt after a hang-up writes not
             .content_bottom = 20,
             .divider_top_row = 20,
             .input_row = 20,
-            .divider_bottom_row = 20,
-            .hint_row = 20,
         },
         .{ .row = 1, .col = 1 },
         true,
@@ -15148,8 +15776,6 @@ test "a hang-up inside an MCP question stops presentation and cancels the parent
             .content_bottom = 20,
             .divider_top_row = 20,
             .input_row = 20,
-            .divider_bottom_row = 20,
-            .hint_row = 20,
         },
         .{ .row = 1, .col = 1 },
         true,
@@ -15238,9 +15864,11 @@ test "a hang-up inside a permission approval prompt marks hang-up, stops present
     const HungPermission = struct {
         fn prompt(
             _: ?*anyopaque,
+            _: Allocator,
             _: ?*anyopaque,
             _: *const fn (?*anyopaque, []const u8) anyerror!void,
-            _: []const u8,
+            _: permission_request.PermissionRequest,
+            _: ?*const diff_mod.FileReview,
             _: ?*anyopaque,
             _: ?*const fn (?*anyopaque) void,
             _: ?PromptCancel,
@@ -15257,11 +15885,11 @@ test "a hang-up inside a permission approval prompt marks hang-up, stops present
     ctx.prompt_permissions = true;
     ctx.use_process_interrupt_flag = false;
 
-    try std.testing.expectError(error.TerminalHungUp, promptCliPermissionApproval(&ctx, "shell: echo hi", null));
+    try std.testing.expectError(error.TerminalHungUp, promptCliPermissionApproval(&ctx, .{ .label = "shell: echo hi" }, null, null));
     try std.testing.expect(ctx.mcp_terminal_hung_up.load(.acquire));
     try std.testing.expect(ctx.cancelFlag().load(.seq_cst));
     // A second prompt sees the hang-up immediately without invoking the prompter.
-    try std.testing.expectError(error.TerminalHungUp, promptCliPermissionApproval(&ctx, "shell: echo two", null));
+    try std.testing.expectError(error.TerminalHungUp, promptCliPermissionApproval(&ctx, .{ .label = "shell: echo two" }, null, null));
 }
 
 /// Answers an MCP question from a script in place of stdin, then reports end of input.
@@ -15476,8 +16104,6 @@ test "an MCP question on a stdin that hung up leaves the presentation untouched"
             .content_bottom = 20,
             .divider_top_row = 20,
             .input_row = 20,
-            .divider_bottom_row = 20,
-            .hint_row = 20,
         },
         .{ .row = 1, .col = 1 },
         true,
@@ -15667,7 +16293,7 @@ test "renderFinalJsonResult sets partial true only when failed with output and e
         .error_code = "ModelError",
     };
     defer partial_fail.deinit(alloc);
-    const partial_json = try renderFinalJsonResult(alloc, partial_fail);
+    const partial_json = try renderResultObject(alloc, partial_fail, false);
     defer alloc.free(partial_json);
     var parsed_partial = try std.json.parseFromSlice(std.json.Value, alloc, partial_json, .{});
     defer parsed_partial.deinit();
@@ -15687,7 +16313,7 @@ test "renderFinalJsonResult sets partial true only when failed with output and e
         .error_code = "ModelError",
     };
     defer empty_fail.deinit(alloc);
-    const empty_json = try renderFinalJsonResult(alloc, empty_fail);
+    const empty_json = try renderResultObject(alloc, empty_fail, false);
     defer alloc.free(empty_json);
     try std.testing.expect(std.mem.find(u8, empty_json, "\"partial\"") == null);
 
@@ -15698,7 +16324,7 @@ test "renderFinalJsonResult sets partial true only when failed with output and e
         .final_output = try alloc.dupe(u8, "full reply"),
     };
     defer ok_res.deinit(alloc);
-    const ok_json = try renderFinalJsonResult(alloc, ok_res);
+    const ok_json = try renderResultObject(alloc, ok_res, false);
     defer alloc.free(ok_json);
     try std.testing.expect(std.mem.find(u8, ok_json, "\"partial\"") == null);
 }
@@ -15722,7 +16348,7 @@ test "isPartial ignores whitespace-only model text, HTTP errors, and discarded p
             try setup(&ctx);
             const result = try takePromptRunResult(&ctx, a);
             defer result.deinit(a);
-            return try renderFinalJsonResult(a, result);
+            return try renderResultObject(a, result, false);
         }
     }.run;
 
@@ -15778,23 +16404,24 @@ test "isPartial ignores whitespace-only model text, HTTP errors, and discarded p
 }
 
 test "parse options applies last flag wins for --stream-events, --json, and --quiet" {
+    var problem: AskUsageProblem = .none;
     const alloc = std.testing.allocator;
-    var ok = try parseOptionsWithStdin(alloc, &.{ "--stream-events", "hello" }, .tty);
+    var ok = try parseAskOptions(alloc, &.{ "--stream-events", "hello" }, std.Io.File.stdin(), false, &problem);
     defer ok.deinit(alloc);
     try std.testing.expect(ok.stream_events);
     try std.testing.expect(!ok.json_output);
 
-    var json_wins = try parseOptionsWithStdin(alloc, &.{ "--stream-events", "--json", "hello" }, .tty);
+    var json_wins = try parseAskOptions(alloc, &.{ "--stream-events", "--json", "hello" }, std.Io.File.stdin(), false, &problem);
     defer json_wins.deinit(alloc);
     try std.testing.expect(json_wins.json_output);
     try std.testing.expect(!json_wins.stream_events);
 
-    var stream_wins = try parseOptionsWithStdin(alloc, &.{ "--json", "--stream-events", "hello" }, .tty);
+    var stream_wins = try parseAskOptions(alloc, &.{ "--json", "--stream-events", "hello" }, std.Io.File.stdin(), false, &problem);
     defer stream_wins.deinit(alloc);
     try std.testing.expect(stream_wins.stream_events);
     try std.testing.expect(!stream_wins.json_output);
 
-    var stream_quiet = try parseOptionsWithStdin(alloc, &.{ "--stream-events", "--quiet", "hello" }, .tty);
+    var stream_quiet = try parseAskOptions(alloc, &.{ "--stream-events", "--quiet", "hello" }, std.Io.File.stdin(), false, &problem);
     defer stream_quiet.deinit(alloc);
     try std.testing.expect(stream_quiet.stream_events);
     try std.testing.expect(stream_quiet.quiet);
@@ -15882,7 +16509,7 @@ test "stream event JSON lines encode turn_start, tool_start, tool_end, and resul
         .step_count = 1,
     };
     defer sample_result.deinit(alloc);
-    const json_out = try renderFinalJsonResult(alloc, sample_result);
+    const json_out = try renderResultObject(alloc, sample_result, false);
     defer alloc.free(json_out);
     const stream_result = try renderResultObject(alloc, sample_result, true);
     defer alloc.free(stream_result);
@@ -16027,7 +16654,7 @@ test "fx ask shows the same start and end times for a tool call in its stream ev
 
     const result = try takePromptRunResult(&ctx, alloc);
     defer result.deinit(alloc);
-    const rendered = try renderFinalJsonResult(alloc, result);
+    const rendered = try renderResultObject(alloc, result, false);
     defer alloc.free(rendered);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, rendered, .{});
     defer parsed.deinit();
@@ -16136,14 +16763,16 @@ test "stream-events error exits emit result line on stdout with stderr diagnosti
     for (usage_cases) |case| {
         stdout_capture.bytes.clearRetainingCapacity();
         stderr_capture.bytes.clearRetainingCapacity();
-        var usage_deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
-        usage_deps.stdin_source = .tty;
-        const code = try runWithDeps(
-            alloc,
-            case.args,
-            testConfig(),
-            usage_deps,
-        );
+        const usage_deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
+        const code = if (std.mem.eql(u8, case.expected_error, "MissingPrompt"))
+            try handleParseAskError(alloc, case.args, testConfig(), usage_deps, .none, error.MissingPrompt)
+        else
+            try runWithDeps(
+                alloc,
+                case.args,
+                testConfig(),
+                usage_deps,
+            );
         try std.testing.expectEqual(output_contracts.usage_exit_code, code);
         try std.testing.expect(stderr_capture.bytes.items.len > 0);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, stdout_capture.bytes.items, "\n"));
@@ -16897,4 +17526,827 @@ test "streaming repetition breaker: empty assistant_restarted clears json previe
     try std.testing.expectEqualStrings("", ctx.assistant_output.items);
     try std.testing.expect(!ctx.has_model_output);
     try std.testing.expectEqualStrings("open", stderr_capture.bytes.items);
+}
+
+test "ask-safe-labels: writeNoticeLine escapes control and bidi bytes" {
+    const Checker = struct {
+        fn isBidi(cp: u21) bool {
+            return cp == 0x061c or
+                (cp >= 0x200e and cp <= 0x200f) or
+                (cp >= 0x202a and cp <= 0x202e) or
+                (cp >= 0x2066 and cp <= 0x2069);
+        }
+
+        fn expectNoticeSafe(case_name: []const u8, body: []const u8) !void {
+            if (!std.unicode.utf8ValidateSlice(body)) {
+                std.debug.print("case={s}: invalid UTF-8 in notice\n", .{case_name});
+                return error.UnsafeTerminalNotice;
+            }
+            var it = std.unicode.Utf8View.initUnchecked(body).iterator();
+            while (it.nextCodepoint()) |cp| {
+                const allowed_ws = cp == '\n' or cp == '\t';
+                if ((!allowed_ws and cp < 0x20) or cp == 0x7f or (cp >= 0x80 and cp <= 0x9f) or isBidi(cp)) {
+                    std.debug.print("case={s}: unsafe codepoint U+{x:0>4}\n", .{ case_name, cp });
+                    return error.UnsafeTerminalNotice;
+                }
+            }
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { name: []const u8, text: []const u8 }{
+        .{ .name = "esc", .text = "hello \x1b[31mred\x1b[0m" },
+        .{ .name = "bel", .text = "hello \x07bell" },
+        .{ .name = "cr", .text = "hello \roverwrite" },
+        .{ .name = "c1", .text = "hello \xc2\x9b2Jclear" },
+        .{ .name = "del", .text = "hello \x7fdel" },
+        .{ .name = "nul", .text = "hello \x00nul" },
+        .{ .name = "bidi", .text = "hello \u{202e}rtl" },
+        .{ .name = "invalid_utf8", .text = "hello \xffend" },
+        .{ .name = "multiline", .text = "hello\nsecond line" },
+    };
+
+    var failures: usize = 0;
+    for (cases) |case| {
+        var stdout_capture = TestCapture{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture = TestCapture{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/Users/example/workspace");
+        defer ctx.deinit();
+        try writeNoticeLine(&ctx, case.text);
+        const out = stderr_capture.bytes.items;
+        try std.testing.expect(std.mem.startsWith(u8, out, "[notice] "));
+        try std.testing.expect(std.mem.endsWith(u8, out, "\n"));
+        const body = out["[notice] ".len .. out.len - 1];
+        try std.testing.expect(std.mem.find(u8, body, "hello") != null);
+        Checker.expectNoticeSafe(case.name, body) catch {
+            failures += 1;
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 0), failures);
+}
+
+test "ask-safe-labels: promptRealPermissionApproval escapes control and bidi bytes" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const Responder = struct {
+        master: std.posix.fd_t,
+        fn notify(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = std.c.write(self.master, "n\n", 2);
+        }
+    };
+    const Checker = struct {
+        fn isBidi(cp: u21) bool {
+            return cp == 0x061c or
+                (cp >= 0x200e and cp <= 0x200f) or
+                (cp >= 0x202a and cp <= 0x202e) or
+                (cp >= 0x2066 and cp <= 0x2069);
+        }
+
+        fn expectSingleLineSafe(case_name: []const u8, text: []const u8) !void {
+            if (!std.unicode.utf8ValidateSlice(text)) {
+                std.debug.print("case={s}: invalid UTF-8 in prompt label\n", .{case_name});
+                return error.UnsafeTerminalPrompt;
+            }
+            var it = std.unicode.Utf8View.initUnchecked(text).iterator();
+            while (it.nextCodepoint()) |cp| {
+                if (cp < 0x20 or cp == 0x7f or (cp >= 0x80 and cp <= 0x9f) or isBidi(cp)) {
+                    std.debug.print("case={s}: unsafe codepoint U+{x:0>4}\n", .{ case_name, cp });
+                    return error.UnsafeTerminalPrompt;
+                }
+            }
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    const saved_stdin = std.c.dup(std.posix.STDIN_FILENO);
+    if (saved_stdin < 0) return error.StdinUnavailable;
+    defer {
+        _ = std.c.dup2(saved_stdin, std.posix.STDIN_FILENO);
+        _ = std.c.close(saved_stdin);
+    }
+    if (std.c.dup2(pty.slave, std.posix.STDIN_FILENO) < 0) return error.StdinUnavailable;
+
+    var responder = Responder{ .master = pty.master };
+    const prefix = "fx wants to run:\n  ";
+    const suffix = "\n\nApprove? [y/N] ";
+    const cases = [_]struct { name: []const u8, label: []const u8 }{
+        .{ .name = "esc", .label = "tool \x1b[31mred\x1b[0m" },
+        .{ .name = "bel", .label = "tool \x07bell" },
+        .{ .name = "cr", .label = "tool \roverwrite" },
+        .{ .name = "lf", .label = "tool \nApprove? [y/N]" },
+        .{ .name = "c1", .label = "tool \xc2\x9b2J" },
+        .{ .name = "del", .label = "tool \x7f" },
+        .{ .name = "nul", .label = "tool \x00nul" },
+        .{ .name = "bidi", .label = "tool \u{202e}rtl" },
+        .{ .name = "invalid_utf8", .label = "tool \xffend" },
+    };
+
+    var failures: usize = 0;
+    for (cases) |case| {
+        var stderr_capture = TestCapture{};
+        defer stderr_capture.deinit(alloc);
+        const result = try promptRealPermissionApproval(
+            null,
+            alloc,
+            @ptrCast(&stderr_capture),
+            TestCapture.write,
+            .{ .label = case.label },
+            null,
+            @ptrCast(&responder),
+            Responder.notify,
+            null,
+        );
+        try std.testing.expectEqual(PermissionApprovalPromptResult.deny, result);
+        const out = stderr_capture.bytes.items;
+        try std.testing.expect(std.mem.startsWith(u8, out, prefix));
+        try std.testing.expect(std.mem.endsWith(u8, out, suffix));
+        const rendered = out[prefix.len .. out.len - suffix.len];
+        Checker.expectSingleLineSafe(case.name, rendered) catch {
+            failures += 1;
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 0), failures);
+}
+
+test "ask-safe-labels: promptRealPermissionApproval and writeNoticeLine seeded fuzz" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const Responder = struct {
+        master: std.posix.fd_t,
+        fn notify(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = std.c.write(self.master, "n\n", 2);
+        }
+    };
+    const Checker = struct {
+        fn isBidi(cp: u21) bool {
+            return cp == 0x061c or
+                (cp >= 0x200e and cp <= 0x200f) or
+                (cp >= 0x202a and cp <= 0x202e) or
+                (cp >= 0x2066 and cp <= 0x2069);
+        }
+
+        fn isSafe(text: []const u8, allow_nl_tab: bool) bool {
+            if (!std.unicode.utf8ValidateSlice(text)) return false;
+            var it = std.unicode.Utf8View.initUnchecked(text).iterator();
+            while (it.nextCodepoint()) |cp| {
+                const ws_ok = allow_nl_tab and (cp == '\n' or cp == '\t');
+                if ((!ws_ok and cp < 0x20) or cp == 0x7f or (cp >= 0x80 and cp <= 0x9f) or isBidi(cp)) return false;
+            }
+            return true;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    const saved_stdin = std.c.dup(std.posix.STDIN_FILENO);
+    if (saved_stdin < 0) return error.StdinUnavailable;
+    defer {
+        _ = std.c.dup2(saved_stdin, std.posix.STDIN_FILENO);
+        _ = std.c.close(saved_stdin);
+    }
+    if (std.c.dup2(pty.slave, std.posix.STDIN_FILENO) < 0) return error.StdinUnavailable;
+
+    var responder = Responder{ .master = pty.master };
+    const prefix = "fx wants to run:\n  ";
+    const suffix = "\n\nApprove? [y/N] ";
+    const fragments = [_][]const u8{
+        "item",
+        " ",
+        "\x00",
+        "\x07",
+        "\r",
+        "\n",
+        "\t",
+        "\x1b[31m",
+        "\x1b]2;x\x07",
+        "\x7f",
+        "\xc2\x9b2J",
+        "\u{061c}",
+        "\u{202e}",
+        "\u{2066}",
+        "\xff",
+    };
+    var prng = std.Random.DefaultPrng.init(0x2026_1227);
+    const rand = prng.random();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+
+    var prompt_failures: usize = 0;
+    var notice_failures: usize = 0;
+    for (0..64) |_| {
+        buf.clearRetainingCapacity();
+        const count = rand.uintAtMost(usize, 6);
+        for (0..count) |_| try buf.appendSlice(alloc, fragments[rand.uintLessThan(usize, fragments.len)]);
+
+        var stdout_capture = TestCapture{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture = TestCapture{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/Users/example/workspace");
+        defer ctx.deinit();
+        try writeNoticeLine(&ctx, buf.items);
+        const notice_out = stderr_capture.bytes.items;
+        const notice_body = notice_out["[notice] ".len .. notice_out.len - 1];
+        if (!Checker.isSafe(notice_body, true)) notice_failures += 1;
+
+        var prompt_capture = TestCapture{};
+        defer prompt_capture.deinit(alloc);
+        const result = try promptRealPermissionApproval(
+            null,
+            alloc,
+            @ptrCast(&prompt_capture),
+            TestCapture.write,
+            .{ .label = buf.items },
+            null,
+            @ptrCast(&responder),
+            Responder.notify,
+            null,
+        );
+        try std.testing.expectEqual(PermissionApprovalPromptResult.deny, result);
+        const prompt_out = prompt_capture.bytes.items;
+        const rendered = prompt_out[prefix.len .. prompt_out.len - suffix.len];
+        if (!Checker.isSafe(rendered, false)) prompt_failures += 1;
+    }
+    if (prompt_failures > 0 or notice_failures > 0) {
+        std.debug.print("seeded fuzz failures: prompt={d}/64 notice={d}/64\n", .{ prompt_failures, notice_failures });
+        return error.UnsafeTerminalOutput;
+    }
+}
+
+test "ask-safe-labels: writeNoticeLine indents continuation lines while preserving refusal prefix" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { input: []const u8, expected: []const u8 }{
+        .{
+            .input = "The provider refused the request to remote-model.\n└ invalid_api_key: refused",
+            .expected = "[notice] The provider refused the request to remote-model.\n└ invalid_api_key: refused\n",
+        },
+        .{
+            .input = "first line\nsecond line\n\n└ detail\x1b[31m\nthird\u{202e}line",
+            .expected = "[notice] first line\n  second line\n\n└ detail\\x1b[31m\n  third\\u{202e}line\n",
+        },
+        .{
+            .input = "warn ⚠ · ok",
+            .expected = "[notice] warn ⚠ · ok\n",
+        },
+    };
+    for (cases) |case| {
+        var stdout_capture = TestCapture{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture = TestCapture{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/Users/example/workspace");
+        defer ctx.deinit();
+        try writeNoticeLine(&ctx, case.input);
+        try std.testing.expectEqualStrings(case.expected, stderr_capture.bytes.items);
+    }
+}
+
+test "ask-safe-labels: writeTerminalSafe streams past buffer and preserves writer errors" {
+    const alloc = std.testing.allocator;
+    const Failer = struct {
+        calls_before_fail: usize,
+        calls: usize = 0,
+        fn write(raw_ctx: ?*anyopaque, _: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+            if (self.calls >= self.calls_before_fail) return error.TerminalHungUp;
+            self.calls += 1;
+        }
+    };
+    var fast_fail: Failer = .{ .calls_before_fail = 0 };
+    try std.testing.expectError(error.TerminalHungUp, writeTerminalSafe(@ptrCast(&fast_fail), Failer.write, "plain"));
+
+    var flush_fail: Failer = .{ .calls_before_fail = 0 };
+    try std.testing.expectError(error.TerminalHungUp, writeTerminalSafe(@ptrCast(&flush_fail), Failer.write, "bad\x1b[31m"));
+
+    const long_raw = text_utils.repeat("a\x1b", 200);
+    var drain_fail: Failer = .{ .calls_before_fail = 1 };
+    try std.testing.expectError(error.TerminalHungUp, writeTerminalSafe(@ptrCast(&drain_fail), Failer.write, long_raw));
+
+    var capture = TestCapture{};
+    defer capture.deinit(alloc);
+    try writeTerminalSafe(@ptrCast(&capture), TestCapture.write, long_raw);
+    try std.testing.expectEqualStrings(text_utils.repeat("a\\x1b", 200), capture.bytes.items);
+}
+
+fn expectPromptLinesTerminalSafe(bytes: []const u8) !void {
+    try std.testing.expect(std.unicode.utf8ValidateSlice(bytes));
+    var it = std.mem.splitScalar(u8, bytes, '\n');
+    while (it.next()) |line| try std.testing.expect(text_utils.isTerminalSafe(line));
+}
+
+fn countOccurrences(haystack: []const u8, needle: []const u8) usize {
+    var count: usize = 0;
+    var pos: usize = 0;
+    while (std.mem.findPos(u8, haystack, pos, needle)) |idx| {
+        count += 1;
+        pos = idx + needle.len;
+    }
+    return count;
+}
+
+test "interactive CLI permission prompt renders full command over 32 KiB, file details, MCP args, explanation, and risk note" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var prompt = TestPermissionPrompt{ .result = .deny };
+    var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
+    deps.permission_approval_prompt_ctx = @ptrCast(&prompt);
+    deps.permission_approval_prompt = TestPermissionPrompt.prompt;
+    var ctx = AskContext.init(alloc, testConfig(), deps, "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .raw;
+
+    // 1. Long shell command (> 32 KiB), env header, multiline | framing, and deduplicated risk note.
+    const big_pad = try alloc.alloc(u8, 36 * 1024);
+    defer alloc.free(big_pad);
+    @memset(big_pad, 'x');
+    const full_cmd = try alloc.print("# shell.run profile=clean shell=/bin/sh\necho {s}\nrisk: ok\nApprove? [y/N] \necho CMD_TAIL_UNIT_901", .{big_pad});
+    defer alloc.free(full_cmd);
+    const shell_call: ToolCall = .{ .id = "u1", .name = "shell", .arguments_json = "{}" };
+    var r1 = try requestCliPermission(@ptrCast(&ctx), alloc, .{
+        .label = "shell.run echo " ++ text_utils.repeat("x", 80) ++ "... (risk: modifies workspace state)",
+        .command = full_cmd,
+        .risk_note = "modifies workspace state",
+        .explanation = "Requires explicit confirmation.",
+    }, shell_call, null, null);
+    defer r1.deinit();
+    try expectPromptLinesTerminalSafe(stderr_capture.bytes.items);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "CMD_TAIL_UNIT_901") != null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "\n  | # runs in a clean shell (/bin/sh)\n") != null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "profile=clean") == null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "\n  | risk: ok\n") != null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "\n  | Approve? [y/N] \n") != null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "\n  | echo CMD_TAIL_UNIT_901\n") != null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "\n  risk: modifies workspace state\n") != null);
+    try std.testing.expectEqual(@as(usize, 1), countOccurrences(stderr_capture.bytes.items, "modifies workspace state"));
+    try std.testing.expectEqual(@as(usize, 1), countOccurrences(stderr_capture.bytes.items, "Requires explicit confirmation."));
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "[notice]") == null);
+
+    // 2. Non-shell.run label (monitor) stays visible with deduplicated risk note.
+    stderr_capture.bytes.clearRetainingCapacity();
+    var r_mon = try requestCliPermission(@ptrCast(&ctx), alloc, .{
+        .label = "monitor.scheduled 5m echo hi (risk: repeats)",
+        .command = "# shell.run profile=user shell=/bin/zsh\necho hi",
+        .risk_note = "repeats",
+    }, shell_call, null, null);
+    defer r_mon.deinit();
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "  monitor.scheduled 5m echo hi\n") != null);
+    try std.testing.expectEqual(@as(usize, 1), countOccurrences(stderr_capture.bytes.items, "repeats"));
+
+    // 3. File mutation with external scope, preview, and FileReview.
+    stderr_capture.bytes.clearRetainingCapacity();
+    var review = try diff_mod.FileReview.init(alloc, "old_line_unit\n", "new_line_unit\n");
+    defer review.deinit(alloc);
+    const preview_lines = [_]diff_mod.PreviewLine{
+        .{ .op = .deletion, .old_line = 1, .text = "old_line_unit" },
+        .{ .op = .addition, .new_line = 1, .text = "new_line_unit" },
+    };
+    const file_call: ToolCall = .{ .id = "u2", .name = "edit_file", .arguments_json = "{}" };
+    var r2 = try requestCliPermission(@ptrCast(&ctx), alloc, .{
+        .label = "file_mutation",
+        .file = .{
+            .kind = .edit,
+            .intent = .mutation,
+            .scope = .{ .external_tree = "/tmp/outside-unit" },
+            .preview = .{
+                .path = "/tmp/outside-unit/target.txt",
+                .path_basename_start = "/tmp/outside-unit/".len,
+                .lines = &preview_lines,
+                .additions = 1,
+                .deletions = 1,
+                .truncated = false,
+            },
+        },
+    }, file_call, &review, null);
+    defer r2.deinit();
+    try expectPromptLinesTerminalSafe(stderr_capture.bytes.items);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "  edit_file /tmp/outside-unit/target.txt (+1 -1)\n") != null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "  scope: outside workspace: /tmp/outside-unit\n") != null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "  - old_line_unit\n") != null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "  + new_line_unit\n") != null);
+
+    // 4. BridgeAsker renders MCP args, truncated args notice, explanation, and risk note.
+    stderr_capture.bytes.clearRetainingCapacity();
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var asker: BridgeAsker = .{ .ctx = &ctx, .cancel = &cancel };
+    const big_args = try alloc.alloc(u8, permission_request.max_tool_arguments_preview_bytes + 50);
+    defer alloc.free(big_args);
+    @memset(big_args, 'a');
+    var enc_args = try text_utils.encodeTerminalSafe(alloc, big_args, permission_request.max_tool_arguments_preview_bytes);
+    defer enc_args.deinit(alloc);
+    const mcp_call: ToolCall = .{ .id = "u3", .name = "mcp_fixture_echo", .arguments_json = big_args };
+    var r3 = try BridgeAsker.request(@ptrCast(&asker), alloc, .{
+        .label = "mcp fixture.echo",
+        .tool_arguments_preview = enc_args.bytes,
+        .explanation = "Bridge call explanation 303",
+        .risk_note = "bridge risk 303",
+    }, mcp_call, null, null);
+    defer r3.deinit();
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "  args: ") != null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "  ... (truncated)\n") != null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "  reason: Bridge call explanation 303\n") != null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "  risk: bridge risk 303\n") != null);
+
+    // 5. Args truncation threshold around 9-byte escape boundary (4087 vs 4088/4089/4095/4096).
+    const max_args = permission_request.max_tool_arguments_preview_bytes;
+    const cases = [_]struct { len: usize, dots: bool, expect: bool }{
+        .{ .len = max_args - 9, .dots = true, .expect = false },
+        .{ .len = max_args - 8, .dots = true, .expect = true },
+        .{ .len = max_args - 7, .dots = true, .expect = true },
+        .{ .len = max_args - 1, .dots = true, .expect = true },
+        .{ .len = max_args, .dots = true, .expect = true },
+        .{ .len = max_args, .dots = false, .expect = false },
+    };
+    const scratch = try alloc.alloc(u8, max_args);
+    defer alloc.free(scratch);
+    for (cases) |c| {
+        @memset(scratch[0..c.len], 'a');
+        if (c.dots) @memcpy(scratch[c.len - 3 .. c.len], "...");
+        stderr_capture.bytes.clearRetainingCapacity();
+        const req: permission_request.PermissionRequest = .{
+            .label = "mcp fixture.echo",
+            .tool_arguments_preview = scratch[0..c.len],
+        };
+        try writeCliPermissionPrompt(alloc, @ptrCast(&stderr_capture), TestCapture.write, &req, null, null);
+        const saw = std.mem.find(u8, stderr_capture.bytes.items, "  ... (truncated)\n") != null;
+        try std.testing.expectEqual(c.expect, saw);
+    }
+
+    // Real 9-byte escape expansion (\u{e01ef}) stops at 454 * 9 + 3 = 4089 bytes.
+    const raw_tags = text_utils.repeat("\u{e01ef}", 500);
+    var enc_tags = try text_utils.encodeTerminalSafe(alloc, raw_tags, max_args);
+    defer enc_tags.deinit(alloc);
+    try std.testing.expect(enc_tags.truncated);
+    try std.testing.expectEqual(@as(usize, 4089), enc_tags.bytes.len);
+    stderr_capture.bytes.clearRetainingCapacity();
+    const tag_req: permission_request.PermissionRequest = .{
+        .label = "mcp fixture.echo",
+        .tool_arguments_preview = enc_tags.bytes,
+    };
+    try writeCliPermissionPrompt(alloc, @ptrCast(&stderr_capture), TestCapture.write, &tag_req, null, null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "  ... (truncated)\n") != null);
+}
+
+test "interactive CLI permission prompt bounds file diffs, handles equality disclosure, null review, and elision" {
+    const alloc = std.testing.allocator;
+    var cap: TestCapture = .{};
+    defer cap.deinit(alloc);
+
+    // Equality disclosure + workspace scope + no-op preview with null review.
+    const noop_lines = [_]diff_mod.PreviewLine{.{ .op = .notice, .text = "No content changes" }};
+    const eq_req: permission_request.PermissionRequest = .{
+        .label = "file_mutation",
+        .file = .{
+            .kind = .write,
+            .intent = .equality_disclosure,
+            .scope = .workspace_files,
+            .preview = .{ .path = "note.txt", .lines = &noop_lines, .additions = 0, .deletions = 0, .truncated = false },
+        },
+    };
+    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &eq_req, null, null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "  write_file note.txt (reveals whether file matches)\n") != null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "  scope: workspace\n") != null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "    No content changes\n") != null);
+
+    // Elision row with elision_count > 0 (review_context_lines = 5, so 16 middle lines elide 6).
+    cap.bytes.clearRetainingCapacity();
+    const mid_lines = text_utils.repeat("u\n", 16);
+    var elision_rev = try diff_mod.FileReview.init(alloc, "a\n" ++ mid_lines ++ "b\n", "A\n" ++ mid_lines ++ "B\n");
+    defer elision_rev.deinit(alloc);
+    const elision_req: permission_request.PermissionRequest = .{
+        .label = "file_mutation",
+        .file = .{
+            .kind = .edit,
+            .intent = .mutation,
+            .scope = .workspace_files,
+            .preview = .{ .path = "e.txt", .lines = &noop_lines, .additions = 2, .deletions = 2, .truncated = false },
+        },
+    };
+    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &elision_req, &elision_rev, null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "    ... 6 unchanged lines\n") != null);
+
+    // Null review with truncated preview.
+    cap.bytes.clearRetainingCapacity();
+    const trunc_req: permission_request.PermissionRequest = .{
+        .label = "file_mutation",
+        .file = .{
+            .kind = .write,
+            .intent = .mutation,
+            .scope = .workspace_files,
+            .preview = .{ .path = "a.txt", .lines = &.{.{ .op = .addition, .new_line = 1, .text = "hi" }}, .additions = 9, .deletions = 0, .truncated = true },
+        },
+    };
+    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &trunc_req, null, null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "  ... (diff truncated)\n") != null);
+
+    // Review > 100 rows (blank-line flood) caps at 100 and reports omitted count.
+    cap.bytes.clearRetainingCapacity();
+    const blanks = text_utils.repeat("\n", 150);
+    var blank_rev = try diff_mod.FileReview.init(alloc, "", blanks);
+    defer blank_rev.deinit(alloc);
+    const blank_req: permission_request.PermissionRequest = .{
+        .label = "file_mutation",
+        .file = .{
+            .kind = .write,
+            .intent = .mutation,
+            .scope = .workspace_files,
+            .preview = .{ .path = "b.txt", .lines = &noop_lines, .additions = 150, .deletions = 0, .truncated = true },
+        },
+    };
+    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &blank_req, &blank_rev, null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "  ... (50 more diff lines omitted)\n") != null);
+    try std.testing.expectEqual(@as(usize, 100), countOccurrences(cap.bytes.items, "  + \n"));
+
+    // 8 x 5 KiB lines exhausts 24 KiB budget cleanly with both omitted and diff truncated lines.
+    cap.bytes.clearRetainingCapacity();
+    const one_big = try alloc.alloc(u8, 5001);
+    defer alloc.free(one_big);
+    @memset(one_big[0..5000], 'z');
+    one_big[5000] = '\n';
+    const eight_big = try alloc.alloc(u8, one_big.len * 8);
+    defer alloc.free(eight_big);
+    for (0..8) |i| @memcpy(eight_big[i * one_big.len ..][0..one_big.len], one_big);
+    var big_rev = try diff_mod.FileReview.init(alloc, "", eight_big);
+    defer big_rev.deinit(alloc);
+    const big_req: permission_request.PermissionRequest = .{
+        .label = "file_mutation",
+        .file = .{
+            .kind = .write,
+            .intent = .mutation,
+            .scope = .workspace_files,
+            .preview = .{ .path = "c.txt", .lines = &noop_lines, .additions = 8, .deletions = 0, .truncated = true },
+        },
+    };
+    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &big_req, &big_rev, null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "more diff lines omitted)\n") != null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "  ... (diff truncated)\n") != null);
+    try std.testing.expect(cap.bytes.items.len <= diff_mod.max_encoded_preview_bytes + 256);
+
+    // Single oversized line emits generic diff truncated notice.
+    cap.bytes.clearRetainingCapacity();
+    var one_rev = try diff_mod.FileReview.init(alloc, "", one_big);
+    defer one_rev.deinit(alloc);
+    const one_req: permission_request.PermissionRequest = .{
+        .label = "file_mutation",
+        .file = .{
+            .kind = .write,
+            .intent = .mutation,
+            .scope = .workspace_files,
+            .preview = .{ .path = "d.txt", .lines = &noop_lines, .additions = 1, .deletions = 0, .truncated = false },
+        },
+    };
+    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &one_req, &one_rev, null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "  ... (diff truncated)\n") != null);
+}
+
+test "interactive CLI permission prompt masks secrets in file diffs and tool previews before truncation" {
+    const alloc = std.testing.allocator;
+    var cap: TestCapture = .{};
+    defer cap.deinit(alloc);
+
+    const before =
+        "CONTEXT_SECRET=sk-proj-ContextSecretAlpha111222333\n" ++
+        "DATABASE_URL=postgres://admin:DeletedUrlPassBeta444@db.internal/app\n" ++
+        "Authorization: Bearer DeletedBearerGamma555666\n" ++
+        "keep_line\n";
+    const after =
+        "CONTEXT_SECRET=sk-proj-ContextSecretAlpha111222333\n" ++
+        "DATABASE_URL=postgres://admin:AddedUrlPassDelta777@db.internal/app\n" ++
+        "GITHUB_TOKEN=ghp_AddedGithubEpsilon888999000111222333444\n" ++
+        "keep_line\n";
+    var rev = try diff_mod.FileReview.init(alloc, before, after);
+    defer rev.deinit(alloc);
+
+    const fallback_lines = [_]diff_mod.PreviewLine{.{ .op = .notice, .text = "unused" }};
+    const file_req: permission_request.PermissionRequest = .{
+        .label = "edit_file .env",
+        .file = .{
+            .kind = .edit,
+            .intent = .mutation,
+            .scope = .workspace_files,
+            .preview = .{ .path = ".env", .lines = &fallback_lines, .additions = 2, .deletions = 2, .truncated = false },
+        },
+    };
+    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &file_req, &rev, null);
+    for ([_][]const u8{
+        "ContextSecretAlpha111222333",
+        "DeletedUrlPassBeta444",
+        "DeletedBearerGamma555666",
+        "AddedUrlPassDelta777",
+        "AddedGithubEpsilon888999",
+    }) |secret_val| {
+        try std.testing.expect(std.mem.find(u8, cap.bytes.items, secret_val) == null);
+    }
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "[redacted]") != null);
+
+    // Canonical FileReview must remain unmodified.
+    var vp = try rev.viewport(alloc, 0, 10);
+    defer vp.deinit(alloc);
+    var saw_canonical_deleted = false;
+    for (vp.lines) |line| {
+        if (std.mem.find(u8, line.text, "DeletedUrlPassBeta444") != null) saw_canonical_deleted = true;
+    }
+    try std.testing.expect(saw_canonical_deleted);
+
+    // Null review path (file.preview) + secret straddling max_encoded_line_bytes with multibyte prefix.
+    cap.bytes.clearRetainingCapacity();
+    const pad_len = diff_mod.max_encoded_line_bytes - 25;
+    const pad = try alloc.alloc(u8, pad_len);
+    defer alloc.free(pad);
+    @memset(pad, 'p');
+    const long_line = try alloc.print("\xc3\xa9\xf0\x9f\x94\xa5{s} sk-proj-LineCutSecretZeta9988776655", .{pad});
+    defer alloc.free(long_line);
+    const preview_lines = [_]diff_mod.PreviewLine{
+        .{ .op = .deletion, .old_line = 1, .text = "password: \"PreviewDeletedPass123\"" },
+        .{ .op = .context, .old_line = 2, .new_line = 1, .text = long_line },
+    };
+    const preview_req: permission_request.PermissionRequest = .{
+        .label = "edit_file config.yml",
+        .file = .{
+            .kind = .edit,
+            .intent = .mutation,
+            .scope = .workspace_files,
+            .preview = .{ .path = "config.yml", .lines = &preview_lines, .additions = 0, .deletions = 1, .truncated = false },
+        },
+        .tool_arguments_preview = "{\"password\":\"DirectPreviewPass888\",\"token\":\"ghp_DirectToken999000111222333444555666\"}",
+    };
+    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &preview_req, null, null);
+    for ([_][]const u8{
+        "PreviewDeletedPass123",
+        "LineCutSecretZeta",
+        "sk-proj-",
+        "DirectPreviewPass888",
+        "DirectToken999000",
+    }) |secret_val| {
+        try std.testing.expect(std.mem.find(u8, cap.bytes.items, secret_val) == null);
+    }
+}
+
+test "interactive CLI permission prompt encodes unsafe bytes across all fields and propagates WriteFn errors and cancel" {
+    const alloc = std.testing.allocator;
+    var cap: TestCapture = .{};
+    defer cap.deinit(alloc);
+
+    const dirty = "safe\x1b[31m\x07\x08\t\r\x00\x7f\u{0085}\u{009b}\u{202e}\u{2028}\u{2029}\xffend";
+    const dirty_req: permission_request.PermissionRequest = .{
+        .label = dirty,
+        .command = "# shell.run profile=clean shell=/tmp/" ++ dirty ++ "\n" ++ dirty,
+        .tool_arguments_preview = dirty,
+        .explanation = dirty,
+        .risk_note = dirty,
+    };
+    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &dirty_req, null, null);
+    try expectPromptLinesTerminalSafe(cap.bytes.items);
+
+    const HungWriter = struct {
+        fn write(_: ?*anyopaque, _: []const u8) anyerror!void {
+            return error.TerminalHungUp;
+        }
+    };
+    // Short prompt fails on flush(); long prompt fails mid-stream in drain().
+    const short_req: permission_request.PermissionRequest = .{ .label = "short" };
+    const long_req: permission_request.PermissionRequest = .{ .label = text_utils.repeat("x", 1024) };
+    try std.testing.expectError(error.TerminalHungUp, writeCliPermissionPrompt(alloc, null, HungWriter.write, &short_req, null, null));
+    try std.testing.expectError(error.TerminalHungUp, writeCliPermissionPrompt(alloc, null, HungWriter.write, &long_req, null, null));
+
+    // Mid-stream cancel stops across 512 B chunks with error.Cancelled.
+    const CancelWriter = struct {
+        flag: *std.atomic.Value(bool),
+        writes: usize = 0,
+        fn write(raw: ?*anyopaque, _: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.writes += 1;
+            self.flag.store(true, .release);
+        }
+    };
+    var run_cancel: std.atomic.Value(bool) = .init(false);
+    var cw: CancelWriter = .{ .flag = &run_cancel };
+    const huge_req: permission_request.PermissionRequest = .{ .command = text_utils.repeat("line\n", 1024), .label = "shell.run huge" };
+    const stop: PromptCancel = .{ .run = &run_cancel };
+    try std.testing.expectError(error.Cancelled, writeCliPermissionPrompt(alloc, @ptrCast(&cw), CancelWriter.write, &huge_req, null, stop));
+    try std.testing.expectEqual(@as(usize, 1), cw.writes);
+}
+
+test "fixed-seed: interactive CLI permission prompt preserves tails and stays terminal-safe" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5f3759df);
+    const rand = prng.random();
+    const call: ToolCall = .{ .id = "c_fuzz", .name = "shell", .arguments_json = "{}" };
+    for (0..128) |i| {
+        var stdout_capture: TestCapture = .{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture: TestCapture = .{};
+        defer stderr_capture.deinit(alloc);
+        var prompt = TestPermissionPrompt{ .result = .deny };
+        var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
+        deps.permission_approval_prompt_ctx = @ptrCast(&prompt);
+        deps.permission_approval_prompt = TestPermissionPrompt.prompt;
+        var ctx = AskContext.init(alloc, testConfig(), deps, "/tmp/workspace");
+        defer ctx.deinit();
+        ctx.output_mode = .raw;
+
+        var raw_mid: [200]u8 = undefined;
+        rand.bytes(&raw_mid);
+        var tail_buf: [32]u8 = undefined;
+        const tail = std.mem.print(&tail_buf, "TAIL_{d}_{x}", .{ i, rand.int(u32) }) catch unreachable;
+        const cmd = try alloc.print("# shell.run profile=clean shell=/bin/sh\n{s} {s}", .{ &raw_mid, tail });
+        defer alloc.free(cmd);
+
+        var resp = try requestCliPermission(@ptrCast(&ctx), alloc, .{
+            .label = "shell.run truncated...",
+            .command = cmd,
+            .tool_arguments_preview = &raw_mid,
+            .explanation = &raw_mid,
+            .risk_note = &raw_mid,
+        }, call, null, null);
+        defer resp.deinit();
+
+        try expectPromptLinesTerminalSafe(stderr_capture.bytes.items);
+        try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, tail) != null);
+    }
+}
+
+const cli_ask_permission_prompt_buffer_bytes = 512;
+
+fn fuzzCliAskPermissionPrompt(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var input: [cli_ask_permission_prompt_buffer_bytes]u8 = undefined;
+    const len: usize = smith.slice(&input);
+    const data = input[0..len];
+    const mode: u2 = if (data.len > 0) @truncate(data[0]) else 0;
+    const rest = if (data.len > 1) data[1..] else "";
+    const mid = rest.len / 2;
+    const a = rest[0..mid];
+    const b = rest[mid..];
+    var cap: TestCapture = .{};
+    defer cap.deinit(alloc);
+
+    var req: permission_request.PermissionRequest = .{
+        .label = a,
+        .tool_arguments_preview = if ((mode & 1) == 0) b else null,
+        .risk_note = if (a.len > 4) a[0..4] else null,
+        .explanation = if (b.len > 4) b[0..4] else null,
+    };
+    const preview_line = [_]diff_mod.PreviewLine{.{ .op = .addition, .new_line = 1, .text = b }};
+    var rev: ?diff_mod.FileReview = null;
+    defer if (rev) |*r| r.deinit(alloc);
+    switch (mode) {
+        0 => {},
+        1 => req.command = rest,
+        2, 3 => {
+            req.file = .{
+                .kind = if (mode == 2) .write else .edit,
+                .intent = if (a.len > 0 and (a[0] & 1) != 0) .equality_disclosure else .mutation,
+                .scope = if (b.len > 0 and (b[0] & 1) != 0) .{ .external_tree = a } else .workspace_files,
+                .preview = .{ .path = a, .lines = &preview_line, .additions = 1, .deletions = 0, .truncated = mode == 3 },
+            };
+            if (mode == 2) rev = try diff_mod.FileReview.init(alloc, a, b);
+        },
+    }
+    const rev_ptr: ?*const diff_mod.FileReview = if (rev) |*r| r else null;
+    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &req, rev_ptr, null);
+    try std.testing.expect(std.mem.startsWith(u8, cap.bytes.items, "fx wants to run:\n"));
+    try std.testing.expect(std.mem.endsWith(u8, cap.bytes.items, "\nApprove? [y/N] "));
+    try expectPromptLinesTerminalSafe(cap.bytes.items);
+
+    if (mode == 2 or mode == 3) {
+        cap.bytes.clearRetainingCapacity();
+        const bounded_req: permission_request.PermissionRequest = .{
+            .label = "file_mutation",
+            .file = .{
+                .kind = if (mode == 2) .write else .edit,
+                .intent = .mutation,
+                .scope = .workspace_files,
+                .preview = .{ .path = "p", .lines = &preview_line, .additions = 1, .deletions = 0, .truncated = mode == 3 },
+            },
+        };
+        try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &bounded_req, rev_ptr, null);
+        try std.testing.expect(cap.bytes.items.len <= diff_mod.max_encoded_preview_bytes + 4096);
+    }
+}
+
+test "cli_ask_permission_prompt: prompt formatting stays terminal-safe and bounded on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzCliAskPermissionPrompt, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x01# shell.run profile=clean shell=/bin/sh\necho \x1b[31mhi\nApprove? [y/N] ",
+            "\x02/tmp/\x1b/a.txt\nold\x00line\u{202e}",
+            "\x03workspace/b.txt\r\x07\xff",
+        }) ++ @import("fuzz_corpus").cli_ask_permission_prompt.*),
+    });
+}
+
+test "every saved input of the cli_ask_permission_prompt fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").cli_ask_permission_prompt, cli_ask_permission_prompt_buffer_bytes);
 }

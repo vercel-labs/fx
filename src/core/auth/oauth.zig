@@ -1,7 +1,9 @@
 const std = @import("std");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const browser_callback = @import("browser_callback.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const mem_utils = @import("../shared/mem_utils.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const secret = @import("secret.zig");
 const jwt_claims = @import("jwt_claims.zig");
@@ -272,7 +274,7 @@ pub fn requestDeviceAuthorization(
 ) !DeviceAuthorization {
     var form: FormBody = .{};
     var writer: std.Io.Writer.Allocating = .init(alloc);
-    defer writer.deinit();
+    defer mem_utils.deinit_writer_allocating(&writer);
     try form.append(&writer.writer, "client_id", client_id);
     try form.append(&writer.writer, "scope", default_scope);
     const bytes = try fetchJson(
@@ -301,7 +303,7 @@ pub fn pollDeviceTokenBounded(
     var form: FormBody = .{};
     var wiping: secret.Wiping = .init(alloc);
     var writer: std.Io.Writer.Allocating = .init(wiping.allocator());
-    defer writer.deinit();
+    defer mem_utils.deinit_writer_allocating(&writer);
     try form.append(&writer.writer, "client_id", client_id);
     try form.append(&writer.writer, "grant_type", "urn:ietf:params:oauth:grant-type:device_code");
     try form.append(&writer.writer, "device_code", device_code);
@@ -335,7 +337,7 @@ pub fn refreshToken(
     var form: FormBody = .{};
     var wiping: secret.Wiping = .init(alloc);
     var writer: std.Io.Writer.Allocating = .init(wiping.allocator());
-    defer writer.deinit();
+    defer mem_utils.deinit_writer_allocating(&writer);
     try form.append(&writer.writer, "client_id", client_id);
     try form.append(&writer.writer, "grant_type", "refresh_token");
     try form.append(&writer.writer, "refresh_token", refresh_token);
@@ -378,8 +380,8 @@ pub fn accountOfAccessToken(
     if (!response.redirected() and (response.status == 401 or response.status == 403)) return OAuthError.OAuthRequestFailed;
     if (response.redirected() or response.disposition != .accepted) return error.UserInfoUnavailable;
     var wiping: secret.Wiping = .init(alloc);
-    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), response.body, .{}) catch return null;
-    defer parsed.deinit();
+    const parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), response.body, .{}) catch return null;
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object) return null;
     const sub = parsed.value.object.get("sub") orelse return null;
     if (sub != .string or !types.validGatewayTeam(sub.string)) return null;
@@ -404,17 +406,25 @@ pub fn revokeToken(
 ) !void {
     var wiping: secret.Wiping = .init(alloc);
     var writer: std.Io.Writer.Allocating = .init(wiping.allocator());
-    defer writer.deinit();
+    defer mem_utils.deinit_writer_allocating(&writer);
     try writeRevocationForm(&writer.writer, client_id, token, token_type_hint);
-    const bytes = try fetchJson(
-        alloc,
-        transport,
-        .post_form,
-        endpoint,
-        writer.written(),
+    var response = try transport.execute(alloc, .{
+        .method = .post_form,
+        .url = endpoint,
+        .payload = writer.written(),
+    });
+    defer response.deinit(alloc);
+    // RFC 7009 section 2.2 specifies 200; some issuers return another 2xx
+    // such as 204, so treat any 2xx response as revoked.
+    const ok = response.isSuccess();
+    debug_trace.eventf(
+        "auth",
+        "oauth_revoke_result",
         .{},
+        "v=1 status={d} ok={}",
+        .{ response.status, ok },
     );
-    secret.zeroAndFree(alloc, bytes);
+    if (!ok) return OAuthError.OAuthRequestFailed;
 }
 
 fn writeRevocationForm(
@@ -430,8 +440,8 @@ fn writeRevocationForm(
 }
 
 pub fn parseMetadata(alloc: Allocator, bytes: []const u8) !Metadata {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
-    defer parsed.deinit();
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object) return OAuthError.InvalidOAuthResponse;
     const object = parsed.value.object;
     const issuer_value = try dupeRequiredString(alloc, object, "issuer");
@@ -459,14 +469,10 @@ pub fn parseMetadata(alloc: Allocator, bytes: []const u8) !Metadata {
     };
 }
 
-pub fn parseDeviceAuthorization(alloc: Allocator, bytes: []const u8) !DeviceAuthorization {
-    return parseDeviceAuthorizationForIssuer(alloc, bytes, false);
-}
-
-fn parseDeviceAuthorizationForIssuer(alloc: Allocator, bytes: []const u8, allow_loopback_http: bool) !DeviceAuthorization {
+pub fn parseDeviceAuthorizationForIssuer(alloc: Allocator, bytes: []const u8, allow_loopback_http: bool) !DeviceAuthorization {
     var wiping: secret.Wiping = .init(alloc);
-    var parsed = try std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{});
-    defer parsed.deinit();
+    const parsed = try std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{});
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object) return OAuthError.InvalidOAuthResponse;
     const object = parsed.value.object;
     const expires_in = try requiredInteger(object, "expires_in");
@@ -510,8 +516,8 @@ fn parseTokenSet(alloc: Allocator, bytes: []const u8) !TokenSet {
 
 fn parseRefreshedTokenSet(alloc: Allocator, bytes: []const u8) !RefreshedTokenSet {
     var wiping: secret.Wiping = .init(alloc);
-    var parsed = try std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{});
-    defer parsed.deinit();
+    const parsed = try std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{});
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object) return OAuthError.InvalidOAuthResponse;
     const object = parsed.value.object;
     const token_type = try dupeRequiredString(alloc, object, "token_type");
@@ -549,11 +555,11 @@ fn accountOf(alloc: Allocator, object: std.json.ObjectMap) Allocator.Error!?[]u8
     const value = object.get("id_token") orelse return null;
     if (value != .string) return null;
     var wiping: secret.Wiping = .init(alloc);
-    var claims = jwt_claims.parse(&wiping, value.string) catch |err| switch (err) {
+    const claims = jwt_claims.parse(&wiping, value.string) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidJwt => return null,
     };
-    defer claims.deinit();
+    defer mem_utils.deinitParsed(claims);
     const sub = claims.value.object.get("sub") orelse return null;
     if (sub != .string or !types.validGatewayTeam(sub.string)) return null;
     return try alloc.dupe(u8, sub.string);
@@ -564,8 +570,8 @@ pub fn parseBrowserTokenSet(
     bytes: []const u8,
 ) !BrowserTokenSet {
     var wiping: secret.Wiping = .init(alloc);
-    var parsed = try std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{});
-    defer parsed.deinit();
+    const parsed = try std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{});
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object) return OAuthError.InvalidOAuthResponse;
     const object = parsed.value.object;
     const access_token = try dupeRequiredBearerToken(alloc, object, "access_token");
@@ -623,8 +629,8 @@ fn mapOAuthHttpError(alloc: Allocator, body: []const u8) !void {
     // A refused reply can quote the device code or token it refused, so
     // every block the parse gives back is wiped (RULES S3).
     var wiping: secret.Wiping = .init(alloc);
-    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), body, .{}) catch return OAuthError.OAuthRequestFailed;
-    defer parsed.deinit();
+    const parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), body, .{}) catch return OAuthError.OAuthRequestFailed;
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value != .object) return OAuthError.OAuthRequestFailed;
     const object = parsed.value.object;
     const value = object.get("error") orelse return OAuthError.OAuthRequestFailed;
@@ -737,15 +743,11 @@ fn percentDecodeAllocDetailed(alloc: Allocator, value: []const u8) PercentDecode
 }
 
 pub const FormCallback = struct {
-    state: []u8,
     code: ?[]u8,
-    issuer: ?[]u8,
     denied: bool,
 
     pub fn deinit(self: *FormCallback, alloc: Allocator) void {
-        secret.zeroAndFree(alloc, self.state);
         if (self.code) |value| secret.zeroAndFree(alloc, value);
-        if (self.issuer) |value| secret.zeroAndFree(alloc, value);
         self.* = undefined;
     }
 };
@@ -753,8 +755,6 @@ pub const FormCallback = struct {
 pub const FormCallbackContext = struct {
     expected_state: []const u8,
     invalid_error: anyerror,
-    allow_issuer: bool = false,
-    require_visible_ascii: bool = false,
     max_value_bytes: usize,
     code_max_bytes: usize = 2048,
     consumed: bool = false,
@@ -782,19 +782,11 @@ fn decodeFormCallbackComponent(
 ) ![]u8 {
     const decoded = percentDecodeAllocDetailed(alloc, value) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.TruncatedPercentEncoding => return if (context.require_visible_ascii)
-            context.invalid_error
-        else
-            error.InvalidPercentEncoding,
-        error.InvalidPercentDigit => return if (context.require_visible_ascii)
-            error.InvalidCharacter
-        else
-            error.InvalidPercentEncoding,
+        error.TruncatedPercentEncoding => return context.invalid_error,
+        error.InvalidPercentDigit => return error.InvalidCharacter,
     };
     errdefer secret.zeroAndFree(alloc, decoded);
-    if (context.require_visible_ascii) {
-        for (decoded) |byte| if (byte < 0x21 or byte > 0x7e) return context.invalid_error;
-    }
+    for (decoded) |byte| if (byte < 0x21 or byte > 0x7e) return context.invalid_error;
     return decoded;
 }
 
@@ -803,7 +795,7 @@ fn parseFormCallbackBody(
     body: []const u8,
     context: *const FormCallbackContext,
 ) !FormCallback {
-    var values: [4]?[]u8 = @splat(null);
+    var values: [3]?[]u8 = @splat(null);
     defer for (values) |value| if (value) |bytes| secret.zeroAndFree(alloc, bytes);
     var fields = std.mem.splitScalar(u8, body, '&');
     while (fields.next()) |field| {
@@ -816,8 +808,6 @@ fn parseFormCallbackBody(
             1
         else if (std.mem.eql(u8, name, "error"))
             2
-        else if (context.allow_issuer and std.mem.eql(u8, name, "iss"))
-            3
         else
             return context.invalid_error;
         if (values[index] != null) return context.invalid_error;
@@ -831,14 +821,10 @@ fn parseFormCallbackBody(
     }
     if ((values[1] == null) == (values[2] == null)) return context.invalid_error;
     const result: FormCallback = .{
-        .state = values[0].?,
         .code = values[1],
-        .issuer = values[3],
         .denied = values[2] != null,
     };
-    values[0] = null;
     values[1] = null;
-    values[3] = null;
     return result;
 }
 
@@ -1022,9 +1008,10 @@ fn checkMetadataAllocationFailures(alloc: Allocator) !void {
 }
 
 fn checkDeviceAuthorizationAllocationFailures(alloc: Allocator) !void {
-    var device = try parseDeviceAuthorization(
+    var device = try parseDeviceAuthorizationForIssuer(
         alloc,
         "{\"device_code\":\"device\",\"user_code\":\"user\",\"verification_uri\":\"https://vercel.com/verify\",\"verification_uri_complete\":\"https://vercel.com/verify?code=user\",\"expires_in\":600,\"interval\":5}",
+        false,
     );
     defer device.deinit(alloc);
 }
@@ -1319,7 +1306,7 @@ test "oauth expiry timestamps reject invalid durations" {
 
 test "oauth parsers reject non-object JSON" {
     try std.testing.expectError(OAuthError.InvalidOAuthResponse, parseMetadata(std.testing.allocator, "[]"));
-    try std.testing.expectError(OAuthError.InvalidOAuthResponse, parseDeviceAuthorization(std.testing.allocator, "null"));
+    try std.testing.expectError(OAuthError.InvalidOAuthResponse, parseDeviceAuthorizationForIssuer(std.testing.allocator, "null", false));
     try std.testing.expectError(OAuthError.InvalidOAuthResponse, parseTokenSet(std.testing.allocator, "\"token\""));
     try std.testing.expectError(OAuthError.OAuthRequestFailed, mapOAuthHttpError(std.testing.allocator, "42"));
 }
@@ -1385,8 +1372,11 @@ test "parsing an OAuth reply gives back no block that still holds its secrets" {
     {
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
         const alloc = scan.allocator();
-        var device = try parseDeviceAuthorization(alloc,
+        var device = try parseDeviceAuthorizationForIssuer(
+            alloc,
             \\{"device_code":"SECRET_MARK_device","user_code":"ABCD-EFGH","verification_uri":"https://vercel.com/device","expires_in":600,"interval":5}
+        ,
+            false,
         );
         device.deinit(alloc);
         try scan.expectWiped();
@@ -1442,6 +1432,334 @@ test "an OAuth device poll, refresh, or revocation gives back no block that stil
     }
 }
 
+const RevokeTraceEvent = struct {
+    status: u16,
+    ok: bool,
+};
+
+const RevokeProbe = struct {
+    disposition: oauth_transport.Disposition = .rejected,
+    status: u16 = 0,
+    body: []const u8 = "",
+    dpop_nonce: ?[]const u8 = null,
+    date_header: ?[]const u8 = null,
+    expected_url: []const u8,
+    expected_client_id: []const u8,
+    expected_token: []const u8,
+    calls: usize = 0,
+    last_matched: bool = false,
+
+    fn provider(self: *RevokeProbe) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(
+        raw: ?*anyopaque,
+        alloc: Allocator,
+        req: oauth_transport.Request,
+    ) !oauth_transport.Response {
+        const self: *RevokeProbe = @ptrCast(@alignCast(raw.?));
+        self.calls += 1;
+        const payload = req.payload orelse "";
+        const has_client = std.mem.find(u8, payload, "client_id=") != null and
+            std.mem.find(u8, payload, self.expected_client_id) != null;
+        const has_token = std.mem.find(u8, payload, "token=") != null and
+            std.mem.find(u8, payload, self.expected_token) != null;
+        self.last_matched = req.method == .post_form and
+            std.mem.eql(u8, req.url, self.expected_url) and
+            has_client and has_token;
+        const body = try alloc.dupe(u8, self.body);
+        errdefer secret.zeroAndFree(alloc, body);
+        const nonce = if (self.dpop_nonce) |n| try alloc.dupe(u8, n) else null;
+        errdefer if (nonce) |n| secret.zeroAndFree(alloc, n);
+        const date = if (self.date_header) |d| try alloc.dupe(u8, d) else null;
+        return .{
+            .disposition = self.disposition,
+            .body = body,
+            .status = self.status,
+            .dpop_nonce = nonce,
+            .date_header = date,
+        };
+    }
+};
+
+fn expectedRevokeOk(status: u16, disposition: oauth_transport.Disposition) bool {
+    if (status == 0) return disposition == .accepted;
+    return status >= 200 and status <= 299;
+}
+
+fn parseRevokeTrace(alloc: Allocator, bytes: []const u8) ![]RevokeTraceEvent {
+    const marker = " [auth] event=oauth_revoke_result v=1 status=";
+    const ok_sep = " ok=";
+    var list: std.ArrayList(RevokeTraceEvent) = .empty;
+    errdefer list.deinit(alloc);
+    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+    while (lines.next()) |line| {
+        const idx = std.mem.find(u8, line, marker) orelse
+            return error.TestUnexpectedTraceLine;
+        _ = std.fmt.parseInt(i64, line[0..idx], 10) catch
+            return error.TestUnexpectedTraceLine;
+        const rest = line[idx + marker.len ..];
+        const sep = std.mem.find(u8, rest, ok_sep) orelse
+            return error.TestUnexpectedTraceLine;
+        const status = std.fmt.parseInt(u16, rest[0..sep], 10) catch
+            return error.TestUnexpectedTraceLine;
+        const ok_text = rest[sep + ok_sep.len ..];
+        const ok = if (std.mem.eql(u8, ok_text, "true"))
+            true
+        else if (std.mem.eql(u8, ok_text, "false"))
+            false
+        else
+            return error.TestUnexpectedTraceLine;
+        try list.append(alloc, .{ .status = status, .ok = ok });
+    }
+    return list.toOwnedSlice(alloc);
+}
+
+test "revokeToken accepts any 2xx status and records trace" {
+    const alloc = std.testing.allocator;
+    const Case = struct {
+        status: u16,
+        disposition: oauth_transport.Disposition,
+        body: []const u8,
+        ok: bool,
+        headers: bool = false,
+    };
+    const cases = [_]Case{
+        .{ .status = 204, .disposition = .rejected, .body = "", .ok = true },
+        .{ .status = 200, .disposition = .accepted, .body = "", .ok = true },
+        .{ .status = 200, .disposition = .rejected, .body = "", .ok = true },
+        .{
+            .status = 201,
+            .disposition = .rejected,
+            .body = "SECRET_MARK_reply_201",
+            .ok = true,
+            .headers = true,
+        },
+        .{ .status = 204, .disposition = .accepted, .body = "", .ok = true },
+        .{ .status = 299, .disposition = .rejected, .body = "{}", .ok = true },
+        .{ .status = 0, .disposition = .accepted, .body = "", .ok = true },
+        .{ .status = 0, .disposition = .rejected, .body = "", .ok = false },
+        .{ .status = 199, .disposition = .rejected, .body = "", .ok = false },
+        .{ .status = 199, .disposition = .accepted, .body = "", .ok = false },
+        .{ .status = 300, .disposition = .rejected, .body = "", .ok = false },
+        .{ .status = 300, .disposition = .accepted, .body = "", .ok = false },
+        .{ .status = 302, .disposition = .accepted, .body = "", .ok = false },
+        .{
+            .status = 307,
+            .disposition = .rejected,
+            .body = "{\"error\":\"invalid_grant\"}",
+            .ok = false,
+        },
+        .{
+            .status = 400,
+            .disposition = .rejected,
+            .body = "{\"error\":\"invalid_token\"}",
+            .ok = false,
+            .headers = true,
+        },
+        .{
+            .status = 400,
+            .disposition = .rejected,
+            .body = "{\"error\":\"unsupported_token_type\"}",
+            .ok = false,
+        },
+        .{
+            .status = 400,
+            .disposition = .rejected,
+            .body = "{\"error\":\"invalid_client\"}",
+            .ok = false,
+        },
+        .{ .status = 401, .disposition = .rejected, .body = "", .ok = false },
+        .{ .status = 429, .disposition = .rejected, .body = "", .ok = false },
+        .{
+            .status = 500,
+            .disposition = .rejected,
+            .body = "SECRET_MARK_reply_500",
+            .ok = false,
+        },
+        .{ .status = 503, .disposition = .rejected, .body = "", .ok = false },
+        .{ .status = 600, .disposition = .accepted, .body = "", .ok = false },
+        .{ .status = 999, .disposition = .accepted, .body = "", .ok = false },
+        .{ .status = 1023, .disposition = .accepted, .body = "", .ok = false },
+        .{ .status = 65535, .disposition = .rejected, .body = "", .ok = false },
+    };
+
+    var token: [1536]u8 = @splat('x');
+    @memcpy(token[0.."SECRET_MARK".len], "SECRET_MARK");
+    const endpoint = "https://issuer.test/revoke";
+    var trace = try debug_trace.TestTraceFile.start(alloc, "oauth-revoke-table.log", "auth");
+    defer trace.deinit(alloc);
+
+    var expected: [cases.len]RevokeTraceEvent = undefined;
+    var cur_status: u16 = 0;
+    var cur_disp: oauth_transport.Disposition = .rejected;
+    errdefer {
+        std.debug.print(
+            "revokeToken table failed status={d} disposition={s}\n",
+            .{ cur_status, @tagName(cur_disp) },
+        );
+        if (trace.read(alloc, 64 * 1024)) |raw| {
+            defer alloc.free(raw);
+            std.debug.print("trace:\n{s}\n", .{raw});
+        } else |_| {}
+    }
+
+    for (cases, 0..) |case, i| {
+        cur_status = case.status;
+        cur_disp = case.disposition;
+        try std.testing.expectEqual(
+            case.ok,
+            expectedRevokeOk(case.status, case.disposition),
+        );
+        var probe: RevokeProbe = .{
+            .disposition = case.disposition,
+            .status = case.status,
+            .body = case.body,
+            .dpop_nonce = if (case.headers) "SECRET_MARK_nonce" else null,
+            .date_header = if (case.headers) "Thu, 01 Jan 1970 00:00:00 GMT" else null,
+            .expected_url = endpoint,
+            .expected_client_id = "cl_test",
+            .expected_token = &token,
+        };
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const res = revokeToken(
+            scan.allocator(),
+            probe.provider(),
+            endpoint,
+            "cl_test",
+            &token,
+            .refresh_token,
+        );
+        if (case.ok) {
+            try res;
+        } else {
+            try std.testing.expectError(OAuthError.OAuthRequestFailed, res);
+        }
+        try scan.expectWiped();
+        try std.testing.expectEqual(@as(usize, 1), probe.calls);
+        try std.testing.expect(probe.last_matched);
+        expected[i] = .{ .status = case.status, .ok = case.ok };
+    }
+
+    const raw = try trace.finish(alloc, 256 * 1024);
+    defer alloc.free(raw);
+    try std.testing.expect(std.mem.find(u8, raw, "SECRET_MARK") == null);
+    try std.testing.expect(std.mem.find(u8, raw, &token) == null);
+    const events = try parseRevokeTrace(alloc, raw);
+    defer alloc.free(events);
+    try std.testing.expectEqualSlices(RevokeTraceEvent, &expected, events);
+}
+
+test "revokeToken fuzz status matrix matches oracle and trace" {
+    const alloc = std.testing.allocator;
+    const extras = [_]u16{ 600, 999, 1023, 65535 };
+    const status_count = 600 + extras.len;
+    const dispositions = [_]oauth_transport.Disposition{ .rejected, .accepted };
+    const total = status_count * dispositions.len;
+    const endpoint = "https://issuer.test/revoke";
+    const token = "SECRET_MARK_fuzz_tok";
+
+    var prng: std.Random.DefaultPrng = .init(0x7009_2041);
+    const rand = prng.random();
+    var trace = try debug_trace.TestTraceFile.start(alloc, "oauth-revoke-fuzz.log", "auth");
+    defer trace.deinit(alloc);
+
+    var expected: [total]RevokeTraceEvent = undefined;
+    var probe: RevokeProbe = .{
+        .expected_url = endpoint,
+        .expected_client_id = "cl_fuzz",
+        .expected_token = token,
+    };
+    var idx: usize = 0;
+    var cur_status: u16 = 0;
+    var cur_disp: oauth_transport.Disposition = .rejected;
+    errdefer {
+        std.debug.print(
+            "revokeToken fuzz failed i={d} status={d} disposition={s}\n",
+            .{ idx, cur_status, @tagName(cur_disp) },
+        );
+        if (trace.read(alloc, 512 * 1024)) |raw| {
+            defer alloc.free(raw);
+            const start = raw.len -| 256;
+            std.debug.print("trace tail:\n{s}\n", .{raw[start..]});
+        } else |_| {}
+    }
+
+    var body_buf: [128]u8 = undefined;
+    for (dispositions) |disposition| {
+        for (0..status_count) |s_idx| {
+            const status: u16 = if (s_idx < 600)
+                @intCast(s_idx)
+            else
+                extras[s_idx - 600];
+            cur_status = status;
+            cur_disp = disposition;
+            const kind = rand.intRangeAtMost(u8, 0, 3);
+            const body: []const u8 = switch (kind) {
+                0 => "",
+                1 => "{\"error\":\"invalid_grant\"}",
+                2 => blk: {
+                    const n = rand.intRangeAtMost(usize, "SECRET_MARK".len, body_buf.len);
+                    rand.bytes(body_buf[0..n]);
+                    @memcpy(body_buf[0.."SECRET_MARK".len], "SECRET_MARK");
+                    break :blk body_buf[0..n];
+                },
+                else => blk: {
+                    const n = rand.intRangeAtMost(usize, 0, body_buf.len);
+                    rand.bytes(body_buf[0..n]);
+                    break :blk body_buf[0..n];
+                },
+            };
+            probe.disposition = disposition;
+            probe.status = status;
+            probe.body = body;
+            const before = probe.calls;
+            const ok = expectedRevokeOk(status, disposition);
+            if (kind == 2) {
+                var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+                const res = revokeToken(
+                    scan.allocator(),
+                    probe.provider(),
+                    endpoint,
+                    "cl_fuzz",
+                    token,
+                    null,
+                );
+                if (ok) try res else try std.testing.expectError(
+                    OAuthError.OAuthRequestFailed,
+                    res,
+                );
+                try scan.expectWiped();
+            } else {
+                const res = revokeToken(
+                    alloc,
+                    probe.provider(),
+                    endpoint,
+                    "cl_fuzz",
+                    token,
+                    null,
+                );
+                if (ok) try res else try std.testing.expectError(
+                    OAuthError.OAuthRequestFailed,
+                    res,
+                );
+            }
+            try std.testing.expectEqual(before + 1, probe.calls);
+            try std.testing.expect(probe.last_matched);
+            expected[idx] = .{ .status = status, .ok = ok };
+            idx += 1;
+        }
+    }
+
+    const raw = try trace.finish(alloc, 512 * 1024);
+    defer alloc.free(raw);
+    try std.testing.expect(std.mem.find(u8, raw, "SECRET_MARK") == null);
+    const events = try parseRevokeTrace(alloc, raw);
+    defer alloc.free(events);
+    try std.testing.expectEqualSlices(RevokeTraceEvent, &expected, events);
+}
+
 test "an OAuth reply refused after its token was copied gives back no block that still holds it" {
     var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
     const alloc = scan.allocator();
@@ -1464,7 +1782,6 @@ test "decoding a callback value gives back no block that still holds it, also wh
     var context: FormCallbackContext = .{
         .expected_state = "S1",
         .invalid_error = error.InvalidTestFormCallback,
-        .require_visible_ascii = true,
         .max_value_bytes = 256,
     };
     switch (parseFormCallback(&context, alloc, "state=S1&code=AUTH_CODE_MARK%20x")) {
@@ -1539,7 +1856,12 @@ fn fuzzReplySecrets(_: void, smith: *std.testing.Smith) anyerror!void {
     const text = reply.written();
     const bytes = if (recipe.len % 3 == 1) text[0 .. text.len * recipe[recipe.len - 1] / 256] else text;
 
-    inline for (.{ parseTokenSet, parseRefreshedTokenSet, parseDeviceAuthorization, parseBrowserTokenSet }) |parse| {
+    const DeviceAuth = struct {
+        fn parse(alloc: Allocator, input_bytes: []const u8) !DeviceAuthorization {
+            return parseDeviceAuthorizationForIssuer(alloc, input_bytes, false);
+        }
+    };
+    inline for (.{ parseTokenSet, parseRefreshedTokenSet, DeviceAuth.parse, parseBrowserTokenSet }) |parse| {
         var scan: testing_allocator.ReleaseScan = .{ .needle = marker };
         const alloc = scan.allocator();
         if (parse(alloc, bytes)) |value| {
@@ -1701,7 +2023,7 @@ test "OAuth discovery and device authorization validate URLs and user codes" {
         "{\"device_code\":\"SECRET_MARK_dev\",\"user_code\":\"AB\\u007fCD\",\"verification_uri\":\"https://vercel.test/v\",\"expires_in\":60}",
     }) |bad| {
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
-        try std.testing.expectError(OAuthError.InvalidOAuthResponse, parseDeviceAuthorization(scan.allocator(), bad));
+        try std.testing.expectError(OAuthError.InvalidOAuthResponse, parseDeviceAuthorizationForIssuer(scan.allocator(), bad, false));
         try scan.expectWiped();
     }
 }
@@ -1748,7 +2070,7 @@ fn fuzzSignInUrlValidation(_: void, smith: *std.testing.Smith) anyerror!void {
         if (metadata.userinfo_endpoint) |endpoint| try std.testing.expect(isAllowedOAuthUrl(endpoint, allow_loopback));
     } else |_| {}
 
-    if (parseDeviceAuthorization(alloc, input)) |value| {
+    if (parseDeviceAuthorizationForIssuer(alloc, input, false)) |value| {
         var device = value;
         defer device.deinit(alloc);
         try std.testing.expect(url_authority.isAllowedOpenUrl(device.verification_uri));

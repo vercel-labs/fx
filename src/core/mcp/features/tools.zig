@@ -11,12 +11,7 @@ const mem_utils = @import("../../shared/mem_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const Protocol = enum { legacy, modern };
-
 pub const Limits = struct {
-    max_pages: usize = 64,
-    max_tools: usize = 2048,
-    max_cursor_bytes: usize = 4096,
     max_name_bytes: usize = 256,
     max_title_bytes: usize = 4096,
     max_description_bytes: usize = 64 * 1024,
@@ -35,14 +30,7 @@ pub const Limits = struct {
 
 pub const Error = error{
     InvalidEnvelope,
-    ProtocolFailure,
-    InvalidListResult,
     InvalidTool,
-    DuplicateTool,
-    DuplicateCursor,
-    InconsistentCacheScope,
-    PaginationLimitExceeded,
-    ToolLimitExceeded,
     InvalidCallResult,
     UnsupportedResultType,
     InvalidContent,
@@ -51,7 +39,6 @@ pub const Error = error{
     SchemaLimitExceeded,
     InstanceLimitExceeded,
     InvalidJson,
-    InvalidInputRequired,
     MetadataLimitExceeded,
     NestingTooDeep,
 } || Allocator.Error || std.Io.Writer.Error;
@@ -122,13 +109,9 @@ const max_call_outcome_parse_depth: usize = 4096;
 pub fn parseCallOutcome(
     alloc: Allocator,
     response: []const u8,
-    protocol: Protocol,
-    output_schema_json: ?[]const u8,
     max_result_bytes: usize,
     limits: Limits,
 ) Error!CallOutcome {
-    // The protocol once decided whether an input_required result was read; the engine reads every round now.
-    _ = protocol;
     if (json_depth.exceedsDepth(response, max_call_outcome_parse_depth)) return error.InvalidEnvelope;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, response, .{
         .parse_numbers = false,
@@ -144,7 +127,6 @@ pub fn parseCallOutcome(
     }
     const result = parsed.value.object.get("result") orelse return error.InvalidCallResult;
     const is_error = try checkCallResult(alloc, result, limits);
-    _ = output_schema_json; // Tool semantics, including output assertions, belong to the server.
     const serialization_limit = std.math.add(usize, max_result_bytes, 16 * 1024) catch
         return error.MetadataLimitExceeded;
     const result_json = try stringifyValueAlloc(alloc, result, serialization_limit);
@@ -602,8 +584,6 @@ fn checkToolParsingAllocationFailures(alloc: Allocator) !void {
         alloc,
         \\{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"image","data":"AA==","mimeType":"image/png"}],"structuredContent":{}}}
     ,
-        .modern,
-        tool.output_schema_json,
         64 * 1024,
         .{},
     );
@@ -624,9 +604,6 @@ test "MCP tool call results preserve content types errors and server output" {
         alloc,
         \\{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","content":[{"type":"text","text":"ok"},{"type":"image","data":"AA==","mimeType":"image/png"},{"type":"audio","data":"AA==","mimeType":"audio/wav"},{"type":"resource_link","uri":"file:///a","name":"a"},{"type":"resource","resource":{"uri":"file:///b","text":"body"}},{"type":"resource","resource":{"uri":"file:///c","blob":"AA=="}}],"structuredContent":[1,2],"isError":false}}
     ,
-        .modern,
-        \\{"type":"array","items":{"type":"integer"}}
-    ,
         64 * 1024,
         .{},
     );
@@ -637,9 +614,6 @@ test "MCP tool call results preserve content types errors and server output" {
     var error_outcome = try parseCallOutcome(
         alloc,
         \\{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"No active project"}],"isError":true}}
-    ,
-        .legacy,
-        \\{"type":"object","properties":{"result":{"type":"string"}},"required":["result"]}
     ,
         64 * 1024,
         .{},
@@ -654,7 +628,7 @@ test "MCP tool call results preserve content types errors and server output" {
 
     var different_output = try parseCallOutcome(alloc,
         \\{"jsonrpc":"2.0","id":3,"result":{"content":[],"structuredContent":"server result"}}
-    , .modern, "{\"type\":\"array\"}", 64 * 1024, .{});
+    , 64 * 1024, .{});
     defer different_output.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, different_output.complete.result_json, "server result") != null);
 }
@@ -730,7 +704,7 @@ test "tool call content rejects malformed payloads and enforces item limits" {
     for (malformed) |response| {
         try std.testing.expectError(
             error.InvalidContent,
-            parseCallOutcome(alloc, response, .modern, null, 64 * 1024, .{}),
+            parseCallOutcome(alloc, response, 64 * 1024, .{}),
         );
     }
     try std.testing.expectError(
@@ -739,8 +713,6 @@ test "tool call content rejects malformed payloads and enforces item limits" {
             alloc,
             \\{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}}
         ,
-            .modern,
-            null,
             64 * 1024,
             .{ .max_content_items = 1 },
         ),
@@ -753,8 +725,6 @@ test "tool call outcomes distinguish protocol and tool results, and refuse an in
         alloc,
         \\{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"bad args","data":{"field":"x"}}}
     ,
-        .modern,
-        null,
         4096,
         .{},
     );
@@ -765,8 +735,6 @@ test "tool call outcomes distinguish protocol and tool results, and refuse an in
         alloc,
         \\{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"try again"}],"isError":true}}
     ,
-        .modern,
-        null,
         4096,
         .{},
     );
@@ -778,8 +746,6 @@ test "tool call outcomes distinguish protocol and tool results, and refuse an in
         alloc,
         \\{"jsonrpc":"2.0","id":3,"result":{"resultType":"input_required","inputRequests":{"confirm":{"method":"elicitation/create","params":{"message":"Continue?","requestedSchema":{"type":"object","properties":{"confirmed":{"type":"boolean"}}}}}},"requestState":"opaque"}}
     ,
-        .modern,
-        null,
         4096,
         .{},
     ));
@@ -793,21 +759,21 @@ test "a text item may be as large as the whole result, and other fields keep the
     @memset(big, 'a');
     const text = try alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{s}\"}}]}}}}", .{big});
     defer alloc.free(text);
-    var outcome = try parseCallOutcome(alloc, text, .modern, null, limits.max_content_text_bytes, limits);
+    var outcome = try parseCallOutcome(alloc, text, limits.max_content_text_bytes, limits);
     outcome.deinit(alloc);
     const resource = try alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"content\":[{{\"type\":\"resource\",\"resource\":{{\"uri\":\"file:///big.txt\",\"text\":\"{s}\"}}}}]}}}}", .{big});
     defer alloc.free(resource);
-    outcome = try parseCallOutcome(alloc, resource, .modern, null, limits.max_content_text_bytes, limits);
+    outcome = try parseCallOutcome(alloc, resource, limits.max_content_text_bytes, limits);
     outcome.deinit(alloc);
     const link = try alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"content\":[{{\"type\":\"resource_link\",\"uri\":\"{s}\",\"name\":\"n\"}}]}}}}", .{big});
     defer alloc.free(link);
-    try std.testing.expectError(error.InvalidContent, parseCallOutcome(alloc, link, .modern, null, limits.max_content_text_bytes, limits));
+    try std.testing.expectError(error.InvalidContent, parseCallOutcome(alloc, link, limits.max_content_text_bytes, limits));
     const huge = try alloc.alloc(u8, limits.max_content_text_bytes + 1);
     defer alloc.free(huge);
     @memset(huge, 'a');
     const over = try alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{s}\"}}]}}}}", .{huge});
     defer alloc.free(over);
-    try std.testing.expectError(error.InvalidContent, parseCallOutcome(alloc, over, .modern, null, limits.max_content_text_bytes, limits));
+    try std.testing.expectError(error.InvalidContent, parseCallOutcome(alloc, over, limits.max_content_text_bytes, limits));
 }
 
 const repair_test_schema =
@@ -1122,7 +1088,7 @@ const depth_testing = @import("../server_json_depth_testing.zig");
 
 fn expectResultRefused(response: []const u8) !void {
     const alloc = std.testing.allocator;
-    var outcome = parseCallOutcome(alloc, response, .legacy, null, 4 * 1024 * 1024, .{}) catch |err| {
+    var outcome = parseCallOutcome(alloc, response, 4 * 1024 * 1024, .{}) catch |err| {
         try std.testing.expectEqualStrings("NestingTooDeep", @errorName(err));
         return;
     };
@@ -1132,7 +1098,7 @@ fn expectResultRefused(response: []const u8) !void {
 
 fn expectResultAccepted(response: []const u8) !void {
     const alloc = std.testing.allocator;
-    var outcome = try parseCallOutcome(alloc, response, .legacy, null, 4 * 1024 * 1024, .{});
+    var outcome = try parseCallOutcome(alloc, response, 4 * 1024 * 1024, .{});
     defer outcome.deinit(alloc);
     try std.testing.expect(outcome == .complete);
     try std.testing.expect(std.mem.find(u8, outcome.complete.result_json, "\"text\":\"ok") != null);
@@ -1248,7 +1214,7 @@ test "nesting inside a string is not nesting, and a wide shallow result is uncha
         .{filler},
     );
     defer alloc.free(wide);
-    var outcome = try parseCallOutcome(alloc, wide, .legacy, null, 4 * 1024 * 1024, .{});
+    var outcome = try parseCallOutcome(alloc, wide, 4 * 1024 * 1024, .{});
     defer outcome.deinit(alloc);
     try std.testing.expect(outcome.complete.result_json.len > filler.len);
     try std.testing.expect(std.mem.endsWith(u8, outcome.complete.result_json, "\"}]}"));
@@ -1260,8 +1226,6 @@ test "a successful result at depth 3 gives the same bytes as before the limit" {
         alloc,
         \\{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok","annotations":{"audience":["user"]}}],"structuredContent":{"a":[1,2]}}}
     ,
-        .legacy,
-        null,
         64 * 1024,
         .{},
     );
@@ -1288,7 +1252,7 @@ test "many results at the limit and 1 MiB wide, and many refused ones, in a row 
     defer alloc.free(refused);
     for (0..60) |round| {
         // Each call frees what it holds when it ends, accepted or refused (the testing allocator checks).
-        var outcome = try parseCallOutcome(alloc, wide, .legacy, null, 4 * 1024 * 1024, .{});
+        var outcome = try parseCallOutcome(alloc, wide, 4 * 1024 * 1024, .{});
         outcome.deinit(alloc);
         if (round % 2 == 0) try expectResultRefused(refused);
     }
@@ -1367,7 +1331,7 @@ test "an error's data nested past the limit is left out and the error is kept, w
     for (depth_shapes) |shape| for ([_]usize{ 129, 200, 256 }) |depth| {
         const response = try depth_testing.errorResponse(alloc, depth, shape);
         defer alloc.free(response);
-        var outcome = try parseCallOutcome(alloc, response, .legacy, null, 4 * 1024 * 1024, .{});
+        var outcome = try parseCallOutcome(alloc, response, 4 * 1024 * 1024, .{});
         defer outcome.deinit(alloc);
         try std.testing.expectEqual(@as(i64, -32602), outcome.protocol_failure.code);
         try std.testing.expectEqualStrings("bad", outcome.protocol_failure.message);
@@ -1381,7 +1345,7 @@ test "an error's data nested 300 levels deep is left out and does not abort" {
     for ([_]usize{ 2000, 300, 257 }) |depth| {
         const response = try depth_testing.errorResponse(alloc, depth, .objects);
         defer alloc.free(response);
-        var outcome = try parseCallOutcome(alloc, response, .legacy, null, 4 * 1024 * 1024, .{});
+        var outcome = try parseCallOutcome(alloc, response, 4 * 1024 * 1024, .{});
         defer outcome.deinit(alloc);
         try std.testing.expect(outcome.protocol_failure.data_json == null);
     }
@@ -1392,7 +1356,7 @@ test "an error's data nested 127 and 128 levels deep is kept whole whatever its 
     for (depth_shapes) |shape| for ([_]usize{ 1, 64, 127, 128 }) |depth| {
         const response = try depth_testing.errorResponse(alloc, depth, shape);
         defer alloc.free(response);
-        var outcome = try parseCallOutcome(alloc, response, .legacy, null, 4 * 1024 * 1024, .{});
+        var outcome = try parseCallOutcome(alloc, response, 4 * 1024 * 1024, .{});
         defer outcome.deinit(alloc);
         const data = outcome.protocol_failure.data_json orelse return error.TestUnexpectedResult;
         const nested = try depth_testing.text(alloc, depth, shape, false);
@@ -1426,7 +1390,7 @@ test "a refused result, tool and error data each leave one trace line with the c
         .{ marker, nested },
     );
     defer alloc.free(failure);
-    var outcome = try parseCallOutcome(alloc, failure, .legacy, null, 4 * 1024 * 1024, .{});
+    var outcome = try parseCallOutcome(alloc, failure, 4 * 1024 * 1024, .{});
     outcome.deinit(alloc);
 
     var lines = try capture.lines("JSON refused");
@@ -1469,9 +1433,9 @@ test "a response at the call parse cap is parsed with its deep data dropped, and
         @memset(text[head.len + case.data_levels ..][0..case.data_levels], ']');
         @memcpy(text[head.len + 2 * case.data_levels ..], tail);
         if (case.refused) {
-            try std.testing.expectError(error.InvalidEnvelope, parseCallOutcome(alloc, text, .legacy, null, 4 * 1024 * 1024, .{}));
+            try std.testing.expectError(error.InvalidEnvelope, parseCallOutcome(alloc, text, 4 * 1024 * 1024, .{}));
         } else {
-            var outcome = try parseCallOutcome(alloc, text, .legacy, null, 4 * 1024 * 1024, .{});
+            var outcome = try parseCallOutcome(alloc, text, 4 * 1024 * 1024, .{});
             defer outcome.deinit(alloc);
             try std.testing.expectEqual(@as(i64, -32602), outcome.protocol_failure.code);
             try std.testing.expect(outcome.protocol_failure.data_json == null);
@@ -1491,5 +1455,5 @@ test "a response nested 100,000 levels is refused before the parse allocates" {
     @memset(text[head.len + levels ..][0..levels], ']');
     @memcpy(text[head.len + 2 * levels ..], tail);
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
-    try std.testing.expectError(error.InvalidEnvelope, parseCallOutcome(failing.allocator(), text, .legacy, null, 4 * 1024 * 1024, .{}));
+    try std.testing.expectError(error.InvalidEnvelope, parseCallOutcome(failing.allocator(), text, 4 * 1024 * 1024, .{}));
 }

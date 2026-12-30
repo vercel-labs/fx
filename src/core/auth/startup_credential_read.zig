@@ -44,7 +44,7 @@ pub const Read = struct {
         const self = try alloc.create(Read);
         self.* = .{ .alloc = alloc, .transport = transport, .secret_store = secret_store, .request = request, .ended_fd = ended_fd };
         self.task = std.Io.concurrent(io_mod.getIo(), run, .{self}) catch |err| inline_read: {
-            debug_trace.logf("auth", "startup credential read runs inline err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "startup credential read runs inline err={t}", .{err});
             run(self);
             break :inline_read null;
         };

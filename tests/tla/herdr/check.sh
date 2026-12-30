@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 CDPATH='' cd -- "$(dirname -- "$0")/."
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 sim="-simulate num=${SIM_RUNS:-20000} -depth 20 -seed 1"
 tlc_verdicts "$@" <<EOF

@@ -170,7 +170,7 @@ pub const State = struct {
         const text = if (name.len == 0)
             std.mem.print(&self.status_buf, "Running /hook…", .{}) catch self.status_buf[0..0]
         else if (can_cancel)
-            std.mem.print(&self.status_buf, "Running /hook {s}… Esc twice stops it", .{name}) catch self.status_buf[0..0]
+            std.mem.print(&self.status_buf, "Running /hook {s}… esc twice stops it", .{name}) catch self.status_buf[0..0]
         else
             std.mem.print(&self.status_buf, "Running /hook {s}…", .{name}) catch self.status_buf[0..0];
         self.status_len = text.len;
@@ -313,7 +313,7 @@ test "a second /hook job is refused while one runs, and Esc twice stops only a t
     const test_words = [_][:0]const u8{ "test", "PreToolUse", "--match", "shell" };
     try state.start(testing.allocator, home, home, false, &test_words);
     try testing.expect(state.cancelable());
-    try testing.expectEqualStrings("Running /hook test… Esc twice stops it", state.statusText());
+    try testing.expectEqualStrings("Running /hook test… esc twice stops it", state.statusText());
 
     const list_words = [_][:0]const u8{"list"};
     try testing.expectError(error.HookJobBusy, state.start(testing.allocator, home, home, false, &list_words));
@@ -477,7 +477,7 @@ test "/hook untrust after a plain /hook trust takes back the .mcp.json servers t
         const output = try waitFinished(&state);
         try testing.expectEqualStrings("", output.err);
         if (std.mem.eql(u8, verb, "untrust")) {
-            try testing.expect(std.mem.find(u8, output.out, "its hooks and the servers in .mcp.json") != null);
+            try testing.expect(std.mem.find(u8, output.out, "its hooks and all approved servers in .mcp.json") != null);
         }
         state.finish();
     }

@@ -75,7 +75,7 @@ pub const fields = [_][]const u8{"questions"};
 pub const question_fields = [_][]const u8{ "question", "options" };
 pub const option_fields = [_][]const u8{ "label", "description" };
 
-pub const Input = struct {
+const Input = struct {
     args_json: []u8,
 
     pub fn deinit(self: *Input, alloc: Allocator) void {
@@ -225,7 +225,7 @@ fn writeUnknownFields(out: *std.Io.Writer, unknown: *const UnknownFields) std.Io
     }
     const unnamed = unknown.count - unknown.named().len;
     if (unnamed == 1) try out.writeAll("; and 1 more question or option has fields it does not take");
-    if (unnamed > 1) try out.print("; and {d} more questions or options have fields they do not take", .{unnamed});
+    if (unnamed > 1) try fmt_rt.print(out, "; and {d} more questions or options have fields they do not take", .{unnamed});
 }
 
 fn writePlaceUnknownFields(out: *std.Io.Writer, place: PlaceUnknownFields) std.Io.Writer.Error!void {
@@ -739,9 +739,9 @@ fn invalidArgsBody(
         error.DuplicateOptionLabel => "label repeats an earlier option; labels must be unique within a question",
     };
     if (position.option > 0) {
-        return alloc.print("(ask_user_question: question {d}, option {d}: {s})", .{ position.question, position.option, reason });
+        return fmt_rt.allocPrint(alloc, "(ask_user_question: question {d}, option {d}: {s})", .{ position.question, position.option, reason });
     }
-    return alloc.print("(ask_user_question: question {d}: {s})", .{ position.question, reason });
+    return fmt_rt.allocPrint(alloc, "(ask_user_question: question {d}: {s})", .{ position.question, reason });
 }
 
 fn freeAnswers(alloc: Allocator, answers: [][]u8) void {
@@ -751,10 +751,6 @@ fn freeAnswers(alloc: Allocator, answers: [][]u8) void {
 
 pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
     return true;
-}
-
-pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
-    return false;
 }
 
 fn requesterCancel(_: ?*anyopaque, _: Allocator, _: []const core_types.QuestionBatchEntry) anyerror!?[][]u8 {

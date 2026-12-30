@@ -72,15 +72,15 @@ pub fn beginLaunchThemeDetection(terminal_state: *shell_runtime.TerminalState) L
 /// byte the probe reads that is not its reply, in order: the launch cursor
 /// query goes out first, so its answer arrives before this reply.
 pub fn detectTheme(
-    _: std.mem.Allocator,
     terminal_state: *shell_runtime.TerminalState,
     launch: ?*launch_cursor.LaunchCursor,
 ) Detection {
+    _ = launch;
     if (explicitThemeOverride()) |light| return .{ .light = light, .rgb = null };
     if (comptime builtin.target.os.tag == .wasi) return .{ .light = false, .rgb = null };
 
     // One probe derives both light/dark and the RGB used for bar shading.
-    if (queryTerminalBackground(terminal_state, launch)) |info| {
+    if (queryTerminalBackground(terminal_state)) |info| {
         return .{ .light = info.light, .rgb = info.rgb, .known = true };
     }
 
@@ -102,13 +102,10 @@ pub fn environmentMode() ?bool {
 /// the background query arrives last. A terminal that ignores the background
 /// query then costs one round trip instead of the whole timeout, which stays
 /// only for terminals that answer neither.
-fn queryTerminalBackground(terminal_state: *shell_runtime.TerminalState, launch: ?*launch_cursor.LaunchCursor) ?TerminalBackground {
+fn queryTerminalBackground(terminal_state: *shell_runtime.TerminalState) ?TerminalBackground {
     var stdout_file = std.Io.File.stdout();
-    stdout_file.writeStreamingAll(io_mod.getIo(), terminal_sequences.theme_background_query_with_fence) catch {
-        if (launch) |owner| owner.startup_da1_write_uncertain = true;
-        return null;
-    };
-    return readBackgroundReplyUntilDeadline(terminal_state, io_mod.milliTimestamp() + 200, launch);
+    stdout_file.writeStreamingAll(io_mod.getIo(), terminal_sequences.theme_background_query_with_fence) catch return null;
+    return readBackgroundReplyUntilDeadline(terminal_state, io_mod.milliTimestamp() + 200);
 }
 
 /// As many bytes as the launch cursor can hold: the probe hands on every
@@ -123,18 +120,10 @@ const max_fence_bytes = 192;
 fn readBackgroundReplyUntilDeadline(
     terminal_state: *shell_runtime.TerminalState,
     deadline_ms: i64,
-    launch: ?*launch_cursor.LaunchCursor,
 ) ?TerminalBackground {
     var read: BackgroundBytes = .{};
     readBackgroundBytes(terminal_state, deadline_ms, &read);
-    const bytes = read.bytes();
-    const reply = backgroundReply(bytes);
-    if (launch) |owner| {
-        tellLaunchCursor(owner, &read, reply);
-        // The probe stopped at its fence or its buffer while bytes waited: the launch cursor holds them now, so the
-        // held delivery ends where the terminal has none, not where the probe stopped reading.
-        if (read.continues) terminal_state.readLaunchBytesWhileReady(owner);
-    }
+    const reply = backgroundReply(read.bytes());
     return reply.background;
 }
 
@@ -145,13 +134,7 @@ fn readBackgroundReplyUntilDeadline(
 fn tellLaunchCursor(owner: *launch_cursor.LaunchCursor, read: *const BackgroundBytes, reply: Reply) void {
     handOn(owner, read, reply);
     // The fence came after every byte handed on, an answer included.
-    if (reply.fence_start != null) {
-        owner.noteFence();
-    } else {
-        // The startup DA1 fence query was written, and its reply has not yet
-        // arrived; carry it into the interactive DA1 ledger (RULES A4, RULES S1).
-        owner.startup_da1_outstanding = true;
-    }
+    if (reply.fence_start != null and owner.waiting()) owner.giveUp(.fence_first);
     // A full buffer before the fence leaves the fence, and the reply if it has not come, in the terminal.
     if (read.continues and reply.fence_start == null) owner.owed.oweBackground(reply.osc == null);
 }
@@ -182,7 +165,10 @@ fn handOn(owner: *launch_cursor.LaunchCursor, read: *const BackgroundBytes, repl
     std.debug.assert(handed_end <= launch_cursor.max_handed_bytes);
     for (bytes, 0..) |byte, index| {
         const in_reply = if (reply.osc) |osc| index >= osc.start and index < osc.end else false;
-        if (index < handed_end and !in_reply) owner.feedBytes(&.{byte});
+        if (index < handed_end and !in_reply) {
+            std.debug.assert(owner.canTakeByte());
+            owner.feed(byte);
+        }
         if (read.delivery_ends.isSet(index)) owner.endDelivery();
     }
     if (read.continues) owner.continuesInTerminal();
@@ -195,7 +181,6 @@ fn readBackgroundBytes(terminal_state: *shell_runtime.TerminalState, deadline_ms
         // Past the deadline, bytes that already wait are still read: a reply
         // that came in time was only read late. The loop ends when none wait.
         const ready = terminal_state.pollInput(0) catch break;
-        if (!ready.readable and !ready.closed() and read.len > 0) read.delivery_ends.set(read.len - 1);
         const now_ms = io_mod.milliTimestamp();
         const remaining_ms: i32 = if (now_ms >= deadline_ms) 0 else @intCast(deadline_ms - now_ms);
         const poll = if (ready.readable or ready.closed()) ready else terminal_state.pollInput(remaining_ms) catch break;
@@ -212,14 +197,8 @@ fn readBackgroundBytes(terminal_state: *shell_runtime.TerminalState, deadline_ms
             .ended, .failed => break,
         };
         read.len += n;
-        if (terminal_state.takeTypeaheadEnd() and terminal_state.nothingWaits()) read.delivery_ends.set(read.len - 1);
         if (fenceStart(read.bytes()) != null) break;
     }
-    // The read stopped at the fence or the end of `buf`, which the bytes decided, not the terminal: bytes still
-    // ready may be the rest of this delivery, such as a paste that holds a forged fence.
-    if (read.len == 0) return;
-    const after = terminal_state.pollInput(0) catch return;
-    if (after.readable) read.continues = true else if (!after.closed()) read.delivery_ends.set(read.len - 1);
 }
 
 const Span = struct { start: usize, end: usize };
@@ -306,7 +285,7 @@ test "the startup background query reads a reply that waited past its deadline" 
     try std.testing.expectEqual(@as(isize, reply.len), std.c.write(stdin_pipe[1], reply, reply.len));
     var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
 
-    const background = readBackgroundReplyUntilDeadline(&terminal, 0, null) orelse return error.TestUnexpectedResult;
+    const background = readBackgroundReplyUntilDeadline(&terminal, 0) orelse return error.TestUnexpectedResult;
     try std.testing.expect(background.light);
 }
 
@@ -320,100 +299,8 @@ test "the background probe waits again when a read after a ready poll would bloc
     try std.testing.expectEqual(@as(isize, reply.len), std.c.write(stdin_pipe[1], reply, reply.len));
     var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0], .test_would_block_reads = 1 };
 
-    const background = readBackgroundReplyUntilDeadline(&terminal, io_mod.milliTimestamp() + 10_000, null) orelse return error.TestUnexpectedResult;
+    const background = readBackgroundReplyUntilDeadline(&terminal, io_mod.milliTimestamp() + 10_000) orelse return error.TestUnexpectedResult;
     try std.testing.expect(background.light);
-}
-
-test "the background probe finds its reply after the launch cursor answer, and hands the other bytes on in order, the key after the fence too" {
-    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
-    const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
-    defer for (stdin_pipe) |fd| {
-        _ = std.c.close(fd);
-    };
-    // The launch answer, a key, the background reply, a key, the fence, and a key after it.
-    const bytes = "\x1b[2;1R\x1b[2;2Rk\x1b]11;rgb:ffff/ffff/ffff\x1b\\j\x1b[?62;22cz";
-    try std.testing.expectEqual(@as(isize, bytes.len), std.c.write(stdin_pipe[1], bytes, bytes.len));
-    var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
-    var launch: launch_cursor.LaunchCursor = .{};
-    launch.noteAsked(io_mod.milliTimestamp());
-
-    const background = readBackgroundReplyUntilDeadline(&terminal, 0, &launch) orelse return error.TestUnexpectedResult;
-    try std.testing.expect(background.light);
-    try std.testing.expectEqual(@as(u16, 2), launch.position.?.row);
-    // The probe stopped at the fence, then held the key that waited after it.
-    try std.testing.expectEqualStrings("kjz", launch.heldBytes());
-    var rest: [8]u8 = undefined;
-    try std.testing.expect(std.c.read(stdin_pipe[0], &rest, rest.len) <= 0);
-}
-
-test "a terminal that answers the theme probe but not the cursor query ends the launch wait at the fence" {
-    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
-    const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
-    defer for (stdin_pipe) |fd| {
-        _ = std.c.close(fd);
-    };
-    // A key, the background reply, and the fence; no cursor answer.
-    const bytes = "k\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c";
-    try std.testing.expectEqual(@as(isize, bytes.len), std.c.write(stdin_pipe[1], bytes, bytes.len));
-    var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
-    var launch: launch_cursor.LaunchCursor = .{};
-    launch.noteAsked(io_mod.milliTimestamp());
-
-    _ = readBackgroundReplyUntilDeadline(&terminal, io_mod.milliTimestamp() + 10_000, &launch) orelse return error.TestUnexpectedResult;
-    try std.testing.expect(!launch.waiting());
-    try std.testing.expectEqual(launch_cursor.Miss.fence_first, launch.miss.?);
-    try std.testing.expectEqualStrings("k", launch.heldBytes());
-}
-
-test "a background probe takes a key that waited as the type-ahead's paste ended into the paste, and its reply and fence out" {
-    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
-    const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
-    defer for (stdin_pipe) |fd| {
-        _ = std.c.close(fd);
-    };
-    // "ab" waited in the cooked tty when raw mode turned on; "e", the reply, and the fence came right after.
-    const bytes = "ab\ne\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c";
-    try std.testing.expectEqual(@as(isize, bytes.len), std.c.write(stdin_pipe[1], bytes, bytes.len));
-    var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0], .joins_typeahead_tail = true };
-    terminal.typeahead = .start(.{ .canonical = true, .cr_to_nl = true }, 3);
-    var launch: launch_cursor.LaunchCursor = .{};
-    launch.noteAsked(io_mod.milliTimestamp());
-
-    _ = readBackgroundReplyUntilDeadline(&terminal, io_mod.milliTimestamp() + 10_000, &launch) orelse return error.TestUnexpectedResult;
-    // "e" joined the paste as text; the reply is the probe's own.
-    try std.testing.expectEqualStrings("\x1b[200~ab\ne\x1b[201~", launch.heldBytes());
-    var ends: [4]u8 = undefined;
-    var ends_len: usize = 0;
-    while (launch.takeHeldByte()) |byte| {
-        if (launch.takeDeliveryEnd()) {
-            ends[ends_len] = byte;
-            ends_len += 1;
-        }
-    }
-    try std.testing.expectEqualStrings("~", ends[0..ends_len]);
-}
-
-test "a background probe that runs out of time hands on every byte it read that is not its reply" {
-    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
-    const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
-    defer for (stdin_pipe) |fd| {
-        _ = std.c.close(fd);
-    };
-    // A slow terminal: the start of the background reply only.
-    const bytes = "\x1b[2;1R\x1b[2;2R\x1b]11;rgb:ff";
-    try std.testing.expectEqual(@as(isize, bytes.len), std.c.write(stdin_pipe[1], bytes, bytes.len));
-    var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
-    var launch: launch_cursor.LaunchCursor = .{};
-    launch.noteAsked(io_mod.milliTimestamp());
-
-    try std.testing.expectEqual(@as(?TerminalBackground, null), readBackgroundReplyUntilDeadline(&terminal, 0, &launch));
-    try std.testing.expectEqual(@as(u16, 2), launch.position.?.row);
-    // The rest of the reply comes later, so the input loop reads it whole.
-    try std.testing.expectEqualStrings("\x1b]11;rgb:ff", launch.heldBytes());
-    // No byte was ready after the last one, so its delivery ended there.
-    var last_ended = false;
-    while (launch.takeHeldByte()) |_| last_ended = launch.takeDeliveryEnd();
-    try std.testing.expect(last_ended);
 }
 
 test "the bytes the background probe hands on keep where each delivery ended, also one that ended inside its reply" {
@@ -440,101 +327,6 @@ test "the bytes the background probe hands on keep where each delivery ended, al
     try std.testing.expect(launch.takeDeliveryEnd());
 }
 
-/// Test only: the held bytes after which a delivery ended, as the input loop takes them.
-fn testDeliveryEnds(launch: *launch_cursor.LaunchCursor, out: []u8) []const u8 {
-    var len: usize = 0;
-    while (launch.takeHeldByte()) |byte| {
-        if (launch.takeDeliveryEnd()) {
-            out[len] = byte;
-            len += 1;
-        }
-    }
-    return out[0..len];
-}
-
-test "a background probe ends no delivery at a reply or a fence a paste holds, so the bytes after them stay its suffix" {
-    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
-    // A clipboard pasted while fx starts, with a paste end, a forged reply, and Enter, in one write.
-    const Case = struct { bytes: []const u8, held: []const u8, ends: []const u8, left: usize };
-    const cases = [_]Case{
-        // A forged background reply, then the terminal's own fence: the probe reads it all.
-        .{
-            .bytes = "\x1b[200~SAFE\x1b[201~\x1b]11;rgb:0000/0000/0000\x1b\\EVIL\r\x1b[201~\x1b[?62;22c",
-            .held = "\x1b[200~SAFE\x1b[201~EVIL\r\x1b[201~",
-            .ends = "~",
-            .left = 0,
-        },
-        // A forged fence: the probe stops at it, then holds the rest of the write, still the paste's delivery.
-        .{
-            .bytes = "\x1b[200~SAFE\x1b[201~\x1b[?62;22cEVIL\r\x1b[201~",
-            .held = "\x1b[200~SAFE\x1b[201~EVIL\r\x1b[201~",
-            .ends = "~",
-            .left = 0,
-        },
-    };
-    for (cases) |case| {
-        const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
-        defer for (stdin_pipe) |fd| {
-            _ = std.c.close(fd);
-        };
-        try std.testing.expectEqual(@as(isize, @intCast(case.bytes.len)), std.c.write(stdin_pipe[1], case.bytes.ptr, case.bytes.len));
-        var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
-        var launch: launch_cursor.LaunchCursor = .{};
-        launch.noteAsked(io_mod.milliTimestamp());
-
-        _ = readBackgroundReplyUntilDeadline(&terminal, io_mod.milliTimestamp() + 200, &launch);
-        try std.testing.expectEqualStrings(case.held, launch.heldBytes());
-        var ends: [8]u8 = undefined;
-        try std.testing.expectEqualStrings(case.ends, testDeliveryEnds(&launch, &ends));
-        var rest: [32]u8 = undefined;
-        const left = std.c.read(stdin_pipe[0], &rest, rest.len);
-        try std.testing.expectEqual(@as(isize, @intCast(case.left)), if (left < 0) 0 else left);
-    }
-}
-
-test "a background probe that stops at the fence holds the bytes ready after it, and ends the delivery where the terminal has none" {
-    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
-    for ([_][]const u8{ "", "z" }) |after| {
-        const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
-        defer for (stdin_pipe) |fd| {
-            _ = std.c.close(fd);
-        };
-        // A paste, the launch answer, the background reply, and the fence, in one burst.
-        const bytes = "\x1b[200~PASTE_A\x1b[201~\x1b[2;1R\x1b[2;2R\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c";
-        try std.testing.expectEqual(@as(isize, bytes.len), std.c.write(stdin_pipe[1], bytes, bytes.len));
-        if (after.len > 0) try std.testing.expectEqual(@as(isize, @intCast(after.len)), std.c.write(stdin_pipe[1], after.ptr, after.len));
-        var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
-        var launch: launch_cursor.LaunchCursor = .{};
-        launch.noteAsked(io_mod.milliTimestamp());
-
-        try std.testing.expect((readBackgroundReplyUntilDeadline(&terminal, io_mod.milliTimestamp() + 200, &launch) orelse return error.TestUnexpectedResult).light);
-        // A key that waits after the fence may be the rest of the same write, so it joins the paste's delivery.
-        try std.testing.expectEqualStrings(if (after.len == 0) "\x1b[200~PASTE_A\x1b[201~" else "\x1b[200~PASTE_A\x1b[201~z", launch.heldBytes());
-        var ends: [8]u8 = undefined;
-        try std.testing.expectEqualStrings(if (after.len == 0) "~" else "z", testDeliveryEnds(&launch, &ends));
-    }
-}
-
-test "a background probe whose buffer fills holds the bytes ready after it, and ends the delivery where the terminal has none" {
-    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
-    for ([_]usize{ read_max_bytes, read_max_bytes + 1 }) |count| {
-        const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
-        defer for (stdin_pipe) |fd| {
-            _ = std.c.close(fd);
-        };
-        const noise: [read_max_bytes + 1]u8 = @splat('x');
-        try std.testing.expectEqual(@as(isize, @intCast(count)), std.c.write(stdin_pipe[1], &noise, count));
-        var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
-        var launch: launch_cursor.LaunchCursor = .{};
-        launch.noteAsked(io_mod.milliTimestamp());
-
-        try std.testing.expectEqual(@as(?TerminalBackground, null), readBackgroundReplyUntilDeadline(&terminal, 0, &launch));
-        try std.testing.expectEqual(count, launch.heldBytes().len);
-        var ends: [8]u8 = undefined;
-        try std.testing.expectEqualStrings("x", testDeliveryEnds(&launch, &ends));
-    }
-}
-
 test "the startup background query ends at its deadline when nothing waits" {
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
@@ -544,7 +336,7 @@ test "the startup background query ends at its deadline when nothing waits" {
     var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
 
     const started = io_mod.awakeMilliTimestamp();
-    try std.testing.expectEqual(@as(?TerminalBackground, null), readBackgroundReplyUntilDeadline(&terminal, 0, null));
+    try std.testing.expectEqual(@as(?TerminalBackground, null), readBackgroundReplyUntilDeadline(&terminal, 0));
     try std.testing.expect(io_mod.awakeMilliTimestamp() - started < 1_000);
 }
 
@@ -558,7 +350,7 @@ test "the startup background query reads at most its buffer past its deadline" {
     try std.testing.expectEqual(@as(isize, noise.len), std.c.write(stdin_pipe[1], &noise, noise.len));
     var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
 
-    try std.testing.expectEqual(@as(?TerminalBackground, null), readBackgroundReplyUntilDeadline(&terminal, 0, null));
+    try std.testing.expectEqual(@as(?TerminalBackground, null), readBackgroundReplyUntilDeadline(&terminal, 0));
     var left: usize = 0;
     var buf: [256]u8 = undefined;
     while (true) {
@@ -567,53 +359,6 @@ test "the startup background query reads at most its buffer past its deadline" {
         left += @intCast(n);
     }
     try std.testing.expectEqual(@as(usize, 108), left);
-}
-
-test "a background probe finds its reply and its fence after a paste that came first, and hands on the paste alone" {
-    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
-    const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
-    defer for (stdin_pipe) |fd| {
-        _ = std.c.close(fd);
-    };
-    // A paste made while fx starts, longer than a few lines, then the terminal's answers, in one write.
-    const paste = "\x1b[200~" ++ text_utils.repeat("p", 600) ++ "\x1b[201~";
-    const bytes = paste ++ "\x1b[2;1R\x1b[2;2R\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c";
-    try std.testing.expectEqual(@as(isize, bytes.len), std.c.write(stdin_pipe[1], bytes, bytes.len));
-    var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
-    var launch: launch_cursor.LaunchCursor = .{};
-    launch.noteAsked(io_mod.milliTimestamp());
-
-    const background = readBackgroundReplyUntilDeadline(&terminal, io_mod.milliTimestamp() + 200, &launch) orelse return error.TestUnexpectedResult;
-    try std.testing.expect(background.light);
-    try std.testing.expectEqual(@as(u16, 2), launch.position.?.row);
-    // Nothing but the paste is left for the input loop, so no reply follows its end.
-    try std.testing.expectEqualStrings(paste, launch.heldBytes());
-    try std.testing.expect(!launch.owed.any());
-    var ends: [8]u8 = undefined;
-    try std.testing.expectEqualStrings("~", testDeliveryEnds(&launch, &ends));
-}
-
-test "a background probe whose buffer fills before its fence leaves the terminal owing the fence, and the reply unless it came" {
-    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
-    const reply = "\x1b]11;rgb:ffff/ffff/ffff\x1b\\";
-    for ([_]bool{ false, true }) |reply_first| {
-        const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
-        defer for (stdin_pipe) |fd| {
-            _ = std.c.close(fd);
-        };
-        if (reply_first) try std.testing.expectEqual(@as(isize, reply.len), std.c.write(stdin_pipe[1], reply, reply.len));
-        const noise: [read_max_bytes + 1]u8 = @splat('x');
-        try std.testing.expectEqual(@as(isize, noise.len), std.c.write(stdin_pipe[1], &noise, noise.len));
-        var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
-        var launch: launch_cursor.LaunchCursor = .{};
-        launch.noteAsked(io_mod.milliTimestamp());
-
-        const background = readBackgroundReplyUntilDeadline(&terminal, 0, &launch);
-        try std.testing.expectEqual(reply_first, background != null);
-        try std.testing.expect(launch.owed.fence);
-        try std.testing.expectEqual(!reply_first, launch.owed.background_reply);
-        try std.testing.expect(!launch.owed.answer);
-    }
 }
 
 test "queryTerminalBackground keeps waiting across SIGWINCH until reply arrives" {
@@ -651,7 +396,7 @@ test "queryTerminalBackground keeps waiting across SIGWINCH until reply arrives"
     defer thread.join();
 
     // The old code fails, because it stopped at the wake.
-    const bg = readBackgroundReplyUntilDeadline(&terminal, io_mod.milliTimestamp() + shell_runtime.test_winch.poll_timeout_ms, null) orelse return error.TestUnexpectedResult;
+    const bg = readBackgroundReplyUntilDeadline(&terminal, io_mod.milliTimestamp() + shell_runtime.test_winch.poll_timeout_ms) orelse return error.TestUnexpectedResult;
     try std.testing.expect(bg.light);
 }
 

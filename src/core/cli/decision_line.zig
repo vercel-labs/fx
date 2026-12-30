@@ -32,7 +32,7 @@ const one_shot_tainted_notice = "Input came before the question showed, so this 
 
 /// `one_shot_tainted_notice` when that input left a line open: fx reads the
 /// rest of the line before it goes on.
-const one_shot_open_line_notice = "Input came before the question showed, so this counts as no. Press Enter to go on.\n";
+const one_shot_open_line_notice = "Input came before the question showed, so this counts as no. Press enter to go on.\n";
 
 /// The line a decision prompt writes when its drop was tainted.
 pub const tainted_notice = "Input from a paste was still arriving, so this counts as no.\n";
@@ -78,7 +78,7 @@ pub fn dropWaiting(fd: std.posix.fd_t, marks: *paste_marks.Tracker, read_cut: ?*
     reading.cc[@backingInt(std.posix.V.TIME)] = 0;
     io_mod.tcsetattr(fd, .NOW, reading) catch return .{};
     defer io_mod.tcsetattr(fd, .NOW, own) catch |err| {
-        debug_trace.logf("decision", "terminal mode not put back after a decision's input drop err={s}", .{@errorName(err)});
+        debug_trace.logf("decision", "terminal mode not put back after a decision's input drop err={t}", .{err});
     };
     const markers_before = marks.markers;
     var dropped: usize = 0;
@@ -369,7 +369,7 @@ pub const OneShot = struct {
         if (!self.on_terminal) return;
         if (!paste_marks.leftUnfinished(&self.marks, self.line_open)) return;
         debug_trace.logf("decision", "input is still open as a [y/N] prompt ends: read to its end paste={} line={}", .{ self.marks.inside, self.line_open });
-        _ = self.readOpenPaste(self.fd) catch |err| debug_trace.logf("decision", "open input at the end of a prompt not read: {s}", .{@errorName(err)});
+        _ = self.readOpenPaste(self.fd) catch |err| debug_trace.logf("decision", "open input at the end of a prompt not read: {t}", .{err});
     }
 
     /// Ends the question. Inside a span, paste mode stays on until `endSpan`.

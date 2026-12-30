@@ -82,7 +82,7 @@ pub fn leftoverInsertFails(index: usize) bool {
 /// close of the child can land there.
 pub var test_failed_start_ended: if (builtin.is_test) ?*const fn (child_id: []const u8) void else void = if (builtin.is_test) null else {};
 
-/// Called by `Runtime.endUserWork` between the end of a waiting message's
+/// Called by `Runtime.endUserWorkWithDetails` between the end of a waiting message's
 /// failed start and the building of its report.
 pub fn failedStartEnded(child_id: []const u8) void {
     if (comptime build_options.libfx) return;

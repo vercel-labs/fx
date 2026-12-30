@@ -214,7 +214,7 @@ pub const Client = struct {
     method: Method = .none,
 };
 
-pub const Grant = union(enum) {
+const Grant = union(enum) {
     code: struct { code: []const u8, verifier: []const u8, redirect_uri: []const u8 },
     refresh: []const u8,
     /// RFC 7009 revocation: the token, and which kind it is.
@@ -404,7 +404,7 @@ pub const ScopeSet = struct {
     names: [max_scopes][]const u8 = undefined,
     count: u8 = 0,
 
-    pub fn bit(s: *ScopeSet, a: Allocator, name: []const u8) Allocator.Error!u32 {
+    fn bit(s: *ScopeSet, a: Allocator, name: []const u8) Allocator.Error!u32 {
         for (s.names[0..s.count], 0..) |n, i| if (std.mem.eql(u8, n, name)) return @as(u32, 1) << @intCast(i);
         if (s.count == s.names.len) return 0;
         s.names[s.count] = try a.dupe(u8, name);

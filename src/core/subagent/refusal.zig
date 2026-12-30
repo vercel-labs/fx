@@ -47,10 +47,8 @@ pub const Refusal = union(enum) {
     wait_unavailable,
     // A message the named subagent cannot take now.
     child_busy,
-    override_after_create,
     child_closing,
     child_unavailable: Unavailable,
-    child_not_persistent,
     child_cancelled,
     child_restarting,
     state_unavailable,
@@ -90,13 +88,11 @@ pub const Refusal = union(enum) {
             }),
             .wait_unavailable => try writer.writeAll("wait is not available here. A subagent's report arrives on its own when its work ends, so keep working or end your turn."),
             .child_busy => try writer.writeAll("The subagent is busy, and instructions can only be set while it is idle. Send the message again without instructions, or wait for its report and then send it with them."),
-            .override_after_create => try writer.writeAll("model, effort and profile are fixed when a subagent is created, so this one keeps its own: send the message again without them. To change them, close it and start a new one, which loses its conversation."),
             .child_closing => try writer.writeAll("The subagent is being closed and takes no message. Once it is gone, a message to its name starts a new one, or use another name."),
             .child_unavailable => |unavailable| switch (unavailable) {
                 .not_open => |named| try writeNotOpen(writer, named.agent, named.open),
                 .finished => try writer.writeAll("That subagent has finished and takes no more messages. Message a new name to start another."),
             },
-            .child_not_persistent => try writer.writeAll("That subagent comes from an older session and takes no messages. Message a new name to start another."),
             .child_cancelled => try writer.writeAll("The subagent's turn was cancelled before it took the message, so it was not sent. Call status, then send it again."),
             .child_restarting => try writer.writeAll("fx asked its agents to stop for an upgrade restart, so the message was not sent. Send it again later."),
             .state_unavailable => try writer.writeAll("fx could not reach the subagent's turn, so the message was not sent. Call status, then send it again."),
@@ -272,7 +268,6 @@ pub fn fromReject(code: model_contract.RejectCode) Refusal {
     return switch (code) {
         .child_busy => .child_busy,
         .child_unavailable => .{ .child_unavailable = .finished },
-        .child_not_persistent => .child_not_persistent,
     };
 }
 
@@ -295,12 +290,10 @@ const samples = [_]Refusal{
     .{ .caller_unavailable = .unidentified },
     .wait_unavailable,
     .child_busy,
-    .override_after_create,
     .child_closing,
     .{ .child_unavailable = .{ .not_open = .{ .agent = "ghost", .open = &.{ "reviewer", "fixer" } } } },
     .{ .child_unavailable = .{ .not_open = .{ .agent = "ghost", .open = &.{} } } },
     .{ .child_unavailable = .finished },
-    .child_not_persistent,
     .child_cancelled,
     .child_restarting,
     .state_unavailable,
@@ -429,11 +422,6 @@ test "a refusal says what to do next for the case it names" {
     out.clearRetainingCapacity();
     try (Refusal{ .host_failure = .subagent_limit }).sentence(&out.writer);
     try std.testing.expectEqualStrings("This session already has 256 open subagents, the most it holds. Close one you are done with, or send a message to one that exists.", out.written());
-
-    const fixed: Refusal = .override_after_create;
-    out.clearRetainingCapacity();
-    try fixed.sentence(&out.writer);
-    try std.testing.expectEqualStrings("model, effort and profile are fixed when a subagent is created, so this one keeps its own: send the message again without them. To change them, close it and start a new one, which loses its conversation.", out.written());
 }
 
 test "each validation failure and each turned-away message maps to a refusal with its own code" {
@@ -450,7 +438,6 @@ test "each validation failure and each turned-away message maps to a refusal wit
     try std.testing.expectError(error.OutOfMemory, fromValidation(error.OutOfMemory));
     try std.testing.expectEqualStrings("child_busy", fromReject(.child_busy).code());
     try std.testing.expectEqualStrings("child_unavailable", fromReject(.child_unavailable).code());
-    try std.testing.expectEqualStrings("child_not_persistent", fromReject(.child_not_persistent).code());
 }
 
 test "a subagent at work and one waiting for an approval get the same refusal for instructions" {

@@ -537,7 +537,7 @@ describe("Ctrl+O full detail", () => {
     try {
       session = await start(shellQuote(FX_BIN), env.workspace, env.env);
       await session.sendText("Block me four times");
-      await session.waitForText("press Esc and rephrase", TIMEOUT);
+      await session.waitForText("press esc and rephrase", TIMEOUT);
       // At fx's question, one Esc ends the turn.
       await session.sendKeys("Escape");
       await session.waitForText("▪ Cancelled", TIMEOUT);
@@ -579,7 +579,7 @@ describe("Ctrl+O full detail", () => {
       await session.waitForText("▪ Cancelled", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
       await session.sendText("/skills");
-      await session.waitForText(/^skills\s/m, TIMEOUT);
+      await session.waitForText(/^Skills\s/m, TIMEOUT);
       await session.sendKeys("Escape");
       await session.waitForComposer(TIMEOUT);
       const live = await fullDetail(session);
@@ -1000,9 +1000,9 @@ describe("Ctrl+O full detail", () => {
       // Each call's rows keep the text that streamed in, shown as text.
       expectInOrder(live, [
         ["Calling with deep arguments."],
-        ["arguments:"],
+        ["Arguments:"],
         ['{"path":"a.txt","deep":{"a":{"a":'],
-        ["arguments:"],
+        ["Arguments:"],
         ['{"run":"edit_file","arguments":{"a":{"a":'],
         ["DEEP_ARGUMENTS_DONE"],
       ]);
@@ -1085,12 +1085,12 @@ describe("Ctrl+O full detail", () => {
         ["Unsupported tool: no_such_tool"],
         ["● Exited 1 echo VALID-1; exit 1"],
         ["VALID-1"],
-        ["exit code 1"],
+        ["Exit code 1"],
         ["● Couldn't edit a.txt"],
         ["● Edited a.txt +1 / -1"],
         ["● Exited 3 echo VALID-2; exit 3"],
         ["VALID-2"],
-        ["exit code 3"],
+        ["Exit code 3"],
         ["UNKNOWN_ORDER_DONE"],
       ]);
     };

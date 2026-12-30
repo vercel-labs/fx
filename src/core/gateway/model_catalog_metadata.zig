@@ -17,9 +17,6 @@ pub fn fromCatalogEntry(entry: model_catalog.ModelCatalogEntry) model_capabiliti
         .refuses_tools = entry.refuses_tools,
         .supports_vision = entry.has_vision,
         .supports_file_input = entry.has_file_input,
-        .supports_web_search = entry.has_web_search,
-        .supports_explicit_caching = entry.has_explicit_caching,
-        .supports_implicit_caching = entry.has_implicit_caching,
         .context_window = optionalPositiveU32(entry.context_window),
         .max_output_tokens = optionalPositiveU32(entry.max_tokens),
     };
@@ -51,9 +48,6 @@ test "fromCatalogEntry preserves catalog capability metadata" {
     try std.testing.expect(metadata.supports_tool_use);
     try std.testing.expect(metadata.supports_vision);
     try std.testing.expect(metadata.supports_file_input);
-    try std.testing.expect(metadata.supports_web_search);
-    try std.testing.expect(metadata.supports_explicit_caching);
-    try std.testing.expect(metadata.supports_implicit_caching);
     try std.testing.expectEqual(@as(?u32, 256_000), metadata.context_window);
     try std.testing.expectEqual(@as(?u32, 32_000), metadata.max_output_tokens);
 

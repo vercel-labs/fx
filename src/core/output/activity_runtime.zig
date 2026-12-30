@@ -33,6 +33,9 @@ pub const ToolPresentationRecord = struct {
     cancellation_presentation: CancellationPresentation = .none,
     phase: ToolLifecyclePhase,
     focus_seq: u64,
+    /// Host wall clock (`io_mod.milliTimestamp`) when this call first entered
+    /// `.authoritative`, or 0 while provisional/unset.
+    started_ms: i64 = 0,
     /// The row's own line, owned, from the first status of the command the
     /// call runs or follows (`fx session status`) until a new line of the
     /// row's own replaces it: each status shows after it.
@@ -83,17 +86,8 @@ pub const ActivityProjection = union(enum) {
         tone: Tone = .thinking,
     };
 
-    pub const ToolSlot = struct {
-        entry_id: u32,
-        fallback_label: []const u8,
-        active: bool,
-        kind: types.ToolActivityKind,
-        thinking_label: ?[]const u8 = null,
-    };
-
     none,
     turn_thinking: TurnThinking,
-    tool_slot: ToolSlot,
 };
 
 /// Immutable view of lifecycle state. Slice fields borrow presenter-owned
@@ -103,7 +97,6 @@ pub const LifecycleSnapshot = struct {
     active_tool_count: usize,
     focused_entry_id: ?u32,
     focused_activity_kind: ?types.ToolActivityKind,
-    activity: ActivityProjection,
 };
 
 /// Result of one lifecycle mutation. Any slices in the terminal record share
@@ -235,6 +228,16 @@ pub const ToolActivityState = struct {
             if (record_ptr.phase != .terminal) count += 1;
         }
         return count;
+    }
+
+    pub fn earliestAuthoritativeStartMs(self: *const ToolActivityState) ?i64 {
+        var earliest: ?i64 = null;
+        var iterator = self.records.valueIterator();
+        while (iterator.next()) |record_ptr| {
+            if (record_ptr.phase != .authoritative or record_ptr.started_ms <= 0) continue;
+            earliest = if (earliest) |current| @min(current, record_ptr.started_ms) else record_ptr.started_ms;
+        }
+        return earliest;
     }
 
     pub fn needsTurnCancellationNoticeAfterTerminal(
@@ -621,7 +624,6 @@ test "lifecycle transition reports focus changes from immutable snapshots" {
             .active_tool_count = 1,
             .focused_entry_id = 4,
             .focused_activity_kind = .read,
-            .activity = .none,
         },
         .applied_activity_kind = .read,
         .terminal_record = null,

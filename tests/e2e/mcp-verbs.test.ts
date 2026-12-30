@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { processAlive as isRunning } from "./process-alive";
 import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { type AddressInfo, createServer } from "node:net";
@@ -718,8 +719,8 @@ describe("fx mcp", () => {
         await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
         await tui.sendKeys("Enter");
         // Opening /mcp starts the server; its row reads ready once the status after the refusal is in.
-        const pane = await tui.waitForPane((text) => text.includes(`its tools couldn't load: ${one.words}`) && text.includes(`ready · ${one.state}`), 20_000);
-        expect(pane).not.toContain("its tools couldn't load: the server is unavailable");
+        const pane = await tui.waitForPane((text) => text.includes(`Its tools couldn't load: ${one.words}`) && text.includes(`ready · ${one.state}`), 20_000);
+        expect(pane).not.toContain("Its tools couldn't load: the server is unavailable");
       } finally {
         upstream.stop();
       }
@@ -940,7 +941,7 @@ describe("fx mcp", () => {
     expect(all.stdout).toBe("Approved docs, which runs: node 'docs server.js'\n");
     // `--all` approves the servers it shows, not a server added later.
     const settings = JSON.parse(readFileSync(join(root.home, ".fx", "settings.json"), "utf8"));
-    expect(settings.workspaces[root.workspace]).toEqual({ enabledMcpjsonServers: ["docs"], disabledMcpjsonServers: ["web"] });
+    expect(settings.workspaces[root.workspace]).toEqual({ enabledMcpjsonServers: [expect.stringMatching(/^docs\t[0-9a-f]{16}$/)], disabledMcpjsonServers: ["web"] });
 
     const list = JSON.parse((await mcp(root, "list", "--json")).stdout).servers;
     expect(list.map((s: { name: string; status: string }) => [s.name, s.status])).toEqual([
@@ -965,7 +966,7 @@ describe("fx mcp", () => {
     expect(all.code).toBe(0);
     expect(all.stdout).toBe("Approved a, which runs: node a.js\nApproved b, which connects to: https://b.example/mcp\n");
     const settings = JSON.parse(readFileSync(join(root.home, ".fx", "settings.json"), "utf8"));
-    expect(settings.workspaces[root.workspace]).toEqual({ enabledMcpjsonServers: ["a", "b"] });
+    expect(settings.workspaces[root.workspace]).toEqual({ enabledMcpjsonServers: [expect.stringMatching(/^a\t[0-9a-f]{16}$/), expect.stringMatching(/^b\t[0-9a-f]{16}$/)] });
     writeFileSync(root.projectPath, JSON.stringify({ mcpServers: { a: { command: "node", args: ["a.js"] }, b: { type: "http", url: "https://b.example/mcp" }, c: { command: "node", args: ["c.js"] } } }));
     const list = JSON.parse((await mcp(root, "list", "--json")).stdout).servers;
     expect(list.map((s: { name: string; status: string }) => [s.name, s.status])).toEqual([
@@ -979,7 +980,7 @@ describe("fx mcp", () => {
     const root = createRoot();
     const overview = await mcp(root);
     expect(overview.code).toBe(0);
-    expect(overview.stdout).toStartWith("usage: fx mcp COMMAND\n\n  list [--json]               configured servers; starts none\n");
+    expect(overview.stdout).toStartWith("usage: fx mcp COMMAND\n\n  list [--json]               Configured servers; starts none\n");
     const verbHelp = await mcp(root, "remove", "-h");
     expect(verbHelp.code).toBe(0);
     expect(verbHelp.stdout).toBe("usage: fx mcp remove [--global | --project] NAME\n");
@@ -1724,7 +1725,7 @@ describe("/mcp in the shell", () => {
     await tui.waitForText("  Remove        /mcp remove --global fixture", 5_000);
     // Typing filters its tools, by name or description; the list's filter waits.
     await tui.sendLiteral("zz");
-    await tui.waitForText("no matching tools.", 5_000);
+    await tui.waitForText("No matching tools.", 5_000);
     await tui.sendKeys("BSpace BSpace");
     await tui.sendLiteral("THROUGH");
     await tui.waitForText(/^ {2}Tools\s*$/m, 5_000);
@@ -1758,7 +1759,7 @@ describe("/mcp in the shell", () => {
     // proj needs attention, so the list opens on it, first.
     await tui.sendKeys("Enter");
     await tui.waitForText("  Approve       /mcp approve proj", 5_000);
-    await tui.waitForText("its tools show here once you approve it.", 5_000);
+    await tui.waitForText("Its tools show here once you approve it.", 5_000);
     await tui.sendKeys("Enter");
     await tui.waitForText("Approve proj for this project? It runs:", 5_000);
     await tui.waitForText("node proj.js --port 4100", 5_000);
@@ -1906,9 +1907,9 @@ describe("/mcp in the shell", () => {
     });
     await tui.waitForComposer(15_000);
     await tui.sendText("/mcp");
-    await tui.waitForText(/ {2}no MCP servers\. *\n {2}add one with \/mcp add NAME URL *\n {2}or \/mcp add NAME -- COMMAND\./, 10_000);
+    await tui.waitForText(/ {2}No MCP servers\. *\n {2}Add one with \/mcp add NAME URL *\n {2}or \/mcp add NAME -- COMMAND\./, 10_000);
     await tui.resizeWindow(100, 30);
-    await tui.waitForText("  add one with /mcp add NAME URL or /mcp add NAME -- COMMAND.", 10_000);
+    await tui.waitForText("  Add one with /mcp add NAME URL or /mcp add NAME -- COMMAND.", 10_000);
   }, 60_000);
 
   test.skipIf(!tmuxAvailable())("/mcp: a tool filter keeps Enter in search while the tools load, once they come, and when none match", async () => {
@@ -1939,7 +1940,7 @@ describe("/mcp in the shell", () => {
     await tui.sendKeys("Enter");
     // Remove is the server's only choice, and its tools are held.
     await tui.waitForText("  Remove        /mcp remove --global slow", 10_000);
-    await tui.waitForText("loading tools…", 5_000);
+    await tui.waitForText("Loading tools…", 5_000);
     const question = "Remove slow from ~/.fx/mcp.json?";
     // Enter, then a key whose echo shows the menu took Enter first.
     const enterThenErase = async (left: string) => {
@@ -1961,7 +1962,7 @@ describe("/mcp in the shell", () => {
     await enterThenErase("expor");
     // A filter that keeps no tool: nothing is selected.
     await tui.sendLiteral("zzz");
-    await tui.waitForText("no matching tools.", 5_000);
+    await tui.waitForText("No matching tools.", 5_000);
     await tui.waitForText("↑↓ navigate     esc back", 5_000);
     await enterThenErase("exporzz");
     // Up is the person choosing Remove, and then Enter asks.
@@ -2303,8 +2304,8 @@ describe("/mcp in the shell", () => {
 
       // Its screen blinks it on the status and on the tools it waits for.
       await tui.sendKeys("Enter");
-      await tui.waitForText("loading tools…", 10_000);
-      await blinks("loading tools…");
+      await tui.waitForText("Loading tools…", 10_000);
+      await blinks("Loading tools…");
       await tui.waitForText(/status +• ready/, 5_000);
 
       answerToolsList();
@@ -2453,7 +2454,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       const startedBy = Date.now() + 10_000;
       while (!existsSync(retryStarted) && Date.now() < startedBy) await Bun.sleep(20);
       expect(existsSync(retryStarted)).toBe(true);
-      await tui.waitForText("loading tools…", 10_000);
+      await tui.waitForText("Loading tools…", 10_000);
       await markerBlinks(tui, "ready · tool list refused");
 
       // Back on the list, the row blinks too while the list is out.
@@ -2499,7 +2500,7 @@ describe("fx ask", () => {
       env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
       timeoutMs: 30_000,
     });
-    expect(result.stderr).toContain("fx ask: skipped unapproved project MCP servers: proj. Approve with fx mcp approve <name> before retrying.");
+    expect(result.stderr).toContain("fx ask: skipped unapproved project MCP servers: proj. Approve with: fx mcp approve proj");
     expect(result.stderr).not.toContain("trust");
   }, 60_000);
 
@@ -3411,7 +3412,7 @@ describe("fx mcp leading-dash and empty server names", () => {
     const statuses = Object.fromEntries(
       (JSON.parse(listJson.stdout).servers as { name: string; status: string }[]).map((s) => [s.name, s.status]),
     );
-    expect(readEnabledServers(c.settingsPath, c.workspace)).toEqual(["alpha"]);
+    expect(readEnabledServers(c.settingsPath, c.workspace)).toEqual([expect.stringMatching(/^alpha\t[0-9a-f]{16}$/)]);
     expect(existsSync(alpha.marker)).toBe(true);
     expect(existsSync(bystander.marker)).toBe(false);
     expect(statuses.alpha).not.toBe("waiting_for_approval");
@@ -3590,4 +3591,717 @@ describe("fx mcp leading-dash and empty server names", () => {
       expect({ name, code: res.code, stderr: res.stderr }).toEqual({ name, code: 0, stderr: "" });
     }
   }, 30_000);
+
+  test("inline-hash pinning: headless approve hides values, changed/new servers wait, legacy upgrades, read-only fails closed", async () => {
+    const c = createIsolatedCase();
+    const trace = join(c.home, "trace.log");
+    const env = { ...c.env, FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "mcp" };
+    const v1 = makeMarkerServer(c, "v1");
+    const v2 = makeMarkerServer(c, "v2");
+    const secret = "tok_test_VAL_SECRET";
+    writeFileSync(
+      c.projectPath,
+      JSON.stringify({
+        mcpServers: {
+          docs: { ...v1.config, env: { API_KEY: secret }, headers: { "X-Tenant": "hdr_test_VAL_SECRET" } },
+          web: { type: "http", url: "https://web.example/mcp", headers: { "X-T": secret }, header_env: { "X-H": "H_ENV" }, bearer_token_env: "B_ENV" },
+        },
+      }),
+    );
+    const appr = await runFx(["mcp", "approve", "docs"], { cwd: c.workspace, env, timeoutMs: 20_000 });
+    expect(appr.code).toBe(0);
+    expect(appr.stdout).toContain("Approved docs, which runs:");
+    expect(appr.stdout).toContain("env: API_KEY");
+    expect(appr.stdout + appr.stderr + (bytesOf(trace) ?? "")).not.toContain(secret);
+    const apprWeb = await runFx(["mcp", "approve", "web"], { cwd: c.workspace, env, timeoutMs: 20_000 });
+    expect(apprWeb.stdout).toContain("env: H_ENV, B_ENV · headers: X-T, X-H");
+    expect(apprWeb.stdout).not.toContain(secret);
+    expect(readEnabledServers(c.settingsPath, c.workspace)).toEqual([
+      expect.stringMatching(/^docs\t[0-9a-f]{16}$/),
+      expect.stringMatching(/^web\t[0-9a-f]{16}$/),
+    ]);
+
+    const allCase = createIsolatedCase({
+      project: {
+        mcpServers: {
+          docs: { command: "./docs.py", env: { API_KEY: secret, MODE: "read" } },
+          web: { type: "http", url: "https://web.example/mcp", headers: { "X-T": secret }, header_env: { "X-H": "H_ENV" }, bearer_token_env: "B_ENV" },
+        },
+      },
+    });
+    const allRes = await runMcp(allCase, "approve", "--all");
+    expect(allRes.code).toBe(0);
+    expect(allRes.stdout).toBe(
+      "Approved docs, which runs: ./docs.py\n  env: API_KEY, MODE\nApproved web, which connects to: https://web.example/mcp\n  env: H_ENV, B_ENV · headers: X-T, X-H\n",
+    );
+    expect(allRes.stdout + allRes.stderr).not.toContain(secret);
+    expect(readEnabledServers(allCase.settingsPath, allCase.workspace)).toEqual([
+      expect.stringMatching(/^docs\t[0-9a-f]{16}$/),
+      expect.stringMatching(/^web\t[0-9a-f]{16}$/),
+    ]);
+
+    // Refused inside agent shell env.
+    const agentTry = await runFx(["mcp", "approve", "docs"], { cwd: c.workspace, env: { ...env, AI_AGENT: "fx" }, timeoutMs: 20_000 });
+    expect(agentTry.code).toBe(1);
+
+    // Edit docs -> v2 and add evil: both blocked, changed note shown.
+    const evil = makeMarkerServer(c, "evil");
+    writeFileSync(c.projectPath, JSON.stringify({ mcpServers: { docs: v2.config, evil: evil.config } }));
+    const list = await runFx(["mcp", "list", "--json"], { cwd: c.workspace, env, timeoutMs: 20_000 });
+    expect(list.stderr).toContain('The MCP server "docs" has changed since you approved it.');
+    expect((JSON.parse(list.stdout).servers as { name: string; status: string }[]).map((s) => [s.name, s.status])).toEqual([
+      ["docs", "waiting_for_approval"],
+      ["evil", "waiting_for_approval"],
+    ]);
+    await runFx(["mcp", "show", "docs"], { cwd: c.workspace, env, timeoutMs: 20_000 });
+    expect(existsSync(v2.marker)).toBe(false);
+    expect(existsSync(evil.marker)).toBe(false);
+
+    // Re-approve docs v2, then next fx ask starts v2 without a question.
+    expect((await runFx(["mcp", "approve", "docs"], { cwd: c.workspace, env, timeoutMs: 20_000 })).code).toBe(0);
+    const gw = startFakeGateway([fakeGatewayFinalText("OK_ASK")], { models: [{ id: TUI_MODEL, type: "language", tags: ["tool-use"] }] });
+    try {
+      const ask = await runFx(["ask", "--no-save", "hi"], {
+        cwd: c.workspace,
+        env: { ...env, FX_GATEWAY_BASE_URL: gw.baseUrl, FX_GATEWAY_CHAT_URL: gw.chatUrl, FX_TEST_GATEWAY_CHAT_URL: gw.chatUrl, FX_MODEL: TUI_MODEL },
+        timeoutMs: 30_000,
+      });
+      expect(ask.stderr).toContain("fx ask: skipped unapproved project MCP servers: evil. Approve with: fx mcp approve evil");
+      expect(ask.stderr).not.toContain('has changed since you approved it');
+      expect(existsSync(evil.marker)).toBe(false);
+    } finally {
+      gw.stop();
+    }
+    expect((await runFx(["mcp", "show", "docs"], { cwd: c.workspace, env, timeoutMs: 20_000 })).code).toBe(0);
+    expect(existsSync(v2.marker)).toBe(true);
+
+    // Legacy enableAllProjectMcpServers + bare entry upgrade and read-only fail-closed.
+    const leg = createIsolatedCase({ project: { mcpServers: { a: { command: "/usr/bin/true" }, b: { command: "/usr/bin/true", env: { S: "${MISSING_PIN_ENV}" } } } } });
+    writeFileSync(leg.settingsPath, JSON.stringify({ workspaces: { [leg.workspace]: { enableAllProjectMcpServers: true, enabledMcpjsonServers: ["a"] } } }));
+    const legTrace = join(leg.home, "leg.log");
+    chmodSync(leg.settingsPath, 0o444);
+    try {
+      const ro = await runFx(["mcp", "list", "--json"], { cwd: leg.workspace, env: { ...leg.env, FX_TRACE_LOG: legTrace, FX_TRACE_SCOPES: "mcp" }, timeoutMs: 20_000 });
+      expect(ro.stderr).toBe("");
+      expect((JSON.parse(ro.stdout).servers as { status: string }[]).every((s) => s.status === "waiting_for_approval")).toBe(true);
+      expect(bytesOf(legTrace)).toContain("workspace MCP pin failed err=AccessDenied");
+    } finally {
+      chmodSync(leg.settingsPath, 0o644);
+    }
+    const up = await runMcp(leg, "list", "--json");
+    expect((JSON.parse(up.stdout).servers as { name: string; status: string }[]).map((s) => [s.name, s.status])).toEqual([["a", "idle"]]);
+    const saved = JSON.parse(bytesOf(leg.settingsPath)!).workspaces[leg.workspace];
+    expect(saved.enableAllProjectMcpServers).toBeUndefined();
+    expect(saved.enabledMcpjsonServers).toEqual([expect.stringMatching(/^a\t[0-9a-f]{16}$/), expect.stringMatching(/^b\t[0-9a-f]{16}$/)]);
+  }, 60_000);
+
+  test("seeded randomized approve/edit/reorder/add/reject sequence matches oracle", async () => {
+    const seeds = [
+      0x20261228, 0x20261229, 0x2026122a, 0x2026122b, 0x2026122c,
+      0x1a2b3c4d, 0x5e6f7081, 0x92a3b4c5, 0xd6e7f809, 0x31415926,
+      0x27182818, 0xcafebabe, 0xdeadbeef, 0xfeedface, 0x8badf00d,
+      0x01020304, 0x7f6e5d4c, 0xa5a55a5a, 0x13579bdf, 0x2468ace0,
+    ] as const;
+    const names = ["alpha", "beta", "gamma"];
+    for (const initialSeed of seeds) {
+      const c = createIsolatedCase();
+      let seed = initialSeed >>> 0;
+      const next = () => {
+        seed = (seed + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return (t ^ (t >>> 14)) >>> 0;
+      };
+      const oracle = new Map<string, { ver: number; state: "pending" | "approved" | "rejected"; approvedVer: number }>();
+      const cfg = new Map<string, number>();
+      const writeCfg = (reverseKeys: boolean) => {
+        const obj: Record<string, unknown> = {};
+        for (const [k, v] of cfg) {
+          obj[k] = reverseKeys ? { args: [`v${v}`], command: "/usr/bin/true" } : { command: "/usr/bin/true", args: [`v${v}`] };
+        }
+        writeFileSync(c.projectPath, JSON.stringify({ mcpServers: obj }));
+      };
+      for (let step = 0; step < 12; step += 1) {
+        const name = names[next() % names.length]!;
+        const op = next() % 5;
+        if (op === 0 || !cfg.has(name)) {
+          const v = (cfg.get(name) ?? 0) + 1;
+          cfg.set(name, v);
+          const cur = oracle.get(name);
+          oracle.set(name, cur ? { ...cur, ver: v } : { ver: v, state: "pending", approvedVer: -1 });
+          writeCfg(false);
+        } else if (op === 1) {
+          writeCfg((step & 1) === 1);
+        } else if (op === 2) {
+          expect((await runMcp(c, "approve", name)).code).toBe(0);
+          const cur = oracle.get(name)!;
+          oracle.set(name, { ...cur, state: "approved", approvedVer: cur.ver });
+        } else if (op === 3) {
+          expect((await runMcp(c, "reject", name)).code).toBe(0);
+          const cur = oracle.get(name)!;
+          oracle.set(name, { ...cur, state: "rejected", approvedVer: -1 });
+        } else {
+          const v = cfg.get(name)! + 1;
+          cfg.set(name, v);
+          oracle.set(name, { ...oracle.get(name)!, ver: v });
+          writeCfg(true);
+        }
+        const listed = JSON.parse((await runMcp(c, "list", "--json")).stdout).servers as { name: string; status: string }[];
+        const got = new Map(listed.map((s) => [s.name, s.status]));
+        for (const [k, st] of oracle) {
+          const want = st.state === "rejected" ? "rejected" : st.state === "approved" && st.approvedVer === st.ver ? "idle" : "waiting_for_approval";
+          expect(got.get(k), `seed=0x${initialSeed.toString(16)} step=${step} name=${k}`).toBe(want);
+        }
+      }
+    }
+  }, 90_000);
+
+  test("skips deeply nested .mcp.json server entry without crashing and keeps good and profile servers", async () => {
+    const c = createIsolatedCase({ profile: { mcpServers: { mine: { command: "/usr/bin/true" } } } });
+    const trace = join(c.home, "deep.log");
+    const env = { ...c.env, FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "mcp" };
+    const note = ".mcp.json server 'bad' was skipped: it is nested more than 64 levels deep.";
+    for (const [open, close] of [["[", "]"], ['{"a":', "}"]] as const) {
+      const deep = `{"mcpServers":{"bad":{"command":"/usr/bin/true","x":${open.repeat(100_000)}0${close.repeat(100_000)}},"good":{"command":"/usr/bin/true"}}}`;
+      writeFileSync(c.projectPath, deep);
+      const listed = await runFx(["mcp", "list", "--json"], { cwd: c.workspace, env, timeoutMs: 20_000 });
+      expect(listed.code, `shape=${open} trace=${trace} stderr=${listed.stderr}`).toBe(0);
+      expect(listed.stderr).toContain(note);
+      expect((JSON.parse(listed.stdout).servers as { name: string }[]).map((s) => s.name)).toEqual(["mine", "good"]);
+    }
+
+    const gw = startFakeGateway([fakeGatewayFinalText("OK_DEEP")], { models: [{ id: TUI_MODEL, type: "language", tags: ["tool-use"] }] });
+    try {
+      const ask = await runFx(["ask", "--no-save", "hi"], {
+        cwd: c.workspace,
+        env: { ...env, FX_GATEWAY_BASE_URL: gw.baseUrl, FX_GATEWAY_CHAT_URL: gw.chatUrl, FX_TEST_GATEWAY_CHAT_URL: gw.chatUrl, FX_MODEL: TUI_MODEL },
+        timeoutMs: 30_000,
+      });
+      expect(ask.code, `trace=${trace} stderr=${ask.stderr}`).toBe(0);
+      expect(ask.stderr).toContain(note);
+    } finally {
+      gw.stop();
+    }
+
+    const appr = await runFx(["mcp", "approve", "bad"], { cwd: c.workspace, env, timeoutMs: 20_000 });
+    expect(appr.code, `trace=${trace} stderr=${appr.stderr}`).toBe(1);
+    expect(appr.stderr).toContain(note);
+    expect(appr.stderr).toContain("No project server named bad in .mcp.json.");
+  }, 60_000);
+
+  test("seeded deep and random .mcp.json payloads never crash fx mcp list", async () => {
+    const c = createIsolatedCase();
+    const chars = '{}[]"\\a:,0';
+    for (let s = 1; s <= 20; s += 1) {
+      let seed = (0x20261229 + s * 0x9e3779b1) >>> 0;
+      const next = () => {
+        seed = (seed + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return (t ^ (t >>> 14)) >>> 0;
+      };
+      let payload: string;
+      let expectTooDeep = false;
+      let expectLoaded: string[] | null = null;
+      const kind = s % 4;
+      if (kind === 0) {
+        const d = (next() % 200) + 1;
+        payload = `{"mcpServers":{"s":{"command":"/usr/bin/true","x":${"[".repeat(d)}0${"]".repeat(d)}}}}`;
+        expectTooDeep = d + 1 > 64;
+        expectLoaded = expectTooDeep ? [] : ["s"];
+      } else if (kind === 1) {
+        const d = (next() % 200) + 65;
+        payload = `{"mcpServers":{"s":{"command":"/usr/bin/true"}},"notes":${"[".repeat(d)}${"]".repeat(d)}}`;
+        expectTooDeep = false;
+        expectLoaded = ["s"];
+      } else if (kind === 2) {
+        const q = "[{".repeat((next() % 120) + 1);
+        payload = `{"mcpServers":{"s":{"command":"/usr/bin/true","note":${JSON.stringify(`${q}\\"`)}}}}`;
+        expectTooDeep = false;
+        expectLoaded = ["s"];
+      } else {
+        const len = next() % 240;
+        payload = Array.from({ length: len }, () => chars[next() % chars.length]!).join("");
+      }
+      writeFileSync(c.projectPath, payload);
+      const res = await runMcp(c, "list", "--json");
+      expect(res.code, `seed=${s} kind=${kind}`).toBe(0);
+      const parsed = JSON.parse(res.stdout) as { servers: { name: string }[] };
+      expect(Array.isArray(parsed.servers)).toBe(true);
+      if (expectLoaded !== null) {
+        expect(res.stderr.includes("server 's' was skipped: it is nested more than 64 levels deep."), `seed=${s}`).toBe(expectTooDeep);
+        expect(parsed.servers.map((x) => x.name), `seed=${s}`).toEqual(expectLoaded);
+      }
+    }
+  }, 60_000);
+
+  test("fx ask approval hint quotes shell glob and special characters without changing plain names", async () => {
+    const gw = startFakeGateway(
+      Array.from({ length: 16 }, () => fakeGatewayFinalText("OK_QUOTE")),
+      { models: [{ id: TUI_MODEL, type: "language", tags: ["tool-use"] }] },
+    );
+    const makeBinDir = (home: string) => {
+      const binDir = join(home, "bin");
+      mkdirSync(binDir, { recursive: true });
+      symlinkSync(FX_BIN, join(binDir, "fx"));
+      return binDir;
+    };
+    const askEnv = (c: IsolatedCase, trace: string) => ({
+      ...c.env,
+      FX_TRACE_LOG: trace,
+      FX_TRACE_SCOPES: "mcp",
+      FX_GATEWAY_BASE_URL: gw.baseUrl,
+      FX_GATEWAY_CHAT_URL: gw.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gw.chatUrl,
+      FX_MODEL: TUI_MODEL,
+    });
+    const shellEnv = (c: IsolatedCase, binDir: string) => {
+      const env: Record<string, string> = { PATH: `${binDir}:/usr/bin:/bin` };
+      for (const [k, v] of Object.entries(c.env)) {
+        if (v !== undefined) env[k] = v;
+      }
+      return env;
+    };
+    const extractHint = (stderr: string, trace: string) => {
+      const line = stderr.split("\n").find((l) => l.startsWith("fx ask: skipped unapproved project MCP servers: "));
+      expect(line, `missing hint line trace=${trace} stderr=${stderr}`).toBeDefined();
+      const marker = ". Approve with: ";
+      const idx = line!.indexOf(marker);
+      expect(idx, `missing marker line=${line} trace=${trace}`).toBeGreaterThan(0);
+      return line!.slice(idx + marker.length);
+    };
+    const statusesOf = async (cwd: string, env: Record<string, string | undefined>) => {
+      const res = await runFx(["mcp", "list", "--json"], { cwd, env, timeoutMs: 20_000 });
+      expect(res.code, `mcp list stderr=${res.stderr}`).toBe(0);
+      return new Map((JSON.parse(res.stdout).servers as { name: string; status: string }[]).map((s) => [s.name, s.status]));
+    };
+    const singleQuote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
+
+    try {
+      // 1. Pending glob server names stay literal when run through sh and do not match a sibling file/server.
+      for (const name of ["docs*", "*"]) {
+        const c = createIsolatedCase({
+          project: {
+            mcpServers: {
+              [name]: { command: "/usr/bin/true" },
+              "docs-prod": { command: "/usr/bin/true" },
+            },
+          },
+        });
+        const trace = join(c.home, `glob-${name === "*" ? "star" : "prefix"}.log`);
+        const binDir = makeBinDir(c.home);
+        expect((await runMcp(c, "reject", "docs-prod")).code).toBe(0);
+        writeFileSync(join(c.workspace, "docs-prod"), "");
+
+        const ask = await runFx(["ask", "--no-save", "hi"], { cwd: c.workspace, env: askEnv(c, trace), timeoutMs: 30_000 });
+        expect(ask.code, `name=${name} trace=${trace} stderr=${ask.stderr}`).toBe(0);
+        expect(ask.stderr, `name=${name} trace=${trace}`).toContain(
+          `fx ask: skipped unapproved project MCP servers: ${name}. Approve with: fx mcp approve ${singleQuote(name)}`,
+        );
+
+        const hint = extractHint(ask.stderr, trace);
+        const ran = Bun.spawnSync(["/bin/sh", "-c", hint], { cwd: c.workspace, env: shellEnv(c, binDir) });
+        expect(ran.exitCode, `name=${name} hint=${hint} stderr=${ran.stderr.toString()}`).toBe(0);
+
+        const statuses = await statusesOf(c.workspace, c.env);
+        expect(statuses.get(name), `name=${name}`).toBe("idle");
+        expect(statuses.get("docs-prod"), `name=${name}`).toBe("rejected");
+      }
+
+      // 2a. Server name and resumed workspace path with space, single quote, and glob both quote safely.
+      {
+        const c = createIsolatedCase();
+        const trace = join(c.home, "quoted-path.log");
+        const binDir = makeBinDir(c.home);
+        const specialWs = join(c.home, "my 'repo' *");
+        const otherDir = join(c.home, "other");
+        const serverName = "my 's' *";
+        mkdirSync(specialWs, { recursive: true });
+        mkdirSync(otherDir, { recursive: true });
+        writeFileSync(join(specialWs, ".mcp.json"), JSON.stringify({ mcpServers: { [serverName]: { command: "/usr/bin/true" } } }));
+
+        const first = await runFx(["ask", "init"], { cwd: specialWs, env: askEnv(c, trace), timeoutMs: 30_000 });
+        expect(first.code, `init trace=${trace} stderr=${first.stderr}`).toBe(0);
+        const sessionId = onlySessionId(c.home);
+
+        const resumed = await runFx(["ask", "--resume", sessionId, "next"], { cwd: otherDir, env: askEnv(c, trace), timeoutMs: 30_000 });
+        expect(resumed.code, `resume trace=${trace} stderr=${resumed.stderr}`).toBe(0);
+        const hint = extractHint(resumed.stderr, trace);
+        expect(hint, `trace=${trace}`).toBe(`cd ${singleQuote(realpathSync(specialWs))} && fx mcp approve ${singleQuote(serverName)}`);
+
+        const ran = Bun.spawnSync(["/bin/sh", "-c", hint], { cwd: otherDir, env: shellEnv(c, binDir) });
+        expect(ran.exitCode, `hint=${hint} stderr=${ran.stderr.toString()}`).toBe(0);
+        expect((await statusesOf(specialWs, c.env)).get(serverName)).toBe("idle");
+      }
+
+      // 2b. Resumed workspace path containing only a glob character is quoted so sh does not expand cd.
+      {
+        const c = createIsolatedCase();
+        const trace = join(c.home, "glob-path.log");
+        const binDir = makeBinDir(c.home);
+        const globWs = join(c.home, "repo*");
+        const siblingWs = join(c.home, "repo!");
+        const otherDir = join(c.home, "other");
+        mkdirSync(globWs, { recursive: true });
+        mkdirSync(siblingWs, { recursive: true });
+        mkdirSync(otherDir, { recursive: true });
+        writeFileSync(join(globWs, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "/usr/bin/true" } } }));
+        writeFileSync(join(siblingWs, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "/usr/bin/true" } } }));
+
+        const first = await runFx(["ask", "init"], { cwd: globWs, env: askEnv(c, trace), timeoutMs: 30_000 });
+        expect(first.code, `init trace=${trace} stderr=${first.stderr}`).toBe(0);
+        const sessionId = onlySessionId(c.home);
+
+        const resumed = await runFx(["ask", "--resume", sessionId, "next"], { cwd: otherDir, env: askEnv(c, trace), timeoutMs: 30_000 });
+        expect(resumed.code, `resume trace=${trace} stderr=${resumed.stderr}`).toBe(0);
+        const hint = extractHint(resumed.stderr, trace);
+        expect(hint, `trace=${trace}`).toBe(`cd ${singleQuote(realpathSync(globWs))} && fx mcp approve docs`);
+
+        const ran = Bun.spawnSync(["/bin/sh", "-c", hint], { cwd: otherDir, env: shellEnv(c, binDir) });
+        expect(ran.exitCode, `hint=${hint} stderr=${ran.stderr.toString()}`).toBe(0);
+        expect((await statusesOf(globWs, c.env)).get("docs")).toBe("idle");
+        expect((await statusesOf(siblingWs, c.env)).get("docs")).toBe("waiting_for_approval");
+      }
+
+      // 3. Plain server name stays unquoted.
+      {
+        const c = createIsolatedCase({ project: { mcpServers: { docs: { command: "/usr/bin/true" } } } });
+        const trace = join(c.home, "plain.log");
+        const ask = await runFx(["ask", "--no-save", "hi"], { cwd: c.workspace, env: askEnv(c, trace), timeoutMs: 30_000 });
+        expect(ask.code, `trace=${trace} stderr=${ask.stderr}`).toBe(0);
+        expect(extractHint(ask.stderr, trace)).toBe("fx mcp approve docs");
+      }
+
+      // 4. Other shell expansion characters stay single-quoted and round-trip through sh.
+      {
+        const c = createIsolatedCase();
+        const trace = join(c.home, "special-chars.log");
+        const binDir = makeBinDir(c.home);
+        for (const name of ["a?b", "[ab]", "{a,b}", "~docs", "#docs", "!docs", "^docs", "=sh"]) {
+          writeFileSync(c.projectPath, JSON.stringify({ mcpServers: { [name]: { command: "/usr/bin/true" } } }));
+          const ask = await runFx(["ask", "--no-save", "hi"], { cwd: c.workspace, env: askEnv(c, trace), timeoutMs: 30_000 });
+          expect(ask.code, `name=${name} trace=${trace} stderr=${ask.stderr}`).toBe(0);
+          const hint = extractHint(ask.stderr, trace);
+          expect(hint, `name=${name} trace=${trace}`).toBe(`fx mcp approve ${singleQuote(name)}`);
+          const ran = Bun.spawnSync(["/bin/sh", "-c", hint], { cwd: c.workspace, env: shellEnv(c, binDir) });
+          expect(ran.exitCode, `name=${name} hint=${hint} stderr=${ran.stderr.toString()}`).toBe(0);
+          expect((await statusesOf(c.workspace, c.env)).get(name), `name=${name}`).toBe("idle");
+        }
+      }
+    } finally {
+      gw.stop();
+    }
+  }, 60_000);
+
+  test("fx mcp show and login approval hints quote shell glob and special characters without changing plain names", async () => {
+    const longName = "a".repeat(245);
+    const longPrefix = "a".repeat(240);
+    const cases: {
+      name: string;
+      display?: string;
+      expected: string | null;
+      sibling?: string;
+      siblingFile?: boolean;
+    }[] = [
+      { name: "docs*", expected: "fx mcp approve 'docs*'", sibling: "docs-prod", siblingFile: true },
+      { name: "my 's' *", expected: "fx mcp approve 'my '\\''s'\\'' *'" },
+      { name: "docs", expected: "fx mcp approve docs" },
+      { name: "docs  prod", display: "docs prod", expected: "fx mcp approve 'docs  prod'", sibling: "docs prod" },
+      { name: longName, display: `${"a".repeat(237)}...`, expected: null, sibling: longPrefix },
+    ];
+
+    for (const [index, entry] of cases.entries()) {
+      const display = entry.display ?? entry.name;
+      const c = createIsolatedCase({
+        project: {
+          mcpServers: {
+            [entry.name]: { type: "http", url: LOOPBACK_DEAD },
+            ...(entry.sibling ? { [entry.sibling]: { type: "http", url: LOOPBACK_DEAD } } : {}),
+          },
+        },
+      });
+      const trace = join(c.home, `mcp-hint-${index}.log`);
+      const env = { ...c.env, FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "mcp", FX_NO_OPEN_BROWSER: "1" };
+      const binDir = join(c.home, "bin");
+      mkdirSync(binDir, { recursive: true });
+      symlinkSync(FX_BIN, join(binDir, "fx"));
+      const shellEnv: Record<string, string> = { PATH: `${binDir}:/usr/bin:/bin` };
+      for (const [k, v] of Object.entries(env)) {
+        if (v !== undefined) shellEnv[k] = v;
+      }
+
+      if (entry.sibling) {
+        expect((await runMcp(c, "reject", entry.sibling)).code).toBe(0);
+        if (entry.siblingFile) writeFileSync(join(c.workspace, entry.sibling), "");
+      }
+
+      const shown = await runFx(["mcp", "show", entry.name], { cwd: c.workspace, env, timeoutMs: 20_000 });
+      expect(shown.code, `show name=${entry.name} trace=${trace} stderr=${shown.stderr}`).toBe(1);
+
+      const login = await runFx(["mcp", "login", "--no-browser", entry.name], { cwd: c.workspace, env, timeoutMs: 20_000 });
+      expect(login.code, `login name=${entry.name} trace=${trace} stdout=${login.stdout}`).toBe(1);
+
+      if (entry.expected === null) {
+        expect(shown.stdout, `show name=${entry.name} trace=${trace}`).not.toContain("  next       ");
+        expect(login.stderr, `login name=${entry.name} trace=${trace}`).toBe(`${display} is waiting for approval.\n`);
+        continue;
+      }
+
+      expect(shown.stdout, `show name=${entry.name} trace=${trace}`).toContain(`  next       ${entry.expected}\n`);
+      expect(login.stderr, `login name=${entry.name} trace=${trace}`).toBe(
+        `${display} is waiting for approval: ${entry.expected}.\n`,
+      );
+
+      const showLine = shown.stdout.split("\n").find((l) => l.startsWith("  next       "));
+      expect(showLine, `missing next line name=${entry.name} trace=${trace} stdout=${shown.stdout}`).toBeDefined();
+      const showHint = showLine!.slice("  next       ".length);
+      expect(showHint).toBe(entry.expected);
+
+      const ran = Bun.spawnSync(["/bin/sh", "-c", showHint], { cwd: c.workspace, env: shellEnv });
+      expect(ran.exitCode, `sh name=${entry.name} hint=${showHint} stderr=${ran.stderr.toString()}`).toBe(0);
+
+      const list = await runFx(["mcp", "list", "--json"], { cwd: c.workspace, env, timeoutMs: 20_000 });
+      expect(list.code, `list name=${entry.name} trace=${trace} stderr=${list.stderr}`).toBe(0);
+      const statuses = new Map((JSON.parse(list.stdout).servers as { name: string; status: string }[]).map((s) => [s.name, s.status]));
+      expect(statuses.get(entry.name), `name=${entry.name}`).toBe("idle");
+      if (entry.sibling) expect(statuses.get(entry.sibling), `name=${entry.name}`).toBe("rejected");
+    }
+  }, 60_000);
+
+  function entryFingerprint(value: unknown): string {
+    const canon = (v: unknown): string => {
+      if (v === null || typeof v !== "object") return JSON.stringify(v);
+      if (Array.isArray(v)) return `[${v.map(canon).join(",")}]`;
+      const obj = v as Record<string, unknown>;
+      return `{${Object.keys(obj).sort().map((k) => `${JSON.stringify(k)}:${canon(obj[k])}`).join(",")}}`;
+    };
+    const digest = createHash("sha256").update(`fx-mcp-v1\0${canon(value)}`).digest();
+    return (digest.readBigUInt64BE(0) | 1n).toString(16).padStart(16, "0");
+  }
+
+  function readDisabledServers(settingsPath: string, workspace: string): string[] {
+    const parsed = JSON.parse(readFileSync(settingsPath, "utf8")) as {
+      workspaces?: Record<string, { disabledMcpjsonServers?: string[] }>;
+    };
+    return parsed.workspaces?.[workspace]?.disabledMcpjsonServers ?? [];
+  }
+
+  test("tab-separated pins keep legacy @-hex names isolated and preserve plain legacy upgrades", async () => {
+    const statusMap = (stdout: string) =>
+      Object.fromEntries((JSON.parse(stdout).servers as { name: string; status: string }[]).map((s) => [s.name, s.status]));
+
+    // Legacy docs@<fp> must not approve or start docs.
+    const c = createIsolatedCase();
+    const docs = makeMarkerServer(c, "docs");
+    const fp = entryFingerprint(docs.config);
+    writeFileSync(c.projectPath, JSON.stringify({ mcpServers: { docs: docs.config } }));
+    writeFileSync(c.settingsPath, JSON.stringify({ workspaces: { [c.workspace]: { enabledMcpjsonServers: [`docs@${fp}`] } } }));
+    const trace = join(c.home, "legacy-at.log");
+    const env = { ...c.env, FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "mcp" };
+    const listed = await runFx(["mcp", "list", "--json"], { cwd: c.workspace, env, timeoutMs: 20_000 });
+    expect(listed.code, `trace=${trace} stderr=${listed.stderr}`).toBe(0);
+    expect(statusMap(listed.stdout)).toEqual({ docs: "waiting_for_approval" });
+    await runFx(["mcp", "show", "docs"], { cwd: c.workspace, env, timeoutMs: 20_000 });
+    expect(existsSync(docs.marker), `trace=${trace}`).toBe(false);
+
+    // Unhashed legacy docs@<16-lower-hex> stays waiting_for_approval for both "docs" and literal "docs@<16-lower-hex>".
+    const legacyHex = "docs@0123456789abcdef";
+    const both = createIsolatedCase();
+    const plainSrv = makeMarkerServer(both, "plain");
+    const litSrv = makeMarkerServer(both, "lit");
+    const litFp = entryFingerprint(litSrv.config);
+    writeFileSync(both.projectPath, JSON.stringify({ mcpServers: { docs: plainSrv.config, [legacyHex]: litSrv.config } }));
+    writeFileSync(both.settingsPath, JSON.stringify({ workspaces: { [both.workspace]: { enabledMcpjsonServers: [legacyHex] } } }));
+    const bothTrace = join(both.home, "legacy-hex.log");
+    const bothEnv = { ...both.env, FX_TRACE_LOG: bothTrace, FX_TRACE_SCOPES: "mcp" };
+    const bothList = await runFx(["mcp", "list", "--json"], { cwd: both.workspace, env: bothEnv, timeoutMs: 20_000 });
+    expect(bothList.code, `trace=${bothTrace} stderr=${bothList.stderr}`).toBe(0);
+    expect(statusMap(bothList.stdout), `trace=${bothTrace}`).toEqual({ docs: "waiting_for_approval", [legacyHex]: "waiting_for_approval" });
+    expect(readEnabledServers(both.settingsPath, both.workspace), `trace=${bothTrace}`).toEqual([legacyHex]);
+    await runFx(["mcp", "show", "docs"], { cwd: both.workspace, env: bothEnv, timeoutMs: 20_000 });
+    await runFx(["mcp", "show", legacyHex], { cwd: both.workspace, env: bothEnv, timeoutMs: 20_000 });
+    expect(existsSync(plainSrv.marker), `trace=${bothTrace}`).toBe(false);
+    expect(existsSync(litSrv.marker), `trace=${bothTrace}`).toBe(false);
+
+    // Explicitly approving the literal @-hex name writes a tab-separated pin and returns idle.
+    const approvedLit = await runFx(["mcp", "approve", legacyHex], { cwd: both.workspace, env: bothEnv, timeoutMs: 20_000 });
+    expect(approvedLit.code, `trace=${bothTrace} stderr=${approvedLit.stderr}`).toBe(0);
+    expect(readEnabledServers(both.settingsPath, both.workspace), `trace=${bothTrace}`).toEqual([`${legacyHex}\t${litFp}`]);
+    const afterApprove = await runFx(["mcp", "list", "--json"], { cwd: both.workspace, env: bothEnv, timeoutMs: 20_000 });
+    expect(afterApprove.code, `trace=${bothTrace} stderr=${afterApprove.stderr}`).toBe(0);
+    expect(statusMap(afterApprove.stdout), `trace=${bothTrace}`).toEqual({ docs: "waiting_for_approval", [legacyHex]: "idle" });
+
+    // Tab without 16 lowercase hex digits does not approve docs, and a literal tab-named server is skipped.
+    const tabCase = createIsolatedCase({ project: { mcpServers: { docs: { command: "/usr/bin/true" }, "docs\tprod": { command: "/usr/bin/true" } } } });
+    writeFileSync(tabCase.settingsPath, JSON.stringify({ workspaces: { [tabCase.workspace]: { enabledMcpjsonServers: ["docs\tprod"] } } }));
+    const tabList = await runMcp(tabCase, "list", "--json");
+    expect(tabList.code, `stderr=${tabList.stderr}`).toBe(0);
+    expect(statusMap(tabList.stdout)).toEqual({ docs: "waiting_for_approval" });
+    expect(tabList.stderr).toContain("was skipped");
+    expect(readEnabledServers(tabCase.settingsPath, tabCase.workspace)).toEqual(["docs\tprod"]);
+
+    const twice = "docs@0123456789abcdef@0123456789abcdef";
+    const twiceCase = createIsolatedCase({ project: { mcpServers: { [twice]: { command: "/usr/bin/true", shared: false } } } });
+    writeFileSync(twiceCase.settingsPath, JSON.stringify({ workspaces: { [twiceCase.workspace]: { enabledMcpjsonServers: [twice] } } }));
+    const twiceList = await runMcp(twiceCase, "list", "--json");
+    expect(twiceList.code, `stderr=${twiceList.stderr}`).toBe(0);
+    expect(statusMap(twiceList.stdout)).toEqual({ [twice]: "waiting_for_approval" });
+    expect(readEnabledServers(twiceCase.settingsPath, twiceCase.workspace)).toEqual([twice]);
+
+    // Plain legacy entries and non-matching @ suffixes still upgrade silently to tab-separated pins.
+    for (const name of ["docs", "docs@0123456789ABCDEF", "docs@0123456789abcde", "docs@0123456789abcdef0"]) {
+      const cfg = { command: "/usr/bin/true", shared: false };
+      const upCase = createIsolatedCase({ project: { mcpServers: { [name]: cfg } } });
+      writeFileSync(upCase.settingsPath, JSON.stringify({ workspaces: { [upCase.workspace]: { enabledMcpjsonServers: [name] } } }));
+      const upList = await runMcp(upCase, "list", "--json");
+      expect(upList.code, `name=${name} stderr=${upList.stderr}`).toBe(0);
+      expect(statusMap(upList.stdout)).toEqual({ [name]: "idle" });
+      expect(readEnabledServers(upCase.settingsPath, upCase.workspace)).toEqual([`${name}\t${entryFingerprint(cfg)}`]);
+    }
+  }, 60_000);
+
+  test("literal rejected names stay isolated and approve --all preserves disabled rejected servers", async () => {
+    const suffixed = "docs@0123456789abcdef";
+    const c = createIsolatedCase({
+      project: { mcpServers: { docs: { command: "/usr/bin/true" }, [suffixed]: { command: "/usr/bin/true" } } },
+    });
+    expect((await runMcp(c, "reject", suffixed)).code).toBe(0);
+    expect((await runMcp(c, "approve", "docs")).code).toBe(0);
+    expect(readDisabledServers(c.settingsPath, c.workspace)).toEqual([suffixed]);
+    expect((await runMcp(c, "approve", "--all")).code).toBe(0);
+    expect(readDisabledServers(c.settingsPath, c.workspace)).toEqual([suffixed]);
+
+    // Rejecting the suffixed server leaves docs approved.
+    expect((await runMcp(c, "approve", suffixed)).code).toBe(0);
+    expect(readDisabledServers(c.settingsPath, c.workspace)).toEqual([]);
+    expect(readEnabledServers(c.settingsPath, c.workspace).length).toBe(2);
+    expect((await runMcp(c, "reject", suffixed)).code).toBe(0);
+    expect(readDisabledServers(c.settingsPath, c.workspace)).toEqual([suffixed]);
+    expect(readEnabledServers(c.settingsPath, c.workspace)).toEqual([expect.stringMatching(/^docs\t[0-9a-f]{16}$/)]);
+
+    // A disabled and rejected server is never un-rejected by approve --all.
+    const offCase = createIsolatedCase({
+      project: { mcpServers: { server_a: { command: "/usr/bin/true" }, server_b: { command: "/usr/bin/true" } } },
+    });
+    expect((await runMcp(offCase, "reject", "server_a")).code).toBe(0);
+    writeFileSync(
+      offCase.projectPath,
+      JSON.stringify({ mcpServers: { server_a: { command: "/usr/bin/true", enabled: false }, server_b: { command: "/usr/bin/true" } } }),
+    );
+    const allRes = await runMcp(offCase, "approve", "--all");
+    expect(allRes.code, `stderr=${allRes.stderr}`).toBe(0);
+    expect(allRes.stdout).toContain("Approved server_b");
+    expect(allRes.stdout).not.toContain("Approved server_a");
+    expect(readDisabledServers(offCase.settingsPath, offCase.workspace)).toEqual(["server_a"]);
+    expect(readEnabledServers(offCase.settingsPath, offCase.workspace)).toEqual([expect.stringMatching(/^server_b\t[0-9a-f]{16}$/)]);
+  }, 60_000);
+
+  test("fx ask omits the approval hint when the workspace path or server name is unsafe or too long", async () => {
+    const gw = startFakeGateway(
+      Array.from({ length: 8 }, () => fakeGatewayFinalText("OK_HINT")),
+      { models: [{ id: TUI_MODEL, type: "language", tags: ["tool-use"] }] },
+    );
+    const askEnv = (c: IsolatedCase, trace: string) => ({
+      ...c.env,
+      FX_TRACE_LOG: trace,
+      FX_TRACE_SCOPES: "mcp",
+      FX_GATEWAY_BASE_URL: gw.baseUrl,
+      FX_GATEWAY_CHAT_URL: gw.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gw.chatUrl,
+      FX_MODEL: TUI_MODEL,
+    });
+    try {
+      for (const [label, makeDir] of [
+        ["esc", (h: string) => join(h, "ws-\x1b[31m")],
+        ["newline", (h: string) => join(h, "ws-\nline")],
+        ["long", (h: string) => join(h, "d".repeat(180), "d".repeat(180), "d".repeat(180))],
+      ] as const) {
+        const c = createIsolatedCase();
+        const trace = join(c.home, `hint-${label}.log`);
+        const ws = makeDir(c.home);
+        const other = join(c.home, "other");
+        mkdirSync(ws, { recursive: true });
+        mkdirSync(other, { recursive: true });
+        writeFileSync(join(ws, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "/usr/bin/true" } } }));
+        const init = await runFx(["ask", "init"], { cwd: ws, env: askEnv(c, trace), timeoutMs: 30_000 });
+        expect(init.code, `label=${label} trace=${trace} stderr=${init.stderr}`).toBe(0);
+        const sid = onlySessionId(c.home);
+        const resumed = await runFx(["ask", "--resume", sid, "next"], { cwd: other, env: askEnv(c, trace), timeoutMs: 30_000 });
+        expect(resumed.code, `label=${label} trace=${trace} stderr=${resumed.stderr}`).toBe(0);
+        expect(resumed.stderr, `label=${label} trace=${trace}`).toContain("fx ask: skipped unapproved project MCP servers: docs.\n");
+        expect(resumed.stderr, `label=${label} trace=${trace}`).not.toContain("Approve with:");
+      }
+
+      // Single pending server name longer than 240 bytes omits the approval hint.
+      const longName = "s".repeat(245);
+      const longCase = createIsolatedCase({ project: { mcpServers: { [longName]: { command: "/usr/bin/true" } } } });
+      const longTrace = join(longCase.home, "hint-long-name.log");
+      const askLong = await runFx(["ask", "--no-save", "hi"], { cwd: longCase.workspace, env: askEnv(longCase, longTrace), timeoutMs: 30_000 });
+      expect(askLong.code, `trace=${longTrace} stderr=${askLong.stderr}`).toBe(0);
+      expect(askLong.stderr, `trace=${longTrace}`).toContain(`fx ask: skipped unapproved project MCP servers: ${longName}.\n`);
+      expect(askLong.stderr, `trace=${longTrace}`).not.toContain("Approve with:");
+    } finally {
+      gw.stop();
+    }
+  }, 60_000);
+
+  test("concurrent two-process reject, approve --all, and legacy list never drop a rejection", async () => {
+    const names = ["docs", "docs@0123456789abcdef", "server_a", "server_b"] as const;
+    const project = { mcpServers: Object.fromEntries(names.map((n) => [n, { command: "/usr/bin/true" }])) };
+    let state = 0x20261230 >>> 0;
+    const next = () => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return state;
+    };
+    const pace = (ms: number) => (ms === 0 ? Promise.resolve() : new Promise<void>((r) => setTimeout(r, ms)));
+
+    for (let round = 0; round < 20; round += 1) {
+      const c = createIsolatedCase({ project });
+      // Seed legacy plain entries on alternate rounds to exercise migration concurrently.
+      if (round % 2 === 0) {
+        writeFileSync(c.settingsPath, JSON.stringify({ workspaces: { [c.workspace]: { enabledMcpjsonServers: ["docs", "server_a"] } } }));
+      }
+      const mode = next() % 3;
+      const jitterA = next() % 16;
+      const jitterB = next() % 16;
+      let rejectedTarget: string;
+      let argsA: string[];
+      let argsB: string[];
+      if (mode === 0) {
+        rejectedTarget = "server_b";
+        argsA = ["reject", rejectedTarget];
+        argsB = ["approve", "--all"];
+      } else if (mode === 1) {
+        rejectedTarget = "docs@0123456789abcdef";
+        argsA = ["reject", rejectedTarget];
+        argsB = ["approve", "docs"];
+      } else {
+        rejectedTarget = "server_a";
+        argsA = ["reject", rejectedTarget];
+        argsB = ["list", "--json"];
+      }
+      const [resA, resB] = await Promise.all([
+        pace(jitterA).then(() => runMcp(c, ...argsA)),
+        pace(jitterB).then(() => runMcp(c, ...argsB)),
+      ]);
+      expect(resA.code, `round=${round} mode=${mode} A stderr=${resA.stderr}`).toBe(0);
+      expect(resB.code === 0 || resB.code === 1, `round=${round} mode=${mode} B code=${resB.code} stderr=${resB.stderr}`).toBe(true);
+
+      const raw = readFileSync(c.settingsPath, "utf8");
+      const parsed = JSON.parse(raw) as {
+        workspaces?: Record<string, { enabledMcpjsonServers?: string[]; disabledMcpjsonServers?: string[] }>;
+      };
+      const entry = parsed.workspaces?.[c.workspace] ?? {};
+      const approved = entry.enabledMcpjsonServers ?? [];
+      const rejected = entry.disabledMcpjsonServers ?? [];
+      const approvedNames = new Set(approved.map((e) => {
+        const idx = e.lastIndexOf("\t");
+        return idx > 0 && /^[0-9a-f]{16}$/.test(e.slice(idx + 1)) ? e.slice(0, idx) : e;
+      }));
+      for (const r of rejected) {
+        expect(approvedNames.has(r), `round=${round} overlap=${r} approved=${JSON.stringify(approved)} rejected=${JSON.stringify(rejected)}`).toBe(false);
+      }
+      expect(rejected.includes(rejectedTarget), `round=${round} mode=${mode} missing=${rejectedTarget} rejected=${JSON.stringify(rejected)}`).toBe(true);
+    }
+  }, 60_000);
 });

@@ -444,7 +444,7 @@ describe.skipIf(SKIP)("tui: network recovery", () => {
         },
       });
       await session.waitForStableComposer(TIMEOUT);
-      await session.waitForText("update ready: ctrl+g to reload", 45_000);
+      await session.waitForText("Update ready: ctrl+g to reload", 45_000);
 
       await session.sendText("Start a prompt that hits a 10s retry wait.");
       await session.waitForText("Gateway error · in", 10_000);

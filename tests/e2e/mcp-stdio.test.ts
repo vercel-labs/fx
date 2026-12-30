@@ -856,7 +856,9 @@ describe("modern MCP stdio compatibility", () => {
     );
     expect(trusted.code).toBe(0);
     // It says what the approved server runs, as the file writes it.
-    expect(trusted.stdout).toBe("Approved fixture, which runs: '${WORKSPACE_MCP_COMMAND}' '${WORKSPACE_MCP_FIXTURE}'\n");
+    expect(trusted.stdout).toBe(
+      "Approved fixture, which runs: '${WORKSPACE_MCP_COMMAND}' '${WORKSPACE_MCP_FIXTURE}'\n  env: FX_MCP_RESULT_TEXT, FX_MCP_WIRE_LOG, FX_MCP_PID_PATH, FX_MCP_MODE\n",
+    );
     settings = readFileSync(join(root.home, ".fx", "settings.json"), "utf8");
     expect(settings).toContain("enabledMcpjsonServers");
 
@@ -1404,7 +1406,7 @@ describe("modern MCP stdio compatibility", () => {
         const saved = JSON.parse(readFileSync(configPath, "utf8")).mcp.literal;
         expect({ command: saved.command, args: saved.args })
           .toEqual({ command: process.execPath, args: [LEGACY_FIXTURE, packageArg] });
-        expect(await tui.captureFullScrollback()).not.toContain("no matching files");
+        expect(await tui.captureFullScrollback()).not.toContain("No matching files");
         await tui.sendText("/mcp");
         await tui.waitForText(/literal +ready · 1 tool +profile/, 15_000);
         expect(gateway.requests).toHaveLength(0);

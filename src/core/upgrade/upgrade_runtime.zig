@@ -8,8 +8,6 @@ const update_target = @import("update_target.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const platform = helpers.platform;
-
 const progress_label = "upgrading...";
 const found_hold_ns = 150 * std.time.ns_per_ms;
 
@@ -28,11 +26,13 @@ const RunError = error{
     DownloadFailed,
     ChecksumFetchFailed,
     ChecksumMismatch,
+    SignatureInvalid,
     ExtractionFailed,
     SelfExeNotFound,
     ReplaceFailed,
     OutOfMemory,
     Cancelled,
+    UnsafeRedirect,
 };
 
 pub fn run(
@@ -137,11 +137,13 @@ fn failureMessage(err: RunError) []const u8 {
         error.DownloadFailed => "failed to download release archive",
         error.ChecksumFetchFailed => "failed to fetch checksum from CDN",
         error.ChecksumMismatch => "downloaded archive failed integrity check",
+        error.SignatureInvalid => "update signature could not be verified; nothing was installed",
         error.ExtractionFailed => "failed to extract release archive",
         error.SelfExeNotFound => "could not determine path of running binary",
         error.ReplaceFailed => "failed to replace binary (permission denied?)",
         error.OutOfMemory => "out of memory",
         error.Cancelled => "upgrade cancelled",
+        error.UnsafeRedirect => "update redirect must stay on the same HTTPS host and port",
     };
 }
 
@@ -151,18 +153,24 @@ fn workerErrorToRunError(err: UpgradeError) RunError {
         .download_failed => error.DownloadFailed,
         .checksum_fetch_failed => error.ChecksumFetchFailed,
         .checksum_mismatch => error.ChecksumMismatch,
+        .signature_invalid => error.SignatureInvalid,
         .extraction_failed => error.ExtractionFailed,
         .self_exe_not_found => error.SelfExeNotFound,
         .replace_failed => error.ReplaceFailed,
         .out_of_memory => error.OutOfMemory,
         .cancelled => error.Cancelled,
+        .unsafe_redirect => error.UnsafeRedirect,
     };
 }
 
-/// How a transfer that failed ends the upgrade. A cancel the person made stays
-/// a cancel, not a failed fetch or download (RULES.md D6).
+/// How a transfer that failed ends the upgrade. A cancel stays a cancel
+/// (RULES D6) and a refused HTTPS redirect keeps its own message.
 fn transferFailure(err: anyerror, otherwise: UpgradeError) UpgradeError {
-    return if (err == error.Cancelled) .cancelled else otherwise;
+    return switch (err) {
+        error.Cancelled => .cancelled,
+        error.UnsafeRedirect => .unsafe_redirect,
+        else => otherwise,
+    };
 }
 
 fn upgradeWorker(
@@ -197,6 +205,12 @@ fn upgradeWorkerInner(
     const target = result.target_owned.?;
 
     if (!target.shouldInstall(current)) return;
+    var client, var expected = .{ net_proxy.newClient(alloc), @as([64]u8, undefined) };
+    defer client.deinit();
+    helpers.fetchVerifiedDigest(&client, cdn_base, &target, .{}, &expected) catch |err| {
+        result.err = if (err == error.SignatureInvalid) .signature_invalid else if (err == error.OutOfMemory) .out_of_memory else transferFailure(err, .checksum_fetch_failed);
+        return;
+    };
     progress.markUpdateFound();
     if (show_progress) io_mod.sleep(found_hold_ns);
 
@@ -208,7 +222,7 @@ fn upgradeWorkerInner(
     defer alloc.free(tmp_dir);
     defer std.Io.Dir.cwd().deleteTree(io_mod.getIo(), tmp_dir) catch {};
 
-    std.Io.Dir.createDirAbsolute(io_mod.getIo(), tmp_dir, .default_dir) catch {
+    std.Io.Dir.createDirAbsolute(io_mod.getIo(), tmp_dir, std.Io.File.Permissions.fromMode(0o700)) catch {
         result.err = .extraction_failed;
         return;
     };
@@ -218,9 +232,6 @@ fn upgradeWorkerInner(
 
     const archive_url = try fmt_rt.allocPrint(alloc, "{s}/{s}/fx-{s}.tar.gz", .{ cdn_base, target.artifactRef(), helpers.platform });
     defer alloc.free(archive_url);
-
-    var client = net_proxy.newClient(alloc);
-    defer client.deinit();
 
     helpers.downloadFileStreamingWithProgress(&client, archive_url, archive_path, .{
         .ctx = progress,
@@ -232,15 +243,8 @@ fn upgradeWorkerInner(
     };
     progress.markFinishing();
 
-    const checksum_url = try fmt_rt.allocPrint(alloc, "{s}/{s}/fx-{s}.tar.gz.sha256", .{ cdn_base, target.artifactRef(), helpers.platform });
-    defer alloc.free(checksum_url);
-
-    helpers.verifyChecksum(&client, archive_path, checksum_url, .{}) catch |err| {
-        result.err = switch (err) {
-            error.ChecksumFetchFailed => .checksum_fetch_failed,
-            error.ChecksumMismatch => .checksum_mismatch,
-            error.Cancelled => .cancelled,
-        };
+    helpers.verifyFileSha256(archive_path, &expected) catch {
+        result.err = .checksum_mismatch;
         return;
     };
 
@@ -407,11 +411,13 @@ const UpgradeError = enum {
     download_failed,
     checksum_fetch_failed,
     checksum_mismatch,
+    signature_invalid,
     extraction_failed,
     self_exe_not_found,
     replace_failed,
     out_of_memory,
     cancelled,
+    unsafe_redirect,
 };
 
 fn versionLabel(v: []const u8) []const u8 {
@@ -425,6 +431,26 @@ test "a canceled transfer ends the upgrade as canceled, and another failure as i
     try std.testing.expectEqual(UpgradeError.fetch_failed, transferFailure(error.FetchFailed, .fetch_failed));
     try std.testing.expectEqual(UpgradeError.download_failed, transferFailure(error.DownloadFailed, .download_failed));
     try std.testing.expectEqual(UpgradeError.fetch_failed, transferFailure(error.ProxyConnectFailed, .fetch_failed));
+}
+
+test "a refused HTTPS redirect ends the upgrade with a clear message" {
+    try std.testing.expectEqual(UpgradeError.unsafe_redirect, transferFailure(error.UnsafeRedirect, .fetch_failed));
+    try std.testing.expectEqual(UpgradeError.unsafe_redirect, transferFailure(error.UnsafeRedirect, .download_failed));
+    try std.testing.expectError(error.UnsafeRedirect, completeRunResult(std.testing.allocator, .{
+        .channel = .stable,
+        .version = "0.2.10",
+        .revision = "0123456789ab",
+    }, .stable, .{ .err = .unsafe_redirect }));
+    const res = failureResult(.{
+        .channel = .stable,
+        .version = "0.2.10",
+        .revision = "0123456789ab",
+    }, .stable, error.UnsafeRedirect);
+    try std.testing.expectEqual(output_contracts.UpgradeSnapshot.Status.failed, res.snapshot.status);
+    try std.testing.expectEqualStrings(
+        "update redirect must stay on the same HTTPS host and port",
+        res.snapshot.err_message.?,
+    );
 }
 
 test "versionLabel strips lowercase v prefix" {

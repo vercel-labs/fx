@@ -202,7 +202,7 @@ pub const Task = struct {
             if (old.remove) {
                 var taken: ?io_mod.TimedAdvisoryLock = null;
                 save(self.alloc, old.place, old.lock != null, &taken, .{ .text = "" }, self.max_bytes, self.now_ms, saved_session_lock_wait_ms, &self.cancel_lock) catch |err| {
-                    debug_trace.logf("draft", "event=old_remove_failed err={s}", .{@errorName(err)});
+                    debug_trace.logf("draft", "event=old_remove_failed err={t}", .{err});
                 };
                 if (taken) |*lock| lock.release();
             }
@@ -313,7 +313,7 @@ fn save(
 /// writes the folder's draft, which can be a good one.
 fn load(alloc: Allocator, dir: *io_mod.VerifiedDir, max_bytes: usize, now_ms: i64) !?draft_file.Kept {
     const loaded = draft_file.load(alloc, io_mod.getIo(), dir, max_bytes, now_ms) catch |err| {
-        debug_trace.logf("draft", "event=load_failed err={s}", .{@errorName(err)});
+        debug_trace.logf("draft", "event=load_failed err={t}", .{err});
         return err;
     };
     switch (loaded) {
@@ -441,7 +441,7 @@ pub const HeldInputs = struct {
 
     /// Holds none: they stay unsent in their log, so the session's next open
     /// restores them.
-    pub fn letGo(self: *HeldInputs, reason: []const u8) void {
+    fn letGo(self: *HeldInputs, reason: []const u8) void {
         if (self.ids.items.len > 0) debug_trace.logf("draft", "event=held_inputs_left_in_log count={d} reason={s}", .{ self.ids.items.len, reason });
         self.ids.clearRetainingCapacity();
     }
@@ -583,7 +583,7 @@ pub const DraftSaver = struct {
         }
         const place = self.place orelse return;
         self.startTask(.{ .save = .{ .place = place, .text = text, .pastes = pastes, .inputs = inputs, .locked = self.lock != null } }, max_bytes, now_ms) catch |err| {
-            debug_trace.logf("draft", "event=save_not_started bytes={d} inputs={d} err={s}", .{ text.len, inputs.len, @errorName(err) });
+            debug_trace.logf("draft", "event=save_not_started bytes={d} inputs={d} err={t}", .{ text.len, inputs.len, err });
             self.failed_hash = self.seen_hash;
             return;
         };
@@ -607,8 +607,8 @@ pub const DraftSaver = struct {
     /// For the exit: cancels any pending lock wait, takes a task that runs,
     /// waiting for it, and returns the kept draft the box has not taken yet,
     /// which an open that ends only now can have read. The exit keeps it after
-    /// the person's own text, as the box shows both (`flushForExit`). Borrowed
-    /// from the saver until `flushForExit` or `deinit`.
+    /// the person's own text, as the box shows both (`flushForExitBefore`). Borrowed
+    /// from the saver until `flushForExitBefore` or `deinit`.
     pub fn settleForExit(self: *DraftSaver) ?OfferedView {
         self.requestStop();
         if (self.task) |task| self.finish(task);
@@ -620,12 +620,7 @@ pub const DraftSaver = struct {
     /// `pastes`, with the unsent inputs it holds, on this thread, so the last
     /// words typed survive the exit. Null `text` leaves the file as it is. A
     /// kept draft the box has not taken belongs in `text` (`settleForExit`):
-    /// what this keeps replaces it.
-    pub fn flushForExit(self: *DraftSaver, text: ?[]const u8, pastes: []const entity_spans.ByteRange, inputs: []const u64, max_bytes: usize, now_ms: i64) void {
-        self.flushForExitBefore(text, pastes, inputs, max_bytes, now_ms, null);
-    }
-
-    /// Same as `flushForExit`, additionally clamping any `.saved_session` lock
+    /// what this keeps replaces it. Also clamps any `.saved_session` lock
     /// wait to the remaining time before `handover_ms` on the awake clock (and
     /// never more than `exit_lock_wait_ms`, RULES P2).
     pub fn flushForExitBefore(
@@ -644,7 +639,7 @@ pub const DraftSaver = struct {
         if (!self.ready or hashOf(last, pastes, inputs) == self.kept_hash) return;
         const wait_ms = exitLockWaitMs(handover_ms, io_mod.awakeMilliTimestamp());
         save(self.alloc, place, self.lock != null, &self.lock, .{ .text = last, .pastes = pastes, .inputs = inputs }, max_bytes, now_ms, wait_ms, null) catch |err| {
-            debug_trace.logf("draft", "event=exit_save_failed bytes={d} inputs={d} err={s}", .{ last.len, inputs.len, @errorName(err) });
+            debug_trace.logf("draft", "event=exit_save_failed bytes={d} inputs={d} err={t}", .{ last.len, inputs.len, err });
             self.kept_inputs.clearRetainingCapacity();
             return;
         };
@@ -763,7 +758,7 @@ pub const DraftSaver = struct {
     fn keepInputs(self: *DraftSaver, inputs: []const u64) void {
         self.kept_inputs.clearRetainingCapacity();
         self.kept_inputs.appendSlice(self.alloc, inputs) catch |err| {
-            debug_trace.logf("draft", "event=kept_inputs_unknown count={d} err={s}", .{ inputs.len, @errorName(err) });
+            debug_trace.logf("draft", "event=kept_inputs_unknown count={d} err={t}", .{ inputs.len, err });
             self.kept_inputs.clearRetainingCapacity();
         };
     }
@@ -796,7 +791,7 @@ pub const DraftSaver = struct {
                 if (task.lock) |lock| self.lock = lock;
                 task.lock = null;
                 if (task.failure) |err| {
-                    debug_trace.logf("draft", "event=save_failed bytes={d} inputs={d} err={s}", .{ write.text.len, write.inputs.len, @errorName(err) });
+                    debug_trace.logf("draft", "event=save_failed bytes={d} inputs={d} err={t}", .{ write.text.len, write.inputs.len, err });
                     // Another window made this new session's folder first and
                     // keeps it: this one neither shows nor writes it.
                     if (err == error.LockBusy) self.ready = false;
@@ -812,7 +807,7 @@ pub const DraftSaver = struct {
             .open => if (task.failure) |err| {
                 // Another window keeps this folder's draft, or it cannot be
                 // opened: this one neither shows nor writes it.
-                debug_trace.logf("draft", "event=open_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("draft", "event=open_failed err={t}", .{err});
             } else {
                 self.ready = true;
                 self.lock = task.lock;
@@ -935,7 +930,7 @@ test "a change is written only after the box is still, a send removes the draft,
     try testing.expect(saver.saveDue(1_000 + quiet_ms));
     saver.startSave("hel", &.{}, &.{}, test_max_bytes, 1_000 + quiet_ms);
     try testing.expect(saver.task != null);
-    saver.flushForExit("hello", &.{}, &.{}, test_max_bytes, 2_000);
+    saver.flushForExitBefore("hello", &.{}, &.{}, test_max_bytes, 2_000, null);
     try expectDraft("hello", place);
 
     // The other window's first write finds the folder kept, and it stops.
@@ -1062,7 +1057,7 @@ test "a kept draft is neither removed nor overwritten before the box takes it" {
     defer offered.deinit(testing.allocator);
     saver.note(2, offered.text, offered.pastes, &.{}, 10_100);
     try testing.expect(!saver.saveDue(20_000));
-    saver.flushForExit(offered.text, offered.pastes, &.{}, test_max_bytes, 20_000);
+    saver.flushForExitBefore(offered.text, offered.pastes, &.{}, test_max_bytes, 20_000, null);
     try expectDraft("kept words", place);
 }
 
@@ -1080,7 +1075,7 @@ test "the exit waits for an open that still reads, and gets the kept draft it re
     try testing.expect(saver.busy());
     try testing.expectEqualStrings("kept words", saver.settleForExit().?.text);
     try testing.expect(!saver.busy());
-    saver.flushForExit("kept words", &.{}, &.{}, test_max_bytes, 200);
+    saver.flushForExitBefore("kept words", &.{}, &.{}, test_max_bytes, 200, null);
     try expectDraft("kept words", place);
 }
 
@@ -1106,7 +1101,7 @@ test "a kept draft that cannot be read is neither shown nor written over" {
 
     saver.note(1, "typed", &.{}, &.{}, 200);
     try testing.expect(!saver.saveDue(10_000));
-    saver.flushForExit("typed", &.{}, &.{}, test_max_bytes, 10_000);
+    saver.flushForExitBefore("typed", &.{}, &.{}, test_max_bytes, 10_000, null);
     try expectDraft("kept words", place);
 }
 
@@ -1380,7 +1375,7 @@ test "the exit's write names the inputs the box holds" {
     try saver.rebind(1, place, test_max_bytes, 0);
     settle(&saver);
     saver.note(1, "given back", &.{}, &.{3}, 100);
-    saver.flushForExit("given back", &.{}, &.{3}, test_max_bytes, 150);
+    saver.flushForExitBefore("given back", &.{}, &.{3}, test_max_bytes, 150, null);
     try testing.expectEqualSlices(u64, &.{3}, saver.keptInputs());
     const kept = (try readDraft(place)).?;
     defer kept.deinit(testing.allocator);
@@ -1523,7 +1518,7 @@ test "flushForExit finishes within the exit handover budget when saved-session d
     defer held_lock.release();
 
     const started_ms = io_mod.awakeMilliTimestamp();
-    saver.flushForExit("last typed words", &.{}, &.{}, test_max_bytes, 2_000);
+    saver.flushForExitBefore("last typed words", &.{}, &.{}, test_max_bytes, 2_000, null);
     const elapsed_ms = io_mod.awakeMilliTimestamp() - started_ms;
 
     // Must return well within the 500 ms exit handover reserve (never 5,000 ms).

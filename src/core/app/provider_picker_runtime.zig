@@ -81,7 +81,7 @@ const ColumnStatus = enum {
 
     fn label(self: ColumnStatus) []const u8 {
         return switch (self) {
-            .checking_credentials => "checking credentials...",
+            .checking_credentials => "Checking credentials...",
             .loading_teams => auth_runtime.team_list_loading_label,
         };
     }
@@ -89,7 +89,7 @@ const ColumnStatus = enum {
 
 /// The `/provider` column the composer text is in. Borrows the composer text,
 /// so copy what you need before you replace the text.
-pub const Query = struct {
+const Query = struct {
     stage: ProviderPickerStage,
     /// The `/provider ` or `/login ` the person typed.
     prefix: []const u8,
@@ -313,7 +313,7 @@ pub fn Runtime(comptime App: type) type {
                     // works; an empty ready-looking field there would invite
                     // pasting the key again, into the composer this time.
                     column.labels[0] = if (app.auth.apiKeySaveInFlight())
-                        "saving the key..."
+                        "Saving the key..."
                     else
                         provider_picker_catalog.writeKeyField(&column.field, app.auth.apiKeyMaskCount());
                     column.annotations[0] = "";
@@ -999,7 +999,7 @@ pub fn Runtime(comptime App: type) type {
             if (AuthRuntime.teamPickPlan(app, index) != .show_refusal) {
                 app.input_runtime.inputResetState().clearCurrent(app.alloc);
             }
-            if (try AuthRuntime.chooseTeam(app, agent, index) == .switched) {
+            if (try AuthRuntime.chooseTeam(app, agent, index)) {
                 if (!provider_runtime.providerOf(app, agent).eql(provider)) {
                     try AuthRuntime.applyPickerChoice(app, agent, .{ .provider = provider });
                 }
@@ -1399,7 +1399,6 @@ fn fakeTeamsForTest(alloc: std.mem.Allocator) !login_flow.TeamSelection {
 /// with no sign-in, network, or credential store.
 const FakeAuthRuntime = struct {
     pub const TeamColumn = enum { ready, needs_sign_in, unavailable, blocked };
-    pub const TeamPickOutcome = enum { switched, not_switched, refusal_shown };
     const Agent = ColumnTestApp.TestAgent;
 
     pub fn applyPickerChoice(app: *ColumnTestApp, _: *Agent, _: auth_runtime.Choice) !void {
@@ -1478,9 +1477,9 @@ const FakeAuthRuntime = struct {
         return null;
     }
 
-    pub fn chooseTeam(app: *ColumnTestApp, _: *Agent, _: usize) !TeamPickOutcome {
+    pub fn chooseTeam(app: *ColumnTestApp, _: *Agent, _: usize) !bool {
         app.auth.handoffs += 1;
-        return .switched;
+        return true;
     }
 };
 
@@ -1673,7 +1672,7 @@ test "provider picker loading preserves query and selection instead of exposing 
 
     const pending = columnFor(&app, .provider, "co");
     try std.testing.expectEqual(@as(usize, 1), pending.count);
-    try std.testing.expectEqualStrings("checking credentials...", pending.labels[0]);
+    try std.testing.expectEqualStrings("Checking credentials...", pending.labels[0]);
     try Runtime(ColumnTestApp).autocomplete(&app);
     Runtime(ColumnTestApp).navigate(&app, 1, list_window.default_max_picker_rows);
     try std.testing.expectEqualStrings("/provider co", app.input_runtime.edit_state.input.items);
@@ -1730,7 +1729,7 @@ test "key column is a masked field, not a list of options" {
     var saving: ColumnBuffer = undefined;
     fillColumn(&app, .api_key, "", &saving);
     try std.testing.expectEqual(@as(usize, 1), saving.count);
-    try std.testing.expectEqualStrings("saving the key...", saving.labels[0]);
+    try std.testing.expectEqualStrings("Saving the key...", saving.labels[0]);
 }
 
 test "key source column offers only detected keys plus new" {
@@ -1959,8 +1958,8 @@ test "Tab and the arrows act on no row while the column shows a loading status" 
     const Case = struct { teams_loading: bool, inventory_refresh: bool, label: []const u8 };
     const cases = [_]Case{
         .{ .teams_loading = true, .inventory_refresh = false, .label = auth_runtime.team_list_loading_label },
-        .{ .teams_loading = false, .inventory_refresh = true, .label = "checking credentials..." },
-        .{ .teams_loading = true, .inventory_refresh = true, .label = "checking credentials..." },
+        .{ .teams_loading = false, .inventory_refresh = true, .label = "Checking credentials..." },
+        .{ .teams_loading = true, .inventory_refresh = true, .label = "Checking credentials..." },
     };
     for (cases) |case| {
         app.auth.team_list_loading = case.teams_loading;

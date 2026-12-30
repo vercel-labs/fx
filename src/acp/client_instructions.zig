@@ -5,17 +5,13 @@
 
 const std = @import("std");
 const acp_types = @import("types.zig");
-const io_mod = @import("../core/shared/io.zig");
-const session_child_store = @import("../core/session/session_child_store.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const max_bytes: usize = 64 * 1024;
-/// The side file a v1 session keeps the prompt in.
-pub const file_name = "system-prompt.txt";
+const max_bytes: usize = 64 * 1024;
 const block_separator = "\n\n";
 
-pub const ParseError = Allocator.Error || error{
+const ParseError = Allocator.Error || error{
     InvalidParams,
     InvalidSystemPrompt,
     EmptySystemPrompt,
@@ -99,34 +95,6 @@ fn validText(text: []const u8) bool {
     return std.unicode.utf8ValidateSlice(text) and std.mem.findScalar(u8, text, 0) == null;
 }
 
-/// Stores the prompt with its session so load and resume restore it.
-pub fn persist(
-    alloc: Allocator,
-    capability: *session_child_store.SessionChildCapability,
-    text: []const u8,
-) !void {
-    var entry = try capability.atomicReplace(alloc, .client_context, file_name, text);
-    entry.deinit(alloc);
-}
-
-/// Returns the owned persisted prompt, or null when the session has none.
-pub fn load(
-    alloc: Allocator,
-    capability: *session_child_store.SessionChildCapability,
-) !?[]u8 {
-    var file = capability.openFileReadOnly(alloc, .client_context, file_name) catch |err| switch (err) {
-        error.FileNotFound => return null,
-        else => return err,
-    };
-    defer file.deinit();
-    // The reader rejects a file that reaches its limit, so allow one byte
-    // more to accept a prompt of exactly `max_bytes`.
-    const text = try file.readToEnd(alloc, max_bytes + 1);
-    errdefer alloc.free(text);
-    if (text.len == 0 or !validText(text)) return error.InvalidSystemPromptText;
-    return text;
-}
-
 /// Joins host instructions with the client prompt for the system slot, after
 /// fx's built-in instructions. Caller owns the result.
 pub fn compose(alloc: Allocator, host_instructions: []const u8, client_prompt: []const u8) ![]u8 {
@@ -195,26 +163,4 @@ test "client system prompt composes after host instructions" {
     const only_client = try compose(alloc, "", "client");
     defer alloc.free(only_client);
     try std.testing.expectEqualStrings("<client_instructions>\nclient\n</client_instructions>", only_client);
-}
-
-test "client system prompt of exactly the size limit survives a restore" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    // Session directories must be private for the child store to open them.
-    try tmp.dir.createDir(std.testing.io, "session", std.Io.File.Permissions.fromMode(0o700));
-    var session_dir = try tmp.dir.openDir(std.testing.io, "session", .{ .iterate = true, .follow_symlinks = false });
-    defer session_dir.close(std.testing.io);
-    const session_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session");
-    defer alloc.free(session_path);
-    var capability = try session_child_store.SessionChildCapability.initForTesting(alloc, session_dir, session_path, .writable, .{});
-    defer capability.deinit();
-
-    const text = try alloc.alloc(u8, max_bytes);
-    defer alloc.free(text);
-    @memset(text, 'a');
-    try persist(alloc, &capability, text);
-    const restored = (try load(alloc, &capability)).?;
-    defer alloc.free(restored);
-    try std.testing.expectEqual(max_bytes, restored.len);
 }

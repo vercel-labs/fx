@@ -59,7 +59,7 @@ fn keeps(name: []const u8) bool {
 /// The bytes of a file that holds `names` in deterministic byte order, owned
 /// by the caller. A name fx does not keep is left out, and names past the
 /// limit are dropped after sorting.
-pub fn encodeAlloc(alloc: Allocator, names: []const []const u8) Allocator.Error![]u8 {
+fn encodeAlloc(alloc: Allocator, names: []const []const u8) Allocator.Error![]u8 {
     var kept: std.ArrayList([]const u8) = .empty;
     defer kept.deinit(alloc);
     for (names) |name| {
@@ -81,7 +81,7 @@ pub fn encodeAlloc(alloc: Allocator, names: []const []const u8) Allocator.Error!
 
 /// The names a file that `encodeAlloc` wrote holds, each and the slice owned
 /// by `alloc`. Bytes that are not such a file are refused whole.
-pub fn decode(alloc: Allocator, bytes: []const u8) (Allocator.Error || ReadError)![][]u8 {
+fn decode(alloc: Allocator, bytes: []const u8) (Allocator.Error || ReadError)![][]u8 {
     if (bytes.len > max_file_bytes) return error.InvalidNames;
     var parsed = json_decode.text_only.parseFromSlice(StoredFile, alloc, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -114,19 +114,14 @@ pub fn remove(dir: []const u8, key: Key) !void {
     };
 }
 
-pub fn freeNames(alloc: Allocator, names: []const []u8) void {
-    for (names) |name| alloc.free(name);
-    alloc.free(names);
-}
-
 fn filePath(buf: []u8, dir: []const u8, key: Key) error{NameTooLong}![]const u8 {
     return std.mem.print(buf, "{s}/{s}.json", .{ dir, key }) catch error.NameTooLong;
 }
 
 /// The names kept in the absolute folder `dir` for `key`, or null when none
 /// are. A file that is not a private regular file of this user's, that is too
-/// large, or that holds no names fx keeps, is refused. The caller owns the
-/// names (`freeNames`).
+/// large, or that holds no names fx keeps, is refused. The caller owns each
+/// name and the slice.
 pub fn read(alloc: Allocator, dir: []const u8, key: Key) !?[][]u8 {
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = try filePath(&buf, dir, key);
@@ -217,7 +212,7 @@ test "encodeAlloc sorts deterministically while decode still accepts unsorted v1
 
     // Unsorted v1 files written by earlier releases remain readable (RULES H2).
     const legacy = try decode(alloc, "{\"version\":1,\"names\":[\"b\",\"a\"]}");
-    defer freeNames(alloc, legacy);
+    defer freeTestNames(alloc, legacy);
     try testing.expectEqual(@as(usize, 2), legacy.len);
     try testing.expectEqualStrings("b", legacy[0]);
     try testing.expectEqualStrings("a", legacy[1]);
@@ -297,6 +292,12 @@ test "write skips byte-identical private files even in a read-only folder, and n
 
 const testing = std.testing;
 
+fn freeTestNames(alloc: Allocator, names: []const []u8) void {
+    if (!builtin.is_test) @compileError("freeTestNames is for tests");
+    for (names) |name| alloc.free(name);
+    alloc.free(names);
+}
+
 test "the key of a server's names changes with its launch config and its folder" {
     const a: share_key.Key = @splat('a');
     const b: share_key.Key = @splat('b');
@@ -312,7 +313,7 @@ test "kept names read back, and a name fx does not keep is left out" {
     const bytes = try encodeAlloc(alloc, &.{ "echo", "", "bad\x1bname", "quote\"d", "search_docs" });
     defer alloc.free(bytes);
     const names = try decode(alloc, bytes);
-    defer freeNames(alloc, names);
+    defer freeTestNames(alloc, names);
     try testing.expectEqual(@as(usize, 2), names.len);
     try testing.expectEqualStrings("echo", names[0]);
     try testing.expectEqualStrings("search_docs", names[1]);
@@ -349,7 +350,7 @@ test "written names are private and read back, and a file others can read is ref
     try testing.expect((try read(alloc, dir, key)) == null);
     try write(alloc, dir, key, &.{ "echo", "search" });
     const names = (try read(alloc, dir, key)).?;
-    defer freeNames(alloc, names);
+    defer freeTestNames(alloc, names);
     try testing.expectEqual(@as(usize, 2), names.len);
     try testing.expectEqualStrings("search", names[1]);
     try remove(dir, key);
@@ -374,7 +375,7 @@ test "names past the count or byte limit are dropped, and what is kept reads bac
     const counted = try encodeAlloc(alloc, many);
     defer alloc.free(counted);
     const kept = try decode(alloc, counted);
-    defer freeNames(alloc, kept);
+    defer freeTestNames(alloc, kept);
     try testing.expectEqual(max_names, kept.len);
 
     // Each long name costs its bytes and three more, so only so many fit in half the file's limit.
@@ -387,7 +388,7 @@ test "names past the count or byte limit are dropped, and what is kept reads bac
     defer alloc.free(sized);
     try testing.expect(sized.len <= max_file_bytes);
     const fit = try decode(alloc, sized);
-    defer freeNames(alloc, fit);
+    defer freeTestNames(alloc, fit);
     try testing.expectEqual(fitting, fit.len);
 }
 
@@ -404,7 +405,6 @@ fn savedForTest(alloc: Allocator, tmp: *testing.TmpDir, key: Key) !struct { dir:
 }
 
 test "a symlink or a hardlink in a saved file's place is refused, and the file it points at is left as it is" {
-    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -456,14 +456,14 @@ fn fuzzDecode(_: void, smith: *testing.Smith) anyerror!void {
         error.OutOfMemory => return err,
         error.InvalidNames => return,
     };
-    defer freeNames(alloc, names);
+    defer freeTestNames(alloc, names);
     try testing.expect(names.len <= max_names);
     for (names) |name| try testing.expect(keeps(name));
     // What reads writes back canonically sorted and idempotently.
     const bytes = try encodeAlloc(alloc, names);
     defer alloc.free(bytes);
     const again = try decode(alloc, bytes);
-    defer freeNames(alloc, again);
+    defer freeTestNames(alloc, again);
     const sorted = try alloc.dupe([]u8, names);
     defer alloc.free(sorted);
     sort_utils.sort([]u8, sorted, {}, sort_utils.lessThanOwnedBytes);
