@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -318,6 +319,259 @@ await withHome(async (home) => {
         await withTimeout(agent.close(), "close after mid-frame");
       }
       assert.throws(() => realAddon.drainCoreControl(rawCore), { code: "LIBFX_NATIVE_CLOSED" });
+    }
+
+    const uniqueText = (length, tag) => {
+      let out = "";
+      for (let i = 0; out.length < length; i++) out += `${tag}${i.toString(36)}_`;
+      return out.slice(0, length);
+    };
+    const openRawCore = async (dir, { onFrame } = {}) => {
+      const core = realAddon.createCore({
+        apiKey: "control-lane-fixture", model: "fixture/control",
+        home: dir, workspaceRoot: home, gatewayChatUrl: "http://127.0.0.1:9/chat",
+      });
+      const fd = realAddon.takeCoreReadyFd(core);
+      const sock = new Socket({ fd, readable: true, writable: false });
+      const send = (msg) => realAddon.writeCore(core, Buffer.from(`${JSON.stringify({ jsonrpc: "2.0", ...msg })}\n`));
+      const waiters = new Map();
+      let paused = false;
+      let nextBody = "";
+      let streamOpen = false;
+      let buf = "";
+      let closed = false;
+      const drain = () => {
+        if (closed) return;
+        for (let f; (f = realAddon.takeCoreFetch(core));) {
+          const info = JSON.parse(f.request.toString("utf8"));
+          realAddon.startCoreFetchResponse(core, info.handle, 200);
+          const isCatalog = info.method === "GET";
+          const body = Buffer.from(isCatalog
+            ? JSON.stringify({ object: "list", data: catalog })
+            : nextBody);
+          let off = 0;
+          const pushMore = () => {
+            if (closed) return;
+            while (off < body.length) {
+              const end = Math.min(off + 65536, body.length);
+              const r = realAddon.pushCoreFetchResponse(core, info.handle, body.subarray(off, end));
+              if (r === 2) { setTimeout(pushMore, 2); return; }
+              if (r === 0) return;
+              off = end;
+            }
+            if (isCatalog || !streamOpen) realAddon.finishCoreFetch(core, info.handle);
+          };
+          pushMore();
+        }
+        const read = paused ? realAddon.drainCoreControl : realAddon.drainCore;
+        for (let c; (c = read(core)).length;) buf += c.toString("utf8");
+        const lines = buf.split("\n");
+        buf = lines.pop();
+        for (const line of lines) {
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          if (msg.method === "libfx/journal_flush") send({ id: msg.id, result: {} });
+          onFrame?.(msg, Buffer.byteLength(line) + 1);
+          if (msg.method === undefined && msg.id !== undefined) waiters.get(msg.id)?.resolve(msg);
+        }
+      };
+      sock.on("data", drain);
+      if (sock.pending) sock.connect({ fd });
+      const req = (id, method, params, ms = 3000) => {
+        const wait = deferred();
+        waiters.set(id, wait);
+        send({ id, method, params });
+        return withTimeout(wait.promise, `${method}#${id}`, ms);
+      };
+      await req(1, "initialize", { protocolVersion: 1, clientCapabilities: {} });
+      return {
+        send, req, waiters, drain,
+        setPaused(v) { paused = v; },
+        setBody(b, keepOpen = false) { nextBody = b; streamOpen = keepOpen; },
+        close() {
+          if (closed) return;
+          closed = true;
+          realAddon.closeCore(core);
+          sock.destroy();
+          realAddon.destroyCore(core);
+        },
+      };
+    };
+
+    // 5. Filling the 8 MiB output queue right before prompt completion must not block reader control RPCs.
+    {
+      const maxOut = 8 * 1024 * 1024;
+      let rawOverhead = 0;
+      let rawPostUpdate = 0;
+      {
+        const cal = await openRawCore(join(home, "cal-raw"), {
+          onFrame(msg, len) {
+            if (msg.method !== "session/update") return;
+            const kind = msg.params?.update?.sessionUpdate;
+            if (kind === "agent_message_chunk") rawOverhead = len - 1000;
+            else if (kind === "session_info_update") rawPostUpdate += len;
+          },
+        });
+        try {
+          await cal.req(2, "libfx/new", { sessionId: "cal" });
+          await cal.req(3, "libfx/journal_open", { sessionId: "cal" });
+          cal.setBody(delta(uniqueText(1000, "x")) + finish);
+          await cal.req(4, "session/prompt", { sessionId: "cal", prompt: [{ type: "text", text: "hi" }] });
+        } finally { cal.close(); }
+      }
+      assert.ok(rawOverhead > 0, "expected measured session/update overhead");
+      const n = 64;
+      const perFrame = maxOut / n;
+      const buildExactBody = (overhead, postUpdate, prefix) => {
+        const parts = [];
+        for (let i = 0; i < n - 1; i++) parts.push(delta(uniqueText(perFrame - overhead, `${prefix}${i}`)));
+        parts.push(delta(uniqueText(perFrame - overhead - postUpdate - 20, `${prefix}z`)));
+        parts.push(finish);
+        return parts.join("");
+      };
+      for (let trial = 0; trial < 3; trial++) {
+        let outBytes = 0;
+        const committed = deferred();
+        const raw = await openRawCore(join(home, `end-raw-${trial}`), {
+          onFrame(msg, len) {
+            if (msg.method === "session/update") outBytes += len;
+            if (msg.method === "libfx/journal_append" && msg.params.events.some((e) => e.type === "turn_committed")) {
+              committed.resolve();
+            }
+          },
+        });
+        try {
+          await raw.req(2, "libfx/new", { sessionId: "end" });
+          await raw.req(3, "libfx/journal_open", { sessionId: "end" });
+          outBytes = 0;
+          raw.setBody(buildExactBody(rawOverhead, rawPostUpdate, `r${trial}`));
+          raw.setPaused(true);
+          const promptWait = deferred();
+          raw.waiters.set(4, promptWait);
+          raw.send({ id: 4, method: "session/prompt", params: { sessionId: "end", prompt: [{ type: "text", text: "hi" }] } });
+          await withTimeout(committed.promise, "raw turn_committed at exact fill");
+          await new Promise((r) => setTimeout(r, 80));
+          const snap = await raw.req(5, "libfx/snapshot", { sessionId: "end" }, 1500);
+          assert.equal(snap.error?.message, "Prompt already in progress");
+          const yld = await raw.req(6, "libfx/yield", { sessionId: "end" }, 1500);
+          assert.equal(yld.result, null);
+          const overlap = await raw.req(7, "session/prompt", { sessionId: "end", prompt: [{ type: "text", text: "next" }] }, 1500);
+          assert.equal(overlap.error?.message, "Prompt already in progress");
+          const cancel = await raw.req(8, "session/cancel", { sessionId: "end" }, 1500);
+          assert.equal(cancel.result, null);
+          raw.setPaused(false);
+          raw.drain();
+          const promptRes = await withTimeout(promptWait.promise, "raw prompt response after unpause");
+          assert.equal(promptRes.result?.stopReason, "end_turn");
+          assert.equal(maxOut - outBytes, 20, `expected 20 bytes free before prompt response, got ${maxOut - outBytes}`);
+        } finally { raw.close(); }
+      }
+
+      // Same exact-fill scenario via createFxEngine.
+      let engOverhead = 0;
+      let engPostUpdate = 0;
+      {
+        const agent = await createFxEngine({
+          backend, nativeAddon: nativeAddonPath, home: join(home, "cal-eng"), workspaceRoot: home,
+          apiKey: "control-lane-fixture", model: "fixture/control", modelCatalog: catalog,
+          persistence: makeJournal().persistence,
+          fetch: async () => new Response(delta(uniqueText(1000, "e")) + finish),
+          onEvent(event) {
+            if (event.type !== "acp.receive" || event.message?.method !== "session/update") return;
+            const len = Buffer.byteLength(JSON.stringify(event.message)) + 1;
+            const kind = event.message.params?.update?.sessionUpdate;
+            if (kind === "agent_message_chunk") engOverhead = len - 1000;
+            else if (kind === "session_info_update") engPostUpdate += len;
+          },
+        });
+        try {
+          const t = agent.prompt("cal");
+          for await (const _ of t) {}
+          await t.result;
+        } finally { await agent.close(); }
+      }
+      {
+        const journal = makeJournal();
+        const pressure = deferred();
+        let streamCtrl;
+        const agent = await createFxEngine({
+          backend, nativeAddon: nativeAddonPath, home: join(home, "end-eng"), workspaceRoot: home,
+          apiKey: "control-lane-fixture", model: "fixture/control", modelCatalog: catalog,
+          persistence: journal.persistence,
+          fetch(_url, init) {
+            return new Response(new ReadableStream({
+              start(controller) {
+                streamCtrl = controller;
+                init.signal.addEventListener("abort", () => { try { controller.error(init.signal.reason); } catch {} }, { once: true });
+                controller.enqueue(encoder.encode(Array.from({ length: 257 }, (_, i) => delta(`t${i}`)).join("")));
+              },
+            }));
+          },
+          onEvent(event) { if (event.type === "output.backpressure") pressure.resolve(event); },
+        });
+        try {
+          const turn = agent.prompt("engine-exact-fill");
+          turn.result.catch(() => {});
+          await withTimeout(pressure.promise, "engine exact-fill pressure");
+          await new Promise((r) => setTimeout(r, 50));
+          streamCtrl.enqueue(encoder.encode(buildExactBody(engOverhead, engPostUpdate, "g")));
+          streamCtrl.close();
+          await journal.waitFor((e) => e.type === "turn_committed", "engine exact-fill turn_committed");
+          await new Promise((r) => setTimeout(r, 80));
+          const followUp = agent.followUp("after-end");
+          followUp.catch(() => {});
+          assert.deepEqual(await withTimeout(followUp.accepted, "followUp.accepted at exact fill", 1500), { id: followUp.id });
+          await withTimeout(turn.yield(), "yield at exact fill", 1500);
+          const lateSteer = turn.steer("late");
+          await withTimeout(assert.rejects(lateSteer, /No prompt is running/), "late steer at exact fill", 1500);
+        } finally { await withTimeout(agent.close(), "close after engine exact fill"); }
+      }
+    }
+
+    // 6. session/load replay updates strictly precede its response (journaled and disk-backed),
+    // and post-response updates from libfx/new do not pin later control responses to the output lane.
+    for (const mode of ["journaled", "disk"]) {
+      for (let trial = 0; trial < 2; trial++) {
+        const frames = [];
+        const raw = await openRawCore(join(home, `load-${mode}-${trial}`), {
+          onFrame(msg) { frames.push(msg); },
+        });
+        try {
+          let sid = "j-sid";
+          if (mode === "journaled") {
+            await raw.req(2, "libfx/new", { sessionId: sid });
+            await raw.req(3, "libfx/journal_open", { sessionId: sid });
+          } else {
+            const created = await raw.req(2, "session/new", { cwd: home, mcpServers: [] });
+            sid = created.result.sessionId;
+          }
+          raw.setBody(delta("hello replay") + finish);
+          await raw.req(4, "session/prompt", { sessionId: sid, prompt: [{ type: "text", text: "hi" }] });
+          await new Promise((r) => setTimeout(r, 20));
+          frames.length = 0;
+          await raw.req(5, "session/load", { sessionId: sid, cwd: home, mcpServers: [] });
+          await new Promise((r) => setTimeout(r, 20));
+          const respIdx = frames.findIndex((m) => m.id === 5);
+          assert.ok(respIdx > 0, `${mode}: expected replay updates before session/load response`);
+          const afterResp = frames.filter((m, i) => i > respIdx && m.method === "session/update").length;
+          assert.equal(afterResp, 0, `${mode}: session/load response overtook ${afterResp} replay updates`);
+        } finally { raw.close(); }
+      }
+    }
+    {
+      // Without libfx/journal_open, the next prompt immediately follows libfx/new's trailing available_commands_update.
+      const raw = await openRawCore(join(home, "no-journal-after-new"));
+      try {
+        await raw.req(2, "libfx/new", { sessionId: "nj" });
+        raw.setBody(Array.from({ length: 260 }, (_, i) => delta(uniqueText(40000, `q${i}`))).join(""), true);
+        raw.setPaused(true);
+        raw.send({ id: 3, method: "session/prompt", params: { sessionId: "nj", prompt: [{ type: "text", text: "go" }] } });
+        await new Promise((r) => setTimeout(r, 150));
+        const modeRes = await raw.req(4, "session/set_mode", { sessionId: "nj", modeId: "ask" }, 1500);
+        assert.equal(modeRes.result, null);
+        const steerRes = await raw.req(5, "libfx/steer", { sessionId: "nj", id: "in_nj_1", text: "hi" }, 1500);
+        assert.equal(steerRes.result, null);
+      } finally { raw.close(); }
     }
   } else {
     // Wasm is single-threaded with JSPI-suspended stdout writes, so draining still yields every event in order.

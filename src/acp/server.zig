@@ -2122,6 +2122,9 @@ fn serve(
         if (catalog_update.waitForInputOrLoad(&state, &reader)) continue;
         const line_result = reader.readLine(alloc) catch break;
         if (line_result == null) break;
+        if (comptime !host_target.is_wasm) {
+            if (state.writer.reader_ordered) |flag| flag.* = false;
+        }
         const line = switch (line_result.?) {
             .overflow => {
                 // A frame over the limit is a request fx does not take.
@@ -4147,10 +4150,10 @@ fn promptWorkerMain(active: *ActivePrompt) void {
         };
     } else null;
     defer if (finished_steering) |finished| finished.deinit(active.alloc);
-    active.reapable.store(true, .seq_cst);
-    // The turn is already reapable; a write error means the client transport is gone.
+    // A write error means the client transport is gone.
     publishPromptOutcome(active, outcome) catch {};
     if (finished_steering) |finished| publishSteeringOutcomes(active, outcome, finished) catch {};
+    active.reapable.store(true, .seq_cst);
     catalog_update.wakeReader(active.state);
     prompt_test_controls.pauseAfterTerminalWrite();
 }

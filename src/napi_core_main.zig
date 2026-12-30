@@ -695,6 +695,7 @@ const Runtime = struct {
     control: OutputQueue = .{},
     thread: std.Thread,
     reader_thread: std.Thread.Id = undefined,
+    reader_replay_pending: bool = false,
     exited: std.atomic.Value(bool) = .init(false),
     exit_code: std.atomic.Value(u8) = .init(0),
 
@@ -707,6 +708,8 @@ const Runtime = struct {
         const self: *Runtime = @ptrCast(@alignCast(context.?));
         const p = "{\"jsonrpc\":\"2.0\",";
         var ctrl = std.Thread.getCurrentId() == self.reader_thread;
+        if (ctrl and std.mem.startsWith(u8, bytes, p ++ "\"method\":\"session/update\",")) self.reader_replay_pending = true;
+        if (ctrl and self.reader_replay_pending and std.mem.startsWith(u8, bytes, p ++ "\"id\":")) ctrl = false;
         inline for (.{ "libfx/journal_append", "libfx/hook", "$/cancel_request" }) |m| ctrl = ctrl or std.mem.startsWith(u8, bytes, p ++ "\"method\":\"" ++ m ++ "\",");
         if (!ctrl and std.mem.startsWith(u8, bytes, p ++ "\"id\":")) {
             const tail = std.mem.trimStart(u8, bytes[p.len + 5 ..], "0123456789");
@@ -758,7 +761,7 @@ const Runtime = struct {
             providers.configured_context = context;
         }
         var writer = jsonrpc.Writer.initCallback(self, Runtime.writeOutput);
-        writer.serialized = false;
+        writer.reader_ordered = &self.reader_replay_pending;
         acp_server.runWithTransport(
             self.alloc,
             .{
