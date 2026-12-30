@@ -386,7 +386,7 @@ test "live session transition decision defers all active requests" {
     }
 }
 
-test "b9a: native live session transition defers while processing" {
+test "native live session transition defers while processing" {
     try std.testing.expectEqualDeep(
         LiveSessionTransitionDecision{ .pending_policy = .carry_forward, .action = .cancel_and_defer },
         decideLiveSessionTransition(false, true, null, .{ .request = .carry_forward }),
@@ -1620,7 +1620,7 @@ pub fn Runtime(comptime App: type) type {
                         return err;
                     };
                 },
-                .cancel_and_defer => agent.worker.requestTurnCancel(),
+                .cancel_and_defer => if (comptime @hasDecl(@TypeOf(agent.worker), "cancelActiveWork")) agent.worker.cancelActiveWork() else agent.worker.requestCancel(),
                 .none => if (decision.pending_policy == null) {
                     agent.session_persistence.pending_live_session_wait = null;
                     releaseLiveSessionTransitionHold(app, agent);
@@ -1739,7 +1739,6 @@ pub fn Runtime(comptime App: type) type {
             // change hands the rows off again once the agent is idle.
             if (processing) try giveUpScrollbackHandoff(app, "agent_busy");
             const now = operation_control.monotonicMillis(io_mod.getIo());
-            const was_worker_wait = isWaitingOnWorker(agent);
             var wait = agent.session_persistence.pending_live_session_wait orelse if (processing) LiveSessionWait{ .worker = now } else LiveSessionWait{ .geometry = now };
             if (wait == .worker and !processing) wait = .{ .geometry = now };
             agent.session_persistence.pending_live_session_wait = wait;
@@ -1763,7 +1762,7 @@ pub fn Runtime(comptime App: type) type {
             agent.session_persistence.pending_live_session_policy = decision.pending_policy;
             switch (decision.action) {
                 .apply_pending => |policy| {
-                    const keep_wait = (if (comptime @hasField(@TypeOf(app.input_runtime), "paste")) !app.input_runtime.paste.active() else true) and (was_worker_wait or wait == .geometry);
+                    const keep_wait = if (comptime @hasField(@TypeOf(app.input_runtime), "paste")) !app.input_runtime.paste.active() else true;
                     const saved_ctrl_c = if (comptime @hasField(@TypeOf(app.input_runtime), "gestures")) (if (keep_wait) app.input_runtime.gestures.ctrl_c_exit_armed_ms else null) else null;
                     defer if (comptime @hasField(@TypeOf(app.input_runtime), "gestures")) {
                         if (saved_ctrl_c) |ms| app.input_runtime.gestures.ctrl_c_exit_armed_ms = ms;
@@ -10075,10 +10074,6 @@ const FakeWorker = struct {
 
     pub fn queuedPromptCount(self: *const FakeWorker) usize {
         return self.queued_recorded_ids.len + self.queued_unrecorded;
-    }
-
-    pub fn requestTurnCancel(self: *FakeWorker) void {
-        self.requestCancel();
     }
 
     pub fn requestCancel(self: *FakeWorker) void {

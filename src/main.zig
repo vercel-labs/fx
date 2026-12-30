@@ -13677,7 +13677,7 @@ test "active native turn cancels before resize-deferred session handoff" {
     try std.testing.expect(!app.screenAgent().worker.session_transition_held);
 }
 
-test "b9a: native /new defers while processing, responds to typing/Esc, and preserves Ctrl+C exit across settle" {
+test "native /new defers while processing, responds to typing/Esc, and preserves Ctrl+C exit across settle" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
@@ -13694,8 +13694,6 @@ test "b9a: native /new defers while processing, responds to typing/Esc, and pres
             .content_bottom = 21,
             .divider_top_row = 22,
             .input_row = 23,
-            .divider_bottom_row = 24,
-            .hint_row = 22,
         } },
     };
     defer app.deinit();
@@ -13769,7 +13767,7 @@ test "b9a: native /new defers while processing, responds to typing/Esc, and pres
     try std.testing.expect(app.should_exit);
 }
 
-test "b9a: draft, cursor, and Enter survive settle to new chat and stay unsent on Esc" {
+test "draft, cursor, and Enter survive settle to new chat and stay unsent on Esc" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
@@ -13786,8 +13784,6 @@ test "b9a: draft, cursor, and Enter survive settle to new chat and stay unsent o
             .content_bottom = 21,
             .divider_top_row = 22,
             .input_row = 23,
-            .divider_bottom_row = 24,
-            .hint_row = 22,
         } },
     };
     defer app.deinit();
@@ -16244,7 +16240,7 @@ fn cancelDeferredSwitch(how: SwitchCancel) !void {
             try switch_runtime.settlePendingLiveSessionTransition(app, &app.main_agent);
         },
         .ctrl_c_then_worker_timeout => {
-            // Ctrl+C bypasses deferral during a .worker wait so double Ctrl+C exits promptly (B9a);
+            // Ctrl+C bypasses deferral during a .worker wait so double Ctrl+C exits promptly;
             // inject a deferred Ctrl+C directly to keep testing the replay-hold contract.
             try std.testing.expect(try app.terminal_input_runtime.deferSessionInputByte(std.testing.allocator, ctrl_c_byte, App.input_limits.composer_bytes));
             try std.testing.expect(app.terminal_input_runtime.hasDeferredSessionInput());

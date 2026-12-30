@@ -1910,6 +1910,19 @@ pub const WorkerRuntime = struct {
         return self.cancelRunningTurnLocked(self.active_turn_id, keep, .approval);
     }
 
+    /// Cancels whichever turn or task is currently processing, declining any
+    /// pending permission request and cancelling any pending question batch
+    /// under one lock. No-op once idle so idle waits (such as MCP elicitation)
+    /// stay untouched.
+    pub fn cancelActiveWork(self: *WorkerRuntime) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (!self.worker_processing or self.cancelRunningTurnLocked(self.active_turn_id, .not_kept, .every_wait)) return;
+        self.markExplicitCancellationLocked();
+        _ = self.resolvePendingPermissionLocked(permission_request.OwnedPermissionResponse.init(std.heap.c_allocator, .deny, null));
+        _ = self.cancelPendingQuestionBatchLocked();
+    }
+
     /// A stop of the work whose turn is `turn_id`, the id of the prompt its
     /// opener queued: cancels that turn while it runs, with every wait of it
     /// (`cancelRunningTurn`), or else makes that turn, and only it, begin
@@ -14753,7 +14766,7 @@ test "cancelling a turn declines a permission request that waits on a file revie
     try std.testing.expect(runtime.pending_permission_review == null);
 }
 
-test "b9a: cancelled permission and question waits unblock while any_time stays open" {
+test "cancelled permission and question waits unblock while any_time stays open" {
     const alloc = std.testing.allocator;
     const options = [_]types.QuestionOption{.{ .label = "Yes", .description = null }};
     const entries = [_]types.QuestionBatchEntry{.{ .question = "Continue?", .options = &options }};
@@ -14783,11 +14796,12 @@ test "b9a: cancelled permission and question waits unblock while any_time stays 
         try std.testing.expect(!runtime.permissionWaiting());
     }
 
-    // 2. Queued turn permission unblocks and denies when requestTurnCancel fires.
-    {
+    // 2. Queued turn permission unblocks and denies on targeted or fallback cancel.
+    inline for (.{ true, false }) |targeted| {
         var runtime = WorkerRuntime{};
         defer runtime.deinit(alloc);
         runtime.worker_processing = true;
+        if (targeted) runtime.active_turn_id = 1;
         var first = PermissionThreadState{};
         var second = PermissionThreadState{};
         const t1 = try std.Thread.spawn(.{}, runPermissionRequest, .{ &first, &runtime, "first" });
@@ -14800,7 +14814,7 @@ test "b9a: cancelled permission and question waits unblock while any_time stays 
                 runtime.waitForChangeTimeout(.{ .duration = .{ .raw = .fromMilliseconds(5), .clock = .boot } }) catch break;
             }
         }
-        runtime.requestTurnCancel();
+        runtime.cancelActiveWork();
         const e1 = testing_event.setWithin(&first.returned, 200);
         const e2 = testing_event.setWithin(&second.returned, 200);
         if (!e1 or !e2) runtime.requestStop();
@@ -14861,7 +14875,7 @@ test "b9a: cancelled permission and question waits unblock while any_time stays 
     }
 }
 
-test "b9a: compaction question stays open after Esc leaves cancel flag set" {
+test "compaction question stays open after Esc leaves cancel flag set" {
     const alloc = std.testing.allocator;
     const options = [_]types.QuestionOption{.{ .label = "Yes", .description = null }};
     const entries = [_]types.QuestionBatchEntry{.{ .question = "Continue?", .options = &options }};
@@ -14904,14 +14918,17 @@ test "b9a: compaction question stays open after Esc leaves cancel flag set" {
     try std.testing.expectEqual(@as(usize, 1), state.answers.?.len);
     try std.testing.expectEqualStrings("Yes", state.answers.?[0]);
 
-    // Idle MCP elicitation after Esc (worker_processing=false, cancel_requested=true) stays open until answered.
+    // Idle MCP elicitation stays open across cancelActiveWork (no-op when idle) and stale Esc cancel flag.
     runtime.finishProcessing();
-    runtime.requestCancel();
-    try std.testing.expect(!runtime.isProcessing() and runtime.isCancelRequested());
+    try std.testing.expect(!runtime.isProcessing());
     var mcp_state = QuestionThreadState{};
     const mcp_thread = try std.Thread.spawn(.{}, runMcpElicitationRequest, .{ &mcp_state, &runtime, &entries });
     var mcp_snap = try waitForQuestionSnapshot(&runtime);
     mcp_snap.deinit(alloc);
+    runtime.cancelActiveWork();
+    try std.testing.expect(!runtime.isCancelRequested());
+    runtime.requestCancel();
+    try std.testing.expect(runtime.isCancelRequested());
     try std.testing.expect(!testing_event.setWithin(&mcp_state.returned, 20));
     try runtime.submitQuestionBatchAnswer(alloc, &.{"Yes"}, null);
     const mcp_ended = testing_event.setInTime(&mcp_state.returned);

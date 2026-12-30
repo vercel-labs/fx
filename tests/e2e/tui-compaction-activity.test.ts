@@ -3473,7 +3473,7 @@ describe.skipIf(typeof Bun.Terminal !== "function")("pty: session transition sta
     }
   }
 
-  test("session transition stays responsive: fixed-seed fuzz (seed=70092026) during undrained prompts and compaction", async () => {
+  test("session transition stays responsive: fixed-seed fuzz (seed=70092026, 22 rounds) during undrained prompts and compaction", async () => {
     let state = 70092026 >>> 0;
     const nextU32 = () => {
       state = (state + 0x6d2b79f5) >>> 0;
@@ -3483,24 +3483,30 @@ describe.skipIf(typeof Bun.Terminal !== "function")("pty: session transition sta
     };
     const cmds = ["/new", "/clear", "/reset"] as const;
     const kinds = ["shell", "ask_user_question", "route_recovery"] as const;
+    const compactionRounds = 2;
+    const promptRounds = 20;
 
-    // 1. Compaction follow-up round with fuzzed reset command + Esc/Ctrl+C.
-    {
+    // 1. Compaction follow-up rounds with fuzzed reset command + Esc/Ctrl+C/typing order.
+    for (let compIdx = 0; compIdx < compactionRounds; compIdx += 1) {
       const h = await withCompactionTransitionHarness({ holdSecondSummary: true });
       try {
         await startHeldCompaction(h);
         const cmd = cmds[nextU32() % cmds.length]!;
         const off = h.pty.output().length;
+        const sendEsc = (nextU32() % 2) === 0;
+        const sendCtrlC = !sendEsc && (nextU32() % 2) === 0;
+        const typeFirst = (nextU32() % 2) === 0;
         h.pty.write(`${cmd}\r`);
-        if ((nextU32() % 2) === 0) h.pty.write("\x1b");
-        else if ((nextU32() % 2) === 0) h.pty.write("\x03");
-        h.pty.write("KZC");
+        if (typeFirst) h.pty.write(`KZC${compIdx}`);
+        if (sendEsc) h.pty.write("\x1b");
+        else if (sendCtrlC) h.pty.write("\x03");
+        if (!typeFirst) h.pty.write(`KZC${compIdx}`);
         const alive = await waitForPredicate(
-          () => !h.isAlive() || h.pty.plain(off).includes("ZC") || h.pty.plain(off).includes("Run /help for commands"),
+          () => !h.isAlive() || h.pty.plain(off).includes(`ZC${compIdx}`) || h.pty.plain(off).includes("Run /help for commands"),
           TRANSITION_RESPONSE_TIMEOUT_MS,
           1,
         );
-        expect(alive, `fuzz compaction cmd=${cmd}: unresponsive > ${TRANSITION_RESPONSE_TIMEOUT_MS}ms`).toBe(true);
+        expect(alive, `fuzz compaction round=${compIdx} cmd=${cmd}: unresponsive > ${TRANSITION_RESPONSE_TIMEOUT_MS}ms`).toBe(true);
         expect(h.pty.plain()).not.toMatch(/panic:|Segmentation fault/);
         expect(existsSync(crashReportPath(h.home))).toBe(false);
         if (!h.summary2.isCancelled()) h.summary2.release(HANDOFF);
@@ -3572,11 +3578,15 @@ describe.skipIf(typeof Bun.Terminal !== "function")("pty: session transition sta
       pty.write("READY_FUZZ");
       expect(await waitForPredicate(() => pty.plain().includes("READY_FUZZ") || !isAlive(), 5_000, 2)).toBe(true);
 
-      for (roundIdx = 0; roundIdx < 4; roundIdx += 1) {
+      let completedRounds = 0;
+      for (roundIdx = 0; roundIdx < promptRounds; roundIdx += 1) {
         roundKind = kinds[nextU32() % kinds.length]!;
         const cmd = cmds[nextU32() % cmds.length]!;
         const sendEsc = (nextU32() % 2) === 0;
         const sendCtrlC = !sendEsc && (nextU32() % 3) === 0;
+        const cmdFirst = (nextU32() % 3) === 0;
+        const typeBeforeCtrl = (nextU32() % 2) === 0;
+        const secondCmd = (nextU32() % 4) === 0 ? cmds[nextU32() % cmds.length]! : null;
         held = null;
         resolveRoute = null;
         routeArrived = false;
@@ -3591,40 +3601,47 @@ describe.skipIf(typeof Bun.Terminal !== "function")("pty: session transition sta
 
         const cmdOff = pty.output().length;
         const callId = `fz_${roundIdx}`;
-        if (roundKind === "shell" && held) {
-          held.sendRaw(
-            sseData({ type: "tool-call", toolCallId: callId, toolName: "shell", input: { action: "run", command: `touch ${shellQuote(forbiddenFile)}` } }) +
-            sseData({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, usage: { inputTokens: { total: 10 }, outputTokens: { total: 10 } } }) +
-            "data: [DONE]\n\n",
-          );
-          held.close();
-        } else if (roundKind === "ask_user_question" && held) {
-          held.sendRaw(
-            sseData({ type: "tool-call", toolCallId: callId, toolName: "ask_user_question", input: { questions: [{ question: "Pick", options: [{ label: "A" }, { label: "B" }] }] } }) +
-            sseData({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, usage: { inputTokens: { total: 10 }, outputTokens: { total: 10 } } }) +
-            "data: [DONE]\n\n",
-          );
-          held.close();
-        } else if (roundKind === "route_recovery" && resolveRoute) {
-          const done = resolveRoute;
-          resolveRoute = null;
-          done(new Response(JSON.stringify({ error: { code: "credit_card_required", message: "Buy credits." } }), { status: 403, headers: { "content-type": "application/json" } }));
-        }
+        const triggerPrompt = () => {
+          if (roundKind === "shell" && held) {
+            held.sendRaw(
+              sseData({ type: "tool-call", toolCallId: callId, toolName: "shell", input: { action: "run", command: `touch ${shellQuote(forbiddenFile)}` } }) +
+              sseData({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, usage: { inputTokens: { total: 10 }, outputTokens: { total: 10 } } }) +
+              "data: [DONE]\n\n",
+            );
+            held.close();
+          } else if (roundKind === "ask_user_question" && held) {
+            held.sendRaw(
+              sseData({ type: "tool-call", toolCallId: callId, toolName: "ask_user_question", input: { questions: [{ question: "Pick", options: [{ label: "A" }, { label: "B" }] }] } }) +
+              sseData({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, usage: { inputTokens: { total: 10 }, outputTokens: { total: 10 } } }) +
+              "data: [DONE]\n\n",
+            );
+            held.close();
+          } else if (roundKind === "route_recovery" && resolveRoute) {
+            const done = resolveRoute;
+            resolveRoute = null;
+            done(new Response(JSON.stringify({ error: { code: "credit_card_required", message: "Buy credits." } }), { status: 403, headers: { "content-type": "application/json" } }));
+          }
+        };
+        const probe = `KZ${roundIdx}`;
+        if (!cmdFirst) triggerPrompt();
         pty.write(`\x15${cmd}\r`);
+        if (cmdFirst) triggerPrompt();
+        if (secondCmd) pty.write(`${secondCmd}\r`);
+        if (typeBeforeCtrl) pty.write(probe);
         if (sendEsc) pty.write("\x1b");
         if (sendCtrlC) pty.write("\x03");
-        const probe = `KZ${roundIdx}`;
-        pty.write(probe);
+        if (!typeBeforeCtrl) pty.write(probe);
 
         const alive = await waitForPredicate(
           () => !isAlive() || pty.plain(cmdOff).includes(`Z${roundIdx}`) || pty.plain(cmdOff).includes("Run /help for commands"),
           TRANSITION_RESPONSE_TIMEOUT_MS,
           1,
         );
-        expect(alive, `fuzz round=${roundIdx} kind=${roundKind} cmd=${cmd} esc=${sendEsc} cc=${sendCtrlC}: unresponsive > ${TRANSITION_RESPONSE_TIMEOUT_MS}ms`).toBe(true);
+        expect(alive, `fuzz round=${roundIdx} kind=${roundKind} cmd=${cmd} esc=${sendEsc} cc=${sendCtrlC} first=${cmdFirst}: unresponsive > ${TRANSITION_RESPONSE_TIMEOUT_MS}ms`).toBe(true);
         expect(existsSync(forbiddenFile), `fuzz round=${roundIdx}: forbidden shell executed`).toBe(false);
         expect(pty.plain()).not.toMatch(/panic:|Segmentation fault/);
         expect(existsSync(crashReportPath(home))).toBe(false);
+        completedRounds += 1;
 
         if (!isAlive()) break;
         const resetOff = pty.output().length;
@@ -3635,6 +3652,7 @@ describe.skipIf(typeof Bun.Terminal !== "function")("pty: session transition sta
         pty.write(`\x15PING_FUZZ_${roundIdx}\r`);
         expect(await waitForPredicate(() => !isAlive() || pty.plain(pingOff).includes(`PONG_FUZZ_${roundIdx}`), 10_000, 5), `fuzz round=${roundIdx}: missing PONG`).toBe(true);
       }
+      expect(completedRounds, `expected all ${promptRounds} fuzz prompt rounds to execute`).toBe(promptRounds);
 
       if (isAlive()) {
         pty.write("\x15/quit\r");
@@ -3647,5 +3665,5 @@ describe.skipIf(typeof Bun.Terminal !== "function")("pty: session transition sta
     } finally {
       await cleanup();
     }
-  }, TRANSITION_TEST_TIMEOUT_MS);
+  }, 60_000);
 });
