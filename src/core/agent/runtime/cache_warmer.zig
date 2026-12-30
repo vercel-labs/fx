@@ -348,12 +348,12 @@ pub const Warmer = struct {
         if (self.state.armed) {
             std.debug.assert(drop_a == null);
             drop_a = self.replaceArmed(snapshot);
+            debug_trace.logf("cache_warming", "event=armed model={s} generation={d} body_bytes={d} started_ms={d} age_ms={d}", .{
+                input.model, self.state.generation, body_bytes, input.started_ms, now_ms - input.started_ms,
+            });
         } else {
             drop_b = snapshot;
         }
-        debug_trace.logf("cache_warming", "event=armed model={s} generation={d} body_bytes={d} started_ms={d} age_ms={d}", .{
-            input.model, self.state.generation, body_bytes, input.started_ms, now_ms - input.started_ms,
-        });
         if (self.task == null and self.state.armed) {
             self.task = std.Io.concurrent(io, taskMain, .{self}) catch |err| spawn: {
                 debug_trace.logf("cache_warming", "event=task_unavailable err={t}", .{err});
@@ -707,7 +707,7 @@ pub const LeftHeldPingForTest = struct {
         self.pinged.store(true, .release);
         while (!self.released.load(.acquire)) std.atomic.spinLoopHint();
         debug_trace.logf("cache_warming", "event=held_ping_returned", .{});
-        return .{ .completed = .{ .completion = .{ .usage = .{ .cache_read_tokens = 1, .cache_write_tokens = 0, .output_tokens = 1 } } } };
+        return .{ .completed = .{ .completion = .{ .finish_reason = .length, .usage = .{ .cache_read_tokens = 1, .cache_write_tokens = 0, .output_tokens = 1 } } } };
     }
 };
 
@@ -759,7 +759,16 @@ fn sendPing(snapshot: *const Snapshot, cancel: *std.atomic.Value(bool)) Answer {
     defer result.deinit(alloc);
     return switch (result) {
         .failed => |failure| .{ .outcome = .failed, .err = @tagName(failure.kind), .unauthorized = failure.kind == .unauthorized },
-        .completed => |completed| .{ .outcome = outcomeOf(completed.completion.usage), .usage = completed.completion.usage },
+        .completed => |completed| switch (types.classifyProviderCompletion(completed.completion)) {
+            .completed, .length_limited => .{ .outcome = outcomeOf(completed.completion.usage), .usage = completed.completion.usage },
+            .invalid_completion => .{ .outcome = .failed, .usage = completed.completion.usage, .err = "invalid_completion" },
+            .provider_failure, .interrupted => .{
+                .outcome = .failed,
+                .usage = completed.completion.usage,
+                .err = if (completed.completion.finish_reason) |r| r.label() else "interrupted",
+            },
+            .step_limited, .kept_failure => unreachable,
+        },
     };
 }
 
@@ -996,6 +1005,8 @@ const FakeProvider = struct {
     deadline_left_ms: ?i64 = null,
     deadline_clock: ?std.Io.Clock = null,
     usage: types.Usage = .{ .cache_read_tokens = 9_530, .cache_write_tokens = 0, .output_tokens = 1 },
+    finish_reason: ?types.ProviderFinishReason = .length,
+    tool_calls: []const types.ToolCall = &.{},
     fail: bool = false,
     block: bool = false,
     warmer: ?*Warmer = null,
@@ -1044,7 +1055,7 @@ const FakeProvider = struct {
             return error.Cancelled;
         }
         if (self.fail) return agent_stream_provider.failResult(error.TestPingFailed);
-        return .{ .completed = .{ .completion = .{ .usage = self.usage } } };
+        return .{ .completed = .{ .completion = .{ .finish_reason = self.finish_reason, .tool_calls = self.tool_calls, .usage = self.usage } } };
     }
 
     fn pings(self: *FakeProvider) usize {
@@ -1377,7 +1388,7 @@ test "cache warming stop: invalidate cancels in-flight ping and keeps warmer reu
             self.seen.set(io);
             _ = testing_event.setInTime(&self.release);
             self.canceled_at_release = request.cancel_flag.load(.acquire);
-            return .{ .completed = .{ .completion = .{ .usage = .{ .cache_read_tokens = 100 } } } };
+            return .{ .completed = .{ .completion = .{ .finish_reason = .length, .usage = .{ .cache_read_tokens = 100 } } } };
         }
     };
     var probe: Probe = .{};
@@ -1566,7 +1577,7 @@ test "cache warming stop: concurrent arm and invalidate stress loop stays race-f
     const FastProvider = struct {
         fn stream(_: ?*anyopaque, _: Allocator, request: agent_stream_provider.ModelRequest) anyerror!agent_stream_provider.Result {
             if (request.cancel_flag.load(.acquire)) return error.Cancelled;
-            return .{ .completed = .{ .completion = .{ .usage = .{ .cache_read_tokens = 10 } } } };
+            return .{ .completed = .{ .completion = .{ .finish_reason = .length, .usage = .{ .cache_read_tokens = 10 } } } };
         }
     };
     const Runner = struct {
@@ -1932,7 +1943,7 @@ test "cache warming seeded fuzz keeps owned body count bounded and leak-free" {
                 }
                 if (request.cancel_flag.load(.acquire)) return error.Cancelled;
             }
-            return .{ .completed = .{ .completion = .{ .usage = .{ .cache_read_tokens = 10, .output_tokens = 1 } } } };
+            return .{ .completed = .{ .completion = .{ .finish_reason = .length, .usage = .{ .cache_read_tokens = 10, .output_tokens = 1 } } } };
         }
         fn release(self: *@This()) void {
             self.hold.store(false, .release);
@@ -2040,4 +2051,158 @@ test "cache warming seeded fuzz keeps owned body count bounded and leak-free" {
     last.destroy();
     try testing.expectEqual(@as(usize, 0), counting.live_allocs.load(.acquire));
     try testing.expectEqual(@as(usize, 0), counting.live_bytes.load(.acquire));
+}
+
+test "cache warmer stops on blocked or invalid ping completion" {
+    if (comptime !threads) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    const usage: types.Usage = .{ .cache_read_tokens = 8_000, .cache_write_tokens = 2_000 };
+    const cases = [_]struct {
+        finish_reason: ?types.ProviderFinishReason,
+        expected_err: []const u8,
+    }{
+        .{ .finish_reason = .content_filter, .expected_err = "content-filter" },
+        .{ .finish_reason = .provider_error, .expected_err = "error" },
+        .{ .finish_reason = null, .expected_err = "interrupted" },
+        .{ .finish_reason = .tool_calls, .expected_err = "invalid_completion" },
+    };
+    const io = io_mod.getIo();
+    for (cases) |case| {
+        errdefer std.debug.print("failed case expected_err={s}\n", .{case.expected_err});
+        var direct_fake: FakeProvider = .{ .usage = usage, .finish_reason = case.finish_reason };
+        defer direct_fake.deinit();
+        var body = try testBody(test_body);
+        defer body.deinit();
+        const snapshot = try Snapshot.create(alloc, armInput(direct_fake.provider(), .{}, io_mod.milliTimestamp(), 0), &body);
+        defer snapshot.destroy(alloc);
+        var cancel: std.atomic.Value(bool) = .init(false);
+        const answer = sendPing(snapshot, &cancel);
+        try testing.expectEqual(cache_warming.Outcome.failed, answer.outcome);
+        try testing.expectEqualStrings(case.expected_err, answer.err);
+        const direct_usage = answer.usage orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(?u64, 8_000), direct_usage.cache_read_tokens);
+        try testing.expectEqual(@as(?u64, 2_000), direct_usage.cache_write_tokens);
+
+        var trace_file = try debug_trace.TestTraceFile.start(alloc, "blocked-ping.trace.log", "cache_warming");
+        defer trace_file.deinit(alloc);
+        var fake: FakeProvider = .{ .usage = usage, .finish_reason = case.finish_reason };
+        defer fake.deinit();
+        const warmer = try armedForTest(&fake);
+        var destroyed = false;
+        defer if (!destroyed) warmer.destroy();
+        try waitForPing(&fake);
+        try waitForSettled(warmer);
+        {
+            warmer.mutex.lockUncancelable(io);
+            defer warmer.mutex.unlock(io);
+            try testing.expect(!warmer.state.armed);
+            try testing.expectEqual(@as(?cache_warming.Stop, .failed), warmer.state.stopped);
+            try testing.expectEqual(cache_warming.Plan{ .stopped = .failed }, warmer.plan);
+            try testing.expectEqual(@as(?*Snapshot, null), warmer.armed);
+        }
+        const pending = warmer.takeUsage() orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(?u64, 8_000), pending.cache_read_tokens);
+        try testing.expectEqual(@as(?u64, 2_000), pending.cache_write_tokens);
+        warmer.destroy();
+        destroyed = true;
+        try testing.expectEqual(@as(usize, 1), fake.pings());
+
+        const trace = try trace_file.finish(alloc, 65_536);
+        defer alloc.free(trace);
+        try testing.expect(std.mem.find(u8, trace, "event=stopped reason=failed") != null);
+    }
+}
+
+test "cache warmer omits armed trace when arm is rejected as late" {
+    if (comptime !threads) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    var trace_file = try debug_trace.TestTraceFile.start(alloc, "late-arm.trace.log", "cache_warming");
+    defer trace_file.deinit(alloc);
+
+    var fake: FakeProvider = .{};
+    defer fake.deinit();
+    const warmer = try Warmer.create();
+    defer warmer.destroy();
+    warmer.timing = .claude;
+    warmer.arm(armInput(fake.provider(), try testBody(test_body), io_mod.milliTimestamp() - 286 * std.time.ms_per_s, 0));
+
+    try testing.expect(!warmer.state.armed);
+    try testing.expectEqual(@as(?cache_warming.Stop, .late), warmer.state.stopped);
+
+    const trace = try trace_file.finish(alloc, 65_536);
+    defer alloc.free(trace);
+    errdefer std.debug.print("late-arm trace:\n{s}", .{trace});
+    try testing.expect(std.mem.find(u8, trace, "event=stopped reason=late") != null);
+    try testing.expectEqual(@as(?usize, null), std.mem.find(u8, trace, "event=armed"));
+}
+
+test "cache warmer fuzz ping completion classification" {
+    const alloc = testing.allocator;
+    const sample_call = [_]types.ToolCall{.{ .id = "call_1", .name = "read_file", .arguments_json = "{}" }};
+    const reasons = [_]?types.ProviderFinishReason{ null, .stop, .length, .content_filter, .tool_calls, .provider_error, .other };
+    const StaticProvider = struct {
+        completion: types.ModelCompletion = .{},
+        fn stream(ctx: ?*anyopaque, _: Allocator, request: agent_stream_provider.ModelRequest) anyerror!agent_stream_provider.Result {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            try request.admission.admit();
+            request.delivery.markPossiblySent();
+            return .{ .completed = .{ .completion = self.completion } };
+        }
+    };
+    var static: StaticProvider = .{};
+    const prov: agent_stream_provider.Provider = .{ .context = &static, .stream_fn = StaticProvider.stream };
+    var body = try testBody(test_body);
+    defer body.deinit();
+    const snapshot = try Snapshot.create(alloc, armInput(prov, .{}, io_mod.milliTimestamp(), 0), &body);
+    defer snapshot.destroy(alloc);
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var prng = std.Random.DefaultPrng.init(0x2026_1229);
+    const rand = prng.random();
+
+    for (0..200) |iter| {
+        const finish_reason = reasons[rand.uintLessThan(usize, reasons.len)];
+        const has_tool_call = rand.boolean();
+        const cache_read: ?u64 = switch (rand.uintLessThan(u8, 6)) {
+            0 => null,
+            1 => 0,
+            else => rand.uintLessThan(u64, 16_000),
+        };
+        const cache_write: ?u64 = switch (rand.uintLessThan(u8, 6)) {
+            0 => null,
+            1 => 0,
+            2 => cache_read,
+            else => rand.uintLessThan(u64, 16_000),
+        };
+        const usage: types.Usage = .{ .cache_read_tokens = cache_read, .cache_write_tokens = cache_write };
+        static.completion = .{
+            .finish_reason = finish_reason,
+            .tool_calls = if (has_tool_call) &sample_call else &.{},
+            .usage = usage,
+        };
+        const disposition = types.classifyProviderCompletion(static.completion);
+        errdefer std.debug.print(
+            "fuzz iter={d} finish_reason={s} has_tool_call={} read={?d} write={?d} disposition={t}\n",
+            .{ iter, if (finish_reason) |r| r.label() else "null", has_tool_call, cache_read, cache_write, disposition },
+        );
+        const answer = sendPing(snapshot, &cancel);
+        const got_usage = answer.usage orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(cache_read, got_usage.cache_read_tokens);
+        try testing.expectEqual(cache_write, got_usage.cache_write_tokens);
+        switch (disposition) {
+            .completed, .length_limited => {
+                try testing.expectEqual(outcomeOf(usage), answer.outcome);
+                try testing.expectEqualStrings("", answer.err);
+            },
+            else => {
+                const want_err = if (disposition == .invalid_completion)
+                    "invalid_completion"
+                else if (finish_reason) |reason|
+                    reason.label()
+                else
+                    "interrupted";
+                try testing.expectEqual(cache_warming.Outcome.failed, answer.outcome);
+                try testing.expectEqualStrings(want_err, answer.err);
+            },
+        }
+    }
 }

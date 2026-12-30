@@ -217,4 +217,20 @@ export default [{
     check.result(`fx closed without an error in ${took} ms`, good && (took < 500 || (slowest !== undefined && slowest.ms < took / 3)));
     check.way(`its slowest step was ${slowest?.name}, ${slowest?.ms} ms`, slowest !== undefined && slowest.ms < 400);
   },
+}, {
+  name: "WARM-11: a blocked prompt does not keep warming pings running",
+  async run(fx, check) {
+    fx.model.filters(4, "main");
+    await fx.open();
+    await fx.type("blocked prompt");
+    const blocked = await fx.shows("Blocked by the content filter");
+    const reached = await fx.until("model.request", 4, 30);
+    await fx.wait(1800);
+    await fx.press("Escape");
+    await fx.wait(600);
+    await fx.look();
+    check.way("the prompt stopped on the content filter after four attempts", blocked && reached && fx.count("model.request", { chat: "main" }) === 4);
+    check.result(`${fx.count("model.ping")} warming pings after the blocked prompt`, fx.count("model.ping") === 0);
+    check.way(`${fx.count("trace.armed")} armed events recorded for the blocked prompt`, fx.count("trace.armed") === 0);
+  },
 }] satisfies Story[];
