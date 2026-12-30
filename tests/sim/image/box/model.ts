@@ -1,17 +1,18 @@
 // The fake outside world, inside the box: the model, and the sign-in service.
 // It answers from /box/run/answers.json and writes each thing it sees to
 // /box/run/seen, one JSON object on each line.
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 
 // On a Mac the clock of the box is a file (mac/clock.ts).
 const clock = process.env.SIM_CLOCK ? new (await import(process.env.SIM_CLOCK_CODE!)).Clock(process.env.SIM_CLOCK) : { now: Date.now, pause: (seconds: number) => Bun.sleep(seconds * 1000), hold: (seconds: number) => Bun.sleep(seconds * 1000) };
 
-type Answer = { say?: string; tool?: string; input?: object; seconds?: number; chat?: string; status?: number; body?: object; finish?: string };
-const { answers, pingSeconds, reviewerQuotes, models: listedModels }: { answers: Answer[]; pingSeconds: number; reviewerQuotes?: string; models?: string[] } = JSON.parse(readFileSync("/box/run/answers.json", "utf8"));
+type ModelSpec = string | { id: string; contextWindow?: number; maxTokens?: number; tags?: string[] };
+type Answer = { say?: string; tool?: string; input?: object; seconds?: number; gate?: string; chat?: "main" | "subagent" | "compaction"; status?: number; body?: object; finish?: string };
+const { answers, pingSeconds, reviewerQuotes, models: listedModels, noUsage }: { answers: Answer[]; pingSeconds: number; reviewerQuotes?: string; models?: ModelSpec[]; noUsage?: boolean } = JSON.parse(readFileSync("/box/run/answers.json", "utf8"));
 const usage = { inputTokens: { total: 9000, noCache: 0, cacheRead: 4242, cacheWrite: 0 }, outputTokens: { total: 1 } };
 const seen = (name: string, data: object = {}) => appendFileSync("/box/run/seen", JSON.stringify({ at: clock.now(), room: "model", name, ...data }) + "\n");
 const sse = (...events: object[]) => new Response(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
-const end = (raw: string) => ({ type: "finish", finishReason: { unified: raw, raw }, usage });
+const end = (raw: string) => ({ type: "finish", finishReason: { unified: raw, raw }, ...(noUsage ? {} : { usage }) });
 const call = (toolCallId: string, toolName: string, input: object) => sse({ type: "tool-call", toolCallId, toolName, input }, end("tool-calls"));
 const defaultModels = ["anthropic/claude-opus-5.5", "anthropic/claude-sonnet-5.5"].map((id) => ({
   id, type: "language", owned_by: "anthropic", tags: ["explicit-caching", "reasoning", "tool-use", "vision", "file-input"], context_window: 1_000_000, max_tokens: 64_000,
@@ -20,7 +21,10 @@ const defaultModels = ["anthropic/claude-opus-5.5", "anthropic/claude-sonnet-5.5
 // A story that lists its own models gets plain ones, so picking one needs no
 // effort or speed choice after it.
 const models = listedModels
-  ? listedModels.map((id) => ({ id, type: "language", owned_by: "anthropic", tags: ["tool-use"], context_window: 1_000_000, max_tokens: 64_000 }))
+  ? listedModels.map((entry) => {
+      const spec = typeof entry === "string" ? { id: entry } : entry;
+      return { id: spec.id, type: "language", owned_by: "anthropic", tags: spec.tags ?? ["tool-use"], context_window: spec.contextWindow ?? 1_000_000, max_tokens: spec.maxTokens ?? 64_000 };
+    })
   : defaultModels;
 
 // The answer limit, and a hash of all the other bytes.
@@ -68,7 +72,8 @@ Bun.serve({
     const body = await req.text();
     if (body.includes('"permission_decision"')) { seen("review"); return call("review", "permission_decision", reviewerQuotes ? { decision: "caution", category: "system_harm", evidence: reviewerQuotes } : { decision: "clear" }); }
     if (body.includes("Generate a short title")) return sse(end("stop"));
-    const { limit, rest } = limitOf(body), headers = headersOf(req.headers), chat = headers["x-ai-trace-kind"] === "subagent" ? "subagent" : "main";
+    const isCompaction = body.includes("You write compaction notes") || body.includes("Write the compaction notes");
+    const { limit, rest } = limitOf(body), headers = headersOf(req.headers), chat = isCompaction ? "compaction" : headers["x-ai-trace-kind"] === "subagent" ? "subagent" : "main";
     if (limit === 1) {
       const of = requests.findLastIndex((r) => r.rest === rest) + 1; // 0 when no request had these bytes
       const lost = of ? Object.keys(headers).filter((k) => headers[k] !== requests[of - 1]!.headers[k]) : [];
@@ -79,7 +84,13 @@ Bun.serve({
     requests.push({ rest, headers });
     const at = answers.findIndex((a) => (a.chat ?? "main") === chat);
     const answer: Answer = at < 0 ? { say: "NO MORE ANSWERS" } : answers.splice(at, 1)[0]!;
-    seen("request", { n: requests.length, chat, team: headers["x-vercel-ai-gateway-team"], limit, bytes: body.length, model: headers["ai-language-model-id"] });
+    const compactedAt = body.indexOf("<compacted_conversation>"), postSnapAt = body.indexOf("POST_SNAP_771");
+    seen("request", { n: requests.length, chat, team: headers["x-vercel-ai-gateway-team"], limit, bytes: body.length, model: headers["ai-language-model-id"], compacted: compactedAt >= 0, hasPostSnap: postSnapAt >= 0, splicedInOrder: compactedAt >= 0 && compactedAt < postSnapAt });
+    if (answer.gate) {
+      seen("held", { gate: answer.gate });
+      // Poll in real time without clock.hold so a host-created release file never deadlocks macOS virtual time.
+      while (!existsSync(`/box/run/release-${answer.gate}`)) await new Promise((r) => setTimeout(r, 25));
+    }
     if (answer.seconds) await clock.hold(answer.seconds);
     if (answer.status) {
       seen("refused", { status: answer.status, chat });

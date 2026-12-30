@@ -14,7 +14,7 @@ import { compare, draw } from "./tree";
 export type Check = { result(what: string, ok: boolean): void; way(what: string, ok: boolean): void; tree(expected: string): void; screens(drawn: string[], texts: string[]): void; cost(what: string, value: number, limit: number): void };
 /// `times` is how often a story runs with --against, which compares the middle
 /// value of its costs.
-export type Story = { name: string; setup?: Setup; times?: number; run(fx: Fx, check: Check): Promise<void> };
+export type Story = { name: string; setup?: Setup; times?: number; optIn?: boolean; run(fx: Fx, check: Check): Promise<void> };
 
 const option = (name: string, other: string) => { const i = process.argv.indexOf(`--${name}`); return i < 0 ? other : process.argv.splice(i, 2)[1]!; };
 const builds = option("fx", "release").split(","), times = Number(option("times", "1")), jobs = Number(option("jobs", "7")), against = option("against", "");
@@ -24,7 +24,7 @@ const wanted = process.argv.slice(2), folder = join(import.meta.dir, "stories");
 const stories: Story[] = [];
 for (const file of readdirSync(folder).sort()) {
   const all: Story[] = (await import(join(folder, file))).default;
-  stories.push(...all.filter((s) => !wanted.length || wanted.some((w) => file.startsWith(w) || s.name.startsWith(`${w}:`) || (!/\d$/.test(w) && s.name.startsWith(w)))));
+  stories.push(...all.filter((s) => (!wanted.length && !s.optIn) || wanted.some((w) => file.startsWith(w) || s.name.startsWith(`${w}:`) || (!/\d$/.test(w) && s.name.startsWith(w)))));
 }
 
 /// Keeps what a broken run left, to read later.
