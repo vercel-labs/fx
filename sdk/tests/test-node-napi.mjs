@@ -44,6 +44,7 @@ const scripts = [
   "test-native-core-fold-yield.mjs",
   "test-native-core-steer-barrier-withdraw.mjs",
   "test-native-core-nongateway-checkpoint.mjs",
+  "test-native-core-resume-rerun-guards.mjs",
   "test-native-core-session-replace.mjs",
   "test-native-core-replay-depth.mjs",
   "test-native-host-tool-late-settle.mjs",

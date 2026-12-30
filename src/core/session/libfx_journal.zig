@@ -1073,6 +1073,7 @@ pub fn rerunCalls(
     const step = &steps[step_index];
     var reran: usize = 0;
     for (step.tool_calls, step.tool_results) |call, *result| {
+        if (result.status != .failure or result.provider_native or result.tool_images.len > 0 or !std.mem.eql(u8, result.output, continuation.unfinished_call_output)) continue;
         if (!runner.rerun(call)) continue;
         const outcome = (try runner.run(alloc, call)) orelse {
             debug_trace.logf("session", "event=libfx_resume_rerun_stopped call={s} reran={d} kept=may_have_partly_run", .{ call.id, reran });
@@ -1717,6 +1718,38 @@ test "a resume cancelled during a rerun keeps that call and the later ones answe
     try std.testing.expectEqualStrings(session_adapter.unfinished_tool_output, results[2].output);
     // A step index past the turn's steps runs nothing.
     try std.testing.expectEqual(@as(usize, 0), try rerunCalls(alloc, &answered, 5, TestRerunner{ .ids = &ids, .ran = &ran }, null));
+}
+
+test "rerunCalls skips calls that already have a recorded tool result" {
+    const alloc = std.testing.allocator;
+    var calls = [_]types.ToolCall{
+        .{ .id = "done", .name = "read", .arguments_json = "{}" },
+        .{ .id = "failed", .name = "read", .arguments_json = "{}" },
+        .{ .id = "imaged", .name = "read", .arguments_json = "{}" },
+        .{ .id = "open", .name = "read", .arguments_json = "{}" },
+    };
+    var answered = try testAnswered(alloc, &calls);
+    defer answered.deinit(alloc);
+    const results = answered.execution.tool_steps[0].tool_results;
+    alloc.free(results[0].output);
+    results[0].output = try alloc.dupe(u8, "ok");
+    results[0].status = .success;
+    alloc.free(results[1].output);
+    results[1].output = try alloc.dupe(u8, "boom");
+    results[2].tool_images = try alloc.alloc(types.ToolImage, 1);
+    results[2].tool_images[0] = .{
+        .mime_type = try alloc.dupe(u8, "image/png"),
+        .data = try alloc.dupe(u8, "x"),
+    };
+
+    var ran: std.ArrayList([]const u8) = .empty;
+    defer ran.deinit(alloc);
+    const ids = [_][]const u8{ "done", "failed", "imaged", "open" };
+    const reran = try rerunCalls(alloc, &answered, 0, TestRerunner{ .ids = &ids, .ran = &ran }, null);
+    try std.testing.expectEqual(@as(usize, 1), reran);
+    try std.testing.expectEqualStrings("open", ran.items[0]);
+    try std.testing.expectEqualStrings("ok", results[0].output);
+    try std.testing.expectEqualStrings("boom", results[1].output);
 }
 
 /// An inline image of `size` bytes for the window tests, every field owned by
