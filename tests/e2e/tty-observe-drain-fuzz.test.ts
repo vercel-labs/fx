@@ -19,10 +19,17 @@ const BIN = process.env.FX_TEST_BIN ?? FX_BIN;
 const TRACE_EVENT = "tty_observe_project_v1";
 const FORBIDDEN_CTRL = /[\x00-\x08\x0b-\x1f\x7f]/;
 const MAX_POLLS = 25;
+const DEFAULT_SEED = 0x5437d001;
+const DEFAULT_COUNT = 6;
+const START_DURATION_MS = 4_960;
+const STEP_DURATION_MS = 60;
+const POLL_YIELD_MS = 5_000;
 
 type ShellJson = {
   state?: string;
   session_id?: string;
+  exit_code?: number | null;
+  error?: string | null;
   output_delta?: string;
   output_truncated?: boolean;
   full_output_handle?: string;
@@ -34,24 +41,25 @@ type DrainCase = {
   head: string;
   tail: string;
   withSgr: boolean;
-  payloadBytes: number;
-  delayMs: number;
-  yieldMs: number;
-  payload: string;
+  durationMs: number;
+  chunkKb: number;
+  sleepMs: number;
+  tailBurstKb: number;
+  initialYieldMs: number;
 };
 
 function parseSeed(): number {
   const raw = process.env.FX_TTY_DRAIN_SEED;
-  if (!raw) return 0x5437d001;
+  if (!raw) return DEFAULT_SEED;
   const parsed = Number.parseInt(raw, raw.startsWith("0x") || raw.startsWith("0X") ? 16 : 10);
-  return Number.isFinite(parsed) ? parsed >>> 0 : 0x5437d001;
+  return Number.isFinite(parsed) ? parsed >>> 0 : DEFAULT_SEED;
 }
 
 function parseCount(): number {
   const raw = process.env.FX_TTY_DRAIN_COUNT;
-  if (!raw) return 16;
+  if (!raw) return DEFAULT_COUNT;
   const parsed = Number.parseInt(raw, 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 16;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_COUNT;
 }
 
 function mulberry32(seed: number): () => number {
@@ -68,66 +76,80 @@ function buildCase(iter: number, baseSeed: number): DrainCase {
   const seed = (baseSeed + Math.imul(iter + 1, 0x9e3779b1)) >>> 0;
   const rng = mulberry32(seed);
   const seedHex = seed.toString(16).padStart(8, "0");
-  const head = `HEAD_${iter}_${seedHex}`;
-  const tail = `TAIL_${iter}_${seedHex}`;
-  const withSgr = iter % 2 === 1;
-  const targetCleanBytes = 66 * 1024 + Math.floor(rng() * (234 * 1024 + 1));
-  const delayMs = Math.floor(rng() * 16);
-  const yieldMs = rng() < 0.25 ? 0 : 5_000;
-
-  const parts: string[] = [withSgr ? `\x1b[32m${head}\x1b[0m\n` : `${head}\n`];
-  let cleanLen = head.length + 1 + tail.length + 1;
-  let line = 0;
-  while (cleanLen < targetCleanBytes) {
-    const body = `D${iter}_${String(line).padStart(5, "0")}_0123456789abcdef0123456789abcdef\n`;
-    const color = withSgr ? `\x1b[3${1 + (line % 6)}m` : "";
-    const reset = withSgr ? "\x1b[0m" : "";
-    parts.push(`${color}${body.slice(0, -1)}${reset}\n`);
-    cleanLen += body.length;
-    line += 1;
-  }
-  parts.push(withSgr ? `\x1b[36m${tail}\x1b[0m\n` : `${tail}\n`);
-  const payload = parts.join("");
+  // Sweep across the 5 s TTY poll boundary while writing enough buffered pages
+  // (>64 KiB each) that exit lands inside `observe()`'s read loop, and alternate
+  // `run(0)+interact(5000)` with `run(5000)` so both poll paths are covered.
   return {
     iter,
     seed,
-    head,
-    tail,
-    withSgr,
-    payloadBytes: Buffer.byteLength(payload, "utf8"),
-    delayMs,
-    yieldMs,
-    payload,
+    head: `HEAD_${iter}_${seedHex}`,
+    tail: `TAIL_${iter}_${seedHex}`,
+    withSgr: iter % 2 === 1,
+    durationMs: START_DURATION_MS + iter * STEP_DURATION_MS,
+    chunkKb: 8 + Math.floor(rng() * 5),
+    sleepMs: 5,
+    tailBurstKb: 192 + Math.floor(rng() * 193),
+    initialYieldMs: iter % 2 === 0 ? 0 : POLL_YIELD_MS,
   };
 }
 
+const EMITTER_PY = [
+  "import errno, os, sys, time",
+  "dur_ms = int(sys.argv[1])",
+  "chunk_kb = int(sys.argv[2])",
+  "sleep_s = int(sys.argv[3]) / 1000.0",
+  "tail_kb = int(sys.argv[4])",
+  "with_sgr = sys.argv[5] == '1'",
+  "head = sys.argv[6].encode()",
+  "tail = sys.argv[7].encode()",
+  "",
+  "def write_all(buf):",
+  "    view = memoryview(buf)",
+  "    while view:",
+  "        try:",
+  "            n = os.write(1, view)",
+  "        except BlockingIOError:",
+  "            time.sleep(0.0005)",
+  "            continue",
+  "        except OSError as exc:",
+  "            if exc.errno in (errno.EINTR, errno.EAGAIN):",
+  "                continue",
+  "            raise",
+  "        view = view[n:]",
+  "",
+  "if with_sgr:",
+  "    unit = b'\\x1b[32mL0123456789abcdef0123456789abcdef0123456789abcdef0123\\x1b[0m\\n'",
+  "    head_line = b'\\x1b[32m' + head + b'\\x1b[0m\\n'",
+  "    tail_line = b'\\x1b[36m' + tail + b'\\x1b[0m\\n'",
+  "else:",
+  "    unit = b'L0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd\\n'",
+  "    head_line = head + b'\\n'",
+  "    tail_line = tail + b'\\n'",
+  "",
+  "chunk = unit * max(1, (chunk_kb * 1024) // len(unit))",
+  "tail_pad = unit * max(1, (tail_kb * 1024) // len(unit))",
+  "end = time.monotonic() + dur_ms / 1000.0",
+  "write_all(head_line)",
+  "while time.monotonic() < end:",
+  "    write_all(chunk)",
+  "    rem = end - time.monotonic()",
+  "    if rem > 0 and sleep_s > 0:",
+  "        time.sleep(min(sleep_s, rem))",
+  "write_all(tail_pad + tail_line)",
+  "os._exit(0)",
+].join("\n") + "\n";
+
 describe("tty observe drain-on-exit fuzz", () => {
-  test("preserves HEAD and TAIL markers across fast exiting >64 KiB randomized bursts", async () => {
+  test("preserves HEAD and TAIL markers when a TTY command exits during a 5s poll read", async () => {
     const baseSeed = parseSeed();
     const count = parseCount();
     const f = createFixture("tty-observe-drain-fuzz");
     writeFileSync(join(f.home, ".fx", "settings.json"), '{"session_titles":false}\n');
 
-    const emitter = join(f.workspace, "emit_burst.py");
-    writeFileSync(
-      emitter,
-      [
-        "import os, pathlib, sys, time",
-        "data = pathlib.Path(sys.argv[1]).read_bytes()",
-        "delay_ms = int(sys.argv[2])",
-        "view = memoryview(data)",
-        "while view:",
-        "    n = os.write(1, view)",
-        "    view = view[n:]",
-        "if delay_ms > 0:",
-        "    time.sleep(delay_ms / 1000.0)",
-      ].join("\n") + "\n",
-    );
+    const emitter = join(f.workspace, "emit_stream.py");
+    writeFileSync(emitter, EMITTER_PY);
 
     const cases = Array.from({ length: count }, (_, i) => buildCase(i, baseSeed));
-    for (const c of cases) {
-      writeFileSync(join(f.workspace, `burst_${c.iter}.bin`), c.payload, "utf8");
-    }
 
     type Outcome = {
       c: DrainCase;
@@ -161,7 +183,6 @@ describe("tty observe drain-on-exit fuzz", () => {
       pollRetries = 0;
       phase = "poll";
       pendingCallId = nextId(`run_${c.iter}`);
-      const binPath = join(f.workspace, `burst_${c.iter}.bin`);
       return sseCalls([
         {
           id: pendingCallId,
@@ -169,10 +190,10 @@ describe("tty observe drain-on-exit fuzz", () => {
           input: {
             request: {
               action: "run",
-              command: `python3 ${emitter} ${binPath} ${c.delayMs}`,
+              command: `python3 ${emitter} ${c.durationMs} ${c.chunkKb} ${c.sleepMs} ${c.tailBurstKb} ${c.withSgr ? 1 : 0} ${c.head} ${c.tail}`,
               profile: "clean",
               tty: true,
-              yield_time_ms: c.yieldMs,
+              yield_time_ms: c.initialYieldMs,
             },
           },
         },
@@ -216,7 +237,7 @@ describe("tty observe drain-on-exit fuzz", () => {
             {
               id: pendingCallId,
               name: "shell",
-              input: { request: { action: "interact", session_id: activeSid, yield_time_ms: 5_000 } },
+              input: { request: { action: "interact", session_id: activeSid, yield_time_ms: POLL_YIELD_MS } },
             },
           ]);
         }
@@ -237,15 +258,16 @@ describe("tty observe drain-on-exit fuzz", () => {
         pendingHeadIds = [];
         pendingTailIds = [];
         const calls = [];
+        const finalHandle = json.full_output_handle;
         for (const [hi, handle] of handles.entries()) {
           const hid = nextId(`rh_${c.iter}_${hi}`);
-          const tid = nextId(`rt_${c.iter}_${hi}`);
           pendingHeadIds.push(hid);
-          pendingTailIds.push(tid);
-          calls.push(
-            { id: hid, name: "read_tool_result", input: { request: { handle, query: c.head } } },
-            { id: tid, name: "read_tool_result", input: { request: { handle, query: c.tail } } },
-          );
+          calls.push({ id: hid, name: "read_tool_result", input: { request: { handle, query: c.head } } });
+          if (!finalHandle || handle === finalHandle) {
+            const tid = nextId(`rt_${c.iter}_${hi}`);
+            pendingTailIds.push(tid);
+            calls.push({ id: tid, name: "read_tool_result", input: { request: { handle, query: c.tail } } });
+          }
         }
         return sseCalls(calls);
       },
@@ -263,7 +285,7 @@ describe("tty observe drain-on-exit fuzz", () => {
           FX_TRACE_LOG: f.tracePath,
           FX_TRACE_SCOPES: "shell",
         }),
-        timeoutMs: Math.max(TIMEOUT, 90_000),
+        timeoutMs: Math.max(TIMEOUT, 150_000),
         bin: BIN,
       });
       const diag = `baseSeed=0x${baseSeed.toString(16)} count=${count} trace=${f.tracePath} stderr=${res.stderr}\n${traceTail(f.tracePath, 40)}`;
@@ -272,8 +294,11 @@ describe("tty observe drain-on-exit fuzz", () => {
       expect(outcomes.length, `incomplete outcomes: ${diag}`).toBe(count);
 
       for (const o of outcomes) {
-        const ctx = `iter=${o.c.iter} seed=0x${o.c.seed.toString(16)} bytes=${o.c.payloadBytes} sgr=${o.c.withSgr} delayMs=${o.c.delayMs} yieldMs=${o.c.yieldMs} polls=${o.polls.length}`;
+        const states = o.polls.map((p) => p.state ?? "?").join(",");
+        const ctx = `iter=${o.c.iter} seed=0x${o.c.seed.toString(16)} durMs=${o.c.durationMs} chunkKb=${o.c.chunkKb} tailBurstKb=${o.c.tailBurstKb} sgr=${o.c.withSgr} initYieldMs=${o.c.initialYieldMs} polls=${o.polls.length} states=[${states}]`;
         expect(o.final.state, `${ctx}: expected completed\n${diag}`).toBe("completed");
+        expect(o.final.error ?? null, `${ctx}: unexpected error=${String(o.final.error)}\n${diag}`).toBeNull();
+        expect(o.final.exit_code, `${ctx}: unexpected exit_code=${String(o.final.exit_code)}\n${diag}`).toBe(0);
         for (const [pi, p] of o.polls.entries()) {
           const delta = p.output_delta ?? "";
           const bad = FORBIDDEN_CTRL.exec(delta);
@@ -300,5 +325,5 @@ describe("tty observe drain-on-exit fuzz", () => {
       gw.stop();
       cleanupFixture(f);
     }
-  }, 90_000);
+  }, 180_000);
 });

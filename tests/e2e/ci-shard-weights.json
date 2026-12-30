@@ -141,5 +141,5 @@
   { "file": "tty-output-preserve.test.ts", "weight": 15 },
   { "file": "tty-output-preserve-fuzz.test.ts", "weight": 20 },
   { "file": "tui-mail-yield-shell-wait.test.ts", "weight": 60 },
-  { "file": "tty-observe-drain-fuzz.test.ts", "weight": 20 }
+  { "file": "tty-observe-drain-fuzz.test.ts", "weight": 45 }
 ]
