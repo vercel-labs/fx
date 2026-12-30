@@ -13982,17 +13982,17 @@ fn damageLineWith(t: *TestHome, id: []const u8, marker: []const u8) !void {
 }
 
 /// A session whose first turn's prompt holds `DAMAGE_ME`, behind the
-/// snapshot that a later turn of more than `snapshot_every_bytes` writes, so
-/// an open skips the damaged line (D37) and the replays that read the whole
+/// snapshot that later turns totaling more than `snapshot_every_bytes` write,
+/// so an open skips the damaged line (D37) and the replays that read the whole
 /// log meet it. Returns its id, which the caller frees.
 fn sessionDamagedBehindSnapshot(t: *TestHome) ![]u8 {
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try commitPlainTurn(s, "DAMAGE_ME first");
-    const long = try testing.allocator.alloc(u8, (64 << 10) + 1024);
+    const long = try testing.allocator.alloc(u8, 16 << 10);
     defer testing.allocator.free(long);
     @memset(long, 'x');
-    try commitPlainTurn(s, long);
+    for (0..4) |_| try commitPlainTurn(s, long);
     try commitPlainTurn(s, "third");
     const id = try closeForId(s);
     errdefer testing.allocator.free(id);
@@ -14121,13 +14121,16 @@ test "a split turn whose start a damaged line hides drops out of its cycle, and 
     }, 2000);
     try imported.publishImport();
     imported.release();
-    // A turn longer than `snapshot_every_bytes` writes a snapshot after the
-    // damage, so the open skips it (D37), as a live session's does.
+    // Four 16 KiB inline items in one turn reach `snapshot_every_bytes` under
+    // the per-item cap and write a snapshot after the damage, so the open skips
+    // it (D37) while keeping the cycle at two turns.
     {
         const live = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
-        const long = try a.alloc(u8, (64 << 10) + 1024);
+        const long = try a.alloc(u8, 16 << 10);
         @memset(long, 'x');
-        try commitPlainTurn(live, long);
+        const steps = try stepsUpTo(a, 2);
+        for (steps) |*step| step.assistant = long;
+        try live.commitTurn(.{ .assistant = .{ .user = .{ .text = long }, .assistant = long, .execution = .{ .tool_steps = steps } } }, types.ConversationLanguage.default());
         live.close();
     }
     const at = try compactionCursorAt(&t, a, id, 1);
@@ -21372,12 +21375,13 @@ test "an open that cuts a cycle refuses a damaged line among the turns it reads,
         const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
         try commitNumberedTurns(s, 0, 600);
         try commitPlainTurn(s, "DAMAGE_ME");
-        // A turn longer than `snapshot_every_bytes` writes a snapshot after
-        // the damaged line, so the open folds past it (D37).
-        const long = try testing.allocator.alloc(u8, (64 << 10) + 1024);
+        // Four 16 KiB turns reach `snapshot_every_bytes` under the per-item cap
+        // and write a snapshot after the damaged line, so the open folds past
+        // it (D37) while keeping `DAMAGE_ME` inside `test_max_open_cycle_bytes`.
+        const long = try testing.allocator.alloc(u8, 16 << 10);
         defer testing.allocator.free(long);
         @memset(long, 'x');
-        try commitPlainTurn(s, long);
+        for (0..4) |_| try commitPlainTurn(s, long);
         try commitNumberedTurns(s, 600, 3);
         break :blk try closeForId(s);
     };

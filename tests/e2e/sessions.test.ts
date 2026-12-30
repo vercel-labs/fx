@@ -1974,6 +1974,145 @@ test("a blob that went missing stops resume as damage, not as a missing session"
   }
 }, TIMEOUT * 2);
 
+const SNAPSHOT_EVERY_BYTES = 64 * 1024;
+const SNAPSHOT_ITEM_CAP_BYTES = SNAPSHOT_EVERY_BYTES / 4;
+
+async function runSnapshotTurns(
+  fixture: Fixture,
+  gateway: { baseUrl: string; chatUrl: string },
+  prompts: string[],
+  tracePath: string,
+): Promise<string> {
+  let id = "";
+  for (const [index, prompt] of prompts.entries()) {
+    const args = ["ask", "--json", "--full-access", ...(index === 0 ? [] : ["--resume", id]), prompt];
+    const result = await runFx(args, {
+      cwd: fixture.workspace,
+      env: { ...env(fixture, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "session" },
+      timeoutMs: TIMEOUT,
+    });
+    expect(result.code, `turn ${index} (trace: ${tracePath}): ${result.stderr}`).toBe(0);
+    if (index === 0) id = JSON.parse(result.stdout).session_id;
+  }
+  return id;
+}
+
+function inspectWeightedSnapshots(fixture: Fixture, id: string, label: string) {
+  expectWholeLog(fixture, id);
+  const raw = readFileSync(join(storeRoot(fixture.home), id, "log.jsonl"));
+  const blobsDir = join(storeRoot(fixture.home), id, "blobs");
+  const blobCount = existsSync(blobsDir) ? readdirSync(blobsDir).length : 0;
+  let snapshotCount = 0;
+  let acc = 0;
+  let start = 0;
+  while (start < raw.length) {
+    const end = raw.indexOf(0x0a, start);
+    const slice = raw.subarray(start, end + 1);
+    const kind = (JSON.parse(slice.toString("utf8")) as { kind: string }).kind;
+    if (kind === "snapshot") {
+      expect(acc, `${label}: snapshot fired early at ${acc} weighted bytes`).toBeGreaterThanOrEqual(SNAPSHOT_EVERY_BYTES);
+      snapshotCount += 1;
+      acc = 0;
+    } else {
+      // `close` appends `.closed` without calling `maybeSnapshot`.
+      if (kind === "closed") {
+        expect(acc, `${label}: missed snapshot before close at ${acc} weighted bytes`).toBeLessThan(SNAPSHOT_EVERY_BYTES);
+      }
+      acc += kind === "item" ? Math.min(slice.length, SNAPSHOT_ITEM_CAP_BYTES) : slice.length;
+    }
+    start = end + 1;
+  }
+  return { snapshotCount, blobCount };
+}
+
+test("item snapshot weight: single 80 KiB reply writes no snapshot and no blobs", async () => {
+  const fixture = createFixture("fx-v2-snap-weight-one-");
+  const tracePath = join(fixture.root, "trace.log");
+  const reply = nonRepeatingText(80 * 1024, 101);
+  const gateway = startFakeGateway([fakeGatewayFinalText(reply)]);
+  try {
+    const id = await runSnapshotTurns(fixture, gateway, ["Reply with 80 KiB once."], tracePath);
+    const stats = inspectWeightedSnapshots(fixture, id, `single-80k (trace: ${tracePath})`);
+    expect(stats.blobCount, `trace: ${tracePath}`).toBe(0);
+    expect(stats.snapshotCount, `trace: ${tracePath}`).toBe(0);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
+test("item snapshot weight: four 80 KiB replies trigger at least one snapshot", async () => {
+  const fixture = createFixture("fx-v2-snap-weight-four-");
+  const tracePath = join(fixture.root, "trace.log");
+  const replies = Array.from({ length: 4 }, (_, i) => nonRepeatingText(80 * 1024, 200 + i * 1000));
+  const gateway = startFakeGateway(replies.map((text) => fakeGatewayFinalText(text)));
+  try {
+    const id = await runSnapshotTurns(fixture, gateway, ["T1", "T2", "T3", "T4"], tracePath);
+    const stats = inspectWeightedSnapshots(fixture, id, `four-80k (trace: ${tracePath})`);
+    expect(stats.blobCount, `trace: ${tracePath}`).toBe(0);
+    expect(stats.snapshotCount, `trace: ${tracePath}`).toBeGreaterThanOrEqual(1);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+test("item snapshot weight: seeded random turn sizes match weighted threshold", async () => {
+  let state = 0x9e3779b9;
+  const nextU32 = () => {
+    state ^= state << 13;
+    state ^= state >>> 17;
+    state ^= state << 5;
+    return state >>> 0;
+  };
+  const sizes = [100, 20 * 1024, 80 * 1024] as const;
+  const replies = new Map<string, string>();
+  const cases = Array.from({ length: 20 }, (_, caseIndex) => {
+    const turns = 1 + (nextU32() % 5);
+    const prompts: string[] = [];
+    for (let turn = 0; turn < turns; turn += 1) {
+      const bytes = sizes[nextU32() % sizes.length]!;
+      const tag = `SNAP_CASE_${caseIndex}_TURN_${turn}`;
+      prompts.push(tag);
+      replies.set(tag, nonRepeatingText(bytes, (caseIndex * 16 + turn + 1) * 500));
+    }
+    return { caseIndex, prompts };
+  });
+  const gateway = startDynamicFakeGateway((body) => {
+    const tag = [...body.matchAll(/SNAP_CASE_\d+_TURN_\d+/g)].at(-1)?.[0];
+    return fakeGatewayFinalText(replies.get(tag ?? "") ?? "missing");
+  });
+  let sawZero = false;
+  let sawSnapshot = false;
+  try {
+    for (let offset = 0; offset < cases.length; offset += 5) {
+      const batch = cases.slice(offset, offset + 5);
+      const results = await Promise.all(
+        batch.map(async ({ caseIndex, prompts }) => {
+          const fixture = createFixture(`fx-v2-snap-fuzz-${caseIndex}-`);
+          const tracePath = join(fixture.root, "trace.log");
+          try {
+            const id = await runSnapshotTurns(fixture, gateway, prompts, tracePath);
+            const stats = inspectWeightedSnapshots(fixture, id, `case=${caseIndex} (trace: ${tracePath})`);
+            expect(stats.blobCount, `case=${caseIndex} trace=${tracePath}`).toBe(0);
+            return stats.snapshotCount;
+          } finally {
+            rmSync(fixture.root, { recursive: true, force: true });
+          }
+        }),
+      );
+      for (const count of results) {
+        if (count === 0) sawZero = true;
+        if (count >= 1) sawSnapshot = true;
+      }
+    }
+    expect(sawZero).toBe(true);
+    expect(sawSnapshot).toBe(true);
+  } finally {
+    gateway.stop();
+  }
+}, TIMEOUT * 8);
+
 test("a second process on an open session is refused and writes nothing", async () => {
   const fixture = createFixture("fx-v2-busy-");
   let stalled: () => void = () => {};

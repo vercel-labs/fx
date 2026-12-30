@@ -39,8 +39,9 @@ const session_lock_retry_ms: u64 = 10;
 const Options = struct {
     /// How long `openResume` retries a held flock before Busy.
     lock_wait_ms: u64 = 2000,
-    /// A snapshot follows once this many bytes were appended since the last
-    /// one (D7). A `compacted` line always gets one.
+    /// A snapshot follows once this many weighted bytes were appended since the
+    /// last one (D7); each `.item` line counts at most
+    /// `@max(1, snapshot_every_bytes / 4)`. A `compacted` line always gets one.
     snapshot_every_bytes: u64 = default_snapshot_every_bytes,
     /// The index is rewritten with one line per id past this size, once at
     /// least half its lines are stale.
@@ -264,8 +265,8 @@ pub const Session = struct {
     batch: std.ArrayList(u8) = .empty,
     bounds: std.ArrayList(usize) = .empty,
     bodies: std.ArrayList(schema.Body) = .empty,
-    /// Log offset just past the newest snapshot, or 0.
-    snapshot_base: u64 = 0,
+    /// Weighted bytes appended since the newest snapshot, or since line 1.
+    snapshot_bytes: u64 = 0,
 
     // Durability, under `sync_mutex`.
     sync_file: ?storage.File = null,
@@ -586,6 +587,7 @@ pub const Session = struct {
             const created = session.created_ms orelse ts;
             try session.frameMarked(1, created, .{ .session_created = session.identity.created() });
             session.created_ms = created;
+            session.addSnapshotBytes(.session_created, session.bounds.items[0]);
         }
         if (hasBlobRefs(bodies)) {
             const dir = session.staged orelse return error.InvalidTransition;
@@ -606,6 +608,7 @@ pub const Session = struct {
                 .continues = continuesTurn(session.env.options.continuation_types, body),
             });
         }
+        session.addBatchSnapshotBytes(bodies, first);
         if (hasMessage(session.env.options.message_types, bodies)) session.moveTime(ts);
     }
 
@@ -676,8 +679,9 @@ pub const Session = struct {
         const live = try session.stage(null);
 
         // Fold the batch; line 1 has no state and the held lines are folded.
+        const held_count: usize = @intCast(session.held_lines);
         for (bodies, 0..) |body, i| {
-            const line_index: usize = @intCast(1 + session.held_lines + i);
+            const line_index = 1 + held_count + i;
             try fold.apply(gpa, &session.state, 0, .{
                 .seq = first_batch_seq + i,
                 .offset = session.bounds.items[line_index - 1],
@@ -685,6 +689,9 @@ pub const Session = struct {
                 .continues = continuesTurn(session.env.options.continuation_types, body),
             });
         }
+        // Line 1 and all held lines are non-`.item` (see `hold`).
+        session.addSnapshotBytes(.session_created, session.bounds.items[held_count]);
+        session.addBatchSnapshotBytes(bodies, 1 + held_count);
         session.phase = .{ .live = live };
         session.worked = true;
         // A first turn with no message lists at the created time, as an
@@ -937,6 +944,7 @@ pub const Session = struct {
             const offset = base + if (i == 0) 0 else session.bounds.items[i - 1];
             try fold.apply(gpa, &session.state, fork_seq, .{ .seq = first_seq + i, .offset = offset, .body = body, .continues = continuesTurn(session.env.options.continuation_types, body) });
         }
+        session.addBatchSnapshotBytes(bodies, 0);
         session.wroteBodies(bodies, ts, cause);
         session.written_seq.store(session.env.s.io, session.state.last_seq);
     }
@@ -960,15 +968,27 @@ pub const Session = struct {
         }
     }
 
+    fn addSnapshotBytes(session: *Session, kind: ?schema.Kind, line_len: usize) void {
+        session.snapshot_bytes +|= snapshotWeight(session.env.options.snapshot_every_bytes, kind, line_len);
+    }
+
+    fn addBatchSnapshotBytes(session: *Session, bodies: []const schema.Body, first_index: usize) void {
+        for (bodies, 0..) |body, i| {
+            const idx = first_index + i;
+            const prev_end = if (idx == 0) 0 else session.bounds.items[idx - 1];
+            session.addSnapshotBytes(std.meta.activeTag(body), session.bounds.items[idx] - prev_end);
+        }
+    }
+
     fn maybeSnapshot(session: *Session, live: *Live, bodies: []const schema.Body, ts: u64) AppendError!void {
         var compacted = false;
         for (bodies) |body| {
             if (body == .compacted) compacted = true;
         }
-        if (!compacted and live.log.end - session.snapshot_base < session.env.options.snapshot_every_bytes) return;
+        if (!compacted and session.snapshot_bytes < session.env.options.snapshot_every_bytes) return;
         try session.writeCacheSnapshot(live, ts);
         // Written, skipped, or cut back: the next one waits as long again.
-        session.snapshot_base = live.log.end;
+        session.snapshot_bytes = 0;
     }
 
     /// Whether the session names any child, and where a read of its report
@@ -1058,7 +1078,7 @@ pub const Session = struct {
         try fold.apply(gpa, &session.state, session.identity.forkSeq(), .{ .seq = seq, .offset = offset, .body = body, .continues = false });
         session.wroteBodies(&.{body}, ts, .snapshot);
         session.written_seq.store(session.env.s.io, session.state.last_seq);
-        session.snapshot_base = live.log.end;
+        session.snapshot_bytes = 0;
     }
 
     /// A snapshot of the state folded so far. The body borrows `encoded`.
@@ -1102,6 +1122,7 @@ pub const Session = struct {
         const start = session.batch.items.len;
         try session.frameMarked(seq, ts, body);
         try fold.apply(session.env.gpa, &session.state, fork_seq, .{ .seq = seq, .offset = start, .body = body, .continues = continuesTurn(session.env.options.continuation_types, body) });
+        session.addSnapshotBytes(std.meta.activeTag(body), session.batch.items.len - start);
     }
 
     /// Returns once every line written so far is synced, so a request fx
@@ -1375,6 +1396,14 @@ test "a fault code round trips every I/O fault, and none is no fault" {
     try std.testing.expectEqual(@as(?storage.IoFault, null), faultFromCode(@backingInt(FaultCode.none)));
 }
 
+/// Weighted bytes `line_len` contributes toward `snapshot_every_bytes`.
+/// Non-`.item` and unknown kinds count in full; each `.item` line is capped at
+/// `@max(1, every / 4)` so a single large item cannot trigger a snapshot alone.
+fn snapshotWeight(every: u64, kind: ?schema.Kind, line_len: usize) u64 {
+    const len: u64 = @intCast(line_len);
+    return if (kind == .item) @min(len, @max(1, every / 4)) else len;
+}
+
 fn hasBlobRefs(bodies: []const schema.Body) bool {
     for (bodies) |body| {
         if (body.blobRefs().len > 0) return true;
@@ -1615,7 +1644,7 @@ pub fn openResume(env: *const Env, options: ResumeOptions) OpenError!*Session {
         .identity = parts.loaded.identity,
         .state = parts.loaded.state,
         .phase = .{ .live = .{ .dir = parts.dir, .log = parts.log, .lock = parts.lock } },
-        .snapshot_base = parts.loaded.snapshot_end,
+        .snapshot_bytes = parts.loaded.snapshot_bytes,
         .created_ms = parts.loaded.created_ms,
         .updated_ms = parts.loaded.updated_ms,
     };
@@ -1750,8 +1779,8 @@ fn acquireLock(env: *const Env, lock: storage.File, wait_ms: u64) OpenError!void
 const Loaded = struct {
     identity: Identity,
     state: fold.State,
-    /// Log offset just past the newest snapshot, or 0.
-    snapshot_end: u64,
+    /// Weighted bytes appended since the newest snapshot, or since line 1.
+    snapshot_bytes: u64,
     /// `ts` of line 1 and of the newest message, or of the newest turn line
     /// when damage behind the snapshot hides it (D110).
     created_ms: u64,
@@ -1907,6 +1936,7 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
         expected = snap.seq + 1;
     }
     const created_ms = line1.header.ts_ms;
+    var snapshot_bytes: u64 = if (snapshot == null) line1_end else 0;
     var tail = log_mod.ForwardReader.init(gpa, env.s, file, from, end, expected);
     defer tail.deinit();
     while (tail.next() catch |err| {
@@ -1917,15 +1947,17 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
         const kind = line.header.kind orelse {
             state.last_seq = line.header.seq; // unknown kinds are skipped
             state.clean_exit = false;
+            snapshot_bytes +|= snapshotWeight(env.options.snapshot_every_bytes, null, line.bytes.len);
             continue;
         };
         const body = schema.parseBody(line_arena.allocator(), kind, line.body()) catch |err| return corruptBody(err);
         try fold.apply(gpa, &state, fork_seq, .{ .seq = line.header.seq, .offset = line.offset, .body = body, .continues = continuesTurn(env.options.continuation_types, body) });
+        snapshot_bytes +|= snapshotWeight(env.options.snapshot_every_bytes, kind, line.bytes.len);
     }
     return .{
         .identity = identity,
         .state = state,
-        .snapshot_end = if (snapshot) |snap| snap.end else 0,
+        .snapshot_bytes = snapshot_bytes,
         .created_ms = created_ms,
         // A fork's copied lines keep the source's older times (D20).
         // A whole log with no message lists at its created time; only a scan
@@ -3101,9 +3133,10 @@ fn copyFolded(
                 else => {},
             }
             try fold.apply(gpa, &session.state, fork_seq, .{ .seq = header.seq, .offset = start, .body = body, .continues = continuesTurn(session.env.options.continuation_types, body) });
-            if (kind == .snapshot) session.snapshot_base = session.batch.items.len;
+            if (kind == .snapshot) session.snapshot_bytes = 0 else session.addSnapshotBytes(kind, line.len);
         } else {
             session.state.last_seq = header.seq;
+            session.addSnapshotBytes(null, line.len);
         }
     }
     for (accepted_ids.items) |input_id| {
@@ -8143,6 +8176,340 @@ const session_tests = struct {
 
 test {
     _ = session_tests;
+}
+
+test "snapshot weight caps .item lines at every / 4 and keeps non-.item uncapped across resume, publish, import, fork and small thresholds" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const H = struct {
+        fn paddedItem(buf: []u8, payload_len: usize) fold.Event {
+            const prefix = "{\"t\":\"";
+            const suffix = "\"}";
+            @memcpy(buf[0..prefix.len], prefix);
+            @memset(buf[prefix.len..][0..payload_len], 'x');
+            @memcpy(buf[prefix.len + payload_len ..][0..suffix.len], suffix);
+            return .{ .item = .{ .type = "assistant", .data = buf[0 .. prefix.len + payload_len + suffix.len] } };
+        }
+
+        fn paddedTitle(buf: []u8, payload_len: usize) fold.Event {
+            buf[0] = '"';
+            @memset(buf[1..][0..payload_len], 't');
+            buf[1 + payload_len] = '"';
+            return .{ .set = .{ .key = .title, .value = buf[0 .. payload_len + 2] } };
+        }
+
+        fn advance(t: *session_tests.TestEnv, id: []const u8, from: u64, every: u64, ref: *u64) !struct { end: u64, snapshots: usize } {
+            const dir = try t.env.s.openDir(t.env.root, id);
+            defer t.env.s.closeDir(dir);
+            const file = try t.env.s.openFile(dir, "log.jsonl", .read_only);
+            defer t.env.s.closeFile(file);
+            const end = try t.env.s.length(file);
+            if (end == from) return .{ .end = end, .snapshots = 0 };
+            const bytes = try gpa.alloc(u8, @intCast(end - from));
+            defer gpa.free(bytes);
+            try testing.expectEqual(bytes.len, try t.env.s.readAt(file, bytes, from));
+            var snapshots: usize = 0;
+            var at: usize = 0;
+            while (std.mem.findScalarPos(u8, bytes, at, '\n')) |nl| : (at = nl + 1) {
+                const line = bytes[at .. nl + 1];
+                const header = try log_mod.checkLine(line);
+                if (header.kind == .snapshot) {
+                    try testing.expect(ref.* >= every);
+                    ref.* = 0;
+                    snapshots += 1;
+                } else {
+                    const len: u64 = @intCast(line.len);
+                    ref.* +|= if (header.kind == .item) @min(len, @max(1, every / 4)) else len;
+                }
+            }
+            return .{ .end = end, .snapshots = snapshots };
+        }
+    };
+
+    var big_buf: [8192 + 16]u8 = undefined;
+    const big_item = H.paddedItem(&big_buf, 8192);
+    var set_buf: [4096 + 4]u8 = undefined;
+    const every: u64 = 4096;
+
+    // 1. Single oversized .item is capped at every / 4: 0 snapshots after 1..3, 1 after 4th.
+    {
+        var t: session_tests.TestEnv = undefined;
+        t.init(.{ .snapshot_every_bytes = every });
+        defer t.deinit();
+        const s = try session_tests.newRoot(&t);
+        _ = try s.append(&.{.turn_started});
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        var ref: u64 = 0;
+        var total_snaps: usize = 0;
+        var pos = (try H.advance(&t, id, 0, every, &ref)).end;
+        for ([_]usize{ 0, 0, 0, 1 }) |want| {
+            _ = try s.append(&.{big_item});
+            const step = try H.advance(&t, id, pos, every, &ref);
+            pos = step.end;
+            total_snaps += step.snapshots;
+            try testing.expectEqual(want, total_snaps);
+            try testing.expectEqual(ref, s.snapshot_bytes);
+        }
+        try session_tests.closeAndDestroy(s);
+    }
+
+    // 2. Non-.item (.set) is uncapped: single 4 KiB title triggers snapshot immediately.
+    {
+        var t: session_tests.TestEnv = undefined;
+        t.init(.{ .snapshot_every_bytes = every });
+        defer t.deinit();
+        const s = try session_tests.newRoot(&t);
+        _ = try s.append(&.{ .turn_started, H.paddedTitle(&set_buf, 4096) });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        var ref: u64 = 0;
+        const step = try H.advance(&t, id, 0, every, &ref);
+        try testing.expectEqual(@as(usize, 1), step.snapshots);
+        try testing.expectEqual(@as(u64, 0), s.snapshot_bytes);
+        try session_tests.closeAndDestroy(s);
+    }
+
+    // 3. openResume accumulates tail across reopen: 2 items before close, 2 more after.
+    {
+        var t: session_tests.TestEnv = undefined;
+        t.init(.{ .snapshot_every_bytes = every });
+        defer t.deinit();
+        const s = try session_tests.newRoot(&t);
+        _ = try s.append(&.{.turn_started});
+        _ = try s.append(&.{big_item});
+        _ = try s.append(&.{big_item});
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        try session_tests.closeAndDestroy(s);
+
+        const r = try session_tests.resumeRoot(&t, id);
+        var ref: u64 = 0;
+        var total_snaps: usize = 0;
+        const initial = try H.advance(&t, id, 0, every, &ref);
+        var pos = initial.end;
+        total_snaps += initial.snapshots;
+        try testing.expectEqual(@as(usize, 0), total_snaps);
+        try testing.expectEqual(ref, r.snapshot_bytes);
+        _ = try r.append(&.{.turn_started});
+        for ([_]usize{ 0, 1 }) |want| {
+            _ = try r.append(&.{big_item});
+            const step = try H.advance(&t, id, pos, every, &ref);
+            pos = step.end;
+            total_snaps += step.snapshots;
+            try testing.expectEqual(want, total_snaps);
+            try testing.expectEqual(ref, r.snapshot_bytes);
+        }
+        try session_tests.closeAndDestroy(r);
+    }
+
+    // 4. publish with held lines counts line 1 and all held lines before resetting held_lines.
+    for ([_]struct { items: usize, want_snaps: usize }{ .{ .items = 1, .want_snaps = 0 }, .{ .items = 2, .want_snaps = 1 } }) |case| {
+        var t: session_tests.TestEnv = undefined;
+        t.init(.{ .snapshot_every_bytes = every });
+        defer t.deinit();
+        const s = try session_tests.newRoot(&t);
+        _ = try s.append(&.{H.paddedTitle(&set_buf, 2000)});
+        if (case.items == 1) {
+            _ = try s.append(&.{ .turn_started, big_item });
+        } else {
+            _ = try s.append(&.{ .turn_started, big_item, big_item });
+        }
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        var ref: u64 = 0;
+        const step = try H.advance(&t, id, 0, every, &ref);
+        try testing.expectEqual(case.want_snaps, step.snapshots);
+        try testing.expectEqual(ref, s.snapshot_bytes);
+        try session_tests.closeAndDestroy(s);
+    }
+
+    // 5. publishImport retry after failed checkBlobRefsIn does not double-count line 1.
+    {
+        var t: session_tests.TestEnv = undefined;
+        t.init(.{ .snapshot_every_bytes = every });
+        defer t.deinit();
+        const s = try openNew(&t.env, .{ .workspace = "/w", .host = .app, .import = true });
+        _ = try s.putBlob("present");
+        const missing = schema.blobHash("missing");
+        const refs = [_][]const u8{&missing};
+        const bad_item: fold.Event = .{ .item = .{ .type = "tool_result", .data = "{}", .blobs = &refs } };
+        try testing.expectError(error.InvalidTransition, s.append(&.{ .turn_started, bad_item }));
+        const line1_bytes = s.snapshot_bytes;
+        try testing.expectEqual(@as(u64, @intCast(s.bounds.items[0])), line1_bytes);
+        try testing.expectError(error.InvalidTransition, s.append(&.{ .turn_started, bad_item }));
+        try testing.expectEqual(line1_bytes, s.snapshot_bytes);
+        _ = try s.append(&.{ .turn_started, big_item, big_item, big_item, .turn_committed });
+        try s.publishImport();
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        var ref: u64 = 0;
+        const step0 = try H.advance(&t, id, 0, every, &ref);
+        try testing.expectEqual(@as(usize, 0), step0.snapshots);
+        try testing.expectEqual(ref, s.snapshot_bytes);
+        _ = try s.append(&.{ .turn_started, big_item, .turn_committed });
+        const step1 = try H.advance(&t, id, step0.end, every, &ref);
+        try testing.expectEqual(@as(usize, 1), step1.snapshots);
+        try testing.expectEqual(ref, s.snapshot_bytes);
+        try session_tests.closeAndDestroy(s);
+    }
+
+    // 6. openFork / copyFolded accumulates capped weights and resets on copied snapshots.
+    {
+        var t: session_tests.TestEnv = undefined;
+        t.init(.{ .snapshot_every_bytes = every });
+        defer t.deinit();
+        const src = try session_tests.newRoot(&t);
+        _ = try src.append(&.{ .turn_started, big_item, big_item, .turn_committed });
+        _ = try src.append(&.{ .turn_started, big_item, big_item, .turn_committed });
+        _ = try src.append(&.{ .turn_started, big_item, .turn_committed });
+        const src_id = try gpa.dupe(u8, src.id());
+        defer gpa.free(src_id);
+        try session_tests.closeAndDestroy(src);
+
+        for ([_]u64{ 1, 3 }) |fork_turn| {
+            const f = try openFork(&t.env, .{ .source = src_id, .at = .{ .turn = fork_turn }, .workspace = "/w", .host = .app });
+            const fid = try gpa.dupe(u8, f.id());
+            defer gpa.free(fid);
+            var ref: u64 = 0;
+            _ = try H.advance(&t, fid, 0, every, &ref);
+            try testing.expectEqual(ref, f.snapshot_bytes);
+            try session_tests.closeAndDestroy(f);
+        }
+    }
+
+    // 7. Small snapshot_every_bytes in {0, 1, 2, 3} never stall and keep 0/1 firing every write.
+    for ([_]struct { every: u64, items_to_fire: usize }{
+        .{ .every = 0, .items_to_fire = 1 },
+        .{ .every = 1, .items_to_fire = 1 },
+        .{ .every = 2, .items_to_fire = 2 },
+        .{ .every = 3, .items_to_fire = 3 },
+    }) |case| {
+        var t: session_tests.TestEnv = undefined;
+        t.init(.{ .snapshot_every_bytes = case.every });
+        defer t.deinit();
+        const s = try session_tests.newRoot(&t);
+        _ = try s.append(&.{.turn_started});
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        var ref: u64 = 0;
+        const start = try H.advance(&t, id, 0, case.every, &ref);
+        try testing.expectEqual(@as(usize, 1), start.snapshots);
+        var pos = start.end;
+        for (1..case.items_to_fire + 1) |n| {
+            _ = try s.append(&.{session_tests.item});
+            const step = try H.advance(&t, id, pos, case.every, &ref);
+            pos = step.end;
+            try testing.expectEqual(@as(usize, if (n == case.items_to_fire) 1 else 0), step.snapshots);
+        }
+        try session_tests.closeAndDestroy(s);
+    }
+
+    // 8. Saturating addition and unknown kind weight (null -> full line_len).
+    try testing.expectEqual(@as(u64, 5000), snapshotWeight(4096, null, 5000));
+    try testing.expectEqual(@as(u64, 1024), snapshotWeight(4096, .item, 5000));
+    try testing.expectEqual(@as(u64, 1), snapshotWeight(0, .item, 5000));
+    {
+        var t: session_tests.TestEnv = undefined;
+        t.init(.{ .snapshot_every_bytes = std.math.maxInt(u64) });
+        defer t.deinit();
+        const s = try session_tests.newRoot(&t);
+        defer {
+            s.phase = .closed;
+            s.destroy();
+        }
+        s.snapshot_bytes = std.math.maxInt(u64) - 5;
+        s.addSnapshotBytes(.set, 100);
+        try testing.expectEqual(std.math.maxInt(u64), s.snapshot_bytes);
+    }
+}
+
+test "snapshot weight matches pure reference across fixed-seed randomized append sequences" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const H = struct {
+        fn advance(t: *session_tests.TestEnv, id: []const u8, from: u64, every: u64, ref: *u64) !u64 {
+            const dir = try t.env.s.openDir(t.env.root, id);
+            defer t.env.s.closeDir(dir);
+            const file = try t.env.s.openFile(dir, "log.jsonl", .read_only);
+            defer t.env.s.closeFile(file);
+            const end = try t.env.s.length(file);
+            if (end == from) return end;
+            const bytes = try gpa.alloc(u8, @intCast(end - from));
+            defer gpa.free(bytes);
+            try testing.expectEqual(bytes.len, try t.env.s.readAt(file, bytes, from));
+            var at: usize = 0;
+            while (std.mem.findScalarPos(u8, bytes, at, '\n')) |nl| : (at = nl + 1) {
+                const line = bytes[at .. nl + 1];
+                const header = try log_mod.checkLine(line);
+                if (header.kind == .snapshot) {
+                    try testing.expect(ref.* >= every);
+                    ref.* = 0;
+                } else {
+                    const len: u64 = @intCast(line.len);
+                    ref.* +|= if (header.kind == .item) @min(len, @max(1, every / 4)) else len;
+                }
+            }
+            return end;
+        }
+    };
+
+    const buf = try gpa.alloc(u8, (128 << 10) + 16);
+    defer gpa.free(buf);
+    const seeds = [_]u64{ 0x1111_2222, 0x3333_4444, 0x5555_6666, 0x7777_8888 };
+    const thresholds = [_]u64{ 0, 1, 2, 3, 256, 2048, 65536 };
+
+    for (seeds) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const random = prng.random();
+        for (thresholds) |every| {
+            var t: session_tests.TestEnv = undefined;
+            t.init(.{ .snapshot_every_bytes = every });
+            defer t.deinit();
+            var s = try session_tests.newRoot(&t);
+            _ = try s.append(&.{.turn_started});
+            const id = try gpa.dupe(u8, s.id());
+            defer gpa.free(id);
+            var ref: u64 = 0;
+            var pos = try H.advance(&t, id, 0, every, &ref);
+            try testing.expectEqual(ref, s.snapshot_bytes);
+
+            for (0..32) |_| {
+                const size: usize = switch (random.uintLessThan(u8, 4)) {
+                    0 => 0,
+                    1 => random.uintAtMost(usize, 64),
+                    2 => random.uintAtMost(usize, 4096),
+                    else => random.uintAtMost(usize, 128 << 10),
+                };
+                const ev: fold.Event = if (random.boolean()) blk: {
+                    @memcpy(buf[0..6], "{\"t\":\"");
+                    @memset(buf[6..][0..size], 'x');
+                    @memcpy(buf[6 + size ..][0..2], "\"}");
+                    break :blk .{ .item = .{ .type = "assistant", .data = buf[0 .. size + 8] } };
+                } else blk: {
+                    buf[0] = '"';
+                    @memset(buf[1..][0..size], 't');
+                    buf[1 + size] = '"';
+                    break :blk .{ .set = .{ .key = .title, .value = buf[0 .. size + 2] } };
+                };
+                _ = try s.append(&.{ev});
+                pos = try H.advance(&t, id, pos, every, &ref);
+                try testing.expectEqual(ref, s.snapshot_bytes);
+                if (every > 0) try testing.expect(s.snapshot_bytes < every);
+
+                if (random.uintLessThan(u8, 12) == 0) {
+                    try session_tests.closeAndDestroy(s);
+                    s = try session_tests.resumeRoot(&t, id);
+                    pos = try H.advance(&t, id, pos, every, &ref);
+                    try testing.expectEqual(ref, s.snapshot_bytes);
+                    _ = try s.append(&.{.turn_started});
+                    pos = try H.advance(&t, id, pos, every, &ref);
+                    try testing.expectEqual(ref, s.snapshot_bytes);
+                }
+            }
+            try session_tests.closeAndDestroy(s);
+        }
+    }
 }
 
 const session_model_tests = struct {
