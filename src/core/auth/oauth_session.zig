@@ -1726,7 +1726,7 @@ fn sameTokens(left: Session, right: Session) bool {
         left.expires_at_ms == right.expires_at_ms;
 }
 
-fn optionalBytesEqual(left: ?[]const u8, right: ?[]const u8) bool {
+pub fn optionalBytesEqual(left: ?[]const u8, right: ?[]const u8) bool {
     const left_bytes = left orelse return right == null;
     const right_bytes = right orelse return false;
     return std.mem.eql(u8, left_bytes, right_bytes);
@@ -2535,7 +2535,7 @@ const NativeMutation = struct {
     }
 };
 
-const HostMutation = struct {
+pub const HostMutation = struct {
     store: js_host_auth.SessionStore = js_host_auth.oauth_session_store,
     revision: [js_host_auth.max_revision_bytes]u8 = undefined,
     revision_len: usize = 0,
@@ -2547,7 +2547,7 @@ const HostMutation = struct {
     /// The host serializes its own storage; there is no lock to stamp.
     pub fn restamp(_: *HostMutation) void {}
 
-    fn init(store: js_host_auth.SessionStore) HostMutation {
+    pub fn init(store: js_host_auth.SessionStore) HostMutation {
         return .{ .store = store };
     }
 
