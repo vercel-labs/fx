@@ -104,6 +104,30 @@ test("a hanging Fx.start ends at SIM_LIMIT_MS, retries once, and reports ERROR",
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("a story must check both result and way, not just one with screens", () => {
+  const { mkdtempSync, rmSync, writeFileSync } = require("node:fs"), { tmpdir } = require("node:os"), { join } = require("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "sim-kinds-")), preload = join(dir, "p.ts");
+  const runCase = (body: string) => {
+    writeFileSync(preload, `import { Fx } from ${JSON.stringify(join(import.meta.dir, "fx"))};
+      import perms from ${JSON.stringify(join(import.meta.dir, "stories", "permissions"))};
+      Fx.start = (async () => ({ crashed: async () => false, stop: async () => {}, look: async () => {}, timeline: [], screens: async () => [], box: { doing: "", read: async () => "" } })) as any;
+      perms[0]!.run = async (_fx, check) => { ${body} };`);
+    return Bun.spawnSync([process.execPath, "--preload", preload, "run.ts", "PERM-1", "--fx", "pr", "--jobs", "1"], { cwd: import.meta.dir, timeout: 5_000 });
+  };
+  try {
+    for (const [label, body] of [
+      ["result+screens", 'check.result("ok", true); check.screens(["hi"], ["hi"]);'],
+      ["way+screens", 'check.way("ok", true); check.screens(["hi"], ["hi"]);'],
+    ] as const) {
+      const r = runCase(body), out = r.stdout.toString() + r.stderr.toString();
+      expect(r.exitCode, `${label}: ${out}`).toBe(1);
+      expect(out, label).toContain("this story must check the result and the way");
+    }
+    const ok = runCase('check.result("ok", true); check.way("ok", true);');
+    expect(ok.exitCode, ok.stdout.toString() + ok.stderr.toString()).toBe(0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("a hanging makeReady times out, kills its QEMU, and is removed from the cache so the next start retries", async () => {
   const { Box } = await import("./box");
   const orig = (Box as any).makeReady, prev = process.env.SIM_READY_TIMEOUT_MS;

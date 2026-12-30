@@ -8,6 +8,7 @@ do for most models. This test reads each table without running TLC.
 
 from __future__ import annotations
 
+import os
 import pathlib
 import re
 import subprocess
@@ -123,6 +124,110 @@ class TlcDefaultWorkersTest(unittest.TestCase):
         self.assertEqual(self._default_workers(single_with_typeok, "temporal"), "auto")
         self.assertEqual(self._default_workers(single_with_typeok, "-"), "auto")
         self.assertEqual(self._default_workers("INIT Init\nNEXT Next\n", "deadlock"), "auto")
+
+
+class TlcVerdictsLoggingTest(unittest.TestCase):
+    FAKE_JAVA = (
+        "#!/bin/sh\n"
+        '[ "$1" = -version ] && exit 0\n'
+        'cat "$FAKE_TLC_LOG"\n'
+        'exit "${FAKE_TLC_CODE:-0}"\n'
+    )
+
+    def _run(
+        self,
+        table: str,
+        tlc_output: str,
+        *,
+        code: int = 0,
+        fx_tla_out: pathlib.Path | None = None,
+    ) -> tuple[subprocess.CompletedProcess[str], pathlib.Path]:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = pathlib.Path(tmp.name)
+        java_home = root / "jdk"
+        (java_home / "bin").mkdir(parents=True)
+        java = java_home / "bin" / "java"
+        java.write_text(self.FAKE_JAVA, encoding="utf-8")
+        java.chmod(0o755)
+        jar = root / "tla2tools.jar"
+        jar.write_text("", encoding="utf-8")
+        log_src = root / "fake.log"
+        log_src.write_text(tlc_output, encoding="utf-8")
+        spec_dir = root / "area"
+        spec_dir.mkdir()
+        (spec_dir / "Spec.cfg").write_text("INIT Init\nNEXT Next\n", encoding="utf-8")
+        tmpdir = root / "tmp"
+        tmpdir.mkdir()
+        env = {
+            **os.environ,
+            "JAVA_HOME": str(java_home),
+            "TLA2TOOLS_JAR": str(jar),
+            "FAKE_TLC_LOG": str(log_src),
+            "FAKE_TLC_CODE": str(code),
+            "TMPDIR": str(tmpdir),
+        }
+        env.pop("FX_TLA_OUT", None)
+        if fx_tla_out is not None:
+            env["FX_TLA_OUT"] = str(fx_tla_out)
+        proc = subprocess.run(
+            ["sh", "-eu", "-c", '. "$1"; tlc_verdicts', "_", str(TLA / "lib" / "tlc.sh")],
+            cwd=spec_dir,
+            env=env,
+            input=table,
+            capture_output=True,
+            text=True,
+        )
+        return proc, root
+
+    def test_fx_tla_out_creates_parent_and_stores_private_log_dir(self) -> None:
+        out_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(out_tmp.cleanup)
+        nested = pathlib.Path(out_tmp.name) / "nested" / "logs"
+        proc, _ = self._run(
+            "Spec Spec -\n",
+            "Model checking completed. No error has been found.\n",
+            fx_tla_out=nested,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        first = proc.stdout.splitlines()[0]
+        self.assertTrue(first.startswith("logs: "), first)
+        log_dir = pathlib.Path(first.removeprefix("logs: "))
+        self.assertEqual(log_dir.parent.resolve(), nested.resolve())
+        self.assertTrue((log_dir / "Spec.log").is_file())
+
+    def test_unexpected_failure_prints_last_200_lines_only(self) -> None:
+        body = "".join(f"tlc-line-{i}\n" for i in range(1, 251))
+        proc, _ = self._run("Spec Spec -\n", body, code=12)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("FAIL  Spec: expected -, TLC exited 12", proc.stdout)
+        self.assertIn("tlc-line-51\n", proc.stdout)
+        self.assertIn("tlc-line-250\n", proc.stdout)
+        self.assertNotIn("tlc-line-50\n", proc.stdout)
+
+    def test_expected_violation_does_not_dump_log_and_missed_violation_does(self) -> None:
+        expected_hit, _ = self._run(
+            "Spec Spec MyInv\n",
+            "Error: Invariant MyInv is violated.\nexpected-trace-marker\n",
+            code=12,
+        )
+        self.assertEqual(expected_hit.returncode, 0, expected_hit.stdout + expected_hit.stderr)
+        self.assertIn("ok    Spec: MyInv violated, as required", expected_hit.stdout)
+        self.assertNotIn("expected-trace-marker", expected_hit.stdout)
+
+        expected_miss, _ = self._run(
+            "Spec Spec MyInv\n",
+            "Model checking completed. No error has been found.\nmissed-violation-marker\n",
+            code=0,
+        )
+        self.assertEqual(expected_miss.returncode, 1, expected_miss.stdout + expected_miss.stderr)
+        self.assertIn("FAIL  Spec: expected MyInv, TLC exited 0", expected_miss.stdout)
+        self.assertIn("missed-violation-marker", expected_miss.stdout)
+
+    def test_unexpected_failure_with_empty_log_still_reports_fail(self) -> None:
+        proc, _ = self._run("Spec Spec -\n", "", code=1)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("FAIL  Spec: expected -, TLC exited 1", proc.stdout)
 
 
 if __name__ == "__main__":

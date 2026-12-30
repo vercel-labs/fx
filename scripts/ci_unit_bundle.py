@@ -20,6 +20,7 @@ import json
 import os
 import pathlib
 import re
+import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -310,32 +311,62 @@ def write_shard_filter_files(
     return filter_files, sum(files.values())
 
 
-def _run_binary(argv: list[str], *, env: dict[str, str], cwd: pathlib.Path | None) -> RunnerSummary:
+def _run_binary(
+    argv: list[str],
+    *,
+    env: dict[str, str],
+    cwd: pathlib.Path | None,
+    timeout_s: float = 2400.0,
+) -> RunnerSummary:
+    child_process.check_time_limit(timeout_s)
     # Keep stdin as an open idle pipe (matching `zig build --listen=-`), because
     # `/dev/null` or an EOF pipe makes `poll(0)` return immediately and causes
     # TUI render tests that check for pending stdin input to abort frames.
     r_fd, w_fd = os.pipe()
+    chunks: list[str] = []
+    pending = ""
+
+    def emit_stderr(chunk: str | bytes) -> None:
+        nonlocal pending
+        assert isinstance(chunk, str)
+        chunks.append(chunk)
+        lines = (pending + chunk).split("\n")
+        pending = lines.pop()
+        if lines:
+            for line in lines:
+                print(zig_imports.display(line), file=sys.stderr)
+            sys.stderr.flush()
+
     try:
-        proc = child_process.run(
+        with child_process.started(
             argv,
-            timeout_s=2400.0,
             env=env,
             cwd=cwd,
             stdin=r_fd,
             stdout=None,
+            stderr=subprocess.PIPE,
             text=True,
-            check=False,
-        )
+        ) as child:
+            child.read("stderr", emit_stderr)
+            try:
+                ended = child.wait(timeout_s)
+            finally:
+                try:
+                    child.finish()
+                finally:
+                    if pending:
+                        print(zig_imports.display(pending), file=sys.stderr)
+                        sys.stderr.flush()
+                        pending = ""
+            status = child.process.returncode
     finally:
         os.close(r_fd)
         os.close(w_fd)
-    if proc.stderr:
-        for line in proc.stderr.splitlines():
-            print(zig_imports.display(line), file=sys.stderr)
-        sys.stderr.flush()
-    if proc.returncode != 0:
-        raise BundleError(f"{argv[0]} exited with status {proc.returncode}")
-    summary = parse_summary(proc.stderr or "")
+    if not ended:
+        raise BundleError(f"{argv[0]} timed out after {timeout_s:g}s")
+    if status != 0:
+        raise BundleError(f"{argv[0]} exited with status {status}")
+    summary = parse_summary("".join(chunks))
     if summary.failed != 0 or summary.leaks != 0 or summary.log_errors != 0:
         raise BundleError(
             f"{argv[0]} reported failed={summary.failed} leaks={summary.leaks} log_errors={summary.log_errors}"

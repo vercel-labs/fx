@@ -64,7 +64,7 @@ async function one(fx: string, story: Story, id: string): Promise<Run> {
     box = await Promise.race([started, limit]);
     await Promise.race([story.run(box, { result: check("result"), way: check("way"), tree, screens, cost: (what, value, limit) => { costs[what] = value; limits[what] = limit; lines.push(`  cost            ${what}: ${Math.round(value)}`); } }), limit]);
     if (await box.crashed()) check("result")("fx crashed", false); // checked after every story
-    if (kinds.size < 2) { ok = false; lines.push("  this story must check the result and the way"); }
+    if (!kinds.has("result") || !kinds.has("way")) { ok = false; lines.push("  this story must check the result and the way"); }
   } catch (why) {
     ok = false;
     error = true;
