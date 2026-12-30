@@ -365,6 +365,7 @@ const Harness = struct {
     cb_ctx: ?*anyopaque = null,
     on_before: ?*const fn (?*anyopaque, ToolExecutionRequest) anyerror!void = null,
     on_after: ?*const fn (?*anyopaque, ToolExecutionRequest, *ToolExecutionResult) anyerror!void = null,
+    on_perm: ?*const fn (?*anyopaque, ToolCall) void = null,
     on_life: ?*const fn (?*anyopaque, types.ToolLifecycleEvent) void = null,
     on_fb: ?*const fn (?*anyopaque, []const u8) void = null,
 
@@ -461,6 +462,7 @@ const Harness = struct {
         const self: *Harness = @ptrCast(@alignCast(raw));
         const idx = self.perm_count;
         self.perm_count += 1;
+        if (self.on_perm) |cb| cb(self.cb_ctx, call);
         if (self.wait_perm_idx != null and self.wait_perm_idx.? == idx) {
             if (self.perm_waiting) |w| w.store(true, .seq_cst);
             if (self.perm_release) |r| while (!r.load(.seq_cst)) {
@@ -1818,6 +1820,160 @@ test "orchestrator debits step wait budget for command waits, skips non-commands
     try std.testing.expectEqual(@as(?u32, cap), probe.cmd1);
     try std.testing.expect(probe.write1.? <= cap - 25);
     try std.testing.expectEqual(probe.write1, probe.cmd2);
+}
+
+test "initialStepWaitBudgetMs parses FX_TEST_STEP_WAIT_BUDGET_MS and clamps positive values" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    const cap = tool_dispatch.max_wait_ceiling_ms;
+    const prev_env = io_mod.environMap();
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer if (prev_env) |m| io_mod.setEnvironMap(m) else io_mod.resetEnvironForTest();
+
+    try std.testing.expectEqual(cap, runtime_orchestrator.initialStepWaitBudgetMs());
+    const cases = [_]struct { raw: []const u8, want: u32 }{
+        .{ .raw = "", .want = cap },
+        .{ .raw = "abc", .want = cap },
+        .{ .raw = "-1", .want = cap },
+        .{ .raw = "0", .want = cap },
+        .{ .raw = "99999999999", .want = cap },
+        .{ .raw = "1", .want = 1 },
+        .{ .raw = "450", .want = 450 },
+        .{ .raw = "120000", .want = cap },
+        .{ .raw = "999999", .want = cap },
+    };
+    for (cases) |c| {
+        try env.put("FX_TEST_STEP_WAIT_BUDGET_MS", c.raw);
+        try std.testing.expectEqual(c.want, runtime_orchestrator.initialStepWaitBudgetMs());
+    }
+}
+
+test "mail yield debits only elapsed step wait budget, finished command stays completed at zero budget, and approval waits are excluded" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    const budget: u32 = 60_000;
+    const prev_env = io_mod.environMap();
+    var env = try io_mod.cloneEnvironMap(alloc);
+    defer env.deinit();
+    try env.put("FX_TEST_STEER_YIELD_GRACE_MS", "100");
+    try env.put("FX_TEST_STEP_WAIT_BUDGET_MS", "60000");
+    io_mod.setEnvironMap(&env);
+    defer if (prev_env) |m| io_mod.setEnvironMap(m) else io_mod.resetEnvironForTest();
+
+    const Probe = struct {
+        worker: *worker_runtime.WorkerRuntime,
+        int1_max: ?u32 = null,
+        int2_max: ?u32 = null,
+        int2_steer_imm: ?bool = null,
+        cmd_b_max: ?u32 = null,
+        perm_waited: bool = false,
+
+        fn spinMs(ms: i64) void {
+            const start = io_mod.awakeMilliTimestamp();
+            while (io_mod.awakeMilliTimestamp() - start < ms) {
+                std.Thread.yield() catch std.atomic.spinLoopHint();
+            }
+        }
+
+        fn before(raw: ?*anyopaque, req: ToolExecutionRequest) !void {
+            if (req.await_call != null) return;
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (std.mem.eql(u8, req.call.id, "int1")) {
+                self.int1_max = req.max_wait_ms;
+                self.worker.mail_yield_since_ms.store(1, .seq_cst);
+            } else if (std.mem.eql(u8, req.call.id, "int2")) {
+                self.int2_max = req.max_wait_ms;
+                self.int2_steer_imm = req.steer_yield_immediate;
+            } else if (std.mem.eql(u8, req.call.id, "cmd_b")) {
+                self.cmd_b_max = req.max_wait_ms;
+            }
+        }
+
+        fn perm(raw: ?*anyopaque, call: ToolCall) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (std.mem.eql(u8, call.id, "cmd_b")) {
+                self.worker.mail_yield_since_ms.store(0, .seq_cst);
+                spinMs(60);
+                self.perm_waited = true;
+            }
+        }
+    };
+
+    var h: Harness = undefined;
+    try h.init(alloc, null);
+    defer h.deinit();
+    var gate = try FifoGate.create(alloc, h.ws, "mail-budget-g");
+    defer gate.deinit(alloc);
+    var probe = Probe{ .worker = &h.worker };
+    h.cb_ctx = &probe;
+    h.on_before = Probe.before;
+    h.on_perm = Probe.perm;
+
+    const step1 = [_]ToolCall{
+        toolCall("s0", "shell", try shellRunArgs(h.arena(), try h.arena().print("read _ < '{s}'; printf FIN_OUT", .{gate.path_z}), h.ws, 0, 30_000)),
+    };
+    const step2 = [_]ToolCall{
+        toolCall("int1", "shell", "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"yield_time_ms\":60000}"),
+        toolCall("int2", "shell", "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"yield_time_ms\":60000}"),
+    };
+    const step3 = [_]ToolCall{
+        toolCall("cmd_b", "shell", try shellRunArgs(h.arena(), "true", h.ws, 0, 10_000)),
+    };
+    var gw = FakeGateway.init(alloc, &.{
+        .{ .tool_calls = &step1 },
+        .{ .tool_calls = &step2 },
+        .{ .tool_calls = &step3 },
+        .{ .content = "done" },
+    });
+    defer gw.deinit();
+
+    const trace = try h.run(&.{}, .ask, "tool,managed-execution", null, &gw);
+    defer alloc.free(trace);
+
+    try std.testing.expectEqual(@as(?u32, budget), probe.int1_max);
+    try std.testing.expect(probe.int2_max.? <= budget - 50);
+    try std.testing.expect(probe.int2_max.? > budget - 20_000);
+    try std.testing.expectEqual(@as(?bool, true), probe.int2_steer_imm);
+    try std.testing.expectEqual(@as(usize, 0), countNeedle(trace, "ExecutionBusy"));
+    try std.testing.expect(std.mem.find(u8, trace, "wait yielded for steering") != null);
+    try std.testing.expect(hasGraceMsZero(trace));
+    const step2_res = h.hooks.history_turns.items[0].assistant.execution.tool_steps[1].tool_results;
+    try std.testing.expectEqual(@as(usize, 2), step2_res.len);
+    for (step2_res) |r| {
+        try std.testing.expectEqualStrings("running", parseJsonString(h.arena(), r.output, "state") orelse "");
+    }
+    try std.testing.expect(probe.perm_waited);
+    try std.testing.expectEqual(@as(?u32, budget), probe.cmd_b_max);
+
+    // Once the command exits, clamping interact yield_time_ms to 0 must still report completed.
+    gate.release();
+    const deadline = io_mod.awakeMilliTimestamp() + 5_000;
+    while (io_mod.awakeMilliTimestamp() < deadline) {
+        if (h.runtime.stateFor("shell-1")) |st| {
+            if (st == .completed) break;
+        }
+        std.Thread.yield() catch std.atomic.spinLoopHint();
+    }
+    try std.testing.expect((h.runtime.stateFor("shell-1") orelse return error.TestUnexpectedResult) == .completed);
+
+    const reg = tool_dispatch.Registry{ .tools = &.{builtin_tools.shell} };
+    var mail_since: managed_execution.AtomicI64 = .init(1);
+    const done_res = try tool_dispatch.dispatchAuthorizedToolCall(.{
+        .allocator = alloc,
+        .workspace_root = h.ws,
+        .tool_call_id = "done-int-0",
+        .managed_executions = &h.runtime,
+        .execution_authority = .ordinary,
+        .mail_yield_since_ms = &mail_since,
+        .steer_yield_immediate = true,
+        .max_wait_ms = 0,
+    }, reg, toolCall("done-int-0", "shell", "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"yield_time_ms\":30000}"));
+    defer done_res.deinit(alloc);
+    try std.testing.expectEqualStrings("completed", parseJsonString(h.arena(), done_res.body, "state") orelse "");
+    try std.testing.expect(std.mem.find(u8, done_res.body, "FIN_OUT") != null);
+    try std.testing.expect(std.mem.find(u8, done_res.body, "steering_notice") == null);
 }
 
 test "step_wait_budget saved seeds fit buffer" {

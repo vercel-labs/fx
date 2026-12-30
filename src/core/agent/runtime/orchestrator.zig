@@ -15376,6 +15376,15 @@ pub fn remainingStepWaitMs(budget: u32, start_ms: i64, now_ms: i64) u32 {
     return budget -| @as(u32, @intCast(@min(now_ms -| start_ms, @as(i64, budget))));
 }
 
+/// Initial step shell-wait budget, reading `FX_TEST_STEP_WAIT_BUDGET_MS` in
+/// dev and native test builds and clamping positive values to the ceiling.
+pub fn initialStepWaitBudgetMs() u32 {
+    const cap = tool_dispatch.max_wait_ceiling_ms;
+    if (comptime !experiment_build.native or host_target.is_wasm) return cap;
+    const parsed = std.fmt.parseInt(u32, io_mod.getenv("FX_TEST_STEP_WAIT_BUDGET_MS") orelse return cap, 10) catch return cap;
+    return if (parsed == 0) cap else std.math.clamp(parsed, 1, cap);
+}
+
 const PendingCallScope = struct {
     const max_pending = 16;
     const FlushMode = enum { all, at_least_one, until_index };
@@ -20525,7 +20534,7 @@ fn processQueuedPromptLoop(
         const step_results_base = within_turn_suffix.items.len;
         var parallel_skip_until: usize = 0;
         var steering_yielded = false;
-        var pending_scope: PendingCallScope = .{ .deps = deps, .config = &config, .arena = arena, .provisional_statuses = &stream_ctx.provisional_statuses, .provisional_alloc = stream_ctx.alloc, .within_turn_suffix = &within_turn_suffix, .completed_tool_names = &completed_tool_names, .step_batch = &step_batch, .failure_retry = &shell_execution_failure_retry, .effective_calls = effective_tool_calls, .step_results_base = step_results_base, .max_tool_result_bytes = job.agent_settings.max_tool_result_bytes, .turn_id = turn_id, .advertised_dynamic_tool_names = advertised_dynamic_tool_names, .step_ctx = step_ctx };
+        var pending_scope: PendingCallScope = .{ .deps = deps, .config = &config, .arena = arena, .provisional_statuses = &stream_ctx.provisional_statuses, .provisional_alloc = stream_ctx.alloc, .within_turn_suffix = &within_turn_suffix, .completed_tool_names = &completed_tool_names, .step_batch = &step_batch, .failure_retry = &shell_execution_failure_retry, .effective_calls = effective_tool_calls, .step_results_base = step_results_base, .max_tool_result_bytes = job.agent_settings.max_tool_result_bytes, .turn_id = turn_id, .advertised_dynamic_tool_names = advertised_dynamic_tool_names, .step_ctx = step_ctx, .remaining_wait_ms = initialStepWaitBudgetMs() };
         defer pending_scope.cancelAllAndJoin();
         for (prepared_tool_calls, 0..) |prepared_tool_call, tool_call_index| {
             if (tool_call_index < parallel_skip_until) continue;
