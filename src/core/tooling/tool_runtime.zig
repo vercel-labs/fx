@@ -240,6 +240,7 @@ pub const Context = struct {
     has_trailing_ready_call: bool = false,
     defer_wait: bool = false,
     steer_yield_immediate: bool = false,
+    max_wait_ms: ?u32 = null,
     expected_read_identity: @FieldType(tool_dispatch.DispatchContext, "expected_read_identity") = null,
     tracker: ?*change_tracker.ChangeTracker = null,
     mcp_ctx: ?*anyopaque = null,
@@ -581,6 +582,7 @@ pub fn executeToolCallAuthorized(
     execution_ctx.has_trailing_ready_call = request.has_trailing_ready_call;
     execution_ctx.defer_wait = request.defer_wait;
     execution_ctx.steer_yield_immediate = request.steer_yield_immediate;
+    execution_ctx.max_wait_ms = request.max_wait_ms;
     execution_ctx.expected_read_identity = request.expected_read_identity;
 
     const started_at_ms = io_mod.milliTimestamp();
@@ -2591,6 +2593,7 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .has_trailing_ready_call = ctx.has_trailing_ready_call,
         .defer_wait = ctx.defer_wait,
         .steer_yield_immediate = ctx.steer_yield_immediate,
+        .max_wait_ms = ctx.max_wait_ms,
         .expected_read_identity = ctx.expected_read_identity,
         .output_chunk_lifecycle_id = ctx.output_chunk_lifecycle_id,
         .output_chunk_ctx = ctx.output_chunk_ctx,
@@ -7158,6 +7161,18 @@ test "typedDispatchContext forwards has_trailing_ready_call" {
     var ctx = rt.context();
     ctx.has_trailing_ready_call = true;
     try std.testing.expect(typedDispatchContext(ctx, arena).has_trailing_ready_call);
+}
+
+test "typedDispatchContext forwards max_wait_ms" {
+    var rt = TestRuntime{};
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try std.testing.expectEqual(@as(?u32, null), typedDispatchContext(rt.context(), arena).max_wait_ms);
+    var ctx = rt.context();
+    ctx.max_wait_ms = 4_321;
+    try std.testing.expectEqual(@as(?u32, 4_321), typedDispatchContext(ctx, arena).max_wait_ms);
 }
 
 test "typedDispatchContext copies the remote setup values: the flag, the session key and the active turn" {

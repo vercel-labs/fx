@@ -25,6 +25,7 @@ const yield_test_controls = @import("yield_test_controls.zig");
 
 const Allocator = std.mem.Allocator;
 pub const AtomicI64 = @import("../mcp/atomic_value.zig").Value(i64);
+pub const max_wait_ceiling_ms = contract.max_wait_ceiling_ms;
 const max_entries = contract.max_live_entries + contract.max_tombstones;
 const captured_stop_settle_timeout_ms: i64 = if (builtin.is_test)
     100
