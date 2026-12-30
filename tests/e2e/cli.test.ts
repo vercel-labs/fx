@@ -19145,9 +19145,10 @@ describe("cli: ask stream events", () => {
             expect(byId(id).result.truncated, id).toBe(true);
           }
           expect(byId("call_deep").status).toBe("success");
-          for (const name of ["note", "script", "source", "paths", "cut", "escaped", "literal", "mixed", "reverse", "both", "plus", "under", "outer", "synU", "synBs", "synHex", "synPct", "winpath"]) {
+          for (const name of ["note", "script", "source", "paths", "cut", "escaped", "literal", "mixed", "reverse", "both", "plus", "under", "outer", "synU", "synBs", "synHex", "winpath"]) {
             expect(byId("call_args").arguments[name].startsWith(SECRET_CUT_MARKER), name).toBe(true);
           }
+          expect(byId("call_args").arguments.synPct).toBe('{"u":"https://example.com/?[redacted]"}');
           // A command that names a secret shows none of itself, in arguments and in command_result.
           expectShownFreeText(byId("call_cmd").arguments.command, secretCommand);
           expectShownFreeText(byId("call_cmd").command_result.command, secretCommand);

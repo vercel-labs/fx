@@ -207,7 +207,7 @@ fn testPlan() paint_plan.PaintPlan {
             .hint = 4,
             .total_rows = 2,
         },
-        .activity = .{ .transient_row = .{ .row = 1, .gap_above_rows = 0 } },
+        .activity = .{ .row = 1, .gap_above = 0 },
         .preserved_band = paint_plan.FrameBand.empty(.preserved_shell),
         .transcript_band = .{ .top = 2, .bottom = 2, .owner = .transcript },
         .activity_band = .{ .top = 1, .bottom = 1, .owner = .activity },
