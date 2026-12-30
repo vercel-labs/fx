@@ -18,8 +18,9 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any, TextIO, TypeVar
 
 from scripts import child_process
-from scripts.zig_imports import display
 from scripts.pgso.model import PgsoError, make_folder, path_error
+from scripts.split_opt.ir_helpers import PipelineCancelled
+from scripts.zig_imports import display
 
 T = TypeVar("T")
 
@@ -264,12 +265,6 @@ class CommandFailed(PgsoError):
     """A command that ran and failed on its own: an exit code it may not
     return, a timeout, or stderr where none may be. Its run was real, unlike
     a command that could not start or was cancelled."""
-
-
-class PipelineCancelled(BaseException):
-    """SIGINT or SIGTERM ended a `cancellation_guard` block. Like
-    `KeyboardInterrupt`, it subclasses `BaseException` rather than `Exception`
-    so retry, fallback, and checkpoint-verification handlers never swallow it."""
 
 
 def cancellation_epoch() -> int:

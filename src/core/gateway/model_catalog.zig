@@ -449,7 +449,7 @@ pub const ModelCatalogEntry = struct {
     token_pass: bool = false,
 };
 
-pub fn freeModelCatalog(alloc: std.mem.Allocator, entries: *std.ArrayList(ModelCatalogEntry)) void {
+pub noinline fn freeModelCatalog(alloc: std.mem.Allocator, entries: *std.ArrayList(ModelCatalogEntry)) void {
     for (entries.items) |entry| freeModelCatalogEntry(alloc, entry);
     entries.deinit(alloc);
 }

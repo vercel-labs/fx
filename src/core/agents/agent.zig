@@ -11,7 +11,6 @@ const context_contract = @import("../workspace/context_contract.zig");
 const diff = @import("../output/diff.zig");
 const approval_prompt = @import("../permissions/approval_prompt.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
-const wait_card = @import("../agent/wait_card.zig");
 const submission_state = @import("../session/submission_state.zig");
 const session_runtime = @import("../session/session.zig");
 const session_persistence = @import("../session/session_persistence.zig");
@@ -161,9 +160,6 @@ pub const Agent = struct {
     closing_cancel_notices: ClosingCancelNotices = .{},
     approval_prompt: approval_prompt.ApprovalPrompt = .{},
     question_prompt: question_prompt.QuestionPrompt = .{},
-    /// The card a view shows for a wait only the person can continue, while
-    /// the view holds it; empty on the subagent that waits.
-    wait_card_prompt: wait_card.WaitCardPrompt = .{},
     /// The work id the next prompt queued for this agent carries: main's
     /// message to a subagent, so its saved turn can be found. Set only
     /// while that prompt is queued. Borrowed.
@@ -253,6 +249,26 @@ pub const Agent = struct {
     /// What this instance's session held when this process resumed it, or
     /// null for a session that started here. Main loop only.
     trace_restored: ?TraceRestored = null,
+
+    /// Initializes every field to its declared default in place so callers do
+    /// not materialize a full `Agent` aggregate or its large nested runtimes.
+    pub fn initInto(self: *Agent) void {
+        @setEvalBranchQuota(10_000);
+        const agent_info = @typeInfo(Agent).@"struct";
+        inline for (agent_info.field_names, agent_info.field_types, agent_info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "session") or
+                std.mem.eql(u8, field_name, "session_persistence") or
+                std.mem.eql(u8, field_name, "worker")) continue;
+            if (comptime field_type == void) {
+                @field(self.*, field_name) = {};
+                continue;
+            }
+            @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
+        }
+        self.session.initInto(max_history_turns);
+        self.session_persistence.initInto();
+        self.worker.initInto();
+    }
 
     /// This instance's chat number, opened on its first use.
     pub fn traceChat(self: *Agent) u64 {

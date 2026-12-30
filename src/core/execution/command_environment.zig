@@ -41,6 +41,8 @@ pub const Environment = union(enum) {
 pub const Placement = types.CommandPlacement;
 
 const permission_identity_prefix = "@fx-terminal-env:";
+const workspace_clean_permission_identity_prefix = "@fx-workspace-clean:";
+const any_env_permission_identity_prefix = "@fx-any-env:";
 const tty_permission_identity_prefix = "@fx-shell-mode:tty:";
 const placement_permission_identity_prefix = "@fx-placement:";
 const remote_placement_tag = "remote:";
@@ -58,25 +60,46 @@ pub const MonitorKind = enum {
     scheduled,
 };
 
-pub fn isExplicitPermissionCommandIdentity(value: []const u8) bool {
+pub noinline fn isExplicitPermissionCommandIdentity(value: []const u8) bool {
     return std.mem.startsWith(u8, value, permission_identity_prefix) or
+        std.mem.startsWith(u8, value, workspace_clean_permission_identity_prefix) or
         std.mem.startsWith(u8, value, tty_permission_identity_prefix) or
         std.mem.startsWith(u8, value, placement_permission_identity_prefix);
 }
 
-/// Binds shell startup to a retained command grant. `.legacy` and
-/// `.workspace_clean` keep the plain-command identity; `.clean` and `.user`
-/// terminal profiles bind the selected shell.
+noinline fn prependPrefix(
+    alloc: std.mem.Allocator,
+    prefix: []const u8,
+    value: []const u8,
+) std.mem.Allocator.Error![]u8 {
+    return std.mem.concat(alloc, u8, &.{ prefix, value });
+}
+
+/// Binds shell startup to a retained command grant. `.legacy` keeps the
+/// plain-command identity for read-only backward compatibility;
+/// `.workspace_clean` wraps with `@fx-workspace-clean:`; `.clean` and `.user`
+/// bind the selected shell. The caller owns the returned slice.
 pub fn permissionCommandIdentity(
     alloc: std.mem.Allocator,
     environment: Environment,
     command: []const u8,
 ) ![]u8 {
     return switch (environment) {
-        .legacy, .workspace_clean => alloc.dupe(u8, command),
+        .legacy => alloc.dupe(u8, command),
+        .workspace_clean => prependPrefix(alloc, workspace_clean_permission_identity_prefix, command),
         .clean => |path| formatPermissionCommandIdentity(alloc, "clean", path, command),
         .user => |path| formatPermissionCommandIdentity(alloc, "user", path, command),
     };
+}
+
+/// Wraps `command` solely for cross-profile saved deny keys. Not stripped by
+/// `parsePermissionIdentity` and excluded from
+/// `isExplicitPermissionCommandIdentity`. The caller owns the returned slice.
+pub fn anyEnvironmentPermissionCommandIdentity(
+    alloc: std.mem.Allocator,
+    command: []const u8,
+) std.mem.Allocator.Error![]u8 {
+    return prependPrefix(alloc, any_env_permission_identity_prefix, command);
 }
 
 pub fn ttyPermissionCommandIdentity(
@@ -86,7 +109,7 @@ pub fn ttyPermissionCommandIdentity(
 ) ![]u8 {
     const identity = try permissionCommandIdentity(alloc, environment, command);
     defer alloc.free(identity);
-    return std.mem.concat(alloc, u8, &.{ tty_permission_identity_prefix, identity });
+    return prependPrefix(alloc, tty_permission_identity_prefix, identity);
 }
 
 /// Which project a placed command runs in. A grant names the project, so it
@@ -215,6 +238,9 @@ fn parsePermissionIdentity(identity: []const u8) ParsedPermissionIdentity {
         placed_identity[tty_permission_identity_prefix.len..]
     else
         placed_identity;
+    if (std.mem.cutPrefix(u8, environment_identity, workspace_clean_permission_identity_prefix)) |command| {
+        return .{ .shell_path = null, .command = command };
+    }
     if (!std.mem.startsWith(u8, environment_identity, permission_identity_prefix)) {
         return .{ .shell_path = null, .command = environment_identity };
     }
@@ -487,4 +513,194 @@ test "shellPathFromPermissionIdentity extracts explicit shell paths across prefi
     const placed_id = try placementPermissionCommandIdentity(alloc, .isolated, "default", .{ .project = "prj_1" }, tty_id);
     defer alloc.free(placed_id);
     try std.testing.expectEqualStrings("/tmp/custom/bash", shellPathFromPermissionIdentity(placed_id).?);
+}
+
+const perm_id_shells = [_][]const u8{ "/bin/zsh", "/bin/bash", "/opt/bin::zsh", "", "a:b" };
+const perm_id_dests = [_][]const u8{ "prj_1", "a:b c", "setup", "provider", "x%20y" };
+const perm_id_tails = [_][]const u8{ "", " ", "\n", "echo a\x00b", "\xff\xfe", "a::b", "echo safe" };
+const perm_id_test_commands = [_][]const u8{
+    "@fx-terminal-env:user:8:/bin/zsh::echo safe",
+    "@fx-terminal-env:clean:9:/bin/bash::echo safe",
+    "@fx-terminal-env:clean:999:/bin/bash::x",
+    "@fx-shell-mode:tty:echo safe",
+    "@fx-shell-mode:tty:@fx-workspace-clean:echo safe",
+    "@fx-placement:remote:prj_1:echo safe",
+    "@fx-placement:remote:prj_1:@fx-workspace-clean:echo safe",
+    "@fx-placement:isolated/media:prj_1:echo safe",
+    "@fx-workspace-clean:echo safe",
+    "@FX-workspace-clean:echo safe",
+    "@fx-workspace-clean:",
+    "@fx-any-env:echo safe",
+    "@fx-any-env:",
+    "echo a::b",
+    "echo safe",
+    "",
+    " ",
+    "\n",
+    "echo a\x00b",
+};
+
+fn expectShellPath(want: ?[]const u8, got: ?[]const u8) !void {
+    if (want) |w| {
+        try std.testing.expectEqualStrings(w, got.?);
+    } else {
+        try std.testing.expectEqual(@as(?[]const u8, null), got);
+    }
+}
+
+test "permission identity: workspace_clean wraps reserved prefixes and keeps legacy read-only" {
+    const alloc = std.testing.allocator;
+    for (perm_id_test_commands) |cmd| {
+        errdefer std.debug.print("cmd={s}\n", .{cmd});
+        const ws = try permissionCommandIdentity(alloc, .workspace_clean, cmd);
+        defer alloc.free(ws);
+        const want = try std.mem.concat(alloc, u8, &.{ "@fx-workspace-clean:", cmd });
+        defer alloc.free(want);
+        try std.testing.expect(isExplicitPermissionCommandIdentity(ws));
+        try std.testing.expectEqualStrings(want, ws);
+        try std.testing.expectEqualStrings(cmd, commandFromPermissionIdentity(ws));
+        try expectShellPath(null, shellPathFromPermissionIdentity(ws));
+
+        const any_env = try anyEnvironmentPermissionCommandIdentity(alloc, cmd);
+        defer alloc.free(any_env);
+        try std.testing.expect(!isExplicitPermissionCommandIdentity(any_env));
+        try std.testing.expectEqualStrings(any_env, commandFromPermissionIdentity(any_env));
+        try expectShellPath(null, shellPathFromPermissionIdentity(any_env));
+
+        const legacy = try permissionCommandIdentity(alloc, .legacy, cmd);
+        defer alloc.free(legacy);
+        try std.testing.expectEqualStrings(cmd, legacy);
+    }
+}
+
+fn genFuzzTuple(
+    alloc: std.mem.Allocator,
+    rng: std.Random,
+    cmd: []const u8,
+) !struct { id: []u8, key: []u8, shell: ?[]const u8 } {
+    const profs = [_]?[]const u8{ null, "default", "media", "open_1" };
+    const dests = [_]Destination{ .setup, .provider, .{ .project = "prj_1" }, .{ .project = "a:b c" } };
+    const env_tag = rng.uintLessThan(u8, 3);
+    const sh = perm_id_shells[rng.uintLessThan(usize, 3)];
+    const env: Environment = switch (env_tag) {
+        0 => .workspace_clean,
+        1 => .{ .clean = sh },
+        else => .{ .user = sh },
+    };
+    const tty = rng.boolean();
+    const placement: Placement = @fromBackingInt(@intCast(rng.uintLessThan(u8, 3)));
+    const prof = profs[rng.uintLessThan(usize, profs.len)];
+    const dest = dests[rng.uintLessThan(usize, dests.len)];
+    const base = if (tty)
+        try ttyPermissionCommandIdentity(alloc, env, cmd)
+    else
+        try permissionCommandIdentity(alloc, env, cmd);
+    defer alloc.free(base);
+    const id = try placementPermissionCommandIdentity(alloc, placement, prof, dest, base);
+    const c_prof: []const u8 = if (placement == .isolated) prof orelse default_profile_name else "";
+    const c_dest: []const u8 = if (placement == .local) "" else switch (dest) {
+        .setup => "setup",
+        .provider => "provider",
+        .project => |p| p,
+    };
+    const sh_part: []const u8 = if (env_tag != 0) sh else "";
+    const key = try alloc.print(
+        "{d}|{d}:{s}|{}|{t}|{s}|{d}:{s}|{s}",
+        .{ env_tag, sh_part.len, sh_part, tty, placement, c_prof, c_dest.len, c_dest, cmd },
+    );
+    return .{ .id = id, .key = key, .shell = if (env_tag == 0) null else sh };
+}
+
+test "permission identity: seeded fuzz of round-trip and injectivity" {
+    const alloc = std.testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(0x7a31_4c01);
+    const rng = prng.random();
+    const fixed_pfx = [_][]const u8{ "@fx-shell-mode:tty:", "@fx-workspace-clean:", "@fx-any-env:" };
+    for (0..1500) |iter| {
+        errdefer std.debug.print("seed=0x7a314c01 iter={d}\n", .{iter});
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(alloc);
+        for (0..rng.uintLessThan(u8, 3)) |_| switch (rng.uintLessThan(u8, 6)) {
+            0, 1 => |k| {
+                const sh = perm_id_shells[rng.uintLessThan(usize, perm_id_shells.len)];
+                const s = try alloc.print(
+                    "@fx-terminal-env:{s}:{d}:{s}::",
+                    .{ if (k == 0) "user" else "clean", sh.len, sh },
+                );
+                defer alloc.free(s);
+                try buf.appendSlice(alloc, s);
+            },
+            2 => {
+                const d = perm_id_dests[rng.uintLessThan(usize, perm_id_dests.len)];
+                const s = try alloc.print("@fx-placement:remote:{s}:", .{d});
+                defer alloc.free(s);
+                try buf.appendSlice(alloc, s);
+            },
+            else => |k| try buf.appendSlice(alloc, fixed_pfx[k - 3]),
+        };
+        try buf.appendSlice(alloc, perm_id_tails[rng.uintLessThan(usize, perm_id_tails.len)]);
+        const cmd = buf.items;
+        const a = try genFuzzTuple(alloc, rng, cmd);
+        defer alloc.free(a.id);
+        defer alloc.free(a.key);
+        const cmd_b = if (rng.boolean()) cmd else perm_id_tails[rng.uintLessThan(usize, perm_id_tails.len)];
+        const b = try genFuzzTuple(alloc, rng, cmd_b);
+        defer alloc.free(b.id);
+        defer alloc.free(b.key);
+        for ([_]@TypeOf(a){ a, b }, [_][]const u8{ cmd, cmd_b }) |item, want_cmd| {
+            try std.testing.expect(isExplicitPermissionCommandIdentity(item.id));
+            try std.testing.expectEqualStrings(want_cmd, commandFromPermissionIdentity(item.id));
+            try expectShellPath(item.shell, shellPathFromPermissionIdentity(item.id));
+        }
+        try std.testing.expectEqual(std.mem.eql(u8, a.key, b.key), std.mem.eql(u8, a.id, b.id));
+        const any_env = try anyEnvironmentPermissionCommandIdentity(alloc, cmd);
+        defer alloc.free(any_env);
+        try std.testing.expect(!isExplicitPermissionCommandIdentity(any_env));
+        try std.testing.expectEqualStrings(any_env, commandFromPermissionIdentity(any_env));
+    }
+}
+
+const command_permission_identity_buffer_bytes = 512;
+
+fn fuzzCommandPermissionIdentity(_: void, smith: *std.testing.Smith) !void {
+    var buf: [command_permission_identity_buffer_bytes]u8 = undefined;
+    const data = buf[0..@intCast(smith.slice(&buf))];
+    _ = isExplicitPermissionCommandIdentity(data);
+    _ = commandFromPermissionIdentity(data);
+    _ = shellPathFromPermissionIdentity(data);
+    const alloc = std.testing.allocator;
+    const Round = struct { env: Environment, tty: bool, shell: ?[]const u8 };
+    for ([_]Round{
+        .{ .env = .workspace_clean, .tty = false, .shell = null },
+        .{ .env = .workspace_clean, .tty = true, .shell = null },
+        .{ .env = .{ .clean = "/bin/zsh" }, .tty = false, .shell = "/bin/zsh" },
+        .{ .env = .{ .user = "/bin/zsh" }, .tty = true, .shell = "/bin/zsh" },
+    }) |r| {
+        const id = if (r.tty)
+            try ttyPermissionCommandIdentity(alloc, r.env, data)
+        else
+            try permissionCommandIdentity(alloc, r.env, data);
+        defer alloc.free(id);
+        try std.testing.expectEqualStrings(data, commandFromPermissionIdentity(id));
+        try expectShellPath(r.shell, shellPathFromPermissionIdentity(id));
+    }
+    const any_env = try anyEnvironmentPermissionCommandIdentity(alloc, data);
+    defer alloc.free(any_env);
+    try std.testing.expect(!isExplicitPermissionCommandIdentity(any_env));
+    try std.testing.expectEqualStrings(any_env, commandFromPermissionIdentity(any_env));
+    try expectShellPath(null, shellPathFromPermissionIdentity(any_env));
+}
+
+test "command_permission_identity: fuzz parse and round-trip" {
+    try std.testing.fuzz({}, fuzzCommandPermissionIdentity, .{
+        .corpus = &(@import("fuzz_seed").slices(perm_id_test_commands) ++
+            @import("fuzz_corpus").command_permission_identity.*),
+    });
+}
+
+test "every saved input of command_permission_identity fits in its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(
+        @import("fuzz_corpus").command_permission_identity,
+        command_permission_identity_buffer_bytes,
+    );
 }

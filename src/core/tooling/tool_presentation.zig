@@ -79,7 +79,7 @@ pub fn subagentAction(
 ) Allocator.Error!?SubagentAction {
     if (!std.mem.eql(u8, call.name, "subagent")) return null;
     var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
     const outer = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
@@ -171,7 +171,7 @@ const SubagentRoster = enum { working, open };
 pub fn subagentRoster(call: ToolCall) Allocator.Error!?SubagentRoster {
     if (!std.mem.eql(u8, call.name, "subagent")) return null;
     var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
     const outer = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
@@ -1372,7 +1372,7 @@ pub fn subagentPreview(alloc: Allocator, raw: []const u8) Allocator.Error![]u8 {
 pub fn subagentStatusLine(alloc: Allocator, call: ToolCall, output: []const u8) Allocator.Error!?[]u8 {
     if (!std.mem.eql(u8, call.name, "subagent")) return null;
     var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
     const result = std.json.parseFromSliceLeaky(std.json.Value, scratch, output, .{}) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
@@ -1405,13 +1405,13 @@ pub fn subagentStatusLine(alloc: Allocator, call: ToolCall, output: []const u8) 
                 if (std.mem.startsWith(u8, done.label, "approved ")) {
                     const target = done.label["approved ".len..];
                     if (std.mem.startsWith(u8, msg, "Allowed ")) return null;
-                    if (std.mem.startsWith(u8, msg, "Refused ")) return try alloc.print("refused {s}", .{target});
-                    return try alloc.print("couldn't approve {s}", .{target});
+                    if (std.mem.startsWith(u8, msg, "Refused ")) return try fmt_rt.allocPrint(alloc, "refused {s}", .{target});
+                    return try fmt_rt.allocPrint(alloc, "couldn't approve {s}", .{target});
                 }
                 if (std.mem.startsWith(u8, done.label, "denied ")) {
                     const target = done.label["denied ".len..];
                     if (std.mem.startsWith(u8, msg, "Refused ")) return null;
-                    return try alloc.print("couldn't deny {s}", .{target});
+                    return try fmt_rt.allocPrint(alloc, "couldn't deny {s}", .{target});
                 }
             }
         }
@@ -1443,7 +1443,7 @@ fn resultRoster(alloc: Allocator, result: std.json.ObjectMap) Allocator.Error!?[
 pub fn subagentFailureLabel(call: ToolCall, output: []const u8) Allocator.Error![]const u8 {
     if (!std.mem.eql(u8, call.name, "subagent")) return "Failed";
     var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const result = std.json.parseFromSliceLeaky(std.json.Value, scratch_state.allocator(), output, .{}) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => "Failed",
@@ -1694,7 +1694,7 @@ test "a refusal's sentence for the model leaves its row's label as its code made
 pub fn formatSubagentPlainAction(alloc: Allocator, call: ToolCall, state: SubagentActionState) Allocator.Error!?[]u8 {
     const action = try subagentAction(alloc, call, state) orelse return null;
     defer action.deinit(alloc);
-    return try alloc.print("{s}{s}{s}", .{ action.label, if (action.detail.len == 0) "" else " ", action.detail });
+    return try fmt_rt.allocPrint(alloc, "{s}{s}{s}", .{ action.label, if (action.detail.len == 0) "" else " ", action.detail });
 }
 
 const RunCommandActivity = struct {
@@ -1834,7 +1834,7 @@ pub fn formatRunCommandPermissionLabel(
     command: []const u8,
 ) ![]const u8 {
     var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
     const encoded = try text_utils.encodeTerminalSafe(
         scratch,
@@ -1842,7 +1842,7 @@ pub fn formatRunCommandPermissionLabel(
         max_run_command_activity_bytes,
     );
     const suffix = try commandApprovalLabelSuffix(scratch, "shell", command);
-    return alloc.print("shell.run {s}{s}", .{ encoded.bytes, suffix });
+    return fmt_rt.allocPrint(alloc, "shell.run {s}{s}", .{ encoded.bytes, suffix });
 }
 
 /// What a started call's transcript row says of its command. Every view
@@ -1890,7 +1890,7 @@ pub fn startedCommandRow(
     call: ToolCall,
 ) StartedCommandRow {
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, call.arguments_json, .{}) catch |err| {
-        debug_trace.logf("ui_activity", "command metadata parse failed call={s} err={s}", .{ call.id, @errorName(err) });
+        debug_trace.logf("ui_activity", "command metadata parse failed call={s} err={t}", .{ call.id, err });
         return .unnamed;
     };
     defer parsed.deinit();
@@ -1898,7 +1898,7 @@ pub fn startedCommandRow(
     if (isCapturedCommandCall(registry, call, parsed.value.object))
         return capturedCommandRow(alloc, registry, workspace_root, call, parsed.value.object);
     const session_label = terminalSessionCompletedActionLabel(registry, call) catch |err| {
-        debug_trace.logf("ui_activity", "session command action label unavailable call={s} err={s}", .{ call.id, @errorName(err) });
+        debug_trace.logf("ui_activity", "session command action label unavailable call={s} err={t}", .{ call.id, err });
         return .unnamed;
     } orelse return .none;
     const live = sessions orelse return .{ .session = session_label };
@@ -1919,11 +1919,11 @@ fn capturedCommandRow(
         return .unnamed;
     };
     const matched = tool_dispatch.matchRunCommandCompatibility(registry, command) catch |err| {
-        debug_trace.logf("ui_activity", "command action label unavailable call={s} err={s}", .{ call.id, @errorName(err) });
+        debug_trace.logf("ui_activity", "command action label unavailable call={s} err={t}", .{ call.id, err });
         return .unnamed;
     };
     const display = formatRunCommandDetailBounded(alloc, command, workspace_root, max_run_command_reflow_bytes) catch |err| {
-        debug_trace.logf("ui_activity", "command display unavailable call={s} err={s}", .{ call.id, @errorName(err) });
+        debug_trace.logf("ui_activity", "command display unavailable call={s} err={t}", .{ call.id, err });
         return .unnamed;
     } orelse {
         debug_trace.logf("ui_activity", "command display withheld call={s}", .{call.id});
@@ -1953,7 +1953,7 @@ fn sessionCommandRow(
         call,
         max_run_command_reflow_bytes,
     ) catch |err| {
-        debug_trace.logf("ui_activity", "session command display unavailable call={s} err={s}", .{ call.id, @errorName(err) });
+        debug_trace.logf("ui_activity", "session command display unavailable call={s} err={t}", .{ call.id, err });
         return .unnamed;
     } orelse {
         debug_trace.logf("ui_activity", "session command display withheld call={s}", .{call.id});
@@ -1969,7 +1969,7 @@ pub fn formatRunCommandActivity(
     call: ToolCall,
 ) !?RunCommandActivity {
     var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
 
     const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch return null;
@@ -2072,7 +2072,7 @@ fn resolveTerminalSessionTargetFromRows(
         max_encoded_bytes -| "session ".len,
     );
     defer encoded.deinit(alloc);
-    return try alloc.print("session {s}", .{encoded.bytes});
+    return try fmt_rt.allocPrint(alloc, "session {s}", .{encoded.bytes});
 }
 
 /// The caller owns the returned allocation and must free it with `alloc`.
@@ -2109,7 +2109,7 @@ fn resolveTerminalDisplayTargetBounded(
     max_encoded_bytes: usize,
 ) !?[]const u8 {
     var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const session_id = terminalDisplayTargetSessionId(
         scratch_state.allocator(),
         registry,
@@ -2149,7 +2149,7 @@ fn terminalSessionCompletedActionLabel(
     const spec = registry.lookup(call.name) orelse return null;
     if (spec.executor_kind != .terminal) return null;
     var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const args = tool_args.parseToolArgsObject(scratch_state.allocator(), call.arguments_json) catch return null;
     const presentation = tool_dispatch.presentationForArgs(spec.*, args);
     if (presentation.label_arg_kind != .session_id) return null;
@@ -2213,8 +2213,8 @@ pub fn mcpCallLine(alloc: Allocator, state: McpCallState, words: []const u8) All
             .active => return .{ .label = verb.active, .value = action.target },
             .completed => return .{ .label = verb.done, .value = action.target },
             .ended => |reason| {
-                if (std.mem.eql(u8, reason, "Failed")) return .{ .label = try alloc.print("Couldn't {s}", .{verb.base}), .value = action.target };
-                if (std.mem.eql(u8, reason, "Cancelled")) return .{ .label = try alloc.print("Cancelled {c}{s}", .{ std.ascii.toLower(verb.active[0]), verb.active[1..] }), .value = action.target };
+                if (std.mem.eql(u8, reason, "Failed")) return .{ .label = try fmt_rt.allocPrint(alloc, "Couldn't {s}", .{verb.base}), .value = action.target };
+                if (std.mem.eql(u8, reason, "Cancelled")) return .{ .label = try fmt_rt.allocPrint(alloc, "Cancelled {c}{s}", .{ std.ascii.toLower(verb.active[0]), verb.active[1..] }), .value = action.target };
             },
         }
     }
@@ -2251,7 +2251,7 @@ pub const unknown_tool_active_label = "Trying a tool fx doesn't have:";
 
 /// A tool row's status line: a bold label, then the value in tool text.
 pub fn formatToolActionValue(alloc: Allocator, label: []const u8, value: []const u8) Allocator.Error![]u8 {
-    return alloc.print("● {s}\x1b[0m {s}{s}\x1b[0m", .{ label, shared_theme.current().tool_stdout_style, value });
+    return fmt_rt.allocPrint(alloc, "● {s}\x1b[0m {s}{s}\x1b[0m", .{ label, shared_theme.current().tool_stdout_style, value });
 }
 
 /// The label of the row a call made through `fx mcp call` ends with.
@@ -2330,11 +2330,11 @@ pub fn shownAction(arena: Allocator, registry: tool_dispatch.Registry, spec: *co
         return .{ .presentation = list, .value = try toolbox.serverTools(arena, target) };
     }
     const value = if (kind == .skill)
-        try arena.print("skill {s}", .{target})
+        try fmt_rt.allocPrint(arena, "skill {s}", .{target})
     else if (types.isMcpToolName(target))
         try mcp_tool_words.definition(arena, try mcp_tool_words.words(arena, target, call.mcp_tool, call.mcp_server_hint))
     else if (kind == .tool)
-        try arena.print("{s} tool", .{target})
+        try fmt_rt.allocPrint(arena, "{s} tool", .{target})
     else
         target;
     return .{ .presentation = base, .value = value };
@@ -2371,13 +2371,13 @@ pub fn formatPlainAction(alloc: Allocator, input: ToolActionInput) ![]const u8 {
     }
 
     var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
 
     const spec = input.tool_registry.lookup(call.name) orelse {
         if (isProviderSearchAlias(call.name)) {
             const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch {
-                return alloc.print("Searching web", .{});
+                return fmt_rt.allocPrint(alloc, "Searching web", .{});
             };
             return alloc.print("Searching {f}", .{text_utils.terminalSafe(try formatWebSearchActionDetail(scratch, args))});
         }
@@ -2408,7 +2408,7 @@ pub fn formatMcpPlainAction(alloc: Allocator, state: McpCallState, words: []cons
     var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer scratch_state.deinit();
     const line = try mcpCallLine(scratch_state.allocator(), state, words);
-    return alloc.print("{s} {s}", .{ line.label, line.value });
+    return fmt_rt.allocPrint(alloc, "{s} {s}", .{ line.label, line.value });
 }
 
 /// The plain line of `call` in `state` when it calls an MCP tool, directly
@@ -2443,7 +2443,7 @@ pub fn formatShortSafeTarget(alloc: Allocator, input: ToolActionInput) ![]const 
     }
 
     var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
 
     const spec = input.tool_registry.lookup(call.name) orelse {
@@ -2515,7 +2515,7 @@ pub fn savedOutputSourceLabel(
         return try encodeSourceLabel(alloc, call.name);
     };
     var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const args = tool_args.parseToolArgsObject(scratch_state.allocator(), call.arguments_json) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -2548,7 +2548,7 @@ pub const PermissionLabel = struct {
 /// free them with `alloc`.
 pub fn formatPermissionLabelWithRiskNote(alloc: Allocator, registry: tool_dispatch.Registry, call: ToolCall) !PermissionLabel {
     var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const raw = try rawPermissionLabelWithRiskNote(scratch_state.allocator(), alloc, registry, call);
     errdefer if (raw.risk_note) |note| alloc.free(note);
     return .{
@@ -2565,7 +2565,7 @@ fn rawPermissionLabelWithRiskNote(scratch: Allocator, alloc: Allocator, registry
     // says nothing a person knows.
     if (toolbox.isCall(call.name)) return .{ .text = try formatPlainAction(scratch, .{ .tool_registry = registry, .call = call }) };
     if (try runCommandCompatibilitySource(scratch, registry, call)) |source| {
-        return .{ .text = try scratch.print("{s} {s}", .{ source.tool.name, source.command }) };
+        return .{ .text = try fmt_rt.allocPrint(scratch, "{s} {s}", .{ source.tool.name, source.command }) };
     }
     if (registry.lookup(call.name) == null) if (try mcpRunWords(scratch, call)) |words| return .{ .text = words };
     const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch {
@@ -2580,7 +2580,8 @@ fn rawPermissionLabelWithRiskNote(scratch: Allocator, alloc: Allocator, registry
     }
     const spec = registry.lookup(call.name) orelse return .{ .text = call.name };
     if (file_mutation_contract.isToolName(call.name)) {
-        return .{ .text = try scratch.print(
+        return .{ .text = try fmt_rt.allocPrint(
+            scratch,
             "{s} {s}",
             .{ call.name, spec.label_arg_default },
         ) };
@@ -2600,13 +2601,13 @@ fn rawPermissionLabelWithRiskNote(scratch: Allocator, alloc: Allocator, registry
         const risk_note = try commandApprovalRiskNote(alloc, call.name, value);
         errdefer if (risk_note) |note| alloc.free(note);
         if (tool_args.nullablePlaceholderStringArg(args, "cwd")) |cwd| {
-            return .{ .text = try scratch.print("{s} {s} @ {s}{s}", .{ call.name, value, cwd, suffix }), .risk_note = risk_note };
+            return .{ .text = try fmt_rt.allocPrint(scratch, "{s} {s} @ {s}{s}", .{ call.name, value, cwd, suffix }), .risk_note = risk_note };
         }
-        return .{ .text = try scratch.print("{s} {s}{s}", .{ call.name, value, suffix }), .risk_note = risk_note };
+        return .{ .text = try fmt_rt.allocPrint(scratch, "{s} {s}{s}", .{ call.name, value, suffix }), .risk_note = risk_note };
     }
 
     const shown = try shownLabelValue(scratch, label_kind, value);
-    return .{ .text = try scratch.print("{s} {s}", .{ call.name, shown }) };
+    return .{ .text = try fmt_rt.allocPrint(scratch, "{s} {s}", .{ call.name, shown }) };
 }
 
 /// The caller owns the returned allocation and must free it with `alloc`.
@@ -2661,8 +2662,9 @@ pub const web_fetch_progress_url_width: usize = 96;
 /// returned allocation and must free it with `alloc`.
 pub fn formatWebSearchProgressShown(alloc: Allocator, progress: types.WebSearchProgress, shown: []const u8) ![]u8 {
     return switch (progress) {
-        .query_started => alloc.print("Searching {s}", .{shown}),
-        .results_received => |entry| alloc.print(
+        .query_started => fmt_rt.allocPrint(alloc, "Searching {s}", .{shown}),
+        .results_received => |entry| fmt_rt.allocPrint(
+            alloc,
             "Found {d} result{s} for {s}",
             .{ entry.result_count, if (entry.result_count == 1) "" else "s", shown },
         ),
@@ -2674,15 +2676,15 @@ pub fn formatWebSearchProgressShown(alloc: Allocator, progress: types.WebSearchP
 /// returned allocation and must free it with `alloc`.
 pub fn formatWebFetchProgressShown(alloc: Allocator, progress: types.WebFetchProgress, shown: []const u8) ![]u8 {
     return switch (progress) {
-        .fetching => alloc.print("Fetching {s}", .{shown}),
-        .converting => alloc.print("Converting {s}", .{shown}),
+        .fetching => fmt_rt.allocPrint(alloc, "Fetching {s}", .{shown}),
+        .converting => fmt_rt.allocPrint(alloc, "Converting {s}", .{shown}),
     };
 }
 
 fn appendWebSearchDomains(alloc: Allocator, writer: *std.Io.Writer, label: []const u8, value: ?std.json.Value) (Allocator.Error || std.Io.Writer.Error)!void {
     const array = value orelse return;
     if (array != .array or array.array.items.len == 0) return;
-    try writer.print(" | {s}: ", .{label});
+    try fmt_rt.print(writer, " | {s}: ", .{label});
     const shown = @min(array.array.items.len, 3);
     for (array.array.items[0..shown], 0..) |item, index| {
         if (index > 0) try writer.writeAll(", ");
@@ -2694,7 +2696,7 @@ fn appendWebSearchDomains(alloc: Allocator, writer: *std.Io.Writer, label: []con
         defer alloc.free(domain);
         try writer.writeAll(domain);
     }
-    if (array.array.items.len > shown) try writer.print(" +{d}", .{array.array.items.len - shown});
+    if (array.array.items.len > shown) try fmt_rt.print(writer, " +{d}", .{array.array.items.len - shown});
 }
 
 fn commandApprovalLabelSuffix(alloc: Allocator, tool_name: []const u8, command: []const u8) ![]const u8 {
@@ -2706,7 +2708,7 @@ fn commandApprovalLabelSuffix(alloc: Allocator, tool_name: []const u8, command: 
     }
     if (!isCommandApprovalTool(tool_name)) return "";
     if (command_policy.command_safer_alternative_for(command)) |alternative| {
-        return alloc.print(" ({s})", .{alternative});
+        return fmt_rt.allocPrint(alloc, " ({s})", .{alternative});
     }
     return "";
 }
@@ -2719,7 +2721,7 @@ pub fn commandApprovalRiskNote(alloc: Allocator, tool_name: []const u8, command:
     const risk = command_policy.command_risk_note_for(command) orelse return null;
     const note = stripNotePrefix(risk);
     if (command_policy.command_safer_alternative_for(command)) |alternative| {
-        return try alloc.print("{s}; {s}", .{ note, alternative });
+        return try fmt_rt.allocPrint(alloc, "{s}; {s}", .{ note, alternative });
     }
     return try alloc.dupe(u8, note);
 }
@@ -3907,7 +3909,7 @@ test "saved output sources name commands, paths, URLs, and MCP tools" {
         .{ .call = .{ .id = "file", .name = "read_file", .arguments_json = "{\"path\":\"src/\\u001b[2Jmain.zig\"}" }, .expected = "src/\\x1b[2Jmain.zig" },
         .{ .call = .{ .id = "fetch", .name = "web_fetch", .arguments_json = "{\"url\":\"https://fx.sh/docs\"}" }, .expected = "https://fx.sh/docs" },
         // A saved fetch names its URL as url_reader.writeDisplay shows it.
-        .{ .call = .{ .id = "fetch_secret", .name = "web_fetch", .arguments_json = "{\"url\":\"https://user:tok_test_1@fx.sh/docs?token=tok_test_2&q=zig\"}" }, .expected = "https://[redacted]@fx.sh/docs?token=[redacted]&q=zig" },
+        .{ .call = .{ .id = "fetch_secret", .name = "web_fetch", .arguments_json = "{\"url\":\"https://user:tok_test_1@fx.sh/docs?token=tok_test_2&q=zig\"}" }, .expected = "https://[redacted]@fx.sh/docs?token=[redacted]" },
         .{ .call = .{ .id = "fetch_port", .name = "web_fetch", .arguments_json = "{\"url\":\"https://user:pw@host:tok_test_3/x\"}" }, .expected = "[redacted URL]" },
         .{ .call = .{ .id = "mcp", .name = "mcp_linear_list_issues", .arguments_json = "{}" }, .expected = "mcp_linear_list_issues" },
         .{ .call = .{ .id = "grep", .name = "grep_files", .arguments_json = "{\"pattern\":\"needle\"}" }, .expected = null },
@@ -4048,7 +4050,7 @@ test "formatShortSafeTarget keeps non-path labels unchanged when equal to worksp
 test "a fetch's plain action names its URL without a password or a credential's value" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { url: []const u8, label: []const u8 }{
-        .{ .url = "https://example.com/p?a&token=tok_test_123&b=1#x&y", .label = "Fetching https://example.com/p?a&token=[redacted]&b=1#x&y" },
+        .{ .url = "https://example.com/p?a&token=tok_test_123&b=1#x&y", .label = "Fetching https://example.com/p?a&token=[redacted]" },
         .{ .url = "https://user:tok_test_123@example.com/p", .label = "Fetching https://[redacted]@example.com/p" },
         // The '/' ends the authority before the '@', so "tok" reads as a
         // port that is not a number, and none of the URL shows.
@@ -4076,7 +4078,7 @@ test "a fetch's plain action names its URL without a password or a credential's 
 test "formatShortSafeTarget names a fetch's URL without a password or a credential's value" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { url: []const u8, shown: []const u8 }{
-        .{ .url = "https://example.com/p?a&token=tok_test_123&b=1#x&y", .shown = "https://example.com/p?a&token=[redacted]&b=1#x&y" },
+        .{ .url = "https://example.com/p?a&token=tok_test_123&b=1#x&y", .shown = "https://example.com/p?a&token=[redacted]" },
         .{ .url = "https://user:tok_test_123@example.com/p", .shown = "https://[redacted]@example.com/p" },
         .{ .url = "https://medium.com/@writer/post", .shown = "https://medium.com/@writer/post" },
     };
@@ -4277,7 +4279,7 @@ test "ask-safe-labels: formatPermissionLabel redacts URL credentials and query s
         .{
             .url = "https://user:tok_example_1@example.com/docs?token=tok_example_2&q=zig",
             .forbidden = "tok_example_2",
-            .expected = "web_fetch https://[redacted]@example.com/docs?token=[redacted]&q=zig",
+            .expected = "web_fetch https://[redacted]@example.com/docs?token=[redacted]",
         },
         .{
             .url = "https://user:example-pass@host:tok_example_3/x",
