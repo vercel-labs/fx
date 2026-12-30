@@ -65,8 +65,8 @@ pub const State = struct {
         ) catch |err| {
             debug_trace.logf(
                 "input",
-                "text edit history dropped reason=allocation_failure operation=backslash_newline error={s}",
-                .{@errorName(err)},
+                "text edit history dropped reason=allocation_failure operation=backslash_newline error={t}",
+                .{err},
             );
             self.history.reset(alloc);
             return .boundary;

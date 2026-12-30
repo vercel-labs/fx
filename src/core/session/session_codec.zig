@@ -1238,6 +1238,29 @@ test "legacy durable tool call without provenance opens and stays untrusted as u
     }
 }
 
+test "legacy saved tool calls with removed for_edit and edit_range open and replay" {
+    const alloc = std.testing.allocator;
+    const legacy =
+        "{\"kind\":\"assistant\",\"user\":{\"text\":\"old\",\"images\":[]},\"assistant\":\"done\"," ++
+        "\"execution\":{\"schema_version\":1,\"tool_steps\":[{\"assistant\":null," ++
+        "\"tool_calls\":[" ++
+        "{\"id\":\"r1\",\"name\":\"read_file\",\"arguments_json\":\"{\\\"path\\\":\\\"a.txt\\\",\\\"start_line\\\":1,\\\"line_count\\\":1,\\\"for_edit\\\":true}\",\"provider_result\":null}," ++
+        "{\"id\":\"e1\",\"name\":\"edit_file\",\"arguments_json\":\"{\\\"path\\\":\\\"a.txt\\\",\\\"old_string\\\":\\\"a\\\",\\\"edit_range\\\":\\\"v1:1:1:00\\\",\\\"new_string\\\":\\\"b\\\"}\",\"provider_result\":null}" ++
+        "],\"tool_results\":[" ++
+        "{\"tool_call_id\":\"r1\",\"tool_name\":\"read_file\",\"status\":\"success\",\"output\":\"<path>a.txt</path>\\n<content>\\n1\\ta\\n</content>\\n<edit_range>v1:1:1:00</edit_range>\",\"output_handle\":null,\"preview\":null,\"output_bytes\":78,\"stored_output_bytes\":78,\"truncated\":false,\"provider_native\":false,\"created_at_ms\":1}," ++
+        "{\"tool_call_id\":\"e1\",\"tool_name\":\"edit_file\",\"status\":\"success\",\"output\":\"Edited a.txt\",\"output_handle\":null,\"preview\":null,\"output_bytes\":12,\"stored_output_bytes\":12,\"truncated\":false,\"provider_native\":false,\"created_at_ms\":2}" ++
+        "]}],\"files\":[]}}";
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, legacy, .{});
+    defer parsed.deinit();
+    const turn = try parseHistoryTurn(alloc, parsed.value);
+    defer session.freeHistoryTurn(alloc, turn);
+    var messages: std.ArrayList(types.ChatMessage) = .empty;
+    defer messages.deinit(alloc);
+    try session.appendExecutionMemoryChatMessages(alloc, &messages, turn.assistant.execution);
+    try std.testing.expectEqual(@as(usize, 2), turn.assistant.execution.tool_steps[0].tool_calls.len);
+    try std.testing.expect(messages.items.len >= 3);
+}
+
 test "durable tool call rejects invalid provenance values without leaking" {
     const alloc = std.testing.allocator;
     const bad_values = [_][]const u8{ "null", "true", "false", "0", "\"\"", "\"unknown\"", "\"FX_LOCAL\"", "[102,120]", "{}" };
@@ -2285,6 +2308,14 @@ fn parseHistoryTurnWithImageBlobs(
     return parseHistoryTurnWithImages(alloc, value, .{ .blobs = image_blobs });
 }
 
+inline fn failHistoryTurn(err: anytype) @TypeOf(err)!session.HistoryTurn {
+    return @errorCast(failHistoryTurnDynamic(err));
+}
+
+noinline fn failHistoryTurnDynamic(err: anyerror) anyerror!session.HistoryTurn {
+    return err;
+}
+
 /// Like `parseHistoryTurn`, but reads the image bytes a libfx journal or
 /// checkpoint keeps outside each image from `sources`.
 pub fn parseHistoryTurnWithImages(
@@ -2300,7 +2331,7 @@ pub fn parseHistoryTurnWithImages(
         const has_permission_feedback = raw_object.get("permission_feedback") != null;
         const has_feedback_completeness = raw_object.get("permission_feedback_complete") != null;
         if (has_permission_feedback != has_feedback_completeness) {
-            return error.InvalidSessionFormat;
+            return failHistoryTurn(error.InvalidSessionFormat);
         }
         const object = if (has_feedback_completeness)
             try exactObject(value, &.{ "kind", "summary", "removed_turn_count", "compaction_count", "root_user_messages", "root_user_messages_complete", "permission_feedback", "permission_feedback_complete" })
@@ -2315,14 +2346,14 @@ pub fn parseHistoryTurnWithImages(
         if (has_root_user_messages) {
             const root_user_messages = try parseDurableBytesArray(
                 alloc,
-                object.get("root_user_messages") orelse return error.InvalidSessionFormat,
+                object.get("root_user_messages") orelse return failHistoryTurn(error.InvalidSessionFormat),
             );
             types.freeCompletedToolNames(alloc, root_user_messages);
         }
         const permission_feedback: [][]u8 = if (has_permission_feedback)
             try parseDurableBytesArray(
                 alloc,
-                object.get("permission_feedback") orelse return error.InvalidSessionFormat,
+                object.get("permission_feedback") orelse return failHistoryTurn(error.InvalidSessionFormat),
             )
         else
             &.{};
@@ -2341,11 +2372,11 @@ pub fn parseHistoryTurnWithImages(
     if (std.mem.eql(u8, kind, "assistant")) {
         const shape = try exactVariantObject(value, &.{ "kind", "user", "assistant", "execution" }, &.{ "kind", "user", "assistant", "execution", "provider_replay" });
         const object = shape.object;
-        const user = try parseUserTurn(alloc, object.get("user") orelse return error.InvalidSessionFormat, sources);
+        const user = try parseUserTurn(alloc, object.get("user") orelse return failHistoryTurn(error.InvalidSessionFormat), sources);
         errdefer session.freeUserTurn(alloc, user);
         const assistant = try parseRequiredDurableBytes(alloc, object, "assistant");
         errdefer mem_utils.free(alloc, assistant);
-        const execution = try parseExecutionMemoryWith(alloc, object.get("execution") orelse return error.InvalidSessionFormat, sources);
+        const execution = try parseExecutionMemoryWith(alloc, object.get("execution") orelse return failHistoryTurn(error.InvalidSessionFormat), sources);
         errdefer session.freeExecutionMemory(alloc, execution);
         const replay = try parseProviderReplay(alloc, object.get("provider_replay") orelse .null);
         return .{ .assistant = .{
@@ -2362,24 +2393,24 @@ pub fn parseHistoryTurnWithImages(
             &.{ "kind", "user", "log_path", "expect_url", "url", "background_record_id", "assistant", "execution" },
         );
         const object = shape.object;
-        const user = try parseUserTurn(alloc, object.get("user") orelse return error.InvalidSessionFormat, sources);
+        const user = try parseUserTurn(alloc, object.get("user") orelse return failHistoryTurn(error.InvalidSessionFormat), sources);
         errdefer session.freeUserTurn(alloc, user);
         const legacy_assistant = if (shape.extended)
-            try parseOptionalDurableBytes(alloc, object.get("assistant") orelse return error.InvalidSessionFormat)
+            try parseOptionalDurableBytes(alloc, object.get("assistant") orelse return failHistoryTurn(error.InvalidSessionFormat))
         else
             null;
         defer if (legacy_assistant) |owned| mem_utils.free(alloc, owned);
         const execution = if (shape.extended)
-            try parseExecutionMemoryWith(alloc, object.get("execution") orelse return error.InvalidSessionFormat, sources)
+            try parseExecutionMemoryWith(alloc, object.get("execution") orelse return failHistoryTurn(error.InvalidSessionFormat), sources)
         else
             session.ExecutionMemory{};
         errdefer session.freeExecutionMemory(alloc, execution);
         const log_path = try parseRequiredDurableBytes(alloc, object, "log_path");
         defer mem_utils.free(alloc, log_path);
-        const url = try parseOptionalDurableBytes(alloc, object.get("url") orelse return error.InvalidSessionFormat);
+        const url = try parseOptionalDurableBytes(alloc, object.get("url") orelse return failHistoryTurn(error.InvalidSessionFormat));
         defer if (url) |owned| mem_utils.free(alloc, owned);
         _ = try requireBool(object, "expect_url");
-        _ = try parseOptionalIdentifier(object.get("background_record_id") orelse return error.InvalidSessionFormat);
+        _ = try parseOptionalIdentifier(object.get("background_record_id") orelse return failHistoryTurn(error.InvalidSessionFormat));
         const assistant = try formatLegacyBackgroundAssistant(
             alloc,
             legacy_assistant,
@@ -2406,15 +2437,15 @@ pub fn parseHistoryTurnWithImages(
             has_cancellation_origin,
             source.get("steering_handoff") != null,
         );
-        const user = try parseUserTurn(alloc, object.get("user") orelse return error.InvalidSessionFormat, sources);
+        const user = try parseUserTurn(alloc, object.get("user") orelse return failHistoryTurn(error.InvalidSessionFormat), sources);
         errdefer session.freeUserTurn(alloc, user);
-        const assistant = try parseOptionalDurableBytes(alloc, object.get("assistant") orelse return error.InvalidSessionFormat);
+        const assistant = try parseOptionalDurableBytes(alloc, object.get("assistant") orelse return failHistoryTurn(error.InvalidSessionFormat));
         errdefer if (assistant) |owned| mem_utils.free(alloc, owned);
-        const tool_call = try parseOptionalToolCall(alloc, object.get("tool_call") orelse return error.InvalidSessionFormat);
+        const tool_call = try parseOptionalToolCall(alloc, object.get("tool_call") orelse return failHistoryTurn(error.InvalidSessionFormat));
         errdefer if (tool_call) |call| session.freeToolCall(alloc, call);
         const completed_tool_names = try parseDurableBytesArray(
             alloc,
-            object.get("completed_tool_names") orelse return error.InvalidSessionFormat,
+            object.get("completed_tool_names") orelse return failHistoryTurn(error.InvalidSessionFormat),
         );
         errdefer session.freeCompletedToolNames(alloc, completed_tool_names);
         const terminal_reason = if (has_terminal_reason)
@@ -2422,21 +2453,21 @@ pub fn parseHistoryTurnWithImages(
         else
             types.InterruptedTerminalReason.cancelled;
         const steering_handoff = object.get("steering_handoff") != null and try requireBool(object, "steering_handoff");
-        if (steering_handoff and (terminal_reason != .cancelled or tool_call != null)) return error.InvalidSessionFormat;
+        if (steering_handoff and (terminal_reason != .cancelled or tool_call != null)) return failHistoryTurn(error.InvalidSessionFormat);
         const cancellation_origin: types.CancellationOrigin = if (has_cancellation_origin)
             std.meta.stringToEnum(types.CancellationOrigin, try requireString(object, "cancellation_origin")) orelse
-                return error.InvalidSessionFormat
+                return failHistoryTurn(error.InvalidSessionFormat)
         else
             .turn;
         const execution = if (has_execution)
-            try parseExecutionMemoryWith(alloc, object.get("execution") orelse return error.InvalidSessionFormat, sources)
+            try parseExecutionMemoryWith(alloc, object.get("execution") orelse return failHistoryTurn(error.InvalidSessionFormat), sources)
         else
             session.ExecutionMemory{};
         errdefer session.freeExecutionMemory(alloc, execution);
         const cancelled_command = if (has_presentation)
             try parseCancelledCommandPresentation(
                 alloc,
-                object.get("cancelled_command") orelse return error.InvalidSessionFormat,
+                object.get("cancelled_command") orelse return failHistoryTurn(error.InvalidSessionFormat),
             )
         else
             null;
@@ -2448,7 +2479,7 @@ pub fn parseHistoryTurnWithImages(
                 tool_call == null or
                 !try isCapturedCommandToolCall(alloc, tool_call.?)))
         {
-            return error.InvalidSessionFormat;
+            return failHistoryTurn(error.InvalidSessionFormat);
         }
         return .{ .interrupted = .{
             .user = user,
@@ -2462,7 +2493,7 @@ pub fn parseHistoryTurnWithImages(
             .steering_handoff = steering_handoff,
         } };
     }
-    return error.InvalidSessionFormat;
+    return failHistoryTurn(error.InvalidSessionFormat);
 }
 
 fn isCapturedCommandToolCall(alloc: Allocator, call: types.ToolCall) !bool {
@@ -2988,6 +3019,14 @@ pub fn parseRecoveryCheckpoint(alloc: Allocator, value: std.json.Value) !Recover
     return parseRecoveryCheckpointWithImages(alloc, value, .{});
 }
 
+inline fn failRecoveryCheckpoint(err: anytype) @TypeOf(err)!RecoveryCheckpoint {
+    return @errorCast(failRecoveryCheckpointDynamic(err));
+}
+
+noinline fn failRecoveryCheckpointDynamic(err: anyerror) anyerror!RecoveryCheckpoint {
+    return err;
+}
+
 /// Like `parseRecoveryCheckpoint`, but reads the image bytes a libfx journal
 /// keeps outside each image from `sources`.
 pub fn parseRecoveryCheckpointWithImages(alloc: Allocator, value: std.json.Value, sources: ImageSources) !RecoveryCheckpoint {
@@ -2997,7 +3036,7 @@ pub fn parseRecoveryCheckpointWithImages(alloc: Allocator, value: std.json.Value
     const object = if (legacy_route) legacy: {
         try validate_legacy_recovery_route(raw_object.get("route_identity").?, version);
         const delivery = try requireString(raw_object, "delivery");
-        if (!std.mem.eql(u8, delivery, "possibly_sent") and !std.mem.eql(u8, delivery, "definitely_unsent")) return error.InvalidDurableField;
+        if (!std.mem.eql(u8, delivery, "possibly_sent") and !std.mem.eql(u8, delivery, "definitely_unsent")) return failRecoveryCheckpoint(error.InvalidDurableField);
         break :legacy try exactObject(value, &.{
             "version",                    "route_identity",          "delivery",   "turn_id",     "user",                "assistant_source", "execution",
             "cause",                      "action",                  "tool_state", "route_model", "requested_fast_mode", "fast_mode",        "max_provider_attempts",
@@ -3027,35 +3066,35 @@ pub fn parseRecoveryCheckpointWithImages(alloc: Allocator, value: std.json.Value
                 "cause",     "action",                "tool_state",                 "authority",               "requested_fast_mode",
                 "fast_mode", "max_provider_attempts", "consumed_provider_attempts", "outstanding_reservation",
             }),
-        else => return error.InvalidDurableField,
+        else => return failRecoveryCheckpoint(error.InvalidDurableField),
     };
-    const user = try parseUserTurn(alloc, object.get("user") orelse return error.InvalidSessionFormat, sources);
+    const user = try parseUserTurn(alloc, object.get("user") orelse return failRecoveryCheckpoint(error.InvalidSessionFormat), sources);
     errdefer session.freeUserTurn(alloc, user);
-    const assistant_source = try parseDurableBytes(alloc, object.get("assistant_source") orelse return error.InvalidSessionFormat);
+    const assistant_source = try parseDurableBytes(alloc, object.get("assistant_source") orelse return failRecoveryCheckpoint(error.InvalidSessionFormat));
     errdefer alloc.free(assistant_source);
-    const execution = try parseExecutionMemoryWith(alloc, object.get("execution") orelse return error.InvalidSessionFormat, sources);
+    const execution = try parseExecutionMemoryWith(alloc, object.get("execution") orelse return failRecoveryCheckpoint(error.InvalidSessionFormat), sources);
     errdefer session.freeExecutionMemory(alloc, execution);
     const authority = if (legacy_route) TurnAuthority{
         .provider = .gateway,
-        .model = try parseDurableBytes(alloc, object.get("route_model") orelse return error.InvalidSessionFormat),
+        .model = try parseDurableBytes(alloc, object.get("route_model") orelse return failRecoveryCheckpoint(error.InvalidSessionFormat)),
     } else if (version == 1) legacy: {
-        const model = try parseDurableBytes(alloc, object.get("route_model") orelse return error.InvalidSessionFormat);
+        const model = try parseDurableBytes(alloc, object.get("route_model") orelse return failRecoveryCheckpoint(error.InvalidSessionFormat));
         break :legacy TurnAuthority{
             .provider = if (object.get("route_provider")) |provider_value| blk: {
-                if (provider_value != .string) return error.InvalidDurableField;
-                break :blk model_provider.parse(provider_value.string) orelse return error.InvalidDurableField;
+                if (provider_value != .string) return failRecoveryCheckpoint(error.InvalidDurableField);
+                break :blk model_provider.parse(provider_value.string) orelse return failRecoveryCheckpoint(error.InvalidDurableField);
             } else .gateway,
             .model = model,
         };
-    } else try parseTurnAuthority(alloc, object.get("authority") orelse return error.InvalidSessionFormat);
+    } else try parseTurnAuthority(alloc, object.get("authority") orelse return failRecoveryCheckpoint(error.InvalidSessionFormat));
     errdefer {
         var owned_authority = authority;
         owned_authority.deinit(alloc);
     }
     const max_provider_attempts = std.math.cast(usize, try requireU64(object, "max_provider_attempts")) orelse
-        return error.InvalidDurableField;
+        return failRecoveryCheckpoint(error.InvalidDurableField);
     const consumed_provider_attempts = std.math.cast(usize, try requireU64(object, "consumed_provider_attempts")) orelse
-        return error.InvalidDurableField;
+        return failRecoveryCheckpoint(error.InvalidDurableField);
     return .{
         .version = 2,
         .disposition = if (legacy_route) .history_only else .continuable,
@@ -3064,11 +3103,11 @@ pub fn parseRecoveryCheckpointWithImages(alloc: Allocator, value: std.json.Value
         .assistant_source = assistant_source,
         .execution = execution,
         .cause = recoveryCauseFromText(try requireString(object, "cause")) orelse
-            return error.InvalidDurableField,
+            return failRecoveryCheckpoint(error.InvalidDurableField),
         .action = std.meta.stringToEnum(types.ModelRecoveryAction, try requireString(object, "action")) orelse
-            return error.InvalidDurableField,
+            return failRecoveryCheckpoint(error.InvalidDurableField),
         .tool_state = std.meta.stringToEnum(RecoveryToolState, try requireString(object, "tool_state")) orelse
-            return error.InvalidDurableField,
+            return failRecoveryCheckpoint(error.InvalidDurableField),
         .authority = authority,
         .requested_fast_mode = try requireBool(object, "requested_fast_mode"),
         .fast_mode = try requireBool(object, "fast_mode"),
@@ -4077,6 +4116,7 @@ fn validateInlineImageBytes(bytes: []const u8, media_type: []const u8) !void {
 
 /// Parses persisted execution memory, reading named tool images from `sources`.
 fn parseExecutionMemoryWith(alloc: Allocator, value: std.json.Value, sources: ImageSources) !session.ExecutionMemory {
+    @branchHint(.cold);
     const source = try requireObject(value);
     const schema_version = try requireU64(source, "schema_version");
     const object = switch (schema_version) {

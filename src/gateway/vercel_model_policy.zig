@@ -76,7 +76,7 @@ pub const OpenAITextMetadata = enum { keep, strip };
 pub const CapturedProvider = enum { absent, openai, other_or_malformed };
 const GatewayProviderTarget = enum { unrestricted, only_openai, only_other };
 
-fn isOpenAIServedGatewayModel(model: []const u8) bool {
+pub fn isOpenAIServedGatewayModel(model: []const u8) bool {
     const prefix = "openai/";
     if (!std.mem.startsWith(u8, model, prefix)) return false;
     const rest = model[prefix.len..];

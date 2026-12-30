@@ -26,17 +26,21 @@ pub const unusable_file_text = "SSL_CERT_FILE is set but could not be read or ha
 /// The words every surface shows for `error.CertificateBundleLoadFailure`.
 pub const load_failed_text = "couldn't load trusted certificates";
 
+/// The words every surface shows for `error.TlsCertificateKeyUsageNotAllowed`.
+pub const cert_key_usage_text = "the server's certificate does not allow digital signatures";
+
 /// The system-store scan that `load` runs. `Bundle.rescan` in production.
 const Scan = *const fn (*Bundle, std.mem.Allocator, std.Io, std.Io.Timestamp) Bundle.RescanError!void;
 
 const cache_ttl_ms: i64 = 6 * std.time.ms_per_hour;
 /// Process-long allocator for the cached immutable root bundle so clients
 /// backed by `std.testing.allocator` or `secret.Wiping` keep independent
-/// ownership, while single-threaded and WASM targets avoid `smp_allocator`.
-const cache_allocator: std.mem.Allocator = if (builtin.single_threaded or builtin.target.cpu.arch.isWasm())
-    std.heap.page_allocator
+/// ownership, using `c_allocator` on non-WASM libc builds and `page_allocator`
+/// otherwise.
+const cache_allocator: std.mem.Allocator = if (builtin.link_libc and !builtin.target.cpu.arch.isWasm())
+    std.heap.c_allocator
 else
-    std.heap.smp_allocator;
+    std.heap.page_allocator;
 
 const CertFileStat = struct {
     inode: std.Io.File.INode,
