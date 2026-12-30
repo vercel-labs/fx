@@ -220,7 +220,13 @@ async function resolveNativeBackend(nativeAddon) {
   if (nativeAddon !== undefined) {
     return loadAndValidateNativeCandidate(nativeAddon, await nativeArtifactMissing(nativeAddon));
   }
-  nativeBackendPromise ??= discoverNativeBackend();
+  if (!nativeBackendPromise) {
+    const pending = discoverNativeBackend().catch((error) => {
+      if (nativeBackendPromise === pending) nativeBackendPromise = null;
+      throw error;
+    });
+    nativeBackendPromise = pending;
+  }
   return nativeBackendPromise;
 }
 
@@ -469,12 +475,12 @@ function createNativeCoreRuntime(addon, options) {
     void aborted.catch(() => {});
     const wait = task => Promise.race([task, aborted]);
     try {
-      const responseTask = Promise.resolve().then(() => (options.fetch ?? globalThis.fetch)(request.url, {
-        method: request.method,
-        headers: new Headers(JSON.parse(request.headers).map(({ name, value }) => [name, value])),
-        body: body.length ? body : undefined,
-        signal: controller.signal,
-      })).then(response => {
+      const responseTask = Promise.resolve().then(() => {
+        if (controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
+        const headers = new Headers(JSON.parse(request.headers).map(({ name, value }) => [name, value]));
+        const init = { method: request.method, headers, body: body.length ? body : undefined, signal: controller.signal };
+        return (options.fetch ?? globalThis.fetch)(request.url, init);
+      }).then(response => {
         if (controller.signal.aborted) {
           void response.body?.cancel().catch(() => {});
           throw new DOMException("Aborted", "AbortError");
@@ -658,6 +664,8 @@ async function createWithFallback(surface, nativeMethod, options) {
         nativeError = error;
         if (backend === "native" || error?.code === "LIBFX_MODEL_UNSUPPORTED_FAST" ||
           error?.code === "LIBFX_MODEL_UNSUPPORTED_EFFORT" ||
+          error?.code === "LIBFX_MODEL_UNSUPPORTED_ULTRAFAST" ||
+          error?.code === "LIBFX_INVALID_ARGUMENT" ||
           typeof error?.code === "string" && error.code.startsWith("LIBFX_MODEL_METADATA_")) throw error;
       }
     }

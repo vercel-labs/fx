@@ -23373,6 +23373,87 @@ test "oversized rejected tool arguments: write_file over cap uses bounded placeh
     }
 }
 
+test "running tool calls omit blocked and provider-executed siblings in a concurrent batch" {
+    const alloc = std.testing.allocator;
+    const Recorded = struct {
+        var ids: [8][]u8 = undefined;
+        var len: usize = 0;
+        var executed_ok: bool = false;
+
+        fn reset() void {
+            for (ids[0..len]) |id| alloc.free(id);
+            len = 0;
+            executed_ok = false;
+        }
+
+        fn observe(progress: runtime_deps.TurnProgress) !void {
+            for (progress.running_calls) |call| {
+                ids[len] = try alloc.dupe(u8, call.id);
+                len += 1;
+            }
+        }
+
+        fn run(_: *anyopaque, req: ToolExecutionRequest) anyerror!ToolExecutionResult {
+            if (std.mem.eql(u8, req.call.id, "call_ok")) {
+                try std.testing.expectEqual(@as(usize, 1), len);
+                try std.testing.expectEqualStrings("call_ok", ids[0]);
+                executed_ok = true;
+            }
+            return .{ .model_output = "ok" };
+        }
+    };
+    defer Recorded.reset();
+
+    {
+        Recorded.reset();
+        const calls = [_]ToolCall{
+            .{ .id = "call_bad", .name = "read_file", .arguments_json = "{}", .argument_integrity = .malformed_json },
+            .{ .id = "call_ok", .name = "read_file", .arguments_json = "{\"path\":\"ok.txt\"}" },
+        };
+        const completions = [_]FakeCompletion{
+            .{ .tool_calls = &calls },
+            .{ .content = "Done." },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_session_log = true;
+        hooks.on_turn_piece = Recorded.observe;
+        var dummy: u8 = 0;
+        hooks.execute_delegate = .{ .ctx = &dummy, .run = Recorded.run };
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try std.testing.expect(Recorded.executed_ok);
+        try std.testing.expectEqual(@as(usize, 1), Recorded.len);
+        try std.testing.expectEqualStrings("call_ok", Recorded.ids[0]);
+    }
+    {
+        Recorded.reset();
+        const calls = [_]ToolCall{
+            .{ .id = "call_prov", .name = "provider_tool", .arguments_json = "{}", .provenance = .provider_executed, .provider_result = "{}" },
+            .{ .id = "call_ok", .name = "read_file", .arguments_json = "{\"path\":\"ok.txt\"}" },
+        };
+        const completions = [_]FakeCompletion{
+            .{ .tool_calls = &calls },
+            .{ .content = "Done." },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_session_log = true;
+        hooks.on_turn_piece = Recorded.observe;
+        var dummy: u8 = 0;
+        hooks.execute_delegate = .{ .ctx = &dummy, .run = Recorded.run };
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try std.testing.expect(Recorded.executed_ok);
+        try std.testing.expectEqual(@as(usize, 1), Recorded.len);
+        try std.testing.expectEqualStrings("call_ok", Recorded.ids[0]);
+    }
+}
+
 test "oversized rejected tool arguments: edit_file over cap replaces new_string and old_string arguments" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
