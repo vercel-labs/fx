@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checkpointEntry, createDurableAgentFactory, extendLogView, foldSessionLog, handoffEntries, memory, messageEntries, wakeHandler } from "../durable.js";
 import { world } from "../durable/world.mjs";
+import { holdWrites } from "./hold-writes.mjs";
 import { burstHarness, burstWord, slowChunkWrites, watchStreamWrites } from "./ui-order-fixtures.mjs";
 
 const durabilityKind = process.argv[2] || "memory";
@@ -6435,6 +6436,648 @@ test("two retries of a turn that ended in an error read its message whole", asyn
     await agent.close();
   }
 });
+
+// Terminal entry fencing: stale workers, legacy logs without anchors,
+// in-band sequential writes, and mixed-version head agreement.
+{
+  const internalsOf = (agent) => agent[Symbol.for("libfx.durableInternals")];
+  let runSeq = 0;
+  const newRunId = () => {
+    const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let time = "";
+    for (let rest = Date.now(), i = 0; i < 10; i += 1, rest = Math.floor(rest / 32)) time = alphabet[rest % 32] + time;
+    return `wrun_${time}0000000000${String(++runSeq).padStart(6, "0")}`;
+  };
+  const waitUntil = async (done, what, limitMs = 5000) => {
+    const end = Date.now() + limitMs;
+    while (!(await done())) {
+      assert.ok(Date.now() < end, `timed out waiting for ${what}`);
+      await sleep(5);
+    }
+  };
+  const mulberry32 = (seed) => {
+    let state = seed >>> 0;
+    return () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  };
+  const runStaleTerminalScenario = async (makeDurability, scenario, { rejectsBeforeLanding }) => {
+    let gate = null;
+    let atGate = null;
+    const reached = new Promise((resolve) => { atGate = resolve; });
+    const released = new Promise((resolve) => { gate = resolve; });
+    let holdTarget = false;
+    const targetKind = scenario === "open-fail" ? "failed"
+      : scenario.startsWith("ended-") ? "ended"
+      : scenario === "halted-pending" ? "ended"
+      : "stopped";
+    const [durability, writes] = holdWrites(
+      await makeDurability(),
+      (entry) => holdTarget && entry.k === targetKind,
+    );
+    const factory = createDurableAgentFactory({
+      harness: () => ({
+        async open() {
+          const hasOpen = scenario === "resume-throw" || scenario === "halted-pending";
+          if (scenario === "open-fail") {
+            atGate();
+            await released;
+            throw new Error("cannot open engine");
+          }
+          return {
+            openTurn: hasOpen ? { id: "m1" } : null,
+            resume() {
+              if (scenario === "resume-throw") {
+                throw new Error("resume threw");
+              }
+              return null;
+            },
+            prompt(_input, { turnId }) {
+              if (scenario === "prompt-throw") {
+                throw new Error("prompt threw");
+              }
+              if (scenario === "ended-refused") {
+                return scriptedTurn(async () => ({ stopReason: "refused" }), () => {});
+              }
+              if (scenario === "harness-stopped") {
+                return scriptedTurn(async () => {
+                  atGate();
+                  await released;
+                  throw harnessStopped(`engine died on ${turnId}`);
+                }, () => {});
+              }
+              return scriptedTurn(async () => ({ stopReason: "end_turn" }), () => {});
+            },
+            settled: async () => {},
+            saveCheckpoint: async () => {},
+            exportCheckpoint: async () => new Uint8Array(),
+            close: async () => {},
+          };
+        },
+      }),
+      defaultDurability: async () => memory(),
+      name: "createTerminalFenceAgent",
+    });
+    const events = [];
+    const agent = factory({ durability, onEvent: (event) => events.push(event) });
+    const sessionId = newRunId();
+    try {
+      const other = await internalsOf(agent).openLog(sessionId);
+      const seed = { k: "input", key: "prompt:m1", type: "prompt", messageId: "m1", agent: "default", input: "hello" };
+      await other.append(seed);
+      let trigger = { sessionId, type: "prompt", messageId: "m1" };
+      if (scenario === "ended-cancelled") {
+        await other.append({ k: "input", key: "cancel:c1", type: "cancel", messageId: "c1", target: "m1", agent: "default" });
+        holdTarget = true;
+      } else if (scenario === "ended-refused" || scenario === "prompt-throw" || scenario === "resume-throw") {
+        holdTarget = true;
+      } else if (scenario === "halted-pending") {
+        // Seed an open turn stopped enough times to halt the session, plus a waiting prompt m2.
+        const l0 = await other.append({ k: "lease", a: null, holder: "wkr_0", epoch: 1, expiresAt: 1, pid: 0, host: "old" });
+        const r0 = await other.append({ k: "record", a: l0, key: "r0", data: "e30=", marks: [{ start: "m1" }] });
+        for (let i = 0; i < 6; i += 1) await other.append({ k: "stopped", messageId: "m1" });
+        await other.append({ k: "failed", messageId: "m1", error: { name: "Error", message: "already failed" } });
+        await other.append({ k: "release", a: r0, holder: "wkr_0" });
+        await other.append({ k: "input", key: "prompt:m2", type: "prompt", messageId: "m2", agent: "default", input: "waiting" });
+        trigger = { sessionId, type: "prompt", messageId: "m2" };
+        holdTarget = true;
+      }
+      if (scenario === "resume-throw") {
+        const l0 = await other.append({ k: "lease", a: null, holder: "wkr_0", epoch: 1, expiresAt: 1, pid: 0, host: "old" });
+        const r0 = await other.append({ k: "record", a: l0, key: "r0", data: "e30=", marks: [{ start: "m1" }] });
+        await other.append({ k: "release", a: r0, holder: "wkr_0" });
+      }
+      const delivery = internalsOf(agent).deliver(trigger);
+      // Wait for Worker A's lease to land, then pause it right before its terminal write.
+      await waitUntil(async () => {
+        const lease = await internalsOf(agent).lastLease(sessionId);
+        return lease !== null && lease.holder !== "wkr_0";
+      }, `${scenario}: worker A claim`);
+      if (holdTarget) await writes.next();
+      else await reached;
+      const before = foldSessionLog(await other.read());
+      const aHolder = before.lastLease.holder;
+      assert.ok(aHolder && aHolder !== "wkr_0", `${scenario}: worker A holds lease`);
+      const bLease = await other.append({
+        k: "lease",
+        a: before.head,
+        holder: "wkr_b",
+        epoch: before.lastEpoch + 1,
+        expiresAt: Date.now() + 60_000,
+        pid: 2,
+        host: "other",
+      });
+      if (scenario === "open-fail" || scenario === "prompt-throw" || scenario === "harness-stopped") {
+        await other.append({ k: "record", a: bLease, key: "b:start", data: "e30=", marks: [{ start: "m1" }] });
+      }
+      if (holdTarget) {
+        holdTarget = false;
+        writes.release();
+      } else {
+        gate();
+      }
+      const outcome = await delivery;
+      assert.equal(outcome, undefined, `${scenario}: fenced worker acknowledges and stops`);
+      await untilIdle(agent);
+      const types = events.map((event) => event.type);
+      assert.ok(types.includes("session.fenced"), `${scenario}: expected session.fenced, got ${JSON.stringify(types)}`);
+      assert.ok(!types.includes("session.error"), `${scenario}: stale worker must not emit session.error, got ${JSON.stringify(events)}`);
+      const uiLines = await readLines(agent.session(sessionId).stream(0), 20, 80);
+      assert.equal(uiLines.filter((line) => line.type === "turn_end").length, 0, `${scenario}: stale worker emitted turn_end: ${JSON.stringify(uiLines)}`);
+      const raw = await other.read();
+      const after = foldSessionLog(raw);
+      assert.equal(after.lastLease?.holder, "wkr_b", `${scenario}: stale worker must not release worker B's lease`);
+      if (scenario === "open-fail") {
+        assert.equal(after.openFailed, false, `${scenario}: stale failed must not mark live openTurn failed`);
+        assert.equal(after.failed.has("m1"), false, `${scenario}: stale failed must not populate failed map`);
+      } else if (scenario === "ended-cancelled" || scenario === "ended-refused") {
+        assert.deepEqual(after.pending.map((item) => item.messageId), ["m1"], `${scenario}: stale ended must not consume pending m1`);
+      } else if (scenario === "halted-pending") {
+        assert.deepEqual(after.pending.map((item) => item.messageId), ["m2"], `${scenario}: stale ended must not consume pending m2`);
+      } else {
+        assert.equal(after.stops.get("m1") ?? 0, 0, `${scenario}: stale stopped must not inflate stops`);
+      }
+      if (rejectsBeforeLanding) {
+        const afterB = raw.filter((item) => Number(item.cursor) > Number(bLease)).map((item) => item.entry.k);
+        assert.equal(afterB.includes(targetKind), false, `${scenario}: refused ${targetKind} must not land after worker B's lease (${JSON.stringify(afterB)})`);
+      }
+    } finally {
+      writes.release();
+      gate?.();
+      await agent.close();
+    }
+  };
+
+  if (durabilityKind === "memory") {
+    test("terminal entry fencing: stale worker failed, ended, and stopped writes are rejected on memory without corrupting live state", async () => {
+      for (const scenario of ["open-fail", "ended-cancelled", "ended-refused", "halted-pending", "harness-stopped", "prompt-throw", "resume-throw"]) {
+        await runStaleTerminalScenario(async () => memory(), scenario, { rejectsBeforeLanding: true });
+      }
+    });
+
+    test("terminal entry fencing: memory append checks anchor without advancing head and keeps legacy anchorless entries", async () => {
+      const durability = memory();
+      const agent = createAgent({ durability });
+      try {
+        const log = await internalsOf(agent).openLog("ses-term-mem-direct");
+        const h1 = await log.append({ k: "lease", a: null, holder: "w1", epoch: 1, expiresAt: Date.now() + 60_000 });
+        await log.append({ k: "failed", a: h1, messageId: "m1", error: { name: "Error", message: "boom" } });
+        await log.append({ k: "ended", a: h1, messageId: "m2" });
+        await log.append({ k: "stopped", a: h1, messageId: "m3" });
+        // Legacy anchorless entry still accepted without moving head.
+        await log.append({ k: "stopped", messageId: "m3" });
+        const h2 = await log.append({ k: "lease", a: h1, holder: "w2", epoch: 2, expiresAt: Date.now() + 60_000 });
+        for (const k of ["failed", "ended", "stopped"]) {
+          await assert.rejects(log.append({ k, a: h1, messageId: `stale-${k}` }), (error) => error.code === "FX_FENCED");
+        }
+        const entries = await log.read();
+        assert.equal(entries.some(({ entry }) => entry.messageId?.startsWith("stale-")), false, "rejected entries never land");
+        const folded = foldSessionLog(entries);
+        assert.equal(folded.head, h2);
+        assert.equal(folded.failed.has("m1"), true);
+        assert.equal(folded.taken("m2"), true);
+        assert.equal(folded.stops.get("m3"), 2);
+      } finally {
+        await agent.close();
+      }
+    });
+
+    test("terminal entry fencing: legacy 0.0.21 logs without anchors are preserved and a new prompt continues cleanly", async () => {
+      const saved = [
+        { k: "input", key: "prompt:old-fail", type: "prompt", messageId: "old-fail", agent: "default", input: "a" },
+        { k: "input", key: "prompt:old-end", type: "prompt", messageId: "old-end", agent: "default", input: "b" },
+        { k: "input", key: "prompt:old-stop", type: "prompt", messageId: "old-stop", agent: "default", input: "c" },
+        { k: "input", key: "prompt:old-ok", type: "prompt", messageId: "old-ok", agent: "default", input: "d" },
+        { k: "lease", a: null, holder: "w_old_1", epoch: 1, expiresAt: 1 },
+        // Legacy entries between two leases (no `a` field).
+        { k: "failed", messageId: "old-fail", error: { name: "Error", message: "legacy fail" } },
+        { k: "ended", messageId: "old-end" },
+        { k: "stopped", messageId: "old-stop" },
+        { k: "lease", a: "5", holder: "w_old_2", epoch: 2, expiresAt: 1 },
+        { k: "record", a: "9", key: "rec-ok", data: "e30=", marks: [{ start: "old-ok" }, { end: true }] },
+        // Legacy entries at the tail (no `a` field).
+        { k: "stopped", messageId: "old-stop" },
+        { k: "failed", messageId: "tail-fail", error: { name: "Error", message: "tail" } },
+        { k: "ended", messageId: "tail-end" },
+        // Stale anchored entries after head 10 must be ignored.
+        { k: "failed", a: "5", messageId: "old-ok", error: { name: "Error", message: "stale" } },
+        { k: "ended", a: "9", messageId: "old-stop" },
+        { k: "stopped", a: "5", messageId: "old-stop" },
+      ].map((entry, index) => ({ cursor: String(index + 1), entry }));
+      const state = foldSessionLog(saved);
+      assert.equal(state.head, "10", "legacy entries must not advance head or break subsequent chained lease/record");
+      assert.equal(state.lastLease?.holder, "w_old_2");
+      assert.equal(state.records.length, 1);
+      assert.equal(state.failed.get("old-fail")?.message, "legacy fail");
+      assert.equal(state.failed.get("tail-fail")?.message, "tail");
+      assert.equal(state.failed.has("old-ok"), false, "stale anchored failed is ignored");
+      assert.equal(state.taken("old-fail"), true);
+      assert.equal(state.taken("old-end"), true);
+      assert.equal(state.taken("tail-end"), true);
+      assert.equal(state.taken("old-stop"), false, "stale anchored ended is ignored");
+      assert.equal(state.stops.get("old-stop"), 2, "only legacy stops count; stale anchored stop is ignored");
+
+      // Continue a real session after legacy 0.0.21 entries without `a`.
+      const agent = createAgent({ durability: memory() });
+      const sessionId = "ses-legacy-continue";
+      try {
+        const log = await internalsOf(agent).openLog(sessionId);
+        await log.append({ k: "input", key: "prompt:m-old", type: "prompt", messageId: "m-old", agent: "default", input: "old" });
+        const l1 = await log.append({ k: "lease", a: null, holder: "w_old", epoch: 1, expiresAt: 1 });
+        await log.append({ k: "failed", messageId: "m-old", error: { name: "Error", message: "old err" } });
+        await log.append({ k: "ended", messageId: "m-old-end" });
+        await log.append({ k: "stopped", messageId: "m-old-stop" });
+        await log.append({ k: "release", a: l1, holder: "w_old" });
+        const { text, result } = await textOf(agent.session(sessionId).prompt("gamma", { messageId: "m-new" }));
+        assert.equal(result.stopReason, "end_turn");
+        assert.equal(text, "gamma-0 gamma-1 gamma-2");
+        await untilIdle(agent);
+        const after = foldSessionLog(await log.read());
+        assert.equal(after.failed.get("m-old")?.message, "old err");
+        assert.equal(after.taken("m-old-end"), true);
+        assert.equal(after.stops.get("m-old-stop"), 1);
+        assert.equal(after.taken("m-new"), true);
+      } finally {
+        await agent.close();
+      }
+    });
+
+    test("terminal entry fencing: takeover of an expired lease does not start early before seeing a preceding terminal entry", async () => {
+      let holdLease = true;
+      const [durability, writes] = holdWrites(memory(), (entry) => holdLease && entry.k === "lease" && entry.holder !== "w_expired");
+      let openCount = 0;
+      const factory = createDurableAgentFactory({
+        harness: () => ({
+          async open() {
+            openCount += 1;
+            throw new Error("should not open for already-failed prompt");
+          },
+        }),
+        defaultDurability: async () => memory(),
+        name: "createEarlyTakeoverAgent",
+      });
+      const agent = factory({ durability });
+      const sessionId = "ses-term-early-takeover";
+      try {
+        const log = await internalsOf(agent).openLog(sessionId);
+        await log.append({ k: "input", key: "prompt:m1", type: "prompt", messageId: "m1", agent: "default", input: "hi" });
+        const l1 = await log.append({ k: "lease", a: null, holder: "w_expired", epoch: 1, expiresAt: 1 });
+        const delivery = internalsOf(agent).deliver({ sessionId, type: "prompt", messageId: "m1" });
+        await writes.next();
+        assert.equal(openCount, 0, "takeover must not open harness before its lease lands");
+        // Expired holder writes a valid terminal entry just before takeover's lease lands.
+        await log.append({ k: "failed", a: l1, messageId: "m1", error: { name: "Error", message: "ended first" } });
+        holdLease = false;
+        writes.release();
+        await delivery;
+        await untilIdle(agent);
+        assert.equal(openCount, 0, "takeover reads the log after claiming and sees the preceding failed entry");
+        const after = foldSessionLog(await log.read());
+        assert.equal(after.failed.get("m1")?.message, "ended first");
+        assert.equal(after.lastLease, null, "takeover cleanly released its lease");
+      } finally {
+        writes.release();
+        await agent.close();
+      }
+    });
+
+    test("terminal entry fencing: fixed-seed interleaved stale and live terminal entries match reference fold across 20 seeds", async () => {
+      const workers = ["w1", "w2", "w3"];
+      const terminals = ["failed", "ended", "stopped"];
+      const refFold = (items, legacyReader) => {
+        let head = null;
+        let holder = null;
+        const failed = new Set();
+        const taken = new Set();
+        const stops = new Map();
+        for (const { cursor, entry } of items) {
+          if (entry.k === "lease" || entry.k === "release" || entry.k === "record") {
+            if ((entry.a ?? null) !== head) continue;
+            head = cursor;
+            if (entry.k === "lease") holder = entry.holder;
+            else if (entry.k === "release" && holder === entry.holder) holder = null;
+          } else if (terminals.includes(entry.k)) {
+            if (!legacyReader && entry.a !== undefined && (entry.a ?? null) !== head) continue;
+            if (entry.k === "failed") { failed.add(entry.messageId); taken.add(entry.messageId); }
+            else if (entry.k === "ended") taken.add(entry.messageId);
+            else stops.set(entry.messageId, (stops.get(entry.messageId) ?? 0) + 1);
+          }
+        }
+        return { head, holder, failed, taken, stops };
+      };
+      for (let seed = 1; seed <= 20; seed += 1) {
+        const rand = mulberry32(seed);
+        const pick = (list) => list[Math.floor(rand() * list.length)];
+        const items = [];
+        const localHead = new Map(workers.map((w) => [w, null]));
+        const staleCursors = new Set();
+        let nextId = 0;
+        let epoch = 0;
+        for (let step = 0; step < 40; step += 1) {
+          const w = pick(workers);
+          const cur = refFold(items, false);
+          const cursor = String(items.length + 1);
+          const roll = rand();
+          if (roll < 0.2) {
+            localHead.set(w, cur.head);
+            continue;
+          }
+          if (roll < 0.4) {
+            epoch += 1;
+            const entry = { k: "lease", a: localHead.get(w), holder: w, epoch, expiresAt: 1 };
+            items.push({ cursor, entry });
+            if ((entry.a ?? null) === cur.head) localHead.set(w, cursor);
+          } else if (roll < 0.55) {
+            const entry = { k: "record", a: localHead.get(w), key: `r:${step}`, data: "e30=", marks: [] };
+            items.push({ cursor, entry });
+            if ((entry.a ?? null) === cur.head) localHead.set(w, cursor);
+          } else if (roll < 0.65) {
+            const entry = { k: "release", a: localHead.get(w), holder: w };
+            items.push({ cursor, entry });
+            if ((entry.a ?? null) === cur.head) localHead.set(w, cursor);
+          } else if (roll < 0.9) {
+            const k = pick(terminals);
+            const messageId = `msg-${nextId++}`;
+            const a = localHead.get(w);
+            if (cur.holder !== w && (a ?? null) !== cur.head) staleCursors.add(messageId);
+            items.push({ cursor, entry: { k, a, messageId, ...(k === "failed" ? { error: { name: "Error", message: "e" } } : {}) } });
+          } else {
+            // Legacy anchorless terminal entry.
+            const k = pick(terminals);
+            const messageId = `leg-${nextId++}`;
+            items.push({ cursor, entry: { k, messageId, ...(k === "failed" ? { error: { name: "Error", message: "e" } } : {}) } });
+          }
+          const actual = foldSessionLog(items);
+          const expectedNew = refFold(items, false);
+          const expectedOld = refFold(items, true);
+          assert.equal(actual.head, expectedNew.head, `seed ${seed} step ${step}: head mismatch`);
+          assert.equal(actual.head, expectedOld.head, `seed ${seed} step ${step}: new and legacy head diverged`);
+          assert.equal(actual.lastLease?.holder ?? null, expectedNew.holder, `seed ${seed} step ${step}: holder mismatch`);
+          assert.equal(actual.lastLease?.holder ?? null, expectedOld.holder, `seed ${seed} step ${step}: new and legacy holder diverged`);
+          assert.deepEqual([...actual.failed.keys()].sort(), [...expectedNew.failed].sort(), `seed ${seed} step ${step}: failed mismatch`);
+          assert.deepEqual([...actual.stops.entries()].sort(), [...expectedNew.stops.entries()].sort(), `seed ${seed} step ${step}: stops mismatch`);
+          for (const id of expectedNew.taken) assert.equal(actual.taken(id), true, `seed ${seed} step ${step}: missing taken ${id}`);
+          for (const id of staleCursors) {
+            assert.equal(actual.failed.has(id), false, `seed ${seed} step ${step}: stale failed ${id} applied`);
+            assert.equal(actual.taken(id), false, `seed ${seed} step ${step}: stale ended ${id} applied`);
+            assert.equal(actual.stops.has(id), false, `seed ${seed} step ${step}: stale stopped ${id} applied`);
+          }
+        }
+      }
+    });
+  }
+
+  if (durabilityKind === "world") {
+    test("terminal entry fencing: out-of-band world rejects stale terminal writes and foldSessionLog ignores them", async () => {
+      const dir = await mkdtemp(join(tmpdir(), "libfx-term-oob-"));
+      dirs.push(dir);
+      const durability = await appWorldAt(dir);
+      const agent = createAgent({ durability });
+      try {
+        const sessionId = newRunId();
+        const first = await internalsOf(agent).openLog(sessionId);
+        const second = await internalsOf(agent).openLog(sessionId);
+        await first.append({ k: "input", key: "prompt:m1", type: "prompt", messageId: "m1", agent: "default", input: "hi" });
+        const h1 = await first.append({ k: "lease", a: null, holder: "w1", epoch: 1, expiresAt: Date.now() + 60_000, pid: 1, host: "a" });
+        const h2 = await second.append({ k: "lease", a: h1, holder: "w2", epoch: 2, expiresAt: Date.now() + 60_000, pid: 2, host: "b" });
+        for (const k of ["failed", "ended", "stopped"]) {
+          await assert.rejects(
+            first.append({ k, a: h1, messageId: "m1", ...(k === "failed" ? { error: { name: "Error", message: "stale" } } : {}) }),
+            (error) => error.code === "FX_FENCED",
+            `stale ${k} must throw FX_FENCED`,
+          );
+        }
+        const folded = foldSessionLog(await second.read());
+        assert.equal(folded.head, h2);
+        assert.equal(folded.failed.has("m1"), false);
+        assert.deepEqual(folded.pending.map((item) => item.messageId), ["m1"]);
+        assert.equal(folded.stops.size, 0);
+        // Sequential terminal entries plus release from the current holder succeed without self-fencing.
+        await second.append({ k: "failed", a: h2, messageId: "m-x", error: { name: "Error", message: "ok" } });
+        await second.append({ k: "ended", a: h2, messageId: "m-y" });
+        await second.append({ k: "release", a: h2, holder: "w2" });
+        assert.equal(foldSessionLog(await first.read()).lastLease, null);
+      } finally {
+        await agent.close();
+      }
+      for (const scenario of ["open-fail", "ended-refused", "prompt-throw"]) {
+        await runStaleTerminalScenario(() => durabilityFor(), scenario, { rejectsBeforeLanding: false });
+      }
+    });
+  }
+
+  if (durabilityKind === "queue") {
+    test("terminal entry fencing: in-band world supports sequential failed, ended, stopped, and release without self-fencing and rejects stale writes before landing", async () => {
+      const dir = await mkdtemp(join(tmpdir(), "libfx-term-ib-"));
+      dirs.push(dir);
+      const { durability, fence } = await queueWorldAt(dir, { queueLeases: true, maxDurationMs: 600_000, inBandFence: true });
+      const agent = createAgent({ durability });
+      try {
+        const sessionId = newRunId();
+        const first = await internalsOf(agent).openLog(sessionId);
+        const second = await internalsOf(agent).openLog(sessionId);
+        assert.deepEqual(await first.read(), []);
+        const h1 = await first.append({ k: "lease", a: null, holder: "w1", epoch: 1, expiresAt: Date.now() + 60_000, pid: 1, host: "a" });
+        await first.append({ k: "failed", a: h1, messageId: "m1", error: { name: "Error", message: "f1" } });
+        await first.append({ k: "ended", a: h1, messageId: "m2" });
+        await first.append({ k: "ended", a: h1, messageId: "m3" });
+        await first.append({ k: "stopped", a: h1, messageId: "m4" });
+        const rel = await first.append({ k: "release", a: h1, holder: "w1" });
+        const seqWrites = fence.creates
+          .filter((create) => create.runId === sessionId && create.data?.eventType === "step_created")
+          .map((create) => ({ k: JSON.parse(decoder.decode(create.data.eventData.input)).k, inBand: create.params?.inBand, expected: create.params?.expectedSeqInBand }));
+        assert.deepEqual(
+          seqWrites,
+          [
+            { k: "lease", inBand: true, expected: 1 },
+            { k: "failed", inBand: true, expected: 2 },
+            { k: "ended", inBand: true, expected: 3 },
+            { k: "ended", inBand: true, expected: 4 },
+            { k: "stopped", inBand: true, expected: 5 },
+            { k: "release", inBand: true, expected: 6 },
+          ],
+          "sequential fenced writes advance expectedSeqInBand without 412 self-fencing",
+        );
+        // Each stale handle reads `rel` before `second` claims `h2`, so its
+        // first terminal write carries `expectedSeqInBand` and is refused before landing.
+        const staleHandles = new Map();
+        for (const k of ["failed", "ended", "stopped"]) {
+          const handle = await internalsOf(agent).openLog(sessionId);
+          assert.equal(foldSessionLog(await handle.read()).head, rel);
+          staleHandles.set(k, handle);
+        }
+        assert.equal(foldSessionLog(await second.read()).head, rel);
+        const h2 = await second.append({ k: "lease", a: rel, holder: "w2", epoch: 2, expiresAt: Date.now() + 60_000, pid: 2, host: "b" });
+        for (const k of ["failed", "ended", "stopped"]) {
+          await assert.rejects(
+            staleHandles.get(k).append({ k, a: rel, messageId: `stale-${k}` }),
+            (error) => error.code === "FX_FENCED",
+            `in-band stale ${k} must throw FX_FENCED`,
+          );
+        }
+        const entries = await second.read();
+        assert.equal(entries.some(({ entry }) => entry.messageId?.startsWith("stale-")), false, "in-band stale terminal entries never land");
+        assert.equal(foldSessionLog(entries).head, h2);
+      } finally {
+        await agent.close();
+      }
+      const wrapWorld = (base, { onCreate, onList } = {}) => ({
+        ...base,
+        world: async () => {
+          const w = await base.world();
+          const create = w.events.create.bind(w.events);
+          const list = w.events.list.bind(w.events);
+          const events = Object.assign(Object.create(w.events), {
+            create: (runId, data, params, ...rest) => (onCreate ? onCreate(create, runId, data, params, ...rest) : create(runId, data, params, ...rest)),
+            list: (params, ...rest) => (onList ? onList(list, params, ...rest) : list(params, ...rest)),
+          });
+          return Object.assign(Object.create(w), { events });
+        },
+      });
+      const stepWritesOf = (creates, sid, from = 0) => creates
+        .slice(from)
+        .filter((c) => c.runId === sid && c.data?.eventType === "step_created")
+        .map((c) => ({ k: JSON.parse(decoder.decode(c.data.eventData.input)).k, inBand: c.params?.inBand, expected: c.params?.expectedSeqInBand }));
+      // 1. Omitted `allocated` and `error.seqInBand` on a terminal write clear the
+      //    cached count so the sole live worker falls back to out-of-band.
+      {
+        const d = await mkdtemp(join(tmpdir(), "libfx-term-ib-noalloc-"));
+        dirs.push(d);
+        const { durability: base, fence: f } = await queueWorldAt(d, { queueLeases: true, maxDurationMs: 600_000, inBandFence: true });
+        const a = createAgent({
+          durability: wrapWorld(base, {
+            async onCreate(create, runId, data, params, ...rest) {
+              try {
+                const { allocated: _a, ...res } = await create(runId, data, params, ...rest);
+                return res;
+              } catch (error) {
+                if (error && typeof error === "object") delete error.seqInBand;
+                throw error;
+              }
+            },
+          }),
+        });
+        try {
+          const sid = newRunId();
+          const log = await internalsOf(a).openLog(sid);
+          assert.deepEqual(await log.read(), []);
+          const h1 = await log.append({ k: "lease", a: null, holder: "w1", epoch: 1, expiresAt: Date.now() + 60_000, pid: 1, host: "a" });
+          await log.read();
+          const before = f.creates.length;
+          await log.append({ k: "failed", a: h1, messageId: "m1", error: { name: "Error", message: "f1" } });
+          await log.append({ k: "ended", a: h1, messageId: "m2" });
+          await log.append({ k: "release", a: h1, holder: "w1" });
+          assert.deepEqual(stepWritesOf(f.creates, sid, before), [
+            { k: "failed", inBand: true, expected: 2 },
+            { k: "ended", inBand: undefined, expected: undefined },
+            { k: "release", inBand: undefined, expected: undefined },
+          ], "missing allocated clears inBandAt on terminal writes without self-fencing");
+          assert.equal(foldSessionLog(await log.read()).lease, null);
+        } finally {
+          await a.close();
+        }
+      }
+      // 2. noteSnapshot refreshes a cached head when a higher seqInBand arrives
+      //    after a terminal write, and ignores lower snapshots.
+      {
+        const d = await mkdtemp(join(tmpdir(), "libfx-term-ib-refresh-"));
+        dirs.push(d);
+        const { durability: base, fence: f } = await queueWorldAt(d, { queueLeases: true, maxDurationMs: 600_000, inBandFence: true });
+        let staleSnap = null;
+        const a1 = createAgent({ durability: wrapWorld(base) });
+        const a2 = createAgent({ durability: wrapWorld(base) });
+        const a3 = createAgent({
+          durability: wrapWorld(base, {
+            onList: async (list, params, ...rest) => {
+              const page = await list(params, ...rest);
+              return staleSnap ? { ...page, snapshot: staleSnap } : page;
+            },
+          }),
+        });
+        try {
+          const sid = newRunId();
+          const log1 = await internalsOf(a1).openLog(sid);
+          const log2 = await internalsOf(a2).openLog(sid);
+          const log3 = await internalsOf(a3).openLog(sid);
+          assert.deepEqual(await log1.read(), []);
+          const h1 = await log1.append({ k: "lease", a: null, holder: "w1", epoch: 1, expiresAt: 1, pid: 1, host: "a" });
+          await log2.read();
+          await log1.append({ k: "failed", a: h1, messageId: "m1", error: { name: "Error", message: "f1" } });
+          await log2.read();
+          const before = f.creates.length;
+          const h2 = await log2.append({ k: "lease", a: h1, holder: "w2", epoch: 2, expiresAt: Date.now() + 60_000, pid: 2, host: "b" });
+          assert.deepEqual(stepWritesOf(f.creates, sid, before), [
+            { k: "lease", inBand: true, expected: 3 },
+          ], "repeated read refreshes inBandAt on the same head after a terminal write");
+          await log3.read();
+          staleSnap = { seq: Number(h2), seqInBand: 2 };
+          await log3.read();
+          staleSnap = null;
+          const beforeRel = f.creates.length;
+          await log3.append({ k: "release", a: h2, holder: "w2" });
+          assert.deepEqual(stepWritesOf(f.creates, sid, beforeRel), [
+            { k: "release", inBand: true, expected: 4 },
+          ], "older snapshot does not lower cached inBandAt");
+        } finally {
+          await a1.close();
+          await a2.close();
+          await a3.close();
+        }
+      }
+      // 3. noteSnapshot skips snapshots whose seq predates a later fenced terminal
+      //    entry, on both fresh fullRead and incremental read() via extendLogView.
+      for (const incremental of [false, true]) {
+        const d = await mkdtemp(join(tmpdir(), `libfx-term-ib-cover-${incremental ? "inc" : "full"}-`));
+        dirs.push(d);
+        const { durability: base, fence: f } = await queueWorldAt(d, { queueLeases: true, maxDurationMs: 600_000, inBandFence: true });
+        let snap = null;
+        const writerAgent = createAgent({ durability: wrapWorld(base) });
+        const readerAgent = createAgent({
+          durability: wrapWorld(base, {
+            onList: async (list, params, ...rest) => {
+              const page = await list(params, ...rest);
+              return snap ? { ...page, snapshot: snap } : page;
+            },
+          }),
+        });
+        try {
+          const sid = newRunId();
+          const writer = await internalsOf(writerAgent).openLog(sid);
+          const reader = await internalsOf(readerAgent).openLog(sid);
+          assert.deepEqual(await writer.read(), []);
+          const h1 = await writer.append({ k: "lease", a: null, holder: "w1", epoch: 1, expiresAt: 1, pid: 1, host: "a" });
+          if (incremental) {
+            snap = { seq: Number(h1) - 1, seqInBand: 1 };
+            assert.equal((await reader.read()).length, 1);
+          }
+          await writer.append({ k: "failed", a: h1, messageId: "m1", error: { name: "Error", message: "f1" } });
+          snap = { seq: Number(h1), seqInBand: 2 };
+          assert.equal((await reader.read()).length, 2);
+          if (incremental) assert.equal((await reader.read()).length, 2);
+          snap = null;
+          const before = f.creates.length;
+          await reader.append({ k: "lease", a: h1, holder: "w2", epoch: 2, expiresAt: Date.now() + 60_000, pid: 2, host: "b" });
+          assert.deepEqual(stepWritesOf(f.creates, sid, before), [
+            { k: "lease", inBand: undefined, expected: undefined },
+          ], `snapshot predating terminal entry is ignored (${incremental ? "incremental" : "full"} read)`);
+        } finally {
+          await writerAgent.close();
+          await readerAgent.close();
+        }
+      }
+      for (const scenario of ["open-fail", "ended-refused", "prompt-throw"]) {
+        await runStaleTerminalScenario(async () => {
+          const d = await mkdtemp(join(tmpdir(), "libfx-term-ib-s-"));
+          dirs.push(d);
+          return (await queueWorldAt(d, { queueLeases: true, maxDurationMs: 600_000, inBandFence: true })).durability;
+        }, scenario, { rejectsBeforeLanding: true });
+      }
+    });
+  }
+}
 
 // LIBFX_TEST_ONLY runs only the tests whose names contain it.
 const only = process.env.LIBFX_TEST_ONLY;
