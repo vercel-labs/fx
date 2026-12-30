@@ -19,8 +19,6 @@ pub const Options = struct {
     monitor_available: bool = false,
     /// Whether built-in web search is offered; false hides it even in full-access mode.
     web_search_available: bool = true,
-    /// Whether built-in web fetch is offered; false hides it even in full-access mode.
-    web_fetch_available: bool = true,
     /// Whether this agent's questions reach someone who can answer them:
     /// the person at the terminal, an ACP client that shows forms, or the
     /// agent's parent. fx's question tool is offered only then.
@@ -552,7 +550,7 @@ fn builtinOffered(tool: tool_dispatch.Tool, kind: BuildKind, tool_set: tool_set_
     if (std.mem.eql(u8, tool.name, "subagent") and !options.subagent_available) return false;
     if (std.mem.eql(u8, tool.name, "monitor") and !options.monitor_available) return false;
     if (tool.executor_kind == .web_search and !options.web_search_available) return false;
-    if (tool.executor_kind == .web_fetch and (!options.web_fetch_available or !tool_dispatch.webFetchEnabled())) return false;
+    if (tool.executor_kind == .web_fetch and !tool_dispatch.webFetchEnabled()) return false;
     if (tool.executor_kind == .ask_user_question and !options.questions_answerable) return false;
     // fx calls vision by name while attached images wait; it is never offered.
     if (std.mem.eql(u8, tool.name, "vision")) return false;
@@ -1025,13 +1023,6 @@ test "FX_WEB_FETCH hides web_fetch in tool_projection even in full-access mode a
     });
     defer unset_yolo.deinit(alloc);
     try expectContainsName(unset_yolo.advertised_names, "web_fetch");
-
-    var explicit_disabled = try buildModelToolProjectionForSet(alloc, set, .{
-        .permission_mode = .yolo,
-        .web_fetch_available = false,
-    });
-    defer explicit_disabled.deinit(alloc);
-    try expectNotContainsName(explicit_disabled.advertised_names, "web_fetch");
 
     try env.put("FX_WEB_FETCH", "1");
     var enabled_yolo = try buildModelToolProjectionForSet(alloc, set, .{ .permission_mode = .yolo });
