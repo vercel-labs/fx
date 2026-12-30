@@ -1918,7 +1918,7 @@ pub const WorkerRuntime = struct {
     pub fn cancelActiveWork(self: *WorkerRuntime) void {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        if (!self.worker_processing or self.cancelRunningTurnLocked(self.active_turn_id, .not_kept, .every_wait)) return;
+        if (!self.worker_processing or (self.active_turn_id != 0 and self.cancelRunningTurnLocked(self.active_turn_id, .not_kept, .every_wait))) return;
         self.markExplicitCancellationLocked();
         _ = self.resolvePendingPermissionLocked(permission_request.OwnedPermissionResponse.init(std.heap.c_allocator, .deny, null));
         _ = self.cancelPendingQuestionBatchLocked();

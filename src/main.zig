@@ -2648,10 +2648,10 @@ const App = struct {
     fn anyAgentHasNewWork(self: *App) bool {
         var found = self.main_agent.worker.takePermissionRequestPosted();
         if (self.child_handoffs.takeDeliveryPosted()) found = true;
-        if (self.main_agent.worker.hasPendingEvents()) found = true;
+        if ((!SessionAppRuntime.isWaitingOnWorker(&self.main_agent) or self.main_agent.worker.awaitingHistoryPublication()) and self.main_agent.worker.hasPendingEvents()) found = true;
         for (self.child_agents.items) |child| {
             if (child.agent.worker.takePermissionRequestPosted()) found = true;
-            if (child.agent.worker.hasPendingEvents()) found = true;
+            if ((!SessionAppRuntime.isWaitingOnWorker(&child.agent) or child.agent.worker.awaitingHistoryPublication()) and child.agent.worker.hasPendingEvents()) found = true;
         }
         return found;
     }
@@ -7535,6 +7535,45 @@ test "an event queued before the loop arms its sleep is drawn at once, not slept
     defer empty.lifecycle_runtime.deinit();
     try std.testing.expectEqual(@as(i32, 250), empty.armedPollTimeout(250));
     try std.testing.expectEqual(@as(?*const fn () void, shell_runtime.wakeLoop), loop_wake.armedWake());
+}
+
+test "armedPollTimeout ignores undrained worker events while waiting on worker until history publication or idle" {
+    const alloc = std.testing.allocator;
+    var app = App{ .alloc = alloc };
+    defer app.lifecycle_runtime.deinit();
+    defer app.main_agent.worker.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer loop_wake.disarm();
+    loop_wake.disarm();
+
+    app.main_agent.worker.worker_processing = true;
+    app.main_agent.session_persistence.pending_live_session_policy = .carry_forward;
+    app.main_agent.session_persistence.pending_live_session_wait = .{ .worker = 1 };
+    try app.main_agent.worker.pushEvent(alloc, .question_requested);
+    const child = try addTestChildAgent(&app, "child");
+    defer child.agent.worker.deinit(alloc);
+    child.agent.worker.worker_processing = true;
+    child.agent.session_persistence.pending_live_session_policy = .carry_forward;
+    child.agent.session_persistence.pending_live_session_wait = .{ .worker = 1 };
+    try child.agent.worker.pushEvent(alloc, .question_requested);
+
+    // Neither active-rate nor long sleeps spin at 0 while waiting on worker without history publication.
+    try std.testing.expectEqual(loop_timeout.active_ms, app.armedPollTimeout(loop_timeout.active_ms));
+    try std.testing.expectEqual(@as(?*const fn () void, shell_runtime.wakeLoop), loop_wake.armedWake());
+    try std.testing.expectEqual(@as(i32, 250), app.armedPollTimeout(250));
+    try std.testing.expectEqual(@as(?*const fn () void, shell_runtime.wakeLoop), loop_wake.armedWake());
+
+    // Awaiting history publication wakes immediately so the main thread can commit it.
+    app.main_agent.worker.history_publication_response = .{ .waiting = 1 };
+    try std.testing.expectEqual(@as(i32, 0), app.armedPollTimeout(250));
+    try std.testing.expectEqual(@as(?*const fn () void, null), loop_wake.armedWake());
+    app.main_agent.worker.history_publication_response = .idle;
+    try std.testing.expectEqual(@as(i32, 250), app.armedPollTimeout(250));
+
+    // Once the worker stops processing, armedPollTimeout returns 0 so the transition settles immediately.
+    app.main_agent.worker.worker_processing = false;
+    try std.testing.expectEqual(@as(i32, 0), app.armedPollTimeout(250));
+    try std.testing.expectEqual(@as(?*const fn () void, null), loop_wake.armedWake());
 }
 
 /// Asks main's worker for an approval on a thread of its own, and tells the
@@ -13846,6 +13885,76 @@ test "draft, cursor, and Enter survive settle to new chat and stay unsent on Esc
     try std.testing.expect(agent.session_persistence.pending_live_session_policy == null);
     _ = try app_input_runtime.Runtime(App).flushDeferredSessionInput(&app, App.input_limits, max_prompt_history);
     try std.testing.expect(app.should_exit);
+}
+
+test "Kitty, CSI-u, and SS3 Enter defer while waiting on worker and stay unsent on Esc" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (idle_stdin) |fd| {
+        _ = std.c.close(fd);
+    };
+    var app = App{
+        .alloc = alloc,
+        .terminal = .{ .stdin_fd = idle_stdin[0] },
+        .shell = .{ .stdout_file = sink, .layout = .{
+            .rows = 24,
+            .cols = 80,
+            .content_bottom = 21,
+            .divider_top_row = 22,
+            .input_row = 23,
+        } },
+    };
+    defer app.deinit();
+    try app.shell.enableShadowVt(alloc);
+    const agent = app.screenAgent();
+    const session_rt = app_session_runtime.Runtime(App);
+    defer {
+        agent.worker.worker_processing = false;
+        agent.worker.requestStop();
+    }
+
+    const enter_seqs = [_][]const u8{ "\x1b[13u", "\x1b[13;5u", "\x1b[57414u", "\x1bOM" };
+    for (enter_seqs) |seq| {
+        try app.input_runtime.edit_state.setText(alloc, "");
+        agent.worker.worker_processing = true;
+        try app.newSession(agent);
+        for ("probe") |byte| try app.handleTerminalInputByte(byte);
+        for (seq) |byte| try app.handleTerminalInputByte(byte);
+        try std.testing.expectEqualStrings("probe", app.input_runtime.edit_state.input.items);
+        try std.testing.expect(agent.submission.pending == null);
+        try std.testing.expectEqual(@as(usize, 0), agent.worker.queuedPromptCount());
+        try std.testing.expect(app.terminal_input_runtime.hasDeferredSessionInput());
+
+        try app.handleTerminalInputByte(0x1b);
+        const after_esc_ms = io_mod.milliTimestamp() + input_escape_timeout_ms + 10;
+        try app_input_runtime.Runtime(App).routeQuietTerminalAction(&app, after_esc_ms, input_escape_timeout_ms, App.input_limits, max_prompt_history);
+        try std.testing.expect(agent.session_persistence.pending_live_session_policy == null);
+        try std.testing.expect(!app.terminal_input_runtime.hasDeferredSessionInput());
+        try std.testing.expectEqualStrings("probe", app.input_runtime.edit_state.input.items);
+        try std.testing.expect(agent.submission.pending == null);
+        try std.testing.expectEqual(@as(usize, 0), agent.worker.queuedPromptCount());
+    }
+
+    // Shift+Enter inserts a newline and Kitty Ctrl+C still arms exit immediately; Kitty Enter submits after settle.
+    try app.input_runtime.edit_state.setText(alloc, "");
+    agent.worker.worker_processing = true;
+    try app.newSession(agent);
+    for ("a\x1b[13;2ub") |byte| try app.handleTerminalInputByte(byte);
+    try std.testing.expectEqualStrings("a\nb", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(!app.terminal_input_runtime.hasDeferredSessionInput());
+    for ("\x1b[99;5u") |byte| try app.handleTerminalInputByte(byte);
+    try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
+    try app.input_runtime.edit_state.setText(alloc, "/status");
+    for ("\x1b[13u") |byte| try app.handleTerminalInputByte(byte);
+    try std.testing.expect(!app.input_runtime.info_panel.active);
+    try std.testing.expect(app.terminal_input_runtime.hasDeferredSessionInput());
+    agent.worker.worker_processing = false;
+    try session_rt.settlePendingLiveSessionTransition(&app, agent);
+    try std.testing.expect(try app_input_runtime.Runtime(App).flushDeferredSessionInput(&app, App.input_limits, max_prompt_history));
+    session_rt.finishDeferredSessionInputReplay(&app, agent);
+    try std.testing.expect(app.input_runtime.info_panel.active);
 }
 
 test "deferred paste settles before input from the next delivery epoch" {
