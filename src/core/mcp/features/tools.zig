@@ -1316,7 +1316,7 @@ fn fuzzJsonDepth(_: void, smith: *std.testing.Smith) !void {
     }
 }
 
-test "a server's JSON is refused past 128 levels and kept up to it, whatever its site, shape and depth, on fuzzed bytes" {
+test "server JSON is refused past 128 levels and kept up to it, whatever its site, shape and depth, on fuzzed bytes" {
     try std.testing.fuzz({}, fuzzJsonDepth, .{
         .corpus = &(.{""} ++ @import("fuzz_corpus").mcp_json_depth.*),
     });

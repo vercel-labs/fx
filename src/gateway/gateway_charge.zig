@@ -190,7 +190,7 @@ fn fuzzRead(_: void, smith: *std.testing.Smith) !void {
     };
 }
 
-test "a finish frame's debit reads or is refused on fuzzed bytes" {
+test "a finish frame debit reads or is refused on fuzzed bytes" {
     try std.testing.fuzz({}, fuzzRead, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "{\"providerMetadata\":{\"gateway\":{\"gatewayCost\":\"0.012\"}}}",

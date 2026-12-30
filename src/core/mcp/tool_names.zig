@@ -844,7 +844,7 @@ test "a rule is known to name a tool the way only an older fx did, unless a list
     try std.testing.expect(!ruleNamesOlderAlias("shell", &.{}));
 }
 
-test "an alias stays within 64 bytes of a function name's bytes, the same for the same identity, on fuzzed server and tool bytes" {
+test "an alias stays within 64 bytes of a function name, the same for the same identity, on fuzzed server and tool bytes" {
     try std.testing.fuzz({}, fuzzAlias, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "",

@@ -705,7 +705,7 @@ test "the end of the delivery the hold left open ends every owed reply" {
     try testing.expectEqual(@as(usize, 0), takeAll(&owed, answer_row_3 ++ light_reply ++ fence));
 }
 
-test "the owed reply match counts each owed reply at most once and only whole, in one paste's suffix, and nothing after its end, on fuzzed bytes" {
+test "the owed reply match counts each owed reply at most once and only whole, in one paste suffix, and nothing after its end, on fuzzed bytes" {
     try std.testing.fuzz({}, fuzzOwedReplies, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "",

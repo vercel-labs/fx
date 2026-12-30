@@ -1446,7 +1446,7 @@ fn fuzzHeader(_: void, smith: *testing.Smith) anyerror!void {
     if (rawElements(arena_state.allocator(), bytes)) |_| {} else |_| {}
 }
 
-test "the Fields fast path gives the strict parse's fields for every object that parse accepts" {
+test "the Fields fast path gives the strict parse fields for every object that parse accepts" {
     try testing.fuzz({}, fuzzFieldsAgree, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_session_fields_agree.*) });
 }
 

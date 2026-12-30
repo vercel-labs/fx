@@ -11441,7 +11441,7 @@ test "v2 conversation pieces stay bounded under fuzzed bytes" {
     });
 }
 
-test "a turn_continued marker's crash count reads as fx wrote it or as none on fuzzed bytes" {
+test "a turn_continued marker crash count reads as fx wrote it or as none on fuzzed bytes" {
     try std.testing.fuzz({}, fuzzContinuedCrashes, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "",

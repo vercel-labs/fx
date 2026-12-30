@@ -234,7 +234,7 @@ fn fuzzCore(_: void, smith: *std.testing.Smith) !void {
     try driveCore(FuzzDraws{ .smith = smith });
 }
 
-test "the transcript window keeps the model's laws on arbitrary event sequences" {
+test "the transcript window keeps the model laws on arbitrary event sequences" {
     const fuzz_seed = @import("fuzz_seed");
     const seeds = [_][]const u8{
         // The draws `driveCore` reads, in order. A saved session, window 2: a turn with two blocks, a

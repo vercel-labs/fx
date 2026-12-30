@@ -636,7 +636,7 @@ fn fuzzCore(_: void, smith: *std.testing.Smith) !void {
     try driveCore(FuzzDraws{ .smith = smith });
 }
 
-test "the core keeps the model's laws on arbitrary event sequences" {
+test "the core keeps the model laws on arbitrary event sequences" {
     const fuzz_seed = @import("fuzz_seed");
     const seeds = [_][]const u8{
         // The draws `driveCore` reads, in order. The reported session: a turn starts with support

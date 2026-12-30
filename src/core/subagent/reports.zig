@@ -723,7 +723,7 @@ fn fuzzRow(_: void, smith: *std.testing.Smith) !void {
     try std.testing.expectEqual(types.ToolOutcomeKind.completed, note.outcome);
 }
 
-test "a turn's text draws as a subagent row that shows no control character, on fuzzed bytes" {
+test "turn text draws as a subagent row that shows no control character, on fuzzed bytes" {
     try std.testing.fuzz({}, fuzzRow, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w1\",\"outcome\":\"failed\",\"output\":\"line one\\nline two\"}\n",
@@ -817,7 +817,7 @@ const fuzz_sender_seeds = seeds: {
     };
 };
 
-test "a turn's text names a report's sender only in a report frame, and the sender fx writes reads back, on fuzzed bytes" {
+test "turn text names a report sender only in a report frame, and the sender fx writes reads back, on fuzzed bytes" {
     try std.testing.fuzz({}, fuzzSender, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "",

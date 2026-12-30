@@ -2249,7 +2249,7 @@ test "every saved input of the compaction_progress fuzz target starts with the l
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").compaction_progress, compaction_progress_buffer_bytes);
 }
 
-test "a checkpoint's provider block survives a round trip on fuzzed bytes" {
+test "a checkpoint provider block survives a round trip on fuzzed bytes" {
     try std.testing.fuzz({}, fuzzProviderBlock, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "fx-compactor-v1\n{\"entries\":[],\"used\":[],\"earlier\":\"\",\"turns\":[],\"provider\":{\"provider\":\"gateway\",\"model\":\"anthropic/claude-fable-5.2\",\"text\":\"sum\",\"parts_json\":\"[]\",\"kept_turns\":3,\"runtime_context\":[\"ctx\"]}}",

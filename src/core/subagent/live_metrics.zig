@@ -299,7 +299,7 @@ test "notePhase ignores a regressed nonzero step_id" {
     try std.testing.expectEqual(@as(i64, 10_000), updated.phase_started_ms);
 }
 
-test "a subagent's call label stays bounded, one line, and terminal-safe on fuzzed bytes" {
+test "a subagent call label stays bounded, one line, and terminal-safe on fuzzed bytes" {
     try std.testing.fuzz({}, fuzzCallLabel, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "",

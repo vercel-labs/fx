@@ -1022,7 +1022,7 @@ fn fuzzLockWait(_: void, smith: *std.testing.Smith) !void {
     if (now - refresh_from >= step + hold_slack_ms and now - from >= wait + hold_slack_ms) try testing.expect(ahead);
 }
 
-test "the store and refresh locks' wait rules hold for fuzzed stamps and times" {
+test "the store and refresh lock wait rules hold for fuzzed stamps and times" {
     const fuzz_seed = @import("fuzz_seed");
     const wait = call_budget_ms + hold_slack_ms;
     // The start, how long after it now is, the store lock's stamp (by how it is drawn), the refresh

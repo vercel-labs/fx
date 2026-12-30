@@ -135,7 +135,7 @@ test "the engine's space and control rule and the one core shares answer alike o
     };
 }
 
-test "the engine reads an object's field names as std.json decodes them" {
+test "the engine reads object field names as std.json decodes them" {
     try testing.fuzz({}, fuzzMemberNames, .{
         .corpus = &(.{""} ++ @import("fuzz_corpus").mcp_object_fields.*),
     });
@@ -1000,7 +1000,7 @@ fn fuzzEscapedStrings(_: void, smith: *testing.Smith) !void {
     }
 }
 
-test "the engine's equality and length limits of a form's strings and an answer's match std.json's decoded strings" {
+test "engine equality and length limits for form and answer strings match std.json decoded strings" {
     try testing.fuzz({}, fuzzEscapedStrings, .{
         .corpus = &(.{""} ++ @import("fuzz_corpus").mcp_elicitation_escapes.*),
     });
@@ -1223,7 +1223,7 @@ const oauth_answer_seeds = [_][]const u8{
     oauthAnswerSeed("not json", 500),
 };
 
-test "a token endpoint's answer is read within the OAuth rules on fuzzed bytes and statuses" {
+test "a token endpoint answer is read within the OAuth rules on fuzzed bytes and statuses" {
     try testing.fuzz({}, fuzzOauthAnswers, .{
         .corpus = &(oauth_answer_seeds ++ @import("fuzz_corpus").mcp_oauth_answers.*),
     });

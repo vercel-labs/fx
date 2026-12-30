@@ -1200,7 +1200,7 @@ fn fuzzStreamedArguments(_: void, smith: *std.testing.Smith) !void {
     try checkDamagedStreamedArguments(alloc, damaged.items, damage_at);
 }
 
-test "a streaming call's row shows only a value the whole call will have, for fuzzed arguments" {
+test "a streaming call row shows only a value the whole call will have, for fuzzed arguments" {
     try std.testing.fuzz({}, fuzzStreamedArguments, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "",

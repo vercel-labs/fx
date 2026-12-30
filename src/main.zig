@@ -23234,7 +23234,7 @@ test "monitor switcher: closing monitor owner never reuses same-id mon-1 in anot
     }
 }
 
-test "the agent list's highlight and the agent on screen hold for fuzzed steps" {
+test "the agent list highlight and the agent on screen hold for fuzzed steps" {
     try std.testing.fuzz({}, fuzzAgentsMenu, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "",

@@ -942,7 +942,7 @@ fn fuzzMatchLaws(_: void, smith: *std.testing.Smith) !void {
     if (answer) |found| try std.testing.expect(@backingInt(wider.tier) >= @backingInt(found.tier));
 }
 
-test "fuzzy match keeps the model's laws on arbitrary bytes" {
+test "fuzzy match keeps the model laws on arbitrary bytes" {
     try std.testing.fuzz({}, fuzzMatchLaws, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "",

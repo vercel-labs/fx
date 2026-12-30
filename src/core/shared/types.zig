@@ -3265,7 +3265,7 @@ fn fuzzAnsweredQuestions(_: void, smith: *std.testing.Smith) !void {
     }
 }
 
-test "a question's saved result lists answers that are text, or none, on fuzzed bytes" {
+test "a saved question result lists answers that are text, or none, on fuzzed bytes" {
     try std.testing.fuzz({}, fuzzAnsweredQuestions, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "[{\"question\":\"Choose next step?\",\"answer\":\"Run tests\"}]",

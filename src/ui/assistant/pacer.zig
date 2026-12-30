@@ -5130,7 +5130,7 @@ const sgr_fuzz_flips = [_]struct { from: shared_theme.Theme, to: shared_theme.Th
     .{ .from = sgr_flip_theme_a, .to = sgr_flip_theme_d },
 };
 
-test "the SGR tracker's opens restore what it read from fuzzed text and fit their buffer, also after a theme flip" {
+test "the SGR tracker opens restore what it read from fuzzed text and fit their buffer, also after a theme flip" {
     try std.testing.fuzz({}, fuzzSgrState, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "",

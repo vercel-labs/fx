@@ -941,7 +941,7 @@ test "a repeated request's newer counts replace its older ones in the ledger and
 /// The most bytes the fuzz test reads as one saved value.
 const fuzz_value_bytes = 4096;
 
-test "a saved usage value's providers record reads or is kept on fuzzed bytes, and a ledger it reads writes back the same" {
+test "the providers record of a saved usage value reads or is kept on fuzzed bytes, and a ledger it reads writes back the same" {
     try std.testing.fuzz({}, fuzzSavedValue, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "{\"input_tokens\":3}",

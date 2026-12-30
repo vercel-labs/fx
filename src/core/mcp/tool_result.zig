@@ -2319,7 +2319,7 @@ fn fuzz_extract(arena: Allocator, response: []const u8, view: tool_mcp_runtime.R
     return arena.dupe(u8, result.model_output);
 }
 
-test "the model's view of a tool result stays within its cap and drops only text copies, and equal values have equal structure marks, on fuzzed text" {
+test "the model view of a tool result stays within its cap and drops only text copies, and equal values have equal structure marks, on fuzzed text" {
     const fuzz_seed = @import("fuzz_seed");
     // Each text at the least cap, then annotated, then 16 bytes more cap written out with tabs, then the
     // most cap, annotated and written with tabs.
@@ -2573,7 +2573,7 @@ test "the too-large words name the limit as people read it, and a restarted serv
     try std.testing.expect(std.mem.find(u8, odd, "more than 1000 bytes, over the 1000 bytes") != null);
 }
 
-test "a command's data is the whole envelope's data, the text items beside structured content, or too large, never cut, on fuzzed answers" {
+test "command data is the whole envelope data, the text items beside structured content, or too large, never cut, on fuzzed answers" {
     const fuzz_seed = @import("fuzz_seed");
     // Each text with no content, then as a text item with itself as structured content, then as an error
     // with 64 bytes more cap, then as a text item with other structured content, in an error.
