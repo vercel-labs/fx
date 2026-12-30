@@ -31,7 +31,6 @@ const ArmKind = enum {
 const ActivityKind = enum {
     none,
     turn_thinking,
-    tool_slot,
 };
 
 const Arm = struct {
@@ -521,7 +520,6 @@ fn activityMatches(
     const actual_kind: ActivityKind = switch (activity) {
         .none => .none,
         .turn_thinking => .turn_thinking,
-        .tool_slot => .tool_slot,
     };
     return actual_kind == expected_kind;
 }
@@ -550,7 +548,6 @@ const ObservedOwner = enum {
     preserved_shell,
     transcript,
     activity,
-    activity_overlay,
     footer,
     gap,
     diagnostic_clear,
@@ -598,7 +595,7 @@ const ObservedRowIterator = struct {
         self.row_text.clearRetainingCapacity();
         try self.target.rowTextTrimmed(row, &self.row_text);
         const raw_provenance = provenanceForRow(self.row_provenance, row);
-        const owner = observedOwner(self.surface, row, raw_provenance != null);
+        const owner = observedOwner(self.surface, row);
         return .{
             .row = row,
             .text = self.row_text.items,
@@ -614,7 +611,6 @@ const ObservedRowIterator = struct {
 fn observedOwner(
     surface: *const frame_surface.FrameSurface,
     row: u16,
-    has_transcript_provenance: bool,
 ) ObservedOwner {
     var has_transcript = false;
     var has_activity = false;
@@ -635,7 +631,7 @@ fn observedOwner(
     }
     if (has_diagnostic) return .diagnostic_clear;
     if (has_footer) return .footer;
-    if (has_activity) return if (has_transcript_provenance) .activity_overlay else .activity;
+    if (has_activity) return .activity;
     if (has_gap) return .gap;
     if (has_transcript) return .transcript;
     return .preserved_shell;
@@ -660,22 +656,6 @@ fn writeActivityJson(
         .turn_thinking => |thinking| {
             try writer.writeAll("{\"kind\":\"turn_thinking\",\"label\":");
             try text_utils.writeJsonCompact(thinking.label, writer);
-            try writer.writeByte('}');
-        },
-        .tool_slot => |tool| {
-            try writer.print("{{\"kind\":\"tool_slot\",\"entry_id\":{d},\"active\":{s},\"tool_kind\":", .{
-                tool.entry_id,
-                if (tool.active) "true" else "false",
-            });
-            try text_utils.writeJsonCompact(@tagName(tool.kind), writer);
-            try writer.writeAll(",\"fallback_label\":");
-            try text_utils.writeJsonCompact(tool.fallback_label, writer);
-            try writer.writeAll(",\"thinking_label\":");
-            if (tool.thinking_label) |label| {
-                try text_utils.writeJsonCompact(label, writer);
-            } else {
-                try writer.writeAll("null");
-            }
             try writer.writeByte('}');
         },
     }
@@ -751,22 +731,5 @@ test "activity selector matches normal frame activity" {
         .turn_thinking,
         .{ .turn_thinking = .{ .label = "thinking" } },
     ));
-    try std.testing.expect(activityMatches(
-        .tool_slot,
-        .{ .tool_slot = .{
-            .entry_id = 1,
-            .fallback_label = "Running sleep 5",
-            .active = true,
-            .kind = .command,
-        } },
-    ));
-    try std.testing.expect(!activityMatches(
-        .turn_thinking,
-        .{ .tool_slot = .{
-            .entry_id = 1,
-            .fallback_label = "Running sleep 5",
-            .active = true,
-            .kind = .command,
-        } },
-    ));
+    try std.testing.expect(!activityMatches(.turn_thinking, .none));
 }

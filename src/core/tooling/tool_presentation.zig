@@ -3909,7 +3909,7 @@ test "saved output sources name commands, paths, URLs, and MCP tools" {
         .{ .call = .{ .id = "file", .name = "read_file", .arguments_json = "{\"path\":\"src/\\u001b[2Jmain.zig\"}" }, .expected = "src/\\x1b[2Jmain.zig" },
         .{ .call = .{ .id = "fetch", .name = "web_fetch", .arguments_json = "{\"url\":\"https://fx.sh/docs\"}" }, .expected = "https://fx.sh/docs" },
         // A saved fetch names its URL as url_reader.writeDisplay shows it.
-        .{ .call = .{ .id = "fetch_secret", .name = "web_fetch", .arguments_json = "{\"url\":\"https://user:tok_test_1@fx.sh/docs?token=tok_test_2&q=zig\"}" }, .expected = "https://[redacted]@fx.sh/docs?token=[redacted]&q=zig" },
+        .{ .call = .{ .id = "fetch_secret", .name = "web_fetch", .arguments_json = "{\"url\":\"https://user:tok_test_1@fx.sh/docs?token=tok_test_2&q=zig\"}" }, .expected = "https://[redacted]@fx.sh/docs?token=[redacted]" },
         .{ .call = .{ .id = "fetch_port", .name = "web_fetch", .arguments_json = "{\"url\":\"https://user:pw@host:tok_test_3/x\"}" }, .expected = "[redacted URL]" },
         .{ .call = .{ .id = "mcp", .name = "mcp_linear_list_issues", .arguments_json = "{}" }, .expected = "mcp_linear_list_issues" },
         .{ .call = .{ .id = "grep", .name = "grep_files", .arguments_json = "{\"pattern\":\"needle\"}" }, .expected = null },
@@ -4050,7 +4050,7 @@ test "formatShortSafeTarget keeps non-path labels unchanged when equal to worksp
 test "a fetch's plain action names its URL without a password or a credential's value" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { url: []const u8, label: []const u8 }{
-        .{ .url = "https://example.com/p?a&token=tok_test_123&b=1#x&y", .label = "Fetching https://example.com/p?a&token=[redacted]&b=1#x&y" },
+        .{ .url = "https://example.com/p?a&token=tok_test_123&b=1#x&y", .label = "Fetching https://example.com/p?a&token=[redacted]" },
         .{ .url = "https://user:tok_test_123@example.com/p", .label = "Fetching https://[redacted]@example.com/p" },
         // The '/' ends the authority before the '@', so "tok" reads as a
         // port that is not a number, and none of the URL shows.
@@ -4078,7 +4078,7 @@ test "a fetch's plain action names its URL without a password or a credential's 
 test "formatShortSafeTarget names a fetch's URL without a password or a credential's value" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { url: []const u8, shown: []const u8 }{
-        .{ .url = "https://example.com/p?a&token=tok_test_123&b=1#x&y", .shown = "https://example.com/p?a&token=[redacted]&b=1#x&y" },
+        .{ .url = "https://example.com/p?a&token=tok_test_123&b=1#x&y", .shown = "https://example.com/p?a&token=[redacted]" },
         .{ .url = "https://user:tok_test_123@example.com/p", .shown = "https://[redacted]@example.com/p" },
         .{ .url = "https://medium.com/@writer/post", .shown = "https://medium.com/@writer/post" },
     };
@@ -4279,7 +4279,7 @@ test "ask-safe-labels: formatPermissionLabel redacts URL credentials and query s
         .{
             .url = "https://user:tok_example_1@example.com/docs?token=tok_example_2&q=zig",
             .forbidden = "tok_example_2",
-            .expected = "web_fetch https://[redacted]@example.com/docs?token=[redacted]&q=zig",
+            .expected = "web_fetch https://[redacted]@example.com/docs?token=[redacted]",
         },
         .{
             .url = "https://user:example-pass@host:tok_example_3/x",

@@ -5936,22 +5936,22 @@ test "a fetch row names its pages from the path the URL reader shows, so a URL i
     const docs = "https://example.com/docs";
     const Case = struct { entries: []const TranscriptEntry, details: []const ToolDetailRecord, rows: []const u8 };
     const cases = [_]Case{
-        // Two pages named "x" add the part of the shown path before it.
+        // Both nested URLs collapse to `[redacted]`, so neither adds a leaking path prefix.
         .{
             .entries = &.{ fetchEntryForTest(1, liveFetchStatusForTest(first)), fetchEntryForTest(2, liveFetchStatusForTest(second)) },
             .details = &.{ fetchDetailForTest(1, first, .completed), fetchDetailForTest(2, second, .completed) },
-            .rows = "● Fetched [redacted]@other.com/x, [redacted]@third.com/x · example.com",
+            .rows = "● Fetched [redacted], [redacted] · example.com",
         },
         .{
             .entries = &.{fetchEntryForTest(1, liveFetchStatusForTest(last_part))},
             .details = &.{fetchDetailForTest(1, last_part, .completed)},
-            .rows = "● Fetched [redacted]@other.com · example.com",
+            .rows = "● Fetched [redacted] · example.com",
         },
         // A shared row names each page from its shown path too.
         .{
             .entries = &.{ fetchEntryForTest(1, liveFetchStatusForTest(last_part)), fetchEntryForTest(2, liveFetchStatusForTest(docs)) },
             .details = &.{ fetchDetailForTest(1, last_part, .completed), fetchDetailForTest(2, docs, .completed) },
-            .rows = "● Fetched [redacted]@other.com, docs · example.com",
+            .rows = "● Fetched [redacted], docs · example.com",
         },
     };
     for (cases) |case| {
