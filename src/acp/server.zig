@@ -347,10 +347,9 @@ pub const ActiveSessionState = struct {
     /// Images the host staged from its store for the journal it opens next.
     /// Owned by the server allocator; cleared once the journal opens.
     staged_images: session_codec.StagedImages = .{},
-    /// What the last open that found images missing needs staged, all told:
-    /// an open turn's tool images can take a session past one window and one
-    /// prompt, and what a running session held must reopen.
-    staging_needed: StagedTotals = .{},
+    /// The missing image names the last open reported, eligible to stage past
+    /// `max_staged_images` up to `max_open_staged_images`. Owned by `state.alloc`.
+    staging_needed: std.array_hash_map.Auto(session_codec.ImageName, void) = .empty,
 
     pub fn retainGrant(self: *ActiveSessionState, alloc: Allocator, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) !void {
         for (self.session_grants) |*grant| {
@@ -1597,6 +1596,7 @@ fn destroyActiveSession(state: *ServerState) void {
     active.tool_identities.deinit(state.alloc);
     active.steering.deinit(state.alloc);
     active.staged_images.deinit(state.alloc);
+    active.staging_needed.deinit(state.alloc);
     types.freePermissionGrantSlice(state.alloc, active.session_grants);
     if (comptime !host_target.is_wasm) {
         if (state.cfg.allowsAcpMcp()) if (active.mcp_host) |h| {
@@ -3488,6 +3488,8 @@ fn handleKernelJournalOpen(
         .code = ErrorCode.invalid_params,
         .message = "Invalid libfx journal params",
     });
+    active.staging_needed.deinit(state.alloc);
+    active.staging_needed = .empty;
     var images: session_codec.ImageResolver = .{ .alloc = alloc, .staged = &active.staged_images };
     defer images.deinit();
     const opened = active.sink.openJournal(
@@ -3506,12 +3508,14 @@ fn handleKernelJournalOpen(
         error.OutOfMemory => return error.OutOfMemory,
         // The host stages them from its store, then opens again.
         error.ImagesMissing => {
-            var needed: StagedTotals = .{ .images = active.staged_images.images.count(), .bytes = active.staged_images.bytes };
-            for (images.missing.values()) |size| {
-                needed.images +|= 1;
-                needed.bytes +|= size;
+            var missing_bytes: usize = 0;
+            for (images.missing.values()) |size| missing_bytes +|= size;
+            if (active.staged_images.images.count() +| images.missing.count() > max_open_staged_images or
+                active.staged_images.bytes +| missing_bytes > max_staged_image_bytes)
+            {
+                return state.writer.writeError(alloc, msg.id, too_large);
             }
-            active.staging_needed = needed;
+            for (images.missing.keys()) |name| try active.staging_needed.put(state.alloc, name, {});
             return writeImagesNeeded(state, alloc, msg.id, images.missing.keys());
         },
         error.AgentNotFresh => return state.writer.writeError(alloc, msg.id, .{
@@ -3537,7 +3541,6 @@ fn handleKernelJournalOpen(
     defer opened.checkpoint_meta.free(alloc);
     // The history holds its own copies of every staged image it named.
     active.staged_images.clear(state.alloc);
-    active.staging_needed = .{};
     // The host runs the follow-ups the journal held, after any resume.
     const follow_ups = active.sink.takeHeldFollowUps();
     defer journal_events.freePendingInputs(state.alloc, follow_ups);
@@ -3615,12 +3618,12 @@ fn writeImagesNeeded(state: *ServerState, alloc: Allocator, id: ?jsonrpc.Request
 /// the open turn, which the window leaves out and which holds one prompt's
 /// images at most.
 /// An open that needs more, because its open turn's tools returned images
-/// beyond one prompt's, may stage what it reported missing
-/// (`ActiveSessionState.staging_needed`).
+/// beyond one prompt's, may stage the exact names it reported missing
+/// (`ActiveSessionState.staging_needed`) up to `max_open_staged_images` and
+/// within `max_staged_image_bytes`.
 const max_staged_images = (session_codec.ImageWindow{}).max_images + image_attachments.max_libfx_prompt_images;
-const max_staged_image_bytes = (session_codec.ImageWindow{}).max_bytes + image_attachments.max_libfx_prompt_images_bytes;
-
-const StagedTotals = struct { images: usize = 0, bytes: usize = 0 };
+const max_open_staged_images = max_staged_images * 2;
+const max_staged_image_bytes = session_codec.max_staged_image_bytes;
 
 /// The image window an open asks for, `{images, bytes}`, each at most the
 /// default: a host may keep fewer images, never more than an open stages.
@@ -3688,13 +3691,16 @@ fn handleKernelJournalImages(
         const name = session_codec.imageName(name_value.string) orelse return state.writer.writeError(alloc, msg.id, invalid);
         const reference = item.object.get("attachment") orelse return state.writer.writeError(alloc, msg.id, invalid);
         const attachment = host_attachments.idFromJson(reference) orelse return state.writer.writeError(alloc, msg.id, invalid);
-        if (active.staged_images.images.count() >= @max(max_staged_images, active.staging_needed.images)) return state.writer.writeError(alloc, msg.id, too_large);
+        const staged_count = active.staged_images.images.count();
+        if (staged_count >= max_staged_images and (staged_count >= max_open_staged_images or !active.staging_needed.contains(name))) {
+            return state.writer.writeError(alloc, msg.id, too_large);
+        }
         const bytes = store.take(state.alloc, attachment, image_attachments.max_image_bytes) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.AttachmentUnavailable => return state.writer.writeError(alloc, msg.id, invalid),
             error.AttachmentTooLarge => return state.writer.writeError(alloc, msg.id, too_large),
         };
-        if (bytes.len > @max(max_staged_image_bytes, active.staging_needed.bytes) -| active.staged_images.bytes) {
+        if (bytes.len > max_staged_image_bytes -| active.staged_images.bytes) {
             state.alloc.free(bytes);
             return state.writer.writeError(alloc, msg.id, too_large);
         }
