@@ -799,8 +799,12 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
     }
     for (parsed.array.items) |value| {
         const event = try envelope(value, cursor);
-        // A yield stands only until the turn does anything more.
-        if (event.kind != .turn_yielded) yielded = false;
+        // A yield stands until the open turn advances, ends, or is cancelled;
+        // queued input and history compaction do not move it.
+        switch (event.kind) {
+            .turn_yielded, .input_accepted, .input_withdrawn, .history_replaced => {},
+            .turn_committed, .turn_progress, .tool_intent, .turn_progress_cleared, .tool_result, .turn_resumed, .turn_cancelling => yielded = false,
+        }
         switch (event.kind) {
             .turn_committed => {
                 const turn = try parseTurn(alloc, event.data orelse return error.InvalidJournal, base.images);
@@ -842,6 +846,10 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
                     open = data;
                 }
                 open_seq = seq;
+                // Every progress records a step boundary after prior tool
+                // batches settled, including when compaction drops their steps.
+                running.clearRetainingCapacity();
+                results.clearRetainingCapacity();
                 // Each placed input was accepted in this turn and is placed once.
                 if (event.inputs) |placed| {
                     if (placed != .array) return error.InvalidJournal;
@@ -2905,4 +2913,284 @@ test "a yielded snapshot names its open turn's stored images" {
     defer folded.deinit(alloc);
     try std.testing.expectEqualStrings(png, folded.open_turn.?.user.images[0].inline_data.?);
     try std.testing.expect(folded.yielded);
+}
+
+test "queued input and history compaction keep a yielded turn yielded" {
+    const alloc = std.testing.allocator;
+    var progress = try testProgress(alloc, "long task");
+    defer progress.deinit(alloc);
+    const turn = try testTurn(alloc, "long task", "done");
+    defer types.freeHistoryTurn(alloc, turn);
+    const kept = try testTurn(alloc, "earlier", "ok");
+    defer types.freeHistoryTurn(alloc, kept);
+    const steer: Input = .{ .id = "in-1", .text = "note", .kind = .steer };
+    const follow_up: Input = .{ .id = "in-2", .text = "next", .kind = .follow_up };
+    const calls = [_]types.ToolCall{.{ .id = "call-1", .name = "lookup", .arguments_json = "{}" }};
+
+    const stays_yielded = [_][]const Event{
+        &.{ .{ .turn_progress = .{ .checkpoint = progress } }, .turn_yielded, .{ .input_accepted = steer } },
+        &.{ .{ .turn_progress = .{ .checkpoint = progress } }, .turn_yielded, .{ .input_accepted = follow_up } },
+        &.{ .{ .turn_progress = .{ .checkpoint = progress } }, .turn_yielded, .{ .input_accepted = steer }, .{ .input_withdrawn = "in-1" } },
+        &.{ .{ .turn_progress = .{ .checkpoint = progress } }, .turn_yielded, .{ .history_replaced = &.{kept} } },
+    };
+    for (stays_yielded) |events| {
+        const bytes = try testJournal(alloc, events);
+        defer alloc.free(bytes);
+        var folded = try foldFrom(alloc, bytes, .{});
+        defer folded.deinit(alloc);
+        try std.testing.expect(folded.yielded);
+    }
+
+    // A yielded snapshot stays yielded across the same non-advancing events.
+    var open_out: std.Io.Writer.Allocating = .init(alloc);
+    defer open_out.deinit();
+    try writeOpenTurn(&open_out.writer, "turn-y", progress, 0);
+    const base: Base = .{ .cursor = .{ .next_seq = 4, .turn = 2 }, .open_turn = open_out.written() };
+    var tail: std.Io.Writer.Allocating = .init(alloc);
+    defer tail.deinit();
+    var cursor = base.cursor;
+    try tail.writer.writeByte('[');
+    cursor = try cursor.write(&tail.writer, .{ .input_accepted = steer });
+    try tail.writer.writeByte(',');
+    cursor = try cursor.write(&tail.writer, .{ .input_withdrawn = "in-1" });
+    try tail.writer.writeByte(',');
+    _ = try cursor.write(&tail.writer, .{ .history_replaced = &.{kept} });
+    try tail.writer.writeByte(']');
+    var from_snap = try foldFrom(alloc, tail.written(), base);
+    defer from_snap.deinit(alloc);
+    try std.testing.expect(from_snap.yielded);
+
+    const clears_yielded = [_]Event{
+        .{ .turn_resumed = 0 },
+        .{ .turn_progress = .{ .checkpoint = progress } },
+        .{ .turn_committed = turn },
+        .turn_progress_cleared,
+        .{ .tool_intent = &calls },
+        .turn_cancelling,
+    };
+    for (clears_yielded) |after| {
+        const bytes = try testJournal(alloc, &.{
+            .{ .turn_progress = .{ .checkpoint = progress } },
+            .turn_yielded,
+            after,
+        });
+        defer alloc.free(bytes);
+        var folded = try foldFrom(alloc, bytes, .{});
+        defer folded.deinit(alloc);
+        try std.testing.expect(!folded.yielded);
+    }
+}
+
+test "a later progress clears earlier tool intents even after compaction" {
+    const alloc = std.testing.allocator;
+    var empty = try testProgress(alloc, "compact me");
+    defer empty.deinit(alloc);
+    var with_step = try testProgress(alloc, "compact me");
+    defer with_step.deinit(alloc);
+    const calls = [_]types.ToolCall{.{ .id = "call-1", .name = "lookup", .arguments_json = "{}" }};
+    const next_calls = [_]types.ToolCall{.{ .id = "call-2", .name = "lookup", .arguments_json = "{}" }};
+    const step_results = [_]types.PersistedToolResult{.{
+        .tool_call_id = @constCast("call-1"),
+        .tool_name = @constCast("lookup"),
+        .status = .success,
+        .output = @constCast("ok"),
+        .output_bytes = 2,
+        .stored_output_bytes = 2,
+    }};
+    const steps = [_]types.ToolExecutionStep{.{
+        .tool_calls = try types.dupeToolCallSlice(alloc, &calls),
+        .tool_results = try types.dupePersistedToolResults(alloc, &step_results),
+    }};
+    with_step.execution.tool_steps = try alloc.dupe(types.ToolExecutionStep, &steps);
+    const summary: types.HistoryTurn = .{ .compacted_summary = .{
+        .summary = @constCast("sum"),
+        .removed_turn_count = 0,
+        .compaction_count = 1,
+    } };
+    const recorded: ToolResult = .{ .id = "call-1", .name = "lookup", .failed = false, .output = "ok" };
+
+    // Full compaction path: prior progress had the step, history_replaced and
+    // a full turn_progress with empty tool_steps follow.
+    const compacted = try testJournal(alloc, &.{
+        .{ .turn_progress = .{ .checkpoint = empty } },
+        .{ .tool_intent = &calls },
+        .{ .tool_result = recorded },
+        .{ .turn_progress = .{ .checkpoint = with_step, .delta = .{ .base_seq = 1, .from = .{} } } },
+        .{ .history_replaced = &.{summary} },
+        .{ .turn_progress = .{ .checkpoint = empty } },
+    });
+    defer alloc.free(compacted);
+    var folded = try foldFrom(alloc, compacted, .{});
+    defer folded.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), folded.running_calls.len);
+    try std.testing.expectEqual(@as(usize, 0), folded.finished.len);
+
+    // Same sequence after superseded progress and tool_result payloads are nulled.
+    const null_result = try std.mem.replaceOwned(u8, alloc, compacted, "\"data\":{\"id\":\"call-1\",\"name\":\"lookup\",\"status\":\"success\",\"output\":\"ok\"}", "\"data\":null");
+    defer alloc.free(null_result);
+    var stripped = try foldFrom(alloc, null_result, .{});
+    defer stripped.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), stripped.running_calls.len);
+    try std.testing.expectEqual(@as(usize, 0), stripped.finished.len);
+
+    // Direct full progress and delta progress with empty tool_steps behave identically.
+    const direct_full = try testJournal(alloc, &.{
+        .{ .turn_progress = .{ .checkpoint = empty } },
+        .{ .tool_intent = &calls },
+        .{ .tool_result = recorded },
+        .{ .turn_progress = .{ .checkpoint = empty } },
+    });
+    defer alloc.free(direct_full);
+    var folded_full = try foldFrom(alloc, direct_full, .{});
+    defer folded_full.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), folded_full.running_calls.len);
+    try std.testing.expectEqual(@as(usize, 0), folded_full.finished.len);
+
+    const direct_delta = try testJournal(alloc, &.{
+        .{ .turn_progress = .{ .checkpoint = empty } },
+        .{ .tool_intent = &calls },
+        .{ .turn_progress = .{ .checkpoint = empty, .delta = .{ .base_seq = 1, .from = .{} } } },
+    });
+    defer alloc.free(direct_delta);
+    var folded_delta = try foldFrom(alloc, direct_delta, .{});
+    defer folded_delta.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), folded_delta.running_calls.len);
+
+    // A reused call id announced after compaction does not inherit the stale result.
+    const reused = try testJournal(alloc, &.{
+        .{ .turn_progress = .{ .checkpoint = empty } },
+        .{ .tool_intent = &calls },
+        .{ .tool_result = recorded },
+        .{ .turn_progress = .{ .checkpoint = empty } },
+        .{ .tool_intent = &calls },
+    });
+    defer alloc.free(reused);
+    var folded_reused = try foldFrom(alloc, reused, .{});
+    defer folded_reused.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), folded_reused.running_calls.len);
+    try std.testing.expectEqualStrings("call-1", folded_reused.running_calls[0].id);
+    try std.testing.expectEqual(@as(usize, 0), folded_reused.finished.len);
+
+    // An in-flight tool_intent with no later progress (including after input or resume) stays running.
+    const in_flight = try testJournal(alloc, &.{
+        .{ .turn_progress = .{ .checkpoint = empty } },
+        .{ .tool_intent = &calls },
+        .{ .input_accepted = .{ .id = "s1", .text = "wait" } },
+        .{ .turn_resumed = 1 },
+    });
+    defer alloc.free(in_flight);
+    var folded_running = try foldFrom(alloc, in_flight, .{});
+    defer folded_running.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), folded_running.running_calls.len);
+    try std.testing.expectEqualStrings("call-1", folded_running.running_calls[0].id);
+    try std.testing.expectEqual(@as(usize, 0), folded_running.finished.len);
+
+    // A new intent after compaction is kept without resurrecting the compacted one.
+    const after_compact = try testJournal(alloc, &.{
+        .{ .turn_progress = .{ .checkpoint = empty } },
+        .{ .tool_intent = &calls },
+        .{ .turn_progress = .{ .checkpoint = empty } },
+        .{ .tool_intent = &next_calls },
+    });
+    defer alloc.free(after_compact);
+    var folded_next = try foldFrom(alloc, after_compact, .{});
+    defer folded_next.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), folded_next.running_calls.len);
+    try std.testing.expectEqualStrings("call-2", folded_next.running_calls[0].id);
+}
+
+test "random event sequences preserve yielded across non-advancing events" {
+    const alloc = std.testing.allocator;
+    var progress = try testProgress(alloc, "task");
+    defer progress.deinit(alloc);
+    const turn = try testTurn(alloc, "task", "done");
+    defer types.freeHistoryTurn(alloc, turn);
+    const kept = try testTurn(alloc, "old", "ok");
+    defer types.freeHistoryTurn(alloc, kept);
+    var prng = std.Random.DefaultPrng.init(0x5eed_1234);
+    const rng = prng.random();
+    var id_buf: [32][16]u8 = undefined;
+
+    for (0..200) |_| {
+        const len = rng.intRangeAtMost(usize, 1, 32);
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var cursor: Cursor = .{};
+        try out.writer.writeByte('[');
+        var open = false;
+        var expected_yielded = false;
+        var next_input: usize = 0;
+        var active_inputs: [32][]const u8 = undefined;
+        var active_len: usize = 0;
+        for (0..len) |step| {
+            if (step > 0) try out.writer.writeByte(',');
+            const choice = rng.uintLessThan(u8, 8);
+            const event: Event = switch (choice) {
+                0 => blk: {
+                    open = true;
+                    expected_yielded = false;
+                    break :blk .{ .turn_progress = .{ .checkpoint = progress } };
+                },
+                1 => blk: {
+                    if (!open) {
+                        open = true;
+                        expected_yielded = false;
+                        break :blk .{ .turn_progress = .{ .checkpoint = progress } };
+                    }
+                    expected_yielded = true;
+                    break :blk .turn_yielded;
+                },
+                2 => blk: {
+                    const id = std.mem.print(&id_buf[next_input], "in-{d}", .{next_input}) catch unreachable;
+                    next_input += 1;
+                    active_inputs[active_len] = id;
+                    active_len += 1;
+                    break :blk .{ .input_accepted = .{ .id = id, .text = "msg", .kind = if (rng.boolean()) .steer else .follow_up } };
+                },
+                3 => blk: {
+                    if (active_len == 0) {
+                        open = true;
+                        expected_yielded = false;
+                        break :blk .{ .turn_progress = .{ .checkpoint = progress } };
+                    }
+                    const pick = rng.uintLessThan(usize, active_len);
+                    const id = active_inputs[pick];
+                    active_inputs[pick] = active_inputs[active_len - 1];
+                    active_len -= 1;
+                    break :blk .{ .input_withdrawn = id };
+                },
+                4 => .{ .history_replaced = &.{kept} },
+                5 => blk: {
+                    if (!open) {
+                        open = true;
+                        expected_yielded = false;
+                        break :blk .{ .turn_progress = .{ .checkpoint = progress } };
+                    }
+                    expected_yielded = false;
+                    break :blk .{ .turn_resumed = rng.intRangeAtMost(u8, 0, 2) };
+                },
+                6 => blk: {
+                    if (!open) {
+                        open = true;
+                        expected_yielded = false;
+                        break :blk .{ .turn_progress = .{ .checkpoint = progress } };
+                    }
+                    expected_yielded = false;
+                    break :blk .turn_cancelling;
+                },
+                else => blk: {
+                    open = false;
+                    expected_yielded = false;
+                    // Ending a turn drops pending steers, so stop withdrawing prior ids.
+                    active_len = 0;
+                    break :blk if (rng.boolean()) .{ .turn_committed = turn } else .turn_progress_cleared;
+                },
+            };
+            cursor = try cursor.write(&out.writer, event);
+        }
+        try out.writer.writeByte(']');
+        var folded = try foldFrom(alloc, out.written(), .{});
+        defer folded.deinit(alloc);
+        try std.testing.expectEqual(expected_yielded, folded.yielded);
+    }
 }
