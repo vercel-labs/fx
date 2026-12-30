@@ -2282,7 +2282,7 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
     if (!existsSync(settingsPath)) return false;
     const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
     const approved = settings.workspaces?.[repoKey]?.enabledMcpjsonServers;
-    return Array.isArray(approved) && approved.some((e: string) => /@[0-9a-f]{16}$/.test(e));
+    return Array.isArray(approved) && approved.some((e: string) => /\t[0-9a-f]{16}$/.test(e));
   }
 
   test(
@@ -2318,7 +2318,7 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
         );
         const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
         expect(settings.workspaces[repoKey].enableAllProjectMcpServers).toBeUndefined();
-        expect(settings.workspaces[repoKey].enabledMcpjsonServers).toEqual([expect.stringMatching(/^project@[0-9a-f]{16}$/)]);
+        expect(settings.workspaces[repoKey].enabledMcpjsonServers).toEqual([expect.stringMatching(/^project\t[0-9a-f]{16}$/)]);
         await session.kill();
         session = null;
         rmSync(pidPath, { force: true });
