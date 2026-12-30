@@ -26,7 +26,6 @@ assert.equal(typeof listModels, "function");
 
 const scriptDir = fileURLToPath(new URL(".", import.meta.url));
 const realNativeAddon = resolve(scriptDir, "../../zig-out/lib/libfx.node");
-const realWasm = resolve(scriptDir, "../../zig-out/bin/fx-core.wasm");
 const dir = await mkdtemp(resolve(tmpdir(), "libfx-loader-"));
 process.once("exit", () => rmSync(dir, { recursive: true, force: true }));
 const nativePath = resolve(dir, "native.mjs");
@@ -141,12 +140,10 @@ for (const gatewayChatUrl of [
   "http://127.0.0.1:9999/chat?#",
   "https://ai-gateway.vercel.sh/v3/ai/language-model",
 ]) {
-  for (const backend of ["native", "wasm"]) {
-    await assert.rejects(
-      createFxEngine({ backend, nativeAddon: realNativeAddon, wasm: realWasm, apiKey: "loader-key", gatewayChatUrl }),
-      TypeError,
-    );
-  }
+  await assert.rejects(
+    createFxEngine({ backend: "native", nativeAddon: realNativeAddon, apiKey: "loader-key", gatewayChatUrl }),
+    TypeError,
+  );
 }
 
 await assert.rejects(
@@ -282,36 +279,43 @@ const savedGlobalFetch = globalThis.fetch;
 globalThis.fetch = async (input) => {
   throw new Error(`unexpected global fetch: ${String(input)}`);
 };
+function createUntouchedWasmSpy() {
+  let touched = false;
+  const wasm = new Proxy(pathToFileURL(resolve(dir, "unused-fx-core.wasm")), {
+    get(target, prop) {
+      touched = true;
+      return Reflect.get(target, prop);
+    },
+  });
+  return { wasm, wasTouched: () => touched };
+}
 try {
-  // Reject embedded NUL bytes across backends so env strings cannot truncate.
-  for (const backend of ["native", "wasm"]) {
-    for (const [options, field] of [
-      [{ apiKey: "loader\0key" }, "apiKey"],
-      [{ apiKey: "loader-key", model: "openai/\0model" }, "model"],
-      [{ apiKey: "loader-key", model: { id: "openai/\0model" } }, "model.id"],
-      [{ apiKey: "loader-key", gatewayChatUrl: "http://127.0.0.1:9999/chat\0x" }, "gatewayChatUrl"],
-    ]) {
-      await assert.rejects(
-        createFxEngine({ backend, nativeAddon: realNativeAddon, wasm: realWasm, home: loaderHome, ...options }),
-        (error) => error instanceof TypeError && error.message.includes(field) && error.message.includes("NUL"),
-        `expected NUL rejection for ${field} on ${backend}`,
-      );
-    }
+  // Reject embedded NUL bytes on native so env strings cannot truncate.
+  for (const [options, field] of [
+    [{ apiKey: "loader\0key" }, "apiKey"],
+    [{ apiKey: "loader-key", model: "openai/\0model" }, "model"],
+    [{ apiKey: "loader-key", model: { id: "openai/\0model" } }, "model.id"],
+    [{ apiKey: "loader-key", gatewayChatUrl: "http://127.0.0.1:9999/chat\0x" }, "gatewayChatUrl"],
+  ]) {
     await assert.rejects(
-      createFxEngine({
-        backend,
-        nativeAddon: realNativeAddon,
-        wasm: realWasm,
-        home: loaderHome,
-        apiKey: "loader-key",
-        gatewayChatUrl: `http://127.0.0.1:9999/${" ".repeat(6000)}x`,
-      }),
-      RangeError,
-      `expected RangeError for expanded gatewayChatUrl on ${backend}`,
+      createFxEngine({ backend: "native", nativeAddon: realNativeAddon, home: loaderHome, ...options }),
+      (error) => error instanceof TypeError && error.message.includes(field) && error.message.includes("NUL"),
+      `expected NUL rejection for ${field} on native`,
     );
   }
+  await assert.rejects(
+    createFxEngine({
+      backend: "native",
+      nativeAddon: realNativeAddon,
+      home: loaderHome,
+      apiKey: "loader-key",
+      gatewayChatUrl: `http://127.0.0.1:9999/${" ".repeat(6000)}x`,
+    }),
+    RangeError,
+    "expected RangeError for expanded gatewayChatUrl on native",
+  );
 
-  // Normalize gatewayChatUrl once across native, auto, and wasm backends.
+  // Normalize gatewayChatUrl once across native and auto backends without touching Wasm.
   const urlCases = [
     ["http://127.1:9999/chat", "http://127.0.0.1:9999/chat", true],
     [" http://127.0.0.1:9999/chat ", "http://127.0.0.1:9999/chat", true],
@@ -324,6 +328,7 @@ try {
   async function assertNormalizedUrl(backend, inputUrl, expectedUrl, isLoopback) {
     const seenUrls = [];
     let nativeCalls = 0;
+    const wasmSpy = createUntouchedWasmSpy();
     const spyAddon = {
       ...addon,
       createCore(options) {
@@ -344,7 +349,7 @@ try {
     const agent = await createFxEngine({
       backend,
       nativeAddon: spyAddon,
-      wasm: realWasm,
+      wasm: wasmSpy.wasm,
       home: loaderHome,
       workspaceRoot: dir,
       apiKey: "loader-key",
@@ -359,15 +364,12 @@ try {
     } finally {
       await agent.close();
     }
-    if (backend === "auto" || backend === "native") {
-      assert.equal(nativeCalls, 1, `${backend} must stay on native for ${JSON.stringify(inputUrl)}`);
-    } else {
-      assert.equal(nativeCalls, 0);
-    }
+    assert.equal(nativeCalls, 1, `${backend} must stay on native for ${JSON.stringify(inputUrl)}`);
+    assert.equal(wasmSpy.wasTouched(), false, `${backend} must not touch Wasm for ${JSON.stringify(inputUrl)}`);
     assert.ok(seenUrls.includes(expectedUrl), `${backend} expected ${expectedUrl}, got ${JSON.stringify(seenUrls)}`);
   }
   for (const [inputUrl, expectedUrl, isLoopback] of urlCases) {
-    for (const backend of ["native", "auto", "wasm"]) {
+    for (const backend of ["native", "auto"]) {
       await assertNormalizedUrl(backend, inputUrl, expectedUrl, isLoopback);
     }
   }
@@ -399,7 +401,7 @@ try {
     const trail = pads[next(pads.length)];
     const inputUrl = `${lead}${scheme}://${rawHost}:${rawPort}/chat/${seed}${trail}`;
     const expectedUrl = `http://${normHost}:${port}/chat/${seed}`;
-    await assertNormalizedUrl(seed % 2 === 0 ? "auto" : "wasm", inputUrl, expectedUrl, true);
+    await assertNormalizedUrl(seed % 2 === 0 ? "auto" : "native", inputUrl, expectedUrl, true);
   }
 
   // Semantic native startup errors must not silently fall back to Wasm.
@@ -409,25 +411,19 @@ try {
       libfxApiVersion: 4,
       createCore() { throw thrown; },
     };
-    let wasmTouched = false;
-    const failingWasm = new Proxy(new URL(pathToFileURL(realWasm).href), {
-      get(target, prop) {
-        wasmTouched = true;
-        return Reflect.get(target, prop);
-      },
-    });
+    const wasmSpy = createUntouchedWasmSpy();
     await assert.rejects(
       createFxEngine({
         backend: "auto",
         nativeAddon: rejectingAddon,
-        wasm: failingWasm,
+        wasm: wasmSpy.wasm,
         home: loaderHome,
         apiKey: "loader-key",
       }),
       (error) => error === thrown && error.code === code,
       `backend: "auto" must rethrow ${code} without falling back to Wasm`,
     );
-    assert.equal(wasmTouched, false, `backend: "auto" must not touch Wasm on ${code}`);
+    assert.equal(wasmSpy.wasTouched(), false, `backend: "auto" must not touch Wasm on ${code}`);
   }
 
   // A transient native candidate resolution error must not poison later lookups.
