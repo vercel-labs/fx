@@ -884,9 +884,8 @@ fn ensureThreadedIo() void {
     if (threaded_io_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
         threaded_io = std.Io.Threaded.init(std.heap.c_allocator, .{ .async_limit = io_mod.process_async_limit });
         io_mod.setIo(threaded_io.?.io());
-        // Node.js owns the environment and may grow it at any time, which
-        // can move and free libc's array, so it is read at each use.
-        io_mod.setLibcEnviron();
+        // Leave the environment unset: Node.js owns and mutates libc's
+        // environment concurrently, and every addon option crosses `createCore`.
         threaded_io_state.store(2, .release);
         return;
     }
@@ -900,7 +899,7 @@ fn throw(env: c.napi_env, code: [*:0]const u8, message: [*:0]const u8) c.napi_va
 
 fn statusOk(env: c.napi_env, status: c.napi_status, message: [*:0]const u8) bool {
     if (status == c.napi_ok) return true;
-    _ = c.napi_throw_error(env, "LIBFX_NAPI", message);
+    if (!exceptionPending(env)) _ = c.napi_throw_error(env, "LIBFX_NAPI", message);
     return false;
 }
 
@@ -1351,21 +1350,41 @@ fn takeCoreFetch(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.nap
     var argv: [1]c.napi_value = undefined;
     const handle = runtimeHandleArg(env, info, &argv) orelse return null;
     const runtime = lockRuntime(env, handle) orelse return null;
-    defer unlockRuntime(handle);
     const io = io_mod.getIo();
     runtime.fetch.mutex.lockUncancelable(io);
-    defer runtime.fetch.mutex.unlock(io);
     const decision = fetch_state.decide(runtime.fetch.phase, .take_request);
-    if (decision.action != .applied) return nullValue(env);
+    if (decision.action != .applied) {
+        runtime.fetch.mutex.unlock(io);
+        unlockRuntime(handle);
+        return nullValue(env);
+    }
+    const request_bytes = runtime.fetch.request;
+    runtime.fetch.request = .empty;
+    var body_bytes = runtime.fetch.request_body;
+    runtime.fetch.request_body = .empty;
+    runtime.fetch.phase = decision.phase;
+    runtime.fetch.mutex.unlock(io);
+    unlockRuntime(handle);
+    defer secret.zeroAndFree(std.heap.c_allocator, request_bytes.allocatedSlice());
+    defer body_bytes.deinit(std.heap.c_allocator);
+    var delivered = false;
+    defer if (!delivered) {
+        handle.mutex.lockUncancelable(io);
+        defer unlockRuntime(handle);
+        if (handle.runtime) |active| _ = active.fetch.completeResponse(.{ .fail = decision.phase.awaiting_response });
+    };
     // `request` is the JSON metadata record; `body` is the raw request body.
     var value: c.napi_value = undefined;
     if (!statusOk(env, c.napi_create_object(env, &value), "could not allocate fetch request")) return null;
-    const request = bufferFromBytes(env, runtime.fetch.request.items, "could not allocate fetch request Buffer") orelse return null;
-    const body = bufferFromBytes(env, runtime.fetch.request_body.items, "could not allocate fetch body Buffer") orelse return null;
-    if (!statusOk(env, c.napi_set_named_property(env, value, "request", request), "could not publish fetch request")) return null;
-    if (!statusOk(env, c.napi_set_named_property(env, value, "body", body), "could not publish fetch body")) return null;
-    runtime.fetch.clearPendingRequest();
-    runtime.fetch.phase = decision.phase;
+    const request = bufferFromBytes(env, request_bytes.items, "could not allocate fetch request Buffer") orelse return null;
+    const body = bufferFromBytes(env, body_bytes.items, "could not allocate fetch body Buffer") orelse return null;
+    const attrs: c.napi_property_attributes = @intCast(c.napi_writable | c.napi_enumerable | c.napi_configurable);
+    const props = [_]c.napi_property_descriptor{
+        .{ .utf8name = "request", .value = request, .attributes = attrs },
+        .{ .utf8name = "body", .value = body, .attributes = attrs },
+    };
+    if (!statusOk(env, c.napi_define_properties(env, value, props.len, &props), "could not publish fetch request")) return null;
+    delivered = true;
     return value;
 }
 

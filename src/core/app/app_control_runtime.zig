@@ -531,6 +531,11 @@ pub const State = struct {
         dirs.session.deleteFile(io_mod.getIo(), "wait.json") catch {};
     }
 
+    /// Whether this key has already taken `id`.
+    fn isSeen(self: *const State, id: []const u8) bool {
+        return self.seen.contains(seenDigest(&self.key, id));
+    }
+
     /// Takes `id` once per key.
     fn noteSeen(self: *State, alloc: Allocator, id: []const u8) Seen {
         const digest = seenDigest(&self.key, id);
@@ -565,6 +570,14 @@ fn isSafeId(id: []const u8) bool {
         const ok = std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.';
         if (!ok) return false;
     }
+    return true;
+}
+
+/// Whether `file_name` already exists in `acks_dir` (fails closed on stat
+/// errors other than `FileNotFound`, and never follows a symlink).
+fn hasAck(acks_dir: std.Io.Dir, file_name: []const u8) bool {
+    _ = acks_dir.statFile(io_mod.getIo(), file_name, .{ .follow_symlinks = false }) catch |err|
+        return err != error.FileNotFound;
     return true;
 }
 
@@ -1370,7 +1383,10 @@ pub fn Runtime(comptime App: type) type {
             const cmd = switch (verifyInboxFile(app, arena_state.allocator(), dirs.inbox, name) orelse return) {
                 .command => |value| value,
                 .refused => |reason| {
-                    writeAck(app, dirs, file_id, "unknown", .rejected, reason);
+                    // Keep any prior ack, including after a reload with an empty seen set.
+                    if (isSafeId(file_id) and !app.control.isSeen(file_id) and !hasAck(dirs.acks, name)) {
+                        writeAck(app, dirs, file_id, "unknown", .rejected, reason);
+                    }
                     keepRejected(dirs, name, reason);
                     return;
                 },
