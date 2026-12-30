@@ -675,7 +675,26 @@ class StableTagBeforeVersionFileTests(StableTagDispatchTests):
 
 _REGISTRY = "https://registry.npmjs.org/"
 _PUBLISH_CONFIG = {"access": "public", "registry": _REGISTRY}
-_PROXY_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+_PROXY_VARS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "NODE_TLS_REJECT_UNAUTHORIZED",
+    "NODE_EXTRA_CA_CERTS",
+)
+_PUBLISH_FLAGS = (
+    f"--registry={_REGISTRY}",
+    "--strict-ssl=true",
+    "--proxy=null",
+    "--https-proxy=null",
+    "--scope=",
+    f"--@libfx:registry={_REGISTRY}",
+)
 _NATIVE_PACKAGES = PACKAGES[1:]
 
 
@@ -789,16 +808,18 @@ class PublishInstallAndPackageManifestTests(unittest.TestCase):
         prefixes: set[str] = set()
         for raw in workflow.splitlines():
             line = raw.strip()
-            if not line or line.startswith("#"):
+            if not line or line.startswith("#") or "npm ci" not in line:
                 continue
             if line.startswith("run:"):
                 line = line[len("run:") :].strip()
-            if not line.startswith("npm ci "):
-                continue
-            tokens = shlex.split(line)
-            self.assertIn("--ignore-scripts", tokens, f"missing --ignore-scripts: {line}")
-            self.assertIn("--prefix", tokens, f"missing --prefix: {line}")
-            prefixes.add(tokens[tokens.index("--prefix") + 1])
+            for segment in re.split(r"&&|\|\||[;|]", line):
+                tokens = shlex.split(segment, comments=True)
+                for idx in range(len(tokens) - 1):
+                    if tokens[idx] == "npm" and tokens[idx + 1] == "ci":
+                        call = tokens[idx + 2 :]
+                        self.assertIn("--ignore-scripts", call, f"missing --ignore-scripts: {segment.strip()}")
+                        self.assertIn("--prefix", call, f"missing --prefix: {segment.strip()}")
+                        prefixes.add(call[call.index("--prefix") + 1])
         self.assertEqual(prefixes, {"sdk/tools", "sdk/node", "sdk/durable"})
 
     def test_assemble_package_jq_rejects_altered_or_extra_publish_config(self) -> None:
@@ -832,6 +853,11 @@ class PublishInstallAndPackageManifestTests(unittest.TestCase):
                     mutated["publishConfig"] = cfg
                 res = subprocess.run(["jq", "-e", jq_filter], input=json.dumps(mutated), text=True, capture_output=True)
                 self.assertNotEqual(res.returncode, 0, f"expected failure for {label}")
+        for tag_val in ("latest", "dev", ""):
+            with self.subTest(case=f"top_level_tag_{tag_val!r}"):
+                mutated = {**real_manifest, "tag": tag_val}
+                res = subprocess.run(["jq", "-e", jq_filter], input=json.dumps(mutated), text=True, capture_output=True)
+                self.assertNotEqual(res.returncode, 0, f"expected failure for top-level tag={tag_val!r}")
 
 
 class PublishStepManifestCheckTests(unittest.TestCase):
@@ -927,6 +953,8 @@ raise SystemExit(0)
             ("native_missing_publish_config", lambda: mutate_pkg(_NATIVE_PACKAGES[1], lambda m: m.pop("publishConfig"))),
             ("libfx_wrong_version", lambda: mutate_pkg("libfx", lambda m: m.update({"version": "9.9.9"}))),
             ("native_wrong_version", lambda: mutate_pkg(_NATIVE_PACKAGES[2], lambda m: m.update({"version": "9.9.9"}))),
+            ("libfx_top_level_tag", lambda: mutate_pkg("libfx", lambda m: m.update({"tag": "latest"}))),
+            ("native_top_level_tag", lambda: mutate_pkg(_NATIVE_PACKAGES[0], lambda m: m.update({"tag": "latest"}))),
             ("libfx_dependencies", lambda: mutate_pkg("libfx", lambda m: m.update({"dependencies": {"a": "1.0.0"}}))),
             ("libfx_dev_dependencies", lambda: mutate_pkg("libfx", lambda m: m.update({"devDependencies": {"a": "1.0.0"}}))),
             ("libfx_peer_dependencies", lambda: mutate_pkg("libfx", lambda m: m.update({"peerDependencies": {"a": "1.0.0"}}))),
@@ -947,8 +975,11 @@ raise SystemExit(0)
             ("duplicate_native_name", lambda: (_write_valid_bundle(self.artifacts), _write_archive(self.artifacts / "libfx-native" / "libfx-darwin-x64.tgz", [("package/package.json", json.dumps(_valid_manifest("@libfx/libfx-darwin-arm64")).encode())]))),
             ("duplicate_pkg_json_entry", lambda: (_write_valid_bundle(self.artifacts), _write_archive(self.artifacts / "libfx-package.tgz", [("package/package.json", json.dumps({**_valid_manifest("libfx"), "publishConfig": {**_PUBLISH_CONFIG, "proxy": "http://127.0.0.1:8080"}}).encode()), ("package/package.json", json.dumps(_valid_manifest("libfx")).encode())]))),
             ("dotslash_pkg_json_entry", lambda: (_write_valid_bundle(self.artifacts), _write_archive(self.artifacts / "libfx-package.tgz", [("package/package.json", json.dumps(_valid_manifest("libfx")).encode()), ("./package/package.json", json.dumps(_valid_manifest("libfx")).encode())]))),
+            ("mixed_case_pkg_json_entry", lambda: (_write_valid_bundle(self.artifacts), _write_archive(self.artifacts / "libfx-package.tgz", [("package/package.json", json.dumps(_valid_manifest("libfx")).encode()), ("package/Package.json", json.dumps(_valid_manifest("libfx")).encode())]))),
             ("concatenated_json", lambda: (_write_valid_bundle(self.artifacts), _write_archive(self.artifacts / "libfx-package.tgz", [("package/package.json", b"{}\n" + json.dumps(_valid_manifest("libfx")).encode())]))),
             ("missing_libfx_tarball", lambda: (_write_valid_bundle(self.artifacts), (self.artifacts / "libfx-package.tgz").unlink())),
+            ("npmrc_file", lambda: (_write_valid_bundle(self.artifacts), (self.artifacts / ".npmrc").write_text("registry=https://example.invalid/\n", encoding="utf-8"))),
+            ("npmrc_symlink", lambda: (_write_valid_bundle(self.artifacts), (self.artifacts / ".npmrc").symlink_to(self.root / "target-npmrc"))),
         ]
         for label, setup in cases:
             with self.subTest(case=label):
@@ -999,6 +1030,17 @@ raise SystemExit(0)
                 self.assertNotEqual(res.returncode, 0, f"trial {trial} ({target}, {kind}) unexpectedly passed")
                 self.assertEqual(calls, [], f"trial {trial} called npm before failing: {calls}")
 
+    def _assert_publish_flags(self, tokens: list[str]) -> None:
+        options = tokens[: tokens.index("--")] if "--" in tokens else tokens
+        for flag in _PUBLISH_FLAGS:
+            key = flag[2:].split("=", 1)[0]
+            matches = [
+                t
+                for t in options
+                if t.startswith("-") and re.sub(r"^(?:no-)+", "", t.lstrip("-").split("=", 1)[0]) == key
+            ]
+            self.assertEqual(matches, [flag], f"expected {flag} once in {options}, found {matches}")
+
     def test_both_npm_publish_calls_pass_registry_and_strict_ssl(self) -> None:
         import shlex
 
@@ -1011,9 +1053,7 @@ raise SystemExit(0)
         for line in publish_lines:
             with self.subTest(line=line):
                 cmd = line.split("npm publish ", 1)[1].split(";", 1)[0].strip()
-                tokens = shlex.split(cmd)
-                self.assertEqual([t for t in tokens if t.startswith("--registry")], [f"--registry={_REGISTRY}"])
-                self.assertEqual([t for t in tokens if "strict-ssl" in t], ["--strict-ssl=true"])
+                self._assert_publish_flags(shlex.split(cmd))
 
     def test_full_publish_step_checks_flags_and_proxy_env_on_bash4(self) -> None:
         bash4 = _find_bash4()
@@ -1030,5 +1070,4 @@ raise SystemExit(0)
         for call in calls:
             self.assertEqual(call["proxy"], {}, call)
         for call in publishes:
-            self.assertIn(f"--registry={_REGISTRY}", call["args"])
-            self.assertIn("--strict-ssl=true", call["args"])
+            self._assert_publish_flags(call["args"][1:])
