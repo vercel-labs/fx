@@ -13,7 +13,9 @@ export type Setup = Options & { settings?: object; mode?: "ask" | "auto" | "full
   /// Signs in with a fake Vercel login, not with an API key.
   login?: boolean;
   /// Records compact tool-result summaries and image part counts on model.request events.
-  recordResults?: boolean };
+  recordResults?: boolean;
+  /// Writes each non-ping model request body to /box/run/req-<n>.json.
+  saveRequests?: boolean };
 export type Seen = { at: number; room: string; name: string; data: Record<string, any>; log?: string };
 const quote = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;
 
@@ -40,7 +42,7 @@ export class Fx {
   readonly model = {
     says: (say: string, seconds = 0) => void this.answers.push({ say, seconds }),
     subagentSays: (say: string) => void this.answers.push({ say, chat: "subagent" }),
-    calls: (tool: string, input: object) => void this.answers.push({ tool, input }),
+    calls: (tool: string, input: object, providerMetadata?: Record<string, unknown>) => void this.answers.push({ tool, input, ...(providerMetadata ? { providerMetadata } : {}) }),
     callsBatch: (list: { tool: string; input: object; id?: string }[]) => void this.answers.push({ calls: list }),
     runs: (command: string) => void this.answers.push({ tool: "shell", input: { request: { action: "run", command } } }),
     /// Answers the next request from `chat` with an HTTP error instead of a
@@ -55,8 +57,8 @@ export class Fx {
 
   /// Opens fx in a terminal of 120 by 40.
   async open(args = "") {
-    await this.box.run("mkdir -p /box/run; if [ -f /box/run/model.pid ]; then kill $(cat /box/run/model.pid); fi; rm -f /box/run/seen /box/run/trace /box/run/tape /box/run/model.pid /box/run/code");
-    await this.box.write("/box/run/answers.json", JSON.stringify({ answers: this.answers.splice(0), pingSeconds: this.setup.pingSeconds ?? 0, reviewerQuotes: this.setup.reviewerQuotes, ...(this.modelList ? { models: this.modelList } : {}), ...(this.setup.recordResults ? { recordResults: true } : {}) }));
+    await this.box.run("mkdir -p /box/run; if [ -f /box/run/model.pid ]; then kill $(cat /box/run/model.pid); fi; rm -f /box/run/seen /box/run/trace /box/run/tape /box/run/model.pid /box/run/code /box/run/req-*.json");
+    await this.box.write("/box/run/answers.json", JSON.stringify({ answers: this.answers.splice(0), pingSeconds: this.setup.pingSeconds ?? 0, reviewerQuotes: this.setup.reviewerQuotes, ...(this.modelList ? { models: this.modelList } : {}), ...(this.setup.recordResults ? { recordResults: true } : {}), ...(this.setup.saveRequests ? { saveRequests: true } : {}) }));
     await this.box.run("(bun /box/model.ts > /box/run/model.log 2>&1 & echo $! > /box/run/model.pid)");
     if (!(await this.until("model.ready"))) throw new Error(`the fake model did not start: ${(await this.box.run("cat /box/run/model.log")).out}`);
     const env = {
