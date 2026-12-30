@@ -600,6 +600,329 @@ tmuxTest(
 );
 
 tmuxTest(
+  "composer shortcuts pressed immediately after two quick Escapes preserve input order",
+  async () => {
+    const active = await startFx(true, 1, false, "input");
+    const tracePath = join(root!, "trace.log");
+    try {
+      // With the slash menu open on `/`, Esc #1 closes the menu, Esc #2 arms
+      // double-Esc clear, Ctrl+U removes `/`, and `after` stays in the composer.
+      await active.sendLiteralText("/");
+      await active.waitForText("esc close", WAIT_TIMEOUT_MS);
+      await active.sendHexBytes(["1b", "1b", "15", ...textHex("after")]);
+      const afterCtrlU = await active.waitForPane(
+        (pane) => lastComposerLine(pane)?.includes("after") ?? false,
+        WAIT_TIMEOUT_MS,
+      );
+      expect(lastComposerLine(afterCtrlU)).toBe("┃ after");
+      expect(afterCtrlU).not.toContain("esc close");
+
+      // With a plain draft, both Escs clear `abc` via double-Esc (not leaving
+      // `abc` for Ctrl+A to yield `Xabc`), then Ctrl+A and `X` leave `X`.
+      await active.sendHexBytes(["15"]);
+      await active.waitForPane(hasEmptyComposer, WAIT_TIMEOUT_MS);
+      await active.sendLiteralText("abc");
+      await active.waitForPane((pane) => lastComposerLine(pane) === "┃ abc", WAIT_TIMEOUT_MS);
+      await active.sendHexBytes(["1b", "1b", "01", "58"]);
+      const afterCtrlA = await active.waitForPane(
+        (pane) => lastComposerLine(pane)?.includes("X") ?? false,
+        WAIT_TIMEOUT_MS,
+      );
+      expect(lastComposerLine(afterCtrlA)).toBe("┃ X");
+      expect(readFileSync(tracePath, "utf8")).toContain("draft cleared reason=double_escape");
+
+      // With the slash menu open on `/`, Esc #1 closes it, Esc #2 arms clear,
+      // and Ctrl+A moves before `/` so `X` yields `X/`.
+      await active.sendHexBytes(["15"]);
+      await active.waitForPane(hasEmptyComposer, WAIT_TIMEOUT_MS);
+      await active.sendLiteralText("/");
+      await active.waitForText("esc close", WAIT_TIMEOUT_MS);
+      await active.sendHexBytes(["1b", "1b", "01", "58"]);
+      const afterSlashCtrlA = await active.waitForPane(
+        (pane) => lastComposerLine(pane)?.includes("X") ?? false,
+        WAIT_TIMEOUT_MS,
+      );
+      expect(lastComposerLine(afterSlashCtrlA)).toBe("┃ X/");
+      expect(afterSlashCtrlA).not.toContain("esc close");
+
+      // With `abc`, both Escs clear it via double-Esc, and Ctrl+C right after
+      // arms the exit hint instead of being dropped or clearing as ctrl_c.
+      // Move to end first: after `X/` the cursor sits before `/`, so bare Ctrl+U leaves `/` and reopens the slash menu.
+      await active.sendHexBytes(["05", "15"]);
+      await active.waitForPane(hasEmptyComposer, WAIT_TIMEOUT_MS);
+      await active.sendLiteralText("abc");
+      await active.waitForPane((pane) => lastComposerLine(pane) === "┃ abc", WAIT_TIMEOUT_MS);
+      await active.sendHexBytes(["1b", "1b", "03"]);
+      const afterCtrlC = await active.waitForText(/ctrl\+c/i, WAIT_TIMEOUT_MS);
+      expect(lastComposerLine(afterCtrlC)).toBe("┃");
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace.match(/draft cleared reason=double_escape/g)?.length).toBe(2);
+      expect(trace).not.toContain("draft cleared reason=ctrl_c");
+      expect(trace).toContain("ctrl_c_exit_hint_armed");
+
+      expectCleanRuntime(active);
+    } catch (error) {
+      const trace = readFileSync(tracePath, "utf8").trim();
+      throw new Error(
+        `${error instanceof Error ? error.message : String(error)}\ntrace=${tracePath}\n${trace || "(empty)"}`,
+        { cause: error },
+      );
+    }
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
+  "typed key pressed immediately after two quick Escapes is not lost",
+  async () => {
+    const active = await startFx(true, 1, false, "input");
+    const tracePath = join(root!, "trace.log");
+    try {
+      await active.sendLiteralText("abc");
+      await active.waitForPane((pane) => lastComposerLine(pane) === "┃ abc", WAIT_TIMEOUT_MS);
+      await active.sendHexBytes(["1b", "1b", "78", "79"]);
+      const pane = await active.waitForPane(
+        (pane) => lastComposerLine(pane)?.includes("y") ?? false,
+        WAIT_TIMEOUT_MS,
+      );
+      expect(lastComposerLine(pane)).toBe("┃ xy");
+      expect(readFileSync(tracePath, "utf8")).toContain("draft cleared reason=double_escape");
+
+      // Option+Left (`\x1b\x1b[D`) still moves left by a word instead of clearing.
+      await active.sendHexBytes(["15"]);
+      await active.waitForPane(hasEmptyComposer, WAIT_TIMEOUT_MS);
+      await active.sendLiteralText("one two");
+      await active.waitForPane((pane) => lastComposerLine(pane) === "┃ one two", WAIT_TIMEOUT_MS);
+      await active.sendHexBytes(["1b", "1b", "5b", "44", "58"]);
+      const afterOptLeft = await active.waitForPane(
+        (pane) => lastComposerLine(pane)?.includes("X") ?? false,
+        WAIT_TIMEOUT_MS,
+      );
+      expect(lastComposerLine(afterOptLeft)).toBe("┃ one Xtwo");
+      expect(readFileSync(tracePath, "utf8").match(/draft cleared reason=double_escape/g)?.length).toBe(1);
+
+      expectCleanRuntime(active);
+    } catch (error) {
+      const trace = readFileSync(tracePath, "utf8").trim();
+      throw new Error(
+        `${error instanceof Error ? error.message : String(error)}\ntrace=${tracePath}\n${trace || "(empty)"}`,
+        { cause: error },
+      );
+    }
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
+  "two quick Escapes during a running turn cancel it and keep the next key",
+  async () => {
+    const heldReply = heldFakeGatewayFinalText();
+    const active = await startFx(true, 1, false, "input", undefined, {}, "", heldReply);
+    const tracePath = join(root!, "trace.log");
+    try {
+      await active.sendText("hold");
+      await waitForGatewayRequest(1);
+      await active.waitForPane(
+        (pane) => !turnSettled(pane) && hasEmptyComposer(pane),
+        WAIT_TIMEOUT_MS,
+      );
+
+      // Replaying the second Esc from pending_double_escape must preserve
+      // cancel_pending so the running turn cancels, then replay `x` and `y`.
+      await active.sendHexBytes(["1b", "1b", "78", "79"]);
+      const pane = await active.waitForPane(
+        (p) =>
+          p.includes("▪ Cancelled") &&
+          !p.includes("Cancelling") &&
+          !p.includes("esc interrupt") &&
+          turnSettled(p) &&
+          (lastComposerLine(p)?.includes("y") ?? false),
+        WAIT_TIMEOUT_MS,
+      );
+      expect(lastComposerLine(pane)).toBe("┃ xy");
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace.match(/event=esc_interrupt_armed target=active_operation/g)?.length).toBe(1);
+      expect(trace.match(/cancel active operation queued=0/g)?.length).toBe(1);
+      expect(trace).not.toContain("draft cleared reason=double_escape");
+      expect(trace).not.toContain("draft cleared reason=ctrl_c");
+      expect(gateway!.requests).toHaveLength(1);
+      expectCleanRuntime(active);
+    } catch (error) {
+      const trace = readFileSync(tracePath, "utf8").trim();
+      throw new Error(
+        `${error instanceof Error ? error.message : String(error)}\ntrace=${tracePath}\n${trace || "(empty)"}`,
+        { cause: error },
+      );
+    } finally {
+      heldReply.dispose();
+    }
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
+  "double Escape followed by random keys preserves every non-introducer across 20 fixed seeds",
+  async () => {
+    const mulberry32 = (seed: number) => () => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const countMatches = (text: string, re: RegExp): number => text.match(re)?.length ?? 0;
+
+    type InitialState = { kind: "plain"; text: string } | { kind: "slash"; text: "/" } | { kind: "empty"; text: "" };
+    type TrailingKey = { name: string; hex: readonly string[]; kind: "char" | "cr" | "bs" | "ctrl_a" | "ctrl_e" | "ctrl_u" | "ctrl_c" | "opt_left"; ch?: string };
+
+    const INITIAL_STATES: readonly InitialState[] = [
+      { kind: "plain", text: "abc" },
+      { kind: "plain", text: "one two" },
+      { kind: "plain", text: "keep" },
+      { kind: "slash", text: "/" },
+      { kind: "empty", text: "" },
+    ];
+    const BASE_KEYS: readonly TrailingKey[] = [
+      { name: "x", hex: ["78"], kind: "char", ch: "x" },
+      { name: "k", hex: ["6b"], kind: "char", ch: "k" },
+      { name: "/", hex: ["2f"], kind: "char", ch: "/" },
+      { name: "b", hex: ["62"], kind: "char", ch: "b" },
+      { name: "f", hex: ["66"], kind: "char", ch: "f" },
+      { name: "d", hex: ["64"], kind: "char", ch: "d" },
+      { name: "cr", hex: ["0d"], kind: "cr" },
+      { name: "bs", hex: ["7f"], kind: "bs" },
+      { name: "ctrl_a", hex: ["01"], kind: "ctrl_a" },
+      { name: "ctrl_e", hex: ["05"], kind: "ctrl_e" },
+      { name: "ctrl_u", hex: ["15"], kind: "ctrl_u" },
+      { name: "ctrl_c", hex: ["03"], kind: "ctrl_c" },
+    ];
+    const OPT_LEFT: TrailingKey = { name: "opt_left", hex: ["5b", "44"], kind: "opt_left" };
+    const MARKER = "Z";
+    const MARKER_HEX = "5a";
+
+    const active = await startFx(true, 1, false, "input");
+    const tracePath = join(root!, "trace.log");
+    const sendHexNow = (bytes: readonly string[]) => {
+      active.run(["send-keys", "-t", active.name, "-H", ...bytes], { stdio: "pipe" });
+    };
+
+    let currentSeed = 0;
+    let currentStep = 0;
+    let currentDesc = "init";
+    try {
+      for (let i = 0; i < 20; i++) {
+        currentSeed = (0x5eed_1b01 + i) >>> 0;
+        const rng = mulberry32(currentSeed);
+        rng(); // Discard the first draw to avoid adjacent-seed correlation.
+        const stepCount = 3 + Math.floor(rng() * 2);
+        for (let step = 0; step < stepCount; step++) {
+          currentStep = step;
+          const initial = INITIAL_STATES[Math.floor(rng() * INITIAL_STATES.length)]!;
+          const split = rng() < 0.5;
+          const eligible = BASE_KEYS.filter((k) =>
+            !(initial.kind === "slash" && (k.kind === "cr" || k.kind === "ctrl_c")),
+          );
+          const useOptLeft = initial.text === "one two" && !split && rng() < 0.35;
+          const key = useOptLeft ? OPT_LEFT : eligible[Math.floor(rng() * eligible.length)]!;
+          currentDesc = `initial=${initial.kind}:${JSON.stringify(initial.text)} key=${key.name} mode=${split ? "split" : "burst"}`;
+
+          if (initial.kind === "plain") {
+            await active.sendLiteralText(initial.text);
+            await active.waitForPane(
+              (p) => lastComposerLine(p) === `┃ ${initial.text}`,
+              WAIT_TIMEOUT_MS,
+            );
+          } else if (initial.kind === "slash") {
+            await active.sendLiteralText("/");
+            await active.waitForPane(
+              (p) => p.includes("esc close") && lastComposerLine(p) === "┃ /",
+              WAIT_TIMEOUT_MS,
+            );
+          } else {
+            await active.waitForPane(
+              (p) => hasEmptyComposer(p) && !p.includes("esc close"),
+              WAIT_TIMEOUT_MS,
+            );
+          }
+
+          const beforeTrace = readFileSync(tracePath, "utf8");
+          const beforeDoubleEsc = countMatches(beforeTrace, /draft cleared reason=double_escape/g);
+          const beforeCtrlCArmed = countMatches(beforeTrace, /ctrl_c_exit_hint_armed/g);
+
+          const tailHex = key.kind === "ctrl_c" ? [...key.hex] : [...key.hex, MARKER_HEX];
+          if (split) {
+            await active.sendHexBytes(["1b", "1b"]);
+            await active.sendHexBytes(tailHex);
+          } else {
+            await active.sendHexBytes(["1b", "1b", ...tailHex]);
+          }
+
+          const expectedDoubleEscDelta = initial.kind === "plain" && key.kind !== "opt_left" ? 1 : 0;
+
+          if (key.kind === "ctrl_c") {
+            const pane = await active.waitForText(/ctrl\+c/i, WAIT_TIMEOUT_MS);
+            expect(lastComposerLine(pane)).toBe("┃");
+            expect(pane).not.toContain("esc close");
+            const afterTrace = readFileSync(tracePath, "utf8");
+            expect(countMatches(afterTrace, /draft cleared reason=double_escape/g) - beforeDoubleEsc).toBe(expectedDoubleEscDelta);
+            expect(afterTrace).not.toContain("draft cleared reason=ctrl_c");
+            expect(countMatches(afterTrace, /ctrl_c_exit_hint_armed/g) - beforeCtrlCArmed).toBe(1);
+            // Disarm the exit hint before resetting so a later Ctrl+C cannot exit fx.
+            await active.sendLiteralText(MARKER);
+            await active.waitForPane(
+              (p) => lastComposerLine(p) === `┃ ${MARKER}` && !/ctrl\+c/i.test(p),
+              WAIT_TIMEOUT_MS,
+            );
+          } else {
+            let expectedComposer: string;
+            if (key.kind === "opt_left") {
+              expectedComposer = `┃ one ${MARKER}two`;
+            } else if (initial.kind === "slash") {
+              switch (key.kind) {
+                case "char": expectedComposer = `┃ /${key.ch}${MARKER}`; break;
+                case "bs":
+                case "ctrl_u": expectedComposer = `┃ ${MARKER}`; break;
+                case "ctrl_a": expectedComposer = `┃ ${MARKER}/`; break;
+                case "ctrl_e": expectedComposer = `┃ /${MARKER}`; break;
+                default: throw new Error(`unexpected key on slash: ${key.name}`);
+              }
+            } else {
+              expectedComposer = key.kind === "char" ? `┃ ${key.ch}${MARKER}` : `┃ ${MARKER}`;
+            }
+            const pane = await active.waitForPane(
+              (p) => lastComposerLine(p)?.includes(MARKER) ?? false,
+              WAIT_TIMEOUT_MS,
+            );
+            expect(lastComposerLine(pane)).toBe(expectedComposer);
+            if (key.name !== "/") expect(pane).not.toContain("esc close");
+            expect(pane).not.toMatch(/ctrl\+c/i);
+            const afterTrace = readFileSync(tracePath, "utf8");
+            expect(countMatches(afterTrace, /draft cleared reason=double_escape/g) - beforeDoubleEsc).toBe(expectedDoubleEscDelta);
+            expect(afterTrace).not.toContain("draft cleared reason=ctrl_c");
+            expect(countMatches(afterTrace, /ctrl_c_exit_hint_armed/g) - beforeCtrlCArmed).toBe(0);
+          }
+
+          sendHexNow(["05", "15"]);
+          await active.waitForPane(
+            (p) => hasEmptyComposer(p) && !p.includes("esc close"),
+            WAIT_TIMEOUT_MS,
+          );
+        }
+      }
+      expect(gateway!.requests).toHaveLength(0);
+      expectCleanRuntime(active);
+    } catch (error) {
+      const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8").trim() : "(missing)";
+      throw new Error(
+        `seed=0x${currentSeed.toString(16)} step=${currentStep} state=${currentDesc}\n` +
+          `${error instanceof Error ? error.message : String(error)}\ntrace=${tracePath}\n${trace || "(empty)"}`,
+        { cause: error },
+      );
+    }
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
   "CRLF paste reaches Gateway as one logical newline",
   async () => {
     const active = await startFx(true);
