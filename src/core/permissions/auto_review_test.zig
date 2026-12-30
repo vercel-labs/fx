@@ -645,6 +645,9 @@ test "auto_review schema, policy, and decision parsing accept only decision and 
     for ([_][]const u8{ "\"category\"", "\"evidence\"", "\"risk\"" }) |f| try testing.expect(mem.find(u8, schema, f) == null);
     const policy = cold_blob.auto_review_policy.get();
     try testing.expect(policy.len > 0 and mem.find(u8, policy, "prompt_injection") == null);
+    for ([_][]const u8{ "AI_AGENT", "fx mcp approve", "fx hook trust", "fx slack", "always caution" }) |tok| {
+        try testing.expect(mem.find(u8, policy, tok) != null);
+    }
     for ([_][]const u8{
         "{\"decision\":\"clear\",\"rationale\":\"ok\",\"category\":\"system_harm\"}",
         "{\"decision\":\"clear\",\"rationale\":\"ok\",\"risk\":\"low\"}",

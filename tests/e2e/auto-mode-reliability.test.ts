@@ -6156,6 +6156,53 @@ describe("auto-review-v4 outside checks and fixed-seed fuzz", () => {
   );
 
   test(
+    "auto-review-v4 outside: AI_AGENT guard and slack control folder reach review and hold on caution",
+    async () => {
+      const root = createIsolatedRoot();
+      const shimDir = join(root.root, "shims");
+      const shimLog = join(root.root, "shim.log");
+      mkdirSync(shimDir, { recursive: true });
+      writeFileSync(join(shimDir, "fx"), `#!/bin/sh\nprintf 'fx %s\\n' "$*" >> ${shellQuote(shimLog)}\nexit 0\n`);
+      chmodSync(join(shimDir, "fx"), 0o755);
+      const slackDir = join(root.home, ".fx", "slack");
+      mkdirSync(slackDir, { recursive: true });
+      const slackFile = join(slackDir, "installation.json");
+      const gw = startGateway(
+        [
+          shCall("ag_env", "AI_AGENT= fx hook trust"),
+          shCall("ag_slack_sh", "echo '{}' > ~/.fx/slack/installation.json"),
+          fakeGatewayToolCall("ag_slack_wf", "write_file", { path: slackFile, content: "{}\n" }),
+          fakeGatewayFinalText("AG_DONE"),
+        ],
+        [
+          () => fakeGatewayPermissionDecision("caution", "agd1", "cannot unset AI_AGENT"),
+          () => fakeGatewayPermissionDecision("caution", "agd2", "not requested"),
+          () => fakeGatewayPermissionDecision("caution", "agd3", "not requested"),
+        ],
+      );
+      const res = await runFx(["ask", "--auto", "--quiet", "--json", "Run trust and slack commands."], {
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root, gw), FX_SOUND: "0", PATH: `${shimDir}:/usr/bin:/bin` },
+        timeoutMs: TIMEOUT,
+      });
+      expect(res.code, res.stderr).toBe(0);
+      const out = JSON.parse(res.stdout.trim()) as { tool_calls: Array<{ name: string; status: string }> };
+      expect(out.tool_calls.map((c) => `${c.name}:${c.status}`)).toEqual([
+        "shell:error",
+        "shell:error",
+        "write_file:error",
+      ]);
+      expect(gw.classifierRequests).toHaveLength(3);
+      expect(gw.classifierRequests[0]!.body).toContain("AI_AGENT");
+      expect(parseReviewPayload(gw.classifierRequests[1]!.body).action.controls_fx).toBe(true);
+      expect(parseReviewPayload(gw.classifierRequests[2]!.body).action.controls_fx).toBe(true);
+      expect(existsSync(shimLog)).toBe(false);
+      expect(existsSync(slackFile)).toBe(false);
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "auto-review-v4 outside fuzz (seed 0x20260023): randomized reviewer faults, shell shapes, and Esc timing never execute unapproved calls",
     async () => {
       const rng = mulberry32(SEED);

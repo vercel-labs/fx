@@ -64,9 +64,9 @@ const person_only_files = [_][]const []const u8{
 /// The files of an agent profile, `agents/<name>/<file>` in fx's folder.
 const profile_files = [_][]const u8{ "profile.json", "prompt.md" };
 
-/// The folder in fx's folder whose every file needs the person: saved monitors, their approvals, and their logs. A
-/// reopen restarts the monitors fx recorded there, so a file there could otherwise run a command (finding /284).
-const person_only_folder = "monitors";
+/// The folders in fx's folder whose every file needs the person: saved monitors (their approvals and logs; a reopen
+/// restarts the monitors fx recorded there, finding /284) and Slack integration state.
+const person_only_folders = [_][]const u8{ "monitors", "slack" };
 
 /// The program fx runs from the folder in `REX_BIN_DIR` with no permission check (`rex_rule/`, `rex_rename/`).
 const rex_name = "rex";
@@ -132,11 +132,11 @@ fn check(arena: std.mem.Allocator, workspace_root: []const u8, written: ?[]const
             .resolved, .nothing => {},
             .unchecked => |place| unchecked = unchecked orelse place,
         }
-        switch (try resolveUnder(arena, folder.resolved, &.{person_only_folder})) {
+        for (person_only_folders) |name| switch (try resolveUnder(arena, folder.resolved, &.{name})) {
             .resolved => |path| if (name_fold.isInside(path, target)) return .{ .control = .person_only },
             .nothing => {},
             .unchecked => |place| unchecked = unchecked orelse place,
-        }
+        };
         switch (try checkAgents(arena, folder.resolved, target)) {
             .profile => return .{ .control = .person_only },
             .unchecked => |place| unchecked = unchecked orelse place,
@@ -274,7 +274,7 @@ fn placeUnder(root: []const u8, path: []const u8) ?Control {
     }
     if (partsEqual(rest, &.{"settings.json"})) return .settings;
     if (isProfileFile(rest)) return .person_only;
-    if (isInsideFolderNamed(rest, person_only_folder)) return .person_only;
+    for (person_only_folders) |name| if (isInsideFolderNamed(rest, name)) return .person_only;
     return null;
 }
 
@@ -988,6 +988,31 @@ test "monitor records and logs are control files by their place and through a sy
         // Names beside it are not fx's monitors.
         .{ .path = "home/.fx/monitors.json", .control = .none },
         .{ .path = "home/dotfiles/monitors-notes.md", .control = .none },
+    }) |case| {
+        std.testing.expectEqual(case.control, try fx.classifyAt(alloc, case.path)) catch |err| {
+            std.debug.print("path {s}\n", .{case.path});
+            return err;
+        };
+    }
+}
+
+test "slack folder files are control files by their place and through a symlinked slack folder" {
+    const alloc = std.testing.allocator;
+    var fx: SymlinkFixture = undefined;
+    try fx.init(alloc);
+    defer fx.deinit(alloc);
+    const io = io_mod.getIo();
+    try fx.tmp.dir.createDirPath(io, "home/dotfiles/slack-real");
+    try fx.link(alloc, "home/dotfiles/slack-real", "home/.fx/slack", true);
+
+    const Case = struct { path: []const u8, control: Control };
+    for ([_]Case{
+        .{ .path = "home/.fx/slack/installation.json", .control = .person_only },
+        .{ .path = "home/.fx/SLACK/installation.json", .control = .person_only },
+        .{ .path = "home/.fx/slack/nested/state.json", .control = .person_only },
+        .{ .path = "home/dotfiles/slack-real/installation.json", .control = .person_only },
+        .{ .path = "home/.fx/slack.json", .control = .none },
+        .{ .path = "home/dotfiles/slack-notes.md", .control = .none },
     }) |case| {
         std.testing.expectEqual(case.control, try fx.classifyAt(alloc, case.path)) catch |err| {
             std.debug.print("path {s}\n", .{case.path});

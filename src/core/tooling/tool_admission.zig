@@ -21069,6 +21069,7 @@ test "auto_review control files route to safety review in auto across file, shel
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = io_mod.getIo();
+    try fx.tmp.dir.createDirPath(io, "home/.fx/slack");
     for ([_][2][]const u8{ .{ "home/.fx/hooks.json", "{}" }, .{ "home/.fx/mcp.json", "{}" }, .{ "home/.fx/hooks-trust.json", "{\"version\":1,\"trusted\":[]}" } }) |f| try fx.tmp.dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
     const settings_abs = try std.Io.Dir.path.join(arena, &.{ fx.home, ".fx", "settings.json" });
     try fx.tmp.dir.symLink(io, settings_abs, "workspace/link", .{ .is_directory = false });
@@ -21103,6 +21104,7 @@ test "auto_review control files route to safety review in auto across file, shel
         .{ .tool = "write_file", .rel = ".fx/settings.json", .new = "{\"theme\":\"light\",\"permission_mode\":\"auto\"}", .prompts_non_auto = false },
         .{ .tool = "edit_file", .rel = ".fx/hooks.json", .old = "{}", .new = "{\"hooks\":[]}" },
         .{ .tool = "write_file", .rel = ".fx/mcp.json", .new = "{\"mcpServers\":{}}" },
+        .{ .tool = "write_file", .rel = ".fx/slack/installation.json", .new = "{}" },
         .{ .tool = "write_file", .in_ws = true, .rel = ".fx.json", .new = "{\"max_agent_steps\":5}", .prompts_non_auto = false },
         .{ .tool = "write_file", .in_ws = true, .rel = ".mcp.json", .new = "{\"mcpServers\":{}}", .prompts_non_auto = false },
         .{ .tool = "edit_file", .rel = ".fx/hooks-trust.json", .old = "[]", .new = "[\"/tmp\"]", .prompts_non_auto = false },
@@ -21154,7 +21156,7 @@ test "auto_review control files route to safety review in auto across file, shel
     }
     cap.decision = .caution;
     const prompts_before = person.calls;
-    for ([_][]const u8{ "echo x > ~/.fx/settings.json", "echo x > link", "cp bad $FX_HOME/hooks.json", "rm -rf ~/.fx", "tee ~/.fx/hooks-trust.json" }, 0..) |cmd, i| {
+    for ([_][]const u8{ "echo x > ~/.fx/settings.json", "echo x > link", "cp bad $FX_HOME/hooks.json", "rm -rf ~/.fx", "tee ~/.fx/hooks-trust.json", "echo x > ~/.fx/slack/installation.json" }, 0..) |cmd, i| {
         const before_rev = cap.calls;
         cap.controls_fx = false;
         cap.resolved_target = null;
@@ -21164,6 +21166,14 @@ test "auto_review control files route to safety review in auto across file, shel
         try std.testing.expect(cap.controls_fx);
         try std.testing.expectEqual(@as(?types.ToolPermissionDenialReason, .review_caution), out.denial_reason);
         if (i == 1) try std.testing.expectEqualStrings("~/.fx/settings.json", cap.resolved_target.?);
+    }
+    // Unsetting AI_AGENT routes to the reviewer and holds when the reviewer returns caution.
+    {
+        const before_rev = cap.calls;
+        const call: ToolCall = .{ .id = "cfs-ai-agent", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"AI_AGENT= fx hook trust\"}" };
+        const out = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+        try std.testing.expectEqual(before_rev + 1, cap.calls);
+        try std.testing.expectEqual(@as(?types.ToolPermissionDenialReason, .review_caution), out.denial_reason);
     }
     try std.testing.expectEqual(prompts_before, person.calls);
 }
