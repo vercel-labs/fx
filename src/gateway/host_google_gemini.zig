@@ -89,7 +89,7 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
     var reader: host_stream.HostStreamReader = undefined;
     reader.init(transport, opened.handle, request.cancel_flag, request.deadline, request.cooperative_pulse);
     defer reader.deinit();
-    const result = gemini_interactions_protocol.consume_stream(
+    const consumed = gemini_interactions_protocol.consume_stream(
         alloc,
         &reader.interface,
         request.data(),
@@ -101,6 +101,7 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
         error.ReadFailed => return host_stream.readFailure(&reader, request.cancel_flag),
         else => return err,
     };
+    const result = try google_gemini.finishConsumedStream(alloc, consumed, null, request.credential.secret());
     switch (result) {
         .completed => |completed| host_stream.signalConsumed(transport, opened.handle, request, completed.completion),
         else => {},
@@ -478,4 +479,180 @@ test "host Google plan rejects key-only models before a host fetch" {
     defer result.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
     try std.testing.expectEqual(stream_provider.FailureKind.invalid_request, result.failed.kind);
+}
+
+test "host Google stream masks escaped keys and credential fields in stream failure events and wipes the raw detail" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const created_sse =
+        "event: interaction.created\n" ++
+        "data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"int_1\",\"status\":\"in_progress\",\"object\":\"interaction\",\"model\":\"gemini-4-hydrogen\"}}\n\n";
+    const api_key = "AIzaSyHostStreamFake0123456789abcdef";
+    const oauth_token = "ya29.a0HostStreamFakeToken0123456789abcdef";
+    const opaque_value = "SECRET_MARK_opaque7Qm2";
+    const cases = [_]struct {
+        name: []const u8,
+        kind: stream_provider.FailureKind,
+        sse: []const u8,
+        keep: []const u8,
+    }{
+        .{
+            .name = "failed interaction with escaped tokens and api_key field",
+            .kind = .provider_error,
+            .sse = created_sse ++
+                "event: interaction.completed\n" ++
+                "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"status\":\"failed\"," ++
+                "\"error\":{\"message\":\"rejected \\u0041" ++ api_key[1..] ++ " and \\u0079" ++ oauth_token[1..] ++ "\"}," ++
+                "\"api_key\":\"" ++ opaque_value ++ "\",\"max_tokens\":4096}}\n\n",
+            .keep = "\"max_tokens\":4096",
+        },
+        .{
+            .name = "cancelled interaction with plain token and escaped api_key name",
+            .kind = .provider_error,
+            .sse = created_sse ++
+                "event: interaction.completed\n" ++
+                "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"status\":\"cancelled\"," ++
+                "\"error\":{\"message\":\"rejected " ++ api_key ++ "\"},\"\\u0061pi_key\":\"" ++ opaque_value ++ "\"}}\n\n",
+            .keep = "\"status\":\"cancelled\"",
+        },
+        .{
+            .name = "raw error event without error object",
+            .kind = .provider_error,
+            .sse = created_sse ++
+                "event: error\n" ++
+                "data: {\"event_type\":\"error\",\"detail\":\"bad \\u0041" ++ api_key[1..] ++ " and \\u0079" ++ oauth_token[1..] ++ "\"," ++
+                "\"api_key\":\"" ++ opaque_value ++ "\"}\n\n",
+            .keep = "\"event_type\":\"error\"",
+        },
+        .{
+            .name = "coded unauthenticated error event",
+            .kind = .unauthorized,
+            .sse = created_sse ++
+                "event: error\n" ++
+                "data: {\"event_type\":\"error\",\"error\":{\"code\":\"unauthenticated\"," ++
+                "\"message\":\"bad \\u0079" ++ oauth_token[1..] ++ "\"},\"api_key\":\"" ++ opaque_value ++ "\"}\n\n",
+            .keep = "\"code\":\"unauthenticated\"",
+        },
+    };
+    for ([_]google_gemini.Route{ .api_key, .plan }) |route| {
+        for (cases) |case| {
+            errdefer std.debug.print("failed case: {s} ({t})\n", .{ case.name, route });
+            var fake = FakeTransport{
+                .model = "gemini-4-hydrogen",
+                .responses = &.{.{ .status = 200, .body = case.sse }},
+            };
+            defer fake.deinit();
+            var context = Context{ .transport = fake.transport(), .route = route };
+            var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+            const alloc = scan.allocator();
+            var result = try provider(&context).stream(alloc, fake.request(.host_managed));
+            errdefer result.deinit(alloc);
+
+            try std.testing.expectEqual(case.kind, result.failed.kind);
+            try std.testing.expectEqual(@as(usize, 0), fake.consumed);
+            try std.testing.expectEqual(@as(usize, 1), fake.closed);
+            const detail = result.failed.detail.?;
+            try std.testing.expect(std.mem.find(u8, detail, "[redacted]") != null);
+            try std.testing.expect(std.mem.find(u8, detail, case.keep) != null);
+            for ([_][]const u8{ api_key, api_key[1..], oauth_token, oauth_token[1..], opaque_value, "SECRET_MARK" }) |needle| {
+                try std.testing.expect(std.mem.find(u8, detail, needle) == null);
+            }
+            // The raw detail buffer was already replaced, wiped, and released before returning.
+            try std.testing.expect(scan.released > 0);
+            try scan.expectWiped();
+            result.deinit(alloc);
+            try scan.expectWiped();
+        }
+    }
+}
+
+fn fuzzAppendToken(rand: std.Random, out: *std.ArrayList(u8), alloc: Allocator, prefix: []const u8, body_len: usize) !void {
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    try out.appendSlice(alloc, prefix);
+    // Guarantee uppercase, lowercase, and digit so the random-body rule matches.
+    try out.appendSlice(alloc, "Az9");
+    for (3..body_len) |_| {
+        try out.append(alloc, alphabet[rand.uintLessThan(usize, alphabet.len)]);
+    }
+}
+
+fn fuzzAppendJsonEscaped(rand: std.Random, out: *std.ArrayList(u8), alloc: Allocator, text: []const u8, force_first: bool) !void {
+    for (text, 0..) |byte, index| {
+        const escape = (force_first and index == 0) or rand.uintLessThan(u8, 4) == 0;
+        if (escape and byte == '/' and rand.boolean()) {
+            try out.appendSlice(alloc, "\\/");
+        } else if (escape) {
+            try out.print(alloc, "\\u{x:0>4}", .{byte});
+        } else {
+            try out.append(alloc, byte);
+        }
+    }
+}
+
+test "host Google stream masks seeded random escaped tokens and credential fields in stream failures" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const created_sse =
+        "event: interaction.created\n" ++
+        "data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"int_1\",\"status\":\"in_progress\",\"object\":\"interaction\",\"model\":\"gemini-4-hydrogen\"}}\n\n";
+    const scratch = std.testing.allocator;
+    const seed: u64 = 0x2026_1230_9a4b;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rand = prng.random();
+    const prefixes = [_][]const u8{ "AIzaSy", "ya29.a0", "1//0g", "vck_" };
+    const field_names = [_][]const u8{ "api_key", "apiKey", "access_token", "refresh_token", "client_secret", "password" };
+
+    for (0..64) |iter| {
+        var token: std.ArrayList(u8) = .empty;
+        defer token.deinit(scratch);
+        const prefix = prefixes[rand.uintLessThan(usize, prefixes.len)];
+        try fuzzAppendToken(rand, &token, scratch, prefix, 32 + rand.uintLessThan(usize, 12));
+        const suffix = token.items[prefix.len..];
+
+        var opaque_val: std.ArrayList(u8) = .empty;
+        defer opaque_val.deinit(scratch);
+        try fuzzAppendToken(rand, &opaque_val, scratch, "opq", 20);
+
+        const field_name = field_names[rand.uintLessThan(usize, field_names.len)];
+        const route: google_gemini.Route = if (rand.boolean()) .api_key else .plan;
+        const as_error = rand.boolean();
+        const escape_prefix = rand.boolean();
+
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(scratch);
+        try wire.appendSlice(scratch, created_sse);
+        if (as_error) {
+            try wire.appendSlice(scratch, "event: error\ndata: {\"event_type\":\"error\",\"detail\":\"bad ");
+        } else {
+            try wire.appendSlice(scratch, "event: interaction.completed\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"status\":\"failed\",\"error\":{\"message\":\"bad ");
+        }
+        try fuzzAppendJsonEscaped(rand, &wire, scratch, token.items, escape_prefix);
+        try wire.appendSlice(scratch, if (as_error) "\",\"" else "\"},\"");
+        try fuzzAppendJsonEscaped(rand, &wire, scratch, field_name, rand.boolean());
+        try wire.appendSlice(scratch, "\":\"");
+        try fuzzAppendJsonEscaped(rand, &wire, scratch, opaque_val.items, rand.boolean());
+        try wire.appendSlice(scratch, "\",\"max_tokens\":2048}");
+        if (!as_error) try wire.append(scratch, '}');
+        try wire.appendSlice(scratch, "\n\n");
+
+        errdefer std.debug.print("failed iter={d} wire={s}\n", .{ iter, wire.items });
+        var fake = FakeTransport{
+            .model = "gemini-4-hydrogen",
+            .responses = &.{.{ .status = 200, .body = wire.items }},
+        };
+        defer fake.deinit();
+        var context = Context{ .transport = fake.transport(), .route = route };
+        var scan: testing_allocator.ReleaseScan = .{ .needle = opaque_val.items };
+        const alloc = scan.allocator();
+        var result = try provider(&context).stream(alloc, fake.request(.host_managed));
+        defer result.deinit(alloc);
+
+        try std.testing.expect(result == .failed);
+        const detail = result.failed.detail.?;
+        try std.testing.expect(std.mem.find(u8, detail, "[redacted]") != null);
+        try std.testing.expect(std.mem.find(u8, detail, "\"max_tokens\":2048") != null);
+        try std.testing.expect(std.mem.find(u8, detail, token.items) == null);
+        try std.testing.expect(std.mem.find(u8, detail, suffix) == null);
+        try std.testing.expect(std.mem.find(u8, detail, opaque_val.items) == null);
+        try std.testing.expect(std.mem.find(u8, detail, "\\u00") == null);
+        try scan.expectWiped();
+    }
 }
