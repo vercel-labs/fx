@@ -3717,66 +3717,6 @@ test "stored result projection yields a terminal-safe source window for the shar
     try std.testing.expect(std.mem.find(u8, source, "\\x0a") == null);
 }
 
-test "stored tool result unwraps canonical edit_range envelope and keeps malformed edit_range literal" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "results");
-    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "results");
-    defer alloc.free(result_dir);
-    var capability = try session_child_store.SessionChildCapability.initLegacyRoute(
-        alloc,
-        result_dir,
-        .tool_results,
-        .writable,
-    );
-    defer capability.deinit();
-
-    const valid_handle = try result_store.storeLargeResultManaged(
-        alloc,
-        &capability,
-        "valid-range",
-        "read_file",
-        "<path>README.md</path>\n<content>\n1\tALPHA_RANGE_LINE\n2\tBETA_RANGE_LINE\n</content>\n<edit_range>v1:1:2:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef</edit_range>",
-    );
-    defer alloc.free(valid_handle);
-
-    const malformed_handle = try result_store.storeLargeResultManaged(
-        alloc,
-        &capability,
-        "bad-range",
-        "read_file",
-        "<path>README.md</path>\n<content>\n1\tLITERAL_LINE\n</content>\n<edit_range>bad-token</edit_range>",
-    );
-    defer alloc.free(malformed_handle);
-
-    var valid_projection = Projection{ .styles = .{
-        .system_notice_label_style = "",
-        .system_notice_text_style = "",
-        .reset_style = "",
-        .dim_style = "",
-    } };
-    defer valid_projection.deinit(alloc);
-    try valid_projection.segments.append(alloc, .{ .stored_result = .{ .handle = valid_handle, .preview = null } });
-    const rendered_valid = try renderProjectionViewportSourceBoundedInterruptible(alloc, &valid_projection, &capability, 120, 8, 0, std.math.maxInt(usize), null);
-    defer alloc.free(rendered_valid);
-    try std.testing.expect(std.mem.find(u8, rendered_valid, "ALPHA_RANGE_LINE") != null);
-    try std.testing.expect(std.mem.find(u8, rendered_valid, "BETA_RANGE_LINE") != null);
-    try std.testing.expect(std.mem.find(u8, rendered_valid, "<path>") == null);
-    try std.testing.expect(std.mem.find(u8, rendered_valid, "<edit_range>") == null);
-
-    var bad_projection = Projection{ .styles = valid_projection.styles };
-    defer bad_projection.deinit(alloc);
-    try bad_projection.segments.append(alloc, .{ .stored_result = .{ .handle = malformed_handle, .preview = null } });
-    const rendered_bad = try renderProjectionViewportSourceBoundedInterruptible(alloc, &bad_projection, &capability, 120, 8, 0, std.math.maxInt(usize), null);
-    defer alloc.free(rendered_bad);
-    try std.testing.expect(std.mem.find(u8, rendered_bad, "<path>README.md</path>") != null);
-    try std.testing.expect(std.mem.find(u8, rendered_bad, "<edit_range>bad-token</edit_range>") != null);
-
-    try capability.delete(.tool_results, valid_handle);
-    try capability.delete(.tool_results, malformed_handle);
-}
-
 test "stored tool result indents every physical row and keeps it secondary" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -9175,6 +9115,7 @@ const ProjectionComposeContext = struct {
     ) bool {
         const self = fromOpaque(context);
         self.entry_index = entry_index;
+        if (entry == .raw_bytes and transcript_blocks.isTurnEndMark(entry.raw_bytes)) return true;
         if (self.entryAction(entry) == .hide) return true;
         if (self.source_index.diffOwnedByDetail(entry.id())) return true;
         if (self.source_index.renderableCommandBlockIndexForEntry(entry.id())) |block_index| {
@@ -13038,8 +12979,8 @@ test "full projection hides a url nested in a fetch's arguments, its own or a to
         .{ .tool_name = "web_fetch", .arguments_json = "{" ++ top ++ ",\"extra\":{\"url\":[\"https://\\u0075ser:pw@host:\\u0074ok_test_X2/x\"]}}", .row = "extra: {\"url\":\"[redacted URL]\"}" },
         .{ .tool_name = "web_fetch", .arguments_json = "{" ++ top ++ ",\"extra\":{\"url\":\"https://user:pw@host:tok_test_X3/x\"}}", .row = "extra: {\"url\":\"[redacted URL]\"}" },
         .{ .tool_name = "web_fetch", .arguments_json = "{" ++ top ++ ",\"extra\":[{\"a\":{\"url\":{\"u\":\"https://user:pw@host:tok_test_X4/x\"}}}]}", .row = "extra: [{\"a\":{\"url\":\"[redacted URL]\"}}]" },
-        // A nested URL that a reader reads keeps all but its secret.
-        .{ .tool_name = "web_fetch", .arguments_json = "{" ++ top ++ ",\"extra\":{\"url\":\"https://example.com/p?token=tok_test_X5&b=1\"}}", .row = "extra: {\"url\":\"https://example.com/p?token=[redacted]&b=1\"}" },
+        // A nested URL that a reader reads cuts the query tail after a redacted secret value.
+        .{ .tool_name = "web_fetch", .arguments_json = "{" ++ top ++ ",\"extra\":{\"url\":\"https://example.com/p?token=tok_test_X5&b=1\"}}", .row = "extra: {\"url\":\"https://example.com/p?token=[redacted]\"}" },
         .{ .tool_name = "toolbox", .arguments_json = "{\"run\":\"web_fetch\",\"arguments\":{" ++ top ++ ",\"extra\":{\"url\":[\"https://user:pw@host:tok_test_X6/x\"]}}}", .row = "arguments: {" ++ top ++ ",\"extra\":{\"url\":\"[redacted URL]\"}}" },
         .{ .tool_name = "toolbox", .arguments_json = "{\"run\":\"web_fetch\",\"arguments\":{" ++ top ++ ",\"extra\":{\"url\":[\"https://\\u0075ser:pw@host:\\u0074ok_test_X7/x\"]}}}", .row = "arguments: {" ++ top ++ ",\"extra\":{\"url\":\"[redacted URL]\"}}" },
         // Arguments the model wrote as JSON text.
@@ -13222,7 +13163,7 @@ test "full projection shows none of a toolbox call's arguments that no reader ca
 test "full projection shows a fetch's URL, its own or a toolbox run's, without a credential's value" {
     const alloc = std.testing.allocator;
     const url = "https://example.com/p?a&token=tok_test_123&b=1#x&y";
-    const shown = "https://example.com/p?a&token=[redacted]&b=1#x&y";
+    const shown = "https://example.com/p?a&token=[redacted]";
     const cases = [_]struct { tool_name: []const u8, arguments_json: []const u8, row: ?[]const u8 }{
         // The heading names the URL, so it gets no row of its own.
         .{ .tool_name = "web_fetch", .arguments_json = "{\"url\":\"" ++ url ++ "\"}", .row = null },

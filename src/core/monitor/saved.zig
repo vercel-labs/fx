@@ -335,6 +335,14 @@ fn approvalsPath(alloc: Allocator, home: []const u8, session_id: []const u8) ![]
     return profile_paths.rootPath(alloc, home, &.{ folder_name, name });
 }
 
+/// Whether a non-empty saved monitor record exists for `session_id`.
+pub fn hasRecord(alloc: Allocator, home: []const u8, session_id: []const u8) bool {
+    const path = recordPath(alloc, home, session_id) catch return false;
+    defer alloc.free(path);
+    const stat = io_mod.statFile(std.Io.Dir.cwd(), path, .{}) catch return false;
+    return stat.kind == .file and stat.size > 0;
+}
+
 /// Saves `entries` and `next_id` as the session's versioned snapshot record,
 /// and beside it the approvals of the entries whose `approved` flag is set,
 /// or removes both when there are no monitors. The approvals go first: a
@@ -1688,4 +1696,20 @@ test "v2 snapshot rejects malformed, unknown-field, and over-cap details" {
     try std.testing.expectEqual(@as(?i64, -2), compat_st.loaded.entries[0].details.last_exit_code);
     try std.testing.expectEqual(@as(?i64, 5), compat_st.loaded.entries[0].details.last_check_ms);
     try std.testing.expectEqual(@as(usize, 1), compat_st.loaded.entries.len);
+}
+
+test "hasRecord checks existence and non-empty size via stat" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(home);
+    try std.testing.expect(!hasRecord(alloc, home, "sess-1"));
+    try std.testing.expect(!hasRecord(alloc, home, "../bad"));
+    const entries = [_]Entry{.{ .id = "mon-1", .kind = .stream, .label = "ci", .command = "true" }};
+    const approved = [_]bool{true};
+    try save(alloc, home, "sess-1", 2, &entries, &approved);
+    try std.testing.expect(hasRecord(alloc, home, "sess-1"));
+    try save(alloc, home, "sess-1", 2, &.{}, &.{});
+    try std.testing.expect(!hasRecord(alloc, home, "sess-1"));
 }

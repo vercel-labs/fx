@@ -2546,7 +2546,7 @@ def _run_ask_cold_rodata_probes(
                 return _ask_tool_call_sse(
                     "c_read",
                     "read_file",
-                    {"path": "packages/sample.ts", "start_line": 1, "line_count": 2, "for_edit": True},
+                    {"path": "packages/sample.ts", "start_line": 1, "line_count": 2},
                 )
             if n == 3:
                 return _ask_tool_call_sse(
