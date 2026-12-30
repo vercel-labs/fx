@@ -15039,7 +15039,7 @@ test "a request fx itself could not send keeps the turn, says why, and goes out 
     try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
     try std.testing.expectEqual(@as(usize, 1), gateway.admitted_requests);
     try std.testing.expectEqualStrings("SENT_AFTER_ANSWER", hooks.finish_assistant_text.?);
-    try expectModuleStatus(&hooks, 0, .need_user, "Not sent: test provider serialization failed · Enter to send again, ↑ to edit, Esc to stop");
+    try expectModuleStatus(&hooks, 0, .need_user, "Not sent: test provider serialization failed · enter to send again, ↑ to edit, esc to stop");
 }
 
 test "a request fx itself could not send still ends the turn where nobody can answer" {
@@ -15184,7 +15184,7 @@ test "a request fx could not send writes its whole reason in the transcript, pas
     }
     try std.testing.expect(noted);
     // The status line keeps its cut form, so it fits.
-    try std.testing.expect(std.mem.endsWith(u8, needUserText(&hooks).?, "... · Enter to send again, ↑ to edit, Esc to stop"));
+    try std.testing.expect(std.mem.endsWith(u8, needUserText(&hooks).?, "... · enter to send again, ↑ to edit, esc to stop"));
 }
 
 test "processQueuedPrompt clears the waiting status when the retrying status cannot be published" {
@@ -16012,7 +16012,7 @@ test "processQueuedPrompt resends a content-filtered request three times, then w
     try expectModuleStatus(&hooks, 0, .retrying, "Blocked by the content filter · retrying (1/3)");
     try expectModuleStatus(&hooks, 1, .retrying, "Blocked by the content filter · retrying (2/3)");
     try expectModuleStatus(&hooks, 2, .retrying, "Blocked by the content filter · retrying (3/3)");
-    try expectModuleStatus(&hooks, 3, .need_user, "Blocked by the content filter · press Esc and rephrase");
+    try expectModuleStatus(&hooks, 3, .need_user, "Blocked by the content filter · press esc and rephrase");
     try expectRecovered(&hooks, 5);
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
 }
@@ -16036,7 +16036,7 @@ test "processQueuedPrompt waits for the user after a rejected request and resend
     try runFakePrompt(&gateway, &hooks, config, fixture.job());
 
     try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
-    try std.testing.expectEqualStrings("The provider rejected this request · press Esc", needUserText(&hooks).?);
+    try std.testing.expectEqualStrings("The provider rejected this request · press esc", needUserText(&hooks).?);
     try expectWaitingReason(&hooks, "unsupported parameter");
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
 }
@@ -16066,7 +16066,7 @@ test "processQueuedPrompt ends a rejected request's wait on a provider switch an
 
     // The request was built for the provider the person left: no resend.
     try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
-    try std.testing.expectEqualStrings("The provider rejected this request · press Esc", needUserText(&hooks).?);
+    try std.testing.expectEqualStrings("The provider rejected this request · press esc", needUserText(&hooks).?);
     try expectPromptRestored(&hooks, job);
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
 }
@@ -17223,7 +17223,7 @@ test "processQueuedPrompt hands the prompt back when a provider switch ends a co
     // The block and its three resends, then the wait the switch ended.
     try std.testing.expectEqual(@as(usize, 4), gateway.request_models.items.len);
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
-    try expectModuleStatus(&hooks, 3, .need_user, "Blocked by the content filter · press Esc and rephrase");
+    try expectModuleStatus(&hooks, 3, .need_user, "Blocked by the content filter · press esc and rephrase");
     try expectPromptRestored(&hooks, job);
 }
 
@@ -17278,7 +17278,7 @@ test "processQueuedPrompt hands the prompt back when a provider switch ends a st
 
     try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
     try std.testing.expectEqualStrings(
-        "Still too long after compacting · press Esc and shorten your message",
+        "Still too long after compacting · press esc and shorten your message",
         needUserText(&hooks).?,
     );
     try expectPromptRestored(&hooks, job);
@@ -17371,7 +17371,7 @@ test "processQueuedPrompt ends a rejected request on Esc like any other interrup
     try runFakePrompt(&gateway, &hooks, config, fixture.job());
 
     try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
-    try std.testing.expectEqualStrings("The provider rejected this request · press Esc", needUserText(&hooks).?);
+    try std.testing.expectEqualStrings("The provider rejected this request · press esc", needUserText(&hooks).?);
     try expectWaitingReason(&hooks, "unsupported parameter");
     try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
 }
@@ -18143,7 +18143,7 @@ test "processQueuedPrompt sends a refused request again with the team a reload r
     try std.testing.expectEqual(@as(usize, 2), hooks.system_notices.items.len);
     try std.testing.expect(std.mem.find(u8, hooks.system_notices.items[0], "not allowed for this team") != null);
     try std.testing.expectEqualStrings(
-        "fx sent this request for the Vercel team team-a.\n└ Wrong team? Press Esc twice, run /login, choose another team, and send it again.",
+        "fx sent this request for the Vercel team team-a.\n└ Wrong team? Press esc twice, run /login, choose another team, and send it again.",
         hooks.system_notices.items[1],
     );
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
@@ -18229,7 +18229,7 @@ test "processQueuedPrompt names a refused login's team by its id when its slug i
 
     try std.testing.expectEqual(@as(usize, 2), hooks.system_notices.items.len);
     try std.testing.expectEqualStrings(
-        "fx sent this request for the Vercel team team_a.\n└ Wrong team? Press Esc twice, run /login, choose another team, and send it again.",
+        "fx sent this request for the Vercel team team_a.\n└ Wrong team? Press esc twice, run /login, choose another team, and send it again.",
         hooks.system_notices.items[1],
     );
 }
@@ -18262,7 +18262,7 @@ test "processQueuedPrompt names no team for a refused login whose slug and id ar
 
     try std.testing.expectEqual(@as(usize, 2), hooks.system_notices.items.len);
     try std.testing.expectEqualStrings(
-        "fx sent this request for this login's Vercel team.\n└ Wrong team? Press Esc twice, run /login, choose another team, and send it again.",
+        "fx sent this request for this login's Vercel team.\n└ Wrong team? Press esc twice, run /login, choose another team, and send it again.",
         hooks.system_notices.items[1],
     );
 }
@@ -19375,7 +19375,7 @@ test "processQueuedPrompt waits for the user when a request is still too long af
     // fx compacts once on its own and sends no extra request before asking.
     try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
     try std.testing.expectEqualStrings(
-        "Still too long after compacting · press Esc and shorten your message",
+        "Still too long after compacting · press esc and shorten your message",
         needUserText(&hooks).?,
     );
     try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
@@ -23906,4 +23906,213 @@ test "stream-guard discard clears recorded searches, preserves attempt-2 prefix 
         try std.testing.expectEqualStrings("_LONGER_PREFIX ", turn.execution.tool_steps[1].assistant.?);
         try std.testing.expect(turn.assistant == null);
     }
+}
+
+test "opaque reasoning: live turn, compaction guard, resume, model switch, and legacy decode" {
+    const alloc = std.testing.allocator;
+    const model_a = "provider/opaque-reasoning-a";
+    const model_b = "provider/opaque-reasoning-b";
+    const route_a = "gateway\x00" ++ model_a;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(result_dir);
+
+    const overrides = [_]ModelCapabilityOverride{
+        .{ .model = model_a, .capabilities = .{ .context_window = 60_000, .max_output_tokens = 8_000 } },
+        .{ .model = model_b, .capabilities = .{ .context_window = 200_000, .max_output_tokens = 8_000 } },
+    };
+
+    const big_prompt = try alloc.alloc(u8, 120_000);
+    defer alloc.free(big_prompt);
+    @memset(big_prompt, 'x');
+
+    const cipher_54k = try alloc.alloc(u8, 54_000);
+    defer alloc.free(cipher_54k);
+    @memset(cipher_54k, 'Q');
+
+    const state_tool = try alloc.print(
+        "[{{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{{\"openai\":{{\"reasoningEncryptedContent\":\"{s}\"}}}}}},{{\"type\":\"tool-call\",\"toolCallId\":\"op-read-1\"}}]",
+        .{cipher_54k},
+    );
+    defer alloc.free(state_tool);
+    const state_final = try alloc.print(
+        "[{{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{{\"openai\":{{\"reasoningEncryptedContent\":\"{s}\"}}}}}}]",
+        .{cipher_54k},
+    );
+    defer alloc.free(state_final);
+
+    // (a) First request uncalibrated, and (b) 44,799 vs 31,316 does not trigger premature
+    // compaction on a 60,000-window model when exact = 31,316.
+    const tool_calls = [_]ToolCall{toolCall("op-read-1", "read_file", "{\"path\":\"note.txt\"}")};
+    const completions_1 = [_]FakeCompletion{
+        .{ .tool_calls = &tool_calls, .provider_state_json = state_tool, .finish_reason = .tool_calls, .usage = .{ .input_tokens = 31_316 } },
+        .{ .content = "turn one done", .provider_state_json = state_final, .finish_reason = .stop, .usage = .{ .input_tokens = 31_400 } },
+        // Room if premature compaction fires (asserted absent below).
+        .{ .content = "unexpected summary", .finish_reason = .stop },
+        .{ .content = "unexpected continued", .finish_reason = .stop },
+    };
+    var gw1 = FakeGateway.init(alloc, &completions_1);
+    defer gw1.deinit();
+    var hooks1 = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks1.deinit();
+    hooks1.available_capability_overrides = &overrides;
+    hooks1.capability_overrides = &overrides;
+    hooks1.permission_decisions = &.{.once};
+    hooks1.exec_plans = &.{.{ .result = .{ .model_output = "ok" } }};
+
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.tool_result_dir = result_dir;
+    const lifecycle = test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, config.workspace_root);
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(alloc);
+    var job1 = fixture.job();
+    job1.model = @constCast(model_a);
+    job1.prompt = big_prompt;
+
+    try test_support.runFakePromptOnAgent(&agent, &gw1, &hooks1, config, job1, lifecycle);
+    // (b) No premature compaction: exactly 2 turn requests and no compacted_conversation marker.
+    if (gw1.request_bodies.items.len != 2 or hooks1.history_turns.items.len == 0 or hooks1.history_turns.items[0] != .assistant) {
+        std.debug.print("opaque gateway_flow: unexpected compaction (requests={d}, turns={d}, turn0={s})\n", .{
+            gw1.request_bodies.items.len,
+            hooks1.history_turns.items.len,
+            if (hooks1.history_turns.items.len > 0) @tagName(hooks1.history_turns.items[0]) else "none",
+        });
+    }
+    try std.testing.expectEqual(@as(usize, 2), gw1.request_bodies.items.len);
+    for (gw1.request_bodies.items) |body| {
+        try std.testing.expect(std.mem.find(u8, body, "compacted_conversation") == null);
+    }
+    try std.testing.expectEqual(@as(usize, 1), hooks1.history_turns.items.len);
+    try std.testing.expect(hooks1.history_turns.items[0] == .assistant);
+    const turn1_calls = hooks1.history_turns.items[0].assistant.execution.model_calls;
+    const est0 = turn1_calls[0].request_estimate orelse return error.TestUnexpectedResult;
+    // (a) First request has no prior usage, so it is uncalibrated.
+    try std.testing.expectEqual(est0.text_tokens, est0.estimated_input_tokens);
+    const est1 = turn1_calls[1].request_estimate orelse return error.TestUnexpectedResult;
+    if (est1.estimated_input_tokens < 31_316 or est1.estimated_input_tokens > 32_500) {
+        std.debug.print("opaque gateway_flow step2: est={d} text={d} (expected [31316, 32500])\n", .{ est1.estimated_input_tokens, est1.text_tokens });
+    }
+    try std.testing.expect(est1.estimated_input_tokens >= 31_316);
+    try std.testing.expect(est1.estimated_input_tokens <= 32_500);
+
+    // (c) Resume into a fresh Agent with reasoningEncryptedContent in history: calibration
+    // stays anchored without a spike.
+    var resumed: runtime_agent.Agent = .{};
+    defer resumed.deinit(alloc);
+    resumed.restoreRequestTokenCalibration(hooks1.history_turns.items, route_a);
+    try std.testing.expect(resumed.request_token_calibration != null);
+    try std.testing.expectEqual(@as(usize, 31_400), resumed.request_token_calibration.?.cost.exact_input_tokens);
+
+    const completions_2 = [_]FakeCompletion{
+        .{ .content = "resumed done", .finish_reason = .stop, .usage = .{ .input_tokens = 31_500 } },
+        .{ .content = "unexpected summary", .finish_reason = .stop },
+    };
+    var gw2 = FakeGateway.init(alloc, &completions_2);
+    defer gw2.deinit();
+    var hooks2 = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks2.deinit();
+    hooks2.available_capability_overrides = &overrides;
+    hooks2.capability_overrides = &overrides;
+    var job2 = fixture.job();
+    job2.model = @constCast(model_a);
+    job2.history = hooks1.history_turns.items;
+    job2.prompt = @constCast("follow up after resume");
+    try test_support.runFakePromptOnAgent(&resumed, &gw2, &hooks2, config, job2, lifecycle);
+    try std.testing.expectEqual(@as(usize, 1), gw2.request_bodies.items.len);
+    const est_resumed = hooks2.history_turns.items[0].assistant.execution.model_calls[0].request_estimate orelse return error.TestUnexpectedResult;
+    try std.testing.expect(est_resumed.estimated_input_tokens >= 31_400);
+    try std.testing.expect(est_resumed.estimated_input_tokens <= 33_000);
+
+    // (d) Model switch away & back: no cross-model calibration bleed and no spike.
+    const completions_b = [_]FakeCompletion{
+        .{ .content = "other model done", .finish_reason = .stop, .usage = .{ .input_tokens = 12_000 } },
+    };
+    var gw_b = FakeGateway.init(alloc, &completions_b);
+    defer gw_b.deinit();
+    var hooks_b = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks_b.deinit();
+    hooks_b.available_capability_overrides = &overrides;
+    hooks_b.capability_overrides = &overrides;
+    var job_b = fixture.job();
+    job_b.model = @constCast(model_b);
+    job_b.history = hooks1.history_turns.items;
+    job_b.prompt = @constCast("switch away");
+    try test_support.runFakePromptOnAgent(&agent, &gw_b, &hooks_b, config, job_b, lifecycle);
+    const est_b = hooks_b.history_turns.items[0].assistant.execution.model_calls[0].request_estimate orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(est_b.text_tokens, est_b.estimated_input_tokens);
+    try std.testing.expect(std.mem.find(u8, gw_b.request_bodies.items[0], "QQQQQQQQQQ") == null);
+
+    var back_history = [_]HistoryTurn{ hooks1.history_turns.items[0], hooks_b.history_turns.items[0] };
+    const completions_back = [_]FakeCompletion{
+        .{ .content = "back on model a", .finish_reason = .stop, .usage = .{ .input_tokens = 31_600 } },
+        .{ .content = "unexpected summary", .finish_reason = .stop },
+    };
+    var gw_back = FakeGateway.init(alloc, &completions_back);
+    defer gw_back.deinit();
+    var hooks_back = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks_back.deinit();
+    hooks_back.available_capability_overrides = &overrides;
+    hooks_back.capability_overrides = &overrides;
+    var job_back = fixture.job();
+    job_back.model = @constCast(model_a);
+    job_back.history = &back_history;
+    job_back.prompt = @constCast("switch back");
+    try test_support.runFakePromptOnAgent(&agent, &gw_back, &hooks_back, config, job_back, lifecycle);
+    const est_back = hooks_back.history_turns.items[0].assistant.execution.model_calls[0].request_estimate orelse return error.TestUnexpectedResult;
+    try std.testing.expect(est_back.estimated_input_tokens >= 25_000);
+    try std.testing.expect(est_back.estimated_input_tokens <= 36_000);
+
+    // (e) Legacy pre-fix RequestEstimate decoded via JSON without opaque_bytes
+    // (text_tokens = 100_050 included cipher, exact = 5_000) when next carries 400 KB
+    // reasoningEncryptedContent must not underflow to 1 and must skip stale calibration.
+    const legacy_json = "{\"serialized_bytes\":400500,\"text_tokens\":100050,\"estimated_input_tokens\":100050,\"image_identity\":null,\"compaction_count\":0}";
+    const parsed_legacy = try std.json.parseFromSlice(types.RequestEstimate, alloc, legacy_json, .{ .ignore_unknown_fields = true });
+    defer parsed_legacy.deinit();
+    const cipher_400k = try alloc.alloc(u8, 400_000);
+    defer alloc.free(cipher_400k);
+    @memset(cipher_400k, 'L');
+    const state_400k = try alloc.print(
+        "[{{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{{\"openai\":{{\"reasoningEncryptedContent\":\"{s}\"}}}}}}]",
+        .{cipher_400k},
+    );
+    defer alloc.free(state_400k);
+    var legacy_calls = [_]types.ModelCallRecord{.{
+        .at_ms = 1,
+        .provider = "gateway",
+        .model = model_a,
+        .finish = "stop",
+        .input_tokens = 5_000,
+        .request_estimate = parsed_legacy.value,
+    }};
+    var legacy_history = [_]HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("old turn") },
+        .assistant = @constCast("old reply"),
+        .provider_replay = .{ .source = .{ .provider = .gateway, .model = model_a }, .parts_json = state_400k },
+        .execution = .{ .model_calls = &legacy_calls },
+    } }};
+    var legacy_agent: runtime_agent.Agent = .{};
+    defer legacy_agent.deinit(alloc);
+    legacy_agent.restoreRequestTokenCalibration(&legacy_history, route_a);
+    const completions_legacy = [_]FakeCompletion{
+        .{ .content = "legacy ok", .finish_reason = .stop, .usage = .{ .input_tokens = 1_500 } },
+        .{ .content = "unexpected summary", .finish_reason = .stop },
+    };
+    var gw_legacy = FakeGateway.init(alloc, &completions_legacy);
+    defer gw_legacy.deinit();
+    var hooks_legacy = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks_legacy.deinit();
+    hooks_legacy.available_capability_overrides = &overrides;
+    hooks_legacy.capability_overrides = &overrides;
+    var job_legacy = fixture.job();
+    job_legacy.model = @constCast(model_a);
+    job_legacy.history = &legacy_history;
+    job_legacy.prompt = @constCast("resume legacy");
+    try test_support.runFakePromptOnAgent(&legacy_agent, &gw_legacy, &hooks_legacy, config, job_legacy, lifecycle);
+    const est_legacy = hooks_legacy.history_turns.items[0].assistant.execution.model_calls[0].request_estimate orelse return error.TestUnexpectedResult;
+    try std.testing.expect(est_legacy.estimated_input_tokens > 1);
+    try std.testing.expect(est_legacy.text_tokens < 20_000);
+    try std.testing.expectEqual(est_legacy.text_tokens, est_legacy.estimated_input_tokens);
 }

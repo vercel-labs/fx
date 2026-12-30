@@ -2657,7 +2657,7 @@ tmuxTest("/provider switches while a refused request waits, without Esc, and the
   )]);
   const prompt = "Answer after the provider changes.";
   await session!.sendText(prompt);
-  await session!.waitForText("The provider rejected this request · press Esc", TIMEOUT);
+  await session!.waitForText("The provider rejected this request · press esc", TIMEOUT);
   await session!.sendText("/provider");
   await switchToCodexAndSendAgain(prompt);
 }, TIMEOUT * 2);
@@ -2685,7 +2685,7 @@ tmuxTest("/provider takes Tab, Right, Left, and Space while a refused request wa
   });
   const prompt = "Answer after the picker keys.";
   await session!.sendText(prompt);
-  await session!.waitForText("The provider rejected this request · press Esc", TIMEOUT);
+  await session!.waitForText("The provider rejected this request · press esc", TIMEOUT);
   await session!.sendText("/provider");
   await session!.waitForPane((pane) => pane.includes("vercel") && pane.includes("codex") && pane.includes("grok"), TIMEOUT);
   // Right acts as Enter on the highlighted row: into vercel's methods.
@@ -2728,7 +2728,7 @@ tmuxTest("a sign-in opened while a refused request waits takes the pasted code, 
     await startWaitingForProviderSwitch("fx-provider-signin-wait-", [GATEWAY_REFUSED], grok.env);
     const prompt = "Answer after the Grok sign-in.";
     await session!.sendText(prompt);
-    await session!.waitForText("The provider rejected this request · press Esc", TIMEOUT);
+    await session!.waitForText("The provider rejected this request · press esc", TIMEOUT);
     await session!.sendText("/login");
     await session!.waitForPane((pane) => pane.includes("vercel") && pane.includes("codex") && pane.includes("grok"), TIMEOUT);
     await session!.sendKeys("Down");
@@ -4289,7 +4289,7 @@ tmuxTest(
     });
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Answer after the code expires.");
-    await session.waitForText("Press Enter to retry with your current login", TIMEOUT);
+    await session.waitForText("Press enter to retry with your current login", TIMEOUT);
     // fx tried the current login once by itself, and that refusal did not
     // open a second sign-in.
     await session.waitForPane(
@@ -4335,7 +4335,7 @@ tmuxTest(
     });
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Answer after the gateway recovers.");
-    await session.waitForText("Press Enter to retry with your current login", TIMEOUT);
+    await session.waitForText("Press enter to retry with your current login", TIMEOUT);
     await session.waitForPane((pane) => gateway!.requests.length === 2, TIMEOUT);
     // A retry after the 503 would come within a few seconds. The request
     // keeps waiting for the sign-in instead, and opens no second one.
@@ -4418,7 +4418,7 @@ tmuxTest(
     });
     await session.waitForComposer(TIMEOUT);
     await session.sendText(EARLIER_PROMPT);
-    await session.waitForText("Press Enter to retry with your current login", TIMEOUT);
+    await session.waitForText("Press enter to retry with your current login", TIMEOUT);
     await session.waitForPane(() => earlierSends === 2, TIMEOUT);
     // While the turn runs, the provider picker takes keys but shows no rows.
     // Enter picks its first row, vercel, once its list is ready, and is
@@ -4613,7 +4613,7 @@ tmuxTest(
     const refused = await session.captureFullScrollback();
     expect(refused).toContain("not allowed for this team");
     expect(refused).toContain("Vercel team example-internal-team");
-    expect(refused).toContain("Wrong team? Press Esc twice, run /login, choose another team, and send it again");
+    expect(refused).toContain("Wrong team? Press esc twice, run /login, choose another team, and send it again");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
   60_000,
@@ -4722,7 +4722,7 @@ tmuxTest(
     const transcript = await session.captureFullScrollback();
     // The notice wraps at the pane's width.
     expect(transcript.replace(/\s+/g, " ")).toContain("The current credential is unchanged; run /login to try again.");
-    expect(transcript).not.toContain("Press Enter to retry with your current login");
+    expect(transcript).not.toContain("Press enter to retry with your current login");
     expect(gateway.requests).toHaveLength(0);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
@@ -6812,7 +6812,7 @@ tmuxTest(
     expect(completionRequestsWith("FORK_SIGN_IN_CHILD_DONE")).toHaveLength(1);
 
     held.expire!();
-    await session.waitForText("Press Enter to retry with your current login", TIMEOUT);
+    await session.waitForText("Press enter to retry with your current login", TIMEOUT);
     await waitForTrace(tracePath, "sign-in code expired; the waiting request tries its saved login");
     await waitUntil(() => completionRequestsWith("FORK_SIGN_IN_CHILD_DONE").length >= 2, "the waiting turn's try of its saved login");
     const sent = completionRequestsWith("FORK_SIGN_IN_CHILD_DONE");
@@ -18012,7 +18012,7 @@ tmuxTest("choosing a SAML team opens its SSO sign-in, waits, and selects it with
     await session!.sendKeys("Up");
     await session!.sendKeys("Enter");
     await session!.waitForPane((pane) => collapsedText(pane).includes(
-      "Internal Playground (internal-playground) uses SAML single sign-on. Sign in with SSO on the Vercel page, then approve fx. The current team stays until then; Esc cancels.",
+      "Internal Playground (internal-playground) uses SAML single sign-on. Sign in with SSO on the Vercel page, then approve fx. The current team stays until then; esc cancels.",
     ), TIMEOUT);
     // A link stays on screen in case the browser did not open, and it asks
     // for the team too.

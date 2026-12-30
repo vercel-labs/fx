@@ -505,29 +505,6 @@
       ],
       "why": "PR fuzz search: runs 1 round for each changed decoder target selected by fuzz:<target>, or all targets when fuzzing setup changes."
     },
-    "pgso-stale": {
-      "covers": [
-        "src/core/shared/pgso_inflate.zig"
-      ],
-      "own": [
-        "scripts/__init__.py",
-        "scripts/child_process.py",
-        "scripts/clean_git.py",
-        "scripts/pgso/",
-        "scripts/release_dry_run.py",
-        "scripts/smoke-binary.sh",
-        "scripts/split_opt/",
-        "scripts/zig_imports.py",
-        "scripts/zig_verbose.py"
-      ],
-      "labels": [
-        "ci:pgso-stale"
-      ],
-      "jobs": [
-        "pgso-stale-linux-arm64"
-      ],
-      "why": "Linux arm64 stale-profile PGSO candidate check when PGSO pipeline files change."
-    },
     "split-opt-ir": {
       "covers": [
         "src/core/shared/pgso_inflate.zig"

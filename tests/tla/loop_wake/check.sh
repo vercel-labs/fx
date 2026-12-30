@@ -18,7 +18,7 @@
 # Usage: ./check.sh [config ...]. TLC_WORKERS sets TLC's worker count.
 set -eu
 CDPATH='' cd -- "$(dirname -- "$0")/."
-# shellcheck source=../lib/tlc.sh
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 tlc_verdicts "$@" <<'VERDICTS'
 LoopWake loop-wake-design - -deadlock

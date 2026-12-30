@@ -9124,11 +9124,11 @@ fn pushRefusedTeamHint(deps: *const AgentRuntimeDeps, arena: Allocator, job: *co
     // name reaches the terminal.
     const message = if (types.displayGatewayTeam(job.gateway_team_label, job.gateway_team)) |team|
         try arena.print(
-            "fx sent this request for the Vercel team {s}.\n└ Wrong team? Press Esc twice, run /login, choose another team, and send it again.",
+            "fx sent this request for the Vercel team {s}.\n└ Wrong team? Press esc twice, run /login, choose another team, and send it again.",
             .{team},
         )
     else
-        "fx sent this request for this login's Vercel team.\n└ Wrong team? Press Esc twice, run /login, choose another team, and send it again.";
+        "fx sent this request for this login's Vercel team.\n└ Wrong team? Press esc twice, run /login, choose another team, and send it again.";
     try deps.pushWarningNotice(message);
 }
 
@@ -14441,6 +14441,23 @@ test "compaction stays below a learned context window only where the catalog giv
     try std.testing.expectEqual(@as(?usize, null), compactionSize(&agent, .{}, 80, .gateway, "other/model").compact_at_tokens);
 }
 
+test "compactionSize applies text correction only when opaque_bytes is explicitly zero" {
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(std.testing.allocator);
+    for ([_]?usize{ null, 400, 0 }) |opaque_bytes| {
+        agent.storeRequestTokenCalibration("gateway\x00m", .{
+            .request = .{ .serialized_bytes = 400_000, .text_tokens = 100_000, .estimated_input_tokens = 100_000, .opaque_bytes = opaque_bytes },
+            .exact_input_tokens = 5_000,
+        });
+        const correction = compactionSize(&agent, .{}, 80, .gateway, "m").correction;
+        if (opaque_bytes == 0) {
+            try std.testing.expectEqual(@as(usize, 5_000), correction.?.measured);
+        } else {
+            try std.testing.expect(correction == null);
+        }
+    }
+}
+
 /// The sizes compaction works with for `provider`'s `model`, including what
 /// `agent` measured of its recent requests to them: their fixed part, how
 /// far fx's token estimate ran from the provider's count, and the context
@@ -14458,7 +14475,7 @@ fn compactionSize(agent: *const runtime_agent.Agent, capabilities: model_capabil
     size.fixed_tokens = agent.requestFixedTokens(provider.label(), model);
     if (agent.request_token_calibration) |*calibration| {
         const cost = calibration.cost;
-        if (model_provider.routeKeyMatches(calibration.routeSlice(), provider.label(), model) and cost.request.image_identity == null) {
+        if (model_provider.routeKeyMatches(calibration.routeSlice(), provider.label(), model) and cost.request.image_identity == null and cost.request.opaque_bytes == 0) {
             size.correction = .{ .estimated = cost.request.text_tokens, .measured = cost.exact_input_tokens };
         }
     }
@@ -15354,6 +15371,22 @@ const PendingCallSlot = struct {
     cancelled: bool = false,
 };
 
+/// Remaining step shell-wait budget after `now_ms - start_ms` elapsed,
+/// saturating at 0 and ignoring backward clock steps.
+pub fn remainingStepWaitMs(budget: u32, start_ms: i64, now_ms: i64) u32 {
+    if (now_ms <= start_ms) return budget;
+    return budget -| @as(u32, @intCast(@min(now_ms -| start_ms, @as(i64, budget))));
+}
+
+/// Initial step shell-wait budget, reading `FX_TEST_STEP_WAIT_BUDGET_MS` in
+/// dev and native test builds and clamping positive values to the ceiling.
+pub fn initialStepWaitBudgetMs() u32 {
+    const cap = tool_dispatch.max_wait_ceiling_ms;
+    if (comptime !experiment_build.native or host_target.is_wasm) return cap;
+    const parsed = std.fmt.parseInt(u32, io_mod.getenv("FX_TEST_STEP_WAIT_BUDGET_MS") orelse return cap, 10) catch return cap;
+    return if (parsed == 0) cap else std.math.clamp(parsed, 1, cap);
+}
+
 const PendingCallScope = struct {
     const max_pending = 16;
     const FlushMode = enum { all, at_least_one, until_index };
@@ -15374,6 +15407,7 @@ const PendingCallScope = struct {
     step_ctx: TraceContext,
     slots: [max_pending]*PendingCallSlot = undefined,
     len: usize = 0,
+    remaining_wait_ms: u32 = tool_dispatch.max_wait_ceiling_ms,
     cancelled_any: bool = false,
     saved_observer: @FieldType(runtime_tool_batch.StepBatchState, "observer") = null,
     observer_emitted: usize = 0,
@@ -15487,7 +15521,13 @@ const PendingCallScope = struct {
         self.flushObserverEvents();
     }
 
+    fn spendWait(self: *PendingCallScope, start_ms: i64) void {
+        self.remaining_wait_ms = remainingStepWaitMs(self.remaining_wait_ms, start_ms, io_mod.awakeMilliTimestamp());
+    }
+
     noinline fn flushPendingCalls(self: *PendingCallScope, mode: FlushMode, target_idx: usize, steering_yielded: *bool) !void {
+        const wait_start_ms = io_mod.awakeMilliTimestamp();
+        defer self.spendWait(wait_start_ms);
         var settled_count: usize = 0;
         while (self.len > 0) {
             if (mode == .at_least_one and settled_count > 0) return;
@@ -19757,11 +19797,6 @@ fn processQueuedPromptLoop(
             // A reply cut at its output limit never ends the turn here: fx
             // asks the model to go on, or ends the turn above.
             const empty_final: []const u8 = if (reply_imitated) imitated_message_end else "Done.";
-            // A stalled reply keeps no stand-in text, so steering or a subagent's
-            // report that continues the turn below never saves "Done." for it
-            // (`tests/e2e/gateway-stream-lifecycle.test.ts` "an empty reply that
-            // stops for another reason gives way to a subagent's report, with no
-            // Done.").
             const raw_final = if (has_content) answer else if (empty_other) "" else empty_final;
             const final_text = try runtime_assistant_stream.normalizeAssistantTextForDisplay(arena, raw_final);
             const rendered = if (final_text.len > 0) final_text else empty_final;
@@ -19770,7 +19805,19 @@ fn processQueuedPromptLoop(
                 try replayForProviderReply(deps, arena, final_provider_replay, history_text, completion.content orelse "")
             else
                 try deps.agent_stream_provider.projectReplay(arena, final_provider_replay, &.{}, false, true);
-            if (try settleSteeringAfterReply(deps, arena, &within_turn_suffix, finalization, turn_id, config.cancel_flag, history_text, history_replay, agent_steps.allowsStep(config.agent_step_limit, step + 1))) {
+            // An empty reply keeps no stand-in text when steering or a
+            // subagent's report continues the turn below, so the model is never
+            // told it said "Done." (`tests/e2e/gateway-stream-lifecycle.test.ts`
+            // "an empty reply that stops for another reason gives way to a
+            // subagent's report, with no Done." and "an empty reply that stops
+            // normally gives way to a subagent's report, with no Done. in the
+            // history"; `src/core/agent/runtime/tests/finalization_flow.zig`
+            // "an empty stop reply continued by steering omits Done. and
+            // preserves replay"). Uses `has_content` to stay aligned with
+            // `history_replay`, which drops text parts when `!has_content` (and
+            // when `history_text` differs from `completion.content`).
+            const continued_text = if (has_content) history_text else "";
+            if (try settleSteeringAfterReply(deps, arena, &within_turn_suffix, finalization, turn_id, config.cancel_flag, continued_text, history_replay, agent_steps.allowsStep(config.agent_step_limit, step + 1))) {
                 try endReply(deps);
                 continue;
             }
@@ -19794,7 +19841,7 @@ fn processQueuedPromptLoop(
                 awaitHandoffMail(deps, turn_id, step_ctx);
             }
             if (agent_steps.allowsStep(config.agent_step_limit, step + 1)) {
-                const steering_kind = try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, history_text, history_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model);
+                const steering_kind = try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, continued_text, history_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model);
                 if (steering_kind != .none) {
                     if (steering_kind == .child_only and has_content) {
                         try retainJoinedReply(arena, &joined_replies, stop_state, history_text);
@@ -20498,7 +20545,7 @@ fn processQueuedPromptLoop(
         const step_results_base = within_turn_suffix.items.len;
         var parallel_skip_until: usize = 0;
         var steering_yielded = false;
-        var pending_scope: PendingCallScope = .{ .deps = deps, .config = &config, .arena = arena, .provisional_statuses = &stream_ctx.provisional_statuses, .provisional_alloc = stream_ctx.alloc, .within_turn_suffix = &within_turn_suffix, .completed_tool_names = &completed_tool_names, .step_batch = &step_batch, .failure_retry = &shell_execution_failure_retry, .effective_calls = effective_tool_calls, .step_results_base = step_results_base, .max_tool_result_bytes = job.agent_settings.max_tool_result_bytes, .turn_id = turn_id, .advertised_dynamic_tool_names = advertised_dynamic_tool_names, .step_ctx = step_ctx };
+        var pending_scope: PendingCallScope = .{ .deps = deps, .config = &config, .arena = arena, .provisional_statuses = &stream_ctx.provisional_statuses, .provisional_alloc = stream_ctx.alloc, .within_turn_suffix = &within_turn_suffix, .completed_tool_names = &completed_tool_names, .step_batch = &step_batch, .failure_retry = &shell_execution_failure_retry, .effective_calls = effective_tool_calls, .step_results_base = step_results_base, .max_tool_result_bytes = job.agent_settings.max_tool_result_bytes, .turn_id = turn_id, .advertised_dynamic_tool_names = advertised_dynamic_tool_names, .step_ctx = step_ctx, .remaining_wait_ms = initialStepWaitBudgetMs() };
         defer pending_scope.cancelAllAndJoin();
         for (prepared_tool_calls, 0..) |prepared_tool_call, tool_call_index| {
             if (tool_call_index < parallel_skip_until) continue;
@@ -22333,6 +22380,7 @@ fn processQueuedPromptLoop(
             } else null;
             const has_trailing = hasTrailingReadyCall(prepared_tool_calls, preparation_batch.preparations, context_deferred_calls, tool_call_index) or pending_scope.len > 0;
             const defer_wait = (comptime !build_options.libfx and !host_target.is_wasm) and (tool_call_index + 1 < prepared_tool_calls.len or pending_scope.len > 0);
+            const wait_start_ms = if (execution_is_command) io_mod.awakeMilliTimestamp() else 0;
             var execution_error: ?anyerror = null;
             var execution = if (expected_mcp_binding != null and
                 expected_mcp_runtime_generation == null and
@@ -22374,6 +22422,7 @@ fn processQueuedPromptLoop(
                 .has_trailing_ready_call = has_trailing,
                 .defer_wait = defer_wait,
                 .steer_yield_immediate = steering_yielded,
+                .max_wait_ms = pending_scope.remaining_wait_ms,
                 .expected_read_identity = permission_result.expected_read_identity,
             }) catch |err| blk: {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -22388,6 +22437,7 @@ fn processQueuedPromptLoop(
                 execution_error = err;
                 break :blk ToolExecutionResult{ .status = .failure, .model_output = try deps.format_tool_execution_error(deps.ctx, arena, tool_call.name, err) };
             };
+            if (execution_is_command) pending_scope.spendWait(wait_start_ms);
             if (execution.pending_call) |pending| {
                 const slot = arena.create(PendingCallSlot) catch |err| {
                     const tmp: PendingCallSlot = .{ .call_index = tool_call_index, .execution_call = execution_call, .status_started = status_started, .pending = pending };
