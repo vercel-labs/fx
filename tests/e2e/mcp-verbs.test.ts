@@ -4087,6 +4087,9 @@ describe("fx mcp leading-dash and empty server names", () => {
   }
 
   test("tab-separated pins keep legacy @-hex names isolated and preserve plain legacy upgrades", async () => {
+    const statusMap = (stdout: string) =>
+      Object.fromEntries((JSON.parse(stdout).servers as { name: string; status: string }[]).map((s) => [s.name, s.status]));
+
     // Legacy docs@<fp> must not approve or start docs.
     const c = createIsolatedCase();
     const docs = makeMarkerServer(c, "docs");
@@ -4097,24 +4100,62 @@ describe("fx mcp leading-dash and empty server names", () => {
     const env = { ...c.env, FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "mcp" };
     const listed = await runFx(["mcp", "list", "--json"], { cwd: c.workspace, env, timeoutMs: 20_000 });
     expect(listed.code, `trace=${trace} stderr=${listed.stderr}`).toBe(0);
-    expect((JSON.parse(listed.stdout).servers as { name: string; status: string }[]).map((s) => [s.name, s.status])).toEqual([["docs", "waiting_for_approval"]]);
+    expect(statusMap(listed.stdout)).toEqual({ docs: "waiting_for_approval" });
     await runFx(["mcp", "show", "docs"], { cwd: c.workspace, env, timeoutMs: 20_000 });
     expect(existsSync(docs.marker), `trace=${trace}`).toBe(false);
 
-    // Tab without 16 lowercase hex digits does not approve docs either.
-    const tabCase = createIsolatedCase({ project: { mcpServers: { docs: { command: "/usr/bin/true" } } } });
+    // Unhashed legacy docs@<16-lower-hex> stays waiting_for_approval for both "docs" and literal "docs@<16-lower-hex>".
+    const legacyHex = "docs@0123456789abcdef";
+    const both = createIsolatedCase();
+    const plainSrv = makeMarkerServer(both, "plain");
+    const litSrv = makeMarkerServer(both, "lit");
+    const litFp = entryFingerprint(litSrv.config);
+    writeFileSync(both.projectPath, JSON.stringify({ mcpServers: { docs: plainSrv.config, [legacyHex]: litSrv.config } }));
+    writeFileSync(both.settingsPath, JSON.stringify({ workspaces: { [both.workspace]: { enabledMcpjsonServers: [legacyHex] } } }));
+    const bothTrace = join(both.home, "legacy-hex.log");
+    const bothEnv = { ...both.env, FX_TRACE_LOG: bothTrace, FX_TRACE_SCOPES: "mcp" };
+    const bothList = await runFx(["mcp", "list", "--json"], { cwd: both.workspace, env: bothEnv, timeoutMs: 20_000 });
+    expect(bothList.code, `trace=${bothTrace} stderr=${bothList.stderr}`).toBe(0);
+    expect(statusMap(bothList.stdout), `trace=${bothTrace}`).toEqual({ docs: "waiting_for_approval", [legacyHex]: "waiting_for_approval" });
+    expect(readEnabledServers(both.settingsPath, both.workspace), `trace=${bothTrace}`).toEqual([legacyHex]);
+    await runFx(["mcp", "show", "docs"], { cwd: both.workspace, env: bothEnv, timeoutMs: 20_000 });
+    await runFx(["mcp", "show", legacyHex], { cwd: both.workspace, env: bothEnv, timeoutMs: 20_000 });
+    expect(existsSync(plainSrv.marker), `trace=${bothTrace}`).toBe(false);
+    expect(existsSync(litSrv.marker), `trace=${bothTrace}`).toBe(false);
+
+    // Explicitly approving the literal @-hex name writes a tab-separated pin and returns idle.
+    const approvedLit = await runFx(["mcp", "approve", legacyHex], { cwd: both.workspace, env: bothEnv, timeoutMs: 20_000 });
+    expect(approvedLit.code, `trace=${bothTrace} stderr=${approvedLit.stderr}`).toBe(0);
+    expect(readEnabledServers(both.settingsPath, both.workspace), `trace=${bothTrace}`).toEqual([`${legacyHex}\t${litFp}`]);
+    const afterApprove = await runFx(["mcp", "list", "--json"], { cwd: both.workspace, env: bothEnv, timeoutMs: 20_000 });
+    expect(afterApprove.code, `trace=${bothTrace} stderr=${afterApprove.stderr}`).toBe(0);
+    expect(statusMap(afterApprove.stdout), `trace=${bothTrace}`).toEqual({ docs: "waiting_for_approval", [legacyHex]: "idle" });
+
+    // Tab without 16 lowercase hex digits does not approve docs, and a literal tab-named server is skipped.
+    const tabCase = createIsolatedCase({ project: { mcpServers: { docs: { command: "/usr/bin/true" }, "docs\tprod": { command: "/usr/bin/true" } } } });
     writeFileSync(tabCase.settingsPath, JSON.stringify({ workspaces: { [tabCase.workspace]: { enabledMcpjsonServers: ["docs\tprod"] } } }));
     const tabList = await runMcp(tabCase, "list", "--json");
-    expect((JSON.parse(tabList.stdout).servers as { name: string; status: string }[]).map((s) => [s.name, s.status])).toEqual([["docs", "waiting_for_approval"]]);
+    expect(tabList.code, `stderr=${tabList.stderr}`).toBe(0);
+    expect(statusMap(tabList.stdout)).toEqual({ docs: "waiting_for_approval" });
+    expect(tabList.stderr).toContain("was skipped");
+    expect(readEnabledServers(tabCase.settingsPath, tabCase.workspace)).toEqual(["docs\tprod"]);
 
-    // Plain legacy entries (both "docs" and literal "docs@0123456789abcdef") upgrade silently to tab-separated pins.
-    for (const name of ["docs", "docs@0123456789abcdef"]) {
+    const twice = "docs@0123456789abcdef@0123456789abcdef";
+    const twiceCase = createIsolatedCase({ project: { mcpServers: { [twice]: { command: "/usr/bin/true", shared: false } } } });
+    writeFileSync(twiceCase.settingsPath, JSON.stringify({ workspaces: { [twiceCase.workspace]: { enabledMcpjsonServers: [twice] } } }));
+    const twiceList = await runMcp(twiceCase, "list", "--json");
+    expect(twiceList.code, `stderr=${twiceList.stderr}`).toBe(0);
+    expect(statusMap(twiceList.stdout)).toEqual({ [twice]: "waiting_for_approval" });
+    expect(readEnabledServers(twiceCase.settingsPath, twiceCase.workspace)).toEqual([twice]);
+
+    // Plain legacy entries and non-matching @ suffixes still upgrade silently to tab-separated pins.
+    for (const name of ["docs", "docs@0123456789ABCDEF", "docs@0123456789abcde", "docs@0123456789abcdef0"]) {
       const cfg = { command: "/usr/bin/true", shared: false };
       const upCase = createIsolatedCase({ project: { mcpServers: { [name]: cfg } } });
       writeFileSync(upCase.settingsPath, JSON.stringify({ workspaces: { [upCase.workspace]: { enabledMcpjsonServers: [name] } } }));
       const upList = await runMcp(upCase, "list", "--json");
       expect(upList.code, `name=${name} stderr=${upList.stderr}`).toBe(0);
-      expect((JSON.parse(upList.stdout).servers as { name: string; status: string }[]).map((s) => [s.name, s.status])).toEqual([[name, "idle"]]);
+      expect(statusMap(upList.stdout)).toEqual({ [name]: "idle" });
       expect(readEnabledServers(upCase.settingsPath, upCase.workspace)).toEqual([`${name}\t${entryFingerprint(cfg)}`]);
     }
   }, 60_000);
