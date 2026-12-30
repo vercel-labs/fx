@@ -19203,9 +19203,9 @@ tmuxTest(
   async () => {
     const SEED = 0x2026_1001;
     const rng = seededRandom(SEED);
-    const ops = ["manual_delete", "v1_replace_other", "fx_logout", "keep"] as const;
+    const ops = ["manual_delete", "v1_replace_other", "fx_logout", "logout_then_other_retired", "keep"] as const;
     const steps: string[] = [];
-    for (let i = 0; i < 6; i += 1) {
+    for (let i = 0; i < 7; i += 1) {
       const op = ops[Math.floor(rng() * ops.length)]!;
       steps.push(`${i}:${op}`);
       home = mkdtempSync(join(tmpdir(), `fx-tui-fz-${i}-`));
@@ -19216,11 +19216,28 @@ tmuxTest(
       const oldTok = `tok-tfz-a-${i}`;
       const bTok = `tok-tfz-b-${i}`;
       const issuer = startFakeIssuer({
-        refresh: () => "unexpected-refresh",
+        refresh: () =>
+          op === "logout_then_other_retired"
+            ? Response.json({ error: "invalid_grant" }, { status: 400 })
+            : "unexpected-refresh",
         pendingDeviceSignIn: true,
         userinfo: (tok) => (tok === oldTok ? "acct_a" : tok === bTok ? "acct_b" : null),
       });
       let cmd = `touch ${shellQuote(doneFile)}`;
+      let calls = 0;
+      gateway = startDynamicFakeGateway((body) => {
+        if (op === "logout_then_other_retired" && gateway!.requests.at(-1)?.headers.get("authorization") === `Bearer ${bTok}`) {
+          return new Response(JSON.stringify({ error: { message: "token expired" } }), {
+            status: 401,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        calls += 1;
+        if (body.includes(`TFZ_${i}`) && calls === 1) {
+          return fakeGatewayToolCall(`c_tfz_${i}`, "shell", { request: { action: "run", command: cmd, yield_time_ms: 30_000 } });
+        }
+        return fakeGatewayFinalText(`TFZ_OK_${i}`);
+      });
       if (op === "manual_delete") {
         cmd = `rm -rf ${shellQuote(join(home, ".fx", "auth.json"))} ${shellQuote(join(home, ".fx", "logins.json"))} && touch ${shellQuote(doneFile)}`;
       } else if (op === "fx_logout") {
@@ -19229,6 +19246,17 @@ tmuxTest(
           "FX_OAUTH_CLIENT_ID=test-client", `FX_TEST_OAUTH_ISSUER_URL=${shellQuote(issuer.issuerUrl)}`,
           shellQuote(FX_BIN), "logout", "&&", "touch", shellQuote(doneFile),
         ].join(" ");
+      } else if (op === "logout_then_other_retired") {
+        const marker = join(home, ".fx", "fx-refresh-retired");
+        const baseEnv = [
+          "env", `HOME=${shellQuote(home)}`, "AI_GATEWAY_API_KEY=", "VERCEL_OIDC_TOKEN=",
+          "FX_DISABLE_KEYCHAIN=1", "FX_TEST_SKIP_ONBOARDING=1", "FX_AUTO_UPGRADE=0", "FX_SOUND=0",
+          "FX_OAUTH_CLIENT_ID=test-client", `FX_TEST_OAUTH_ISSUER_URL=${shellQuote(issuer.issuerUrl)}`,
+          `FX_GATEWAY_BASE_URL=${shellQuote(gateway.baseUrl)}`, `FX_GATEWAY_CHAT_URL=${shellQuote(gateway.chatUrl)}`,
+          `FX_TEST_GATEWAY_MODELS_URL=${shellQuote(`${gateway.baseUrl}/coding-agent/v1/models`)}`,
+          `FX_MODEL=${shellQuote(FAKE_GATEWAY_MODEL)}`,
+        ].join(" ");
+        cmd = `${baseEnv} ${shellQuote(FX_BIN)} logout vercel && (${baseEnv} ${shellQuote(FX_BIN)} ask --no-save "retire other" || true) && test -f ${shellQuote(marker)} && touch ${shellQuote(doneFile)}`;
       } else if (op === "v1_replace_other") {
         const staged = join(home, "staged-b.json");
         writeFileSync(staged, JSON.stringify({
@@ -19238,16 +19266,17 @@ tmuxTest(
         }) + "\n", { mode: 0o600 });
         cmd = `mv -f ${shellQuote(staged)} ${shellQuote(join(home, ".fx", "auth.json"))} && touch ${shellQuote(doneFile)}`;
       }
-      let calls = 0;
-      gateway = startDynamicFakeGateway((body) => {
-        calls += 1;
-        if (body.includes(`TFZ_${i}`) && calls === 1) {
-          return fakeGatewayToolCall(`c_tfz_${i}`, "shell", { request: { action: "run", command: cmd, yield_time_ms: 30_000 } });
-        }
-        return fakeGatewayFinalText(`TFZ_OK_${i}`);
-      });
       try {
-        writeFxLogin(home, issuer.issuerUrl, oldTok, { fxAccount: "acct_a" });
+        if (op === "logout_then_other_retired") {
+          const base = {
+            issuer: issuer.issuerUrl, client_id: "test-client", expires_at_ms: Date.now() + 3_600_000,
+            scope: "openid offline_access use:ai-gateway", token_type: "Bearer",
+          };
+          signInKeyedFxLogin(home, { ...base, access_token: bTok, refresh_token: `${bTok}-r`, team_id: "team_b", team_slug: "team-b", account_id: "acct_b" });
+          signInKeyedFxLogin(home, { ...base, access_token: oldTok, refresh_token: `${oldTok}-r`, team_id: "team_a", team_slug: "team-a", account_id: "acct_a" });
+        } else {
+          writeFxLogin(home, issuer.issuerUrl, oldTok, { fxAccount: "acct_a" });
+        }
         session = await startFx(home, stderrPath, gateway, issuer.issuerUrl, tracePath, {
           AI_GATEWAY_API_KEY: undefined,
           FX_TRACE_SCOPES: "auth,gateway,prompt",
@@ -19276,7 +19305,9 @@ tmuxTest(
           );
           expect(pane, diag).not.toContain(`TFZ_OK_${i}`);
           expect(calls, diag).toBe(1);
-          expect(gateway.requests.map((r) => r.headers.get("authorization")), diag).toEqual([`Bearer ${oldTok}`]);
+          expect(gateway.requests.map((r) => r.headers.get("authorization")), diag).toEqual(
+            op === "logout_then_other_retired" ? [`Bearer ${oldTok}`, `Bearer ${bTok}`] : [`Bearer ${oldTok}`],
+          );
         }
       } finally {
         await session?.kill();

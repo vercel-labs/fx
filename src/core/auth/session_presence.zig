@@ -142,17 +142,35 @@ fn openProfileDir(home: []const u8) ?std.Io.Dir {
     return parent.openDir(io, profile_paths.rootName(), .{ .follow_symlinks = false }) catch null;
 }
 
+fn homeFingerprint(home: []const u8) u32 {
+    return @as(u32, @truncate(std.hash.Wyhash.hash(std.hash.Wyhash.hash(1, profile_paths.rootParent(home)), profile_paths.rootName()))) | 1;
+}
+
+fn mixStat(h: *std.hash.Wyhash, st: std.Io.File.Stat) void {
+    h.update(std.mem.asBytes(&[5]u64{ @backingInt(st.kind), @intCast(st.inode), @truncate(@as(u96, @bitCast(st.mtime.nanoseconds))), @truncate(@as(u96, @bitCast(st.ctime.nanoseconds))), st.size }));
+}
+
 fn mixEntry(h: *std.hash.Wyhash, dir: std.Io.Dir, name: []const u8) bool {
     const st = dir.statFile(io_mod.getIo(), name, .{ .follow_symlinks = false }) catch return false;
-    h.update(std.mem.asBytes(&[5]u64{ @backingInt(st.kind), @intCast(st.inode), @truncate(@as(u96, @bitCast(st.mtime.nanoseconds))), @truncate(@as(u96, @bitCast(st.ctime.nanoseconds))), st.size }));
+    mixStat(h, st);
     return true;
+}
+
+fn retiredDigest(salt: [16]u8, token: []const u8) [32]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("fx-refresh-retired\x00");
+    h.update(&salt);
+    h.update(token);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
 }
 
 /// Cross-process fingerprint of the auth profile (or `fx-refresh-retired` when `retired_only`).
 pub noinline fn authStamp(is_fx: bool, retired_only: bool) Stamp {
     if (comptime host_target.is_wasm) return .{};
     const home = io_mod.homeDir() orelse return .{};
-    const home_fp = @as(u32, @truncate(std.hash.Wyhash.hash(std.hash.Wyhash.hash(1, profile_paths.rootParent(home)), profile_paths.rootName()))) | 1;
+    const home_fp = homeFingerprint(home);
     var dir = openProfileDir(home) orelse return .{ .home = home_fp, .value = if (retired_only) 0 else home_fp };
     defer dir.close(io_mod.getIo());
     var h = std.hash.Wyhash.init(if (retired_only) 3 else home_fp);
@@ -169,30 +187,51 @@ pub fn noteFxLoginVerified(s: Stamp) void {
     fx_retired_home.store(s.home, .seq_cst);
 }
 
-pub fn fxLoginRetiredByRefresh() bool {
+pub noinline fn fxLoginRetiredByRefresh(access_token: []const u8) bool {
+    if (comptime host_target.is_wasm) return false;
+    if (access_token.len == 0) return false;
     const home = fx_retired_home.load(.seq_cst);
     const val = fx_retired_val.load(.seq_cst);
     if (home == 0) return false;
-    const cur = authStamp(true, true);
-    return cur.home == home and cur.value != 0 and cur.value != val;
+    const home_dir = io_mod.homeDir() orelse return false;
+    if (homeFingerprint(home_dir) != home) return false;
+    const io = io_mod.getIo();
+    var dir = openProfileDir(home_dir) orelse return false;
+    defer dir.close(io);
+    var current = (openCurrent(dir, "fx-refresh-retired") catch return false) orelse return false;
+    defer current.file.close(io);
+    var h = std.hash.Wyhash.init(3);
+    mixStat(&h, current.stat);
+    if ((@as(u32, @truncate(h.final())) | 1) == val) return false;
+    if (current.stat.kind != .file or current.stat.nlink != 1 or current.stat.permissions.toMode() & 0o077 != 0 or current.stat.size != 48) return false;
+    var buf: [48]u8 = undefined;
+    if ((current.file.readPositionalAll(io, &buf, 0) catch return false) != buf.len) return false;
+    return std.crypto.timing_safe.eql([32]u8, buf[16..48].*, retiredDigest(buf[0..16].*, access_token));
 }
 
 /// Best-effort marker update inside an existing profile dir; never creates it.
-pub noinline fn bumpAuthStamp(refresh_retired: bool) void {
+pub noinline fn bumpAuthStamp(retired_token: ?[]const u8) void {
     if (comptime host_target.is_wasm) return;
     const io = io_mod.getIo();
     var dir = openProfileDir(io_mod.homeDir() orelse return) orelse return;
     defer dir.close(io);
+    const token = if (retired_token) |t| if (t.len > 0) t else null else null;
     // Missing file or read-only dir leaves retirement absent (fails closed).
-    if (!refresh_retired) dir.deleteFile(io, "fx-refresh-retired") catch {};
-    for ([2]?[]const u8{ "auth-stamp", if (refresh_retired) "fx-refresh-retired" else null }) |maybe| {
+    if (token == null) dir.deleteFile(io, "fx-refresh-retired") catch {};
+    var payload: [48]u8 = undefined;
+    if (token) |t| {
+        io.random(payload[0..16]);
+        payload[16..48].* = retiredDigest(payload[0..16].*, t);
+    }
+    for ([2]?[]const u8{ "auth-stamp", if (token != null) "fx-refresh-retired" else null }, 0..) |maybe, idx| {
         const name = maybe orelse continue;
         var raw: [8]u8 = undefined;
         io.random(&raw);
         var tmp: [23]u8 = undefined;
         tmp[0..7].* = ".stamp.".*;
         tmp[7..23].* = std.fmt.bytesToHex(raw, .lower);
-        dir.writeFile(io, .{ .sub_path = &tmp, .data = &raw, .flags = .{ .exclusive = true, .permissions = .fromMode(0o600) } }) catch continue;
+        const data: []const u8 = if (idx == 0) &raw else &payload;
+        dir.writeFile(io, .{ .sub_path = &tmp, .data = data, .flags = .{ .exclusive = true, .permissions = .fromMode(0o600) } }) catch continue;
         dir.rename(&tmp, dir, name, io) catch dir.deleteFile(io, &tmp) catch {};
     }
 }
@@ -332,9 +371,10 @@ test "authStamp and bumpAuthStamp track fx-refresh-retired without creating prof
         fx_retired_home.store(0, .seq_cst);
         fx_retired_val.store(0, .seq_cst);
     }
-    try t.expect(!fxLoginRetiredByRefresh());
+    try t.expect(!fxLoginRetiredByRefresh("tok-a"));
+    try t.expect(!fxLoginRetiredByRefresh(""));
     home.tmp.dir.deleteTree(t.io, ".fx") catch {};
-    bumpAuthStamp(true);
+    bumpAuthStamp("tok-a");
     try t.expectError(error.FileNotFound, home.tmp.dir.statFile(t.io, ".fx", .{}));
     try home.tmp.dir.createDir(t.io, ".fx", .fromMode(0o700));
     const s0 = authStamp(true, false);
@@ -346,27 +386,82 @@ test "authStamp and bumpAuthStamp track fx-refresh-retired without creating prof
     const l0 = authStamp(true, true);
     try t.expectEqual(@as(u32, 0), l0.value);
     noteFxLoginVerified(l0);
-    try t.expect(!fxLoginRetiredByRefresh());
-    bumpAuthStamp(false);
+    try t.expect(!fxLoginRetiredByRefresh("tok-a"));
+    bumpAuthStamp(null);
     try t.expect(authStamp(true, false).value != s_new_dir.value);
-    try t.expect(!fxLoginRetiredByRefresh());
+    try t.expect(!fxLoginRetiredByRefresh("tok-a"));
     // Manual write + delete of auth.json never sets fx-refresh-retired.
     try home.tmp.dir.writeFile(t.io, .{ .sub_path = ".fx/auth.json", .data = "{}" });
     try home.tmp.dir.deleteFile(t.io, ".fx/auth.json");
-    try t.expect(!fxLoginRetiredByRefresh());
+    try t.expect(!fxLoginRetiredByRefresh("tok-a"));
+    // Retiring tok-b after tok-a logout never matches tok-a or empty token.
     const s1 = authStamp(true, false);
-    bumpAuthStamp(true);
+    bumpAuthStamp("tok-b");
     try t.expect(authStamp(true, false).value != s1.value);
-    try t.expect(fxLoginRetiredByRefresh());
+    try t.expect(fxLoginRetiredByRefresh("tok-b"));
+    try t.expect(!fxLoginRetiredByRefresh("tok-a"));
+    try t.expect(!fxLoginRetiredByRefresh(""));
+    // Retiring the same token twice produces distinct salted 48-byte files without raw token bytes.
+    var raw1: [48]u8 = undefined;
+    var raw2: [48]u8 = undefined;
+    {
+        var f1 = try home.tmp.dir.openFile(t.io, ".fx/fx-refresh-retired", .{});
+        defer f1.close(t.io);
+        try t.expectEqual(@as(usize, 48), try f1.readPositionalAll(t.io, &raw1, 0));
+    }
+    try t.expect(std.mem.find(u8, &raw1, "tok-b") == null);
+    bumpAuthStamp("tok-b");
+    {
+        var f2 = try home.tmp.dir.openFile(t.io, ".fx/fx-refresh-retired", .{});
+        defer f2.close(t.io);
+        try t.expectEqual(@as(usize, 48), try f2.readPositionalAll(t.io, &raw2, 0));
+    }
+    try t.expect(!std.mem.eql(u8, &raw1, &raw2));
+    try t.expect(fxLoginRetiredByRefresh("tok-b"));
+    // Corrupt digest byte fails closed.
+    raw2[47] ^= 0xff;
+    try home.tmp.dir.writeFile(t.io, .{ .sub_path = ".fx/fx-refresh-retired", .data = &raw2, .flags = .{ .permissions = .fromMode(0o600) } });
+    try t.expect(!fxLoginRetiredByRefresh("tok-b"));
+    // Wrong sizes fail closed.
+    const short_bad: [47]u8 = @splat(0);
+    const long_bad: [49]u8 = @splat(0);
+    for ([_][]const u8{ "", "12345678", &short_bad, &long_bad }) |bad| {
+        try home.tmp.dir.writeFile(t.io, .{ .sub_path = ".fx/fx-refresh-retired", .data = bad, .flags = .{ .permissions = .fromMode(0o600) } });
+        try t.expect(!fxLoginRetiredByRefresh("tok-b"));
+    }
+    // Group-readable and symlink markers fail closed.
+    if (comptime @import("builtin").target.os.tag != .windows) {
+        try home.tmp.dir.writeFile(t.io, .{ .sub_path = ".fx/fx-refresh-retired", .data = &raw1, .flags = .{ .permissions = .fromMode(0o600) } });
+        try t.expect(fxLoginRetiredByRefresh("tok-b"));
+        {
+            var f = try home.tmp.dir.openFile(t.io, ".fx/fx-refresh-retired", .{});
+            defer f.close(t.io);
+            try f.setPermissions(t.io, .fromMode(0o640));
+        }
+        try t.expect(!fxLoginRetiredByRefresh("tok-b"));
+        try home.tmp.dir.writeFile(t.io, .{ .sub_path = ".fx/retired-target", .data = &raw1, .flags = .{ .permissions = .fromMode(0o600) } });
+        try home.tmp.dir.deleteFile(t.io, ".fx/fx-refresh-retired");
+        try home.tmp.dir.symLink(t.io, "retired-target", ".fx/fx-refresh-retired", .{});
+        try t.expect(!fxLoginRetiredByRefresh("tok-b"));
+        try home.tmp.dir.deleteFile(t.io, ".fx/fx-refresh-retired");
+        try home.tmp.dir.deleteFile(t.io, ".fx/retired-target");
+    }
+    // Empty slice deletes fx-refresh-retired, just like null.
+    bumpAuthStamp("tok-a");
+    try t.expect(fxLoginRetiredByRefresh("tok-a"));
+    bumpAuthStamp("");
+    try t.expect(!fxLoginRetiredByRefresh("tok-a"));
+    try t.expectError(error.FileNotFound, home.tmp.dir.statFile(t.io, ".fx/fx-refresh-retired", .{}));
     // A subsequent change (save or explicit fx logout) clears fx-refresh-retired.
-    bumpAuthStamp(false);
-    try t.expect(!fxLoginRetiredByRefresh());
+    bumpAuthStamp("tok-a");
+    bumpAuthStamp(null);
+    try t.expect(!fxLoginRetiredByRefresh("tok-a"));
     try t.expectError(error.FileNotFound, home.tmp.dir.statFile(t.io, ".fx/fx-refresh-retired", .{}));
     // Re-verifying a login (new login) also resets the baseline.
-    bumpAuthStamp(true);
-    try t.expect(fxLoginRetiredByRefresh());
+    bumpAuthStamp("tok-a");
+    try t.expect(fxLoginRetiredByRefresh("tok-a"));
     noteFxLoginVerified(authStamp(true, true));
-    try t.expect(!fxLoginRetiredByRefresh());
+    try t.expect(!fxLoginRetiredByRefresh("tok-a"));
     const s_fx = authStamp(true, false);
     const s_g = authStamp(false, false);
     for ([_][]const u8{ ".fx/history.jsonl", ".fx/auth.lock", ".fx/logins.lock", ".fx/google-auth.lock" }) |p| try home.tmp.dir.writeFile(t.io, .{ .sub_path = p, .data = "x" });

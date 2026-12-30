@@ -8981,29 +8981,30 @@ test "request-path fx_login stamp avoids repeated keychain reads until bumpAuthS
     try t.expectEqual(base_loads + 1, keychain.load_calls);
     try t.expect((try refreshRequestPathCredentialAt(tr.provider(), alloc, .fx_login, .if_needed, null, null, 200)) == null);
     try t.expectEqual(base_loads + 1, keychain.load_calls);
-    try t.expect(!session_presence.fxLoginRetiredByRefresh());
-    session_presence.bumpAuthStamp(false);
+    try t.expect(!session_presence.fxLoginRetiredByRefresh("kc-tok-1"));
+    session_presence.bumpAuthStamp(null);
     var second = (try refreshRequestPathCredentialAt(tr.provider(), alloc, .fx_login, .if_needed, null, null, 250)).?;
     defer second.deinit(alloc);
     try t.expectEqual(base_loads + 2, keychain.load_calls);
-    try t.expect(!session_presence.fxLoginRetiredByRefresh());
-    session_presence.bumpAuthStamp(true);
-    try t.expect(session_presence.fxLoginRetiredByRefresh());
+    try t.expect(!session_presence.fxLoginRetiredByRefresh("kc-tok-1"));
+    session_presence.bumpAuthStamp("kc-tok-1");
+    try t.expect(session_presence.fxLoginRetiredByRefresh("kc-tok-1"));
+    try t.expect(!session_presence.fxLoginRetiredByRefresh("kc-tok-other"));
     try t.expect(!requestPathCredentialVerifiedRecentlyAt(.fx_login, 260));
     // A subsequent change (save/logout) clears fx-refresh-retired.
-    session_presence.bumpAuthStamp(false);
-    try t.expect(!session_presence.fxLoginRetiredByRefresh());
-    session_presence.bumpAuthStamp(true);
-    try t.expect(session_presence.fxLoginRetiredByRefresh());
+    session_presence.bumpAuthStamp(null);
+    try t.expect(!session_presence.fxLoginRetiredByRefresh("kc-tok-1"));
+    session_presence.bumpAuthStamp("kc-tok-1");
+    try t.expect(session_presence.fxLoginRetiredByRefresh("kc-tok-1"));
     var third = (try refreshRequestPathCredentialAt(tr.provider(), alloc, .fx_login, .if_needed, null, null, 260)).?;
     defer third.deinit(alloc);
     try t.expectEqual(base_loads + 3, keychain.load_calls);
-    try t.expect(!session_presence.fxLoginRetiredByRefresh());
+    try t.expect(!session_presence.fxLoginRetiredByRefresh("kc-tok-1"));
     // Direct keychain delete (no bumpAuthStamp) is caught once the 30s window expires, with retired=false.
     keychain.forgetAll();
     try t.expect((try refreshRequestPathCredentialAt(tr.provider(), alloc, .fx_login, .if_needed, null, null, 270)) == null);
     try t.expectError(error.CredentialRefreshUnavailable, refreshRequestPathCredentialAt(tr.provider(), alloc, .fx_login, .if_needed, null, null, 260 + request_path_verified_window_ms));
-    try t.expect(!session_presence.fxLoginRetiredByRefresh());
+    try t.expect(!session_presence.fxLoginRetiredByRefresh("kc-tok-1"));
 }
 
 test "request-path fx_login stamp skips keychain read and refresh across unrelated profile writes" {
@@ -9040,7 +9041,7 @@ test "request-path fx_login stamp skips keychain read and refresh across unrelat
     try t.expectEqual(base_loads + 1, keychain.load_calls);
     try t.expectEqual(@as(usize, 0), tr.calls.load(.seq_cst));
     // An auth stamp bump invalidates immediately and forces one Keychain reload with no refresh.
-    session_presence.bumpAuthStamp(false);
+    session_presence.bumpAuthStamp(null);
     var second = (try refreshRequestPathCredentialAt(tr.provider(), alloc, .fx_login, .if_needed, null, null, 5_200)).?;
     defer second.deinit(alloc);
     try t.expectEqual(base_loads + 2, keychain.load_calls);
@@ -9073,30 +9074,37 @@ test "fuzz cross-process fx_login stamp, logout, and keychain load count" {
     var stamped_at: ?u32 = null;
     var gen: u64 = 0;
     var stamped_gen: u64 = 0;
-    var retired = false;
+    var retired_tok: ?[]const u8 = null;
+    const tokens = [_][]const u8{ "kc-fuzz-1", "kc-fuzz-2" };
     var expected_loads = keychain.load_calls;
     var step: usize = 0;
     while (step < 120) : (step += 1) {
         const op = rng.uintLessThan(u8, 6);
-        errdefer std.debug.print("seed=0x{x} step={d} op={d} gen={d} loads={d}/{d} retired={}\n", .{ seed, step, op, gen, keychain.load_calls, expected_loads, retired });
+        errdefer std.debug.print("seed=0x{x} step={d} op={d} gen={d} loads={d}/{d} retired={?s}\n", .{ seed, step, op, gen, keychain.load_calls, expected_loads, retired_tok });
         switch (op) {
             0 => now +%= if (rng.boolean()) 100 else 30_000,
             1 => {
-                session_presence.bumpAuthStamp(false);
+                session_presence.bumpAuthStamp(if (rng.boolean()) null else "");
                 gen += 1;
-                retired = false;
+                retired_tok = null;
             },
             2 => {
-                session_presence.bumpAuthStamp(true);
+                const tok = tokens[rng.uintLessThan(usize, tokens.len)];
+                session_presence.bumpAuthStamp(tok);
                 gen += 1;
-                retired = true;
+                retired_tok = tok;
             },
-            3 => try t.expectEqual(retired, session_presence.fxLoginRetiredByRefresh()),
-            4 => {
-                // Manual file touch/delete never marks fx-refresh-retired.
-                home.tmp.dir.writeFile(t.io, .{ .sub_path = ".fx/auth.json", .data = "{}" }) catch {};
-                home.tmp.dir.deleteFile(t.io, ".fx/auth.json") catch {};
-                try t.expectEqual(retired, session_presence.fxLoginRetiredByRefresh());
+            3, 4 => {
+                if (op == 4) {
+                    // Manual file touch/delete never marks fx-refresh-retired.
+                    home.tmp.dir.writeFile(t.io, .{ .sub_path = ".fx/auth.json", .data = "{}" }) catch {};
+                    home.tmp.dir.deleteFile(t.io, ".fx/auth.json") catch {};
+                }
+                for (tokens) |tok| {
+                    const want = retired_tok != null and std.mem.eql(u8, retired_tok.?, tok);
+                    try t.expectEqual(want, session_presence.fxLoginRetiredByRefresh(tok));
+                }
+                try t.expect(!session_presence.fxLoginRetiredByRefresh(""));
             },
             else => {
                 const norm: u32 = if (now == 0) 1 else now;
@@ -9113,7 +9121,7 @@ test "fuzz cross-process fx_login stamp, logout, and keychain load count" {
                     expected_loads += 1;
                     stamped_at = norm;
                     stamped_gen = gen;
-                    retired = false;
+                    retired_tok = null;
                 }
                 try t.expectEqual(expected_loads, keychain.load_calls);
             },

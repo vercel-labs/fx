@@ -21724,7 +21724,7 @@ test "processQueuedPrompt interactive fx_login preflight fails closed unless ret
     defer home.deinit();
     home.tmp.dir.createDir(t.io, ".fx", .fromMode(0o700)) catch {};
     sp.noteFxLoginVerified(sp.authStamp(true, true));
-    defer sp.bumpAuthStamp(false);
+    defer sp.bumpAuthStamp(null);
     // 1. Unavailable without fx-refresh-retired (manual delete / initial) refuses with 0 sends.
     {
         var gw = FakeGateway.init(t.allocator, &.{.{ .content = "ok" }});
@@ -21763,8 +21763,8 @@ test "processQueuedPrompt interactive fx_login preflight fails closed unless ret
         try t.expectError(error.CredentialAuthorityChanged, runFakePrompt(&gw, &hooks, cfg, job));
         try t.expectEqual(@as(usize, 0), gw.request_api_keys.items.len);
     }
-    // 3. Retired by refresh (bumpAuthStamp(true)) allows interactive recovery.
-    sp.bumpAuthStamp(true);
+    // 3. Retired by refresh (bumpAuthStamp("held-tok-a")) allows interactive recovery only for the matching token.
+    sp.bumpAuthStamp("held-tok-a");
     {
         var gw = FakeGateway.init(t.allocator, &.{.{ .content = "ok" }});
         defer gw.deinit();
@@ -21784,8 +21784,31 @@ test "processQueuedPrompt interactive fx_login preflight fails closed unless ret
         try t.expectEqual(@as(usize, 1), gw.request_api_keys.items.len);
         try t.expectEqualStrings("held-tok-a", gw.request_api_keys.items[0]);
     }
+    // 3b. After held-tok-a is cleared and held-tok-b is retired, held-tok-a refuses with 0 sends while held-tok-b stays retired.
+    sp.bumpAuthStamp(null);
+    sp.bumpAuthStamp("held-tok-b");
+    try t.expect(sp.fxLoginRetiredByRefresh("held-tok-b"));
+    try t.expect(!sp.fxLoginRetiredByRefresh("held-tok-a"));
+    {
+        var gw = FakeGateway.init(t.allocator, &.{.{ .content = "MUST_NOT_SEND" }});
+        defer gw.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(t.allocator);
+        defer hooks.deinit();
+        var cont: std.atomic.Value(bool) = .init(false);
+        hooks.credential_refresh_error = error.CredentialRefreshUnavailable;
+        var fix = PromptFixture{};
+        var cfg = fix.config();
+        cfg.recovery_continue_flag = &cont;
+        var job = fix.job();
+        job.provider = .gateway;
+        job.credential_source = .fx_login;
+        job.api_key = @constCast("held-tok-a");
+        job.account_id = @constCast("acct-a");
+        try t.expectError(error.CredentialRefreshUnavailable, runFakePrompt(&gw, &hooks, cfg, job));
+        try t.expectEqual(@as(usize, 0), gw.request_api_keys.items.len);
+    }
     // 4. Subsequent change (save or explicit fx logout) clears fx-refresh-retired and refuses with 0 sends.
-    sp.bumpAuthStamp(false);
+    sp.bumpAuthStamp(null);
     {
         var gw = FakeGateway.init(t.allocator, &.{.{ .content = "ok" }});
         defer gw.deinit();
@@ -21838,7 +21861,7 @@ test "processQueuedPrompt preflight refusal skips auto-compaction and disarms ca
     defer home.deinit();
     home.tmp.dir.createDir(t.io, ".fx", .fromMode(0o700)) catch {};
     sp.noteFxLoginVerified(sp.authStamp(true, true));
-    defer sp.bumpAuthStamp(false);
+    defer sp.bumpAuthStamp(null);
 
     // 1. Interactive OldFxLoginChanged past auto-compact threshold skips compaction (0 sends) and disarms warmer.
     {
@@ -21925,27 +21948,30 @@ test "fuzz fx_login preflight refusal transitions across OldFxLoginChanged, refr
     defer home.deinit();
     home.tmp.dir.createDir(t.io, ".fx", .fromMode(0o700)) catch {};
     sp.noteFxLoginVerified(sp.authStamp(true, true));
-    defer sp.bumpAuthStamp(false);
-    var retired = false;
+    defer sp.bumpAuthStamp(null);
+    var retired_tok: ?[]const u8 = null;
+    const tokens = [_][]const u8{ "held-tok-a", "held-tok-b" };
     var step: usize = 0;
     while (step < 40) : (step += 1) {
         const op = rng.uintLessThan(u8, 6);
         const interactive = rng.boolean();
-        errdefer std.debug.print("seed=0x{x} step={d} op={d} interactive={} retired={}\n", .{ seed, step, op, interactive, retired });
+        errdefer std.debug.print("seed=0x{x} step={d} op={d} interactive={} retired={?s}\n", .{ seed, step, op, interactive, retired_tok });
         switch (op) {
             0 => {
-                sp.bumpAuthStamp(true);
-                retired = true;
+                const tok = tokens[rng.uintLessThan(usize, tokens.len)];
+                sp.bumpAuthStamp(tok);
+                retired_tok = tok;
             },
             1, 2 => {
-                sp.bumpAuthStamp(false);
-                retired = false;
+                sp.bumpAuthStamp(if (rng.boolean()) null else "");
+                retired_tok = null;
             },
             3 => {
                 home.tmp.dir.writeFile(t.io, .{ .sub_path = ".fx/auth.json", .data = "{}" }) catch {};
                 home.tmp.dir.deleteFile(t.io, ".fx/auth.json") catch {};
             },
             4 => {
+                const held = tokens[rng.uintLessThan(usize, tokens.len)];
                 var gw = FakeGateway.init(t.allocator, &.{.{ .content = "ok" }});
                 defer gw.deinit();
                 var hooks = FakeAgentRuntimeDeps.init(t.allocator);
@@ -21958,10 +21984,11 @@ test "fuzz fx_login preflight refusal transitions across OldFxLoginChanged, refr
                 var job = fix.job();
                 job.provider = .gateway;
                 job.credential_source = .fx_login;
-                job.api_key = @constCast("held-tok");
+                job.api_key = @constCast(held);
                 job.account_id = @constCast("acct-a");
                 const res = runFakePrompt(&gw, &hooks, cfg, job);
-                if (interactive and retired) {
+                const matches = retired_tok != null and std.mem.eql(u8, retired_tok.?, held);
+                if (interactive and matches) {
                     try res;
                     try t.expectEqual(@as(usize, 1), gw.request_api_keys.items.len);
                 } else {
@@ -21997,7 +22024,11 @@ test "fuzz fx_login preflight refusal transitions across OldFxLoginChanged, refr
                 }
             },
         }
-        try t.expectEqual(retired, sp.fxLoginRetiredByRefresh());
+        for (tokens) |tok| {
+            const want = retired_tok != null and std.mem.eql(u8, retired_tok.?, tok);
+            try t.expectEqual(want, sp.fxLoginRetiredByRefresh(tok));
+        }
+        try t.expect(!sp.fxLoginRetiredByRefresh(""));
     }
 }
 

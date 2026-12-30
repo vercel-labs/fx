@@ -16591,7 +16591,7 @@ fn processQueuedPromptLoop(
             switch (preflight_refusal) {
                 .none => {},
                 .google_no_active_account => return error.GoogleNoActiveAccount,
-                .credential_unavailable => if (!interactive_fx_login or !credentials.fxLoginRetiredByRefresh()) return error.CredentialRefreshUnavailable,
+                .credential_unavailable => if (!interactive_fx_login or !credentials.fxLoginRetiredByRefresh(active_api_key)) return error.CredentialRefreshUnavailable,
                 .authority_changed => if (!interactive_fx_login or !auth_reason_shown) return error.CredentialAuthorityChanged,
                 .old_fx_login_changed => sign_in_detail = if (interactive_fx_login) credentials.older_fx_changed_login_message else return error.OldFxLoginChanged,
             }

@@ -2524,7 +2524,7 @@ fn logoutLocallyImpl(alloc: Allocator, forget_token_pass: bool) LogoutError!Loca
         }
         break :blk deleted;
     };
-    session_presence.bumpAuthStamp(false);
+    session_presence.bumpAuthStamp(null);
     // The Token Pass answer is saved under the login's account and its
     // gateway team, the team id or else the slug.
     if (forget_token_pass and delete_result.session_deleted) if (session) |gone| if (io_mod.homeDir()) |home| {
@@ -7182,10 +7182,10 @@ test "logoutLocally clears fx-refresh-retired even when no login remains" {
     defer home.deinit();
     home.tmp.dir.createDir(t.io, ".fx", .fromMode(0o700)) catch {};
     session_presence.noteFxLoginVerified(session_presence.authStamp(true, true));
-    session_presence.bumpAuthStamp(true);
-    try t.expect(session_presence.fxLoginRetiredByRefresh());
+    session_presence.bumpAuthStamp("tok-logout-clear");
+    try t.expect(session_presence.fxLoginRetiredByRefresh("tok-logout-clear"));
     var out = try logoutLocally(t.allocator);
     if (out.session) |*s| s.deinit(t.allocator);
     try t.expect(!out.result.session_deleted);
-    try t.expect(!session_presence.fxLoginRetiredByRefresh());
+    try t.expect(!session_presence.fxLoginRetiredByRefresh("tok-logout-clear"));
 }

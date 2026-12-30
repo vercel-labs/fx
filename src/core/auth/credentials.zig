@@ -1795,7 +1795,7 @@ fn settleFailedFxRefresh(
     switch (saved_login) {
         .clear => {
             try retire_fx_session(alloc, mutation, session);
-            session_presence.bumpAuthStamp(true);
+            session_presence.bumpAuthStamp(session.access_token);
             progress.login_deleted = true;
         },
         .keep => {},
