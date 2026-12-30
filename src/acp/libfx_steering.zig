@@ -135,6 +135,7 @@ pub const Runtime = struct {
     pub fn seedInputIds(self: *Runtime, alloc: Allocator, ids: []const []const u8) Allocator.Error!void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
+        self.clearTurnInputIdsLocked(alloc);
         try self.turn_input_ids.ensureUnusedCapacity(alloc, ids.len);
         for (ids) |id| self.turn_input_ids.appendAssumeCapacity(try alloc.dupe(u8, id));
     }
@@ -1000,11 +1001,13 @@ test "libfx steering keeps seeded and prior ids on resume and gates accepting un
     defer runtime.deinit(alloc);
     var cancel_flag = std.atomic.Value(bool).init(false);
 
+    try runtime.seedInputIds(alloc, &.{"in_stale"});
     try runtime.seedInputIds(alloc, &.{ "in_placed", "in_withdrawn" });
-    // Resuming keeps seeded ids and accepts fresh ids at once.
+    // Resuming keeps seeded ids (dropping any stale ones) and accepts fresh ids at once.
     runtime.openWith(alloc, true, true);
     try std.testing.expectError(error.InvalidInputId, runtime.enqueueInput(alloc, "again", "in_placed"));
     try std.testing.expectError(error.InvalidInputId, runtime.enqueueInput(alloc, "again", "in_withdrawn"));
+    try runtime.enqueueInput(alloc, "reused", "in_stale");
     try runtime.enqueueInput(alloc, "fresh", "in_fresh");
     runtime.close(alloc, "yielded");
 
