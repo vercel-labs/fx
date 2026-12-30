@@ -10,8 +10,14 @@ import unittest
 
 from scripts.tests import workflow_text
 from scripts.tests.job_files import files_job_runs
-from scripts.tests.test_pgso_concurrency import concurrency
-from scripts.tests.workflow_text import TRIGGER_HEADER_LINE, space_indent, top_level_block, workflow_files, workflow_jobs
+from scripts.tests.workflow_text import (
+    TRIGGER_HEADER_LINE,
+    concurrency,
+    space_indent,
+    top_level_block,
+    workflow_files,
+    workflow_jobs,
+)
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]

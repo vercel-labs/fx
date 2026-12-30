@@ -220,22 +220,30 @@ pub fn serverMetadataUrls(a: Allocator, issuer: []const u8) (Allocator.Error || 
 /// HTTPS, or HTTP to a loopback host.
 pub fn secureOrLoopback(url: []const u8) bool {
     const u = parseUrl(url) orelse return false;
-    return std.ascii.eqlIgnoreCase(u.scheme, "https") or isLoopback(u.host);
+    return std.ascii.eqlIgnoreCase(u.scheme, "https") or isLoopback(u);
 }
 
 /// Why fx won't contact a URL for an MCP server.
 pub const Refusal = enum { insecure, internal };
 
 /// Why `url` may not be contacted for the MCP server at `server_url`, or null
-/// when it may. It must be HTTPS, or HTTP to loopback. A private, loopback,
-/// link-local, or cloud metadata host only when the MCP server itself is on
-/// loopback.
+/// when it may. Requires `https://` unless the host is canonical loopback;
+/// only a canonical loopback host is allowed for non-public targets, and only
+/// when `server_url` is itself canonical loopback. Malformed, percent-encoded,
+/// non-canonical IPv4, trailing-dot IPv4, blocked-suffix, and non-public
+/// IPv4/IPv6 hosts return `.internal`.
 pub fn refusal(url: []const u8, server_url: []const u8) ?Refusal {
     const u = parseUrl(url) orelse return .insecure;
-    if (!secureOrLoopback(url)) return .insecure;
-    if (!isInternal(u.host)) return null;
-    const s = parseUrl(server_url) orelse return .internal;
-    return if (isLoopback(s.host) and isLoopback(u.host)) null else .internal;
+    const kind = classifyHost(u.host, isBracketed(u));
+    if (!std.ascii.eqlIgnoreCase(u.scheme, "https") and kind != .loopback) return .insecure;
+    return switch (kind) {
+        .public => null,
+        .loopback => blk: {
+            const s = parseUrl(server_url) orelse break :blk .internal;
+            break :blk if (isLoopback(s)) null else .internal;
+        },
+        else => .internal,
+    };
 }
 
 /// An authorization server's metadata may be fetched, and the endpoints fx
@@ -244,40 +252,161 @@ pub fn fetchable(url: []const u8, server_url: []const u8) bool {
     return refusal(url, server_url) == null;
 }
 
-fn isLoopback(host: []const u8) bool {
-    if (std.ascii.eqlIgnoreCase(host, "localhost") or std.ascii.endsWithIgnoreCase(host, ".localhost")) return true;
-    if (std.mem.eql(u8, host, "::1")) return true;
-    const ip = ipv4(host) orelse return false;
-    return ip[0] == 127;
+const HostKind = enum {
+    public,
+    loopback,
+    invalid_host,
+    invalid_ipv6,
+    non_canonical_ipv4,
+    non_public_ip,
+    blocked_host,
+};
+
+fn isBracketed(u: Url) bool {
+    return u.origin.len > u.scheme.len + 3 and u.origin[u.scheme.len + 3] == '[';
 }
 
-fn isInternal(host: []const u8) bool {
-    if (isLoopback(host)) return true;
-    for ([_][]const u8{ "metadata", "metadata.google.internal", "metadata.azure.internal" }) |name| {
-        if (std.ascii.eqlIgnoreCase(std.mem.trimEnd(u8, host, "."), name)) return true;
-    }
-    var v4 = ipv4(host);
-    if (std.ascii.startsWithIgnoreCase(host, "::ffff:")) v4 = ipv4(host[7..]);
-    if (v4) |ip| return ip[0] == 0 or ip[0] == 10 or ip[0] == 127 or (ip[0] == 100 and ip[1] >= 64 and ip[1] <= 127) or
-        (ip[0] == 169 and ip[1] == 254) or (ip[0] == 172 and ip[1] >= 16 and ip[1] <= 31) or
-        (ip[0] == 192 and ip[1] == 168) or (ip[0] == 198 and (ip[1] == 18 or ip[1] == 19)) or ip[0] >= 224;
-    if (std.mem.findScalar(u8, host, ':') == null) return false;
-    // IPv6: unspecified, unique local (fc00::/7), link-local (fe80::/10).
-    if (std.mem.eql(u8, host, "::")) return true;
-    if (host.len >= 2 and (std.ascii.toLower(host[0]) == 'f') and (std.ascii.toLower(host[1]) == 'c' or std.ascii.toLower(host[1]) == 'd')) return true;
-    return host.len >= 3 and std.ascii.startsWithIgnoreCase(host, "fe") and std.mem.findScalar(u8, "89abAB", host[2]) != null;
+fn isLoopback(u: Url) bool {
+    return classifyHost(u.host, isBracketed(u)) == .loopback;
 }
 
-fn ipv4(host: []const u8) ?[4]u8 {
-    var out: [4]u8 = undefined;
-    var it = std.mem.splitScalar(u8, host, '.');
-    var n: usize = 0;
-    while (it.next()) |part| : (n += 1) {
-        if (n == 4 or part.len == 0 or part.len > 3) return null;
-        for (part) |c| if (!std.ascii.isDigit(c)) return null;
-        out[n] = std.fmt.parseInt(u8, part, 10) catch return null;
+fn classifyHost(host: []const u8, bracketed: bool) HostKind {
+    if (bracketed) {
+        const ip6 = std.Io.net.Ip6Address.parse(host, 0) catch return .invalid_ipv6;
+        if (std.mem.eql(u8, host, "::1")) return .loopback;
+        return if (isPublicIpv6(ip6.bytes)) .public else .non_public_ip;
     }
-    return if (n == 4) out else null;
+    std.Io.net.HostName.validate(host) catch return .invalid_host;
+    const had_dot = host[host.len - 1] == '.';
+    const trimmed = if (had_dot) host[0 .. host.len - 1] else host;
+    if (std.Io.net.Ip4Address.parse(trimmed, 0)) |ip4| {
+        if (had_dot) return .non_canonical_ipv4;
+        if (ip4.bytes[0] == 127) return .loopback;
+        return if (isPublicIpv4(ip4.bytes)) .public else .non_public_ip;
+    } else |_| {}
+    if (endsInNumber(trimmed)) return .non_canonical_ipv4;
+    if (isBlockedHostname(trimmed)) {
+        const is_local = std.ascii.eqlIgnoreCase(trimmed, "localhost") or
+            std.ascii.endsWithIgnoreCase(trimmed, ".localhost");
+        return if (!had_dot and is_local) .loopback else .blocked_host;
+    }
+    return .public;
+}
+
+fn endsInNumber(host: []const u8) bool {
+    const last = if (std.mem.findScalarLast(u8, host, '.')) |dot| host[dot + 1 ..] else host;
+    if (last.len == 0) return false;
+    var all_digits = true;
+    for (last) |c| {
+        if (!std.ascii.isDigit(c)) {
+            all_digits = false;
+            break;
+        }
+    }
+    if (all_digits) return true;
+    if (last.len >= 2 and last[0] == '0' and (last[1] == 'x' or last[1] == 'X')) {
+        for (last[2..]) |c| if (!std.ascii.isHex(c)) return false;
+        return true;
+    }
+    return false;
+}
+
+fn isBlockedHostname(host: []const u8) bool {
+    const exact = [_][]const u8{
+        "localhost",
+        "metadata",
+        "metadata.goog",
+        "local",
+        "localdomain",
+        "internal",
+        "broadcasthost",
+        "ip6-localhost",
+        "ip6-loopback",
+        "localhost4",
+        "localhost6",
+        "localhost4.localdomain4",
+        "localhost6.localdomain6",
+        "home.arpa",
+    };
+    for (exact) |name| {
+        if (std.ascii.eqlIgnoreCase(host, name)) return true;
+    }
+    const suffixes = [_][]const u8{ ".localhost", ".local", ".localdomain", ".internal", ".home.arpa" };
+    for (suffixes) |suffix| {
+        if (host.len > suffix.len and std.ascii.endsWithIgnoreCase(host, suffix)) return true;
+    }
+    return false;
+}
+
+/// Whether `address` is a globally routable public IP address. Shared by
+/// `src/tools/web/url_policy.zig` (`tests/tla/web/FetchAdmission.tla`).
+pub fn isPublicAddress(address: std.Io.net.IpAddress) bool {
+    return switch (address) {
+        .ip4 => |ip4| isPublicIpv4(ip4.bytes),
+        .ip6 => |ip6| isPublicIpv6(ip6.bytes),
+    };
+}
+
+fn isPublicIpv4(bytes: [4]u8) bool {
+    const ranges = [_]struct {
+        prefix: [4]u8,
+        bits: u6,
+    }{
+        .{ .prefix = .{ 0, 0, 0, 0 }, .bits = 8 },
+        .{ .prefix = .{ 10, 0, 0, 0 }, .bits = 8 },
+        .{ .prefix = .{ 100, 64, 0, 0 }, .bits = 10 },
+        .{ .prefix = .{ 127, 0, 0, 0 }, .bits = 8 },
+        .{ .prefix = .{ 169, 254, 0, 0 }, .bits = 16 },
+        .{ .prefix = .{ 172, 16, 0, 0 }, .bits = 12 },
+        .{ .prefix = .{ 192, 0, 0, 0 }, .bits = 24 },
+        .{ .prefix = .{ 192, 0, 2, 0 }, .bits = 24 },
+        .{ .prefix = .{ 192, 88, 99, 0 }, .bits = 24 },
+        .{ .prefix = .{ 192, 168, 0, 0 }, .bits = 16 },
+        .{ .prefix = .{ 198, 18, 0, 0 }, .bits = 15 },
+        .{ .prefix = .{ 198, 51, 100, 0 }, .bits = 24 },
+        .{ .prefix = .{ 203, 0, 113, 0 }, .bits = 24 },
+        .{ .prefix = .{ 224, 0, 0, 0 }, .bits = 4 },
+        .{ .prefix = .{ 240, 0, 0, 0 }, .bits = 4 },
+    };
+    for (ranges) |range| {
+        if (ipv4InCidr(bytes, range.prefix, range.bits)) return false;
+    }
+    return true;
+}
+
+fn ipv4InCidr(bytes: [4]u8, prefix: [4]u8, bits: u6) bool {
+    const value = std.mem.readInt(u32, &bytes, .big);
+    const prefix_value = std.mem.readInt(u32, &prefix, .big);
+    const mask: u32 = if (bits == 0) 0 else blk: {
+        const shift: u8 = @intCast(32 - bits);
+        break :blk std.math.shl(u32, std.math.maxInt(u32), shift);
+    };
+    return (value & mask) == (prefix_value & mask);
+}
+
+/// The RFC 6052 well-known NAT64 prefix, 64:ff9b::/96.
+const nat64_well_known_prefix = [12]u8{ 0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0 };
+
+fn isPublicIpv6(bytes: [16]u8) bool {
+    // DNS64 puts a host's IPv4 address in the last 32 bits of the well-known
+    // prefix, and a NAT64 gateway forwards the packet there, so the IPv4 rule
+    // decides. The local-use prefix 64:ff9b:1::/48 stays non-public: the
+    // network chooses where it translates (`tests/tla/web/FetchAdmission.tla`
+    // NoUnsafeDial, PublicHostAdmitted).
+    if (std.mem.eql(u8, bytes[0..12], &nat64_well_known_prefix)) return isPublicIpv4(bytes[12..16].*);
+
+    const in_ipv6_global_unicast = (bytes[0] & 0xe0) == 0x20;
+    if (std.Io.net.Ip4Address.fromIp6(.{ .bytes = bytes, .port = 0 })) |ip4| {
+        return isPublicIpv4(ip4.bytes) and in_ipv6_global_unicast;
+    }
+
+    if (!in_ipv6_global_unicast) return false;
+    if (bytes[0] == 0x20 and bytes[1] == 0x01 and (bytes[2] & 0xfe) == 0x00) return false;
+    if (bytes[0] == 0x20 and bytes[1] == 0x01 and bytes[2] == 0x0d and bytes[3] == 0xb8) return false;
+    if (bytes[0] == 0x20 and bytes[1] == 0x02) return false;
+    // 3ff0::/12 (superset of RFC 9637 3fff::/20).
+    if (bytes[0] == 0x3f and (bytes[1] & 0xf0) == 0xf0) return false;
+    return true;
 }
 
 // ---- Documents ----
@@ -323,8 +452,8 @@ pub const ServerMetadata = struct {
 };
 
 /// Reads authorization server metadata fetched for `issuer`: its issuer must
-/// be the same string, it must list S256, and its
-/// endpoints must be HTTPS or loopback.
+/// be the same string, it must list S256, `authorization_endpoint` must be
+/// HTTPS or loopback, and endpoints fx contacts must pass `refusal`.
 pub fn parseServerMetadata(a: Allocator, raw: []const u8, issuer: []const u8, server_url: []const u8) DocumentError!ServerMetadata {
     const names = [_][]const u8{
         "issuer",                                         "authorization_endpoint",                "token_endpoint",
@@ -596,4 +725,94 @@ test "the endpoints fx contacts follow the fetch rule; the browser's needs only 
     const loopback = "http://127.0.0.1:8000/mcp";
     _ = try parseServerMetadata(a, try a.print(doc, .{ "http://127.0.0.1:9/a", "http://127.0.0.1:9/t", ",\"registration_endpoint\":\"http://localhost:9/r\"" }), "https://auth.x.com", loopback);
     try testing.expectError(error.InternalEndpoint, parseServerMetadata(a, try a.print(doc, .{ "http://127.0.0.1:9/a", "https://10.0.0.5/t", "" }), "https://auth.x.com", loopback));
+}
+
+test "refusal blocks non-canonical and non-public hosts" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const remote = "https://mcp.example.com/mcp";
+    const blocked = [_][]const u8{
+        "%6cocalhost",    "127.0.0.%31",   "0.0.0.%30",       "127.0.0.1%2e",      "localhost.",
+        "foo.localhost.", "127.0.0.1.",    "93.184.216.34.",  "10.0.0.1.",         "metadata.",
+        "a.internal.",    "localhost..",   ".",               "127.1",             "127.0.1",
+        "10.1",           "0",             "0x",              "foo.0x",            "2130706433",
+        "4294967296",     "0x7f000001",    "0X7f000001",      "0x17f000001",       "0x7f.0.0.1",
+        "0177.0.0.1",     "0127.0.0.1",    "127.0.0.08",      "127.00.00.01",      "1.2.3.4.5",
+        "256.0.0.1",      "192.0.0.1",     "192.0.2.1",       "192.88.99.1",       "198.51.100.1",
+        "203.0.113.1",    "a.local",       "foo.LOCAL",       "a.localdomain",     "a.internal",
+        "A.INTERNAL",     "metadata.goog", "METADATA.GOOG",   "local",             "localdomain",
+        "internal",       "broadcasthost", "ip6-localhost",   "ip6-loopback",      "home.arpa",
+        "a.home.arpa",    "[::0001]",      "[::ffff:7f00:1]", "[::ffff:8.8.8.8]",  "[::a00:1]",
+        "[2001::1]",      "[2001:db8::1]", "[2002::1]",       "[3ff0::1]",         "[3fff::1]",
+        "[ff00::1]",      "[localhost]",   "[127.0.0.1]",     "[8.8.8.8]",         "::1:80",
+        "a_b.example",    "-a.example",    "a..example",      "169.254.169.25%34", "[fe80::1%25en0]",
+    } ++ [_][]const u8{
+        "[0:0:0:0:0:0:0:1]",          "[0:0:0:0:0:0:0:0]",       "[64:ff9b::7f00:1]",
+        "localhost.localdomain",      "localhost4.localdomain4", "localhost6.localdomain6",
+        "metadata.google.interna%6c", "[64:ff9b:1::5db8:d822]",  "example.com\\127.0.0.1",
+        "[0:0:0:0:0:ffff:127.0.0.1]", "localhost4",              "localhost6",
+    };
+    const allowed = [_][]const u8{
+        "auth.example.com",     "example.com.",         "0x.org",             "01.example.com",
+        "0auth.example.com",    "2026.example.com",     "foo0xbar.com",       "a.b.1.com",
+        "a",                    "as",                   "93.184.216.34",      "[2606:4700:4700::1111]",
+        "[64:ff9b::5db8:d822]", "notlocalhost.example", "myinternal.example", "mylocal.example",
+    };
+    for (blocked) |host| {
+        const url = try a.print("https://{s}/t", .{host});
+        try testing.expectEqual(@as(?Refusal, .internal), refusal(url, remote));
+        try testing.expect(!fetchable(url, remote));
+    }
+    for (allowed) |host| {
+        const url = try a.print("https://{s}/t", .{host});
+        try testing.expectEqual(@as(?Refusal, null), refusal(url, remote));
+        try testing.expect(fetchable(url, remote));
+    }
+    const lb_ok = [_][]const u8{
+        "http://localhost:9/x",     "http://127.0.0.1:9/x", "http://[::1]:9/x",
+        "http://sub.localhost:9/x", "HTTP://LOCALHOST/x",
+    };
+    const lb_int = [_][]const u8{
+        "https://10.0.0.1/x",          "https://0.0.0.0/x",    "https://localhost./x", "https://127.0.0.1./x",
+        "https://[0:0:0:0:0:0:0:1]/x", "https://127.1/x",      "https://0127.0.0.1/x", "https://%6cocalhost/x",
+        "https://192.0.2.1/x",         "https://a.internal/x",
+    };
+    const lb_ins = [_][]const u8{
+        "http://127.1/x",       "http://0127.0.0.1/x", "http://0x7f000001/x", "http://%61.localhost/x",
+        "http://.localhost/x",  "http://localhost./x", "http://127.0.0.1./x", "http://::1:80/x",
+        "http://[localhost]/x", "http://[0::1]/x",
+    };
+    for ([_][]const u8{ "http://127.0.0.1:8000/mcp", "http://[::1]:8000/mcp" }) |srv| {
+        for (lb_ok) |u| try testing.expectEqual(@as(?Refusal, null), refusal(u, srv));
+        for (lb_int) |u| try testing.expectEqual(@as(?Refusal, .internal), refusal(u, srv));
+        for (lb_ins) |u| {
+            try testing.expectEqual(@as(?Refusal, .insecure), refusal(u, srv));
+            try testing.expect(!secureOrLoopback(u));
+        }
+    }
+    try testing.expectEqual(Refusal.internal, refusal("http://127.0.0.1/t", remote).?);
+    try testing.expectEqual(Refusal.insecure, refusal("http://10.0.0.1/t", remote).?);
+    try testing.expectEqual(Refusal.internal, refusal("https://127.0.0.1/t", "http://localhost./mcp").?);
+    const kinds = [_]struct { []const u8, bool, HostKind }{
+        .{ "%6cocalhost", false, .invalid_host },      .{ "::1", false, .invalid_host },
+        .{ "fe80::1%25en0", true, .invalid_ipv6 },     .{ "example.com", true, .invalid_ipv6 },
+        .{ "0x7f000001", false, .non_canonical_ipv4 }, .{ "93.184.216.34.", false, .non_canonical_ipv4 },
+        .{ "192.0.2.1", false, .non_public_ip },       .{ "0:0:0:0:0:0:0:1", true, .non_public_ip },
+        .{ "localhost.", false, .blocked_host },       .{ "a.internal", false, .blocked_host },
+        .{ "127.0.0.1", false, .loopback },            .{ "::1", true, .loopback },
+        .{ "0x.org", false, .public },                 .{ "64:ff9b::8.8.8.8", true, .public },
+    };
+    for (kinds) |k| try testing.expectEqual(k[2], classifyHost(k[0], k[1]));
+    const iss = "https://auth.x.com";
+    const meta = "{{\"issuer\":\"{s}\",\"authorization_endpoint\":\"{s}/a\"," ++
+        "\"token_endpoint\":\"{s}\"{s},\"code_challenge_methods_supported\":[\"S256\"]}}";
+    for ([_][]const u8{ "https://127.1/t", "https://%6cocalhost/t" }) |bad| {
+        const reg = try a.print(",\"registration_endpoint\":\"{s}\"", .{bad});
+        const rev = try a.print(",\"revocation_endpoint\":\"{s}\"", .{bad});
+        for ([_][2][]const u8{ .{ bad, "" }, .{ iss ++ "/t", reg }, .{ iss ++ "/t", rev } }) |p| {
+            const d = try a.print(meta, .{ iss, iss, p[0], p[1] });
+            try testing.expectError(error.InternalEndpoint, parseServerMetadata(a, d, iss, remote));
+        }
+    }
 }

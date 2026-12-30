@@ -10,7 +10,6 @@ const types = @import("../../shared/types.zig");
 const pathing = @import("../../workspace/pathing.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const json_depth = @import("../../shared/json_depth.zig");
-const sort_utils = @import("../../shared/sort_utils.zig");
 const file_mutation_contract = @import("../../tooling/file_mutation_contract.zig");
 const read_result_presentation = @import("../../tooling/read_tool_result_presentation.zig");
 const tooling_tool_admission = @import("../../tooling/tool_admission.zig");
@@ -176,13 +175,13 @@ pub const ReviewWaitLine = struct {
         var line = types.RouteRecoveryStatus.fromRecovery(planned, attempt) orelse return clear(raw);
         line.safety_review = true;
         self.deps.push_route_recovery_status(self.deps.ctx, line) catch |err|
-            debug_trace.logf("permission", "event=auto_review_wait_status_dropped attempt={d} err={s}", .{ attempt, @errorName(err) });
+            debug_trace.logf("permission", "event=auto_review_wait_status_dropped attempt={d} err={t}", .{ attempt, err });
     }
 
     fn clear(raw: *anyopaque) void {
         const self: *ReviewWaitLine = @ptrCast(@alignCast(raw));
         self.deps.push_event(self.deps.ctx, .clear_route_recovery_status) catch |err|
-            debug_trace.logf("permission", "event=auto_review_wait_status_clear_dropped err={s}", .{@errorName(err)});
+            debug_trace.logf("permission", "event=auto_review_wait_status_clear_dropped err={t}", .{err});
     }
 };
 
@@ -247,34 +246,8 @@ fn writeParsedCall(
     try out.writeAll("json\x00");
     try out.writeAll(name);
     try out.writeAll("\x00");
-    try writeSortedJson(arena, out, arguments);
+    try text_utils.writeSortedJson(arena, out, arguments);
     try out.flush();
-}
-
-noinline fn writeSortedJson(arena: Allocator, out: *std.Io.Writer, value: std.json.Value) (Allocator.Error || std.Io.Writer.Error)!void {
-    switch (value) {
-        .object => |object| {
-            const keys = try arena.dupe([]const u8, object.keys());
-            sort_utils.sort([]const u8, keys, {}, sort_utils.lessThanBytes);
-            try out.writeByte('{');
-            for (keys, 0..) |key, index| {
-                if (index > 0) try out.writeByte(',');
-                try text_utils.writeJsonCompact(key, out);
-                try out.writeByte(':');
-                try writeSortedJson(arena, out, object.get(key).?);
-            }
-            try out.writeByte('}');
-        },
-        .array => |array| {
-            try out.writeByte('[');
-            for (array.items, 0..) |item, index| {
-                if (index > 0) try out.writeByte(',');
-                try writeSortedJson(arena, out, item);
-            }
-            try out.writeByte(']');
-        },
-        else => try text_utils.writeJsonCompact(value, out),
-    }
 }
 
 const TerminalValidationDigestDecision = struct {
@@ -540,7 +513,7 @@ fn writeShellErrorAllowlist(
         matched = true;
         try out.writeAll(field);
         try out.writeByte('=');
-        try writeSortedJson(arena, out, value);
+        try text_utils.writeSortedJson(arena, out, value);
         try out.writeByte(0);
     }
     if (!matched) return false;
@@ -1507,8 +1480,8 @@ pub fn requestToolPermissionTraced(
             "permission",
             "warning_notice_failed",
             ctx,
-            "call_id={s} name={s} err={s}",
-            .{ call.id, call.name, @errorName(err) },
+            "call_id={s} name={s} err={t}",
+            .{ call.id, call.name, err },
         );
     };
     tracePermissionOutcome(call, mode, local_grants.len, target_class, ctx, outcome);
@@ -1572,10 +1545,10 @@ fn permissionErrorOutcome(
     ctx: TraceContext,
 ) anyerror!command_admission.PermissionOutcome {
     if (try tooling_tool_admission.permissionTargetResolutionFailureMessageTexts(arena, call, err)) |failure| {
-        debug_trace.eventf("permission", "permission_target_resolution_error", ctx, "call_id={s} tool_name={s} permission_mode={s} err={s} outside_workspace={s} approval_source=tool_layer", .{ call.id, call.name, @tagName(mode), @errorName(err), target_class });
+        debug_trace.eventf("permission", "permission_target_resolution_error", ctx, "call_id={s} tool_name={s} permission_mode={s} err={t} outside_workspace={s} approval_source=tool_layer", .{ call.id, call.name, @tagName(mode), err, target_class });
         return .{ .tool_failure = failure.model, .display_output = failure.display };
     }
-    debug_trace.eventf("permission", "permission_error", ctx, "call_id={s} tool_name={s} permission_mode={s} err={s} outside_workspace={s}", .{ call.id, call.name, @tagName(mode), @errorName(err), target_class });
+    debug_trace.eventf("permission", "permission_error", ctx, "call_id={s} tool_name={s} permission_mode={s} err={t} outside_workspace={s}", .{ call.id, call.name, @tagName(mode), err, target_class });
     return err;
 }
 

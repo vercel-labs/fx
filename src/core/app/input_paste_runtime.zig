@@ -258,7 +258,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
         fn decisionShows(app: *App, agent: *AppAgent) bool {
             // The open agent list covers the prompts of the agent it shows.
             const prompt_shows = !composer_menu.Menus(App).isOpen(app, agent, .agents);
-            if (prompt_shows and agent.question_prompt.isActive()) return !agent.question_prompt.isFreeformSelected();
+            if (prompt_shows and agent.question_prompt.isActive() and !agent.question_prompt.isWait()) return !agent.question_prompt.isFreeformSelected();
             if (prompt_shows and agent.approval_prompt.isActive() and !agent.approval_prompt.isAmending()) return true;
             if (forkMenuAsking(agent) or pickerRowAsks(agent)) return true;
             const code_entry_covers = composer_menu.Menus(App).signInPlace(app, agent) != .hidden and authCodeEntryActive(app);
@@ -275,8 +275,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
         /// A subagent's wait card holds the keys, so a paste must not reach
         /// the composer it covers, nor an empty one read the clipboard.
         fn waitCardActive(agent: *const AppAgent) bool {
-            if (comptime !agents.hasAgentField(App, "wait_card_prompt")) return false;
-            return agent.wait_card_prompt.isActive();
+            return agent.question_prompt.isWait();
         }
 
         fn forkMenuAsking(agent: *const AppAgent) bool {

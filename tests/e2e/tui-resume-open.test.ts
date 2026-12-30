@@ -643,6 +643,13 @@ async function withWaitCardOverOpeningRow(
     await active.waitForPane((pane) => stripAnsi(pane).split("\n").some((line) => line.includes(NEWER) && line.includes(OPENING)), TIMEOUT);
 
     releaseChild();
+    if (query) {
+      // The open /resume picker hides the footer status bar, so wait for payer's
+      // wait delivery to land while the non-empty query keeps the card held, then C-x.
+      await waitForTrace(fixture.tracePath, "event=child_delivery_posted");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("Message from payer"), TIMEOUT);
+      await active.sendKeys("C-x");
+    }
     await waitForTrace(fixture.tracePath, "wait_card_lent");
     if (choice !== null) {
       const card = await active.waitForPane((pane) => stripAnsi(pane).includes(choice), TIMEOUT);

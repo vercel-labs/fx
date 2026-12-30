@@ -1330,7 +1330,7 @@ pub fn Runtime(comptime App: type) type {
             if (waiting) |pending| {
                 if (prompt.reviewCopyMatches(pending.request_id, pending.review)) return false;
                 const review = agent.worker.copyPendingReview(app.alloc, pending.request_id) catch |err| {
-                    debug_trace.logf("approval", "review copy dropped request={d} reason={s}", .{ pending.request_id, @errorName(err) });
+                    debug_trace.logf("approval", "review copy dropped request={d} reason={t}", .{ pending.request_id, err });
                     return false;
                 };
                 return prompt.adoptReview(app.alloc, pending.request_id, pending.review, review);
@@ -1444,7 +1444,7 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
 
-            const modal_active = agent.approval_prompt.isActive() or agent.question_prompt.isActive();
+            const modal_active = agent.approval_prompt.isActive() or (agent.question_prompt.isActive() and !(if (comptime @hasDecl(@TypeOf(agent.question_prompt), "isWait")) agent.question_prompt.isWait() else false));
             const worker_events_pending = if (comptime @hasField(@TypeOf(snapshot), "pending_event_count"))
                 snapshot.pending_event_count > 0
             else
@@ -1579,7 +1579,7 @@ pub fn Runtime(comptime App: type) type {
                 false;
             const activity: program_status.Activity = if (agent.approval_prompt.isActive())
                 .{ .blocked = .{ .kind = .permission, .message = permissionMessage(agent, &message) } }
-            else if (agent.question_prompt.isActive())
+            else if (agent.question_prompt.isActive() and !(if (comptime @hasDecl(@TypeOf(agent.question_prompt), "isWait")) agent.question_prompt.isWait() else false))
                 .{ .blocked = .{ .kind = .question, .message = questionMessage(agent, &message) } }
             else if (busy or resume_pending or runWorkBesidesScreen(app, agent))
                 .working
@@ -1693,7 +1693,6 @@ pub fn Runtime(comptime App: type) type {
             const advanced = advanceVisibleAnimation(
                 app,
                 agent,
-                event_handlers.tool_lifecycle,
                 now_ms,
             );
             if (!advanced) _ = advanceLoadingMarkerBlink(app, now_ms);
@@ -1831,7 +1830,6 @@ pub fn Runtime(comptime App: type) type {
         fn advanceVisibleAnimation(
             app: *App,
             agent: *AppAgent,
-            presenter: activity_runtime.LifecyclePresenter,
             now_ms: i64,
         ) bool {
             // The compaction row's number moves with the time handed in here,
@@ -1849,7 +1847,7 @@ pub fn Runtime(comptime App: type) type {
             if (!compaction_active and !agent.stream.active and !app.pacer.hasCompletedAssistantPresentationTail()) {
                 return waited;
             }
-            const animated = advanceTurnAnimation(app, agent, presenter, compaction, now_ms);
+            const animated = advanceTurnAnimation(app, agent, compaction, now_ms);
             const stage_changed = if (comptime @hasDecl(@TypeOf(app.shell), "syncCollapsedRunningStage"))
                 !offScreen(app, agent) and app.shell.syncCollapsedRunningStage(now_ms)
             else
@@ -1862,19 +1860,23 @@ pub fn Runtime(comptime App: type) type {
         fn advanceTurnAnimation(
             app: *App,
             agent: *AppAgent,
-            presenter: activity_runtime.LifecyclePresenter,
             compaction: @import("../output/compaction_activity.zig").Snapshot,
             now_ms: i64,
         ) bool {
             if (agent.approval_prompt.isActive() or
-                agent.question_prompt.isActive() or
+                (agent.question_prompt.isActive() and !(if (comptime @hasDecl(@TypeOf(agent.question_prompt), "isWait")) agent.question_prompt.isWait() else false)) or
                 !app.shell.shimmer_active)
             {
                 return false;
             }
 
-            var label_buf: [256]u8 = undefined;
-            _ = activityShimmerLabel(app, agent, presenter, compaction, now_ms, &label_buf) orelse return false;
+            const blinks = if (app.shell.worker_status_state().projection()) |p|
+                p == .turn_thinking and p.turn_thinking.tone.blinks()
+            else if (compaction.operation) |op|
+                (if (op.visible(now_ms)) op.active() else agent.stream.active or app.pacer.hasCompletedAssistantPresentationTail())
+            else
+                agent.stream.active or app.pacer.hasCompletedAssistantPresentationTail();
+            if (!blinks) return false;
             const previous_deadline = app.shell.render_requests.animation_next_deadline_ms;
             if (!app.shell.render_requests.requestAnimationDue(now_ms)) return false;
             debug_trace.logf(
@@ -1892,7 +1894,12 @@ pub fn Runtime(comptime App: type) type {
         /// (`app_render_runtime.Runtime.waitingRowClock`).
         fn advanceWaitBlink(app: *App, agent: *AppAgent, now_ms: i64) bool {
             if (offScreen(app, agent)) return false;
-            return app.shell.render_requests.requestWaitRowDue(app_render_runtime.Runtime(App).waitingRowClock(app, agent) orelse inlineWaitClock(app, agent), now_ms);
+            const full_transcript = if (comptime @hasDecl(@TypeOf(app.shell), "fullTranscriptActive")) app.shell.fullTranscriptActive() else false;
+            const beat_clock: ?turn_clock.Marks = if (comptime @hasField(@TypeOf(app.shell), "live_row_beat_clock"))
+                (if (!agent.stream.active and !full_transcript) app.shell.live_row_beat_clock else null)
+            else
+                null;
+            return app.shell.render_requests.requestWaitRowDue(app_render_runtime.Runtime(App).waitingRowClock(app, agent) orelse beat_clock, now_ms);
         }
 
         /// The start of turn `turn_id`'s clock as it begins on screen at
@@ -1905,43 +1912,10 @@ pub fn Runtime(comptime App: type) type {
             return turn_clock.turnStartMs(pending.clock, turn_id, now_ms);
         }
 
-        fn inlineWaitClock(app: *App, agent: *AppAgent) ?turn_clock.Marks {
-            if (comptime !@hasDecl(App, "subagentWaitStatus") or !@hasField(@TypeOf(app.shell), "shimmer_is_overlay") or !@hasDecl(@TypeOf(app.shell), "fullTranscriptActive")) return null;
-            if (agent.stream.active or !app.shell.shimmer_is_overlay or app.shell.fullTranscriptActive()) return null;
-            const wait = app.subagentWaitStatus();
-            return if (wait.label.len > 0) .{ .started_ms = wait.since_ms } else null;
-        }
-
-        fn activityShimmerLabel(
-            app: *App,
-            agent: *AppAgent,
-            presenter: activity_runtime.LifecyclePresenter,
-            compaction: @import("../output/compaction_activity.zig").Snapshot,
-            now_ms: i64,
-            buf: []u8,
-        ) ?[]const u8 {
-            // A worker status, such as a request fx sends again, shows in the
-            // turn's place. Its label holds still, so only frames move its
-            // bullet.
-            switch (app.shell.activityProjection()) {
-                .turn_thinking => |status| return if (status.tone.blinks()) status.label else null,
-                .none, .tool_slot => {},
-            }
-            switch (activity_status.compactionProjection(buf, compaction, now_ms)) {
-                .turn_thinking => |thinking| return if (thinking.tone.blinks()) thinking.label else null,
-                .none, .tool_slot => {},
-            }
-            // Existence guard only: no frame shows this label, so it reads no clock.
-            if (!agent.stream.active and app.pacer.hasCompletedAssistantPresentationTail()) {
-                return activity_status.buildTurnLabel(buf, .{ .active = true, .phase = .generating }, 0);
-            }
-            if (activity_status.buildTurnLabel(buf, agent.stream, 0)) |label| return label;
-            if (agent.stream.last_activity_kind == .ask) return ui_render.ask_activity_label;
-            switch (presenter.snapshot().activity) {
-                .tool_slot => |slot| return slot.fallback_label,
-                .none, .turn_thinking => {},
-            }
-            return activity_status.buildProgressLabel(buf, agent.stream);
+        fn flushPendingSummaryBeforeTurn(app: *App) void {
+            if (comptime !@hasField(App, "shell") or !@hasDecl(@TypeOf(app.shell), "flushPendingTurnSummary")) return;
+            // Best-effort: `flushPendingTurnSummary` keeps the held summary intact on pre-commit OOM.
+            _ = app.shell.flushPendingTurnSummary(app.alloc) catch {};
         }
 
         /// Logs a `host` trace line for one of main's events. Only a worker
@@ -1978,8 +1952,8 @@ pub fn Runtime(comptime App: type) type {
                 handlers.tool_lifecycle.finish_batch(app.alloc) catch |err| {
                     debug_trace.logf(
                         "ui_activity",
-                        "lifecycle cleanup after drain failure err={s}",
-                        .{@errorName(err)},
+                        "lifecycle cleanup after drain failure err={t}",
+                        .{err},
                     );
                 };
             };
@@ -2067,6 +2041,7 @@ pub fn Runtime(comptime App: type) type {
                             drain_owns_current = false;
                             break :events;
                         }
+                        flushPendingSummaryBeforeTurn(app);
                         resetStream(app, agent, true);
                         noteTurnStarted(app, agent, prompt.author);
                         agent.stream.active = true;
@@ -2080,6 +2055,7 @@ pub fn Runtime(comptime App: type) type {
                             drain_owns_current = false;
                             break :events;
                         }
+                        flushPendingSummaryBeforeTurn(app);
                         resetStream(app, agent, true);
                         noteTurnStarted(app, agent, begin.prompt.author);
                         agent.stream.active = true;
@@ -2097,6 +2073,7 @@ pub fn Runtime(comptime App: type) type {
                             drain_owns_current = false;
                             break :events;
                         }
+                        flushPendingSummaryBeforeTurn(app);
                         resetStream(app, agent, true);
                         noteTurnStarted(app, agent, .user);
                         agent.stream.active = true;
@@ -2115,6 +2092,7 @@ pub fn Runtime(comptime App: type) type {
                             drain_owns_current = false;
                             break :events;
                         }
+                        flushPendingSummaryBeforeTurn(app);
                         resetStream(app, agent, true);
                         // The turn keeps the author of the message that opened
                         // it, so one a subagent's report opened is never the
@@ -2278,7 +2256,10 @@ pub fn Runtime(comptime App: type) type {
                                 if (!isSubagent(app, agent)) app.returnLentQuestion();
                             }
                             const was_active = agent.question_prompt.isActive();
-                            agent.question_prompt.syncFrom(app.alloc, question_snapshot.entries) catch |err| {
+                            (if (comptime @hasDecl(@TypeOf(agent.question_prompt), "syncFromOptions"))
+                                agent.question_prompt.syncFromOptions(app.alloc, question_snapshot.entries, question_snapshot.source != .route_recovery)
+                            else
+                                agent.question_prompt.syncFrom(app.alloc, question_snapshot.entries)) catch |err| {
                                 try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
                                 drain_owns_current = false;
                                 return err;
@@ -2318,6 +2299,7 @@ pub fn Runtime(comptime App: type) type {
                             drain_owns_current = false;
                             break :events;
                         }
+                        if (comptime @hasDecl(@TypeOf(agent.worker), "noteRecoveryStatusShown")) agent.worker.noteRecoveryStatusShown();
                         try handlers.open_model_picker(handlers.ctx);
                         app.shell.render_requests.request(.modal);
                     },
@@ -2336,6 +2318,7 @@ pub fn Runtime(comptime App: type) type {
                             drain_owns_current = false;
                             break :events;
                         }
+                        if (comptime @hasDecl(@TypeOf(agent.worker), "noteRecoveryStatusShown")) agent.worker.noteRecoveryStatusShown();
                         try handlers.open_provider_picker(handlers.ctx);
                         app.shell.render_requests.request(.modal);
                     },
@@ -3678,12 +3661,6 @@ const FakeShell = struct {
         return self.lifecycle.finishLifecycleBatch(alloc);
     }
 
-    pub fn activityProjection(
-        self: *const FakeShell,
-    ) activity_runtime.ActivityProjection {
-        return self.lifecycle.activityProjection();
-    }
-
     pub fn worker_status_state(self: *FakeShell) *worker_status.State {
         return self.lifecycle.worker_status_state();
     }
@@ -4090,7 +4067,6 @@ const NoopBridge = struct {
             .active_tool_count = app.shell.activeToolActivityCount(),
             .focused_entry_id = app.shell.focusedToolEntryId(),
             .focused_activity_kind = app.shell.focusedToolActivityKind(),
-            .activity = app.shell.activityProjection(),
         };
     }
 
@@ -4858,21 +4834,20 @@ test "manual compaction schedules initial repaint animation and terminal expiry 
     defer app.deinit();
     const id = app.agent().worker.compaction.begin(.manual, null, 1_000);
     app.agent().worker.compaction.running(id, .summary);
-    const presenter = NoopBridge.lifecyclePresenter(&app);
-    try std.testing.expect(!Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), presenter, 1_000));
+    try std.testing.expect(!Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), 1_000));
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
     try std.testing.expectEqual(@as(usize, 1), app.agent().worker.compaction_reads);
     try std.testing.expect(!app.agent().stream.active);
     app.shell.shimmer_active = true;
     app.shell.render_requests.animation_visible = true;
     app.shell.render_requests.animation_next_deadline_ms = 1_050;
-    try std.testing.expect(Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), presenter, 1_050));
+    try std.testing.expect(Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), 1_050));
     try std.testing.expect(app.shell.render_requests.hasReason(.animation));
     app.shell.render_requests.clearReason(.animation);
     app.agent().worker.compaction.settle(id, .{ .outcome = .no_op }, 1_100);
-    try std.testing.expect(!Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), presenter, 2_599));
+    try std.testing.expect(!Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), 2_599));
     try std.testing.expect(!app.agent().worker.compaction.snapshot.operation.?.dismissed);
-    try std.testing.expect(!Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), presenter, 2_600));
+    try std.testing.expect(!Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), 2_600));
     try std.testing.expect(app.agent().worker.compaction.snapshot.operation.?.dismissed);
     try std.testing.expect(!app.agent().stream.active);
 }
@@ -4890,15 +4865,15 @@ test "core.app_worker_runtime advances visible animation exactly at its deadline
     app.shell.render_requests.animation_next_deadline_ms = 1_050;
     const before = app.shell.render_requests.visibleAnimationPhase();
 
-    try std.testing.expect(!Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app), 1_049));
+    try std.testing.expect(!Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), 1_049));
     try std.testing.expectEqual(before, app.shell.render_requests.visibleAnimationPhase());
     try std.testing.expect(!app.shell.render_requests.hasReason(.animation));
 
-    try std.testing.expect(Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app), 1_050));
+    try std.testing.expect(Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), 1_050));
     try std.testing.expectEqual(before, app.shell.render_requests.visibleAnimationPhase());
     try std.testing.expect(app.shell.render_requests.hasReason(.animation));
 
-    try std.testing.expect(!Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app), 1_050));
+    try std.testing.expect(!Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), 1_050));
     try std.testing.expectEqual(before, app.shell.render_requests.visibleAnimationPhase());
 }
 
@@ -4917,7 +4892,6 @@ test "core.app_worker_runtime keeps visible animation alive after native history
     try std.testing.expect(Runtime(FakeApp).advanceVisibleAnimation(
         &app,
         (&app).agent(),
-        NoopBridge.lifecyclePresenter(&app),
         1,
     ));
     try std.testing.expect(app.shell.render_requests.hasReason(.animation));
@@ -4985,7 +4959,7 @@ test "core.app_worker_runtime keeps frames coming while a resend's status shows,
         .attempt = 4,
     });
     app.shell.render_requests = .{ .animation_visible = true, .animation_next_deadline_ms = 1 };
-    try std.testing.expect(Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app), 1));
+    try std.testing.expect(Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), 1));
     try std.testing.expect(app.shell.render_requests.hasReason(.animation));
 
     // A wait has no bullet, and the recovery module refreshes its countdown
@@ -4996,7 +4970,7 @@ test "core.app_worker_runtime keeps frames coming while a resend's status shows,
         .attempt = 4,
     });
     app.shell.render_requests = .{ .animation_visible = true, .animation_next_deadline_ms = 1 };
-    try std.testing.expect(!Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app), 1));
+    try std.testing.expect(!Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), 1));
     try std.testing.expect(!app.shell.render_requests.hasReason(.animation));
 }
 
@@ -5045,12 +5019,12 @@ test "core.app_worker_runtime projects route recovery status activity and clears
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = &testWaitingStatus(1) });
     try tickNoop(&app);
 
-    switch (app.shell.activityProjection()) {
+    switch (app.shell.worker_status_state().projection() orelse .none) {
         .turn_thinking => |thinking| {
             try std.testing.expectEqual(activity_runtime.ActivityProjection.Tone.warning, thinking.tone);
             try std.testing.expectEqualStrings("⚠ Connection lost · retrying in 4s (try 2) · 3s", thinking.label);
         },
-        .none, .tool_slot => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 
@@ -5058,7 +5032,7 @@ test "core.app_worker_runtime projects route recovery status activity and clears
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = &.{ .text = @constCast("next"), .images = &.{} } });
     try tickNoop(&app);
 
-    try std.testing.expect(app.shell.activityProjection() == .none);
+    try std.testing.expect(app.shell.worker_status_state().projection() == null);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 }
 
@@ -5068,14 +5042,14 @@ test "core.app_worker_runtime clears route recovery activity on clear event but 
 
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = &testWaitingStatus(2) });
     try tickNoop(&app);
-    switch (app.shell.activityProjection()) {
+    switch (app.shell.worker_status_state().projection() orelse .none) {
         .turn_thinking => {},
-        .none, .tool_slot => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
 
     try app.agent().worker.pushEvent(std.heap.c_allocator, .clear_route_recovery_status);
     try tickNoop(&app);
-    try std.testing.expect(app.shell.activityProjection() == .none);
+    try std.testing.expect(app.shell.worker_status_state().projection() == null);
 
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = &.{
         .kind = .terminal_provider_error,
@@ -5087,9 +5061,9 @@ test "core.app_worker_runtime clears route recovery activity on clear event but 
         .body = "request failed",
     } });
     try tickNoop(&app);
-    switch (app.shell.activityProjection()) {
+    switch (app.shell.worker_status_state().projection() orelse .none) {
         .turn_thinking => |thinking| try std.testing.expectEqualStrings("⚠ Provider unavailable · stopped after 3 attempts", thinking.label),
-        .none, .tool_slot => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
 }
 
@@ -5110,12 +5084,12 @@ test "core.app_worker_runtime replaces a waiting status with its terminal attemp
     } });
     try tickNoop(&app);
 
-    switch (app.shell.activityProjection()) {
+    switch (app.shell.worker_status_state().projection() orelse .none) {
         .turn_thinking => |thinking| try std.testing.expectEqualStrings(
             "⚠ Provider unavailable · test provider serialization failed · stopped after 1 attempt",
             thinking.label,
         ),
-        .none, .tool_slot => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
 }
 
@@ -5155,7 +5129,7 @@ test "core.app_worker_runtime a recovery leaves no status and no recovered summa
     try Runtime(FakeApp).tick(&app, (&app).agent(), handlers);
 
     try std.testing.expect(!app.agent().stream.active);
-    try std.testing.expect(app.shell.activityProjection() == .none);
+    try std.testing.expect(app.shell.worker_status_state().projection() == null);
     try std.testing.expectEqual(@as(usize, 1), app.shell.lifecycle.notebook.entries.items.len);
     try std.testing.expect(std.mem.find(u8, app.shell.lifecycle.notebook.entries.items[0].raw_bytes.bytes, ui_render.dim_style) != null);
     try std.testing.expect(std.mem.find(u8, app.shell.lifecycle.notebook.entries.items[0].raw_bytes.bytes, "  2m 10s (↑10k ↓5k)") != null);
@@ -5355,7 +5329,7 @@ test "core.app_worker_runtime keeps recovery module statuses out of the transcri
     try tickNoop(&app);
 
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "recovery:") == null);
-    try std.testing.expect(app.shell.activityProjection() == .none);
+    try std.testing.expect(app.shell.worker_status_state().projection() == null);
 }
 
 test "core.app_worker_runtime records status render events only when key changes" {
@@ -5440,17 +5414,17 @@ test "core.app_worker_runtime projects API status text as sticky status row" {
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .api_status_text = try std.heap.c_allocator.dupe(u8, "⚠ API access denied · HTTP 403 · Provider: wafer") });
     try tickNoop(&app);
 
-    switch (app.shell.activityProjection()) {
+    switch (app.shell.worker_status_state().projection() orelse .none) {
         .turn_thinking => |thinking| {
             try std.testing.expectEqual(activity_runtime.ActivityProjection.Tone.danger, thinking.tone);
             try std.testing.expectEqualStrings("⚠ API access denied · HTTP 403 · Provider: wafer", thinking.label);
         },
-        .none, .tool_slot => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
 
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = &.{ .text = @constCast("next"), .images = &.{} } });
     try tickNoop(&app);
-    try std.testing.expect(app.shell.activityProjection() == .none);
+    try std.testing.expect(app.shell.worker_status_state().projection() == null);
 }
 
 test "core.app_worker_runtime suppresses route recovery activity while question is active" {
@@ -5474,10 +5448,10 @@ test "core.app_worker_runtime suppresses route recovery activity while question 
             .current_index = 0,
             .entry_count = 0,
         },
-        .activity = app.shell.activityProjection(),
+        .activity = app.shell.worker_status_state().projection() orelse .none,
         .input = &input,
     };
-    try std.testing.expect(render_input.frameOwnedActivityProjection(&active_buf, &app.shell.lifecycle, ctx, null) == .none);
+    try std.testing.expect(render_input.buildLiveRow(&active_buf, &app.shell.lifecycle, ctx, null) == null);
 }
 
 test "core.app_worker_runtime drops turn token updates during cancellation" {
@@ -9416,9 +9390,6 @@ const FlushApp = struct {
         shimmer_active: bool = false,
         render_requests: render_request.RenderRequestState = .{},
         status_state: worker_status.State = .none,
-        pub fn activityProjection(_: *const @This()) activity_runtime.ActivityProjection {
-            return .none;
-        }
         pub fn worker_status_state(self: *@This()) *worker_status.State {
             return &self.status_state;
         }
@@ -9470,7 +9441,6 @@ const FlushApp = struct {
             .active_tool_count = 0,
             .focused_entry_id = null,
             .focused_activity_kind = null,
-            .activity = .none,
         };
     }
 
@@ -9813,12 +9783,6 @@ test "monitor activity: worker runtime keeps program_status working and blinks w
         fn writeProgramStatus(self: *@This(), report: []const u8) void {
             self.program_status_reports.appendSlice(self.alloc, report) catch unreachable;
         }
-
-        pub fn subagentWaitStatus(self: *@This()) @import("app_agents_runtime.zig").SubagentWait {
-            const act = self.main_agent.monitors.activity();
-            if (act.count == 0) return .{ .monitors = act };
-            return .{ .label = "• Waiting on 1 monitor (0s)", .since_ms = act.earliest_started_at_ms, .monitors = act };
-        }
     };
 
     var app: MonitorFakeApp = .{
@@ -9840,38 +9804,38 @@ test "monitor activity: worker runtime keeps program_status working and blinks w
     RT.reportProgramStatus(&app, &app.main_agent, false, .{}, 10_000);
     try std.testing.expectEqualStrings("\x1b]7501;state=idle:app=fx\x1b\\", app.program_status_reports.items);
     app.program_status_reports.clearRetainingCapacity();
-    app.shell.shimmer_is_overlay = true;
+    app.shell.live_row_beat_clock = null;
     try std.testing.expect(!RT.advanceWaitBlink(&app, &app.main_agent, 10_000));
 
-    // Adding a live stream monitor switches program_status to working and drives inline wait-row blink on 500ms beats.
+    // Adding a live stream monitor switches program_status to working and drives wait-row blink on 500ms beats.
     const mon_id = try app.main_agent.monitors.start(alloc, .{ .label = "poll", .command = "sleep 60", .until = null }, .{ .stream = "shell-1" }, 0);
     defer alloc.free(mon_id);
     app.main_agent.monitors.items.items[1].started_at_ms = 10_000;
     RT.reportProgramStatus(&app, &app.main_agent, false, .{}, 10_100);
     try std.testing.expectEqualStrings("\x1b]7501;state=working:app=fx\x1b\\", app.program_status_reports.items);
     app.program_status_reports.clearRetainingCapacity();
-    app.shell.shimmer_is_overlay = false;
+    app.shell.live_row_beat_clock = null;
     try std.testing.expect(!RT.advanceWaitBlink(&app, &app.main_agent, 10_100));
-    app.shell.shimmer_is_overlay = true;
+    app.shell.live_row_beat_clock = .{ .started_ms = 10_000 };
     try std.testing.expect(RT.advanceWaitBlink(&app, &app.main_agent, 10_100));
     try std.testing.expect(!RT.advanceWaitBlink(&app, &app.main_agent, 10_400));
     try std.testing.expect(RT.advanceWaitBlink(&app, &app.main_agent, 10_500));
 
-    // An approval prompt outranks monitoring in program_status, and clearing shimmer_is_overlay stops inline wait blink.
+    // An approval prompt outranks monitoring in program_status, and clearing live_row_beat_clock stops wait blink.
     try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{ .label = "shell.run echo hi" }));
     RT.reportProgramStatus(&app, &app.main_agent, false, .{}, 10_600);
     try std.testing.expect(std.mem.find(u8, app.program_status_reports.items, "state=blocked:kind=permission") != null);
     app.program_status_reports.clearRetainingCapacity();
-    app.shell.shimmer_is_overlay = false;
+    app.shell.live_row_beat_clock = null;
     try std.testing.expect(RT.advanceWaitBlink(&app, &app.main_agent, 10_600));
     try std.testing.expect(!RT.advanceWaitBlink(&app, &app.main_agent, 11_000));
     app.main_agent.approval_prompt.clear(alloc);
 
-    // Stopping the stream monitor clears program_status back to settled and stops inline wait blink.
+    // Stopping the stream monitor clears program_status back to settled and stops wait blink.
     try std.testing.expect(app.main_agent.monitors.remove(mon_id));
     RT.reportProgramStatus(&app, &app.main_agent, false, .{}, 11_100);
     try std.testing.expectEqualStrings("\x1b]7501;state=idle:app=fx\x1b\\", app.program_status_reports.items);
-    app.shell.shimmer_is_overlay = true;
+    app.shell.live_row_beat_clock = null;
     try std.testing.expect(!RT.advanceWaitBlink(&app, &app.main_agent, 11_500));
 }
 

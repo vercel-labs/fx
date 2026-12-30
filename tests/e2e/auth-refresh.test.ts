@@ -13,12 +13,15 @@ import {
 import { generateKeyPairSync } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { FX_BIN, cleanupIsolatedTestHome, createIsolatedTestHome, fxChildEnv, runFx } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   TITLE_GENERATION_MARKER,
   fakeGatewayFinalText,
+  fakeGatewayToolCall,
   fakeResponsesTitleDefault,
+  fakeShellRun,
+  shellQuote,
   startDynamicFakeGateway as startSharedDynamicFakeGateway,
   startFakeGateway as startSharedFakeGateway,
 } from "./tmux-helpers";
@@ -4132,6 +4135,227 @@ describe("OAuth sign-in URL safety", () => {
       }
     }
   }, 60_000);
+});
+
+describe("fx_login cross-process logout revalidation", () => {
+  function fxLoginEnv(home: string, gateway: ReturnType<typeof startSharedDynamicFakeGateway>, issuerUrl: string, trace?: string): Record<string, string | undefined> {
+    return {
+      HOME: home,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_NO_OPEN_BROWSER: "1",
+      FX_OAUTH_CLIENT_ID: "test-client",
+      FX_TEST_OAUTH_ISSUER_URL: issuerUrl,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      AI_GATEWAY_API_KEY: "",
+      VERCEL_OIDC_TOKEN: "",
+      ...(trace ? { FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "auth,gateway" } : {}),
+    };
+  }
+
+  function logoutCmd(home: string, issuerUrl: string, doneFile: string): string {
+    return [
+      "env",
+      `HOME=${shellQuote(home)}`,
+      "FX_DISABLE_KEYCHAIN=1",
+      "FX_AUTO_UPGRADE=0",
+      "FX_SOUND=0",
+      "FX_OAUTH_CLIENT_ID=test-client",
+      `FX_TEST_OAUTH_ISSUER_URL=${shellQuote(issuerUrl)}`,
+      shellQuote(FX_BIN),
+      "logout",
+      "&&",
+      "touch",
+      shellQuote(doneFile),
+    ].join(" ");
+  }
+
+  test("fx ask stops mid-turn after cross-process fx logout", async () => {
+    const home = createIsolatedTestHome("fx-ask-logout-mid-");
+    const trace = join(home, "trace.log");
+    const done = join(home, "logged-out");
+    const issuer = startSharedFakeIssuer({ refresh: () => "unexpected-refresh" });
+    let calls = 0;
+    const gateway = startSharedDynamicFakeGateway(() => {
+      calls += 1;
+      if (calls === 1) return fakeShellRun("c_lo", logoutCmd(home, issuer.issuerUrl, done));
+      return fakeGatewayFinalText("MUST_NOT_SEND");
+    });
+    try {
+      writeSharedFxLogin(home, issuer.issuerUrl, "tok-ask-old", { fxAccount: "acct_a" });
+      const res = await runFx(["ask", "--yolo", "--no-save", "run logout"], {
+        cwd: home,
+        env: fxLoginEnv(home, gateway, issuer.issuerUrl, trace),
+        timeoutMs: 20_000,
+      });
+      const diag = `trace=${trace} code=${res.code} calls=${calls} tokens=${JSON.stringify(gateway.requests.map((r) => bearer(r.headers)))} stderr=${res.stderr}`;
+      expect(existsSync(done), diag).toBe(true);
+      expect(anyFxLoginStored(home), diag).toBe(false);
+      expect(calls, diag).toBe(1);
+      expect(gateway.requests.map((r) => bearer(r.headers)), diag).toEqual(["tok-ask-old"]);
+      expect(res.code, diag).not.toBe(0);
+      expect(res.stdout, diag).not.toContain("MUST_NOT_SEND");
+    } finally {
+      gateway.stop();
+      issuer.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 30_000);
+
+  test("fx ask subagent stops after cross-process fx logout", async () => {
+    const home = createIsolatedTestHome("fx-subagent-logout-");
+    const trace = join(home, "trace.log");
+    const done = join(home, "child-logged-out");
+    const issuer = startSharedFakeIssuer({ refresh: () => "unexpected-refresh" });
+    let childCalls = 0;
+    let mainCalls = 0;
+    const gateway = startSharedDynamicFakeGateway((body) => {
+      const msgs = (JSON.parse(body).prompt ?? []) as Array<{ role?: string; content?: unknown }>;
+      const isChild = !msgs.some((m) => m.role === "user" && JSON.stringify(m.content).includes("spawn helper"));
+      if (isChild) {
+        childCalls += 1;
+        if (childCalls === 1) return fakeShellRun("c_child_lo", logoutCmd(home, issuer.issuerUrl, done));
+        return fakeGatewayFinalText("CHILD_MUST_NOT_SEND");
+      }
+      mainCalls += 1;
+      if (mainCalls === 1) {
+        return fakeGatewayToolCall("c_spawn", "subagent", {
+          request: { action: "message", agent: "helper", message: "CHILD_LOGOUT_TASK" },
+        });
+      }
+      if (mainCalls === 2) {
+        return fakeGatewayToolCall("c_wait", "subagent", { request: { action: "wait" } });
+      }
+      return fakeGatewayFinalText("MAIN_MUST_NOT_SEND");
+    });
+    try {
+      writeSharedFxLogin(home, issuer.issuerUrl, "tok-sub-old", { fxAccount: "acct_a" });
+      const res = await runFx(["ask", "--yolo", "spawn helper"], {
+        cwd: home,
+        env: fxLoginEnv(home, gateway, issuer.issuerUrl, trace),
+        timeoutMs: 25_000,
+      });
+      const diag = `trace=${trace} code=${res.code} childCalls=${childCalls} mainCalls=${mainCalls} stderr=${res.stderr}`;
+      expect(existsSync(done), diag).toBe(true);
+      expect(anyFxLoginStored(home), diag).toBe(false);
+      expect(childCalls, diag).toBe(1);
+      expect(mainCalls, diag).toBeLessThanOrEqual(2);
+      expect(res.stdout, diag).not.toContain("CHILD_MUST_NOT_SEND");
+      expect(res.stdout, diag).not.toContain("MAIN_MUST_NOT_SEND");
+    } finally {
+      gateway.stop();
+      issuer.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 30_000);
+
+  test("fx ask fixed-seed fuzz across cross-process fx_login logout and switch", async () => {
+    const SEED = 0x2026_f10a;
+    const rng = seededRandom(SEED);
+    const ops = ["logout", "logout_swap_b", "rotate_a", "keep"] as const;
+    const steps: string[] = [];
+    for (let i = 0; i < 8; i += 1) {
+      const op = ops[Math.floor(rng() * ops.length)]!;
+      steps.push(`${i}:${op}`);
+      const home = createIsolatedTestHome(`fx-ask-fuzz-${i}-`);
+      const trace = join(home, "trace.log");
+      const done = join(home, "done");
+      const issuer = startSharedFakeIssuer({ refresh: () => "unexpected-refresh" });
+      const oldTok = `tok-fz-a-${i}`;
+      const newTok = `tok-fz-a2-${i}`;
+      const bTok = `tok-fz-b-${i}`;
+      let calls = 0;
+      const gateway = startSharedDynamicFakeGateway(() => {
+        calls += 1;
+        if (calls === 1) {
+          let cmd = `touch ${shellQuote(done)}`;
+          if (op === "logout") {
+            cmd = logoutCmd(home, issuer.issuerUrl, done);
+          } else if (op === "logout_swap_b") {
+            // Stage a separate v2 keyed login for account B, then sign out A and move B in.
+            const stageHome = createIsolatedTestHome(`fx-ask-fuzz-stage-${i}-`);
+            signInKeyedFxLogin(stageHome, {
+              version: 2,
+              issuer: issuer.issuerUrl,
+              client_id: "test-client",
+              access_token: bTok,
+              refresh_token: "b-refresh",
+              expires_at_ms: Date.now() + 3_600_000,
+              scope: "openid offline_access use:ai-gateway",
+              token_type: "Bearer",
+              team_id: "team_fixture",
+              team_slug: "example-team",
+              account_id: "acct_b",
+            });
+            cmd = [
+              logoutCmd(home, issuer.issuerUrl, `${done}.1`),
+              "&&",
+              `cp -R ${shellQuote(join(stageHome, ".fx", "logins"))} ${shellQuote(join(home, ".fx", "logins"))}`,
+              "&&",
+              `cp -R ${shellQuote(join(stageHome, ".fx", "credentials"))} ${shellQuote(join(home, ".fx", "credentials"))}`,
+              "&&",
+              `cp ${shellQuote(join(stageHome, ".fx", "logins.json"))} ${shellQuote(join(home, ".fx", "logins.json"))}`,
+              "&&",
+              `rm -rf ${shellQuote(stageHome)}`,
+              "&&",
+              `touch ${shellQuote(done)}`,
+            ].join(" ");
+          } else if (op === "rotate_a") {
+            const staged = join(home, "staged-auth.json");
+            writeFileSync(staged, JSON.stringify({
+              version: 1,
+              issuer: issuer.issuerUrl,
+              client_id: "test-client",
+              access_token: newTok,
+              refresh_token: "rotate-refresh",
+              expires_at_ms: Date.now() + 3_600_000,
+              scope: "openid offline_access use:ai-gateway",
+              token_type: "Bearer",
+              team_id: "team_fixture",
+              team_slug: "example-team",
+              fx_account: "acct_a",
+            }) + "\n", { mode: 0o600 });
+            cmd = `mv -f ${shellQuote(staged)} ${shellQuote(join(home, ".fx", "auth.json"))} && touch ${shellQuote(done)}`;
+          }
+          return fakeShellRun(`c_${i}`, cmd);
+        }
+        return fakeGatewayFinalText(`STEP2_${i}`);
+      });
+      try {
+        writeSharedFxLogin(home, issuer.issuerUrl, oldTok, { fxAccount: "acct_a" });
+        const res = await runFx(["ask", "--yolo", "--no-save", `turn ${i}`], {
+          cwd: home,
+          env: fxLoginEnv(home, gateway, issuer.issuerUrl, trace),
+          timeoutMs: 20_000,
+        });
+        const sent = gateway.requests.map((r) => bearer(r.headers));
+        const diag = `seed=0x${SEED.toString(16)} steps=${steps.join(",")} trace=${trace} code=${res.code} sent=${JSON.stringify(sent)} stderr=${res.stderr}`;
+        expect(existsSync(done), diag).toBe(true);
+        expect(sent[0], diag).toBe(oldTok);
+        if (op === "logout" || op === "logout_swap_b") {
+          expect(calls, diag).toBe(1);
+          expect(sent.includes(bTok), diag).toBe(false);
+          expect(res.code, diag).not.toBe(0);
+        } else if (op === "rotate_a") {
+          expect(calls, diag).toBe(2);
+          expect(sent[1], diag).toBe(newTok);
+          expect(res.code, diag).toBe(0);
+        } else {
+          expect(calls, diag).toBe(2);
+          expect(sent[1], diag).toBe(oldTok);
+          expect(res.code, diag).toBe(0);
+        }
+      } finally {
+        gateway.stop();
+        issuer.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    }
+  }, 90_000);
 });
 
 describe("fx teams pagination", () => {

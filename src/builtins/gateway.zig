@@ -213,6 +213,7 @@ pub fn buildAgentRequest(
     provider_options.cache_markers = vercel_model_policy.cacheMarkers(request.model);
     provider_options.single_system_message = vercel_model_policy.singleSystemMessage(request.model);
     provider_options.progress_updates = vercel_model_policy.writesProgressUpdates(request.model);
+    provider_options.omit_reasoning_summary = provider_options.omit_reasoning_summary and vercel_model_policy.isOpenAIServedGatewayModel(request.model);
     // An effort update is an OpenAI message: no other model gets one, even
     // when the caller left the anchor's options on (D106).
     if (!vercel_model_policy.effortUpdates(request.model)) provider_options.effort_updates = null;
@@ -487,6 +488,76 @@ test "agent requests ask a Claude model that writes progress updates to send the
         const thinking = anthropic.object.get("thinking").?.object;
         try std.testing.expectEqualStrings("adaptive", thinking.get("type").?.string);
         try std.testing.expectEqualStrings("updates", thinking.get("display").?.string);
+    }
+}
+
+test "buildAgentRequest gates reasoning summary omission to OpenAI-served gateway models" {
+    const alloc = std.testing.allocator;
+    const messages = [_]shared_types.ChatMessage{.{ .role = .user, .content = "question" }};
+    const allowed = [_][]const u8{
+        "openai/gpt-5.5",
+        "openai/gpt-5.6-luna",
+        "openai/gpt-6.1-sol",
+        "openai/o3",
+        "openai/o4-mini",
+        "openai/codex-mini-latest",
+        "openai/chatgpt-4o-latest",
+    };
+    const excluded = [_][]const u8{
+        "openai/gpt-oss-120b",
+        "anthropic/claude-opus-5.6",
+        "google/gemini-4-neon",
+        "provider/new-reasoning-model",
+        "azure/gpt-5",
+    };
+
+    for (allowed) |model| {
+        errdefer std.debug.print("failed allowed model: {s}\n", .{model});
+        const body = try buildAgentRequest(alloc, .{
+            .model = model,
+            .instructions = &.{},
+            .messages = &messages,
+            .tool_choice = .auto,
+            .provider_options = .{ .omit_reasoning_summary = true },
+        });
+        defer alloc.free(body);
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer parsed.deinit();
+        const summary = parsed.value.object.get("providerOptions").?.object.get("openai").?.object.get("reasoningSummary").?;
+        try std.testing.expect(summary == .null);
+    }
+
+    for (excluded) |model| {
+        errdefer std.debug.print("failed excluded model: {s}\n", .{model});
+        const body = try buildAgentRequest(alloc, .{
+            .model = model,
+            .instructions = &.{},
+            .messages = &messages,
+            .tool_choice = .auto,
+            .provider_options = .{ .omit_reasoning_summary = true },
+        });
+        defer alloc.free(body);
+        try std.testing.expect(std.mem.find(u8, body, "reasoningSummary") == null);
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer parsed.deinit();
+        if (parsed.value.object.get("providerOptions")) |po| {
+            try std.testing.expect(po.object.get("openai") == null);
+        }
+    }
+
+    const disabled_body = try buildAgentRequest(alloc, .{
+        .model = "openai/gpt-5.5",
+        .instructions = &.{},
+        .messages = &messages,
+        .tool_choice = .auto,
+        .provider_options = .{ .omit_reasoning_summary = false },
+    });
+    defer alloc.free(disabled_body);
+    try std.testing.expect(std.mem.find(u8, disabled_body, "reasoningSummary") == null);
+    const parsed_disabled = try std.json.parseFromSlice(std.json.Value, alloc, disabled_body, .{});
+    defer parsed_disabled.deinit();
+    if (parsed_disabled.value.object.get("providerOptions")) |po| {
+        try std.testing.expect(po.object.get("openai") == null);
     }
 }
 
@@ -1237,7 +1308,7 @@ fn fetchCreditsAnswer(
         const err = if (fetch_fn(alloc, api_key, path, cancel_flag)) |result| return result else |fetch_err| fetch_err;
         const wait_ns = catalog_fetch_failure.retryWaitNs(err, tries_made) orelse return err;
         if (cancel_flag.load(.seq_cst)) return err;
-        debug_trace.logf("credits", "retrying cut-off answer err={s}", .{@errorName(err)});
+        debug_trace.logf("credits", "retrying cut-off answer err={t}", .{err});
         retried.* = true;
         try wait_fn(wait_ns, cancel_flag);
     }
@@ -1272,7 +1343,7 @@ fn fetchCreditsWithFetch(
     var result = fetchCreditsAnswer(alloc, api_key, team_path orelse credits_path, cancel_flag, fetch_fn, wait_fn, &retried) catch |err| {
         // An answer over the reader's cap is malformed, as for the catalog.
         const malformed = err == error.GatewayJsonResponseTooLarge or catalog_fetch_failure.classify(err).category == .malformed_response;
-        debug_trace.logf("credits", "fetch failed err={s} retried={}", .{ @errorName(err), retried });
+        debug_trace.logf("credits", "fetch failed err={t} retried={}", .{ err, retried });
         return creditsErrorSnapshot(alloc, if (malformed) "unexpected response from gateway" else "failed to fetch credits from gateway");
     };
     defer result.deinit(alloc);
@@ -1551,7 +1622,7 @@ fn validateApiKey(
     // key is saved unchecked and applies once the setting is removed.
     if (gateway_endpoint.isSet()) return .accepted;
     var result = gateway_client.fetchGatewayGetResult(alloc, api_key, models_path) catch |err| {
-        debug_trace.logf("auth", "api key validation failed err={s}", .{@errorName(err)});
+        debug_trace.logf("auth", "api key validation failed err={t}", .{err});
         sign_in_trace.record(.api_key_validation, true, "outcome=unavailable err={s}", .{@errorName(err)});
         return .{ .unavailable = err };
     };
