@@ -356,7 +356,7 @@ fn footerSurfaceTestPlan(cols: u16) paint_plan.PaintPlan {
             .hint = 6,
             .total_rows = 3,
         },
-        .activity = .none,
+        .activity = null,
         .preserved_band = .{ .top = 1, .bottom = 1, .owner = .preserved_shell },
         .transcript_band = .{ .top = 2, .bottom = 3, .owner = .transcript },
         .activity_band = paint_plan.FrameBand.empty(.activity),
