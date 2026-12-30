@@ -2349,16 +2349,13 @@ fn rawShutdownCleanupRow(shell: *const TranscriptRuntime) u16 {
         if (shell.committed_frame_layout.activity_row) |act_row| {
             if (act_row > 0) row = @min(row, act_row);
         }
-        if (shell.committed_frame_layout.tool_activity_row) |tool_row| {
-            if (tool_row > 0) row = @min(row, tool_row);
-        }
     }
 
     return @max(@as(u16, 1), row);
 }
 
 /// Number of rows from the last committed primary frame's cursor row up to its
-/// earliest transient row (`activity_row`, `tool_activity_row`, or footer top),
+/// earliest transient row (`activity_row` or footer top),
 /// computed strictly in the committed frame's coordinate space (never clamped
 /// to a newly resized `shell.layout.rows`).
 fn unanchoredCleanupRowsAboveCursor(shell: *const TranscriptRuntime) u16 {
@@ -2419,11 +2416,6 @@ test "shutdownCleanupRow erases stale activity rows while preserving streamed co
     shell.last_visible_transcript_last_row = 18;
     shell.footer_viewport.geometry.activity_row = 20;
     try std.testing.expectEqual(@as(u16, 20), shutdownCleanupRow(&shell));
-
-    // 3. Transient tool-activity row above activity_row: erases from tool row (row 19).
-    shell.committed_frame_layout.tool_activity_row = 19;
-    try std.testing.expectEqual(@as(u16, 19), shutdownCleanupRow(&shell));
-    shell.committed_frame_layout.tool_activity_row = null;
 
     // 4. Async-signal-safe fallback restore pops Kitty keyboard stack BEFORE
     //    leaving alternate screen and wraps DECOM reset in DECSC/DECRC.

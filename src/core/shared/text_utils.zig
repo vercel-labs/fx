@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const debug_trace = @import("debug_trace.zig");
 const display_width = @import("display_width.zig");
 const ascii_case = @import("ascii_case.zig");
+const sort_utils = @import("sort_utils.zig");
 const testing_allocator = @import("testing_allocator.zig");
 const url_reader = @import("url_reader.zig");
 
@@ -17,6 +18,33 @@ pub noinline fn writeJsonString(writer: *std.Io.Writer, value: []const u8) std.I
 noinline fn writeJsonOptionalString(writer: *std.Io.Writer, value: ?[]const u8) std.Io.Writer.Error!void {
     if (value) |s| return writeJsonString(writer, s);
     return writer.writeAll("null");
+}
+
+/// Writes `value` as compact JSON with object keys sorted, so key order and spacing do not change the bytes; callers must bound nesting with `json_depth` or `server_json_depth.within`.
+pub noinline fn writeSortedJson(arena: std.mem.Allocator, out: *std.Io.Writer, value: std.json.Value) (std.mem.Allocator.Error || std.Io.Writer.Error)!void {
+    switch (value) {
+        .object => |object| {
+            const keys = try arena.dupe([]const u8, object.keys());
+            sort_utils.sort([]const u8, keys, {}, sort_utils.lessThanBytes);
+            try out.writeByte('{');
+            for (keys, 0..) |key, index| {
+                if (index > 0) try out.writeByte(',');
+                try writeJsonCompact(key, out);
+                try out.writeByte(':');
+                try writeSortedJson(arena, out, object.get(key).?);
+            }
+            try out.writeByte('}');
+        },
+        .array => |array| {
+            try out.writeByte('[');
+            for (array.items, 0..) |item, index| {
+                if (index > 0) try out.writeByte(',');
+                try writeSortedJson(arena, out, item);
+            }
+            try out.writeByte(']');
+        },
+        else => try writeJsonCompact(value, out),
+    }
 }
 
 /// Appends arbitrary `bytes` as a quoted JSON string, escaping non-printable-ASCII
@@ -3858,7 +3886,7 @@ fn isC1Control(codepoint: u21) bool {
 /// them, such as in an approval's command; they show as escapes too. The
 /// Arabic letter mark (U+061C) is a bidirectional control like the marks
 /// from U+200E, so it shows as an escape with them.
-fn isNonPrintingCodepoint(codepoint: u21) bool {
+pub fn isNonPrintingCodepoint(codepoint: u21) bool {
     return isC1Control(codepoint) or
         codepoint == 0x061c or
         (codepoint >= 0x200b and codepoint <= 0x200f) or
@@ -6077,7 +6105,7 @@ pub fn isSecretKey(key: []const u8) bool {
         if (eqlIgnoreCase(key, name)) return true;
     }
     for (secret_key_parts) |part| {
-        if (containsIgnoreCase(key, part)) return true;
+        if (containsIgnoreCase(key, part)) return !secretKeyClearedByBenignWords(key);
     }
     return false;
 }
@@ -6100,25 +6128,77 @@ test "isCountKey names counts, not words that end in count" {
     for ([_][]const u8{ "account", "account_pin", "token", "secretcount", "Count" }) |key| try std.testing.expect(!isCountKey(key));
 }
 
+pub const max_benign_key_bytes = 256;
+
+/// Whether `word` matches `secret_key_words` before benign-word clearing.
+pub noinline fn hasRawSecretKeyPart(word: []const u8) bool {
+    for (secret_key_words) |part| if (containsIgnoreCase(word, part)) return true;
+    return false;
+}
+
 /// Whether `word` holds a name or a part of the one key rule (`isSecretKey`),
 /// also written with `-` or with no separator in place of `_`, such as
 /// `x-api-key` or `privateKey`. Compared in any case. `fx ask --json` cuts
 /// free text before the first line that holds such a word.
-pub fn hasSecretKeyPart(word: []const u8) bool {
-    inline for (secret_key_words) |part| {
-        if (containsIgnoreCase(word, part)) return true;
+pub noinline fn hasSecretKeyPart(word: []const u8) bool {
+    var i: usize = 0;
+    while (i < word.len) : (i += 1) {
+        const start = i;
+        while (i < word.len and isTokenChar(word[i])) i += 1;
+        if (hasRawSecretKeyPart(word[start..i]) and !secretKeyClearedByBenignWords(word[start..i])) return true;
     }
     return false;
 }
 
-/// Whether `text` ends with a name or a part of the key rule, as
-/// `hasSecretKeyPart` reads them; a scan that feeds a word one byte at a
-/// time asks this after each byte.
-pub fn endsWithSecretKeyPart(text: []const u8) bool {
-    if (text.len == 0 or !secret_key_word_last_bytes[std.ascii.toLower(text[text.len - 1])]) return false;
-    inline for (secret_key_words) |part| {
-        if (std.ascii.endsWithIgnoreCase(text, part)) return true;
+noinline fn secretKeyClearedByBenignWords(text: []const u8) bool {
+    if (text.len > max_benign_key_bytes) return false;
+    var buf: [max_benign_key_bytes]u8 = undefined;
+    var len: usize, var i: usize = .{ 0, 0 };
+    while (i < text.len) : (len += 1) {
+        const skip = secretKeyBenignLenAt(text[i..]);
+        buf[len] = if (skip > 0) 0 else text[i];
+        i += @max(skip, 1);
     }
+    const rest = buf[0..len];
+    if (len == text.len or hasRawSecretKeyPart(rest)) return false;
+    var it = std.mem.splitScalar(u8, "creds|auth|pass|cred|key|sig|pwd|otp|pin|tok", '|');
+    while (it.next()) |w| if (w.len <= len) for (0..len - w.len + 1) |at| {
+        if (eqlIgnoreCase(rest[at..][0..w.len], w) and isAlphaWordEdge(rest, at, true) and
+            isAlphaWordEdge(rest, at + w.len, false)) return false;
+    };
+    return true;
+}
+
+noinline fn secretKeyBenignLenAt(tail: []const u8) usize {
+    if (tail.len <= 6) return 0;
+    const is_tok = eqlIgnoreCase(tail[0..6], "tokeni") and ((tail[6] | 0x20) == 'z' or (tail[6] | 0x20) == 's');
+    if (!is_tok and !eqlIgnoreCase(tail[0..6], "secret")) return 0;
+    const stem: usize = if (is_tok) 7 else 6;
+    const list = if (is_tok) "ations|ation|able|ers|ing|er|ed|es|e" else "ariats|arial|ariat|aries|ions|ary|ion|ory";
+    var it = std.mem.splitScalar(u8, list, '|');
+    next: while (it.next()) |suf| {
+        const end = stem + suf.len;
+        if (end > tail.len or !eqlIgnoreCase(tail[stem..end], suf) or !isAlphaWordEdge(tail, end, false)) continue;
+        const upper = std.ascii.isUpper(tail[1]);
+        for (tail[0..end], 0..) |ch, j| if (std.ascii.isUpper(ch) != upper and (j > 0 or upper)) continue :next;
+        return end;
+    }
+    return 0;
+}
+
+noinline fn isAlphaWordEdge(s: []const u8, i: usize, left: bool) bool {
+    if (i == if (left) @as(usize, 0) else s.len) return true;
+    const a, const b = .{ s[i - 1], s[i] };
+    return !std.ascii.isAlphabetic(if (left) a else b) or (std.ascii.isLower(a) and std.ascii.isUpper(b)) or
+        (left and std.ascii.isUpper(a) and std.ascii.isUpper(b) and i + 1 < s.len and std.ascii.isLower(s[i + 1]));
+}
+
+/// Whether `text` ends with a name or a part of the key rule, as
+/// `hasRawSecretKeyPart` reads them; a scan that feeds a word one byte at a
+/// time asks this after each byte.
+pub noinline fn endsWithSecretKeyPart(text: []const u8) bool {
+    if (text.len == 0 or !secret_key_word_last_bytes[std.ascii.toLower(text[text.len - 1])]) return false;
+    for (secret_key_words) |part| if (std.ascii.endsWithIgnoreCase(text, part)) return true;
     return false;
 }
 
@@ -6191,6 +6271,365 @@ test "hasSecretKeyPart finds the key rule's names and parts with any separator a
     for (secret) |word| try std.testing.expect(hasSecretKeyPart(word));
     const plain = [_][]const u8{ "name", "owner", "region", "api", "key", "private", "pass" };
     for (plain) |word| try std.testing.expect(!hasSecretKeyPart(word));
+}
+
+test "benign_secret_words: benign words stay visible and real secrets stay hidden" {
+    const hidden = [_][]const u8{
+        "api_token",
+        "accessToken",
+        "GITHUB_TOKEN2",
+        "token",
+        "apitoken",
+        "authtoken",
+        "mytoken",
+        "bottoken",
+        "dbpassword",
+        "clientsecret",
+        "secretkey",
+        "apikey",
+        "userpassword",
+        "PGPASSWORD",
+        "SECRET_KEY",
+        "tokensecret",
+        "tokenizer_token",
+        "tokenizer_secret",
+        "tokenizer_api_key",
+        "detokenizer_auth_token",
+        "secretary_password",
+        "secretary_token",
+        "tokenizertoken",
+        "tokenizersecret",
+        "tokentokenizer",
+        "secrettokenizer",
+        "tokenIzer",
+        "secretAry",
+        "secretArn",
+        "SECRETARN",
+        "secretEnv",
+        "SECRETENV",
+        "secretEd25519",
+        "SECRETED25519",
+        "SECRETE",
+        "SECRETES",
+        "secretEndsLine",
+        "tokenIssuer",
+        "TOKENISSUER",
+        "TOKENIZERCONFIG",
+        "passwordless",
+        "passwordless_otp",
+        "passwordless_code",
+        "totoken",
+        "atoken",
+        "tokenx",
+        "tiktoken_tokenizer",
+        "tokenizer_passwd",
+        "tokenizer_database_url",
+        "tokenizer_key",
+        "my_tokenizer_key",
+        "x-tokenizer-key",
+        "tokenizerKey",
+        "auth_tokenizer",
+        "tokenizer_auth",
+        "tokenizer_sig",
+        "tokenizer_pass",
+        "tokenizer_pwd",
+        "tokenizer_cred",
+        "secretary_key",
+        "secretary_auth",
+        "tok_tokenizer_en",
+        "TOKENizer",
+        "SECRETary",
+        "SECRETion",
+        "TOKENIzer",
+        "SECRETAry",
+        "tOKENIZER",
+        "TOkenizer",
+        "tokenizer_OAuth",
+        "OAuthTokenizer",
+        "tokenizerSSHKey",
+        "tokenizerTLSKey",
+        "tokenizerAWSKey",
+        "tokenizerJWTAuth",
+        "tokenizerDBPass",
+    };
+    for (hidden) |word| {
+        std.testing.expect(isSecretKey(word)) catch |err| {
+            std.debug.print("expected isSecretKey({s}) == true\n", .{word});
+            return err;
+        };
+        std.testing.expect(hasSecretKeyPart(word)) catch |err| {
+            std.debug.print("expected hasSecretKeyPart({s}) == true\n", .{word});
+            return err;
+        };
+    }
+
+    for ([_][]const u8{ "x-api-key", "privateKey" }) |word| {
+        std.testing.expect(hasSecretKeyPart(word)) catch |err| {
+            std.debug.print("expected hasSecretKeyPart({s}) == true\n", .{word});
+            return err;
+        };
+    }
+
+    const counts = [_][]const u8{
+        "max_tokens",
+        "token_count",
+        "token-count",
+        "tokenCount",
+        "INPUT_TOKEN_COUNT",
+        "input_tokens",
+        "output_tokens",
+        "maxOutputTokens",
+    };
+    for (counts) |word| {
+        try std.testing.expect(isSecretKey(word));
+        try std.testing.expect(hasSecretKeyPart(word));
+        try std.testing.expect(isCountKey(word));
+    }
+
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const masked_keys = [_][]const u8{
+        "api_token",
+        "apitoken",
+        "authtoken",
+        "tokenizer_token",
+        "tokenizer_key",
+        "dbpassword",
+        "clientsecret",
+    };
+    for (masked_keys) |key| {
+        const input = try alloc.print("{s}=foo", .{key});
+        const expected = try alloc.print("{s}=[redacted]", .{key});
+        const actual = try maskSecrets(alloc, input);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+
+    const benign = [_][]const u8{
+        "detokenizer",
+        "detokenizer.py",
+        "tokenizer",
+        "tokenizer.json",
+        "tokenizer_config",
+        "tokenize",
+        "tokenization",
+        "tokenizing",
+        "tokenized",
+        "tokenizes",
+        "tokenizable",
+        "tokenizers",
+        "retokenize",
+        "untokenized",
+        "pretokenize",
+        "subtokenizer",
+        "bpe_tokenizer",
+        "fast_tokenizer",
+        "TOKENIZERS_PARALLELISM",
+        "TOKENIZER",
+        "Tokenizer",
+        "DeTokenizer",
+        "Detokenizer",
+        "DETOKENIZER",
+        "deTokenizer",
+        "TokenizerConfig",
+        "tokenizer2",
+        "tokeniser",
+        "detokeniser",
+        "tokenisation",
+        "secretary",
+        "secretaries",
+        "secretarial",
+        "secretariat",
+        "secretariats",
+        "undersecretary",
+        "SECRETARY_NAME",
+        "secretion",
+        "secretions",
+        "secretory",
+        "tokenize_argv",
+        "tokenizeAny",
+        "tokenizeScalar",
+    };
+    for (benign) |word| {
+        std.testing.expect(!isSecretKey(word)) catch |err| {
+            std.debug.print("expected isSecretKey({s}) == false\n", .{word});
+            return err;
+        };
+        std.testing.expect(!hasSecretKeyPart(word)) catch |err| {
+            std.debug.print("expected hasSecretKeyPart({s}) == false\n", .{word});
+            return err;
+        };
+    }
+
+    try std.testing.expectEqualStrings("detokenizer_path=foo", try maskSecrets(alloc, "detokenizer_path=foo"));
+}
+
+test "benign_secret_words: differential fuzz never exposes a secret hidden by the old rule" {
+    const OldRule = struct {
+        const names = [_][]const u8{ "passwd", "database_url" };
+        const parts = [_][]const u8{ "password", "api_key", "apikey", "secret", "token", "private_key", "access_key" };
+        const words = [_][]const u8{
+            "passwd",
+            "database_url",
+            "database-url",
+            "databaseurl",
+            "password",
+            "api_key",
+            "api-key",
+            "apikey",
+            "secret",
+            "token",
+            "private_key",
+            "private-key",
+            "privatekey",
+            "access_key",
+            "access-key",
+            "accesskey",
+        };
+
+        fn oldIsSecretKey(key: []const u8) bool {
+            for (names) |name| {
+                if (eqlIgnoreCase(key, name)) return true;
+            }
+            for (parts) |part| {
+                if (containsIgnoreCase(key, part)) return true;
+            }
+            return false;
+        }
+
+        fn oldHasSecretKeyPart(word: []const u8) bool {
+            inline for (words) |part| {
+                if (containsIgnoreCase(word, part)) return true;
+            }
+            return false;
+        }
+
+        fn randomizeCase(rng: std.Random, buf: []u8) void {
+            for (buf) |*ch| {
+                if (std.ascii.isAlphabetic(ch.*)) {
+                    ch.* = if (rng.boolean()) std.ascii.toUpper(ch.*) else std.ascii.toLower(ch.*);
+                }
+            }
+        }
+    };
+
+    const secret_keys = [_][]const u8{
+        "token",          "api_token",      "access_token",   "refresh_token",
+        "id_token",       "auth_token",     "session_token",  "bearer_token",
+        "csrf_token",     "oauth_token",    "github_token",   "npm_token",
+        "bot_token",      "apitoken",       "authtoken",      "accesstoken",
+        "refreshtoken",   "bottoken",       "mytoken",        "secret",
+        "client_secret",  "api_secret",     "app_secret",     "jwt_secret",
+        "cookie_secret",  "webhook_secret", "signing_secret", "shared_secret",
+        "session_secret", "clientsecret",   "secretkey",      "api_key",
+        "apikey",         "x-api-key",      "private_key",    "privateKey",
+        "access_key",     "access_key_id",  "password",       "db_password",
+        "user_password",  "dbpassword",     "pgpassword",     "passwd",
+        "database_url",
+    };
+    const prefixes = [_][]const u8{ "", "my", "app", "svc", "prod", "dev", "db", "aws", "gh", "x", "user", "client", "auth", "edge", "v2" };
+    const suffixes = [_][]const u8{ "", "1", "2", "id", "val", "raw", "hex", "hash", "v1", "v2", "data", "str", "out", "cfg", "key", "url", "prod", "new", "old" };
+    const seps = [_][]const u8{ "", "_", "-", "." };
+    const adjacent = [_][]const u8{ "detokenizer", "tokenizer", "secretary" };
+
+    var prng = std.Random.DefaultPrng.init(0x2026_6019);
+    const rng = prng.random();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+
+    var buf: [256]u8 = undefined;
+    var assign_buf: [256]u8 = undefined;
+
+    for (0..5_000) |iter| {
+        _ = arena.reset(.retain_capacity);
+        const alloc = arena.allocator();
+        const key = secret_keys[rng.uintLessThan(usize, secret_keys.len)];
+        const prefix = prefixes[rng.uintLessThan(usize, prefixes.len)];
+        const suffix = suffixes[rng.uintLessThan(usize, suffixes.len)];
+        const psep = if (prefix.len > 0) seps[rng.uintLessThan(usize, seps.len)] else "";
+        const ssep = if (suffix.len > 0) seps[rng.uintLessThan(usize, seps.len)] else "";
+        const adj_mode = rng.uintLessThan(u8, 3);
+        const adj = adjacent[rng.uintLessThan(usize, adjacent.len)];
+        const asep = seps[rng.uintLessThan(usize, seps.len)];
+
+        const slice = switch (adj_mode) {
+            0 => try std.mem.print(&buf, "{s}{s}{s}{s}{s}", .{ prefix, psep, key, ssep, suffix }),
+            1 => try std.mem.print(&buf, "{s}{s}{s}{s}{s}{s}{s}", .{ adj, asep, prefix, psep, key, ssep, suffix }),
+            else => try std.mem.print(&buf, "{s}{s}{s}{s}{s}{s}{s}", .{ prefix, psep, key, ssep, suffix, asep, adj }),
+        };
+        OldRule.randomizeCase(rng, slice);
+
+        if (OldRule.oldHasSecretKeyPart(slice)) {
+            std.testing.expect(hasSecretKeyPart(slice)) catch |err| {
+                std.debug.print("fuzz iter={d} exposed hasSecretKeyPart({s})\n", .{ iter, slice });
+                return err;
+            };
+        }
+        if (OldRule.oldIsSecretKey(slice)) {
+            std.testing.expect(isSecretKey(slice)) catch |err| {
+                std.debug.print("fuzz iter={d} exposed isSecretKey({s})\n", .{ iter, slice });
+                return err;
+            };
+        }
+
+        for (slice, 0..) |ch, idx| {
+            assign_buf[idx] = if (isAssignmentKeyChar(ch)) ch else '_';
+        }
+        const assign_key = assign_buf[0..slice.len];
+        if (OldRule.oldIsSecretKey(assign_key)) {
+            const line = try alloc.print("{s}=tok_test_D", .{assign_key});
+            const masked = try maskSecrets(alloc, line);
+            std.testing.expect(std.mem.find(u8, masked, "tok_test_D") == null) catch |err| {
+                std.debug.print("fuzz iter={d} maskSecrets leaked for {s}: {s}\n", .{ iter, assign_key, masked });
+                return err;
+            };
+        }
+    }
+
+    const benign_roots = [_][]const u8{
+        "detokenizer",
+        "tokenizer",
+        "tokenization",
+        "secretary",
+        "secretariat",
+        "secretion",
+        "secretory",
+    };
+    const benign_prefixes = [_][]const u8{ "", "bpe_", "fast_", "my_", "app_", "default_", "custom_", "v2_", "core-" };
+    const benign_suffixes = [_][]const u8{ "", "_config", "_path", "_name", "_dir", "_file", "_mode", "_state", "_list", "_map", "_model", "-config", "-path", ".py", ".json", ".txt", ".ts", "2", "Config", "Path", "Name", "File", "Mode" };
+
+    for (0..1_000) |iter| {
+        const root = benign_roots[rng.uintLessThan(usize, benign_roots.len)];
+        const prefix = benign_prefixes[rng.uintLessThan(usize, benign_prefixes.len)];
+        const suffix = benign_suffixes[rng.uintLessThan(usize, benign_suffixes.len)];
+        const upper_ok = suffix.len == 0 or !std.ascii.isAlphabetic(suffix[0]);
+        const case_mode = rng.uintLessThan(u8, if (upper_ok) 4 else 3);
+
+        var root_buf: [32]u8 = undefined;
+        @memcpy(root_buf[0..root.len], root);
+        const root_slice = root_buf[0..root.len];
+        switch (case_mode) {
+            0 => {},
+            1 => root_slice[0] = std.ascii.toUpper(root_slice[0]),
+            2 => if (std.mem.eql(u8, root, "detokenizer")) {
+                root_slice[2] = 'T';
+            },
+            else => _ = std.ascii.upperString(root_slice, root_slice),
+        }
+
+        const slice = try std.mem.print(&buf, "{s}{s}{s}", .{ prefix, root_slice, suffix });
+        if (case_mode == 3) _ = std.ascii.upperString(slice, slice);
+
+        std.testing.expect(!hasSecretKeyPart(slice)) catch |err| {
+            std.debug.print("benign fuzz iter={d} unexpected hasSecretKeyPart({s})\n", .{ iter, slice });
+            return err;
+        };
+        std.testing.expect(!isSecretKey(slice)) catch |err| {
+            std.debug.print("benign fuzz iter={d} unexpected isSecretKey({s})\n", .{ iter, slice });
+            return err;
+        };
+    }
 }
 
 fn isAssignmentKeyChar(c: u8) bool {

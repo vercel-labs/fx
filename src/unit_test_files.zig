@@ -103,7 +103,6 @@ test {
     _ = @import("core/agent/runtime/vision_executor.zig");
     _ = @import("core/agent/stream_provider.zig");
     _ = @import("core/agent/tool_preparation.zig");
-    _ = @import("core/agent/wait_card.zig");
     _ = @import("core/agent/worker_runtime.zig");
     _ = @import("core/agents/agent.zig");
     _ = @import("core/agents/agents.zig");
@@ -706,7 +705,6 @@ test {
     _ = @import("core/tooling/command_policy.zig");
     _ = @import("core/tooling/command_result_mapping.zig");
     _ = @import("core/tooling/control_names.zig");
-    _ = @import("core/tooling/edit_range.zig");
     _ = @import("core/tooling/file_mutation.zig");
     _ = @import("core/tooling/file_mutation_contract.zig");
     _ = @import("core/tooling/file_mutation_execution.zig");
@@ -908,7 +906,6 @@ test {
     _ = @import("ui/footer/surface_invalidation.zig");
     _ = @import("ui/footer/usage_presentation.zig");
     _ = @import("ui/footer/viewport.zig");
-    _ = @import("ui/footer/wait_card_ui.zig");
     _ = @import("ui/full_transcript_screen.zig");
     _ = @import("ui/input/native_clear_probe.zig");
     _ = @import("ui/input/runtime.zig");
@@ -917,7 +914,6 @@ test {
     _ = @import("ui/input/visual_layout.zig");
     _ = @import("ui/loop_timeout.zig");
     _ = @import("ui/render.zig");
-    _ = @import("ui/render_engine/activity_placement.zig");
     _ = @import("ui/render_engine/assistant_wrap.zig");
     _ = @import("ui/render_engine/build_checkpoint.zig");
     _ = @import("ui/render_engine/footer_layout.zig");
