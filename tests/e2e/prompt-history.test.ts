@@ -11,12 +11,16 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { FX_BIN } from "../evals/eval-helpers";
+import { rootSessionIds, savedText } from "./saved-sessions";
 import {
+  fakeGatewayFinalText,
   HELP_COMMAND_COUNT,
   FAKE_GATEWAY_MODEL,
   hasEmptyComposer,
   isComposerLine,
   lastComposerLine,
+  shellQuote,
   startDynamicFakeGateway,
   TmuxSession,
   tmuxAvailable,
@@ -85,11 +89,14 @@ async function disablePromptHistory(
 
 describe.skipIf(!tmuxAvailable())("prompt history", () => {
   let session: TmuxSession | null = null;
+  let secondSession: TmuxSession | null = null;
   let gateway: ReturnType<typeof startDynamicFakeGateway> | null = null;
 
   afterEach(async () => {
     await session?.kill();
     session = null;
+    await secondSession?.kill();
+    secondSession = null;
     gateway?.stop();
     gateway = null;
   });
@@ -395,5 +402,289 @@ describe.skipIf(!tmuxAvailable())("prompt history", () => {
       }
     },
     60_000,
+  );
+
+  serialTest(
+    "resuming a session recalls only that session's prompts and slash commands",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-prompt-history-session-resume-"));
+      try {
+        const home = join(root, "home");
+        const workspace = join(root, "workspace");
+        mkdirSync(home);
+        mkdirSync(workspace);
+        const workspaceRoot = realpathSync(workspace);
+        gateway = startDynamicFakeGateway((raw) => {
+          if (raw.includes("PROMPT_FROM_TAB_ONE")) return fakeGatewayFinalText("REPLY_FROM_TAB_ONE");
+          if (raw.includes("PROMPT_FROM_TAB_TWO")) return fakeGatewayFinalText("REPLY_FROM_TAB_TWO");
+          return fakeGatewayFinalText("UNEXPECTED_REPLY");
+        });
+
+        const baseEnv = (traceName: string) => ({
+          ...rejectedGatewayEnv(home, gateway!),
+          FX_AUTO_UPGRADE: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_SOUND: "0",
+          FX_TRACE_LOG: join(root, traceName),
+          FX_TRACE_SCOPES: "prompt_history,session,input",
+        });
+
+        session = await TmuxSession.create({
+          cwd: workspaceRoot,
+          env: baseEnv("tab1.trace"),
+        });
+        await session.waitForText("Run /help", TIMEOUT);
+
+        secondSession = await TmuxSession.create({
+          cwd: workspaceRoot,
+          env: baseEnv("tab2.trace"),
+        });
+        await secondSession.waitForText("Run /help", TIMEOUT);
+
+        await session.sendText("PROMPT_FROM_TAB_ONE");
+        await session.waitForReplyAndTurnEnd("REPLY_FROM_TAB_ONE", TIMEOUT);
+        await session.sendText("/help");
+        await session.waitForText(`Commands ${HELP_COMMAND_COUNT}`, TIMEOUT);
+        await session.sendKeys("Escape");
+        await session.waitForPane((pane) => !pane.includes("enter open") && hasEmptyComposer(pane), TIMEOUT);
+
+        await secondSession.sendText("PROMPT_FROM_TAB_TWO");
+        await secondSession.waitForReplyAndTurnEnd("REPLY_FROM_TAB_TWO", TIMEOUT);
+
+        // Live tab 1 recalls only its own history.
+        await session.sendKeys("Up");
+        let pane = await session.waitForPane(
+          (current) => currentComposerLine(current).includes("/help") || currentComposerLine(current).includes("PROMPT_FROM_TAB_TWO"),
+          TIMEOUT,
+        );
+        expect(currentComposerLine(pane)).toContain("/help");
+        await session.sendKeys("Up");
+        await session.sendKeys("Up");
+        pane = await session.waitForPane(
+          (current) => currentComposerLine(current).includes("PROMPT_FROM_TAB_ONE") || currentComposerLine(current).includes("PROMPT_FROM_TAB_TWO"),
+          TIMEOUT,
+        );
+        expect(currentComposerLine(pane)).toContain("PROMPT_FROM_TAB_ONE");
+        await session.sendKeys("C-u");
+        await session.waitForPane(hasEmptyComposer, TIMEOUT);
+
+        const ids = rootSessionIds(home);
+        const sessionOneId = ids.find((id) => savedText(home, id).includes("PROMPT_FROM_TAB_ONE"));
+        const sessionTwoId = ids.find((id) => savedText(home, id).includes("PROMPT_FROM_TAB_TWO"));
+        expect(sessionOneId).toBeDefined();
+        expect(sessionTwoId).toBeDefined();
+        expect(sessionOneId).not.toBe(sessionTwoId);
+
+        // Close tab 1 and resume it by ID while tab 2 stays open.
+        await session.kill();
+        session = null;
+
+        session = await TmuxSession.create({
+          cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(sessionOneId!)}`,
+          cwd: workspaceRoot,
+          env: baseEnv("tab1-resumed.trace"),
+        });
+        await session.waitForText("REPLY_FROM_TAB_ONE", TIMEOUT);
+        await session.waitForPane(hasEmptyComposer, TIMEOUT);
+
+        await session.sendKeys("Up");
+        pane = await session.waitForPane(
+          (current) =>
+            currentComposerLine(current).includes("/help") ||
+            currentComposerLine(current).includes("PROMPT_FROM_TAB_ONE") ||
+            currentComposerLine(current).includes("PROMPT_FROM_TAB_TWO"),
+          TIMEOUT,
+        );
+        expect(currentComposerLine(pane)).not.toContain("PROMPT_FROM_TAB_TWO");
+        expect(currentComposerLine(pane)).toContain("/help");
+
+        await session.sendKeys("Up");
+        await session.sendKeys("Up");
+        pane = await session.waitForPane(
+          (current) =>
+            currentComposerLine(current).includes("PROMPT_FROM_TAB_ONE") ||
+            currentComposerLine(current).includes("PROMPT_FROM_TAB_TWO"),
+          TIMEOUT,
+        );
+        expect(currentComposerLine(pane)).not.toContain("PROMPT_FROM_TAB_TWO");
+        expect(currentComposerLine(pane)).toContain("PROMPT_FROM_TAB_ONE");
+
+        // Pressing Up past the oldest entry keeps session 1's oldest prompt
+        // (verified deterministically by pressing End + Down back to /help).
+        await session.sendKeys("Up");
+        await session.sendKeys("Up");
+        await session.sendKeys("End");
+        await session.sendKeys("Down");
+        pane = await session.waitForPane(
+          (current) =>
+            currentComposerLine(current).includes("/help") ||
+            currentComposerLine(current).includes("PROMPT_FROM_TAB_TWO"),
+          TIMEOUT,
+        );
+        expect(currentComposerLine(pane)).toContain("/help");
+        expect(currentComposerLine(pane)).not.toContain("PROMPT_FROM_TAB_TWO");
+
+        const historyLines = readFileSync(join(home, ".fx", "history.jsonl"), "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line));
+        expect(historyLines).toContainEqual(expect.objectContaining({
+          workspace_root: workspaceRoot,
+          session_id: sessionOneId,
+          text: "PROMPT_FROM_TAB_ONE",
+        }));
+        expect(historyLines).toContainEqual(expect.objectContaining({
+          workspace_root: workspaceRoot,
+          session_id: sessionOneId,
+          text: "/help",
+        }));
+        expect(historyLines).toContainEqual(expect.objectContaining({
+          workspace_root: workspaceRoot,
+          session_id: sessionTwoId,
+          text: "PROMPT_FROM_TAB_TWO",
+        }));
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    90_000,
+  );
+
+  serialTest(
+    "/resume picker switches prompt history to the picked session",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-prompt-history-picker-resume-"));
+      try {
+        const home = join(root, "home");
+        const workspace = join(root, "workspace");
+        mkdirSync(home);
+        mkdirSync(workspace);
+        const workspaceRoot = realpathSync(workspace);
+        gateway = startDynamicFakeGateway((raw) => {
+          if (raw.includes("PICKER_PROMPT_ONE")) return fakeGatewayFinalText("PICKER_REPLY_ONE");
+          if (raw.includes("PICKER_PROMPT_TWO")) return fakeGatewayFinalText("PICKER_REPLY_TWO");
+          return fakeGatewayFinalText("UNEXPECTED_REPLY");
+        });
+
+        const baseEnv = (traceName: string) => ({
+          ...rejectedGatewayEnv(home, gateway!),
+          FX_AUTO_UPGRADE: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_SOUND: "0",
+          FX_TRACE_LOG: join(root, traceName),
+          FX_TRACE_SCOPES: "prompt_history,session,input",
+        });
+
+        session = await TmuxSession.create({ cwd: workspaceRoot, env: baseEnv("s1.trace") });
+        await session.waitForText("Run /help", TIMEOUT);
+        await session.sendText("PICKER_PROMPT_ONE");
+        await session.waitForReplyAndTurnEnd("PICKER_REPLY_ONE", TIMEOUT);
+        await session.kill();
+        session = null;
+
+        session = await TmuxSession.create({ cwd: workspaceRoot, env: baseEnv("s2.trace") });
+        await session.waitForText("Run /help", TIMEOUT);
+        await session.sendText("PICKER_PROMPT_TWO");
+        await session.waitForReplyAndTurnEnd("PICKER_REPLY_TWO", TIMEOUT);
+
+        await session.sendText("/resume");
+        await session.waitForText("PICKER_PROMPT_ONE", TIMEOUT);
+        await session.sendKeys("Enter");
+        await session.waitForText("PICKER_REPLY_ONE", TIMEOUT);
+        await session.waitForPane(hasEmptyComposer, TIMEOUT);
+
+        await session.sendKeys("Up");
+        const pane = await session.waitForPane(
+          (current) =>
+            currentComposerLine(current).includes("PICKER_PROMPT_ONE") ||
+            currentComposerLine(current).includes("PICKER_PROMPT_TWO") ||
+            currentComposerLine(current).includes("/resume"),
+          TIMEOUT,
+        );
+        expect(currentComposerLine(pane)).toContain("PICKER_PROMPT_ONE");
+        expect(currentComposerLine(pane)).not.toContain("PICKER_PROMPT_TWO");
+        expect(currentComposerLine(pane)).not.toContain("/resume");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    90_000,
+  );
+
+  serialTest(
+    "resuming a legacy session without session_id entries falls back to its saved user turns",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-prompt-history-legacy-resume-"));
+      try {
+        const home = join(root, "home");
+        const workspace = join(root, "workspace");
+        mkdirSync(home);
+        mkdirSync(workspace);
+        const workspaceRoot = realpathSync(workspace);
+        gateway = startDynamicFakeGateway((raw) => {
+          if (raw.includes("LEGACY_PROMPT_ONE")) return fakeGatewayFinalText("LEGACY_REPLY_ONE");
+          if (raw.includes("LEGACY_PROMPT_TWO")) return fakeGatewayFinalText("LEGACY_REPLY_TWO");
+          return fakeGatewayFinalText("UNEXPECTED_REPLY");
+        });
+
+        const baseEnv = (traceName: string) => ({
+          ...rejectedGatewayEnv(home, gateway!),
+          FX_AUTO_UPGRADE: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_SOUND: "0",
+          FX_TRACE_LOG: join(root, traceName),
+          FX_TRACE_SCOPES: "prompt_history,session,input",
+        });
+
+        session = await TmuxSession.create({ cwd: workspaceRoot, env: baseEnv("legacy1.trace") });
+        await session.waitForText("Run /help", TIMEOUT);
+        await session.sendText("LEGACY_PROMPT_ONE");
+        await session.waitForReplyAndTurnEnd("LEGACY_REPLY_ONE", TIMEOUT);
+        await session.kill();
+        session = null;
+
+        session = await TmuxSession.create({ cwd: workspaceRoot, env: baseEnv("legacy2.trace") });
+        await session.waitForText("Run /help", TIMEOUT);
+        await session.sendText("LEGACY_PROMPT_TWO");
+        await session.waitForReplyAndTurnEnd("LEGACY_REPLY_TWO", TIMEOUT);
+        await session.kill();
+        session = null;
+
+        const ids = rootSessionIds(home);
+        const sessionOneId = ids.find((id) => savedText(home, id).includes("LEGACY_PROMPT_ONE"));
+        expect(sessionOneId).toBeDefined();
+
+        // Replace history.jsonl with legacy 4-field records (no session_id).
+        writeFileSync(
+          join(home, ".fx", "history.jsonl"),
+          [
+            JSON.stringify({ schema_version: 1, timestamp_ms: 1, workspace_root: workspaceRoot, text: "LEGACY_PROMPT_ONE" }),
+            JSON.stringify({ schema_version: 1, timestamp_ms: 2, workspace_root: workspaceRoot, text: "LEGACY_PROMPT_TWO" }),
+          ].join("\n") + "\n",
+          { mode: 0o600 },
+        );
+
+        session = await TmuxSession.create({
+          cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(sessionOneId!)}`,
+          cwd: workspaceRoot,
+          env: baseEnv("legacy1-resumed.trace"),
+        });
+        await session.waitForText("LEGACY_REPLY_ONE", TIMEOUT);
+        await session.waitForPane(hasEmptyComposer, TIMEOUT);
+
+        await session.sendKeys("Up");
+        const pane = await session.waitForPane(
+          (current) =>
+            currentComposerLine(current).includes("LEGACY_PROMPT_ONE") ||
+            currentComposerLine(current).includes("LEGACY_PROMPT_TWO"),
+          TIMEOUT,
+        );
+        expect(currentComposerLine(pane)).toContain("LEGACY_PROMPT_ONE");
+        expect(currentComposerLine(pane)).not.toContain("LEGACY_PROMPT_TWO");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    90_000,
   );
 });

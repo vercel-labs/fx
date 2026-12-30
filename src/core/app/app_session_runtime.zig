@@ -2626,6 +2626,9 @@ pub fn Runtime(comptime App: type) type {
             };
             loaded_owned = false;
             loaded = undefined;
+            if (agent.session_persistence.js_host_session) |*owner| {
+                syncResumedPromptHistory(app, agent, owner.state.id, owner.state.history);
+            }
             if (agent.session_persistence.launch_choices.any()) commitJsHostSnapshot(app, agent, "preferences", .keep);
             try app.commitStartupResumeReplayAnchor();
             if (resend) {
@@ -3216,6 +3219,7 @@ pub fn Runtime(comptime App: type) type {
             }
             enableSessionStores(app, agent);
             syncTranscriptArchiveAvailable(app, agent);
+            syncResumedPromptHistory(app, agent, v2.id(), resumed.state.history);
             noteInterruptedRequest(agent, v2);
             if (comptime runtime_profile.allows(App, .durable_sessions)) {
                 try schedulePendingAcceptedInputsRestore(agent, v2);
@@ -3489,6 +3493,7 @@ pub fn Runtime(comptime App: type) type {
             try hydrateResumedSession(app, agent, resumed.state, &display, notice, resume_model);
             enableSessionStores(app, agent);
             syncTranscriptArchiveAvailable(app, agent);
+            syncResumedPromptHistory(app, agent, v2.id(), resumed.state.history);
             // A fork is a new session: it continues nothing on its own.
             if (notice != .fork) {
                 noteInterruptedRequest(agent, v2);
@@ -3496,6 +3501,48 @@ pub fn Runtime(comptime App: type) type {
                     try schedulePendingAcceptedInputsRestore(agent, v2);
                 }
             }
+        }
+
+        fn isVisibleOnScreen(app: *const App, agent: *const AppAgent) bool {
+            if (comptime @hasField(App, "agent_on_screen") and @hasField(App, "main_agent")) {
+                const visible: *const AppAgent = if (app.agent_on_screen) |child| &child.agent else &app.main_agent;
+                return visible == agent;
+            }
+            return true;
+        }
+
+        /// Replaces composer recall with the resumed session's own prompts and
+        /// slash commands (backfilling earlier saved user turns when needed).
+        noinline fn syncResumedPromptHistory(
+            app: *App,
+            agent: *AppAgent,
+            session_id: []const u8,
+            history: []const types.HistoryTurn,
+        ) void {
+            if (comptime !@hasField(App, "prompt_history") or !@hasField(App, "input_runtime")) return;
+            if (!isVisibleOnScreen(app, agent)) return;
+            app_input_runtime.Runtime(App).loadAndInstallSessionPromptHistory(
+                app,
+                session_id,
+                history,
+            ) catch |err| {
+                app.prompt_history.writes_available = false;
+                debug_trace.logf(
+                    "prompt_history",
+                    "session resume load failed err={t}",
+                    .{err},
+                );
+                app_input_runtime.Runtime(App).installSessionTurnsFallback(
+                    app,
+                    history,
+                ) catch |fallback_err| {
+                    debug_trace.logf(
+                        "prompt_history",
+                        "session resume fallback failed err={t}",
+                        .{fallback_err},
+                    );
+                };
+            };
         }
 
         fn schedulePendingAcceptedInputsRestore(agent: *AppAgent, v2: *session_adapter.Session) !void {

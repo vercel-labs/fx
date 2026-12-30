@@ -653,7 +653,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             };
             // Only a prompt the worker took is in the history, as for the held prompts (`admitHeldPrompts`).
             if (pending.draft.prompt.len > 0 and pending.draft.images.len == 0) {
-                recordAcceptedInput(app, pending.draft.prompt);
+                recordAcceptedInput(app, agent, pending.draft.prompt);
             }
             if (!pending.markQueued()) {
                 debug_trace.eventf(
@@ -716,7 +716,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                     writeHeldPromptsNotSentNotice(app, not_sent.len, err);
                     return;
                 };
-                if (draft.prompt.len > 0 and draft.images.len == 0) recordAcceptedInput(app, draft.prompt);
+                if (draft.prompt.len > 0 and draft.images.len == 0) recordAcceptedInput(app, agent, draft.prompt);
                 // The worker's copy names the same image snapshot files, which are its own now.
                 draft.deinit(app.alloc);
             }
@@ -1437,7 +1437,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                 }
             }
             if (admission == .enqueued and !has_images_for_submit and visual_text.text.len > 0) {
-                recordAcceptedInput(app, visual_text.text);
+                recordAcceptedInput(app, agents.screenAgentOf(app), visual_text.text);
             }
             discard_extracted = false;
             releasePendingImages(app, agents.screenAgentOf(app));
@@ -1697,6 +1697,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             };
             recordAcceptedSlashCommandHistory(
                 app,
+                agents.screenAgentOf(app),
                 max_prompt_history,
                 command_copy,
             );
@@ -2036,12 +2037,20 @@ pub fn SubmitRuntime(comptime App: type) type {
             }
         }
 
-        fn recordAcceptedInput(app: *App, text: []const u8) void {
+        fn activeSessionIdForHistory(agent: *AppAgent) ?[]const u8 {
+            if (comptime !@hasField(AppAgent, "session_persistence")) return null;
+            const Persistence = @FieldType(AppAgent, "session_persistence");
+            if (comptime !@hasField(Persistence, "v2") or !@hasField(Persistence, "js_host_session")) return null;
+            return app_session_runtime.Runtime(App).activeSessionId(agent);
+        }
+
+        fn recordAcceptedInput(app: *App, agent: *AppAgent, text: []const u8) void {
             if (comptime !@hasField(App, "prompt_history")) return;
             if (!app.prompt_history.recordAccepted(
                 app.alloc,
                 io_mod.milliTimestamp(),
                 app.workspace_root,
+                activeSessionIdForHistory(agent),
                 text,
             )) return;
             const err = app.prompt_history.lastAppendError() orelse
@@ -2092,6 +2101,7 @@ pub fn SubmitRuntime(comptime App: type) type {
 
         fn recordAcceptedSlashCommandHistory(
             app: *App,
+            agent: *AppAgent,
             max_prompt_history: usize,
             command: []const u8,
         ) void {
@@ -2104,7 +2114,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                 &.{},
                 &.{},
             );
-            recordAcceptedInput(app, command);
+            recordAcceptedInput(app, agent, command);
         }
 
         fn recordComposerHistory(
@@ -3000,7 +3010,7 @@ const PendingLifecycleFake = struct {
     prompt_history: struct {
         accepted: std.ArrayList([]u8) = .empty,
 
-        fn recordAccepted(self: *@This(), alloc: std.mem.Allocator, _: i64, _: []const u8, text: []const u8) bool {
+        fn recordAccepted(self: *@This(), alloc: std.mem.Allocator, _: i64, _: []const u8, _: ?[]const u8, text: []const u8) bool {
             const copy = alloc.dupe(u8, text) catch return true;
             self.accepted.append(alloc, copy) catch {
                 alloc.free(copy);

@@ -22,6 +22,7 @@ const private_file_permissions = std.Io.File.Permissions.fromMode(0o600);
 
 pub const LoadedPromptHistoryEntry = struct {
     text: []u8,
+    timestamp_ms: i64 = 0,
 };
 
 pub const AppendOutcome = enum {
@@ -32,13 +33,20 @@ pub const AppendOutcome = enum {
     compaction_indeterminate,
 };
 
+const Scope = union(enum) {
+    workspace: []const u8,
+    session: []const u8,
+};
+
 const ParsedRecord = struct {
     timestamp_ms: i64,
     workspace_root: []u8,
+    session_id: ?[]u8 = null,
     text: []u8,
 
     fn deinit(self: *ParsedRecord, alloc: Allocator) void {
         alloc.free(self.workspace_root);
+        if (self.session_id) |id| alloc.free(id);
         alloc.free(self.text);
         self.* = undefined;
     }
@@ -107,10 +115,12 @@ pub const Store = struct {
         alloc: Allocator,
         timestamp_ms: i64,
         workspace_root: []const u8,
+        session_id: ?[]const u8,
         text: []const u8,
     ) !AppendOutcome {
         try validateWorkspaceRoot(workspace_root);
-        const line = try serializeRecord(alloc, timestamp_ms, workspace_root, text);
+        if (session_id) |id| try validateSessionId(id);
+        const line = try serializeRecord(alloc, timestamp_ms, workspace_root, session_id, text);
         defer alloc.free(line);
         if (line.len > max_record_bytes) return .record_too_large;
 
@@ -129,9 +139,13 @@ pub const Store = struct {
         try repairIncompleteTail(file);
 
         const boundary = try file.length(io_mod.getIo());
+        const dedup_scope: Scope = if (session_id) |id|
+            .{ .session = id }
+        else
+            .{ .workspace = workspace_root };
         const latest = try self.loadRecentAtBoundary(
             alloc,
-            workspace_root,
+            dedup_scope,
             1,
             boundary,
         );
@@ -160,13 +174,32 @@ pub const Store = struct {
         limit: usize,
     ) ![]LoadedPromptHistoryEntry {
         try validateWorkspaceRoot(workspace_root);
+        return self.loadRecentForScope(alloc, .{ .workspace = workspace_root }, limit);
+    }
+
+    pub fn loadRecentForSession(
+        self: *Store,
+        alloc: Allocator,
+        session_id: []const u8,
+        limit: usize,
+    ) ![]LoadedPromptHistoryEntry {
+        try validateSessionId(session_id);
+        return self.loadRecentForScope(alloc, .{ .session = session_id }, limit);
+    }
+
+    noinline fn loadRecentForScope(
+        self: *Store,
+        alloc: Allocator,
+        scope: Scope,
+        limit: usize,
+    ) ![]LoadedPromptHistoryEntry {
         try self.resolveIndeterminate();
         if (limit == 0) return alloc.alloc(LoadedPromptHistoryEntry, 0);
         var file = (try self.openHistory(false, false)) orelse
             return alloc.alloc(LoadedPromptHistoryEntry, 0);
         defer file.close(io_mod.getIo());
         const boundary = try file.length(io_mod.getIo());
-        return self.loadRecentFromFile(alloc, file, workspace_root, limit, boundary);
+        return self.loadRecentFromFile(alloc, file, scope, limit, boundary);
     }
 
     pub fn clearWorkspace(
@@ -366,7 +399,7 @@ pub const Store = struct {
     fn loadRecentAtBoundary(
         self: *Store,
         alloc: Allocator,
-        workspace_root: []const u8,
+        scope: Scope,
         limit: usize,
         boundary: u64,
     ) ![]LoadedPromptHistoryEntry {
@@ -376,7 +409,7 @@ pub const Store = struct {
         return self.loadRecentFromFile(
             alloc,
             file,
-            workspace_root,
+            scope,
             limit,
             boundary,
         );
@@ -386,7 +419,7 @@ pub const Store = struct {
         self: *Store,
         alloc: Allocator,
         file: std.Io.File,
-        workspace_root: []const u8,
+        scope: Scope,
         limit: usize,
         requested_boundary: u64,
     ) ![]LoadedPromptHistoryEntry {
@@ -445,7 +478,7 @@ pub const Store = struct {
                         piece,
                         &pending,
                         pending_oversized,
-                        workspace_root,
+                        scope,
                         limit,
                         &entries,
                     );
@@ -475,7 +508,7 @@ pub const Store = struct {
             try processCompleteLine(
                 alloc,
                 pending.items,
-                workspace_root,
+                scope,
                 &entries,
             );
         }
@@ -504,7 +537,7 @@ pub const Store = struct {
     ) ![]LoadedPromptHistoryEntry {
         return self.loadRecentAtBoundary(
             alloc,
-            workspace_root,
+            .{ .workspace = workspace_root },
             limit,
             boundary,
         );
@@ -589,10 +622,22 @@ fn validateWorkspaceRoot(workspace_root: []const u8) !void {
     }
 }
 
+fn validateSessionId(session_id: []const u8) !void {
+    if (session_id.len == 0 or session_id.len > 255 or session_id[0] == '.') {
+        return error.InvalidDurableField;
+    }
+    for (session_id) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '_' and c != '-') {
+            return error.InvalidDurableField;
+        }
+    }
+}
+
 fn serializeRecord(
     alloc: Allocator,
     timestamp_ms: i64,
     workspace_root: []const u8,
+    session_id: ?[]const u8,
     text: []const u8,
 ) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -601,6 +646,10 @@ fn serializeRecord(
     try fmt_rt.print(&out.writer, "{d}", .{timestamp_ms});
     try out.writer.writeAll(",\"workspace_root\":");
     try text_utils.writeJsonCompact(workspace_root, &out.writer);
+    if (session_id) |id| {
+        try out.writer.writeAll(",\"session_id\":");
+        try text_utils.writeJsonCompact(id, &out.writer);
+    }
     try out.writer.writeAll(",\"text\":");
     try session_codec.writeDurableBytes(&out.writer, text);
     try out.writer.writeAll("}\n");
@@ -617,7 +666,11 @@ fn parseRecord(alloc: Allocator, line: []const u8) !ParsedRecord {
         .{ .allocate = .alloc_if_needed },
     );
     defer parsed.deinit();
-    if (parsed.value != .object or parsed.value.object.count() != 4) {
+    if (parsed.value != .object) {
+        return error.InvalidPromptHistoryRecord;
+    }
+    const field_count = parsed.value.object.count();
+    if (field_count != 4 and field_count != 5) {
         return error.InvalidPromptHistoryRecord;
     }
     const schema = parsed.value.object.get("schema_version") orelse
@@ -628,12 +681,23 @@ fn parseRecord(alloc: Allocator, line: []const u8) !ParsedRecord {
         return error.InvalidPromptHistoryRecord;
     const text = parsed.value.object.get("text") orelse
         return error.InvalidPromptHistoryRecord;
+    const session_val = parsed.value.object.get("session_id");
+    if ((field_count == 5) != (session_val != null)) {
+        return error.InvalidPromptHistoryRecord;
+    }
     if (schema != .integer or schema.integer != 1 or
         timestamp != .integer or workspace != .string)
     {
         return error.InvalidPromptHistoryRecord;
     }
     try validateWorkspaceRoot(workspace.string);
+    var owned_session: ?[]u8 = null;
+    errdefer if (owned_session) |id| alloc.free(id);
+    if (session_val) |val| {
+        if (val != .string) return error.InvalidPromptHistoryRecord;
+        validateSessionId(val.string) catch return error.InvalidPromptHistoryRecord;
+        owned_session = try alloc.dupe(u8, val.string);
+    }
     const owned_workspace = try alloc.dupe(u8, workspace.string);
     errdefer alloc.free(owned_workspace);
     const owned_text = session_codec.parseDurableBytes(alloc, text) catch
@@ -641,6 +705,7 @@ fn parseRecord(alloc: Allocator, line: []const u8) !ParsedRecord {
     return .{
         .timestamp_ms = timestamp.integer,
         .workspace_root = owned_workspace,
+        .session_id = owned_session,
         .text = owned_text,
     };
 }
@@ -650,7 +715,7 @@ fn processReverseLine(
     piece: []const u8,
     pending: *std.ArrayList(u8),
     pending_oversized: bool,
-    workspace_root: []const u8,
+    scope: Scope,
     limit: usize,
     entries: *collections.List(LoadedPromptHistoryEntry),
 ) !void {
@@ -658,25 +723,29 @@ fn processReverseLine(
     if (piece.len + pending.items.len + 1 > max_record_bytes) return;
     if (pending.items.len == 0) {
         if (piece.len == 0) return;
-        return processCompleteLine(alloc, piece, workspace_root, entries);
+        return processCompleteLine(alloc, piece, scope, entries);
     }
     const line = try alloc.alloc(u8, piece.len + pending.items.len);
     defer alloc.free(line);
     @memcpy(line[0..piece.len], piece);
     @memcpy(line[piece.len..], pending.items);
-    try processCompleteLine(alloc, line, workspace_root, entries);
+    try processCompleteLine(alloc, line, scope, entries);
 }
 
 fn processCompleteLine(
     alloc: Allocator,
     line: []const u8,
-    workspace_root: []const u8,
+    scope: Scope,
     entries: *collections.List(LoadedPromptHistoryEntry),
 ) !void {
     if (line.len + 1 > max_record_bytes) return;
-    // Most lines belong to other workspaces; skip them before the full parse,
-    // which costs far more and runs before the first frame.
-    if (!mayBelongToWorkspace(line, workspace_root)) return;
+    // Most lines belong to other workspaces or sessions; skip them before the
+    // full parse, which costs far more and runs before the first frame.
+    const may_match = switch (scope) {
+        .workspace => |workspace_root| mayBelongToWorkspace(line, workspace_root),
+        .session => |session_id| mayBelongToSession(line, session_id),
+    };
+    if (!may_match) return;
     var record = parseRecord(alloc, line) catch |err| {
         debug_trace.logf(
             "prompt_history",
@@ -685,13 +754,25 @@ fn processCompleteLine(
         );
         return;
     };
-    if (!std.mem.eql(u8, record.workspace_root, workspace_root)) {
+    const matched = switch (scope) {
+        .workspace => |workspace_root| std.mem.eql(u8, record.workspace_root, workspace_root),
+        .session => |session_id| record.session_id != null and std.mem.eql(u8, record.session_id.?, session_id),
+    };
+    if (!matched) {
+        record.deinit(alloc);
+        return;
+    }
+    // Scanning newest-to-oldest: collapse consecutive identical prompts
+    // (for example, two sessions in the same workspace both ending in /quit).
+    if (entries.items.len > 0 and std.mem.eql(u8, entries.items[entries.items.len - 1].text, record.text)) {
         record.deinit(alloc);
         return;
     }
     const text = record.text;
+    const timestamp_ms = record.timestamp_ms;
     alloc.free(record.workspace_root);
-    entries.append(alloc, .{ .text = text }) catch |err| {
+    if (record.session_id) |id| alloc.free(id);
+    entries.append(alloc, .{ .text = text, .timestamp_ms = timestamp_ms }) catch |err| {
         alloc.free(text);
         return err;
     };
@@ -704,21 +785,43 @@ fn processCompleteLine(
 /// as an escaped value or a key written with spaces, goes to the full parse,
 /// which decides the line as before.
 fn mayBelongToWorkspace(line: []const u8, workspace_root: []const u8) bool {
-    const key = "\"workspace_root\":\"";
+    return mayBelongToJsonStringField(line, "\"workspace_root\"", "\"workspace_root\":\"", workspace_root, false);
+}
+
+/// False only when `line` can't be a record for `session_id`. Also skips
+/// legacy 4-field lines that carry no `session_id` key at all.
+fn mayBelongToSession(line: []const u8, session_id: []const u8) bool {
+    return mayBelongToJsonStringField(line, "\"session_id\"", "\"session_id\":\"", session_id, true);
+}
+
+fn mayBelongToJsonStringField(
+    line: []const u8,
+    field_name: []const u8,
+    key: []const u8,
+    expected: []const u8,
+    require_key: bool,
+) bool {
     var found = false;
     var i: usize = 0;
     // Hopping between quotes is a vector scan; a substring search costs
     // more than the lines it skips.
     while (std.mem.findScalarPos(u8, line, i, '"')) |quote| {
         i = quote + 1;
-        if (!std.mem.startsWith(u8, line[quote..], key)) continue;
+        if (quote > 0 and line[quote - 1] == '\\') continue;
+        if (!std.mem.startsWith(u8, line[quote..], field_name)) continue;
+        if (!std.mem.startsWith(u8, line[quote..], key)) {
+            // A key written with spaces around `:` (or non-string value) falls
+            // through to the full parse, including when it follows a compact key.
+            return true;
+        }
         found = true;
         const start = quote + key.len;
         const end = std.mem.findAnyPos(u8, line, start, "\"\\") orelse return true;
-        if (line[end] == '\\' or std.mem.eql(u8, line[start..end], workspace_root)) return true;
+        if (line[end] == '\\' or std.mem.eql(u8, line[start..end], expected)) return true;
         i = end + 1;
     }
-    return !found;
+    if (std.mem.find(u8, line, "\\u") != null) return true;
+    return if (require_key) false else !found;
 }
 
 fn repairIncompleteTail(file: std.Io.File) !void {
@@ -844,6 +947,7 @@ fn compactRecords(
             alloc,
             record.timestamp_ms,
             record.workspace_root,
+            record.session_id,
             record.text,
         );
         if (canonical.len > max_record_bytes) {
@@ -895,6 +999,7 @@ fn filterOtherWorkspaceRecords(
             alloc,
             record.timestamp_ms,
             record.workspace_root,
+            record.session_id,
             record.text,
         );
         defer alloc.free(canonical);
@@ -968,9 +1073,9 @@ test "reverse load filters workspace bounds results and preserves chronology" {
         defer alloc.free(text);
         try std.testing.expectEqual(
             AppendOutcome.appended,
-            try store.append(alloc, @intCast(index), "/tmp/workspace-a", text),
+            try store.append(alloc, @intCast(index), "/tmp/workspace-a", null, text),
         );
-        _ = try store.append(alloc, @intCast(index), "/tmp/workspace-b", "other");
+        _ = try store.append(alloc, @intCast(index), "/tmp/workspace-b", null, "other");
     }
 
     const all = try store.loadRecentForWorkspace(alloc, "/tmp/workspace-a", 200);
@@ -1116,9 +1221,9 @@ test "reverse load excludes records appended after captured boundary" {
 
     var store = try Store.initFromHome(alloc, home);
     defer store.deinit(alloc);
-    _ = try store.append(alloc, 1, "/tmp/workspace", "before");
+    _ = try store.append(alloc, 1, "/tmp/workspace", null, "before");
     const boundary = try store.historyLengthForTest();
-    _ = try store.append(alloc, 2, "/tmp/workspace", "after");
+    _ = try store.append(alloc, 2, "/tmp/workspace", null, "after");
 
     const entries = try store.loadRecentAtBoundaryForTest(
         alloc,
@@ -1142,11 +1247,11 @@ test "invalid utf8 prompt bytes round trip and suppress exact decoded duplicate"
     defer store.deinit(alloc);
     try std.testing.expectEqual(
         AppendOutcome.appended,
-        try store.append(alloc, 1, "/tmp/workspace", &invalid),
+        try store.append(alloc, 1, "/tmp/workspace", null, &invalid),
     );
     try std.testing.expectEqual(
         AppendOutcome.duplicate,
-        try store.append(alloc, 2, "/tmp/workspace", &invalid),
+        try store.append(alloc, 2, "/tmp/workspace", null, &invalid),
     );
 
     const entries = try store.loadRecentForWorkspace(alloc, "/tmp/workspace", 100);
@@ -1169,7 +1274,7 @@ test "oversized prompt history record is skipped without creating durable state"
     defer store.deinit(alloc);
     try std.testing.expectEqual(
         AppendOutcome.record_too_large,
-        try store.append(alloc, 1, "/tmp/workspace", oversized),
+        try store.append(alloc, 1, "/tmp/workspace", null, oversized),
     );
 
     const fx_path = try profile_paths.rootDir(alloc, home);
@@ -1205,7 +1310,7 @@ test "compaction retains newest one thousand valid records within one mebibyte" 
     defer store.deinit(alloc);
     try std.testing.expectEqual(
         AppendOutcome.appended,
-        try store.append(alloc, 2000, "/tmp/workspace", "newest"),
+        try store.append(alloc, 2000, "/tmp/workspace", null, "newest"),
     );
     const retained_count = try store.validRecordCountForTest();
     try std.testing.expect(retained_count > 0);
@@ -1243,7 +1348,7 @@ test "compaction failure after append reports stale while keeping appended recor
 
     try std.testing.expectEqual(
         AppendOutcome.compaction_stale,
-        try store.append(alloc, 10, "/tmp/workspace", "committed"),
+        try store.append(alloc, 10, "/tmp/workspace", null, "committed"),
     );
     const entries = try store.loadRecentForWorkspace(alloc, "/tmp/workspace", 100);
     defer freeLoadedEntries(alloc, entries);
@@ -1259,10 +1364,10 @@ test "workspace clear preserves other workspaces and chronological order" {
 
     var store = try Store.initFromHome(alloc, home);
     defer store.deinit(alloc);
-    _ = try store.append(alloc, 1, "/tmp/a", "a-1");
-    _ = try store.append(alloc, 2, "/tmp/b", "b-1");
-    _ = try store.append(alloc, 3, "/tmp/a", "a-2");
-    _ = try store.append(alloc, 4, "/tmp/b", "b-2");
+    _ = try store.append(alloc, 1, "/tmp/a", null, "a-1");
+    _ = try store.append(alloc, 2, "/tmp/b", null, "b-1");
+    _ = try store.append(alloc, 3, "/tmp/a", null, "a-2");
+    _ = try store.append(alloc, 4, "/tmp/b", null, "b-2");
 
     try store.clearWorkspace(alloc, "/tmp/a");
 
@@ -1315,13 +1420,13 @@ test "history writes fail closed when lock is busy or unsupported" {
     });
     try std.testing.expectError(
         error.PromptHistoryLockBusy,
-        store.append(alloc, 1, "/tmp/workspace", "busy"),
+        store.append(alloc, 1, "/tmp/workspace", null, "busy"),
     );
 
     store.setLockOpsForTest(.{ .try_lock = unsupported });
     try std.testing.expectError(
         error.PromptHistoryLockUnsupported,
-        store.append(alloc, 2, "/tmp/workspace", "unsupported"),
+        store.append(alloc, 2, "/tmp/workspace", null, "unsupported"),
     );
 }
 
@@ -1334,8 +1439,8 @@ test "indeterminate clear preserves complete primary and next operation reopens 
 
     var store = try Store.initFromHome(alloc, home);
     defer store.deinit(alloc);
-    _ = try store.append(alloc, 1, "/tmp/a", "a");
-    _ = try store.append(alloc, 2, "/tmp/b", "b");
+    _ = try store.append(alloc, 1, "/tmp/a", null, "a");
+    _ = try store.append(alloc, 2, "/tmp/b", null, "b");
     store.failClearAfterRenameForTest();
 
     try std.testing.expectError(
@@ -1345,7 +1450,7 @@ test "indeterminate clear preserves complete primary and next operation reopens 
     store.clearFailureControlsForTest();
     try std.testing.expectEqual(
         AppendOutcome.appended,
-        try store.append(alloc, 3, "/tmp/b", "after"),
+        try store.append(alloc, 3, "/tmp/b", null, "after"),
     );
     const entries = try store.loadRecentForWorkspace(alloc, "/tmp/b", 100);
     defer freeLoadedEntries(alloc, entries);
@@ -1361,7 +1466,7 @@ test "indeterminate reopen rejects an incomplete current primary" {
 
     var store = try Store.initFromHome(alloc, home);
     defer store.deinit(alloc);
-    _ = try store.append(alloc, 1, "/tmp/workspace", "before");
+    _ = try store.append(alloc, 1, "/tmp/workspace", null, "before");
     store.failClearAfterRenameForTest();
     try std.testing.expectError(
         error.PromptHistoryCommitIndeterminate,
@@ -1372,7 +1477,7 @@ test "indeterminate reopen rejects an incomplete current primary" {
 
     try std.testing.expectError(
         error.PromptHistoryWriteFailed,
-        store.append(alloc, 2, "/tmp/workspace", "after"),
+        store.append(alloc, 2, "/tmp/workspace", null, "after"),
     );
 }
 
@@ -1385,7 +1490,7 @@ test "indeterminate read rejects an incomplete current primary" {
 
     var store = try Store.initFromHome(alloc, home);
     defer store.deinit(alloc);
-    _ = try store.append(alloc, 1, "/tmp/workspace", "before");
+    _ = try store.append(alloc, 1, "/tmp/workspace", null, "before");
     store.failClearAfterRenameForTest();
     try std.testing.expectError(
         error.PromptHistoryCommitIndeterminate,
@@ -1430,7 +1535,7 @@ test "first append creates only private prompt history layout and reports layout
 
     var store = try Store.initFromHome(alloc, home);
     defer store.deinit(alloc);
-    _ = try store.append(alloc, 1, "/tmp/workspace", "first");
+    _ = try store.append(alloc, 1, "/tmp/workspace", null, "first");
 
     const fx_path = try profile_paths.rootDir(alloc, home);
     defer alloc.free(fx_path);
@@ -1465,12 +1570,12 @@ test "first append creates only private prompt history layout and reports layout
     failed.failLayoutCreationForTest();
     try std.testing.expectError(
         error.DurableLayoutFailed,
-        failed.append(alloc, 1, "/tmp/workspace", "nope"),
+        failed.append(alloc, 1, "/tmp/workspace", null, "nope"),
     );
     failed.failPrivateModeForTest();
     try std.testing.expectError(
         error.PrivateStatePermissionsUnsupported,
-        failed.append(alloc, 1, "/tmp/workspace", "nope"),
+        failed.append(alloc, 1, "/tmp/workspace", null, "nope"),
     );
 
     var sync_tmp = std.testing.tmpDir(.{});
@@ -1482,7 +1587,7 @@ test "first append creates only private prompt history layout and reports layout
     sync_failed.failHistoryParentSyncForTest();
     try std.testing.expectError(
         error.DurableLayoutFailed,
-        sync_failed.append(alloc, 1, "/tmp/workspace", "nope"),
+        sync_failed.append(alloc, 1, "/tmp/workspace", null, "nope"),
     );
 }
 
@@ -1533,4 +1638,174 @@ test "symlinked durable home is rejected before prompt history reads or writes" 
     defer alloc.free(home);
 
     try std.testing.expectError(error.DurablePathUnsafe, Store.initFromHome(alloc, home));
+}
+
+test "session load isolates interleaved sessions in the same workspace and scopes duplicate suppression per session" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var store = try Store.initFromHome(alloc, home);
+    defer store.deinit(alloc);
+
+    try std.testing.expectEqual(AppendOutcome.appended, try store.append(alloc, 1, "/tmp/ws", "sess-a", "prompt A"));
+    try std.testing.expectEqual(AppendOutcome.appended, try store.append(alloc, 2, "/tmp/ws", "sess-b", "prompt B"));
+    // Sending the same text in session B that session A sent is not suppressed;
+    // repeating within session A still is.
+    try std.testing.expectEqual(AppendOutcome.appended, try store.append(alloc, 3, "/tmp/ws", "sess-b", "shared"));
+    try std.testing.expectEqual(AppendOutcome.appended, try store.append(alloc, 4, "/tmp/ws", "sess-a", "shared"));
+    try std.testing.expectEqual(AppendOutcome.duplicate, try store.append(alloc, 5, "/tmp/ws", "sess-a", "shared"));
+    try std.testing.expectEqual(AppendOutcome.appended, try store.append(alloc, 6, "/tmp/ws", "sess-a", "/help"));
+
+    const a_entries = try store.loadRecentForSession(alloc, "sess-a", 100);
+    defer freeLoadedEntries(alloc, a_entries);
+    try expectTexts(a_entries, &.{ "prompt A", "shared", "/help" });
+    try std.testing.expectEqual(@as(i64, 1), a_entries[0].timestamp_ms);
+    try std.testing.expectEqual(@as(i64, 6), a_entries[2].timestamp_ms);
+
+    const b_entries = try store.loadRecentForSession(alloc, "sess-b", 100);
+    defer freeLoadedEntries(alloc, b_entries);
+    try expectTexts(b_entries, &.{ "prompt B", "shared" });
+
+    // Workspace load still sees entries across sessions and collapses adjacent
+    // identical texts written by different sessions.
+    const ws_entries = try store.loadRecentForWorkspace(alloc, "/tmp/ws", 100);
+    defer freeLoadedEntries(alloc, ws_entries);
+    try expectTexts(ws_entries, &.{ "prompt A", "prompt B", "shared", "/help" });
+
+    // Legacy 4-field lines belong to the workspace, never to a session query.
+    try std.testing.expectEqual(AppendOutcome.appended, try store.append(alloc, 7, "/tmp/ws", null, "legacy"));
+    const a_after_legacy = try store.loadRecentForSession(alloc, "sess-a", 100);
+    defer freeLoadedEntries(alloc, a_after_legacy);
+    try expectTexts(a_after_legacy, &.{ "prompt A", "shared", "/help" });
+}
+
+test "compaction and workspace clear preserve session_id on retained records" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var store = try Store.initFromHome(alloc, home);
+    defer store.deinit(alloc);
+    _ = try store.append(alloc, 1, "/tmp/ws-drop", "sess-drop", "gone");
+    _ = try store.append(alloc, 2, "/tmp/ws-keep", "sess-keep", "stays-1");
+    _ = try store.append(alloc, 3, "/tmp/ws-keep", "sess-keep", "stays-2");
+
+    try store.clearWorkspace(alloc, "/tmp/ws-drop");
+
+    const after_clear = try store.loadRecentForSession(alloc, "sess-keep", 100);
+    defer freeLoadedEntries(alloc, after_clear);
+    try expectTexts(after_clear, &.{ "stays-1", "stays-2" });
+
+    // Trigger compaction with >1 MiB of filler and confirm session_id survives.
+    var fixture: std.ArrayList(u8) = .empty;
+    defer fixture.deinit(alloc);
+    const filler = text_utils.repeat("x", 1024);
+    for (0..1005) |index| {
+        const line = try serializeRecord(alloc, @intCast(index), "/tmp/ws-keep", "sess-other", filler);
+        defer alloc.free(line);
+        try fixture.appendSlice(alloc, line);
+    }
+    const kept_line = try serializeRecord(alloc, 2000, "/tmp/ws-keep", "sess-keep", "survives-compaction");
+    defer alloc.free(kept_line);
+    try fixture.appendSlice(alloc, kept_line);
+    try writeFixture(home, fixture.items);
+
+    try std.testing.expectEqual(
+        AppendOutcome.appended,
+        try store.append(alloc, 2001, "/tmp/ws-keep", "sess-keep", "after-compaction"),
+    );
+    const after_compact = try store.loadRecentForSession(alloc, "sess-keep", 100);
+    defer freeLoadedEntries(alloc, after_compact);
+    try expectTexts(after_compact, &.{ "survives-compaction", "after-compaction" });
+}
+
+test "session_id validation rejects unsafe ids and session prefilter skips non-matching lines" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var store = try Store.initFromHome(alloc, home);
+    defer store.deinit(alloc);
+    for ([_][]const u8{ "", ".hidden", "../escape", "bad/id", "has space" }) |bad_id| {
+        try std.testing.expectError(
+            error.InvalidDurableField,
+            store.append(alloc, 1, "/tmp/ws", bad_id, "x"),
+        );
+        try std.testing.expectError(
+            error.InvalidDurableField,
+            store.loadRecentForSession(alloc, bad_id, 10),
+        );
+    }
+
+    try std.testing.expect(mayBelongToSession("{\"schema_version\":1,\"timestamp_ms\":1,\"workspace_root\":\"/tmp/a\",\"session_id\":\"sess-1\",\"text\":\"x\"}", "sess-1"));
+    try std.testing.expect(!mayBelongToSession("{\"schema_version\":1,\"timestamp_ms\":1,\"workspace_root\":\"/tmp/a\",\"session_id\":\"sess-2\",\"text\":\"x\"}", "sess-1"));
+    try std.testing.expect(!mayBelongToSession("{\"schema_version\":1,\"timestamp_ms\":1,\"workspace_root\":\"/tmp/a\",\"text\":\"legacy\"}", "sess-1"));
+    try std.testing.expect(!mayBelongToSession("{\"schema_version\":1,\"timestamp_ms\":1,\"workspace_root\":\"/tmp/a\",\"text\":\"\\\"session_id\\\":\\\"sess-1\\\"\"}", "sess-1"));
+    try std.testing.expect(mayBelongToSession("{\"schema_version\":1,\"timestamp_ms\":1,\"workspace_root\":\"/tmp/a\",\"session_id\" : \"sess-1\",\"text\":\"x\"}", "sess-1"));
+    try std.testing.expect(mayBelongToSession("{\"schema_version\":1,\"timestamp_ms\":1,\"workspace_root\":\"/tmp/a\",\"session_id\":\"sess-2\",\"session_id\" : \"sess-1\",\"text\":\"x\"}", "sess-1"));
+    try std.testing.expect(mayBelongToSession("{\"schema_version\":1,\"timestamp_ms\":1,\"workspace_root\":\"/tmp/a\",\"session\\u005fid\":\"sess-1\",\"text\":\"x\"}", "sess-1"));
+}
+
+const prompt_history_record_buffer_bytes = 4096;
+
+fn fuzzPromptHistoryRecord(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buffer: [prompt_history_record_buffer_bytes]u8 = undefined;
+    const line = buffer[0..@intCast(smith.slice(&buffer))];
+    const alloc = std.testing.allocator;
+    var record = parseRecord(alloc, line) catch return;
+    defer record.deinit(alloc);
+
+    // Every valid record must pass its fast-path prefilter and round-trip.
+    try std.testing.expect(mayBelongToWorkspace(line, record.workspace_root));
+    if (record.session_id) |id| {
+        try std.testing.expect(mayBelongToSession(line, id));
+    }
+    const serialized = try serializeRecord(
+        alloc,
+        record.timestamp_ms,
+        record.workspace_root,
+        record.session_id,
+        record.text,
+    );
+    defer alloc.free(serialized);
+    try std.testing.expect(serialized.len > 0 and serialized[serialized.len - 1] == '\n');
+    var reparsed = try parseRecord(alloc, serialized[0 .. serialized.len - 1]);
+    defer reparsed.deinit(alloc);
+    try std.testing.expectEqual(record.timestamp_ms, reparsed.timestamp_ms);
+    try std.testing.expectEqualStrings(record.workspace_root, reparsed.workspace_root);
+    if (record.session_id) |id| {
+        try std.testing.expect(reparsed.session_id != null);
+        try std.testing.expectEqualStrings(id, reparsed.session_id.?);
+    } else {
+        try std.testing.expect(reparsed.session_id == null);
+    }
+    try std.testing.expectEqualSlices(u8, record.text, reparsed.text);
+}
+
+test "a prompt history record decodes or is refused on fuzzed bytes, and what decodes writes back the same" {
+    try std.testing.fuzz({}, fuzzPromptHistoryRecord, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "{\"schema_version\":1,\"timestamp_ms\":1,\"workspace_root\":\"/Users/example/ws\",\"text\":\"hello\"}",
+            "{\"schema_version\":1,\"timestamp_ms\":2,\"workspace_root\":\"/Users/example/ws\",\"session_id\":\"abc123_X-9\",\"text\":\"/help\"}",
+            "{\"schema_version\":1,\"timestamp_ms\":3,\"workspace_root\":\"\\/Users\\/example\\/ws\",\"session_id\":\"s1\",\"text\":{\"utf8\":false,\"bytes\":[255,0,254]}}",
+            "{\"schema_version\":1, \"timestamp_ms\":4, \"workspace_root\" : \"/Users/example/ws\", \"session_id\" : \"s1\", \"text\":\"spaced\"}",
+            "{\"schema_version\":1,\"timestamp_ms\":5,\"workspace_root\":\"/Users/example/ws\",\"session_id\":\"../bad\",\"text\":\"x\"}",
+            "{\"schema_version\":1,\"timestamp_ms\":6,\"workspace_root\":\"/Users/example/ws\",\"extra\":\"nope\",\"text\":\"x\"}",
+            "{\"schema_version\":2,\"timestamp_ms\":7,\"workspace_root\":\"/Users/example/ws\",\"text\":\"x\"}",
+            "{\"schema_version\":1,\"timestamp_ms\":8,\"workspace_root\":\"relative\",\"text\":\"x\"}",
+            "\xff\x00{",
+            "[]",
+        }) ++ @import("fuzz_corpus").prompt_history_record.*),
+    });
+}
+
+test "the prompt_history_record fuzz target's saved inputs fit its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").prompt_history_record, prompt_history_record_buffer_bytes);
 }
