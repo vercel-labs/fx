@@ -1979,6 +1979,12 @@
       "module": "fx",
       "test": "typing_gate_enter_guard enforces single-Enter drop and gesture state invariants on fuzzed events",
       "iterations": 200000
+    },
+    {
+      "name": "tty_output_clean",
+      "module": "fx",
+      "test": "tty_output_clean preserves control-byte and tail invariants on fuzzed bytes",
+      "iterations": 200000
     }
   ]
 }
