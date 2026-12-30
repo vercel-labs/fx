@@ -1562,14 +1562,14 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       // The turn's last records may still be in flight; count them first.
       await journalSettled();
       // A save begun before close() finishes; close() waits for it.
-      if (activeTurn) return;
+      if (activeTurn || closing || handedOff || journalFailure) return;
       if (bytesSinceCheckpoint === 0 || (!force && bytesSinceCheckpoint < checkpointAfterBytes)) return;
       const response = await request("libfx/snapshot", { sessionId, checkpointMeta });
       const id = response?.snapshotAttachment;
       if (!Number.isSafeInteger(id) || id <= 0) return;
       const bytes = runtime.takeAttachment?.(id);
       // The core took it after every event this agent stored, and no later.
-      if (!(bytes instanceof Uint8Array) || response.atSeq !== appendedSeq) return;
+      if (!(bytes instanceof Uint8Array) || response.atSeq !== appendedSeq || activeTurn || closing || handedOff || journalFailure) return;
       const through = journalHead;
       const covered = bytesSinceCheckpoint;
       await persistence.saveCheckpoint({ through, data: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) });
@@ -2062,7 +2062,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       // Resolves once every record the session started has landed: a
       // turn's result does not wait for its last ones.
       settled() {
-        return journal ? journalSettled() : Promise.resolve();
+        return journal ? journalSettled().then(() => checkpointing) : Promise.resolve();
       },
       // Saves a checkpoint now, at a turn's end or where it yielded, whatever
       // has accumulated since the last; resolves once it is stored or skipped.
@@ -2281,8 +2281,12 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       id: rawTurn.id ?? null,
       cancel(cancelOptions) { rawTurn.cancel(cancelOptions); },
       steer(input, id) {
-        if (id !== undefined && !validTurnId(id)) throw new TypeError(`steer id must be ${turnIdRule}`);
-        return rawTurn.steer(normalizeSteeringInput(input), id);
+        try {
+          if (id !== undefined && !validTurnId(id)) throw new TypeError(`steer id must be ${turnIdRule}`);
+          return rawTurn.steer(normalizeSteeringInput(input), id);
+        } catch (error) {
+          return Promise.reject(error);
+        }
       },
       withdraw(id) { return rawTurn.withdraw(id); },
       yield() { return rawTurn.yield(); },

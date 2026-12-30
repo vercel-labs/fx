@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const image_data = @import("../images/image_data.zig");
@@ -3977,7 +3978,10 @@ fn parseUserTurn(alloc: Allocator, value: std.json.Value, sources: ImageSources)
         errdefer mem_utils.free(alloc, path);
         const media_type = try parseRequiredDurableBytes(alloc, image, "media_type");
         errdefer mem_utils.free(alloc, media_type);
-        const snapshot_path = try parseOptionalDurableBytes(
+        const snapshot_path: ?[]u8 = if (comptime build_options.libfx_kernel) blk: {
+            if ((image.get("snapshot_path") orelse .null) != .null) return error.InvalidSessionFormat;
+            break :blk null;
+        } else try parseOptionalDurableBytes(
             alloc,
             image.get("snapshot_path") orelse .null,
         );
@@ -8425,6 +8429,21 @@ test "a dropped image parses only as a name without bytes" {
         var invalid = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
         defer invalid.deinit();
         try std.testing.expectError(error.InvalidSessionFormat, parseUserTurn(alloc, invalid.value, .{}));
+    }
+}
+
+test "parseUserTurn snapshot_path follows libfx_kernel build option" {
+    const alloc = std.testing.allocator;
+    const digest = text_utils.repeat("b", image_name_len);
+    const json = "{\"text\":\"[Image #1]\",\"images\":[{\"id\":1,\"path\":\"inline://image-1\",\"media_type\":\"image/png\",\"snapshot_path\":\"/Users/example/snap.bin\",\"snapshot_sha256\":\"" ++ digest ++ "\"}]}";
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+    defer parsed.deinit();
+    if (comptime build_options.libfx_kernel) {
+        try std.testing.expectError(error.InvalidSessionFormat, parseUserTurn(alloc, parsed.value, .{}));
+    } else {
+        const user = try parseUserTurn(alloc, parsed.value, .{});
+        defer types.freeUserTurn(alloc, user);
+        try std.testing.expectEqualStrings("/Users/example/snap.bin", user.images[0].snapshot_path.?);
     }
 }
 

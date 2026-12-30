@@ -358,4 +358,56 @@ IdRetention IdRetention-WorkerWrites NoBlankTurn -deadlock
 IdRetention IdRetention-OlderTakesHeld NothingLost -deadlock
 IdRetention IdRetention-OlderFromOrder RemembersTaken -deadlock
 VERDICTS
+
+# TerminalEntryFence.tla: fencing of `failed`, `ended`, and `stopped` log
+# entries in sdk/durable.js across all-new workers, saved 0.0.21 logs (where
+# `a` is omitted), and mixed-version rolling upgrades. Compares Option A
+# (AdvanceHead = TRUE: terminal entries advance `head`) and Option B
+# (AdvanceHead = FALSE: terminal entries are fenced against `head` without
+# advancing it). Option B (NoAdvance) preserves head agreement and handoff
+# with 0.0.21 workers during a rolling upgrade, whereas Option A breaks both
+# (Mixed-Advance, Mixed-Advance-Handoff). NoAdvance-EarlyClaim records the
+# tradeoff of Option B: a concurrent claim using a pre-terminal read still
+# wins because `head` did not move. Each planted defect must break its rule:
+# UnchainedWrite omits `a` on new writes, DropLegacy rejects legacy entries,
+# and LegacyAdvancesHead lets legacy entries advance `head`. The log stops
+# growing at initLen + MaxExtra, so deadlock is not checked.
+echo "== TerminalEntryFence"
+# Every TerminalEntryFence check runs: this script's arguments are not config names.
+# shellcheck disable=SC2119
+tlc_verdicts <<'VERDICTS' || status=1
+TerminalEntryFence TerminalEntryFence-NoAdvance - -deadlock
+TerminalEntryFence TerminalEntryFence-LegacyLog-NoAdvance - -deadlock
+TerminalEntryFence TerminalEntryFence-Mixed-NoAdvance - -deadlock
+TerminalEntryFence TerminalEntryFence-Advance - -deadlock
+TerminalEntryFence TerminalEntryFence-LegacyLog-Advance - -deadlock
+TerminalEntryFence TerminalEntryFence-NoAdvance-EarlyClaim ClaimSeesPrecedingTerminal -deadlock
+TerminalEntryFence TerminalEntryFence-Mixed-Advance OldAndNewAgreeOnHead -deadlock
+TerminalEntryFence TerminalEntryFence-Mixed-Advance-Handoff OldAndNewCanHandOff -deadlock
+TerminalEntryFence TerminalEntryFence-UnchainedWrite NoStaleNewWorkerKillsLiveTurn -deadlock
+TerminalEntryFence TerminalEntryFence-DropLegacy LegacyEntriesPreserved -deadlock
+TerminalEntryFence TerminalEntryFence-LegacyAdvancesHead ChainedAfterLegacyPreserved -deadlock
+VERDICTS
+
+# CheckpointFence.tla: fencing and scoping durable-session checkpoints without
+# advancing the chain head, so seed and legacy checkpoints stay readable and
+# older and newer workers coexist. CheckpointFence checks an out-of-band store
+# (where stale checkpoints may land and must be skipped), InBand an in-band
+# store (where they are refused before landing), and Mixed a rolling upgrade
+# with one older and one newer worker. Each planted defect must break its rule.
+# A run ends with nothing left to do, so deadlock is not checked.
+echo "== CheckpointFence"
+# Every CheckpointFence check runs: this script's arguments are not config names.
+# shellcheck disable=SC2119
+tlc_verdicts <<'VERDICTS' || status=1
+CheckpointFence CheckpointFence - -deadlock
+CheckpointFence CheckpointFence-InBand - -deadlock
+CheckpointFence CheckpointFence-Mixed - -deadlock
+CheckpointFence CheckpointFence-UnfencedCheckpoint StaleCheckpointIgnored -deadlock
+CheckpointFence CheckpointFence-FoldPastThrough OpenTurnContextPreserved -deadlock
+CheckpointFence CheckpointFence-MutableHolder CheckpointHolderMatchesEpoch -deadlock
+CheckpointFence CheckpointFence-AllowRewind CheckpointThroughMonotonic -deadlock
+CheckpointFence CheckpointFence-DropLegacyCheckpoint LegacyAndSeedPreserved -deadlock
+CheckpointFence CheckpointFence-SkipRecheckAfterSnapshot NoCheckpointAfterHandoffOrFailure -deadlock
+VERDICTS
 exit "$status"
