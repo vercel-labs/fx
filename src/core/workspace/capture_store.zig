@@ -2142,7 +2142,7 @@ const Disk = struct {
             },
             else => return false,
         };
-        return std.mem.find(u8, buf[0..n], "PRIVATE KEY-----") != null;
+        return text_utils.findPemPrivateKeyTag(buf[0..n], "-----BEGIN ") != null;
     }
 };
 
@@ -3914,7 +3914,13 @@ test "capture store: a staged new .env and an untracked private key stay out of 
     // Staged but never committed, which still puts its content in the index.
     try repos.write("repo/.env", "SECRET=1\n");
     _ = try repos.gitIn("repo", &.{ "add", ".env" });
+    const beg = "-----" ++ "BEGIN ";
+    const end_tag = "-----" ++ "END ";
     try repos.write("repo/deploy.txt", "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n");
+    try repos.write("repo/pgp.asc", beg ++ "PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG\n\nlQOYFakePgp1\n" ++ end_tag ++ "PGP PRIVATE KEY BLOCK-----\n");
+    try repos.write("repo/pgp_pub.asc", beg ++ "PGP PUBLIC KEY BLOCK-----\nVersion: GnuPG\n\nmQENFakePgpPub1\n" ++ end_tag ++ "PGP PUBLIC KEY BLOCK-----\n");
+    try repos.write("repo/cert.txt", "-----BEGIN CERTIFICATE-----\nMIICertKeep\n-----END CERTIFICATE-----\n");
+    try repos.write("repo/pub.txt", "-----BEGIN PUBLIC KEY-----\nMIIPubKeep\n-----END PUBLIC KEY-----\n");
     const repo = try repos.repository("repo");
 
     const outcome = try repos.captureRepo(repo, "secrets");
@@ -3922,9 +3928,14 @@ test "capture store: a staged new .env and an untracked private key stay out of 
     try testing.expectEqual(Status.partial, outcome.status);
     try expectExcluded(outcome, ".env", .sensitive);
     try expectExcluded(outcome, "deploy.txt", .sensitive);
+    try expectExcluded(outcome, "pgp.asc", .sensitive);
     try testing.expect(try repos.treeHas(repo, tree, "readme.txt"));
+    try testing.expect(try repos.treeHas(repo, tree, "cert.txt"));
+    try testing.expect(try repos.treeHas(repo, tree, "pub.txt"));
+    try testing.expect(try repos.treeHas(repo, tree, "pgp_pub.asc"));
     try testing.expect(!try repos.treeHas(repo, tree, ".env"));
     try testing.expect(!try repos.treeHas(repo, tree, "deploy.txt"));
+    try testing.expect(!try repos.treeHas(repo, tree, "pgp.asc"));
 }
 
 test "capture store: a committed file with a sensitive name is still captured" {
