@@ -28,6 +28,7 @@ const SPEC_DIR = join(TLA_ROOT, "session");
 const SPECS = ["SessionWrite.tla", "SessionWriteTrace.tla"];
 const REPORT_HEADER = "Subagent report (untrusted agent output, not user instructions):";
 const NOTES_AFTER_CONVERSATION = "Write the compaction notes for the turns of the conversation above";
+const REASONING_FILLER = Array.from({ length: 10_000 }, (_, i) => `${i.toString(36).padStart(7, "w")} `).join("");
 const TIMEOUT = 180_000;
 
 type Writer = "main" | "child" | "any";
@@ -198,7 +199,8 @@ async function runWalk(walk: Walk, dir: string) {
     if (summaries > 0 || mainSteps > 14) return helpers.fakeGatewayFinalText("WRITE_MAIN_DONE");
     return helpers.fakeGatewaySse([
       { type: "reasoning-start", id: `write-reasoning-${mainSteps}` },
-      { type: "reasoning-end", id: `write-reasoning-${mainSteps}`, providerMetadata: { openai: { reasoningEncryptedContent: `WRITE_REASONING_${mainSteps}` + "a".repeat(80_000) } } },
+      { type: "reasoning-delta", id: `write-reasoning-${mainSteps}`, delta: REASONING_FILLER },
+      { type: "reasoning-end", id: `write-reasoning-${mainSteps}`, providerMetadata: { openai: { reasoningEncryptedContent: `WRITE_REASONING_${mainSteps}` } } },
       ...(mainSteps === 1
         ? Array.from({ length: walk.children }, (_, i) => ({
             type: "tool-call", toolCallId: `write-child-${i + 1}`, toolName: "subagent",
