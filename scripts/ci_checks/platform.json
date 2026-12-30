@@ -448,6 +448,7 @@
         "src/core/workspace/network_metrics.zig",
         "src/core/workspace/tool_call_metrics.zig",
         "src/core/workspace/tool_files.zig",
+        "src/gateway/anthropic_messages_protocol.zig",
         "src/gateway/chat_completions_protocol.zig",
         "src/gateway/client.zig",
         "src/gateway/gateway_charge.zig",
@@ -652,6 +653,19 @@
         "zig-test": "agents_menu_selection"
       },
       "why": "Fuzz target agents_menu_selection covering src/main.zig."
+    },
+    "fuzz:anthropic_messages_stream": {
+      "covers": [
+        "src/gateway/anthropic_messages_protocol.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/anthropic_messages_stream/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "anthropic_messages_stream"
+      },
+      "why": "Fuzz target anthropic_messages_stream covering src/gateway/anthropic_messages_protocol.zig."
     },
     "fuzz:ask_questions_text": {
       "covers": [
