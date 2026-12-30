@@ -8492,6 +8492,252 @@ test "a cancel only the pulse reads, after a resumed turn checks its images, end
     }
 }
 
+fn jsonDoubleEncodedInner(alloc: Allocator, value: []const u8) ![]u8 {
+    var once: std.Io.Writer.Allocating = .init(alloc);
+    defer once.deinit();
+    try text_utils.writeJsonCompact(value, &once.writer);
+    var twice: std.Io.Writer.Allocating = .init(alloc);
+    defer twice.deinit();
+    try text_utils.writeJsonCompact(once.written(), &twice.writer);
+    const full = twice.written();
+    return alloc.dupe(u8, full[1 .. full.len - 1]);
+}
+
+test "resumed turn skips snapshot verification only for sourceRef-only prompt images" {
+    const alloc = std.testing.allocator;
+    const native_images = model_capabilities.Capabilities{
+        .image_input_support = .native,
+        .context_window = 1_000_000,
+    };
+    const ok_completions = [_]FakeCompletion{.{ .content = "resumed ok" }};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const missing_path = try std.Io.Dir.path.join(alloc, &.{ root, "missing-snapshot.bin" });
+    defer alloc.free(missing_path);
+
+    // 1. sourceRef-only prompt image resumes and emits host recovery guidance.
+    {
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.default_model_capabilities = native_images;
+        var gateway = FakeGateway.init(alloc, &ok_completions);
+        defer gateway.deinit();
+        var fixture = PromptFixture{};
+        var images = [_]types.ImageAttachment{.{
+            .id = 1,
+            .path = @constCast("inline://image-1"),
+            .media_type = @constCast("image/png"),
+            .source_ref = @constCast("host:img1"),
+        }};
+        var job = fixture.job();
+        job.prompt = @constCast("[Image #1]");
+        job.images = &images;
+        job.authorized_image_catalog = &images;
+        var checkpoint = resumedCheckpoint(job, "", .none);
+        checkpoint.user.images = &images;
+        job.resumed.checkpoint = checkpoint;
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+        try expectBodyNotContains(&gateway, 0, "\"type\":\"file\"");
+        try expectBodyContains(&gateway, 0, "only a host source reference was supplied");
+        try expectBodyContains(&gateway, 0, "host:img1");
+        try expectBodyContains(&gateway, 0, "host-provided tool");
+        try std.testing.expectEqualStrings("resumed ok", hooks.history_assistant_text.?);
+    }
+
+    // 2. Missing snapshot without source_ref, or source_ref paired with any
+    //    local path, blob, inline_data, or digest, must still be verified.
+    var valid_digest: [64]u8 = undefined;
+    const valid_inline = earlierRunImage(&valid_digest);
+    var wrong_digest: [64]u8 = @splat('f');
+    const failure_cases = [_]struct {
+        label: []const u8,
+        image: types.ImageAttachment,
+        expected: anyerror,
+    }{
+        .{
+            .label = "no source_ref and no snapshot",
+            .image = .{ .id = 1, .path = @constCast("inline://image-1"), .media_type = @constCast("image/png") },
+            .expected = error.MissingImageSnapshot,
+        },
+        .{
+            .label = "source_ref with missing snapshot_path and digest",
+            .image = .{
+                .id = 1,
+                .path = @constCast("inline://image-1"),
+                .media_type = @constCast("image/png"),
+                .snapshot_path = missing_path,
+                .snapshot_sha256 = &valid_digest,
+                .source_ref = @constCast("host:img1"),
+            },
+            .expected = error.MissingImageSnapshot,
+        },
+        .{
+            .label = "source_ref with missing snapshot_path and null digest",
+            .image = .{
+                .id = 1,
+                .path = @constCast("inline://image-1"),
+                .media_type = @constCast("image/png"),
+                .snapshot_path = missing_path,
+                .source_ref = @constCast("host:img1"),
+            },
+            .expected = error.MissingImageSnapshot,
+        },
+        .{
+            .label = "source_ref with digest only (dropped)",
+            .image = .{
+                .id = 1,
+                .path = @constCast("inline://image-1"),
+                .media_type = @constCast("image/png"),
+                .snapshot_sha256 = &valid_digest,
+                .source_ref = @constCast("host:img1"),
+            },
+            .expected = error.MissingImageSnapshot,
+        },
+        .{
+            .label = "source_ref with missing blob_path and digest",
+            .image = .{
+                .id = 1,
+                .path = @constCast("inline://image-1"),
+                .media_type = @constCast("image/png"),
+                .blob_path = missing_path,
+                .snapshot_sha256 = &valid_digest,
+                .source_ref = @constCast("host:img1"),
+            },
+            .expected = error.MissingImageSnapshot,
+        },
+        .{
+            .label = "source_ref with inline_data and wrong digest",
+            .image = .{
+                .id = 1,
+                .path = @constCast("inline://image-1"),
+                .media_type = @constCast("image/png"),
+                .inline_data = valid_inline.inline_data,
+                .snapshot_sha256 = &wrong_digest,
+                .source_ref = @constCast("host:img1"),
+            },
+            .expected = error.ImageSnapshotCorrupt,
+        },
+        .{
+            .label = "source_ref with inline_data and null digest",
+            .image = .{
+                .id = 1,
+                .path = @constCast("inline://image-1"),
+                .media_type = @constCast("image/png"),
+                .inline_data = valid_inline.inline_data,
+                .source_ref = @constCast("host:img1"),
+            },
+            .expected = error.MissingImageSnapshot,
+        },
+    };
+    for (failure_cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.label});
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.default_model_capabilities = native_images;
+        var gateway = FakeGateway.init(alloc, &ok_completions);
+        defer gateway.deinit();
+        var fixture = PromptFixture{};
+        var images = [_]types.ImageAttachment{case.image};
+        var job = fixture.job();
+        job.prompt = @constCast("[Image #1]");
+        job.images = &images;
+        job.authorized_image_catalog = &images;
+        var checkpoint = resumedCheckpoint(job, "", .none);
+        checkpoint.user.images = &images;
+        job.resumed.checkpoint = checkpoint;
+
+        try std.testing.expectError(case.expected, runFakePrompt(&gateway, &hooks, fixture.config(), job));
+        try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
+    }
+
+    // 3. Mixed sourceRef-only and corrupt inline image still rejects the corrupt inline image.
+    {
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.default_model_capabilities = native_images;
+        var gateway = FakeGateway.init(alloc, &ok_completions);
+        defer gateway.deinit();
+        var fixture = PromptFixture{};
+        var images = [_]types.ImageAttachment{
+            .{ .id = 1, .path = @constCast("inline://image-1"), .media_type = @constCast("image/png"), .source_ref = @constCast("host:img1") },
+            .{ .id = 2, .path = @constCast("inline://image-2"), .media_type = @constCast("image/png"), .inline_data = valid_inline.inline_data, .snapshot_sha256 = &wrong_digest, .source_ref = @constCast("host:img2") },
+        };
+        var job = fixture.job();
+        job.prompt = @constCast("[Image #1]\n[Image #2]");
+        job.images = &images;
+        job.authorized_image_catalog = &images;
+        var checkpoint = resumedCheckpoint(job, "", .none);
+        checkpoint.user.images = &images;
+        job.resumed.checkpoint = checkpoint;
+
+        try std.testing.expectError(error.ImageSnapshotCorrupt, runFakePrompt(&gateway, &hooks, fixture.config(), job));
+        try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
+    }
+
+    // 4. Fixed-seed fuzz loop of valid source_ref strings.
+    var prng: std.Random.DefaultPrng = .init(0x5eed1234);
+    const rng = prng.random();
+    const boundary_512: [512]u8 = @splat('x');
+    const fixed_refs = [_][]const u8{
+        "a",
+        &boundary_512,
+        "host:\"quoted\"\\slash/[bracket]",
+        "uploads:caf\xc3\xa9/\xe7\x94\xbb\xe5\x83\x8f.png",
+    };
+    const tokens = [_][]const u8{
+        "a", "Z", "0", ":", "/", "-", "_", ".", " ", "\"", "\\", "[", "]", "?", "=", "&", "\xc3\xa9", "\xe4\xb8\xad",
+    };
+    var buf: [512]u8 = undefined;
+    for (0..fixed_refs.len + 20) |idx| {
+        const ref: []const u8 = if (idx < fixed_refs.len) fixed_refs[idx] else blk: {
+            const target = rng.intRangeAtMost(usize, 1, buf.len);
+            var len: usize = 0;
+            while (len < target) {
+                const tok = tokens[rng.uintLessThan(usize, tokens.len)];
+                if (len + tok.len > buf.len) break;
+                @memcpy(buf[len .. len + tok.len], tok);
+                len += tok.len;
+            }
+            if (len == 0) {
+                buf[0] = 'x';
+                len = 1;
+            }
+            break :blk buf[0..len];
+        };
+        errdefer std.debug.print("failed fuzz idx={d} len={d}\n", .{ idx, ref.len });
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.default_model_capabilities = native_images;
+        var gateway = FakeGateway.init(alloc, &ok_completions);
+        defer gateway.deinit();
+        var fixture = PromptFixture{};
+        var images = [_]types.ImageAttachment{.{
+            .id = 1,
+            .path = @constCast("inline://image-1"),
+            .media_type = @constCast("image/png"),
+            .source_ref = @constCast(ref),
+        }};
+        var job = fixture.job();
+        job.prompt = @constCast("[Image #1]");
+        job.images = &images;
+        job.authorized_image_catalog = &images;
+        var checkpoint = resumedCheckpoint(job, "", .none);
+        checkpoint.user.images = &images;
+        job.resumed.checkpoint = checkpoint;
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+        try expectBodyNotContains(&gateway, 0, "\"type\":\"file\"");
+        const needle = try jsonDoubleEncodedInner(alloc, ref);
+        defer alloc.free(needle);
+        try expectBodyContains(&gateway, 0, needle);
+    }
+}
+
 test "a cancel as a resumed turn's first step starts keeps the text its earlier run wrote" {
     const alloc = std.testing.allocator;
     var hooks = FakeAgentRuntimeDeps.init(alloc);
