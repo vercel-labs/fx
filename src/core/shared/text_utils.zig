@@ -1339,6 +1339,7 @@ fn writeMaskedSecrets(
     var written: usize = 0;
     var modified = false;
     while (spans.next()) |span| {
+        if (std.mem.eql(u8, text[span.prefix_end .. span.prefix_end + span.value_len], redaction_marker)) continue;
         modified = true;
         if (values) |collected| try collected.putSpan(arena, text, span);
         try writer.writeAll(text[written..span.prefix_end]);
@@ -3475,6 +3476,7 @@ noinline fn maskSecretsCutShortWith(
     var written: usize = 0;
     var modified = false;
     while (spans.next()) |span| {
+        if (std.mem.eql(u8, text[span.prefix_end .. span.prefix_end + span.value_len], redaction_marker)) continue;
         modified = true;
         if (values) |collected| try collected.putSpan(arena, text, span);
         try writer.appendUnmasked(arena, written, span.prefix_end);
@@ -10836,4 +10838,73 @@ test "writeJsonCompact matches std.json.Stringify.value across string and value 
     );
     defer parsed.deinit();
     try expectSame(alloc, parsed.value);
+}
+
+test "secret assignment masking skips closed or unquoted redaction marker without joined-word bypass" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+
+    const Helper = struct {
+        fn runBoth(a: std.mem.Allocator, arena: *std.heap.ArenaAllocator, input: []const u8, expect_event: bool, hidden_inline: ?[]const u8, hidden_tool: ?[]const u8) !void {
+            for (0..2) |pass| {
+                _ = arena.reset(.retain_capacity);
+                var trace = try debug_trace.TestTraceFile.start(a, "assign-marker.log", "core");
+                defer trace.deinit(a);
+                const masked = if (pass == 0)
+                    try maskSecrets(arena.allocator(), input)
+                else
+                    try maskSecretsCutShort(arena.allocator(), input);
+                const log = try trace.finish(a, 64 * 1024);
+                defer a.free(log);
+                errdefer std.debug.print("pass={d} input={s} masked={s} log={s}\n", .{ pass, input, masked, log });
+                if (expect_event) {
+                    try std.testing.expect(std.mem.find(u8, log, "secret_redacted_v1") != null);
+                } else {
+                    try std.testing.expect(std.mem.find(u8, log, "secret_redacted_v1") == null);
+                    try std.testing.expectEqualStrings(input, masked);
+                }
+                if (hidden_inline) |needle| try std.testing.expect(std.mem.find(u8, masked, needle) == null);
+            }
+            if (hidden_tool) |needle| {
+                _ = arena.reset(.retain_capacity);
+                const tool_masked = try maskToolSecrets(arena.allocator(), input);
+                errdefer std.debug.print("tool input={s} masked={s}\n", .{ input, tool_masked });
+                try std.testing.expect(std.mem.find(u8, tool_masked, needle) == null);
+            }
+        }
+    };
+
+    // Joined-word and suffixed spans extend past the marker, so they stay masked and emit a trace event.
+    const Case = struct { input: []const u8, hidden_inline: ?[]const u8 = null, hidden_tool: ?[]const u8 = null };
+    const kept_cases = [_]Case{
+        .{ .input = "API_KEY='[redacted]''LEAK'", .hidden_inline = "LEAK", .hidden_tool = "LEAK" },
+        .{ .input = "API_KEY='[redacted]'\\''LEAK'", .hidden_inline = "LEAK", .hidden_tool = "LEAK" },
+        .{ .input = "API_KEY=\"[redacted]\"'LEAK'", .hidden_inline = "LEAK", .hidden_tool = "LEAK" },
+        .{ .input = "API_KEY=[redacted]:tail", .hidden_inline = "tail", .hidden_tool = "tail" },
+    };
+    for (kept_cases) |case| {
+        try Helper.runBoth(alloc, &arena_state, case.input, true, case.hidden_inline, case.hidden_tool);
+    }
+
+    // Spans equal to the redaction marker are literal no-ops in maskSecrets/maskSecretsCutShort (including unclosed
+    // quotes at EOF, escaped quotes, and multiline lines), so they emit no trace event; maskToolSecrets still covers
+    // multiline continuations via SecretSpans and secretEndsLine.
+    const skipped_cases = [_]Case{
+        .{ .input = "API_KEY=[redacted]" },
+        .{ .input = "API_KEY=\"[redacted]\"" },
+        .{ .input = "API_KEY='[redacted]'" },
+        .{ .input = "API_KEY='[redacted]' ok" },
+        .{ .input = "API_KEY=\"[redacted]\" ok" },
+        .{ .input = "API_KEY=[redacted] ok" },
+        .{ .input = "API_KEY='[redacted]'; echo ok" },
+        .{ .input = "API_KEY=\"[redacted]" },
+        .{ .input = "API_KEY='[redacted]" },
+        .{ .input = "API_KEY=\\\"[redacted]\\\"" },
+        .{ .input = "API_KEY='[redacted]\nLEAK'", .hidden_tool = "LEAK" },
+        .{ .input = "API_KEY=[redacted]\nLEAK", .hidden_tool = "LEAK" },
+    };
+    for (skipped_cases) |case| {
+        try Helper.runBoth(alloc, &arena_state, case.input, false, null, case.hidden_tool);
+    }
 }

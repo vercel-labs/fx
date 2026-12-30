@@ -19145,10 +19145,9 @@ describe("cli: ask stream events", () => {
             expect(byId(id).result.truncated, id).toBe(true);
           }
           expect(byId("call_deep").status).toBe("success");
-          for (const name of ["note", "script", "source", "paths", "cut", "escaped", "literal", "mixed", "reverse", "both", "plus", "under", "outer", "synU", "synBs", "synHex", "winpath"]) {
+          for (const name of ["note", "script", "source", "paths", "cut", "escaped", "literal", "mixed", "reverse", "both", "plus", "under", "outer", "synU", "synBs", "synHex", "synPct", "winpath"]) {
             expect(byId("call_args").arguments[name].startsWith(SECRET_CUT_MARKER), name).toBe(true);
           }
-          expect(byId("call_args").arguments.synPct).toBe('{"u":"https://example.com/?[redacted]"}');
           // A command that names a secret shows none of itself, in arguments and in command_result.
           expectShownFreeText(byId("call_cmd").arguments.command, secretCommand);
           expectShownFreeText(byId("call_cmd").command_result.command, secretCommand);
@@ -19159,6 +19158,247 @@ describe("cli: ask stream events", () => {
             const commandStart = lines.find((line) => line.type === "tool_start" && line.call_id === "call_cmd");
             expectShownFreeText(commandStart.target, secretCommand);
           }
+        }
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask --stream-events keeps tool_start, result arguments, and command_result byte counts equal",
+    async () => {
+      const home = createIsolatedTestHome();
+      const fxHome = join(home, ".fx");
+      const workspace = join(home, "workspace");
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(workspace, "note.txt"), "hello\n", "utf8");
+
+      const val30 = "synthValue0123456789abcdefghij";
+      const shortCmd = `API_KEY=${val30} printf ok`;
+      const long30Cmd = `# ${"x".repeat(4100)}\nAPI_KEY=${val30} printf ok`;
+      const long2Cmd = `# ${"x".repeat(4100)}\nAPI_KEY=ab printf ok`;
+      const cookieCmd = 'printf ok\nCookie: "sid=1; api_key: "opaque-cookie-val"\nname: demo';
+      const credKeys = ["authorization", "cookie", "set_cookie", "setcookie", "credential", "credentials"] as const;
+      const credInput: Record<string, string> = {
+        path: "note.txt",
+        authorization: "opaque-auth-val",
+        cookie: "opaque-cookie-hdr",
+        set_cookie: "opaque-set-cookie",
+        setcookie: "opaque-setcookie",
+        credential: "opaque-cred-val",
+        credentials: "opaque-creds-val",
+      };
+
+      let step = 0;
+      const gateway = startDynamicFakeGateway(async () => {
+        step += 1;
+        const turn = step % 6;
+        const call = (toolCallId: string, toolName: string, input: unknown) =>
+          fakeGatewaySse([
+            { type: "tool-call", toolCallId, toolName, input },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        if (turn === 1) return call("call_short", "shell", { command: shortCmd });
+        if (turn === 2) return call("call_long30", "shell", { command: long30Cmd });
+        if (turn === 3) return call("call_long2", "shell", { command: long2Cmd });
+        if (turn === 4) return call("call_cookie", "shell", { command: cookieCmd });
+        if (turn === 5) return call("call_creds", "read_file", credInput);
+        return fakeGatewayFinalText("DONE_ALIGN");
+      });
+
+      try {
+        for (const mode of ["--stream-events", "--json"] as const) {
+          step = 0;
+          const tracePath = join(home, `trace-${mode.slice(2)}.log`);
+          const env = {
+            AI_GATEWAY_API_KEY: "fake-ask-align-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            HOME: home,
+            FX_HOME: fxHome,
+            FX_MODEL: undefined,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_SOUND: "0",
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "core",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          };
+          const run = await runFx(
+            ["ask", mode, "--no-save", "--full-access", "--no-color", "--model", FAKE_GATEWAY_MODEL, "Run checks"],
+            { cwd: workspace, env, timeoutMs: TIMEOUT },
+          );
+          expect(run.code, `${mode} ${tracePath}\n${run.stderr}`).toBe(0);
+          expect(run.stdout).not.toContain(val30);
+          for (const key of credKeys) expect(run.stdout).not.toContain(credInput[key]!);
+
+          const lines = run.stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
+          const calls = lines.at(-1).tool_calls as Array<Record<string, any>>;
+          const byId = (id: string) => calls.find((entry) => entry.call_id === id)!;
+          const startById = (id: string) => lines.find((entry) => entry.type === "tool_start" && entry.call_id === id);
+
+          const expectedCommands: Array<[string, string]> = [
+            ["call_short", `${SECRET_CUT_MARKER}; 48 more bytes]`],
+            ["call_long30", `${long30Cmd.slice(0, 4096)}…[55 more bytes]`],
+            ["call_long2", `${long2Cmd.slice(0, 4096)}…[27 more bytes]`],
+          ];
+          for (const [id, expected] of expectedCommands) {
+            const call = byId(id);
+            expect(call.command_result.command, `${mode} ${id} command_result`).toBe(expected);
+            expect(call.arguments.command, `${mode} ${id} arguments`).toBe(expected);
+            if (mode === "--stream-events") {
+              expect(startById(id).arguments.command, `${mode} ${id} tool_start`).toBe(expected);
+            }
+          }
+
+          const cookieCall = byId("call_cookie");
+          expect(cookieCall.arguments.command, `${mode} cookie arguments`).not.toContain("opaque-cookie-val");
+          expect(cookieCall.command_result.command, `${mode} cookie command_result`).not.toContain("opaque-cookie-val");
+          expect(JSON.stringify(cookieCall), `${mode} cookie call`).not.toContain("opaque-cookie-val");
+          expect(cookieCall.arguments.command, `${mode} cookie align`).toBe(cookieCall.command_result.command);
+          if (mode === "--stream-events") {
+            const cookieStart = startById("call_cookie");
+            expect(cookieStart.arguments.command, `${mode} cookie tool_start`).not.toContain("opaque-cookie-val");
+            expect(cookieStart.arguments.command, `${mode} cookie start align`).toBe(cookieCall.arguments.command);
+          }
+
+          const credCall = byId("call_creds");
+          for (const key of credKeys) {
+            expect(credCall.arguments[key], `${mode} cred ${key}`).toBe("[REDACTED]");
+            if (mode === "--stream-events") {
+              expect(startById("call_creds").arguments[key], `${mode} cred start ${key}`).toBe("[REDACTED]");
+            }
+          }
+
+          expect(existsSync(tracePath), tracePath).toBe(true);
+          const markerEvents = readFileSync(tracePath, "utf8")
+            .split("\n")
+            .filter((line) => line.includes("secret_redacted_v1") && /\bkind=assignment\b/.test(line) && /\bbytes=10(?!\d)/.test(line));
+          expect(markerEvents, tracePath).toEqual([]);
+        }
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "seeded fuzz keeps ask JSON argument and command_result masking aligned",
+    async () => {
+      const home = createIsolatedTestHome();
+      const fxHome = join(home, ".fx");
+      const workspace = join(home, "workspace");
+      mkdirSync(workspace, { recursive: true });
+
+      let state = 104729 >>> 0;
+      const nextU32 = () => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return (t ^ (t >>> 14)) >>> 0;
+      };
+      const randInt = (min: number, max: number) => min + (nextU32() % (max - min + 1));
+      const alphabet = "0123456789abcdefghjkmnpqrstvwxyz";
+      const randStr = (len: number, tag?: string) => {
+        let out = tag && len >= 12 ? tag : "";
+        while (out.length < len) out += alphabet[nextU32() % alphabet.length];
+        return out.slice(0, len);
+      };
+
+      const totalCases = 20;
+      const cases: Array<{ id: string; command: string; forbidden: string[] }> = [];
+      for (let i = 0; i < totalCases; i += 1) {
+        const bucket = i % 4;
+        const prefixLen = bucket === 0 ? 0 : bucket === 1 ? randInt(1, 48) : bucket === 2 ? randInt(4064, 4132) : randInt(4150, 4240);
+        // Avoid length 10 so real synthetic values cannot match the 10-byte redaction marker length in the trace check.
+        let valLen = randInt(1, 60);
+        if (valLen === 10) valLen = 11;
+        const val = randStr(valLen, "zQ9m");
+        const prefix = prefixLen > 0 ? `# ${"x".repeat(prefixLen)}\n` : "";
+        const forbidden: string[] = [];
+        const shape = nextU32() % 4;
+        let command: string;
+        if (shape === 0) {
+          command = `${prefix}API_KEY=${val} printf ok`;
+          if (valLen >= 12) forbidden.push(val);
+        } else if (shape === 1) {
+          const quote = (nextU32() & 1) === 0 ? "'" : '"';
+          command = `${prefix}API_KEY=${quote}${val}${quote} printf ok`;
+          if (valLen >= 12) forbidden.push(val);
+        } else if (shape === 2) {
+          const body = randStr(randInt(24, 38), "tK8v");
+          forbidden.push(body);
+          command = `${prefix}printf ok # sk-proj-FAKE${body}\nAPI_KEY=${val} printf ok`;
+          if (valLen >= 12) forbidden.push(val);
+        } else {
+          command = `${prefix}printf ok\nCookie: "sid=1; api_key: "${val}"\nname: demo`;
+          if (valLen >= 12) forbidden.push(val);
+        }
+        cases.push({ id: `call_fz_${i}`, command, forbidden });
+      }
+
+      let activeBatch: typeof cases = [];
+      let step = 0;
+      const gateway = startDynamicFakeGateway(async () => {
+        if (step < activeBatch.length) {
+          const entry = activeBatch[step]!;
+          step += 1;
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: entry.id, toolName: "shell", input: { command: entry.command } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        return fakeGatewayFinalText("DONE_FUZZ_ALIGN");
+      });
+
+      try {
+        for (let batch = 0; batch < 2; batch += 1) {
+          activeBatch = cases.slice(batch * 10, (batch + 1) * 10);
+          step = 0;
+          const tracePath = join(home, `trace-fuzz-${batch}.log`);
+          const env = {
+            AI_GATEWAY_API_KEY: "fake-ask-fuzz-align-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            HOME: home,
+            FX_HOME: fxHome,
+            FX_MODEL: undefined,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_SOUND: "0",
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "core",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          };
+          const run = await runFx(
+            ["ask", "--stream-events", "--no-save", "--full-access", "--no-color", "--model", FAKE_GATEWAY_MODEL, "Run fuzz checks"],
+            { cwd: workspace, env, timeoutMs: TIMEOUT },
+          );
+          expect(run.code, `batch=${batch} ${tracePath}\n${run.stderr}`).toBe(0);
+          const lines = run.stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
+          const calls = lines.at(-1).tool_calls as Array<Record<string, any>>;
+          for (const entry of activeBatch) {
+            const call = calls.find((item) => item.call_id === entry.id)!;
+            const start = lines.find((item) => item.type === "tool_start" && item.call_id === entry.id)!;
+            for (const needle of entry.forbidden) {
+              expect(start.arguments.command, `${entry.id} start leaked`).not.toContain(needle);
+              expect(call.arguments.command, `${entry.id} args leaked`).not.toContain(needle);
+              expect(call.command_result.command, `${entry.id} result leaked`).not.toContain(needle);
+              expect(JSON.stringify(call), `${entry.id} call leaked`).not.toContain(needle);
+            }
+            expect(start.arguments.command, `${entry.id} start vs args`).toBe(call.arguments.command);
+            expect(call.arguments.command, `${entry.id} args vs command_result`).toBe(call.command_result.command);
+          }
+          expect(existsSync(tracePath), tracePath).toBe(true);
+          const markerEvents = readFileSync(tracePath, "utf8")
+            .split("\n")
+            .filter((line) => line.includes("secret_redacted_v1") && /\bkind=assignment\b/.test(line) && /\bbytes=10(?!\d)/.test(line));
+          expect(markerEvents, tracePath).toEqual([]);
         }
       } finally {
         gateway.stop();

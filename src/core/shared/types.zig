@@ -475,10 +475,10 @@ pub const ToolLifecycleEvent = union(enum) {
         /// them, which no host shows as the call's arguments.
         argument_integrity: ToolArgumentIntegrity = .valid,
         /// The call's own arguments when the masked copy differs from them,
-        /// else null. Only the terminal's transcript reads it, and keeps it
-        /// as the call's arguments, as its provisional row and a resumed
-        /// session do, so its rows name the command core's status line
-        /// names. Hosts never send it out of fx.
+        /// else null. The terminal's transcript reads it to keep the call's
+        /// arguments as its provisional row and a resumed session do, and
+        /// `cli_ask` reads it strictly as input to `maskArguments` (never
+        /// emitted raw). Hosts never send it out of fx.
         own_arguments_json: ?[]const u8 = null,
         place_after_current_transcript: bool = false,
         /// The call's `ToolCall.resolved_display_target`, for hosts that

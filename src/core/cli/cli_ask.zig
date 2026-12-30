@@ -5377,12 +5377,13 @@ fn emitToolStartStreamEvent(ctx: *AskContext, started: anytype, started_ms: i64)
     if (!try markPendingToolStreamStarted(ctx, started.id.call_id)) return;
     var target_arena = std.heap.ArenaAllocator.init(ctx.alloc);
     defer mem_utils.deinit_arena_ref(&target_arena);
-    // The lifecycle's arguments are already masked (`startToolVisibleLifecycle`),
-    // and a call whose arguments did not read shows none, as its record does.
+    // Mask `own_arguments_json` (when it differs from `arguments_json`) strictly
+    // as input to `maskArguments` (never emitted raw) so `tool_start` matches
+    // the call's record; a call whose arguments did not read shows none.
     const arguments_json: ?[]const u8 = if (started.argument_integrity != .valid)
         null
-    else if (started.arguments_json) |masked|
-        try ask_tool_call_json.boundArguments(target_arena.allocator(), masked)
+    else if (started.own_arguments_json orelse started.arguments_json) |raw|
+        try ask_tool_call_json.maskArguments(target_arena.allocator(), started.tool_name, raw)
     else
         null;
     // The target is free text, such as a shell command, so it is masked and

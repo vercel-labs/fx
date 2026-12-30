@@ -18,13 +18,12 @@ const Allocator = std.mem.Allocator;
 /// `result.text`, in bytes; `fx ask --help` states it.
 const text_max_bytes: usize = builtin_commands.ask_tool_call_text_max_bytes;
 
-/// A call's `arguments_json` as the JSON text of `arguments`: masked for
-/// `tool_name`, then bounded as `boundArguments` says, or null as it says.
-/// The caller owns the returned text.
+/// A call's `arguments_json` as the JSON text of `arguments`: masked and
+/// bounded in one pass for `tool_name` via `maskFreeText`, or null when they
+/// are unreadable, not a JSON object, or nest deeper than
+/// `json_depth.max_depth`. The caller owns the returned text.
 pub fn maskArguments(alloc: Allocator, tool_name: []const u8, arguments_json: []const u8) Allocator.Error!?[]u8 {
-    const masked = try execution_memory.redactToolArgumentsJson(alloc, tool_name, arguments_json);
-    defer alloc.free(masked);
-    return boundArguments(alloc, masked);
+    return execution_memory.redactObjectArgumentsJson(alloc, tool_name, arguments_json, maskFreeText);
 }
 
 /// Arguments that are already masked, as the JSON text of `arguments`: each
@@ -33,7 +32,7 @@ pub fn maskArguments(alloc: Allocator, tool_name: []const u8, arguments_json: []
 /// `json_depth.max_depth`: fx never echoes arguments it could not read, as
 /// it keeps malformed ones out of its output and traces. The caller owns the
 /// returned text.
-pub fn boundArguments(alloc: Allocator, masked_json: []const u8) Allocator.Error!?[]u8 {
+fn boundArguments(alloc: Allocator, masked_json: []const u8) Allocator.Error!?[]u8 {
     return formatJsonObject(alloc, masked_json, writeBoundObject);
 }
 
@@ -207,7 +206,7 @@ fn showFreeText(alloc: Allocator, text: []const u8) Allocator.Error!ShownText {
     const masked = try execution_memory.maskTextForDisplay(alloc, before);
     defer alloc.free(masked);
     var kept: []const u8 = masked;
-    if (secret_at != null) {
+    if (secret_at != null and masked.len > 0) {
         // A mask over the whole text can span the cut, such as a key block
         // that the cut splits. The lines from where the two masks differ are
         // left out, so no part of such a span shows.
@@ -631,7 +630,7 @@ test "maskArguments masks secrets and keeps the shape and other values" {
     const shown = (try maskArguments(alloc, "shell", "{\"command\":\"API_KEY=FAKEVALUE77777 make\",\"token\":\"secret-value-123456\",\"n\":3,\"ok\":true,\"list\":[1,\"a\",null]}")).?;
     defer alloc.free(shown);
     // The command names API_KEY, so none of it shows.
-    try std.testing.expectEqualStrings("{\"command\":\"…[cut before a secret-named field; 23 more bytes]\",\"token\":\"[REDACTED]\",\"n\":3,\"ok\":true,\"list\":[1,\"a\",null]}", shown);
+    try std.testing.expectEqualStrings("{\"command\":\"…[cut before a secret-named field; 27 more bytes]\",\"token\":\"[REDACTED]\",\"n\":3,\"ok\":true,\"list\":[1,\"a\",null]}", shown);
 }
 
 test "boundArguments cuts each long string at a character boundary and says how much it cut" {
@@ -1490,4 +1489,323 @@ test "fx ask tool call arguments and results stay bounded JSON on fuzzed bytes" 
 
 test "every saved input of the ask_tool_call_json fuzz target starts with the length of the bytes it holds" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").ask_tool_call_json, fuzz_input_bytes);
+}
+
+test "maskArguments matches showCommandResult hidden byte counts and preserves credential rules" {
+    const debug_trace = @import("../shared/debug_trace.zig");
+    const url_reader = @import("../shared/url_reader.zig");
+    const alloc = std.testing.allocator;
+    const Helper = struct {
+        fn commandField(a: Allocator, json_text: []const u8) ![]u8 {
+            const parsed = try std.json.parseFromSlice(std.json.Value, a, json_text, .{});
+            defer parsed.deinit();
+            return a.dupe(u8, parsed.value.object.get("command").?.string);
+        }
+
+        fn fieldString(a: Allocator, json_text: []const u8, key: []const u8) ![]u8 {
+            const parsed = try std.json.parseFromSlice(std.json.Value, a, json_text, .{});
+            defer parsed.deinit();
+            return a.dupe(u8, parsed.value.object.get(key).?.string);
+        }
+
+        fn expectCommandAligned(a: Allocator, command: []const u8, expected: ?[]const u8) !void {
+            const args_raw = try a.print("{{\"command\":{f}}}", .{std.json.fmt(command, .{})});
+            defer a.free(args_raw);
+            const res_raw = try a.print("{{\"kind\":\"command\",\"command\":{f},\"cwd\":\"/tmp\",\"exit_code\":0,\"timed_out\":false}}", .{std.json.fmt(command, .{})});
+            defer a.free(res_raw);
+            const args_shown = (try maskArguments(a, "shell", args_raw)) orelse return error.TestUnexpectedResult;
+            defer a.free(args_shown);
+            const res_shown = (try showCommandResult(a, res_raw)) orelse return error.TestUnexpectedResult;
+            defer a.free(res_shown);
+            const args_cmd = try commandField(a, args_shown);
+            defer a.free(args_cmd);
+            const res_cmd = try commandField(a, res_shown);
+            defer a.free(res_cmd);
+            try std.testing.expectEqualStrings(res_cmd, args_cmd);
+            if (expected) |want| try std.testing.expectEqualStrings(want, args_cmd);
+        }
+    };
+
+    // Short and long shell commands keep exact hidden byte counts matching showCommandResult.
+    const val30 = "synthValue0123456789abcdefghij";
+    comptime std.debug.assert(val30.len == 30);
+    const short_cmd = "API_KEY=" ++ val30 ++ " printf ok";
+    const long_30_cmd = "# " ++ text_utils.repeat("x", 4100) ++ "\nAPI_KEY=" ++ val30 ++ " printf ok";
+    const long_2_cmd = "# " ++ text_utils.repeat("x", 4100) ++ "\nAPI_KEY=ab printf ok";
+    try Helper.expectCommandAligned(alloc, short_cmd, secret_cut_marker ++ "; 48 more bytes]");
+    try Helper.expectCommandAligned(alloc, long_30_cmd, long_30_cmd[0..text_max_bytes] ++ "…[55 more bytes]");
+    try Helper.expectCommandAligned(alloc, long_2_cmd, long_2_cmd[0..text_max_bytes] ++ "…[27 more bytes]");
+
+    // A quoted cookie header containing api_key is cut before masking can rewrite the key name.
+    const cookie_text = "Cookie: \"sid=1; api_key: \"opaque-cookie-val\"\nname: demo";
+    const cookie_shell_raw = try alloc.print("{{\"command\":{f}}}", .{std.json.fmt(cookie_text, .{})});
+    defer alloc.free(cookie_shell_raw);
+    const cookie_shell_shown = (try maskArguments(alloc, "shell", cookie_shell_raw)) orelse return error.TestUnexpectedResult;
+    defer alloc.free(cookie_shell_shown);
+    try std.testing.expect(std.mem.find(u8, cookie_shell_shown, "opaque-cookie-val") == null);
+    try Helper.expectCommandAligned(alloc, cookie_text, null);
+
+    const cookie_fetch_raw = try alloc.print("{{\"url\":\"https://example.com/ok\",\"prompt\":{f}}}", .{std.json.fmt(cookie_text, .{})});
+    defer alloc.free(cookie_fetch_raw);
+    const cookie_fetch_shown = (try maskArguments(alloc, "web_fetch", cookie_fetch_raw)) orelse return error.TestUnexpectedResult;
+    defer alloc.free(cookie_fetch_shown);
+    try std.testing.expect(std.mem.find(u8, cookie_fetch_shown, "opaque-cookie-val") == null);
+    const cookie_prompt = try Helper.fieldString(alloc, cookie_fetch_shown, "prompt");
+    defer alloc.free(cookie_prompt);
+    try std.testing.expect(std.mem.startsWith(u8, cookie_prompt, secret_cut_marker));
+
+    // All six credential argument keys remain uppercase [REDACTED].
+    const creds_raw =
+        \\{"authorization":"opaque-auth-val","cookie":"opaque-cookie-hdr","set_cookie":"opaque-set-cookie","setcookie":"opaque-setcookie","credential":"opaque-cred-val","credentials":"opaque-creds-val"}
+    ;
+    const creds_shown = (try maskArguments(alloc, "read_file", creds_raw)) orelse return error.TestUnexpectedResult;
+    defer alloc.free(creds_shown);
+    try std.testing.expect(std.mem.find(u8, creds_shown, "opaque") == null);
+    for ([_][]const u8{ "authorization", "cookie", "set_cookie", "setcookie", "credential", "credentials" }) |key| {
+        const value = try Helper.fieldString(alloc, creds_shown, key);
+        defer alloc.free(value);
+        try std.testing.expectEqualStrings("[REDACTED]", value);
+    }
+
+    // web_fetch non-http URLs, secret-named hosts, non-string URLs, and over-limit URLs stay hidden and bounded.
+    const non_http = (try maskArguments(alloc, "web_fetch", "{\"url\":\"ftp://user:opaque-ftp@example.com/x\"}")) orelse return error.TestUnexpectedResult;
+    defer alloc.free(non_http);
+    try std.testing.expect(std.mem.find(u8, non_http, "opaque-ftp") == null);
+    const non_http_url = try Helper.fieldString(alloc, non_http, "url");
+    defer alloc.free(non_http_url);
+    try std.testing.expectEqualStrings(url_reader.unreadable_text, non_http_url);
+
+    const host_secret = (try maskArguments(alloc, "web_fetch", "{\"url\":\"https://token.example.com/x\"}")) orelse return error.TestUnexpectedResult;
+    defer alloc.free(host_secret);
+    try std.testing.expect(std.mem.find(u8, host_secret, "example.com") == null);
+    const host_url = try Helper.fieldString(alloc, host_secret, "url");
+    defer alloc.free(host_url);
+    try std.testing.expect(std.mem.eql(u8, host_url, url_reader.unreadable_text) or std.mem.startsWith(u8, host_url, secret_cut_marker));
+
+    const non_str = (try maskArguments(alloc, "web_fetch", "{\"url\":[\"opaque-secret\"]}")) orelse return error.TestUnexpectedResult;
+    defer alloc.free(non_str);
+    try std.testing.expect(std.mem.find(u8, non_str, "opaque-secret") == null);
+    const non_str_url = try Helper.fieldString(alloc, non_str, "url");
+    defer alloc.free(non_str_url);
+    try std.testing.expectEqualStrings(url_reader.unreadable_text, non_str_url);
+
+    const long_url_raw = "{\"url\":\"https://example.com/" ++ text_utils.repeat("a", 4200) ++ "\"}";
+    const long_url_shown = (try maskArguments(alloc, "web_fetch", long_url_raw)) orelse return error.TestUnexpectedResult;
+    defer alloc.free(long_url_shown);
+    const long_url_val = try Helper.fieldString(alloc, long_url_shown, "url");
+    defer alloc.free(long_url_val);
+    try std.testing.expect(long_url_val.len <= text_max_bytes + cut_marker_max_bytes);
+    try std.testing.expect(std.mem.endsWith(u8, long_url_val, "…[124 more bytes]"));
+
+    // toolbox nested JSON-string arguments stay hidden and bounded once; unread nested arguments fall back to [redacted URL].
+    const inner_fetch = "{\"url\":\"https://alice:opaque-url-pw@example.com/a\",\"prompt\":\"x-api-key: opaque-nested\"}";
+    const tb_nested_raw = try alloc.print("{{\"run\":\"web_fetch\",\"arguments\":{f}}}", .{std.json.fmt(inner_fetch, .{})});
+    defer alloc.free(tb_nested_raw);
+    const tb_nested_shown = (try maskArguments(alloc, "toolbox", tb_nested_raw)) orelse return error.TestUnexpectedResult;
+    defer alloc.free(tb_nested_shown);
+    try std.testing.expect(std.mem.find(u8, tb_nested_shown, "opaque-url-pw") == null);
+    try std.testing.expect(std.mem.find(u8, tb_nested_shown, "opaque-nested") == null);
+    const tb_nested_args = try Helper.fieldString(alloc, tb_nested_shown, "arguments");
+    defer alloc.free(tb_nested_args);
+    try std.testing.expectEqualStrings(
+        "{\"url\":\"https://[redacted]@example.com/a\",\"prompt\":\"" ++ secret_cut_marker ++ "; 24 more bytes]\"}",
+        tb_nested_args,
+    );
+
+    const inner_long = "{\"url\":\"https://example.com/" ++ text_utils.repeat("a", 4200) ++ "\"}";
+    const tb_long_raw = try alloc.print("{{\"run\":\"web_fetch\",\"arguments\":{f}}}", .{std.json.fmt(inner_long, .{})});
+    defer alloc.free(tb_long_raw);
+    const tb_long_shown = (try maskArguments(alloc, "toolbox", tb_long_raw)) orelse return error.TestUnexpectedResult;
+    defer alloc.free(tb_long_shown);
+    const tb_long_args = try Helper.fieldString(alloc, tb_long_shown, "arguments");
+    defer alloc.free(tb_long_args);
+    try std.testing.expect(tb_long_args.len <= text_max_bytes + cut_marker_max_bytes);
+    const tb_long_url = try Helper.fieldString(alloc, tb_long_args, "url");
+    defer alloc.free(tb_long_url);
+    try std.testing.expect(std.mem.startsWith(u8, tb_long_url, "https://example.com/"));
+    try std.testing.expect(std.mem.endsWith(u8, tb_long_url, "…[124 more bytes]"));
+    try std.testing.expectEqual(text_max_bytes + "…[124 more bytes]".len, tb_long_url.len);
+
+    // Two-layer stringified toolbox -> toolbox -> web_fetch succeeds and masks the inner URL.
+    const tb_two_l2 = "{\"url\":\"https://alice:opaque-two@example.com/a\"}";
+    const tb_two_l1 = try alloc.print("{{\"run\":\"web_fetch\",\"arguments\":{f}}}", .{std.json.fmt(tb_two_l2, .{})});
+    defer alloc.free(tb_two_l1);
+    const tb_two_raw = try alloc.print("{{\"run\":\"toolbox\",\"arguments\":{f}}}", .{std.json.fmt(tb_two_l1, .{})});
+    defer alloc.free(tb_two_raw);
+    const tb_two_shown = (try maskArguments(alloc, "toolbox", tb_two_raw)) orelse return error.TestUnexpectedResult;
+    defer alloc.free(tb_two_shown);
+    try std.testing.expect(std.mem.find(u8, tb_two_shown, "opaque-two") == null);
+    const tb_two_a1 = try Helper.fieldString(alloc, tb_two_shown, "arguments");
+    defer alloc.free(tb_two_a1);
+    const tb_two_a2 = try Helper.fieldString(alloc, tb_two_a1, "arguments");
+    defer alloc.free(tb_two_a2);
+    const tb_two_url = try Helper.fieldString(alloc, tb_two_a2, "url");
+    defer alloc.free(tb_two_url);
+    try std.testing.expectEqualStrings("https://[redacted]@example.com/a", tb_two_url);
+
+    // Mixed object and stringified toolbox nesting shares json_depth.max_depth: 33 + 31 fits, 33 + 32 falls back.
+    const mixed_inner_ok = text_utils.repeat("{\"run\":\"toolbox\",\"arguments\":", 29) ++
+        "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://alice:opaque-fit@example.com/a\"}}" ++
+        text_utils.repeat("}", 29);
+    const mixed_ok_raw = try alloc.print("{s}{f}{s}", .{
+        text_utils.repeat("{\"run\":\"toolbox\",\"arguments\":", 33),
+        std.json.fmt(mixed_inner_ok, .{}),
+        text_utils.repeat("}", 33),
+    });
+    defer alloc.free(mixed_ok_raw);
+    const mixed_ok_shown = (try maskArguments(alloc, "toolbox", mixed_ok_raw)) orelse return error.TestUnexpectedResult;
+    defer alloc.free(mixed_ok_shown);
+    try std.testing.expect(std.mem.find(u8, mixed_ok_shown, "opaque-fit") == null);
+    const mixed_ok_parsed = try std.json.parseFromSlice(std.json.Value, alloc, mixed_ok_shown, .{});
+    defer mixed_ok_parsed.deinit();
+    var mixed_ok_cur = mixed_ok_parsed.value;
+    for (0..33) |_| mixed_ok_cur = mixed_ok_cur.object.get("arguments").?;
+    try std.testing.expect(!std.mem.eql(u8, mixed_ok_cur.string, url_reader.unreadable_text));
+    try std.testing.expect(std.mem.find(u8, mixed_ok_cur.string, "https://[redacted]@example.com/a") != null);
+
+    const mixed_inner_deep = text_utils.repeat("{\"run\":\"toolbox\",\"arguments\":", 30) ++
+        "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://alice:opaque-deep@example.com/a\"}}" ++
+        text_utils.repeat("}", 30);
+    const mixed_deep_raw = try alloc.print("{s}{f}{s}", .{
+        text_utils.repeat("{\"run\":\"toolbox\",\"arguments\":", 33),
+        std.json.fmt(mixed_inner_deep, .{}),
+        text_utils.repeat("}", 33),
+    });
+    defer alloc.free(mixed_deep_raw);
+    const mixed_deep_shown = (try maskArguments(alloc, "toolbox", mixed_deep_raw)) orelse return error.TestUnexpectedResult;
+    defer alloc.free(mixed_deep_shown);
+    try std.testing.expect(std.mem.find(u8, mixed_deep_shown, "opaque-deep") == null);
+    const mixed_deep_parsed = try std.json.parseFromSlice(std.json.Value, alloc, mixed_deep_shown, .{});
+    defer mixed_deep_parsed.deinit();
+    var mixed_deep_cur = mixed_deep_parsed.value;
+    for (0..33) |_| mixed_deep_cur = mixed_deep_cur.object.get("arguments").?;
+    try std.testing.expectEqualStrings(url_reader.unreadable_text, mixed_deep_cur.string);
+
+    const tb_unread_inner = (try maskArguments(alloc, "toolbox", "{\"run\":\"web_fetch\",\"arguments\":\"not-json\"}")) orelse return error.TestUnexpectedResult;
+    defer alloc.free(tb_unread_inner);
+    const tb_unread_val = try Helper.fieldString(alloc, tb_unread_inner, "arguments");
+    defer alloc.free(tb_unread_val);
+    try std.testing.expectEqualStrings(url_reader.unreadable_text, tb_unread_val);
+
+    try std.testing.expect(try maskArguments(alloc, "toolbox", "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://alice:opaque-top@example.com\"") == null);
+
+    // Depth past json_depth.max_depth, non-object JSON, malformed JSON, and duplicate keys return null.
+    const deep = text_utils.repeat("{\"a\":", json_depth.max_depth + 1) ++ "1" ++ text_utils.repeat("}", json_depth.max_depth + 1);
+    const deep_tb = "{\"run\":\"web_fetch\",\"arguments\":" ++ deep ++ "}";
+    try std.testing.expect(try maskArguments(alloc, "shell", deep) == null);
+    try std.testing.expect(try maskArguments(alloc, "toolbox", deep) == null);
+    try std.testing.expect(try maskArguments(alloc, "toolbox", deep_tb) == null);
+    for ([_][]const u8{ "[1,2]", "\"text\"", "42", "true", "{\"a\":", "{\"api_key\":\"a\",\"api_key\":\"b\"}" }) |raw| {
+        try std.testing.expect(try maskArguments(alloc, "shell", raw) == null);
+    }
+
+    // Cutting at offset 0 skips whole-text display masking and emits no secret_redacted_v1 trace event.
+    var trace = try debug_trace.TestTraceFile.start(alloc, "mask-free-zero.log", "core");
+    defer trace.deinit(alloc);
+    const zero_shown = try maskFreeText(alloc, "API_KEY=synth-value-12345");
+    defer alloc.free(zero_shown);
+    try std.testing.expectEqualStrings(secret_cut_marker ++ "; 25 more bytes]", zero_shown);
+    const log = try trace.finish(alloc, 64 * 1024);
+    defer alloc.free(log);
+    errdefer std.debug.print("unexpected trace: {s}\n", .{log});
+    try std.testing.expect(std.mem.find(u8, log, "secret_redacted_v1") == null);
+}
+
+test "maskArguments fuzz matches showCommandResult and never leaks cut values" {
+    var prng = std.Random.DefaultPrng.init(0x4a7b_2c91);
+    const rand = prng.random();
+    const alphabet = "0123456789abcdefghjkmnpqrstvwxyz";
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    var iter: usize = 0;
+    while (iter < 500) : (iter += 1) {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+
+        const prefix_bucket = rand.uintLessThan(u8, 4);
+        const prefix_len: usize = switch (prefix_bucket) {
+            0 => 0,
+            1 => rand.intRangeAtMost(usize, 1, 64),
+            2 => rand.intRangeAtMost(usize, text_max_bytes - 48, text_max_bytes + 48),
+            else => rand.intRangeAtMost(usize, 0, 4300),
+        };
+        const val_len = rand.intRangeAtMost(usize, 1, 60);
+        const val = try arena.alloc(u8, val_len);
+        for (val) |*b| b.* = alphabet[rand.uintLessThan(usize, alphabet.len)];
+        if (val_len >= 12) @memcpy(val[0..4], "zQ9m");
+
+        var cmd: std.ArrayList(u8) = .empty;
+        if (prefix_len > 0) {
+            var p: usize = 0;
+            while (p < prefix_len) : (p += 1) {
+                const c: u8 = switch (rand.uintLessThan(u8, 16)) {
+                    0 => ' ',
+                    1 => '\n',
+                    else => 'x',
+                };
+                try cmd.append(arena, c);
+            }
+        }
+
+        const kind = rand.uintLessThan(u8, 4);
+        var forbidden_tok: ?[]const u8 = null;
+        var forbidden_val: ?[]const u8 = null;
+        switch (kind) {
+            0 => {
+                if (prefix_len > 0) try cmd.append(arena, if (rand.boolean()) '\n' else ' ');
+                try cmd.appendSlice(arena, "API_KEY=");
+                try cmd.appendSlice(arena, val);
+                try cmd.appendSlice(arena, " printf ok");
+                if (val_len >= 12) forbidden_val = val;
+            },
+            1 => {
+                if (prefix_len > 0) try cmd.append(arena, '\n');
+                const q: u8 = if (rand.boolean()) '\'' else '"';
+                try cmd.appendSlice(arena, "API_KEY=");
+                try cmd.append(arena, q);
+                try cmd.appendSlice(arena, val);
+                try cmd.append(arena, q);
+                try cmd.appendSlice(arena, " printf ok");
+                if (val_len >= 12) forbidden_val = val;
+            },
+            2 => {
+                if (prefix_len > 0) try cmd.append(arena, if (rand.boolean()) '\n' else ' ');
+                const body_len = rand.intRangeAtMost(usize, 24, 40);
+                const body = try arena.alloc(u8, body_len);
+                for (body) |*b| b.* = alphabet[rand.uintLessThan(usize, alphabet.len)];
+                @memcpy(body[0..4], "tK8v");
+                try cmd.appendSlice(arena, "sk-proj-FAKE");
+                try cmd.appendSlice(arena, body);
+                forbidden_tok = body;
+                if (rand.boolean()) {
+                    try cmd.appendSlice(arena, "\nAPI_KEY=");
+                    try cmd.appendSlice(arena, val);
+                    if (val_len >= 12) forbidden_val = val;
+                }
+            },
+            else => {
+                if (prefix_len > 0) try cmd.append(arena, '\n');
+                try cmd.appendSlice(arena, "Cookie: \"sid=1; api_key: \"");
+                try cmd.appendSlice(arena, val);
+                try cmd.appendSlice(arena, "\"\nname: demo");
+                if (val_len >= 12) forbidden_val = val;
+            },
+        }
+
+        const args_raw = try arena.print("{{\"command\":{f}}}", .{std.json.fmt(cmd.items, .{})});
+        const res_raw = try arena.print("{{\"kind\":\"command\",\"command\":{f},\"cwd\":\"/tmp\",\"exit_code\":0,\"timed_out\":false}}", .{std.json.fmt(cmd.items, .{})});
+        const args_shown = (try maskArguments(arena, "shell", args_raw)) orelse return error.TestUnexpectedResult;
+        const res_shown = (try showCommandResult(arena, res_raw)) orelse return error.TestUnexpectedResult;
+        const args_parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, args_shown, .{});
+        const res_parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, res_shown, .{});
+        const args_cmd = args_parsed.object.get("command").?.string;
+        const res_cmd = res_parsed.object.get("command").?.string;
+        errdefer std.debug.print("iter={d} kind={d} prefix_len={d} val_len={d}\n", .{ iter, kind, prefix_len, val_len });
+        try std.testing.expectEqualStrings(res_cmd, args_cmd);
+        try std.testing.expect(args_cmd.len <= text_max_bytes + cut_marker_max_bytes);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(args_cmd));
+        if (forbidden_val) |needle| try std.testing.expect(std.mem.find(u8, args_cmd, needle) == null);
+        if (forbidden_tok) |needle| try std.testing.expect(std.mem.find(u8, args_cmd, needle) == null);
+    }
 }
