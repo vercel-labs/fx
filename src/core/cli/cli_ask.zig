@@ -4999,13 +4999,11 @@ fn updateFinalOutput(ctx: *AskContext, finished: *const types.FinishedPrompt) !v
 
     const presentation = @import("../agent/runtime/assistant_stream.zig");
     const text = finished.presentation_text orelse turn.assistant;
-    const normalized = try presentation.normalizeAssistantTextForDisplay(ctx.alloc, text);
-    defer mem_utils.free(ctx.alloc, normalized);
-    const rendered = presentation.textForCompletedPresentation(text, normalized);
-    if (!hasNonWhitespaceByte(rendered)) {
+    if (!try presentation.hasVisibleCompletedPresentation(ctx.alloc, text)) {
         traceFinalOutputUpdate(ctx, finished, "skipped_empty", prev_bytes, 0);
         return;
     }
+    const rendered = presentation.textForCompletedPresentation(text, text_utils.sanitizeAssistantText(text));
 
     const is_synthetic_all = finished.synthetic_empty == .all;
     if (is_synthetic_all and prev_bytes > 0) {
@@ -5038,9 +5036,7 @@ fn updateFinalOutput(ctx: *AskContext, finished: *const types.FinishedPrompt) !v
         errdefer next_raw.deinit(ctx.alloc);
         try next_raw.appendSlice(ctx.alloc, ctx.final_output_raw.items);
         try presentation.appendParagraphSegment(ctx.alloc, &next_raw, text);
-        const combined_normalized = try presentation.normalizeAssistantTextForDisplay(ctx.alloc, next_raw.items);
-        defer mem_utils.free(ctx.alloc, combined_normalized);
-        const combined_rendered = presentation.textForCompletedPresentation(next_raw.items, combined_normalized);
+        const combined_rendered = presentation.textForCompletedPresentation(next_raw.items, text_utils.sanitizeAssistantText(next_raw.items));
         try ctx.final_output.ensureTotalCapacity(ctx.alloc, combined_rendered.len);
         if (next_source) |src| try ctx.final_source.ensureTotalCapacity(ctx.alloc, src.len);
         ctx.final_output.clearRetainingCapacity();
@@ -14279,10 +14275,10 @@ test "CLI final output joins completed turns and preserves prior answer on failu
         } },
         .terminal_outcome = .completed,
     });
-    try std.testing.expectEqualStrings("Main answer.", ctx.final_output.items);
+    try std.testing.expectEqualStrings("Main **answer**.", ctx.final_output.items);
     try std.testing.expectEqualStrings("Main **answer**.", ctx.final_source.items);
 
-    const expected_output = "Main answer.\n\nLate addendum.";
+    const expected_output = "Main **answer**.\n\nLate addendum.";
     const expected_source = "Late addendum.";
     ctx.active_turn_id = 2;
     try Helper.pushFinished(deps, .{
@@ -14426,7 +14422,7 @@ test "CLI final source keeps only the completed response with its Markdown" {
     defer result.deinit(alloc);
     try std.testing.expect(std.mem.startsWith(u8, result.assistant_output, "Let me check the note first."));
     try std.testing.expectEqualStrings(draft, result.final_source);
-    try std.testing.expectEqualStrings("Add note probe\n\n## Summary\n\n- Uses bold and inline code.", result.final_output);
+    try std.testing.expectEqualStrings("Add note probe\n\n## Summary\n\n- Uses **bold** and `inline code`.", result.final_output);
 
     var display_ctx = AskContext.init(
         alloc,
@@ -14558,7 +14554,7 @@ test "CLI final output handles synthetic empty, backtick whitespace, fenced seam
         var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture);
         defer ctx.deinit();
         try Helper.pushCompleted(&ctx, "See **bold**.", null, .none);
-        try std.testing.expectEqualStrings("See bold.", ctx.final_output.items);
+        try std.testing.expectEqualStrings("See **bold**.", ctx.final_output.items);
         try Helper.pushCompleted(&ctx, "```\ncode\n```\n\n", null, .none);
         try std.testing.expectEqualStrings("See **bold**.\n\n```\ncode\n```\n\n", ctx.final_output.items);
     }
@@ -14618,6 +14614,437 @@ test "CLI final output handles synthetic empty, backtick whitespace, fenced seam
         try std.testing.expectEqual(@as(u8, 1), partial.exit_code);
         try std.testing.expectEqual(@as(usize, 0), partial.final_output.len);
         try std.testing.expect(partial.isPartial());
+    }
+}
+
+test "CLI final output preserves raw trimmed inline Markdown across JSON and stream-events" {
+    const Helper = struct {
+        fn initCtx(
+            alloc: Allocator,
+            stdout_capture: *TestCapture,
+            stderr_capture: *TestCapture,
+            mode: OutputMode,
+        ) AskContext {
+            var ctx = AskContext.init(
+                alloc,
+                testConfig(),
+                testPromptRunDeps(stdout_capture, stderr_capture, testPresentKeyStartup),
+                "/tmp/workspace",
+            );
+            ctx.output_mode = mode;
+            return ctx;
+        }
+
+        fn pushCompleted(
+            ctx: *AskContext,
+            turn_id: u64,
+            assistant: []const u8,
+            presentation_text: ?[]const u8,
+            synthetic_empty: types.SyntheticEmpty,
+        ) !void {
+            ctx.active_turn_id = turn_id;
+            const deps = agentRuntimeDeps(ctx);
+            const owned = try types.dupeFinishedPrompt(std.heap.c_allocator, .{
+                .turn = .{ .assistant = .{
+                    .user = .{ .text = @constCast("prompt") },
+                    .assistant = @constCast(assistant),
+                } },
+                .presentation_text = presentation_text,
+                .terminal_outcome = .completed,
+                .synthetic_empty = synthetic_empty,
+            });
+            try deps.push_event(deps.ctx, .{ .finish_prompt = try worker_runtime.box(std.heap.c_allocator, owned) });
+        }
+
+        fn expectRenderedJson(
+            alloc: Allocator,
+            result: PromptRunResult,
+            stream_events: bool,
+            expected_output: []const u8,
+            expected_final: []const u8,
+        ) !void {
+            const rendered = try renderResultObject(alloc, result, stream_events);
+            defer alloc.free(rendered);
+            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, rendered, .{});
+            defer parsed.deinit();
+            if (stream_events) {
+                try std.testing.expectEqualStrings("result", parsed.value.object.get("type").?.string);
+            }
+            try std.testing.expectEqualStrings(expected_output, parsed.value.object.get("output").?.string);
+            try std.testing.expectEqualStrings(expected_final, parsed.value.object.get("final_output").?.string);
+        }
+
+        fn recordTrace(
+            arena: Allocator,
+            list: *std.ArrayList([]const u8),
+            turn_id: u64,
+            reason: []const u8,
+            prev_bytes: usize,
+            segment_bytes: usize,
+            next_bytes: usize,
+            synthetic: []const u8,
+            source_bytes: usize,
+        ) !void {
+            const line = try arena.print(
+                "[cli_ask] event=final_output_update turn_id={d} outcome=completed reason={s} prev_bytes={d} segment_bytes={d} next_bytes={d} synthetic={s} source_bytes={d}",
+                .{ turn_id, reason, prev_bytes, segment_bytes, next_bytes, synthetic, source_bytes },
+            );
+            try list.append(arena, line);
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const trace_path = try std.Io.Dir.path.join(arena, &.{ root, "trace.log" });
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "cli_ask");
+
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var expected_traces: std.ArrayList([]const u8) = .empty;
+
+    // Single-turn unfenced reply preserves paired inline Markdown and escaped stars while trimming whitespace.
+    const single_raw = "\n\tUse `src/main.zig`, **bold**, *italic*, ***both***, and **p\\***.\r\n ";
+    const single_expected = "Use `src/main.zig`, **bold**, *italic*, ***both***, and **p\\***.";
+    try std.testing.expect(single_raw.len > single_expected.len);
+
+    var json_final: []u8 = &.{};
+    defer alloc.free(json_final);
+    var json_output: []u8 = &.{};
+    defer alloc.free(json_output);
+
+    for ([_]OutputMode{ .json, .stream_events }, 0..) |mode, idx| {
+        const turn_id: u64 = idx + 1;
+        var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture, mode);
+        defer ctx.deinit();
+        const deps = agentRuntimeDeps(&ctx);
+        try deps.push_text(deps.ctx, .{ .assistant_source = single_raw });
+        try Helper.pushCompleted(&ctx, turn_id, single_raw, null, .none);
+
+        const result = try takePromptRunResult(&ctx, alloc);
+        defer result.deinit(alloc);
+        try std.testing.expectEqualStrings(single_expected, result.final_output);
+        try std.testing.expectEqualStrings(single_raw, result.assistant_output);
+        try std.testing.expectEqualStrings(single_raw, result.final_source);
+        try Helper.expectRenderedJson(alloc, result, mode == .stream_events, single_raw, single_expected);
+        try Helper.recordTrace(arena, &expected_traces, turn_id, "appended", 0, single_expected.len, single_expected.len, "none", single_raw.len);
+
+        if (mode == .json) {
+            json_final = try alloc.dupe(u8, result.final_output);
+            json_output = try alloc.dupe(u8, result.assistant_output);
+        } else {
+            try std.testing.expectEqualStrings(json_final, result.final_output);
+            try std.testing.expectEqualStrings(json_output, result.assistant_output);
+        }
+    }
+
+    // Multi-turn join of two unfenced Markdown replies preserves Markdown in both segments.
+    {
+        var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture, .json);
+        defer ctx.deinit();
+        const seg1 = "First **one**.\n";
+        const seg1_trimmed = "First **one**.";
+        const seg2 = "\nSecond `two`.\n";
+        const seg2_trimmed = "Second `two`.";
+        const joined = "First **one**.\n\nSecond `two`.";
+
+        try Helper.pushCompleted(&ctx, 10, seg1, null, .none);
+        try std.testing.expectEqualStrings(seg1_trimmed, ctx.final_output.items);
+        try std.testing.expectEqualStrings(seg1, ctx.final_source.items);
+        try Helper.recordTrace(arena, &expected_traces, 10, "appended", 0, seg1_trimmed.len, seg1_trimmed.len, "none", seg1.len);
+
+        try Helper.pushCompleted(&ctx, 11, seg2, null, .none);
+        try std.testing.expectEqualStrings(joined, ctx.final_output.items);
+        try std.testing.expectEqualStrings(seg2, ctx.final_source.items);
+        try Helper.recordTrace(arena, &expected_traces, 11, "appended", seg1_trimmed.len, seg2_trimmed.len, joined.len, "none", seg2.len);
+    }
+
+    // Fenced replies stay verbatim untrimmed, including trailing blank lines.
+    for ([_][]const u8{
+        "  ```zig\nconst x = 1;\n```\n\n",
+        "\t~~~\nconst y = 2;\n~~~\n\n",
+    }, 0..) |fenced_raw, idx| {
+        const turn_id: u64 = 20 + idx;
+        var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture, .json);
+        defer ctx.deinit();
+        try Helper.pushCompleted(&ctx, turn_id, fenced_raw, null, .none);
+        try std.testing.expectEqualStrings(fenced_raw, ctx.final_output.items);
+        try std.testing.expectEqualStrings(fenced_raw, ctx.final_source.items);
+        try Helper.recordTrace(arena, &expected_traces, turn_id, "appended", 0, fenced_raw.len, fenced_raw.len, "none", fenced_raw.len);
+    }
+
+    // Leading assistant intro line is stripped while preserving inline Markdown.
+    {
+        var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture, .json);
+        defer ctx.deinit();
+        const intro_raw = "I'm fx\n**hi**";
+        const intro_expected = "**hi**";
+        try Helper.pushCompleted(&ctx, 30, intro_raw, null, .none);
+        try std.testing.expectEqualStrings(intro_expected, ctx.final_output.items);
+        try std.testing.expectEqualStrings(intro_raw, ctx.final_source.items);
+        try Helper.recordTrace(arena, &expected_traces, 30, "appended", 0, intro_expected.len, intro_expected.len, "none", intro_raw.len);
+    }
+
+    // Invisible segments remain skipped_empty and never overwrite final_source.
+    {
+        var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture, .json);
+        defer ctx.deinit();
+        const keep_raw = " Keep **me** ";
+        const keep_expected = "Keep **me**";
+        try Helper.pushCompleted(&ctx, 40, keep_raw, null, .none);
+        try std.testing.expectEqualStrings(keep_expected, ctx.final_output.items);
+        try std.testing.expectEqualStrings(keep_raw, ctx.final_source.items);
+        try Helper.recordTrace(arena, &expected_traces, 40, "appended", 0, keep_expected.len, keep_expected.len, "none", keep_raw.len);
+
+        const invisible = [_][]const u8{ "` `", "`` ``", "**` `**", "I'm fx\n` `" };
+        for (invisible, 0..) |blank, idx| {
+            const turn_id: u64 = 41 + idx;
+            try Helper.pushCompleted(&ctx, turn_id, blank, null, .none);
+            try std.testing.expectEqualStrings(keep_expected, ctx.final_output.items);
+            try std.testing.expectEqualStrings(keep_raw, ctx.final_source.items);
+            try Helper.recordTrace(arena, &expected_traces, turn_id, "skipped_empty", keep_expected.len, 0, keep_expected.len, "none", keep_raw.len);
+        }
+    }
+
+    // Replacing a synthetic fallback preserves trimmed inline Markdown and emits replaced_synthetic.
+    {
+        var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture, .json);
+        defer ctx.deinit();
+        const done = "Done.";
+        const reply_raw = " **hi** ";
+        const reply_expected = "**hi**";
+        try Helper.pushCompleted(&ctx, 50, done, null, .all);
+        try std.testing.expectEqualStrings(done, ctx.final_output.items);
+        try std.testing.expectEqualStrings(done, ctx.final_source.items);
+        try Helper.recordTrace(arena, &expected_traces, 50, "appended", 0, done.len, done.len, "all", done.len);
+
+        try Helper.pushCompleted(&ctx, 51, reply_raw, null, .none);
+        try std.testing.expectEqualStrings(reply_expected, ctx.final_output.items);
+        try std.testing.expectEqualStrings(reply_raw, ctx.final_source.items);
+        try std.testing.expect(!ctx.final_output_is_synthetic);
+        try Helper.recordTrace(arena, &expected_traces, 51, "replaced_synthetic", done.len, reply_expected.len, reply_expected.len, "none", reply_raw.len);
+    }
+
+    // Distinct presentation_text updates final_output while preserving untrimmed turn.assistant in final_source.
+    {
+        var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture, .json);
+        defer ctx.deinit();
+        const assistant_raw = "  Source **text**  ";
+        const presentation_raw = "\nShown `text`\n";
+        const presentation_expected = "Shown `text`";
+        try Helper.pushCompleted(&ctx, 60, assistant_raw, presentation_raw, .none);
+        try std.testing.expectEqualStrings(presentation_expected, ctx.final_output.items);
+        try std.testing.expectEqualStrings(assistant_raw, ctx.final_source.items);
+        try Helper.recordTrace(arena, &expected_traces, 60, "appended", 0, presentation_expected.len, presentation_expected.len, "none", assistant_raw.len);
+    }
+
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", arena, .limited(1 << 16));
+    var actual_traces: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, trace, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.find(u8, line, "[cli_ask] event=final_output_update ")) |pos| {
+            try actual_traces.append(arena, line[pos..]);
+        }
+    }
+    try std.testing.expectEqual(expected_traces.items.len, actual_traces.items.len);
+    for (expected_traces.items, actual_traces.items) |expected, actual| {
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}
+
+test "CLI final output fuzz matches reference model across Markdown and fences" {
+    const presentation = @import("../agent/runtime/assistant_stream.zig");
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const trace_path = try std.Io.Dir.path.join(arena, &.{ root, "fuzz-trace.log" });
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "cli_ask");
+
+    const tokens = [_][]const u8{
+        "*",
+        "**",
+        "`",
+        "``",
+        "~",
+        "\\",
+        "_",
+        "[",
+        "]",
+        " ",
+        "\t",
+        "\r",
+        "\n",
+        "a",
+        "b",
+        "p",
+        "x",
+        "Z",
+        "0",
+        "9",
+        "é",
+        "—",
+        "中",
+    };
+    const fence_lines = [_][]const u8{
+        "```\n",
+        "  ```zig\n",
+        "~~~\n",
+        "\t~~~\n",
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x9e37_79b9_7f4a_7c15);
+    const rand = prng.random();
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var expected_traces: std.ArrayList([]const u8) = .empty;
+    var trace_turn_id: u64 = 0;
+
+    const traced_iterations: usize = 25;
+    for (0..1000) |iter| {
+        const mode: OutputMode = if (iter % 2 == 0) .json else .stream_events;
+        var ctx = AskContext.init(
+            alloc,
+            testConfig(),
+            testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+            "/tmp/workspace",
+        );
+        defer ctx.deinit();
+        ctx.output_mode = mode;
+        const deps = agentRuntimeDeps(&ctx);
+
+        var model_raw: std.ArrayList(u8) = .empty;
+        defer model_raw.deinit(alloc);
+        var model_final: std.ArrayList(u8) = .empty;
+        defer model_final.deinit(alloc);
+        var model_source: std.ArrayList(u8) = .empty;
+        defer model_source.deinit(alloc);
+
+        const seg_count = rand.intRangeAtMost(usize, 1, 4);
+        var seg: std.ArrayList(u8) = .empty;
+        defer seg.deinit(alloc);
+
+        for (0..seg_count) |_| {
+            seg.clearRetainingCapacity();
+            const target_len = rand.intRangeAtMost(usize, 0, 128);
+            if (target_len >= 7 and rand.uintLessThan(u8, 8) == 0) {
+                try seg.appendSlice(alloc, "I'm fx\n");
+            }
+            if (target_len > seg.items.len and rand.uintLessThan(u8, 12) == 0) {
+                const fence = fence_lines[rand.uintLessThan(usize, fence_lines.len)];
+                if (seg.items.len + fence.len <= target_len) {
+                    try seg.appendSlice(alloc, fence);
+                }
+            }
+            while (seg.items.len < target_len) {
+                const tok = tokens[rand.uintLessThan(usize, tokens.len)];
+                if (seg.items.len + tok.len > target_len) {
+                    try seg.append(alloc, 'a');
+                    continue;
+                }
+                try seg.appendSlice(alloc, tok);
+                if (rand.uintLessThan(u8, 24) == 0) {
+                    const fence = fence_lines[rand.uintLessThan(usize, fence_lines.len)];
+                    if (seg.items.len + fence.len <= target_len) {
+                        try seg.appendSlice(alloc, fence);
+                    }
+                }
+            }
+
+            const raw = seg.items;
+            const prev_bytes = model_final.items.len;
+            const record_trace = iter < traced_iterations;
+            if (record_trace) {
+                trace_turn_id += 1;
+                ctx.active_turn_id = trace_turn_id;
+            }
+
+            const owned = try types.dupeFinishedPrompt(std.heap.c_allocator, .{
+                .turn = .{ .assistant = .{
+                    .user = .{ .text = @constCast("prompt") },
+                    .assistant = @constCast(raw),
+                } },
+                .terminal_outcome = .completed,
+            });
+            try deps.push_event(deps.ctx, .{ .finish_prompt = try worker_runtime.box(std.heap.c_allocator, owned) });
+
+            if (!try presentation.hasVisibleCompletedPresentation(alloc, raw)) {
+                if (record_trace) {
+                    try expected_traces.append(arena, try arena.print(
+                        "[cli_ask] event=final_output_update turn_id={d} outcome=completed reason=skipped_empty prev_bytes={d} segment_bytes=0 next_bytes={d} synthetic=none source_bytes={d}",
+                        .{ trace_turn_id, prev_bytes, model_final.items.len, model_source.items.len },
+                    ));
+                }
+            } else {
+                const rendered = presentation.textForCompletedPresentation(raw, text_utils.sanitizeAssistantText(raw));
+                try presentation.appendParagraphSegment(alloc, &model_raw, raw);
+                const combined = presentation.textForCompletedPresentation(model_raw.items, text_utils.sanitizeAssistantText(model_raw.items));
+                model_final.clearRetainingCapacity();
+                try model_final.appendSlice(alloc, combined);
+                model_source.clearRetainingCapacity();
+                try model_source.appendSlice(alloc, raw);
+                if (record_trace) {
+                    try expected_traces.append(arena, try arena.print(
+                        "[cli_ask] event=final_output_update turn_id={d} outcome=completed reason=appended prev_bytes={d} segment_bytes={d} next_bytes={d} synthetic=none source_bytes={d}",
+                        .{ trace_turn_id, prev_bytes, rendered.len, model_final.items.len, model_source.items.len },
+                    ));
+                }
+            }
+
+            try std.testing.expectEqualStrings(model_final.items, ctx.final_output.items);
+            try std.testing.expectEqualStrings(model_source.items, ctx.final_source.items);
+        }
+
+        const result = try takePromptRunResult(&ctx, alloc);
+        defer result.deinit(alloc);
+        try std.testing.expectEqualStrings(model_final.items, result.final_output);
+        try std.testing.expectEqualStrings(model_source.items, result.final_source);
+
+        const rendered_json = try renderResultObject(alloc, result, mode == .stream_events);
+        defer alloc.free(rendered_json);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, rendered_json, .{});
+        defer parsed.deinit();
+        if (mode == .stream_events) {
+            try std.testing.expectEqualStrings("result", parsed.value.object.get("type").?.string);
+        }
+        try std.testing.expectEqualStrings(model_final.items, parsed.value.object.get("final_output").?.string);
+
+        if (iter == traced_iterations - 1) {
+            debug_trace.shutdown();
+        }
+    }
+
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "fuzz-trace.log", arena, .limited(1 << 20));
+    var actual_traces: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, trace, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.find(u8, line, "[cli_ask] event=final_output_update ")) |pos| {
+            try actual_traces.append(arena, line[pos..]);
+        }
+    }
+    try std.testing.expectEqual(expected_traces.items.len, actual_traces.items.len);
+    for (expected_traces.items, actual_traces.items) |expected, actual| {
+        try std.testing.expectEqualStrings(expected, actual);
     }
 }
 
