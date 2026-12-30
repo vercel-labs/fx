@@ -3539,6 +3539,8 @@ fn handleKernelJournalOpen(
         error.SessionHasStore => return err,
     };
     defer opened.checkpoint_meta.free(alloc);
+    defer types.freeRuntimeContext(alloc, opened.open_input_ids);
+    try active.steering.seedInputIds(state.alloc, opened.open_input_ids);
     // The history holds its own copies of every staged image it named.
     active.staged_images.clear(state.alloc);
     // The host runs the follow-ups the journal held, after any resume.
@@ -3980,7 +3982,11 @@ fn startPromptWithInputId(
         debug_trace.logf("session", "event=libfx_yield_request_cleared session={s} reason=new_prompt", .{session.session_id});
     }
     if (accepts_steering) {
-        session.steering.open(state.alloc);
+        const has_left = session.sink.leftTurn() != null;
+        const parsed = if (has_left) try std.json.parseFromSlice(std.json.Value, alloc, msg.params_raw.?, .{}) else null;
+        defer if (parsed) |p| mem_utils.deinitParsed(p);
+        const resuming = if (parsed) |p| p.value == .object and (acp_types.fxMetaBool(p.value.object, "continueRecovery") orelse false) else false;
+        session.steering.openWith(state.alloc, has_left, !has_left or resuming);
     }
     if (comptime host_target.is_wasm) {
         unused_v2_input_id = null;
