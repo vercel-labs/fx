@@ -12,6 +12,7 @@ How-to details copied word for word from the old root `AGENTS.md` and `tests/AGE
 
 * Format changed Zig files with `zig fmt`. Use `camelCase` for functions, `snake_case` for variables, fields, and files, and `PascalCase` for types. Use `pub` only for declarations used outside the file.
 * Write `fx` except in exact identifiers. Use kebab-case for CLI flags. No emoji in code, output, or docs. Don't use double hyphens as punctuation in prose.
+* Write keyboard keys and chords in lowercase (such as `ctrl+g`, `alt+k`, `shift+tab`, `esc`, `enter`, `tab`, `space`, `delete`), keeping arrows as they are; rephrase so a sentence never starts with a key (such as `Press esc to cancel.`). Enforced by `python3 -m scripts.check_key_spelling` (RULES W7).
 * Treat any fixture, screenshot, trace, or example you plan to share as public. Use synthetic data and paths such as `/Users/example/`. Never include personal paths, credentials, team IDs, internal slugs, or private conversations (RULES S3, RULES W9). Don't commit generated state from `.fx/`, `.zig-cache/`, or `zig-out/`.
 
 ## Architecture

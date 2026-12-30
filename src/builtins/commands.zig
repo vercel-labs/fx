@@ -634,7 +634,7 @@ const top_level_specs_src = [_]TopLevelSpec{
         },
         .details = &.{
             "Add the load line to ~/.bashrc, ~/.zshrc, or ~/.config/fish/config.fish to keep it in new shells.",
-            "Tab completes commands, flags, setting keys after fx config get, set, and unset, and fixed flag values.",
+            "Press tab to complete commands, flags, setting keys after fx config get, set, and unset, and fixed flag values.",
         },
     },
     .{
@@ -660,7 +660,7 @@ const top_level_specs_src = [_]TopLevelSpec{
         .options = &json_only_option_docs,
         .details = &.{
             "Themes come from fx and from files in ~/.fx/themes. Choose one with /theme or fx theme set <name>.",
-            "In the terminal, /theme opens the list on the theme in use. Each move shows the highlighted theme on the whole screen without saving it; Enter chooses and saves it, and Esc goes back to the theme in use.",
+            "In the terminal, /theme opens the list on the theme in use. Each move shows the highlighted theme on the whole screen without saving it; enter chooses and saves it, and esc goes back to the theme in use.",
             "set checks the theme first, as fx config set theme does: it refuses a name no theme has or a theme that does not load, and changes nothing then. It saves the theme for every workspace and warns about keys fx ignores.",
             "show names the theme value, where it is set (FX_THEME, ~/.fx/settings.json, or the default), the theme whose colors show, and the light or dark mode with how fx knows it.",
             "check reads a theme by name, with its -dark or -light sibling, or a file by path, and names each problem by its key. It exits 1 when the theme does not load; keys fx ignores are warnings.",
@@ -815,7 +815,7 @@ const top_level_flags_src = [_]TopLevelFlag{
     },
     .{
         .usage = "--instances <n>",
-        .description = "Start n fx instances in one interactive session, each with its own conversation; Down on an empty composer, Ctrl+X, or /agents lists them to switch",
+        .description = "Start n fx instances in one interactive session, each with its own conversation; down on an empty composer, ctrl+x, or /agents lists them to switch",
     },
     .{
         .usage = "--control-dir <path>",
