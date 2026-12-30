@@ -2149,7 +2149,7 @@ pub fn Runtime(comptime App: type) type {
                     break :blk refresh_transport.provider();
                 } else base_context.oauth_transport;
                 // An own turn is admitted on the input loop, which never waits for a sign-in server.
-                var saved: ?credentials.Resolution = if (turn != null) null else credentials.resolveForProvider(alloc, transport, base_context.secret_store, .stored, admission.provider, base_context.credential_source) catch |err| .{ .failure = .{ .source = .fx_login, .err = err } };
+                var saved: ?credentials.Resolution = if (cancel != null) null else credentials.resolveForProvider(alloc, transport, base_context.secret_store, .stored, admission.provider, base_context.credential_source) catch |err| .{ .failure = .{ .source = .fx_login, .err = err } };
                 credential = (if (saved) |*own| auth_runtime.prepareResolvedCredential(alloc, admission.provider, null, own) else auth_runtime.prepareCredential(alloc, transport, base_context.secret_store, admission.provider, base_context.credential_source)) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
                     if (err == error.Cancelled) return error.Cancelled;
