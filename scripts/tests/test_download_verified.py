@@ -245,6 +245,34 @@ class DownloadVerifiedTests(unittest.TestCase):
         self.assertEqual(PAYLOAD, self.output.read_bytes())
         self.assertEqual(1, self.calls())
 
+    def test_invalid_digest_fails_at_once_without_downloading_or_accepting_cache(self) -> None:
+        self.output.write_bytes(PAYLOAD)
+        env = {
+            **os.environ,
+            "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+            "FAKE_CURL_DIR": str(self.tmp),
+            "DOWNLOAD_RETRY_DELAY_SECONDS": "0",
+        }
+        (self.tmp / "plan").write_text("good\n")
+        for bad in (
+            "", "abc", "a" * 63, "a" * 65, DIGEST.upper(), "g" * 64, f" {DIGEST}", f"{DIGEST} ",
+            f"{DIGEST}\n", "a\n::add-mask::x", "a\r::error::forged", "a\n##[add-mask]x", "a\x1b[31m",
+        ):
+            with self.subTest(digest=bad):
+                (self.tmp / "calls").unlink(missing_ok=True)
+                result = subprocess.run(
+                    ["bash", str(SCRIPT), URL, bad, str(self.output)],
+                    env=env, capture_output=True, check=False, timeout=30,
+                )
+                stdout = result.stdout.decode("utf-8", "replace")
+                stderr = result.stderr.decode("utf-8", "replace")
+                self.assertEqual(2, result.returncode, stdout + stderr)
+                self.assertIn("64 lowercase hex", stderr)
+                self.assertEqual(1, len(stderr.splitlines()), repr(stderr))
+                for forbidden in ("\x1b", "\r", "::add-mask::", "##[add-mask]", "::error::forged"):
+                    self.assertNotIn(forbidden, stderr)
+                self.assertEqual(0, self.calls())
+
 
 class BenchWorkflowTests(unittest.TestCase):
     def test_startup_latency_installs_hyperfine_through_the_verified_download(self) -> None:

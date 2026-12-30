@@ -777,6 +777,7 @@ jobs:
         with:
           name: tsan-log-${{ matrix.shard.id }}-run-${{ matrix.run }}
           path: tsan.log
+          retention-days: 7
           if-no-files-found: ignore
 
   # ============================================================================
@@ -1800,6 +1801,7 @@ jobs:
           path: |
             ${{ runner.temp }}/${{ env.ARCHIVE }}
             ${{ runner.temp }}/${{ env.ARCHIVE }}.sha256
+          retention-days: 7
           if-no-files-found: error
 
   # Release's sign-macos checks the candidate before it signs it. This
@@ -2945,6 +2947,7 @@ jobs:
             ${{ runner.temp }}/long-turn-memory/measurements.json
             ${{ runner.temp }}/long-turn-memory/stderr.log
             ${{ runner.temp }}/long-turn-memory/stdout.json
+          retention-days: 14
           if-no-files-found: warn
 
   agent-capacity:
@@ -2978,6 +2981,7 @@ jobs:
           path: |
             ${{ runner.temp }}/agent-capacity/measurements.json
             ${{ runner.temp }}/agent-capacity/trace.log
+          retention-days: 14
           if-no-files-found: warn
 
   libfx-ttft:
@@ -3007,8 +3011,8 @@ jobs:
 
       - name: Build libfx artifacts
         run: |
-          zig build -Dnapi-surface=core -Doptimize=ReleaseSafe
-          zig build -Dwasm-surface=core -Doptimize=ReleaseSmall
+          zig build libfx-napi -Dnapi-surface=core -Doptimize=ReleaseSafe
+          zig build fx-core-wasm -Dwasm-surface=core -Doptimize=ReleaseSmall
 
       - name: Install pinned Pi benchmark target
         run: npm install --prefix "$RUNNER_TEMP/libfx-pi" @earendil-works/pi-coding-agent@0.84.4
@@ -3042,6 +3046,7 @@ jobs:
         with:
           name: libfx-ttft-${{ github.sha }}
           path: benchmarks/results/libfx/*.json
+          retention-days: 14
           if-no-files-found: error
 
   signed-macos:
@@ -3110,6 +3115,7 @@ jobs:
             ${{ runner.temp }}/signed-comparison/startup-*/logs/
             ${{ runner.temp }}/signed-comparison/memory-*.json
             ${{ runner.temp }}/signed-source.json
+          retention-days: 14
           if-no-files-found: error
 
   pgso-artifacts:

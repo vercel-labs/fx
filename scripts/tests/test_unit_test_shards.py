@@ -44,14 +44,15 @@ def fake_src(root: pathlib.Path, files: dict[str, int]) -> pathlib.Path:
 
 
 def unit_cache_keys(workflow: str) -> list[str]:
-    """Every literal ci-unit-* Zig cache key in `workflow`, quoted or not, with
-    or without a trailing comment; keys built from an expression are left out."""
+    """Every literal pr-unit-* or ci-unit-* Zig cache key in `workflow`, quoted
+    or not, with or without a trailing comment; keys built from an expression
+    are left out."""
     keys = []
     for value in re.findall(r"(?m)^[ \t]+cache-key:[ \t]*(.+?)[ \t]*$", workflow):
         value = re.sub(r"[ \t]+#.*$", "", value).strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1]
-        if value.startswith("ci-unit-") and "${{" not in value:
+        if value.startswith(("pr-unit-", "ci-unit-")) and "${{" not in value:
             keys.append(value)
     return keys
 
@@ -784,14 +785,31 @@ class UnitTestShardTests(unittest.TestCase):
         self.assertEqual(0, check.returncode, check.stderr)
 
     def test_every_unit_cache_key_names_a_shard_main_saves(self) -> None:
-        ci = shards.PR_YML.read_text(encoding="utf-8")
-        count = int(re.search(r"UNIT_SHARD_COUNT: (\d+)", without_yaml_comments(ci)).group(1))
-        saved = {f"pr-unit-ReleaseSafe-{i}" for i in range(count)} | {f"ci-unit-ReleaseSafe-{i}" for i in range(count)}
+        saved = {
+            "pr-unit-ReleaseSafe-0",
+            "pr-unit-ReleaseSafe-other",
+            "pr-unit-linux-arm64-ReleaseSafe-0",
+            "pr-unit-linux-arm64-ReleaseSafe-other",
+            "ci-unit-ReleaseSafe-0",
+        }
         self.assertEqual([], unsaved_unit_cache_keys(REPO_ROOT / ".github" / "workflows", saved))
+        # Numeric shards 0..7 share the -0 cache and only shard 0 (plus shard
+        # other where present) saves it, so 8 shards never race or duplicate.
+        ci = without_yaml_comments(shards.PR_YML.read_text(encoding="utf-8"))
+        for job_name, expected_key, expected_if in (
+            ("unit", "pr-unit-ReleaseSafe-${{ matrix.shard == 'other' && 'other' || '0' }}", "matrix.shard == 0 || matrix.shard == 'other'"),
+            ("linux-arm64-unit", "pr-unit-linux-arm64-ReleaseSafe-${{ matrix.shard == 'other' && 'other' || '0' }}", "matrix.shard == 0 || matrix.shard == 'other'"),
+            ("macos-unit-build", "pr-macos-unit-build-ReleaseSafe-0", "matrix.shard == 0"),
+        ):
+            with self.subTest(job=job_name):
+                job = workflow_job(ci, job_name)
+                self.assertIn(f"cache-key: {expected_key}\n", job)
+                self.assertIn(f"if: {expected_if}\n        uses: ./.github/actions/save-zig-cache\n", job)
         # Quotes or a trailing comment must not hide a key.
         for written in ('"ci-unit-ReleaseSafe"', "'ci-unit-ReleaseSafe'", "ci-unit-ReleaseSafe  # old"):
             with self.subTest(written=written):
                 self.assertEqual(["ci-unit-ReleaseSafe"], unit_cache_keys(f"        with:\n          cache-key: {written}\n"))
+        self.assertEqual(["pr-unit-ReleaseSafe-1"], unit_cache_keys("        with:\n          cache-key: pr-unit-ReleaseSafe-1\n"))
         self.assertEqual([], unit_cache_keys("          cache-key: ci-unit-ReleaseSafe-${{ matrix.shard }}\n"))
 
     def test_reading_unit_cache_keys_is_linear_on_blank_lines(self) -> None:

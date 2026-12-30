@@ -137,4 +137,5 @@ jobs:
           path: |
             ${{ runner.temp }}/fx-macos-aarch64.tar.gz
             ${{ runner.temp }}/fx-macos-aarch64.tar.gz.sha256
+          retention-days: 30
           if-no-files-found: error

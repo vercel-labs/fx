@@ -20,6 +20,10 @@ fi
 url=$1
 digest=$2
 output=$3
+if ! [[ "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "::error::expected SHA-256 digest must be 64 lowercase hex characters (got ${#digest} chars)" >&2
+  exit 2
+fi
 attempts=${DOWNLOAD_ATTEMPTS:-5}
 # The loop compares attempts with -ge, which fails on a value that is not a
 # whole number or is too large for the shell, and a failed test in an if never
