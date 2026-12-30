@@ -754,6 +754,7 @@ const sigtermHandOffMs = 250;
 // The agents that hand off on SIGTERM, each with its bound; one process
 // listener serves them all.
 const sigtermAgents = new Map();
+let sigtermListening = false;
 let sigtermHandingOff = false;
 
 /**
@@ -783,14 +784,22 @@ function sigtermBound(option) {
   return checkHandOffBound(within, "createFxAgent() handOffOnSigterm within");
 }
 
+function setSigtermListening(on) {
+  if (sigtermListening === on) return;
+  sigtermListening = on;
+  if (on) process.on("SIGTERM", handOffAll);
+  else process.removeListener("SIGTERM", handOffAll);
+}
+
 // The agent hands off on SIGTERM until it closes.
 function watchSigterm(agent, within) {
-  if (sigtermAgents.size === 0) process.on("SIGTERM", handOffAll);
+  if (!sigtermHandingOff) setSigtermListening(true);
   sigtermAgents.set(agent, within);
+  if (sigtermHandingOff) void agent.handOff({ within }).catch(() => {});
   const close = agent.close.bind(agent);
   agent.close = () => {
     sigtermAgents.delete(agent);
-    if (sigtermAgents.size === 0 && !sigtermHandingOff) process.removeListener("SIGTERM", handOffAll);
+    if (sigtermAgents.size === 0 && !sigtermHandingOff) setSigtermListening(false);
     return close();
   };
 }
@@ -802,8 +811,14 @@ function watchSigterm(agent, within) {
 async function handOffAll() {
   if (sigtermHandingOff) return;
   sigtermHandingOff = true;
-  await Promise.allSettled([...sigtermAgents].map(([agent, within]) => agent.handOff({ within })));
-  process.removeListener("SIGTERM", handOffAll);
+  const handedOff = new Set();
+  for (;;) {
+    const pending = [...sigtermAgents].filter(([agent]) => !handedOff.has(agent));
+    if (pending.length === 0) break;
+    for (const [agent] of pending) handedOff.add(agent);
+    await Promise.allSettled(pending.map(([agent, within]) => agent.handOff({ within })));
+  }
+  setSigtermListening(false);
   process.kill(process.pid, "SIGTERM");
 }
 

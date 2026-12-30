@@ -2,7 +2,7 @@
 // ChatGPT plan's credentials are checked and refreshed, and the headers that
 // carry them. `subscription.js` adds them at the fetch edge. TLA+ model:
 // `tests/tla/sdk/ProviderAuth.tla`.
-import { hostFetch } from "./oauth.js";
+import { hostFetch, signInError } from "./oauth.js";
 import { normalizeCredentials } from "./subscription.js";
 
 export const chatgptIssuer = "https://auth.openai.com";
@@ -29,10 +29,12 @@ export function normalizeChatgptCredentials(value) {
 
 /**
  * Exchanges a refresh token at OpenAI. Keeps the old refresh token when the
- * response does not rotate it.
+ * response does not rotate it, and confirms the new token is for the same
+ * account.
  */
 export async function refreshChatgptCredentials(credentials, { fetch, signal } = {}) {
   if (credentials.refreshToken === undefined) throw new TypeError("ChatGPT credentials have no refreshToken");
+  const accountId = credentials.accountId ?? normalizeChatgptCredentials(credentials).accountId;
   const response = await hostFetch(fetch)(`${chatgptIssuer}/oauth/token`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -52,7 +54,10 @@ export async function refreshChatgptCredentials(credentials, { fetch, signal } =
     refreshToken: tokens.refresh_token ?? credentials.refreshToken,
     ...(Number.isFinite(tokens.expires_in) ? { expiresAt: Date.now() + tokens.expires_in * 1000 } : {}),
   });
-  return next.accountId === credentials.accountId ? next : { ...next, accountId: credentials.accountId };
+  if (next.accountId !== accountId) {
+    throw signInError("LIBFX_CHATGPT_ACCOUNT_CHANGED", "The refreshed ChatGPT token belongs to a different account");
+  }
+  return next;
 }
 
 /** Codex on a ChatGPT plan, for `createSubscriptionAuthorizer()`. */
