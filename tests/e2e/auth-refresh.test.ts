@@ -1165,7 +1165,7 @@ test(
       );
       const rejectedJson = JSON.parse(rejected.stdout);
       expect(rejectedJson).toMatchObject({ exit_code: 1, steps: 0, tool_calls: [] });
-      expect(rejectedJson.error).toBeUndefined();
+      expect(rejectedJson.error).toBe("ModelError");
       // The rejected prompt is kept, as any interrupted turn is (D1).
       const rejectedSessionId = rejectedJson.session_id as string;
       expect(rejectedSessionId.length).toBeGreaterThan(0);

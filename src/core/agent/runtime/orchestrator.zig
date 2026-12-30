@@ -666,9 +666,9 @@ const RetryLimitEnding = struct { notice: []const u8, outcome: []const u8 };
 
 fn retryLimitEnding(comptime limit: runtime_tool_admission.RetryLimit) RetryLimitEnding {
     return switch (limit) {
-        .malformed_arguments => .{ .notice = repeated_malformed_arguments_notice, .outcome = "repeated_malformed_tool_arguments" },
-        .terminal_validation => .{ .notice = repeated_terminal_validation_notice, .outcome = "terminal_validation_retry" },
-        .shell_execution_failure => .{ .notice = repeated_shell_execution_failure_notice, .outcome = "repeated_shell_execution_failure" },
+        .malformed_arguments => .{ .notice = repeated_malformed_arguments_notice, .outcome = types.turn_failure_repeated_malformed_args },
+        .terminal_validation => .{ .notice = repeated_terminal_validation_notice, .outcome = types.turn_failure_terminal_validation },
+        .shell_execution_failure => .{ .notice = repeated_shell_execution_failure_notice, .outcome = types.turn_failure_repeated_shell },
     };
 }
 const response_language_control =
@@ -13272,8 +13272,9 @@ fn processQueuedPromptInner(
                 deps.pushHookNotice(.warning, notice) catch |err| {
                     debug_trace.logf("hooks", "blocked prompt notice not shown: {t}", .{err});
                 };
+                finalization.noteFailure(types.ModelFailureDiagnostic.init(types.turn_failure_prompt_blocked));
                 try finalization.finish(.failed, null, null);
-                finish_trace.finish("prompt_blocked");
+                finish_trace.finish(types.turn_failure_prompt_blocked);
                 return;
             }
             if (applied.prompt) |rewritten| job.prompt = try arena.dupe(u8, rewritten);
@@ -18816,7 +18817,7 @@ fn processQueuedPromptLoop(
                                 stop_state,
                                 &finish_trace,
                                 malformed_tool_call_failed_notice,
-                                "malformed_tool_call",
+                                types.turn_failure_malformed_tool_call,
                                 null,
                             );
                             return;
@@ -19877,7 +19878,7 @@ fn processQueuedPromptLoop(
                     stop_state,
                     &finish_trace,
                     if (completion.only_media) try mediaOnlyNotice(arena, gateway_model) else try emptyReplyNotice(arena, provider_reason, empty_reply_follow_up),
-                    "empty_reply",
+                    types.turn_failure_empty_reply,
                     null,
                 );
                 return;

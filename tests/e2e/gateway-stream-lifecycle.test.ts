@@ -4905,7 +4905,7 @@ describe("gateway stream lifecycle", () => {
 
       expect(result.code).toBe(1);
       expect(json.exit_code).toBe(1);
-      expect(json.error).toBeUndefined();
+      expect(json.error).toBe("RepeatedMalformedToolArguments");
       expect(result.stderr).toContain(notice);
       expect(gateway.requestCount()).toBe(3);
       expect(
@@ -18767,7 +18767,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(elapsedMs).toBeLessThan(6_000);
       const json = parseAskJson(result.stdout);
       expect(json.exit_code).toBe(1);
-      expect(json.error).toBeUndefined();
+      expect(json.error).toBe("ModelError");
       expect(json.recovery).toEqual({
         state: "failed",
         attempt: 2,
@@ -18862,7 +18862,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(result.code).toBe(1);
       const json = parseAskJson(result.stdout);
       expect(json.exit_code).toBe(1);
-      expect(json.error).toBeUndefined();
+      expect(json.error).toBe("ModelError");
       expect(json.recovery?.state).toBe("failed");
       expect(json.recovery?.cause).toBe("server");
     } finally {
@@ -19970,7 +19970,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
 
       expect(result.code).toBe(1);
       expect(json.exit_code).toBe(1);
-      expect(json.error).toBeUndefined();
+      expect(json.error).toBe("OutputLimitExceeded");
       expect(json.output).toContain("visible partial output");
       expect(json.output).not.toContain("did not run them");
       expect(json.tool_calls).toEqual([]);

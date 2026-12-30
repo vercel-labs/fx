@@ -293,6 +293,40 @@ pub const TurnFinished = struct {
 /// failure a subagent's parent sees in place of `agent_turn_failed`.
 const output_limit_failure = "output_limit: the reply was cut off at its output-token limit";
 
+pub const turn_failure_repeated_shell = "repeated_shell_execution_failure";
+pub const turn_failure_repeated_malformed_args = "repeated_malformed_tool_arguments";
+pub const turn_failure_terminal_validation = "terminal_validation_retry";
+pub const turn_failure_malformed_tool_call = "malformed_tool_call";
+pub const turn_failure_empty_reply = "empty_reply";
+pub const turn_failure_prompt_blocked = "prompt_blocked";
+
+const turn_failure_codes = [_]struct { []const u8, []const u8 }{
+    .{ turn_failure_repeated_shell, "RepeatedShellExecutionFailure" },
+    .{ turn_failure_repeated_malformed_args, "RepeatedMalformedToolArguments" },
+    .{ turn_failure_terminal_validation, "TerminalValidationRetry" },
+    .{ turn_failure_malformed_tool_call, "MalformedToolCall" },
+    .{ turn_failure_empty_reply, "EmptyReply" },
+    .{ turn_failure_prompt_blocked, "PromptBlockedByHook" },
+};
+
+/// Static error code for a failed or paused turn. Returns a static string
+/// literal; never slices into `finished`.
+pub fn turnErrorCode(finished: *const TurnFinished) []const u8 {
+    if (finished.outcome == .paused) return "UncertainToolReview";
+    if (finished.disposition) |disposition| switch (disposition) {
+        .length_limited => return "OutputLimitExceeded",
+        .step_limited => return "StepLimitExceeded",
+        else => {},
+    };
+    if (finished.failure) |*failure| {
+        const id = failure.view();
+        for (turn_failure_codes) |entry| {
+            if (std.mem.eql(u8, id, entry[0])) return entry[1];
+        }
+    }
+    return "TurnFailed";
+}
+
 /// The failure a turn that ended this way reports, when its own reason says
 /// more than that it failed: the provider's error first, then a reply cut
 /// off at the output limit.

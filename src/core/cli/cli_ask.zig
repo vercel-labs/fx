@@ -3874,6 +3874,8 @@ fn finalizeTurn(raw_ctx: *anyopaque, finished: types.TurnFinished) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (finished.outcome == .failed or finished.outcome == .paused) {
         ctx.failed = true;
+        ctx.typed_error_code = ctx.typed_error_code orelse types.turnErrorCode(&finished);
+        debug_trace.eventf("cli_ask", "ask_turn_failed", .{ .turn_id = finished.turn_id }, "outcome={s} error={s}", .{ @tagName(finished.outcome), ctx.typed_error_code.? });
     }
     if (finished.outcome == .completed or finished.refusal_fallback.active) ctx.refusal_fallback = finished.refusal_fallback;
     if (finished.outcome == .completed) discard_restarted_json_preview(ctx);
@@ -5088,10 +5090,20 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
         .answer_break => if (ctx.raw_has_output) {
             ctx.raw_boundary_pending = true;
         },
-        .operational, .turn_failure, .saved_reply => |text| switch (ctx.output_mode) {
-            .terminal, .terminal_no_color => try ctx.presenter.?.pushText(text),
-            .raw => try ctx.writeStderr(text),
-            .quiet, .json, .stream_events => try writeSeparateStderr(ctx, text),
+        .operational, .turn_failure, .saved_reply => |text| {
+            switch (ctx.output_mode) {
+                .terminal, .terminal_no_color => try ctx.presenter.?.pushText(text),
+                .raw => try ctx.writeStderr(text),
+                .quiet, .json, .stream_events => try writeSeparateStderr(ctx, text),
+            }
+            if (emission == .turn_failure and ctx.output_mode.capturesJson()) {
+                const trimmed = std.mem.trim(u8, text, "\r\n");
+                if (trimmed.len > 0) {
+                    const owned = if (text_utils.isTerminalSafeText(trimmed)) null else try text_utils.dupeTerminalSafeText(ctx.alloc, trimmed);
+                    defer if (owned) |safe| mem_utils.free(ctx.alloc, safe);
+                    recordNotice(ctx, "system", "error", owned orelse trimmed);
+                }
+            }
         },
     }
 }
@@ -5812,6 +5824,7 @@ fn pushCommandOutputComplete(raw_ctx: *anyopaque, id: ?types.ToolLifecycleId) !v
 fn pushHttpError(raw_ctx: *anyopaque, status: std.http.Status, detail: []const u8, credential_source: ?types.CredentialSource) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     ctx.failed = true;
+    ctx.typed_error_code = ctx.typed_error_code orelse "ModelError";
     const auth_failure = auth_runtime.FailureSnapshot.fromHttp(status, credential_source);
     ctx.auth_failure = auth_failure;
     const message = if (auth_failure) |failure|
@@ -5840,18 +5853,25 @@ fn pushHttpError(raw_ctx: *anyopaque, status: std.http.Status, detail: []const u
     }
     // An HTTP error after the terminal hung up prints nothing; the ask ends
     // 129 (`tests/tla/cli_hangup/CliHangupAsk.tla` `RefusedAfterGoneIsQuiet`).
-    if (ctx.terminalHungUp()) {
+    const hung_up = ctx.terminalHungUp();
+    if (hung_up) {
         debug_trace.logf("cli_ask", "dropped the http error line status={d} reason=terminal_hung_up", .{@backingInt(status)});
     } else {
+        recordNotice(ctx, if (auth_failure != null) "auth" else "system", "error", message);
         if (breaks_line) try ctx.writeStderr("\n");
         try ctx.writeStderr("fx ask: ");
         try ctx.writeStderr(message);
         try ctx.writeStderr("\n");
     }
+    var separated = false;
     if (ctx.output_mode.capturesJson()) {
+        separated = ctx.assistant_output.items.len > 0 and
+            ctx.assistant_output.items[ctx.assistant_output.items.len - 1] != '\n';
+        if (separated) try ctx.assistant_output.append(ctx.alloc, '\n');
         try ctx.assistant_output.appendSlice(ctx.alloc, message);
         try ctx.assistant_output.append(ctx.alloc, '\n');
     }
+    debug_trace.eventf("cli_ask", "ask_http_error", .{ .turn_id = ctx.active_turn_id }, "status={d} error={s} separated={} hung_up={}", .{ @backingInt(status), ctx.typed_error_code.?, separated, hung_up });
 }
 
 fn formatToolExecutionError(_: *anyopaque, arena: Allocator, tool_name: []const u8, err: anyerror) ![]const u8 {
@@ -16181,6 +16201,594 @@ test "an MCP question batch that drops typed answers traces how many and why, ne
     try std.testing.expect(std.mem.find(u8, trace, "[cli_ask] dropped mcp question answers count=1 reason=input_ended\n") != null);
     try std.testing.expect(std.mem.find(u8, trace, "[cli_ask] dropped mcp question answers count=1 reason=terminal_hung_up\n") != null);
     try std.testing.expect(std.mem.find(u8, trace, "design") == null);
+}
+
+test "CLI ask pushHttpError sets ModelError, records notice, and separates non-newline output" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const trace_path = try std.Io.Dir.path.join(arena, &.{ root, "trace.log" });
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "cli_ask");
+
+    const secret_sentinel = "vck_fxsentinel0d7e2e0gatewaykey01";
+    const raw_marker = "upstream-raw-body-marker";
+    const detail =
+        "{\"error\":{\"code\":\"quota_for_entity_exceeded\",\"message\":\"quota hit " ++
+        raw_marker ++ " " ++ secret_sentinel ++ "\"}}";
+
+    const StatusCase = struct {
+        status: std.http.Status,
+        credential_source: ?types.CredentialSource,
+        expected_topic: []const u8,
+    };
+    const status_cases = [_]StatusCase{
+        .{ .status = .unauthorized, .credential_source = .ai_gateway_api_key, .expected_topic = "auth" },
+        .{ .status = .unauthorized, .credential_source = null, .expected_topic = "system" },
+        .{ .status = .payment_required, .credential_source = .ai_gateway_api_key, .expected_topic = "system" },
+        .{ .status = .forbidden, .credential_source = .ai_gateway_api_key, .expected_topic = "system" },
+        .{ .status = .internal_server_error, .credential_source = .ai_gateway_api_key, .expected_topic = "system" },
+    };
+    const modes = [_]OutputMode{ .json, .stream_events };
+    const initials = [_][]const u8{ "", "Prior line.\n", "Checking." };
+
+    var turn_id: u64 = 0;
+    for (status_cases) |sc| {
+        for (modes) |mode| {
+            for (initials) |initial| {
+                for ([_]bool{ false, true }) |hung_up| {
+                    turn_id += 1;
+                    errdefer std.debug.print(
+                        "pushHttpError case failed turn_id={d} status={d} cred={} mode={s} initial_len={d} hung_up={}\n",
+                        .{ turn_id, @backingInt(sc.status), sc.credential_source != null, @tagName(mode), initial.len, hung_up },
+                    );
+
+                    var stdout_capture: TestCapture = .{};
+                    defer stdout_capture.deinit(alloc);
+                    var stderr_capture: TestCapture = .{};
+                    defer stderr_capture.deinit(alloc);
+                    var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
+                    if (hung_up) deps.stdout_hung_up = StdoutHungUp.yes;
+
+                    var ctx = AskContext.init(alloc, testConfig(), deps, "/tmp/workspace");
+                    defer ctx.deinit();
+                    ctx.output_mode = mode;
+                    ctx.presenter = null;
+                    ctx.active_turn_id = turn_id;
+                    try ctx.assistant_output.appendSlice(alloc, initial);
+
+                    try pushHttpError(@ptrCast(&ctx), sc.status, detail, sc.credential_source);
+
+                    const expected_auth = auth_runtime.FailureSnapshot.fromHttp(sc.status, sc.credential_source);
+                    const expected_message = if (expected_auth) |failure|
+                        try failure.renderText(alloc)
+                    else
+                        try gateway_error_format.formatHttpErrorMessage(alloc, sc.status, detail);
+                    defer alloc.free(expected_message);
+
+                    const expected_separated = initial.len > 0 and initial[initial.len - 1] != '\n';
+                    const expected_output = try alloc.print(
+                        "{s}{s}{s}\n",
+                        .{ initial, if (expected_separated) "\n" else "", expected_message },
+                    );
+                    defer alloc.free(expected_output);
+
+                    try std.testing.expect(ctx.failed);
+                    try std.testing.expect(!ctx.has_model_output);
+                    try std.testing.expect(ctx.typed_error_code != null);
+                    try std.testing.expectEqualStrings("ModelError", ctx.typed_error_code.?);
+                    try std.testing.expectEqualStrings(expected_output, ctx.assistant_output.items);
+
+                    const result = try takePromptRunResult(&ctx, alloc);
+                    defer result.deinit(alloc);
+                    try std.testing.expectEqual(@as(u8, 1), result.exit_code);
+                    try std.testing.expect(!result.isPartial());
+                    try std.testing.expect(result.error_code != null);
+                    try std.testing.expectEqualStrings("ModelError", result.error_code.?);
+
+                    const rendered = try renderResultObject(alloc, result, mode == .stream_events);
+                    defer alloc.free(rendered);
+                    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, rendered, .{});
+                    defer parsed.deinit();
+                    const obj = parsed.value.object;
+                    if (mode == .stream_events) {
+                        try std.testing.expectEqualStrings("result", obj.get("type").?.string);
+                    }
+                    try std.testing.expectEqual(@as(i64, 1), obj.get("exit_code").?.integer);
+                    try std.testing.expect(obj.get("error") != null);
+                    try std.testing.expectEqualStrings("ModelError", obj.get("error").?.string);
+                    try std.testing.expectEqualStrings(expected_output, obj.get("output").?.string);
+                    try std.testing.expect(obj.get("partial") == null);
+                    try std.testing.expectEqual(expected_auth != null, obj.get("auth_failure") != null);
+
+                    const notices = obj.get("notices").?.array.items;
+                    if (hung_up) {
+                        try std.testing.expectEqual(@as(usize, 0), notices.len);
+                        try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
+                    } else {
+                        try std.testing.expectEqual(@as(usize, 1), notices.len);
+                        const notice = notices[0].object;
+                        try std.testing.expectEqualStrings(sc.expected_topic, notice.get("topic").?.string);
+                        try std.testing.expectEqualStrings("error", notice.get("tone").?.string);
+                        try std.testing.expectEqualStrings(expected_message, notice.get("text").?.string);
+                    }
+
+                    try std.testing.expect(std.mem.find(u8, rendered, secret_sentinel) == null);
+                    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, secret_sentinel) == null);
+                    if (expected_auth != null) {
+                        try std.testing.expect(std.mem.find(u8, rendered, raw_marker) == null);
+                        try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, raw_marker) == null);
+                    }
+                }
+            }
+        }
+    }
+
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", arena, .limited(1 << 20));
+    var check_turn_id: u64 = 0;
+    for (status_cases) |sc| {
+        for (modes) |_| {
+            for (initials) |initial| {
+                const expected_separated = initial.len > 0 and initial[initial.len - 1] != '\n';
+                for ([_]bool{ false, true }) |hung_up| {
+                    check_turn_id += 1;
+                    const needle = try arena.print(
+                        "[cli_ask] event=ask_http_error turn_id={d} status={d} error=ModelError separated={} hung_up={}\n",
+                        .{ check_turn_id, @backingInt(sc.status), expected_separated, hung_up },
+                    );
+                    try std.testing.expect(std.mem.find(u8, trace, needle) != null);
+                }
+            }
+        }
+    }
+    try std.testing.expect(std.mem.find(u8, trace, secret_sentinel) == null);
+    try std.testing.expect(std.mem.find(u8, trace, raw_marker) == null);
+    try std.testing.expect(std.mem.find(u8, trace, "quota_for_entity_exceeded") == null);
+}
+
+test "CLI ask finalizeTurn and turn_failure populate error code and trimmed notice" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const trace_path = try std.Io.Dir.path.join(arena, &.{ root, "trace.log" });
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "cli_ask");
+
+    const unknown_body_sentinel = "unmapped-provider-failure-body-sentinel";
+    const TurnCase = struct {
+        outcome: types.TurnPresentationOutcome,
+        disposition: ?types.ProviderCompletionDisposition,
+        failure: ?[]const u8,
+        expected: []const u8,
+    };
+    const cases = [_]TurnCase{
+        .{ .outcome = .paused, .disposition = null, .failure = null, .expected = "UncertainToolReview" },
+        .{ .outcome = .paused, .disposition = .step_limited, .failure = "empty_reply", .expected = "UncertainToolReview" },
+        .{ .outcome = .failed, .disposition = .length_limited, .failure = null, .expected = "OutputLimitExceeded" },
+        .{ .outcome = .failed, .disposition = .step_limited, .failure = null, .expected = "StepLimitExceeded" },
+        .{ .outcome = .failed, .disposition = null, .failure = "repeated_shell_execution_failure", .expected = "RepeatedShellExecutionFailure" },
+        .{ .outcome = .failed, .disposition = null, .failure = "repeated_malformed_tool_arguments", .expected = "RepeatedMalformedToolArguments" },
+        .{ .outcome = .failed, .disposition = null, .failure = "terminal_validation_retry", .expected = "TerminalValidationRetry" },
+        .{ .outcome = .failed, .disposition = null, .failure = "malformed_tool_call", .expected = "MalformedToolCall" },
+        .{ .outcome = .failed, .disposition = null, .failure = "empty_reply", .expected = "EmptyReply" },
+        .{ .outcome = .failed, .disposition = null, .failure = "prompt_blocked", .expected = "PromptBlockedByHook" },
+        .{ .outcome = .failed, .disposition = null, .failure = null, .expected = "TurnFailed" },
+        .{ .outcome = .failed, .disposition = .provider_failure, .failure = unknown_body_sentinel, .expected = "TurnFailed" },
+    };
+
+    for (cases, 0..) |tc, idx| {
+        const turn_id: u64 = idx + 1;
+        errdefer std.debug.print("finalizeTurn case failed turn_id={d} expected={s}\n", .{ turn_id, tc.expected });
+        var stdout_capture: TestCapture = .{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture: TestCapture = .{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(
+            alloc,
+            testConfig(),
+            testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+            "/tmp/workspace",
+        );
+        defer ctx.deinit();
+        ctx.output_mode = .json;
+        ctx.presenter = null;
+
+        try finalizeTurn(@ptrCast(&ctx), .{
+            .turn_id = turn_id,
+            .outcome = tc.outcome,
+            .disposition = tc.disposition,
+            .failure = if (tc.failure) |text| types.ModelFailureDiagnostic.init(text) else null,
+        });
+
+        try std.testing.expect(ctx.failed);
+        try std.testing.expect(ctx.typed_error_code != null);
+        try std.testing.expectEqualStrings(tc.expected, ctx.typed_error_code.?);
+    }
+
+    // Completed and interrupted turns leave typed_error_code unset and emit no ask_turn_failed event.
+    for ([_]types.TurnPresentationOutcome{ .completed, .interrupted }, 0..) |outcome, idx| {
+        var stdout_capture: TestCapture = .{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture: TestCapture = .{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(
+            alloc,
+            testConfig(),
+            testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+            "/tmp/workspace",
+        );
+        defer ctx.deinit();
+        ctx.output_mode = .json;
+        ctx.presenter = null;
+        try finalizeTurn(@ptrCast(&ctx), .{ .turn_id = 100 + idx, .outcome = outcome });
+        try std.testing.expect(!ctx.failed);
+        try std.testing.expect(ctx.typed_error_code == null);
+    }
+
+    // First-error-wins: pushHttpError's ModelError is preserved across finalizeTurn.
+    {
+        var stdout_capture: TestCapture = .{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture: TestCapture = .{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(
+            alloc,
+            testConfig(),
+            testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+            "/tmp/workspace",
+        );
+        defer ctx.deinit();
+        ctx.output_mode = .json;
+        ctx.presenter = null;
+        ctx.active_turn_id = 200;
+        try pushHttpError(@ptrCast(&ctx), .payment_required, "quota exceeded", .ai_gateway_api_key);
+        try finalizeTurn(@ptrCast(&ctx), .{
+            .turn_id = 200,
+            .outcome = .failed,
+            .disposition = .step_limited,
+            .failure = types.ModelFailureDiagnostic.init("empty_reply"),
+        });
+        try std.testing.expectEqualStrings("ModelError", ctx.typed_error_code.?);
+    }
+
+    // .turn_failure records trimmed non-empty notices and sanitizes control bytes in JSON modes.
+    for ([_]OutputMode{ .json, .stream_events }) |mode| {
+        var stdout_capture: TestCapture = .{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture: TestCapture = .{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(
+            alloc,
+            testConfig(),
+            testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+            "/tmp/workspace",
+        );
+        defer ctx.deinit();
+        ctx.output_mode = mode;
+        ctx.presenter = null;
+
+        try pushText(@ptrCast(&ctx), .{ .turn_failure = "Loop stopped." });
+        try pushText(@ptrCast(&ctx), .{ .turn_failure = "\n" });
+        try pushText(@ptrCast(&ctx), .{ .turn_failure = "\r\n" });
+        try pushText(@ptrCast(&ctx), .{ .operational = "Operational note.\n" });
+        try pushText(@ptrCast(&ctx), .{ .saved_reply = "Saved note.\n" });
+
+        try std.testing.expectEqual(@as(usize, 1), ctx.notice_log.items.items.len);
+        const notice = ctx.notice_log.items.items[0];
+        try std.testing.expectEqualStrings("system", notice.topic);
+        try std.testing.expectEqualStrings("error", notice.tone);
+        try std.testing.expectEqualStrings("Loop stopped.", notice.text);
+        try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "Loop stopped.") != null);
+    }
+
+    for ([_]OutputMode{ .json, .stream_events }) |mode| {
+        var stdout_capture: TestCapture = .{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture: TestCapture = .{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(
+            alloc,
+            testConfig(),
+            testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+            "/tmp/workspace",
+        );
+        defer ctx.deinit();
+        ctx.output_mode = mode;
+        ctx.presenter = null;
+
+        try pushText(@ptrCast(&ctx), .{ .turn_failure = "\nBad\x1b[31m text\x00!\r\n" });
+        try std.testing.expectEqual(@as(usize, 1), ctx.notice_log.items.items.len);
+        const notice = ctx.notice_log.items.items[0];
+        try std.testing.expectEqualStrings("system", notice.topic);
+        try std.testing.expectEqualStrings("error", notice.tone);
+        try std.testing.expect(std.mem.findScalar(u8, notice.text, '\x1b') == null);
+        try std.testing.expect(std.mem.findScalar(u8, notice.text, 0) == null);
+        try std.testing.expect(!std.mem.endsWith(u8, notice.text, "\r"));
+        try std.testing.expect(!std.mem.endsWith(u8, notice.text, "\n"));
+        try std.testing.expect(std.mem.find(u8, notice.text, "Bad") != null);
+        try std.testing.expect(std.mem.find(u8, notice.text, "text") != null);
+    }
+
+    // Non-JSON modes do not record .turn_failure into notice_log.
+    for ([_]OutputMode{ .quiet, .raw }) |mode| {
+        var stdout_capture: TestCapture = .{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture: TestCapture = .{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(
+            alloc,
+            testConfig(),
+            testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+            "/tmp/workspace",
+        );
+        defer ctx.deinit();
+        ctx.output_mode = mode;
+        ctx.presenter = null;
+        try pushText(@ptrCast(&ctx), .{ .turn_failure = "Loop stopped.\n" });
+        try std.testing.expectEqual(@as(usize, 0), ctx.notice_log.items.items.len);
+    }
+
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", arena, .limited(1 << 20));
+    for (cases, 0..) |tc, idx| {
+        const needle = try arena.print(
+            "[cli_ask] event=ask_turn_failed turn_id={d} outcome={s} error={s}\n",
+            .{ idx + 1, @tagName(tc.outcome), tc.expected },
+        );
+        try std.testing.expect(std.mem.find(u8, trace, needle) != null);
+    }
+    try std.testing.expect(std.mem.find(u8, trace, "turn_id=100") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "turn_id=101") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "[cli_ask] event=ask_turn_failed turn_id=200 outcome=failed error=ModelError\n") != null);
+    try std.testing.expect(std.mem.find(u8, trace, unknown_body_sentinel) == null);
+    try std.testing.expect(std.mem.find(u8, trace, "repeated_shell_execution_failure") == null);
+}
+
+test "CLI ask failure JSON invariants hold across seeded random event sequences" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const trace_path = try std.Io.Dir.path.join(arena, &.{ root, "trace.log" });
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "cli_ask");
+
+    const secret_gateway = "vck_fxsentinel0d7e2e0gatewaykey01";
+    const secret_google = "AIzaSyfxsentinel0d7e2e0googleapikey0003";
+    const unknown_failure = "fuzz-unmapped-failure-body-sentinel";
+    const prefixes = [_][]const u8{ "", "prefix", "line\n", "crlf\r\n", "space ", "caf\xc3\xa9", "ok\xf0\x9f\x94\x8d" };
+    const failure_ids = [_]?[]const u8{
+        null,
+        "repeated_shell_execution_failure",
+        "repeated_malformed_tool_arguments",
+        "terminal_validation_retry",
+        "malformed_tool_call",
+        "empty_reply",
+        "prompt_blocked",
+        unknown_failure,
+    };
+    const dispositions = [_]?types.ProviderCompletionDisposition{
+        null,
+        .completed,
+        .length_limited,
+        .interrupted,
+        .provider_failure,
+        .invalid_completion,
+        .step_limited,
+        .kept_failure,
+    };
+    const outcomes = [_]types.TurnPresentationOutcome{ .completed, .interrupted, .failed, .paused };
+    const failure_chunks = [_][]const u8{
+        "",
+        "\n",
+        "\r\n",
+        "\n\r\n",
+        "Stopped.",
+        "Stopped.\n",
+        "Stopped.\r\n",
+        "\nStopped.\r\n",
+        "Alert \x1b[31mred\x1b[0m\x00!\r\n",
+        "caf\xc3\xa9\r\n",
+    };
+
+    const StatusInt = @typeInfo(std.http.Status).@"enum".tag_type;
+    var prng = std.Random.DefaultPrng.init(0x85eb_ca6b_c2b2_ae35);
+    const rng = prng.random();
+
+    var detail_buf: [512]u8 = undefined;
+    var long_chunk_buf: [2200]u8 = undefined;
+    @memset(&long_chunk_buf, 'x');
+    long_chunk_buf[long_chunk_buf.len - 2] = '\r';
+    long_chunk_buf[long_chunk_buf.len - 1] = '\n';
+
+    var iter: usize = 0;
+    while (iter < 500) : (iter += 1) {
+        errdefer std.debug.print("fuzz iteration failed iter={d}\n", .{iter});
+        var stdout_capture: TestCapture = .{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture: TestCapture = .{};
+        defer stderr_capture.deinit(alloc);
+        var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
+        const hung_up = rng.intRangeLessThan(u8, 0, 16) == 0;
+        if (hung_up) deps.stdout_hung_up = StdoutHungUp.yes;
+
+        var ctx = AskContext.init(alloc, testConfig(), deps, "/tmp/workspace");
+        defer ctx.deinit();
+        const mode: OutputMode = if (rng.boolean()) .json else .stream_events;
+        ctx.output_mode = mode;
+        ctx.presenter = null;
+        ctx.active_turn_id = iter + 1;
+
+        const prefix = prefixes[rng.intRangeLessThan(usize, 0, prefixes.len)];
+        if (prefix.len > 0) {
+            try pushText(@ptrCast(&ctx), .{ .assistant_source = prefix });
+        }
+
+        const steps: usize = if (iter == 499) 110 else rng.intRangeAtMost(usize, 1, 8);
+        var step: usize = 0;
+        while (step < steps) : (step += 1) {
+            const action: u8 = if (iter == 499) 1 else rng.intRangeLessThan(u8, 0, 3);
+            switch (action) {
+                0 => {
+                    const status: std.http.Status = @fromBackingInt(@intCast(rng.intRangeAtMost(StatusInt, 400, 599)));
+                    const cred: ?types.CredentialSource = if (rng.boolean()) .ai_gateway_api_key else null;
+                    const detail_kind = rng.intRangeLessThan(u8, 0, 3);
+                    const detail: []const u8 = switch (detail_kind) {
+                        0 => "",
+                        1 => blk: {
+                            const sec = if (rng.boolean()) secret_gateway else secret_google;
+                            const written = std.mem.print(
+                                &detail_buf,
+                                "{{\"error\":{{\"code\":\"fuzz_err\",\"message\":\"msg {s} end\\nline\"}}}}",
+                                .{sec},
+                            ) catch unreachable;
+                            break :blk written;
+                        },
+                        else => blk: {
+                            const len = rng.intRangeAtMost(usize, 0, 96);
+                            var i: usize = 0;
+                            while (i < len) : (i += 1) {
+                                const pick = rng.intRangeLessThan(u8, 0, 12);
+                                detail_buf[i] = switch (pick) {
+                                    0 => '\n',
+                                    1 => '\r',
+                                    2 => '\x1b',
+                                    3 => 0,
+                                    4 => 0xff,
+                                    else => rng.intRangeAtMost(u8, 0x20, 0x7e),
+                                };
+                            }
+                            const suffix = if (rng.boolean()) " " ++ secret_gateway ++ " " else " " ++ secret_google ++ " ";
+                            @memcpy(detail_buf[len .. len + suffix.len], suffix);
+                            break :blk detail_buf[0 .. len + suffix.len];
+                        },
+                    };
+                    const before_len = ctx.assistant_output.items.len;
+                    const before_ended_nl = before_len > 0 and ctx.assistant_output.items[before_len - 1] == '\n';
+                    try pushHttpError(@ptrCast(&ctx), status, detail, cred);
+                    try std.testing.expect(ctx.assistant_output.items.len > before_len);
+                    if (before_len > 0 and !before_ended_nl) {
+                        try std.testing.expectEqual(@as(u8, '\n'), ctx.assistant_output.items[before_len]);
+                    }
+                    try std.testing.expectEqual(@as(u8, '\n'), ctx.assistant_output.items[ctx.assistant_output.items.len - 1]);
+                },
+                1 => {
+                    const chunk: []const u8 = if (rng.intRangeLessThan(u8, 0, 10) == 0)
+                        &long_chunk_buf
+                    else
+                        failure_chunks[rng.intRangeLessThan(usize, 0, failure_chunks.len)];
+                    const before_notices = ctx.notice_log.items.items.len;
+                    const before_stderr = stderr_capture.bytes.items.len;
+                    const rest = std.mem.trimStart(u8, chunk, "\n");
+                    const writes_stderr = rest.len > 0 or (rest.len < chunk.len and ctx.stderr_line_open.load(.acquire));
+                    if (ctx.terminalHungUp() and writes_stderr) {
+                        try std.testing.expectError(error.TerminalHungUp, pushText(@ptrCast(&ctx), .{ .turn_failure = chunk }));
+                        try std.testing.expectEqual(before_notices, ctx.notice_log.items.items.len);
+                        try std.testing.expectEqual(before_stderr, stderr_capture.bytes.items.len);
+                    } else {
+                        try pushText(@ptrCast(&ctx), .{ .turn_failure = chunk });
+                    }
+                    for (ctx.notice_log.items.items[before_notices..]) |notice| {
+                        try std.testing.expectEqualStrings("system", notice.topic);
+                        try std.testing.expectEqualStrings("error", notice.tone);
+                        try std.testing.expect(notice.text.len > 0);
+                        try std.testing.expect(notice.text.len <= JsonNoticeLog.max_text_bytes);
+                        try std.testing.expect(!std.mem.endsWith(u8, notice.text, "\r"));
+                        try std.testing.expect(!std.mem.endsWith(u8, notice.text, "\n"));
+                        try std.testing.expect(std.mem.findScalar(u8, notice.text, '\x1b') == null);
+                        try std.testing.expect(std.mem.findScalar(u8, notice.text, 0) == null);
+                        try std.testing.expect(std.unicode.utf8ValidateSlice(notice.text));
+                    }
+                },
+                else => {
+                    const outcome = outcomes[rng.intRangeLessThan(usize, 0, outcomes.len)];
+                    const disp = dispositions[rng.intRangeLessThan(usize, 0, dispositions.len)];
+                    const fail_id = failure_ids[rng.intRangeLessThan(usize, 0, failure_ids.len)];
+                    try finalizeTurn(@ptrCast(&ctx), .{
+                        .turn_id = iter + 1,
+                        .outcome = outcome,
+                        .disposition = disp,
+                        .failure = if (fail_id) |text| types.ModelFailureDiagnostic.init(text) else null,
+                    });
+                },
+            }
+        }
+
+        const result = try takePromptRunResult(&ctx, alloc);
+        defer result.deinit(alloc);
+        const rendered = try renderResultObject(alloc, result, mode == .stream_events);
+        defer alloc.free(rendered);
+
+        try std.testing.expect(std.unicode.utf8ValidateSlice(rendered));
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, rendered, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const exit_code = obj.get("exit_code").?.integer;
+        if (exit_code == 1) {
+            const err_val = obj.get("error");
+            try std.testing.expect(err_val != null);
+            const allowed_error_codes = [_][]const u8{
+                "ModelError",
+                "UncertainToolReview",
+                "OutputLimitExceeded",
+                "StepLimitExceeded",
+                "RepeatedShellExecutionFailure",
+                "RepeatedMalformedToolArguments",
+                "TerminalValidationRetry",
+                "MalformedToolCall",
+                "EmptyReply",
+                "PromptBlockedByHook",
+                "TurnFailed",
+            };
+            var is_allowed = false;
+            for (allowed_error_codes) |allowed| {
+                if (std.mem.eql(u8, err_val.?.string, allowed)) {
+                    is_allowed = true;
+                    break;
+                }
+            }
+            try std.testing.expect(is_allowed);
+            try std.testing.expect(std.mem.find(u8, err_val.?.string, secret_gateway) == null);
+            try std.testing.expect(std.mem.find(u8, err_val.?.string, secret_google) == null);
+        }
+        const notices = obj.get("notices").?.array.items;
+        try std.testing.expect(notices.len <= JsonNoticeLog.max_count);
+        for (notices) |entry| {
+            const text = entry.object.get("text").?.string;
+            try std.testing.expect(text.len <= JsonNoticeLog.max_text_bytes);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(text));
+            try std.testing.expect(std.mem.find(u8, text, secret_gateway) == null);
+            try std.testing.expect(std.mem.find(u8, text, secret_google) == null);
+        }
+        try std.testing.expect(std.mem.find(u8, rendered, secret_gateway) == null);
+        try std.testing.expect(std.mem.find(u8, rendered, secret_google) == null);
+        try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, secret_gateway) == null);
+        try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, secret_google) == null);
+    }
+
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", arena, .limited(4 << 20));
+    try std.testing.expect(std.mem.find(u8, trace, secret_gateway) == null);
+    try std.testing.expect(std.mem.find(u8, trace, secret_google) == null);
+    try std.testing.expect(std.mem.find(u8, trace, unknown_failure) == null);
 }
 
 test "an MCP question answered in full returns every answer to its caller" {
