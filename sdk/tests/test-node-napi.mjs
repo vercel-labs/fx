@@ -40,6 +40,7 @@ const scripts = [
   "test-native-core-cancel-before-fetch.mjs",
   "test-native-core-cancel.mjs",
   "test-native-core-cancel-mark.mjs",
+  "test-native-core-engine-lifecycle.mjs",
   "test-native-core-journal-delta-scale.mjs",
   "test-native-core-journal-reload.mjs",
   "test-native-core-resume-sourceref.mjs",
