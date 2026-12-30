@@ -346,6 +346,24 @@
       ],
       "why": "LoginPerTeam auth store models in tests/tla/auth/."
     },
+    "tla-mail-tool-yield": {
+      "covers": [
+        "src/core/agent/worker_runtime.zig",
+        "src/core/execution/managed_execution.zig",
+        "src/core/terminal/action_executor.zig",
+        "src/tools/shell/shell.zig"
+      ],
+      "own": [
+        "tests/tla/mail_tool_yield/",
+        "tests/tla/lib/",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh"
+      ],
+      "jobs": [
+        "tla-mail-tool-yield"
+      ],
+      "why": "Mail-triggered non-interrupting shell-tool yield model and planted mutants."
+    },
     "tla-managed-execution": {
       "covers": [
         "src/core/execution/quiet_notice.zig",
