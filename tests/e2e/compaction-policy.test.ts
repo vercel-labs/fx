@@ -3060,3 +3060,102 @@ test("opaque reasoning: Gemini thoughtSignature priced at bytes/5 and HTTP 400 o
     else console.error(`opaque-reasoning gemini e2e evidence retained: ${root}`);
   }
 }, 120_000);
+
+test("opaque reasoning and images: 24 fixed-seed boundary payloads and truncated logs stay exact", async () => {
+  const root = mkdtempSync(join(tmpdir(), "fx-simd-json-e2e-"));
+  const home = join(root, "home");
+  const cwd = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+  mkdirSync(cwd, { recursive: true, mode: 0o700 });
+  const model = "openai/simd-json-boundary";
+  writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model, auto_upgrade: false }), { mode: 0o600 });
+
+  // Build valid 1x1 PNG variants with a tEXt chunk so encoded base64 hits SIMD lane edges.
+  const basePng = Buffer.from(PNG_RED_1X1_BASE64, "base64");
+  const pngWithText = (padLen: number) => {
+    const data = Buffer.from(`p\0${"A".repeat(padLen)}`, "ascii");
+    const type = Buffer.from("tEXt", "ascii");
+    const lenBuf = Buffer.alloc(4);
+    lenBuf.writeUInt32BE(data.length, 0);
+    const crcBuf = Buffer.alloc(4);
+    crcBuf.writeUInt32BE(Bun.hash.crc32(Buffer.concat([type, data])) >>> 0, 0);
+    return Buffer.concat([basePng.subarray(0, basePng.length - 12), lenBuf, type, data, crcBuf, basePng.subarray(basePng.length - 12)]);
+  };
+  const imgPads = [0, 1, 2, 11, 12, 13, 23, 24, 25, 47, 48, 49, 1023, 1024, 1025];
+  const imgFiles = imgPads.map((p, i) => {
+    const name = `b${i}.png`;
+    writeFileSync(join(cwd, name), pngWithText(p), { mode: 0o600 });
+    return name;
+  });
+  const txtFiles = Array.from({ length: 9 }, (_, i) => {
+    const name = `t${i}.txt`;
+    writeFileSync(join(cwd, name), `line_${i}\t"quote"\n\\slash\\ café € 😀 ${"x".repeat(i * 17)}\n`, { mode: 0o600 });
+    return name;
+  });
+
+  const boundaryLens = [1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513, 1023, 1024, 2048, 4095, 4096];
+  const rng = mulberry32(0x51a9_c0de);
+  const b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
+  const steps = boundaryLens.map((len, i) => {
+    const prefix = `OPQ_B${i}_`;
+    let cipher = prefix;
+    while (cipher.length < Math.max(len, prefix.length)) cipher += b64[Math.floor(rng() * b64.length)];
+    cipher = cipher.slice(0, Math.max(len, prefix.length));
+    const plainReasoning = `step ${i}: "q" \\b\n\tcafé € 😀 ${"r".repeat(len % 67)}`;
+    const readPath = i < imgFiles.length ? imgFiles[i]! : txtFiles[(i - imgFiles.length) % txtFiles.length]!;
+    return { cipher, plainReasoning, readPath };
+  });
+
+  let callIdx = 0;
+  const seenHashes: string[] = [];
+  const gateway = startDynamicFakeGateway(
+    (raw: string) => {
+      seenHashes.push(createHash("sha256").update(raw).digest("hex"));
+      const m = measureGatewayBodyOutside(raw);
+      const step = steps[callIdx++];
+      if (!step) return makeOpaqueSse({ id: `done_${callIdx}`, text: "SIMD_BOUNDARY_DONE", inputTokens: m.visibleTokens + m.imageCount * 85 });
+      return makeOpaqueSse({ id: `s_${callIdx}`, cipher: step.cipher, plainReasoning: step.plainReasoning, readPath: step.readPath, inputTokens: m.visibleTokens + m.imageCount * 85 });
+    },
+    { models: [{ id: model, type: "language", tags: ["tool-use", "vision", "reasoning"], context_window: 200_000, max_tokens: 8_000 }] },
+  );
+
+  let passed = false;
+  try {
+    const trace1 = join(root, "trace-1.log");
+    const r1 = await runOpaqueAsk({ root, home, cwd, model, baseUrl: gateway.baseUrl, chatUrl: gateway.chatUrl, tracePath: trace1, args: ["Inspect all listed fixtures in turn."], label: "run1" });
+    expect(r1.code, `run1 trace=${trace1} err=${r1.errText}`).toBe(0);
+    expect(r1.json.final_output ?? r1.json.output).toBe("SIMD_BOUNDARY_DONE");
+    expect(seenHashes.length).toBe(steps.length + 1);
+    const d1 = parseDecisionTraces(trace1).filter((d) => d.decision === "no_op");
+    expect(d1.length, `decisions trace=${trace1}`).toBe(steps.length + 1);
+    expect(d1.some((d) => d.has_images), `expected image measurement trace=${trace1}`).toBe(true);
+    // Final text_tokens must stay far below what unskipped opaque signatures would add.
+    expect(d1.at(-1)!.text_tokens).toBeLessThan(60_000);
+
+    // Resume cleanly, then confirm malformed/truncated trailing JSON lines do not crash fx.
+    const logPath = join(sessionDir(home, r1.json.session_id), "log.jsonl");
+    const validLog = readFileSync(logPath, "utf8");
+    const trace2 = join(root, "trace-2.log");
+    const r2 = await runOpaqueAsk({ root, home, cwd, model, baseUrl: gateway.baseUrl, chatUrl: gateway.chatUrl, tracePath: trace2, args: ["--resume", r1.json.session_id, "Confirm done."], label: "run2" });
+    expect(r2.code, `run2 trace=${trace2} err=${r2.errText}`).toBe(0);
+
+    for (const [idx, badTail] of [
+      '{"kind":"item","type":"message","data":{"text":"unterminated_0123456789abcdef',
+      '{"kind":"item","type":"message","data":{"text":"bad_esc_0123456789abcdef\\u12',
+      '{"kind":"item","type":"message","data":{"text":"bad_utf8_0123456789abcdef',
+    ].entries()) {
+      const badBytes = idx === 2 ? Buffer.concat([Buffer.from(validLog, "utf8"), Buffer.from(badTail, "utf8"), Buffer.from([0xed, 0xa0, 0x80, 0x22, 0x7d, 0x7d, 0x0a])]) : Buffer.from(`${validLog}${badTail}`, "utf8");
+      writeFileSync(logPath, badBytes, { mode: 0o600 });
+      const traceBad = join(root, `trace-bad-${idx}.log`);
+      const rBad = await runOpaqueAsk({ root, home, cwd, model, baseUrl: gateway.baseUrl, chatUrl: gateway.chatUrl, tracePath: traceBad, args: ["--resume", r1.json.session_id, "Recover."], label: `bad-${idx}` });
+      expect(rBad.code, `bad-${idx} crashed with signal code=${rBad.code} trace=${traceBad} err=${rBad.errText}`).toBeGreaterThanOrEqual(0);
+      expect(rBad.code).toBeLessThan(128);
+    }
+
+    passed = true;
+  } finally {
+    gateway.stop();
+    if (passed) rmSync(root, { recursive: true, force: true });
+    else console.error(`simd-json boundary e2e evidence retained: ${root}`);
+  }
+}, 120_000);

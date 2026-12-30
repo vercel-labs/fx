@@ -63,6 +63,88 @@ pub fn innerParse(
     return innerParseWith(T, allocator, source, &.{ .std_options = options });
 }
 
+const simd_width = std.simd.suggestVectorLength(u8);
+
+/// Fast-scans a complete plain-ASCII JSON string when `source` sits on its
+/// opening quote, or advances past a plain-ASCII run when already in `.string`.
+/// On an escape, control byte, non-ASCII byte, or end of input, leaves `source`
+/// in `.string` at that byte so `std.json.Scanner` finishes identically.
+noinline fn tryScanPlainString(source: *Scanner) ?[]const u8 {
+    if (!source.is_end_of_input) return null;
+    const in_str = source.state == .string;
+    const is_key = source.state == .object_start or source.state == .object_post_comma;
+    if (!in_str and ((!is_key and source.state != .value) or source.cursor >= source.input.len or source.input[source.cursor] != '"')) return null;
+    const bytes = source.input;
+    const start = if (in_str) source.value_start else source.cursor +% 1;
+    var end = if (in_str) source.cursor else start;
+    const w = simd_width.?;
+    const ones: @Vector(w, bool) = @splat(true);
+    end = while (bytes.len - end >= w) : (end +%= w) {
+        const c: @Vector(w, u8) = bytes[end..][0..w].*;
+        if (std.simd.firstTrue(@select(bool, @as(@Vector(w, i8), @bitCast(c)) < @as(@Vector(w, i8), @splat(0x20)), ones, @select(bool, c == @as(@Vector(w, u8), @splat('"')), ones, c == @as(@Vector(w, u8), @splat('\\')))))) |lane| break end +% lane;
+    } else end;
+    while (end < bytes.len and @as(i8, @bitCast(bytes[end])) >= 0x20 and bytes[end] != '"' and bytes[end] != '\\') : (end +%= 1) {}
+    if (is_key) source.string_is_object_key = true;
+    if (!in_str and end < bytes.len and bytes[end] == '"') {
+        source.value_start = end;
+        source.cursor = end +% 1;
+        source.state = .post_value;
+        return bytes[start..end];
+    }
+    source.value_start = start;
+    source.cursor = end;
+    source.state = .string;
+    return null;
+}
+
+noinline fn readStringSimd(allocator: Allocator, source: *Scanner, when: json.AllocWhen, max_value_len: usize) Error![]const u8 {
+    if (when == .alloc_if_needed) if (tryScanPlainString(source)) |slice| return slice;
+    return switch (try source.nextAllocMax(allocator, when, max_value_len)) {
+        inline .string, .allocated_string => |slice| slice,
+        else => unreachable,
+    };
+}
+
+/// Skips the next complete JSON value on a non-streaming scanner, using SIMD to
+/// scan plain ASCII strings when the target suggests a vector width (otherwise
+/// delegating straight to `std.json.Scanner.skipValue`).
+/// On SIMD targets, returns `error.SyntaxError` for `.object_end`/`.array_end`
+/// and `error.UnexpectedEndOfInput` for `.end_of_document` instead of trapping.
+pub inline fn skipValue(source: *Scanner) Scanner.SkipError!void {
+    return if (comptime simd_width == null) source.skipValue() else skipValueSimd(source);
+}
+
+inline fn mapSkipErr(err: Scanner.NextError) Scanner.SkipError {
+    return switch (err) {
+        error.BufferUnderrun => error.UnexpectedEndOfInput,
+        else => |e| e,
+    };
+}
+
+noinline fn skipValueSimd(source: *Scanner) Scanner.SkipError!void {
+    var depth: usize = 0;
+    while (true) {
+        switch (source.peekNextTokenType() catch |e| return mapSkipErr(e)) {
+            .string => if (tryScanPlainString(source) != null) {
+                if (depth == 0) return;
+                continue;
+            },
+            .object_end, .array_end => if (depth == 0) return error.SyntaxError,
+            .end_of_document => return error.UnexpectedEndOfInput,
+            else => {},
+        }
+        switch (source.next() catch |e| return mapSkipErr(e)) {
+            .object_begin, .array_begin => depth +%= 1,
+            .object_end, .array_end => {
+                depth -%= 1;
+                if (depth == 0) return;
+            },
+            .partial_number, .partial_string, .partial_string_escaped_1, .partial_string_escaped_2, .partial_string_escaped_3, .partial_string_escaped_4 => {},
+            else => if (depth == 0) return,
+        }
+    }
+}
+
 /// Same contract as `std.json.parseFromValue`, without invoking `f128`
 /// software floating point for integer fields.
 pub fn parseFromValue(
@@ -758,7 +840,7 @@ fn parseObject(
         } else {
             freeAllocated(allocator, name_token.?);
             if (options.std_options.ignore_unknown_fields) {
-                try source.skipValue();
+                try skipValue(source);
             } else {
                 return error.UnknownField;
             }
@@ -797,7 +879,7 @@ inline fn parseLeaf(
             if (seq.shape.bytes and try source.peekNextTokenType() == .string) {
                 // A mutable slice always gets its own copy.
                 const when: json.AllocWhen = if (seq.shape.mutable) .alloc_always else options.std_options.allocate.?;
-                const slice = switch (try source.nextAllocMax(allocator, when, options.std_options.max_value_len.?)) {
+                const slice = if (comptime simd_width != null) try readStringSimd(allocator, source, when, options.std_options.max_value_len.?) else switch (try source.nextAllocMax(allocator, when, options.std_options.max_value_len.?)) {
                     inline .string, .allocated_string => |slice| slice,
                     else => unreachable,
                 };
@@ -875,7 +957,7 @@ fn parseSlice(
             if (!seq.shape.bytes) return error.UnexpectedToken;
             // A mutable slice always gets its own copy.
             const when: json.AllocWhen = if (seq.shape.mutable) .alloc_always else options.std_options.allocate.?;
-            const slice = switch (try source.nextAllocMax(allocator, when, options.std_options.max_value_len.?)) {
+            const slice = if (comptime simd_width != null) try readStringSimd(allocator, source, when, options.std_options.max_value_len.?) else switch (try source.nextAllocMax(allocator, when, options.std_options.max_value_len.?)) {
                 inline .string, .allocated_string => |slice| slice,
                 else => unreachable,
             };
@@ -1964,4 +2046,465 @@ test "parseFromValueLeaky matches std.json on scalars, structs, optionals, and s
     try testing.expectError(error.InvalidNumber, parseFromValueLeaky(u64, arena, .{ .float = std.math.nan(f64) }, .{}));
     try testing.expectError(error.Overflow, parseFromValueLeaky(u64, arena, .{ .float = std.math.inf(f64) }, .{}));
     try testing.expectError(error.Overflow, parseFromValueLeaky(i64, arena, .{ .float = -std.math.inf(f64) }, .{}));
+}
+
+fn expectSameScannerString(arena: Allocator, input: []const u8, when: json.AllocWhen, max_value_len: usize) !void {
+    var ref = Scanner.initCompleteInput(arena, input);
+    var got = Scanner.initCompleteInput(arena, input);
+    ref.value_start = 0;
+    got.value_start = 0;
+    const ref_peek = ref.peekNextTokenType();
+    const got_peek = got.peekNextTokenType();
+    if (ref_peek) |rt| {
+        const gt = try got_peek;
+        try testing.expectEqual(rt, gt);
+        if (rt != .string) return;
+    } else |re| {
+        try testing.expectError(re, got_peek);
+        return;
+    }
+
+    const ref_res = ref.nextAllocMax(arena, when, max_value_len);
+    if (comptime simd_width == null) return;
+    const got_res = readStringSimd(arena, &got, when, max_value_len);
+    if (ref_res) |rtok| {
+        const gs = try got_res;
+        const rs = switch (rtok) {
+            inline .string, .allocated_string => |s| s,
+            else => unreachable,
+        };
+        try testing.expectEqualStrings(rs, gs);
+        if (rtok == .string) try testing.expectEqual(@intFromPtr(rs.ptr), @intFromPtr(gs.ptr));
+        try testing.expectEqual(ref.value_start, got.value_start);
+    } else |re| {
+        try testing.expectError(re, got_res);
+    }
+    try testing.expectEqual(ref.cursor, got.cursor);
+    try testing.expectEqual(ref.state, got.state);
+    try testing.expectEqual(ref.string_is_object_key, got.string_is_object_key);
+    try testing.expectEqual(ref.stackHeight(), got.stackHeight());
+}
+
+fn expectSameSkipAt(arena: Allocator, input: []const u8, advance: usize) !void {
+    var probe = Scanner.initCompleteInput(arena, input);
+    for (0..advance) |_| {
+        const rt = probe.next() catch return;
+        if (rt == .end_of_document) break;
+    }
+    const next_kind_res = probe.peekNextTokenType();
+    // Check both before peeking (raw state) and after peeking (cursor at token).
+    for (0..2) |do_peek| {
+        var r = Scanner.initCompleteInput(arena, input);
+        var g = Scanner.initCompleteInput(arena, input);
+        r.value_start = 0;
+        g.value_start = 0;
+        for (0..advance) |_| {
+            _ = r.next() catch unreachable;
+            _ = g.next() catch unreachable;
+        }
+        const next_kind = next_kind_res catch |pe| {
+            if (do_peek == 1) {
+                try testing.expectError(pe, g.peekNextTokenType());
+                return;
+            }
+            const want: Scanner.SkipError = switch (pe) {
+                error.BufferUnderrun => unreachable,
+                else => |err| err,
+            };
+            try testing.expectError(want, skipValue(&g));
+            try testing.expectError(want, r.skipValue());
+            try testing.expectEqual(r.cursor, g.cursor);
+            return;
+        };
+        if (next_kind == .object_end or next_kind == .array_end or next_kind == .end_of_document) {
+            if (simd_width != null) {
+                const want: Scanner.SkipError = if (next_kind == .end_of_document) error.UnexpectedEndOfInput else error.SyntaxError;
+                if (do_peek == 1) _ = try g.peekNextTokenType();
+                try testing.expectError(want, skipValue(&g));
+            }
+            continue;
+        }
+        if (do_peek == 1) {
+            _ = try r.peekNextTokenType();
+            _ = try g.peekNextTokenType();
+        }
+        const rr = r.skipValue();
+        const gr = skipValue(&g);
+        if (rr) |_| {
+            try gr;
+            try testing.expectEqual(r.value_start, g.value_start);
+        } else |re| {
+            try testing.expectError(re, gr);
+        }
+        try testing.expectEqual(r.cursor, g.cursor);
+        try testing.expectEqual(r.state, g.state);
+        try testing.expectEqual(r.string_is_object_key, g.string_is_object_key);
+        try testing.expectEqual(r.stackHeight(), g.stackHeight());
+    }
+}
+
+fn expectSameSkipAll(arena: Allocator, input: []const u8) !void {
+    try expectSameSkipAt(arena, input, 0);
+    for (1..16) |step| {
+        try expectSameSkipAt(arena, input, step);
+    }
+}
+
+test "wasm32-wasi baseline disables SIMD and tryScanPlainString respects scanner guards" {
+    const wasm_os: std.Target.Os = .{ .tag = .wasi, .version_range = .{ .none = {} } };
+    comptime std.debug.assert(std.simd.suggestVectorLengthForCpu(u8, std.Target.Cpu.baseline(.wasm32, wasm_os)) == null);
+
+    if (comptime simd_width != null) {
+        var streaming = Scanner.initStreaming(testing.allocator);
+        defer streaming.deinit();
+        streaming.feedInput("\"plain_ascii_value_0123456789\"");
+        try testing.expectEqual(@as(?[]const u8, null), tryScanPlainString(&streaming));
+        try testing.expectEqual(@as(usize, 0), streaming.cursor);
+        try testing.expect(streaming.state == .value);
+
+        // Non-quote, EOF, and mid-string states must return null without mutating cursor.
+        var ws = Scanner.initCompleteInput(testing.allocator, " \"x\"");
+        defer ws.deinit();
+        try testing.expectEqual(@as(?[]const u8, null), tryScanPlainString(&ws));
+        try testing.expectEqual(@as(usize, 0), ws.cursor);
+
+        var partial = Scanner.initCompleteInput(testing.allocator, "\"abc\\\"def\"");
+        defer partial.deinit();
+        _ = try partial.next(); // .partial_string "abc", now at .string_backslash pointing at '"'
+        const saved_cursor = partial.cursor;
+        try testing.expectEqual(@as(?[]const u8, null), tryScanPlainString(&partial));
+        try testing.expectEqual(saved_cursor, partial.cursor);
+        try testing.expect(partial.state == .string_backslash);
+    }
+
+    // Diagnostics cursor/line/column match std.json.Scanner on multiline whitespace + errors.
+    const cases = [_][]const u8{
+        "\n\n  \"0123456789abcdef0123456789abcdef\"",
+        "\n  \"0123456789abcdef\x01rest\"",
+        "\n  \"0123456789abcdef\x80rest\"",
+        "\n  \"0123456789abcdef",
+    };
+    for (cases) |raw| {
+        var rd: json.Diagnostics = .{};
+        var gd: json.Diagnostics = .{};
+        var rs = Scanner.initCompleteInput(testing.allocator, raw);
+        defer rs.deinit();
+        var gs = Scanner.initCompleteInput(testing.allocator, raw);
+        defer gs.deinit();
+        rs.enableDiagnostics(&rd);
+        gs.enableDiagnostics(&gd);
+        _ = rs.peekNextTokenType() catch {};
+        _ = gs.peekNextTokenType() catch {};
+        const rr = rs.skipValue();
+        const gr = skipValue(&gs);
+        if (rr) |_| try gr else |re| try testing.expectError(re, gr);
+        try testing.expectEqual(rd.getByteOffset(), gd.getByteOffset());
+        try testing.expectEqual(rd.getLine(), gd.getLine());
+        try testing.expectEqual(rd.getColumn(), gd.getColumn());
+    }
+}
+
+test "SIMD readString and skipValue match std.json.Scanner for every byte 0x00..0xFF at every lane offset" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const width = simd_width orelse 16;
+    const max_off = width * 2 + 1;
+    var buf: [256]u8 = undefined;
+    for (0..max_off + 1) |off| {
+        for ([_]usize{ 0, 1, width }) |tail| {
+            for (0..256) |b_int| {
+                _ = arena_state.reset(.retain_capacity);
+                const arena = arena_state.allocator();
+                const b: u8 = @intCast(b_int);
+                buf[0] = '"';
+                @memset(buf[1..][0..off], 'a');
+                buf[1 + off] = b;
+                @memset(buf[2 + off ..][0..tail], 'b');
+                buf[2 + off + tail] = '"';
+                const quoted = buf[0 .. 3 + off + tail];
+                try expectSameScannerString(arena, quoted, .alloc_if_needed, quoted.len);
+                try expectSameScannerString(arena, quoted, .alloc_always, quoted.len);
+                if (tail == 0 or tail == width) {
+                    try expectSameSkipAt(arena, quoted, 0);
+                    // Also truncated without closing quote.
+                    const unclosed = buf[0 .. 2 + off + tail];
+                    try expectSameScannerString(arena, unclosed, .alloc_if_needed, unclosed.len);
+                    try expectSameSkipAt(arena, unclosed, 0);
+                }
+            }
+        }
+    }
+
+    // Check max_value_len edge rules: alloc_if_needed borrows without checking max_value_len,
+    // while alloc_always and escaped strings enforce max_value_len identically to Scanner.
+    const samples = [_][]const u8{
+        "\"\"",
+        "\"0123456789abcdef0123456789abcdef\"",
+        "\"0123456789abcdef\\n0123456789abcdef\"",
+        "\"0123456789abcdef\xc3\xa90123456789abcdef\"",
+    };
+    for (samples) |s| {
+        const inner = s.len - 2;
+        for ([_]usize{ 0, 1, inner -| 1, inner, inner + 1 }) |cap| {
+            _ = arena_state.reset(.retain_capacity);
+            const arena = arena_state.allocator();
+            try expectSameScannerString(arena, s, .alloc_if_needed, cap);
+            try expectSameScannerString(arena, s, .alloc_always, cap);
+        }
+    }
+
+    // Object keys at every lane offset exercise .object_start and .object_post_comma.
+    for (0..max_off + 1) |off| {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+        var kbuf: [256]u8 = undefined;
+        var pos: usize = 0;
+        kbuf[pos] = '{';
+        pos += 1;
+        kbuf[pos] = '"';
+        pos += 1;
+        @memset(kbuf[pos..][0..off], 'k');
+        pos += off;
+        @memcpy(kbuf[pos..][0..4], "\":1,");
+        pos += 4;
+        kbuf[pos] = '"';
+        pos += 1;
+        @memset(kbuf[pos..][0..off], 'v');
+        pos += off;
+        kbuf[pos] = '"';
+        pos += 1;
+        @memcpy(kbuf[pos..][0..2], ":\"");
+        pos += 2;
+        @memset(kbuf[pos..][0..off], 'x');
+        pos += off;
+        @memcpy(kbuf[pos..][0..2], "\"}");
+        pos += 2;
+        try expectSameSkipAll(arena, kbuf[0..pos]);
+    }
+}
+
+test "SIMD readString and skipValue match std.json.Scanner at every truncation cut, escape, and UTF-8 sequence" {
+    const pad = "0123456789abcdef0123456789abcdef";
+    const docs = [_][]const u8{
+        "\"\"",
+        "\"" ++ " \x7e\x7f" ++ "\"",
+        "\"" ++ pad ++ "\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0000\\u001f\\u007f\\u00e9\\u4e16\\uD83D\\uDE00" ++ pad ++ "\"",
+        "\"" ++ pad ++ "\\x" ++ "\"",
+        "\"" ++ pad ++ "\\u123g" ++ "\"",
+        "\"" ++ pad ++ "\\uD800" ++ "\"",
+        "\"" ++ pad ++ "\\uD800\\u0041" ++ "\"",
+        "\"" ++ pad ++ "\\uD800x" ++ "\"",
+        "\"" ++ pad ++ "\\uDC00" ++ "\"",
+        "\"" ++ pad ++ "\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80\xdf\xbf\xe0\xa0\x80\xed\x9f\xbf\xee\x80\x80\xf0\x90\x80\x80\xf4\x8f\xbf\xbf" ++ pad ++ "\"",
+        "\"" ++ pad ++ "\xc0\x80" ++ "\"",
+        "\"" ++ pad ++ "\xc1\xbf" ++ "\"",
+        "\"" ++ pad ++ "\xe0\x80\x80" ++ "\"",
+        "\"" ++ pad ++ "\xe0\x9f\xbf" ++ "\"",
+        "\"" ++ pad ++ "\xf0\x80\x80\x80" ++ "\"",
+        "\"" ++ pad ++ "\xf0\x8f\xbf\xbf" ++ "\"",
+        "\"" ++ pad ++ "\x80" ++ "\"",
+        "\"" ++ pad ++ "\xbf" ++ "\"",
+        "\"" ++ pad ++ "\xc2" ++ "\"",
+        "\"" ++ pad ++ "\xe2\x82" ++ "\"",
+        "\"" ++ pad ++ "\xf0\x9f\x98" ++ "\"",
+        "\"" ++ pad ++ "\xed\xa0\x80" ++ "\"",
+        "\"" ++ pad ++ "\xed\xbf\xbf" ++ "\"",
+        "\"" ++ pad ++ "\xf4\x90\x80\x80" ++ "\"",
+        "\"" ++ pad ++ "\xf5" ++ "\"",
+        "\"" ++ pad ++ "\xff" ++ "\"",
+        "\"" ++ pad ++ "\x00" ++ pad ++ "\"",
+        "\"" ++ pad ++ "\x0a" ++ pad ++ "\"",
+        "\"" ++ pad ++ "\x1f" ++ pad ++ "\"",
+        "{\"skip\":\"" ++ pad ++ "\\n" ++ pad ++ "\\\"" ++ pad ++ "\",\"a\":\"" ++ pad ++ "\",\"b\":\"" ++ pad ++ "\\t" ++ pad ++ "\"}",
+        "{\"nested\":{\"arr\":[\"" ++ pad ++ "\",true,false,null,-123.45e+6,{\"k\":\"" ++ pad ++ "\"}]}}",
+        "{\"a\":[1}]",
+        "{\"a\":1,}",
+        "   ",
+        "{}",
+        "[]",
+        "123",
+    };
+    const Obj = struct { a: []const u8 = "", b: ?[]const u8 = null, m: []u8 = &.{} };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    for (docs) |doc| {
+        for (0..doc.len + 1) |cut| {
+            _ = arena_state.reset(.retain_capacity);
+            const arena = arena_state.allocator();
+            const prefix = doc[0..cut];
+            try expectSameScannerString(arena, prefix, .alloc_if_needed, doc.len);
+            try expectSameScannerString(arena, prefix, .alloc_always, doc.len);
+            try expectSameSkipAll(arena, prefix);
+            try expectSameParse([]const u8, prefix, .{});
+            try expectSameParse(Obj, prefix, .{ .ignore_unknown_fields = true });
+        }
+    }
+
+    // Streaming split at every byte offset across representative JSON inputs.
+    const stream_docs = [_][]const u8{
+        "\"" ++ pad ++ "\"",
+        "\"" ++ pad ++ "\\n" ++ pad ++ "\"",
+        "\"" ++ pad ++ "\\uD83D\\uDE00" ++ "\"",
+        "\"" ++ pad ++ "\xc3\xa9" ++ pad ++ "\"",
+        "{\"k\":\"" ++ pad ++ "\"}",
+    };
+    for (stream_docs) |doc| {
+        for (0..doc.len + 1) |split| {
+            _ = arena_state.reset(.retain_capacity);
+            const arena = arena_state.allocator();
+            var ref = Scanner.initStreaming(arena);
+            var got = Scanner.initStreaming(arena);
+            ref.feedInput(doc[0..split]);
+            got.feedInput(doc[0..split]);
+            var need_more = false;
+            while (true) {
+                const rt = ref.next() catch |e| {
+                    try testing.expectError(e, got.next());
+                    need_more = e == error.BufferUnderrun;
+                    break;
+                };
+                if (comptime simd_width != null) {
+                    try testing.expectEqual(@as(?[]const u8, null), tryScanPlainString(&got));
+                }
+                const gt = try got.next();
+                try testing.expectEqual(std.meta.activeTag(rt), std.meta.activeTag(gt));
+            }
+            if (!need_more) continue;
+            ref.feedInput(doc[split..]);
+            got.feedInput(doc[split..]);
+            ref.endInput();
+            got.endInput();
+            const probe = ref.peekNextTokenType();
+            if (probe) |pk| {
+                if (pk != .object_end and pk != .array_end and pk != .end_of_document) {
+                    const rr = ref.skipValue();
+                    const gr = skipValue(&got);
+                    if (rr) |_| try gr else |re| try testing.expectError(re, gr);
+                    try testing.expectEqual(ref.cursor, got.cursor);
+                    try testing.expectEqual(ref.state, got.state);
+                }
+            } else |pe| {
+                try testing.expectError(pe, got.peekNextTokenType());
+            }
+        }
+    }
+}
+
+fn expectDiffFuzzCase(arena_state: *std.heap.ArenaAllocator, raw: []const u8) !void {
+    const Obj = struct { a: []const u8 = "", b: ?[]const u8 = null };
+    _ = arena_state.reset(.retain_capacity);
+    const arena = arena_state.allocator();
+    try expectSameScannerString(arena, raw, .alloc_if_needed, raw.len);
+    try expectSameScannerString(arena, raw, .alloc_always, raw.len / 2);
+    try expectSameSkipAt(arena, raw, 0);
+    try expectSameSkipAt(arena, raw, 1);
+    try expectSameSkipAt(arena, raw, 2);
+    try expectSameParse([]const u8, raw, .{});
+    try expectSameParse(Obj, raw, .{ .ignore_unknown_fields = true });
+}
+
+test "SIMD readString and skipValue differential fuzz across 4 fixed seeds x 10,000 buffers" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const seeds = [_]u64{ 0x51a9_0001_beef_1234, 0x7c3e_2222_cafe_5678, 0x9f10_3333_dead_9abc, 0xb4d2_4444_feed_def0 };
+    const b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
+    const esc = "aaaa\"\\\"\\\\/bfnrtu0123456789a-fD89ABC";
+    const utf = "aaaa\x00\x0a\x1f\x20\x7f\x80\xbf\xc0\xc1\xc2\xc3\xa9\xe0\xe2\x82\xac\xed\xa0\xf0\x9f\x98\xf4\xf5\xff\"\\";
+    const punct = "{}[]\",: \t\r\n-01239eE+tfn\\";
+    var buf: [256]u8 = undefined;
+    for (seeds) |seed| {
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const rng = prng.random();
+        for (0..10_000) |_| {
+            const mode = rng.uintLessThan(u8, 6);
+            var len: usize = 0;
+            switch (mode) {
+                0, 1, 2, 3 => {
+                    const alpha: []const u8 = switch (mode) {
+                        0 => b64,
+                        1 => esc,
+                        2 => utf,
+                        else => punct,
+                    };
+                    const wrapped = rng.boolean();
+                    const body_len = rng.uintLessThan(usize, 128);
+                    if (wrapped) {
+                        buf[len] = '"';
+                        len += 1;
+                    }
+                    for (0..body_len) |_| {
+                        buf[len] = if (rng.uintLessThan(u8, 16) == 0) rng.int(u8) else alpha[rng.uintLessThan(usize, alpha.len)];
+                        len += 1;
+                    }
+                    if (wrapped and rng.uintLessThan(u8, 4) != 0) {
+                        buf[len] = '"';
+                        len += 1;
+                    }
+                },
+                4 => {
+                    // Deeply nested objects/arrays carrying plain or escaped strings.
+                    const depth = rng.uintLessThan(usize, 24) + 1;
+                    var is_obj: [24]bool = undefined;
+                    for (0..depth) |d| {
+                        is_obj[d] = rng.boolean();
+                        if (is_obj[d]) {
+                            @memcpy(buf[len..][0..5], "{\"a\":");
+                            len += 5;
+                        } else {
+                            buf[len] = '[';
+                            len += 1;
+                        }
+                    }
+                    const slen = rng.uintLessThan(usize, 40);
+                    buf[len] = '"';
+                    len += 1;
+                    for (0..slen) |_| {
+                        buf[len] = if (rng.uintLessThan(u8, 20) == 0) utf[rng.uintLessThan(usize, utf.len)] else b64[rng.uintLessThan(usize, b64.len)];
+                        len += 1;
+                    }
+                    if (rng.uintLessThan(u8, 8) != 0) {
+                        buf[len] = '"';
+                        len += 1;
+                    }
+                    var d = depth;
+                    while (d > 0) : (d -= 1) {
+                        if (len >= buf.len) break;
+                        buf[len] = if (rng.uintLessThan(u8, 32) == 0)
+                            (if (is_obj[d - 1]) ']' else '}')
+                        else if (is_obj[d - 1]) '}' else ']';
+                        len += 1;
+                    }
+                    if (rng.uintLessThan(u8, 5) == 0) len = rng.uintLessThan(usize, len + 1);
+                },
+                else => {
+                    len = rng.uintLessThan(usize, 96);
+                    rng.bytes(buf[0..len]);
+                },
+            }
+            try expectDiffFuzzCase(&arena_state, buf[0..len]);
+        }
+    }
+}
+
+fn fuzzSimdStringAndSkip(_: void, smith: *std.testing.Smith) anyerror!void {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var buf: [256]u8 = undefined;
+    const raw = buf[0..@intCast(smith.slice(&buf))];
+    try expectDiffFuzzCase(&arena_state, raw);
+}
+
+test "SIMD readString and skipValue fuzz target matches std.json.Scanner" {
+    try std.testing.fuzz({}, fuzzSimdStringAndSkip, .{
+        .corpus = &@import("fuzz_seed").slices(.{
+            "\"\"",
+            "\"0123456789abcdef0123456789abcdef\"",
+            "\"0123456789abcdef\\n\\uD83D\\uDE000123456789abcdef\"",
+            "\"0123456789abcdef\xc3\xa9\xed\xa0\x80\"",
+            "{\"k\":\"0123456789abcdef\",\"a\":\"0123456789abcdef\"}",
+            "{\"a\":[1,2,\"0123456789abcdef\\x\"]}",
+            "\"unterminated_0123456789abcdef",
+            "\"0123456789abcdef\x00\"",
+        }),
+    });
 }
