@@ -1525,6 +1525,240 @@ describe("custom connection options", () => {
     } finally { f.close(); }
   }, 25000);
 
+  function chatCompletionFrames(model: string, text: string): string[] {
+    return [
+      `data: ${JSON.stringify({ id: "chat-ka", model, choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }] })}\n\n`,
+      `data: ${JSON.stringify({ id: "chat-ka", model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`,
+      "data: [DONE]\n\n",
+    ];
+  }
+
+  function scheduledSseResponse(
+    events: ReadonlyArray<{ atMs: number; text: string }>,
+    closeAtMs: number,
+  ): Response {
+    const encoder = new TextEncoder();
+    const timers = new Set<ReturnType<typeof setTimeout>>();
+    let closed = false;
+    const clearAll = () => {
+      for (const timer of timers) clearTimeout(timer);
+      timers.clear();
+    };
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const push = (text: string) => {
+          if (closed) return;
+          try {
+            controller.enqueue(encoder.encode(text));
+          } catch {
+            closed = true;
+            clearAll();
+          }
+        };
+        for (const event of events) {
+          if (event.atMs <= 0) {
+            push(event.text);
+          } else {
+            const timer = setTimeout(() => {
+              timers.delete(timer);
+              push(event.text);
+            }, event.atMs);
+            timers.add(timer);
+          }
+        }
+        const endTimer = setTimeout(() => {
+          timers.delete(endTimer);
+          if (closed) return;
+          closed = true;
+          try { controller.close(); } catch {}
+        }, closeAtMs);
+        timers.add(endTimer);
+      },
+      cancel() {
+        closed = true;
+        clearAll();
+      },
+    });
+    return new Response(body, { headers: { "content-type": "text/event-stream" } });
+  }
+
+  function mulberry32(seed: number): () => number {
+    let state = seed >>> 0;
+    return () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  test("sse keepalive comments prevent false stall timeout", async () => {
+    // Silent negative control over the same 800 ms window must stall and retry.
+    {
+      let calls = 0;
+      const f = fixture(body => {
+        if (++calls === 1) {
+          const data = chatCompletionFrames(body.model, "TOO_LATE");
+          return scheduledSseResponse(
+            [{ atMs: 0, text: "\n" }, ...data.map(text => ({ atMs: 800, text }))],
+            810,
+          );
+        }
+        return completion(body.model, "SILENT_RETRY_OK");
+      });
+      try {
+        const tracePath = join(f.home, "silent-trace.log");
+        connection(f).timeouts = { stall_ms: 400 };
+        f.save();
+        const result = await runFx(["ask", "--json", "--no-save", "say hello"], {
+          cwd: f.workspace,
+          env: { ...f.env, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "agent,core,gateway,stream,sse" },
+          timeoutMs: 15000,
+        });
+        const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+        expect(result.code, `silent control trace=${tracePath}\n${result.stdout}\n${result.stderr}`).toBe(0);
+        expect(f.requests, `silent control trace=${tracePath}`).toHaveLength(2);
+        expect(trace, `silent control trace=${tracePath}`).toContain("StreamStalled");
+      } finally { f.close(); }
+    }
+
+    // 8 keepalive comments spaced 100 ms apart across 800 ms (> 400 ms stall_ms) keep attempt 1 alive.
+    {
+      let calls = 0;
+      let dataCount = 0;
+      const f = fixture(body => {
+        if (++calls > 1) return completion(body.model, "UNEXPECTED_RETRY");
+        const data = chatCompletionFrames(body.model, "KEEPALIVE_OK");
+        dataCount = data.length;
+        const pings = Array.from({ length: 8 }, (_, i) => ({ atMs: i * 100, text: ": ping\n\n" }));
+        return scheduledSseResponse([...pings, ...data.map(text => ({ atMs: 800, text }))], 810);
+      });
+      try {
+        const tracePath = join(f.home, "keepalive-trace.log");
+        connection(f).timeouts = { stall_ms: 400 };
+        f.save();
+        const result = await runFx(["ask", "--json", "--no-save", "say hello"], {
+          cwd: f.workspace,
+          env: { ...f.env, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "agent,core,gateway,stream,sse" },
+          timeoutMs: 15000,
+        });
+        const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+        const label = `keepalive stalled=${trace.includes("StreamStalled")} progress=${occurrences(trace, "event=stream_progress")} trace=${tracePath}`;
+        expect(result.code, `${label}\n${result.stdout}\n${result.stderr}`).toBe(0);
+        expect(f.requests, label).toHaveLength(1);
+        expect(JSON.parse(result.stdout).final_output, label).toBe("KEEPALIVE_OK");
+        expect(occurrences(trace, "sse_consume_error"), label).toBe(0);
+        expect(occurrences(trace, "event=stream_progress"), label).toBe(8 + dataCount);
+      } finally { f.close(); }
+    }
+  }, 30000);
+
+  test("sse keepalive timing fuzz with fixed seed", async () => {
+    const rng = mulberry32(0x20261229);
+    const ignoredPool = [": ping\n\n", ": keepalive\r\n\r\n", "event: ping\n\n"] as const;
+    const stallMs = 450;
+    const modes = Array.from({ length: 20 }, (_, i) => i < 10);
+    for (let i = modes.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(rng() * (i + 1));
+      [modes[i], modes[j]] = [modes[j]!, modes[i]!];
+    }
+    type Trial = {
+      index: number;
+      keepalive: boolean;
+      totalMs: number;
+      frames: Array<{ atMs: number; text: string }>;
+      sentIgnored: number;
+    };
+    const trials: Trial[] = [];
+    for (let index = 0; index < modes.length; index += 1) {
+      const keepalive = modes[index]!;
+      if (keepalive) {
+        const totalMs = 650 + Math.floor(rng() * 251);
+        const frames: Array<{ atMs: number; text: string }> = [
+          { atMs: 0, text: ignoredPool[Math.floor(rng() * ignoredPool.length)]! },
+        ];
+        let sentIgnored = 1;
+        let t = 0;
+        let lastIgnored = 0;
+        while (t < totalMs) {
+          const remainingBeforeGap = 160 - (t - lastIgnored);
+          const rawStep = 40 + Math.floor(rng() * 101);
+          const next = Math.min(totalMs, t + Math.min(rawStep, Math.max(1, remainingBeforeGap)));
+          if (next >= totalMs) {
+            if (totalMs - lastIgnored > 160) {
+              const at = lastIgnored + 160;
+              frames.push({ atMs: at, text: ignoredPool[Math.floor(rng() * ignoredPool.length)]! });
+              sentIgnored += 1;
+              lastIgnored = at;
+            }
+            break;
+          }
+          t = next;
+          // Bare empty lines never reset the stall timer; only insert one with room for the next ignored line.
+          if (t - lastIgnored <= 120 && rng() < 0.3) {
+            frames.push({ atMs: t, text: "\n\n" });
+          } else {
+            frames.push({ atMs: t, text: ignoredPool[Math.floor(rng() * ignoredPool.length)]! });
+            sentIgnored += 1;
+            lastIgnored = t;
+          }
+        }
+        trials.push({ index, keepalive: true, totalMs, frames, sentIgnored });
+      } else {
+        const totalMs = 620 + Math.floor(rng() * 181);
+        const flushWithIgnored = rng() < 0.5;
+        const frames: Array<{ atMs: number; text: string }> = [
+          { atMs: 0, text: flushWithIgnored ? ignoredPool[Math.floor(rng() * ignoredPool.length)]! : "\n\n" },
+        ];
+        if (rng() < 0.5) {
+          for (const atMs of [150, 300, 450]) frames.push({ atMs, text: "\n\n" });
+        }
+        trials.push({ index, keepalive: false, totalMs, frames, sentIgnored: flushWithIgnored ? 1 : 0 });
+      }
+    }
+    expect(trials.some(t => t.keepalive)).toBe(true);
+    expect(trials.some(t => !t.keepalive)).toBe(true);
+
+    const runTrial = async (trial: Trial) => {
+      let calls = 0;
+      let dataCount = 0;
+      const f = fixture(body => {
+        if (++calls > 1) return completion(body.model, "FUZZ_RETRY");
+        const data = chatCompletionFrames(body.model, "FUZZ_OK");
+        dataCount = data.length;
+        return scheduledSseResponse(
+          [...trial.frames, ...data.map(text => ({ atMs: trial.totalMs, text }))],
+          trial.totalMs + 10,
+        );
+      });
+      try {
+        const tracePath = join(f.home, `fuzz-${trial.index}.log`);
+        connection(f).timeouts = { stall_ms: stallMs };
+        f.save();
+        const result = await runFx(["ask", "--json", "--no-save", `trial ${trial.index}`], {
+          cwd: f.workspace,
+          env: { ...f.env, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "agent,core,gateway,stream,sse" },
+          timeoutMs: 20000,
+        });
+        const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+        const label = `trial=${trial.index} keepalive=${trial.keepalive} totalMs=${trial.totalMs} sentIgnored=${trial.sentIgnored} trace=${tracePath}`;
+        expect(result.code, `${label}\n${result.stdout}\n${result.stderr}`).toBe(0);
+        if (trial.keepalive) {
+          expect(f.requests, label).toHaveLength(1);
+          expect(JSON.parse(result.stdout).final_output, label).toBe("FUZZ_OK");
+          expect(occurrences(trace, "event=stream_progress"), label).toBe(trial.sentIgnored + dataCount);
+        } else {
+          expect(f.requests, label).toHaveLength(2);
+          expect(trace, label).toContain("StreamStalled");
+        }
+      } finally { f.close(); }
+    };
+
+    for (let i = 0; i < trials.length; i += 4) {
+      await Promise.all(trials.slice(i, i + 4).map(runTrial));
+    }
+  }, 60000);
+
   test("title: a connection's title model names a saved session, with no key", async () => {
     const f = fixture(body => body.model === "title-model" ? completion(body.model, "Renderer Loop Refactor") : completion(body.model));
     try {

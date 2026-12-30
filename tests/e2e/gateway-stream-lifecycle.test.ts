@@ -13632,6 +13632,138 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     }
   }, 20_000);
 
+  test("gateway read_failure logs event and ignored counts without comment text", async () => {
+    const sentinel = "SECRET_COMMENT_SENTINEL";
+    const okBody = await fakeGatewayFinalText("RECOVERED_OK").text();
+    const okResponse =
+      "HTTP/1.1 200 OK\r\n" +
+      "Content-Type: text/event-stream\r\n" +
+      `Content-Length: ${Buffer.byteLength(okBody)}\r\n` +
+      "Connection: close\r\n\r\n" +
+      okBody;
+    const mulberry32 = (seed: number) => {
+      let state = seed >>> 0;
+      return () => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    };
+    const rng = mulberry32(0x20261229);
+    const pairs: ReadonlyArray<readonly [dataEvents: number, ignoredLines: number]> = [
+      [0, 3],
+      [2, 4],
+      [1, 0],
+      [3, 5],
+      [0, 1],
+    ];
+    const cases = pairs.map(([dataEvents, ignoredLines], index) => {
+      const frames: string[] = [
+        ...Array.from({ length: dataEvents }, (_, i) =>
+          `data: ${JSON.stringify({ type: "text-delta", id: "t1", delta: `p${i}` })}\n\n`
+        ),
+        ...Array.from({ length: ignoredLines }, () => `: ${sentinel}\n\n`),
+      ];
+      for (let i = frames.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(rng() * (i + 1));
+        [frames[i], frames[j]] = [frames[j]!, frames[i]!];
+      }
+      return { index, dataEvents, ignoredLines, payload: frames.join("") };
+    });
+
+    await Promise.all(cases.map(async ({ index, dataEvents, ignoredLines, payload }) => {
+      const root = createFixtureRoot(`sse-read-failure-${index}`);
+      const tracePath = join(root.root, "trace.log");
+      const sockets = new Set<Socket>();
+      let requests = 0;
+      const server = createServer((socket) => {
+        sockets.add(socket);
+        socket.on("close", () => sockets.delete(socket));
+        let buf = Buffer.alloc(0);
+        let handled = false;
+        socket.on("data", (chunk) => {
+          if (handled) return;
+          if (buf.length + chunk.length > 1024 * 1024) {
+            socket.destroy();
+            return;
+          }
+          buf = Buffer.concat([buf, chunk]);
+          const headerEnd = buf.indexOf("\r\n\r\n");
+          if (headerEnd < 0) return;
+          const headers = buf.subarray(0, headerEnd).toString("utf8");
+          const match = /\r\ncontent-length:\s*(\d+)/i.exec(`\r\n${headers}`);
+          const contentLength = match ? Number.parseInt(match[1]!, 10) : 0;
+          if (buf.length < headerEnd + 4 + contentLength) return;
+          handled = true;
+          requests += 1;
+          if (requests === 1) {
+            const payloadBytes = Buffer.byteLength(payload, "utf8");
+            const prefix = payloadBytes > 0 ? `${payloadBytes.toString(16)}\r\n${payload}\r\n` : "";
+            socket.end(
+              "HTTP/1.1 200 OK\r\n" +
+                "Content-Type: text/event-stream\r\n" +
+                "Transfer-Encoding: chunked\r\n" +
+                "Connection: close\r\n\r\n" +
+                prefix +
+                '20\r\ndata: {"partial":',
+            );
+            return;
+          }
+          socket.end(okResponse);
+        });
+      });
+
+      try {
+        await new Promise<void>((resolve, reject) => {
+          server.once("error", reject);
+          server.listen(0, "127.0.0.1", () => resolve());
+        });
+        const { port } = server.address() as AddressInfo;
+        const result = await runFx(
+          ["ask", "--json", "--auto", "--no-save", `Recover truncated SSE ${index}.`],
+          {
+            cwd: root.workspace,
+            env: {
+              HOME: root.home,
+              AI_GATEWAY_API_KEY: "fake-gateway-lifecycle-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              FX_TEST_GATEWAY_CHAT_URL: `http://127.0.0.1:${port}/v1/ai/chat/completions`,
+              FX_MODEL: MODEL,
+              FX_TRACE_LOG: tracePath,
+              FX_TRACE_SCOPES: "agent,core,gateway,stream,sse",
+            },
+            timeoutMs: 20_000,
+          },
+        );
+        const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+        const label = `pair=(${dataEvents},${ignoredLines}) trace=${tracePath}`;
+        expect(result.code, `${label}\n${result.stdout}\n${result.stderr}`).toBe(0);
+        expect(requests, label).toBe(2);
+        expect(parseAskJson(result.stdout).final_output, label).toBe("RECOVERED_OK");
+        expect(trace, label).not.toContain(sentinel);
+        const lines = trace.split("\n");
+        const streamNeedle = `[stream] termination cause=read_failure finish_reason=(none) events=${dataEvents} ignored=${ignoredLines}`;
+        const gatewaySuffix = `cause=read_failure finish_reason=(none) events=${dataEvents} ignored=${ignoredLines}`;
+        const streamIdx = lines.findIndex((line) => line.includes(streamNeedle));
+        const gatewayIdx = lines.findIndex((line) =>
+          line.includes("[gateway] event=sse_termination") && line.includes(gatewaySuffix)
+        );
+        expect(streamIdx, `${label} missing ${streamNeedle}\n${trace}`).toBeGreaterThanOrEqual(0);
+        expect(gatewayIdx, `${label} missing gateway sse_termination ${gatewaySuffix}\n${trace}`).toBeGreaterThanOrEqual(0);
+        const progressBefore = lines
+          .slice(0, Math.min(streamIdx, gatewayIdx))
+          .filter((line) => line.includes("event=stream_progress"))
+          .length;
+        expect(progressBefore, `${label}\n${trace}`).toBe(dataEvents + ignoredLines);
+      } finally {
+        for (const socket of sockets) socket.destroy();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }));
+  }, 30_000);
+
   test("default fx ask regenerates an unstarted streamed tool after provider failure", async () => {
     const root = createFixtureRoot("provider-error-tool-start-turn");
     const tracePath = join(root.root, "trace.log");

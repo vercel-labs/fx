@@ -33,8 +33,9 @@ fn line_end(bytes: []const u8) usize {
     return bytes.len;
 }
 
-/// Told about each delivered data event, so a connection watch can measure
-/// how long a response body has been silent.
+/// Told about each ignored line (such as comment keepalives) and each
+/// delivered data event, so a connection watch can measure how long a
+/// response body has been silent.
 pub const Progress = struct {
     context: *anyopaque,
     mark_fn: *const fn (*anyopaque) void,
@@ -52,6 +53,7 @@ pub const Reader = struct {
     line: std.ArrayList(u8) = .empty,
     data: std.ArrayList(u8) = .empty,
     total_bytes: usize = 0,
+    ignored_count: usize = 0,
     first_line: bool = true,
     skip_lf: bool = false,
 
@@ -78,7 +80,10 @@ pub const Reader = struct {
             const line = if (self.first_line and std.mem.startsWith(u8, raw, "\xef\xbb\xbf")) raw[3..] else raw;
             self.first_line = false;
             switch (classify(line)) {
-                .ignored => {},
+                .ignored => {
+                    self.ignored_count +|= 1;
+                    if (self.progress) |progress| progress.mark_fn(progress.context);
+                },
                 .boundary => if (saw_data) {
                     if (self.progress) |progress| progress.mark_fn(progress.context);
                     return self.data.items;
@@ -490,21 +495,229 @@ test "provider framing fuzzes chunk-invariant event data" {
             const bytes = text[0..len];
             for (bytes) |*byte| byte.* = 'a' + byte.* % 26;
             const alloc = std.testing.allocator;
-            const wire = try std.mem.concat(alloc, u8, &.{ "\xef\xbb\xbfdata:", bytes, "\r\ndata: tail\r\n\r\n" });
+            const wire = try std.mem.concat(alloc, u8, &.{ "\xef\xbb\xbf: ", bytes, "\r\nevent: msg\r\n\r\ndata:", bytes, "\r\ndata: tail\r\n\r\n" });
             defer alloc.free(wire);
             const expected = try std.mem.concat(alloc, u8, &.{ bytes, "\ntail" });
             defer alloc.free(expected);
+            const Counter = struct {
+                marks: usize = 0,
+                fn mark(ctx: *anyopaque) void {
+                    const self: *@This() = @ptrCast(@alignCast(ctx));
+                    self.marks += 1;
+                }
+            };
+            var counter: Counter = .{};
             var fixed = std.Io.Reader.fixed(wire);
             var buffer: [32]u8 = undefined;
             var source = fixed.limited(.unlimited, buffer[0 .. 1 + bytes.len % buffer.len]);
-            var reader = Reader{ .max_event_bytes = 256 };
+            var reader = Reader{ .max_event_bytes = 256, .progress = .{ .context = &counter, .mark_fn = Counter.mark } };
             defer reader.deinit(alloc);
             const cancelled = std.atomic.Value(bool).init(false);
             try std.testing.expectEqualStrings(expected, (try reader.next(alloc, &source.interface, &cancelled)).?);
             try std.testing.expectEqual(null, try reader.next(alloc, &source.interface, &cancelled));
+            try std.testing.expectEqual(@as(usize, 2), reader.ignored_count);
+            try std.testing.expectEqual(@as(usize, 3), counter.marks);
         }
     };
     try std.testing.fuzz({}, Probe.run, .{ .corpus = &(@import("fuzz_seed").slices(.{ "", "one", "split every field" }) ++ @import("fuzz_corpus").sse_framing.*) });
+}
+
+test "sse reader marks progress and counts ignored lines across chunk splits" {
+    const Counter = struct {
+        marks: usize = 0,
+        fn mark(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.marks += 1;
+        }
+        fn progress(self: *@This()) Progress {
+            return .{ .context = self, .mark_fn = mark };
+        }
+    };
+    const alloc = std.testing.allocator;
+    const wire = ": ping\n\nevent: ping\r\n:\r\ndata: hi\n\n\n\n:";
+    const cancelled = std.atomic.Value(bool).init(false);
+    for ([_]usize{ 1, 2, 3, 7, wire.len }) |size| {
+        errdefer std.debug.print("failed chunk size: {d}\n", .{size});
+        const buf = try alloc.alloc(u8, size);
+        defer alloc.free(buf);
+        var fixed = std.Io.Reader.fixed(wire);
+        var source = fixed.limited(.unlimited, buf);
+        var counter: Counter = .{};
+        var reader = Reader{ .max_event_bytes = 128, .progress = counter.progress() };
+        defer reader.deinit(alloc);
+        try std.testing.expectEqualStrings("hi", (try reader.next(alloc, &source.interface, &cancelled)).?);
+        try std.testing.expectEqual(null, try reader.next(alloc, &source.interface, &cancelled));
+        try std.testing.expectEqual(@as(usize, 3), reader.ignored_count);
+        try std.testing.expectEqual(@as(usize, 4), counter.marks);
+    }
+
+    // Bare empty lines never record progress or count as ignored lines.
+    {
+        var source = std.Io.Reader.fixed("\n\n\n");
+        var counter: Counter = .{};
+        var reader = Reader{ .max_event_bytes = 64, .progress = counter.progress() };
+        defer reader.deinit(alloc);
+        try std.testing.expectEqual(null, try reader.next(alloc, &source, &cancelled));
+        try std.testing.expectEqual(@as(usize, 0), reader.ignored_count);
+        try std.testing.expectEqual(@as(usize, 0), counter.marks);
+    }
+
+    // ignored_count saturates instead of overflowing.
+    {
+        var source = std.Io.Reader.fixed(":\n");
+        var counter: Counter = .{};
+        var reader = Reader{ .max_event_bytes = 64, .ignored_count = std.math.maxInt(usize), .progress = counter.progress() };
+        defer reader.deinit(alloc);
+        try std.testing.expectEqual(null, try reader.next(alloc, &source, &cancelled));
+        try std.testing.expectEqual(std.math.maxInt(usize), reader.ignored_count);
+        try std.testing.expectEqual(@as(usize, 1), counter.marks);
+    }
+}
+
+test "sse reader cancels active ignored line flood" {
+    const Counter = struct {
+        marks: usize = 0,
+        fn mark(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.marks += 1;
+        }
+    };
+    const FloodSource = struct {
+        const frame = ": ping\n";
+        reader: std.Io.Reader,
+        cancelled: std.atomic.Value(bool) = .init(false),
+        lines_read: usize = 0,
+        offset: usize = 0,
+
+        fn fill(self: *@This(), dest: []u8) usize {
+            const rem = frame[self.offset..];
+            const n = @min(dest.len, rem.len);
+            @memcpy(dest[0..n], rem[0..n]);
+            self.offset += n;
+            if (self.offset == frame.len) {
+                self.offset = 0;
+                self.lines_read += 1;
+                if (self.lines_read == 5) self.cancelled.store(true, .seq_cst);
+            }
+            return n;
+        }
+
+        fn read_vec(raw: *std.Io.Reader, data: [][]u8) std.Io.Reader.Error!usize {
+            const self: *@This() = @alignCast(@fieldParentPtr("reader", raw));
+            for (data) |dest| if (dest.len > 0) return self.fill(dest);
+            const dest = raw.buffer[raw.end..];
+            if (dest.len == 0) return 0;
+            raw.end += self.fill(dest);
+            return 0;
+        }
+    };
+    var buffer: [FloodSource.frame.len]u8 = undefined;
+    var source = FloodSource{
+        .reader = .{
+            .buffer = &buffer,
+            .seek = 0,
+            .end = 0,
+            .vtable = &.{ .stream = std.Io.Reader.failing.vtable.stream, .readVec = FloodSource.read_vec },
+        },
+    };
+    var counter: Counter = .{};
+    var reader = Reader{ .max_event_bytes = 64, .progress = .{ .context = &counter, .mark_fn = Counter.mark } };
+    defer reader.deinit(std.testing.allocator);
+    try std.testing.expectError(error.Cancelled, reader.next(std.testing.allocator, &source.reader, &source.cancelled));
+    try std.testing.expect(source.lines_read <= 6);
+    try std.testing.expect(reader.ignored_count >= 4);
+    try std.testing.expectEqual(reader.ignored_count, counter.marks);
+}
+
+test "sse reader fuzz progress invariant" {
+    const Counter = struct {
+        marks: usize = 0,
+        fn mark(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.marks += 1;
+        }
+    };
+    const kinds = [_][]const u8{ ": c", "event: e", "retry: 1", "", "data: v" };
+    const eols = [_][]const u8{ "\n", "\r", "\r\n" };
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x2026_1229);
+    const rng = prng.random();
+    const cancelled = std.atomic.Value(bool).init(false);
+
+    for (0..200) |iter| {
+        errdefer std.debug.print("failed fuzz iteration: {d}\n", .{iter});
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(alloc);
+        const frame_count = rng.intRangeAtMost(usize, 1, 24);
+        for (0..frame_count) |_| {
+            const kind_idx = rng.intRangeLessThan(usize, 0, kinds.len);
+            const eol = eols[rng.intRangeLessThan(usize, 0, eols.len)];
+            try wire.appendSlice(alloc, kinds[kind_idx]);
+            try wire.appendSlice(alloc, eol);
+        }
+        if (rng.boolean()) try wire.append(alloc, ':');
+
+        // Derive expected counts from the concatenated wire so adjacent `\r`
+        // and `\n` bytes from separate frames coalesce per SSE framing rules.
+        var expected_ignored: usize = 0;
+        var expected_data: usize = 0;
+        var saw_data = false;
+        var pos: usize = 0;
+        var line_start: usize = 0;
+        while (pos < wire.items.len) {
+            const byte = wire.items[pos];
+            if (byte != '\r' and byte != '\n') {
+                pos += 1;
+                continue;
+            }
+            const line = wire.items[line_start..pos];
+            pos += if (byte == '\r' and pos + 1 < wire.items.len and wire.items[pos + 1] == '\n') 2 else 1;
+            line_start = pos;
+            if (line.len == 0) {
+                if (saw_data) {
+                    expected_data += 1;
+                    saw_data = false;
+                }
+            } else if (std.mem.startsWith(u8, line, "data:") or std.mem.eql(u8, line, "data")) {
+                saw_data = true;
+            } else {
+                expected_ignored += 1;
+            }
+        }
+
+        var ref_events: std.ArrayList([]u8) = .empty;
+        defer {
+            for (ref_events.items) |item| alloc.free(item);
+            ref_events.deinit(alloc);
+        }
+        var ref_counter: Counter = .{};
+        var ref_source = std.Io.Reader.fixed(wire.items);
+        var ref_reader = Reader{ .max_event_bytes = 256, .progress = .{ .context = &ref_counter, .mark_fn = Counter.mark } };
+        defer ref_reader.deinit(alloc);
+        while (try ref_reader.next(alloc, &ref_source, &cancelled)) |event| {
+            try ref_events.append(alloc, try alloc.dupe(u8, event));
+        }
+
+        const chunk_size = rng.intRangeAtMost(usize, 1, 16);
+        var chunk_buf: [16]u8 = undefined;
+        var chunk_fixed = std.Io.Reader.fixed(wire.items);
+        var chunk_source = chunk_fixed.limited(.unlimited, chunk_buf[0..chunk_size]);
+        var chunk_counter: Counter = .{};
+        var chunk_reader = Reader{ .max_event_bytes = 256, .progress = .{ .context = &chunk_counter, .mark_fn = Counter.mark } };
+        defer chunk_reader.deinit(alloc);
+
+        var idx: usize = 0;
+        while (try chunk_reader.next(alloc, &chunk_source.interface, &cancelled)) |event| : (idx += 1) {
+            try std.testing.expect(idx < ref_events.items.len);
+            try std.testing.expectEqualStrings(ref_events.items[idx], event);
+        }
+        try std.testing.expectEqual(ref_events.items.len, idx);
+        try std.testing.expectEqual(expected_data, idx);
+        try std.testing.expectEqual(expected_ignored, ref_reader.ignored_count);
+        try std.testing.expectEqual(expected_ignored, chunk_reader.ignored_count);
+        try std.testing.expectEqual(expected_ignored + expected_data, ref_counter.marks);
+        try std.testing.expectEqual(expected_ignored + expected_data, chunk_counter.marks);
+    }
 }
 
 test "every saved input of the sse_framing fuzz target starts with the length of the bytes it holds, within its buffer" {
