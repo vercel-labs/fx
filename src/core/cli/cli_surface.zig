@@ -2784,6 +2784,7 @@ noinline fn runColdNonInteractiveWithDeps(
                 .google => return runGoogleLogout(alloc, cfg, deps, &hangup_watch, &revocation_transport, logout_args.disconnect),
                 else => {},
             }
+            defer auth_runtime.invalidateRequestPathCredentialVerification(.fx_login);
             const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.fx_login };
             const result = login_flow.logout(alloc, revocation_transport.provider(), wait_line.notice()) catch |err| switch (err) {
                 error.SessionDeleteFailed => {
@@ -3574,6 +3575,10 @@ fn runSubscriptionLogout(
     revocation_transport: *oauth_transport.Cancellable,
     provider: SubscriptionLogoutProvider,
 ) !RunResult {
+    defer auth_runtime.invalidateRequestPathCredentialVerification(switch (provider) {
+        .codex => .chatgpt_subscription,
+        .grok => .grok_subscription,
+    });
     const Spec = struct {
         provider_id: model_provider.ProviderId,
         wait_text: []const u8,
@@ -4176,6 +4181,7 @@ fn runGoogleLogout(
     revocation_transport: *oauth_transport.Cancellable,
     disconnect: bool,
 ) !RunResult {
+    defer auth_runtime.invalidateRequestPathCredentialVerification(.google_subscription);
     if (disconnect) {
         const disconnect_res = google_oauth.disconnectAccount(alloc, revocation_transport.provider(), null) catch {
             try writeStderr(deps, "fx logout: failed to durably remove saved Google session\n");

@@ -78,6 +78,7 @@ fn preparedDiffPayloadWithFullAllocator(
     full_alloc: Allocator,
     handoff: file_mutation.CommittedFileHandoff,
 ) !diff_mod.DiffEntryPayload {
+    const styles = ui_render.currentStyles();
     return diff_mod.formatFileChangePayload(
         alloc,
         full_alloc,
@@ -88,13 +89,13 @@ fn preparedDiffPayloadWithFullAllocator(
             .lifecycle_id = snapshot.lifecycle_id,
         } else null,
         .{
-            .added_fg = ui_render.diff_added_style,
-            .removed_fg = ui_render.diff_removed_style,
-            .context_fg = ui_render.dim_style,
-            .added_marker_fg = ui_render.diff_added_marker_style,
-            .removed_marker_fg = ui_render.diff_removed_marker_style,
-            .added_word = ui_render.diff_added_word_style,
-            .removed_word = ui_render.diff_removed_word_style,
+            .added_fg = styles.diff_added_style,
+            .removed_fg = styles.diff_removed_style,
+            .context_fg = styles.dim_style,
+            .added_marker_fg = styles.diff_added_marker_style,
+            .removed_marker_fg = styles.diff_removed_marker_style,
+            .added_word = styles.diff_added_word_style,
+            .removed_word = styles.diff_removed_word_style,
             .reset = ui_render.reset_style,
         },
     );
@@ -434,6 +435,15 @@ pub fn Bindings(comptime App: type) type {
                 };
             }
             if (presentation.summary) |summary| {
+                if (comptime @hasDecl(@TypeOf(app.shell), "holdTurnSummary") and @hasField(App, "child_agents")) {
+                    const agent = agents.screenAgentOf(app);
+                    if (!agent.stream.active and (app.shell.sessionScrollbackHandoffPending() or app_agents_runtime.Runtime(App).agentHasActiveWait(app, agent))) {
+                        app.shell.holdTurnSummary(app.alloc, summary, false) catch |err| {
+                            return .{ .presentation_failed = err };
+                        };
+                        return .committed;
+                    }
+                }
                 _ = app.shell.appendTurnSummaryEntry(app.alloc, summary) catch |err| {
                     return .{ .presentation_failed = err };
                 };
@@ -444,7 +454,7 @@ pub fn Bindings(comptime App: type) type {
         pub fn agentRuntimeDeps(app: *App, agent: *AppAgent) agent_runtime.AgentRuntimeDeps {
             var deps: agent_runtime.AgentRuntimeDeps = .{
                 .ctx = @ptrCast(agent),
-                .agent_stream_provider = if (comptime @hasDecl(App, "agentStreamProvider"))
+                .agent_stream_provider = if (comptime !@hasDecl(App, "providerSet") and @hasDecl(App, "agentStreamProvider"))
                     app.agentStreamProvider(agent)
                 else
                     agent_stream_provider.unavailable_provider,
@@ -610,9 +620,12 @@ pub fn Bindings(comptime App: type) type {
                 .note_steering_replaced_request = agentNoteSteeringReplacedRequest,
                 .report_usage = agentReportUsage,
                 .report_inner_tool_usage = agentReportInnerToolUsage,
-                .diff_marker_styles = .{
-                    .added = ui_render.diff_added_marker_style,
-                    .removed = ui_render.diff_removed_marker_style,
+                .diff_marker_styles = blk: {
+                    const styles = ui_render.currentStyles();
+                    break :blk .{
+                        .added = styles.diff_added_marker_style,
+                        .removed = styles.diff_removed_marker_style,
+                    };
                 },
             };
             if (comptime @hasDecl(App, "releaseAgentTerminalLease")) {
@@ -666,11 +679,7 @@ pub fn Bindings(comptime App: type) type {
         ) !?agent_runtime.RefreshedGatewayCredential {
             const agent: *AppAgent = @ptrCast(@alignCast(raw_ctx));
             const app = appOf(agent);
-            if (mode == .if_needed and auth_runtime.requestPathCredentialVerifiedRecently(source)) {
-                debug_trace.logf("auth", "credential refresh skipped source={t} reason=verified_recently", .{source});
-                return null;
-            }
-            var refreshed = (try auth_runtime.refreshCredentialForAccount(
+            var refreshed = (try auth_runtime.refreshRequestPathCredential(
                 app.auth.oauthTransport(),
                 std.heap.c_allocator,
                 source,
@@ -698,7 +707,10 @@ pub fn Bindings(comptime App: type) type {
                     return null;
                 }
             }
-            return try finishWorkerCredentialRefresh(app, agent, alloc, source, expected_account_id, &refreshed, &owns_refreshed);
+            return finishWorkerCredentialRefresh(app, agent, alloc, source, expected_account_id, &refreshed, &owns_refreshed) catch |err| {
+                if (err == error.CredentialAuthorityChanged) auth_runtime.invalidateRequestPathCredentialVerification(source);
+                return err;
+            };
         }
 
         fn finishWorkerCredentialRefresh(
@@ -805,7 +817,7 @@ pub fn Bindings(comptime App: type) type {
             else
                 false;
             const question = if (comptime agents.hasAgentField(App, "question_prompt"))
-                agent.question_prompt.isActive()
+                agent.question_prompt.isActive() and !(if (comptime @hasDecl(@TypeOf(agent.question_prompt), "isWait")) agent.question_prompt.isWait() else false)
             else
                 false;
             // A key entry that a turn or the full transcript hides takes no
@@ -868,7 +880,6 @@ pub fn Bindings(comptime App: type) type {
                 .active_tool_count = app.shell.activeToolActivityCount(),
                 .focused_entry_id = app.shell.focusedToolEntryId(),
                 .focused_activity_kind = app.shell.focusedToolActivityKind(),
-                .activity = app.shell.activityProjection(),
             };
         }
 
@@ -1180,7 +1191,7 @@ pub fn Bindings(comptime App: type) type {
             // Checked before any cached list is read, so a provider whose catalog
             // is not authoritative never rejects an override.
             if (comptime !@hasDecl(App, "providerSet")) return .no_catalog;
-            if (!app.providerSet().select(provider_runtime.providerOf(app, agent)).capabilities.authoritative_model_catalog) return .no_catalog;
+            if (!app.providerSet().select(provider_runtime.providerCopy(app, agent)).capabilities.authoritative_model_catalog) return .no_catalog;
             if (comptime @hasDecl(App, "resolveModelCapabilitiesForRequest")) {
                 // Wait a moment for a still-loading catalog so early delegation
                 // does not skip matching. Cancellation, and a catalog still
@@ -1253,7 +1264,7 @@ pub fn Bindings(comptime App: type) type {
                 return app.resolvedModelCapabilities(model);
             }
             if (comptime @hasDecl(App, "providerSet")) {
-                return app.providerSet().select(provider_runtime.providerOf(app, agent)).fallbackModelCapabilities(model);
+                return app.providerSet().select(provider_runtime.providerCopy(app, agent)).fallbackModelCapabilities(model);
             }
             return model_capabilities.capabilitiesForModel(model);
         }
@@ -1297,7 +1308,7 @@ pub fn Bindings(comptime App: type) type {
                 return app.resolvedModelCapabilities(model);
             }
             if (comptime @hasDecl(App, "providerSet")) {
-                return app.providerSet().select(provider_runtime.providerOf(app, agent)).fallbackModelCapabilities(model);
+                return app.providerSet().select(provider_runtime.providerCopy(app, agent)).fallbackModelCapabilities(model);
             }
             return model_capabilities.capabilitiesForModel(model);
         }
@@ -2581,12 +2592,6 @@ const FakeShell = struct {
         return self.lifecycle.finishLifecycleBatch(alloc);
     }
 
-    pub fn activityProjection(
-        self: *const FakeShell,
-    ) activity_runtime.ActivityProjection {
-        return self.lifecycle.activityProjection();
-    }
-
     pub fn focusedToolEntryId(self: *const FakeShell) ?u32 {
         return self.lifecycle.focusedToolEntryId();
     }
@@ -2656,8 +2661,6 @@ const FakeApp = struct {
     diff_register_count: usize = 0,
     replaceable_count: usize = 0,
     replaceable_silent_count: usize = 0,
-    replace_count: usize = 0,
-    replace_silent_count: usize = 0,
     last_class: transcript_runtime.RawEntryClass = .unknown_raw,
     last_notice_topic: std.ArrayList(u8) = .empty,
     last_notice_tone: types.NoticeTone = .information,
@@ -2907,18 +2910,6 @@ const FakeApp = struct {
         return self.appendReplaceableTranscriptLineSilent(text);
     }
 
-    pub fn replaceTrailingTranscriptLine(self: *FakeApp, text: []const u8) !bool {
-        self.replace_count += 1;
-        try self.transcript.appendSlice(self.alloc, text);
-        return false;
-    }
-
-    pub fn replaceTrailingTranscriptLineSilent(self: *FakeApp, text: []const u8) !bool {
-        self.replace_silent_count += 1;
-        try self.transcript.appendSlice(self.alloc, text);
-        return false;
-    }
-
     pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
         return &self.main_agent;
     }
@@ -2937,8 +2928,6 @@ const NoOverridePersistentApp = struct {
     } = .{},
     replaceable_count: usize = 0,
     replaceable_silent_count: usize = 0,
-    replace_count: usize = 0,
-    replace_silent_count: usize = 0,
     fn deinit(self: *NoOverridePersistentApp) void {
         self.shell.lifecycle.deinit(self.alloc);
         self.pacer.deinit(self.alloc);
@@ -3005,18 +2994,6 @@ const NoOverridePersistentApp = struct {
         self.replaceable_silent_count += 1;
         try self.transcript.appendSlice(self.alloc, text);
         return @intCast(self.replaceable_silent_count);
-    }
-
-    fn replaceTrailingTranscriptLine(self: *NoOverridePersistentApp, text: []const u8) !bool {
-        self.replace_count += 1;
-        try self.transcript.appendSlice(self.alloc, text);
-        return false;
-    }
-
-    fn replaceTrailingTranscriptLineSilent(self: *NoOverridePersistentApp, text: []const u8) !bool {
-        self.replace_silent_count += 1;
-        try self.transcript.appendSlice(self.alloc, text);
-        return false;
     }
 
     pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
