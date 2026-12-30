@@ -61,7 +61,7 @@ fn navigationTarget(index: ?usize, entry_count: usize, delta: i32) NavigationTar
     return .draft;
 }
 
-const Snapshot = struct {
+pub const Snapshot = struct {
     text: std.ArrayList(u8) = .empty,
     pasted_blocks: std.ArrayList(paste_blocks.PastedBlock) = .empty,
     images: std.ArrayList(types.ImageAttachment) = .empty,
@@ -122,7 +122,7 @@ const Snapshot = struct {
         return snapshot;
     }
 
-    fn deinit(self: *Snapshot, alloc: Allocator) void {
+    pub fn deinit(self: *Snapshot, alloc: Allocator) void {
         self.text.deinit(alloc);
         paste_blocks.deinitBlocks(alloc, &self.pasted_blocks);
         for (self.images.items) |image| {
@@ -189,7 +189,7 @@ const Snapshot = struct {
         return true;
     }
 
-    fn prepareRecall(
+    pub fn prepareRecall(
         self: *const Snapshot,
         alloc: Allocator,
         first_image_id: usize,

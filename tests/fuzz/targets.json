@@ -1991,6 +1991,12 @@
       "module": "fx",
       "test": "pending_cancel_outcomes preserves ordered outcomes, commits, and unstarted suffix on fuzzed sequences",
       "iterations": 20000
+    },
+    {
+      "name": "collapse_prepared_text",
+      "module": "fx",
+      "test": "collapsePreparedText preserves text and entity spans or fails closed on fuzzed inputs",
+      "iterations": 400000
     }
   ]
 }
