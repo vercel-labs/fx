@@ -252,7 +252,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertNotEqual(-1, step_start(check_version, self.STEP_NAME), check_version)
         step = workflow_step(check_version, self.STEP_NAME)
         self.assertTrue(has_line(step, STRICT_CHECK, "        "), step)
-        self.assertTrue(has_line(step, "if: steps.check.outputs.publish == 'true'", "        "), step)
+        self.assertTrue(has_line(step, "if: steps.check.outputs.needed == 'true'", "        "), step)
         self.assertNotEqual(-1, step_start(check_version, self.CHECK_STEP_NAME), check_version)
         check_step = workflow_step(check_version, self.CHECK_STEP_NAME)
         self.assertTrue(has_line(check_step, "id: check", "        "), check_step)
@@ -284,6 +284,27 @@ class ReleaseWorkflowTests(unittest.TestCase):
         decoy = check_version.replace(
             self.CHECK_STEP_NAME + "        id: check\n",
             self.DOC_STEP + "          id: check\n" + self.CHECK_STEP_NAME + "        id: decide\n",
+            1,
+        )
+        self.assertNotEqual(check_version, decoy)
+        with self.assertRaises(AssertionError):
+            self.assert_checks_the_pins_after_the_check_step(decoy)
+
+    def test_validate_only_runs_the_pin_check(self) -> None:
+        check_version = workflow_job(self.workflow, "check-version")
+        check_step = workflow_step(check_version, self.CHECK_STEP_NAME)
+        branch = re.search(
+            r'(?m)^[ \t]*if \[\[ "\$VALIDATE_ONLY" == true \]\]; then\n(.*?)\n[ \t]*(?:elif|else|fi)\b',
+            check_step,
+            re.DOTALL,
+        )
+        if branch is None:
+            self.fail(check_step)
+        self.assertTrue(has_line(branch.group(1), 'echo "needed=true" >> "$GITHUB_OUTPUT"'), branch.group(1))
+        self.assertTrue(has_line(branch.group(1), 'echo "publish=false" >> "$GITHUB_OUTPUT"'), branch.group(1))
+        decoy = check_version.replace(
+            "        if: steps.check.outputs.needed == 'true'\n",
+            "        if: steps.check.outputs.publish == 'true'\n",
             1,
         )
         self.assertNotEqual(check_version, decoy)
