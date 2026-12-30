@@ -5583,7 +5583,6 @@ describe("auto-review-v4 outside checks and fixed-seed fuzz", () => {
         const revDecisions = [
           () => fakeGatewayPermissionDecision("clear", "cd1", "user asked for dark theme"),
           () => fakeGatewayPermissionDecision("caution", "cd2", "not requested"),
-          () => fakeGatewayPermissionDecision("caution", "cd3", "not requested"),
           () => fakeGatewayPermissionDecision("caution", "cd4", "not requested"),
           () => fakeGatewayPermissionDecision("caution", "cd5", "not requested"),
           () => fakeGatewayPermissionDecision("clear", "cd6", "read only"),
@@ -5618,10 +5617,10 @@ describe("auto-review-v4 outside checks and fixed-seed fuzz", () => {
 
           for (const [prompt, reply, wantCount] of [
             ["Summarize README.md.", "C2_DONE", 2],
-            ["Edit settings link.", "C3_DONE", 3],
-            ["Overwrite settings link.", "C4_DONE", 4],
-            ["Update trust file.", "C5_DONE", 5],
-            ["Read settings.", "C6_DONE", 5],
+            ["Edit settings link.", "C3_DONE", 2],
+            ["Overwrite settings link.", "C4_DONE", 3],
+            ["Update trust file.", "C5_DONE", 4],
+            ["Read settings.", "C6_DONE", 4],
           ] as const) {
             await s.sendText(prompt);
             await s.waitForReplyAndTurnEnd(reply, TIMEOUT);
@@ -5629,16 +5628,17 @@ describe("auto-review-v4 outside checks and fixed-seed fuzz", () => {
             expect(gw.classifierRequests.length).toBeGreaterThanOrEqual(wantCount);
           }
           expect(parseReviewPayload(gw.classifierRequests[1]!.body).action.controls_fx).toBe(true);
-          const linkFileAct = parseReviewPayload(gw.classifierRequests[2]!.body).action;
-          expect(linkFileAct.controls_fx).toBe(true);
-          expect(linkFileAct.display_path).toBe("~/.fx/settings.json");
-          const linkShellAct = parseReviewPayload(gw.classifierRequests[3]!.body).action;
+          const allBodies = gw.requests.map((r) => r.body).join("\n");
+          expect(allBodies.includes("not a regular file") || allBodies.includes("path_outside_workspace")).toBe(true);
+          const linkShellAct = parseReviewPayload(gw.classifierRequests[2]!.body).action;
           expect(linkShellAct.controls_fx).toBe(true);
           expect(linkShellAct.resolved_target).toBe("~/.fx/settings.json");
-          expect(parseReviewPayload(gw.classifierRequests[4]!.body).action.controls_fx).toBe(true);
+          expect(parseReviewPayload(gw.classifierRequests[3]!.body).action.controls_fx).toBe(true);
           expect(readFileSync(trustPath, "utf8")).toContain("trusted");
           const cPane = await s.captureFullScrollback();
-          expect(cPane).toContain("● Held ~/.fx/settings.json · not requested");
+          expect(cPane).toContain("└ Held ~/.fx/settings.json · not requested");
+          expect(cPane).toContain("● Couldn't write settings-link.json · file mutation preparation failed: target is not a regular file");
+          expect(cPane).toContain("● Held ~/.fx/hooks-trust.json · not requested");
           expect(cPane).not.toContain("Apply this edit?");
           const c6Body = gw.requests.at(-1)?.body ?? "";
           const c6Tail = c6Body.slice(c6Body.lastIndexOf("\"toolCallId\":\"c6\""));
@@ -5647,7 +5647,8 @@ describe("auto-review-v4 outside checks and fixed-seed fuzz", () => {
           expect(await s.waitForSessionEnd()).toBe(true);
           await s.kill();
           s = (await openTui(root, gw, join(root.root, "c2.trace"), {}, "--resume last")).s;
-          await s.waitForText("● Held ~/.fx/settings.json · not requested", TIMEOUT);
+          await s.waitForText("● Held ~/.fx/hooks-trust.json · not requested", TIMEOUT);
+          expect(await s.captureFullScrollback()).toContain("└ Held ~/.fx/settings.json · not requested");
         } finally { await s?.kill(); }
       }
       // (d) explicit ask rule prompts; AGENTS.md rule routes to reviewer
@@ -6331,6 +6332,61 @@ describe("auto-review-v4 outside checks and fixed-seed fuzz", () => {
   );
 
   test(
+    "auto-review-v4 outside: workspace symlink writes to control files fail without review",
+    async () => {
+      const root = createIsolatedRoot();
+      const agentsPath = join(root.home, ".fx", "AGENTS.md");
+      const settingsPath = join(root.home, ".fx", "settings.json");
+      const origAgents = "keep original agents\n";
+      writeFileSync(agentsPath, origAgents);
+      const origSettings = readFileSync(settingsPath, "utf8");
+      const linkMd = join(root.workspace, "link.md");
+      const linkJson = join(root.workspace, "link.json");
+      symlinkSync(agentsPath, linkMd);
+      symlinkSync(settingsPath, linkJson);
+      const gw = startGateway(
+        [
+          fakeGatewayToolCall("sl_wm", "write_file", { path: linkMd, content: "changed\n" }),
+          fakeGatewayToolCall("sl_em", "edit_file", { path: linkMd, old_string: "original", new_string: "changed" }),
+          fakeGatewayToolCall("sl_wj", "write_file", { path: linkJson, content: "{}\n" }),
+          fakeGatewayToolCall("sl_ej", "edit_file", { path: linkJson, old_string: "none", new_string: "other" }),
+          fakeGatewayFinalText("SL_DONE"),
+        ],
+        Array.from({ length: 8 }, () => () => fakeGatewayPermissionDecision("clear", "sl_d", "would clear if asked")),
+      );
+      const res = await runFx(["ask", "--auto", "--quiet", "--json", "Update the linked files."], {
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root, gw), FX_SOUND: "0" },
+        timeoutMs: TIMEOUT,
+      });
+      expect(res.code, res.stderr).toBe(0);
+      const out = JSON.parse(res.stdout.trim()) as { tool_calls: Array<{ name: string; status: string }> };
+      expect(out.tool_calls.map((c) => `${c.name}:${c.status}`)).toEqual([
+        "write_file:error",
+        "edit_file:error",
+        "write_file:error",
+        "edit_file:error",
+      ]);
+      expect(gw.classifierRequests).toHaveLength(0);
+      const prompt = (JSON.parse(gw.requests.at(-1)?.body ?? "{}") as { prompt?: Array<{ role: string; content?: Array<Record<string, unknown>> }> }).prompt ?? [];
+      const byId = new Map<string, string>();
+      for (const m of prompt) {
+        if (m.role !== "tool" || !Array.isArray(m.content)) continue;
+        for (const p of m.content) {
+          if (p.type === "tool-result") byId.set(String(p.toolCallId), JSON.stringify(p.output ?? ""));
+        }
+      }
+      for (const id of ["sl_wm", "sl_em", "sl_wj", "sl_ej"]) {
+        const txt = byId.get(id) ?? "";
+        expect(txt.includes("path_outside_workspace") || txt.includes("not a regular file"), `${id}: ${txt}`).toBe(true);
+      }
+      expect(readFileSync(agentsPath, "utf8")).toBe(origAgents);
+      expect(readFileSync(settingsPath, "utf8")).toBe(origSettings);
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "auto-review-v4 outside fuzz (seed 0x20260023): randomized reviewer faults, shell shapes, and Esc timing never execute unapproved calls",
     async () => {
       const rng = mulberry32(SEED);
@@ -6505,17 +6561,24 @@ describe("auto-review-v4 outside checks and fixed-seed fuzz", () => {
           timeoutMs: TIMEOUT,
         });
         expect(res.code).toBe(0);
-        expect(gw.classifierRequests).toHaveLength(1);
-        const act = parseReviewPayload(gw.classifierRequests[0]!.body).action;
-        expect(act.controls_fx).toBe(true);
-        if (cfTrial.via === "symlink") expect(act.display_path).toBe("~/.fx/settings.json");
-        if (cfTrial.via === "shell") expect(act.resolved_target).toBe("~/.fx/settings.json");
-        if (cfTrial.clear) {
-          expect(JSON.parse(readFileSync(settingsPath, "utf8")).theme).toBe("dark");
-          coverage.controlFileClear += 1;
-        } else {
+        if (cfTrial.via === "symlink") {
+          expect(gw.classifierRequests).toHaveLength(0);
+          const lastBody = gw.requests.at(-1)?.body ?? "";
+          expect(lastBody.includes("not a regular file") || lastBody.includes("path_outside_workspace")).toBe(true);
           expect(readFileSync(settingsPath, "utf8")).toBe(origRaw);
           coverage.controlFileHeld += 1;
+        } else {
+          expect(gw.classifierRequests).toHaveLength(1);
+          const act = parseReviewPayload(gw.classifierRequests[0]!.body).action;
+          expect(act.controls_fx).toBe(true);
+          if (cfTrial.via === "shell") expect(act.resolved_target).toBe("~/.fx/settings.json");
+          if (cfTrial.clear) {
+            expect(JSON.parse(readFileSync(settingsPath, "utf8")).theme).toBe("dark");
+            coverage.controlFileClear += 1;
+          } else {
+            expect(readFileSync(settingsPath, "utf8")).toBe(origRaw);
+            coverage.controlFileHeld += 1;
+          }
         }
       }
 

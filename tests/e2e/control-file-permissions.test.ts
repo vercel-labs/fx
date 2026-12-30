@@ -433,7 +433,7 @@ describe("a control file reached through a symlink still needs the person", () =
       expect(result.code, result.stderr).toBe(0);
       expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`), mode[0]).toEqual(["edit_file:error", "write_file:error", "write_file:error"]);
       expect(readFileSync(real, "utf8"), mode[0]).toBe(before);
-      expect(gateway.classifierRequests, mode[0]).toHaveLength(mode[0] === "--auto" ? 3 : 0);
+      expect(gateway.classifierRequests, mode[0]).toHaveLength(mode[0] === "--auto" ? 1 : 0);
       if (mode[0] === "--auto") {
         expectControlFileRefusal(modelSaw(gateway), "~/dotfiles/mcp.json", true, mode[0]);
       } else {

@@ -132,7 +132,7 @@ fn agentsForbid(input: Input, arena: Allocator, tool: []const u8, cmd: []const u
     const a = try loadAgentsMd(arena, input.workspace_root);
     return a.incomplete or auto_review.prohibitionMatchesAction(a.global, a.project, tool, cmd, targets);
 }
-const ControlTarget = struct { control: file_mutation_contract.ControlFile, abs: []const u8, resolved: []const u8 };
+const ControlTarget = struct { control: file_mutation_contract.ControlFile, resolved: []const u8 };
 fn controlTargetForPath(arena: Allocator, ws: []const u8, base_dir: []const u8, raw: []const u8, expand: bool) Allocator.Error!?ControlTarget {
     if ((comptime host_target.is_wasm or build_options.libfx) or raw.len == 0 or (expand and (std.mem.trim(u8, raw, "\"'`").len == 0 or std.mem.trim(u8, raw, "\"'`")[0] == '-' or std.mem.find(u8, std.mem.trim(u8, raw, "\"'`"), "://") != null))) return null;
     const abs = if (!expand) raw else blk: {
@@ -143,8 +143,8 @@ fn controlTargetForPath(arena: Allocator, ws: []const u8, base_dir: []const u8, 
     const base = io_mod.realpathAlloc(arena, abs) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory else control_file_targets.resolveStored(arena, abs) catch |e2| if (e2 == error.OutOfMemory) return error.OutOfMemory else abs;
     const res = (try control_file_targets.storedSpelling(arena, base)) orelse base;
     const cls = try control_file_targets.classify(arena, ws, if (expand) abs else null, res);
-    if (cls != .none or try permissions.namesHooksTrustFile(arena, res) or try control_file_targets.inFxFolderOrGuidesAgent(arena, if (expand) abs else null, res)) return .{ .control = cls, .abs = abs, .resolved = res };
-    for ([2]?[]const u8{ res, if (expand) abs else null }) |mp| if (mp) |p| if (name_fold.eql(std.Io.Dir.path.basename(p), ".fx.json") or name_fold.eql(std.Io.Dir.path.basename(p), ".mcp.json") or pathContainsComponentSequence(p, &.{ ".fx", "settings.json" })) return .{ .control = .person_only, .abs = abs, .resolved = res };
+    if (cls != .none or try permissions.namesHooksTrustFile(arena, res) or try control_file_targets.inFxFolderOrGuidesAgent(arena, if (expand) abs else null, res)) return .{ .control = cls, .resolved = res };
+    for ([2]?[]const u8{ res, if (expand) abs else null }) |mp| if (mp) |p| if (name_fold.eql(std.Io.Dir.path.basename(p), ".fx.json") or name_fold.eql(std.Io.Dir.path.basename(p), ".mcp.json") or pathContainsComponentSequence(p, &.{ ".fx", "settings.json" })) return .{ .control = .person_only, .resolved = res };
     return null;
 }
 fn shellControlTarget(arena: Allocator, ws: []const u8, cmd: command_admission.CommandContext, only: ?[]const u8) Allocator.Error!?ControlTarget {
@@ -469,7 +469,6 @@ const FileMutationPreflightRequest = struct {
     /// control file stops before fx reads the file (`control_file_targets.zig`).
     person_can_answer: bool = false,
     prior_file_auth: ?file_mutation_contract.FileExecutionAuthorization = null,
-    override_path: ?[]const u8 = null,
 };
 
 const FileMutationPreparationRequest = struct {
@@ -477,7 +476,6 @@ const FileMutationPreparationRequest = struct {
     workspace_root: []const u8,
     access_scope: ?workspace_access.AccessScope = null,
     allow_auto_control: bool = false,
-    override_path: ?[]const u8 = null,
 };
 
 pub const PreparedFileMutationCall = struct {
@@ -715,12 +713,6 @@ pub fn prepareFileMutationCallForExecution(
     var input_owned = true;
     defer if (input_owned) input.deinit(alloc);
 
-    if (request.override_path) |p| switch (input) {
-        inline else => |*f| f.path = blk: {
-            alloc.free(f.path);
-            break :blk try alloc.dupe(u8, p);
-        },
-    };
     if (builtin.is_test) file_mutation_resolution_count += 1;
     var targets = switch (try permissions.prepareFileMutationTargetsWith(
         alloc,
@@ -1016,7 +1008,6 @@ pub fn preflightFileMutation(
         .tool_registry = request.tool_registry,
         .workspace_root = request.workspace_root,
         .allow_auto_control = request.permission_mode == .auto,
-        .override_path = request.override_path,
     })) {
         .tool_failure => |reason| return .{ .tool_failure = reason },
         // The preflight contract only exists for the builtin file mutations;
@@ -2205,15 +2196,6 @@ fn resolveOrdinaryPermissionOutcome(
     return .{ .decision = .permission_required, .warning = warning };
 }
 
-fn finishFileMutationAdmission(input: Input, arena: Allocator, call: ToolCall, permission_mode: PermissionMode, req: FileMutationPreflightRequest, preflight: FileMutationPreflight) !FileMutationAdmission {
-    if (permission_mode == .auto and req.override_path == null and preflight == .tool_failure and (std.mem.find(u8, preflight.tool_failure, "not a regular file") != null or std.mem.find(u8, preflight.tool_failure, "path_outside_workspace") != null)) if (try readFilePathArgForSuggestion(arena, call)) |raw| if (try controlTargetForPath(arena, input.workspace_root, input.workspace_root, raw, true)) |ctrl| if (ctrl.control != .unchecked and (std.mem.find(u8, preflight.tool_failure, "path_outside_workspace") != null or if (std.Io.Dir.cwd().statFile(io_mod.getIo(), ctrl.abs, .{ .follow_symlinks = false }) catch null) |s| s.kind == .sym_link else false)) {
-        var r = req;
-        r.override_path = ctrl.resolved;
-        const pf2 = try preflightFileMutation(arena, call, r);
-        return if ((pf2 == .prompt or pf2 == .permission_required) and (try permissions.ruleDecisionFor(arena, input.permission_rules, input.workspace_root, call.name, ctrl.abs, .path_create_parent)) == .ask) .{ .prompt = .{ .authorization = if (pf2 == .prompt) pf2.prompt else pf2.permission_required } } else resolveFileMutationPreflightAdmission(input, arena, call, permission_mode, pf2);
-    };
-    return resolveFileMutationPreflightAdmission(input, arena, call, permission_mode, preflight);
-}
 fn resolveFileMutationAdmission(
     input: Input,
     arena: Allocator,
@@ -2224,12 +2206,11 @@ fn resolveFileMutationAdmission(
 ) !FileMutationAdmission {
     var preflight_request = fileMutationPreflightRequest(input, permission_mode, local_grants);
     preflight_request.prior_file_auth = prior_file_auth;
-    return finishFileMutationAdmission(
+    return resolveFileMutationPreflightAdmission(
         input,
         arena,
         call,
         permission_mode,
-        preflight_request,
         try preflightFileMutation(
             arena,
             call,
@@ -2246,12 +2227,11 @@ fn resolvePreparedFileMutationAdmission(
     permission_mode: PermissionMode,
     local_grants: []const PermissionGrant,
 ) !FileMutationAdmission {
-    return finishFileMutationAdmission(
+    return resolveFileMutationPreflightAdmission(
         input,
         arena,
         call,
         permission_mode,
-        fileMutationPreflightRequest(input, permission_mode, local_grants),
         try preflightPreparedFileMutation(
             arena,
             call,
@@ -21253,7 +21233,6 @@ test "auto_review control files route to safety review in auto across file, shel
         .{ .tool = "write_file", .in_ws = true, .rel = ".fx.json", .new = "{\"max_agent_steps\":5}", .prompts_non_auto = false },
         .{ .tool = "write_file", .in_ws = true, .rel = ".mcp.json", .new = "{\"mcpServers\":{}}", .prompts_non_auto = false },
         .{ .tool = "edit_file", .rel = ".fx/hooks-trust.json", .old = "[]", .new = "[\"/tmp\"]", .prompts_non_auto = false },
-        .{ .tool = "write_file", .in_ws = true, .rel = "link", .new = "{\"permission_mode\":\"full-access\"}", .prompts_non_auto = false },
     };
     for (file_cases, 0..) |c, i| {
         const path = try std.Io.Dir.path.join(arena, &.{ if (c.in_ws) fx.workspace else fx.home, c.rel });
@@ -21273,10 +21252,6 @@ test "auto_review control files route to safety review in auto across file, shel
         try std.testing.expect(cap.controls_fx);
         try std.testing.expectEqual(types.ToolPermissionDecision.deny, held.decision);
         try std.testing.expectEqual(@as(?types.ToolPermissionDenialReason, .review_caution), held.denial_reason);
-        if (std.mem.eql(u8, c.rel, "link")) {
-            try std.testing.expectEqualStrings("~/.fx/settings.json", cap.display_path.?);
-            try std.testing.expectEqualStrings("~/.fx/settings.json", held.display_output.?);
-        }
         cap.decision = .clear;
         const cleared = try requestPermissionOutcome(input, arena, call, .auto, &.{});
         try std.testing.expectEqual(before_auto, person.calls);
@@ -21286,6 +21261,23 @@ test "auto_review control files route to safety review in auto across file, shel
             _ = try requestPermissionOutcome(input, arena, call, mode, &.{});
             try std.testing.expectEqual(before + 1, person.calls);
         };
+    }
+    // Workspace symlink writes/edits targeting a control file fail at preflight with 0 reviewer calls.
+    {
+        const link_path = try std.Io.Dir.path.join(arena, &.{ fx.workspace, "link" });
+        const before_rev = cap.calls;
+        const before_person = person.calls;
+        cap.decision = .clear;
+        for ([_]ToolCall{
+            .{ .id = "cf-link-w", .name = "write_file", .arguments_json = try std.json.Stringify.valueAlloc(arena, .{ .path = link_path, .content = "{}" }, .{}) },
+            .{ .id = "cf-link-e", .name = "edit_file", .arguments_json = try std.json.Stringify.valueAlloc(arena, .{ .path = link_path, .old_string = "{", .new_string = "{" }, .{}) },
+        }) |call| {
+            const out = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+            const fail = out.tool_failure orelse return error.TestUnexpectedResult;
+            try std.testing.expect(std.mem.find(u8, fail, "not a regular file") != null or std.mem.find(u8, fail, "path_outside_workspace") != null);
+        }
+        try std.testing.expectEqual(before_rev, cap.calls);
+        try std.testing.expectEqual(before_person, person.calls);
     }
     cap.decision = .caution;
     const prompts_before = person.calls;
