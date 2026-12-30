@@ -88,7 +88,9 @@ async function runTurn(options) {
 
 const replyRequests = (log) => log.filter((entry) => entry.url === "https://chatgpt.com/backend-api/codex/responses");
 const assertNoSecrets = (value, secrets) => {
-  const text = JSON.stringify(value);
+  const text = JSON.stringify(value, (_key, entry) => (
+    entry instanceof Error ? { name: entry.name, message: entry.message, stack: entry.stack, cause: entry.cause, ...entry } : entry
+  ));
   for (const secret of secrets) assert.equal(text.includes(secret), false, "libfx diagnostics must not expose ChatGPT credentials");
 };
 
@@ -434,7 +436,7 @@ for (const mode of ["expiry", "401"]) {
     assert.notEqual(entry.headers.get("authorization"), `Bearer ${other}`, `${mode}: no Codex request uses another account's token`);
     assert.notEqual(entry.headers.get("chatgpt-account-id"), "acct-other", `${mode}: no Codex request carries another account id`);
   }
-  assertNoSecrets(shown, [initial, other, "rt-1", rotated]);
+  assertNoSecrets([shown, outcome.error, outcome.result], [initial, other, "rt-1", rotated]);
 }
 for (const mode of ["expiry", "401"]) {
   const initial = jwt(`agent-mine-${mode}`, mode === "expiry" ? 60 : tenDays);
@@ -446,12 +448,14 @@ for (const mode of ["expiry", "401"]) {
     refreshedRefreshToken: rotated,
   });
   const saved = [];
+  const shown = [];
   const agent = createFxAgent({
     ...backendOptions,
     durability: memory(),
     provider: "codex",
     model: "gpt-6.1-sol",
     fetch: world.fetch,
+    onEvent: (event) => shown.push(event),
     credentials: () => ({ accessToken: initial, refreshToken: "rt-1" }),
     onCredentials: (credentials) => { saved.push(credentials); },
   });
@@ -459,10 +463,11 @@ for (const mode of ["expiry", "401"]) {
     for (const prompt of ["first", "second"]) {
       const turn = agent.session().prompt(prompt);
       const outcome = await (async () => {
-        for await (const _ of turn) {}
+        for await (const event of turn) shown.push(event);
         return { result: await turn.result };
       })().catch((error) => ({ error }));
       assert.ok(outcome.error || outcome.result.stopReason !== "end_turn", `agent ${mode} (${prompt}): does not finish on another account's token`);
+      assertNoSecrets([shown, outcome.error, outcome.result], [initial, other, "rt-1", rotated]);
     }
   } finally {
     await agent.close();
@@ -471,6 +476,95 @@ for (const mode of ["expiry", "401"]) {
   for (const entry of world.log.filter((entry) => entry.url.startsWith("https://chatgpt.com/"))) {
     assert.notEqual(entry.headers.get("authorization"), `Bearer ${other}`, `agent ${mode}: no Codex request uses another account's token`);
     assert.notEqual(entry.headers.get("chatgpt-account-id"), "acct-other", `agent ${mode}: no Codex request carries another account id`);
+  }
+}
+
+// 12. Seeded fuzz across 20 distinct account id pairs over engine and agent,
+// covering both expiry and 401 refresh triggers.
+{
+  // Header-safe ASCII only, trimmed: Headers.set rejects CR/LF and code points > 0xFF and trims edge spaces, unlike test-chatgpt-sign-in.mjs.
+  let seed = 0x51a7c0de;
+  const nextRand = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed;
+  };
+  const alphabet = "abcXYZ012-_.:/ ";
+  const randomId = () => {
+    let out = "";
+    while (out.length === 0) {
+      const length = 1 + (nextRand() % 18);
+      let raw = "";
+      for (let i = 0; i < length; i += 1) raw += alphabet[nextRand() % alphabet.length];
+      out = raw.trim();
+    }
+    return out;
+  };
+  const pairs = [
+    ["acct", "acct-2"],
+    ["acct-2", "acct"],
+    ["acct", "acct "],
+    ["acct", "ACCT"],
+    ["acct/1", "acct/2"],
+  ];
+  while (pairs.length < 20) {
+    const first = randomId();
+    let second = randomId();
+    if (second === first) second = `${first}-alt`;
+    pairs.push([first, second]);
+  }
+  for (let i = 0; i < pairs.length; i += 1) {
+    const [expected, actual] = pairs[i];
+    const surface = i % 2 === 0 ? "engine" : "agent";
+    const mode = (i >> 1) % 2 === 0 ? "expiry" : "401";
+    const label = `fuzz ${i} (${surface} ${mode})`;
+    const initial = jwt(`fuzz-mine-${i}`, mode === "expiry" ? 60 : tenDays, expected);
+    const other = jwt(`fuzz-other-${i}`, tenDays, actual);
+    const refreshToken = `rt-fuzz-${i}`;
+    const rotated = `rt-fuzz-other-${i}`;
+    const world = codexWorld({
+      ...(mode === "401" ? { rejectToken: initial } : {}),
+      refreshedToken: other,
+      refreshedRefreshToken: rotated,
+    });
+    const saved = [];
+    const shown = [];
+    let outcome;
+    if (surface === "engine") {
+      outcome = await runTurn({
+        fetch: world.fetch,
+        onEvent: (event) => shown.push(event),
+        credentials: () => ({ accessToken: initial, refreshToken }),
+        onCredentials: (credentials) => { saved.push(credentials); },
+      }).catch((error) => ({ error }));
+    } else {
+      const agent = createFxAgent({
+        ...backendOptions,
+        durability: memory(),
+        provider: "codex",
+        model: "gpt-6.1-sol",
+        fetch: world.fetch,
+        onEvent: (event) => shown.push(event),
+        credentials: () => ({ accessToken: initial, refreshToken }),
+        onCredentials: (credentials) => { saved.push(credentials); },
+      });
+      try {
+        const turn = agent.session().prompt("say ok");
+        outcome = await (async () => {
+          for await (const event of turn) shown.push(event);
+          return { result: await turn.result };
+        })().catch((error) => ({ error }));
+      } finally {
+        await agent.close();
+      }
+    }
+    assert.ok(world.log.some((entry) => entry.url === "https://auth.openai.com/oauth/token"), `${label}: refresh was attempted`);
+    assert.ok(outcome.error || outcome.result.stopReason !== "end_turn", `${label}: the turn does not finish on another account's token`);
+    assert.equal(saved.length, 0, `${label}: onCredentials is never called with another account's credentials`);
+    for (const entry of world.log.filter((entry) => entry.url.startsWith("https://chatgpt.com/"))) {
+      assert.notEqual(entry.headers.get("authorization"), `Bearer ${other}`, `${label}: no Codex request uses another account's token`);
+      assert.notEqual(entry.headers.get("chatgpt-account-id"), actual, `${label}: no Codex request carries another account id`);
+    }
+    assertNoSecrets([shown, outcome.error, outcome.result], [initial, other, refreshToken, rotated]);
   }
 }
 
