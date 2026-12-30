@@ -120,9 +120,14 @@ fn check_json_depth(text: []const u8) error{JsonTooDeep}!void {
 /// server that quotes a key back must not put it there. A host-managed
 /// request holds no credential, and its body is masked all the same.
 pub fn redactOwnedErrorBody(alloc: Allocator, body: []u8, credential: ?[]const u8) Allocator.Error![]u8 {
-    defer secret_wipe.zeroAndFree(alloc, body);
     var slot: [1][]const u8 = undefined;
-    return redact_error_detail(alloc, body, secretList(&slot, credential));
+    return redactOwnedErrorBodyKeys(alloc, body, secretList(&slot, credential));
+}
+
+/// Like `redactOwnedErrorBody`, masking every secret in `secrets` together.
+pub noinline fn redactOwnedErrorBodyKeys(alloc: Allocator, body: []u8, secrets: []const []const u8) Allocator.Error![]u8 {
+    defer secret_wipe.zeroAndFree(alloc, body);
+    return redact_error_detail(alloc, body, secrets);
 }
 
 /// Masks `credential` in the provider failure detail that `completion` owns,
@@ -131,9 +136,15 @@ pub fn redactOwnedErrorBody(alloc: Allocator, body: []u8, credential: ?[]const u
 /// transcript, the trace, and `fx ask --json`. The unmasked detail goes back
 /// wiped, on failure too, which leaves the completion without one.
 pub fn redactCompletionFailureDetail(alloc: Allocator, completion: *types.ModelCompletion, credential: ?[]const u8) Allocator.Error!void {
+    var slot: [1][]const u8 = undefined;
+    return redactCompletionFailureDetailKeys(alloc, completion, secretList(&slot, credential));
+}
+
+/// Like `redactCompletionFailureDetail`, masking every secret in `secrets` together.
+pub noinline fn redactCompletionFailureDetailKeys(alloc: Allocator, completion: *types.ModelCompletion, secrets: []const []const u8) Allocator.Error!void {
     const detail = completion.provider_failure_detail orelse return;
     completion.provider_failure_detail = null;
-    completion.provider_failure_detail = try redactOwnedErrorBody(alloc, @constCast(detail), credential);
+    completion.provider_failure_detail = try redactOwnedErrorBodyKeys(alloc, @constCast(detail), secrets);
 }
 
 test "an owned error body loses the credential it quotes, and stays bounded" {
@@ -333,46 +344,35 @@ noinline fn maskHeldForms(alloc: Allocator, text: []u8, forms: []const []const u
             @memset(text[at..][0..form.len], '*');
         }
     }
-    const view = (try decodeAsciiUnicode(alloc, unmasked, .decoded)) orelse return;
-    defer secret_wipe.zeroAndFree(alloc, view.buf);
-    defer alloc.free(view.raw_pos);
-    if (view.len != unmasked.len) for (forms) |form| {
-        if (form.len == 0) continue;
+    _ = std.mem.find(u8, unmasked, "\\u00") orelse return;
+    const buf = try alloc.alloc(u8, unmasked.len);
+    defer secret_wipe.zeroAndFree(alloc, buf);
+    const raw_pos = try alloc.alloc(usize, unmasked.len + 1);
+    defer alloc.free(raw_pos);
+    const view_len = decodeAsciiUnicode(unmasked, buf, raw_pos, "");
+    if (view_len != unmasked.len) for (forms) |form| if (form.len != 0) {
         var start: usize = 0;
-        while (std.mem.findPos(u8, view.buf[0..view.len], start, form)) |at| : (start = at + 1) @memset(text[view.raw_pos[at]..view.raw_pos[at + form.len]], '*');
+        while (std.mem.findPos(u8, buf[0..view_len], start, form)) |at| : (start = at + 1) @memset(text[raw_pos[at]..raw_pos[at + form.len]], '*');
     };
 }
 
-const EscapeMode = enum { decoded, no_space, non_quote };
-const UnicodeView = struct { buf: []u8, raw_pos: []usize, len: usize };
-
-/// Decodes printable-ASCII `\u00XX` escapes (`0x20..0x7e`) permitted by `mode`
-/// into `buf[0..len]`, recording each decoded byte's source offset in `raw_pos`
-/// (with `raw_pos[len] == text.len`). Returns `null` when `text` has no `\u00`
-/// sequence. Caller frees `buf` with `zeroAndFree` and `raw_pos` with `free`.
-noinline fn decodeAsciiUnicode(alloc: Allocator, text: []const u8, mode: EscapeMode) Allocator.Error!?UnicodeView {
+/// Decodes printable-ASCII `\u00XX` escapes (`0x20..0x7e`) not in `skip` into
+/// `buf`, recording each decoded byte's source offset in `raw_pos` (with
+/// `raw_pos[out] == text.len`), and returns the decoded length.
+noinline fn decodeAsciiUnicode(text: []const u8, buf: []u8, raw_pos: []usize, skip: []const u8) usize {
     @branchHint(.cold);
-    if (std.mem.find(u8, text, "\\u00") == null) return null;
-    const buf = try alloc.alloc(u8, text.len);
-    errdefer secret_wipe.zeroAndFree(alloc, buf);
-    const raw_pos = try alloc.alloc(usize, text.len + 1);
     var i: usize = 0;
     var out: usize = 0;
     while (i < text.len) : (out += 1) {
         raw_pos[out] = i;
-        if (i + 6 <= text.len and std.mem.startsWith(u8, text[i..], "\\u00") and text[i + 4] >= '2' and text[i + 4] <= '7') {
-            const ch = ((text[i + 4] - '0') << 4) | (std.fmt.charToDigit(text[i + 5], 16) catch 0x80);
-            if (ch < 0x7f and (mode != .no_space or ch != ' ') and (mode != .non_quote or (ch != '\'' and ch != '"'))) {
-                buf[out] = ch;
-                i += 6;
-                continue;
-            }
-        }
-        buf[out] = text[i];
-        i += 1;
+        var ch: u8 = 0x80;
+        if (i + 6 <= text.len and std.mem.startsWith(u8, text[i..], "\\u00") and text[i + 4] >= '2' and text[i + 4] <= '7') ch = ((text[i + 4] - '0') << 4) | (std.fmt.charToDigit(text[i + 5], 16) catch 0x80);
+        const ok = ch < 0x7f and std.mem.findScalar(u8, skip, ch) == null;
+        buf[out] = if (ok) ch else text[i];
+        i += if (ok) 6 else 1;
     }
     raw_pos[out] = text.len;
-    return .{ .buf = buf, .raw_pos = raw_pos, .len = out };
+    return out;
 }
 
 /// Unions `text_utils.markSecretsCutShort` across raw `copy` and its
@@ -382,26 +382,27 @@ noinline fn decodeAsciiUnicode(alloc: Allocator, text: []const u8, mode: EscapeM
 /// allocations live in `work`, the caller's wiping arena.
 noinline fn maskPatternUnicode(work: Allocator, copy: []const u8) Allocator.Error!?[]const u8 {
     @branchHint(.cold);
-    const decoded = (try decodeAsciiUnicode(work, copy, .decoded)) orelse return null;
-    if (decoded.len == copy.len) return null;
-    const masks = try work.alloc(bool, copy.len * 2);
-    const pat_mask = masks[0..copy.len];
-    const view_mask = masks[copy.len..];
+    _ = std.mem.find(u8, copy, "\\u00") orelse return null;
+    const buf = try work.alloc(u8, copy.len);
+    const raw_pos = try work.alloc(usize, copy.len + 1);
+    const decoded_len = decodeAsciiUnicode(copy, buf, raw_pos, "");
+    if (decoded_len == copy.len) return null;
+    const pat_mask = try work.alloc(bool, copy.len);
+    const view_mask = try work.alloc(bool, copy.len);
     try text_utils.markSecretsCutShort(work, copy, pat_mask);
-    for ([_]EscapeMode{ .decoded, .no_space, .non_quote }) |mode| {
-        const view = if (mode == .decoded) decoded else (try decodeAsciiUnicode(work, copy, mode)).?;
-        if (mode != .decoded and (view.len == copy.len or view.len == decoded.len)) continue;
-        try text_utils.markSecretsCutShort(work, view.buf[0..view.len], view_mask[0..view.len]);
-        for (0..view.len) |j| if (view_mask[j]) @memset(pat_mask[view.raw_pos[j]..view.raw_pos[j + 1]], true);
+    for ([_][]const u8{ "", " ", "'\"" }) |skip| {
+        const view_len = if (skip.len == 0) decoded_len else decodeAsciiUnicode(copy, buf, raw_pos, skip);
+        if (skip.len != 0 and (view_len == copy.len or view_len == decoded_len)) continue;
+        try text_utils.markSecretsCutShort(work, buf[0..view_len], view_mask[0..view_len]);
+        for (0..view_len) |j| if (view_mask[j]) @memset(pat_mask[raw_pos[j]..raw_pos[j + 1]], true);
     }
     var out: std.ArrayList(u8) = .empty;
     var i: usize = 0;
     while (i < copy.len) {
-        const masked = pat_mask[i];
         const start = i;
-        while (i < copy.len and pat_mask[i] == masked) : (i += 1) {}
-        if (!masked and start == 0 and i == copy.len) return copy;
-        try out.appendSlice(work, if (masked) text_utils.redaction_marker else copy[start..i]);
+        while (i < copy.len and pat_mask[i] == pat_mask[start]) : (i += 1) {}
+        if (!pat_mask[start] and start == 0 and i == copy.len) return copy;
+        try out.appendSlice(work, if (pat_mask[start]) text_utils.redaction_marker else copy[start..i]);
     }
     return out.items;
 }
@@ -421,6 +422,19 @@ pub fn maskedForCut(alloc: Allocator, text: []const u8, secrets: []const []const
 pub fn secretList(slot: *[1][]const u8, key: ?[]const u8) []const []const u8 {
     slot[0] = key orelse return &.{};
     return slot;
+}
+
+/// Up to two distinct non-empty secrets in `slots`, for masking both a current
+/// and prior credential after rotation.
+pub noinline fn secretPair(slots: *[2][]const u8, first: ?[]const u8, second: ?[]const u8) []const []const u8 {
+    var count: usize = 0;
+    for ([_]?[]const u8{ first, second }) |maybe| {
+        const key = maybe orelse continue;
+        if (key.len == 0 or (count == 1 and std.mem.eql(u8, slots[0], key))) continue;
+        slots[count] = key;
+        count += 1;
+    }
+    return slots[0..count];
 }
 
 test "a copy for a cut masks a secret the cut splits, and leaves text without one as it is" {
@@ -809,9 +823,9 @@ test "fuzz unicode-escaped secrets never survive redact_error_detail or maskedFo
                 if (b >= 0x20 and b <= 0x7e and rng.uintLessThan(u8, 3) == 0) {
                     var tmp: [6]u8 = undefined;
                     const s = if (rng.boolean())
-                        std.fmt.bufPrint(&tmp, "\\u00{X:0>2}", .{b}) catch unreachable
+                        std.mem.print(&tmp, "\\u00{X:0>2}", .{b}) catch unreachable
                     else
-                        std.fmt.bufPrint(&tmp, "\\u00{x:0>2}", .{b}) catch unreachable;
+                        std.mem.print(&tmp, "\\u00{x:0>2}", .{b}) catch unreachable;
                     try out.appendSlice(alloc, s);
                 } else {
                     try out.append(alloc, b);
@@ -821,6 +835,7 @@ test "fuzz unicode-escaped secrets never survive redact_error_detail or maskedFo
 
         fn decodePlain(alloc: Allocator, src: []const u8) ![]u8 {
             var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(alloc);
             var i: usize = 0;
             while (i < src.len) {
                 if (i + 6 <= src.len and std.mem.startsWith(u8, src[i..], "\\u00") and
@@ -861,7 +876,7 @@ test "fuzz unicode-escaped secrets never survive redact_error_detail or maskedFo
         const pfx = prefixes[rng.uintLessThan(usize, prefixes.len)];
         const cut_it = rng.boolean();
         var tok_buf: [96]u8 = undefined;
-        const tok = std.fmt.bufPrint(&tok_buf, "{s}{s}0123456789abcdefghij0123456789abcdefghij", .{ pfx, shape_canary }) catch unreachable;
+        const tok = std.mem.print(&tok_buf, "{s}{s}0123456789abcdefghij0123456789abcdefghij", .{ pfx, shape_canary }) catch unreachable;
         try H.appendEscaped(alloc, &raw, rng, if (cut_it) tok[0 .. pfx.len + shape_canary.len] else tok);
         if (cut_it) {
             if (rng.boolean()) {
@@ -889,6 +904,51 @@ test "fuzz unicode-escaped secrets never survive redact_error_detail or maskedFo
         try std.testing.expect(std.mem.find(u8, cut, held_canary) == null);
         try std.testing.expect(std.mem.find(u8, cut_dec, held_canary) == null);
     }
+}
+
+test "secretPair and key-slice redaction mask distinct and overlapping secrets" {
+    const alloc = std.testing.allocator;
+    var slots: [2][]const u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), secretPair(&slots, null, null).len);
+    try std.testing.expectEqual(@as(usize, 0), secretPair(&slots, null, "").len);
+    try std.testing.expectEqual(@as(usize, 0), secretPair(&slots, "", null).len);
+    try std.testing.expectEqual(@as(usize, 1), secretPair(&slots, "only", null).len);
+    try std.testing.expectEqualStrings("only", secretPair(&slots, null, "only")[0]);
+    try std.testing.expectEqual(@as(usize, 1), secretPair(&slots, "same", "same").len);
+
+    const pair = secretPair(&slots, "opaque_curr_02", "opaque_prior_01");
+    try std.testing.expectEqual(@as(usize, 2), pair.len);
+    const plain = try redactOwnedErrorBodyKeys(alloc, try alloc.dupe(u8, "old=opaque_prior_01 new=opaque_curr_02"), pair);
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings("old=*************** new=**************", plain);
+
+    const json_body = "{\"error\":{\"message\":\"old=opaque_prior_01 new=opaque_curr_02\"}}";
+    const json_masked = try redactOwnedErrorBodyKeys(alloc, try alloc.dupe(u8, json_body), pair);
+    defer alloc.free(json_masked);
+    try std.testing.expectEqualStrings("{\"error\":{\"message\":\"old=*************** new=**************\"}}", json_masked);
+
+    for ([_][2][]const u8{
+        .{ "opaq_l_shared", "shared_opaq_r" },
+        .{ "shared_opaq_r", "opaq_l_shared" },
+    }) |ordered| {
+        const overlap_pair = secretPair(&slots, ordered[0], ordered[1]);
+        const overlap_plain = try redactOwnedErrorBodyKeys(alloc, try alloc.dupe(u8, "pair=opaq_l_shared_opaq_r"), overlap_pair);
+        defer alloc.free(overlap_plain);
+        try std.testing.expectEqualStrings("pair=********************", overlap_plain);
+        try std.testing.expect(std.mem.find(u8, overlap_plain, "opaq_l_") == null);
+        try std.testing.expect(std.mem.find(u8, overlap_plain, "_opaq_r") == null);
+
+        var completion: types.ModelCompletion = .{
+            .provider_failure_detail = try alloc.dupe(u8, "{\"error\":{\"message\":\"pair=opaq_l_shared_opaq_r\"}}"),
+        };
+        defer if (completion.provider_failure_detail) |detail| alloc.free(detail);
+        try redactCompletionFailureDetailKeys(alloc, &completion, overlap_pair);
+        try std.testing.expectEqualStrings("{\"error\":{\"message\":\"pair=********************\"}}", completion.provider_failure_detail.?);
+    }
+
+    var empty_completion: types.ModelCompletion = .{};
+    try redactCompletionFailureDetailKeys(alloc, &empty_completion, pair);
+    try std.testing.expect(empty_completion.provider_failure_detail == null);
 }
 
 fn validate_arguments(alloc: Allocator, text: []const u8) error{ OutOfMemory, JsonTooDeep, InvalidToolArguments }!void {
@@ -3821,6 +3881,76 @@ test "chat completions streams give the same result however they are cut into ev
     try std.testing.fuzz({}, fuzzChunkedStream, .{
         .corpus = &(.{""} ++ @import("fuzz_corpus").chat_completions_stream.*),
     });
+}
+
+const error_text_light_redaction_buffer_bytes = 256;
+
+fn fuzzErrorTextLightRedaction(_: void, smith: *std.testing.Smith) anyerror!void {
+    const prior_key = "opaque_prior_fuzz_01";
+    const current_key = "opaque_curr_fuzz_02";
+    const overlap_left = "opaq_l_shared00";
+    const overlap_right = "shared00_opaq_r";
+    var slots: [2][]const u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 2), secretPair(&slots, current_key, prior_key).len);
+    const secrets = [_][]const u8{ prior_key, current_key, overlap_left, overlap_right };
+    const canaries = [_][]const u8{
+        prior_key,
+        current_key,
+        "opaq_l_",
+        "_opaq_r",
+    };
+    var buf: [error_text_light_redaction_buffer_bytes]u8 = undefined;
+    const recipe = buf[0..@intCast(smith.slice(&buf))];
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    const w = &out.writer;
+    const envelope: u8 = if (recipe.len > 0) recipe[0] % 4 else 0;
+    const fragments = [_][]const u8{
+        prior_key,
+        current_key,
+        "opaq_l_shared00_opaq_r",
+        "app.v1.release",
+        "ok",
+        "status=400",
+    };
+    switch (envelope) {
+        0 => try w.writeAll("{\"error\":{\"message\":\""),
+        1 => try w.writeAll("{\"detail\":\""),
+        3 => try w.writeAll("{\"error\":{\"message\":\""),
+        else => {},
+    }
+    const items = if (recipe.len > 1) recipe[1..] else &[_]u8{};
+    for (items, 0..) |b, idx| {
+        if (idx != 0) try w.writeAll(if ((b & 0x80) != 0) ", " else " ");
+        try w.writeAll(fragments[b % fragments.len]);
+    }
+    switch (envelope) {
+        0 => try w.writeAll("\"}}"),
+        1 => try w.writeAll("\",\"k\":\"v\"}"),
+        else => {},
+    }
+    const redacted = try redact_error_detail(std.testing.allocator, out.written(), &secrets);
+    defer std.testing.allocator.free(redacted);
+    for (canaries) |canary| try std.testing.expect(std.mem.find(u8, redacted, canary) == null);
+    if (envelope == 0 or envelope == 1) {
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, redacted, .{});
+        parsed.deinit();
+    }
+}
+
+test "error text light redaction never panics, leaks, or leaves canary secrets on fuzzed bodies" {
+    try std.testing.fuzz({}, fuzzErrorTextLightRedaction, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "\x00\x00\x01\x03\x05\x06",
+            "\x01\x02\x04\x07\x05",
+            "\x02\x00\x01\x02\x03\x84",
+            "\x03\x00\x02\x03",
+        }) ++ @import("fuzz_corpus").error_text_light_redaction.*),
+    });
+}
+
+test "every saved input of the error_text_light_redaction fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").error_text_light_redaction, error_text_light_redaction_buffer_bytes);
 }
 
 test "chat completions streams that end after the finished choice keep every finish rule" {

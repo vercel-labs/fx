@@ -530,6 +530,15 @@ pub const SessionSink = union(enum) {
         }
     }
 
+    /// Keeps unplaced steers the yielded turn accepted for its next resume.
+    /// The caller holds the session's write lock.
+    pub fn keepYieldedInputs(self: SessionSink, inputs: []const journal_events.PendingInput) !void {
+        switch (self) {
+            .none, .snapshot_store, .v2 => {},
+            .journal => |journaled| try journaled.log().keepPendingInputs(journaled.alloc(), inputs),
+        }
+    }
+
     /// A call's result, which a store that keeps `checkpoints` keeps so a
     /// crash before the next checkpoint answers the call with it. The
     /// session log keeps it with the turn's next piece. The caller holds
@@ -1142,6 +1151,7 @@ pub const SessionSink = union(enum) {
         const journaled = session_alloc.create(Journaled) catch |err| {
             opened_journal.deinit(session_alloc);
             opened.checkpoint_meta.free(alloc);
+            types.freeRuntimeContext(alloc, opened.open_input_ids);
             return err;
         };
         journaled.* = .{ .log = opened_journal, .alloc = session_alloc, .session_id = session_id };
