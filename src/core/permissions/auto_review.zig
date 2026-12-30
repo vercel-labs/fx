@@ -91,7 +91,7 @@ fn recordWriteCall(c: types.ToolCall, ok: bool, ta: std.mem.Allocator, out: ?*st
     if ((is_file or inList(&.{ "shell", "run_command" }, eff.name, false)) and ok) (if (out) |l| try l.append(ta, .{ .id = c.id, .name = eff.name, .arguments_json = eff.args })) else if (uninspected) |u| u.* = true;
     return true;
 }
-pub fn scanWrites(history: []const types.HistoryTurn, within: []const types.ChatMessage, pending_id: []const u8, ta: std.mem.Allocator, out: ?*std.ArrayList(types.ToolCall), uninspected: ?*bool) std.mem.Allocator.Error!bool {
+fn scanWrites(history: []const types.HistoryTurn, within: []const types.ChatMessage, pending_id: []const u8, ta: std.mem.Allocator, out: ?*std.ArrayList(types.ToolCall), uninspected: ?*bool) std.mem.Allocator.Error!bool {
     for (history) |turn| if (turn == .compacted_summary) (if (out == null) return true else continue) else for (if (turn == .assistant) turn.assistant.execution.tool_steps else turn.interrupted.execution.tool_steps) |step| for (step.tool_calls) |c| if (c.argument_integrity == .valid and c.id.len > 0) for (step.tool_results) |r| if (r.permission_feedback.len == 0 and !r.review_feedback and std.mem.eql(u8, r.tool_call_id, c.id)) {
         if (try recordWriteCall(c, r.status == .success, ta, out, uninspected) and out == null) return true;
         break;
