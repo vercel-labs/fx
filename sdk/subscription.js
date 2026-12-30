@@ -76,7 +76,7 @@ export function normalizeCredentials(value, { label, accountClaim }) {
  * the token, masks it the way fx masks error details from its own providers.
  * JSON is normalized first, so an escaped copy cannot survive.
  */
-async function withoutCredentials(response, credentials) {
+async function withoutCredentials(response, ...credentialList) {
   // The engine takes every status but 200 as a refusal and shows its body,
   // a redirect too (`opened.status != .ok` in `src/gateway/host_*.zig`). A
   // response with no body, such as a 204, has nothing to mask; a host's own
@@ -84,16 +84,35 @@ async function withoutCredentials(response, credentials) {
   if (response.status === 200 || response.body == null) return response;
   const raw = await boundedText(response, maxErrorBodyBytes);
   let body = raw ?? "Provider error details exceeded the local limit";
+  let isJson = false;
   if (raw !== null && /^\s*[[{"]/.test(raw)) {
     try {
       body = JSON.stringify(JSON.parse(raw));
+      isJson = true;
     } catch {
       body = "Provider error details could not be decoded";
     }
   }
-  for (const secret of [credentials.accessToken, credentials.refreshToken]) {
-    if (!secret) continue;
-    for (const form of new Set([secret, JSON.stringify(secret).slice(1, -1)])) body = body.split(form).join("*".repeat(form.length));
+  const forms = new Set();
+  for (const credentials of credentialList) {
+    for (const secret of [credentials?.accessToken, credentials?.refreshToken]) if (secret) forms.add(secret).add(JSON.stringify(secret).slice(1, -1));
+  }
+  const ordered = [...forms].sort((a, b) => b.length - a.length);
+  if (body && ordered.length) {
+    const masked = new Uint8Array(body.length);
+    let hit = false;
+    const mark = (text, pos) => ordered.forEach((f) => {
+      for (let at = -1; (at = text.indexOf(f, at + 1)) !== -1; hit = true) masked.fill(1, pos ? pos[at] : at, pos ? pos[at + f.length] : at + f.length);
+    });
+    mark(body);
+    if (body.includes(isJson ? "\\\\u00" : "\\u00")) {
+      const pos = [];
+      const re = isJson ? /\\\\u00([2-6][0-9a-fA-F]|7[0-9a-eA-E])|[\s\S]/g : /\\u00([2-6][0-9a-fA-F]|7[0-9a-eA-E])|[\s\S]/g;
+      const view = body.replace(re, (m, hex, i) => { pos.push(i); return hex ? String.fromCharCode(parseInt(hex, 16)) : m; });
+      pos.push(body.length);
+      mark(view, pos);
+    }
+    if (hit) body = body.split("").map((ch, i) => (masked[i] ? "*" : ch)).join("");
   }
   const headers = new Headers(response.headers);
   headers.delete("content-length");
@@ -247,13 +266,13 @@ export function createSubscriptionAuthorizer(specs, { credentials, onCredentials
     /** Sends one request with credentials, refreshing once after a 401. */
     async fetch(spec, endpoint, hostFetch, input, init = {}) {
       const sessionId = spec.sessionId(new Headers(init.headers)) || undefined;
-      const { used } = await current(spec, sessionId, init.signal);
+      const { supplied, used } = await current(spec, sessionId, init.signal);
       const response = await hostFetch(input, withCredentials(spec, endpoint, init, used));
       // An answer the host's fetch reached by a redirect is not the
       // provider's, so it goes back as it is, for the engine to fail. It never
       // spends a refresh token or sends new credentials through that fetch.
       if (redirectStatus(response) === 0) return response;
-      if (response.status !== 401 || used.refreshToken === undefined) return withoutCredentials(response, used);
+      if (response.status !== 401 || used.refreshToken === undefined) return withoutCredentials(response, used, supplied);
       await response.body?.cancel().catch(() => {});
       // Another request may have replaced these credentials while this one was
       // out. Only a rejection of the newest ones spends a refresh token.
@@ -263,7 +282,7 @@ export function createSubscriptionAuthorizer(specs, { credentials, onCredentials
         : await refresh(spec, latest.supplied, used, sessionId, init.signal);
       const resent = await hostFetch(input, withCredentials(spec, endpoint, init, next));
       if (redirectStatus(resent) === 0) return resent;
-      return withoutCredentials(resent, next);
+      return withoutCredentials(resent, next, used, supplied, latest.used, latest.supplied);
     },
   };
 }
