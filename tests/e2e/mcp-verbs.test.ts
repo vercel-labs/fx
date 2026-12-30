@@ -3991,4 +3991,61 @@ describe("fx mcp leading-dash and empty server names", () => {
       gw.stop();
     }
   }, 60_000);
+
+  test("fx mcp show and login approval hints quote shell glob and special characters without changing plain names", async () => {
+    const cases = [
+      { name: "docs*", expected: "fx mcp approve 'docs*'", checkSibling: true },
+      { name: "my 's' *", expected: "fx mcp approve 'my '\\''s'\\'' *'", checkSibling: false },
+      { name: "docs", expected: "fx mcp approve docs", checkSibling: false },
+    ] as const;
+
+    for (const [index, entry] of cases.entries()) {
+      const c = createIsolatedCase({
+        project: {
+          mcpServers: {
+            [entry.name]: { type: "http", url: LOOPBACK_DEAD },
+            ...(entry.checkSibling ? { "docs-prod": { type: "http", url: LOOPBACK_DEAD } } : {}),
+          },
+        },
+      });
+      const trace = join(c.home, `mcp-hint-${index}.log`);
+      const env = { ...c.env, FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "mcp", FX_NO_OPEN_BROWSER: "1" };
+      const binDir = join(c.home, "bin");
+      mkdirSync(binDir, { recursive: true });
+      symlinkSync(FX_BIN, join(binDir, "fx"));
+      const shellEnv: Record<string, string> = { PATH: `${binDir}:/usr/bin:/bin` };
+      for (const [k, v] of Object.entries(env)) {
+        if (v !== undefined) shellEnv[k] = v;
+      }
+
+      if (entry.checkSibling) {
+        expect((await runMcp(c, "reject", "docs-prod")).code).toBe(0);
+        writeFileSync(join(c.workspace, "docs-prod"), "");
+      }
+
+      const shown = await runFx(["mcp", "show", entry.name], { cwd: c.workspace, env, timeoutMs: 20_000 });
+      expect(shown.code, `show name=${entry.name} trace=${trace} stderr=${shown.stderr}`).toBe(1);
+      expect(shown.stdout, `show name=${entry.name} trace=${trace}`).toContain(`  next       ${entry.expected}\n`);
+
+      const login = await runFx(["mcp", "login", "--no-browser", entry.name], { cwd: c.workspace, env, timeoutMs: 20_000 });
+      expect(login.code, `login name=${entry.name} trace=${trace} stdout=${login.stdout}`).toBe(1);
+      expect(login.stderr, `login name=${entry.name} trace=${trace}`).toBe(
+        `${entry.name} is waiting for approval: ${entry.expected}.\n`,
+      );
+
+      const showLine = shown.stdout.split("\n").find((l) => l.startsWith("  next       "));
+      expect(showLine, `missing next line name=${entry.name} trace=${trace} stdout=${shown.stdout}`).toBeDefined();
+      const showHint = showLine!.slice("  next       ".length);
+      expect(showHint).toBe(entry.expected);
+
+      const ran = Bun.spawnSync(["/bin/sh", "-c", showHint], { cwd: c.workspace, env: shellEnv });
+      expect(ran.exitCode, `sh name=${entry.name} hint=${showHint} stderr=${ran.stderr.toString()}`).toBe(0);
+
+      const list = await runFx(["mcp", "list", "--json"], { cwd: c.workspace, env, timeoutMs: 20_000 });
+      expect(list.code, `list name=${entry.name} trace=${trace} stderr=${list.stderr}`).toBe(0);
+      const statuses = new Map((JSON.parse(list.stdout).servers as { name: string; status: string }[]).map((s) => [s.name, s.status]));
+      expect(statuses.get(entry.name), `name=${entry.name}`).toBe("idle");
+      if (entry.checkSibling) expect(statuses.get("docs-prod"), `name=${entry.name}`).toBe("rejected");
+    }
+  }, 60_000);
 });
