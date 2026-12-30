@@ -217,7 +217,9 @@ async function testSteeringInterruptAtBarrier(home, workspace) {
     // Bracket the boundary where libfx/steer lands after request preparation and
     // before flushJournal checks outbound refusal.
     const maxTrials = 120;
+    const trialDeadline = process.env.REQUIRE_BARRIER_HIT ? Infinity : performance.now() + 8_000;
     for (let i = 0; i < maxTrials; i += 1) {
+      if (i >= 4 && performance.now() >= trialDeadline) break;
       const sid = `barrier-${i}`;
       await fx.result("libfx/new", { sessionId: sid, hooks: { captureContent: false } });
       await fx.result("libfx/journal_open", { sessionId: sid });

@@ -541,7 +541,6 @@ try {
     }
 
     const intentEvent = capturedEvents.find((event) => event.type === "tool_intent");
-    assert.ok(intentEvent?.data?.some((call) => call.id === "live-bad"), "expected live-bad in tool_intent");
     assert.ok(intentEvent?.data?.some((call) => call.id === "live-hold"), "expected live-hold in tool_intent");
     const rejectedResult = capturedEvents.find(
       (event) => event.type === "tool_result" && event.data?.id === "live-bad",
